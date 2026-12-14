@@ -40,11 +40,20 @@ inline bool boolean(const tc::Json& j, const char* key, bool def = false) {
     return (it != j.end() && it->is_boolean()) ? it->get<bool>() : def;
 }
 
-// The value at key when it is an object, else an empty object.
-inline tc::Json object(const tc::Json& j, const char* key) {
-    if (!j.is_object()) return tc::Json::object();
+// The value at key when it is an object, else an empty object (no copy).
+inline const tc::Json& object(const tc::Json& j, const char* key) {
+    static const tc::Json empty = tc::Json::object();
+    if (!j.is_object()) return empty;
     auto it = j.find(key);
-    return (it != j.end() && it->is_object()) ? *it : tc::Json::object();
+    return (it != j.end() && it->is_object()) ? *it : empty;
+}
+
+// The value at key when it is an array, else an empty array (no copy).
+inline const tc::Json& array(const tc::Json& j, const char* key) {
+    static const tc::Json empty = tc::Json::array();
+    if (!j.is_object()) return empty;
+    auto it = j.find(key);
+    return (it != j.end() && it->is_array()) ? *it : empty;
 }
 
 } // namespace jsafe

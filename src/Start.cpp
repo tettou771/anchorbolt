@@ -1921,6 +1921,11 @@ int cmdStart(const vector<string>& args) {
     for (char& c : opt.appId) {
         if (!isalnum((unsigned char)c) && c != '-' && c != '_' && c != '.') c = '-';
     }
+    // The id names directories (logs, state): "." and ".." must not pass as is.
+    if (opt.appId.empty() || opt.appId.find_first_not_of('.') == string::npos)
+        for (char& c : opt.appId) c = '-';
+    if (opt.appId.empty()) opt.appId = "app";
+    if (opt.appId.size() > 64) opt.appId.resize(64);
     fs::path logDir = opt.logDir.empty() ? platformLogDir(opt.appId)
                                          : fs::absolute(opt.logDir);
     fs::create_directories(logDir);
