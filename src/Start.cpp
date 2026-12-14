@@ -31,6 +31,7 @@ static const char* const kAppMcpHost = "127.0.0.1";
 #include <iostream>
 #include <map>
 #include <optional>
+#include <set>
 #include <thread>
 
 #ifdef _WIN32
@@ -140,21 +141,31 @@ optional<Json> callRpc(httplib::Client& cli, const string& method) {
     }
 }
 
-// JSON-RPC tools/call against the app's local MCP endpoint.
-// nullopt = transport failure or malformed reply (both count as a miss).
+// One JSON-RPC tools/call round trip.
+// out = nullopt on transport failure or malformed reply (both count as a miss).
 // Content blocks are folded back into one object: image tools return an MCP
 // image block + a text metadata block; those merge into the familiar
 // {data, mimeType, width, height} shape, so consumers don't care.
-optional<Json> callTool(httplib::Client& cli, const string& name,
-                        const Json& arguments = Json::object()) {
+// isError / text carry the MCP error flag and the raw first text block, so
+// callTool can recognize the multi-window error.
+struct ToolReply {
+    optional<Json> out;
+    bool isError = false;
+    string text;
+};
+
+ToolReply callToolOnce(httplib::Client& cli, const string& name, const Json& arguments) {
+    ToolReply reply;
     Json req = {{"jsonrpc", "2.0"},
                 {"id", 1},
                 {"method", "tools/call"},
                 {"params", {{"name", name}, {"arguments", arguments}}}};
     auto res = cli.Post("/mcp", req.dump(), "application/json");
-    if (!res || res->status != 200) return nullopt;
+    if (!res || res->status != 200) return reply;
     try {
-        Json content = Json::parse(res->body).at("result").at("content");
+        Json result = Json::parse(res->body).at("result");
+        reply.isError = result.value("isError", false);
+        Json content = result.at("content");
         Json out = Json::object();
         bool haveImage = false, haveText = false;
         for (auto& block : content) {
@@ -165,20 +176,145 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
                 haveImage = true;
             } else if (type == "text" && !haveText) {
                 haveText = true;
+                reply.text = block.at("text").get<string>();
                 try {
-                    Json t = Json::parse(block.at("text").get<string>());
+                    Json t = Json::parse(reply.text);
                     if (t.is_object()) out.update(t);
-                    else if (!haveImage) return t;
+                    else if (!haveImage) { reply.out = t; return reply; }
                 } catch (...) {
-                    if (!haveImage) return nullopt;
+                    if (!haveImage) return reply;
                 }
             }
         }
-        if (!haveImage && !haveText) return nullopt;
-        return out;
+        if (!haveImage && !haveText) return reply;
+        reply.out = out;
+        return reply;
     } catch (...) {
-        return nullopt;
+        reply.out = nullopt;
+        return reply;
     }
+}
+
+// Multi-window apps: TrussC answers a window-scoped tool called without a
+// `window` argument with an MCP error that lists the open window IDs, either
+// as {"status":"error","windows":[...]} or as text ending in
+// "available IDs: [1, 2]". Collect those IDs (empty = some other error).
+vector<int64_t> windowIdsFromError(const ToolReply& r) {
+    vector<int64_t> ids;
+    if (r.out && r.out->is_object() && r.out->contains("windows") && (*r.out)["windows"].is_array()) {
+        for (auto& v : (*r.out)["windows"]) if (v.is_number_integer()) ids.push_back(v.get<int64_t>());
+        return ids;
+    }
+    size_t at = r.text.find("IDs: [");
+    if (at == string::npos) return ids;
+    for (size_t i = at + 6; i < r.text.size() && r.text[i] != ']'; ++i) {
+        if (!isdigit((unsigned char)r.text[i])) continue;
+        int64_t v = 0;
+        while (i < r.text.size() && isdigit((unsigned char)r.text[i])) v = v * 10 + (r.text[i++] - '0');
+        ids.push_back(v);
+        --i;
+    }
+    return ids;
+}
+
+// The window we talk to in a multi-window app, shared by every MCP caller
+// (supervision loop, live view, command channel). 0 = none picked yet, i.e.
+// single-window behavior: no `window` argument is ever added.
+struct WindowChoice {
+    mutex mtx;
+    int64_t id = 0;
+    set<string> tools;       // tools that needed `window` and worked with it
+    set<string> noWindow;    // tools that keep listing windows even with one (no `window` arg)
+    map<string, chrono::steady_clock::time_point> lastWarn;
+};
+WindowChoice& windowChoice() {
+    static WindowChoice c;
+    return c;
+}
+
+// True at most once per 10 s per tool: a failing call can run at live-view rate.
+bool windowWarnDue(WindowChoice& wc, const string& name) {
+    lock_guard<mutex> lock(wc.mtx);
+    auto now = chrono::steady_clock::now();
+    auto it = wc.lastWarn.find(name);
+    if (it != wc.lastWarn.end() && now - it->second < chrono::seconds(10)) return false;
+    wc.lastWarn[name] = now;
+    return true;
+}
+
+// JSON-RPC tools/call against the app's local MCP endpoint.
+// nullopt = transport failure or malformed reply (both count as a miss).
+// With more than one window open, a window-scoped tool answers an MCP error
+// listing the windows. Then pick one (the remembered one if still open, else
+// the first listed), retry with `window` set, and remember it: later calls to
+// that tool send `window` straight away. A caller's own `window` always wins.
+// Single-window apps never see an error, so nothing changes for them.
+optional<Json> callTool(httplib::Client& cli, const string& name,
+                        const Json& arguments = Json::object()) {
+    auto& wc = windowChoice();
+    Json args = arguments;
+    bool injected = false, known = false;
+    int64_t remembered = 0;
+    {
+        lock_guard<mutex> lock(wc.mtx);
+        remembered = wc.id;
+        known = wc.noWindow.count(name) > 0;
+        if (wc.id != 0 && wc.tools.count(name) && args.is_object() && !args.contains("window")) {
+            args["window"] = wc.id;
+            injected = true;
+        }
+    }
+    ToolReply r = callToolOnce(cli, name, args);
+    if (!r.isError) {
+        if (known) {
+            lock_guard<mutex> lock(wc.mtx);
+            wc.noWindow.erase(name);  // works again (e.g. the app restarted with one window)
+        }
+        return r.out;
+    }
+    if (args.is_object() && args.contains("window") && !injected) return r.out;
+    vector<int64_t> ids = windowIdsFromError(r);
+    if (ids.empty() || !args.is_object()) return r.out;
+
+    string list;
+    for (int64_t v : ids) list += (list.empty() ? "" : ", ") + to_string(v);
+    if (known) {
+        if (windowWarnDue(wc, name)) {
+            logWarning("anchorbolt") << "multi-window app (windows " << list << "): " << name
+                                     << " takes no window argument and cannot be used";
+        }
+        return r.out;
+    }
+
+    int64_t pick = ids.front();
+    if (remembered != 0 && find(ids.begin(), ids.end(), remembered) != ids.end()) pick = remembered;
+    args["window"] = pick;
+    ToolReply retry = callToolOnce(cli, name, args);
+    if (retry.isError) {
+        // Window-list error again: the tool has no `window` argument. Any
+        // other error (e.g. window hidden) is the tool's own business.
+        bool noArg = !windowIdsFromError(retry).empty();
+        {
+            lock_guard<mutex> lock(wc.mtx);
+            wc.tools.erase(name);
+            if (noArg) wc.noWindow.insert(name);
+        }
+        if (windowWarnDue(wc, name)) {
+            logWarning("anchorbolt") << "multi-window app (windows " << list << "): " << name
+                                     << (noArg ? " takes no window argument and cannot be used"
+                                               : " failed with window " + to_string(pick));
+        }
+        return retry.out;
+    }
+    {
+        lock_guard<mutex> lock(wc.mtx);
+        wc.id = pick;
+        wc.tools.insert(name);
+    }
+    logWarning("anchorbolt") << "multi-window app (windows " << list << "): " << name
+                             << " needs a window; using window " << pick
+                             << (pick == ids.front() ? " (first listed)" : " (as before)");
+    return retry.out;
 }
 
 // Decode standard base64 (tc_get_screenshot ships its images this way; core has
