@@ -230,7 +230,7 @@ The conventional set:
 
 | tool | arguments |
 |---|---|
-| `tc_mouse_move` | `x`, `y` (pixels, window coordinates) |
+| `tc_mouse_move` | `x`, `y` (window points, i.e. logical coordinates) |
 | `tc_mouse_click` | `x`, `y`, `button` (integer: `0` left, `1` right, `2` middle) |
 | `tc_key_press` | `key` (integer sokol keycode: `65` = A, `257` = Enter, `32` = Space, `263` = Left) |
 | `tc_key_release` | `key` (same code as the corresponding press) |
@@ -305,6 +305,6 @@ the app appears on the wall, thumbnail and all.
   server fit together; the reasoning behind every timeout.
 - [Get started](GET_STARTED.md) — deploying for real: tokens, groups,
   notifications, tunnels.
-- TrussC's [AI_AUTOMATION.md](https://github.com/TrussC-org/TrussC/blob/main/docs/AI_AUTOMATION.md)
+- TrussC's [AI_AUTOMATION.md](https://github.com/TrussC-org/TrussC/blob/main/docs/guides/AI_AUTOMATION.md)
   — the reference implementation of this protocol, including the app-side API
   (`mcp::status`, `mcp::alert`, custom tools).

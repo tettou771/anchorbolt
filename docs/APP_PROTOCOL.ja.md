@@ -221,7 +221,7 @@ operator ロールが必要）。慣例のセット:
 
 | ツール | 引数 |
 |---|---|
-| `tc_mouse_move` | `x`, `y`（ピクセル、ウィンドウ座標） |
+| `tc_mouse_move` | `x`, `y`（ウィンドウのポイント単位＝論理座標） |
 | `tc_mouse_click` | `x`, `y`, `button`（整数: `0` 左、`1` 右、`2` 中央） |
 | `tc_key_press` | `key`（整数の sokol キーコード: `65` = A、`257` = Enter、`32` = Space、`263` = Left） |
 | `tc_key_release` | `key`（対応する press と同じコード） |
@@ -294,6 +294,6 @@ health を許可したアプリでは supervisor の出力へ `app healthy (fps 
   組み立てと、各タイムアウトの理由。
 - [Get started](GET_STARTED.ja.md) — 実運用への展開: トークン、グループ、
   通知、トンネル。
-- TrussC の [AI_AUTOMATION.md](https://github.com/TrussC-org/TrussC/blob/main/docs/AI_AUTOMATION.md)
+- TrussC の [AI_AUTOMATION.md](https://github.com/TrussC-org/TrussC/blob/main/docs/guides/AI_AUTOMATION.md)
   — このプロトコルの参照実装。アプリ側 API（`mcp::status`、`mcp::alert`、
   カスタムツール）を含む。
