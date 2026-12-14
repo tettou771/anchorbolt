@@ -36,8 +36,15 @@
 #include <random>
 #include <thread>
 
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <sys/stat.h>
+#endif
+
 #include "DataDir.h"
 #include "Sink.h"
+#include "JsonSafe.h"
+#include "FileUtil.h"
 #include "Version.h"
 #include <tcxCurl.h>    // sink test button: one direct delivery, outcome reported
 
@@ -85,6 +92,8 @@ struct ServeOptions {
     bool   autoApprove = false;  // execute mutating /mcp calls directly (no queue)
     int    approvalTtlSec = 900; // pending approvals expire after this
     int    offlineAfterSec = 60;  // heartbeat silence before offline (event + red dot)
+    string bindAddr;          // IPv4 address to listen on; empty = all interfaces
+    bool   requireAuth = false; // never fall back to the open dashboard
 };
 
 struct ImageSlot {
@@ -735,6 +744,17 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
         else if (a == "--auto-approve")      { opt.autoApprove = true; }
         else if (a == "--approval-ttl")      { auto v = next("--approval-ttl"); if (!v) return false; opt.approvalTtlSec = stoi(*v); }
         else if (a == "--offline-after")     { auto v = next("--offline-after"); if (!v) return false; opt.offlineAfterSec = stoi(*v); }
+        else if (a == "--require-auth")      { opt.requireAuth = true; }
+        else if (a == "--bind") {
+            auto v = next("--bind"); if (!v) return false;
+            in_addr probe{};
+            if (inet_pton(AF_INET, v->c_str(), &probe) != 1) {
+                cerr << "anchorbolt serve: --bind needs an IPv4 address (e.g. 127.0.0.1), got '"
+                     << *v << "'" << endl;
+                return false;
+            }
+            opt.bindAddr = *v;
+        }
         else {
             cerr << "anchorbolt serve: unknown option '" << a << "'" << endl;
             return false;
@@ -3416,6 +3436,10 @@ int cmdServe(const vector<string>& args) {
     ServeOptions opt;
     if (!parseArgs(args, opt)) return 1;
     if (opt.wsPort == 0) opt.wsPort = opt.port + 1;
+#ifndef _WIN32
+    umask(077);   // new data files (registries, logs, images) are owner-only
+#endif
+    token::setRequireAuth(opt.requireAuth);
 
     fs::path dataDir = fs::absolute(opt.dataDir);
     error_code ec;
@@ -3491,66 +3515,71 @@ int cmdServe(const vector<string>& args) {
     // WS hub: agents say hello {type, app, token}; replies to commands come
     // back as {type:"result", id, ...}. Callbacks run on socket threads.
     g_agents.hub.onMessage = [dataDir](int clientId, const string& text) {
-        Json m;
+        // Peer-controlled input: every field is read type-safely, and any
+        // failure drops just this message (WsHub also guards the call).
         try {
-            m = Json::parse(text);
+            Json m = Json::parse(text, nullptr, false);
+            if (!m.is_object()) return;
+            string type = jsafe::str(m, "type");
+            if (type == "hello") {
+                string app = jsafe::str(m, "app");
+                string tok = jsafe::str(m, "token");
+                string d = dataDir.string();
+                if (!validAppId(app) || !token::verify(d, app, tok)) {
+                    g_agents.hub.sendText(clientId, Json({{"type", "error"},
+                                                          {"error", "auth failed"}}).dump());
+                    g_agents.hub.closeClient(clientId);
+                    logWarning("anchorbolt") << "agent hello rejected (app '" << app << "')";
+                    return;
+                }
+                g_agents.hub.allowLargeFrames(clientId);
+                lock_guard<mutex> lock(g_agents.mutex_);
+                // A reconnect replaces any stale mapping.
+                if (auto old = g_agents.byApp.find(app); old != g_agents.byApp.end()) {
+                    g_agents.byClient.erase(old->second);
+                }
+                g_agents.byApp[app] = clientId;
+                g_agents.byClient[clientId] = app;
+                logNotice("anchorbolt") << "agent connected: " << app;
+            } else if (type == "result") {
+                uint64_t id = jsafe::u64(m, "id");
+                shared_ptr<promise<Json>> prom;
+                {
+                    lock_guard<mutex> lock(g_agents.mutex_);
+                    auto it = g_agents.pending.find(id);
+                    if (it == g_agents.pending.end()) return;
+                    prom = it->second;
+                    g_agents.pending.erase(it);
+                }
+                m.erase("type");
+                m.erase("id");
+                prom->set_value(m);
+            } else if (type == "frame") {
+                // Live view frame: base64 JPEG. Text (not a binary WS frame)
+                // because WsHub only decodes text and the agent's WS client emits a
+                // TEXT opcode even for binary payloads — base64 keeps it honest and
+                // costs nothing extra (the screenshot tool already produced base64).
+                string data = jsafe::str(m, "data");
+                if (data.empty()) return;
+                string app;
+                {
+                    lock_guard<mutex> lock(g_agents.mutex_);
+                    auto it = g_agents.byClient.find(clientId);
+                    if (it == g_agents.byClient.end()) return;
+                    app = it->second;
+                }
+                auto jpg = b64decode(data);
+                if (jpg.empty()) return;
+                lock_guard<mutex> lock(g_appsMutex);
+                auto& st = g_apps[app];
+                st.liveFrame = std::move(jpg);
+                st.liveSeq++;
+                st.liveAt = chrono::steady_clock::now();
+            }
+        } catch (const exception& e) {
+            logWarning("anchorbolt") << "ws message ignored: " << e.what();
         } catch (...) {
-            return;
-        }
-        string type = m.value("type", "");
-        if (type == "hello") {
-            string app = m.value("app", "");
-            string tok = m.value("token", "");
-            string d = dataDir.string();
-            if (!validAppId(app) || !token::verify(d, app, tok)) {
-                g_agents.hub.sendText(clientId, Json({{"type", "error"},
-                                                      {"error", "auth failed"}}).dump());
-                g_agents.hub.closeClient(clientId);
-                logWarning("anchorbolt") << "agent hello rejected (app '" << app << "')";
-                return;
-            }
-            lock_guard<mutex> lock(g_agents.mutex_);
-            // A reconnect replaces any stale mapping.
-            if (auto old = g_agents.byApp.find(app); old != g_agents.byApp.end()) {
-                g_agents.byClient.erase(old->second);
-            }
-            g_agents.byApp[app] = clientId;
-            g_agents.byClient[clientId] = app;
-            logNotice("anchorbolt") << "agent connected: " << app;
-        } else if (type == "result") {
-            uint64_t id = m.value("id", (uint64_t)0);
-            shared_ptr<promise<Json>> prom;
-            {
-                lock_guard<mutex> lock(g_agents.mutex_);
-                auto it = g_agents.pending.find(id);
-                if (it == g_agents.pending.end()) return;
-                prom = it->second;
-                g_agents.pending.erase(it);
-            }
-            m.erase("type");
-            m.erase("id");
-            prom->set_value(m);
-        } else if (type == "frame") {
-            // Live view frame: base64 JPEG. Text (not a binary WS frame)
-            // because WsHub only decodes text and the agent's WS client emits a
-            // TEXT opcode even for binary payloads — base64 keeps it honest and
-            // costs nothing extra (the screenshot tool already produced base64).
-            string data = m.value("data", "");
-            if (data.empty()) return;
-            string app;
-            {
-                lock_guard<mutex> lock(g_agents.mutex_);
-                auto it = g_agents.byClient.find(clientId);
-                if (it == g_agents.byClient.end()) return;
-                app = it->second;
-            }
-            auto jpg = b64decode(data);
-            if (jpg.empty()) return;
-            lock_guard<mutex> lock(g_appsMutex);
-            auto& st = g_apps[app];
-            st.liveFrame = std::move(jpg);
-            st.liveSeq++;
-            st.liveAt = chrono::steady_clock::now();
+            logWarning("anchorbolt") << "ws message ignored";
         }
     };
     g_agents.hub.onClosed = [](int clientId) {
@@ -3561,7 +3590,7 @@ int cmdServe(const vector<string>& args) {
         g_agents.byApp.erase(it->second);
         g_agents.byClient.erase(it);
     };
-    if (!g_agents.hub.start(opt.wsPort)) {
+    if (!g_agents.hub.start(opt.wsPort, opt.bindAddr)) {
         cerr << "anchorbolt serve: failed to listen on ws port " << opt.wsPort << "\n"
              << "If the port looks free, on Windows it may sit inside a reserved\n"
              << "range (Hyper-V/WSL2 exclusions). Check with:\n"
@@ -3643,30 +3672,29 @@ int cmdServe(const vector<string>& args) {
             }
             rank = token::roleRank(op->role);
         }
-        Json rpc;
-        try {
-            rpc = Json::parse(req.body);
-        } catch (...) {
+        Json rpc = Json::parse(req.body, nullptr, false);
+        if (!rpc.is_object()) {
             res.status = 400;
             res.set_content("invalid JSON-RPC", "text/plain");
             return;
         }
-        string method = rpc.value("method", "");
+        string method = jsafe::str(rpc, "method");
         if (method.rfind("notifications/", 0) == 0) {
             res.status = 202;   // fire-and-forget per MCP-over-HTTP
             return;
         }
+        Json params = jsafe::object(rpc, "params");
         Json reply = {{"jsonrpc", "2.0"}};
         if (rpc.contains("id")) reply["id"] = rpc["id"];
         if (method == "initialize") {
-            reply["result"] = {{"protocolVersion", rpc["params"].value("protocolVersion", "2024-11-05")},
+            reply["result"] = {{"protocolVersion", jsafe::str(params, "protocolVersion", "2024-11-05")},
                                {"capabilities", {{"tools", Json::object()}}},
                                {"serverInfo", {{"name", "anchorbolt"}, {"version", kAnchorboltVersion}}}};
         } else if (method == "tools/list") {
             reply["result"] = fleetToolsList();
         } else if (method == "tools/call") {
-            string name = rpc["params"].value("name", "");
-            Json args = rpc["params"].value("arguments", Json::object());
+            string name = jsafe::str(params, "name");
+            Json args = jsafe::object(params, "arguments");
             reply["result"] = fleetToolCall(dataDir, name, args, rank, op);
         } else if (method == "ping") {
             reply["result"] = Json::object();
@@ -3829,9 +3857,27 @@ int cmdServe(const vector<string>& args) {
         Json body;
         if (!parseBody(req, res, body)) return;
         if (!body.is_array()) { res.status = 400; res.set_content("expected a JSON array", "text/plain"); return; }
+        // Entries unchanged from the saved list pass as they are; new or edited
+        // ones must satisfy the API rules (see validateApiSink).
+        Json existing = Json::array();
         {
-            ofstream out(sinksPath(dataDir));
-            out << body.dump(2) << "\n";
+            ifstream in(sinksPath(dataDir));
+            if (in) {
+                Json j = Json::parse(in, nullptr, false);
+                if (j.is_array()) existing = j;
+                else if (j.is_object() && j.contains("sinks") && j["sinks"].is_array()) existing = j["sinks"];
+            }
+        }
+        for (const auto& e : body) {
+            string why = validateApiSink(e, &existing);
+            if (!why.empty()) { res.status = 400; res.set_content("invalid sink: " + why, "text/plain"); return; }
+        }
+        {
+            error_code ec;
+            fs::create_directories(sinksPath(dataDir).parent_path(), ec);
+            if (!fileutil::writeAtomic(sinksPath(dataDir), body.dump(2) + "\n")) {
+                res.status = 500; res.set_content("could not save", "text/plain"); return;
+            }
         }
         int n = loadServeSinks(dataDir);
         res.set_content(Json{{"ok", true}, {"armed", n}}.dump(), "application/json");
@@ -3844,6 +3890,8 @@ int cmdServe(const vector<string>& args) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
+        string why = validateApiSink(body);
+        if (!why.empty()) { res.status = 400; res.set_content("invalid sink: " + why, "text/plain"); return; }
         auto cfgs = parseSinks(Json::array({body}), dataDir);
         if (cfgs.empty()) { res.status = 400; res.set_content("invalid sink (missing url?)", "text/plain"); return; }
         const SinkConfig& c = cfgs[0];
@@ -4761,12 +4809,12 @@ int cmdServe(const vector<string>& args) {
                 if (e.path().extension() != ".json") continue;
                 string id = e.path().stem().string();
                 Json d;
-                try { ifstream in(e.path()); d = Json::parse(in); } catch (...) {}
+                { ifstream in(e.path()); d = Json::parse(in, nullptr, false); }
                 fs::remove(e.path(), ec);
                 if (!d.is_object()) continue;
                 string err;
-                decideApproval(dataDir, id, d.value("decision", "") == "approve",
-                               d.value("by", "cli"), &err);
+                decideApproval(dataDir, id, jsafe::str(d, "decision") == "approve",
+                               jsafe::str(d, "by", "cli"), &err);
             }
             bool dirty = false;
             {
@@ -4783,18 +4831,32 @@ int cmdServe(const vector<string>& args) {
         }
     });
 
-    logNotice("anchorbolt") << "fleet server on http://localhost:" << opt.port
+    logNotice("anchorbolt") << "fleet server on http://"
+                            << (opt.bindAddr.empty() ? "localhost" : opt.bindAddr) << ":" << opt.port
                             << " (ws " << opt.wsPort << ", data " << dataDir.string()
-                            << ")";
+                            << (opt.requireAuth ? ", auth required" : "") << ")";
+    if (token::listOperators(dataDir.string()).empty()) {
+        if (opt.requireAuth)
+            logNotice("anchorbolt") << "require-auth: no operators yet — the dashboard refuses "
+                                       "everyone until one is created (anchorbolt token operator new)";
+        else
+            logNotice("anchorbolt") << "no operators registered: the dashboard is open to anyone "
+                                       "who can reach this port (see --require-auth, --bind)";
+    }
     // Dual-stack listen: Windows resolves `localhost` to ::1 first, so an
     // IPv4-only listener made agent POSTs fail silently there (the WS channel
     // still connected — a confusing half-alive state). "::" with the httplib
     // default v6only=false accepts both stacks; fall back to plain IPv4 on
     // systems without IPv6.
-    bool ok = svr.listen("::", opt.port);
-    if (!ok && !g_stop) {
-        logNotice("anchorbolt") << "IPv6 listen unavailable; falling back to IPv4";
-        ok = svr.listen("0.0.0.0", opt.port);
+    bool ok;
+    if (!opt.bindAddr.empty()) {
+        ok = svr.listen(opt.bindAddr, opt.port);
+    } else {
+        ok = svr.listen("::", opt.port);
+        if (!ok && !g_stop) {
+            logNotice("anchorbolt") << "IPv6 listen unavailable; falling back to IPv4";
+            ok = svr.listen("0.0.0.0", opt.port);
+        }
     }
     bool stoppedBySignal = g_stop.load();
     g_stop = true;

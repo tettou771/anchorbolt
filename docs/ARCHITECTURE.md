@@ -279,7 +279,13 @@ humans (and AIs) at the dashboard. Roles: **viewer** (read-only), **operator**
 (+ restart / update / control / alert-clear), **admin** (+ the settings page).
 This class *does* have an open mode: with no operator registered the dashboard
 is open (the bootstrap path, so you can reach the settings page to mint the
-first admin). With any operator registered, the dashboard requires login. The token rides an
+first admin). With any operator registered, the dashboard requires login.
+`serve --require-auth` removes the open mode: with no operator registered every
+call that needs a role is refused until one is created with
+`anchorbolt token operator new`. An `operators.json` that exists but cannot be
+read (corrupt, not a JSON object) always denies access, and is logged. Use
+`serve --bind <addr>` to listen on one interface only (both the HTTP port and
+the command channel), e.g. `--bind 127.0.0.1` behind a reverse proxy. The token rides an
 **HttpOnly cookie** (so `<img>` thumbnails authenticate too, which an
 `Authorization` header can't do), re-verified against the hash on every request —
 so revoking an operator locks them out on their next poll, no session table to

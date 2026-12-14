@@ -1,9 +1,11 @@
 #include "Token.h"
 #include "Sha.h"
 #include "DataDir.h"
+#include "FileUtil.h"
 
 #include <TrussC.h>
 
+#include <atomic>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -16,23 +18,42 @@ namespace fs = std::filesystem;
 
 namespace {
 
-Json loadRegistry(const fs::path& path) {
+// Three outcomes when reading a registry file. Missing is a normal state (a
+// fresh data dir has none yet); Bad means the file is there but cannot be
+// trusted (unreadable, not valid JSON, not a JSON object) — callers that guard
+// access treat that as "deny", never as "empty".
+enum class Reg { Missing, Ok, Bad };
+
+Reg loadRegistryEx(const fs::path& path, Json& out) {
+    out = Json::object();
+    error_code ec;
+    if (!fs::exists(path, ec)) return Reg::Missing;
     ifstream in(path);
-    if (!in) return Json::object();
-    try {
-        return Json::parse(in);
-    } catch (...) {
-        return Json::object();
+    if (!in) {
+        logError("anchorbolt") << "cannot read " << path.string();
+        return Reg::Bad;
     }
+    Json j = Json::parse(in, nullptr, false);
+    if (!j.is_object()) {
+        logError("anchorbolt") << path.string() << " is not a valid JSON object";
+        return Reg::Bad;
+    }
+    out = std::move(j);
+    return Reg::Ok;
 }
 
+// Lenient read for registries where an empty view is a safe fallback.
+Json loadRegistry(const fs::path& path) {
+    Json j;
+    loadRegistryEx(path, j);
+    return j;
+}
+
+// Atomic: a crash mid-write leaves the previous file intact.
 bool saveRegistry(const string& dataDir, const fs::path& path, const Json& j) {
     error_code ec;
     fs::create_directories(dataDir, ec);
-    ofstream out(path);
-    if (!out) return false;
-    out << j.dump(2) << "\n";
-    return true;
+    return fileutil::writeAtomic(path, j.dump(2) + "\n");
 }
 
 // Layout (v0.8.1): config/ holds what a human set up (kept on cleanup),
@@ -67,16 +88,22 @@ fs::path codesPath(const string& dataDir) {
 // On a legacy dir the same view is assembled from tokens.json + groups.json,
 // and writes are split back into them (so a new CLI beside an old serve stays
 // coherent until the serve migrates).
-Json loadApps(const string& dataDir) {
+// *bad is set when a registry file exists but cannot be read; writers refuse
+// to save over it (that would silently drop whatever it held).
+Json loadApps(const string& dataDir, bool* bad = nullptr) {
     if (newLayout(dataDir)) {
-        Json a = loadRegistry(fs::path(dataDir) / "config" / "apps.json");
-        return a.is_object() ? a : Json::object();
+        Json a;
+        if (loadRegistryEx(fs::path(dataDir) / "config" / "apps.json", a) == Reg::Bad && bad)
+            *bad = true;
+        return a;
     }
     Json out = Json::object();
-    Json tokens = loadRegistry(fs::path(dataDir) / "tokens.json");
+    Json tokens;
+    if (loadRegistryEx(fs::path(dataDir) / "tokens.json", tokens) == Reg::Bad && bad) *bad = true;
     for (auto& [id, h] : tokens.items())
         if (h.is_string()) out[id]["token"] = h;
-    Json groups = loadRegistry(fs::path(dataDir) / "groups.json");
+    Json groups;
+    if (loadRegistryEx(fs::path(dataDir) / "groups.json", groups) == Reg::Bad && bad) *bad = true;
     for (auto& [id, g] : groups.items())
         if (g.is_string() && !g.get<string>().empty()) out[id]["group"] = g;
     return out;
@@ -192,7 +219,9 @@ optional<string> resolveAgent(const string& dataDir, const string& tok) {
 }
 
 string mintAgent(const string& dataDir, const string& appId) {
-    Json apps = loadApps(dataDir);
+    bool bad = false;
+    Json apps = loadApps(dataDir, &bad);
+    if (bad) return "";
     string tok = mintToken("tc-");
     apps[appId]["token"] = sha::sha256Hex(tok);
     if (!saveApps(dataDir, apps)) return "";
@@ -200,7 +229,9 @@ string mintAgent(const string& dataDir, const string& appId) {
 }
 
 bool revokeAgent(const string& dataDir, const string& appId) {
-    Json apps = loadApps(dataDir);
+    bool bad = false;
+    Json apps = loadApps(dataDir, &bad);
+    if (bad) return false;
     if (!apps.contains(appId) || apps[appId].value("token", "").empty()) return false;
     apps[appId].erase("token");
     pruneAppEntry(apps, appId);   // keep the entry only if group/hidden remain
@@ -222,14 +253,28 @@ Json listAgents(const string& dataDir) {
 
 // --- operator tokens ---
 
+namespace {
+atomic<bool> g_requireAuth{false};
+}
+
+void setRequireAuth(bool on) { g_requireAuth = on; }
+
+// True means "the dashboard needs a login". Open mode (false) is only the
+// bootstrap state of a data dir with no operators.json (or an empty one), and
+// never when --require-auth is on. A registry that exists but cannot be read
+// counts as enabled: nobody can log in, so nothing is exposed.
 bool operatorsEnabled(const string& dataDir) {
-    Json t = loadRegistry(operatorsPath(dataDir));
-    return t.is_object() && !t.empty();
+    if (g_requireAuth) return true;
+    Json t;
+    Reg st = loadRegistryEx(operatorsPath(dataDir), t);
+    if (st == Reg::Bad) return true;
+    return !t.empty();
 }
 
 optional<Operator> verifyOperator(const string& dataDir, const string& tok) {
     if (tok.empty()) return nullopt;
-    Json ops = loadRegistry(operatorsPath(dataDir));
+    Json ops;
+    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return nullopt;  // fail closed
     string hash = sha::sha256Hex(tok);
     // Direct operator token.
     for (auto& [name, entry] : ops.items()) {
@@ -328,7 +373,8 @@ bool inScope(const Operator& op, const string& appId, const string& group) {
 string mintOperator(const string& dataDir, const string& name,
                     const string& role, const vector<string>& scope) {
     if (!validRole(role)) return "";
-    Json ops = loadRegistry(operatorsPath(dataDir));
+    Json ops;
+    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return "";
     string tok = mintToken("op-");
     Json entry = {{"role", role},
                   {"hash", sha::sha256Hex(tok)},
@@ -343,24 +389,26 @@ string mintOperator(const string& dataDir, const string& name,
 }
 
 bool revokeOperator(const string& dataDir, const string& name) {
-    Json ops = loadRegistry(operatorsPath(dataDir));
+    Json ops;
+    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return false;
     if (!ops.contains(name)) return false;
     ops.erase(name);
-    saveRegistry(dataDir, operatorsPath(dataDir), ops);
-    return true;
+    return saveRegistry(dataDir, operatorsPath(dataDir), ops);
 }
 
 // Re-mint an existing operator's token, keeping its role + scope unchanged (so a
 // recovery can't accidentally change the role). Empty if the operator is unknown.
 string renewOperator(const string& dataDir, const string& name) {
-    Json ops = loadRegistry(operatorsPath(dataDir));
+    Json ops;
+    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return "";
     if (!ops.contains(name) || !ops[name].is_object()) return "";
     return mintOperator(dataDir, name, ops[name].value("role", "viewer"), scopeVec(ops[name]));
 }
 
 bool setOperatorScope(const string& dataDir, const string& name,
                       const vector<string>& scope) {
-    Json ops = loadRegistry(operatorsPath(dataDir));
+    Json ops;
+    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return false;
     if (!ops.contains(name) || !ops[name].is_object()) return false;
     if (scope.empty()) ops[name].erase("scope");
     else ops[name]["scope"] = scope;
@@ -400,7 +448,9 @@ string groupOf(const string& dataDir, const string& appId) {
 }
 
 bool setGroup(const string& dataDir, const string& appId, const string& group) {
-    Json apps = loadApps(dataDir);
+    bool bad = false;
+    Json apps = loadApps(dataDir, &bad);
+    if (bad) return false;
     if (group.empty()) {
         if (apps.contains(appId) && apps[appId].is_object()) apps[appId].erase("group");
         pruneAppEntry(apps, appId);
@@ -413,7 +463,9 @@ bool setGroup(const string& dataDir, const string& appId, const string& group) {
 // --- hidden flag (wall visibility; admin-set, so it lives in config) ---
 
 bool setHidden(const string& dataDir, const string& appId, bool hidden) {
-    Json apps = loadApps(dataDir);
+    bool bad = false;
+    Json apps = loadApps(dataDir, &bad);
+    if (bad) return false;
     if (hidden) {
         apps[appId]["hidden"] = true;
     } else {
