@@ -1,4 +1,5 @@
 #include "Sink.h"
+#include "JsonSafe.h"
 
 #include <tcxCurl.h>
 
@@ -45,6 +46,37 @@ void replaceAll(string& s, const string& key, const string& val) {
     }
 }
 
+bool hasCtl(const string& v) {
+    return v.find_first_of("\r\n") != string::npos;
+}
+
+// http:// or https:// only (case-insensitive scheme), no whitespace/control
+// characters anywhere in the URL.
+bool isHttpUrl(const string& url) {
+    if (url.size() > 2048) return false;
+    string head = url.substr(0, 8);
+    for (char& c : head) c = (char)tolower((unsigned char)c);
+    if (head.rfind("https://", 0) != 0 && head.rfind("http://", 0) != 0) return false;
+    for (unsigned char c : url)
+        if (c <= 0x20 || c == 0x7f) return false;
+    return true;
+}
+
+// `rel` resolved against `base`, only if it stays inside base.
+optional<fs::path> insideDir(const fs::path& base, const string& rel) {
+    fs::path r(rel);
+    if (rel.empty() || r.is_absolute() || r.has_root_name() || r.has_root_directory())
+        return nullopt;
+    error_code ec;
+    fs::path b = fs::weakly_canonical(base, ec);
+    if (ec) return nullopt;
+    fs::path f = fs::weakly_canonical(b / r, ec);
+    if (ec) return nullopt;
+    fs::path relToBase = f.lexically_relative(b);
+    if (relToBase.empty() || *relToBase.begin() == "..") return nullopt;
+    return f;
+}
+
 string hostOf(const string& url) {
     size_t start = url.find("://");
     start = (start == string::npos) ? 0 : start + 3;
@@ -70,24 +102,36 @@ vector<SinkConfig> parseSinks(const Json& arr, const fs::path& configDir) {
     for (auto& j : arr) {
         if (!j.is_object()) continue;
         SinkConfig c;
-        string preset = j.value("preset", "");
+        string preset = jsafe::str(j, "preset");
 
         // The webhook URL is effectively a secret (anyone holding it can post
         // to the channel) — same escape hatches as the agent token: inline
         // url, urlEnv (env var name), or urlFile (path next to the config).
-        c.url = j.value("url", "");
-        if (c.url.empty() && j.contains("urlEnv")) {
-            if (const char* v = getenv(j["urlEnv"].get<string>().c_str())) c.url = v;
+        c.url = jsafe::str(j, "url");
+        if (c.url.empty() && !jsafe::str(j, "urlEnv").empty()) {
+            if (const char* v = getenv(jsafe::str(j, "urlEnv").c_str())) c.url = v;
         }
-        if (c.url.empty() && j.contains("urlFile")) {
-            fs::path f = configDir / fs::path(j["urlFile"].get<string>());
-            ifstream in(f);
-            if (in) getline(in, c.url);
-            while (!c.url.empty() && (c.url.back() == '\r' || c.url.back() == ' '))
-                c.url.pop_back();
+        if (c.url.empty() && !jsafe::str(j, "urlFile").empty()) {
+            // The file must live inside the config dir (no absolute paths, no
+            // ".." escapes).
+            if (auto f = insideDir(configDir, jsafe::str(j, "urlFile"))) {
+                ifstream in(*f);
+                if (in) getline(in, c.url);
+                while (!c.url.empty() && (c.url.back() == '\r' || c.url.back() == ' '))
+                    c.url.pop_back();
+            } else {
+                logWarning("anchorbolt") << "sink skipped: urlFile must be a relative path "
+                                            "inside the config directory (preset '" << preset << "')";
+                continue;
+            }
         }
         if (c.url.empty()) {
             logWarning("anchorbolt") << "sink skipped: no url (preset '" << preset << "')";
+            continue;
+        }
+        if (!isHttpUrl(c.url)) {
+            logWarning("anchorbolt") << "sink skipped: url must be http:// or https:// (preset '"
+                                     << preset << "')";
             continue;
         }
 
@@ -106,12 +150,12 @@ vector<SinkConfig> parseSinks(const Json& arr, const fs::path& configDir) {
                                      << "' unknown; treating as generic";
         }
         // Explicit keys override whatever the preset filled in.
-        c.method      = j.value("method", c.method);
-        c.contentType = j.value("contentType", c.contentType);
-        c.bodyTemplate = j.value("body", c.bodyTemplate);
-        c.intervalSec = j.value("interval", c.intervalSec);
+        c.method      = jsafe::str(j, "method", c.method);
+        c.contentType = jsafe::str(j, "contentType", c.contentType);
+        c.bodyTemplate = jsafe::str(j, "body", c.bodyTemplate);
+        c.intervalSec = (int)jsafe::i64(j, "interval", c.intervalSec);
         if (j.contains("events") && j["events"].is_array()) {
-            for (auto& e : j["events"]) c.events.push_back(e.get<string>());
+            for (auto& e : j["events"]) if (e.is_string()) c.events.push_back(e.get<string>());
         }
         if (j.contains("scope") && j["scope"].is_array()) {
             for (auto& s : j["scope"]) if (s.is_string()) c.scope.push_back(s.get<string>());
@@ -124,6 +168,57 @@ vector<SinkConfig> parseSinks(const Json& arr, const fs::path& configDir) {
         out.push_back(std::move(c));
     }
     return out;
+}
+
+string validateApiSink(const Json& j, const Json* existing) {
+    if (!j.is_object()) return "each sink must be an object";
+    // A row identical to one already saved is kept as it is: the dashboard
+    // sends the whole list back on every save, including entries that were
+    // written by hand in the config file.
+    if (existing && existing->is_array())
+        for (const auto& e : *existing)
+            if (e == j) return "";
+
+    for (auto it = j.begin(); it != j.end(); ++it) {
+        if (it.key() == "urlFile" || it.key() == "urlEnv")
+            return "urlFile / urlEnv can only be set in the config file";
+        const Json& v = it.value();
+        if (v.is_string() && hasCtl(v.get<string>()) && it.key() != "body")
+            return "'" + it.key() + "' must not contain line breaks";
+        if (v.is_array()) {
+            for (const auto& x : v)
+                if (x.is_string() && hasCtl(x.get<string>()))
+                    return "'" + it.key() + "' must not contain line breaks";
+        }
+    }
+
+    if (!j.contains("url") || !j["url"].is_string() || !isHttpUrl(j["url"].get<string>()))
+        return "url must be an http:// or https:// address";
+
+    if (j.contains("method")) {
+        if (!j["method"].is_string()) return "method must be GET or POST";
+        string m = j["method"].get<string>();
+        if (m != "GET" && m != "POST") return "method must be GET or POST";
+    }
+    if (j.contains("contentType")) {
+        if (!j["contentType"].is_string()) return "unsupported contentType";
+        string ct = j["contentType"].get<string>();
+        if (ct != "application/json" && ct != "text/plain" &&
+            ct != "application/x-www-form-urlencoded")
+            return "contentType must be application/json, text/plain or "
+                   "application/x-www-form-urlencoded";
+    }
+    for (const char* k : {"body", "preset"})
+        if (j.contains(k) && !j[k].is_string()) return string("'") + k + "' must be a string";
+    for (const char* k : {"events", "scope"}) {
+        if (!j.contains(k)) continue;
+        if (!j[k].is_array()) return string("'") + k + "' must be an array of strings";
+        for (const auto& x : j[k])
+            if (!x.is_string()) return string("'") + k + "' must be an array of strings";
+    }
+    if (j.contains("interval") && !j["interval"].is_number_integer())
+        return "interval must be a whole number";
+    return "";
 }
 
 Notifier::Notifier(vector<SinkConfig> sinks, string appId) : appId_(std::move(appId)) {
