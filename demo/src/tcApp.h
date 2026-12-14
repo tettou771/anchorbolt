@@ -6,7 +6,7 @@ using namespace tc;
 
 // Demo installation for anchorbolt development: publishes custom ops status
 // (string status, numeric graphs, a fake camera image) via the mcp::status /
-// mcp::graph / mcp::statusImage convention, and draws an animated scene so
+// mcp::statusGraph / mcp::statusImage convention, and draws an animated scene so
 // thumbnails visibly change.
 class tcApp : public App {
 public:
@@ -16,9 +16,9 @@ public:
 
     // Mouse handlers so remote control (live-view input injection) is visible:
     // the cursor leaves a fading trail and clicks drop a ripple.
-    void mouseMoved(Vec2 pos) override;
-    void mouseDragged(Vec2 pos, int button) override;
-    void mousePressed(Vec2 pos, int button) override;
+    void mouseMoved(const MouseMoveEventArgs& e) override;
+    void mouseDragged(const MouseDragEventArgs& e) override;
+    void mousePressed(const MouseEventArgs& e) override;
 
 private:
     Pixels makeCamFrame();
