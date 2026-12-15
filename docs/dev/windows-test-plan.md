@@ -62,16 +62,18 @@ profile, user Path and `.trussc` are fresh. VS and git are shared machine-wide.
 
 ## B. Installer
 
-Use `$env:ANCHORBOLT_JOBS = '4'` in every run (memory). Note: the trusscli
-build (`tools\build_win.bat`) has no jobs option and uses all cores; record
-peak memory if you can (Task Manager) during that step.
+Use `$env:ANCHORBOLT_JOBS = '2'` in every run (memory). It reaches both
+builds: `tools\build_win.bat --jobs 2` for trusscli and `trusscli build -j 2`
+for anchorbolt. Record the free memory before and the lowest value during
+each build. The first run stopped here for lack of memory: at that time
+`build_win.bat` had no jobs option and compiled with every core.
 
 1. Help: `powershell -ExecutionPolicy Bypass -File .\install.ps1 -Help` ->
    usage printed, exit 0. Then without `-ExecutionPolicy Bypass`:
    `.\install.ps1 -Help` -> expected: blocked by execution policy (record the
    message; this is the documented reason for `-ExecutionPolicy Bypass`).
 2. First run, as a file, interactive (answer the questions by hand):
-   `$env:ANCHORBOLT_JOBS='4'; powershell -ExecutionPolicy Bypass -File .\install.ps1; "exit=$LASTEXITCODE"`
+   `$env:ANCHORBOLT_JOBS='2'; powershell -ExecutionPolicy Bypass -File .\install.ps1; "exit=$LASTEXITCODE"`
    Record: total time; time of the TrussC clone, the trusscli build and the
    anchorbolt build (the `==>` lines mark the steps); every question asked and
    what you answered; the "Visual Studio <version>: <path>" line (expected the
@@ -98,7 +100,7 @@ peak memory if you can (Task Manager) during that step.
    (console subsystem) and return 0.
 5. Re-run, piped, yes to all, to check that a re-run is safe and the piped
    form works. Serve the local file to `iex` the same way `irm` would:
-   `$env:ANCHORBOLT_YES='1'; $env:ANCHORBOLT_JOBS='4'; Get-Content -Raw .\install.ps1 | iex`
+   `$env:ANCHORBOLT_YES='1'; $env:ANCHORBOLT_JOBS='2'; Get-Content -Raw .\install.ps1 | iex`
    Expected: "Updating TrussC in ..." and "Updating anchorbolt in ..." (no
    re-clone), "trusscli found: ...\anchorbolt\TrussC\tools\trusscli\bin\trusscli.exe"
    (now on Path, so the build_win.bat step is skipped), "Path: already set

@@ -26,10 +26,11 @@
 #   TRUSSC_REPO       TrussC repository       (default https://github.com/TrussC-org/TrussC)
 #   TRUSSC_REF        branch / tag to build   (default main)
 #   ANCHORBOLT_YES    1 = answer yes to every question
-#   ANCHORBOLT_JOBS   at most N compile jobs for the anchorbolt build
-#                     ("trusscli build -j N"; default: trusscli decides).
-#                     The trusscli build itself (tools\build_win.bat) has no
-#                     jobs option and uses all cores.
+#   ANCHORBOLT_JOBS   at most N compile jobs, for both builds
+#                     ("tools\build_win.bat --jobs N" and "trusscli build -j N").
+#                     Default: each picks a number from the free memory
+#                     (about 1.5 GiB per job). A TrussC too old to have
+#                     these options ignores the value, with a note.
 #
 # With irm | iex, set the variables first, e.g.
 #   $env:ANCHORBOLT_YES = '1'; irm <url> | iex
@@ -259,7 +260,16 @@ function Install-AnchorBolt {
             $lines += 'where cl >nul 2>nul || (echo vcvarsall.bat did not put cl.exe on PATH & exit /b 1)'
             $lines += 'where cmake >nul 2>nul || (echo no cmake on PATH: add "C++ CMake tools for Windows" in the Visual Studio Installer & exit /b 1)'
         }
-        $lines += 'call "%AB_BUILD_WIN%" < nul'
+        # $Jobs is digits only (checked above), so it can go into the .cmd text.
+        $batJobs = ''
+        if ($Jobs) {
+            if (Select-String -LiteralPath $bat -SimpleMatch -Quiet -Pattern '--jobs') {
+                $batJobs = " --jobs $Jobs"
+            } else {
+                Note "this TrussC's build_win.bat has no --jobs option; ANCHORBOLT_JOBS=$Jobs is ignored for the trusscli build"
+            }
+        }
+        $lines += ('call "%AB_BUILD_WIN%"' + $batJobs + ' < nul')
         $lines += 'exit /b %ERRORLEVEL%'
         [IO.File]::WriteAllText($cmdFile, (($lines -join "`r`n") + "`r`n"), [Text.Encoding]::ASCII)
         $env:AB_VCVARS = $vcvars
