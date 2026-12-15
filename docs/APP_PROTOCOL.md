@@ -126,6 +126,13 @@ A `tools/call` reply carries MCP **content blocks** in
 A transport failure, a non-200, or a reply that doesn't parse all count the
 same way: as a **miss** on the watchdog clock.
 
+**Multi-window apps.** TrussC answers a window-scoped tool called without a
+`window` argument, while more than one window is open, with an MCP error
+(`isError: true`) that lists the open window IDs. The supervisor then retries
+that call with `window` set to the first listed ID and remembers the choice
+for later calls (it logs a warning when it picks). A `window` you pass
+yourself is never overridden.
+
 ---
 
 ## Tool contracts
