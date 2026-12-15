@@ -9,6 +9,7 @@
 #include "Start.h"
 #include "Serve.h"
 #include "Token.h"
+#include "Deploy.h"
 #include "Version.h"
 
 #include <algorithm>
@@ -29,6 +30,8 @@ static void printHelp(bool verbose) {
             "  anchorbolt start [-p <path>] [options]   supervise an app on this machine (venue)\n"
             "  anchorbolt serve [options]               fleet server: dashboard + ingest + control\n"
             "  anchorbolt token agent|operator ...      mint/revoke tokens (server side)\n"
+            "  anchorbolt deploy <repo-url> [dir]       clone + build an app on this machine (venue)\n"
+            "  anchorbolt where                         list what anchorbolt keeps on this machine\n"
             "\n"
             "COMMON START OPTIONS\n"
             "  -p <path>          app to supervise: project dir, .app bundle, or binary (default: cwd)\n"
@@ -191,6 +194,12 @@ int main(int argc, char* argv[]) {
     }
     if (cmd == "approvals") {
         return cmdApprovals(vector<string>(args.begin() + 1, args.end()));
+    }
+    if (cmd == "deploy") {
+        return cmdDeploy(vector<string>(args.begin() + 1, args.end()));
+    }
+    if (cmd == "where") {
+        return cmdWhere(vector<string>(args.begin() + 1, args.end()));
     }
 
     cerr << "anchorbolt: unknown command '" << cmd << "'\n" << endl;

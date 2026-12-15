@@ -14,6 +14,7 @@
 - [8. 6桁のコードでアプリをペアリングする](#8-6桁のコードでアプリをペアリングする)
 - [9. AI オペレーションと承認キュー](#9-ai-オペレーションと承認キュー)
 - [10. サービスとして常駐させる](#10-サービスとして常駐させる)
+- [11. 新しい会場マシンをセットアップする](#11-新しい会場マシンをセットアップする)
 
 以降、`myApp` はあなたの TrussC アプリを指します——プロジェクトディレクトリ、`.app` バンドル、あるいは素のバイナリのいずれでも構いません。
 
@@ -237,3 +238,57 @@ anchorbolt approvals deny            # pending が1件だけなら id は省略�
 ログはデフォルトでプラットフォーム慣例の場所に出力されます（macOS では `~/Library/Logs/anchorbolt/<id>/`、Linux では `$XDG_STATE_HOME/anchorbolt/<id>/`、Windows では `%LOCALAPPDATA%\anchorbolt\<id>\`）——これは launchd/systemd 下で作業ディレクトリが `/` になっても問題ありません。`anchorbolt start` を launchd の plist か systemd のユニットで包めば完成です。AnchorBolt がアプリの面倒を見て、launchd/systemd が AnchorBolt の面倒を見ます。
 
 すべてのフラグについては `anchorbolt --help` を実行してください。この裏側の設計については、[Architecture ドキュメント](ARCHITECTURE.ja.md)を読んでください。
+
+---
+
+## 11. 新しい会場マシンをセットアップする
+
+ここまでのステップは、アプリがすでに会場マシンにある前提でした。まっさらな Linux マシン（Debian/Ubuntu）——新しいミニ PC、レンタルのマシンなど——なら、2つのコマンドでそこまで持っていけます。
+
+**AnchorBolt をインストールする：**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/install.sh | bash
+```
+
+すべてホームディレクトリ内でソースからビルドされます：TrussC と `trusscli`（PATH 上にすでに `trusscli` があればスキップ）、そして AnchorBolt 本体を `~/.local/share/anchorbolt` に置き、`anchorbolt` と `trusscli` を `~/.local/bin` にリンクします。sudo は足りないシステムパッケージ（git、コンパイラ、`ssh-keygen`、TrussC の開発用ライブラリ）のインストールにだけ使われ、その前にスクリプトが確認を求めます。すべての質問に yes で答えるには、`bash` の代わりに `bash -s -- -y` で実行します。
+
+**アプリをデプロイする：**
+
+```bash
+anchorbolt deploy git@github.com:you/myApp.git
+```
+
+アプリを `./myApp` にクローンし、プロジェクトが固定している TrussC のバージョンとアドオンを取得して、`trusscli build --release --yes` でビルドします——後でダッシュボードの **Update** ボタンが実行するのと同じビルドです（ステップ7）。`--ref <ref>` でブランチ・タグ・コミットをチェックアウトでき、`--no-build` ならクローンだけ行います。
+
+SSH の URL の場合、`deploy` はこのマシン上にこのリポジトリ用の鍵ペアを作り、公開鍵を表示します。それをリポジトリの **Deploy key** として登録し（GitHub なら *Settings → Deploy keys → Add deploy key*、*Allow write access* はオフのまま）、Enter を押します。この鍵は読み取り専用で、このマシンだけのものです：リポジトリから削除すれば、このマシンだけが切り離され、他には影響しません。クローンはこの鍵を使い続けるよう設定されるので、リモートアップデートの pull もこの鍵で行われます。ターミナルが無い場合（スクリプトから実行した場合など）、`deploy` は鍵を表示して終了ステータス 2 で終わります——鍵を登録して、同じコマンドをもう一度実行してください。HTTPS の公開リポジトリなら鍵は要りません。
+
+クローンの後で `deploy` が止まった場合（ビルドエラー、Ctrl+C など）は、原因を直して同じコマンドをもう一度実行します。既存のクローンで続きを行います：fetch し、fast-forward して、ビルドします。
+
+**アプリのビルド対象を固定する。** 次の2つのファイルをアプリと一緒にコミットしておけば、どのマシンでも同じものがビルドされます：
+
+- `.trussc-version` — TrussC のバージョンを書いた1行、例：`v0.9.1`
+- `addons.make` — 1行に1アドオン。別リポジトリのアドオンは `owner/name@ref` と書きます
+
+```
+# addons.make
+tcxOsc
+someone/tcxSomething@v1.2.0
+```
+
+**起動する**には、ダッシュボードで発行したペアリングコード（ステップ8）を使います：
+
+```bash
+cd myApp && anchorbolt start --server https://ops.example.com --pair 483201
+```
+
+**このマシンに AnchorBolt が置いたものを見る：** `anchorbolt where` は、このマシン上で書き込んだ場所をすべて一覧表示します——ペアリング済みの ID（トークンファイル）、ログディレクトリ、Deploy key、そしてサーバーなら serve のポインタ。
+
+### レンタルしたマシンを返却する
+
+1. AnchorBolt を止め（systemd のユニットを作っていればそれも）、アプリのフォルダを削除する。
+2. リポジトリの設定から Deploy key を削除する。
+3. ダッシュボード（歯車アイコン →**Apps** タブ → その行の revoke ボタン）、またはサーバー上で `anchorbolt token agent revoke <app-id>` を実行して、アプリのトークンを失効させる。
+4. `anchorbolt where` が表示する state ディレクトリ（デフォルトは `~/.local/state/anchorbolt`）を削除する。インストーラーを使った場合は、`~/.local/share/anchorbolt`、`~/.local/bin` 内の `anchorbolt` と `trusscli` のリンク、TrussC のキャッシュ `~/.trussc` と `~/.cache/trusscli` も削除する。最初の SSH クローンでリポジトリのホストが `~/.ssh/known_hosts` に追加されている点にも注意。
+
+これらの手順で消えるのは、AnchorBolt と deploy が決まった場所に置いたものです。アプリが別の場所に書いたファイル、シェルの履歴、システムログは対象外です。完全に保証するには OS の再インストールが必要です。

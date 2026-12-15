@@ -36,6 +36,10 @@ anchorbolt start -p myApp --server https://ops.example.com
 
 # on your server — the dashboard everyone looks at
 anchorbolt serve
+
+# on a fresh venue machine — clone + build the app from its repository
+anchorbolt deploy git@github.com:you/myApp.git
+anchorbolt where     # what AnchorBolt keeps on this machine
 ```
 
 ローカルの自動再起動だけで十分なアプリは、`--server` をまるごと省略できます——スーパーバイザーは単体でも問題なく動きます。

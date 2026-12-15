@@ -15,6 +15,7 @@ time. Every command is copy-pasteable; stop wherever your needs are met.
 - [8. Pair an app with a 6-digit code](#8-pair-an-app-with-a-6-digit-code)
 - [9. AI operations and the approval queue](#9-ai-operations-and-the-approval-queue)
 - [10. Run it as a service](#10-run-it-as-a-service)
+- [11. Set up a fresh venue machine](#11-set-up-a-fresh-venue-machine)
 
 Throughout, `myApp` means your TrussC app — a project directory, a `.app`
 bundle, or a plain binary.
@@ -318,3 +319,92 @@ AnchorBolt handles the app, launchd/systemd handles AnchorBolt.
 
 For every flag, run `anchorbolt --help`. For the design behind all this, read
 the [Architecture doc](ARCHITECTURE.md).
+
+---
+
+## 11. Set up a fresh venue machine
+
+The steps above assume the app is already on the venue machine. On a fresh
+Linux machine (Debian/Ubuntu) — a new mini PC, a rented one — two commands
+get it there.
+
+**Install AnchorBolt:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/install.sh | bash
+```
+
+Everything is built from source in your home directory: TrussC and `trusscli`
+(skipped when a `trusscli` is already on PATH) and AnchorBolt itself, under
+`~/.local/share/anchorbolt`, with `anchorbolt` and `trusscli` linked into
+`~/.local/bin`. sudo is used only to install missing system packages (git, a
+compiler, `ssh-keygen`, TrussC's development libraries), and the script asks
+before it does. To answer yes to every question, run it with
+`bash -s -- -y` instead of `bash`.
+
+**Deploy the app:**
+
+```bash
+anchorbolt deploy git@github.com:you/myApp.git
+```
+
+This clones the app into `./myApp`, fetches the TrussC version and addons the
+project pins, and builds it with `trusscli build --release --yes` — the same
+build the dashboard's **Update** button runs later (step 7). `--ref <ref>`
+checks out a branch, tag or commit; `--no-build` only clones.
+
+For an SSH URL, `deploy` creates a key pair for this repository on this
+machine and prints the public half. Add it to the repository as a **deploy
+key** (on GitHub: *Settings → Deploy keys → Add deploy key*, with *Allow write
+access* left off) and press Enter. The key is read-only and belongs to this
+machine alone: removing it from the repository cuts off this machine and
+nothing else. The clone is configured to keep using it, so remote updates pull
+with it too. Without a terminal (from a script, say), `deploy` prints the key
+and exits with status 2 — add the key and run the same command again. A
+public repository over HTTPS needs no key.
+
+If `deploy` stops after the clone — a build error, Ctrl+C — fix the cause and
+run the same command again. It continues in the existing clone: fetches,
+fast-forwards, and builds.
+
+**Pin what the app builds against.** Commit these two files with the app so
+every machine builds the same thing:
+
+- `.trussc-version` — one line naming the TrussC version, e.g. `v0.9.1`
+- `addons.make` — one addon per line; an addon from another repository is
+  written `owner/name@ref`
+
+```
+# addons.make
+tcxOsc
+someone/tcxSomething@v1.2.0
+```
+
+**Start it** with a pairing code from the dashboard (step 8):
+
+```bash
+cd myApp && anchorbolt start --server https://ops.example.com --pair 483201
+```
+
+**See what AnchorBolt keeps here:** `anchorbolt where` lists every place it
+has written on this machine — paired identities (token files), log
+directories, deploy keys, and on a server the serve pointer.
+
+### Returning a rented machine
+
+1. Stop AnchorBolt (and its systemd unit, if you made one) and delete
+   the app folder.
+2. Remove the deploy key from the repository's settings.
+3. Revoke the app's token on the dashboard (gear icon → **Apps** tab → the
+   revoke button on its row), or on the server with
+   `anchorbolt token agent revoke <app-id>`.
+4. Delete the state directory `anchorbolt where` shows
+   (`~/.local/state/anchorbolt` by default). If you used the installer, also
+   delete `~/.local/share/anchorbolt`, the `anchorbolt` and `trusscli` links
+   in `~/.local/bin`, and TrussC's caches in `~/.trussc` and
+   `~/.cache/trusscli`. The first SSH clone also added the repository host to
+   `~/.ssh/known_hosts`.
+
+These steps remove what AnchorBolt and the deploy put in known places. Files
+the app wrote elsewhere, shell history and system logs are not covered; a full
+guarantee needs an OS reinstall.
