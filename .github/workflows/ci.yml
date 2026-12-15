@@ -137,3 +137,23 @@ jobs:
           if grep -Fq 'app unresponsive; restarting' "$work/supervisor.log"; then exit 1; fi
           echo 'SIGTERM: anchorbolt exited 0; supervised child stopped'
           SMOKE
+
+      - name: Linux deploy smoke
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="$PWD/bin/anchorbolt"
+          work=$(mktemp -d "$PWD/build-ci/deploy.XXXXXX")
+          export XDG_STATE_HOME="$work/state"
+          "$binary" where
+          # A tiny app repository; deploy only clones it (CI has no trusscli).
+          git init -q "$work/src/app"
+          echo v0.9.1 > "$work/src/app/.trussc-version"
+          git -C "$work/src/app" add .trussc-version
+          git -C "$work/src/app" -c user.name=ci -c user.email=ci@example.invalid commit -q -m app
+          "$binary" deploy --no-build "file://$work/src/app" "$work/venue/app"
+          test -f "$work/venue/app/.trussc-version"
+          # A rerun continues in the existing clone instead of refusing.
+          "$binary" deploy --no-build "file://$work/src/app" "$work/venue/app"
+          echo 'deploy --no-build: clone created and reused'
