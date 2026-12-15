@@ -88,7 +88,8 @@ struct StartOptions {
     string token;                // agent token (--token > ANCHORBOLT_TOKEN > tokenFile > pair file)
     string pairCode;             // --pair <code>: redeem for id+token, then persist
     string configPath;           // config file that was loaded (empty = none)
-    int    thumbIntervalSec = 30;    // 0 = never push screenshots
+    int    thumbIntervalSec = 30;    // 0 = never push on a timer (a look on
+                                     // request still works; see noScreenshots)
     int    thumbWidth = 512;
     int    thumbQuality = 75;
     int    wsPort = 0;           // command channel port (0 = server port + 1)
@@ -99,6 +100,10 @@ struct StartOptions {
                                  // (default: allowed for operators). Control needs
                                  // no flag — a tool exists only if the app
                                  // registered it (setToolLevel(Control)).
+    bool   noScreenshots = false; // --no-screenshots: this venue sends no images
+                                  // at all — no thumbnails / status images, live
+                                  // view and relayed image tool calls refused.
+                                  // Enforced here; the server only mirrors it.
     bool   updateCustom = false; // config overrode the pipeline (no smart skip)
     vector<SinkConfig> sinks;    // outbound notifications (config "sinks" array)
     vector<string> updateCmds = {// remote-update pipeline, run in projectDir;
@@ -321,6 +326,26 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
                              << (pick == ids.front() ? " (first listed)" : " (as before)");
     return retry.out;
 }
+
+// App tools that read pixels (screen, Fbos, status images) or write captures
+// to disk. With --no-screenshots the command channel refuses these by name
+// BEFORE calling the app, so the app never reads its screen for us. Metadata
+// tools (tc_list_images, tc_list_fbos, tc_get_status) stay allowed, and so
+// does tc_stop_recording (stopping is always fine).
+bool isImageTool(const string& name) {
+    static const set<string> kImageTools = {
+        "tc_get_screenshot",    // screen as PNG/JPEG
+        "tc_save_screenshot",   // screen to a file
+        "tc_get_status_image",  // app-registered status images
+        "tc_get_stencil",       // Fbo stencil as PNG
+        "tc_analyze_image",     // pixel values (pixel/grid/line ops), optional capture file
+        "tc_start_recording",   // screen to a video file
+    };
+    return kImageTools.count(name) > 0;
+}
+
+const char* const kNoScreenshotsError =
+    "this app does not send screenshots (--no-screenshots at the venue)";
 
 // Decode standard base64 (tc_get_screenshot ships its images this way; core has
 // toBase64 but no decoder yet). Skips padding and whitespace.
@@ -947,6 +972,7 @@ private:
     // while already streaming only refreshes params + the keepalive stamp —
     // the server re-sends live_start every few seconds as a heartbeat.
     void startLive() {
+        if (opt_.noScreenshots) return;             // never stream (see live_start)
         if (liveRunning_.exchange(true)) return;   // already streaming
         if (liveThread_.joinable()) liveThread_.join();  // reap a finished run
         eventLog(logDir_, "live stream started (fps " + to_string(liveFps_.load()) +
@@ -972,14 +998,29 @@ private:
     // TEXT frames, not binary: WsHub (serve) only decodes text, and
     // websocket::Client::send(vector) actually emits a TEXT opcode regardless —
     // so raw binary would arrive mislabeled. The screenshot tool already hands
-    // us base64, so we forward it verbatim (no decode/re-encode). Failed polls
-    // (app restarting/dead) just skip a frame; this never touches the
-    // supervision loop's client.
+    // us base64, so we forward it verbatim (no decode/re-encode). This never
+    // touches the supervision loop's client.
+    //
+    // Failures back off. A hidden/occluded window fails at once, and a window
+    // that renders no frame fails only after ~5 s while holding one of the
+    // app's few MCP worker threads. Polling at the requested fps through that
+    // would just keep the app's workers busy for nothing, so after
+    // kLiveFailsBeforeBackoff misses in a row we poll once per kLiveBackoff
+    // (counted from the END of the failed call) until a frame succeeds; the
+    // state change is logged once each way. Requests are strictly sequential
+    // on this one thread, and the read timeout is longer than the app's own
+    // 5 s capture timeout so we never give up on a call the app is still
+    // working on and stack a second one behind it.
+    static constexpr int kLiveFailsBeforeBackoff = 3;
+    static constexpr chrono::seconds kLiveBackoff{5};
+
     void liveLoop() {
         httplib::Client cli(kAppMcpHost, opt_.port);
         cli.set_connection_timeout(2, 0);
-        cli.set_read_timeout(3, 0);
+        cli.set_read_timeout(7, 0);
         bool idle = false;
+        int fails = 0;
+        bool backoff = false;
         while (liveRunning_ && !g_stop) {
             auto frameStart = chrono::steady_clock::now();
             // Auto-stop: the browser's polling keeps live_start flowing; 10s of
@@ -992,14 +1033,32 @@ private:
             Json args = {{"format", "jpg"},
                          {"width", liveWidth_.load()},
                          {"quality", liveQuality_.load()}};
+            bool ok = false;
             if (auto t = callTool(cli, "tc_get_screenshot", args)) {
                 if (t->contains("data") && (*t)["data"].is_string()) {
                     wsSend(dumpSafe(Json{{"type", "frame"}, {"data", (*t)["data"]}}));
+                    ok = true;
                 }
             }
-            // Pace to the target fps, sleeping in slices so stop stays snappy.
-            auto until = frameStart + chrono::duration_cast<chrono::steady_clock::duration>(
-                                          chrono::duration<double>(1.0 / fps));
+            if (ok) {
+                fails = 0;
+                if (backoff) {
+                    backoff = false;
+                    logNotice("anchorbolt") << "live view: screenshots work again; back to "
+                                            << fps << " fps";
+                }
+            } else if (++fails >= kLiveFailsBeforeBackoff && !backoff) {
+                backoff = true;
+                logWarning("anchorbolt") << "live view: " << fails
+                                         << " screenshot failures in a row (window hidden or not rendering?);"
+                                         << " retrying every " << kLiveBackoff.count() << "s";
+            }
+            // Pace to the target fps (or the backoff period), sleeping in
+            // slices so stop stays snappy.
+            auto until = backoff
+                ? chrono::steady_clock::now() + kLiveBackoff
+                : frameStart + chrono::duration_cast<chrono::steady_clock::duration>(
+                                   chrono::duration<double>(1.0 / fps));
             while (liveRunning_ && !g_stop && chrono::steady_clock::now() < until) {
                 this_thread::sleep_for(chrono::milliseconds(10));
             }
@@ -1108,14 +1167,31 @@ private:
                 // setToolLevel(Control)), so the app's own MCP surface IS the
                 // control opt-in. The server side already restricts this to the
                 // operator role.
-                if (auto r = callTool(cli, tool, jsafe::object(m, "args"))) {
-                    reply["ok"] = true;
-                    reply["result"] = *r;
+                if (opt_.noScreenshots && isImageTool(tool)) {
+                    // Refused by name before the app is asked: no pixels read.
+                    reply["ok"] = false;
+                    reply["error"] = kNoScreenshotsError;
+                } else if (auto r = callTool(cli, tool, jsafe::object(m, "args"))) {
+                    // Catch-all for tools not on the list (e.g. an app's own
+                    // tool that returns an image block): withhold the image.
+                    if (opt_.noScreenshots && r->is_object() && r->contains("mimeType") &&
+                        r->contains("data")) {
+                        reply["ok"] = false;
+                        reply["error"] = kNoScreenshotsError;
+                    } else {
+                        reply["ok"] = true;
+                        reply["result"] = *r;
+                    }
                 } else {
                     reply["ok"] = false;
                     reply["error"] = "tool call failed or app unresponsive";
                 }
             }
+        } else if (action == "live_start" && opt_.noScreenshots) {
+            // Refused here, whatever the server's UI shows: this venue sends
+            // no images. The screen is never read.
+            reply["ok"] = false;
+            reply["error"] = kNoScreenshotsError;
         } else if (action == "live_start") {
             // Keepalive + params for the live screenshot stream. Read-only
             // (screenshots only) — watching never involves the app's tools.
@@ -1187,6 +1263,7 @@ bool parseArgs(const vector<string>& args, StartOptions& opt) {
         else if (a == "--ws-port")  { auto v = next("--ws-port");  if (!v) return false; opt.wsPort = stoi(*v); }
         else if (a == "--ws-url")   { auto v = next("--ws-url");   if (!v) return false; opt.wsUrl = *v; }
         else if (a == "--deny-update")   { opt.denyUpdate = true; }
+        else if (a == "--no-screenshots") { opt.noScreenshots = true; }
         else if (a == "--thumb-interval") { auto v = next("--thumb-interval"); if (!v) return false; opt.thumbIntervalSec = stoi(*v); }
         else if (a == "--thumb-width")    { auto v = next("--thumb-width");    if (!v) return false; opt.thumbWidth = stoi(*v); }
         else if (a == "--thumb-quality")  { auto v = next("--thumb-quality");  if (!v) return false; opt.thumbQuality = stoi(*v); }
@@ -1324,6 +1401,7 @@ bool loadConfig(const fs::path& path, StartOptions& opt) {
     opt.wsPort    = c.value("wsPort", opt.wsPort);
     opt.wsUrl     = c.value("wsUrl", opt.wsUrl);
     opt.denyUpdate   = c.value("denyUpdate", opt.denyUpdate);
+    opt.noScreenshots = c.value("noScreenshots", opt.noScreenshots);
     if (c.contains("update") && c["update"].is_array()) {
         opt.updateCmds.clear();
         for (auto& u : c["update"]) opt.updateCmds.push_back(u.get<string>());
@@ -1905,6 +1983,14 @@ static void printConfigTemplate() {
         "  // true to refuse it for this app.\n"
         "  // \"denyUpdate\": false,\n"
         "\n"
+        "  // Screen images. thumb.interval is the automatic push (seconds; 0 = never,\n"
+        "  // but the dashboard can still ask for a look). Reading the screen can cost\n"
+        "  // the app a frame, so hitch-sensitive installations can use e.g. 3600.\n"
+        "  // noScreenshots true = this machine sends no images at all: no thumbnails,\n"
+        "  // no status images, live view and screenshot tool calls refused.\n"
+        "  // \"thumb\": { \"interval\": 30 },\n"
+        "  // \"noScreenshots\": false,\n"
+        "\n"
         "  // Restart the app if it stops answering the health check for this long, in\n"
         "  // seconds (0 = only restart when the process actually exits).\n"
         "  \"watchdogTimeout\": 10,\n"
@@ -2210,6 +2296,10 @@ int cmdStart(const vector<string>& args) {
     logNotice("anchorbolt") << "kiosk mode: " << opt.runPath
                        << " (mcp port " << opt.port << ", logs " << logDir.string() << ")";
     eventLog(logDir, "kiosk mode started: " + opt.runPath + " (" + machineMemNote() + ")");
+    if (opt.noScreenshots) {
+        logNotice("anchorbolt") << "no-screenshots mode: no thumbnails or status images are sent;"
+                                << " live view and screenshot tool calls are refused";
+    }
 
     int restarts = 0;
     while (!g_stop) {
@@ -2271,8 +2361,10 @@ int cmdStart(const vector<string>& args) {
                              {"memAvailBytes", mm.availBytes}};
             // Capabilities the dashboard uses to show only live controls:
             // control iff the app exposes input tools, update iff not denied.
+            // screenshots=false: --no-screenshots (the dashboard hides live view
+            // and thumbnails; the refusal itself is enforced on this side).
             hb["caps"] = {{"control", hasControlTools}, {"update", !opt.denyUpdate},
-                          {"mcp", mcpState}};
+                          {"screenshots", !opt.noScreenshots}, {"mcp", mcpState}};
             if (!appGit.empty()) hb["git"] = appGit;
             optional<bool> serverSeesWs = push->heartbeat(hb);
             // Heartbeat reached the server but it holds no command-channel
@@ -2412,7 +2504,7 @@ int cmdStart(const vector<string>& args) {
                     sendHeartbeat(hb);
 
                     auto now = chrono::steady_clock::now();
-                    if (opt.thumbIntervalSec > 0 &&
+                    if (!opt.noScreenshots && opt.thumbIntervalSec > 0 &&
                         now - lastThumb >= chrono::seconds(opt.thumbIntervalSec)) {
                         lastThumb = now;
                         if (auto t = callTool(cli, "tc_get_screenshot",
