@@ -88,16 +88,20 @@ void tcApp::draw() {
     fill();
 }
 
-void tcApp::mouseMoved(Vec2 pos) {
-    cursor = pos;
+void tcApp::mouseMoved(const MouseMoveEventArgs& e) {
+    cursor = e.pos;
     trail.push_back(cursor);
     if (trail.size() > 40) trail.erase(trail.begin());
 }
 
-void tcApp::mouseDragged(Vec2 pos, int button) { mouseMoved(pos); }
+void tcApp::mouseDragged(const MouseDragEventArgs& e) {
+    cursor = e.pos;
+    trail.push_back(cursor);
+    if (trail.size() > 40) trail.erase(trail.begin());
+}
 
-void tcApp::mousePressed(Vec2 pos, int button) {
-    cursor = pos;
+void tcApp::mousePressed(const MouseEventArgs& e) {
+    cursor = e.pos;
     ripples.push_back({cursor, 0.0f});
 }
 

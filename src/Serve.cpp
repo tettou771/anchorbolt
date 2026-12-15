@@ -2381,7 +2381,7 @@ document.getElementById('dRestart').addEventListener('click', async () => {
 
 document.getElementById('dUpdate').addEventListener('click', async () => {
   if (!detailId || !confirm('Update "' + detailId + '"?\n\nRuns the update pipeline on the venue machine ' +
-      '(default: git pull → trusscli update → trusscli build) while the app keeps running, ' +
+      '(default: git pull → trusscli update → trusscli build --release --yes) while the app keeps running, ' +
       'then restarts only if the build succeeds. Progress streams into the log below.')) return;
   const btn = document.getElementById('dUpdate');
   btn.disabled = true;
@@ -2550,7 +2550,7 @@ document.getElementById('dCtl').addEventListener('change', e => {
   if (e.target.checked) document.getElementById('dLiveImg').focus();
 });
 
-// Map a pointer event on the frame to the app's real pixel coords. The frame
+// Map a pointer event on the frame to the app's window coords (points). The frame
 // is downscaled for bandwidth, so scale by the app's true window size from
 // health (falls back to the image's natural size).
 function liveToApp(e) {

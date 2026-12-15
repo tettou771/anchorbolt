@@ -115,7 +115,7 @@ static void printHelp(bool verbose) {
         "                     update are operator-gated on the server; viewers get neither.\n"
         "  --deny-update      refuse remote update/rollback for this app. Update is allowed\n"
         "                     by default (operators trigger the pipeline: git pull --ff-only,\n"
-        "                     trusscli update, trusscli build — run in the project dir while\n"
+        "                     trusscli update, trusscli build --release --yes — run in the project dir while\n"
         "                     the old app keeps running; restart only on success, auto-rollback\n"
         "                     to <binary>.prev if the new binary fails its first run; if the\n"
         "                     pull brings nothing new the rest is skipped. Override the pipeline\n"

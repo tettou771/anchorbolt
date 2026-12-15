@@ -94,13 +94,15 @@ struct StartOptions {
     bool   denyUpdate = false;   // opt out of remote update/rollback for this app
                                  // (default: allowed for operators). Control needs
                                  // no flag — a tool exists only if the app
-                                 // registered it (registerControlTools).
+                                 // registered it (setToolLevel(Control)).
     bool   updateCustom = false; // config overrode the pipeline (no smart skip)
     vector<SinkConfig> sinks;    // outbound notifications (config "sinks" array)
     vector<string> updateCmds = {// remote-update pipeline, run in projectDir;
         "git pull --ff-only",    // override with the config "update" array
         "trusscli update",       // (e.g. prepend "trusscli upgrade" to also
-        "trusscli build"};       //  pull TrussC itself, or fetch a release)
+        "trusscli build --release --yes"};  // --release: production build (profiler compiled
+                                    // out); --yes: never wait on a prompt (e.g. "download
+                                    // missing addons?") — nobody is at the keyboard
 
     // Derived: health poll cadence — a third of the watchdog window, clamped.
     // The watchdog itself is wall-clock (time since the last healthy reply),
@@ -282,7 +284,7 @@ string machineMemNote() {
 
 // --- remote update -------------------------------------------------------------
 // Dashboard-triggered deploy: run a pipeline (default git pull -> trusscli
-// update -> trusscli build) in the project directory WHILE the old binary
+// update -> trusscli build --release --yes) in the project directory WHILE the old binary
 // keeps running, and restart onto the new binary only if every step succeeds
 // — a failed build never takes the installation down. The previous binary is
 // kept as <binary>.prev; if the new one doesn't prove itself on its first
@@ -742,7 +744,7 @@ public:
                          {"token", opt_.token}}).dump());
             logNotice("anchorbolt") << "command channel connected (" << url_ << ")";
         });
-        msgL_ = ws_.onMessage.listen([this](tcx::websocket::WebSocketEventArgs& e) {
+        msgL_ = ws_.onMessage.listen([this](tcx::websocket::EventArgs& e) {
             handleMessage(e.message);
         });
         closeL_ = ws_.onClose.listen([this]() {
@@ -752,7 +754,7 @@ public:
 
     // Called each poll cycle: (re)connect when down. connect() is async.
     void maintain() {
-        if (ws_.getState() == tcx::websocket::WebSocketClient::State::Disconnected) {
+        if (ws_.getState() == tcx::websocket::Client::State::Disconnected) {
             ws_.connect(url_);
         }
     }
@@ -764,7 +766,7 @@ public:
     // this because the state is still Open. The grace avoids tearing down a
     // socket the server simply hasn't finished registering yet.
     bool staleOpen() const {
-        return ws_.getState() == tcx::websocket::WebSocketClient::State::Open &&
+        return ws_.getState() == tcx::websocket::Client::State::Open &&
                nowMs() - openSinceMs_ > 8000;
     }
 
@@ -785,7 +787,7 @@ public:
 
 private:
     // All frame/reply/hello sends funnel through here: the live thread and the
-    // WS receive thread can both write concurrently, and WebSocketClient::send
+    // WS receive thread can both write concurrently, and websocket::Client::send
     // is not internally serialized. dumpSafe'd JSON only (invalid UTF-8 in a
     // reply string would otherwise throw).
     void wsSend(const string& text) {
@@ -829,7 +831,7 @@ private:
     // Poll the app's screenshot tool at the requested fps on a dedicated
     // connection and push each JPEG frame over the command WebSocket. Base64
     // TEXT frames, not binary: WsHub (serve) only decodes text, and
-    // WebSocketClient::send(vector) actually emits a TEXT opcode regardless —
+    // websocket::Client::send(vector) actually emits a TEXT opcode regardless —
     // so raw binary would arrive mislabeled. The screenshot tool already hands
     // us base64, so we forward it verbatim (no decode/re-encode). Failed polls
     // (app restarting/dead) just skip a frame; this never touches the
@@ -956,7 +958,7 @@ private:
                 string tool = m.value("tool", "");
                 // No supervisor gate on the tool surface: a mutating tool exists
                 // only if the app registered it (input injection comes from
-                // registerControlTools), so the app's own MCP surface IS the
+                // setToolLevel(Control)), so the app's own MCP surface IS the
                 // control opt-in. The server side already restricts this to the
                 // operator role.
                 if (auto r = callTool(cli, tool, m.value("args", Json::object()))) {
@@ -991,7 +993,7 @@ private:
     StartOptions opt_;
     fs::path logDir_;
     string url_;
-    tcx::websocket::WebSocketClient ws_;
+    tcx::websocket::Client ws_;
     EventListener openL_, msgL_, closeL_;
     atomic<int64_t> openSinceMs_{0};     // steady-clock ms of the last onOpen (for staleOpen)
 
@@ -1080,16 +1082,39 @@ fs::path resolveApp(fs::path input, vector<string>& tried) {
         return bundleBinary(input);
     }
     if (fs::is_directory(input, ec)) {
-        string name = input.filename().string();
-        if (fs::path p = bundleBinary(input / "bin" / (name + ".app")); !p.empty()) return p;
+        // Candidate file names: the name trussc_app() recorded in the build
+        // cache (local.cmake's TC_OUTPUT_NAME renames the executable), then
+        // the folder name for projects that never recorded one.
+        vector<string> names;
+        for (const char* bd : {"build-linux", "build-windows", "build-macos"}) {
+            ifstream cache(input / bd / "CMakeCache.txt");
+            string line;
+            while (getline(cache, line)) {
+                if (line.rfind("TC_APP_OUTPUT_NAME:", 0) != 0) continue;
+                size_t eq = line.find('=');
+                if (eq != string::npos && eq + 1 < line.size()) {
+                    string n = line.substr(eq + 1);
+                    while (!n.empty() && isspace((unsigned char)n.back())) n.pop_back();
+                    if (!n.empty() && find(names.begin(), names.end(), n) == names.end())
+                        names.push_back(n);
+                }
+                break;
+            }
+        }
+        string folder = input.filename().string();
+        if (find(names.begin(), names.end(), folder) == names.end()) names.push_back(folder);
+
+        for (const string& name : names) {
+            if (fs::path p = bundleBinary(input / "bin" / (name + ".app")); !p.empty()) return p;
 #ifdef _WIN32
-        fs::path exe = input / "bin" / (name + ".exe");
-        tried.push_back(exe.string());
-        if (fs::is_regular_file(exe, ec)) return exe;
+            fs::path exe = input / "bin" / (name + ".exe");
+            tried.push_back(exe.string());
+            if (fs::is_regular_file(exe, ec)) return exe;
 #endif
-        fs::path flat = input / "bin" / name;
-        tried.push_back(flat.string());
-        if (fs::is_regular_file(flat, ec)) return flat;
+            fs::path flat = input / "bin" / name;
+            tried.push_back(flat.string());
+            if (fs::is_regular_file(flat, ec)) return flat;
+        }
         // Last resort: exactly one .app in bin/ (project dir renamed etc.)
         fs::path onlyApp;
         for (auto& e : fs::directory_iterator(input / "bin", ec)) {
@@ -1728,7 +1753,7 @@ static void printConfigTemplate() {
         "  // \"wsUrl\": \"wss://ops.example.com/ws\",\n"
         "\n"
         "  // Remote control (input injection) needs no flag: it works only if the app\n"
-        "  // registered control tools (mcp::registerControlTools). Remote update\n"
+        "  // registered control tools (mcp::setToolLevel(mcp::ToolLevel::Control)). Remote update\n"
         "  // (git pull + rebuild) is allowed by default for operators; set denyUpdate\n"
         "  // true to refuse it for this app.\n"
         "  // \"denyUpdate\": false,\n"

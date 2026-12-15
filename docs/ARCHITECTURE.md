@@ -213,7 +213,7 @@ route alone — only the interactive features use the hub.
 
 The dashboard's **Update** button (operators, allowed by default) runs a
 pipeline on the venue machine — by default `git pull --ff-only` →
-`trusscli update` → `trusscli build`, overridable via the config `update` array
+`trusscli update` → `trusscli build --release --yes`, overridable via the config `update` array
 (prepend `trusscli upgrade` to also update TrussC itself; use any commands for
 non-TrussC projects).
 
@@ -251,7 +251,7 @@ installations respond without flooding the channel. Coordinates scale by the
 app's real window size (from health), not the downscaled frame.
 
 Control requires the operator role (server side) and an app that opted into
-input injection with `mcp::registerControlTools()` — that is the whole gate,
+input injection with `mcp::setToolLevel(mcp::ToolLevel::Control)` — that is the whole gate,
 no venue-side flag. A mutating tool exists only if the app registered it, so the
 app's own MCP surface *is* the control opt-in; the agent advertises this
 (`caps.control`) so the dashboard shows the control toggle only when it applies.
