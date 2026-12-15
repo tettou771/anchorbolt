@@ -107,12 +107,14 @@ peak memory if you can (Task Manager) during that step.
    Confirm -ErrorAction SilentlyContinue` -> nothing; `$AbYes` -> empty.
    Then `Remove-Item Env:\ANCHORBOLT_YES`.
 6. Too-old trusscli case (no change to the owner's files): only if the
-   owner's old trusscli exe is readable by `abtest` (e.g.
-   `C:\TrussC\tools\trusscli\bin\trusscli.exe`; do NOT run upgrade on it):
-   `$env:Path = 'C:\TrussC\tools\trusscli\bin;' + $env:Path; powershell -ExecutionPolicy Bypass -File .\install.ps1`
+   owner's old trusscli exe is readable by `abtest` (on this machine it is
+   `C:\TrussC\tools\bin\trusscli.exe`, an older layout; do NOT run upgrade on it):
+   `$env:Path = 'C:\TrussC\tools\bin;' + $env:Path; powershell -ExecutionPolicy Bypass -File .\install.ps1`
    (a new process inherits this Path). Expected: stops with "the trusscli on
    PATH (...) is too old ... run 'trusscli upgrade'", non-zero exit, nothing
-   written under `C:\TrussC`. Record `trusscli build --help` of that exe.
+   written under `C:\TrussC`. `C:\TrussC` is writable by every signed-in user
+   on this machine, so permissions do not prove this: compare before and after
+   (`git -C C:\TrussC status --short` and the newest file time under it). Record `trusscli build --help` of that exe.
    Close that window afterwards. If it is not readable, mark BLOCKED.
 7. Optional (only if time allows, takes a full rebuild): the real one-liner
    against GitHub works only after the branch is merged; skip unless told.
@@ -151,14 +153,21 @@ Work in a scratch folder: `mkdir $env:USERPROFILE\deploytest; cd $env:USERPROFIL
 
 ## E. SSH deploy key (as far as it goes without a private repository)
 
-1. `anchorbolt deploy git@github.com:tettou771/anchorbolt-no-such-repo.git < $null`
-   (no terminal on stdin) -> expected: a key pair is created, the public key
-   is printed, exit code 2. Record the key file path and
+1. No terminal on stdin, two ways (PowerShell 5.1 has no `<` redirection):
+   a. `$null | anchorbolt deploy git@github.com:tettou771/anchorbolt-no-such-repo.git`
+      (stdin is a pipe) -> expected: a key pair is created, the public key is
+      printed, the "add it and run the same command again" message, exit code 2.
+   b. `cmd /c "anchorbolt deploy git@github.com:tettou771/anchorbolt-no-such-repo.git < nul"`
+      (stdin is NUL, which Windows reports as a terminal) -> record what
+      happens: expected the "Press Enter" prompt, then exit code 2 at end of
+      input. Record both; a difference between a and b is a finding.
+   In both cases Record the key file path and
    `icacls <private key file>` (who can read it).
 2. `anchorbolt where` -> the deploy key is listed.
-3. Same command interactively, press Enter at the prompt -> expected: the
-   clone fails (repository not found / permission denied) with a clear
-   message and non-zero exit. Record: whether ssh asked to confirm the GitHub
+3. Same command interactively, press Enter at the prompt -> expected: git's
+   own error is shown (repository not found / permission denied) and the same
+   question is asked again; it repeats until Ctrl+C (the command waits for the
+   key to be accepted and never clones before that). Record: whether ssh asked to confirm the GitHub
    host key (and whether it hung waiting), which `ssh.exe` git used
    (`git config --show-origin core.sshCommand` is not set yet; run
    `where.exe ssh` and check the output lines), and whether
