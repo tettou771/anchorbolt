@@ -249,7 +249,28 @@ The **Live** button streams the app's screen: the agent polls
 `tc_get_screenshot` and pushes JPEG frames over the same command WebSocket
 (~10fps), only while a browser is watching — polling the frame endpoint starts
 the stream, and the agent auto-stops 10s after the browser leaves. Zero explicit
-lifecycle.
+lifecycle. If screenshots keep failing (a hidden window, or one that renders no
+frame and only fails after ~5s), the agent backs off to one attempt every few
+seconds until a frame comes through, and never has more than one request in
+flight, so a broken capture does not keep the app's MCP workers busy.
+
+**Screen images and `--no-screenshots`.** Every path that shows the screen —
+the periodic thumbnail and status-image push (`--thumb-interval`, default 30s),
+live view, and screenshot tool calls relayed from the server (the dashboard's
+Screenshot button, `app_call`) — reads pixels in the app, which can cost it a
+frame. Looking on request is allowed by default; hitch-sensitive installations
+lower the automatic push with a slow `--thumb-interval` (e.g. 3600) or `0`,
+and can still be looked at. An installation that must not send images runs
+`--no-screenshots` (config `noScreenshots`): the agent then sends no
+thumbnails or status images, refuses `live_start`, and refuses relayed calls to
+`tc_get_screenshot`, `tc_save_screenshot`, `tc_get_status_image`,
+`tc_get_stencil`, `tc_analyze_image` and `tc_start_recording` before they reach
+the app; a relayed reply from any other tool that carries an image is withheld
+too. The agent advertises the mode as `caps.screenshots: false`, so the
+dashboard drops the Live / Screenshot buttons and the card says "sends no
+images", and the fleet `get_screenshot` / `list_screenshots` answer with an
+error. The refusal itself lives in the agent; the server side is only a
+courtesy.
 
 Toggling **control** maps browser pointer/keyboard events onto the app: clicks
 and drags become `tc_mouse_*`, keystrokes become `tc_key_press` (sokol

@@ -103,9 +103,10 @@ jobs:
           "$binary" --help > "$work/help.log" 2>&1
           grep -Fxq 'USAGE' "$work/help.log"
           echo '--help: exit 0, usage found'
-          "$binary" start -p "$(command -v sleep)" --grace 3 \
+          "$binary" start -p "$(command -v sleep)" --grace 3 --no-screenshots \
             --log-dir "$work/logs" --no-server -- 600 > "$work/supervisor.log" 2>&1 &
           supervisor=$!
+          wait_log 'no-screenshots mode'
           wait_log 'no health endpoint: supervising by process exit only'
           # A second supervisor for the same app refuses to start (exit 3).
           rc=0
