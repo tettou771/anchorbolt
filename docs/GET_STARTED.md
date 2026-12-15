@@ -79,6 +79,20 @@ event history, and a searchable log panel.
 
 ![Detail view — graphs and logs](images/detail.png)
 
+> **Screen images.** Reading the screen can cost the app a frame each time a
+> thumbnail is taken or someone looks (live view, the **Screenshot** button, an
+> AI pulling a screenshot). For installations sensitive to that, slow the
+> automatic push down — `--thumb-interval 3600` (once an hour) is a good
+> choice — or set it to `0` to never push on a timer. Either way the wall can
+> still ask for a look when someone wants one.
+>
+> An installation that must not send images at all runs with
+> `--no-screenshots` (config: `"noScreenshots": true`). The venue then sends
+> no thumbnails or status images and refuses live view and every screenshot
+> tool call from the server; the dashboard shows "sends no images" on the card
+> and offers no Live / Screenshot buttons. Health, logs, graphs,
+> notifications, restart and update keep working.
+
 ---
 
 ## 3. Lock the dashboard before you expose it
@@ -229,6 +243,7 @@ explicit `--ws-url wss://host/other`.)
 
 Now the detail view has a **Live** button. Click it to watch the screen; toggle
 **control** to drive it — clicks, drags and keystrokes go straight to the app.
+(Not shown for an app started with `--no-screenshots`; see step 2.)
 
 ![Live view with remote control](images/live.png)
 
