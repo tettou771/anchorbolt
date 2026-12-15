@@ -256,6 +256,19 @@ wget -qO- https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/in
 
 すべてホームディレクトリ内でソースからビルドされます：TrussC と `trusscli`（PATH 上にすでに `trusscli` があればスキップ）、そして AnchorBolt 本体を `~/.local/share/anchorbolt` に置き、`anchorbolt` と `trusscli` を `~/.local/bin` にリンクします。sudo は足りないシステムパッケージ（git、コンパイラ、`ssh-keygen`、TrussC の開発用ライブラリ）のインストールにだけ使われ、その前にスクリプトが確認を求めます。すべての質問に yes で答えるには、`bash` の代わりに `bash -s -- -y` で実行します。
 
+**Windows 10 / 11 の場合**（新規追加）は PowerShell で（起動に管理者権限は要りません）：
+
+```powershell
+irm https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/install.ps1 | iex
+
+# ダウンロードしたファイルから実行する場合（既定の実行ポリシーでは .ps1 が実行されないため）：
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+手順は Linux と同じで、置き場所は `%USERPROFILE%\anchorbolt` です（`ANCHORBOLT_HOME` で別のフォルダーを指定できます。`C:\ab` のような短い ASCII のパスが確実です）。スクリプトは足りないもの——git、C++ ワークロード・CMake ツール・Windows SDK 入りの Visual Studio 2022 Build Tools（数 GB のインストール）、OpenSSH クライアント——を、実行する `winget` コマンドそのものと一緒に一覧表示し、一度だけ確認します。管理者権限が要るのはこれらのインストールだけで、それぞれに UAC プロンプトが出ます。C++ ワークロード入りの Visual Studio 2022 / 2026 がすでにあれば、それをそのまま使います。続いて `trusscli` と AnchorBolt をビルドし、2つのフォルダーを表示したうえでユーザーの `Path` に追加します。`irm` の行の前に `$env:ANCHORBOLT_YES = '1'` を実行しておくと、すべての質問に yes で答えます。
+
+Windows 11 で Smart App Control がオンの場合、ビルドしたばかりの署名なしの `anchorbolt.exe` やアプリの実行ファイルが Windows にブロックされることがあります。インストーラーは最後にその状態を表示します。
+
 **アプリをデプロイする：**
 
 ```bash
@@ -292,6 +305,6 @@ cd myApp && anchorbolt start --server https://ops.example.com --pair 483201
 1. AnchorBolt を止め（systemd のユニットを作っていればそれも）、アプリのフォルダを削除する。
 2. リポジトリの設定から Deploy key を削除する。
 3. ダッシュボード（歯車アイコン →**Apps** タブ → その行の revoke ボタン）、またはサーバー上で `anchorbolt token agent revoke <app-id>` を実行して、アプリのトークンを失効させる。
-4. `anchorbolt where` が表示する state ディレクトリ（デフォルトは `~/.local/state/anchorbolt`）を削除する。インストーラーを使った場合は、`~/.local/share/anchorbolt`、`~/.local/bin` 内の `anchorbolt` と `trusscli` のリンク、TrussC のキャッシュ `~/.trussc` と `~/.cache/trusscli` も削除する。最初の SSH クローンでリポジトリのホストが `~/.ssh/known_hosts` に追加されている点にも注意。
+4. `anchorbolt where` が表示する state ディレクトリ（デフォルトは `~/.local/state/anchorbolt`）を削除する。インストーラーを使った場合は、`~/.local/share/anchorbolt`、`~/.local/bin` 内の `anchorbolt` と `trusscli` のリンク、TrussC のキャッシュ `~/.trussc` と `~/.cache/trusscli` も削除する。最初の SSH クローンでリポジトリのホストが `~/.ssh/known_hosts` に追加されている点にも注意。Windows では、インストーラーが置いたものは `%USERPROFILE%\anchorbolt`、ユーザーの `Path` に追加した2つのエントリー、`%USERPROFILE%\.trussc` です。
 
 これらの手順で消えるのは、AnchorBolt と deploy が決まった場所に置いたものです。アプリが別の場所に書いたファイル、シェルの履歴、システムログは対象外です。完全に保証するには OS の再インストールが必要です。

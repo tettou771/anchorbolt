@@ -345,6 +345,31 @@ compiler, `ssh-keygen`, TrussC's development libraries), and the script asks
 before it does. To answer yes to every question, run it with
 `bash -s -- -y` instead of `bash`.
 
+**On Windows 10 / 11** (newly added), in PowerShell — no administrator
+needed to start it:
+
+```powershell
+irm https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/install.ps1 | iex
+
+# or from a downloaded copy (the default execution policy does not run .ps1 files):
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+The same steps as on Linux, under `%USERPROFILE%\anchorbolt` (`ANCHORBOLT_HOME`
+picks another folder; a short ASCII path such as `C:\ab` is safest). The
+script lists what is missing — git, Visual Studio 2022 Build Tools with the C++
+workload, CMake tools and a Windows SDK (a multi-GB install), the OpenSSH
+client — with the exact `winget` commands, and asks once. Only those installs
+need administrator rights, each with its own UAC prompt; an existing Visual
+Studio 2022 or 2026 with the C++ workload is used as is. It then builds
+`trusscli` and AnchorBolt and, after showing the two folders, adds them to
+your user `Path`. `$env:ANCHORBOLT_YES = '1'` before the `irm` line answers
+yes to every question.
+
+With Smart App Control on (Windows 11), Windows may block the freshly built,
+unsigned `anchorbolt.exe` and app executables; the installer prints its state
+at the end.
+
 **Deploy the app:**
 
 ```bash
@@ -406,7 +431,9 @@ directories, deploy keys, and on a server the serve pointer.
    delete `~/.local/share/anchorbolt`, the `anchorbolt` and `trusscli` links
    in `~/.local/bin`, and TrussC's caches in `~/.trussc` and
    `~/.cache/trusscli`. The first SSH clone also added the repository host to
-   `~/.ssh/known_hosts`.
+   `~/.ssh/known_hosts`. On Windows the installer's files are
+   `%USERPROFILE%\anchorbolt`, its two entries in the user `Path`, and
+   `%USERPROFILE%\.trussc`.
 
 These steps remove what AnchorBolt and the deploy put in known places. Files
 the app wrote elsewhere, shell history and system logs are not covered; a full
