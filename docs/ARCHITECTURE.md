@@ -185,7 +185,7 @@ connection must send a valid hello within 10 s or it is closed.
 images older than the cutoff, hourly. Thumbnails get an extra thinning: the last
 24h is kept complete, older shots thin to one per hour. This is **independent of
 the venue-side `--log-keep`** — deletions never propagate in either
-direction, and the server typically keeps things *longer* than the kiosk (its
+direction, and the server typically keeps things *longer* than the venue machine (its
 whole reason to exist is after-the-fact investigation). All pruning is filename
 string math; no mtime, no parsing.
 

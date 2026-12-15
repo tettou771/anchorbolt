@@ -108,6 +108,12 @@ jobs:
           supervisor=$!
           wait_log 'no-screenshots mode'
           wait_log 'no health endpoint: supervising by process exit only'
+          # A second supervisor for the same app refuses to start (exit 3).
+          rc=0
+          "$binary" start -p "$(command -v sleep)" --log-dir "$work/logs2" --no-server -- 600 \
+            > "$work/second.log" 2>&1 || rc=$?
+          [[ $rc == 3 ]] || { cat "$work/second.log"; exit 1; }
+          echo 'second start for the same app: refused with exit 3'
           # Observe beyond the default 10s watchdog window as well as the grace.
           sleep 12
           if grep -Eq 'app unresponsive; restarting|restarting app' "$work/supervisor.log"; then
@@ -146,15 +152,24 @@ jobs:
           set -euo pipefail
           binary="$PWD/bin/anchorbolt"
           work=$(mktemp -d "$PWD/build-ci/deploy.XXXXXX")
-          export XDG_STATE_HOME="$work/state"
+          export XDG_STATE_HOME="$work/state" XDG_CONFIG_HOME="$work/config"
           "$binary" where
+          # Nothing configured yet: both report and exit 0.
+          "$binary" autostart status -p "$work/venue/app"
+          "$binary" kiosk status
+          # No terminal and no --yes/--items: kiosk refuses instead of changing anything.
+          if "$binary" kiosk < /dev/null; then exit 1; fi
           # A tiny app repository; deploy only clones it (CI has no trusscli).
           git init -q "$work/src/app"
           echo v0.9.1 > "$work/src/app/.trussc-version"
           git -C "$work/src/app" add .trussc-version
           git -C "$work/src/app" -c user.name=ci -c user.email=ci@example.invalid commit -q -m app
-          "$binary" deploy --no-build "file://$work/src/app" "$work/venue/app"
+          "$binary" deploy --no-build "file://$work/src/app" "$work/venue/app" < /dev/null
           test -f "$work/venue/app/.trussc-version"
           # A rerun continues in the existing clone instead of refusing.
-          "$binary" deploy --no-build "file://$work/src/app" "$work/venue/app"
+          "$binary" deploy --no-build "file://$work/src/app" "$work/venue/app" < /dev/null
           echo 'deploy --no-build: clone created and reused'
+          # Without a terminal or a flag deploy asked nothing and changed nothing.
+          test ! -e "$XDG_CONFIG_HOME/systemd/user" && test ! -e "$XDG_CONFIG_HOME/autostart"
+          test ! -e "$XDG_STATE_HOME/anchorbolt/kiosk-record.json"
+          echo 'deploy without a terminal: no autostart entry, no exhibition setup'

@@ -1,5 +1,5 @@
 // =============================================================================
-// anchorbolt start — kiosk mode: the venue-side supervisor
+// anchorbolt start — the venue-side supervisor
 //
 // Spawns the app as a child process with the ops environment injected
 // (TRUSSC_MCP / TRUSSC_MCP_PORT / TRUSSC_LOG_FILE), then watches it two ways:
@@ -1756,7 +1756,10 @@ bool reservePort(int port) {
     g_portLocks.push_back({h});
     return true;
 #else
-    int fd = ::open(lf.c_str(), O_RDWR | O_CREAT, 0644);
+    // CLOEXEC: the app must not inherit the lock, or a port would stay
+    // reserved after its supervisor is gone. (On Windows the handle is not
+    // inheritable: CreateFileA without SECURITY_ATTRIBUTES.)
+    int fd = ::open(lf.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) return true;  // can't lock -> don't block use
     if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
         ::close(fd);
@@ -1794,6 +1797,47 @@ int choosePort(const StartOptions& opt) {
         releaseLastPortLock();                      // foreign process; give it back
     }
     return -1;
+}
+
+// One supervisor per app install. Two `anchorbolt start` for the same binary
+// (one from autostart, one typed by hand) would each launch the app, fight
+// over its window and push as the same fleet identity. An OS lock on a file
+// next to the identity settles it: the lock goes away with the process, so a
+// crashed supervisor never leaves a stale lock behind. Returns false only when
+// another live supervisor holds it; any other failure lets start go ahead.
+// `holder` gets the pid recorded by the supervisor that holds it (POSIX).
+bool lockSupervisor(const fs::path& lockFile, string& holder) {
+    error_code ec;
+    fs::create_directories(lockFile.parent_path(), ec);
+#ifdef _WIN32
+    // Not inheritable (no SECURITY_ATTRIBUTES), so the app never holds it.
+    HANDLE h = CreateFileW(lockFile.wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return true;
+    OVERLAPPED ov{};
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
+        CloseHandle(h);
+        return false;
+    }
+    (void)holder;
+    return true;   // handle kept open for the process lifetime
+#else
+    // CLOEXEC: the app must not inherit the lock, or it would outlive us.
+    int fd = ::open(lockFile.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return true;
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        char buf[32] = {};
+        ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+        if (n > 0) holder = string(buf, (size_t)n);
+        while (!holder.empty() && isspace((unsigned char)holder.back())) holder.pop_back();
+        ::close(fd);
+        return false;
+    }
+    string pid = to_string(getpid()) + "\n";
+    if (::ftruncate(fd, 0) == 0) (void)!::write(fd, pid.data(), pid.size());
+    return true;   // fd kept open for the process lifetime
+#endif
 }
 
 // --- child process control (platform layer) -----------------------------------
@@ -2037,21 +2081,9 @@ int cmdStart(const vector<string>& args) {
     if (const char* envTok = getenv("ANCHORBOLT_TOKEN")) opt.token = envTok;
     if (!parseArgs(args, opt)) return 1;
     const bool pairArg = !opt.pairCode.empty();  // now that flags are parsed
-
-    // --pair <code>: before anything else, redeem the code at the fleet server
-    // for this app's id + agent token. No tc-... string ever gets copied by
-    // hand — the operator pastes a 6-digit code they read off the dashboard.
-    if (!opt.pairCode.empty()) {
-        if (opt.serverUrl.empty()) {
-            cerr << "anchorbolt start: --pair needs --server <fleet url>" << endl;
-            return 1;
-        }
-        string err;
-        if (!redeemPairCode(opt.serverUrl, opt.pairCode, opt, err)) {
-            cerr << "anchorbolt start: " << err << endl;
-            return 1;
-        }
-        logNotice("anchorbolt") << "paired as '" << opt.appId << "' via code";
+    if (pairArg && opt.serverUrl.empty()) {
+        cerr << "anchorbolt start: --pair needs --server <fleet url>" << endl;
+        return 1;
     }
 
     // Resolve what -p / config / the current directory points at: a binary,
@@ -2064,6 +2096,32 @@ int cmdStart(const vector<string>& args) {
         for (auto& t : tried) cerr << "  " << t << endl;
         cerr << "point -p at a binary, a .app bundle, or a TrussC project directory" << endl;
         return 1;
+    }
+
+    // Before pairing: a second supervisor must stop here, not after it has
+    // used up a one-time pairing code.
+    {
+        string holder;
+        fs::path lockFile = pairTokenFile(runPath).parent_path() / "supervisor.lock";
+        if (!lockSupervisor(lockFile, holder)) {
+            cerr << "anchorbolt start: another anchorbolt start is already supervising "
+                 << runPath.string() << (holder.empty() ? "" : " (pid " + holder + ")") << ".\n"
+                 << "Stop that one first (Ctrl+C in its terminal; if autostart started it,\n"
+                 << "'anchorbolt autostart status' shows how)." << endl;
+            return kStartExitAlreadyRunning;
+        }
+    }
+
+    // --pair <code>: redeem the code at the fleet server for this app's id +
+    // agent token. No tc-... string ever gets copied by hand — the operator
+    // pastes a 6-digit code they read off the dashboard.
+    if (pairArg) {
+        string err;
+        if (!redeemPairCode(opt.serverUrl, opt.pairCode, opt, err)) {
+            cerr << "anchorbolt start: " << err << endl;
+            return 1;
+        }
+        logNotice("anchorbolt") << "paired as '" << opt.appId << "' via code";
     }
     opt.runPath = runPath.string();
     if (opt.cwd.empty()) opt.cwd = runPath.parent_path().string();
@@ -2229,6 +2287,12 @@ int cmdStart(const vector<string>& args) {
         logNotice("anchorbolt") << "pushing to fleet server " << opt.serverUrl
                                 << " as '" << opt.appId << "'"
                                 << (opt.denyUpdate ? " (remote update DENIED)" : "");
+    } else if (opt.noServer) {
+        logNotice("anchorbolt") << "local-only (--no-server): no fleet server; nothing is sent off this machine";
+    } else {
+        logNotice("anchorbolt") << "local-only: not paired with a fleet server (no identity in "
+                                << pairTokenFile(runPath).string()
+                                << "); nothing is sent off this machine. To pair: --server <url> --pair <code>";
     }
     // Log forwarding: app log + supervisor events. Pushed every poll cycle
     // INDEPENDENT of app health — while the app hangs, the supervisor's
@@ -2293,9 +2357,9 @@ int cmdStart(const vector<string>& args) {
     signal(SIGINT, onSignal);
     signal(SIGTERM, onSignal);
 
-    logNotice("anchorbolt") << "kiosk mode: " << opt.runPath
+    logNotice("anchorbolt") << "supervising " << opt.runPath
                        << " (mcp port " << opt.port << ", logs " << logDir.string() << ")";
-    eventLog(logDir, "kiosk mode started: " + opt.runPath + " (" + machineMemNote() + ")");
+    eventLog(logDir, "supervisor started: " + opt.runPath + " (" + machineMemNote() + ")");
     if (opt.noScreenshots) {
         logNotice("anchorbolt") << "no-screenshots mode: no thumbnails or status images are sent;"
                                 << " live view and screenshot tool calls are refused";
@@ -2635,4 +2699,12 @@ int cmdStart(const vector<string>& args) {
     if (push && (appShip.dirty() || supShip.dirty())) saveCursorNow();
     if (channel) channel->shutdown();
     return 0;
+}
+
+fs::path startResolveApp(const fs::path& input, vector<string>& tried) {
+    return resolveApp(input, tried);
+}
+
+fs::path startIdentityFile(const fs::path& runPath) {
+    return pairTokenFile(runPath);
 }

@@ -643,7 +643,7 @@ bool opSeesApp(const optional<token::Operator>& op, const string& dataDir,
 // --- server-side retention ----------------------------------------------------
 // Independent policy from any app's local --log-keep (deletions never
 // propagate in either direction; the server typically keeps LONGER than the
-// kiosk). All timestamps live in filenames, so pruning is pure string math —
+// venue machine). All timestamps live in filenames, so pruning is pure string math —
 // no mtime, no parsing.
 
 // Format a past time with strftime (getTimestampString only does "now").
