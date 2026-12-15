@@ -1,0 +1,31 @@
+#pragma once
+
+#include <filesystem>
+#include <iosfwd>
+#include <string>
+#include <vector>
+
+// `anchorbolt autostart on|off|status [-p <dir>]` — start `anchorbolt start`
+// for an app when the user logs in to the desktop. Linux only for now (a
+// systemd user unit, or an XDG autostart entry where systemd is not
+// available); elsewhere the command says so and exits 1.
+int cmdAutostart(const std::vector<std::string>& args);
+
+// True where `autostart on` can register something.
+bool autostartSupported();
+
+// True when an autostart entry exists for the app at `appPath` (as given to
+// -p; empty = current directory).
+bool autostartRegistered(const std::string& appPath);
+
+// Print what `autostart on -p <appPath>` would write (file, command line,
+// working directory) without writing it. False (with the reason on stderr)
+// when nothing can be registered for that app.
+bool autostartPreview(const std::string& appPath);
+
+// What `autostart on -p <appPath>` does. showPlan prints the block that
+// autostartPreview prints first. Returns 0 on success.
+int autostartOn(const std::string& appPath, bool showPlan = true);
+
+// Print every autostart entry anchorbolt has written (for `anchorbolt where`).
+void autostartListForWhere(std::ostream& out);

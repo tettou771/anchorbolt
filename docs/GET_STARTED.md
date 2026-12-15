@@ -315,7 +315,8 @@ Logs go to the platform-conventional place by default (`~/Library/Logs/anchorbol
 on macOS, `$XDG_STATE_HOME/anchorbolt/<id>/` on Linux, `%LOCALAPPDATA%\anchorbolt\<id>\`
 on Windows) — which survives a working directory of `/` under launchd/systemd.
 Wrap `anchorbolt start` in a launchd plist or a systemd unit and you're done;
-AnchorBolt handles the app, launchd/systemd handles AnchorBolt.
+AnchorBolt handles the app, launchd/systemd handles AnchorBolt. On a Linux
+desktop, `anchorbolt autostart on` writes that unit for you (step 11).
 
 For every flag, run `anchorbolt --help`. For the design behind all this, read
 the [Architecture doc](ARCHITECTURE.md).
@@ -370,6 +371,21 @@ If `deploy` stops after the clone — a build error, Ctrl+C — fix the cause an
 run the same command again. It continues in the existing clone: fetches,
 fast-forwards, and builds.
 
+**Two questions at the end.** After the build, `deploy` asks:
+
+1. `Set up this Ubuntu machine for exhibition use? [y/n]` — only on Ubuntu
+   with GNOME. A yes runs `anchorbolt kiosk` (below).
+2. `Start this app automatically at login? [y/n]` — printed just above it is
+   what a yes writes: the unit file, its `ExecStart` and `WorkingDirectory`
+   lines. A yes runs `anchorbolt autostart on` (below).
+
+Neither has a default: Enter alone asks again. Answer in advance with
+`--kiosk` / `--no-kiosk` (`--kiosk` applies every item except automatic login
+without asking) and
+`--autostart` / `--no-autostart`. Without a terminal and without these flags,
+`deploy` asks nothing, changes nothing, and prints the commands to run later.
+Both commands also work on their own, at any time.
+
 **Pin what the app builds against.** Commit these two files with the app so
 every machine builds the same thing:
 
@@ -389,19 +405,101 @@ someone/tcxSomething@v1.2.0
 cd myApp && anchorbolt start --server https://ops.example.com --pair 483201
 ```
 
+**Start it at login: `anchorbolt autostart`.**
+
+```bash
+anchorbolt autostart on -p myApp       # register
+anchorbolt autostart status -p myApp   # show the entry and whether it runs
+anchorbolt autostart off -p myApp      # remove it
+```
+
+`-p` takes what `start -p` takes (default: the current directory). `on`
+first prints what it writes — the file path, the command line and the working
+directory — then registers `anchorbolt start -p <app>` to run when this user logs in to the
+desktop; the server URL and token come from the identity saved when you paired
+by hand, so pair first. It does **not** start anything now: start it by hand
+this time. A second `anchorbolt start` for the same app refuses to run (exit
+status 3), so the login entry never doubles one you started yourself.
+
+On Linux the entry is a systemd user unit (`~/.config/systemd/user/`) that
+starts with the graphical session and restarts AnchorBolt if it fails; where
+no systemd user session is reachable, or with `--desktop-file`, it is an
+autostart entry in `~/.config/autostart/` instead. No root needed. Other
+operating systems are not supported yet.
+
+The entry starts at login, not at power-on. For a machine that should come up
+by itself, also turn on automatic login for this user: the `autologin` item of
+`anchorbolt kiosk` (below), or *Settings → System → Users → Automatic Login*.
+
+**Set the desktop up for an exhibition: `anchorbolt kiosk`.** It lists every
+item with its mechanism — for each key, the schema or file, the value now and
+the value it gets, e.g.
+
+```
+   4. Screen blanking, dimming and lock when idle  [not set]
+      screen-blank: the screen stays on and unlocked however long nobody touches it
+        org.gnome.desktop.session idle-delay:                  uint32 300 -> uint32 0
+        org.gnome.settings-daemon.plugins.power idle-dim:      true -> false
+        org.gnome.desktop.screensaver idle-activation-enabled: true -> false
+        org.gnome.desktop.screensaver lock-enabled:            true -> false
+```
+
+then asks once: `Apply all [a] / choose one by one [c] / quit [q]` (no
+default; `c` shows each item again and asks `[Y/n]`). Items already set are
+shown as such and not asked again.
+
+| Key | What it does | Setting |
+|---|---|---|
+| `updates` | Software Updater no longer opens or notifies by itself (from the next login) | hides `update-notifier` for this user (`~/.config/autostart/update-notifier.desktop`, `Hidden=true`); `com.ubuntu.update-notifier` `no-show-notifications`, `regular-auto-launch-interval` |
+| `release-upgrade` | no offers to upgrade to a new Ubuntu release (needs sudo) | `Prompt=never` in `/etc/update-manager/release-upgrades` |
+| `notifications` | no notification banners; they still collect in the tray | `org.gnome.desktop.notifications show-banners` |
+| `screen-blank` | the screen never blanks, dims or locks when idle | `org.gnome.desktop.session idle-delay`, `…power idle-dim`, `org.gnome.desktop.screensaver idle-activation-enabled`, `lock-enabled` |
+| `suspend` | never suspends when idle | `org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type`, `sleep-inactive-battery-type` |
+| `crash-dialog` | no "problem detected" dialog after a crash | `com.ubuntu.update-notifier show-apport-crashes` |
+| `apport` | crash reports are no longer collected, from the next boot (needs sudo) | `enabled=0` in `/etc/default/apport` |
+| `not-responding` | no "not responding" dialog over a busy app (the watchdog handles hangs) | `org.gnome.mutter check-alive-timeout` |
+| `hot-corner` | the top-left corner no longer opens the Activities overview | `org.gnome.desktop.interface enable-hot-corners` |
+| `autologin` | the desktop of the current user starts at power-on without a password (needs sudo; GDM only) | `AutomaticLoginEnable=true`, `AutomaticLogin=<user>` in `[daemon]` of `/etc/gdm3/custom.conf` |
+
+**Automatic login is asked on its own.** It is never part of "apply all" or
+`--yes`. After the a/c step, `kiosk` shows its two lines and says that anyone
+who powers on the machine then gets this user's desktop without a password,
+and asks `[y/n]` with no default. Without a terminal it is applied only when
+named: `--items autologin`. Without `/etc/gdm3/custom.conf` (another display
+manager) it is shown as not available. With automatic login, a login keyring
+protected by the login password stays locked, so an app that reads stored
+secrets from it can be asked for that password on screen.
+
+Settings are per user, for the user who runs it — run it as the user logged in
+on the exhibit screen. The items under `/etc` run `sudo` only after you choose
+them; without sudo they are skipped and reported. `--yes` applies every item
+except `autologin` without asking, `--items screen-blank,suspend` only those;
+without a terminal one of the two is required.
+
+Before each change the previous value is recorded in the state directory
+(`anchorbolt where` shows the file). `anchorbolt kiosk status` prints the items
+and the record; `anchorbolt kiosk undo` puts the recorded values back (a
+setting someone changed again since is left alone and reported). Running
+`kiosk` twice is safe: the record keeps the values from before the first run.
+
 **See what AnchorBolt keeps here:** `anchorbolt where` lists every place it
 has written on this machine — paired identities (token files), log
-directories, deploy keys, and on a server the serve pointer.
+directories, deploy keys, autostart entries, the record of `kiosk`, and on a
+server the serve pointer.
 
 ### Returning a rented machine
 
-1. Stop AnchorBolt (and its systemd unit, if you made one) and delete
-   the app folder.
-2. Remove the deploy key from the repository's settings.
-3. Revoke the app's token on the dashboard (gear icon → **Apps** tab → the
+1. Stop AnchorBolt, remove its autostart entry
+   (`anchorbolt autostart off -p myApp`; and any systemd unit you made
+   yourself), and delete the app folder.
+2. Put the desktop settings back with `anchorbolt kiosk undo` (this also turns
+   off automatic login if `kiosk` turned it on; turn it off by hand if you set
+   it in Settings).
+3. Remove the deploy key from the repository's settings.
+4. Revoke the app's token on the dashboard (gear icon → **Apps** tab → the
    revoke button on its row), or on the server with
    `anchorbolt token agent revoke <app-id>`.
-4. Delete the state directory `anchorbolt where` shows
+5. Delete the state directory `anchorbolt where` shows
    (`~/.local/state/anchorbolt` by default). If you used the installer, also
    delete `~/.local/share/anchorbolt`, the `anchorbolt` and `trusscli` links
    in `~/.local/bin`, and TrussC's caches in `~/.trussc` and

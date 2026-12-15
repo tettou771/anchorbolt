@@ -1,6 +1,6 @@
 // =============================================================================
 // anchorbolt — TrussC installation ops tool
-//   start: kiosk mode — venue-side supervisor (spawn app, watchdog, thumbnails, notifications)
+//   start: venue-side supervisor (spawn app, watchdog, thumbnails, notifications)
 //   serve: fleet server (dashboard, storage, WS hub)
 // One binary, both ends of the protocol. Uses TrussC as a library (no window).
 // =============================================================================
@@ -10,6 +10,8 @@
 #include "Serve.h"
 #include "Token.h"
 #include "Deploy.h"
+#include "Autostart.h"
+#include "Kiosk.h"
 #include "Version.h"
 
 #include <algorithm>
@@ -22,6 +24,16 @@ using namespace std;
 // Short help by default; the full reference is behind --help --verbose so the
 // everyday flags aren't buried under watchdog/thumbnail/notify/update tuning.
 static void printHelp(bool verbose) {
+    // Venue-machine commands, shared by both help levels.
+    const string kiosk = kKioskCommand;
+    const string machine =
+        "  anchorbolt deploy <repo-url> [dir]       clone + build an app on this machine (venue)\n"
+        "  anchorbolt autostart on|off|status [-p <dir>]\n"
+        "                                           start the app's supervisor at desktop login\n"
+        "  anchorbolt " + kiosk + " [status|undo]" + string(kiosk.size() < 15 ? 16 - kiosk.size() : 1, ' ') +
+        "set Ubuntu up for exhibition use (no popups,\n"
+        "                                           no blanking/lock/suspend); undo restores\n"
+        "  anchorbolt where                         list what anchorbolt keeps on this machine\n";
     if (!verbose) {
         cout <<
             "AnchorBolt - TrussC installation ops tool (command: anchorbolt)\n"
@@ -30,8 +42,7 @@ static void printHelp(bool verbose) {
             "  anchorbolt start [-p <path>] [options]   supervise an app on this machine (venue)\n"
             "  anchorbolt serve [options]               fleet server: dashboard + ingest + control\n"
             "  anchorbolt token agent|operator ...      mint/revoke tokens (server side)\n"
-            "  anchorbolt deploy <repo-url> [dir]       clone + build an app on this machine (venue)\n"
-            "  anchorbolt where                         list what anchorbolt keeps on this machine\n"
+            << machine <<
             "\n"
             "COMMON START OPTIONS\n"
             "  -p <path>          app to supervise: project dir, .app bundle, or binary (default: cwd)\n"
@@ -58,7 +69,7 @@ static void printHelp(bool verbose) {
         "\n"
         "USAGE\n"
         "  anchorbolt start [-p <path>] [options] [-- app-args...]\n"
-        "                                            kiosk mode: supervise an app on this machine\n"
+        "                                            venue-side supervisor for an app on this machine\n"
         "  anchorbolt serve [options]                fleet server: dashboard + ingest + command channel\n"
         "  anchorbolt token agent new|revoke <app-id>      [--data <dir>]\n"
         "  anchorbolt token operator new <name> --role viewer|operator|admin [--scope a,app:b]\n"
@@ -66,6 +77,8 @@ static void printHelp(bool verbose) {
         "  anchorbolt token renew <name>             re-mint an operator's token, keeping its\n"
         "                                            role + scope (recovery / rotation)\n"
         "  anchorbolt token list                     mint/revoke tokens (server side)\n"
+        << machine <<
+        "  Each of deploy / autostart / " << kiosk << " has its own --help.\n"
         "\n"
         "START OPTIONS  (flags > ANCHORBOLT_TOKEN env > config file > defaults)\n"
         "  -p <path>          app to supervise: project dir, .app bundle, or binary (default: cwd)\n"
@@ -197,6 +210,12 @@ int main(int argc, char* argv[]) {
     }
     if (cmd == "deploy") {
         return cmdDeploy(vector<string>(args.begin() + 1, args.end()));
+    }
+    if (cmd == "autostart") {
+        return cmdAutostart(vector<string>(args.begin() + 1, args.end()));
+    }
+    if (cmd == kKioskCommand) {
+        return cmdKiosk(vector<string>(args.begin() + 1, args.end()));
     }
     if (cmd == "where") {
         return cmdWhere(vector<string>(args.begin() + 1, args.end()));
