@@ -3,6 +3,7 @@
 # AnchorBolt installer (Linux, Debian/Ubuntu)
 #
 #   curl -fsSL https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/install.sh | bash
+#   wget -qO- https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/install.sh | bash
 #
 # Builds everything from source in your home directory:
 #   1. checks for git / curl / a C++ compiler and offers to install what is missing
@@ -21,6 +22,12 @@
 #   TRUSSC_REF        branch / tag to build    (default main)
 # =============================================================================
 set -euo pipefail
+
+# Everything below sits in one { ... } group so bash reads the whole script
+# before running any of it. Piped in (curl | bash), the script IS stdin: a
+# command that reads stdin (apt, a build step) would otherwise swallow the
+# rest of it and the install would stop early without an error.
+{
 
 HOME_DIR="${ANCHORBOLT_HOME:-$HOME/.local/share/anchorbolt}"
 AB_REPO="${ANCHORBOLT_REPO:-https://github.com/tettou771/anchorbolt}"
@@ -139,3 +146,6 @@ Next:
 
 Sources are in $HOME_DIR. 'anchorbolt where' lists what anchorbolt keeps on this machine.
 EOF
+
+exit 0
+}

@@ -249,6 +249,9 @@ anchorbolt approvals deny            # pending が1件だけなら id は省略�
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/install.sh | bash
+
+# curl が入っていないマシンでは wget でも同じです：
+wget -qO- https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/install.sh | bash
 ```
 
 すべてホームディレクトリ内でソースからビルドされます：TrussC と `trusscli`（PATH 上にすでに `trusscli` があればスキップ）、そして AnchorBolt 本体を `~/.local/share/anchorbolt` に置き、`anchorbolt` と `trusscli` を `~/.local/bin` にリンクします。sudo は足りないシステムパッケージ（git、コンパイラ、`ssh-keygen`、TrussC の開発用ライブラリ）のインストールにだけ使われ、その前にスクリプトが確認を求めます。すべての質問に yes で答えるには、`bash` の代わりに `bash -s -- -y` で実行します。

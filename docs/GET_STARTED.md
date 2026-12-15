@@ -332,6 +332,9 @@ get it there.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/install.sh | bash
+
+# no curl on the machine? wget does the same:
+wget -qO- https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/install.sh | bash
 ```
 
 Everything is built from source in your home directory: TrussC and `trusscli`
