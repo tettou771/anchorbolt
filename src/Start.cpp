@@ -1737,6 +1737,21 @@ struct Proc {
 // on the venue machine if anchorbolt itself is killed.
 Proc spawnApp(const StartOptions& opt, const string& logFile) {
     Proc p;
+    // No OS error dialogs for the app. A crash dialog keeps the dead process
+    // alive until someone clicks it, so pollExit never sees it exit and the
+    // app is never restarted. The error mode is inherited by the child
+    // (CreateProcess without CREATE_DEFAULT_ERROR_MODE), and covers the
+    // supervisor itself too:
+    //   SEM_NOGPFAULTERRORBOX   unhandled exceptions (access violation, ...)
+    //   SEM_FAILCRITICALERRORS  "no disk in drive" style critical-error boxes
+    //   SEM_NOOPENFILEERRORBOX  "file not found" boxes from OpenFile
+    // Not covered: abort(), std::terminate and other fast-fail paths go to
+    // Windows Error Reporting directly, and an app that calls SetErrorMode
+    // itself overrides this. The machine-wide WER setting DontShowUI=1
+    // (HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting) suppresses
+    // those dialogs; the CRT's own debug-build message boxes remain.
+    SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX |
+                 SEM_NOOPENFILEERRORBOX);
     _putenv_s("TRUSSC_MCP", "1");
     _putenv_s("TRUSSC_MCP_PORT", to_string(opt.port).c_str());
     _putenv_s("TRUSSC_LOG_FILE", logFile.c_str());
