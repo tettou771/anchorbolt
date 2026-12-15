@@ -5,8 +5,11 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 // Minimal WebSocket server (RFC 6455) on top of tc::TcpServer — the serve
@@ -28,11 +31,15 @@ public:
     bool sendText(int clientId, const std::string& text);
     void closeClient(int clientId);
 
-    // Raise the frame size limit for a connection that has proved who it is
-    // (a valid hello). Until then only small frames are accepted.
-    void allowLargeFrames(int clientId);
+    ~WsHub() { stop(); }
+
+    // Mark a connection as verified (it sent a valid hello). Until then only
+    // small frames are accepted and the connection is closed after
+    // kHelloTimeoutSec.
+    void markVerified(int clientId);
 
     // Size limits (bytes). A connection exceeding one is closed.
+    static constexpr int kHelloTimeoutSec = 10;
     static constexpr size_t kMaxHandshakeBytes = 16 * 1024;         // HTTP upgrade request
     static constexpr uint64_t kMaxFrameBytesUnverified = 64 * 1024; // before hello
     // After hello: live frames and tool results. A full-size PNG screenshot
@@ -42,7 +49,9 @@ public:
 private:
     struct Conn {
         bool open = false;              // handshake completed
-        bool large = false;             // allowed frames up to kMaxFrameBytes
+        bool verified = false;          // sent a valid hello: frames up to kMaxFrameBytes
+        bool closing = false;           // being closed by the reaper
+        std::chrono::steady_clock::time_point connectedAt{};
         std::vector<char> buf;          // bytes not yet consumed
     };
 
@@ -51,7 +60,11 @@ private:
     // 1 = completed, 0 = need more bytes, -1 = malformed (caller closes)
     int tryHandshake(int clientId, Conn& c);
 
+    void reaperLoop();
+
     tc::TcpServer server_;
+    std::thread reaper_;
+    std::atomic<bool> reaperStop_{false};
     tc::EventListener recvL_, discL_, connL_;
     std::map<int, Conn> conns_;
     std::mutex mutex_;

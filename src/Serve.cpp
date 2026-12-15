@@ -140,6 +140,13 @@ struct AppState {
 
 constexpr size_t kLogRingSize = 500;
 
+// Ingest limits per app (network input from venues). Thumbnails and status
+// images are small JPEGs; the HTTP payload cap leaves room for the largest
+// log batch an agent sends (256 KB of file text, JSON-escaped).
+constexpr size_t kMaxImageBytes = 4 * 1024 * 1024;
+constexpr size_t kMaxImagesPerApp = 32;
+constexpr size_t kMaxPayloadBytes = 16 * 1024 * 1024;
+
 map<string, AppState> g_apps;
 mutex g_appsMutex;
 
@@ -175,7 +182,7 @@ int  g_approvalTtlSec = 900;
 bool newLayout(const fs::path& dataDir) { return fs::exists(dataDir / "config"); }
 
 fs::path appContentDir(const fs::path& dataDir, const string& id) {
-    return newLayout(dataDir) ? dataDir / "apps" / id : appContentDir(dataDir, id);
+    return newLayout(dataDir) ? dataDir / "apps" / id : dataDir / id;
 }
 
 fs::path approvalsPath(const fs::path& dataDir) {
@@ -546,7 +553,11 @@ struct AgentChannel {
     WsHub hub;
     map<string, int> byApp;          // appId -> ws clientId
     map<int, string> byClient;       // ws clientId -> appId
-    map<uint64_t, shared_ptr<promise<Json>>> pending;
+    struct PendingCmd {
+        shared_ptr<promise<Json>> prom;
+        int clientId = -1;            // the ws client the command went to
+    };
+    map<uint64_t, PendingCmd> pending;
     uint64_t nextCmdId = 1;
     mutex mutex_;
 
@@ -568,7 +579,7 @@ struct AgentChannel {
             }
             clientId = it->second;
             id = nextCmdId++;
-            pending[id] = prom;
+            pending[id] = PendingCmd{prom, clientId};
         }
         cmd["type"] = "cmd";
         cmd["id"] = id;
@@ -727,6 +738,29 @@ bool validAppId(const string& id) {
     return id != "." && id != "..";
 }
 
+// Cookie attributes. Secure is added when the request reached us over HTTPS
+// (a reverse proxy says so with X-Forwarded-Proto); plain-http LAN use keeps
+// working without it.
+string cookieFlags(const httplib::Request& req) {
+    string proto = req.get_header_value("X-Forwarded-Proto");
+    size_t comma = proto.find(',');
+    if (comma != string::npos) proto = proto.substr(0, comma);
+    while (!proto.empty() && proto.back() == ' ') proto.pop_back();
+    while (!proto.empty() && proto.front() == ' ') proto.erase(proto.begin());
+    for (char& c : proto) c = (char)tolower((unsigned char)c);
+    return string("; HttpOnly; SameSite=Lax; Path=/") + (proto == "https" ? "; Secure" : "");
+}
+
+// State-changing endpoints that take a JSON body want it declared as such.
+bool requireJson(const httplib::Request& req, httplib::Response& res) {
+    string ct = req.get_header_value("Content-Type");
+    for (char& c : ct) c = (char)tolower((unsigned char)c);
+    if (ct.rfind("application/json", 0) == 0) return true;
+    res.status = 415;
+    res.set_content("Content-Type: application/json required", "text/plain");
+    return false;
+}
+
 bool parseArgs(const vector<string>& args, ServeOptions& opt) {
     for (size_t i = 0; i < args.size(); ++i) {
         const string& a = args[i];
@@ -856,6 +890,10 @@ bool decideApproval(const fs::path& dataDir, const string& id, bool approve,
         if (it == g_approvals.end()) { *err = "unknown approval id"; return false; }
         auto& a = it->second;
         if (a.status != "pending") { *err = "already " + a.status; return false; }
+        if (by == a.requestedBy) {
+            *err = "must be decided by someone other than the requester";
+            return false;
+        }
         if (time(nullptr) > a.expires) {
             a.status = "expired";
             flushApprovals(dataDir);
@@ -1094,11 +1132,15 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
 
     // Poll a queued mutating call by ticket id (no app arg — the id names it).
     if (name == "get_approval") {
-        string id = args.value("id", "");
+        string id = jsafe::str(args, "id");
+        if (rank < 1) return mcpError("forbidden");
         lock_guard<mutex> lock(g_approvalsMutex);
         auto it = g_approvals.find(id);
         if (it == g_approvals.end()) return mcpError("unknown approval id '" + id + "'");
         const Approval& a = it->second;
+        // Same visibility as the approvals list: out-of-scope apps look unknown.
+        if (!opSeesApp(op, dataDir.string(), a.app))
+            return mcpError("unknown approval id '" + id + "'");
         if (a.status == "approved" && !a.result.is_null()) return a.result;
         if (a.status == "denied") return mcpError("denied by " + a.decidedBy);
         if (a.status == "expired") return mcpError("approval expired undecided");
@@ -1795,8 +1837,8 @@ async function doLogin() {
   const val = document.getElementById('loginTok').value.trim();
   if (!val) return;
   const r = /^\d{6}$/.test(val)
-    ? await fetch('/api/login/code', { method: 'POST', body: JSON.stringify({ code: val }) })
-    : await fetch('/api/login', { method: 'POST', body: JSON.stringify({ token: val }) });
+    ? await fetch('/api/login/code', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ code: val }) })
+    : await fetch('/api/login', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ token: val }) });
   if (r.ok) location.reload();
   else document.getElementById('loginErr').textContent = 'invalid token or code';
 }
@@ -1904,7 +1946,7 @@ function renderApprovals(list) {
 
 async function decideApprovalUi(id, approve) {
   try {
-    await fetch('/api/approvals/decide', {method: 'POST', body: JSON.stringify({id, approve})});
+    await fetch('/api/approvals/decide', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id, approve})});
   } catch {}
   pollApprovals();
 }
@@ -1924,7 +1966,7 @@ R"HTML(
   // so the token isn't left sitting in the address bar / history.
   const share = new URLSearchParams(location.search).get('share');
   if (share) {
-    try { await fetch('/api/login', {method: 'POST', body: JSON.stringify({token: share})}); } catch {}
+    try { await fetch('/api/login', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({token: share})}); } catch {}
     history.replaceState(null, '', location.pathname);
   }
   try {
@@ -2383,7 +2425,7 @@ R"HTML(// ---- remote control (restart + tool console) ----
 async function sendCommand(id, body) {
   try {
     return await (await fetch('/api/command/' + encodeURIComponent(id), {
-      method: 'POST', body: JSON.stringify(body),
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
     })).json();
   } catch {
     return { ok: false, error: 'server unreachable' };
@@ -2983,7 +3025,7 @@ function stMsg(cols, msg) {
 }
 function stReveal(id, text) { const el = byId(id); el.textContent = text; el.hidden = false; }
 async function stPost(path, body) {
-  return fetch(path, { method: 'POST', body: JSON.stringify(body) });
+  return fetch(path, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
 }
 
 byId('gearBtn').addEventListener('click', openSettings);
@@ -3498,6 +3540,21 @@ int cmdServe(const vector<string>& args) {
         return false;
     };
 
+    // Commands and approvals come from a signed-in dashboard session ("os-...",
+    // minted by /api/login or a login code), not from an operator token that
+    // was placed in the cookie by hand. Open mode (no operators) is unaffected.
+    auto requireSession = [dataDir, cookieToken, requireRole](const httplib::Request& req,
+                                                              httplib::Response& res, int minRank) {
+        if (!requireRole(req, res, minRank)) return false;
+        if (!token::operatorsEnabled(dataDir.string())) return true;
+        if (cookieToken(req).rfind("os-", 0) != 0) {
+            res.status = 401;
+            res.set_content("sign in again (dashboard session required)", "text/plain");
+            return false;
+        }
+        return true;
+    };
+
     // The operator behind this request (nullopt in open mode). Used for scope
     // filtering; role gating stays with requireRole above.
     auto currentOp = [dataDir, cookieToken](const httplib::Request& req)
@@ -3532,7 +3589,7 @@ int cmdServe(const vector<string>& args) {
                     logWarning("anchorbolt") << "agent hello rejected (app '" << app << "')";
                     return;
                 }
-                g_agents.hub.allowLargeFrames(clientId);
+                g_agents.hub.markVerified(clientId);
                 lock_guard<mutex> lock(g_agents.mutex_);
                 // A reconnect replaces any stale mapping.
                 if (auto old = g_agents.byApp.find(app); old != g_agents.byApp.end()) {
@@ -3548,7 +3605,13 @@ int cmdServe(const vector<string>& args) {
                     lock_guard<mutex> lock(g_agents.mutex_);
                     auto it = g_agents.pending.find(id);
                     if (it == g_agents.pending.end()) return;
-                    prom = it->second;
+                    // Only the client the command was sent to may answer it.
+                    if (it->second.clientId != clientId) {
+                        logWarning("anchorbolt") << "ws: ignored a result from client " << clientId
+                                                 << " for a command sent to another client";
+                        return;
+                    }
+                    prom = it->second.prom;
                     g_agents.pending.erase(it);
                 }
                 m.erase("type");
@@ -3600,10 +3663,12 @@ int cmdServe(const vector<string>& args) {
     }
 
     httplib::Server svr;
+    svr.set_payload_max_length(kMaxPayloadBytes);
 
     // Login: token in, HttpOnly cookie out. The dashboard shows an overlay
     // on any 401 and posts here.
     svr.Post("/api/login", [dataDir](const httplib::Request& req, httplib::Response& res) {
+        if (!requireJson(req, res)) return;
         Json body;
         try {
             body = Json::parse(req.body);
@@ -3611,7 +3676,7 @@ int cmdServe(const vector<string>& args) {
             res.status = 400;
             return;
         }
-        string tok = body.value("token", "");
+        string tok = jsafe::str(body, "token");
         auto op = token::verifyOperator(dataDir.string(), tok);
         if (!op) {
             res.status = 401;
@@ -3619,14 +3684,24 @@ int cmdServe(const vector<string>& args) {
             return;
         }
         // Share tokens land in their own SESSION cookie so a share link never
-        // overwrites the real login (see cookieToken); everything else is the
-        // persistent login cookie.
+        // overwrites the real login (see cookieToken). An operator token is
+        // exchanged for a dashboard session ("os-..."): the cookie never
+        // carries the operator token itself, and a session can be ended
+        // server-side (logout, expiry).
         if (tok.rfind("sh-", 0) == 0) {
-            res.set_header("Set-Cookie", "abshare=" + tok +
-                           "; HttpOnly; SameSite=Lax; Path=/");
+            res.set_header("Set-Cookie", "abshare=" + tok + cookieFlags(req));
         } else {
-            res.set_header("Set-Cookie", "abtoken=" + tok +
-                           "; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000");
+            string cookieTok = tok;
+            if (tok.rfind("op-", 0) == 0) {
+                cookieTok = token::mintSession(dataDir.string(), op->name);
+                if (cookieTok.empty()) {
+                    res.status = 500;
+                    res.set_content("could not mint session", "text/plain");
+                    return;
+                }
+            }
+            res.set_header("Set-Cookie", "abtoken=" + cookieTok + cookieFlags(req) +
+                           "; Max-Age=2592000");
         }
         res.set_content(Json({{"name", op->name}, {"role", op->role}}).dump(),
                         "application/json");
@@ -3646,8 +3721,8 @@ int cmdServe(const vector<string>& args) {
     });
 
     // Drop only the share overlay: back to whoever was logged in underneath.
-    svr.Post("/api/share/exit", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Set-Cookie", "abshare=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+    svr.Post("/api/share/exit", [](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Set-Cookie", "abshare=" + cookieFlags(req) + "; Max-Age=0");
         res.set_content("ok", "text/plain");
     });
 
@@ -3656,6 +3731,7 @@ int cmdServe(const vector<string>& args) {
     // (Authorization header — MCP clients can send headers; the dashboard
     // cookie also works). Open mode admits everyone at admin rank.
     svr.Post("/mcp", [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res) {
+        if (!requireJson(req, res)) return;
         int rank = 3;
         string d = dataDir.string();
         optional<token::Operator> op;  // nullopt = open mode / full visibility
@@ -3704,9 +3780,12 @@ int cmdServe(const vector<string>& args) {
         res.set_content(dumpSafeS(reply), "application/json");
     });
 
-    svr.Post("/api/logout", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Set-Cookie", "abtoken=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
-        res.set_header("Set-Cookie", "abshare=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+    svr.Post("/api/logout", [dataDir, cookieNamed](const httplib::Request& req, httplib::Response& res) {
+        // End the session on the server too, not just in the browser.
+        string cur = cookieNamed(req, "abtoken");
+        if (cur.rfind("os-", 0) == 0) token::revokeSession(dataDir.string(), cur);
+        res.set_header("Set-Cookie", "abtoken=" + cookieFlags(req) + "; Max-Age=0");
+        res.set_header("Set-Cookie", "abshare=" + cookieFlags(req) + "; Max-Age=0");
         res.set_content("ok", "text/plain");
     });
 
@@ -3755,6 +3834,7 @@ int cmdServe(const vector<string>& args) {
         return out;
     };
     auto parseBody = [](const httplib::Request& req, httplib::Response& res, Json& body) {
+        if (!requireJson(req, res)) return false;
         try { body = Json::parse(req.body); return true; }
         catch (...) { res.status = 400; res.set_content("invalid JSON", "text/plain"); return false; }
     };
@@ -3804,12 +3884,12 @@ int cmdServe(const vector<string>& args) {
     });
 
     // Human decision from the dashboard: operator+ whose scope covers the app.
-    svr.Post("/api/approvals/decide", [dataDir, requireRole, currentOp, parseBody](const httplib::Request& req, httplib::Response& res) {
-        if (!requireRole(req, res, 2)) return;
+    svr.Post("/api/approvals/decide", [dataDir, requireSession, currentOp, parseBody](const httplib::Request& req, httplib::Response& res) {
+        if (!requireSession(req, res, 2)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
-        string id = body.value("id", "");
-        bool approve = body.value("approve", false);
+        string id = jsafe::str(body, "id");
+        bool approve = jsafe::boolean(body, "approve", false);
         auto op = currentOp(req);
         {
             lock_guard<mutex> lock(g_approvalsMutex);
@@ -4057,7 +4137,7 @@ int cmdServe(const vector<string>& args) {
         if (codeGuardBlocked()) { res.status = 429; res.set_content("too many attempts, try later", "text/plain"); return; }
         Json body;
         if (!parseBody(req, res, body)) return;
-        auto redeemed = token::redeemCode(dataDir.string(), body.value("code", ""));
+        auto redeemed = token::redeemCode(dataDir.string(), jsafe::str(body, "code"));
         if (!redeemed || redeemed->first != "pair") {
             codeGuardFail();
             res.status = 401;
@@ -4091,7 +4171,7 @@ int cmdServe(const vector<string>& args) {
         if (codeGuardBlocked()) { res.status = 429; res.set_content("too many attempts, try later", "text/plain"); return; }
         Json body;
         if (!parseBody(req, res, body)) return;
-        auto redeemed = token::redeemCode(dataDir.string(), body.value("code", ""));
+        auto redeemed = token::redeemCode(dataDir.string(), jsafe::str(body, "code"));
         if (!redeemed || redeemed->first != "login") {
             codeGuardFail();
             res.status = 401;
@@ -4102,8 +4182,8 @@ int cmdServe(const vector<string>& args) {
         string sess = token::mintSession(dataDir.string(), name);
         if (sess.empty()) { res.status = 500; res.set_content("could not mint session", "text/plain"); return; }
         auto op = token::verifyOperator(dataDir.string(), sess);  // resolve role for the reply
-        res.set_header("Set-Cookie", "abtoken=" + sess +
-                       "; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000");
+        res.set_header("Set-Cookie", "abtoken=" + sess + cookieFlags(req) +
+                       "; Max-Age=2592000");
         res.set_content(dumpSafeS(Json({{"name", name}, {"role", op ? op->role : "viewer"}})), "application/json");
     });
 
@@ -4111,19 +4191,19 @@ int cmdServe(const vector<string>& args) {
     // Dashboard -> agent command bridge. Blocks until the agent replies (or
     // 15s). Restart is handled by the supervisor itself; 'call' relays an MCP
     // tool call to the app (agent-side allowlist applies).
-    svr.Post(R"(/api/command/([^/]+))", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
-        if (!requireRole(req, res, 2)) return;
+    svr.Post(R"(/api/command/([^/]+))", [requireSession, appVisible](const httplib::Request& req, httplib::Response& res) {
+        if (!requireSession(req, res, 2)) return;
         string id = req.matches[1];
+        if (!validAppId(id)) { res.status = 400; return; }
         if (!appVisible(req, id)) { res.status = 404; return; }
-        Json body;
-        try {
-            body = Json::parse(req.body);
-        } catch (...) {
+        if (!requireJson(req, res)) return;
+        Json body = Json::parse(req.body, nullptr, false);
+        if (!body.is_object()) {
             res.status = 400;
             res.set_content("invalid JSON", "text/plain");
             return;
         }
-        string action = body.value("action", "");
+        string action = jsafe::str(body, "action");
         if (action != "restart" && action != "call" && action != "list_tools" &&
             action != "update" && action != "rollback") {
             res.status = 400;
@@ -4146,21 +4226,26 @@ int cmdServe(const vector<string>& args) {
 
     // Agent push: health JSON. Body = get_health result + {"app": "<id>"}.
     svr.Post("/api/heartbeat", [dataDir, authOk](const httplib::Request& req, httplib::Response& res) {
-        Json body;
-        try {
-            body = Json::parse(req.body);
-        } catch (...) {
+        // The bearer token names its app (hash reverse-lookup), so the caller is
+        // authenticated before the body is parsed.
+        string bearer = req.get_header_value("Authorization");
+        optional<string> tokenApp = bearer.rfind("Bearer ", 0) == 0
+            ? token::resolveAgent(dataDir.string(), bearer.substr(7)) : nullopt;
+        if (!tokenApp) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
+        if (!requireJson(req, res)) return;
+        Json body = Json::parse(req.body, nullptr, false);
+        if (!body.is_object()) {
             res.status = 400;
             res.set_content("invalid JSON", "text/plain");
             return;
         }
-        string id = body.value("app", "");
+        string id = jsafe::str(body, "app");
         if (!validAppId(id)) {
             res.status = 400;
             res.set_content("missing or invalid 'app' id", "text/plain");
             return;
         }
-        if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
+        if (id != *tokenApp || !authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
         body.erase("app");
         {
             lock_guard<mutex> lock(g_appsMutex);
@@ -4198,6 +4283,14 @@ int cmdServe(const vector<string>& args) {
         if (req.body.empty()) {
             res.status = 400;
             res.set_content("empty body", "text/plain");
+            return;
+        }
+        if (req.body.size() > kMaxImageBytes) {
+            logWarning("anchorbolt") << "thumbnail from '" << id << "' refused: "
+                                     << req.body.size() << " bytes exceeds the "
+                                     << kMaxImageBytes << " byte limit";
+            res.status = 413;
+            res.set_content("image too large", "text/plain");
             return;
         }
         // Dedup: a static screen re-encodes to byte-identical JPEG (deterministic
@@ -4244,11 +4337,28 @@ int cmdServe(const vector<string>& args) {
             res.set_content("empty body", "text/plain");
             return;
         }
+        if (req.body.size() > kMaxImageBytes) {
+            logWarning("anchorbolt") << "image '" << name << "' from '" << id << "' refused: "
+                                     << req.body.size() << " bytes exceeds the "
+                                     << kMaxImageBytes << " byte limit";
+            res.status = 413;
+            res.set_content("image too large", "text/plain");
+            return;
+        }
         // Dedup per image name (same rule as thumbnails above).
         bool dup = false;
         {
             lock_guard<mutex> lock(g_appsMutex);
-            auto& slot = g_apps[id].images[name];
+            auto& st = g_apps[id];
+            if (!st.images.count(name) && st.images.size() >= kMaxImagesPerApp) {
+                logWarning("anchorbolt") << "image '" << name << "' from '" << id
+                                         << "' refused: the app already has "
+                                         << kMaxImagesPerApp << " named images";
+                res.status = 429;
+                res.set_content("too many images for this app", "text/plain");
+                return;
+            }
+            auto& slot = st.images[name];
             dup = slot.jpeg.size() == req.body.size() &&
                   memcmp(slot.jpeg.data(), req.body.data(), req.body.size()) == 0;
             if (!dup) {
@@ -4270,6 +4380,7 @@ int cmdServe(const vector<string>& args) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         string name = req.matches[2];
+        if (!validAppId(id) || !validAppId(name)) { res.status = 400; return; }
         if (!appVisible(req, id)) { res.status = 404; return; }
         lock_guard<mutex> lock(g_appsMutex);
         auto it = g_apps.find(id);
@@ -4289,16 +4400,20 @@ int cmdServe(const vector<string>& args) {
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
         if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
-        Json body;
-        try {
-            body = Json::parse(req.body);
-        } catch (...) {
+        if (!requireJson(req, res)) return;
+        Json body = Json::parse(req.body, nullptr, false);
+        if (!body.is_object()) {
             res.status = 400;
             return;
         }
-        string src = body.value("src", "app");
-        string bfile = body.value("file", "");
-        int64_t bend = body.value("end", (int64_t)0);
+        string src = jsafe::str(body, "src", "app");
+        if (src != "app" && src != "sup") {
+            res.status = 400;
+            res.set_content("unknown log source", "text/plain");
+            return;
+        }
+        string bfile = jsafe::str(body, "file");
+        int64_t bend = jsafe::i64(body, "end");
         string now = getTimestampString("%H:%M:%S");
         fs::path dir = appContentDir(dataDir, id);
         error_code ec;
@@ -4313,7 +4428,7 @@ int cmdServe(const vector<string>& args) {
         // Seed history before appending new lines, so old lines keep lower seqs.
         preloadAppLogs(dataDir, id, st);
         ofstream out(dir / ("log-" + getTimestampString("%Y-%m-%d") + ".jsonl"), ios::app);
-        for (auto& l : body.value("lines", Json::array())) {
+        for (auto& l : jsafe::array(body, "lines")) {
             if (!l.is_string()) continue;
             LogLine line{st.nextLogSeq++, now, src, l.get<string>()};
             out << Json({{"at", line.at}, {"src", line.src}, {"text", line.text}}).dump() << "\n";
@@ -4331,6 +4446,7 @@ int cmdServe(const vector<string>& args) {
     svr.Get(R"(/api/logdays/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
+        if (!validAppId(id)) { res.status = 400; return; }
         if (!appVisible(req, id)) { res.status = 404; return; }
         Json dates = Json::array();
         for (auto& f : dailyFiles(dataDir, id, "log-")) {
@@ -4345,6 +4461,7 @@ int cmdServe(const vector<string>& args) {
     svr.Get(R"(/api/logdownload/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
+        if (!validAppId(id)) { res.status = 400; return; }
         if (!appVisible(req, id)) { res.status = 404; return; }
         string range = req.has_param("range") ? req.get_param_value("range") : "all";
         int maxDays = range == "today" ? 1 : range == "month" ? 31 : 1000000;
@@ -4398,6 +4515,7 @@ int cmdServe(const vector<string>& args) {
     svr.Get(R"(/api/log/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
+        if (!validAppId(id)) { res.status = 400; return; }
         if (!appVisible(req, id)) { res.status = 404; return; }
         // ?date=YYYY-MM-DD reads a whole day straight from disk (a static view);
         // no date = the live in-memory ring via the ?after= cursor.
@@ -4449,10 +4567,9 @@ int cmdServe(const vector<string>& args) {
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
         if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
-        Json body;
-        try {
-            body = Json::parse(req.body);
-        } catch (...) {
+        if (!requireJson(req, res)) return;
+        Json body = Json::parse(req.body, nullptr, false);
+        if (!body.is_object()) {
             res.status = 400;
             return;
         }
@@ -4463,12 +4580,13 @@ int cmdServe(const vector<string>& args) {
         string now = getTimestampString("%H:%M:%S");
         lock_guard<mutex> lock(g_appsMutex);
         auto& st = g_apps[id];
-        for (auto& a : body.value("alerts", Json::array())) {
+        for (auto& a : jsafe::array(body, "alerts")) {
+            if (!a.is_object()) continue;
             // LogLine.src carries the event type (restart/up/down/update/
             // stop/alert). Only incidents bump the wall badge — recoveries
             // and clean stops are list-only, or a normal day would glow red.
-            string ev = a.value("event", "alert");
-            LogLine line{st.nextAlertSeq++, a.value("at", now), ev, a.value("text", "")};
+            string ev = jsafe::str(a, "event", "alert");
+            LogLine line{st.nextAlertSeq++, jsafe::str(a, "at", now), ev, jsafe::str(a, "text")};
             if (line.text.empty()) continue;
             out << Json({{"at", line.at}, {"event", ev}, {"text", line.text}}).dump() << "\n";
             // Fan out to serve-side sinks too (fleet-wide notify config); the
@@ -4490,6 +4608,7 @@ int cmdServe(const vector<string>& args) {
     svr.Get(R"(/api/alert/([^/]+))", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
+        if (!validAppId(id)) { res.status = 400; return; }
         if (!appVisible(req, id)) { res.status = 404; return; }
         uint64_t after = 0;
         if (req.has_param("after")) {
@@ -4516,6 +4635,7 @@ int cmdServe(const vector<string>& args) {
     svr.Post(R"(/api/alert/([^/]+)/clear)", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 2)) return;
         string id = req.matches[1];
+        if (!validAppId(id)) { res.status = 400; return; }
         if (!appVisible(req, id)) { res.status = 404; return; }
         lock_guard<mutex> lock(g_appsMutex);
         auto it = g_apps.find(id);
@@ -4592,6 +4712,7 @@ int cmdServe(const vector<string>& args) {
     svr.Get(R"(/api/thumbtimes/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
+        if (!validAppId(id)) { res.status = 400; return; }
         if (!appVisible(req, id)) { res.status = 404; return; }
         string date = req.has_param("date") ? req.get_param_value("date")
                                             : fmtTimePoint(chrono::system_clock::now(), "%Y-%m-%d");
@@ -4612,6 +4733,7 @@ int cmdServe(const vector<string>& args) {
     svr.Get(R"(/api/thumb/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
+        if (!validAppId(id)) { res.status = 400; return; }
         if (!appVisible(req, id)) { res.status = 404; return; }
         // ?ts=YYYYMMDD-HHMMSS serves a stored historical frame straight from disk
         // (validated to that exact shape so it can't escape the thumbs dir).
@@ -4643,9 +4765,11 @@ int cmdServe(const vector<string>& args) {
     // this endpoint IS what keeps the agent streaming; stop polling and the
     // agent's own 10s idle timeout tears it down. 404 when no fresh frame yet
     // (the very first poll after arming is expected to 404).
-    svr.Get(R"(/api/live/([^/]+))", [requireRole](const httplib::Request& req, httplib::Response& res) {
+    svr.Get(R"(/api/live/([^/]+))", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
+        if (!validAppId(id)) { res.status = 400; return; }
+        if (!appVisible(req, id)) { res.status = 404; return; }
         auto now = chrono::steady_clock::now();
         vector<unsigned char> frame;
         uint64_t seq = 0;

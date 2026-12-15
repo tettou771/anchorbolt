@@ -55,7 +55,9 @@ bool WsHub::start(int port, const string& bindAddress) {
     });
     connL_ = server_.onClientConnect.listen([this](TcpClientConnectEventArgs& e) {
         lock_guard<mutex> lock(mutex_);
-        conns_[e.clientId] = Conn{};
+        Conn c;
+        c.connectedAt = chrono::steady_clock::now();
+        conns_[e.clientId] = std::move(c);
     });
     discL_ = server_.onClientDisconnect.listen([this](TcpClientDisconnectEventArgs& e) {
         bool wasOpen = false;
@@ -75,13 +77,44 @@ bool WsHub::start(int port, const string& bindAddress) {
             }
         }
     });
-    return server_.start(port, 64);
+    if (!server_.start(port, 64)) return false;
+    reaperStop_ = false;
+    reaper_ = thread([this] { reaperLoop(); });
+    return true;
 }
 
 void WsHub::stop() {
+    reaperStop_ = true;
+    if (reaper_.joinable()) reaper_.join();
     server_.stop();
     lock_guard<mutex> lock(mutex_);
     conns_.clear();
+}
+
+// A connection that has not sent a valid hello within kHelloTimeoutSec is
+// dropped, so idle sockets do not hold a slot.
+void WsHub::reaperLoop() {
+    while (!reaperStop_) {
+        this_thread::sleep_for(chrono::milliseconds(200));
+        vector<pair<int, bool>> expired;   // (clientId, handshake completed)
+        {
+            lock_guard<mutex> lock(mutex_);
+            auto now = chrono::steady_clock::now();
+            for (auto& [id, c] : conns_) {
+                if (c.verified || c.closing) continue;
+                if (now - c.connectedAt > chrono::seconds(kHelloTimeoutSec)) {
+                    c.closing = true;
+                    expired.push_back({id, c.open});
+                }
+            }
+        }
+        for (auto& [id, open] : expired) {
+            logWarning("anchorbolt") << "ws: closing connection " << id << ": no hello within "
+                                     << kHelloTimeoutSec << "s";
+            if (open) closeClient(id);
+            else server_.disconnectClient(id);
+        }
+    }
 }
 
 bool WsHub::sendText(int clientId, const string& text) {
@@ -93,10 +126,10 @@ void WsHub::closeClient(int clientId) {
     server_.disconnectClient(clientId);
 }
 
-void WsHub::allowLargeFrames(int clientId) {
+void WsHub::markVerified(int clientId) {
     lock_guard<mutex> lock(mutex_);
     auto it = conns_.find(clientId);
-    if (it != conns_.end()) it->second.large = true;
+    if (it != conns_.end()) it->second.verified = true;
 }
 
 void WsHub::handleReceive(int clientId, const char* data, size_t size) {
@@ -159,7 +192,7 @@ void WsHub::handleReceiveImpl(int clientId, const char* data, size_t size) {
             }
             // Check the declared length before it is used in any arithmetic
             // (header + len could wrap) or any allocation.
-            if (len > (c.large ? kMaxFrameBytes : kMaxFrameBytesUnverified)) {
+            if (len > (c.verified ? kMaxFrameBytes : kMaxFrameBytesUnverified)) {
                 logWarning("anchorbolt") << "ws: closing connection " << clientId
                                          << ": frame of " << len << " bytes exceeds the limit";
                 c.buf.clear();

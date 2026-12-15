@@ -26,7 +26,7 @@
 //
 //   config/shares.json     {sha256(share-tok): {scope?, expires, created}}
 //                          — read-only share links delivered as URLs
-//   state/sessions.json    {sha256(session-tok): {name, created}}
+//   state/sessions.json    {sha256(session-tok): {name, created, expires}}
 //                          — login-code sessions (resolve to a live operator)
 //   state/codes.json       {6-digit: {kind, subject, expires}}
 //                          — single-use pairing / login codes (10 min TTL)
@@ -141,7 +141,12 @@ tc::Json hiddenApps(const std::string& dataDir);
 // --- sessions ---
 
 // Mint a login session for an operator. Returns the plaintext "os-..." token.
+// Sessions expire after 30 days (the cookie's lifetime); expired ones are
+// treated as invalid and pruned.
 std::string mintSession(const std::string& dataDir, const std::string& name);
+
+// End a session now (logout). False if it was not found.
+bool revokeSession(const std::string& dataDir, const std::string& tok);
 
 // --- 6-digit codes (single-use, TTL) ---
 

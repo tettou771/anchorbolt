@@ -174,6 +174,13 @@ At installation scale (a few MB/day/app) a file scan answers "the errors around
 2am last night" at ripgrep speed, and append-only files are crash-proof,
 migration-free, and readable with `less` when everything else is broken.
 
+**Ingest limits** (per app, from venues): thumbnails and status images over
+4 MiB are refused (413), an app may hold at most 32 named status images (429),
+and HTTP bodies over 16 MiB are refused. Each refusal is logged. JSON endpoints
+(`/mcp`, the dashboard API, and the agents' heartbeat/log/alert pushes) require
+`Content-Type: application/json`; `anchorbolt start` already sends it. A WebSocket
+connection must send a valid hello within 10 s or it is closed.
+
 **Retention** (`--keep-days`, default 90, 0 = forever) prunes stored JSONL and
 images older than the cutoff, hourly. Thumbnails get an extra thinning: the last
 24h is kept complete, older shots thin to one per hour. This is **independent of
@@ -366,6 +373,14 @@ pointer is per-user: run the CLI as the same user as the serve process.
 
 `serve --auto-approve` restores direct execution (e.g. a trusted LAN where the
 20 s wait is not worth it).
+
+An approval is decided by someone other than whoever requested it: a request
+made through `/mcp` with operator `bob`'s token cannot be approved by `bob`'s
+dashboard session (use another operator, or `anchorbolt approvals` on the
+server machine). Dashboard commands and approval decisions need a signed-in
+session (`os-...`); logging in with an operator token exchanges it for one, so
+the cookie never carries the token itself. Sessions last 30 days (the cookie's
+lifetime) and `/api/logout` ends the session on the server.
 
 > **Open-mode caution:** with no operators registered, `/mcp` grants everyone
 > admin — which means remote restart to anyone with the URL. Register an

@@ -2,6 +2,7 @@
 #include "Sha.h"
 #include "DataDir.h"
 #include "FileUtil.h"
+#include "JsonSafe.h"
 
 #include <TrussC.h>
 
@@ -200,6 +201,9 @@ vector<string> parseScopeArg(const string& csv) {
 
 namespace token {
 
+// A session lasts as long as its cookie (Max-Age 30 days).
+constexpr int64_t kSessionTtlSec = 30 * 24 * 3600;
+
 // --- agent tokens ---
 
 bool verify(const string& dataDir, const string& appId, const string& tok) {
@@ -287,9 +291,19 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok) {
     // dead and prune it lazily so revocation stays instant here too.
     Json sessions = loadRegistry(sessionsPath(dataDir));
     if (sessions.contains(hash) && sessions[hash].is_object()) {
-        string name = sessions[hash].value("name", "");
-        if (ops.contains(name) && ops[name].is_object()) {
-            return Operator{name, ops[name].value("role", "viewer"), scopeVec(ops[name])};
+        int64_t now = (int64_t)time(nullptr);
+        int64_t exp = jsafe::i64(sessions[hash], "expires");
+        bool live = true;
+        if (exp == 0) {
+            // A session from before expiry existed: its window starts now.
+            sessions[hash]["expires"] = now + kSessionTtlSec;
+            saveRegistry(dataDir, sessionsPath(dataDir), sessions);
+        } else if (now >= exp) {
+            live = false;
+        }
+        string name = jsafe::str(sessions[hash], "name");
+        if (live && ops.contains(name) && ops[name].is_object()) {
+            return Operator{name, jsafe::str(ops[name], "role", "viewer"), scopeVec(ops[name])};
         }
         sessions.erase(hash);
         saveRegistry(dataDir, sessionsPath(dataDir), sessions);
@@ -342,6 +356,7 @@ Json listShares(const string& dataDir) {
 }
 
 bool revokeShare(const string& dataDir, const string& hashPrefix) {
+    if (hashPrefix.empty()) return false;   // an empty prefix would match the first share
     Json shares = loadRegistry(sharesPath(dataDir));
     for (auto it = shares.begin(); it != shares.end(); ++it) {
         if (it.key().rfind(hashPrefix, 0) == 0) {
@@ -487,11 +502,28 @@ Json hiddenApps(const string& dataDir) {
 
 string mintSession(const string& dataDir, const string& name) {
     Json sessions = loadRegistry(sessionsPath(dataDir));
+    int64_t now = (int64_t)time(nullptr);
+    // Drop expired sessions while the file is open anyway.
+    for (auto it = sessions.begin(); it != sessions.end();) {
+        int64_t exp = jsafe::i64(*it, "expires");
+        if (exp != 0 && now >= exp) it = sessions.erase(it);
+        else ++it;
+    }
     string tok = mintToken("os-");
     sessions[sha::sha256Hex(tok)] = {{"name", name},
-                                     {"created", getTimestampString("%Y-%m-%dT%H:%M:%S")}};
+                                     {"created", getTimestampString("%Y-%m-%dT%H:%M:%S")},
+                                     {"expires", now + kSessionTtlSec}};
     if (!saveRegistry(dataDir, sessionsPath(dataDir), sessions)) return "";
     return tok;
+}
+
+bool revokeSession(const string& dataDir, const string& tok) {
+    if (tok.empty()) return false;
+    Json sessions = loadRegistry(sessionsPath(dataDir));
+    string hash = sha::sha256Hex(tok);
+    if (!sessions.contains(hash)) return false;
+    sessions.erase(hash);
+    return saveRegistry(dataDir, sessionsPath(dataDir), sessions);
 }
 
 // --- 6-digit codes ---
