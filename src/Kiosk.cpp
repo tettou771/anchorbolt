@@ -5,12 +5,13 @@
 // nobody is watching: update and release-upgrade popups, notification
 // banners, idle blanking / lock / suspend, crash-report dialogs, the "not
 // responding" dialog and the Activities hot corner. Per-user settings
-// (gsettings, a file in ~/.config) need no root; the two items under /etc go
-// through sudo, and only after a yes.
+// (gsettings, a file in ~/.config) need no root; the items that change files
+// under /etc or a system service go through sudo, and only after a yes.
 //
 // Every change is recorded first (setting, previous value, new value, time)
-// in the state dir; `kiosk undo` puts the previous values back. A second run
-// reports what is already set and keeps the first run's previous values.
+// in the state dir; `kiosk undo` puts the previous values back, each setting
+// on its own (for a file: only the line of that key). A second run reports
+// what is already set and keeps the first run's previous values.
 // =============================================================================
 
 #include "Kiosk.h"
@@ -52,11 +53,13 @@ void printKioskHelp() {
         "Sets an Ubuntu desktop (GNOME) up for exhibition use: no update or crash\n"
         "popups, no notification banners, no screen blanking, lock or suspend when\n"
         "idle, and so on. Settings are per user, for the user running it; items\n"
-        "under /etc say '(needs sudo)' and run sudo only when chosen. Each previous\n"
-        "value is recorded in the state dir ('anchorbolt where' shows it) before it\n"
-        "is changed. Automatic login ('autologin', GDM) is never part of --yes or\n"
-        "'apply all': it is asked on its own with no default, or applied when named\n"
-        "in --items.\n"
+        "that change files under /etc or a system service say '(needs sudo)' and\n"
+        "run sudo only when chosen. Each previous value is recorded in the state\n"
+        "dir ('anchorbolt where' shows it) before it is changed; 'undo' puts each\n"
+        "setting back on its own (in a file, only the line of that key) and leaves\n"
+        "one alone that no longer holds the value set here. Automatic login\n"
+        "('autologin', GDM) is never part of --yes or 'apply all': it is asked on\n"
+        "its own with no default, or applied when named in --items.\n"
         "\n"
         "EXIT STATUS\n"
         "  0  every chosen item is set (or nothing was chosen)\n"
@@ -69,7 +72,7 @@ void printKioskHelp() {
 // setting's kind, so another front end can drive the same table.
 
 struct Setting {
-    enum Kind { GSetting, IniFile } kind = GSetting;
+    enum Kind { GSetting, IniFile, Unit } kind = GSetting;
     // GSetting: the value as `gsettings get` prints it, so the two compare.
     string schema, key, value;
     // IniFile: a key=value line in a file, inside [group] when group is set.
@@ -78,10 +81,20 @@ struct Setting {
     string createAs;     // content when the file is absent ("" = item n/a then)
     fs::path onlyIf;     // n/a unless this exists
     bool sudo = false;
+    // Unit: a system service that is disabled and stopped. When pipeName is
+    // set, the setting also counts as set only once /proc/sys/kernel/core_pattern
+    // no longer pipes to a program of that name.
+    string unit, pipeName;
 
     string id() const {
-        return kind == GSetting ? "gsettings " + schema + " " + key
-                                : "file " + file().string() + " " + key;
+        if (kind == GSetting) return "gsettings " + schema + " " + key;
+        if (kind == Unit) return "unit " + unit;
+        return "file " + file().string() + " " + key;
+    }
+    string where() const {   // for messages
+        if (kind == GSetting) return schema + " " + key;
+        if (kind == Unit) return unit;
+        return "";
     }
 };
 
@@ -91,6 +104,8 @@ struct Item {
         : key(move(k)), label(move(l)), detail(move(d)), settings(move(s)) {}
     string key, label, detail;
     vector<Setting> settings;
+    // One line printed when the item is applied: what it does not do.
+    string note;
     // Never part of "apply all" / --yes: asked on its own, with no default,
     // or applied when named in --items.
     bool separate = false;
@@ -166,7 +181,15 @@ const vector<Item>& items() {
                             currentUser() + " without a password.";
         autologin.question = "Turn on automatic login for " + currentUser() + "?";
         autologin.naReason = "no " + gdmConfFile().string() + ": GDM is not the display manager here";
-        return vector<Item>{
+        // apport.service runs `apport --start` at boot, which points the
+        // kernel's core_pattern at apport whatever /etc/default/apport says;
+        // stopping it runs `apport --stop`, which sets core_pattern to "core".
+        Setting apportUnit;
+        apportUnit.kind = Setting::Unit;
+        apportUnit.unit = "apport.service";
+        apportUnit.pipeName = "apport";
+        apportUnit.sudo = true;
+        vector<Item> list{
             {"updates", "Software update popups",
              "Software Updater no longer opens or notifies by itself (from the next login)",
              {hideNotifier,
@@ -192,8 +215,8 @@ const vector<Item>& items() {
              "no \"problem detected\" dialog after a program crashes",
              {gs("com.ubuntu.update-notifier", "show-apport-crashes", "false")}},
             {"apport", "Crash report collection",
-             "enabled=0 in /etc/default/apport (from the next boot)",
-             {ini(apportFile, "", "enabled", "0", true)}},
+             "crashed programs are no longer handed to apport: no new reports in /var/crash (from now on)",
+             {ini(apportFile, "", "enabled", "0", true), apportUnit}},
             {"not-responding", "\"Not responding\" dialog",
              "no force-quit dialog over a busy app; anchorbolt's watchdog handles hangs",
              {gs("org.gnome.mutter", "check-alive-timeout", "uint32 0")}},
@@ -202,6 +225,13 @@ const vector<Item>& items() {
              {gs("org.gnome.desktop.interface", "enable-hot-corners", "false")}},
             autologin,
         };
+        for (auto& it : list) {
+            if (it.key == "updates")
+                it.note = "a Software Updater window that is open now stays open; close it by hand";
+            if (it.key == "screen-blank")
+                it.note = "a screen that is already blank or locked stays so until someone wakes or unlocks it";
+        }
+        return list;
     }();
     return table;
 }
@@ -252,40 +282,83 @@ bool isCommentedKeyLine(const string& line, const string& key) {
     return isKeyLine(t.substr(1), key, nullptr);
 }
 
+struct Lines {
+    vector<string> v;
+    bool trailingNewline = true;
+};
+
+Lines splitLines(const string& content) {
+    Lines l;
+    istringstream in(content);
+    string x;
+    while (getline(in, x)) l.v.push_back(x);
+    l.trailingNewline = content.empty() || content.back() == '\n';
+    return l;
+}
+
+string joinLines(const Lines& l) {
+    string out;
+    for (size_t i = 0; i < l.v.size(); ++i) {
+        out += l.v[i];
+        if (i + 1 < l.v.size() || l.trailingNewline) out += "\n";
+    }
+    return out;
+}
+
+// Where a key sits inside [group] (anywhere when group is ""): its active
+// line, else the first commented-out one, and the group header.
+struct KeyPos { int active = -1, commented = -1, header = -1; };
+
+KeyPos findKey(const vector<string>& lines, const string& group, const string& key) {
+    KeyPos p;
+    string cur;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        string g;
+        if (isGroupLine(lines[i], &g)) { cur = g; if (g == group) p.header = (int)i; continue; }
+        if (!group.empty() && cur != group) continue;
+        if (isKeyLine(lines[i], key, nullptr)) { p.active = (int)i; break; }
+        if (p.commented < 0 && isCommentedKeyLine(lines[i], key)) p.commented = (int)i;
+    }
+    return p;
+}
+
+// What one key looked like before it was set, so undo can put back exactly
+// that line: "set" (an active line), "commented" (only a commented-out line),
+// "absent" (no line; one was inserted), "no-file" (the file was created).
+struct KeyBefore {
+    string kind;
+    string line;              // the replaced line ("set" / "commented")
+    bool addedGroup = false;  // "absent": the [group] header was added too
+};
+
 // Set key=value: the existing line is replaced in place (comments and the
 // rest of the file stay as they were). A key that is only there commented out
 // is set on that line; a missing key goes right under its group header; a
 // missing group is added at the end.
-string iniSet(const string& content, const string& group, const string& key, const string& value) {
-    vector<string> lines;
-    {
-        istringstream in(content);
-        string l;
-        while (getline(in, l)) lines.push_back(l);
+string iniSet(const string& content, const string& group, const string& key, const string& value,
+              KeyBefore* before = nullptr) {
+    Lines l = splitLines(content);
+    l.trailingNewline = true;
+    KeyPos p = findKey(l.v, group, key);
+    KeyBefore b;
+    string line = key + "=" + value;
+    if (p.active >= 0) { b.kind = "set"; b.line = l.v[p.active]; l.v[p.active] = line; }
+    else if (p.commented >= 0) { b.kind = "commented"; b.line = l.v[p.commented]; l.v[p.commented] = line; }
+    else if (p.header >= 0) { b.kind = "absent"; l.v.insert(l.v.begin() + p.header + 1, line); }
+    else {
+        b.kind = "absent";
+        if (!group.empty()) { l.v.push_back("[" + group + "]"); b.addedGroup = true; }
+        l.v.push_back(line);
     }
-    string cur;
-    int header = -1, commented = -1;
-    for (size_t i = 0; i < lines.size(); ++i) {
-        string g;
-        if (isGroupLine(lines[i], &g)) { cur = g; if (g == group) header = (int)i; continue; }
-        if (!group.empty() && cur != group) continue;
-        if (isKeyLine(lines[i], key, nullptr)) {
-            lines[i] = key + "=" + value;
-            header = -2;
-            break;
-        }
-        if (commented < 0 && isCommentedKeyLine(lines[i], key)) commented = (int)i;
-    }
-    if (header == -2) {}
-    else if (commented >= 0) lines[commented] = key + "=" + value;
-    else if (header >= 0) lines.insert(lines.begin() + header + 1, key + "=" + value);
-    else if (header == -1) {
-        if (!group.empty()) lines.push_back("[" + group + "]");
-        lines.push_back(key + "=" + value);
-    }
-    string out;
-    for (auto& l : lines) out += l + "\n";
-    return out;
+    if (before) *before = b;
+    return joinLines(l);
+}
+
+string beforeShown(const KeyBefore& b, const string& key) {
+    if (b.kind == "set") return trimWs(b.line);
+    if (b.kind == "commented") return trimWs(b.line) + " (commented out)";
+    if (b.kind == "no-file") return "(no file)";
+    return "(no " + key + " line)";
 }
 
 bool gsGet(const string& schema, const string& key, string& out) {
@@ -343,6 +416,65 @@ bool writeFileAs(const fs::path& target, const string& content, bool sudo, strin
     return true;
 }
 
+// Run one command with sudo. Without a terminal sudo must not wait for a
+// password: -n.
+bool runSudo(const string& cmd, string& why) {
+    if (!haveTool("sudo")) { why = "sudo is not available"; return false; }
+    cout << "    sudo: " << cmd << endl;
+    if (!run(string(stdinIsTty() ? "sudo " : "sudo -n ") + cmd)) {
+        why = "sudo did not run it (no permission or no password given), or it failed";
+        return false;
+    }
+    return true;
+}
+
+fs::path corePatternFile() { return "/proc/sys/kernel/core_pattern"; }
+
+string corePatternNow() {
+    auto c = readFile(corePatternFile());
+    if (!c) return "";
+    return trimWs(c->substr(0, c->find('\n')));
+}
+
+// A core_pattern starting with '|' hands each crash to that program.
+bool pipesTo(const string& pattern, const string& name) {
+    return !pattern.empty() && pattern[0] == '|' && pattern.find(name) != string::npos;
+}
+
+// A unit's state as systemctl prints it ("enabled" / "disabled" / "masked",
+// "active" / "inactive" / "failed").
+struct UnitNow {
+    bool exists = false;
+    string enabled, active, corePattern;
+    string shown() const { return enabled + ", " + active; }
+};
+
+UnitNow unitNow(const Setting& s) {
+    UnitNow u;
+    if (!haveTool("systemctl")) return u;
+    string out;
+    // is-enabled exits non-zero for "disabled" too; its output tells.
+    runCapture("systemctl is-enabled " + quoteArg(s.unit), out);
+    u.enabled = trimWs(out.substr(0, out.find('\n')));
+    if (u.enabled.empty() || u.enabled.find_first_of(" :") != string::npos) return u;   // no such unit
+    u.exists = true;
+    runCapture("systemctl is-active " + quoteArg(s.unit), out);
+    u.active = trimWs(out.substr(0, out.find('\n')));
+    if (!s.pipeName.empty()) u.corePattern = corePatternNow();
+    return u;
+}
+
+bool unitStopped(const UnitNow& u) {
+    return u.active != "active" && u.active != "activating" && u.active != "reloading";
+}
+
+bool unitAtTarget(const Setting& s, const UnitNow& u) {
+    bool off = u.enabled == "disabled" || u.enabled.rfind("masked", 0) == 0;
+    return off && unitStopped(u) && (s.pipeName.empty() || !pipesTo(u.corePattern, s.pipeName));
+}
+
+const char* kUnitTarget = "disabled, inactive";
+
 // The state of one setting right now.
 struct Current {
     bool available = false;
@@ -350,6 +482,7 @@ struct Current {
     string shown;                 // value for display
     string why;                   // why it is not available
     optional<string> content;     // IniFile: whole file (nullopt = absent)
+    UnitNow unit;                 // Unit
 };
 
 bool iniHasCommented(const string& content, const string& group, const string& key) {
@@ -364,6 +497,14 @@ bool iniHasCommented(const string& content, const string& group, const string& k
 
 Current readSetting(const Setting& s) {
     Current c;
+    if (s.kind == Setting::Unit) {
+        c.unit = unitNow(s);
+        if (!c.unit.exists) { c.why = "(no " + s.unit + " here)"; return c; }
+        c.available = true;
+        c.shown = c.unit.shown();
+        c.atTarget = unitAtTarget(s, c.unit);
+        return c;
+    }
     if (s.kind == Setting::GSetting) {
         string v;
         if (!gsGet(s.schema, s.key, v)) { c.why = "(not on this machine)"; return c; }
@@ -459,31 +600,60 @@ bool applySetting(const Item& it, const Setting& s, Json& rec, string& why) {
     bool added = existing == nullptr;
     string now = getTimestampString("%Y-%m-%d %H:%M:%S");
     string newContent;
-    if (s.kind == Setting::IniFile)
-        newContent = iniSet(c.content ? *c.content : s.createAs, s.group, s.key, s.value);
+    KeyBefore before;
+    if (s.kind == Setting::IniFile) {
+        newContent = iniSet(c.content ? *c.content : s.createAs, s.group, s.key, s.value, &before);
+        if (!c.content) before = KeyBefore{"no-file", "", false};
+    }
     if (added) {
         Json e = {{"item", it.key}, {"setting", id}, {"at", now}};
         if (s.kind == Setting::GSetting) {
             e["kind"] = "gsettings"; e["schema"] = s.schema; e["key"] = s.key;
             e["from"] = c.shown; e["to"] = s.value;
+        } else if (s.kind == Setting::Unit) {
+            // Undo enables / starts it again only as far as it was before.
+            e["kind"] = "unit"; e["unit"] = s.unit; e["sudo"] = s.sudo;
+            e["fromEnabled"] = c.unit.enabled; e["fromActive"] = c.unit.active;
+            e["fromShown"] = c.shown; e["toShown"] = kUnitTarget;
+            if (!s.pipeName.empty()) { e["pipeName"] = s.pipeName; e["corePatternBefore"] = c.unit.corePattern; }
         } else {
-            e["kind"] = "file"; e["path"] = s.file().string(); e["key"] = s.key; e["sudo"] = s.sudo;
-            e["fromShown"] = c.shown; e["toShown"] = s.key + "=" + s.value;
-            e["from"] = c.content ? Json(*c.content) : Json(nullptr);
-            e["to"] = newContent;
+            // Per key: the line it replaced (or that there was none), so undo
+            // touches only this line and leaves other edits to the file alone.
+            e["kind"] = "file"; e["path"] = s.file().string(); e["group"] = s.group;
+            e["key"] = s.key; e["value"] = s.value; e["sudo"] = s.sudo;
+            e["before"] = before.kind;
+            e["beforeLine"] = (before.kind == "set" || before.kind == "commented") ? Json(before.line) : Json(nullptr);
+            e["addedGroup"] = before.addedGroup;
+            e["fromShown"] = beforeShown(before, s.key); e["toShown"] = s.key + "=" + s.value;
+            if (before.kind == "no-file") e["created"] = newContent;
         }
         rec["changes"].push_back(e);
-    } else if (s.kind == Setting::IniFile) {
-        (*existing)["to"] = newContent;   // undo compares against what is there now
+    } else if (s.kind == Setting::IniFile && existing->value("before", "") == "no-file") {
+        (*existing)["created"] = newContent;   // undo removes the file only while it is exactly this
     }
     if (!saveRecord(rec)) { why = "cannot write the record " + kioskRecordPath().string(); return false; }
 
-    bool ok = s.kind == Setting::GSetting ? gsSet(s.schema, s.key, s.value, why)
-                                          : writeFileAs(s.file(), newContent, s.sudo, why);
+    bool ok = false;
+    if (s.kind == Setting::GSetting) ok = gsSet(s.schema, s.key, s.value, why);
+    else if (s.kind == Setting::IniFile) ok = writeFileAs(s.file(), newContent, s.sudo, why);
+    else if (runSudo("systemctl disable --now " + quoteArg(s.unit), why)) {
+        UnitNow u = unitNow(s);
+        ok = unitAtTarget(s, u);
+        if (!ok) why = s.unit + " is now " + u.shown() +
+                       (s.pipeName.empty() ? "" : ", " + corePatternFile().string() + ": " + u.corePattern);
+    }
     if (!ok && added) { eraseEntry(rec, id); saveRecord(rec); }
     if (ok) {
-        cout << "    " << (s.kind == Setting::GSetting ? s.schema + " " + s.key : shortPath(s.file()))
-             << ": " << c.shown << " -> " << (s.kind == Setting::GSetting ? s.value : s.key + "=" + s.value) << "\n";
+        if (s.kind == Setting::GSetting)
+            cout << "    " << s.schema << " " << s.key << ": " << c.shown << " -> " << s.value << "\n";
+        else if (s.kind == Setting::IniFile)
+            cout << "    " << shortPath(s.file()) << ": " << c.shown << " -> " << s.key << "=" << s.value << "\n";
+        else {
+            cout << "    " << s.unit << ": " << c.shown << " -> " << kUnitTarget << "\n";
+            if (!s.pipeName.empty())
+                cout << "    " << corePatternFile().string() << ": " << c.unit.corePattern << " -> "
+                     << corePatternNow() << "\n";
+        }
     }
     return ok;
 }
@@ -494,11 +664,12 @@ int applyItems(const vector<const Item*>& chosen) {
     int changed = 0, failed = 0;
     for (const Item* it : chosen) {
         cout << "  " << it->label << "\n";
+        if (!it->note.empty()) cout << "    (" << it->note << ")\n";
         bool itemOk = true;
         for (auto& s : it->settings) {
             string why;
             if (!applySetting(*it, s, rec, why)) {
-                cout << "    skipped " << (s.kind == Setting::GSetting ? s.schema + " " + s.key : shortPath(s.file()))
+                cout << "    skipped " << (s.kind == Setting::IniFile ? shortPath(s.file()) : s.where())
                      << ": " << why << "\n";
                 itemOk = false;
             }
@@ -533,6 +704,25 @@ vector<MechLine> mechanism(const Item& it) {
     for (auto& s : it.settings) {
         Current c = readSetting(s);
         MechLine m;
+        if (s.kind == Setting::Unit) {
+            m.left = s.unit;
+            if (!c.available) { m.right = c.why; out.push_back(m); continue; }
+            m.right = c.atTarget ? c.shown + " (already)" : c.shown + " -> " + kUnitTarget + "   [sudo]";
+            if (!c.atTarget)
+                m.extra.push_back("sudo systemctl disable --now " + s.unit);
+            if (!s.pipeName.empty()) {
+                string cp = c.unit.corePattern.empty() ? "(unreadable)" : c.unit.corePattern;
+                if (pipesTo(c.unit.corePattern, s.pipeName))
+                    m.extra.push_back(corePatternFile().string() + ": " + cp + " -> core");
+                else
+                    m.extra.push_back(corePatternFile().string() + ": " + cp);
+                if (pipesTo(c.unit.corePattern, s.pipeName))
+                    m.extra.push_back("(stopping it runs '" + s.pipeName + " --stop', which writes 'core', the kernel"
+                                      " default; with core size limit 0, Ubuntu's default, no core file is written)");
+            }
+            out.push_back(m);
+            continue;
+        }
         if (s.kind == Setting::GSetting) {
             m.left = s.schema + " " + s.key;
             m.right = !c.available ? c.why
@@ -727,18 +917,139 @@ int doStatus() {
         return 0;
     }
     for (auto& e : rec["changes"]) {
-        bool file = e.value("kind", "") == "file";
-        cout << "  " << e.value("at", "") << "  " << e.value("item", "") << "\n      "
-             << (file ? e.value("path", "") : e.value("schema", "") + " " + e.value("key", "")) << ": "
-             << (file ? e.value("fromShown", "") : e.value("from", "")) << " -> "
-             << (file ? e.value("toShown", "") : e.value("to", "")) << "\n";
+        string kind = e.value("kind", "");
+        string what = kind == "file" ? e.value("path", "") + " " + e.value("key", "")
+                    : kind == "unit" ? e.value("unit", "")
+                                     : e.value("schema", "") + " " + e.value("key", "");
+        bool shownKeys = kind == "file" || kind == "unit";
+        cout << "  " << e.value("at", "") << "  " << e.value("item", "") << "\n      " << what << ": "
+             << (shownKeys ? e.value("fromShown", "") : e.value("from", "")) << " -> "
+             << (shownKeys ? e.value("toShown", "") : e.value("to", "")) << "\n";
     }
     cout << "'anchorbolt " << kKioskCommand << " undo' puts the previous values back." << endl;
     return 0;
 }
 
-// Only a setting that still holds the value we set is put back; one changed
-// since then by someone else is left alone (and kept in the record).
+// An entry written before entries were kept per key holds the whole file
+// before and after; the line it changed is worked out from those.
+void upgradeFileEntry(Json& e) {
+    if (e.contains("before")) return;
+    string group = e.value("path", "") == gdmConfFile().string() ? "daemon"
+                 : e.value("path", "") == releaseUpgradesFile().string() ? "DEFAULT"
+                 : e.value("path", "") == updateNotifierOverride().string() ? "Desktop Entry" : "";
+    string key = e.value("key", "");
+    e["group"] = group;
+    if (auto v = iniGet(e.value("to", ""), group, key)) e["value"] = *v;
+    if (!e.contains("from") || e["from"].is_null()) {
+        e["before"] = "no-file";
+        e["created"] = e.value("to", "");
+        return;
+    }
+    Lines l = splitLines(e["from"].get<string>());
+    KeyPos p = findKey(l.v, group, key);
+    if (p.active >= 0) { e["before"] = "set"; e["beforeLine"] = l.v[p.active]; }
+    else if (p.commented >= 0) { e["before"] = "commented"; e["beforeLine"] = l.v[p.commented]; }
+    else { e["before"] = "absent"; e["addedGroup"] = p.header < 0 && !group.empty(); }
+}
+
+// Put back one key of a file: only its line, to exactly what it was before.
+// Refused when the key no longer holds the value this tool wrote.
+bool undoFileKey(const Json& e, string& why) {
+    fs::path path = e.value("path", "");
+    string group = e.value("group", ""), key = e.value("key", ""), value = e.value("value", "");
+    string before = e.value("before", "");
+    bool sudo = e.value("sudo", false);
+    string wrote = key + "=" + value;
+    auto cur = readFile(path);
+
+    if (before == "no-file") {
+        if (!cur) return true;   // already gone
+        if (*cur == e.value("created", "")) {
+            error_code ec;
+            if (sudo) { why = "was created with sudo; remove " + path.string() + " by hand"; return false; }
+            if (!fs::remove(path, ec)) { why = "cannot remove it"; return false; }
+            cout << "  removed " << path.string() << " (this tool created it)\n";
+            return true;
+        }
+        auto v = iniGet(*cur, group, key);
+        if (!v || *v != value)
+            why = "this tool created the file with " + wrote + ", and it now has " +
+                  (v ? key + "=" + *v : "no " + key + " line") + "; left as it is";
+        else
+            why = "this tool created the file, and other lines changed since; remove " +
+                  path.string() + " by hand if it is no longer needed";
+        return false;
+    }
+    if (!cur) { why = path.string() + " no longer exists; left as it is"; return false; }
+
+    Lines l = splitLines(*cur);
+    KeyPos p = findKey(l.v, group, key);
+    string beforeLine = e["beforeLine"].is_string() ? e["beforeLine"].get<string>() : "";
+    if (p.active < 0) {
+        if (before == "commented" || before == "absent") return true;   // already not set
+        why = "no " + key + " line now (this tool wrote " + wrote + "); left as it is";
+        return false;
+    }
+    string curValue;
+    isKeyLine(l.v[p.active], key, &curValue);
+    if (before == "set" && trimWs(l.v[p.active]) == trimWs(beforeLine)) return true;   // already back
+    if (curValue != value) {
+        why = "now " + key + "=" + curValue + ", not " + wrote + " as this tool wrote it; left as it is";
+        return false;
+    }
+    string shownNow = trimWs(l.v[p.active]);
+    if (before == "absent") {
+        l.v.erase(l.v.begin() + p.active);
+        // A [group] header this tool added goes too, once nothing else is under it.
+        if (e.value("addedGroup", false)) {
+            KeyPos h = findKey(l.v, group, key);
+            if (h.header >= 0) {
+                size_t i = h.header + 1;
+                while (i < l.v.size() && trimWs(l.v[i]).empty()) ++i;
+                if (i == l.v.size() || isGroupLine(l.v[i], nullptr))
+                    l.v.erase(l.v.begin() + h.header);
+            }
+        }
+    } else {
+        l.v[p.active] = beforeLine;
+    }
+    KeyBefore b{before, beforeLine, false};
+    if (!writeFileAs(path, joinLines(l), sudo, why)) return false;
+    cout << "  " << path.string() << ": " << shownNow << " -> " << beforeShown(b, key) << "\n";
+    return true;
+}
+
+bool undoUnit(const Json& e, string& why) {
+    Setting s;
+    s.kind = Setting::Unit;
+    s.unit = e.value("unit", "");
+    s.pipeName = e.value("pipeName", "");
+    UnitNow u = unitNow(s);
+    if (!u.exists) { why = "no " + s.unit + " here now; left as it is"; return false; }
+    string fromEn = e.value("fromEnabled", ""), fromAct = e.value("fromActive", "");
+    bool wasEnabled = fromEn == "enabled", wasActive = fromAct == "active";
+    if ((u.enabled == "enabled") == wasEnabled && (!unitStopped(u)) == wasActive) return true;   // already back
+    if (u.enabled != "disabled" || !unitStopped(u)) {
+        why = "now " + u.shown() + ", not " + kUnitTarget + " as this tool left it; left as it is";
+        return false;
+    }
+    string cmd = wasEnabled ? (wasActive ? "enable --now " : "enable ") : wasActive ? "start " : "";
+    if (cmd.empty()) return true;
+    if (!runSudo("systemctl " + cmd + quoteArg(s.unit), why)) return false;
+    UnitNow after = unitNow(s);
+    cout << "  " << s.unit << ": " << u.shown() << " -> " << after.shown() << "\n";
+    if (!s.pipeName.empty())
+        cout << "  " << corePatternFile().string() << ": " << u.corePattern << " -> " << after.corePattern << "\n";
+    if ((after.enabled == "enabled") != wasEnabled || (!unitStopped(after)) != wasActive) {
+        why = "it is now " + after.shown() + ", not " + e.value("fromShown", "") + " as before";
+        return false;
+    }
+    return true;
+}
+
+// Each setting is put back on its own: only one that still holds the value
+// this tool set is changed; one changed since by someone else is left alone
+// (and kept in the record).
 int doUndo() {
 #ifdef __linux__
     if (geteuid() == 0) {
@@ -755,50 +1066,35 @@ int doUndo() {
         Json e = a[n];
         string why;
         bool done = false;
-        if (e.value("kind", "") == "gsettings") {
+        string kind = e.value("kind", "");
+        if (kind == "gsettings") {
             string schema = e.value("schema", ""), key = e.value("key", "");
             string from = e.value("from", ""), to = e.value("to", ""), cur;
             if (!gsGet(schema, key, cur)) why = "cannot read it";
             else if (cur == from) done = true;
-            else if (cur != to) why = "changed since (now " + cur + "); left as it is";
+            else if (cur != to) why = "now " + cur + ", not " + to + " as this tool set it; left as it is";
             else if (gsSet(schema, key, from, why)) {
                 cout << "  " << schema << " " << key << ": " << cur << " -> " << from << "\n";
                 done = true;
             }
+        } else if (kind == "unit") {
+            done = undoUnit(e, why);
         } else {
-            fs::path path = e.value("path", "");
-            bool sudo = e.value("sudo", false);
-            auto cur = readFile(path);
-            string to = e.value("to", "");
-            bool atFrom = e["from"].is_null() ? !cur : (cur && e["from"].is_string() && *cur == e["from"].get<string>());
-            if (atFrom) done = true;   // already back as it was (e.g. an interrupted run)
-            else if (!cur || *cur != to) why = "changed since; left as it is";
-            else if (e["from"].is_null()) {
-                error_code ec;
-                if (sudo) why = "was created with sudo; remove it by hand";
-                else if (fs::remove(path, ec)) {
-                    cout << "  removed " << path.string() << "\n";
-                    done = true;
-                } else why = "cannot remove it";
-            } else if (writeFileAs(path, e["from"].get<string>(), sudo, why)) {
-                cout << "  " << path.string() << ": " << e.value("toShown", "") << " -> "
-                     << e.value("fromShown", "") << "\n";
-                done = true;
-            }
+            upgradeFileEntry(e);
+            done = undoFileKey(e, why);
         }
         if (done) ++restored;
         else {
             cout << "  kept " << e.value("setting", "") << ": " << why << "\n";
-            keep.insert(keep.begin(), e);
+            keep.insert(keep.begin(), a[n]);
         }
     }
     rec["changes"] = keep;
     saveRecord(rec);
     cout << restored << " setting(s) put back.";
     if (!keep.empty())
-        cout << "\n" << keep.size() << " left in " << kioskRecordPath().string() << ":\n"
-             << "they were changed after the setup. Set them by hand if needed, then delete\n"
-             << "the record.";
+        cout << "\n" << keep.size() << " left in " << kioskRecordPath().string() << "; the 'kept' lines\n"
+             << "above say why. Set those by hand if needed, then delete the record.";
     cout << endl;
     return keep.empty() ? 0 : 1;
 }
@@ -806,6 +1102,17 @@ int doUndo() {
 } // namespace
 
 fs::path kioskRecordPath() { return datadir::stateBase() / "kiosk-record.json"; }
+
+int kioskAutologinState(string& user) {
+    user = currentUser();
+    auto c = readFile(gdmConfFile());
+    if (!c) return -1;
+    auto en = iniGet(*c, "daemon", "AutomaticLoginEnable");
+    auto who = iniGet(*c, "daemon", "AutomaticLogin");
+    string e = en ? *en : "";
+    for (char& ch : e) ch = (char)tolower((unsigned char)ch);
+    return (e == "true" || e == "1") && who && *who == user ? 1 : 0;
+}
 
 bool kioskSuitableHere() {
 #ifdef __linux__

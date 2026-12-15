@@ -50,7 +50,8 @@ void printAutostartHelp() {
         "  cd <dir> && anchorbolt start --server <url> --pair <code>\n"
         "\n"
         "'on' registers for the next login and does not start anything now.\n"
-        "Linux: a systemd user unit (restarts anchorbolt if it fails), or with\n"
+        "Linux: a systemd user unit (restarts anchorbolt if it fails, waiting\n"
+        "longer each time, up to 5 min), or with\n"
         "--desktop-file / without a systemd user session an entry in\n"
         "~/.config/autostart. No root needed. To start at power-on without\n"
         "anyone at the keyboard, also turn on automatic login for this user.\n";
@@ -154,6 +155,28 @@ string desktopString(const string& s) {
     return out;
 }
 
+// The systemd version (systemctl --version: "systemd 255 (255.4-1ubuntu8)"),
+// 0 when unknown.
+int systemdVersion() {
+    string out;
+    if (!runCapture("systemctl --version", out)) return 0;
+    istringstream in(out);
+    string word;
+    int v = 0;
+    if (in >> word && word == "systemd") in >> v;
+    return v;
+}
+
+// Restart policy after a failed start (no app binary, a busy port, a server
+// that cannot be reached, ...). It never gives up, so the machine recovers by
+// itself once the cause is gone, but it backs off instead of retrying every
+// few seconds all day. RestartSteps= / RestartMaxDelaySec= exist from systemd
+// 254 on; an older one gets a fixed, longer delay instead.
+constexpr int kRestartFirstSec = 5, kRestartMaxSec = 300, kRestartSteps = 6, kRestartFixedSec = 30;
+constexpr int kRestartStepsMinSystemd = 254;
+
+bool restartBackoff() { return systemdVersion() >= kRestartStepsMinSystemd; }
+
 string unitContent(const Target& t, const fs::path& self) {
     ostringstream o;
     o << "# Written by 'anchorbolt autostart on'; 'anchorbolt autostart off' removes it.\n"
@@ -172,9 +195,19 @@ string unitContent(const Target& t, const fs::path& self) {
     if (const char* path = getenv("PATH"); path && *path)
         o << "Environment=" << unitQuote(string("PATH=") + path) << "\n";
     o << "ExecStart=" << unitQuote(self.string()) << " start -p " << unitQuote(t.path.string()) << "\n"
-         "Restart=on-failure\n"
-         "RestartSec=5\n"
-         "# Another anchorbolt start already supervises this app: nothing to retry.\n"
+         "Restart=on-failure\n";
+    if (restartBackoff()) {
+        o << "# After a failed start: wait " << kRestartFirstSec << " s, growing to " << kRestartMaxSec
+          << " s over " << kRestartSteps << " restarts,\n"
+             "# then every " << kRestartMaxSec << " s; never gives up. The count starts over at each login.\n"
+             "RestartSec=" << kRestartFirstSec << "\n"
+             "RestartSteps=" << kRestartSteps << "\n"
+             "RestartMaxDelaySec=" << kRestartMaxSec << "\n";
+    } else {
+        o << "# After a failed start: wait " << kRestartFixedSec << " s; never gives up.\n"
+             "RestartSec=" << kRestartFixedSec << "\n";
+    }
+    o << "# Another anchorbolt start already supervises this app: nothing to retry.\n"
          "RestartPreventExitStatus=" << kStartExitAlreadyRunning << "\n"
          "\n"
          "[Install]\n"
@@ -271,13 +304,31 @@ string lineOf(const string& content, const string& prefix) {
     return "";
 }
 
+string restartPlanLines() {
+    ostringstream o;
+    int v = systemdVersion();
+    if (v >= kRestartStepsMinSystemd) {
+        o << "           Restart=on-failure, RestartSec=" << kRestartFirstSec << ", RestartSteps=" << kRestartSteps
+          << ", RestartMaxDelaySec=" << kRestartMaxSec << ":\n"
+          << "           if anchorbolt exits with an error (e.g. the app binary is missing), it\n"
+          << "           is started again after " << kRestartFirstSec << " s, the wait growing to "
+          << kRestartMaxSec << " s over " << kRestartSteps << " restarts,\n"
+          << "           then every " << kRestartMaxSec << " s, without giving up; the count starts over at each login\n";
+    } else {
+        o << "           Restart=on-failure, RestartSec=" << kRestartFixedSec << ": if anchorbolt exits with an error\n"
+          << "           it is started again every " << kRestartFixedSec << " s, without giving up (systemd "
+          << (v ? to_string(v) : string("version unknown")) << "; RestartSteps= needs " << kRestartStepsMinSystemd << "+)\n";
+    }
+    return o.str();
+}
+
 void printPlan(const Target& t, const Plan& p, bool forceDesktop) {
     cout << "Autostart for " << t.path.string() << ":\n";
     if (p.systemd) {
         cout << "  writes   " << p.file.string() << "  (systemd user unit)\n"
              << "           " << lineOf(p.content, "ExecStart=") << "\n"
              << "           " << lineOf(p.content, "WorkingDirectory=") << "\n"
-             << "           Restart=on-failure, RestartSec=5\n"
+             << restartPlanLines()
              << "  enables  it for graphical-session.target: it starts when this user logs in\n"
              << "           to the desktop. Nothing is started now.\n";
     } else {
@@ -288,8 +339,17 @@ void printPlan(const Target& t, const Plan& p, bool forceDesktop) {
              << "  starts   when this user logs in to the desktop (the desktop runs it).\n"
              << "           Nothing is started now.\n";
     }
-    cout << "  From power-on to running also needs automatic login for this user\n"
-            "  ('anchorbolt " << kKioskCommand << "' offers it as a separate question).\n" << flush;
+    string user;
+    int autologin = kioskAutologinState(user);
+    if (autologin == 1)
+        cout << "  Automatic login is on for " << user << " (/etc/gdm3/custom.conf), so it also\n"
+                "  starts at power-on.\n" << flush;
+    else if (autologin == 0)
+        cout << "  From power-on to running also needs automatic login for " << user << ", which is\n"
+                "  off now (/etc/gdm3/custom.conf; 'anchorbolt " << kKioskCommand << "' offers it as a separate question).\n" << flush;
+    else
+        cout << "  From power-on to running also needs automatic login for this user, set in\n"
+                "  the display manager (no /etc/gdm3/custom.conf here).\n" << flush;
 }
 
 int writePlan(const Target& t, const Plan& p) {

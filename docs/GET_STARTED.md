@@ -358,8 +358,20 @@ Everything is built from source in your home directory: TrussC and `trusscli`
 `~/.local/share/anchorbolt`, with `anchorbolt` and `trusscli` linked into
 `~/.local/bin`. sudo is used only to install missing system packages (git, a
 compiler, `ssh-keygen`, TrussC's development libraries), and the script asks
-before it does. To answer yes to every question, run it with
-`bash -s -- -y` instead of `bash`.
+before it does. The questions and sudo's password prompt are read from the
+terminal, so they work in the piped form above too. To answer yes to every
+question, run it with `bash -s -- -y` instead of `bash`.
+
+At the end it checks the `PATH` of the shell you started it from. When
+`~/.local/bin` is not on it — a user that never had that directory at login,
+such as a fresh one — it says so, and the `Next:` lines start with
+`export PATH="$HOME/.local/bin:$PATH"` for that shell. On Ubuntu, `~/.profile`
+adds `~/.local/bin` at the next login once the directory exists; a new
+terminal window alone is not a new login.
+
+On a fresh Ubuntu user, the first desktop login shows Ubuntu's Welcome
+wizard. Click through it (or close it) once before setting up the exhibit:
+it would otherwise come up again over the app at the first automatic login.
 
 **Deploy the app:**
 
@@ -437,7 +449,14 @@ this time. A second `anchorbolt start` for the same app refuses to run (exit
 status 3), so the login entry never doubles one you started yourself.
 
 On Linux the entry is a systemd user unit (`~/.config/systemd/user/`) that
-starts with the graphical session and restarts AnchorBolt if it fails; where
+starts with the graphical session and restarts AnchorBolt if it exits with an
+error — for example while the app binary is missing during an update. It
+waits 5 s the first time, the wait growing to 5 minutes over 6 restarts
+(`RestartSec=5`, `RestartSteps=6`, `RestartMaxDelaySec=300`), then retries
+every 5 minutes and never gives up, so the machine comes back by itself once
+the cause is gone; the count starts over at each login. `RestartSteps=` needs
+systemd 254 or newer (Ubuntu 24.04 has 255); with an older systemd the unit
+retries every 30 s instead. `on` prints the policy it writes. Where
 no systemd user session is reachable, or with `--desktop-file`, it is an
 autostart entry in `~/.config/autostart/` instead. No root needed. Other
 operating systems are not supported yet.
@@ -445,6 +464,7 @@ operating systems are not supported yet.
 The entry starts at login, not at power-on. For a machine that should come up
 by itself, also turn on automatic login for this user: the `autologin` item of
 `anchorbolt kiosk` (below), or *Settings → System → Users → Automatic Login*.
+`on` reads `/etc/gdm3/custom.conf` and says whether it is on already.
 
 **Set the desktop up for an exhibition: `anchorbolt kiosk`.** It lists every
 item with its mechanism — for each key, the schema or file, the value now and
@@ -463,6 +483,11 @@ then asks once: `Apply all [a] / choose one by one [c] / quit [q]` (no
 default; `c` shows each item again and asks `[Y/n]`). Items already set are
 shown as such and not asked again.
 
+The settings act on what happens next: a Software Updater window that is
+already open stays open (close it by hand), and a screen that is already
+blank or locked stays so until someone wakes or unlocks it. `kiosk` says so
+when it applies those two items.
+
 | Key | What it does | Setting |
 |---|---|---|
 | `updates` | Software Updater no longer opens or notifies by itself (from the next login) | hides `update-notifier` for this user (`~/.config/autostart/update-notifier.desktop`, `Hidden=true`); `com.ubuntu.update-notifier` `no-show-notifications`, `regular-auto-launch-interval` |
@@ -471,7 +496,7 @@ shown as such and not asked again.
 | `screen-blank` | the screen never blanks, dims or locks when idle | `org.gnome.desktop.session idle-delay`, `…power idle-dim`, `org.gnome.desktop.screensaver idle-activation-enabled`, `lock-enabled` |
 | `suspend` | never suspends when idle | `org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type`, `sleep-inactive-battery-type` |
 | `crash-dialog` | no "problem detected" dialog after a crash | `com.ubuntu.update-notifier show-apport-crashes` |
-| `apport` | crash reports are no longer collected, from the next boot (needs sudo) | `enabled=0` in `/etc/default/apport` |
+| `apport` | crashed programs are no longer handed to apport, so no new reports appear in `/var/crash`, from now on (needs sudo) | `sudo systemctl disable --now apport.service` (stopping it runs `apport --stop`, which sets `/proc/sys/kernel/core_pattern` to `core`); `enabled=0` in `/etc/default/apport` |
 | `not-responding` | no "not responding" dialog over a busy app (the watchdog handles hangs) | `org.gnome.mutter check-alive-timeout` |
 | `hot-corner` | the top-left corner no longer opens the Activities overview | `org.gnome.desktop.interface enable-hot-corners` |
 | `autologin` | the desktop of the current user starts at power-on without a password (needs sudo; GDM only) | `AutomaticLoginEnable=true`, `AutomaticLogin=<user>` in `[daemon]` of `/etc/gdm3/custom.conf` |
@@ -486,16 +511,22 @@ protected by the login password stays locked, so an app that reads stored
 secrets from it can be asked for that password on screen.
 
 Settings are per user, for the user who runs it — run it as the user logged in
-on the exhibit screen. The items under `/etc` run `sudo` only after you choose
-them; without sudo they are skipped and reported. `--yes` applies every item
+on the exhibit screen. The items that change files under `/etc` or a system
+service run `sudo` only after you choose them; without sudo they are skipped
+and reported. `--yes` applies every item
 except `autologin` without asking, `--items screen-blank,suspend` only those;
 without a terminal one of the two is required.
 
 Before each change the previous value is recorded in the state directory
 (`anchorbolt where` shows the file). `anchorbolt kiosk status` prints the items
-and the record; `anchorbolt kiosk undo` puts the recorded values back (a
-setting someone changed again since is left alone and reported). Running
-`kiosk` twice is safe: the record keeps the values from before the first run.
+and the record; `anchorbolt kiosk undo` puts the recorded values back, each
+setting on its own. In a file it changes only the line of that key, back to
+exactly what it was (including commented out, or no line at all), so other
+edits to the same file stay — for example `WaylandEnable=false` in
+`/etc/gdm3/custom.conf` next to automatic login. A setting that no longer
+holds the value `kiosk` set is left alone, reported with its current value,
+and kept in the record. Running `kiosk` twice is safe: the record keeps the
+values from before the first run.
 
 **See what AnchorBolt keeps here:** `anchorbolt where` lists every place it
 has written on this machine — paired identities (token files), log

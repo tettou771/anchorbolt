@@ -21,5 +21,10 @@ bool kioskSuitableHere();
 // then apply all / choose / quit. applyAll skips the question (--kiosk).
 void kioskFromDeploy(bool applyAll);
 
+// Automatic login for this user in GDM's /etc/gdm3/custom.conf ([daemon]
+// AutomaticLoginEnable=true and AutomaticLogin=<this user>): 1 on, 0 off,
+// -1 no such file (GDM is not the display manager). `user` gets the name.
+int kioskAutologinState(std::string& user);
+
 // The record of what the setup changed (under the state dir).
 std::filesystem::path kioskRecordPath();

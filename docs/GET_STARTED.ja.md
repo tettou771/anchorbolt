@@ -258,7 +258,11 @@ curl -fsSL https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/i
 wget -qO- https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/install.sh | bash
 ```
 
-すべてホームディレクトリ内でソースからビルドされます：TrussC と `trusscli`（PATH 上にすでに `trusscli` があればスキップ）、そして AnchorBolt 本体を `~/.local/share/anchorbolt` に置き、`anchorbolt` と `trusscli` を `~/.local/bin` にリンクします。sudo は足りないシステムパッケージ（git、コンパイラ、`ssh-keygen`、TrussC の開発用ライブラリ）のインストールにだけ使われ、その前にスクリプトが確認を求めます。すべての質問に yes で答えるには、`bash` の代わりに `bash -s -- -y` で実行します。
+すべてホームディレクトリ内でソースからビルドされます：TrussC と `trusscli`（PATH 上にすでに `trusscli` があればスキップ）、そして AnchorBolt 本体を `~/.local/share/anchorbolt` に置き、`anchorbolt` と `trusscli` を `~/.local/bin` にリンクします。sudo は足りないシステムパッケージ（git、コンパイラ、`ssh-keygen`、TrussC の開発用ライブラリ）のインストールにだけ使われ、その前にスクリプトが確認を求めます。質問と sudo のパスワード入力はターミナルから読むので、上のようにパイプで渡す形でも使えます。すべての質問に yes で答えるには、`bash` の代わりに `bash -s -- -y` で実行します。
+
+最後に、スクリプトを起動したシェルの `PATH` を確認します。そこに `~/.local/bin` が無ければ——ログイン時にそのディレクトリが無かったユーザー、たとえば作ったばかりのユーザー——そう表示し、`Next:` の行の先頭にそのシェル用の `export PATH="$HOME/.local/bin:$PATH"` を入れます。Ubuntu では、ディレクトリができていれば次のログインから `~/.profile` が `~/.local/bin` を PATH に加えます。ターミナルのウィンドウを新しく開くだけでは新しいログインになりません。
+
+作ったばかりの Ubuntu ユーザーでは、最初にデスクトップにログインしたときに Ubuntu の Welcome ウィザードが出ます。展示の準備の前に一度最後まで進める（または閉じる）ようにしてください。そうしないと、最初の自動ログインでアプリの上に出てきます。
 
 **アプリをデプロイする：**
 
@@ -306,9 +310,9 @@ anchorbolt autostart off -p myApp      # 削除
 
 `-p` は `start -p` と同じものを受け付けます（デフォルトはカレントディレクトリ）。`on` はまず書き込む内容——ファイルのパス、コマンドライン、作業ディレクトリ——を表示し、このユーザーがデスクトップにログインしたときに `anchorbolt start -p <app>` が動くよう登録します。サーバーの URL とトークンは手動でペアリングしたときに保存された ID から取られるので、先にペアリングしておきます。`on` はその場では**何も起動しません**：今回は手で起動してください。同じアプリに対する2つ目の `anchorbolt start` は起動を拒否する（終了ステータス 3）ので、ログイン時のエントリが手で起動したものと二重になることはありません。
 
-Linux では、エントリは systemd のユーザーユニット（`~/.config/systemd/user/`）で、グラフィカルセッションと一緒に起動し、AnchorBolt が異常終了すれば再起動します。systemd のユーザーセッションに接続できない場合や `--desktop-file` を付けた場合は、代わりに `~/.config/autostart/` の自動起動エントリになります。root は不要です。他の OS にはまだ対応していません。
+Linux では、エントリは systemd のユーザーユニット（`~/.config/systemd/user/`）で、グラフィカルセッションと一緒に起動し、AnchorBolt がエラーで終了すれば再起動します——たとえばアップデート中でアプリのバイナリが無いとき。最初は 5 秒待ち、待ち時間は 6 回の再起動で 5 分まで伸び（`RestartSec=5`、`RestartSteps=6`、`RestartMaxDelaySec=300`）、その後は 5 分ごとに試し続けて諦めません。原因が無くなればマシンはひとりでに戻ります。回数はログインのたびに数え直しです。`RestartSteps=` は systemd 254 以降が必要で（Ubuntu 24.04 は 255）、それより古い systemd ではユニットは 30 秒ごとに再試行します。`on` は書き込むポリシーを表示します。systemd のユーザーセッションに接続できない場合や `--desktop-file` を付けた場合は、代わりに `~/.config/autostart/` の自動起動エントリになります。root は不要です。他の OS にはまだ対応していません。
 
-このエントリが動くのはログイン時で、電源投入時ではありません。ひとりでに立ち上がってほしいマシンでは、このユーザーの自動ログインも有効にします：`anchorbolt kiosk` の `autologin` 項目（後述）、または *設定 → システム → ユーザー → 自動ログイン*。
+このエントリが動くのはログイン時で、電源投入時ではありません。ひとりでに立ち上がってほしいマシンでは、このユーザーの自動ログインも有効にします：`anchorbolt kiosk` の `autologin` 項目（後述）、または *設定 → システム → ユーザー → 自動ログイン*。`on` は `/etc/gdm3/custom.conf` を読んで、すでに有効かどうかを表示します。
 
 **デスクトップを展示用に整える：`anchorbolt kiosk`。** すべての項目を、その仕組みと一緒に一覧表示します——キーごとに、スキーマまたはファイル、今の値、変更後の値。例：
 
@@ -323,6 +327,8 @@ Linux では、エントリは systemd のユーザーユニット（`~/.config/
 
 そのうえで1回だけ聞きます：`Apply all [a] / choose one by one [c] / quit [q]`（デフォルトなし。`c` なら各項目をもう一度表示して `[Y/n]` で聞きます）。設定済みの項目はそう表示され、もう聞かれません。
 
+設定が効くのはこれから起きることに対してです：すでに開いているソフトウェアの更新のウィンドウは開いたまま（手で閉じてください）、すでに消えた・ロックされた画面は誰かが起こす・ロックを解除するまでそのままです。この2項目を適用するとき、`kiosk` はそう表示します。
+
 | キー | 何をするか | 設定 |
 |---|---|---|
 | `updates` | ソフトウェアの更新が自分から開いたり通知したりしなくなる（次のログインから） | このユーザーの `update-notifier` を隠す（`~/.config/autostart/update-notifier.desktop`、`Hidden=true`）、`com.ubuntu.update-notifier` の `no-show-notifications`・`regular-auto-launch-interval` |
@@ -331,16 +337,16 @@ Linux では、エントリは systemd のユーザーユニット（`~/.config/
 | `screen-blank` | 放置しても画面が消えない・暗くならない・ロックされない | `org.gnome.desktop.session idle-delay`、`…power idle-dim`、`org.gnome.desktop.screensaver idle-activation-enabled`・`lock-enabled` |
 | `suspend` | 放置してもサスペンドしない | `org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type`・`sleep-inactive-battery-type` |
 | `crash-dialog` | クラッシュ後の「問題が検出されました」ダイアログを出さない | `com.ubuntu.update-notifier show-apport-crashes` |
-| `apport` | 次の起動からクラッシュレポートを集めない（sudo が必要） | `/etc/default/apport` の `enabled=0` |
+| `apport` | クラッシュしたプログラムを apport に渡さなくなり、`/var/crash` に新しいレポートができない。すぐに効く（sudo が必要） | `sudo systemctl disable --now apport.service`（止めると `apport --stop` が動き、`/proc/sys/kernel/core_pattern` を `core` にする）、`/etc/default/apport` の `enabled=0` |
 | `not-responding` | 処理中のアプリに「応答していません」ダイアログを出さない（ハングはウォッチドッグが扱う） | `org.gnome.mutter check-alive-timeout` |
 | `hot-corner` | 左上の角でアクティビティ画面が開かなくなる | `org.gnome.desktop.interface enable-hot-corners` |
 | `autologin` | 電源を入れると、パスワードなしで今のユーザーのデスクトップが立ち上がる（sudo が必要。GDM のみ） | `/etc/gdm3/custom.conf` の `[daemon]` の `AutomaticLoginEnable=true`、`AutomaticLogin=<user>` |
 
 **自動ログインだけは別に聞きます。** 「全部適用」にも `--yes` にも含まれません。a/c の手順の後で、`kiosk` はその2行を表示し、電源を入れた人は誰でもこのユーザーのデスクトップをパスワードなしで使えるようになることを示してから、デフォルトなしの `[y/n]` で聞きます。ターミナルが無い場合は、`--items autologin` と名指ししたときだけ適用されます。`/etc/gdm3/custom.conf` が無い（別のディスプレイマネージャー）場合は、使えない項目として表示されます。自動ログインでは、ログインパスワードで保護されたログインキーリングはロックされたままになるので、そこから保存済みの秘密情報を読むアプリは、画面上でそのパスワードを求めることがあります。
 
-設定はユーザーごとで、実行したユーザーのものが変わります——展示画面にログインしているユーザーで実行してください。`/etc` 以下の項目は、選んだときだけ `sudo` を実行します。sudo が使えなければその項目はスキップされ、そう表示されます。`--yes` なら聞かずに `autologin` 以外の全項目を、`--items screen-blank,suspend` ならその項目だけを適用します。ターミナルが無い場合はどちらかが必要です。
+設定はユーザーごとで、実行したユーザーのものが変わります——展示画面にログインしているユーザーで実行してください。`/etc` 以下のファイルやシステムのサービスを変える項目は、選んだときだけ `sudo` を実行します。sudo が使えなければその項目はスキップされ、そう表示されます。`--yes` なら聞かずに `autologin` 以外の全項目を、`--items screen-blank,suspend` ならその項目だけを適用します。ターミナルが無い場合はどちらかが必要です。
 
-変更する前に、元の値が state ディレクトリに記録されます（ファイルの場所は `anchorbolt where` が表示します）。`anchorbolt kiosk status` は項目と記録を表示し、`anchorbolt kiosk undo` は記録した値に戻します（その後で誰かが変えた設定はそのままにして、そう表示します）。`kiosk` を2回実行しても安全です：記録には最初の実行前の値が残ります。
+変更する前に、元の値が state ディレクトリに記録されます（ファイルの場所は `anchorbolt where` が表示します）。`anchorbolt kiosk status` は項目と記録を表示し、`anchorbolt kiosk undo` は記録した値に、設定ごとに戻します。ファイルではそのキーの行だけを、元のとおり（コメントアウトされていた、行が無かった、も含めて）に戻すので、同じファイルへの他の編集は残ります——たとえば `/etc/gdm3/custom.conf` の自動ログインの隣の `WaylandEnable=false`。`kiosk` が設定した値ではなくなっている設定はそのままにして、今の値と一緒に表示し、記録に残します。`kiosk` を2回実行しても安全です：記録には最初の実行前の値が残ります。
 
 **このマシンに AnchorBolt が置いたものを見る：** `anchorbolt where` は、このマシン上で書き込んだ場所をすべて一覧表示します——ペアリング済みの ID（トークンファイル）、ログディレクトリ、Deploy key、自動起動のエントリ、`kiosk` の記録、そしてサーバーなら serve のポインタ。
 

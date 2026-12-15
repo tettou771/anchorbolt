@@ -2287,6 +2287,12 @@ int cmdStart(const vector<string>& args) {
         logNotice("anchorbolt") << "pushing to fleet server " << opt.serverUrl
                                 << " as '" << opt.appId << "'"
                                 << (opt.denyUpdate ? " (remote update DENIED)" : "");
+    } else if (opt.noServer) {
+        logNotice("anchorbolt") << "local-only (--no-server): no fleet server; nothing is sent off this machine";
+    } else {
+        logNotice("anchorbolt") << "local-only: not paired with a fleet server (no identity in "
+                                << pairTokenFile(runPath).string()
+                                << "); nothing is sent off this machine. To pair: --server <url> --pair <code>";
     }
     // Log forwarding: app log + supervisor events. Pushed every poll cycle
     // INDEPENDENT of app health — while the app hangs, the supervisor's
