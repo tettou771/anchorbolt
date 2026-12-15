@@ -41,9 +41,16 @@ struct SinkConfig {
 bool sinkCovers(const SinkConfig& cfg, const std::string& app,
                 const std::string& group);
 
-// Parse the config's "sinks" array. urlFile paths resolve next to the config
-// file (same git-leak escape hatch as tokenFile); invalid entries are logged
-// and skipped, never fatal.
+// Check one sink entry that arrives through the HTTP API (stricter than what
+// parseSinks accepts from a config file): http(s) URL only, method GET/POST,
+// a fixed set of content types, no line breaks in header-bound fields, no
+// urlFile/urlEnv. Entries identical to one in `existing` (the saved list) are
+// passed through unchanged. Returns "" when fine, else a short reason.
+std::string validateApiSink(const tc::Json& entry, const tc::Json* existing = nullptr);
+
+// Parse the config's "sinks" array. urlFile is a relative path that must stay
+// inside configDir (same git-leak escape hatch as tokenFile); only http(s)
+// URLs are accepted; invalid entries are logged and skipped, never fatal.
 std::vector<SinkConfig> parseSinks(const tc::Json& arr,
                                    const std::filesystem::path& configDir);
 

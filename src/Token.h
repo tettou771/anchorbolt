@@ -31,9 +31,12 @@
 //   state/codes.json       {6-digit: {kind, subject, expires}}
 //                          — single-use pairing / login codes (10 min TTL)
 //
-// Tokens are shown once; only SHA-256 hashes are stored. Empty/absent
-// operator registry = open dashboard (bootstrap path). Verification re-reads
-// the file per request: revocation is instant, no sessions to invalidate.
+// Tokens are shown once; only SHA-256 hashes are stored. A missing or empty
+// operator registry = open dashboard (bootstrap path), unless
+// `serve --require-auth`; a registry that is present but corrupt denies
+// everything instead. All registry writes are atomic (temp file + rename).
+// Verification re-reads the file per request: revocation is instant, no
+// sessions to invalidate.
 //
 // CLI: anchorbolt token agent new|revoke <app-id>
 //      anchorbolt token operator new <name> --role viewer|operator|admin [--scope a,app:b]
@@ -72,7 +75,13 @@ struct Operator {
     std::vector<std::string> scope;   // group names or "app:<id>"; empty = all
 };
 
-// True if any operator is registered => the dashboard requires login.
+// Never fall back to open mode: with no operators registered every call that
+// needs a role is refused until one is created (`serve --require-auth`).
+void setRequireAuth(bool on);
+
+// True when the dashboard requires login: any operator is registered, or
+// require-auth is on, or operators.json exists but cannot be read (fail
+// closed). False only for a data dir with no operators.json / an empty one.
 bool operatorsEnabled(const std::string& dataDir);
 
 // Who is this token? Accepts operator tokens AND login-code session tokens

@@ -48,7 +48,8 @@ vector<char> encodeFrame(uint8_t opcode, const string& payload) {
 
 } // namespace
 
-bool WsHub::start(int port) {
+bool WsHub::start(int port, const string& bindAddress) {
+    if (!bindAddress.empty()) server_.setBindAddress(bindAddress);
     recvL_ = server_.onReceive.listen([this](TcpServerReceiveEventArgs& e) {
         handleReceive(e.clientId, e.data.data(), e.data.size());
     });
@@ -66,7 +67,13 @@ bool WsHub::start(int port) {
                 conns_.erase(it);
             }
         }
-        if (wasOpen && onClosed) onClosed(e.clientId);
+        if (wasOpen && onClosed) {
+            try {
+                onClosed(e.clientId);
+            } catch (...) {
+                logWarning("anchorbolt") << "ws: close handler failed";
+            }
+        }
     });
     return server_.start(port, 64);
 }
@@ -86,24 +93,54 @@ void WsHub::closeClient(int clientId) {
     server_.disconnectClient(clientId);
 }
 
+void WsHub::allowLargeFrames(int clientId) {
+    lock_guard<mutex> lock(mutex_);
+    auto it = conns_.find(clientId);
+    if (it != conns_.end()) it->second.large = true;
+}
+
 void WsHub::handleReceive(int clientId, const char* data, size_t size) {
+    // Runs on a TcpServer reader thread: nothing may throw out of here. A
+    // failure drops this connection only.
+    try {
+        handleReceiveImpl(clientId, data, size);
+    } catch (const exception& e) {
+        logWarning("anchorbolt") << "ws: dropped connection " << clientId
+                                 << " after an error handling its data: " << e.what();
+        server_.disconnectClient(clientId);
+    } catch (...) {
+        logWarning("anchorbolt") << "ws: dropped connection " << clientId
+                                 << " after an error handling its data";
+        server_.disconnectClient(clientId);
+    }
+}
+
+void WsHub::handleReceiveImpl(int clientId, const char* data, size_t size) {
     // Extract what to do under the lock, act outside it (onMessage may call
     // back into sendText).
     vector<string> messages;
     bool doClose = false;
+    bool badRequest = false;
     {
         lock_guard<mutex> lock(mutex_);
         auto it = conns_.find(clientId);
         if (it == conns_.end()) return;
         Conn& c = it->second;
-        c.buf.insert(c.buf.end(), data, data + size);
-
-        if (!c.open) {
-            if (!tryHandshake(clientId, c)) return;  // waiting for more header bytes
+        bool decode = true;
+        if (!c.open && c.buf.size() + size > kMaxHandshakeBytes) {
+            badRequest = true;
+            decode = false;
+        } else {
+            c.buf.insert(c.buf.end(), data, data + size);
+            if (!c.open) {
+                int hs = tryHandshake(clientId, c);
+                if (hs < 0) badRequest = true;
+                if (hs != 1) decode = false;   // more header bytes needed, or rejected
+            }
         }
 
         // Decode complete frames.
-        while (c.open) {
+        while (decode && c.open) {
             if (c.buf.size() < 2) break;
             uint8_t b1 = (uint8_t)c.buf[0], b2 = (uint8_t)c.buf[1];
             uint8_t opcode = b1 & 0x0F;
@@ -120,15 +157,24 @@ void WsHub::handleReceive(int clientId, const char* data, size_t size) {
                 for (int i = 0; i < 8; ++i) len = (len << 8) | (uint8_t)c.buf[2 + i];
                 header = 10;
             }
+            // Check the declared length before it is used in any arithmetic
+            // (header + len could wrap) or any allocation.
+            if (len > (c.large ? kMaxFrameBytes : kMaxFrameBytesUnverified)) {
+                logWarning("anchorbolt") << "ws: closing connection " << clientId
+                                         << ": frame of " << len << " bytes exceeds the limit";
+                c.buf.clear();
+                doClose = true;
+                break;
+            }
             uint8_t mask[4] = {0, 0, 0, 0};
             if (masked) {
                 if (c.buf.size() < header + 4) break;
                 memcpy(mask, &c.buf[header], 4);
                 header += 4;
             }
-            if (c.buf.size() < header + len) break;
+            if (c.buf.size() < header + (size_t)len) break;
 
-            string payload(&c.buf[header], &c.buf[header] + len);
+            string payload(c.buf.begin() + (long)header, c.buf.begin() + (long)(header + len));
             if (masked) {
                 for (size_t i = 0; i < payload.size(); ++i) payload[i] ^= (char)mask[i % 4];
             }
@@ -145,24 +191,32 @@ void WsHub::handleReceive(int clientId, const char* data, size_t size) {
             // binary (0x2) and continuation (0x0) are ignored — out of contract
         }
     }
+    if (badRequest) {
+        server_.send(clientId, string("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"));
+        server_.disconnectClient(clientId);
+        return;
+    }
     for (auto& m : messages) {
-        if (onMessage) onMessage(clientId, m);
+        if (!onMessage) break;
+        try {
+            onMessage(clientId, m);
+        } catch (const exception& e) {
+            logWarning("anchorbolt") << "ws: message handler failed: " << e.what();
+        } catch (...) {
+            logWarning("anchorbolt") << "ws: message handler failed";
+        }
     }
     if (doClose) closeClient(clientId);
 }
 
 // Consume the HTTP Upgrade request once fully buffered and reply 101.
-bool WsHub::tryHandshake(int clientId, Conn& c) {
+int WsHub::tryHandshake(int clientId, Conn& c) {
     string head(c.buf.begin(), c.buf.end());
     size_t end = head.find("\r\n\r\n");
-    if (end == string::npos) return false;
+    if (end == string::npos) return 0;
 
     string key = headerValue(head.substr(0, end), "Sec-WebSocket-Key");
-    if (key.empty()) {
-        server_.send(clientId, string("HTTP/1.1 400 Bad Request\r\n\r\n"));
-        server_.disconnectClient(clientId);
-        return false;
-    }
+    if (key.empty()) return -1;
     auto digest = sha::sha1((key + kWsGuid).data(), key.size() + strlen(kWsGuid));
     string accept = toBase64(digest.data(), digest.size());
 
@@ -175,5 +229,5 @@ bool WsHub::tryHandshake(int clientId, Conn& c) {
 
     c.buf.erase(c.buf.begin(), c.buf.begin() + (long)(end + 4));
     c.open = true;
-    return true;
+    return 1;
 }

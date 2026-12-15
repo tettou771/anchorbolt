@@ -11,6 +11,8 @@
 #include "Start.h"
 #include "Sink.h"
 #include "DataDir.h"
+#include "JsonSafe.h"
+#include "FileUtil.h"
 
 #include <TrussC.h>
 #include <impl/httplib.h>   // localhost MCP calls only (plain http)
@@ -46,6 +48,7 @@ static const char* const kAppMcpHost = "127.0.0.1";
 #include <windows.h>
 #include <io.h>       // _isatty
 #else
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -1008,20 +1011,28 @@ private:
         }
     }
 
+    // A message from the server. Anything malformed (not an object, wrong field
+    // types) is ignored; it must never take the supervisor down.
     void handleMessage(const string& text) {
-        Json m;
         try {
-            m = Json::parse(text);
+            handleMessageImpl(text);
+        } catch (const exception& e) {
+            logWarning("anchorbolt") << "command message ignored: " << e.what();
         } catch (...) {
+            logWarning("anchorbolt") << "command message ignored";
+        }
+    }
+
+    void handleMessageImpl(const string& text) {
+        Json m = Json::parse(text, nullptr, false);
+        if (!m.is_object()) return;
+        if (jsafe::str(m, "type") == "error") {
+            logError("anchorbolt") << "server rejected command channel: " << jsafe::str(m, "error");
             return;
         }
-        if (m.value("type", "") == "error") {
-            logError("anchorbolt") << "server rejected command channel: " << m.value("error", "");
-            return;
-        }
-        if (m.value("type", "") != "cmd") return;
-        uint64_t id = m.value("id", (uint64_t)0);
-        string action = m.value("action", "");
+        if (jsafe::str(m, "type") != "cmd") return;
+        uint64_t id = jsafe::u64(m, "id");
+        string action = jsafe::str(m, "action");
         Json reply = {{"type", "result"}, {"id", id}};
 
         if (action == "restart") {
@@ -1091,13 +1102,13 @@ private:
                     reply["error"] = "app did not answer tools/list";
                 }
             } else {
-                string tool = m.value("tool", "");
+                string tool = jsafe::str(m, "tool");
                 // No supervisor gate on the tool surface: a mutating tool exists
                 // only if the app registered it (input injection comes from
                 // setToolLevel(Control)), so the app's own MCP surface IS the
                 // control opt-in. The server side already restricts this to the
                 // operator role.
-                if (auto r = callTool(cli, tool, m.value("args", Json::object()))) {
+                if (auto r = callTool(cli, tool, jsafe::object(m, "args"))) {
                     reply["ok"] = true;
                     reply["result"] = *r;
                 } else {
@@ -1108,9 +1119,9 @@ private:
         } else if (action == "live_start") {
             // Keepalive + params for the live screenshot stream. Read-only
             // (screenshots only) — watching never involves the app's tools.
-            liveFps_     = std::clamp(m.value("fps", 10), 1, 15);
-            liveWidth_   = std::clamp(m.value("width", 960), 320, 1920);
-            liveQuality_ = std::clamp(m.value("quality", 60), 20, 90);
+            liveFps_     = (int)std::clamp<int64_t>(jsafe::i64(m, "fps", 10), 1, 15);
+            liveWidth_   = (int)std::clamp<int64_t>(jsafe::i64(m, "width", 960), 320, 1920);
+            liveQuality_ = (int)std::clamp<int64_t>(jsafe::i64(m, "quality", 60), 20, 90);
             liveKeepaliveNs_ = nowNs();
             startLive();
             reply["ok"] = true;
@@ -1419,13 +1430,8 @@ bool savePairTokenFile(const fs::path& file, const string& appId,
     fs::create_directories(file.parent_path(), ec);
     Json j = {{"id", appId}, {"token", token}, {"path", runPath.string()}};
     if (!serverUrl.empty()) j["server"] = serverUrl;
-    { ofstream out(file, ios::trunc);
-      if (!out) return false;
-      out << j.dump(2) << "\n"; }
-#ifndef _WIN32
-    fs::permissions(file, fs::perms::owner_read | fs::perms::owner_write,
-                    fs::perm_options::replace, ec);
-#endif
+    // Created owner-only from the start (no window where it is world-readable).
+    if (!fileutil::writeAtomic(file, j.dump(2) + "\n")) return false;
     return fs::exists(file, ec);
 }
 
@@ -1440,7 +1446,7 @@ optional<string> resolveIdFromServer(const string& serverUrl, const string& toke
     if (res.statusCode != 200) return nullopt;
     try {
         Json j = Json::parse(res.body);
-        string id = j.value("app", "");
+        string id = jsafe::str(j, "app");
         if (!id.empty()) return id;
     } catch (...) {}
     return nullopt;
@@ -1462,8 +1468,8 @@ bool redeemPairCode(const string& serverUrl, const string& code,
     Json pr;
     try { pr = Json::parse(res.body); }
     catch (...) { err = "pairing response was not JSON"; return false; }
-    opt.appId = pr.value("app", "");
-    opt.token = pr.value("token", "");
+    opt.appId = jsafe::str(pr, "app");
+    opt.token = jsafe::str(pr, "token");
     if (opt.appId.empty() || opt.token.empty()) {
         err = "pairing response missing app/token";
         return false;
@@ -1803,9 +1809,14 @@ struct Proc {
     bool valid() const { return pid > 0; }
 };
 
+// The supervisor's own umask is tightened at startup (cmdStart); the app it
+// launches gets back the one it was started under.
+mode_t g_inheritedUmask = 022;
+
 Proc spawnApp(const StartOptions& opt, const string& logFile) {
     pid_t pid = fork();
     if (pid == 0) {
+        umask(g_inheritedUmask);
         if (!opt.cwd.empty() && chdir(opt.cwd.c_str()) != 0) _exit(126);
         setenv("TRUSSC_MCP", "1", 1);
         setenv("TRUSSC_MCP_PORT", to_string(opt.port).c_str(), 1);
@@ -1911,6 +1922,11 @@ int cmdStart(const vector<string>& args) {
         if (a == "--generate-config") { printConfigTemplate(); return 0; }
         if (a == "--") break;   // everything after -- is the app's own args
     }
+#ifndef _WIN32
+    // Files this supervisor creates (logs, state, tokens) are owner-only; the
+    // supervised app keeps the umask it was started under (see spawnApp).
+    g_inheritedUmask = umask(077);
+#endif
 #ifdef _WIN32
     // Raw port probes may run before any library socket use.
     WSADATA wsa;
