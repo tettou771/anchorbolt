@@ -50,4 +50,42 @@ inline bool writeAtomic(const std::filesystem::path& target, const std::string& 
     return true;
 }
 
+// Append data to a file (created if missing) and flush it to disk. All or
+// nothing: on any failure the file is cut back to its previous size, so a
+// full disk never leaves a torn record behind. Returns false on failure.
+inline bool appendDurable(const std::filesystem::path& target, const std::string& data) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+#ifdef _WIN32
+    uintmax_t before = fs::exists(target, ec) ? fs::file_size(target, ec) : 0;
+    if (ec) return false;
+    bool ok;
+    {
+        std::ofstream out(target, std::ios::binary | std::ios::app);
+        if (!out) return false;
+        out.write(data.data(), (std::streamsize)data.size());
+        out.flush();
+        ok = (bool)out;
+    }
+    if (!ok) fs::resize_file(target, before, ec);
+    return ok;
+#else
+    int fd = ::open(target.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0) return false;
+    off_t before = ::lseek(fd, 0, SEEK_END);
+    if (before < 0) { ::close(fd); return false; }
+    size_t done = 0;
+    bool ok = true;
+    while (done < data.size()) {
+        ssize_t n = ::write(fd, data.data() + done, data.size() - done);
+        if (n < 0) { ok = false; break; }
+        done += (size_t)n;
+    }
+    if (ok && ::fsync(fd) != 0) ok = false;
+    if (!ok && ::ftruncate(fd, before) != 0) { /* best effort */ }
+    if (::close(fd) != 0) ok = false;
+    return ok;
+#endif
+}
+
 } // namespace fileutil

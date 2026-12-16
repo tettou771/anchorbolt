@@ -199,7 +199,7 @@ entry takes two filters:
 - **events** — which of `restart`, `up`, `down`, `update`, `stop`, `alert` to
   send, plus three only the server can produce: `approval` (a queued AI
   action, step 9), and `offline` / `online` — the server noticing an app's
-  heartbeats went silent and came back (`--offline-after`, default 120 s).
+  heartbeats went silent and came back (`--offline-after`, default 60 s).
   That last pair is the one thing a dead machine can't report about itself.
 - **scope** — group names or `app:<id>` entries; blank = all apps. An entry
   scoped to a single `app:<id>` behaves like the same notification configured on that
