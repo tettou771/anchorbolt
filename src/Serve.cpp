@@ -643,7 +643,7 @@ bool opSeesApp(const optional<token::Operator>& op, const string& dataDir,
 // --- server-side retention ----------------------------------------------------
 // Independent policy from any app's local --log-keep (deletions never
 // propagate in either direction; the server typically keeps LONGER than the
-// kiosk). All timestamps live in filenames, so pruning is pure string math —
+// venue machine). All timestamps live in filenames, so pruning is pure string math —
 // no mtime, no parsing.
 
 // Format a past time with strftime (getTimestampString only does "now").
@@ -832,6 +832,20 @@ Json mcpImage(const vector<unsigned char>& jpg, const Json& meta) {
     return Json{{"content", Json::array({
         Json{{"type", "image"}, {"data", toBase64(jpg)}, {"mimeType", "image/jpeg"}},
         Json{{"type", "text"}, {"text", meta.dump()}}})}};
+}
+
+// A venue started with --no-screenshots advertises caps.screenshots=false in
+// its heartbeat (older agents omit the key = images allowed). The venue
+// enforces the refusal itself; the server only uses this to answer clearly
+// instead of relaying a request that will be refused, and to skip stored images.
+const char* const kNoScreenshotsMsg =
+    "this app does not send screenshots (--no-screenshots at the venue)";
+
+bool appSendsNoImages(const string& id) {
+    lock_guard<mutex> lock(g_appsMutex);
+    auto it = g_apps.find(id);
+    if (it == g_apps.end()) return false;
+    return !jsafe::boolean(jsafe::object(it->second.health, "caps"), "screenshots", true);
 }
 
 // Format an agent-relay reply as an MCP result. The agent folds app image
@@ -1078,7 +1092,7 @@ Json fleetToolsList() {
              {"day", {{"type", "string"}, {"description", "Filter to one day, YYYYMMDD (default: all)"}}}},
         Json::array({"app"})));
     tools.push_back(tool("get_screenshot",
-        "A stored thumbnail as an image. Omit `at` for the latest; pass a name from list_screenshots (or a prefix like 20260716-03) to see what the installation looked like at that moment.",
+        "A stored thumbnail as an image. Omit `at` for the latest; pass a name from list_screenshots (or a prefix like 20260716-03) to see what the installation looked like at that moment. Apps started with --no-screenshots send no images; for them this returns an error.",
         Json{{"app", appArg["app"]},
              {"at", {{"type", "string"}, {"description", "Timestamp name or prefix (default: latest)"}}}},
         Json::array({"app"})));
@@ -1229,6 +1243,9 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         if (out.back() != all.back()) out.push_back(all.back());
         return mcpJson(out);
     }
+
+    if ((name == "list_screenshots" || name == "get_screenshot") && appSendsNoImages(app))
+        return mcpError(kNoScreenshotsMsg);
 
     if (name == "list_screenshots") {
         string day = args.value("day", "");
@@ -1451,6 +1468,8 @@ const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
                     object-fit: contain; }
   #dScrubWrap { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
   #dScrubWrap[hidden] { display: none; }
+  /* --no-screenshots venue: no thumbnail area at all (the status row says why) */
+  #dPanel.noimg #dThumbWrap, #dPanel.noimg #dScrubWrap { display: none; }
   #dScrub { flex: 1; accent-color: #58a6ff; cursor: pointer; }
   #dScrubPlay { background: #191c22; color: #9aa3b2; border: 1px solid #2a2e36;
                 border-radius: 5px; font-size: 11px; padding: 2px 9px; cursor: pointer; flex: none; }
@@ -2318,8 +2337,16 @@ async function renderDetail() {
   // only if the app allows update (it advertises this); Restart is always
   // there for an operator. Viewers get no action row.
   const caps = (app.health && app.health.caps) || {};
-  document.getElementById('dMcp').textContent = caps.mcp
-    ? 'MCP: ' + caps.mcp + ' · control: ' + (caps.control ? 'yes' : 'no') : '';
+  // caps.screenshots === false: the venue runs --no-screenshots and refuses
+  // every image request, so offer none (missing = older agent = allowed).
+  const noImg = caps.screenshots === false;
+  document.getElementById('dMcp').textContent = (caps.mcp
+    ? 'MCP: ' + caps.mcp + ' · control: ' + (caps.control ? 'yes' : 'no') : '')
+    + (noImg ? (caps.mcp ? ' · ' : '') + 'images: off (--no-screenshots at the venue)' : '');
+  document.getElementById('dPanel').classList.toggle('noimg', noImg);
+  document.getElementById('dShot').hidden = noImg;
+  document.getElementById('dLiveBtn').hidden = noImg;
+  if (noImg && liveOn) stopLiveView();
   document.getElementById('dMcpHint').hidden = !(app.live && caps.mcp === 'closed');
   const canOperate = myRole !== 'viewer';   // null (open mode) / operator / admin
   document.getElementById('dBtns').hidden = !app.live || !canOperate;
@@ -2335,7 +2362,7 @@ async function renderDetail() {
     [statsLine(app), ...extra].filter(Boolean).join(' · ');
 
   // Live thumbnail (same seq mechanism as the wall) — paused while scrubbing.
-  if (thumbLive && app.thumbSeq > 0 && dThumbSeq !== app.thumbSeq) {
+  if (!noImg && thumbLive && app.thumbSeq > 0 && dThumbSeq !== app.thumbSeq) {
     dThumbSeq = app.thumbSeq;
     const img = document.querySelector('#dThumbWrap img');
     img.src = '/api/thumb/' + encodeURIComponent(app.id) + '?s=' + app.thumbSeq;
@@ -2945,7 +2972,15 @@ async function refresh() {
     badge.hidden = !(app.alerts > 0);
     if (app.alerts > 0) badge.textContent = '\u26a0 ' + app.alerts;
 
-    if (app.thumbSeq > 0 && seq[app.id] !== app.thumbSeq) {
+    // A --no-screenshots venue: say so instead of a stale or blank thumbnail.
+    const none = el.querySelector('.none');
+    const noImg = ((app.health || {}).caps || {}).screenshots === false;
+    none.textContent = noImg ? 'sends no images' : 'no thumbnail';
+    if (noImg) {
+      el.querySelector('img').hidden = true;
+      none.hidden = false;
+      delete seq[app.id];                 // reload the thumbnail if the mode is lifted
+    } else if (app.thumbSeq > 0 && seq[app.id] !== app.thumbSeq) {
       seq[app.id] = app.thumbSeq;
       const img = el.querySelector('img');
       img.src = '/api/thumb/' + encodeURIComponent(app.id) + '?s=' + app.thumbSeq;
@@ -4770,6 +4805,12 @@ int cmdServe(const vector<string>& args) {
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
         if (!appVisible(req, id)) { res.status = 404; return; }
+        // The venue would refuse live_start anyway; don't ask.
+        if (appSendsNoImages(id)) {
+            res.status = 403;
+            res.set_content(kNoScreenshotsMsg, "text/plain");
+            return;
+        }
         auto now = chrono::steady_clock::now();
         vector<unsigned char> frame;
         uint64_t seq = 0;

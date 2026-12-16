@@ -29,6 +29,11 @@ set -euo pipefail
 # rest of it and the install would stop early without an error.
 {
 
+# The PATH of the shell that started the installer. The build below adds
+# ~/.local/bin to its own PATH; whether the commands are found afterwards is
+# decided against this one.
+START_PATH="$PATH"
+
 HOME_DIR="${ANCHORBOLT_HOME:-$HOME/.local/share/anchorbolt}"
 AB_REPO="${ANCHORBOLT_REPO:-https://github.com/tettou771/anchorbolt}"
 AB_REF="${ANCHORBOLT_REF:-main}"
@@ -134,14 +139,46 @@ ln -sf "$AB_DIR/bin/anchorbolt" "$BIN_DIR/anchorbolt"
 
 # --- 4. done ------------------------------------------------------------------
 say "Installed: $("$BIN_DIR/anchorbolt" --version)"
-case ":$PATH:" in
-    *":$BIN_DIR:"*) ;;
-    *) echo "Add $BIN_DIR to PATH:  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc" ;;
+# Decided against the PATH this script was started with (see START_PATH).
+PATH_LINE='export PATH="$HOME/.local/bin:$PATH"'
+need_path=0
+case ":$START_PATH:" in
+    *":$BIN_DIR:"*)
+        # On PATH, but an anchorbolt earlier on it would run instead.
+        found="$(PATH="$START_PATH" command -v anchorbolt 2>/dev/null || true)"
+        if [ -n "$found" ] && [ "$found" != "$BIN_DIR/anchorbolt" ]; then
+            echo
+            echo "Note: 'anchorbolt' in this shell runs $found,"
+            echo "which comes earlier on PATH than $BIN_DIR/anchorbolt."
+            need_path=1
+        fi
+        ;;
+    *)
+        echo
+        echo "$BIN_DIR is not on the PATH of the shell that ran this installer, so"
+        echo "'anchorbolt' is not found there by name yet ('deploy' and remote updates"
+        echo "also run 'trusscli' by name, which may be linked there too)."
+        if [ -f "$HOME/.profile" ] && grep -q '\.local/bin' "$HOME/.profile" 2>/dev/null; then
+            echo "Logging out and back in adds it: ~/.profile puts ~/.local/bin on PATH at"
+            echo "login when the directory exists, which it does now. A new terminal window"
+            echo "alone is not a new login."
+        else
+            echo "To add it for new shells:"
+            echo "  echo '$PATH_LINE' >> ~/.bashrc"
+        fi
+        need_path=1
+        ;;
 esac
+if [ "$need_path" = "1" ]; then
+    NEXT="  $PATH_LINE   (this shell)
+"
+else
+    NEXT=""
+fi
 cat <<EOF
 
 Next:
-  anchorbolt deploy <repo-url>            clone + build your app here
+${NEXT}  anchorbolt deploy <repo-url>            clone + build your app here
   cd <app> && anchorbolt start --server <url> --pair <code>
 
 Sources are in $HOME_DIR. 'anchorbolt where' lists what anchorbolt keeps on this machine.

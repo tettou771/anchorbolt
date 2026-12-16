@@ -5,7 +5,9 @@
 
 #include "Deploy.h"
 #include "DataDir.h"
-#include "Start.h"      // stdinIsTty
+#include "SysUtil.h"
+#include "Autostart.h"
+#include "Kiosk.h"
 
 #include <TrussC.h>
 
@@ -20,25 +22,10 @@
 
 using namespace std;
 using namespace tc;
+using namespace sysutil;
 namespace fs = std::filesystem;
 
 namespace {
-
-// Quote one argument for the shell system() runs commands in (same rule as
-// Start.cpp's quotePath: double quotes for cmd.exe, single quotes for /bin/sh).
-string quoteArg(const string& s) {
-#ifdef _WIN32
-    return "\"" + s + "\"";
-#else
-    string out = "'";
-    for (char c : s) {
-        if (c == '\'') out += "'\\''";
-        else out += c;
-    }
-    out += "'";
-    return out;
-#endif
-}
 
 // Quote for POSIX sh on every platform. git hands GIT_SSH_COMMAND and
 // core.sshCommand to sh, including Git for Windows (its bundled sh), so the
@@ -58,53 +45,6 @@ void setEnv(const string& key, const string& value) {
     _putenv_s(key.c_str(), value.c_str());
 #else
     setenv(key.c_str(), value.c_str(), 1);
-#endif
-}
-
-// Run a command with its output going straight to the terminal.
-bool run(const string& cmd) {
-    return system(cmd.c_str()) == 0;
-}
-
-bool runQuiet(const string& cmd) {
-#ifdef _WIN32
-    return system((cmd + " >nul 2>nul").c_str()) == 0;
-#else
-    return system((cmd + " >/dev/null 2>&1").c_str()) == 0;
-#endif
-}
-
-// Run a command and collect stdout+stderr, so a failure can be explained
-// with git's own words instead of a guess.
-bool runCapture(const string& cmd, string& out) {
-    out.clear();
-#ifdef _WIN32
-    FILE* f = _popen((cmd + " 2>&1").c_str(), "r");
-#else
-    FILE* f = popen((cmd + " 2>&1").c_str(), "r");
-#endif
-    if (!f) return false;
-    char buf[4096];
-    while (fgets(buf, sizeof(buf), f)) out += buf;
-#ifdef _WIN32
-    return _pclose(f) == 0;
-#else
-    return pclose(f) == 0;
-#endif
-}
-
-string trimWs(string s) {
-    while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back();
-    size_t b = 0;
-    while (b < s.size() && isspace((unsigned char)s[b])) ++b;
-    return s.substr(b);
-}
-
-bool haveTool(const string& name) {
-#ifdef _WIN32
-    return runQuiet("where " + name);
-#else
-    return runQuiet("command -v " + name);
 #endif
 }
 
@@ -240,10 +180,23 @@ void printDeployHelp() {
         "the checked-out branch and builds again. Any other non-empty <dir> is\n"
         "refused.\n"
         "\n"
+        "After the build, deploy asks two questions (no default answer; with no\n"
+        "terminal and no flag it asks nothing, changes nothing and prints the\n"
+        "command to run later):\n"
+        "  - on Ubuntu with GNOME: set the machine up for exhibition use?\n"
+        "    ('anchorbolt " + string(kKioskCommand) + "', see its --help)\n"
+        "  - start this app automatically at login? (shows the unit file it would\n"
+        "    write first; 'anchorbolt autostart on', see its --help)\n"
+        "\n"
         "OPTIONS\n"
-        "  --ref <ref>   branch, tag or commit to check out (default: the default branch)\n"
-        "  --no-key      SSH URL: use the SSH setup this user already has\n"
-        "  --no-build    clone only\n"
+        "  --ref <ref>        branch, tag or commit to check out (default: the default branch)\n"
+        "  --no-key           SSH URL: use the SSH setup this user already has\n"
+        "  --no-build         clone only (no autostart question)\n"
+        "  --kiosk            exhibition setup: apply every item except automatic\n"
+        "                     login, without asking\n"
+        "  --no-kiosk         no exhibition setup\n"
+        "  --autostart        register autostart without asking\n"
+        "  --no-autostart     no autostart\n"
         "\n"
         "EXIT STATUS\n"
         "  0  deployed\n"
@@ -260,6 +213,7 @@ void printDeployHelp() {
 int cmdDeploy(const vector<string>& args) {
     string url, dir, ref;
     bool noKey = false, noBuild = false;
+    int kioskAnswer = -1, autostartAnswer = -1;   // -1 = ask, 0 = no, 1 = yes
     for (size_t i = 0; i < args.size(); ++i) {
         const string& a = args[i];
         if (a == "-h" || a == "--help") { printDeployHelp(); return 0; }
@@ -271,6 +225,16 @@ int cmdDeploy(const vector<string>& args) {
         }
         else if (a == "--no-key") noKey = true;
         else if (a == "--no-build") noBuild = true;
+        else if (a == "--kiosk" || a == "--no-kiosk") {
+            int v = a == "--kiosk";
+            if (kioskAnswer >= 0 && kioskAnswer != v) { cerr << "anchorbolt deploy: --kiosk and --no-kiosk together" << endl; return 1; }
+            kioskAnswer = v;
+        }
+        else if (a == "--autostart" || a == "--no-autostart") {
+            int v = a == "--autostart";
+            if (autostartAnswer >= 0 && autostartAnswer != v) { cerr << "anchorbolt deploy: --autostart and --no-autostart together" << endl; return 1; }
+            autostartAnswer = v;
+        }
         else if (!a.empty() && a[0] == '-') {
             cerr << "anchorbolt deploy: unknown option '" << a << "'" << endl;
             return 1;
@@ -475,10 +439,69 @@ int cmdDeploy(const vector<string>& args) {
     if (noBuild)
         cout << "Not built (--no-build). To build:\n  trusscli update -p " << targetQ
              << " && trusscli build --release --yes -p " << targetQ << "\n";
-    cout << "Next:\n  cd " << targetQ
+
+    // --- machine setup questions ----------------------------------------------
+    // Neither is ever done without a yes: a flag given up front, or an answer
+    // typed here. No default answer, so Enter alone does not pass them by.
+    // Without a terminal and without a flag nothing changes; the command to
+    // do it later is printed instead.
+    const string kiosk = kKioskCommand;
+    if (kioskSuitableHere()) {
+        bool doKiosk = false;
+        if (kioskAnswer >= 0) doKiosk = kioskAnswer == 1;
+        else if (stdinIsTty()) {
+            cout << "\n";
+            doKiosk = askChoice("Set up this Ubuntu machine for exhibition use? [y/n] ", "yn") == 'y';
+        } else
+            cout << "\nExhibition setup not asked (no terminal). To do it later:\n  anchorbolt "
+                 << kiosk << "\n";
+        if (doKiosk) {
+            cout << "\n";
+            kioskFromDeploy(kioskAnswer == 1);
+        }
+    } else if (kioskAnswer == 1) {
+        cout << "\n--kiosk: the exhibition setup is for Ubuntu with GNOME (gsettings); skipped.\n";
+    }
+
+    int status = 0;
+    if (autostartSupported() && !noBuild) {
+        if (autostartRegistered(target.string())) {
+            cout << "\nAutostart is already registered for this app. To see it:\n  anchorbolt autostart status -p "
+                 << targetQ << "\n";
+        } else {
+            bool doAuto = false;
+            if (autostartAnswer >= 0) doAuto = autostartAnswer == 1;
+            else if (stdinIsTty()) {
+                // Show exactly what a yes writes before asking.
+                cout << "\n";
+                if (autostartPreview(target.string()))
+                    doAuto = askChoice("Start this app automatically at login? [y/n] ", "yn") == 'y';
+                else
+                    status = 1;
+            } else
+                cout << "\nAutostart not asked (no terminal). To register it later:\n  anchorbolt autostart on -p "
+                     << targetQ << "\n";
+            if (doAuto) {
+                cout << "\n";
+                // A flag answered in advance: the block is shown as it is written.
+                if (autostartOn(target.string(), autostartAnswer == 1) != 0) {
+                    cerr << "anchorbolt deploy: the app is deployed, but autostart was not registered" << endl;
+                    status = 1;
+                }
+            }
+        }
+    } else if (autostartSupported()) {
+        cout << "\nAutostart" << (autostartAnswer == 1 ? " not registered" : "")
+             << ": nothing is built yet (--no-build). After building:\n  anchorbolt autostart on -p "
+             << targetQ << "\n";
+    } else if (autostartAnswer == 1) {
+        cout << "\n--autostart: not supported on this OS yet\n";
+    }
+
+    cout << "\nNext:\n  cd " << targetQ
          << " && anchorbolt start --server <url> --pair <code>\n"
          << "'anchorbolt where' lists what anchorbolt keeps on this machine." << endl;
-    return 0;
+    return status;
 }
 
 int cmdWhere(const vector<string>& args) {
@@ -486,8 +509,9 @@ int cmdWhere(const vector<string>& args) {
         if (a == "-h" || a == "--help") {
             cout << "USAGE\n  anchorbolt where\n\n"
                     "Lists every place anchorbolt has written on this machine: paired\n"
-                    "identities (tokens), logs, deploy keys and the serve pointer. Apps it\n"
-                    "deployed and files those apps wrote themselves are not tracked here.\n";
+                    "identities (tokens), logs, deploy keys, autostart entries, the record\n"
+                    "of the exhibition setup and the serve pointer. Apps it deployed and\n"
+                    "files those apps wrote themselves are not tracked here.\n";
             return 0;
         }
     }
@@ -495,7 +519,10 @@ int cmdWhere(const vector<string>& args) {
     error_code ec;
     cout << "anchorbolt state directory:\n  " << base.string() << "\n";
     if (!fs::exists(base, ec)) {
-        cout << "  (does not exist: anchorbolt has written nothing for this user)" << endl;
+        cout << "  (does not exist: anchorbolt has written nothing there for this user)\n";
+        // Autostart entries live outside the state dir, so they can exist anyway.
+        autostartListForWhere(cout);
+        cout << flush;
         return 0;
     }
 
@@ -538,6 +565,13 @@ int cmdWhere(const vector<string>& args) {
     cout << "\nDeploy keys (private key + .pub; remove the public half from the repository too):\n";
     if (keys.empty()) cout << "  (none)\n";
     for (auto& d : keys) cout << "  " << d.string() << "\n";
+
+    autostartListForWhere(cout);
+
+    fs::path record = kioskRecordPath();
+    if (fs::exists(record, ec))
+        cout << "\nExhibition setup record (what 'anchorbolt " << kKioskCommand
+             << "' changed; '" << kKioskCommand << " undo' puts it back):\n  " << record.string() << "\n";
 
     fs::path pointer = datadir::servePointerPath();
     if (fs::exists(pointer, ec)) {
