@@ -5020,6 +5020,12 @@ int cmdServe(const vector<string>& args) {
 // poll for the outcome. Ids accept unique prefixes ("ap-3f" or just "3f");
 // with exactly one pending entry the id can be omitted entirely.
 int cmdApprovals(const std::vector<std::string>& args) {
+    for (auto& a : args) {
+        if (a == "-h" || a == "--help") {
+            cout << "usage: anchorbolt approvals [list | approve [id] | deny [id]] [--data <dir>]" << endl;
+            return 0;
+        }
+    }
     string dataDir;
     vector<string> rest;
     for (size_t i = 0; i < args.size(); ++i) {

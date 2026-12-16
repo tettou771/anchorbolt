@@ -5,6 +5,7 @@
 
 #include "Deploy.h"
 #include "DataDir.h"
+#include "Start.h"      // stdinIsTty
 
 #include <TrussC.h>
 
@@ -16,12 +17,6 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
-
-#ifdef _WIN32
-#include <io.h>       // _isatty, _fileno
-#else
-#include <unistd.h>
-#endif
 
 using namespace std;
 using namespace tc;
@@ -63,14 +58,6 @@ void setEnv(const string& key, const string& value) {
     _putenv_s(key.c_str(), value.c_str());
 #else
     setenv(key.c_str(), value.c_str(), 1);
-#endif
-}
-
-bool stdinIsTty() {
-#ifdef _WIN32
-    return _isatty(_fileno(stdin)) != 0;
-#else
-    return isatty(STDIN_FILENO) != 0;
 #endif
 }
 

@@ -162,15 +162,17 @@ vector<string> scopeVec(const Json& entry) {
     return out;
 }
 
-int usage() {
-    cerr <<
+// To stderr with exit 1 on a bad call; to stdout with exit 0 for --help.
+int usage(bool requested = false) {
+    (requested ? cout : cerr) <<
         "usage: anchorbolt token agent new <app-id>        [--data <dir>]\n"
         "       anchorbolt token agent revoke <app-id>     [--data <dir>]\n"
         "       anchorbolt token operator new <name> --role viewer|operator|admin\n"
         "                          [--scope <g1,app:id,...>] [--data <dir>]\n"
         "       anchorbolt token operator revoke <name>    [--data <dir>]\n"
-        "       anchorbolt token list                      [--data <dir>]" << endl;
-    return 1;
+        "       anchorbolt token renew <name>              [--data <dir>]\n"
+        "       anchorbolt token list                     [--data <dir>]" << endl;
+    return requested ? 0 : 1;
 }
 
 // A scope word that means "unrestricted": "all" (any case) or "*".
@@ -580,6 +582,7 @@ optional<pair<string, string>> redeemCode(const string& dataDir, const string& c
 } // namespace token
 
 int cmdToken(const vector<string>& args) {
+    for (auto& a : args) if (a == "-h" || a == "--help") return usage(true);
     string dataDir;
     string role;
     string scopeArg;
