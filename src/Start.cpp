@@ -27,12 +27,16 @@ static const char* const kAppMcpHost = "127.0.0.1";
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
+#include <ctime>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <thread>
@@ -433,12 +437,33 @@ string fmtMB(int64_t bytes) {
     return buf;
 }
 
+// Local time formatted with strftime. Used instead of getTimestampString,
+// which goes through std::localtime (one static buffer shared by every
+// thread) on POSIX: the loop, sender, WebSocket and update threads all
+// stamp log lines and pick daily file names.
+string localStamp(const char* fmt) {
+    time_t t = time(nullptr);
+    tm lt{};
+#ifdef _WIN32
+    localtime_s(&lt, &t);
+#else
+    localtime_r(&t, &lt);
+#endif
+    char buf[64];
+    size_t n = strftime(buf, sizeof(buf), fmt, &lt);
+    return string(buf, n);
+}
+
 // Supervisor event log: one line per lifecycle event, daily files next to the
 // app logs. This is what you read the morning after — when/why restarts
 // happened, with the machine's memory state at each failure.
+// Called from the loop, sender, WebSocket and update threads: the mutex keeps
+// each line whole and in one file.
 void eventLog(const fs::path& logDir, const string& msg) {
-    ofstream out(logDir / ("anchorbolt-" + getTimestampString("%Y-%m-%d") + ".log"), ios::app);
-    out << "[" << getTimestampString("%H:%M:%S") << "] " << msg << "\n";
+    static mutex mtx;
+    lock_guard<mutex> lock(mtx);
+    ofstream out(logDir / ("anchorbolt-" + localStamp("%Y-%m-%d") + ".log"), ios::app);
+    out << "[" << localStamp("%H:%M:%S") << "] " << msg << "\n";
 }
 
 string machineMemNote() {
@@ -659,7 +684,8 @@ struct LogReply {
 };
 
 // Best-effort push to the fleet server. Failures never affect supervision;
-// reachability changes are logged once, not per attempt.
+// reachability changes are logged once, not per attempt. Lives on the
+// PushSender thread only (no locking of its own).
 class ServerPush {
 public:
     ServerPush(const string& url, const string& appId, const string& token)
@@ -673,9 +699,14 @@ public:
         // 60s by default) and it fired a false 'offline' notification. 10s
         // stays well under that, so a genuinely dead endpoint is still
         // detected quickly.
-        cli_.setTimeout(10);
+        cli_.setTimeout(kTimeoutSec);
         if (!token.empty()) cli_.setBearerToken(token);
     }
+
+    static constexpr long kTimeoutSec = 10;
+
+    // Per-request timeout for the following requests (the exit drain shortens it).
+    void setTimeout(long sec) { cli_.setTimeout(sec); }
 
     // Returns the server's view of our command-channel WS (wsConnected): a value
     // only when the heartbeat succeeds and the server reports the field, nullopt
@@ -708,10 +739,11 @@ public:
 
     // Supervisor/app event for the dashboard (badge + event list). Best-effort
     // one-shot: the same information also reaches the server through the
-    // cursor-spooled logs, so a miss here is cosmetic.
-    void alert(const string& event, const string& text) {
+    // cursor-spooled logs, so a miss here is cosmetic. `at` is stamped when
+    // the event happened, not when it is sent.
+    void alert(const string& at, const string& event, const string& text) {
         Json body = {{"alerts", Json::array({Json{
-            {"at", getTimestampString("%Y-%m-%dT%H:%M:%S")},
+            {"at", at},
             {"event", event},
             {"text", text}}})}};
         auto res = cli_.request("POST", "/api/alert/" + appId_, dumpSafe(body), "application/json");
@@ -766,7 +798,7 @@ private:
 // One log source (prefix "app-" or "anchorbolt-"): reads complete lines from
 // the daily files in cursor order, rolling across days, and ships them via
 // ServerPush. Cursor persistence is the caller's job (lazily, so SD cards
-// aren't worn down by a write every cycle).
+// aren't worn down by a write every cycle). Lives on the PushSender thread.
 class LogShipper {
 public:
     LogShipper(string src, string prefix) : src_(std::move(src)), prefix_(std::move(prefix)) {}
@@ -793,61 +825,69 @@ public:
         }
     }
 
-    // Ship pending lines, bounded per call so a big backlog can't stall the
-    // supervision loop. Transport failure keeps the batch for the next cycle.
-    void ship(ServerPush& push, const fs::path& dir, const fs::path& activeFile) {
-        if (chrono::steady_clock::now() < retryAt_) return;  // refused: slow pace
+    // A new cycle: allow up to kMaxBatchesPerCycle more batches (the pace a
+    // big backlog drains at, as before the sender thread).
+    void nudge() { budget_ = kMaxBatchesPerCycle; }
+    bool pending() const { return budget_ > 0; }
+
+    // Ship ONE pending batch (the sender checks for a heartbeat between
+    // batches). Transport failure or a refusal ends this cycle's budget and
+    // keeps the batch for the next one.
+    void shipOne(ServerPush& push, const fs::path& dir, const fs::path& activeFile) {
+        if (budget_ <= 0) return;
+        if (chrono::steady_clock::now() < retryAt_) { budget_ = 0; return; }  // refused: slow pace
         const string active = activeFile.filename().string();
-        for (int i = 0; i < kMaxBatchesPerCycle; ++i) {
-            if (!inflight_) inflight_ = nextBatch(dir, active);
-            if (!inflight_) return;                    // drained
-            LogReply r = push.logs(src_, *inflight_, acked_, resetNext_);
-            if (r.kind != LogReply::Refused && r.status > 0 && refused_) {
-                refused_ = false;
-                eventLog(dir, "[log] server accepts " + src_ + " log uploads again");
-            }
-            switch (r.kind) {
-            case LogReply::Accepted:                   // confirmed — advance the cursor
-                offset_ = inflight_->end;
-                acked_ = LogPos{inflight_->file, inflight_->end};
-                resetNext_ = false;
-                dirty_ = true;
-                inflight_.reset();
-                break;
-            case LogReply::Moved:
-                moveTo(dir, active, *r.pos);
-                break;
-            case LogReply::Refused:
-                if (!refused_) {
-                    refused_ = true;
-                    string msg = "[log] server refused " + src_ + " log upload (HTTP " +
-                                 to_string(r.status) + "): check the agent token; "
-                                 "lines stay queued here, retrying every " +
-                                 to_string(kRefusedRetrySec) + "s";
-                    logWarning("anchorbolt") << msg;
-                    eventLog(dir, msg);
-                }
-                retryAt_ = chrono::steady_clock::now() + chrono::seconds(kRefusedRetrySec);
-                return;
-            case LogReply::Rejected: {
-                // The server will never take this batch: skip it rather than
-                // block everything behind it. The next batch no longer
-                // continues the server's position, so it asks for a reset.
-                string msg = "[log] server rejected " + src_ + " log batch " +
-                             inflight_->file + " bytes " + to_string(inflight_->start) + "-" +
-                             to_string(inflight_->end) + " (HTTP " + to_string(r.status) +
-                             "); skipped";
+        if (!inflight_) inflight_ = nextBatch(dir, active);
+        if (!inflight_) { budget_ = 0; return; }   // drained
+        --budget_;
+        LogReply r = push.logs(src_, *inflight_, acked_, resetNext_);
+        if (r.kind != LogReply::Refused && r.status > 0 && refused_) {
+            refused_ = false;
+            eventLog(dir, "[log] server accepts " + src_ + " log uploads again");
+        }
+        switch (r.kind) {
+        case LogReply::Accepted:                   // confirmed — advance the cursor
+            offset_ = inflight_->end;
+            acked_ = LogPos{inflight_->file, inflight_->end};
+            resetNext_ = false;
+            dirty_ = true;
+            inflight_.reset();
+            break;
+        case LogReply::Moved:
+            moveTo(dir, active, *r.pos);
+            break;
+        case LogReply::Refused:
+            if (!refused_) {
+                refused_ = true;
+                string msg = "[log] server refused " + src_ + " log upload (HTTP " +
+                             to_string(r.status) + "): check the agent token; "
+                             "lines stay queued here, retrying every " +
+                             to_string(kRefusedRetrySec) + "s";
                 logWarning("anchorbolt") << msg;
                 eventLog(dir, msg);
-                offset_ = inflight_->end;
-                resetNext_ = true;
-                dirty_ = true;
-                inflight_.reset();
-                break;
             }
-            case LogReply::Retry:
-                return;                                // retry as-is later
-            }
+            retryAt_ = chrono::steady_clock::now() + chrono::seconds(kRefusedRetrySec);
+            budget_ = 0;
+            break;
+        case LogReply::Rejected: {
+            // The server will never take this batch: skip it rather than
+            // block everything behind it. The next batch no longer
+            // continues the server's position, so it asks for a reset.
+            string msg = "[log] server rejected " + src_ + " log batch " +
+                         inflight_->file + " bytes " + to_string(inflight_->start) + "-" +
+                         to_string(inflight_->end) + " (HTTP " + to_string(r.status) +
+                         "); skipped";
+            logWarning("anchorbolt") << msg;
+            eventLog(dir, msg);
+            offset_ = inflight_->end;
+            resetNext_ = true;
+            dirty_ = true;
+            inflight_.reset();
+            break;
+        }
+        case LogReply::Retry:
+            budget_ = 0;                           // retry as-is next cycle
+            break;
         }
     }
 
@@ -1004,6 +1044,356 @@ private:
     bool resetNext_ = false;       // next batch does not continue acked_
     bool refused_ = false;         // 401/403 state (logged once per change)
     chrono::steady_clock::time_point retryAt_{};  // no attempt before this
+    int budget_ = 0;               // batches left in this cycle (see nudge)
+};
+
+void pruneLogs(const fs::path& logDir, int keepDays, const map<string, string>& protect);
+
+// What a heartbeat reply said about our command-channel WS, and when that
+// heartbeat left (the loop judges a half-open socket against the send time).
+struct WsVerdict {
+    bool connected = false;
+    chrono::steady_clock::time_point sentAt;
+};
+
+// --- push sender ---------------------------------------------------------------
+// Every request to the fleet server runs on this one thread, so a slow or hung
+// server (each request may take its full 10s timeout) never delays the
+// supervision loop's health poll and watchdog. The loop only hands work over
+// and returns at once:
+//   - heartbeat, thumbnail, each named status image: latest-wins slots (a
+//     sender that is behind sends only the newest, as a slow cycle used to
+//     send fewer)
+//   - alerts: a bounded FIFO, one attempt each, order kept
+//   - logs: a nudge per poll cycle; the shippers, their cursor file and the
+//     log pruning (which must see the cursors) live on this thread
+// A pending heartbeat always goes before the next alert or log batch, so the
+// server's "last seen" stays fresh while a backlog drains.
+//
+// Everything sits in a Core the thread co-owns: when the exit drain overruns
+// (a request already in flight cannot be aborted), the thread is detached
+// rather than making exit wait out its timeout.
+class PushSender {
+public:
+    PushSender(const StartOptions& opt, const fs::path& logDir, const string& appLogFile)
+        : core_(make_shared<Core>(opt, logDir, appLogFile)) {
+        thread_ = thread([c = core_]() { c->run(); });
+    }
+    ~PushSender() { shutdown(); }
+    PushSender(const PushSender&) = delete;
+    PushSender& operator=(const PushSender&) = delete;
+
+    void heartbeat(Json hb) {
+        core_->post([&](Core& c) { c.hb = std::move(hb); });
+    }
+    void thumbnail(vector<unsigned char> jpg) {
+        core_->post([&](Core& c) { c.thumb = std::move(jpg); });
+    }
+    void image(const string& name, vector<unsigned char> jpg) {
+        core_->post([&](Core& c) {
+            for (auto& im : c.images)
+                if (im.first == name) { im.second = std::move(jpg); return; }
+            c.images.emplace_back(name, std::move(jpg));
+        });
+    }
+    void alert(const string& event, const string& text) {
+        string at = localStamp("%Y-%m-%dT%H:%M:%S");
+        bool warn = false;
+        core_->post([&](Core& c) {
+            if (c.alerts.size() >= kMaxAlerts) {
+                c.alerts.pop_front();
+                warn = !c.alertsDropping;
+                c.alertsDropping = true;
+            }
+            c.alerts.push_back({at, event, text});
+        });
+        if (warn) {
+            string msg = "fleet server is not taking events; more than " +
+                         to_string(kMaxAlerts) + " queued, dropping the oldest";
+            logWarning("anchorbolt") << msg;
+            eventLog(core_->logDir, msg);
+        }
+    }
+    // Once per poll cycle: ship what the log files gained (appLogFile is the
+    // file the running app writes to).
+    void shipLogs(const string& appLogFile) {
+        core_->post([&](Core& c) { c.logsDue = true; c.appLogFile = appLogFile; });
+    }
+    void prune(int keepDays) {
+        core_->post([&](Core& c) { c.pruneDays = keepDays; });
+    }
+    // The latest heartbeat reply's verdict, once.
+    optional<WsVerdict> takeWsVerdict() {
+        lock_guard<mutex> lock(core_->mu);
+        optional<WsVerdict> v;
+        swap(v, core_->verdict);
+        return v;
+    }
+
+    // Final events and logs get kDrainSec in total, then the cursor is saved
+    // and the thread joined. Idempotent.
+    void shutdown() {
+        if (!thread_.joinable()) return;
+        Core& c = *core_;
+        auto deadline = chrono::steady_clock::now() + chrono::seconds(kDrainSec);
+        bool done;
+        {
+            unique_lock<mutex> lock(c.mu);
+            c.stopping = true;
+            c.deadline = deadline;
+            c.cv.notify_all();
+            // +1s: the drain rounds request timeouts up to whole seconds.
+            done = c.cv.wait_until(lock, deadline + chrono::seconds(1),
+                                   [&] { return c.finished; });
+        }
+        if (done) {
+            thread_.join();
+            return;
+        }
+        logWarning("anchorbolt") << "fleet server did not answer within " << kDrainSec
+                                 << "s; exiting without waiting for it";
+        c.saveCursor(true);  // last confirmed position; the thread may not save after this
+        thread_.detach();
+    }
+
+private:
+    static constexpr size_t kMaxAlerts = 256;
+    static constexpr int kDrainSec = 3;
+
+    struct Alert { string at, event, text; };
+
+    struct Core {
+        Core(const StartOptions& opt, const fs::path& dir, const string& appLog)
+            : logDir(dir), cursorPath(dir / "push-cursor.json"), appLogFile(appLog),
+              push(opt.serverUrl, opt.appId, opt.token),
+              appShip("app", "app-"), supShip("sup", "anchorbolt-") {
+            // Resume from the persisted cursor; first contact anchors both tails
+            // at the current end, BEFORE this session writes anything — the app's
+            // own startup lines (written between spawn and the first poll) must flow.
+            Json saved = Json::object();
+            if (ifstream in(cursorPath); in) {
+                saved = Json::parse(in, nullptr, false);
+                if (!saved.is_object()) {
+                    // Starts at the end of today's files; a protocol 2 server
+                    // moves the cursor back to what it holds on the first batch.
+                    string msg = "push cursor " + cursorPath.string() +
+                                 " is unreadable; starting at the end of the current log files"
+                                 " (the server's position will correct it if it has one)";
+                    logWarning("anchorbolt") << msg;
+                    eventLog(logDir, msg);
+                    saved = Json::object();
+                }
+            }
+            appShip.init(jsafe::object(saved, "app"), appLogFile);
+            supShip.init(jsafe::object(saved, "sup"), supLogPath());
+            cursorSnap = cursorJson();
+            lastCursorSave = chrono::steady_clock::now();
+        }
+
+        // Loop side: change the shared state under the lock and wake the thread.
+        template <class F> void post(F&& f) {
+            {
+                lock_guard<mutex> lock(mu);
+                if (stopping) return;
+                f(*this);
+            }
+            cv.notify_all();
+        }
+
+        fs::path supLogPath() const {
+            return logDir / ("anchorbolt-" + localStamp("%Y-%m-%d") + ".log");
+        }
+        Json cursorJson() const {
+            return {{"app", appShip.cursorJson()}, {"sup", supShip.cursorJson()}};
+        }
+
+        void run() {
+            unique_lock<mutex> lock(mu);
+            for (;;) {
+                cv.wait(lock, [&] { return stopping || hasWork(); });
+                if (stopping) break;
+                step(lock);
+            }
+            drain(lock);
+            lock.unlock();
+            saveCursor(false);
+            lock.lock();
+            finished = true;
+            cv.notify_all();
+        }
+
+        bool hasWork() const {
+            return hb || !alerts.empty() || thumb || !images.empty() || pruneDays > 0 ||
+                   logsDue || appShip.pending() || supShip.pending();
+        }
+
+        // One unit of work, highest priority first. Called and returns with
+        // `lock` held; the request itself runs unlocked.
+        void step(unique_lock<mutex>& lock) {
+            if (hb) {
+                Json h = std::move(*hb);
+                hb.reset();
+                lock.unlock();
+                auto sentAt = chrono::steady_clock::now();
+                optional<bool> ws = push.heartbeat(std::move(h));
+                lock.lock();
+                if (ws) verdict = WsVerdict{*ws, sentAt};
+                return;
+            }
+            if (pruneDays > 0) {
+                int days = pruneDays;
+                pruneDays = 0;
+                lock.unlock();
+                // Files the server hasn't confirmed yet outlive keepDays.
+                pruneLogs(logDir, days, {{"app-", appShip.file()}, {"anchorbolt-", supShip.file()}});
+                lock.lock();
+                return;
+            }
+            if (!alerts.empty()) {
+                Alert a = std::move(alerts.front());
+                alerts.pop_front();
+                if (alerts.empty()) alertsDropping = false;
+                lock.unlock();
+                push.alert(a.at, a.event, a.text);
+                lock.lock();
+                return;
+            }
+            if (thumb) {
+                vector<unsigned char> jpg = std::move(*thumb);
+                thumb.reset();
+                lock.unlock();
+                push.thumbnail(jpg);
+                lock.lock();
+                return;
+            }
+            if (!images.empty()) {
+                auto im = std::move(images.front());
+                images.erase(images.begin());
+                lock.unlock();
+                push.image(im.first, im.second);
+                lock.lock();
+                return;
+            }
+            if (logsDue) {
+                logsDue = false;
+                appShip.nudge();
+                supShip.nudge();
+            }
+            string appLog = appLogFile;
+            lock.unlock();
+            shipLogStep(appLog);
+            lock.lock();
+        }
+
+        // One log batch, alternating the two sources while both have work,
+        // then the lazy cursor save.
+        void shipLogStep(const string& appLog) {
+            bool appFirst = nextApp || !supShip.pending();
+            if (appFirst && appShip.pending()) appShip.shipOne(push, logDir, appLog);
+            else if (supShip.pending())        supShip.shipOne(push, logDir, supLogPath());
+            nextApp = !appFirst;
+            // Cursor persistence is lazy (SD-card-friendly): after a crash the
+            // cursor can lag by ~60s. A protocol 2 server answers the first batch
+            // with its own position and the cursor jumps there (no duplicates);
+            // an older server dedups only the exact resend, so some lines can
+            // arrive twice. Gaps are impossible either way.
+            Json snap = cursorJson();
+            {
+                lock_guard<mutex> lock(mu);
+                cursorSnap = std::move(snap);
+            }
+            auto now = chrono::steady_clock::now();
+            if ((appShip.dirty() || supShip.dirty()) &&
+                now - lastCursorSave >= chrono::seconds(60)) {
+                lastCursorSave = now;
+                saveCursor(false);
+            }
+        }
+
+        // Exit: the remaining alerts in order, then one last round of logs (the
+        // shutdown lines), each request bounded by what is left of the budget.
+        // Heartbeat and images are not worth the wait any more.
+        void drain(unique_lock<mutex>& lock) {
+            hb.reset();
+            thumb.reset();
+            images.clear();
+            pruneDays = 0;
+            logsDue = true;
+            auto left = [&]() -> long {
+                auto ms = chrono::duration_cast<chrono::milliseconds>(
+                    deadline - chrono::steady_clock::now()).count();
+                return ms <= 0 ? 0 : (long)min<int64_t>((ms + 999) / 1000, ServerPush::kTimeoutSec);
+            };
+            for (long sec; (sec = left()) > 0 && hasWork();) {
+                push.setTimeout(sec);
+                step(lock);
+            }
+        }
+
+        // Write the latest cursor snapshot. `final` (the exiting loop thread,
+        // after an overrun drain) closes the file to this thread for good.
+        void saveCursor(bool final) {
+            lock_guard<mutex> slock(saveMu);
+            if (cursorClosed) return;
+            if (final) cursorClosed = true;
+            Json snap;
+            {
+                lock_guard<mutex> lock(mu);
+                snap = cursorSnap;
+            }
+            // Atomic (never a half-written cursor). On failure the cursor stays
+            // dirty and the next save retries it.
+            if (!fileutil::writeAtomic(cursorPath, snap.dump() + "\n")) {
+                if (!cursorSaveFailing) {
+                    cursorSaveFailing = true;
+                    logWarning("anchorbolt") << "could not save the push cursor to "
+                                             << cursorPath.string() << "; retrying later";
+                }
+                return;
+            }
+            if (cursorSaveFailing) {
+                cursorSaveFailing = false;
+                logNotice("anchorbolt") << "push cursor saved again";
+            }
+            if (!final) {   // on this thread: the shippers are ours to touch
+                appShip.clearDirty();
+                supShip.clearDirty();
+            }
+        }
+
+        const fs::path logDir, cursorPath;
+
+        // --- guarded by mu (loop <-> sender) ---
+        mutex mu;
+        condition_variable cv;
+        optional<Json> hb;
+        optional<vector<unsigned char>> thumb;
+        vector<pair<string, vector<unsigned char>>> images;  // latest per name, in order
+        deque<Alert> alerts;
+        bool alertsDropping = false;   // overflow warned; re-armed once the queue empties
+        bool logsDue = false;
+        string appLogFile;
+        int pruneDays = 0;             // > 0: prune requested
+        optional<WsVerdict> verdict;
+        Json cursorSnap;               // last cursor state (what saveCursor writes)
+        bool stopping = false;
+        chrono::steady_clock::time_point deadline;
+        bool finished = false;
+
+        // --- guarded by saveMu (cursor file writes) ---
+        mutex saveMu;
+        bool cursorClosed = false;
+        bool cursorSaveFailing = false;
+
+        // --- sender thread only ---
+        ServerPush push;
+        LogShipper appShip, supShip;
+        bool nextApp = true;
+        chrono::steady_clock::time_point lastCursorSave;
+    };
+
+    shared_ptr<Core> core_;
+    thread thread_;
 };
 
 // The agent's end of the command channel: one outbound WebSocket to the
@@ -1068,15 +1458,19 @@ public:
         }
     }
 
-    // We believe the socket is Open, and it has been long enough that a fresh
-    // handshake would have completed on the server. If the server nonetheless
-    // reports no command channel for us, the socket is half-open (serve restart
-    // or a dropped tunnel that never delivered a TCP FIN) — maintain() can't see
-    // this because the state is still Open. The grace avoids tearing down a
-    // socket the server simply hasn't finished registering yet.
-    bool staleOpen() const {
+    // We believe the socket is Open, and it had been open long enough when the
+    // heartbeat left at `sentAt` that a fresh handshake would have completed on
+    // the server. If the server nonetheless reported no command channel for us,
+    // the socket is half-open (serve restart or a dropped tunnel that never
+    // delivered a TCP FIN) — maintain() can't see this because the state is
+    // still Open. The grace avoids tearing down a socket the server simply
+    // hadn't finished registering yet; measuring it at the send time keeps a
+    // reply that took long (slow server) from judging a newer socket.
+    bool staleOpen(chrono::steady_clock::time_point sentAt) const {
+        int64_t sentMs = chrono::duration_cast<chrono::milliseconds>(
+                             sentAt.time_since_epoch()).count();
         return ws_.getState() == tcx::websocket::Client::State::Open &&
-               nowMs() - openSinceMs_ > 8000;
+               sentMs - openSinceMs_ > 8000;
     }
 
     // Drop a stale socket; the next maintain() reconnects it.
@@ -2407,7 +2801,7 @@ int cmdStart(const vector<string>& args) {
             logWarning("anchorbolt") << "could not write paired identity to " << pf.string();
         }
     }
-    string pruneDay = getTimestampString("%Y-%m-%d");
+    string pruneDay = localStamp("%Y-%m-%d");
 
     // MCP port: scan up from the default so several supervisors coexist on
     // one machine; an explicit --port that's busy is a hard error.
@@ -2428,7 +2822,9 @@ int cmdStart(const vector<string>& args) {
         g_notifier = notifier;
         logNotice("anchorbolt") << opt.sinks.size() << " notification sink(s) armed";
     }
-    optional<ServerPush> push;
+    // All fleet-server traffic (heartbeat, images, events, logs) goes through
+    // the sender thread; the loop below never waits on the network.
+    unique_ptr<PushSender> push;
     optional<CommandChannel> channel;
     // ONE event stream, two audiences: the notification sinks (Slack etc.)
     // and the fleet dashboard (wall badge + event list) get the same events.
@@ -2437,7 +2833,14 @@ int cmdStart(const vector<string>& args) {
         if (push) push->alert(ev, msg);
     };
     if (!opt.serverUrl.empty()) {
-        push.emplace(opt.serverUrl, opt.appId, opt.token);
+        // Log forwarding: app log + supervisor events. Shipped every poll cycle
+        // INDEPENDENT of app health — while the app hangs, the supervisor's
+        // "unresponsive / restarting" lines still reach the server, which is what
+        // distinguishes "app down, being handled" from "machine gone" remotely.
+        // Each source keeps a delivery cursor (see LogShipper): what the server
+        // hasn't confirmed stays pending in the local files and ships later.
+        push = make_unique<PushSender>(
+            opt, logDir, (logDir / ("app-" + localStamp("%Y-%m-%d") + ".log")).string());
         channel.emplace(opt, logDir);
         logNotice("anchorbolt") << "pushing to fleet server " << opt.serverUrl
                                 << " as '" << opt.appId << "'"
@@ -2449,87 +2852,14 @@ int cmdStart(const vector<string>& args) {
                                 << pairTokenFile(runPath).string()
                                 << "); nothing is sent off this machine. To pair: --server <url> --pair <code>";
     }
-    // Log forwarding: app log + supervisor events. Pushed every poll cycle
-    // INDEPENDENT of app health — while the app hangs, the supervisor's
-    // "unresponsive / restarting" lines still reach the server, which is what
-    // distinguishes "app down, being handled" from "machine gone" remotely.
-    // Each source keeps a delivery cursor (see LogShipper): what the server
-    // hasn't confirmed stays pending in the local files and ships later.
-    LogShipper appShip("app", "app-"), supShip("sup", "anchorbolt-");
-    fs::path cursorPath = logDir / "push-cursor.json";
-    auto supLogPath = [&logDir]() {
-        return logDir / ("anchorbolt-" + getTimestampString("%Y-%m-%d") + ".log");
-    };
-    if (push) {
-        // Resume from the persisted cursor; first contact anchors both tails
-        // at the current end, BEFORE this session writes anything — the app's
-        // own startup lines (written between spawn and the first poll) must flow.
-        Json saved = Json::object();
-        if (ifstream in(cursorPath); in) {
-            saved = Json::parse(in, nullptr, false);
-            if (!saved.is_object()) {
-                // Starts at the end of today's files; a protocol 2 server
-                // moves the cursor back to what it holds on the first batch.
-                string msg = "push cursor " + cursorPath.string() +
-                             " is unreadable; starting at the end of the current log files"
-                             " (the server's position will correct it if it has one)";
-                logWarning("anchorbolt") << msg;
-                eventLog(logDir, msg);
-                saved = Json::object();
-            }
-        }
-        appShip.init(jsafe::object(saved, "app"),
-                     logDir / ("app-" + getTimestampString("%Y-%m-%d") + ".log"));
-        supShip.init(jsafe::object(saved, "sup"), supLogPath());
-    }
-    bool cursorSaveFailing = false;
-    auto saveCursorNow = [&]() {
-        Json j = {{"app", appShip.cursorJson()}, {"sup", supShip.cursorJson()}};
-        // Atomic (never a half-written cursor). On failure the cursor stays
-        // dirty and the next save retries it.
-        if (!fileutil::writeAtomic(cursorPath, j.dump() + "\n")) {
-            if (!cursorSaveFailing) {
-                cursorSaveFailing = true;
-                logWarning("anchorbolt") << "could not save the push cursor to "
-                                         << cursorPath.string() << "; retrying later";
-            }
-            return;
-        }
-        if (cursorSaveFailing) {
-            cursorSaveFailing = false;
-            logNotice("anchorbolt") << "push cursor saved again";
-        }
-        appShip.clearDirty();
-        supShip.clearDirty();
-    };
-    auto lastCursorSave = chrono::steady_clock::now();
-    auto pushLogs = [&](const string& appLogFile) {
-        if (!push) return;
-        appShip.ship(*push, logDir, appLogFile);
-        supShip.ship(*push, logDir, supLogPath());
-        // Cursor persistence is lazy (SD-card-friendly): after a crash the
-        // cursor can lag by ~60s. A protocol 2 server answers the first batch
-        // with its own position and the cursor jumps there (no duplicates);
-        // an older server dedups only the exact resend, so some lines can
-        // arrive twice. Gaps are impossible either way.
-        auto now = chrono::steady_clock::now();
-        if ((appShip.dirty() || supShip.dirty()) &&
-            now - lastCursorSave >= chrono::seconds(60)) {
-            lastCursorSave = now;
-            saveCursorNow();
-        }
-    };
     // Prune AFTER the cursor is restored: files the server hasn't confirmed
-    // yet are protected from deletion regardless of age.
-    auto protectUnshipped = [&]() {
-        map<string, string> protect;
-        if (push) {
-            protect["app-"] = appShip.file();
-            protect["anchorbolt-"] = supShip.file();
-        }
-        return protect;
+    // yet are protected from deletion regardless of age (so with a server the
+    // sender thread, which owns the cursors, does it).
+    auto pruneOldLogs = [&]() {
+        if (push) push->prune(opt.logKeepDays);
+        else pruneLogs(logDir, opt.logKeepDays, {});
     };
-    pruneLogs(logDir, opt.logKeepDays, protectUnshipped());
+    pruneOldLogs();
 
     signal(SIGINT, onSignal);
     signal(SIGTERM, onSignal);
@@ -2546,7 +2876,7 @@ int cmdStart(const vector<string>& args) {
     while (!g_stop) {
         // One file per day; TRUSSC_LOG_FILE appends, so restarts on the same
         // day continue the same file.
-        string logFile = (logDir / ("app-" + getTimestampString("%Y-%m-%d") + ".log")).string();
+        string logFile = (logDir / ("app-" + localStamp("%Y-%m-%d") + ".log")).string();
         // Once per app run (it only changes through updates): the commit the
         // dashboard shows next to this app.
         string appGit = gitHash(opt.projectDir);
@@ -2607,14 +2937,15 @@ int cmdStart(const vector<string>& args) {
             hb["caps"] = {{"control", hasControlTools}, {"update", !opt.denyUpdate},
                           {"screenshots", !opt.noScreenshots}, {"mcp", mcpState}};
             if (!appGit.empty()) hb["git"] = appGit;
-            optional<bool> serverSeesWs = push->heartbeat(hb);
-            // Heartbeat reached the server but it holds no command-channel
+            push->heartbeat(std::move(hb));
+            // A heartbeat reached the server but it holds no command-channel
             // WS for us, while we still think ours is Open: it's half-open
             // (serve restart / dropped tunnel). Force a reconnect so the
             // live/control features come back without waiting for a TCP FIN
-            // that may never arrive.
-            if (channel && serverSeesWs.has_value() && !*serverSeesWs &&
-                channel->staleOpen()) {
+            // that may never arrive. (The verdict is from the latest reply
+            // the sender got, usually the previous cycle's heartbeat.)
+            auto v = push->takeWsVerdict();
+            if (channel && v && !v->connected && channel->staleOpen(v->sentAt)) {
                 logWarning("anchorbolt")
                     << "server has no command channel for us; reconnecting";
                 channel->forceReconnect();
@@ -2645,13 +2976,13 @@ int cmdStart(const vector<string>& args) {
             if (g_stop) break;
 
             // Day changed? Prune old logs once per day.
-            string today = getTimestampString("%Y-%m-%d");
+            string today = localStamp("%Y-%m-%d");
             if (today != pruneDay) {
                 pruneDay = today;
-                pruneLogs(logDir, opt.logKeepDays, protectUnshipped());
+                pruneOldLogs();
             }
 
-            pushLogs(logFile);
+            if (push) push->shipLogs(logFile);
             if (channel) channel->maintain();
 
             // Remote restart (dashboard button relayed over the command
@@ -2754,14 +3085,14 @@ int cmdStart(const vector<string>& args) {
                                                {"quality", opt.thumbQuality}})) {
                             if (t->contains("data") && (*t)["data"].is_string()) {
                                 auto jpg = b64decode((*t)["data"].get<string>());
-                                if (!jpg.empty()) push->thumbnail(jpg);
+                                if (!jpg.empty()) push->thumbnail(std::move(jpg));
                             }
                         }
                         for (const auto& n : imageNames) {
                             if (auto t = callTool(cli, "tc_get_status_image", {{"name", n}})) {
                                 if (t->contains("data") && (*t)["data"].is_string()) {
                                     auto jpg = b64decode((*t)["data"].get<string>());
-                                    if (!jpg.empty()) push->image(n, jpg);
+                                    if (!jpg.empty()) push->image(n, std::move(jpg));
                                 }
                             }
                         }
@@ -2870,10 +3201,10 @@ int cmdStart(const vector<string>& args) {
         notifier->flushAndStop();
         g_notifier.reset();
     }
-    // Final flush so the shutdown events reach the server too, then persist
-    // the cursor unconditionally — the lazy 60s cadence doesn't apply to exit.
-    pushLogs((logDir / ("app-" + getTimestampString("%Y-%m-%d") + ".log")).string());
-    if (push && (appShip.dirty() || supShip.dirty())) saveCursorNow();
+    // Final flush so the shutdown events reach the server too (bounded: an
+    // unreachable server must not hold up exit), then persist the cursor
+    // unconditionally — the lazy 60s cadence doesn't apply to exit.
+    if (push) push->shutdown();
     if (channel) channel->shutdown();
     return 0;
 }
