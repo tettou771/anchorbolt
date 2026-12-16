@@ -25,6 +25,7 @@ for t in python3 curl jq; do
 done
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-recsmoke.XXXXXX")
+T=$(cd "$T" && pwd)                   # the app and the venue need absolute paths
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
