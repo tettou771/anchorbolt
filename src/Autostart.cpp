@@ -489,6 +489,21 @@ int autostartOn(const string& appPath, bool showPlan) {
 #endif
 }
 
+vector<string> autostartApps() {
+    vector<string> out;
+#ifdef __linux__
+    error_code ec;
+    for (const fs::path& dir : {unitDir(), desktopDir()}) {
+        for (auto& e : fs::directory_iterator(dir, ec)) {
+            if (e.path().filename().string().rfind("anchorbolt-", 0) != 0) continue;
+            string app = appOf(e.path());
+            if (!app.empty()) out.push_back(app);
+        }
+    }
+#endif
+    return out;
+}
+
 void autostartListForWhere(ostream& out) {
 #ifdef __linux__
     out << "\nAutostart entries ('anchorbolt autostart off -p <dir>' removes one):\n";

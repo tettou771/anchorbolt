@@ -99,6 +99,8 @@ struct ServeOptions {
                                   // stored only (one summary per resend burst)
     string bindAddr;          // IPv4 address to listen on; empty = all interfaces
     bool   requireAuth = false; // never fall back to the open dashboard
+    optional<string> allowCommands;  // --allow-commands: command groups sent to
+                                     // venues (unset = all of them)
 };
 
 struct ImageSlot {
@@ -198,7 +200,7 @@ shared_ptr<LogIngest> logIngestFor(const string& id) {
 // request. `serve --auto-approve` restores the old direct-execution behavior.
 struct Approval {
     string  app;
-    string  action;          // "restart" | "call"
+    string  action;          // "restart" | "reboot" | "call"
     string  tool;            // for "call"
     Json    args;            // for "call"
     string  requestedBy;     // operator name ("open" when no operators exist)
@@ -977,6 +979,81 @@ void migrateDataDir(const fs::path& dataDir) {
 atomic<bool> g_stop{false};
 void onSignal(int) { g_stop = true; }
 
+// --- which commands this server sends -------------------------------------------
+// `serve --allow-commands <groups>` limits the commands this server sends to
+// venues, e.g. "restart,live" for shared hosting or a server that mostly
+// monitors. Every command passes AgentChannel::command, which refuses an
+// action outside the allowed groups before anything reaches the venue; the
+// dashboard (via /api/me) and the fleet MCP tools only mirror it.
+constexpr const char* kAllowCommandsFlag = "--allow-commands";
+
+struct CommandGroup {
+    const char* name;
+    vector<string> actions;   // command channel actions in this group
+};
+// list_tools belongs to call: it only serves picking a tool to call.
+const vector<CommandGroup> kCommandGroups = {
+    {"restart", {"restart"}},
+    {"live",    {"live_start", "live_stop"}},
+    {"update",  {"update", "rollback"}},
+    {"call",    {"call", "list_tools"}},
+    {"reboot",  {"reboot"}},
+};
+set<string> g_allowedGroups = {"restart", "live", "update", "call", "reboot"};
+
+// Parse "restart,live" into g_allowedGroups ("none" = no commands at all).
+// False (with the reason) on an unknown group name.
+bool setAllowedCommands(const string& list, string& err) {
+    set<string> out;
+    string cur;
+    auto take = [&]() {
+        if (cur.empty() || cur == "none") { cur.clear(); return true; }
+        bool known = any_of(kCommandGroups.begin(), kCommandGroups.end(),
+                            [&](const CommandGroup& g) { return cur == g.name; });
+        if (!known) { err = "unknown command group '" + cur + "'"; return false; }
+        out.insert(cur);
+        cur.clear();
+        return true;
+    };
+    for (char c : list) {
+        if (c == ',') { if (!take()) return false; }
+        else if (c != ' ') cur.push_back((char)tolower((unsigned char)c));
+    }
+    if (!take()) return false;
+    g_allowedGroups = std::move(out);
+    return true;
+}
+
+string commandGroupOf(const string& action) {
+    for (const auto& g : kCommandGroups)
+        if (find(g.actions.begin(), g.actions.end(), action) != g.actions.end()) return g.name;
+    return "";
+}
+
+bool groupAllowed(const string& group) { return g_allowedGroups.count(group) > 0; }
+bool commandAllowed(const string& action) { return groupAllowed(commandGroupOf(action)); }
+
+// Allowed groups in their fixed order, as JSON (for /api/me).
+Json allowedGroupsJson() {
+    Json a = Json::array();
+    for (const auto& g : kCommandGroups)
+        if (groupAllowed(g.name)) a.push_back(g.name);
+    return a;
+}
+
+string allowedGroupsText() {
+    string t;
+    for (const auto& g : kCommandGroups)
+        if (groupAllowed(g.name)) t += (t.empty() ? "" : ",") + string(g.name);
+    return t.empty() ? "none" : t;
+}
+
+// The refusal text, the same everywhere (HTTP API, dashboard, fleet MCP).
+string commandRefusal(const string& group) {
+    return "'" + group + "' commands are not available on this server (it sends only: " +
+           allowedGroupsText() + "; see serve " + kAllowCommandsFlag + ")";
+}
+
 // --- agent command channel (WebSocket) ---------------------------------------
 // Agents keep one outbound WS to the hub; the dashboard's HTTP requests are
 // bridged to WS commands and block on the agent's reply.
@@ -998,8 +1075,19 @@ struct AgentChannel {
         return byApp.count(appId) > 0;
     }
 
-    // Send a command to the app's agent and wait for its reply.
-    Json command(const string& appId, Json cmd, int timeoutSec = 15) {
+    // Send a command to the app's agent and wait for its reply. The one path
+    // every command takes: actions outside --allow-commands stop here.
+    // Reboot answers only after the venue stopped the app and ran the reboot
+    // command, so it waits longer.
+    Json command(const string& appId, Json cmd, int timeoutSec = 0) {
+        string action = cmd.is_object() ? jsafe::str(cmd, "action") : "";
+        if (!commandAllowed(action)) {
+            string group = commandGroupOf(action);
+            return Json{{"ok", false},
+                        {"error", group.empty() ? "unknown action '" + action + "'"
+                                                : commandRefusal(group)}};
+        }
+        if (timeoutSec <= 0) timeoutSec = action == "reboot" ? 45 : 15;
         int clientId = -1;
         uint64_t id = 0;
         auto prom = make_shared<promise<Json>>();
@@ -1212,6 +1300,7 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
         else if (a == "--offline-after")     { auto v = next("--offline-after"); if (!v) return false; opt.offlineAfterSec = stoi(*v); }
         else if (a == "--notify-within")     { auto v = next("--notify-within"); if (!v) return false; opt.notifyWithinSec = stoi(*v); }
         else if (a == "--require-auth")      { opt.requireAuth = true; }
+        else if (a == kAllowCommandsFlag)    { auto v = next(kAllowCommandsFlag); if (!v) return false; opt.allowCommands = *v; }
         else if (a == "--bind") {
             auto v = next("--bind"); if (!v) return false;
             in_addr probe{};
@@ -1313,6 +1402,12 @@ string newApprovalId() {
 
 // Run an approved entry's action over the agent relay. MCP-shaped result.
 Json execApproval(const Approval& a) {
+    if (a.action == "reboot") {
+        Json r = g_agents.command(a.app, Json{{"action", "reboot"},
+                                              {"by", a.requestedBy + " (approved by " + a.decidedBy + ")"}});
+        return r.value("ok", false) ? mcpJson(r["result"])
+                                    : mcpError(r.value("error", "reboot failed"));
+    }
     if (a.action == "restart") {
         Json r = g_agents.command(a.app, Json{{"action", "restart"}});
         return r.value("ok", false) ? mcpJson(r["result"])
@@ -1485,9 +1580,21 @@ struct ZipWriter {
     }
 };
 
+// Which command group a fleet MCP tool needs ("" = none: stored data only).
+string toolCommandGroup(const string& name) {
+    if (name == "restart_app") return "restart";
+    if (name == "reboot_machine") return "reboot";
+    if (name == "app_list_tools" || name == "app_call") return "call";
+    return "";
+}
+
 Json fleetToolsList() {
     auto tool = [](const char* name, const char* desc, Json props, Json required) {
-        return Json{{"name", name}, {"description", desc},
+        string d = desc;
+        string group = toolCommandGroup(name);
+        if (!group.empty() && !groupAllowed(group))
+            d = "NOT AVAILABLE on this server: " + commandRefusal(group) + ". " + d;
+        return Json{{"name", name}, {"description", d},
                     {"inputSchema", Json{{"type", "object"},
                                          {"properties", props},
                                          {"required", required}}}};
@@ -1530,8 +1637,15 @@ Json fleetToolsList() {
              {"at", {{"type", "string"}, {"description", "Timestamp name or prefix (default: latest)"}}}},
         Json::array({"app"})));
     tools.push_back(tool("restart_app",
-        "Restart the app via its supervisor (operator role). Mutating: queues for human approval — "
+        "Restart the app via its supervisor (operator role). The venue takes at most one remote restart "
+        "per 60 s. Mutating: queues for human approval — "
         "the call waits ~20s for a decision, then returns a pending ticket to poll with get_approval.",
+        Json{{"app", appArg["app"]}}, Json::array({"app"})));
+    tools.push_back(tool("reboot_machine",
+        "Reboot the venue machine the app runs on (operator role). The venue refuses unless autostart "
+        "is set up for the app (so it comes back) and it was not started with --deny-reboot. Mutating: "
+        "queues for human approval — the call waits ~20s for a decision, then returns a pending ticket "
+        "to poll with get_approval.",
         Json{{"app", appArg["app"]}}, Json::array({"app"})));
     tools.push_back(tool("get_approval",
         "Status of a queued mutating call by ticket id. Returns the execution result once approved, "
@@ -1599,6 +1713,9 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
     // Out-of-scope apps 404-equivalent: don't leak that the app exists.
     if (!opSeesApp(op, dataDir.string(), app))
         return mcpError("unknown app '" + app + "' (see list_apps)");
+    // Said before any approval is queued; command() refuses it regardless.
+    if (string g = toolCommandGroup(name); !g.empty() && !groupAllowed(g))
+        return mcpError(commandRefusal(g));
 
     if (name == "search_logs" || name == "tail_logs") {
         bool tailMode = (name == "tail_logs");
@@ -1732,6 +1849,16 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         Json r = g_agents.command(app, Json{{"action", "restart"}});
         return r.value("ok", false) ? mcpJson(r["result"])
                                     : mcpError(r.value("error", "restart failed"));
+    }
+
+    if (name == "reboot_machine") {
+        if (rank < 2) return mcpError("reboot_machine needs the operator role");
+        string by = op ? op->name : "open";
+        if (!g_autoApprove)
+            return enqueueApproval(dataDir, Approval{app, "reboot", "", Json::object(), by});
+        Json r = g_agents.command(app, Json{{"action", "reboot"}, {"by", by + " (fleet MCP)"}});
+        return r.value("ok", false) ? mcpJson(r["result"])
+                                    : mcpError(r.value("error", "reboot failed"));
     }
 
     if (name == "app_list_tools") {
@@ -1966,12 +2093,21 @@ const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
   #dShot:disabled { opacity: .45; cursor: default; }
   #dShot[hidden] { display: none; }
   /* Mutating actions (all risky): Update, Roll back, Restart — orange. */
-  #dUpdate, #dRollback, #dRestart {
+  #dUpdate, #dRollback, #dRestart, #dReboot, #dRebootGo {
               background: #33251a; color: #e0a06a; border: 1px solid #55402c;
               border-radius: 6px; font-size: 12px; padding: 4px 12px;
               cursor: pointer; flex: none; }
-  #dUpdate:hover, #dRollback:hover, #dRestart:hover { background: #40301f; }
-  #dUpdate:disabled, #dRollback:disabled, #dRestart:disabled { opacity: .45; cursor: default; }
+  #dUpdate:hover, #dRollback:hover, #dRestart:hover, #dReboot:hover, #dRebootGo:hover { background: #40301f; }
+  #dUpdate:disabled, #dRollback:disabled, #dRestart:disabled, #dReboot:disabled,
+  #dRebootGo:disabled { opacity: .45; cursor: default; }
+  /* In-page confirmation for the machine reboot. */
+  #dRebootAsk { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+                background: #261c14; border: 1px solid #55402c; border-radius: 6px;
+                padding: 6px 10px; font-size: 12px; color: #e0c0a0; }
+  #dRebootAsk[hidden] { display: none; }
+  #dRebootAsk span { flex: 1; min-width: 200px; }
+  #dRebootNo { background: none; color: #7d838e; border: 1px solid #323844;
+               border-radius: 6px; font-size: 12px; padding: 4px 12px; cursor: pointer; }
   #dConsole { background: #101216; border: 1px solid #262b34; border-radius: 8px;
               padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
   #dConsole .row { display: flex; gap: 8px; }
@@ -2212,6 +2348,12 @@ R"HTML(
         <button id="dUpdate" title="git pull + build + restart on the venue machine">Update</button>
         <button id="dRollback" title="restore the previous binary">Roll back</button>
         <button id="dRestart">Restart</button>
+        <button id="dReboot" title="reboot the venue machine; the app comes back through autostart">Reboot machine</button>
+      </div>
+      <div id="dRebootAsk" hidden>
+        <span id="dRebootText"></span>
+        <button id="dRebootGo">Reboot now</button>
+        <button id="dRebootNo">Cancel</button>
       </div>
       <div class="dStatusRow"><span class="stats" id="dStats"></span></div>
       <div class="dStatusRow"><span class="stats" id="dMcp"></span></div>
@@ -2277,6 +2419,9 @@ R"HTML(<script>
 // and the page are one state, never two thresholds drifting apart. Real
 // crashes surface earlier anyway, via the restart/down incident badges.
 let myRole = null;   // null = open mode (everything allowed)
+// Command groups this server sends (serve --allow-commands); null = all.
+let allowedCmds = null;
+function cmdOk(group) { return !allowedCmds || allowedCmds.includes(group); }
 
 function showLogin() {
   document.getElementById('login').hidden = false;
@@ -2323,6 +2468,7 @@ document.getElementById('logoutBtn').addEventListener('click', async () => {
 // The server enforces roles regardless; this only hides what a viewer
 // cannot use anyway.
 function applyRole(me) {
+  if (Array.isArray(me.commands)) allowedCmds = me.commands;
   // Open mode: admin already true, gear stays visible (server still enforces
   // rank 3 on every admin endpoint regardless of what the UI shows).
   if (!me.open) {
@@ -2330,7 +2476,7 @@ function applyRole(me) {
     document.getElementById('who').textContent = me.name + ' (' + me.role + ')';
     document.getElementById('logoutBtn').hidden = false;
     if (me.role === 'viewer') {
-      for (const id of ['dRestart', 'dUpdate', 'dRollback', 'dAckBtn', 'dConsole']) {
+      for (const id of ['dRestart', 'dUpdate', 'dRollback', 'dReboot', 'dAckBtn', 'dConsole']) {
         const el = document.getElementById(id);
         if (el) el.style.display = 'none';
       }
@@ -2632,6 +2778,7 @@ function openDetail(id) {
   document.getElementById('dLog').replaceChildren(
     Object.assign(document.createElement('div'), {className: 'empty', textContent: 'no log lines yet'}));
   document.getElementById('dResult').textContent = '';
+  document.getElementById('dRebootAsk').hidden = true;
   stopLiveView();                     // a fresh app starts with live view closed
   document.getElementById('detail').hidden = false;
   loadTools(id);
@@ -2789,8 +2936,9 @@ async function renderDetail() {
   if (app.group) dg.textContent = '[' + app.group + ']';
   // The action buttons ride the command channel, so they only make sense when
   // the agent's WS is connected and the operator can act. Update/Rollback show
-  // only if the app allows update (it advertises this); Restart is always
-  // there for an operator. Viewers get no action row.
+  // only if the app allows update (it advertises this), Reboot only if the
+  // venue allows it; Restart is there for an operator. All of them only if
+  // this server sends that command. Viewers get no action row.
   const caps = (app.health && app.health.caps) || {};
   // caps.screenshots === false: the venue runs --no-screenshots and refuses
   // every image request, so offer none (missing = older agent = allowed).
@@ -2800,13 +2948,21 @@ async function renderDetail() {
     + (noImg ? (caps.mcp ? ' · ' : '') + 'images: off (--no-screenshots at the venue)' : '');
   document.getElementById('dPanel').classList.toggle('noimg', noImg);
   document.getElementById('dShot').hidden = noImg;
-  document.getElementById('dLiveBtn').hidden = noImg;
-  if (noImg && liveOn) stopLiveView();
+  document.getElementById('dLiveBtn').hidden = noImg || !cmdOk('live');
+  if ((noImg || !cmdOk('live')) && liveOn) stopLiveView();
   document.getElementById('dMcpHint').hidden = !(app.live && caps.mcp === 'closed');
   const canOperate = myRole !== 'viewer';   // null (open mode) / operator / admin
   document.getElementById('dBtns').hidden = !app.live || !canOperate;
-  document.getElementById('dUpdate').hidden = !caps.update;
-  document.getElementById('dRollback').hidden = !caps.update;
+  // Commands this server does not send (--allow-commands) get no control.
+  document.getElementById('dRestart').hidden = !cmdOk('restart');
+  document.getElementById('dUpdate').hidden = !caps.update || !cmdOk('update');
+  document.getElementById('dRollback').hidden = !caps.update || !cmdOk('update');
+  // caps.reboot: the venue allows it and can reboot (missing = older agent).
+  const canReboot = !!caps.reboot && cmdOk('reboot');
+  document.getElementById('dReboot').hidden = !canReboot;
+  if (!canReboot) document.getElementById('dRebootAsk').hidden = true;
+  document.getElementById('dConsole').style.display =
+    (myRole === 'viewer' || !cmdOk('call')) ? 'none' : '';
   const h = app.health || {};
   const extra = [];
   if (h.git) extra.push('@' + h.git);
@@ -2941,6 +3097,28 @@ document.getElementById('dRollback').addEventListener('click', async () => {
   setTimeout(() => { btn.disabled = false; }, 3000);
 });
 
+// Reboot: confirmed in the page (the venue checks autostart and refuses if
+// the app would not come back).
+document.getElementById('dReboot').addEventListener('click', () => {
+  if (!detailId) return;
+  document.getElementById('dRebootText').textContent = 'Reboot the machine running "' + detailId +
+    '"? The app stops, the machine restarts, and the app comes back through autostart. ' +
+    'Every other app on that machine goes down too.';
+  document.getElementById('dRebootAsk').hidden = false;
+});
+document.getElementById('dRebootNo').addEventListener('click', () => {
+  document.getElementById('dRebootAsk').hidden = true;
+});
+document.getElementById('dRebootGo').addEventListener('click', async () => {
+  if (!detailId) return;
+  const btn = document.getElementById('dRebootGo');
+  btn.disabled = true;
+  showResult({ ok: true, result: 'reboot requested; waiting for the venue...' });
+  showResult(await sendCommand(detailId, { action: 'reboot' }));
+  document.getElementById('dRebootAsk').hidden = true;
+  btn.disabled = false;
+});
+
 function triggerDownload(href, filename) {
   const a = document.createElement('a');
   a.href = href; a.download = filename;
@@ -2965,7 +3143,7 @@ document.getElementById('dShot').addEventListener('click', async () => {
   btn.disabled = true;
   btn.textContent = 'Grabbing...';
   try {
-    if (app && app.live) {
+    if (app && app.live && cmdOk('call')) {
       const r = await sendCommand(id, { action: 'call', tool: 'tc_get_screenshot', args: { format: 'png' } });
       if (r.ok && r.result && r.result.data && r.result.mimeType) {
         const ext = r.result.mimeType.indexOf('jpeg') >= 0 ? 'jpg' : 'png';
@@ -2984,6 +3162,10 @@ document.getElementById('dShot').addEventListener('click', async () => {
 
 async function loadTools(id) {
   const sel = document.getElementById('dTool');
+  if (!cmdOk('call')) {
+    sel.replaceChildren(new Option('tool calls are not available on this server', ''));
+    return;
+  }
   sel.replaceChildren(new Option('loading tools...', ''));
   const r = await sendCommand(id, { action: 'list_tools' });
   if (detailId !== id) return;
@@ -3051,7 +3233,7 @@ function startLiveView() {
   // Control needs the operator role AND an app that exposes input tools (the
   // app advertises caps.control). myRole===null is open mode (allowed).
   const ctlApp = lastApps.find(a => a.id === detailId);
-  const canControl = myRole !== 'viewer' &&
+  const canControl = myRole !== 'viewer' && cmdOk('call') &&
                      !!(ctlApp && (ctlApp.health || {}).caps && ctlApp.health.caps.control);
   document.getElementById('dCtlToggle').hidden = !canControl;
   document.getElementById('dCtl').checked = false;
@@ -3967,6 +4149,14 @@ and shown only on the admin Notify tab.</p>
 int cmdServe(const vector<string>& args) {
     ServeOptions opt;
     if (!parseArgs(args, opt)) return 1;
+    if (opt.allowCommands) {
+        string err;
+        if (!setAllowedCommands(*opt.allowCommands, err)) {
+            cerr << "anchorbolt serve: " << kAllowCommandsFlag << ": " << err
+                 << " (groups: restart, live, update, call, reboot; or none)" << endl;
+            return 1;
+        }
+    }
     if (opt.wsPort == 0) opt.wsPort = opt.port + 1;
 #ifndef _WIN32
     umask(077);   // new data files (registries, logs, images) are owner-only
@@ -4282,8 +4472,11 @@ int cmdServe(const vector<string>& args) {
     // Who am I? Drives the login overlay and role-based UI hiding.
     svr.Get("/api/me", [dataDir, cookieToken, cookieNamed](const httplib::Request& req, httplib::Response& res) {
         string d = dataDir.string();
+        // commands: the command groups this server sends (--allow-commands);
+        // the dashboard hides the controls of the others.
         if (!token::operatorsEnabled(d)) {
-            res.set_content(Json({{"open", true}}).dump(), "application/json");
+            res.set_content(Json({{"open", true}, {"commands", allowedGroupsJson()}}).dump(),
+                            "application/json");
             return;
         }
         auto op = token::verifyOperator(d, cookieToken(req));
@@ -4292,7 +4485,8 @@ int cmdServe(const vector<string>& args) {
             res.set_content("unauthorized", "text/plain");
             return;
         }
-        Json me = {{"open", false}, {"name", op->name}, {"role", op->role}};
+        Json me = {{"open", false}, {"name", op->name}, {"role", op->role},
+                   {"commands", allowedGroupsJson()}};
         // Viewing through a share overlay? Say so, and whether a real login is
         // waiting underneath (drives the "shared view — exit" capsule).
         string sh = cookieNamed(req, "abshare");
@@ -4681,7 +4875,7 @@ int cmdServe(const vector<string>& args) {
     // Dashboard -> agent command bridge. Blocks until the agent replies (or
     // 15s). Restart is handled by the supervisor itself; 'call' relays an MCP
     // tool call to the app (agent-side allowlist applies).
-    svr.Post(R"(/api/command/([^/]+))", [requireSession, appVisible](const httplib::Request& req, httplib::Response& res) {
+    svr.Post(R"(/api/command/([^/]+))", [requireSession, appVisible, currentOp](const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
@@ -4695,10 +4889,15 @@ int cmdServe(const vector<string>& args) {
         }
         string action = jsafe::str(body, "action");
         if (action != "restart" && action != "call" && action != "list_tools" &&
-            action != "update" && action != "rollback") {
+            action != "update" && action != "rollback" && action != "reboot") {
             res.status = 400;
             res.set_content("unknown action", "text/plain");
             return;
+        }
+        if (action == "reboot") {
+            // The venue names the requester in its event: ours, not the client's.
+            auto op = currentOp(req);
+            body["by"] = (op ? op->name : string("open")) + " (dashboard)";
         }
         Json reply = g_agents.command(id, body);
         res.set_content(reply.dump(), "application/json");
@@ -5287,6 +5486,11 @@ int cmdServe(const vector<string>& args) {
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
         if (!appVisible(req, id)) { res.status = 404; return; }
+        if (!commandAllowed("live_start")) {
+            res.status = 403;
+            res.set_content(commandRefusal("live"), "text/plain");
+            return;
+        }
         // The venue would refuse live_start anyway; don't ask.
         if (appSendsNoImages(id)) {
             res.status = 403;
@@ -5491,6 +5695,9 @@ int cmdServe(const vector<string>& args) {
                             << (opt.bindAddr.empty() ? "localhost" : opt.bindAddr) << ":" << opt.port
                             << " (ws " << opt.wsPort << ", data " << dataDir.string()
                             << (opt.requireAuth ? ", auth required" : "") << ")";
+    if (g_allowedGroups.size() < kCommandGroups.size())
+        logNotice("anchorbolt") << "commands sent to venues: " << allowedGroupsText()
+                                << " only (" << kAllowCommandsFlag << ")";
     if (token::listOperators(dataDir.string()).empty()) {
         if (opt.requireAuth)
             logNotice("anchorbolt") << "require-auth: no operators yet — the dashboard refuses "

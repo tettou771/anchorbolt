@@ -272,6 +272,23 @@ Monitoring alone needs only the HTTP route.
 > **Update** button runs `git pull` + rebuild on the venue machine while the
 > app keeps running, switching over only on success. An app that must never be
 > updated remotely opts out with `--deny-update`.
+>
+> **Reboot machine** restarts the whole venue machine (Linux: `systemctl
+> reboot`; Windows and macOS: not yet). The venue does it only when autostart
+> is set up for the app (`anchorbolt autostart on`), so the app comes back by
+> itself; otherwise it refuses and says so. The app is stopped first, then the
+> machine reboots; if the reboot command fails (no permission), the failure is
+> shown and the app starts again. Opt out per app with `--deny-reboot`.
+>
+> A venue takes at most one remote **Restart** per 60 seconds, so a double
+> click restarts the app once. Its own restarts (crash, hang) are not limited.
+>
+> A server can send fewer commands: `serve --allow-commands restart,live`
+> sends only restart and live view (e.g. a server on a shared hosting box).
+> The groups are `restart`, `live`, `update` (update and roll back), `call`
+> (the app's own tools, including the tool console and remote control) and
+> `reboot`; the default is all of them. The dashboard hides the rest, and
+> anything else is refused by the server before it reaches a venue.
 
 ---
 
@@ -304,8 +321,9 @@ claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
     --header "Authorization: Bearer op-..."
 ```
 
-Read tools run directly. **Mutating calls** — `restart_app`, or an `app_call`
-to anything that isn't `tc_get_*` — don't: they queue for human approval.
+Read tools run directly. **Mutating calls** — `restart_app`, `reboot_machine`,
+or an `app_call` to anything that isn't `tc_get_*` — don't: they queue for
+human approval.
 Approve or deny from the dashboard's yellow **`approvals N`** capsule in the
 header, or on the server machine:
 

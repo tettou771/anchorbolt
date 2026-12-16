@@ -366,7 +366,24 @@ it. That runs over a WebSocket:
   no WebSocket support, so the hub is its own thing.
 - Server→agent is `{type:"cmd", id, action, …}`; the reply is
   `{type:"result", id, ok, …}`. `POST /api/command/<id>` bridges an HTTP request
-  onto this and blocks on the matching reply (15s timeout).
+  onto this and blocks on the matching reply (15s timeout; 45s for reboot,
+  which the venue answers once it has stopped the app and run the reboot
+  command).
+- **Which commands a server sends.** `serve --allow-commands <groups>` limits
+  them: `restart`, `live` (live view), `update` (update + roll back), `call`
+  (the app's own MCP tools: tool console, remote control, `app_call`,
+  `app_list_tools`) and `reboot`; default all. Every command passes one
+  function on its way to the hub, which refuses an action outside the list
+  with `'<group>' commands are not available on this server (...)` — the HTTP
+  API, the dashboard, the fleet MCP tools and the approval queue all go
+  through it. `/api/me` reports the allowed groups (`commands`) so the
+  dashboard hides the other controls, and the fleet MCP tool descriptions say
+  when a tool is not available. `--allow-commands restart,live` suits a
+  server on a shared hosting box, or one that mostly monitors.
+- **Remote restart interval.** A venue takes a remote `restart` at most once
+  per 60 s; a second one inside the window is refused with how long ago the
+  last one was requested. The supervisor's own restarts (exit, hang) are not
+  counted.
 
 Behind a reverse proxy or tunnel that exposes a single hostname, the venue side
 can't reach `host:port+1`. An `https://` server URL signals a TLS-terminating
@@ -402,6 +419,34 @@ on every heartbeat, so the wall shows which app runs which version.
 It is remote code execution by definition, so it is gated on the operator role
 server-side; an app that must never be updated remotely opts out with
 `--deny-update`.
+
+---
+
+## Remote reboot
+
+**Reboot machine** on the dashboard (operators, confirmed in the page) and the
+fleet MCP tool `reboot_machine` (operators, through the approval queue) send
+`reboot` to the venue. The venue refuses, with the reason in the reply, when:
+
+- it was started with `--deny-reboot` (config `denyReboot`);
+- the platform has no reboot it can run (macOS: rebooting needs administrator
+  rights);
+- autostart is not available on the platform (Windows for now), or no
+  autostart entry of this user starts this app — after the reboot nothing
+  would bring the app back (`anchorbolt autostart on -p <app>`);
+- an update or another reboot is running.
+
+Otherwise it stops the app the usual way, flushes the record spool to disk,
+records the event `reboot requested by <operator>` (as a `stop` event, so the
+offline that follows is the quiet kind) and gives the server up to 3 s to
+confirm it, then runs the reboot command — `systemctl reboot` on Linux,
+`shutdown /r /t 0` on Windows. If the command fails (typically no permission
+for that user), the reply carries its output, an `alert` event records it, and
+the app is started again. If the command succeeds but the system has not
+stopped the supervisor 120 s later, the same happens. The heartbeat's
+`caps.reboot` says whether the venue may reboot (not denied, platform
+supported); the dashboard shows the button only then and only when the server
+sends `reboot`.
 
 ---
 
@@ -466,7 +511,7 @@ impersonation of another id. An app with no `--server` skips all of this
 
 **Operator tokens** (`config/operators.json`, `{name: {role, hash, created, scope}}`) —
 humans (and AIs) at the dashboard. Roles: **viewer** (read-only), **operator**
-(+ restart / update / control / alert-clear), **admin** (+ the settings page).
+(+ restart / update / reboot / control / alert-clear), **admin** (+ the settings page).
 This class *does* have an open mode: with no operator registered the dashboard
 is open (the bootstrap path, so you can reach the settings page to mint the
 first admin). With any operator registered, the dashboard requires login.
@@ -513,17 +558,18 @@ claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
 
 Tools: `list_apps`, `search_logs`, `tail_logs`, `get_events`,
 `get_health_history`, `list_screenshots`, `get_screenshot` (returns a real MCP
-image block — the assistant *sees* the installation), `restart_app`, and the
+image block — the assistant *sees* the installation), `restart_app`,
+`reboot_machine`, and the
 `app_list_tools` / `app_call` passthrough to each app's own MCP tools. The
 passthrough uses two fixed proxies with the app as an argument, rather than
 mirroring every app's tools into the fleet's tool list — so the list stays fixed
 no matter how many apps connect. Roles apply: viewers get the read-only tools;
-`restart_app` and mutating `app_call` need operator (and a mutating tool exists
+`restart_app`, `reboot_machine` and mutating `app_call` need operator (and a mutating tool exists
 only if the app registered it).
 
 ### Approval queue
 
-Mutating `/mcp` calls (`restart_app`, any `app_call` that is not `tc_get_*`) do
+Mutating `/mcp` calls (`restart_app`, `reboot_machine`, any `app_call` that is not `tc_get_*`) do
 not execute directly: they queue for **human approval**. The call waits ~20 s
 for a decision — approvals often happen while someone is at the dashboard —
 then returns a pending ticket (`ap-xxxxxx`) that the AI polls with the
