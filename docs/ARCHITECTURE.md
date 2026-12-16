@@ -8,6 +8,7 @@ choices are what they are. For step-by-step usage see the
 
 - [One binary, two roles](#one-binary-two-roles)
 - [Supervision (`start`)](#supervision-start)
+- [Record delivery — heartbeats, events, images](#record-delivery--heartbeats-events-images)
 - [Log delivery — the offline spool](#log-delivery--the-offline-spool)
 - [The fleet server (`serve`)](#the-fleet-server-serve)
 - [Storage and retention](#storage-and-retention)
@@ -31,7 +32,7 @@ AnchorBolt ships as a single executable with four subcommands:
 - **`anchorbolt start`** — the venue-side supervisor. Launches the app with the
   ops environment injected (`TRUSSC_MCP`, `TRUSSC_MCP_PORT`, `TRUSSC_LOG_FILE`),
   watches it, restarts it, and — with `--server` — pushes heartbeats,
-  thumbnails and logs home.
+  events, thumbnails and logs home.
 - **`anchorbolt serve`** — the fleet server. The dashboard, ingest endpoints,
   DB-free storage, the WebSocket command hub, and the AI-facing `/mcp`.
 - **`anchorbolt token`** — mints and revokes the two token classes on the
@@ -39,11 +40,14 @@ AnchorBolt ships as a single executable with four subcommands:
 - **`anchorbolt approvals`** — lists and decides the AI approval queue from
   the server machine.
 
-Both ends of the wire protocol live in one codebase, but a venue and its server
-are upgraded separately, so they can run different versions. Changes to the
-wire protocol stay compatible in both directions: new fields are ignored by
-older peers, and a newer side detects an older one from its replies (see log
-delivery below).
+Both ends of the wire protocol live in one codebase, and **`start` and `serve`
+must both be AnchorBolt 0.9.0 or later**: they speak record protocol 3 (below),
+which is still provisional and may change until AnchorBolt ships with TrussC.
+A mismatch fails loudly rather than silently: a `start` that reaches an older
+`serve` logs one line saying to run the same version on both sides (and keeps
+supervising the app locally, records waiting in its spool), and `serve`
+answers a request in an older shape with a 400 whose body says the same. The
+log endpoint still accepts batches from older agents (see log delivery).
 
 Precedence for every setting: **flags > `ANCHORBOLT_TOKEN` env > config file >
 defaults.** The config is JSON with comments allowed; `anchorbolt start` next
@@ -81,6 +85,112 @@ supervisor checks it against its own child. If a foreign app answers on a shared
 port, that counts as a miss rather than masking a dead child. The MCP port
 itself is scanned upward from a default so several supervisors coexist on one
 machine.
+
+---
+
+## Record delivery — heartbeats, events, images
+
+Everything the venue reports except logs is a **record**: a heartbeat (the
+health JSON, every poll cycle), an event (`restart` / `up` / `down` /
+`update` / `stop` from the supervisor, `alert` from the app), a thumbnail, or
+a status image. All of them are handled the same way.
+
+**The venue spools first.** Each record gets a sequence number and the venue
+time it was made, and is written to the spool in the log directory
+(`spool/`) *before* it is sent; it is deleted once the server holds it. So a
+dead server, a dropped network, an AnchorBolt restart or a reboot loses
+nothing — the records go out when the server is reachable again:
+
+```
+<log dir>/spool/
+├── spool.json                  # {"id": <random>, "acked": <seq>} — identity + confirmed position
+├── rec-0000000000000001.jsonl  # one record per line: {"seq","at","kind","data"}
+├── rec-0000000000001207.jsonl  #   a new segment every 1 MiB or hour
+└── img-1210.jpg                # the JPEG of a thumb / image record
+```
+
+Events are flushed to disk at once; other records at most a minute later
+(SD-card wear). A segment is deleted when the server holds every record in it.
+The spool has a cap — **3 days or 500 MB, whichever is reached first**
+(`--spool-keep <days>`, `--spool-max-mb <MB>`, config
+`"spool": {"keepDays", "maxMB"}`; 0 = no limit for that one) — past which the
+oldest segments are dropped even unsent, with a line in the supervisor log.
+Heartbeats are not thinned: three days of a 3 s heartbeat is about 86,000
+records, sent in batches of up to 500.
+
+**Live first.** Sending runs on its own thread. Before each request it
+looks for records of the last ten minutes the server does not hold yet and
+sends those first (oldest first); the backlog — older records, in order —
+takes turns with log batches in the time left. So after a long outage the
+dashboard's current state and any fresh event arrive within seconds, and the
+backlog drains behind them. This is why the server keeps a set of sequence
+ranges rather than a single position.
+
+**The wire.** JSON records go in batches to `POST /api/records/<id>`:
+
+```json
+{"proto": 3, "spool": "<id>", "from": 1, "sentAt": 1765880000000,
+ "records": [{"seq": 41, "at": 1765879990000, "kind": "heartbeat", "data": {...}},
+             {"seq": 42, "at": 1765879991000, "kind": "event",
+              "data": {"event": "restart", "text": "..."}}]}
+```
+
+Images keep their own endpoints (`POST /api/thumb/<id>`,
+`/api/image/<id>/<name>`) with the raw JPEG as the body; the record fields go
+in headers (`X-Anchorbolt-Proto: 3`, `-Spool`, `-Seq`, `-At` = capture time,
+`-Sent-At`, `-From`). `from` is the oldest record the venue still has. Every
+reply is `{"ok", "proto": 3, "spool", "seq", "ahead", "wsConnected"}`: the
+server holds every record up to `seq`, plus the ranges in `ahead`.
+
+**The server dedups and acknowledges only what it wrote.** It keeps, per app,
+the spool id and the sequence ranges it holds in `apps/<id>/recpos.json`
+(written atomically after each request, so it survives a restart and travels
+with a backup of the app's folder). A record it already holds is skipped. A
+record is acknowledged only once it is on disk: if a write fails (disk full,
+permissions) the reply is `507` with whatever was stored, and the venue sends
+the rest again. A record the server will never take (an image over 4 MiB,
+too many image names) is logged and settled as refused, so it does not block
+the ones behind it. The venue takes the server's position as the truth: if it
+is ahead of what the venue saved, nothing is sent twice; if it is behind (the
+data folder was restored from an older copy), the venue sends again what it
+still has from there and logs it. Seqs below `from` are gone from the venue
+and are settled as such. A spool with a new id (a reinstalled machine) starts
+a new sequence on the server.
+
+**Time is measured as elapsed time.** The venue stamps each record when it is
+made (`at`) and each request when it is sent (`sentAt`), on its own clock.
+The server uses only the difference: the record happened `sentAt − at` before
+the request left, so its time is `arrival − (sentAt − at)` (never later than
+the arrival). The stored `at`, the image file name and the daily file a row
+goes to all use this time, so a backlog lands where it happened, not at the
+time it arrived. A venue clock that is off does not move stored times, but
+when `sentAt` and the arrival differ by 30 s or more the dashboard shows that
+the machine's clock is off by so much. Elapsed time still comes from the
+venue's clock: **keep the venue clock synced (NTP); history timestamps are
+only right when it is** (a clock that jumps while records wait in the spool
+moves them by the jump).
+
+**Alive time and "current".** The server keeps one *alive time* per app: the
+newest record time it has seen, of any kind. Only a newer record moves it, so
+a resent backlog never makes an app look online, and the offline check
+(`--offline-after`) is "no record newer than that". The current health,
+thumbnail and status images shown on the dashboard are the ones with the
+newest record time.
+
+**Connected vs healthy.** These are now two different things. *Venue
+connected* = records keep arriving (the supervisor sends a heartbeat every
+poll cycle no matter what). *App healthy* = what the heartbeat says and the
+watchdog events: while the app does not answer its health check, the
+heartbeat says `"responding": false` with `silentSec`, the dashboard shows
+"app not responding", and the watchdog restarts it after `--watchdog-timeout`
+as before. So a hung app is not `offline`; only a venue that went silent is.
+
+**Late events.** Events are notified only when their time is within
+`--notify-within` (default 600 s) of the arrival. Older ones — resent after a
+connection gap — are stored and listed as usual, and once the burst is over
+(10 s without another late one) a single summary notification counts them
+per event type ("3 events from … to … arrived late …: 2 restart, 1 alert"),
+sent as the most serious of those event types.
 
 ---
 
@@ -132,8 +242,7 @@ as a reset; network errors and other `5xx` retry as before.
 
 **Old and new.** The venue sends `"proto": 2` with each batch. A server that
 speaks it replies JSON `{"ok": true, "pos": {...}, "durable": {...}}`
-(`durable` equals `pos` for now; it is reserved for "covered by a backup") and
-reports `"proto": 2` in the heartbeat reply. An older server ignores the new
+(`durable` equals `pos` for now; it is reserved for "covered by a backup"). An older server ignores the new
 fields, replies plain `ok` and deduplicates only a resend with the same
 `(file, end)`; the venue then behaves as before. Batches without `proto` from
 an older venue get the old text replies and the same dedup, except that a
@@ -159,9 +268,11 @@ went dark.
 `serve` is a headless TrussC app hosting an HTTP server (via the vendored
 httplib) plus a small WebSocket hub. It answers:
 
-- **Ingest** (from agents): `POST /api/heartbeat` (health JSON),
-  `POST /api/thumb/<id>` and `POST /api/image/<id>/<name>` (raw JPEG),
-  `POST /api/log/<id>` and `POST /api/alert/<id>` (JSON lines).
+- **Ingest** (from agents): `POST /api/records/<id>` (heartbeats and events,
+  batched), `POST /api/thumb/<id>` and `POST /api/image/<id>/<name>` (raw
+  JPEG), all as records (see record delivery), and `POST /api/log/<id>`
+  (log lines). All record kinds go through one ingest function: correct the
+  time, write, acknowledge, move the alive time, decide on notifications.
 - **Read** (for the dashboard): `GET /api/apps`, `/api/thumb/<id>`,
   `/api/image/<id>/<name>`, `/api/history/<id>` (heartbeat series),
   `/api/log/<id>?after=<seq>`, `/api/alert/<id>?after=<seq>`.
@@ -200,6 +311,7 @@ anchorbolt-data/
 │   └── approval-decisions/
 └── apps/<id>/               # per-app content — delete per client
     ├── heartbeat-*.jsonl  log-*.jsonl  alert-*.jsonl
+    ├── recpos.json  logpos.json   # what the server holds (records / logs)
     ├── thumbs/              # timestamp-named JPEGs — the directory *is* the index
     └── images/<name>/       # custom statusImage streams
 ```
@@ -210,7 +322,11 @@ anchorbolt-data/
 - **`state/`** regenerates itself — sessions, login codes, the approval queue,
   the health cache. Deleting it logs everyone out and nothing more.
 - **`apps/<id>/`** is the big per-client content. When a job ends, delete that
-  one directory.
+  one directory. Heartbeat and event rows carry the record's `seq`; their
+  `at`, the daily file they are in and the JPEG names use the record's
+  corrected time (see record delivery). Because a backlog arrives after the
+  newest records, rows within a file are in arrival order, not time order.
+  Files written by earlier versions (no `seq`) read the same.
 
 A data directory from an older release (flat files at the top level) is
 migrated to this layout automatically the first time the new `serve` starts —
@@ -223,7 +339,7 @@ migration-free, and readable with `less` when everything else is broken.
 **Ingest limits** (per app, from venues): thumbnails and status images over
 4 MiB are refused (413), an app may hold at most 32 named status images (429),
 and HTTP bodies over 16 MiB are refused. Each refusal is logged. JSON endpoints
-(`/mcp`, the dashboard API, and the agents' heartbeat/log/alert pushes) require
+(`/mcp`, the dashboard API, and the agents' record and log pushes) require
 `Content-Type: application/json`; `anchorbolt start` already sends it. A WebSocket
 connection must send a valid hello within 10 s or it is closed.
 
@@ -506,10 +622,15 @@ Server-side entries hear everything apps push (`restart` / `up` / `down` /
 events only the server can know**:
 
 - **`approval`** — a mutating AI call entered the approval queue.
-- **`offline` / `online`** — heartbeat silence past `--offline-after`
-  (default 60 s) and its recovery. A machine that dies can't report its own
-  death; only the server sees the silence. The watcher baselines on its first
-  pass, so a serve restart never re-announces long-gone apps.
+- **`offline` / `online`** — no record newer than `--offline-after`
+  (default 60 s) ago, and its recovery. A machine that dies can't report its
+  own death; only the server sees the silence. The watcher baselines on its
+  first pass, so a serve restart never re-announces long-gone apps, and a
+  resent backlog cannot cause an `online` (see alive time above).
+
+Events from the venue are notified when they happened within
+`--notify-within` (default 600 s); older ones arrive as one summary per
+resend burst (see record delivery).
 
 ### What actually pages you, and when
 
@@ -538,7 +659,8 @@ uptime-kuma monitor (scope `app:<id>`) at it — Kuma alerts on the absence of
 pushes on its own schedule, independent of this logic.
 
 uptime-kuma on the server requires a scope of exactly one `app:<id>` — it
-beats while that app's heartbeats stay fresh, matching a venue-side kuma entry.
+beats while that app's records stay fresh and its heartbeat does not say the
+app stopped responding, matching a venue-side kuma entry.
 Broader kuma scopes have no sound "healthy" semantics and are rejected at load
 with a warning.
 
@@ -560,8 +682,9 @@ level can't masquerade as a failure at the next.
 | health poll (supervisor → app MCP) | `--watchdog-timeout` / 3 ≈ 3 s | frequent enough that the watchdog window means ~3 chances, cheap enough to not matter |
 | hang watchdog (restart) | 10 s wall-clock | wall-clock since the last healthy reply — HTTP timeouts can't stretch it |
 | boot grace | 120 s | heavy apps (shader warmup, model loads) routinely need more than 15 s for their first healthy reply |
-| push HTTP timeout (venue → server) | 10 s | measured on Raspberry-Pi-class boxes over a tunnel: 2 s produced false "unreachable" streaks — a *late* reply is not a *dead* server. The push runs on the supervision cadence, so one slow round-trip must stay smaller than the layers above |
-| `offline` status (red dot AND notify event) | `--offline-after` 60 s | ONE threshold: the wall shows the server's offline verdict — the same flag that fires the notification — so "red" and "you got paged" are a single state. A machine that died can't report it; only sustained silence shows it. ~20 missed heartbeats keeps a tunnel flap from paging anyone, while a real crash reaches you sooner via the down/restart notifications. A silence announced by a clean `stop` (planned shutdown) turns the dot red but does not notify — see the Notifications section |
+| push HTTP timeout (venue → server) | 10 s | measured on Raspberry-Pi-class boxes over a tunnel: 2 s produced false "unreachable" streaks — a *late* reply is not a *dead* server. The push runs on its own thread, and records wait in the spool, so a slow round-trip delays delivery but loses nothing |
+| `offline` status (red dot AND notify event) | `--offline-after` 60 s | ONE threshold: the wall shows the server's offline verdict — the same flag that fires the notification — so "red" and "you got paged" are a single state. A machine that died can't report it; only sustained silence shows it (the alive time: the newest record time). ~20 heartbeat periods keeps a tunnel flap from paging anyone, while a real crash reaches you sooner via the down/restart notifications. A silence announced by a clean `stop` (planned shutdown) turns the dot red but does not notify — see the Notifications section |
+| event notification window | `--notify-within` 600 s | an event older than this when it arrives (resent from the spool) is stored, not paged one by one; one summary counts them |
 | approval wait | ~20 s, then a ticket (TTL 900 s) | most approvals happen while someone is at the dashboard; past that the AI polls `get_approval` instead of holding a connection |
 
 When tuning: keep `poll < push timeout < offline`, and remember the
