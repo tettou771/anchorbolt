@@ -186,6 +186,16 @@ static void printHelp(bool verbose) {
         "  offline / online).\n";
 }
 
+// True when a subcommand's own args ask for help. Stops at "--": what follows
+// belongs to the supervised app (start).
+static bool wantsHelp(const vector<string>& args) {
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i] == "--") break;
+        if (args[i] == "-h" || args[i] == "--help") return true;
+    }
+    return false;
+}
+
 int main(int argc, char* argv[]) {
     vector<string> args(argv + 1, argv + argc);
 
@@ -204,6 +214,13 @@ int main(int argc, char* argv[]) {
     if (cmd == "-v" || cmd == "--version" || cmd == "version") {
         cout << "AnchorBolt " << kAnchorboltVersion
              << " (TrussC " << tc::getVersion() << ")" << endl;
+        return 0;
+    }
+    // start and serve have no usage text of their own; their options are in
+    // the top-level help (--verbose for the full list).
+    if ((cmd == "start" || cmd == "serve") && wantsHelp(args)) {
+        printHelp(any_of(args.begin(), args.end(),
+                         [](const string& a) { return a == "--verbose"; }));
         return 0;
     }
     if (cmd == "start") {

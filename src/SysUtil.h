@@ -34,13 +34,10 @@ inline std::string quoteArg(const std::string& s) {
 #endif
 }
 
-inline bool stdinIsTty() {
-#ifdef _WIN32
-    return _isatty(_fileno(stdin)) != 0;
-#else
-    return isatty(STDIN_FILENO) != 0;
-#endif
-}
+// True only when stdin is an interactive terminal: isatty() on POSIX, a real
+// console on Windows (not NUL, a pipe, or an MSYS pty). Prompts check this
+// before blocking on getline. Defined in Start.cpp, which has <windows.h>.
+bool stdinIsTty();
 
 // Run a command with its output going straight to the terminal.
 inline bool run(const std::string& cmd) {

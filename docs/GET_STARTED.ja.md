@@ -264,6 +264,19 @@ wget -qO- https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/in
 
 作ったばかりの Ubuntu ユーザーでは、最初にデスクトップにログインしたときに Ubuntu の Welcome ウィザードが出ます。展示の準備の前に一度最後まで進める（または閉じる）ようにしてください。そうしないと、最初の自動ログインでアプリの上に出てきます。
 
+**Windows 10 / 11 の場合**（新規追加）は PowerShell で（起動に管理者権限は要りません）：
+
+```powershell
+irm https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/install.ps1 | iex
+
+# ダウンロードしたファイルから実行する場合（既定の実行ポリシーでは .ps1 が実行されないため）：
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+手順は Linux と同じで、置き場所は `%USERPROFILE%\anchorbolt` です（`ANCHORBOLT_HOME` で別のフォルダーを指定できます。`C:\ab` のような短い ASCII のパスが確実です）。スクリプトは足りないもの——git、C++ ワークロード・CMake ツール・Windows SDK 入りの Visual Studio 2022 Build Tools（数 GB のインストール）、OpenSSH クライアント——を、実行する `winget` コマンドそのものと一緒に一覧表示し、一度だけ確認します。管理者権限が要るのはこれらのインストールだけで、それぞれに UAC プロンプトが出ます。C++ ワークロード入りの Visual Studio 2022 / 2026 がすでにあれば、それをそのまま使います。続いて `trusscli` と AnchorBolt をビルドし、2つのフォルダーを表示したうえでユーザーの `Path` に追加します。`irm` の行の前に `$env:ANCHORBOLT_YES = '1'` を実行しておくと、すべての質問に yes で答えます。
+
+Windows 11 で Smart App Control がオンの場合、ビルドしたばかりの署名なしの `anchorbolt.exe` やアプリの実行ファイルが Windows にブロックされることがあります。インストーラーは最後にその状態を表示します。
+
 **アプリをデプロイする：**
 
 ```bash
@@ -275,6 +288,8 @@ anchorbolt deploy git@github.com:you/myApp.git
 SSH の URL の場合、`deploy` はこのマシン上にこのリポジトリ用の鍵ペアを作り、公開鍵を表示します。それをリポジトリの **Deploy key** として登録し（GitHub なら *Settings → Deploy keys → Add deploy key*、*Allow write access* はオフのまま）、Enter を押します。この鍵は読み取り専用で、このマシンだけのものです：リポジトリから削除すれば、このマシンだけが切り離され、他には影響しません。クローンはこの鍵を使い続けるよう設定されるので、リモートアップデートの pull もこの鍵で行われます。ターミナルが無い場合（スクリプトから実行した場合など）、`deploy` は鍵を表示して終了ステータス 2 で終わります——鍵を登録して、同じコマンドをもう一度実行してください。HTTPS の公開リポジトリなら鍵は要りません。
 
 クローンの後で `deploy` が止まった場合（ビルドエラー、Ctrl+C など）は、原因を直して同じコマンドをもう一度実行します。既存のクローンで続きを行います：fetch し、fast-forward して、ビルドします。
+
+Windows では、古い AnchorBolt が作ったクローンで、`git status` が ` M addons.make` だけを示したまま `cannot fast-forward the existing clone` で止まることがあります。古い trusscli がこのファイルを別の改行コードで書き直したためで、中身は同じです。クローンの中で `git checkout -- addons.make` を一度実行してから、`deploy` をもう一度実行してください。現在のバージョンではこの状態になりません。
 
 **最後に2つの質問。** ビルドの後、`deploy` は次の2つを聞きます：
 
@@ -356,6 +371,6 @@ Linux では、エントリは systemd のユーザーユニット（`~/.config/
 2. `anchorbolt kiosk undo` でデスクトップの設定を元に戻す（`kiosk` で有効にした自動ログインもこれで無効になる。設定画面で有効にした場合は手で無効にする）。
 3. リポジトリの設定から Deploy key を削除する。
 4. ダッシュボード（歯車アイコン →**Apps** タブ → その行の revoke ボタン）、またはサーバー上で `anchorbolt token agent revoke <app-id>` を実行して、アプリのトークンを失効させる。
-5. `anchorbolt where` が表示する state ディレクトリ（デフォルトは `~/.local/state/anchorbolt`）を削除する。インストーラーを使った場合は、`~/.local/share/anchorbolt`、`~/.local/bin` 内の `anchorbolt` と `trusscli` のリンク、TrussC のキャッシュ `~/.trussc` と `~/.cache/trusscli` も削除する。最初の SSH クローンでリポジトリのホストが `~/.ssh/known_hosts` に追加されている点にも注意。
+5. `anchorbolt where` が表示する state ディレクトリ（デフォルトは `~/.local/state/anchorbolt`）を削除する。インストーラーを使った場合は、`~/.local/share/anchorbolt`、`~/.local/bin` 内の `anchorbolt` と `trusscli` のリンク、TrussC のキャッシュ `~/.trussc` と `~/.cache/trusscli` も削除する。最初の SSH クローンでリポジトリのホストが `~/.ssh/known_hosts` に追加されている点にも注意。 Windows では、インストーラーが置いたものは `%USERPROFILE%\anchorbolt`、ユーザーの `Path` に追加した2つのエントリー、`%USERPROFILE%\.trussc` です。
 
 これらの手順で消えるのは、AnchorBolt と deploy が決まった場所に置いたものです。アプリが別の場所に書いたファイル、シェルの履歴、システムログは対象外です。完全に保証するには OS の再インストールが必要です。

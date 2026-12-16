@@ -9,6 +9,7 @@
 // =============================================================================
 
 #include "Start.h"
+#include "SysUtil.h"
 #include "Sink.h"
 #include "DataDir.h"
 #include "JsonSafe.h"
@@ -46,7 +47,6 @@ static const char* const kAppMcpHost = "127.0.0.1";
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#include <io.h>       // _isatty
 #else
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -1555,18 +1555,28 @@ bool redeemPairCode(const string& serverUrl, const string& code,
     return true;
 }
 
-bool stdinIsTty() {
+} // namespace
+
+// Declared in SysUtil.h; deploy, autostart and kiosk use it too.
+bool sysutil::stdinIsTty() {
 #ifdef _WIN32
     // Only a real Win32 console (cmd.exe / PowerShell) counts as interactive.
     // git-bash/mintty pipes stdin to native programs over an MSYS pty, where a
     // blocking getline can't consume typed lines (the classic "needs winpty"
     // case) — treating it as a TTY only produces a hang, so we deliberately
     // report non-interactive there and the caller prints the --pair hint.
-    return _isatty(_fileno(stdin)) != 0;
+    // _isatty() is not enough: it is true for any character device, NUL
+    // included, so `< NUL` would look interactive and then hit EOF.
+    // GetConsoleMode succeeds only on a console input handle.
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode = 0;
+    return h != nullptr && h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode) != 0;
 #else
     return isatty(STDIN_FILENO) != 0;
 #endif
 }
+
+namespace {
 
 // Interactive onboarding: with a terminal attached, ask for a 6-digit pairing
 // code (redeemed immediately) or an agent token (validated later by whoami).
@@ -2177,7 +2187,7 @@ int cmdStart(const vector<string>& args) {
             // --token / env supplied: explicit intent, use it and overwrite.
             cerr << mismatchMsg;
             resolvedId = true;
-        } else if (stdinIsTty()) {
+        } else if (sysutil::stdinIsTty()) {
             if (!promptOnboard(opt, mismatchMsg)) {
                 cerr << "  cancelled — the identity for " << saved.serverUrl
                      << " was kept." << endl;
@@ -2197,7 +2207,7 @@ int cmdStart(const vector<string>& args) {
             // Terminal attached: ask for a code/token instead of failing, and
             // persist it so the next run connects on its own. No TTY (systemd/
             // launchd) stays a hard error — an interactive prompt would hang.
-            if (stdinIsTty()) {
+            if (sysutil::stdinIsTty()) {
                 if (!promptOnboard(opt)) return 1;
                 resolvedId = true;   // persist whatever we just obtained
             } else {
