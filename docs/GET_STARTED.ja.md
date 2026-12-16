@@ -289,6 +289,8 @@ SSH の URL の場合、`deploy` はこのマシン上にこのリポジトリ�
 
 クローンの後で `deploy` が止まった場合（ビルドエラー、Ctrl+C など）は、原因を直して同じコマンドをもう一度実行します。既存のクローンで続きを行います：fetch し、fast-forward して、ビルドします。
 
+Windows では、古い AnchorBolt が作ったクローンで、`git status` が ` M addons.make` だけを示したまま `cannot fast-forward the existing clone` で止まることがあります。古い trusscli がこのファイルを別の改行コードで書き直したためで、中身は同じです。クローンの中で `git checkout -- addons.make` を一度実行してから、`deploy` をもう一度実行してください。現在のバージョンではこの状態になりません。
+
 **最後に2つの質問。** ビルドの後、`deploy` は次の2つを聞きます：
 
 1. `Set up this Ubuntu machine for exhibition use? [y/n]` — GNOME の Ubuntu の場合のみ。yes なら `anchorbolt kiosk`（後述）を実行します。

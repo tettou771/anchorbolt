@@ -423,6 +423,13 @@ If `deploy` stops after the clone — a build error, Ctrl+C — fix the cause an
 run the same command again. It continues in the existing clone: fetches,
 fast-forwards, and builds.
 
+On Windows, a clone made by an older AnchorBolt can stop here with `cannot
+fast-forward the existing clone` while `git status` shows only
+` M addons.make`. An older trusscli rewrote that file with different line
+endings; the content is the same. Run `git checkout -- addons.make` in the
+clone once, then run `deploy` again. Current versions do not get into this
+state.
+
 **Two questions at the end.** After the build, `deploy` asks:
 
 1. `Set up this Ubuntu machine for exhibition use? [y/n]` — only on Ubuntu
