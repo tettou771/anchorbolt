@@ -50,10 +50,11 @@ inline bool writeAtomic(const std::filesystem::path& target, const std::string& 
     return true;
 }
 
-// Append data to a file (created if missing) and flush it to disk. All or
-// nothing: on any failure the file is cut back to its previous size, so a
-// full disk never leaves a torn record behind. Returns false on failure.
-inline bool appendDurable(const std::filesystem::path& target, const std::string& data) {
+// Append data to a file (created if missing) and, with
+// sync, flush it to disk. All or nothing: on any failure the file is cut back
+// to its previous size, so a full disk never leaves a torn record behind.
+// Returns false on failure.
+inline bool appendAll(const std::filesystem::path& target, const std::string& data, bool sync) {
     namespace fs = std::filesystem;
     std::error_code ec;
 #ifdef _WIN32
@@ -68,6 +69,7 @@ inline bool appendDurable(const std::filesystem::path& target, const std::string
         ok = (bool)out;
     }
     if (!ok) fs::resize_file(target, before, ec);
+    (void)sync;
     return ok;
 #else
     int fd = ::open(target.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0666);
@@ -81,11 +83,16 @@ inline bool appendDurable(const std::filesystem::path& target, const std::string
         if (n < 0) { ok = false; break; }
         done += (size_t)n;
     }
-    if (ok && ::fsync(fd) != 0) ok = false;
+    if (ok && sync && ::fsync(fd) != 0) ok = false;
     if (!ok && ::ftruncate(fd, before) != 0) { /* best effort */ }
     if (::close(fd) != 0) ok = false;
     return ok;
 #endif
+}
+
+// appendAll, flushed to disk before it returns.
+inline bool appendDurable(const std::filesystem::path& target, const std::string& data) {
+    return appendAll(target, data, true);
 }
 
 } // namespace fileutil

@@ -14,6 +14,7 @@
 #include "DataDir.h"
 #include "JsonSafe.h"
 #include "FileUtil.h"
+#include "Records.h"
 
 #include <TrussC.h>
 #include <impl/httplib.h>   // localhost MCP calls only (plain http)
@@ -38,6 +39,7 @@ static const char* const kAppMcpHost = "127.0.0.1";
 #include <map>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <set>
 #include <thread>
 
@@ -78,6 +80,8 @@ struct StartOptions {
     string projectDir;           // derived: TrussC project root (git/trusscli home)
     string logDir;               // empty = platform default (~/Library/Logs/anchorbolt/<id> etc.)
     int    logKeepDays = 30;     // prune logs older than this (0 = keep forever)
+    int    spoolKeepDays = 3;    // record spool cap: drop unsent records older than this...
+    int    spoolMaxMB = 500;     // ...or the oldest beyond this size (0 = no limit each)
     int    port        = 47777;  // TRUSSC_MCP_PORT
     bool   portExplicit = false; // --port / config given -> exact, no scanning
     int    watchdogTimeoutSec = 10;  // unresponsive this long -> restart (0 = process-exit only)
@@ -683,6 +687,31 @@ struct LogReply {
     optional<LogPos> pos;   // the server's position (protocol 2 replies)
 };
 
+// Venue wall clock in unix milliseconds (record times, send times).
+int64_t unixMs() {
+    return chrono::duration_cast<chrono::milliseconds>(
+        chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// What a record request came back with (record protocol 3, Records.h).
+struct RecReply {
+    enum Kind {
+        Stored,     // 200: the server holds the request's records
+        Partial,    // 507: it could not store all of them; the rest go again
+        Mismatch,   // the server does not take record protocol 3
+        Refused,    // 401/403: credentials; keep everything, retry slowly
+        Rejected,   // 400/413: the server will not take this request as sent
+        Retry,      // network error, 5xx, other
+    } kind = Retry;
+    int status = 0;
+    optional<string> spool;       // the server's view (Stored / Partial)
+    uint64_t seq = 0;
+    records::RangeSet ahead;
+    vector<uint64_t> refused;
+    optional<bool> ws;            // wsConnected
+    string text;                  // body excerpt, for the log
+};
+
 // Best-effort push to the fleet server. Failures never affect supervision;
 // reachability changes are logged once, not per attempt. Lives on the
 // PushSender thread only (no locking of its own).
@@ -701,53 +730,45 @@ public:
         // detected quickly.
         cli_.setTimeout(kTimeoutSec);
         if (!token.empty()) cli_.setBearerToken(token);
+        imgCli_.setBaseUrl(url);
+        imgCli_.setTimeout(kTimeoutSec);
+        if (!token.empty()) imgCli_.setBearerToken(token);
     }
 
     static constexpr long kTimeoutSec = 10;
 
     // Per-request timeout for the following requests (the exit drain shortens it).
-    void setTimeout(long sec) { cli_.setTimeout(sec); }
+    void setTimeout(long sec) { cli_.setTimeout(sec); imgCli_.setTimeout(sec); }
 
-    // Returns the server's view of our command-channel WS (wsConnected): a value
-    // only when the heartbeat succeeds and the server reports the field, nullopt
-    // if the push failed or the server is too old to report it (so a missing
-    // field never triggers a reconnect on its own).
-    optional<bool> heartbeat(Json health) {
-        health["app"] = appId_;
-        auto res = cli_.request("POST", "/api/heartbeat", dumpSafe(health), "application/json");
-        report(res.statusCode == 200, "heartbeat");
-        if (res.statusCode != 200) return nullopt;
-        try {
-            Json b = Json::parse(res.body);
-            if (b.contains("wsConnected") && b["wsConnected"].is_boolean())
-                return b["wsConnected"].get<bool>();
-        } catch (...) {}
-        return nullopt;
+    // A batch of JSON records (heartbeats, events) as one request. `lines`
+    // are the records exactly as spooled (already JSON).
+    RecReply records(const string& spool, uint64_t from, const vector<string>& lines) {
+        string body = "{\"proto\":" + to_string(records::kProto) +
+                      ",\"spool\":" + Json(spool).dump() +
+                      ",\"from\":" + to_string(from) +
+                      ",\"sentAt\":" + to_string(unixMs()) + ",\"records\":[";
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (i) body += ",";
+            body += lines[i];
+        }
+        body += "]}";
+        return reply(cli_.request("POST", "/api/records/" + appId_, body, "application/json"),
+                     "records");
     }
 
-    void thumbnail(const vector<unsigned char>& jpg) {
-        auto res = cli_.request("POST", "/api/thumb/" + appId_,
-                                string((const char*)jpg.data(), jpg.size()), "image/jpeg");
-        report(res.statusCode == 200, "thumbnail");
-    }
-
-    void image(const string& name, const vector<unsigned char>& jpg) {
-        auto res = cli_.request("POST", "/api/image/" + appId_ + "/" + name,
-                                string((const char*)jpg.data(), jpg.size()), "image/jpeg");
-        report(res.statusCode == 200, "image");
-    }
-
-    // Supervisor/app event for the dashboard (badge + event list). Best-effort
-    // one-shot: the same information also reaches the server through the
-    // cursor-spooled logs, so a miss here is cosmetic. `at` is stamped when
-    // the event happened, not when it is sent.
-    void alert(const string& at, const string& event, const string& text) {
-        Json body = {{"alerts", Json::array({Json{
-            {"at", at},
-            {"event", event},
-            {"text", text}}})}};
-        auto res = cli_.request("POST", "/api/alert/" + appId_, dumpSafe(body), "application/json");
-        report(res.statusCode == 200, "alert");
+    // One thumbnail (kind "thumb") or status image (kind "image") record; the
+    // body stays raw JPEG, the record fields go in the headers. A client of
+    // its own keeps those headers off every other request.
+    RecReply image(const string& spool, uint64_t from, uint64_t seq, int64_t at,
+                   const string& kind, const string& name, const string& jpg) {
+        imgCli_.addHeader(records::kHdrProto, to_string(records::kProto));
+        imgCli_.addHeader(records::kHdrSpool, spool);
+        imgCli_.addHeader(records::kHdrFrom, to_string(from));
+        imgCli_.addHeader(records::kHdrSeq, to_string(seq));
+        imgCli_.addHeader(records::kHdrAt, to_string(at));
+        imgCli_.addHeader(records::kHdrSentAt, to_string(unixMs()));
+        string path = kind == "thumb" ? "/api/thumb/" + appId_ : "/api/image/" + appId_ + "/" + name;
+        return reply(imgCli_.request("POST", path, jpg, "image/jpeg"), "image");
     }
 
     // src is "app" (the app's TRUSSC_LOG_FILE) or "sup" (supervisor events).
@@ -780,6 +801,35 @@ public:
     }
 
 private:
+    RecReply reply(const tcx::curl::HttpResponse& res, const char* what) {
+        RecReply r;
+        r.status = res.statusCode;
+        report(r.status >= 200 && r.status < 500,
+               r.status >= 500 ? string(what) + ": HTTP " + to_string(r.status) : string(what));
+        Json j = Json::parse(res.body, nullptr, false);
+        if ((r.status == 200 || r.status == 507) && jsafe::i64(j, "proto") == records::kProto &&
+            !jsafe::str(j, "spool").empty()) {
+            r.spool = jsafe::str(j, "spool");
+            r.seq = jsafe::u64(j, "seq");
+            r.ahead = records::RangeSet::fromJson(j.contains("ahead") ? j["ahead"] : Json());
+            for (auto& v : jsafe::array(j, "refused"))
+                if (v.is_number_unsigned()) r.refused.push_back(v.get<uint64_t>());
+            if (j.contains("wsConnected") && j["wsConnected"].is_boolean())
+                r.ws = j["wsConnected"].get<bool>();
+        }
+        if (r.status == 200 && r.spool)                r.kind = RecReply::Stored;
+        else if (r.status == 507 && r.spool)           r.kind = RecReply::Partial;
+        else if (r.status == 404 || (r.status == 200 && !r.spool) ||
+                 (r.status == 400 && res.body.find("record protocol") != string::npos))
+                                                       r.kind = RecReply::Mismatch;
+        else if (r.status == 401 || r.status == 403)   r.kind = RecReply::Refused;
+        else if (r.status == 400 || r.status == 413)   r.kind = RecReply::Rejected;
+        else                                           r.kind = RecReply::Retry;
+        if (r.kind == RecReply::Rejected || r.kind == RecReply::Mismatch)
+            r.text = res.body.substr(0, 200);
+        return r;
+    }
+
     void report(bool success, const string& what) {
         if (success && !reachable_) {
             reachable_ = true;
@@ -791,6 +841,7 @@ private:
     }
 
     tcx::curl::HttpClient cli_;
+    tcx::curl::HttpClient imgCli_;   // image records (X-Anchorbolt-* headers)
     string appId_;
     bool reachable_ = true;  // assume up so the first failure logs
 };
@@ -1047,6 +1098,454 @@ private:
     int budget_ = 0;               // batches left in this cycle (see nudge)
 };
 
+// --- record spool --------------------------------------------------------------
+// Every heartbeat, event, thumbnail and status image becomes a record (record
+// protocol 3, Records.h): a sequence number, the venue time it was made, a
+// kind and its content. It is written here BEFORE it is sent, and deleted
+// once the fleet server holds it — so nothing is lost while the server or the
+// network is away, and the server can tell when each record really happened.
+//
+// On disk, in <log dir>/spool/:
+//   spool.json            {"id": <random hex>, "acked": <seq>}: the spool's
+//                         identity (the server dedups by id + seq) and the
+//                         last position the server confirmed (saved lazily)
+//   rec-<first seq>.jsonl one record per line, {"seq","at","kind","data"};
+//                         a new segment every 1 MiB or hour
+//   img-<seq>.jpg         the JPEG of a thumb/image record (the line holds
+//                         {"seq","at","kind","name","bytes"})
+// A segment goes once the server holds every record in it. Over the cap
+// (--spool-keep days or --spool-max-mb, whichever is hit first) the oldest
+// segments go even unsent. The newest segment always stays: it carries the
+// sequence across restarts.
+//
+// Records are appended without fsync except events (rare, and the ones that
+// matter after a power cut); the rest is flushed at most a minute later.
+class RecordSpool {
+public:
+    struct Rec {
+        uint64_t seq = 0;
+        int64_t  at = 0;
+        string   kind;   // heartbeat | event | thumb | image
+        string   name;   // image name
+        string   line;   // the record as spooled (one JSON object)
+    };
+
+    RecordSpool(const fs::path& logDir, int keepDays, int64_t maxBytes)
+        : logDir_(logDir), dir_(logDir / "spool"), keepDays_(keepDays), maxBytes_(maxBytes) {
+        open();
+    }
+
+    // --- any thread ---------------------------------------------------------
+
+    void add(const string& kind, Json data) {
+        lock_guard<mutex> lock(mu_);
+        Rec r;
+        r.seq = nextSeq_++;
+        r.at = unixMs();
+        r.kind = kind;
+        r.line = dumpSafe(Json{{"seq", r.seq}, {"at", r.at}, {"kind", kind}, {"data", std::move(data)}});
+        appendLocked(r, kind == "event", 0);
+    }
+
+    void addImage(const string& kind, const string& name, const vector<unsigned char>& jpg) {
+        lock_guard<mutex> lock(mu_);
+        Rec r;
+        r.seq = nextSeq_++;
+        r.at = unixMs();
+        r.kind = kind;
+        r.name = name;
+        Json meta = {{"seq", r.seq}, {"at", r.at}, {"kind", kind}, {"bytes", jpg.size()}};
+        if (!name.empty()) meta["name"] = name;
+        r.line = dumpSafe(meta);
+        // The JPEG first, so a spooled line never points at a missing file.
+        int64_t blob = 0;
+        if (fileutil::writeAtomic(blobPath(r.seq), string((const char*)jpg.data(), jpg.size())))
+            blob = (int64_t)jpg.size();
+        else
+            writeFailed("image " + blobPath(r.seq).string());
+        appendLocked(r, false, blob);
+    }
+
+    // --- sender thread ------------------------------------------------------
+
+    string id() const { lock_guard<mutex> lock(mu_); return id_; }
+    uint64_t lastSeq() const { lock_guard<mutex> lock(mu_); return nextSeq_ - 1; }
+    // The oldest record still here (the server settles everything below it).
+    uint64_t from() const {
+        lock_guard<mutex> lock(mu_);
+        return segs_.empty() ? nextSeq_ : segs_.front().first;
+    }
+    uint64_t savedAcked() const { return savedAcked_; }
+
+    fs::path blobPath(uint64_t seq) const { return dir_ / ("img-" + to_string(seq) + ".jpg"); }
+
+    // The newest records not yet held by the server (made in the last
+    // kLiveWindowMs, this session): every JSON record of them as one batch,
+    // else the oldest image. Empty when there is nothing live to send.
+    vector<Rec> live(const records::RangeSet& done) {
+        lock_guard<mutex> lock(mu_);
+        int64_t cutoff = unixMs() - kLiveWindowMs;
+        while (!recent_.empty() && recent_.front().at < cutoff) recent_.pop_front();
+        vector<Rec> out;
+        size_t bytes = 0;
+        const Rec* img = nullptr;
+        for (auto& r : recent_) {
+            if (done.contains(r.seq)) continue;
+            if (r.kind == "thumb" || r.kind == "image") {
+                if (!img) img = &r;
+                continue;
+            }
+            if (out.size() >= kMaxBatchRecords || bytes + r.line.size() > kMaxBatchBytes) break;
+            bytes += r.line.size();
+            out.push_back(r);
+        }
+        if (out.empty() && img) out.push_back(*img);
+        return out;
+    }
+
+    // The oldest records the server does not hold yet, read from the
+    // segments: a run of JSON records, or one image record. An image whose
+    // JPEG is gone is put into a JSON batch as is: the server refuses it as
+    // malformed, which settles it.
+    vector<Rec> backlog(const records::RangeSet& done) {
+        vector<pair<uint64_t, fs::path>> segs;
+        {
+            lock_guard<mutex> lock(mu_);
+            for (auto& g : segs_) segs.push_back({g.first, dir_ / g.name});
+        }
+        vector<Rec> out;
+        if (segs.empty()) return out;
+        uint64_t want = done.contiguous() + 1;
+        // Resume where the last scan stopped: everything before that spot was
+        // held then, and still is unless the server moved back below it.
+        size_t si = 0;
+        int64_t off = 0;
+        bool resumed = false;
+        if (cursorSeq_ != 0 && cursorSeq_ <= want) {
+            for (size_t i = 0; i < segs.size(); ++i)
+                if (segs[i].first == cursorFirst_) { si = i; off = cursorOff_; resumed = true; }
+        }
+        if (!resumed)
+            for (size_t i = 0; i < segs.size(); ++i)
+                if (segs[i].first <= want) si = i;
+        size_t bytes = 0;
+        bool cursorSet = false;
+        for (; si < segs.size(); ++si, off = 0) {
+            ifstream in(segs[si].second, ios::binary);
+            if (!in) continue;
+            in.seekg(off);
+            string chunk(kReadChunk, '\0');
+            string carry;
+            int64_t pos = off;   // file offset of carry's start
+            for (;;) {
+                in.read(chunk.data(), (streamsize)chunk.size());
+                streamsize got = in.gcount();
+                if (got <= 0) break;
+                carry.append(chunk.data(), (size_t)got);
+                size_t start = 0;
+                for (size_t nl; (nl = carry.find('\n', start)) != string::npos; start = nl + 1) {
+                    int64_t lineOff = pos + (int64_t)start;
+                    Json j = Json::parse(carry.begin() + (ptrdiff_t)start,
+                                         carry.begin() + (ptrdiff_t)nl, nullptr, false);
+                    uint64_t seq = jsafe::u64(j, "seq");
+                    if (seq == 0 || done.contains(seq)) continue;
+                    if (!cursorSet) {   // first record still owed: next scan starts here
+                        cursorSet = true;
+                        cursorFirst_ = segs[si].first;
+                        cursorOff_ = lineOff;
+                        cursorSeq_ = seq;
+                    }
+                    Rec r;
+                    r.seq = seq;
+                    r.at = jsafe::i64(j, "at");
+                    r.kind = jsafe::str(j, "kind");
+                    r.name = jsafe::str(j, "name");
+                    r.line = carry.substr(start, nl - start);
+                    bool img = r.kind == "thumb" || r.kind == "image";
+                    error_code ec;
+                    if (img && fs::exists(blobPath(seq), ec)) {
+                        if (out.empty()) out.push_back(std::move(r));
+                        return out;
+                    }
+                    if (out.size() >= kMaxBatchRecords || bytes + r.line.size() > kMaxBatchBytes)
+                        return out;
+                    bytes += r.line.size();
+                    out.push_back(std::move(r));
+                }
+                pos += (int64_t)start;
+                carry.erase(0, start);
+            }
+        }
+        if (!cursorSet) {   // everything here is held: start at the end next time
+            cursorFirst_ = segs.back().first;
+            error_code ec;
+            cursorOff_ = (int64_t)fs::file_size(segs.back().second, ec);
+            cursorSeq_ = want;
+        }
+        return out;
+    }
+
+    // The server holds every record up to `acked`: drop the segments (and
+    // their images) that lie wholly below it.
+    void settle(uint64_t acked) {
+        lock_guard<mutex> lock(mu_);
+        while (segs_.size() > 1 && segs_[1].first - 1 <= acked) dropFrontLocked();
+    }
+
+    // The cap: drop the oldest segments while over --spool-max-mb or older
+    // than --spool-keep, even if the server has not taken them yet (logged).
+    void enforceCap(uint64_t acked) {
+        string msg;
+        {
+            lock_guard<mutex> lock(mu_);
+            int64_t total = 0;
+            for (auto& g : segs_) total += g.bytes + g.blobBytes;
+            int64_t cutoff = keepDays_ > 0 ? unixMs() - (int64_t)keepDays_ * 86400000 : INT64_MIN;
+            uint64_t lostFirst = 0, lostLast = 0, lost = 0;
+            int64_t lostFromAt = 0, lostToAt = 0;
+            while (segs_.size() > 1 &&
+                   ((maxBytes_ > 0 && total > maxBytes_) || segs_.front().lastAt < cutoff)) {
+                const Seg& g = segs_.front();
+                uint64_t last = segs_[1].first - 1;
+                if (last > acked) {
+                    uint64_t a = max(g.first, acked + 1);
+                    if (!lost) { lostFirst = a; lostFromAt = g.firstAt; }
+                    lost += last - a + 1;
+                    lostLast = last;
+                    lostToAt = g.lastAt;
+                }
+                total -= g.bytes + g.blobBytes;
+                dropFrontLocked();
+            }
+            if (lost) {
+                msg = "[records] spool over its cap (" + to_string(keepDays_) + " days / " +
+                      to_string(maxBytes_ / 1048576) + " MB): dropped " + to_string(lost) +
+                      " records the fleet server has not taken (seq " + to_string(lostFirst) + ".." +
+                      to_string(lostLast) + ", " + stampMs(lostFromAt) + " to " + stampMs(lostToAt) + ")";
+            }
+        }
+        if (!msg.empty()) {
+            logWarning("anchorbolt") << msg;
+            eventLog(logDir_, msg);
+        }
+    }
+
+    // A new identity: the server starts a fresh sequence for it (used when
+    // the server holds seqs we have not made yet, e.g. this spool was
+    // restored from an older copy).
+    void newId() {
+        lock_guard<mutex> lock(mu_);
+        id_ = randomId();
+        saveLocked(savedAcked_);
+    }
+
+    // Persist the server's confirmed position (lazily, with the log cursor).
+    bool save(uint64_t acked) {
+        lock_guard<mutex> lock(mu_);
+        return saveLocked(acked);
+    }
+
+private:
+    static constexpr int64_t kLiveWindowMs    = 10 * 60 * 1000;
+    static constexpr size_t  kMaxBatchRecords = 500;
+    static constexpr size_t  kMaxBatchBytes   = 512 * 1024;
+    static constexpr int64_t kSegmentBytes    = 1024 * 1024;
+    static constexpr int64_t kSegmentMs       = 3600 * 1000;
+    static constexpr size_t  kReadChunk       = 256 * 1024;
+
+    struct Seg {
+        uint64_t first = 0;
+        string   name;
+        int64_t  bytes = 0, blobBytes = 0;
+        int64_t  firstAt = 0, lastAt = 0;   // venue unix ms
+        vector<uint64_t> blobs;
+    };
+
+    static string randomId() {
+        static const char* hex = "0123456789abcdef";
+        random_device rd;
+        string s;
+        for (int i = 0; i < 16; ++i) s += hex[rd() % 16];
+        return s;
+    }
+
+    static string stampMs(int64_t ms) {
+        time_t t = (time_t)(ms / 1000);
+        tm lt{};
+#ifdef _WIN32
+        localtime_s(&lt, &t);
+#else
+        localtime_r(&t, &lt);
+#endif
+        char buf[32];
+        strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &lt);
+        return buf;
+    }
+
+    static string segName(uint64_t first) {
+        char buf[48];
+        snprintf(buf, sizeof(buf), "rec-%016llu.jsonl", (unsigned long long)first);
+        return buf;
+    }
+
+    void writeFailed(const string& what) {
+        if (writeFailing_) return;
+        writeFailing_ = true;
+        string msg = "[records] cannot write the spool (" + what + "); new records are only"
+                     " sent while they are recent, nothing is kept for later";
+        logWarning("anchorbolt") << msg;
+        eventLog(logDir_, msg);
+    }
+
+    // Start a new segment for a record made at `at` if the current one is
+    // full or old. Caller holds mu_.
+    void roll(uint64_t seq, int64_t at) {
+        if (!segs_.empty() && segs_.back().bytes < kSegmentBytes &&
+            at - segs_.back().firstAt < kSegmentMs)
+            return;
+        Seg g;
+        g.first = seq;
+        g.name = segName(g.first);
+        g.firstAt = g.lastAt = at;
+        segs_.push_back(std::move(g));
+    }
+
+    // Caller holds mu_. blob = bytes of the record's JPEG (0 = none).
+    void appendLocked(const Rec& r, bool sync, int64_t blob) {
+        roll(r.seq, r.at);
+        Seg& g = segs_.back();
+        auto now = chrono::steady_clock::now();
+        if (now - lastSync_ >= chrono::seconds(60)) sync = true;
+        if (fileutil::appendAll(dir_ / g.name, r.line + "\n", sync)) {
+            if (sync) lastSync_ = now;
+            g.bytes += (int64_t)r.line.size() + 1;
+            g.lastAt = r.at;
+            if (blob > 0) { g.blobBytes += blob; g.blobs.push_back(r.seq); }
+            if (writeFailing_) {
+                writeFailing_ = false;
+                eventLog(logDir_, "[records] the spool is being written again");
+            }
+        } else {
+            writeFailed(g.name);
+            if (blob > 0) { g.blobBytes += blob; g.blobs.push_back(r.seq); }
+        }
+        // Sent live from memory either way (see live()).
+        recent_.push_back(r);
+    }
+
+    void dropFrontLocked() {
+        const Seg& g = segs_.front();
+        error_code ec;
+        fs::remove(dir_ / g.name, ec);
+        for (uint64_t b : g.blobs) fs::remove(blobPath(b), ec);
+        segs_.erase(segs_.begin());
+    }
+
+    bool saveLocked(uint64_t acked) {
+        if (!fileutil::writeAtomic(dir_ / "spool.json",
+                                   Json{{"id", id_}, {"acked", acked}}.dump() + "\n"))
+            return false;
+        savedAcked_ = acked;
+        return true;
+    }
+
+    // Load the spool: identity, segments, the next sequence number. A torn
+    // last line (killed mid-append) is cut off; images without a line are
+    // removed.
+    void open() {
+        error_code ec;
+        fs::create_directories(dir_, ec);
+        uint64_t acked = 0;
+        if (ifstream in(dir_ / "spool.json"); in) {
+            Json j = Json::parse(in, nullptr, false);
+            id_ = jsafe::str(j, "id");
+            acked = jsafe::u64(j, "acked");
+        }
+        bool fresh = id_.empty();
+        if (fresh) id_ = randomId();
+        savedAcked_ = acked;
+
+        map<uint64_t, string> names;
+        for (auto& e : fs::directory_iterator(dir_, ec)) {
+            string n = e.path().filename().string();
+            if (n.size() == 26 && n.rfind("rec-", 0) == 0 && n.compare(20, 6, ".jsonl") == 0) {
+                try { names[stoull(n.substr(4, 16))] = n; } catch (...) {}
+            }
+        }
+        for (auto& [first, n] : names) {
+            Seg g;
+            g.first = first;
+            g.name = n;
+            g.bytes = (int64_t)fs::file_size(dir_ / n, ec);
+            auto ft = fs::last_write_time(dir_ / n, ec);
+            g.lastAt = chrono::duration_cast<chrono::milliseconds>(
+                (ft - fs::file_time_type::clock::now() + chrono::system_clock::now())
+                    .time_since_epoch()).count();
+            g.firstAt = g.lastAt;
+            segs_.push_back(std::move(g));
+        }
+        nextSeq_ = 0;
+        for (size_t i = segs_.size(); i-- > 0 && nextSeq_ == 0;) {
+            Seg& g = segs_[i];
+            string data;
+            {
+                ifstream in(dir_ / g.name, ios::binary);
+                data.assign(istreambuf_iterator<char>(in), istreambuf_iterator<char>());
+            }
+            size_t end = data.rfind('\n');
+            size_t keep = end == string::npos ? 0 : end + 1;
+            if (keep < data.size()) {   // torn tail
+                fs::resize_file(dir_ / g.name, keep, ec);
+                g.bytes = (int64_t)keep;
+                data.resize(keep);
+            }
+            if (i == segs_.size() - 1 && !data.empty()) {
+                size_t eol = data.find('\n');
+                g.firstAt = jsafe::i64(Json::parse(data.substr(0, eol), nullptr, false), "at", g.lastAt);
+            }
+            if (keep == 0) continue;
+            size_t prev = data.rfind('\n', keep - 2);
+            size_t ls = prev == string::npos ? 0 : prev + 1;
+            Json last = Json::parse(data.substr(ls, keep - 1 - ls), nullptr, false);
+            if (uint64_t s = jsafe::u64(last, "seq")) nextSeq_ = s + 1;
+        }
+        if (nextSeq_ == 0) nextSeq_ = max<uint64_t>(acked + 1, segs_.empty() ? 1 : segs_.back().first);
+        // Images: count them toward their segment; drop strays.
+        for (auto& e : fs::directory_iterator(dir_, ec)) {
+            string n = e.path().filename().string();
+            if (n.rfind("img-", 0) != 0 || n.size() < 9 || n.compare(n.size() - 4, 4, ".jpg") != 0)
+                continue;
+            uint64_t seq = 0;
+            try { seq = stoull(n.substr(4, n.size() - 8)); } catch (...) { continue; }
+            Seg* owner = nullptr;
+            for (auto& g : segs_) if (g.first <= seq) owner = &g;
+            error_code e2;
+            if (!owner || seq >= nextSeq_) { fs::remove(e.path(), e2); continue; }
+            owner->blobBytes += (int64_t)fs::file_size(e.path(), e2);
+            owner->blobs.push_back(seq);
+        }
+        if (fresh || !fs::exists(dir_ / "spool.json", ec)) saveLocked(acked);
+    }
+
+    const fs::path logDir_, dir_;
+    const int keepDays_;
+    const int64_t maxBytes_;
+
+    // --- guarded by mu_ ---
+    mutable mutex mu_;
+    string id_;
+    uint64_t nextSeq_ = 1;
+    vector<Seg> segs_;
+    deque<Rec> recent_;        // this session's records of the last kLiveWindowMs
+    bool writeFailing_ = false;
+    chrono::steady_clock::time_point lastSync_{};
+    atomic<uint64_t> savedAcked_{0};
+
+    // --- sender thread only (backlog scan position) ---
+    uint64_t cursorFirst_ = 0, cursorSeq_ = 0;
+    int64_t cursorOff_ = 0;
+};
+
 void pruneLogs(const fs::path& logDir, int keepDays, const map<string, string>& protect);
 
 // What a heartbeat reply said about our command-channel WS, and when that
@@ -1061,14 +1560,16 @@ struct WsVerdict {
 // server (each request may take its full 10s timeout) never delays the
 // supervision loop's health poll and watchdog. The loop only hands work over
 // and returns at once:
-//   - heartbeat, thumbnail, each named status image: latest-wins slots (a
-//     sender that is behind sends only the newest, as a slow cycle used to
-//     send fewer)
-//   - alerts: a bounded FIFO, one attempt each, order kept
+//   - heartbeats, events, thumbnails, status images: records, written to the
+//     spool on the caller's thread (RecordSpool) before anything is sent
 //   - logs: a nudge per poll cycle; the shippers, their cursor file and the
 //     log pruning (which must see the cursors) live on this thread
-// A pending heartbeat always goes before the next alert or log batch, so the
-// server's "last seen" stays fresh while a backlog drains.
+// Live first: before each request the sender looks for records of the last
+// ten minutes the server does not hold yet and sends those first (oldest
+// first), so the dashboard's current state and fresh events never wait
+// behind a backlog. The backlog (older records, in order) and log batches
+// take turns in the time left over. The server dedups by sequence number,
+// so a record that goes both ways is stored once.
 //
 // Everything sits in a Core the thread co-owns: when the exit drain overruns
 // (a request already in flight cannot be aborted), the thread is detached
@@ -1084,35 +1585,23 @@ public:
     PushSender& operator=(const PushSender&) = delete;
 
     void heartbeat(Json hb) {
-        core_->post([&](Core& c) { c.hb = std::move(hb); });
+        core_->spool.add("heartbeat", std::move(hb));
+        core_->post([](Core& c) { c.recordsDue = true; });
     }
-    void thumbnail(vector<unsigned char> jpg) {
-        core_->post([&](Core& c) { c.thumb = std::move(jpg); });
-    }
-    void image(const string& name, vector<unsigned char> jpg) {
-        core_->post([&](Core& c) {
-            for (auto& im : c.images)
-                if (im.first == name) { im.second = std::move(jpg); return; }
-            c.images.emplace_back(name, std::move(jpg));
-        });
+    void thumbnail(const vector<unsigned char>& jpg) { image("", jpg); }
+    void image(const string& name, const vector<unsigned char>& jpg) {
+        if (jpg.size() > kMaxImageBytes) {   // the server would refuse it
+            logWarning("anchorbolt") << (name.empty() ? string("thumbnail") : "image '" + name + "'")
+                                     << " not sent: " << jpg.size() << " bytes is over the "
+                                     << kMaxImageBytes << " byte limit";
+            return;
+        }
+        core_->spool.addImage(name.empty() ? "thumb" : "image", name, jpg);
+        core_->post([](Core& c) { c.recordsDue = true; });
     }
     void alert(const string& event, const string& text) {
-        string at = localStamp("%Y-%m-%dT%H:%M:%S");
-        bool warn = false;
-        core_->post([&](Core& c) {
-            if (c.alerts.size() >= kMaxAlerts) {
-                c.alerts.pop_front();
-                warn = !c.alertsDropping;
-                c.alertsDropping = true;
-            }
-            c.alerts.push_back({at, event, text});
-        });
-        if (warn) {
-            string msg = "fleet server is not taking events; more than " +
-                         to_string(kMaxAlerts) + " queued, dropping the oldest";
-            logWarning("anchorbolt") << msg;
-            eventLog(core_->logDir, msg);
-        }
+        core_->spool.add("event", Json{{"event", event}, {"text", text}});
+        core_->post([](Core& c) { c.recordsDue = true; });
     }
     // Once per poll cycle: ship what the log files gained (appLogFile is the
     // file the running app writes to).
@@ -1122,7 +1611,7 @@ public:
     void prune(int keepDays) {
         core_->post([&](Core& c) { c.pruneDays = keepDays; });
     }
-    // The latest heartbeat reply's verdict, once.
+    // The latest record reply's verdict, once.
     optional<WsVerdict> takeWsVerdict() {
         lock_guard<mutex> lock(core_->mu);
         optional<WsVerdict> v;
@@ -1157,14 +1646,13 @@ public:
     }
 
 private:
-    static constexpr size_t kMaxAlerts = 256;
     static constexpr int kDrainSec = 3;
-
-    struct Alert { string at, event, text; };
+    static constexpr size_t kMaxImageBytes = 4 * 1024 * 1024;   // serve's limit
 
     struct Core {
         Core(const StartOptions& opt, const fs::path& dir, const string& appLog)
             : logDir(dir), cursorPath(dir / "push-cursor.json"), appLogFile(appLog),
+              spool(dir, opt.spoolKeepDays, (int64_t)opt.spoolMaxMB * 1048576),
               push(opt.serverUrl, opt.appId, opt.token),
               appShip("app", "app-"), supShip("sup", "anchorbolt-") {
             // Resume from the persisted cursor; first contact anchors both tails
@@ -1188,6 +1676,12 @@ private:
             supShip.init(jsafe::object(saved, "sup"), supLogPath());
             cursorSnap = cursorJson();
             lastCursorSave = chrono::steady_clock::now();
+            // Until the server says otherwise, it holds what it last confirmed.
+            acked = spool.savedAcked();
+            if (acked > 0) done.add(1, acked);
+            ackedSnap = acked;
+            spool.enforceCap(acked);
+            lastCapCheck = chrono::steady_clock::now();
         }
 
         // Loop side: change the shared state under the lock and wake the thread.
@@ -1223,23 +1717,13 @@ private:
         }
 
         bool hasWork() const {
-            return hb || !alerts.empty() || thumb || !images.empty() || pruneDays > 0 ||
+            return recordsDue || recActive || pruneDays > 0 ||
                    logsDue || appShip.pending() || supShip.pending();
         }
 
         // One unit of work, highest priority first. Called and returns with
-        // `lock` held; the request itself runs unlocked.
+        // `lock` held; requests run unlocked.
         void step(unique_lock<mutex>& lock) {
-            if (hb) {
-                Json h = std::move(*hb);
-                hb.reset();
-                lock.unlock();
-                auto sentAt = chrono::steady_clock::now();
-                optional<bool> ws = push.heartbeat(std::move(h));
-                lock.lock();
-                if (ws) verdict = WsVerdict{*ws, sentAt};
-                return;
-            }
             if (pruneDays > 0) {
                 int days = pruneDays;
                 pruneDays = 0;
@@ -1249,40 +1733,175 @@ private:
                 lock.lock();
                 return;
             }
-            if (!alerts.empty()) {
-                Alert a = std::move(alerts.front());
-                alerts.pop_front();
-                if (alerts.empty()) alertsDropping = false;
-                lock.unlock();
-                push.alert(a.at, a.event, a.text);
-                lock.lock();
-                return;
-            }
-            if (thumb) {
-                vector<unsigned char> jpg = std::move(*thumb);
-                thumb.reset();
-                lock.unlock();
-                push.thumbnail(jpg);
-                lock.lock();
-                return;
-            }
-            if (!images.empty()) {
-                auto im = std::move(images.front());
-                images.erase(images.begin());
-                lock.unlock();
-                push.image(im.first, im.second);
-                lock.lock();
-                return;
+            if (recordsDue) {
+                recordsDue = false;
+                recActive = true;
+                backlogBudget = kMaxBacklogPerCycle;
             }
             if (logsDue) {
                 logsDue = false;
                 appShip.nudge();
                 supShip.nudge();
             }
-            string appLog = appLogFile;
+            curAppLog = appLogFile;
             lock.unlock();
-            shipLogStep(appLog);
+            if (!recordStep(false)) {
+                recActive = false;
+                if (appShip.pending() || supShip.pending()) shipLogStep(curAppLog);
+            }
+            maybeSave();
             lock.lock();
+        }
+
+        // One record request: live records first, then (every other turn,
+        // sharing with the logs) one backlog request. False = nothing sent
+        // (nothing to send, waiting, or the request failed).
+        bool recordStep(bool liveOnly) {
+            if (!recActive) return false;
+            auto now = chrono::steady_clock::now();
+            if (now < retryAt) return false;
+            if (now - lastCapCheck >= chrono::seconds(60)) {
+                lastCapCheck = now;
+                spool.enforceCap(acked);
+            }
+            vector<RecordSpool::Rec> batch = spool.live(done);
+            bool isLive = !batch.empty();
+            if (!isLive) {
+                if (liveOnly || backlogBudget <= 0) return false;
+                // Logs get every other turn while both have a backlog.
+                if (logTurn && (appShip.pending() || supShip.pending())) {
+                    logTurn = false;
+                    shipLogStep(curAppLog);
+                    return true;
+                }
+                logTurn = true;
+                batch = spool.backlog(done);
+                if (batch.empty()) return false;
+                --backlogBudget;
+            }
+            return sendBatch(batch, isLive);
+        }
+
+        bool sendBatch(const vector<RecordSpool::Rec>& batch, bool isLive) {
+            string id = spool.id();
+            uint64_t from = spool.from();
+            auto sentAt = chrono::steady_clock::now();
+            RecReply r;
+            const auto& first = batch.front();
+            string jpg;
+            bool img = (first.kind == "thumb" || first.kind == "image") && readBlob(first.seq, jpg);
+            if (img) {
+                r = push.image(id, from, first.seq, first.at, first.kind, first.name, jpg);
+            } else {
+                // JSON records (an image whose file is gone rides along as
+                // is: the server refuses it, which settles it).
+                vector<string> lines;
+                for (auto& rec : batch) lines.push_back(rec.line);
+                r = push.records(id, from, lines);
+            }
+            if (r.ws && isLive) {
+                lock_guard<mutex> lock(mu);
+                verdict = WsVerdict{*r.ws, sentAt};
+            }
+            if (r.kind != RecReply::Refused && r.kind != RecReply::Mismatch && r.status > 0) {
+                if (refusedWarned) {
+                    refusedWarned = false;
+                    eventLog(logDir, "[records] the fleet server accepts records again");
+                }
+                if (mismatchWarned) {
+                    mismatchWarned = false;
+                    eventLog(logDir, "[records] the fleet server takes record protocol " +
+                                     to_string(records::kProto) + " now");
+                }
+            }
+            switch (r.kind) {
+            case RecReply::Stored:
+            case RecReply::Partial:
+                applyServerView(r, id);
+                return r.kind == RecReply::Stored;   // 507: the rest goes next cycle
+            case RecReply::Mismatch:
+                if (!mismatchWarned) {
+                    mismatchWarned = true;
+                    string msg = "[records] the fleet server does not take record protocol " +
+                                 to_string(records::kProto) + " (HTTP " + to_string(r.status) +
+                                 "): " + records::kVersionHint + ". Records stay in the spool "
+                                 "here (retrying every " + to_string(kSlowRetrySec) +
+                                 "s); the app is supervised as usual";
+                    logError("anchorbolt") << msg;
+                    eventLog(logDir, msg);
+                }
+                retryAt = chrono::steady_clock::now() + chrono::seconds(kSlowRetrySec);
+                return false;
+            case RecReply::Refused:
+                if (!refusedWarned) {
+                    refusedWarned = true;
+                    string msg = "[records] server refused records (HTTP " + to_string(r.status) +
+                                 "): check the agent token; records stay in the spool here, "
+                                 "retrying every " + to_string(kSlowRetrySec) + "s";
+                    logWarning("anchorbolt") << msg;
+                    eventLog(logDir, msg);
+                }
+                retryAt = chrono::steady_clock::now() + chrono::seconds(kSlowRetrySec);
+                return false;
+            case RecReply::Rejected: {
+                string msg = "[records] server rejected a request (HTTP " + to_string(r.status) +
+                             "): " + r.text + "; retrying in " + to_string(kSlowRetrySec) + "s";
+                logWarning("anchorbolt") << msg;
+                eventLog(logDir, msg);
+                retryAt = chrono::steady_clock::now() + chrono::seconds(kSlowRetrySec);
+                return false;
+            }
+            case RecReply::Retry:
+                return false;   // next poll cycle
+            }
+            return false;
+        }
+
+        bool readBlob(uint64_t seq, string& out) {
+            ifstream in(spool.blobPath(seq), ios::binary);
+            if (!in) return false;
+            out.assign(istreambuf_iterator<char>(in), istreambuf_iterator<char>());
+            return !out.empty();
+        }
+
+        // Take the server's position as the truth: it may be ahead of what we
+        // saved (our position is saved lazily) or behind it (its data folder
+        // was restored from an older copy: what we still have goes again).
+        void applyServerView(const RecReply& r, const string& id) {
+            if (*r.spool != id) return;   // answer for an identity we no longer use
+            uint64_t last = spool.lastSeq();
+            if (r.seq > last) {
+                string msg = "[records] the fleet server holds records up to " + to_string(r.seq) +
+                             " of this spool, more than were made here (" + to_string(last) +
+                             "; the spool was restored or reset?): starting a new spool identity";
+                logWarning("anchorbolt") << msg;
+                eventLog(logDir, msg);
+                spool.newId();
+                done.clear();
+                acked = 0;
+                ackedSnap = 0;
+                return;
+            }
+            if (r.seq < acked) {
+                uint64_t from = spool.from();
+                string msg = "[records] the fleet server holds records only up to " + to_string(r.seq) +
+                             " (it had confirmed " + to_string(acked) + "); " +
+                             (from <= r.seq + 1
+                                  ? "sending again from " + to_string(r.seq + 1)
+                                  : "this machine still has them from " + to_string(from) +
+                                        " (" + to_string(from - r.seq - 1) + " are gone)");
+                logWarning("anchorbolt") << msg;
+                eventLog(logDir, msg);
+            }
+            if (!r.refused.empty()) {
+                eventLog(logDir, "[records] the fleet server refused " + to_string(r.refused.size()) +
+                                 " record(s) (see its log); not sent again");
+            }
+            done = r.ahead;
+            if (r.seq > 0) done.add(1, r.seq);
+            acked = r.seq;
+            ackedSnap = acked;
+            spool.settle(acked);
         }
 
         // One log batch, alternating the two sources while both have work,
@@ -1302,36 +1921,50 @@ private:
                 lock_guard<mutex> lock(mu);
                 cursorSnap = std::move(snap);
             }
+            maybeSave();
+        }
+
+        // The lazy save of the log cursor and the spool's confirmed position.
+        void maybeSave() {
             auto now = chrono::steady_clock::now();
-            if ((appShip.dirty() || supShip.dirty()) &&
+            if ((appShip.dirty() || supShip.dirty() || ackedSnap != spool.savedAcked()) &&
                 now - lastCursorSave >= chrono::seconds(60)) {
                 lastCursorSave = now;
                 saveCursor(false);
             }
         }
 
-        // Exit: the remaining alerts in order, then one last round of logs (the
-        // shutdown lines), each request bounded by what is left of the budget.
-        // Heartbeat and images are not worth the wait any more.
+        // Exit: the live records (the final events) first, then one last
+        // round of logs (the shutdown lines), each request bounded by what is
+        // left of the budget. The backlog stays in the spool for next time.
         void drain(unique_lock<mutex>& lock) {
-            hb.reset();
-            thumb.reset();
-            images.clear();
             pruneDays = 0;
             logsDue = true;
+            recordsDue = false;
+            recActive = true;
+            appShip.nudge();
+            supShip.nudge();
+            logsDue = false;
+            curAppLog = appLogFile;
             auto left = [&]() -> long {
                 auto ms = chrono::duration_cast<chrono::milliseconds>(
                     deadline - chrono::steady_clock::now()).count();
                 return ms <= 0 ? 0 : (long)min<int64_t>((ms + 999) / 1000, ServerPush::kTimeoutSec);
             };
-            for (long sec; (sec = left()) > 0 && hasWork();) {
+            lock.unlock();
+            for (long sec; (sec = left()) > 0;) {
                 push.setTimeout(sec);
-                step(lock);
+                if (recordStep(true)) continue;
+                recActive = false;
+                if (!(appShip.pending() || supShip.pending())) break;
+                shipLogStep(curAppLog);
             }
+            lock.lock();
         }
 
-        // Write the latest cursor snapshot. `final` (the exiting loop thread,
-        // after an overrun drain) closes the file to this thread for good.
+        // Write the latest cursor snapshot and the spool's confirmed position.
+        // `final` (the exiting loop thread, after an overrun drain) closes the
+        // files to this thread for good.
         void saveCursor(bool final) {
             lock_guard<mutex> slock(saveMu);
             if (cursorClosed) return;
@@ -1341,6 +1974,7 @@ private:
                 lock_guard<mutex> lock(mu);
                 snap = cursorSnap;
             }
+            spool.save(ackedSnap);
             // Atomic (never a half-written cursor). On failure the cursor stays
             // dirty and the next save retries it.
             if (!fileutil::writeAtomic(cursorPath, snap.dump() + "\n")) {
@@ -1361,16 +1995,15 @@ private:
             }
         }
 
+        static constexpr int kMaxBacklogPerCycle = 50;
+        static constexpr int kSlowRetrySec = 60;
+
         const fs::path logDir, cursorPath;
 
         // --- guarded by mu (loop <-> sender) ---
         mutex mu;
         condition_variable cv;
-        optional<Json> hb;
-        optional<vector<unsigned char>> thumb;
-        vector<pair<string, vector<unsigned char>>> images;  // latest per name, in order
-        deque<Alert> alerts;
-        bool alertsDropping = false;   // overflow warned; re-armed once the queue empties
+        bool recordsDue = false;       // a record was added: send
         bool logsDue = false;
         string appLogFile;
         int pruneDays = 0;             // > 0: prune requested
@@ -1385,11 +2018,23 @@ private:
         bool cursorClosed = false;
         bool cursorSaveFailing = false;
 
+        // --- thread-safe on its own ---
+        RecordSpool spool;
+        atomic<uint64_t> ackedSnap{0}; // acked, for the saver
+
         // --- sender thread only ---
         ServerPush push;
         LogShipper appShip, supShip;
         bool nextApp = true;
-        chrono::steady_clock::time_point lastCursorSave;
+        string curAppLog;              // appLogFile as of this step
+        chrono::steady_clock::time_point lastCursorSave, lastCapCheck;
+        bool recActive = false;        // records may have work this cycle
+        int backlogBudget = 0;         // backlog requests left this cycle
+        bool logTurn = false;          // logs' turn against the backlog
+        chrono::steady_clock::time_point retryAt{};   // no record request before this
+        records::RangeSet done;        // seqs the server holds (its last reply)
+        uint64_t acked = 0;            // ...every seq up to this one
+        bool refusedWarned = false, mismatchWarned = false;
     };
 
     shared_ptr<Core> core_;
@@ -1783,6 +2428,8 @@ bool parseArgs(const vector<string>& args, StartOptions& opt) {
         else if (a == "--grace")    { auto v = next("--grace");    if (!v) return false; opt.graceSec = stoi(*v); }
         else if (a == "--watchdog-timeout") { auto v = next("--watchdog-timeout"); if (!v) return false; opt.watchdogTimeoutSec = stoi(*v); }
         else if (a == "--log-keep") { auto v = next("--log-keep"); if (!v) return false; opt.logKeepDays = stoi(*v); }
+        else if (a == "--spool-keep") { auto v = next("--spool-keep"); if (!v) return false; opt.spoolKeepDays = stoi(*v); }
+        else if (a == "--spool-max-mb") { auto v = next("--spool-max-mb"); if (!v) return false; opt.spoolMaxMB = stoi(*v); }
         else if (a == "--server")   { auto v = next("--server");   if (!v) return false; opt.serverUrl = *v; }
         else if (a == "--no-server") { opt.noServer = true; }
         else if (a == "--token")    { auto v = next("--token");    if (!v) return false; opt.token = *v; }
@@ -1952,6 +2599,11 @@ bool loadConfig(const fs::path& path, StartOptions& opt) {
         auto& l = c["log"];
         opt.logDir      = l.value("dir", opt.logDir);
         opt.logKeepDays = l.value("keepDays", opt.logKeepDays);
+    }
+    if (c.contains("spool") && c["spool"].is_object()) {
+        auto& sp = c["spool"];
+        opt.spoolKeepDays = sp.value("keepDays", opt.spoolKeepDays);
+        opt.spoolMaxMB    = sp.value("maxMB", opt.spoolMaxMB);
     }
     if (c.contains("thumb") && c["thumb"].is_object()) {
         auto& t = c["thumb"];
@@ -2584,6 +3236,10 @@ static void printConfigTemplate() {
         "  // \"thumb\": { \"interval\": 30 },\n"
         "  // \"noScreenshots\": false,\n"
         "\n"
+        "  // While the fleet server is unreachable, heartbeats, events and images wait\n"
+        "  // in a spool and are sent later: at most keepDays old and maxMB in total.\n"
+        "  // \"spool\": { \"keepDays\": 3, \"maxMB\": 500 },\n"
+        "\n"
         "  // Restart the app if it stops answering the health check for this long, in\n"
         "  // seconds (0 = only restart when the process actually exits).\n"
         "  \"watchdogTimeout\": 10,\n"
@@ -3085,14 +3741,14 @@ int cmdStart(const vector<string>& args) {
                                                {"quality", opt.thumbQuality}})) {
                             if (t->contains("data") && (*t)["data"].is_string()) {
                                 auto jpg = b64decode((*t)["data"].get<string>());
-                                if (!jpg.empty()) push->thumbnail(std::move(jpg));
+                                if (!jpg.empty()) push->thumbnail(jpg);
                             }
                         }
                         for (const auto& n : imageNames) {
                             if (auto t = callTool(cli, "tc_get_status_image", {{"name", n}})) {
                                 if (t->contains("data") && (*t)["data"].is_string()) {
                                     auto jpg = b64decode((*t)["data"].get<string>());
-                                    if (!jpg.empty()) push->image(n, std::move(jpg));
+                                    if (!jpg.empty()) push->image(n, jpg);
                                 }
                             }
                         }
@@ -3115,9 +3771,17 @@ int cmdStart(const vector<string>& args) {
                         break;
                     }
                 }
-                // A missing endpoint still permits logs, events and remote restart.
-                // After health has answered, silence must age out at the fleet server.
-                if (!healthy) sendHeartbeat({{"pid", proc.pid}});
+                // A heartbeat every cycle no matter what: the server's "venue
+                // connected" is that something arrives, and "app healthy" is
+                // what the heartbeat says. Before the first healthy reply (or
+                // with no health endpoint at all) it carries just the pid; once
+                // the app has answered, a miss reports it as not responding.
+                if (!healthy) {
+                    sendHeartbeat({{"pid", proc.pid}});
+                } else {
+                    int silentSec = (int)chrono::duration_cast<chrono::seconds>(now - lastOkAt).count();
+                    sendHeartbeat({{"pid", proc.pid}, {"responding", false}, {"silentSec", silentSec}});
+                }
             }
 
             // Recheck exit after polling: a child that died during the grace must

@@ -1,10 +1,12 @@
 // =============================================================================
 // anchorbolt serve — fleet server
 //
-// Phase 0: the observation surface. Agents (`anchorbolt start --server`) push
-//   POST /api/heartbeat        health JSON  {"app": "<id>", ...get_health fields}
+// The observation surface. Agents (`anchorbolt start --server`) push records
+// (record protocol 3, see Records.h)
+//   POST /api/records/<id>     heartbeats and events, batched JSON
 //   POST /api/thumb/<id>       raw JPEG bytes (image/jpeg body, no base64)
-// and the browser reads
+//   POST /api/image/<id>/<n>   the same for a named status image
+// plus their logs (POST /api/log/<id>), and the browser reads
 //   GET  /                     thumbnail-wall dashboard (polls /api/apps)
 //   GET  /api/apps             all known apps + latest health + freshness
 //   GET  /api/thumb/<id>       latest JPEG
@@ -45,6 +47,7 @@
 #include "Sink.h"
 #include "JsonSafe.h"
 #include "FileUtil.h"
+#include "Records.h"
 #include "Version.h"
 #include <tcxCurl.h>    // sink test button: one direct delivery, outcome reported
 
@@ -91,7 +94,9 @@ struct ServeOptions {
                               // independent of any app's local --log-keep
     bool   autoApprove = false;  // execute mutating /mcp calls directly (no queue)
     int    approvalTtlSec = 900; // pending approvals expire after this
-    int    offlineAfterSec = 60;  // heartbeat silence before offline (event + red dot)
+    int    offlineAfterSec = 60;  // venue silence before offline (event + red dot)
+    int    notifyWithinSec = 600; // events older than this when they arrive are
+                                  // stored only (one summary per resend burst)
     string bindAddr;          // IPv4 address to listen on; empty = all interfaces
     bool   requireAuth = false; // never fall back to the open dashboard
 };
@@ -99,6 +104,7 @@ struct ServeOptions {
 struct ImageSlot {
     vector<unsigned char> jpeg;
     uint64_t seq = 0;
+    int64_t  atMs = 0;     // record time of jpeg (the newest one wins)
 };
 
 // Recent log lines held in memory for the UI (full history lives on disk).
@@ -111,15 +117,22 @@ struct LogLine {
 };
 
 struct AppState {
-    Json     health;                                // last heartbeat payload
+    Json     health;                                // newest heartbeat payload (by record time)
+    int64_t  healthMs = 0;                          // its record time (unix ms)
+    // "Alive time": the newest record time from this venue, of any kind. Only
+    // a newer record moves it, so a resent backlog never makes an app look
+    // online. lastSeen is the same instant on the steady clock (offline check).
     chrono::steady_clock::time_point lastSeen{};
-    int64_t  lastSeenUnix = 0;                      // wall-clock last report (0 = never); persisted
+    int64_t  lastSeenUnix = 0;                      // alive time, unix s (0 = never); persisted
+    int64_t  aliveMs = 0;                           // alive time, unix ms
+    int      clockSkewSec = 0;                      // venue clock minus ours, last request
     bool     hidden = false;                        // hidden from the wall (restorable)
     bool     notifiedOffline = false;               // offline state (red dot; may be quiet)
     bool     offlineQuiet = false;                  // this offline followed a clean stop
     int64_t  lastStopUnix = 0;                      // last clean 'stop' event; persisted
-    vector<unsigned char> thumb;                    // latest JPEG
-    uint64_t thumbSeq = 0;                          // bumped per upload (cache busting)
+    vector<unsigned char> thumb;                    // newest JPEG (by record time)
+    int64_t  thumbMs = 0;                           // its record time (unix ms)
+    uint64_t thumbSeq = 0;                          // bumped per change (cache busting)
     map<string, ImageSlot> images;                  // custom statusImage uploads
     deque<LogLine> logs;                            // ring buffer, newest last
     uint64_t nextLogSeq = 1;
@@ -127,6 +140,12 @@ struct AppState {
     deque<LogLine> alerts;                          // app-raised operator alerts
     uint64_t nextAlertSeq = 1;
     int unackedAlerts = 0;                          // wall badge; Clear resets
+    // Events that arrived too old to notify one by one (a resend after a
+    // connection gap): counted per event, one summary once the burst ends.
+    map<string, int> lateEvents;
+    int64_t lateFirstMs = 0, lateLastMs = 0;        // record time range of the burst
+    chrono::steady_clock::time_point lateArrived{}; // last late event's arrival
+    bool oldShapeWarned = false;                    // an older start was told once
 
     // Live view: latest frame pushed by the agent, plus lifecycle bookkeeping.
     // The stream is driven implicitly by GET /api/live polling — no explicit
@@ -396,6 +415,360 @@ void preloadAppLogs(const fs::path& dataDir, const string& id, AppState& st) {
     }
 }
 
+// ---- record ingest (protocol 3, see Records.h) ----------------------------
+// Heartbeats, events, thumbnails and status images all come in as records
+// and go through ingestRecords: correct the time, write, acknowledge,
+// advance the alive time, decide on notifications.
+//
+// Time: the venue stamps each record when it is made (`at`) and each request
+// when it is sent (`sentAt`), both on its own clock. Only the difference is
+// used: a record happened (sentAt - at) before the request left, so its time
+// here is arrival - (sentAt - at), never later than the arrival. A venue clock
+// that is off therefore does not move stored times; the difference between
+// sentAt and arrival is shown on the dashboard instead.
+//
+// Dedup is by (spool, seq), persisted per app in recpos.json next to the data
+// (it survives a restart and travels with a backup of the app's folder). A
+// record is acknowledged only once it is on disk; a write failure answers 507
+// with what was stored, and the venue sends the rest again.
+
+int g_notifyWithinSec = 600;
+
+struct RecIngest {
+    mutex m;
+    bool loaded = false;               // recpos.json read this session
+    bool writeFailing = false;         // last write failed (logged once)
+    string spool;                      // the venue spool these seqs belong to
+    records::RangeSet have;            // seqs stored (or refused for good)
+};
+map<string, shared_ptr<RecIngest>> g_recIngest;
+mutex g_recIngestMutex;
+
+shared_ptr<RecIngest> recIngestFor(const string& id) {
+    lock_guard<mutex> lock(g_recIngestMutex);
+    auto& p = g_recIngest[id];
+    if (!p) p = make_shared<RecIngest>();
+    return p;
+}
+
+fs::path recPosPath(const fs::path& dataDir, const string& id) {
+    return appContentDir(dataDir, id) / "recpos.json";
+}
+
+// Caller holds ing.m.
+void loadRecPos(const fs::path& dataDir, const string& id, RecIngest& ing) {
+    if (ing.loaded) return;
+    ing.loaded = true;
+    fs::path p = recPosPath(dataDir, id);
+    ifstream in(p);
+    if (!in) return;   // never stored: everything the venue sends is new
+    Json j = Json::parse(in, nullptr, false);
+    if (!j.is_object()) {
+        logWarning("anchorbolt") << "record position file " << p.string()
+                                 << " is unreadable; records from '" << id
+                                 << "' are taken as new (resends may be stored twice)";
+        return;
+    }
+    ing.spool = jsafe::str(j, "spool");
+    ing.have = records::RangeSet::fromJson(j.contains("have") ? j["have"] : Json());
+}
+
+bool saveRecPos(const fs::path& dataDir, const string& id, const RecIngest& ing) {
+    Json j = {{"spool", ing.spool}, {"have", ing.have.toJson()}};
+    return fileutil::writeAtomic(recPosPath(dataDir, id), j.dump() + "\n");
+}
+
+int64_t nowUnixMs() {
+    return chrono::duration_cast<chrono::milliseconds>(
+        chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// Server-local time of a unix-ms instant (file names and stored "at").
+string localStampMs(int64_t ms, const char* fmt) {
+    time_t t = (time_t)(ms / 1000);
+    tm local{};
+#ifdef _WIN32
+    localtime_s(&local, &t);
+#else
+    localtime_r(&t, &local);
+#endif
+    char buf[40];
+    size_t n = strftime(buf, sizeof(buf), fmt, &local);
+    return string(buf, n);
+}
+
+// One JSONL row; venue text can carry invalid UTF-8 (U+FFFD, never a throw).
+string dumpSafeRow(const Json& j) {
+    return j.dump(-1, ' ', false, Json::error_handler_t::replace) + "\n";
+}
+
+struct InRecord {
+    uint64_t seq = 0;
+    int64_t  atMs = 0;               // when the venue made it (venue clock)
+    string   kind;                   // heartbeat | event | thumb | image
+    Json     data;                   // heartbeat: health; event: {event, text}
+    string   name;                   // image: status image name
+    const string* jpeg = nullptr;    // thumb / image: the body
+};
+
+// Most serious first; picks the event type a late-events summary goes out as.
+int eventRank(const string& ev) {
+    static const char* const order[] = {"down", "restart", "alert", "update", "up", "stop"};
+    for (int i = 0; i < 6; ++i) if (ev == order[i]) return i;
+    return 6;
+}
+
+struct IngestReply {
+    int  status = 200;
+    Json body;
+};
+
+IngestReply ingestRecords(const fs::path& dataDir, const string& id, const string& spool,
+                          uint64_t from, int64_t sentAtMs, vector<InRecord>& recs) {
+    const int64_t arrival = nowUnixMs();
+    const auto steadyNow = chrono::steady_clock::now();
+    const fs::path dir = appContentDir(dataDir, id);
+
+    // One app's records are serialized here; g_appsMutex is taken only for
+    // the in-memory state, never across the disk work.
+    auto ing = recIngestFor(id);
+    lock_guard<mutex> ingLock(ing->m);
+    loadRecPos(dataDir, id, *ing);
+    bool posDirty = false;
+    if (ing->spool != spool) {
+        if (!ing->spool.empty())
+            logNotice("anchorbolt") << "'" << id << "' sends records from a new spool (" << spool
+                                    << ", was " << ing->spool << "); its sequence starts over";
+        ing->spool = spool;
+        ing->have.clear();
+        posDirty = true;
+    }
+    // Seqs below `from` are gone from the venue: nothing more will come for
+    // them, so count them as settled (keeps the set one range).
+    if (from > 1 && ing->have.contiguous() + 1 < from) {
+        uint64_t c = ing->have.contiguous();
+        if (c > 0)
+            logWarning("anchorbolt") << "'" << id << "': records " << c + 1 << ".." << from - 1
+                                     << " are not stored here and no longer on the venue";
+        ing->have.add(1, from - 1);
+        posDirty = true;
+    }
+
+    struct Todo { InRecord* r; int64_t t; };
+    vector<Todo> todo;
+    vector<uint64_t> refused;
+    records::RangeSet batch;   // seqs taken from this request (a seq twice = once)
+    for (auto& r : recs) {
+        if (r.seq == 0 || ing->have.contains(r.seq) || batch.contains(r.seq)) continue;
+        batch.add(r.seq);
+        int64_t t = arrival - max<int64_t>(0, sentAtMs - r.atMs);
+        string why;
+        if (r.kind == "heartbeat") {
+            if (!r.data.is_object()) why = "heartbeat without a health object";
+        } else if (r.kind == "event") {
+            if (jsafe::str(r.data, "text").empty()) why = "event without text";
+        } else if (r.kind == "thumb" || r.kind == "image") {
+            if (!r.jpeg || r.jpeg->empty()) why = "empty image";
+            else if (r.jpeg->size() > kMaxImageBytes)
+                why = to_string(r.jpeg->size()) + " bytes exceeds the " +
+                      to_string(kMaxImageBytes) + " byte limit";
+            else if (r.kind == "image") {
+                lock_guard<mutex> lock(g_appsMutex);
+                auto& st = g_apps[id];
+                if (!st.images.count(r.name) && st.images.size() >= kMaxImagesPerApp)
+                    why = "the app already has " + to_string(kMaxImagesPerApp) + " named images";
+            }
+        } else {
+            why = "unknown kind '" + r.kind + "'";
+        }
+        if (!why.empty()) {
+            // Never acceptable: settled as refused so the venue moves on.
+            logWarning("anchorbolt") << "record " << r.seq << " (" << r.kind << ") from '" << id
+                                     << "' refused: " << why;
+            refused.push_back(r.seq);
+            continue;
+        }
+        todo.push_back({&r, t});
+    }
+
+    // Rows per daily file (named by the corrected time), then the images.
+    map<fs::path, pair<string, vector<uint64_t>>> rows;
+    vector<Todo> images;
+    for (auto& d : todo) {
+        const InRecord& r = *d.r;
+        string at = localStampMs(d.t, "%Y-%m-%dT%H:%M:%S");
+        string day = localStampMs(d.t, "%Y-%m-%d");
+        if (r.kind == "heartbeat") {
+            auto& g = rows[dir / ("heartbeat-" + day + ".jsonl")];
+            g.first += dumpSafeRow(Json{{"at", at}, {"seq", r.seq}, {"health", r.data}});
+            g.second.push_back(r.seq);
+        } else if (r.kind == "event") {
+            auto& g = rows[dir / ("alert-" + day + ".jsonl")];
+            g.first += dumpSafeRow(Json{{"at", at}, {"seq", r.seq},
+                                        {"event", jsafe::str(r.data, "event", "alert")},
+                                        {"text", jsafe::str(r.data, "text")}});
+            g.second.push_back(r.seq);
+        } else {
+            images.push_back(d);
+        }
+    }
+    records::RangeSet stored;
+    bool failed = false;
+    auto writeFailed = [&](const fs::path& p) {
+        failed = true;
+        if (!ing->writeFailing) {
+            ing->writeFailing = true;
+            logError("anchorbolt") << "records from '" << id << "' NOT stored: cannot write "
+                                   << p.string() << " (disk full or not writable);"
+                                   << " the venue keeps them and sends them again";
+        }
+    };
+    error_code ec;
+    fs::create_directories(dir, ec);
+    for (auto& [path, g] : rows) {
+        if (!fileutil::appendDurable(path, g.first)) { writeFailed(path); break; }
+        for (uint64_t s : g.second) stored.add(s);
+    }
+    // Images: a frame byte-identical to the newest one we hold and newer than
+    // it is a static screen; it is acknowledged without a new file (the
+    // scrubber holds the previous frame across the gap). Older frames (a
+    // backlog) are always written.
+    for (auto& d : images) {
+        if (failed) break;
+        const InRecord& r = *d.r;
+        bool dup = false;
+        {
+            lock_guard<mutex> lock(g_appsMutex);
+            auto& st = g_apps[id];
+            const vector<unsigned char>* last = &st.thumb;
+            int64_t lastMs = st.thumbMs;
+            if (r.kind == "image") {
+                auto it = st.images.find(r.name);
+                last = it != st.images.end() ? &it->second.jpeg : nullptr;
+                lastMs = it != st.images.end() ? it->second.atMs : 0;
+            }
+            dup = last && d.t >= lastMs && last->size() == r.jpeg->size() &&
+                  memcmp(last->data(), r.jpeg->data(), r.jpeg->size()) == 0;
+        }
+        if (!dup) {
+            fs::path idir = r.kind == "thumb" ? dir / "thumbs" : dir / "images" / r.name;
+            fs::create_directories(idir, ec);
+            fs::path p = idir / (localStampMs(d.t, "%Y%m%d-%H%M%S") + ".jpg");
+            if (!fileutil::writeAtomic(p, *r.jpeg)) { writeFailed(p); break; }
+        }
+        stored.add(r.seq);
+    }
+    if (!failed && ing->writeFailing) {
+        ing->writeFailing = false;
+        logNotice("anchorbolt") << "records from '" << id << "' are being stored again";
+    }
+    for (auto& x : stored.r) ing->have.add(x.first, x.second);
+    for (uint64_t s : refused) ing->have.add(s);
+    if (!stored.r.empty() || !refused.empty()) posDirty = true;
+    // The records are on disk, so they are acknowledged even if the position
+    // file cannot be written: a stale position costs duplicates, never loss.
+    if (posDirty && !saveRecPos(dataDir, id, *ing))
+        logWarning("anchorbolt") << "could not write " << recPosPath(dataDir, id).string();
+
+    // In-memory state and notifications for what was stored.
+    vector<pair<string, string>> notifyNow;   // (event, text)
+    {
+        lock_guard<mutex> lock(g_appsMutex);
+        auto& st = g_apps[id];
+        preloadAppLogs(dataDir, id, st);   // seed the log ring on first contact
+        if (sentAtMs > 0) st.clockSkewSec = (int)((sentAtMs - arrival) / 1000);
+        for (auto& d : todo) {
+            const InRecord& r = *d.r;
+            if (!stored.contains(r.seq)) continue;
+            if (d.t > st.aliveMs) {
+                st.aliveMs = d.t;
+                st.lastSeenUnix = d.t / 1000;
+                st.lastSeen = steadyNow - chrono::milliseconds(arrival - d.t);
+            }
+            if (r.kind == "heartbeat") {
+                if (d.t >= st.healthMs) { st.health = r.data; st.healthMs = d.t; }
+            } else if (r.kind == "thumb") {
+                if (d.t >= st.thumbMs) {
+                    if (st.thumb.size() != r.jpeg->size() ||
+                        memcmp(st.thumb.data(), r.jpeg->data(), r.jpeg->size()) != 0) {
+                        st.thumb.assign(r.jpeg->begin(), r.jpeg->end());
+                        ++st.thumbSeq;
+                    }
+                    st.thumbMs = d.t;
+                }
+            } else if (r.kind == "image") {
+                auto& slot = st.images[r.name];
+                if (d.t >= slot.atMs) {
+                    if (slot.jpeg.size() != r.jpeg->size() ||
+                        memcmp(slot.jpeg.data(), r.jpeg->data(), r.jpeg->size()) != 0) {
+                        slot.jpeg.assign(r.jpeg->begin(), r.jpeg->end());
+                        ++slot.seq;
+                    }
+                    slot.atMs = d.t;
+                }
+            } else {   // event
+                // LogLine.src carries the event type (restart/up/down/update/
+                // stop/alert). Only incidents bump the wall badge — recoveries
+                // and clean stops are list-only, or a normal day would glow red.
+                string ev = jsafe::str(r.data, "event", "alert");
+                string text = jsafe::str(r.data, "text");
+                st.alerts.push_back(LogLine{st.nextAlertSeq++,
+                                            localStampMs(d.t, "%Y-%m-%dT%H:%M:%S"), ev, text});
+                if (st.alerts.size() > 100) st.alerts.pop_front();
+                if (ev == "restart" || ev == "down" || ev == "alert") ++st.unackedAlerts;
+                // A clean 'stop' announces the silence that follows: remember
+                // it so the offline watcher can tell a planned shutdown from
+                // a power cut.
+                if (ev == "stop") st.lastStopUnix = max(st.lastStopUnix, d.t / 1000);
+                if (arrival - d.t <= (int64_t)g_notifyWithinSec * 1000) {
+                    notifyNow.push_back({ev, text});
+                } else {
+                    // Too old to page about: counted into one summary per burst.
+                    if (st.lateEvents.empty() || d.t < st.lateFirstMs) st.lateFirstMs = d.t;
+                    if (st.lateEvents.empty() || d.t > st.lateLastMs) st.lateLastMs = d.t;
+                    ++st.lateEvents[ev];
+                    st.lateArrived = steadyNow;
+                }
+            }
+        }
+    }
+    // Fan out to serve-side sinks too (fleet-wide notify config); the app's
+    // own sinks fire independently — both configured = both deliver.
+    for (auto& [ev, text] : notifyNow) serveNotify(dataDir, id, ev, text);
+
+    IngestReply out;
+    out.status = failed ? 507 : 200;
+    out.body = {{"ok", !failed}, {"proto", records::kProto}, {"spool", ing->spool},
+                {"seq", ing->have.contiguous()}, {"ahead", ing->have.aheadJson()}};
+    if (!refused.empty()) out.body["refused"] = refused;
+    if (failed) out.body["error"] = "the server could not store every record";
+    return out;
+}
+
+// Late events of one app as a single notification, once its burst is over
+// (nothing late for kLateQuietSec). Caller holds g_appsMutex; returns
+// (event, text) or an empty event when there is nothing to send yet.
+constexpr int kLateQuietSec = 10;
+
+pair<string, string> takeLateSummary(AppState& st, chrono::steady_clock::time_point now) {
+    if (st.lateEvents.empty() || now - st.lateArrived < chrono::seconds(kLateQuietSec))
+        return {};
+    int total = 0;
+    string worst, parts;
+    for (auto& [ev, n] : st.lateEvents) {
+        total += n;
+        if (worst.empty() || eventRank(ev) < eventRank(worst)) worst = ev;
+        parts += (parts.empty() ? "" : ", ") + to_string(n) + " " + ev;
+    }
+    string text = to_string(total) + (total == 1 ? " event" : " events") + " from " +
+                  localStampMs(st.lateFirstMs, "%Y-%m-%d %H:%M") + " to " +
+                  localStampMs(st.lateLastMs, "%Y-%m-%d %H:%M") +
+                  " arrived late (sent again after a connection gap) and were stored"
+                  " without notifying: " + parts;
+    st.lateEvents.clear();
+    return {worst, text};
+}
+
 // The health cache: id -> {lastSeen (unix), health}. Persisting it lets the
 // wall survive a serve restart — apps come back as offline cards (with their
 // last screenshot + last-seen) so history stays browsable. Pure machine state
@@ -425,6 +798,8 @@ void flushAppRegistry(const fs::path& dataDir) {
 // Load the registry at startup: recreate each app as an offline entry with its
 // last-seen reconstructed (so ageSec shows the real staleness) and its newest
 // stored thumbnail loaded for the card. Live reports then update them in place.
+int64_t parseStampName(const string& n);  // below
+
 void loadAppRegistry(const fs::path& dataDir) {
     ifstream in(appsRegistryPath(dataDir));
     if (!in) return;
@@ -449,9 +824,11 @@ void loadAppRegistry(const fs::path& dataDir) {
         if (!hidden && !agentIds.count(id)) continue;   // revoked & not hidden -> drop
         auto& st = g_apps[id];
         st.lastSeenUnix = e.value("lastSeen", (int64_t)0);
+        st.aliveMs = st.lastSeenUnix * 1000;
         st.lastStopUnix = e.value("lastStop", (int64_t)0);
         st.hidden = hidden;
         st.health = e.value("health", Json::object());
+        st.healthMs = st.aliveMs;
         int64_t age = nowUnix - st.lastSeenUnix;
         if (st.lastSeenUnix > 0 && age >= 0)
             st.lastSeen = nowSteady - chrono::seconds(age);   // real offline duration
@@ -467,6 +844,7 @@ void loadAppRegistry(const fs::path& dataDir) {
             ifstream tin(latest, ios::binary);
             string data((istreambuf_iterator<char>(tin)), istreambuf_iterator<char>());
             st.thumb.assign(data.begin(), data.end());
+            st.thumbMs = parseStampName(latestName) * 1000;
             st.thumbSeq = 1;
         }
     }
@@ -516,11 +894,13 @@ void loadKnownAgents(const fs::path& dataDir) {
         int64_t ts = parseStampName(latestName);
         if (ts > 0 && ts <= nowUnix) {
             st.lastSeenUnix = ts;
+            st.aliveMs = ts * 1000;
             st.lastSeen = nowSteady - chrono::seconds(nowUnix - ts);
         }
         ifstream tin(latest, ios::binary);
         string data((istreambuf_iterator<char>(tin)), istreambuf_iterator<char>());
         st.thumb.assign(data.begin(), data.end());
+        st.thumbMs = ts * 1000;
         st.thumbSeq = 1;
     }
     // Hidden is admin-set config: stamp it onto (or create) the entries.
@@ -830,6 +1210,7 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
         else if (a == "--auto-approve")      { opt.autoApprove = true; }
         else if (a == "--approval-ttl")      { auto v = next("--approval-ttl"); if (!v) return false; opt.approvalTtlSec = stoi(*v); }
         else if (a == "--offline-after")     { auto v = next("--offline-after"); if (!v) return false; opt.offlineAfterSec = stoi(*v); }
+        else if (a == "--notify-within")     { auto v = next("--notify-within"); if (!v) return false; opt.notifyWithinSec = stoi(*v); }
         else if (a == "--require-auth")      { opt.requireAuth = true; }
         else if (a == "--bind") {
             auto v = next("--bind"); if (!v) return false;
@@ -1114,7 +1495,7 @@ Json fleetToolsList() {
     Json appArg = Json{{"app", {{"type", "string"}, {"description", "App id as shown by list_apps"}}}};
     Json tools = Json::array();
     tools.push_back(tool("list_apps",
-        "All apps this fleet server knows: id, live (agent WS connected), seconds since last heartbeat, unacked incident count, and the latest health snapshot (fps, uptime, memory, git commit).",
+        "All apps this fleet server knows: id, live (agent WS connected), seconds since the venue last reported, unacked incident count, and the latest health snapshot (fps, uptime, memory, git commit).",
         Json::object(), Json::array()));
     tools.push_back(tool("search_logs",
         "Case-insensitive substring search over an app's stored log lines (app log + supervisor events), newest day first. Great for 'what happened last night': try queries like ERROR, unresponsive, restarting, [update].",
@@ -2170,10 +2551,30 @@ function lastSeenStamp(ageSec) {
 
 // Detail view: the absolute last-seen matters (until when was it visible), so
 // show the timestamp with the relative age in parens.
+// "clock is N min ahead/behind": the venue's clock against the server's, as
+// seen on its last request (only reported from 30 s on). Stored times do not
+// depend on it; it is shown so someone fixes the machine's time sync.
+function skewNote(app) {
+  const s = app.clockSkewSec || 0;
+  if (!s) return '';
+  const a = Math.abs(s);
+  const amount = a < 120 ? a + ' s' : Math.round(a / 60) + ' min';
+  return 'clock ' + amount + (s > 0 ? ' ahead' : ' behind');
+}
+
+// A hung app: the venue still reports (every poll), with responding=false.
+function hangNote(app) {
+  const h = app.health || {};
+  return h.responding === false
+    ? 'app not responding' + (h.silentSec ? ' (' + h.silentSec + ' s)' : '') : '';
+}
+
 function statsLine(app) {
   if (!app.reported) return 'waiting for first report';
   const h = app.health || {};
   const parts = [];
+  if (hangNote(app)) parts.push(hangNote(app));
+  if (skewNote(app)) parts.push(skewNote(app));
   if (h.fps !== undefined) parts.push(h.fps.toFixed(0) + ' fps');
   if (h.width) parts.push(h.width + 'x' + h.height);
   if (h.uptimeSec !== undefined) parts.push('up ' + fmtUptime(h.uptimeSec));
@@ -2189,6 +2590,8 @@ function wallStats(app) {
   const parts = [];
   if (h.uptimeSec !== undefined) parts.push('up ' + fmtUptime(h.uptimeSec));
   if (app.offline) parts.push('last seen ' + fmtAgo(app.ageSec) + ' ago');
+  if (hangNote(app)) parts.push(hangNote(app));
+  if (skewNote(app)) parts.push(skewNote(app));
   return parts.join(' · ');
 }
 
@@ -4311,108 +4714,121 @@ int cmdServe(const vector<string>& args) {
         res.set_content(kNotifyHelpHtml, "text/html");
     });
 
-    // Agent push: health JSON. Body = get_health result + {"app": "<id>"}.
-    svr.Post("/api/heartbeat", [dataDir, authOk](const httplib::Request& req, httplib::Response& res) {
-        // The bearer token names its app (hash reverse-lookup), so the caller is
-        // authenticated before the body is parsed.
-        string bearer = req.get_header_value("Authorization");
-        optional<string> tokenApp = bearer.rfind("Bearer ", 0) == 0
-            ? token::resolveAgent(dataDir.string(), bearer.substr(7)) : nullopt;
-        if (!tokenApp) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
+    // An agent from before record protocol 3 (`anchorbolt start` of another
+    // version): refuse with a body that says what to do, and log it once per
+    // app so the server side sees it too.
+    auto oldShape = [dataDir](const httplib::Request& req, httplib::Response& res, string id) {
+        if (id.empty()) {
+            string bearer = req.get_header_value("Authorization");
+            if (bearer.rfind("Bearer ", 0) == 0)
+                id = token::resolveAgent(dataDir.string(), bearer.substr(7)).value_or("");
+        }
+        if (validAppId(id)) {
+            bool first = false;
+            {
+                lock_guard<mutex> lock(g_appsMutex);
+                auto it = g_apps.find(id);
+                if (it != g_apps.end() && !it->second.oldShapeWarned) {
+                    it->second.oldShapeWarned = true;
+                    first = true;
+                }
+            }
+            if (first)
+                logWarning("anchorbolt") << "'" << id << "' sent " << req.path
+                                         << " in an older protocol; " << records::kVersionHint;
+        }
+        res.status = 400;
+        res.set_content(string("this fleet server takes record protocol ") +
+                            to_string(records::kProto) + " only (POST /api/records/<id>); " +
+                            records::kVersionHint + "\n",
+                        "text/plain");
+    };
+
+    // Removed with record protocol 3: heartbeats and events now come in as
+    // records (POST /api/records/<id>). Kept only to answer older agents.
+    svr.Post("/api/heartbeat", [oldShape](const httplib::Request& req, httplib::Response& res) {
+        oldShape(req, res, "");
+    });
+    svr.Post(R"(/api/alert/([^/]+))", [oldShape](const httplib::Request& req, httplib::Response& res) {
+        oldShape(req, res, req.matches[1]);
+    });
+
+    // Agent push: heartbeats and events as a batch of records (Records.h).
+    svr.Post(R"(/api/records/([^/]+))", [dataDir, authOk, oldShape](const httplib::Request& req, httplib::Response& res) {
+        string id = req.matches[1];
+        if (!validAppId(id)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
+        if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
         if (!requireJson(req, res)) return;
         Json body = Json::parse(req.body, nullptr, false);
-        if (!body.is_object()) {
+        if (!body.is_object()) { res.status = 400; res.set_content("invalid JSON", "text/plain"); return; }
+        if (jsafe::i64(body, "proto") != records::kProto) { oldShape(req, res, id); return; }
+        string spool = jsafe::str(body, "spool");
+        int64_t sentAt = jsafe::i64(body, "sentAt");
+        if (spool.empty() || spool.size() > 64 || sentAt <= 0) {
             res.status = 400;
-            res.set_content("invalid JSON", "text/plain");
+            res.set_content("records need spool and sentAt", "text/plain");
             return;
         }
-        string id = jsafe::str(body, "app");
-        if (!validAppId(id)) {
-            res.status = 400;
-            res.set_content("missing or invalid 'app' id", "text/plain");
-            return;
+        vector<InRecord> recs;
+        for (auto& r : jsafe::array(body, "records")) {
+            InRecord in;
+            in.seq = jsafe::u64(r, "seq");
+            in.atMs = jsafe::i64(r, "at");
+            in.kind = jsafe::str(r, "kind");
+            if (r.is_object() && r.contains("data")) in.data = r["data"];
+            if (in.seq == 0 || in.atMs <= 0) continue;   // malformed: nothing to settle
+            if (in.kind == "thumb" || in.kind == "image") in.kind += " (needs its own request)";
+            recs.push_back(std::move(in));
         }
-        if (id != *tokenApp || !authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
-        body.erase("app");
-        {
-            lock_guard<mutex> lock(g_appsMutex);
-            auto& st = g_apps[id];
-            preloadAppLogs(dataDir, id, st);   // seed the log ring on first contact
-            st.health = body;
-            st.lastSeen = chrono::steady_clock::now();
-            st.lastSeenUnix = (int64_t)time(nullptr);
-        }
-        // Append to the day's JSONL (DB-free storage; rotation by filename).
-        fs::path dir = appContentDir(dataDir, id);
-        error_code ec;
-        fs::create_directories(dir, ec);
-        Json line = {{"at", getTimestampString("%Y-%m-%dT%H:%M:%S")}, {"health", body}};
-        ofstream out(dir / ("heartbeat-" + getTimestampString("%Y-%m-%d") + ".jsonl"), ios::app);
-        out << line.dump() << "\n";
-        // Tell the agent whether we currently hold its command-channel WS. The
-        // heartbeat is HTTP (independent of the WS), so it still reaches us when
-        // the WS is half-open — e.g. after a serve restart or a dropped tunnel,
-        // where the agent's socket looks Open but we have no record of it. The
-        // agent reconnects on wsConnected=false, restoring live/control.
-        // proto: the log protocol this server speaks (chained batches, see
-        // /api/log).
-        res.set_content(Json{{"ok", true}, {"wsConnected", g_agents.live(id)}, {"proto", 2}}.dump(),
-                        "application/json");
+        IngestReply r = ingestRecords(dataDir, id, spool, jsafe::u64(body, "from"), sentAt, recs);
+        // Whether we hold the agent's command-channel WS: the records are HTTP,
+        // so they still arrive when the WS is half-open (serve restart, dropped
+        // tunnel) and the agent reconnects on wsConnected=false.
+        r.body["wsConnected"] = g_agents.live(id);
+        res.status = r.status;
+        res.set_content(r.body.dump(), "application/json");
     });
 
-    // Agent push: latest thumbnail as raw JPEG bytes (no base64 on the wire).
-    svr.Post(R"(/api/thumb/([^/]+))", [dataDir, authOk](const httplib::Request& req, httplib::Response& res) {
+    // Agent push: one thumbnail (kind "thumb") or named status image (kind
+    // "image") as raw JPEG bytes (no base64 on the wire); the record fields
+    // ride in the X-Anchorbolt-* headers.
+    auto imageRecord = [dataDir, oldShape](const httplib::Request& req, httplib::Response& res,
+                                           const string& id, const string& kind, const string& name) {
+        auto hdrU64 = [&](const char* h) -> uint64_t {
+            try { return stoull(req.get_header_value(h)); } catch (...) { return 0; }
+        };
+        if (req.get_header_value(records::kHdrProto) != to_string(records::kProto)) {
+            oldShape(req, res, id);
+            return;
+        }
+        string spool = req.get_header_value(records::kHdrSpool);
+        int64_t sentAt = (int64_t)hdrU64(records::kHdrSentAt);
+        InRecord in;
+        in.seq = hdrU64(records::kHdrSeq);
+        in.atMs = (int64_t)hdrU64(records::kHdrAt);
+        in.kind = kind;
+        in.name = name;
+        in.jpeg = &req.body;
+        if (spool.empty() || spool.size() > 64 || sentAt <= 0 || in.seq == 0 || in.atMs <= 0) {
+            res.status = 400;
+            res.set_content("image records need the spool, seq, at and sent-at headers", "text/plain");
+            return;
+        }
+        vector<InRecord> recs{std::move(in)};
+        IngestReply r = ingestRecords(dataDir, id, spool, hdrU64(records::kHdrFrom), sentAt, recs);
+        r.body["wsConnected"] = g_agents.live(id);
+        res.status = r.status;
+        res.set_content(r.body.dump(), "application/json");
+    };
+
+    svr.Post(R"(/api/thumb/([^/]+))", [authOk, imageRecord](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
-        if (!validAppId(id)) {
-            res.status = 400;
-            res.set_content("invalid app id", "text/plain");
-            return;
-        }
+        if (!validAppId(id)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
         if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
-        if (req.body.empty()) {
-            res.status = 400;
-            res.set_content("empty body", "text/plain");
-            return;
-        }
-        if (req.body.size() > kMaxImageBytes) {
-            logWarning("anchorbolt") << "thumbnail from '" << id << "' refused: "
-                                     << req.body.size() << " bytes exceeds the "
-                                     << kMaxImageBytes << " byte limit";
-            res.status = 413;
-            res.set_content("image too large", "text/plain");
-            return;
-        }
-        // Dedup: a static screen re-encodes to byte-identical JPEG (deterministic
-        // encoder, no EXIF). Skip storing a frame equal to the last one — the
-        // stored frames become change points, and the scrubber's "newest frame
-        // at or before t" holds the last one across the gap, which is exactly
-        // what was on screen. Liveness is untouched (heartbeats are a separate
-        // stream). On a server restart the first push always stores (memory is
-        // empty), costing at most one redundant frame.
-        bool dup = false;
-        {
-            lock_guard<mutex> lock(g_appsMutex);
-            auto& st = g_apps[id];
-            dup = st.thumb.size() == req.body.size() &&
-                  memcmp(st.thumb.data(), req.body.data(), req.body.size()) == 0;
-            if (!dup) {
-                st.thumb.assign(req.body.begin(), req.body.end());
-                ++st.thumbSeq;
-            }
-        }
-        if (!dup) {
-            fs::path dir = appContentDir(dataDir, id) / "thumbs";
-            error_code ec;
-            fs::create_directories(dir, ec);
-            ofstream out(dir / (getTimestampString("%Y%m%d-%H%M%S") + ".jpg"), ios::binary);
-            out.write(req.body.data(), (streamsize)req.body.size());
-        }
-        res.set_content("ok", "text/plain");
+        imageRecord(req, res, id, "thumb", "");
     });
 
-    // Agent push: custom statusImage as raw JPEG (same shape as thumbnails,
-    // but keyed by app + image name).
-    svr.Post(R"(/api/image/([^/]+)/([^/]+))", [dataDir, authOk](const httplib::Request& req, httplib::Response& res) {
+    svr.Post(R"(/api/image/([^/]+)/([^/]+))", [authOk, imageRecord](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         string name = req.matches[2];
         if (!validAppId(id) || !validAppId(name)) {
@@ -4421,48 +4837,7 @@ int cmdServe(const vector<string>& args) {
             return;
         }
         if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
-        if (req.body.empty()) {
-            res.status = 400;
-            res.set_content("empty body", "text/plain");
-            return;
-        }
-        if (req.body.size() > kMaxImageBytes) {
-            logWarning("anchorbolt") << "image '" << name << "' from '" << id << "' refused: "
-                                     << req.body.size() << " bytes exceeds the "
-                                     << kMaxImageBytes << " byte limit";
-            res.status = 413;
-            res.set_content("image too large", "text/plain");
-            return;
-        }
-        // Dedup per image name (same rule as thumbnails above).
-        bool dup = false;
-        {
-            lock_guard<mutex> lock(g_appsMutex);
-            auto& st = g_apps[id];
-            if (!st.images.count(name) && st.images.size() >= kMaxImagesPerApp) {
-                logWarning("anchorbolt") << "image '" << name << "' from '" << id
-                                         << "' refused: the app already has "
-                                         << kMaxImagesPerApp << " named images";
-                res.status = 429;
-                res.set_content("too many images for this app", "text/plain");
-                return;
-            }
-            auto& slot = st.images[name];
-            dup = slot.jpeg.size() == req.body.size() &&
-                  memcmp(slot.jpeg.data(), req.body.data(), req.body.size()) == 0;
-            if (!dup) {
-                slot.jpeg.assign(req.body.begin(), req.body.end());
-                ++slot.seq;
-            }
-        }
-        if (!dup) {
-            fs::path dir = appContentDir(dataDir, id) / "images" / name;
-            error_code ec;
-            fs::create_directories(dir, ec);
-            ofstream out(dir / (getTimestampString("%Y%m%d-%H%M%S") + ".jpg"), ios::binary);
-            out.write(req.body.data(), (streamsize)req.body.size());
-        }
-        res.set_content("ok", "text/plain");
+        imageRecord(req, res, id, "image", name);
     });
 
     svr.Get(R"(/api/image/([^/]+)/([^/]+))", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
@@ -4735,50 +5110,6 @@ int cmdServe(const vector<string>& args) {
         res.set_content(Json({{"next", next}, {"lines", lines}}).dump(), "application/json");
     });
 
-    // Agent push: app-raised operator alerts (mcp::alert, drained from
-    // tc_get_alerts). Stored like logs, but surfaced loudly: wall badge +
-    // dedicated list in the detail view.
-    svr.Post(R"(/api/alert/([^/]+))", [dataDir, authOk](const httplib::Request& req, httplib::Response& res) {
-        string id = req.matches[1];
-        if (!validAppId(id)) { res.status = 400; return; }
-        if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
-        if (!requireJson(req, res)) return;
-        Json body = Json::parse(req.body, nullptr, false);
-        if (!body.is_object()) {
-            res.status = 400;
-            return;
-        }
-        fs::path dir = appContentDir(dataDir, id);
-        error_code ec;
-        fs::create_directories(dir, ec);
-        ofstream out(dir / ("alert-" + getTimestampString("%Y-%m-%d") + ".jsonl"), ios::app);
-        string now = getTimestampString("%H:%M:%S");
-        lock_guard<mutex> lock(g_appsMutex);
-        auto& st = g_apps[id];
-        for (auto& a : jsafe::array(body, "alerts")) {
-            if (!a.is_object()) continue;
-            // LogLine.src carries the event type (restart/up/down/update/
-            // stop/alert). Only incidents bump the wall badge — recoveries
-            // and clean stops are list-only, or a normal day would glow red.
-            string ev = jsafe::str(a, "event", "alert");
-            LogLine line{st.nextAlertSeq++, jsafe::str(a, "at", now), ev, jsafe::str(a, "text")};
-            if (line.text.empty()) continue;
-            out << Json({{"at", line.at}, {"event", ev}, {"text", line.text}}).dump() << "\n";
-            // Fan out to serve-side sinks too (fleet-wide notify config); the
-            // app's own sinks fire independently — both configured = both
-            // deliver, by design.
-            // A clean 'stop' announces the silence that follows: remember it
-            // so the offline watcher can tell a planned shutdown from a power
-            // cut.
-            if (ev == "stop") st.lastStopUnix = (int64_t)time(nullptr);
-            serveNotify(dataDir, id, ev, line.text);
-            st.alerts.push_back(std::move(line));
-            if (st.alerts.size() > 100) st.alerts.pop_front();
-            if (ev == "restart" || ev == "down" || ev == "alert") ++st.unackedAlerts;
-        }
-        res.set_content("ok", "text/plain");
-    });
-
     // Alerts newer than ?after=<seq> (0 = everything buffered).
     svr.Get(R"(/api/alert/([^/]+))", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
@@ -4821,9 +5152,10 @@ int cmdServe(const vector<string>& args) {
         res.set_content("ok", "text/plain");
     });
 
-    // Recent heartbeat history for the detail-view graphs: tail of today's
-    // JSONL as a JSON array (raw line concatenation — every line is already
-    // a JSON object). ~1200 entries = 1h at the default 3s poll.
+    // Recent heartbeat history for the detail-view graphs: the newest ~1200
+    // rows of today's JSONL (1h at the default 3s poll) as a JSON array, in
+    // time order. Rows are appended in arrival order, and a resent backlog
+    // arrives after the newest records, so the file tail is sorted by "at".
     svr.Get(R"(/api/history/([^/]+))", [dataDir, requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
@@ -4835,12 +5167,20 @@ int cmdServe(const vector<string>& args) {
         while (getline(in, line)) {
             if (line.empty()) continue;
             lines.push_back(line);
-            if (lines.size() > 1200) lines.pop_front();
+            if (lines.size() > 2400) lines.pop_front();
         }
-        string body = "[";
+        // Sort key: the "at" string (ISO local time sorts as text).
+        vector<pair<string, size_t>> order;
         for (size_t i = 0; i < lines.size(); ++i) {
+            size_t p = lines[i].find("\"at\":\"");
+            order.push_back({p == string::npos ? "" : lines[i].substr(p + 6, 19), i});
+        }
+        stable_sort(order.begin(), order.end());
+        if (order.size() > 1200) order.erase(order.begin(), order.end() - 1200);
+        string body = "[";
+        for (size_t i = 0; i < order.size(); ++i) {
             if (i) body += ",";
-            body += lines[i];
+            body += lines[order[i].second];
         }
         body += "]";
         res.set_content(body, "application/json");
@@ -4877,7 +5217,9 @@ int cmdServe(const vector<string>& args) {
                             {"offline", st.notifiedOffline},
                             {"hidden", st.hidden},
                             {"alerts", st.unackedAlerts},
-                            {"health", st.health}});
+                            {"health", st.health},
+                            // venue clock minus ours, only when it is off by 30 s or more
+                            {"clockSkewSec", abs(st.clockSkewSec) >= 30 ? st.clockSkewSec : 0}});
         }
         res.set_content(list.dump(), "application/json");
     });
@@ -5001,6 +5343,7 @@ int cmdServe(const vector<string>& args) {
     loadKnownAgents(dataDir);
     loadApprovals(dataDir);
     g_autoApprove = opt.autoApprove;
+    g_notifyWithinSec = opt.notifyWithinSec;
     g_approvalTtlSec = opt.approvalTtlSec;
     // Runtime pointer for CLI verbs (token, approvals): where the live serve
     // keeps its data. Best-effort; left behind on unclean exit, which is fine —
@@ -5036,9 +5379,10 @@ int cmdServe(const vector<string>& args) {
         }
     });
 
-    // Offline/online watcher for the notify sinks: an app that stops
-    // heartbeating can't report its own death — only serve can see the
-    // silence. First pass only baselines (a serve restart must not re-announce
+    // Offline/online watcher for the notify sinks: a venue that goes silent
+    // can't report its own death — only serve can see the silence (the alive
+    // time stops moving). It also sends each app's late-events summary once
+    // a resend burst is over. First pass only baselines (a serve restart must not re-announce
     // every long-gone app); transitions after that fire offline / online.
     // Fresh apps also feed per-app uptime-kuma sinks.
     thread offlineWatcher([dataDir, opt]() {
@@ -5047,10 +5391,13 @@ int cmdServe(const vector<string>& args) {
             // kinds: 0 = offline (announced by a clean stop -> quiet),
             //        1 = offline unexpected, 2 = online, 3 = kuma tick
             vector<pair<string, int>> events;
+            vector<pair<string, pair<string, string>>> late;   // id -> (event, text)
             {
                 lock_guard<mutex> lock(g_appsMutex);
                 auto now = chrono::steady_clock::now();
                 for (auto& [id, st] : g_apps) {
+                    if (auto sum = takeLateSummary(st, now); !sum.first.empty())
+                        late.push_back({id, sum});
                     bool reported = st.lastSeen != chrono::steady_clock::time_point{};
                     if (!reported) continue;
                     bool offline =
@@ -5072,20 +5419,24 @@ int cmdServe(const vector<string>& args) {
                             st.offlineQuiet = false;
                         }
                     }
-                    if (!offline) events.push_back({id, 3});
+                    // uptime-kuma beats while the venue reports AND the app
+                    // answers its health check (a hung app still sends records).
+                    if (!offline && jsafe::boolean(st.health, "responding", true))
+                        events.push_back({id, 3});
                 }
             }
             baseline = false;
+            for (auto& [id, sum] : late) serveNotify(dataDir, id, sum.first, sum.second);
             for (auto& [id, kind] : events) {
                 if (kind == 0) {
                     // quiet transition — the record lives in the log, not a webhook
                     logNotice("anchorbolt") << id << " offline/online after a clean stop; not notifying";
                 } else if (kind == 1) {
                     serveNotify(dataDir, id, "offline",
-                                "no heartbeat for " + to_string(opt.offlineAfterSec) +
+                                "nothing heard from the venue for " + to_string(opt.offlineAfterSec) +
                                 "s (no stop received — unexpected)");
                 } else if (kind == 2) {
-                    serveNotify(dataDir, id, "online", "heartbeat resumed");
+                    serveNotify(dataDir, id, "online", "the venue is reporting again");
                 } else {
                     shared_ptr<Notifier> n;
                     {
