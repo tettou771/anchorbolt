@@ -421,7 +421,11 @@ int cmdDeploy(const vector<string>& args) {
         cout << "Using the existing clone in " << target.string() << " (same repository)" << endl;
     } else {
         cout << "Cloning " << url << " into " << target.string() << endl;
-        if (!run("git clone -- " + quoteArg(url) + " " + targetQ)) {
+        // core.autocrlf=false: Git for Windows checks text files out with CRLF
+        // by default. A build tool that rewrites one with LF (trusscli does,
+        // for addons.make) then leaves it "modified", and the next
+        // "git pull --ff-only" stops as soon as upstream touches that file.
+        if (!run("git clone -c core.autocrlf=false -- " + quoteArg(url) + " " + targetQ)) {
             cerr << "anchorbolt deploy: git clone failed" << endl;
             return 1;
         }

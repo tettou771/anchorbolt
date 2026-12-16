@@ -456,7 +456,9 @@ function Sync-Clone([string]$Dir, [string]$Repo, [string]$Ref, [string]$Name) {
     } else {
         Say "Cloning $Name ($Ref) into $Dir"
         # core.longpaths: lets git write paths past 260 characters.
-        Invoke-Checked "git clone ($Name)" { & git clone -c core.longpaths=true --depth 1 --branch $Ref $Repo $Dir }
+        # core.autocrlf=false: files stay LF, so a file trusscli rewrites with
+        # LF (addons.make) does not turn "modified" and block the next update.
+        Invoke-Checked "git clone ($Name)" { & git clone -c core.longpaths=true -c core.autocrlf=false --depth 1 --branch $Ref $Repo $Dir }
     }
 }
 
