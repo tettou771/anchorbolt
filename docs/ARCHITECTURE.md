@@ -39,8 +39,11 @@ AnchorBolt ships as a single executable with four subcommands:
 - **`anchorbolt approvals`** — lists and decides the AI approval queue from
   the server machine.
 
-Both ends of the wire protocol live in one codebase, so version skew between an
-app and its server is structurally impossible.
+Both ends of the wire protocol live in one codebase, but a venue and its server
+are upgraded separately, so they can run different versions. Changes to the
+wire protocol stay compatible in both directions: new fields are ignored by
+older peers, and a newer side detects an older one from its replies (see log
+delivery below).
 
 Precedence for every setting: **flags > `ANCHORBOLT_TOKEN` env > config file >
 defaults.** The config is JSON with comments allowed; `anchorbolt start` next
@@ -92,14 +95,57 @@ The local daily files **are** the spool. A persisted cursor
 advances only on a 200. So a network outage, an AnchorBolt restart, even a
 machine reboot doesn't lose anything — on reconnect the backlog ships from the
 cursor. Semantics are **at-least-once**: an in-flight batch is frozen and
-resent byte-for-byte, and the server dedups by `(file, byte offset)`, so a lost
-acknowledgement costs a duplicate, never a gap. Files not yet confirmed are
+resent byte-for-byte until it is confirmed. Files not yet confirmed are
 protected from the local pruner regardless of age.
 
-The cursor is flushed lazily (every ~60s + on exit, atomic tmp-then-rename) so a
-constantly-updated pointer doesn't wear out an SD card. Losing the last flush in
-a crash re-sends at most a minute of already-delivered lines, which the server
-discards.
+**Chained position.** Each batch covers a byte range `[start, end)` of one
+daily file and names the position it continues from: `prev` = `(file, end)` of
+the last batch the server confirmed (the previous day's file and its final
+size for the first batch of a new day; `null` if nothing was ever shipped).
+The server keeps its own position per app and source — `(file, end)` of the
+last batch it appended — in `apps/<id>/logpos.json`, written atomically after
+each append, so it survives a serve restart and travels with a backup of the
+app's folder. A batch is appended only if the server holds no position yet,
+`prev` matches it, or the batch carries `"reset": true`. A batch that ends
+exactly at the server's position is the resend of one whose reply was lost: it
+is confirmed without being appended again.
+
+**409 = move the cursor.** Any other batch is answered `409` with the server's
+position, and the venue moves its cursor there and rebuilds the batch:
+
+- back, when the server lost data — e.g. its data dir was restored from an
+  older copy — so the missing lines are sent again;
+- forward, when the venue's cursor lagged (it is saved lazily, below) or was
+  lost, so nothing is sent twice.
+
+If that position no longer exists on the venue (the file was pruned, or is
+shorter than the position), it resends from the start of the oldest file it
+still has that is not older than the server's file, marked `reset`. Either
+move is written to the supervisor log.
+
+**Write failures are not acknowledged.** The server appends and fsyncs the
+batch before it answers; if that fails (disk full, permissions) it replies
+`507`, appends nothing and keeps its position, and the venue retries the same
+batch. Other replies: `401`/`403` keep the batch and retry once a minute (logged
+once per change); `400`/`413` skip that batch (logged) and send the next one
+as a reset; network errors and other `5xx` retry as before.
+
+**Old and new.** The venue sends `"proto": 2` with each batch. A server that
+speaks it replies JSON `{"ok": true, "pos": {...}, "durable": {...}}`
+(`durable` equals `pos` for now; it is reserved for "covered by a backup") and
+reports `"proto": 2` in the heartbeat reply. An older server ignores the new
+fields, replies plain `ok` and deduplicates only a resend with the same
+`(file, end)`; the venue then behaves as before. Batches without `proto` from
+an older venue get the old text replies and the same dedup, except that a
+failed write is answered `507` instead of `ok`.
+
+The cursor is flushed lazily (every ~60s + on exit, atomic tmp-then-rename;
+a failed save stays pending and is retried) so a constantly-updated pointer
+doesn't wear out an SD card. After a crash the cursor can be up to a minute
+behind; the server's `409` moves it forward to what was already delivered. A
+cursor file that cannot be parsed is reported in the supervisor log, the
+venue starts at the end of today's files, and the server's position moves it
+back on the first batch.
 
 Crucially, **log push is independent of app health.** While an app hangs, the
 supervisor's own "unresponsive / restarting" lines keep flowing to the server —

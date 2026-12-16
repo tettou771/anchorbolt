@@ -629,11 +629,33 @@ void startUpdateJob(const StartOptions& opt, const fs::path& logDir) {
 // across anchorbolt or machine restarts. Semantics: at-least-once. The batch
 // in flight is frozen (a retry resends it byte-identical) and the server
 // dedups by (file, end offset), so a lost ack costs a duplicate, never a gap.
+//
+// Log protocol 2: each batch also names the position it continues from
+// ("prev" = the server's position as we last saw it). A server that holds a
+// different position answers 409 with its own, and the cursor moves there —
+// back after the server lost data (restored from an older copy), forward
+// after our cursor lagged (it is saved lazily) or was lost. An older server
+// ignores the extra fields and answers plain "ok".
 
 struct LogBatch {
     string file;                 // daily file name, e.g. "app-2026-07-16.log"
     int64_t start = 0, end = 0;  // byte range covered: [start, end)
     vector<string> lines;
+};
+
+using LogPos = pair<string, int64_t>;  // (daily file name, end offset)
+
+// What a log POST came back with, reduced to what the shipper acts on.
+struct LogReply {
+    enum Kind {
+        Accepted,   // 200: the batch is stored (or was already)
+        Moved,      // 409 + pos: the server holds a different position
+        Refused,    // 401/403: credentials; keep the batch, retry slowly
+        Rejected,   // 400/413: this batch will never be accepted; skip it
+        Retry,      // network error, 5xx (507 = server could not store), other
+    } kind = Retry;
+    int status = 0;
+    optional<LogPos> pos;   // the server's position (protocol 2 replies)
 };
 
 // Best-effort push to the fleet server. Failures never affect supervision;
@@ -647,9 +669,10 @@ public:
         cli_.setBaseUrl(url);
         // 10s (was 2s): a Cloudflare tunnel / TLS handshake occasionally spikes
         // past 2s and the heartbeat timed out; enough consecutive timeouts
-        // starved the server past its 120s offline threshold and it fired a
-        // false 'offline' notification. 10s stays well under 120s so the
-        // supervisor still detects a genuinely dead endpoint quickly.
+        // starved the server past its offline threshold (serve --offline-after,
+        // 60s by default) and it fired a false 'offline' notification. 10s
+        // stays well under that, so a genuinely dead endpoint is still
+        // detected quickly.
         cli_.setTimeout(10);
         if (!token.empty()) cli_.setBearerToken(token);
     }
@@ -696,18 +719,36 @@ public:
     }
 
     // src is "app" (the app's TRUSSC_LOG_FILE) or "sup" (supervisor events).
-    // Returns delivery success — the shipper's cursor advances only on true.
-    bool logs(const string& src, const LogBatch& b) {
+    // prev: the server position this batch continues from (nullopt = none
+    // known); reset: ask the server to accept it regardless (see LogShipper).
+    LogReply logs(const string& src, const LogBatch& b, const optional<LogPos>& prev, bool reset) {
         Json body = {{"src", src}, {"file", b.file},
-                     {"start", b.start}, {"end", b.end}, {"lines", b.lines}};
+                     {"start", b.start}, {"end", b.end}, {"lines", b.lines},
+                     {"proto", 2},
+                     {"prev", prev ? Json{{"file", prev->first}, {"end", prev->second}} : Json()}};
+        if (reset) body["reset"] = true;
         auto res = cli_.request("POST", "/api/log/" + appId_, dumpSafe(body), "application/json");
-        bool ok = res.statusCode == 200;
-        report(ok, "log");
-        return ok;
+        LogReply r;
+        r.status = res.statusCode;
+        // Any answer from the server itself means it is reachable; 5xx may
+        // come from a proxy in front of a dead server.
+        report(r.status >= 200 && r.status < 500,
+               r.status >= 500 ? "log: HTTP " + to_string(r.status) : string("log"));
+        // A protocol 2 server answers JSON carrying "pos"; an older one "ok".
+        Json j = Json::parse(res.body, nullptr, false);
+        const Json& pj = jsafe::object(j, "pos");
+        if (!jsafe::str(pj, "file").empty())
+            r.pos = LogPos{jsafe::str(pj, "file"), jsafe::i64(pj, "end")};
+        if (r.status == 200)                           r.kind = LogReply::Accepted;
+        else if (r.status == 409 && r.pos)             r.kind = LogReply::Moved;
+        else if (r.status == 401 || r.status == 403)   r.kind = LogReply::Refused;
+        else if (r.status == 400 || r.status == 413)   r.kind = LogReply::Rejected;
+        else                                           r.kind = LogReply::Retry;
+        return r;
     }
 
 private:
-    void report(bool success, const char* what) {
+    void report(bool success, const string& what) {
         if (success && !reachable_) {
             reachable_ = true;
             logNotice("anchorbolt") << "fleet server reachable again";
@@ -731,12 +772,18 @@ public:
     LogShipper(string src, string prefix) : src_(std::move(src)), prefix_(std::move(prefix)) {}
 
     // No saved cursor: anchor at the current end of the active file — history
-    // from before anchorbolt ever pushed is not uploaded. A saved cursor
+    // from before anchorbolt ever pushed is not uploaded (a protocol 2 server
+    // that already holds a position moves us back to it). A saved cursor
     // resumes exactly, including a previous session's unsent tail.
     void init(const Json& saved, const fs::path& activeFile) {
-        if (saved.is_object() && saved.contains("file")) {
-            file_ = saved.value("file", "");
-            offset_ = saved.value("offset", (int64_t)0);
+        if (!jsafe::str(saved, "file").empty()) {
+            file_ = jsafe::str(saved, "file");
+            offset_ = jsafe::i64(saved, "offset");
+            const Json& a = jsafe::object(saved, "acked");
+            if (!jsafe::str(a, "file").empty())
+                acked_ = LogPos{jsafe::str(a, "file"), jsafe::i64(a, "end")};
+            else if (!saved.contains("acked"))   // cursor from an older build
+                acked_ = LogPos{file_, offset_};
         } else {
             error_code ec;
             file_ = activeFile.filename().string();
@@ -749,17 +796,65 @@ public:
     // Ship pending lines, bounded per call so a big backlog can't stall the
     // supervision loop. Transport failure keeps the batch for the next cycle.
     void ship(ServerPush& push, const fs::path& dir, const fs::path& activeFile) {
+        if (chrono::steady_clock::now() < retryAt_) return;  // refused: slow pace
+        const string active = activeFile.filename().string();
         for (int i = 0; i < kMaxBatchesPerCycle; ++i) {
-            if (!inflight_) inflight_ = nextBatch(dir, activeFile.filename().string());
+            if (!inflight_) inflight_ = nextBatch(dir, active);
             if (!inflight_) return;                    // drained
-            if (!push.logs(src_, *inflight_)) return;  // unreachable; retry as-is later
-            offset_ = inflight_->end;                  // confirmed — advance the cursor
-            dirty_ = true;
-            inflight_.reset();
+            LogReply r = push.logs(src_, *inflight_, acked_, resetNext_);
+            if (r.kind != LogReply::Refused && r.status > 0 && refused_) {
+                refused_ = false;
+                eventLog(dir, "[log] server accepts " + src_ + " log uploads again");
+            }
+            switch (r.kind) {
+            case LogReply::Accepted:                   // confirmed — advance the cursor
+                offset_ = inflight_->end;
+                acked_ = LogPos{inflight_->file, inflight_->end};
+                resetNext_ = false;
+                dirty_ = true;
+                inflight_.reset();
+                break;
+            case LogReply::Moved:
+                moveTo(dir, active, *r.pos);
+                break;
+            case LogReply::Refused:
+                if (!refused_) {
+                    refused_ = true;
+                    string msg = "[log] server refused " + src_ + " log upload (HTTP " +
+                                 to_string(r.status) + "): check the agent token; "
+                                 "lines stay queued here, retrying every " +
+                                 to_string(kRefusedRetrySec) + "s";
+                    logWarning("anchorbolt") << msg;
+                    eventLog(dir, msg);
+                }
+                retryAt_ = chrono::steady_clock::now() + chrono::seconds(kRefusedRetrySec);
+                return;
+            case LogReply::Rejected: {
+                // The server will never take this batch: skip it rather than
+                // block everything behind it. The next batch no longer
+                // continues the server's position, so it asks for a reset.
+                string msg = "[log] server rejected " + src_ + " log batch " +
+                             inflight_->file + " bytes " + to_string(inflight_->start) + "-" +
+                             to_string(inflight_->end) + " (HTTP " + to_string(r.status) +
+                             "); skipped";
+                logWarning("anchorbolt") << msg;
+                eventLog(dir, msg);
+                offset_ = inflight_->end;
+                resetNext_ = true;
+                dirty_ = true;
+                inflight_.reset();
+                break;
+            }
+            case LogReply::Retry:
+                return;                                // retry as-is later
+            }
         }
     }
 
-    Json cursorJson() const { return {{"file", file_}, {"offset", offset_}}; }
+    Json cursorJson() const {
+        return {{"file", file_}, {"offset", offset_},
+                {"acked", acked_ ? Json{{"file", acked_->first}, {"end", acked_->second}} : Json()}};
+    }
     const string& file() const { return file_; }
     bool dirty() const { return dirty_; }
     void clearDirty() { dirty_ = false; }
@@ -768,6 +863,52 @@ private:
     static constexpr int     kMaxBatchesPerCycle = 20;
     static constexpr int64_t kMaxBatchBytes      = 256 * 1024;
     static constexpr size_t  kMaxBatchLines      = 500;
+    static constexpr int     kRefusedRetrySec    = 60;
+
+    // The server holds `pos` for this source, not what we sent as prev:
+    // continue from there. If that spot no longer exists here (file pruned,
+    // or shorter than pos), resend from the oldest file we still have that
+    // is not older than pos.file — or the start of the active file — and ask
+    // the server to accept it as a reset. The cursor's file is what
+    // pruneLogs protects, so files to be re-sent stay on disk.
+    void moveTo(const fs::path& dir, const string& active, const LogPos& pos) {
+        string was = file_ + ":" + to_string(offset_);
+        inflight_.reset();
+        const string& pf = pos.first;
+        bool ours = pf.rfind(prefix_, 0) == 0 && pf.size() > 4 &&
+                    pf.compare(pf.size() - 4, 4, ".log") == 0 &&
+                    pf.find_first_of("/\\") == string::npos;
+        error_code ec;
+        int64_t size = ours ? (int64_t)fs::file_size(dir / pf, ec) : -1;
+        dirty_ = true;
+        if (ours && !ec && pos.second >= 0 && size >= pos.second) {
+            file_ = pf;
+            offset_ = pos.second;
+            acked_ = pos;
+            resetNext_ = false;
+            eventLog(dir, "[log] server holds the " + src_ + " log up to " + pf + ":" +
+                          to_string(pos.second) + " (cursor was " + was + "); resuming from there");
+            return;
+        }
+        string best;
+        if (ours) {
+            for (auto& e : fs::directory_iterator(dir, ec)) {
+                string n = e.path().filename().string();
+                if (n.rfind(prefix_, 0) != 0 || n.size() < 4 ||
+                    n.compare(n.size() - 4, 4, ".log") != 0) continue;
+                if (n < pf) continue;
+                if (best.empty() || n < best) best = n;
+            }
+        }
+        if (best.empty()) best = active;
+        file_ = best;
+        offset_ = 0;
+        acked_.reset();
+        resetNext_ = true;
+        eventLog(dir, "[log] server holds the " + src_ + " log up to " + pf + ":" +
+                      to_string(pos.second) + ", which this machine no longer has (cursor was " +
+                      was + "); resending from the start of " + best + " as a reset");
+    }
 
     // Move the cursor to the oldest of our daily files newer than it (the
     // date-stamped names sort chronologically). Pure bookkeeping: called only
@@ -859,6 +1000,10 @@ private:
     int64_t offset_ = 0;   // ...and confirmed-delivered bytes within it
     bool dirty_ = false;   // cursor changed since the last save
     optional<LogBatch> inflight_;  // frozen until confirmed (exact resend)
+    optional<LogPos> acked_;       // the server's position as last confirmed (prev)
+    bool resetNext_ = false;       // next batch does not continue acked_
+    bool refused_ = false;         // 401/403 state (logged once per change)
+    chrono::steady_clock::time_point retryAt_{};  // no attempt before this
 };
 
 // The agent's end of the command channel: one outbound WebSocket to the
@@ -2321,19 +2466,39 @@ int cmdStart(const vector<string>& args) {
         // own startup lines (written between spawn and the first poll) must flow.
         Json saved = Json::object();
         if (ifstream in(cursorPath); in) {
-            try { saved = Json::parse(in); } catch (...) { saved = Json::object(); }
+            saved = Json::parse(in, nullptr, false);
+            if (!saved.is_object()) {
+                // Starts at the end of today's files; a protocol 2 server
+                // moves the cursor back to what it holds on the first batch.
+                string msg = "push cursor " + cursorPath.string() +
+                             " is unreadable; starting at the end of the current log files"
+                             " (the server's position will correct it if it has one)";
+                logWarning("anchorbolt") << msg;
+                eventLog(logDir, msg);
+                saved = Json::object();
+            }
         }
-        appShip.init(saved.contains("app") ? saved["app"] : Json(),
+        appShip.init(jsafe::object(saved, "app"),
                      logDir / ("app-" + getTimestampString("%Y-%m-%d") + ".log"));
-        supShip.init(saved.contains("sup") ? saved["sup"] : Json(), supLogPath());
+        supShip.init(jsafe::object(saved, "sup"), supLogPath());
     }
+    bool cursorSaveFailing = false;
     auto saveCursorNow = [&]() {
         Json j = {{"app", appShip.cursorJson()}, {"sup", supShip.cursorJson()}};
-        fs::path tmp = cursorPath;
-        tmp += ".tmp";
-        { ofstream out(tmp, ios::trunc); out << j.dump() << "\n"; }
-        error_code ec;
-        fs::rename(tmp, cursorPath, ec);  // atomic: never a half-written cursor
+        // Atomic (never a half-written cursor). On failure the cursor stays
+        // dirty and the next save retries it.
+        if (!fileutil::writeAtomic(cursorPath, j.dump() + "\n")) {
+            if (!cursorSaveFailing) {
+                cursorSaveFailing = true;
+                logWarning("anchorbolt") << "could not save the push cursor to "
+                                         << cursorPath.string() << "; retrying later";
+            }
+            return;
+        }
+        if (cursorSaveFailing) {
+            cursorSaveFailing = false;
+            logNotice("anchorbolt") << "push cursor saved again";
+        }
         appShip.clearDirty();
         supShip.clearDirty();
     };
@@ -2342,9 +2507,11 @@ int cmdStart(const vector<string>& args) {
         if (!push) return;
         appShip.ship(*push, logDir, appLogFile);
         supShip.ship(*push, logDir, supLogPath());
-        // Cursor persistence is lazy (SD-card-friendly): losing the last
-        // flush in a crash re-sends at most ~60s of lines, and the server
-        // dedups those. Gaps are impossible either way.
+        // Cursor persistence is lazy (SD-card-friendly): after a crash the
+        // cursor can lag by ~60s. A protocol 2 server answers the first batch
+        // with its own position and the cursor jumps there (no duplicates);
+        // an older server dedups only the exact resend, so some lines can
+        // arrive twice. Gaps are impossible either way.
         auto now = chrono::steady_clock::now();
         if ((appShip.dirty() || supShip.dirty()) &&
             now - lastCursorSave >= chrono::seconds(60)) {

@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# Log delivery smoke test (Linux): a venue (`anchorbolt start`) ships the log
+# of a tiny app that writes numbered lines to a local fleet server
+# (`anchorbolt serve`), while the test kills, restores and blocks things.
+# After each scenario it waits for delivery to settle and checks that the
+# server's stored app log holds every venue line exactly once, in order.
+#
+#   scripts/dev/log-resend-smoke.sh <path to anchorbolt binary>
+#
+# Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
+# ports >= 18000. Needs python3, curl, jq. Takes about three minutes.
+set -u
+
+BIN=${1:-}
+if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+    echo "usage: $0 <path to anchorbolt binary>" >&2
+    exit 2
+fi
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+for t in python3 curl jq; do
+    command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
+done
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-logsmoke.XXXXXX")
+export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
+mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
+DATA=$T/data
+VLOG=$T/venue-logs
+PORT=$((18000 + RANDOM % 1000 * 2))   # serve uses PORT and PORT+1 (ws hub)
+MCP_PORT=$((PORT + 2000))
+URL=http://127.0.0.1:$PORT
+
+SERVE_PID=
+START_PID=
+FAILS=0
+RESULTS=()
+
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+
+app_pid() { cat "$T/app.pid" 2>/dev/null; }
+
+cleanup() {
+    [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
+    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
+    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
+    chmod -R u+rwX "$T" 2>/dev/null
+    if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# The app: one numbered line every 50 ms into $TRUSSC_LOG_FILE (start sets
+# it), tagged with a per-run id so each run's numbering can be checked.
+cat > "$T/app/smokeapp" <<'EOF'
+#!/bin/sh
+run=$(date +%s%N | cut -c1-13)-$$
+echo $$ > "$APP_PIDFILE"
+i=0
+while :; do
+    i=$((i + 1))
+    echo "run=$run line $i" >> "$TRUSSC_LOG_FILE"
+    sleep 0.05
+done
+EOF
+chmod +x "$T/app/smokeapp"
+export APP_PIDFILE=$T/app.pid
+
+start_serve() {
+    "$BIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
+    SERVE_PID=$!
+    for _ in $(seq 50); do
+        curl -s -o /dev/null "$URL/" && return 0
+        sleep 0.2
+    done
+    echo "serve did not come up; see $T/serve.log" >&2
+    exit 1
+}
+
+stop_serve() {  # $1 = signal
+    kill "-$1" "$SERVE_PID" 2>/dev/null
+    wait "$SERVE_PID" 2>/dev/null
+    SERVE_PID=
+}
+
+start_venue() {
+    "$BIN" start -p "$T/app/smokeapp" --server "$URL" --token "$TOKEN" \
+        --no-screenshots --watchdog-timeout 3 --port "$MCP_PORT" \
+        --log-dir "$VLOG" >> "$T/start.log" 2>&1 &
+    START_PID=$!
+}
+
+kill_venue_hard() {
+    kill -9 "$START_PID" 2>/dev/null
+    wait "$START_PID" 2>/dev/null
+    START_PID=
+}
+
+kill_app() {
+    local a; a=$(app_pid)
+    [ -n "$a" ] && kill -9 "$a" 2>/dev/null
+    rm -f "$T/app.pid"
+}
+
+# Compare the server's stored "app" rows with the venue's app log files.
+# mode "wait": succeed once the server holds everything the venue had when
+# the call began (exit 3 = not yet). mode "check": full verification.
+verify() {
+    python3 -I - "$1" "$DATA" "$VLOG" "${2:-0}" <<'PY'
+import glob, json, os, re, sys
+mode, data, vlog, target = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+srv = []
+for f in sorted(glob.glob(os.path.join(data, "**", "smoke", "log-*.jsonl"), recursive=True)):
+    for ln in open(f, encoding="utf-8", errors="replace"):
+        try:
+            j = json.loads(ln)
+        except Exception:
+            print("  torn row in %s: %r" % (f, ln[:80])); sys.exit(1)
+        if j.get("src") == "app":
+            srv.append(j.get("text", ""))
+ven = []
+for f in sorted(glob.glob(os.path.join(vlog, "app-*.log"))):
+    ven += [l for l in open(f, encoding="utf-8", errors="replace").read().split("\n") if l]
+if mode == "count":
+    print(len(ven)); sys.exit(0)
+if not srv:
+    sys.exit(3 if mode == "wait" else 1)
+try:
+    k = ven.index(srv[0])
+except ValueError:
+    print("  first server row not found on the venue: %r" % srv[0]); sys.exit(1)
+covered = k + len(srv)
+if mode == "wait":
+    sys.exit(0 if covered >= target else 3)
+bad = None
+for i, s in enumerate(srv):
+    if k + i >= len(ven) or ven[k + i] != s:
+        bad = i; break
+if bad is not None:
+    exp = ven[k + bad] if k + bad < len(ven) else None
+    print("  mismatch at server row %d: got %r, venue has %r" % (bad, srv[bad], exp))
+    seen = {}
+    for s in srv:
+        seen[s] = seen.get(s, 0) + 1
+    dups = [s for s, n in seen.items() if n > 1]
+    missing = [v for v in ven[k:covered] if v not in seen]
+    print("  duplicates: %d (e.g. %r), missing: %d (e.g. %r)" %
+          (len(dups), dups[:2], len(missing), missing[:2]))
+    sys.exit(1)
+# Per run: numbers start at 1 (or continue from the anchor) with no gap/dup.
+runs = {}
+for s in srv:
+    m = re.match(r"run=(\S+) line (\d+)$", s)
+    if m:
+        runs.setdefault(m.group(1), []).append(int(m.group(2)))
+for r, nums in runs.items():
+    if nums != list(range(nums[0], nums[0] + len(nums))):
+        print("  run %s not contiguous" % r); sys.exit(1)
+print("  %d rows, %d runs, exactly once and in order (venue has %d lines from the first shipped one)"
+      % (len(srv), len(runs), len(ven) - k))
+PY
+}
+
+settle_and_check() {  # $1 = scenario name
+    local target rc=3
+    target=$(verify count)
+    for _ in $(seq 60); do
+        verify wait "$target" >/dev/null; rc=$?
+        [ $rc -eq 0 ] && break
+        sleep 1
+    done
+    local out
+    if [ $rc -ne 0 ]; then
+        out="  server did not catch up with the venue's $target lines within 60 s"
+        verify check >/dev/null
+    else
+        out=$(verify check); rc=$?
+    fi
+    if [ $rc -eq 0 ]; then
+        RESULTS+=("PASS $1"); log "PASS $1"
+    else
+        RESULTS+=("FAIL $1"); log "FAIL $1"; FAILS=$((FAILS + 1))
+    fi
+    echo "$out"
+}
+
+# ---------------------------------------------------------------------------
+log "temp dir $T, serve port $PORT"
+TOKEN=$("$BIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+LTOKEN=$("$BIN" token agent new legacy --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+[ -n "$TOKEN" ] && [ -n "$LTOKEN" ] || { echo "token minting failed" >&2; exit 1; }
+start_serve
+start_venue
+
+# a. baseline. Runs past the venue's first lazy cursor save (60 s), so the
+# restart in (c) resumes from a saved, lagging cursor.
+log "a. baseline (70 s)"
+sleep 70
+settle_and_check "a. baseline"
+
+log "b. kill -9 serve, 10 s down, restart"
+stop_serve 9
+sleep 10
+start_serve
+sleep 5
+settle_and_check "b. serve killed and restarted"
+
+log "c. kill -9 start and its app, restart with the same state"
+[ -f "$VLOG/push-cursor.json" ] && echo "  saved cursor: $(cat "$VLOG/push-cursor.json")"
+kill_venue_hard
+sleep 2            # the orphaned app writes lines past the server's position
+kill_app
+start_venue
+sleep 8
+grep -h '\[log\] server holds' "$VLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
+settle_and_check "c. start killed and restarted (lagging cursor)"
+
+log "d. restore serve's data dir from a copy taken 10 s earlier"
+stop_serve TERM
+rm -rf "$T/data-snap"; cp -a "$DATA" "$T/data-snap"
+start_serve
+sleep 10
+stop_serve TERM
+rm -rf "$DATA"; mv "$T/data-snap" "$DATA"
+start_serve
+sleep 8
+grep -h '\[log\] server holds' "$VLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
+settle_and_check "d. data dir restored from an older copy"
+
+if [ "$(id -u)" = 0 ]; then
+    RESULTS+=("SKIP e. write failure (running as root, chmod does not block)")
+    log "SKIP e. write failure: running as root"
+else
+    log "e. app content dir and log file unwritable for 10 s"
+    CDIR=$(dirname "$(ls "$DATA"/apps/smoke/log-*.jsonl "$DATA"/smoke/log-*.jsonl 2>/dev/null | head -1)")
+    chmod a-w "$CDIR"/log-*.jsonl "$CDIR"
+    sleep 10
+    chmod u+w "$CDIR" "$CDIR"/log-*.jsonl
+    grep -h "NOT stored" "$T/serve.log" | tail -1 | sed 's/^/  serve: /'
+    sleep 5
+    settle_and_check "e. write failure on the server"
+fi
+
+log "g. venue cursor file corrupted (unsent lines behind it)"
+kill_venue_hard
+sleep 3            # the orphaned app keeps writing lines nobody shipped
+kill_app
+echo '{"app": {"file": ' > "$VLOG/push-cursor.json"
+start_venue
+sleep 8
+grep -h 'push cursor .* unreadable' "$VLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
+settle_and_check "g. corrupt venue cursor repaired by the server position"
+
+# f. Protocol checks with curl against a second app id ("legacy").
+log "f. old-client compatibility and protocol 2 replies"
+post() {  # $1 = JSON body; prints "<status> <body>"
+    curl -s -o "$T/resp" -w '%{http_code}' -X POST "$URL/api/log/legacy" \
+        -H "Authorization: Bearer $LTOKEN" -H 'Content-Type: application/json' -d "$1"
+    echo " $(cat "$T/resp")"
+}
+FF=0
+expect() {  # $1 = description, $2 = got, $3 = regex
+    if [[ "$2" =~ $3 ]]; then echo "  ok   $1: $2"; else echo "  FAIL $1: $2 (want /$3/)"; FF=$((FF + 1)); fi
+}
+F=app-2026-01-01.log
+expect "legacy first batch" "$(post '{"src":"app","file":"'$F'","start":0,"end":10,"lines":["L1"]}')" '^200 ok$'
+expect "legacy resend" "$(post '{"src":"app","file":"'$F'","start":0,"end":10,"lines":["L1"]}')" '^200 ok \(duplicate\)$'
+expect "legacy next batch" "$(post '{"src":"app","file":"'$F'","start":10,"end":20,"lines":["L2"]}')" '^200 ok$'
+expect "v2 wrong prev" "$(post '{"proto":2,"prev":{"file":"'$F'","end":5},"src":"app","file":"'$F'","start":20,"end":30,"lines":["L3"]}')" '^409 .*"pos":\{"end":20,"file":"'$F'"\}'
+expect "v2 chained" "$(post '{"proto":2,"prev":{"file":"'$F'","end":20},"src":"app","file":"'$F'","start":20,"end":30,"lines":["L3"]}')" '^200 .*"durable":\{"end":30,.*"ok":true,"pos":\{"end":30'
+expect "v2 resend, reply lost" "$(post '{"proto":2,"prev":{"file":"'$F'","end":20},"src":"app","file":"'$F'","start":20,"end":30,"lines":["L3"]}')" '^200 .*"pos":\{"end":30'
+expect "v2 null prev" "$(post '{"proto":2,"prev":null,"src":"app","file":"'$F'","start":30,"end":40,"lines":["L4"]}')" '^409 .*"pos":\{"end":30'
+expect "v2 reset" "$(post '{"proto":2,"reset":true,"prev":null,"src":"app","file":"'$F'","start":30,"end":40,"lines":["L4"]}')" '^200 .*"pos":\{"end":40'
+LDIR=$(dirname "$(ls "$DATA"/apps/legacy/log-*.jsonl "$DATA"/legacy/log-*.jsonl 2>/dev/null | head -1)")
+ROWS=$(jq -r 'select(.src=="app") | .text' "$LDIR"/log-*.jsonl | tr '\n' ' ')
+expect "stored rows" "$ROWS" '^L1 L2 L3 L4 $'
+expect "stored position" "$(cat "$LDIR/logpos.json")" '"app":\{"end":40,"file":"'$F'"\}'
+if [ "$(id -u)" != 0 ]; then
+    chmod a-w "$LDIR"/log-*.jsonl
+    expect "legacy write failure" "$(post '{"src":"app","file":"'$F'","start":40,"end":50,"lines":["L5"]}')" '^507 .*"ok":false'
+    chmod u+w "$LDIR"/log-*.jsonl
+    expect "legacy after recovery" "$(post '{"src":"app","file":"'$F'","start":40,"end":50,"lines":["L5"]}')" '^200 ok$'
+fi
+HB=$(curl -s -X POST "$URL/api/heartbeat" -H "Authorization: Bearer $LTOKEN" \
+    -H 'Content-Type: application/json' -d '{"app":"legacy"}')
+expect "heartbeat proto" "$HB" '"proto":2'
+if [ $FF -eq 0 ]; then RESULTS+=("PASS f. protocol checks"); log "PASS f. protocol checks"
+else RESULTS+=("FAIL f. protocol checks ($FF)"); log "FAIL f. protocol checks"; FAILS=$((FAILS + 1)); fi
+
+echo
+echo "summary:"
+for r in "${RESULTS[@]}"; do echo "  $r"; done
+[ $FAILS -eq 0 ]

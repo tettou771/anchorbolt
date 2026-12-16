@@ -124,7 +124,6 @@ struct AppState {
     deque<LogLine> logs;                            // ring buffer, newest last
     uint64_t nextLogSeq = 1;
     bool preloaded = false;                         // disk log tail loaded this session
-    map<string, pair<string, int64_t>> logSeen;     // src -> (file, acked end offset)
     deque<LogLine> alerts;                          // app-raised operator alerts
     uint64_t nextAlertSeq = 1;
     int unackedAlerts = 0;                          // wall badge; Clear resets
@@ -149,6 +148,28 @@ constexpr size_t kMaxPayloadBytes = 16 * 1024 * 1024;
 
 map<string, AppState> g_apps;
 mutex g_appsMutex;
+
+// Log ingest per app: where each source's chain stands — (venue file, end
+// offset) of the last batch appended — and the lock that serializes one app's
+// appends. Kept apart from g_apps so the disk work (append, fsync, position
+// file) runs without holding g_appsMutex. The position is persisted next to
+// the logs (logpos.json in the app's content dir), so it survives a serve
+// restart and travels with a backup of that folder.
+struct LogIngest {
+    mutex m;
+    bool loaded = false;                       // logpos.json read this session
+    bool writeFailing = false;                 // last append failed (log once)
+    map<string, pair<string, int64_t>> pos;    // src -> (file, end)
+};
+map<string, shared_ptr<LogIngest>> g_logIngest;
+mutex g_logIngestMutex;
+
+shared_ptr<LogIngest> logIngestFor(const string& id) {
+    lock_guard<mutex> lock(g_logIngestMutex);
+    auto& p = g_logIngest[id];
+    if (!p) p = make_shared<LogIngest>();
+    return p;
+}
 
 // ---- approval queue -------------------------------------------------------
 // Mutating fleet-/mcp/ calls (restart_app, mutating app_call) do not execute
@@ -303,6 +324,37 @@ void loadApprovals(const fs::path& dataDir) {
         if (e.contains("result")) a.result = e["result"];
         g_approvals[id] = std::move(a);
     }
+}
+
+// The stored log chain position (see LogIngest). Caller holds ing.m.
+fs::path logPosPath(const fs::path& dataDir, const string& id) {
+    return appContentDir(dataDir, id) / "logpos.json";
+}
+
+void loadLogPos(const fs::path& dataDir, const string& id, LogIngest& ing) {
+    if (ing.loaded) return;
+    ing.loaded = true;
+    fs::path p = logPosPath(dataDir, id);
+    ifstream in(p);
+    if (!in) return;   // never stored: the next batch starts the chain
+    Json j = Json::parse(in, nullptr, false);
+    if (!j.is_object()) {
+        logWarning("anchorbolt") << "log position file " << p.string()
+                                 << " is unreadable; the next batch from '" << id
+                                 << "' restarts the chain";
+        return;
+    }
+    for (const char* src : {"app", "sup"}) {
+        const Json& s = jsafe::object(j, src);
+        string f = jsafe::str(s, "file");
+        if (!f.empty()) ing.pos[src] = {f, jsafe::i64(s, "end")};
+    }
+}
+
+bool saveLogPos(const fs::path& dataDir, const string& id, const LogIngest& ing) {
+    Json j = Json::object();
+    for (auto& [src, p] : ing.pos) j[src] = {{"file", p.first}, {"end", p.second}};
+    return fileutil::writeAtomic(logPosPath(dataDir, id), j.dump() + "\n");
 }
 
 // After a serve restart the in-memory log ring is empty, but the agent keeps its
@@ -4302,7 +4354,9 @@ int cmdServe(const vector<string>& args) {
         // the WS is half-open — e.g. after a serve restart or a dropped tunnel,
         // where the agent's socket looks Open but we have no record of it. The
         // agent reconnects on wsConnected=false, restoring live/control.
-        res.set_content(Json{{"ok", true}, {"wsConnected", g_agents.live(id)}}.dump(),
+        // proto: the log protocol this server speaks (chained batches, see
+        // /api/log).
+        res.set_content(Json{{"ok", true}, {"wsConnected", g_agents.live(id)}, {"proto", 2}}.dump(),
                         "application/json");
     });
 
@@ -4429,8 +4483,21 @@ int cmdServe(const vector<string>& args) {
     // even while the app itself is down — the supervisor keeps reporting.
     // A batch claims a byte range of one local daily file: {src, file, start,
     // end, lines}. The agent freezes an unconfirmed batch and resends it
-    // verbatim (at-least-once), so a retry whose ack got lost re-arrives with
-    // the same (file, end) — confirmed here without appending twice.
+    // verbatim (at-least-once).
+    //
+    // Protocol 2 ("proto":2) chains batches: "prev" is the position the agent
+    // believes we hold — (file, end) of the last batch we accepted, null if it
+    // never shipped. A batch is appended only if we hold no position for that
+    // source, prev matches ours, or "reset":true; otherwise 409 with our "pos",
+    // and the agent resumes from there (rewinding when we lost data, e.g. a
+    // data dir restored from an older copy). A batch ending exactly at our
+    // position is the resend of one whose reply got lost: confirmed, not
+    // appended. Replies are JSON {ok, pos, durable}.
+    //
+    // Without "proto" (older agents) the reply stays plain text "ok" /
+    // "ok (duplicate)", deduplicating a resend by (file, end). Either way a
+    // failed append is answered 507 and nothing advances, so it is retried
+    // instead of being acknowledged and lost.
     svr.Post(R"(/api/log/([^/]+))", [dataDir, authOk](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
@@ -4449,29 +4516,102 @@ int cmdServe(const vector<string>& args) {
         }
         string bfile = jsafe::str(body, "file");
         int64_t bend = jsafe::i64(body, "end");
+        const bool v2 = jsafe::i64(body, "proto") >= 2;
+        const bool reset = jsafe::boolean(body, "reset");
+        optional<pair<string, int64_t>> prev;
+        if (const Json& pj = jsafe::object(body, "prev"); !jsafe::str(pj, "file").empty())
+            prev = pair<string, int64_t>{jsafe::str(pj, "file"), jsafe::i64(pj, "end")};
         string now = getTimestampString("%H:%M:%S");
         fs::path dir = appContentDir(dataDir, id);
-        error_code ec;
-        fs::create_directories(dir, ec);
-        lock_guard<mutex> lock(g_appsMutex);
-        auto& st = g_apps[id];
-        auto& seen = st.logSeen[src];
-        if (!bfile.empty() && seen.first == bfile && bend <= seen.second) {
-            res.set_content("ok (duplicate)", "text/plain");
+
+        auto posJson = [](const pair<string, int64_t>* p) -> Json {
+            return p ? Json{{"file", p->first}, {"end", p->second}} : Json();
+        };
+        auto reply = [&](const pair<string, int64_t>* p) {
+            Json pos = posJson(p);
+            // durable is reserved for "covered by backup"; for now the append
+            // itself (fsynced) is the durable point.
+            res.set_content(Json{{"ok", true}, {"pos", pos}, {"durable", pos}}.dump(),
+                            "application/json");
+        };
+
+        // One app's batches are serialized here; the disk work below holds
+        // only this per-app lock, never g_appsMutex.
+        auto ing = logIngestFor(id);
+        lock_guard<mutex> ingLock(ing->m);
+        loadLogPos(dataDir, id, *ing);
+        auto stIt = ing->pos.find(src);
+        const pair<string, int64_t>* stored = stIt != ing->pos.end() ? &stIt->second : nullptr;
+        if (!v2) {
+            if (!bfile.empty() && stored && stored->first == bfile && bend <= stored->second) {
+                res.set_content("ok (duplicate)", "text/plain");
+                return;
+            }
+        } else if (stored && !reset && !(prev && *prev == *stored)) {
+            if (!bfile.empty() && bfile == stored->first && bend == stored->second) {
+                reply(stored);   // resend of the last accepted batch
+                return;
+            }
+            res.status = 409;
+            res.set_content(Json{{"ok", false}, {"pos", posJson(stored)}}.dump(),
+                            "application/json");
             return;
         }
-        // Seed history before appending new lines, so old lines keep lower seqs.
-        preloadAppLogs(dataDir, id, st);
-        ofstream out(dir / ("log-" + getTimestampString("%Y-%m-%d") + ".jsonl"), ios::app);
+
+        // Seed history before appending new lines, so old lines keep lower
+        // seqs and the preload does not read back the rows appended below.
+        {
+            lock_guard<mutex> lock(g_appsMutex);
+            preloadAppLogs(dataDir, id, g_apps[id]);
+        }
+        vector<string> texts;
+        string rows;
         for (auto& l : jsafe::array(body, "lines")) {
             if (!l.is_string()) continue;
-            LogLine line{st.nextLogSeq++, now, src, l.get<string>()};
-            out << Json({{"at", line.at}, {"src", line.src}, {"text", line.text}}).dump() << "\n";
-            st.logs.push_back(std::move(line));
-            if (st.logs.size() > kLogRingSize) st.logs.pop_front();
+            texts.push_back(l.get<string>());
+            rows += Json({{"at", now}, {"src", src}, {"text", texts.back()}}).dump() + "\n";
         }
-        if (!bfile.empty()) seen = {bfile, bend};
-        res.set_content("ok", "text/plain");
+        if (!rows.empty()) {
+            error_code ec;
+            fs::create_directories(dir, ec);
+            fs::path logPath = dir / ("log-" + getTimestampString("%Y-%m-%d") + ".jsonl");
+            if (!fileutil::appendDurable(logPath, rows)) {
+                if (!ing->writeFailing) {
+                    ing->writeFailing = true;
+                    logError("anchorbolt") << "log from '" << id << "' NOT stored: cannot append to "
+                                           << logPath.string() << " (disk full or not writable);"
+                                           << " the agent keeps it and retries";
+                }
+                res.status = 507;
+                res.set_content(Json{{"ok", false}, {"error", "log append failed on the server"}}.dump(),
+                                "application/json");
+                return;
+            }
+            if (ing->writeFailing) {
+                ing->writeFailing = false;
+                logNotice("anchorbolt") << "log from '" << id << "' is being stored again";
+            }
+        }
+        if (!bfile.empty()) {
+            ing->pos[src] = {bfile, bend};
+            stored = &ing->pos[src];
+            // The lines are on disk, so the batch is acknowledged even if the
+            // position file cannot be written: a stale position only makes
+            // the agent resend (duplicates), never lose lines.
+            if (!saveLogPos(dataDir, id, *ing)) {
+                logWarning("anchorbolt") << "could not write " << logPosPath(dataDir, id).string();
+            }
+        }
+        if (!texts.empty()) {
+            lock_guard<mutex> lock(g_appsMutex);
+            auto& st = g_apps[id];
+            for (auto& t : texts) {
+                st.logs.push_back(LogLine{st.nextLogSeq++, now, src, std::move(t)});
+                if (st.logs.size() > kLogRingSize) st.logs.pop_front();
+            }
+        }
+        if (v2) reply(stored);
+        else res.set_content("ok", "text/plain");
     });
 
     // Log lines newer than ?after=<seq> (0 = everything buffered).
