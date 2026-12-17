@@ -87,6 +87,20 @@ first (`--spool-keep <days>`, `--spool-max-mb <MB>`; config
 the venue machine's clock is synced (NTP); the dashboard says so when a
 machine's clock is off by 30 s or more.
 
+> **Machines that must not write to disk.** Some venue machines run a
+> read-only system image whose writes go to RAM, and are switched off by
+> cutting the power. There, log files and the spool would slowly fill the
+> RAM. Start those with `--no-disk` (config: `"noDisk": true`): the venue then
+> writes no log files, no push cursor and no spool. The app's output (taken
+> from its stdout/stderr — it gets no log file), the supervisor log and the
+> records are kept in memory, at most `--spool-max-mb` (32 MB by default in
+> this mode, oldest dropped first and reported) and sent to the server, so a
+> short outage is still bridged. **What the server has not received when the
+> power goes is lost** — that is the trade-off. `--log-dir` / `--log-keep` are
+> refused with it; without a server, logs go to stdout only. The few small
+> files it still writes once at startup are listed in
+> [Architecture](ARCHITECTURE.md#no-disk-mode).
+
 ![The wall with one app](images/wall-single.png)
 
 ![Detail view — graphs and logs](images/detail.png)
