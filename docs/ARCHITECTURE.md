@@ -274,7 +274,7 @@ httplib) plus a small WebSocket hub. It answers:
   (log lines). All record kinds go through one ingest function: correct the
   time, write, acknowledge, move the alive time, decide on notifications.
 - **Read** (for the dashboard): `GET /api/apps`, `/api/thumb/<id>`,
-  `/api/image/<id>/<name>`, `/api/history/<id>` (heartbeat series),
+  `/api/image/<id>/<name>`, `/api/history/<id>` (heartbeat series; `?date=YYYY-MM-DD` for a past day),
   `/api/log/<id>?after=<seq>`, `/api/alert/<id>?after=<seq>`.
 - **Command bridge**: `POST /api/command/<id>` relays a request to the app
   over the WebSocket hub and blocks on the reply.
@@ -312,6 +312,7 @@ anchorbolt-data/
 └── apps/<id>/               # per-app content — delete per client
     ├── heartbeat-*.jsonl  log-*.jsonl  alert-*.jsonl
     ├── recpos.json  logpos.json   # what the server holds (records / logs)
+    ├── thinned.json         # heartbeat days already thinned (retention)
     ├── thumbs/              # timestamp-named JPEGs — the directory *is* the index
     └── images/<name>/       # custom statusImage streams
 ```
@@ -345,11 +346,15 @@ connection must send a valid hello within 10 s or it is closed.
 
 **Retention** (`--keep-days`, default 90, 0 = forever) prunes stored JSONL and
 images older than the cutoff, hourly. Thumbnails get an extra thinning: the last
-24h is kept complete, older shots thin to one per hour. This is **independent of
+24h is kept complete, older shots thin to one per hour. Heartbeat history is
+thinned the same way: a day file lying entirely more than 24h back keeps the
+first row of each minute plus the rows on both sides of every pid change and
+every `responding: false` run (about 0.7 MB a day instead of about 12 MB at a
+3 s heartbeat); `thinned.json` in the app's folder records which days are done. This is **independent of
 the venue-side `--log-keep`** — deletions never propagate in either
 direction, and the server typically keeps things *longer* than the venue machine (its
 whole reason to exist is after-the-fact investigation). All pruning is filename
-string math; no mtime, no parsing.
+string math; no mtime (heartbeat thinning alone reads the rows it thins).
 
 ---
 
