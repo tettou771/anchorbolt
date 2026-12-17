@@ -1164,7 +1164,7 @@ bool opSeesApp(const optional<token::Operator>& op, const string& dataDir,
 // Independent policy from any app's local --log-keep (deletions never
 // propagate in either direction; the server typically keeps LONGER than the
 // venue machine). All timestamps live in filenames, so pruning is pure string math —
-// no mtime, no parsing.
+// no mtime; only heartbeat thinning reads the rows it thins.
 
 // Format a past time with strftime (getTimestampString only does "now").
 string fmtTimePoint(chrono::system_clock::time_point t, const char* fmt) {
@@ -1207,6 +1207,126 @@ int thinJpegs(const fs::path& dir, const string& hourlyBefore, const string& dro
     return removed;
 }
 
+// Heartbeat history thinning. A venue writes a row every poll (3 s by
+// default), so a day file is ~12 MB. Day files that lie entirely more than
+// kHeartbeatFullHours in the past are reduced to the first row of each minute,
+// plus the rows around every change of state, where state = (health.pid,
+// health.responding == false). Both rows of a change are kept: the last row of
+// the old state and the first row of the new one. So a restart (new pid) and
+// each hang (responding:false run) keep their exact start and end times, at
+// any length.
+//
+// Rows are sorted by "at" first (a resent backlog lands out of order) and
+// written back as they were, byte for byte, via writeAtomic under the app's
+// record-ingest lock (the lock the heartbeat appenders hold), so a resent row
+// appended at the same moment is not lost.
+//
+// Already-thinned files: <app>/thinned.json maps day -> file size right after
+// thinning. A file whose size still matches is skipped without being read; a
+// late resent row appended to a thinned day changes the size, and the next
+// pass thins that day again. Readers never see the marker (it is not a
+// heartbeat-*.jsonl file), and losing it only costs one re-read per day.
+constexpr int kHeartbeatFullHours = 24;
+
+bool validAppId(const string& id);
+
+struct HeartbeatThinStats { int files = 0; uintmax_t before = 0, after = 0; };
+
+// Thinned rows of one day file (lines as read; order sorted by "at").
+string thinHeartbeatRows(vector<string>& lines) {
+    struct Row { string at; string state; size_t i; };
+    vector<Row> rows;
+    rows.reserve(lines.size());
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (lines[i].empty()) continue;
+        Json j = Json::parse(lines[i], nullptr, false);
+        Row r{"", "", i};
+        if (j.is_object()) {
+            r.at = jsafe::str(j, "at");
+            const Json* h = j.contains("health") && j["health"].is_object() ? &j["health"] : nullptr;
+            if (h) {
+                r.state = h->contains("pid") ? (*h)["pid"].dump() : "";
+                if (h->contains("responding") && (*h)["responding"] == false) r.state += "|hang";
+            }
+        }
+        rows.push_back(std::move(r));
+    }
+    stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.at < b.at; });
+    string out;
+    string keptMinute;
+    for (size_t k = 0; k < rows.size(); ++k) {
+        const Row& r = rows[k];
+        string minute = r.at.substr(0, 16);   // YYYY-MM-DDTHH:MM
+        bool keep = minute != keptMinute ||
+                    (k > 0 && rows[k - 1].state != r.state) ||
+                    (k + 1 < rows.size() && rows[k + 1].state != r.state);
+        if (!keep) continue;
+        keptMinute = minute;
+        out += lines[r.i];
+        out += "\n";
+    }
+    return out;
+}
+
+// Thin an app's heartbeat day files older than `thinBefore` (YYYY-MM-DD).
+void thinHeartbeats(const fs::path& appDir, const string& thinBefore, HeartbeatThinStats& st) {
+    string id = appDir.filename().string();
+    if (!validAppId(id)) return;
+    error_code ec;
+    vector<pair<string, fs::path>> days;   // (YYYY-MM-DD, file)
+    for (auto& e : fs::directory_iterator(appDir, ec)) {
+        string n = e.path().filename().string();
+        if (n.size() != 10 + 10 + 6 || n.rfind("heartbeat-", 0) != 0 ||
+            n.compare(n.size() - 6, 6, ".jsonl") != 0) continue;
+        string day = n.substr(10, 10);
+        if (day < thinBefore) days.push_back({day, e.path()});
+    }
+    if (days.empty()) return;
+
+    fs::path markPath = appDir / "thinned.json";
+    Json mark = Json::object();
+    {
+        ifstream in(markPath);
+        if (in) {
+            Json j = Json::parse(in, nullptr, false);
+            if (j.is_object()) mark = j;
+        }
+    }
+    Json next = Json::object();
+    auto ing = recIngestFor(id);
+    for (auto& [day, path] : days) {
+        lock_guard<mutex> lock(ing->m);   // same lock as the heartbeat appenders
+        error_code e2;
+        uintmax_t size = fs::file_size(path, e2);
+        if (e2) continue;
+        if (mark.contains(day) && mark[day].is_number_unsigned() &&
+            mark[day].get<uintmax_t>() == size) {
+            next[day] = size;
+            continue;
+        }
+        vector<string> lines;
+        {
+            ifstream in(path, ios::binary);
+            string line;
+            while (getline(in, line)) lines.push_back(std::move(line));
+        }
+        string out = thinHeartbeatRows(lines);
+        if (out.size() < size) {
+            if (!fileutil::writeAtomic(path, out)) {
+                logWarning("anchorbolt") << "retention: could not rewrite " << path.string();
+                continue;
+            }
+            ++st.files;
+            st.before += size;
+            st.after += out.size();
+            size = out.size();
+        }
+        next[day] = size;
+    }
+    if (next != mark && !fileutil::writeAtomic(markPath, next.dump() + "\n"))
+        logWarning("anchorbolt") << "retention: could not write " << markPath.string();
+}
+
 void pruneData(const fs::path& dataDir, int keepDays) {
     auto now = chrono::system_clock::now();
     string dropDate  = keepDays > 0
@@ -1214,9 +1334,12 @@ void pruneData(const fs::path& dataDir, int keepDays) {
     string dropStamp = keepDays > 0
         ? fmtTimePoint(now - chrono::hours(24) * keepDays, "%Y%m%d-%H%M%S") : "";
     string hourlyBefore = fmtTimePoint(now - chrono::hours(24), "%Y%m%d-%H%M%S");
+    // A heartbeat day file is thinned once all of it is past the full window.
+    string thinBefore = fmtTimePoint(now - chrono::hours(kHeartbeatFullHours), "%Y-%m-%d");
 
     error_code ec;
     int removed = 0;
+    HeartbeatThinStats hb;
     fs::path contentRoot = newLayout(dataDir) ? dataDir / "apps" : dataDir;
     for (auto& appDir : fs::directory_iterator(contentRoot, ec)) {
         error_code e2;
@@ -1238,6 +1361,7 @@ void pruneData(const fs::path& dataDir, int keepDays) {
                 }
             }
         }
+        thinHeartbeats(appDir.path(), thinBefore, hb);
         removed += thinJpegs(appDir.path() / "thumbs", hourlyBefore, dropStamp);
         for (auto& e : fs::directory_iterator(appDir.path() / "images", e2)) {
             if (e.is_directory(e2)) removed += thinJpegs(e.path(), hourlyBefore, dropStamp);
@@ -1246,6 +1370,11 @@ void pruneData(const fs::path& dataDir, int keepDays) {
     if (removed > 0) {
         logNotice("anchorbolt") << "retention: removed " << removed << " stored file(s)"
                                 << (keepDays > 0 ? " (keep " + to_string(keepDays) + " days)" : "");
+    }
+    if (hb.files > 0) {
+        logNotice("anchorbolt") << "retention: thinned " << hb.files << " heartbeat day file(s) to "
+                                << "one row per minute plus state changes ("
+                                << hb.before / 1024 << " KB -> " << hb.after / 1024 << " KB)";
     }
 }
 
@@ -5360,13 +5489,23 @@ int cmdServe(const vector<string>& args) {
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
         if (!appVisible(req, id)) { res.status = 404; return; }
-        ifstream in(appContentDir(dataDir, id) / ("heartbeat-" + getTimestampString("%Y-%m-%d") + ".jsonl"));
+        // ?date=YYYY-MM-DD reads that whole day instead (older days are
+        // thinned to about one row per minute), spread over at most 1200 rows.
+        string date = getTimestampString("%Y-%m-%d");
+        bool wholeDay = req.has_param("date");
+        if (wholeDay) {
+            date = req.get_param_value("date");
+            bool ok = date.size() == 10 && date[4] == '-' && date[7] == '-';
+            for (char c : date) if (c != '-' && !isdigit((unsigned char)c)) ok = false;
+            if (!ok) { res.status = 400; res.set_content("bad date", "text/plain"); return; }
+        }
+        ifstream in(appContentDir(dataDir, id) / ("heartbeat-" + date + ".jsonl"));
         deque<string> lines;
         string line;
         while (getline(in, line)) {
             if (line.empty()) continue;
             lines.push_back(line);
-            if (lines.size() > 2400) lines.pop_front();
+            if (!wholeDay && lines.size() > 2400) lines.pop_front();
         }
         // Sort key: the "at" string (ISO local time sorts as text).
         vector<pair<string, size_t>> order;
@@ -5375,6 +5514,13 @@ int cmdServe(const vector<string>& args) {
             order.push_back({p == string::npos ? "" : lines[i].substr(p + 6, 19), i});
         }
         stable_sort(order.begin(), order.end());
+        if (wholeDay && order.size() > 1200) {
+            vector<pair<string, size_t>> spread;
+            size_t step = (order.size() + 1198) / 1199;   // room for the last row
+            for (size_t i = 0; i < order.size(); i += step) spread.push_back(order[i]);
+            if (spread.back() != order.back()) spread.push_back(order.back());
+            order.swap(spread);
+        }
         if (order.size() > 1200) order.erase(order.begin(), order.end() - 1200);
         string body = "[";
         for (size_t i = 0; i < order.size(); ++i) {
