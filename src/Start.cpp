@@ -28,6 +28,7 @@ static const char* const kAppMcpHost = "127.0.0.1";
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
@@ -74,6 +75,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
+// --no-disk: the memory budget for logs and records when --spool-max-mb is not given.
+constexpr int kNoDiskDefaultMB = 32;
+
 struct StartOptions {
     string runPath;              // app binary (positional, required)
     vector<string> appArgs;      // passed to the app verbatim (after --)
@@ -81,8 +85,13 @@ struct StartOptions {
     string projectDir;           // derived: TrussC project root (git/trusscli home)
     string logDir;               // empty = platform default (~/Library/Logs/anchorbolt/<id> etc.)
     int    logKeepDays = 30;     // prune logs older than this (0 = keep forever)
+    bool   logKeepSet = false;   // --log-keep / config log.keepDays given
     int    spoolKeepDays = 3;    // record spool cap: drop unsent records older than this...
     int    spoolMaxMB = 500;     // ...or the oldest beyond this size (0 = no limit each)
+    bool   spoolMaxSet = false;  // --spool-max-mb / config spool.maxMB given
+    bool   noDisk = false;       // --no-disk: write nothing to disk; logs and records
+                                 // are kept in memory (spoolMaxMB, default
+                                 // kNoDiskDefaultMB) and lost on power-off
     int    port        = 47777;  // TRUSSC_MCP_PORT
     bool   portExplicit = false; // --port / config given -> exact, no scanning
     int    watchdogTimeoutSec = 10;  // unresponsive this long -> restart (0 = process-exit only)
@@ -468,17 +477,13 @@ string localStamp(const char* fmt) {
     return string(buf, n);
 }
 
-// Supervisor event log: one line per lifecycle event, daily files next to the
-// app logs. This is what you read the morning after — when/why restarts
-// happened, with the machine's memory state at each failure.
-// Called from the loop, sender, WebSocket and update threads: the mutex keeps
-// each line whole and in one file.
-void eventLog(const fs::path& logDir, const string& msg) {
-    static mutex mtx;
-    lock_guard<mutex> lock(mtx);
-    ofstream out(logDir / ("anchorbolt-" + localStamp("%Y-%m-%d") + ".log"), ios::app);
-    out << "[" << localStamp("%H:%M:%S") << "] " << msg << "\n";
-}
+// Supervisor event log: one line per lifecycle event. This is what you read
+// the morning after — when/why restarts happened, with the machine's memory
+// state at each failure. Where the line goes is the venue store's business
+// (VenueStore below): a daily file next to the app logs, or memory with
+// --no-disk. Called from the loop, sender, WebSocket and update threads.
+void storeEventLine(const string& msg);   // defined with the stores
+void eventLog(const string& msg) { storeEventLine(msg); }
 
 string machineMemNote() {
     MachineMem m = machineMem();
@@ -552,15 +557,15 @@ string g_updateFailedAt;
 // Runs detached: pipeline output streams into the supervisor event log line
 // by line (prefixed "[update]"), which the log push forwards live — the
 // dashboard's log panel doubles as the build console.
-void startUpdateJob(const StartOptions& opt, const fs::path& logDir) {
+void startUpdateJob(const StartOptions& opt) {
     if (g_updateRunning.exchange(true)) return;
-    thread([opt, logDir]() {
+    thread([opt]() {
 #ifdef _WIN32
         _putenv_s("GIT_TERMINAL_PROMPT", "0");  // never hang on a credential prompt
 #else
         setenv("GIT_TERMINAL_PROMPT", "0", 1);  // never hang on a credential prompt
 #endif
-        eventLog(logDir, "[update] started (" + to_string(opt.updateCmds.size()) +
+        eventLog("[update] started (" + to_string(opt.updateCmds.size()) +
                          " steps in " + opt.projectDir + ")");
         string gitBefore = gitHash(opt.projectDir);
         // Keep the running binary for rollback BEFORE the build replaces it.
@@ -583,12 +588,12 @@ void startUpdateJob(const StartOptions& opt, const fs::path& logDir) {
         fs::copy_file(opt.runPath, prev, fs::copy_options::overwrite_existing, ec);
         auto restoreIfMissing = []() {};
 #endif
-        if (ec) eventLog(logDir, "[update] warning: binary backup failed: " + ec.message());
+        if (ec) eventLog("[update] warning: binary backup failed: " + ec.message());
 
         bool ok = true;
         for (size_t i = 0; i < opt.updateCmds.size(); ++i) {
             const string& cmd = opt.updateCmds[i];
-            eventLog(logDir, "[update] $ " + cmd);
+            eventLog("[update] $ " + cmd);
 #ifdef _WIN32
             string full = "cd /d " + quotePath(opt.projectDir) + " && (" + cmd + ") 2>&1";
 #else
@@ -596,7 +601,7 @@ void startUpdateJob(const StartOptions& opt, const fs::path& logDir) {
 #endif
             FILE* f = popen(full.c_str(), "r");
             if (!f) {
-                eventLog(logDir, "[update] FAILED to launch: " + cmd);
+                eventLog("[update] FAILED to launch: " + cmd);
                 ok = false;
                 break;
             }
@@ -605,7 +610,7 @@ void startUpdateJob(const StartOptions& opt, const fs::path& logDir) {
                 string line(buf);
                 while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
                     line.pop_back();
-                if (!line.empty()) eventLog(logDir, "[update] " + line);
+                if (!line.empty()) eventLog("[update] " + line);
             }
             int st = pclose(f);
 #ifdef _WIN32
@@ -616,7 +621,7 @@ void startUpdateJob(const StartOptions& opt, const fs::path& logDir) {
             if (code != 0) {
                 string fmsg = "update FAILED (exit " + to_string(code) + "): " + cmd +
                               " — app keeps running on the old binary";
-                eventLog(logDir, "[update] " + fmsg);
+                eventLog("[update] " + fmsg);
                 if (auto n = g_notifier) n->notify("update", fmsg);
                 ok = false;
                 break;
@@ -629,7 +634,7 @@ void startUpdateJob(const StartOptions& opt, const fs::path& logDir) {
             if (i == 0 && !opt.updateCustom) {
                 string gitAfter = gitHash(opt.projectDir);
                 if (!gitAfter.empty() && gitAfter == gitBefore && gitAfter != g_updateFailedAt) {
-                    eventLog(logDir, "[update] already up to date (" + gitAfter +
+                    eventLog("[update] already up to date (" + gitAfter +
                                      "); nothing to do, app keeps running");
                     restoreIfMissing();
                     g_updateRunning = false;
@@ -642,7 +647,7 @@ void startUpdateJob(const StartOptions& opt, const fs::path& logDir) {
             if (!fs::exists(opt.runPath, e2)) {
                 // A "successful" pipeline that produced no binary (custom
                 // pipeline oddity): nothing to restart onto.
-                eventLog(logDir, "[update] pipeline produced no binary at " + opt.runPath +
+                eventLog("[update] pipeline produced no binary at " + opt.runPath +
                                  "; app keeps running");
                 restoreIfMissing();
                 ok = false;
@@ -650,7 +655,7 @@ void startUpdateJob(const StartOptions& opt, const fs::path& logDir) {
         }
         if (ok) {
             g_updateFailedAt.clear();
-            eventLog(logDir, "[update] pipeline succeeded; restarting onto the new binary");
+            eventLog("[update] pipeline succeeded; restarting onto the new binary");
             g_updateVerify = true;
             g_restartRequested = true;
         } else {
@@ -662,7 +667,8 @@ void startUpdateJob(const StartOptions& opt, const fs::path& logDir) {
 }
 
 // --- log shipping (delivery cursor) ------------------------------------------
-// The local daily log files ARE the offline spool. A persisted cursor marks
+// The local daily log files ARE the offline spool (with --no-disk: in-memory
+// log files, see MemoryStore). A persisted cursor marks
 // how far the server has CONFIRMED receipt; it advances only on a 200, so
 // lines produced while the server was unreachable ship on reconnect — even
 // across anchorbolt or machine restarts. Semantics: at-least-once. The batch
@@ -856,9 +862,140 @@ private:
     bool reachable_ = true;  // assume up so the first failure logs
 };
 
+// A random spool identity (16 hex digits).
+string randomId() {
+    static const char* hex = "0123456789abcdef";
+    random_device rd;
+    string s;
+    for (int i = 0; i < 16; ++i) s += hex[rd() % 16];
+    return s;
+}
+
+// Venue unix ms as local "YYYY-MM-DD HH:MM", for log lines.
+string stampMs(int64_t ms) {
+    time_t t = (time_t)(ms / 1000);
+    tm lt{};
+#ifdef _WIN32
+    localtime_s(&lt, &t);
+#else
+    localtime_r(&t, &lt);
+#endif
+    char buf[32];
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &lt);
+    return buf;
+}
+
+// --- venue store ---------------------------------------------------------------
+// Where `start` keeps what it has not delivered yet: the supervisor event log,
+// the app's log, the log push cursor and the record spool. Two backends:
+//   DiskStore   (default)    daily log files, push-cursor.json and spool/ in
+//                            the log dir; survives restarts and power cuts
+//   MemoryStore (--no-disk)  everything in memory under one byte budget,
+//                            oldest dropped first; nothing written to disk,
+//                            lost on power-off
+// The log shippers and the record sender only see these interfaces.
+
+// One record as the spool holds it (record protocol 3, Records.h).
+struct SpoolRec {
+    uint64_t seq = 0;
+    int64_t  at = 0;
+    string   kind;   // heartbeat | event | thumb | image
+    string   name;   // image name
+    string   line;   // the record as spooled (one JSON object)
+};
+
+// The record spool as the sender uses it. Thread-safe.
+class RecordStore {
+public:
+    virtual ~RecordStore() = default;
+    // Any thread: a new record (JSON data, or a JPEG for thumb/image).
+    virtual void add(const string& kind, Json data) = 0;
+    virtual void addImage(const string& kind, const string& name,
+                          const vector<unsigned char>& jpg) = 0;
+    virtual string id() const = 0;
+    virtual uint64_t lastSeq() const = 0;
+    // The oldest record still here (the server settles everything below it).
+    virtual uint64_t from() const = 0;
+    // The position the server confirmed, as saved last time (0 = none).
+    virtual uint64_t savedAcked() const = 0;
+    // The newest records the server does not hold yet (live first).
+    virtual vector<SpoolRec> live(const records::RangeSet& done) = 0;
+    // The oldest records the server does not hold yet.
+    virtual vector<SpoolRec> backlog(const records::RangeSet& done) = 0;
+    // The JPEG of a thumb/image record (false = gone).
+    virtual bool blob(uint64_t seq, string& out) = 0;
+    // The server holds every record up to `acked`.
+    virtual void settle(uint64_t acked) = 0;
+    // Apply the caps (age, size) and report what was dropped unsent.
+    virtual void enforceCap(uint64_t acked) = 0;
+    // A new identity: the server starts a fresh sequence for it.
+    virtual void newId() = 0;
+    // Persist the server's confirmed position (lazily).
+    virtual bool save(uint64_t acked) = 0;
+    // Before a reboot: make everything recorded so far durable.
+    virtual void syncAll() = 0;
+};
+
+// Byte range [base, end) of one log "file" that is still here.
+struct LogSpan {
+    int64_t base = 0, end = 0;
+};
+
+class VenueStore {
+public:
+    virtual ~VenueStore() = default;
+
+    // For the startup line: where logs are kept.
+    virtual string describe() const = 0;
+
+    // One supervisor event line (no timestamp; the store adds it). Any thread.
+    virtual void eventLine(const string& msg) = 0;
+
+    // Called at each app spawn: the TRUSSC_LOG_FILE for this run. "" = the
+    // app writes no log file; its console output is captured instead (see
+    // capturesAppOutput) or simply inherited.
+    virtual string appLogTarget() = 0;
+    virtual bool capturesAppOutput() const { return false; }
+    // Captured console output of the app (capturesAppOutput only). eof: the
+    // run ended; a last line without a newline is completed.
+    virtual void appOutput(const char*, size_t, bool /*eof*/) {}
+
+    // Log files as the shippers see them, by name ("app-..." / "anchorbolt-...").
+    // activeLog: the file being written now for that prefix.
+    virtual string activeLog(const string& prefix) = 0;
+    virtual vector<string> logNames(const string& prefix) = 0;
+    virtual optional<LogSpan> logSpan(const string& name) = 0;
+    // Up to `max` bytes of `name` starting at `off` (off >= base).
+    virtual string readLog(const string& name, int64_t off, int64_t max) = 0;
+    // The server holds `name` up to `end` (the memory store frees it).
+    virtual void logDelivered(const string&, int64_t) {}
+    // True when the logs begin with this process (nothing kept from before):
+    // the shippers then send from the start and ask the server for a reset.
+    virtual bool logsStartFresh() const = 0;
+    // Delete log files older than keepDays; `protect` maps a prefix to the
+    // shipper's cursor file (not yet delivered, kept regardless of age).
+    virtual void pruneLogs(int keepDays, const map<string, string>& protect) = 0;
+
+    // The log push cursor (an empty object = none saved).
+    virtual Json loadCursor() = 0;
+    virtual bool saveCursor(const Json& cursor) = 0;
+    virtual string cursorLocation() const = 0;
+
+    // The record spool (created on first use: only a venue with a server has one).
+    virtual RecordStore& records() = 0;
+};
+
+// The store `start` runs with; set once in cmdStart, never destroyed
+// (a detached sender thread may still log at exit).
+VenueStore* g_store = nullptr;
+
+void storeEventLine(const string& msg) {
+    if (g_store) g_store->eventLine(msg);
+}
+
 // One log source (prefix "app-" or "anchorbolt-"): reads complete lines from
-// the daily files in cursor order, rolling across days, and ships them via
-// ServerPush. Cursor persistence is the caller's job (lazily, so SD cards
+// the store's log files in cursor order, rolling across days, and ships them
+// via ServerPush. Cursor persistence is the caller's job (lazily, so SD cards
 // aren't worn down by a write every cycle). Lives on the PushSender thread.
 class LogShipper {
 public:
@@ -867,9 +1004,18 @@ public:
     // No saved cursor: anchor at the current end of the active file — history
     // from before anchorbolt ever pushed is not uploaded (a protocol 2 server
     // that already holds a position moves us back to it). A saved cursor
-    // resumes exactly, including a previous session's unsent tail.
-    void init(const Json& saved, const fs::path& activeFile) {
-        if (!jsafe::str(saved, "file").empty()) {
+    // resumes exactly, including a previous session's unsent tail. A store
+    // whose logs begin with this process (--no-disk) sends from the start,
+    // and the first batch asks the server for a reset: it continues nothing.
+    void init(const Json& saved, VenueStore& store) {
+        const string active = store.activeLog(prefix_);
+        if (store.logsStartFresh()) {
+            file_ = active;
+            auto span = store.logSpan(active);
+            offset_ = span ? span->base : 0;
+            resetNext_ = true;
+            dirty_ = true;
+        } else if (!jsafe::str(saved, "file").empty()) {
             file_ = jsafe::str(saved, "file");
             offset_ = jsafe::i64(saved, "offset");
             const Json& a = jsafe::object(saved, "acked");
@@ -878,10 +1024,9 @@ public:
             else if (!saved.contains("acked"))   // cursor from an older build
                 acked_ = LogPos{file_, offset_};
         } else {
-            error_code ec;
-            file_ = activeFile.filename().string();
-            offset_ = (int64_t)fs::file_size(activeFile, ec);
-            if (ec) offset_ = 0;
+            file_ = active;
+            auto span = store.logSpan(active);
+            offset_ = span ? span->end : 0;
             dirty_ = true;
         }
     }
@@ -894,17 +1039,17 @@ public:
     // Ship ONE pending batch (the sender checks for a heartbeat between
     // batches). Transport failure or a refusal ends this cycle's budget and
     // keeps the batch for the next one.
-    void shipOne(ServerPush& push, const fs::path& dir, const fs::path& activeFile) {
+    void shipOne(ServerPush& push, VenueStore& store) {
         if (budget_ <= 0) return;
         if (chrono::steady_clock::now() < retryAt_) { budget_ = 0; return; }  // refused: slow pace
-        const string active = activeFile.filename().string();
-        if (!inflight_) inflight_ = nextBatch(dir, active);
+        const string active = store.activeLog(prefix_);
+        if (!inflight_) inflight_ = nextBatch(store, active);
         if (!inflight_) { budget_ = 0; return; }   // drained
         --budget_;
         LogReply r = push.logs(src_, *inflight_, acked_, resetNext_);
         if (r.kind != LogReply::Refused && r.status > 0 && refused_) {
             refused_ = false;
-            eventLog(dir, "[log] server accepts " + src_ + " log uploads again");
+            eventLog("[log] server accepts " + src_ + " log uploads again");
         }
         switch (r.kind) {
         case LogReply::Accepted:                   // confirmed — advance the cursor
@@ -912,10 +1057,11 @@ public:
             acked_ = LogPos{inflight_->file, inflight_->end};
             resetNext_ = false;
             dirty_ = true;
+            store.logDelivered(inflight_->file, inflight_->end);
             inflight_.reset();
             break;
         case LogReply::Moved:
-            moveTo(dir, active, *r.pos);
+            moveTo(store, active, *r.pos);
             break;
         case LogReply::Refused:
             if (!refused_) {
@@ -925,7 +1071,7 @@ public:
                              "lines stay queued here, retrying every " +
                              to_string(kRefusedRetrySec) + "s";
                 logWarning("anchorbolt") << msg;
-                eventLog(dir, msg);
+                eventLog(msg);
             }
             retryAt_ = chrono::steady_clock::now() + chrono::seconds(kRefusedRetrySec);
             budget_ = 0;
@@ -939,10 +1085,11 @@ public:
                          to_string(inflight_->end) + " (HTTP " + to_string(r.status) +
                          "); skipped";
             logWarning("anchorbolt") << msg;
-            eventLog(dir, msg);
+            eventLog(msg);
             offset_ = inflight_->end;
             resetNext_ = true;
             dirty_ = true;
+            store.logDelivered(inflight_->file, inflight_->end);
             inflight_.reset();
             break;
         }
@@ -966,61 +1113,59 @@ private:
     static constexpr size_t  kMaxBatchLines      = 500;
     static constexpr int     kRefusedRetrySec    = 60;
 
+    // One of our log file names: the prefix, ".log", no path separators.
+    bool ours(const string& n) const {
+        return n.rfind(prefix_, 0) == 0 && n.size() > 4 &&
+               n.compare(n.size() - 4, 4, ".log") == 0 &&
+               n.find_first_of("/\\") == string::npos;
+    }
+
     // The server holds `pos` for this source, not what we sent as prev:
     // continue from there. If that spot no longer exists here (file pruned,
     // or shorter than pos), resend from the oldest file we still have that
     // is not older than pos.file — or the start of the active file — and ask
     // the server to accept it as a reset. The cursor's file is what
     // pruneLogs protects, so files to be re-sent stay on disk.
-    void moveTo(const fs::path& dir, const string& active, const LogPos& pos) {
+    void moveTo(VenueStore& store, const string& active, const LogPos& pos) {
         string was = file_ + ":" + to_string(offset_);
         inflight_.reset();
         const string& pf = pos.first;
-        bool ours = pf.rfind(prefix_, 0) == 0 && pf.size() > 4 &&
-                    pf.compare(pf.size() - 4, 4, ".log") == 0 &&
-                    pf.find_first_of("/\\") == string::npos;
-        error_code ec;
-        int64_t size = ours ? (int64_t)fs::file_size(dir / pf, ec) : -1;
+        bool mine = ours(pf);
+        optional<LogSpan> span = mine ? store.logSpan(pf) : nullopt;
         dirty_ = true;
-        if (ours && !ec && pos.second >= 0 && size >= pos.second) {
+        if (span && pos.second >= span->base && span->end >= pos.second) {
             file_ = pf;
             offset_ = pos.second;
             acked_ = pos;
             resetNext_ = false;
-            eventLog(dir, "[log] server holds the " + src_ + " log up to " + pf + ":" +
-                          to_string(pos.second) + " (cursor was " + was + "); resuming from there");
+            eventLog("[log] server holds the " + src_ + " log up to " + pf + ":" +
+                     to_string(pos.second) + " (cursor was " + was + "); resuming from there");
             return;
         }
         string best;
-        if (ours) {
-            for (auto& e : fs::directory_iterator(dir, ec)) {
-                string n = e.path().filename().string();
-                if (n.rfind(prefix_, 0) != 0 || n.size() < 4 ||
-                    n.compare(n.size() - 4, 4, ".log") != 0) continue;
+        if (mine) {
+            for (const string& n : store.logNames(prefix_)) {
                 if (n < pf) continue;
                 if (best.empty() || n < best) best = n;
             }
         }
         if (best.empty()) best = active;
+        auto bspan = store.logSpan(best);
         file_ = best;
-        offset_ = 0;
+        offset_ = bspan ? bspan->base : 0;
         acked_.reset();
         resetNext_ = true;
-        eventLog(dir, "[log] server holds the " + src_ + " log up to " + pf + ":" +
-                      to_string(pos.second) + ", which this machine no longer has (cursor was " +
-                      was + "); resending from the start of " + best + " as a reset");
+        eventLog("[log] server holds the " + src_ + " log up to " + pf + ":" +
+                 to_string(pos.second) + ", which this machine no longer has (cursor was " +
+                 was + "); resending from the start of " + best + " as a reset");
     }
 
-    // Move the cursor to the oldest of our daily files newer than it (the
+    // Move the cursor to the oldest of our log files newer than it (the
     // date-stamped names sort chronologically). Pure bookkeeping: called only
     // once every byte of the current file has been confirmed.
-    bool advanceFile(const fs::path& dir, const string& active) {
+    bool advanceFile(VenueStore& store, const string& active) {
         string best;
-        error_code ec;
-        for (auto& e : fs::directory_iterator(dir, ec)) {
-            string n = e.path().filename().string();
-            if (n.rfind(prefix_, 0) != 0 || n.size() < 4 ||
-                n.compare(n.size() - 4, 4, ".log") != 0) continue;
+        for (const string& n : store.logNames(prefix_)) {
             if (n <= file_) continue;
             if (best.empty() || n < best) best = n;
         }
@@ -1028,33 +1173,33 @@ private:
             if (active <= file_) return false;  // nothing newer yet
             best = active;                      // active not on disk yet — jump
         }
+        auto span = store.logSpan(best);
         file_ = best;
-        offset_ = 0;
+        offset_ = span ? span->base : 0;
         dirty_ = true;
         return true;
     }
 
-    optional<LogBatch> nextBatch(const fs::path& dir, const string& active) {
+    optional<LogBatch> nextBatch(VenueStore& store, const string& active) {
         for (int hop = 0; hop < 64; ++hop) {  // bounded day-file rolls per call
             if (file_.empty()) return nullopt;
             bool isActive = (file_ == active);
-            error_code ec;
-            int64_t size = (int64_t)fs::file_size(dir / file_, ec);
-            if (ec) {                          // pruned or deleted underneath us
-                if (isActive || !advanceFile(dir, active)) return nullopt;
+            optional<LogSpan> span = store.logSpan(file_);
+            if (!span) {                       // pruned or deleted underneath us
+                if (isActive || !advanceFile(store, active)) return nullopt;
                 continue;
             }
-            if (offset_ > size) { offset_ = 0; dirty_ = true; }  // truncated/replaced
+            int64_t size = span->end;
+            if (offset_ > size) { offset_ = span->base; dirty_ = true; }  // truncated/replaced
+            // Dropped before it was sent (the memory store's budget; the
+            // store reports it): continue with what is still here.
+            if (offset_ < span->base) { offset_ = span->base; dirty_ = true; }
             if (offset_ == size) {
-                if (isActive || !advanceFile(dir, active)) return nullopt;
+                if (isActive || !advanceFile(store, active)) return nullopt;
                 continue;
             }
-            ifstream in(dir / file_, ios::binary);
-            if (!in) return nullopt;
-            string chunk((size_t)min(size - offset_, kMaxBatchBytes), '\0');
-            in.seekg(offset_);
-            in.read(chunk.data(), (streamsize)chunk.size());
-            chunk.resize((size_t)max<streamsize>(in.gcount(), 0));
+            string chunk = store.readLog(file_, offset_, min(size - offset_, kMaxBatchBytes));
+            if (chunk.empty()) return nullopt;
 
             LogBatch b;
             b.file = file_;
@@ -1097,7 +1242,7 @@ private:
     }
 
     string src_, prefix_;
-    string file_;          // cursor: daily file name...
+    string file_;          // cursor: log file name...
     int64_t offset_ = 0;   // ...and confirmed-delivered bytes within it
     bool dirty_ = false;   // cursor changed since the last save
     optional<LogBatch> inflight_;  // frozen until confirmed (exact resend)
@@ -1130,24 +1275,18 @@ private:
 //
 // Records are appended without fsync except events (rare, and the ones that
 // matter after a power cut); the rest is flushed at most a minute later.
-class RecordSpool {
+class RecordSpool final : public RecordStore {
 public:
-    struct Rec {
-        uint64_t seq = 0;
-        int64_t  at = 0;
-        string   kind;   // heartbeat | event | thumb | image
-        string   name;   // image name
-        string   line;   // the record as spooled (one JSON object)
-    };
+    using Rec = SpoolRec;
 
     RecordSpool(const fs::path& logDir, int keepDays, int64_t maxBytes)
-        : logDir_(logDir), dir_(logDir / "spool"), keepDays_(keepDays), maxBytes_(maxBytes) {
+        : dir_(logDir / "spool"), keepDays_(keepDays), maxBytes_(maxBytes) {
         open();
     }
 
     // --- any thread ---------------------------------------------------------
 
-    void add(const string& kind, Json data) {
+    void add(const string& kind, Json data) override {
         lock_guard<mutex> lock(mu_);
         Rec r;
         r.seq = nextSeq_++;
@@ -1157,7 +1296,7 @@ public:
         appendLocked(r, kind == "event", 0);
     }
 
-    void addImage(const string& kind, const string& name, const vector<unsigned char>& jpg) {
+    void addImage(const string& kind, const string& name, const vector<unsigned char>& jpg) override {
         lock_guard<mutex> lock(mu_);
         Rec r;
         r.seq = nextSeq_++;
@@ -1178,29 +1317,34 @@ public:
 
     // --- sender thread ------------------------------------------------------
 
-    string id() const { lock_guard<mutex> lock(mu_); return id_; }
-    uint64_t lastSeq() const { lock_guard<mutex> lock(mu_); return nextSeq_ - 1; }
+    string id() const override { lock_guard<mutex> lock(mu_); return id_; }
+    uint64_t lastSeq() const override { lock_guard<mutex> lock(mu_); return nextSeq_ - 1; }
     // Flush every segment to disk (appends are synced only for events and
     // once a minute). Before a reboot.
-    void syncAll() {
+    void syncAll() override {
         lock_guard<mutex> lock(mu_);
         error_code ec;
         for (const Seg& g : segs_)
             if (fs::exists(dir_ / g.name, ec)) fileutil::appendAll(dir_ / g.name, "", true);
     }
     // The oldest record still here (the server settles everything below it).
-    uint64_t from() const {
+    uint64_t from() const override {
         lock_guard<mutex> lock(mu_);
         return segs_.empty() ? nextSeq_ : segs_.front().first;
     }
-    uint64_t savedAcked() const { return savedAcked_; }
+    uint64_t savedAcked() const override { return savedAcked_; }
 
-    fs::path blobPath(uint64_t seq) const { return dir_ / ("img-" + to_string(seq) + ".jpg"); }
+    bool blob(uint64_t seq, string& out) override {
+        ifstream in(blobPath(seq), ios::binary);
+        if (!in) return false;
+        out.assign(istreambuf_iterator<char>(in), istreambuf_iterator<char>());
+        return !out.empty();
+    }
 
     // The newest records not yet held by the server (made in the last
     // kLiveWindowMs, this session): every JSON record of them as one batch,
     // else the oldest image. Empty when there is nothing live to send.
-    vector<Rec> live(const records::RangeSet& done) {
+    vector<Rec> live(const records::RangeSet& done) override {
         lock_guard<mutex> lock(mu_);
         int64_t cutoff = unixMs() - kLiveWindowMs;
         while (!recent_.empty() && recent_.front().at < cutoff) recent_.pop_front();
@@ -1225,7 +1369,7 @@ public:
     // segments: a run of JSON records, or one image record. An image whose
     // JPEG is gone is put into a JSON batch as is: the server refuses it as
     // malformed, which settles it.
-    vector<Rec> backlog(const records::RangeSet& done) {
+    vector<Rec> backlog(const records::RangeSet& done) override {
         vector<pair<uint64_t, fs::path>> segs;
         {
             lock_guard<mutex> lock(mu_);
@@ -1305,14 +1449,14 @@ public:
 
     // The server holds every record up to `acked`: drop the segments (and
     // their images) that lie wholly below it.
-    void settle(uint64_t acked) {
+    void settle(uint64_t acked) override {
         lock_guard<mutex> lock(mu_);
         while (segs_.size() > 1 && segs_[1].first - 1 <= acked) dropFrontLocked();
     }
 
     // The cap: drop the oldest segments while over --spool-max-mb or older
     // than --spool-keep, even if the server has not taken them yet (logged).
-    void enforceCap(uint64_t acked) {
+    void enforceCap(uint64_t acked) override {
         string msg;
         {
             lock_guard<mutex> lock(mu_);
@@ -1344,21 +1488,21 @@ public:
         }
         if (!msg.empty()) {
             logWarning("anchorbolt") << msg;
-            eventLog(logDir_, msg);
+            eventLog(msg);
         }
     }
 
     // A new identity: the server starts a fresh sequence for it (used when
     // the server holds seqs we have not made yet, e.g. this spool was
     // restored from an older copy).
-    void newId() {
+    void newId() override {
         lock_guard<mutex> lock(mu_);
         id_ = randomId();
         saveLocked(savedAcked_);
     }
 
     // Persist the server's confirmed position (lazily, with the log cursor).
-    bool save(uint64_t acked) {
+    bool save(uint64_t acked) override {
         lock_guard<mutex> lock(mu_);
         return saveLocked(acked);
     }
@@ -1379,32 +1523,13 @@ private:
         vector<uint64_t> blobs;
     };
 
-    static string randomId() {
-        static const char* hex = "0123456789abcdef";
-        random_device rd;
-        string s;
-        for (int i = 0; i < 16; ++i) s += hex[rd() % 16];
-        return s;
-    }
-
-    static string stampMs(int64_t ms) {
-        time_t t = (time_t)(ms / 1000);
-        tm lt{};
-#ifdef _WIN32
-        localtime_s(&lt, &t);
-#else
-        localtime_r(&t, &lt);
-#endif
-        char buf[32];
-        strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &lt);
-        return buf;
-    }
-
     static string segName(uint64_t first) {
         char buf[48];
         snprintf(buf, sizeof(buf), "rec-%016llu.jsonl", (unsigned long long)first);
         return buf;
     }
+
+    fs::path blobPath(uint64_t seq) const { return dir_ / ("img-" + to_string(seq) + ".jpg"); }
 
     void writeFailed(const string& what) {
         if (writeFailing_) return;
@@ -1412,7 +1537,7 @@ private:
         string msg = "[records] cannot write the spool (" + what + "); new records are only"
                      " sent while they are recent, nothing is kept for later";
         logWarning("anchorbolt") << msg;
-        eventLog(logDir_, msg);
+        eventLog(msg);
     }
 
     // Start a new segment for a record made at `at` if the current one is
@@ -1441,7 +1566,7 @@ private:
             if (blob > 0) { g.blobBytes += blob; g.blobs.push_back(r.seq); }
             if (writeFailing_) {
                 writeFailing_ = false;
-                eventLog(logDir_, "[records] the spool is being written again");
+                eventLog("[records] the spool is being written again");
             }
         } else {
             writeFailed(g.name);
@@ -1545,7 +1670,7 @@ private:
         if (fresh || !fs::exists(dir_ / "spool.json", ec)) saveLocked(acked);
     }
 
-    const fs::path logDir_, dir_;
+    const fs::path dir_;
     const int keepDays_;
     const int64_t maxBytes_;
 
@@ -1564,7 +1689,585 @@ private:
     int64_t cursorOff_ = 0;
 };
 
-void pruneLogs(const fs::path& logDir, int keepDays, const map<string, string>& protect);
+// The default store: everything on disk in the log dir.
+//   app-<day>.log / anchorbolt-<day>.log   the app's log (TRUSSC_LOG_FILE) and
+//                                         the supervisor event log, daily
+//   push-cursor.json                      how far the server holds the logs
+//   spool/                                the record spool (RecordSpool)
+// The log files are the offline spool of the log channel.
+class DiskStore final : public VenueStore {
+public:
+    DiskStore(const fs::path& logDir, int spoolKeepDays, int64_t spoolMaxBytes)
+        : dir_(logDir), cursorPath_(logDir / "push-cursor.json"),
+          spoolKeepDays_(spoolKeepDays), spoolMaxBytes_(spoolMaxBytes) {
+        fs::create_directories(dir_);
+        appActive_ = dayFile("app-");
+    }
+
+    string describe() const override { return "logs " + dir_.string(); }
+
+    // The mutex keeps each line whole and in one file.
+    void eventLine(const string& msg) override {
+        lock_guard<mutex> lock(eventMu_);
+        ofstream out(dir_ / dayFile("anchorbolt-"), ios::app);
+        out << "[" << localStamp("%H:%M:%S") << "] " << msg << "\n";
+    }
+
+    // One file per day; TRUSSC_LOG_FILE appends, so restarts on the same day
+    // continue the same file. The running app keeps writing to the file it
+    // was given, past midnight, until its next start.
+    string appLogTarget() override {
+        string n = dayFile("app-");
+        lock_guard<mutex> lock(mu_);
+        appActive_ = n;
+        return (dir_ / n).string();
+    }
+
+    string activeLog(const string& prefix) override {
+        if (prefix == "app-") {
+            lock_guard<mutex> lock(mu_);
+            return appActive_;
+        }
+        return dayFile(prefix);
+    }
+
+    vector<string> logNames(const string& prefix) override {
+        vector<string> out;
+        error_code ec;
+        for (auto& e : fs::directory_iterator(dir_, ec)) {
+            string n = e.path().filename().string();
+            if (n.rfind(prefix, 0) == 0 && n.size() >= 4 &&
+                n.compare(n.size() - 4, 4, ".log") == 0)
+                out.push_back(n);
+        }
+        return out;
+    }
+
+    optional<LogSpan> logSpan(const string& name) override {
+        error_code ec;
+        int64_t size = (int64_t)fs::file_size(dir_ / name, ec);
+        if (ec) return nullopt;
+        return LogSpan{0, size};
+    }
+
+    string readLog(const string& name, int64_t off, int64_t max) override {
+        ifstream in(dir_ / name, ios::binary);
+        if (!in || max <= 0) return "";
+        string chunk((size_t)max, '\0');
+        in.seekg(off);
+        in.read(chunk.data(), (streamsize)chunk.size());
+        chunk.resize((size_t)std::max<streamsize>(in.gcount(), 0));
+        return chunk;
+    }
+
+    bool logsStartFresh() const override { return false; }
+
+    // Delete our own daily files older than keepDays. Only touches names we
+    // create (app-*.log / anchorbolt-*.log) — never anything else in the dir.
+    // Files not yet fully delivered to the fleet server (`protect`) outlive
+    // keepDays until they ship (the local files are the offline spool —
+    // pruning an unsent file would be a hard gap).
+    void pruneLogs(int keepDays, const map<string, string>& protect) override {
+        if (keepDays <= 0) return;
+        auto cutoff = chrono::system_clock::now() - chrono::hours(24 * keepDays);
+        error_code ec;
+        int removed = 0;
+        for (auto& e : fs::directory_iterator(dir_, ec)) {
+            if (!e.is_regular_file(ec)) continue;
+            string name = e.path().filename().string();
+            bool ours = (name.rfind("app-", 0) == 0 || name.rfind("anchorbolt-", 0) == 0) &&
+                        name.find(".log") != string::npos;
+            if (!ours) continue;
+            string prefix = name.rfind("app-", 0) == 0 ? "app-" : "anchorbolt-";
+            if (auto p = protect.find(prefix); p != protect.end() && name >= p->second) continue;
+            auto ft = fs::last_write_time(e.path(), ec);
+            if (ec) continue;
+            auto sys = chrono::time_point_cast<chrono::system_clock::duration>(
+                ft - fs::file_time_type::clock::now() + chrono::system_clock::now());
+            if (sys < cutoff) {
+                if (fs::remove(e.path(), ec)) ++removed;
+            }
+        }
+        if (removed > 0) {
+            logNotice("anchorbolt") << "pruned " << removed << " log file(s) older than "
+                                    << keepDays << " days";
+        }
+    }
+
+    Json loadCursor() override {
+        ifstream in(cursorPath_);
+        if (!in) return Json::object();
+        Json saved = Json::parse(in, nullptr, false);
+        if (!saved.is_object()) {
+            // Starts at the end of today's files; a protocol 2 server moves
+            // the cursor back to what it holds on the first batch.
+            string msg = "push cursor " + cursorPath_.string() +
+                         " is unreadable; starting at the end of the current log files"
+                         " (the server's position will correct it if it has one)";
+            logWarning("anchorbolt") << msg;
+            eventLog(msg);
+            return Json::object();
+        }
+        return saved;
+    }
+
+    // Atomic (never a half-written cursor).
+    bool saveCursor(const Json& cursor) override {
+        return fileutil::writeAtomic(cursorPath_, cursor.dump() + "\n");
+    }
+    string cursorLocation() const override { return cursorPath_.string(); }
+
+    RecordStore& records() override {
+        lock_guard<mutex> lock(mu_);
+        if (!spool_) spool_ = make_unique<RecordSpool>(dir_, spoolKeepDays_, spoolMaxBytes_);
+        return *spool_;
+    }
+
+private:
+    static string dayFile(const string& prefix) {
+        return prefix + localStamp("%Y-%m-%d") + ".log";
+    }
+
+    const fs::path dir_, cursorPath_;
+    const int spoolKeepDays_;
+    const int64_t spoolMaxBytes_;
+    mutex eventMu_;
+    mutex mu_;                       // appActive_, spool_
+    string appActive_;
+    unique_ptr<RecordSpool> spool_;
+};
+
+// stdout is shared by the captured app output and the event lines of the
+// memory store (whole writes, never interleaved mid-line by us).
+mutex& stdoutMutex() {
+    static mutex m;
+    return m;
+}
+
+// --no-disk: nothing is written to disk. The supervisor event log and the
+// app's console output (captured from its stdout/stderr; the app gets no
+// TRUSSC_LOG_FILE) are kept as two in-memory log files per process,
+// "app-mem-<boot>.log" and "anchorbolt-mem-<boot>.log", whose byte offsets
+// feed the log channel's (file, offset) chain unchanged. Records live in a
+// queue under a spool identity that is new for each process. One byte budget
+// covers all three; past it the oldest piece (a record, or a 64 KiB block of
+// one log) goes first, delivered or not, and what was dropped unsent is
+// reported like the disk spool's cap. Delivered pieces are freed at once.
+// Without a fleet server nothing would ever be sent, so nothing is kept:
+// event lines go to stdout and the app keeps its own console.
+class MemoryStore final : public VenueStore, public RecordStore {
+public:
+    MemoryStore(int64_t budgetBytes, int keepDays, bool retain)
+        : budget_(budgetBytes), keepDays_(keepDays), retain_(retain), boot_(randomId()) {
+        id_ = boot_;
+        app_.name = "app-mem-" + boot_ + ".log";
+        sup_.name = "anchorbolt-mem-" + boot_ + ".log";
+        app_.what = "app";
+        sup_.what = "supervisor";
+    }
+
+    string describe() const override {
+        return retain_ ? "logs in memory, up to " + to_string(budget_ / 1048576) + " MB"
+                       : "logs to stdout only";
+    }
+
+    // Event lines also go to stdout: with nothing on disk, that is the only
+    // local trace.
+    void eventLine(const string& msg) override {
+        string stamp = "[" + localStamp("%H:%M:%S") + "] ";
+        {
+            lock_guard<mutex> plock(stdoutMutex());
+            cout << stamp << "[event] " << msg << endl;
+        }
+        if (!retain_) return;
+        string line = stamp + msg + "\n";
+        string report;
+        {
+            lock_guard<mutex> lock(mu_);
+            appendLocked(sup_, line);
+            report = reportLocked(false);
+        }
+        emit(report);
+    }
+
+    string appLogTarget() override { return ""; }
+    bool capturesAppOutput() const override { return retain_; }
+
+    // The app's console output, echoed to our stdout as it was and kept
+    // without carriage returns (lines end at '\n').
+    void appOutput(const char* data, size_t n, bool eof) override {
+        if (n) {
+            lock_guard<mutex> plock(stdoutMutex());
+            fwrite(data, 1, n, stdout);
+            fflush(stdout);
+        }
+        string clean;
+        clean.reserve(n);
+        for (size_t i = 0; i < n; ++i)
+            if (data[i] != '\r') clean += data[i];
+        string report;
+        {
+            lock_guard<mutex> lock(mu_);
+            if (!clean.empty()) appendLocked(app_, clean);
+            if (eof && app_.end > 0 && !app_.endsWithNewline) appendLocked(app_, "\n");
+            report = reportLocked(false);
+        }
+        emit(report);
+    }
+
+    string activeLog(const string& prefix) override {
+        return prefix == "app-" ? app_.name : sup_.name;
+    }
+    vector<string> logNames(const string& prefix) override {
+        return {activeLog(prefix)};
+    }
+    optional<LogSpan> logSpan(const string& name) override {
+        lock_guard<mutex> lock(mu_);
+        const VFile* f = find(name);
+        if (!f) return nullopt;
+        return LogSpan{f->base, f->end};
+    }
+    string readLog(const string& name, int64_t off, int64_t max) override {
+        lock_guard<mutex> lock(mu_);
+        const VFile* f = find(name);
+        string out;
+        if (!f || max <= 0) return out;
+        int64_t stop = off + max;
+        for (const auto& c : f->chunks) {
+            int64_t cs = c.start, ce = c.start + (int64_t)c.bytes.size();
+            if (ce <= off) continue;
+            if (cs >= stop) break;
+            int64_t a = std::max(cs, off), b = std::min(ce, stop);
+            out.append(c.bytes, (size_t)(a - cs), (size_t)(b - a));
+        }
+        return out;
+    }
+    void logDelivered(const string& name, int64_t end) override {
+        lock_guard<mutex> lock(mu_);
+        VFile* f = find(name);
+        if (!f) return;
+        f->delivered = std::max(f->delivered, end);
+        // Whole blocks the server holds are freed; the block being written
+        // stays until it is complete (or dropped by the budget).
+        while (f->chunks.size() > 1 &&
+               f->chunks.front().start + (int64_t)f->chunks.front().bytes.size() <= f->delivered)
+            dropChunkLocked(*f);
+    }
+    bool logsStartFresh() const override { return true; }
+    void pruneLogs(int, const map<string, string>&) override {}
+    Json loadCursor() override { return Json::object(); }
+    bool saveCursor(const Json&) override { return true; }
+    string cursorLocation() const override { return "memory"; }
+    RecordStore& records() override { return *this; }
+
+    // --- RecordStore ----------------------------------------------------------
+
+    void add(const string& kind, Json data) override {
+        string report;
+        {
+            lock_guard<mutex> lock(mu_);
+            MRec m;
+            m.r.seq = nextSeq_++;
+            m.r.at = unixMs();
+            m.r.kind = kind;
+            m.r.line = dumpSafe(Json{{"seq", m.r.seq}, {"at", m.r.at}, {"kind", kind},
+                                     {"data", std::move(data)}});
+            pushLocked(std::move(m));
+            report = reportLocked(false);
+        }
+        emit(report);
+    }
+
+    void addImage(const string& kind, const string& name,
+                  const vector<unsigned char>& jpg) override {
+        string report;
+        {
+            lock_guard<mutex> lock(mu_);
+            MRec m;
+            m.r.seq = nextSeq_++;
+            m.r.at = unixMs();
+            m.r.kind = kind;
+            m.r.name = name;
+            Json meta = {{"seq", m.r.seq}, {"at", m.r.at}, {"kind", kind}, {"bytes", jpg.size()}};
+            if (!name.empty()) meta["name"] = name;
+            m.r.line = dumpSafe(meta);
+            m.jpg.assign((const char*)jpg.data(), jpg.size());
+            pushLocked(std::move(m));
+            report = reportLocked(false);
+        }
+        emit(report);
+    }
+
+    string id() const override { lock_guard<mutex> lock(mu_); return id_; }
+    uint64_t lastSeq() const override { lock_guard<mutex> lock(mu_); return nextSeq_ - 1; }
+    uint64_t from() const override {
+        lock_guard<mutex> lock(mu_);
+        return recs_.empty() ? nextSeq_ : recs_.front().r.seq;
+    }
+    uint64_t savedAcked() const override { return 0; }
+
+    // Same choice as the disk spool: every JSON record of the last
+    // kLiveWindowMs the server lacks as one batch, else the oldest image.
+    vector<SpoolRec> live(const records::RangeSet& done) override {
+        lock_guard<mutex> lock(mu_);
+        int64_t cutoff = unixMs() - kLiveWindowMs;
+        size_t i = recs_.size();
+        while (i > 0 && recs_[i - 1].r.at >= cutoff) --i;
+        vector<SpoolRec> out;
+        size_t bytes = 0;
+        const SpoolRec* img = nullptr;
+        for (; i < recs_.size(); ++i) {
+            const SpoolRec& r = recs_[i].r;
+            if (done.contains(r.seq)) continue;
+            if (r.kind == "thumb" || r.kind == "image") {
+                if (!img) img = &r;
+                continue;
+            }
+            if (out.size() >= kMaxBatchRecords || bytes + r.line.size() > kMaxBatchBytes) break;
+            bytes += r.line.size();
+            out.push_back(r);
+        }
+        if (out.empty() && img) out.push_back(*img);
+        return out;
+    }
+
+    vector<SpoolRec> backlog(const records::RangeSet& done) override {
+        lock_guard<mutex> lock(mu_);
+        vector<SpoolRec> out;
+        size_t bytes = 0;
+        for (size_t i = indexOf(done.contiguous() + 1); i < recs_.size(); ++i) {
+            const SpoolRec& r = recs_[i].r;
+            if (done.contains(r.seq)) continue;
+            if (r.kind == "thumb" || r.kind == "image") {
+                if (out.empty()) out.push_back(r);
+                return out;
+            }
+            if (out.size() >= kMaxBatchRecords || bytes + r.line.size() > kMaxBatchBytes)
+                return out;
+            bytes += r.line.size();
+            out.push_back(r);
+        }
+        return out;
+    }
+
+    bool blob(uint64_t seq, string& out) override {
+        lock_guard<mutex> lock(mu_);
+        size_t i = indexOf(seq);
+        if (i >= recs_.size() || recs_[i].r.seq != seq) return false;
+        out = recs_[i].jpg;
+        return !out.empty();
+    }
+
+    void settle(uint64_t acked) override {
+        lock_guard<mutex> lock(mu_);
+        acked_ = std::max(acked_, acked);
+        while (!recs_.empty() && recs_.front().r.seq <= acked) {
+            used_ -= cost(recs_.front());
+            recs_.pop_front();
+        }
+    }
+
+    // The age cap (--spool-keep), and the report of what the budget dropped
+    // since the last one.
+    void enforceCap(uint64_t acked) override {
+        string report;
+        {
+            lock_guard<mutex> lock(mu_);
+            acked_ = acked;
+            if (keepDays_ > 0) {
+                int64_t cutoff = unixMs() - (int64_t)keepDays_ * 86400000;
+                while (!recs_.empty() && recs_.front().r.at < cutoff) dropRecLocked();
+            }
+            report = reportLocked(true);
+        }
+        emit(report);
+    }
+
+    void newId() override {
+        lock_guard<mutex> lock(mu_);
+        id_ = randomId();
+    }
+    bool save(uint64_t) override { return true; }
+    void syncAll() override {}
+
+private:
+    static constexpr int64_t kLiveWindowMs    = 10 * 60 * 1000;
+    static constexpr size_t  kMaxBatchRecords = 500;
+    static constexpr size_t  kMaxBatchBytes   = 512 * 1024;
+    static constexpr size_t  kChunkBytes      = 64 * 1024;
+    static constexpr int64_t kRecOverhead     = 160;   // bookkeeping per record
+    static constexpr int     kReportEverySec  = 60;
+
+    struct MRec {
+        SpoolRec r;
+        string jpg;
+    };
+    struct Chunk {
+        int64_t at = 0;      // venue unix ms of its first byte
+        int64_t start = 0;   // its offset in the file
+        string bytes;
+    };
+    struct VFile {
+        string name, what;
+        deque<Chunk> chunks;
+        int64_t base = 0, end = 0;   // what is still here: [base, end)
+        int64_t delivered = 0;       // the server holds up to here
+        bool endsWithNewline = true;
+        int64_t lostBytes = 0, lostLines = 0;   // dropped unsent, since the last report
+    };
+
+    static int64_t cost(const MRec& m) {
+        return (int64_t)(m.r.line.size() + m.jpg.size()) + kRecOverhead;
+    }
+
+    VFile* find(const string& name) {
+        return name == app_.name ? &app_ : name == sup_.name ? &sup_ : nullptr;
+    }
+
+    // Index of the first record with seq >= `seq` (records are in seq order).
+    size_t indexOf(uint64_t seq) const {
+        size_t lo = 0, hi = recs_.size();
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            if (recs_[mid].r.seq < seq) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+    void pushLocked(MRec m) {
+        used_ += cost(m);
+        recs_.push_back(std::move(m));
+        enforceLocked();
+    }
+
+    void appendLocked(VFile& f, const string& s) {
+        if (s.empty()) return;
+        if (f.chunks.empty() || f.chunks.back().bytes.size() >= kChunkBytes) {
+            Chunk c;
+            c.at = unixMs();
+            c.start = f.end;
+            if (f.chunks.empty()) f.base = f.end;
+            f.chunks.push_back(std::move(c));
+        }
+        f.chunks.back().bytes += s;
+        f.end += (int64_t)s.size();
+        f.endsWithNewline = s.back() == '\n';
+        used_ += (int64_t)s.size();
+        enforceLocked();
+    }
+
+    // Over the budget: drop the oldest piece of the three until under it.
+    void enforceLocked() {
+        while (budget_ > 0 && used_ > budget_) {
+            int64_t recAt = recs_.empty() ? INT64_MAX : recs_.front().r.at;
+            int64_t appAt = app_.chunks.empty() ? INT64_MAX : app_.chunks.front().at;
+            int64_t supAt = sup_.chunks.empty() ? INT64_MAX : sup_.chunks.front().at;
+            if (recAt == INT64_MAX && appAt == INT64_MAX && supAt == INT64_MAX) break;
+            if (recAt <= appAt && recAt <= supAt) dropRecLocked();
+            else if (appAt <= supAt) dropChunkLocked(app_);
+            else dropChunkLocked(sup_);
+        }
+    }
+
+    void dropRecLocked() {
+        const MRec& m = recs_.front();
+        if (m.r.seq > acked_) {
+            if (!lostRecs_) { lostFirst_ = m.r.seq; lostFromAt_ = m.r.at; }
+            ++lostRecs_;
+            lostLast_ = m.r.seq;
+            lostToAt_ = m.r.at;
+        }
+        used_ -= cost(m);
+        recs_.pop_front();
+    }
+
+    void dropChunkLocked(VFile& f) {
+        const Chunk& c = f.chunks.front();
+        int64_t ce = c.start + (int64_t)c.bytes.size();
+        int64_t from = std::max(c.start, f.delivered);
+        if (from < ce) {
+            f.lostBytes += ce - from;
+            f.lostLines += (int64_t)count(c.bytes.begin() + (ptrdiff_t)(from - c.start),
+                                          c.bytes.end(), '\n');
+        }
+        used_ -= (int64_t)c.bytes.size();
+        f.base = ce;
+        f.chunks.pop_front();
+    }
+
+    // What the budget dropped unsent since the last report, as one message
+    // per kind (empty = nothing to say, or not yet: at most one report per
+    // kReportEverySec unless `force`). Never from inside emit() (which logs
+    // into this store again).
+    string reportLocked(bool force) {
+        if (emitting()) return "";
+        if (!lostRecs_ && !app_.lostBytes && !sup_.lostBytes) return "";
+        auto now = chrono::steady_clock::now();
+        if (!force && reportedOnce_ && now - lastReport_ < chrono::seconds(kReportEverySec))
+            return "";
+        reportedOnce_ = true;
+        lastReport_ = now;
+        string cap = to_string(budget_ / 1048576) + " MB";
+        string msg;
+        if (lostRecs_) {
+            msg += "[records] memory buffer over its cap (" + to_string(keepDays_) + " days / " +
+                   cap + "): dropped " + to_string(lostRecs_) +
+                   " records the fleet server has not taken (seq " + to_string(lostFirst_) + ".." +
+                   to_string(lostLast_) + ", " + stampMs(lostFromAt_) + " to " +
+                   stampMs(lostToAt_) + ")";
+            lostRecs_ = 0;
+        }
+        for (VFile* f : {&app_, &sup_}) {
+            if (!f->lostBytes) continue;
+            if (!msg.empty()) msg += "\n";
+            msg += "[log] memory buffer over its cap (" + cap + "): dropped " +
+                   to_string(f->lostLines) + " lines (" + to_string(f->lostBytes) + " bytes) of the " +
+                   f->what + " log the fleet server has not taken";
+            f->lostBytes = f->lostLines = 0;
+        }
+        return msg;
+    }
+
+    static bool& emitting() {
+        static thread_local bool busy = false;
+        return busy;
+    }
+
+    // Outside mu_: the report goes to the console and the event log.
+    void emit(const string& report) {
+        if (report.empty()) return;
+        emitting() = true;
+        size_t pos = 0;
+        while (pos <= report.size()) {
+            size_t nl = report.find('\n', pos);
+            string one = report.substr(pos, nl == string::npos ? string::npos : nl - pos);
+            logWarning("anchorbolt") << one;
+            eventLog(one);
+            if (nl == string::npos) break;
+            pos = nl + 1;
+        }
+        emitting() = false;
+    }
+
+    const int64_t budget_;
+    const int keepDays_;
+    const bool retain_;
+    const string boot_;
+
+    // --- guarded by mu_ ---
+    mutable mutex mu_;
+    string id_;
+    uint64_t nextSeq_ = 1;
+    deque<MRec> recs_;
+    VFile app_, sup_;
+    int64_t used_ = 0;          // bytes held: records (with images) and both logs
+    uint64_t acked_ = 0;        // the server holds every record up to this
+    uint64_t lostRecs_ = 0, lostFirst_ = 0, lostLast_ = 0;
+    int64_t lostFromAt_ = 0, lostToAt_ = 0;
+    bool reportedOnce_ = false;
+    chrono::steady_clock::time_point lastReport_{};
+};
 
 // What a heartbeat reply said about our command-channel WS, and when that
 // heartbeat left (the loop judges a half-open socket against the send time).
@@ -1578,10 +2281,10 @@ struct WsVerdict {
 // server (each request may take its full 10s timeout) never delays the
 // supervision loop's health poll and watchdog. The loop only hands work over
 // and returns at once:
-//   - heartbeats, events, thumbnails, status images: records, written to the
-//     spool on the caller's thread (RecordSpool) before anything is sent
-//   - logs: a nudge per poll cycle; the shippers, their cursor file and the
-//     log pruning (which must see the cursors) live on this thread
+//   - heartbeats, events, thumbnails, status images: records, put into the
+//     store's spool on the caller's thread (RecordStore) before anything is sent
+//   - logs: a nudge per poll cycle; the shippers, their cursor and the log
+//     pruning (which must see the cursors) live on this thread
 // Live first: before each request the sender looks for records of the last
 // ten minutes the server does not hold yet and sends those first (oldest
 // first), so the dashboard's current state and fresh events never wait
@@ -1594,8 +2297,8 @@ struct WsVerdict {
 // rather than making exit wait out its timeout.
 class PushSender {
 public:
-    PushSender(const StartOptions& opt, const fs::path& logDir, const string& appLogFile)
-        : core_(make_shared<Core>(opt, logDir, appLogFile)) {
+    PushSender(const StartOptions& opt, VenueStore& store)
+        : core_(make_shared<Core>(opt, store)) {
         thread_ = thread([c = core_]() { c->run(); });
     }
     ~PushSender() { shutdown(); }
@@ -1621,10 +2324,9 @@ public:
         core_->spool.add("event", Json{{"event", event}, {"text", text}});
         core_->post([](Core& c) { c.recordsDue = true; });
     }
-    // Once per poll cycle: ship what the log files gained (appLogFile is the
-    // file the running app writes to).
-    void shipLogs(const string& appLogFile) {
-        core_->post([&](Core& c) { c.logsDue = true; c.appLogFile = appLogFile; });
+    // Once per poll cycle: ship what the logs gained.
+    void shipLogs() {
+        core_->post([](Core& c) { c.logsDue = true; });
     }
     void prune(int keepDays) {
         core_->post([&](Core& c) { c.pruneDays = keepDays; });
@@ -1681,30 +2383,16 @@ private:
     static constexpr size_t kMaxImageBytes = 4 * 1024 * 1024;   // serve's limit
 
     struct Core {
-        Core(const StartOptions& opt, const fs::path& dir, const string& appLog)
-            : logDir(dir), cursorPath(dir / "push-cursor.json"), appLogFile(appLog),
-              spool(dir, opt.spoolKeepDays, (int64_t)opt.spoolMaxMB * 1048576),
+        Core(const StartOptions& opt, VenueStore& st)
+            : store(st), spool(st.records()),
               push(opt.serverUrl, opt.appId, opt.token),
               appShip("app", "app-"), supShip("sup", "anchorbolt-") {
             // Resume from the persisted cursor; first contact anchors both tails
             // at the current end, BEFORE this session writes anything — the app's
             // own startup lines (written between spawn and the first poll) must flow.
-            Json saved = Json::object();
-            if (ifstream in(cursorPath); in) {
-                saved = Json::parse(in, nullptr, false);
-                if (!saved.is_object()) {
-                    // Starts at the end of today's files; a protocol 2 server
-                    // moves the cursor back to what it holds on the first batch.
-                    string msg = "push cursor " + cursorPath.string() +
-                                 " is unreadable; starting at the end of the current log files"
-                                 " (the server's position will correct it if it has one)";
-                    logWarning("anchorbolt") << msg;
-                    eventLog(logDir, msg);
-                    saved = Json::object();
-                }
-            }
-            appShip.init(jsafe::object(saved, "app"), appLogFile);
-            supShip.init(jsafe::object(saved, "sup"), supLogPath());
+            Json saved = store.loadCursor();
+            appShip.init(jsafe::object(saved, "app"), store);
+            supShip.init(jsafe::object(saved, "sup"), store);
             cursorSnap = cursorJson();
             lastCursorSave = chrono::steady_clock::now();
             // Until the server says otherwise, it holds what it last confirmed.
@@ -1725,9 +2413,6 @@ private:
             cv.notify_all();
         }
 
-        fs::path supLogPath() const {
-            return logDir / ("anchorbolt-" + localStamp("%Y-%m-%d") + ".log");
-        }
         Json cursorJson() const {
             return {{"app", appShip.cursorJson()}, {"sup", supShip.cursorJson()}};
         }
@@ -1760,7 +2445,7 @@ private:
                 pruneDays = 0;
                 lock.unlock();
                 // Files the server hasn't confirmed yet outlive keepDays.
-                pruneLogs(logDir, days, {{"app-", appShip.file()}, {"anchorbolt-", supShip.file()}});
+                store.pruneLogs(days, {{"app-", appShip.file()}, {"anchorbolt-", supShip.file()}});
                 lock.lock();
                 return;
             }
@@ -1774,11 +2459,10 @@ private:
                 appShip.nudge();
                 supShip.nudge();
             }
-            curAppLog = appLogFile;
             lock.unlock();
             if (!recordStep(false)) {
                 recActive = false;
-                if (appShip.pending() || supShip.pending()) shipLogStep(curAppLog);
+                if (appShip.pending() || supShip.pending()) shipLogStep();
             }
             maybeSave();
             lock.lock();
@@ -1795,14 +2479,14 @@ private:
                 lastCapCheck = now;
                 spool.enforceCap(acked);
             }
-            vector<RecordSpool::Rec> batch = spool.live(done);
+            vector<SpoolRec> batch = spool.live(done);
             bool isLive = !batch.empty();
             if (!isLive) {
                 if (liveOnly || backlogBudget <= 0) return false;
                 // Logs get every other turn while both have a backlog.
                 if (logTurn && (appShip.pending() || supShip.pending())) {
                     logTurn = false;
-                    shipLogStep(curAppLog);
+                    shipLogStep();
                     return true;
                 }
                 logTurn = true;
@@ -1813,14 +2497,14 @@ private:
             return sendBatch(batch, isLive);
         }
 
-        bool sendBatch(const vector<RecordSpool::Rec>& batch, bool isLive) {
+        bool sendBatch(const vector<SpoolRec>& batch, bool isLive) {
             string id = spool.id();
             uint64_t from = spool.from();
             auto sentAt = chrono::steady_clock::now();
             RecReply r;
             const auto& first = batch.front();
             string jpg;
-            bool img = (first.kind == "thumb" || first.kind == "image") && readBlob(first.seq, jpg);
+            bool img = (first.kind == "thumb" || first.kind == "image") && spool.blob(first.seq, jpg);
             if (img) {
                 r = push.image(id, from, first.seq, first.at, first.kind, first.name, jpg);
             } else {
@@ -1837,11 +2521,11 @@ private:
             if (r.kind != RecReply::Refused && r.kind != RecReply::Mismatch && r.status > 0) {
                 if (refusedWarned) {
                     refusedWarned = false;
-                    eventLog(logDir, "[records] the fleet server accepts records again");
+                    eventLog("[records] the fleet server accepts records again");
                 }
                 if (mismatchWarned) {
                     mismatchWarned = false;
-                    eventLog(logDir, "[records] the fleet server takes record protocol " +
+                    eventLog("[records] the fleet server takes record protocol " +
                                      to_string(records::kProto) + " now");
                 }
             }
@@ -1859,7 +2543,7 @@ private:
                                  "here (retrying every " + to_string(kSlowRetrySec) +
                                  "s); the app is supervised as usual";
                     logError("anchorbolt") << msg;
-                    eventLog(logDir, msg);
+                    eventLog(msg);
                 }
                 retryAt = chrono::steady_clock::now() + chrono::seconds(kSlowRetrySec);
                 return false;
@@ -1870,7 +2554,7 @@ private:
                                  "): check the agent token; records stay in the spool here, "
                                  "retrying every " + to_string(kSlowRetrySec) + "s";
                     logWarning("anchorbolt") << msg;
-                    eventLog(logDir, msg);
+                    eventLog(msg);
                 }
                 retryAt = chrono::steady_clock::now() + chrono::seconds(kSlowRetrySec);
                 return false;
@@ -1878,7 +2562,7 @@ private:
                 string msg = "[records] server rejected a request (HTTP " + to_string(r.status) +
                              "): " + r.text + "; retrying in " + to_string(kSlowRetrySec) + "s";
                 logWarning("anchorbolt") << msg;
-                eventLog(logDir, msg);
+                eventLog(msg);
                 retryAt = chrono::steady_clock::now() + chrono::seconds(kSlowRetrySec);
                 return false;
             }
@@ -1886,13 +2570,6 @@ private:
                 return false;   // next poll cycle
             }
             return false;
-        }
-
-        bool readBlob(uint64_t seq, string& out) {
-            ifstream in(spool.blobPath(seq), ios::binary);
-            if (!in) return false;
-            out.assign(istreambuf_iterator<char>(in), istreambuf_iterator<char>());
-            return !out.empty();
         }
 
         // Take the server's position as the truth: it may be ahead of what we
@@ -1906,7 +2583,7 @@ private:
                              " of this spool, more than were made here (" + to_string(last) +
                              "; the spool was restored or reset?): starting a new spool identity";
                 logWarning("anchorbolt") << msg;
-                eventLog(logDir, msg);
+                eventLog(msg);
                 spool.newId();
                 done.clear();
                 acked = 0;
@@ -1922,10 +2599,10 @@ private:
                                   : "this machine still has them from " + to_string(from) +
                                         " (" + to_string(from - r.seq - 1) + " are gone)");
                 logWarning("anchorbolt") << msg;
-                eventLog(logDir, msg);
+                eventLog(msg);
             }
             if (!r.refused.empty()) {
-                eventLog(logDir, "[records] the fleet server refused " + to_string(r.refused.size()) +
+                eventLog("[records] the fleet server refused " + to_string(r.refused.size()) +
                                  " record(s) (see its log); not sent again");
             }
             done = r.ahead;
@@ -1937,10 +2614,10 @@ private:
 
         // One log batch, alternating the two sources while both have work,
         // then the lazy cursor save.
-        void shipLogStep(const string& appLog) {
+        void shipLogStep() {
             bool appFirst = nextApp || !supShip.pending();
-            if (appFirst && appShip.pending()) appShip.shipOne(push, logDir, appLog);
-            else if (supShip.pending())        supShip.shipOne(push, logDir, supLogPath());
+            if (appFirst && appShip.pending()) appShip.shipOne(push, store);
+            else if (supShip.pending())        supShip.shipOne(push, store);
             nextApp = !appFirst;
             // Cursor persistence is lazy (SD-card-friendly): after a crash the
             // cursor can lag by ~60s. A protocol 2 server answers the first batch
@@ -1976,7 +2653,6 @@ private:
             appShip.nudge();
             supShip.nudge();
             logsDue = false;
-            curAppLog = appLogFile;
             auto left = [&]() -> long {
                 auto ms = chrono::duration_cast<chrono::milliseconds>(
                     deadline - chrono::steady_clock::now()).count();
@@ -1988,7 +2664,7 @@ private:
                 if (recordStep(true)) continue;
                 recActive = false;
                 if (!(appShip.pending() || supShip.pending())) break;
-                shipLogStep(curAppLog);
+                shipLogStep();
             }
             lock.lock();
         }
@@ -2008,11 +2684,11 @@ private:
             spool.save(ackedSnap);
             // Atomic (never a half-written cursor). On failure the cursor stays
             // dirty and the next save retries it.
-            if (!fileutil::writeAtomic(cursorPath, snap.dump() + "\n")) {
+            if (!store.saveCursor(snap)) {
                 if (!cursorSaveFailing) {
                     cursorSaveFailing = true;
                     logWarning("anchorbolt") << "could not save the push cursor to "
-                                             << cursorPath.string() << "; retrying later";
+                                             << store.cursorLocation() << "; retrying later";
                 }
                 return;
             }
@@ -2029,14 +2705,13 @@ private:
         static constexpr int kMaxBacklogPerCycle = 50;
         static constexpr int kSlowRetrySec = 60;
 
-        const fs::path logDir, cursorPath;
+        VenueStore& store;
 
         // --- guarded by mu (loop <-> sender) ---
         mutex mu;
         condition_variable cv;
         bool recordsDue = false;       // a record was added: send
         bool logsDue = false;
-        string appLogFile;
         int pruneDays = 0;             // > 0: prune requested
         optional<WsVerdict> verdict;
         Json cursorSnap;               // last cursor state (what saveCursor writes)
@@ -2050,14 +2725,13 @@ private:
         bool cursorSaveFailing = false;
 
         // --- thread-safe on its own ---
-        RecordSpool spool;
+        RecordStore& spool;
         atomic<uint64_t> ackedSnap{0}; // acked, for the saver
 
         // --- sender thread only ---
         ServerPush push;
         LogShipper appShip, supShip;
         bool nextApp = true;
-        string curAppLog;              // appLogFile as of this step
         chrono::steady_clock::time_point lastCursorSave, lastCapCheck;
         bool recActive = false;        // records may have work this cycle
         int backlogBudget = 0;         // backlog requests left this cycle
@@ -2137,8 +2811,7 @@ string runReboot() {
 // relayed to the app's MCP endpoint directly from here.
 class CommandChannel {
 public:
-    CommandChannel(const StartOptions& opt, fs::path logDir)
-        : opt_(opt), logDir_(std::move(logDir)) {
+    explicit CommandChannel(const StartOptions& opt) : opt_(opt) {
         if (!opt.wsUrl.empty()) {
             // Explicit override, only needed for a proxy that routes the hub to
             // a non-standard path (something other than the /ws convention below).
@@ -2257,7 +2930,7 @@ private:
         if (opt_.noScreenshots) return;             // never stream (see live_start)
         if (liveRunning_.exchange(true)) return;   // already streaming
         if (liveThread_.joinable()) liveThread_.join();  // reap a finished run
-        eventLog(logDir_, "live stream started (fps " + to_string(liveFps_.load()) +
+        eventLog("live stream started (fps " + to_string(liveFps_.load()) +
                           ", width " + to_string(liveWidth_.load()) +
                           ", quality " + to_string(liveQuality_.load()) + ")");
         logNotice("anchorbolt") << "live stream started";
@@ -2270,7 +2943,7 @@ private:
         bool was = liveRunning_.exchange(false);
         if (liveThread_.joinable()) liveThread_.join();
         if (was) {
-            eventLog(logDir_, "live stream stopped (" + reason + ")");
+            eventLog("live stream stopped (" + reason + ")");
             logNotice("anchorbolt") << "live stream stopped (" << reason << ")";
         }
     }
@@ -2347,7 +3020,7 @@ private:
         }
         liveRunning_ = false;
         if (idle) {
-            eventLog(logDir_, "live stream stopped (idle timeout)");
+            eventLog("live stream stopped (idle timeout)");
             logNotice("anchorbolt") << "live stream stopped (idle timeout)";
         }
     }
@@ -2423,7 +3096,7 @@ private:
                 reply["ok"] = false;
                 reply["error"] = "an update is already running";
             } else {
-                startUpdateJob(opt_, logDir_);
+                startUpdateJob(opt_);
                 reply["ok"] = true;
                 reply["result"] = {{"message",
                     "update started — progress streams into the log; the app restarts only if the build succeeds"}};
@@ -2455,7 +3128,7 @@ private:
                     reply["ok"] = false;
                     reply["error"] = "restoring previous binary failed: " + ec.message();
                 } else {
-                    eventLog(logDir_, "[update] manual rollback: previous binary restored; restarting");
+                    eventLog("[update] manual rollback: previous binary restored; restarting");
                     g_restartRequested = true;
                     reply["ok"] = true;
                     reply["result"] = {{"message", "previous binary restored; restarting"}};
@@ -2532,7 +3205,6 @@ private:
     optional<chrono::steady_clock::time_point> lastRemoteRestart_;  // WS thread only
 
     StartOptions opt_;
-    fs::path logDir_;
     string url_;
     tcx::websocket::Client ws_;
     EventListener openL_, msgL_, closeL_;
@@ -2561,9 +3233,10 @@ bool parseArgs(const vector<string>& args, StartOptions& opt) {
         else if (a == "--port")     { auto v = next("--port");     if (!v) return false; opt.port = stoi(*v); opt.portExplicit = true; }
         else if (a == "--grace")    { auto v = next("--grace");    if (!v) return false; opt.graceSec = stoi(*v); }
         else if (a == "--watchdog-timeout") { auto v = next("--watchdog-timeout"); if (!v) return false; opt.watchdogTimeoutSec = stoi(*v); }
-        else if (a == "--log-keep") { auto v = next("--log-keep"); if (!v) return false; opt.logKeepDays = stoi(*v); }
+        else if (a == "--log-keep") { auto v = next("--log-keep"); if (!v) return false; opt.logKeepDays = stoi(*v); opt.logKeepSet = true; }
         else if (a == "--spool-keep") { auto v = next("--spool-keep"); if (!v) return false; opt.spoolKeepDays = stoi(*v); }
-        else if (a == "--spool-max-mb") { auto v = next("--spool-max-mb"); if (!v) return false; opt.spoolMaxMB = stoi(*v); }
+        else if (a == "--spool-max-mb") { auto v = next("--spool-max-mb"); if (!v) return false; opt.spoolMaxMB = stoi(*v); opt.spoolMaxSet = true; }
+        else if (a == "--no-disk") { opt.noDisk = true; }
         else if (a == "--server")   { auto v = next("--server");   if (!v) return false; opt.serverUrl = *v; }
         else if (a == "--no-server") { opt.noServer = true; }
         else if (a == "--token")    { auto v = next("--token");    if (!v) return false; opt.token = *v; }
@@ -2724,6 +3397,7 @@ bool loadConfig(const fs::path& path, StartOptions& opt) {
     opt.denyUpdate   = c.value("denyUpdate", opt.denyUpdate);
     opt.denyReboot   = c.value("denyReboot", opt.denyReboot);
     opt.noScreenshots = c.value("noScreenshots", opt.noScreenshots);
+    opt.noDisk    = c.value("noDisk", opt.noDisk);
     if (c.contains("update") && c["update"].is_array()) {
         opt.updateCmds.clear();
         for (auto& u : c["update"]) opt.updateCmds.push_back(u.get<string>());
@@ -2735,11 +3409,13 @@ bool loadConfig(const fs::path& path, StartOptions& opt) {
         auto& l = c["log"];
         opt.logDir      = l.value("dir", opt.logDir);
         opt.logKeepDays = l.value("keepDays", opt.logKeepDays);
+        if (l.contains("keepDays")) opt.logKeepSet = true;
     }
     if (c.contains("spool") && c["spool"].is_object()) {
         auto& sp = c["spool"];
         opt.spoolKeepDays = sp.value("keepDays", opt.spoolKeepDays);
         opt.spoolMaxMB    = sp.value("maxMB", opt.spoolMaxMB);
+        if (sp.contains("maxMB")) opt.spoolMaxSet = true;
     }
     if (c.contains("thumb") && c["thumb"].is_object()) {
         auto& t = c["thumb"];
@@ -2958,39 +3634,6 @@ fs::path platformLogDir(const string& appId) {
     return datadir::stateBase() / appId;   // one platform-dir definition (DataDir.h)
 }
 
-// Delete our own daily files older than keepDays. Only touches names we
-// create (app-*.log / anchorbolt-*.log) — never anything else in the dir.
-// `protect` maps a prefix to that shipper's cursor file: files not yet fully
-// delivered to the fleet server outlive keepDays until they ship (the local
-// files are the offline spool — pruning an unsent file would be a hard gap).
-void pruneLogs(const fs::path& logDir, int keepDays,
-               const map<string, string>& protect = {}) {
-    if (keepDays <= 0) return;
-    auto cutoff = chrono::system_clock::now() - chrono::hours(24 * keepDays);
-    error_code ec;
-    int removed = 0;
-    for (auto& e : fs::directory_iterator(logDir, ec)) {
-        if (!e.is_regular_file(ec)) continue;
-        string name = e.path().filename().string();
-        bool ours = (name.rfind("app-", 0) == 0 || name.rfind("anchorbolt-", 0) == 0) &&
-                    name.find(".log") != string::npos;
-        if (!ours) continue;
-        string prefix = name.rfind("app-", 0) == 0 ? "app-" : "anchorbolt-";
-        if (auto p = protect.find(prefix); p != protect.end() && name >= p->second) continue;
-        auto ft = fs::last_write_time(e.path(), ec);
-        if (ec) continue;
-        auto sys = chrono::time_point_cast<chrono::system_clock::duration>(
-            ft - fs::file_time_type::clock::now() + chrono::system_clock::now());
-        if (sys < cutoff) {
-            if (fs::remove(e.path(), ec)) ++removed;
-        }
-    }
-    if (removed > 0) {
-        logNotice("anchorbolt") << "pruned " << removed << " log file(s) older than "
-                                << keepDays << " days";
-    }
-}
-
 // Can we bind this port right now? Checks BOTH loopback stacks: older TrussC
 // apps bound "localhost", which resolves to ::1 on some systems and
 // 127.0.0.1 on others — two apps once coexisted on one port by taking one
@@ -3180,6 +3823,21 @@ bool lockSupervisor(const fs::path& lockFile, string& holder) {
 // --- child process control (platform layer) -----------------------------------
 // Proc + spawnApp / pollExit / terminateApp / closeProc. The supervision loop
 // only sees these five names; everything OS-specific lives here.
+//
+// With an empty log file the app gets TRUSSC_LOG_FILE="" (no log file). If the
+// store captures app output (--no-disk with a server), the app's stdout and
+// stderr go into a pipe that a detached reader thread hands to the store
+// until the app (and anything it started) has closed it.
+
+atomic<int> g_outputReaders{0};   // reader threads still running
+
+// Wait briefly for the readers to take the last output of an app that has
+// just exited (before the final log push).
+void waitOutputReaders(int ms) {
+    auto until = chrono::steady_clock::now() + chrono::milliseconds(ms);
+    while (g_outputReaders.load() > 0 && chrono::steady_clock::now() < until)
+        this_thread::sleep_for(chrono::milliseconds(20));
+}
 
 #ifdef _WIN32
 
@@ -3194,22 +3852,67 @@ struct Proc {
 // The child goes into a job object with KILL_ON_JOB_CLOSE, so the whole app
 // process tree dies with the supervisor — no orphaned fullscreen window left
 // on the venue machine if anchorbolt itself is killed.
-Proc spawnApp(const StartOptions& opt, const string& logFile) {
+// Output capture: the pipe's write end is the only handle the child inherits
+// (PROC_THREAD_ATTRIBUTE_HANDLE_LIST), so no socket or lock of ours leaks in.
+Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* capture) {
     Proc p;
     _putenv_s("TRUSSC_MCP", "1");
     _putenv_s("TRUSSC_MCP_PORT", to_string(opt.port).c_str());
-    _putenv_s("TRUSSC_LOG_FILE", logFile.c_str());
+    _putenv_s("TRUSSC_LOG_FILE", logFile.c_str());   // "" removes it: no log file
     string cmdLine = "\"" + opt.runPath + "\"";
     for (const auto& a : opt.appArgs) cmdLine += " \"" + a + "\"";
     vector<char> cl(cmdLine.begin(), cmdLine.end());
     cl.push_back('\0');
-    STARTUPINFOA si{};
-    si.cb = sizeof(si);
+
+    HANDLE rd = nullptr, wr = nullptr;
+    if (capture && capture->capturesAppOutput()) {
+        SECURITY_ATTRIBUTES sa{(DWORD)sizeof(sa), nullptr, TRUE};
+        if (!CreatePipe(&rd, &wr, &sa, 0)) {
+            logWarning("anchorbolt") << "cannot capture the app's output (CreatePipe failed);"
+                                        " its log is not kept this run";
+            rd = wr = nullptr;
+        } else {
+            SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+    STARTUPINFOEXA si{};
+    si.StartupInfo.cb = sizeof(STARTUPINFOA);
+    vector<char> attrBuf;
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = nullptr;
+    DWORD flags = CREATE_SUSPENDED;   // join the job BEFORE it runs
+    if (wr) {
+        si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = nullptr;
+        si.StartupInfo.hStdOutput = wr;
+        si.StartupInfo.hStdError = wr;
+        SIZE_T size = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+        attrBuf.resize(size);
+        attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)attrBuf.data();
+        if (InitializeProcThreadAttributeList(attrs, 1, 0, &size) &&
+            UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                      &wr, sizeof(HANDLE), nullptr, nullptr)) {
+            si.lpAttributeList = attrs;
+            si.StartupInfo.cb = sizeof(STARTUPINFOEXA);
+            flags |= EXTENDED_STARTUPINFO_PRESENT;
+        } else {
+            // No handle list: do not hand the child handles it cannot inherit.
+            attrs = nullptr;
+            si.StartupInfo.dwFlags &= ~STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdOutput = si.StartupInfo.hStdError = nullptr;
+            logWarning("anchorbolt") << "cannot capture the app's output (handle list failed);"
+                                        " its log is not kept this run";
+        }
+    }
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessA(opt.runPath.c_str(), cl.data(), nullptr, nullptr, FALSE,
-                        CREATE_SUSPENDED,  // join the job BEFORE it runs
-                        nullptr, opt.cwd.empty() ? nullptr : opt.cwd.c_str(),
-                        &si, &pi)) {
+    BOOL ok = CreateProcessA(opt.runPath.c_str(), cl.data(), nullptr, nullptr,
+                             (wr && attrs) ? TRUE : FALSE, flags, nullptr,
+                             opt.cwd.empty() ? nullptr : opt.cwd.c_str(),
+                             &si.StartupInfo, &pi);
+    if (attrs) DeleteProcThreadAttributeList(attrs);
+    if (wr) CloseHandle(wr);   // the child holds its own copy
+    if (!ok) {
+        if (rd) CloseHandle(rd);
         return p;  // invalid -> caller gives up (bad path is the usual cause)
     }
     p.job = CreateJobObjectA(nullptr, nullptr);
@@ -3223,6 +3926,20 @@ Proc spawnApp(const StartOptions& opt, const string& logFile) {
     CloseHandle(pi.hThread);
     p.process = pi.hProcess;
     p.pid = pi.dwProcessId;
+    if (rd && !attrs) {
+        CloseHandle(rd);   // no handle list: the child was not given the pipe
+    } else if (rd) {
+        ++g_outputReaders;
+        thread([rd, capture]() {
+            char buf[8192];
+            DWORD n = 0;
+            while (ReadFile(rd, buf, sizeof(buf), &n, nullptr) && n > 0)
+                capture->appOutput(buf, n, false);
+            capture->appOutput(nullptr, 0, true);
+            CloseHandle(rd);
+            --g_outputReaders;
+        }).detach();
+    }
     return p;
 }
 
@@ -3272,20 +3989,64 @@ struct Proc {
 // launches gets back the one it was started under.
 mode_t g_inheritedUmask = 022;
 
-Proc spawnApp(const StartOptions& opt, const string& logFile) {
+Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* capture) {
+    int pfd[2] = {-1, -1};
+    if (capture && capture->capturesAppOutput()) {
+        // CLOEXEC on both ends: only the child's dup2'd stdout/stderr keep the
+        // write end, not processes our other threads start (popen).
+#if defined(__linux__)
+        bool ok = ::pipe2(pfd, O_CLOEXEC) == 0;
+#else
+        bool ok = ::pipe(pfd) == 0;
+        if (ok) {
+            fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+            fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+        }
+#endif
+        if (!ok) {
+            logWarning("anchorbolt") << "cannot capture the app's output (pipe failed);"
+                                        " its log is not kept this run";
+            pfd[0] = pfd[1] = -1;
+        }
+    }
     pid_t pid = fork();
     if (pid == 0) {
         umask(g_inheritedUmask);
         if (!opt.cwd.empty() && chdir(opt.cwd.c_str()) != 0) _exit(126);
+        if (pfd[1] >= 0) {
+            dup2(pfd[1], STDOUT_FILENO);   // dup2 clears CLOEXEC on the copies
+            dup2(pfd[1], STDERR_FILENO);
+        }
         setenv("TRUSSC_MCP", "1", 1);
         setenv("TRUSSC_MCP_PORT", to_string(opt.port).c_str(), 1);
-        setenv("TRUSSC_LOG_FILE", logFile.c_str(), 1);
+        setenv("TRUSSC_LOG_FILE", logFile.c_str(), 1);   // "" = no log file
         vector<char*> argv;
         argv.push_back(const_cast<char*>(opt.runPath.c_str()));
         for (const auto& a : opt.appArgs) argv.push_back(const_cast<char*>(a.c_str()));
         argv.push_back(nullptr);
         execv(opt.runPath.c_str(), argv.data());
         _exit(127);  // exec failed
+    }
+    if (pfd[1] >= 0) ::close(pfd[1]);
+    if (pfd[0] >= 0) {
+        if (pid < 0) {
+            ::close(pfd[0]);
+        } else {
+            int rd = pfd[0];
+            ++g_outputReaders;
+            thread([rd, capture]() {
+                char buf[8192];
+                for (;;) {
+                    ssize_t n = ::read(rd, buf, sizeof(buf));
+                    if (n > 0) { capture->appOutput(buf, (size_t)n, false); continue; }
+                    if (n < 0 && errno == EINTR) continue;
+                    break;
+                }
+                capture->appOutput(nullptr, 0, true);
+                ::close(rd);
+                --g_outputReaders;
+            }).detach();
+        }
     }
     return Proc{pid};
 }
@@ -3379,6 +4140,12 @@ static void printConfigTemplate() {
         "  // in a spool and are sent later: at most keepDays old and maxMB in total.\n"
         "  // \"spool\": { \"keepDays\": 3, \"maxMB\": 500 },\n"
         "\n"
+        "  // noDisk true = write nothing to disk (read-only system images whose writes\n"
+        "  // go to RAM): logs and records are kept in memory only, at most spool.maxMB\n"
+        "  // (default 32 in this mode), and are lost on power-off; only what reached\n"
+        "  // the fleet server is kept. log.dir / log.keepDays are refused with it.\n"
+        "  // \"noDisk\": false,\n"
+        "\n"
         "  // Restart the app if it stops answering the health check for this long, in\n"
         "  // seconds (0 = only restart when the process actually exits).\n"
         "  \"watchdogTimeout\": 10,\n"
@@ -3425,6 +4192,21 @@ int cmdStart(const vector<string>& args) {
     if (const char* envTok = getenv("ANCHORBOLT_TOKEN")) opt.token = envTok;
     if (!parseArgs(args, opt)) return 1;
     const bool pairArg = !opt.pairCode.empty();  // now that flags are parsed
+    if (opt.noDisk) {
+        if (!opt.logDir.empty() || opt.logKeepSet) {
+            cerr << "anchorbolt start: --no-disk writes no log files, so --log-dir and --log-keep\n"
+                    "  (config \"log\": {\"dir\", \"keepDays\"}) do not apply. Remove them, or drop\n"
+                    "  --no-disk (config \"noDisk\") to keep the logs on disk." << endl;
+            return 1;
+        }
+        if (!opt.spoolMaxSet) opt.spoolMaxMB = kNoDiskDefaultMB;
+        if (opt.spoolMaxMB <= 0) {
+            cerr << "anchorbolt start: --no-disk keeps logs and records in memory and needs a limit:\n"
+                    "  --spool-max-mb (config \"spool\": {\"maxMB\"}) must be 1 or more (default "
+                 << kNoDiskDefaultMB << ")." << endl;
+            return 1;
+        }
+    }
     if (pairArg && opt.serverUrl.empty()) {
         cerr << "anchorbolt start: --pair needs --server <fleet url>" << endl;
         return 1;
@@ -3575,9 +4357,16 @@ int cmdStart(const vector<string>& args) {
         for (char& c : opt.appId) c = '-';
     if (opt.appId.empty()) opt.appId = "app";
     if (opt.appId.size() > 64) opt.appId.resize(64);
-    fs::path logDir = opt.logDir.empty() ? platformLogDir(opt.appId)
-                                         : fs::absolute(opt.logDir);
-    fs::create_directories(logDir);
+    // Where logs, the push cursor and the record spool live. Never destroyed:
+    // a detached sender thread may still log at exit.
+    if (opt.noDisk) {
+        g_store = new MemoryStore((int64_t)opt.spoolMaxMB * 1048576, opt.spoolKeepDays,
+                                  /*retain=*/!opt.serverUrl.empty());
+    } else {
+        fs::path logDir = opt.logDir.empty() ? platformLogDir(opt.appId)
+                                             : fs::absolute(opt.logDir);
+        g_store = new DiskStore(logDir, opt.spoolKeepDays, (int64_t)opt.spoolMaxMB * 1048576);
+    }
 
     // Persist id + token + server URL when we have a fleet identity to save
     // and it differs from what's on disk. Covers three cases:
@@ -3634,9 +4423,8 @@ int cmdStart(const vector<string>& args) {
         // distinguishes "app down, being handled" from "machine gone" remotely.
         // Each source keeps a delivery cursor (see LogShipper): what the server
         // hasn't confirmed stays pending in the local files and ships later.
-        push = make_unique<PushSender>(
-            opt, logDir, (logDir / ("app-" + localStamp("%Y-%m-%d") + ".log")).string());
-        channel.emplace(opt, logDir);
+        push = make_unique<PushSender>(opt, *g_store);
+        channel.emplace(opt);
         logNotice("anchorbolt") << "pushing to fleet server " << opt.serverUrl
                                 << " as '" << opt.appId << "'"
                                 << (opt.denyUpdate ? " (remote update DENIED)" : "")
@@ -3653,7 +4441,7 @@ int cmdStart(const vector<string>& args) {
     // sender thread, which owns the cursors, does it).
     auto pruneOldLogs = [&]() {
         if (push) push->prune(opt.logKeepDays);
-        else pruneLogs(logDir, opt.logKeepDays, {});
+        else g_store->pruneLogs(opt.logKeepDays, {});
     };
     pruneOldLogs();
 
@@ -3661,8 +4449,16 @@ int cmdStart(const vector<string>& args) {
     signal(SIGTERM, onSignal);
 
     logNotice("anchorbolt") << "supervising " << opt.runPath
-                       << " (mcp port " << opt.port << ", logs " << logDir.string() << ")";
-    eventLog(logDir, "supervisor started: " + opt.runPath + " (" + machineMemNote() + ")");
+                       << " (mcp port " << opt.port << ", " << g_store->describe() << ")";
+    eventLog("supervisor started: " + opt.runPath + " (" + machineMemNote() + ")");
+    if (opt.noDisk && push) {
+        logNotice("anchorbolt") << "no-disk mode: logs and records are kept in memory only (up to "
+                                << opt.spoolMaxMB << " MB) and are lost on power-off;"
+                                << " what the fleet server has not received by then is gone";
+    } else if (opt.noDisk) {
+        logNotice("anchorbolt") << "no-disk mode: nothing is written to disk and, without a fleet"
+                                << " server, nothing is kept: logs go to stdout only";
+    }
     if (opt.noScreenshots) {
         logNotice("anchorbolt") << "no-screenshots mode: no thumbnails or status images are sent;"
                                 << " live view and screenshot tool calls are refused";
@@ -3671,9 +4467,8 @@ int cmdStart(const vector<string>& args) {
     const bool canReboot = !opt.denyReboot && !rebootCommand().empty() && autostartSupported();
     int restarts = 0;
     while (!g_stop) {
-        // One file per day; TRUSSC_LOG_FILE appends, so restarts on the same
-        // day continue the same file.
-        string logFile = (logDir / ("app-" + localStamp("%Y-%m-%d") + ".log")).string();
+        // The app's log for this run (a daily file, or none with --no-disk).
+        string logFile = g_store->appLogTarget();
         // Once per app run (it only changes through updates): the commit the
         // dashboard shows next to this app.
         string appGit = gitHash(opt.projectDir);
@@ -3681,24 +4476,24 @@ int cmdStart(const vector<string>& args) {
         // update-restart, and it's the run AFTER that restart being audited.
         bool audit = g_updateVerify.exchange(false);
 
-        Proc proc = spawnApp(opt, logFile);
+        Proc proc = spawnApp(opt, logFile, g_store);
         if (!proc.valid()) {
 #ifdef _WIN32
             // CreateProcess fails synchronously — almost always a bad path.
             logError("anchorbolt") << "app failed to launch (bad path?); giving up";
-            eventLog(logDir, "app failed to launch; giving up");
+            eventLog("app failed to launch; giving up");
             fireEvent("down", "app failed to launch; giving up");
             if (notifier) notifier->flushAndStop();
             return 1;
 #else
             logError("anchorbolt") << "fork failed; retrying in 5s";
-            eventLog(logDir, "fork failed; retrying in 5s");
+            eventLog("fork failed; retrying in 5s");
             sleepChecked(5);
             continue;
 #endif
         }
         logNotice("anchorbolt") << "app launched (pid " << proc.pid << ")";
-        eventLog(logDir, "app launched (pid " + to_string(proc.pid) + ")");
+        eventLog("app launched (pid " + to_string(proc.pid) + ")");
 
         httplib::Client cli(kAppMcpHost, opt.port);
         cli.set_connection_timeout(2, 0);
@@ -3761,14 +4556,14 @@ int cmdStart(const vector<string>& args) {
                 childAlive = false;
                 if (giveUp) {
                     logError("anchorbolt") << how << "; giving up";
-                    eventLog(logDir, how + "; giving up");
+                    eventLog(how + "; giving up");
                     fireEvent("down", how + "; giving up");
                     if (notifier) notifier->flushAndStop();
                     closeProc(proc);
                     return 1;
                 }
                 logWarning("anchorbolt") << how;
-                eventLog(logDir, how + " (" + machineMemNote() + ")");
+                eventLog(how + " (" + machineMemNote() + ")");
                 restartReason = how + " (" + machineMemNote() + ")";
                 break;
             }
@@ -3783,7 +4578,7 @@ int cmdStart(const vector<string>& args) {
                 pruneOldLogs();
             }
 
-            if (push) push->shipLogs(logFile);
+            if (push) push->shipLogs();
             if (channel) channel->maintain();
 
             // Remote reboot: stop the app here; the reboot itself follows
@@ -3795,7 +4590,7 @@ int cmdStart(const vector<string>& args) {
                     by = g_rebootBy;
                 }
                 logNotice("anchorbolt") << "remote reboot requested by " << by;
-                eventLog(logDir, "remote reboot requested by " + by + "; terminating app");
+                eventLog("remote reboot requested by " + by + "; terminating app");
                 terminateApp(proc);
                 childAlive = false;
                 rebooting = true;
@@ -3806,7 +4601,7 @@ int cmdStart(const vector<string>& args) {
             // channel): same path as hang recovery, but by request.
             if (g_restartRequested.exchange(false)) {
                 logNotice("anchorbolt") << "remote restart requested";
-                eventLog(logDir, "remote restart requested; terminating app");
+                eventLog("remote restart requested; terminating app");
                 restartReason = "remote restart requested";
                 terminateApp(proc);
                 childAlive = false;
@@ -3824,7 +4619,7 @@ int cmdStart(const vector<string>& args) {
                         pidWarned = true;
                         logError("anchorbolt") << "health answered by pid " << hpid
                                                << ", expected " << proc.pid << " (port collision?)";
-                        eventLog(logDir, "health answered by pid " + to_string(hpid) +
+                        eventLog("health answered by pid " + to_string(hpid) +
                                          ", expected " + to_string(proc.pid) + " (port collision?)");
                     }
                     h.reset();  // our app is unobservable -> counts as a miss
@@ -3838,7 +4633,7 @@ int cmdStart(const vector<string>& args) {
                     logNotice("anchorbolt") << "app healthy (fps "
                                        << (*h).value("fps", 0.0f) << ", "
                                        << (*h).value("width", 0) << "x" << (*h).value("height", 0) << ")";
-                    eventLog(logDir, "app healthy");
+                    eventLog("app healthy");
                     if (restarts > 0) {
                         fireEvent("up", "app healthy again (pid " +
                                         to_string(proc.pid) + ", restart #" +
@@ -3848,7 +4643,7 @@ int cmdStart(const vector<string>& args) {
                         audit = false;
                         string vmsg = "update verified: app healthy on the new binary" +
                                       (appGit.empty() ? "" : " (" + appGit + ")");
-                        eventLog(logDir, "[update] " + vmsg);
+                        eventLog("[update] " + vmsg);
                         fireEvent("update", vmsg);
                     }
                 }
@@ -3923,7 +4718,7 @@ int cmdStart(const vector<string>& args) {
                                              << "s / " << opt.watchdogTimeoutSec << "s)";
                     if (silentSec >= opt.watchdogTimeoutSec) {
                         logError("anchorbolt") << "app unresponsive; restarting";
-                        eventLog(logDir, "app unresponsive for " + to_string(silentSec) +
+                        eventLog("app unresponsive for " + to_string(silentSec) +
                                          "s; terminating (" + machineMemNote() + ")");
                         restartReason = "app unresponsive for " + to_string(silentSec) +
                                         "s (" + machineMemNote() + ")";
@@ -3953,26 +4748,26 @@ int cmdStart(const vector<string>& args) {
                     childAlive = false;
                     if (giveUp) {
                         logError("anchorbolt") << how << "; giving up";
-                        eventLog(logDir, how + "; giving up");
+                        eventLog(how + "; giving up");
                         fireEvent("down", how + "; giving up");
                         if (notifier) notifier->flushAndStop();
                         closeProc(proc);
                         return 1;
                     }
                     logWarning("anchorbolt") << how;
-                    eventLog(logDir, how + " (" + machineMemNote() + ")");
+                    eventLog(how + " (" + machineMemNote() + ")");
                     restartReason = how;
                     break;
                 }
                 noHealthNoticed = true;
                 string msg = "no health endpoint: supervising by process exit only";
                 logNotice("anchorbolt") << msg;
-                eventLog(logDir, msg);
+                eventLog(msg);
                 if (audit) {
                     audit = false;
                     string vmsg = "update verified: app survived the boot grace without a health endpoint" +
                                   (appGit.empty() ? "" : " (" + appGit + ")");
-                    eventLog(logDir, "[update] " + vmsg);
+                    eventLog("[update] " + vmsg);
                     fireEvent("update", vmsg);
                 }
             }
@@ -3981,6 +4776,7 @@ int cmdStart(const vector<string>& args) {
         if (g_stop) {
             if (childAlive) terminateApp(proc);
             closeProc(proc);
+            waitOutputReaders(1000);   // its last lines, before the final push
             break;
         }
         closeProc(proc);
@@ -4000,7 +4796,7 @@ int cmdStart(const vector<string>& args) {
             string fail = runReboot();
             if (fail.empty()) {
                 logNotice("anchorbolt") << "reboot command accepted; waiting for the system to stop us";
-                eventLog(logDir, "reboot command accepted; waiting for the system to stop us");
+                eventLog("reboot command accepted; waiting for the system to stop us");
                 if (channel) channel->reply(cmdId, true, "reboot initiated: the app is stopped and the machine is going down");
                 // The system stops us (SIGTERM). If it never does, the reboot
                 // did not happen: bring the app back.
@@ -4011,7 +4807,7 @@ int cmdStart(const vector<string>& args) {
                 channel->reply(cmdId, false, "reboot failed: " + fail + "; restarting the app");
             }
             logError("anchorbolt") << "reboot failed: " << fail << "; restarting the app";
-            eventLog(logDir, "reboot failed: " + fail + "; restarting the app");
+            eventLog("reboot failed: " + fail + "; restarting the app");
             fireEvent("alert", "reboot failed: " + fail);
             restartReason = "reboot failed";
             g_rebootPending = false;
@@ -4028,10 +4824,10 @@ int cmdStart(const vector<string>& args) {
                     string rmsg = ec
                         ? "rollback FAILED: " + ec.message()
                         : "rolling back: the new binary exited before passing the boot grace; previous binary restored";
-                    eventLog(logDir, "[update] " + rmsg);
+                    eventLog("[update] " + rmsg);
                     fireEvent("update", rmsg);
                 } else {
-                    eventLog(logDir, "[update] rollback impossible: no previous binary kept");
+                    eventLog("[update] rollback impossible: no previous binary kept");
                     fireEvent("update", "rollback impossible: no previous binary kept");
                 }
             }
@@ -4039,7 +4835,7 @@ int cmdStart(const vector<string>& args) {
 
         ++restarts;
         logNotice("anchorbolt") << "restarting app (#" << restarts << ") in 2s";
-        eventLog(logDir, "restarting app (#" + to_string(restarts) + ")");
+        eventLog("restarting app (#" + to_string(restarts) + ")");
         sleepChecked(2);
         // Fire only if we are actually going to respawn — if g_stop arrived
         // during the pause (OS shutdown killed the app first), this was never
@@ -4052,7 +4848,7 @@ int cmdStart(const vector<string>& args) {
     }
 
     logNotice("anchorbolt") << "anchorbolt stopped (restarts: " << restarts << ")";
-    eventLog(logDir, "anchorbolt stopped (restarts: " + to_string(restarts) + ")");
+    eventLog("anchorbolt stopped (restarts: " + to_string(restarts) + ")");
     fireEvent("stop", "anchorbolt stopped (restarts: " + to_string(restarts) + ")");
     if (notifier) {
         notifier->flushAndStop();
