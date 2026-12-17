@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+# History compression smoke test (Linux).
+#
+# Fabricates daily heartbeat / log / alert files in a fresh server data dir
+# and lets the retention pass that `anchorbolt serve` runs at startup
+# compress the old ones to <name>.jsonl.lz4:
+#   1. Days older than yesterday become .lz4 (plain removed); today's and
+#      yesterday's files are untouched; liblz4's frame decoder (python ctypes,
+#      the library behind the `lz4` CLI) gives back the original bytes; the
+#      history, log, log-days, export, and MCP log/event tools read the old day.
+#   2. A second pass leaves compressed days alone (same inode and mtime) and
+#      removes a temp file left by an interrupted pass.
+#   3. Late records (a heartbeat and an event resent into a compressed day)
+#      are stored next to the .lz4, readable at once, and folded into the
+#      .lz4 by the next pass. A plain file left by a crash between writing the
+#      .lz4 and removing the plain file is not counted twice.
+#   4. --keep-days deletes old .lz4 files.
+#
+#   scripts/dev/history-compression-smoke.sh <path to anchorbolt binary>
+#
+# Everything lives in a temp dir (honors TMPDIR); the server binds 127.0.0.1
+# on a port >= 18000. Needs python3, curl, jq and liblz4 (liblz4.so.1).
+# Takes about fifteen seconds.
+set -u
+
+BIN=${1:-}
+if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+    echo "usage: $0 <path to anchorbolt binary>" >&2
+    exit 2
+fi
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+for t in python3 curl jq; do
+    command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
+done
+python3 -c 'import ctypes.util, ctypes, sys; ctypes.CDLL("liblz4.so.1")' 2>/dev/null ||
+    { echo "needs liblz4.so.1" >&2; exit 2; }
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-hcomp.XXXXXX")
+T=$(cd "$T" && pwd)
+export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
+mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
+DATA=$T/data
+PORT=$((18000 + RANDOM % 1000 * 2))   # serve uses PORT and PORT+1 (ws hub)
+URL=http://127.0.0.1:$PORT
+APP=cmp
+
+SERVE_PID=
+FAILS=0
+RESULTS=()
+
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+result() {  # $1 = PASS/FAIL, $2 = text
+    RESULTS+=("$1 $2"); log "$1 $2"
+    [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+}
+check() {  # $1 = text, rest = command; PASS when it succeeds
+    local what=$1; shift
+    if "$@"; then result PASS "$what"; else result FAIL "$what"; fi
+}
+
+cleanup() {
+    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
+    if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+start_serve() {  # extra args
+    "$BIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
+    SERVE_PID=$!
+    for _ in $(seq 50); do
+        curl -s -o /dev/null "$URL/" && return 0
+        sleep 0.2
+    done
+    echo "serve did not come up; see $T/serve.log" >&2
+    exit 1
+}
+stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
+
+# Wait until the serve log has $2 lines matching $1 (the startup pass ran).
+wait_lines() {
+    for _ in $(seq 100); do
+        [ "$(grep -c "$1" "$T/serve.log")" -ge "$2" ] && return 0
+        sleep 0.1
+    done
+    return 1
+}
+packed_lines() { grep -c 'retention: compressed' "$T/serve.log"; }
+
+day_ago() { date -d "-$1 day" +%Y-%m-%d; }
+OLD=$(day_ago 3)
+OLDER=$(day_ago 4)
+OLDEST=$(day_ago 5)
+YDAY=$(day_ago 1)
+TODAY=$(date +%Y-%m-%d)
+
+# lz4dec <file.lz4> <out>: decode with liblz4's frame API (all frames).
+lz4dec() {
+    python3 - "$1" "$2" <<'EOF'
+import ctypes, sys
+L = ctypes.CDLL("liblz4.so.1")
+L.LZ4F_decompress.restype = ctypes.c_size_t
+L.LZ4F_isError.argtypes = [ctypes.c_size_t]
+ctx = ctypes.c_void_p()
+assert L.LZ4F_createDecompressionContext(ctypes.byref(ctx), 100) == 0
+src = open(sys.argv[1], "rb").read()
+out = bytearray()
+dst = ctypes.create_string_buffer(1 << 22)
+pos, frames, ret = 0, 0, 0
+while pos < len(src):
+    ss = ctypes.c_size_t(len(src) - pos)
+    ds = ctypes.c_size_t(len(dst))
+    buf = ctypes.c_char_p(src[pos:])
+    ret = L.LZ4F_decompress(ctx, dst, ctypes.byref(ds), buf, ctypes.byref(ss), None)
+    if L.LZ4F_isError(ret):
+        sys.exit("liblz4 error at byte %d" % pos)
+    out += dst.raw[:ds.value]
+    pos += ss.value
+    if ret == 0: frames += 1
+if ret != 0: sys.exit("truncated frame")
+open(sys.argv[2], "wb").write(out)
+print("  liblz4: %s -> %d bytes, %d frame(s)" % (sys.argv[1].rsplit("/", 1)[-1], len(out), frames))
+EOF
+}
+
+# fab_hb <file> <day> <rows> <first seq>: a day of heartbeats every 86400/rows s
+# shaped like a real venue's (fps, rssBytes, uptimeSec, frameCount vary).
+fab_hb() {
+    python3 - "$@" <<'EOF'
+import json, random, sys
+path, day, n, seq = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+rnd = random.Random(day)
+step = 86400 / n
+rss, frames = 412_000_000, 0
+with open(path, "w") as f:
+    for i in range(n):
+        s = int(i * step)
+        at = "%sT%02d:%02d:%02d" % (day, s // 3600, s // 60 % 60, s % 60)
+        fps = round(60 - abs(rnd.gauss(0, 0.6)), 2)
+        frames += int(fps * step)
+        rss += rnd.randint(-40000, 48000)
+        h = {"fps": fps, "frameCount": frames, "uptimeSec": round(s + 812.4 + rnd.random(), 1),
+             "rssBytes": rss, "privateBytes": rss - 61_000_000 + rnd.randint(0, 9000),
+             "pid": 48213, "version": "1.4.2",
+             "git": "3f9c2a1d7e8b6c5a4f3e2d1c0b9a8f7e6d5c4b3a",
+             "machine": {"memTotalBytes": 34_359_738_368,
+                         "memAvailBytes": 21_000_000_000 + rnd.randint(-80_000_000, 80_000_000)},
+             "caps": {"control": True, "update": True, "reboot": True,
+                      "screenshots": True, "mcp": "ReadOnly"}}
+        f.write(json.dumps({"at": at, "seq": seq + i, "health": h}, separators=(",", ":")) + "\n")
+EOF
+}
+fab_log() {  # <file> <day> <rows> <tag>
+    python3 - "$@" <<'EOF'
+import json, sys
+path, day, n, tag = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+with open(path, "w") as f:
+    for i in range(n):
+        s = i * 86400 // n
+        at = "%02d:%02d:%02d" % (s // 3600, s // 60 % 60, s % 60)
+        f.write(json.dumps({"at": at, "src": "app",
+                            "text": "%s line %d: scene %d loaded" % (tag, i, i % 7)}) + "\n")
+EOF
+}
+fab_alert() {  # <file> <day> <tag>
+    python3 - "$@" <<'EOF'
+import json, sys
+path, day, tag = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, "w") as f:
+    for i, ev in enumerate(["down", "restart", "up"]):
+        f.write(json.dumps({"at": "%sT0%d:00:00" % (day, i + 1), "seq": 70000 + i,
+                            "event": ev, "text": "%s %s" % (tag, ev)}) + "\n")
+EOF
+}
+mcp_call() {  # $1 = tool, $2 = arguments JSON; prints the text result
+    curl -s --max-time 30 -X POST -H 'Content-Type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" \
+        "$URL/mcp" | jq -r '.result.content[0].text'
+}
+# post_late <kind> <day> <seq> <data JSON>: a record whose corrected time is
+# noon of <day> (a venue resending an old backlog).
+post_late() {
+    local now; now=$(date +%s%3N)
+    local at=$(( $(date -d "$2 12:00:00" +%s) * 1000 ))
+    curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/records/$APP" \
+        -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+        -d '{"proto":3,"spool":"late","from":1,"sentAt":'$now',"records":[{"seq":'$3',"at":'$at',"kind":"'$1'","data":'$4'}]}'
+}
+same() { cmp -s "$1" "$2"; }
+has() { grep -q -- "$2" <<<"$1"; }   # $1 = text, $2 = pattern
+stamp() { stat -c '%i %Y %s' "$1"; }
+
+log "temp dir $T, serve port $PORT, binary $BIN"
+
+# First start on an empty data dir lays it out; then find the app's folder.
+start_serve
+stop_serve
+TOKEN=$("$BIN" token agent new $APP --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+[ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
+if [ -d "$DATA/config" ]; then AD=$DATA/apps/$APP; else AD=$DATA/$APP; fi
+mkdir -p "$AD" "$T/orig"
+
+fab_hb "$AD/heartbeat-$OLD.jsonl" "$OLD" 28800 1
+fab_hb "$AD/heartbeat-$OLDER.jsonl" "$OLDER" 100 500000
+fab_hb "$AD/heartbeat-$YDAY.jsonl" "$YDAY" 2000 600000
+fab_hb "$AD/heartbeat-$TODAY.jsonl" "$TODAY" 2000 700000
+fab_log "$AD/log-$OLD.jsonl" "$OLD" 3000 oldlog
+fab_log "$AD/log-$YDAY.jsonl" "$YDAY" 50 ydaylog
+fab_log "$AD/log-$TODAY.jsonl" "$TODAY" 50 todaylog
+fab_alert "$AD/alert-$OLD.jsonl" "$OLD" oldalert
+fab_alert "$AD/alert-$TODAY.jsonl" "$TODAY" todayalert
+cp "$AD"/*.jsonl "$T/orig/"
+
+log "1. first pass"
+start_serve
+check "startup pass compressed" wait_lines 'retention: compressed' 1
+grep 'retention: compressed' "$T/serve.log" | sed 's/^/  /'
+for f in heartbeat-$OLD log-$OLD alert-$OLD heartbeat-$OLDER; do
+    check "$f: .lz4 written, plain removed" test -s "$AD/$f.jsonl.lz4" -a ! -e "$AD/$f.jsonl"
+    if lz4dec "$AD/$f.jsonl.lz4" "$T/$f.dec"; then
+        check "$f: liblz4 decodes to the original bytes" same "$T/$f.dec" "$T/orig/$f.jsonl"
+    else
+        result FAIL "$f: liblz4 decodes to the original bytes"
+    fi
+done
+log "  heartbeat-$OLD: $(stat -c %s "$T/orig/heartbeat-$OLD.jsonl") bytes plain -> $(stat -c %s "$AD/heartbeat-$OLD.jsonl.lz4") bytes .lz4"
+for f in heartbeat-$YDAY heartbeat-$TODAY log-$YDAY log-$TODAY alert-$TODAY; do
+    check "$f untouched" sh -c "cmp -s '$AD/$f.jsonl' '$T/orig/$f.jsonl' && test ! -e '$AD/$f.jsonl.lz4'"
+done
+
+curl -s "$URL/api/history/$APP?date=$OLD" > "$T/hist.json"
+check "history API returns the compressed day" \
+    jq -e --arg d "$OLD" 'length > 1100 and length <= 1200
+        and (.[0].at | startswith($d)) and (.[-1].at == $d + "T23:59:57")
+        and ([.[].at] == ([.[].at] | sort))' "$T/hist.json" >/dev/null
+check "history API (today) unchanged" \
+    sh -c "curl -s '$URL/api/history/$APP' | jq -e 'length == 1200' >/dev/null"
+check "history API refuses a bad date" \
+    test "$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/history/$APP?date=../x")" = 400
+check "log API returns the compressed day" \
+    sh -c "curl -s '$URL/api/log/$APP?date=$OLD' | jq -e '(.lines | length) == 3000 and .lines[-1].text == \"oldlog line 2999: scene 3 loaded\"' >/dev/null"
+check "log days list the compressed day once" \
+    sh -c "curl -s '$URL/api/logdays/$APP' | jq -e --arg d '$OLD' '[.dates[] | select(. == \$d)] | length == 1' >/dev/null"
+curl -s -o "$T/export.zip" "$URL/api/logdownload/$APP?range=all"
+check "export ZIP has the compressed day's log" python3 - "$T/export.zip" "$OLD" <<'EOF'
+import sys, zipfile
+t = zipfile.ZipFile(sys.argv[1]).read("logs.txt").decode()
+sys.exit(0 if t.count(sys.argv[2] + " ") == 3000 and "oldlog line 1234:" in t else 1)
+EOF
+SL=$(mcp_call search_logs '{"app":"'$APP'","query":"oldlog line 2345:"}')
+check "search_logs finds a line in the compressed day" has "$SL" "$OLD .*oldlog line 2345:"
+EV=$(mcp_call get_events '{"app":"'$APP'"}')
+check "get_events lists the compressed day's events" \
+    sh -c 'echo "$1" | grep -q "oldalert restart" && echo "$1" | grep -q "todayalert up"' _ "$EV"
+stop_serve
+
+log "2. second pass: compressed days are not rewritten"
+fab_hb "$AD/heartbeat-$OLDEST.jsonl" "$OLDEST" 100 800000
+echo junk > "$AD/heartbeat-$OLD.jsonl.lz4.tmp12345"
+S_HB=$(stamp "$AD/heartbeat-$OLD.jsonl.lz4")
+S_LOG=$(stamp "$AD/log-$OLD.jsonl.lz4")
+S_AL=$(stamp "$AD/alert-$OLD.jsonl.lz4")
+start_serve
+check "second pass ran" wait_lines 'retention: compressed' 2
+check "second pass compressed exactly the new old day" \
+    sh -c "grep 'retention: compressed' '$T/serve.log' | tail -1 | grep -q 'compressed 1 day'"
+check "compressed days untouched (inode, mtime, size)" \
+    test "$(stamp "$AD/heartbeat-$OLD.jsonl.lz4")|$(stamp "$AD/log-$OLD.jsonl.lz4")|$(stamp "$AD/alert-$OLD.jsonl.lz4")" = "$S_HB|$S_LOG|$S_AL"
+check "interrupted pass's temp file removed" test ! -e "$AD/heartbeat-$OLD.jsonl.lz4.tmp12345"
+
+log "3. late records for a compressed day"
+check "late heartbeat accepted" test "$(post_late heartbeat "$OLDER" 1 '{"fps":12.5,"lateMark":"hb-late-1"}')" = 200
+check "late event accepted" test "$(post_late event "$OLD" 2 '{"event":"alert","text":"late-event-2"}')" = 200
+check "late rows go to a plain file next to the .lz4" \
+    test -s "$AD/heartbeat-$OLDER.jsonl" -a -s "$AD/heartbeat-$OLDER.jsonl.lz4" -a -s "$AD/alert-$OLD.jsonl"
+check "history API shows the late heartbeat with the packed rows" \
+    sh -c "curl -s '$URL/api/history/$APP?date=$OLDER' | jq -e 'length == 101 and ([.[] | select(.health.lateMark == \"hb-late-1\")] | length) == 1' >/dev/null"
+check "get_events shows the late event" has "$(mcp_call get_events '{"app":"'$APP'"}')" late-event-2
+stop_serve
+start_serve
+check "third pass ran" wait_lines 'retention: compressed' 3
+check "late rows folded into the .lz4, plain removed" \
+    test ! -e "$AD/heartbeat-$OLDER.jsonl" -a ! -e "$AD/alert-$OLD.jsonl"
+lz4dec "$AD/heartbeat-$OLDER.jsonl.lz4" "$T/older.dec"
+check "packed day = original rows + the late row, each once" \
+    sh -c "head -c $(stat -c %s "$T/orig/heartbeat-$OLDER.jsonl") '$T/older.dec' | cmp -s - '$T/orig/heartbeat-$OLDER.jsonl' && test \$(wc -l < '$T/older.dec') = 101 && tail -1 '$T/older.dec' | grep -q hb-late-1"
+lz4dec "$AD/alert-$OLD.jsonl.lz4" "$T/alert.dec"
+check "packed event day has the late event once" test "$(grep -c late-event-2 "$T/alert.dec")" = 1
+
+# A crash between renaming the new .lz4 into place and removing the plain
+# file leaves the plain file whose rows already are the .lz4's last frame;
+# a row appended after the restart follows them.
+tail -1 "$T/older.dec" > "$AD/heartbeat-$OLDER.jsonl"
+python3 - "$AD/heartbeat-$OLDER.jsonl" "$OLDER" <<'EOF'
+import json, sys
+with open(sys.argv[1], "a") as f:
+    f.write(json.dumps({"at": sys.argv[2] + "T13:00:00", "seq": 3,
+                        "health": {"fps": 1.0, "lateMark": "hb-late-3"}}, separators=(",", ":")) + "\n")
+EOF
+check "after a crash, readers count the leftover rows once" \
+    sh -c "curl -s '$URL/api/history/$APP?date=$OLDER' | jq -e 'length == 102 and ([.[] | select(.health.lateMark == \"hb-late-1\")] | length) == 1' >/dev/null"
+stop_serve
+start_serve
+check "fourth pass ran" wait_lines 'retention: compressed' 4
+lz4dec "$AD/heartbeat-$OLDER.jsonl.lz4" "$T/older2.dec"
+check "after a crash, the next pass stores the leftover rows once" \
+    sh -c "test ! -e '$AD/heartbeat-$OLDER.jsonl' && test \$(wc -l < '$T/older2.dec') = 102 && test \$(grep -c hb-late-1 '$T/older2.dec') = 1 && grep -q hb-late-3 '$T/older2.dec'"
+stop_serve
+
+log "4. --keep-days deletes old .lz4 files"
+start_serve --keep-days 2
+check "keep-days pass ran" wait_lines 'retention: removed' 1
+check "old .lz4 files deleted" sh -c "! ls '$AD'/*-$OLD.jsonl.lz4 '$AD'/*-$OLDER.jsonl.lz4 '$AD'/*-$OLDEST.jsonl.lz4 2>/dev/null | grep -q ."
+check "yesterday and today kept" test -e "$AD/heartbeat-$YDAY.jsonl" -a -e "$AD/heartbeat-$TODAY.jsonl"
+stop_serve
+
+echo
+echo "summary:"
+for r in "${RESULTS[@]}"; do echo "  $r"; done
+[ $FAILS -eq 0 ]
