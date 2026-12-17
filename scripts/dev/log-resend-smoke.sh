@@ -280,9 +280,10 @@ if [ "$(id -u)" != 0 ]; then
     chmod u+w "$LDIR"/log-*.jsonl
     expect "legacy after recovery" "$(post '{"src":"app","file":"'$F'","start":40,"end":50,"lines":["L5"]}')" '^200 ok$'
 fi
-HB=$(curl -s -X POST "$URL/api/heartbeat" -H "Authorization: Bearer $LTOKEN" \
-    -H 'Content-Type: application/json' -d '{"app":"legacy"}')
-expect "heartbeat proto" "$HB" '"proto":2'
+REC=$(curl -s -X POST "$URL/api/records/legacy" -H "Authorization: Bearer $LTOKEN" \
+    -H 'Content-Type: application/json' \
+    -d '{"proto":3,"spool":"logsmoke","from":1,"sentAt":'$(($(date +%s) * 1000))',"records":[]}')
+expect "records proto" "$REC" '"proto":3'
 if [ $FF -eq 0 ]; then RESULTS+=("PASS f. protocol checks"); log "PASS f. protocol checks"
 else RESULTS+=("FAIL f. protocol checks ($FF)"); log "FAIL f. protocol checks"; FAILS=$((FAILS + 1)); fi
 

@@ -70,10 +70,22 @@ The id comes from the token — there is no `--id`. In a terminal you can even
 drop `--token`: the first run prompts for a token or a 6-digit pairing code
 (see step 8) and remembers it, so the next run just needs `--server`.
 
+Run AnchorBolt 0.9.0 or later on both sides: `start` and `serve` speak the
+same record protocol, and a `start` that reaches an older `serve` says so in
+its log (it keeps supervising the app either way).
+
 Open **http://localhost:54722/** — your app appears on the wall with a live
 thumbnail, pushing a heartbeat, a thumbnail every 30s, and its logs. Click a
 card for the **detail view**: a bigger thumbnail, fps / memory graphs, the
 event history, and a searchable log panel.
+
+While the server or the network is away, the venue machine keeps every
+heartbeat, event and thumbnail in a spool and sends it when the server is
+back, stamped with when it happened — up to 3 days or 500 MB, whichever comes
+first (`--spool-keep <days>`, `--spool-max-mb <MB>`; config
+`"spool": {"keepDays": 3, "maxMB": 500}`). Those times are right as long as
+the venue machine's clock is synced (NTP); the dashboard says so when a
+machine's clock is off by 30 s or more.
 
 ![The wall with one app](images/wall-single.png)
 
@@ -198,9 +210,13 @@ entry takes two filters:
 
 - **events** — which of `restart`, `up`, `down`, `update`, `stop`, `alert` to
   send, plus three only the server can produce: `approval` (a queued AI
-  action, step 9), and `offline` / `online` — the server noticing an app's
-  heartbeats went silent and came back (`--offline-after`, default 60 s).
-  That last pair is the one thing a dead machine can't report about itself.
+  action, step 9), and `offline` / `online` — the server noticing that
+  nothing has come from a venue machine for a while and that it is back
+  (`--offline-after`, default 60 s). That last pair is the one thing a dead
+  machine can't report about itself. Events that reach the server late
+  (sent again after a connection gap) are notified one by one only if they
+  happened within `--notify-within` (default 600 s); older ones are stored,
+  and one summary message counts them.
 - **scope** — group names or `app:<id>` entries; blank = all apps. An entry
   scoped to a single `app:<id>` behaves like the same notification configured on that
   app's machine.
