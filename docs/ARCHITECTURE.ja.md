@@ -149,7 +149,7 @@ anchorbolt-data/
 │   ├── sessions.json  codes.json  approvals.json  apps-health.json
 │   └── approval-decisions/
 └── apps/<id>/               # アプリごとのコンテンツ — クライアント単位で削除できる
-    ├── heartbeat-*.jsonl  log-*.jsonl  alert-*.jsonl
+    ├── heartbeat-*.jsonl  log-*.jsonl  alert-*.jsonl   # 古い日は *.jsonl.lz4
     ├── recpos.json  logpos.json   # サーバーが持っている位置（記録／ログ）
     ├── thumbs/              # タイムスタンプ名の JPEG — ディレクトリ*そのもの*がインデックス
     └── images/<name>/       # カスタム statusImage ストリーム
@@ -166,6 +166,8 @@ anchorbolt-data/
 **取り込みの上限**（アプリごと、会場側からの入力）：4 MiB を超えるサムネイル／ステータス画像は拒否（413）、1アプリが持てる名前付きステータス画像は最大32枚（429）、16 MiB を超える HTTP ボディも拒否します。拒否のたびにログに残ります。JSON エンドポイント（`/mcp`、ダッシュボード API、エージェントの記録とログの送信）は `Content-Type: application/json` が必須です（`anchorbolt start` は送信済み）。WebSocket 接続は 10 秒以内に正しい hello を送らなければ切断されます。
 
 **保持期間**（`--keep-days`、デフォルト90、0 = 無期限）は、区切りより古い JSONL と画像を1時間ごとに間引きます。サムネイルにはさらに追加の間引きがあります：直近24時間は完全に保持し、それより古いショットは1時間あたり1枚まで薄めます。これは**会場側の `--log-keep` とは独立**しています——削除がどちらの方向にも伝播することはなく、サーバーは通常会場マシンよりも*長く*データを保持します（事後調査こそがサーバーの存在理由だからです）。すべての間引きはファイル名の文字列計算で行われ、mtime もパースも使いません。
+
+行はすべて残しますが、丸ごと24時間より前の日ごとの JSONL（今日と昨日以外）は `<name>.jsonl.lz4` に圧縮して保存します。標準の LZ4 frame 形式なので `lz4cat` で読めます（ハートビートの1日分はおよそ7分の1）。圧縮済みの日に後から再送された行は、隣の plain な `<name>.jsonl` に入り、次の1時間ごとの処理で `.lz4` に frame として追記されます。ダッシュボード、MCP ツール、エクスポートはどちらの形も読みます。バックアップや手で見るときは `lz4cat heartbeat-<day>.jsonl.lz4`（plain なファイルがあればそれも）でその日の中身になります。
 
 ---
 
