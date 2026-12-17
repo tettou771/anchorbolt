@@ -33,6 +33,7 @@
 #include <iostream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -47,6 +48,7 @@
 #include "Sink.h"
 #include "JsonSafe.h"
 #include "FileUtil.h"
+#include "Lz4File.h"
 #include "Records.h"
 #include "Version.h"
 #include <tcxCurl.h>    // sink test button: one direct delivery, outcome reported
@@ -227,6 +229,23 @@ fs::path appContentDir(const fs::path& dataDir, const string& id) {
     return newLayout(dataDir) ? dataDir / "apps" / id : dataDir / id;
 }
 
+// Newest-first list of an app's daily JSONL days with the given prefix, as
+// `<prefix>YYYY-MM-DD.jsonl` paths. A day stored compressed
+// (`.jsonl.lz4`, see retention) is listed under its plain name too; read a
+// day with lz4file::readDay(), never by opening the path directly.
+vector<fs::path> dailyFiles(const fs::path& dataDir, const string& app, const string& prefix) {
+    set<fs::path> days;
+    error_code ec;
+    for (auto& e : fs::directory_iterator(appContentDir(dataDir, app), ec)) {
+        string n = e.path().filename().string();
+        if (n.rfind(prefix, 0) != 0) continue;
+        if (n.size() > 10 && n.compare(n.size() - 10, 10, ".jsonl.lz4") == 0) n.resize(n.size() - 4);
+        else if (n.size() <= 6 || n.compare(n.size() - 6, 6, ".jsonl") != 0) continue;
+        days.insert(e.path().parent_path() / n);
+    }
+    return vector<fs::path>(days.rbegin(), days.rend());
+}
+
 fs::path approvalsPath(const fs::path& dataDir) {
     return newLayout(dataDir) ? dataDir / "state" / "approvals.json"
                               : dataDir / "approvals.json";
@@ -387,20 +406,9 @@ bool saveLogPos(const fs::path& dataDir, const string& id, const LogIngest& ing)
 void preloadAppLogs(const fs::path& dataDir, const string& id, AppState& st) {
     if (st.preloaded) return;
     st.preloaded = true;
-    error_code ec;
-    fs::path latest;
-    string latestName;
-    for (auto& e : fs::directory_iterator(appContentDir(dataDir, id), ec)) {
-        string n = e.path().filename().string();
-        if (n.rfind("log-", 0) == 0 && n.size() >= 6 &&
-            n.compare(n.size() - 6, 6, ".jsonl") == 0 && n > latestName) {
-            latestName = n;
-            latest = e.path();
-        }
-    }
-    if (latest.empty()) return;
-    ifstream in(latest);
-    if (!in) return;
+    auto days = dailyFiles(dataDir, id, "log-");
+    if (days.empty()) return;
+    istringstream in(lz4file::readDay(days[0]));
     deque<string> tail;
     string ln;
     while (getline(in, ln)) {
@@ -1165,6 +1173,13 @@ bool opSeesApp(const optional<token::Operator>& op, const string& dataDir,
 // propagate in either direction; the server typically keeps LONGER than the
 // venue machine). All timestamps live in filenames, so pruning is pure string math —
 // no mtime, no parsing.
+//
+// Daily JSONL files lying wholly more than kPlainHistoryHours in the past are
+// stored compressed as <name>.jsonl.lz4 (standard LZ4 frames, `lz4cat` reads
+// them; see Lz4File.h). Today and yesterday stay plain. A row that arrives
+// later for a compressed day (a venue resending a backlog) is appended to a
+// new plain <name>.jsonl as usual; the next pass folds it into the .lz4.
+// Readers go through lz4file::readDay(), which reads both.
 
 // Format a past time with strftime (getTimestampString only does "now").
 string fmtTimePoint(chrono::system_clock::time_point t, const char* fmt) {
@@ -1207,6 +1222,57 @@ int thinJpegs(const fs::path& dir, const string& hourlyBefore, const string& dro
     return removed;
 }
 
+constexpr int kPlainHistoryHours = 24;
+
+// "heartbeat-YYYY-MM-DD.jsonl" / "log-..." / "alert-..." (or the same +
+// ".lz4") -> the length of its prefix; 0 for any other name.
+size_t dailyPrefixLen(const string& n) {
+    size_t ps = 0;
+    if (n.rfind("heartbeat-", 0) == 0) ps = 10;
+    else if (n.rfind("log-", 0) == 0) ps = 4;
+    else if (n.rfind("alert-", 0) == 0) ps = 6;
+    else return 0;
+    if (n.size() == ps + 10 + 6 && n.compare(ps + 10, 6, ".jsonl") == 0) return ps;
+    if (n.size() == ps + 10 + 10 && n.compare(ps + 10, 10, ".jsonl.lz4") == 0) return ps;
+    return 0;
+}
+
+bool validAppId(const string& id);
+
+// Compress an app's plain day files dated before `packBefore` (YYYY-MM-DD).
+// Each day is packed under the lock its appender holds (records for
+// heartbeat/alert days, the log ingest lock for log days), so a resent row
+// written at the same moment either lands in the plain file before it is
+// read or in a fresh plain file after it is removed.
+void packDailyFiles(const fs::path& appDir, const string& packBefore, lz4file::PackStats& st) {
+    string id = appDir.filename().string();
+    if (!validAppId(id)) return;
+    error_code ec;
+    vector<fs::path> plain, stale;
+    for (auto& e : fs::directory_iterator(appDir, ec)) {
+        string n = e.path().filename().string();
+        size_t tmp = n.find(".jsonl.lz4.tmp");
+        if (tmp != string::npos) {
+            // Temp file of a pack that was interrupted: never renamed, so
+            // its rows are still in the plain file. Only this thread packs.
+            if (dailyPrefixLen(n.substr(0, tmp + 10)) > 0) stale.push_back(e.path());
+            continue;
+        }
+        size_t ps = dailyPrefixLen(n);
+        if (ps == 0 || n.size() != ps + 10 + 6) continue;   // plain only
+        if (n.compare(ps, 10, packBefore) < 0) plain.push_back(e.path());
+    }
+    for (auto& p : stale) fs::remove(p, ec);
+    auto recLock = recIngestFor(id);
+    auto logLock = logIngestFor(id);
+    sort(plain.begin(), plain.end());
+    for (auto& p : plain) {
+        bool isLog = p.filename().string().rfind("log-", 0) == 0;
+        lock_guard<mutex> lock(isLog ? logLock->m : recLock->m);
+        lz4file::packDay(p, st);
+    }
+}
+
 void pruneData(const fs::path& dataDir, int keepDays) {
     auto now = chrono::system_clock::now();
     string dropDate  = keepDays > 0
@@ -1214,30 +1280,31 @@ void pruneData(const fs::path& dataDir, int keepDays) {
     string dropStamp = keepDays > 0
         ? fmtTimePoint(now - chrono::hours(24) * keepDays, "%Y%m%d-%H%M%S") : "";
     string hourlyBefore = fmtTimePoint(now - chrono::hours(24), "%Y%m%d-%H%M%S");
+    // A day file is compressed once all of it is past the plain window.
+    string packBefore = fmtTimePoint(now - chrono::hours(kPlainHistoryHours), "%Y-%m-%d");
 
     error_code ec;
     int removed = 0;
+    lz4file::PackStats packed;
     fs::path contentRoot = newLayout(dataDir) ? dataDir / "apps" : dataDir;
     for (auto& appDir : fs::directory_iterator(contentRoot, ec)) {
         error_code e2;
         if (!appDir.is_directory(e2)) continue;  // legacy layout: skips *.json
         if (!dropDate.empty()) {
-            // Daily JSONL (heartbeat-YYYY-MM-DD.jsonl / log-YYYY-MM-DD.jsonl):
-            // compare the date embedded in the name against the cutoff.
+            // Daily JSONL (heartbeat-YYYY-MM-DD.jsonl / log-... / alert-...,
+            // plain or .lz4): compare the date embedded in the name against
+            // the cutoff.
             for (auto& e : fs::directory_iterator(appDir.path(), e2)) {
                 string n = e.path().filename().string();
-                size_t ps = 0;
-                if (n.rfind("heartbeat-", 0) == 0) ps = 10;
-                else if (n.rfind("log-", 0) == 0) ps = 4;
-                else if (n.rfind("alert-", 0) == 0) ps = 6;
-                else continue;
-                if (n.size() < ps + 10 + 6 || n.compare(n.size() - 6, 6, ".jsonl") != 0) continue;
+                size_t ps = dailyPrefixLen(n);
+                if (ps == 0) continue;
                 if (n.compare(ps, 10, dropDate) < 0) {
                     error_code e3;
                     if (fs::remove(e.path(), e3)) ++removed;
                 }
             }
         }
+        packDailyFiles(appDir.path(), packBefore, packed);
         removed += thinJpegs(appDir.path() / "thumbs", hourlyBefore, dropStamp);
         for (auto& e : fs::directory_iterator(appDir.path() / "images", e2)) {
             if (e.is_directory(e2)) removed += thinJpegs(e.path(), hourlyBefore, dropStamp);
@@ -1246,6 +1313,11 @@ void pruneData(const fs::path& dataDir, int keepDays) {
     if (removed > 0) {
         logNotice("anchorbolt") << "retention: removed " << removed << " stored file(s)"
                                 << (keepDays > 0 ? " (keep " + to_string(keepDays) + " days)" : "");
+    }
+    if (packed.files > 0) {
+        logNotice("anchorbolt") << "retention: compressed " << packed.files
+                                << " day file(s) older than " << kPlainHistoryHours << "h to .lz4 ("
+                                << packed.before / 1024 << " KB -> " << packed.after / 1024 << " KB)";
     }
 }
 
@@ -1512,21 +1584,6 @@ Json enqueueApproval(const fs::path& dataDir, Approval a) {
     return mcpJson(ticket);
 }
 
-// Newest-first list of an app's daily JSONL files with the given prefix.
-vector<fs::path> dailyFiles(const fs::path& dataDir, const string& app, const string& prefix) {
-    vector<fs::path> out;
-    error_code ec;
-    for (auto& e : fs::directory_iterator(appContentDir(dataDir, app), ec)) {
-        string n = e.path().filename().string();
-        if (n.rfind(prefix, 0) == 0 && n.size() > 6 &&
-            n.compare(n.size() - 6, 6, ".jsonl") == 0) {
-            out.push_back(e.path());
-        }
-    }
-    sort(out.begin(), out.end(), std::greater<>());
-    return out;
-}
-
 // Minimal in-memory ZIP writer (STORE / no compression). The payload is logs +
 // already-compressed JPEGs, so deflate would buy almost nothing and a real zip
 // library would be a heavy dependency — a stored archive opens on every OS.
@@ -1730,7 +1787,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
             // "newest first across days" works without loading everything.
             string date = files[fi].filename().string().substr(4, 10);
             vector<string> lines;
-            ifstream in(files[fi]);
+            istringstream in(lz4file::readDay(files[fi]));
             string line;
             while (getline(in, line)) {
                 Json j;
@@ -1759,7 +1816,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         auto files = dailyFiles(dataDir, app, "alert-");
         for (size_t fi = 0; fi < files.size() && (int)out.size() < limit; ++fi) {
             vector<string> lines;
-            ifstream in(files[fi]);
+            istringstream in(lz4file::readDay(files[fi]));
             string line;
             while (getline(in, line)) {
                 Json j;
@@ -1781,7 +1838,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         auto files = dailyFiles(dataDir, app, "heartbeat-");
         if (files.empty()) return mcpText("no heartbeats recorded");
         vector<Json> all;
-        ifstream in(files[0]);
+        istringstream in(lz4file::readDay(files[0]));
         string line;
         while (getline(in, line)) {
             try { all.push_back(Json::parse(line)); } catch (...) {}
@@ -5227,7 +5284,7 @@ int cmdServe(const vector<string>& args) {
         string logtxt;
         for (auto it = files.rbegin(); it != files.rend(); ++it) {  // oldest first
             string date = it->filename().string().substr(4, 10);
-            ifstream in(*it);
+            istringstream in(lz4file::readDay(*it));
             string ln;
             while (getline(in, ln)) {
                 if (ln.empty()) continue;
@@ -5273,7 +5330,7 @@ int cmdServe(const vector<string>& args) {
             bool ok = date.size() == 10 && date[4] == '-' && date[7] == '-';
             for (char c : date) if (c != '-' && !isdigit((unsigned char)c)) ok = false;
             if (!ok) { res.status = 400; res.set_content("bad date", "text/plain"); return; }
-            ifstream in(appContentDir(dataDir, id) / ("log-" + date + ".jsonl"));
+            istringstream in(lz4file::readDay(appContentDir(dataDir, id) / ("log-" + date + ".jsonl")));
             deque<Json> tail;
             string ln;
             while (getline(in, ln)) {
@@ -5355,18 +5412,28 @@ int cmdServe(const vector<string>& args) {
     // rows of today's JSONL (1h at the default 3s poll) as a JSON array, in
     // time order. Rows are appended in arrival order, and a resent backlog
     // arrives after the newest records, so the file tail is sorted by "at".
+    // ?date=YYYY-MM-DD reads that whole day instead (compressed or not),
+    // spread evenly over at most 1200 rows.
     svr.Get(R"(/api/history/([^/]+))", [dataDir, requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
         if (!appVisible(req, id)) { res.status = 404; return; }
-        ifstream in(appContentDir(dataDir, id) / ("heartbeat-" + getTimestampString("%Y-%m-%d") + ".jsonl"));
+        string date = getTimestampString("%Y-%m-%d");
+        bool wholeDay = req.has_param("date");
+        if (wholeDay) {
+            date = req.get_param_value("date");
+            bool ok = date.size() == 10 && date[4] == '-' && date[7] == '-';
+            for (char c : date) if (c != '-' && !isdigit((unsigned char)c)) ok = false;
+            if (!ok) { res.status = 400; res.set_content("bad date", "text/plain"); return; }
+        }
+        istringstream in(lz4file::readDay(appContentDir(dataDir, id) / ("heartbeat-" + date + ".jsonl")));
         deque<string> lines;
         string line;
         while (getline(in, line)) {
             if (line.empty()) continue;
             lines.push_back(line);
-            if (lines.size() > 2400) lines.pop_front();
+            if (!wholeDay && lines.size() > 2400) lines.pop_front();
         }
         // Sort key: the "at" string (ISO local time sorts as text).
         vector<pair<string, size_t>> order;
@@ -5375,6 +5442,13 @@ int cmdServe(const vector<string>& args) {
             order.push_back({p == string::npos ? "" : lines[i].substr(p + 6, 19), i});
         }
         stable_sort(order.begin(), order.end());
+        if (wholeDay && order.size() > 1200) {
+            vector<pair<string, size_t>> spread;
+            size_t step = (order.size() + 1198) / 1199;   // room for the last row
+            for (size_t i = 0; i < order.size(); i += step) spread.push_back(order[i]);
+            if (spread.back() != order.back()) spread.push_back(order.back());
+            order.swap(spread);
+        }
         if (order.size() > 1200) order.erase(order.begin(), order.end() - 1200);
         string body = "[";
         for (size_t i = 0; i < order.size(); ++i) {
