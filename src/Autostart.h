@@ -18,6 +18,10 @@ bool autostartSupported();
 // -p; empty = current directory).
 bool autostartRegistered(const std::string& appPath);
 
+// The app paths (as given to `autostart on -p`) of every autostart entry
+// anchorbolt has written for this user. Empty where autostart is unsupported.
+std::vector<std::string> autostartApps();
+
 // Print what `autostart on -p <appPath>` would write (file, command line,
 // working directory) without writing it. False (with the reason on stderr)
 // when nothing can be registered for that app.

@@ -190,6 +190,12 @@ anchorbolt start -p myApp --server https://ops.example.com
 リモートコントロールに必要なのは、operator ロール（サーバー側）と、アプリが `mcp::setToolLevel(mcp::ToolLevel::Control)` でオプトインしていること——これがゲートのすべてで、会場側フラグは不要です。control トグルはアプリが入力ツールを出しているときだけ現れます。監視だけなら HTTP のルートだけで足ります。
 
 > リモートアップデートはデフォルトで operator に許可されています——詳細ビューの **Update** ボタンが、アプリを動かしたまま会場マシン上で `git pull` ＋リビルドを実行し、成功したときだけ切り替えます。絶対に遠隔更新されたくないアプリは `--deny-update` でオプトアウトします。
+>
+> **Reboot machine** は会場マシンそのものを再起動します（Linux：`systemctl reboot`。Windows と macOS はまだ対応していません）。会場側は、そのアプリに autostart が設定されているとき（`anchorbolt autostart on`）だけ実行します——アプリが自力で戻ってこられるようにするためで、設定がなければ理由を返して断ります。先にアプリを止めてからマシンを再起動し、再起動コマンドが失敗したら（権限がないなど）失敗内容を表示してアプリを起動し直します。アプリごとに `--deny-reboot` でオプトアウトできます。
+>
+> 会場側はリモートの **Restart** を60秒に1回までしか受け付けません。ダブルクリックしてもアプリの再起動は1回です。クラッシュやハングによる自前の再起動は制限されません。
+>
+> サーバーから送るコマンドを絞ることもできます：`serve --allow-commands restart,live` なら再起動とライブビューだけを送ります（共用ホスティング上のサーバーなど）。グループは `restart`、`live`、`update`（アップデートとロールバック）、`call`（アプリ自身のツール。ツールコンソールとリモートコントロールを含む）、`reboot` で、デフォルトはすべてです。ダッシュボードはそれ以外を表示せず、それ以外のコマンドは会場に届く前にサーバーが断ります。
 
 ---
 
@@ -214,7 +220,7 @@ claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
     --header "Authorization: Bearer op-..."
 ```
 
-読み取りツールは直接実行されます。**変更を伴う呼び出し**——`restart_app`、および `tc_get_*` 以外への `app_call`——はそうではなく、人間の承認を待つキューに入ります。承認／拒否は、ダッシュボードのヘッダーに現れる黄色い **`approvals N`** カプセルから、あるいはサーバーマシン上で行えます：
+読み取りツールは直接実行されます。**変更を伴う呼び出し**——`restart_app`、`reboot_machine`、および `tc_get_*` 以外への `app_call`——はそうではなく、人間の承認を待つキューに入ります。承認／拒否は、ダッシュボードのヘッダーに現れる黄色い **`approvals N`** カプセルから、あるいはサーバーマシン上で行えます：
 
 ```bash
 anchorbolt approvals list

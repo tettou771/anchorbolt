@@ -15,6 +15,7 @@
 #include "JsonSafe.h"
 #include "FileUtil.h"
 #include "Records.h"
+#include "Autostart.h"
 
 #include <TrussC.h>
 #include <impl/httplib.h>   // localhost MCP calls only (plain http)
@@ -108,6 +109,7 @@ struct StartOptions {
                                  // (default: allowed for operators). Control needs
                                  // no flag — a tool exists only if the app
                                  // registered it (setToolLevel(Control)).
+    bool   denyReboot = false;   // opt out of the remote machine reboot
     bool   noScreenshots = false; // --no-screenshots: this venue sends no images
                                   // at all — no thumbnails / status images, live
                                   // view and relayed image tool calls refused.
@@ -133,6 +135,14 @@ struct StartOptions {
 atomic<bool> g_stop{false};
 atomic<bool> g_restartRequested{false};  // set by the remote restart command
 atomic<bool> g_updateRunning{false};     // one update pipeline at a time
+// Remote reboot: the command channel accepts it and hands it to the
+// supervision loop, which stops the app, reboots and answers the command
+// (cmd id + requester). g_rebootPending stays set until that is over.
+atomic<bool> g_rebootRequested{false};
+atomic<bool> g_rebootPending{false};
+mutex g_rebootMutex;
+uint64_t g_rebootCmdId = 0;
+string g_rebootBy;
 atomic<bool> g_updateVerify{false};      // next app run must prove the update
 void onSignal(int) { g_stop = true; }
 
@@ -1170,6 +1180,14 @@ public:
 
     string id() const { lock_guard<mutex> lock(mu_); return id_; }
     uint64_t lastSeq() const { lock_guard<mutex> lock(mu_); return nextSeq_ - 1; }
+    // Flush every segment to disk (appends are synced only for events and
+    // once a minute). Before a reboot.
+    void syncAll() {
+        lock_guard<mutex> lock(mu_);
+        error_code ec;
+        for (const Seg& g : segs_)
+            if (fs::exists(dir_ / g.name, ec)) fileutil::appendAll(dir_ / g.name, "", true);
+    }
     // The oldest record still here (the server settles everything below it).
     uint64_t from() const {
         lock_guard<mutex> lock(mu_);
@@ -1611,6 +1629,19 @@ public:
     void prune(int keepDays) {
         core_->post([&](Core& c) { c.pruneDays = keepDays; });
     }
+    // Before a reboot: the spool on disk, then up to `sec` for the server to
+    // confirm everything recorded so far. The sender keeps running (the
+    // reboot may fail and supervision go on).
+    void deliverNow(int sec) {
+        Core& c = *core_;
+        c.spool.syncAll();
+        uint64_t last = c.spool.lastSeq();
+        c.post([](Core& k) { k.recordsDue = true; k.logsDue = true; });
+        auto until = chrono::steady_clock::now() + chrono::seconds(sec);
+        while (c.ackedSnap.load() < last && chrono::steady_clock::now() < until)
+            this_thread::sleep_for(chrono::milliseconds(100));
+        c.spool.save(c.ackedSnap.load());
+    }
     // The latest record reply's verdict, once.
     optional<WsVerdict> takeWsVerdict() {
         lock_guard<mutex> lock(core_->mu);
@@ -2041,6 +2072,65 @@ private:
     thread thread_;
 };
 
+fs::path resolveApp(fs::path input, vector<string>& tried);
+
+// ---- remote reboot ------------------------------------------------------------
+constexpr int kRebootDeliverSec = 3;    // for the reboot event to reach the server
+constexpr int kRebootWaitSec = 120;     // reboot accepted but we are still running:
+                                        // after this, it did not happen
+// The machine reboot command of this platform ("" = none). ANCHORBOLT_REBOOT_CMD
+// replaces it: a TEST HOOK ONLY, so the smoke test can run the whole reboot
+// path with a script that leaves a marker file instead of rebooting the host.
+string rebootCommand() {
+    if (const char* c = getenv("ANCHORBOLT_REBOOT_CMD"); c && *c) return c;
+#if defined(_WIN32)
+    return "shutdown /r /t 0";
+#elif defined(__APPLE__)
+    return "";   // needs administrator rights: no clean way for a user process
+#else
+    return "systemctl reboot";
+#endif
+}
+
+// True when one of this user's autostart entries starts the app we supervise
+// (its -p path, a binary or a project dir, resolves to our binary).
+bool autostartCoversApp(const string& runPath) {
+    error_code ec;
+    fs::path self = fs::weakly_canonical(runPath, ec);
+    for (const string& a : autostartApps()) {
+        vector<string> tried;
+        fs::path p = resolveApp(a, tried);
+        error_code e2;
+        if (!p.empty() && fs::weakly_canonical(p, e2) == self) return true;
+    }
+    return false;
+}
+
+// Why a remote reboot is refused here ("" = it may go ahead). The app has to
+// come back on its own after the reboot, so autostart must be set up for it.
+string rebootRefusal(const StartOptions& opt) {
+    if (opt.denyReboot) return "blocked by supervisor: this app was started with --deny-reboot";
+    if (rebootCommand().empty()) return "reboot is not supported on this platform (macOS)";
+    if (!autostartSupported())
+        return "refused: autostart is not available on this platform, so nothing would start"
+               " the app again after the reboot";
+    if (!autostartCoversApp(opt.runPath))
+        return "refused: autostart is not set up for this app, so it would not come back after"
+               " the reboot (on the venue machine: anchorbolt autostart on -p " + opt.runPath + ")";
+    if (g_updateRunning) return "an update is running; wait for it to finish";
+    if (g_rebootPending) return "a reboot is already in progress";
+    return "";
+}
+
+// Run the reboot command. "" when it was accepted, else what it said.
+string runReboot() {
+    string cmd = rebootCommand();
+    string out;
+    if (sysutil::runCapture(cmd, out)) return "";
+    out = sysutil::trimWs(out);
+    return "'" + cmd + "' failed" + (out.empty() ? string() : ": " + out);
+}
+
 // The agent's end of the command channel: one outbound WebSocket to the
 // server (NAT-friendly). Commands arrive on the socket thread; restart is
 // handed to the supervision loop via g_restartRequested, tool calls are
@@ -2120,6 +2210,14 @@ public:
 
     // Drop a stale socket; the next maintain() reconnects it.
     void forceReconnect() { ws_.disconnect(); }
+
+    // Answer a command that the supervision loop finished (reboot).
+    void reply(uint64_t id, bool ok, const string& text) {
+        Json r = {{"type", "result"}, {"id", id}, {"ok", ok}};
+        if (ok) r["result"] = {{"message", text}};
+        else r["error"] = text;
+        wsSend(dumpSafe(r));
+    }
 
     void shutdown() {
         stopLive("shutdown");
@@ -2279,9 +2377,42 @@ private:
         Json reply = {{"type", "result"}, {"id", id}};
 
         if (action == "restart") {
-            g_restartRequested = true;
-            reply["ok"] = true;
-            reply["result"] = {{"message", "restart initiated"}};
+            // At most one remote restart per kRemoteRestartInterval: a double
+            // click or a repeated request restarts the app once. The
+            // supervisor's own restarts (exit, hang) are not counted.
+            auto now = chrono::steady_clock::now();
+            if (lastRemoteRestart_ && now - *lastRemoteRestart_ < kRemoteRestartInterval) {
+                auto ago = chrono::duration_cast<chrono::seconds>(now - *lastRemoteRestart_).count();
+                reply["ok"] = false;
+                reply["error"] = "restart refused: the last remote restart was requested " +
+                                 to_string(ago) + " s ago (at most one per " +
+                                 to_string(kRemoteRestartInterval.count()) + " s)";
+            } else {
+                lastRemoteRestart_ = now;
+                g_restartRequested = true;
+                reply["ok"] = true;
+                reply["result"] = {{"message", "restart initiated"}};
+            }
+        } else if (action == "reboot") {
+            string why = rebootRefusal(opt_);
+            if (!why.empty()) {
+                reply["ok"] = false;
+                reply["error"] = why;
+            } else {
+                // Who asked, as the server names it; it goes into the event text.
+                string by = jsafe::str(m, "by");
+                for (char& c : by) if ((unsigned char)c < 0x20) c = ' ';
+                if (by.size() > 120) by.resize(120);
+                {
+                    lock_guard<mutex> lock(g_rebootMutex);
+                    g_rebootCmdId = id;
+                    g_rebootBy = by.empty() ? "an operator" : by;
+                }
+                g_rebootPending = true;
+                g_rebootRequested = true;
+                // Answered by the supervision loop once the reboot command ran.
+                return;
+            }
         } else if (action == "update") {
             // Allowed by default (server-side operator role is the gate); an app
             // that must never be remotely updated opts out with --deny-update.
@@ -2397,6 +2528,9 @@ private:
         wsSend(dumpSafe(reply));
     }
 
+    static constexpr chrono::seconds kRemoteRestartInterval{60};
+    optional<chrono::steady_clock::time_point> lastRemoteRestart_;  // WS thread only
+
     StartOptions opt_;
     fs::path logDir_;
     string url_;
@@ -2449,6 +2583,7 @@ bool parseArgs(const vector<string>& args, StartOptions& opt) {
         else if (a == "--ws-port")  { auto v = next("--ws-port");  if (!v) return false; opt.wsPort = stoi(*v); }
         else if (a == "--ws-url")   { auto v = next("--ws-url");   if (!v) return false; opt.wsUrl = *v; }
         else if (a == "--deny-update")   { opt.denyUpdate = true; }
+        else if (a == "--deny-reboot")   { opt.denyReboot = true; }
         else if (a == "--no-screenshots") { opt.noScreenshots = true; }
         else if (a == "--thumb-interval") { auto v = next("--thumb-interval"); if (!v) return false; opt.thumbIntervalSec = stoi(*v); }
         else if (a == "--thumb-width")    { auto v = next("--thumb-width");    if (!v) return false; opt.thumbWidth = stoi(*v); }
@@ -2587,6 +2722,7 @@ bool loadConfig(const fs::path& path, StartOptions& opt) {
     opt.wsPort    = c.value("wsPort", opt.wsPort);
     opt.wsUrl     = c.value("wsUrl", opt.wsUrl);
     opt.denyUpdate   = c.value("denyUpdate", opt.denyUpdate);
+    opt.denyReboot   = c.value("denyReboot", opt.denyReboot);
     opt.noScreenshots = c.value("noScreenshots", opt.noScreenshots);
     if (c.contains("update") && c["update"].is_array()) {
         opt.updateCmds.clear();
@@ -3227,6 +3363,9 @@ static void printConfigTemplate() {
         "  // (git pull + rebuild) is allowed by default for operators; set denyUpdate\n"
         "  // true to refuse it for this app.\n"
         "  // \"denyUpdate\": false,\n"
+        "  // Remote reboot of this machine (operators; only with autostart set up for\n"
+        "  // the app, so it comes back): set denyReboot true to refuse it.\n"
+        "  // \"denyReboot\": false,\n"
         "\n"
         "  // Screen images. thumb.interval is the automatic push (seconds; 0 = never,\n"
         "  // but the dashboard can still ask for a look). Reading the screen can cost\n"
@@ -3500,7 +3639,8 @@ int cmdStart(const vector<string>& args) {
         channel.emplace(opt, logDir);
         logNotice("anchorbolt") << "pushing to fleet server " << opt.serverUrl
                                 << " as '" << opt.appId << "'"
-                                << (opt.denyUpdate ? " (remote update DENIED)" : "");
+                                << (opt.denyUpdate ? " (remote update DENIED)" : "")
+                                << (opt.denyReboot ? " (remote reboot DENIED)" : "");
     } else if (opt.noServer) {
         logNotice("anchorbolt") << "local-only (--no-server): no fleet server; nothing is sent off this machine";
     } else {
@@ -3528,6 +3668,7 @@ int cmdStart(const vector<string>& args) {
                                 << " live view and screenshot tool calls are refused";
     }
 
+    const bool canReboot = !opt.denyReboot && !rebootCommand().empty() && autostartSupported();
     int restarts = 0;
     while (!g_stop) {
         // One file per day; TRUSSC_LOG_FILE appends, so restarts on the same
@@ -3580,6 +3721,7 @@ int cmdStart(const vector<string>& args) {
         // g_stop arrives during the pre-respawn pause and no phantom incident
         // is recorded — a normal power-off leaves only a quiet "stop".
         string restartReason;
+        bool rebooting = false;       // this run ended for a remote reboot
         vector<string> imageNames;    // statusImage names from the last status
         auto sendHeartbeat = [&](Json hb) {
             if (!push) return;
@@ -3590,7 +3732,10 @@ int cmdStart(const vector<string>& args) {
             // control iff the app exposes input tools, update iff not denied.
             // screenshots=false: --no-screenshots (the dashboard hides live view
             // and thumbnails; the refusal itself is enforced on this side).
+            // reboot: not denied and possible on this platform (autostart for
+            // the app is checked when the command arrives).
             hb["caps"] = {{"control", hasControlTools}, {"update", !opt.denyUpdate},
+                          {"reboot", canReboot},
                           {"screenshots", !opt.noScreenshots}, {"mcp", mcpState}};
             if (!appGit.empty()) hb["git"] = appGit;
             push->heartbeat(std::move(hb));
@@ -3640,6 +3785,22 @@ int cmdStart(const vector<string>& args) {
 
             if (push) push->shipLogs(logFile);
             if (channel) channel->maintain();
+
+            // Remote reboot: stop the app here; the reboot itself follows
+            // below, once the app is down.
+            if (g_rebootRequested.exchange(false)) {
+                string by;
+                {
+                    lock_guard<mutex> lock(g_rebootMutex);
+                    by = g_rebootBy;
+                }
+                logNotice("anchorbolt") << "remote reboot requested by " << by;
+                eventLog(logDir, "remote reboot requested by " + by + "; terminating app");
+                terminateApp(proc);
+                childAlive = false;
+                rebooting = true;
+                break;
+            }
 
             // Remote restart (dashboard button relayed over the command
             // channel): same path as hang recovery, but by request.
@@ -3823,6 +3984,38 @@ int cmdStart(const vector<string>& args) {
             break;
         }
         closeProc(proc);
+
+        if (rebooting) {
+            // The app is down. Records to disk and the event out (briefly),
+            // then the reboot command; the command is answered from here.
+            uint64_t cmdId;
+            string by;
+            {
+                lock_guard<mutex> lock(g_rebootMutex);
+                cmdId = g_rebootCmdId;
+                by = g_rebootBy;
+            }
+            fireEvent("stop", "reboot requested by " + by + ": app stopped, rebooting the machine");
+            if (push) push->deliverNow(kRebootDeliverSec);
+            string fail = runReboot();
+            if (fail.empty()) {
+                logNotice("anchorbolt") << "reboot command accepted; waiting for the system to stop us";
+                eventLog(logDir, "reboot command accepted; waiting for the system to stop us");
+                if (channel) channel->reply(cmdId, true, "reboot initiated: the app is stopped and the machine is going down");
+                // The system stops us (SIGTERM). If it never does, the reboot
+                // did not happen: bring the app back.
+                sleepChecked(kRebootWaitSec);
+                if (g_stop) break;
+                fail = "the machine did not go down within " + to_string(kRebootWaitSec) + " s";
+            } else if (channel) {
+                channel->reply(cmdId, false, "reboot failed: " + fail + "; restarting the app");
+            }
+            logError("anchorbolt") << "reboot failed: " << fail << "; restarting the app";
+            eventLog(logDir, "reboot failed: " + fail + "; restarting the app");
+            fireEvent("alert", "reboot failed: " + fail);
+            restartReason = "reboot failed";
+            g_rebootPending = false;
+        }
 
         // An update passes on health or surviving the boot grace. An audition
         // still pending when the run ends restores the previous binary.
