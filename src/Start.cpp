@@ -956,17 +956,23 @@ public:
     // capturesAppOutput) or simply inherited.
     virtual string appLogTarget() = 0;
     virtual bool capturesAppOutput() const { return false; }
+    // A new app run starts (capturesAppOutput only): its output carries the
+    // returned token, so a reader left over from an earlier run is told apart.
+    virtual uint64_t beginAppRun() { return 0; }
     // Captured console output of the app (capturesAppOutput only). eof: the
     // run ended; a last line without a newline is completed.
-    virtual void appOutput(const char*, size_t, bool /*eof*/) {}
+    virtual void appOutput(const char*, size_t, bool /*eof*/, uint64_t /*run*/) {}
 
     // Log files as the shippers see them, by name ("app-..." / "anchorbolt-...").
     // activeLog: the file being written now for that prefix.
     virtual string activeLog(const string& prefix) = 0;
     virtual vector<string> logNames(const string& prefix) = 0;
     virtual optional<LogSpan> logSpan(const string& name) = 0;
-    // Up to `max` bytes of `name` starting at `off` (off >= base).
-    virtual string readLog(const string& name, int64_t off, int64_t max) = 0;
+    // Up to `max` bytes of `name` starting at `off`. When the bytes at `off`
+    // are gone (dropped since the caller looked), the read starts at the
+    // oldest byte still there and `off` is moved to it: span and bytes are
+    // taken together, so the returned bytes always start at `off`.
+    virtual string readLog(const string& name, int64_t& off, int64_t max) = 0;
     // The server holds `name` up to `end` (the memory store frees it).
     virtual void logDelivered(const string&, int64_t) {}
     // True when the logs begin with this process (nothing kept from before):
@@ -1198,7 +1204,9 @@ private:
                 if (isActive || !advanceFile(store, active)) return nullopt;
                 continue;
             }
-            string chunk = store.readLog(file_, offset_, min(size - offset_, kMaxBatchBytes));
+            int64_t at = offset_;
+            string chunk = store.readLog(file_, at, min(size - offset_, kMaxBatchBytes));
+            if (at != offset_) { offset_ = at; dirty_ = true; }   // dropped meanwhile
             if (chunk.empty()) return nullopt;
 
             LogBatch b;
@@ -1750,7 +1758,7 @@ public:
         return LogSpan{0, size};
     }
 
-    string readLog(const string& name, int64_t off, int64_t max) override {
+    string readLog(const string& name, int64_t& off, int64_t max) override {
         ifstream in(dir_ / name, ios::binary);
         if (!in || max <= 0) return "";
         string chunk((size_t)max, '\0');
@@ -1864,6 +1872,9 @@ public:
         sup_.name = "anchorbolt-mem-" + boot_ + ".log";
         app_.what = "app";
         sup_.what = "supervisor";
+        // Remember the last line this thread logged, so an event that was
+        // just logged with the same text is not printed a second time.
+        logL_ = getLogger().onLog.listen([](LogEventArgs& e) { lastLogged() = e.message; });
     }
 
     string describe() const override {
@@ -1875,10 +1886,11 @@ public:
     // local trace.
     void eventLine(const string& msg) override {
         string stamp = "[" + localStamp("%H:%M:%S") + "] ";
-        {
+        if (lastLogged() != "[anchorbolt] " + msg) {
             lock_guard<mutex> plock(stdoutMutex());
             cout << stamp << "[event] " << msg << endl;
         }
+        lastLogged().clear();
         if (!retain_) return;
         string line = stamp + msg + "\n";
         string report;
@@ -1893,9 +1905,19 @@ public:
     string appLogTarget() override { return ""; }
     bool capturesAppOutput() const override { return retain_; }
 
+    // A new run starts on a line of its own (a reader of an earlier run may
+    // have left a line open).
+    uint64_t beginAppRun() override {
+        lock_guard<mutex> lock(mu_);
+        endLineLocked(app_);
+        return ++appRun_;
+    }
+
     // The app's console output, echoed to our stdout as it was and kept
-    // without carriage returns (lines end at '\n').
-    void appOutput(const char* data, size_t n, bool eof) override {
+    // without carriage returns (lines end at '\n'). Output of an earlier run
+    // (something it started still holds the pipe) is kept as it comes, but
+    // only the current run's end closes an open line.
+    void appOutput(const char* data, size_t n, bool eof, uint64_t run) override {
         if (n) {
             lock_guard<mutex> plock(stdoutMutex());
             fwrite(data, 1, n, stdout);
@@ -1909,7 +1931,7 @@ public:
         {
             lock_guard<mutex> lock(mu_);
             if (!clean.empty()) appendLocked(app_, clean);
-            if (eof && app_.end > 0 && !app_.endsWithNewline) appendLocked(app_, "\n");
+            if (eof && run == appRun_) endLineLocked(app_);
             report = reportLocked(false);
         }
         emit(report);
@@ -1927,11 +1949,12 @@ public:
         if (!f) return nullopt;
         return LogSpan{f->base, f->end};
     }
-    string readLog(const string& name, int64_t off, int64_t max) override {
+    string readLog(const string& name, int64_t& off, int64_t max) override {
         lock_guard<mutex> lock(mu_);
         const VFile* f = find(name);
         string out;
         if (!f || max <= 0) return out;
+        if (off < f->base) off = f->base;
         int64_t stop = off + max;
         for (const auto& c : f->chunks) {
             int64_t cs = c.start, ce = c.start + (int64_t)c.bytes.size();
@@ -1951,7 +1974,7 @@ public:
         // stays until it is complete (or dropped by the budget).
         while (f->chunks.size() > 1 &&
                f->chunks.front().start + (int64_t)f->chunks.front().bytes.size() <= f->delivered)
-            dropChunkLocked(*f);
+            dropChunkLocked(*f, false);
     }
     bool logsStartFresh() const override { return true; }
     void pruneLogs(int, const map<string, string>&) override {}
@@ -2060,9 +2083,9 @@ public:
 
     void settle(uint64_t acked) override {
         lock_guard<mutex> lock(mu_);
-        acked_ = std::max(acked_, acked);
+        acked_ = acked;   // the server's position as it last said (may move back)
         while (!recs_.empty() && recs_.front().r.seq <= acked) {
-            used_ -= cost(recs_.front());
+            used_ -= recs_.front().cost;
             recs_.pop_front();
         }
     }
@@ -2086,6 +2109,7 @@ public:
     void newId() override {
         lock_guard<mutex> lock(mu_);
         id_ = randomId();
+        acked_ = 0;       // the new identity: the server holds none of it
     }
     bool save(uint64_t) override { return true; }
     void syncAll() override {}
@@ -2101,10 +2125,14 @@ private:
     struct MRec {
         SpoolRec r;
         string jpg;
+        int64_t cost = 0;    // bytes it holds (capacities) + bookkeeping
     };
+    // A block of one log: filled up to kChunkBytes (reserved up front, so
+    // what it holds does not grow past that), then the next one starts.
     struct Chunk {
         int64_t at = 0;      // venue unix ms of its first byte
         int64_t start = 0;   // its offset in the file
+        int64_t held = 0;    // bytes accounted for it (its capacity)
         string bytes;
     };
     struct VFile {
@@ -2113,11 +2141,14 @@ private:
         int64_t base = 0, end = 0;   // what is still here: [base, end)
         int64_t delivered = 0;       // the server holds up to here
         bool endsWithNewline = true;
+        bool skipLine = false;       // the budget cut a line: drop the rest of it
         int64_t lostBytes = 0, lostLines = 0;   // dropped unsent, since the last report
     };
 
-    static int64_t cost(const MRec& m) {
-        return (int64_t)(m.r.line.size() + m.jpg.size()) + kRecOverhead;
+    // The tc logger's last line on this thread (see eventLine).
+    static string& lastLogged() {
+        static thread_local string s;
+        return s;
     }
 
     VFile* find(const string& name) {
@@ -2136,25 +2167,53 @@ private:
     }
 
     void pushLocked(MRec m) {
-        used_ += cost(m);
+        m.cost = (int64_t)(m.r.line.capacity() + m.jpg.capacity()) + kRecOverhead;
+        used_ += m.cost;
         recs_.push_back(std::move(m));
         enforceLocked();
     }
 
     void appendLocked(VFile& f, const string& s) {
-        if (s.empty()) return;
-        if (f.chunks.empty() || f.chunks.back().bytes.size() >= kChunkBytes) {
-            Chunk c;
-            c.at = unixMs();
-            c.start = f.end;
-            if (f.chunks.empty()) f.base = f.end;
-            f.chunks.push_back(std::move(c));
+        size_t pos = 0;
+        if (f.skipLine) {
+            // The rest of a line whose start the budget dropped: never
+            // stored, so the next stored byte starts a line.
+            size_t nl = s.find('\n');
+            pos = nl == string::npos ? s.size() : nl + 1;
+            f.lostBytes += (int64_t)pos;
+            if (nl != string::npos) { ++f.lostLines; f.skipLine = false; }
         }
-        f.chunks.back().bytes += s;
-        f.end += (int64_t)s.size();
+        if (pos >= s.size()) return;
+        while (pos < s.size()) {
+            if (f.chunks.empty() || f.chunks.back().bytes.size() >= kChunkBytes) {
+                Chunk c;
+                c.at = unixMs();
+                c.start = f.end;
+                c.bytes.reserve(kChunkBytes);
+                c.held = (int64_t)c.bytes.capacity();
+                used_ += c.held;
+                if (f.chunks.empty()) f.base = f.end;
+                f.chunks.push_back(std::move(c));
+            }
+            Chunk& c = f.chunks.back();
+            size_t k = std::min(kChunkBytes - c.bytes.size(), s.size() - pos);
+            c.bytes.append(s, pos, k);
+            pos += k;
+            f.end += (int64_t)k;
+        }
         f.endsWithNewline = s.back() == '\n';
-        used_ += (int64_t)s.size();
         enforceLocked();
+    }
+
+    // Close an open last line (end of an app run).
+    void endLineLocked(VFile& f) {
+        if (f.skipLine) {             // the cut line ends here
+            f.skipLine = false;
+            ++f.lostLines;
+            f.endsWithNewline = true;
+        } else if (f.end > 0 && !f.endsWithNewline) {
+            appendLocked(f, "\n");
+        }
     }
 
     // Over the budget: drop the oldest piece of the three until under it.
@@ -2165,11 +2224,14 @@ private:
             int64_t supAt = sup_.chunks.empty() ? INT64_MAX : sup_.chunks.front().at;
             if (recAt == INT64_MAX && appAt == INT64_MAX && supAt == INT64_MAX) break;
             if (recAt <= appAt && recAt <= supAt) dropRecLocked();
-            else if (appAt <= supAt) dropChunkLocked(app_);
-            else dropChunkLocked(sup_);
+            else if (appAt <= supAt) dropChunkLocked(app_, true);
+            else dropChunkLocked(sup_, true);
         }
     }
 
+    // A record the server holds out of order (sent live past a gap, i.e.
+    // above acked_ but in its "ahead" ranges) is counted as lost here too;
+    // the store does not see those ranges. Only a report detail.
     void dropRecLocked() {
         const MRec& m = recs_.front();
         if (m.r.seq > acked_) {
@@ -2178,22 +2240,47 @@ private:
             lostLast_ = m.r.seq;
             lostToAt_ = m.r.at;
         }
-        used_ -= cost(m);
+        used_ -= m.cost;
         recs_.pop_front();
     }
 
-    void dropChunkLocked(VFile& f) {
-        const Chunk& c = f.chunks.front();
-        int64_t ce = c.start + (int64_t)c.bytes.size();
-        int64_t from = std::max(c.start, f.delivered);
-        if (from < ce) {
-            f.lostBytes += ce - from;
-            f.lostLines += (int64_t)count(c.bytes.begin() + (ptrdiff_t)(from - c.start),
-                                          c.bytes.end(), '\n');
+    // Drop the oldest block of `f`. byBudget: it may hold unsent bytes; if
+    // it ends inside a line, the rest of that line goes too (from the next
+    // blocks, or as it arrives), so what is shipped next starts a line.
+    void dropChunkLocked(VFile& f, bool byBudget) {
+        bool cut = false;
+        {
+            const Chunk& c = f.chunks.front();
+            int64_t ce = c.start + (int64_t)c.bytes.size();
+            int64_t from = std::max(c.start, f.delivered);
+            if (from < ce) {
+                f.lostBytes += ce - from;
+                f.lostLines += (int64_t)count(c.bytes.begin() + (ptrdiff_t)(from - c.start),
+                                              c.bytes.end(), '\n');
+                cut = byBudget && c.bytes.back() != '\n';
+            }
+            used_ -= c.held;
+            f.base = ce;
+            f.chunks.pop_front();
         }
-        used_ -= (int64_t)c.bytes.size();
-        f.base = ce;
-        f.chunks.pop_front();
+        while (cut && !f.chunks.empty()) {
+            Chunk& n = f.chunks.front();
+            size_t nl = n.bytes.find('\n');
+            if (nl == string::npos) {   // a line longer than a block: all of it
+                f.lostBytes += (int64_t)n.bytes.size();
+                f.base = n.start + (int64_t)n.bytes.size();
+                used_ -= n.held;
+                f.chunks.pop_front();
+                continue;
+            }
+            f.lostBytes += (int64_t)nl + 1;
+            ++f.lostLines;
+            n.bytes.erase(0, nl + 1);
+            n.start += (int64_t)nl + 1;
+            f.base = n.start;
+            cut = false;
+        }
+        if (cut) f.skipLine = !f.endsWithNewline;   // the line is still being written
     }
 
     // What the budget dropped unsent since the last report, as one message
@@ -2267,6 +2354,8 @@ private:
     int64_t lostFromAt_ = 0, lostToAt_ = 0;
     bool reportedOnce_ = false;
     chrono::steady_clock::time_point lastReport_{};
+    uint64_t appRun_ = 0;       // the current app run (beginAppRun)
+    EventListener logL_;
 };
 
 // What a heartbeat reply said about our command-channel WS, and when that
@@ -3889,7 +3978,8 @@ Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* captur
         InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
         attrBuf.resize(size);
         attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)attrBuf.data();
-        if (InitializeProcThreadAttributeList(attrs, 1, 0, &size) &&
+        bool listInit = InitializeProcThreadAttributeList(attrs, 1, 0, &size) != FALSE;
+        if (listInit &&
             UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                       &wr, sizeof(HANDLE), nullptr, nullptr)) {
             si.lpAttributeList = attrs;
@@ -3897,6 +3987,7 @@ Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* captur
             flags |= EXTENDED_STARTUPINFO_PRESENT;
         } else {
             // No handle list: do not hand the child handles it cannot inherit.
+            if (listInit) DeleteProcThreadAttributeList(attrs);
             attrs = nullptr;
             si.StartupInfo.dwFlags &= ~STARTF_USESTDHANDLES;
             si.StartupInfo.hStdOutput = si.StartupInfo.hStdError = nullptr;
@@ -3930,12 +4021,15 @@ Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* captur
         CloseHandle(rd);   // no handle list: the child was not given the pipe
     } else if (rd) {
         ++g_outputReaders;
-        thread([rd, capture]() {
+        uint64_t run = capture->beginAppRun();
+        thread([rd, capture, run]() {
             char buf[8192];
             DWORD n = 0;
-            while (ReadFile(rd, buf, sizeof(buf), &n, nullptr) && n > 0)
-                capture->appOutput(buf, n, false);
-            capture->appOutput(nullptr, 0, true);
+            // A zero-byte write reads as success with n == 0: keep reading;
+            // only a failure (the write end closed) ends it.
+            while (ReadFile(rd, buf, sizeof(buf), &n, nullptr))
+                if (n > 0) capture->appOutput(buf, n, false, run);
+            capture->appOutput(nullptr, 0, true, run);
             CloseHandle(rd);
             --g_outputReaders;
         }).detach();
@@ -4014,8 +4108,19 @@ Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* captur
         umask(g_inheritedUmask);
         if (!opt.cwd.empty() && chdir(opt.cwd.c_str()) != 0) _exit(126);
         if (pfd[1] >= 0) {
-            dup2(pfd[1], STDOUT_FILENO);   // dup2 clears CLOEXEC on the copies
-            dup2(pfd[1], STDERR_FILENO);
+            // dup2 clears CLOEXEC on the copy, but dup2(x, x) does nothing:
+            // when the write end already is fd 1 or 2 (start was launched
+            // with them closed), clear CLOEXEC by hand.
+            for (int target : {STDOUT_FILENO, STDERR_FILENO}) {
+                if (pfd[1] == target) fcntl(target, F_SETFD, 0);
+                else dup2(pfd[1], target);
+            }
+            // Captured output: if start dies, the pipe has no reader and a
+            // write would kill the app with SIGPIPE. Ignored, the write
+            // fails with EPIPE instead and the app keeps running, as it does
+            // when it writes to a log file. (An ignored signal stays ignored
+            // across exec.)
+            signal(SIGPIPE, SIG_IGN);
         }
         setenv("TRUSSC_MCP", "1", 1);
         setenv("TRUSSC_MCP_PORT", to_string(opt.port).c_str(), 1);
@@ -4034,15 +4139,16 @@ Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* captur
         } else {
             int rd = pfd[0];
             ++g_outputReaders;
-            thread([rd, capture]() {
+            uint64_t run = capture->beginAppRun();
+            thread([rd, capture, run]() {
                 char buf[8192];
                 for (;;) {
                     ssize_t n = ::read(rd, buf, sizeof(buf));
-                    if (n > 0) { capture->appOutput(buf, (size_t)n, false); continue; }
+                    if (n > 0) { capture->appOutput(buf, (size_t)n, false, run); continue; }
                     if (n < 0 && errno == EINTR) continue;
                     break;
                 }
-                capture->appOutput(nullptr, 0, true);
+                capture->appOutput(nullptr, 0, true, run);
                 ::close(rd);
                 --g_outputReaders;
             }).detach();
