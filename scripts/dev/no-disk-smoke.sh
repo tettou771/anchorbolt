@@ -12,9 +12,11 @@
 #   d. a 1 MB budget and a 30 s outage with a chatty app: the oldest go,
 #      the drop is reported, memory stays bounded, the server's position is
 #      whole again afterwards
+#      and every app line that does arrive is whole, as printed, once, in order
 #   e. --no-disk with --log-dir / --spool-max-mb 0 is refused at startup
 #   f. --no-disk --no-server: logs on stdout only, nothing written
 #   g. normal mode (no flag) still writes its log files, cursor and spool
+#   h. kill -9 start: the app (output captured) keeps running and printing
 #
 #   scripts/dev/no-disk-smoke.sh <path to anchorbolt binary>
 #
@@ -40,7 +42,7 @@ export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 VCWD=$T/vcwd
 VTMP=$T/vtmp
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$VCWD" "$VTMP" \
-         "$T/app" "$T/app2" "$T/app3" "$T/app4"
+         "$T/app" "$T/app2" "$T/app3" "$T/app4" "$T/app5"
 DATA=$T/data
 PORT=$((18000 + RANDOM % 1000 * 2))   # serve uses PORT and PORT+1 (ws hub)
 MCP_PORT=$((PORT + 2000))
@@ -273,6 +275,39 @@ sys.exit(0 if ok else 1)
 PY
 }
 
+# Every app line stored for app $1 is one the app printed, whole: "run <pid>
+# line <n>" or "run <pid> spam <n>.<k> x{180}", each once, in the order printed.
+verify_whole_lines() {  # $1 = app id
+    python3 -I - "$DATA/apps/$1" <<'PY'
+import glob, json, os, re, sys
+app = sys.argv[1]
+pat = re.compile(r"run (\d+) (?:line (\d+)|spam (\d+)\.(\d+) x{180})$")
+bad, back, seen, last, n = [], 0, set(), {}, 0
+for f in sorted(glob.glob(os.path.join(app, "log-*.jsonl"))):
+    for ln in open(f, encoding="utf-8", errors="replace"):
+        j = json.loads(ln)
+        if j.get("src") != "app":
+            continue
+        t = j.get("text", "")
+        m = pat.match(t)
+        if not m:
+            bad.append(t[:60]); continue
+        n += 1
+        key = (int(m.group(2) or m.group(3)), -1 if m.group(2) else int(m.group(4)))
+        pid = m.group(1)
+        if (pid, key) in seen or (pid in last and key <= last[pid]):
+            back += 1
+        seen.add((pid, key)); last[pid] = key
+ok = not bad and back == 0 and n > 0
+if bad:
+    print("  %d lines not as printed, e.g. %r" % (len(bad), bad[:3]))
+if back:
+    print("  %d lines twice or out of order" % back)
+print(("  %d app lines, all whole and in order" if ok else "  %d app lines checked") % n)
+sys.exit(0 if ok else 1)
+PY
+}
+
 settle() {  # $1 = check command...; retries for up to 30 s
     settle_for 30 "$@"
 }
@@ -292,6 +327,7 @@ log "temp dir $T, serve port $PORT"
 TOKEN=$("$BIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 TTOKEN=$("$BIN" token agent new tiny --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 NTOKEN=$("$BIN" token agent new normal --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+OTOKEN=$("$BIN" token agent new orphan --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] && [ -n "$TTOKEN" ] && [ -n "$NTOKEN" ] || { echo "token minting failed" >&2; exit 1; }
 start_serve
 
@@ -361,6 +397,10 @@ check "d. dropped log lines reported" grep -q "\[log\] memory buffer over its ca
 grep -h "WARNING.*memory buffer over its cap" "$T/start-tiny.log" | head -3 | sed 's/^/  venue: /'
 check "d. the drop report reached the server's supervisor log" \
     settle sh -c "grep -q 'memory buffer over its cap' '$DATA'/apps/tiny/log-*.jsonl"
+OUT=$(verify_whole_lines tiny); RC=$?
+echo "$OUT"
+[ $RC -eq 0 ] && result PASS "d. app lines after the drop: whole, as printed, once, in order" \
+              || result FAIL "d. app lines after the drop"
 check "d. server position whole again after the drop" settle sh -c \
     "jq -e '.have | length == 1 and .[0][0] == 1' '$DATA/apps/tiny/recpos.json' >/dev/null"
 stop_venue
@@ -385,7 +425,9 @@ stop_venue
 AFTER=$(venue_files)
 check "f. startup line: logs go to stdout only" grep -q "no-disk mode: nothing is written to disk and, without a fleet server, nothing is kept: logs go to stdout only" "$T/start-local.log"
 check "f. app log on stdout" grep -q "^run [0-9]* line 3$" "$T/start-local.log"
-check "f. supervisor events on stdout" grep -q "\[event\] app launched" "$T/start-local.log"
+check "f. supervisor events on stdout" grep -q "\[event\] app healthy" "$T/start-local.log"
+check "f. an event that is also logged is printed once" \
+    [ "$(grep -c "app launched (pid" "$T/start-local.log")" = 1 ]
 NEW=$(comm -13 <(awk '{print $1}' <<<"$BEFORE") <(awk '{print $1}' <<<"$AFTER"))
 echo "  new files: ${NEW:-(none)}"
 check "f. only lock files written" only_allowed "$NEW"
@@ -400,6 +442,26 @@ check "g. app and supervisor log files" sh -c "ls '$ND'/app-*.log '$ND'/anchorbo
 check "g. push cursor saved" [ -s "$ND/push-cursor.json" ]
 check "g. record spool on disk" sh -c "[ -s '$ND/spool/spool.json' ] && ls '$ND'/spool/rec-*.jsonl >/dev/null 2>&1"
 check "g. logs and records still arrive" settle verify_logs normal "supervisor started"
+
+log "h. kill -9 start: the app keeps running"
+# A shell app: with SIGPIPE at its default, its next echo into the pipe that
+# lost its reader would kill it.
+cat > "$T/app5/smokeapp" <<'EOF'
+#!/bin/sh
+echo $$ > "$APP_PIDFILE"
+i=0
+while :; do i=$((i + 1)); echo "run $$ line $i"; sleep 0.1; done
+EOF
+chmod +x "$T/app5/smokeapp"
+start_venue "$T/app5" "$T/start-orphan.log" --server "$URL" --token "$OTOKEN" --no-disk \
+    --watchdog-timeout 0 --port $((MCP_PORT + 4))
+sleep 3
+A=$(app_pid)
+kill -9 "$START_PID"; wait "$START_PID" 2>/dev/null; START_PID=
+sleep 3
+check "h. app $A still running 3 s after start was killed" sh -c "[ -n '$A' ] && kill -0 '$A' 2>/dev/null"
+[ -n "$A" ] && kill -9 "$A" 2>/dev/null
+rm -f "$T/app.pid"
 
 stop_serve
 echo
