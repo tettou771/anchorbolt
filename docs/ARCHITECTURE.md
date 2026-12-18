@@ -310,7 +310,7 @@ anchorbolt-data/
 │   ├── sessions.json  codes.json  approvals.json  apps-health.json
 │   └── approval-decisions/
 └── apps/<id>/               # per-app content — delete per client
-    ├── heartbeat-*.jsonl  log-*.jsonl  alert-*.jsonl
+    ├── heartbeat-*.jsonl  log-*.jsonl  alert-*.jsonl   # older days: *.jsonl.lz4
     ├── recpos.json  logpos.json   # what the server holds (records / logs)
     ├── thumbs/              # timestamp-named JPEGs — the directory *is* the index
     └── images/<name>/       # custom statusImage streams
@@ -350,6 +350,15 @@ the venue-side `--log-keep`** — deletions never propagate in either
 direction, and the server typically keeps things *longer* than the venue machine (its
 whole reason to exist is after-the-fact investigation). All pruning is filename
 string math; no mtime, no parsing.
+
+Every row is kept, but a daily JSONL file that lies wholly more than 24 h in the
+past (so not today's or yesterday's) is stored compressed as `<name>.jsonl.lz4`
+— standard LZ4 frames, readable with `lz4cat` (a heartbeat day shrinks about
+7x). A row resent later into such a day goes to a plain `<name>.jsonl` beside
+it; the next hourly pass appends it to the `.lz4` as one more frame. The
+dashboard, the MCP tools and the export read both forms; for a backup or a
+manual look, `lz4cat heartbeat-<day>.jsonl.lz4` (plus the plain file, if any)
+gives the day.
 
 ---
 
