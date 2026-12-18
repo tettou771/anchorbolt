@@ -278,7 +278,9 @@ still caps the age of records):
   with the same live-first sending, `from` and resend as the disk spool; what the
   server confirms is freed at once.
 - **Logs:** the app gets no `TRUSSC_LOG_FILE`; its stdout and stderr go into
-  a pipe that `start` reads (and echoes to its own stdout). App output and the
+  a pipe that `start` reads (and echoes to its own stdout). The app runs
+  with SIGPIPE ignored in this mode, so if `start` dies it keeps running (its
+  writes fail instead). App output and the
   supervisor log are kept as two in-memory files per process,
   `app-mem-<id>.log` and `anchorbolt-mem-<id>.log`, in 64 KiB blocks. Their
   byte offsets feed the log channel unchanged: batches still carry
