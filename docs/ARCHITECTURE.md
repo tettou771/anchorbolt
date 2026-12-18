@@ -10,6 +10,7 @@ choices are what they are. For step-by-step usage see the
 - [Supervision (`start`)](#supervision-start)
 - [Record delivery — heartbeats, events, images](#record-delivery--heartbeats-events-images)
 - [Log delivery — the offline spool](#log-delivery--the-offline-spool)
+- [No-disk mode](#no-disk-mode)
 - [The fleet server (`serve`)](#the-fleet-server-serve)
 - [Storage and retention](#storage-and-retention)
 - [The command channel (WebSocket)](#the-command-channel-websocket)
@@ -260,6 +261,57 @@ Crucially, **log push is independent of app health.** While an app hangs, the
 supervisor's own "unresponsive / restarting" lines keep flowing to the server —
 so a hung app (being handled) is remotely distinguishable from a machine that
 went dark.
+
+---
+
+## No-disk mode
+
+`--no-disk` (config `noDisk`) is for venue machines that run a read-only
+system image whose writes go to RAM and are switched off by cutting the
+power: there, growing files would fill the memory. The venue then
+writes no daily log files, no `push-cursor.json` and no `spool/`, and does not
+create the log directory. Everything goes through one store in memory with a
+byte budget (`--spool-max-mb`, 32 MB by default in this mode; `--spool-keep`
+still caps the age of records):
+
+- **Records** sit in a queue under a spool id that is new for each process,
+  with the same live-first sending, `from` and resend as the disk spool; what the
+  server confirms is freed at once.
+- **Logs:** the app gets no `TRUSSC_LOG_FILE`; its stdout and stderr go into
+  a pipe that `start` reads (and echoes to its own stdout). The app runs
+  with SIGPIPE ignored in this mode, so if `start` dies it keeps running (its
+  writes fail instead). App output and the
+  supervisor log are kept as two in-memory files per process,
+  `app-mem-<id>.log` and `anchorbolt-mem-<id>.log`, in 64 KiB blocks. Their
+  byte offsets feed the log channel unchanged: batches still carry
+  (file, start, end) and `prev`. The first batch of each process asks for a
+  reset (it continues nothing the server holds); blocks the server has
+  confirmed are freed.
+- **Over the budget** the oldest piece goes first — a record, or a block of
+  either log, delivered or not. What is dropped unsent is reported on the
+  console and in the supervisor log (so it reaches the server), at most once
+  a minute: `[records] memory buffer over its cap ...: dropped N records the
+  fleet server has not taken (seq a..b, ...)` and `[log] memory buffer over
+  its cap ...: dropped N lines (B bytes) of the app log ...`. The log
+  shipper skips past dropped bytes; `from` tells the server the dropped
+  records are gone, so its position stays whole.
+
+What the server has not received when the power goes is lost. Without a
+server nothing is kept: the app keeps its console, and supervisor events go
+to stdout. `--log-dir` / `--log-keep` are refused at startup with this mode,
+as is `--spool-max-mb 0`. What `start` still writes:
+
+| File | When |
+|---|---|
+| `<state dir>/<binary>-<hash>/supervisor.lock` (the pid, a few bytes) | once per start |
+| `<temp dir>/anchorbolt-port-<port>.lock` (empty) | once per start, per MCP port tried |
+| `<state dir>/<binary>-<hash>/anchorbolt.token.json` (~300 bytes) | only when the paired identity changes; on an image that forgets everything at power-off, a start with `--token` / `tokenFile` writes it at each boot |
+| `<binary>.prev`, the build in the project dir (`git pull`, `trusscli build`); a rollback copies `<binary>.prev` back (Windows: `<binary>.old`) | only when an operator runs a remote update or rollback (unchanged by this mode; `--deny-update` turns them off) |
+
+`start`'s own stdout and stderr go wherever its service manager puts them:
+the systemd journal keeps them on disk if `/var/log/journal` exists
+(`Storage=volatile` in `journald.conf` keeps it in memory). Files the app
+writes itself are its own business.
 
 ---
 
