@@ -506,6 +506,14 @@ shorter than the idle poll, so an idle venue would not hold a serve worker
 thread even with a client that keeps its connections (the venue opens one per
 request today).
 
+**Worker threads.** serve answers HTTP on a pool of worker threads:
+`--threads` (default 8, the same on any machine) are kept running, and under
+load the pool grows to four times that; the extra threads exit once idle. A
+dashboard command holds a worker while it waits for the venue (up to 20 s), and
+so does an idle keep-alive connection (up to 2 s). Replies are sent with
+`TCP_NODELAY`, so a reply in two parts (headers, then a thumbnail) does not
+wait for the client's delayed ACK.
+
 **Versions.** The command channel needs `anchorbolt start` and `serve` 0.10.0 or
 later. Before 0.10.0 it ran over a WebSocket hub on a second port; that is
 gone. A 0.10 venue against an older server keeps pushing records and logs and

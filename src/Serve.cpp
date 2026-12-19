@@ -59,6 +59,15 @@ namespace fs = std::filesystem;
 
 namespace {
 
+// HTTP worker threads: a fixed default sized for a small box instead of
+// httplib's hardware_concurrency()-based one. Under load the pool grows to
+// kThreadGrowth times this (a dashboard command waits up to 20 s on a worker,
+// a keep-alive connection holds one for up to 2 s idle); the extra threads
+// exit once idle.
+constexpr int kDefaultThreads = 8;
+constexpr int kThreadGrowth = 4;
+constexpr int kMaxThreads = 256;
+
 struct ServeOptions {
     int    port     = 54722;  // "truss" typed on the QWERTY number row
     string dataDir  = "anchorbolt-data";
@@ -73,6 +82,7 @@ struct ServeOptions {
     bool   requireAuth = false; // never fall back to the open dashboard
     optional<string> allowCommands;  // --allow-commands: command groups sent to
                                      // venues (unset = all of them)
+    int    threads = kDefaultThreads;  // HTTP worker threads kept running
 };
 
 struct ImageSlot {
@@ -1888,6 +1898,17 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
         else if (a == "--offline-after")     { auto v = next("--offline-after"); if (!v) return false; opt.offlineAfterSec = stoi(*v); }
         else if (a == "--notify-within")     { auto v = next("--notify-within"); if (!v) return false; opt.notifyWithinSec = stoi(*v); }
         else if (a == "--require-auth")      { opt.requireAuth = true; }
+        else if (a == "--threads") {
+            auto v = next("--threads"); if (!v) return false;
+            int n = 0;
+            try { n = stoi(*v); } catch (...) {}
+            if (n < 1 || n > kMaxThreads) {
+                cerr << "anchorbolt serve: --threads needs a number from 1 to " << kMaxThreads
+                     << ", got '" << *v << "'" << endl;
+                return false;
+            }
+            opt.threads = n;
+        }
         else if (a == kAllowCommandsFlag)    { auto v = next(kAllowCommandsFlag); if (!v) return false; opt.allowCommands = *v; }
         else if (a == "--bind") {
             auto v = next("--bind"); if (!v) return false;
@@ -4841,6 +4862,9 @@ int cmdServe(const vector<string>& args) {
     // (headers, then a body such as a thumbnail) waits for the client's
     // delayed ACK, ~40 ms on Linux.
     svr.set_tcp_nodelay(true);
+    svr.new_task_queue = [n = (size_t)opt.threads] {
+        return new httplib::ThreadPool(n, n * kThreadGrowth);
+    };
 
     // Login: token in, HttpOnly cookie out. The dashboard shows an overlay
     // on any 401 and posts here.
@@ -6353,8 +6377,8 @@ int cmdServe(const vector<string>& args) {
 
     logNotice("anchorbolt") << "fleet server on http://"
                             << (opt.bindAddr.empty() ? "localhost" : opt.bindAddr) << ":" << opt.port
-                            << " (data " << dataDir.string()
-                            << (opt.requireAuth ? ", auth required" : "") << ")";
+                            << " (data " << dataDir.string() << ", " << opt.threads
+                            << " HTTP worker threads" << (opt.requireAuth ? ", auth required" : "") << ")";
     if (g_allowedGroups.size() < kCommandGroups.size())
         logNotice("anchorbolt") << "commands sent to venues: " << allowedGroupsText()
                                 << " only (" << kAllowCommandsFlag << ")";
