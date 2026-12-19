@@ -22,6 +22,12 @@ inline const char* const kHdrFrame = "X-Anchorbolt-Frame";   // frame number wit
 inline const char* const kHdrAck   = "X-Anchorbolt-Ack";     // comma-separated command ids
 inline const char* const kHdrUptime = "X-Anchorbolt-Uptime"; // venue machine uptime, seconds
 inline const char* const kHdrStep  = "X-Anchorbolt-Live-Step"; // the venue's live step (0 = sharpest)
+// A full-resolution crop of the same frame follows the frame's JPEG in the
+// body: "<crop bytes>,<x>,<y>,<w>,<h>,<sourceWidth>,<sourceHeight>", the
+// crop's rect and the window's size in px. Sent only while the reply's
+// live.focus says a browser's mouse is over the frame, which only servers
+// that read this header send.
+inline const char* const kHdrCrop  = "X-Anchorbolt-Live-Crop";
 
 // Live frame width (px). serve's reply caps it with `live.maxWidth`: its
 // --live-max-width (default kLiveDefaultMaxWidth) or less when a browser

@@ -148,6 +148,14 @@ struct AppState {
     // an entry lasts as long as that browser's polls keep the stream wanted.
     struct LiveViewer { int w; chrono::steady_clock::time_point until; };
     map<string, LiveViewer> liveViewers;
+    // The full-resolution crop that came with liveFrame (empty = none) and
+    // its "<x>,<y>,<w>,<h>,<sourceWidth>,<sourceHeight>" in px.
+    vector<unsigned char> liveCrop;
+    string liveCropRect;
+    // Where each browser's mouse is over the frame (GET /api/live?fx=&fy=),
+    // by viewer; the one that moved last is the venue's live.focus.
+    struct LiveFocus { double x, y; chrono::steady_clock::time_point moved, seen; };
+    map<string, LiveFocus> liveFocus;
     // An operator has this app's detail view open: the venue polls fast.
     chrono::steady_clock::time_point watchedUntil{};
 };
@@ -157,6 +165,12 @@ struct AppState {
 constexpr int kWatchedSec = 15;
 constexpr int kLiveWantedSec = 5;
 constexpr size_t kMaxLiveViewers = 64;   // per app; more than this share the cap
+// A browser's mouse position lasts this long after its last poll that said
+// it: a few of its polls (~0.1 s apart plus the download, which it keeps
+// under ~0.2 s), so one slow fetch does not drop it, while a browser that
+// went away without saying so stops the venue's crops within a second. A
+// mouse that leaves the frame ends it at once (the next poll has no fx).
+constexpr int kLiveFocusMs = 1000;
 int g_liveMaxWidth = control::kLiveDefaultMaxWidth;   // --live-max-width
 
 
@@ -2895,6 +2909,10 @@ const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
      instead of panning the page. Only in ctl mode so passive viewing on
      mobile keeps its native scroll. */
   #dLiveStage.ctl #dLiveImg { cursor: crosshair; touch-action: none; }
+  /* The full-resolution crop around the mouse, over the frame; clicks go
+     through it to the frame. */
+  #dLiveCrop { position: absolute; left: 0; top: 0; pointer-events: none; display: block; }
+  #dLiveCrop[hidden] { display: none; }
   #dLiveStage.ctl { outline: 2px solid #55402c; outline-offset: -2px; }
 )HTML"
 R"HTML(
@@ -3113,7 +3131,7 @@ R"HTML(
           <span id="dLiveStatus">waiting for stream...</span>
           <button id="dLiveClose">close</button>
         </div>
-        <div id="dLiveStage"><img id="dLiveImg" alt="" draggable="false" tabindex="0"></div>
+        <div id="dLiveStage"><img id="dLiveImg" alt="" draggable="false" tabindex="0"><img id="dLiveCrop" alt="" hidden></div>
       </div>
       <div id="dThumbWrap"><img hidden></div>
       <div id="dScrubWrap" hidden>
@@ -4004,6 +4022,8 @@ function stopLiveView() {
   document.getElementById('dLiveBtn').classList.remove('on');
   document.getElementById('dLiveWrap').hidden = true;
   liveDown = null;
+  liveHover = null;
+  setLiveCrop(null);
   const img = document.getElementById('dLiveImg');
   img.onload = img.onerror = null;
   img.removeAttribute('src');
@@ -4077,15 +4097,23 @@ async function pollLiveFrame() {
   const id = detailId, w = liveWant();
   const ctl = new AbortController();
   liveAbort = ctl;
-  let blob = null, step = null, dl = 0;
+  let blob = null, step = null, dl = 0, crop = null;
+  const hover = liveHover ? '&fx=' + liveHover.fx.toFixed(4) + '&fy=' + liveHover.fy.toFixed(4) : '';
   try {
-    const r = await fetch('/api/live/' + encodeURIComponent(id) + '?w=' + w + '&v=' + liveViewer +
+    const r = await fetch('/api/live/' + encodeURIComponent(id) + '?w=' + w + '&v=' + liveViewer + hover +
                           '&s=' + Date.now(), { signal: ctl.signal, cache: 'no-store' });
     const t1 = performance.now();
     if (r.ok) {   // 404 until the first frame lands
       step = r.headers.get('X-Live-Step');
       blob = await r.blob();
       dl = performance.now() - t1;
+      // The frame's crop follows its JPEG: "<bytes>,<x>,<y>,<w>,<h>,<srcW>,<srcH>" (px).
+      const c = (r.headers.get('X-Live-Crop') || '').split(',').map(Number);
+      if (c.length === 7 && c.every(Number.isFinite) && c[0] > 0 && c[0] < blob.size && c[5] > 0 && c[6] > 0) {
+        crop = { blob: blob.slice(blob.size - c[0], blob.size, 'image/jpeg'),
+                 x: c[1], y: c[2], w: c[3], h: c[4], sw: c[5], sh: c[6] };
+        blob = blob.slice(0, blob.size - c[0], 'image/jpeg');
+      }
     }
   } catch (e) {}
   if (liveAbort === ctl) liveAbort = null;
@@ -4097,13 +4125,15 @@ async function pollLiveFrame() {
     if (liveUrl && liveUrl !== url) URL.revokeObjectURL(liveUrl);
     liveUrl = url;
     fitLiveImg(img);
+    setLiveCrop(crop);
     liveAdapt(dl, img.naturalWidth);
     const st = document.getElementById('dLiveStatus');
     st.textContent = 'streaming · ' + img.naturalWidth + ' px';
     st.title = 'frame ' + img.naturalWidth + '×' + img.naturalHeight + ' px' +
                (step !== null ? ', venue step ' + step + ' of 0-5' : '') +
                '; this browser asks for ≤ ' + liveWant() + ' px (last download ' +
-               Math.round(dl) + ' ms, ' + Math.round(blob.size / 1024) + ' KB)';
+               Math.round(dl) + ' ms, ' + Math.round(blob.size / 1024) + ' KB)' +
+               (crop ? '; full-resolution crop ' + crop.w + '×' + crop.h + ' px at the mouse' : '');
     scheduleLive();
   };
   img.onerror = () => { URL.revokeObjectURL(url); scheduleLive(); };
@@ -4140,6 +4170,60 @@ function tcButton(domBtn) { return [0, 2, 1][domBtn] ?? 0; }
 
 let liveDown = null;   // in-progress press: { start, sx, sy, pressSent, button }
 const liveImg = document.getElementById('dLiveImg');
+
+// Full-resolution crop around the mouse. While the mouse is over the frame
+// (watching or in control), each poll sends its place on the frame (fx, fy:
+// 0-1); the venue then adds a crop there at the app's native resolution to
+// frames it has to scale down, and the poll's reply carries the crop of the
+// very frame it returns. The crop is laid over that spot of the frame; it
+// takes no pointer events, so clicks map as before (liveToApp).
+let liveHover = null;   // { fx, fy } while the mouse is over the frame
+let liveCrop = null;    // the crop shown: { x, y, w, h, sw, sh } (px)
+let liveCropUrl = null;
+liveImg.addEventListener('pointermove', e => {
+  if (e.pointerType === 'touch') return;
+  const r = liveImg.getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  liveHover = { fx: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)),
+                fy: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)) };
+});
+liveImg.addEventListener('pointerleave', () => { liveHover = null; setLiveCrop(null); });
+
+// Show the crop that came with the frame on screen (null = none: hide).
+function setLiveCrop(c) {
+  const el = document.getElementById('dLiveCrop');
+  if (!c || !liveHover || !liveOn) {
+    liveCrop = null;
+    el.hidden = true;
+    el.onload = null;
+    el.removeAttribute('src');
+    if (liveCropUrl) { URL.revokeObjectURL(liveCropUrl); liveCropUrl = null; }
+    return;
+  }
+  const url = URL.createObjectURL(c.blob);
+  el.onload = () => {
+    if (liveCropUrl && liveCropUrl !== url) URL.revokeObjectURL(liveCropUrl);
+    liveCropUrl = url;
+    liveCrop = c;
+    placeLiveCrop();
+  };
+  el.onerror = () => { URL.revokeObjectURL(url); };
+  el.src = url;
+}
+// Lay the crop over its rect of the frame as displayed: px × (shown / source).
+function placeLiveCrop() {
+  const el = document.getElementById('dLiveCrop');
+  if (!liveCrop || !liveHover || !liveOn) { el.hidden = true; return; }
+  const st = document.getElementById('dLiveStage').getBoundingClientRect();
+  const r = liveImg.getBoundingClientRect();
+  const kx = r.width / liveCrop.sw, ky = r.height / liveCrop.sh;
+  el.style.left = (r.left - st.left + liveCrop.x * kx) + 'px';
+  el.style.top = (r.top - st.top + liveCrop.y * ky) + 'px';
+  el.style.width = (liveCrop.w * kx) + 'px';
+  el.style.height = (liveCrop.h * ky) + 'px';
+  el.hidden = false;
+}
+window.addEventListener('resize', placeLiveCrop);
 
 // Pointer events (not mouse events) so a touchscreen drag also becomes a drag.
 // setPointerCapture on the img keeps pointermove flowing even when the finger
@@ -6306,6 +6390,13 @@ int cmdServe(const vector<string>& args) {
     // ?w=<px> is the widest frame this browser wants (its download keeps up,
     // and no wider than it shows); ?v=<id> tells browsers apart. The venue is
     // told the smallest w of the browsers watching (see venueReply).
+    //
+    // ?fx=&fy= (0-1 on the frame) say this browser's mouse is over it; the
+    // venue is told the position of the one that moved last (live.focus) and
+    // sends a full-resolution crop around it with each frame. A request with
+    // fx/fy gets that crop in the same response, after the frame's JPEG:
+    // X-Live-Crop "<crop bytes>,<x>,<y>,<w>,<h>,<sourceWidth>,<sourceHeight>"
+    // (px), so the overlay always matches the frame under it.
     svr.Get(R"(/api/live/([^/]+))", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
@@ -6330,8 +6421,19 @@ int cmdServe(const vector<string>& args) {
         string viewer = req.get_param_value("v");
         if (viewer.size() > 32) viewer.resize(32);
         if (viewer.empty()) viewer = "addr " + req.remote_addr;   // an older dashboard or a script
+        // fx, fy: the mouse over the frame, 0-1 (absent = not over it).
+        double fx = -1, fy = -1;
+        if (req.has_param("fx") && req.has_param("fy")) {
+            try {
+                fx = stod(req.get_param_value("fx"));
+                fy = stod(req.get_param_value("fy"));
+            } catch (...) { fx = fy = -1; }
+            if (!isfinite(fx) || !isfinite(fy) || fx < 0 || fx > 1 || fy < 0 || fy > 1) fx = fy = -1;
+        }
+        bool hover = fx >= 0;
         auto now = chrono::steady_clock::now();
-        vector<unsigned char> frame;
+        vector<unsigned char> frame, crop;
+        string cropRect;
         uint64_t seq = 0;
         int step = -1;
         {
@@ -6349,10 +6451,31 @@ int cmdServe(const vector<string>& args) {
                 if (w == 0) vs.erase(viewer);
                 else if (vs.count(viewer) || vs.size() < kMaxLiveViewers)
                     vs[viewer] = AppState::LiveViewer{w, now + chrono::seconds(kLiveWantedSec)};
+                auto& fs = st.liveFocus;
+                for (auto f = fs.begin(); f != fs.end();) {
+                    if (now - f->second.seen > chrono::milliseconds(kLiveFocusMs)) f = fs.erase(f);
+                    else ++f;
+                }
+                if (!hover) {
+                    fs.erase(viewer);
+                } else if (auto f = fs.find(viewer); f != fs.end()) {
+                    if (f->second.x != fx || f->second.y != fy) f->second.moved = now;
+                    f->second.x = fx;
+                    f->second.y = fy;
+                    f->second.seen = now;
+                } else if (fs.size() < kMaxLiveViewers) {
+                    fs[viewer] = AppState::LiveFocus{fx, fy, now, now};
+                }
                 if (!st.liveFrame.empty() && now - st.liveAt <= chrono::seconds(5)) {
                     frame = st.liveFrame;   // copy out; don't hold the lock over the send
                     seq = st.liveSeq;
                     step = st.liveStep;
+                    // The crop goes only to a browser whose mouse is over the
+                    // frame (only such a dashboard knows to split it off).
+                    if (hover && !st.liveCrop.empty()) {
+                        crop = st.liveCrop;
+                        cropRect = st.liveCropRect;
+                    }
                 }
             }
         }
@@ -6363,6 +6486,11 @@ int cmdServe(const vector<string>& args) {
         }
         res.set_header("X-Live-Seq", to_string(seq));
         if (step >= 0) res.set_header("X-Live-Step", to_string(step));
+        if (!crop.empty()) {
+            // Same frame, one response: the crop's JPEG follows the frame's.
+            res.set_header("X-Live-Crop", to_string(crop.size()) + "," + cropRect);
+            frame.insert(frame.end(), crop.begin(), crop.end());
+        }
         res.set_content((const char*)frame.data(), frame.size(), "image/jpeg");
     });
 
@@ -6377,6 +6505,8 @@ int cmdServe(const vector<string>& args) {
     auto venueReply = [](const string& id, Json cmds) {
         bool live = false, watched = false;
         int maxWidth = g_liveMaxWidth;
+        const AppState::LiveFocus* focus = nullptr;
+        double fx = 0, fy = 0;
         bool liveAllowed = commandAllowed("live_start") && !appSendsNoImages(id);
         {
             lock_guard<mutex> lock(g_appsMutex);
@@ -6387,12 +6517,20 @@ int cmdServe(const vector<string>& args) {
                 watched = now < it->second.watchedUntil;
                 for (auto& [key, v] : it->second.liveViewers)
                     if (now < v.until) maxWidth = min(maxWidth, v.w);
+                for (auto& [key, f] : it->second.liveFocus)
+                    if (now - f.seen <= chrono::milliseconds(kLiveFocusMs) && (!focus || f.moved > focus->moved))
+                        focus = &f;
+                if (focus) { fx = focus->x; fy = focus->y; }
             }
         }
         Json r = {{"proto", control::kProto}, {"cmds", std::move(cmds)}, {"live", nullptr},
                   {"pollMs", watched ? control::kFastPollMs : control::kIdlePollMs}};
-        if (live) r["live"] = {{"fps", 10}, {"width", min(960, maxWidth)}, {"quality", 60},
-                               {"maxWidth", maxWidth}};
+        if (live) {
+            r["live"] = {{"fps", 10}, {"width", min(960, maxWidth)}, {"quality", 60},
+                         {"maxWidth", maxWidth}};
+            // A browser's mouse over the frame: the venue adds a crop there.
+            if (focus) r["live"]["focus"] = {{"x", fx}, {"y", fy}};
+        }
         return r;
     };
 
@@ -6443,8 +6581,10 @@ int cmdServe(const vector<string>& args) {
         res.set_content(dumpSafeS(reply), "application/json");
     });
 
-    // Venue -> server: one live frame as raw JPEG. The reply is the same as a
-    // control poll's, so input lands with the next frame.
+    // Venue -> server: one live frame as raw JPEG, plus its full-resolution
+    // crop after it while a browser's mouse is over the frame (kHdrCrop; the
+    // crop is kept with that frame only). The reply is the same as a control
+    // poll's, so input lands with the next frame.
     svr.Post(R"(/api/liveframe/([^/]+))", [authOk, venueReply](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
@@ -6472,13 +6612,35 @@ int cmdServe(const vector<string>& args) {
             while (getline(ss, tok, ',') && acks.size() < 256)
                 if (!tok.empty()) acks.push_back(tok);
         }
+        // A crop of the same frame after the frame's JPEG (kHdrCrop): its
+        // size, then its rect and the window's size, all px.
+        size_t cropBytes = 0;
+        string cropRect;
+        if (req.has_header(control::kHdrCrop)) {
+            vector<long long> v;
+            stringstream ss(req.get_header_value(control::kHdrCrop));
+            string tok;
+            while (getline(ss, tok, ',') && v.size() < 8) {
+                try { v.push_back(stoll(tok)); } catch (...) { v.clear(); break; }
+            }
+            bool ok = v.size() == 7 && v[0] > 0 && (size_t)v[0] < req.body.size();
+            for (size_t i = 1; ok && i < v.size(); ++i) ok = v[i] >= 0 && v[i] <= 100000;
+            ok = ok && v[3] > 0 && v[4] > 0 && v[5] > 0 && v[6] > 0;
+            if (ok) {
+                cropBytes = (size_t)v[0];
+                for (size_t i = 1; i < v.size(); ++i) cropRect += (i > 1 ? "," : "") + to_string(v[i]);
+            }
+        }
         if (!req.body.empty()) {
             lock_guard<mutex> lock(g_appsMutex);
             auto it = g_apps.find(id);
             // Two frames can be in flight: keep only the newest of a run.
             if (it != g_apps.end() && (it->second.liveRun != run || no > it->second.liveFrameNo)) {
                 auto& st = it->second;
-                st.liveFrame.assign(req.body.begin(), req.body.end());
+                size_t frameBytes = req.body.size() - cropBytes;
+                st.liveFrame.assign(req.body.begin(), req.body.begin() + frameBytes);
+                st.liveCrop.assign(req.body.begin() + frameBytes, req.body.end());
+                st.liveCropRect = cropRect;
                 st.liveSeq++;
                 st.liveAt = chrono::steady_clock::now();
                 st.liveRun = run;
