@@ -3158,13 +3158,27 @@ Shot parse(const Json& out) {
 // image px (kSidePx / dpi points) centred on the focus (fx, fy: 0-1 of the
 // window) and shifted to stay inside the window. A window smaller than the
 // square starts it at 0; the app clips the rest.
+//
+// The app turns points into px as floor(x * dpi) .. ceil((x + w) * dpi)
+// (fractional edges round outward), so the origin goes on a whole px: else
+// the crop comes back kSidePx + 1 wide. Where p / dpi * dpi is not exactly p
+// again (dpi 1.25, 1.5, ...), the rect is inset a quarter px on each side so
+// the same rounding still lands on p .. p + kSidePx.
 array<double, 4> rect(double fx, double fy, double winW, double winH, double dpi) {
-    double side = kSidePx / (dpi > 0 ? dpi : 1.0);
-    auto place = [side](double f, double size) {
-        double v = std::clamp(f, 0.0, 1.0) * size - side / 2;
-        return std::clamp(v, 0.0, max(0.0, size - side));
+    const double d = dpi > 0 ? dpi : 1.0;
+    auto place = [d](double f, double size) {   // the origin in whole px
+        double sizePx = std::round(size * d);
+        double v = std::round(std::clamp(f, 0.0, 1.0) * sizePx - kSidePx / 2.0);
+        return std::clamp(v, 0.0, max(0.0, sizePx - kSidePx));
     };
-    return {place(fx, winW), place(fy, winH), side, side};
+    const double px = place(fx, winW), py = place(fy, winH);
+    auto exact = [d](double p, double pt, double len) {
+        return std::floor(pt * d) == p && std::ceil((pt + len) * d) == p + kSidePx;
+    };
+    const double side = kSidePx / d;
+    if (exact(px, px / d, side) && exact(py, py / d, side)) return {px / d, py / d, side, side};
+    const double in = (kSidePx - 0.5) / d;
+    return {(px + 0.25) / d, (py + 0.25) / d, in, in};
 }
 
 }  // namespace livecrop

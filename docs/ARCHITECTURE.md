@@ -669,11 +669,14 @@ few polls, so one slow fetch does not drop it, yet a browser that vanished
 stops the crops within a second; a poll without `fx` (the mouse left) ends
 it at once. With a focus, an app whose `tc_get_screenshot` schema lists
 `crop` (TrussC #2002; `start` checks tools/list once per app launch) and a
-frame that is scaled down (its width under the window's `sourceWidth`),
-every capture also passes `crop`: a square of 256 image px (256 / dpiScale
-points, dpiScale from the last reply) centred on the focus and shifted to
-stay inside the window, with the step's crop quality (`cropQuality`, from the
-step table above). The app returns both images
+frame that is scaled down (its width under the window's px: the health's
+window size × the reply's `dpiScale`; the whole image's metadata has no
+`sourceWidth`), every capture also passes `crop`: a square of 256 image px
+(256 / dpiScale points, dpiScale from the last reply) centred on the focus
+and shifted to stay inside the window, its origin on a whole px (the app
+rounds fractional edges outward, so an origin between px would make it 257
+px), with the step's crop quality (`cropQuality`, from the step table
+above). The app returns both images
 from the same frame; the crop goes in the same `POST /api/liveframe/<id>`,
 its JPEG after the frame's, described by `X-Anchorbolt-Live-Crop`
 (`<crop bytes>,<x>,<y>,<w>,<h>,<sourceWidth>,<sourceHeight>`, px). One POST

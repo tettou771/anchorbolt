@@ -110,17 +110,19 @@ trap 'exit 130' INT TERM
 # The screenshot's size follows the asked width (never wider than the source,
 # like TrussC) and quality, about like a real JPEG: 40 KB at 960 px and
 # quality 60, 200 KB at 1920 / 75. Its text says "shot <n> ... w<width>
-# q<quality>". It speaks tc_get_screenshot's `crop` (TrussC #2002): a second
-# image, at native px, clipped to the window, its text "crop <x> <y> <w> <h>
-# cq<cropQuality> frame <n>". $T/appmode (JSON, read per request) changes it:
+# q<quality>"; its metadata, like TrussC's, has width, height and dpiScale
+# but no sourceWidth. It speaks tc_get_screenshot's `crop` (TrussC #2002): a
+# second image, at native px, clipped to the window and rounded outward like
+# TrussC (floor(x * dpi) .. ceil((x + w) * dpi)), its text "crop <x> <y> <w>
+# <h> cq<cropQuality> frame <n>". $T/appmode (JSON, read per request) changes it:
 #   src   [w, h] the window in px (default [2560, 1440])
 #   dpi   px per point (default 2): health says the window in points
 #   crop  "new" (default); "old" = an app before #2002 (no crop in its
-#         schema, no sourceWidth); "ignore" = crop in its schema but ignored
+#         schema); "ignore" = crop in its schema but ignored
 # Each screenshot call's width and crop arguments go to $APP_SHOTS.
 cat > "$T/app/smokeapp" <<'EOF'
 #!/usr/bin/env -S python3 -I
-import base64, http.server, json, os, sys, time
+import base64, http.server, json, math, os, sys, time
 if os.path.exists(os.environ["APP_CRASHFILE"]):
     sys.exit(1)
 port = int(os.environ["TRUSSC_MCP_PORT"])
@@ -170,8 +172,6 @@ class H(http.server.BaseHTTPRequestHandler):
             q = int(args.get("quality", 75))
             tag = "shot %d %f w%d q%d " % (shot[0], time.time(), w, q)
             meta = {"width": w, "height": h, "dpiScale": DPI}
-            if CROP != "old":
-                meta.update(sourceWidth=SRC_W, sourceHeight=SRC_H)
             jpg = fake_jpg(tag, w * h * q // 780)
             content = [{"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(jpg).decode()},
                        {"type": "text", "text": json.dumps(meta)}]
@@ -179,8 +179,9 @@ class H(http.server.BaseHTTPRequestHandler):
             cbytes = 0
             if crop is not None and CROP == "new":
                 x, y, cw, ch = (float(v) for v in crop)
-                x0, y0 = max(0, round(x * DPI)), max(0, round(y * DPI))
-                x1, y1 = min(SRC_W, round((x + cw) * DPI)), min(SRC_H, round((y + ch) * DPI))
+                clip = lambda v, n: min(max(v, 0.0), n / DPI) * DPI
+                x0, y0 = math.floor(clip(x, SRC_W)), math.floor(clip(y, SRC_H))
+                x1, y1 = math.ceil(clip(x + cw, SRC_W)), math.ceil(clip(y + ch, SRC_H))
                 if x1 <= x0 or y1 <= y0:
                     content = [{"type": "text", "text": "crop is outside the window"}]
                 else:
@@ -813,6 +814,13 @@ R=$(live_get h1 0.5 0.5); echo "  $R"
 check "the poll gets the crop: px rect and window size (got $(field_of rect "$R"))" \
     [ "$(field_of rect "$R")" = "1152,592,256,256,2560,1440" ]
 check "crop and frame paired in one response (5 polls)" paired 0.5 0.5
+# A focus between px: the app rounds fractional edges outward, so the
+# origin must sit on a whole px or the crop comes back 257 px wide.
+unwatch "$WH"; watch_hover h1 0.4506 0.5; WH=$WATCH; sleep 2.5
+R=$(live_get h1 0.4506 0.5)
+check "focus between px: origin on a whole px, 256 px (asked $(last_crop), got $(field_of rect "$R"))" \
+    eval '[ "$(last_crop)" = "513,296,128,128 q80" ] && [ "$(field_of rect "$R")" = "1026,592,256,256,2560,1440" ]'
+unwatch "$WH"; watch_hover h1 0.5 0.5; WH=$WATCH; sleep 2
 R=$(live_get p1 "")
 check "a poll without fx gets the frame alone ($R)" [ "$R" = none ]
 unwatch "$WH"; watch_hover h1 0 0; WH=$WATCH; sleep 2.5
@@ -849,6 +857,14 @@ watch_hover h1 0.5 0.5; WH=$WATCH; sleep 3
 check "dpiScale 1: crop 256 pt (got $(last_crop))" [ "$(last_crop)" = "1072,547,256,256 q80" ]
 R=$(live_get h1 0.5 0.5)
 check "dpiScale 1: px rect (got $(field_of rect "$R"))" [ "$(field_of rect "$R")" = "1072,547,256,256,2400,1350" ]
+unwatch "$WH"
+
+# dpiScale 1.5: p / 1.5 * 1.5 is not always p again in floating point.
+appmode '{"src": [2400, 1350], "dpi": 1.5}'; relaunch_app
+watch_hover h1 0.4506 0.5; WH=$WATCH; sleep 3
+R=$(live_get h1 0.4506 0.5)
+check "dpiScale 1.5: still 256 px on a whole px (asked $(last_crop), got $(field_of rect "$R"))" \
+    [ "$(field_of rect "$R")" = "953,547,256,256,2400,1350" ]
 unwatch "$WH"
 
 appmode '{"src": [2400, 200], "dpi": 1}'; relaunch_app
