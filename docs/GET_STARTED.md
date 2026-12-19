@@ -118,6 +118,13 @@ machine's clock is off by 30 s or more.
 > tool call from the server; the dashboard shows "sends no images" on the card
 > and offers no Live / Screenshot buttons. Health, logs, graphs,
 > notifications, restart and update keep working.
+>
+> **A venue PC shared by several OS users.** The app's MCP server listens on
+> 127.0.0.1 only, but any local process can talk to it. `--mcp-token` (config:
+> `"mcpToken": true`) gives the app a random token on each launch, which keeps
+> out processes of other OS users (not those of the same user). It needs an
+> app built with a TrussC that supports `TRUSSC_MCP_TOKEN`. How to connect by
+> hand while it is on: [Architecture](ARCHITECTURE.md#app-mcp-token---mcp-token).
 
 ---
 

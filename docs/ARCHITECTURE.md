@@ -17,6 +17,7 @@ choices are what they are. For step-by-step usage see the
 - [Remote update](#remote-update)
 - [Live view and remote control](#live-view-and-remote-control)
 - [Authentication](#authentication)
+- [App MCP token (`--mcp-token`)](#app-mcp-token---mcp-token)
 - [Fleet MCP (AI operations)](#fleet-mcp-ai-operations)
 - [App-published status and alerts](#app-published-status-and-alerts)
 - [Notifications](#notifications)
@@ -652,6 +653,55 @@ global brute-force guard that 429s after 10 failures) serve two flows:
   This mints an `os-...` session token (`state/sessions.json`) that resolves back
   through `config/operators.json`, so revoking the operator kills their sessions
   automatically.
+
+---
+
+## App MCP token (`--mcp-token`)
+
+`start` talks to the app over the app's own MCP server (health poll, the
+`tools/list` probe, status and alerts, thumbnails, live view, relayed `call` /
+`list_tools`). That server listens on 127.0.0.1 only, so other machines
+cannot reach it either way. By default it takes requests from any process on
+the same machine.
+
+`start --mcp-token` (config `"mcpToken": true`, off by default) gives the app
+a random `TRUSSC_MCP_TOKEN` (32 bytes from the OS CSPRNG, as hex) on each
+launch. TrussC apps built with this variable's support (TrussC #1991 and
+later) then require `Authorization: Bearer <token>` on every `POST /mcp`, and
+`start` sends it on every request it makes. The token is never logged.
+
+**What it does and does not do.** It keeps out processes of *other OS users*
+on the same machine. Processes running as the same user as `start` can read
+the token anyway (from the app's environment or the token file), so it adds
+nothing against them. Turn it on when the venue PC is shared by several OS
+users, or when other software runs there as a different user you do not
+trust; on a single-user kiosk it changes nothing that matters. Apps built
+with TrussC before #1991 ignore the variable: the option is then harmless
+but gives no protection.
+
+**Connecting by hand** (e.g. an AI coding assistant pointed at the running
+app). While the app runs, the current token is in `mcp-token`, next to
+`anchorbolt.token.json` and `supervisor.lock`:
+
+| OS | Path | Protection |
+|---|---|---|
+| Linux | `$XDG_STATE_HOME/anchorbolt/<binary>-<hash>/mcp-token` (default `~/.local/state/...`) | created 0600 (temp file + rename) |
+| macOS | `~/Library/Logs/anchorbolt/<binary>-<hash>/mcp-token` | created 0600 (temp file + rename) |
+| Windows | `%LOCALAPPDATA%\anchorbolt\<binary>-<hash>\mcp-token` | created with a protected DACL that grants only the owner |
+
+It is rewritten at each app launch (a restart gets a new token) and removed
+when `start` exits cleanly. Send it as `Authorization: Bearer $(cat <path>)`.
+
+**A fixed token instead.** A `TRUSSC_MCP_TOKEN` already set in `start`'s own
+environment reaches the app anyway (the app inherits it), so `start` always
+uses that value for its requests and logs once that it does (not the value).
+With `--mcp-token` such a token is used instead of a random one. This is the
+way to connect by hand under `--no-disk`, which writes no token file: export
+your own value before `start`.
+
+If the app answers `401` on `/mcp`, `start` logs one line per launch saying
+the app requires a token it does not have (or does not accept its token);
+the health poll then counts as missed as before.
 
 ---
 
