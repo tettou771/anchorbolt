@@ -147,7 +147,8 @@ server holds every record up to `seq`, plus the ranges in `ahead`.
 **The server dedups and acknowledges only what it wrote.** It keeps, per app,
 the spool id and the sequence ranges it holds in `apps/<id>/recpos.json`
 (written atomically after each request, so it survives a restart and travels
-with a backup of the app's folder). A record it already holds is skipped. A
+with a backup of the app's folder; see *Crash safety of the positions* below).
+A record it already holds is skipped. A
 record is acknowledged only once it is on disk: if a write fails (disk full,
 permissions) the reply is `507` with whatever was stored, and the venue sends
 the rest again. A record the server will never take (an image over 4 MiB,
@@ -217,10 +218,27 @@ size for the first batch of a new day; `null` if nothing was ever shipped).
 The server keeps its own position per app and source — `(file, end)` of the
 last batch it appended — in `apps/<id>/logpos.json`, written atomically after
 each append, so it survives a serve restart and travels with a backup of the
-app's folder. A batch is appended only if the server holds no position yet,
+app's folder (see *Crash safety of the positions* below). A batch is appended
+only if the server holds no position yet,
 `prev` matches it, or the batch carries `"reset": true`. A batch that ends
 exactly at the server's position is the resend of one whose reply was lost: it
 is confirmed without being appended again.
+
+**Crash safety of the positions.** An acknowledged request costs one fsync
+per data file it appended to; the position files are not fsynced on every
+request. Instead the rows carry the position: a record row its `seq`, the last
+row of a log batch the batch's `(file, end)` (`"pos"`). Each position file
+(`recpos.json`, `logpos.json`) lists the size of every plain daily file it
+covers, and has an fsynced twin (`*.checkpoint.json`) written only for what no
+row tells — a new spool or log source, records settled without a row (images,
+refused, gone from the venue), a log batch without lines — and every 4 MiB of
+rows. On the first request from an app after a start, the server takes the
+newer readable copy and reads back the rows appended past it, so after a kill
+or a power loss the positions it reports match what the files hold: nothing
+acknowledged is lost, and a resend of a request whose reply was lost is not
+stored twice. A torn last line (a write cut by a power loss, never
+acknowledged) is cut off. Retention checkpoints before and after it compresses
+or deletes a plain day, so recovery never has to read a `.lz4`.
 
 **409 = move the cursor.** Any other batch is answered `409` with the server's
 position, and the venue moves its cursor there and rebuilds the batch:
@@ -369,6 +387,7 @@ anchorbolt-data/
 └── apps/<id>/               # per-app content — delete per client
     ├── heartbeat-*.jsonl  log-*.jsonl  alert-*.jsonl   # older days: *.jsonl.lz4
     ├── recpos.json  logpos.json   # what the server holds (records / logs)
+    ├── *.checkpoint.json    #   their fsynced copies (see crash safety)
     ├── thumbs/              # timestamp-named JPEGs — the directory *is* the index
     └── images/<name>/       # custom statusImage streams
 ```

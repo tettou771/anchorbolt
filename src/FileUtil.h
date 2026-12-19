@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -16,8 +17,11 @@ namespace fileutil {
 // (created owner-only on POSIX), is flushed and closed, then renamed over the
 // target. A crash or a full disk leaves either the old file or the new one,
 // never a truncated mix. Returns false on any failure (the old file is left
-// as it was).
-inline bool writeAtomic(const std::filesystem::path& target, const std::string& data) {
+// as it was). With sync false the temp file is not fsynced: cheaper, but
+// after a power loss the target may hold the old data, the new data, or
+// (depending on the filesystem) nothing; only for copies that can be rebuilt.
+inline bool writeAtomic(const std::filesystem::path& target, const std::string& data,
+                        bool sync = true) {
     namespace fs = std::filesystem;
     static thread_local std::mt19937_64 rng{std::random_device{}()};
     std::error_code ec;
@@ -31,6 +35,7 @@ inline bool writeAtomic(const std::filesystem::path& target, const std::string& 
         out.flush();
         if (!out) { out.close(); fs::remove(tmp, ec); return false; }
     }
+    (void)sync;
 #else
     int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0) return false;
@@ -41,7 +46,7 @@ inline bool writeAtomic(const std::filesystem::path& target, const std::string& 
         if (n < 0) { ok = false; break; }
         done += (size_t)n;
     }
-    if (ok && ::fsync(fd) != 0) ok = false;
+    if (ok && sync && ::fsync(fd) != 0) ok = false;
     if (::close(fd) != 0) ok = false;
     if (!ok) { fs::remove(tmp, ec); return false; }
 #endif
@@ -53,8 +58,10 @@ inline bool writeAtomic(const std::filesystem::path& target, const std::string& 
 // Append data to a file (created if missing) and, with
 // sync, flush it to disk. All or nothing: on any failure the file is cut back
 // to its previous size, so a full disk never leaves a torn record behind.
-// Returns false on failure.
-inline bool appendAll(const std::filesystem::path& target, const std::string& data, bool sync) {
+// Returns false on failure. On success `end` (if given) receives the size of
+// the file right after this append.
+inline bool appendAll(const std::filesystem::path& target, const std::string& data, bool sync,
+                      std::uintmax_t* end = nullptr) {
     namespace fs = std::filesystem;
     std::error_code ec;
 #ifdef _WIN32
@@ -69,6 +76,7 @@ inline bool appendAll(const std::filesystem::path& target, const std::string& da
         ok = (bool)out;
     }
     if (!ok) fs::resize_file(target, before, ec);
+    else if (end) *end = before + data.size();
     (void)sync;
     return ok;
 #else
@@ -83,16 +91,34 @@ inline bool appendAll(const std::filesystem::path& target, const std::string& da
         if (n < 0) { ok = false; break; }
         done += (size_t)n;
     }
+    off_t after = ok ? ::lseek(fd, 0, SEEK_CUR) : -1;
     if (ok && sync && ::fsync(fd) != 0) ok = false;
     if (!ok && ::ftruncate(fd, before) != 0) { /* best effort */ }
     if (::close(fd) != 0) ok = false;
+    if (ok && end) *end = after >= 0 ? (std::uintmax_t)after : (std::uintmax_t)before + data.size();
     return ok;
 #endif
 }
 
 // appendAll, flushed to disk before it returns.
-inline bool appendDurable(const std::filesystem::path& target, const std::string& data) {
-    return appendAll(target, data, true);
+inline bool appendDurable(const std::filesystem::path& target, const std::string& data,
+                          std::uintmax_t* end = nullptr) {
+    return appendAll(target, data, true, end);
+}
+
+// Flush a file, or with dir a directory (making the renames in it durable),
+// to disk. Returns false on failure. A no-op on Windows.
+inline bool syncPath(const std::filesystem::path& p, bool dir = false) {
+#ifdef _WIN32
+    (void)p; (void)dir;
+    return true;
+#else
+    int fd = ::open(p.c_str(), dir ? (O_RDONLY | O_DIRECTORY) : O_RDONLY);
+    if (fd < 0) return false;
+    bool ok = ::fsync(fd) == 0;
+    if (::close(fd) != 0) ok = false;
+    return ok;
+#endif
 }
 
 } // namespace fileutil
