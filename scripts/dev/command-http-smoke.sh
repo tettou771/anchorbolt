@@ -22,6 +22,12 @@
 #   l. --no-screenshots: live refused by the server, image calls by the venue
 #   m. old WebSocket options (start --ws-url/--ws-port, config wsUrl/wsPort,
 #      serve --ws-port) warn and are ignored
+#   n. adaptive live view: with room the venue steps up to the top step at
+#      the 1920 px default cap; a tight upload limit steps it down until the
+#      frame rate recovers, and removing the limit steps it back up; a
+#      browser's ?w= caps the frames (and stops capping once it leaves);
+#      serve --live-max-width raises the cap; a 150 ms round trip alone
+#      costs at most one step (the step trace is printed)
 #   o. (with an 0.9.x binary as the second argument) new start against an old
 #      serve: one warning, records still arrive; old start against the new
 #      serve: records arrive, serve says once that it has no commands
@@ -32,7 +38,7 @@
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
 # ports >= 18000. The machine is never rebooted (ANCHORBOLT_REBOOT_CMD is a
-# script that leaves a marker). Needs python3, curl, jq. Takes about five minutes.
+# script that leaves a marker). Needs python3, curl, jq. Takes about eight minutes.
 set -u
 
 BIN=${1:-}
@@ -64,6 +70,7 @@ PCONF=$T/proxy.json
 SERVE_PID=
 START_PID=
 PROXY_PID=
+WATCH_PIDS=()
 FAILS=0
 RESULTS=()
 
@@ -81,6 +88,7 @@ check() {  # $1 = text, rest = command; PASS when it succeeds
 app_pid() { cat "$T/app.pid" 2>/dev/null; }
 
 cleanup() {
+    for w in "${WATCH_PIDS[@]}"; do kill -9 "$w" 2>/dev/null; done
     [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
     local a; a=$(app_pid); [ -n "$a" ] && { kill -CONT "$a"; kill -9 "$a"; } 2>/dev/null
     [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
@@ -90,8 +98,11 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-# The app: health, a fake JPEG screenshot (~40 KB), input tools and a counter
-# tool that log each call, a slow tool. With $T/crash present it exits at once.
+# The app: health, a fake JPEG screenshot, input tools and a counter tool
+# that log each call, a slow tool. With $T/crash present it exits at once.
+# The screenshot's size follows the asked width (never wider than the 2560 px
+# source, like TrussC) and quality, about like a real JPEG: 40 KB at 960 px
+# and quality 60, 200 KB at 1920 / 75. Its text says "w<width> q<quality>".
 cat > "$T/app/smokeapp" <<'EOF'
 #!/usr/bin/env -S python3 -I
 import base64, http.server, json, os, sys, time
@@ -102,7 +113,7 @@ open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
 calls = os.environ["APP_CALLS"]
 t0 = time.time()
 shot = [0]
-pad = os.urandom(30000)
+SRC_W, SRC_H = 2560, 1440
 TOOLS = ("tc_get_health", "tc_get_screenshot", "tc_mouse_move", "tc_mouse_press",
          "tc_mouse_release", "tc_mouse_click", "tc_key_press", "tc_key_release",
          "tc_count", "tc_slow")
@@ -121,10 +132,14 @@ class H(http.server.BaseHTTPRequestHandler):
                  "uptimeSec": time.time() - t0, "toolLevel": "Control"})}]}
         elif name == "tc_get_screenshot":
             shot[0] += 1
-            jpg = b"\xff\xd8" + ("shot %d %f" % (shot[0], time.time())).encode() + pad + b"\xff\xd9"
+            w = min(int(args.get("width", SRC_W)), SRC_W)
+            h = SRC_H * w // SRC_W
+            q = int(args.get("quality", 75))
+            tag = "shot %d %f w%d q%d " % (shot[0], time.time(), w, q)
+            jpg = b"\xff\xd8" + tag.encode() + os.urandom(w * h * q // 780) + b"\xff\xd9"
             res = {"content": [{"type": "image", "mimeType": "image/jpeg",
                                 "data": base64.b64encode(jpg).decode()},
-                               {"type": "text", "text": json.dumps({"width": 64, "height": 48})}]}
+                               {"type": "text", "text": json.dumps({"width": w, "height": h})}]}
         else:
             if name == "tc_slow":
                 time.sleep(float(args.get("sec", 3)))
@@ -150,6 +165,9 @@ export APP_PIDFILE=$T/app.pid APP_CALLS=$T/calls.jsonl APP_CRASHFILE=$T/crash
 #   drop_acks  drop this many /api/control requests that carry acks
 #   drop_res   drop this many /api/control requests that carry results
 #   hold_cmds  hold /api/control replies that carry commands this many ms
+#   up_bps     bytes/s venue -> serve (request bodies), shared by every
+#              connection like one link; 0 or unset = unlimited
+#   down_bps   the same for serve -> venue (response bodies)
 cat > "$T/proxy.py" <<'EOF'
 import http.client, http.server, json, sys, threading, time
 listen, target, conf = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
@@ -167,6 +185,19 @@ def take(key):  # one use of a drop counter
             json.dump(c, open(conf, "w"))
             return True
     return False
+class Link:  # one direction of a link: bodies queue behind each other
+    def __init__(self, key):
+        self.key, self.free_at, self.lock = key, 0.0, threading.Lock()
+    def send(self, n):
+        bps = settings().get(self.key, 0)
+        if not bps or not n:
+            return
+        with self.lock:
+            now = time.monotonic()
+            self.free_at = max(self.free_at, now) + n / float(bps)
+            until = self.free_at
+        time.sleep(max(0.0, until - time.monotonic()))
+up, down = Link("up_bps"), Link("down_bps")
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
@@ -189,6 +220,7 @@ class H(http.server.BaseHTTPRequestHandler):
         for prefix, ms in c.get("delay", {}).items():
             if self.path.startswith(prefix):
                 time.sleep(ms / 1000.0)
+        up.send(len(body or b""))
         control = self.path.startswith("/api/control/")
         if control and body:
             j = json.loads(body)
@@ -210,6 +242,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 if take("drop_cmds"):
                     return self.fail()
                 time.sleep(settings().get("hold_cmds", 0) / 1000.0)
+        down.send(len(data))
         time.sleep(rtt * 0.5)
         self.send_response(r.status)
         for k, v in r.getheaders():
@@ -545,6 +578,100 @@ for rtt in 0 80 150; do
 done
 proxy '{}'
 stop_venue
+
+log "n. adaptive live view"
+# A browser in the background: polls /api/live like the dashboard (~9 fps).
+# $1 = viewer id, $2 = the width it asks for (empty = none). Sets WATCH.
+watch_live() {
+    local q="v=$1"; [ -n "${2:-}" ] && q="$q&w=$2"
+    ( while :; do curl -s -o /dev/null --max-time 5 "$URL/api/live/smoke?$q"; sleep 0.11; done ) >/dev/null 2>&1 &
+    WATCH=$!
+    WATCH_PIDS+=("$WATCH")
+}
+unwatch() { kill "$1" 2>/dev/null; wait "$1" 2>/dev/null; }
+# The newest frame's width at the server (from the fake JPEG's text).
+frame_w() { curl -s --max-time 5 "$URL/api/live/smoke" | grep -ao ' w[0-9]* q[0-9]* ' | head -1 | tr -dc '0-9 ' | awk '{print $1}'; }
+# Frames/s stored at the server over $1 seconds.
+server_fps() {
+    local s0 s1 t0 t1
+    s0=$(curl -s -o /dev/null -D - "$URL/api/live/smoke" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-seq" {print $2}')
+    t0=$(date +%s.%N); sleep "$1"
+    s1=$(curl -s -o /dev/null -D - "$URL/api/live/smoke" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-seq" {print $2}')
+    t1=$(date +%s.%N)
+    python3 -c "print('%.1f' % ((${s1:-0} - ${s0:-0}) / ($t1 - $t0)))"
+}
+# Step changes are logged to start's output.
+steps() { grep 'live view: step' "$T/start.log" | tail -n +$((STEP_BASE + 1)); }
+STEP_BASE=$(grep -c 'live view: step' "$T/start.log")
+# The venue's step now: its last change since STEP_BASE (a run starts at 2).
+cur_step() {
+    local l; l=$(steps | tail -1)
+    if [ -n "$l" ]; then sed -E 's/.*live view: step [0-9] -> ([0-9]).*/\1/' <<<"$l"; else echo 2; fi
+}
+wait_step() {  # $1 = step, $2 = seconds; prints the seconds it took
+    local t0; t0=$(date +%s)
+    for _ in $(seq $(($2 * 5))); do
+        [ "$(cur_step)" = "$1" ] && { echo $(( $(date +%s) - t0 )); return 0; }
+        sleep 0.2
+    done
+    echo never; return 1
+}
+wait_w() {  # $1 = frame width, $2 = seconds
+    for _ in $(seq $(($2 * 5))); do [ "$(frame_w)" = "$1" ] && return 0; sleep 0.2; done
+    return 1
+}
+start_venue
+watch_live b1; W1=$WATCH
+UP=$(wait_step 0 50)
+echo "  no limit: step 0 after ${UP}s, frame $(frame_w) px"
+check "room to spare: steps up to step 0 (${UP}s)" [ "$UP" != never ]
+wait_w 1920 5
+check "top step at the default cap: 1920 px frames of a 2560 px window (got $(frame_w))" [ "$(frame_w)" = 1920 ]
+proxy '{"up_bps": 250000}'
+F_TIGHT=$(server_fps 4)
+DOWN=$(wait_step 3 60)
+echo "  250 KB/s up: ${F_TIGHT} frames/s at first; step 3 after ${DOWN}s"
+check "tight upload: steps down to step 3 (${DOWN}s)" [ "$DOWN" != never ]
+sleep 3
+F_REC=$(server_fps 5)
+echo "  250 KB/s up at step 3: ${F_REC} frames/s, frame $(frame_w) px"
+check "tight upload: frame rate recovers at step 3 (${F_REC}/s, ${F_TIGHT}/s at step 0)" le 8 "$F_REC"
+sleep 8
+check "tight upload: stays at step 3 (step $(cur_step))" [ "$(cur_step)" = 3 ]
+proxy '{}'
+UP2=$(wait_step 0 70)
+echo "  limit removed: step 0 after ${UP2}s"
+check "limit removed: steps back up to step 0 (${UP2}s)" [ "$UP2" != never ]
+watch_live b2 640; W2=$WATCH
+wait_w 640 5
+check "a browser asking for 640 px caps the frames (got $(frame_w))" [ "$(frame_w)" = 640 ]
+check "the venue stays at step 0 meanwhile (step $(cur_step))" [ "$(cur_step)" = 0 ]
+unwatch "$W2"
+wait_w 1920 10
+check "...and the cap goes once that browser leaves (got $(frame_w))" [ "$(frame_w)" = 1920 ]
+stop_serve
+start_serve "$BIN" --live-max-width 2560
+wait_w 2560 15
+check "serve --live-max-width 2560: 2560 px frames (got $(frame_w))" [ "$(frame_w)" = 2560 ]
+check "serve logs the cap" grep -q 'live view frames at most 2560 px wide' "$T/serve.log"
+# A far server is no reason to step down: the round trip is not transfer.
+N0=$(steps | wc -l)
+proxy '{"rtt": 150}'
+sleep 25
+proxy '{}'
+DOWNS=$(steps | tail -n +$((N0 + 1)) | sed -E 's/.*step ([0-9]) -> ([0-9]).*/\1 \2/' | awk '$2 > $1' | wc -l)
+echo "  150 ms round trip for 25 s: $DOWNS steps down, now step $(cur_step)"
+check "150 ms round trip, no bandwidth limit: at most one step down ($DOWNS)" [ "$DOWNS" -le 1 ]
+unwatch "$W1"
+stop_venue
+stop_serve
+timeout 10 "$BIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --live-max-width 100 > "$T/badcap.out" 2>&1
+BADRC=$?
+check "serve --live-max-width 100 refused (exit $BADRC: $(head -1 "$T/badcap.out"))" \
+    eval '[ $BADRC != 0 ] && [ $BADRC != 124 ] && grep -q "live-max-width needs a width" "$T/badcap.out"'
+start_serve "$BIN"
+echo "  step trace:"
+steps | sed 's/^/    /'
 
 if [ -n "$OLD" ]; then
     log "o. mixed versions ($("$OLD" --version | awk '{print $2}'))"

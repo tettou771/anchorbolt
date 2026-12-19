@@ -21,6 +21,15 @@ inline const char* const kHdrRun   = "X-Anchorbolt-Run";
 inline const char* const kHdrFrame = "X-Anchorbolt-Frame";   // frame number within the run
 inline const char* const kHdrAck   = "X-Anchorbolt-Ack";     // comma-separated command ids
 inline const char* const kHdrUptime = "X-Anchorbolt-Uptime"; // venue machine uptime, seconds
+inline const char* const kHdrStep  = "X-Anchorbolt-Live-Step"; // the venue's live step (0 = sharpest)
+
+// Live frame width (px). serve's reply caps it with `live.maxWidth`: its
+// --live-max-width (default kLiveDefaultMaxWidth) or less when a browser
+// asks for less. The venue takes caps up to kLiveMaxWidthLimit, so the
+// default can be raised later without a venue update.
+constexpr int kLiveMinWidth = 320;
+constexpr int kLiveDefaultMaxWidth = 1920;
+constexpr int kLiveMaxWidthLimit = 3840;
 
 constexpr int kIdlePollMs = 3000;   // venue: control poll when nothing is going on
 constexpr int kFastPollMs = 500;    // venue: after a command, while live, when serve asks

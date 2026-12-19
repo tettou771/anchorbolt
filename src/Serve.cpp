@@ -84,6 +84,7 @@ struct ServeOptions {
     optional<string> allowCommands;  // --allow-commands: command groups sent to
                                      // venues (unset = all of them)
     int    threads = kDefaultThreads;  // HTTP worker threads kept running
+    int    liveMaxWidth = control::kLiveDefaultMaxWidth;  // live view frame width cap (px)
 };
 
 struct ImageSlot {
@@ -142,6 +143,11 @@ struct AppState {
     chrono::steady_clock::time_point liveWantedUntil{};  // a browser is watching
     string liveRun;                                 // run and frame number of the
     uint64_t liveFrameNo = 0;                       // newest frame (two may overtake)
+    int      liveStep = -1;                         // the venue's step for it (-1 = not said)
+    // The width each watching browser asks for (GET /api/live?w=), by viewer;
+    // an entry lasts as long as that browser's polls keep the stream wanted.
+    struct LiveViewer { int w; chrono::steady_clock::time_point until; };
+    map<string, LiveViewer> liveViewers;
     // An operator has this app's detail view open: the venue polls fast.
     chrono::steady_clock::time_point watchedUntil{};
 };
@@ -150,6 +156,8 @@ struct AppState {
 // request marks the app watched for this long.
 constexpr int kWatchedSec = 15;
 constexpr int kLiveWantedSec = 5;
+constexpr size_t kMaxLiveViewers = 64;   // per app; more than this share the cap
+int g_liveMaxWidth = control::kLiveDefaultMaxWidth;   // --live-max-width
 
 
 constexpr size_t kLogRingSize = 500;
@@ -2040,6 +2048,19 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
             opt.threads = n;
         }
         else if (a == kAllowCommandsFlag)    { auto v = next(kAllowCommandsFlag); if (!v) return false; opt.allowCommands = *v; }
+        else if (a == "--live-max-width") {
+            auto v = next("--live-max-width"); if (!v) return false;
+            int n = 0;
+            size_t used = 0;
+            try { n = stoi(*v, &used); } catch (...) {}
+            if (used != v->size() || n < control::kLiveMinWidth || n > control::kLiveMaxWidthLimit) {
+                cerr << "anchorbolt serve: --live-max-width needs a width in pixels from "
+                     << control::kLiveMinWidth << " to " << control::kLiveMaxWidthLimit
+                     << ", got '" << *v << "'" << endl;
+                return false;
+            }
+            opt.liveMaxWidth = n;
+        }
         else if (a == "--bind") {
             auto v = next("--bind"); if (!v) return false;
             in_addr probe{};
@@ -3971,32 +3992,122 @@ function startLiveView() {
   document.getElementById('dCtlToggle').hidden = !canControl;
   document.getElementById('dCtl').checked = false;
   document.getElementById('dLiveStage').classList.remove('ctl');
+  liveSlow = liveFast = 0;
+  liveChangedAt = Date.now();   // the first frames were sized before we asked
   pollLiveFrame();
 }
 
 function stopLiveView() {
   liveOn = false;
   if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+  if (liveAbort) { liveAbort.abort(); liveAbort = null; }
   document.getElementById('dLiveBtn').classList.remove('on');
   document.getElementById('dLiveWrap').hidden = true;
   liveDown = null;
   const img = document.getElementById('dLiveImg');
   img.onload = img.onerror = null;
   img.removeAttribute('src');
+  img.style.width = img.style.height = '';
+  if (liveUrl) { URL.revokeObjectURL(liveUrl); liveUrl = null; }
 }
 
-// Swap src each tick; schedule the next swap only on load/error so a slow
-// frame can't pile up requests. The stream stops ~5s after these polls
-// cease, so leaving the view IS the stop signal.
-function pollLiveFrame() {
-  if (!liveOn || !detailId) return;
+// Frame width this browser asks for (?w=): the venue streams at most the
+// smallest w of the browsers watching. Measured per fetch: a frame whose
+// download (headers to last byte, so the round trip does not count) takes
+// over 200 ms twice in a row steps w down; 20 fetches in a row whose
+// download would stay under 100 ms one step wider step it up. Never wider
+// than the frame can be shown here (device pixels), never under 320.
+const kLiveLadder = [1920, 1280, 960, 640, 480, 320];
+const liveViewer = Math.random().toString(36).slice(2, 10);
+let liveCap = Infinity;      // stepped-down limit (Infinity = as wide as shown)
+let liveSlow = 0, liveFast = 0, liveChangedAt = 0;
+let liveAbort = null, liveUrl = null;
+
+// Widest frame the stage can show, in device pixels.
+function liveShowPx() {
+  const st = document.getElementById('dLiveStage').getBoundingClientRect();
   const img = document.getElementById('dLiveImg');
+  const app = lastApps.find(a => a.id === detailId);
+  const h = (app && app.health) || {};
+  const aspect = img.naturalWidth && img.naturalHeight ? img.naturalWidth / img.naturalHeight
+               : h.width && h.height ? h.width / h.height : 16 / 10;
+  const css = Math.min(st.width, st.height * aspect) || st.width || 960;
+  return Math.max(320, Math.round(css * (window.devicePixelRatio || 1)));
+}
+function liveWant() { return Math.max(320, Math.min(liveCap, liveShowPx())); }
+
+// One fetch measured: step liveCap down or up.
+function liveAdapt(dlMs, frameW) {
+  const w = liveWant(), now = Date.now();
+  if (now - liveChangedAt < 3000) { liveSlow = liveFast = 0; return; }   // frames sized before the change
+  liveSlow = dlMs > 200 ? liveSlow + 1 : 0;
+  if (liveSlow >= 2) {
+    const down = kLiveLadder.find(x => x < w);
+    if (down) { liveCap = down; liveChangedAt = now; }
+    liveSlow = liveFast = 0;
+    return;
+  }
+  if (liveCap === Infinity) { liveFast = 0; return; }
+  const up = kLiveLadder.slice().reverse().find(x => x > w) || Infinity;
+  const next = Math.min(up, liveShowPx());
+  const scale = next / Math.max(1, frameW || w);
+  liveFast = dlMs * scale * scale < 100 ? liveFast + 1 : 0;
+  if (liveFast >= 20 && now - liveChangedAt >= 5000) {
+    liveCap = next >= liveShowPx() ? Infinity : up;
+    liveChangedAt = now;
+    liveFast = 0;
+  }
+}
+
+// Size the img to fit the stage (a small frame is scaled up too). The img
+// box keeps the frame's aspect, so liveToApp's mapping stays exact.
+function fitLiveImg(img) {
+  const st = document.getElementById('dLiveStage').getBoundingClientRect();
+  if (!img.naturalWidth || !img.naturalHeight || !st.width || !st.height) return;
+  const k = Math.min(st.width / img.naturalWidth, st.height / img.naturalHeight);
+  img.style.width = Math.floor(img.naturalWidth * k) + 'px';
+  img.style.height = Math.floor(img.naturalHeight * k) + 'px';
+}
+
+// Fetch a frame, then show it; the next fetch is scheduled only once this
+// one is done, so a slow frame can't pile up requests. The stream stops ~5s
+// after these polls cease, so leaving the view IS the stop signal.
+async function pollLiveFrame() {
+  if (!liveOn || !detailId) return;
+  const id = detailId, w = liveWant();
+  const ctl = new AbortController();
+  liveAbort = ctl;
+  let blob = null, step = null, dl = 0;
+  try {
+    const r = await fetch('/api/live/' + encodeURIComponent(id) + '?w=' + w + '&v=' + liveViewer +
+                          '&s=' + Date.now(), { signal: ctl.signal, cache: 'no-store' });
+    const t1 = performance.now();
+    if (r.ok) {   // 404 until the first frame lands
+      step = r.headers.get('X-Live-Step');
+      blob = await r.blob();
+      dl = performance.now() - t1;
+    }
+  } catch (e) {}
+  if (liveAbort === ctl) liveAbort = null;
+  if (!liveOn || detailId !== id) return;
+  if (!blob) { scheduleLive(); return; }
+  const img = document.getElementById('dLiveImg');
+  const url = URL.createObjectURL(blob);
   img.onload = () => {
-    document.getElementById('dLiveStatus').textContent = 'streaming';
+    if (liveUrl && liveUrl !== url) URL.revokeObjectURL(liveUrl);
+    liveUrl = url;
+    fitLiveImg(img);
+    liveAdapt(dl, img.naturalWidth);
+    const st = document.getElementById('dLiveStatus');
+    st.textContent = 'streaming · ' + img.naturalWidth + ' px';
+    st.title = 'frame ' + img.naturalWidth + '×' + img.naturalHeight + ' px' +
+               (step !== null ? ', venue step ' + step + ' of 0-5' : '') +
+               '; this browser asks for ≤ ' + liveWant() + ' px (last download ' +
+               Math.round(dl) + ' ms, ' + Math.round(blob.size / 1024) + ' KB)';
     scheduleLive();
   };
-  img.onerror = () => { scheduleLive(); };   // 404 until the first frame lands
-  img.src = '/api/live/' + encodeURIComponent(detailId) + '?s=' + Date.now();
+  img.onerror = () => { URL.revokeObjectURL(url); scheduleLive(); };
+  img.src = url;
 }
 function scheduleLive() {
   if (liveOn) liveTimer = setTimeout(pollLiveFrame, 110);   // ~9 fps
@@ -6191,6 +6302,10 @@ int cmdServe(const vector<string>& args) {
     // "live" while it is, and null once the browser stopped polling, which
     // stops the stream. 404 when no fresh frame yet (the very first polls
     // after arming are expected to 404).
+    //
+    // ?w=<px> is the widest frame this browser wants (its download keeps up,
+    // and no wider than it shows); ?v=<id> tells browsers apart. The venue is
+    // told the smallest w of the browsers watching (see venueReply).
     svr.Get(R"(/api/live/([^/]+))", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
@@ -6207,9 +6322,18 @@ int cmdServe(const vector<string>& args) {
             res.set_content(kNoScreenshotsMsg, "text/plain");
             return;
         }
+        int w = 0;
+        if (req.has_param("w")) {
+            try { w = stoi(req.get_param_value("w")); } catch (...) {}
+            w = w > 0 ? std::clamp(w, control::kLiveMinWidth, control::kLiveMaxWidthLimit) : 0;
+        }
+        string viewer = req.get_param_value("v");
+        if (viewer.size() > 32) viewer.resize(32);
+        if (viewer.empty()) viewer = "addr " + req.remote_addr;   // an older dashboard or a script
         auto now = chrono::steady_clock::now();
         vector<unsigned char> frame;
         uint64_t seq = 0;
+        int step = -1;
         {
             lock_guard<mutex> lock(g_appsMutex);
             auto it = g_apps.find(id);
@@ -6217,9 +6341,18 @@ int cmdServe(const vector<string>& args) {
                 auto& st = it->second;
                 st.liveWantedUntil = now + chrono::seconds(kLiveWantedSec);
                 st.watchedUntil = now + chrono::seconds(kWatchedSec);
+                auto& vs = st.liveViewers;
+                for (auto v = vs.begin(); v != vs.end();) {
+                    if (now >= v->second.until) v = vs.erase(v);
+                    else ++v;
+                }
+                if (w == 0) vs.erase(viewer);
+                else if (vs.count(viewer) || vs.size() < kMaxLiveViewers)
+                    vs[viewer] = AppState::LiveViewer{w, now + chrono::seconds(kLiveWantedSec)};
                 if (!st.liveFrame.empty() && now - st.liveAt <= chrono::seconds(5)) {
                     frame = st.liveFrame;   // copy out; don't hold the lock over the send
                     seq = st.liveSeq;
+                    step = st.liveStep;
                 }
             }
         }
@@ -6229,14 +6362,21 @@ int cmdServe(const vector<string>& args) {
             return;
         }
         res.set_header("X-Live-Seq", to_string(seq));
+        if (step >= 0) res.set_header("X-Live-Step", to_string(step));
         res.set_content((const char*)frame.data(), frame.size(), "image/jpeg");
     });
 
     // What every venue request (control poll, live frame) gets back: the
     // commands for its run, whether to stream live (and how), and how soon to
     // poll again (fast while an operator has the app's detail view open).
+    //
+    // live.maxWidth caps the frame width: --live-max-width, or the smallest
+    // width a watching browser asked for. Within it the venue picks its own
+    // step by its uplink. width/quality are the fixed setting 0.10.0 venues
+    // stream at (they do not know maxWidth).
     auto venueReply = [](const string& id, Json cmds) {
         bool live = false, watched = false;
+        int maxWidth = g_liveMaxWidth;
         bool liveAllowed = commandAllowed("live_start") && !appSendsNoImages(id);
         {
             lock_guard<mutex> lock(g_appsMutex);
@@ -6245,11 +6385,14 @@ int cmdServe(const vector<string>& args) {
                 auto now = chrono::steady_clock::now();
                 live = liveAllowed && now < it->second.liveWantedUntil;
                 watched = now < it->second.watchedUntil;
+                for (auto& [key, v] : it->second.liveViewers)
+                    if (now < v.until) maxWidth = min(maxWidth, v.w);
             }
         }
         Json r = {{"proto", control::kProto}, {"cmds", std::move(cmds)}, {"live", nullptr},
                   {"pollMs", watched ? control::kFastPollMs : control::kIdlePollMs}};
-        if (live) r["live"] = {{"fps", 10}, {"width", 960}, {"quality", 60}};
+        if (live) r["live"] = {{"fps", 10}, {"width", min(960, maxWidth)}, {"quality", 60},
+                               {"maxWidth", maxWidth}};
         return r;
     };
 
@@ -6319,6 +6462,8 @@ int cmdServe(const vector<string>& args) {
         }
         uint64_t no = 0;
         try { no = stoull(req.get_header_value(control::kHdrFrame)); } catch (...) {}
+        int step = -1;   // 0.10.0 venues do not say
+        try { step = std::clamp(stoi(req.get_header_value(control::kHdrStep)), 0, 99); } catch (...) {}
         vector<string> acks;
         {
             string h = req.get_header_value(control::kHdrAck);
@@ -6338,6 +6483,7 @@ int cmdServe(const vector<string>& args) {
                 st.liveAt = chrono::steady_clock::now();
                 st.liveRun = run;
                 st.liveFrameNo = no;
+                st.liveStep = step;
             }
         }
         int64_t uptime = -1;
@@ -6397,6 +6543,7 @@ int cmdServe(const vector<string>& args) {
     loadApprovals(dataDir);
     g_autoApprove = opt.autoApprove;
     g_notifyWithinSec = opt.notifyWithinSec;
+    g_liveMaxWidth = opt.liveMaxWidth;
     g_approvalTtlSec = opt.approvalTtlSec;
     // Runtime pointer for CLI verbs (token, approvals): where the live serve
     // keeps its data. Best-effort; left behind on unclean exit, which is fine —
@@ -6547,6 +6694,9 @@ int cmdServe(const vector<string>& args) {
     if (g_allowedGroups.size() < kCommandGroups.size())
         logNotice("anchorbolt") << "commands sent to venues: " << allowedGroupsText()
                                 << " only (" << kAllowCommandsFlag << ")";
+    if (opt.liveMaxWidth != control::kLiveDefaultMaxWidth)
+        logNotice("anchorbolt") << "live view frames at most " << opt.liveMaxWidth
+                                << " px wide (--live-max-width)";
     if (token::listOperators(dataDir.string()).empty()) {
         if (opt.requireAuth)
             logNotice("anchorbolt") << "require-auth: no operators yet — the dashboard refuses "

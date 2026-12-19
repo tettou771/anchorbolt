@@ -611,6 +611,45 @@ frame and only fails after ~5s), the agent backs off to one attempt every few
 seconds until a frame comes through, and never has more than one request in
 flight, so a broken capture does not keep the app's MCP workers busy.
 
+**Frame size follows the connection.** Two links can be the bottleneck — the
+venue's upload and each watcher's download — and each end measures its own;
+the frames follow the smaller of the two. The agent streams at one of six
+steps:
+
+| step | width | JPEG quality |
+|---|---|---|
+| 0 | the cap (default 1920) | 75 |
+| 1 | 1280 | 70 |
+| 2 | 960 | 60 (where `start` begins; a later stream resumes at the last step) |
+| 3 | 640 | 55 |
+| 4 | 480 | 50 |
+| 5 | 320 | 45 |
+
+Once a second it looks at that second's frames. It steps down when for 2 s in
+a row their transfer took longer than the frame interval, or when for 3 s in a row fewer
+than 80 % of the target fps reached the server while captured frames found
+both upload slots busy. It steps up after 10 s in a row with room to spare
+(no frame waited for a slot, the target fps arrived, the transfer took less
+than half the frame interval). Nothing moves for 5 s after a change. The
+transfer is the POST time minus the round trip (the quickest request of the
+last 5 s, control polls included), so a far server alone does not lower the
+step, and an app that captures slowly does not either. Each change goes to the
+venue's log (`live view: step 2 -> 3 (640 px, quality 55): ...`).
+
+The cap is `live.maxWidth` in the server's reply: `serve --live-max-width`
+(default 1920, up to 3840), or less when a browser asks for less. The
+dashboard sends `GET /api/live/<id>?w=<px>`: the widest frame it can show (in
+device pixels), stepped down when a frame's download (from the response
+headers to the last byte) takes over 200 ms twice in a row, and back up after
+20 fetches in a row that one step wider would still download in under
+100 ms. With several browsers watching, the server sends the smallest `w`;
+a browser's `w` lapses 5 s after its last poll. The status line shows the
+frame width (`streaming · 960 px`, details on hover). Clicks are mapped with
+the app's window size from health, not the frame size, so they land in the
+same place at any step. A 0.10.0 agent ignores `maxWidth` and keeps
+streaming at the fixed `width`/`quality` the reply still carries (960 px,
+60).
+
 **Screen images and `--no-screenshots`.** Every path that shows the screen —
 the periodic thumbnail and status-image push (`--thumb-interval`, default 30s),
 live view, and screenshot tool calls relayed from the server (the dashboard's
