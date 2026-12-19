@@ -13,11 +13,19 @@
 #   3. has a venue resend a backlog into a day that retention has compressed
 #      (a late-row plain file next to the .lz4), then loses the position
 #      again;
+#   4. runs an older serve on the same data dir for a while and comes back
+#      (its position files have no generation and win over an older
+#      checkpoint) — only when an older binary is given;
+#   5. switches a venue to a new spool, then loses the position files' sizes
+#      for the day files (rows of the old spool must not count for the new);
+#   6. makes a day file unreadable with a torn last line (neither cut nor
+#      taken as read), then readable again;
+#   7. leaves two log batch rows with the same generation (the later wins);
 # and after each step checks that the positions the server reports match the
 # stored rows, and that every record and log line the venues made is stored
 # exactly once.
 #
-#   scripts/dev/ingest-recovery-smoke.sh <path to anchorbolt binary>
+#   scripts/dev/ingest-recovery-smoke.sh <path to anchorbolt binary> [<older binary, 0.10.x>]
 #
 # Everything lives in a temp dir (honors TMPDIR); the server binds 127.0.0.1
 # on a port >= 18000. Needs python3, curl and liblz4 (liblz4.so.1).
@@ -30,6 +38,8 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+OLDBIN=${2:-}
+[ -n "$OLDBIN" ] && OLDBIN=$(cd "$(dirname "$OLDBIN")" && pwd)/$(basename "$OLDBIN")
 for t in python3 curl; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
@@ -67,8 +77,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-start_serve() {
-    "$BIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
+start_serve() {  # [binary]
+    "${1:-$BIN}" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!
     for _ in $(seq 50); do
         curl -s -o /dev/null "$URL/" && return 0
@@ -190,6 +200,41 @@ def logs_round(add=True):
     return True
 
 
+def spool_tag(sp):   # as the server tags record rows ("sp")
+    h = 2166136261
+    for c in sp.encode():
+        h = ((h ^ c) * 16777619) & 0xFFFFFFFF
+    return "%08x" % h
+
+
+def probe(bad):
+    """What the server reports now against what the venue made."""
+    made = st["next"] - 1
+    r = post("/api/records/" + app, {"proto": 3, "spool": st["spool"], "from": 1,
+                                     "sentAt": int(time.time() * 1000), "records": []})
+    if r is None or r[0] != 200 or r[1].get("seq") != made or r[1].get("ahead"):
+        bad.append("server reports records %s, stored up to %d" % (r and r[1], made))
+    # A batch that claims a wrong prev gets the server's position back (409).
+    r = post("/api/log/" + app, {"proto": 2, "src": "app", "file": st["file"], "start": 0, "end": 0,
+                                 "lines": [], "prev": {"file": "probe", "end": 1}})
+    want_pos = {"file": st["file"], "end": off(st["lines"])} if st["lines"] else None
+    if r is None or r[0] != 409 or r[1].get("pos") != want_pos:
+        bad.append("server reports log position %s, stored %s" % (r and r[1], want_pos))
+
+
+if cmd == "newspool":   # the venue's spool starts over (a reinstalled machine)
+    st["spool"] = "sp-" + app + "-" + os.urandom(4).hex()
+    st["next"], st["pending"] = 1, []
+    save()
+    sys.exit(0)
+
+if cmd == "probe":
+    bad = []
+    probe(bad)
+    for b in bad:
+        print("  %s: %s" % (app, b))
+    sys.exit(1 if bad else 0)
+
 if cmd == "run":
     secs = float(sys.argv[6])
     late_ms = None
@@ -248,17 +293,10 @@ if cmd == "check":
     made = st["next"] - 1
     # What the server reports now (its first contact after a restart reads
     # the rows back), then what the files hold.
-    r = post("/api/records/" + app, {"proto": 3, "spool": st["spool"], "from": 1,
-                                     "sentAt": int(time.time() * 1000), "records": []})
-    if r is None or r[0] != 200 or r[1].get("seq") != made or r[1].get("ahead"):
-        bad.append("server reports records %s, stored up to %d" % (r and r[1], made))
-    # A batch that claims a wrong prev gets the server's position back (409).
-    r = post("/api/log/" + app, {"proto": 2, "src": "app", "file": st["file"], "start": 0, "end": 0,
-                                 "lines": [], "prev": {"file": "probe", "end": 1}})
-    want_pos = {"file": st["file"], "end": off(st["lines"])} if st["lines"] else None
-    if r is None or r[0] != 409 or r[1].get("pos") != want_pos:
-        bad.append("server reports log position %s, stored %s" % (r and r[1], want_pos))
-    seqs = [r["seq"] for f in days(d, "heartbeat-") + days(d, "alert-") for r in read_day(f)]
+    probe(bad)
+    tag = spool_tag(st["spool"])
+    seqs = [r["seq"] for f in days(d, "heartbeat-") + days(d, "alert-") for r in read_day(f)
+            if "seq" in r and r.get("sp", tag) == tag]   # this spool's rows
     dup = len(seqs) - len(set(seqs))
     missing = sorted(set(range(1, made + 1)) - set(seqs))
     if dup:
@@ -277,7 +315,7 @@ if cmd == "check":
     sys.exit(1 if bad else 0)
 EOF
 
-run_venues() {  # <seconds> [late-day]: all venues in parallel, waits for them
+run_venues() {  # <seconds> [late-day]: all venues ($APPS) in parallel; wait_venues waits
     local pids=()
     for a in $APPS; do
         python3 -I "$T/venue.py" "$URL" "${TOK[$a]}" "$a" "$T/state-$a.json" run "$@" >> "$T/venue.log" 2>&1 &
@@ -289,6 +327,10 @@ wait_venues() {
     local ok=0
     for p in "${VENUE_PIDS[@]}"; do wait "$p" || ok=1; done
     return $ok
+}
+venue() {  # <app> <command> [args]: one venue, in the foreground
+    local a=$1; shift
+    python3 -I "$T/venue.py" "$URL" "${TOK[$a]}" "$a" "$T/state-$a.json" "$@" >> "$T/venue.log" 2>&1
 }
 check_all() {  # <label>
     local ok=0
@@ -302,7 +344,7 @@ log "temp dir $T, serve port $PORT, binary $BIN"
 start_serve
 kill_serve
 declare -A TOK
-for a in $APPS; do
+for a in $APPS v4 v5; do
     TOK[$a]=$("$BIN" token agent new "$a" --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
     [ -n "${TOK[$a]}" ] || { echo "token minting failed" >&2; exit 1; }
 done
@@ -349,6 +391,75 @@ start_serve
 check_all "after a compressed day and lost position writes: positions match the rows"
 run_venues 2; wait_venues
 check_all "after resuming: every record and line stored once"
+
+if [ -n "$OLDBIN" ]; then
+    log "4. an older serve runs on the same data dir, then this one again"
+    kill_serve; start_serve "$OLDBIN"
+    run_venues 2; wait_venues
+    kill_serve; start_serve
+    check_all "after a downgrade and back: the older serve's positions are used"
+    run_venues 1; wait_venues
+    check_all "after resuming: every record and line stored once"
+else
+    log "4. skipped (no older binary given)"
+fi
+
+log "5. a new spool, then the copies lose the sizes of the day files"
+venue v4 run 2
+venue v4 newspool
+venue v4 run 1
+kill_serve
+python3 - "$AD/v4" <<'EOF'
+import json, os, sys
+for f in ("recpos.json", "recpos.checkpoint.json"):
+    p = os.path.join(sys.argv[1], f)
+    j = json.load(open(p))
+    j["have"] = []
+    j["sizes"] = {}          # every day file read from its start
+    open(p, "w").write(json.dumps(j))
+EOF
+start_serve
+check "after a spool switch and lost sizes: only the new spool's rows count" venue v4 check "$AD/v4"
+grep -h "v4:" "$T/venue.log" | tail -2
+
+log "6. an unreadable day file is neither cut nor taken as read"
+run_venues 1; wait_venues
+cp "$AD/v3/recpos.json" "$T/old-recpos-v3.json"
+run_venues 1; wait_venues
+kill_serve
+cp "$T/old-recpos-v3.json" "$AD/v3/recpos.json"
+HB=$(ls "$AD"/v3/heartbeat-*.jsonl | tail -1)
+printf '{"at":"x","seq":999999,"hea' >> "$HB"
+SIZE=$(stat -c %s "$HB")
+chmod 000 "$HB"
+start_serve
+python3 -I "$T/venue.py" "$URL" "${TOK[v3]}" v3 "$T/state-v3.json" probe >> "$T/venue.log" 2>&1
+chmod 644 "$HB"
+check "unreadable file left as it was" test "$(stat -c %s "$HB")" = "$SIZE"
+check "unreadable file reported" grep -q "cannot read $HB back" "$T/serve.log"
+kill_serve; start_serve
+check_all "readable again: positions rebuilt, every record and line stored once"
+
+log "7. two log batch rows with the same generation: the later one wins"
+venue v5 run 2
+cp "$AD/v5/logpos.json" "$T/old-logpos-v5.json"
+venue v5 run 1
+kill_serve
+cp "$T/old-logpos-v5.json" "$AD/v5/logpos.json"
+python3 - "$(ls "$AD"/v5/log-*.jsonl | tail -1)" <<'EOF'
+import json, sys
+p = sys.argv[1]
+rows = open(p).read().splitlines()
+last = max(i for i, l in enumerate(rows) if '"pos"' in l)
+j = json.loads(rows[last])
+lines = j["pos"]["lines"]
+fake = dict(j, text="leftover", pos=dict(j["pos"], end=1, lines=1))
+rows.insert(last - lines + 1, json.dumps(fake))   # just before the real batch
+open(p, "w").write("\n".join(rows) + "\n")
+EOF
+start_serve
+check "same generation twice: the later batch's position is reported" \
+    python3 -I "$T/venue.py" "$URL" "${TOK[v5]}" v5 "$T/state-v5.json" probe
 kill_serve
 
 echo

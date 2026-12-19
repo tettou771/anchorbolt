@@ -226,8 +226,9 @@ is confirmed without being appended again.
 
 **Crash safety of the positions.** An acknowledged request costs one fsync
 per data file it appended to; the position files are not fsynced on every
-request. Instead the rows carry the position: a record row its `seq`, the last
-row of a log batch the batch's `(file, end)` (`"pos"`). Each position file
+request. Instead the rows carry the position: a record row its `seq` and a tag
+of its spool (`"sp"`), the last row of a log batch the batch's `(file, end)`
+and line count (`"pos"`). Each position file
 (`recpos.json`, `logpos.json`) lists the size of every plain daily file it
 covers, and has an fsynced twin (`*.checkpoint.json`) written only for what no
 row tells — a new spool or log source, records settled without a row (images,
@@ -237,7 +238,11 @@ newer readable copy and reads back the rows appended past it, so after a kill
 or a power loss the positions it reports match what the files hold: nothing
 acknowledged is lost, and a resend of a request whose reply was lost is not
 stored twice. A torn last line (a write cut by a power loss, never
-acknowledged) is cut off. Retention checkpoints before and after it compresses
+acknowledged) is cut off; a log position counts only when all its batch's
+lines are there, a record row only for the spool of the copy, and a file that
+cannot be read in full is left as it is and read again on the next start. A
+position file written by an older serve (no generation) is taken as the
+newest, so running an older serve for a while and coming back loses nothing. Retention checkpoints before and after it compresses
 or deletes a plain day, so recovery never has to read a `.lz4`.
 
 **409 = move the cursor.** Any other batch is answered `409` with the server's
