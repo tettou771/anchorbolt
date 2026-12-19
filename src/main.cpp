@@ -1,7 +1,7 @@
 // =============================================================================
 // anchorbolt — TrussC installation ops tool
 //   start: venue-side supervisor (spawn app, watchdog, thumbnails, notifications)
-//   serve: fleet server (dashboard, storage, WS hub)
+//   serve: fleet server (dashboard, storage, command channel)
 // One binary, both ends of the protocol. Uses TrussC as a library (no window).
 // =============================================================================
 
@@ -84,8 +84,8 @@ static void printHelp(bool verbose) {
         "  -p <path>          app to supervise: project dir, .app bundle, or binary (default: cwd)\n"
         "  --generate-config  print a commented config template to stdout and exit\n"
         "  --config <file>    JSON config, comments allowed (auto-loads ./anchorbolt.json).\n"
-        "                     Keys: app, args, cwd, port, wsPort, denyUpdate, denyReboot,\n"
-        "                     noScreenshots, noDisk, update, wsUrl, grace, watchdogTimeout,\n"
+        "                     Keys: app, args, cwd, port, denyUpdate, denyReboot,\n"
+        "                     noScreenshots, noDisk, update, grace, watchdogTimeout,\n"
         "                     log{dir,keepDays}, spool{keepDays,maxMB},\n"
         "                     thumb{interval,width,quality}, tokenFile,\n"
         "                     notify (webhook notifications, see below; legacy key\n"
@@ -127,6 +127,11 @@ static void printHelp(bool verbose) {
         "                     alongside the token, so later runs need neither --server nor\n"
         "                     --pair. A --server that disagrees with the saved one prompts\n"
         "                     for a re-pair (empty input keeps the old identity intact).\n"
+        "                     Commands (Restart/Update buttons, live view, remote control)\n"
+        "                     come back over the same URL, through any https_proxy; no\n"
+        "                     second port. Remote control (input injection) needs no flag:\n"
+        "                     it works only if the app registered control tools. Restart\n"
+        "                     and update are operator-gated on the server.\n"
         "  --no-server        force local-only supervision; ignore any saved fleet URL and\n"
         "                     do not push heartbeats/logs/thumbnails. Keeps the token file\n"
         "                     intact so the next plain run reconnects to the saved fleet.\n"
@@ -136,14 +141,6 @@ static void printHelp(bool verbose) {
         "                     id + token, then persist them (0600) to anchorbolt.token.json\n"
         "                     in the platform state dir — keyed by binary name, never in a\n"
         "                     repo — so later plain runs reuse them\n"
-        "  --ws-port <n>      server command-channel port (default: server port + 1)\n"
-        "  --ws-url <url>     explicit ws(s):// for the command channel, bypassing the\n"
-        "                     host:port+1 guess — needed behind a reverse proxy / tunnel\n"
-        "                     routing a path to the hub (e.g. wss://host/ws). Enables the\n"
-        "                     Restart/Update buttons, live view and remote control there.\n"
-        "                     Remote control (input injection) needs no flag — it works\n"
-        "                     only if the app registered control tools. Restart and\n"
-        "                     update are operator-gated on the server; viewers get neither.\n"
         "  --deny-update      refuse remote update/rollback for this app. Update is allowed\n"
         "                     by default (operators trigger the pipeline: git pull --ff-only,\n"
         "                     trusscli update, trusscli build --release --yes — run in the project dir while\n"
@@ -176,7 +173,6 @@ static void printHelp(bool verbose) {
         "\n"
         "SERVE OPTIONS\n"
         "  --port <n>         HTTP port (default 54722 — 'truss' on the number row)\n"
-        "  --ws-port <n>      agent command-channel port (default: port + 1)\n"
         "  --data <dir>       storage directory for heartbeats/thumbnails\n"
         "                     (default ./anchorbolt-data)\n"
         "  --keep-days <n>    delete stored logs/heartbeats/images older than this\n"

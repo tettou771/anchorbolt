@@ -11,12 +11,11 @@
 //   GET  /api/apps             all known apps + latest health + freshness
 //   GET  /api/thumb/<id>       latest JPEG
 // Storage is DB-free: JSONL per day for heartbeats, timestamp-named JPEGs.
-// No WS, no auth yet — Phase 0 assumes a trusted network / localhost.
 // =============================================================================
 
 #include "Serve.h"
 #include "Token.h"
-#include "WsHub.h"
+#include "Control.h"
 
 #include <TrussC.h>
 #include <impl/httplib.h>
@@ -59,38 +58,8 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Decode standard base64 (agents ship live frames as base64 text — see the
-// note in the WS onMessage frame handler for why text, not binary). Skips
-// padding and whitespace. Mirrors b64decode() in Start.cpp; core has toBase64
-// but no decoder.
-vector<unsigned char> b64decode(const string& s) {
-    auto val = [](char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+') return 62;
-        if (c == '/') return 63;
-        return -1;
-    };
-    vector<unsigned char> out;
-    out.reserve(s.size() * 3 / 4);
-    int buf = 0, bits = 0;
-    for (char c : s) {
-        int v = val(c);
-        if (v < 0) continue;
-        buf = (buf << 6) | v;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push_back((unsigned char)((buf >> bits) & 0xFF));
-        }
-    }
-    return out;
-}
-
 struct ServeOptions {
     int    port     = 54722;  // "truss" typed on the QWERTY number row
-    int    wsPort   = 0;      // 0 = port + 1
     string dataDir  = "anchorbolt-data";
     int    keepDays = 90;     // server-side retention (0 = keep forever);
                               // independent of any app's local --log-keep
@@ -153,12 +122,23 @@ struct AppState {
 
     // Live view: latest frame pushed by the agent, plus lifecycle bookkeeping.
     // The stream is driven implicitly by GET /api/live polling — no explicit
-    // start/stop from the browser.
-    vector<unsigned char> liveFrame;                // latest JPEG (decoded)
+    // start/stop from the browser: each poll keeps liveWantedUntil ahead, and
+    // the venue's replies say whether to stream.
+    vector<unsigned char> liveFrame;                // latest JPEG
     uint64_t liveSeq = 0;                           // bumped per frame (X-Live-Seq)
     chrono::steady_clock::time_point liveAt{};      // when it arrived (staleness)
-    chrono::steady_clock::time_point lastLiveStart{}; // last live_start we sent
+    chrono::steady_clock::time_point liveWantedUntil{};  // a browser is watching
+    string liveRun;                                 // run and frame number of the
+    uint64_t liveFrameNo = 0;                       // newest frame (two may overtake)
+    // An operator has this app's detail view open: the venue polls fast.
+    chrono::steady_clock::time_point watchedUntil{};
 };
+
+// The detail view polls the app's log every few seconds; any per-app dashboard
+// request marks the app watched for this long.
+constexpr int kWatchedSec = 15;
+constexpr int kLiveWantedSec = 5;
+
 
 constexpr size_t kLogRingSize = 500;
 
@@ -171,6 +151,13 @@ constexpr size_t kMaxPayloadBytes = 16 * 1024 * 1024;
 
 map<string, AppState> g_apps;
 mutex g_appsMutex;
+
+void markWatched(const string& id) {
+    lock_guard<mutex> lock(g_appsMutex);
+    auto it = g_apps.find(id);
+    if (it != g_apps.end())
+        it->second.watchedUntil = chrono::steady_clock::now() + chrono::seconds(kWatchedSec);
+}
 
 // Log ingest per app: where each source's chain stands — (venue file, end
 // offset) of the last batch appended — and the lock that serializes one app's
@@ -1062,31 +1049,88 @@ string commandRefusal(const string& group) {
            allowedGroupsText() + "; see serve " + kAllowCommandsFlag + ")";
 }
 
-// --- agent command channel (WebSocket) ---------------------------------------
-// Agents keep one outbound WS to the hub; the dashboard's HTTP requests are
-// bridged to WS commands and block on the agent's reply.
+// --- agent command channel (HTTP, Control.h) -----------------------------------
+// Venues poll POST /api/control/<id>; a command waits here in the app's outbox
+// until a poll picks it up, and the dashboard's / fleet MCP's request blocks on
+// the venue's result. Delivery rules (see Control.h): resent to the same run
+// until acknowledged, never handed to another run.
 
 struct AgentChannel {
-    WsHub hub;
-    map<string, int> byApp;          // appId -> ws clientId
-    map<int, string> byClient;       // ws clientId -> appId
-    struct PendingCmd {
-        shared_ptr<promise<Json>> prom;
-        int clientId = -1;            // the ws client the command went to
+    struct Entry {
+        string id;
+        Json cmd;                              // what goes on the wire (has "id")
+        string action;
+        string run;                            // the run it was handed to ("" = not yet)
+        int64_t runBoot = 0;                   // that run's machine boot time (unix s)
+        bool acked = false;
+        chrono::steady_clock::time_point expires;
+        shared_ptr<promise<Json>> prom;        // null: fire-and-forget input
     };
-    map<uint64_t, PendingCmd> pending;
-    uint64_t nextCmdId = 1;
+    struct AppCtl {
+        deque<Entry> outbox;
+        string run;                            // the run that polled last
+        int64_t boot = 0;                      // its machine boot time (unix s)
+        string agent;                          // its anchorbolt version
+        chrono::steady_clock::time_point lastPoll{};
+        chrono::steady_clock::time_point firstRecords{};  // records seen, never polled
+        bool oldWarned = false;
+    };
+    map<string, AppCtl> apps;
+    string epoch;                              // per serve process: ids never repeat
+    uint64_t nextSeq = 1;
     mutex mutex_;
 
-    bool live(const string& appId) {
-        lock_guard<mutex> lock(mutex_);
-        return byApp.count(appId) > 0;
+    static constexpr int kInputExpireSec = 5;
+    static constexpr size_t kMaxInputs = 64;
+
+    AgentChannel() {
+        static const char* hex = "0123456789abcdef";
+        mt19937_64 rng(random_device{}());
+        uint64_t v = rng();
+        for (int i = 0; i < 8; ++i) epoch += hex[(v >> (i * 4)) & 0xF];
     }
 
-    // Send a command to the app's agent and wait for its reply. The one path
-    // every command takes: actions outside --allow-commands stop here.
-    // Reboot answers only after the venue stopped the app and ran the reboot
-    // command, so it waits longer.
+    // Reachable: the venue polled recently (the dashboard's "live" field).
+    bool live(const string& appId) {
+        lock_guard<mutex> lock(mutex_);
+        auto it = apps.find(appId);
+        return it != apps.end() && it->second.lastPoll != chrono::steady_clock::time_point{} &&
+               chrono::steady_clock::now() - it->second.lastPoll <
+                   chrono::seconds(control::kReachableSec);
+    }
+
+    string agentVersion(const string& appId) {
+        lock_guard<mutex> lock(mutex_);
+        auto it = apps.find(appId);
+        return it == apps.end() ? string() : it->second.agent;
+    }
+
+    // Records arrived from an app that never polls the control endpoint: its
+    // `start` predates the HTTP command channel. Said once per app, after 30 s
+    // (a fresh 0.10 venue polls within seconds of its first records).
+    void noteRecords(const string& appId) {
+        bool warn = false;
+        {
+            lock_guard<mutex> lock(mutex_);
+            auto& a = apps[appId];
+            if (a.lastPoll != chrono::steady_clock::time_point{} || a.oldWarned) return;
+            auto now = chrono::steady_clock::now();
+            if (a.firstRecords == chrono::steady_clock::time_point{}) a.firstRecords = now;
+            else if (now - a.firstRecords > chrono::seconds(30)) warn = a.oldWarned = true;
+        }
+        if (warn)
+            logWarning("anchorbolt") << "'" << appId << "' sends records but never polls the "
+                                        "command channel: its `anchorbolt start` is older than 0.10.0, "
+                                        "so remote commands and live view are off for it (update "
+                                        "anchorbolt on that machine)";
+    }
+
+    string newId() { return epoch + "-" + to_string(nextSeq++); }
+
+    // Send a command to the app's venue and wait for its result. The one path
+    // every command takes: actions outside --allow-commands stop here. Reboot
+    // answers only after the venue stopped the app and ran the reboot command,
+    // so it waits longer.
     Json command(const string& appId, Json cmd, int timeoutSec = 0) {
         string action = cmd.is_object() ? jsafe::str(cmd, "action") : "";
         if (!commandAllowed(action)) {
@@ -1095,34 +1139,162 @@ struct AgentChannel {
                         {"error", group.empty() ? "unknown action '" + action + "'"
                                                 : commandRefusal(group)}};
         }
-        if (timeoutSec <= 0) timeoutSec = action == "reboot" ? 45 : 15;
-        int clientId = -1;
-        uint64_t id = 0;
+        if (timeoutSec <= 0) timeoutSec = action == "reboot" ? 45 : 20;
+        if (!live(appId)) return Json{{"ok", false}, {"error", "agent not connected"}};
         auto prom = make_shared<promise<Json>>();
+        string id;
         {
             lock_guard<mutex> lock(mutex_);
-            auto it = byApp.find(appId);
-            if (it == byApp.end()) {
-                return Json{{"ok", false}, {"error", "agent not connected"}};
-            }
-            clientId = it->second;
-            id = nextCmdId++;
-            pending[id] = PendingCmd{prom, clientId};
-        }
-        cmd["type"] = "cmd";
-        cmd["id"] = id;
-        if (!hub.sendText(clientId, cmd.dump())) {
-            lock_guard<mutex> lock(mutex_);
-            pending.erase(id);
-            return Json{{"ok", false}, {"error", "agent send failed"}};
+            Entry e;
+            e.id = id = newId();
+            cmd["id"] = id;
+            e.cmd = std::move(cmd);
+            e.action = action;
+            e.expires = chrono::steady_clock::now() + chrono::seconds(timeoutSec);
+            e.prom = prom;
+            apps[appId].outbox.push_back(std::move(e));
         }
         auto fut = prom->get_future();
         if (fut.wait_for(chrono::seconds(timeoutSec)) != future_status::ready) {
             lock_guard<mutex> lock(mutex_);
-            pending.erase(id);
+            auto& box = apps[appId].outbox;
+            for (auto it = box.begin(); it != box.end(); ++it)
+                if (it->id == id) { box.erase(it); break; }
             return Json{{"ok", false}, {"error", "agent reply timed out"}};
         }
         return fut.get();
+    }
+
+    // Live-view input (mouse / key tool calls): queued for the venue, not
+    // waited on. A move that follows a not-yet-delivered move of the same
+    // kind replaces it, so a fast drag cannot build a backlog.
+    Json input(const string& appId, const vector<pair<string, Json>>& calls) {
+        if (!commandAllowed("call")) return Json{{"ok", false}, {"error", commandRefusal("call")}};
+        if (!live(appId)) return Json{{"ok", false}, {"error", "agent not connected"}};
+        lock_guard<mutex> lock(mutex_);
+        auto& box = apps[appId].outbox;
+        auto now = chrono::steady_clock::now();
+        for (auto& [tool, args] : calls) {
+            if (tool == "tc_mouse_move" && !box.empty()) {
+                Entry& last = box.back();
+                if (!last.prom && last.run.empty() &&
+                    jsafe::str(last.cmd, "tool") == "tc_mouse_move" &&
+                    jsafe::object(last.cmd, "args").value("button", Json()) ==
+                        (args.is_object() ? args.value("button", Json()) : Json())) {
+                    last.cmd["args"] = args;
+                    last.expires = now + chrono::seconds(kInputExpireSec);
+                    continue;
+                }
+            }
+            size_t inputs = 0;
+            for (auto& e : box) if (!e.prom) ++inputs;
+            if (inputs >= kMaxInputs) {
+                // Full: drop the oldest undelivered move, else refuse this one.
+                auto it = find_if(box.begin(), box.end(), [](const Entry& e) {
+                    return !e.prom && e.run.empty() && jsafe::str(e.cmd, "tool") == "tc_mouse_move";
+                });
+                if (it == box.end()) return Json{{"ok", false}, {"error", "input queue full"}};
+                box.erase(it);
+            }
+            Entry e;
+            e.id = newId();
+            e.action = "call";
+            e.cmd = Json{{"id", e.id}, {"action", "call"}, {"tool", tool}, {"args", args},
+                         {"reply", false}};
+            e.expires = now + chrono::seconds(kInputExpireSec);
+            box.push_back(std::move(e));
+        }
+        return Json{{"ok", true}};
+    }
+
+    // One venue request (control poll or live frame): settle its acks and
+    // results, answer commands handed to an earlier run, and return the
+    // commands for this run. boot = the venue machine's boot time (0 = not
+    // sent); agent = its version ("" = not sent).
+    Json poll(const string& appId, const string& run, int64_t boot, const string& agent,
+              const vector<string>& acks, const Json& results) {
+        vector<pair<shared_ptr<promise<Json>>, Json>> answers;   // set outside the lock
+        Json cmds = Json::array();
+        {
+            lock_guard<mutex> lock(mutex_);
+            auto& a = apps[appId];
+            auto now = chrono::steady_clock::now();
+            a.lastPoll = now;
+            if (!agent.empty()) a.agent = agent;
+            if (!run.empty() && run != a.run) {
+                a.run = run;
+                if (boot > 0) a.boot = boot;
+            } else if (boot > 0) {
+                a.boot = boot;
+            }
+            auto& box = a.outbox;
+            for (auto it = box.begin(); it != box.end();) {
+                Entry& e = *it;
+                bool drop = false;
+                if (now > e.expires && !e.prom) drop = true;
+                // Handed to another run and still unanswered: never resent.
+                else if (!run.empty() && !e.run.empty() && e.run != run) {
+                    if (e.prom) {
+                        Json r;
+                        if (e.action == "reboot" && boot > 0 && e.runBoot > 0) {
+                            // Skew-free: both boot times come from the venue's clock.
+                            if (boot > e.runBoot + 30)
+                                r = Json{{"ok", true}, {"result", {{"message",
+                                    "the machine rebooted (its own answer did not arrive)"}}}};
+                            else
+                                r = Json{{"ok", false}, {"error",
+                                    "the venue's anchorbolt restarted, but the machine did not reboot"}};
+                        } else {
+                            r = Json{{"ok", false}, {"error",
+                                "the venue's anchorbolt restarted before answering; "
+                                "the command was not sent again"}};
+                        }
+                        answers.emplace_back(e.prom, r);
+                    }
+                    drop = true;
+                }
+                if (drop) it = box.erase(it);
+                else ++it;
+            }
+            if (results.is_array()) {
+                for (auto& r : results) {
+                    if (!r.is_object()) continue;
+                    string id = jsafe::str(r, "id");
+                    for (auto it = box.begin(); it != box.end(); ++it) {
+                        if (it->id != id) continue;
+                        if (it->prom) {
+                            Json m = r;
+                            m.erase("id");
+                            answers.emplace_back(it->prom, m);
+                        }
+                        box.erase(it);
+                        break;
+                    }
+                }
+            }
+            for (auto& id : acks) {
+                for (auto it = box.begin(); it != box.end(); ++it) {
+                    if (it->id != id) continue;
+                    if (it->prom) it->acked = true;
+                    else box.erase(it);   // input: nothing more to wait for
+                    break;
+                }
+            }
+            for (auto& e : box) {
+                if ((int)cmds.size() >= control::kMaxCmdsPerReply) break;
+                if (e.acked || run.empty()) continue;
+                if (!e.run.empty() && e.run != run) continue;
+                if (e.run.empty()) {
+                    e.run = run;
+                    e.runBoot = a.boot;
+                }
+                cmds.push_back(e.cmd);
+            }
+        }
+        for (auto& [p, r] : answers) {
+            try { p->set_value(r); } catch (...) {}
+        }
+        return cmds;
     }
 };
 
@@ -1364,7 +1536,13 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
             return args[++i];
         };
         if      (a == "--port")              { auto v = next("--port"); if (!v) return false; opt.port = stoi(*v); }
-        else if (a == "--ws-port")           { auto v = next("--ws-port"); if (!v) return false; opt.wsPort = stoi(*v); }
+        else if (a == "--ws-port")           {
+            // 0.9.x: the WebSocket hub's port. Gone in 0.10.0 (commands ride
+            // HTTP); accepted and ignored so an old service file still starts.
+            auto v = next("--ws-port"); if (!v) return false;
+            cerr << "anchorbolt serve: --ws-port is ignored (0.10.0 has no WebSocket hub;"
+                    " venues reach commands over the HTTP port)" << endl;
+        }
         else if (a == "--data")              { auto v = next("--data"); if (!v) return false; opt.dataDir = *v; }
         else if (a == "--keep-days")         { auto v = next("--keep-days"); if (!v) return false; opt.keepDays = stoi(*v); }
         else if (a == "--auto-approve")      { opt.autoApprove = true; }
@@ -1404,7 +1582,7 @@ string dumpSafeS(const Json& j) {
 // HTTP transport as TrussC apps), so an AI assistant can investigate "the
 // Osaka piece crashed last night" end-to-end: search logs, pull screenshot
 // history, check health series, and — with the operator role — restart the
-// app or call its own MCP tools through the WS passthrough. Auth: Bearer
+// app or call its own MCP tools through the command channel. Auth: Bearer
 // operator token (viewer = read-only tools, operator+ = restart/app_call);
 // open mode when no operators are registered.
 
@@ -1659,7 +1837,7 @@ Json fleetToolsList() {
     Json appArg = Json{{"app", {{"type", "string"}, {"description", "App id as shown by list_apps"}}}};
     Json tools = Json::array();
     tools.push_back(tool("list_apps",
-        "All apps this fleet server knows: id, live (agent WS connected), seconds since the venue last reported, unacked incident count, and the latest health snapshot (fps, uptime, memory, git commit).",
+        "All apps this fleet server knows: id, live (venue reachable for commands), seconds since the venue last reported, unacked incident count, and the latest health snapshot (fps, uptime, memory, git commit).",
         Json::object(), Json::array()));
     tools.push_back(tool("search_logs",
         "Case-insensitive substring search over an app's stored log lines (app log + supervisor events), newest day first. Great for 'what happened last night': try queries like ERROR, unresponsive, restarting, [update].",
@@ -2992,7 +3170,7 @@ async function renderDetail() {
   dg.hidden = !app.group;
   if (app.group) dg.textContent = '[' + app.group + ']';
   // The action buttons ride the command channel, so they only make sense when
-  // the agent's WS is connected and the operator can act. Update/Rollback show
+  // the venue polls it and the operator can act. Update/Rollback show
   // only if the app allows update (it advertises this), Reboot only if the
   // venue allows it; Restart is there for an operator. All of them only if
   // this server sends that command. Viewers get no action row.
@@ -3125,6 +3303,14 @@ async function sendCommand(id, body) {
   } catch {
     return { ok: false, error: 'server unreachable' };
   }
+}
+
+// Live-view input: queued on the server and not waited on (fire and forget;
+// it lands with the venue's next live frame).
+function sendInput(id, body) {
+  fetch('/api/input/' + encodeURIComponent(id), {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+  }).catch(() => {});
 }
 
 document.getElementById('dRestart').addEventListener('click', async () => {
@@ -3310,7 +3496,7 @@ function stopLiveView() {
 }
 
 // Swap src each tick; schedule the next swap only on load/error so a slow
-// frame can't pile up requests. The agent auto-stops 10s after these polls
+// frame can't pile up requests. The stream stops ~5s after these polls
 // cease, so leaving the view IS the stop signal.
 function pollLiveFrame() {
   if (!liveOn || !detailId) return;
@@ -3365,8 +3551,8 @@ liveImg.addEventListener('pointerdown', e => {
                pressSent: false, button: tcButton(e.button),
                pointerId: e.pointerId };
 });
-// Throttled to 50ms. Unthrottled, a fast drag flooded the command channel
-// (one HTTP POST per event) and stalled the live-view IMG refresh.
+// Throttled to 50ms. Unthrottled, a fast drag floods the server with one
+// HTTP POST per event and stalls the live-view IMG refresh.
 let lastDragSent = 0;
 liveImg.addEventListener('pointermove', e => {
   if (!liveDown || e.pointerId !== liveDown.pointerId) return;
@@ -3375,7 +3561,7 @@ liveImg.addEventListener('pointermove', e => {
     // (press at the origin, then move); a still press+release stays a click.
     if (Math.abs(e.clientX - liveDown.sx) < 3 && Math.abs(e.clientY - liveDown.sy) < 3) return;
     liveDown.pressSent = true;
-    sendCommand(detailId, { action: 'call', tool: 'tc_mouse_press',
+    sendInput(detailId, { tool: 'tc_mouse_press',
                             args: { x: liveDown.start.x, y: liveDown.start.y, button: liveDown.button } });
   }
   const now = Date.now();
@@ -3384,12 +3570,11 @@ liveImg.addEventListener('pointermove', e => {
   const p = liveToApp(e);
   // button on tc_mouse_move promotes it to a drag on the app side; without it,
   // the app's mouseDragged handler never fires (only mouseMoved does).
-  sendCommand(detailId, { action: 'call', tool: 'tc_mouse_move',
+  sendInput(detailId, { tool: 'tc_mouse_move',
                           args: { x: p.x, y: p.y, button: liveDown.button } });
 });
 // Hover passthrough: mouse/pen movement without a button. Throttled to ~20/s
-// — the command channel is one HTTP POST per event, so unthrottled hover
-// would flood it. Touch has no true hover; drags are handled above and
+// — each event is one HTTP POST, so unthrottled hover would flood the server. Touch has no true hover; drags are handled above and
 // non-drag touch movement doesn't fire pointermove.
 let lastHoverSent = 0;
 liveImg.addEventListener('pointermove', e => {
@@ -3398,7 +3583,7 @@ liveImg.addEventListener('pointermove', e => {
   if (now - lastHoverSent < 50) return;
   lastHoverSent = now;
   const p = liveToApp(e);
-  sendCommand(detailId, { action: 'call', tool: 'tc_mouse_move', args: { x: p.x, y: p.y } });
+  sendInput(detailId, { tool: 'tc_mouse_move', args: { x: p.x, y: p.y } });
 });
 
 function endPointer(e) {
@@ -3407,10 +3592,10 @@ function endPointer(e) {
   liveDown = null;
   if (down.pressSent) {
     const p = liveToApp(e);
-    sendCommand(detailId, { action: 'call', tool: 'tc_mouse_release',
+    sendInput(detailId, { tool: 'tc_mouse_release',
                             args: { x: p.x, y: p.y, button: down.button } });
   } else {
-    sendCommand(detailId, { action: 'call', tool: 'tc_mouse_click',
+    sendInput(detailId, { tool: 'tc_mouse_click',
                             args: { x: down.start.x, y: down.start.y, button: down.button } });
   }
 }
@@ -3436,7 +3621,7 @@ liveImg.addEventListener('keydown', e => {
   if (code == null) return;
   e.preventDefault();
   e.stopPropagation();
-  sendCommand(detailId, { action: 'call', tool: 'tc_key_press', args: { key: code } });
+  sendInput(detailId, { tool: 'tc_key_press', args: { key: code } });
 });
 liveImg.addEventListener('keyup', e => {
   if (!ctlOn()) return;
@@ -3444,7 +3629,7 @@ liveImg.addEventListener('keyup', e => {
   if (code == null) return;
   e.preventDefault();
   e.stopPropagation();
-  sendCommand(detailId, { action: 'call', tool: 'tc_key_release', args: { key: code } });
+  sendInput(detailId, { tool: 'tc_key_release', args: { key: code } });
 });
 
 )HTML"
@@ -4214,7 +4399,6 @@ int cmdServe(const vector<string>& args) {
             return 1;
         }
     }
-    if (opt.wsPort == 0) opt.wsPort = opt.port + 1;
 #ifndef _WIN32
     umask(077);   // new data files (registries, logs, images) are owner-only
 #endif
@@ -4228,7 +4412,7 @@ int cmdServe(const vector<string>& args) {
         return 1;
     }
 
-    // Agent authentication: every ingest request and WS hello must present a
+    // Agent authentication: every ingest and command-channel request must present a
     // valid token for its app id. Secure by default — an app reaches the fleet
     // only with a token minted here (via `token agent new` or a pairing code);
     // there is no open mode, so knowing the URL alone gets you nothing.
@@ -4306,101 +4490,12 @@ int cmdServe(const vector<string>& args) {
         return opSeesApp(currentOp(req), dataDir.string(), appId);
     };
 
-    // WS hub: agents say hello {type, app, token}; replies to commands come
-    // back as {type:"result", id, ...}. Callbacks run on socket threads.
-    g_agents.hub.onMessage = [dataDir](int clientId, const string& text) {
-        // Peer-controlled input: every field is read type-safely, and any
-        // failure drops just this message (WsHub also guards the call).
-        try {
-            Json m = Json::parse(text, nullptr, false);
-            if (!m.is_object()) return;
-            string type = jsafe::str(m, "type");
-            if (type == "hello") {
-                string app = jsafe::str(m, "app");
-                string tok = jsafe::str(m, "token");
-                string d = dataDir.string();
-                if (!validAppId(app) || !token::verify(d, app, tok)) {
-                    g_agents.hub.sendText(clientId, Json({{"type", "error"},
-                                                          {"error", "auth failed"}}).dump());
-                    g_agents.hub.closeClient(clientId);
-                    logWarning("anchorbolt") << "agent hello rejected (app '" << app << "')";
-                    return;
-                }
-                g_agents.hub.markVerified(clientId);
-                lock_guard<mutex> lock(g_agents.mutex_);
-                // A reconnect replaces any stale mapping.
-                if (auto old = g_agents.byApp.find(app); old != g_agents.byApp.end()) {
-                    g_agents.byClient.erase(old->second);
-                }
-                g_agents.byApp[app] = clientId;
-                g_agents.byClient[clientId] = app;
-                logNotice("anchorbolt") << "agent connected: " << app;
-            } else if (type == "result") {
-                uint64_t id = jsafe::u64(m, "id");
-                shared_ptr<promise<Json>> prom;
-                {
-                    lock_guard<mutex> lock(g_agents.mutex_);
-                    auto it = g_agents.pending.find(id);
-                    if (it == g_agents.pending.end()) return;
-                    // Only the client the command was sent to may answer it.
-                    if (it->second.clientId != clientId) {
-                        logWarning("anchorbolt") << "ws: ignored a result from client " << clientId
-                                                 << " for a command sent to another client";
-                        return;
-                    }
-                    prom = it->second.prom;
-                    g_agents.pending.erase(it);
-                }
-                m.erase("type");
-                m.erase("id");
-                prom->set_value(m);
-            } else if (type == "frame") {
-                // Live view frame: base64 JPEG. Text (not a binary WS frame)
-                // because WsHub only decodes text and the agent's WS client emits a
-                // TEXT opcode even for binary payloads — base64 keeps it honest and
-                // costs nothing extra (the screenshot tool already produced base64).
-                string data = jsafe::str(m, "data");
-                if (data.empty()) return;
-                string app;
-                {
-                    lock_guard<mutex> lock(g_agents.mutex_);
-                    auto it = g_agents.byClient.find(clientId);
-                    if (it == g_agents.byClient.end()) return;
-                    app = it->second;
-                }
-                auto jpg = b64decode(data);
-                if (jpg.empty()) return;
-                lock_guard<mutex> lock(g_appsMutex);
-                auto& st = g_apps[app];
-                st.liveFrame = std::move(jpg);
-                st.liveSeq++;
-                st.liveAt = chrono::steady_clock::now();
-            }
-        } catch (const exception& e) {
-            logWarning("anchorbolt") << "ws message ignored: " << e.what();
-        } catch (...) {
-            logWarning("anchorbolt") << "ws message ignored";
-        }
-    };
-    g_agents.hub.onClosed = [](int clientId) {
-        lock_guard<mutex> lock(g_agents.mutex_);
-        auto it = g_agents.byClient.find(clientId);
-        if (it == g_agents.byClient.end()) return;
-        logNotice("anchorbolt") << "agent disconnected: " << it->second;
-        g_agents.byApp.erase(it->second);
-        g_agents.byClient.erase(it);
-    };
-    if (!g_agents.hub.start(opt.wsPort, opt.bindAddr)) {
-        cerr << "anchorbolt serve: failed to listen on ws port " << opt.wsPort << "\n"
-             << "If the port looks free, on Windows it may sit inside a reserved\n"
-             << "range (Hyper-V/WSL2 exclusions). Check with:\n"
-             << "  netsh interface ipv4 show excludedportrange protocol=tcp\n"
-             << "and pick a port outside those ranges with --port (ws = port+1)." << endl;
-        return 1;
-    }
-
     httplib::Server svr;
     svr.set_payload_max_length(kMaxPayloadBytes);
+    // Below the venues' 3 s idle control poll: an idle keep-alive connection
+    // holds a worker thread, so idle polls reconnect while live frames and
+    // 0.5 s fast polls reuse theirs.
+    svr.set_keep_alive_timeout(2);
 
     // Login: token in, HttpOnly cookie out. The dashboard shows an overlay
     // on any 401 and posts here.
@@ -4956,8 +5051,9 @@ int cmdServe(const vector<string>& args) {
             auto op = currentOp(req);
             body["by"] = (op ? op->name : string("open")) + " (dashboard)";
         }
+        markWatched(id);
         Json reply = g_agents.command(id, body);
-        res.set_content(reply.dump(), "application/json");
+        res.set_content(dumpSafeS(reply), "application/json");
     });
 
     svr.Get("/", [](const httplib::Request&, httplib::Response& res) {
@@ -5037,10 +5133,7 @@ int cmdServe(const vector<string>& args) {
             recs.push_back(std::move(in));
         }
         IngestReply r = ingestRecords(dataDir, id, spool, jsafe::u64(body, "from"), sentAt, recs);
-        // Whether we hold the agent's command-channel WS: the records are HTTP,
-        // so they still arrive when the WS is half-open (serve restart, dropped
-        // tunnel) and the agent reconnects on wsConnected=false.
-        r.body["wsConnected"] = g_agents.live(id);
+        g_agents.noteRecords(id);   // a venue that never polls for commands is told about once
         res.status = r.status;
         res.set_content(r.body.dump(), "application/json");
     });
@@ -5072,7 +5165,6 @@ int cmdServe(const vector<string>& args) {
         }
         vector<InRecord> recs{std::move(in)};
         IngestReply r = ingestRecords(dataDir, id, spool, hdrU64(records::kHdrFrom), sentAt, recs);
-        r.body["wsConnected"] = g_agents.live(id);
         res.status = r.status;
         res.set_content(r.body.dump(), "application/json");
     };
@@ -5323,6 +5415,7 @@ int cmdServe(const vector<string>& args) {
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
         if (!appVisible(req, id)) { res.status = 404; return; }
+        markWatched(id);   // the detail view polls this: its venue polls fast meanwhile
         // ?date=YYYY-MM-DD reads a whole day straight from disk (a static view);
         // no date = the live in-memory ring via the ?after= cursor.
         if (req.has_param("date")) {
@@ -5473,7 +5566,7 @@ int cmdServe(const vector<string>& args) {
             string group = (groups.contains(id) && groups[id].is_string())
                                ? groups[id].get<string>() : "";
             if (op && !token::inScope(*op, id, group)) continue;
-            // A provisioned app (agent token / WS connect) can be in the map
+            // A provisioned app (agent token / command poll) can be in the map
             // before its first heartbeat; lastSeen is still zero then, so report
             // it as unreported rather than "last seen <uptime> ago".
             bool reported = st.lastSeen != chrono::steady_clock::time_point{};
@@ -5487,6 +5580,7 @@ int cmdServe(const vector<string>& args) {
                             {"thumbSeq", st.thumbSeq},
                             {"images", images},
                             {"live", g_agents.live(id)},
+                            {"agent", g_agents.agentVersion(id)},
                             {"offline", st.notifiedOffline},
                             {"hidden", st.hidden},
                             {"alerts", st.unackedAlerts},
@@ -5550,11 +5644,11 @@ int cmdServe(const vector<string>& args) {
     });
 
     // Live view: latest frame as image/jpeg, and — with zero explicit
-    // lifecycle — the driver for the stream itself. Each poll that finds no
-    // recent live_start (>5s) fires one at the agent, so the browser polling
-    // this endpoint IS what keeps the agent streaming; stop polling and the
-    // agent's own 10s idle timeout tears it down. 404 when no fresh frame yet
-    // (the very first poll after arming is expected to 404).
+    // lifecycle — the driver for the stream itself. Each poll keeps the app's
+    // liveWantedUntil 5 s ahead; the venue's control and frame replies say
+    // "live" while it is, and null once the browser stopped polling, which
+    // stops the stream. 404 when no fresh frame yet (the very first polls
+    // after arming are expected to 404).
     svr.Get(R"(/api/live/([^/]+))", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
@@ -5565,7 +5659,7 @@ int cmdServe(const vector<string>& args) {
             res.set_content(commandRefusal("live"), "text/plain");
             return;
         }
-        // The venue would refuse live_start anyway; don't ask.
+        // The venue would refuse to stream anyway; don't ask.
         if (appSendsNoImages(id)) {
             res.status = 403;
             res.set_content(kNoScreenshotsMsg, "text/plain");
@@ -5574,27 +5668,19 @@ int cmdServe(const vector<string>& args) {
         auto now = chrono::steady_clock::now();
         vector<unsigned char> frame;
         uint64_t seq = 0;
-        bool needStart = false, known = false;
         {
             lock_guard<mutex> lock(g_appsMutex);
             auto it = g_apps.find(id);
             if (it != g_apps.end()) {
-                known = true;
                 auto& st = it->second;
-                if (now - st.lastLiveStart > chrono::seconds(5)) {
-                    st.lastLiveStart = now;
-                    needStart = true;
-                }
+                st.liveWantedUntil = now + chrono::seconds(kLiveWantedSec);
+                st.watchedUntil = now + chrono::seconds(kWatchedSec);
                 if (!st.liveFrame.empty() && now - st.liveAt <= chrono::seconds(5)) {
                     frame = st.liveFrame;   // copy out; don't hold the lock over the send
                     seq = st.liveSeq;
                 }
             }
         }
-        // Re-arm outside g_appsMutex — command() takes g_agents.mutex_ and
-        // blocks on the agent's reply (live_start answers immediately; the 3s
-        // is only a safety cap).
-        if (needStart && known) g_agents.command(id, Json{{"action", "live_start"}}, 3);
         if (frame.empty()) {
             res.status = 404;
             res.set_content("no live frame", "text/plain");
@@ -5602,6 +5688,140 @@ int cmdServe(const vector<string>& args) {
         }
         res.set_header("X-Live-Seq", to_string(seq));
         res.set_content((const char*)frame.data(), frame.size(), "image/jpeg");
+    });
+
+    // What every venue request (control poll, live frame) gets back: the
+    // commands for its run, whether to stream live (and how), and how soon to
+    // poll again (fast while an operator has the app's detail view open).
+    auto venueReply = [](const string& id, Json cmds) {
+        bool live = false, watched = false;
+        bool liveAllowed = commandAllowed("live_start") && !appSendsNoImages(id);
+        {
+            lock_guard<mutex> lock(g_appsMutex);
+            auto it = g_apps.find(id);
+            if (it != g_apps.end()) {
+                auto now = chrono::steady_clock::now();
+                live = liveAllowed && now < it->second.liveWantedUntil;
+                watched = now < it->second.watchedUntil;
+            }
+        }
+        Json r = {{"proto", control::kProto}, {"cmds", std::move(cmds)}, {"live", nullptr},
+                  {"pollMs", watched ? control::kFastPollMs : control::kIdlePollMs}};
+        if (live) r["live"] = {{"fps", 10}, {"width", 960}, {"quality", 60}};
+        return r;
+    };
+
+    // Venue -> server: the command channel poll (Control.h). Carries the
+    // acknowledgements and results of earlier commands; the reply carries the
+    // commands for this run.
+    svr.Post(R"(/api/control/([^/]+))", [authOk, venueReply](const httplib::Request& req, httplib::Response& res) {
+        string id = req.matches[1];
+        if (!validAppId(id)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
+        if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
+        if (!requireJson(req, res)) return;
+        Json body = Json::parse(req.body, nullptr, false);
+        if (!body.is_object()) { res.status = 400; res.set_content("invalid JSON", "text/plain"); return; }
+        if (jsafe::i64(body, "proto") != control::kProto) {
+            res.status = 400;
+            res.set_content("this fleet server takes control protocol " + to_string(control::kProto) +
+                                " only; run the same AnchorBolt version for start and serve\n",
+                            "text/plain");
+            return;
+        }
+        string run = jsafe::str(body, "run");
+        string agent = jsafe::str(body, "agent");
+        if (run.empty() || run.size() > 64 || agent.size() > 32) {
+            res.status = 400;
+            res.set_content("control requests need a run id", "text/plain");
+            return;
+        }
+        vector<string> acks;
+        for (auto& v : jsafe::array(body, "ack")) {
+            if (v.is_string() && acks.size() < 256) acks.push_back(v.get<string>());
+        }
+        Json results = Json::array();
+        for (auto& v : jsafe::array(body, "results")) {
+            if (v.is_object() && results.size() < 64) results.push_back(v);
+        }
+        Json cmds = g_agents.poll(id, run, jsafe::i64(body, "boot"), agent, acks, results);
+        res.set_content(dumpSafeS(venueReply(id, std::move(cmds))), "application/json");
+    });
+
+    // Venue -> server: one live frame as raw JPEG. The reply is the same as a
+    // control poll's, so input lands with the next frame.
+    svr.Post(R"(/api/liveframe/([^/]+))", [authOk, venueReply](const httplib::Request& req, httplib::Response& res) {
+        string id = req.matches[1];
+        if (!validAppId(id)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
+        if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
+        string run = req.get_header_value(control::kHdrRun);
+        if (run.empty() || run.size() > 64) {
+            res.status = 400;
+            res.set_content("live frames need a run id", "text/plain");
+            return;
+        }
+        if (req.body.size() > kMaxImageBytes) {
+            res.status = 413;
+            res.set_content("frame too large", "text/plain");
+            return;
+        }
+        uint64_t no = 0;
+        try { no = stoull(req.get_header_value(control::kHdrFrame)); } catch (...) {}
+        vector<string> acks;
+        {
+            string h = req.get_header_value(control::kHdrAck);
+            stringstream ss(h);
+            string tok;
+            while (getline(ss, tok, ',') && acks.size() < 256)
+                if (!tok.empty()) acks.push_back(tok);
+        }
+        if (!req.body.empty()) {
+            lock_guard<mutex> lock(g_appsMutex);
+            auto it = g_apps.find(id);
+            // Two frames can be in flight: keep only the newest of a run.
+            if (it != g_apps.end() && (it->second.liveRun != run || no > it->second.liveFrameNo)) {
+                auto& st = it->second;
+                st.liveFrame.assign(req.body.begin(), req.body.end());
+                st.liveSeq++;
+                st.liveAt = chrono::steady_clock::now();
+                st.liveRun = run;
+                st.liveFrameNo = no;
+            }
+        }
+        Json cmds = g_agents.poll(id, run, 0, "", acks, Json::array());
+        res.set_content(dumpSafeS(venueReply(id, std::move(cmds))), "application/json");
+    });
+
+    // Dashboard -> venue: live-view input (mouse / key tool calls), queued and
+    // answered at once — a drag sends ~20 of these a second, and waiting on
+    // each would hold a server thread per event. Body {tool, args} or an array.
+    svr.Post(R"(/api/input/([^/]+))", [requireSession, appVisible](const httplib::Request& req, httplib::Response& res) {
+        if (!requireSession(req, res, 2)) return;
+        string id = req.matches[1];
+        if (!validAppId(id)) { res.status = 400; return; }
+        if (!appVisible(req, id)) { res.status = 404; return; }
+        if (!requireJson(req, res)) return;
+        Json body = Json::parse(req.body, nullptr, false);
+        if (body.is_object()) body = Json::array({body});
+        if (!body.is_array() || body.empty() || body.size() > 64) {
+            res.status = 400;
+            res.set_content("expected {tool, args} or an array of them", "text/plain");
+            return;
+        }
+        vector<pair<string, Json>> calls;
+        for (auto& c : body) {
+            string tool = jsafe::str(c, "tool");
+            // Input tools only; anything else goes through /api/command.
+            if (tool.rfind("tc_mouse_", 0) != 0 && tool.rfind("tc_key_", 0) != 0) {
+                res.status = 400;
+                res.set_content("only tc_mouse_* and tc_key_* tools are input", "text/plain");
+                return;
+            }
+            calls.emplace_back(tool, jsafe::object(c, "args"));
+        }
+        markWatched(id);
+        Json r = g_agents.input(id, calls);
+        res.status = r.value("ok", false) ? 202 : 409;
+        res.set_content(r.dump(), "application/json");
     });
 
     signal(SIGINT, onSignal);
@@ -5767,7 +5987,7 @@ int cmdServe(const vector<string>& args) {
 
     logNotice("anchorbolt") << "fleet server on http://"
                             << (opt.bindAddr.empty() ? "localhost" : opt.bindAddr) << ":" << opt.port
-                            << " (ws " << opt.wsPort << ", data " << dataDir.string()
+                            << " (data " << dataDir.string()
                             << (opt.requireAuth ? ", auth required" : "") << ")";
     if (g_allowedGroups.size() < kCommandGroups.size())
         logNotice("anchorbolt") << "commands sent to venues: " << allowedGroupsText()
@@ -5781,8 +6001,7 @@ int cmdServe(const vector<string>& args) {
                                        "who can reach this port (see --require-auth, --bind)";
     }
     // Dual-stack listen: Windows resolves `localhost` to ::1 first, so an
-    // IPv4-only listener made agent POSTs fail silently there (the WS channel
-    // still connected — a confusing half-alive state). "::" with the httplib
+    // IPv4-only listener made agent POSTs fail silently there. "::" with the httplib
     // default v6only=false accepts both stacks; fall back to plain IPv4 on
     // systems without IPv6.
     bool ok;
@@ -5811,7 +6030,6 @@ int cmdServe(const vector<string>& args) {
         if (n) n->flushAndStop();   // queued events still get out on shutdown
     }
     flushAppRegistry(dataDir);   // final snapshot so nothing since the last flush is lost
-    g_agents.hub.stop();
 
     if (!ok && !stoppedBySignal) {
         cerr << "anchorbolt serve: failed to listen on port " << opt.port << "\n"
@@ -5829,7 +6047,7 @@ int cmdServe(const vector<string>& args) {
 // `anchorbolt approvals` — server-machine CLI over the same data directory.
 // list reads approvals.json; approve/deny drop a one-file-per-decision intent
 // under approval-decisions/ that the running serve's sweeper applies (so the
-// execution — which needs the agent WS — always happens inside serve), then
+// execution — which needs the command channel — always happens inside serve), then
 // poll for the outcome. Ids accept unique prefixes ("ap-3f" or just "3f");
 // with exactly one pending entry the id can be omitted entirely.
 int cmdApprovals(const std::vector<std::string>& args) {

@@ -1,9 +1,7 @@
 #pragma once
 
-// Compact SHA-1 / SHA-256, public-domain-style implementations vendored for
-// anchorbolt: SHA-1 feeds the WebSocket handshake (Sec-WebSocket-Accept is
-// fixed to SHA-1 by RFC 6455 — not a security use), SHA-256 hashes agent
-// tokens at rest.
+// Compact SHA-256, a public-domain-style implementation vendored for
+// anchorbolt: it hashes agent tokens at rest.
 
 #include <cstdint>
 #include <cstring>
@@ -11,52 +9,6 @@
 #include <vector>
 
 namespace sha {
-
-// ---------------------------------------------------------------------------
-// SHA-1 (RFC 3174) — returns 20 raw bytes
-// ---------------------------------------------------------------------------
-inline std::vector<uint8_t> sha1(const void* data, size_t len) {
-    uint32_t h[5] = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
-    const uint8_t* p = static_cast<const uint8_t*>(data);
-
-    std::vector<uint8_t> msg(p, p + len);
-    uint64_t bitLen = (uint64_t)len * 8;
-    msg.push_back(0x80);
-    while (msg.size() % 64 != 56) msg.push_back(0);
-    for (int i = 7; i >= 0; --i) msg.push_back((uint8_t)(bitLen >> (i * 8)));
-
-    auto rol = [](uint32_t v, int s) { return (v << s) | (v >> (32 - s)); };
-
-    for (size_t chunk = 0; chunk < msg.size(); chunk += 64) {
-        uint32_t w[80];
-        for (int i = 0; i < 16; ++i) {
-            w[i] = (uint32_t)msg[chunk + i * 4] << 24 | (uint32_t)msg[chunk + i * 4 + 1] << 16
-                 | (uint32_t)msg[chunk + i * 4 + 2] << 8 | (uint32_t)msg[chunk + i * 4 + 3];
-        }
-        for (int i = 16; i < 80; ++i) w[i] = rol(w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16], 1);
-
-        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
-        for (int i = 0; i < 80; ++i) {
-            uint32_t f, k;
-            if      (i < 20) { f = (b & c) | (~b & d);          k = 0x5A827999; }
-            else if (i < 40) { f = b ^ c ^ d;                   k = 0x6ED9EBA1; }
-            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
-            else             { f = b ^ c ^ d;                   k = 0xCA62C1D6; }
-            uint32_t t = rol(a, 5) + f + e + k + w[i];
-            e = d; d = c; c = rol(b, 30); b = a; a = t;
-        }
-        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
-    }
-
-    std::vector<uint8_t> out(20);
-    for (int i = 0; i < 5; ++i) {
-        out[i * 4]     = (uint8_t)(h[i] >> 24);
-        out[i * 4 + 1] = (uint8_t)(h[i] >> 16);
-        out[i * 4 + 2] = (uint8_t)(h[i] >> 8);
-        out[i * 4 + 3] = (uint8_t)(h[i]);
-    }
-    return out;
-}
 
 // ---------------------------------------------------------------------------
 // SHA-256 (FIPS 180-4) — returns lowercase hex string
