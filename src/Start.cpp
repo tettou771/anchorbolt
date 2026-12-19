@@ -18,6 +18,7 @@
 #include "Autostart.h"
 #include "Control.h"
 #include "Version.h"
+#include "Token.h"
 
 #include <TrussC.h>
 #include <impl/httplib.h>   // localhost MCP calls only (plain http)
@@ -57,6 +58,8 @@ static const char* const kAppMcpHost = "127.0.0.1";
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <sddl.h>
+#pragma comment(lib, "advapi32.lib")
 #else
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -118,6 +121,9 @@ struct StartOptions {
                                  // no flag — a tool exists only if the app
                                  // registered it (setToolLevel(Control)).
     bool   denyReboot = false;   // opt out of the remote machine reboot
+    bool   mcpToken = false;     // --mcp-token: a random TRUSSC_MCP_TOKEN per app
+                                 // launch; every request to the app's MCP
+                                 // server carries it as a Bearer token
     bool   noScreenshots = false; // --no-screenshots: this venue sends no images
                                   // at all — no thumbnails / status images, live
                                   // view and relayed image tool calls refused.
@@ -162,13 +168,53 @@ void sleepChecked(double sec) {
     }
 }
 
+// The Bearer token every request to the app's MCP server carries ("" = none):
+// the per-launch --mcp-token, or a TRUSSC_MCP_TOKEN start itself inherited
+// (the app inherits it too). Set before each launch; read by every caller
+// (supervision loop, live view, command channel).
+mutex g_appMcpTokenMutex;
+string g_appMcpToken;
+atomic<bool> g_appMcp401Logged{false};   // one 401 line per app launch
+
+void setAppMcpToken(const string& tok) {
+    lock_guard<mutex> lock(g_appMcpTokenMutex);
+    g_appMcpToken = tok;
+    g_appMcp401Logged = false;
+}
+
+string appMcpToken() {
+    lock_guard<mutex> lock(g_appMcpTokenMutex);
+    return g_appMcpToken;
+}
+
+// POST /mcp with the app MCP token, if any. A 401 means the app wants a
+// token start does not have (or not this one); say so once per launch,
+// since the caller only sees a failed request (a missed health poll).
+httplib::Result postMcp(httplib::Client& cli, const string& body) {
+    string tok = appMcpToken();
+    httplib::Headers headers;
+    if (!tok.empty()) headers.emplace("Authorization", "Bearer " + tok);
+    auto res = cli.Post("/mcp", headers, body, "application/json");
+    if (res && res->status == 401 && !g_appMcp401Logged.exchange(true)) {
+        if (tok.empty()) {
+            logError("anchorbolt") << "the app's MCP server answered 401: it requires a token"
+                                      " start does not have. Set TRUSSC_MCP_TOKEN in start's"
+                                      " environment to the app's token, or use --mcp-token";
+        } else {
+            logError("anchorbolt") << "the app's MCP server answered 401: it does not accept"
+                                      " start's token (does the app set its own token in code?)";
+        }
+    }
+    return res;
+}
+
 // Raw JSON-RPC call, returns the "result" object (used for tools/list).
 optional<Json> callRpc(httplib::Client& cli, const string& method) {
     Json req = {{"jsonrpc", "2.0"},
                 {"id", 1},
                 {"method", method},
                 {"params", Json::object()}};
-    auto res = cli.Post("/mcp", req.dump(), "application/json");
+    auto res = postMcp(cli, req.dump());
     if (!res || res->status != 200) return nullopt;
     try {
         return Json::parse(res->body).at("result");
@@ -196,7 +242,7 @@ ToolReply callToolOnce(httplib::Client& cli, const string& name, const Json& arg
                 {"id", 1},
                 {"method", "tools/call"},
                 {"params", {{"name", name}, {"arguments", arguments}}}};
-    auto res = cli.Post("/mcp", req.dump(), "application/json");
+    auto res = postMcp(cli, req.dump());
     if (!res || res->status != 200) return reply;
     try {
         Json result = Json::parse(res->body).at("result");
@@ -3574,6 +3620,7 @@ bool parseArgs(const vector<string>& args, StartOptions& opt) {
         else if (a == "--deny-update")   { opt.denyUpdate = true; }
         else if (a == "--deny-reboot")   { opt.denyReboot = true; }
         else if (a == "--no-screenshots") { opt.noScreenshots = true; }
+        else if (a == "--mcp-token")     { opt.mcpToken = true; }
         else if (a == "--thumb-interval") { auto v = next("--thumb-interval"); if (!v) return false; opt.thumbIntervalSec = stoi(*v); }
         else if (a == "--thumb-width")    { auto v = next("--thumb-width");    if (!v) return false; opt.thumbWidth = stoi(*v); }
         else if (a == "--thumb-quality")  { auto v = next("--thumb-quality");  if (!v) return false; opt.thumbQuality = stoi(*v); }
@@ -3717,6 +3764,7 @@ bool loadConfig(const fs::path& path, StartOptions& opt) {
     opt.denyReboot   = c.value("denyReboot", opt.denyReboot);
     opt.noScreenshots = c.value("noScreenshots", opt.noScreenshots);
     opt.noDisk    = c.value("noDisk", opt.noDisk);
+    opt.mcpToken  = c.value("mcpToken", opt.mcpToken);
     if (c.contains("update") && c["update"].is_array()) {
         opt.updateCmds.clear();
         for (auto& u : c["update"]) opt.updateCmds.push_back(u.get<string>());
@@ -4139,11 +4187,54 @@ bool lockSupervisor(const fs::path& lockFile, string& holder) {
 #endif
 }
 
+// Write a secret file readable by its owner only, atomically (temp file +
+// rename), owner-only from creation on: POSIX mode 0600 (fileutil::writeAtomic),
+// Windows a protected DACL that grants only the owner (the Windows equivalent
+// of 0600; nothing is inherited from the directory).
+bool writeOwnerOnly(const fs::path& target, const string& data) {
+    error_code ec;
+    fs::create_directories(target.parent_path(), ec);
+#ifdef _WIN32
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;OW)", SDDL_REVISION_1,
+                                                              &sd, nullptr))
+        return false;
+    SECURITY_ATTRIBUTES sa{(DWORD)sizeof(sa), sd, FALSE};
+    fs::path tmp = target;
+    tmp += L"." + to_wstring(GetCurrentProcessId()) + L".tmp";
+    // CREATE_NEW: an existing file would keep its own DACL (a leftover temp
+    // file from a crashed run is removed first).
+    DeleteFileW(tmp.wstring().c_str());
+    HANDLE h = CreateFileW(tmp.wstring().c_str(), GENERIC_WRITE, 0, &sa, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    LocalFree(sd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    size_t done = 0;
+    while (done < data.size()) {
+        DWORD n = 0;
+        if (!WriteFile(h, data.data() + done, (DWORD)(data.size() - done), &n, nullptr) || n == 0) {
+            ok = false;
+            break;
+        }
+        done += n;
+    }
+    if (!CloseHandle(h)) ok = false;
+    if (ok) ok = MoveFileExW(tmp.wstring().c_str(), target.wstring().c_str(),
+                             MOVEFILE_REPLACE_EXISTING) != 0;
+    if (!ok) DeleteFileW(tmp.wstring().c_str());
+    return ok;
+#else
+    return fileutil::writeAtomic(target, data);
+#endif
+}
+
 // --- child process control (platform layer) -----------------------------------
 // Proc + spawnApp / pollExit / terminateApp / closeProc. The supervision loop
 // only sees these five names; everything OS-specific lives here.
 //
-// With an empty log file the app gets TRUSSC_LOG_FILE="" (no log file). If the
+// With an empty log file the app gets TRUSSC_LOG_FILE="" (no log file). A
+// non-empty mcpToken is set as TRUSSC_MCP_TOKEN (--mcp-token). If the
 // store captures app output (--no-disk with a server), the app's stdout and
 // stderr go into a pipe that a detached reader thread hands to the store
 // until the app (and anything it started) has closed it.
@@ -4173,11 +4264,15 @@ struct Proc {
 // on the venue machine if anchorbolt itself is killed.
 // Output capture: the pipe's write end is the only handle the child inherits
 // (PROC_THREAD_ATTRIBUTE_HANDLE_LIST), so no socket or lock of ours leaks in.
-Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* capture) {
+Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* capture,
+              const string& mcpToken) {
     Proc p;
     _putenv_s("TRUSSC_MCP", "1");
     _putenv_s("TRUSSC_MCP_PORT", to_string(opt.port).c_str());
     _putenv_s("TRUSSC_LOG_FILE", logFile.c_str());   // "" removes it: no log file
+    // --mcp-token: this launch's token. Otherwise the variable is left as is
+    // (an inherited one reaches the app unchanged).
+    if (!mcpToken.empty()) _putenv_s("TRUSSC_MCP_TOKEN", mcpToken.c_str());
     string cmdLine = "\"" + opt.runPath + "\"";
     for (const auto& a : opt.appArgs) cmdLine += " \"" + a + "\"";
     vector<char> cl(cmdLine.begin(), cmdLine.end());
@@ -4313,7 +4408,8 @@ struct Proc {
 // launches gets back the one it was started under.
 mode_t g_inheritedUmask = 022;
 
-Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* capture) {
+Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* capture,
+              const string& mcpToken) {
     int pfd[2] = {-1, -1};
     if (capture && capture->capturesAppOutput()) {
         // CLOEXEC on both ends: only the child's dup2'd stdout/stderr keep the
@@ -4355,6 +4451,8 @@ Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* captur
         setenv("TRUSSC_MCP", "1", 1);
         setenv("TRUSSC_MCP_PORT", to_string(opt.port).c_str(), 1);
         setenv("TRUSSC_LOG_FILE", logFile.c_str(), 1);   // "" = no log file
+        // --mcp-token: this launch's token (else an inherited one passes through)
+        if (!mcpToken.empty()) setenv("TRUSSC_MCP_TOKEN", mcpToken.c_str(), 1);
         vector<char*> argv;
         argv.push_back(const_cast<char*>(opt.runPath.c_str()));
         for (const auto& a : opt.appArgs) argv.push_back(const_cast<char*>(a.c_str()));
@@ -4477,6 +4575,14 @@ static void printConfigTemplate() {
         "  // the fleet server is kept. log.dir / log.keepDays are refused with it.\n"
         "  // \"noDisk\": false,\n"
         "\n"
+        "  // mcpToken true = a random TRUSSC_MCP_TOKEN for each app launch; start sends\n"
+        "  // it on every request to the app's MCP server. It keeps out processes of\n"
+        "  // OTHER OS users on this machine (worth it on a PC shared by several users);\n"
+        "  // processes of the same user can read it anyway. Needs TrussC with\n"
+        "  // TRUSSC_MCP_TOKEN support; older apps ignore it. For connecting by hand the\n"
+        "  // token is in the owner-only file mcp-token next to the supervisor lock.\n"
+        "  // \"mcpToken\": false,\n"
+        "\n"
         "  // Restart the app if it stops answering the health check for this long, in\n"
         "  // seconds (0 = only restart when the process actually exits).\n"
         "  \"watchdogTimeout\": 10,\n"
@@ -4507,6 +4613,11 @@ int cmdStart(const vector<string>& args) {
     SetConsoleCtrlHandler([](DWORD) -> BOOL { g_stop = true; return TRUE; }, TRUE);
 #endif
     StartOptions opt;
+    // Read before anything sets it (the Windows spawn path sets it in our own
+    // environment): a TRUSSC_MCP_TOKEN start was given reaches the app too,
+    // so start must send it. Empty = none (TrussC treats it the same).
+    string inheritedMcpToken;
+    if (const char* t = getenv("TRUSSC_MCP_TOKEN")) inheritedMcpToken = t;
 
     // Pre-pass: config file loads first so flags override it. Explicit
     // --config <path>, or ./anchorbolt.json when present.
@@ -4741,11 +4852,24 @@ int cmdStart(const vector<string>& args) {
     // the sender thread; the loop below never waits on the network.
     unique_ptr<PushSender> push;
     optional<CommandChannel> channel;
+    // App MCP token. The file is for connecting to the app by hand; it sits
+    // next to the supervisor lock (one supervisor per install), owner-only.
+    const fs::path mcpTokenFile = pairTokenFile(runPath).parent_path() / "mcp-token";
+    bool mcpTokenWritten = false;
+    if (!opt.noDisk) {
+        error_code ec;
+        fs::remove(mcpTokenFile, ec);   // a leftover of a run that was killed
+    }
     // Exit with the fleet-server threads done. When one overran its drain it is
     // still inside a request (curl, the logger) and must not meet the static
     // destructors: everything durable is written by then (event lines and the
     // cursor are saved synchronously), so the process ends at once instead.
     auto finish = [&](int rc) -> int {
+        if (mcpTokenWritten) {
+            error_code ec;
+            fs::remove(mcpTokenFile, ec);
+            mcpTokenWritten = false;
+        }
         if (channel) channel->stop();
         bool clean = true;
         if (push) clean = push->shutdown() && clean;
@@ -4812,6 +4936,20 @@ int cmdStart(const vector<string>& args) {
         logNotice("anchorbolt") << "no-screenshots mode: no thumbnails or status images are sent;"
                                 << " live view and screenshot tool calls are refused";
     }
+    // The token value itself is never logged.
+    if (!inheritedMcpToken.empty()) {
+        logNotice("anchorbolt") << "using the TRUSSC_MCP_TOKEN from start's environment for the"
+                                << " app's MCP server (the app inherits it)";
+    }
+    if (opt.mcpToken && opt.noDisk) {
+        logNotice("anchorbolt") << "mcp-token: the app's MCP server requires a token; no-disk mode"
+                                << " writes no token file, so to connect by hand set your own"
+                                << " TRUSSC_MCP_TOKEN in start's environment (start then uses it)";
+    } else if (opt.mcpToken) {
+        logNotice("anchorbolt") << "mcp-token: the app's MCP server requires a token; to connect by"
+                                << " hand, read it from " << mcpTokenFile.string()
+                                << " (owner-only, rewritten on each launch)";
+    }
 
     const bool canReboot = !opt.denyReboot && !rebootCommand().empty() && autostartSupported();
     int restarts = 0;
@@ -4825,7 +4963,22 @@ int cmdStart(const vector<string>& args) {
         // update-restart, and it's the run AFTER that restart being audited.
         bool audit = g_updateVerify.exchange(false);
 
-        Proc proc = spawnApp(opt, logFile, g_store);
+        // App MCP token for this launch: --mcp-token makes a new one unless
+        // start was given one; without the flag only a given one is used.
+        // launchToken ("" = leave the environment alone) goes to the child.
+        string launchToken;
+        if (opt.mcpToken && inheritedMcpToken.empty()) launchToken = token::mintSecret();
+        setAppMcpToken(launchToken.empty() ? inheritedMcpToken : launchToken);
+        if (opt.mcpToken && !opt.noDisk) {
+            if (writeOwnerOnly(mcpTokenFile, appMcpToken() + "\n")) {
+                mcpTokenWritten = true;
+            } else {
+                logWarning("anchorbolt") << "could not write the app MCP token to "
+                                         << mcpTokenFile.string();
+            }
+        }
+
+        Proc proc = spawnApp(opt, logFile, g_store, launchToken);
         if (!proc.valid()) {
 #ifdef _WIN32
             // CreateProcess fails synchronously — almost always a bad path.

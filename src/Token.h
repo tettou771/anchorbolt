@@ -46,6 +46,11 @@ int cmdToken(const std::vector<std::string>& args);
 
 namespace token {
 
+// 32 random bytes from the OS CSPRNG as 64 hex digits, no prefix (the same
+// source as every minted token). For secrets that are never stored hashed,
+// such as the per-launch app MCP token of `start --mcp-token`.
+std::string mintSecret();
+
 // --- agent tokens ---
 
 // Validate a presented agent token for an app id against the stored hash.

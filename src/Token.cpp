@@ -206,6 +206,10 @@ namespace token {
 // A session lasts as long as its cookie (Max-Age 30 days).
 constexpr int64_t kSessionTtlSec = 30 * 24 * 3600;
 
+string mintSecret() {
+    return mintToken("");
+}
+
 // --- agent tokens ---
 
 bool verify(const string& dataDir, const string& appId, const string& tok) {
