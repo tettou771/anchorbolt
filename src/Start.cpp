@@ -68,6 +68,7 @@ static const char* const kAppMcpHost = "127.0.0.1";
 #endif
 #if defined(__APPLE__)
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <sys/sysctl.h>
 #endif
 
@@ -2422,9 +2423,10 @@ public:
         c.spool.save(c.ackedSnap.load());
     }
     // Final events and logs get kDrainSec in total, then the cursor is saved
-    // and the thread joined. Idempotent.
-    void shutdown() {
-        if (!thread_.joinable()) return;
+    // and the thread joined. False when the drain overran and the thread was
+    // left running (a request in flight cannot be aborted). Idempotent.
+    bool shutdown() {
+        if (!thread_.joinable()) return clean_;
         Core& c = *core_;
         auto deadline = chrono::steady_clock::now() + chrono::seconds(kDrainSec);
         bool done;
@@ -2439,12 +2441,14 @@ public:
         }
         if (done) {
             thread_.join();
-            return;
+            return true;
         }
         logWarning("anchorbolt") << "fleet server did not answer within " << kDrainSec
                                  << "s; exiting without waiting for it";
         c.saveCursor(true);  // last confirmed position; the thread may not save after this
         thread_.detach();
+        clean_ = false;
+        return false;
     }
 
 private:
@@ -2807,6 +2811,7 @@ private:
 
     shared_ptr<Core> core_;
     thread thread_;
+    bool clean_ = true;
 };
 
 fs::path resolveApp(fs::path input, vector<string>& tried);
@@ -2868,32 +2873,30 @@ string runReboot() {
     return "'" + cmd + "' failed" + (out.empty() ? string() : ": " + out);
 }
 
-// When this machine booted, unix seconds (0 = unknown). The control poll sends
-// it, so serve can tell a reboot from a restart of `start` alone.
-int64_t machineBootUnix() {
-    // ANCHORBOLT_BOOT_UNIX replaces it: a TEST HOOK ONLY, so the smoke test can
-    // tell a simulated reboot from a restart of `start` alone.
-    if (const char* b = getenv("ANCHORBOLT_BOOT_UNIX"); b && *b) return atoll(b);
+// Seconds since this machine booted (-1 = unknown), from a clock that a
+// wall-clock step (NTP on a board without an RTC) does not move. Every control
+// request carries it, so serve can tell a reboot from a restart of `start`
+// alone by comparing it with its own time since the hand-over.
+int64_t machineUptimeSec() {
+    // ANCHORBOLT_UPTIME_SEC: a TEST HOOK ONLY, the uptime when this process
+    // started, so the smoke test can simulate a reboot.
+    static const auto t0 = chrono::steady_clock::now();
+    if (const char* u = getenv("ANCHORBOLT_UPTIME_SEC"); u && *u)
+        return atoll(u) + chrono::duration_cast<chrono::seconds>(chrono::steady_clock::now() - t0).count();
 #if defined(_WIN32)
-    return (int64_t)time(nullptr) - (int64_t)(GetTickCount64() / 1000);
+    return (int64_t)(GetTickCount64() / 1000);   // includes sleep
 #elif defined(__APPLE__)
-    struct timeval tv{};
-    size_t len = sizeof(tv);
-    int mib[2] = {CTL_KERN, KERN_BOOTTIME};
-    if (sysctl(mib, 2, &tv, &len, nullptr, 0) != 0) return 0;
-    return (int64_t)tv.tv_sec;
+    static mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t t{};
+        mach_timebase_info(&t);
+        return t;
+    }();
+    if (tb.denom == 0) return -1;
+    return (int64_t)(mach_continuous_time() * tb.numer / tb.denom / 1000000000ULL);   // includes sleep
 #else
-    ifstream in("/proc/stat");
-    string key;
-    while (in >> key) {
-        if (key == "btime") {
-            int64_t t = 0;
-            in >> t;
-            return t;
-        }
-        in.ignore(numeric_limits<streamsize>::max(), '\n');
-    }
-    return 0;
+    timespec ts{};
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) return -1;
+    return (int64_t)ts.tv_sec;
 #endif
 }
 
@@ -2904,8 +2907,11 @@ int64_t machineBootUnix() {
 //   - control: polls POST /api/control/<id> every 3 s (0.5 s for 30 s after a
 //     command, while live, or when the server asks), carrying the ids of
 //     received commands (ack) and finished results; the reply carries commands
-//   - runner: runs commands one at a time, in arrival order (a tool call may
-//     wait 10 s on the app; the control poll goes on meanwhile)
+//   - runners: one runs the commands that ask the app (tool calls, live
+//     input), one at a time in arrival order; the other runs the rest
+//     (restart, reboot, update, rollback) at once, so a hung app never holds
+//     them up. A tool call may wait 10 s on the app, live input 2 s; input
+//     older than a few seconds, or queued while input fails, is dropped
 //   - live: captures screenshots at the requested fps while the server says a
 //     browser is watching; two upload slots POST them as raw JPEG to
 //     /api/liveframe/<id>, so a slow round trip does not halve the frame rate.
@@ -2913,8 +2919,11 @@ int64_t machineBootUnix() {
 // Restart and reboot are handed to the supervision loop (g_restartRequested,
 // g_rebootRequested); the loop answers reboot through reply().
 //
-// Everything lives in a Core the threads co-own: at exit a request already in
-// flight cannot be aborted, so shutdown waits briefly and then leaves them.
+// Everything lives in a Core the threads co-own. At exit the last control
+// request (marked closing, so the server hands it nothing new) waits for the
+// command in progress and carries its result; shutdown() says whether every
+// thread finished within the drain, and the caller ends the process at once
+// if not (a request in flight cannot be aborted).
 class CommandChannel {
 public:
     explicit CommandChannel(const StartOptions& opt) : core_(make_shared<Core>(opt)) {
@@ -2936,9 +2945,9 @@ public:
     // tells the threads, shutdown() waits for the last results to go out (at
     // most kDrainSec from stop()).
     void stop() { core_->stop(); }
-    void shutdown() {
+    bool shutdown() {
         core_->stop();
-        core_->waitDone();
+        return core_->waitDone();
     }
 
 private:
@@ -2946,13 +2955,14 @@ private:
     static constexpr chrono::seconds kRemoteRestartInterval{60};
 
     struct Core {
-        explicit Core(const StartOptions& o) : opt(o), run(randomId()), boot(machineBootUnix()) {}
+        explicit Core(const StartOptions& o) : opt(o), run(randomId()) { machineUptimeSec(); }
 
         static void launch(const shared_ptr<Core>& c) {
             c->self = c;
-            c->alive = 2;
+            c->alive = 3;
             thread([c]() { c->controlLoop(); c->exitThread(); }).detach();
-            thread([c]() { c->runnerLoop(); c->exitThread(); }).detach();
+            thread([c]() { c->runnerLoop(false); c->exitThread(); }).detach();
+            thread([c]() { c->runnerLoop(true); c->exitThread(); }).detach();
             if (!c->opt.noScreenshots) {
                 c->alive += 2;
                 for (int i = 0; i < 2; ++i)
@@ -2975,9 +2985,10 @@ private:
             cv.notify_all();
         }
 
-        void waitDone() {
+        // True when every thread finished within the drain.
+        bool waitDone() {
             unique_lock<mutex> lock(mu);
-            cv.wait_until(lock, deadline, [&] { return alive == 0; });
+            return cv.wait_until(lock, deadline, [&] { return alive == 0; });
         }
 
         void addResult(Json r) {
@@ -3015,14 +3026,29 @@ private:
                     return stopping || (!results.empty() && chrono::steady_clock::now() >= notBefore);
                 });
                 bool last = stopping;
-                if (last && results.empty()) break;
-                // One request: acks, results and the live state.
+                if (last) {
+                    // The command in progress gets the drain to finish; queued
+                    // ones will not run, and their callers are told so.
+                    cv.wait_until(lock, deadline - chrono::milliseconds(700),
+                                  [&] { return running == 0; });
+                    for (auto* q : {&quickJobs, &appJobs}) {
+                        for (auto& j : *q)
+                            if (jsafe::boolean(j.cmd, "reply", true))
+                                results.push_back(Json{{"id", jsafe::str(j.cmd, "id")}, {"ok", false},
+                                                       {"error", "not run: anchorbolt start is stopping"}});
+                        q->clear();
+                    }
+                    if (results.empty() && ackPending.empty()) break;
+                }
+                // One request: acks, results and the live state. The last one
+                // says closing, so the server hands it no new commands.
                 vector<string> acks(ackPending.begin(), ackPending.end());
                 vector<Json> sent;
                 sent.swap(results);
-                Json body = {{"proto", control::kProto}, {"run", run}, {"boot", boot},
+                Json body = {{"proto", control::kProto}, {"run", run}, {"uptime", machineUptimeSec()},
                              {"agent", kAnchorboltVersion}, {"ack", acks},
                              {"results", sent}, {"live", {{"on", liveRunning.load()}}}};
+                if (last) body["closing"] = true;
                 long timeout = last ? max<long>(1, (long)chrono::duration_cast<chrono::seconds>(
                                                    deadline - chrono::steady_clock::now()).count())
                                     : (sent.empty() ? 10 : 30);
@@ -3096,10 +3122,12 @@ private:
                     seen.erase(seenOrder.front());
                     seenOrder.pop_front();
                 }
-                jobs.push_back(c);
+                string action = jsafe::str(c, "action");
+                bool app = action == "call" || action == "list_tools";
+                (app ? appJobs : quickJobs).push_back(Job{c, now});
                 fastUntil = now + chrono::seconds(control::kFastForSec);
             }
-            if (!jobs.empty()) cv.notify_all();
+            if (!quickJobs.empty() || !appJobs.empty()) cv.notify_all();
             if (!j.is_object() || !j.contains("live")) return;
             const Json& l = j["live"];
             if (l.is_object()) {
@@ -3117,25 +3145,43 @@ private:
 
         // --- runner ----------------------------------------------------------
 
-        void runnerLoop() {
+        // app = the runner for commands that ask the app; the other one runs
+        // restart / reboot / update / rollback, which never wait on it.
+        void runnerLoop(bool app) {
+            auto& q = app ? appJobs : quickJobs;
             unique_lock<mutex> lock(mu);
             for (;;) {
-                cv.wait(lock, [&] { return stopping || !jobs.empty(); });
+                cv.wait(lock, [&] { return stopping || !q.empty(); });
                 if (stopping) break;
-                Json m = std::move(jobs.front());
-                jobs.pop_front();
+                Job job = std::move(q.front());
+                q.pop_front();
+                bool input = !jsafe::boolean(job.cmd, "reply", true);
+                // Stale input (the app hung or the queue backed up) is no use:
+                // a click seconds late lands somewhere else.
+                if (input && (inputFailing ||
+                              chrono::steady_clock::now() - job.at > chrono::seconds(kInputStaleSec))) {
+                    ++inputDropped;
+                    continue;
+                }
+                ++running;
                 lock.unlock();
                 Json r;
                 try {
-                    r = execute(m);
+                    r = execute(job.cmd);
                 } catch (const exception& e) {
-                    r = Json{{"id", jsafe::str(m, "id")}, {"ok", false}, {"error", string("failed: ") + e.what()}};
+                    r = Json{{"id", jsafe::str(job.cmd, "id")}, {"ok", false}, {"error", string("failed: ") + e.what()}};
                 }
                 lock.lock();
-                if (!r.is_null()) {
-                    results.push_back(std::move(r));
-                    cv.notify_all();
+                --running;
+                if (!r.is_null()) results.push_back(std::move(r));
+                if (input && inputFailing) {
+                    // Failing input: drop what is queued behind it too.
+                    for (auto it = appJobs.begin(); it != appJobs.end();) {
+                        if (!jsafe::boolean(it->cmd, "reply", true)) { ++inputDropped; it = appJobs.erase(it); }
+                        else ++it;
+                    }
                 }
+                cv.notify_all();
             }
         }
 
@@ -3233,10 +3279,12 @@ private:
                     }
                 }
             } else if (action == "list_tools" || action == "call") {
-                // Fresh client per command: never share the supervision loop's connection.
+                // Fresh client per command: never share the supervision loop's
+                // connection. Live input gets a short timeout: nobody waits for
+                // it, and a hung app must not hold the queue for long.
                 httplib::Client cli(kAppMcpHost, opt.port);
                 cli.set_connection_timeout(2, 0);
-                cli.set_read_timeout(10, 0);
+                cli.set_read_timeout(wantsReply ? 10 : kInputTimeoutSec, 0);
                 if (action == "list_tools") {
                     if (auto r = callRpc(cli, "tools/list")) {
                         reply["ok"] = true;
@@ -3278,11 +3326,16 @@ private:
             }
 
             if (wantsReply) return reply;
-            // Live input: nobody waits for it. Failures are logged once per streak.
+            // Live input: nobody waits for it. Failures are logged once per
+            // streak; while they last, queued input is dropped.
             bool ok = reply.value("ok", false);
+            lock_guard<mutex> lock(mu);
             if (!ok && !inputFailing) {
                 logWarning("anchorbolt") << "live input " << jsafe::str(m, "tool") << " failed: "
-                                         << jsafe::str(reply, "error");
+                                         << jsafe::str(reply, "error") << "; dropping queued input";
+            } else if (ok && inputFailing) {
+                logNotice("anchorbolt") << "live input works again (" << inputDropped << " dropped)";
+                inputDropped = 0;
             }
             inputFailing = !ok;
             return Json();
@@ -3301,7 +3354,8 @@ private:
                      ", width " + to_string(liveWidth.load()) +
                      ", quality " + to_string(liveQuality.load()) + ")");
             logNotice("anchorbolt") << "live stream started";
-            thread([c = self.lock(), gen]() { c->liveLoop(gen); }).detach();
+            ++alive;
+            thread([c = self.lock(), gen]() { c->liveLoop(gen); c->exitThread(); }).detach();
         }
 
         // Poll the app's screenshot tool at the requested fps on a dedicated
@@ -3416,6 +3470,7 @@ private:
                 string ackHdr;
                 for (auto& a : acks) ackHdr += (ackHdr.empty() ? "" : ",") + a;
                 cli.addHeader(control::kHdrFrame, to_string(no));
+                cli.addHeader(control::kHdrUptime, to_string(machineUptimeSec()));
                 cli.addHeader(control::kHdrAck, ackHdr.empty() ? "-" : ackHdr);
                 auto res = cli.request("POST", path, jpg, "image/jpeg");
                 Json j = Json::parse(res.body, nullptr, false);
@@ -3427,9 +3482,16 @@ private:
             }
         }
 
+        static constexpr int kInputTimeoutSec = 2;   // live input: app read timeout
+        static constexpr int kInputStaleSec = 3;     // live input older than this is dropped
+
+        struct Job {
+            Json cmd;
+            chrono::steady_clock::time_point at;   // when it arrived
+        };
+
         const StartOptions opt;
         const string run;          // this process: serve never hands a command to two runs
-        const int64_t boot;
         weak_ptr<Core> self;
 
         mutable mutex mu;          // guards everything below that is not atomic
@@ -3442,7 +3504,9 @@ private:
         deque<string> seenOrder;   // ...oldest first, bounded
         set<string> ackPending;    // received; the server has not seen the ack yet
         vector<Json> results;      // finished; not delivered yet
-        deque<Json> jobs;          // received; not run yet
+        deque<Job> quickJobs;      // received, not run yet: restart, reboot, update, ...
+        deque<Job> appJobs;        // ...tool calls and live input (they wait on the app)
+        int running = 0;           // commands being run right now
         chrono::steady_clock::time_point fastUntil{}, notBefore{};
         int hintMs = 0;            // the server's pollMs
 
@@ -3454,9 +3518,11 @@ private:
         string pendingFrame;       // newest captured frame waiting for a slot
         uint64_t pendingNo = 0, frameNo = 0;
 
-        // runner thread only
+        bool inputFailing = false; // the last live input failed
+        uint64_t inputDropped = 0;
+
+        // quick runner only
         optional<chrono::steady_clock::time_point> lastRemoteRestart;
-        bool inputFailing = false;
     };
 
     shared_ptr<Core> core_;
@@ -4675,6 +4741,24 @@ int cmdStart(const vector<string>& args) {
     // the sender thread; the loop below never waits on the network.
     unique_ptr<PushSender> push;
     optional<CommandChannel> channel;
+    // Exit with the fleet-server threads done. When one overran its drain it is
+    // still inside a request (curl, the logger) and must not meet the static
+    // destructors: everything durable is written by then (event lines and the
+    // cursor are saved synchronously), so the process ends at once instead.
+    auto finish = [&](int rc) -> int {
+        if (channel) channel->stop();
+        bool clean = true;
+        if (push) clean = push->shutdown() && clean;
+        if (channel) clean = channel->shutdown() && clean;
+        if (!clean) {
+            logNotice("anchorbolt") << "exiting with a fleet-server request still in flight";
+            cout.flush();
+            cerr.flush();
+            fflush(nullptr);
+            _Exit(rc);
+        }
+        return rc;
+    };
     // ONE event stream, two audiences: the notification sinks (Slack etc.)
     // and the fleet dashboard (wall badge + event list) get the same events.
     auto fireEvent = [&](const string& ev, const string& msg) {
@@ -4749,7 +4833,7 @@ int cmdStart(const vector<string>& args) {
             eventLog("app failed to launch; giving up");
             fireEvent("down", "app failed to launch; giving up");
             if (notifier) notifier->flushAndStop();
-            return 1;
+            return finish(1);
 #else
             logError("anchorbolt") << "fork failed; retrying in 5s";
             eventLog("fork failed; retrying in 5s");
@@ -4813,7 +4897,7 @@ int cmdStart(const vector<string>& args) {
                     fireEvent("down", how + "; giving up");
                     if (notifier) notifier->flushAndStop();
                     closeProc(proc);
-                    return 1;
+                    return finish(1);
                 }
                 logWarning("anchorbolt") << how;
                 eventLog(how + " (" + machineMemNote() + ")");
@@ -5004,7 +5088,7 @@ int cmdStart(const vector<string>& args) {
                         fireEvent("down", how + "; giving up");
                         if (notifier) notifier->flushAndStop();
                         closeProc(proc);
-                        return 1;
+                        return finish(1);
                     }
                     logWarning("anchorbolt") << how;
                     eventLog(how + " (" + machineMemNote() + ")");
@@ -5110,9 +5194,7 @@ int cmdStart(const vector<string>& args) {
     // Final flush so the shutdown events reach the server too (bounded: an
     // unreachable server must not hold up exit), then persist the cursor
     // unconditionally — the lazy 60s cadence doesn't apply to exit.
-    if (push) push->shutdown();
-    if (channel) channel->shutdown();
-    return 0;
+    return finish(0);
 }
 
 fs::path startResolveApp(const fs::path& input, vector<string>& tried) {

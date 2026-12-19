@@ -20,6 +20,7 @@ constexpr int kProto = 1;
 inline const char* const kHdrRun   = "X-Anchorbolt-Run";
 inline const char* const kHdrFrame = "X-Anchorbolt-Frame";   // frame number within the run
 inline const char* const kHdrAck   = "X-Anchorbolt-Ack";     // comma-separated command ids
+inline const char* const kHdrUptime = "X-Anchorbolt-Uptime"; // venue machine uptime, seconds
 
 constexpr int kIdlePollMs = 3000;   // venue: control poll when nothing is going on
 constexpr int kFastPollMs = 500;    // venue: after a command, while live, when serve asks

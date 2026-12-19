@@ -1055,33 +1055,81 @@ string commandRefusal(const string& group) {
 // the venue's result. Delivery rules (see Control.h): resent to the same run
 // until acknowledged, never handed to another run.
 
+Json mcpJson(const Json& j);
+Json mcpError(const string& msg);
+
+// An event the server records for an app itself (not sent by its venue): into
+// the app's event list and daily event file, and out to the serve-side sinks,
+// like one from the venue. "alert" counts on the wall badge.
+void serveEvent(const fs::path& dataDir, const string& id, const string& ev, const string& text) {
+    int64_t now = nowUnixMs();
+    string at = localStampMs(now, "%Y-%m-%dT%H:%M:%S");
+    fs::path dir = appContentDir(dataDir, id);
+    error_code ec;
+    fs::create_directories(dir, ec);
+    fs::path file = dir / ("alert-" + localStampMs(now, "%Y-%m-%d") + ".jsonl");
+    if (!fileutil::appendDurable(file, dumpSafeRow(Json{{"at", at}, {"event", ev}, {"text", text}})))
+        logWarning("anchorbolt") << "could not write " << file.string();
+    {
+        lock_guard<mutex> lock(g_appsMutex);
+        auto& st = g_apps[id];
+        st.alerts.push_back(LogLine{st.nextAlertSeq++, at, ev, text});
+        if (st.alerts.size() > 100) st.alerts.pop_front();
+        if (ev == "alert") ++st.unackedAlerts;
+    }
+    serveNotify(dataDir, id, ev, text);
+}
+
+// How long a reboot caller waits for the venue's answer. ANCHORBOLT_REBOOT_WAIT_SEC
+// replaces the 45 s: a TEST HOOK ONLY, so the smoke test can let the wait run
+// out and see the outcome reported afterwards.
+int rebootWaitSec() {
+    static const int sec = [] {
+        const char* v = getenv("ANCHORBOLT_REBOOT_WAIT_SEC");
+        int n = v && *v ? atoi(v) : 0;
+        return n > 0 ? n : 45;
+    }();
+    return sec;
+}
+
 struct AgentChannel {
     struct Entry {
         string id;
         Json cmd;                              // what goes on the wire (has "id")
         string action;
         string run;                            // the run it was handed to ("" = not yet)
-        int64_t runBoot = 0;                   // that run's machine boot time (unix s)
+        chrono::steady_clock::time_point handedAt{};   // when (our clock)
         bool acked = false;
         chrono::steady_clock::time_point expires;
-        shared_ptr<promise<Json>> prom;        // null: fire-and-forget input
+        shared_ptr<promise<Json>> prom;        // null: fire-and-forget input, or nobody waits any more
+        // A reboot whose caller stopped waiting: kept for a while, and its
+        // outcome (the venue's late answer, or its comeback) is recorded as an
+        // event for the app instead.
+        bool orphan = false;
+        string approval;                       // the approval it executes ("" = none)
     };
     struct AppCtl {
         deque<Entry> outbox;
         string run;                            // the run that polled last
-        int64_t boot = 0;                      // its machine boot time (unix s)
         string agent;                          // its anchorbolt version
         chrono::steady_clock::time_point lastPoll{};
         chrono::steady_clock::time_point firstRecords{};  // records seen, never polled
         bool oldWarned = false;
     };
+    // An outcome to record for a reboot nobody waits for (set outside the lock).
+    struct Late {
+        string app, approval;
+        Json reply;
+    };
     map<string, AppCtl> apps;
+    fs::path dataDir;
     string epoch;                              // per serve process: ids never repeat
     uint64_t nextSeq = 1;
     mutex mutex_;
 
     static constexpr int kInputExpireSec = 5;
     static constexpr size_t kMaxInputs = 64;
+    static constexpr int kOrphanKeepSec = 600;
 
     AgentChannel() {
         static const char* hex = "0123456789abcdef";
@@ -1130,8 +1178,9 @@ struct AgentChannel {
     // Send a command to the app's venue and wait for its result. The one path
     // every command takes: actions outside --allow-commands stop here. Reboot
     // answers only after the venue stopped the app and ran the reboot command,
-    // so it waits longer.
-    Json command(const string& appId, Json cmd, int timeoutSec = 0) {
+    // so it waits longer; if even that runs out, its outcome is recorded as an
+    // event for the app later (and on the approval it executes, if any).
+    Json command(const string& appId, Json cmd, int timeoutSec = 0, const string& approval = "") {
         string action = cmd.is_object() ? jsafe::str(cmd, "action") : "";
         if (!commandAllowed(action)) {
             string group = commandGroupOf(action);
@@ -1139,7 +1188,7 @@ struct AgentChannel {
                         {"error", group.empty() ? "unknown action '" + action + "'"
                                                 : commandRefusal(group)}};
         }
-        if (timeoutSec <= 0) timeoutSec = action == "reboot" ? 45 : 20;
+        if (timeoutSec <= 0) timeoutSec = action == "reboot" ? rebootWaitSec() : 20;
         if (!live(appId)) return Json{{"ok", false}, {"error", "agent not connected"}};
         auto prom = make_shared<promise<Json>>();
         string id;
@@ -1152,17 +1201,36 @@ struct AgentChannel {
             e.action = action;
             e.expires = chrono::steady_clock::now() + chrono::seconds(timeoutSec);
             e.prom = prom;
+            e.approval = approval;
             apps[appId].outbox.push_back(std::move(e));
         }
         auto fut = prom->get_future();
-        if (fut.wait_for(chrono::seconds(timeoutSec)) != future_status::ready) {
+        if (fut.wait_for(chrono::seconds(timeoutSec)) == future_status::ready) return fut.get();
+        bool kept = false, found = false;
+        {
             lock_guard<mutex> lock(mutex_);
             auto& box = apps[appId].outbox;
-            for (auto it = box.begin(); it != box.end(); ++it)
-                if (it->id == id) { box.erase(it); break; }
-            return Json{{"ok", false}, {"error", "agent reply timed out"}};
+            for (auto it = box.begin(); it != box.end(); ++it) {
+                if (it->id != id) continue;
+                found = true;
+                if (action == "reboot" && !it->run.empty()) {   // handed over: it may be running
+                    it->prom.reset();
+                    it->orphan = true;
+                    it->expires = chrono::steady_clock::now() + chrono::seconds(kOrphanKeepSec);
+                    kept = true;
+                } else {
+                    box.erase(it);
+                }
+                break;
+            }
         }
-        return fut.get();
+        // Answered just as the wait ran out: the value is on its way.
+        if (!found && fut.wait_for(chrono::seconds(2)) == future_status::ready) return fut.get();
+        if (kept)
+            return Json{{"ok", false}, {"error", "agent reply timed out; the outcome of the reboot "
+                                                 "is recorded as an event for this app once the "
+                                                 "venue answers or comes back"}};
+        return Json{{"ok", false}, {"error", "agent reply timed out"}};
     }
 
     // Live-view input (mouse / key tool calls): queued for the venue, not
@@ -1174,10 +1242,11 @@ struct AgentChannel {
         lock_guard<mutex> lock(mutex_);
         auto& box = apps[appId].outbox;
         auto now = chrono::steady_clock::now();
+        auto isInput = [](const Entry& e) { return !e.prom && !e.orphan; };
         for (auto& [tool, args] : calls) {
             if (tool == "tc_mouse_move" && !box.empty()) {
                 Entry& last = box.back();
-                if (!last.prom && last.run.empty() &&
+                if (isInput(last) && last.run.empty() &&
                     jsafe::str(last.cmd, "tool") == "tc_mouse_move" &&
                     jsafe::object(last.cmd, "args").value("button", Json()) ==
                         (args.is_object() ? args.value("button", Json()) : Json())) {
@@ -1186,12 +1255,11 @@ struct AgentChannel {
                     continue;
                 }
             }
-            size_t inputs = 0;
-            for (auto& e : box) if (!e.prom) ++inputs;
+            size_t inputs = count_if(box.begin(), box.end(), isInput);
             if (inputs >= kMaxInputs) {
                 // Full: drop the oldest undelivered move, else refuse this one.
-                auto it = find_if(box.begin(), box.end(), [](const Entry& e) {
-                    return !e.prom && e.run.empty() && jsafe::str(e.cmd, "tool") == "tc_mouse_move";
+                auto it = find_if(box.begin(), box.end(), [&](const Entry& e) {
+                    return isInput(e) && e.run.empty() && jsafe::str(e.cmd, "tool") == "tc_mouse_move";
                 });
                 if (it == box.end()) return Json{{"ok", false}, {"error", "input queue full"}};
                 box.erase(it);
@@ -1207,13 +1275,33 @@ struct AgentChannel {
         return Json{{"ok", true}};
     }
 
+    // What a reboot handed to an earlier run came to, judged when a new run
+    // shows up: the machine rebooted if it has been up for less time than has
+    // passed since the hand-over. Both are monotonic clocks (the venue's uptime,
+    // our steady clock), so a wall-clock step on either side cannot flip it.
+    static Json rebootVerdict(const Entry& e, int64_t uptimeSec, chrono::steady_clock::time_point now) {
+        if (uptimeSec < 0)
+            return Json{{"ok", false}, {"error",
+                "the venue's anchorbolt restarted before answering; whether the machine rebooted "
+                "is unknown"}};
+        auto since = chrono::duration_cast<chrono::seconds>(now - e.handedAt).count();
+        if (uptimeSec + 2 < since)
+            return Json{{"ok", true}, {"result", {{"message",
+                "the machine rebooted (up " + to_string(uptimeSec) + " s; its own answer did not arrive)"}}}};
+        return Json{{"ok", false}, {"error",
+            "the venue's anchorbolt restarted, but the machine did not reboot (up " +
+            to_string(uptimeSec) + " s)"}};
+    }
+
     // One venue request (control poll or live frame): settle its acks and
     // results, answer commands handed to an earlier run, and return the
-    // commands for this run. boot = the venue machine's boot time (0 = not
-    // sent); agent = its version ("" = not sent).
-    Json poll(const string& appId, const string& run, int64_t boot, const string& agent,
-              const vector<string>& acks, const Json& results) {
+    // commands for this run. uptimeSec = the venue machine's uptime (-1 = not
+    // sent); agent = its version ("" = not sent); closing = the venue's last
+    // request before it exits (nothing is handed to it).
+    Json poll(const string& appId, const string& run, int64_t uptimeSec, const string& agent,
+              const vector<string>& acks, const Json& results, bool closing) {
         vector<pair<shared_ptr<promise<Json>>, Json>> answers;   // set outside the lock
+        vector<Late> late;
         Json cmds = Json::array();
         {
             lock_guard<mutex> lock(mutex_);
@@ -1221,36 +1309,25 @@ struct AgentChannel {
             auto now = chrono::steady_clock::now();
             a.lastPoll = now;
             if (!agent.empty()) a.agent = agent;
-            if (!run.empty() && run != a.run) {
-                a.run = run;
-                if (boot > 0) a.boot = boot;
-            } else if (boot > 0) {
-                a.boot = boot;
-            }
+            if (!run.empty()) a.run = run;
             auto& box = a.outbox;
             for (auto it = box.begin(); it != box.end();) {
                 Entry& e = *it;
                 bool drop = false;
-                if (now > e.expires && !e.prom) drop = true;
+                if (now > e.expires && !e.prom) {
+                    if (e.orphan)
+                        logWarning("anchorbolt") << "'" << appId << "': no outcome of the reboot "
+                                                 << e.id << " within " << kOrphanKeepSec / 60 << " min";
+                    drop = true;
+                }
                 // Handed to another run and still unanswered: never resent.
                 else if (!run.empty() && !e.run.empty() && e.run != run) {
-                    if (e.prom) {
-                        Json r;
-                        if (e.action == "reboot" && boot > 0 && e.runBoot > 0) {
-                            // Skew-free: both boot times come from the venue's clock.
-                            if (boot > e.runBoot + 30)
-                                r = Json{{"ok", true}, {"result", {{"message",
-                                    "the machine rebooted (its own answer did not arrive)"}}}};
-                            else
-                                r = Json{{"ok", false}, {"error",
-                                    "the venue's anchorbolt restarted, but the machine did not reboot"}};
-                        } else {
-                            r = Json{{"ok", false}, {"error",
-                                "the venue's anchorbolt restarted before answering; "
-                                "the command was not sent again"}};
-                        }
-                        answers.emplace_back(e.prom, r);
-                    }
+                    Json r = e.action == "reboot"
+                        ? rebootVerdict(e, uptimeSec, now)
+                        : Json{{"ok", false}, {"error", "the venue's anchorbolt restarted before "
+                                                        "answering; the command was not sent again"}};
+                    if (e.prom) answers.emplace_back(e.prom, r);
+                    else if (e.orphan) late.push_back({appId, e.approval, r});
                     drop = true;
                 }
                 if (drop) it = box.erase(it);
@@ -1262,11 +1339,10 @@ struct AgentChannel {
                     string id = jsafe::str(r, "id");
                     for (auto it = box.begin(); it != box.end(); ++it) {
                         if (it->id != id) continue;
-                        if (it->prom) {
-                            Json m = r;
-                            m.erase("id");
-                            answers.emplace_back(it->prom, m);
-                        }
+                        Json m = r;
+                        m.erase("id");
+                        if (it->prom) answers.emplace_back(it->prom, m);
+                        else if (it->orphan) late.push_back({appId, it->approval, m});
                         box.erase(it);
                         break;
                     }
@@ -1275,18 +1351,18 @@ struct AgentChannel {
             for (auto& id : acks) {
                 for (auto it = box.begin(); it != box.end(); ++it) {
                     if (it->id != id) continue;
-                    if (it->prom) it->acked = true;
+                    if (it->prom || it->orphan) it->acked = true;
                     else box.erase(it);   // input: nothing more to wait for
                     break;
                 }
             }
             for (auto& e : box) {
                 if ((int)cmds.size() >= control::kMaxCmdsPerReply) break;
-                if (e.acked || run.empty()) continue;
+                if (e.acked || run.empty() || closing) continue;
                 if (!e.run.empty() && e.run != run) continue;
                 if (e.run.empty()) {
                     e.run = run;
-                    e.runBoot = a.boot;
+                    e.handedAt = now;
                 }
                 cmds.push_back(e.cmd);
             }
@@ -1294,7 +1370,24 @@ struct AgentChannel {
         for (auto& [p, r] : answers) {
             try { p->set_value(r); } catch (...) {}
         }
+        for (auto& l : late) recordLate(l);
         return cmds;
+    }
+
+    // A reboot's outcome after its caller stopped waiting: server log, an
+    // event for the app, and the approval's result when it came through one.
+    void recordLate(const Late& l) {
+        bool ok = l.reply.value("ok", false);
+        string text = ok ? "reboot: " + jsafe::str(jsafe::object(l.reply, "result"), "message")
+                         : "reboot: " + jsafe::str(l.reply, "error");
+        logNotice("anchorbolt") << "'" << l.app << "' " << text;
+        if (!dataDir.empty()) serveEvent(dataDir, l.app, ok ? "up" : "alert", text);
+        if (l.approval.empty()) return;
+        lock_guard<mutex> lock(g_approvalsMutex);
+        auto it = g_approvals.find(l.approval);
+        if (it == g_approvals.end()) return;
+        it->second.result = ok ? mcpJson(l.reply["result"]) : mcpError(jsafe::str(l.reply, "error"));
+        if (!dataDir.empty()) flushApprovals(dataDir);
     }
 };
 
@@ -1651,10 +1744,11 @@ string newApprovalId() {
 }
 
 // Run an approved entry's action over the agent relay. MCP-shaped result.
-Json execApproval(const Approval& a) {
+Json execApproval(const string& id, const Approval& a) {
     if (a.action == "reboot") {
         Json r = g_agents.command(a.app, Json{{"action", "reboot"},
-                                              {"by", a.requestedBy + " (approved by " + a.decidedBy + ")"}});
+                                              {"by", a.requestedBy + " (approved by " + a.decidedBy + ")"}},
+                                  0, id);
         return r.value("ok", false) ? mcpJson(r["result"])
                                     : mcpError(r.value("error", "reboot failed"));
     }
@@ -1699,7 +1793,7 @@ bool decideApproval(const fs::path& dataDir, const string& id, bool approve,
     }
     logNotice("anchorbolt") << "approval " << id << " approved by " << by
                             << " -> executing " << copy.action << " on " << copy.app;
-    Json result = execApproval(copy);
+    Json result = execApproval(id, copy);
     {
         lock_guard<mutex> lock(g_approvalsMutex);
         auto it = g_approvals.find(id);
@@ -4411,6 +4505,7 @@ int cmdServe(const vector<string>& args) {
         cerr << "anchorbolt serve: cannot create data dir " << dataDir.string() << endl;
         return 1;
     }
+    g_agents.dataDir = dataDir;
 
     // Agent authentication: every ingest and command-channel request must present a
     // valid token for its app id. Secure by default — an app reaches the fleet
@@ -4493,8 +4588,9 @@ int cmdServe(const vector<string>& args) {
     httplib::Server svr;
     svr.set_payload_max_length(kMaxPayloadBytes);
     // Below the venues' 3 s idle control poll: an idle keep-alive connection
-    // holds a worker thread, so idle polls reconnect while live frames and
-    // 0.5 s fast polls reuse theirs.
+    // holds a worker thread. For when the venue's HTTP client keeps its
+    // connections (it opens one per request today): idle polls would then
+    // reconnect, while live frames and 0.5 s fast polls reuse theirs.
     svr.set_keep_alive_timeout(2);
 
     // Login: token in, HttpOnly cookie out. The dashboard shows an overlay
@@ -5743,7 +5839,9 @@ int cmdServe(const vector<string>& args) {
         for (auto& v : jsafe::array(body, "results")) {
             if (v.is_object() && results.size() < 64) results.push_back(v);
         }
-        Json cmds = g_agents.poll(id, run, jsafe::i64(body, "boot"), agent, acks, results);
+        int64_t uptime = body.contains("uptime") ? jsafe::i64(body, "uptime", -1) : -1;
+        Json cmds = g_agents.poll(id, run, uptime, agent, acks, results,
+                                  jsafe::boolean(body, "closing"));
         res.set_content(dumpSafeS(venueReply(id, std::move(cmds))), "application/json");
     });
 
@@ -5787,7 +5885,9 @@ int cmdServe(const vector<string>& args) {
                 st.liveFrameNo = no;
             }
         }
-        Json cmds = g_agents.poll(id, run, 0, "", acks, Json::array());
+        int64_t uptime = -1;
+        try { uptime = stoll(req.get_header_value(control::kHdrUptime)); } catch (...) {}
+        Json cmds = g_agents.poll(id, run, uptime, "", acks, Json::array(), false);
         res.set_content(dumpSafeS(venueReply(id, std::move(cmds))), "application/json");
     });
 
