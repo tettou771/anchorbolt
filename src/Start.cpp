@@ -16,6 +16,8 @@
 #include "FileUtil.h"
 #include "Records.h"
 #include "Autostart.h"
+#include "Control.h"
+#include "Version.h"
 
 #include <TrussC.h>
 #include <impl/httplib.h>   // localhost MCP calls only (plain http)
@@ -24,7 +26,6 @@
 // resolve to ::1 first on Windows and then never reaches it.
 static const char* const kAppMcpHost = "127.0.0.1";
 #include <tcxCurl.h>        // fleet-server push (needs https over the tunnel)
-#include <tcWebSocketClient.h>
 
 #include <algorithm>
 #include <atomic>
@@ -38,6 +39,7 @@ static const char* const kAppMcpHost = "127.0.0.1";
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -66,6 +68,7 @@ static const char* const kAppMcpHost = "127.0.0.1";
 #endif
 #if defined(__APPLE__)
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <sys/sysctl.h>
 #endif
 
@@ -110,10 +113,6 @@ struct StartOptions {
                                      // request still works; see noScreenshots)
     int    thumbWidth = 512;
     int    thumbQuality = 75;
-    int    wsPort = 0;           // command channel port (0 = server port + 1)
-    string wsUrl;                // explicit ws(s):// override (bypasses host:port+1
-                                 // derivation — needed behind a reverse proxy /
-                                 // Cloudflare tunnel that routes a PATH to the hub)
     bool   denyUpdate = false;   // opt out of remote update/rollback for this app
                                  // (default: allowed for operators). Control needs
                                  // no flag — a tool exists only if the app
@@ -150,7 +149,7 @@ atomic<bool> g_updateRunning{false};     // one update pipeline at a time
 atomic<bool> g_rebootRequested{false};
 atomic<bool> g_rebootPending{false};
 mutex g_rebootMutex;
-uint64_t g_rebootCmdId = 0;
+string g_rebootCmdId;
 string g_rebootBy;
 atomic<bool> g_updateVerify{false};      // next app run must prove the update
 void onSignal(int) { g_stop = true; }
@@ -462,7 +461,7 @@ string fmtMB(int64_t bytes) {
 
 // Local time formatted with strftime. Used instead of getTimestampString,
 // which goes through std::localtime (one static buffer shared by every
-// thread) on POSIX: the loop, sender, WebSocket and update threads all
+// thread) on POSIX: the loop, sender, command channel and update threads all
 // stamp log lines and pick daily file names.
 string localStamp(const char* fmt) {
     time_t t = time(nullptr);
@@ -481,7 +480,7 @@ string localStamp(const char* fmt) {
 // the morning after — when/why restarts happened, with the machine's memory
 // state at each failure. Where the line goes is the venue store's business
 // (VenueStore below): a daily file next to the app logs, or memory with
-// --no-disk. Called from the loop, sender, WebSocket and update threads.
+// --no-disk. Called from the loop, sender, command channel and update threads.
 void storeEventLine(const string& msg);   // defined with the stores
 void eventLog(const string& msg) { storeEventLine(msg); }
 
@@ -724,7 +723,6 @@ struct RecReply {
     uint64_t seq = 0;
     records::RangeSet ahead;
     vector<uint64_t> refused;
-    optional<bool> ws;            // wsConnected
     string text;                  // body excerpt, for the log
 };
 
@@ -830,8 +828,6 @@ private:
             r.ahead = records::RangeSet::fromJson(j.contains("ahead") ? j["ahead"] : Json());
             for (auto& v : jsafe::array(j, "refused"))
                 if (v.is_number_unsigned()) r.refused.push_back(v.get<uint64_t>());
-            if (j.contains("wsConnected") && j["wsConnected"].is_boolean())
-                r.ws = j["wsConnected"].get<bool>();
         }
         if (r.status == 200 && r.spool)                r.kind = RecReply::Stored;
         else if (r.status == 507 && r.spool)           r.kind = RecReply::Partial;
@@ -2358,13 +2354,6 @@ private:
     EventListener logL_;
 };
 
-// What a heartbeat reply said about our command-channel WS, and when that
-// heartbeat left (the loop judges a half-open socket against the send time).
-struct WsVerdict {
-    bool connected = false;
-    chrono::steady_clock::time_point sentAt;
-};
-
 // --- push sender ---------------------------------------------------------------
 // Every request to the fleet server runs on this one thread, so a slow or hung
 // server (each request may take its full 10s timeout) never delays the
@@ -2433,18 +2422,11 @@ public:
             this_thread::sleep_for(chrono::milliseconds(100));
         c.spool.save(c.ackedSnap.load());
     }
-    // The latest record reply's verdict, once.
-    optional<WsVerdict> takeWsVerdict() {
-        lock_guard<mutex> lock(core_->mu);
-        optional<WsVerdict> v;
-        swap(v, core_->verdict);
-        return v;
-    }
-
     // Final events and logs get kDrainSec in total, then the cursor is saved
-    // and the thread joined. Idempotent.
-    void shutdown() {
-        if (!thread_.joinable()) return;
+    // and the thread joined. False when the drain overran and the thread was
+    // left running (a request in flight cannot be aborted). Idempotent.
+    bool shutdown() {
+        if (!thread_.joinable()) return clean_;
         Core& c = *core_;
         auto deadline = chrono::steady_clock::now() + chrono::seconds(kDrainSec);
         bool done;
@@ -2459,12 +2441,14 @@ public:
         }
         if (done) {
             thread_.join();
-            return;
+            return true;
         }
         logWarning("anchorbolt") << "fleet server did not answer within " << kDrainSec
                                  << "s; exiting without waiting for it";
         c.saveCursor(true);  // last confirmed position; the thread may not save after this
         thread_.detach();
+        clean_ = false;
+        return false;
     }
 
 private:
@@ -2583,13 +2567,12 @@ private:
                 if (batch.empty()) return false;
                 --backlogBudget;
             }
-            return sendBatch(batch, isLive);
+            return sendBatch(batch);
         }
 
-        bool sendBatch(const vector<SpoolRec>& batch, bool isLive) {
+        bool sendBatch(const vector<SpoolRec>& batch) {
             string id = spool.id();
             uint64_t from = spool.from();
-            auto sentAt = chrono::steady_clock::now();
             RecReply r;
             const auto& first = batch.front();
             string jpg;
@@ -2602,10 +2585,6 @@ private:
                 vector<string> lines;
                 for (auto& rec : batch) lines.push_back(rec.line);
                 r = push.records(id, from, lines);
-            }
-            if (r.ws && isLive) {
-                lock_guard<mutex> lock(mu);
-                verdict = WsVerdict{*r.ws, sentAt};
             }
             if (r.kind != RecReply::Refused && r.kind != RecReply::Mismatch && r.status > 0) {
                 if (refusedWarned) {
@@ -2802,7 +2781,6 @@ private:
         bool recordsDue = false;       // a record was added: send
         bool logsDue = false;
         int pruneDays = 0;             // > 0: prune requested
-        optional<WsVerdict> verdict;
         Json cursorSnap;               // last cursor state (what saveCursor writes)
         bool stopping = false;
         chrono::steady_clock::time_point deadline;
@@ -2833,6 +2811,7 @@ private:
 
     shared_ptr<Core> core_;
     thread thread_;
+    bool clean_ = true;
 };
 
 fs::path resolveApp(fs::path input, vector<string>& tried);
@@ -2894,417 +2873,659 @@ string runReboot() {
     return "'" + cmd + "' failed" + (out.empty() ? string() : ": " + out);
 }
 
-// The agent's end of the command channel: one outbound WebSocket to the
-// server (NAT-friendly). Commands arrive on the socket thread; restart is
-// handed to the supervision loop via g_restartRequested, tool calls are
-// relayed to the app's MCP endpoint directly from here.
+// Seconds since this machine booted (-1 = unknown), from a clock that a
+// wall-clock step (NTP on a board without an RTC) does not move. Every control
+// request carries it, so serve can tell a reboot from a restart of `start`
+// alone by comparing it with its own time since the hand-over.
+int64_t machineUptimeSec() {
+    // ANCHORBOLT_UPTIME_SEC: a TEST HOOK ONLY, the uptime when this process
+    // started, so the smoke test can simulate a reboot.
+    static const auto t0 = chrono::steady_clock::now();
+    if (const char* u = getenv("ANCHORBOLT_UPTIME_SEC"); u && *u)
+        return atoll(u) + chrono::duration_cast<chrono::seconds>(chrono::steady_clock::now() - t0).count();
+#if defined(_WIN32)
+    return (int64_t)(GetTickCount64() / 1000);   // includes sleep
+#elif defined(__APPLE__)
+    static mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t t{};
+        mach_timebase_info(&t);
+        return t;
+    }();
+    if (tb.denom == 0) return -1;
+    return (int64_t)(mach_continuous_time() * tb.numer / tb.denom / 1000000000ULL);   // includes sleep
+#else
+    timespec ts{};
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) return -1;
+    return (int64_t)ts.tv_sec;
+#endif
+}
+
+// The venue's end of the command channel (Control.h): plain HTTP to the fleet
+// server, so it goes wherever the records go (proxies included).
+//
+// Threads, each with its own connection so none waits on another:
+//   - control: polls POST /api/control/<id> every 3 s (0.5 s for 30 s after a
+//     command, while live, or when the server asks), carrying the ids of
+//     received commands (ack) and finished results; the reply carries commands
+//   - runners: one runs the commands that ask the app (tool calls, live
+//     input), one at a time in arrival order; the other runs the rest
+//     (restart, reboot, update, rollback) at once, so a hung app never holds
+//     them up. A tool call may wait 10 s on the app, live input 2 s; input
+//     older than a few seconds, or queued while input fails, is dropped
+//   - live: captures screenshots at the requested fps while the server says a
+//     browser is watching; two upload slots POST them as raw JPEG to
+//     /api/liveframe/<id>, so a slow round trip does not halve the frame rate.
+//     Their replies carry commands too: live input lands with the next frame.
+// Restart and reboot are handed to the supervision loop (g_restartRequested,
+// g_rebootRequested); the loop answers reboot through reply().
+//
+// Everything lives in a Core the threads co-own. At exit the last control
+// request (marked closing, so the server hands it nothing new) waits for the
+// command in progress and carries its result; shutdown() says whether every
+// thread finished within the drain, and the caller ends the process at once
+// if not (a request in flight cannot be aborted).
 class CommandChannel {
 public:
-    explicit CommandChannel(const StartOptions& opt) : opt_(opt) {
-        if (!opt.wsUrl.empty()) {
-            // Explicit override, only needed for a proxy that routes the hub to
-            // a non-standard path (something other than the /ws convention below).
-            url_ = opt.wsUrl;
-        } else {
-            // Derive the hub URL from --server. Strip scheme + path, keep host
-            // and any explicit :port.
-            string url = opt.serverUrl;
-            bool tls = url.rfind("https://", 0) == 0;
-            if (tls) url = url.substr(8);
-            else if (url.rfind("http://", 0) == 0) url = url.substr(7);
-            size_t slash = url.find('/');
-            if (slash != string::npos) url = url.substr(0, slash);
-            size_t colon = url.find(':');
-            string host = (colon == string::npos) ? url : url.substr(0, colon);
-
-            if (tls && opt.wsPort == 0) {
-                // An https --server means a TLS-terminating proxy / tunnel sits
-                // in front, routing by PATH on 443 — a separate port+1 isn't
-                // exposed. Convention: the hub is at /ws on the same host (see
-                // the cloudflared ingress in the docs). No per-app flag needed.
-                url_ = "wss://" + host + "/ws";
-            } else {
-                // Plain LAN (http), or an explicit --ws-port: the hub is reached
-                // directly at http-port + 1.
-                int httpPort = tls ? 443 : 80;
-                if (colon != string::npos) httpPort = stoi(url.substr(colon + 1));
-                int wsPort = opt.wsPort ? opt.wsPort : httpPort + 1;
-                url_ = (tls ? "wss://" : "ws://") + host + ":" + to_string(wsPort) + "/";
-            }
-        }
-
-        openL_ = ws_.onOpen.listen([this]() {
-            openSinceMs_ = nowMs();
-            wsSend(Json({{"type", "hello"},
-                         {"app", opt_.appId},
-                         {"token", opt_.token}}).dump());
-            logNotice("anchorbolt") << "command channel connected (" << url_ << ")";
-        });
-        msgL_ = ws_.onMessage.listen([this](tcx::websocket::EventArgs& e) {
-            handleMessage(e.message);
-        });
-        closeL_ = ws_.onClose.listen([this]() {
-            logWarning("anchorbolt") << "command channel disconnected";
-        });
+    explicit CommandChannel(const StartOptions& opt) : core_(make_shared<Core>(opt)) {
+        Core::launch(core_);
     }
-
-    // Called each poll cycle: (re)connect when down. connect() is async.
-    void maintain() {
-        if (ws_.getState() == tcx::websocket::Client::State::Disconnected) {
-            ws_.connect(url_);
-        }
-    }
-
-    // We believe the socket is Open, and it had been open long enough when the
-    // heartbeat left at `sentAt` that a fresh handshake would have completed on
-    // the server. If the server nonetheless reported no command channel for us,
-    // the socket is half-open (serve restart or a dropped tunnel that never
-    // delivered a TCP FIN) — maintain() can't see this because the state is
-    // still Open. The grace avoids tearing down a socket the server simply
-    // hadn't finished registering yet; measuring it at the send time keeps a
-    // reply that took long (slow server) from judging a newer socket.
-    bool staleOpen(chrono::steady_clock::time_point sentAt) const {
-        int64_t sentMs = chrono::duration_cast<chrono::milliseconds>(
-                             sentAt.time_since_epoch()).count();
-        return ws_.getState() == tcx::websocket::Client::State::Open &&
-               sentMs - openSinceMs_ > 8000;
-    }
-
-    // Drop a stale socket; the next maintain() reconnects it.
-    void forceReconnect() { ws_.disconnect(); }
+    ~CommandChannel() { shutdown(); }
+    CommandChannel(const CommandChannel&) = delete;
+    CommandChannel& operator=(const CommandChannel&) = delete;
 
     // Answer a command that the supervision loop finished (reboot).
-    void reply(uint64_t id, bool ok, const string& text) {
-        Json r = {{"type", "result"}, {"id", id}, {"ok", ok}};
+    void reply(const string& id, bool ok, const string& text) {
+        Json r = {{"id", id}, {"ok", ok}};
         if (ok) r["result"] = {{"message", text}};
         else r["error"] = text;
-        wsSend(dumpSafe(r));
+        core_->addResult(std::move(r));
     }
 
-    void shutdown() {
-        stopLive("shutdown");
-        ws_.disconnect();
-    }
-
-    // The live thread outlives individual commands; make sure it is joined
-    // before the WebSocket and options it touches are torn down.
-    ~CommandChannel() {
-        liveRunning_ = false;
-        if (liveThread_.joinable()) liveThread_.join();
+    // Exit, in two steps so the record sender's drain runs meanwhile: stop()
+    // tells the threads, shutdown() waits for the last results to go out (at
+    // most kDrainSec from stop()).
+    void stop() { core_->stop(); }
+    bool shutdown() {
+        core_->stop();
+        return core_->waitDone();
     }
 
 private:
-    // All frame/reply/hello sends funnel through here: the live thread and the
-    // WS receive thread can both write concurrently, and websocket::Client::send
-    // is not internally serialized. dumpSafe'd JSON only (invalid UTF-8 in a
-    // reply string would otherwise throw).
-    void wsSend(const string& text) {
-        lock_guard<mutex> lk(sendMutex_);
-        ws_.send(text);
-    }
+    static constexpr int kDrainSec = 2;
+    static constexpr chrono::seconds kRemoteRestartInterval{60};
 
-    static int64_t nowNs() {
-        return chrono::duration_cast<chrono::nanoseconds>(
-                   chrono::steady_clock::now().time_since_epoch()).count();
-    }
-    static int64_t nowMs() {
-        return chrono::duration_cast<chrono::milliseconds>(
-                   chrono::steady_clock::now().time_since_epoch()).count();
-    }
+    struct Core {
+        explicit Core(const StartOptions& o) : opt(o), run(randomId()) { machineUptimeSec(); }
 
-    // Spin up the live screenshot streamer (idempotent). A repeat live_start
-    // while already streaming only refreshes params + the keepalive stamp —
-    // the server re-sends live_start every few seconds as a heartbeat.
-    void startLive() {
-        if (opt_.noScreenshots) return;             // never stream (see live_start)
-        if (liveRunning_.exchange(true)) return;   // already streaming
-        if (liveThread_.joinable()) liveThread_.join();  // reap a finished run
-        eventLog("live stream started (fps " + to_string(liveFps_.load()) +
-                          ", width " + to_string(liveWidth_.load()) +
-                          ", quality " + to_string(liveQuality_.load()) + ")");
-        logNotice("anchorbolt") << "live stream started";
-        liveThread_ = thread([this]() { liveLoop(); });
-    }
+        static void launch(const shared_ptr<Core>& c) {
+            c->self = c;
+            c->alive = 3;
+            thread([c]() { c->controlLoop(); c->exitThread(); }).detach();
+            thread([c]() { c->runnerLoop(false); c->exitThread(); }).detach();
+            thread([c]() { c->runnerLoop(true); c->exitThread(); }).detach();
+            if (!c->opt.noScreenshots) {
+                c->alive += 2;
+                for (int i = 0; i < 2; ++i)
+                    thread([c]() { c->uploadLoop(); c->exitThread(); }).detach();
+            }
+        }
 
-    // Stop streaming and join. Safe to call when not streaming (reaps a thread
-    // that already self-exited on idle without double-logging the stop).
-    void stopLive(const string& reason) {
-        bool was = liveRunning_.exchange(false);
-        if (liveThread_.joinable()) liveThread_.join();
-        if (was) {
+        void exitThread() {
+            lock_guard<mutex> lock(mu);
+            --alive;
+            cv.notify_all();
+        }
+
+        void stop() {
+            lock_guard<mutex> lock(mu);
+            if (stopping) return;
+            stopping = true;
+            deadline = chrono::steady_clock::now() + chrono::seconds(kDrainSec);
+            liveRunning = false;
+            cv.notify_all();
+        }
+
+        // True when every thread finished within the drain.
+        bool waitDone() {
+            unique_lock<mutex> lock(mu);
+            return cv.wait_until(lock, deadline, [&] { return alive == 0; });
+        }
+
+        void addResult(Json r) {
+            lock_guard<mutex> lock(mu);
+            results.push_back(std::move(r));
+            cv.notify_all();
+        }
+
+        static int64_t nowNs() {
+            return chrono::duration_cast<chrono::nanoseconds>(
+                       chrono::steady_clock::now().time_since_epoch()).count();
+        }
+
+        // --- control lane ---------------------------------------------------
+
+        // Poll interval right now (mu held).
+        chrono::milliseconds interval() const {
+            int ms = control::kIdlePollMs;
+            if (chrono::steady_clock::now() < fastUntil || liveRunning)
+                ms = control::kFastPollMs;
+            if (hintMs > 0) ms = min(ms, std::clamp(hintMs, control::kFastPollMs, control::kIdlePollMs));
+            return chrono::milliseconds(ms);
+        }
+
+        void controlLoop() {
+            tcx::curl::HttpClient cli;
+            cli.setBaseUrl(opt.serverUrl);
+            if (!opt.token.empty()) cli.setBearerToken(opt.token);
+            const string path = "/api/control/" + opt.appId;
+            bool reachable = true, mismatchWarned = false, refusedWarned = false;
+            auto nextAt = chrono::steady_clock::now();   // first poll at once
+            unique_lock<mutex> lock(mu);
+            for (;;) {
+                cv.wait_until(lock, nextAt, [&] {
+                    return stopping || (!results.empty() && chrono::steady_clock::now() >= notBefore);
+                });
+                bool last = stopping;
+                if (last) {
+                    // The command in progress gets the drain to finish; queued
+                    // ones will not run, and their callers are told so.
+                    cv.wait_until(lock, deadline - chrono::milliseconds(700),
+                                  [&] { return running == 0; });
+                    for (auto* q : {&quickJobs, &appJobs}) {
+                        for (auto& j : *q)
+                            if (jsafe::boolean(j.cmd, "reply", true))
+                                results.push_back(Json{{"id", jsafe::str(j.cmd, "id")}, {"ok", false},
+                                                       {"error", "not run: anchorbolt start is stopping"}});
+                        q->clear();
+                    }
+                    if (results.empty() && ackPending.empty()) break;
+                }
+                // One request: acks, results and the live state. The last one
+                // says closing, so the server hands it no new commands.
+                vector<string> acks(ackPending.begin(), ackPending.end());
+                vector<Json> sent;
+                sent.swap(results);
+                Json body = {{"proto", control::kProto}, {"run", run}, {"uptime", machineUptimeSec()},
+                             {"agent", kAnchorboltVersion}, {"ack", acks},
+                             {"results", sent}, {"live", {{"on", liveRunning.load()}}}};
+                if (last) body["closing"] = true;
+                long timeout = last ? max<long>(1, (long)chrono::duration_cast<chrono::seconds>(
+                                                   deadline - chrono::steady_clock::now()).count())
+                                    : (sent.empty() ? 10 : 30);
+                lock.unlock();
+                cli.setTimeout(timeout);
+                auto res = cli.request("POST", path, dumpSafe(body), "application/json");
+                Json j = Json::parse(res.body, nullptr, false);
+                lock.lock();
+                int st = res.statusCode;
+                bool ok = st == 200 && j.is_object() && jsafe::i64(j, "proto") == control::kProto;
+                auto now = chrono::steady_clock::now();
+                auto wait = chrono::milliseconds(control::kIdlePollMs);
+                if (ok) {
+                    for (auto& id : acks) ackPending.erase(id);
+                    if (!reachable) logNotice("anchorbolt") << "command channel: fleet server reachable again";
+                    if (mismatchWarned) logNotice("anchorbolt") << "command channel: the fleet server takes commands now";
+                    reachable = true;
+                    mismatchWarned = refusedWarned = false;
+                    hintMs = (int)jsafe::i64(j, "pollMs", 0);
+                    takeReply(j);
+                    wait = interval();
+                } else {
+                    // Not delivered: the results go again (they are also the acks).
+                    results.insert(results.begin(), sent.begin(), sent.end());
+                    if (st == 404) {
+                        if (!mismatchWarned) {
+                            mismatchWarned = true;
+                            string msg = "[control] the fleet server has no HTTP command channel (HTTP 404;"
+                                         " it is older than 0.10.0): remote restart/update/reboot, tool"
+                                         " calls and live view are off for this app. Update `anchorbolt"
+                                         " serve` to 0.10.0 or later; supervision, records and logs work as usual";
+                            logWarning("anchorbolt") << msg;
+                            eventLog(msg);
+                        }
+                        wait = chrono::seconds(60);
+                    } else if (st == 401 || st == 403) {
+                        if (!refusedWarned) {
+                            refusedWarned = true;
+                            logWarning("anchorbolt") << "command channel: the fleet server refused us (HTTP "
+                                                     << st << "): check the agent token; retrying every 60 s";
+                        }
+                        wait = chrono::seconds(60);
+                    } else if (st == 400) {
+                        logWarning("anchorbolt") << "command channel: the fleet server rejected a poll (HTTP 400): "
+                                                 << res.body.substr(0, 200) << "; retrying in 60 s";
+                        wait = chrono::seconds(60);
+                    } else if (reachable) {
+                        reachable = false;
+                        logWarning("anchorbolt") << "command channel: fleet server unreachable ("
+                                                 << (st ? "HTTP " + to_string(st) : res.error) << ")";
+                    }
+                }
+                if (last) break;
+                nextAt = now + wait;
+                notBefore = ok ? now : nextAt;
+            }
+        }
+
+        // A reply from the server (control poll or live frame), mu held: new
+        // commands go to the runner, repeats are acknowledged again, and the
+        // live state follows the server's.
+        void takeReply(const Json& j) {
+            auto now = chrono::steady_clock::now();
+            for (auto& c : jsafe::array(j, "cmds")) {
+                string id = jsafe::str(c, "id");
+                if (id.empty()) continue;
+                ackPending.insert(id);
+                if (!seen.insert(id).second) continue;   // a resend: run once only
+                seenOrder.push_back(id);
+                if (seenOrder.size() > 1024) {
+                    seen.erase(seenOrder.front());
+                    seenOrder.pop_front();
+                }
+                string action = jsafe::str(c, "action");
+                bool app = action == "call" || action == "list_tools";
+                (app ? appJobs : quickJobs).push_back(Job{c, now});
+                fastUntil = now + chrono::seconds(control::kFastForSec);
+            }
+            if (!quickJobs.empty() || !appJobs.empty()) cv.notify_all();
+            if (!j.is_object() || !j.contains("live")) return;
+            const Json& l = j["live"];
+            if (l.is_object()) {
+                if (opt.noScreenshots) return;   // never stream (no images leave this machine)
+                liveFps     = (int)std::clamp<int64_t>(jsafe::i64(l, "fps", 10), 1, 15);
+                liveWidth   = (int)std::clamp<int64_t>(jsafe::i64(l, "width", 960), 320, 1920);
+                liveQuality = (int)std::clamp<int64_t>(jsafe::i64(l, "quality", 60), 20, 90);
+                liveWantNs = nowNs();
+                if (!liveRunning && !stopping) startLive();
+            } else if (l.is_null() && liveRunning) {
+                liveRunning = false;   // the capture thread logs the stop
+                liveStopReason = "nobody watching";
+            }
+        }
+
+        // --- runner ----------------------------------------------------------
+
+        // app = the runner for commands that ask the app; the other one runs
+        // restart / reboot / update / rollback, which never wait on it.
+        void runnerLoop(bool app) {
+            auto& q = app ? appJobs : quickJobs;
+            unique_lock<mutex> lock(mu);
+            for (;;) {
+                cv.wait(lock, [&] { return stopping || !q.empty(); });
+                if (stopping) break;
+                Job job = std::move(q.front());
+                q.pop_front();
+                bool input = !jsafe::boolean(job.cmd, "reply", true);
+                // Stale input (the app hung or the queue backed up) is no use:
+                // a click seconds late lands somewhere else.
+                if (input && (inputFailing ||
+                              chrono::steady_clock::now() - job.at > chrono::seconds(kInputStaleSec))) {
+                    ++inputDropped;
+                    continue;
+                }
+                ++running;
+                lock.unlock();
+                Json r;
+                try {
+                    r = execute(job.cmd);
+                } catch (const exception& e) {
+                    r = Json{{"id", jsafe::str(job.cmd, "id")}, {"ok", false}, {"error", string("failed: ") + e.what()}};
+                }
+                lock.lock();
+                --running;
+                if (!r.is_null()) results.push_back(std::move(r));
+                if (input && inputFailing) {
+                    // Failing input: drop what is queued behind it too.
+                    for (auto it = appJobs.begin(); it != appJobs.end();) {
+                        if (!jsafe::boolean(it->cmd, "reply", true)) { ++inputDropped; it = appJobs.erase(it); }
+                        else ++it;
+                    }
+                }
+                cv.notify_all();
+            }
+        }
+
+        // Run one command. The reply to post ({id, ok, result|error}), or null
+        // when none goes out from here (reboot: the loop answers; input).
+        Json execute(const Json& m) {
+            string id = jsafe::str(m, "id");
+            string action = jsafe::str(m, "action");
+            bool wantsReply = jsafe::boolean(m, "reply", true);
+            Json reply = {{"id", id}};
+
+            if (action == "restart") {
+                // At most one remote restart per kRemoteRestartInterval: a double
+                // click or a repeated request restarts the app once. The
+                // supervisor's own restarts (exit, hang) are not counted.
+                auto now = chrono::steady_clock::now();
+                if (lastRemoteRestart && now - *lastRemoteRestart < kRemoteRestartInterval) {
+                    auto ago = chrono::duration_cast<chrono::seconds>(now - *lastRemoteRestart).count();
+                    reply["ok"] = false;
+                    reply["error"] = "restart refused: the last remote restart was requested " +
+                                     to_string(ago) + " s ago (at most one per " +
+                                     to_string(kRemoteRestartInterval.count()) + " s)";
+                } else {
+                    lastRemoteRestart = now;
+                    g_restartRequested = true;
+                    reply["ok"] = true;
+                    reply["result"] = {{"message", "restart initiated"}};
+                }
+            } else if (action == "reboot") {
+                string why = rebootRefusal(opt);
+                if (!why.empty()) {
+                    reply["ok"] = false;
+                    reply["error"] = why;
+                } else {
+                    // Who asked, as the server names it; it goes into the event text.
+                    string by = jsafe::str(m, "by");
+                    for (char& c : by) if ((unsigned char)c < 0x20) c = ' ';
+                    if (by.size() > 120) by.resize(120);
+                    {
+                        lock_guard<mutex> lock(g_rebootMutex);
+                        g_rebootCmdId = id;
+                        g_rebootBy = by.empty() ? "an operator" : by;
+                    }
+                    g_rebootPending = true;
+                    g_rebootRequested = true;
+                    // Answered by the supervision loop once the reboot command ran.
+                    return Json();
+                }
+            } else if (action == "update") {
+                // Allowed by default (server-side operator role is the gate); an app
+                // that must never be remotely updated opts out with --deny-update.
+                if (opt.denyUpdate) {
+                    reply["ok"] = false;
+                    reply["error"] = "blocked by supervisor: this app was started with --deny-update";
+                } else if (g_updateRunning) {
+                    reply["ok"] = false;
+                    reply["error"] = "an update is already running";
+                } else {
+                    startUpdateJob(opt);
+                    reply["ok"] = true;
+                    reply["result"] = {{"message",
+                        "update started — progress streams into the log; the app restarts only if the build succeeds"}};
+                }
+            } else if (action == "rollback") {
+                fs::path prev = opt.runPath + ".prev";
+                error_code ec;
+                if (opt.denyUpdate) {
+                    reply["ok"] = false;
+                    reply["error"] = "blocked by supervisor: this app was started with --deny-update";
+                } else if (g_updateRunning) {
+                    reply["ok"] = false;
+                    reply["error"] = "an update is running; wait for it to finish";
+                } else if (!fs::exists(prev, ec)) {
+                    reply["ok"] = false;
+                    reply["error"] = "no previous binary kept (no update has run here)";
+                } else {
+#ifdef _WIN32
+                    // The running exe is write-locked but renameable: swap by
+                    // moving it aside instead of copying over it.
+                    error_code e2;
+                    fs::remove(opt.runPath + ".old", e2);
+                    fs::rename(opt.runPath, opt.runPath + ".old", ec);
+                    if (!ec) fs::rename(prev, opt.runPath, ec);
+#else
+                    fs::copy_file(prev, opt.runPath, fs::copy_options::overwrite_existing, ec);
+#endif
+                    if (ec) {
+                        reply["ok"] = false;
+                        reply["error"] = "restoring previous binary failed: " + ec.message();
+                    } else {
+                        eventLog("[update] manual rollback: previous binary restored; restarting");
+                        g_restartRequested = true;
+                        reply["ok"] = true;
+                        reply["result"] = {{"message", "previous binary restored; restarting"}};
+                    }
+                }
+            } else if (action == "list_tools" || action == "call") {
+                // Fresh client per command: never share the supervision loop's
+                // connection. Live input gets a short timeout: nobody waits for
+                // it, and a hung app must not hold the queue for long.
+                httplib::Client cli(kAppMcpHost, opt.port);
+                cli.set_connection_timeout(2, 0);
+                cli.set_read_timeout(wantsReply ? 10 : kInputTimeoutSec, 0);
+                if (action == "list_tools") {
+                    if (auto r = callRpc(cli, "tools/list")) {
+                        reply["ok"] = true;
+                        reply["result"] = *r;
+                    } else {
+                        reply["ok"] = false;
+                        reply["error"] = "app did not answer tools/list";
+                    }
+                } else {
+                    string tool = jsafe::str(m, "tool");
+                    // No supervisor gate on the tool surface: a mutating tool exists
+                    // only if the app registered it (input injection comes from
+                    // setToolLevel(Control)), so the app's own MCP surface IS the
+                    // control opt-in. The server side already restricts this to the
+                    // operator role.
+                    if (opt.noScreenshots && isImageTool(tool)) {
+                        // Refused by name before the app is asked: no pixels read.
+                        reply["ok"] = false;
+                        reply["error"] = kNoScreenshotsError;
+                    } else if (auto r = callTool(cli, tool, jsafe::object(m, "args"))) {
+                        // Catch-all for tools not on the list (e.g. an app's own
+                        // tool that returns an image block): withhold the image.
+                        if (opt.noScreenshots && r->is_object() && r->contains("mimeType") &&
+                            r->contains("data")) {
+                            reply["ok"] = false;
+                            reply["error"] = kNoScreenshotsError;
+                        } else {
+                            reply["ok"] = true;
+                            reply["result"] = *r;
+                        }
+                    } else {
+                        reply["ok"] = false;
+                        reply["error"] = "tool call failed or app unresponsive";
+                    }
+                }
+            } else {
+                reply["ok"] = false;
+                reply["error"] = "unknown action";
+            }
+
+            if (wantsReply) return reply;
+            // Live input: nobody waits for it. Failures are logged once per
+            // streak; while they last, queued input is dropped.
+            bool ok = reply.value("ok", false);
+            lock_guard<mutex> lock(mu);
+            if (!ok && !inputFailing) {
+                logWarning("anchorbolt") << "live input " << jsafe::str(m, "tool") << " failed: "
+                                         << jsafe::str(reply, "error") << "; dropping queued input";
+            } else if (ok && inputFailing) {
+                logNotice("anchorbolt") << "live input works again (" << inputDropped << " dropped)";
+                inputDropped = 0;
+            }
+            inputFailing = !ok;
+            return Json();
+        }
+
+        // --- live ------------------------------------------------------------
+
+        // Start the capture thread (mu held, not running). A stopped thread may
+        // still be finishing its last screenshot call; the generation tells it
+        // to exit without touching the new run.
+        void startLive() {
+            liveRunning = true;
+            uint64_t gen = ++liveGen;
+            liveStopReason = "nobody watching";
+            eventLog("live stream started (fps " + to_string(liveFps.load()) +
+                     ", width " + to_string(liveWidth.load()) +
+                     ", quality " + to_string(liveQuality.load()) + ")");
+            logNotice("anchorbolt") << "live stream started";
+            ++alive;
+            thread([c = self.lock(), gen]() { c->liveLoop(gen); c->exitThread(); }).detach();
+        }
+
+        // Poll the app's screenshot tool at the requested fps on a dedicated
+        // connection and hand each JPEG to the upload slots. This never touches
+        // the supervision loop's client.
+        //
+        // Failures back off. A hidden/occluded window fails at once, and a window
+        // that renders no frame fails only after ~5 s while holding one of the
+        // app's few MCP worker threads. Polling at the requested fps through that
+        // would just keep the app's workers busy for nothing, so after
+        // kLiveFailsBeforeBackoff misses in a row we poll once per kLiveBackoff
+        // (counted from the END of the failed call) until a frame succeeds; the
+        // state change is logged once each way. Requests are strictly sequential
+        // on this one thread, and the read timeout is longer than the app's own
+        // 5 s capture timeout so we never give up on a call the app is still
+        // working on and stack a second one behind it.
+        static constexpr int kLiveFailsBeforeBackoff = 3;
+        static constexpr chrono::seconds kLiveBackoff{5};
+
+        bool liveCurrent(uint64_t gen) const { return liveRunning && liveGen == gen && !g_stop; }
+
+        void liveLoop(uint64_t gen) {
+            httplib::Client cli(kAppMcpHost, opt.port);
+            cli.set_connection_timeout(2, 0);
+            cli.set_read_timeout(7, 0);
+            int fails = 0;
+            bool backoff = false;
+            while (liveCurrent(gen)) {
+                auto frameStart = chrono::steady_clock::now();
+                // Safety stop: the server's replies keep saying "live" while a
+                // browser watches; 10 s without that (server gone) ends it.
+                if (nowNs() - liveWantNs.load() > 10LL * 1000 * 1000 * 1000) {
+                    lock_guard<mutex> lock(mu);
+                    if (liveGen == gen) {
+                        liveRunning = false;
+                        liveStopReason = "idle timeout";
+                    }
+                    break;
+                }
+                int fps = std::clamp(liveFps.load(), 1, 15);
+                Json args = {{"format", "jpg"},
+                             {"width", liveWidth.load()},
+                             {"quality", liveQuality.load()}};
+                bool ok = false;
+                if (auto t = callTool(cli, "tc_get_screenshot", args)) {
+                    if (t->contains("data") && (*t)["data"].is_string()) {
+                        auto jpg = b64decode((*t)["data"].get<string>());
+                        if (!jpg.empty()) {
+                            lock_guard<mutex> lock(mu);
+                            if (liveGen == gen && liveRunning) {
+                                // Both slots busy: the newer frame replaces the waiting one.
+                                pendingFrame.assign(jpg.begin(), jpg.end());
+                                pendingNo = ++frameNo;
+                                cv.notify_all();
+                            }
+                            ok = true;
+                        }
+                    }
+                }
+                if (ok) {
+                    fails = 0;
+                    if (backoff) {
+                        backoff = false;
+                        logNotice("anchorbolt") << "live view: screenshots work again; back to "
+                                                << fps << " fps";
+                    }
+                } else if (++fails >= kLiveFailsBeforeBackoff && !backoff) {
+                    backoff = true;
+                    logWarning("anchorbolt") << "live view: " << fails
+                                             << " screenshot failures in a row (window hidden or not rendering?);"
+                                             << " retrying every " << kLiveBackoff.count() << "s";
+                }
+                // Pace to the target fps (or the backoff period), sleeping in
+                // slices so stop stays snappy.
+                auto until = backoff
+                    ? chrono::steady_clock::now() + kLiveBackoff
+                    : frameStart + chrono::duration_cast<chrono::steady_clock::duration>(
+                                       chrono::duration<double>(1.0 / fps));
+                while (liveCurrent(gen) && chrono::steady_clock::now() < until) {
+                    this_thread::sleep_for(chrono::milliseconds(10));
+                }
+            }
+            string reason;
+            {
+                lock_guard<mutex> lock(mu);
+                if (liveGen != gen) return;   // a newer run took over: it logs its own stop
+                pendingFrame.clear();
+                reason = stopping ? "shutdown" : liveStopReason;
+            }
             eventLog("live stream stopped (" + reason + ")");
             logNotice("anchorbolt") << "live stream stopped (" << reason << ")";
         }
-    }
 
-    // Poll the app's screenshot tool at the requested fps on a dedicated
-    // connection and push each JPEG frame over the command WebSocket. Base64
-    // TEXT frames, not binary: WsHub (serve) only decodes text, and
-    // websocket::Client::send(vector) actually emits a TEXT opcode regardless —
-    // so raw binary would arrive mislabeled. The screenshot tool already hands
-    // us base64, so we forward it verbatim (no decode/re-encode). This never
-    // touches the supervision loop's client.
-    //
-    // Failures back off. A hidden/occluded window fails at once, and a window
-    // that renders no frame fails only after ~5 s while holding one of the
-    // app's few MCP worker threads. Polling at the requested fps through that
-    // would just keep the app's workers busy for nothing, so after
-    // kLiveFailsBeforeBackoff misses in a row we poll once per kLiveBackoff
-    // (counted from the END of the failed call) until a frame succeeds; the
-    // state change is logged once each way. Requests are strictly sequential
-    // on this one thread, and the read timeout is longer than the app's own
-    // 5 s capture timeout so we never give up on a call the app is still
-    // working on and stack a second one behind it.
-    static constexpr int kLiveFailsBeforeBackoff = 3;
-    static constexpr chrono::seconds kLiveBackoff{5};
-
-    void liveLoop() {
-        httplib::Client cli(kAppMcpHost, opt_.port);
-        cli.set_connection_timeout(2, 0);
-        cli.set_read_timeout(7, 0);
-        bool idle = false;
-        int fails = 0;
-        bool backoff = false;
-        while (liveRunning_ && !g_stop) {
-            auto frameStart = chrono::steady_clock::now();
-            // Auto-stop: the browser's polling keeps live_start flowing; 10s of
-            // silence means nobody is watching.
-            if (nowNs() - liveKeepaliveNs_.load() > 10LL * 1000 * 1000 * 1000) {
-                idle = true;
-                break;
-            }
-            int fps = std::clamp(liveFps_.load(), 1, 15);
-            Json args = {{"format", "jpg"},
-                         {"width", liveWidth_.load()},
-                         {"quality", liveQuality_.load()}};
-            bool ok = false;
-            if (auto t = callTool(cli, "tc_get_screenshot", args)) {
-                if (t->contains("data") && (*t)["data"].is_string()) {
-                    wsSend(dumpSafe(Json{{"type", "frame"}, {"data", (*t)["data"]}}));
-                    ok = true;
+        // One upload slot: sends the newest captured frame and takes the reply
+        // like a control poll's.
+        void uploadLoop() {
+            tcx::curl::HttpClient cli;
+            cli.setBaseUrl(opt.serverUrl);
+            cli.setTimeout(5);
+            if (!opt.token.empty()) cli.setBearerToken(opt.token);
+            cli.addHeader(control::kHdrRun, run);
+            const string path = "/api/liveframe/" + opt.appId;
+            unique_lock<mutex> lock(mu);
+            for (;;) {
+                cv.wait(lock, [&] { return stopping || !pendingFrame.empty(); });
+                if (stopping) break;
+                string jpg;
+                jpg.swap(pendingFrame);
+                uint64_t no = pendingNo;
+                vector<string> acks(ackPending.begin(), ackPending.end());
+                lock.unlock();
+                string ackHdr;
+                for (auto& a : acks) ackHdr += (ackHdr.empty() ? "" : ",") + a;
+                cli.addHeader(control::kHdrFrame, to_string(no));
+                cli.addHeader(control::kHdrUptime, to_string(machineUptimeSec()));
+                cli.addHeader(control::kHdrAck, ackHdr.empty() ? "-" : ackHdr);
+                auto res = cli.request("POST", path, jpg, "image/jpeg");
+                Json j = Json::parse(res.body, nullptr, false);
+                lock.lock();
+                if (res.statusCode == 200 && j.is_object() && jsafe::i64(j, "proto") == control::kProto) {
+                    for (auto& id : acks) ackPending.erase(id);
+                    takeReply(j);
                 }
-            }
-            if (ok) {
-                fails = 0;
-                if (backoff) {
-                    backoff = false;
-                    logNotice("anchorbolt") << "live view: screenshots work again; back to "
-                                            << fps << " fps";
-                }
-            } else if (++fails >= kLiveFailsBeforeBackoff && !backoff) {
-                backoff = true;
-                logWarning("anchorbolt") << "live view: " << fails
-                                         << " screenshot failures in a row (window hidden or not rendering?);"
-                                         << " retrying every " << kLiveBackoff.count() << "s";
-            }
-            // Pace to the target fps (or the backoff period), sleeping in
-            // slices so stop stays snappy.
-            auto until = backoff
-                ? chrono::steady_clock::now() + kLiveBackoff
-                : frameStart + chrono::duration_cast<chrono::steady_clock::duration>(
-                                   chrono::duration<double>(1.0 / fps));
-            while (liveRunning_ && !g_stop && chrono::steady_clock::now() < until) {
-                this_thread::sleep_for(chrono::milliseconds(10));
             }
         }
-        liveRunning_ = false;
-        if (idle) {
-            eventLog("live stream stopped (idle timeout)");
-            logNotice("anchorbolt") << "live stream stopped (idle timeout)";
-        }
-    }
 
-    // A message from the server. Anything malformed (not an object, wrong field
-    // types) is ignored; it must never take the supervisor down.
-    void handleMessage(const string& text) {
-        try {
-            handleMessageImpl(text);
-        } catch (const exception& e) {
-            logWarning("anchorbolt") << "command message ignored: " << e.what();
-        } catch (...) {
-            logWarning("anchorbolt") << "command message ignored";
-        }
-    }
+        static constexpr int kInputTimeoutSec = 2;   // live input: app read timeout
+        static constexpr int kInputStaleSec = 3;     // live input older than this is dropped
 
-    void handleMessageImpl(const string& text) {
-        Json m = Json::parse(text, nullptr, false);
-        if (!m.is_object()) return;
-        if (jsafe::str(m, "type") == "error") {
-            logError("anchorbolt") << "server rejected command channel: " << jsafe::str(m, "error");
-            return;
-        }
-        if (jsafe::str(m, "type") != "cmd") return;
-        uint64_t id = jsafe::u64(m, "id");
-        string action = jsafe::str(m, "action");
-        Json reply = {{"type", "result"}, {"id", id}};
+        struct Job {
+            Json cmd;
+            chrono::steady_clock::time_point at;   // when it arrived
+        };
 
-        if (action == "restart") {
-            // At most one remote restart per kRemoteRestartInterval: a double
-            // click or a repeated request restarts the app once. The
-            // supervisor's own restarts (exit, hang) are not counted.
-            auto now = chrono::steady_clock::now();
-            if (lastRemoteRestart_ && now - *lastRemoteRestart_ < kRemoteRestartInterval) {
-                auto ago = chrono::duration_cast<chrono::seconds>(now - *lastRemoteRestart_).count();
-                reply["ok"] = false;
-                reply["error"] = "restart refused: the last remote restart was requested " +
-                                 to_string(ago) + " s ago (at most one per " +
-                                 to_string(kRemoteRestartInterval.count()) + " s)";
-            } else {
-                lastRemoteRestart_ = now;
-                g_restartRequested = true;
-                reply["ok"] = true;
-                reply["result"] = {{"message", "restart initiated"}};
-            }
-        } else if (action == "reboot") {
-            string why = rebootRefusal(opt_);
-            if (!why.empty()) {
-                reply["ok"] = false;
-                reply["error"] = why;
-            } else {
-                // Who asked, as the server names it; it goes into the event text.
-                string by = jsafe::str(m, "by");
-                for (char& c : by) if ((unsigned char)c < 0x20) c = ' ';
-                if (by.size() > 120) by.resize(120);
-                {
-                    lock_guard<mutex> lock(g_rebootMutex);
-                    g_rebootCmdId = id;
-                    g_rebootBy = by.empty() ? "an operator" : by;
-                }
-                g_rebootPending = true;
-                g_rebootRequested = true;
-                // Answered by the supervision loop once the reboot command ran.
-                return;
-            }
-        } else if (action == "update") {
-            // Allowed by default (server-side operator role is the gate); an app
-            // that must never be remotely updated opts out with --deny-update.
-            if (opt_.denyUpdate) {
-                reply["ok"] = false;
-                reply["error"] = "blocked by supervisor: this app was started with --deny-update";
-            } else if (g_updateRunning) {
-                reply["ok"] = false;
-                reply["error"] = "an update is already running";
-            } else {
-                startUpdateJob(opt_);
-                reply["ok"] = true;
-                reply["result"] = {{"message",
-                    "update started — progress streams into the log; the app restarts only if the build succeeds"}};
-            }
-        } else if (action == "rollback") {
-            fs::path prev = opt_.runPath + ".prev";
-            error_code ec;
-            if (opt_.denyUpdate) {
-                reply["ok"] = false;
-                reply["error"] = "blocked by supervisor: this app was started with --deny-update";
-            } else if (g_updateRunning) {
-                reply["ok"] = false;
-                reply["error"] = "an update is running; wait for it to finish";
-            } else if (!fs::exists(prev, ec)) {
-                reply["ok"] = false;
-                reply["error"] = "no previous binary kept (no update has run here)";
-            } else {
-#ifdef _WIN32
-                // The running exe is write-locked but renameable: swap by
-                // moving it aside instead of copying over it.
-                error_code e2;
-                fs::remove(opt_.runPath + ".old", e2);
-                fs::rename(opt_.runPath, opt_.runPath + ".old", ec);
-                if (!ec) fs::rename(prev, opt_.runPath, ec);
-#else
-                fs::copy_file(prev, opt_.runPath, fs::copy_options::overwrite_existing, ec);
-#endif
-                if (ec) {
-                    reply["ok"] = false;
-                    reply["error"] = "restoring previous binary failed: " + ec.message();
-                } else {
-                    eventLog("[update] manual rollback: previous binary restored; restarting");
-                    g_restartRequested = true;
-                    reply["ok"] = true;
-                    reply["result"] = {{"message", "previous binary restored; restarting"}};
-                }
-            }
-        } else if (action == "list_tools" || action == "call") {
-            // Fresh client per command: this runs on the WS thread, never
-            // share the supervision loop's connection.
-            httplib::Client cli(kAppMcpHost, opt_.port);
-            cli.set_connection_timeout(2, 0);
-            cli.set_read_timeout(10, 0);
-            if (action == "list_tools") {
-                if (auto r = callRpc(cli, "tools/list")) {
-                    reply["ok"] = true;
-                    reply["result"] = *r;
-                } else {
-                    reply["ok"] = false;
-                    reply["error"] = "app did not answer tools/list";
-                }
-            } else {
-                string tool = jsafe::str(m, "tool");
-                // No supervisor gate on the tool surface: a mutating tool exists
-                // only if the app registered it (input injection comes from
-                // setToolLevel(Control)), so the app's own MCP surface IS the
-                // control opt-in. The server side already restricts this to the
-                // operator role.
-                if (opt_.noScreenshots && isImageTool(tool)) {
-                    // Refused by name before the app is asked: no pixels read.
-                    reply["ok"] = false;
-                    reply["error"] = kNoScreenshotsError;
-                } else if (auto r = callTool(cli, tool, jsafe::object(m, "args"))) {
-                    // Catch-all for tools not on the list (e.g. an app's own
-                    // tool that returns an image block): withhold the image.
-                    if (opt_.noScreenshots && r->is_object() && r->contains("mimeType") &&
-                        r->contains("data")) {
-                        reply["ok"] = false;
-                        reply["error"] = kNoScreenshotsError;
-                    } else {
-                        reply["ok"] = true;
-                        reply["result"] = *r;
-                    }
-                } else {
-                    reply["ok"] = false;
-                    reply["error"] = "tool call failed or app unresponsive";
-                }
-            }
-        } else if (action == "live_start" && opt_.noScreenshots) {
-            // Refused here, whatever the server's UI shows: this venue sends
-            // no images. The screen is never read.
-            reply["ok"] = false;
-            reply["error"] = kNoScreenshotsError;
-        } else if (action == "live_start") {
-            // Keepalive + params for the live screenshot stream. Read-only
-            // (screenshots only) — watching never involves the app's tools.
-            liveFps_     = (int)std::clamp<int64_t>(jsafe::i64(m, "fps", 10), 1, 15);
-            liveWidth_   = (int)std::clamp<int64_t>(jsafe::i64(m, "width", 960), 320, 1920);
-            liveQuality_ = (int)std::clamp<int64_t>(jsafe::i64(m, "quality", 60), 20, 90);
-            liveKeepaliveNs_ = nowNs();
-            startLive();
-            reply["ok"] = true;
-            reply["result"] = {{"message", "live streaming"}};
-        } else if (action == "live_stop") {
-            stopLive("stopped by request");
-            reply["ok"] = true;
-            reply["result"] = {{"message", "live stopped"}};
-        } else {
-            reply["ok"] = false;
-            reply["error"] = "unknown action";
-        }
-        wsSend(dumpSafe(reply));
-    }
+        const StartOptions opt;
+        const string run;          // this process: serve never hands a command to two runs
+        weak_ptr<Core> self;
 
-    static constexpr chrono::seconds kRemoteRestartInterval{60};
-    optional<chrono::steady_clock::time_point> lastRemoteRestart_;  // WS thread only
+        mutable mutex mu;          // guards everything below that is not atomic
+        condition_variable cv;
+        bool stopping = false;
+        chrono::steady_clock::time_point deadline;
+        int alive = 0;             // threads still running
 
-    StartOptions opt_;
-    string url_;
-    tcx::websocket::Client ws_;
-    EventListener openL_, msgL_, closeL_;
-    atomic<int64_t> openSinceMs_{0};     // steady-clock ms of the last onOpen (for staleOpen)
+        set<string> seen;          // command ids received in this run
+        deque<string> seenOrder;   // ...oldest first, bounded
+        set<string> ackPending;    // received; the server has not seen the ack yet
+        vector<Json> results;      // finished; not delivered yet
+        deque<Job> quickJobs;      // received, not run yet: restart, reboot, update, ...
+        deque<Job> appJobs;        // ...tool calls and live input (they wait on the app)
+        int running = 0;           // commands being run right now
+        chrono::steady_clock::time_point fastUntil{}, notBefore{};
+        int hintMs = 0;            // the server's pollMs
 
-    // Live view: a dedicated screenshot streamer over the same WebSocket.
-    mutex sendMutex_;                    // serializes all ws_.send() callers
-    thread liveThread_;
-    atomic<bool> liveRunning_{false};
-    atomic<int> liveFps_{10}, liveWidth_{960}, liveQuality_{60};
-    atomic<int64_t> liveKeepaliveNs_{0}; // last live_start; drives the 10s auto-stop
+        atomic<bool> liveRunning{false};
+        atomic<uint64_t> liveGen{0};
+        string liveStopReason;
+        atomic<int> liveFps{10}, liveWidth{960}, liveQuality{60};
+        atomic<int64_t> liveWantNs{0};   // last reply that asked for live
+        string pendingFrame;       // newest captured frame waiting for a slot
+        uint64_t pendingNo = 0, frameNo = 0;
+
+        bool inputFailing = false; // the last live input failed
+        uint64_t inputDropped = 0;
+
+        // quick runner only
+        optional<chrono::steady_clock::time_point> lastRemoteRestart;
+    };
+
+    shared_ptr<Core> core_;
 };
 
 bool parseArgs(const vector<string>& args, StartOptions& opt) {
@@ -3342,8 +3563,14 @@ bool parseArgs(const vector<string>& args, StartOptions& opt) {
             opt.token = tok;
         }
         else if (a == "--pair")     { auto v = next("--pair");     if (!v) return false; opt.pairCode = *v; }
-        else if (a == "--ws-port")  { auto v = next("--ws-port");  if (!v) return false; opt.wsPort = stoi(*v); }
-        else if (a == "--ws-url")   { auto v = next("--ws-url");   if (!v) return false; opt.wsUrl = *v; }
+        else if (a == "--ws-port" || a == "--ws-url") {
+            // 0.9.x: the WebSocket command channel. Gone in 0.10.0 (commands
+            // ride HTTP to --server); accepted and ignored so an autostart
+            // entry that still passes it keeps supervising.
+            auto v = next(a.c_str()); if (!v) return false;
+            cerr << "anchorbolt start: " << a << " is ignored (0.10.0 has no WebSocket;"
+                    " commands go over HTTP to the --server URL)" << endl;
+        }
         else if (a == "--deny-update")   { opt.denyUpdate = true; }
         else if (a == "--deny-reboot")   { opt.denyReboot = true; }
         else if (a == "--no-screenshots") { opt.noScreenshots = true; }
@@ -3481,8 +3708,11 @@ bool loadConfig(const fs::path& path, StartOptions& opt) {
              << "pass --server <url> once (or --no-server) instead." << endl;
     }
     if (c.contains("port")) { opt.port = c["port"].get<int>(); opt.portExplicit = true; }
-    opt.wsPort    = c.value("wsPort", opt.wsPort);
-    opt.wsUrl     = c.value("wsUrl", opt.wsUrl);
+    for (const char* k : {"wsPort", "wsUrl"}) {
+        if (c.contains(k))
+            cerr << "anchorbolt start: config key '" << k << "' is ignored (0.10.0 has no"
+                    " WebSocket; commands go over HTTP to the fleet server URL)" << endl;
+    }
     opt.denyUpdate   = c.value("denyUpdate", opt.denyUpdate);
     opt.denyReboot   = c.value("denyReboot", opt.denyReboot);
     opt.noScreenshots = c.value("noScreenshots", opt.noScreenshots);
@@ -4220,11 +4450,6 @@ static void printConfigTemplate() {
         "  // Or point at a gitignored file that holds a pre-minted token:\n"
         "  // \"tokenFile\": \"anchorbolt.token\",\n"
         "\n"
-        "  // Command channel over a reverse proxy / tunnel: only needed if the WS hub\n"
-        "  // isn't reachable at <server-host>:<port+1>. https servers default to the\n"
-        "  // wss://<host>/ws convention, so usually you can omit this.\n"
-        "  // \"wsUrl\": \"wss://ops.example.com/ws\",\n"
-        "\n"
         "  // Remote control (input injection) needs no flag: it works only if the app\n"
         "  // registered control tools (mcp::setToolLevel(mcp::ToolLevel::Control)). Remote update\n"
         "  // (git pull + rebuild) is allowed by default for operators; set denyUpdate\n"
@@ -4516,6 +4741,24 @@ int cmdStart(const vector<string>& args) {
     // the sender thread; the loop below never waits on the network.
     unique_ptr<PushSender> push;
     optional<CommandChannel> channel;
+    // Exit with the fleet-server threads done. When one overran its drain it is
+    // still inside a request (curl, the logger) and must not meet the static
+    // destructors: everything durable is written by then (event lines and the
+    // cursor are saved synchronously), so the process ends at once instead.
+    auto finish = [&](int rc) -> int {
+        if (channel) channel->stop();
+        bool clean = true;
+        if (push) clean = push->shutdown() && clean;
+        if (channel) clean = channel->shutdown() && clean;
+        if (!clean) {
+            logNotice("anchorbolt") << "exiting with a fleet-server request still in flight";
+            cout.flush();
+            cerr.flush();
+            fflush(nullptr);
+            _Exit(rc);
+        }
+        return rc;
+    };
     // ONE event stream, two audiences: the notification sinks (Slack etc.)
     // and the fleet dashboard (wall badge + event list) get the same events.
     auto fireEvent = [&](const string& ev, const string& msg) {
@@ -4590,7 +4833,7 @@ int cmdStart(const vector<string>& args) {
             eventLog("app failed to launch; giving up");
             fireEvent("down", "app failed to launch; giving up");
             if (notifier) notifier->flushAndStop();
-            return 1;
+            return finish(1);
 #else
             logError("anchorbolt") << "fork failed; retrying in 5s";
             eventLog("fork failed; retrying in 5s");
@@ -4640,18 +4883,6 @@ int cmdStart(const vector<string>& args) {
                           {"screenshots", !opt.noScreenshots}, {"mcp", mcpState}};
             if (!appGit.empty()) hb["git"] = appGit;
             push->heartbeat(std::move(hb));
-            // A heartbeat reached the server but it holds no command-channel
-            // WS for us, while we still think ours is Open: it's half-open
-            // (serve restart / dropped tunnel). Force a reconnect so the
-            // live/control features come back without waiting for a TCP FIN
-            // that may never arrive. (The verdict is from the latest reply
-            // the sender got, usually the previous cycle's heartbeat.)
-            auto v = push->takeWsVerdict();
-            if (channel && v && !v->connected && channel->staleOpen(v->sentAt)) {
-                logWarning("anchorbolt")
-                    << "server has no command channel for us; reconnecting";
-                channel->forceReconnect();
-            }
         };
 
         while (!g_stop) {
@@ -4666,7 +4897,7 @@ int cmdStart(const vector<string>& args) {
                     fireEvent("down", how + "; giving up");
                     if (notifier) notifier->flushAndStop();
                     closeProc(proc);
-                    return 1;
+                    return finish(1);
                 }
                 logWarning("anchorbolt") << how;
                 eventLog(how + " (" + machineMemNote() + ")");
@@ -4685,7 +4916,6 @@ int cmdStart(const vector<string>& args) {
             }
 
             if (push) push->shipLogs();
-            if (channel) channel->maintain();
 
             // Remote reboot: stop the app here; the reboot itself follows
             // below, once the app is down.
@@ -4858,7 +5088,7 @@ int cmdStart(const vector<string>& args) {
                         fireEvent("down", how + "; giving up");
                         if (notifier) notifier->flushAndStop();
                         closeProc(proc);
-                        return 1;
+                        return finish(1);
                     }
                     logWarning("anchorbolt") << how;
                     eventLog(how + " (" + machineMemNote() + ")");
@@ -4890,7 +5120,7 @@ int cmdStart(const vector<string>& args) {
         if (rebooting) {
             // The app is down. Records to disk and the event out (briefly),
             // then the reboot command; the command is answered from here.
-            uint64_t cmdId;
+            string cmdId;
             string by;
             {
                 lock_guard<mutex> lock(g_rebootMutex);
@@ -4956,6 +5186,7 @@ int cmdStart(const vector<string>& args) {
     logNotice("anchorbolt") << "anchorbolt stopped (restarts: " << restarts << ")";
     eventLog("anchorbolt stopped (restarts: " + to_string(restarts) + ")");
     fireEvent("stop", "anchorbolt stopped (restarts: " + to_string(restarts) + ")");
+    if (channel) channel->stop();   // its last results go out while the records drain
     if (notifier) {
         notifier->flushAndStop();
         g_notifier.reset();
@@ -4963,9 +5194,7 @@ int cmdStart(const vector<string>& args) {
     // Final flush so the shutdown events reach the server too (bounded: an
     // unreachable server must not hold up exit), then persist the cursor
     // unconditionally — the lazy 60s cadence doesn't apply to exit.
-    if (push) push->shutdown();
-    if (channel) channel->shutdown();
-    return 0;
+    return finish(0);
 }
 
 fs::path startResolveApp(const fs::path& input, vector<string>& tried) {

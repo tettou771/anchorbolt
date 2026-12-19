@@ -13,7 +13,7 @@ choices are what they are. For step-by-step usage see the
 - [No-disk mode](#no-disk-mode)
 - [The fleet server (`serve`)](#the-fleet-server-serve)
 - [Storage and retention](#storage-and-retention)
-- [The command channel (WebSocket)](#the-command-channel-websocket)
+- [The command channel (HTTP)](#the-command-channel-http)
 - [Remote update](#remote-update)
 - [Live view and remote control](#live-view-and-remote-control)
 - [Authentication](#authentication)
@@ -35,7 +35,7 @@ AnchorBolt ships as a single executable with four subcommands:
   watches it, restarts it, and — with `--server` — pushes heartbeats,
   events, thumbnails and logs home.
 - **`anchorbolt serve`** — the fleet server. The dashboard, ingest endpoints,
-  DB-free storage, the WebSocket command hub, and the AI-facing `/mcp`.
+  DB-free storage, the command channel, and the AI-facing `/mcp`.
 - **`anchorbolt token`** — mints and revokes the two token classes on the
   server side.
 - **`anchorbolt approvals`** — lists and decides the AI approval queue from
@@ -140,7 +140,7 @@ Images keep their own endpoints (`POST /api/thumb/<id>`,
 `/api/image/<id>/<name>`) with the raw JPEG as the body; the record fields go
 in headers (`X-Anchorbolt-Proto: 3`, `-Spool`, `-Seq`, `-At` = capture time,
 `-Sent-At`, `-From`). `from` is the oldest record the venue still has. Every
-reply is `{"ok", "proto": 3, "spool", "seq", "ahead", "wsConnected"}`: the
+reply is `{"ok", "proto": 3, "spool", "seq", "ahead"}`: the
 server holds every record up to `seq`, plus the ranges in `ahead`.
 
 **The server dedups and acknowledges only what it wrote.** It keeps, per app,
@@ -318,7 +318,7 @@ writes itself are its own business.
 ## The fleet server (`serve`)
 
 `serve` is a headless TrussC app hosting an HTTP server (via the vendored
-httplib) plus a small WebSocket hub. It answers:
+httplib) on one port. It answers:
 
 - **Ingest** (from agents): `POST /api/records/<id>` (heartbeats and events,
   batched), `POST /api/thumb/<id>` and `POST /api/image/<id>/<name>` (raw
@@ -328,8 +328,12 @@ httplib) plus a small WebSocket hub. It answers:
 - **Read** (for the dashboard): `GET /api/apps`, `/api/thumb/<id>`,
   `/api/image/<id>/<name>`, `/api/history/<id>` (heartbeat series),
   `/api/log/<id>?after=<seq>`, `/api/alert/<id>?after=<seq>`.
-- **Command bridge**: `POST /api/command/<id>` relays a request to the app
-  over the WebSocket hub and blocks on the reply.
+- **Command channel** (from agents): `POST /api/control/<id>` (the poll that
+  fetches commands and returns results) and `POST /api/liveframe/<id>` (live
+  frames, raw JPEG); see the command channel.
+- **Command bridge**: `POST /api/command/<id>` queues a command for the app
+  and blocks on its result; `POST /api/input/<id>` queues live-view input and
+  returns at once.
 - **The dashboard** at `/` — one self-contained HTML page, no external assets.
 
 The dashboard shows the **wall** (a live thumbnail per app, green/red,
@@ -392,8 +396,7 @@ migration-free, and readable with `less` when everything else is broken.
 4 MiB are refused (413), an app may hold at most 32 named status images (429),
 and HTTP bodies over 16 MiB are refused. Each refusal is logged. JSON endpoints
 (`/mcp`, the dashboard API, and the agents' record and log pushes) require
-`Content-Type: application/json`; `anchorbolt start` already sends it. A WebSocket
-connection must send a valid hello within 10 s or it is closed.
+`Content-Type: application/json`; `anchorbolt start` already sends it.
 
 **Retention** (`--keep-days`, default 90, 0 = forever) prunes stored JSONL and
 images older than the cutoff, hourly. Thumbnails get an extra thinning: the last
@@ -414,27 +417,58 @@ gives the day.
 
 ---
 
-## The command channel (WebSocket)
+## The command channel (HTTP)
 
 The interactive features — Restart / Update buttons, live view, remote control,
 the AI passthrough — need the server to *talk to* an app, not just receive from
-it. That runs over a WebSocket:
+it. The venue side dials out over the same HTTP(S) URL it pushes to (NAT- and
+proxy-friendly: no inbound port at the venue, no second port on the server,
+`https_proxy` honored) and asks for its commands:
 
-- Each app's agent keeps **one outbound WebSocket** to the server's hub
-  (NAT-friendly; the venue side dials out, no inbound port at the venue).
-- The hub is a minimal RFC6455 server built over TrussC's `TcpServer`, on a
-  **separate port** (server port + 1, default 54723) — the vendored httplib has
-  no WebSocket support, so the hub is its own thing.
-- Server→agent is `{type:"cmd", id, action, …}`; the reply is
-  `{type:"result", id, ok, …}`. `POST /api/command/<id>` bridges an HTTP request
-  onto this and blocks on the matching reply (15s timeout; 45s for reboot,
-  which the venue answers once it has stopped the app and run the reboot
-  command).
+- **Control poll.** `anchorbolt start` posts `POST /api/control/<id>` every
+  **3 s**, and every **0.5 s** for 30 s after it received a command, while it
+  streams live, and while the server asks for it (`pollMs` in the reply: the
+  server says 0.5 s while an operator has that app's detail view open). The
+  poll runs on its own thread with its own connection, apart from the record
+  and log sender and from the supervision loop, so a backlog, a slow server or
+  a hung app never delays a command, and the poll goes on through the restart
+  pause.
+- **Commands ride the reply.** The reply carries the commands queued for this
+  venue (`{"cmds": [{id, action, ...}], "live", "pollMs"}`). Commands that
+  ask the app (tool calls, live input) run one at a time in arrival order on
+  one runner thread (a tool call can wait 10 s on the app, live input 2 s; the
+  poll goes on meanwhile); restart, reboot, update and rollback run on another
+  at once, so a hung app never holds them up. Live input that is a few seconds
+  old, or queued while input is failing, is dropped. Command ids carry a per-process
+  server epoch, so they never repeat across serve restarts.
+- **Acknowledge, resend, run once.** The next request names the ids it received
+  (`ack`); the server resends a command in every reply until it sees the ack or
+  the result. The venue drops a repeat by id. Each `start` process sends a
+  random **run** id: the server never hands a command delivered to one run to
+  another, so a `start` that restarted (crash, reboot) never runs a command
+  twice. A caller still waiting on such a command is told the venue restarted
+  before answering. For `reboot`, every request carries the machine's uptime:
+  the machine rebooted if it has been up for less time than has passed since
+  the server handed the reboot over (two monotonic clocks, so a wall-clock
+  step on a board without an RTC cannot flip the verdict). None of this needs
+  the venue's disk, so it holds in no-disk mode too. On exit the venue's last
+  request says `closing`: it carries the result of the command in progress
+  and is handed nothing new.
+- **Results go back at once.** A finished command's result rides the next
+  control request, sent right away (it is also the acknowledgement).
+  `POST /api/command/<id>` and the fleet MCP tools block on it: 20 s by
+  default, 45 s for reboot, which the venue answers once it has stopped the
+  app and run the reboot command. A real reboot often takes longer: the
+  caller is then told so, and the outcome (the venue's late answer, or the
+  verdict when it comes back, within 10 min) is recorded as an event for the
+  app, in the serve log and, for an approved reboot, as the approval's result.
+  A venue that has not polled for 10 s is "not connected": a command fails at
+  once instead of waiting.
 - **Which commands a server sends.** `serve --allow-commands <groups>` limits
   them: `restart`, `live` (live view), `update` (update + roll back), `call`
   (the app's own MCP tools: tool console, remote control, `app_call`,
   `app_list_tools`) and `reboot`; default all. Every command passes one
-  function on its way to the hub, which refuses an action outside the list
+  function on its way to the venue, which refuses an action outside the list
   with `'<group>' commands are not available on this server (...)` — the HTTP
   API, the dashboard, the fleet MCP tools and the approval queue all go
   through it. `/api/me` reports the allowed groups (`commands`) so the
@@ -446,13 +480,19 @@ it. That runs over a WebSocket:
   last one was requested. The supervisor's own restarts (exit, hang) are not
   counted.
 
-Behind a reverse proxy or tunnel that exposes a single hostname, the venue side
-can't reach `host:port+1`. An `https://` server URL signals a TLS-terminating
-proxy in front, so the agent derives the hub as **`wss://<host>/ws`** by convention —
-route that path to the hub in your proxy (the hub ignores the path in its
-handshake, so no server-side change is needed). A non-standard proxy path needs
-an explicit **`--ws-url`**. Either way, monitoring works fully over the HTTP
-route alone — only the interactive features use the hub.
+Delivery takes up to one poll: at most 3 s for an idle venue (plus the round
+trip), at most 0.5 s while busy or watched. The server's keep-alive (2 s) is
+shorter than the idle poll, so an idle venue would not hold a serve worker
+thread even with a client that keeps its connections (the venue opens one per
+request today).
+
+**Versions.** The command channel needs `anchorbolt start` and `serve` 0.10.0 or
+later. Before 0.10.0 it ran over a WebSocket hub on a second port; that is
+gone. A 0.10 venue against an older server keeps pushing records and logs and
+logs once that commands are off; an older venue against a 0.10 server does the
+same, and the server logs once per app that it never polls. The old options
+(`start --ws-url`, `--ws-port`, config `wsUrl` / `wsPort`, `serve --ws-port`)
+are accepted with a warning and ignored.
 
 ---
 
@@ -514,10 +554,18 @@ sends `reboot`.
 ## Live view and remote control
 
 The **Live** button streams the app's screen: the agent polls
-`tc_get_screenshot` and pushes JPEG frames over the same command WebSocket
-(~10fps), only while a browser is watching — polling the frame endpoint starts
-the stream, and the agent auto-stops 10s after the browser leaves. Zero explicit
-lifecycle. If screenshots keep failing (a hidden window, or one that renders no
+`tc_get_screenshot` (~10fps) and posts each JPEG as is to
+`POST /api/liveframe/<id>`, only while a browser is watching. Zero explicit
+lifecycle: each browser poll of `GET /api/live/<id>` keeps the app "watched"
+for 5 s, the replies to the venue's control polls and frames say `live` while
+it is, and `null` once the browser has left, which stops the stream (the
+agent also stops by itself if the server stops asking for 10 s). Two frames
+may be in flight at once, so a long round trip costs less frame rate; the
+server keeps the newest. Input while watching (mouse, keys) goes through
+`POST /api/input/<id>`, which queues it and answers at once — a drag sends ~20
+events a second, and waiting on each would hold a server thread — and reaches
+the venue in the reply to its next frame. A move still queued is replaced by
+the next one, so a fast drag cannot build a backlog. If screenshots keep failing (a hidden window, or one that renders no
 frame and only fails after ~5s), the agent backs off to one attempt every few
 seconds until a frame comes through, and never has more than one request in
 flight, so a broken capture does not keep the app's MCP workers busy.
@@ -530,7 +578,7 @@ frame. Looking on request is allowed by default; hitch-sensitive installations
 lower the automatic push with a slow `--thumb-interval` (e.g. 3600) or `0`,
 and can still be looked at. An installation that must not send images runs
 `--no-screenshots` (config `noScreenshots`): the agent then sends no
-thumbnails or status images, refuses `live_start`, and refuses relayed calls to
+thumbnails or status images, never streams live, and refuses relayed calls to
 `tc_get_screenshot`, `tc_save_screenshot`, `tc_get_status_image`,
 `tc_get_stencil`, `tc_analyze_image` and `tc_start_recording` before they reach
 the app; a relayed reply from any other tool that carries an image is withheld
@@ -561,8 +609,8 @@ SHA-256 hashes.
 
 **Agent tokens** (in `config/apps.json`, `{app-id: {token: <sha256>, group,
 hidden}}` — the one roster, which also carries each app's group and visibility) —
-an app's publish-only identity. There is **no open mode**: every ingest request
-and WebSocket hello must authenticate, so a fleet is closed by default and
+an app's publish-only identity. There is **no open mode**: every ingest and
+command-channel request must authenticate, so a fleet is closed by default and
 knowing the URL alone grants nothing. The id is bound to the token at mint
 time; an app derives its id from the token (`POST /api/whoami`, a hash
 reverse-lookup) rather than declaring one — so there is no `--id`, and a leaked
@@ -649,7 +697,7 @@ approve tool, so an AI cannot approve its own request:
   id can be omitted. CLI decisions are written one-file-per-decision under
   `state/approval-decisions/` and picked up by serve's sweeper (~2 s), so the CLI
   never races serve's own `state/approvals.json` writes and execution — which needs
-  the agent WebSocket — always happens inside serve.
+  the command channel — always happens inside serve.
 
 The queue lives in `state/approvals.json` and survives a serve restart. To find the
 data directory without `--data`, the CLI reads the **runtime pointer** serve
@@ -789,6 +837,8 @@ level can't masquerade as a failure at the next.
 | health poll (supervisor → app MCP) | `--watchdog-timeout` / 3 ≈ 3 s | frequent enough that the watchdog window means ~3 chances, cheap enough to not matter |
 | hang watchdog (restart) | 10 s wall-clock | wall-clock since the last healthy reply — HTTP timeouts can't stretch it |
 | boot grace | 120 s | heavy apps (shader warmup, model loads) routinely need more than 15 s for their first healthy reply |
+| command poll (venue → server) | 3 s; 0.5 s for 30 s after a command, while live, while the app's detail view is open | an idle poll keeps a command at most 3 s away; the fast poll makes follow-ups (a tool console session, live input) feel immediate. Its own thread and connection: a slow record push never delays it |
+| command wait (dashboard / fleet MCP) | 20 s; reboot 45 s | one poll, the app's own 10 s tool timeout, and the result's trip back |
 | push HTTP timeout (venue → server) | 10 s | measured on Raspberry-Pi-class boxes over a tunnel: 2 s produced false "unreachable" streaks — a *late* reply is not a *dead* server. The push runs on its own thread, and records wait in the spool, so a slow round-trip delays delivery but loses nothing |
 | `offline` status (red dot AND notify event) | `--offline-after` 60 s | ONE threshold: the wall shows the server's offline verdict — the same flag that fires the notification — so "red" and "you got paged" are a single state. A machine that died can't report it; only sustained silence shows it (the alive time: the newest record time). ~20 heartbeat periods keeps a tunnel flap from paging anyone, while a real crash reaches you sooner via the down/restart notifications. A silence announced by a clean `stop` (planned shutdown) turns the dot red but does not notify — see the Notifications section |
 | event notification window | `--notify-within` 600 s | an event older than this when it arrives (resent from the spool) is stored, not paged one by one; one summary counts them |

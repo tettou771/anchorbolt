@@ -245,17 +245,14 @@ per service.
 ## 7. Remote control over a tunnel
 
 To reach apps from anywhere, put `serve` behind a reverse proxy or a
-Cloudflare tunnel. The dashboard is plain HTTP (port 54722), but the
-interactive features (Restart / Update buttons, live view, remote control) ride
-a **separate WebSocket hub** on port 54723 — so route a path to it.
+Cloudflare tunnel. Everything — the dashboard, the venues' pushes and the
+interactive features (Restart / Update buttons, live view, remote control) —
+is plain HTTP on one port (54722), so one route is all it takes.
 
-**cloudflared ingress** (same hostname, split by path):
+**cloudflared ingress:**
 
 ```yaml
 ingress:
-  - hostname: ops.example.com
-    path: /ws
-    service: ws://localhost:54723
   - hostname: ops.example.com
     service: http://localhost:54722
 ```
@@ -266,10 +263,11 @@ ingress:
 anchorbolt start -p myApp --server https://ops.example.com
 ```
 
-An `https://` server tells the agent a TLS-terminating proxy is in front, so it
-reaches the hub at `wss://<same-host>/ws` by convention — matching the ingress
-above. No per-app WS flag needed. (Only a non-standard proxy path needs an
-explicit `--ws-url wss://host/other`.)
+The venue fetches its commands over the same URL it pushes to, so whatever
+reaches the server for records (a proxy via `https_proxy` included) carries
+the commands too. (Before 0.10.0 the commands used a separate WebSocket hub on
+port 54723 behind a `/ws` route. A 0.10.0 server has no hub, so that route can
+go.)
 
 Now the detail view has a **Live** button. Click it to watch the screen; toggle
 **control** to drive it — clicks, drags and keystrokes go straight to the app.

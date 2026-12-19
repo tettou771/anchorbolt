@@ -1,0 +1,31 @@
+#pragma once
+// The command channel between `anchorbolt start` (venue) and `anchorbolt
+// serve`, over plain HTTP (control protocol 1, anchorbolt 0.10.0).
+//
+// The venue polls POST /api/control/<id> (every 3 s, every 0.5 s while busy)
+// and, while a browser watches, POSTs live frames to /api/liveframe/<id>. The
+// reply of either carries the commands for this venue; the venue acknowledges
+// them in its next request and posts results on the control endpoint.
+//
+// Command ids are "<serve epoch>-<n>": unique across serve restarts, so the
+// venue can drop a repeat by id alone. Every request names the `start` run
+// (a random id per process): serve never hands a command delivered to one
+// run to another, so a restarted venue never runs a command twice.
+
+namespace control {
+
+constexpr int kProto = 1;
+
+// Live frame request headers (the body is the raw JPEG).
+inline const char* const kHdrRun   = "X-Anchorbolt-Run";
+inline const char* const kHdrFrame = "X-Anchorbolt-Frame";   // frame number within the run
+inline const char* const kHdrAck   = "X-Anchorbolt-Ack";     // comma-separated command ids
+inline const char* const kHdrUptime = "X-Anchorbolt-Uptime"; // venue machine uptime, seconds
+
+constexpr int kIdlePollMs = 3000;   // venue: control poll when nothing is going on
+constexpr int kFastPollMs = 500;    // venue: after a command, while live, when serve asks
+constexpr int kFastForSec = 30;     // venue: fast poll lasts this long after a command
+constexpr int kReachableSec = 10;   // serve: a venue polled within this is reachable
+constexpr int kMaxCmdsPerReply = 32;
+
+}  // namespace control

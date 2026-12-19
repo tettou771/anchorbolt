@@ -44,7 +44,7 @@ VTMP=$T/vtmp
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$VCWD" "$VTMP" \
          "$T/app" "$T/app2" "$T/app3" "$T/app4" "$T/app5"
 DATA=$T/data
-PORT=$((18000 + RANDOM % 1000 * 2))   # serve uses PORT and PORT+1 (ws hub)
+PORT=$((18000 + RANDOM % 1000 * 2))
 MCP_PORT=$((PORT + 2000))
 URL=http://127.0.0.1:$PORT
 

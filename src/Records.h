@@ -14,8 +14,7 @@
 //
 // Reply (200, or 507 when the server could not store everything):
 //   {"ok", "proto":3, "spool", "seq":<every seq up to this is stored>,
-//    "ahead":[[a,b],...] (stored ranges past seq), "refused":[seq...],
-//    "wsConnected"}
+//    "ahead":[[a,b],...] (stored ranges past seq), "refused":[seq...]}
 // The server deduplicates by (spool, seq), so a resend is harmless.
 
 #include <TrussC.h>  // tc::Json
