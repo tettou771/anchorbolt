@@ -35,8 +35,10 @@
 // operator registry = open dashboard (bootstrap path), unless
 // `serve --require-auth`; a registry that is present but corrupt denies
 // everything instead. All registry writes are atomic (temp file + rename).
-// Verification re-reads the file per request: revocation is instant, no
-// sessions to invalidate.
+// Verification checks the file per request: revocation is instant, no
+// sessions to invalidate. (The app roster is parsed once and reused while a
+// stat of the file shows it unchanged; any rewrite, by serve or the CLI,
+// changes that.)
 //
 // CLI: anchorbolt token agent new|revoke <app-id>
 //      anchorbolt token operator new <name> --role viewer|operator|admin [--scope a,app:b]

@@ -20,6 +20,7 @@
 #include <TrussC.h>
 #include <impl/httplib.h>
 
+#include <functional>
 #include <future>
 
 #include <algorithm>
@@ -37,6 +38,7 @@
 #include <optional>
 #include <random>
 #include <thread>
+#include <type_traits>
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -58,6 +60,15 @@ namespace fs = std::filesystem;
 
 namespace {
 
+// HTTP worker threads: a fixed default sized for a small box instead of
+// httplib's hardware_concurrency()-based one. Under load the pool grows to
+// kThreadGrowth times this (a dashboard command waits up to 20 s on a worker,
+// a keep-alive connection holds one for up to 2 s idle); the extra threads
+// exit once idle.
+constexpr int kDefaultThreads = 8;
+constexpr int kThreadGrowth = 4;
+constexpr int kMaxThreads = 256;
+
 struct ServeOptions {
     int    port     = 54722;  // "truss" typed on the QWERTY number row
     string dataDir  = "anchorbolt-data";
@@ -72,6 +83,7 @@ struct ServeOptions {
     bool   requireAuth = false; // never fall back to the open dashboard
     optional<string> allowCommands;  // --allow-commands: command groups sent to
                                      // venues (unset = all of them)
+    int    threads = kDefaultThreads;  // HTTP worker threads kept running
 };
 
 struct ImageSlot {
@@ -159,6 +171,15 @@ void markWatched(const string& id) {
         it->second.watchedUntil = chrono::steady_clock::now() + chrono::seconds(kWatchedSec);
 }
 
+// What a position copy covers (see "ingest positions" below).
+struct PosFiles {
+    bool any = false;                 // a copy exists (read or written)
+    uint64_t gen = 0;                 // bumped by every save
+    map<string, uint64_t> sizes;      // plain daily file name -> bytes covered
+    uint64_t sinceCheckpoint = 0;     // row bytes appended since the checkpoint
+    bool owed = false;                // a checkpoint failed: the next save writes one
+};
+
 // Log ingest per app: where each source's chain stands — (venue file, end
 // offset) of the last batch appended — and the lock that serializes one app's
 // appends. Kept apart from g_apps so the disk work (append, fsync, position
@@ -170,6 +191,7 @@ struct LogIngest {
     bool loaded = false;                       // logpos.json read this session
     bool writeFailing = false;                 // last append failed (log once)
     map<string, pair<string, int64_t>> pos;    // src -> (file, end)
+    PosFiles files;
 };
 map<string, shared_ptr<LogIngest>> g_logIngest;
 mutex g_logIngestMutex;
@@ -353,35 +375,276 @@ void loadApprovals(const fs::path& dataDir) {
     }
 }
 
-// The stored log chain position (see LogIngest). Caller holds ing.m.
-fs::path logPosPath(const fs::path& dataDir, const string& id) {
-    return appContentDir(dataDir, id) / "logpos.json";
+// ---- ingest positions and crash recovery ----------------------------------
+// What the server holds of a venue's records (recpos) and logs (logpos) is
+// kept in two copies in the app's folder:
+//   <name>.json             rewritten after every request, never fsynced
+//   <name>.checkpoint.json  fsynced; written only for what the data rows
+//                           cannot tell (below), and every kCheckpointBytes
+// Each copy has a generation number and the size of every plain daily file
+// it covers (heartbeat-/alert- for records, log- for logs). An acknowledged
+// request costs one fsync per data file it appended to: the rows themselves
+// carry the position — a record row its seq and a tag of its spool ("sp"),
+// the last row of a log batch the batch's (file, end), line count and
+// generation ("pos"). On first use of an app after a
+// start, serve takes the newer readable copy and reads back the rows appended
+// past the sizes it lists (readBackRows), so the positions it reports always
+// match what the files hold:
+// - serve killed: the page cache survives, the plain copy is at most one
+//   request behind, and that request's rows are read back.
+// - power loss: the rows of every acknowledged request were fsynced. The
+//   plain copy may be old, empty or gone; then the checkpoint is used and
+//   more rows are read back. Rows written but not fsynced may survive or not;
+//   those that did count as stored (the venue resends the others), a torn
+//   last line is cut off, and files read back are fsynced before any of it
+//   is reported. A log position counts only if all its batch's lines are
+//   there before it (a power loss can leave zeroed ranges on some
+//   filesystems), and a record row only if its spool tag matches.
+// - A file that cannot be listed or read in full is neither cut nor counted
+//   as covered, and no checkpoint is written from that recovery.
+// - What has no row goes to the checkpoint before the reply: seqs settled
+//   without a row (images, refused records, records gone from the venue) and
+//   a log batch without lines. A new spool is checkpointed, with the folder
+//   fsynced, before its first row is written, so rows read back always belong
+//   to the spool of the copy they are read against.
+// - Retention packs or drops plain days under the appender's lock, with a
+//   checkpoint before (it covers their rows) and after (it no longer lists
+//   them): recovery never reads a .lz4, and never takes a late-row file
+//   recreated after packing for the one a copy lists.
+// - A copy from an older serve (no generation) was fsynced on every request
+//   and is taken as complete, and as the newest one: this serve writes a
+//   generation into both copies, so a copy without one was written later, by
+//   an older serve that ran after it (a downgrade and back).
+// - A failed checkpoint is owed: the next save writes one, with the folder
+//   fsynced.
+constexpr uint64_t kCheckpointBytes = 4 * 1024 * 1024;
+const vector<string> kRecDayPrefixes = {"heartbeat-", "alert-"};
+const vector<string> kLogDayPrefixes = {"log-"};
+
+size_t dailyPrefixLen(const string& n);
+
+enum class PosSync { None, File, Dir };   // Dir: also fsync the app folder
+
+bool saveLogPos(const fs::path& appDir, LogIngest& ing, PosSync sync);
+
+// The plain daily files (YYYY-MM-DD.jsonl) starting with one of `prefixes`,
+// name -> size. `ok` is cleared when the folder or a file size cannot be read
+// (the map then misses those files).
+map<string, uint64_t> plainDaySizes(const fs::path& appDir, const vector<string>& prefixes, bool& ok) {
+    map<string, uint64_t> out;
+    error_code ec;
+    fs::directory_iterator it(appDir, ec), end;
+    if (ec) {
+        if (ec != errc::no_such_file_or_directory) ok = false;
+        return out;
+    }
+    for (; it != end; it.increment(ec)) {
+        if (ec) break;
+        string n = it->path().filename().string();
+        size_t ps = dailyPrefixLen(n);
+        if (ps == 0 || n.size() != ps + 16) continue;   // plain only
+        if (find(prefixes.begin(), prefixes.end(), n.substr(0, ps)) == prefixes.end()) continue;
+        error_code e2;
+        uint64_t sz = it->file_size(e2);
+        if (e2) ok = false;
+        else out[n] = sz;
+    }
+    if (ec) ok = false;
+    return out;
 }
 
-void loadLogPos(const fs::path& dataDir, const string& id, LogIngest& ing) {
+Json sizesJson(const map<string, uint64_t>& sizes) {
+    Json j = Json::object();
+    for (auto& [n, sz] : sizes) j[n] = sz;
+    return j;
+}
+
+// The copy to recover from: one without a generation (from an older serve,
+// see above) if there is one, else the readable copy with the higher
+// generation; null if neither is readable. `found` tells whether either file
+// exists.
+Json loadPosCopies(const fs::path& appDir, const string& name, bool& found) {
+    Json best, legacy;
+    int64_t bestGen = -1;
+    for (const string& f : {name + ".checkpoint.json", name + ".json"}) {
+        ifstream in(appDir / f);
+        if (!in) continue;
+        found = true;
+        Json j = Json::parse(in, nullptr, false);
+        if (!j.is_object()) continue;
+        if (!j.contains("gen")) { legacy = std::move(j); continue; }
+        int64_t g = jsafe::i64(j, "gen");
+        if (g > bestGen) { best = std::move(j); bestGen = g; }
+    }
+    return legacy.is_object() ? legacy : best;
+}
+
+// Write both copies (the checkpoint only with sync, or when one is owed). `j`
+// holds the positions; the generation and the sizes are added here. Caller
+// holds the ingest lock.
+bool savePosCopies(const fs::path& appDir, const string& name, Json j, PosFiles& pf, PosSync sync) {
+    if (pf.owed) sync = PosSync::Dir;
+    j["gen"] = ++pf.gen;
+    j["sizes"] = sizesJson(pf.sizes);
+    string data = j.dump() + "\n";
+    bool ok = true;
+    if (sync != PosSync::None) {
+        ok = fileutil::writeAtomic(appDir / (name + ".checkpoint.json"), data);
+        if (ok && sync == PosSync::Dir) ok = fileutil::syncPath(appDir, true);
+        if (ok) pf.sinceCheckpoint = 0;
+        pf.owed = !ok;
+    }
+    if (!fileutil::writeAtomic(appDir / (name + ".json"), data, false)) ok = false;
+    pf.any = true;
+    return ok;
+}
+
+// Read back the rows appended to the plain daily files past the sizes in
+// `known` (a copy's "sizes"; a file it does not list, or lists bigger than it
+// is now, was created after it and is read whole). Each line goes to `row`
+// in order: the parsed row, or nullptr for a line that does not parse; a
+// nullptr also starts each file. A torn last line (a power loss mid-append,
+// never acknowledged) is cut off; files read back are fsynced. Returns the
+// sizes covered now. A file that cannot be read in full keeps the size it
+// had in `known` (it is read again next time) and clears `complete`, as does
+// a folder that cannot be listed. `known` not an object (a copy from an older
+// serve): nothing is read.
+map<string, uint64_t> readBackRows(const fs::path& appDir, const vector<string>& prefixes,
+                                   const Json& known, const function<void(const Json*)>& row,
+                                   bool& complete) {
+    bool listed = true;
+    map<string, uint64_t> cur = plainDaySizes(appDir, prefixes, listed);
+    if (!listed) {
+        complete = false;
+        logWarning("anchorbolt") << "cannot list the day files in " << appDir.string();
+        if (known.is_object())   // keep what the copy covers for the files missed
+            for (auto& [n, v] : known.items())
+                if (v.is_number_unsigned() && !cur.count(n)) cur[n] = v.get<uint64_t>();
+    }
+    if (!known.is_object()) return cur;
+    for (auto& [name, size] : cur) {
+        uint64_t from = 0;
+        auto k = known.find(name);
+        if (k != known.end() && k->is_number_unsigned()) from = k->get<uint64_t>();
+        if (from > size) from = 0;
+        if (from == size) continue;
+        fs::path p = appDir / name;
+        string buf;
+        bool readOk = false;
+        {
+            ifstream in(p, ios::binary);
+            if (in) {
+                in.seekg((streamoff)from);
+                buf.resize((size_t)(size - from));
+                in.read(buf.data(), (streamsize)buf.size());
+                readOk = in.gcount() == (streamsize)buf.size();
+            }
+        }
+        if (!readOk) {
+            logWarning("anchorbolt") << "cannot read " << p.string()
+                                     << " back; its rows are read again on the next start";
+            complete = false;
+            size = from;
+            continue;
+        }
+        size_t nl = buf.rfind('\n');
+        size_t keep = nl == string::npos ? 0 : nl + 1;
+        if (keep < buf.size()) {
+            error_code ec;
+            fs::resize_file(p, from + keep, ec);
+            logWarning("anchorbolt") << "cut " << buf.size() - keep << " byte(s) of a torn last line off "
+                                     << p.string();
+            if (ec) complete = false;
+            size = from + keep;
+        }
+        row(nullptr);
+        size_t a = 0;
+        while (a < keep) {
+            size_t b = buf.find('\n', a);
+            Json j = Json::parse(buf.begin() + (ptrdiff_t)a, buf.begin() + (ptrdiff_t)b, nullptr, false);
+            row(j.is_object() ? &j : nullptr);
+            a = b + 1;
+        }
+        if (!fileutil::syncPath(p)) {
+            logWarning("anchorbolt") << "could not fsync " << p.string();
+            complete = false;
+        }
+    }
+    return cur;
+}
+
+// The stored log chain position (see LogIngest). Caller holds ing.m.
+void loadLogPos(const fs::path& appDir, const string& id, LogIngest& ing) {
     if (ing.loaded) return;
-    ing.loaded = true;
-    fs::path p = logPosPath(dataDir, id);
-    ifstream in(p);
-    if (!in) return;   // never stored: the next batch starts the chain
-    Json j = Json::parse(in, nullptr, false);
+    bool found = false;
+    Json j = loadPosCopies(appDir, "logpos", found);
+    PosFiles files;
+    files.any = found;
+    map<string, pair<string, int64_t>> pos;
     if (!j.is_object()) {
-        logWarning("anchorbolt") << "log position file " << p.string()
-                                 << " is unreadable; the next batch from '" << id
-                                 << "' restarts the chain";
+        if (found)
+            logWarning("anchorbolt") << "log position file " << (appDir / "logpos.json").string()
+                                     << " is unreadable; the next batch from '" << id
+                                     << "' restarts the chain";
+        bool ok = true;
+        files.sizes = plainDaySizes(appDir, kLogDayPrefixes, ok);
+        ing.files = std::move(files);
+        ing.loaded = true;
         return;
     }
+    files.gen = (uint64_t)max<int64_t>(0, jsafe::i64(j, "gen"));
     for (const char* src : {"app", "sup"}) {
         const Json& s = jsafe::object(j, src);
         string f = jsafe::str(s, "file");
-        if (!f.empty()) ing.pos[src] = {f, jsafe::i64(s, "end")};
+        if (!f.empty()) pos[src] = {f, jsafe::i64(s, "end")};
     }
+    // The newest batch marker per source past the copy, taken only when all
+    // the batch's lines are there before it (consecutive parseable rows of
+    // that source). The later of two rows with the same generation wins (a
+    // leftover of an append whose cut-back failed, then the real one).
+    const Json known = j.contains("sizes") ? j["sizes"] : Json();
+    map<string, pair<uint64_t, pair<string, int64_t>>> newer;   // src -> (gen, pos)
+    uint64_t top = files.gen;
+    string runSrc;
+    int64_t run = 0;
+    bool complete = true;
+    files.sizes = readBackRows(appDir, kLogDayPrefixes, known, [&](const Json* r) {
+        if (!r) { run = 0; runSrc.clear(); return; }
+        string src = jsafe::str(*r, "src", "app");
+        if (src != runSrc) { run = 0; runSrc = src; }
+        ++run;
+        const Json& p = jsafe::object(*r, "pos");
+        string f = jsafe::str(p, "file");
+        uint64_t n = (uint64_t)max<int64_t>(0, jsafe::i64(p, "n"));
+        int64_t lines = jsafe::i64(p, "lines");
+        if (f.empty() || n <= files.gen || (src != "app" && src != "sup")) return;
+        if (lines < 1 || run < lines) {
+            logWarning("anchorbolt") << "'" << id << "': a stored log batch ending at " << f << " @ "
+                                     << jsafe::i64(p, "end") << " misses lines; its position is not used";
+            return;
+        }
+        auto it = newer.find(src);
+        if (it == newer.end() || n >= it->second.first) newer[src] = {n, {f, jsafe::i64(p, "end")}};
+        top = max(top, n);
+    }, complete);
+    for (auto& [src, np] : newer) {
+        logNotice("anchorbolt") << "'" << id << "': " << src << " log position recovered from the stored lines ("
+                                << np.second.first << " @ " << np.second.second << ")";
+        pos[src] = np.second;
+    }
+    files.gen = top;
+    bool changed = !known.is_object() || known != sizesJson(files.sizes);
+    ing.pos = std::move(pos);
+    ing.files = std::move(files);
+    ing.loaded = true;
+    if (complete && changed && !saveLogPos(appDir, ing, PosSync::File))
+        logWarning("anchorbolt") << "could not write " << (appDir / "logpos.checkpoint.json").string();
 }
 
-bool saveLogPos(const fs::path& dataDir, const string& id, const LogIngest& ing) {
+bool saveLogPos(const fs::path& appDir, LogIngest& ing, PosSync sync) {
     Json j = Json::object();
     for (auto& [src, p] : ing.pos) j[src] = {{"file", p.first}, {"end", p.second}};
-    return fileutil::writeAtomic(logPosPath(dataDir, id), j.dump() + "\n");
+    return savePosCopies(appDir, "logpos", j, ing.files, sync);
 }
 
 // After a serve restart the in-memory log ring is empty, but the agent keeps its
@@ -425,7 +688,8 @@ void preloadAppLogs(const fs::path& dataDir, const string& id, AppState& st) {
 // sentAt and arrival is shown on the dashboard instead.
 //
 // Dedup is by (spool, seq), persisted per app in recpos.json next to the data
-// (it survives a restart and travels with a backup of the app's folder). A
+// (it survives a restart and travels with a backup of the app's folder; see
+// "ingest positions" above for how it is kept crash-safe). A
 // record is acknowledged only once it is on disk; a write failure answers 507
 // with what was stored, and the venue sends the rest again.
 
@@ -437,6 +701,7 @@ struct RecIngest {
     bool writeFailing = false;         // last write failed (logged once)
     string spool;                      // the venue spool these seqs belong to
     records::RangeSet have;            // seqs stored (or refused for good)
+    PosFiles files;
 };
 map<string, shared_ptr<RecIngest>> g_recIngest;
 mutex g_recIngestMutex;
@@ -448,31 +713,68 @@ shared_ptr<RecIngest> recIngestFor(const string& id) {
     return p;
 }
 
-fs::path recPosPath(const fs::path& dataDir, const string& id) {
-    return appContentDir(dataDir, id) / "recpos.json";
+// The spool a record row belongs to, as stored on the row ("sp"): 8 hex
+// digits of FNV-1a. Read-back counts a row only for the spool of the copy.
+string spoolTag(const string& spool) {
+    uint32_t h = 2166136261u;
+    for (unsigned char c : spool) { h ^= c; h *= 16777619u; }
+    char buf[9];
+    snprintf(buf, sizeof(buf), "%08x", h);
+    return buf;
 }
+
+bool saveRecPos(const fs::path& appDir, RecIngest& ing, PosSync sync);
 
 // Caller holds ing.m.
-void loadRecPos(const fs::path& dataDir, const string& id, RecIngest& ing) {
+void loadRecPos(const fs::path& appDir, const string& id, RecIngest& ing) {
     if (ing.loaded) return;
-    ing.loaded = true;
-    fs::path p = recPosPath(dataDir, id);
-    ifstream in(p);
-    if (!in) return;   // never stored: everything the venue sends is new
-    Json j = Json::parse(in, nullptr, false);
+    bool found = false;
+    Json j = loadPosCopies(appDir, "recpos", found);
+    PosFiles files;
+    files.any = found;
     if (!j.is_object()) {
-        logWarning("anchorbolt") << "record position file " << p.string()
-                                 << " is unreadable; records from '" << id
-                                 << "' are taken as new (resends may be stored twice)";
+        if (found)
+            logWarning("anchorbolt") << "record position file " << (appDir / "recpos.json").string()
+                                     << " is unreadable; records from '" << id
+                                     << "' are taken as new (resends may be stored twice)";
+        bool ok = true;
+        files.sizes = plainDaySizes(appDir, kRecDayPrefixes, ok);
+        ing.files = std::move(files);
+        ing.loaded = true;
         return;
     }
-    ing.spool = jsafe::str(j, "spool");
-    ing.have = records::RangeSet::fromJson(j.contains("have") ? j["have"] : Json());
+    string spool = jsafe::str(j, "spool");
+    records::RangeSet have = records::RangeSet::fromJson(j.contains("have") ? j["have"] : Json());
+    files.gen = (uint64_t)max<int64_t>(0, jsafe::i64(j, "gen"));
+    const Json known = j.contains("sizes") ? j["sizes"] : Json();
+    const string tag = spoolTag(spool);
+    uint64_t back = 0;
+    bool complete = true;
+    files.sizes = readBackRows(appDir, kRecDayPrefixes, known, [&](const Json* r) {
+        if (!r) return;
+        auto it = r->find("seq");
+        if (it == r->end() || !it->is_number_unsigned()) return;
+        if (jsafe::str(*r, "sp") != tag) return;   // another spool's row
+        uint64_t seq = it->get<uint64_t>();
+        if (seq == 0 || have.contains(seq)) return;
+        have.add(seq);
+        ++back;
+    }, complete);
+    if (back > 0)
+        logNotice("anchorbolt") << "'" << id << "': " << back
+                                << " stored record(s) recovered from the data files";
+    bool changed = !known.is_object() || known != sizesJson(files.sizes);
+    ing.spool = std::move(spool);
+    ing.have = std::move(have);
+    ing.files = std::move(files);
+    ing.loaded = true;
+    if (complete && changed && !saveRecPos(appDir, ing, PosSync::File))
+        logWarning("anchorbolt") << "could not write " << (appDir / "recpos.checkpoint.json").string();
 }
 
-bool saveRecPos(const fs::path& dataDir, const string& id, const RecIngest& ing) {
+bool saveRecPos(const fs::path& appDir, RecIngest& ing, PosSync sync) {
     Json j = {{"spool", ing.spool}, {"have", ing.have.toJson()}};
-    return fileutil::writeAtomic(recPosPath(dataDir, id), j.dump() + "\n");
+    return savePosCopies(appDir, "recpos", j, ing.files, sync);
 }
 
 int64_t nowUnixMs() {
@@ -530,15 +832,21 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
     // the in-memory state, never across the disk work.
     auto ing = recIngestFor(id);
     lock_guard<mutex> ingLock(ing->m);
-    loadRecPos(dataDir, id, *ing);
+    error_code ec;
+    fs::create_directories(dir, ec);
+    loadRecPos(dir, id, *ing);
     bool posDirty = false;
+    bool noRow = false;   // a seq settled that no data row tells (see "ingest positions")
     if (ing->spool != spool) {
         if (!ing->spool.empty())
             logNotice("anchorbolt") << "'" << id << "' sends records from a new spool (" << spool
                                     << ", was " << ing->spool << "); its sequence starts over";
         ing->spool = spool;
         ing->have.clear();
-        posDirty = true;
+        // Durable before the new spool's first row: rows read back after a
+        // crash must never be counted against the old spool.
+        if (!saveRecPos(dir, *ing, PosSync::Dir))
+            logWarning("anchorbolt") << "could not write " << (dir / "recpos.checkpoint.json").string();
     }
     // Seqs below `from` are gone from the venue: nothing more will come for
     // them, so count them as settled (keeps the set one range).
@@ -548,7 +856,7 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
             logWarning("anchorbolt") << "'" << id << "': records " << c + 1 << ".." << from - 1
                                      << " are not stored here and no longer on the venue";
         ing->have.add(1, from - 1);
-        posDirty = true;
+        posDirty = noRow = true;
     }
 
     struct Todo { InRecord* r; int64_t t; };
@@ -590,6 +898,7 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
 
     // Rows per daily file (named by the corrected time), then the images.
     map<fs::path, pair<string, vector<uint64_t>>> rows;
+    const string tag = spoolTag(ing->spool);
     vector<Todo> images;
     for (auto& d : todo) {
         const InRecord& r = *d.r;
@@ -597,11 +906,11 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
         string day = localStampMs(d.t, "%Y-%m-%d");
         if (r.kind == "heartbeat") {
             auto& g = rows[dir / ("heartbeat-" + day + ".jsonl")];
-            g.first += dumpSafeRow(Json{{"at", at}, {"seq", r.seq}, {"health", r.data}});
+            g.first += dumpSafeRow(Json{{"at", at}, {"seq", r.seq}, {"sp", tag}, {"health", r.data}});
             g.second.push_back(r.seq);
         } else if (r.kind == "event") {
             auto& g = rows[dir / ("alert-" + day + ".jsonl")];
-            g.first += dumpSafeRow(Json{{"at", at}, {"seq", r.seq},
+            g.first += dumpSafeRow(Json{{"at", at}, {"seq", r.seq}, {"sp", tag},
                                         {"event", jsafe::str(r.data, "event", "alert")},
                                         {"text", jsafe::str(r.data, "text")}});
             g.second.push_back(r.seq);
@@ -620,10 +929,11 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
                                    << " the venue keeps them and sends them again";
         }
     };
-    error_code ec;
-    fs::create_directories(dir, ec);
     for (auto& [path, g] : rows) {
-        if (!fileutil::appendDurable(path, g.first)) { writeFailed(path); break; }
+        uintmax_t end = 0;
+        if (!fileutil::appendDurable(path, g.first, &end)) { writeFailed(path); break; }
+        ing->files.sizes[path.filename().string()] = end;
+        ing->files.sinceCheckpoint += g.first.size();
         for (uint64_t s : g.second) stored.add(s);
     }
     // Images: a frame byte-identical to the newest one we hold and newer than
@@ -654,6 +964,7 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
             if (!fileutil::writeAtomic(p, *r.jpeg)) { writeFailed(p); break; }
         }
         stored.add(r.seq);
+        noRow = true;
     }
     if (!failed && ing->writeFailing) {
         ing->writeFailing = false;
@@ -661,11 +972,16 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
     }
     for (auto& x : stored.r) ing->have.add(x.first, x.second);
     for (uint64_t s : refused) ing->have.add(s);
+    if (!refused.empty()) noRow = true;
     if (!stored.r.empty() || !refused.empty()) posDirty = true;
     // The records are on disk, so they are acknowledged even if the position
     // file cannot be written: a stale position costs duplicates, never loss.
-    if (posDirty && !saveRecPos(dataDir, id, *ing))
-        logWarning("anchorbolt") << "could not write " << recPosPath(dataDir, id).string();
+    // Rows are read back after a crash, so only what has none needs the
+    // fsynced checkpoint.
+    PosSync sync = noRow || ing->files.sinceCheckpoint >= kCheckpointBytes ? PosSync::File
+                                                                          : PosSync::None;
+    if (posDirty && !saveRecPos(dir, *ing, sync))
+        logWarning("anchorbolt") << "could not write " << (dir / "recpos.json").string();
 
     // In-memory state and notifications for what was stored.
     vector<pair<string, string>> notifyNow;   // (event, text)
@@ -1065,11 +1381,24 @@ void serveEvent(const fs::path& dataDir, const string& id, const string& ev, con
     int64_t now = nowUnixMs();
     string at = localStampMs(now, "%Y-%m-%dT%H:%M:%S");
     fs::path dir = appContentDir(dataDir, id);
-    error_code ec;
-    fs::create_directories(dir, ec);
-    fs::path file = dir / ("alert-" + localStampMs(now, "%Y-%m-%d") + ".jsonl");
-    if (!fileutil::appendDurable(file, dumpSafeRow(Json{{"at", at}, {"event", ev}, {"text", text}})))
-        logWarning("anchorbolt") << "could not write " << file.string();
+    {
+        // Same file as the venue's events: append under the record lock,
+        // after recovery has cut a torn last line (see "ingest positions").
+        auto ing = recIngestFor(id);
+        lock_guard<mutex> ingLock(ing->m);
+        error_code ec;
+        fs::create_directories(dir, ec);
+        loadRecPos(dir, id, *ing);
+        fs::path file = dir / ("alert-" + localStampMs(now, "%Y-%m-%d") + ".jsonl");
+        string row = dumpSafeRow(Json{{"at", at}, {"event", ev}, {"text", text}});
+        uintmax_t end = 0;
+        if (fileutil::appendDurable(file, row, &end)) {
+            ing->files.sizes[file.filename().string()] = end;
+            ing->files.sinceCheckpoint += row.size();
+        } else {
+            logWarning("anchorbolt") << "could not write " << file.string();
+        }
+    }
     {
         lock_guard<mutex> lock(g_appsMutex);
         auto& st = g_apps[id];
@@ -1504,11 +1833,53 @@ size_t dailyPrefixLen(const string& n) {
 
 bool validAppId(const string& id);
 
+// Pack or drop (`op`) plain day files of one app. Each runs under the lock its
+// appender holds (records for heartbeat/alert days, the log ingest lock for
+// log days), so a resent row written at the same moment either lands in the
+// plain file before `op` or in a fresh plain file after it. The positions are
+// checkpointed before (covering every row in those files) and after (no longer
+// listing them); see "ingest positions".
+void retirePlainDays(const fs::path& appDir, const vector<fs::path>& files,
+                     const function<void(const fs::path&)>& op) {
+    string id = appDir.filename().string();
+    vector<fs::path> recDays, logDays;
+    for (auto& p : files)
+        (p.filename().string().rfind("log-", 0) == 0 ? logDays : recDays).push_back(p);
+    // Without the checkpoint before, rows covered only by the unsynced copy
+    // could end up only in a .lz4 after a power loss: skip this app this
+    // pass. A failed checkpoint after is owed (the next save writes it); the
+    // plain copy written with it already leaves the retired files out.
+    auto retire = [&](const vector<fs::path>& days, PosFiles& pf, const function<bool(PosSync)>& save) {
+        if (pf.any && !save(PosSync::File)) {
+            logWarning("anchorbolt") << "retention: could not checkpoint the positions of '" << id
+                                     << "'; its old day files are left for the next pass";
+            return;
+        }
+        for (auto& p : days) {
+            op(p);
+            error_code ec;
+            if (!fs::exists(p, ec)) pf.sizes.erase(p.filename().string());
+        }
+        if (pf.any && !save(PosSync::Dir))
+            logWarning("anchorbolt") << "retention: could not checkpoint the positions of '" << id
+                                     << "'; retried on the next save";
+    };
+    if (!recDays.empty()) {
+        auto ing = recIngestFor(id);
+        lock_guard<mutex> lock(ing->m);
+        loadRecPos(appDir, id, *ing);
+        retire(recDays, ing->files, [&](PosSync s) { return saveRecPos(appDir, *ing, s); });
+    }
+    if (!logDays.empty()) {
+        auto ing = logIngestFor(id);
+        lock_guard<mutex> lock(ing->m);
+        loadLogPos(appDir, id, *ing);
+        retire(logDays, ing->files, [&](PosSync s) { return saveLogPos(appDir, *ing, s); });
+    }
+}
+
 // Compress an app's plain day files dated before `packBefore` (YYYY-MM-DD).
-// Each day is packed under the lock its appender holds (records for
-// heartbeat/alert days, the log ingest lock for log days), so a resent row
-// written at the same moment either lands in the plain file before it is
-// read or in a fresh plain file after it is removed.
+// Each day is packed through retirePlainDays (under its appender's lock).
 void packDailyFiles(const fs::path& appDir, const string& packBefore, lz4file::PackStats& st) {
     string id = appDir.filename().string();
     if (!validAppId(id)) return;
@@ -1528,14 +1899,8 @@ void packDailyFiles(const fs::path& appDir, const string& packBefore, lz4file::P
         if (n.compare(ps, 10, packBefore) < 0) plain.push_back(e.path());
     }
     for (auto& p : stale) fs::remove(p, ec);
-    auto recLock = recIngestFor(id);
-    auto logLock = logIngestFor(id);
     sort(plain.begin(), plain.end());
-    for (auto& p : plain) {
-        bool isLog = p.filename().string().rfind("log-", 0) == 0;
-        lock_guard<mutex> lock(isLog ? logLock->m : recLock->m);
-        lz4file::packDay(p, st);
-    }
+    retirePlainDays(appDir, plain, [&](const fs::path& p) { lz4file::packDay(p, st); });
 }
 
 void pruneData(const fs::path& dataDir, int keepDays) {
@@ -1559,15 +1924,24 @@ void pruneData(const fs::path& dataDir, int keepDays) {
             // Daily JSONL (heartbeat-YYYY-MM-DD.jsonl / log-... / alert-...,
             // plain or .lz4): compare the date embedded in the name against
             // the cutoff.
+            vector<fs::path> plainDrops;
             for (auto& e : fs::directory_iterator(appDir.path(), e2)) {
                 string n = e.path().filename().string();
                 size_t ps = dailyPrefixLen(n);
                 if (ps == 0) continue;
                 if (n.compare(ps, 10, dropDate) < 0) {
+                    if (n.size() == ps + 16 && validAppId(appDir.path().filename().string())) {
+                        plainDrops.push_back(e.path());   // plain: under the appender's lock
+                        continue;
+                    }
                     error_code e3;
                     if (fs::remove(e.path(), e3)) ++removed;
                 }
             }
+            retirePlainDays(appDir.path(), plainDrops, [&](const fs::path& p) {
+                error_code e3;
+                if (fs::remove(p, e3)) ++removed;
+            });
         }
         packDailyFiles(appDir.path(), packBefore, packed);
         removed += thinJpegs(appDir.path() / "thumbs", hourlyBefore, dropStamp);
@@ -1643,6 +2017,18 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
         else if (a == "--offline-after")     { auto v = next("--offline-after"); if (!v) return false; opt.offlineAfterSec = stoi(*v); }
         else if (a == "--notify-within")     { auto v = next("--notify-within"); if (!v) return false; opt.notifyWithinSec = stoi(*v); }
         else if (a == "--require-auth")      { opt.requireAuth = true; }
+        else if (a == "--threads") {
+            auto v = next("--threads"); if (!v) return false;
+            int n = 0;
+            size_t used = 0;
+            try { n = stoi(*v, &used); } catch (...) {}
+            if (used != v->size() || n < 1 || n > kMaxThreads) {
+                cerr << "anchorbolt serve: --threads needs a number from 1 to " << kMaxThreads
+                     << ", got '" << *v << "'" << endl;
+                return false;
+            }
+            opt.threads = n;
+        }
         else if (a == kAllowCommandsFlag)    { auto v = next(kAllowCommandsFlag); if (!v) return false; opt.allowCommands = *v; }
         else if (a == "--bind") {
             auto v = next("--bind"); if (!v) return false;
@@ -4592,6 +4978,19 @@ int cmdServe(const vector<string>& args) {
     // connections (it opens one per request today): idle polls would then
     // reconnect, while live frames and 0.5 s fast polls reuse theirs.
     svr.set_keep_alive_timeout(2);
+    // Replies go out at once: without this, a reply written in two parts
+    // (headers, then a body such as a thumbnail) waits for the client's
+    // delayed ACK, ~40 ms on Linux.
+    svr.set_tcp_nodelay(true);
+    svr.new_task_queue = [n = (size_t)opt.threads]() -> httplib::TaskQueue* {
+        // ThreadPool(base, max, ...) in the httplib bundled with TrussC; an
+        // older httplib's ThreadPool(n, max_queued) would take the second
+        // argument as a queue limit, so it gets a fixed pool instead.
+        if constexpr (is_constructible_v<httplib::ThreadPool, size_t, size_t, size_t, time_t>)
+            return new httplib::ThreadPool(n, n * kThreadGrowth);
+        else
+            return new httplib::ThreadPool(n);
+    };
 
     // Login: token in, HttpOnly cookie out. The dashboard shows an overlay
     // on any 401 and posts here.
@@ -5358,7 +5757,7 @@ int cmdServe(const vector<string>& args) {
         // only this per-app lock, never g_appsMutex.
         auto ing = logIngestFor(id);
         lock_guard<mutex> ingLock(ing->m);
-        loadLogPos(dataDir, id, *ing);
+        loadLogPos(dir, id, *ing);
         auto stIt = ing->pos.find(src);
         const pair<string, int64_t>* stored = stIt != ing->pos.end() ? &stIt->second : nullptr;
         if (!v2) {
@@ -5384,17 +5783,25 @@ int cmdServe(const vector<string>& args) {
             preloadAppLogs(dataDir, id, g_apps[id]);
         }
         vector<string> texts;
-        string rows;
         for (auto& l : jsafe::array(body, "lines")) {
-            if (!l.is_string()) continue;
-            texts.push_back(l.get<string>());
-            rows += Json({{"at", now}, {"src", src}, {"text", texts.back()}}).dump() + "\n";
+            if (l.is_string()) texts.push_back(l.get<string>());
+        }
+        // The batch's last row carries its position, so a crash before the
+        // position file is written loses nothing (see "ingest positions").
+        string rows;
+        for (size_t i = 0; i < texts.size(); ++i) {
+            Json row = {{"at", now}, {"src", src}, {"text", texts[i]}};
+            if (i + 1 == texts.size() && !bfile.empty())
+                row["pos"] = {{"file", bfile}, {"end", bend}, {"lines", texts.size()},
+                              {"n", ing->files.gen + 1}};
+            rows += row.dump() + "\n";
         }
         if (!rows.empty()) {
             error_code ec;
             fs::create_directories(dir, ec);
             fs::path logPath = dir / ("log-" + getTimestampString("%Y-%m-%d") + ".jsonl");
-            if (!fileutil::appendDurable(logPath, rows)) {
+            uintmax_t end = 0;
+            if (!fileutil::appendDurable(logPath, rows, &end)) {
                 if (!ing->writeFailing) {
                     ing->writeFailing = true;
                     logError("anchorbolt") << "log from '" << id << "' NOT stored: cannot append to "
@@ -5406,19 +5813,30 @@ int cmdServe(const vector<string>& args) {
                                 "application/json");
                 return;
             }
+            ing->files.sizes[logPath.filename().string()] = end;
+            ing->files.sinceCheckpoint += rows.size();
             if (ing->writeFailing) {
                 ing->writeFailing = false;
                 logNotice("anchorbolt") << "log from '" << id << "' is being stored again";
             }
         }
         if (!bfile.empty()) {
+            const bool firstPos = !stored;
             ing->pos[src] = {bfile, bend};
             stored = &ing->pos[src];
             // The lines are on disk, so the batch is acknowledged even if the
             // position file cannot be written: a stale position only makes
-            // the agent resend (duplicates), never lose lines.
-            if (!saveLogPos(dataDir, id, *ing)) {
-                logWarning("anchorbolt") << "could not write " << logPosPath(dataDir, id).string();
+            // the agent resend (duplicates), never lose lines. A batch
+            // without lines has no row to carry its position, and a first
+            // position needs a copy that rows can be read back against:
+            // checkpoint.
+            error_code ec;
+            fs::create_directories(dir, ec);
+            PosSync sync = firstPos || !ing->files.any ? PosSync::Dir
+                         : rows.empty() || ing->files.sinceCheckpoint >= kCheckpointBytes ? PosSync::File
+                                                                                           : PosSync::None;
+            if (!saveLogPos(dir, *ing, sync)) {
+                logWarning("anchorbolt") << "could not write " << (dir / "logpos.json").string();
             }
         }
         if (!texts.empty()) {
@@ -6087,8 +6505,8 @@ int cmdServe(const vector<string>& args) {
 
     logNotice("anchorbolt") << "fleet server on http://"
                             << (opt.bindAddr.empty() ? "localhost" : opt.bindAddr) << ":" << opt.port
-                            << " (data " << dataDir.string()
-                            << (opt.requireAuth ? ", auth required" : "") << ")";
+                            << " (data " << dataDir.string() << ", " << opt.threads
+                            << " HTTP worker threads" << (opt.requireAuth ? ", auth required" : "") << ")";
     if (g_allowedGroups.size() < kCommandGroups.size())
         logNotice("anchorbolt") << "commands sent to venues: " << allowedGroupsText()
                                 << " only (" << kAllowCommandsFlag << ")";
