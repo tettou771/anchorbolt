@@ -38,6 +38,7 @@
 #include <optional>
 #include <random>
 #include <thread>
+#include <type_traits>
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -2019,8 +2020,9 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
         else if (a == "--threads") {
             auto v = next("--threads"); if (!v) return false;
             int n = 0;
-            try { n = stoi(*v); } catch (...) {}
-            if (n < 1 || n > kMaxThreads) {
+            size_t used = 0;
+            try { n = stoi(*v, &used); } catch (...) {}
+            if (used != v->size() || n < 1 || n > kMaxThreads) {
                 cerr << "anchorbolt serve: --threads needs a number from 1 to " << kMaxThreads
                      << ", got '" << *v << "'" << endl;
                 return false;
@@ -4980,8 +4982,14 @@ int cmdServe(const vector<string>& args) {
     // (headers, then a body such as a thumbnail) waits for the client's
     // delayed ACK, ~40 ms on Linux.
     svr.set_tcp_nodelay(true);
-    svr.new_task_queue = [n = (size_t)opt.threads] {
-        return new httplib::ThreadPool(n, n * kThreadGrowth);
+    svr.new_task_queue = [n = (size_t)opt.threads]() -> httplib::TaskQueue* {
+        // ThreadPool(base, max, ...) in the httplib bundled with TrussC; an
+        // older httplib's ThreadPool(n, max_queued) would take the second
+        // argument as a queue limit, so it gets a fixed pool instead.
+        if constexpr (is_constructible_v<httplib::ThreadPool, size_t, size_t, size_t, time_t>)
+            return new httplib::ThreadPool(n, n * kThreadGrowth);
+        else
+            return new httplib::ThreadPool(n);
     };
 
     // Login: token in, HttpOnly cookie out. The dashboard shows an overlay
