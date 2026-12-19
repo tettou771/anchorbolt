@@ -4,14 +4,15 @@
 # local `anchorbolt serve` through a small proxy that can delay paths, add
 # round-trip time and drop chosen requests or replies. Checks:
 #   a. a command reaches the venue while the app is down (crash loop)
-#   b. ... and while the app hangs (SIGSTOP): restart answers at once, a tool
-#      call answers with the app's timeout
+#   b. ... and while the app hangs (SIGSTOP): a tool call answers with the
+#      app's timeout; restart answers at once, even behind queued live input
 #   c. delivery time: an idle venue gets a command within the 3 s poll, a
 #      busy one (fast poll after a command) within a second
 #   d. a reply carrying a command is lost: resent, run once
 #   e. a request carrying the acknowledgement is lost: run once
 #   f. reboot whose own answer is lost, then `start` comes back: never run
-#      again; the answer says rebooted / not rebooted by the machine boot time
+#      again; the answer says rebooted / not rebooted by the machine uptime;
+#      when the caller's wait ran out first, the outcome becomes an app event
 #   g. `start` dies after the command was handed over: the new run does not
 #      run it, the caller is told
 #   h. live view: frames while a browser polls, the stream stops soon after
@@ -247,11 +248,11 @@ stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/nul
 
 field() { curl -s "$URL/api/apps" | jq -r ".[] | select(.id == \"smoke\") | $1"; }
 
-# $1 = binary, rest = extra args. Env BOOT sets the venue's boot time hook.
+# $1 = binary, rest = extra args. Env UPTIME sets the venue's uptime hook.
 launch_venue() {
     local b=$1; shift
     rm -f "$T/app.pid"
-    ANCHORBOLT_REBOOT_CMD=$T/reboot-hook ANCHORBOLT_BOOT_UNIX=${BOOT:-} \
+    ANCHORBOLT_REBOOT_CMD=$T/reboot-hook ANCHORBOLT_UPTIME_SEC=${UPTIME:-} \
         "$b" start -p "$T/app/smokeapp" --watchdog-timeout 0 --port "$MCP_PORT" \
         --log-dir "$VLOG" --thumb-interval 0 --server "$VURL" --token "$TOKEN" "$@" >> "$T/start.log" 2>&1 &
     START_PID=$!
@@ -413,9 +414,14 @@ read -r S5 R5 <<<"$(timed '{"action":"call","tool":"tc_count"}')"
 echo "  call to the hung app: ${S5}s: $(jq -r '.error // .ok' <<<"$R5")"
 check "call to a hung app answers with the app timeout within 20 s" \
     eval 'le $S5 20 && [ "$(jq -r .error <<<"$R5")" = "tool call failed or app unresponsive" ]'
+for i in $(seq 12); do
+    curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
+        -d "{\"tool\":\"tc_key_press\",\"args\":{\"key\":$((64 + i))}}" "$URL/api/input/smoke"
+done
+sleep 1
 read -r S6 R6 <<<"$(timed '{"action":"restart"}')"
-echo "  restart of the hung app: ${S6}s: $(jq -c . <<<"$R6")"
-check "restart of a hung app answered within 5 s" eval 'le $S6 5 && okr "$R6"'
+echo "  restart of the hung app behind 12 queued inputs: ${S6}s: $(jq -c . <<<"$R6")"
+check "restart of a hung app answered within 5 s, behind queued input" eval 'le $S6 5 && okr "$R6"'
 kill -CONT "$APP" 2>/dev/null
 NEW=$(wait_app "$APP") && result PASS "hung app restarted ($APP -> $NEW)" || result FAIL "hung app not restarted"
 stop_venue
@@ -453,7 +459,7 @@ stop_venue
 log "f. reboot whose answer is lost"
 for case in rebooted same; do
     rm -f "$MARK"
-    BOOT=1000000000 start_venue
+    UPTIME=100000 start_venue
     proxy '{"drop_res": 10}'
     cmd '{"action":"reboot"}' > "$T/f.out" &
     CMDPID=$!
@@ -462,19 +468,51 @@ for case in rebooted same; do
     wait "$START_PID" 2>/dev/null; START_PID=
     proxy '{}'
     rm -f "$MARK"
-    if [ $case = rebooted ]; then BOOT=1000000600 start_venue; else BOOT=1000000000 start_venue; fi
+    # A reboot: the machine has been up for less time than passed since the
+    # hand-over. Not one: it has been up all along.
+    if [ $case = rebooted ]; then sleep 3; UPTIME=0 start_venue; else UPTIME=100100 start_venue; fi
     wait $CMDPID
     R=$(cat "$T/f.out")
     echo "  $case: $(jq -c . <<<"$R")"
     if [ $case = rebooted ]; then
-        check "new boot time: ok, rebooted" eval 'okr "$R" && jq -r .result.message <<<"$R" | grep -q "the machine rebooted"'
+        check "short uptime: ok, rebooted" eval 'okr "$R" && jq -r .result.message <<<"$R" | grep -q "the machine rebooted"'
     else
-        check "same boot time: not ok, the machine did not reboot" eval '! okr "$R" && jq -r .error <<<"$R" | grep -q "did not reboot"'
+        check "long uptime: not ok, the machine did not reboot" eval '! okr "$R" && jq -r .error <<<"$R" | grep -q "did not reboot"'
     fi
     sleep 4
     check "reboot not run again by the new run ($case)" [ ! -e "$MARK" ]
     stop_venue
 done
+
+log "f2. reboot whose caller stopped waiting (serve waits 4 s)"
+stop_serve
+ANCHORBOLT_REBOOT_WAIT_SEC=4 start_serve "$BIN"
+rm -f "$MARK"
+UPTIME=100000 start_venue
+proxy '{"drop_res": 10}'
+R=$(cmd '{"action":"reboot"}')
+echo "  answer: $(jq -c . <<<"$R")"
+check "caller told the outcome comes as an event" eval 'jq -r .error <<<"$R" | grep -q "recorded as an event"'
+for _ in $(seq 200); do [ -e "$MARK" ] && break; sleep 0.1; done
+for _ in $(seq 100); do kill -0 "$START_PID" 2>/dev/null || break; sleep 0.1; done
+wait "$START_PID" 2>/dev/null; START_PID=
+proxy '{}'
+rm -f "$MARK"
+sleep 3
+UPTIME=0 start_venue
+EV=
+for _ in $(seq 50); do
+    EV=$(curl -s "$URL/api/alert/smoke?after=0" | jq -r '.. | .text? // empty' | grep 'reboot: ' | tail -1)
+    [ -n "$EV" ] && break
+    sleep 0.2
+done
+echo "  event: ${EV:-none}"
+check "outcome recorded as an app event" eval 'grep -q "the machine rebooted" <<<"$EV"'
+check "outcome in the serve log" grep -q "'smoke' reboot: the machine rebooted" "$T/serve.log"
+check "reboot not run again by the new run" [ ! -e "$MARK" ]
+stop_venue
+stop_serve
+start_serve "$BIN"
 
 log "l. --no-screenshots"
 start_venue --no-screenshots
