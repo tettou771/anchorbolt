@@ -164,15 +164,12 @@ mcp::alert("IR camera disconnected!");
 
 ## 7. トンネル越しのリモートコントロール
 
-どこからでもアプリに到達できるようにするには、`serve` をリバースプロキシか Cloudflare トンネルの背後に置きます。ダッシュボードは素の HTTP（ポート 54722）ですが、インタラクティブな機能（Restart／Update ボタン、ライブビュー、リモートコントロール）は**別の WebSocket ハブ**（ポート 54723）を使います——なので、そこへのパスをルーティングしてください。
+どこからでもアプリに到達できるようにするには、`serve` をリバースプロキシか Cloudflare トンネルの背後に置きます。ダッシュボードも、会場からの送信も、インタラクティブな機能（Restart／Update ボタン、ライブビュー、リモートコントロール）も、すべて1つのポート（54722）の素の HTTP なので、ルートは1本で足ります。
 
-**cloudflared ingress**（同じホスト名をパスで振り分け）：
+**cloudflared ingress**：
 
 ```yaml
 ingress:
-  - hostname: ops.example.com
-    path: /ws
-    service: ws://localhost:54723
   - hostname: ops.example.com
     service: http://localhost:54722
 ```
@@ -183,7 +180,7 @@ ingress:
 anchorbolt start -p myApp --server https://ops.example.com
 ```
 
-`https://` のサーバーは「前段に TLS 終端プロキシが居る」ことを意味するので、エージェントは規約に従いハブを `wss://<同じホスト>/ws` で探します——上の ingress と一致します。アプリごとの WS フラグは不要です。（変則的なパスのプロキシだけ `--ws-url wss://host/other` を明示。）
+会場は記録を送るのと同じ URL でコマンドを取りに行くので、記録がサーバーに届く経路（`https_proxy` のプロキシも含む）ならコマンドも届きます。（0.10.0 より前は、コマンドは `/ws` のルートの先にあるポート 54723 の別の WebSocket ハブを使っていました。0.10.0 のサーバーにはハブが無いので、そのルートは消して構いません。）
 
 これで詳細ビューに **Live** ボタンが現れます。クリックすると画面を見られ、**control** をオンにすればアプリを操作できます——クリック、ドラッグ、キー入力がそのままアプリへ届きます。（`--no-screenshots` で起動したアプリには出ません。ステップ2を参照。）
 
