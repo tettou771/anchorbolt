@@ -143,8 +143,8 @@ chmod +x "$T/app/smokeapp"
 export APP_PIDFILE=$T/app.pid APP_CALLS=$T/calls.jsonl APP_CRASHFILE=$T/crash
 
 # The proxy between venue and serve. Its settings file is read per request:
-#   rtt        ms of round trip; each request pays 3 of them (TCP, TLS and the
-#              request itself: a new connection per request, as tcxCurl does)
+#   rtt        ms of round trip; a request pays 1 of them, plus 2 more on the
+#              first request of a connection (TCP and TLS handshakes)
 #   delay      {path prefix: ms} added before forwarding
 #   drop_cmds  drop this many /api/control replies that carry commands
 #   drop_acks  drop this many /api/control requests that carry acks
@@ -170,6 +170,9 @@ def take(key):  # one use of a drop counter
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
+    def setup(self):
+        super().setup()
+        self.fresh = True   # no request on this connection yet
     def fail(self):
         self.send_response(502)
         self.send_header("Content-Length", "0")
@@ -181,7 +184,8 @@ class H(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(n) if n else None
         c = settings()
         rtt = c.get("rtt", 0) / 1000.0
-        time.sleep(rtt * 2.5)
+        time.sleep(rtt * (2.5 if self.fresh else 0.5))
+        self.fresh = False
         for prefix, ms in c.get("delay", {}).items():
             if self.path.startswith(prefix):
                 time.sleep(ms / 1000.0)
@@ -522,7 +526,7 @@ r=$(cmd '{"action":"call","tool":"tc_get_screenshot"}')
 check "screenshot call refused by the venue" eval 'jq -r .error <<<"$r" | grep -q "does not send screenshots"'
 stop_venue
 
-log "live frame rate through the proxy (3 round trips per request)"
+log "live frame rate through the proxy (1 round trip per request, 2 more per new connection)"
 start_venue
 FPS_OUT=""
 for rtt in 0 80 150; do
