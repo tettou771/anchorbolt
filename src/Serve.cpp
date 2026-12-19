@@ -1442,6 +1442,7 @@ struct AgentChannel {
         string run;                            // the run that polled last
         string agent;                          // its anchorbolt version
         chrono::steady_clock::time_point lastPoll{};
+        chrono::steady_clock::time_point fastUntil{};     // venue polls fast after a hand-over
         chrono::steady_clock::time_point firstRecords{};  // records seen, never polled
         bool oldWarned = false;
     };
@@ -1474,6 +1475,14 @@ struct AgentChannel {
         return it != apps.end() && it->second.lastPoll != chrono::steady_clock::time_point{} &&
                chrono::steady_clock::now() - it->second.lastPoll <
                    chrono::seconds(control::kReachableSec);
+    }
+
+    // The venue polls fast now: a command was handed over to it within its
+    // fast window (Control.h kFastForSec).
+    bool pollsFast(const string& appId) {
+        lock_guard<mutex> lock(mutex_);
+        auto it = apps.find(appId);
+        return it != apps.end() && chrono::steady_clock::now() < it->second.fastUntil;
     }
 
     string agentVersion(const string& appId) {
@@ -1695,6 +1704,7 @@ struct AgentChannel {
                 }
                 cmds.push_back(e.cmd);
             }
+            if (!cmds.empty()) a.fastUntil = now + chrono::seconds(control::kFastForSec);
         }
         for (auto& [p, r] : answers) {
             try { p->set_value(r); } catch (...) {}
@@ -4973,11 +4983,16 @@ int cmdServe(const vector<string>& args) {
 
     httplib::Server svr;
     svr.set_payload_max_length(kMaxPayloadBytes);
-    // Below the venues' 3 s idle control poll: an idle keep-alive connection
-    // holds a worker thread. For when the venue's HTTP client keeps its
-    // connections (it opens one per request today): idle polls would then
-    // reconnect, while live frames and 0.5 s fast polls reuse theirs.
-    svr.set_keep_alive_timeout(2);
+    // Keep-alive: httplib serves a connection on one worker thread until it
+    // has been idle this long, waking every 10 ms meanwhile. Venues and
+    // browsers keep their connections (tcxCurl, fetch), so traffic that comes
+    // every few seconds (a venue's 3 s lanes, the dashboard's 3 s refresh and
+    // its thumbnails) would hold workers without reusing the connection; the
+    // pool then runs out at a few dozen venues or wall screens. So only the
+    // fast traffic keeps its connection (post-routing handler below). 1 s is
+    // above its gaps: live frames and the dashboard's live poll (~0.1 s),
+    // fast control polls (0.5 s).
+    svr.set_keep_alive_timeout(1);
     // Replies go out at once: without this, a reply written in two parts
     // (headers, then a body such as a thumbnail) waits for the client's
     // delayed ACK, ~40 ms on Linux.
@@ -4991,6 +5006,19 @@ int cmdServe(const vector<string>& args) {
         else
             return new httplib::ThreadPool(n);
     };
+    // Which connections stay open: live frames, the dashboard's live poll and
+    // its live-view input, and control polls in a fast phase (that handler
+    // decides). Every other reply says Connection: close. httplib already
+    // closes after an error reply.
+    svr.set_post_routing_handler([](const httplib::Request& req, httplib::Response& res) {
+        if (!res.has_header("Connection")) {
+            bool keep = false;
+            for (const char* p : {"/api/liveframe/", "/api/live/", "/api/input/", "/api/control/"})
+                keep = keep || req.path.rfind(p, 0) == 0;
+            if (!keep) res.set_header("Connection", "close");
+        }
+        if (res.get_header_value("Connection") == "close") res.headers.erase("Keep-Alive");
+    });
 
     // Login: token in, HttpOnly cookie out. The dashboard shows an overlay
     // on any 401 and posts here.
@@ -6260,7 +6288,16 @@ int cmdServe(const vector<string>& args) {
         int64_t uptime = body.contains("uptime") ? jsafe::i64(body, "uptime", -1) : -1;
         Json cmds = g_agents.poll(id, run, uptime, agent, acks, results,
                                   jsafe::boolean(body, "closing"));
-        res.set_content(dumpSafeS(venueReply(id, std::move(cmds))), "application/json");
+        Json reply = venueReply(id, std::move(cmds));
+        // Keep the connection only while the venue polls fast (Control.h:
+        // after a command, while live, when the reply asks); an idle 3 s poll
+        // would hold a worker for the whole keep-alive timeout for nothing.
+        bool fast = !jsafe::object(reply, "live").empty() || !jsafe::array(reply, "cmds").empty() ||
+                    jsafe::i64(reply, "pollMs", control::kIdlePollMs) < control::kIdlePollMs ||
+                    jsafe::boolean(jsafe::object(body, "live"), "on") || !acks.empty() ||
+                    !results.empty() || g_agents.pollsFast(id);
+        if (!fast) res.set_header("Connection", "close");
+        res.set_content(dumpSafeS(reply), "application/json");
     });
 
     // Venue -> server: one live frame as raw JPEG. The reply is the same as a

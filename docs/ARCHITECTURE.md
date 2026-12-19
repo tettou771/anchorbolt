@@ -506,16 +506,24 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   counted.
 
 Delivery takes up to one poll: at most 3 s for an idle venue (plus the round
-trip), at most 0.5 s while busy or watched. The server's keep-alive (2 s) is
-shorter than the idle poll, so an idle venue would not hold a serve worker
-thread even with a client that keeps its connections (the venue opens one per
-request today).
+trip), at most 0.5 s while busy or watched.
+
+**Connections.** Venues and browsers keep their HTTP connections, and serve
+holds a worker thread on a kept connection until it has been idle for the
+keep-alive timeout (1 s). Traffic that comes every few seconds (records, logs,
+thumbnails, idle control polls, the dashboard's 3 s refresh) would only hold
+workers without reusing the connection, so serve decides per reply: live
+frames, the dashboard's live poll and live-view input, and control polls in a
+fast phase (live on, a command handed over within 30 s, or the reply asks for
+fast polls) keep their connection; every other reply says `Connection:
+close`. It is the server's reply that decides, so this holds for any venue
+version.
 
 **Worker threads.** serve answers HTTP on a pool of worker threads:
 `--threads` (default 8, the same on any machine) are kept running, and under
 load the pool grows to four times that; the extra threads exit once idle. A
 dashboard command holds a worker while it waits for the venue (up to 20 s), and
-so does an idle keep-alive connection (up to 2 s). Replies are sent with
+so does an idle keep-alive connection (up to 1 s). Replies are sent with
 `TCP_NODELAY`, so a reply in two parts (headers, then a thumbnail) does not
 wait for the client's delayed ACK.
 
