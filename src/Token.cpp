@@ -11,7 +11,12 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <random>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 using namespace std;
 using namespace tc;
@@ -110,7 +115,79 @@ Json loadApps(const string& dataDir, bool* bad = nullptr) {
     return out;
 }
 
+// What a stat says about a registry file. Every write replaces the file
+// (temp + rename: a new inode, new times), whether serve or a CLI command on
+// the same machine made it, so a changed stamp means changed content.
+struct FileStamp {
+    bool exists = false;
+    uintmax_t ino = 0, size = 0;
+    int64_t mtimeNs = 0, ctimeNs = 0;
+    bool operator==(const FileStamp& o) const {
+        return exists == o.exists && ino == o.ino && size == o.size &&
+               mtimeNs == o.mtimeNs && ctimeNs == o.ctimeNs;
+    }
+};
+
+FileStamp stampOf(const fs::path& p) {
+    FileStamp s;
+#ifdef _WIN32
+    error_code ec;
+    s.size = fs::file_size(p, ec);
+    if (ec) return FileStamp{};
+    s.mtimeNs = (int64_t)fs::last_write_time(p, ec).time_since_epoch().count();
+    s.exists = !ec;
+#else
+    struct stat st;
+    if (::stat(p.c_str(), &st) != 0) return s;
+    s.exists = true;
+    s.ino = (uintmax_t)st.st_ino;
+    s.size = (uintmax_t)st.st_size;
+#ifdef __APPLE__
+    s.mtimeNs = (int64_t)st.st_mtimespec.tv_sec * 1000000000 + st.st_mtimespec.tv_nsec;
+    s.ctimeNs = (int64_t)st.st_ctimespec.tv_sec * 1000000000 + st.st_ctimespec.tv_nsec;
+#else
+    s.mtimeNs = (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
+    s.ctimeNs = (int64_t)st.st_ctim.tv_sec * 1000000000 + st.st_ctim.tv_nsec;
+#endif
+#endif
+    return s;
+}
+
+// The parsed roster, kept between requests: agent auth reads it on every
+// ingest request, and parsing it each time costs O(apps) per request. Reused
+// while the registry files' stamps are unchanged; any write (serve's own or
+// `anchorbolt token ...` beside it) changes them. A read racing a write may
+// cache the new content under the old stamp; the next call just reloads.
+struct AppsCache {
+    string dataDir;
+    bool layoutNew = false;
+    FileStamp a, b;                     // apps.json, or tokens.json + groups.json
+    shared_ptr<const Json> apps;
+};
+mutex g_appsCacheMutex;
+AppsCache g_appsCache;
+
+shared_ptr<const Json> appsView(const string& dataDir) {
+    bool nl = newLayout(dataDir);
+    fs::path d(dataDir);
+    FileStamp a = stampOf(nl ? d / "config" / "apps.json" : d / "tokens.json");
+    FileStamp b = nl ? FileStamp{} : stampOf(d / "groups.json");
+    lock_guard<mutex> lock(g_appsCacheMutex);
+    AppsCache& c = g_appsCache;
+    if (c.apps && c.dataDir == dataDir && c.layoutNew == nl && c.a == a && c.b == b) return c.apps;
+    c.dataDir = dataDir;
+    c.layoutNew = nl;
+    c.a = a;
+    c.b = b;
+    c.apps = make_shared<const Json>(loadApps(dataDir));
+    return c.apps;
+}
+
 bool saveApps(const string& dataDir, const Json& apps) {
+    {
+        lock_guard<mutex> lock(g_appsCacheMutex);
+        g_appsCache.apps.reset();   // belt and braces: the stamp changes too
+    }
     if (newLayout(dataDir)) {
         error_code ec;
         fs::create_directories(fs::path(dataDir) / "config", ec);
@@ -213,15 +290,18 @@ string mintSecret() {
 // --- agent tokens ---
 
 bool verify(const string& dataDir, const string& appId, const string& tok) {
-    Json apps = loadApps(dataDir);
-    if (!apps.contains(appId) || !apps[appId].is_object()) return false;
-    string h = apps[appId].value("token", "");
+    auto view = appsView(dataDir);
+    const Json& apps = *view;
+    auto it = apps.find(appId);
+    if (it == apps.end() || !it->is_object()) return false;
+    string h = it->value("token", "");
     return !h.empty() && h == sha::sha256Hex(tok);
 }
 
 optional<string> resolveAgent(const string& dataDir, const string& tok) {
     if (tok.empty()) return nullopt;
-    Json apps = loadApps(dataDir);
+    auto view = appsView(dataDir);
+    const Json& apps = *view;
     string hash = sha::sha256Hex(tok);
     for (auto& [app, e] : apps.items())
         if (e.is_object() && e.value("token", "") == hash) return app;
@@ -250,7 +330,8 @@ bool revokeAgent(const string& dataDir, const string& appId) {
 }
 
 Json listAgents(const string& dataDir) {
-    Json apps = loadApps(dataDir);
+    auto view = appsView(dataDir);
+    const Json& apps = *view;
     Json out = Json::array();
     for (auto& [app, e] : apps.items()) {
         if (!e.is_object()) continue;
@@ -452,7 +533,8 @@ Json listOperators(const string& dataDir) {
 
 Json loadGroups(const string& dataDir) {
     // {app-id: group} view assembled from the merged roster.
-    Json apps = loadApps(dataDir);
+    auto view = appsView(dataDir);
+    const Json& apps = *view;
     Json out = Json::object();
     for (auto& [id, e] : apps.items()) {
         string g = e.is_object() ? e.value("group", "") : "";
@@ -462,9 +544,9 @@ Json loadGroups(const string& dataDir) {
 }
 
 string groupOf(const string& dataDir, const string& appId) {
-    Json apps = loadApps(dataDir);
-    if (apps.contains(appId) && apps[appId].is_object())
-        return apps[appId].value("group", "");
+    auto view = appsView(dataDir);
+    auto it = view->find(appId);
+    if (it != view->end() && it->is_object()) return it->value("group", "");
     return "";
 }
 
@@ -497,7 +579,8 @@ bool setHidden(const string& dataDir, const string& appId, bool hidden) {
 }
 
 Json hiddenApps(const string& dataDir) {
-    Json apps = loadApps(dataDir);
+    auto view = appsView(dataDir);
+    const Json& apps = *view;
     Json out = Json::array();
     for (auto& [id, e] : apps.items())
         if (e.is_object() && e.value("hidden", false)) out.push_back(id);
