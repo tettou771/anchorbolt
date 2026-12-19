@@ -4837,6 +4837,10 @@ int cmdServe(const vector<string>& args) {
     // connections (it opens one per request today): idle polls would then
     // reconnect, while live frames and 0.5 s fast polls reuse theirs.
     svr.set_keep_alive_timeout(2);
+    // Replies go out at once: without this, a reply written in two parts
+    // (headers, then a body such as a thumbnail) waits for the client's
+    // delayed ACK, ~40 ms on Linux.
+    svr.set_tcp_nodelay(true);
 
     // Login: token in, HttpOnly cookie out. The dashboard shows an overlay
     // on any 401 and posts here.
