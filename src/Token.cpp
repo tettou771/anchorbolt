@@ -157,7 +157,10 @@ FileStamp stampOf(const fs::path& p) {
 // ingest request, and parsing it each time costs O(apps) per request. Reused
 // while the registry files' stamps are unchanged; any write (serve's own or
 // `anchorbolt token ...` beside it) changes them. A read racing a write may
-// cache the new content under the old stamp; the next call just reloads.
+// cache the new content under the old stamp; the next call just reloads. A
+// read that fails (unreadable, not valid JSON) is never cached: the previous
+// roster stays in use, or, with none, this call denies and the next one reads
+// again.
 struct AppsCache {
     string dataDir;
     bool layoutNew = false;
@@ -174,12 +177,16 @@ shared_ptr<const Json> appsView(const string& dataDir) {
     FileStamp b = nl ? FileStamp{} : stampOf(d / "groups.json");
     lock_guard<mutex> lock(g_appsCacheMutex);
     AppsCache& c = g_appsCache;
-    if (c.apps && c.dataDir == dataDir && c.layoutNew == nl && c.a == a && c.b == b) return c.apps;
+    bool same = c.apps && c.dataDir == dataDir && c.layoutNew == nl;
+    if (same && c.a == a && c.b == b) return c.apps;
+    bool bad = false;
+    auto fresh = make_shared<const Json>(loadApps(dataDir, &bad));
+    if (bad) return same ? c.apps : fresh;
     c.dataDir = dataDir;
     c.layoutNew = nl;
     c.a = a;
     c.b = b;
-    c.apps = make_shared<const Json>(loadApps(dataDir));
+    c.apps = fresh;
     return c.apps;
 }
 
