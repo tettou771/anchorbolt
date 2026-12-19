@@ -434,9 +434,12 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   a hung app never delays a command, and the poll goes on through the restart
   pause.
 - **Commands ride the reply.** The reply carries the commands queued for this
-  venue (`{"cmds": [{id, action, ...}], "live", "pollMs"}`). The venue runs
-  them one at a time on a runner thread, in arrival order (a tool call can wait
-  10 s on the app; the poll goes on meanwhile). Command ids carry a per-process
+  venue (`{"cmds": [{id, action, ...}], "live", "pollMs"}`). Commands that
+  ask the app (tool calls, live input) run one at a time in arrival order on
+  one runner thread (a tool call can wait 10 s on the app, live input 2 s; the
+  poll goes on meanwhile); restart, reboot, update and rollback run on another
+  at once, so a hung app never holds them up. Live input that is a few seconds
+  old, or queued while input is failing, is dropped. Command ids carry a per-process
   server epoch, so they never repeat across serve restarts.
 - **Acknowledge, resend, run once.** The next request names the ids it received
   (`ack`); the server resends a command in every reply until it sees the ack or
@@ -444,16 +447,23 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   random **run** id: the server never hands a command delivered to one run to
   another, so a `start` that restarted (crash, reboot) never runs a command
   twice. A caller still waiting on such a command is told the venue restarted
-  before answering. For `reboot`, the poll carries the machine's boot time, so
-  the answer says whether the machine did reboot (new boot time) or only
-  `start` came back. None of this needs the venue's disk, so it holds in
-  no-disk mode too.
+  before answering. For `reboot`, every request carries the machine's uptime:
+  the machine rebooted if it has been up for less time than has passed since
+  the server handed the reboot over (two monotonic clocks, so a wall-clock
+  step on a board without an RTC cannot flip the verdict). None of this needs
+  the venue's disk, so it holds in no-disk mode too. On exit the venue's last
+  request says `closing`: it carries the result of the command in progress
+  and is handed nothing new.
 - **Results go back at once.** A finished command's result rides the next
   control request, sent right away (it is also the acknowledgement).
   `POST /api/command/<id>` and the fleet MCP tools block on it: 20 s by
   default, 45 s for reboot, which the venue answers once it has stopped the
-  app and run the reboot command. A venue that has not polled for 10 s is
-  "not connected": a command fails at once instead of waiting.
+  app and run the reboot command. A real reboot often takes longer: the
+  caller is then told so, and the outcome (the venue's late answer, or the
+  verdict when it comes back, within 10 min) is recorded as an event for the
+  app, in the serve log and, for an approved reboot, as the approval's result.
+  A venue that has not polled for 10 s is "not connected": a command fails at
+  once instead of waiting.
 - **Which commands a server sends.** `serve --allow-commands <groups>` limits
   them: `restart`, `live` (live view), `update` (update + roll back), `call`
   (the app's own MCP tools: tool console, remote control, `app_call`,
@@ -471,9 +481,10 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   counted.
 
 Delivery takes up to one poll: at most 3 s for an idle venue (plus the round
-trip), at most 0.5 s while busy or watched. The serve worker threads are never
-held by an idle venue: the server's keep-alive (2 s) is shorter than the idle
-poll.
+trip), at most 0.5 s while busy or watched. The server's keep-alive (2 s) is
+shorter than the idle poll, so an idle venue would not hold a serve worker
+thread even with a client that keeps its connections (the venue opens one per
+request today).
 
 **Versions.** The command channel needs `anchorbolt start` and `serve` 0.10.0 or
 later. Before 0.10.0 it ran over a WebSocket hub on a second port; that is
