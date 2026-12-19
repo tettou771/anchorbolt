@@ -650,6 +650,16 @@ same place at any step. A 0.10.0 agent ignores `maxWidth` and keeps
 streaming at the fixed `width`/`quality` the reply still carries (960 px,
 60).
 
+**Expanded view.** The live view's **expand** button lays it over the whole
+browser window, the frame fitted to the window at its aspect ratio, with a
+thin bar over the top (status, control, collapse, fullscreen, close). Esc or
+**collapse** returns to the detail view with live still running (in control
+with the frame focused, Esc goes to the app instead). **fullscreen** puts the
+expanded view on the whole screen, for a wall monitor or a projector; leaving
+fullscreen returns to the expanded view. The width the dashboard asks for, the
+frame's fit, the crop overlay and click mapping all follow the mode and window
+size, so a large screen gets wider frames, up to `--live-max-width`.
+
 **Full resolution around the mouse.** While the mouse is over the frame
 (watching or in control), each dashboard poll also sends where:
 `GET /api/live/<id>?fx=&fy=` (0–1 on the frame). The server keeps that per

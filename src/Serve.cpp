@@ -2896,10 +2896,14 @@ const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
   #dCtlToggle { display: inline-flex; align-items: center; gap: 5px;
                 color: #e0a06a; cursor: pointer; user-select: none; }
   #dCtlToggle[hidden] { display: none; }
-  #dLiveClose { background: none; color: #7d838e; border: 1px solid #323844;
+  #dLiveClose, #dLiveExpand, #dLiveFull {
+                background: none; color: #7d838e; border: 1px solid #323844;
                 border-radius: 5px; font-size: 12px; padding: 3px 10px; cursor: pointer; }
-  #dLiveClose:hover { color: #d4d7dd; }
-  #dLiveStage { position: relative; aspect-ratio: 16 / 10; background: #0e0f12;
+  #dLiveClose:hover, #dLiveExpand:hover, #dLiveFull:hover { color: #d4d7dd; }
+  #dLiveFull[hidden] { display: none; }
+  /* width:100% keeps the panel's width when max-height caps the height
+     (aspect-ratio alone would narrow the box to match). */
+  #dLiveStage { position: relative; width: 100%; aspect-ratio: 16 / 10; background: #0e0f12;
                 border-radius: 8px; overflow: hidden; max-height: 460px;
                 display: flex; align-items: center; justify-content: center; }
   #dLiveImg { max-width: 100%; max-height: 100%; object-fit: contain;
@@ -2913,6 +2917,16 @@ const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
      through it to the frame. */
   #dLiveCrop { position: absolute; left: 0; top: 0; pointer-events: none; display: block; }
   #dLiveCrop[hidden] { display: none; }
+  /* Expanded: the live view covers the browser window (and the screen in
+     fullscreen). The bar floats over the top of the frame so the frame can
+     use the whole window; only its controls take the pointer. */
+  #dLiveWrap.expanded { position: fixed; inset: 0; z-index: 30; background: #050608; }
+  #dLiveWrap.expanded #dLiveBar { position: absolute; left: 0; right: 0; top: 0; z-index: 2;
+                                  margin: 0; padding: 8px 14px; pointer-events: none;
+                                  background: linear-gradient(rgba(5,6,8,.85), rgba(5,6,8,0)); }
+  #dLiveWrap.expanded #dLiveBar > * { pointer-events: auto; }
+  #dLiveWrap.expanded #dLiveBar > #dLiveStatus, #dLiveWrap.expanded #dLiveBar > .glabel { pointer-events: none; }
+  #dLiveWrap.expanded #dLiveStage { height: 100%; aspect-ratio: auto; max-height: none; border-radius: 0; }
   #dLiveStage.ctl { outline: 2px solid #55402c; outline-offset: -2px; }
 )HTML"
 R"HTML(
@@ -3129,6 +3143,8 @@ R"HTML(
           <span class="glabel">live view</span>
           <label id="dCtlToggle" hidden><input type="checkbox" id="dCtl"> control</label>
           <span id="dLiveStatus">waiting for stream...</span>
+          <button id="dLiveExpand" title="show the live view over the whole window (Esc returns)">expand</button>
+          <button id="dLiveFull" title="fill the screen (wall monitor, projector)" hidden>fullscreen</button>
           <button id="dLiveClose">close</button>
         </div>
         <div id="dLiveStage"><img id="dLiveImg" alt="" draggable="false" tabindex="0"><img id="dLiveCrop" alt="" hidden></div>
@@ -4024,6 +4040,7 @@ function stopLiveView() {
   liveDown = null;
   liveHover = null;
   setLiveCrop(null);
+  setLiveExpanded(false);
   const img = document.getElementById('dLiveImg');
   img.onload = img.onerror = null;
   img.removeAttribute('src');
@@ -4223,7 +4240,52 @@ function placeLiveCrop() {
   el.style.height = (liveCrop.h * ky) + 'px';
   el.hidden = false;
 }
-window.addEventListener('resize', placeLiveCrop);
+
+// Expanded: the live view over the whole browser window, and from there the
+// whole screen (browser fullscreen of the expanded view). Everything sized
+// from the stage follows: the frame's fit and the crop overlay at once, the
+// width asked for (liveShowPx) and click mapping (liveToApp) on their next use.
+function liveRefit() {
+  const img = document.getElementById('dLiveImg');
+  if (liveOn && img.naturalWidth) fitLiveImg(img);
+  placeLiveCrop();
+}
+function setLiveExpanded(on) {
+  const wrap = document.getElementById('dLiveWrap');
+  if (!on && document.fullscreenElement === wrap) document.exitFullscreen().catch(() => {});
+  wrap.classList.toggle('expanded', on);
+  const b = document.getElementById('dLiveExpand');
+  b.textContent = on ? 'collapse' : 'expand';
+  b.title = on ? 'back to the detail view (Esc)' : 'show the live view over the whole window (Esc returns)';
+  document.getElementById('dLiveFull').hidden = !on;
+  liveFullLabel();
+  liveRefit();
+}
+function liveFullLabel() {
+  const full = document.fullscreenElement === document.getElementById('dLiveWrap');
+  document.getElementById('dLiveFull').textContent = full ? 'exit fullscreen' : 'fullscreen';
+}
+document.getElementById('dLiveExpand').addEventListener('click', () => {
+  setLiveExpanded(!document.getElementById('dLiveWrap').classList.contains('expanded'));
+});
+document.getElementById('dLiveFull').addEventListener('click', () => {
+  const wrap = document.getElementById('dLiveWrap');
+  if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
+  // Refused (no user gesture, not allowed, not supported): stay expanded.
+  try { const p = wrap.requestFullscreen && wrap.requestFullscreen(); if (p) p.catch(() => {}); } catch (e) {}
+});
+// Leaving browser fullscreen (Esc there is the browser's) returns to expanded.
+document.addEventListener('fullscreenchange', () => { liveFullLabel(); liveRefit(); });
+window.addEventListener('resize', liveRefit);
+// Esc collapses an expanded view before anything else sees it (the detail
+// view would close). In control with the frame focused, Esc goes to the app.
+window.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || !document.getElementById('dLiveWrap').classList.contains('expanded')) return;
+  if (ctlOn() && document.activeElement === liveImg) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  setLiveExpanded(false);
+}, true);
 
 // Pointer events (not mouse events) so a touchscreen drag also becomes a drag.
 // setPointerCapture on the img keeps pointermove flowing even when the finger
