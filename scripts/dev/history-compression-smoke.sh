@@ -40,7 +40,7 @@ T=$(cd "$T" && pwd)
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
 DATA=$T/data
-PORT=$((18000 + RANDOM % 1000 * 2))   # serve uses PORT and PORT+1 (ws hub)
+PORT=$((18000 + RANDOM % 1000 * 2))
 URL=http://127.0.0.1:$PORT
 APP=cmp
 

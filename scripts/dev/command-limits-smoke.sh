@@ -38,7 +38,7 @@ export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
 VLOG=$T/venue-logs
-PORT=$((18000 + RANDOM % 1000 * 2))   # serve uses PORT and PORT+1 (ws hub)
+PORT=$((18000 + RANDOM % 1000 * 2))
 MCP_PORT=$((PORT + 2000))
 URL=http://127.0.0.1:$PORT
 MARK=$T/reboot-marker
@@ -120,10 +120,12 @@ start_venue() {  # $1 = reboot hook, rest = extra args
     START_PID=$!
     echo "$START_PID" > "$T/start.pid"
     wait_app >/dev/null || { echo "app never started; see $T/start.log" >&2; exit 1; }
-    # The command channel is up once the server lists the agent as live.
+    # The command channel is up once the server lists the agent as live, and
+    # the health shown is this run's (its heartbeat carries the new app pid).
+    local pid; pid=$(app_pid)
     for _ in $(seq 100); do
         [ "$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .live')" = true ] &&
-            [ -n "$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .health.caps // empty')" ] &&
+            [ "$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .health.pid // empty')" = "$pid" ] &&
             return 0
         sleep 0.2
     done

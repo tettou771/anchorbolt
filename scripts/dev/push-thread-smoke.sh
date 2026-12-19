@@ -5,8 +5,8 @@
 # kills the app and times how long the venue takes to restart it, first with
 # a healthy server, then with the server frozen (SIGSTOP: connections are
 # accepted but never answered, so every request runs into its timeout).
-# Then it resumes the server and checks that heartbeats and logs come back
-# with every app line stored exactly once, that a clean exit with the server
+# Then it resumes the server and checks that heartbeats, logs and commands
+# come back with every app line stored exactly once, that a clean exit with the server
 # frozen returns within a few seconds, and that --no-server still supervises.
 #
 #   scripts/dev/push-thread-smoke.sh <path to anchorbolt binary>
@@ -30,7 +30,7 @@ export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
 VLOG=$T/venue-logs
-PORT=$((18000 + RANDOM % 1000 * 2))   # serve uses PORT and PORT+1 (ws hub)
+PORT=$((18000 + RANDOM % 1000 * 2))
 MCP_PORT=$((PORT + 2000))
 URL=http://127.0.0.1:$PORT
 SAMPLES=3
@@ -197,6 +197,18 @@ AGE=$(app_age)
 echo "  last heartbeat ${AGE:-?}s ago"
 if [ -n "$AGE" ] && [ "$AGE" -le 5 ]; then result PASS "heartbeat fresh after resume"
 else result FAIL "heartbeat not fresh after resume (age ${AGE:-?})"; fi
+# The command channel has its own thread: back as soon as the server is.
+t0=$(now)
+R=$(curl -s --max-time 30 -X POST -H 'Content-Type: application/json' \
+    -d '{"action":"restart"}' "$URL/api/command/smoke")
+CMD_SEC=$(since "$t0")
+echo "  remote restart after resume: ${CMD_SEC}s: $R"
+if [ "$(jq -r .ok <<<"$R" 2>/dev/null)" = true ] &&
+   python3 -c "import sys; sys.exit(0 if float('$CMD_SEC') <= 5 else 1)"; then
+    result PASS "command answered after resume (${CMD_SEC}s)"
+else
+    result FAIL "command after resume: ${CMD_SEC}s: $R"
+fi
 TARGET=$(verify count)
 rc=3
 for _ in $(seq 60); do
