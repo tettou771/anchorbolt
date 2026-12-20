@@ -39,6 +39,11 @@ T=$(cd "$T" && pwd)
 # The venue's whole world: state, config, home, its cwd and its temp dir
 # (where the port lock files go). Everything start writes lands in one of these.
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
+# start looks for remote desktop tools under this (empty) root instead of the
+# real install paths and PATH (a test hook), so a RustDesk / AnyDesk /
+# TeamViewer installed on this machine is never run.
+export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
+mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 VCWD=$T/vcwd
 VTMP=$T/vtmp
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$VCWD" "$VTMP" \
