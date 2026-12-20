@@ -269,7 +269,7 @@ anchorbolt-data/
 
 | mode | fps の目標 | 幅の上限 | 回線が足りない時 |
 |---|---|---|---|
-| speed | 30。app の fps（health）がそれより低ければ app の fps | 1280 | 幅と quality を下げて fps を保つ。一番下（320 px）でも足りなければ fps が下がる |
+| speed | 30。app の fps（health）がそれより低ければ app の fps（ただし10より下げない。直近2秒に live の入力があれば30） | 1280 | 幅と quality を下げて fps を保つ。一番下（320 px）でも足りなければ fps が下がる |
 | balanced | 30 から、下限 10 | 1920 | 先に fps を下げる（30 → 20 → 15 → 10）。その後で幅を下げ、10 fps を保つ |
 | detail | 回線が運べるだけ | なし（window の px そのまま） | 幅は下げない。fps が下がるだけ。quality は 80 |
 

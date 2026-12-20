@@ -7,8 +7,8 @@
 #      and names who picked it; a bad mode is refused; the pick goes back to
 #      balanced a while after live stopped (test hook: seconds, not 10 min)
 #   b. speed: at most 1280 px; the fps target is 30, or the app's fps
-#      (health) when lower; a tight upload steps the width down and holds
-#      the frame rate
+#      (health) when lower but not under 10, and 30 while live input
+#      comes; a tight upload steps the width down and holds the frame rate
 #   c. balanced: at most 1920 px at 30 fps with room; a tight upload takes
 #      the frame rate down to 10 first (30 -> 20 -> 15 -> 10, from the
 #      venue's step trace), then the width, and 10 fps holds
@@ -434,6 +434,18 @@ appmode '{"fps": 20}'
 sleep 6
 R=$(cap_rate 4)
 check "speed, app at 20 fps (health): ~20 captures a second ($R/s)" eval 'le 17 "$R" && le "$R" 22'
+appmode '{"fps": 2}'
+sleep 6
+R=$(cap_rate 4)
+check "speed, an idle app at 2 fps (health): not under 10 captures a second ($R/s)" eval 'le 8.5 "$R" && le "$R" 12.5'
+# Someone drives the app (live input): the full 30 again.
+( for _ in $(seq 24); do curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
+      -d '{"tool":"tc_mouse_move","args":{"x":1,"y":1}}' "$URL/api/input/smoke"; sleep 0.25; done ) &
+IP=$!; WATCH_PIDS+=("$IP")
+sleep 3
+R=$(cap_rate 2.5)
+wait "$IP"
+check "speed, app at 2 fps but live input coming: ~30 captures a second ($R/s)" le 25 "$R"
 appmode '{}'
 sleep 3
 proxy '{"up_bps": 300000}'

@@ -3211,8 +3211,8 @@ inline LiveMode parseLiveMode(const Json& live) {
 //     less than half the frame interval of the step above (from legacy step 3
 //     that is the 30 fps interval: going up doubles the rate too). In the
 //     speed and balanced modes the transfer is first scaled by the step
-//     above's frame area (a wider frame takes longer) and the limit is 3/4
-//     of that interval
+//     above's frame area and quality (a wider, finer frame takes longer;
+//     qualityBytes) and the limit is 3/4 of that interval
 //   - nothing moves for 5 s after a change or a (re)start
 // "Transfer" is the POST time minus the round trip, taken as the quickest
 // request of the last 5 s (control polls included, every 0.5 s while live),
@@ -3300,8 +3300,11 @@ public:
         if (mode_ == LiveMode::Legacy || step_ == 0) {
             fits = xferMs < upIntervalMs / 2;
         } else {
+            // A frame's bytes go with its area and its quality: 960 q60 ->
+            // 1280 q70 is ~1.78 x 1.25.
             double k = (double)width(step_ - 1, cap) / max(1, width(step_, cap));
-            fits = xferMs * k * k < upIntervalMs * 0.75;
+            double q = qualityBytes(table().steps[step_ - 1].quality) / qualityBytes(table().steps[step_].quality);
+            fits = xferMs * k * k * q < upIntervalMs * 0.75;
         }
         bool roomy = captured_ > 0 && sent_ > 0 && !busy_ && sentFps >= 0.8 * rate && fits;
         resetWindow(now);
@@ -3352,6 +3355,9 @@ private:
     static constexpr double kNone = 1e18;
 
     const Table& table() const { return kTables[(int)mode_]; }
+    // A JPEG's bytes per pixel at quality q, relative: about 1 / (110 - q)
+    // over the qualities used here (q60 -> q70 ~1.25x, q70 -> q75 ~1.14x).
+    static double qualityBytes(int q) { return 1.0 / max(10, 110 - q); }
     int width(int step, int cap) const {
         int w = table().steps[step].width;
         return w == 0 ? cap : min(w, cap);
@@ -3695,6 +3701,7 @@ private:
                 }
                 string action = jsafe::str(c, "action");
                 bool app = action == "call" || action == "list_tools";
+                if (!jsafe::boolean(c, "reply", true)) liveInputAt = now;   // live input (speed's target)
                 (app ? appJobs : quickJobs).push_back(Job{c, now});
                 fastUntil = now + chrono::seconds(control::kFastForSec);
             }
@@ -4007,11 +4014,18 @@ private:
             }
         }
         // The target fps (mu held): the server's live.fps; in speed no more
-        // than the app's own frame rate (health), which it could not show.
+        // than the app's own frame rate (health), which it could not show,
+        // but at least kSpeedMinFps: an event-driven or idle app reports 1-2
+        // fps and would leave speed below balanced. While live input came in
+        // the last kSpeedInputSec (someone is driving it), the server's fps.
+        static constexpr int kSpeedMinFps = 10;
+        static constexpr int kSpeedInputSec = 2;
         int liveTarget() const {
             int t = liveFps;
             int app = g_appFps;
-            if (liveModeWant == LiveMode::Speed && app > 0) t = min(t, app);
+            if (liveModeWant == LiveMode::Speed && app > 0 &&
+                chrono::steady_clock::now() - liveInputAt > chrono::seconds(kSpeedInputSec))
+                t = min(t, max(app, kSpeedMinFps));
             return t;
         }
 
@@ -4384,6 +4398,7 @@ private:
         double shotDpi = 0;
 
         bool inputFailing = false; // the last live input failed
+        chrono::steady_clock::time_point liveInputAt{};   // the last live input came in
         uint64_t inputDropped = 0;
 
         // quick runner only

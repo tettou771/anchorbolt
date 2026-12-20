@@ -658,9 +658,11 @@ says `Cache-Control: no-store` and `X-Accel-Buffering: no`, so a proxy in
 between passes records on as they come. Where the platform has no
 `TCP_NOTSENT_LOWAT` (Windows) the kernel can still queue seconds of records
 for a slow browser; the dashboard watches for that itself: each record's age
-(`now − t`) minus the smallest seen on this stream (which cancels clock skew
-between browser and server) growing past 1 s means records are queueing, and
-it reopens the stream (dropping the queue) one width step lower. The stream
+when its first byte came (`now − its time on the wire − t`, so a large
+frame's own download does not count) minus the smallest seen on this stream
+(which cancels clock skew between browser and server) growing past 1 s means
+records are queueing, and it shows that record, then reopens the stream
+(dropping the queue) one width step lower (the same width in detail). The stream
 needs the same role, scope and live permission as the poll, checked again
 every 2 s while it is open (a revoked token or session, a lowered role or an
 app taken out of the operator's scope ends it), counts as a watching browser
@@ -693,7 +695,7 @@ in the live bar: **Speed**, **Balanced** (the default) or **Detail**.
 
 | mode | fps target | width cap | when the link is short |
 |---|---|---|---|
-| speed | 30, or the app's own fps (health) when lower | 1280 | width and quality step down to hold the frame rate; only at the bottom step (320 px) does the rate fall |
+| speed | 30, or the app's own fps (health) when lower but not under 10; 30 while live input came in the last 2 s | 1280 | width and quality step down to hold the frame rate; only at the bottom step (320 px) does the rate fall |
 | balanced | 30, down to 10 | 1920 | the frame rate goes first (30 → 20 → 15 → 10), then the width, at 10 fps |
 | detail | whatever the link carries | none: the window's own px | the width never steps down, the frame rate falls; quality 80 |
 
@@ -747,7 +749,8 @@ its own step for the `start` run: a later stream, or switching back to a
 mode, resumes at the step it had.
 
 The frame rate is the target (the server's `live.fps`; in speed no more
-than the app's fps) or the step's cap, whichever is lower. serve asks for 30
+than the app's fps, but at least 10, as an event-driven or idle app reports
+1–2 fps, and the full rate while someone drives the app) or the step's cap, whichever is lower. serve asks for 30
 once the venue's frames carry their step (`X-Anchorbolt-Live-Step`, sent by
 every venue with the step ladder), else 10: a 0.10.0 venue streams a fixed
 960 px and would take a higher rate as is; the target fps below is that rate
@@ -759,9 +762,10 @@ found every upload slot busy. It steps up after 10 s in a row with room to
 spare (no frame waited for a slot, the target fps arrived, and the transfer
 fits the step above: in the legacy ladder under half its frame interval —
 from step 3 that is the 30 fps interval, as going up doubles the rate too;
-in speed and balanced the transfer scaled by the step above's frame area
-under 3/4 of its interval, so 1280 → 1920 at 10 fps is not tried on a link
-that only carries 1280). Nothing moves for 5 s after a change. The transfer
+in speed and balanced the transfer scaled by the step above's frame area and
+JPEG quality (bytes per pixel taken as 1 / (110 − quality)) under 3/4 of its
+interval, so 1280 → 1920 at 10 fps, or 960 q60 → 1280 q70, is not tried on a
+link that only carries the smaller frames). Nothing moves for 5 s after a change. The transfer
 is the POST time minus the round trip (the quickest request of the last 5 s,
 control polls included), so a far server alone does not lower the step, and
 an app that captures slowly does not either. Each change goes to the venue's
