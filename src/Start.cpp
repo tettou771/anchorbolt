@@ -3709,7 +3709,7 @@ private:
         static constexpr chrono::seconds kLiveBackoff{5};
         static constexpr int kMaxLiveFps = 30;
         static constexpr int kMaxCaptures = 3;      // tc_get_screenshot calls at once
-        static constexpr int kMaxUploadSlots = 6;   // live frame POSTs at once
+        static constexpr int kMaxUploadSlots = 4;   // live frame POSTs at once (each holds a serve worker)
         static constexpr size_t kLatencyWindow = 30;   // captures the latency is taken over
 
         bool liveCurrent(uint64_t gen) const { return liveRunning && liveGen == gen && !g_stop; }
