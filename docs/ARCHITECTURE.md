@@ -1022,13 +1022,20 @@ shows its ID with a copy button and a link that opens the operator's own
 client. AnchorBolt runs no remote desktop server and never connects anything
 itself: it **detects and links**, nothing more. Every plan gets it.
 
-**Detection (`start`).** A thread of its own scans at startup and every 10
-minutes, off the supervision loop and the live view, and only when there is a
-server to tell and not with `--no-disk` (the tools write logs of their own;
-RustDesk does on every `--get-id`). Each tool is looked for at its known install paths for the OS,
-then on `PATH`; it is run directly (no shell), with a 5 s timeout and the
-first 16 KB of its output kept, and without start's own secrets
-(`ANCHORBOLT_*`, `TRUSSC_MCP_TOKEN`) in its environment.
+**Detection (`start`).** Only when the server asks for it: serve's record
+replies carry `"remoteDesktop": true` while it shows the links
+(`--remote-desktop-links on`). An older serve, or one with links off, never
+asks, so it never receives an ID and nothing is run on the venue. Not with
+`--no-disk` either (the tools write logs of their own; RustDesk does on every
+`--get-id`). While asked, a thread of its own scans at once and then every 10
+minutes, off the supervision loop and the live view; it works from a copy of
+the environment taken on the main thread, and start joins it on exit (a
+running tool is killed). Each tool is looked for at its known install paths
+for the OS, then on `PATH`; it is run directly (no shell; on Windows in a job
+object, on POSIX in its own process group, so a timeout also ends what it
+started), with a 5 s timeout, and at most 16 KB of its output read — a tool
+that writes more blocks and is killed at the timeout. Start's own secrets
+(`ANCHORBOLT_*`, `TRUSSC_MCP_TOKEN`, any case) are not in its environment.
 
 | tool | installed when | ID from | also read |
 |---|---|---|---|
@@ -1050,9 +1057,9 @@ keeps the two keys above and skips every other line. The server never
 receives or stores a password, key or token of these tools.
 
 **The report.** The heartbeat carries `remoteDesktop: [{tool, id?, alias?,
-version?, config?, server?, apiServer?}]` when the scan result changed, and
-again once an hour (a server that lost it gets it back). An ID is sent only
-when it matches its tool's pattern:
+version?, config?, server?, apiServer?}]` when the scan result changed, when
+the server starts asking, and again once an hour (a server that lost it gets
+it back). An ID is sent only when it matches its tool's pattern:
 
 | tool | ID pattern |
 |---|---|
@@ -1062,13 +1069,26 @@ when it matches its tool's pattern:
 
 Anything else (`123;rm`, `1 2`, `x://y`, very long, empty) is "installed, ID
 unknown": no ID, no link. Version and server texts must be short printable
-ASCII. `serve` checks the report again with the same code before storing it
-(a venue's report is never trusted), keeps it apart from `health`, persists
-it with the app registry, and the dashboard checks the ID a third time before
-making a link. When a tool's ID differs from the last valid one seen, serve
-records a `remote-desktop` event with both IDs: a machine made from the same
-disk image gets a new RustDesk ID, and an unexpected change is worth a look
-before anyone connects.
+ASCII. `serve` takes the report out of the heartbeat before anything is
+written and checks it again with the same code (a venue's report is never
+trusted); with links off it drops it. The dashboard checks the ID a third
+time before making a link.
+
+**Where IDs appear**, and nowhere else:
+
+- serve's memory, and `state/apps-health.json` (the app registry, so the
+  panel survives a restart; with the last valid ID per tool, for change
+  events);
+- `GET /api/apps` (`remoteDesktop`), only while links are on;
+- the dashboard's remote desktop panel.
+
+Not in the heartbeat history (`heartbeat-*.jsonl`, `/api/history`, the fleet
+MCP's `get_health_history`), not in `health` (`list_apps`), not in event
+texts, logs or notifications. When a tool's ID differs from the last valid
+one seen, serve records a `remote-desktop` event without the IDs
+(`RustDesk ID changed; see the app's remote desktop panel …`): a machine made
+from the same disk image gets a new RustDesk ID, and an unexpected change is
+worth a look before anyone connects.
 
 **The links.** A link carries the ID and nothing else — never a host, key or
 password (`rustdesk://<ID>@host?key=` and `?password=` are not used):
@@ -1087,9 +1107,11 @@ password when it normally does not, don't connect — check the ID with someone
 at the venue first (an ID swapped in the report would lead to someone else's
 machine).
 
-`serve --remote-desktop-links off` keeps the IDs and links off the dashboard
-(`/api/apps` leaves `remoteDesktop` out; the reports are still stored). The
-default is on. The fleet MCP does not list them.
+`serve --remote-desktop-links off` turns the feature off: serve does not ask
+the venues for the report (they stop scanning), drops one that arrives
+anyway, records no ID change events, and `/api/apps` leaves `remoteDesktop`
+out. A report stored before stays in `state/apps-health.json` but is not
+shown. The default is on. The fleet MCP never lists IDs.
 
 ---
 
@@ -1107,10 +1129,11 @@ installed, who to call at the venue, which remote desktop tool it uses.
 - Operator and up edit it from a dashboard session
   (`POST /api/app/description {app, text}`, scope-checked like every per-app
   call). The serve-wide one (`GET /api/tenant`,
-  `POST /api/tenant/description {text}`) needs an operator who sees every app
-  (an operator with a narrowed scope gets 403).
+  `POST /api/tenant/description {text}`) needs a user who sees every app
+  (anyone with a narrowed scope, admins included, gets 403).
 - Stored with the app's other settings in `config/apps.json`
-  (`description`); the serve-wide one in `config/tenant.json` with who
+  (`description`; every change to that file within serve is serialized, so
+  concurrent saves cannot lose one another); the serve-wide one in `config/tenant.json` with who
   changed it and when.
 - Every change is an event: `description changed by <name>` in the app's
   event list (and to notification sinks that take all events), or for the

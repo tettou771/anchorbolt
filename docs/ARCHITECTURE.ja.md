@@ -367,7 +367,7 @@ void tcApp::setup() {
 
 venue のマシンに remote desktop の tool がすでに入っていれば、アプリの詳細ビューにその ID を copy の button と、operator の手元の client を開く link つきで出します。AnchorBolt は remote desktop の server を持たず、自分では何にも接続しません。**検知して link を出すだけ**です。全部のプランで使えます。
 
-**検知（`start`）。** 専用の thread が、起動時と10分ごとに調べます。監視のループや live view とは別で、報告する server があり、`--no-disk` でないときだけ動きます（tool は自分の log を書くため。RustDesk は `--get-id` のたびに書く）。tool は OS ごとの決まった install 先を見てから `PATH` を探し、shell を通さずに直接実行します。timeout は5秒、出力は先頭の16 KB だけを使い、start 自身の秘密（`ANCHORBOLT_*`、`TRUSSC_MCP_TOKEN`）は環境変数から外して渡します。
+**検知（`start`）。** server が求めたときだけ動きます：serve は link を出している間（`--remote-desktop-links on`）、record の返事に `"remoteDesktop": true` を入れます。古い serve や link を off にした serve は求めないので、ID を受け取る事はなく、venue でも何も実行しません。`--no-disk` でも動きません（tool は自分の log を書くため。RustDesk は `--get-id` のたびに書く）。求められている間、専用の thread がすぐと10分ごとに調べます。監視のループや live view とは別で、main thread で取った環境変数の写しを使い、start の終了時に join します（実行中の tool は kill）。tool は OS ごとの決まった install 先を見てから `PATH` を探し、shell を通さずに直接実行します（Windows は job object、POSIX は専用の process group に入れるので、timeout で tool が起こした物も終わる）。timeout は5秒、出力は16 KB までしか読まず、それ以上書く tool は詰まって timeout で kill されます。start 自身の秘密（`ANCHORBOLT_*`、`TRUSSC_MCP_TOKEN`、大文字小文字を問わない）は環境変数から外して渡します。
 
 | tool | 入っているかの判断 | ID の読み方 | 一緒に読む物 |
 |---|---|---|---|
@@ -380,7 +380,7 @@ TeamViewer の Windows / macOS の ID と、root 無しの `teamviewer info` は
 
 **しない事。** tool の設定を書かない・変えない。`--get-id`、`--get-alias`、`--version`、`info` 以外の引数で tool を実行しない。秘密の入った file（RustDesk の `RustDesk.toml`（password、key pair）、AnyDesk の `service.conf` / `system.conf`、TeamViewer の `global.conf`、Chrome Remote Desktop の host の設定）は開かない。`RustDesk2.toml` からは上の2つの key だけを取り、他の行は捨てます。server は、これらの tool の password、key、token を受け取らず、持ちません。
 
-**報告。** 結果が変わったときと、1時間ごとに、heartbeat に `remoteDesktop: [{tool, id?, alias?, version?, config?, server?, apiServer?}]` を載せます。ID は tool ごとの形に合うときだけ送ります：
+**報告。** 結果が変わったとき、server が求め始めたとき、1時間ごとに、heartbeat に `remoteDesktop: [{tool, id?, alias?, version?, config?, server?, apiServer?}]` を載せます。ID は tool ごとの形に合うときだけ送ります：
 
 | tool | ID の形 |
 |---|---|
@@ -388,11 +388,13 @@ TeamViewer の Windows / macOS の ID と、root 無しの `teamviewer info` は
 | AnyDesk | `^[0-9]{6,12}$`。alias は `^[A-Za-z0-9][A-Za-z0-9._-]{0,47}@[A-Za-z0-9][A-Za-z0-9-]{0,31}$` |
 | TeamViewer | `^[0-9]{6,12}$` |
 
-それ以外（`123;rm`、`1 2`、`x://y`、とても長い、空）は「入っているが ID は不明」で、ID も link も出しません。`serve` は同じ code でもう一度検査してから保存し（venue の報告は信用しない）、`health` とは分けて持ち、app の registry と一緒に保存します。dashboard も link を作る前にもう一度検査します。tool の ID が最後に見た正しい ID と違えば、serve は両方の ID を書いた `remote-desktop` event を残します（同じ disk image から作ったマシンでは RustDesk の ID が変わるため）。
+それ以外（`123;rm`、`1 2`、`x://y`、とても長い、空）は「入っているが ID は不明」で、ID も link も出しません。`serve` は何かを書く前に報告を heartbeat から取り出し、同じ code でもう一度検査します（venue の報告は信用しない）。link が off なら捨てます。dashboard も link を作る前にもう一度検査します。
+
+**ID が出る場所**はこれだけです：serve の memory と `state/apps-health.json`（app の registry。restart 後も panel を出すため。変化の event 用に tool ごとの最後の正しい ID も）、link が on の間の `GET /api/apps`（`remoteDesktop`）、dashboard の remote desktop の panel。heartbeat の履歴（`heartbeat-*.jsonl`、`/api/history`、fleet MCP の `get_health_history`）、`health`（`list_apps`）、event の本文、log、通知には出ません。tool の ID が最後に見た正しい ID と違えば、serve は ID を書かない `remote-desktop` event（`RustDesk ID changed; see the app's remote desktop panel …`）を残します（同じ disk image から作ったマシンでは RustDesk の ID が変わるため）。
 
 **link。** link に入れるのは ID だけで、host、key、password は入れません：RustDesk は `rustdesk://<ID>`、AnyDesk は `anydesk:<ID か alias>`、TeamViewer は公式の URI scheme が無いので ID と `TeamViewer -i <ID>` の command の copy、Chrome Remote Desktop は `https://remotedesktop.google.com/access`。RustDesk の繋ぎ先が public server（`custom-rendezvous-server` が空か `*.rustdesk.com`）なら「public server」と出し、自前の server で `api-server` が空か `http://` なら注意を出します。自前の server は、link ではなく operator の手元の client に設定します。詳細ビューには「いつもと違って password を聞かれたら、繋がずに venue の人と ID を確かめる」と出します。
 
-`serve --remote-desktop-links off` で dashboard に出さない事もできます（`/api/apps` に `remoteDesktop` を入れない。報告の保存は続く）。既定は on です。fleet MCP には出しません。
+`serve --remote-desktop-links off` でこの機能を止められます：serve は venue に報告を求めず（venue は調べるのをやめる）、届いた報告は捨て、ID の変化の event も残さず、`/api/apps` に `remoteDesktop` を入れません。以前に保存した報告は `state/apps-health.json` に残りますが、出しません。既定は on です。fleet MCP には ID を出しません。
 
 ---
 
@@ -402,8 +404,8 @@ TeamViewer の Windows / macOS の ID と、root 無しの `teamviewer info` は
 
 - 2000文字（code point）まで。正しい UTF-8 で、tab と改行のほかの制御文字は断ります。dashboard は `textContent` で出します（HTML も markdown も解釈しない）。
 - そのアプリが見える人は全員（viewer と share link を含む）読めます。編集欄の下にその旨と「password は書かない」を出します。
-- 書き換えられるのは dashboard の session の operator 以上です（`POST /api/app/description {app, text}`。scope の検査は他のアプリごとの呼び出しと同じ）。serve 全体のもの（`GET /api/tenant`、`POST /api/tenant/description {text}`）は、全アプリが見える operator だけが書けます（scope を絞った operator は 403）。
-- 保存先はアプリの他の設定と同じ `config/apps.json`（`description`）。serve 全体のものは `config/tenant.json` に、誰がいつ変えたかと一緒に保存します。
+- 書き換えられるのは dashboard の session の operator 以上です（`POST /api/app/description {app, text}`。scope の検査は他のアプリごとの呼び出しと同じ）。serve 全体のもの（`GET /api/tenant`、`POST /api/tenant/description {text}`）は、全アプリが見える人だけが書けます（scope を絞った人は admin でも 403）。
+- 保存先はアプリの他の設定と同じ `config/apps.json`（`description`。serve の中ではこの file の変更を1つずつ行うので、同時の保存でどちらかが消える事はない）。serve 全体のものは `config/tenant.json` に、誰がいつ変えたかと一緒に保存します。
 - 変更はすべて event になります：アプリの event 一覧に `description changed by <name>`（全部の event を受ける通知先にも届く）、serve 全体のものは serve の log と `state/tenant-events.jsonl`。event には誰が変えたかだけを書き、本文は入れません。
 - fleet MCP には出しません。operator の書いた文が AI への prompt になる道は、別に設計してから考えます。
 
