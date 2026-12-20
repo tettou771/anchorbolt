@@ -63,8 +63,9 @@ namespace {
 // HTTP worker threads: a fixed default sized for a small box instead of
 // httplib's hardware_concurrency()-based one. Under load the pool grows to
 // kThreadGrowth times this (a dashboard command waits up to 20 s on a worker,
-// a keep-alive connection holds one for up to 2 s idle); the extra threads
-// exit once idle.
+// a keep-alive connection holds one for up to 2 s idle), plus one per live
+// stream (kMaxLiveStreams, each holds a worker while open), so streams never
+// take the workers other requests had; the extra threads exit once idle.
 constexpr int kDefaultThreads = 8;
 constexpr int kThreadGrowth = 4;
 constexpr int kMaxThreads = 256;
@@ -134,26 +135,28 @@ struct AppState {
     bool oldShapeWarned = false;                    // an older start was told once
 
     // Live view: latest frame pushed by the agent, plus lifecycle bookkeeping.
-    // The stream is driven implicitly by GET /api/live polling — no explicit
-    // start/stop from the browser: each poll keeps liveWantedUntil ahead, and
-    // the venue's replies say whether to stream.
+    // The stream is driven implicitly by the browsers watching (an open GET
+    // /api/live/<id>/stream, its /view heartbeats, or GET /api/live polling) —
+    // no explicit start/stop: each keeps liveWantedUntil ahead, and the
+    // venue's replies say whether to stream.
     vector<unsigned char> liveFrame;                // latest JPEG
     uint64_t liveSeq = 0;                           // bumped per frame (X-Live-Seq)
     chrono::steady_clock::time_point liveAt{};      // when it arrived (staleness)
+    int64_t  liveAtMs = 0;                          // ...as unix ms (the stream's "t")
     chrono::steady_clock::time_point liveWantedUntil{};  // a browser is watching
     string liveRun;                                 // run and frame number of the
     uint64_t liveFrameNo = 0;                       // newest frame (two may overtake)
     int      liveStep = -1;                         // the venue's step for it (-1 = not said)
-    // The width each watching browser asks for (GET /api/live?w=), by viewer;
-    // an entry lasts as long as that browser's polls keep the stream wanted.
+    // The width each watching browser asks for (?w=), by viewer; an entry
+    // lasts as long as that browser's stream, /view or polls keep it wanted.
     struct LiveViewer { int w; chrono::steady_clock::time_point until; };
     map<string, LiveViewer> liveViewers;
     // The full-resolution crop that came with liveFrame (empty = none) and
     // its "<x>,<y>,<w>,<h>,<sourceWidth>,<sourceHeight>" in px.
     vector<unsigned char> liveCrop;
     string liveCropRect;
-    // Where each browser's mouse is over the frame (GET /api/live?fx=&fy=),
-    // by viewer; the one that moved last is the venue's live.focus. w: that
+    // Where each browser's mouse is over the frame (?fx=&fy=), by viewer;
+    // the one that moved last is the venue's live.focus. w: that
     // browser's shown frame width in device px (&fw=, 0 = not said).
     struct LiveFocus { double x, y; int w; chrono::steady_clock::time_point moved, seen; };
     map<string, LiveFocus> liveFocus;
@@ -171,7 +174,21 @@ constexpr size_t kMaxLiveViewers = 64;   // per app; more than this share the ca
 // under ~0.2 s), so one slow fetch does not drop it, while a browser that
 // went away without saying so stops the venue's crops within a second. A
 // mouse that leaves the frame ends it at once (the next poll has no fx).
+// A browser on the stream says it through /view, and its open stream keeps
+// the position fresh (a closed stream lets it lapse the same way).
 constexpr int kLiveFocusMs = 1000;
+// Live streams (GET /api/live/<id>/stream): each holds an HTTP worker for as
+// long as it is open, so the server takes at most this many at once (the
+// worker pool grows by as many, see new_task_queue); more get 503 and the
+// dashboard polls instead. A stream ends after kLiveStreamIdleSec without a
+// new frame and after kLiveStreamMaxSec in any case (the dashboard reopens it,
+// so a revoked session is checked again).
+constexpr int kMaxLiveStreams = 32;
+constexpr int kLiveStreamIdleSec = 15;
+constexpr int kLiveStreamMaxSec = 600;
+atomic<int> g_liveStreams{0};
+// Notified (with g_appsMutex) when a live frame arrives; streams wait on it.
+condition_variable g_liveCv;
 int g_liveMaxWidth = control::kLiveDefaultMaxWidth;   // --live-max-width
 
 
@@ -2138,11 +2155,101 @@ Json mcpImage(const vector<unsigned char>& jpg, const Json& meta) {
 const char* const kNoScreenshotsMsg =
     "this app does not send screenshots (--no-screenshots at the venue)";
 
+bool sendsNoImages(const AppState& st) {
+    return !jsafe::boolean(jsafe::object(st.health, "caps"), "screenshots", true);
+}
+
 bool appSendsNoImages(const string& id) {
     lock_guard<mutex> lock(g_appsMutex);
     auto it = g_apps.find(id);
     if (it == g_apps.end()) return false;
-    return !jsafe::boolean(jsafe::object(it->second.health, "caps"), "screenshots", true);
+    return sendsNoImages(it->second);
+}
+
+// What a browser says about its live view (GET /api/live, the stream's
+// query, POST /api/live/<id>/view): the widest frame it wants, who it is,
+// and where its mouse is over the frame.
+struct LiveView {
+    int w = 0;                  // px; 0 = no limit from this browser
+    string viewer;              // tells browsers apart
+    double fx = -1, fy = -1;    // the mouse over the frame, 0-1 (-1 = not over it)
+    int fw = 0;                 // with fx/fy: the frame's shown width, device px (0 = not said)
+    bool hover() const { return fx >= 0; }
+};
+
+// get(name): that parameter's value, nullopt when absent. Garbage is taken
+// as absent (w, fw) or as "not over the frame" (fx, fy).
+LiveView parseLiveView(const function<optional<string>(const char*)>& get, const string& remoteAddr) {
+    LiveView v;
+    if (auto s = get("w")) {
+        try { v.w = stoi(*s); } catch (...) {}
+        v.w = v.w > 0 ? std::clamp(v.w, control::kLiveMinWidth, control::kLiveMaxWidthLimit) : 0;
+    }
+    v.viewer = get("v").value_or("");
+    if (v.viewer.size() > 32) v.viewer.resize(32);
+    if (v.viewer.empty()) v.viewer = "addr " + remoteAddr;   // an older dashboard or a script
+    auto fx = get("fx"), fy = get("fy");
+    if (fx && fy) {
+        try {
+            v.fx = stod(*fx);
+            v.fy = stod(*fy);
+        } catch (...) { v.fx = v.fy = -1; }
+        if (!isfinite(v.fx) || !isfinite(v.fy) || v.fx < 0 || v.fx > 1 || v.fy < 0 || v.fy > 1) v.fx = v.fy = -1;
+    }
+    // fw: a venue frame at least this wide needs no crop.
+    if (v.hover()) {
+        auto f = get("fw");
+        if (f && !f->empty() && f->size() <= 9 && all_of(f->begin(), f->end(), [](char c) { return c >= '0' && c <= '9'; }))
+            v.fw = std::clamp(stoi(*f), 0, 16384);
+    }
+    return v;
+}
+
+// A browser's word about its live view (g_appsMutex held): the venue's live
+// stays wanted kLiveWantedSec, its w joins the venue's width cap, and its
+// mouse (or none) becomes its focus.
+void touchLiveView(AppState& st, const LiveView& v, chrono::steady_clock::time_point now) {
+    st.liveWantedUntil = now + chrono::seconds(kLiveWantedSec);
+    st.watchedUntil = now + chrono::seconds(kWatchedSec);
+    auto& vs = st.liveViewers;
+    for (auto it = vs.begin(); it != vs.end();) {
+        if (now >= it->second.until) it = vs.erase(it);
+        else ++it;
+    }
+    if (v.w == 0) vs.erase(v.viewer);
+    else if (vs.count(v.viewer) || vs.size() < kMaxLiveViewers)
+        vs[v.viewer] = AppState::LiveViewer{v.w, now + chrono::seconds(kLiveWantedSec)};
+    auto& fs = st.liveFocus;
+    for (auto f = fs.begin(); f != fs.end();) {
+        if (now - f->second.seen > chrono::milliseconds(kLiveFocusMs)) f = fs.erase(f);
+        else ++f;
+    }
+    if (!v.hover()) {
+        fs.erase(v.viewer);
+    } else if (auto f = fs.find(v.viewer); f != fs.end()) {
+        if (f->second.x != v.fx || f->second.y != v.fy) f->second.moved = now;
+        f->second.x = v.fx;
+        f->second.y = v.fy;
+        f->second.w = v.fw;
+        f->second.seen = now;
+    } else if (fs.size() < kMaxLiveViewers) {
+        fs[v.viewer] = AppState::LiveFocus{v.fx, v.fy, v.fw, now, now};
+    }
+}
+
+// An open stream (g_appsMutex held): like a poll that repeats what the
+// browser said last, so the stream alone keeps it watching. Its width entry
+// and its mouse position (from /view) stay fresh; one that lapsed meanwhile
+// comes back with the width the stream opened with.
+void keepLiveStream(AppState& st, const string& viewer, int openW, chrono::steady_clock::time_point now) {
+    st.liveWantedUntil = now + chrono::seconds(kLiveWantedSec);
+    st.watchedUntil = now + chrono::seconds(kWatchedSec);
+    auto until = now + chrono::seconds(kLiveWantedSec);
+    if (auto it = st.liveViewers.find(viewer); it != st.liveViewers.end()) it->second.until = until;
+    else if (openW > 0 && st.liveViewers.size() < kMaxLiveViewers) st.liveViewers[viewer] = AppState::LiveViewer{openW, until};
+    if (auto f = st.liveFocus.find(viewer); f != st.liveFocus.end() &&
+        now - f->second.seen <= chrono::milliseconds(kLiveFocusMs))
+        f->second.seen = now;
 }
 
 // Format an agent-relay reply as an MCP result. The agent folds app image
@@ -4030,13 +4137,21 @@ function startLiveView() {
   document.getElementById('dLiveStage').classList.remove('ctl');
   liveSlow = liveFast = 0;
   liveChangedAt = Date.now();   // the first frames were sized before we asked
-  pollLiveFrame();
+  liveShown = [];
+  liveStreamRetryAt = 0;
+  if (liveWatch) clearInterval(liveWatch);
+  liveWatch = setInterval(liveTick, 50);
+  openLiveStream();
 }
 
 function stopLiveView() {
   liveOn = false;
   if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+  if (liveWatch) { clearInterval(liveWatch); liveWatch = null; }
   if (liveAbort) { liveAbort.abort(); liveAbort = null; }
+  livePollGen++;
+  closeLiveStream();
+  liveMode = '';
   document.getElementById('dLiveBtn').classList.remove('on');
   document.getElementById('dLiveWrap').hidden = true;
   liveDown = null;
@@ -4048,14 +4163,18 @@ function stopLiveView() {
   img.removeAttribute('src');
   img.style.width = img.style.height = '';
   if (liveUrl) { URL.revokeObjectURL(liveUrl); liveUrl = null; }
+  if (liveLoadingUrl) { URL.revokeObjectURL(liveLoadingUrl); liveLoadingUrl = null; }
+  liveNext = null;
 }
 
 // Frame width this browser asks for (?w=): the venue streams at most the
-// smallest w of the browsers watching. Measured per fetch: a frame whose
-// download (headers to last byte, so the round trip does not count) takes
-// over 200 ms twice in a row steps w down; 20 fetches in a row whose
-// download would stay under 100 ms one step wider step it up. Never wider
-// than the frame can be shown here (device pixels), never under 320.
+// smallest w of the browsers watching. Never wider than the frame can be
+// shown here (device pixels), never under 320; stepped down while the
+// download cannot keep up. On the stream (liveStreamAdapt): once a second,
+// from the frames that arrived; when polling (liveAdapt): per fetch, a frame
+// whose download (headers to last byte, so the round trip does not count)
+// takes over 200 ms twice in a row steps w down; 20 fetches in a row whose
+// download would stay under 100 ms one step wider step it up.
 const kLiveLadder = [1920, 1280, 960, 640, 480, 320];
 const liveViewer = Math.random().toString(36).slice(2, 10);
 let liveCap = Infinity;      // stepped-down limit (Infinity = as wide as shown)
@@ -4098,6 +4217,39 @@ function liveAdapt(dlMs, frameW) {
   }
 }
 
+// One second of the stream measured: frames that arrived, the server's
+// frames in between that it skipped because this browser was still reading
+// the one before (the seq gaps), and how long the records took to come in
+// (first to last byte; one that came in one piece counts 0). The link time
+// over the second is how busy the download was.
+//   - down one step after 2 s in a row with over a quarter of the server's
+//     frames skipped: the download does not keep up
+//   - up one step after 10 s in a row with none skipped and the link busy
+//     under half the time even with one step wider frames (busy × scale²)
+//   - nothing moves for 3 s after a change (5 s before the next step up)
+function liveStreamAdapt(win, frameW) {
+  const w = liveWant(), now = Date.now();
+  if (now - liveChangedAt < 3000) { liveSlow = liveFast = 0; return; }
+  const made = win.frames + win.skipped;
+  liveSlow = made >= 4 && win.skipped * 4 > made ? liveSlow + 1 : 0;
+  if (liveSlow >= 2) {
+    const down = kLiveLadder.find(x => x < w);
+    if (down) { liveCap = down; liveChangedAt = now; }
+    liveSlow = liveFast = 0;
+    return;
+  }
+  if (liveCap === Infinity) { liveFast = 0; return; }
+  const up = kLiveLadder.slice().reverse().find(x => x > w) || Infinity;
+  const next = Math.min(up, liveShowPx());
+  const scale = next / Math.max(1, frameW || w);
+  liveFast = win.frames > 0 && win.skipped === 0 && win.linkMs / 1000 * scale * scale < 0.5 ? liveFast + 1 : 0;
+  if (liveFast >= 10 && now - liveChangedAt >= 5000) {
+    liveCap = next >= liveShowPx() ? Infinity : up;
+    liveChangedAt = now;
+    liveFast = 0;
+  }
+}
+
 // Size the img to fit the stage (a small frame is scaled up too). The img
 // box keeps the frame's aspect, so liveToApp's mapping stays exact.
 function fitLiveImg(img) {
@@ -4108,12 +4260,63 @@ function fitLiveImg(img) {
   img.style.height = Math.floor(img.naturalHeight * k) + 'px';
 }
 
+// Show a frame (stream or poll): f = { blob, crop, step, seq, t, info,
+// done(img, ok) }. One decodes at a time; a newer frame arriving meanwhile
+// replaces the one waiting (liveNext), so a slow decode skips frames instead
+// of queueing them.
+let liveLoadingUrl = null, liveNext = null;
+let liveShown = [];          // when frames were shown, the last second (fps)
+function showLiveFrame(f) {
+  if (liveLoadingUrl) { liveNext = f; return; }
+  const img = document.getElementById('dLiveImg');
+  const url = URL.createObjectURL(f.blob);
+  liveLoadingUrl = url;
+  img.dataset.seq = f.seq;
+  img.dataset.t = f.t || '';
+  const next = () => {
+    liveLoadingUrl = null;
+    const n = liveNext;
+    liveNext = null;
+    if (n && liveOn) showLiveFrame(n);
+  };
+  img.onload = () => {
+    if (liveUrl && liveUrl !== url) URL.revokeObjectURL(liveUrl);
+    liveUrl = url;
+    fitLiveImg(img);
+    setLiveCrop(f.crop);
+    const now = performance.now();
+    liveShown.push(now);
+    while (liveShown.length && now - liveShown[0] > 1000) liveShown.shift();
+    if (f.done) f.done(img, true);
+    const st = document.getElementById('dLiveStatus');
+    st.textContent = (liveMode === 'stream' ? 'streaming' : 'polling') + ' · ' + img.naturalWidth + ' px · ' +
+                     liveShown.length + ' fps';
+    st.dataset.mode = liveMode;
+    st.dataset.fps = liveShown.length;
+    st.title = 'frame ' + img.naturalWidth + '×' + img.naturalHeight + ' px' +
+               (f.step !== null && f.step !== undefined ? ', venue step ' + f.step + ' of 0-5' : '') +
+               '; this browser asks for ≤ ' + liveWant() + ' px (' + f.info + ')' +
+               (liveMode === 'poll' && liveFallbackWhy ? '; polling: ' + liveFallbackWhy : '') +
+               (f.crop ? '; full-resolution crop ' + f.crop.w + '×' + f.crop.h + ' px at the mouse' : '');
+    next();
+  };
+  img.onerror = () => {
+    URL.revokeObjectURL(url);
+    if (f.done) f.done(img, false);
+    next();
+  };
+  img.src = url;
+}
+
 // Fetch a frame, then show it; the next fetch is scheduled only once this
 // one is done, so a slow frame can't pile up requests. The stream stops ~5s
-// after these polls cease, so leaving the view IS the stop signal.
+// after these polls cease, so leaving the view IS the stop signal. Polling
+// is the fallback when the stream does not work (see openLiveStream).
+let livePollGen = 0;         // a new chain of polls (fallback, close) ends the old one
 async function pollLiveFrame() {
-  if (!liveOn || !detailId) return;
-  const id = detailId, w = liveWant();
+  liveTimer = null;
+  if (!liveOn || !detailId || liveMode !== 'poll') return;
+  const id = detailId, w = liveWant(), gen = livePollGen;
   const ctl = new AbortController();
   liveAbort = ctl;
   let blob = null, step = null, dl = 0, crop = null;
@@ -4139,30 +4342,175 @@ async function pollLiveFrame() {
     }
   } catch (e) {}
   if (liveAbort === ctl) liveAbort = null;
-  if (!liveOn || detailId !== id) return;
+  if (!liveOn || detailId !== id || liveMode !== 'poll' || gen !== livePollGen) return;
   if (!blob) { scheduleLive(); return; }
-  const img = document.getElementById('dLiveImg');
-  const url = URL.createObjectURL(blob);
-  img.onload = () => {
-    if (liveUrl && liveUrl !== url) URL.revokeObjectURL(liveUrl);
-    liveUrl = url;
-    fitLiveImg(img);
-    setLiveCrop(crop);
-    liveAdapt(dl, img.naturalWidth);
-    const st = document.getElementById('dLiveStatus');
-    st.textContent = 'streaming · ' + img.naturalWidth + ' px';
-    st.title = 'frame ' + img.naturalWidth + '×' + img.naturalHeight + ' px' +
-               (step !== null ? ', venue step ' + step + ' of 0-5' : '') +
-               '; this browser asks for ≤ ' + liveWant() + ' px (last download ' +
-               Math.round(dl) + ' ms, ' + Math.round(blob.size / 1024) + ' KB)' +
-               (crop ? '; full-resolution crop ' + crop.w + '×' + crop.h + ' px at the mouse' : '');
-    scheduleLive();
-  };
-  img.onerror = () => { URL.revokeObjectURL(url); scheduleLive(); };
-  img.src = url;
+  showLiveFrame({ blob, crop, step, seq: '', t: '',
+                  info: 'last download ' + Math.round(dl) + ' ms, ' + Math.round(blob.size / 1024) + ' KB',
+                  done: (img, ok) => {
+                    if (gen !== livePollGen) return;
+                    if (ok) liveAdapt(dl, img.naturalWidth);
+                    scheduleLive();
+                  } });
 }
 function scheduleLive() {
-  if (liveOn) liveTimer = setTimeout(pollLiveFrame, 110);   // ~9 fps
+  if (!liveOn || liveMode !== 'poll' || liveTimer) return;
+  // Time to try the stream again.
+  if (Date.now() >= liveStreamRetryAt) { openLiveStream(); return; }
+  liveTimer = setTimeout(pollLiveFrame, 110);   // ~9 fps
+}
+
+)HTML"
+R"HTML(// The stream (GET /api/live/<id>/stream): one response, one record per
+// frame, [u32 header length][header JSON][frame JPEG][crop JPEG]. The server
+// writes the newest frame once the one before is read, so a slow link gets
+// fewer frames, not older ones. What the stream request cannot carry (w and
+// the mouse) goes by POST /api/live/<id>/view when it changes (at most every
+// 50 ms) and once a second anyway. Polling takes over when the stream is
+// refused (an older server, too many streams), breaks, or brings no frame
+// for 3 s (5 s before the first); the stream is tried again 30 s later.
+let liveMode = '';           // 'stream' | 'poll' ('' = closed)
+let liveStream = null;       // { ctl, opened, frames, lastAt, win }
+let liveStreamRetryAt = 0, liveFallbackWhy = '';
+let liveWatch = null;        // the 50 ms timer: /view, the watchdog, the window
+let liveViewSent = { key: '', at: 0, busy: false };
+
+function openLiveStream() {
+  if (!liveOn || !detailId) return;
+  closeLiveStream();
+  livePollGen++;
+  liveMode = 'stream';
+  const id = detailId;
+  const s = { ctl: new AbortController(), opened: Date.now(), frames: 0, lastAt: 0, lastSeq: 0,
+              win: { start: performance.now(), frames: 0, skipped: 0, bytes: 0, linkMs: 0, frameW: 0 } };
+  liveStream = s;
+  liveViewSent = { key: '', at: 0, busy: false };
+  readLiveStream(s, id);
+}
+function closeLiveStream() {
+  if (!liveStream) return;
+  const s = liveStream;
+  liveStream = null;
+  s.ctl.abort();
+}
+function liveFallback(why) {
+  closeLiveStream();
+  if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+  if (liveAbort) { liveAbort.abort(); liveAbort = null; }
+  livePollGen++;
+  liveMode = 'poll';
+  liveFallbackWhy = why;
+  liveStreamRetryAt = Date.now() + 30000;
+  pollLiveFrame();
+}
+
+async function readLiveStream(s, id) {
+  let r = null;
+  try {
+    r = await fetch('/api/live/' + encodeURIComponent(id) + '/stream?w=' + liveWant() + '&v=' + liveViewer,
+                    { signal: s.ctl.signal, cache: 'no-store' });
+  } catch (e) {}
+  if (liveStream !== s) return;
+  if (!r || !r.ok || !r.body) {
+    if (r && r.status === 401) { liveFallback('sign in'); return; }
+    liveFallback(r ? (r.status === 503 ? 'the server has no stream free' : 'stream HTTP ' + r.status) : 'stream failed');
+    return;
+  }
+  const reader = r.body.getReader();
+  let buf = new Uint8Array(0);
+  let recStart = 0;          // when the first byte of the record at buf[0] came
+  const dec = new TextDecoder();
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done || liveStream !== s) break;
+      const now = performance.now();
+      if (!buf.length) recStart = now;
+      const b = new Uint8Array(buf.length + value.length);
+      b.set(buf);
+      b.set(value, buf.length);
+      buf = b;
+      for (;;) {
+        if (buf.length < 4) break;
+        const hl = ((buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3]) >>> 0;
+        if (hl > 65536) throw new Error('bad record');
+        if (buf.length < 4 + hl) break;
+        const hdr = JSON.parse(dec.decode(buf.subarray(4, 4 + hl)));
+        const fb = hdr.frame >>> 0, c = hdr.crop || null, cb = c ? c.bytes >>> 0 : 0;
+        const end = 4 + hl + fb + cb;
+        if (buf.length < end) break;
+        const blob = new Blob([buf.subarray(4 + hl, 4 + hl + fb)], { type: 'image/jpeg' });
+        let crop = null;
+        if (c && cb > 0 && c.sourceWidth > 0 && c.sourceHeight > 0)
+          crop = { blob: new Blob([buf.subarray(4 + hl + fb, end)], { type: 'image/jpeg' }),
+                   x: c.x, y: c.y, w: c.w, h: c.h, sw: c.sourceWidth, sh: c.sourceHeight };
+        buf = buf.slice(end);
+        liveStreamFrame(s, hdr, blob, crop, end, now - recStart);
+        recStart = now;
+      }
+    }
+  } catch (e) {}
+  reader.cancel().catch(() => {});
+  if (liveStream !== s) return;   // closed or replaced
+  liveStream = null;
+  if (!liveOn || detailId !== id) return;
+  // The server ends a stream now and then (it was open long, or no frames
+  // came): open the next one at once if frames were coming, else poll.
+  if (s.frames > 0 && Date.now() - s.lastAt < 3000) openLiveStream();
+  else liveFallback('the stream ended');
+}
+
+function liveStreamFrame(s, hdr, blob, crop, bytes, linkMs) {
+  const w = s.win;
+  if (s.lastSeq && hdr.seq > s.lastSeq + 1) w.skipped += Math.min(hdr.seq - s.lastSeq - 1, 1000);
+  s.lastSeq = hdr.seq;
+  s.frames++;
+  s.lastAt = Date.now();
+  w.frames++;
+  w.bytes += bytes;
+  w.linkMs += linkMs;
+  const kbs = Math.round(w.lastKBs || 0);
+  showLiveFrame({ blob, crop, step: hdr.step, seq: hdr.seq, t: hdr.t,
+                  info: 'stream ' + kbs + ' KB/s, ' + Math.round(blob.size / 1024) + ' KB a frame',
+                  done: (img, ok) => { if (ok) w.frameW = img.naturalWidth; } });
+}
+
+// Every 50 ms while the live view is open: on the stream, tell the server
+// about w and the mouse (/view), watch for a stalled stream, and once a
+// second adapt w from the frames that came.
+function liveTick() {
+  if (!liveOn) return;
+  const s = liveStream;
+  if (liveMode !== 'stream' || !s) return;
+  const now = Date.now();
+  if (now - (s.frames ? s.lastAt : s.opened) > (s.frames ? 3000 : 5000)) {
+    liveFallback(s.frames ? 'no frame for 3 s' : 'no frame on the stream');
+    return;
+  }
+  const w = s.win, t = performance.now();
+  if (t - w.start >= 1000) {
+    w.lastKBs = w.bytes / 1024 / ((t - w.start) / 1000);
+    liveStreamAdapt(w, w.frameW);
+    s.win = { start: t, frames: 0, skipped: 0, bytes: 0, linkMs: 0, frameW: w.frameW, lastKBs: w.lastKBs };
+  }
+  sendLiveView();
+}
+
+function sendLiveView() {
+  const id = detailId;
+  const fw = Math.round(document.getElementById('dLiveImg').getBoundingClientRect().width * (window.devicePixelRatio || 1));
+  const v = { w: liveWant(), v: liveViewer };
+  if (liveHover) {
+    v.fx = +liveHover.fx.toFixed(4);
+    v.fy = +liveHover.fy.toFixed(4);
+    if (fw > 0) v.fw = fw;
+  }
+  const key = JSON.stringify(v), now = Date.now();
+  if (liveViewSent.busy || (key === liveViewSent.key && now - liveViewSent.at < 1000)) return;
+  liveViewSent = { key, at: now, busy: true };
+  const sent = liveViewSent;
+  fetch('/api/live/' + encodeURIComponent(id) + '/view', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: key, cache: 'no-store'
+  }).catch(() => {}).finally(() => { sent.busy = false; });
 }
 
 function ctlOn() { return document.getElementById('dCtl').checked; }
@@ -4203,7 +4551,7 @@ const liveImg = document.getElementById('dLiveImg');
 // takes no pointer events, so clicks map as before (liveToApp).
 let liveHover = null;   // { fx, fy } while the mouse is over the frame
 let liveCrop = null;    // the crop shown: { x, y, w, h, sw, sh } (px)
-let liveCropUrl = null;
+let liveCropUrl = null, liveCropLoading = null;
 liveImg.addEventListener('pointermove', e => {
   if (e.pointerType === 'touch') return;
   const r = liveImg.getBoundingClientRect();
@@ -4216,23 +4564,29 @@ liveImg.addEventListener('pointerleave', () => { liveHover = null; setLiveCrop(n
 // Show the crop that came with the frame on screen (null = none: hide).
 function setLiveCrop(c) {
   const el = document.getElementById('dLiveCrop');
+  const loading = liveCropLoading;   // a crop still loading is dropped (revoked after the switch)
+  liveCropLoading = null;
   if (!c || !liveHover || !liveOn) {
     liveCrop = null;
     el.hidden = true;
-    el.onload = null;
+    el.onload = el.onerror = null;
     el.removeAttribute('src');
     if (liveCropUrl) { URL.revokeObjectURL(liveCropUrl); liveCropUrl = null; }
+    if (loading) URL.revokeObjectURL(loading);
     return;
   }
   const url = URL.createObjectURL(c.blob);
+  liveCropLoading = url;
   el.onload = () => {
+    if (liveCropLoading === url) liveCropLoading = null;
     if (liveCropUrl && liveCropUrl !== url) URL.revokeObjectURL(liveCropUrl);
     liveCropUrl = url;
     liveCrop = c;
     placeLiveCrop();
   };
-  el.onerror = () => { URL.revokeObjectURL(url); };
+  el.onerror = () => { if (liveCropLoading === url) liveCropLoading = null; URL.revokeObjectURL(url); };
   el.src = url;
+  if (loading) URL.revokeObjectURL(loading);
 }
 // Lay the crop over its rect of the frame as displayed: px × (shown / source).
 function placeLiveCrop() {
@@ -5261,14 +5615,26 @@ int cmdServe(const vector<string>& args) {
     // (headers, then a body such as a thumbnail) waits for the client's
     // delayed ACK, ~40 ms on Linux.
     svr.set_tcp_nodelay(true);
+    // Live streams: a slow browser should get fewer frames, not older ones.
+    // The kernel would otherwise take megabytes of records (seconds of
+    // frames) for it before a write blocks; with this a write waits until
+    // less than 64 KB is still unsent, and the stream then picks the newest
+    // frame. Set on the listener; accepted connections inherit it. Data in
+    // flight is not limited, so downloads keep their speed.
+    svr.set_socket_options([](auto sock) {
+        httplib::default_socket_options(sock);
+#ifdef TCP_NOTSENT_LOWAT
+        httplib::set_socket_opt(sock, IPPROTO_TCP, TCP_NOTSENT_LOWAT, 64 * 1024);
+#endif
+    });
     svr.new_task_queue = [n = (size_t)opt.threads]() -> httplib::TaskQueue* {
         // ThreadPool(base, max, ...) in the httplib bundled with TrussC; an
         // older httplib's ThreadPool(n, max_queued) would take the second
         // argument as a queue limit, so it gets a fixed pool instead.
         if constexpr (is_constructible_v<httplib::ThreadPool, size_t, size_t, size_t, time_t>)
-            return new httplib::ThreadPool(n, n * kThreadGrowth);
+            return new httplib::ThreadPool(n, n * kThreadGrowth + kMaxLiveStreams);
         else
-            return new httplib::ThreadPool(n);
+            return new httplib::ThreadPool(n + kMaxLiveStreams);
     };
     // Which connections stay open: live frames, the dashboard's live poll and
     // its live-view input, and control polls in a fast phase (that handler
@@ -6454,7 +6820,8 @@ int cmdServe(const vector<string>& args) {
     // liveWantedUntil 5 s ahead; the venue's control and frame replies say
     // "live" while it is, and null once the browser stopped polling, which
     // stops the stream. 404 when no fresh frame yet (the very first polls
-    // after arming are expected to 404).
+    // after arming are expected to 404). The dashboard streams instead
+    // (GET /api/live/<id>/stream below) and polls when it cannot.
     //
     // ?w=<px> is the widest frame this browser wants (its download keeps up,
     // and no wider than it shows); ?v=<id> tells browsers apart. The venue is
@@ -6468,48 +6835,37 @@ int cmdServe(const vector<string>& args) {
     // fx/fy gets that crop in the same response, after the frame's JPEG:
     // X-Live-Crop "<crop bytes>,<x>,<y>,<w>,<h>,<sourceWidth>,<sourceHeight>"
     // (px), so the overlay always matches the frame under it.
-    svr.Get(R"(/api/live/([^/]+))", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
-        if (!requireRole(req, res, 1)) return;
-        string id = req.matches[1];
-        if (!validAppId(id)) { res.status = 400; return; }
-        if (!appVisible(req, id)) { res.status = 404; return; }
+    //
+    // Who may watch (all three live routes): the viewer role, the app in the
+    // operator's scope, live commands allowed, an app that sends images.
+    auto liveRefused = [requireRole, appVisible](const httplib::Request& req, httplib::Response& res,
+                                                 const string& id) {
+        if (!requireRole(req, res, 1)) return true;
+        if (!validAppId(id)) { res.status = 400; return true; }
+        if (!appVisible(req, id)) { res.status = 404; return true; }
         if (!commandAllowed("live_start")) {
             res.status = 403;
             res.set_content(commandRefusal("live"), "text/plain");
-            return;
+            return true;
         }
         // The venue would refuse to stream anyway; don't ask.
         if (appSendsNoImages(id)) {
             res.status = 403;
             res.set_content(kNoScreenshotsMsg, "text/plain");
-            return;
+            return true;
         }
-        int w = 0;
-        if (req.has_param("w")) {
-            try { w = stoi(req.get_param_value("w")); } catch (...) {}
-            w = w > 0 ? std::clamp(w, control::kLiveMinWidth, control::kLiveMaxWidthLimit) : 0;
-        }
-        string viewer = req.get_param_value("v");
-        if (viewer.size() > 32) viewer.resize(32);
-        if (viewer.empty()) viewer = "addr " + req.remote_addr;   // an older dashboard or a script
-        // fx, fy: the mouse over the frame, 0-1 (absent = not over it).
-        double fx = -1, fy = -1;
-        if (req.has_param("fx") && req.has_param("fy")) {
-            try {
-                fx = stod(req.get_param_value("fx"));
-                fy = stod(req.get_param_value("fy"));
-            } catch (...) { fx = fy = -1; }
-            if (!isfinite(fx) || !isfinite(fy) || fx < 0 || fx > 1 || fy < 0 || fy > 1) fx = fy = -1;
-        }
-        bool hover = fx >= 0;
-        // fw: the frame's shown width in device px (with fx/fy; else 0). A
-        // venue frame at least this wide needs no crop.
-        int fw = 0;
-        if (hover && req.has_param("fw")) {
-            const string v = req.get_param_value("fw");
-            if (!v.empty() && v.size() <= 9 && all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; }))
-                fw = std::clamp(stoi(v), 0, 16384);
-        }
+        return false;
+    };
+    auto queryParam = [](const httplib::Request& req) {
+        return [&req](const char* k) -> optional<string> {
+            if (!req.has_param(k)) return nullopt;
+            return req.get_param_value(k);
+        };
+    };
+    svr.Get(R"(/api/live/([^/]+))", [liveRefused, queryParam](const httplib::Request& req, httplib::Response& res) {
+        string id = req.matches[1];
+        if (liveRefused(req, res, id)) return;
+        LiveView v = parseLiveView(queryParam(req), req.remote_addr);
         auto now = chrono::steady_clock::now();
         vector<unsigned char> frame, crop;
         string cropRect;
@@ -6520,39 +6876,14 @@ int cmdServe(const vector<string>& args) {
             auto it = g_apps.find(id);
             if (it != g_apps.end()) {
                 auto& st = it->second;
-                st.liveWantedUntil = now + chrono::seconds(kLiveWantedSec);
-                st.watchedUntil = now + chrono::seconds(kWatchedSec);
-                auto& vs = st.liveViewers;
-                for (auto v = vs.begin(); v != vs.end();) {
-                    if (now >= v->second.until) v = vs.erase(v);
-                    else ++v;
-                }
-                if (w == 0) vs.erase(viewer);
-                else if (vs.count(viewer) || vs.size() < kMaxLiveViewers)
-                    vs[viewer] = AppState::LiveViewer{w, now + chrono::seconds(kLiveWantedSec)};
-                auto& fs = st.liveFocus;
-                for (auto f = fs.begin(); f != fs.end();) {
-                    if (now - f->second.seen > chrono::milliseconds(kLiveFocusMs)) f = fs.erase(f);
-                    else ++f;
-                }
-                if (!hover) {
-                    fs.erase(viewer);
-                } else if (auto f = fs.find(viewer); f != fs.end()) {
-                    if (f->second.x != fx || f->second.y != fy) f->second.moved = now;
-                    f->second.x = fx;
-                    f->second.y = fy;
-                    f->second.w = fw;
-                    f->second.seen = now;
-                } else if (fs.size() < kMaxLiveViewers) {
-                    fs[viewer] = AppState::LiveFocus{fx, fy, fw, now, now};
-                }
+                touchLiveView(st, v, now);
                 if (!st.liveFrame.empty() && now - st.liveAt <= chrono::seconds(5)) {
                     frame = st.liveFrame;   // copy out; don't hold the lock over the send
                     seq = st.liveSeq;
                     step = st.liveStep;
                     // The crop goes only to a browser whose mouse is over the
                     // frame (only such a dashboard knows to split it off).
-                    if (hover && !st.liveCrop.empty()) {
+                    if (v.hover() && !st.liveCrop.empty()) {
                         crop = st.liveCrop;
                         cropRect = st.liveCropRect;
                     }
@@ -6574,6 +6905,152 @@ int cmdServe(const vector<string>& args) {
         res.set_content((const char*)frame.data(), frame.size(), "image/jpeg");
     });
 
+    // Live view as a stream: one response kept open (chunked), one record per
+    // frame as it arrives:
+    //
+    //   [u32 big-endian header length][header JSON][frame JPEG][crop JPEG]
+    //
+    // header {"seq", "step" (absent when the venue did not say), "frame":
+    // its JPEG's bytes, "t": unix ms the frame reached the server, and with a
+    // crop "crop": {"bytes", "x", "y", "w", "h", "sourceWidth",
+    // "sourceHeight"} (px, as X-Live-Crop)}. The crop goes to a browser whose
+    // mouse is over the frame (said through /view), as with the poll.
+    //
+    // A record is written only once the one before has gone out, and then
+    // the newest frame: a slow browser skips frames (each is a whole JPEG)
+    // instead of queueing them. ?w= and ?v= as the poll's; the open stream
+    // keeps the browser watching like its polls would (keepLiveStream), and
+    // POST /api/live/<id>/view changes w and the mouse.
+    //
+    // Each stream holds an HTTP worker; past kMaxLiveStreams the answer is
+    // 503 (the dashboard polls instead). It ends when the browser goes away,
+    // live is no longer allowed for the app, no frame came for
+    // kLiveStreamIdleSec, after kLiveStreamMaxSec, or at shutdown; it looks
+    // at least every 250 ms.
+    svr.Get(R"(/api/live/([^/]+)/stream)", [liveRefused, queryParam](const httplib::Request& req, httplib::Response& res) {
+        string id = req.matches[1];
+        if (liveRefused(req, res, id)) return;
+        LiveView v = parseLiveView(queryParam(req), req.remote_addr);
+        {
+            lock_guard<mutex> lock(g_appsMutex);
+            auto it = g_apps.find(id);
+            if (it == g_apps.end()) {
+                res.status = 404;
+                res.set_content("unknown app", "text/plain");
+                return;
+            }
+            touchLiveView(it->second, v, chrono::steady_clock::now());
+        }
+        if (g_liveStreams.fetch_add(1) >= kMaxLiveStreams) {
+            --g_liveStreams;
+            res.status = 503;
+            res.set_header("Retry-After", "30");
+            res.set_content("too many live streams on this server; poll GET /api/live/" + id, "text/plain");
+            return;
+        }
+        res.set_header("Cache-Control", "no-store");
+        res.set_header("X-Accel-Buffering", "no");    // proxies: pass each record on at once
+        res.set_header("Connection", "close");        // the worker is free once the stream ends
+        struct Stream {
+            uint64_t sent = 0;   // liveSeq of the last record written
+            chrono::steady_clock::time_point opened, lastFrame;
+        };
+        auto ss = make_shared<Stream>();
+        ss->opened = ss->lastFrame = chrono::steady_clock::now();
+        res.set_chunked_content_provider(
+            "application/octet-stream",
+            [id, viewer = v.viewer, openW = v.w, ss](size_t, httplib::DataSink& sink) {
+                vector<unsigned char> frame, crop;
+                string cropRect;
+                uint64_t seq = 0;
+                int step = -1;
+                int64_t atMs = 0;
+                {
+                    unique_lock<mutex> lock(g_appsMutex);
+                    auto deadline = chrono::steady_clock::now() + chrono::milliseconds(250);
+                    for (;;) {
+                        auto now = chrono::steady_clock::now();
+                        auto it = g_apps.find(id);
+                        if (g_stop || it == g_apps.end() || !commandAllowed("live_start") ||
+                            sendsNoImages(it->second) || now - ss->lastFrame > chrono::seconds(kLiveStreamIdleSec) ||
+                            now - ss->opened > chrono::seconds(kLiveStreamMaxSec)) {
+                            sink.done();
+                            return true;
+                        }
+                        auto& st = it->second;
+                        keepLiveStream(st, viewer, openW, now);
+                        if (st.liveSeq != ss->sent && !st.liveFrame.empty() &&
+                            now - st.liveAt <= chrono::seconds(5)) {
+                            frame = st.liveFrame;   // copy out; don't hold the lock over the send
+                            seq = st.liveSeq;
+                            step = st.liveStep;
+                            atMs = st.liveAtMs;
+                            auto f = st.liveFocus.find(viewer);
+                            if (f != st.liveFocus.end() && !st.liveCrop.empty()) {
+                                crop = st.liveCrop;
+                                cropRect = st.liveCropRect;
+                            }
+                            break;
+                        }
+                        // Back to httplib now and then: it checks the browser
+                        // is still there and the server is not stopping.
+                        if (now >= deadline) return true;
+                        g_liveCv.wait_until(lock, deadline);
+                    }
+                }
+                ss->sent = seq;
+                ss->lastFrame = chrono::steady_clock::now();
+                Json hdr = {{"seq", seq}, {"frame", frame.size()}, {"t", atMs}};
+                if (step >= 0) hdr["step"] = step;
+                if (!crop.empty()) {
+                    int r[6] = {0, 0, 0, 0, 0, 0};
+                    stringstream rs(cropRect);
+                    string tok;
+                    for (int i = 0; i < 6 && getline(rs, tok, ','); ++i) r[i] = atoi(tok.c_str());
+                    hdr["crop"] = {{"bytes", crop.size()}, {"x", r[0]}, {"y", r[1]}, {"w", r[2]}, {"h", r[3]},
+                                   {"sourceWidth", r[4]}, {"sourceHeight", r[5]}};
+                }
+                string h = hdr.dump();
+                string rec;
+                rec.reserve(4 + h.size() + frame.size() + crop.size());
+                uint32_t n = (uint32_t)h.size();
+                for (int sh = 24; sh >= 0; sh -= 8) rec += (char)((n >> sh) & 0xff);
+                rec += h;
+                rec.append((const char*)frame.data(), frame.size());
+                rec.append((const char*)crop.data(), crop.size());
+                return sink.write(rec.data(), rec.size());   // blocks while the browser is slow
+            },
+            [](bool) { --g_liveStreams; });
+    });
+
+    // A streaming browser's word about its view (the stream's request cannot
+    // change once open): JSON {w, v, fx, fy, fw}, read like the poll's query
+    // (fx/fy absent = the mouse is not over the frame). The dashboard sends
+    // it when they change (at most 20 a second) and at least once a second.
+    svr.Post(R"(/api/live/([^/]+)/view)", [liveRefused](const httplib::Request& req, httplib::Response& res) {
+        string id = req.matches[1];
+        if (liveRefused(req, res, id)) return;
+        if (!requireJson(req, res)) return;
+        Json body = Json::parse(req.body, nullptr, false);
+        if (!body.is_object()) { res.status = 400; res.set_content("invalid JSON", "text/plain"); return; }
+        LiveView v = parseLiveView([&body](const char* k) -> optional<string> {
+            if (!body.contains(k) || body[k].is_null()) return nullopt;
+            const Json& x = body[k];
+            return x.is_string() ? x.get<string>() : x.dump();
+        }, req.remote_addr);
+        {
+            lock_guard<mutex> lock(g_appsMutex);
+            auto it = g_apps.find(id);
+            if (it == g_apps.end()) {
+                res.status = 404;
+                res.set_content("unknown app", "text/plain");
+                return;
+            }
+            touchLiveView(it->second, v, chrono::steady_clock::now());
+        }
+        res.status = 204;
+    });
+
     // What every venue request (control poll, live frame) gets back: the
     // commands for its run, whether to stream live (and how), and how soon to
     // poll again (fast while an operator has the app's detail view open).
@@ -6581,7 +7058,8 @@ int cmdServe(const vector<string>& args) {
     // live.maxWidth caps the frame width: --live-max-width, or the smallest
     // width a watching browser asked for. Within it the venue picks its own
     // step by its uplink. width/quality are the fixed setting 0.10.0 venues
-    // stream at (they do not know maxWidth).
+    // stream at (they do not know maxWidth). fps is the most a venue sends;
+    // it caps the small steps lower itself, and 0.10.x venues take 15 at most.
     auto venueReply = [](const string& id, Json cmds) {
         bool live = false, watched = false;
         int maxWidth = g_liveMaxWidth;
@@ -6607,7 +7085,7 @@ int cmdServe(const vector<string>& args) {
         Json r = {{"proto", control::kProto}, {"cmds", std::move(cmds)}, {"live", nullptr},
                   {"pollMs", watched ? control::kFastPollMs : control::kIdlePollMs}};
         if (live) {
-            r["live"] = {{"fps", 10}, {"width", min(960, maxWidth)}, {"quality", 60},
+            r["live"] = {{"fps", 30}, {"width", min(960, maxWidth)}, {"quality", 60},
                          {"maxWidth", maxWidth}};
             // A browser's mouse over the frame: the venue adds a crop there.
             // w: that browser's shown width (device px), when it said one.
@@ -6728,9 +7206,11 @@ int cmdServe(const vector<string>& args) {
                 st.liveCropRect = cropRect;
                 st.liveSeq++;
                 st.liveAt = chrono::steady_clock::now();
+                st.liveAtMs = nowUnixMs();
                 st.liveRun = run;
                 st.liveFrameNo = no;
                 st.liveStep = step;
+                g_liveCv.notify_all();   // the streams
             }
         }
         int64_t uptime = -1;
