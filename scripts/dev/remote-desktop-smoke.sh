@@ -16,6 +16,9 @@
 #   e. descriptions: save, 2000-character limit, plain text only, viewer and
 #      scoped operator refused, events, not in the fleet MCP
 #   f. start --no-disk runs no tool
+#   g. IDs stay in the panel: not in the heartbeat history, the fleet MCP or
+#      event texts; a tool that floods its output is killed at the timeout
+#      and the scan goes on; concurrent description saves keep both
 #
 #   scripts/dev/remote-desktop-smoke.sh <path to anchorbolt binary>
 #
@@ -119,11 +122,12 @@ case "\$*" in
   *) exit 3 ;;
 esac
 EOF
+FLOOD=RDFLOOD-$(basename "$T")   # marks the flooding child (checked to be gone)
 cat > "$R/path/anydesk" <<EOF
 $fake_head
 case "\$*" in
   --get-id)    cat "\$RD_FAKE/anydesk.id" ;;
-  --get-alias) cat "\$RD_FAKE/anydesk.alias" ;;
+  --get-alias) if [ -e "\$RD_FAKE/flood" ]; then yes $FLOOD; else cat "\$RD_FAKE/anydesk.alias"; fi ;;
   --version)   echo 7.0.2 ;;
   *) exit 3 ;;
 esac
@@ -211,6 +215,7 @@ login() {  # $1 = jar, $2 = operator token
 log "temp dir $T, serve port $PORT, binary $BIN"
 TOKEN=$("$BIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
+"$BIN" token agent new other --data "$DATA" > /dev/null
 OP=$("$BIN" token operator new opa --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
 VW=$("$BIN" token operator new vw --role viewer --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
 SC=$("$BIN" token operator new narrow --role operator --scope app:smoke --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
@@ -269,13 +274,40 @@ check "c. no hostile value in a log" \
 echo 222333444 > "$RD_FAKE/rustdesk.id"
 check "c. a new valid ID shows" wait_rd rustdesk '.id == "222333444"'
 EV=$(curl -s -b "$JAR_OP" "$URL/api/alert/smoke")
-check "c. the ID change is an event (old and new ID, across reports without an ID)" \
-    eval 'jq -e "[.alerts[] | select(.event == \"remote-desktop\" and (.text | contains(\"from 123456789 to 222333444\")))] | length == 1" <<<"$EV" > /dev/null'
+check "c. the ID change is one event (across reports without an ID)" \
+    eval 'jq -e "[.alerts[] | select(.event == \"remote-desktop\" and (.text | startswith(\"RustDesk ID changed; see the app\")))] | length == 1" <<<"$EV" > /dev/null'
+check "g. the event text names no ID" eval '! grep -q -e 123456789 -e 222333444 <<<"$EV"'
 echo studio-pc@ad > "$RD_FAKE/anydesk.alias"
 echo 987654321 > "$RD_FAKE/anydesk.id"
 wait_rd anydesk '.id == "987654321"' > /dev/null
 check "c. AnyDesk back to its ID: no event (same ID as before)" \
     eval '[ "$(curl -s -b "$JAR_OP" "$URL/api/alert/smoke" | jq "[.alerts[] | select(.event == \"remote-desktop\")] | length")" = 1 ]'
+
+log "g. IDs stay in the panel"
+HIST=$(curl -s -b "$JAR_OP" "$URL/api/history/smoke")
+check "g. heartbeat history has entries but no report" \
+    eval '[ "$(jq length <<<"$HIST")" -gt 0 ] && ! grep -q -e remoteDesktop -e 222333444 -e 987654321 -e rd.example.net <<<"$HIST"'
+check "g. no heartbeat file holds an ID" \
+    eval '! grep -rqa -e remoteDesktop -e 222333444 -e rd.example.net "$DATA"/apps/smoke/heartbeat-* 2>/dev/null && ls "$DATA"/apps/smoke/heartbeat-* > /dev/null 2>&1'
+mcp() {  # $1 = tool, $2 = arguments JSON
+    curl -s -H "Authorization: Bearer $OP" -X POST -H 'Content-Type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" "$URL/mcp"
+}
+MH=$(mcp get_health_history '{"app":"smoke"}'); ME=$(mcp get_events '{"app":"smoke"}'); ML=$(mcp list_apps '{}')
+check "g. fleet MCP (health history, events, list_apps) answers without IDs" \
+    eval 'grep -q "RustDesk ID changed" <<<"$ME" && grep -q fps <<<"$MH" && ! grep -q -e 222333444 -e 123456789 -e 987654321 -e 1122334455 -e rd.example.net <<<"$MH$ME$ML"'
+
+touch "$RD_FAKE/flood"
+N0=$(grep -c '^rustdesk --get-id' "$RD_FAKE/calls.log")
+check "g. a flooding --get-alias: AnyDesk loses its alias (killed), ID still read" \
+    wait_rd anydesk '(has("alias") | not) and .id == "987654321"'
+sleep 7
+check "g. the scan goes on after the flood (more RustDesk scans)" \
+    [ "$(grep -c '^rustdesk --get-id' "$RD_FAKE/calls.log")" -ge $((N0 + 2)) ]
+rm -f "$RD_FAKE/flood"
+sleep 6   # the last flooding call reaches its timeout
+check "g. no flooding child left behind" eval '! pgrep -f "$FLOOD" > /dev/null'
+check "g. start still running" kill -0 "$START_PID"
 
 log "a. what the tools were run with"
 check "a. only read-only arguments (--get-id, --get-alias, --version, info)" \
@@ -319,6 +351,18 @@ EV=$(curl -s -b "$JAR_OP" "$URL/api/alert/smoke")
 check "e. each change is an event naming who (3 changes)" \
     [ "$(jq '[.alerts[] | select(.event == "description" and .text == "description changed by opa")] | length' <<<"$EV")" = 3 ]
 check "e. the event does not carry the text" eval '! grep -q "Sato" <<<"$EV"'
+SAVERS=()
+for i in $(seq 12); do
+    for a in smoke other; do
+        curl -s -o /dev/null -b "$JAR_OP" -X POST -H 'Content-Type: application/json' \
+            -d "{\"app\":\"$a\",\"text\":\"$a $i\"}" "$URL/api/app/description" &
+        SAVERS+=($!)
+    done
+done
+wait "${SAVERS[@]}"
+check "g. concurrent saves to two apps keep both descriptions" \
+    eval '[ -n "$(jq -r ".smoke.description // empty" "$DATA/config/apps.json")" ] && [ -n "$(jq -r ".other.description // empty" "$DATA/config/apps.json")" ] && [ -n "$(jq -r ".other.token // empty" "$DATA/config/apps.json")" ]'
+post "$JAR_OP" /api/app/description "$(jq -nc --arg t "$DESC" '{app:"smoke",text:$t}')" > /dev/null
 check "e. tenant: viewer save -> 403" [ "$(post "$JAR_VW" /api/tenant/description '{"text":"x"}')" = 403 ]
 check "e. tenant: operator with a narrow scope -> 403" [ "$(post "$JAR_SC" /api/tenant/description '{"text":"x"}')" = 403 ]
 TD='Fleet of the spring show. Ask the front desk for keys.'
@@ -348,6 +392,10 @@ check "d. app still reporting" [ "$(apps | jq -r '.[] | select(.id == "smoke") |
 check "d. no remoteDesktop in /api/apps" \
     [ "$(apps | jq '.[] | select(.id == "smoke") | has("remoteDesktop")')" = false ]
 check "d. said so at startup" grep -q 'remote-desktop-links off' "$T/serve.log"
+sleep 2
+C1=$(wc -l < "$RD_FAKE/calls.log")
+sleep 6
+check "d. the venue stops scanning (serve does not ask for the report)" [ "$(wc -l < "$RD_FAKE/calls.log")" = "$C1" ]
 check "d. descriptions still there" \
     [ "$(apps | jq -r '.[] | select(.id == "smoke") | .description')" = "$DESC" ]
 stop_serve

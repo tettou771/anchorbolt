@@ -175,40 +175,79 @@ void sleepChecked(double sec) {
     }
 }
 
-// Remote desktop tools on this machine (RemoteDesktop.h). A thread of its
-// own scans at startup and every 10 minutes, off the supervision loop and the
-// live view; the heartbeat carries the report when it changed, and again
-// once an hour so a server that lost it gets it back.
-struct RdState {
-    mutex m;
-    Json report;
-    uint64_t gen = 0;   // bumped when the report changes (0 = no scan yet)
-};
+// Remote desktop tools on this machine (RemoteDesktop.h). Only when the
+// server asks for them: its record replies say "remoteDesktop": true when it
+// shows them (serve --remote-desktop-links on). An older server or one with
+// links off never asks, so it never receives IDs, and nothing is run here.
+atomic<bool> g_rdWanted{false};
 
-// ANCHORBOLT_TEST_RD_INTERVAL_SEC replaces the 10 minutes: a TEST HOOK ONLY.
-int rdScanIntervalSec() {
-    const char* v = getenv("ANCHORBOLT_TEST_RD_INTERVAL_SEC");
-    int n = v && *v ? atoi(v) : 0;
-    return n > 0 ? n : 600;
-}
+// A thread of its own scans while the server wants it, at once and then
+// every 10 minutes, off the supervision loop and the live view; the
+// heartbeat carries the report when it changed, when the server starts
+// wanting it, and again once an hour (a server that lost it gets it back).
+// Joined when start ends: a running tool is killed at once.
+class RdScanner {
+public:
+    // ANCHORBOLT_TEST_RD_INTERVAL_SEC replaces the 10 minutes: a TEST HOOK ONLY.
+    // The environment is copied here, on the main thread (see rdesk::Env).
+    RdScanner() : env_(rdesk::snapshotEnv()) {
+        const char* v = getenv("ANCHORBOLT_TEST_RD_INTERVAL_SEC");
+        int n = v && *v ? atoi(v) : 0;
+        intervalSec_ = n > 0 ? n : 600;
+        env_.stop = &stop_;
+        thread_ = thread([this] { run(); });
+    }
+    ~RdScanner() {
+        stop_ = true;
+        if (thread_.joinable()) thread_.join();
+    }
+    // The report to send now, if any (called per heartbeat).
+    optional<Json> due() {
+        bool wanted = g_rdWanted;
+        lock_guard<mutex> lock(m_);
+        auto now = chrono::steady_clock::now();
+        bool fresh = wanted && !wasWanted_;
+        wasWanted_ = wanted;
+        if (!wanted || gen_ == 0) return nullopt;
+        if (gen_ == sentGen_ && !fresh && now - sentAt_ < chrono::hours(1)) return nullopt;
+        sentGen_ = gen_;
+        sentAt_ = now;
+        return report_;
+    }
 
-// Detached: it holds the state through its own reference, so a process
-// that exits mid-scan does not destroy what the thread still uses.
-void startRdScanner(shared_ptr<RdState> state) {
-    thread([state]() {
-        while (!g_stop) {
-            Json r = rdesk::scan();
-            {
-                lock_guard<mutex> lock(state->m);
-                if (state->gen == 0 || r != state->report) {
-                    state->report = std::move(r);
-                    ++state->gen;
+private:
+    void run() {
+        auto next = chrono::steady_clock::time_point{};
+        bool wasWanted = false;
+        while (!g_stop && !stop_) {
+            bool wanted = g_rdWanted;
+            // Scan when asked for the first time (or again after a pause) and
+            // then on the interval.
+            if (wanted && (!wasWanted || chrono::steady_clock::now() >= next)) {
+                Json r = rdesk::scan(env_);
+                if (stop_) break;
+                lock_guard<mutex> lock(m_);
+                if (gen_ == 0 || r != report_) {
+                    report_ = std::move(r);
+                    ++gen_;
                 }
+                next = chrono::steady_clock::now() + chrono::seconds(intervalSec_);
             }
-            sleepChecked(rdScanIntervalSec());
+            wasWanted = wanted;
+            this_thread::sleep_for(chrono::milliseconds(200));
         }
-    }).detach();
-}
+    }
+
+    rdesk::Env env_;
+    int intervalSec_ = 600;
+    atomic<bool> stop_{false};
+    mutex m_;
+    Json report_;
+    uint64_t gen_ = 0, sentGen_ = 0;    // gen_ bumped when the report changes
+    chrono::steady_clock::time_point sentAt_{};
+    bool wasWanted_ = false;
+    thread thread_;
+};
 
 // The Bearer token every request to the app's MCP server carries ("" = none):
 // the per-launch --mcp-token, or a TRUSSC_MCP_TOKEN start itself inherited
@@ -1021,6 +1060,8 @@ private:
         Json j = Json::parse(res.body, nullptr, false);
         if ((r.status == 200 || r.status == 507) && jsafe::i64(j, "proto") == records::kProto &&
             !jsafe::str(j, "spool").empty()) {
+            // Does the server show remote desktop links (and so want the report)?
+            g_rdWanted = jsafe::boolean(j, "remoteDesktop", false);
             r.spool = jsafe::str(j, "spool");
             r.seq = jsafe::u64(j, "seq");
             r.ahead = records::RangeSet::fromJson(j.contains("ahead") ? j["ahead"] : Json());
@@ -5594,10 +5635,8 @@ int cmdStart(const vector<string>& args) {
     // Remote desktop report: scanned only when there is a server to tell,
     // and not with --no-disk (the tools write logs of their own, e.g.
     // RustDesk on every --get-id).
-    auto rdState = make_shared<RdState>();
-    uint64_t rdSentGen = 0;
-    chrono::steady_clock::time_point rdSentAt{};
-    if (push && !opt.noDisk) startRdScanner(rdState);
+    unique_ptr<RdScanner> rdScanner;
+    if (push && !opt.noDisk) rdScanner = make_unique<RdScanner>();
     int restarts = 0;
     while (!g_stop) {
         // The app's log for this run (a daily file, or none with --no-disk).
@@ -5683,16 +5722,8 @@ int cmdStart(const vector<string>& args) {
                           {"reboot", canReboot},
                           {"screenshots", !opt.noScreenshots}, {"mcp", mcpState}};
             if (!appGit.empty()) hb["git"] = appGit;
-            {
-                lock_guard<mutex> lock(rdState->m);
-                auto now = chrono::steady_clock::now();
-                if (rdState->gen != 0 &&
-                    (rdState->gen != rdSentGen || now - rdSentAt >= chrono::hours(1))) {
-                    hb["remoteDesktop"] = rdState->report;
-                    rdSentGen = rdState->gen;
-                    rdSentAt = now;
-                }
-            }
+            if (rdScanner)
+                if (auto rd = rdScanner->due()) hb["remoteDesktop"] = std::move(*rd);
             push->heartbeat(std::move(hb));
         };
 

@@ -863,6 +863,8 @@ struct InRecord {
     Json     data;                   // heartbeat: health; event: {event, text}
     string   name;                   // image: status image name
     const string* jpeg = nullptr;    // thumb / image: the body
+    optional<Json> remoteDesktop;    // heartbeat: the checked remote desktop report,
+                                     // taken out of `data` (never written to history)
 };
 
 // Most serious first; picks the event type a late-events summary goes out as.
@@ -891,7 +893,9 @@ string rdToolName(const string& tool) {
 
 // Event texts for IDs that differ from the last valid ID seen for the same
 // tool (a report in between without an ID does not reset it); `lastIds` is
-// updated. A tool seen with an ID for the first time is not a change.
+// updated. A tool seen with an ID for the first time is not a change. The
+// text names no ID: events reach the event log, the fleet MCP and
+// notification sinks, the IDs only the remote desktop panel.
 vector<string> rdIdChanges(map<string, string>& lastIds, const Json& report) {
     vector<string> out;
     for (auto& a : report) {
@@ -899,7 +903,7 @@ vector<string> rdIdChanges(map<string, string>& lastIds, const Json& report) {
         if (id.empty()) continue;
         string& last = lastIds[tool];
         if (!last.empty() && last != id)
-            out.push_back(rdToolName(tool) + " ID changed from " + last + " to " + id +
+            out.push_back(rdToolName(tool) + " ID changed; see the app's remote desktop panel"
                           " (a machine made from the same disk image gets a new RustDesk ID;"
                           " if nobody expected this, check the machine before connecting)");
         last = id;
@@ -955,9 +959,13 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
         string why;
         if (r.kind == "heartbeat") {
             if (!r.data.is_object()) why = "heartbeat without a health object";
-            // Stored as checked: only valid IDs ever reach the disk or a browser.
-            else if (r.data.contains("remoteDesktop"))
-                r.data["remoteDesktop"] = rdesk::sanitize(r.data["remoteDesktop"]);
+            // The remote desktop report is taken out before anything is
+            // stored: it never reaches the heartbeat history (/api/history,
+            // the fleet MCP). Kept (checked) only while links are shown.
+            else if (r.data.contains("remoteDesktop")) {
+                if (g_rdLinks) r.remoteDesktop = rdesk::sanitize(r.data["remoteDesktop"]);
+                r.data.erase("remoteDesktop");
+            }
         } else if (r.kind == "event") {
             if (jsafe::str(r.data, "text").empty()) why = "event without text";
         } else if (r.kind == "thumb" || r.kind == "image") {
@@ -1088,17 +1096,12 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
                 st.lastSeen = steadyNow - chrono::milliseconds(arrival - d.t);
             }
             if (r.kind == "heartbeat") {
-                if (r.data.contains("remoteDesktop") && d.t >= st.remoteDesktopMs) {
-                    Json rd = rdesk::sanitize(r.data["remoteDesktop"]);
-                    for (auto& t : rdIdChanges(st.rdLastIds, rd)) rdEvents.push_back(t);
-                    st.remoteDesktop = std::move(rd);
+                if (r.remoteDesktop && d.t >= st.remoteDesktopMs) {
+                    for (auto& t : rdIdChanges(st.rdLastIds, *r.remoteDesktop)) rdEvents.push_back(t);
+                    st.remoteDesktop = *r.remoteDesktop;
                     st.remoteDesktopMs = d.t;
                 }
-                if (d.t >= st.healthMs) {
-                    st.health = r.data;
-                    st.health.erase("remoteDesktop");
-                    st.healthMs = d.t;
-                }
+                if (d.t >= st.healthMs) { st.health = r.data; st.healthMs = d.t; }
             } else if (r.kind == "thumb") {
                 if (d.t >= st.thumbMs) {
                     if (st.thumb.size() != r.jpeg->size() ||
@@ -1152,6 +1155,8 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
     out.status = failed ? 507 : 200;
     out.body = {{"ok", !failed}, {"proto", records::kProto}, {"spool", ing->spool},
                 {"seq", ing->have.contiguous()}, {"ahead", ing->have.aheadJson()}};
+    // Asks the venue for its remote desktop report only while links are shown.
+    if (g_rdLinks) out.body["remoteDesktop"] = true;
     if (!refused.empty()) out.body["refused"] = refused;
     if (failed) out.body["error"] = "the server could not store every record";
     out.rdEvents = std::move(rdEvents);
@@ -1246,10 +1251,11 @@ void loadAppRegistry(const fs::path& dataDir) {
         st.health = e.value("health", Json::object());
         st.healthMs = st.aliveMs;
         if (auto rd = e.find("remoteDesktop"); rd != e.end() && rd->is_object()) {
-            st.remoteDesktop = rdesk::sanitize(rd->value("tools", Json::array()));
-            st.remoteDesktopMs = rd->value("at", (int64_t)0);
+            // Tolerant like the rest: a wrong type reads as nothing.
+            st.remoteDesktop = rdesk::sanitize(rd->contains("tools") ? (*rd)["tools"] : Json());
+            st.remoteDesktopMs = jsafe::i64(*rd, "at");
             // Only IDs that still pass the check (the file may be edited by hand).
-            Json last = rd->value("lastIds", Json::object());
+            const Json& last = jsafe::object(*rd, "lastIds");
             for (auto& [tool, v] : last.items()) {
                 Json one = rdesk::sanitize(Json::array({{{"tool", tool}, {"id", v}}}));
                 if (!one.empty() && one[0].contains("id")) st.rdLastIds[tool] = one[0]["id"];
@@ -6355,7 +6361,7 @@ int cmdServe(const vector<string>& args) {
                                              const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
         auto op = currentOp(req);
-        if (op && !op->scope.empty() && op->role != "admin") {
+        if (op && !op->scope.empty()) {
             res.status = 403;
             res.set_content("only an operator who sees every app can change this", "text/plain");
             return;

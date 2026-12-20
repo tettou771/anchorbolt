@@ -190,6 +190,12 @@ shared_ptr<const Json> appsView(const string& dataDir) {
     return c.apps;
 }
 
+// Every load-modify-save of the roster (mintAgent, revokeAgent, setGroup,
+// setHidden, setDescription) holds this, so two HTTP workers changing
+// different apps at once cannot lose one of the changes. (Another process,
+// e.g. `anchorbolt token` beside a running serve, is not covered.)
+mutex g_appsWriteMutex;
+
 bool saveApps(const string& dataDir, const Json& apps) {
     {
         lock_guard<mutex> lock(g_appsCacheMutex);
@@ -316,6 +322,7 @@ optional<string> resolveAgent(const string& dataDir, const string& tok) {
 }
 
 string mintAgent(const string& dataDir, const string& appId) {
+    lock_guard<mutex> writeLock(g_appsWriteMutex);
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return "";
@@ -326,6 +333,7 @@ string mintAgent(const string& dataDir, const string& appId) {
 }
 
 bool revokeAgent(const string& dataDir, const string& appId) {
+    lock_guard<mutex> writeLock(g_appsWriteMutex);
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return false;
@@ -558,6 +566,7 @@ string groupOf(const string& dataDir, const string& appId) {
 }
 
 bool setGroup(const string& dataDir, const string& appId, const string& group) {
+    lock_guard<mutex> writeLock(g_appsWriteMutex);
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return false;
@@ -573,6 +582,7 @@ bool setGroup(const string& dataDir, const string& appId, const string& group) {
 // --- hidden flag (wall visibility; admin-set, so it lives in config) ---
 
 bool setHidden(const string& dataDir, const string& appId, bool hidden) {
+    lock_guard<mutex> writeLock(g_appsWriteMutex);
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return false;
@@ -597,6 +607,7 @@ Json hiddenApps(const string& dataDir) {
 // --- description ---
 
 bool setDescription(const string& dataDir, const string& appId, const string& text) {
+    lock_guard<mutex> writeLock(g_appsWriteMutex);
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return false;

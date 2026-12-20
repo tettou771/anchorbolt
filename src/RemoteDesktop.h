@@ -15,7 +15,11 @@
 //   - a link carries an ID that passed the strict pattern for its tool, and
 //     nothing else (no host, key or password).
 
+#include <atomic>
+#include <filesystem>
+#include <map>
 #include <string>
+#include <vector>
 
 #include <TrussC.h>  // tc::Json
 
@@ -43,9 +47,28 @@ tc::Json sanitize(const tc::Json& report);
 
 // --- start side ---
 
+// What the scan needs from the environment, copied on the main thread before
+// the scanner thread starts: that thread never reads environ / getenv (the
+// main thread may setenv meanwhile).
+struct Env {
+    std::string testRoot;   // ANCHORBOLT_TEST_RD_ROOT (test hook), "" = none
+    std::string path;       // PATH
+    std::map<std::string, std::filesystem::path> dirs;  // HOME, XDG_CONFIG_HOME, APPDATA, Program Files
+#ifdef _WIN32
+    std::wstring block;     // environment block for the tools, secrets removed
+#else
+    std::vector<std::string> vars;  // "NAME=value" for the tools, secrets removed
+#endif
+    // Set to end a scan early: a running tool is killed at once.
+    const std::atomic<bool>* stop = nullptr;
+};
+
+// Take the snapshot (call on the main thread).
+Env snapshotEnv();
+
 // Look for the tools and read their IDs. Blocks for at most a few seconds
 // per tool (each command has a short timeout and an output cap); run it off
 // the supervision loop. Returns the report (already sanitized).
-tc::Json scan();
+tc::Json scan(const Env& env);
 
 } // namespace rdesk

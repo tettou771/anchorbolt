@@ -134,13 +134,17 @@ namespace {
 constexpr int kRunTimeoutMs = 5000;        // per command
 constexpr size_t kRunOutputCap = 16 * 1024; // bytes kept from stdout
 
+// The environment snapshot of the scan running on this thread (set by scan()).
+thread_local const Env* t_env = nullptr;
+
 // ANCHORBOLT_TEST_RD_ROOT: a TEST HOOK ONLY. Every fixed install path is
 // looked up under this directory instead of "/", and the PATH search looks
 // only in <root>/path, so a test runs fake tools and never the real ones.
 const char* testRoot() {
-    const char* r = getenv("ANCHORBOLT_TEST_RD_ROOT");
-    return r && *r ? r : nullptr;
+    return t_env && !t_env->testRoot.empty() ? t_env->testRoot.c_str() : nullptr;
 }
+
+bool stopRequested() { return t_env && t_env->stop && t_env->stop->load(); }
 
 fs::path rooted(const fs::path& p) {
     const char* r = testRoot();
@@ -158,22 +162,11 @@ bool isFile(const fs::path& p) {
     return fs::is_directory(p, ec);
 }
 
-string envStr(const char* name) {
-    const char* v = getenv(name);
-    return v ? string(v) : string();
-}
-
-// A directory from the environment (Windows: read as UTF-16, so a non-ASCII
-// profile path survives). Empty when unset.
+// A directory from the snapshot. Empty when unset.
 fs::path envDir(const char* name) {
-#ifdef _WIN32
-    wstring wname(name, name + strlen(name));
-    const wchar_t* v = _wgetenv(wname.c_str());
-    return v && *v ? fs::path(v) : fs::path();
-#else
-    string v = envStr(name);
-    return v.empty() ? fs::path() : fs::path(v);
-#endif
+    if (!t_env) return {};
+    auto it = t_env->dirs.find(name);
+    return it == t_env->dirs.end() ? fs::path() : it->second;
 }
 
 // The first of the known install paths that exists, else the first `name`
@@ -194,7 +187,7 @@ fs::path findTool(const vector<fs::path>& known, const string& name) {
 #else
         const char sep = ':';
 #endif
-        string path = envStr("PATH");
+        string path = t_env ? t_env->path : string();
         size_t b = 0;
         while (b <= path.size()) {
             size_t e = path.find(sep, b);
@@ -238,12 +231,22 @@ string firstLine(const string& out) {
     return "";
 }
 
-#ifndef _WIN32
 // Environment variables a tool never gets: the supervisor's own secrets.
-bool secretEnvName(const string& nameEq) {
-    return nameEq.rfind("ANCHORBOLT_", 0) == 0 || nameEq.rfind("TRUSSC_MCP_TOKEN=", 0) == 0;
+// Case-insensitive (Windows names are; on POSIX this only drops more).
+template <class Str>
+bool secretEnvEntry(const Str& nameEq) {
+    auto starts = [&](const char* prefix) {
+        size_t n = strlen(prefix);
+        if (nameEq.size() < n) return false;
+        for (size_t i = 0; i < n; ++i) {
+            auto c = nameEq[i];
+            if (c >= 'a' && c <= 'z') c = (decltype(c))(c - 'a' + 'A');
+            if (c != (decltype(c))prefix[i]) return false;
+        }
+        return true;
+    };
+    return starts("ANCHORBOLT_") || starts("TRUSSC_MCP_TOKEN=");
 }
-#endif
 
 #ifdef _WIN32
 
@@ -273,18 +276,18 @@ bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
                   UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                             inherit, sizeof(inherit), nullptr, nullptr);
 
-    // The environment without the supervisor's secrets.
-    wstring envBlock;
-    if (wchar_t* env = GetEnvironmentStringsW()) {
-        for (wchar_t* p = env; *p; p += wcslen(p) + 1) {
-            wstring kv(p);
-            if (kv.rfind(L"ANCHORBOLT_", 0) == 0 || kv.rfind(L"TRUSSC_MCP_TOKEN=", 0) == 0) continue;
-            envBlock += kv;
-            envBlock.push_back(L'\0');
-        }
-        FreeEnvironmentStringsW(env);
-    }
+    // The environment without the supervisor's secrets (from the snapshot).
+    wstring envBlock = t_env ? t_env->block : wstring();
+    if (envBlock.empty()) envBlock.push_back(L'\0');
     envBlock.push_back(L'\0');
+
+    // A job object: the timeout ends the tool and whatever it started.
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li));
+    }
 
     STARTUPINFOEXW si{};
     si.StartupInfo.cb = sizeof(si);
@@ -299,36 +302,46 @@ bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
     wstring exeW = exe.wstring();
     BOOL ok = attrOk && CreateProcessW(exeW.c_str(), clBuf.data(), nullptr, nullptr, TRUE,
                                        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT |
-                                           EXTENDED_STARTUPINFO_PRESENT,
+                                           EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
                                        envBlock.data(), nullptr, &si.StartupInfo, &pi);
     if (attrOk) DeleteProcThreadAttributeList(attrs);
     CloseHandle(wr);
     CloseHandle(nul);
-    if (!ok) { CloseHandle(rd); return false; }
+    if (!ok) { CloseHandle(rd); if (job) CloseHandle(job); return false; }
+    // In the job before it runs a single instruction, then let it go.
+    if (job && !AssignProcessToJobObject(job, pi.hProcess)) { CloseHandle(job); job = nullptr; }
+    ResumeThread(pi.hThread);
 
+    auto deadline = chrono::steady_clock::now() + chrono::milliseconds(kRunTimeoutMs);
+    // Reads what is there, up to the cap and never past the deadline. At the
+    // cap reading stops: a tool that keeps writing blocks on the full pipe
+    // and is ended at the deadline.
     auto drain = [&]() {
         DWORD avail = 0;
-        while (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+        while (out.size() < kRunOutputCap && chrono::steady_clock::now() < deadline &&
+               PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
             char buf[4096];
+            DWORD want = (DWORD)min<size_t>({(size_t)avail, sizeof(buf), kRunOutputCap - out.size()});
             DWORD n = 0;
-            if (!ReadFile(rd, buf, (DWORD)min<DWORD>(avail, sizeof(buf)), &n, nullptr) || n == 0) break;
-            if (out.size() < kRunOutputCap) out.append(buf, min<size_t>(n, kRunOutputCap - out.size()));
+            if (!ReadFile(rd, buf, want, &n, nullptr) || n == 0) break;
+            out.append(buf, n);
         }
     };
-    auto deadline = chrono::steady_clock::now() + chrono::milliseconds(kRunTimeoutMs);
     bool exited = false;
-    while (chrono::steady_clock::now() < deadline) {
+    while (chrono::steady_clock::now() < deadline && !stopRequested()) {
         drain();
         if (WaitForSingleObject(pi.hProcess, 20) == WAIT_OBJECT_0) { exited = true; break; }
     }
-    drain();
+    if (exited) drain();
     DWORD code = 1;
     if (exited) {
         GetExitCodeProcess(pi.hProcess, &code);
     } else {
+        if (job) TerminateJobObject(job, 1);
         TerminateProcess(pi.hProcess, 1);
         WaitForSingleObject(pi.hProcess, 1000);
     }
+    if (job) CloseHandle(job);   // KILL_ON_JOB_CLOSE: nothing it started outlives it
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     CloseHandle(rd);
@@ -347,21 +360,30 @@ bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
     for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
     argv.push_back(nullptr);
     vector<char*> envp;
-    for (char** e = environ; e && *e; ++e)
-        if (!secretEnvName(*e)) envp.push_back(*e);
+    if (t_env)
+        for (auto& v : t_env->vars) envp.push_back(const_cast<char*>(v.c_str()));
     envp.push_back(nullptr);
 
+    // CLOEXEC from the start where the platform can (pipe2), so an app spawn
+    // forking on another thread meanwhile never inherits the pipe.
     int pfd[2] = {-1, -1};
+#if defined(__linux__)
+    if (::pipe2(pfd, O_CLOEXEC) != 0) return false;
+#else
     if (::pipe(pfd) != 0) return false;
     fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
     fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+#endif
     fcntl(pfd[0], F_SETFL, fcntl(pfd[0], F_GETFL) | O_NONBLOCK);
     int devnull = ::open("/dev/null", O_RDWR | O_CLOEXEC);
     if (devnull < 0) { ::close(pfd[0]); ::close(pfd[1]); return false; }
 
     pid_t pid = fork();
     if (pid == 0) {
-        setpgid(0, 0);   // its own group: a timeout kills whatever it started too
+        // Its own group: a timeout kills whatever it started too. (A tool
+        // that calls setsid() leaves the group and would outlive the kill;
+        // these tools' read-only commands do not.)
+        setpgid(0, 0);
         dup2(devnull, STDIN_FILENO);
         dup2(pfd[1], STDOUT_FILENO);
         dup2(devnull, STDERR_FILENO);
@@ -372,23 +394,23 @@ bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
     ::close(devnull);
     if (pid < 0) { ::close(pfd[0]); return false; }
 
-    auto drain = [&]() -> bool {   // false once the pipe hit EOF
-        char buf[4096];
-        for (;;) {
-            ssize_t n = ::read(pfd[0], buf, sizeof(buf));
-            if (n > 0) {
-                if (out.size() < kRunOutputCap)
-                    out.append(buf, min<size_t>((size_t)n, kRunOutputCap - out.size()));
-                continue;
-            }
-            if (n == 0) return false;
-            return !(errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
-        }
-    };
     auto deadline = chrono::steady_clock::now() + chrono::milliseconds(kRunTimeoutMs);
+    // Reads what is there, up to the cap and never past the deadline; false
+    // once there is nothing more to read (EOF, or the cap: a tool that keeps
+    // writing then blocks on the full pipe and is killed at the deadline).
+    auto drain = [&]() -> bool {
+        char buf[4096];
+        while (out.size() < kRunOutputCap && chrono::steady_clock::now() < deadline) {
+            ssize_t n = ::read(pfd[0], buf, min(sizeof(buf), kRunOutputCap - out.size()));
+            if (n > 0) { out.append(buf, (size_t)n); continue; }
+            if (n == 0) return false;
+            return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+        }
+        return out.size() < kRunOutputCap;
+    };
     bool exited = false, open = true;
     int status = 0;
-    while (chrono::steady_clock::now() < deadline) {
+    while (chrono::steady_clock::now() < deadline && !stopRequested()) {
         if (open) {
             pollfd p{pfd[0], POLLIN, 0};
             ::poll(&p, 1, 20);
@@ -400,7 +422,7 @@ bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
         if (w == pid) { exited = true; break; }
         if (w < 0 && errno != EINTR) break;
     }
-    if (open) drain();
+    if (open && exited) drain();
     if (!exited) {
         kill(-pid, SIGKILL);
         kill(pid, SIGKILL);
@@ -448,13 +470,13 @@ fs::path rustDeskConfigDir() {
     fs::path appData = envDir("APPDATA");
     return appData.empty() ? fs::path() : appData / "RustDesk" / "config";
 #elif defined(__APPLE__)
-    string home = envStr("HOME");
-    return home.empty() ? fs::path() : fs::path(home) / "Library" / "Preferences" / "com.carriez.RustDesk";
+    fs::path home = envDir("HOME");
+    return home.empty() ? fs::path() : home / "Library" / "Preferences" / "com.carriez.RustDesk";
 #else
-    string xdg = envStr("XDG_CONFIG_HOME");
-    if (!xdg.empty() && fs::path(xdg).is_absolute()) return fs::path(xdg) / "rustdesk";
-    string home = envStr("HOME");
-    return home.empty() ? fs::path() : fs::path(home) / ".config" / "rustdesk";
+    fs::path xdg = envDir("XDG_CONFIG_HOME");
+    if (!xdg.empty() && xdg.is_absolute()) return xdg / "rustdesk";
+    fs::path home = envDir("HOME");
+    return home.empty() ? fs::path() : home / ".config" / "rustdesk";
 #endif
 }
 
@@ -548,29 +570,34 @@ Json scanAnyDesk() {
 
 #ifdef _WIN32
 // HKLM\SOFTWARE\TeamViewer (64-bit view, then the 32-bit one): ClientID
-// (DWORD) and Version (string). Read-only key access. False when the key
-// is absent in both views.
+// (DWORD) and Version (string). Read-only key access. A view whose key opens
+// without a ClientID does not end the search. False when the key is absent
+// in both views.
 bool teamViewerRegistry(string& id, string& version) {
+    bool found = false;
     for (REGSAM view : {KEY_WOW64_64KEY, KEY_WOW64_32KEY}) {
         HKEY key = nullptr;
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\TeamViewer", 0,
                           KEY_QUERY_VALUE | view, &key) != ERROR_SUCCESS)
             continue;
+        found = true;
         DWORD v = 0, size = sizeof(v), type = 0;
         if (RegQueryValueExW(key, L"ClientID", nullptr, &type, reinterpret_cast<BYTE*>(&v),
                              &size) == ERROR_SUCCESS && type == REG_DWORD && v != 0)
             id = to_string(v);
         wchar_t buf[64] = {};
         DWORD bsize = sizeof(buf) - sizeof(wchar_t);
+        string ver;
         if (RegQueryValueExW(key, L"Version", nullptr, &type, reinterpret_cast<BYTE*>(buf),
                              &bsize) == ERROR_SUCCESS && type == REG_SZ) {
             for (wchar_t* p = buf; *p; ++p)
-                if (*p < 0x80) version.push_back((char)*p);
+                if (*p < 0x80) ver.push_back((char)*p);
         }
         RegCloseKey(key);
-        return true;
+        if (version.empty() || !id.empty()) version = ver.empty() ? version : ver;
+        if (!id.empty()) break;
     }
-    return false;
+    return found;
 }
 #endif
 
@@ -655,12 +682,45 @@ Json scanChromeRd() {
 
 } // namespace
 
-Json scan() {
+Env snapshotEnv() {
+    Env env;
+    auto get = [](const char* n) { const char* v = getenv(n); return v ? string(v) : string(); };
+    env.testRoot = get("ANCHORBOLT_TEST_RD_ROOT");
+    env.path = get("PATH");
+#ifdef _WIN32
+    for (const wchar_t* n : {L"APPDATA", L"ProgramFiles", L"ProgramFiles(x86)", L"ProgramW6432"}) {
+        const wchar_t* v = _wgetenv(n);
+        if (v && *v) env.dirs[fs::path(n).string()] = fs::path(v);
+    }
+    if (wchar_t* block = GetEnvironmentStringsW()) {
+        for (wchar_t* p = block; *p; p += wcslen(p) + 1) {
+            wstring kv(p);
+            if (secretEnvEntry(kv)) continue;
+            env.block += kv;
+            env.block.push_back(L'\0');
+        }
+        FreeEnvironmentStringsW(block);
+    }
+#else
+    for (const char* n : {"HOME", "XDG_CONFIG_HOME"}) {
+        string v = get(n);
+        if (!v.empty()) env.dirs[n] = fs::path(v);
+    }
+    for (char** e = environ; e && *e; ++e)
+        if (!secretEnvEntry(string(*e))) env.vars.push_back(*e);
+#endif
+    return env;
+}
+
+Json scan(const Env& env) {
+    t_env = &env;
     Json raw = Json::array();
     for (auto f : {scanRustDesk, scanAnyDesk, scanTeamViewer, scanChromeRd}) {
+        if (stopRequested()) break;
         Json e = f();
         if (e.is_object()) raw.push_back(e);
     }
+    t_env = nullptr;
     return sanitize(raw);
 }
 
