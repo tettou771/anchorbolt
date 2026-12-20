@@ -15,6 +15,7 @@
 - [9. AI オペレーションと承認キュー](#9-ai-オペレーションと承認キュー)
 - [10. サービスとして常駐させる](#10-サービスとして常駐させる)
 - [11. 新しい会場マシンをセットアップする](#11-新しい会場マシンをセットアップする)
+- [12. Remote desktop の link と description](#12-remote-desktop-の-link-と-description)
 
 以降、`myApp` はあなたの TrussC アプリを指します——プロジェクトディレクトリ、`.app` バンドル、あるいは素のバイナリのいずれでも構いません。
 
@@ -385,3 +386,19 @@ Linux では、エントリは systemd のユーザーユニット（`~/.config/
 5. `anchorbolt where` が表示する state ディレクトリ（デフォルトは `~/.local/state/anchorbolt`）を削除する。インストーラーを使った場合は、`~/.local/share/anchorbolt`、`~/.local/bin` 内の `anchorbolt` と `trusscli` のリンク、TrussC のキャッシュ `~/.trussc` と `~/.cache/trusscli` も削除する。最初の SSH クローンでリポジトリのホストが `~/.ssh/known_hosts` に追加されている点にも注意。 Windows では、インストーラーが置いたものは `%USERPROFILE%\anchorbolt`、ユーザーの `Path` に追加した2つのエントリー、`%USERPROFILE%\.trussc` です。
 
 これらの手順で消えるのは、AnchorBolt と deploy が決まった場所に置いたものです。アプリが別の場所に書いたファイル、シェルの履歴、システムログは対象外です。完全に保証するには OS の再インストールが必要です。
+
+---
+
+## 12. Remote desktop の link と description
+
+**Remote desktop。** venue のマシンに RustDesk、AnyDesk、TeamViewer、Chrome Remote Desktop のどれかが入っていれば、`anchorbolt start` が見つけて（起動時と10分ごと）、アプリの詳細ビューに **remote desktop** の欄を出します：ID と **Copy ID**、手元の client を開く button（`rustdesk://<ID>`、`anydesk:<ID>`、Chrome Remote Desktop の page）。TeamViewer は **Copy command** で `TeamViewer -i <ID>` を copy できます。設定は要りません。AnchorBolt は ID を読むだけで、tool の設定は変えず、password は読まず送らず、link には ID しか入れません。ID が読めない（または形がおかしい）tool は「installed, ID unknown」と出て、link は出ません。
+
+使う前に：
+
+- **RustDesk の public server。** venue で server を設定していなければ、RustDesk は public server を使います。RustDesk は試験用と案内しているので、欄に「public server」と出します。展示では自前の server（`hbbs`/`hbbr`）を立てて venue に設定してください。
+- **自前の server を使うなら、** *手元の* RustDesk の client にも同じ server を設定します（Settings → Network → ID server、Relay server、Key）。link には ID しか入らないので、手元の client は自分に設定された server で繋ぎます。自前の server では venue の `api-server` も設定してください。空か平文の `http://` なら欄に注意が出ます。
+- **いつもと違って password を聞かれたら、繋がずに確かめる。** 普段は聞かれない password を聞かれたら、まず venue の人と ID を確かめてください。ID は変わる事があり（同じ disk image から作ったマシンは RustDesk の ID が変わる）、変わるたびにアプリの event 一覧に `remote-desktop` として残ります。
+
+dashboard に ID と link を出したくなければ `anchorbolt serve --remote-desktop-links off`（既定は `on`）。
+
+**Description。** アプリの詳細ビューに **description** が、wall には server 全体の1つ（「about this server」）があります。平文で2000文字まで。マシンの場所、venue の連絡先、使っている remote desktop の tool などを書きます。operator と admin が **Edit** で書き換えられ、そのアプリが見える人は全員（viewer と share link を含む）読めるので、**password は書かないでください**。変更は誰が変えたかと一緒に event 一覧に残ります。

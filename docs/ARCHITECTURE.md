@@ -351,7 +351,8 @@ httplib) on one port. It answers:
   time, write, acknowledge, move the alive time, decide on notifications.
 - **Read** (for the dashboard): `GET /api/apps`, `/api/thumb/<id>`,
   `/api/image/<id>/<name>`, `/api/history/<id>` (heartbeat series),
-  `/api/log/<id>?after=<seq>`, `/api/alert/<id>?after=<seq>`.
+  `/api/log/<id>?after=<seq>`, `/api/alert/<id>?after=<seq>`, `/api/tenant`
+  (the serve-wide description).
 - **Command channel** (from agents): `POST /api/control/<id>` (the poll that
   fetches commands and returns results) and `POST /api/liveframe/<id>` (live
   frames, raw JPEG); see the command channel.
@@ -1014,6 +1015,112 @@ hear about, not as a message bus.
 
 ---
 
+## Remote desktop links
+
+When a venue machine already has a remote desktop tool, the app's detail view
+shows its ID with a copy button and a link that opens the operator's own
+client. AnchorBolt runs no remote desktop server and never connects anything
+itself: it **detects and links**, nothing more. Every plan gets it.
+
+**Detection (`start`).** A thread of its own scans at startup and every 10
+minutes, off the supervision loop and the live view, and only when there is a
+server to tell and not with `--no-disk` (the tools write logs of their own;
+RustDesk does on every `--get-id`). Each tool is looked for at its known install paths for the OS,
+then on `PATH`; it is run directly (no shell), with a 5 s timeout and the
+first 16 KB of its output kept, and without start's own secrets
+(`ANCHORBOLT_*`, `TRUSSC_MCP_TOKEN`) in its environment.
+
+| tool | installed when | ID from | also read |
+|---|---|---|---|
+| RustDesk | `rustdesk` binary (Linux `/usr/bin`, `/usr/local/bin`, `/usr/share/rustdesk`; Windows `%ProgramFiles%\RustDesk\rustdesk.exe`; macOS `/Applications/RustDesk.app`) | `rustdesk --get-id` | `--version`; from `RustDesk2.toml` (`~/.config/rustdesk/`, `%APPDATA%\RustDesk\config\`, `~/Library/Preferences/com.carriez.RustDesk/`) only `[options]` `custom-rendezvous-server` and `api-server` |
+| AnyDesk | `anydesk` binary (Linux `/usr/bin`, `/usr/local/bin`, `/opt/anydesk`; Windows `%ProgramFiles(x86)%\AnyDesk\AnyDesk.exe`; macOS `/Applications/AnyDesk.app`) | `--get-id` | `--get-alias`, `--version` |
+| TeamViewer | Linux: `teamviewer` binary; Windows: the `HKLM\SOFTWARE\TeamViewer` key (64- or 32-bit view) or `TeamViewer.exe`; macOS: `/Applications/TeamViewer.app` | Linux `teamviewer info`; Windows registry `ClientID`; macOS `ClientID` in `/Library/Preferences/com.teamviewer.teamviewer.preferences.plist` (via `plutil -extract`) | version (same places) |
+| Chrome Remote Desktop | Linux `/opt/google/chrome-remote-desktop/`; Windows `Google\Chrome Remote Desktop` under Program Files; macOS `/Library/PrivilegedHelperTools/ChromeRemoteDesktopHost.app` | none (the host belongs to a Google account) | — |
+
+The TeamViewer ID on Windows and macOS and `teamviewer info` without root are
+unofficial paths; when they give nothing the tool shows as installed with the
+ID unknown.
+
+**What it never does.** It never writes or changes a tool's settings, never
+runs a tool with anything but `--get-id`, `--get-alias`, `--version` or
+`info`, and never opens a file with secrets: RustDesk's `RustDesk.toml`
+(password, key pair), AnyDesk's `service.conf` / `system.conf`, TeamViewer's
+`global.conf`, Chrome Remote Desktop's host config. From `RustDesk2.toml` it
+keeps the two keys above and skips every other line. The server never
+receives or stores a password, key or token of these tools.
+
+**The report.** The heartbeat carries `remoteDesktop: [{tool, id?, alias?,
+version?, config?, server?, apiServer?}]` when the scan result changed, and
+again once an hour (a server that lost it gets it back). An ID is sent only
+when it matches its tool's pattern:
+
+| tool | ID pattern |
+|---|---|
+| RustDesk | `^[0-9]{6,12}$`, or a custom ID `^[A-Za-z][A-Za-z0-9_-]{5,15}$` |
+| AnyDesk | `^[0-9]{6,12}$`; alias `^[A-Za-z0-9][A-Za-z0-9._-]{0,47}@[A-Za-z0-9][A-Za-z0-9-]{0,31}$` |
+| TeamViewer | `^[0-9]{6,12}$` |
+
+Anything else (`123;rm`, `1 2`, `x://y`, very long, empty) is "installed, ID
+unknown": no ID, no link. Version and server texts must be short printable
+ASCII. `serve` checks the report again with the same code before storing it
+(a venue's report is never trusted), keeps it apart from `health`, persists
+it with the app registry, and the dashboard checks the ID a third time before
+making a link. When a tool's ID differs from the last valid one seen, serve
+records a `remote-desktop` event with both IDs: a machine made from the same
+disk image gets a new RustDesk ID, and an unexpected change is worth a look
+before anyone connects.
+
+**The links.** A link carries the ID and nothing else — never a host, key or
+password (`rustdesk://<ID>@host?key=` and `?password=` are not used):
+
+| tool | on the dashboard |
+|---|---|
+| RustDesk | `rustdesk://<ID>`; "public server" note when `custom-rendezvous-server` is empty or `*.rustdesk.com` (RustDesk describes its public server as for testing); with a custom server, a warning when `api-server` is empty (the client then uses plain `http://<host>:21114`) or `http://` |
+| AnyDesk | `anydesk:<ID or alias>` |
+| TeamViewer | no documented URI scheme: copy the ID, or the command `TeamViewer -i <ID>` |
+| Chrome Remote Desktop | `https://remotedesktop.google.com/access` (new tab) |
+
+The operator's client decides which server it connects through; a self-hosted
+RustDesk server is set in the operator's own client (ID server, relay server,
+key), not in the link. The detail view also says: if the tool asks for a
+password when it normally does not, don't connect — check the ID with someone
+at the venue first (an ID swapped in the report would lead to someone else's
+machine).
+
+`serve --remote-desktop-links off` keeps the IDs and links off the dashboard
+(`/api/apps` leaves `remoteDesktop` out; the reports are still stored). The
+default is on. The fleet MCP does not list them.
+
+---
+
+## Descriptions
+
+A plain-text **description** per app and one for the whole serve: where it is
+installed, who to call at the venue, which remote desktop tool it uses.
+
+- Up to 2000 characters (code points), plain text: valid UTF-8, tab and
+  newline allowed, other control characters refused. The dashboard renders it
+  with `textContent` — no HTML, no markdown.
+- Everyone who can see the app reads it, viewers and share links included;
+  the edit form says so under the field ("visible to everyone in this
+  tenant, including viewers; don't put passwords here").
+- Operator and up edit it from a dashboard session
+  (`POST /api/app/description {app, text}`, scope-checked like every per-app
+  call). The serve-wide one (`GET /api/tenant`,
+  `POST /api/tenant/description {text}`) needs an operator who sees every app
+  (an operator with a narrowed scope gets 403).
+- Stored with the app's other settings in `config/apps.json`
+  (`description`); the serve-wide one in `config/tenant.json` with who
+  changed it and when.
+- Every change is an event: `description changed by <name>` in the app's
+  event list (and to notification sinks that take all events), or for the
+  serve-wide one a line in the serve log and `state/tenant-events.jsonl`. The
+  event names who, not the text.
+- Not given to the fleet MCP: an operator's free text would become part of an
+  AI's prompt, which needs its own design first.
+
+---
+
 ## Notifications
 
 One templated webhook engine delivers every outbound notification: each entry
@@ -1037,10 +1144,13 @@ configured = both deliver):
   notification configured on that app's machine.
 
 Server-side entries hear everything apps push (`restart` / `up` / `down` /
-`update` / `stop` / `alert`, fanned out at the ingest point) **plus three
+`update` / `stop` / `alert`, fanned out at the ingest point) **plus the
 events only the server can know**:
 
 - **`approval`** — a mutating AI call entered the approval queue.
+- **`remote-desktop`** — a venue's remote desktop ID changed (see remote
+  desktop links).
+- **`description`** — an operator changed an app's description.
 - **`offline` / `online`** — no record newer than `--offline-after`
   (default 60 s) ago, and its recovery. A machine that dies can't report its
   own death; only the server sees the silence. The watcher baselines on its

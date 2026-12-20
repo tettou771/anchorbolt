@@ -363,6 +363,52 @@ void tcApp::setup() {
 
 ---
 
+## Remote desktop の link
+
+venue のマシンに remote desktop の tool がすでに入っていれば、アプリの詳細ビューにその ID を copy の button と、operator の手元の client を開く link つきで出します。AnchorBolt は remote desktop の server を持たず、自分では何にも接続しません。**検知して link を出すだけ**です。全部のプランで使えます。
+
+**検知（`start`）。** 専用の thread が、起動時と10分ごとに調べます。監視のループや live view とは別で、報告する server があり、`--no-disk` でないときだけ動きます（tool は自分の log を書くため。RustDesk は `--get-id` のたびに書く）。tool は OS ごとの決まった install 先を見てから `PATH` を探し、shell を通さずに直接実行します。timeout は5秒、出力は先頭の16 KB だけを使い、start 自身の秘密（`ANCHORBOLT_*`、`TRUSSC_MCP_TOKEN`）は環境変数から外して渡します。
+
+| tool | 入っているかの判断 | ID の読み方 | 一緒に読む物 |
+|---|---|---|---|
+| RustDesk | `rustdesk` の binary（Linux `/usr/bin` ほか、Windows `%ProgramFiles%\RustDesk\rustdesk.exe`、macOS `/Applications/RustDesk.app`） | `rustdesk --get-id` | `--version`。`RustDesk2.toml` の `[options]` の `custom-rendezvous-server` と `api-server` だけ |
+| AnyDesk | `anydesk` の binary（Windows `%ProgramFiles(x86)%\AnyDesk\AnyDesk.exe`、macOS `/Applications/AnyDesk.app`） | `--get-id` | `--get-alias`、`--version` |
+| TeamViewer | Linux は binary、Windows は `HKLM\SOFTWARE\TeamViewer` の key か `TeamViewer.exe`、macOS は `/Applications/TeamViewer.app` | Linux `teamviewer info`、Windows は registry の `ClientID`、macOS は `/Library/Preferences/com.teamviewer.teamviewer.preferences.plist` の `ClientID`（`plutil -extract`） | 版 |
+| Chrome Remote Desktop | host の install 先（Linux `/opt/google/chrome-remote-desktop/` ほか） | 無い（Google の account に紐づく） | — |
+
+TeamViewer の Windows / macOS の ID と、root 無しの `teamviewer info` は非公式の道です。読めなければ「入っているが ID は不明」になります。
+
+**しない事。** tool の設定を書かない・変えない。`--get-id`、`--get-alias`、`--version`、`info` 以外の引数で tool を実行しない。秘密の入った file（RustDesk の `RustDesk.toml`（password、key pair）、AnyDesk の `service.conf` / `system.conf`、TeamViewer の `global.conf`、Chrome Remote Desktop の host の設定）は開かない。`RustDesk2.toml` からは上の2つの key だけを取り、他の行は捨てます。server は、これらの tool の password、key、token を受け取らず、持ちません。
+
+**報告。** 結果が変わったときと、1時間ごとに、heartbeat に `remoteDesktop: [{tool, id?, alias?, version?, config?, server?, apiServer?}]` を載せます。ID は tool ごとの形に合うときだけ送ります：
+
+| tool | ID の形 |
+|---|---|
+| RustDesk | `^[0-9]{6,12}$`、または custom ID `^[A-Za-z][A-Za-z0-9_-]{5,15}$` |
+| AnyDesk | `^[0-9]{6,12}$`。alias は `^[A-Za-z0-9][A-Za-z0-9._-]{0,47}@[A-Za-z0-9][A-Za-z0-9-]{0,31}$` |
+| TeamViewer | `^[0-9]{6,12}$` |
+
+それ以外（`123;rm`、`1 2`、`x://y`、とても長い、空）は「入っているが ID は不明」で、ID も link も出しません。`serve` は同じ code でもう一度検査してから保存し（venue の報告は信用しない）、`health` とは分けて持ち、app の registry と一緒に保存します。dashboard も link を作る前にもう一度検査します。tool の ID が最後に見た正しい ID と違えば、serve は両方の ID を書いた `remote-desktop` event を残します（同じ disk image から作ったマシンでは RustDesk の ID が変わるため）。
+
+**link。** link に入れるのは ID だけで、host、key、password は入れません：RustDesk は `rustdesk://<ID>`、AnyDesk は `anydesk:<ID か alias>`、TeamViewer は公式の URI scheme が無いので ID と `TeamViewer -i <ID>` の command の copy、Chrome Remote Desktop は `https://remotedesktop.google.com/access`。RustDesk の繋ぎ先が public server（`custom-rendezvous-server` が空か `*.rustdesk.com`）なら「public server」と出し、自前の server で `api-server` が空か `http://` なら注意を出します。自前の server は、link ではなく operator の手元の client に設定します。詳細ビューには「いつもと違って password を聞かれたら、繋がずに venue の人と ID を確かめる」と出します。
+
+`serve --remote-desktop-links off` で dashboard に出さない事もできます（`/api/apps` に `remoteDesktop` を入れない。報告の保存は続く）。既定は on です。fleet MCP には出しません。
+
+---
+
+## Description
+
+アプリごとと、serve 全体に1つずつの、平文の **description** です（設置場所、venue の連絡先、使っている remote desktop の tool など）。
+
+- 2000文字（code point）まで。正しい UTF-8 で、tab と改行のほかの制御文字は断ります。dashboard は `textContent` で出します（HTML も markdown も解釈しない）。
+- そのアプリが見える人は全員（viewer と share link を含む）読めます。編集欄の下にその旨と「password は書かない」を出します。
+- 書き換えられるのは dashboard の session の operator 以上です（`POST /api/app/description {app, text}`。scope の検査は他のアプリごとの呼び出しと同じ）。serve 全体のもの（`GET /api/tenant`、`POST /api/tenant/description {text}`）は、全アプリが見える operator だけが書けます（scope を絞った operator は 403）。
+- 保存先はアプリの他の設定と同じ `config/apps.json`（`description`）。serve 全体のものは `config/tenant.json` に、誰がいつ変えたかと一緒に保存します。
+- 変更はすべて event になります：アプリの event 一覧に `description changed by <name>`（全部の event を受ける通知先にも届く）、serve 全体のものは serve の log と `state/tenant-events.jsonl`。event には誰が変えたかだけを書き、本文は入れません。
+- fleet MCP には出しません。operator の書いた文が AI への prompt になる道は、別に設計してから考えます。
+
+---
+
 ## 通知
 
 外向きの通知はすべて、1つのテンプレート式 Webhook エンジンが配送します：通知先の各エントリ（内部名は「sink」）は URL と、`{{app}}` `{{event}}` `{{msg}}` `{{time}}` のプレースホルダを持つ任意の body テンプレートのことで、プリセット（slack / discord / ntfy / uptime-kuma）はそれを埋めるだけです。配送は通知先ごとのキューとバックオフを備えた at-least-once（少なくとも1回）です——ネットワーク断の間はイベントを保持して回復を待ち、4xx はそのイベントを破棄します（壊れた Webhook URL を永遠にリトライしてはいけないからです）。
@@ -372,9 +418,11 @@ void tcApp::setup() {
 - **会場側** — アプリの `anchorbolt.json` にある `notify` 配列（従来の `sinks` キーも引き続き読めます）。サーバーが無くても機能します。これがローカルファーストの経路です。
 - **サーバー側** — `config/notify.json`。ダッシュボードの **Notify** タブ（admin）で編集します。フリート全体を1箇所で設定できることが要点です：各エントリは `scope`（グループ名 / `app:<id>`、オペレーターの scope と同じ意味論、空 = 全アプリ）を持てるので、「クライアント A の Slack にはクライアント A のアプリだけ」がフィールド1つで済み、`app:<id>` 1つだけに絞ったエントリは、そのアプリのマシンに同じ通知を設定したのと同じ振る舞いになります。
 
-サーバー側のエントリには、アプリが送ってくるすべてのイベント（`restart` / `up` / `down` / `update` / `stop` / `alert`——取り込み時点でファンアウトされます）に加えて、**サーバーだけが知りうる3つのイベント**が届きます：
+サーバー側のエントリには、アプリが送ってくるすべてのイベント（`restart` / `up` / `down` / `update` / `stop` / `alert`——取り込み時点でファンアウトされます）に加えて、**サーバーだけが知りうるイベント**が届きます：
 
 - **`approval`** — 変更を伴う AI の呼び出しが承認キューに入った。
+- **`remote-desktop`** — venue の remote desktop の ID が変わった（Remote desktop の link を参照）。
+- **`description`** — operator がアプリの description を変えた。
 - **`offline` / `online`** — `--offline-after`（デフォルト60秒）より新しい記録が無いことと、その回復。死んだマシンは自分の死を報告できません——沈黙が見えるのはサーバーだけです。ウォッチャーは初回スキャンでベースラインを取るだけなので、serve の再起動が昔に消えたアプリを再通知することはなく、再送されたバックログで `online` になることもありません（上の「生きていた時刻」を参照）。
 
 会場からのイベントは、起きてから `--notify-within`（デフォルト600秒）以内なら通知します。それより古いものは、再送のまとまりごとに1通のまとめになります（記録の配送を参照）。

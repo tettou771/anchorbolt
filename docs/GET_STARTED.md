@@ -16,6 +16,7 @@ time. Every command is copy-pasteable; stop wherever your needs are met.
 - [9. AI operations and the approval queue](#9-ai-operations-and-the-approval-queue)
 - [10. Run it as a service](#10-run-it-as-a-service)
 - [11. Set up a fresh venue machine](#11-set-up-a-fresh-venue-machine)
+- [12. Remote desktop links and descriptions](#12-remote-desktop-links-and-descriptions)
 
 Throughout, `myApp` means your TrussC app — a project directory, a `.app`
 bundle, or a plain binary.
@@ -642,3 +643,45 @@ server the serve pointer.
 These steps remove what AnchorBolt and the deploy put in known places. Files
 the app wrote elsewhere, shell history and system logs are not covered; a full
 guarantee needs an OS reinstall.
+
+---
+
+## 12. Remote desktop links and descriptions
+
+**Remote desktop.** If the venue machine has RustDesk, AnyDesk, TeamViewer or
+Chrome Remote Desktop installed, `anchorbolt start` finds it (at startup and
+every 10 minutes) and the app's detail view shows a **remote desktop** box:
+the ID with **Copy ID**, and a button that opens your own client —
+`rustdesk://<ID>`, `anydesk:<ID>`, Chrome Remote Desktop's page; for
+TeamViewer, **Copy command** gives `TeamViewer -i <ID>`. Nothing to configure.
+AnchorBolt only reads the ID: it never changes the tool's settings, never
+reads or sends its password, and the links carry the ID only. A tool whose ID
+can't be read (or looks wrong) shows as "installed, ID unknown", without a
+link.
+
+Before you rely on it:
+
+- **RustDesk's public server.** With no server set at the venue, RustDesk uses
+  its public server, which RustDesk describes as for testing; the box says
+  "public server". For an installation, run your own server (`hbbs`/`hbbr`)
+  and set it at the venue.
+- **If you self-host,** set the same server in *your* RustDesk client too
+  (Settings → Network → ID server, Relay server, Key). The link carries only
+  the ID, so your client connects through whatever server it is set to. With
+  your own server, also set `api-server` at the venue; the box warns when it
+  is empty or plain `http://`.
+- **If you're unexpectedly asked for a password, don't connect; verify.**
+  When the tool asks for a password that it normally doesn't, check the ID
+  with someone at the venue first. An ID can change (a machine made from the
+  same disk image gets a new RustDesk ID); every change is in the app's event
+  list as `remote-desktop`.
+
+To keep the IDs and links off the dashboard: `anchorbolt serve
+--remote-desktop-links off` (default `on`).
+
+**Descriptions.** Each app's detail view has a **description**, and the wall
+has one for the whole server ("about this server"): plain text, up to 2000
+characters — where the machine is, who to call at the venue, which remote
+desktop tool it uses. Operators and admins edit them (**Edit**); everyone
+who can see the app reads them, viewers and share links included, so **don't
+put passwords here**. Each change appears in the event list with who made it.
