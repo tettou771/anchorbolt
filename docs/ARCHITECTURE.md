@@ -662,16 +662,21 @@ size, so a large screen gets wider frames, up to `--live-max-width`.
 
 **Full resolution around the mouse.** While the mouse is over the frame
 (watching or in control), each dashboard poll also sends where:
-`GET /api/live/<id>?fx=&fy=` (0–1 on the frame). The server keeps that per
-browser and puts the position of the one that moved last into the reply as
-`live.focus: {x, y}`. A position lasts 1 s after the poll that sent it — a
-few polls, so one slow fetch does not drop it, yet a browser that vanished
+`GET /api/live/<id>?fx=&fy=&fw=` (0–1 on the frame; `fw` the frame's drawn
+width × devicePixelRatio, device px). The server keeps that per browser and
+puts the position of the one that moved last into the reply as
+`live.focus: {x, y, w}` (`w` from that browser's `fw`, 1–16384; left out
+when it sent none or one that is not a positive integer). A position lasts
+1 s after the poll that sent it — a few polls, so one slow fetch does not
+drop it, yet a browser that vanished
 stops the crops within a second; a poll without `fx` (the mouse left) ends
 it at once. With a focus, an app whose `tc_get_screenshot` schema lists
 `crop` (TrussC #2002; `start` checks tools/list once per app launch) and a
 frame that is scaled down (its width under the window's px: the health's
 window size × the reply's `dpiScale`; the whole image's metadata has no
-`sourceWidth`), every capture also passes `crop`: a square of 256 image px
+`sourceWidth`) and, when the focus has a `w`, narrower than that `w` (a
+frame at least as wide as the browser shows it would only scale the crop down
+to the same detail), every capture also passes `crop`: a square of 256 image px
 (256 / dpiScale points, dpiScale from the last reply) centred on the focus
 and shifted to stay inside the window, its origin on a whole px (the app
 rounds fractional edges outward, so an origin between px would make it 257
@@ -688,8 +693,9 @@ splits it off and lays it over its rect × (shown width / `sourceWidth`).
 The overlay takes no pointer events, so clicks map as before, and it hides
 when the mouse leaves or a frame comes without a crop. Older versions
 mix: a venue before this ignores `focus`; a server before this sends no
-focus, so the venue never crops; an app before #2002 has no `crop` in its
-schema, and one that answers a `crop` with a single image is not asked again
+focus, so the venue never crops; a focus without `w` (an older server or
+dashboard) crops whenever the frame is scaled down; an app before #2002 has
+no `crop` in its schema, and one that answers a `crop` with a single image is not asked again
 until it restarts.
 
 **Screen images and `--no-screenshots`.** Every path that shows the screen —
