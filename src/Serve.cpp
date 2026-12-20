@@ -5017,7 +5017,7 @@ function showLiveViewMode(m) {
   by.textContent = m.by ? 'by ' + m.by : 'default';
   by.title = m.by ? m.mode + ' picked by ' + m.by + (m.atMs ? ' at ' + new Date(m.atMs).toLocaleTimeString() : '')
                   : 'nobody picked a mode: balanced';
-  // Into detail: ask for the width as shown at once (no link step-down there).
+  // Into detail: no link step-down of w (the venue sends the window at its own size anyway).
   if (m.mode === 'detail' && was !== 'detail') { liveCap = Infinity; liveSlow = liveFast = 0; }
 }
 for (const b of document.querySelectorAll('#dLiveModes button')) {
@@ -7913,13 +7913,12 @@ int cmdServe(const vector<string>& args) {
     // 30 for a venue whose frames carry its step (its mode's step may cap it
     // lower; a 0.10.x venue with the ladder takes 15 at most), else 10.
     // mode is the app's live mode (liveModeNow); maxWidthSet (--live-max-width
-    // given) and browserWidth (the browsers' smallest w, absent when none) are
-    // for detail, which is not held to serve's default cap. A venue before
-    // the modes ignores all three.
+    // given) and serverMaxWidth (its value, without the browsers' w) are for
+    // detail, which is held to neither serve's default cap nor the browsers'
+    // w. A venue before the modes ignores all three.
     auto venueReply = [](const string& id, Json cmds) {
         bool live = false, watched = false;
         int maxWidth = g_liveMaxWidth;
-        int browserW = 0;   // the smallest w of the browsers watching (0 = none said)
         string mode = "balanced";
         const AppState::LiveFocus* focus = nullptr;
         double fx = 0, fy = 0;
@@ -7939,8 +7938,7 @@ int cmdServe(const vector<string>& args) {
                 if (it->second.liveStep >= 0) fps = 30;
                 watched = now < it->second.watchedUntil;
                 for (auto& [key, v] : it->second.liveViewers)
-                    if (now < v.until) browserW = browserW ? min(browserW, v.w) : v.w;
-                if (browserW) maxWidth = min(maxWidth, browserW);
+                    if (now < v.until) maxWidth = min(maxWidth, v.w);
                 mode = liveModeNow(it->second, now);
                 for (auto& [key, f] : it->second.liveFocus)
                     if (now - f.seen <= chrono::milliseconds(kLiveFocusMs) && (!focus || f.moved > focus->moved))
@@ -7952,10 +7950,8 @@ int cmdServe(const vector<string>& args) {
                   {"pollMs", watched ? control::kFastPollMs : control::kIdlePollMs}};
         if (live) {
             r["live"] = {{"fps", fps}, {"width", min(960, maxWidth)}, {"quality", 60},
-                         {"maxWidth", maxWidth}, {"mode", mode}, {"maxWidthSet", g_liveMaxWidthSet}};
-            // Detail is not held to serve's default cap: it needs the
-            // browsers' own width apart from maxWidth.
-            if (browserW) r["live"]["browserWidth"] = browserW;
+                         {"maxWidth", maxWidth}, {"mode", mode}, {"maxWidthSet", g_liveMaxWidthSet},
+                         {"serverMaxWidth", g_liveMaxWidth}};
             // A browser's mouse over the frame: the venue adds a crop there.
             // w: that browser's shown width (device px), when it said one.
             if (focus) {

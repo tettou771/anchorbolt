@@ -697,20 +697,20 @@ in the live bar: **Speed**, **Balanced** (the default) or **Detail**.
 | balanced | 30, down to 10 | 1920 | the frame rate goes first (30 → 20 → 15 → 10), then the width, at 10 fps |
 | detail | whatever the link carries | none: the window's own px | the width never steps down, the frame rate falls; quality 80 |
 
-The width cap is the smallest of the mode's, the browsers' `w` and `serve
---live-max-width`; detail is not held to serve's default 1920, only to a
-`--live-max-width` given explicitly. A detail frame is the window at its own
-size (or the browser's `w`, which in detail follows only the size it is shown
-at, never the download), so it has no crop (below) as long as it is not
-scaled down. There is one mode per app, as everyone watching sees the one
+For speed and balanced the width cap is the smallest of the mode's, the
+browsers' `w` and `serve --live-max-width`. Detail sends the window at its
+own size however slow the link: it is held only to the venue's limit (3840)
+and to a `--live-max-width` given explicitly, not to serve's default 1920 nor
+to the browsers' `w`; the dashboard fits the frame to its stage as always
+(and in detail never steps its `w` down for the download). A detail frame is
+not scaled down, so it has no crop (below). There is one mode per app, as everyone watching sees the one
 stream: serve keeps it with who picked it and when, the last pick wins
 (`POST /api/live/<id>/view` with `mode`, the same login and checks as
 `/view`), the live bar shows it and who picked it to every browser watching,
 and it goes back to balanced 10 minutes after live stopped (nobody watching).
 serve puts it in its reply as `live.mode`, with `live.maxWidthSet` (whether
-`--live-max-width` was given) and `live.browserWidth` (the smallest `w` of the
-browsers watching, left out when none said one), the two things detail needs
-apart from `maxWidth`. The poll's response says it too (`X-Live-Mode`,
+`--live-max-width` was given) and `live.serverMaxWidth` (its value, without
+the browsers' `w`), the two things detail needs apart from `maxWidth`. The poll's response says it too (`X-Live-Mode`,
 `X-Live-Mode-By`, percent-encoded). A venue before the modes ignores them
 and keeps its ladder within `maxWidth`; a server before them sends no
 `live.mode`, and the venue then keeps the legacy ladder below. A free serve

@@ -3711,13 +3711,12 @@ private:
                                                      : jsafe::i64(l, "width", 960);
                 liveMaxWidth = (int)std::clamp<int64_t>(cap, control::kLiveMinWidth, control::kLiveMaxWidthLimit);
                 // The mode (servers with modes; none = legacy), and for detail
-                // what maxWidth is made of: whether serve's cap was set
-                // explicitly, and the smallest width the browsers asked for.
+                // serve's own cap when it was set explicitly (maxWidth also
+                // holds the browsers' w, which detail does not follow).
                 liveModeWant = parseLiveMode(l);
                 liveMaxWidthSet = jsafe::boolean(l, "maxWidthSet");
-                liveBrowserW = (int)std::clamp<int64_t>(jsafe::i64(l, "browserWidth", 0), 0,
-                                                        control::kLiveMaxWidthLimit);
-                if (liveBrowserW > 0) liveBrowserW = max(liveBrowserW, control::kLiveMinWidth);
+                liveServerMaxW = (int)std::clamp<int64_t>(jsafe::i64(l, "serverMaxWidth", liveMaxWidth),
+                                                          control::kLiveMinWidth, control::kLiveMaxWidthLimit);
                 {
                     string m = ladder.setMode(liveModeWant, now, liveTarget(), liveCap());
                     if (!m.empty()) logNotice("anchorbolt") << m;
@@ -3993,16 +3992,17 @@ private:
 
         // The frame width cap for the current mode (mu held): the server's
         // maxWidth (its --live-max-width or less for a browser), within
-        // 1280 for speed and 1920 for balanced. Detail is not held to serve's
-        // default cap, only to one set explicitly, and to the browsers'.
+        // 1280 for speed and 1920 for balanced. Detail sends the window at its
+        // own size however slow the link: held only to this venue's limit and
+        // to a --live-max-width set explicitly, not to serve's default cap nor
+        // to the browsers' w (a browser scales the frame down to show it).
         int liveCap() const {
             int cap = liveMaxWidth;
             switch (liveModeWant) {
                 case LiveMode::Speed: return min(cap, 1280);
                 case LiveMode::Balanced: return min(cap, 1920);
                 case LiveMode::Detail:
-                    if (liveMaxWidthSet) return cap;
-                    return liveBrowserW > 0 ? liveBrowserW : control::kLiveMaxWidthLimit;
+                    return liveMaxWidthSet ? liveServerMaxW : control::kLiveMaxWidthLimit;
                 default: return cap;
             }
         }
@@ -4359,7 +4359,7 @@ private:
         atomic<int> liveMaxWidth{control::kLiveDefaultMaxWidth};   // the server's cap
         LiveMode liveModeWant = LiveMode::Legacy;   // the server's live.mode (none = legacy)
         bool liveMaxWidthSet = false;   // live.maxWidthSet: serve's cap was set explicitly
-        int liveBrowserW = 0;           // live.browserWidth: the browsers' smallest w (0 = none said)
+        int liveServerMaxW = control::kLiveDefaultMaxWidth;   // live.serverMaxWidth: serve's --live-max-width
         atomic<int64_t> liveWantNs{0};   // last reply that asked for live
         LiveLadder ladder;         // width and quality; kept across streams of this run
         string pendingFrame;       // newest captured frame waiting for a slot

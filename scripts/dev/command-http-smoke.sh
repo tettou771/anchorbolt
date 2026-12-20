@@ -262,7 +262,7 @@ export APP_MODE=$T/appmode APP_SHOTS=$T/shots.jsonl
 #              asks for 10)
 #   strip_step drop X-Anchorbolt-Live-Step from live frames (a 0.10.0 venue
 #              does not send it)
-#   strip_mode drop live.mode, maxWidthSet and browserWidth from the replies
+#   strip_mode drop live.mode, maxWidthSet and serverMaxWidth from the replies
 #              to the venue (a serve before the live modes): the venue keeps
 #              the six-step ladder (sections n, p and q check it; the modes
 #              are scripts/dev/live-modes-smoke.sh's)
@@ -346,7 +346,7 @@ class H(http.server.BaseHTTPRequestHandler):
                     if c.get("live_fps"):
                         j["live"]["fps"] = c["live_fps"]
                     if c.get("strip_mode"):
-                        for k in ("mode", "maxWidthSet", "browserWidth"):
+                        for k in ("mode", "maxWidthSet", "serverMaxWidth"):
                             j["live"].pop(k, None)
                     data = json.dumps(j).encode()
             except Exception:

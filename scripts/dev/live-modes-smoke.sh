@@ -13,7 +13,7 @@
 #      the frame rate down to 10 first (30 -> 20 -> 15 -> 10, from the
 #      venue's step trace), then the width, and 10 fps holds
 #   d. detail: the window's own px (2560) past serve's default 1920 cap;
-#      a browser's w still caps it; on a tight upload the width stays and
+#      a browser asking for w=1200 still gets 2560; on a tight upload the width stays and
 #      the app captures only what the link carries; an explicit
 #      --live-max-width caps detail and balanced, and balanced stays within
 #      1920 under a larger one
@@ -487,14 +487,14 @@ set_mode detail
 watch_live d1 "idle=0"; W=$WATCH
 wait_w 2560 15
 check "detail: the window's own 2560 px, past serve's default 1920 cap (got $(frame_w))" [ "$(frame_w)" = 2560 ]
-check "detail: the venue is told maxWidthSet false, no browser width ($(last_live | jq -c .))" \
-    eval '[ "$(last_live | jq -r "[.maxWidth, .maxWidthSet, (.browserWidth // 0)] | join(\" \")")" = "1920 false 0" ]'
+check "detail: the venue is told maxWidthSet false, serverMaxWidth 1920 ($(last_live | jq -c .))" \
+    eval '[ "$(last_live | jq -r "[.maxWidth, .maxWidthSet, .serverMaxWidth] | join(\" \")")" = "1920 false 1920" ]'
 watch_live d2 "idle=0&w=1200"; W2=$WATCH
-wait_w 1200 10
-check "detail: a browser's w still caps it (got $(frame_w), told $(last_live | jq -c '[.maxWidth, .browserWidth]'))" \
-    [ "$(frame_w)" = 1200 ]
+for _ in $(seq 50); do [ "$(last_live | jq -r .maxWidth)" = 1200 ] && break; sleep 0.2; done
+sleep 2
+check "detail: a browser at w=1200 still gets the full 2560 px (got $(frame_w), told $(last_live | jq -c '[.maxWidth, .serverMaxWidth]'))" \
+    eval '[ "$(frame_w)" = 2560 ] && [ "$(last_live | jq -r .maxWidth)" = 1200 ]'
 unwatch "$W2"
-wait_w 2560 12
 proxy '{"up_bps": 1000000}'
 sleep 12
 F=$(server_fps 6)
