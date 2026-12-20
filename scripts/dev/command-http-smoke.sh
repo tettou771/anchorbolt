@@ -262,6 +262,10 @@ export APP_MODE=$T/appmode APP_SHOTS=$T/shots.jsonl
 #              asks for 10)
 #   strip_step drop X-Anchorbolt-Live-Step from live frames (a 0.10.0 venue
 #              does not send it)
+#   strip_mode drop live.mode, maxWidthSet and serverMaxWidth from the replies
+#              to the venue (a serve before the live modes): the venue keeps
+#              the six-step ladder (sections n, p and q check it; the modes
+#              are scripts/dev/live-modes-smoke.sh's)
 cat > "$T/proxy.py" <<'EOF'
 import http.client, http.server, json, socket, sys, threading, time
 listen, target, conf = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
@@ -334,11 +338,16 @@ class H(http.server.BaseHTTPRequestHandler):
         conn.request(method, self.path, body=body, headers=hdrs)
         r = conn.getresponse()
         data = r.read()
-        if c.get("live_fps") and r.status == 200 and self.path.startswith(("/api/control/", "/api/liveframe/")):
+        if (c.get("live_fps") or c.get("strip_mode")) and r.status == 200 and \
+                self.path.startswith(("/api/control/", "/api/liveframe/")):
             try:
                 j = json.loads(data)
                 if isinstance(j.get("live"), dict):
-                    j["live"]["fps"] = c["live_fps"]
+                    if c.get("live_fps"):
+                        j["live"]["fps"] = c["live_fps"]
+                    if c.get("strip_mode"):
+                        for k in ("mode", "maxWidthSet", "serverMaxWidth"):
+                            j["live"].pop(k, None)
                     data = json.dumps(j).encode()
             except Exception:
                 pass
@@ -364,7 +373,8 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self): self.relay("GET")
 http.server.ThreadingHTTPServer(("127.0.0.1", listen), H).serve_forever()
 EOF
-proxy() { echo "$1" > "$PCONF"; }
+# PROXY_BASE (JSON) is merged into every setting (strip_mode for n, p, q).
+proxy() { jq -c ". + ${PROXY_BASE:-{\}}" <<<"$1" > "$PCONF"; }
 proxy '{}'
 python3 -I "$T/proxy.py" "$PROXY_PORT" "$PORT" "$PCONF" &
 PROXY_PID=$!
@@ -689,6 +699,10 @@ proxy '{}'
 stop_venue
 
 log "n. adaptive live view"
+# n, p and q check the six-step ladder a venue keeps for a serve before the
+# live modes (the proxy strips live.mode).
+PROXY_BASE='{"strip_mode": true}'
+proxy '{}'
 # A browser in the background: polls /api/live like the dashboard (~9 fps).
 # $1 = viewer id, $2 = the width it asks for (empty = none). Sets WATCH.
 watch_live() {
@@ -1141,7 +1155,7 @@ check "a stream whose browser hovers (/view) gets the crop in each record, split
     eval '[ "$(jq -c .keys <<<"$S")" = "[\"crop\",\"frame\",\"seq\",\"step\",\"t\"]" ] && [ "$(jq .bad <<<"$S")" = 0 ]'
 check "/view sets the focus: the venue crops there (got $(last_crop))" [ "$(last_crop)" = "576,296,128,128 q80" ]
 unwatch "$VP"
-check "/view without fx/fy: the mouse left, crops stop" eval '[ "$(view "{\"v\":\"s2\",\"w\":1920}")" = 204 ] && sleep 1.5 && M=$(shots_mark) && sleep 2 && [ "$(shots_since "$M" | cut -d" " -f2)" = 0 ]'
+check "/view without fx/fy: the mouse left, crops stop" eval '[ "$(view "{\"v\":\"s2\",\"w\":1920}")" = 200 ] && sleep 1.5 && M=$(shots_mark) && sleep 2 && [ "$(shots_since "$M" | cut -d" " -f2)" = 0 ]'
 check "/view takes JSON only ($(curl -s -o /dev/null -w '%{http_code}' -X POST -d 'w=640' "$URL/api/live/smoke/view"))" \
     [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d 'w=640' "$URL/api/live/smoke/view")" = 415 ]
 check "/view for an unknown app: 404" \
@@ -1275,6 +1289,8 @@ unwatch "$SP7"
 start_serve "$BIN"
 stop_venue
 rm -f "$APP_MODE"
+PROXY_BASE=
+proxy '{}'
 
 if [ -n "$OLD" ]; then
     log "o. mixed versions ($("$OLD" --version | awk '{print $2}'))"

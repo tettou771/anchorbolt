@@ -87,6 +87,8 @@ struct ServeOptions {
                                      // venues (unset = all of them)
     int    threads = kDefaultThreads;  // HTTP worker threads kept running
     int    liveMaxWidth = control::kLiveDefaultMaxWidth;  // live view frame width cap (px)
+    bool   liveMaxWidthSet = false;  // ...given with --live-max-width (detail keeps it)
+    int    liveIdleMinutes = 5;      // --live-idle-minutes: a viewer without input stops counting
     bool   remoteDesktopLinks = true;  // --remote-desktop-links on|off
 };
 
@@ -171,6 +173,20 @@ struct AppState {
     // browser's shown frame width in device px (&fw=, 0 = not said).
     struct LiveFocus { double x, y; int w; chrono::steady_clock::time_point moved, seen; };
     map<string, LiveFocus> liveFocus;
+    // The live mode (speed | balanced | detail): one per app, since everyone
+    // watching sees the one stream. The last browser to pick one wins; who
+    // and when are shown in the live bar. Back to balanced kLiveModeResetSec
+    // after live was last wanted (liveModeNow).
+    string   liveMode = "balanced";
+    string   liveModeBy;                            // operator name ("" = the default)
+    int64_t  liveModeAtMs = 0;                      // when it was picked (unix ms)
+    chrono::steady_clock::time_point liveModeAt{};
+    // A browser's last input (from the idle seconds its /view, stream or
+    // poll says), by viewer. One whose input is older than the idle limit
+    // (--live-idle-minutes) is not watching: it keeps nothing wanted and its
+    // stream is closed. A browser that never says (an older dashboard) has
+    // no entry and counts as before.
+    map<string, chrono::steady_clock::time_point> liveInput;
     // An operator has this app's detail view open: the venue polls fast.
     chrono::steady_clock::time_point watchedUntil{};
 };
@@ -202,6 +218,12 @@ atomic<int> g_liveStreams{0};
 // Notified (with g_appsMutex) when a live frame arrives; streams wait on it.
 condition_variable g_liveCv;
 int g_liveMaxWidth = control::kLiveDefaultMaxWidth;   // --live-max-width
+bool g_liveMaxWidthSet = false;                       // ...given explicitly
+// --live-idle-minutes in seconds (ANCHORBOLT_TEST_LIVE_IDLE_SEC replaces it:
+// a TEST HOOK ONLY), and how long after live was last wanted the mode goes
+// back to balanced (ANCHORBOLT_TEST_LIVE_MODE_RESET_SEC, a TEST HOOK ONLY).
+int g_liveIdleSec = 5 * 60;
+int g_liveModeResetSec = 10 * 60;
 // --remote-desktop-links off: the dashboard gets no remote desktop IDs or
 // links (the venues' reports are still kept).
 bool g_rdLinks = true;
@@ -2221,6 +2243,19 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
                 return false;
             }
             opt.liveMaxWidth = n;
+            opt.liveMaxWidthSet = true;
+        }
+        else if (a == "--live-idle-minutes") {
+            auto v = next("--live-idle-minutes"); if (!v) return false;
+            int n = 0;
+            size_t used = 0;
+            try { n = stoi(*v, &used); } catch (...) {}
+            if (used != v->size() || n < 1 || n > 60) {
+                cerr << "anchorbolt serve: --live-idle-minutes needs a number of minutes from 1 to 60"
+                     << ", got '" << *v << "'" << endl;
+                return false;
+            }
+            opt.liveIdleMinutes = n;
         }
         else if (a == "--remote-desktop-links") {
             auto v = next("--remote-desktop-links"); if (!v) return false;
@@ -2312,6 +2347,8 @@ struct LiveView {
     string viewer;              // tells browsers apart
     double fx = -1, fy = -1;    // the mouse over the frame, 0-1 (-1 = not over it)
     int fw = 0;                 // with fx/fy: the frame's shown width, device px (0 = not said)
+    double idle = -1;           // seconds since this browser's last input (-1 = not said: an older dashboard)
+    string mode;                // a live mode this browser picks ("" = none; /view only)
     bool hover() const { return fx >= 0; }
 };
 
@@ -2334,6 +2371,12 @@ LiveView parseLiveView(const function<optional<string>(const char*)>& get, const
         } catch (...) { v.fx = v.fy = -1; }
         if (!isfinite(v.fx) || !isfinite(v.fy) || v.fx < 0 || v.fx > 1 || v.fy < 0 || v.fy > 1) v.fx = v.fy = -1;
     }
+    // idle: seconds since the browser's last input (mouse, key, scroll, touch).
+    if (auto s = get("idle")) {
+        try { v.idle = stod(*s); } catch (...) {}
+        if (!isfinite(v.idle) || v.idle < 0) v.idle = -1;
+        v.idle = min(v.idle, 1e7);
+    }
     // fw: a venue frame at least this wide needs no crop.
     if (v.hover()) {
         auto f = get("fw");
@@ -2343,12 +2386,59 @@ LiveView parseLiveView(const function<optional<string>(const char*)>& get, const
     return v;
 }
 
+// A header-safe form of free text (an operator name): RFC 3986 unreserved
+// characters as is, every other byte as %XX (the dashboard decodes it).
+string pctEncode(const string& in) {
+    static const char* hex = "0123456789ABCDEF";
+    string out;
+    for (unsigned char c : in) {
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') out += (char)c;
+        else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
+    }
+    return out;
+}
+
+// Is this browser idle (g_appsMutex held): its last input, as it said last,
+// is older than the idle limit. A browser that never said is not.
+bool liveViewerIdle(const AppState& st, const string& viewer, chrono::steady_clock::time_point now) {
+    auto it = st.liveInput.find(viewer);
+    return it != st.liveInput.end() && now - it->second > chrono::seconds(g_liveIdleSec);
+}
+
+// The app's live mode now (g_appsMutex held): back to balanced once live was
+// last wanted (and the mode picked) kLiveModeResetSec ago.
+const string& liveModeNow(AppState& st, chrono::steady_clock::time_point now) {
+    if (st.liveMode != "balanced" &&
+        now - max(st.liveWantedUntil, st.liveModeAt) > chrono::seconds(g_liveModeResetSec)) {
+        st.liveMode = "balanced";
+        st.liveModeBy.clear();
+        st.liveModeAtMs = 0;
+    }
+    return st.liveMode;
+}
+
 // A browser's word about its live view (g_appsMutex held): the venue's live
 // stays wanted kLiveWantedSec, its w joins the venue's width cap, and its
-// mouse (or none) becomes its focus.
-void touchLiveView(AppState& st, const LiveView& v, chrono::steady_clock::time_point now) {
-    st.liveWantedUntil = now + chrono::seconds(kLiveWantedSec);
+// mouse (or none) becomes its focus. A browser idle past the limit (its
+// `idle`) is not watching: it keeps nothing wanted and drops out of the
+// width cap and the focus. Returns whether it counts as watching.
+bool touchLiveView(AppState& st, const LiveView& v, chrono::steady_clock::time_point now) {
     st.watchedUntil = now + chrono::seconds(kWatchedSec);
+    if (v.idle >= 0) {
+        auto& in = st.liveInput;
+        for (auto it = in.begin(); it != in.end();) {   // long gone (or long idle) browsers
+            if (now - it->second > chrono::seconds(g_liveIdleSec + 60)) it = in.erase(it);
+            else ++it;
+        }
+        auto at = now - chrono::duration_cast<chrono::steady_clock::duration>(chrono::duration<double>(v.idle));
+        if (in.count(v.viewer) || in.size() < kMaxLiveViewers) in[v.viewer] = at;
+    }
+    if (liveViewerIdle(st, v.viewer, now)) {
+        st.liveViewers.erase(v.viewer);
+        st.liveFocus.erase(v.viewer);
+        return false;
+    }
+    st.liveWantedUntil = now + chrono::seconds(kLiveWantedSec);
     auto& vs = st.liveViewers;
     for (auto it = vs.begin(); it != vs.end();) {
         if (now >= it->second.until) it = vs.erase(it);
@@ -2373,13 +2463,20 @@ void touchLiveView(AppState& st, const LiveView& v, chrono::steady_clock::time_p
     } else if (fs.size() < kMaxLiveViewers) {
         fs[v.viewer] = AppState::LiveFocus{v.fx, v.fy, v.fw, now, now};
     }
+    return true;
 }
 
 // An open stream (g_appsMutex held): like a poll that repeats what the
 // browser said last, so the stream alone keeps it watching. Its width entry
 // and its mouse position (from /view) stay fresh; one that lapsed meanwhile
-// comes back with the width the stream opened with.
-void keepLiveStream(AppState& st, const string& viewer, int openW, chrono::steady_clock::time_point now) {
+// comes back with the width the stream opened with. Returns false once the
+// browser is idle past the limit (the stream then ends).
+bool keepLiveStream(AppState& st, const string& viewer, int openW, chrono::steady_clock::time_point now) {
+    if (liveViewerIdle(st, viewer, now)) {
+        st.liveViewers.erase(viewer);
+        st.liveFocus.erase(viewer);
+        return false;
+    }
     st.liveWantedUntil = now + chrono::seconds(kLiveWantedSec);
     st.watchedUntil = now + chrono::seconds(kWatchedSec);
     auto until = now + chrono::seconds(kLiveWantedSec);
@@ -2388,6 +2485,7 @@ void keepLiveStream(AppState& st, const string& viewer, int openW, chrono::stead
     if (auto f = st.liveFocus.find(viewer); f != st.liveFocus.end() &&
         now - f->second.seen <= chrono::milliseconds(kLiveFocusMs))
         f->second.seen = now;
+    return true;
 }
 
 // Format an agent-relay reply as an MCP result. The agent folds app image
@@ -3175,6 +3273,20 @@ R"HTML(  .chip { background: #242832; border: 1px solid #323844; border-radius: 
   #dLiveWrap.expanded #dLiveBar > #dLiveStatus, #dLiveWrap.expanded #dLiveBar > .glabel { pointer-events: none; }
   #dLiveWrap.expanded #dLiveStage { height: 100%; aspect-ratio: auto; max-height: none; border-radius: 0; }
   #dLiveStage.ctl { outline: 2px solid #55402c; outline-offset: -2px; }
+  /* The live mode switch (Speed / Balanced / Detail) and who picked it. */
+  #dLiveModes { display: inline-flex; border: 1px solid #323844; border-radius: 5px; overflow: hidden; flex: none; }
+  #dLiveModes[hidden], #dLiveModeBy[hidden] { display: none; }
+  #dLiveModes button { background: none; color: #7d838e; border: 0; font-size: 12px;
+                       padding: 3px 9px; cursor: pointer; }
+  #dLiveModes button + button { border-left: 1px solid #323844; }
+  #dLiveModes button:hover { color: #d4d7dd; }
+  #dLiveModes button.on { background: #2c405a; color: #cfe6ff; }
+  #dLiveModeBy { color: #5d636e; font-size: 11px; white-space: nowrap; }
+  /* Paused after the idle limit: over the frame, a click resumes. */
+  #dLivePaused { position: absolute; inset: 0; z-index: 3; display: flex; align-items: center;
+                 justify-content: center; text-align: center; padding: 16px;
+                 background: rgba(8,9,12,.78); color: #d4d7dd; font-size: 14px; cursor: pointer; }
+  #dLivePaused[hidden] { display: none; }
 )HTML"
 R"HTML(
   /* ---- wall tabs (per-group filtering) ---- */
@@ -3435,13 +3547,17 @@ R"HTML(
       <div id="dLiveWrap" hidden>
         <div id="dLiveBar">
           <span class="glabel">live view</span>
+          <span id="dLiveModes" hidden title="one live mode per app, for everyone watching: the last pick wins">
+            <button data-mode="speed" title="Speed: smooth motion. Up to 30 fps (the app's own fps if lower), at most 1280 px; width and quality go down first on a slow link">Speed</button><button data-mode="balanced" title="Balanced (default): up to 1920 px; on a slow link the frame rate goes down to 10 fps before the width does">Balanced</button><button data-mode="detail" title="Detail: the app's window at its own size, quality 80; the frame rate is what the link carries">Detail</button>
+          </span>
+          <span id="dLiveModeBy" hidden></span>
           <label id="dCtlToggle" hidden><input type="checkbox" id="dCtl"> control</label>
           <span id="dLiveStatus">waiting for stream...</span>
           <button id="dLiveExpand" title="show the live view over the whole window (Esc returns)">expand</button>
           <button id="dLiveFull" title="fill the screen (wall monitor, projector)" hidden>fullscreen</button>
           <button id="dLiveClose">close</button>
         </div>
-        <div id="dLiveStage"><img id="dLiveImg" alt="" draggable="false" tabindex="0"><img id="dLiveCrop" alt="" hidden></div>
+        <div id="dLiveStage"><img id="dLiveImg" alt="" draggable="false" tabindex="0"><img id="dLiveCrop" alt="" hidden><div id="dLivePaused" hidden></div></div>
       </div>
       <div id="dThumbWrap"><img hidden></div>
       <div id="dScrubWrap" hidden>
@@ -3560,6 +3676,7 @@ document.getElementById('logoutBtn').addEventListener('click', async () => {
 // cannot use anyway.
 function applyRole(me) {
   if (Array.isArray(me.commands)) allowedCmds = me.commands;
+  if (me.liveIdleSec > 0) liveIdleSec = me.liveIdleSec;   // serve --live-idle-minutes
   // Open mode: admin already true, gear stays visible (server still enforces
   // rank 3 on every admin endpoint regardless of what the UI shows).
   if (!me.open) {
@@ -4344,6 +4461,8 @@ function startLiveView() {
   liveChangedAt = Date.now();   // the first frames were sized before we asked
   liveShown = [];
   liveStreamRetryAt = 0;
+  liveLastInput = Date.now();
+  setLivePaused(false);
   if (liveWatch) clearInterval(liveWatch);
   liveWatch = setInterval(liveTick, 50);
   openLiveStream();
@@ -4357,6 +4476,8 @@ function stopLiveView() {
   livePollGen++;
   closeLiveStream();
   liveMode = '';
+  setLivePaused(false);
+  showLiveViewMode(null);
   document.getElementById('dLiveBtn').classList.remove('on');
   document.getElementById('dLiveWrap').hidden = true;
   liveDown = null;
@@ -4401,6 +4522,7 @@ function liveWant() { return Math.max(320, Math.min(liveCap, liveShowPx())); }
 
 // One fetch measured: step liveCap down or up.
 function liveAdapt(dlMs, frameW) {
+  if (liveDetail()) { liveCap = Infinity; liveSlow = liveFast = 0; return; }   // the width is not given up
   const w = liveWant(), now = Date.now();
   if (now - liveChangedAt < 3000) { liveSlow = liveFast = 0; return; }   // frames sized before the change
   liveSlow = dlMs > 200 ? liveSlow + 1 : 0;
@@ -4433,6 +4555,7 @@ function liveAdapt(dlMs, frameW) {
 //     under half the time even with one step wider frames (busy × scale²)
 //   - nothing moves for 3 s after a change (5 s before the next step up)
 function liveStreamAdapt(win, frameW) {
+  if (liveDetail()) { liveCap = Infinity; liveSlow = liveFast = 0; return; }
   const w = liveWant(), now = Date.now();
   if (now - liveChangedAt < 3000) { liveSlow = liveFast = 0; return; }
   const made = win.frames + win.skipped;
@@ -4493,13 +4616,15 @@ function showLiveFrame(f) {
     liveShown.push(now);
     while (liveShown.length && now - liveShown[0] > 1000) liveShown.shift();
     if (f.done) f.done(img, true);
+    if (livePaused) { next(); return; }
     const st = document.getElementById('dLiveStatus');
     st.textContent = (liveMode === 'stream' ? 'streaming' : 'polling') + ' · ' + img.naturalWidth + ' px · ' +
                      liveShown.length + ' fps';
     st.dataset.mode = liveMode;
     st.dataset.fps = liveShown.length;
     st.title = 'frame ' + img.naturalWidth + '×' + img.naturalHeight + ' px' +
-               (f.step !== null && f.step !== undefined ? ', venue step ' + f.step + ' of 0-5' : '') +
+               (f.step !== null && f.step !== undefined ? ', venue step ' + f.step : '') +
+               (liveViewModeCur ? ', mode ' + liveViewModeCur.mode : '') +
                '; this browser asks for ≤ ' + liveWant() + ' px (' + f.info + ')' +
                (liveMode === 'poll' && liveFallbackWhy ? '; polling: ' + liveFallbackWhy : '') +
                (f.crop ? '; full-resolution crop ' + f.crop.w + '×' + f.crop.h + ' px at the mouse' : '');
@@ -4531,8 +4656,12 @@ async function pollLiveFrame() {
                             (fw > 0 ? '&fw=' + fw : '') : '';
   try {
     const r = await fetch('/api/live/' + encodeURIComponent(id) + '?w=' + w + '&v=' + liveViewer + hover +
-                          '&s=' + Date.now(), { signal: ctl.signal, cache: 'no-store' });
+                          '&idle=' + Math.round(liveIdleNow()) + '&s=' + Date.now(),
+                          { signal: ctl.signal, cache: 'no-store' });
     const t1 = performance.now();
+    if (r.status === 409) { if (gen === livePollGen) pauseLive(); return; }   // the server: idle
+    const m = r.headers.get('X-Live-Mode');
+    if (m) showLiveViewMode({ mode: m, by: liveDecode(r.headers.get('X-Live-Mode-By') || '') });
     if (r.ok) {   // 404 until the first frame lands
       step = r.headers.get('X-Live-Step');
       blob = await r.blob();
@@ -4580,7 +4709,7 @@ let liveWatch = null;        // the 50 ms timer: /view, the watchdog, the window
 let liveViewSent = { key: '', at: 0, busy: false };
 
 function openLiveStream() {
-  if (!liveOn || !detailId) return;
+  if (!liveOn || !detailId || livePaused) return;
   closeLiveStream();
   livePollGen++;
   liveMode = 'stream';
@@ -4602,7 +4731,7 @@ function closeLiveStream() {
 // stream up again when shown. The venue stops streaming meanwhile if no one
 // else watches.
 document.addEventListener('visibilitychange', () => {
-  if (!liveOn) return;
+  if (!liveOn || livePaused) return;
   if (document.hidden) {
     closeLiveStream();
     if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
@@ -4615,6 +4744,7 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 function liveFallback(why) {
+  if (livePaused) return;
   closeLiveStream();
   if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
   if (liveAbort) { liveAbort.abort(); liveAbort = null; }
@@ -4628,10 +4758,11 @@ function liveFallback(why) {
 async function readLiveStream(s, id) {
   let r = null;
   try {
-    r = await fetch('/api/live/' + encodeURIComponent(id) + '/stream?w=' + liveWant() + '&v=' + liveViewer,
-                    { signal: s.ctl.signal, cache: 'no-store' });
+    r = await fetch('/api/live/' + encodeURIComponent(id) + '/stream?w=' + liveWant() + '&v=' + liveViewer +
+                    '&idle=' + Math.round(liveIdleNow()), { signal: s.ctl.signal, cache: 'no-store' });
   } catch (e) {}
   if (liveStream !== s) return;
+  if (r && r.status === 409) { pauseLive(); return; }   // the server: this browser is idle
   if (!r || !r.ok || !r.body) {
     if (r && r.status === 401) { liveFallback('sign in'); return; }
     liveFallback(r ? (r.status === 503 ? 'the server has no stream free' : 'stream HTTP ' + r.status) : 'stream failed');
@@ -4702,23 +4833,32 @@ async function readLiveStream(s, id) {
   if (!liveOn || detailId !== id) return;
   // The server ends a stream now and then (it was open long, or no frames
   // came): open the next one at once if frames were coming, else poll.
-  if (s.frames > 0 && Date.now() - s.lastAt < 3000) openLiveStream();
+  if (livePaused) return;
+  if (s.frames > 0 && Date.now() - s.lastAt < liveStallMs()) openLiveStream();
   else liveFallback('the stream ended');
 }
 
 // Records queueing up (where serve has no TCP_NOTSENT_LOWAT, the kernel can
-// hold seconds of them for a slow link): a record's age, now - t, beyond the
-// smallest seen on this stream (the clocks' skew cancels out) by over
-// kLiveBacklogMs. Reopening the stream drops the queue; w goes a step down.
+// hold seconds of them for a slow link): a record's age when its first byte
+// came (now - its time on the wire, linkMs - t, so a large frame's own
+// download does not count) beyond the smallest seen on this stream (the
+// clocks' skew cancels out) by over kLiveBacklogMs. Reopening the stream
+// drops the queue (the record that came whole is shown first); w goes a step
+// down (not in detail).
 const kLiveBacklogMs = 1000;
 let liveReopens = 0;
 function liveStreamFrame(s, hdr, blob, crop, bytes, linkMs) {
   const w = s.win;
+  const kbs = Math.round(w.lastKBs || 0);
+  const frame = { blob, crop, step: hdr.step, seq: hdr.seq, t: hdr.t,
+                  info: 'stream ' + kbs + ' KB/s, ' + Math.round(blob.size / 1024) + ' KB a frame',
+                  done: (img, ok) => { if (ok) w.frameW = img.naturalWidth; } };
   if (hdr.t > 0) {
-    const age = Date.now() - hdr.t;
+    const age = Date.now() - linkMs - hdr.t;
     s.minAge = Math.min(s.minAge ?? age, age);
     if (age - s.minAge > kLiveBacklogMs) {
-      const down = kLiveLadder.find(x => x < liveWant());
+      showLiveFrame(frame);
+      const down = liveDetail() ? null : kLiveLadder.find(x => x < liveWant());
       if (down) liveCap = down;
       liveChangedAt = Date.now();
       liveReopens++;
@@ -4733,22 +4873,21 @@ function liveStreamFrame(s, hdr, blob, crop, bytes, linkMs) {
   w.frames++;
   w.bytes += bytes;
   w.linkMs += linkMs;
-  const kbs = Math.round(w.lastKBs || 0);
-  showLiveFrame({ blob, crop, step: hdr.step, seq: hdr.seq, t: hdr.t,
-                  info: 'stream ' + kbs + ' KB/s, ' + Math.round(blob.size / 1024) + ' KB a frame',
-                  done: (img, ok) => { if (ok) w.frameW = img.naturalWidth; } });
+  showLiveFrame(frame);
 }
 
 // Every 50 ms while the live view is open: on the stream, tell the server
 // about w and the mouse (/view), watch for a stalled stream, and once a
 // second adapt w from the frames that came.
 function liveTick() {
-  if (!liveOn) return;
+  if (!liveOn || livePaused) return;
+  // No input for the idle limit: stop (expanded and fullscreen too).
+  if (liveIdleNow() > liveIdleSec) { pauseLive(); return; }
   const s = liveStream;
   if (liveMode !== 'stream' || !s) return;
   const now = Date.now();
-  if (now - (s.frames ? s.lastAt : s.opened) > (s.frames ? 3000 : 5000)) {
-    liveFallback(s.frames ? 'no frame for 3 s' : 'no frame on the stream');
+  if (now - (s.frames ? s.lastAt : s.opened) > (s.frames ? liveStallMs() : Math.max(5000, liveStallMs()))) {
+    liveFallback(s.frames ? 'no frame for ' + liveStallMs() / 1000 + ' s' : 'no frame on the stream');
     return;
   }
   const w = s.win, t = performance.now();
@@ -4773,9 +4912,10 @@ function sendLiveView() {
   if (liveViewSent.busy || (key === liveViewSent.key && now - liveViewSent.at < 1000)) return;
   liveViewSent = { key, at: now, busy: true };
   const sent = liveViewSent;
-  fetch('/api/live/' + encodeURIComponent(id) + '/view', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: key, cache: 'no-store'
-  }).catch(() => {}).finally(() => { sent.busy = false; });
+  // idle (seconds since the last input) rides along but is not part of the
+  // key: it changes every second by itself.
+  v.idle = Math.round(liveIdleNow());
+  postLiveView(id, v).finally(() => { sent.busy = false; });
 }
 
 function ctlOn() { return document.getElementById('dCtl').checked; }
@@ -4798,6 +4938,104 @@ function liveToApp(e) {
   const x = Math.max(0, Math.min(aw - 1, Math.round((e.clientX - r.left) / r.width * aw)));
   const y = Math.max(0, Math.min(ah - 1, Math.round((e.clientY - r.top) / r.height * ah)));
   return { x, y };
+}
+
+)HTML"
+R"HTML(// ---- live modes and the idle pause ----
+// One live mode per app (serve keeps it; the last pick wins, for everyone
+// watching): speed, balanced (default) or detail. The switch picks it through
+// POST /view {mode}; every /view reply (and a poll's X-Live-Mode headers)
+// says the mode now and who picked it. A server before the modes replies 204
+// and sends no headers: the switch stays hidden.
+//
+// No input (mouse, click, key, scroll, touch) on this page for serve's idle
+// limit (--live-idle-minutes, /api/me liveIdleSec) pauses the live view, in
+// the expanded view and fullscreen too: the stream or the polls stop and the
+// frame says so until a click. /view, the stream and the poll carry the
+// seconds since the last input (idle), so serve stops counting this browser
+// as watching by then too (and answers 409 when it already does).
+let liveIdleSec = 300;
+let liveLastInput = Date.now();
+let livePaused = false;
+let liveViewModeCur = null;   // { mode, by } as serve said last (null = not said)
+for (const ev of ['mousemove', 'mousedown', 'click', 'keydown', 'wheel', 'scroll', 'touchstart', 'pointerdown'])
+  window.addEventListener(ev, () => { liveLastInput = Date.now(); }, { capture: true, passive: true });
+function liveIdleNow() { return Math.max(0, (Date.now() - liveLastInput) / 1000); }
+function liveDetail() { return !!liveViewModeCur && liveViewModeCur.mode === 'detail'; }
+// Detail frames are large and come as fast as the link carries them: wait
+// longer before taking a quiet stream for a broken one.
+function liveStallMs() { return liveDetail() ? 15000 : 3000; }
+function liveDecode(x) { try { return decodeURIComponent(x); } catch (e) { return x; } }
+function liveIdleText(sec) { return sec % 60 === 0 ? sec / 60 + ' min' : sec + ' s'; }
+
+function setLivePaused(on) {
+  livePaused = on;
+  const p = document.getElementById('dLivePaused');
+  p.hidden = !on;
+  if (on) p.textContent = 'Paused after ' + liveIdleText(liveIdleSec) + ' without input. Click to resume.';
+}
+function pauseLive() {
+  if (!liveOn || livePaused) return;
+  setLivePaused(true);
+  closeLiveStream();
+  if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+  if (liveAbort) { liveAbort.abort(); liveAbort = null; }
+  livePollGen++;
+  liveMode = 'paused';
+  liveHover = null;
+  setLiveCrop(null);
+  const st = document.getElementById('dLiveStatus');
+  st.textContent = 'paused (no input)';
+  st.dataset.mode = 'paused';
+}
+function resumeLive() {
+  if (!liveOn || !livePaused) return;
+  liveLastInput = Date.now();
+  setLivePaused(false);
+  liveStreamRetryAt = 0;
+  liveChangedAt = Date.now();
+  document.getElementById('dLiveStatus').textContent = 'waiting for stream...';
+  if (document.hidden) liveMode = 'hidden';   // opened again when the tab is shown
+  else openLiveStream();
+}
+document.getElementById('dLivePaused').addEventListener('click', e => {
+  e.stopPropagation();
+  resumeLive();
+});
+
+// POST /view; a reply with the mode updates the switch.
+function postLiveView(id, v) {
+  return fetch('/api/live/' + encodeURIComponent(id) + '/view', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(v), cache: 'no-store'
+  }).then(r => r.status === 200 ? r.json() : null).then(j => {
+    if (j && j.mode && id === detailId && liveOn) showLiveViewMode(j);
+    return j;
+  }).catch(() => null);
+}
+function showLiveViewMode(m) {
+  const was = liveViewModeCur ? liveViewModeCur.mode : '';
+  liveViewModeCur = m ? { mode: m.mode, by: m.by || '' } : null;
+  const box = document.getElementById('dLiveModes'), by = document.getElementById('dLiveModeBy');
+  box.hidden = by.hidden = !m;
+  if (!m) return;
+  for (const b of box.querySelectorAll('button')) b.classList.toggle('on', b.dataset.mode === m.mode);
+  by.textContent = m.by ? 'by ' + m.by : 'default';
+  by.title = m.by ? m.mode + ' picked by ' + m.by + (m.atMs ? ' at ' + new Date(m.atMs).toLocaleTimeString() : '')
+                  : 'nobody picked a mode: balanced';
+  // Into detail: no link step-down of w (the venue sends the window at its own size anyway).
+  if (m.mode === 'detail' && was !== 'detail') { liveCap = Infinity; liveSlow = liveFast = 0; }
+}
+for (const b of document.querySelectorAll('#dLiveModes button')) {
+  b.addEventListener('click', () => {
+    if (!liveOn || !detailId) return;
+    // A click: input. While paused it resumes the view too (a click is what
+    // resumes), so the idle 0 below is true and the stream comes back.
+    liveLastInput = Date.now();
+    if (livePaused) resumeLive();
+    const v = { w: liveWant(), v: liveViewer, idle: 0, mode: b.dataset.mode };
+    if (liveHover) { v.fx = +liveHover.fx.toFixed(4); v.fy = +liveHover.fy.toFixed(4); }
+    postLiveView(detailId, v);
+  });
 }
 
 )HTML"
@@ -6238,7 +6476,8 @@ int cmdServe(const vector<string>& args) {
         // commands: the command groups this server sends (--allow-commands);
         // the dashboard hides the controls of the others.
         if (!token::operatorsEnabled(d)) {
-            res.set_content(Json({{"open", true}, {"commands", allowedGroupsJson()}}).dump(),
+            res.set_content(Json({{"open", true}, {"commands", allowedGroupsJson()},
+                                  {"liveIdleSec", g_liveIdleSec}}).dump(),
                             "application/json");
             return;
         }
@@ -6249,7 +6488,7 @@ int cmdServe(const vector<string>& args) {
             return;
         }
         Json me = {{"open", false}, {"name", op->name}, {"role", op->role},
-                   {"commands", allowedGroupsJson()}};
+                   {"commands", allowedGroupsJson()}, {"liveIdleSec", g_liveIdleSec}};
         // Viewing through a share overlay? Say so, and whether a real login is
         // waiting underneath (drives the "shared view — exit" capsule).
         string sh = cookieNamed(req, "abshare");
@@ -7415,16 +7654,19 @@ int cmdServe(const vector<string>& args) {
         LiveView v = parseLiveView(queryParam(req), req.remote_addr);
         auto now = chrono::steady_clock::now();
         shared_ptr<const vector<unsigned char>> frame, crop;
-        string cropRect;
+        string cropRect, mode, modeBy;
         uint64_t seq = 0;
         int step = -1;
+        bool idle = false;
         {
             lock_guard<mutex> lock(g_appsMutex);
             auto it = g_apps.find(id);
             if (it != g_apps.end()) {
                 auto& st = it->second;
-                touchLiveView(st, v, now);
-                if (st.liveFrame && now - st.liveAt <= chrono::seconds(5)) {
+                mode = liveModeNow(st, now);   // before this poll makes live wanted again
+                modeBy = st.liveModeBy;
+                idle = !touchLiveView(st, v, now);
+                if (!idle && st.liveFrame && now - st.liveAt <= chrono::seconds(5)) {
                     frame = st.liveFrame;   // a reference; the send copies outside the lock
                     seq = st.liveSeq;
                     step = st.liveStep;
@@ -7436,6 +7678,15 @@ int cmdServe(const vector<string>& args) {
                     }
                 }
             }
+        }
+        if (idle) {
+            res.status = 409;
+            res.set_content("this browser has had no input for the idle limit (--live-idle-minutes)", "text/plain");
+            return;
+        }
+        if (!mode.empty()) {
+            res.set_header("X-Live-Mode", mode);
+            if (!modeBy.empty()) res.set_header("X-Live-Mode-By", pctEncode(modeBy));
         }
         if (!frame) {
             res.status = 404;
@@ -7497,7 +7748,14 @@ int cmdServe(const vector<string>& args) {
                 res.set_content("unknown app", "text/plain");
                 return;
             }
-            touchLiveView(it->second, v, chrono::steady_clock::now());
+            liveModeNow(it->second, chrono::steady_clock::now());   // a lapsed pick goes first
+            if (!touchLiveView(it->second, v, chrono::steady_clock::now())) {
+                --g_liveStreams;
+                res.status = 409;
+                res.set_content("this browser has had no input for the idle limit (--live-idle-minutes)",
+                                "text/plain");
+                return;
+            }
         }
         res.set_header("Cache-Control", "no-store");
         res.set_header("X-Accel-Buffering", "no");    // proxies: pass each record on at once
@@ -7545,7 +7803,10 @@ int cmdServe(const vector<string>& args) {
                             return true;
                         }
                         auto& st = it->second;
-                        keepLiveStream(st, viewer, openW, now);
+                        if (!keepLiveStream(st, viewer, openW, now)) {   // its browser went idle
+                            sink.done();
+                            return true;
+                        }
                         if (st.liveSeq != ss->sent && st.liveFrame && now - st.liveAt <= chrono::seconds(5)) {
                             frame = st.liveFrame;   // a reference; written outside the lock
                             seq = st.liveSeq;
@@ -7593,10 +7854,16 @@ int cmdServe(const vector<string>& args) {
     });
 
     // A streaming browser's word about its view (the stream's request cannot
-    // change once open): JSON {w, v, fx, fy, fw}, read like the poll's query
-    // (fx/fy absent = the mouse is not over the frame). The dashboard sends
-    // it when they change (at most 20 a second) and at least once a second.
-    svr.Post(R"(/api/live/([^/]+)/view)", [liveRefused](const httplib::Request& req, httplib::Response& res) {
+    // change once open): JSON {w, v, fx, fy, fw, idle, mode}, read like the
+    // poll's query (fx/fy absent = the mouse is not over the frame). The
+    // dashboard sends it when they change (at most 20 a second) and at least
+    // once a second. idle: seconds since its last input. mode (speed |
+    // balanced | detail) picks the app's live mode for everyone watching:
+    // the last pick wins. The reply says the mode now:
+    //   {"mode", "by" (operator, "" = the default), "atMs" (0 = the default),
+    //    "watching" (false = this browser is idle past the limit), "idleSec"}
+    svr.Post(R"(/api/live/([^/]+)/view)", [liveRefused, currentOp](const httplib::Request& req,
+                                                                   httplib::Response& res) {
         string id = req.matches[1];
         if (liveRefused(req, res, id)) return;
         if (!requireJson(req, res)) return;
@@ -7607,6 +7874,18 @@ int cmdServe(const vector<string>& args) {
             const Json& x = body[k];
             return x.is_string() ? x.get<string>() : x.dump();
         }, req.remote_addr);
+        string mode = jsafe::str(body, "mode");
+        if (body.contains("mode") && mode != "speed" && mode != "balanced" && mode != "detail") {
+            res.status = 400;
+            res.set_content("mode must be speed, balanced or detail", "text/plain");
+            return;
+        }
+        string by;
+        if (!mode.empty()) {
+            auto op = currentOp(req);   // read before the lock (the token registry is on disk)
+            by = op ? op->name : string("open");
+        }
+        Json reply;
         {
             lock_guard<mutex> lock(g_appsMutex);
             auto it = g_apps.find(id);
@@ -7615,9 +7894,22 @@ int cmdServe(const vector<string>& args) {
                 res.set_content("unknown app", "text/plain");
                 return;
             }
-            touchLiveView(it->second, v, chrono::steady_clock::now());
+            auto& st = it->second;
+            auto now = chrono::steady_clock::now();
+            liveModeNow(st, now);   // a lapsed pick goes before this /view makes live wanted again
+            bool watching = touchLiveView(st, v, now);
+            if (!mode.empty()) {
+                st.liveMode = mode;
+                st.liveModeBy = by;
+                st.liveModeAt = now;
+                st.liveModeAtMs = nowUnixMs();
+            }
+            reply = {{"mode", liveModeNow(st, now)}, {"by", st.liveModeBy}, {"atMs", st.liveModeAtMs},
+                     {"watching", watching}, {"idleSec", g_liveIdleSec}};
         }
-        res.status = 204;
+        if (!mode.empty())
+            logNotice("anchorbolt") << "live view of " << id << ": mode " << mode << " (by " << by << ")";
+        res.set_content(dumpSafeS(reply), "application/json");
     });
 
     // What every venue request (control poll, live frame) gets back: the
@@ -7628,11 +7920,16 @@ int cmdServe(const vector<string>& args) {
     // width a watching browser asked for. Within it the venue picks its own
     // step by its uplink. width/quality are the fixed setting 0.10.0 venues
     // stream at (they do not know maxWidth). fps is the most a venue sends:
-    // 30 for a venue whose frames carry its step (it caps the small steps at
-    // 15 itself; a 0.10.x venue with the ladder takes 15 at most), else 10.
+    // 30 for a venue whose frames carry its step (its mode's step may cap it
+    // lower; a 0.10.x venue with the ladder takes 15 at most), else 10.
+    // mode is the app's live mode (liveModeNow); maxWidthSet (--live-max-width
+    // given) and serverMaxWidth (its value, without the browsers' w) are for
+    // detail, which is held to neither serve's default cap nor the browsers'
+    // w. A venue before the modes ignores all three.
     auto venueReply = [](const string& id, Json cmds) {
         bool live = false, watched = false;
         int maxWidth = g_liveMaxWidth;
+        string mode = "balanced";
         const AppState::LiveFocus* focus = nullptr;
         double fx = 0, fy = 0;
         int fw = 0;
@@ -7652,6 +7949,7 @@ int cmdServe(const vector<string>& args) {
                 watched = now < it->second.watchedUntil;
                 for (auto& [key, v] : it->second.liveViewers)
                     if (now < v.until) maxWidth = min(maxWidth, v.w);
+                mode = liveModeNow(it->second, now);
                 for (auto& [key, f] : it->second.liveFocus)
                     if (now - f.seen <= chrono::milliseconds(kLiveFocusMs) && (!focus || f.moved > focus->moved))
                         focus = &f;
@@ -7662,7 +7960,8 @@ int cmdServe(const vector<string>& args) {
                   {"pollMs", watched ? control::kFastPollMs : control::kIdlePollMs}};
         if (live) {
             r["live"] = {{"fps", fps}, {"width", min(960, maxWidth)}, {"quality", 60},
-                         {"maxWidth", maxWidth}};
+                         {"maxWidth", maxWidth}, {"mode", mode}, {"maxWidthSet", g_liveMaxWidthSet},
+                         {"serverMaxWidth", g_liveMaxWidth}};
             // A browser's mouse over the frame: the venue adds a crop there.
             // w: that browser's shown width (device px), when it said one.
             if (focus) {
@@ -7848,6 +8147,12 @@ int cmdServe(const vector<string>& args) {
     g_autoApprove = opt.autoApprove;
     g_notifyWithinSec = opt.notifyWithinSec;
     g_liveMaxWidth = opt.liveMaxWidth;
+    g_liveMaxWidthSet = opt.liveMaxWidthSet;
+    g_liveIdleSec = opt.liveIdleMinutes * 60;
+    if (const char* v = getenv("ANCHORBOLT_TEST_LIVE_IDLE_SEC"); v && atoi(v) > 0)
+        g_liveIdleSec = min(atoi(v), 3600);
+    if (const char* v = getenv("ANCHORBOLT_TEST_LIVE_MODE_RESET_SEC"); v && atoi(v) > 0)
+        g_liveModeResetSec = min(atoi(v), 86400);
     g_rdLinks = opt.remoteDesktopLinks;
     g_approvalTtlSec = opt.approvalTtlSec;
     // Runtime pointer for CLI verbs (token, approvals): where the live serve
@@ -8002,6 +8307,9 @@ int cmdServe(const vector<string>& args) {
     if (opt.liveMaxWidth != control::kLiveDefaultMaxWidth)
         logNotice("anchorbolt") << "live view frames at most " << opt.liveMaxWidth
                                 << " px wide (--live-max-width)";
+    if (g_liveIdleSec != 5 * 60)
+        logNotice("anchorbolt") << "live view stops for a browser after " << g_liveIdleSec
+                                << " s without input (--live-idle-minutes)";
     if (!opt.remoteDesktopLinks)
         logNotice("anchorbolt") << "remote desktop IDs and links are not shown on the dashboard"
                                    " (--remote-desktop-links off)";

@@ -283,6 +283,19 @@ Now the detail view has a **Live** button. Click it to watch the screen; toggle
 
 ![Live view with remote control](images/live.png)
 
+The live bar's **Speed / Balanced / Detail** switch picks what a slow link
+gives up first: Speed holds the frame rate (up to 30 fps, at most 1280 px),
+Balanced (the default) holds the width (up to 1920 px, down to 10 fps), and
+Detail sends the app's window at its own size at whatever frame rate the link
+carries. One mode per app, the same for everyone watching: the last pick wins,
+and the bar says who picked it. Live view stops by itself after 5 minutes
+without input on the dashboard ("Paused ... Click to resume."), to spare the
+bandwidth.
+
+> Server flags for live view: `serve --live-max-width <px>` (320–3840, default
+> 1920) caps the frame width; Detail keeps only a width given here.
+> `serve --live-idle-minutes <n>` (1–60, default 5) sets the idle stop.
+
 Remote control needs the operator role (server side) and an app that opted in
 with `mcp::setToolLevel(mcp::ToolLevel::Control)` — that's the whole gate, no venue-side
 flag. The control toggle only appears when the app exposes input tools.

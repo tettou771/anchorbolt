@@ -163,8 +163,10 @@ string g_rebootBy;
 atomic<bool> g_updateVerify{false};      // next app run must prove the update
 // The app as the supervision loop sees it, for the live view's crop: a
 // counter bumped per launch, and the window size (points) from health.
+// The app's frame rate from health too: the speed mode's fps target.
 atomic<uint64_t> g_appLaunch{0};
 atomic<int> g_appWinW{0}, g_appWinH{0};
+atomic<int> g_appFps{0};   // 0 = not known
 void onSignal(int) { g_stop = true; }
 
 // Sleep in small slices so SIGINT stays responsive.
@@ -3139,21 +3141,64 @@ int64_t machineUptimeSec() {
 #endif
 }
 
+// The live view's mode (the server's live.mode; who picks it is the server's
+// business): what to give up first when the link is short.
+//   speed     fps first: the target is 30, or the app's own fps from health
+//             when lower; width (at most 1280) and quality step down to hold
+//             it, and only at the bottom step does the frame rate fall
+//   balanced  the default: 30 fps at the full width (at most 1920), down to
+//             20, 15 and 10 fps before the width steps down; 10 fps is held
+//             down to the bottom step
+//   detail    the frame is never scaled down below the cap (the window's own
+//             px; the cap ignores serve's default --live-max-width but keeps
+//             one set explicitly), quality 80, and the frame rate is what the
+//             link carries: a frame is captured only when an upload slot is
+//             free for it
+//   legacy    a server before the modes (no live.mode): the six steps below
+//             with 15 fps at the small ones, as before
+enum class LiveMode { Legacy, Speed, Balanced, Detail };
+
+inline const char* liveModeName(LiveMode m) {
+    switch (m) {
+        case LiveMode::Speed: return "speed";
+        case LiveMode::Balanced: return "balanced";
+        case LiveMode::Detail: return "detail";
+        default: return "legacy";
+    }
+}
+// The server's live.mode: absent = an older server (legacy); a name this
+// venue does not know (a later server) = balanced, the server's default.
+inline LiveMode parseLiveMode(const Json& live) {
+    if (!live.contains("mode")) return LiveMode::Legacy;
+    string m = jsafe::str(live, "mode");
+    if (m == "speed") return LiveMode::Speed;
+    if (m == "detail") return LiveMode::Detail;
+    return LiveMode::Balanced;
+}
+
 // The live view's step ladder: frame width, JPEG quality and frame rate cap,
 // picked from the venue's own upload measurements (a browser's limit arrives
 // separately, as the server's live.maxWidth, and caps every step's width).
+// Each mode has its own steps (width 0 = the cap):
 //
-//   step  width                 quality   cropQuality (livecrop)   fps cap
-//   0     the cap (maxWidth)    75        80                       30
-//   1     1280                  70        80                       30
-//   2     960                   60        80                       30   (where a run starts: 0.10.0's fixed setting)
-//   3     640                   55        80                       15
-//   4     480                   50        65                       15
-//   5     320                   45        55                       15
+//   legacy  step  width   quality  cropQuality (livecrop)  fps cap
+//           0     cap     75       80                      30
+//           1     1280    70       80                      30
+//           2     960     60       80                      30   (start: 0.10.0's fixed setting)
+//           3     640     55       80                      15
+//           4     480     50       65                      15
+//           5     320     45       55                      15
+//   speed   0 cap 70 · 1 960 60 (start) · 2 640 55 · 3 480 50 · 4 320 45, all at 30 fps
+//           (cap = min(1280, maxWidth); crop quality as legacy's by width)
+//   balanced  0-3: the cap (min(1920, maxWidth)) at quality 75 and 30, 20,
+//           15 (start), 10 fps; 4 1280 70 · 5 960 60 · 6 640 55 · 7 480 50 ·
+//           8 320 45, all at 10 fps
+//   detail  one step: the cap, quality 80, crop quality 80, 30 fps at most
 //
-// The frame rate is the server's live.fps or the step's cap, whichever is
-// lower (an older server asks for 10). "The target fps" below is that rate at
-// the current step, so 15 fps at step 3 is not "too few".
+// The frame rate is the target (the server's live.fps; in speed also the
+// app's fps when lower) or the step's cap, whichever is lower (an older server
+// asks for 10). "The target fps" below is that rate at the current step, so
+// 15 fps at legacy step 3 is not "too few".
 //
 // Once a second, from that second's frames:
 //   - down one step when for 2 s in a row the frames' transfer took longer
@@ -3163,8 +3208,11 @@ int64_t machineUptimeSec() {
 //     captured frames found every upload slot busy
 //   - up one step after 10 s in a row with room to spare: no frame found all
 //     slots busy, the target fps reached the server, and the transfer took
-//     less than half the frame interval of the step above (from step 3 that
-//     is the 30 fps interval: going up doubles the rate too)
+//     less than half the frame interval of the step above (from legacy step 3
+//     that is the 30 fps interval: going up doubles the rate too). In the
+//     speed and balanced modes the transfer is first scaled by the step
+//     above's frame area and quality (a wider, finer frame takes longer;
+//     qualityBytes) and the limit is 3/4 of that interval
 //   - nothing moves for 5 s after a change or a (re)start
 // "Transfer" is the POST time minus the round trip, taken as the quickest
 // request of the last 5 s (control polls included, every 0.5 s while live),
@@ -3172,21 +3220,37 @@ int64_t machineUptimeSec() {
 // a round trip that grows (a route change) costs at most one step. A slow app (few frames captured, slots idle)
 // does not either: it would not get faster from a smaller frame.
 //
+// Each mode keeps its own step for this run: switching back resumes there.
+//
 // Not thread-safe: the command channel calls it with its mutex held.
 class LiveLadder {
 public:
     using Clock = chrono::steady_clock;
-    static constexpr int kCount = 6;
-    static constexpr int kStartStep = 2;
 
+    LiveMode mode() const { return mode_; }
     int step() const { return step_; }
+    int steps() const { return table().count; }
     int width(int cap) const { return width(step_, cap); }
-    int quality() const { return kSteps[step_].quality; }
-    int cropQuality() const { return kSteps[step_].cropQuality; }
-    // The frame rate at this step for the server's live.fps.
+    int quality() const { return table().steps[step_].quality; }
+    int cropQuality() const { return table().steps[step_].cropQuality; }
+    // The frame rate at this step for the target fps.
     int fps(int target) const { return fps(step_, target); }
     // The round trip floor of the last 5 s, ms (0 = none measured yet).
     double roundTripMs() const { return floorMs_; }
+
+    // Another mode: back to the step it had in this run. Returns a log line
+    // when the mode changed, else "".
+    string setMode(LiveMode m, Clock::time_point now, int target, int cap) {
+        if (m == mode_) return "";
+        saved_[(int)mode_] = step_;
+        LiveMode from = mode_;
+        mode_ = m;
+        step_ = saved_[(int)m];
+        restart(now);
+        return "live view: mode " + string(liveModeName(from)) + " -> " + liveModeName(m) + ", step " +
+               to_string(step_) + " (" + to_string(width(cap)) + " px, quality " + to_string(quality()) +
+               ", " + to_string(fps(target)) + " fps)";
+    }
 
     // A (re)start of the stream, or a capture backoff: measure afresh.
     void restart(Clock::time_point now) {
@@ -3209,7 +3273,7 @@ public:
     // Any request that reached the server (round trip floor).
     void roundTrip(double ms) { winMin_ = min(winMin_, ms); }
 
-    // Called often; decides once a second. target = the server's live.fps.
+    // Called often; decides once a second. target = the target fps (above).
     // Returns a log line when the step changed, else "".
     string tick(Clock::time_point now, int target, int cap) {
         double secs = chrono::duration<double>(now - winStart_).count();
@@ -3222,6 +3286,7 @@ public:
             for (auto& m : mins_) floorMs = min(floorMs, m.second);
         }
         floorMs_ = floorMs;
+        const int count = steps();
         const int rate = fps(target);
         double intervalMs = 1000.0 / max(1, rate);
         double upIntervalMs = step_ > 0 ? 1000.0 / max(1, fps(step_ - 1, target)) : intervalMs;
@@ -3229,8 +3294,19 @@ public:
         double xferMs = sent_ ? max(0.0, postMs_ / sent_ - floorMs) : 0;
         bool slow = sent_ > 0 && xferMs > intervalMs;
         bool starved = sentFps < 0.8 * rate && busy_;
-        bool roomy = captured_ > 0 && sent_ > 0 && !busy_ && sentFps >= 0.8 * rate &&
-                     xferMs < upIntervalMs / 2;
+        // Room for the step above: legacy as before; the modes scale the
+        // transfer by the step above's frame area first.
+        bool fits;
+        if (mode_ == LiveMode::Legacy || step_ == 0) {
+            fits = xferMs < upIntervalMs / 2;
+        } else {
+            // A frame's bytes go with its area and its quality: 960 q60 ->
+            // 1280 q70 is ~1.78 x 1.25.
+            double k = (double)width(step_ - 1, cap) / max(1, width(step_, cap));
+            double q = qualityBytes(table().steps[step_ - 1].quality) / qualityBytes(table().steps[step_].quality);
+            fits = xferMs * k * k * q < upIntervalMs * 0.75;
+        }
+        bool roomy = captured_ > 0 && sent_ > 0 && !busy_ && sentFps >= 0.8 * rate && fits;
         resetWindow(now);
         if (now < hold_) return "";
         slow_ = slow ? slow_ + 1 : 0;
@@ -3239,10 +3315,10 @@ public:
 
         char why[160];
         int to = step_;
-        if (slow_ >= kSlowSec && step_ < kCount - 1) {
+        if (slow_ >= kSlowSec && step_ < count - 1) {
             to = step_ + 1;
             snprintf(why, sizeof why, "transfer %.0f ms > frame interval %.0f ms", xferMs, intervalMs);
-        } else if (low_ >= kLowSec && step_ < kCount - 1) {
+        } else if (low_ >= kLowSec && step_ < count - 1) {
             to = step_ + 1;
             snprintf(why, sizeof why, "%.1f fps of %d for %d s, every upload slot busy",
                      sentFps, rate, kLowSec);
@@ -3253,7 +3329,8 @@ public:
         }
         if (to == step_) return "";
         string line = "live view: step " + to_string(step_) + " -> " + to_string(to) + " (" +
-                      to_string(width(to, cap)) + " px, quality " + to_string(kSteps[to].quality) +
+                      (mode_ == LiveMode::Legacy ? "" : string(liveModeName(mode_)) + ", ") +
+                      to_string(width(to, cap)) + " px, quality " + to_string(table().steps[to].quality) +
                       ", " + to_string(fps(to, target)) + " fps): " + why;
         step_ = to;
         restart(now);
@@ -3262,17 +3339,30 @@ public:
 
 private:
     struct Step { int width; int quality; int cropQuality; int fps; };   // width 0 = the cap
-    static constexpr Step kSteps[kCount] = {{0, 75, 80, 30},  {1280, 70, 80, 30}, {960, 60, 80, 30},
-                                            {640, 55, 80, 15}, {480, 50, 65, 15},  {320, 45, 55, 15}};
+    struct Table { const Step* steps; int count; int start; };
+    static constexpr Step kLegacy[] = {{0, 75, 80, 30},  {1280, 70, 80, 30}, {960, 60, 80, 30},
+                                       {640, 55, 80, 15}, {480, 50, 65, 15},  {320, 45, 55, 15}};
+    static constexpr Step kSpeed[] = {{0, 70, 80, 30},   {960, 60, 80, 30}, {640, 55, 80, 30},
+                                      {480, 50, 65, 30}, {320, 45, 55, 30}};
+    static constexpr Step kBalanced[] = {{0, 75, 80, 30},    {0, 75, 80, 20},   {0, 75, 80, 15},
+                                         {0, 75, 80, 10},    {1280, 70, 80, 10}, {960, 60, 80, 10},
+                                         {640, 55, 80, 10},  {480, 50, 65, 10}, {320, 45, 55, 10}};
+    static constexpr Step kDetail[] = {{0, 80, 80, 30}};
+    static constexpr Table kTables[4] = {{kLegacy, 6, 2}, {kSpeed, 5, 1}, {kBalanced, 9, 2}, {kDetail, 1, 0}};
     static constexpr auto kHold = chrono::seconds(5);
     static constexpr auto kFloorWindow = chrono::seconds(5);
     static constexpr int kSlowSec = 2, kLowSec = 3, kSpareSec = 10;
     static constexpr double kNone = 1e18;
 
-    static int width(int step, int cap) {
-        return kSteps[step].width == 0 ? cap : min(kSteps[step].width, cap);
+    const Table& table() const { return kTables[(int)mode_]; }
+    // A JPEG's bytes per pixel at quality q, relative: about 1 / (110 - q)
+    // over the qualities used here (q60 -> q70 ~1.25x, q70 -> q75 ~1.14x).
+    static double qualityBytes(int q) { return 1.0 / max(10, 110 - q); }
+    int width(int step, int cap) const {
+        int w = table().steps[step].width;
+        return w == 0 ? cap : min(w, cap);
     }
-    static int fps(int step, int target) { return std::clamp(target, 1, kSteps[step].fps); }
+    int fps(int step, int target) const { return std::clamp(target, 1, table().steps[step].fps); }
     void resetWindow(Clock::time_point now) {
         winStart_ = now;
         captured_ = sent_ = 0;
@@ -3281,7 +3371,9 @@ private:
         winMin_ = kNone;
     }
 
-    int step_ = kStartStep;
+    LiveMode mode_ = LiveMode::Legacy;
+    int step_ = kTables[0].start;
+    int saved_[4] = {kTables[0].start, kTables[1].start, kTables[2].start, kTables[3].start};
     Clock::time_point hold_{}, winStart_{};
     int slow_ = 0, low_ = 0, spare_ = 0;   // seconds in a row
     // this second
@@ -3386,14 +3478,14 @@ array<double, 4> rect(double fx, double fy, double winW, double winH, double dpi
 //     (restart, reboot, update, rollback) at once, so a hung app never holds
 //     them up. A tool call may wait 10 s on the app, live input 2 s; input
 //     older than a few seconds, or queued while input fails, is dropped
-//   - live: captures screenshots at the requested fps (30 at most, 15 at
-//     the small steps) while the server says a browser is watching; a call
+//   - live: captures screenshots at the requested fps (30 at most; the
+//     mode's step may cap it lower) while the server says a browser is watching; a call
 //     takes longer than a frame interval, so up to kMaxCaptures run at once
 //     (each on its own capture thread and connection). Upload slots, 2 to
 //     kMaxUploadSlots by the round trip, POST them as raw JPEG to
 //     /api/liveframe/<id>, so a slow round trip does not cut the frame rate.
-//     Width, quality and the fps cap follow the uplink (LiveLadder), capped by the
-//     server's live.maxWidth. While the reply's live.focus says a browser's
+//     Width, quality and the fps cap follow the uplink and the server's
+//     live.mode (LiveLadder), capped by the server's live.maxWidth (liveCap). While the reply's live.focus says a browser's
 //     mouse is over the frame, each capture also takes a full-resolution
 //     crop there (livecrop; its quality follows the step too) and the crop
 //     rides in the same POST.
@@ -3609,6 +3701,7 @@ private:
                 }
                 string action = jsafe::str(c, "action");
                 bool app = action == "call" || action == "list_tools";
+                if (!jsafe::boolean(c, "reply", true)) liveInputAt = now;   // live input (speed's target)
                 (app ? appJobs : quickJobs).push_back(Job{c, now});
                 fastUntil = now + chrono::seconds(control::kFastForSec);
             }
@@ -3624,6 +3717,17 @@ private:
                 int64_t cap = l.contains("maxWidth") ? jsafe::i64(l, "maxWidth", control::kLiveDefaultMaxWidth)
                                                      : jsafe::i64(l, "width", 960);
                 liveMaxWidth = (int)std::clamp<int64_t>(cap, control::kLiveMinWidth, control::kLiveMaxWidthLimit);
+                // The mode (servers with modes; none = legacy), and for detail
+                // serve's own cap when it was set explicitly (maxWidth also
+                // holds the browsers' w, which detail does not follow).
+                liveModeWant = parseLiveMode(l);
+                liveMaxWidthSet = jsafe::boolean(l, "maxWidthSet");
+                liveServerMaxW = (int)std::clamp<int64_t>(jsafe::i64(l, "serverMaxWidth", liveMaxWidth),
+                                                          control::kLiveMinWidth, control::kLiveMaxWidthLimit);
+                {
+                    string m = ladder.setMode(liveModeWant, now, liveTarget(), liveCap());
+                    if (!m.empty()) logNotice("anchorbolt") << m;
+                }
                 liveWantNs = nowNs();
                 // A browser's mouse over the frame (servers after 0.10.x).
                 const Json& f = jsafe::object(l, "focus");
@@ -3853,11 +3957,13 @@ private:
             uint64_t gen = ++liveGen;
             liveStopReason = "nobody watching";
             ladder.restart(chrono::steady_clock::now());
-            eventLog("live stream started (fps " + to_string(ladder.fps(liveFps)) +
+            eventLog("live stream started (" +
+                     (ladder.mode() == LiveMode::Legacy ? string() : string(liveModeName(ladder.mode())) + ", ") +
+                     "fps " + to_string(ladder.fps(liveTarget())) +
                      ", step " + to_string(ladder.step()) +
-                     ": width " + to_string(ladder.width(liveMaxWidth)) +
+                     ": width " + to_string(ladder.width(liveCap())) +
                      ", quality " + to_string(ladder.quality()) +
-                     "; max width " + to_string(liveMaxWidth.load()) + ")");
+                     "; max width " + to_string(liveCap()) + ")");
             logNotice("anchorbolt") << "live stream started";
             ++alive;
             thread([c = self.lock(), gen]() { c->liveLoop(gen); c->exitThread(); }).detach();
@@ -3890,6 +3996,38 @@ private:
         static constexpr size_t kLatencyWindow = 30;   // captures the latency is taken over
 
         bool liveCurrent(uint64_t gen) const { return liveRunning && liveGen == gen && !g_stop; }
+
+        // The frame width cap for the current mode (mu held): the server's
+        // maxWidth (its --live-max-width or less for a browser), within
+        // 1280 for speed and 1920 for balanced. Detail sends the window at its
+        // own size however slow the link: held only to this venue's limit and
+        // to a --live-max-width set explicitly, not to serve's default cap nor
+        // to the browsers' w (a browser scales the frame down to show it).
+        int liveCap() const {
+            int cap = liveMaxWidth;
+            switch (liveModeWant) {
+                case LiveMode::Speed: return min(cap, 1280);
+                case LiveMode::Balanced: return min(cap, 1920);
+                case LiveMode::Detail:
+                    return liveMaxWidthSet ? liveServerMaxW : control::kLiveMaxWidthLimit;
+                default: return cap;
+            }
+        }
+        // The target fps (mu held): the server's live.fps; in speed no more
+        // than the app's own frame rate (health), which it could not show,
+        // but at least kSpeedMinFps: an event-driven or idle app reports 1-2
+        // fps and would leave speed below balanced. While live input came in
+        // the last kSpeedInputSec (someone is driving it), the server's fps.
+        static constexpr int kSpeedMinFps = 10;
+        static constexpr int kSpeedInputSec = 2;
+        int liveTarget() const {
+            int t = liveFps;
+            int app = g_appFps;
+            if (liveModeWant == LiveMode::Speed && app > 0 &&
+                chrono::steady_clock::now() - liveInputAt > chrono::seconds(kSpeedInputSec))
+                t = min(t, max(app, kSpeedMinFps));
+            return t;
+        }
 
         // Add `crop` (livecrop) to this capture's arguments when the server
         // says a browser's mouse is over the frame, the app takes `crop` (its
@@ -4006,10 +4144,11 @@ private:
                 {
                     lock_guard<mutex> lock(mu);
                     auto now = chrono::steady_clock::now();
-                    fps = ladder.fps(liveFps);
+                    fps = ladder.fps(liveTarget());
                     backoff = caps.backoff;
+                    const bool detail = ladder.mode() == LiveMode::Detail;
                     auto issue = [&]() {
-                        caps.tickets.push_back(Ticket{++caps.issued, ladder.step(), ladder.width(liveMaxWidth),
+                        caps.tickets.push_back(Ticket{++caps.issued, ladder.step(), ladder.width(liveCap()),
                                                       ladder.quality(), ladder.cropQuality()});
                         ++caps.inflight;
                         caps.cv.notify_one();
@@ -4021,13 +4160,20 @@ private:
                         // As many calls at once as one takes frame intervals;
                         // a tick with all of them out is skipped.
                         int limit = std::clamp((int)ceil(captureMs * fps / 1000.0), 1, kMaxCaptures);
-                        if (caps.inflight < limit) issue();
-                        change = ladder.tick(now, liveFps, liveMaxWidth);
-                        fps = ladder.fps(liveFps);
+                        // Detail: the frame rate is what the link carries. A
+                        // capture only when its frame will find a slot free
+                        // (none waiting, captures and uploads under the slots),
+                        // so a slow link does not make the app capture
+                        // full-size frames that are then dropped.
+                        bool room = !detail || (pendingFrame.empty() && caps.inflight + uploading < uploadSlots);
+                        if (caps.inflight < limit && room) issue();
+                        change = ladder.tick(now, liveTarget(), liveCap());
+                        fps = ladder.fps(liveTarget());
                         // Enough upload slots to keep a frame per interval
-                        // going over the round trip, plus one.
+                        // going over the round trip, plus one. Detail's large
+                        // frames take two: more would only split the link.
                         int slots = std::clamp((int)ceil(ladder.roundTripMs() * fps / 1000.0) + 1, 2,
-                                               kMaxUploadSlots);
+                                               detail ? 2 : kMaxUploadSlots);
                         if (slots != uploadSlots) {
                             uploadSlots = slots;
                             cv.notify_all();
@@ -4125,7 +4271,7 @@ private:
                     if (caps.backoff) {
                         caps.backoff = false;
                         logNotice("anchorbolt") << "live view: screenshots work again; back to "
-                                                << ladder.fps(liveFps) << " fps";
+                                                << ladder.fps(liveTarget()) << " fps";
                     }
                 } else {
                     if (++caps.fails >= kLiveFailsBeforeBackoff && !caps.backoff) {
@@ -4159,6 +4305,9 @@ private:
                 pendingCrop.clear();
                 uint64_t no = pendingNo;
                 int step = pendingStep;
+                // A detail frame is the window's own size: give it time on a
+                // slow link (the others are small enough for 5 s).
+                const int timeoutSec = ladder.mode() == LiveMode::Detail ? 30 : 5;
                 vector<string> acks(ackPending.begin(), ackPending.end());
                 ++uploading;
                 lock.unlock();
@@ -4173,6 +4322,7 @@ private:
                 cli.addHeader(control::kHdrStep, to_string(step));
                 cli.addHeader(control::kHdrUptime, to_string(machineUptimeSec()));
                 cli.addHeader(control::kHdrAck, ackHdr.empty() ? "-" : ackHdr);
+                cli.setTimeout(timeoutSec);
                 auto sentAt = chrono::steady_clock::now();
                 auto res = cli.request("POST", path, jpg, "image/jpeg");
                 double ms = chrono::duration<double, milli>(chrono::steady_clock::now() - sentAt).count();
@@ -4221,6 +4371,9 @@ private:
         string liveStopReason;
         atomic<int> liveFps{10};
         atomic<int> liveMaxWidth{control::kLiveDefaultMaxWidth};   // the server's cap
+        LiveMode liveModeWant = LiveMode::Legacy;   // the server's live.mode (none = legacy)
+        bool liveMaxWidthSet = false;   // live.maxWidthSet: serve's cap was set explicitly
+        int liveServerMaxW = control::kLiveDefaultMaxWidth;   // live.serverMaxWidth: serve's --live-max-width
         atomic<int64_t> liveWantNs{0};   // last reply that asked for live
         LiveLadder ladder;         // width and quality; kept across streams of this run
         string pendingFrame;       // newest captured frame waiting for a slot
@@ -4245,6 +4398,7 @@ private:
         double shotDpi = 0;
 
         bool inputFailing = false; // the last live input failed
+        chrono::steady_clock::time_point liveInputAt{};   // the last live input came in
         uint64_t inputDropped = 0;
 
         // quick runner only
@@ -5682,6 +5836,7 @@ int cmdStart(const vector<string>& args) {
         logNotice("anchorbolt") << "app launched (pid " << proc.pid << ")";
         eventLog("app launched (pid " + to_string(proc.pid) + ")");
         g_appWinW = g_appWinH = 0;
+        g_appFps = 0;
         ++g_appLaunch;
 
         httplib::Client cli(kAppMcpHost, opt.port);
@@ -5807,6 +5962,7 @@ int cmdStart(const vector<string>& args) {
                 lastOkAt = chrono::steady_clock::now();
                 g_appWinW = (int)std::clamp(jsafe::num(*h, "width", 0), 0.0, 100000.0);
                 g_appWinH = (int)std::clamp(jsafe::num(*h, "height", 0), 0.0, 100000.0);
+                g_appFps = (int)lround(std::clamp(jsafe::num(*h, "fps", 0), 0.0, 1000.0));
                 if (notifier) notifier->healthyTick();
                 if (!healthy) {
                     healthy = true;
