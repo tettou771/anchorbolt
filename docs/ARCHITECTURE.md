@@ -513,19 +513,25 @@ holds a worker thread on a kept connection until it has been idle for the
 keep-alive timeout (1 s). Traffic that comes every few seconds (records, logs,
 thumbnails, idle control polls, the dashboard's 3 s refresh) would only hold
 workers without reusing the connection, so serve decides per reply: live
-frames, the dashboard's live poll and live-view input, and control polls in a
-fast phase (live on, a command handed over within 30 s, or the reply asks for
-fast polls) keep their connection; every other reply says `Connection:
-close`. It is the server's reply that decides, so this holds for any venue
-version.
+frames, the dashboard's live poll, `/view` and live-view input, and control
+polls in a fast phase (live on, a command handed over within 30 s, or the
+reply asks for fast polls) keep their connection; every other reply says
+`Connection: close` (a live stream too: its worker is free once it ends). It
+is the server's reply that decides, so this holds for any venue version.
 
 **Worker threads.** serve answers HTTP on a pool of worker threads:
 `--threads` (default 8, the same on any machine) are kept running, and under
-load the pool grows to four times that; the extra threads exit once idle. A
-dashboard command holds a worker while it waits for the venue (up to 20 s), and
-so does an idle keep-alive connection (up to 1 s). Replies are sent with
-`TCP_NODELAY`, so a reply in two parts (headers, then a thumbnail) does not
-wait for the client's delayed ACK.
+load the pool grows to four times that, plus 32 for live streams; the extra
+threads exit once idle. A dashboard command holds a worker while it waits for
+the venue (up to 20 s), and so does an idle keep-alive connection (up to 1 s).
+An open live stream holds one for as long as it is open; there are at most 32
+(see live view), and the pool's extra 32 keep them from taking the workers
+everything else had. Replies are sent with `TCP_NODELAY`, so a reply in two
+parts (headers, then a thumbnail) does not wait for the client's delayed ACK,
+and with `TCP_NOTSENT_LOWAT` 64 KB (Linux, macOS), so a write waits while more
+than that is still unsent instead of the kernel taking megabytes ahead: a slow
+live stream gets fewer frames instead of old ones (data in flight is not
+limited, so downloads keep their speed).
 
 **Versions.** The command channel needs `anchorbolt start` and `serve` 0.10.0 or
 later. Before 0.10.0 it ran over a WebSocket hub on a second port; that is
@@ -594,57 +600,135 @@ sends `reboot`.
 
 ## Live view and remote control
 
-The **Live** button streams the app's screen: the agent polls
-`tc_get_screenshot` (~10fps) and posts each JPEG as is to
-`POST /api/liveframe/<id>`, only while a browser is watching. Zero explicit
-lifecycle: each browser poll of `GET /api/live/<id>` keeps the app "watched"
-for 5 s, the replies to the venue's control polls and frames say `live` while
-it is, and `null` once the browser has left, which stops the stream (the
-agent also stops by itself if the server stops asking for 10 s). Two frames
-may be in flight at once, so a long round trip costs less frame rate; the
-server keeps the newest. Input while watching (mouse, keys) goes through
+The **Live** button streams the app's screen: the agent asks the app's
+`tc_get_screenshot` for a frame every 1/fps (up to 30 fps, see the steps
+below) and posts each JPEG as is to `POST /api/liveframe/<id>`, only while a
+browser is watching. Zero explicit lifecycle: a browser watching (its open
+stream, its `/view` or its polls, below) keeps the app "watched" for 5 s, the
+replies to the venue's control polls and frames say `live` while it is, and
+`null` once the browser has left, which stops the stream (the agent also stops
+by itself if the server stops asking for 10 s).
+
+**Capture in flight.** One `tc_get_screenshot` takes 2–5 of the app's frames
+(capture on the next frame, fence, encode on a worker: 30–80 ms measured),
+longer than a 30 fps interval, and the app takes several at once at the same
+latency each. So the agent does not wait for a reply before the next call: it
+keeps up to `clamp(ceil(latency × fps), 1, 3)` calls out, the latency being
+the slowest of its last 30 calls (so a call a little over the interval now and
+then does not cost a frame), each on its own capture thread and connection.
+A tick with that many out is skipped. A reply that comes back after a later
+call's frame already went up is dropped, so frames go out in call order.
+
+**Upload slots.** Frames go up on `clamp(ceil(round trip × fps) + 1, 2, 4)`
+parallel POSTs, the round trip being the quickest request of the last 5 s (as
+the steps below take it), so a long round trip costs less frame rate; a newer
+frame replaces one still waiting for a slot, and the server keeps the newest.
+Each slot holds a serve worker while it posts, so there are at most 4: past a
+round trip of about 130 ms they cannot carry 30 POSTs a second, and the frame
+rate (and with it the step, by the rules below) settles lower.
+Input while watching (mouse, keys) goes through
 `POST /api/input/<id>`, which queues it and answers at once — a drag sends ~20
 events a second, and waiting on each would hold a server thread — and reaches
 the venue in the reply to its next frame. A move still queued is replaced by
 the next one, so a fast drag cannot build a backlog. If screenshots keep failing (a hidden window, or one that renders no
 frame and only fails after ~5s), the agent backs off to one attempt every few
-seconds until a frame comes through, and never has more than one request in
-flight, so a broken capture does not keep the app's MCP workers busy.
+seconds until a frame comes through, with one call at a time,
+so a broken capture does not keep the app's MCP workers busy.
+
+**To the browser: a stream.** The dashboard opens
+`GET /api/live/<id>/stream?w=&v=`: one chunked response kept open, one record
+per frame:
+
+```
+[u32 big-endian header length][header JSON][frame JPEG][crop JPEG]
+```
+
+The header is `{"seq", "step", "frame": <frame bytes>, "t": <unix ms the frame
+reached serve>}`, plus `"crop": {"bytes", "x", "y", "w", "h", "sourceWidth",
+"sourceHeight"}` (px) when a crop follows (see below). serve writes a record
+only once the one before has gone out (with `TCP_NOTSENT_LOWAT`, above), and
+then the newest frame: a slow link gets fewer frames, not a queue of old ones
+(each frame is a whole JPEG, so skipping one breaks nothing). The response
+says `Cache-Control: no-store` and `X-Accel-Buffering: no`, so a proxy in
+between passes records on as they come. Where the platform has no
+`TCP_NOTSENT_LOWAT` (Windows) the kernel can still queue seconds of records
+for a slow browser; the dashboard watches for that itself: each record's age
+(`now − t`) minus the smallest seen on this stream (which cancels clock skew
+between browser and server) growing past 1 s means records are queueing, and
+it reopens the stream (dropping the queue) one width step lower. The stream
+needs the same role, scope and live permission as the poll, checked again
+every 2 s while it is open (a revoked token or session, a lowered role or an
+app taken out of the operator's scope ends it), counts as a watching browser
+(its `w` caps the frames), and ends when the browser goes away, live stops
+being allowed for the app, no frame came for 15 s, after 10 minutes (the
+dashboard opens the next at once), or at shutdown. Each holds a worker thread,
+so serve takes at most 32 at once; beyond that it answers `503`
+(`Retry-After: 30`) and that browser polls. A tab in the background (hidden)
+closes its stream, or stops polling, and opens it again when it is shown.
+
+What the stream request cannot carry once open — `w` and the mouse — goes in
+`POST /api/live/<id>/view` (JSON `{w, v, fx, fy, fw}`, read like the poll's
+query below; no `fx`/`fy` = the mouse is not over the frame): when it changes
+(at most every 50 ms) and once a second anyway. It is under `/api/live/`, so it
+keeps its connection like the poll.
+
+The poll, `GET /api/live/<id>` (the newest frame per request), stays: the
+dashboard falls back to it when the stream is refused (an older server, all 32
+taken), breaks, or brings no frame for 3 s (5 s before the first), and tries
+the stream again 30 s later; older dashboards use it as before. Polling tops
+out around 9 fps.
 
 **Frame size follows the connection.** Two links can be the bottleneck — the
 venue's upload and each watcher's download — and each end measures its own;
 the frames follow the smaller of the two. The agent streams at one of six
 steps:
 
-| step | width | JPEG quality | crop quality (see below) |
-|---|---|---|---|
-| 0 | the cap (default 1920) | 75 | 80 |
-| 1 | 1280 | 70 | 80 |
-| 2 | 960 | 60 (where `start` begins; a later stream resumes at the last step) | 80 |
-| 3 | 640 | 55 | 80 |
-| 4 | 480 | 50 | 65 |
-| 5 | 320 | 45 | 55 |
+| step | width | JPEG quality | crop quality (see below) | fps cap |
+|---|---|---|---|---|
+| 0 | the cap (default 1920) | 75 | 80 | 30 |
+| 1 | 1280 | 70 | 80 | 30 |
+| 2 | 960 | 60 (where `start` begins; a later stream resumes at the last step) | 80 | 30 |
+| 3 | 640 | 55 | 80 | 15 |
+| 4 | 480 | 50 | 65 | 15 |
+| 5 | 320 | 45 | 55 | 15 |
 
-Once a second it looks at that second's frames. It steps down when for 2 s in
-a row their transfer took longer than the frame interval, or when for 3 s in a row fewer
-than 80 % of the target fps reached the server while captured frames found
-both upload slots busy. It steps up after 10 s in a row with room to spare
-(no frame waited for a slot, the target fps arrived, the transfer took less
-than half the frame interval). Nothing moves for 5 s after a change. The
-transfer is the POST time minus the round trip (the quickest request of the
-last 5 s, control polls included), so a far server alone does not lower the
-step, and an app that captures slowly does not either. Each change goes to the
-venue's log (`live view: step 2 -> 3 (640 px, quality 55): ...`).
+The frame rate is the server's `live.fps` or the step's cap, whichever is
+lower. serve asks for 30 once the venue's frames carry their step
+(`X-Anchorbolt-Live-Step`, sent by every venue with this step ladder), else
+10: a 0.10.0 venue streams a fixed 960 px and would take a higher rate as
+is; the target fps below is that rate at the current step, so 15 fps at
+step 3 is not "too few". Once a second it looks at that second's frames. It
+steps down when for 2 s in a row their transfer took longer than the frame
+interval, or when for 3 s in a row fewer than 80 % of the target fps reached
+the server while captured frames found every upload slot busy. It steps up
+after 10 s in a row with room to spare (no frame waited for a slot, the target
+fps arrived, the transfer took less than half the frame interval of the step
+above — from step 3 that is the 30 fps interval, as going up doubles the rate
+too). Nothing moves for 5 s after a change. The transfer is the POST time
+minus the round trip (the quickest request of the last 5 s, control polls
+included), so a far server alone does not lower the step, and an app that
+captures slowly does not either. Each change goes to the venue's log
+(`live view: step 2 -> 3 (640 px, quality 55, 15 fps): ...`). Versions mix:
+a server before this asks for 10 fps and gets 10; a 0.10.0 venue (no
+ladder, no step header) is asked for 10 as before; a later 0.10.x venue takes
+the 30 it is asked for as 15.
 
 The cap is `live.maxWidth` in the server's reply: `serve --live-max-width`
 (default 1920, up to 3840), or less when a browser asks for less. The
-dashboard sends `GET /api/live/<id>?w=<px>`: the widest frame it can show (in
-device pixels), stepped down when a frame's download (from the response
-headers to the last byte) takes over 200 ms twice in a row, and back up after
-20 fetches in a row that one step wider would still download in under
-100 ms. With several browsers watching, the server sends the smallest `w`;
-a browser's `w` lapses 5 s after its last poll. The status line shows the
-frame width (`streaming · 960 px`, details on hover). Clicks are mapped with
+dashboard sends `w` (on the stream's request and `/view`, or the poll's
+query): the widest frame it can show (in device pixels), stepped down when its
+download does not keep up. On the stream it looks once a second at the frames
+that came: down a step after 2 s in a row in which the server skipped over a
+quarter of its frames for this browser (the `seq` gaps), up a step after 10 s
+in a row with none skipped and the link busy under half the time even with
+one step wider frames (the records' time on the wire, first to last byte,
+× the width ratio squared). When polling: down when a frame's download (from
+the response headers to the last byte) takes over 200 ms twice in a row, up
+after 20 fetches in a row that one step wider would still download in under
+100 ms. Never under 320. With several browsers watching, the server sends the
+smallest `w`; a browser's `w` lapses 5 s after it last said it (a stream keeps
+it). The status line shows how and what comes (`streaming · 960 px · 30 fps`,
+or `polling · ...`; details on hover). Clicks are mapped with
 the app's window size from health, not the frame size, so they land in the
 same place at any step. A 0.10.0 agent ignores `maxWidth` and keeps
 streaming at the fixed `width`/`quality` the reply still carries (960 px,
@@ -661,16 +745,17 @@ frame's fit, the crop overlay and click mapping all follow the mode and window
 size, so a large screen gets wider frames, up to `--live-max-width`.
 
 **Full resolution around the mouse.** While the mouse is over the frame
-(watching or in control), each dashboard poll also sends where:
-`GET /api/live/<id>?fx=&fy=&fw=` (0–1 on the frame; `fw` the frame's drawn
-width × devicePixelRatio, device px). The server keeps that per browser and
+(watching or in control), the dashboard also sends where: `fx`, `fy` (0–1 on
+the frame) and `fw` (the frame's drawn width × devicePixelRatio, device px),
+in `/view` on the stream, or `GET /api/live/<id>?fx=&fy=&fw=` when polling. The server keeps that per browser and
 puts the position of the one that moved last into the reply as
 `live.focus: {x, y, w}` (`w` from that browser's `fw`, 1–16384; left out
 when it sent none or one that is not a positive integer). A position lasts
 1 s after the poll that sent it — a few polls, so one slow fetch does not
 drop it, yet a browser that vanished
 stops the crops within a second; a poll without `fx` (the mouse left) ends
-it at once. With a focus, an app whose `tc_get_screenshot` schema lists
+it at once. On the stream, `/view` says it and the open stream keeps it
+fresh; a closed stream lets it lapse the same way. With a focus, an app whose `tc_get_screenshot` schema lists
 `crop` (TrussC #2002; `start` checks tools/list once per app launch) and a
 frame that is scaled down (its width under the window's px: the health's
 window size × the reply's `dpiScale`; the whole image's metadata has no
@@ -687,9 +772,11 @@ its JPEG after the frame's, described by `X-Anchorbolt-Live-Crop`
 (`<crop bytes>,<x>,<y>,<w>,<h>,<sourceWidth>,<sourceHeight>`, px). One POST
 keeps the two paired and puts the crop's bytes into the transfer time the
 step ladder measures, so a tight link still steps down. The server keeps the
-crop with that frame only. A poll with `fx` gets it in the same response,
-after the frame's JPEG, with `X-Live-Crop` in the same form; the dashboard
-splits it off and lays it over its rect × (shown width / `sourceWidth`).
+crop with that frame only. A stream whose browser has a position gets it in
+the frame's record (`crop` in the header); a poll with `fx` gets it in the
+same response, after the frame's JPEG, with `X-Live-Crop` in the same form.
+The dashboard splits it off and lays it over its rect × (shown width /
+`sourceWidth`).
 The overlay takes no pointer events, so clicks map as before, and it hides
 when the mouse leaves or a frame comes without a crop. Older versions
 mix: a venue before this ignores `focus`; a server before this sends no

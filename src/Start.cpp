@@ -2961,27 +2961,32 @@ int64_t machineUptimeSec() {
 #endif
 }
 
-// The live view's step ladder: frame width and JPEG quality, picked from the
-// venue's own upload measurements (a browser's limit arrives separately, as
-// the server's live.maxWidth, and caps every step's width).
+// The live view's step ladder: frame width, JPEG quality and frame rate cap,
+// picked from the venue's own upload measurements (a browser's limit arrives
+// separately, as the server's live.maxWidth, and caps every step's width).
 //
-//   step  width                 quality   cropQuality (livecrop)
-//   0     the cap (maxWidth)    75        80
-//   1     1280                  70        80
-//   2     960                   60        80   (where a run starts: 0.10.0's fixed setting)
-//   3     640                   55        80
-//   4     480                   50        65
-//   5     320                   45        55
+//   step  width                 quality   cropQuality (livecrop)   fps cap
+//   0     the cap (maxWidth)    75        80                       30
+//   1     1280                  70        80                       30
+//   2     960                   60        80                       30   (where a run starts: 0.10.0's fixed setting)
+//   3     640                   55        80                       15
+//   4     480                   50        65                       15
+//   5     320                   45        55                       15
+//
+// The frame rate is the server's live.fps or the step's cap, whichever is
+// lower (an older server asks for 10). "The target fps" below is that rate at
+// the current step, so 15 fps at step 3 is not "too few".
 //
 // Once a second, from that second's frames:
 //   - down one step when for 2 s in a row the frames' transfer took longer
 //     on average than the frame interval (the link carries less than the
 //     target fps; one second alone may be a round trip that just changed), or when for 3 s
 //     in a row fewer than 80 % of the target fps reached the server while
-//     captured frames found both upload slots busy
-//   - up one step after 10 s in a row with room to spare: no frame found both
+//     captured frames found every upload slot busy
+//   - up one step after 10 s in a row with room to spare: no frame found all
 //     slots busy, the target fps reached the server, and the transfer took
-//     less than half the frame interval
+//     less than half the frame interval of the step above (from step 3 that
+//     is the 30 fps interval: going up doubles the rate too)
 //   - nothing moves for 5 s after a change or a (re)start
 // "Transfer" is the POST time minus the round trip, taken as the quickest
 // request of the last 5 s (control polls included, every 0.5 s while live),
@@ -3000,6 +3005,10 @@ public:
     int width(int cap) const { return width(step_, cap); }
     int quality() const { return kSteps[step_].quality; }
     int cropQuality() const { return kSteps[step_].cropQuality; }
+    // The frame rate at this step for the server's live.fps.
+    int fps(int target) const { return fps(step_, target); }
+    // The round trip floor of the last 5 s, ms (0 = none measured yet).
+    double roundTripMs() const { return floorMs_; }
 
     // A (re)start of the stream, or a capture backoff: measure afresh.
     void restart(Clock::time_point now) {
@@ -3007,10 +3016,10 @@ public:
         slow_ = low_ = spare_ = 0;
         resetWindow(now);
     }
-    // A captured frame; bothBusy = it had to wait for an upload slot.
-    void captured(bool bothBusy) {
+    // A captured frame; allBusy = it had to wait for an upload slot.
+    void captured(bool allBusy) {
         ++captured_;
-        if (bothBusy) busy_ = true;
+        if (allBusy) busy_ = true;
     }
     // An upload slot finished a frame (ok = the server took it).
     void posted(double ms, bool ok) {
@@ -3022,9 +3031,9 @@ public:
     // Any request that reached the server (round trip floor).
     void roundTrip(double ms) { winMin_ = min(winMin_, ms); }
 
-    // Called often; decides once a second. Returns a log line when the step
-    // changed, else "".
-    string tick(Clock::time_point now, int fps, int cap) {
+    // Called often; decides once a second. target = the server's live.fps.
+    // Returns a log line when the step changed, else "".
+    string tick(Clock::time_point now, int target, int cap) {
         double secs = chrono::duration<double>(now - winStart_).count();
         if (secs < 1.0) return "";
         while (!mins_.empty() && now - mins_.front().first > kFloorWindow) mins_.pop_front();
@@ -3034,13 +3043,16 @@ public:
             floorMs = kNone;
             for (auto& m : mins_) floorMs = min(floorMs, m.second);
         }
-        double intervalMs = 1000.0 / max(1, fps);
+        floorMs_ = floorMs;
+        const int rate = fps(target);
+        double intervalMs = 1000.0 / max(1, rate);
+        double upIntervalMs = step_ > 0 ? 1000.0 / max(1, fps(step_ - 1, target)) : intervalMs;
         double sentFps = sent_ / secs;
         double xferMs = sent_ ? max(0.0, postMs_ / sent_ - floorMs) : 0;
         bool slow = sent_ > 0 && xferMs > intervalMs;
-        bool starved = sentFps < 0.8 * fps && busy_;
-        bool roomy = captured_ > 0 && sent_ > 0 && !busy_ && sentFps >= 0.8 * fps &&
-                     xferMs < intervalMs / 2;
+        bool starved = sentFps < 0.8 * rate && busy_;
+        bool roomy = captured_ > 0 && sent_ > 0 && !busy_ && sentFps >= 0.8 * rate &&
+                     xferMs < upIntervalMs / 2;
         resetWindow(now);
         if (now < hold_) return "";
         slow_ = slow ? slow_ + 1 : 0;
@@ -3054,8 +3066,8 @@ public:
             snprintf(why, sizeof why, "transfer %.0f ms > frame interval %.0f ms", xferMs, intervalMs);
         } else if (low_ >= kLowSec && step_ < kCount - 1) {
             to = step_ + 1;
-            snprintf(why, sizeof why, "%.1f fps of %d for %d s, both upload slots busy",
-                     sentFps, fps, kLowSec);
+            snprintf(why, sizeof why, "%.1f fps of %d for %d s, every upload slot busy",
+                     sentFps, rate, kLowSec);
         } else if (spare_ >= kSpareSec && step_ > 0) {
             to = step_ - 1;
             snprintf(why, sizeof why, "room to spare for %d s (%.1f fps, transfer %.0f ms)",
@@ -3064,16 +3076,16 @@ public:
         if (to == step_) return "";
         string line = "live view: step " + to_string(step_) + " -> " + to_string(to) + " (" +
                       to_string(width(to, cap)) + " px, quality " + to_string(kSteps[to].quality) +
-                      "): " + why;
+                      ", " + to_string(fps(to, target)) + " fps): " + why;
         step_ = to;
         restart(now);
         return line;
     }
 
 private:
-    struct Step { int width; int quality; int cropQuality; };   // width 0 = the cap
-    static constexpr Step kSteps[kCount] = {{0, 75, 80},  {1280, 70, 80}, {960, 60, 80},
-                                            {640, 55, 80}, {480, 50, 65},  {320, 45, 55}};
+    struct Step { int width; int quality; int cropQuality; int fps; };   // width 0 = the cap
+    static constexpr Step kSteps[kCount] = {{0, 75, 80, 30},  {1280, 70, 80, 30}, {960, 60, 80, 30},
+                                            {640, 55, 80, 15}, {480, 50, 65, 15},  {320, 45, 55, 15}};
     static constexpr auto kHold = chrono::seconds(5);
     static constexpr auto kFloorWindow = chrono::seconds(5);
     static constexpr int kSlowSec = 2, kLowSec = 3, kSpareSec = 10;
@@ -3082,6 +3094,7 @@ private:
     static int width(int step, int cap) {
         return kSteps[step].width == 0 ? cap : min(kSteps[step].width, cap);
     }
+    static int fps(int step, int target) { return std::clamp(target, 1, kSteps[step].fps); }
     void resetWindow(Clock::time_point now) {
         winStart_ = now;
         captured_ = sent_ = 0;
@@ -3096,6 +3109,7 @@ private:
     // this second
     int captured_ = 0, sent_ = 0;
     double postMs_ = 0, winMin_ = kNone;
+    double floorMs_ = 0;   // the round trip floor at the last decision
     bool busy_ = false;
     deque<pair<Clock::time_point, double>> mins_;   // per-second quickest request
 };
@@ -3195,10 +3209,13 @@ array<double, 4> rect(double fx, double fy, double winW, double winH, double dpi
 //     (restart, reboot, update, rollback) at once, so a hung app never holds
 //     them up. A tool call may wait 10 s on the app, live input 2 s; input
 //     older than a few seconds, or queued while input fails, is dropped
-//   - live: captures screenshots at the requested fps while the server says a
-//     browser is watching; two upload slots POST them as raw JPEG to
-//     /api/liveframe/<id>, so a slow round trip does not halve the frame rate.
-//     Width and quality follow the uplink (LiveLadder), capped by the
+//   - live: captures screenshots at the requested fps (30 at most, 15 at
+//     the small steps) while the server says a browser is watching; a call
+//     takes longer than a frame interval, so up to kMaxCaptures run at once
+//     (each on its own capture thread and connection). Upload slots, 2 to
+//     kMaxUploadSlots by the round trip, POST them as raw JPEG to
+//     /api/liveframe/<id>, so a slow round trip does not cut the frame rate.
+//     Width, quality and the fps cap follow the uplink (LiveLadder), capped by the
 //     server's live.maxWidth. While the reply's live.focus says a browser's
 //     mouse is over the frame, each capture also takes a full-resolution
 //     crop there (livecrop; its quality follows the step too) and the crop
@@ -3252,9 +3269,9 @@ private:
             thread([c]() { c->runnerLoop(false); c->exitThread(); }).detach();
             thread([c]() { c->runnerLoop(true); c->exitThread(); }).detach();
             if (!c->opt.noScreenshots) {
-                c->alive += 2;
-                for (int i = 0; i < 2; ++i)
-                    thread([c]() { c->uploadLoop(); c->exitThread(); }).detach();
+                c->alive += kMaxUploadSlots;
+                for (int i = 0; i < kMaxUploadSlots; ++i)
+                    thread([c, i]() { c->uploadLoop(i); c->exitThread(); }).detach();
             }
         }
 
@@ -3423,7 +3440,7 @@ private:
             const Json& l = j["live"];
             if (l.is_object()) {
                 if (opt.noScreenshots) return;   // never stream (no images leave this machine)
-                liveFps = (int)std::clamp<int64_t>(jsafe::i64(l, "fps", 10), 1, 15);
+                liveFps = (int)std::clamp<int64_t>(jsafe::i64(l, "fps", 10), 1, kMaxLiveFps);
                 // The width cap: maxWidth (servers after 0.10.0), else the fixed
                 // width an older server asks for. The step picks the quality;
                 // the server's `quality` is for older venues.
@@ -3659,7 +3676,7 @@ private:
             uint64_t gen = ++liveGen;
             liveStopReason = "nobody watching";
             ladder.restart(chrono::steady_clock::now());
-            eventLog("live stream started (fps " + to_string(liveFps.load()) +
+            eventLog("live stream started (fps " + to_string(ladder.fps(liveFps)) +
                      ", step " + to_string(ladder.step()) +
                      ": width " + to_string(ladder.width(liveMaxWidth)) +
                      ", quality " + to_string(ladder.quality()) +
@@ -3669,29 +3686,39 @@ private:
             thread([c = self.lock(), gen]() { c->liveLoop(gen); c->exitThread(); }).detach();
         }
 
-        // Poll the app's screenshot tool at the requested fps on a dedicated
-        // connection and hand each JPEG to the upload slots. This never touches
-        // the supervision loop's client.
+        // Ask the app's screenshot tool for a frame every 1/fps and hand each
+        // JPEG to the upload slots. A call takes 2-5 of the app's frames
+        // (capture, fence, encode on a worker), longer than a 30 fps interval,
+        // and the app takes several at once at the same latency each, so the
+        // calls overlap: up to ceil(latency x fps) of them (latency: the
+        // slowest of the last kLatencyWindow), at most kMaxCaptures, each on
+        // its own capture thread and connection (never
+        // the supervision loop's). A reply that comes back after a later
+        // call's already went up is dropped: frames go out in call order.
         //
         // Failures back off. A hidden/occluded window fails at once, and a window
         // that renders no frame fails only after ~5 s while holding one of the
-        // app's few MCP worker threads. Polling at the requested fps through that
+        // app's few MCP worker threads. Asking at the requested fps through that
         // would just keep the app's workers busy for nothing, so after
-        // kLiveFailsBeforeBackoff misses in a row we poll once per kLiveBackoff
-        // (counted from the END of the failed call) until a frame succeeds; the
-        // state change is logged once each way. Requests are strictly sequential
-        // on this one thread, and the read timeout is longer than the app's own
-        // 5 s capture timeout so we never give up on a call the app is still
-        // working on and stack a second one behind it.
+        // kLiveFailsBeforeBackoff misses in a row we ask once per kLiveBackoff
+        // (counted from the END of the failed call), one call at a time, until a
+        // frame succeeds; the state change is logged once each way. The read
+        // timeout is longer than the app's own 5 s capture timeout so we never
+        // give up on a call the app is still working on and stack another behind it.
         static constexpr int kLiveFailsBeforeBackoff = 3;
         static constexpr chrono::seconds kLiveBackoff{5};
+        static constexpr int kMaxLiveFps = 30;
+        static constexpr int kMaxCaptures = 3;      // tc_get_screenshot calls at once
+        static constexpr int kMaxUploadSlots = 4;   // live frame POSTs at once (each holds a serve worker)
+        static constexpr size_t kLatencyWindow = 30;   // captures the latency is taken over
 
         bool liveCurrent(uint64_t gen) const { return liveRunning && liveGen == gen && !g_stop; }
 
         // Add `crop` (livecrop) to this capture's arguments when the server
         // says a browser's mouse is over the frame, the app takes `crop` (its
-        // tools/list schema, checked once per app launch) and the frame will
-        // be scaled down. True when added. Called without mu.
+        // tools/list schema, checked once per app launch, by one capture
+        // thread) and the frame will be scaled down. True when added. Called
+        // without mu.
         bool addCrop(httplib::Client& cli, Json& args, int width, int cropQuality) {
             uint64_t launch = g_appLaunch;
             bool check = false;
@@ -3701,11 +3728,13 @@ private:
                     cropLaunch = launch;
                     cropAble = -1;
                     cropCheckAt = {};
+                    cropChecking = false;
                     shotSrcW = shotSrcH = 0;
                     shotDpi = 0;
                 }
                 if (!liveFocus) return false;
-                check = cropAble < 0 && chrono::steady_clock::now() >= cropCheckAt;
+                check = cropAble < 0 && !cropChecking && chrono::steady_clock::now() >= cropCheckAt;
+                if (check) cropChecking = true;
             }
             if (check) {
                 int able = -1;
@@ -3718,6 +3747,7 @@ private:
                 }
                 lock_guard<mutex> lock(mu);
                 if (cropLaunch != launch) return false;
+                cropChecking = false;
                 cropAble = able;
                 if (able < 0) cropCheckAt = chrono::steady_clock::now() + chrono::seconds(5);
                 else if (able == 0) logNotice("anchorbolt") << "live view: the app's tc_get_screenshot has no crop"
@@ -3761,14 +3791,28 @@ private:
             }
         }
 
-        void liveLoop(uint64_t gen) {
-            httplib::Client cli(kAppMcpHost, opt.port);
-            cli.set_connection_timeout(2, 0);
-            cli.set_read_timeout(7, 0);
-            int fails = 0;
+        // One capture to make: its number (call order) and the step's settings.
+        struct Ticket { uint64_t no; int step, width, quality, cropQuality; };
+        // One live run's captures (mu): the issuer hands tickets to the
+        // capture threads and they report back.
+        struct Captures {
+            condition_variable cv;
+            deque<Ticket> tickets;
+            int inflight = 0;                 // handed out, reply not in yet
+            uint64_t issued = 0, delivered = 0;   // ticket numbers
+            int fails = 0;                    // failed replies in a row
             bool backoff = false;
+            chrono::steady_clock::time_point retryAt{};   // backoff: next call
+            bool done = false;
+        };
+
+        void liveLoop(uint64_t gen) {
+            Captures caps;
+            vector<thread> workers;
+            for (int i = 0; i < kMaxCaptures; ++i)
+                workers.emplace_back([this, &caps, gen]() { captureLoop(caps, gen); });
+            auto next = chrono::steady_clock::now();
             while (liveCurrent(gen)) {
-                auto frameStart = chrono::steady_clock::now();
                 // Safety stop: the server's replies keep saying "live" while a
                 // browser watches; 10 s without that (server gone) ends it.
                 if (nowNs() - liveWantNs.load() > 10LL * 1000 * 1000 * 1000) {
@@ -3779,78 +3823,59 @@ private:
                     }
                     break;
                 }
-                int fps = std::clamp(liveFps.load(), 1, 15);
-                int step, width, quality, cropQuality;
+                string change;
+                int fps;
+                bool backoff;
                 {
                     lock_guard<mutex> lock(mu);
-                    step = ladder.step();
-                    width = ladder.width(liveMaxWidth);
-                    quality = ladder.quality();
-                    cropQuality = ladder.cropQuality();
-                }
-                Json args = {{"format", "jpg"}, {"width", width}, {"quality", quality}};
-                bool cropAsked = addCrop(cli, args, width, cropQuality);
-                bool ok = false;
-                if (auto t = callTool(cli, "tc_get_screenshot", args)) {
-                    livecrop::Shot shot = livecrop::parse(*t);
-                    if (!shot.jpg.empty()) {
-                        lock_guard<mutex> lock(mu);
-                        tookShot(shot, cropAsked);
-                        if (shot.cropSourceWidth == 0) {
-                            shot.cropSourceWidth = shotSrcW;
-                            shot.cropSourceHeight = shotSrcH;
-                        }
-                        if (liveGen == gen && liveRunning) {
-                            // Both slots busy: the newer frame replaces the waiting one.
-                            ladder.captured(uploading >= 2 || !pendingFrame.empty());
-                            pendingFrame = std::move(shot.jpg);
-                            pendingCrop.clear();
-                            pendingCropHdr.clear();
-                            if (cropAsked && !shot.cropJpg.empty() && shot.cropSourceWidth > 0 &&
-                                shot.cropSourceHeight > 0) {
-                                pendingCrop = std::move(shot.cropJpg);
-                                pendingCropHdr = to_string(pendingCrop.size()) + "," + to_string(shot.x) + "," +
-                                                 to_string(shot.y) + "," + to_string(shot.w) + "," +
-                                                 to_string(shot.h) + "," + to_string(shot.cropSourceWidth) +
-                                                 "," + to_string(shot.cropSourceHeight);
-                            }
-                            pendingNo = ++frameNo;
-                            pendingStep = step;
+                    auto now = chrono::steady_clock::now();
+                    fps = ladder.fps(liveFps);
+                    backoff = caps.backoff;
+                    auto issue = [&]() {
+                        caps.tickets.push_back(Ticket{++caps.issued, ladder.step(), ladder.width(liveMaxWidth),
+                                                      ladder.quality(), ladder.cropQuality()});
+                        ++caps.inflight;
+                        caps.cv.notify_one();
+                    };
+                    if (backoff) {
+                        if (caps.inflight == 0 && now >= caps.retryAt) issue();
+                        ladder.restart(now);
+                    } else {
+                        // As many calls at once as one takes frame intervals;
+                        // a tick with all of them out is skipped.
+                        int limit = std::clamp((int)ceil(captureMs * fps / 1000.0), 1, kMaxCaptures);
+                        if (caps.inflight < limit) issue();
+                        change = ladder.tick(now, liveFps, liveMaxWidth);
+                        fps = ladder.fps(liveFps);
+                        // Enough upload slots to keep a frame per interval
+                        // going over the round trip, plus one.
+                        int slots = std::clamp((int)ceil(ladder.roundTripMs() * fps / 1000.0) + 1, 2,
+                                               kMaxUploadSlots);
+                        if (slots != uploadSlots) {
+                            uploadSlots = slots;
                             cv.notify_all();
                         }
-                        ok = true;
                     }
-                }
-                if (ok) {
-                    fails = 0;
-                    if (backoff) {
-                        backoff = false;
-                        logNotice("anchorbolt") << "live view: screenshots work again; back to "
-                                                << fps << " fps";
-                    }
-                } else if (++fails >= kLiveFailsBeforeBackoff && !backoff) {
-                    backoff = true;
-                    logWarning("anchorbolt") << "live view: " << fails
-                                             << " screenshot failures in a row (window hidden or not rendering?);"
-                                             << " retrying every " << kLiveBackoff.count() << "s";
-                }
-                string change;
-                {
-                    lock_guard<mutex> lock(mu);
-                    if (backoff) ladder.restart(chrono::steady_clock::now());
-                    else change = ladder.tick(chrono::steady_clock::now(), fps, liveMaxWidth);
                 }
                 if (!change.empty()) logNotice("anchorbolt") << change;
-                // Pace to the target fps (or the backoff period), sleeping in
-                // slices so stop stays snappy.
-                auto until = backoff
-                    ? chrono::steady_clock::now() + kLiveBackoff
-                    : frameStart + chrono::duration_cast<chrono::steady_clock::duration>(
-                                       chrono::duration<double>(1.0 / fps));
-                while (liveCurrent(gen) && chrono::steady_clock::now() < until) {
-                    this_thread::sleep_for(chrono::milliseconds(10));
+                // Pace to the target fps (a backoff checks for its retry time),
+                // sleeping in slices so stop stays snappy. A late tick does not
+                // bunch up the next ones.
+                auto now = chrono::steady_clock::now();
+                auto interval = chrono::duration_cast<chrono::steady_clock::duration>(
+                    chrono::duration<double>(1.0 / fps));
+                next = backoff ? now + chrono::milliseconds(50) : max(next + interval, now);
+                while (liveCurrent(gen) && chrono::steady_clock::now() < next) {
+                    this_thread::sleep_for(min<chrono::steady_clock::duration>(
+                        chrono::milliseconds(10), next - chrono::steady_clock::now()));
                 }
             }
+            {
+                lock_guard<mutex> lock(mu);
+                caps.done = true;
+            }
+            caps.cv.notify_all();
+            for (auto& t : workers) t.join();   // a call in flight ends within its timeout
             string reason;
             {
                 lock_guard<mutex> lock(mu);
@@ -3864,18 +3889,91 @@ private:
             logNotice("anchorbolt") << "live stream stopped (" << reason << ")";
         }
 
-        // One upload slot: sends the newest captured frame and takes the reply
-        // like a control poll's. A frame with a crop goes as one body, the
-        // crop's JPEG after the frame's (kHdrCrop), so the two stay paired
-        // and the ladder times both.
-        void uploadLoop() {
+        // One capture thread of a live run: takes a ticket, asks the app, and
+        // hands the frame to the upload slots unless a later one went first.
+        void captureLoop(Captures& caps, uint64_t gen) {
+            httplib::Client cli(kAppMcpHost, opt.port);
+            cli.set_connection_timeout(2, 0);
+            cli.set_read_timeout(7, 0);
+            unique_lock<mutex> lock(mu);
+            for (;;) {
+                caps.cv.wait(lock, [&] { return caps.done || !caps.tickets.empty(); });
+                if (caps.done) break;
+                Ticket t = caps.tickets.front();
+                caps.tickets.pop_front();
+                lock.unlock();
+                Json args = {{"format", "jpg"}, {"width", t.width}, {"quality", t.quality}};
+                bool cropAsked = addCrop(cli, args, t.width, t.cropQuality);
+                auto sentAt = chrono::steady_clock::now();
+                optional<livecrop::Shot> shot;
+                if (auto r = callTool(cli, "tc_get_screenshot", args)) {
+                    shot = livecrop::parse(*r);
+                    if (shot->jpg.empty()) shot.reset();
+                }
+                auto now = chrono::steady_clock::now();
+                lock.lock();
+                --caps.inflight;
+                if (shot) {
+                    // The app's latency: how many calls overlap. The slowest of
+                    // the last ~second, so a call a little over the interval
+                    // now and then does not cost a frame.
+                    captureLat.push_back(chrono::duration<double, milli>(now - sentAt).count());
+                    if (captureLat.size() > kLatencyWindow) captureLat.pop_front();
+                    captureMs = *max_element(captureLat.begin(), captureLat.end());
+                    tookShot(*shot, cropAsked);
+                    if (shot->cropSourceWidth == 0) {
+                        shot->cropSourceWidth = shotSrcW;
+                        shot->cropSourceHeight = shotSrcH;
+                    }
+                    if (t.no > caps.delivered && liveGen == gen && liveRunning) {
+                        caps.delivered = t.no;
+                        // Every slot busy: the newer frame replaces the waiting one.
+                        ladder.captured(uploading >= uploadSlots || !pendingFrame.empty());
+                        pendingFrame = std::move(shot->jpg);
+                        pendingCrop.clear();
+                        pendingCropHdr.clear();
+                        if (cropAsked && !shot->cropJpg.empty() && shot->cropSourceWidth > 0 &&
+                            shot->cropSourceHeight > 0) {
+                            pendingCrop = std::move(shot->cropJpg);
+                            pendingCropHdr = to_string(pendingCrop.size()) + "," + to_string(shot->x) + "," +
+                                             to_string(shot->y) + "," + to_string(shot->w) + "," +
+                                             to_string(shot->h) + "," + to_string(shot->cropSourceWidth) +
+                                             "," + to_string(shot->cropSourceHeight);
+                        }
+                        pendingNo = ++frameNo;
+                        pendingStep = t.step;
+                        cv.notify_all();
+                    }
+                    caps.fails = 0;
+                    if (caps.backoff) {
+                        caps.backoff = false;
+                        logNotice("anchorbolt") << "live view: screenshots work again; back to "
+                                                << ladder.fps(liveFps) << " fps";
+                    }
+                } else {
+                    if (++caps.fails >= kLiveFailsBeforeBackoff && !caps.backoff) {
+                        caps.backoff = true;
+                        logWarning("anchorbolt") << "live view: " << caps.fails
+                                                 << " screenshot failures in a row (window hidden or not rendering?);"
+                                                 << " retrying every " << kLiveBackoff.count() << "s";
+                    }
+                    if (caps.backoff) caps.retryAt = now + kLiveBackoff;
+                }
+            }
+        }
+
+        // One upload slot (index i; slots from uploadSlots on wait): sends the
+        // newest captured frame and takes the reply like a control poll's. A
+        // frame with a crop goes as one body, the crop's JPEG after the
+        // frame's (kHdrCrop), so the two stay paired and the ladder times both.
+        void uploadLoop(int i) {
             tcx::curl::HttpClient cli;
             cli.setBaseUrl(opt.serverUrl);
             cli.setTimeout(5);
             const string path = "/api/liveframe/" + opt.appId;
             unique_lock<mutex> lock(mu);
             for (;;) {
-                cv.wait(lock, [&] { return stopping || !pendingFrame.empty(); });
+                cv.wait(lock, [&] { return stopping || (!pendingFrame.empty() && i < uploadSlots); });
                 if (stopping) break;
                 string jpg, cropHdr;
                 jpg.swap(pendingFrame);
@@ -3954,6 +4052,9 @@ private:
         uint64_t pendingNo = 0, frameNo = 0;
         int pendingStep = 0;       // ...and the step it was taken at
         int uploading = 0;         // upload slots with a frame in flight
+        int uploadSlots = 2;       // ...slots in use now (2 to kMaxUploadSlots, by the round trip)
+        double captureMs = 0;      // a capture's latency: the slowest of captureLat (0 = none yet)
+        deque<double> captureLat;  // ...the last kLatencyWindow captures, ms
         // The crop (livecrop): the server's focus, and per app launch whether
         // the app takes `crop` and what its last capture said about the window.
         bool liveFocus = false;
@@ -3961,6 +4062,7 @@ private:
         int liveFocusW = 0;   // focus.w: the browser's shown width, device px
         uint64_t cropLaunch = 0;
         int cropAble = -1;         // -1 = not known yet, 0 = no, 1 = yes
+        bool cropChecking = false; // a capture thread is asking tools/list
         chrono::steady_clock::time_point cropCheckAt{};   // tools/list retry
         int shotSrcW = 0, shotSrcH = 0;   // the window in px (sourceWidth/Height)
         double shotDpi = 0;

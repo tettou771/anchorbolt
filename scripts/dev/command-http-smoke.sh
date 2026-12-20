@@ -36,27 +36,46 @@
 #      lower than the crop; crop and frame paired in one response; the browser
 #      that moved last wins; an app that ignores crop is asked once; the
 #      ladder still steps down under a 250 KB/s upload limit with crops on
+#   q. 30 fps: the app asked ~30 times a second at steps 0-2 and 15 at
+#      steps 3-5 (a tight upload), also when a capture takes 80 ms (calls
+#      overlap, at most 3); the stream (GET /api/live/<id>/stream): its
+#      headers and record form, ~30 frames a second, the crop in the record
+#      for a browser whose /view says its mouse is over the frame; /view sets
+#      the width cap and the focus, and lapses; a slow reader gets frames
+#      skipped, not a backlog; 32 streams at once, the 33rd refused with 503
+#      while other requests still answer; a stream alone keeps the venue
+#      streaming; an older serve asking 10 fps gets 10; a venue whose frames
+#      carry no step (a 0.10.0 venue, emulated by the proxy, and with a
+#      0.10.0 binary as the third argument the real one) is asked for 10, not
+#      30; serve stops promptly with a stream open; a stream whose operator
+#      token is revoked ends within a few seconds. A serve started with
+#      ANCHORBOLT_TEST_NO_NOTSENT_LOWAT=1 (test only: leaves TCP_NOTSENT_LOWAT
+#      off, standing in for a platform without it, e.g. Windows) queues
+#      records for a slow reader; the dashboard detects that by the records'
+#      age and reopens the stream (checked in the browser, not here)
 #   o. (with an 0.9.x binary as the second argument) new start against an old
 #      serve: one warning, records still arrive; old start against the new
 #      serve: records arrive, serve says once that it has no commands
 # Then it measures the live frame rate through the proxy at 0, 80 and 150 ms
 # round-trip time (printed, not judged).
 #
-#   scripts/dev/command-http-smoke.sh <path to anchorbolt binary> [<0.9.x binary>]
+#   scripts/dev/command-http-smoke.sh <path to anchorbolt binary> [<0.9.x binary> [<0.10.0 binary>]]
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
 # ports >= 18000. The machine is never rebooted (ANCHORBOLT_REBOOT_CMD is a
-# script that leaves a marker). Needs python3, curl, jq. Takes about eight minutes.
+# script that leaves a marker). Needs python3, curl, jq. Takes about thirteen minutes.
 set -u
 
 BIN=${1:-}
 OLD=${2:-}
+OLD010=${3:-}
 if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
-    echo "usage: $0 <path to anchorbolt binary> [<0.9.x binary>]" >&2
+    echo "usage: $0 <path to anchorbolt binary> [<0.9.x binary> [<0.10.0 binary>]]" >&2
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 [ -n "$OLD" ] && OLD=$(cd "$(dirname "$OLD")" && pwd)/$(basename "$OLD")
+[ -n "$OLD010" ] && OLD010=$(cd "$(dirname "$OLD010")" && pwd)/$(basename "$OLD010")
 for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
@@ -120,7 +139,10 @@ trap 'exit 130' INT TERM
 #   dpi   px per point (default 2): health says the window in points
 #   crop  "new" (default); "old" = an app before #2002 (no crop in its
 #         schema); "ignore" = crop in its schema but ignored
-# Each screenshot call's width and crop arguments go to $APP_SHOTS.
+#   delay ms a screenshot call takes (default 0), like a real app's capture
+#         pipeline; calls at once each take that long
+# Each screenshot call's width and crop arguments, when it came in and when
+# it was answered go to $APP_SHOTS.
 cat > "$T/app/smokeapp" <<'EOF'
 #!/usr/bin/env -S python3 -I
 import base64, http.server, json, math, os, sys, time
@@ -140,7 +162,7 @@ def mode():
     except Exception:
         m = {}
     src = m.get("src", [2560, 1440])
-    return int(src[0]), int(src[1]), float(m.get("dpi", 2)), m.get("crop", "new")
+    return int(src[0]), int(src[1]), float(m.get("dpi", 2)), m.get("crop", "new"), float(m.get("delay", 0))
 def schema(n, crop):
     props = {}
     if n == "tc_get_screenshot":
@@ -158,7 +180,7 @@ class H(http.server.BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         m, p = req.get("method"), req.get("params", {})
         name, args = p.get("name"), p.get("arguments", {})
-        SRC_W, SRC_H, DPI, CROP = mode()
+        SRC_W, SRC_H, DPI, CROP, DELAY = mode()
         text = "{}"
         if m == "tools/list":
             res = {"tools": [schema(n, CROP) for n in TOOLS]}
@@ -167,6 +189,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 {"pid": os.getpid(), "fps": 60, "width": round(SRC_W / DPI), "height": round(SRC_H / DPI),
                  "uptimeSec": time.time() - t0, "toolLevel": "Control"})}]}
         elif name == "tc_get_screenshot":
+            t_in = time.time()
+            time.sleep(DELAY / 1000.0)
             shot[0] += 1
             w = min(int(args.get("width", SRC_W)), SRC_W)
             h = SRC_H * w // SRC_W
@@ -197,7 +221,8 @@ class H(http.server.BaseHTTPRequestHandler):
                                      "sourceWidth": SRC_W, "sourceHeight": SRC_H, "dpiScale": DPI})}]
             with open(os.environ["APP_SHOTS"], "a") as f:
                 f.write(json.dumps({"n": shot[0], "w": w, "q": q, "bytes": len(jpg), "crop": crop,
-                                    "cq": args.get("cropQuality"), "cbytes": cbytes}) + "\n")
+                                    "cq": args.get("cropQuality"), "cbytes": cbytes,
+                                    "in": t_in, "out": time.time()}) + "\n")
             res = {"content": content, "isError": content[0]["type"] == "text"}
         else:
             if name == "tc_slow":
@@ -228,8 +253,12 @@ export APP_MODE=$T/appmode APP_SHOTS=$T/shots.jsonl
 #   up_bps     bytes/s venue -> serve (request bodies), shared by every
 #              connection like one link; 0 or unset = unlimited
 #   down_bps   the same for serve -> venue (response bodies)
+#   live_fps   rewrite live.fps in the replies to the venue (an older serve
+#              asks for 10)
+#   strip_step drop X-Anchorbolt-Live-Step from live frames (a 0.10.0 venue
+#              does not send it)
 cat > "$T/proxy.py" <<'EOF'
-import http.client, http.server, json, sys, threading, time
+import http.client, http.server, json, socket, sys, threading, time
 listen, target, conf = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 lock = threading.Lock()
 def settings():
@@ -263,6 +292,10 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def setup(self):
         super().setup()
+        # Headers and body go out as two writes: without this the body waits
+        # for the venue's delayed ACK (~40 ms), more than half a 30 fps
+        # frame interval, and the venue would never see room to step up.
+        self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.fresh = True   # no request on this connection yet
     def fail(self):
         self.send_response(502)
@@ -289,10 +322,21 @@ class H(http.server.BaseHTTPRequestHandler):
             if j.get("results") and take("drop_res"):
                 return self.fail()
         conn = http.client.HTTPConnection("127.0.0.1", target, timeout=60)
-        hdrs = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection")}
+        conn.connect()
+        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        drop = ("host", "connection") + (("x-anchorbolt-live-step",) if c.get("strip_step") else ())
+        hdrs = {k: v for k, v in self.headers.items() if k.lower() not in drop}
         conn.request(method, self.path, body=body, headers=hdrs)
         r = conn.getresponse()
         data = r.read()
+        if c.get("live_fps") and r.status == 200 and self.path.startswith(("/api/control/", "/api/liveframe/")):
+            try:
+                j = json.loads(data)
+                if isinstance(j.get("live"), dict):
+                    j["live"]["fps"] = c["live_fps"]
+                    data = json.dumps(j).encode()
+            except Exception:
+                pass
         if control and r.status == 200:
             try:
                 cmds = json.loads(data).get("cmds")
@@ -687,14 +731,14 @@ echo "  no limit: step 0 after ${UP}s, frame $(frame_w) px"
 check "room to spare: steps up to step 0 (${UP}s)" [ "$UP" != never ]
 wait_w 1920 5
 check "top step at the default cap: 1920 px frames of a 2560 px window (got $(frame_w))" [ "$(frame_w)" = 1920 ]
-proxy '{"up_bps": 250000}'
+proxy '{"up_bps": 320000}'
 F_TIGHT=$(server_fps 4)
 DOWN=$(wait_step 3 60)
-echo "  250 KB/s up: ${F_TIGHT} frames/s at first; step 3 after ${DOWN}s"
+echo "  320 KB/s up: ${F_TIGHT} frames/s at first; step 3 after ${DOWN}s"
 check "tight upload: steps down to step 3 (${DOWN}s)" [ "$DOWN" != never ]
 sleep 3
 F_REC=$(server_fps 5)
-echo "  250 KB/s up at step 3: ${F_REC} frames/s, frame $(frame_w) px"
+echo "  320 KB/s up at step 3: ${F_REC} frames/s, frame $(frame_w) px"
 check "tight upload: frame rate recovers at step 3 (${F_REC}/s, ${F_TIGHT}/s at step 0)" le 8 "$F_REC"
 sleep 8
 check "tight upload: stays at step 3 (step $(cur_step))" [ "$(cur_step)" = 3 ]
@@ -947,6 +991,283 @@ BADCQ=$(jq -s 'map(select(.crop != null and .cq != (if .w <= 320 then 55 elif .w
 check "crop quality follows the step: 80 at 640 px and up, 65 at 480, 55 at 320 ($BADCQ off)" [ "$BADCQ" = 0 ]
 proxy '{}'
 unwatch "$WH"; unwatch "$WP"
+stop_venue
+rm -f "$APP_MODE"
+
+log "q. 30 fps, capture in flight, the stream"
+# The stream's reader (GET /api/live/smoke/stream), one mode per call:
+#   fmt   <secs>          records for <secs>: their form, fps, steps, and
+#                         whether each frame/crop split cleanly
+#   slow  <secs> <delay>  a browser that takes <delay> s per record (small
+#                         receive buffer): records read, frames skipped, the
+#                         last records' age
+#   cap   <n>             <n> streams open at once, then one more: statuses
+#   life  <secs>          records until the stream ends: count, end time
+# STREAM_COOKIE (env) goes with the request as its Cookie header.
+# Prints one JSON line. $1 = mode, $2 = query, rest = the mode's numbers.
+cat > "$T/stream.py" <<'PY'
+import http.client, json, os, socket, struct, sys, time
+port, mode, query = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+args = [float(a) for a in sys.argv[4:]]
+def opn(q, rcv=0):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.connect()
+    if rcv:
+        c.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcv)
+    cookie = os.environ.get("STREAM_COOKIE")
+    c.request("GET", "/api/live/smoke/stream?" + q, headers={"Cookie": cookie} if cookie else {})
+    return c, c.getresponse()
+def record(r):
+    n = struct.unpack(">I", r.read(4))[0]
+    h = json.loads(r.read(n))
+    frame = r.read(h["frame"])
+    crop = r.read(h["crop"]["bytes"]) if "crop" in h else b""
+    return h, frame, crop
+if mode == "fmt":
+    c, r = opn(query)
+    out = {"status": r.status, "type": r.getheader("Content-Type"), "cache": r.getheader("Cache-Control"),
+           "accel": r.getheader("X-Accel-Buffering"), "chunked": r.getheader("Transfer-Encoding")}
+    t0, n, steps, bad, keys, seqs, ages = time.time(), 0, set(), 0, set(), [], []
+    while time.time() - t0 < args[0]:
+        h, frame, crop = record(r)
+        n += 1
+        steps.add(h.get("step"))
+        keys |= set(h)
+        seqs.append(h["seq"])
+        ages.append(time.time() * 1000 - h["t"])
+        ok = frame.startswith(b"\xff\xd8") and frame.endswith(b"\xff\xd9") and b"crop " not in frame
+        if crop:
+            ok = ok and crop.startswith(b"\xff\xd8") and crop.endswith(b"\xff\xd9") and b"crop " in crop
+        bad += 0 if ok else 1
+    span = time.time() - t0
+    out.update(n=n, fps=round(n / span, 1), steps=sorted(s for s in steps if s is not None), bad=bad,
+               keys=sorted(keys), increasing=all(b > a for a, b in zip(seqs, seqs[1:])),
+               age_ms=round(sum(ages) / len(ages)))
+elif mode == "slow":
+    c, r = opn(query, 32768)
+    t0, n, skipped, last, ages = time.time(), 0, 0, None, []
+    while time.time() - t0 < args[0]:
+        h, _, _ = record(r)
+        n += 1
+        if last is not None:
+            skipped += h["seq"] - last - 1
+        last = h["seq"]
+        ages.append(time.time() * 1000 - h["t"])
+        time.sleep(args[1])
+    out = {"n": n, "skipped": skipped, "last_age_ms": round(max(ages[-3:]))}
+elif mode == "life":
+    # Records until the stream ends (or <secs>): how many, and when it ended.
+    c, r = opn(query)
+    n, t0 = 0, time.time()
+    try:
+        while time.time() - t0 < args[0]:
+            record(r)
+            n += 1
+    except Exception:
+        pass
+    out = {"status": r.status, "n": n, "ended": round(time.time(), 2)}
+elif mode == "cap":
+    held = [opn(query + "&v=cap%d" % i) for i in range(int(args[0]))]
+    c, r = opn(query + "&v=over")
+    t0 = time.time()
+    a = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    a.request("GET", "/api/apps")
+    ar = a.getresponse(); ar.read()
+    p = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    p.request("GET", "/api/live/smoke?v=poller")
+    pr = p.getresponse(); pr.read()
+    out = {"held": sum(1 for _, h in held if h.status == 200), "over": r.status,
+           "retry": r.getheader("Retry-After"), "apps": ar.status, "apps_s": round(time.time() - t0, 3),
+           "poll": pr.status}
+    for hc, hr in held:
+        hr.close(); hc.close()
+print(json.dumps(out))
+PY
+stream() { python3 -I "$T/stream.py" "$PORT" "$@"; }
+# Captures the app made in the last $1 s (from its log): "<calls/s> <most at once>
+# <widths>", calls at or under width $2 only when given.
+cap_rate() {
+    python3 -I - "$T/shots.jsonl" "$1" "${2:-0}" <<'PY'
+import json, sys, time
+secs, maxw = float(sys.argv[2]), int(sys.argv[3])
+now = time.time()
+L = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+L = [x for x in L if "in" in x and x["out"] >= now - secs and (not maxw or x["w"] <= maxw)]
+ev = sorted([(x["in"], 1) for x in L] + [(x["out"], -1) for x in L])
+cur = most = 0
+for _, d in ev:
+    cur += d
+    most = max(most, cur)
+print("%.1f %d %s" % (len(L) / secs, most, ",".join(str(w) for w in sorted({x["w"] for x in L})) or "-"))
+PY
+}
+view() {  # $1 = JSON body for POST /api/live/smoke/view; prints the status
+    curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/live/smoke/view"
+}
+appmode '{}'
+: > "$T/shots.jsonl"
+STEP_BASE=$(grep -c 'live view: step' "$T/start.log")   # a new run starts at step 2
+start_venue
+watch_live q1; WQ=$WATCH
+sleep 8
+read -r R MOST WS <<<"$(cap_rate 4)"
+echo "  step $(cur_step), no app latency: $R captures/s, at most $MOST at once ($WS px)"
+check "steps 0-2 at 30 fps: the app is asked ~30 times a second ($R/s at step $(cur_step))" le 26 "$R"
+appmode '{"delay": 80}'
+sleep 4
+read -r R MOST WS <<<"$(cap_rate 5)"
+echo "  app takes 80 ms a capture: $R captures/s, at most $MOST at once"
+check "80 ms a capture: still ~30 a second ($R/s), calls overlap ($MOST at once, at most 3)" \
+    eval 'le 26 "$R" && [ "$MOST" -ge 2 ] && [ "$MOST" -le 3 ]'
+S=$(stream fmt "w=1920&v=s1" 4)
+echo "  stream: $S"
+check "the stream: 200, chunked octet-stream, no-store, X-Accel-Buffering: no" \
+    eval '[ "$(jq -r "[.status, .type, .cache, .accel, .chunked] | join(\" \")" <<<"$S")" = "200 application/octet-stream no-store no chunked" ]'
+check "the stream's records: header {frame, seq, step, t}, frame JPEG whole, seq rising" \
+    eval '[ "$(jq -c .keys <<<"$S")" = "[\"frame\",\"seq\",\"step\",\"t\"]" ] && [ "$(jq .bad <<<"$S")" = 0 ] && [ "$(jq .increasing <<<"$S")" = true ]'
+check "the stream brings ~30 frames a second at step $(cur_step) ($(jq .fps <<<"$S")/s)" le 26 "$(jq .fps <<<"$S")"
+appmode '{}'
+# The crop rides in the record when this browser's mouse is over the frame (/view).
+( for _ in $(seq 12); do view '{"v":"s2","w":1920,"fx":0.5,"fy":0.5}' >/dev/null; sleep 0.5; done ) &
+VP=$!; WATCH_PIDS+=("$VP")
+sleep 1.5
+S=$(stream fmt "w=1920&v=s2" 3)
+check "a stream whose browser hovers (/view) gets the crop in each record, split cleanly ($(jq -c .keys <<<"$S"), bad $(jq .bad <<<"$S"))" \
+    eval '[ "$(jq -c .keys <<<"$S")" = "[\"crop\",\"frame\",\"seq\",\"step\",\"t\"]" ] && [ "$(jq .bad <<<"$S")" = 0 ]'
+check "/view sets the focus: the venue crops there (got $(last_crop))" [ "$(last_crop)" = "576,296,128,128 q80" ]
+unwatch "$VP"
+check "/view without fx/fy: the mouse left, crops stop" eval '[ "$(view "{\"v\":\"s2\",\"w\":1920}")" = 204 ] && sleep 1.5 && M=$(shots_mark) && sleep 2 && [ "$(shots_since "$M" | cut -d" " -f2)" = 0 ]'
+check "/view takes JSON only ($(curl -s -o /dev/null -w '%{http_code}' -X POST -d 'w=640' "$URL/api/live/smoke/view"))" \
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d 'w=640' "$URL/api/live/smoke/view")" = 415 ]
+check "/view for an unknown app: 404" \
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$URL/api/live/nosuchapp/view")" = 404 ]
+( for _ in $(seq 16); do view '{"v":"s3","w":640}' >/dev/null; sleep 0.5; done ) &
+VP=$!; WATCH_PIDS+=("$VP")
+wait_w 640 6
+check "/view w=640 caps the frames (got $(frame_w))" [ "$(frame_w)" = 640 ]
+unwatch "$VP"
+for _ in $(seq 50); do [ "$(frame_w)" -gt 640 ] 2>/dev/null && break; sleep 0.2; done
+check "...and the cap goes 5 s after its last /view (got $(frame_w))" [ "$(frame_w)" -gt 640 ]
+S=$(stream slow "w=1920&v=s4" 8 0.3)
+echo "  slow reader: $S"
+check "a slow reader gets frames skipped, not a backlog ($(jq .skipped <<<"$S") skipped, last ones $(jq .last_age_ms <<<"$S") ms old)" \
+    eval '[ "$(jq .skipped <<<"$S")" -gt 20 ] && [ "$(jq .last_age_ms <<<"$S")" -lt 1500 ]'
+S=$(stream cap "w=640" 32)
+echo "  32 streams open: $S"
+check "32 streams open at once; the 33rd gets 503 (Retry-After 30)" \
+    eval '[ "$(jq .held <<<"$S")" = 32 ] && [ "$(jq .over <<<"$S")" = 503 ] && [ "$(jq -r .retry <<<"$S")" = 30 ]'
+check "...meanwhile /api/apps answers at once ($(jq .apps_s <<<"$S") s) and the poll works ($(jq .poll <<<"$S"))" \
+    eval '[ "$(jq .apps <<<"$S")" = 200 ] && le "$(jq .apps_s <<<"$S")" 0.5 && [ "$(jq .poll <<<"$S")" = 200 ]'
+check "...and once they close a stream opens again" eval '[ "$(stream fmt "w=640&v=s5" 1 | jq .status)" = 200 ]'
+unwatch "$WQ"
+# A stream alone keeps the venue streaming; it ends within the stop delay
+# once the stream closes.
+grep -c 'live stream stopped' "$T/start.log" > "$T/q.stops"
+sleep 8
+S=$(stream fmt "w=1920&v=s6" 10)
+check "a stream alone keeps the venue streaming for 10 s ($(jq .n <<<"$S") frames, $(jq .fps <<<"$S")/s)" le 26 "$(jq .fps <<<"$S")"
+STOPPED=
+for _ in $(seq 100); do
+    [ "$(grep -c 'live stream stopped' "$T/start.log")" -gt "$(cat "$T/q.stops")" ] && { STOPPED=1; break; }
+    sleep 0.1
+done
+check "...and stops within 10 s once it closes" [ -n "$STOPPED" ]
+# Steps 3-5 at 15 fps: a tight upload pushes the venue down.
+watch_live q2; WQ=$WATCH
+proxy '{"up_bps": 120000}'
+D=$(wait_step 3 60)
+sleep 6
+read -r R MOST WS <<<"$(cap_rate 5 640)"
+echo "  120 KB/s up: step $(cur_step) after ${D}s; $R captures/s at <= 640 px ($WS px)"
+check "steps 3-5 at 15 fps: ~15 captures a second at step $(cur_step) ($R/s, $WS px)" \
+    eval '[ "$D" != never ] && le 12 "$R" && le "$R" 16'
+proxy '{}'
+# 15 fps at steps 3-5 counts as the target: with room again it steps up.
+U=$(wait_step 2 60)
+check "...and with the limit gone it steps back up to step 2 (${U}s): 15 fps there is not 'too few'" [ "$U" != never ]
+unwatch "$WQ"
+stop_venue
+# An older serve asks for 10 fps: the venue sends 10.
+proxy '{"live_fps": 10}'
+start_venue
+watch_live q3; WQ=$WATCH
+sleep 5
+read -r R MOST WS <<<"$(cap_rate 5)"
+check "an older serve's live.fps 10: ~10 captures a second ($R/s)" eval 'le 8.5 "$R" && le "$R" 11'
+unwatch "$WQ"
+proxy '{}'
+stop_venue
+# serve asks for 30 only once the frames say their step (the ladder); a
+# 0.10.0 venue streams a fixed 960 px and would take up to 15 as is.
+proxy '{"strip_step": true}'
+start_venue
+watch_live q4; WQ=$WATCH
+sleep 8
+read -r R MOST WS <<<"$(cap_rate 4)"
+check "frames without a step (0.10.0 venue, emulated): asked for 10, ~10 captures a second ($R/s)" \
+    eval 'le 8.5 "$R" && le "$R" 11'
+proxy '{}'
+sleep 6
+read -r R MOST WS <<<"$(cap_rate 4)"
+check "...the step back in the frames: 30 again ($R/s)" le 26 "$R"
+unwatch "$WQ"
+stop_venue
+if [ -n "$OLD010" ]; then
+    launch_venue "$OLD010"
+    wait_app >/dev/null
+    watch_live q5; WQ=$WATCH
+    sleep 12
+    read -r R MOST WS <<<"$(cap_rate 5)"
+    check "a real $("$OLD010" --version | awk '{print $2}') venue is asked for 10: ~10 captures a second ($R/s, $WS px)" \
+        eval 'le 8.5 "$R" && le "$R" 11'
+    unwatch "$WQ"
+    stop_venue
+else
+    log "  (no 0.10.0 binary given: the real old venue is skipped)"
+fi
+# A stream is checked again while open: its operator token revoked, it ends.
+start_venue
+"$BIN" token operator new keeper --role admin --data "$DATA" > /dev/null
+WT=$("$BIN" token operator new watcher --role viewer --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+STREAM_COOKIE="abtoken=$WT" python3 -I "$T/stream.py" "$PORT" life "w=640&v=s8" 30 > "$T/life.json" 2>&1 &
+LP=$!; WATCH_PIDS+=("$LP")
+sleep 6
+RT=$(date +%s.%N)
+"$BIN" token operator revoke watcher --data "$DATA" > /dev/null
+wait "$LP"
+S=$(cat "$T/life.json")
+EA=$(python3 -c "print('%.1f' % ($(jq .ended <<<"$S" 2>/dev/null || echo 0) - $RT))")
+echo "  stream of a revoked token: $S, ended ${EA}s after the revoke"
+check "a stream whose token is revoked ends within 4 s ($(jq .n <<<"$S") frames before, ended after ${EA}s)" \
+    eval '[ "$(jq .status <<<"$S")" = 200 ] && [ "$(jq .n <<<"$S")" -gt 20 ] && le "$EA" 4 && le 0 "$EA"'
+"$BIN" token operator revoke keeper --data "$DATA" > /dev/null   # open mode again
+stop_venue
+# A serve without TCP_NOTSENT_LOWAT queues seconds of records for a slow
+# reader (what the dashboard's backlog check is for).
+stop_serve
+ANCHORBOLT_TEST_NO_NOTSENT_LOWAT=1 start_serve "$BIN"
+start_venue
+watch_live q6; WQ=$WATCH
+sleep 3
+S=$(stream slow "w=1920&v=s9" 8 0.3)
+echo "  slow reader, TCP_NOTSENT_LOWAT off: $S"
+check "TCP_NOTSENT_LOWAT off (test stand-in for Windows): a slow reader's records queue ($(jq .last_age_ms <<<"$S") ms old)" \
+    eval '[ "$(jq .last_age_ms <<<"$S")" -gt 1500 ]'
+unwatch "$WQ"
+stop_venue
+stop_serve
+start_serve "$BIN"
+# A stream open at shutdown does not hold serve up.
+start_venue
+( python3 -I "$T/stream.py" "$PORT" fmt "w=640&v=s7" 30 >/dev/null 2>&1 ) &
+SP7=$!; WATCH_PIDS+=("$SP7")
+sleep 2
+T0=$(date +%s.%N)
+stop_serve
+SD=$(python3 -c "print('%.1f' % ($(date +%s.%N) - $T0))")
+check "serve stops within 3 s with a stream open (${SD}s)" le "$SD" 3
+unwatch "$SP7"
+start_serve "$BIN"
 stop_venue
 rm -f "$APP_MODE"
 
