@@ -619,10 +619,13 @@ then does not cost a frame), each on its own capture thread and connection.
 A tick with that many out is skipped. A reply that comes back after a later
 call's frame already went up is dropped, so frames go out in call order.
 
-**Upload slots.** Frames go up on `clamp(ceil(round trip × fps) + 1, 2, 6)`
+**Upload slots.** Frames go up on `clamp(ceil(round trip × fps) + 1, 2, 4)`
 parallel POSTs, the round trip being the quickest request of the last 5 s (as
 the steps below take it), so a long round trip costs less frame rate; a newer
 frame replaces one still waiting for a slot, and the server keeps the newest.
+Each slot holds a serve worker while it posts, so there are at most 4: past a
+round trip of about 130 ms they cannot carry 30 POSTs a second, and the frame
+rate (and with it the step, by the rules below) settles lower.
 Input while watching (mouse, keys) goes through
 `POST /api/input/<id>`, which queues it and answers at once — a drag sends ~20
 events a second, and waiting on each would hold a server thread — and reaches
@@ -647,13 +650,21 @@ only once the one before has gone out (with `TCP_NOTSENT_LOWAT`, above), and
 then the newest frame: a slow link gets fewer frames, not a queue of old ones
 (each frame is a whole JPEG, so skipping one breaks nothing). The response
 says `Cache-Control: no-store` and `X-Accel-Buffering: no`, so a proxy in
-between passes records on as they come. The stream needs the same role, scope
-and live permission as the poll, counts as a watching browser (its `w` caps
-the frames), and ends when the browser goes away, live stops being allowed
-for the app, no frame came for 15 s, after 10 minutes (the dashboard opens the
-next at once, so a revoked session is checked again), or at shutdown. Each
-holds a worker thread, so serve takes at most 32 at once; beyond that it
-answers `503` (`Retry-After: 30`) and that browser polls.
+between passes records on as they come. Where the platform has no
+`TCP_NOTSENT_LOWAT` (Windows) the kernel can still queue seconds of records
+for a slow browser; the dashboard watches for that itself: each record's age
+(`now − t`) minus the smallest seen on this stream (which cancels clock skew
+between browser and server) growing past 1 s means records are queueing, and
+it reopens the stream (dropping the queue) one width step lower. The stream
+needs the same role, scope and live permission as the poll, checked again
+every 2 s while it is open (a revoked token or session, a lowered role or an
+app taken out of the operator's scope ends it), counts as a watching browser
+(its `w` caps the frames), and ends when the browser goes away, live stops
+being allowed for the app, no frame came for 15 s, after 10 minutes (the
+dashboard opens the next at once), or at shutdown. Each holds a worker thread,
+so serve takes at most 32 at once; beyond that it answers `503`
+(`Retry-After: 30`) and that browser polls. A tab in the background (hidden)
+closes its stream, or stops polling, and opens it again when it is shown.
 
 What the stream request cannot carry once open — `w` and the mouse — goes in
 `POST /api/live/<id>/view` (JSON `{w, v, fx, fy, fw}`, read like the poll's
@@ -681,8 +692,11 @@ steps:
 | 4 | 480 | 50 | 65 | 15 |
 | 5 | 320 | 45 | 55 | 15 |
 
-The frame rate is the server's `live.fps` (30) or the step's cap, whichever
-is lower; the target fps below is that rate at the current step, so 15 fps at
+The frame rate is the server's `live.fps` or the step's cap, whichever is
+lower. serve asks for 30 once the venue's frames carry their step
+(`X-Anchorbolt-Live-Step`, sent by every venue with this step ladder), else
+10: a 0.10.0 venue streams a fixed 960 px and would take a higher rate as
+is; the target fps below is that rate at the current step, so 15 fps at
 step 3 is not "too few". Once a second it looks at that second's frames. It
 steps down when for 2 s in a row their transfer took longer than the frame
 interval, or when for 3 s in a row fewer than 80 % of the target fps reached
@@ -695,8 +709,9 @@ minus the round trip (the quickest request of the last 5 s, control polls
 included), so a far server alone does not lower the step, and an app that
 captures slowly does not either. Each change goes to the venue's log
 (`live view: step 2 -> 3 (640 px, quality 55, 15 fps): ...`). Versions mix:
-a server before this asks for 10 fps and gets 10; a 0.10.x venue takes the
-30 it is asked for as 15.
+a server before this asks for 10 fps and gets 10; a 0.10.0 venue (no
+ladder, no step header) is asked for 10 as before; a later 0.10.x venue takes
+the 30 it is asked for as 15.
 
 The cap is `live.maxWidth` in the server's reply: `serve --live-max-width`
 (default 1920, up to 3840), or less when a browser asks for less. The
