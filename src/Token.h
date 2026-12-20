@@ -12,11 +12,11 @@
 // config/ is the legacy flat layout, which every helper here still reads and
 // writes until serve migrates it at startup.
 //
-//   config/apps.json       {app-id: {token: hash, group?, hidden?}}
+//   config/apps.json       {app-id: {token: hash, group?, hidden?, description?}}
 //     ONE roster per app: the agent token (publish-only identity for the
 //     app's supervisor — any registered => every ingest request / WS hello
-//     must authenticate), its wall group, and the hidden flag. Mirrors the
-//     settings Apps tab.
+//     must authenticate), its wall group, the hidden flag and the operator's
+//     description. Mirrors the settings Apps tab.
 //
 //   config/operators.json  {name: {role, hash, created, scope?}}
 //     humans (and AIs) at the dashboard. Roles: viewer (read-only),
@@ -144,6 +144,16 @@ bool setHidden(const std::string& dataDir, const std::string& appId, bool hidden
 
 // App ids currently hidden, as a JSON array (seeds AppState on serve start).
 tc::Json hiddenApps(const std::string& dataDir);
+
+// --- description (plain text an operator writes about an app; shown to
+// everyone who can see the app, never to the fleet MCP) ---
+
+// Set (empty text = remove). Persists the roster (config/apps.json).
+bool setDescription(const std::string& dataDir, const std::string& appId,
+                    const std::string& text);
+
+// Every app's description as {app-id: text}.
+tc::Json descriptions(const std::string& dataDir);
 
 // --- sessions ---
 

@@ -1,0 +1,375 @@
+#!/usr/bin/env bash
+# Remote desktop links + descriptions smoke test (Linux). `anchorbolt start`
+# finds fake RustDesk / AnyDesk / TeamViewer / Chrome Remote Desktop installs
+# (ANCHORBOLT_TEST_RD_ROOT: the known install paths and PATH are looked up
+# under a temp dir, so the real tools on this machine are never run).
+# Checks:
+#   a. detection: the report reaches serve with the IDs, the alias, versions
+#      and RustDesk's server settings; the tools are run only with read-only
+#      arguments and without start's secrets in their environment
+#   b. secret files: RustDesk.toml is never opened (inotify + atime), while
+#      RustDesk2.toml is (the positive control)
+#   c. hostile IDs (`123;rm`, `1 2`, `x://y`, very long, empty, an HTML
+#      alias) give "ID unknown" and are not stored; a real ID change is an
+#      event
+#   d. serve --remote-desktop-links off: no IDs reach the dashboard
+#   e. descriptions: save, 2000-character limit, plain text only, viewer and
+#      scoped operator refused, events, not in the fleet MCP
+#   f. start --no-disk runs no tool
+#
+#   scripts/dev/remote-desktop-smoke.sh <path to anchorbolt binary>
+#
+# Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
+# ports >= 18000. Needs python3, curl, jq; inotifywait is used when present.
+# Takes about a minute.
+set -u
+
+BIN=${1:-}
+if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+    echo "usage: $0 <path to anchorbolt binary>" >&2
+    exit 2
+fi
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+for t in python3 curl jq; do
+    command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
+done
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-rdesk.XXXXXX")
+T=$(cd "$T" && pwd)
+export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
+mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
+DATA=$T/data
+PORT=$((18000 + RANDOM % 1000 * 2))
+MCP_PORT=$((PORT + 2000))
+URL=http://127.0.0.1:$PORT
+
+SERVE_PID=
+START_PID=
+INOTIFY_PID=
+FAILS=0
+RESULTS=()
+
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+result() {  # $1 = PASS/FAIL, $2 = text
+    RESULTS+=("$1 $2"); log "$1 $2"
+    [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    return 0
+}
+check() {  # $1 = text, rest = command; PASS when it succeeds
+    local what=$1; shift
+    if "$@"; then result PASS "$what"; else result FAIL "$what"; fi
+}
+
+app_pid() { cat "$T/app.pid" 2>/dev/null; }
+
+cleanup() {
+    [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
+    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
+    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
+    [ -n "$INOTIFY_PID" ] && kill -9 "$INOTIFY_PID" 2>/dev/null
+    if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# A minimal app: answers tc_get_health so start sends full heartbeats.
+cat > "$T/app/smokeapp" <<'EOF'
+#!/usr/bin/env -S python3 -I
+import http.server, json, os, time
+port = int(os.environ["TRUSSC_MCP_PORT"])
+open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
+t0 = time.time()
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        m, p = req.get("method"), req.get("params", {})
+        if m == "tools/list":
+            res = {"tools": [{"name": "tc_get_health"}]}
+        else:
+            res = {"content": [{"type": "text", "text": json.dumps(
+                {"pid": os.getpid(), "fps": 60, "uptimeSec": time.time() - t0})}]}
+        body = json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": res}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+EOF
+chmod +x "$T/app/smokeapp"
+export APP_PIDFILE=$T/app.pid
+
+# --- the fake tools ---------------------------------------------------------
+# Each logs its arguments (and whether start's secrets leaked into its
+# environment) to $RD_FAKE/calls.log and prints what $RD_FAKE/<tool>.* holds.
+R=$T/rdroot
+export RD_FAKE=$T/fake
+mkdir -p "$R/usr/bin" "$R/path" "$R/opt/google/chrome-remote-desktop" "$RD_FAKE"
+fake_head='#!/bin/sh
+tool=$(basename "$0")
+leak=
+[ -n "${ANCHORBOLT_TEST_RD_ROOT:-}${ANCHORBOLT_TOKEN:-}${TRUSSC_MCP_TOKEN:-}" ] && leak=" LEAK"
+echo "$tool $*$leak" >> "$RD_FAKE/calls.log"'
+cat > "$R/usr/bin/rustdesk" <<EOF
+$fake_head
+case "\$*" in
+  --get-id)  cat "\$RD_FAKE/rustdesk.id" ;;
+  --version) echo 1.4.6 ;;
+  *) exit 3 ;;
+esac
+EOF
+cat > "$R/path/anydesk" <<EOF
+$fake_head
+case "\$*" in
+  --get-id)    cat "\$RD_FAKE/anydesk.id" ;;
+  --get-alias) cat "\$RD_FAKE/anydesk.alias" ;;
+  --version)   echo 7.0.2 ;;
+  *) exit 3 ;;
+esac
+EOF
+cat > "$R/usr/bin/teamviewer" <<EOF
+$fake_head
+case "\$*" in
+  info) printf '\033[1mTeamViewer                           15.60.3  (DEB)\033[0m\n\n \033[1mTeamViewer ID:\033[0m       1122334455\n' ;;
+  *) exit 3 ;;
+esac
+EOF
+echo '#!/bin/sh' > "$R/opt/google/chrome-remote-desktop/chrome-remote-desktop"
+chmod +x "$R/usr/bin/rustdesk" "$R/path/anydesk" "$R/usr/bin/teamviewer" \
+         "$R/opt/google/chrome-remote-desktop/chrome-remote-desktop"
+echo 123456789 > "$RD_FAKE/rustdesk.id"
+echo 987654321 > "$RD_FAKE/anydesk.id"
+echo studio-pc@ad > "$RD_FAKE/anydesk.alias"
+
+# RustDesk's config: RustDesk2.toml may be read ([options] only); RustDesk.toml
+# holds secrets and must never be opened.
+RDC=$XDG_CONFIG_HOME/rustdesk
+mkdir -p "$RDC"
+cat > "$RDC/RustDesk2.toml" <<'EOF'
+rendezvous_server = 'rd.example.net:21116'
+unlock_pin = 'sentinel-pin'
+
+[options]
+custom-rendezvous-server = 'rd.example.net'
+api-server = 'http://rd.example.net:21114'
+key = 'sentinel-key'
+EOF
+cat > "$RDC/RustDesk.toml" <<'EOF'
+enc_id = 'sentinel'
+password = 'sentinel-password'
+key_pair = 'sentinel-keypair'
+EOF
+chmod 600 "$RDC/RustDesk.toml"
+touch -a -d '2001-01-01 00:00' "$RDC/RustDesk.toml"
+ATIME0=$(stat -c %X "$RDC/RustDesk.toml")
+if command -v inotifywait >/dev/null; then
+    inotifywait -m -q -e open -e access --format '%f %e' "$RDC" > "$T/inotify.log" 2>&1 &
+    INOTIFY_PID=$!
+    sleep 0.5
+fi
+
+start_serve() {  # extra serve args
+    "$BIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
+    SERVE_PID=$!
+    for _ in $(seq 50); do
+        curl -s -o /dev/null "$URL/" && return 0
+        sleep 0.2
+    done
+    echo "serve did not come up; see $T/serve.log" >&2
+    exit 1
+}
+stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
+stop_start() {
+    [ -n "$START_PID" ] || return 0
+    kill -TERM "$START_PID" 2>/dev/null; wait "$START_PID" 2>/dev/null; START_PID=
+    rm -f "$T/app.pid"
+}
+
+JAR_OP=$T/op.cookies JAR_VW=$T/viewer.cookies JAR_SC=$T/scoped.cookies
+apps() { curl -s -b "$JAR_OP" "$URL/api/apps"; }
+rd() {  # $1 = tool; prints its report entry as JSON ("null" when absent)
+    apps | jq -c ".[] | select(.id == \"smoke\") | (.remoteDesktop // []) | map(select(.tool == \"$1\")) | .[0]"
+}
+wait_rd() {  # $1 = tool, $2 = jq condition on the entry; up to 20 s
+    for _ in $(seq 100); do
+        [ "$(rd "$1" | jq -r "$2" 2>/dev/null)" = true ] && return 0
+        sleep 0.2
+    done
+    return 1
+}
+post() {  # $1 = cookie jar, $2 = path, $3 = JSON; prints the HTTP status
+    curl -s -o "$T/post.out" -w '%{http_code}' -b "$1" -X POST -H 'Content-Type: application/json' \
+        -d "$3" "$URL$2"
+}
+login() {  # $1 = jar, $2 = operator token
+    curl -s -o /dev/null -c "$1" -X POST -H 'Content-Type: application/json' \
+        -d "{\"token\":\"$2\"}" "$URL/api/login"
+}
+
+# ---------------------------------------------------------------------------
+log "temp dir $T, serve port $PORT, binary $BIN"
+TOKEN=$("$BIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+[ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
+OP=$("$BIN" token operator new opa --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+VW=$("$BIN" token operator new vw --role viewer --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+SC=$("$BIN" token operator new narrow --role operator --scope app:smoke --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+start_serve
+login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"; login "$JAR_SC" "$SC"
+
+log "a. detection"
+S_LOG=$T/start.log
+ANCHORBOLT_TEST_RD_ROOT=$R ANCHORBOLT_TEST_RD_INTERVAL_SEC=2 \
+    "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" --server "$URL" --token "$TOKEN" \
+    --log-dir "$T/venue-logs" --thumb-interval 0 >> "$S_LOG" 2>&1 &
+START_PID=$!
+check "a. RustDesk ID reaches serve" wait_rd rustdesk '.id == "123456789"'
+E=$(rd rustdesk)
+check "a. RustDesk version" [ "$(jq -r .version <<<"$E")" = 1.4.6 ]
+check "a. RustDesk server settings from RustDesk2.toml" \
+    [ "$(jq -r '[.config, .server, .apiServer] | join(" ")' <<<"$E")" = "true rd.example.net http://rd.example.net:21114" ]
+check "a. no other RustDesk2.toml value reaches serve" \
+    eval '! apps | grep -q -e sentinel -e "21116"'
+E=$(rd anydesk)
+check "a. AnyDesk (found on PATH): ID, alias, version" \
+    [ "$(jq -r '[.id, .alias, .version] | join(" ")' <<<"$E")" = "987654321 studio-pc@ad 7.0.2" ]
+E=$(rd teamviewer)
+check "a. TeamViewer from 'info' (colour codes stripped): ID and version" \
+    [ "$(jq -r '[.id, .version] | join(" ")' <<<"$E")" = "1122334455 15.60.3" ]
+check "a. Chrome Remote Desktop: installed, no ID" \
+    [ "$(rd chrome-remote-desktop | jq -c .)" = '{"tool":"chrome-remote-desktop"}' ]
+check "a. remoteDesktop is kept out of health" \
+    [ "$(apps | jq '.[] | select(.id == "smoke") | .health | has("remoteDesktop")')" = false ]
+
+log "c. hostile IDs"
+N_BEFORE=$(grep -c 'remote desktop\|remote-desktop' "$T/serve.log")
+for bad in '123;rm' '1 2' 'x://y' "$(printf '9%.0s' $(seq 2000))" '' '12345678901234567890' \
+           'abc"><img src=x onerror=alert(1)>' "\$(touch $T/pwned)" '1234567;'; do
+    printf '%s\n' "$bad" > "$RD_FAKE/rustdesk.id"
+    short=${bad:0:20}
+    check "c. RustDesk ID '$short' (${#bad} chars) -> ID unknown" \
+        wait_rd rustdesk '(has("id") | not) and .tool == "rustdesk"'
+    # Next value only after a scan with this one went out: wait for one more.
+    sleep 2.5
+done
+# A 100 KB answer: the output cap holds and nothing breaks.
+python3 -c 'print("7" * 100000)' > "$RD_FAKE/rustdesk.id"
+sleep 3
+check "c. a 100 KB answer -> ID unknown, start still running" \
+    eval 'wait_rd rustdesk "has(\"id\") | not" && kill -0 $START_PID'
+echo 'bad alias"><b>x</b>@ad' > "$RD_FAKE/anydesk.alias"
+echo '1 2' > "$RD_FAKE/anydesk.id"
+check "c. AnyDesk: hostile ID and alias -> neither shown" \
+    wait_rd anydesk '(has("id") | not) and (has("alias") | not)'
+check "c. hostile values are not stored anywhere in the data dir" \
+    eval '! grep -rqaF -e "123;rm" -e "x://y" -e "onerror" -e "pwned" -e "bad alias" "$DATA"'
+check "c. nothing was run through a shell" [ ! -e "$T/pwned" ]
+check "c. no hostile value in a log" \
+    eval '! grep -qF -e "123;rm" -e "onerror" "$T/serve.log" "$S_LOG"'
+echo 222333444 > "$RD_FAKE/rustdesk.id"
+check "c. a new valid ID shows" wait_rd rustdesk '.id == "222333444"'
+EV=$(curl -s -b "$JAR_OP" "$URL/api/alert/smoke")
+check "c. the ID change is an event (old and new ID, across reports without an ID)" \
+    eval 'jq -e "[.alerts[] | select(.event == \"remote-desktop\" and (.text | contains(\"from 123456789 to 222333444\")))] | length == 1" <<<"$EV" > /dev/null'
+echo studio-pc@ad > "$RD_FAKE/anydesk.alias"
+echo 987654321 > "$RD_FAKE/anydesk.id"
+wait_rd anydesk '.id == "987654321"' > /dev/null
+check "c. AnyDesk back to its ID: no event (same ID as before)" \
+    eval '[ "$(curl -s -b "$JAR_OP" "$URL/api/alert/smoke" | jq "[.alerts[] | select(.event == \"remote-desktop\")] | length")" = 1 ]'
+
+log "a. what the tools were run with"
+check "a. only read-only arguments (--get-id, --get-alias, --version, info)" \
+    eval '! grep -vE "^(rustdesk|anydesk) (--get-id|--get-alias|--version)\$|^teamviewer info\$" "$RD_FAKE/calls.log"'
+check "a. every tool was run" \
+    eval 'grep -q "^rustdesk --get-id" "$RD_FAKE/calls.log" && grep -q "^anydesk --get-alias" "$RD_FAKE/calls.log" && grep -q "^teamviewer info" "$RD_FAKE/calls.log"'
+check "a. start's secrets are not in the tools' environment" eval '! grep -q LEAK "$RD_FAKE/calls.log"'
+
+log "b. secret files"
+check "b. RustDesk.toml atime unchanged (never read)" [ "$(stat -c %X "$RDC/RustDesk.toml")" = "$ATIME0" ]
+if [ -n "$INOTIFY_PID" ]; then
+    check "b. inotify: RustDesk2.toml opened (control)" grep -q '^RustDesk2.toml OPEN' "$T/inotify.log"
+    check "b. inotify: RustDesk.toml never opened" eval '! grep -q "^RustDesk.toml " "$T/inotify.log"'
+else
+    result PASS "b. inotify checks skipped (no inotifywait)"
+fi
+
+log "e. descriptions"
+check "e. unauthenticated save -> 401" [ "$(post /dev/null /api/app/description '{"app":"smoke","text":"x"}')" = 401 ]
+check "e. viewer save -> 403" [ "$(post "$JAR_VW" /api/app/description '{"app":"smoke","text":"x"}')" = 403 ]
+DESC='Lobby, 2F. Call Sato 090-0000-0000. <img src=x onerror=alert(1)>'
+check "e. operator save -> 200" \
+    [ "$(post "$JAR_OP" /api/app/description "$(jq -nc --arg t "$DESC" '{app:"smoke",text:$t}')")" = 200 ]
+check "e. viewer reads it back unchanged (plain text)" \
+    [ "$(curl -s -b "$JAR_VW" "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .description')" = "$DESC" ]
+check "e. stored in the roster (config/apps.json)" \
+    [ "$(jq -r .smoke.description "$DATA/config/apps.json")" = "$DESC" ]
+T2000=$(python3 -c 'print("あ" * 2000, end="")')
+T2001=$(python3 -c 'print("あ" * 2001, end="")')
+check "e. 2000 characters (6000 bytes) -> 200" \
+    [ "$(post "$JAR_OP" /api/app/description "$(jq -nc --arg t "$T2000" '{app:"smoke",text:$t}')")" = 200 ]
+check "e. 2001 characters -> 400" \
+    [ "$(post "$JAR_OP" /api/app/description "$(jq -nc --arg t "$T2001" '{app:"smoke",text:$t}')")" = 400 ]
+check "e. a control character -> 400" \
+    [ "$(post "$JAR_OP" /api/app/description '{"app":"smoke","text":"a\u0007b"}')" = 400 ]
+check "e. unknown app -> 404" [ "$(post "$JAR_OP" /api/app/description '{"app":"nosuch","text":"x"}')" = 404 ]
+check "e. operator token in the cookie by hand (no session) -> 401" \
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: abtoken=$OP" -X POST -H 'Content-Type: application/json' -d '{"app":"smoke","text":"x"}' "$URL/api/app/description")" = 401 ]
+post "$JAR_OP" /api/app/description "$(jq -nc --arg t "$DESC" '{app:"smoke",text:$t}')" > /dev/null
+EV=$(curl -s -b "$JAR_OP" "$URL/api/alert/smoke")
+check "e. each change is an event naming who (3 changes)" \
+    [ "$(jq '[.alerts[] | select(.event == "description" and .text == "description changed by opa")] | length' <<<"$EV")" = 3 ]
+check "e. the event does not carry the text" eval '! grep -q "Sato" <<<"$EV"'
+check "e. tenant: viewer save -> 403" [ "$(post "$JAR_VW" /api/tenant/description '{"text":"x"}')" = 403 ]
+check "e. tenant: operator with a narrow scope -> 403" [ "$(post "$JAR_SC" /api/tenant/description '{"text":"x"}')" = 403 ]
+TD='Fleet of the spring show. Ask the front desk for keys.'
+check "e. tenant: operator save -> 200" [ "$(post "$JAR_OP" /api/tenant/description "$(jq -nc --arg t "$TD" '{text:$t}')")" = 200 ]
+TJ=$(curl -s -b "$JAR_VW" "$URL/api/tenant")
+check "e. tenant: viewer reads it, with who and when" \
+    [ "$(jq -r '[.description, .editedBy, (.editedAt | length > 0)] | join("|")' <<<"$TJ")" = "$TD|opa|true" ]
+check "e. tenant: 2001 characters -> 400" \
+    [ "$(post "$JAR_OP" /api/tenant/description "$(jq -nc --arg t "$T2001" '{text:$t}')")" = 400 ]
+check "e. tenant: the change is an event (state/tenant-events.jsonl, serve log)" \
+    eval 'grep -q "serve description changed by opa" "$DATA/state/tenant-events.jsonl" && grep -q "serve description changed by opa" "$T/serve.log"'
+MCP=$(curl -s -H "Authorization: Bearer $OP" -X POST -H 'Content-Type: application/json' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_apps","arguments":{}}}' "$URL/mcp")
+MCPT=$(curl -s -H "Authorization: Bearer $OP" -X POST -H 'Content-Type: application/json' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' "$URL/mcp")
+check "e. fleet MCP: list_apps answers without the description or IDs" \
+    eval 'grep -q smoke <<<"$MCP" && ! grep -q -e Sato -e "spring show" -e 222333444 <<<"$MCP"'
+check "e. fleet MCP: no description tool" \
+    eval '[ "$(jq ".result.tools | length" <<<"$MCPT")" -gt 0 ] && ! jq -r ".result.tools[].name" <<<"$MCPT" | grep -qi desc'
+
+log "d. --remote-desktop-links off"
+stop_serve
+start_serve --remote-desktop-links off
+login "$JAR_OP" "$OP"
+sleep 3
+check "d. app still reporting" [ "$(apps | jq -r '.[] | select(.id == "smoke") | .offline')" = false ]
+check "d. no remoteDesktop in /api/apps" \
+    [ "$(apps | jq '.[] | select(.id == "smoke") | has("remoteDesktop")')" = false ]
+check "d. said so at startup" grep -q 'remote-desktop-links off' "$T/serve.log"
+check "d. descriptions still there" \
+    [ "$(apps | jq -r '.[] | select(.id == "smoke") | .description')" = "$DESC" ]
+stop_serve
+start_serve
+login "$JAR_OP" "$OP"
+check "d. back on: the report (kept across the restart) shows again" wait_rd rustdesk '.id == "222333444"'
+check "d. bad --remote-desktop-links value is refused" \
+    eval '! timeout 5 "$BIN" serve --data "$T/other" --port $((PORT + 1)) --bind 127.0.0.1 --remote-desktop-links maybe > "$T/bad.log" 2>&1 && grep -q "needs on or off" "$T/bad.log"'
+
+stop_start
+
+log "f. --no-disk: no scan (the tools write logs of their own)"
+CALLS0=$(wc -l < "$RD_FAKE/calls.log")
+ANCHORBOLT_TEST_RD_ROOT=$R ANCHORBOLT_TEST_RD_INTERVAL_SEC=1 \
+    "$BIN" start -p "$T/app/smokeapp" --port $((MCP_PORT + 2)) --server "$URL" --token "$TOKEN" \
+    --no-disk --thumb-interval 0 >> "$T/start-nodisk.log" 2>&1 &
+START_PID=$!
+sleep 5
+check "f. no tool was run" [ "$(wc -l < "$RD_FAKE/calls.log")" = "$CALLS0" ]
+stop_start
+stop_serve
+echo
+echo "summary:"
+for r in "${RESULTS[@]}"; do echo "  $r"; done
+[ $FAILS -eq 0 ]

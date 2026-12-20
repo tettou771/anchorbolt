@@ -211,13 +211,13 @@ bool saveApps(const string& dataDir, const Json& apps) {
            saveRegistry(dataDir, fs::path(dataDir) / "groups.json", groups);
 }
 
-// Drop an entry once nothing is left in it (no token, no group, not hidden) —
-// a fully-reset app should disappear from the roster.
+// Drop an entry once nothing is left in it (no token, no group, not hidden,
+// no description) — a fully-reset app should disappear from the roster.
 void pruneAppEntry(Json& apps, const string& id) {
     if (!apps.contains(id) || !apps[id].is_object()) return;
     const Json& e = apps[id];
     if (e.value("token", "").empty() && e.value("group", "").empty() &&
-        !e.value("hidden", false))
+        !e.value("hidden", false) && e.value("description", "").empty())
         apps.erase(id);
 }
 
@@ -591,6 +591,32 @@ Json hiddenApps(const string& dataDir) {
     Json out = Json::array();
     for (auto& [id, e] : apps.items())
         if (e.is_object() && e.value("hidden", false)) out.push_back(id);
+    return out;
+}
+
+// --- description ---
+
+bool setDescription(const string& dataDir, const string& appId, const string& text) {
+    bool bad = false;
+    Json apps = loadApps(dataDir, &bad);
+    if (bad) return false;
+    if (text.empty()) {
+        if (apps.contains(appId) && apps[appId].is_object()) apps[appId].erase("description");
+        pruneAppEntry(apps, appId);
+    } else {
+        apps[appId]["description"] = text;
+    }
+    return saveApps(dataDir, apps);
+}
+
+Json descriptions(const string& dataDir) {
+    auto view = appsView(dataDir);
+    Json out = Json::object();
+    for (auto& [id, e] : view->items()) {
+        if (!e.is_object()) continue;
+        auto it = e.find("description");
+        if (it != e.end() && it->is_string() && !it->get<string>().empty()) out[id] = *it;
+    }
     return out;
 }
 

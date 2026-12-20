@@ -19,6 +19,7 @@
 #include "Control.h"
 #include "Version.h"
 #include "Token.h"
+#include "RemoteDesktop.h"
 
 #include <TrussC.h>
 #include <impl/httplib.h>   // localhost MCP calls only (plain http)
@@ -172,6 +173,41 @@ void sleepChecked(double sec) {
     while (!g_stop && chrono::steady_clock::now() < until) {
         this_thread::sleep_for(chrono::milliseconds(100));
     }
+}
+
+// Remote desktop tools on this machine (RemoteDesktop.h). A thread of its
+// own scans at startup and every 10 minutes, off the supervision loop and the
+// live view; the heartbeat carries the report when it changed, and again
+// once an hour so a server that lost it gets it back.
+struct RdState {
+    mutex m;
+    Json report;
+    uint64_t gen = 0;   // bumped when the report changes (0 = no scan yet)
+};
+
+// ANCHORBOLT_TEST_RD_INTERVAL_SEC replaces the 10 minutes: a TEST HOOK ONLY.
+int rdScanIntervalSec() {
+    const char* v = getenv("ANCHORBOLT_TEST_RD_INTERVAL_SEC");
+    int n = v && *v ? atoi(v) : 0;
+    return n > 0 ? n : 600;
+}
+
+// Detached: it holds the state through its own reference, so a process
+// that exits mid-scan does not destroy what the thread still uses.
+void startRdScanner(shared_ptr<RdState> state) {
+    thread([state]() {
+        while (!g_stop) {
+            Json r = rdesk::scan();
+            {
+                lock_guard<mutex> lock(state->m);
+                if (state->gen == 0 || r != state->report) {
+                    state->report = std::move(r);
+                    ++state->gen;
+                }
+            }
+            sleepChecked(rdScanIntervalSec());
+        }
+    }).detach();
 }
 
 // The Bearer token every request to the app's MCP server carries ("" = none):
@@ -5555,6 +5591,13 @@ int cmdStart(const vector<string>& args) {
     }
 
     const bool canReboot = !opt.denyReboot && !rebootCommand().empty() && autostartSupported();
+    // Remote desktop report: scanned only when there is a server to tell,
+    // and not with --no-disk (the tools write logs of their own, e.g.
+    // RustDesk on every --get-id).
+    auto rdState = make_shared<RdState>();
+    uint64_t rdSentGen = 0;
+    chrono::steady_clock::time_point rdSentAt{};
+    if (push && !opt.noDisk) startRdScanner(rdState);
     int restarts = 0;
     while (!g_stop) {
         // The app's log for this run (a daily file, or none with --no-disk).
@@ -5640,6 +5683,16 @@ int cmdStart(const vector<string>& args) {
                           {"reboot", canReboot},
                           {"screenshots", !opt.noScreenshots}, {"mcp", mcpState}};
             if (!appGit.empty()) hb["git"] = appGit;
+            {
+                lock_guard<mutex> lock(rdState->m);
+                auto now = chrono::steady_clock::now();
+                if (rdState->gen != 0 &&
+                    (rdState->gen != rdSentGen || now - rdSentAt >= chrono::hours(1))) {
+                    hb["remoteDesktop"] = rdState->report;
+                    rdSentGen = rdState->gen;
+                    rdSentAt = now;
+                }
+            }
             push->heartbeat(std::move(hb));
         };
 
