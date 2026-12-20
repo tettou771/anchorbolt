@@ -4396,6 +4396,23 @@ function closeLiveStream() {
   liveStream = null;
   s.ctl.abort();
 }
+// A tab in the background shows nothing: it gives up its stream (a
+// connection of the browser's few per host) or stops polling, and picks the
+// stream up again when shown. The venue stops streaming meanwhile if no one
+// else watches.
+document.addEventListener('visibilitychange', () => {
+  if (!liveOn) return;
+  if (document.hidden) {
+    closeLiveStream();
+    if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+    if (liveAbort) { liveAbort.abort(); liveAbort = null; }
+    livePollGen++;
+    liveMode = 'hidden';
+  } else if (liveMode === 'hidden') {
+    liveStreamRetryAt = 0;
+    openLiveStream();
+  }
+});
 function liveFallback(why) {
   closeLiveStream();
   if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
@@ -4420,35 +4437,60 @@ async function readLiveStream(s, id) {
     return;
   }
   const reader = r.body.getReader();
-  let buf = new Uint8Array(0);
-  let recStart = 0;          // when the first byte of the record at buf[0] came
+  // The bytes read, as the pieces they came in: a record's parts are taken
+  // off the front without gluing the pieces together (only the 4-byte
+  // length and the small header are copied into one).
+  const q = { parts: [], size: 0 };
+  const take = n => {
+    const out = [];
+    while (n > 0) {
+      const p = q.parts[0];
+      if (p.length <= n) { out.push(p); q.parts.shift(); n -= p.length; q.size -= p.length; }
+      else { out.push(p.subarray(0, n)); q.parts[0] = p.subarray(n); q.size -= n; n = 0; }
+    }
+    return out;
+  };
+  const glue = ps => {
+    if (ps.length === 1) return ps[0];
+    const b = new Uint8Array(ps.reduce((a, p) => a + p.length, 0));
+    let o = 0;
+    for (const p of ps) { b.set(p, o); o += p.length; }
+    return b;
+  };
+  let hl = -1, hdr = null;   // the record being read: its header length, then its header
+  let recStart = 0;          // when its first byte came
   const dec = new TextDecoder();
   try {
     for (;;) {
       const { value, done } = await reader.read();
       if (done || liveStream !== s) break;
       const now = performance.now();
-      if (!buf.length) recStart = now;
-      const b = new Uint8Array(buf.length + value.length);
-      b.set(buf);
-      b.set(value, buf.length);
-      buf = b;
-      for (;;) {
-        if (buf.length < 4) break;
-        const hl = ((buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3]) >>> 0;
-        if (hl > 65536) throw new Error('bad record');
-        if (buf.length < 4 + hl) break;
-        const hdr = JSON.parse(dec.decode(buf.subarray(4, 4 + hl)));
+      if (!q.size && hl < 0) recStart = now;
+      q.parts.push(value);
+      q.size += value.length;
+      while (liveStream === s) {
+        if (hl < 0) {
+          if (q.size < 4) break;
+          const b = glue(take(4));
+          hl = ((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]) >>> 0;
+          if (hl > 65536) throw new Error('bad record');
+        }
+        if (!hdr) {
+          if (q.size < hl) break;
+          hdr = JSON.parse(dec.decode(glue(take(hl))));
+        }
         const fb = hdr.frame >>> 0, c = hdr.crop || null, cb = c ? c.bytes >>> 0 : 0;
-        const end = 4 + hl + fb + cb;
-        if (buf.length < end) break;
-        const blob = new Blob([buf.subarray(4 + hl, 4 + hl + fb)], { type: 'image/jpeg' });
+        if (q.size < fb + cb) break;
+        const blob = new Blob(take(fb), { type: 'image/jpeg' });
+        const cparts = take(cb);
         let crop = null;
         if (c && cb > 0 && c.sourceWidth > 0 && c.sourceHeight > 0)
-          crop = { blob: new Blob([buf.subarray(4 + hl + fb, end)], { type: 'image/jpeg' }),
+          crop = { blob: new Blob(cparts, { type: 'image/jpeg' }),
                    x: c.x, y: c.y, w: c.w, h: c.h, sw: c.sourceWidth, sh: c.sourceHeight };
-        buf = buf.slice(end);
-        liveStreamFrame(s, hdr, blob, crop, end, now - recStart);
+        const h = hdr, bytes = 4 + hl + fb + cb;
+        hl = -1;
+        hdr = null;
+        liveStreamFrame(s, h, blob, crop, bytes, now - recStart);
         recStart = now;
       }
     }
@@ -4463,8 +4505,26 @@ async function readLiveStream(s, id) {
   else liveFallback('the stream ended');
 }
 
+// Records queueing up (where serve has no TCP_NOTSENT_LOWAT, the kernel can
+// hold seconds of them for a slow link): a record's age, now - t, beyond the
+// smallest seen on this stream (the clocks' skew cancels out) by over
+// kLiveBacklogMs. Reopening the stream drops the queue; w goes a step down.
+const kLiveBacklogMs = 1000;
+let liveReopens = 0;
 function liveStreamFrame(s, hdr, blob, crop, bytes, linkMs) {
   const w = s.win;
+  if (hdr.t > 0) {
+    const age = Date.now() - hdr.t;
+    s.minAge = Math.min(s.minAge ?? age, age);
+    if (age - s.minAge > kLiveBacklogMs) {
+      const down = kLiveLadder.find(x => x < liveWant());
+      if (down) liveCap = down;
+      liveChangedAt = Date.now();
+      liveReopens++;
+      openLiveStream();
+      return;
+    }
+  }
   if (s.lastSeq && hdr.seq > s.lastSeq + 1) w.skipped += Math.min(hdr.seq - s.lastSeq - 1, 1000);
   s.lastSeq = hdr.seq;
   s.frames++;
