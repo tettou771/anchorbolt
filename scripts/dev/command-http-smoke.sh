@@ -44,15 +44,22 @@
 #      the width cap and the focus, and lapses; a slow reader gets frames
 #      skipped, not a backlog; 32 streams at once, the 33rd refused with 503
 #      while other requests still answer; a stream alone keeps the venue
-#      streaming; an older serve asking 10 fps gets 10; serve stops promptly
-#      with a stream open
+#      streaming; an older serve asking 10 fps gets 10; a venue whose frames
+#      carry no step (a 0.10.0 venue, emulated by the proxy, and with a
+#      0.10.0 binary as the third argument the real one) is asked for 10, not
+#      30; serve stops promptly with a stream open; a stream whose operator
+#      token is revoked ends within a few seconds. A serve started with
+#      ANCHORBOLT_TEST_NO_NOTSENT_LOWAT=1 (test only: leaves TCP_NOTSENT_LOWAT
+#      off, standing in for a platform without it, e.g. Windows) queues
+#      records for a slow reader; the dashboard detects that by the records'
+#      age and reopens the stream (checked in the browser, not here)
 #   o. (with an 0.9.x binary as the second argument) new start against an old
 #      serve: one warning, records still arrive; old start against the new
 #      serve: records arrive, serve says once that it has no commands
 # Then it measures the live frame rate through the proxy at 0, 80 and 150 ms
 # round-trip time (printed, not judged).
 #
-#   scripts/dev/command-http-smoke.sh <path to anchorbolt binary> [<0.9.x binary>]
+#   scripts/dev/command-http-smoke.sh <path to anchorbolt binary> [<0.9.x binary> [<0.10.0 binary>]]
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
 # ports >= 18000. The machine is never rebooted (ANCHORBOLT_REBOOT_CMD is a
@@ -61,12 +68,14 @@ set -u
 
 BIN=${1:-}
 OLD=${2:-}
+OLD010=${3:-}
 if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
-    echo "usage: $0 <path to anchorbolt binary> [<0.9.x binary>]" >&2
+    echo "usage: $0 <path to anchorbolt binary> [<0.9.x binary> [<0.10.0 binary>]]" >&2
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 [ -n "$OLD" ] && OLD=$(cd "$(dirname "$OLD")" && pwd)/$(basename "$OLD")
+[ -n "$OLD010" ] && OLD010=$(cd "$(dirname "$OLD010")" && pwd)/$(basename "$OLD010")
 for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
@@ -246,6 +255,8 @@ export APP_MODE=$T/appmode APP_SHOTS=$T/shots.jsonl
 #   down_bps   the same for serve -> venue (response bodies)
 #   live_fps   rewrite live.fps in the replies to the venue (an older serve
 #              asks for 10)
+#   strip_step drop X-Anchorbolt-Live-Step from live frames (a 0.10.0 venue
+#              does not send it)
 cat > "$T/proxy.py" <<'EOF'
 import http.client, http.server, json, socket, sys, threading, time
 listen, target, conf = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
@@ -313,7 +324,8 @@ class H(http.server.BaseHTTPRequestHandler):
         conn = http.client.HTTPConnection("127.0.0.1", target, timeout=60)
         conn.connect()
         conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        hdrs = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection")}
+        drop = ("host", "connection") + (("x-anchorbolt-live-step",) if c.get("strip_step") else ())
+        hdrs = {k: v for k, v in self.headers.items() if k.lower() not in drop}
         conn.request(method, self.path, body=body, headers=hdrs)
         r = conn.getresponse()
         data = r.read()
@@ -990,9 +1002,11 @@ log "q. 30 fps, capture in flight, the stream"
 #                         receive buffer): records read, frames skipped, the
 #                         last records' age
 #   cap   <n>             <n> streams open at once, then one more: statuses
+#   life  <secs>          records until the stream ends: count, end time
+# STREAM_COOKIE (env) goes with the request as its Cookie header.
 # Prints one JSON line. $1 = mode, $2 = query, rest = the mode's numbers.
 cat > "$T/stream.py" <<'PY'
-import http.client, json, socket, struct, sys, time
+import http.client, json, os, socket, struct, sys, time
 port, mode, query = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 args = [float(a) for a in sys.argv[4:]]
 def opn(q, rcv=0):
@@ -1000,7 +1014,8 @@ def opn(q, rcv=0):
     c.connect()
     if rcv:
         c.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcv)
-    c.request("GET", "/api/live/smoke/stream?" + q)
+    cookie = os.environ.get("STREAM_COOKIE")
+    c.request("GET", "/api/live/smoke/stream?" + q, headers={"Cookie": cookie} if cookie else {})
     return c, c.getresponse()
 def record(r):
     n = struct.unpack(">I", r.read(4))[0]
@@ -1040,6 +1055,17 @@ elif mode == "slow":
         ages.append(time.time() * 1000 - h["t"])
         time.sleep(args[1])
     out = {"n": n, "skipped": skipped, "last_age_ms": round(max(ages[-3:]))}
+elif mode == "life":
+    # Records until the stream ends (or <secs>): how many, and when it ended.
+    c, r = opn(query)
+    n, t0 = 0, time.time()
+    try:
+        while time.time() - t0 < args[0]:
+            record(r)
+            n += 1
+    except Exception:
+        pass
+    out = {"status": r.status, "n": n, "ended": round(time.time(), 2)}
 elif mode == "cap":
     held = [opn(query + "&v=cap%d" % i) for i in range(int(args[0]))]
     c, r = opn(query + "&v=over")
@@ -1171,6 +1197,66 @@ check "an older serve's live.fps 10: ~10 captures a second ($R/s)" eval 'le 8.5 
 unwatch "$WQ"
 proxy '{}'
 stop_venue
+# serve asks for 30 only once the frames say their step (the ladder); a
+# 0.10.0 venue streams a fixed 960 px and would take up to 15 as is.
+proxy '{"strip_step": true}'
+start_venue
+watch_live q4; WQ=$WATCH
+sleep 8
+read -r R MOST WS <<<"$(cap_rate 4)"
+check "frames without a step (0.10.0 venue, emulated): asked for 10, ~10 captures a second ($R/s)" \
+    eval 'le 8.5 "$R" && le "$R" 11'
+proxy '{}'
+sleep 6
+read -r R MOST WS <<<"$(cap_rate 4)"
+check "...the step back in the frames: 30 again ($R/s)" le 26 "$R"
+unwatch "$WQ"
+stop_venue
+if [ -n "$OLD010" ]; then
+    launch_venue "$OLD010"
+    wait_app >/dev/null
+    watch_live q5; WQ=$WATCH
+    sleep 12
+    read -r R MOST WS <<<"$(cap_rate 5)"
+    check "a real $("$OLD010" --version | awk '{print $2}') venue is asked for 10: ~10 captures a second ($R/s, $WS px)" \
+        eval 'le 8.5 "$R" && le "$R" 11'
+    unwatch "$WQ"
+    stop_venue
+else
+    log "  (no 0.10.0 binary given: the real old venue is skipped)"
+fi
+# A stream is checked again while open: its operator token revoked, it ends.
+start_venue
+"$BIN" token operator new keeper --role admin --data "$DATA" > /dev/null
+WT=$("$BIN" token operator new watcher --role viewer --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+STREAM_COOKIE="abtoken=$WT" python3 -I "$T/stream.py" "$PORT" life "w=640&v=s8" 30 > "$T/life.json" 2>&1 &
+LP=$!; WATCH_PIDS+=("$LP")
+sleep 6
+RT=$(date +%s.%N)
+"$BIN" token operator revoke watcher --data "$DATA" > /dev/null
+wait "$LP"
+S=$(cat "$T/life.json")
+EA=$(python3 -c "print('%.1f' % ($(jq .ended <<<"$S" 2>/dev/null || echo 0) - $RT))")
+echo "  stream of a revoked token: $S, ended ${EA}s after the revoke"
+check "a stream whose token is revoked ends within 4 s ($(jq .n <<<"$S") frames before, ended after ${EA}s)" \
+    eval '[ "$(jq .status <<<"$S")" = 200 ] && [ "$(jq .n <<<"$S")" -gt 20 ] && le "$EA" 4 && le 0 "$EA"'
+"$BIN" token operator revoke keeper --data "$DATA" > /dev/null   # open mode again
+stop_venue
+# A serve without TCP_NOTSENT_LOWAT queues seconds of records for a slow
+# reader (what the dashboard's backlog check is for).
+stop_serve
+ANCHORBOLT_TEST_NO_NOTSENT_LOWAT=1 start_serve "$BIN"
+start_venue
+watch_live q6; WQ=$WATCH
+sleep 3
+S=$(stream slow "w=1920&v=s9" 8 0.3)
+echo "  slow reader, TCP_NOTSENT_LOWAT off: $S"
+check "TCP_NOTSENT_LOWAT off (test stand-in for Windows): a slow reader's records queue ($(jq .last_age_ms <<<"$S") ms old)" \
+    eval '[ "$(jq .last_age_ms <<<"$S")" -gt 1500 ]'
+unwatch "$WQ"
+stop_venue
+stop_serve
+start_serve "$BIN"
 # A stream open at shutdown does not hold serve up.
 start_venue
 ( python3 -I "$T/stream.py" "$PORT" fmt "w=640&v=s7" 30 >/dev/null 2>&1 ) &
