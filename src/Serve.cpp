@@ -2801,7 +2801,8 @@ const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
   #dScrubTime.live { color: #3fb950; border-color: #2b4a35; }
   #dValues { display: flex; flex-wrap: wrap; gap: 8px; }
   #dValues:empty { display: none; }
-  .chip { background: #242832; border: 1px solid #323844; border-radius: 6px;
+)HTML"
+R"HTML(  .chip { background: #242832; border: 1px solid #323844; border-radius: 6px;
           padding: 4px 10px; font-size: 13px; }
   .chip b { color: #9aa3b2; font-weight: 500; margin-right: 6px; }
   .graph { background: #14161b; border: 1px solid #262b34; border-radius: 8px;
@@ -4182,7 +4183,8 @@ function liveToApp(e) {
   return { x, y };
 }
 
-// DOM MouseEvent.button (0:L, 1:M, 2:R) → sokol/tc convention (0:L, 1:R, 2:M).
+)HTML"
+R"HTML(// DOM MouseEvent.button (0:L, 1:M, 2:R) → sokol/tc convention (0:L, 1:R, 2:M).
 function tcButton(domBtn) { return [0, 2, 1][domBtn] ?? 0; }
 
 let liveDown = null;   // in-progress press: { start, sx, sy, pressSent, button }
