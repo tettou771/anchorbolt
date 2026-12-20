@@ -3437,6 +3437,9 @@ private:
                 if (liveFocus) {
                     liveFocusX = std::clamp(jsafe::num(f, "x", 0.5), 0.0, 1.0);
                     liveFocusY = std::clamp(jsafe::num(f, "y", 0.5), 0.0, 1.0);
+                    // The browser's shown width in device px (0 = an older
+                    // server or dashboard did not say).
+                    liveFocusW = (int)std::clamp<int64_t>(jsafe::i64(f, "w", 0), 0, 16384);
                 }
                 if (!liveRunning && !stopping) startLive();
             } else if (l.is_null()) {
@@ -3723,6 +3726,9 @@ private:
             }
             lock_guard<mutex> lock(mu);
             if (!liveFocus || cropAble != 1 || shotSrcW <= 0 || width >= shotSrcW) return false;
+            // The browser shows the frame no wider than it is: a crop would
+            // be scaled down to the same detail.
+            if (liveFocusW > 0 && width >= liveFocusW) return false;
             // dpiScale of the last reply; before one says, the window's px
             // over its points, else 1.
             int winW = g_appWinW, winH = g_appWinH;
@@ -3952,6 +3958,7 @@ private:
         // the app takes `crop` and what its last capture said about the window.
         bool liveFocus = false;
         double liveFocusX = 0, liveFocusY = 0;
+        int liveFocusW = 0;   // focus.w: the browser's shown width, device px
         uint64_t cropLaunch = 0;
         int cropAble = -1;         // -1 = not known yet, 0 = no, 1 = yes
         chrono::steady_clock::time_point cropCheckAt{};   // tools/list retry

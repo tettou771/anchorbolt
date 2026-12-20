@@ -30,7 +30,8 @@
 #      costs at most one step (the step trace is printed)
 #   p. full-resolution crop (TrussC #2002 `crop`, emulated by the app): only
 #      while a browser's mouse is over the frame, only when the frame is
-#      scaled down, only for an app whose schema has crop; then with every
+#      scaled down and narrower than the browser's shown width (fw; garbage
+#      or none = crop as before), only for an app whose schema has crop; then with every
 #      capture; rect math at the centre, the edges, dpiScale 1 and 2, a window
 #      lower than the crop; crop and frame paired in one response; the browser
 #      that moved last wins; an app that ignores crop is asked once; the
@@ -741,9 +742,11 @@ relaunch_app() {
     wait_app "$a" >/dev/null || { echo "app not relaunched" >&2; exit 1; }
     sleep 8   # health seen, live captures back
 }
-# A browser whose mouse is over the frame at $2,$3 (0-1). Sets WATCH.
+# A browser whose mouse is over the frame at $2,$3 (0-1), showing the frame
+# $4 device px wide (fw; sent as is, none when absent). Sets WATCH.
 watch_hover() {
-    ( while :; do curl -s -o /dev/null --max-time 5 "$URL/api/live/smoke?v=$1&fx=$2&fy=$3"; sleep 0.11; done ) >/dev/null 2>&1 &
+    local q="v=$1&fx=$2&fy=$3"; [ -n "${4:-}" ] && q="$q&fw=$4"
+    ( while :; do curl -s -o /dev/null --max-time 5 "$URL/api/live/smoke?$q"; sleep 0.11; done ) >/dev/null 2>&1 &
     WATCH=$!
     WATCH_PIDS+=("$WATCH")
 }
@@ -843,6 +846,27 @@ unwatch "$WH"   # gone without a word (tab closed)
 sleep 2
 M=$(shots_mark); sleep 3; read -r N C <<<"$(shots_since "$M")"
 check "browser gone: its focus lapses, crops stop ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = 0 ]'
+
+# fw: the browser's shown width. A frame at least that wide needs no crop.
+FWD=$(tail -1 "$T/shots.jsonl" | jq -r .w)   # the venue's frame width now
+# Captures over 3 s while h1 hovers at the centre sending fw=$1: "<N> <C>".
+hover_fw() {
+    local m; watch_hover h1 0.5 0.5 "$1"; WH=$WATCH; sleep 2
+    m=$(shots_mark); sleep 3; shots_since "$m"; unwatch "$WH"
+}
+read -r N C <<<"$(hover_fw $((FWD + 1)))"
+check "fw $((FWD + 1)) wider than the ${FWD} px frame: a crop with every capture ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = "$N" ]'
+read -r N C <<<"$(hover_fw "$FWD")"
+check "fw ${FWD} = the frame's width: no crop ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = 0 ]'
+read -r N C <<<"$(hover_fw 320)"
+check "fw 320 under the frame's width: no crop ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = 0 ]'
+read -r N C <<<"$(hover_fw "")"
+check "no fw (an older dashboard): a crop with every capture ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = "$N" ]'
+for g in -5 abc 0 1.5e3; do
+    read -r N C <<<"$(hover_fw "$g")"
+    check "fw '$g' ignored, as if none: a crop with every capture ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = "$N" ]'
+done
+curl -s -o /dev/null "$URL/api/live/smoke?v=h1"; sleep 1.5   # the mouse left
 
 appmode '{"src": [800, 450], "dpi": 1}'; relaunch_app
 watch_hover h1 0.5 0.5; WH=$WATCH; sleep 3

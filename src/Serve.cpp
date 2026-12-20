@@ -153,8 +153,9 @@ struct AppState {
     vector<unsigned char> liveCrop;
     string liveCropRect;
     // Where each browser's mouse is over the frame (GET /api/live?fx=&fy=),
-    // by viewer; the one that moved last is the venue's live.focus.
-    struct LiveFocus { double x, y; chrono::steady_clock::time_point moved, seen; };
+    // by viewer; the one that moved last is the venue's live.focus. w: that
+    // browser's shown frame width in device px (&fw=, 0 = not said).
+    struct LiveFocus { double x, y; int w; chrono::steady_clock::time_point moved, seen; };
     map<string, LiveFocus> liveFocus;
     // An operator has this app's detail view open: the venue polls fast.
     chrono::steady_clock::time_point watchedUntil{};
@@ -4116,7 +4117,10 @@ async function pollLiveFrame() {
   const ctl = new AbortController();
   liveAbort = ctl;
   let blob = null, step = null, dl = 0, crop = null;
-  const hover = liveHover ? '&fx=' + liveHover.fx.toFixed(4) + '&fy=' + liveHover.fy.toFixed(4) : '';
+  // fw: the frame's drawn width in device px; a venue frame this wide needs no crop.
+  const fw = Math.round(document.getElementById('dLiveImg').getBoundingClientRect().width * (window.devicePixelRatio || 1));
+  const hover = liveHover ? '&fx=' + liveHover.fx.toFixed(4) + '&fy=' + liveHover.fy.toFixed(4) +
+                            (fw > 0 ? '&fw=' + fw : '') : '';
   try {
     const r = await fetch('/api/live/' + encodeURIComponent(id) + '?w=' + w + '&v=' + liveViewer + hover +
                           '&s=' + Date.now(), { signal: ctl.signal, cache: 'no-store' });
@@ -4193,8 +4197,9 @@ const liveImg = document.getElementById('dLiveImg');
 // Full-resolution crop around the mouse. While the mouse is over the frame
 // (watching or in control), each poll sends its place on the frame (fx, fy:
 // 0-1); the venue then adds a crop there at the app's native resolution to
-// frames it has to scale down, and the poll's reply carries the crop of the
-// very frame it returns. The crop is laid over that spot of the frame; it
+// frames it has to scale down and narrower than this browser shows them (fw:
+// the frame's drawn width in device px), and the poll's reply carries the
+// crop of the very frame it returns. The crop is laid over that spot of the frame; it
 // takes no pointer events, so clicks map as before (liveToApp).
 let liveHover = null;   // { fx, fy } while the mouse is over the frame
 let liveCrop = null;    // the crop shown: { x, y, w, h, sw, sh } (px)
@@ -6457,7 +6462,9 @@ int cmdServe(const vector<string>& args) {
     //
     // ?fx=&fy= (0-1 on the frame) say this browser's mouse is over it; the
     // venue is told the position of the one that moved last (live.focus) and
-    // sends a full-resolution crop around it with each frame. A request with
+    // sends a full-resolution crop around it with each frame. &fw= (with
+    // fx/fy) is that browser's shown frame width in device px (focus.w); the
+    // venue skips the crop when its frame is at least that wide. A request with
     // fx/fy gets that crop in the same response, after the frame's JPEG:
     // X-Live-Crop "<crop bytes>,<x>,<y>,<w>,<h>,<sourceWidth>,<sourceHeight>"
     // (px), so the overlay always matches the frame under it.
@@ -6495,6 +6502,14 @@ int cmdServe(const vector<string>& args) {
             if (!isfinite(fx) || !isfinite(fy) || fx < 0 || fx > 1 || fy < 0 || fy > 1) fx = fy = -1;
         }
         bool hover = fx >= 0;
+        // fw: the frame's shown width in device px (with fx/fy; else 0). A
+        // venue frame at least this wide needs no crop.
+        int fw = 0;
+        if (hover && req.has_param("fw")) {
+            const string v = req.get_param_value("fw");
+            if (!v.empty() && v.size() <= 9 && all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; }))
+                fw = std::clamp(stoi(v), 0, 16384);
+        }
         auto now = chrono::steady_clock::now();
         vector<unsigned char> frame, crop;
         string cropRect;
@@ -6526,9 +6541,10 @@ int cmdServe(const vector<string>& args) {
                     if (f->second.x != fx || f->second.y != fy) f->second.moved = now;
                     f->second.x = fx;
                     f->second.y = fy;
+                    f->second.w = fw;
                     f->second.seen = now;
                 } else if (fs.size() < kMaxLiveViewers) {
-                    fs[viewer] = AppState::LiveFocus{fx, fy, now, now};
+                    fs[viewer] = AppState::LiveFocus{fx, fy, fw, now, now};
                 }
                 if (!st.liveFrame.empty() && now - st.liveAt <= chrono::seconds(5)) {
                     frame = st.liveFrame;   // copy out; don't hold the lock over the send
@@ -6571,6 +6587,7 @@ int cmdServe(const vector<string>& args) {
         int maxWidth = g_liveMaxWidth;
         const AppState::LiveFocus* focus = nullptr;
         double fx = 0, fy = 0;
+        int fw = 0;
         bool liveAllowed = commandAllowed("live_start") && !appSendsNoImages(id);
         {
             lock_guard<mutex> lock(g_appsMutex);
@@ -6584,7 +6601,7 @@ int cmdServe(const vector<string>& args) {
                 for (auto& [key, f] : it->second.liveFocus)
                     if (now - f.seen <= chrono::milliseconds(kLiveFocusMs) && (!focus || f.moved > focus->moved))
                         focus = &f;
-                if (focus) { fx = focus->x; fy = focus->y; }
+                if (focus) { fx = focus->x; fy = focus->y; fw = focus->w; }
             }
         }
         Json r = {{"proto", control::kProto}, {"cmds", std::move(cmds)}, {"live", nullptr},
@@ -6593,7 +6610,11 @@ int cmdServe(const vector<string>& args) {
             r["live"] = {{"fps", 10}, {"width", min(960, maxWidth)}, {"quality", 60},
                          {"maxWidth", maxWidth}};
             // A browser's mouse over the frame: the venue adds a crop there.
-            if (focus) r["live"]["focus"] = {{"x", fx}, {"y", fy}};
+            // w: that browser's shown width (device px), when it said one.
+            if (focus) {
+                r["live"]["focus"] = {{"x", fx}, {"y", fy}};
+                if (fw > 0) r["live"]["focus"]["w"] = fw;
+            }
         }
         return r;
     };
