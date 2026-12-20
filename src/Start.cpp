@@ -158,6 +158,10 @@ mutex g_rebootMutex;
 string g_rebootCmdId;
 string g_rebootBy;
 atomic<bool> g_updateVerify{false};      // next app run must prove the update
+// The app as the supervision loop sees it, for the live view's crop: a
+// counter bumped per launch, and the window size (points) from health.
+atomic<uint64_t> g_appLaunch{0};
+atomic<int> g_appWinW{0}, g_appWinH{0};
 void onSignal(int) { g_stop = true; }
 
 // Sleep in small slices so SIGINT stays responsive.
@@ -250,12 +254,23 @@ ToolReply callToolOnce(httplib::Client& cli, const string& name, const Json& arg
         Json content = result.at("content");
         Json out = Json::object();
         bool haveImage = false, haveText = false;
+        int images = 0;
         for (auto& block : content) {
             string type = block.value("type", "");
-            if (type == "image") {
+            if (type == "image" && images == 1) {
+                // A second image (tc_get_screenshot with `crop`): it and the
+                // text after it go to out["crop"].
+                out["crop"] = {{"data", block.at("data")},
+                               {"mimeType", block.value("mimeType", "image/jpeg")}};
+                ++images;
+            } else if (type == "image" && images == 0) {
                 out["data"] = block.at("data");
                 out["mimeType"] = block.value("mimeType", "image/jpeg");
                 haveImage = true;
+                ++images;
+            } else if (type == "text" && images == 2) {
+                Json t = Json::parse(block.at("text").get<string>(), nullptr, false);
+                if (t.is_object() && out["crop"].size() == 2) out["crop"].update(t);
             } else if (type == "text" && !haveText) {
                 haveText = true;
                 reply.text = block.at("text").get<string>();
@@ -2950,13 +2965,13 @@ int64_t machineUptimeSec() {
 // venue's own upload measurements (a browser's limit arrives separately, as
 // the server's live.maxWidth, and caps every step's width).
 //
-//   step  width                 quality
-//   0     the cap (maxWidth)    75
-//   1     1280                  70
-//   2     960                   60   (where a run starts: 0.10.0's fixed setting)
-//   3     640                   55
-//   4     480                   50
-//   5     320                   45
+//   step  width                 quality   cropQuality (livecrop)
+//   0     the cap (maxWidth)    75        80
+//   1     1280                  70        80
+//   2     960                   60        80   (where a run starts: 0.10.0's fixed setting)
+//   3     640                   55        80
+//   4     480                   50        65
+//   5     320                   45        55
 //
 // Once a second, from that second's frames:
 //   - down one step when for 2 s in a row the frames' transfer took longer
@@ -2984,6 +2999,7 @@ public:
     int step() const { return step_; }
     int width(int cap) const { return width(step_, cap); }
     int quality() const { return kSteps[step_].quality; }
+    int cropQuality() const { return kSteps[step_].cropQuality; }
 
     // A (re)start of the stream, or a capture backoff: measure afresh.
     void restart(Clock::time_point now) {
@@ -3055,8 +3071,9 @@ public:
     }
 
 private:
-    struct Step { int width; int quality; };   // width 0 = the cap
-    static constexpr Step kSteps[kCount] = {{0, 75}, {1280, 70}, {960, 60}, {640, 55}, {480, 50}, {320, 45}};
+    struct Step { int width; int quality; int cropQuality; };   // width 0 = the cap
+    static constexpr Step kSteps[kCount] = {{0, 75, 80},  {1280, 70, 80}, {960, 60, 80},
+                                            {640, 55, 80}, {480, 50, 65},  {320, 45, 55}};
     static constexpr auto kHold = chrono::seconds(5);
     static constexpr auto kFloorWindow = chrono::seconds(5);
     static constexpr int kSlowSec = 2, kLowSec = 3, kSpareSec = 10;
@@ -3083,6 +3100,89 @@ private:
     deque<pair<Clock::time_point, double>> mins_;   // per-second quickest request
 };
 
+// The live view's full-resolution crop: while a browser has its mouse over
+// the frame (the server's live.focus, 0-1 on the image) and the frame is
+// scaled down, each capture also asks tc_get_screenshot for `crop` (TrussC
+// #2002): a square of kSidePx image px around the focus, at native
+// resolution, taken from the same frame. The reply then carries the full
+// image + its metadata, then the crop image + its metadata.
+namespace livecrop {
+
+constexpr int kSidePx = 256;    // the crop's side in image px; its JPEG
+                                // quality follows the step (LiveLadder)
+
+// One tc_get_screenshot reply, as callToolOnce folded it (the second image
+// and its text under "crop"). The metadata key names are TrussC's; this is
+// the one place that reads them.
+struct Shot {
+    string jpg;                          // the full frame
+    int sourceWidth = 0, sourceHeight = 0;   // the window in px; 0 = not said
+    double dpiScale = 0;                 // px per point; 0 = not said
+    bool hasCrop = false;                // a second image came back
+    string cropJpg;                      // ...decoded (empty = unusable)
+    int x = 0, y = 0, w = 0, h = 0;      // its rect after clipping, px
+    int cropSourceWidth = 0, cropSourceHeight = 0;   // 0 = not said
+};
+
+Shot parse(const Json& out) {
+    Shot s;
+    auto bytes = [](const Json& j) {
+        if (!j.contains("data") || !j["data"].is_string()) return string();
+        auto v = b64decode(j["data"].get<string>());
+        return string(v.begin(), v.end());
+    };
+    auto px = [](const Json& j, const char* key) {
+        return (int)std::clamp(jsafe::num(j, key, 0), 0.0, 100000.0);
+    };
+    s.jpg = bytes(out);
+    s.sourceWidth = px(out, "sourceWidth");
+    s.sourceHeight = px(out, "sourceHeight");
+    s.dpiScale = std::clamp(jsafe::num(out, "dpiScale", 0), 0.0, 16.0);
+    const Json& c = jsafe::object(out, "crop");
+    if (c.empty()) return s;
+    s.hasCrop = true;
+    s.x = px(c, "x");
+    s.y = px(c, "y");
+    s.w = px(c, "width");
+    s.h = px(c, "height");
+    s.cropSourceWidth = px(c, "sourceWidth");
+    s.cropSourceHeight = px(c, "sourceHeight");
+    if (s.cropSourceWidth == 0) s.cropSourceWidth = s.sourceWidth;
+    if (s.cropSourceHeight == 0) s.cropSourceHeight = s.sourceHeight;
+    if (s.dpiScale == 0) s.dpiScale = std::clamp(jsafe::num(c, "dpiScale", 0), 0.0, 16.0);
+    if (s.w > 0 && s.h > 0) s.cropJpg = bytes(c);
+    return s;
+}
+
+// The crop to ask for, in window points [x, y, w, h]: a square of kSidePx
+// image px (kSidePx / dpi points) centred on the focus (fx, fy: 0-1 of the
+// window) and shifted to stay inside the window. A window smaller than the
+// square starts it at 0; the app clips the rest.
+//
+// The app turns points into px as floor(x * dpi) .. ceil((x + w) * dpi)
+// (fractional edges round outward), so the origin goes on a whole px: else
+// the crop comes back kSidePx + 1 wide. Where p / dpi * dpi is not exactly p
+// again (dpi 1.25, 1.5, ...), the rect is inset a quarter px on each side so
+// the same rounding still lands on p .. p + kSidePx.
+array<double, 4> rect(double fx, double fy, double winW, double winH, double dpi) {
+    const double d = dpi > 0 ? dpi : 1.0;
+    auto place = [d](double f, double size) {   // the origin in whole px
+        double sizePx = std::round(size * d);
+        double v = std::round(std::clamp(f, 0.0, 1.0) * sizePx - kSidePx / 2.0);
+        return std::clamp(v, 0.0, max(0.0, sizePx - kSidePx));
+    };
+    const double px = place(fx, winW), py = place(fy, winH);
+    auto exact = [d](double p, double pt, double len) {
+        return std::floor(pt * d) == p && std::ceil((pt + len) * d) == p + kSidePx;
+    };
+    const double side = kSidePx / d;
+    if (exact(px, px / d, side) && exact(py, py / d, side)) return {px / d, py / d, side, side};
+    const double in = (kSidePx - 0.5) / d;
+    return {(px + 0.25) / d, (py + 0.25) / d, in, in};
+}
+
+}  // namespace livecrop
+
 // The venue's end of the command channel (Control.h): plain HTTP to the fleet
 // server, so it goes wherever the records go (proxies included).
 //
@@ -3099,7 +3199,10 @@ private:
 //     browser is watching; two upload slots POST them as raw JPEG to
 //     /api/liveframe/<id>, so a slow round trip does not halve the frame rate.
 //     Width and quality follow the uplink (LiveLadder), capped by the
-//     server's live.maxWidth.
+//     server's live.maxWidth. While the reply's live.focus says a browser's
+//     mouse is over the frame, each capture also takes a full-resolution
+//     crop there (livecrop; its quality follows the step too) and the crop
+//     rides in the same POST.
 //     Their replies carry commands too: live input lands with the next frame.
 // Restart and reboot are handed to the supervision loop (g_restartRequested,
 // g_rebootRequested); the loop answers reboot through reply().
@@ -3328,10 +3431,20 @@ private:
                                                      : jsafe::i64(l, "width", 960);
                 liveMaxWidth = (int)std::clamp<int64_t>(cap, control::kLiveMinWidth, control::kLiveMaxWidthLimit);
                 liveWantNs = nowNs();
+                // A browser's mouse over the frame (servers after 0.10.x).
+                const Json& f = jsafe::object(l, "focus");
+                liveFocus = f.contains("x") && f.contains("y") && f["x"].is_number() && f["y"].is_number();
+                if (liveFocus) {
+                    liveFocusX = std::clamp(jsafe::num(f, "x", 0.5), 0.0, 1.0);
+                    liveFocusY = std::clamp(jsafe::num(f, "y", 0.5), 0.0, 1.0);
+                }
                 if (!liveRunning && !stopping) startLive();
-            } else if (l.is_null() && liveRunning) {
-                liveRunning = false;   // the capture thread logs the stop
-                liveStopReason = "nobody watching";
+            } else if (l.is_null()) {
+                liveFocus = false;
+                if (liveRunning) {
+                    liveRunning = false;   // the capture thread logs the stop
+                    liveStopReason = "nobody watching";
+                }
             }
         }
 
@@ -3572,6 +3685,76 @@ private:
 
         bool liveCurrent(uint64_t gen) const { return liveRunning && liveGen == gen && !g_stop; }
 
+        // Add `crop` (livecrop) to this capture's arguments when the server
+        // says a browser's mouse is over the frame, the app takes `crop` (its
+        // tools/list schema, checked once per app launch) and the frame will
+        // be scaled down. True when added. Called without mu.
+        bool addCrop(httplib::Client& cli, Json& args, int width, int cropQuality) {
+            uint64_t launch = g_appLaunch;
+            bool check = false;
+            {
+                lock_guard<mutex> lock(mu);
+                if (cropLaunch != launch) {
+                    cropLaunch = launch;
+                    cropAble = -1;
+                    cropCheckAt = {};
+                    shotSrcW = shotSrcH = 0;
+                    shotDpi = 0;
+                }
+                if (!liveFocus) return false;
+                check = cropAble < 0 && chrono::steady_clock::now() >= cropCheckAt;
+            }
+            if (check) {
+                int able = -1;
+                if (auto r = callRpc(cli, "tools/list")) {
+                    able = 0;
+                    for (auto& t : jsafe::array(*r, "tools"))
+                        if (jsafe::str(t, "name") == "tc_get_screenshot" &&
+                            jsafe::object(jsafe::object(t, "inputSchema"), "properties").contains("crop"))
+                            able = 1;
+                }
+                lock_guard<mutex> lock(mu);
+                if (cropLaunch != launch) return false;
+                cropAble = able;
+                if (able < 0) cropCheckAt = chrono::steady_clock::now() + chrono::seconds(5);
+                else if (able == 0) logNotice("anchorbolt") << "live view: the app's tc_get_screenshot has no crop"
+                                                               " (TrussC before #2002): no full-resolution crops";
+                else logNotice("anchorbolt") << "live view: the app's tc_get_screenshot takes crop";
+            }
+            lock_guard<mutex> lock(mu);
+            if (!liveFocus || cropAble != 1 || shotSrcW <= 0 || width >= shotSrcW) return false;
+            // dpiScale of the last reply; before one says, the window's px
+            // over its points, else 1.
+            int winW = g_appWinW, winH = g_appWinH;
+            double dpi = shotDpi > 0 ? shotDpi : winW > 0 ? (double)shotSrcW / winW : 1.0;
+            double ptW = winW > 0 ? winW : shotSrcW / dpi;
+            double ptH = winH > 0 ? winH : shotSrcH / dpi;
+            auto r = livecrop::rect(liveFocusX, liveFocusY, ptW, ptH, dpi);
+            args["crop"] = {r[0], r[1], r[2], r[3]};
+            args["cropQuality"] = cropQuality;
+            return true;
+        }
+
+        // What a capture's reply tells about the window (mu held). An app
+        // that answered a `crop` with one image ignores it (TrussC before
+        // #2002 does not check arguments): no crops until it restarts.
+        void tookShot(const livecrop::Shot& shot, bool cropAsked) {
+            if (shot.dpiScale > 0) shotDpi = shot.dpiScale;
+            if (shot.sourceWidth > 0) {
+                shotSrcW = shot.sourceWidth;
+                shotSrcH = shot.sourceHeight;
+            } else if (shotDpi > 0 && g_appWinW > 0) {
+                // Not said: the window's points (health) times dpiScale.
+                shotSrcW = (int)lround(g_appWinW * shotDpi);
+                shotSrcH = (int)lround(g_appWinH * shotDpi);
+            }
+            if (cropAsked && !shot.hasCrop && cropAble == 1) {
+                cropAble = 0;
+                logNotice("anchorbolt") << "live view: the app returned one image for a crop (it ignores"
+                                           " crop): no full-resolution crops until it restarts";
+            }
+        }
+
         void liveLoop(uint64_t gen) {
             httplib::Client cli(kAppMcpHost, opt.port);
             cli.set_connection_timeout(2, 0);
@@ -3591,30 +3774,45 @@ private:
                     break;
                 }
                 int fps = std::clamp(liveFps.load(), 1, 15);
-                int step, width, quality;
+                int step, width, quality, cropQuality;
                 {
                     lock_guard<mutex> lock(mu);
                     step = ladder.step();
                     width = ladder.width(liveMaxWidth);
                     quality = ladder.quality();
+                    cropQuality = ladder.cropQuality();
                 }
                 Json args = {{"format", "jpg"}, {"width", width}, {"quality", quality}};
+                bool cropAsked = addCrop(cli, args, width, cropQuality);
                 bool ok = false;
                 if (auto t = callTool(cli, "tc_get_screenshot", args)) {
-                    if (t->contains("data") && (*t)["data"].is_string()) {
-                        auto jpg = b64decode((*t)["data"].get<string>());
-                        if (!jpg.empty()) {
-                            lock_guard<mutex> lock(mu);
-                            if (liveGen == gen && liveRunning) {
-                                // Both slots busy: the newer frame replaces the waiting one.
-                                ladder.captured(uploading >= 2 || !pendingFrame.empty());
-                                pendingFrame.assign(jpg.begin(), jpg.end());
-                                pendingNo = ++frameNo;
-                                pendingStep = step;
-                                cv.notify_all();
-                            }
-                            ok = true;
+                    livecrop::Shot shot = livecrop::parse(*t);
+                    if (!shot.jpg.empty()) {
+                        lock_guard<mutex> lock(mu);
+                        tookShot(shot, cropAsked);
+                        if (shot.cropSourceWidth == 0) {
+                            shot.cropSourceWidth = shotSrcW;
+                            shot.cropSourceHeight = shotSrcH;
                         }
+                        if (liveGen == gen && liveRunning) {
+                            // Both slots busy: the newer frame replaces the waiting one.
+                            ladder.captured(uploading >= 2 || !pendingFrame.empty());
+                            pendingFrame = std::move(shot.jpg);
+                            pendingCrop.clear();
+                            pendingCropHdr.clear();
+                            if (cropAsked && !shot.cropJpg.empty() && shot.cropSourceWidth > 0 &&
+                                shot.cropSourceHeight > 0) {
+                                pendingCrop = std::move(shot.cropJpg);
+                                pendingCropHdr = to_string(pendingCrop.size()) + "," + to_string(shot.x) + "," +
+                                                 to_string(shot.y) + "," + to_string(shot.w) + "," +
+                                                 to_string(shot.h) + "," + to_string(shot.cropSourceWidth) +
+                                                 "," + to_string(shot.cropSourceHeight);
+                            }
+                            pendingNo = ++frameNo;
+                            pendingStep = step;
+                            cv.notify_all();
+                        }
+                        ok = true;
                     }
                 }
                 if (ok) {
@@ -3652,6 +3850,8 @@ private:
                 lock_guard<mutex> lock(mu);
                 if (liveGen != gen) return;   // a newer run took over: it logs its own stop
                 pendingFrame.clear();
+                pendingCrop.clear();
+                pendingCropHdr.clear();
                 reason = stopping ? "shutdown" : liveStopReason;
             }
             eventLog("live stream stopped (" + reason + ")");
@@ -3659,20 +3859,23 @@ private:
         }
 
         // One upload slot: sends the newest captured frame and takes the reply
-        // like a control poll's.
+        // like a control poll's. A frame with a crop goes as one body, the
+        // crop's JPEG after the frame's (kHdrCrop), so the two stay paired
+        // and the ladder times both.
         void uploadLoop() {
             tcx::curl::HttpClient cli;
             cli.setBaseUrl(opt.serverUrl);
             cli.setTimeout(5);
-            if (!opt.token.empty()) cli.setBearerToken(opt.token);
-            cli.addHeader(control::kHdrRun, run);
             const string path = "/api/liveframe/" + opt.appId;
             unique_lock<mutex> lock(mu);
             for (;;) {
                 cv.wait(lock, [&] { return stopping || !pendingFrame.empty(); });
                 if (stopping) break;
-                string jpg;
+                string jpg, cropHdr;
                 jpg.swap(pendingFrame);
+                jpg += pendingCrop;
+                cropHdr.swap(pendingCropHdr);
+                pendingCrop.clear();
                 uint64_t no = pendingNo;
                 int step = pendingStep;
                 vector<string> acks(ackPending.begin(), ackPending.end());
@@ -3680,6 +3883,11 @@ private:
                 lock.unlock();
                 string ackHdr;
                 for (auto& a : acks) ackHdr += (ackHdr.empty() ? "" : ",") + a;
+                // Headers afresh per frame: the crop header comes and goes.
+                cli.clearHeaders();
+                if (!opt.token.empty()) cli.setBearerToken(opt.token);
+                cli.addHeader(control::kHdrRun, run);
+                if (!cropHdr.empty()) cli.addHeader(control::kHdrCrop, cropHdr);
                 cli.addHeader(control::kHdrFrame, to_string(no));
                 cli.addHeader(control::kHdrStep, to_string(step));
                 cli.addHeader(control::kHdrUptime, to_string(machineUptimeSec()));
@@ -3735,9 +3943,20 @@ private:
         atomic<int64_t> liveWantNs{0};   // last reply that asked for live
         LiveLadder ladder;         // width and quality; kept across streams of this run
         string pendingFrame;       // newest captured frame waiting for a slot
+        string pendingCrop;        // ...its crop ("" = none)
+        string pendingCropHdr;     // ...and the crop's kHdrCrop value
         uint64_t pendingNo = 0, frameNo = 0;
         int pendingStep = 0;       // ...and the step it was taken at
         int uploading = 0;         // upload slots with a frame in flight
+        // The crop (livecrop): the server's focus, and per app launch whether
+        // the app takes `crop` and what its last capture said about the window.
+        bool liveFocus = false;
+        double liveFocusX = 0, liveFocusY = 0;
+        uint64_t cropLaunch = 0;
+        int cropAble = -1;         // -1 = not known yet, 0 = no, 1 = yes
+        chrono::steady_clock::time_point cropCheckAt{};   // tools/list retry
+        int shotSrcW = 0, shotSrcH = 0;   // the window in px (sourceWidth/Height)
+        double shotDpi = 0;
 
         bool inputFailing = false; // the last live input failed
         uint64_t inputDropped = 0;
@@ -5171,6 +5390,8 @@ int cmdStart(const vector<string>& args) {
         }
         logNotice("anchorbolt") << "app launched (pid " << proc.pid << ")";
         eventLog("app launched (pid " + to_string(proc.pid) + ")");
+        g_appWinW = g_appWinH = 0;
+        ++g_appLaunch;
 
         httplib::Client cli(kAppMcpHost, opt.port);
         cli.set_connection_timeout(2, 0);
@@ -5291,6 +5512,8 @@ int cmdStart(const vector<string>& args) {
             }
             if (h) {
                 lastOkAt = chrono::steady_clock::now();
+                g_appWinW = (int)std::clamp(jsafe::num(*h, "width", 0), 0.0, 100000.0);
+                g_appWinH = (int)std::clamp(jsafe::num(*h, "height", 0), 0.0, 100000.0);
                 if (notifier) notifier->healthyTick();
                 if (!healthy) {
                     healthy = true;

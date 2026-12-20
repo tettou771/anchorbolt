@@ -28,6 +28,13 @@
 #      browser's ?w= caps the frames (and stops capping once it leaves);
 #      serve --live-max-width raises the cap; a 150 ms round trip alone
 #      costs at most one step (the step trace is printed)
+#   p. full-resolution crop (TrussC #2002 `crop`, emulated by the app): only
+#      while a browser's mouse is over the frame, only when the frame is
+#      scaled down, only for an app whose schema has crop; then with every
+#      capture; rect math at the centre, the edges, dpiScale 1 and 2, a window
+#      lower than the crop; crop and frame paired in one response; the browser
+#      that moved last wins; an app that ignores crop is asked once; the
+#      ladder still steps down under a 250 KB/s upload limit with crops on
 #   o. (with an 0.9.x binary as the second argument) new start against an old
 #      serve: one warning, records still arrive; old start against the new
 #      serve: records arrive, serve says once that it has no commands
@@ -100,12 +107,22 @@ trap 'exit 130' INT TERM
 
 # The app: health, a fake JPEG screenshot, input tools and a counter tool
 # that log each call, a slow tool. With $T/crash present it exits at once.
-# The screenshot's size follows the asked width (never wider than the 2560 px
-# source, like TrussC) and quality, about like a real JPEG: 40 KB at 960 px
-# and quality 60, 200 KB at 1920 / 75. Its text says "w<width> q<quality>".
+# The screenshot's size follows the asked width (never wider than the source,
+# like TrussC) and quality, about like a real JPEG: 40 KB at 960 px and
+# quality 60, 200 KB at 1920 / 75. Its text says "shot <n> ... w<width>
+# q<quality>"; its metadata, like TrussC's, has width, height and dpiScale
+# but no sourceWidth. It speaks tc_get_screenshot's `crop` (TrussC #2002): a
+# second image, at native px, clipped to the window and rounded outward like
+# TrussC (floor(x * dpi) .. ceil((x + w) * dpi)), its text "crop <x> <y> <w>
+# <h> cq<cropQuality> frame <n>". $T/appmode (JSON, read per request) changes it:
+#   src   [w, h] the window in px (default [2560, 1440])
+#   dpi   px per point (default 2): health says the window in points
+#   crop  "new" (default); "old" = an app before #2002 (no crop in its
+#         schema); "ignore" = crop in its schema but ignored
+# Each screenshot call's width and crop arguments go to $APP_SHOTS.
 cat > "$T/app/smokeapp" <<'EOF'
 #!/usr/bin/env -S python3 -I
-import base64, http.server, json, os, sys, time
+import base64, http.server, json, math, os, sys, time
 if os.path.exists(os.environ["APP_CRASHFILE"]):
     sys.exit(1)
 port = int(os.environ["TRUSSC_MCP_PORT"])
@@ -113,22 +130,40 @@ open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
 calls = os.environ["APP_CALLS"]
 t0 = time.time()
 shot = [0]
-SRC_W, SRC_H = 2560, 1440
 TOOLS = ("tc_get_health", "tc_get_screenshot", "tc_mouse_move", "tc_mouse_press",
          "tc_mouse_release", "tc_mouse_click", "tc_key_press", "tc_key_release",
          "tc_count", "tc_slow")
+def mode():
+    try:
+        m = json.load(open(os.environ["APP_MODE"]))
+    except Exception:
+        m = {}
+    src = m.get("src", [2560, 1440])
+    return int(src[0]), int(src[1]), float(m.get("dpi", 2)), m.get("crop", "new")
+def schema(n, crop):
+    props = {}
+    if n == "tc_get_screenshot":
+        props = {k: {"type": t} for k, t in (("format", "string"), ("width", "integer"),
+                                             ("quality", "integer"), ("window", "integer"))}
+        if crop != "old":
+            props["crop"] = {"type": "array", "items": {"type": "number"}}
+            props["cropQuality"] = {"type": "integer"}
+    return {"name": n, "inputSchema": {"type": "object", "properties": props}}
+def fake_jpg(tag, n):
+    return b"\xff\xd8" + tag.encode() + os.urandom(n) + b"\xff\xd9"
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         m, p = req.get("method"), req.get("params", {})
         name, args = p.get("name"), p.get("arguments", {})
+        SRC_W, SRC_H, DPI, CROP = mode()
         text = "{}"
         if m == "tools/list":
-            res = {"tools": [{"name": n} for n in TOOLS]}
+            res = {"tools": [schema(n, CROP) for n in TOOLS]}
         elif name == "tc_get_health":
             res = {"content": [{"type": "text", "text": json.dumps(
-                {"pid": os.getpid(), "fps": 60, "width": 640, "height": 480,
+                {"pid": os.getpid(), "fps": 60, "width": round(SRC_W / DPI), "height": round(SRC_H / DPI),
                  "uptimeSec": time.time() - t0, "toolLevel": "Control"})}]}
         elif name == "tc_get_screenshot":
             shot[0] += 1
@@ -136,10 +171,33 @@ class H(http.server.BaseHTTPRequestHandler):
             h = SRC_H * w // SRC_W
             q = int(args.get("quality", 75))
             tag = "shot %d %f w%d q%d " % (shot[0], time.time(), w, q)
-            jpg = b"\xff\xd8" + tag.encode() + os.urandom(w * h * q // 780) + b"\xff\xd9"
-            res = {"content": [{"type": "image", "mimeType": "image/jpeg",
-                                "data": base64.b64encode(jpg).decode()},
-                               {"type": "text", "text": json.dumps({"width": w, "height": h})}]}
+            meta = {"width": w, "height": h, "dpiScale": DPI}
+            jpg = fake_jpg(tag, w * h * q // 780)
+            content = [{"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(jpg).decode()},
+                       {"type": "text", "text": json.dumps(meta)}]
+            crop = args.get("crop")
+            cbytes = 0
+            if crop is not None and CROP == "new":
+                x, y, cw, ch = (float(v) for v in crop)
+                clip = lambda v, n: min(max(v, 0.0), n / DPI) * DPI
+                x0, y0 = math.floor(clip(x, SRC_W)), math.floor(clip(y, SRC_H))
+                x1, y1 = math.ceil(clip(x + cw, SRC_W)), math.ceil(clip(y + ch, SRC_H))
+                if x1 <= x0 or y1 <= y0:
+                    content = [{"type": "text", "text": "crop is outside the window"}]
+                else:
+                    cq = int(args.get("cropQuality", q))
+                    ctag = "crop %d %d %d %d cq%d frame %d " % (x0, y0, x1 - x0, y1 - y0, cq, shot[0])
+                    cjpg = fake_jpg(ctag, (x1 - x0) * (y1 - y0) * cq // 780)
+                    cbytes = len(cjpg)
+                    content += [{"type": "image", "mimeType": "image/jpeg",
+                                 "data": base64.b64encode(cjpg).decode()},
+                                {"type": "text", "text": json.dumps(
+                                    {"x": x0, "y": y0, "width": x1 - x0, "height": y1 - y0,
+                                     "sourceWidth": SRC_W, "sourceHeight": SRC_H, "dpiScale": DPI})}]
+            with open(os.environ["APP_SHOTS"], "a") as f:
+                f.write(json.dumps({"n": shot[0], "w": w, "q": q, "bytes": len(jpg), "crop": crop,
+                                    "cq": args.get("cropQuality"), "cbytes": cbytes}) + "\n")
+            res = {"content": content, "isError": content[0]["type"] == "text"}
         else:
             if name == "tc_slow":
                 time.sleep(float(args.get("sec", 3)))
@@ -156,6 +214,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 EOF
 chmod +x "$T/app/smokeapp"
 export APP_PIDFILE=$T/app.pid APP_CALLS=$T/calls.jsonl APP_CRASHFILE=$T/crash
+export APP_MODE=$T/appmode APP_SHOTS=$T/shots.jsonl
 
 # The proxy between venue and serve. Its settings file is read per request:
 #   rtt        ms of round trip; a request pays 1 of them, plus 2 more on the
@@ -672,6 +731,200 @@ check "serve --live-max-width 100 refused (exit $BADRC: $(head -1 "$T/badcap.out
 start_serve "$BIN"
 echo "  step trace:"
 steps | sed 's/^/    /'
+
+log "p. full-resolution crop around the mouse"
+appmode() { echo "$1" > "$APP_MODE"; }
+# A new launch of the app (start checks its schema for crop once per launch).
+relaunch_app() {
+    local a; a=$(app_pid)
+    kill -9 "$a" 2>/dev/null
+    wait_app "$a" >/dev/null || { echo "app not relaunched" >&2; exit 1; }
+    sleep 8   # health seen, live captures back
+}
+# A browser whose mouse is over the frame at $2,$3 (0-1). Sets WATCH.
+watch_hover() {
+    ( while :; do curl -s -o /dev/null --max-time 5 "$URL/api/live/smoke?v=$1&fx=$2&fy=$3"; sleep 0.11; done ) >/dev/null 2>&1 &
+    WATCH=$!
+    WATCH_PIDS+=("$WATCH")
+}
+shots_mark() { wc -l < "$T/shots.jsonl" 2>/dev/null || echo 0; }
+# Screenshot calls after line $1 of the app's log: "<calls> <calls with crop>".
+shots_since() { tail -n +$(($1 + 1)) "$T/shots.jsonl" | jq -rs '"\(length) \(map(select(.crop != null)) | length)"'; }
+# The last crop asked for: "x,y,w,h q<cropQuality>" (points).
+last_crop() {
+    grep -v '"crop": null' "$T/shots.jsonl" | tail -1 | python3 -Ic 'import json, sys
+j = json.loads(sys.stdin.read() or "null")
+print(",".join("%g" % v for v in j["crop"]) + " q%s" % j["cq"] if j else "none")'
+}
+# One dashboard poll by viewer $1 with the mouse at $2,$3 ("" = not over the
+# frame): "rect=<X-Live-Crop rect> frame=<n> crop=<x,y,w,h of the crop's
+# own tag> cq=<q> of=<frame n the crop was cut from> split=<ok|bad>", or
+# "none" without a crop.
+live_get() {
+    local q="v=$1"; [ -n "$2" ] && q="$q&fx=$2&fy=$3"
+    curl -s -D "$T/p.hdr" -o "$T/p.body" "$URL/api/live/smoke?$q"
+    python3 -I - "$T/p.hdr" "$T/p.body" <<'PY'
+import re, sys
+hdr = open(sys.argv[1], errors="replace").read()
+body = open(sys.argv[2], "rb").read()
+m = re.search(r"(?im)^x-live-crop: *([^\r\n]*)", hdr)
+if not m:
+    print("none" + (" (crop bytes in the body)" if b"crop " in body else ""))
+    sys.exit()
+v = m.group(1).split(",")
+n = int(v[0])
+frame, crop = body[:-n], body[-n:]
+fm = re.search(rb"shot (\d+) ", frame)
+cm = re.search(rb"crop (\d+) (\d+) (\d+) (\d+) cq(\d+) frame (\d+) ", crop)
+ok = frame.endswith(b"\xff\xd9") and crop.startswith(b"\xff\xd8") and fm and cm and b"crop " not in frame
+g = [x.decode() for x in cm.groups()] if cm else ["?"] * 6
+print("rect=%s frame=%s crop=%s cq=%s of=%s split=%s" % (",".join(v[1:]), fm.group(1).decode() if fm else "?",
+      ",".join(g[:4]), g[4], g[5], "ok" if ok else "bad"))
+PY
+}
+field_of() { sed -E "s/.*$1=([^ ]*).*/\1/" <<<"$2"; }
+# Five polls while hovering at $1,$2 as h1: each crop was cut from the very
+# frame it came with and sits where the header says.
+paired() {
+    local i r bad=0
+    for i in 1 2 3 4 5; do
+        r=$(live_get h1 "$1" "$2")
+        [ "$(field_of split "$r")" = ok ] && [ "$(field_of frame "$r")" = "$(field_of of "$r")" ] &&
+            [ "$(field_of rect "$r" | cut -d, -f1-4)" = "$(field_of crop "$r")" ] || { bad=1; echo "  unpaired: $r"; }
+        sleep 0.15
+    done
+    return $bad
+}
+appmode '{}'
+: > "$T/shots.jsonl"
+STEP_BASE=$(grep -c 'live view: step' "$T/start.log")   # a new run starts at step 2
+start_venue
+watch_live p1; WP=$WATCH
+sleep 5
+M=$(shots_mark); sleep 3; read -r N C <<<"$(shots_since "$M")"
+check "nobody's mouse over the frame: no crop ($C of $N captures)" eval '[ "$N" -ge 10 ] && [ "$C" = 0 ]'
+watch_hover h1 0.5 0.5; WH=$WATCH
+sleep 3
+M=$(shots_mark); sleep 3; read -r N C <<<"$(shots_since "$M")"
+check "mouse over the frame: a crop with every capture ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = "$N" ]'
+LC=$(last_crop)
+check "centre, dpiScale 2: crop 256 px = 128 pt around the focus, cropQuality 80 (got $LC)" \
+    [ "$LC" = "576,296,128,128 q80" ]
+R=$(live_get h1 0.5 0.5); echo "  $R"
+check "the poll gets the crop: px rect and window size (got $(field_of rect "$R"))" \
+    [ "$(field_of rect "$R")" = "1152,592,256,256,2560,1440" ]
+check "crop and frame paired in one response (5 polls)" paired 0.5 0.5
+# A focus between px: the app rounds fractional edges outward, so the
+# origin must sit on a whole px or the crop comes back 257 px wide.
+unwatch "$WH"; watch_hover h1 0.4506 0.5; WH=$WATCH; sleep 2.5
+R=$(live_get h1 0.4506 0.5)
+check "focus between px: origin on a whole px, 256 px (asked $(last_crop), got $(field_of rect "$R"))" \
+    eval '[ "$(last_crop)" = "513,296,128,128 q80" ] && [ "$(field_of rect "$R")" = "1026,592,256,256,2560,1440" ]'
+unwatch "$WH"; watch_hover h1 0.5 0.5; WH=$WATCH; sleep 2
+R=$(live_get p1 "")
+check "a poll without fx gets the frame alone ($R)" [ "$R" = none ]
+unwatch "$WH"; watch_hover h1 0 0; WH=$WATCH; sleep 2.5
+check "top-left edge: crop stays inside (got $(last_crop))" [ "$(last_crop)" = "0,0,128,128 q80" ]
+unwatch "$WH"; watch_hover h1 1 1; WH=$WATCH; sleep 2.5
+check "bottom-right edge: crop stays inside (got $(last_crop))" [ "$(last_crop)" = "1152,592,128,128 q80" ]
+R=$(live_get h1 1 1)
+check "bottom-right edge: px rect (got $(field_of rect "$R"))" [ "$(field_of rect "$R")" = "2304,1184,256,256,2560,1440" ]
+watch_hover h2 0.25 0.25; WH2=$WATCH; sleep 2.5
+check "two browsers: the one that moved last has the focus (got $(last_crop))" [ "$(last_crop)" = "256,116,128,128 q80" ]
+unwatch "$WH2"; curl -s -o /dev/null "$URL/api/live/smoke?v=h2"; sleep 1.5
+check "...and when it leaves, the other still over the frame gets it (got $(last_crop))" \
+    [ "$(last_crop)" = "1152,592,128,128 q80" ]
+unwatch "$WH"; curl -s -o /dev/null "$URL/api/live/smoke?v=h1"   # the mouse left
+sleep 1
+M=$(shots_mark); sleep 3; read -r N C <<<"$(shots_since "$M")"
+check "mouse left the frame: crops stop within 1 s ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = 0 ]'
+watch_hover h1 0.5 0.5; WH=$WATCH; sleep 2
+unwatch "$WH"   # gone without a word (tab closed)
+sleep 2
+M=$(shots_mark); sleep 3; read -r N C <<<"$(shots_since "$M")"
+check "browser gone: its focus lapses, crops stop ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = 0 ]'
+
+appmode '{"src": [800, 450], "dpi": 1}'; relaunch_app
+watch_hover h1 0.5 0.5; WH=$WATCH; sleep 3
+M=$(shots_mark); sleep 3; read -r N C <<<"$(shots_since "$M")"
+FW=$(tail -1 "$T/shots.jsonl" | jq -r .w)
+check "frame not scaled down (${FW} px of 800): no crop ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = 0 ] && [ "$FW" = 800 ]'
+unwatch "$WH"
+
+# Wider than the 1920 px top step, so every step scales it down.
+appmode '{"src": [2400, 1350], "dpi": 1}'; relaunch_app
+watch_hover h1 0.5 0.5; WH=$WATCH; sleep 3
+check "dpiScale 1: crop 256 pt (got $(last_crop))" [ "$(last_crop)" = "1072,547,256,256 q80" ]
+R=$(live_get h1 0.5 0.5)
+check "dpiScale 1: px rect (got $(field_of rect "$R"))" [ "$(field_of rect "$R")" = "1072,547,256,256,2400,1350" ]
+unwatch "$WH"
+
+# dpiScale 1.5: p / 1.5 * 1.5 is not always p again in floating point.
+appmode '{"src": [2400, 1350], "dpi": 1.5}'; relaunch_app
+watch_hover h1 0.4506 0.5; WH=$WATCH; sleep 3
+R=$(live_get h1 0.4506 0.5)
+check "dpiScale 1.5: still 256 px on a whole px (asked $(last_crop), got $(field_of rect "$R"))" \
+    [ "$(field_of rect "$R")" = "953,547,256,256,2400,1350" ]
+unwatch "$WH"
+
+appmode '{"src": [2400, 200], "dpi": 1}'; relaunch_app
+watch_hover h1 0.5 0.5; WH=$WATCH; sleep 3
+check "window lower than the crop: asked from the top (got $(last_crop))" [ "$(last_crop)" = "1072,0,256,256 q80" ]
+R=$(live_get h1 0.5 0.5)
+check "...and the app's clipped rect comes through (got $(field_of rect "$R"))" \
+    [ "$(field_of rect "$R")" = "1072,0,256,200,2400,200" ]
+unwatch "$WH"
+
+appmode '{"crop": "old"}'; relaunch_app
+watch_hover h1 0.5 0.5; WH=$WATCH; sleep 3
+M=$(shots_mark); sleep 3; read -r N C <<<"$(shots_since "$M")"
+check "app before #2002 (no crop in its schema): frames, no crop ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = 0 ]'
+check "...said once in start's log" grep -q 'tc_get_screenshot has no crop' "$T/start.log"
+check "...the poll gets the frame alone" [ "$(live_get h1 0.5 0.5)" = none ]
+unwatch "$WH"
+
+appmode '{"crop": "ignore"}'; relaunch_app
+M=$(shots_mark)
+watch_hover h1 0.5 0.5; WH=$WATCH; sleep 5
+read -r N C <<<"$(shots_since "$M")"
+check "app that answers a crop with one image: asked once, then no more ($C of $N)" eval '[ "$N" -ge 20 ] && [ "$C" = 1 ]'
+check "...said in start's log" grep -q 'returned one image for a crop' "$T/start.log"
+unwatch "$WH"
+
+appmode '{}'; relaunch_app
+M_LADDER=$(shots_mark)
+watch_hover h1 0.5 0.5; WH=$WATCH
+UPC=$(wait_step 0 70)
+echo "  crops on, no limit: step 0 after ${UPC}s"
+proxy '{"up_bps": 250000}'
+DN=never
+T0=$(date +%s)
+for _ in $(seq 300); do [ "$(cur_step)" -ge 3 ] && { DN=$(( $(date +%s) - T0 )); break; }; sleep 0.2; done
+echo "  crops on, 250 KB/s up: step $(cur_step) after ${DN}s"
+check "crops on, tight upload: steps down to step 3 or lower ($(cur_step), ${DN}s)" [ "$DN" != never ]
+sleep 8
+F_CROP=$(server_fps 5)
+M=$(shots_mark); sleep 2; read -r N C <<<"$(shots_since "$M")"
+echo "  crops on, 250 KB/s up at step $(cur_step): ${F_CROP} frames/s, crops $C of $N"
+check "crops on, tight upload: frame rate recovers (${F_CROP}/s at step $(cur_step))" le 8 "$F_CROP"
+check "crops on, tight upload: still a crop with every capture ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = "$N" ]'
+# Tighter still, down to the bottom step, so the per-step report has them all.
+proxy '{"up_bps": 80000}'
+B5=$(wait_step 5 90)
+echo "  crops on, 80 KB/s up: step 5 after ${B5}s"
+sleep 4
+# Per frame width (= step here): frame and crop bytes, and the crop quality,
+# which follows the step (80 down to 640 px, 65 at 480, 55 at 320).
+echo "  crops on, bytes per capture by step (frame / crop, crop quality):"
+tail -n +$((M_LADDER + 1)) "$T/shots.jsonl" | jq -rs '
+    map(select(.crop != null)) | group_by(.w) | reverse | .[] |
+    "    \(.[0].w) px q\(.[0].q): frame \(map(.bytes) | add / length / 1024 | floor) KB, crop \(map(.cbytes) | add / length / 1024 | floor) KB, cropQuality \(map(.cq) | unique | join("/")), \(length) captures"'
+BADCQ=$(jq -s 'map(select(.crop != null and .cq != (if .w <= 320 then 55 elif .w <= 480 then 65 else 80 end))) | length' "$T/shots.jsonl")
+check "crop quality follows the step: 80 at 640 px and up, 65 at 480, 55 at 320 ($BADCQ off)" [ "$BADCQ" = 0 ]
+proxy '{}'
+unwatch "$WH"; unwatch "$WP"
+stop_venue
+rm -f "$APP_MODE"
 
 if [ -n "$OLD" ]; then
     log "o. mixed versions ($("$OLD" --version | awk '{print $2}'))"

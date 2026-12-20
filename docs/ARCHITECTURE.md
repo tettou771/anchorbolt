@@ -616,14 +616,14 @@ venue's upload and each watcher's download — and each end measures its own;
 the frames follow the smaller of the two. The agent streams at one of six
 steps:
 
-| step | width | JPEG quality |
-|---|---|---|
-| 0 | the cap (default 1920) | 75 |
-| 1 | 1280 | 70 |
-| 2 | 960 | 60 (where `start` begins; a later stream resumes at the last step) |
-| 3 | 640 | 55 |
-| 4 | 480 | 50 |
-| 5 | 320 | 45 |
+| step | width | JPEG quality | crop quality (see below) |
+|---|---|---|---|
+| 0 | the cap (default 1920) | 75 | 80 |
+| 1 | 1280 | 70 | 80 |
+| 2 | 960 | 60 (where `start` begins; a later stream resumes at the last step) | 80 |
+| 3 | 640 | 55 | 80 |
+| 4 | 480 | 50 | 65 |
+| 5 | 320 | 45 | 55 |
 
 Once a second it looks at that second's frames. It steps down when for 2 s in
 a row their transfer took longer than the frame interval, or when for 3 s in a row fewer
@@ -649,6 +649,48 @@ the app's window size from health, not the frame size, so they land in the
 same place at any step. A 0.10.0 agent ignores `maxWidth` and keeps
 streaming at the fixed `width`/`quality` the reply still carries (960 px,
 60).
+
+**Expanded view.** The live view's **expand** button lays it over the whole
+browser window, the frame fitted to the window at its aspect ratio, with a
+thin bar over the top (status, control, collapse, fullscreen, close). Esc or
+**collapse** returns to the detail view with live still running (in control
+with the frame focused, Esc goes to the app instead). **fullscreen** puts the
+expanded view on the whole screen, for a wall monitor or a projector; leaving
+fullscreen returns to the expanded view. The width the dashboard asks for, the
+frame's fit, the crop overlay and click mapping all follow the mode and window
+size, so a large screen gets wider frames, up to `--live-max-width`.
+
+**Full resolution around the mouse.** While the mouse is over the frame
+(watching or in control), each dashboard poll also sends where:
+`GET /api/live/<id>?fx=&fy=` (0–1 on the frame). The server keeps that per
+browser and puts the position of the one that moved last into the reply as
+`live.focus: {x, y}`. A position lasts 1 s after the poll that sent it — a
+few polls, so one slow fetch does not drop it, yet a browser that vanished
+stops the crops within a second; a poll without `fx` (the mouse left) ends
+it at once. With a focus, an app whose `tc_get_screenshot` schema lists
+`crop` (TrussC #2002; `start` checks tools/list once per app launch) and a
+frame that is scaled down (its width under the window's px: the health's
+window size × the reply's `dpiScale`; the whole image's metadata has no
+`sourceWidth`), every capture also passes `crop`: a square of 256 image px
+(256 / dpiScale points, dpiScale from the last reply) centred on the focus
+and shifted to stay inside the window, its origin on a whole px (the app
+rounds fractional edges outward, so an origin between px would make it 257
+px), with the step's crop quality (`cropQuality`, from the step table
+above). The app returns both images
+from the same frame; the crop goes in the same `POST /api/liveframe/<id>`,
+its JPEG after the frame's, described by `X-Anchorbolt-Live-Crop`
+(`<crop bytes>,<x>,<y>,<w>,<h>,<sourceWidth>,<sourceHeight>`, px). One POST
+keeps the two paired and puts the crop's bytes into the transfer time the
+step ladder measures, so a tight link still steps down. The server keeps the
+crop with that frame only. A poll with `fx` gets it in the same response,
+after the frame's JPEG, with `X-Live-Crop` in the same form; the dashboard
+splits it off and lays it over its rect × (shown width / `sourceWidth`).
+The overlay takes no pointer events, so clicks map as before, and it hides
+when the mouse leaves or a frame comes without a crop. Older versions
+mix: a venue before this ignores `focus`; a server before this sends no
+focus, so the venue never crops; an app before #2002 has no `crop` in its
+schema, and one that answers a `crop` with a single image is not asked again
+until it restarts.
 
 **Screen images and `--no-screenshots`.** Every path that shows the screen —
 the periodic thumbnail and status-image push (`--thumb-interval`, default 30s),

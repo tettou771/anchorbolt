@@ -2,6 +2,7 @@
 
 #include <TrussC.h>  // tc::Json
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 
@@ -32,6 +33,15 @@ inline uint64_t u64(const tc::Json& j, const char* key, uint64_t def = 0) {
     if (it->is_number_unsigned()) return it->get<uint64_t>();
     int64_t v = it->get<int64_t>();
     return v < 0 ? def : (uint64_t)v;
+}
+
+// Any JSON number (integer or not) as a double; NaN/inf never come out.
+inline double num(const tc::Json& j, const char* key, double def = 0) {
+    if (!j.is_object()) return def;
+    auto it = j.find(key);
+    if (it == j.end() || !it->is_number()) return def;
+    double v = it->get<double>();
+    return std::isfinite(v) ? v : def;
 }
 
 inline bool boolean(const tc::Json& j, const char* key, bool def = false) {
