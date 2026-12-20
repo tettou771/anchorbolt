@@ -190,6 +190,12 @@ shared_ptr<const Json> appsView(const string& dataDir) {
     return c.apps;
 }
 
+// Every load-modify-save of the roster (mintAgent, revokeAgent, setGroup,
+// setHidden, setDescription) holds this, so two HTTP workers changing
+// different apps at once cannot lose one of the changes. (Another process,
+// e.g. `anchorbolt token` beside a running serve, is not covered.)
+mutex g_appsWriteMutex;
+
 bool saveApps(const string& dataDir, const Json& apps) {
     {
         lock_guard<mutex> lock(g_appsCacheMutex);
@@ -211,13 +217,13 @@ bool saveApps(const string& dataDir, const Json& apps) {
            saveRegistry(dataDir, fs::path(dataDir) / "groups.json", groups);
 }
 
-// Drop an entry once nothing is left in it (no token, no group, not hidden) —
-// a fully-reset app should disappear from the roster.
+// Drop an entry once nothing is left in it (no token, no group, not hidden,
+// no description) — a fully-reset app should disappear from the roster.
 void pruneAppEntry(Json& apps, const string& id) {
     if (!apps.contains(id) || !apps[id].is_object()) return;
     const Json& e = apps[id];
     if (e.value("token", "").empty() && e.value("group", "").empty() &&
-        !e.value("hidden", false))
+        !e.value("hidden", false) && e.value("description", "").empty())
         apps.erase(id);
 }
 
@@ -316,6 +322,7 @@ optional<string> resolveAgent(const string& dataDir, const string& tok) {
 }
 
 string mintAgent(const string& dataDir, const string& appId) {
+    lock_guard<mutex> writeLock(g_appsWriteMutex);
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return "";
@@ -326,6 +333,7 @@ string mintAgent(const string& dataDir, const string& appId) {
 }
 
 bool revokeAgent(const string& dataDir, const string& appId) {
+    lock_guard<mutex> writeLock(g_appsWriteMutex);
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return false;
@@ -558,6 +566,7 @@ string groupOf(const string& dataDir, const string& appId) {
 }
 
 bool setGroup(const string& dataDir, const string& appId, const string& group) {
+    lock_guard<mutex> writeLock(g_appsWriteMutex);
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return false;
@@ -573,6 +582,7 @@ bool setGroup(const string& dataDir, const string& appId, const string& group) {
 // --- hidden flag (wall visibility; admin-set, so it lives in config) ---
 
 bool setHidden(const string& dataDir, const string& appId, bool hidden) {
+    lock_guard<mutex> writeLock(g_appsWriteMutex);
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return false;
@@ -591,6 +601,33 @@ Json hiddenApps(const string& dataDir) {
     Json out = Json::array();
     for (auto& [id, e] : apps.items())
         if (e.is_object() && e.value("hidden", false)) out.push_back(id);
+    return out;
+}
+
+// --- description ---
+
+bool setDescription(const string& dataDir, const string& appId, const string& text) {
+    lock_guard<mutex> writeLock(g_appsWriteMutex);
+    bool bad = false;
+    Json apps = loadApps(dataDir, &bad);
+    if (bad) return false;
+    if (text.empty()) {
+        if (apps.contains(appId) && apps[appId].is_object()) apps[appId].erase("description");
+        pruneAppEntry(apps, appId);
+    } else {
+        apps[appId]["description"] = text;
+    }
+    return saveApps(dataDir, apps);
+}
+
+Json descriptions(const string& dataDir) {
+    auto view = appsView(dataDir);
+    Json out = Json::object();
+    for (auto& [id, e] : view->items()) {
+        if (!e.is_object()) continue;
+        auto it = e.find("description");
+        if (it != e.end() && it->is_string() && !it->get<string>().empty()) out[id] = *it;
+    }
     return out;
 }
 

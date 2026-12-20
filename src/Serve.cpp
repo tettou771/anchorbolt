@@ -52,6 +52,7 @@
 #include "Lz4File.h"
 #include "Records.h"
 #include "Version.h"
+#include "RemoteDesktop.h"
 #include <tcxCurl.h>    // sink test button: one direct delivery, outcome reported
 
 using namespace std;
@@ -86,6 +87,7 @@ struct ServeOptions {
                                      // venues (unset = all of them)
     int    threads = kDefaultThreads;  // HTTP worker threads kept running
     int    liveMaxWidth = control::kLiveDefaultMaxWidth;  // live view frame width cap (px)
+    bool   remoteDesktopLinks = true;  // --remote-desktop-links on|off
 };
 
 struct ImageSlot {
@@ -133,6 +135,12 @@ struct AppState {
     int64_t lateFirstMs = 0, lateLastMs = 0;        // record time range of the burst
     chrono::steady_clock::time_point lateArrived{}; // last late event's arrival
     bool oldShapeWarned = false;                    // an older start was told once
+    // Remote desktop tools the venue reported (RemoteDesktop.h), checked
+    // again here. Heartbeats carry it only when it changes, so it is kept
+    // apart from `health` (and out of it); persisted with the registry.
+    Json     remoteDesktop = Json::array();
+    int64_t  remoteDesktopMs = 0;                   // its record time (unix ms)
+    map<string, string> rdLastIds;                  // tool -> last valid ID seen (ID change events)
 
     // Live view: latest frame pushed by the agent, plus lifecycle bookkeeping.
     // The stream is driven implicitly by the browsers watching (an open GET
@@ -194,6 +202,9 @@ atomic<int> g_liveStreams{0};
 // Notified (with g_appsMutex) when a live frame arrives; streams wait on it.
 condition_variable g_liveCv;
 int g_liveMaxWidth = control::kLiveDefaultMaxWidth;   // --live-max-width
+// --remote-desktop-links off: the dashboard gets no remote desktop IDs or
+// links (the venues' reports are still kept).
+bool g_rdLinks = true;
 
 
 constexpr size_t kLogRingSize = 500;
@@ -852,6 +863,8 @@ struct InRecord {
     Json     data;                   // heartbeat: health; event: {event, text}
     string   name;                   // image: status image name
     const string* jpeg = nullptr;    // thumb / image: the body
+    optional<Json> remoteDesktop;    // heartbeat: the checked remote desktop report,
+                                     // taken out of `data` (never written to history)
 };
 
 // Most serious first; picks the event type a late-events summary goes out as.
@@ -864,7 +877,39 @@ int eventRank(const string& ev) {
 struct IngestReply {
     int  status = 200;
     Json body;
+    // Remote desktop IDs that changed: event texts for the caller to record
+    // (serveEvent takes the ingest lock this function holds).
+    vector<string> rdEvents;
 };
+
+// Tool name as people know it.
+string rdToolName(const string& tool) {
+    if (tool == rdesk::kRustDesk) return "RustDesk";
+    if (tool == rdesk::kAnyDesk) return "AnyDesk";
+    if (tool == rdesk::kTeamViewer) return "TeamViewer";
+    if (tool == rdesk::kChromeRd) return "Chrome Remote Desktop";
+    return tool;
+}
+
+// Event texts for IDs that differ from the last valid ID seen for the same
+// tool (a report in between without an ID does not reset it); `lastIds` is
+// updated. A tool seen with an ID for the first time is not a change. The
+// text names no ID: events reach the event log, the fleet MCP and
+// notification sinks, the IDs only the remote desktop panel.
+vector<string> rdIdChanges(map<string, string>& lastIds, const Json& report) {
+    vector<string> out;
+    for (auto& a : report) {
+        string tool = jsafe::str(a, "tool"), id = jsafe::str(a, "id");
+        if (id.empty()) continue;
+        string& last = lastIds[tool];
+        if (!last.empty() && last != id)
+            out.push_back(rdToolName(tool) + " ID changed; see the app's remote desktop panel"
+                          " (a machine made from the same disk image gets a new RustDesk ID;"
+                          " if nobody expected this, check the machine before connecting)");
+        last = id;
+    }
+    return out;
+}
 
 IngestReply ingestRecords(const fs::path& dataDir, const string& id, const string& spool,
                           uint64_t from, int64_t sentAtMs, vector<InRecord>& recs) {
@@ -914,6 +959,13 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
         string why;
         if (r.kind == "heartbeat") {
             if (!r.data.is_object()) why = "heartbeat without a health object";
+            // The remote desktop report is taken out before anything is
+            // stored: it never reaches the heartbeat history (/api/history,
+            // the fleet MCP). Kept (checked) only while links are shown.
+            else if (r.data.contains("remoteDesktop")) {
+                if (g_rdLinks) r.remoteDesktop = rdesk::sanitize(r.data["remoteDesktop"]);
+                r.data.erase("remoteDesktop");
+            }
         } else if (r.kind == "event") {
             if (jsafe::str(r.data, "text").empty()) why = "event without text";
         } else if (r.kind == "thumb" || r.kind == "image") {
@@ -1029,6 +1081,7 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
 
     // In-memory state and notifications for what was stored.
     vector<pair<string, string>> notifyNow;   // (event, text)
+    vector<string> rdEvents;
     {
         lock_guard<mutex> lock(g_appsMutex);
         auto& st = g_apps[id];
@@ -1043,6 +1096,11 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
                 st.lastSeen = steadyNow - chrono::milliseconds(arrival - d.t);
             }
             if (r.kind == "heartbeat") {
+                if (r.remoteDesktop && d.t >= st.remoteDesktopMs) {
+                    for (auto& t : rdIdChanges(st.rdLastIds, *r.remoteDesktop)) rdEvents.push_back(t);
+                    st.remoteDesktop = *r.remoteDesktop;
+                    st.remoteDesktopMs = d.t;
+                }
                 if (d.t >= st.healthMs) { st.health = r.data; st.healthMs = d.t; }
             } else if (r.kind == "thumb") {
                 if (d.t >= st.thumbMs) {
@@ -1097,8 +1155,11 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
     out.status = failed ? 507 : 200;
     out.body = {{"ok", !failed}, {"proto", records::kProto}, {"spool", ing->spool},
                 {"seq", ing->have.contiguous()}, {"ahead", ing->have.aheadJson()}};
+    // Asks the venue for its remote desktop report only while links are shown.
+    if (g_rdLinks) out.body["remoteDesktop"] = true;
     if (!refused.empty()) out.body["refused"] = refused;
     if (failed) out.body["error"] = "the server could not store every record";
+    out.rdEvents = std::move(rdEvents);
     return out;
 }
 
@@ -1144,6 +1205,9 @@ void flushAppRegistry(const fs::path& dataDir) {
             if (st.lastSeenUnix == 0) continue;  // never reported
             reg[id] = {{"lastSeen", st.lastSeenUnix}, {"health", st.health},
                        {"lastStop", st.lastStopUnix}};
+            if (!st.remoteDesktop.empty() || !st.rdLastIds.empty())
+                reg[id]["remoteDesktop"] = {{"at", st.remoteDesktopMs}, {"tools", st.remoteDesktop},
+                                            {"lastIds", st.rdLastIds}};
         }
     }
     error_code ec;
@@ -1186,6 +1250,17 @@ void loadAppRegistry(const fs::path& dataDir) {
         st.hidden = hidden;
         st.health = e.value("health", Json::object());
         st.healthMs = st.aliveMs;
+        if (auto rd = e.find("remoteDesktop"); rd != e.end() && rd->is_object()) {
+            // Tolerant like the rest: a wrong type reads as nothing.
+            st.remoteDesktop = rdesk::sanitize(rd->contains("tools") ? (*rd)["tools"] : Json());
+            st.remoteDesktopMs = jsafe::i64(*rd, "at");
+            // Only IDs that still pass the check (the file may be edited by hand).
+            const Json& last = jsafe::object(*rd, "lastIds");
+            for (auto& [tool, v] : last.items()) {
+                Json one = rdesk::sanitize(Json::array({{{"tool", tool}, {"id", v}}}));
+                if (!one.empty() && one[0].contains("id")) st.rdLastIds[tool] = one[0]["id"];
+            }
+        }
         int64_t age = nowUnix - st.lastSeenUnix;
         if (st.lastSeenUnix > 0 && age >= 0)
             st.lastSeen = nowSteady - chrono::seconds(age);   // real offline duration
@@ -1407,6 +1482,56 @@ string allowedGroupsText() {
 string commandRefusal(const string& group) {
     return "'" + group + "' commands are not available on this server (it sends only: " +
            allowedGroupsText() + "; see serve " + kAllowCommandsFlag + ")";
+}
+
+// --- descriptions (plain text, per app and for the whole serve) ----------------
+// Written by operators, shown to everyone who can see the app (viewers too)
+// as text (textContent), never handed to the fleet MCP. No secrets belong
+// there; the dashboard says so under the field.
+
+constexpr size_t kDescriptionMaxChars = 2000;
+
+// Check and normalize a description: valid UTF-8, CR LF -> LF, no control
+// characters but tab and newline, at most kDescriptionMaxChars code points.
+// Returns the error text ("" = ok).
+string cleanDescription(const string& in, string& out) {
+    out.clear();
+    if (in.size() > kDescriptionMaxChars * 4) return "description is too long";
+    size_t chars = 0;
+    for (size_t i = 0; i < in.size();) {
+        unsigned char c = (unsigned char)in[i];
+        size_t n = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
+        if (n == 0 || i + n > in.size()) return "description is not valid UTF-8";
+        for (size_t k = 1; k < n; ++k)
+            if (((unsigned char)in[i + k] >> 6) != 0x2) return "description is not valid UTF-8";
+        if (n == 1) {
+            if (c == '\r') { i += 1; continue; }            // CR LF -> LF; a lone CR is dropped
+            if ((c < 0x20 && c != '\n' && c != '\t') || c == 0x7f)
+                return "description must be plain text (no control characters)";
+        }
+        out.append(in, i, n);
+        i += n;
+        ++chars;
+    }
+    if (chars > kDescriptionMaxChars)
+        return "description is longer than " + to_string(kDescriptionMaxChars) + " characters";
+    return "";
+}
+
+// The serve-wide description: config/tenant.json {description, editedBy, editedAt}.
+mutex g_tenantMutex;
+
+fs::path tenantPath(const fs::path& dataDir) { return dataDir / "config" / "tenant.json"; }
+
+Json loadTenant(const fs::path& dataDir) {
+    ifstream in(tenantPath(dataDir));
+    Json j = Json::parse(in, nullptr, false);
+    if (!j.is_object()) j = Json::object();
+    Json out = Json::object();
+    out["description"] = jsafe::str(j, "description");
+    out["editedBy"] = jsafe::str(j, "editedBy");
+    out["editedAt"] = jsafe::str(j, "editedAt");
+    return out;
 }
 
 // --- agent command channel (HTTP, Control.h) -----------------------------------
@@ -2096,6 +2221,15 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
                 return false;
             }
             opt.liveMaxWidth = n;
+        }
+        else if (a == "--remote-desktop-links") {
+            auto v = next("--remote-desktop-links"); if (!v) return false;
+            if (*v != "on" && *v != "off") {
+                cerr << "anchorbolt serve: --remote-desktop-links needs on or off, got '" << *v
+                     << "'" << endl;
+                return false;
+            }
+            opt.remoteDesktopLinks = *v == "on";
         }
         else if (a == "--bind") {
             auto v = next("--bind"); if (!v) return false;
@@ -3113,6 +3247,40 @@ R"HTML(
   .sReveal[hidden] { display: none; }
   .sSub { margin: 20px 0 8px; font-size: 13px; color: #9aa3b2; font-weight: 600;
           border-top: 1px solid #21252d; padding-top: 16px; }
+)HTML"
+R"HTML(
+  /* ---- remote desktop links + descriptions ---- */
+  .boxWrap { background: #101216; border: 1px solid #262b34; border-radius: 8px;
+             padding: 8px 12px; font-size: 13px; }
+  .boxWrap[hidden] { display: none; }
+  .boxHead { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+  .boxHead .glabel { font-size: 12px; color: #9aa3b2; flex: 1; }
+  .miniBtn { background: #191c22; color: #9aa3b2; border: 1px solid #2a2e36;
+             border-radius: 5px; font-size: 12px; padding: 2px 10px; cursor: pointer;
+             text-decoration: none; display: inline-block; line-height: 18px; }
+  .miniBtn:hover { color: #d4d7dd; }
+  .miniBtn[hidden] { display: none; }
+  .rdRow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 4px 0;
+           border-top: 1px solid #1d2027; }
+  .rdRow:first-child { border-top: none; }
+  .rdRow .rdName { min-width: 150px; color: #d4d7dd; font-weight: 600; }
+  .rdRow code { font: 13px ui-monospace, "SF Mono", Menlo, monospace; color: #e6e9ee;
+                background: #191c22; border-radius: 4px; padding: 1px 6px; }
+  .rdNote { color: #7d838e; font-size: 12px; }
+  .rdWarn { color: #e3b341; font-size: 12px; flex-basis: 100%; }
+  .rdTip { color: #7d838e; font-size: 12px; margin-top: 6px; }
+  .descText { white-space: pre-wrap; word-break: break-word; color: #c9ced6; line-height: 1.5; }
+  .descText.empty { color: #6b727e; font-style: italic; }
+  .descForm[hidden] { display: none; }
+  .descForm textarea { width: 100%; box-sizing: border-box; min-height: 90px; resize: vertical;
+                       background: #191c22; border: 1px solid #2a2e36; border-radius: 6px;
+                       color: #d4d7dd; font: 13px/1.5 -apple-system, "Segoe UI", sans-serif;
+                       padding: 6px 8px; }
+  .descNote { color: #e3b341; font-size: 12px; margin: 4px 0 6px; }
+  .descRow { display: flex; align-items: center; gap: 8px; }
+  .descErr { color: #ff8a80; font-size: 12px; }
+  .descMeta { color: #6b727e; font-size: 11px; margin-top: 4px; }
+  #tenantWrap { margin: 12px 20px 0; }
 </style>
 </head>
 <body>
@@ -3128,6 +3296,19 @@ R"HTML(
   <button id="logoutBtn" hidden>logout</button>
 </header>
 <div id="apprPanel" hidden></div>
+<div id="tenantWrap" class="boxWrap" hidden>
+  <div class="boxHead"><span class="glabel">about this server</span>
+    <button class="miniBtn" id="tenantEdit" hidden>Edit</button></div>
+  <div id="tenantText" class="descText"></div>
+  <div id="tenantMeta" class="descMeta"></div>
+  <div id="tenantForm" class="descForm" hidden>
+    <textarea id="tenantInput" maxlength="2000"></textarea>
+    <div class="descNote">Visible to everyone in this tenant, including viewers. Don't put passwords here.</div>
+    <div class="descRow"><button class="miniBtn" id="tenantSave">Save</button>
+      <button class="miniBtn" id="tenantCancel">Cancel</button>
+      <span class="rdNote" id="tenantCount"></span><span class="descErr" id="tenantErr"></span></div>
+  </div>
+</div>
 <div id="tabs" hidden></div>
 <div id="grid"></div>
 <div id="empty" hidden>no apps have reported yet &mdash; run
@@ -3216,7 +3397,7 @@ R"HTML(
       </div>
       <div class="sNote">Fleet-wide notifications, one place for every app.
         <b>events</b>: comma list of restart, up, down, update, stop, alert,
-        approval, offline, online — blank = all. <b>scope</b>: groups /
+        approval, offline, online, remote-desktop (an ID changed), description — blank = all. <b>scope</b>: groups /
         <code>app:&lt;id&gt;</code> like operator scope — blank = every app.
         An app's own <code>sinks</code> config keeps working independently.</div>
       <div class="sReveal" id="sSinkOut" hidden></div>
@@ -3267,6 +3448,23 @@ R"HTML(
         <button id="dScrubPlay" title="play a timelapse of the day">&#9654;</button>
         <input id="dScrub" type="range" min="0" max="0" value="0">
         <span id="dScrubTime">live</span>
+      </div>
+      <div id="dDescWrap" class="boxWrap" hidden>
+        <div class="boxHead"><span class="glabel">description</span>
+          <button class="miniBtn" id="dDescEdit" hidden>Edit</button></div>
+        <div id="dDescText" class="descText"></div>
+        <div id="dDescForm" class="descForm" hidden>
+          <textarea id="dDescInput" maxlength="2000"></textarea>
+          <div class="descNote">Visible to everyone in this tenant, including viewers. Don't put passwords here.</div>
+          <div class="descRow"><button class="miniBtn" id="dDescSave">Save</button>
+            <button class="miniBtn" id="dDescCancel">Cancel</button>
+            <span class="rdNote" id="dDescCount"></span><span class="descErr" id="dDescErr"></span></div>
+        </div>
+      </div>
+      <div id="dRdWrap" class="boxWrap" hidden>
+        <div class="boxHead"><span class="glabel">remote desktop</span></div>
+        <div id="dRd"></div>
+        <div class="rdTip">If the tool asks for a password when it normally does not, don't connect: check the ID with someone at the venue first.</div>
       </div>
       <div id="dValues"></div>
       <div id="dEvWrap" hidden>
@@ -3672,6 +3870,7 @@ function openDetail(id) {
     Object.assign(document.createElement('div'), {className: 'empty', textContent: 'no log lines yet'}));
   document.getElementById('dResult').textContent = '';
   document.getElementById('dRebootAsk').hidden = true;
+  descClose('dDesc');                 // an edit in progress belongs to the previous app
   stopLiveView();                     // a fresh app starts with live view closed
   document.getElementById('detail').hidden = false;
   loadTools(id);
@@ -3864,6 +4063,8 @@ async function renderDetail() {
   if (mem) extra.push((mem / 1048576).toFixed(0) + ' MB');
   document.getElementById('dStats').textContent =
     [statsLine(app), ...extra].filter(Boolean).join(' · ');
+  renderRd(app);
+  renderDesc(app);
 
   // Live thumbnail (same seq mechanism as the wall) — paused while scrubbing.
   if (!noImg && thumbLive && app.thumbSeq > 0 && dThumbSeq !== app.thumbSeq) {
@@ -5051,7 +5252,198 @@ async function refresh() {
   renderTabs(apps);
   applyTabFilter();
   renderDetail();
+  loadTenant(false);
 }
+
+)HTML"
+R"HTML(// ---- remote desktop links + descriptions ----
+// IDs come checked from the server; they are checked again here before a
+// link is made, against the same strict patterns (RemoteDesktop.h). A link
+// carries the ID only: no host, key or password.
+const RD_NUM = /^[0-9]{6,12}$/;
+const RD_RUSTDESK_CUSTOM = /^[A-Za-z][A-Za-z0-9_-]{5,15}$/;
+const RD_ANYDESK_ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}@[A-Za-z0-9][A-Za-z0-9-]{0,31}$/;
+const RD_NAMES = { 'rustdesk': 'RustDesk', 'anydesk': 'AnyDesk', 'teamviewer': 'TeamViewer',
+                   'chrome-remote-desktop': 'Chrome Remote Desktop' };
+
+function rdIdOk(tool, id) {
+  if (typeof id !== 'string') return false;
+  if (tool === 'rustdesk') return RD_NUM.test(id) || RD_RUSTDESK_CUSTOM.test(id);
+  if (tool === 'anydesk' || tool === 'teamviewer') return RD_NUM.test(id);
+  return false;
+}
+
+// Clipboard: the async API needs https or localhost; a plain-http dashboard
+// falls back to a hidden textarea + execCommand.
+async function copyText(text, btn) {
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch {}
+  if (!ok) {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { ok = document.execCommand('copy'); } catch {}
+    ta.remove();
+  }
+  const label = btn.dataset.label || btn.textContent;
+  btn.dataset.label = label;
+  btn.textContent = ok ? 'copied' : 'copy failed';
+  setTimeout(() => { btn.textContent = label; }, 1500);
+}
+
+function rdButton(label, text) {
+  const b = document.createElement('button');
+  b.className = 'miniBtn'; b.textContent = label;
+  b.addEventListener('click', () => copyText(text, b));
+  return b;
+}
+
+function rdLink(label, href, newTab) {
+  const a = document.createElement('a');
+  a.className = 'miniBtn rdOpen'; a.textContent = label; a.href = href;
+  if (newTab) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+  return a;
+}
+
+function rdSpan(cls, text) {
+  const s = document.createElement('span');
+  s.className = cls; s.textContent = text;
+  return s;
+}
+
+function rdRow(t) {
+  const row = document.createElement('div');
+  row.className = 'rdRow'; row.dataset.tool = t.tool;
+  row.append(rdSpan('rdName', RD_NAMES[t.tool] || t.tool));
+  const id = rdIdOk(t.tool, t.id) ? t.id : '';
+  const alias = t.tool === 'anydesk' && RD_ANYDESK_ALIAS.test(t.alias || '') ? t.alias : '';
+  if (t.tool === 'chrome-remote-desktop') {
+    row.append(rdSpan('rdNote', 'installed (no ID: the host belongs to a Google account)'),
+               rdLink('Open Chrome Remote Desktop', 'https://remotedesktop.google.com/access', true));
+  } else if (!id && !alias) {
+    row.append(rdSpan('rdNote', 'installed, ID unknown'));
+  } else {
+    if (id) row.append(Object.assign(document.createElement('code'), {className: 'rdId', textContent: id}),
+                       rdButton('Copy ID', id));
+    if (alias) row.append(Object.assign(document.createElement('code'), {className: 'rdAlias', textContent: alias}),
+                          rdButton('Copy alias', alias));
+    if (t.tool === 'rustdesk') row.append(rdLink('Open in RustDesk', 'rustdesk://' + id));
+    if (t.tool === 'anydesk') row.append(rdLink('Open in AnyDesk', 'anydesk:' + (id || alias)));
+    // TeamViewer has no documented link; its command line takes -i <ID>.
+    if (t.tool === 'teamviewer') row.append(rdButton('Copy command', 'TeamViewer -i ' + id));
+  }
+  if (t.version) row.append(rdSpan('rdNote', 'version ' + t.version));
+  if (t.tool === 'rustdesk' && t.config) {
+    const server = t.server || '';
+    if (!server || /(^|\.)rustdesk\.com(:\d+)?$/i.test(server)) {
+      row.append(rdSpan('rdNote', 'public server (RustDesk describes it as for testing)'));
+    } else {
+      row.append(rdSpan('rdNote', 'server ' + server));
+      const api = t.apiServer || '';
+      if (!api) row.append(rdSpan('rdWarn', 'api-server is not set: RustDesk then talks plain http to port 21114 of the server host. Set api-server explicitly at the venue.'));
+      else if (/^http:\/\//i.test(api)) row.append(rdSpan('rdWarn', 'api-server uses plain http:// (' + api + ')'));
+    }
+  }
+  return row;
+}
+
+let rdShown = null;   // JSON of what the box shows (no rebuild while unchanged)
+function renderRd(app) {
+  const list = Array.isArray(app.remoteDesktop) ? app.remoteDesktop : [];
+  document.getElementById('dRdWrap').hidden = list.length === 0;
+  const key = app.id + ' ' + JSON.stringify(list);
+  if (key === rdShown) return;
+  rdShown = key;
+  document.getElementById('dRd').replaceChildren(...list.map(rdRow));
+}
+
+// One editor for both descriptions: p = element id prefix ('dDesc' / 'tenant').
+const descEditing = {};
+function descShow(p, text, canEdit) {
+  const t = document.getElementById(p === 'dDesc' ? 'dDescText' : 'tenantText');
+  t.textContent = text || (canEdit ? 'No description yet.' : '');
+  t.classList.toggle('empty', !text);
+  document.getElementById(p === 'dDesc' ? 'dDescEdit' : 'tenantEdit').hidden = !canEdit || !!descEditing[p];
+}
+function descOpen(p, text) {
+  descEditing[p] = true;
+  const inp = document.getElementById(p + 'Input');
+  inp.value = text || '';
+  document.getElementById(p + 'Form').hidden = false;
+  document.getElementById(p === 'dDesc' ? 'dDescText' : 'tenantText').hidden = true;
+  document.getElementById(p + 'Err').textContent = '';
+  document.getElementById(p === 'dDesc' ? 'dDescEdit' : 'tenantEdit').hidden = true;
+  descCount(p);
+  inp.focus();
+}
+function descClose(p) {
+  descEditing[p] = false;
+  document.getElementById(p + 'Form').hidden = true;
+  document.getElementById(p === 'dDesc' ? 'dDescText' : 'tenantText').hidden = false;
+}
+function descCount(p) {
+  const n = [...document.getElementById(p + 'Input').value].length;
+  document.getElementById(p + 'Count').textContent = n + ' / 2000';
+}
+const DESC_PLACEHOLDER = 'Where it is installed, who to call at the venue, which remote desktop tool it uses...';
+for (const p of ['dDesc', 'tenant']) {
+  const inp = document.getElementById(p + 'Input');
+  inp.placeholder = DESC_PLACEHOLDER;
+  inp.addEventListener('input', () => descCount(p));
+  document.getElementById(p + 'Cancel').addEventListener('click', () => {
+    descClose(p);
+    if (p === 'dDesc') renderDetail(); else renderTenant();
+  });
+}
+
+const canEditDesc = () => myRole !== 'viewer';
+function renderDesc(app) {
+  const canEdit = canEditDesc();
+  document.getElementById('dDescWrap').hidden = !app.description && !canEdit;
+  if (!descEditing.dDesc) descShow('dDesc', app.description || '', canEdit);
+}
+document.getElementById('dDescEdit').addEventListener('click', () => {
+  const app = lastApps.find(a => a.id === detailId);
+  if (app) descOpen('dDesc', app.description);
+});
+document.getElementById('dDescSave').addEventListener('click', async () => {
+  const id = detailId, text = document.getElementById('dDescInput').value;
+  const r = await fetch('/api/app/description', { method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ app: id, text }) });
+  if (!r.ok) { document.getElementById('dDescErr').textContent = await r.text() || ('HTTP ' + r.status); return; }
+  const app = lastApps.find(a => a.id === id);
+  if (app) app.description = text.replace(/\r/g, '');
+  descClose('dDesc');
+  renderDetail();
+});
+
+let tenant = { description: '' }, tenantAt = 0;
+function renderTenant() {
+  const canEdit = canEditDesc();
+  document.getElementById('tenantWrap').hidden = !tenant.description && !canEdit;
+  if (!descEditing.tenant) descShow('tenant', tenant.description, canEdit);
+  document.getElementById('tenantMeta').textContent = tenant.editedBy
+    ? 'edited by ' + tenant.editedBy + ' at ' + (tenant.editedAt || '').replace('T', ' ') : '';
+}
+async function loadTenant(force) {
+  if (!force && Date.now() - tenantAt < 30000) return;
+  tenantAt = Date.now();
+  try {
+    const r = await fetch('/api/tenant');
+    if (!r.ok) return;
+    tenant = await r.json();
+  } catch { return; }
+  renderTenant();
+}
+document.getElementById('tenantEdit').addEventListener('click', () => descOpen('tenant', tenant.description));
+document.getElementById('tenantSave').addEventListener('click', async () => {
+  const text = document.getElementById('tenantInput').value;
+  const r = await fetch('/api/tenant/description', { method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ text }) });
+  if (!r.ok) { document.getElementById('tenantErr').textContent = await r.text() || ('HTTP ' + r.status); return; }
+  descClose('tenant');
+  loadTenant(true);
+});
 
 )HTML"
 R"HTML(// ---- wall tabs (client-side group filter, selection persisted) ----
@@ -5920,6 +6312,91 @@ int cmdServe(const vector<string>& args) {
         res.set_content("ok", "text/plain");
     });
 
+    // Descriptions. Any role reads them (they ride /api/apps and /api/tenant);
+    // operator and up write them from a dashboard session. Every change is
+    // an event: the app's event list, or for the serve-wide one the serve
+    // log and state/tenant-events.jsonl.
+    svr.Post("/api/app/description", [dataDir, requireSession, appVisible, currentOp, parseBody](
+                                          const httplib::Request& req, httplib::Response& res) {
+        if (!requireSession(req, res, 2)) return;
+        Json body;
+        if (!parseBody(req, res, body)) return;
+        string app = jsafe::str(body, "app");
+        if (!validAppId(app)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
+        if (!appVisible(req, app)) { res.status = 404; return; }
+        string text, err = cleanDescription(jsafe::str(body, "text"), text);
+        if (!err.empty()) { res.status = 400; res.set_content(err, "text/plain"); return; }
+        // Only an app this serve knows (it reported, or holds a token).
+        bool known = false;
+        {
+            lock_guard<mutex> lock(g_appsMutex);
+            known = g_apps.count(app) > 0;
+        }
+        Json descs = token::descriptions(dataDir.string());
+        if (!known && !descs.contains(app)) { res.status = 404; return; }
+        string before = jsafe::str(descs, app.c_str());
+        if (before == text) { res.set_content("ok", "text/plain"); return; }
+        if (!token::setDescription(dataDir.string(), app, text)) {
+            res.status = 500;
+            res.set_content("could not save the description", "text/plain");
+            return;
+        }
+        auto op = currentOp(req);
+        string by = op ? op->name : string("open dashboard");
+        serveEvent(dataDir, app, "description",
+                   text.empty() ? "description cleared by " + by
+                                : "description changed by " + by);
+        res.set_content("ok", "text/plain");
+    });
+
+    svr.Get("/api/tenant", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
+        if (!requireRole(req, res, 1)) return;
+        lock_guard<mutex> lock(g_tenantMutex);
+        res.set_content(dumpSafeS(loadTenant(dataDir)), "application/json");
+    });
+
+    // The serve-wide description belongs to everyone in this serve, so an
+    // operator whose scope is narrowed to some apps cannot change it.
+    svr.Post("/api/tenant/description", [dataDir, requireSession, currentOp, parseBody](
+                                             const httplib::Request& req, httplib::Response& res) {
+        if (!requireSession(req, res, 2)) return;
+        auto op = currentOp(req);
+        if (op && !op->scope.empty()) {
+            res.status = 403;
+            res.set_content("only an operator who sees every app can change this", "text/plain");
+            return;
+        }
+        Json body;
+        if (!parseBody(req, res, body)) return;
+        string text, err = cleanDescription(jsafe::str(body, "text"), text);
+        if (!err.empty()) { res.status = 400; res.set_content(err, "text/plain"); return; }
+        string by = op ? op->name : string("open dashboard");
+        int64_t now = nowUnixMs();
+        string at = localStampMs(now, "%Y-%m-%dT%H:%M:%S");
+        {
+            lock_guard<mutex> lock(g_tenantMutex);
+            if (jsafe::str(loadTenant(dataDir), "description") == text) {
+                res.set_content("ok", "text/plain");
+                return;
+            }
+            Json t = {{"description", text}, {"editedBy", by}, {"editedAt", at}};
+            error_code ec;
+            fs::create_directories(tenantPath(dataDir).parent_path(), ec);
+            if (!fileutil::writeAtomic(tenantPath(dataDir), t.dump(2) + "\n")) {
+                res.status = 500;
+                res.set_content("could not save the description", "text/plain");
+                return;
+            }
+            string ev = text.empty() ? "serve description cleared by " + by
+                                     : "serve description changed by " + by;
+            fs::create_directories(dataDir / "state", ec);
+            fileutil::appendDurable(dataDir / "state" / "tenant-events.jsonl",
+                                    dumpSafeRow(Json{{"at", at}, {"event", "description"}, {"text", ev}}));
+            logNotice("anchorbolt") << ev;
+        }
+        res.set_content("ok", "text/plain");
+    });
+
     // Approvals: pending + recently decided mutating calls. Any logged-in role
     // may look (the dashboard badge), scope-filtered like everything else.
     svr.Get("/api/approvals", [dataDir, requireRole, currentOp](const httplib::Request& req, httplib::Response& res) {
@@ -6352,6 +6829,7 @@ int cmdServe(const vector<string>& args) {
             recs.push_back(std::move(in));
         }
         IngestReply r = ingestRecords(dataDir, id, spool, jsafe::u64(body, "from"), sentAt, recs);
+        for (auto& t : r.rdEvents) serveEvent(dataDir, id, "remote-desktop", t);
         g_agents.noteRecords(id);   // a venue that never polls for commands is told about once
         res.status = r.status;
         res.set_content(r.body.dump(), "application/json");
@@ -6797,6 +7275,7 @@ int cmdServe(const vector<string>& args) {
         auto op = currentOp(req);
         string d = dataDir.string();
         Json groups = token::loadGroups(d);
+        Json descs = token::descriptions(d);
         Json list = Json::array();
         auto now = chrono::steady_clock::now();
         lock_guard<mutex> lock(g_appsMutex);
@@ -6825,6 +7304,8 @@ int cmdServe(const vector<string>& args) {
                             {"health", st.health},
                             // venue clock minus ours, only when it is off by 30 s or more
                             {"clockSkewSec", abs(st.clockSkewSec) >= 30 ? st.clockSkewSec : 0}});
+            if (descs.contains(id)) list.back()["description"] = descs[id];
+            if (g_rdLinks) list.back()["remoteDesktop"] = st.remoteDesktop;
         }
         res.set_content(list.dump(), "application/json");
     });
@@ -7367,6 +7848,7 @@ int cmdServe(const vector<string>& args) {
     g_autoApprove = opt.autoApprove;
     g_notifyWithinSec = opt.notifyWithinSec;
     g_liveMaxWidth = opt.liveMaxWidth;
+    g_rdLinks = opt.remoteDesktopLinks;
     g_approvalTtlSec = opt.approvalTtlSec;
     // Runtime pointer for CLI verbs (token, approvals): where the live serve
     // keeps its data. Best-effort; left behind on unclean exit, which is fine —
@@ -7520,6 +8002,9 @@ int cmdServe(const vector<string>& args) {
     if (opt.liveMaxWidth != control::kLiveDefaultMaxWidth)
         logNotice("anchorbolt") << "live view frames at most " << opt.liveMaxWidth
                                 << " px wide (--live-max-width)";
+    if (!opt.remoteDesktopLinks)
+        logNotice("anchorbolt") << "remote desktop IDs and links are not shown on the dashboard"
+                                   " (--remote-desktop-links off)";
     if (token::listOperators(dataDir.string()).empty()) {
         if (opt.requireAuth)
             logNotice("anchorbolt") << "require-auth: no operators yet — the dashboard refuses "

@@ -83,6 +83,11 @@ done
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-httpcmd.XXXXXX")
 T=$(cd "$T" && pwd)
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
+# start looks for remote desktop tools under this (empty) root instead of the
+# real install paths and PATH (a test hook), so a RustDesk / AnyDesk /
+# TeamViewer installed on this machine is never run.
+export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
+mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
 VLOG=$T/venue-logs

@@ -38,6 +38,11 @@ python3 -c 'import ctypes.util, ctypes, sys; ctypes.CDLL("liblz4.so.1")' 2>/dev/
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-hcomp.XXXXXX")
 T=$(cd "$T" && pwd)
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
+# start looks for remote desktop tools under this (empty) root instead of the
+# real install paths and PATH (a test hook), so a RustDesk / AnyDesk /
+# TeamViewer installed on this machine is never run.
+export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
+mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
 DATA=$T/data
 PORT=$((18000 + RANDOM % 1000 * 2))
