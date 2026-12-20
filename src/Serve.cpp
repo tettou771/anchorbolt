@@ -4839,17 +4839,25 @@ async function readLiveStream(s, id) {
 }
 
 // Records queueing up (where serve has no TCP_NOTSENT_LOWAT, the kernel can
-// hold seconds of them for a slow link): a record's age, now - t, beyond the
-// smallest seen on this stream (the clocks' skew cancels out) by over
-// kLiveBacklogMs. Reopening the stream drops the queue; w goes a step down.
+// hold seconds of them for a slow link): a record's age when its first byte
+// came (now - its time on the wire, linkMs - t, so a large frame's own
+// download does not count) beyond the smallest seen on this stream (the
+// clocks' skew cancels out) by over kLiveBacklogMs. Reopening the stream
+// drops the queue (the record that came whole is shown first); w goes a step
+// down (not in detail).
 const kLiveBacklogMs = 1000;
 let liveReopens = 0;
 function liveStreamFrame(s, hdr, blob, crop, bytes, linkMs) {
   const w = s.win;
+  const kbs = Math.round(w.lastKBs || 0);
+  const frame = { blob, crop, step: hdr.step, seq: hdr.seq, t: hdr.t,
+                  info: 'stream ' + kbs + ' KB/s, ' + Math.round(blob.size / 1024) + ' KB a frame',
+                  done: (img, ok) => { if (ok) w.frameW = img.naturalWidth; } };
   if (hdr.t > 0) {
-    const age = Date.now() - hdr.t;
+    const age = Date.now() - linkMs - hdr.t;
     s.minAge = Math.min(s.minAge ?? age, age);
     if (age - s.minAge > kLiveBacklogMs) {
+      showLiveFrame(frame);
       const down = liveDetail() ? null : kLiveLadder.find(x => x < liveWant());
       if (down) liveCap = down;
       liveChangedAt = Date.now();
@@ -4865,10 +4873,7 @@ function liveStreamFrame(s, hdr, blob, crop, bytes, linkMs) {
   w.frames++;
   w.bytes += bytes;
   w.linkMs += linkMs;
-  const kbs = Math.round(w.lastKBs || 0);
-  showLiveFrame({ blob, crop, step: hdr.step, seq: hdr.seq, t: hdr.t,
-                  info: 'stream ' + kbs + ' KB/s, ' + Math.round(blob.size / 1024) + ' KB a frame',
-                  done: (img, ok) => { if (ok) w.frameW = img.naturalWidth; } });
+  showLiveFrame(frame);
 }
 
 // Every 50 ms while the live view is open: on the stream, tell the server
@@ -5023,8 +5028,13 @@ function showLiveViewMode(m) {
 for (const b of document.querySelectorAll('#dLiveModes button')) {
   b.addEventListener('click', () => {
     if (!liveOn || !detailId) return;
+    // A click: input. While paused it resumes the view too (a click is what
+    // resumes), so the idle 0 below is true and the stream comes back.
     liveLastInput = Date.now();
-    postLiveView(detailId, { w: liveWant(), v: liveViewer, idle: 0, mode: b.dataset.mode });
+    if (livePaused) resumeLive();
+    const v = { w: liveWant(), v: liveViewer, idle: 0, mode: b.dataset.mode };
+    if (liveHover) { v.fx = +liveHover.fx.toFixed(4); v.fy = +liveHover.fy.toFixed(4); }
+    postLiveView(detailId, v);
   });
 }
 
