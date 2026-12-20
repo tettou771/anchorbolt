@@ -626,7 +626,11 @@ the steps below take it), so a long round trip costs less frame rate; a newer
 frame replaces one still waiting for a slot, and the server keeps the newest.
 Each slot holds a serve worker while it posts, so there are at most 4: past a
 round trip of about 130 ms they cannot carry 30 POSTs a second, and the frame
-rate (and with it the step, by the rules below) settles lower.
+rate (and with it the step, by the rules below) settles lower. In the detail
+mode (below) there are 2, and a capture is made only when its frame will
+find a slot free (no frame waiting, captures and uploads in flight under the
+slots), so a slow link does not make the app capture full-size frames that
+are then dropped; such a POST may take 30 s instead of 5.
 Input while watching (mouse, keys) goes through
 `POST /api/input/<id>`, which queues it and answers at once — a drag sends ~20
 events a second, and waiting on each would hold a server thread — and reaches
@@ -667,56 +671,109 @@ so serve takes at most 32 at once; beyond that it answers `503`
 (`Retry-After: 30`) and that browser polls. A tab in the background (hidden)
 closes its stream, or stops polling, and opens it again when it is shown.
 
-What the stream request cannot carry once open — `w` and the mouse — goes in
-`POST /api/live/<id>/view` (JSON `{w, v, fx, fy, fw}`, read like the poll's
-query below; no `fx`/`fy` = the mouse is not over the frame): when it changes
-(at most every 50 ms) and once a second anyway. It is under `/api/live/`, so it
-keeps its connection like the poll.
+What the stream request cannot carry once open — `w`, the mouse and the
+seconds since the last input — goes in `POST /api/live/<id>/view` (JSON
+`{w, v, fx, fy, fw, idle}`, read like the poll's query below; no `fx`/`fy` =
+the mouse is not over the frame): when it changes (at most every 50 ms) and
+once a second anyway. It also picks the live mode (`mode`, below). Its reply
+says the mode now: `{"mode", "by", "atMs", "watching", "idleSec"}` (`by` and
+`atMs` are empty and 0 while nobody picked one; `watching` is false for a
+browser idle past the limit). It is under `/api/live/`, so it keeps its
+connection like the poll.
 
 The poll, `GET /api/live/<id>` (the newest frame per request), stays: the
 dashboard falls back to it when the stream is refused (an older server, all 32
 taken), breaks, or brings no frame for 3 s (5 s before the first), and tries
 the stream again 30 s later; older dashboards use it as before. Polling tops
-out around 9 fps.
+out around 9 fps. The stream counts as stalled after 3 s without a frame
+(15 s in detail, whose frames can take that long on a slow link).
+
+**Live modes.** What to give up first when a link is short is a choice, made
+in the live bar: **Speed**, **Balanced** (the default) or **Detail**.
+
+| mode | fps target | width cap | when the link is short |
+|---|---|---|---|
+| speed | 30, or the app's own fps (health) when lower | 1280 | width and quality step down to hold the frame rate; only at the bottom step (320 px) does the rate fall |
+| balanced | 30, down to 10 | 1920 | the frame rate goes first (30 → 20 → 15 → 10), then the width, at 10 fps |
+| detail | whatever the link carries | none: the window's own px | the width never steps down, the frame rate falls; quality 80 |
+
+The width cap is the smallest of the mode's, the browsers' `w` and `serve
+--live-max-width`; detail is not held to serve's default 1920, only to a
+`--live-max-width` given explicitly. A detail frame is the window at its own
+size (or the browser's `w`, which in detail follows only the size it is shown
+at, never the download), so it has no crop (below) as long as it is not
+scaled down. There is one mode per app, as everyone watching sees the one
+stream: serve keeps it with who picked it and when, the last pick wins
+(`POST /api/live/<id>/view` with `mode`, the same login and checks as
+`/view`), the live bar shows it and who picked it to every browser watching,
+and it goes back to balanced 10 minutes after live stopped (nobody watching).
+serve puts it in its reply as `live.mode`, with `live.maxWidthSet` (whether
+`--live-max-width` was given) and `live.browserWidth` (the smallest `w` of the
+browsers watching, left out when none said one), the two things detail needs
+apart from `maxWidth`. The poll's response says it too (`X-Live-Mode`,
+`X-Live-Mode-By`, percent-encoded). A venue before the modes ignores them
+and keeps its ladder within `maxWidth`; a server before them sends no
+`live.mode`, and the venue then keeps the legacy ladder below. A free serve
+that offers no live view leaves `live` out of `--allow-commands`.
+
+**Idle stop.** A dashboard with no input (mouse move, click, key, scroll,
+touch) for `serve --live-idle-minutes` (default 5, 1–60) stops its live view
+— expanded and fullscreen too — and the frame says "Paused after 5 min
+without input. Click to resume."; a click resumes it (a mouse move alone does
+not). The dashboard reads the limit from `/api/me` (`liveIdleSec`). serve
+checks it as well: `/view`, the stream and the poll carry `idle` (seconds
+since the browser's last input), and a browser over the limit does not count
+as watching: it keeps nothing wanted, drops out of the width cap and the
+focus, its open stream ends (also when it says nothing more and its last
+input simply ages past the limit), and a new stream or poll from it gets
+`409`. A browser that never says `idle` (an older dashboard, a script)
+counts as before. With nobody else watching, the venue stops as usual 5 s
+later. A tab in the background still stops at once (above).
 
 **Frame size follows the connection.** Two links can be the bottleneck — the
 venue's upload and each watcher's download — and each end measures its own;
-the frames follow the smaller of the two. The agent streams at one of six
-steps:
+the frames follow the smaller of the two. The agent streams at one of its
+mode's steps (width 0 = the cap; crop quality, see below, follows the width):
 
-| step | width | JPEG quality | crop quality (see below) | fps cap |
-|---|---|---|---|---|
-| 0 | the cap (default 1920) | 75 | 80 | 30 |
-| 1 | 1280 | 70 | 80 | 30 |
-| 2 | 960 | 60 (where `start` begins; a later stream resumes at the last step) | 80 | 30 |
-| 3 | 640 | 55 | 80 | 15 |
-| 4 | 480 | 50 | 65 | 15 |
-| 5 | 320 | 45 | 55 | 15 |
+| mode | steps (width, JPEG quality, fps cap) | starts at |
+|---|---|---|
+| speed | 0: the cap (≤ 1280), 70 · 1: 960, 60 · 2: 640, 55 · 3: 480, 50 · 4: 320, 45 — all 30 fps | 1 |
+| balanced | 0–3: the cap (≤ 1920), 75 at 30, 20, 15, 10 fps · 4: 1280, 70 · 5: 960, 60 · 6: 640, 55 · 7: 480, 50 · 8: 320, 45 — all 10 fps | 2 |
+| detail | 0: the cap, 80, 30 fps (one step: nothing to step) | 0 |
+| legacy (a server before the modes) | 0: the cap (default 1920), 75, 30 · 1: 1280, 70, 30 · 2: 960, 60, 30 · 3: 640, 55, 15 · 4: 480, 50, 15 · 5: 320, 45, 15 | 2 |
 
-The frame rate is the server's `live.fps` or the step's cap, whichever is
-lower. serve asks for 30 once the venue's frames carry their step
-(`X-Anchorbolt-Live-Step`, sent by every venue with this step ladder), else
-10: a 0.10.0 venue streams a fixed 960 px and would take a higher rate as
-is; the target fps below is that rate at the current step, so 15 fps at
-step 3 is not "too few". Once a second it looks at that second's frames. It
-steps down when for 2 s in a row their transfer took longer than the frame
-interval, or when for 3 s in a row fewer than 80 % of the target fps reached
-the server while captured frames found every upload slot busy. It steps up
-after 10 s in a row with room to spare (no frame waited for a slot, the target
-fps arrived, the transfer took less than half the frame interval of the step
-above — from step 3 that is the 30 fps interval, as going up doubles the rate
-too). Nothing moves for 5 s after a change. The transfer is the POST time
-minus the round trip (the quickest request of the last 5 s, control polls
-included), so a far server alone does not lower the step, and an app that
-captures slowly does not either. Each change goes to the venue's log
-(`live view: step 2 -> 3 (640 px, quality 55, 15 fps): ...`). Versions mix:
-a server before this asks for 10 fps and gets 10; a 0.10.0 venue (no
-ladder, no step header) is asked for 10 as before; a later 0.10.x venue takes
-the 30 it is asked for as 15.
+Crop quality is 80 down to 640 px, 65 at 480 and 55 at 320. Each mode keeps
+its own step for the `start` run: a later stream, or switching back to a
+mode, resumes at the step it had.
+
+The frame rate is the target (the server's `live.fps`; in speed no more
+than the app's fps) or the step's cap, whichever is lower. serve asks for 30
+once the venue's frames carry their step (`X-Anchorbolt-Live-Step`, sent by
+every venue with the step ladder), else 10: a 0.10.0 venue streams a fixed
+960 px and would take a higher rate as is; the target fps below is that rate
+at the current step, so 15 fps at legacy step 3 is not "too few". Once a
+second it looks at that second's frames. It steps down when for 2 s in a row
+their transfer took longer than the frame interval, or when for 3 s in a row
+fewer than 80 % of the target fps reached the server while captured frames
+found every upload slot busy. It steps up after 10 s in a row with room to
+spare (no frame waited for a slot, the target fps arrived, and the transfer
+fits the step above: in the legacy ladder under half its frame interval —
+from step 3 that is the 30 fps interval, as going up doubles the rate too;
+in speed and balanced the transfer scaled by the step above's frame area
+under 3/4 of its interval, so 1280 → 1920 at 10 fps is not tried on a link
+that only carries 1280). Nothing moves for 5 s after a change. The transfer
+is the POST time minus the round trip (the quickest request of the last 5 s,
+control polls included), so a far server alone does not lower the step, and
+an app that captures slowly does not either. Each change goes to the venue's
+log (`live view: step 2 -> 3 (balanced, 1920 px, quality 75, 10 fps): ...`;
+a mode change as `live view: mode balanced -> detail, step 0 (...)`).
+Versions mix: a server before this asks for 10 fps and gets 10; a 0.10.0
+venue (no ladder, no step header) is asked for 10 as before; a later 0.10.x
+venue takes the 30 it is asked for as 15 at its small steps.
 
 The cap is `live.maxWidth` in the server's reply: `serve --live-max-width`
-(default 1920, up to 3840), or less when a browser asks for less. The
-dashboard sends `w` (on the stream's request and `/view`, or the poll's
+(default 1920, up to 3840), or less when a browser asks for less, and
+within the mode's cap above. The dashboard sends `w` (on the stream's request and `/view`, or the poll's
 query): the widest frame it can show (in device pixels), stepped down when its
 download does not keep up. On the stream it looks once a second at the frames
 that came: down a step after 2 s in a row in which the server skipped over a
@@ -741,7 +798,8 @@ thin bar over the top (status, control, collapse, fullscreen, close). Esc or
 **collapse** returns to the detail view with live still running (in control
 with the frame focused, Esc goes to the app instead). **fullscreen** puts the
 expanded view on the whole screen, for a wall monitor or a projector; leaving
-fullscreen returns to the expanded view. The width the dashboard asks for, the
+fullscreen returns to the expanded view. Neither is an exception to the idle
+stop. The width the dashboard asks for, the
 frame's fit, the crop overlay and click mapping all follow the mode and window
 size, so a large screen gets wider frames, up to `--live-max-width`.
 

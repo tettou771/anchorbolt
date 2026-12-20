@@ -189,6 +189,10 @@ anchorbolt start -p myApp --server https://ops.example.com
 
 ![リモートコントロール付きのライブビュー](images/live.png)
 
+live の bar の **Speed / Balanced / Detail** で、回線が遅い時に何を先に諦めるかを選べます。Speed は fps を保ち（30 fps まで、幅は1280 px まで）、Balanced（既定）は幅を保ち（1920 px まで、fps は10まで下げる）、Detail は app の window をそのままの大きさで、回線が運べるだけの fps で送ります。mode は app ごとに1つで、見ている全員に同じです。最後に選んだ人が勝ち、bar に選んだ人が出ます。帯域を守るため、dashboard の上で5分操作が無ければ live は止まります（「Paused ... Click to resume.」）。
+
+> live の serve の flag：`serve --live-max-width <px>`（320〜3840、既定1920）は frame の幅の上限。Detail はここで指定した幅だけを守ります。`serve --live-idle-minutes <n>`（1〜60、既定5）は止まるまでの時間。
+
 リモートコントロールに必要なのは、operator ロール（サーバー側）と、アプリが `mcp::setToolLevel(mcp::ToolLevel::Control)` でオプトインしていること——これがゲートのすべてで、会場側フラグは不要です。control トグルはアプリが入力ツールを出しているときだけ現れます。監視だけなら HTTP のルートだけで足ります。
 
 > リモートアップデートはデフォルトで operator に許可されています——詳細ビューの **Update** ボタンが、アプリを動かしたまま会場マシン上で `git pull` ＋リビルドを実行し、成功したときだけ切り替えます。絶対に遠隔更新されたくないアプリは `--deny-update` でオプトアウトします。
