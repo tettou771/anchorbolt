@@ -235,7 +235,7 @@ static void printHelp(bool verbose) {
         "                     reboot (the venue machine); 'none' for no commands.\n"
         "                     Default: all. Others are refused here with a message and\n"
         "                     the dashboard hides them. E.g. a shared hosting box:\n"
-        "                     --allow-commands restart,live\n"
+        "                     --allow-commands restart (no live)\n"
         "\n"
         "  Fleet-wide notifications: <data>/sinks.json (edited on the dashboard's\n"
         "  Notify tab; same engine + presets as the venue-side 'sinks' config, plus\n"

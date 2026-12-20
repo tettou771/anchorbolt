@@ -377,11 +377,11 @@ check "the venue is told live.mode balanced, maxWidthSet false ($(last_live))" \
 H=$(curl -s -o /dev/null -D - "$URL/api/live/smoke?v=a2&idle=0" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-mode" {print $2}')
 check "the poll says X-Live-Mode: balanced (got $H)" [ "$H" = balanced ]
 "$BIN" token operator new keeper --role admin --data "$DATA" > /dev/null
-ALICE=$("$BIN" token operator new alice --role viewer --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
-BOB=$("$BIN" token operator new bob --role viewer --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+ALICE=$("$BIN" token operator new alice --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+BOB=$("$BIN" token operator new bob --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
 WCOOKIE=$ALICE watch_live a4 "idle=0"; WA=$WATCH   # with operators, the first watcher needs a login
 RA=$(view '{"v":"alice","idle":0,"mode":"speed"}' "$ALICE")
-check "a viewer picks speed: the reply says speed by alice ($RA)" \
+check "an operator picks speed: the reply says speed by alice ($RA)" \
     eval '[ "$(jq -r "[.mode, .by] | join(\" \")" <<<"$RA")" = "speed alice" ] && [ "$(jq .atMs <<<"$RA")" -gt 0 ]'
 RB=$(view '{"v":"bob","idle":0,"mode":"detail"}' "$BOB")
 RA2=$(view '{"v":"alice","idle":0}' "$ALICE")
