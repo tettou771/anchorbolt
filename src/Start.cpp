@@ -29,12 +29,14 @@ static const char* const kAppMcpHost = "127.0.0.1";
 #include <tcxCurl.h>        // fleet-server push (needs https over the tunnel)
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <deque>
 #include <filesystem>
@@ -212,6 +214,89 @@ httplib::Result postMcp(httplib::Client& cli, const string& body) {
     return res;
 }
 
+// Standard base64 alphabet: value 0-63, -1 for anything else.
+const array<signed char, 256>& b64Table() {
+    static const array<signed char, 256> t = [] {
+        array<signed char, 256> v{};
+        v.fill(-1);
+        const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; ++i) v[(unsigned char)a[i]] = (signed char)i;
+        return v;
+    }();
+    return t;
+}
+
+// Json::parse for an MCP reply, without running nlohmann's lexer over big
+// base64 strings. A 1920 px screenshot is ~270 KB of base64, and the lexer
+// copies a string one character at a time: about half of start's CPU per
+// live frame. Long strings that are plain base64 (alphabet and '=' only, so
+// no escapes, no control characters, valid UTF-8) are cut out of the text,
+// replaced by a short marker, and put back into the tree after the parse.
+// The result is the same Json as Json::parse(body); throws like it. Keys
+// are never cut, and a reply with "\u0000" anywhere goes to Json::parse as is.
+Json parseMcpReply(const string& body) {
+    static constexpr size_t kMinCut = 1024;   // shorter strings: not worth it
+    // "\u0000ab:<n>": a NUL first, so no real reply value looks like it.
+    static const string kMark = "\\u0000ab:";
+    const auto& tab = b64Table();
+    const char* p = body.data();
+    const size_t n = body.size();
+    // A reply that has a NUL in some string could hold a marker itself.
+    if (body.find("\\u0000") != string::npos) return Json::parse(body);
+    vector<pair<size_t, size_t>> cuts;   // offset, length in body
+    string rest;
+    size_t from = 0, i = 0;
+    while (i < n) {
+        const char* q = (const char*)memchr(p + i, '"', n - i);
+        if (!q) break;
+        size_t a = q - p + 1;   // the string's first character
+        const char* e = (const char*)memchr(p + a, '"', n - a);
+        if (!e) break;          // malformed: Json::parse says so
+        size_t end = e - p;
+        if (memchr(p + a, '\\', end - a)) {
+            // Escapes: the quote found may be one. Walk to the real end.
+            size_t k = a;
+            while (k < n && p[k] != '"') k += p[k] == '\\' ? 2 : 1;
+            i = k + 1;
+            continue;
+        }
+        size_t after = end + 1;   // a key (':' next) stays: only values go back
+        while (after < n && (p[after] == ' ' || p[after] == '\t' || p[after] == '\n' || p[after] == '\r'))
+            ++after;
+        if (end - a >= kMinCut && (after >= n || p[after] != ':')) {
+            bool plain = true;
+            for (size_t k = a; k < end && plain; ++k)
+                plain = tab[(unsigned char)p[k]] >= 0 || p[k] == '=';
+            if (plain) {
+                if (rest.empty()) rest.reserve(n < 65536 ? n : 65536);
+                rest.append(p + from, a - from);
+                rest += kMark;
+                rest += to_string(cuts.size());
+                cuts.push_back({a, end - a});
+                from = end;
+            }
+        }
+        i = end + 1;
+    }
+    if (cuts.empty()) return Json::parse(body);
+    rest.append(p + from, n - from);
+    Json doc = Json::parse(rest);
+    // Put the cut strings back. The marker parses to "\0ab:<n>".
+    auto restore = [&](auto& self, Json& j) -> void {
+        if (j.is_structured()) {
+            for (auto& v : j) self(self, v);
+        } else if (j.is_string()) {
+            const string& s = j.get_ref<const string&>();
+            if (s.size() > 4 && s[0] == '\0' && s.compare(1, 3, "ab:") == 0) {
+                size_t k = strtoul(s.c_str() + 4, nullptr, 10);
+                if (k < cuts.size()) j = string(p + cuts[k].first, cuts[k].second);
+            }
+        }
+    };
+    restore(restore, doc);
+    return doc;
+}
+
 // Raw JSON-RPC call, returns the "result" object (used for tools/list).
 optional<Json> callRpc(httplib::Client& cli, const string& method) {
     Json req = {{"jsonrpc", "2.0"},
@@ -249,9 +334,11 @@ ToolReply callToolOnce(httplib::Client& cli, const string& name, const Json& arg
     auto res = postMcp(cli, req.dump());
     if (!res || res->status != 200) return reply;
     try {
-        Json result = Json::parse(res->body).at("result");
+        // Taken apart in place: the image data moves into `out`, never copied.
+        Json doc = parseMcpReply(res->body);
+        Json& result = doc.at("result");
         reply.isError = result.value("isError", false);
-        Json content = result.at("content");
+        Json& content = result.at("content");
         Json out = Json::object();
         bool haveImage = false, haveText = false;
         int images = 0;
@@ -260,11 +347,13 @@ ToolReply callToolOnce(httplib::Client& cli, const string& name, const Json& arg
             if (type == "image" && images == 1) {
                 // A second image (tc_get_screenshot with `crop`): it and the
                 // text after it go to out["crop"].
-                out["crop"] = {{"data", block.at("data")},
-                               {"mimeType", block.value("mimeType", "image/jpeg")}};
+                Json crop = Json::object();
+                crop["data"] = std::move(block.at("data"));
+                crop["mimeType"] = block.value("mimeType", "image/jpeg");
+                out["crop"] = std::move(crop);
                 ++images;
             } else if (type == "image" && images == 0) {
-                out["data"] = block.at("data");
+                out["data"] = std::move(block.at("data"));
                 out["mimeType"] = block.value("mimeType", "image/jpeg");
                 haveImage = true;
                 ++images;
@@ -284,7 +373,7 @@ ToolReply callToolOnce(httplib::Client& cli, const string& name, const Json& arg
             }
         }
         if (!haveImage && !haveText) return reply;
-        reply.out = out;
+        reply.out = std::move(out);
         return reply;
     } catch (...) {
         reply.out = nullopt;
@@ -367,11 +456,11 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
             lock_guard<mutex> lock(wc.mtx);
             wc.noWindow.erase(name);  // works again (e.g. the app restarted with one window)
         }
-        return r.out;
+        return std::move(r.out);
     }
-    if (args.is_object() && args.contains("window") && !injected) return r.out;
+    if (args.is_object() && args.contains("window") && !injected) return std::move(r.out);
     vector<int64_t> ids = windowIdsFromError(r);
-    if (ids.empty() || !args.is_object()) return r.out;
+    if (ids.empty() || !args.is_object()) return std::move(r.out);
 
     string list;
     for (int64_t v : ids) list += (list.empty() ? "" : ", ") + to_string(v);
@@ -380,7 +469,7 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
             logWarning("anchorbolt") << "multi-window app (windows " << list << "): " << name
                                      << " takes no window argument and cannot be used";
         }
-        return r.out;
+        return std::move(r.out);
     }
 
     int64_t pick = ids.front();
@@ -401,7 +490,7 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
                                      << (noArg ? " takes no window argument and cannot be used"
                                                : " failed with window " + to_string(pick));
         }
-        return retry.out;
+        return std::move(retry.out);
     }
     {
         lock_guard<mutex> lock(wc.mtx);
@@ -411,7 +500,7 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
     logWarning("anchorbolt") << "multi-window app (windows " << list << "): " << name
                              << " needs a window; using window " << pick
                              << (pick == ids.front() ? " (first listed)" : " (as before)");
-    return retry.out;
+    return std::move(retry.out);
 }
 
 // App tools that read pixels (screen, Fbos, status images) or write captures
@@ -435,31 +524,43 @@ const char* const kNoScreenshotsError =
     "this app does not send screenshots (--no-screenshots at the venue)";
 
 // Decode standard base64 (tc_get_screenshot ships its images this way; core has
-// toBase64 but no decoder yet). Skips padding and whitespace.
-vector<unsigned char> b64decode(const string& s) {
-    auto val = [](char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+') return 62;
-        if (c == '/') return 63;
-        return -1;
-    };
-    vector<unsigned char> out;
-    out.reserve(s.size() * 3 / 4);
-    int buf = 0, bits = 0;
-    for (char c : s) {
-        int v = val(c);
+// toBase64 but no decoder yet). Skips padding and whitespace. Four characters
+// at a time through a table while they are all in the alphabet (the whole
+// image, in practice), then one at a time for the rest. Out: string or
+// vector<unsigned char>.
+template <class Out>
+Out b64decodeAs(const string& s) {
+    const auto& tab = b64Table();
+    const unsigned char* p = (const unsigned char*)s.data();
+    const size_t n = s.size();
+    Out out(n / 4 * 3 + 3, 0);
+    unsigned char* o = (unsigned char*)out.data();
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        int a = tab[p[i]], b = tab[p[i + 1]], c = tab[p[i + 2]], d = tab[p[i + 3]];
+        if ((a | b | c | d) < 0) break;
+        unsigned v = (unsigned)a << 18 | (unsigned)b << 12 | (unsigned)c << 6 | (unsigned)d;
+        o[0] = (unsigned char)(v >> 16);
+        o[1] = (unsigned char)(v >> 8);
+        o[2] = (unsigned char)v;
+        o += 3;
+    }
+    unsigned buf = 0;
+    int bits = 0;
+    for (; i < n; ++i) {
+        int v = tab[p[i]];
         if (v < 0) continue;
-        buf = (buf << 6) | v;
+        buf = (buf << 6 | (unsigned)v) & 0xFFFFFF;
         bits += 6;
         if (bits >= 8) {
             bits -= 8;
-            out.push_back((unsigned char)((buf >> bits) & 0xFF));
+            *o++ = (unsigned char)(buf >> bits);
         }
     }
+    out.resize(o - (unsigned char*)out.data());
     return out;
 }
+vector<unsigned char> b64decode(const string& s) { return b64decodeAs<vector<unsigned char>>(s); }
 
 // nlohmann::json::dump() THROWS on invalid UTF-8 (type_error.316), and log
 // lines are not under our control: a localized MSVC streams CP932 build
@@ -3142,8 +3243,7 @@ Shot parse(const Json& out) {
     Shot s;
     auto bytes = [](const Json& j) {
         if (!j.contains("data") || !j["data"].is_string()) return string();
-        auto v = b64decode(j["data"].get<string>());
-        return string(v.begin(), v.end());
+        return b64decodeAs<string>(j["data"].get_ref<const string&>());
     };
     auto px = [](const Json& j, const char* key) {
         return (int)std::clamp(jsafe::num(j, key, 0), 0.0, 100000.0);
