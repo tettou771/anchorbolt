@@ -2277,8 +2277,17 @@ void pruneData(const fs::path& dataDir, int keepDays) {
                 error_code e3;
                 if (fs::remove(k.path() / names[i], e3)) ++removed;
             }
+            // A kind with nothing left: its dir goes, and so does its slot
+            // (kMaxOtherKindsPerApp). Under g_appsMutex, which the ingest's
+            // cap check takes too. A write racing this (the ingest made the
+            // dir just before it went) fails and is answered 507, and the
+            // venue sends the record again, so nothing is lost.
+            lock_guard<mutex> lock(g_appsMutex);
             error_code e3;
-            if (fs::is_empty(k.path(), e3) && !e3) fs::remove(k.path(), e3);   // a kind with nothing left
+            if (fs::is_empty(k.path(), e3) && !e3 && fs::remove(k.path(), e3)) {
+                auto it = g_apps.find(appDir.path().filename().string());
+                if (it != g_apps.end()) it->second.otherKinds.erase(k.path().filename().string());
+            }
         }
         for (auto& e : fs::directory_iterator(appDir.path() / "images", e2)) {
             if (e.is_directory(e2)) removed += thinJpegs(e.path(), hourlyBefore, dropStamp);
