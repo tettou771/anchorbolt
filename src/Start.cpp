@@ -45,6 +45,7 @@ static const char* const kAppMcpHost = "127.0.0.1";
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -300,6 +301,125 @@ httplib::Result postMcp(httplib::Client& cli, const string& body) {
     }
     return res;
 }
+
+// At most this many connections from start to the app's MCP server at once.
+// TrussC serves MCP on 4 worker threads (tcMcpLimits.h `workers`), and
+// cpp-httplib keeps each keep-alive connection on its worker, idle ones too
+// (up to its 5 s keep-alive timeout): with all 4 taken, every new connection
+// waits (TrussC #2019). 3 leaves one worker for everyone else: an AI's tool
+// call, a person's MCP client.
+constexpr int kMaxAppConnections = 3;
+
+// Live captures keep their connection between calls only when this is true.
+// TrussC's MCP server (cpp-httplib without TCP_NODELAY) sends a reply over
+// 16 KB as two sends, headers then body. On a kept connection Nagle holds a
+// body shorter than one TCP segment (a 960 px frame, ~50 KB of base64 on
+// loopback) until start ACKs the headers, and start's delayed ACK waits for
+// it: 40 ms a frame on Linux (measured: 30 -> 13 fps), up to 200 ms on
+// Windows. A new connection ACKs at once (quick ACK at its start), so each
+// capture opens its own until TrussC's MCP server sets TCP_NODELAY. The
+// command runner's replies (input) are small: one send, no such wait.
+constexpr bool kCaptureKeepAlive = false;
+
+// The slots of kMaxAppConnections. The health poll and the command runner
+// take one and wait for it; live captures take what is left and give theirs
+// back (claimYield) as soon as one of the others waits.
+class AppConnBudget {
+public:
+    // Health poll, command runner: a slot, waiting up to `wait` for one.
+    bool acquire(chrono::milliseconds wait) {
+        unique_lock<mutex> lock(m_);
+        ++waiting_;
+        bool ok = cv_.wait_for(lock, wait, [&] { return used_ < kMaxAppConnections; });
+        --waiting_;
+        if (ok) ++used_;
+        cv_.notify_all();   // a capture held back by this waiter may go now
+        return ok;
+    }
+    // A live capture: a slot only while nobody else waits for one.
+    bool acquireCapture(chrono::milliseconds wait) {
+        unique_lock<mutex> lock(m_);
+        bool ok = cv_.wait_for(lock, wait, [&] { return used_ < kMaxAppConnections && waiting_ == 0; });
+        if (ok) {
+            ++used_;
+            ++captures_;
+        }
+        return ok;
+    }
+    void release(bool capture, bool yielded = false) {
+        lock_guard<mutex> lock(m_);
+        --used_;
+        if (capture) --captures_;
+        if (yielded) --yielding_;
+        cv_.notify_all();
+    }
+    // True when the health poll or the runner waits for a slot and none is
+    // free or on its way: the capture that asked closes its connection now
+    // and releases with yielded = true. One capture per waiter: the others
+    // keep theirs.
+    bool claimYield() {
+        lock_guard<mutex> lock(m_);
+        if (waiting_ <= yielding_ || used_ - yielding_ < kMaxAppConnections) return false;
+        ++yielding_;
+        return true;
+    }
+    // Captures that fit now: the slots the others neither hold nor wait for.
+    int captureRoom() {
+        lock_guard<mutex> lock(m_);
+        return kMaxAppConnections - (used_ - captures_) - waiting_;
+    }
+
+private:
+    mutex m_;
+    condition_variable cv_;
+    int used_ = 0, waiting_ = 0, captures_ = 0;
+    int yielding_ = 0;   // captures closing for a waiter, slot not released yet
+};
+AppConnBudget g_appConns;
+
+// One keep-alive connection to the app's MCP server and its slot in
+// g_appConns. Requests on it reuse the connection until close() (or the
+// app's keep-alive timeout, after which the next request reconnects).
+class AppLink {
+public:
+    AppLink(int port, bool capture) : port_(port), capture_(capture) {}
+    ~AppLink() { close(); }
+    AppLink(const AppLink&) = delete;
+    AppLink& operator=(const AppLink&) = delete;
+
+    // Take a slot (no-op when holding one). false = none came free in time.
+    bool open(chrono::milliseconds wait) {
+        if (cli_) return true;
+        if (!(capture_ ? g_appConns.acquireCapture(wait) : g_appConns.acquire(wait))) return false;
+        cli_ = make_unique<httplib::Client>(kAppMcpHost, port_);
+        cli_->set_keep_alive(true);   // httplib's default sends Connection: close per request
+        // httplib writes a request's headers and body in two sends. On a
+        // reused connection Nagle holds the body until the app ACKs the
+        // headers, which its delayed ACK puts off (40 ms on Linux, up to
+        // 200 ms on Windows) per call. A new connection hid that.
+        cli_->set_tcp_nodelay(true);
+        cli_->set_connection_timeout(2, 0);
+        return true;
+    }
+    // Close the connection and free the slot (yielded: for a waiter, after
+    // g_appConns.claimYield()).
+    void close(bool yielded = false) {
+        if (!cli_) return;
+        cli_.reset();   // the destructor closes the socket
+        g_appConns.release(capture_, yielded);
+    }
+    bool isOpen() const { return cli_ != nullptr; }
+    // Only while open. The read timeout is per caller: set it before a call.
+    httplib::Client& cli(int readSec) {
+        cli_->set_read_timeout(readSec, 0);
+        return *cli_;
+    }
+
+private:
+    int port_;
+    bool capture_;
+    unique_ptr<httplib::Client> cli_;
+};
 
 // Standard base64 alphabet: value 0-63, -1 for anything else.
 const array<signed char, 256>& b64Table() {
@@ -3779,7 +3899,19 @@ private:
             auto& q = app ? appJobs : quickJobs;
             unique_lock<mutex> lock(mu);
             for (;;) {
-                cv.wait(lock, [&] { return stopping || !q.empty(); });
+                auto ready = [&] { return stopping || !q.empty(); };
+                // The app runner's connection goes after kRunnerIdle without
+                // a call: kept between live inputs, never left idle on one of
+                // the app's workers. (Only this thread touches runnerLink.)
+                while (app && runnerLink.isOpen() && !ready()) {
+                    if (cv.wait_until(lock, runnerUsedAt + kRunnerIdle, ready)) break;
+                    if (chrono::steady_clock::now() >= runnerUsedAt + kRunnerIdle) {
+                        lock.unlock();
+                        runnerLink.close();
+                        lock.lock();
+                    }
+                }
+                cv.wait(lock, ready);
                 if (stopping) break;
                 Job job = std::move(q.front());
                 q.pop_front();
@@ -3817,6 +3949,8 @@ private:
                 }
                 cv.notify_all();
             }
+            lock.unlock();
+            if (app) runnerLink.close();
         }
 
         // Run one command. The reply to post ({id, ok, result|error}), or null
@@ -3913,47 +4047,60 @@ private:
                     }
                 }
             } else if (action == "list_tools" || action == "call") {
-                // Fresh client per command: never share the supervision loop's
-                // connection. Live input gets a short timeout: nobody waits for
-                // it, and a hung app must not hold the queue for long.
-                httplib::Client cli(kAppMcpHost, opt.port);
-                cli.set_connection_timeout(2, 0);
-                cli.set_read_timeout(wantsReply ? 10 : kInputTimeoutSec, 0);
-                if (action == "list_tools") {
-                    if (auto r = callRpc(cli, "tools/list")) {
-                        reply["ok"] = true;
-                        reply["result"] = *r;
-                    } else {
-                        reply["ok"] = false;
-                        reply["error"] = "app did not answer tools/list";
-                    }
+                // The runner's own connection (never the supervision loop's):
+                // kept while live input flows (runnerLoop closes it after
+                // kRunnerIdle without a call), closed after a lone tool call.
+                // Live input gets a short timeout: nobody waits for it, and a
+                // hung app must not hold the queue for long.
+                if (!runnerLink.open(wantsReply ? chrono::milliseconds(10000)
+                                                : chrono::milliseconds(kInputTimeoutSec * 1000))) {
+                    reply["ok"] = false;
+                    reply["error"] = "no free connection to the app (start's " +
+                                     to_string(kMaxAppConnections) + " are busy)";
                 } else {
-                    string tool = jsafe::str(m, "tool");
-                    // No supervisor gate on the tool surface: a mutating tool exists
-                    // only if the app registered it (input injection comes from
-                    // setToolLevel(Control)), so the app's own MCP surface IS the
-                    // control opt-in. The server side already restricts this to the
-                    // operator role.
-                    if (opt.noScreenshots && isImageTool(tool)) {
-                        // Refused by name before the app is asked: no pixels read.
-                        reply["ok"] = false;
-                        reply["error"] = kNoScreenshotsError;
-                    } else if (auto r = callTool(cli, tool, jsafe::object(m, "args"))) {
-                        // Catch-all for tools not on the list (e.g. an app's own
-                        // tool that returns an image block): withhold the image.
-                        if (opt.noScreenshots && r->is_object() && r->contains("mimeType") &&
-                            r->contains("data")) {
-                            reply["ok"] = false;
-                            reply["error"] = kNoScreenshotsError;
-                        } else {
+                    httplib::Client& cli = runnerLink.cli(wantsReply ? 10 : kInputTimeoutSec);
+                    if (action == "list_tools") {
+                        if (auto r = callRpc(cli, "tools/list")) {
                             reply["ok"] = true;
                             reply["result"] = *r;
+                        } else {
+                            reply["ok"] = false;
+                            reply["error"] = "app did not answer tools/list";
                         }
                     } else {
-                        reply["ok"] = false;
-                        reply["error"] = "tool call failed or app unresponsive";
+                        string tool = jsafe::str(m, "tool");
+                        // No supervisor gate on the tool surface: a mutating tool exists
+                        // only if the app registered it (input injection comes from
+                        // setToolLevel(Control)), so the app's own MCP surface IS the
+                        // control opt-in. The server side already restricts this to the
+                        // operator role.
+                        if (opt.noScreenshots && isImageTool(tool)) {
+                            // Refused by name before the app is asked: no pixels read.
+                            reply["ok"] = false;
+                            reply["error"] = kNoScreenshotsError;
+                        } else if (auto r = callTool(cli, tool, jsafe::object(m, "args"))) {
+                            // Catch-all for tools not on the list (e.g. an app's own
+                            // tool that returns an image block): withhold the image.
+                            if (opt.noScreenshots && r->is_object() && r->contains("mimeType") &&
+                                r->contains("data")) {
+                                reply["ok"] = false;
+                                reply["error"] = kNoScreenshotsError;
+                            } else {
+                                reply["ok"] = true;
+                                reply["result"] = *r;
+                            }
+                        } else {
+                            reply["ok"] = false;
+                            reply["error"] = "tool call failed or app unresponsive";
+                        }
                     }
                 }
+                auto now = chrono::steady_clock::now();
+                runnerUsedAt = now;
+                if (!wantsReply) runnerInputAt = now;
+                // A tool call with no live input around (the tool console, an
+                // app_call): its connection would only sit idle on a worker.
+                if (wantsReply && now - runnerInputAt > kRunnerIdle) runnerLink.close();
             } else {
                 reply["ok"] = false;
                 reply["error"] = "unknown action";
@@ -4007,9 +4154,13 @@ private:
         // and the app takes several at once at the same latency each, so the
         // calls overlap: up to ceil(latency x fps) of them (latency: the
         // slowest of the last kLatencyWindow), at most kMaxCaptures, each on
-        // its own capture thread and connection (never
-        // the supervision loop's). A reply that comes back after a later
-        // call's already went up is dropped: frames go out in call order.
+        // its own capture thread and connection (never the supervision
+        // loop's; kept for the whole stream with kCaptureKeepAlive). The
+        // calls also stay within the app connections the health poll and the
+        // runner leave (kMaxAppConnections): when one of them needs a slot, a
+        // capture gives its connection back after its call. A reply that comes back
+        // after a later call's already went up is dropped: frames go out in
+        // call order.
         //
         // Failures back off. A hidden/occluded window fails at once, and a window
         // that renders no frame fails only after ~5 s while holding one of the
@@ -4180,6 +4331,8 @@ private:
             int fails = 0;                    // failed replies in a row
             bool backoff = false;
             chrono::steady_clock::time_point retryAt{};   // backoff: next call
+            array<bool, kMaxCaptures> busy{};     // capture thread i has a ticket
+            array<bool, kMaxCaptures> linked{};   // ...holds an open connection
             bool done = false;
         };
 
@@ -4187,7 +4340,7 @@ private:
             Captures caps;
             vector<thread> workers;
             for (int i = 0; i < kMaxCaptures; ++i)
-                workers.emplace_back([this, &caps, gen]() { captureLoop(caps, gen); });
+                workers.emplace_back([this, &caps, gen, i]() { captureLoop(caps, gen, i); });
             auto next = chrono::steady_clock::now();
             while (liveCurrent(gen)) {
                 // Safety stop: the server's replies keep saying "live" while a
@@ -4213,7 +4366,7 @@ private:
                         caps.tickets.push_back(Ticket{++caps.issued, ladder.step(), ladder.width(liveCap()),
                                                       ladder.quality(), ladder.cropQuality()});
                         ++caps.inflight;
-                        caps.cv.notify_one();
+                        caps.cv.notify_all();   // the first idle thread takes it
                     };
                     if (backoff) {
                         if (caps.inflight == 0 && now >= caps.retryAt) issue();
@@ -4222,6 +4375,8 @@ private:
                         // As many calls at once as one takes frame intervals;
                         // a tick with all of them out is skipped.
                         int limit = std::clamp((int)ceil(captureMs * fps / 1000.0), 1, kMaxCaptures);
+                        // ...and no more than the app connections left free.
+                        limit = min(limit, g_appConns.captureRoom());
                         // Detail: the frame rate is what the link carries. A
                         // capture only when its frame will find a slot free
                         // (none waiting, captures and uploads under the slots),
@@ -4275,30 +4430,84 @@ private:
             logNotice("anchorbolt") << "live stream stopped (" << reason << ")";
         }
 
-        // One capture thread of a live run: takes a ticket, asks the app, and
-        // hands the frame to the upload slots unless a later one went first.
-        void captureLoop(Captures& caps, uint64_t gen) {
-            httplib::Client cli(kAppMcpHost, opt.port);
-            cli.set_connection_timeout(2, 0);
-            cli.set_read_timeout(7, 0);
+        // One capture thread (index i) of a live run: takes a ticket, asks
+        // the app, and hands the frame to the upload slots unless a later one
+        // went first. With kCaptureKeepAlive, a ticket goes to an idle thread
+        // with an open connection first (the lowest such), so the calls two
+        // at a time use the same two connections the whole stream (without
+        // it, each call opens and closes its own). A
+        // connection is given back (closed) when the health poll or the
+        // runner waits for one, or after kCaptureIdle without a ticket (live
+        // slowed down); the next ticket opens it again.
+        static constexpr chrono::seconds kCaptureIdle{1};
+        void captureLoop(Captures& caps, uint64_t gen, int i) {
+            AppLink link(opt.port, true);
+            auto usedAt = chrono::steady_clock::now();
             unique_lock<mutex> lock(mu);
+            auto mine = [&] {
+                if (caps.done) return true;
+                if (caps.tickets.empty()) return false;
+                const bool me = caps.linked[i];
+                for (int j = 0; j < kMaxCaptures; ++j) {
+                    if (j == i || caps.busy[j]) continue;
+                    // An idle thread with a connection goes first, then the lowest.
+                    if (caps.linked[j] && !me) return false;
+                    if (caps.linked[j] == me && j < i) return false;
+                }
+                return true;
+            };
+            auto giveBack = [&](bool yielded) {
+                lock.unlock();
+                link.close(yielded);
+                lock.lock();
+                caps.linked[i] = false;
+                caps.cv.notify_all();   // a ticket may now be another thread's
+            };
             for (;;) {
-                caps.cv.wait(lock, [&] { return caps.done || !caps.tickets.empty(); });
+                while (!mine()) {
+                    if (!link.isOpen()) {
+                        caps.cv.wait(lock);
+                        continue;
+                    }
+                    caps.cv.wait_for(lock, chrono::milliseconds(20));
+                    if (mine()) break;
+                    if (g_appConns.claimYield()) giveBack(true);
+                    else if (chrono::steady_clock::now() - usedAt > kCaptureIdle) giveBack(false);
+                }
                 if (caps.done) break;
                 Ticket t = caps.tickets.front();
                 caps.tickets.pop_front();
+                caps.busy[i] = true;
+                if (!caps.tickets.empty()) caps.cv.notify_all();   // the next thread up takes it
                 lock.unlock();
-                Json args = {{"format", "jpg"}, {"width", t.width}, {"quality", t.quality}};
-                bool cropAsked = addCrop(cli, args, t.width, t.cropQuality);
-                auto sentAt = chrono::steady_clock::now();
+                // The issuer counted the room; a waiter that came since goes first.
+                bool linked = link.open(chrono::seconds(2));
                 optional<livecrop::Shot> shot;
-                if (auto r = callTool(cli, "tc_get_screenshot", args)) {
-                    shot = livecrop::parse(*r);
-                    if (shot->jpg.empty()) shot.reset();
+                bool cropAsked = false;
+                auto sentAt = chrono::steady_clock::now();
+                if (linked) {
+                    httplib::Client& cli = link.cli(7);
+                    Json args = {{"format", "jpg"}, {"width", t.width}, {"quality", t.quality}};
+                    cropAsked = addCrop(cli, args, t.width, t.cropQuality);
+                    sentAt = chrono::steady_clock::now();
+                    if (auto r = callTool(cli, "tc_get_screenshot", args)) {
+                        shot = livecrop::parse(*r);
+                        if (shot->jpg.empty()) shot.reset();
+                    }
                 }
                 auto now = chrono::steady_clock::now();
+                usedAt = now;
                 lock.lock();
                 --caps.inflight;
+                caps.busy[i] = false;
+                caps.linked[i] = link.isOpen();
+                caps.cv.notify_all();   // a ticket waiting for this thread
+                if (link.isOpen()) {
+                    bool yielded = g_appConns.claimYield();
+                    if (yielded || !kCaptureKeepAlive) giveBack(yielded);
+                }
+                // No slot in time: the ticket is skipped, not a failed capture.
+                if (!linked) continue;
                 if (shot) {
                     // The app's latency: how many calls overlap. The slowest of
                     // the last ~second, so a call a little over the interval
@@ -4408,6 +4617,7 @@ private:
         static constexpr int kInputTimeoutSec = 2;   // live input: app read timeout
         static constexpr int kInputStaleSec = 3;     // live input older than this is dropped
         static constexpr chrono::seconds kInputRetry{1};   // failing input: probe interval
+        static constexpr chrono::seconds kRunnerIdle{1};   // the runner's connection: closed after this idle
 
         struct Job {
             Json cmd;
@@ -4474,6 +4684,10 @@ private:
 
         // quick runner only
         optional<chrono::steady_clock::time_point> lastRemoteRestart;
+        // app runner only (no lock): its connection to the app, when it was
+        // last used and when it last carried live input
+        AppLink runnerLink{opt.port, false};
+        chrono::steady_clock::time_point runnerUsedAt{}, runnerInputAt{};
     };
 
     shared_ptr<Core> core_;
@@ -5919,10 +6133,6 @@ int cmdStart(const vector<string>& args) {
         g_appFps = 0;
         ++g_appLaunch;
 
-        httplib::Client cli(kAppMcpHost, opt.port);
-        cli.set_connection_timeout(2, 0);
-        cli.set_read_timeout(2, 0);
-
         auto bootAt = chrono::steady_clock::now();
         auto lastOkAt = bootAt;  // last healthy reply (watchdog reference point)
         bool healthy = false;    // first successful poll seen: arms the hang watchdog
@@ -6021,8 +6231,13 @@ int cmdStart(const vector<string>& args) {
                 break;
             }
 
-            // Hang detection via tc_get_health.
-            auto h = callTool(cli, "tc_get_health");
+            // Hang detection via tc_get_health. One connection per poll:
+            // what follows health (tools/list, alerts, status, thumbnail)
+            // reuses it, and it closes when the poll is done; between polls
+            // it would only sit idle on one of the app's workers.
+            AppLink pollLink(opt.port, false);
+            optional<Json> h;
+            if (pollLink.open(chrono::seconds(5))) h = callTool(pollLink.cli(2), "tc_get_health");
             if (h) {
                 // Confirm the reply is from OUR child — on a shared port a
                 // stale or foreign app could answer and mask a dead child.
@@ -6069,7 +6284,7 @@ int cmdStart(const vector<string>& args) {
                 // for the notification sinks — either consumer can be absent.)
                 if ((push || notifier) && !statusChecked) {
                     statusChecked = true;
-                    if (auto r = callRpc(cli, "tools/list")) {
+                    if (auto r = callRpc(pollLink.cli(2), "tools/list")) {
                         for (auto& t : r->value("tools", Json::array())) {
                             string n = t.value("name", "");
                             if (n == "tc_get_status") hasStatus = true;
@@ -6084,7 +6299,7 @@ int cmdStart(const vector<string>& args) {
                 // App-raised operator alerts (mcp::alert) -> sinks. Drain on
                 // the health cadence; the tool clears what it returns.
                 if ((notifier || push) && hasAlerts) {
-                    if (auto a = callTool(cli, "tc_get_alerts")) {
+                    if (auto a = callTool(pollLink.cli(2), "tc_get_alerts")) {
                         for (auto& al : a->value("alerts", Json::array())) {
                             string text = al.value("text", "");
                             if (!text.empty()) fireEvent("alert", text);
@@ -6094,7 +6309,7 @@ int cmdStart(const vector<string>& args) {
                 if (push) {
                     Json hb = *h;
                     if (hasStatus) {
-                        if (auto s = callTool(cli, "tc_get_status")) {
+                        if (auto s = callTool(pollLink.cli(2), "tc_get_status")) {
                             imageNames.clear();
                             for (auto& n : s->value("images", Json::array()))
                                 imageNames.push_back(n.get<string>());
@@ -6108,7 +6323,7 @@ int cmdStart(const vector<string>& args) {
                     if (!opt.noScreenshots && opt.thumbIntervalSec > 0 &&
                         now - lastThumb >= chrono::seconds(opt.thumbIntervalSec)) {
                         lastThumb = now;
-                        if (auto t = callTool(cli, "tc_get_screenshot",
+                        if (auto t = callTool(pollLink.cli(2), "tc_get_screenshot",
                                               {{"format", "jpg"},
                                                {"width", opt.thumbWidth},
                                                {"quality", opt.thumbQuality}})) {
@@ -6118,7 +6333,7 @@ int cmdStart(const vector<string>& args) {
                             }
                         }
                         for (const auto& n : imageNames) {
-                            if (auto t = callTool(cli, "tc_get_status_image", {{"name", n}})) {
+                            if (auto t = callTool(pollLink.cli(2), "tc_get_status_image", {{"name", n}})) {
                                 if (t->contains("data") && (*t)["data"].is_string()) {
                                     auto jpg = b64decode((*t)["data"].get<string>());
                                     if (!jpg.empty()) push->image(n, jpg);
@@ -6127,7 +6342,9 @@ int cmdStart(const vector<string>& args) {
                         }
                     }
                 }
+                pollLink.close();
             } else {
+                pollLink.close();
                 auto now = chrono::steady_clock::now();
                 if (healthy && opt.watchdogTimeoutSec > 0) {
                     int silentSec = (int)chrono::duration_cast<chrono::seconds>(now - lastOkAt).count();

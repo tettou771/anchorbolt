@@ -136,6 +136,9 @@ trap 'exit 130' INT TERM
 
 # The app: health, a fake JPEG screenshot, input tools and a counter tool
 # that log each call, a slow tool. With $T/crash present it exits at once.
+# It serves MCP like TrussC: 4 worker threads, each holding its connection
+# while keep-alive lasts (5 s idle); more connections wait for a worker
+# (scripts/dev/app-connections-smoke.sh checks start stays within them).
 # The screenshot's size follows the asked width (never wider than the source,
 # like TrussC) and quality, about like a real JPEG: 40 KB at 960 px and
 # quality 60, 200 KB at 1920 / 75. Its text says "shot <n> ... w<width>
@@ -154,7 +157,7 @@ trap 'exit 130' INT TERM
 # it was answered go to $APP_SHOTS.
 cat > "$T/app/smokeapp" <<'EOF'
 #!/usr/bin/env -S python3 -I
-import base64, http.server, json, math, os, sys, time
+import base64, http.server, json, queue, threading, math, os, sys, time
 if os.path.exists(os.environ["APP_CRASHFILE"]):
     sys.exit(1)
 port = int(os.environ["TRUSSC_MCP_PORT"])
@@ -184,6 +187,8 @@ def schema(n, crop):
 def fake_jpg(tag, n):
     return b"\xff\xd8" + tag.encode() + os.urandom(n) + b"\xff\xd9"
 class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"   # keep-alive, like cpp-httplib
+    timeout = 5                     # ...for 5 s idle
     def log_message(self, *a): pass
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -243,9 +248,33 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+        # Like cpp-httplib (no TCP_NODELAY): a body under 16 KB leaves with
+        # the headers in one send, a larger one in a send of its own.
+        if len(body) < 16384:
+            self._headers_buffer.append(b"\r\n")
+            self.wfile.write(b"".join(self._headers_buffer) + body)
+            self._headers_buffer = []
+        else:
+            self.end_headers()
+            self.wfile.write(body)
+class Pool(http.server.HTTPServer):   # TrussC's MCP server: 4 workers
+    request_queue_size = 64
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.q = queue.Queue()
+        for _ in range(4):
+            threading.Thread(target=self.work, daemon=True).start()
+    def process_request(self, req, addr):
+        self.q.put((req, addr))
+    def work(self):
+        while True:
+            req, addr = self.q.get()
+            try:
+                self.finish_request(req, addr)
+            except Exception:
+                pass
+            self.shutdown_request(req)
+Pool(("127.0.0.1", port), H).serve_forever()
 EOF
 chmod +x "$T/app/smokeapp"
 export APP_PIDFILE=$T/app.pid APP_CALLS=$T/calls.jsonl APP_CRASHFILE=$T/crash
