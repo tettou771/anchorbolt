@@ -635,7 +635,15 @@ connection per poll (health, tools/list, alerts, status, thumbnail) and a lone
 tool call one per call, both closed when done. The health poll and the runner
 wait for a slot; captures use what they leave (with input flowing and a poll
 running, one), and when either waits, a capture holding one gives it back
-after its call. Live captures open a connection per call for now
+after its call. A capture holds a slot for one call at most (a tools/list
+check or a multi-window retry gives it back and takes it again), so a wait is
+bounded by one read timeout; stop and a live stop end the waits at once. The
+trade-off: the first input after the runner closed its idle connection may
+wait for a capture's call to end (tens of ms on a GPU that keeps up), and
+input after that has its own connection. A health poll that gets no slot in
+5 s is skipped with a notice (once a minute), not counted as a miss: that is
+start's own congestion, and the watchdog then counts from the last frame a
+capture brought. Live captures open a connection per call for now
 (`kCaptureKeepAlive`): TrussC's MCP server has no `TCP_NODELAY`, and sends a
 reply over 16 KB as headers, then body; on a kept connection Nagle holds a
 body shorter than one segment (a 960 px frame) until start ACKs the headers,

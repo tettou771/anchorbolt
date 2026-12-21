@@ -21,15 +21,21 @@
 #   e. every click arrives
 #   h. a slower capture (90 ms, so live would want 3 calls at once): still
 #      at most 3 connections, the separate client still answered within 1 s
+#   i. captures of 6.5 s each, so start's slots stay busy longer than the
+#      health poll waits for one (1 s here, a test hook; 5 s for real): the
+#      poll is skipped with a notice, not counted as a miss: no "health
+#      poll miss", never responding:false, the app is not restarted; the
+#      separate client is still answered within 1 s
 #   f. live stops: start's connections close (none left within 3 s, apart
 #      from a health poll's)
+#   j. live again: the first frame within 3 s, then no gap over 1 s
 #   g. tool calls without live: answered, and no connection left open
 #      between them
 #
 #   scripts/dev/app-connections-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# ports >= 18000. Needs python3, curl, jq, ss. Takes about two minutes.
+# ports >= 18000. Needs python3, curl, jq, ss. Takes about three minutes.
 set -u
 
 BIN=${1:-}
@@ -255,8 +261,10 @@ TOKEN=$("$BIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | h
 "$BIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
 SERVE_PID=$!
 for _ in $(seq 50); do curl -s -o /dev/null "$URL/" && break; sleep 0.2; done
-# The default watchdog (10 s: a health poll every 3 s).
-"$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" --log-dir "$VLOG" --thumb-interval 0 \
+# The default watchdog (10 s: a health poll every 3 s). A health poll waits
+# 1 s for a slot instead of 5 (a test hook), so section i's slow captures
+# make it skip.
+ANCHORBOLT_TEST_HEALTH_SLOT_WAIT_MS=1000 "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" --log-dir "$VLOG" --thumb-interval 0 \
     --server "$URL" --token "$TOKEN" >> "$T/start.log" 2>&1 &
 START_PID=$!
 UP=
@@ -329,6 +337,29 @@ echo "  ESTABLISHED samples: $(awk '{c[$1]++} END{for (k in c) printf "%s:%d ", 
      "probe: $(cat "$T/probe2.json"), stream: $FPS2 fps (not judged: 2 calls at once give ~20)"
 check "h. still at most 3 connections (max $MAX2) and the other client answered within 1 s" \
     eval '[ "$MAX2" -le 3 ] && [ "$(jq .fails "$T/probe2.json")" = 0 ] && [ "$(jq .max_ms "$T/probe2.json")" -lt 1000 ]'
+
+log "captures of 6.5 s (longer than the health poll's wait for a slot), 30 s"
+APP0=$(app_pid)
+MISS0=$(grep -c 'health poll miss' "$T/start.log")
+SKIP0=$(grep -c 'health poll skipped' "$T/start.log")
+echo 6500 > "$T/appdelay"
+python3 -I "$T/probe.py" "$MCP_PORT" 30 > "$T/probe3.json" &
+PROBE=$!; BG_PIDS+=("$PROBE")
+NOTRESP=0
+for _ in $(seq 30); do
+    [ "$(field '.health.responding')" = false ] && NOTRESP=$((NOTRESP + 1))
+    sleep 1
+done
+wait "$PROBE"
+echo 40 > "$T/appdelay"
+MISS=$(( $(grep -c 'health poll miss' "$T/start.log") - MISS0 ))
+SKIP=$(( $(grep -c 'health poll skipped' "$T/start.log") - SKIP0 ))
+echo "  'health poll skipped' notices: $SKIP, misses: $MISS," \
+     "responding:false seen $NOTRESP times, probe: $(cat "$T/probe3.json")"
+check "i. slow captures: health polls skipped (a notice), no miss, never responding:false, app not restarted" \
+    eval '[ "$SKIP" -ge 1 ] && [ "$MISS" = 0 ] && [ "$NOTRESP" = 0 ] && [ "$(app_pid)" = "$APP0" ]'
+check "i. ...and the other client answered within 1 s" \
+    eval '[ "$(jq .fails "$T/probe3.json")" = 0 ] && [ "$(jq .max_ms "$T/probe3.json")" -lt 1000 ]'
 kill "$INPUT" 2>/dev/null; wait "$INPUT" 2>/dev/null
 kill "$STREAM" 2>/dev/null; wait "$STREAM" 2>/dev/null
 
@@ -337,6 +368,16 @@ LEFT=99
 for _ in $(seq 100); do grep -q 'live stream stopped' "$T/start.log" && break; sleep 0.1; done
 for _ in $(seq 30); do LEFT=$(start_conns); [ "$LEFT" -le 1 ] && break; sleep 0.1; done
 check "f. after live stopped start keeps at most a health poll's connection (left: $LEFT)" [ "$LEFT" -le 1 ]
+
+log "live again"
+R0=$(date +%s.%N)
+python3 -I "$T/stream.py" "$PORT" "w=1280&v=c2&idle=0" 8 "$T/frames2.txt" > /dev/null
+GAPS=$(awk -v r="$R0" 'NR == 1 {first = $1 - r} NR > 1 && $1 - p > m {m = $1 - p} {p = $1}
+    END {printf "%.2f %.2f %d", first, m, NR}' "$T/frames2.txt")
+read -r FIRST GAP NF <<<"$GAPS"
+echo "  first frame after ${FIRST}s, longest gap ${GAP}s, $NF frames in 8 s"
+check "j. live restarts at once: first frame within 3 s, no gap over 1 s" \
+    python3 -c "import sys; sys.exit(0 if $NF > 10 and $FIRST < 3 and $GAP < 1 else 1)"
 
 log "tool calls without live"
 sleep 2

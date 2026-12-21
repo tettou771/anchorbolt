@@ -45,6 +45,7 @@ static const char* const kAppMcpHost = "127.0.0.1";
 #include <iostream>
 #include <limits>
 #include <map>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -151,6 +152,10 @@ struct StartOptions {
 };
 
 atomic<bool> g_stop{false};
+// When a live capture last brought a frame (steady clock, ns): the app
+// renders. A health poll skipped because start's own connections were busy
+// is no news, not silence: the watchdog then counts from this.
+atomic<int64_t> g_appFrameNs{0};
 atomic<bool> g_restartRequested{false};  // set by the remote restart command
 atomic<bool> g_updateRunning{false};     // one update pipeline at a time
 // Remote reboot: the command channel accepts it and hands it to the
@@ -321,25 +326,31 @@ constexpr int kMaxAppConnections = 3;
 // command runner's replies (input) are small: one send, no such wait.
 constexpr bool kCaptureKeepAlive = false;
 
+// Cancels a wait for a slot (stop, live stopped). Must not take a lock
+// that is held while calling into the budget (Core::mu): atomics only.
+using AppConnCancel = function<bool()>;
+
 // The slots of kMaxAppConnections. The health poll and the command runner
 // take one and wait for it; live captures take what is left and give theirs
-// back (claimYield) as soon as one of the others waits.
+// back (claimYield) as soon as one of the others waits. Waits look at their
+// cancel every 50 ms, so stop and relaunch never wait out a full timeout.
 class AppConnBudget {
 public:
     // Health poll, command runner: a slot, waiting up to `wait` for one.
-    bool acquire(chrono::milliseconds wait) {
+    bool acquire(chrono::milliseconds wait, const AppConnCancel& cancel) {
         unique_lock<mutex> lock(m_);
         ++waiting_;
-        bool ok = cv_.wait_for(lock, wait, [&] { return used_ < kMaxAppConnections; });
+        bool ok = waitFor(lock, wait, cancel, [&] { return used_ < kMaxAppConnections; });
         --waiting_;
         if (ok) ++used_;
         cv_.notify_all();   // a capture held back by this waiter may go now
         return ok;
     }
     // A live capture: a slot only while nobody else waits for one.
-    bool acquireCapture(chrono::milliseconds wait) {
+    bool acquireCapture(chrono::milliseconds wait, const AppConnCancel& cancel) {
         unique_lock<mutex> lock(m_);
-        bool ok = cv_.wait_for(lock, wait, [&] { return used_ < kMaxAppConnections && waiting_ == 0; });
+        bool ok = waitFor(lock, wait, cancel,
+                          [&] { return used_ < kMaxAppConnections && waiting_ == 0; });
         if (ok) {
             ++used_;
             ++captures_;
@@ -363,13 +374,27 @@ public:
         ++yielding_;
         return true;
     }
-    // Captures that fit now: the slots the others neither hold nor wait for.
-    int captureRoom() {
+    // Slots neither held (by anyone: captures of an earlier live run too)
+    // nor waited for. A live run may have this many captures waiting for a
+    // slot on top of the ones it holds.
+    int freeSlots() {
         lock_guard<mutex> lock(m_);
-        return kMaxAppConnections - (used_ - captures_) - waiting_;
+        return kMaxAppConnections - used_ - waiting_;
     }
 
 private:
+    template <class Pred>
+    bool waitFor(unique_lock<mutex>& lock, chrono::milliseconds wait, const AppConnCancel& cancel, Pred pred) {
+        auto until = chrono::steady_clock::now() + wait;
+        while (!pred()) {
+            if (cancel && cancel()) return false;
+            auto now = chrono::steady_clock::now();
+            if (now >= until) return false;
+            cv_.wait_for(lock, min<chrono::steady_clock::duration>(until - now, chrono::milliseconds(50)));
+        }
+        return true;
+    }
+
     mutex m_;
     condition_variable cv_;
     int used_ = 0, waiting_ = 0, captures_ = 0;
@@ -377,9 +402,25 @@ private:
 };
 AppConnBudget g_appConns;
 
+// How long a health poll waits for a slot before it is skipped. A capture
+// gives one back within its call (at most a 7 s read), and the poll falls
+// in step with the captures' ends, so in practice it never waits this long.
+// ANCHORBOLT_TEST_HEALTH_SLOT_WAIT_MS replaces it: a TEST HOOK ONLY (the
+// smoke makes slow captures outlast it).
+chrono::milliseconds healthSlotWait() {
+    static const chrono::milliseconds w = [] {
+        const char* v = getenv("ANCHORBOLT_TEST_HEALTH_SLOT_WAIT_MS");
+        int n = v && *v ? atoi(v) : 0;
+        return chrono::milliseconds(n > 0 ? n : 5000);
+    }();
+    return w;
+}
+
 // One keep-alive connection to the app's MCP server and its slot in
 // g_appConns. Requests on it reuse the connection until close() (or the
-// app's keep-alive timeout, after which the next request reconnects).
+// app's keep-alive timeout, after which the next request reconnects). The
+// client object outlives close(): a reference from cli() stays valid, and
+// after open() again its next request connects anew.
 class AppLink {
 public:
     AppLink(int port, bool capture) : port_(port), capture_(capture) {}
@@ -387,28 +428,34 @@ public:
     AppLink(const AppLink&) = delete;
     AppLink& operator=(const AppLink&) = delete;
 
-    // Take a slot (no-op when holding one). false = none came free in time.
-    bool open(chrono::milliseconds wait) {
-        if (cli_) return true;
-        if (!(capture_ ? g_appConns.acquireCapture(wait) : g_appConns.acquire(wait))) return false;
-        cli_ = make_unique<httplib::Client>(kAppMcpHost, port_);
-        cli_->set_keep_alive(true);   // httplib's default sends Connection: close per request
-        // httplib writes a request's headers and body in two sends. On a
-        // reused connection Nagle holds the body until the app ACKs the
-        // headers, which its delayed ACK puts off (40 ms on Linux, up to
-        // 200 ms on Windows) per call. A new connection hid that.
-        cli_->set_tcp_nodelay(true);
-        cli_->set_connection_timeout(2, 0);
+    // Take a slot (no-op when holding one). false = none came free in time,
+    // or cancel said stop.
+    bool open(chrono::milliseconds wait, const AppConnCancel& cancel = {}) {
+        if (held_) return true;
+        if (!(capture_ ? g_appConns.acquireCapture(wait, cancel) : g_appConns.acquire(wait, cancel)))
+            return false;
+        held_ = true;
+        if (!cli_) {
+            cli_ = make_unique<httplib::Client>(kAppMcpHost, port_);
+            cli_->set_keep_alive(true);   // httplib's default sends Connection: close per request
+            // httplib writes a request's headers and body in two sends. On a
+            // reused connection Nagle holds the body until the app ACKs the
+            // headers, which its delayed ACK puts off (40 ms on Linux, up to
+            // 200 ms on Windows) per call. A new connection hid that.
+            cli_->set_tcp_nodelay(true);
+            cli_->set_connection_timeout(2, 0);
+        }
         return true;
     }
     // Close the connection and free the slot (yielded: for a waiter, after
     // g_appConns.claimYield()).
     void close(bool yielded = false) {
-        if (!cli_) return;
-        cli_.reset();   // the destructor closes the socket
+        if (!held_) return;
+        cli_->stop();   // no request in flight here: closes the socket
+        held_ = false;
         g_appConns.release(capture_, yielded);
     }
-    bool isOpen() const { return cli_ != nullptr; }
+    bool isOpen() const { return held_; }
     // Only while open. The read timeout is per caller: set it before a call.
     httplib::Client& cli(int readSec) {
         cli_->set_read_timeout(readSec, 0);
@@ -418,6 +465,7 @@ public:
 private:
     int port_;
     bool capture_;
+    bool held_ = false;
     unique_ptr<httplib::Client> cli_;
 };
 
@@ -642,8 +690,11 @@ bool windowWarnDue(WindowChoice& wc, const string& name) {
 // the first listed), retry with `window` set, and remember it: later calls to
 // that tool send `window` straight away. A caller's own `window` always wins.
 // Single-window apps never see an error, so nothing changes for them.
+// beforeRetry (optional) runs before that second call; false = no retry
+// (a live capture gives its slot back and takes one again in between).
 optional<Json> callTool(httplib::Client& cli, const string& name,
-                        const Json& arguments = Json::object()) {
+                        const Json& arguments = Json::object(),
+                        const function<bool()>& beforeRetry = {}) {
     auto& wc = windowChoice();
     Json args = arguments;
     bool injected = false, known = false;
@@ -682,6 +733,7 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
     int64_t pick = ids.front();
     if (remembered != 0 && find(ids.begin(), ids.end(), remembered) != ids.end()) pick = remembered;
     args["window"] = pick;
+    if (beforeRetry && !beforeRetry()) return std::move(r.out);
     ToolReply retry = callToolOnce(cli, name, args);
     if (retry.isError) {
         // Window-list error again: the tool has no `window` argument. Any
@@ -3696,6 +3748,7 @@ private:
             lock_guard<mutex> lock(mu);
             if (stopping) return;
             stopping = true;
+            stopFlag = true;
             deadline = chrono::steady_clock::now() + chrono::seconds(kDrainSec);
             liveRunning = false;
             cv.notify_all();
@@ -4053,7 +4106,8 @@ private:
                 // Live input gets a short timeout: nobody waits for it, and a
                 // hung app must not hold the queue for long.
                 if (!runnerLink.open(wantsReply ? chrono::milliseconds(10000)
-                                                : chrono::milliseconds(kInputTimeoutSec * 1000))) {
+                                                : chrono::milliseconds(kInputTimeoutSec * 1000),
+                                     [this] { return g_stop.load() || stopFlag.load(); })) {
                     reply["ok"] = false;
                     reply["error"] = "no free connection to the app (start's " +
                                      to_string(kMaxAppConnections) + " are busy)";
@@ -4217,7 +4271,8 @@ private:
         // tools/list schema, checked once per app launch, by one capture
         // thread) and the frame will be scaled down. True when added. Called
         // without mu.
-        bool addCrop(httplib::Client& cli, Json& args, int width, int cropQuality) {
+        // checked (optional): set when this call asked tools/list.
+        bool addCrop(httplib::Client& cli, Json& args, int width, int cropQuality, bool* checked = nullptr) {
             uint64_t launch = g_appLaunch;
             bool check = false;
             {
@@ -4227,6 +4282,7 @@ private:
                 check = cropAble < 0 && !cropChecking && chrono::steady_clock::now() >= cropCheckAt;
                 if (check) cropChecking = true;
             }
+            if (checked) *checked = check;
             if (check) {
                 int able = -1;
                 if (auto r = callRpc(cli, "tools/list")) {
@@ -4333,6 +4389,7 @@ private:
             chrono::steady_clock::time_point retryAt{};   // backoff: next call
             array<bool, kMaxCaptures> busy{};     // capture thread i has a ticket
             array<bool, kMaxCaptures> linked{};   // ...holds an open connection
+            atomic<int> held{0};              // this run's threads holding a slot
             bool done = false;
         };
 
@@ -4375,8 +4432,9 @@ private:
                         // As many calls at once as one takes frame intervals;
                         // a tick with all of them out is skipped.
                         int limit = std::clamp((int)ceil(captureMs * fps / 1000.0), 1, kMaxCaptures);
-                        // ...and no more than the app connections left free.
-                        limit = min(limit, g_appConns.captureRoom());
+                        // ...and no more than the slots this run holds plus the
+                        // free ones (an earlier run's captures may still hold some).
+                        limit = min(limit, g_appConns.freeSlots() + caps.held.load());
                         // Detail: the frame rate is what the link carries. A
                         // capture only when its frame will find a slot free
                         // (none waiting, captures and uploads under the slots),
@@ -4443,6 +4501,28 @@ private:
         void captureLoop(Captures& caps, uint64_t gen, int i) {
             AppLink link(opt.port, true);
             auto usedAt = chrono::steady_clock::now();
+            // A wait for a slot ends with this run (live stopped, or stop).
+            AppConnCancel cancel = [this, gen] { return !liveCurrent(gen); };
+            // Slots are taken and given back here only, so caps.held stays
+            // this run's count (called without mu).
+            auto openSlot = [&](chrono::milliseconds wait) {
+                if (link.isOpen()) return true;
+                if (!link.open(wait, cancel)) return false;
+                ++caps.held;
+                return true;
+            };
+            auto closeSlot = [&](bool yielded) {
+                if (!link.isOpen()) return;
+                link.close(yielded);
+                --caps.held;
+            };
+            // Between two calls of one capture (tools/list, then the shot; a
+            // multi-window retry): the slot goes back and is taken again, so
+            // none is held past one call and its read timeout.
+            auto reslot = [&] {
+                closeSlot(false);
+                return openSlot(chrono::seconds(2));
+            };
             unique_lock<mutex> lock(mu);
             auto mine = [&] {
                 if (caps.done) return true;
@@ -4458,7 +4538,7 @@ private:
             };
             auto giveBack = [&](bool yielded) {
                 lock.unlock();
-                link.close(yielded);
+                closeSlot(yielded);
                 lock.lock();
                 caps.linked[i] = false;
                 caps.cv.notify_all();   // a ticket may now be another thread's
@@ -4481,16 +4561,20 @@ private:
                 if (!caps.tickets.empty()) caps.cv.notify_all();   // the next thread up takes it
                 lock.unlock();
                 // The issuer counted the room; a waiter that came since goes first.
-                bool linked = link.open(chrono::seconds(2));
+                bool linked = openSlot(chrono::seconds(2));
                 optional<livecrop::Shot> shot;
-                bool cropAsked = false;
+                bool cropAsked = false, checked = false;
                 auto sentAt = chrono::steady_clock::now();
+                Json args = {{"format", "jpg"}, {"width", t.width}, {"quality", t.quality}};
                 if (linked) {
                     httplib::Client& cli = link.cli(7);
-                    Json args = {{"format", "jpg"}, {"width", t.width}, {"quality", t.quality}};
-                    cropAsked = addCrop(cli, args, t.width, t.cropQuality);
+                    cropAsked = addCrop(cli, args, t.width, t.cropQuality, &checked);
+                    if (checked) linked = reslot();
+                }
+                if (linked) {
+                    httplib::Client& cli = link.cli(7);
                     sentAt = chrono::steady_clock::now();
-                    if (auto r = callTool(cli, "tc_get_screenshot", args)) {
+                    if (auto r = callTool(cli, "tc_get_screenshot", args, reslot)) {
                         shot = livecrop::parse(*r);
                         if (shot->jpg.empty()) shot.reset();
                     }
@@ -4506,9 +4590,14 @@ private:
                     bool yielded = g_appConns.claimYield();
                     if (yielded || !kCaptureKeepAlive) giveBack(yielded);
                 }
-                // No slot in time: the ticket is skipped, not a failed capture.
-                if (!linked) continue;
+                // No slot in time: the ticket is skipped, not a failed capture
+                // (in a backoff, the next one still waits for retryAt).
+                if (!linked) {
+                    if (caps.backoff) caps.retryAt = now + kLiveBackoff;
+                    continue;
+                }
                 if (shot) {
+                    g_appFrameNs = now.time_since_epoch() / chrono::nanoseconds(1);
                     // The app's latency: how many calls overlap. The slowest of
                     // the last ~second, so a call a little over the interval
                     // now and then does not cost a frame.
@@ -4687,6 +4776,7 @@ private:
         // app runner only (no lock): its connection to the app, when it was
         // last used and when it last carried live input
         AppLink runnerLink{opt.port, false};
+        atomic<bool> stopFlag{false};   // stopping, readable without mu (a slot wait's cancel)
         chrono::steady_clock::time_point runnerUsedAt{}, runnerInputAt{};
     };
 
@@ -6137,6 +6227,7 @@ int cmdStart(const vector<string>& args) {
         auto lastOkAt = bootAt;  // last healthy reply (watchdog reference point)
         bool healthy = false;    // first successful poll seen: arms the hang watchdog
         bool noHealthNoticed = false;
+        chrono::steady_clock::time_point lastSkipNotice{};   // "health poll skipped", once a minute
         string mcpState = "closed";  // reset for each child run
         bool childAlive = true;
         bool pidWarned = false;  // one-shot port-collision warning
@@ -6237,7 +6328,8 @@ int cmdStart(const vector<string>& args) {
             // it would only sit idle on one of the app's workers.
             AppLink pollLink(opt.port, false);
             optional<Json> h;
-            if (pollLink.open(chrono::seconds(5))) h = callTool(pollLink.cli(2), "tc_get_health");
+            const bool skipped = !pollLink.open(healthSlotWait(), [] { return g_stop.load(); });
+            if (!skipped) h = callTool(pollLink.cli(2), "tc_get_health");
             if (h) {
                 // Confirm the reply is from OUR child — on a shared port a
                 // stale or foreign app could answer and mask a dead child.
@@ -6253,7 +6345,20 @@ int cmdStart(const vector<string>& args) {
                     h.reset();  // our app is unobservable -> counts as a miss
                 }
             }
-            if (h) {
+            if (skipped) {
+                // No slot in time: start's own connections were busy (live
+                // captures, input). That says nothing about the app: no miss,
+                // no "not responding", and the watchdog counts from the last
+                // frame a capture brought if that is newer.
+                auto frameAt = chrono::steady_clock::time_point(
+                    chrono::duration_cast<chrono::steady_clock::duration>(chrono::nanoseconds(g_appFrameNs.load())));
+                if (frameAt > lastOkAt) lastOkAt = frameAt;
+                auto now = chrono::steady_clock::now();
+                if (!g_stop && now - lastSkipNotice >= chrono::minutes(1)) {
+                    lastSkipNotice = now;
+                    logNotice("anchorbolt") << "health poll skipped: start's connections to the app are busy";
+                }
+            } else if (h) {
                 lastOkAt = chrono::steady_clock::now();
                 g_appWinW = (int)std::clamp(jsafe::num(*h, "width", 0), 0.0, 100000.0);
                 g_appWinH = (int)std::clamp(jsafe::num(*h, "height", 0), 0.0, 100000.0);
