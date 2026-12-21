@@ -1028,10 +1028,18 @@ do; it never silently replaces it. Its id is the first 16 bytes of
 `SHA-256("anchorbolt/venue-key/v1" | X25519 pk | Ed25519 pk)`.
 
 **Venue certificate** — made by an admin's browser with the tenant's Ed25519
-key when it approves a pairing; browsers use it to trust a venue's signing key:
-`u8 ver | str16 tenant_id | str16 venue_id | 32 venue X25519 pk | 32 venue
-Ed25519 pk | 64 sig`, the signature over `"anchorbolt/venue-cert/v1" | every
-byte before sig`.
+key when it approves the pairing of one app; it says "this venue key may speak
+for this app": `u8 ver | str16 tenant_id | str16 app_id | 32 venue X25519 pk |
+32 venue Ed25519 pk | 64 sig`, the signature over `"anchorbolt/venue-cert/v1" |
+every byte before sig`. One certificate per app: a machine that supervises
+several apps keeps one venue key and holds one certificate per app.
+Verifying or opening an envelope takes only a certificate that has passed
+`verifyVenueCert` (in C++ a `VerifiedVenue`, which nothing else can make; in
+JS an object that `verifyVenueCert` returned), and only when its tenant and
+`app_id` are the envelope's, and (to open) it was signed by the tenant key
+that opens. So a venue can never pass its data off as another app's, even
+with a valid signature of its own. Readers find the certificate by the app
+(app → its certificate), never by the envelope's `venue_key_id`.
 
 **Rotation statement** — new tenant keys, signed by the current tenant Ed25519
 key: `u8 ver | str16 tenant_id | u64 generation | 32 new X25519 pk | 32 new
@@ -1074,7 +1082,20 @@ points, the layouts, every 1-bit change of an envelope, wrong keys, the
 certificate, the rotation statement and the venue key file.
 `scripts/dev/e2e-smoke.sh <binary>` runs that, then the same vectors in
 headless Chrome, then C++ → browser and browser → C++ for signed envelopes,
-exported keys and records.
+exported keys and records, including envelopes that a venue signed for an
+app it is not certified for, which must fail.
+
+**Before activation** (stage 2 and later; nothing uses the core until these
+are done):
+
+- serve re-sends stored ciphertext as is (never re-encrypts or rebuilds an
+  envelope), so a counter or nonce is never reused.
+- serve keeps the chain of rotation statements, and venues and browsers walk
+  it from the key they trust to the current one.
+- after a rotation, every venue certificate is re-issued under the new key.
+- revocation of a venue certificate (a removed machine, a re-paired app).
+- on Windows, check the venue key file's DACL when reading it, not only when
+  creating it.
 
 ---
 

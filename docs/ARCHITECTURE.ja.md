@@ -325,7 +325,7 @@ speed と balanced の幅の上限は、mode の上限、browser の `w`、`serv
 
 **venue の鍵**：venue のマシンごとに 1 つ。状態ディレクトリの `venue-key.json` に、初めて使う時に所有者だけが読める形（POSIX は 0600、Windows は token の file と同じ所有者だけの DACL）で作ります。他のユーザーが読める file、公開鍵が秘密鍵と合わない file、壊れた file は、黙って作り直さずに断り、どうすればいいかを出します。ID は `SHA-256("anchorbolt/venue-key/v1" | X25519 pk | Ed25519 pk)` の頭の 16 byte。
 
-**venue の証明書**（pairing を承認する admin の browser が、tenant の Ed25519 の鍵で作る）：`u8 ver | str16 tenant_id | str16 venue_id | 32 venue の X25519 pk | 32 venue の Ed25519 pk | 64 sig`。署名は `"anchorbolt/venue-cert/v1" | sig より前の全 byte` にかけます。
+**venue の証明書**（app の pairing を承認する admin の browser が、tenant の Ed25519 の鍵で作る。「この venue の鍵は、この app の分を作ってよい」という意味）：`u8 ver | str16 tenant_id | str16 app_id | 32 venue の X25519 pk | 32 venue の Ed25519 pk | 64 sig`。署名は `"anchorbolt/venue-cert/v1" | sig より前の全 byte` にかけます。証明書は app ごとに 1 つ。いくつもの app を動かすマシンは、venue の鍵は 1 つで、証明書を app の数だけ持ちます。封筒の検証と復号は、`verifyVenueCert` を通った証明書（C++ は `VerifiedVenue`、JS は `verifyVenueCert` が返した object）しか受け取らず、その tenant と `app_id` が封筒の物と同じ時だけ通します。だから venue は、自分の署名が正しくても、別の app の data になりすませません。証明書は app から引きます。封筒の `venue_key_id` からは引きません。
 
 **鍵の作り直しの文書**（今の tenant の Ed25519 の鍵で署名）：`u8 ver | str16 tenant_id | u64 generation | 32 新しい X25519 pk | 32 新しい Ed25519 pk | i64 time_ms | 64 sig`。署名は `"anchorbolt/rotate/v1" | sig より前の全 byte` にかけます。venue は、自分の tenant の物で、今の generation より大きい時だけ受け取ります。
 
@@ -342,6 +342,14 @@ speed と balanced の幅の上限は、mode の上限、browser の `w`、`serv
 Linux では、process に system の `libmbedcrypto.so`（Mbed TLS 2.28、ffmpeg と librist 経由）と `libsodium` も読み込まれ、同じ `psa_*`、`crypto_*` の名前を持っています。暗号の library は `-fvisibility=hidden` で build し、binary は `--exclude-libs,ALL` で link するので、そういう symbol は 1 つも export されません。TrussC の `tcxTls`（Mbed TLS 3.6）を同じ binary に入れないでください。PSA の core が 2 つになり、`psa_*` が二重に定義されます。
 
 **試験**：`anchorbolt e2e-selftest`（help には出さない）と `scripts/dev/e2e-smoke.sh <binary>`。詳しくは英語版を見てください。
+
+**有効にする前にやる事**（段 2 以降。これが済むまで、この土台は使いません）：
+
+- serve は、保存した暗号文をそのまま送り直す（封筒を作り直さない）。
+- serve が鍵の作り直しの文書の chain を持ち、venue と browser は信じている鍵から今の鍵までたどる。
+- 鍵を作り直したら、venue の証明書を全部、新しい鍵で出し直す。
+- venue の証明書の取り消し（外したマシン、pairing し直した app）。
+- Windows では、venue の鍵の file を読む時にも DACL を確かめる（今は作る時だけ）。
 
 ---
 
