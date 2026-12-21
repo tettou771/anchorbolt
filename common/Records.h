@@ -70,6 +70,16 @@ struct RangeSet {
     void add(uint64_t s) { add(s, s); }
     void clear() { r.clear(); }
 
+    // How many of the seqs a..b (inclusive) are in the set.
+    uint64_t countIn(uint64_t a, uint64_t b) const {
+        uint64_t n = 0;
+        for (auto& x : r) {
+            uint64_t lo = std::max(a, x.first), hi = std::min(b, x.second);
+            if (lo <= hi) n += hi - lo + 1;
+        }
+        return n;
+    }
+
     // Every seq from 1 up to this one is in the set (0 = not even 1).
     uint64_t contiguous() const {
         return (!r.empty() && r.front().first <= 1) ? r.front().second : 0;

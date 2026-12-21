@@ -756,9 +756,53 @@ expect "without the limit every held thumbnail arrives ($GOT stored, $BIGIMG wer
     "$([ "$GOT" -ge "$BIGIMG" ] && echo yes)" '^yes$'
 kill -TERM $BIG_PID; wait $BIG_PID 2>/dev/null
 a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
-kill $LIMIT_PID; wait $LIMIT_PID 2>/dev/null; LIMIT_PID=
 [ $FF -eq 0 ] && result PASS "j. one record too large for a proxy does not hold up the others" \
               || result FAIL "j. one record too large for a proxy does not hold up the others ($FF)"
+
+log "k. the same proxy, the big image at the head of an old backlog with records behind it"
+FF=0
+# A spool from half an hour ago (outside the 10 min live window, so it goes
+# as backlog): heartbeats 1-4, a 1.5 MiB thumbnail 5, heartbeats 6-40. The
+# venue's live heartbeats go through meanwhile (their own cap), so the
+# backlog's cap keeps halving until 5 goes alone and is held.
+KTOKEN=$("$SBIN" token agent new back --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+KLOG=$T/back-logs
+mkdir -p "$KLOG/spool"
+python3 -I - "$KLOG/spool" <<'PY'
+import json, os, sys, time
+d = sys.argv[1]
+at = int(time.time() * 1000) - 30 * 60 * 1000
+json.dump({"id": "backtest", "acked": 0}, open(os.path.join(d, "spool.json"), "w"))
+name = os.path.join(d, "rec-%016d.jsonl" % 1)
+with open(name, "w") as f:
+    for s in range(1, 41):
+        if s == 5:
+            open(os.path.join(d, "img-5.jpg"), "wb").write(b"\xff\xd8" + b"\0" * (1536 * 1024) + b"\xff\xd9")
+            f.write(json.dumps({"seq": s, "at": at + s, "kind": "thumb", "bytes": 1536 * 1024 + 4}) + "\n")
+        else:
+            f.write(json.dumps({"seq": s, "at": at + s, "kind": "heartbeat", "data": {"backlog": s}}) + "\n")
+os.utime(name, (at / 1000, at / 1000))
+PY
+mkdir -p "$T/app6"; cp "$T/app/smokeapp" "$T/app6/smokeapp"
+"$BIN" start -p "$T/app6/smokeapp" --server "http://127.0.0.1:$LIMIT_PORT" --token "$KTOKEN" \
+    --thumb-interval 0 --watchdog-timeout 3 --port $((MCP_PORT + 1)) --log-dir "$KLOG" \
+    >> "$T/back.log" 2>&1 &
+K_PID=$!
+back_rows() { jq -r 'select(.health.backlog) | .seq' "$DATA"/apps/back/heartbeat-*.jsonl 2>/dev/null | sort -n | tr '\n' ' '; }
+WANT="1 2 3 4 $(seq 6 40 | tr '\n' ' ')"
+for _ in $(seq 90); do [ "$(back_rows)" = "$WANT" ] && break; sleep 1; done
+expect "the records behind the big one reach the server (1-4, 6-40)" "$(back_rows)" "^${WANT}\$"
+expect "the big one is not on the server" "$(ls "$DATA"/apps/back/thumbs 2>/dev/null | wc -l)" '^0$'
+expect "the big one is held, said once" \
+    "$(grep -c 'server refused record 5 (thumb, .*on its own as too large (HTTP 413' "$T/back.log")" '^1$'
+expect "the big one stays in the spool" "$(find "$KLOG/spool" -name 'img-5.jpg' -size +1024k | wc -l)" '^1$'
+expect "live heartbeats keep arriving" \
+    "$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "back") | .ageSec | floor')" '^[0-5]$'
+kill -TERM $K_PID; wait $K_PID 2>/dev/null
+a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
+kill $LIMIT_PID; wait $LIMIT_PID 2>/dev/null; LIMIT_PID=
+[ $FF -eq 0 ] && result PASS "k. a big record at the backlog's head is held, the backlog behind it goes on" \
+              || result FAIL "k. a big record at the backlog's head is held, the backlog behind it goes on ($FF)"
 
 echo
 echo "summary:"

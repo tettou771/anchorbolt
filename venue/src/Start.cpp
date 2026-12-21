@@ -1205,6 +1205,7 @@ struct RecReply {
     records::RangeSet ahead;
     vector<uint64_t> refused;
     string text;                  // why (Mismatch), or the error for the log
+    size_t sent = 0;              // bytes of the request body
 };
 
 // One record as the spool holds it (Records.h).
@@ -1256,9 +1257,11 @@ public:
         frames::append(body, dumpSafe(Json{{"proto", proto::kProto}, {"version", proto::venueVersion()},
                                            {"spool", spool}, {"from", from}, {"sentAt", unixMs()}}));
         for (auto& r : recs) frames::append(body, r.header, r.body);
-        return reply(cli_.request("POST", string(proto::kPrefix) + appId_ + "/records", body,
-                                  frames::kContentType),
-                     "records");
+        RecReply rr = reply(cli_.request("POST", string(proto::kPrefix) + appId_ + "/records", body,
+                                         frames::kContentType),
+                            "records");
+        rr.sent = body.size();
+        return rr;
     }
 
     // src is "app" (the app's TRUSSC_LOG_FILE) or "sup" (supervisor events).
@@ -1426,8 +1429,9 @@ public:
     virtual bool blob(uint64_t seq, string& out) = 0;
     // The server holds every record up to `acked`.
     virtual void settle(uint64_t acked) = 0;
-    // Apply the caps (age, size) and report what was dropped unsent.
-    virtual void enforceCap(uint64_t acked) = 0;
+    // Apply the caps (age, size) and report what was dropped unsent; `done`
+    // is what the server holds (its seq ranges), so those are not counted.
+    virtual void enforceCap(const records::RangeSet& done) = 0;
     // A new identity: the server starts a fresh sequence for it.
     virtual void newId() = 0;
     // Persist the server's confirmed position (lazily).
@@ -2036,7 +2040,8 @@ public:
 
     // The cap: drop the oldest segments while over --spool-max-mb or older
     // than --spool-keep, even if the server has not taken them yet (logged).
-    void enforceCap(uint64_t acked) override {
+    void enforceCap(const records::RangeSet& done) override {
+        const uint64_t acked = done.contiguous();
         string msg;
         {
             lock_guard<mutex> lock(mu_);
@@ -2050,11 +2055,15 @@ public:
                 const Seg& g = segs_.front();
                 uint64_t last = segs_[1].first - 1;
                 if (last > acked) {
+                    // The ones the server holds out of order are not lost.
                     uint64_t a = max(g.first, acked + 1);
-                    if (!lost) { lostFirst = a; lostFromAt = g.firstAt; }
-                    lost += last - a + 1;
-                    lostLast = last;
-                    lostToAt = g.lastAt;
+                    uint64_t n = last - a + 1 - done.countIn(a, last);
+                    if (n > 0) {
+                        if (!lost) { lostFirst = a; lostFromAt = g.firstAt; }
+                        lost += n;
+                        lostLast = last;
+                        lostToAt = g.lastAt;
+                    }
                 }
                 total -= g.bytes + g.blobBytes;
                 dropFrontLocked();
@@ -2647,11 +2656,12 @@ public:
 
     // The age cap (--spool-keep), and the report of what the budget dropped
     // since the last one.
-    void enforceCap(uint64_t acked) override {
+    void enforceCap(const records::RangeSet& done) override {
         string report;
         {
             lock_guard<mutex> lock(mu_);
-            acked_ = acked;
+            acked_ = done.contiguous();
+            done_ = done;
             if (keepDays_ > 0) {
                 int64_t cutoff = unixMs() - (int64_t)keepDays_ * 86400000;
                 while (!recs_.empty() && recs_.front().r.at < cutoff) dropRecLocked();
@@ -2665,6 +2675,7 @@ public:
         lock_guard<mutex> lock(mu_);
         id_ = randomId();
         acked_ = 0;       // the new identity: the server holds none of it
+        done_.clear();
     }
     bool save(uint64_t) override { return true; }
     void syncAll() override {}
@@ -2783,11 +2794,11 @@ private:
     }
 
     // A record the server holds out of order (sent live past a gap, i.e.
-    // above acked_ but in its "ahead" ranges) is counted as lost here too;
-    // the store does not see those ranges. Only a report detail.
+    // above acked_ but in its "ahead" ranges, as of the last enforceCap) is
+    // not counted as lost.
     void dropRecLocked() {
         const MRec& m = recs_.front();
-        if (m.r.seq > acked_) {
+        if (m.r.seq > acked_ && !done_.contains(m.r.seq)) {
             if (!lostRecs_) { lostFirst_ = m.r.seq; lostFromAt_ = m.r.at; }
             ++lostRecs_;
             lostLast_ = m.r.seq;
@@ -2903,6 +2914,7 @@ private:
     VFile app_, sup_;
     int64_t used_ = 0;          // bytes held: records (with images) and both logs
     uint64_t acked_ = 0;        // the server holds every record up to this
+    records::RangeSet done_;    // ...and these (its ranges, as of the last enforceCap)
     uint64_t lostRecs_ = 0, lostFirst_ = 0, lostLast_ = 0;
     int64_t lostFromAt_ = 0, lostToAt_ = 0;
     bool reportedOnce_ = false;
@@ -2980,7 +2992,9 @@ public:
         uint64_t last = c.spool.lastSeq();
         c.post([](Core& k) { k.recordsDue = true; k.logsDue = true; });
         auto until = chrono::steady_clock::now() + chrono::seconds(sec);
-        while (c.ackedSnap.load() < last && chrono::steady_clock::now() < until)
+        // Held records (too large for the server path) do not count: they
+        // would only make the reboot wait the whole time.
+        while (c.coveredSnap.load() < last && chrono::steady_clock::now() < until)
             this_thread::sleep_for(chrono::milliseconds(100));
         c.spool.save(c.ackedSnap.load());
     }
@@ -3034,7 +3048,8 @@ private:
             acked = spool.savedAcked();
             if (acked > 0) done.add(1, acked);
             ackedSnap = acked;
-            spool.enforceCap(acked);
+            coveredSnap = acked;
+            spool.enforceCap(done);
             lastCapCheck = chrono::steady_clock::now();
         }
 
@@ -3112,7 +3127,7 @@ private:
             if (now < retryAt) return false;
             if (now - lastCapCheck >= chrono::seconds(60)) {
                 lastCapCheck = now;
-                spool.enforceCap(acked);
+                spool.enforceCap(done);
             }
             // Records refused alone as too large wait out their own retry
             // time (held); the others go on.
@@ -3122,7 +3137,7 @@ private:
                 if (now < it->second.until) skip.add(it->first);
                 ++it;
             }
-            vector<SpoolRec> batch = spool.live(skip, batchCap);
+            vector<SpoolRec> batch = spool.live(skip, liveCap);
             bool isLive = !batch.empty();
             if (!isLive) {
                 if (liveOnly || backlogBudget <= 0) return false;
@@ -3133,11 +3148,14 @@ private:
                     return true;
                 }
                 logTurn = true;
-                batch = spool.backlog(skip, batchCap);
+                batch = spool.backlog(skip, backlogCap);
                 if (batch.empty()) return false;
                 --backlogBudget;
             }
-            return sendBatch(batch);
+            // Each lane has its own cap, so a live batch that goes through
+            // does not undo the halving a big record at the backlog's head
+            // needs to go alone (and be held).
+            return sendBatch(batch, isLive ? liveCap : backlogCap);
         }
 
         // A spooled record as it goes on the wire (Records.h): the header
@@ -3166,7 +3184,7 @@ private:
             return o;
         }
 
-        bool sendBatch(const vector<SpoolRec>& batch) {
+        bool sendBatch(const vector<SpoolRec>& batch, size_t& batchCap) {
             string id = spool.id();
             uint64_t from = spool.from();
             vector<OutRec> out;
@@ -3188,7 +3206,9 @@ private:
             case RecReply::Partial:
                 noteServerTakesUs();
                 batchCap = min(records::kMaxBatchRecords, batchCap * 2);   // back up after a 413
+                maxAccepted = max(maxAccepted, r.sent);
                 applyServerView(r, id);
+                updateCovered();
                 return r.kind == RecReply::Stored;   // 507: the rest goes next cycle
             case RecReply::Mismatch:   // records stay in the spool; said once
                 noteVersionMismatch("records", r.status, r.text);
@@ -3219,9 +3239,30 @@ private:
                 {
                     // One record alone is too large for the server or a proxy
                     // in front of it: it stays in the spool and waits on its
-                    // own (60 s, doubling up to an hour); the rest go on.
+                    // own (60 s, doubling up to an hour); the rest go on. Only
+                    // when the server has taken a request from us and every
+                    // one it took was smaller (the logs' rule): otherwise it
+                    // refuses even small bodies (a proxy, or for a while), and
+                    // holding would only hold every record one by one, so the
+                    // whole channel waits instead. At most kMaxHeld are held.
                     const SpoolRec& rec = batch.front();
                     auto h = held.find(rec.seq);
+                    if (maxAccepted == 0 || r.sent <= maxAccepted || (h == held.end() && held.size() >= kMaxHeld)) {
+                        string said = "413 " + r.text;
+                        if (said != rejectedSaid) {
+                            rejectedSaid = said;
+                            string msg = "[records] server refused a request of one record (" + to_string(r.sent) +
+                                         " bytes) as too large (HTTP 413: " + r.text + ") though it took none or "
+                                         "ones at least this big from us" +
+                                         (held.size() >= kMaxHeld ? " (or " + to_string(kMaxHeld) + " records are held already)" : string()) +
+                                         "; records stay in the spool here, retrying every " + to_string(kSlowRetrySec) + "s";
+                            logWarning("anchorbolt") << msg;
+                            eventLog(msg);
+                        }
+                        retryAt = chrono::steady_clock::now() + chrono::seconds(kSlowRetrySec);
+                        batchCap = records::kMaxBatchRecords;
+                        return false;
+                    }
                     int sec = h == held.end() ? kHeldRetrySec : min(h->second.sec * 2, kHeldMaxSec);
                     if (h == held.end()) {
                         string msg = "[records] server refused record " + to_string(rec.seq) + " (" + rec.kind +
@@ -3234,6 +3275,7 @@ private:
                     }
                     held[rec.seq] = Held{chrono::steady_clock::now() + chrono::seconds(sec), sec};
                     batchCap = records::kMaxBatchRecords;
+                    updateCovered();
                     return true;
                 }
             case RecReply::Rejected: {
@@ -3294,6 +3336,7 @@ private:
             acked = r.seq;
             ackedSnap = acked;
             spool.settle(acked);
+            updateCovered();
         }
 
         // One log batch, alternating the two sources while both have work,
@@ -3410,6 +3453,7 @@ private:
         // --- thread-safe on its own ---
         RecordStore& spool;
         atomic<uint64_t> ackedSnap{0}; // acked, for the saver
+        atomic<uint64_t> coveredSnap{0};   // every seq up to this is held by the server or held back here
 
         // --- sender thread only ---
         ServerPush push;
@@ -3424,13 +3468,24 @@ private:
         uint64_t acked = 0;            // ...every seq up to this one
         bool refusedWarned = false;
         string rejectedSaid;           // 400/413/415: the reply last logged ("" = none)
-        size_t batchCap = records::kMaxBatchRecords;   // records per request (smaller after a 413)
+        size_t liveCap = records::kMaxBatchRecords;      // records per request, live lane (smaller after a 413)
+        size_t backlogCap = records::kMaxBatchRecords;   // ...backlog lane
+        size_t maxAccepted = 0;        // largest records request body the server took (this process)
         // Records refused on their own as too large (413): not sent before
         // `until`; the wait doubles each time.
         struct Held { chrono::steady_clock::time_point until; int sec; };
         map<uint64_t, Held> held;
         static constexpr int kHeldRetrySec = 60;
         static constexpr int kHeldMaxSec = 3600;
+        static constexpr size_t kMaxHeld = 64;
+
+        // coveredSnap for deliverNow: every seq up to it is on the server or
+        // held back here.
+        void updateCovered() {
+            records::RangeSet c = done;
+            for (auto& [s, h] : held) { (void)h; c.add(s); }
+            coveredSnap = c.contiguous();
+        }
     };
 
     shared_ptr<Core> core_;
@@ -4032,7 +4087,8 @@ private:
                 lock.unlock();
                 cli.setTimeout(timeout);
                 auto sentAt = chrono::steady_clock::now();
-                auto res = cli.request("POST", path, dumpSafe(body), "application/json");
+                const string data = dumpSafe(body);
+                auto res = cli.request("POST", path, data, "application/json");
                 Json j = Json::parse(res.body, nullptr, false);
                 lock.lock();
                 int st = res.statusCode;
@@ -4042,6 +4098,7 @@ private:
                 // A small request: the live ladder's round trip floor.
                 if (ok) ladder.roundTrip(chrono::duration<double, milli>(now - sentAt).count());
                 auto wait = chrono::milliseconds(control::kIdlePollMs);
+                if (ok) maxAcceptedPoll = max(maxAcceptedPoll, data.size());
                 if (ok && results.empty()) soloResults = false;
                 if (ok) {
                     for (auto& id : acks) ackPending.erase(id);
@@ -4058,9 +4115,15 @@ private:
                     wait = interval();
                 } else {
                     // Not delivered: the results go again (they are also the acks).
-                    if (st == 413 && sent.size() == 1) {
+                    // One result refused alone goes as an error only when the
+                    // server has taken a poll from us and every one it took
+                    // was smaller (the logs' rule); otherwise it refuses even
+                    // small polls (a proxy, or for a while): kept, tried in 60 s.
+                    if (st == 413 && sent.size() == 1 && maxAcceptedPoll > 0 && data.size() > maxAcceptedPoll) {
                         logWarning("anchorbolt") << "command channel: the result of " << jsafe::str(sent[0], "id")
-                                                 << " was refused as too large (HTTP 413); it goes as an error";
+                                                 << " was refused as too large (HTTP 413, a " << data.size()
+                                                 << "-byte poll; it took " << maxAcceptedPoll
+                                                 << "-byte ones before); it goes as an error";
                         sent[0] = resultTooLarge(sent[0], dumpSafe(sent[0]).size());
                     } else if (st == 413 && sent.size() > 1) {
                         soloResults = true;
@@ -4965,6 +5028,7 @@ private:
         chrono::steady_clock::time_point fastUntil{}, notBefore{};
         int hintMs = 0;            // the server's pollMs
         bool soloResults = false;  // after a 413: one result per poll until they are out
+        size_t maxAcceptedPoll = 0;   // largest control poll body the server took (this process)
 
         atomic<bool> liveRunning{false};
         atomic<uint64_t> liveGen{0};
