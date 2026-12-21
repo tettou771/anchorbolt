@@ -5021,48 +5021,6 @@ bool lockSupervisor(const fs::path& lockFile, string& holder) {
 #endif
 }
 
-// Write a secret file readable by its owner only, atomically (temp file +
-// rename), owner-only from creation on: POSIX mode 0600 (fileutil::writeAtomic),
-// Windows a protected DACL that grants only the owner (the Windows equivalent
-// of 0600; nothing is inherited from the directory).
-bool writeOwnerOnly(const fs::path& target, const string& data) {
-    error_code ec;
-    fs::create_directories(target.parent_path(), ec);
-#ifdef _WIN32
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;OW)", SDDL_REVISION_1,
-                                                              &sd, nullptr))
-        return false;
-    SECURITY_ATTRIBUTES sa{(DWORD)sizeof(sa), sd, FALSE};
-    fs::path tmp = target;
-    tmp += L"." + to_wstring(GetCurrentProcessId()) + L".tmp";
-    // CREATE_NEW: an existing file would keep its own DACL (a leftover temp
-    // file from a crashed run is removed first).
-    DeleteFileW(tmp.wstring().c_str());
-    HANDLE h = CreateFileW(tmp.wstring().c_str(), GENERIC_WRITE, 0, &sa, CREATE_NEW,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    LocalFree(sd);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    bool ok = true;
-    size_t done = 0;
-    while (done < data.size()) {
-        DWORD n = 0;
-        if (!WriteFile(h, data.data() + done, (DWORD)(data.size() - done), &n, nullptr) || n == 0) {
-            ok = false;
-            break;
-        }
-        done += n;
-    }
-    if (!CloseHandle(h)) ok = false;
-    if (ok) ok = MoveFileExW(tmp.wstring().c_str(), target.wstring().c_str(),
-                             MOVEFILE_REPLACE_EXISTING) != 0;
-    if (!ok) DeleteFileW(tmp.wstring().c_str());
-    return ok;
-#else
-    return fileutil::writeAtomic(target, data);
-#endif
-}
-
 // --- child process control (platform layer) -----------------------------------
 // Proc + spawnApp / pollExit / terminateApp / closeProc. The supervision loop
 // only sees these five names; everything OS-specific lives here.
@@ -5809,7 +5767,7 @@ int cmdStart(const vector<string>& args) {
         if (opt.mcpToken && inheritedMcpToken.empty()) launchToken = token::mintSecret();
         setAppMcpToken(launchToken.empty() ? inheritedMcpToken : launchToken);
         if (opt.mcpToken && !opt.noDisk) {
-            if (writeOwnerOnly(mcpTokenFile, appMcpToken() + "\n")) {
+            if (fileutil::writeOwnerOnly(mcpTokenFile, appMcpToken() + "\n")) {
                 mcpTokenWritten = true;
             } else {
                 logWarning("anchorbolt") << "could not write the app MCP token to "
