@@ -1065,7 +1065,8 @@ memory, as HPKE's key schedule needs it.
 | WebCrypto | the browser's | — | everything in `e2e.js`; no JS library |
 
 `third_party/tf-psa-crypto/anchorbolt_crypto_config.h` switches off every
-algorithm the core does not use, and the persistent key store (it would write
+algorithm the core does not use (except the Curve25519 key type, which keeps
+a header MSVC can compile), and the persistent key store (it would write
 files). On Linux the process also loads the system `libmbedcrypto.so` (Mbed TLS
 2.28, through ffmpeg and librist) and `libsodium`, which define the same
 `psa_*` and `crypto_*` names. The crypto libraries are built with

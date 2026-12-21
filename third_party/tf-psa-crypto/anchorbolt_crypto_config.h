@@ -45,11 +45,16 @@
 #undef PSA_WANT_ALG_SHAKE128
 #undef PSA_WANT_ALG_SHAKE256
 
-// Curves, groups and key types not used.
+// Curves, groups and key types not used. One ECC curve with its public and
+// basic key-pair types stays on although the core does not use it: with no
+// ECC and no RSA key type, mbedtls/pk.h (included by psa_crypto.c, extras and
+// utilities) declares a zero-sized array, which MSVC rejects (C2229).
+// Curve25519 is the smallest choice. scripts/dev/e2e-smoke.sh does not cover
+// this; build TF-PSA-Crypto with clang -Werror=zero-length-array
+// -Werror=gnu-empty-struct to check a changed config before CI does.
 #undef PSA_WANT_ECC_BRAINPOOL_P_R1_256
 #undef PSA_WANT_ECC_BRAINPOOL_P_R1_384
 #undef PSA_WANT_ECC_BRAINPOOL_P_R1_512
-#undef PSA_WANT_ECC_MONTGOMERY_255
 #undef PSA_WANT_ECC_MONTGOMERY_448
 #undef PSA_WANT_ECC_SECP_K1_256
 #undef PSA_WANT_ECC_SECP_R1_256
@@ -66,12 +71,8 @@
 #undef PSA_WANT_KEY_TYPE_ARIA
 #undef PSA_WANT_KEY_TYPE_CAMELLIA
 #undef PSA_WANT_KEY_TYPE_CHACHA20
-#undef PSA_WANT_KEY_TYPE_ECC_PUBLIC_KEY
 #undef PSA_WANT_KEY_TYPE_DH_PUBLIC_KEY
 #undef PSA_WANT_KEY_TYPE_RSA_PUBLIC_KEY
-#undef PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_BASIC
-#undef PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_IMPORT
-#undef PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_EXPORT
 #undef PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_GENERATE
 #undef PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_DERIVE
 #undef PSA_WANT_KEY_TYPE_RSA_KEY_PAIR_BASIC
