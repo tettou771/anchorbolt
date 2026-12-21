@@ -29,8 +29,8 @@
 #   f. live stops: start's connections close (none left within 3 s, apart
 #      from a health poll's)
 #   j. live again: the first frame within 3 s, then no gap over 1 s
-#   g. tool calls without live: answered, and no connection left open
-#      between them
+#   g. tool calls without live (once j's live run has stopped): answered,
+#      and no connection left open between them
 #
 #   scripts/dev/app-connections-smoke.sh <path to anchorbolt binary>
 #
@@ -377,6 +377,7 @@ for _ in $(seq 30); do LEFT=$(start_conns); [ "$LEFT" -le 1 ] && break; sleep 0.
 check "f. after live stopped start keeps at most a health poll's connection (left: $LEFT)" [ "$LEFT" -le 1 ]
 
 log "live again"
+STOPS0=$(grep -c 'live stream stopped' "$T/start.log")
 R0=$(date +%s.%N)
 python3 -I "$T/stream.py" "$PORT" "w=1280&v=c2&idle=0" 8 "$T/frames2.txt" > /dev/null
 GAPS=$(awk -v r="$R0" 'NR == 1 {first = $1 - r} NR > 1 && $1 - p > m {m = $1 - p} {p = $1}
@@ -387,19 +388,32 @@ check "j. live restarts at once: first frame within 3 s, no gap over 1 s" \
     python3 -c "import sys; sys.exit(0 if $NF > 10 and $FIRST < 3 and $GAP < 1 else 1)"
 
 log "tool calls without live"
+# j's live run goes on until the server lets its viewer go (about 5 s after
+# the stream reader left), each capture on a connection of its own: with a
+# health poll that is 2. Wait for it to stop, so only a held connection or a
+# health poll can be counted here.
+for _ in $(seq 150); do
+    [ "$(grep -c 'live stream stopped' "$T/start.log")" -gt "$STOPS0" ] && break
+    sleep 0.1
+done
+[ "$(grep -c 'live stream stopped' "$T/start.log")" -gt "$STOPS0" ] || echo "  (live never stopped)"
 sleep 2
-OK=0; IDLE_MAX=0
+# A health poll's connection lasts a few ms: it may show in one sample of a
+# gap, never in all 5. A connection start holds shows in every one (HELD).
+OK=0; IDLE_MAX=0; HELD=0
 for i in 1 2 3; do
     r=$(cmd '{"action":"call","tool":"tc_count"}')
     [ "$(jq -r .ok <<<"$r")" = true ] && OK=$((OK + 1))
     sleep 0.5
+    low=99
     for _ in 1 2 3 4 5; do
-        c=$(start_conns); [ "$c" -gt "$IDLE_MAX" ] && IDLE_MAX=$c
+        c=$(start_conns); [ "$c" -gt "$IDLE_MAX" ] && IDLE_MAX=$c; [ "$c" -lt "$low" ] && low=$c
         sleep 0.1
     done
+    [ "$low" -gt "$HELD" ] && HELD=$low
 done
-check "g. tool calls answered ($OK of 3); between them at most a health poll's connection (max $IDLE_MAX)" \
-    eval '[ $OK = 3 ] && [ $IDLE_MAX -le 1 ]'
+check "g. tool calls answered ($OK of 3); between them at most a health poll's connection (max $IDLE_MAX), none held (held $HELD)" \
+    eval '[ $OK = 3 ] && [ $IDLE_MAX -le 1 ] && [ $HELD = 0 ]'
 
 kill -TERM "$START_PID" 2>/dev/null; wait "$START_PID" 2>/dev/null; START_PID=
 kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=
