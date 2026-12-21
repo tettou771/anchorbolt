@@ -29,6 +29,13 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+# The fleet server is its own project and binary: this repository's
+# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
+SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+if [ ! -x "$SBIN" ]; then
+    echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
+    exit 2
+fi
 for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
@@ -147,7 +154,7 @@ chmod +x "$T/app/smokeapp"
 export APP_PIDFILE=$T/app.pid APP_REQS=$T/reqs.jsonl APP_ENV=$T/env.jsonl
 
 start_serve() {
-    "$BIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
+    "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!
     for _ in $(seq 50); do
         curl -s -o /dev/null "$URL/" && return 0
@@ -208,7 +215,7 @@ cmd() {  # $1 = JSON body; prints the reply
 
 # ---------------------------------------------------------------------------
 log "temp dir $T, serve port $PORT, mcp port $MCP_PORT, binary $BIN"
-TOKEN=$("$BIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
 start_serve
 

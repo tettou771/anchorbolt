@@ -1,7 +1,8 @@
-# Build check on the platforms the author can't build locally, plus a Linux smoke test.
+# Build check on the platforms the author can't build locally, plus Linux smoke
+# tests. Two projects, two binaries: venue/ (anchorbolt), server/ (anchorbolt-server).
 # macOS is verified on the dev machine; Windows/Linux build here against
 # TrussC main. CMakeLists.txt is gitignored (trusscli regenerates it), so the
-# job writes the same 5 lines trusscli would.
+# job writes the same 4 lines for each project.
 name: ci
 
 on:
@@ -40,34 +41,106 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly
 
+      # Two TrussC projects, each built on its own: venue/ (anchorbolt) and
+      # server/ (anchorbolt-server). Both use common/ and third_party/.
+      # project() names the folder, as trusscli writes it: the binary names
+      # come from TC_OUTPUT_NAME in each local.cmake, the path users get.
       - name: Generate CMakeLists
         shell: bash
         run: |
-          cat > CMakeLists.txt <<'EOF'
+          for p in venue server; do
+            cat > "$p/CMakeLists.txt" <<EOF
           cmake_minimum_required(VERSION 3.20)
-          project(anchorbolt)
-          include(${TRUSSC_DIR}/cmake/trussc_app.cmake)
+          project($p)
+          include(\${TRUSSC_DIR}/cmake/trussc_app.cmake)
           trussc_app()
           EOF
+          done
+          cat venue/CMakeLists.txt server/CMakeLists.txt
 
       - name: Configure
         shell: bash
         run: |
           TC="$(cd trussc/core && (pwd -W 2>/dev/null || pwd))"
-          cmake -B build-ci -DTRUSSC_DIR="$TC" -DCMAKE_BUILD_TYPE=Release
+          cmake -S venue -B venue/build-ci -DTRUSSC_DIR="$TC" -DCMAKE_BUILD_TYPE=Release
+          cmake -S server -B server/build-ci -DTRUSSC_DIR="$TC" -DCMAKE_BUILD_TYPE=Release
 
-      - name: Build
+      - name: Build venue (anchorbolt)
         shell: bash
-        run: cmake --build build-ci --config Release --parallel 4
+        run: cmake --build venue/build-ci --config Release --parallel 4
+
+      - name: Build server (anchorbolt-server)
+        shell: bash
+        run: cmake --build server/build-ci --config Release --parallel 4
+
+      # Two binaries: anchorbolt (venue side) and anchorbolt-server (fleet
+      # server). Each refuses the other's commands with exit 2.
+      - name: Both binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          ext=
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=.exe; fi
+          venue="$PWD/venue/bin/anchorbolt$ext"
+          server="$PWD/server/bin/anchorbolt-server$ext"
+          test -x "$venue"
+          test -x "$server"
+          work=$(mktemp -d "$PWD/venue/build-ci/both.XXXXXX")
+          "$venue" --version
+          "$server" --version
+          "$server" --help > "$work/help.log"
+          grep -Fxq 'USAGE' "$work/help.log"
+          for c in serve token approvals; do
+            rc=0
+            "$venue" "$c" > "$work/out.log" 2>&1 || rc=$?
+            [[ $rc == 2 ]] && grep -Fq "anchorbolt-server $c" "$work/out.log" ||
+              { cat "$work/out.log"; exit 1; }
+          done
+          for c in start deploy autostart kiosk; do
+            rc=0
+            "$server" "$c" > "$work/out.log" 2>&1 || rc=$?
+            [[ $rc == 2 ]] && grep -Fq "run 'anchorbolt $c'" "$work/out.log" ||
+              { cat "$work/out.log"; exit 1; }
+          done
+          echo 'each binary refuses the other one'"'"'s commands with exit 2'
+          # Both carry the E2E core.
+          "$venue" e2e-selftest | tail -n 1
+          "$server" e2e-selftest | tail -n 1
+          # The server CLI on a scratch data dir.
+          export XDG_STATE_HOME="$work/state"
+          "$server" token agent new ci --data "$work/data" | grep -q 'tc-'
+          "$server" token list --data "$work/data"
+
+      - name: Linux serve smoke
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          server="$PWD/server/bin/anchorbolt-server"
+          work=$(mktemp -d "$PWD/venue/build-ci/serve.XXXXXX")
+          export XDG_STATE_HOME="$work/state"
+          "$server" serve --data "$work/data" --port 18731 --bind 127.0.0.1 > "$work/serve.log" 2>&1 &
+          pid=$!
+          ok=
+          for ((i=0; i<30; i++)); do
+            if curl -fs http://127.0.0.1:18731/api/apps > "$work/apps.json"; then ok=1; break; fi
+            sleep 0.5
+          done
+          kill -TERM "$pid"
+          wait "$pid" || true
+          cat "$work/serve.log"
+          [[ -n "$ok" ]] && jq -e 'type == "array"' "$work/apps.json" > /dev/null
+          test -f "$XDG_STATE_HOME/anchorbolt/serve.json"
+          echo 'anchorbolt-server serve: dashboard API answered; serve pointer written'
 
       - name: Linux supervisor smoke
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          timeout --kill-after=10s 120s bash -s -- "$PWD/bin/anchorbolt" <<'SMOKE'
+          timeout --kill-after=10s 120s bash -s -- "$PWD/venue/bin/anchorbolt" <<'SMOKE'
           set -euo pipefail
           binary=$1
-          work=$(mktemp -d "$PWD/build-ci/smoke.XXXXXX")
+          work=$(mktemp -d "$PWD/venue/build-ci/smoke.XXXXXX")
           export TMPDIR="$work"
           supervisor=
           touch "$work/help.log" "$work/supervisor.log"
@@ -150,8 +223,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          binary="$PWD/bin/anchorbolt"
-          work=$(mktemp -d "$PWD/build-ci/deploy.XXXXXX")
+          binary="$PWD/venue/bin/anchorbolt"
+          work=$(mktemp -d "$PWD/venue/build-ci/deploy.XXXXXX")
           export XDG_STATE_HOME="$work/state" XDG_CONFIG_HOME="$work/config"
           "$binary" where
           # Nothing configured yet: both report and exit 0.

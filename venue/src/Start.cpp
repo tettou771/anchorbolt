@@ -10,15 +10,15 @@
 
 #include "Start.h"
 #include "SysUtil.h"
-#include "Sink.h"
-#include "DataDir.h"
-#include "JsonSafe.h"
-#include "FileUtil.h"
-#include "Records.h"
+#include "common/Sink.h"
+#include "common/DataDir.h"
+#include "common/JsonSafe.h"
+#include "common/FileUtil.h"
+#include "common/Records.h"
 #include "Autostart.h"
-#include "Control.h"
-#include "Version.h"
-#include "Token.h"
+#include "common/Control.h"
+#include "common/Version.h"
+#include "common/Secret.h"
 #include "RemoteDesktop.h"
 
 #include <TrussC.h>
@@ -5938,7 +5938,7 @@ int cmdStart(const vector<string>& args) {
             } else {
                 cerr << "anchorbolt start: --server needs a token (no open mode).\n"
                         "  pair with a 6-digit code from the dashboard:  --pair <code>\n"
-                        "  or pass a token from `anchorbolt token agent new <id>`:  --token tc-..."
+                        "  or pass a token from `anchorbolt-server token agent new <id>`:  --token tc-..."
                      << endl;
                 return 1;
             }
@@ -6148,7 +6148,7 @@ int cmdStart(const vector<string>& args) {
         // start was given one; without the flag only a given one is used.
         // launchToken ("" = leave the environment alone) goes to the child.
         string launchToken;
-        if (opt.mcpToken && inheritedMcpToken.empty()) launchToken = token::mintSecret();
+        if (opt.mcpToken && inheritedMcpToken.empty()) launchToken = secret::mint();
         setAppMcpToken(launchToken.empty() ? inheritedMcpToken : launchToken);
         if (opt.mcpToken && !opt.noDisk) {
             if (fileutil::writeOwnerOnly(mcpTokenFile, appMcpToken() + "\n")) {

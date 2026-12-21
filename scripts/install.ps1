@@ -12,7 +12,8 @@
 #   1. checks for git, a Visual Studio C++ toolchain and ssh-keygen, and offers
 #      to install what is missing (winget / Windows optional feature)
 #   2. clones TrussC and builds trusscli            (skipped if trusscli is on PATH)
-#   3. clones anchorbolt and builds it with trusscli
+#   3. clones anchorbolt and builds its venue project (venue\) with trusscli;
+#      the fleet server (server\, anchorbolt-server) is not built
 #   4. adds both bin folders to your user Path
 #
 # Administrator rights are used only to install the toolchain in step 1; each
@@ -301,12 +302,20 @@ function Install-AnchorBolt {
             Note "this trusscli has no -j option; ANCHORBOLT_JOBS=$Jobs is ignored"
         }
     }
-    Invoke-Checked 'trusscli update' { & $TrussCli update -p $AbDir }
-    Invoke-Checked 'trusscli build' { & $TrussCli @buildArgs -p $AbDir }
+    # The venue project only (venue\); the fleet server (server\) is a separate
+    # project and is not built here.
+    $VenueDir = Join-Path $AbDir 'venue'
+    Invoke-Checked 'trusscli update' { & $TrussCli update -p $VenueDir }
+    Invoke-Checked 'trusscli build' { & $TrussCli @buildArgs -p $VenueDir }
 
-    $AbExe = Join-Path $AbDir 'bin\anchorbolt.exe'
+    $AbExe = Join-Path $VenueDir 'bin\anchorbolt.exe'
     if (-not (Test-Path $AbExe)) { Fail "anchorbolt was not built (expected $AbExe)" }
     $pathEntries += (Split-Path $AbExe)
+
+    # Before the split into venue\ and server\, the binary was <clone>\bin\anchorbolt.exe
+    # with that folder on the user Path. The checkout leaves the old binary
+    # (it is gitignored), so 'anchorbolt' would keep running it.
+    Remove-OldLayout $AbDir
 
     # --- 4. user Path -----------------------------------------------------------
     Add-UserPath $pathEntries
@@ -468,6 +477,45 @@ function Sync-Clone([string]$Dir, [string]$Repo, [string]$Ref, [string]$Name) {
 # EnvironmentVariable would write every entry back expanded). Setting and
 # removing a throwaway user variable through .NET afterwards sends the
 # "Environment changed" broadcast, so new terminals see the new Path.
+# The layout before venue\ and server\: <clone>\bin\anchorbolt.exe, its folder
+# on the user Path. Removes both. A binary that is running cannot be deleted:
+# then say what holds it and leave the rest of the install as it is.
+function Remove-OldLayout([string]$AbDir) {
+    $oldBin = Join-Path $AbDir 'bin'
+    $oldExe = Join-Path $oldBin 'anchorbolt.exe'
+    if (Test-Path -LiteralPath $oldExe) {
+        try {
+            Remove-Item -LiteralPath $oldExe -Force -ErrorAction Stop
+            Say "Removed the old binary $oldExe (now $AbDir\venue\bin\anchorbolt.exe)"
+        } catch {
+            Say "Could not remove the old binary $oldExe"
+            Note 'It is in use: an anchorbolt from the old install is still running (an'
+            Note "'anchorbolt start' in a console window, or one started by a task)."
+            Note 'Stop it (close that console, or end anchorbolt.exe in Task Manager), then'
+            Note "delete $oldExe by hand, or run this installer again."
+        }
+    }
+
+    # The old folder on the user Path (the registry value and this session).
+    $want = $oldBin.TrimEnd('\')
+    $key = Get-Item 'HKCU:\Environment'
+    if ($key.GetValueNames() -contains 'Path') {
+        $raw = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+        $kind = $key.GetValueKind('Path')
+        $entries = @($raw -split ';' | Where-Object { $_ })
+        $keep = @($entries | Where-Object {
+            [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ne $want })
+        if ($keep.Count -ne $entries.Count) {
+            New-ItemProperty -Path 'HKCU:\Environment' -Name 'Path' -Value ($keep -join ';') `
+                -PropertyType $kind -Force | Out-Null
+            [Environment]::SetEnvironmentVariable('ANCHORBOLT_PATH_BROADCAST', '1', 'User')
+            [Environment]::SetEnvironmentVariable('ANCHORBOLT_PATH_BROADCAST', $null, 'User')
+            Say "Removed the old folder from your user Path: $oldBin"
+        }
+    }
+    $env:Path = (@($env:Path -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ne $want }) -join ';')
+}
+
 function Add-UserPath([string[]]$Dirs) {
     $key = Get-Item 'HKCU:\Environment'
     $raw = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')

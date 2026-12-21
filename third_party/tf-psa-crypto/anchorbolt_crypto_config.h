@@ -1,5 +1,5 @@
-// TF-PSA-Crypto user config for anchorbolt (local.cmake passes it as
-// TF_PSA_CRYPTO_USER_CONFIG_FILE; it is read after the default config).
+// TF-PSA-Crypto user config for anchorbolt (common/anchorbolt.cmake passes it
+// as TF_PSA_CRYPTO_USER_CONFIG_FILE; it is read after the default config).
 // The E2E core uses only SHA-256, HMAC-SHA-256, AES-GCM and the RNG (CTR_DRBG
 // over AES, seeded from the OS). Everything else is switched off: less code
 // in the binary, and no persistent key store that could write files.

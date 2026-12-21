@@ -37,17 +37,17 @@ anchorbolt start -p myApp
 
 ## 2. ダッシュボードを足す
 
-到達できるマシン（同じマシン、自宅サーバー、VPS）で `anchorbolt serve` を動かします：
+到達できるマシン（同じマシン、自宅サーバー、VPS）で `anchorbolt-server serve` を動かします。フリートサーバーは別のバイナリ `anchorbolt-server` で、リポジトリの `server/` プロジェクトからビルドします（`cd server && trusscli update && trusscli build` で `server/bin/` にできます）。ステップ 11 の venue 用インストーラーがビルドするのは `venue/` プロジェクト（`anchorbolt`）だけです：
 
 ```bash
-anchorbolt serve --data ./anchorbolt-data
+anchorbolt-server serve --data ./anchorbolt-data
 # → fleet server on http://localhost:54722
 ```
 
 fleet への参加にはトークンが要ります——open mode は無いので、URL を知っているだけでは誰も入れません。このアプリ用に1つ発行します（id はここ＝サーバー側で決まります。アプリが自分で名乗ることはありません）：
 
 ```bash
-anchorbolt token agent new osaka-entrance --data ./anchorbolt-data
+anchorbolt-server token agent new osaka-entrance --data ./anchorbolt-data
 # → tc-... が一度だけ表示される
 ```
 
@@ -85,7 +85,7 @@ id はトークンから決まります——`--id` はありません。ター�
 
 ```bash
 # on the server
-anchorbolt token operator new toru --role admin --data ./anchorbolt-data
+anchorbolt-server token operator new toru --role admin --data ./anchorbolt-data
 # → op-... が一度だけ表示される。ダッシュボードのログインに貼り付ける。
 ```
 
@@ -112,7 +112,7 @@ anchorbolt token operator new toru --role admin --data ./anchorbolt-data
 クライアントに、**そのクライアントの**アプリだけが見えるログインを渡すには、**スコープ**を指定してオペレーターを作成します——グループ名または `app:<id>` エントリをカンマ区切りで並べたものです：
 
 ```bash
-anchorbolt token operator new gallery-client --role viewer --scope tokyo
+anchorbolt-server token operator new gallery-client --role viewer --scope tokyo
 ```
 
 これで `gallery-client` には tokyo グループだけが見え、それ以外のアプリはすべて（AI エンドポイント経由も含めて）404 になります。スコープを持たないオペレーターはすべてを見られます。
@@ -229,9 +229,9 @@ claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
 読み取りツールは直接実行されます。**変更を伴う呼び出し**——`restart_app`、`reboot_machine`、および `tc_get_*` 以外への `app_call`——はそうではなく、人間の承認を待つキューに入ります。承認／拒否は、ダッシュボードのヘッダーに現れる黄色い **`approvals N`** カプセルから、あるいはサーバーマシン上で行えます：
 
 ```bash
-anchorbolt approvals list
-anchorbolt approvals approve 3f      # id は一意なプレフィックスで十分
-anchorbolt approvals deny            # pending が1件だけなら id は省略可能
+anchorbolt-server approvals list
+anchorbolt-server approvals approve 3f      # id は一意なプレフィックスで十分
+anchorbolt-server approvals deny            # pending が1件だけなら id は省略可能
 ```
 
 `--data` は不要です——CLI が実行中の serve のデータディレクトリを自分で見つけます。pending のエントリは `--approval-ttl`（デフォルト 900 秒）を過ぎると失効します。待ち時間が割に合わない信頼できる LAN では、`serve --auto-approve` で従来の直接実行に戻せます。
@@ -257,7 +257,7 @@ anchorbolt approvals deny            # pending が1件だけなら id は省略�
 
 ログはデフォルトでプラットフォーム慣例の場所に出力されます（macOS では `~/Library/Logs/anchorbolt/<id>/`、Linux では `$XDG_STATE_HOME/anchorbolt/<id>/`、Windows では `%LOCALAPPDATA%\anchorbolt\<id>\`）——これは launchd/systemd 下で作業ディレクトリが `/` になっても問題ありません。`anchorbolt start` を launchd の plist か systemd のユニットで包めば完成です。AnchorBolt がアプリの面倒を見て、launchd/systemd が AnchorBolt の面倒を見ます。Linux のデスクトップなら、`anchorbolt autostart on` がそのユニットを書いてくれます（ステップ11）。
 
-すべてのフラグについては `anchorbolt --help` を実行してください。この裏側の設計については、[Architecture ドキュメント](ARCHITECTURE.ja.md)を読んでください。
+すべてのフラグについては `anchorbolt --help`（サーバー側は `anchorbolt-server --help`）を実行してください。この裏側の設計については、[Architecture ドキュメント](ARCHITECTURE.ja.md)を読んでください。
 
 ---
 
@@ -274,7 +274,7 @@ curl -fsSL https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/i
 wget -qO- https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/install.sh | bash
 ```
 
-すべてホームディレクトリ内でソースからビルドされます：TrussC と `trusscli`（PATH 上にすでに `trusscli` があればスキップ）、そして AnchorBolt 本体を `~/.local/share/anchorbolt` に置き、`anchorbolt` と `trusscli` を `~/.local/bin` にリンクします。sudo は足りないシステムパッケージ（git、コンパイラ、`ssh-keygen`、TrussC の開発用ライブラリ）のインストールにだけ使われ、その前にスクリプトが確認を求めます。質問と sudo のパスワード入力はターミナルから読むので、上のようにパイプで渡す形でも使えます。すべての質問に yes で答えるには、`bash` の代わりに `bash -s -- -y` で実行します。
+すべてホームディレクトリ内でソースからビルドされます：TrussC と `trusscli`（PATH 上にすでに `trusscli` があればスキップ）、そして AnchorBolt の venue 側のバイナリ `anchorbolt`（フリートサーバーの `anchorbolt-server` はビルドしません）を `~/.local/share/anchorbolt` に置き、`anchorbolt` と `trusscli` を `~/.local/bin` にリンクします。sudo は足りないシステムパッケージ（git、コンパイラ、`ssh-keygen`、TrussC の開発用ライブラリ）のインストールにだけ使われ、その前にスクリプトが確認を求めます。質問と sudo のパスワード入力はターミナルから読むので、上のようにパイプで渡す形でも使えます。すべての質問に yes で答えるには、`bash` の代わりに `bash -s -- -y` で実行します。
 
 最後に、スクリプトを起動したシェルの `PATH` を確認します。そこに `~/.local/bin` が無ければ——ログイン時にそのディレクトリが無かったユーザー、たとえば作ったばかりのユーザー——そう表示し、`Next:` の行の先頭にそのシェル用の `export PATH="$HOME/.local/bin:$PATH"` を入れます。Ubuntu では、ディレクトリができていれば次のログインから `~/.profile` が `~/.local/bin` を PATH に加えます。ターミナルのウィンドウを新しく開くだけでは新しいログインになりません。
 
@@ -386,7 +386,7 @@ Linux では、エントリは systemd のユーザーユニット（`~/.config/
 1. AnchorBolt を止め、自動起動のエントリを削除し（`anchorbolt autostart off -p myApp`。自分で作った systemd のユニットがあればそれも）、アプリのフォルダを削除する。
 2. `anchorbolt kiosk undo` でデスクトップの設定を元に戻す（`kiosk` で有効にした自動ログインもこれで無効になる。設定画面で有効にした場合は手で無効にする）。
 3. リポジトリの設定から Deploy key を削除する。
-4. ダッシュボード（歯車アイコン →**Apps** タブ → その行の revoke ボタン）、またはサーバー上で `anchorbolt token agent revoke <app-id>` を実行して、アプリのトークンを失効させる。
+4. ダッシュボード（歯車アイコン →**Apps** タブ → その行の revoke ボタン）、またはサーバー上で `anchorbolt-server token agent revoke <app-id>` を実行して、アプリのトークンを失効させる。
 5. `anchorbolt where` が表示する state ディレクトリ（デフォルトは `~/.local/state/anchorbolt`）を削除する。インストーラーを使った場合は、`~/.local/share/anchorbolt`、`~/.local/bin` 内の `anchorbolt` と `trusscli` のリンク、TrussC のキャッシュ `~/.trussc` と `~/.cache/trusscli` も削除する。最初の SSH クローンでリポジトリのホストが `~/.ssh/known_hosts` に追加されている点にも注意。 Windows では、インストーラーが置いたものは `%USERPROFILE%\anchorbolt`、ユーザーの `Path` に追加した2つのエントリー、`%USERPROFILE%\.trussc` です。
 
 これらの手順で消えるのは、AnchorBolt と deploy が決まった場所に置いたものです。アプリが別の場所に書いたファイル、シェルの履歴、システムログは対象外です。完全に保証するには OS の再インストールが必要です。
@@ -403,6 +403,6 @@ Linux では、エントリは systemd のユーザーユニット（`~/.config/
 - **自前の server を使うなら、** *手元の* RustDesk の client にも同じ server を設定します（Settings → Network → ID server、Relay server、Key）。link には ID しか入らないので、手元の client は自分に設定された server で繋ぎます。自前の server では venue の `api-server` も設定してください。空か平文の `http://` なら欄に注意が出ます。
 - **いつもと違って password を聞かれたら、繋がずに確かめる。** 普段は聞かれない password を聞かれたら、まず venue の人と ID を確かめてください。ID は変わる事があり（同じ disk image から作ったマシンは RustDesk の ID が変わる）、変わるたびにアプリの event 一覧に `remote-desktop` として残ります。
 
-dashboard に ID と link を出したくなければ `anchorbolt serve --remote-desktop-links off`（既定は `on`）。
+dashboard に ID と link を出したくなければ `anchorbolt-server serve --remote-desktop-links off`（既定は `on`）。
 
 **Description。** アプリの詳細ビューに **description** が、wall には server 全体の1つ（「about this server」）があります。平文で2000文字まで。マシンの場所、venue の連絡先、使っている remote desktop の tool などを書きます。operator と admin が **Edit** で書き換えられ、そのアプリが見える人は全員（viewer と share link を含む）読めるので、**password は書かないでください**。変更は誰が変えたかと一緒に event 一覧に残ります。

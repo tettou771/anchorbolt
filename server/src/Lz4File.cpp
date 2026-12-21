@@ -1,5 +1,5 @@
 #include "Lz4File.h"
-#include "FileUtil.h"
+#include "common/FileUtil.h"
 
 #include <TrussC.h>
 #include <tc/utils/tcCompress.h>

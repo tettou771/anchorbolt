@@ -58,16 +58,18 @@ and notification parts work for any program you can launch.
 
 ## One tool, two roles
 
-AnchorBolt is a single binary. On the **venue machine** you run the supervisor;
-on **your server** you run the fleet dashboard. Both ends of the protocol live
-in the same codebase, so they can never drift out of sync.
+AnchorBolt builds two binaries from one repository (two TrussC projects). On the **venue machine**
+you run `anchorbolt`, the supervisor; on **your server** you run
+`anchorbolt-server`, the fleet dashboard. Both ends of the protocol live in the
+same codebase, so they can never drift out of sync. Each binary refuses the
+other's commands and names the right one.
 
 ```bash
 # on the venue machine — supervise the app, phone home
 anchorbolt start -p myApp --server https://ops.example.com
 
 # on your server — the dashboard everyone looks at
-anchorbolt serve
+anchorbolt-server serve
 
 # on a fresh venue machine — clone + build the app from its repository
 anchorbolt deploy git@github.com:you/myApp.git
@@ -88,7 +90,7 @@ step is copy-pasteable.
 
 ```bash
 # the 30-second taste (two terminals on one machine)
-anchorbolt serve                       # open http://localhost:54722/
+anchorbolt-server serve                       # open http://localhost:54722/
 anchorbolt start -p myApp --server http://localhost:54722
 ```
 
@@ -117,7 +119,20 @@ entries) for the full settled design.
 A standard TrussC project. Requires a TrussC core with `tc_get_health` /
 `tc_get_screenshot` / `TRUSSC_LOG_FILE` (v0.7.0+).
 
+The repository holds two TrussC projects, built separately:
+
+| Project | Binary | Commands |
+|---|---|---|
+| `venue/` | `venue/bin/anchorbolt` | `start`, `deploy`, `autostart`, `kiosk`, `where` |
+| `server/` | `server/bin/anchorbolt-server` | `serve`, `token`, `approvals`, `where` |
+
 ```bash
-trusscli update   # regenerate CMakeLists/CMakePresets (they are gitignored)
+cd venue                # or: cd server
+trusscli update         # regenerate CMakeLists/CMakePresets (they are gitignored)
 trusscli build
 ```
+
+Both use `common/` (shared sources and `anchorbolt.cmake`, which each
+project's `local.cmake` includes: the shared sources, the E2E crypto
+libraries, the Windows console subsystem) and `third_party/`. The venue
+installers (`scripts/install.sh`, `scripts/install.ps1`) build `venue/` only.

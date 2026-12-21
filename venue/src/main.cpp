@@ -1,62 +1,25 @@
 // =============================================================================
-// anchorbolt — TrussC installation ops tool
-//   start: venue-side supervisor (spawn app, watchdog, thumbnails, notifications)
-//   serve: fleet server (dashboard, storage, command channel)
-// One binary, both ends of the protocol. Uses TrussC as a library (no window).
+// anchorbolt — TrussC installation ops tool, venue side
+//   start: supervisor (spawn app, watchdog, thumbnails, notifications)
+//   deploy / autostart / kiosk / where: set a venue machine up
+// The fleet server is the other binary, anchorbolt-server (server/src/main.cpp).
+// Uses TrussC as a library (no window).
 // =============================================================================
 
 #include <TrussC.h>
 #include "Start.h"
-#include "Serve.h"
-#include "Token.h"
 #include "Deploy.h"
 #include "Autostart.h"
 #include "Kiosk.h"
-#include "Version.h"
-#include "E2E.h"
+#include "common/Cli.h"
+#include "common/E2E.h"
 
 #include <algorithm>
 #include <iostream>
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 using namespace std;
-
-#ifdef _WIN32
-// Our output is UTF-8 (paths, app names, the app's own log lines). A console
-// on a legacy code page (932 on Japanese Windows) would show it garbled, so
-// while anchorbolt runs in a console its output code page is UTF-8; the
-// previous one comes back at exit (a normal return or exit(), not a kill).
-// Pipes and files are untouched: CLI text itself is kept ASCII for them.
-namespace {
-struct ConsoleUtf8 {
-    UINT prev = 0;   // 0 = nothing to restore
-    ConsoleUtf8() {
-        auto isConsole = [](DWORD which) {
-            HANDLE h = GetStdHandle(which);
-            DWORD mode = 0;
-            return h && h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode);
-        };
-        if (!isConsole(STD_OUTPUT_HANDLE) && !isConsole(STD_ERROR_HANDLE)) return;
-        UINT cp = GetConsoleOutputCP();
-        if (cp != 0 && cp != CP_UTF8 && SetConsoleOutputCP(CP_UTF8)) prev = cp;
-    }
-    ~ConsoleUtf8() {
-        if (prev) SetConsoleOutputCP(prev);
-    }
-};
-}  // namespace
-#endif
 
 // Short help by default; the full reference is behind --help --verbose so the
 // everyday flags aren't buried under watchdog/thumbnail/notify/update tuning.
@@ -64,7 +27,7 @@ static void printHelp(bool verbose) {
     // Venue-machine commands, shared by both help levels.
     const string kiosk = kKioskCommand;
     const string machine =
-        "  anchorbolt deploy <repo-url> [dir]       clone + build an app on this machine (venue)\n"
+        "  anchorbolt deploy <repo-url> [dir]       clone + build an app on this machine\n"
         "  anchorbolt autostart on|off|status [-p <dir>]\n"
         "                                           start the app's supervisor at desktop login\n"
         "  anchorbolt " + kiosk + " [status|undo]" + string(kiosk.size() < 15 ? 16 - kiosk.size() : 1, ' ') +
@@ -73,12 +36,10 @@ static void printHelp(bool verbose) {
         "  anchorbolt where                         list what anchorbolt keeps on this machine\n";
     if (!verbose) {
         cout <<
-            "AnchorBolt - TrussC installation ops tool (command: anchorbolt)\n"
+            "AnchorBolt - TrussC installation ops tool, venue side (command: anchorbolt)\n"
             "\n"
             "USAGE\n"
-            "  anchorbolt start [-p <path>] [options]   supervise an app on this machine (venue)\n"
-            "  anchorbolt serve [options]               fleet server: dashboard + ingest + control\n"
-            "  anchorbolt token agent|operator ...      mint/revoke tokens (server side)\n"
+            "  anchorbolt start [-p <path>] [options]   supervise an app on this machine\n"
             << machine <<
             "\n"
             "COMMON START OPTIONS\n"
@@ -91,31 +52,22 @@ static void printHelp(bool verbose) {
             "  --config <file>    JSON config, comments allowed (auto-loads ./anchorbolt.json)\n"
             "  --generate-config  print a commented config template to stdout and exit\n"
             "\n"
-            "COMMON SERVE OPTIONS\n"
-            "  --data <dir>       storage directory (default ./anchorbolt-data)\n"
-            "  --port <n>         HTTP port (default 54722)\n"
-            "\n"
-            "  anchorbolt approvals [list|approve [id]|deny [id]]   decide queued AI calls\n"
+            "The fleet server (serve, token, approvals) is the separate binary anchorbolt-server.\n"
             "\n"
             "Run 'anchorbolt --help --verbose' for every option (watchdog, thumbnails,\n"
-            "remote update, command-channel routing over a tunnel, webhook notifications, ...).\n";
+            "remote update, webhook notifications, ...).\n";
         return;
     }
     cout <<
-        "AnchorBolt - TrussC installation ops tool (command: anchorbolt)\n"
+        "AnchorBolt - TrussC installation ops tool, venue side (command: anchorbolt)\n"
         "\n"
         "USAGE\n"
         "  anchorbolt start [-p <path>] [options] [-- app-args...]\n"
-        "                                            venue-side supervisor for an app on this machine\n"
-        "  anchorbolt serve [options]                fleet server: dashboard + ingest + command channel\n"
-        "  anchorbolt token agent new|revoke <app-id>      [--data <dir>]\n"
-        "  anchorbolt token operator new <name> --role viewer|operator|admin [--scope a,app:b]\n"
-        "  anchorbolt token operator revoke <name>\n"
-        "  anchorbolt token renew <name>             re-mint an operator's token, keeping its\n"
-        "                                            role + scope (recovery / rotation)\n"
-        "  anchorbolt token list                     mint/revoke tokens (server side)\n"
+        "                                            supervisor for an app on this machine\n"
         << machine <<
         "  Each of deploy / autostart / " << kiosk << " has its own --help.\n"
+        "  The fleet server (serve, token, approvals) is the separate binary\n"
+        "  anchorbolt-server; see 'anchorbolt-server --help'.\n"
         "\n"
         "START OPTIONS  (flags > ANCHORBOLT_TOKEN env > config file > defaults)\n"
         "  -p <path>          app to supervise: project dir, .app bundle, or binary (default: cwd)\n"
@@ -219,82 +171,11 @@ static void printHelp(bool verbose) {
         "                     'mcp-token' next to anchorbolt.token.json (removed on\n"
         "                     exit; not written with --no-disk). A TRUSSC_MCP_TOKEN\n"
         "                     already set in start's environment is used instead of a\n"
-        "                     random one (with or without this flag).\n"
-        "\n"
-        "SERVE OPTIONS\n"
-        "  --port <n>         HTTP port (default 54722 - 'truss' on the number row)\n"
-        "  --data <dir>       storage directory for heartbeats/thumbnails\n"
-        "                     (default ./anchorbolt-data)\n"
-        "  --keep-days <n>    delete stored logs/heartbeats/images older than this\n"
-        "                     (default 90; 0 = keep forever). Independent of the\n"
-        "                     app-side --log-keep. Thumbnails older than 24h are\n"
-        "                     additionally thinned to one per hour; daily JSONL\n"
-        "                     older than 24h is stored as .jsonl.lz4 (lz4cat).\n"
-        "  --auto-approve     execute mutating /mcp calls (restart_app, reboot_machine,\n"
-        "                     mutating app_call) immediately. Default: they queue for human\n"
-        "                     approval - dashboard Approvals badge, or on this machine\n"
-        "                     'anchorbolt approvals list|approve [id]|deny [id]'\n"
-        "                     (unique id prefixes ok; id optional when one pending).\n"
-        "  --approval-ttl <sec>  pending approvals expire after this (default 900)\n"
-        "  --offline-after <sec> silence from the venue before an app counts as\n"
-        "                     offline - fires the offline notification AND turns the\n"
-        "                     wall dot red, one threshold (default 60)\n"
-        "  --notify-within <sec>  notify an event only if it happened at most this long\n"
-        "                     ago; older ones (resent after a gap) are stored, and one\n"
-        "                     summary per resend burst is sent instead (default 600)\n"
-        "  --bind <addr>      IPv4 address to listen on, for both the HTTP port and the\n"
-        "                     command channel (default: all interfaces). E.g. 127.0.0.1\n"
-        "                     behind a reverse proxy on the same machine.\n"
-        "  --require-auth     never run with an open dashboard: with no operators\n"
-        "                     registered every call that needs a role is refused until\n"
-        "                     one is created ('anchorbolt token operator new <name>\n"
-        "                     --role admin'). Without this flag a data dir that has no\n"
-        "                     operators.json is open (the bootstrap state). An\n"
-        "                     operators.json that exists but cannot be read always\n"
-        "                     denies access.\n"
-        "  --threads <n>      HTTP worker threads kept running (default 8, any machine).\n"
-        "                     Under load the pool grows to 4x this; the extra threads\n"
-        "                     exit when idle. Raise it for a server with many open\n"
-        "                     dashboards or many venues per box.\n"
-        "  --live-max-width <px>  widest live view frame, 320-3840 (default 1920).\n"
-        "                     Below it each venue steps width and JPEG quality down\n"
-        "                     and up by its upload speed, and each browser by its\n"
-        "                     download speed and the size it shows the frame at.\n"
-        "                     The live modes cap it further: Speed at 1280, Balanced\n"
-        "                     (the default) at 1920; Detail keeps only a width given\n"
-        "                     here, else sends the app's window at its own size.\n"
-        "  --live-idle-minutes <n>  a dashboard with no input (mouse, key, scroll,\n"
-        "                     touch) for this long stops its live view and shows\n"
-        "                     'Paused'; a click resumes it. 1-60 (default 5).\n"
-        "  --allow-commands <groups>  the commands this server sends to venues,\n"
-        "                     comma-separated: restart, live (live view), update\n"
-        "                     (update + roll back), call (the app's own MCP tools),\n"
-        "                     reboot (the venue machine); 'none' for no commands.\n"
-        "                     Default: all. Others are refused here with a message and\n"
-        "                     the dashboard hides them. E.g. a shared hosting box:\n"
-        "                     --allow-commands restart (no live)\n"
-        "\n"
-        "  Fleet-wide notifications: <data>/sinks.json (edited on the dashboard's\n"
-        "  Notify tab; same engine + presets as the venue-side 'sinks' config, plus\n"
-        "  per-sink 'scope' [groups / app:<id>] and serve-only events approval /\n"
-        "  offline / online).\n";
-}
-
-// True when a subcommand's own args ask for help. Stops at "--": what follows
-// belongs to the supervised app (start).
-static bool wantsHelp(const vector<string>& args) {
-    for (size_t i = 1; i < args.size(); ++i) {
-        if (args[i] == "--") break;
-        if (args[i] == "-h" || args[i] == "--help") return true;
-    }
-    return false;
+        "                     random one (with or without this flag).\n";
 }
 
 int main(int argc, char* argv[]) {
-#ifdef _WIN32
-    // Static: its destructor also runs on exit() from deeper in a command.
-    static ConsoleUtf8 consoleUtf8;
-#endif
+    cli::useUtf8Console();
     vector<string> args(argv + 1, argv + argc);
 
     if (args.empty()) {
@@ -302,54 +183,33 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     const string& cmd = args[0];
-    if (cmd == "-h" || cmd == "--help" || cmd == "help" || cmd == "--help-all") {
-        bool verbose = cmd == "--help-all" ||
-                       any_of(args.begin(), args.end(),
-                              [](const string& a) { return a == "--verbose" || a == "-v"; });
+    bool verbose = false;
+    if (cli::isHelpRequest(args, &verbose)) {
         printHelp(verbose);
         return 0;
     }
-    if (cmd == "-v" || cmd == "--version" || cmd == "version") {
-        cout << "AnchorBolt " << kAnchorboltVersion
-             << " (TrussC " << tc::getVersion() << ")" << endl;
+    if (cli::isVersionRequest(cmd)) {
+        cli::printVersion();
         return 0;
     }
-    // start and serve have no usage text of their own; their options are in
-    // the top-level help (--verbose for the full list).
-    if ((cmd == "start" || cmd == "serve") && wantsHelp(args)) {
+    // start has no usage text of its own; its options are in the top-level
+    // help (--verbose for the full list).
+    if (cmd == "start" && cli::wantsHelp(args)) {
         printHelp(any_of(args.begin(), args.end(),
                          [](const string& a) { return a == "--verbose"; }));
         return 0;
     }
-    if (cmd == "start") {
-        return cmdStart(vector<string>(args.begin() + 1, args.end()));
-    }
-    if (cmd == "serve") {
-        return cmdServe(vector<string>(args.begin() + 1, args.end()));
-    }
-    if (cmd == "token") {
-        return cmdToken(vector<string>(args.begin() + 1, args.end()));
-    }
-    if (cmd == "approvals") {
-        return cmdApprovals(vector<string>(args.begin() + 1, args.end()));
-    }
-    if (cmd == "deploy") {
-        return cmdDeploy(vector<string>(args.begin() + 1, args.end()));
-    }
-    if (cmd == "autostart") {
-        return cmdAutostart(vector<string>(args.begin() + 1, args.end()));
-    }
-    if (cmd == kKioskCommand) {
-        return cmdKiosk(vector<string>(args.begin() + 1, args.end()));
-    }
-    if (cmd == "where") {
-        return cmdWhere(vector<string>(args.begin() + 1, args.end()));
-    }
+    vector<string> rest(args.begin() + 1, args.end());
+    if (cmd == "start") return cmdStart(rest);
+    if (cmd == "deploy") return cmdDeploy(rest);
+    if (cmd == "autostart") return cmdAutostart(rest);
+    if (cmd == kKioskCommand) return cmdKiosk(rest);
+    if (cmd == "where") return cmdWhere(rest);
     // Not in the help: the E2E core's known-answer and negative tests
     // (scripts/dev/e2e-smoke.sh).
-    if (cmd == "e2e-selftest") {
-        return e2e::cmdSelftest(vector<string>(args.begin() + 1, args.end()));
-    }
+    if (cmd == "e2e-selftest") return e2e::cmdSelftest(rest);
+    int rc = cli::rejectOtherBinary(false, cmd);
+    if (rc >= 0) return rc;
 
     cerr << "anchorbolt: unknown command '" << cmd << "'\n" << endl;
     printHelp(false);

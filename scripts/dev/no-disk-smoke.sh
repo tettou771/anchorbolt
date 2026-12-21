@@ -2,7 +2,7 @@
 # No-disk smoke test (Linux): `anchorbolt start --no-disk` supervises a tiny
 # fake TrussC app (health, screenshots, alerts over MCP; its log goes to
 # stdout, since in this mode it gets no TRUSSC_LOG_FILE) and sends to a local
-# fleet server (`anchorbolt serve`). Checks:
+# fleet server (`anchorbolt-server serve`). Checks:
 #   a. the venue writes nothing but the allowed one-time files (lock files,
 #      the paired identity), and nothing at all once it runs
 #   b. heartbeats, app and supervisor log lines, an event and thumbnails
@@ -30,6 +30,13 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+# The fleet server is its own project and binary: this repository's
+# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
+SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+if [ ! -x "$SBIN" ]; then
+    echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
+    exit 2
+fi
 for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
@@ -148,7 +155,7 @@ export APP_PIDFILE=$T/app.pid APP_ALERTFILE=$T/alert
 
 start_serve() {
     # Its own state dir: serve's pointer file must not count as a venue write.
-    XDG_STATE_HOME=$T/serve-state "$BIN" serve --data "$DATA" --port "$PORT" \
+    XDG_STATE_HOME=$T/serve-state "$SBIN" serve --data "$DATA" --port "$PORT" \
         --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!
     for _ in $(seq 50); do
@@ -329,10 +336,10 @@ rss_kb() { awk '/^VmRSS/ {print $2}' "/proc/$1/status" 2>/dev/null || echo 0; }
 
 # ---------------------------------------------------------------------------
 log "temp dir $T, serve port $PORT"
-TOKEN=$("$BIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
-TTOKEN=$("$BIN" token agent new tiny --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
-NTOKEN=$("$BIN" token agent new normal --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
-OTOKEN=$("$BIN" token agent new orphan --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+TTOKEN=$("$SBIN" token agent new tiny --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+NTOKEN=$("$SBIN" token agent new normal --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+OTOKEN=$("$SBIN" token agent new orphan --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] && [ -n "$TTOKEN" ] && [ -n "$NTOKEN" ] || { echo "token minting failed" >&2; exit 1; }
 start_serve
 

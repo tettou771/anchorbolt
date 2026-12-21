@@ -2,7 +2,7 @@
 # History compression smoke test (Linux).
 #
 # Fabricates daily heartbeat / log / alert files in a fresh server data dir
-# and lets the retention pass that `anchorbolt serve` runs at startup
+# and lets the retention pass that `anchorbolt-server serve` runs at startup
 # compress the old ones to <name>.jsonl.lz4:
 #   1. Days older than yesterday become .lz4 (plain removed); today's and
 #      yesterday's files are untouched; liblz4's frame decoder (python ctypes,
@@ -29,6 +29,13 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+# The fleet server is its own project and binary: this repository's
+# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
+SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+if [ ! -x "$SBIN" ]; then
+    echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
+    exit 2
+fi
 for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
@@ -71,7 +78,7 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 start_serve() {  # extra args
-    "$BIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
+    "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!
     for _ in $(seq 50); do
         curl -s -o /dev/null "$URL/" && return 0
@@ -200,7 +207,7 @@ log "temp dir $T, serve port $PORT, binary $BIN"
 # First start on an empty data dir lays it out; then find the app's folder.
 start_serve
 stop_serve
-TOKEN=$("$BIN" token agent new $APP --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+TOKEN=$("$SBIN" token agent new $APP --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
 if [ -d "$DATA/config" ]; then AD=$DATA/apps/$APP; else AD=$DATA/$APP; fi
 mkdir -p "$AD" "$T/orig"

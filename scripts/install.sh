@@ -8,7 +8,8 @@
 # Builds everything from source in your home directory:
 #   1. checks for git / curl / a C++ compiler and offers to install what is missing
 #   2. clones TrussC and builds trusscli            (skipped if trusscli is on PATH)
-#   3. clones anchorbolt and builds it with trusscli
+#   3. clones anchorbolt and builds its venue project (venue/) with trusscli;
+#      the fleet server (server/, anchorbolt-server) is not built
 #   4. links both commands into ~/.local/bin
 #
 # sudo is used only to install system packages. Pass -y (or ANCHORBOLT_YES=1)
@@ -130,12 +131,69 @@ else
     git clone --depth 1 --branch "$AB_REF" "$AB_REPO" "$AB_DIR"
 fi
 
+# The venue project only (venue/); the fleet server (server/) is a separate
+# project and is not built here.
 say "Building anchorbolt"
-trusscli update -p "$AB_DIR"
-trusscli build --release --yes -p "$AB_DIR"   # same flags as remote update
+trusscli update -p "$AB_DIR/venue"
+trusscli build --release --yes -p "$AB_DIR/venue"   # same flags as remote update
 
-[ -x "$AB_DIR/bin/anchorbolt" ] || fail "anchorbolt was not built (expected $AB_DIR/bin/anchorbolt)"
-ln -sf "$AB_DIR/bin/anchorbolt" "$BIN_DIR/anchorbolt"
+AB_EXE="$AB_DIR/venue/bin/anchorbolt"
+[ -x "$AB_EXE" ] || fail "anchorbolt was not built (expected $AB_EXE)"
+ln -sf "$AB_EXE" "$BIN_DIR/anchorbolt"
+
+# Before the split into venue/ and server/, the binary was $AB_DIR/bin/anchorbolt.
+# The checkout leaves it (it is gitignored), and 'anchorbolt autostart on'
+# wrote its absolute path into the login entries, so they would keep starting
+# the old binary. Point those entries at the new one, then remove the old file.
+OLD_EXE="$AB_DIR/bin/anchorbolt"
+if [ -e "$OLD_EXE" ]; then
+    CFG="${XDG_CONFIG_HOME:-$HOME/.config}"
+    rewritten=0
+    stale=0
+    for entry in "$CFG"/systemd/user/anchorbolt-*.service "$CFG"/autostart/anchorbolt-*.desktop; do
+        [ -f "$entry" ] || continue
+        grep -qF "$OLD_EXE" "$entry" || continue
+        # A literal replacement of the path in ExecStart= / Exec=; the rest
+        # (working dir, PATH, restart policy) stays as 'autostart on' wrote it.
+        # A path written with escapes (it held a space, %, $ or a quote) does
+        # not match: then the entry is left alone and reported below.
+        if OLD="$OLD_EXE" NEW="$AB_EXE" awk '{
+                line = $0
+                if (line ~ /^(ExecStart|Exec)=/) {
+                    i = index(line, ENVIRON["OLD"])
+                    if (i) line = substr(line, 1, i - 1) ENVIRON["NEW"] substr(line, i + length(ENVIRON["OLD"]))
+                }
+                print line
+            }' "$entry" > "$entry.tmp" && ! grep -qF "$OLD_EXE" "$entry.tmp"; then
+            mv "$entry.tmp" "$entry"
+            say "Autostart entry now starts $AB_EXE: $entry"
+            rewritten=1
+        else
+            rm -f "${entry:?}.tmp"
+            stale=1
+            app="$(sed -n 's/^X-AnchorBolt-App=//p' "$entry" | head -n 1)"
+            say "Autostart entry still starts the old binary: $entry"
+            echo "Register it again with the new one:"
+            flag=""
+            case "$entry" in *.desktop) flag=" --desktop-file" ;; esac
+            echo "  $AB_EXE autostart on -p '${app:-<app dir>}'$flag"
+        fi
+    done
+    if [ "$rewritten" = "1" ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl --user daemon-reload 2>/dev/null || true
+    fi
+    if [ "$stale" = "1" ]; then
+        # Kept so that entry still starts something at the next login.
+        say "Kept the old binary $OLD_EXE until the entry above is registered again"
+    else
+        rm -f "${OLD_EXE:?}"
+        say "Removed the old binary $OLD_EXE"
+    fi
+    if [ "$rewritten" = "1" ]; then
+        echo "A supervisor started by these entries before now still runs the old binary"
+        echo "until the next login (or: systemctl --user restart <unit>)."
+    fi
+fi
 
 # --- 4. done ------------------------------------------------------------------
 say "Installed: $("$BIN_DIR/anchorbolt" --version)"

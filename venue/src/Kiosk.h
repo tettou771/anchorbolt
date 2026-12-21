@@ -4,8 +4,7 @@
 #include <string>
 #include <vector>
 
-// The command name in one place (help texts and hints are built from it).
-inline constexpr const char* kKioskCommand = "kiosk";
+#include "common/Cli.h"  // kKioskCommand
 
 // `anchorbolt kiosk [--yes | --items a,b] | status | undo` — set an Ubuntu
 // desktop up for unattended exhibition use (no update or crash popups, no

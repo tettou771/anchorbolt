@@ -37,6 +37,13 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+# The fleet server is its own project and binary: this repository's
+# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
+SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+if [ ! -x "$SBIN" ]; then
+    echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
+    exit 2
+fi
 for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
@@ -179,7 +186,7 @@ if command -v inotifywait >/dev/null; then
 fi
 
 start_serve() {  # extra serve args
-    "$BIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
+    "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!
     for _ in $(seq 50); do
         curl -s -o /dev/null "$URL/" && return 0
@@ -218,12 +225,12 @@ login() {  # $1 = jar, $2 = operator token
 
 # ---------------------------------------------------------------------------
 log "temp dir $T, serve port $PORT, binary $BIN"
-TOKEN=$("$BIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
-"$BIN" token agent new other --data "$DATA" > /dev/null
-OP=$("$BIN" token operator new opa --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
-VW=$("$BIN" token operator new vw --role viewer --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
-SC=$("$BIN" token operator new narrow --role operator --scope app:smoke --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+"$SBIN" token agent new other --data "$DATA" > /dev/null
+OP=$("$SBIN" token operator new opa --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+VW=$("$SBIN" token operator new vw --role viewer --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+SC=$("$SBIN" token operator new narrow --role operator --scope app:smoke --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
 start_serve
 login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"; login "$JAR_SC" "$SC"
 
@@ -410,7 +417,7 @@ start_serve
 login "$JAR_OP" "$OP"
 check "d. back on: the report (kept across the restart) shows again" wait_rd rustdesk '.id == "222333444"'
 check "d. bad --remote-desktop-links value is refused" \
-    eval '! timeout 5 "$BIN" serve --data "$T/other" --port $((PORT + 1)) --bind 127.0.0.1 --remote-desktop-links maybe > "$T/bad.log" 2>&1 && grep -q "needs on or off" "$T/bad.log"'
+    eval '! timeout 5 "$SBIN" serve --data "$T/other" --port $((PORT + 1)) --bind 127.0.0.1 --remote-desktop-links maybe > "$T/bad.log" 2>&1 && grep -q "needs on or off" "$T/bad.log"'
 
 log "h. the tools' cwd"
 SCANTMP=$XDG_STATE_HOME/anchorbolt/smoke/tmp

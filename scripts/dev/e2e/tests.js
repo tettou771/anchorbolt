@@ -1,5 +1,5 @@
 // Browser half of scripts/dev/e2e-smoke.sh: runs inside headless Chrome next
-// to src/dashboard/e2e.js; run.mjs calls these over CDP. Each returns
+// to server/dashboard/e2e.js; run.mjs calls these over CDP. Each returns
 // {checks, failures: [...], notes: [...], ...data}.
 (function () {
   'use strict';

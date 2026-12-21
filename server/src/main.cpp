@@ -1,0 +1,185 @@
+// =============================================================================
+// anchorbolt-server — TrussC installation ops tool, fleet server side
+//   serve: dashboard, storage, command channel
+//   token / approvals: the server machine's CLI over the same data directory
+// The venue side is the other binary, anchorbolt (venue/src/main.cpp).
+// Uses TrussC as a library (no window).
+// =============================================================================
+
+#include <TrussC.h>
+#include "Serve.h"
+#include "Token.h"
+#include "common/Cli.h"
+#include "common/DataDir.h"
+#include "common/E2E.h"
+
+#include <algorithm>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <vector>
+
+using namespace std;
+namespace fs = std::filesystem;
+
+// Short help by default; the full reference is behind --help --verbose.
+static void printHelp(bool verbose) {
+    if (!verbose) {
+        cout <<
+            "AnchorBolt - TrussC installation ops tool, fleet server (command: anchorbolt-server)\n"
+            "\n"
+            "USAGE\n"
+            "  anchorbolt-server serve [options]          dashboard + ingest + control\n"
+            "  anchorbolt-server token agent|operator ... mint/revoke tokens\n"
+            "  anchorbolt-server approvals [list|approve [id]|deny [id]]\n"
+            "                                             decide queued AI calls\n"
+            "  anchorbolt-server where                    list what anchorbolt keeps on this machine\n"
+            "\n"
+            "COMMON SERVE OPTIONS\n"
+            "  --data <dir>       storage directory (default ./anchorbolt-data)\n"
+            "  --port <n>         HTTP port (default 54722)\n"
+            "\n"
+            "The venue side (start, deploy, autostart, " << kKioskCommand << ") is the separate binary anchorbolt.\n"
+            "\n"
+            "Run 'anchorbolt-server --help --verbose' for every option (retention, approvals,\n"
+            "authentication, threads, live view, command groups, ...).\n";
+        return;
+    }
+    cout <<
+        "AnchorBolt - TrussC installation ops tool, fleet server (command: anchorbolt-server)\n"
+        "\n"
+        "USAGE\n"
+        "  anchorbolt-server serve [options]          fleet server: dashboard + ingest + command channel\n"
+        "  anchorbolt-server token agent new|revoke <app-id>      [--data <dir>]\n"
+        "  anchorbolt-server token operator new <name> --role viewer|operator|admin [--scope a,app:b]\n"
+        "  anchorbolt-server token operator revoke <name>\n"
+        "  anchorbolt-server token renew <name>       re-mint an operator's token, keeping its\n"
+        "                                             role + scope (recovery / rotation)\n"
+        "  anchorbolt-server token list               mint/revoke tokens\n"
+        "  anchorbolt-server approvals [list|approve [id]|deny [id]] [--data <dir>]\n"
+        "  anchorbolt-server where                    list what anchorbolt keeps on this machine\n"
+        "  The venue side (start, deploy, autostart, " << kKioskCommand << ") is the separate binary\n"
+        "  anchorbolt; see 'anchorbolt --help'.\n"
+        "\n"
+        "SERVE OPTIONS\n"
+        "  --port <n>         HTTP port (default 54722 - 'truss' on the number row)\n"
+        "  --data <dir>       storage directory for heartbeats/thumbnails\n"
+        "                     (default ./anchorbolt-data)\n"
+        "  --keep-days <n>    delete stored logs/heartbeats/images older than this\n"
+        "                     (default 90; 0 = keep forever). Independent of the\n"
+        "                     app-side --log-keep. Thumbnails older than 24h are\n"
+        "                     additionally thinned to one per hour; daily JSONL\n"
+        "                     older than 24h is stored as .jsonl.lz4 (lz4cat).\n"
+        "  --auto-approve     execute mutating /mcp calls (restart_app, reboot_machine,\n"
+        "                     mutating app_call) immediately. Default: they queue for human\n"
+        "                     approval - dashboard Approvals badge, or on this machine\n"
+        "                     'anchorbolt-server approvals list|approve [id]|deny [id]'\n"
+        "                     (unique id prefixes ok; id optional when one pending).\n"
+        "  --approval-ttl <sec>  pending approvals expire after this (default 900)\n"
+        "  --offline-after <sec> silence from the venue before an app counts as\n"
+        "                     offline - fires the offline notification AND turns the\n"
+        "                     wall dot red, one threshold (default 60)\n"
+        "  --notify-within <sec>  notify an event only if it happened at most this long\n"
+        "                     ago; older ones (resent after a gap) are stored, and one\n"
+        "                     summary per resend burst is sent instead (default 600)\n"
+        "  --bind <addr>      IPv4 address to listen on, for both the HTTP port and the\n"
+        "                     command channel (default: all interfaces). E.g. 127.0.0.1\n"
+        "                     behind a reverse proxy on the same machine.\n"
+        "  --require-auth     never run with an open dashboard: with no operators\n"
+        "                     registered every call that needs a role is refused until\n"
+        "                     one is created ('anchorbolt-server token operator new\n"
+        "                     <name> --role admin'). Without this flag a data dir\n"
+        "                     that has no operators.json is open (the bootstrap\n"
+        "                     state). An\n"
+        "                     operators.json that exists but cannot be read always\n"
+        "                     denies access.\n"
+        "  --threads <n>      HTTP worker threads kept running (default 8, any machine).\n"
+        "                     Under load the pool grows to 4x this; the extra threads\n"
+        "                     exit when idle. Raise it for a server with many open\n"
+        "                     dashboards or many venues per box.\n"
+        "  --live-max-width <px>  widest live view frame, 320-3840 (default 1920).\n"
+        "                     Below it each venue steps width and JPEG quality down\n"
+        "                     and up by its upload speed, and each browser by its\n"
+        "                     download speed and the size it shows the frame at.\n"
+        "                     The live modes cap it further: Speed at 1280, Balanced\n"
+        "                     (the default) at 1920; Detail keeps only a width given\n"
+        "                     here, else sends the app's window at its own size.\n"
+        "  --live-idle-minutes <n>  a dashboard with no input (mouse, key, scroll,\n"
+        "                     touch) for this long stops its live view and shows\n"
+        "                     'Paused'; a click resumes it. 1-60 (default 5).\n"
+        "  --allow-commands <groups>  the commands this server sends to venues,\n"
+        "                     comma-separated: restart, live (live view), update\n"
+        "                     (update + roll back), call (the app's own MCP tools),\n"
+        "                     reboot (the venue machine); 'none' for no commands.\n"
+        "                     Default: all. Others are refused here with a message and\n"
+        "                     the dashboard hides them. E.g. a shared hosting box:\n"
+        "                     --allow-commands restart (no live)\n"
+        "\n"
+        "  Fleet-wide notifications: <data>/sinks.json (edited on the dashboard's\n"
+        "  Notify tab; same engine + presets as the venue-side 'sinks' config, plus\n"
+        "  per-sink 'scope' [groups / app:<id>] and serve-only events approval /\n"
+        "  offline / online).\n";
+}
+
+// `anchorbolt-server where`: the state dir and the serve pointer. The venue
+// binary's `where` lists the venue side's files as well.
+static int cmdServerWhere(const vector<string>& args) {
+    for (const string& a : args) {
+        if (a == "-h" || a == "--help") {
+            cout << "USAGE\n  anchorbolt-server where\n\n"
+                    "Shows anchorbolt's state directory on this machine and the serve\n"
+                    "pointer (where 'anchorbolt-server serve' last kept its data). The data\n"
+                    "directory itself (--data) holds the tokens, logs and images.\n";
+            return 0;
+        }
+    }
+    fs::path base = datadir::stateBase();
+    error_code ec;
+    cout << "anchorbolt state directory:\n  " << base.string() << "\n";
+    if (!fs::exists(base, ec))
+        cout << "  (does not exist: anchorbolt has written nothing there for this user)\n";
+    datadir::printServePointer(cout);
+    cout << "\nVenue-side files (paired identities, logs, autostart): 'anchorbolt where'." << endl;
+    return 0;
+}
+
+int main(int argc, char* argv[]) {
+    cli::useUtf8Console();
+    vector<string> args(argv + 1, argv + argc);
+
+    if (args.empty()) {
+        printHelp(false);
+        return 1;
+    }
+    const string& cmd = args[0];
+    bool verbose = false;
+    if (cli::isHelpRequest(args, &verbose)) {
+        printHelp(verbose);
+        return 0;
+    }
+    if (cli::isVersionRequest(cmd)) {
+        cli::printVersion();
+        return 0;
+    }
+    // serve has no usage text of its own; its options are in the top-level
+    // help (--verbose for the full list).
+    if (cmd == "serve" && cli::wantsHelp(args)) {
+        printHelp(any_of(args.begin(), args.end(),
+                         [](const string& a) { return a == "--verbose"; }));
+        return 0;
+    }
+    vector<string> rest(args.begin() + 1, args.end());
+    if (cmd == "serve") return cmdServe(rest);
+    if (cmd == "token") return cmdToken(rest);
+    if (cmd == "approvals") return cmdApprovals(rest);
+    if (cmd == "where") return cmdServerWhere(rest);
+    // Not in the help: the E2E core's known-answer and negative tests
+    // (scripts/dev/e2e-smoke.sh).
+    if (cmd == "e2e-selftest") return e2e::cmdSelftest(rest);
+    int rc = cli::rejectOtherBinary(true, cmd);
+    if (rc >= 0) return rc;
+
+    cerr << "anchorbolt-server: unknown command '" << cmd << "'\n" << endl;
+    printHelp(false);
+    return 1;
+}

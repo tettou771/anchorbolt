@@ -44,11 +44,14 @@ Add only what you need.
 
 ## 2. Add a dashboard
 
-Run `anchorbolt serve` on a machine you can reach — the same box, a home
-server, a VPS:
+Run `anchorbolt-server serve` on a machine you can reach — the same box, a home
+server, a VPS. The fleet server is its own binary, `anchorbolt-server`, from the
+repository's `server/` project (`cd server && trusscli update && trusscli
+build` puts it in `server/bin/`). The venue installer of step 11 builds the
+`venue/` project (`anchorbolt`) only.
 
 ```bash
-anchorbolt serve --data ./anchorbolt-data
+anchorbolt-server serve --data ./anchorbolt-data
 # → fleet server on http://localhost:54722
 ```
 
@@ -57,7 +60,7 @@ alone gets nobody in. Mint one for this app (its id is set here, on the
 server — the app never names itself):
 
 ```bash
-anchorbolt token agent new osaka-entrance --data ./anchorbolt-data
+anchorbolt-server token agent new osaka-entrance --data ./anchorbolt-data
 # → prints tc-... once
 ```
 
@@ -139,7 +142,7 @@ you put it on the public internet, create yourself an admin:
 
 ```bash
 # on the server
-anchorbolt token operator new toru --role admin --data ./anchorbolt-data
+anchorbolt-server token operator new toru --role admin --data ./anchorbolt-data
 # → prints op-... once. Paste it into the dashboard login.
 ```
 
@@ -172,7 +175,7 @@ To give a client a login that only shows **their** apps, create an operator
 with a **scope** — a comma-separated list of group names or `app:<id>` entries:
 
 ```bash
-anchorbolt token operator new gallery-client --role viewer --scope tokyo
+anchorbolt-server token operator new gallery-client --role viewer --scope tokyo
 ```
 
 `gallery-client` now sees only the tokyo group; every other app 404s for
@@ -364,9 +367,9 @@ Approve or deny from the dashboard's yellow **`approvals N`** capsule in the
 header, or on the server machine:
 
 ```bash
-anchorbolt approvals list
-anchorbolt approvals approve 3f      # unique id prefixes are enough
-anchorbolt approvals deny            # id optional when only one is pending
+anchorbolt-server approvals list
+anchorbolt-server approvals approve 3f      # unique id prefixes are enough
+anchorbolt-server approvals deny            # id optional when only one is pending
 ```
 
 No `--data` needed — the CLI finds the running serve's data directory by
@@ -403,7 +406,8 @@ Wrap `anchorbolt start` in a launchd plist or a systemd unit and you're done;
 AnchorBolt handles the app, launchd/systemd handles AnchorBolt. On a Linux
 desktop, `anchorbolt autostart on` writes that unit for you (step 11).
 
-For every flag, run `anchorbolt --help`. For the design behind all this, read
+For every flag, run `anchorbolt --help` (and `anchorbolt-server --help` for the
+server). For the design behind all this, read
 the [Architecture doc](ARCHITECTURE.md).
 
 ---
@@ -424,7 +428,8 @@ wget -qO- https://raw.githubusercontent.com/tettou771/anchorbolt/main/scripts/in
 ```
 
 Everything is built from source in your home directory: TrussC and `trusscli`
-(skipped when a `trusscli` is already on PATH) and AnchorBolt itself, under
+(skipped when a `trusscli` is already on PATH) and AnchorBolt's venue binary
+`anchorbolt` (not the fleet server `anchorbolt-server`), under
 `~/.local/share/anchorbolt`, with `anchorbolt` and `trusscli` linked into
 `~/.local/bin`. sudo is used only to install missing system packages (git, a
 compiler, `ssh-keygen`, TrussC's development libraries), and the script asks
@@ -646,7 +651,7 @@ server the serve pointer.
 3. Remove the deploy key from the repository's settings.
 4. Revoke the app's token on the dashboard (gear icon → **Apps** tab → the
    revoke button on its row), or on the server with
-   `anchorbolt token agent revoke <app-id>`.
+   `anchorbolt-server token agent revoke <app-id>`.
 5. Delete the state directory `anchorbolt where` shows
    (`~/.local/state/anchorbolt` by default). If you used the installer, also
    delete `~/.local/share/anchorbolt`, the `anchorbolt` and `trusscli` links
@@ -692,7 +697,7 @@ Before you rely on it:
   same disk image gets a new RustDesk ID); every change is in the app's event
   list as `remote-desktop`.
 
-To keep the IDs and links off the dashboard: `anchorbolt serve
+To keep the IDs and links off the dashboard: `anchorbolt-server serve
 --remote-desktop-links off` (default `on`).
 
 **Descriptions.** Each app's detail view has a **description**, and the wall

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # HTTP command channel smoke test (Linux): `anchorbolt start` supervises a tiny
 # fake TrussC app (MCP tools that log what they were asked) and talks to a
-# local `anchorbolt serve` through a small proxy that can delay paths, add
+# local `anchorbolt-server serve` through a small proxy that can delay paths, add
 # round-trip time and drop chosen requests or replies. Checks:
 #   a. a command reaches the venue while the app is down (crash loop)
 #   b. ... and while the app hangs (SIGSTOP): a tool call answers with the
@@ -78,6 +78,13 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+# The fleet server is its own project and binary: this repository's
+# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
+SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+if [ ! -x "$SBIN" ]; then
+    echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
+    exit 2
+fi
 [ -n "$OLD" ] && OLD=$(cd "$(dirname "$OLD")" && pwd)/$(basename "$OLD")
 [ -n "$OLD010" ] && OLD010=$(cd "$(dirname "$OLD010")" && pwd)/$(basename "$OLD010")
 for t in python3 curl jq; do
@@ -490,11 +497,11 @@ quiet() { sleep 32; }   # past the venue's fast poll and the server's watched hi
 
 # ---------------------------------------------------------------------------
 log "temp dir $T, serve port $PORT, proxy $PROXY_PORT, binary $BIN"
-TOKEN=$("$BIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
 
 log "m. old WebSocket options"
-start_serve "$BIN" --ws-port $((PORT + 1))
+start_serve "$SBIN" --ws-port $((PORT + 1))
 check "serve --ws-port warns and is ignored" grep -q -- '--ws-port is ignored' "$T/serve.log"
 echo '{"wsUrl": "ws://127.0.0.1:1/", "wsPort": 1}' > "$T/old.json"
 start_venue --ws-url ws://127.0.0.1:1/ --ws-port 1 --config "$T/old.json"
@@ -726,7 +733,7 @@ done
 
 log "f2. reboot whose caller stopped waiting (serve waits 4 s)"
 stop_serve
-ANCHORBOLT_REBOOT_WAIT_SEC=4 start_serve "$BIN"
+ANCHORBOLT_REBOOT_WAIT_SEC=4 start_serve "$SBIN"
 rm -f "$MARK"
 UPTIME=100000 start_venue
 proxy '{"drop_res": 10}'
@@ -752,7 +759,7 @@ check "outcome in the serve log" grep -q "'smoke' reboot: the machine rebooted" 
 check "reboot not run again by the new run" [ ! -e "$MARK" ]
 stop_venue
 stop_serve
-start_serve "$BIN"
+start_serve "$SBIN"
 
 log "l. --no-screenshots"
 start_venue --no-screenshots
@@ -857,7 +864,7 @@ unwatch "$W2"
 wait_w 1920 10
 check "...and the cap goes once that browser leaves (got $(frame_w))" [ "$(frame_w)" = 1920 ]
 stop_serve
-start_serve "$BIN" --live-max-width 2560
+start_serve "$SBIN" --live-max-width 2560
 wait_w 2560 15
 check "serve --live-max-width 2560: 2560 px frames (got $(frame_w))" [ "$(frame_w)" = 2560 ]
 check "serve logs the cap" grep -q 'live view frames at most 2560 px wide' "$T/serve.log"
@@ -872,11 +879,11 @@ check "150 ms round trip, no bandwidth limit: at most one step down ($DOWNS)" [ 
 unwatch "$W1"
 stop_venue
 stop_serve
-timeout 10 "$BIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --live-max-width 100 > "$T/badcap.out" 2>&1
+timeout 10 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --live-max-width 100 > "$T/badcap.out" 2>&1
 BADRC=$?
 check "serve --live-max-width 100 refused (exit $BADRC: $(head -1 "$T/badcap.out"))" \
     eval '[ $BADRC != 0 ] && [ $BADRC != 124 ] && grep -q "live-max-width needs a width" "$T/badcap.out"'
-start_serve "$BIN"
+start_serve "$SBIN"
 echo "  step trace:"
 steps | sed 's/^/    /'
 
@@ -1331,9 +1338,9 @@ fi
 # Live needs the operator role (it comes with control): viewers and share
 # links get 403 on the poll, the stream and /view; operators get them.
 start_venue
-KT=$("$BIN" token operator new keeper --role admin --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
-VT=$("$BIN" token operator new looker --role viewer --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
-OT=$("$BIN" token operator new driver --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+KT=$("$SBIN" token operator new keeper --role admin --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+VT=$("$SBIN" token operator new looker --role viewer --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+OT=$("$SBIN" token operator new driver --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
 SH=$(curl -s -X POST -H 'Content-Type: application/json' -H "Cookie: abtoken=$KT" -d '{}' \
      "$URL/api/admin/share/new" | jq -r .token)
 # $1 = Cookie header; prints "<poll> <stream> <view>" HTTP codes.
@@ -1366,34 +1373,34 @@ STREAM_COOKIE="$OS" python3 -I "$T/stream.py" "$PORT" life "w=640&v=s10" 30 > "$
 LP=$!; WATCH_PIDS+=("$LP")
 sleep 6
 RT=$(date +%s.%N)
-"$BIN" token operator new driver --role viewer --data "$DATA" > /dev/null   # same name: the session's role drops
+"$SBIN" token operator new driver --role viewer --data "$DATA" > /dev/null   # same name: the session's role drops
 wait "$LP"
 S=$(cat "$T/lower.json")
 EA=$(python3 -c "print('%.1f' % ($(jq .ended <<<"$S" 2>/dev/null || echo 0) - $RT))")
 echo "  stream of a session lowered to viewer: $S, ended ${EA}s after the change"
 check "a session's stream ends within 4 s once its role is lowered to viewer (${OS:+session ok}, $(jq .n <<<"$S") frames before, ended after ${EA}s)" \
     eval '[ -n "$OS" ] && [ "$(jq .status <<<"$S")" = 200 ] && [ "$(jq .n <<<"$S")" -gt 20 ] && le "$EA" 4 && le 0 "$EA"'
-"$BIN" token operator revoke looker --data "$DATA" > /dev/null
-"$BIN" token operator revoke driver --data "$DATA" > /dev/null
+"$SBIN" token operator revoke looker --data "$DATA" > /dev/null
+"$SBIN" token operator revoke driver --data "$DATA" > /dev/null
 # A stream is checked again while open: its operator token revoked, it ends.
-WT=$("$BIN" token operator new watcher --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+WT=$("$SBIN" token operator new watcher --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
 STREAM_COOKIE="abtoken=$WT" python3 -I "$T/stream.py" "$PORT" life "w=640&v=s8" 30 > "$T/life.json" 2>&1 &
 LP=$!; WATCH_PIDS+=("$LP")
 sleep 6
 RT=$(date +%s.%N)
-"$BIN" token operator revoke watcher --data "$DATA" > /dev/null
+"$SBIN" token operator revoke watcher --data "$DATA" > /dev/null
 wait "$LP"
 S=$(cat "$T/life.json")
 EA=$(python3 -c "print('%.1f' % ($(jq .ended <<<"$S" 2>/dev/null || echo 0) - $RT))")
 echo "  stream of a revoked token: $S, ended ${EA}s after the revoke"
 check "a stream whose token is revoked ends within 4 s ($(jq .n <<<"$S") frames before, ended after ${EA}s)" \
     eval '[ "$(jq .status <<<"$S")" = 200 ] && [ "$(jq .n <<<"$S")" -gt 20 ] && le "$EA" 4 && le 0 "$EA"'
-"$BIN" token operator revoke keeper --data "$DATA" > /dev/null   # open mode again
+"$SBIN" token operator revoke keeper --data "$DATA" > /dev/null   # open mode again
 stop_venue
 # A serve without TCP_NOTSENT_LOWAT queues seconds of records for a slow
 # reader (what the dashboard's backlog check is for).
 stop_serve
-ANCHORBOLT_TEST_NO_NOTSENT_LOWAT=1 start_serve "$BIN"
+ANCHORBOLT_TEST_NO_NOTSENT_LOWAT=1 start_serve "$SBIN"
 start_venue
 watch_live q6; WQ=$WATCH
 sleep 3
@@ -1404,7 +1411,7 @@ check "TCP_NOTSENT_LOWAT off (test stand-in for Windows): a slow reader's record
 unwatch "$WQ"
 stop_venue
 stop_serve
-start_serve "$BIN"
+start_serve "$SBIN"
 # A stream open at shutdown does not hold serve up.
 start_venue
 ( python3 -I "$T/stream.py" "$PORT" fmt "w=640&v=s7" 30 >/dev/null 2>&1 ) &
@@ -1415,7 +1422,7 @@ stop_serve
 SD=$(python3 -c "print('%.1f' % ($(date +%s.%N) - $T0))")
 check "serve stops within 3 s with a stream open (${SD}s)" le "$SD" 3
 unwatch "$SP7"
-start_serve "$BIN"
+start_serve "$SBIN"
 stop_venue
 rm -f "$APP_MODE"
 PROXY_BASE=
@@ -1435,7 +1442,7 @@ if [ -n "$OLD" ]; then
     check "new start vs old serve: warned once" [ "$(venue_log | grep -c 'no HTTP command channel')" = 1 ]
     stop_venue
     stop_serve
-    start_serve "$BIN"
+    start_serve "$SBIN"
     launch_venue "$OLD"
     for _ in $(seq 250); do grep -q 'never polls the command channel' "$T/serve.log" && break; sleep 0.2; done
     check "old start vs new serve: serve says it once" [ "$(grep -c "'smoke' sends records but never polls" "$T/serve.log")" = 1 ]

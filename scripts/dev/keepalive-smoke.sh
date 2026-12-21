@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Keep-alive capacity smoke test (Linux): one `anchorbolt serve`, 60 emulated
+# Keep-alive capacity smoke test (Linux): one `anchorbolt-server serve`, 60 emulated
 # venues that keep their HTTP connections like `start` built with TrussC main
 # (tcxCurl): per venue a records/log client (heartbeat every 3 s, a log line
 # every 10 s), a thumbnail client (every 30 s) and a control client (poll
@@ -26,6 +26,13 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+# The fleet server is its own project and binary: this repository's
+# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
+SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+if [ ! -x "$SBIN" ]; then
+    echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
+    exit 2
+fi
 for t in python3 curl; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
@@ -65,12 +72,12 @@ trap 'exit 130' INT TERM
 : > "$T/slots.txt"
 for i in $(seq 0 $((SLOTS - 1))); do
     id=$(printf 'slot%03d' "$i")
-    tok=$("$BIN" token agent new "$id" --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+    tok=$("$SBIN" token agent new "$id" --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
     [ -n "$tok" ] || { echo "could not mint a token for $id" >&2; exit 1; }
     echo "$id $tok" >> "$T/slots.txt"
 done
 
-"$BIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
+"$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
 SERVE_PID=$!
 for _ in $(seq 50); do
     curl -s -o /dev/null "$URL/" && break
