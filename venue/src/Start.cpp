@@ -3137,6 +3137,20 @@ private:
                 if (now < it->second.until) skip.add(it->first);
                 ++it;
             }
+            // Suspects (the big record of a request refused as too large)
+            // stay out of the batches and go alone, once the server has
+            // taken a request from us (so the 413 rule below can judge
+            // them), or when nothing else is left to send.
+            for (auto it = suspects.begin(); it != suspects.end();) {
+                if (done.contains(it->first)) { it = suspects.erase(it); continue; }
+                skip.add(it->first);
+                ++it;
+            }
+            if (!suspects.empty() && maxAccepted > 0) {
+                SpoolRec s = suspects.begin()->second;
+                suspects.erase(suspects.begin());
+                return sendBatch({s}, liveCap);
+            }
             vector<SpoolRec> batch = spool.live(skip, liveCap);
             bool isLive = !batch.empty();
             if (!isLive) {
@@ -3149,6 +3163,11 @@ private:
                 }
                 logTurn = true;
                 batch = spool.backlog(skip, backlogCap);
+                if (batch.empty() && !suspects.empty()) {
+                    SpoolRec s = suspects.begin()->second;
+                    suspects.erase(suspects.begin());
+                    return sendBatch({s}, backlogCap);
+                }
                 if (batch.empty()) return false;
                 --backlogBudget;
             }
@@ -3230,6 +3249,17 @@ private:
                 // goes through; one record alone refused is kept and tried
                 // again slowly, like a rejection: nothing is dropped.
                 if (batch.size() > 1) {
+                    // One record that makes up over half the request (a big
+                    // image among heartbeats) goes alone next, the others go
+                    // on without it; else fewer records per request.
+                    auto big = max_element(batch.begin(), batch.end(), [](const SpoolRec& a, const SpoolRec& b) {
+                        return max<int64_t>(a.bytes, (int64_t)a.line.size()) < max<int64_t>(b.bytes, (int64_t)b.line.size());
+                    });
+                    if ((size_t)max<int64_t>(big->bytes, (int64_t)big->line.size()) * 2 > r.sent &&
+                        suspects.size() < kMaxHeld) {
+                        suspects[big->seq] = *big;
+                        return true;
+                    }
                     batchCap = max<size_t>(1, batch.size() / 2);
                     logNotice("anchorbolt") << "[records] server refused a request of " << batch.size()
                                             << " records as too large (HTTP 413): sending at most "
@@ -3261,6 +3291,11 @@ private:
                         }
                         retryAt = chrono::steady_clock::now() + chrono::seconds(kSlowRetrySec);
                         batchCap = records::kMaxBatchRecords;
+                        // The path may have shrunk (a proxy's limit lowered):
+                        // what it took before says nothing now. The next
+                        // request that goes through sets the measure again, so
+                        // this record is held next time if it is still too big.
+                        maxAccepted = 0;
                         return false;
                     }
                     int sec = h == held.end() ? kHeldRetrySec : min(h->second.sec * 2, kHeldMaxSec);
@@ -3314,6 +3349,9 @@ private:
                 done.clear();
                 acked = 0;
                 ackedSnap = 0;
+                held.clear();   // seqs of the old identity
+                suspects.clear();
+                updateCovered();
                 return;
             }
             if (r.seq < acked) {
@@ -3475,6 +3513,7 @@ private:
         // `until`; the wait doubles each time.
         struct Held { chrono::steady_clock::time_point until; int sec; };
         map<uint64_t, Held> held;
+        map<uint64_t, SpoolRec> suspects;   // to go alone next (see recordStep)
         static constexpr int kHeldRetrySec = 60;
         static constexpr int kHeldMaxSec = 3600;
         static constexpr size_t kMaxHeld = 64;
@@ -4071,12 +4110,16 @@ private:
                     size_t n = dumpSafe(r).size();
                     if (n > kMaxResultBytes) r = resultTooLarge(r, n);
                 }
-                if (soloResults && results.size() > 1) {
+                if (bareNext && !last) {
+                    // A poll without results, to measure what the path takes
+                    // now (see the 413 below); the results stay queued.
+                } else if (soloResults && results.size() > 1) {
                     sent.push_back(std::move(results.front()));
                     results.erase(results.begin());
                 } else {
                     sent.swap(results);
                 }
+                bareNext = false;
                 Json body = {{"proto", proto::kProto}, {"version", proto::venueVersion()},
                              {"run", run}, {"uptime", machineUptimeSec()},
                              {"ack", acks}, {"results", sent}};
@@ -4127,6 +4170,12 @@ private:
                         sent[0] = resultTooLarge(sent[0], dumpSafe(sent[0]).size());
                     } else if (st == 413 && sent.size() > 1) {
                         soloResults = true;
+                    } else if (st == 413 && sent.size() == 1) {
+                        // The path may have shrunk (a proxy's limit lowered):
+                        // measure it again with a poll without results, so the
+                        // next 413 of this result alone turns it into the error.
+                        maxAcceptedPoll = 0;
+                        bareNext = true;
                     }
                     results.insert(results.begin(), sent.begin(), sent.end());
                     string why = venueRefusal(st, j);
@@ -5029,6 +5078,7 @@ private:
         int hintMs = 0;            // the server's pollMs
         bool soloResults = false;  // after a 413: one result per poll until they are out
         size_t maxAcceptedPoll = 0;   // largest control poll body the server took (this process)
+        bool bareNext = false;     // the next poll goes without results (re-measure after a 413)
 
         atomic<bool> liveRunning{false};
         atomic<uint64_t> liveGen{0};

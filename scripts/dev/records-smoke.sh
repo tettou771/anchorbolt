@@ -686,17 +686,23 @@ log "j. behind a proxy with a 1 MiB body limit, every thumbnail 1.5 MiB: heartbe
 FF=0
 BTOKEN=$("$SBIN" token agent new big --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 # Like nginx's default client_max_body_size: a body over 1 MiB gets 413 (an
-# HTML page); the rest is passed on.
+# HTML page); the rest is passed on. The limit is read from $T/limit (bytes)
+# on every request when that file exists (l lowers it while running).
 cat > "$T/limit.py" <<'EOF'
 import http.client, http.server, sys
-listen, target = int(sys.argv[1]), int(sys.argv[2])
+listen, target, limitf = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+def limit():
+    try:
+        return int(open(limitf).read().strip())
+    except Exception:
+        return 1024 * 1024
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(n)
-        if n > 1024 * 1024:
+        if n > limit():
             b = b"<html><body><h1>413 Request Entity Too Large</h1></body></html>"
             self.send_response(413); self.send_header("Content-Type", "text/html")
             self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
@@ -713,7 +719,7 @@ class H(http.server.BaseHTTPRequestHandler):
         c.close()
 http.server.ThreadingHTTPServer(("127.0.0.1", listen), H).serve_forever()
 EOF
-python3 -I "$T/limit.py" "$LIMIT_PORT" "$PORT" &
+python3 -I "$T/limit.py" "$LIMIT_PORT" "$PORT" "$T/limit" &
 LIMIT_PID=$!
 sleep 1
 mkdir -p "$T/app5"; cp "$T/app/smokeapp" "$T/app5/smokeapp"
@@ -800,9 +806,40 @@ expect "live heartbeats keep arriving" \
     "$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "back") | .ageSec | floor')" '^[0-5]$'
 kill -TERM $K_PID; wait $K_PID 2>/dev/null
 a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
-kill $LIMIT_PID; wait $LIMIT_PID 2>/dev/null; LIMIT_PID=
 [ $FF -eq 0 ] && result PASS "k. a big record at the backlog's head is held, the backlog behind it goes on" \
               || result FAIL "k. a big record at the backlog's head is held, the backlog behind it goes on ($FF)"
+
+log "l. the proxy's limit is lowered while 1.5 MiB thumbnails flow: after one minute's wait they are held, heartbeats go on"
+FF=0
+# 8 MiB first: the big thumbnails go through, so the venue has seen 1.5 MiB
+# requests taken. Then 1 MiB: a thumbnail alone is refused though bigger ones
+# went through before; the venue waits a minute once, forgets that measure,
+# and holds the thumbnail on the next try while the heartbeats go on.
+LTOKEN=$("$SBIN" token agent new lower --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+echo $((8 * 1024 * 1024)) > "$T/limit"
+touch "$T/bigshot"
+mkdir -p "$T/app7"; cp "$T/app/smokeapp" "$T/app7/smokeapp"
+"$BIN" start -p "$T/app7/smokeapp" --server "http://127.0.0.1:$LIMIT_PORT" --token "$LTOKEN" \
+    --thumb-interval 2 --watchdog-timeout 3 --port $((MCP_PORT + 1)) --log-dir "$T/lower-logs" \
+    >> "$T/lower.log" 2>&1 &
+L_PID=$!
+low_thumbs() { find "$DATA"/apps/lower/thumbs -name '*.jpg' -size +1024k 2>/dev/null | wc -l; }
+for _ in $(seq 30); do [ "$(low_thumbs)" -ge 2 ] && break; sleep 1; done
+expect "under 8 MiB the big thumbnails arrive" "$(low_thumbs)" '^([2-9]|[1-9][0-9]+)$'
+echo $((1024 * 1024)) > "$T/limit"
+for _ in $(seq 100); do grep -q 'on its own as too large (HTTP 413' "$T/lower.log" && break; sleep 1; done
+grep -h 'though it took none or ones at least this big' "$T/lower.log" | head -1 | sed 's/^/  venue: /'
+grep -h 'on its own as too large' "$T/lower.log" | head -1 | sed 's/^/  venue: /'
+expect "after the wait a thumbnail is held" "$(grep -c 'on its own as too large (HTTP 413' "$T/lower.log")" '^[1-9][0-9]*$'
+sleep 8
+AGE=$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "lower") | .ageSec | floor')
+expect "heartbeats keep arriving after that (last ${AGE}s ago)" "$AGE" '^[0-5]$'
+kill -TERM $L_PID; wait $L_PID 2>/dev/null
+a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
+rm -f "$T/bigshot" "$T/limit"
+kill $LIMIT_PID; wait $LIMIT_PID 2>/dev/null; LIMIT_PID=
+[ $FF -eq 0 ] && result PASS "l. a lowered proxy limit: the measure is taken again, the big record held" \
+              || result FAIL "l. a lowered proxy limit: the measure is taken again, the big record held ($FF)"
 
 echo
 echo "summary:"
