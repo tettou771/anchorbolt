@@ -52,6 +52,8 @@ line naming the right binary (exit status 2). The sources follow the same
 line: two TrussC projects, `venue/` and `server/`, built separately, and
 `common/` for what both use (the record format, data-dir resolution, webhook sinks, the E2E
 core). The state directory and every on-disk format are shared and unchanged.
+Hot-reload builds of either project are not supported: the `common/` sources
+are added to the app target only.
 
 Both ends of the wire protocol live in one codebase, and **`start` and `serve`
 must both be AnchorBolt 0.9.0 or later**: they speak record protocol 3 (below),

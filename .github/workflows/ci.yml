@@ -43,13 +43,15 @@ jobs:
 
       # Two TrussC projects, each built on its own: venue/ (anchorbolt) and
       # server/ (anchorbolt-server). Both use common/ and third_party/.
+      # project() names the folder, as trusscli writes it: the binary names
+      # come from TC_OUTPUT_NAME in each local.cmake, the path users get.
       - name: Generate CMakeLists
         shell: bash
         run: |
-          for p in venue:anchorbolt server:anchorbolt-server; do
-            cat > "${p%%:*}/CMakeLists.txt" <<EOF
+          for p in venue server; do
+            cat > "$p/CMakeLists.txt" <<EOF
           cmake_minimum_required(VERSION 3.20)
-          project(${p#*:})
+          project($p)
           include(\${TRUSSC_DIR}/cmake/trussc_app.cmake)
           trussc_app()
           EOF

@@ -9,6 +9,16 @@
 
 get_filename_component(AB_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 
+# The binary name (anchorbolt / anchorbolt-server), from the including
+# local.cmake. trussc_app() applies TC_OUTPUT_NAME itself only from TrussC
+# v0.9.1 on (and then records it for trusscli run / dist); an older core
+# would name the binary after the folder (bin/venue, bin/server). Setting it
+# here as well gives the right file name on either; on a newer core both set
+# the same value.
+if(NOT "${TC_OUTPUT_NAME}" STREQUAL "")
+    set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME "${TC_OUTPUT_NAME}")
+endif()
+
 file(GLOB AB_COMMON_SOURCES CONFIGURE_DEPENDS "${AB_ROOT}/common/*.cpp")
 target_sources(${PROJECT_NAME} PRIVATE ${AB_COMMON_SOURCES})
 target_include_directories(${PROJECT_NAME} PRIVATE "${AB_ROOT}")
