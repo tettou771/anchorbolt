@@ -277,15 +277,17 @@ bool randomBytes(uint8_t* out, size_t n) {
     return psa_generate_random(out, n) == PSA_SUCCESS;
 }
 
-Key32 sha256(const uint8_t* p, size_t n) {
-    Key32 out{};
-    if (!init()) return out;
+bool sha256(const uint8_t* p, size_t n, Key32& out) {
+    out.fill(0);
+    if (!init()) return false;
     lock_guard<mutex> lk(g_psa);
     size_t len = 0;
     if (psa_hash_compute(PSA_ALG_SHA_256, p, n, out.data(), out.size(), &len) != PSA_SUCCESS ||
-        len != out.size())
+        len != out.size()) {
         out.fill(0);
-    return out;
+        return false;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -518,32 +520,37 @@ Bytes envelopeSigInput(const Bytes& aad, const Envelope& e) {
     return m;
 }
 
-Key32 tenantKeyHash(const TenantPublic& t) {
+optional<Key32> tenantKeyHash(const TenantPublic& t) {
     Bytes m = str("anchorbolt/tenant-key/v1");
-    if (!putStr16(m, t.tenantId)) return Key32{};
+    if (!putStr16(m, t.tenantId)) return nullopt;
     put(m, t.x25519.data(), 32);
     put(m, t.ed25519.data(), 32);
-    return sha256(m.data(), m.size());
+    Key32 h{};
+    if (!sha256(m.data(), m.size(), h)) return nullopt;
+    return h;
 }
 
 Bytes keyId(const TenantPublic& t) {
-    Key32 h = tenantKeyHash(t);
-    return Bytes(h.begin(), h.begin() + kKeyIdLen);
+    auto h = tenantKeyHash(t);
+    if (!h) return {};
+    return Bytes(h->begin(), h->begin() + kKeyIdLen);
 }
 
 string pairingCode(const TenantPublic& t) {
-    Key32 h = tenantKeyHash(t);
-    return base32(h.data(), kPairingHashBytes);
+    auto h = tenantKeyHash(t);
+    if (!h) return {};
+    return base32(h->data(), kPairingHashBytes);
 }
 
 bool pairingCodeMatches(const TenantPublic& t, const string& code) {
+    if (!init()) return false;
     string norm;
     for (char c : code) {
         if (c == '-' || c == ' ') continue;
         norm += (char)toupper((unsigned char)c);
     }
     string want = pairingCode(t);
-    return norm.size() == want.size() &&
+    return !want.empty() && norm.size() == want.size() &&
            ctEqual((const uint8_t*)norm.data(), (const uint8_t*)want.data(), want.size());
 }
 
@@ -553,7 +560,8 @@ Bytes venueKeyId(const VenuePublic& v) {
     Bytes m = str("anchorbolt/venue-key/v1");
     put(m, v.x25519.data(), 32);
     put(m, v.ed25519.data(), 32);
-    Key32 h = sha256(m.data(), m.size());
+    Key32 h{};
+    if (!sha256(m.data(), m.size(), h)) return {};
     return Bytes(h.begin(), h.begin() + kKeyIdLen);
 }
 
@@ -667,6 +675,7 @@ optional<Bytes> seal(const Meta& m, const TenantPublic& to, const VenueKey& from
     Envelope e;
     e.keyId = keyId(to);
     e.venueKeyId = venueKeyId(venuePublic(from));
+    if (e.keyId.size() != kKeyIdLen || e.venueKeyId.size() != kKeyIdLen) return nullopt;
     Bytes aad = buildAad(m, e.keyId);
     Bytes info = infoFor(m.kind);
     if (aad.empty() || info.empty()) return nullopt;
@@ -684,9 +693,14 @@ optional<Bytes> seal(const Meta& m, const TenantPublic& to, const VenueKey& from
     return out;
 }
 
-// Decode + suite + signature. Fills e and aad.
-static bool verifyInto(const Meta& m, const Bytes& envelope, const VenuePublic& from, Envelope& e,
-                       Bytes& aad) {
+// Certificate binding + decode + suite + signature. Fills e and aad.
+static bool verifyInto(const Meta& m, const Bytes& envelope, const VerifiedVenue& cert,
+                       Envelope& e, Bytes& aad) {
+    // The certificate must speak for exactly this tenant and app.
+    if (m.tenantId != cert.tenantId() || m.appId != cert.appId()) return false;
+    const VenuePublic& from = cert.venue();
+    Bytes vkid = venueKeyId(from);
+    if (vkid.size() != kKeyIdLen) return false;
     auto d = decodeEnvelope(envelope);
     if (!d) return false;
     e = std::move(*d);
@@ -694,25 +708,28 @@ static bool verifyInto(const Meta& m, const Bytes& envelope, const VenuePublic& 
         e.aead != kAeadAes256Gcm || e.keyId.size() != kKeyIdLen ||
         e.venueKeyId.size() != kKeyIdLen || e.ct.size() < Nt)
         return false;
-    if (!ctEqual(e.venueKeyId, venueKeyId(from))) return false;
+    if (!ctEqual(e.venueKeyId, vkid)) return false;
     aad = buildAad(m, e.keyId);
     if (aad.empty()) return false;
     Bytes sigIn = envelopeSigInput(aad, e);
     return !sigIn.empty() && ed25519Verify(from.ed25519, sigIn.data(), sigIn.size(), e.sig);
 }
 
-bool verifyEnvelope(const Meta& m, const Bytes& envelope, const VenuePublic& from) {
+bool verifyEnvelope(const Meta& m, const Bytes& envelope, const VerifiedVenue& from) {
     Envelope e;
     Bytes aad;
     return verifyInto(m, envelope, from, e, aad);
 }
 
 optional<Bytes> open(const Meta& m, const Bytes& envelope, const TenantSecret& tenant,
-                     const VenuePublic& from, Export exp, Secret32* exported) {
+                     const VerifiedVenue& from, Export exp, Secret32* exported) {
+    Bytes kid = keyId(tenant.pub);
+    // The certificate must come from this tenant key.
+    if (kid.size() != kKeyIdLen || !ctEqual(from.tenantKeyId(), kid)) return nullopt;
     Envelope e;
     Bytes aad;
     if (!verifyInto(m, envelope, from, e, aad)) return nullopt;
-    if (!ctEqual(e.keyId, keyId(tenant.pub))) return nullopt;
+    if (!ctEqual(e.keyId, kid)) return nullopt;
     Bytes info = infoFor(m.kind);
     if (info.empty()) return nullopt;
     X25519Pair r;
@@ -806,7 +823,7 @@ optional<Bytes> liveSetupSeal(const Meta& m, const TenantPublic& to, const Venue
 }
 
 optional<Secret32> liveSetupOpen(const Meta& m, const Bytes& envelope, const TenantSecret& tenant,
-                                 const VenuePublic& from, const Bytes& browserNonce) {
+                                 const VerifiedVenue& from, const Bytes& browserNonce) {
     if (m.kind != Kind::Live) return nullopt;
     Secret32 key;
     auto pt = open(m, envelope, tenant, from, Export::LiveKey, &key);
@@ -822,7 +839,7 @@ optional<Secret32> liveSetupOpen(const Meta& m, const Bytes& envelope, const Ten
 
 static bool encodeVenueCertBody(const VenueCert& c, Bytes& out) {
     putU8(out, c.ver);
-    if (!putStr16(out, c.tenantId) || !putStr16(out, c.venueId)) return false;
+    if (!putStr16(out, c.tenantId) || !putStr16(out, c.appId)) return false;
     put(out, c.venue.x25519.data(), 32);
     put(out, c.venue.ed25519.data(), 32);
     return true;
@@ -845,7 +862,7 @@ optional<VenueCert> decodeVenueCert(const Bytes& b) {
     r.raw(c.sig.data(), 64);
     if (!r.done()) return nullopt;
     c.tenantId.assign(t.begin(), t.end());
-    c.venueId.assign(v.begin(), v.end());
+    c.appId.assign(v.begin(), v.end());
     return c;
 }
 
@@ -862,12 +879,19 @@ Bytes signVenueCert(VenueCert c, const Secret32& tenantEdSeed) {
     return encodeVenueCert(c);
 }
 
-optional<VenueCert> verifyVenueCert(const Bytes& cert, const TenantPublic& tenant) {
+optional<VerifiedVenue> verifyVenueCert(const Bytes& cert, const TenantPublic& tenant) {
     auto c = decodeVenueCert(cert);
     if (!c || c->ver != kVersion || c->tenantId != tenant.tenantId) return nullopt;
+    Bytes kid = keyId(tenant);
+    if (kid.size() != kKeyIdLen) return nullopt;
     Bytes in = venueCertSigInput(*c);
     if (in.empty() || !ed25519Verify(tenant.ed25519, in.data(), in.size(), c->sig)) return nullopt;
-    return c;
+    VerifiedVenue v;
+    v.tenantId_ = c->tenantId;
+    v.appId_ = c->appId;
+    v.venue_ = c->venue;
+    v.tenantKeyId_ = kid;
+    return v;
 }
 
 // ---------------------------------------------------------------------------

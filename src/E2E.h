@@ -57,10 +57,18 @@
 // Venue key id: first 16 bytes of
 //   SHA-256("anchorbolt/venue-key/v1" | X25519 pk | Ed25519 pk)
 //
-// Venue certificate (made in the browser by the tenant's Ed25519 key):
-//   u8 ver(1) | str16 tenant_id | str16 venue_id | 32 venue X25519 pk
+// Venue certificate (made in the browser by the tenant's Ed25519 key when it
+// approves the pairing of one app):
+//   u8 ver(1) | str16 tenant_id | str16 app_id | 32 venue X25519 pk
 //   | 32 venue Ed25519 pk | 64 sig
 //   sig over "anchorbolt/venue-cert/v1" | every byte before sig.
+// One certificate per app: it says "this venue key may speak for this app".
+// A machine that supervises several apps keeps one venue key and holds one
+// certificate per app. Opening or verifying an envelope needs a certificate
+// that verified (VerifiedVenue) for the envelope's tenant AND app_id, so a
+// venue can never pass its data off as another app's. Callers find the
+// certificate by the app (app -> its certificate), never by the envelope's
+// venue_key_id.
 //
 // Rotation statement (new tenant keys, signed by the current tenant Ed25519 key):
 //   u8 ver(1) | str16 tenant_id | u64 generation | 32 new X25519 pk
@@ -137,7 +145,8 @@ Ed25519Pair ed25519FromSeed(const Secret32& seed);
 Sig64 ed25519Sign(const Secret32& seed, const uint8_t* msg, size_t len);
 bool ed25519Verify(const Key32& pk, const uint8_t* msg, size_t len, const Sig64& sig);
 
-Key32 sha256(const uint8_t* p, size_t n);
+// False when PSA is unusable (out is then zeroed).
+bool sha256(const uint8_t* p, size_t n, Key32& out);
 
 // --- HPKE (RFC 9180), Base mode ---
 
@@ -221,10 +230,12 @@ struct TenantSecret {
     TenantPublic pub;
     Secret32 x25519Sk;   // the decryption key; the Ed25519 seed is not needed to open
 };
-Key32 tenantKeyHash(const TenantPublic& t);
-Bytes keyId(const TenantPublic& t);                // 16 bytes
-std::string pairingCode(const TenantPublic& t);    // 32 base32 characters
+// These fail closed when hashing fails: nullopt / empty.
+std::optional<Key32> tenantKeyHash(const TenantPublic& t);
+Bytes keyId(const TenantPublic& t);                // 16 bytes, empty on failure
+std::string pairingCode(const TenantPublic& t);    // 32 base32 characters, empty on failure
 // Case-insensitive; ignores '-' and spaces; constant-time on the hash bytes.
+// False when hashing fails.
 bool pairingCodeMatches(const TenantPublic& t, const std::string& code);
 
 // The venue's key pair: X25519 (for data sent to the venue later, e.g. live
@@ -237,7 +248,25 @@ struct VenuePublic {
     Key32 x25519{}, ed25519{};
 };
 VenuePublic venuePublic(const VenueKey& v);
-Bytes venueKeyId(const VenuePublic& v);   // 16 bytes
+Bytes venueKeyId(const VenuePublic& v);   // 16 bytes, empty on failure
+
+// A venue certificate that verified under a tenant key. Only
+// verifyVenueCert() makes one, so open() and verifyEnvelope() cannot be
+// handed an unchecked venue key.
+class VerifiedVenue {
+public:
+    const std::string& tenantId() const { return tenantId_; }
+    const std::string& appId() const { return appId_; }
+    const VenuePublic& venue() const { return venue_; }
+    const Bytes& tenantKeyId() const { return tenantKeyId_; }   // the key that signed it
+private:
+    VerifiedVenue() = default;
+    std::string tenantId_, appId_;
+    VenuePublic venue_;
+    Bytes tenantKeyId_;
+    friend std::optional<VerifiedVenue> verifyVenueCert(const Bytes& cert,
+                                                        const TenantPublic& tenant);
+};
 std::optional<VenueKey> venueKeyGenerate();
 
 // Where start keeps the venue key: <state base>/venue-key.json.
@@ -259,12 +288,13 @@ std::optional<Bytes> seal(const Meta& m, const TenantPublic& to, const VenueKey&
                           const Bytes& pt, Export exp = Export::None,
                           Secret32* exported = nullptr);
 // Verify the venue signature and the suite without any secret (what serve
-// can do). The AAD is rebuilt from m and the envelope's key_id.
-bool verifyEnvelope(const Meta& m, const Bytes& envelope, const VenuePublic& from);
-// Verify, check that key_id and venue_key_id are the expected ones, then
-// open. Empty on any failure.
+// can do). The AAD is rebuilt from m and the envelope's key_id. `from` must
+// be the certificate of m.appId under m.tenantId; anything else fails.
+bool verifyEnvelope(const Meta& m, const Bytes& envelope, const VerifiedVenue& from);
+// Verify as above, check that the certificate was signed by this tenant key
+// and that key_id is this tenant key's, then open. Empty on any failure.
 std::optional<Bytes> open(const Meta& m, const Bytes& envelope, const TenantSecret& tenant,
-                          const VenuePublic& from, Export exp = Export::None,
+                          const VerifiedVenue& from, Export exp = Export::None,
                           Secret32* exported = nullptr);
 
 // --- records under an exported key ---
@@ -306,14 +336,14 @@ private:
 std::optional<Bytes> liveSetupSeal(const Meta& m, const TenantPublic& to, const VenueKey& from,
                                    const Bytes& browserNonce, Secret32& liveKey);
 std::optional<Secret32> liveSetupOpen(const Meta& m, const Bytes& envelope,
-                                      const TenantSecret& tenant, const VenuePublic& from,
+                                      const TenantSecret& tenant, const VerifiedVenue& from,
                                       const Bytes& browserNonce);
 
 // --- venue certificate ---
 
 struct VenueCert {
     uint8_t ver = kVersion;
-    std::string tenantId, venueId;
+    std::string tenantId, appId;
     VenuePublic venue;
     Sig64 sig{};
 };
@@ -323,7 +353,7 @@ Bytes venueCertSigInput(const VenueCert& c);
 // Sign with the tenant's Ed25519 seed; returns the encoded certificate.
 Bytes signVenueCert(VenueCert c, const Secret32& tenantEdSeed);
 // Decode, then check version, tenant id and the tenant signature.
-std::optional<VenueCert> verifyVenueCert(const Bytes& cert, const TenantPublic& tenant);
+std::optional<VerifiedVenue> verifyVenueCert(const Bytes& cert, const TenantPublic& tenant);
 
 // --- rotation statement ---
 

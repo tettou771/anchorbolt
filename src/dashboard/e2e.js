@@ -14,7 +14,8 @@
   'use strict';
   const subtle = crypto.subtle;
   const te = new TextEncoder();
-  const td = new TextDecoder();
+  // Fatal: a name that is not valid UTF-8 makes the whole structure invalid.
+  const td = new TextDecoder('utf-8', { fatal: true });
 
   const VERSION = 1;
   const KEM_ID = 0x0020, KDF_ID = 0x0001;
@@ -224,7 +225,7 @@
     wipe() { wipe(this.exporterSecret); wipe(this.baseNonce); }
   }
 
-  async function keySchedule(aead, sharedSecret, info, trace) {
+  async function keySchedule(aead, sharedSecret, info) {
     if (!AEAD_NK[aead]) throw new Error('E2E: unsupported AEAD ' + aead);
     const suite = hpkeSuite(aead);
     const empty = new Uint8Array(0);
@@ -236,13 +237,12 @@
     const baseNonce = await labeledExpand(suite, secret, 'base_nonce', ksc, Nn);
     const exporterSecret = await labeledExpand(suite, secret, 'exp', ksc, Nh);
     const key = await subtle.importKey('raw', keyRaw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
-    if (trace) Object.assign(trace, { key: keyRaw.slice(), sharedSecret: sharedSecret.slice(), ksc });
     wipe(keyRaw); wipe(secret);
     return new Context(aead, key, baseNonce, exporterSecret);
   }
 
   // eph: {privateKey, publicKeyRaw} for test vectors; otherwise a fresh key.
-  async function setupBaseS(aead, pkR, info, eph, trace) {
+  async function setupBaseS(aead, pkR, info, eph) {
     let e = eph;
     if (!e) {
       const kp = await x25519.generate(false);
@@ -251,15 +251,15 @@
     const d = await dh(e.privateKey, pkR);
     const ss = await extractAndExpand(d, concat(e.publicKeyRaw, pkR));
     wipe(d);
-    const ctx = await keySchedule(aead, ss, info, trace);
+    const ctx = await keySchedule(aead, ss, info);
     wipe(ss);
     return { enc: e.publicKeyRaw, ctx };
   }
-  async function setupBaseR(aead, enc, skR, pkR, info, trace) {
+  async function setupBaseR(aead, enc, skR, pkR, info) {
     const d = await dh(skR, enc);
     const ss = await extractAndExpand(d, concat(enc, pkR));
     wipe(d);
-    const ctx = await keySchedule(aead, ss, info, trace);
+    const ctx = await keySchedule(aead, ss, info);
     wipe(ss);
     return ctx;
   }
@@ -317,11 +317,10 @@
   async function importRecordKey(raw) {
     return subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
   }
-  async function exportFrom(ctx, label, exposeRaw) {
+  async function exportFrom(ctx, label) {
     if (!label) return {};
     const raw = await ctx.export(utf8(label), 32);
     const recordKey = await importRecordKey(raw);
-    if (exposeRaw) return { recordKey, rawKey: raw };
     wipe(raw);
     return { recordKey };
   }
@@ -338,14 +337,29 @@
     const { enc, ctx } = await setupBaseS(e.aead, tenant.x25519, infoFor(meta.kind));
     e.enc = enc;
     e.ct = await ctx.seal(aad, pt);
-    const ex = await exportFrom(ctx, opts.export, opts.exposeRaw);
+    const ex = await exportFrom(ctx, opts.export);
     ctx.wipe();
     e.sig = await ed25519.sign(venue.edPrivate, envelopeSigInput(aad, e));
     return { envelope: encodeEnvelope(e), ...ex };
   }
 
-  // Decode, check the suite and the venue signature. Returns {e, aad} or throws.
-  async function verifyInto(meta, envelope, venue) {
+  // Venue certificates that verifyVenueCert() accepted, mapped to private
+  // copies of their fields: open() and verifyEnvelope() take only these, so
+  // an unchecked venue key (or one changed after the check) never gets in.
+  const verifiedCerts = new WeakMap();
+  function certInfo(cert, meta) {
+    const c = verifiedCerts.get(cert);
+    if (!c) throw new Error('E2E: not a verified venue certificate');
+    // The certificate must speak for exactly this tenant and app.
+    if (meta.tenantId !== c.tenantId || meta.appId !== c.appId) throw new Error('E2E: certificate is for another app');
+    return c;
+  }
+
+  // Check the certificate binding, decode, check the suite and the venue
+  // signature. Returns {e, aad, c} or throws.
+  async function verifyInto(meta, envelope, cert) {
+    const c = certInfo(cert, meta);
+    const venue = c.venue;
     const e = decodeEnvelope(envelope);
     if (e.ver !== VERSION || e.kem !== KEM_ID || e.kdf !== KDF_ID || e.aead !== AEAD_AES256GCM ||
         e.keyId.length !== KEY_ID_LEN || e.venueKeyId.length !== KEY_ID_LEN || e.ct.length < Nt)
@@ -354,20 +368,26 @@
     const aad = buildAad(meta, e.keyId);
     if (!await ed25519.verify(venue.ed25519, envelopeSigInput(aad, e), e.sig))
       throw new Error('E2E: bad venue signature');
-    return { e, aad };
+    return { e, aad, c };
   }
-  async function verifyEnvelope(meta, envelope, venue) {
-    try { await verifyInto(meta, envelope, venue); return true; } catch { return false; }
+  // cert: what verifyVenueCert() returned for meta.appId. What serve can do
+  // without any secret.
+  async function verifyEnvelope(meta, envelope, cert) {
+    try { await verifyInto(meta, envelope, cert); return true; } catch { return false; }
   }
 
-  // tenant secret: public fields plus xPrivate (CryptoKey). Throws on any
-  // failure. Returns {pt, recordKey?}.
-  async function open(meta, envelope, tenant, venue, opts = {}) {
-    const { e, aad } = await verifyInto(meta, envelope, venue);
-    if (!equal(e.keyId, await keyId(tenant))) throw new Error('E2E: other tenant key');
+  // tenant secret: public fields plus xPrivate (CryptoKey); cert: what
+  // verifyVenueCert() returned for meta.appId under this tenant key. Callers
+  // find the certificate by the app, never by the envelope's venue_key_id.
+  // Throws on any failure. Returns {pt, recordKey?}.
+  async function open(meta, envelope, tenant, cert, opts = {}) {
+    const kid = await keyId(tenant);
+    const { e, aad, c } = await verifyInto(meta, envelope, cert);
+    if (!equal(c.tenantKeyId, kid)) throw new Error('E2E: certificate from another tenant key');
+    if (!equal(e.keyId, kid)) throw new Error('E2E: other tenant key');
     const ctx = await setupBaseR(e.aead, e.enc, tenant.xPrivate, tenant.x25519, infoFor(meta.kind));
     const pt = await ctx.open(aad, e.ct);
-    const ex = await exportFrom(ctx, opts.export, opts.exposeRaw);
+    const ex = await exportFrom(ctx, opts.export);
     ctx.wipe();
     return { pt, ...ex };
   }
@@ -421,41 +441,53 @@
     const pt = concat(u8(VERSION), u8(browserNonce.length), browserNonce);
     return seal(meta, tenant, venue, pt, { ...opts, export: EXPORT.live });
   }
-  // Returns {recordKey, rawKey?} or throws (also when the nonce differs).
-  async function liveSetupOpen(meta, envelope, tenant, venue, browserNonce, opts = {}) {
+  // Returns {recordKey} or throws (also when the nonce differs).
+  async function liveSetupOpen(meta, envelope, tenant, cert, browserNonce) {
     if (kindByte(meta.kind) !== KIND.live) throw new Error('E2E: live setup needs kind live');
-    const { pt, recordKey, rawKey } = await open(meta, envelope, tenant, venue, { ...opts, export: EXPORT.live });
+    const { pt, recordKey } = await open(meta, envelope, tenant, cert, { export: EXPORT.live });
     if (pt.length < 2 || pt[0] !== VERSION || pt[1] !== pt.length - 2 || !equal(pt.slice(2), browserNonce))
       throw new Error('E2E: live setup for another request');
-    return { recordKey, rawKey };
+    return { recordKey };
   }
 
   // --- venue certificate ---
 
   const encodeVenueCertBody = (c) =>
-    concat(u8(c.ver ?? VERSION), str16(c.tenantId), str16(c.venueId), c.venue.x25519, c.venue.ed25519);
+    concat(u8(c.ver ?? VERSION), str16(c.tenantId), str16(c.appId), c.venue.x25519, c.venue.ed25519);
   const venueCertSigInput = (c) => concat(utf8('anchorbolt/venue-cert/v1'), encodeVenueCertBody(c));
   function decodeVenueCert(b) {
     const r = new Reader(b);
     const c = { ver: Number(r.be(1)) };
     c.tenantId = td.decode(r.str16());
-    c.venueId = td.decode(r.str16());
+    c.appId = td.decode(r.str16());
     c.venue = { x25519: r.bytes(32), ed25519: r.bytes(32) };
     c.sig = r.bytes(64);
     r.done();
     return c;
   }
-  // c: {tenantId, venueId, venue: {x25519, ed25519}}; tenantEdPrivate: CryptoKey.
+  // One certificate per app: "this venue key may speak for this app".
+  // c: {tenantId, appId, venue: {x25519, ed25519}}; tenantEdPrivate: CryptoKey.
   async function signVenueCert(c, tenantEdPrivate) {
     const sig = await ed25519.sign(tenantEdPrivate, venueCertSigInput(c));
     return concat(encodeVenueCertBody(c), sig);
   }
-  // Returns the certificate, or null.
+  // Returns a frozen verified certificate {tenantId, appId, venue: {x25519,
+  // ed25519}} for open() / verifyEnvelope(), or null.
   async function verifyVenueCert(bytes, tenant) {
     let c;
     try { c = decodeVenueCert(bytes); } catch { return null; }
     if (c.ver !== VERSION || c.tenantId !== tenant.tenantId) return null;
-    return (await ed25519.verify(tenant.ed25519, venueCertSigInput(c), c.sig)) ? c : null;
+    if (!await ed25519.verify(tenant.ed25519, venueCertSigInput(c), c.sig)) return null;
+    const tenantKeyId = await keyId(tenant);
+    const view = Object.freeze({
+      tenantId: c.tenantId, appId: c.appId,
+      venue: Object.freeze({ x25519: c.venue.x25519.slice(), ed25519: c.venue.ed25519.slice() }),
+    });
+    verifiedCerts.set(view, Object.freeze({
+      tenantId: c.tenantId, appId: c.appId, tenantKeyId,
+      venue: Object.freeze({ x25519: c.venue.x25519.slice(), ed25519: c.venue.ed25519.slice() }),
+    }));
+    return view;
   }
 
   // --- rotation statement ---
@@ -488,7 +520,7 @@
     return (await ed25519.verify(current.ed25519, rotationSigInput(r), r.sig)) ? r : null;
   }
 
-  global.E2E = {
+  const api = {
     VERSION, KIND, KIND_NAME, EXPORT, AEAD_AES128GCM, AEAD_AES256GCM,
     // bytes and encodings
     concat, utf8, equal, wipe, b64u, unb64u, base32, hex, sha256,
@@ -505,4 +537,8 @@
     signVenueCert, verifyVenueCert, decodeVenueCert, venueCertSigInput,
     signRotation, verifyRotation, decodeRotation, rotationSigInput,
   };
+  for (const v of Object.values(api)) {
+    if (v && typeof v === 'object') Object.freeze(v);
+  }
+  global.E2E = Object.freeze(api);
 })(globalThis);
