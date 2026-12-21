@@ -12,3 +12,57 @@
 if(WIN32)
     target_compile_definitions(${PROJECT_NAME} PRIVATE TRUSSC_SHOW_CONSOLE)
 endif()
+
+# --- E2E crypto (docs/ARCHITECTURE.md, "E2E encryption") ----------------------
+# TF-PSA-Crypto 1.1 LTS (the crypto half of Mbed TLS 4.1, Apache-2.0): SHA-256,
+# HMAC, AES-GCM and the OS-seeded RNG through the PSA Crypto API. Monocypher
+# 4.0.3 (BSD-2 / CC0, vendored in third_party/monocypher): X25519 and Ed25519.
+# Both are static and hidden: the Linux process also loads the system
+# libmbedcrypto.so (Mbed TLS 2.28, via ffmpeg -> librist) and libsodium, whose
+# psa_* / crypto_* names must never bind to ours or ours to theirs. Never link
+# TrussC's tcxTls (Mbed TLS 3.6) into this binary as well: two PSA cores would
+# define every psa_* twice.
+include(FetchContent)
+FetchContent_Declare(tfpsacrypto
+    URL https://github.com/Mbed-TLS/TF-PSA-Crypto/releases/download/tf-psa-crypto-1.1.0/tf-psa-crypto-1.1.0.tar.bz2
+    URL_HASH SHA256=a0b011b7f2c427cc8ee70116bb2d859543014534ae4d7020a69613aec10dc1b4
+)
+set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(TF_PSA_CRYPTO_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
+set(USE_SHARED_TF_PSA_CRYPTO_LIBRARY OFF CACHE BOOL "" FORCE)
+set(DISABLE_PACKAGE_CONFIG_AND_INSTALL ON CACHE BOOL "" FORCE)
+# Only the algorithms the E2E core uses (see the file).
+set(TF_PSA_CRYPTO_USER_CONFIG_FILE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/tf-psa-crypto/anchorbolt_crypto_config.h"
+    CACHE FILEPATH "TF-PSA-Crypto user config" FORCE)
+# Applies to the targets created below only (this file runs inside
+# trussc_app(), after the app target exists).
+set(CMAKE_C_VISIBILITY_PRESET hidden)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+if(EXISTS "${TRUSSC_DIR}/cmake/tc_fetch_quiet.cmake")
+    include("${TRUSSC_DIR}/cmake/tc_fetch_quiet.cmake")
+    tc_fetch_quiet(tfpsacrypto)
+else()
+    FetchContent_MakeAvailable(tfpsacrypto)
+endif()
+
+add_library(ab_monocypher STATIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher/monocypher.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher/monocypher-ed25519.c")
+target_include_directories(ab_monocypher PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher")
+unset(CMAKE_C_VISIBILITY_PRESET)
+unset(CMAKE_CXX_VISIBILITY_PRESET)
+unset(CMAKE_VISIBILITY_INLINES_HIDDEN)
+
+target_link_libraries(${PROJECT_NAME} PRIVATE tfpsacrypto ab_monocypher)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT _TC_HOT_RELOAD)
+    # Keep every symbol from a static archive out of the dynamic symbol table.
+    # (A hot-reload build exports the TrussC archive to its guest on purpose,
+    # so there only the crypto archives are named.)
+    target_link_options(${PROJECT_NAME} PRIVATE "LINKER:--exclude-libs,ALL")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(${PROJECT_NAME} PRIVATE
+        "LINKER:--exclude-libs,libtfpsacrypto.a:libab_monocypher.a")
+endif()
