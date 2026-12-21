@@ -1142,8 +1142,8 @@ S=$(stream fmt "w=1920&v=s1" 4)
 echo "  stream: $S"
 check "the stream: 200, chunked octet-stream, no-store, X-Accel-Buffering: no" \
     eval '[ "$(jq -r "[.status, .type, .cache, .accel, .chunked] | join(\" \")" <<<"$S")" = "200 application/octet-stream no-store no chunked" ]'
-check "the stream's records: header {frame, seq, step, t}, frame JPEG whole, seq rising" \
-    eval '[ "$(jq -c .keys <<<"$S")" = "[\"frame\",\"seq\",\"step\",\"t\"]" ] && [ "$(jq .bad <<<"$S")" = 0 ] && [ "$(jq .increasing <<<"$S")" = true ]'
+check "the stream's records: header {frame, seq, step, t, window}, frame JPEG whole, seq rising" \
+    eval '[ "$(jq -c .keys <<<"$S")" = "[\"frame\",\"seq\",\"step\",\"t\",\"window\"]" ] && [ "$(jq .bad <<<"$S")" = 0 ] && [ "$(jq .increasing <<<"$S")" = true ]'
 check "the stream brings ~30 frames a second at step $(cur_step) ($(jq .fps <<<"$S")/s)" le 26 "$(jq .fps <<<"$S")"
 appmode '{}'
 # The crop rides in the record when this browser's mouse is over the frame (/view).
@@ -1152,7 +1152,7 @@ VP=$!; WATCH_PIDS+=("$VP")
 sleep 1.5
 S=$(stream fmt "w=1920&v=s2" 3)
 check "a stream whose browser hovers (/view) gets the crop in each record, split cleanly ($(jq -c .keys <<<"$S"), bad $(jq .bad <<<"$S"))" \
-    eval '[ "$(jq -c .keys <<<"$S")" = "[\"crop\",\"frame\",\"seq\",\"step\",\"t\"]" ] && [ "$(jq .bad <<<"$S")" = 0 ]'
+    eval '[ "$(jq -c .keys <<<"$S")" = "[\"crop\",\"frame\",\"seq\",\"step\",\"t\",\"window\"]" ] && [ "$(jq .bad <<<"$S")" = 0 ]'
 check "/view sets the focus: the venue crops there (got $(last_crop))" [ "$(last_crop)" = "576,296,128,128 q80" ]
 unwatch "$VP"
 check "/view without fx/fy: the mouse left, crops stop" eval '[ "$(view "{\"v\":\"s2\",\"w\":1920}")" = 200 ] && sleep 1.5 && M=$(shots_mark) && sleep 2 && [ "$(shots_since "$M" | cut -d" " -f2)" = 0 ]'

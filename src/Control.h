@@ -28,6 +28,11 @@ inline const char* const kHdrStep  = "X-Anchorbolt-Live-Step"; // the venue's li
 // live.focus says a browser's mouse is over the frame, which only servers
 // that read this header send.
 inline const char* const kHdrCrop  = "X-Anchorbolt-Live-Crop";
+// The app's window for this frame: "<width>,<height>,<dpiScale>", the size in
+// points (what tc_mouse_* takes) and px per point (0 = not known). From the
+// capture's own metadata (sourceWidth / dpiScale), else the app's health.
+// Absent when neither says. The dashboard maps clicks on the frame with it.
+inline const char* const kHdrWindow = "X-Anchorbolt-Live-Window";
 
 // Live frame width (px). serve's reply caps it with `live.maxWidth`: its
 // --live-max-width (default kLiveDefaultMaxWidth) or less when a browser

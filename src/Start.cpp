@@ -3185,6 +3185,27 @@ inline LiveMode parseLiveMode(const Json& live) {
     return LiveMode::Balanced;
 }
 
+// Near-native frames: TrussC scales a screenshot down on the GPU only by
+// halves; at a ratio under 2 it reads the window at full size and box-
+// filters it on the CPU, which costs the app more than the larger frame
+// saves (Windows, a 1924 px window: 168 % of a core at 1723 px against 69 %
+// at native). So in every mode a width at or above this share of the
+// window's px width asks for the window at its own size instead.
+constexpr double kLiveNativeSnap = 0.85;
+
+// The width to ask the app for: `want`, or the window's px width (nativePx;
+// 0 = not known yet) when want is within kLiveNativeSnap of it or above.
+int liveSnapWidth(int want, int nativePx) {
+    return nativePx > 0 && want >= kLiveNativeSnap * nativePx ? nativePx : want;
+}
+// The width as the log says it: what the app is asked for ("<= want" while
+// the window's size is not known: the app never scales up).
+string liveWidthText(int want, int nativePx) {
+    if (nativePx <= 0) return "<= " + to_string(want) + " px";
+    int w = liveSnapWidth(want, nativePx);
+    return to_string(w) + (w == nativePx ? " px native" : " px");
+}
+
 // The live view's step ladder: frame width, JPEG quality and frame rate cap,
 // picked from the venue's own upload measurements (a browser's limit arrives
 // separately, as the server's live.maxWidth, and caps every step's width).
@@ -3203,6 +3224,10 @@ inline LiveMode parseLiveMode(const Json& live) {
 //           15 (start), 10 fps; 4 1280 70 · 5 960 60 · 6 640 55 · 7 480 50 ·
 //           8 320 45, all at 10 fps
 //   detail  one step: the cap, quality 80, crop quality 80, 30 fps at most
+//
+// A step's width is what the ladder wants; the app is asked for the window's
+// own px width instead when that is within kLiveNativeSnap (liveSnapWidth).
+// `native` below is that px width (0 = not known), for the log lines only.
 //
 // The frame rate is the target (the server's live.fps; in speed also the
 // app's fps when lower) or the step's cap, whichever is lower (an older server
@@ -3249,7 +3274,7 @@ public:
 
     // Another mode: back to the step it had in this run. Returns a log line
     // when the mode changed, else "".
-    string setMode(LiveMode m, Clock::time_point now, int target, int cap) {
+    string setMode(LiveMode m, Clock::time_point now, int target, int cap, int native) {
         if (m == mode_) return "";
         saved_[(int)mode_] = step_;
         LiveMode from = mode_;
@@ -3257,7 +3282,7 @@ public:
         step_ = saved_[(int)m];
         restart(now);
         return "live view: mode " + string(liveModeName(from)) + " -> " + liveModeName(m) + ", step " +
-               to_string(step_) + " (" + to_string(width(cap)) + " px, quality " + to_string(quality()) +
+               to_string(step_) + " (" + liveWidthText(width(cap), native) + ", quality " + to_string(quality()) +
                ", " + to_string(fps(target)) + " fps)";
     }
 
@@ -3284,7 +3309,7 @@ public:
 
     // Called often; decides once a second. target = the target fps (above).
     // Returns a log line when the step changed, else "".
-    string tick(Clock::time_point now, int target, int cap) {
+    string tick(Clock::time_point now, int target, int cap, int native) {
         double secs = chrono::duration<double>(now - winStart_).count();
         if (secs < 1.0) return "";
         while (!mins_.empty() && now - mins_.front().first > kFloorWindow) mins_.pop_front();
@@ -3339,7 +3364,7 @@ public:
         if (to == step_) return "";
         string line = "live view: step " + to_string(step_) + " -> " + to_string(to) + " (" +
                       (mode_ == LiveMode::Legacy ? "" : string(liveModeName(mode_)) + ", ") +
-                      to_string(width(to, cap)) + " px, quality " + to_string(table().steps[to].quality) +
+                      liveWidthText(width(to, cap), native) + ", quality " + to_string(table().steps[to].quality) +
                       ", " + to_string(fps(to, target)) + " fps): " + why;
         step_ = to;
         restart(now);
@@ -3734,7 +3759,7 @@ private:
                 liveServerMaxW = (int)std::clamp<int64_t>(jsafe::i64(l, "serverMaxWidth", liveMaxWidth),
                                                           control::kLiveMinWidth, control::kLiveMaxWidthLimit);
                 {
-                    string m = ladder.setMode(liveModeWant, now, liveTarget(), liveCap());
+                    string m = ladder.setMode(liveModeWant, now, liveTarget(), liveCap(), liveNativePx());
                     if (!m.empty()) logNotice("anchorbolt") << m;
                 }
                 liveWantNs = nowNs();
@@ -3970,7 +3995,7 @@ private:
                      (ladder.mode() == LiveMode::Legacy ? string() : string(liveModeName(ladder.mode())) + ", ") +
                      "fps " + to_string(ladder.fps(liveTarget())) +
                      ", step " + to_string(ladder.step()) +
-                     ": width " + to_string(ladder.width(liveCap())) +
+                     ": width " + liveWidthText(ladder.width(liveCap()), liveNativePx()) +
                      ", quality " + to_string(ladder.quality()) +
                      "; max width " + to_string(liveCap()) + ")");
             logNotice("anchorbolt") << "live stream started";
@@ -4048,14 +4073,7 @@ private:
             bool check = false;
             {
                 lock_guard<mutex> lock(mu);
-                if (cropLaunch != launch) {
-                    cropLaunch = launch;
-                    cropAble = -1;
-                    cropCheckAt = {};
-                    cropChecking = false;
-                    shotSrcW = shotSrcH = 0;
-                    shotDpi = 0;
-                }
+                syncLaunch();
                 if (!liveFocus) return false;
                 check = cropAble < 0 && !cropChecking && chrono::steady_clock::now() >= cropCheckAt;
                 if (check) cropChecking = true;
@@ -4095,6 +4113,22 @@ private:
             return true;
         }
 
+        // A new app launch (mu held): what the last one's captures said
+        // about its window and crops is forgotten.
+        void syncLaunch() {
+            uint64_t launch = g_appLaunch;
+            if (cropLaunch == launch) return;
+            cropLaunch = launch;
+            cropAble = -1;
+            cropCheckAt = {};
+            cropChecking = false;
+            shotSrcW = shotSrcH = 0;
+            shotDpi = 0;
+        }
+        // The window's px width for this launch (mu held; 0 = no capture
+        // has said yet): what liveSnapWidth snaps to.
+        int liveNativePx() const { return cropLaunch == g_appLaunch ? shotSrcW : 0; }
+
         // What a capture's reply tells about the window (mu held). An app
         // that answered a `crop` with one image ignores it (TrussC before
         // #2002 does not check arguments): no crops until it restarts.
@@ -4113,6 +4147,27 @@ private:
                 logNotice("anchorbolt") << "live view: the app returned one image for a crop (it ignores"
                                            " crop): no full-resolution crops until it restarts";
             }
+        }
+
+        // kHdrWindow for a frame (mu held, after tookShot): the window in
+        // points and its dpiScale. The capture's own px size over its
+        // dpiScale first (it is this very frame's window), else the app's
+        // health (points; dpiScale from an earlier capture, 0 = not known).
+        // "" when neither says: the dashboard then waits for health.
+        string windowHdr(const livecrop::Shot& shot) const {
+            double dpi = shot.dpiScale > 0 ? shot.dpiScale : shotDpi;
+            long w = 0, h = 0;
+            if (shot.sourceWidth > 0 && shot.sourceHeight > 0 && dpi > 0) {
+                w = lround(shot.sourceWidth / dpi);
+                h = lround(shot.sourceHeight / dpi);
+            } else if (g_appWinW > 0 && g_appWinH > 0) {
+                w = g_appWinW;
+                h = g_appWinH;
+            }
+            if (w <= 0 || h <= 0) return "";
+            char buf[96];
+            snprintf(buf, sizeof buf, "%ld,%ld,%.4g", w, h, dpi);
+            return buf;
         }
 
         // One capture to make: its number (call order) and the step's settings.
@@ -4176,7 +4231,7 @@ private:
                         // full-size frames that are then dropped.
                         bool room = !detail || (pendingFrame.empty() && caps.inflight + uploading < uploadSlots);
                         if (caps.inflight < limit && room) issue();
-                        change = ladder.tick(now, liveTarget(), liveCap());
+                        change = ladder.tick(now, liveTarget(), liveCap(), liveNativePx());
                         fps = ladder.fps(liveTarget());
                         // Enough upload slots to keep a frame per interval
                         // going over the round trip, plus one. Detail's large
@@ -4215,6 +4270,7 @@ private:
                 pendingFrame.clear();
                 pendingCrop.clear();
                 pendingCropHdr.clear();
+                pendingWindowHdr.clear();
                 reason = stopping ? "shutdown" : liveStopReason;
             }
             eventLog("live stream stopped (" + reason + ")");
@@ -4233,9 +4289,13 @@ private:
                 if (caps.done) break;
                 Ticket t = caps.tickets.front();
                 caps.tickets.pop_front();
+                // Near native: the window at its own size (kLiveNativeSnap),
+                // which also means no crop (addCrop: not scaled down).
+                syncLaunch();
+                const int width = liveSnapWidth(t.width, liveNativePx());
                 lock.unlock();
-                Json args = {{"format", "jpg"}, {"width", t.width}, {"quality", t.quality}};
-                bool cropAsked = addCrop(cli, args, t.width, t.cropQuality);
+                Json args = {{"format", "jpg"}, {"width", width}, {"quality", t.quality}};
+                bool cropAsked = addCrop(cli, args, width, t.cropQuality);
                 auto sentAt = chrono::steady_clock::now();
                 optional<livecrop::Shot> shot;
                 if (auto r = callTool(cli, "tc_get_screenshot", args)) {
@@ -4272,6 +4332,7 @@ private:
                                              to_string(shot->h) + "," + to_string(shot->cropSourceWidth) +
                                              "," + to_string(shot->cropSourceHeight);
                         }
+                        pendingWindowHdr = windowHdr(*shot);
                         pendingNo = ++frameNo;
                         pendingStep = t.step;
                         cv.notify_all();
@@ -4312,6 +4373,8 @@ private:
                 jpg += pendingCrop;
                 cropHdr.swap(pendingCropHdr);
                 pendingCrop.clear();
+                string windowH;
+                windowH.swap(pendingWindowHdr);
                 uint64_t no = pendingNo;
                 int step = pendingStep;
                 // A detail frame is the window's own size: give it time on a
@@ -4327,6 +4390,7 @@ private:
                 if (!opt.token.empty()) cli.setBearerToken(opt.token);
                 cli.addHeader(control::kHdrRun, run);
                 if (!cropHdr.empty()) cli.addHeader(control::kHdrCrop, cropHdr);
+                if (!windowH.empty()) cli.addHeader(control::kHdrWindow, windowH);
                 cli.addHeader(control::kHdrFrame, to_string(no));
                 cli.addHeader(control::kHdrStep, to_string(step));
                 cli.addHeader(control::kHdrUptime, to_string(machineUptimeSec()));
@@ -4388,6 +4452,7 @@ private:
         string pendingFrame;       // newest captured frame waiting for a slot
         string pendingCrop;        // ...its crop ("" = none)
         string pendingCropHdr;     // ...and the crop's kHdrCrop value
+        string pendingWindowHdr;   // ...and its kHdrWindow value ("" = not known)
         uint64_t pendingNo = 0, frameNo = 0;
         int pendingStep = 0;       // ...and the step it was taken at
         int uploading = 0;         // upload slots with a frame in flight
