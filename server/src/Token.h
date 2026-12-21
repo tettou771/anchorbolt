@@ -14,9 +14,9 @@
 //
 //   config/apps.json       {app-id: {token: hash, group?, hidden?, description?}}
 //     ONE roster per app: the agent token (publish-only identity for the
-//     app's supervisor — any registered => every ingest request / WS hello
-//     must authenticate), its wall group, the hidden flag and the operator's
-//     description. Mirrors the settings Apps tab.
+//     app's supervisor; every venue request (records, logs, control, live
+//     frames) must carry it), its wall group, the hidden flag and the
+//     operator's description. Mirrors the settings Apps tab.
 //
 //   config/operators.json  {name: {role, hash, created, scope?}}
 //     humans (and AIs) at the dashboard. Roles: viewer (read-only),
