@@ -13,6 +13,7 @@
 #include "Autostart.h"
 #include "Kiosk.h"
 #include "Version.h"
+#include "E2E.h"
 
 #include <algorithm>
 #include <iostream>
@@ -343,6 +344,11 @@ int main(int argc, char* argv[]) {
     }
     if (cmd == "where") {
         return cmdWhere(vector<string>(args.begin() + 1, args.end()));
+    }
+    // Not in the help: the E2E core's known-answer and negative tests
+    // (scripts/dev/e2e-smoke.sh).
+    if (cmd == "e2e-selftest") {
+        return e2e::cmdSelftest(vector<string>(args.begin() + 1, args.end()));
     }
 
     cerr << "anchorbolt: unknown command '" << cmd << "'\n" << endl;

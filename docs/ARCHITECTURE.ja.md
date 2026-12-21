@@ -15,6 +15,7 @@
 - [リモートアップデート](#リモートアップデート)
 - [ライブビューとリモートコントロール](#ライブビューとリモートコントロール)
 - [認証](#認証)
+- [E2E 暗号化（土台のみ、まだ使っていない）](#e2e-暗号化土台のみまだ使っていない)
 - [アプリの MCP token（`--mcp-token`）](#アプリの-mcp-token--mcp-token)
 - [フリートMCP（AIオペレーション）](#フリートmcpaiオペレーション)
 - [アプリが公開するステータスとアラート](#アプリが公開するステータスとアラート)
@@ -301,6 +302,54 @@ speed と balanced の幅の上限は、mode の上限、browser の `w`、`serv
 
 - **ペアリング** — `anchorbolt start --pair <code>` は、そのコードを（認証なしで。コード*そのもの*が認証です）新たに発行されたエージェントトークンと引き換え、会場マシン上に非公開で保存します（プラットフォームの状態ディレクトリ内の `anchorbolt.token.json`、パーミッション 0600、バイナリ名をキーとするので、以降の素の実行ではマシンがそれを再利用します）。`tc-...` の文字列が手作業でコピーされることは一切ありません。
 - **ログインコード** — オペレーター用に1つ発行すると、6桁を入力するだけでサインインできます。これは `os-...` セッショントークン（`state/sessions.json`）を発行し、それが `config/operators.json` を通して解決されるので、オペレーターを失効させればそのセッションも自動で無効になります。
+
+---
+
+## E2E 暗号化（土台のみ、まだ使っていない）
+
+予定：venue が log、画像、heartbeat、event の本文を、tenant の公開鍵で暗号化して送ります。serve の disk、backup、data の写しには暗号文しか残りません。tenant の秘密鍵はメンバーの browser と登録した device にだけあり、serve にはありません。**段 1 は、暗号の土台と下の byte の形だけです**。`start` と `serve` はまだ呼ばず、何も暗号化せず、鍵も作らず送りません。コードは `src/E2E.{h,cpp}`（C++）と `src/dashboard/e2e.js`（browser 用。dashboard はまだ読み込みません）。両側が同じ byte を作ることを `scripts/dev/e2e-smoke.sh` で確かめます。
+
+**方式。** HPKE（RFC 9180）の Base mode。DHKEM(X25519, HKDF-SHA256)、HKDF-SHA256、AES-256-GCM。どの封筒にも、venue の Ed25519 の署名を封筒全体に付けます。tenant の鍵を持つメンバーでも venue になりすませず、鍵を持たない serve も署名を確かめて偽物を捨てられます。鍵はどれも raw の 32 byte で、JSON の中では padding 無しの base64url です。X25519 の結果が全部 0 になる物（low-order の公開鍵、RFC 9180 7.1.4）は断ります。
+
+整数は big-endian。`str16` は u16 の長さとその byte 列です。
+
+**AAD**（送らず、両側が平文の metadata から作り直す）：`u8 ver(1) | str16 tenant_id | str16 app_id | u8 kind | u64 seq | i64 time_ms | str16 key_id`。kind は 1 log、2 thumb、3 screenshot、4 heartbeat、5 health、6 event、7 meta（app の名前、Description）、8 live（stream の setup）、9 member-key。HPKE の `info` は `"anchorbolt/e2e/v1/" + kind の名前`。
+
+**封筒**：`u8 ver(1) | u16 kem_id(0x0020) | u16 kdf_id(0x0001) | u16 aead_id(0x0002) | str16 key_id | 32 enc | u32 ct_len | ct | str16 venue_key_id | 64 sig`。署名は `"anchorbolt/e2e/v1/envelope-sig" | u32 len(AAD) | AAD | sig より前の封筒の全 byte` にかけます。sig の後ろに byte があれば断ります。
+
+**塊と live の frame**：stream の最初の封筒の HPKE context から、`chunk-key` か `live-key` で 32 byte の鍵を Export します。各 record はその鍵の AES-256-GCM で、nonce は `0 が 4 byte | u64 counter`、AAD は `u8 ver | u8 kind | u64 counter | str16 header`（live なら段、幅、crop、window の大きさ）。受け手は前より大きい counter だけを受け取ります。つなぎ直す時は必ず新しい封筒を作るので、同じ鍵で counter を 0 から始めることはありません。
+
+**live の setup**：kind が live の封筒で、平文は `u8 ver | u8 len | browser の nonce（16〜64 byte）`。browser は自分が出した nonce の時だけ受け取るので、serve は録っておいた古い stream を流せません。
+
+**tenant の鍵の hash**：`SHA-256("anchorbolt/tenant-key/v1" | str16 tenant_id | X25519 pk | Ed25519 pk)`。`key_id` は頭の 16 byte。pairing の command に入れる code は、頭の 20 byte の base32（RFC 4648、padding 無し）で 32 文字、160 bit。
+
+**venue の鍵**：venue のマシンごとに 1 つ。状態ディレクトリの `venue-key.json` に、初めて使う時に所有者だけが読める形（POSIX は 0600、Windows は token の file と同じ所有者だけの DACL）で作ります。他のユーザーが読める file、公開鍵が秘密鍵と合わない file、壊れた file は、黙って作り直さずに断り、どうすればいいかを出します。ID は `SHA-256("anchorbolt/venue-key/v1" | X25519 pk | Ed25519 pk)` の頭の 16 byte。
+
+**venue の証明書**（app の pairing を承認する admin の browser が、tenant の Ed25519 の鍵で作る。「この venue の鍵は、この app の分を作ってよい」という意味）：`u8 ver | str16 tenant_id | str16 app_id | 32 venue の X25519 pk | 32 venue の Ed25519 pk | 64 sig`。署名は `"anchorbolt/venue-cert/v1" | sig より前の全 byte` にかけます。証明書は app ごとに 1 つ。いくつもの app を動かすマシンは、venue の鍵は 1 つで、証明書を app の数だけ持ちます。封筒の検証と復号は、`verifyVenueCert` を通った証明書（C++ は `VerifiedVenue`、JS は `verifyVenueCert` が返した object）しか受け取らず、その tenant と `app_id` が封筒の物と同じ時だけ通します。だから venue は、自分の署名が正しくても、別の app の data になりすませません。証明書は app から引きます。封筒の `venue_key_id` からは引きません。
+
+**鍵の作り直しの文書**（今の tenant の Ed25519 の鍵で署名）：`u8 ver | str16 tenant_id | u64 generation | 32 新しい X25519 pk | 32 新しい Ed25519 pk | i64 time_ms | 64 sig`。署名は `"anchorbolt/rotate/v1" | sig より前の全 byte` にかけます。venue は、自分の tenant の物で、今の generation より大きい時だけ受け取ります。
+
+**後始末**：秘密は使い終わったら消し（`mbedtls_platform_zeroize`、`crypto_wipe`、JS では 0 で埋める）、ID や code は定数時間で比べます。鍵は `psa_generate_random`（OS の entropy）で作ります。PSA Crypto の初期化に失敗したら、どの操作も失敗します（鍵を作らず、暗号化も復号もしない）。
+
+**依存**（どれも static で、symbol は外に出しません）：
+
+| library | 版 | license | 使う所 |
+|---|---|---|---|
+| [TF-PSA-Crypto](https://github.com/Mbed-TLS/TF-PSA-Crypto)（Mbed TLS 4.1 LTS の暗号の部分） | 1.1.0。`local.cmake` が SHA-256 を固定して取ってくる | Apache-2.0 OR GPL-2.0-or-later（Apache-2.0 で使う） | SHA-256、HMAC、AES-GCM、乱数 |
+| [Monocypher](https://monocypher.org) | 4.0.3。`third_party/monocypher` に同梱 | BSD-2-Clause か CC0-1.0（`LICENCE.md`） | X25519、Ed25519 |
+| WebCrypto | browser の物 | — | `e2e.js` の全部。JS の library は無し |
+
+Linux では、process に system の `libmbedcrypto.so`（Mbed TLS 2.28、ffmpeg と librist 経由）と `libsodium` も読み込まれ、同じ `psa_*`、`crypto_*` の名前を持っています。暗号の library は `-fvisibility=hidden` で build し、binary は `--exclude-libs,ALL` で link するので、そういう symbol は 1 つも export されません。TrussC の `tcxTls`（Mbed TLS 3.6）を同じ binary に入れないでください。PSA の core が 2 つになり、`psa_*` が二重に定義されます。
+
+**試験**：`anchorbolt e2e-selftest`（help には出さない）と `scripts/dev/e2e-smoke.sh <binary>`。詳しくは英語版を見てください。
+
+**有効にする前にやる事**（段 2 以降。これが済むまで、この土台は使いません）：
+
+- serve は、保存した暗号文をそのまま送り直す（封筒を作り直さない）。
+- serve が鍵の作り直しの文書の chain を持ち、venue と browser は信じている鍵から今の鍵までたどる。
+- 鍵を作り直したら、venue の証明書を全部、新しい鍵で出し直す。
+- venue の証明書の取り消し（外したマシン、pairing し直した app）。
+- Windows では、venue の鍵の file を読む時にも DACL を確かめる（今は作る時だけ）。
 
 ---
 
