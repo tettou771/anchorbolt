@@ -146,6 +146,9 @@ const char* testRoot() {
 
 bool stopRequested() { return t_env && t_env->stop && t_env->stop->load(); }
 
+// The tools' cwd for this scan ("" = none usable: no tool is run).
+thread_local fs::path t_workDir;
+
 fs::path rooted(const fs::path& p) {
     const char* r = testRoot();
     if (!r) return p;
@@ -157,7 +160,7 @@ bool isFile(const fs::path& p) {
     return fs::is_regular_file(p, ec);
 }
 
-[[maybe_unused]] bool isDir(const fs::path& p) {
+bool isDir(const fs::path& p) {
     error_code ec;
     return fs::is_directory(p, ec);
 }
@@ -254,6 +257,8 @@ bool secretEnvEntry(const Str& nameEq) {
 // (capped). False on launch failure, timeout or a non-zero exit.
 bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
     out.clear();
+    if (t_workDir.empty()) return false;
+    const wstring cwdW = t_workDir.wstring();
     wstring cl = L"\"" + exe.wstring() + L"\"";
     for (auto& a : args) cl += L" " + fs::path(a).wstring();   // fixed ASCII literals
 
@@ -303,7 +308,7 @@ bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
     BOOL ok = attrOk && CreateProcessW(exeW.c_str(), clBuf.data(), nullptr, nullptr, TRUE,
                                        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT |
                                            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
-                                       envBlock.data(), nullptr, &si.StartupInfo, &pi);
+                                       envBlock.data(), cwdW.c_str(), &si.StartupInfo, &pi);
     if (attrOk) DeleteProcThreadAttributeList(attrs);
     CloseHandle(wr);
     CloseHandle(nul);
@@ -352,9 +357,11 @@ bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
 
 bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
     out.clear();
+    if (t_workDir.empty()) return false;
     // Everything the child needs is built before fork (only async-signal-
     // safe calls between fork and exec).
     string exeS = exe.string();
+    string cwdS = t_workDir.string();
     vector<char*> argv;
     argv.push_back(const_cast<char*>(exeS.c_str()));
     for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
@@ -384,6 +391,9 @@ bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
         // that calls setsid() leaves the group and would outlive the kill;
         // these tools' read-only commands do not.)
         setpgid(0, 0);
+        // Never start's cwd: whatever the tool writes there lands in the
+        // scan's temp dir.
+        if (chdir(cwdS.c_str()) != 0) _exit(127);
         dup2(devnull, STDIN_FILENO);
         dup2(pfd[1], STDOUT_FILENO);
         dup2(devnull, STDERR_FILENO);
@@ -714,12 +724,29 @@ Env snapshotEnv() {
 
 Json scan(const Env& env) {
     t_env = &env;
+    // A fresh, private cwd for the tools; what they leave there (logs) goes
+    // with it at the end. Without one, tools are found but not run.
+    error_code ec;
+    t_workDir.clear();
+    if (!env.workDir.empty() && env.workDir.is_absolute()) {
+        fs::remove_all(env.workDir, ec);
+        ec.clear();
+        fs::create_directories(env.workDir, ec);
+        if (!ec && isDir(env.workDir)) {
+#ifndef _WIN32
+            fs::permissions(env.workDir, fs::perms::owner_all, fs::perm_options::replace, ec);
+#endif
+            t_workDir = env.workDir;
+        }
+    }
     Json raw = Json::array();
     for (auto f : {scanRustDesk, scanAnyDesk, scanTeamViewer, scanChromeRd}) {
         if (stopRequested()) break;
         Json e = f();
         if (e.is_object()) raw.push_back(e);
     }
+    if (!t_workDir.empty()) fs::remove_all(t_workDir, ec);
+    t_workDir.clear();
     t_env = nullptr;
     return sanitize(raw);
 }

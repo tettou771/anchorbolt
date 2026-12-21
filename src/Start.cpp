@@ -192,16 +192,25 @@ class RdScanner {
 public:
     // ANCHORBOLT_TEST_RD_INTERVAL_SEC replaces the 10 minutes: a TEST HOOK ONLY.
     // The environment is copied here, on the main thread (see rdesk::Env).
-    RdScanner() : env_(rdesk::snapshotEnv()) {
+    // workDir: the tools' private cwd (each scan creates and removes it).
+    explicit RdScanner(const fs::path& workDir) : env_(rdesk::snapshotEnv()) {
         const char* v = getenv("ANCHORBOLT_TEST_RD_INTERVAL_SEC");
         int n = v && *v ? atoi(v) : 0;
         intervalSec_ = n > 0 ? n : 600;
         env_.stop = &stop_;
+        env_.workDir = workDir;
         thread_ = thread([this] { run(); });
     }
     ~RdScanner() {
         stop_ = true;
         if (thread_.joinable()) thread_.join();
+        // A scan ended early may have left its dir; the parent goes too
+        // when nothing else is in it.
+        error_code ec;
+        if (!env_.workDir.empty()) {
+            fs::remove_all(env_.workDir, ec);
+            fs::remove(env_.workDir.parent_path(), ec);
+        }
     }
     // The report to send now, if any (called per heartbeat).
     optional<Json> due() {
@@ -5790,7 +5799,16 @@ int cmdStart(const vector<string>& args) {
     // and not with --no-disk (the tools write logs of their own, e.g.
     // RustDesk on every --get-id).
     unique_ptr<RdScanner> rdScanner;
-    if (push && !opt.noDisk) rdScanner = make_unique<RdScanner>();
+    if (push && !opt.noDisk) {
+        // The tools run in <state>/<id>/tmp/rd-scan-<pid> (a tool may write
+        // logs into its cwd), never in start's own cwd.
+#ifdef _WIN32
+        const string pid = to_string(GetCurrentProcessId());
+#else
+        const string pid = to_string(getpid());
+#endif
+        rdScanner = make_unique<RdScanner>(datadir::stateBase() / opt.appId / "tmp" / ("rd-scan-" + pid));
+    }
     int restarts = 0;
     while (!g_stop) {
         // The app's log for this run (a daily file, or none with --no-disk).
