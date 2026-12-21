@@ -236,9 +236,9 @@ kind ごとの body：
 | `heartbeat` | JSON の object：app の `tc_get_health` の返事をそのまま、そこに venue の項目：`machine {memTotalBytes, memAvailBytes}`（byte）、`caps {control, update, reboot, screenshots, mcp}`、`git`、`custom`（`tc_get_status` の返事、空でない時）。app が答えない間は `{pid}` か `{pid, responding: false, silentSec}` | `heartbeat-<日>.jsonl` に1行足し、一番新しい物を app の health にします。`responding` と `screenshots` は **header** から読み、body からは読みません |
 | `event` | JSON `{"text": "<文>"}` | `alert-<日>.jsonl` に1行足し、通知します（遅れて来た event の扱いあり）。`text` が空なら断ります |
 | `thumb` | JPEG、1 byte〜4 MiB | `thumbs/<stamp>.jpg` に書きます。一番新しい物と byte まで同じで、それより新しい frame は、新しい file を作らずに確認します |
-| `image` | JPEG、1 byte〜4 MiB | `images/<name>/<stamp>.jpg` に書きます。名前は app ごとに32まで |
+| `image` | JPEG、1 byte〜4 MiB | `images/<name>/<stamp>.jpg` に書きます。名前は app ごとに32まで（同じ request の新しい名前も数える。serve は名前ごとに一番新しい JPEG を memory に持つので、app ごとに最大 32 × 4 MiB） |
 | `remote-desktop` | JSON の配列：報告 `[{tool, id?, alias?, version?, config?, server?, apiServer?}]`（8件まで） | もう一度検査し（`rdesk::sanitize`）、memory と app の registry にだけ持ち、履歴には書きません。`--remote-desktop-links off` なら捨てます。ID が変われば ID を書かない `remote-desktop` event を残します |
-| それ以外の kind | 任意の byte、4 MiB まで | 中身を見ずに `other/<kind>/<stamp>-<seq>.bin` に置き（app ごとに16種類まで、kind ごとに新しい1000個まで、他と同じく `--keep-days` を過ぎたら消す）、数え、通知はせず、`/api/apps` の `unknown: {<kind>: {atMs, count}}` で dashboard に渡します（dashboard は無視します） |
+| それ以外の kind | 任意の byte、4 MiB まで | 中身を見ずに `other/<kind>/<stamp>-<seq>.bin` に置き（app ごとに16種類まで。`other/` にすでにある kind と、同じ request の新しい kind も数える。kind ごとに新しい1000個まで、他と同じく `--keep-days` を過ぎたら消し、空になった kind の dir も消す）、数え、通知はせず、`/api/apps` の `unknown: {<kind>: {atMs, count}}` で dashboard に渡します（`count` はその kind の分かっている file の数、disk で見つけただけの kind の `atMs` は 0。dashboard は無視します） |
 
 server がずっと受け取れない record（空か大きすぎる画像、33個目の画像の名前、
 text の無い event、object でない heartbeat の body、決まりに合わない kind の
@@ -326,7 +326,10 @@ false, "error": "<文>"}`。`result` は restart、update、rollback、reboot �
 `{message}`、`list_tools` では MCP の `tools/list` の結果、`call` では tool の
 返事そのまま（画像の tool なら base64 の JPEG を含む）。live の入力
 （`reply: false`）には結果がありません。tool の呼び出しとその結果は平文で
-server を通り、server の disk には書きません。
+server を通り、server の disk には書きません。JSON で 8 MiB を超える結果は、
+代わりに `{"id", "ok": false, "error": "result too large (<n> bytes)"}` として
+送ります。413 の後は結果を1回の poll に1つずつ送り、1つだけで断られた結果も
+同じように置き換えます。
 
 返事 `200`：
 
@@ -441,7 +444,7 @@ data はその場に残ります。venue は error で data を捨てません�
 | 507、`spool` あり | partial | 通った分は同じ。残りは次の周期 |
 | `version_mismatch`、または 404 | mismatch | 1回だけ言う（log と event log）。ゆっくり。record は spool に残る |
 | 401、403 | refused | 「check the agent token」を1回。ゆっくり |
-| 413 | too large | 1 request の record の数を半分にして次の周期に（成功するたびに倍に戻す）。1件だけで断られたら rejected と同じ |
+| 413 | too large | 1 request の record の数を半分にして次の周期に（成功するたびに倍に戻す）。1件だけで断られた record は spool に残し、その record だけ別に待たせ（60秒、1時間まで倍々）、他の record は送り続ける（新しい分は heartbeat と event を画像より先に詰める） |
 | 400（他の code）、415、この形でない 200 | rejected | 違う返事ごとに1回 log に書く。ゆっくり。batch は残す |
 | 5xx（`spool` 無し）、429、返事無し | retry | 次の poll の周期 |
 
@@ -453,7 +456,7 @@ data はその場に残ります。venue は error で data を捨てません�
 | `log_moved`（409）、`pos` あり | moved | cursor を `pos` へ動かす（前にも後ろにも）。その場所が手元に無ければ、それより古くない一番古い file から reset として送り直す |
 | `version_mismatch`、または 404 | mismatch | 1回だけ言う。ゆっくり。batch は残す |
 | 401、403 | refused | 1回だけ言う。ゆっくり |
-| 413 | too large | batch の行数を半分にして作り直す。1行だけで断られた時は、この process で server がそれより大きい request を受け取った事がある時だけ捨て（大きさを log に書き、次の batch は reset）、そうでなければ残してゆっくり |
+| 413 | too large | batch の行数を半分にして作り直す。1行だけで断られた時は、その request が、この process から server が受け取ったどの request よりも大きい時（何か1つは受け取っている事）だけ捨て（大きさを log に書き、次の batch は reset）、そうでなければ（まだ何も受け取っていない、または同じ大きさ以上が通っている）残してゆっくり |
 | 400（`unknown_log_source` を含む）、415、この形でない 200 | rejected | 違う返事ごとに1回 log に書く。ゆっくり。batch は残す |
 | 5xx（`storage_full` を含む）、429、返事無し | retry | 次の poll の周期、同じ batch |
 
@@ -464,7 +467,8 @@ data はその場に残ります。venue は error で data を捨てません�
 | 200、`proto` 0 | 送った ack を消し、`cmds`、`live`、`want`、`pollMs` を取る |
 | `version_mismatch`、または 404 | 1回だけ言う。次の poll は60秒後。結果は残してまた送る |
 | 401、403 | 1回だけ言う。60秒 |
-| 400、413、415、この形でない 200 | 違う返事ごとに1回 log に書く。60秒 |
+| 413 | ここから結果を1回の poll に1つずつ送る（出し切るまで）。1つだけで断られた結果は `result too large` の error にする。60秒 |
+| 400、415、この形でない 200 | 違う返事ごとに1回 log に書く。60秒 |
 | それ以外、返事無し | 「unreachable」を1回。普段の間隔 |
 
 **live**（`CommandChannel::uploadLoop`）：200 で `proto` 0 → 送った ack を消し、
@@ -494,6 +498,7 @@ event log に1回だけこう書きます：
 | thumb、image、それ以外の kind の body | 4 MiB（断る） |
 | app ごとの status image の名前 | 32（それを超える新しい名前は断る） |
 | app ごとの知らない kind | 16（断る）。kind ごとに file は1000個まで残す |
+| command の結果1つ（venue） | JSON で 8 MiB（超えたら error として送る） |
 | live の frame、crop | それぞれ 4 MiB（`413 too_large`） |
 | 1 request の control の ack、結果 | 256、64（それ以上は無視） |
 | 1つの返事の command | 32 |

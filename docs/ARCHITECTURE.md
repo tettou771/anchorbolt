@@ -136,11 +136,15 @@ records, sent in batches of up to 500.
 
 **Live first.** Sending runs on its own thread. Before each request it
 looks for records of the last ten minutes the server does not hold yet and
-sends those first (oldest first); the backlog — older records, in order —
+sends those first (the heartbeats and events before the images, each oldest
+first); the backlog — older records, in order —
 takes turns with log batches in the time left. So after a long outage the
 dashboard's current state and any fresh event arrive within seconds, and the
 backlog drains behind them. This is why the server keeps a set of sequence
-ranges rather than a single position.
+ranges rather than a single position. A record that the server or a proxy
+refuses as too large (413) even on its own — a big status image behind a
+proxy with a small body limit — stays in the spool and waits on its own retry
+(60 s, doubling up to an hour) while the other records go on.
 
 **The wire.** Records of every kind go together to `POST
 /api/v/<id>/records`, framed: a batch header (`spool`, `from` = the oldest
@@ -276,9 +280,10 @@ minute; so do other `400`s and `415`
 say why; the reply is logged once). A `413` means the batch is too big as
 sent: the venue halves its line count and tries again (the count doubles back
 with each accepted batch). It drops a line only when that line alone is
-refused and the server has taken a bigger request before (logged with its
-size; the next batch is a reset); otherwise it keeps the line and retries
-once a minute. Network errors and other `5xx` retry as before.
+refused and is bigger than every request the server took from this process
+before (and it took one; logged with its size; the next batch is a reset);
+otherwise (nothing taken yet, or a request at least as big went through) it
+keeps the line and retries once a minute. Network errors and other `5xx` retry as before.
 
 **The wire.** Each batch is `POST /api/v/<id>/log`, JSON, and is answered
 `{"ok": true, "proto": 0, "pos": {...}}`; the 409 is the error `log_moved`

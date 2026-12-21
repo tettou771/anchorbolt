@@ -245,9 +245,9 @@ Body by kind:
 | `heartbeat` | JSON object: the app's `tc_get_health` reply passed through, plus the venue's fields: `machine {memTotalBytes, memAvailBytes}` (bytes), `caps {control, update, reboot, screenshots, mcp}`, `git`, `custom` (the `tc_get_status` reply, when not empty). While the app does not answer: `{pid}` or `{pid, responding: false, silentSec}` | appends a row to `heartbeat-<day>.jsonl`; the newest becomes the app's health. It reads `responding` and `screenshots` from the **header**, never from the body |
 | `event` | JSON `{"text": "<string>"}` | appends a row to `alert-<day>.jsonl` and notifies (see late events); an empty `text` is refused |
 | `thumb` | the JPEG, 1 byte to 4 MiB | writes `thumbs/<stamp>.jpg`; a frame byte-identical to the newest and newer than it is acknowledged without a new file |
-| `image` | the JPEG, 1 byte to 4 MiB | writes `images/<name>/<stamp>.jpg`; at most 32 names per app |
+| `image` | the JPEG, 1 byte to 4 MiB | writes `images/<name>/<stamp>.jpg`; at most 32 names per app, counting the new names in the same request (serve keeps the newest JPEG of each name in memory, so at most 32 × 4 MiB per app) |
 | `remote-desktop` | JSON array: the report `[{tool, id?, alias?, version?, config?, server?, apiServer?}]` (≤ 8 entries) | checks it again (`rdesk::sanitize`) and keeps it in memory and the app registry only, never in history; dropped when `--remote-desktop-links off`; an ID change records a `remote-desktop` event without the IDs |
-| any other kind | any bytes, up to 4 MiB | stores it opaque as `other/<kind>/<stamp>-<seq>.bin` (at most 16 such kinds per app, the newest 1000 files per kind, removed after `--keep-days` like everything else), counts it, never notifies, and shows it to the dashboard as `unknown: {<kind>: {atMs, count}}` in `/api/apps` (the dashboard ignores it) |
+| any other kind | any bytes, up to 4 MiB | stores it opaque as `other/<kind>/<stamp>-<seq>.bin` (at most 16 such kinds per app, counting the ones already in `other/` and the new ones in the same request; the newest 1000 files per kind; removed after `--keep-days` like everything else, and an emptied kind dir goes too), counts it, never notifies, and shows it to the dashboard as `unknown: {<kind>: {atMs, count}}` in `/api/apps` (`count`: files known for the kind; `atMs` 0 for kinds only found on disk; the dashboard ignores it) |
 
 A record the server will never take (an empty or oversized image, a 33rd
 image name, an event without text, a heartbeat body that is not an object, a
@@ -337,7 +337,10 @@ A result: `{"id": "<command id>", "ok": true, "result": {...}}` or `{"id",
 rollback and reboot, the MCP `tools/list` result for `list_tools`, and the
 tool's raw result for `call` (for an image tool it holds the base64 JPEG).
 Live input (`reply: false`) gets no result. Tool calls and their results
-pass through the server in plaintext and are not written to its disk.
+pass through the server in plaintext and are not written to its disk. A
+result whose JSON is over 8 MiB is sent as `{"id", "ok": false, "error":
+"result too large (<n> bytes)"}` instead; after a 413 the venue sends the
+results one per poll, and one refused alone is replaced the same way.
 
 Reply `200`:
 
@@ -455,7 +458,7 @@ only in the 413 case below.
 | 507 with `spool` | partial | the same for what got through; the rest goes next cycle |
 | `version_mismatch`, or 404 | mismatch | says it once (log and event log) and retries slowly; records stay spooled |
 | 401, 403 | refused | says once "check the agent token"; slowly |
-| 413 | too large | halves the records per request and tries again next cycle (doubles back after each success); one record alone refused: as rejected |
+| 413 | too large | halves the records per request and tries again next cycle (doubles back after each success); one record refused alone stays in the spool and waits on its own (60 s, doubling up to 1 h) while the other records go on (the live window packs heartbeats and events before images) |
 | 400 (other codes), 415, a 200 that is not this shape | rejected | logs the error once per distinct reply; slowly; the batch is kept |
 | 5xx (no `spool`), 429, no answer | retry | next poll cycle |
 
@@ -467,7 +470,7 @@ only in the 413 case below.
 | `log_moved` (409) with `pos` | moved | moves its cursor to `pos` (back or forward); if that spot is gone locally, resends from the oldest file not older than it, as a reset |
 | `version_mismatch`, or 404 | mismatch | says it once; slowly; the batch is kept |
 | 401, 403 | refused | says once; slowly |
-| 413 | too large | halves the lines per batch and rebuilds it; a single line refused is dropped only when the server has taken a bigger request from this process before (logged with its size; the next batch is a reset), else kept and tried slowly |
+| 413 | too large | halves the lines per batch and rebuilds it; a single line refused is dropped only when its request is bigger than every request the server took from this process before, and it took one (logged with its size; the next batch is a reset); else (nothing taken yet, or one at least as big went through) kept and tried slowly |
 | 400 (incl. `unknown_log_source`), 415, a 200 that is not this shape | rejected | logs once per distinct reply; slowly; the batch is kept |
 | 5xx (incl. `storage_full`), 429, no answer | retry | next poll cycle, same batch |
 
@@ -478,7 +481,8 @@ only in the 413 case below.
 | 200 with `proto` 0 | clears the acks it sent, takes `cmds`, `live`, `want`, `pollMs` |
 | `version_mismatch`, or 404 | says it once; next poll in 60 s; results are kept and sent again |
 | 401, 403 | says once; 60 s |
-| 400, 413, 415, a 200 that is not this shape | logs once per distinct reply; 60 s |
+| 413 | the results go one per poll from now on (until they are out); a result refused alone becomes the `result too large` error; 60 s |
+| 400, 415, a 200 that is not this shape | logs once per distinct reply; 60 s |
 | anything else, no answer | "unreachable" once; the normal interval |
 
 **Live** (`CommandChannel::uploadLoop`): 200 with `proto` 0 → clears the
@@ -510,6 +514,7 @@ this venue's version now`.
 | thumb / image / other-kind body | 4 MiB (refused) |
 | status image names per app | 32 (a new name past that is refused) |
 | other kinds per app | 16 (refused); 1000 files per kind kept |
+| one command result (venue) | 8 MiB of JSON (bigger: sent as an error) |
 | live frame, crop | 4 MiB each (`413 too_large`) |
 | control acks / results per request | 256 / 64 (more are ignored) |
 | commands per reply | 32 |
