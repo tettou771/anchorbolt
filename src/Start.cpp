@@ -167,6 +167,7 @@ atomic<bool> g_updateVerify{false};      // next app run must prove the update
 atomic<uint64_t> g_appLaunch{0};
 atomic<int> g_appWinW{0}, g_appWinH{0};
 atomic<int> g_appFps{0};   // 0 = not known
+atomic<uint64_t> g_appUp{0};   // bumped each time a launch turns healthy
 void onSignal(int) { g_stop = true; }
 
 // Sleep in small slices so SIGINT stays responsive.
@@ -3785,10 +3786,16 @@ private:
                 bool input = !jsafe::boolean(job.cmd, "reply", true);
                 // Stale input (the app hung or the queue backed up) is no use:
                 // a click seconds late lands somewhere else.
-                if (input && (inputFailing ||
-                              chrono::steady_clock::now() - job.at > chrono::seconds(kInputStaleSec))) {
+                auto now = chrono::steady_clock::now();
+                if (input && now - job.at > chrono::seconds(kInputStaleSec)) {
                     ++inputDropped;
                     continue;
+                }
+                // Failing input: one probe per kInputRetry, the rest dropped. A
+                // relaunch that turned healthy since lets the next one through.
+                if (input && inputFailing) {
+                    if (g_appUp != inputFailUp) inputRetryAt = {};
+                    if (now < inputRetryAt) { ++inputDropped; continue; }
                 }
                 ++running;
                 lock.unlock();
@@ -3965,6 +3972,10 @@ private:
                 inputDropped = 0;
             }
             inputFailing = !ok;
+            if (!ok) {
+                inputRetryAt = chrono::steady_clock::now() + kInputRetry;
+                inputFailUp = g_appUp;
+            }
             return Json();
         }
 
@@ -4396,6 +4407,7 @@ private:
 
         static constexpr int kInputTimeoutSec = 2;   // live input: app read timeout
         static constexpr int kInputStaleSec = 3;     // live input older than this is dropped
+        static constexpr chrono::seconds kInputRetry{1};   // failing input: probe interval
 
         struct Job {
             Json cmd;
@@ -4455,6 +4467,8 @@ private:
         double shotDpi = 0;
 
         bool inputFailing = false; // the last live input failed
+        chrono::steady_clock::time_point inputRetryAt{};  // failing: next probe
+        uint64_t inputFailUp = 0;  // g_appUp when the last input failed
         chrono::steady_clock::time_point liveInputAt{};   // the last live input came in
         uint64_t inputDropped = 0;
 
@@ -6032,6 +6046,7 @@ int cmdStart(const vector<string>& args) {
                 if (notifier) notifier->healthyTick();
                 if (!healthy) {
                     healthy = true;
+                    ++g_appUp;
                     logNotice("anchorbolt") << "app healthy (fps "
                                        << (*h).value("fps", 0.0f) << ", "
                                        << (*h).value("width", 0) << "x" << (*h).value("height", 0) << ")";

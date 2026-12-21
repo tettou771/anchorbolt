@@ -18,6 +18,10 @@
 #   h. live view: frames while a browser polls, the stream stops soon after
 #   i. live input via /api/input: answered at once, lands in order
 #   j. an input storm does not hold up the dashboard
+#   r. live input while the app is down: the failure is logged once; once
+#      the app is back, input reaches it again within ~2 s ("live input
+#      works again"); input queued longer than 3 s (behind a slow call)
+#      is still dropped
 #   k. records and logs slowed down by 8 s do not delay commands
 #   l. --no-screenshots: live refused by the server, image calls by the venue
 #   m. old WebSocket options (start --ws-url/--ws-port, config wsUrl/wsPort,
@@ -591,6 +595,57 @@ read -r S7 R7 <<<"$(timed '{"action":"restart"}')"
 echo "  restart while the app is down: ${S7}s: $(jq -c . <<<"$R7")"
 check "restart answered within 5 s while the app is down" eval 'le $S7 5 && okr "$R7"'
 rm -f "$T/crash"
+stop_venue
+
+log "r. live input recovers after the app was down"
+start_venue
+input() {  # $1 = key
+    curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
+        -d "{\"tool\":\"tc_key_press\",\"args\":{\"key\":$1}}" "$URL/api/input/smoke"
+}
+landed() { grep -q "\"key\": $1}" "$T/calls.jsonl" 2>/dev/null; }
+LOG0=$(wc -l < "$T/start.log")
+newlog() { tail -n +$((LOG0 + 1)) "$T/start.log"; }
+: > "$T/calls.jsonl"
+input 300
+for _ in $(seq 30); do landed 300 && break; sleep 0.1; done
+check "input lands before the app goes down" landed 300
+touch "$T/crash"
+APP=$(app_pid)
+kill -9 "$APP"
+# Keep clicking while the app is down (it exits at once on each launch).
+for i in $(seq 20); do input $((400 + i)); sleep 0.2; done
+NFAIL=$(newlog | grep -c 'live input .* failed: .*dropping queued input')
+check "failure while the app is down logged once ($NFAIL)" [ "$NFAIL" = 1 ]
+rm -f "$T/crash"
+NEW=$(wait_app "$APP") || NEW=
+BACK_T0=$(date +%s.%N)
+REACHED=
+for i in $(seq 40); do
+    input $((500 + i))
+    if grep -q '"key": 5[0-9][0-9]}' "$T/calls.jsonl"; then
+        REACHED=$(python3 -c "print('%.2f' % ($(date +%s.%N) - $BACK_T0))"); break
+    fi
+    sleep 0.1
+done
+echo "  app back (pid ${NEW:-?}); input reached it after ${REACHED:-never}s"
+check "input reaches the app again within 2.5 s of its relaunch (${REACHED:-never}s)" \
+    eval '[ -n "$REACHED" ] && le "$REACHED" 2.5'
+sleep 0.5
+check "\"live input works again\" logged" eval 'newlog | grep -q "live input works again"'
+# Stale input: queued behind a 7 s call (sent 1.5 s ahead, the venue polls
+# fast now), it is older than 3 s when its turn comes.
+: > "$T/calls.jsonl"
+cmd '{"action":"call","tool":"tc_slow","args":{"sec":7}}' > "$T/r.out" &
+SLOWPID=$!
+sleep 1.5
+input 600
+wait $SLOWPID
+input 601
+for _ in $(seq 30); do landed 601 && break; sleep 0.1; done
+check "the slow call ran (got $(jq -c . "$T/r.out" 2>/dev/null))" grep -q tc_slow "$T/calls.jsonl"
+check "input queued over 3 s is dropped" eval '! landed 600'
+check "fresh input after it still lands" landed 601
 stop_venue
 
 log "g. start dies after the command was handed over"
