@@ -858,7 +858,7 @@ void startUpdateJob(const StartOptions& opt) {
 #endif
             if (code != 0) {
                 string fmsg = "update FAILED (exit " + to_string(code) + "): " + cmd +
-                              " — app keeps running on the old binary";
+                              " - app keeps running on the old binary";
                 eventLog("[update] " + fmsg);
                 if (auto n = g_notifier) n->notify("update", fmsg);
                 ok = false;
@@ -3849,7 +3849,7 @@ private:
                     startUpdateJob(opt);
                     reply["ok"] = true;
                     reply["result"] = {{"message",
-                        "update started — progress streams into the log; the app restarts only if the build succeeds"}};
+                        "update started - progress streams into the log; the app restarts only if the build succeeds"}};
                 }
             } else if (action == "rollback") {
                 fs::path prev = opt.runPath + ".prev";
@@ -4565,7 +4565,7 @@ bool loadConfig(const fs::path& path, StartOptions& opt) {
         return false;
     }
     if (c.contains("token")) {
-        cerr << "anchorbolt start: config contains a 'token' key — refusing to read it.\n"
+        cerr << "anchorbolt start: config contains a 'token' key - refusing to read it.\n"
              << "Configs end up in git; put the token in a separate file and point\n"
              << "'tokenFile' at it (or use the ANCHORBOLT_TOKEN env var)." << endl;
     }
@@ -4819,7 +4819,7 @@ bool promptOnboard(StartOptions& opt, const string& intro = "") {
                 logNotice("anchorbolt") << "paired as '" << opt.appId << "'";
                 return true;
             }
-            cerr << "  " << err << " — try again" << endl;
+            cerr << "  " << err << " - try again" << endl;
         } else {
             opt.token = line;   // whoami validates it and resolves the id next
             return true;
@@ -5581,7 +5581,7 @@ int cmdStart(const vector<string>& args) {
             resolvedId = true;
         } else if (sysutil::stdinIsTty()) {
             if (!promptOnboard(opt, mismatchMsg)) {
-                cerr << "  cancelled — the identity for " << saved.serverUrl
+                cerr << "  cancelled - the identity for " << saved.serverUrl
                      << " was kept." << endl;
                 return 1;
             }
@@ -6179,7 +6179,7 @@ int cmdStart(const vector<string>& args) {
         if (!g_stop) {
             fireEvent("restart", restartReason.empty()
                 ? "restarting (#" + to_string(restarts) + ")"
-                : restartReason + " — restarting (#" + to_string(restarts) + ")");
+                : restartReason + " - restarting (#" + to_string(restarts) + ")");
         }
     }
 

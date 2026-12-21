@@ -19,7 +19,43 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 using namespace std;
+
+#ifdef _WIN32
+// Our output is UTF-8 (paths, app names, the app's own log lines). A console
+// on a legacy code page (932 on Japanese Windows) would show it garbled, so
+// while anchorbolt runs in a console its output code page is UTF-8; the
+// previous one comes back at exit (a normal return or exit(), not a kill).
+// Pipes and files are untouched: CLI text itself is kept ASCII for them.
+namespace {
+struct ConsoleUtf8 {
+    UINT prev = 0;   // 0 = nothing to restore
+    ConsoleUtf8() {
+        auto isConsole = [](DWORD which) {
+            HANDLE h = GetStdHandle(which);
+            DWORD mode = 0;
+            return h && h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode);
+        };
+        if (!isConsole(STD_OUTPUT_HANDLE) && !isConsole(STD_ERROR_HANDLE)) return;
+        UINT cp = GetConsoleOutputCP();
+        if (cp != 0 && cp != CP_UTF8 && SetConsoleOutputCP(CP_UTF8)) prev = cp;
+    }
+    ~ConsoleUtf8() {
+        if (prev) SetConsoleOutputCP(prev);
+    }
+};
+}  // namespace
+#endif
 
 // Short help by default; the full reference is behind --help --verbose so the
 // everyday flags aren't buried under watchdog/thumbnail/notify/update tuning.
@@ -50,7 +86,7 @@ static void printHelp(bool verbose) {
             "                     6-digit pairing code (or pass --pair <code> / --token <tc-...>).\n"
             "                     URL persists per-install, so later runs need neither --server\n"
             "                     nor --pair. Pass --no-server to force local-only.\n"
-            "                     The id is server-assigned — there is no --id.\n"
+            "                     The id is server-assigned - there is no --id.\n"
             "  --config <file>    JSON config, comments allowed (auto-loads ./anchorbolt.json)\n"
             "  --generate-config  print a commented config template to stdout and exit\n"
             "\n"
@@ -89,13 +125,13 @@ static void printHelp(bool verbose) {
         "                     log{dir,keepDays}, spool{keepDays,maxMB},\n"
         "                     thumb{interval,width,quality}, tokenFile,\n"
         "                     notify (webhook notifications, see below; legacy key\n"
-        "                     'sinks' still accepted). No 'server'/'token'/'id' keys —\n"
+        "                     'sinks' still accepted). No 'server'/'token'/'id' keys -\n"
         "                     the fleet URL is per-install (--server once) and the token\n"
         "                     is a secret (tokenFile or the env), so neither belongs in a\n"
         "                     config that lands in git.\n"
         "                     notify: [{preset: slack|discord|ntfy|uptime-kuma, url|urlEnv|\n"
         "                     urlFile, events?: [restart,up,down,update,stop,alert], body?,\n"
-        "                     method?, contentType?, interval?}] — ONE templated HTTP\n"
+        "                     method?, contentType?, interval?}] - ONE templated HTTP\n"
         "                     engine ({{app}} {{event}} {{msg}} {{time}}); presets prefill\n"
         "                     it. uptime-kuma = heartbeat mode (pings while healthy).\n"
         "  --cwd <dir>        working directory for the app (default: the binary's directory)\n"
@@ -139,15 +175,15 @@ static void printHelp(bool verbose) {
         "  --token-file <path>  read the token from a file (keeps it out of ps/plists)\n"
         "  --pair <code>      redeem a 6-digit pairing code at --server for this app's\n"
         "                     id + token, then persist them (0600) to anchorbolt.token.json\n"
-        "                     in the platform state dir — keyed by binary name, never in a\n"
-        "                     repo — so later plain runs reuse them\n"
+        "                     in the platform state dir - keyed by binary name, never in a\n"
+        "                     repo - so later plain runs reuse them\n"
         "  --deny-update      refuse remote update/rollback for this app. Update is allowed\n"
         "                     by default (operators trigger the pipeline: git pull --ff-only,\n"
-        "                     trusscli update, trusscli build --release --yes — run in the project dir while\n"
+        "                     trusscli update, trusscli build --release --yes - run in the project dir while\n"
         "                     the old app keeps running; restart only on success, auto-rollback\n"
         "                     to <binary>.prev if the new binary fails its first run; if the\n"
         "                     pull brings nothing new the rest is skipped. Override the pipeline\n"
-        "                     via the config 'update' array — e.g. prepend \"trusscli upgrade\"\n"
+        "                     via the config 'update' array - e.g. prepend \"trusscli upgrade\"\n"
         "                     to update TrussC itself; custom pipelines always run fully.)\n"
         "  --deny-reboot      refuse the remote machine reboot for this app (config\n"
         "                     'denyReboot'). Without it an operator can reboot the\n"
@@ -185,7 +221,7 @@ static void printHelp(bool verbose) {
         "                     random one (with or without this flag).\n"
         "\n"
         "SERVE OPTIONS\n"
-        "  --port <n>         HTTP port (default 54722 — 'truss' on the number row)\n"
+        "  --port <n>         HTTP port (default 54722 - 'truss' on the number row)\n"
         "  --data <dir>       storage directory for heartbeats/thumbnails\n"
         "                     (default ./anchorbolt-data)\n"
         "  --keep-days <n>    delete stored logs/heartbeats/images older than this\n"
@@ -195,12 +231,12 @@ static void printHelp(bool verbose) {
         "                     older than 24h is stored as .jsonl.lz4 (lz4cat).\n"
         "  --auto-approve     execute mutating /mcp calls (restart_app, reboot_machine,\n"
         "                     mutating app_call) immediately. Default: they queue for human\n"
-        "                     approval — dashboard Approvals badge, or on this machine\n"
+        "                     approval - dashboard Approvals badge, or on this machine\n"
         "                     'anchorbolt approvals list|approve [id]|deny [id]'\n"
         "                     (unique id prefixes ok; id optional when one pending).\n"
         "  --approval-ttl <sec>  pending approvals expire after this (default 900)\n"
         "  --offline-after <sec> silence from the venue before an app counts as\n"
-        "                     offline — fires the offline notification AND turns the\n"
+        "                     offline - fires the offline notification AND turns the\n"
         "                     wall dot red, one threshold (default 60)\n"
         "  --notify-within <sec>  notify an event only if it happened at most this long\n"
         "                     ago; older ones (resent after a gap) are stored, and one\n"
@@ -254,6 +290,10 @@ static bool wantsHelp(const vector<string>& args) {
 }
 
 int main(int argc, char* argv[]) {
+#ifdef _WIN32
+    // Static: its destructor also runs on exit() from deeper in a command.
+    static ConsoleUtf8 consoleUtf8;
+#endif
     vector<string> args(argv + 1, argv + argc);
 
     if (args.empty()) {

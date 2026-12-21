@@ -1955,7 +1955,7 @@ void codeGuardFail() {
     }
     if (++g_codeFails == kCodeFailLimit) {
         logWarning("anchorbolt") << "code brute-force guard tripped: " << kCodeFailLimit
-                                 << " failed redemptions — locking all codes for 10 min";
+                                 << " failed redemptions - locking all codes for 10 min";
     }
 }
 
@@ -2612,7 +2612,7 @@ Json enqueueApproval(const fs::path& dataDir, Approval a) {
     serveNotify(dataDir, a.app, "approval",
                 (a.action == "call" ? "call " + a.tool : a.action) +
                 " requested by " + a.requestedBy + " (" + id +
-                ") — approve on the dashboard or `anchorbolt approvals`");
+                ") - approve on the dashboard or `anchorbolt approvals`");
     for (int i = 0; i < 40 && !g_stop; i++) {
         this_thread::sleep_for(chrono::milliseconds(500));
         lock_guard<mutex> lock(g_approvalsMutex);
@@ -2724,7 +2724,7 @@ Json fleetToolsList() {
              {"lines", {{"type", "integer"}, {"description", "Line count (default 50)"}}}},
         Json::array({"app"})));
     tools.push_back(tool("get_events",
-        "Recent supervisor/app events for an app (restart/up/down/update/stop/alert) from the event store, newest first — the same list the dashboard shows.",
+        "Recent supervisor/app events for an app (restart/up/down/update/stop/alert) from the event store, newest first - the same list the dashboard shows.",
         Json{{"app", appArg["app"]},
              {"limit", {{"type", "integer"}, {"description", "Max events (default 50)"}}}},
         Json::array({"app"})));
@@ -2745,13 +2745,13 @@ Json fleetToolsList() {
         Json::array({"app"})));
     tools.push_back(tool("restart_app",
         "Restart the app via its supervisor (operator role). The venue takes at most one remote restart "
-        "per 60 s. Mutating: queues for human approval — "
+        "per 60 s. Mutating: queues for human approval - "
         "the call waits ~20s for a decision, then returns a pending ticket to poll with get_approval.",
         Json{{"app", appArg["app"]}}, Json::array({"app"})));
     tools.push_back(tool("reboot_machine",
         "Reboot the venue machine the app runs on (operator role). The venue refuses unless autostart "
         "is set up for the app (so it comes back) and it was not started with --deny-reboot. Mutating: "
-        "queues for human approval — the call waits ~20s for a decision, then returns a pending ticket "
+        "queues for human approval - the call waits ~20s for a decision, then returns a pending ticket "
         "to poll with get_approval.",
         Json{{"app", appArg["app"]}}, Json::array({"app"})));
     tools.push_back(tool("get_approval",
@@ -8251,7 +8251,7 @@ int cmdServe(const vector<string>& args) {
                 } else if (kind == 1) {
                     serveNotify(dataDir, id, "offline",
                                 "nothing heard from the venue for " + to_string(opt.offlineAfterSec) +
-                                "s (no stop received — unexpected)");
+                                "s (no stop received - unexpected)");
                 } else if (kind == 2) {
                     serveNotify(dataDir, id, "online", "the venue is reporting again");
                 } else {
@@ -8322,7 +8322,7 @@ int cmdServe(const vector<string>& args) {
                                    " (--remote-desktop-links off)";
     if (token::listOperators(dataDir.string()).empty()) {
         if (opt.requireAuth)
-            logNotice("anchorbolt") << "require-auth: no operators yet — the dashboard refuses "
+            logNotice("anchorbolt") << "require-auth: no operators yet - the dashboard refuses "
                                        "everyone until one is created (anchorbolt token operator new)";
         else
             logNotice("anchorbolt") << "no operators registered: the dashboard is open to anyone "
@@ -8473,7 +8473,7 @@ int cmdApprovals(const std::vector<std::string>& args) {
         if (hits.size() > 1) {
             cerr << "ambiguous: " << hits.size() << " pending approvals match";
             if (!want.empty()) cerr << " '" << want << "'";
-            cerr << " — run 'anchorbolt approvals list'" << endl;
+            cerr << " - run 'anchorbolt approvals list'" << endl;
             return 1;
         }
         string id = hits[0];
@@ -8501,7 +8501,7 @@ int cmdApprovals(const std::vector<std::string>& args) {
             cout << st;
             if (st == "approved") {
                 string txt = resultText(cur[id]);
-                if (!txt.empty()) cout << " — " << txt;
+                if (!txt.empty()) cout << " - " << txt;
             }
             cout << endl;
             return 0;

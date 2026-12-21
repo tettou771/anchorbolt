@@ -749,7 +749,7 @@ int cmdToken(const vector<string>& args) {
             return 1;
         }
         cout << "renewed operator '" << rest[1] << "' (role + scope unchanged):\n\n  "
-             << tok << "\n\nshown once — paste it into the dashboard login." << endl;
+             << tok << "\n\nshown once - paste it into the dashboard login." << endl;
         return 0;
     }
 
@@ -808,9 +808,9 @@ int cmdToken(const vector<string>& args) {
             }
             cout << (replacing ? "replaced agent token for '" : "new agent token for '")
                  << id << "':\n\n  " << tok << "\n\n"
-                 << "shown once — only its hash is stored. On the venue machine:\n"
+                 << "shown once - only its hash is stored. On the venue machine:\n"
                  << "  anchorbolt start <app> --server <url> --token " << tok << "\n"
-                 << "the id ('" << id << "') is derived from the token — no --id needed." << endl;
+                 << "the id ('" << id << "') is derived from the token - no --id needed." << endl;
             return 0;
         }
         if (verb == "revoke") {
@@ -820,7 +820,7 @@ int cmdToken(const vector<string>& args) {
             }
             cout << "revoked agent '" << id << "'"
                  << (token::listAgents(dataDir).empty()
-                        ? " — no agent tokens left, ingest is back to open mode" : "")
+                        ? " - no agent tokens left, ingest is back to open mode" : "")
                  << endl;
             return 0;
         }
@@ -849,7 +849,7 @@ int cmdToken(const vector<string>& args) {
                 for (size_t i = 0; i < scope.size(); ++i) cout << (i ? "," : "") << scope[i];
             }
             cout << "):\n\n  " << tok << "\n\n"
-                 << "shown once — only its hash is stored. Paste it into the dashboard\n"
+                 << "shown once - only its hash is stored. Paste it into the dashboard\n"
                  << "login. NOTE: with at least one operator registered, the dashboard\n"
                  << "now REQUIRES login (viewing open mode is off)." << endl;
             return 0;
@@ -861,7 +861,7 @@ int cmdToken(const vector<string>& args) {
             }
             cout << "revoked operator '" << id << "'"
                  << (token::listOperators(dataDir).empty()
-                        ? " — no operators left, dashboard is back to open mode" : "")
+                        ? " - no operators left, dashboard is back to open mode" : "")
                  << endl;
             return 0;
         }
