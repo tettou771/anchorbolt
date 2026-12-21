@@ -1144,12 +1144,13 @@ struct LogReply {
         Moved,      // 409 + pos: the server holds a different position
         Mismatch,   // the server refuses our protocol or version (Proto.h); keep the batch
         Refused,    // 401/403: credentials; keep the batch, retry slowly
-        Rejected,   // 400/413: this batch will never be accepted; skip it
+        Rejected,   // 400 (not a mismatch) / 415: keep the batch, retry slowly
+        TooLarge,   // 413: too big as sent; split it and retry
         Retry,      // network error, 5xx (507 = server could not store), other
     } kind = Retry;
     int status = 0;
     optional<LogPos> pos;   // the server's position
-    string text;            // the reply body (Mismatch), for the log
+    string text;            // the reply body (Mismatch, Rejected), for the log
 };
 
 // Venue wall clock in unix milliseconds (record times, send times).
@@ -1165,7 +1166,7 @@ struct RecReply {
         Partial,    // 507: it could not store all of them; the rest go again
         Mismatch,   // the server refuses our protocol or version (Proto.h)
         Refused,    // 401/403: credentials; keep everything, retry slowly
-        Rejected,   // 400/413: the server will not take this request as sent
+        Rejected,   // 400/413/415: the server will not take this request as sent
         Retry,      // network error, 5xx, other
     } kind = Retry;
     int status = 0;
@@ -1264,9 +1265,11 @@ public:
                                                        r.kind = LogReply::Mismatch;
         else if (r.status == 409 && r.pos)             r.kind = LogReply::Moved;
         else if (r.status == 401 || r.status == 403)   r.kind = LogReply::Refused;
-        else if (r.status == 400 || r.status == 413)   r.kind = LogReply::Rejected;
+        else if (r.status == 413)                      r.kind = LogReply::TooLarge;
+        else if (r.status == 400 || r.status == 415)   r.kind = LogReply::Rejected;
         else                                           r.kind = LogReply::Retry;
         if (r.kind == LogReply::Mismatch) r.text = res.body;
+        if (r.kind == LogReply::Rejected) r.text = res.body.substr(0, 200);
         return r;
     }
 
@@ -1293,7 +1296,8 @@ private:
         else if ((r.status == 200 && !r.spool) || proto::isMismatch(r.status, res.body))
                                                        r.kind = RecReply::Mismatch;
         else if (r.status == 401 || r.status == 403)   r.kind = RecReply::Refused;
-        else if (r.status == 400 || r.status == 413)   r.kind = RecReply::Rejected;
+        else if (r.status == 400 || r.status == 413 || r.status == 415)
+                                                       r.kind = RecReply::Rejected;
         else                                           r.kind = RecReply::Retry;
         if (r.kind == RecReply::Rejected) r.text = res.body.substr(0, 200);
         if (r.kind == RecReply::Mismatch) r.text = res.body;
@@ -1511,9 +1515,14 @@ public:
             refused_ = false;
             eventLog("[log] server accepts " + src_ + " log uploads again");
         }
+        if (r.kind != LogReply::Rejected && r.status > 0 && !rejectedSaid_.empty()) {
+            rejectedSaid_.clear();
+            eventLog("[log] server takes " + src_ + " log batches again");
+        }
         switch (r.kind) {
         case LogReply::Accepted:                   // confirmed — advance the cursor
             noteServerTakesUs();
+            passed(inflight_->file, inflight_->end);
             offset_ = inflight_->end;
             acked_ = LogPos{inflight_->file, inflight_->end};
             resetNext_ = false;
@@ -1543,15 +1552,64 @@ public:
             budget_ = 0;
             break;
         case LogReply::Rejected: {
-            // The server will never take this batch: skip it rather than
-            // block everything behind it. The next batch no longer
-            // continues the server's position, so it asks for a reset.
-            string msg = "[log] server rejected " + src_ + " log batch " +
-                         inflight_->file + " bytes " + to_string(inflight_->start) + "-" +
-                         to_string(inflight_->end) + " (HTTP " + to_string(r.status) +
-                         "); skipped";
+            // Keep the batch and retry slowly, like records: a 400 can come
+            // from a proxy in front of the server, and an empty 400 (bad app
+            // id or JSON) does not say which. Skipping would lose the lines.
+            // Said once per distinct reply.
+            string said = to_string(r.status) + " " + r.text;
+            if (said != rejectedSaid_) {
+                rejectedSaid_ = said;
+                string why = r.text;
+                while (!why.empty() && isspace((unsigned char)why.back())) why.pop_back();
+                string hint;
+                if (r.status == 415)
+                    hint = "; the server or a proxy refused the content type application/json";
+                else if (why.find("unknown log source") != string::npos)
+                    hint = "; this server does not know log source '" + src_ +
+                           "' and will not take these lines until it does (it is a different "
+                           "AnchorBolt build?)";
+                else if (why.empty())
+                    hint = "; an empty 400 means the server finds the app id or the JSON "
+                           "invalid, or a proxy in front of it refused the request";
+                string msg = "[log] server rejected " + src_ + " log batch " + inflight_->file +
+                             " bytes " + to_string(inflight_->start) + "-" + to_string(inflight_->end) +
+                             " (HTTP " + to_string(r.status) + (why.empty() ? string(", empty body") : ": " + why) +
+                             ")" + hint + "; the lines stay queued here, retrying every " +
+                             to_string(kRefusedRetrySec) + "s";
+                logWarning("anchorbolt") << msg;
+                eventLog(msg);
+            }
+            retryAt_ = chrono::steady_clock::now() + chrono::seconds(kRefusedRetrySec);
+            budget_ = 0;
+            break;
+        }
+        case LogReply::TooLarge: {
+            // 413: the batch cannot go as it is. Halve its line count and
+            // build it again from the same offset (nothing of it was stored);
+            // smaller batches stay until the cursor passes the refused one.
+            // A single line refused on its own can never go: drop it, said
+            // with its size. The next batch then asks the server for a reset.
+            const size_t n = inflight_->lines.size();
+            const int64_t bytes = inflight_->end - inflight_->start;
+            if (n > 1) {
+                maxLines_ = max<size_t>(1, n / 2);
+                if (!splitUntil_ || *splitUntil_ < LogPos{inflight_->file, inflight_->end})
+                    splitUntil_ = LogPos{inflight_->file, inflight_->end};
+                logNotice("anchorbolt") << "[log] server refused " << src_ << " log batch "
+                                        << inflight_->file << " bytes " << inflight_->start << "-"
+                                        << inflight_->end << " as too large (HTTP 413, " << n
+                                        << " lines, " << bytes << " bytes); sending it as batches of "
+                                        << maxLines_ << " lines";
+                inflight_.reset();
+                break;
+            }
+            string msg = "[log] server refused a single " + src_ + " log line of " +
+                         to_string(bytes) + " bytes as too large (HTTP 413): " + inflight_->file +
+                         " bytes " + to_string(inflight_->start) + "-" + to_string(inflight_->end) +
+                         " dropped";
             logWarning("anchorbolt") << msg;
             eventLog(msg);
+            passed(inflight_->file, inflight_->end);
             offset_ = inflight_->end;
             resetNext_ = true;
             dirty_ = true;
@@ -1578,6 +1636,15 @@ private:
     static constexpr int64_t kMaxBatchBytes      = 256 * 1024;
     static constexpr size_t  kMaxBatchLines      = 500;
     static constexpr int     kRefusedRetrySec    = 60;
+
+    // The cursor moves to (file, end): once it reaches the end of a batch
+    // the server refused as too large, batches go back to full size.
+    void passed(const string& file, int64_t end) {
+        if (splitUntil_ && !(LogPos{file, end} < *splitUntil_)) {
+            splitUntil_.reset();
+            maxLines_ = kMaxBatchLines;
+        }
+    }
 
     // One of our log file names: the prefix, ".log", no path separators.
     bool ours(const string& n) const {
@@ -1673,7 +1740,7 @@ private:
             b.file = file_;
             b.start = offset_;
             size_t consumed = 0, pos = 0;
-            while (b.lines.size() < kMaxBatchLines) {
+            while (b.lines.size() < maxLines_) {
                 size_t nl = chunk.find('\n', pos);
                 if (nl == string::npos) break;
                 if (nl > pos) b.lines.emplace_back(chunk, pos, nl - pos);
@@ -1682,7 +1749,7 @@ private:
             }
             bool sawEof = offset_ + (int64_t)chunk.size() == size;
             if (!isActive && sawEof && consumed < chunk.size() &&
-                b.lines.size() < kMaxBatchLines) {
+                b.lines.size() < maxLines_) {
                 // A finished file's trailing partial line will never gain its
                 // newline — ship it as-is instead of stranding it.
                 b.lines.emplace_back(chunk, consumed, chunk.size() - consumed);
@@ -1717,6 +1784,9 @@ private:
     optional<LogPos> acked_;       // the server's position as last confirmed (prev)
     bool resetNext_ = false;       // next batch does not continue acked_
     bool refused_ = false;         // 401/403 state (logged once per change)
+    string rejectedSaid_;          // 400/415: the reply last logged ("" = none)
+    size_t maxLines_ = kMaxBatchLines;  // lines per batch (smaller after a 413)
+    optional<LogPos> splitUntil_;  // end of the batch refused as too large
     chrono::steady_clock::time_point retryAt_{};  // no attempt before this
     int budget_ = 0;               // batches left in this cycle (see nudge)
 };
@@ -3056,6 +3126,10 @@ private:
                     eventLog("[records] the fleet server accepts records again");
                 }
             }
+            if (r.kind != RecReply::Rejected && r.status > 0 && !rejectedSaid.empty()) {
+                rejectedSaid.clear();
+                eventLog("[records] the fleet server takes record requests again");
+            }
             switch (r.kind) {
             case RecReply::Stored:
             case RecReply::Partial:
@@ -3078,10 +3152,16 @@ private:
                 retryAt = chrono::steady_clock::now() + chrono::seconds(kSlowRetrySec);
                 return false;
             case RecReply::Rejected: {
-                string msg = "[records] server rejected a request (HTTP " + to_string(r.status) +
-                             "): " + r.text + "; retrying in " + to_string(kSlowRetrySec) + "s";
-                logWarning("anchorbolt") << msg;
-                eventLog(msg);
+                // Said once per distinct reply; the records stay in the spool.
+                string said = to_string(r.status) + " " + r.text;
+                if (said != rejectedSaid) {
+                    rejectedSaid = said;
+                    string msg = "[records] server rejected a request (HTTP " + to_string(r.status) +
+                                 "): " + r.text + "; records stay in the spool here, retrying every " +
+                                 to_string(kSlowRetrySec) + "s";
+                    logWarning("anchorbolt") << msg;
+                    eventLog(msg);
+                }
                 retryAt = chrono::steady_clock::now() + chrono::seconds(kSlowRetrySec);
                 return false;
             }
@@ -3257,6 +3337,7 @@ private:
         records::RangeSet done;        // seqs the server holds (its last reply)
         uint64_t acked = 0;            // ...every seq up to this one
         bool refusedWarned = false;
+        string rejectedSaid;           // 400/413/415: the reply last logged ("" = none)
     };
 
     shared_ptr<Core> core_;
@@ -3801,6 +3882,7 @@ private:
             if (!opt.token.empty()) cli.setBearerToken(opt.token);
             const string path = "/api/control/" + opt.appId;
             bool reachable = true, refusedWarned = false;
+            string rejectedSaid;   // 400/415: the reply last logged ("" = none)
             auto nextAt = chrono::steady_clock::now();   // first poll at once
             unique_lock<mutex> lock(mu);
             for (;;) {
@@ -3854,6 +3936,10 @@ private:
                     noteServerTakesUs();
                     reachable = true;
                     refusedWarned = false;
+                    if (!rejectedSaid.empty()) {
+                        rejectedSaid.clear();
+                        logNotice("anchorbolt") << "command channel: the fleet server takes polls again";
+                    }
                     hintMs = (int)jsafe::i64(j, "pollMs", 0);
                     takeReply(j);
                     wait = interval();
@@ -3870,9 +3956,16 @@ private:
                                                      << st << "): check the agent token; retrying every 60 s";
                         }
                         wait = chrono::seconds(60);
-                    } else if (st == 400) {
-                        logWarning("anchorbolt") << "command channel: the fleet server rejected a poll (HTTP 400): "
-                                                 << res.body.substr(0, 200) << "; retrying in 60 s";
+                    } else if (st == 400 || st == 415) {
+                        // Said once per distinct reply (415: a proxy or the
+                        // server refused the content type).
+                        string said = to_string(st) + " " + res.body.substr(0, 200);
+                        if (said != rejectedSaid) {
+                            rejectedSaid = said;
+                            logWarning("anchorbolt") << "command channel: the fleet server rejected a poll (HTTP "
+                                                     << st << "): " << res.body.substr(0, 200)
+                                                     << "; retrying every 60 s";
+                        }
                         wait = chrono::seconds(60);
                     } else if (reachable) {
                         reachable = false;
@@ -4704,6 +4797,15 @@ private:
                           jsafe::i64(j, "proto", -1) == proto::kProto;
                 if (!ok && proto::isMismatch(res.statusCode, res.body))
                     noteVersionMismatch("live frames", res.statusCode, res.body);
+                if (!ok && (res.statusCode == 401 || res.statusCode == 403)) {
+                    if (!liveRefusedWarned) {   // said once, like the command channel
+                        liveRefusedWarned = true;
+                        logWarning("anchorbolt") << "live frames: the fleet server refused us (HTTP "
+                                                 << res.statusCode << "): check the agent token";
+                    }
+                } else if (ok) {
+                    liveRefusedWarned = false;
+                }
                 ladder.posted(ms, ok);
                 if (ok) {
                     for (auto& id : acks) ackPending.erase(id);
@@ -4727,6 +4829,7 @@ private:
         weak_ptr<Core> self;
 
         mutable mutex mu;          // guards everything below that is not atomic
+        bool liveRefusedWarned = false;   // live frames got 401/403 (said once)
         condition_variable cv;
         bool stopping = false;
         chrono::steady_clock::time_point deadline;

@@ -574,7 +574,9 @@ bool savePosCopies(const fs::path& appDir, const string& name, Json j, PosFiles&
     if (pf.owed) sync = PosSync::Dir;
     j["gen"] = ++pf.gen;
     j["sizes"] = sizesJson(pf.sizes);
-    string data = j.dump() + "\n";
+    // The record spool id is venue-controlled (an image record's header can
+    // carry invalid UTF-8): replace, never throw.
+    string data = j.dump(-1, ' ', false, Json::error_handler_t::replace) + "\n";
     bool ok = true;
     if (sync != PosSync::None) {
         ok = fileutil::writeAtomic(appDir / (name + ".checkpoint.json"), data);
@@ -7113,7 +7115,7 @@ int cmdServe(const vector<string>& args) {
         IngestReply r = ingestRecords(dataDir, id, spool, jsafe::u64(body, "from"), sentAt, recs);
         for (auto& t : r.rdEvents) serveEvent(dataDir, id, "remote-desktop", t);
         res.status = r.status;
-        res.set_content(r.body.dump(), "application/json");
+        res.set_content(dumpSafeS(r.body), "application/json");
     });
 
     // Agent push: one thumbnail (kind "thumb") or named status image (kind
@@ -7141,7 +7143,7 @@ int cmdServe(const vector<string>& args) {
         vector<InRecord> recs{std::move(in)};
         IngestReply r = ingestRecords(dataDir, id, spool, hdrU64(records::kHdrFrom), sentAt, recs);
         res.status = r.status;
-        res.set_content(r.body.dump(), "application/json");
+        res.set_content(dumpSafeS(r.body), "application/json");
     };
 
     svr.Post(R"(/api/thumb/([^/]+))", [authOk, imageRecord](const httplib::Request& req, httplib::Response& res) {
@@ -7226,7 +7228,7 @@ int cmdServe(const vector<string>& args) {
             Json pos = posJson(p);
             // durable is reserved for "covered by backup"; for now the append
             // itself (fsynced) is the durable point.
-            res.set_content(Json{{"ok", true}, {"pos", pos}, {"durable", pos}}.dump(),
+            res.set_content(dumpSafeS(Json{{"ok", true}, {"pos", pos}, {"durable", pos}}),
                             "application/json");
         };
 
@@ -7243,7 +7245,7 @@ int cmdServe(const vector<string>& args) {
                 return;
             }
             res.status = 409;
-            res.set_content(Json{{"ok", false}, {"pos", posJson(stored)}}.dump(),
+            res.set_content(dumpSafeS(Json{{"ok", false}, {"pos", posJson(stored)}}),
                             "application/json");
             return;
         }
@@ -7266,7 +7268,7 @@ int cmdServe(const vector<string>& args) {
             if (i + 1 == texts.size() && !bfile.empty())
                 row["pos"] = {{"file", bfile}, {"end", bend}, {"lines", texts.size()},
                               {"n", ing->files.gen + 1}};
-            rows += row.dump() + "\n";
+            rows += dumpSafeRow(row);
         }
         if (!rows.empty()) {
             error_code ec;
@@ -7281,7 +7283,7 @@ int cmdServe(const vector<string>& args) {
                                            << " the agent keeps it and retries";
                 }
                 res.status = 507;
-                res.set_content(Json{{"ok", false}, {"error", "log append failed on the server"}}.dump(),
+                res.set_content(dumpSafeS(Json{{"ok", false}, {"error", "log append failed on the server"}}),
                                 "application/json");
                 return;
             }
