@@ -467,6 +467,22 @@ expect "dedup by seq" "$(curl -s -X POST "$URL/api/records/skew" -H "Authorizati
     -d '{"proto":0,"version":"'$VER'","spool":"skewtest","from":1,"sentAt":'$NOWMS',"records":[{"seq":1,"at":'$NOWMS',"kind":"heartbeat","data":{}},{"seq":3,"at":'$NOWMS',"kind":"heartbeat","data":{}}]}')" \
     '"ahead":\[\[3,3\]\].*"proto":0.*"seq":1'
 expect "rows for skew" "$(cat "$DATA"/apps/skew/heartbeat-*.jsonl | wc -l)" '^2$'
+# A spool id that is not UTF-8 (only a header can carry one: a JSON body with
+# it does not parse) must not turn into a 500 the venue retries forever.
+bad_spool_thumb() {
+    curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/thumb/skew" \
+        -H "Authorization: Bearer $STOKEN" -H 'Content-Type: image/jpeg' -H 'X-Anchorbolt-Proto: 0' \
+        -H "X-Anchorbolt-Version: $VER" -H $'X-Anchorbolt-Spool: bad\xff\xfespool' -H "X-Anchorbolt-Seq: $1" \
+        -H "X-Anchorbolt-At: $NOWMS" -H "X-Anchorbolt-Sent-At: $NOWMS" --data-binary $'\xff\xd8bad spool\xff\xd9'
+}
+expect "thumbnail, spool id not UTF-8" "$(bad_spool_thumb 1)" '^200$'
+expect "thumbnail, spool id not UTF-8, again" "$(bad_spool_thumb 2)" '^200$'
+expect "recpos.json still valid JSON" \
+    "$(python3 -I -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8")); print("ok")' \
+        "$DATA/apps/skew/recpos.json" 2>&1)" '^ok$'
+expect "records, spool id not UTF-8" "$(post_rec $'{"proto":0,"version":"'$VER$'","spool":"bad\xff\xfe","from":1,"sentAt":'$NOWMS',"records":[]}')" \
+    ' 4[0-9][0-9]$'
+expect "serve still up" "$(curl -s -o /dev/null -w '%{http_code}' "$URL/")" '^200$'
 # A server that has no /api/records (an older serve): a stub that knows the
 # token's app (whoami) and answers 404 to everything else.
 python3 -I -c 'import http.server, sys

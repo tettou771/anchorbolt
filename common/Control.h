@@ -1,6 +1,6 @@
 #pragma once
-// The command channel between `anchorbolt start` (venue) and `anchorbolt
-// serve`, over plain HTTP. Every request carries the protocol number and the
+// The command channel between `anchorbolt start` (venue) and
+// `anchorbolt-server serve`, over plain HTTP. Every request carries the protocol number and the
 // venue's version (Proto.h): the control poll in its JSON body, a live frame
 // in the X-Anchorbolt-Proto / X-Anchorbolt-Version headers.
 //

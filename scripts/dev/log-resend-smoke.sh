@@ -8,7 +8,7 @@
 #   scripts/dev/log-resend-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# ports >= 18000. Needs python3, curl, jq. Takes about three minutes.
+# ports >= 18000. Needs python3, curl, jq. Takes about eight minutes.
 set -u
 
 BIN=${1:-}
@@ -41,9 +41,12 @@ VLOG=$T/venue-logs
 PORT=$((18000 + RANDOM % 1000 * 2))
 MCP_PORT=$((PORT + 2000))
 URL=http://127.0.0.1:$PORT
+PROXY_PORT=$((PORT + 1))
+VURL=$URL            # what the venue is pointed at (h/i: the fault proxy)
 
 SERVE_PID=
 START_PID=
+PROXY_PID=
 FAILS=0
 RESULTS=()
 
@@ -55,6 +58,7 @@ cleanup() {
     [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
     local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
     [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
+    [ -n "$PROXY_PID" ] && kill -9 "$PROXY_PID" 2>/dev/null
     chmod -R u+rwX "$T" 2>/dev/null
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
@@ -95,7 +99,7 @@ stop_serve() {  # $1 = signal
 }
 
 start_venue() {
-    "$BIN" start -p "$T/app/smokeapp" --server "$URL" --token "$TOKEN" \
+    "$BIN" start -p "$T/app/smokeapp" --server "$VURL" --token "$TOKEN" \
         --no-screenshots --watchdog-timeout 3 --port "$MCP_PORT" \
         --log-dir "$VLOG" >> "$T/start.log" 2>&1 &
     START_PID=$!
@@ -131,7 +135,9 @@ for f in sorted(glob.glob(os.path.join(data, "**", "smoke", "log-*.jsonl"), recu
             srv.append(j.get("text", ""))
 ven = []
 for f in sorted(glob.glob(os.path.join(vlog, "app-*.log"))):
-    ven += [l for l in open(f, encoding="utf-8", errors="replace").read().split("\n") if l]
+    # "drop-me" lines are refused on their own (413) and dropped by design (i).
+    ven += [l for l in open(f, encoding="utf-8", errors="replace").read().split("\n")
+            if l and not l.startswith("drop-me ")]
 if mode == "count":
     print(len(ven)); sys.exit(0)
 if not srv:
@@ -261,6 +267,110 @@ start_venue
 sleep 8
 grep -h 'push cursor .* unreadable' "$VLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
 settle_and_check "g. corrupt venue cursor repaired by the server position"
+
+# A fault-injecting proxy in front of serve for h and i. $T/proxy.mode says
+# what it does to POST /api/log/smoke: "pass", "400" (a plain, empty 400, as
+# a proxy or a bad app id gives), "503", or "413 <bytes>" (bodies over that
+# size). Everything else is passed through.
+cat > "$T/proxy.py" <<'PY'
+import http.client, http.server, sys
+port, upstream, modefile = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+HOP = {"connection", "keep-alive", "expect", "transfer-encoding", "host", "content-length"}
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def reply(self, status, body=b"", ctype=None):
+        self.send_response(status)
+        if ctype: self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.close_connection = True
+    def handle_any(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n) if n else b""
+        try: mode = open(modefile).read().split()
+        except OSError: mode = ["pass"]
+        if self.command == "POST" and self.path.startswith("/api/log/smoke") and mode:
+            if mode[0] == "400": return self.reply(400)
+            if mode[0] == "503": return self.reply(503, b"down", "text/plain")
+            if mode[0] == "413" and len(body) > int(mode[1]):
+                return self.reply(413, b"<html>413 Request Entity Too Large</html>", "text/html")
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", upstream, timeout=30)
+            hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+            c.request(self.command, self.path, body=body, headers=hdrs)
+            r = c.getresponse()
+            data = r.read()
+            self.reply(r.status, data, r.getheader("Content-Type"))
+            c.close()
+        except Exception:
+            self.reply(502, b"bad gateway", "text/plain")
+    do_GET = do_POST = handle_any
+http.server.ThreadingHTTPServer.daemon_threads = True
+http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+PY
+proxy_mode() { echo "$*" > "$T/proxy.mode"; }
+
+proxy_mode pass
+python3 -I "$T/proxy.py" "$PROXY_PORT" "$PORT" "$T/proxy.mode" >> "$T/proxy.log" 2>&1 &
+PROXY_PID=$!
+sleep 1
+log "h. a plain 400 on the log endpoint (a proxy) for 10 s: lines kept and resent"
+kill_venue_hard
+kill_app
+VURL=http://127.0.0.1:$PROXY_PORT
+start_venue
+sleep 5
+proxy_mode 400
+sleep 10
+proxy_mode pass
+sleep 62           # the shipper retries 60 s after the refusal
+settle_and_check "h. plain 400 from a proxy: no lines lost"
+N400=$(cat "$VLOG"/anchorbolt-*.log | grep -c 'server rejected app log batch .*HTTP 400, empty body')
+grep -h 'server rejected app log batch' "$VLOG"/anchorbolt-*.log | head -1 | sed 's/^/  venue: /'
+if [ "$N400" = 1 ]; then RESULTS+=("PASS h. the 400 said once"); log "PASS h. the 400 said once"
+else RESULTS+=("FAIL h. the 400 said $N400 times"); log "FAIL h. the 400 said $N400 times"; FAILS=$((FAILS + 1)); fi
+
+# The oversized line is bigger than any request the server took before (the
+# venue drops a line only then).
+log "i. 413 for log bodies over 3000 bytes: batches split, one oversized line dropped"
+proxy_mode 503     # build a backlog bigger than one full batch (500 lines)
+sleep 30
+python3 -I -c 'import glob, sys
+f = sorted(glob.glob(sys.argv[1] + "/app-*.log"))[-1]
+with open(f, "a") as o: o.write("drop-me " + "x" * 60000 + "\n")' "$VLOG"
+proxy_mode 413 3000
+sleep 50           # a dropped line pauses the shipper for 60 s
+settle_and_check "i. 413: batches split, every line arrives"
+NSPLIT=$(grep -c 'server refused app log batch .* as too large (HTTP 413' "$T/start.log")
+NDROP=$(cat "$VLOG"/anchorbolt-*.log | grep -c 'server refused a single app log line of 600[0-9][0-9] bytes as too large')
+grep -h 'app log .* as too large' "$T/start.log" | head -2 | sed 's/^/  venue: /'
+if [ "$NSPLIT" -ge 1 ] && [ "$NDROP" = 1 ]; then
+    RESULTS+=("PASS i. split $NSPLIT times, the oversized line dropped once"); log "PASS i. split and drop said"
+else
+    RESULTS+=("FAIL i. splits $NSPLIT, drops $NDROP"); log "FAIL i. splits $NSPLIT, drops $NDROP"; FAILS=$((FAILS + 1))
+fi
+proxy_mode pass
+sleep 5
+
+log "j. 413 for every log body for 15 s (a proxy that refuses even one line): nothing dropped"
+SUP0=$(cat "$VLOG"/anchorbolt-*.log | wc -l)
+proxy_mode 413 0
+sleep 15
+SUP1=$(cat "$VLOG"/anchorbolt-*.log | wc -l)
+proxy_mode pass
+sleep 62           # kept lines go again 60 s after the refusal
+settle_and_check "j. 413 on every body: no lines lost"
+NDROPJ=$(cat "$VLOG"/anchorbolt-*.log "$T/start.log" | grep -c 'server refused a single .* log line .*HTTP 413' )
+grep -h 'rejected app log batch .*HTTP 413' "$VLOG"/anchorbolt-*.log | head -1 | sed 's/^/  venue: /'
+echo "  supervisor log grew by $((SUP1 - SUP0)) lines during the 15 s; drop notes since i: $((NDROPJ - 2 * NDROP))"
+if [ $((SUP1 - SUP0)) -le 5 ] && [ "$NDROPJ" = $((2 * NDROP)) ]; then
+    RESULTS+=("PASS j. nothing dropped, supervisor log quiet"); log "PASS j. nothing dropped, supervisor log quiet"
+else
+    RESULTS+=("FAIL j. supervisor log +$((SUP1 - SUP0)), drop notes $NDROPJ"); log "FAIL j"; FAILS=$((FAILS + 1))
+fi
 
 # f. Protocol checks with curl against a second app id ("logcheck").
 log "f. proto 0 at this version only; chained batches"

@@ -274,9 +274,14 @@ batch before it answers; if that fails (disk full, permissions) it replies
 `507`, appends nothing and keeps its position, and the venue retries the same
 batch. Other replies: `401`/`403` keep the batch and retry once a minute (logged
 once per change); a version mismatch (a `400` naming AnchorBolt, see above)
-keeps the batch too and retries once a minute; other `400`/`413` skip that
-batch (logged) and send the next one as a reset; network errors and other
-`5xx` retry as before.
+keeps the batch too and retries once a minute; so do other `400`s and `415`
+(a proxy in front of the server can send them, and an empty `400` does not
+say why; the reply is logged once). A `413` means the batch is too big as
+sent: the venue halves its line count and tries again (the count doubles back
+with each accepted batch). It drops a line only when that line alone is
+refused and the server has taken a bigger request before (logged with its
+size; the next batch is a reset); otherwise it keeps the line and retries
+once a minute. Network errors and other `5xx` retry as before.
 
 **Replies.** Each batch carries `"proto": 0` and the venue's version, and is
 answered JSON `{"ok": true, "pos": {...}, "durable": {...}}` (`durable`
