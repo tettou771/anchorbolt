@@ -626,6 +626,34 @@ then does not cost a frame), each on its own capture thread and connection.
 A tick with that many out is skipped. A reply that comes back after a later
 call's frame already went up is dropped, so frames go out in call order.
 
+**Connections to the app.** TrussC serves MCP on 4 worker threads, and
+cpp-httplib keeps each keep-alive connection on its worker while it is idle
+(up to 5 s), so with 4 connections held every new one waits (TrussC #2019).
+start holds at most 3 (`kMaxAppConnections`), leaving one for an AI's tool
+call or a person's MCP client. The command runner keeps its connection while
+live input flows (closed after 1 s without a call); the health poll uses one
+connection per poll (health, tools/list, alerts, status, thumbnail) and a lone
+tool call one per call, both closed when done. The health poll and the runner
+wait for a slot; captures use what they leave (with input flowing and a poll
+running, one), and when either waits, a capture holding one gives it back
+after its call. A capture holds a slot for one call at most (a tools/list
+check or a multi-window retry gives it back and takes it again), so a wait is
+bounded by one read timeout; stop and a live stop end the waits at once. The
+trade-off: the first input after the runner closed its idle connection may
+wait for a capture's call to end (tens of ms on a GPU that keeps up), and
+input after that has its own connection. A health poll that gets no slot in
+5 s is skipped with a notice (once a minute), not counted as a miss: that is
+start's own congestion, and the watchdog then counts from the last frame a
+capture brought. Live captures open a connection per call for now
+(`kCaptureKeepAlive`): TrussC's MCP server has no `TCP_NODELAY`, and sends a
+reply over 16 KB as headers, then body; on a kept connection Nagle holds a
+body shorter than one segment (a 960 px frame) until start ACKs the headers,
+which its delayed ACK puts off (40 ms a frame on Linux, 30 -> 13 fps; up to
+200 ms on Windows). A new connection ACKs at once. Once TrussC sets
+`TCP_NODELAY` on its MCP server, `kCaptureKeepAlive` keeps each capture
+thread on one connection for the whole stream. start's own connections are
+`TCP_NODELAY`: httplib sends a request's headers and body apart too.
+
 **Upload slots.** Frames go up on `clamp(ceil(round trip × fps) + 1, 2, 4)`
 parallel POSTs, the round trip being the quickest request of the last 5 s (as
 the steps below take it), so a long round trip costs less frame rate; a newer

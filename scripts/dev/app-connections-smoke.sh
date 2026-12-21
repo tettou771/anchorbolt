@@ -1,0 +1,403 @@
+#!/usr/bin/env bash
+# start's connections to the app's MCP server (Linux). The fake app serves
+# MCP like TrussC: 4 worker threads (tcMcpLimits.h `workers`), each holding
+# its connection while keep-alive lasts (cpp-httplib, 5 s idle), so a 5th
+# connection waits until a worker is free (TrussC #2019). `anchorbolt start`
+# supervises it and streams live view to a local `anchorbolt serve` while a
+# browser stream watches at 30 fps and live input flows (moves at ~20/s, a
+# click a second). For 20 s, every 200 ms, start's connections to the app
+# are counted (ss), and a separate client asks the app for health every
+# 0.5 s. Checks:
+#   a. start never holds more than 3 connections to the app (ESTABLISHED,
+#      start's own sockets), so one worker stays free for others
+#   b. the health poll and live input reuse their connections: their new
+#      ones (the app counts them by User-Agent and first tool) come at under
+#      1 a second. Live captures open one per call while TrussC's MCP server
+#      lacks TCP_NODELAY (kCaptureKeepAlive in src/Start.cpp): their rate
+#      and TIME_WAIT growth are printed, not judged
+#   d. live view keeps 30 fps: also catches captures kept on a connection
+#      while the app's replies wait for a delayed ACK (~13 fps)
+#   c. the separate client is always answered within 1 s
+#   e. every click arrives
+#   h. a slower capture (90 ms, so live would want 3 calls at once): still
+#      at most 3 connections, the separate client still answered within 1 s
+#   i. captures of 6.5 s each, so start's slots stay busy longer than the
+#      health poll waits for one (1 s here, a test hook; 5 s for real): the
+#      poll is skipped with a notice, not counted as a miss: no "health
+#      poll miss", never responding:false, the app is not restarted; the
+#      separate client is still answered within 1 s
+#   f. live stops: start's connections close (none left within 3 s, apart
+#      from a health poll's)
+#   j. live again: the first frame within 3 s, then no gap over 1 s
+#   g. tool calls without live: answered, and no connection left open
+#      between them
+#
+#   scripts/dev/app-connections-smoke.sh <path to anchorbolt binary>
+#
+# Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
+# ports >= 18000. Needs python3, curl, jq, ss. Takes about three minutes.
+set -u
+
+BIN=${1:-}
+if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+    echo "usage: $0 <path to anchorbolt binary>" >&2
+    exit 2
+fi
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+for t in python3 curl jq ss; do
+    command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
+done
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-conns.XXXXXX")
+T=$(cd "$T" && pwd)
+export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
+# start looks for remote desktop tools under this (empty) root instead of the
+# real install paths and PATH (a test hook), so none installed here is run.
+export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
+mkdir -p "$ANCHORBOLT_TEST_RD_ROOT" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
+DATA=$T/data
+VLOG=$T/venue-logs
+PORT=$((18000 + RANDOM % 1000 * 2))
+MCP_PORT=$((PORT + 2000))
+URL=http://127.0.0.1:$PORT
+
+SERVE_PID=
+START_PID=
+BG_PIDS=()
+FAILS=0
+RESULTS=()
+
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+result() {  # $1 = PASS/FAIL, $2 = text
+    RESULTS+=("$1 $2"); log "$1 $2"
+    [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    return 0
+}
+check() {  # $1 = text, rest = command; PASS when it succeeds
+    local what=$1; shift
+    if "$@"; then result PASS "$what"; else result FAIL "$what"; fi
+}
+app_pid() { cat "$T/app.pid" 2>/dev/null; }
+
+cleanup() {
+    for p in "${BG_PIDS[@]}"; do kill -9 "$p" 2>/dev/null; done
+    [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
+    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
+    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
+    if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# The app: MCP on a pool of 4 workers like TrussC. A worker serves one
+# connection until it closes or sits idle for 5 s (keep-alive); connections
+# beyond 4 wait in the accept queue. Like cpp-httplib (no TCP_NODELAY), a
+# reply under 16 KB goes out in one send, a larger one as headers, then body.
+# Tools: health, a fake JPEG screenshot of ~38 KB (a 960 px frame's size: its
+# reply is two sends) that takes 40 ms (two calls overlap at 30 fps, like a
+# real GPU's capture), input tools that log each call. $APP_DELAY (a file,
+# read per call) sets the screenshot's ms instead. Each new connection's
+# first request goes to $APP_CONNS with its User-Agent (start's:
+# cpp-httplib) and tool.
+cat > "$T/app/smokeapp" <<'EOF'
+#!/usr/bin/env -S python3 -I
+import base64, http.server, json, os, queue, threading, time
+WORKERS = 4       # TrussC tcMcpLimits.h: workers = 4
+KEEPALIVE = 5     # cpp-httplib's keep-alive timeout, s
+port = int(os.environ["TRUSSC_MCP_PORT"])
+open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
+calls, conns = os.environ["APP_CALLS"], os.environ["APP_CONNS"]
+lock = threading.Lock()
+TOOLS = ("tc_get_health", "tc_get_screenshot", "tc_mouse_move", "tc_mouse_click", "tc_count")
+def append(path, rec):
+    with lock, open(path, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"   # keep-alive unless the client says close
+    timeout = KEEPALIVE             # an idle connection closes after this
+    def log_message(self, *a): pass
+    def setup(self):
+        super().setup()
+        self.first = True
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        m, p = req.get("method"), req.get("params", {})
+        name, args = p.get("name"), p.get("arguments", {})
+        if self.first:
+            self.first = False
+            append(conns, {"t": time.time(), "ua": self.headers.get("User-Agent", ""), "tool": name or m})
+        if m == "tools/list":
+            res = {"tools": [{"name": n, "inputSchema": {"type": "object", "properties": {}}} for n in TOOLS]}
+        elif name == "tc_get_health":
+            res = {"content": [{"type": "text", "text": json.dumps(
+                {"pid": os.getpid(), "fps": 60, "width": 1280, "height": 720, "toolLevel": "Control"})}]}
+        elif name == "tc_get_screenshot":
+            try:
+                time.sleep(float(open(os.environ["APP_DELAY"]).read()) / 1000)
+            except Exception:
+                time.sleep(0.04)
+            w = min(int(args.get("width", 1280)), 1280)
+            jpg = b"\xff\xd8" + ("shot %f w%d " % (time.time(), w)).encode() + os.urandom(w * 30) + b"\xff\xd9"
+            res = {"content": [{"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(jpg).decode()},
+                               {"type": "text", "text": json.dumps({"width": w, "height": w * 9 // 16, "dpiScale": 1})}]}
+        else:
+            append(calls, {"tool": name, "args": args, "t": time.time()})
+            res = {"content": [{"type": "text", "text": json.dumps({"done": name})}]}
+        body = json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": res}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        # Like cpp-httplib (no TCP_NODELAY): a body under 16 KB leaves with
+        # the headers in one send, a larger one in a send of its own.
+        if len(body) < 16384:
+            self._headers_buffer.append(b"\r\n")
+            self.wfile.write(b"".join(self._headers_buffer) + body)
+            self._headers_buffer = []
+        else:
+            self.end_headers()
+            self.wfile.write(body)
+class Pool(http.server.HTTPServer):
+    request_queue_size = 64
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.q = queue.Queue()
+        for _ in range(WORKERS):
+            threading.Thread(target=self.work, daemon=True).start()
+    def process_request(self, req, addr):   # accept thread: queue it for a worker
+        self.q.put((req, addr))
+    def work(self):
+        while True:
+            req, addr = self.q.get()
+            try:
+                self.finish_request(req, addr)
+            except Exception:
+                pass
+            self.shutdown_request(req)
+Pool(("127.0.0.1", port), H).serve_forever()
+EOF
+chmod +x "$T/app/smokeapp"
+export APP_PIDFILE=$T/app.pid APP_CALLS=$T/calls.jsonl APP_CONNS=$T/conns.jsonl APP_DELAY=$T/appdelay
+
+# The stream reader (GET /api/live/smoke/stream): reads records for <secs>,
+# writing each one's arrival time to <file>; prints {status, n}.
+cat > "$T/stream.py" <<'PY'
+import http.client, json, struct, sys, time
+port, query, secs, out = int(sys.argv[1]), sys.argv[2], float(sys.argv[3]), sys.argv[4]
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+c.request("GET", "/api/live/smoke/stream?" + query)
+r = c.getresponse()
+n, t0 = 0, time.time()
+with open(out, "w") as f:
+    try:
+        while r.status == 200 and time.time() - t0 < secs:
+            k = struct.unpack(">I", r.read(4))[0]
+            h = json.loads(r.read(k))
+            r.read(h["frame"] + (h["crop"]["bytes"] if "crop" in h else 0))
+            n += 1
+            f.write("%f\n" % time.time())
+            f.flush()
+    except Exception:
+        pass
+print(json.dumps({"status": r.status, "n": n}))
+PY
+
+# The other client: health from the app every 0.5 s on a connection of its
+# own (closed after each call), for <secs>. Prints {n, fails, max_ms}.
+cat > "$T/probe.py" <<'PY'
+import http.client, json, sys, time
+port, secs = int(sys.argv[1]), float(sys.argv[2])
+body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "tc_get_health", "arguments": {}}})
+n, fails, worst, t_end = 0, 0, 0.0, time.time() + secs
+while time.time() < t_end:
+    t0 = time.time()
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=6)
+        c.request("POST", "/mcp", body=body, headers={"Content-Type": "application/json",
+                  "Connection": "close", "User-Agent": "probe"})
+        ok = c.getresponse().status == 200
+        c.close()
+    except Exception:
+        ok = False
+    worst = max(worst, time.time() - t0)
+    n += 1
+    fails += 0 if ok else 1
+    time.sleep(max(0.0, 0.5 - (time.time() - t0)))
+print(json.dumps({"n": n, "fails": fails, "max_ms": round(worst * 1000)}))
+PY
+
+# Every 200 ms for <secs>: start's ESTABLISHED connections to the app
+# (its own sockets, by pid) and TIME_WAIT sockets on the app's port. One
+# line per sample: "<established> <time_wait>".
+sample_conns() {  # $1 = secs, $2 = out file
+    local n=$(($1 * 5))
+    for _ in $(seq $n); do
+        local est tw
+        est=$(ss -Htnp state established "( dport = :$MCP_PORT )" 2>/dev/null | grep -c "pid=$START_PID,")
+        tw=$(ss -Htn state time-wait "( dport = :$MCP_PORT or sport = :$MCP_PORT )" 2>/dev/null | wc -l)
+        echo "$est $tw"
+        sleep 0.2
+    done > "$2"
+}
+start_conns() { ss -Htnp state established "( dport = :$MCP_PORT )" 2>/dev/null | grep -c "pid=$START_PID,"; }
+# start's new connections: $1 = "shots" (live captures) or "other".
+start_new_conns() {
+    jq -s --arg k "$1" '[.[] | select((.ua | startswith("cpp-httplib")) and
+        ((.tool == "tc_get_screenshot") == ($k == "shots")))] | length' "$T/conns.jsonl" 2>/dev/null || echo 0
+}
+
+input() {  # $1 = JSON body for /api/input/smoke
+    curl -s -o /dev/null --max-time 2 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/input/smoke"
+}
+cmd() {  # $1 = JSON body for /api/command/smoke; prints the reply
+    curl -s --max-time 30 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/command/smoke"
+}
+field() { curl -s "$URL/api/apps" | jq -r ".[] | select(.id == \"smoke\") | $1"; }
+
+# ---------------------------------------------------------------------------
+log "temp dir $T, serve port $PORT, app MCP port $MCP_PORT, binary $BIN"
+TOKEN=$("$BIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+[ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
+"$BIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
+SERVE_PID=$!
+for _ in $(seq 50); do curl -s -o /dev/null "$URL/" && break; sleep 0.2; done
+# The default watchdog (10 s: a health poll every 3 s). A health poll waits
+# 1 s for a slot instead of 5 (a test hook), so section i's slow captures
+# make it skip.
+ANCHORBOLT_TEST_HEALTH_SLOT_WAIT_MS=1000 "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" --log-dir "$VLOG" --thumb-interval 0 \
+    --server "$URL" --token "$TOKEN" >> "$T/start.log" 2>&1 &
+START_PID=$!
+UP=
+for _ in $(seq 150); do
+    a=$(app_pid)
+    [ -n "$a" ] && [ "$(field .live)" = true ] && [ "$(field '.health.pid // empty')" = "$a" ] && { UP=1; break; }
+    sleep 0.2
+done
+[ -n "$UP" ] || { echo "venue never reachable; see $T/start.log" >&2; exit 1; }
+
+log "live at 30 fps with input flowing, 20 s"
+python3 -I "$T/stream.py" "$PORT" "w=1280&v=c1&idle=0" 120 "$T/frames.txt" > "$T/stream.json" &
+STREAM=$!; BG_PIDS+=("$STREAM")
+# The ladder starts at 10 fps and steps up every 10 s or so with room.
+for _ in $(seq 500); do grep -q 'quality [0-9]*, 30 fps): room' "$T/start.log" && break; sleep 0.1; done
+grep -q 'quality [0-9]*, 30 fps): room' "$T/start.log" || echo "  (the ladder never said 30 fps)"
+# Input like a hand on the mouse: a move every 50 ms, a click every second.
+( i=0; while :; do
+    i=$((i + 1))
+    input "{\"tool\":\"tc_mouse_move\",\"args\":{\"x\":$((i % 1000)),\"y\":10}}"
+    [ $((i % 20)) = 0 ] && input "{\"tool\":\"tc_mouse_click\",\"args\":{\"x\":$i,\"y\":20,\"button\":0}}" && echo "$i" >> "$T/clicks.sent"
+    sleep 0.05
+  done ) >/dev/null 2>&1 &
+INPUT=$!; BG_PIDS+=("$INPUT")
+sleep 1
+python3 -I "$T/probe.py" "$MCP_PORT" 20 > "$T/probe.json" &
+PROBE=$!; BG_PIDS+=("$PROBE")
+N0=$(start_new_conns other); S0=$(start_new_conns shots); T0=$(date +%s.%N)
+sample_conns 20 "$T/samples.txt"
+N1=$(start_new_conns other); S1=$(start_new_conns shots); T1=$(date +%s.%N)
+wait "$PROBE"
+FPS=$(awk -v a="$T0" -v b="$T1" '$1 >= a && $1 <= b {n++} END {printf "%.1f", n / (b - a)}' "$T/frames.txt")
+
+MAXEST=$(awk 'BEGIN{m=0} $1>m{m=$1} END{print m}' "$T/samples.txt")
+HIST=$(awk '{c[$1]++} END{for (k in c) printf "%s:%d ", k, c[k]}' "$T/samples.txt")
+TW0=$(head -1 "$T/samples.txt" | awk '{print $2}'); TW1=$(tail -1 "$T/samples.txt" | awk '{print $2}')
+RATE=$(python3 -c "print('%.2f' % ((${N1:-0} - ${N0:-0}) / ($T1 - $T0)))")
+SRATE=$(python3 -c "print('%.1f' % ((${S1:-0} - ${S0:-0}) / ($T1 - $T0)))")
+NP=$(jq .n "$T/probe.json")   # the probe's connections, one per call
+TWR=$(python3 -c "print('%.1f' % ((${TW1:-0} - ${TW0:-0} - ${NP:-0}) / ($T1 - $T0)))")
+echo "  ESTABLISHED samples (count:samples): $HIST"
+echo "  start's new connections in $(python3 -c "print('%.1f' % ($T1 - $T0))") s: $((N1 - N0)) for health and" \
+     "input ($RATE/s), $((S1 - S0)) for live captures ($SRATE/s, one per call: see kCaptureKeepAlive);" \
+     "TIME_WAIT on the app port $TW0 -> $TW1 (less the probe's $NP: $TWR/s)"
+echo "  probe: $(cat "$T/probe.json"), stream: $FPS fps"
+check "a. start held at most 3 connections to the app (max $MAXEST)" [ "$MAXEST" -le 3 ]
+check "a. ...and used them (max $MAXEST >= 2)" [ "$MAXEST" -ge 2 ]
+check "b. health and input reuse their connections: new ones under 1 a second ($RATE/s)" \
+    python3 -c "import sys; sys.exit(0 if $RATE < 1 else 1)"
+check "c. the other client always answered within 1 s ($(jq -c . "$T/probe.json"))" \
+    eval '[ "$(jq .fails "$T/probe.json")" = 0 ] && [ "$(jq .max_ms "$T/probe.json")" -lt 1000 ] && [ "$(jq .n "$T/probe.json")" -ge 30 ]'
+check "d. live kept 30 fps ($FPS at the stream)" python3 -c "import sys; sys.exit(0 if $FPS >= 24 else 1)"
+sleep 1
+SENT=$(wc -l < "$T/clicks.sent" 2>/dev/null || echo 0)
+GOT=$(grep -c tc_mouse_click "$T/calls.jsonl" 2>/dev/null || echo 0)
+check "e. every click arrived ($GOT of $SENT)" eval '[ "$SENT" -gt 10 ] && [ "$GOT" = "$SENT" ]'
+
+log "a slow capture (90 ms: live would want 3 at once), 10 s"
+echo 90 > "$T/appdelay"
+sleep 2
+python3 -I "$T/probe.py" "$MCP_PORT" 10 > "$T/probe2.json" &
+PROBE=$!; BG_PIDS+=("$PROBE")
+T2=$(date +%s.%N)
+sample_conns 10 "$T/samples2.txt"
+T3=$(date +%s.%N)
+wait "$PROBE"
+FPS2=$(awk -v a="$T2" -v b="$T3" '$1 >= a && $1 <= b {n++} END {printf "%.1f", n / (b - a)}' "$T/frames.txt")
+MAX2=$(awk 'BEGIN{m=0} $1>m{m=$1} END{print m}' "$T/samples2.txt")
+echo "  ESTABLISHED samples: $(awk '{c[$1]++} END{for (k in c) printf "%s:%d ", k, c[k]}' "$T/samples2.txt")," \
+     "probe: $(cat "$T/probe2.json"), stream: $FPS2 fps (not judged: 2 calls at once give ~20)"
+check "h. still at most 3 connections (max $MAX2) and the other client answered within 1 s" \
+    eval '[ "$MAX2" -le 3 ] && [ "$(jq .fails "$T/probe2.json")" = 0 ] && [ "$(jq .max_ms "$T/probe2.json")" -lt 1000 ]'
+
+log "captures of 6.5 s (longer than the health poll's wait for a slot), 30 s"
+APP0=$(app_pid)
+MISS0=$(grep -c 'health poll miss' "$T/start.log")
+SKIP0=$(grep -c 'health poll skipped' "$T/start.log")
+echo 6500 > "$T/appdelay"
+python3 -I "$T/probe.py" "$MCP_PORT" 30 > "$T/probe3.json" &
+PROBE=$!; BG_PIDS+=("$PROBE")
+NOTRESP=0
+for _ in $(seq 30); do
+    [ "$(field '.health.responding')" = false ] && NOTRESP=$((NOTRESP + 1))
+    sleep 1
+done
+wait "$PROBE"
+echo 40 > "$T/appdelay"
+MISS=$(( $(grep -c 'health poll miss' "$T/start.log") - MISS0 ))
+SKIP=$(( $(grep -c 'health poll skipped' "$T/start.log") - SKIP0 ))
+echo "  'health poll skipped' notices: $SKIP, misses: $MISS," \
+     "responding:false seen $NOTRESP times, probe: $(cat "$T/probe3.json")"
+check "i. slow captures: health polls skipped (a notice), no miss, never responding:false, app not restarted" \
+    eval '[ "$SKIP" -ge 1 ] && [ "$MISS" = 0 ] && [ "$NOTRESP" = 0 ] && [ "$(app_pid)" = "$APP0" ]'
+check "i. ...and the other client answered within 1 s" \
+    eval '[ "$(jq .fails "$T/probe3.json")" = 0 ] && [ "$(jq .max_ms "$T/probe3.json")" -lt 1000 ]'
+kill "$INPUT" 2>/dev/null; wait "$INPUT" 2>/dev/null
+kill "$STREAM" 2>/dev/null; wait "$STREAM" 2>/dev/null
+
+log "live stops"
+LEFT=99
+for _ in $(seq 100); do grep -q 'live stream stopped' "$T/start.log" && break; sleep 0.1; done
+for _ in $(seq 30); do LEFT=$(start_conns); [ "$LEFT" -le 1 ] && break; sleep 0.1; done
+check "f. after live stopped start keeps at most a health poll's connection (left: $LEFT)" [ "$LEFT" -le 1 ]
+
+log "live again"
+R0=$(date +%s.%N)
+python3 -I "$T/stream.py" "$PORT" "w=1280&v=c2&idle=0" 8 "$T/frames2.txt" > /dev/null
+GAPS=$(awk -v r="$R0" 'NR == 1 {first = $1 - r} NR > 1 && $1 - p > m {m = $1 - p} {p = $1}
+    END {printf "%.2f %.2f %d", first, m, NR}' "$T/frames2.txt")
+read -r FIRST GAP NF <<<"$GAPS"
+echo "  first frame after ${FIRST}s, longest gap ${GAP}s, $NF frames in 8 s"
+check "j. live restarts at once: first frame within 3 s, no gap over 1 s" \
+    python3 -c "import sys; sys.exit(0 if $NF > 10 and $FIRST < 3 and $GAP < 1 else 1)"
+
+log "tool calls without live"
+sleep 2
+OK=0; IDLE_MAX=0
+for i in 1 2 3; do
+    r=$(cmd '{"action":"call","tool":"tc_count"}')
+    [ "$(jq -r .ok <<<"$r")" = true ] && OK=$((OK + 1))
+    sleep 0.5
+    for _ in 1 2 3 4 5; do
+        c=$(start_conns); [ "$c" -gt "$IDLE_MAX" ] && IDLE_MAX=$c
+        sleep 0.1
+    done
+done
+check "g. tool calls answered ($OK of 3); between them at most a health poll's connection (max $IDLE_MAX)" \
+    eval '[ $OK = 3 ] && [ $IDLE_MAX -le 1 ]'
+
+kill -TERM "$START_PID" 2>/dev/null; wait "$START_PID" 2>/dev/null; START_PID=
+kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=
+
+echo
+echo "summary:"
+for r in "${RESULTS[@]}"; do echo "  $r"; done
+[ $FAILS = 0 ]

@@ -110,9 +110,12 @@ trap 'exit 130' INT TERM
 # dpiScale (default 2), srcmeta true: the screenshot also says sourceWidth /
 # sourceHeight, nosize true: health says no width / height. Each screenshot
 # call goes to $APP_SHOTS.
+# It serves MCP like TrussC: 4 worker threads, each holding its connection
+# while keep-alive lasts (5 s idle); more connections wait for a worker
+# (scripts/dev/app-connections-smoke.sh checks start stays within them).
 cat > "$T/app/smokeapp" <<'EOF'
 #!/usr/bin/env -S python3 -I
-import base64, http.server, json, os, time
+import base64, http.server, json, queue, threading, os, time
 port = int(os.environ["TRUSSC_MCP_PORT"])
 open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
 t0 = time.time()
@@ -126,6 +129,8 @@ def mode():
     src = m.get("src", [2560, 1440])
     return int(src[0]), int(src[1]), float(m.get("fps", 60)), float(m.get("delay", 0)), m
 class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"   # keep-alive, like cpp-httplib
+    timeout = 5                     # ...for 5 s idle
     def log_message(self, *a): pass
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -163,9 +168,33 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+        # Like cpp-httplib (no TCP_NODELAY): a body under 16 KB leaves with
+        # the headers in one send, a larger one in a send of its own.
+        if len(body) < 16384:
+            self._headers_buffer.append(b"\r\n")
+            self.wfile.write(b"".join(self._headers_buffer) + body)
+            self._headers_buffer = []
+        else:
+            self.end_headers()
+            self.wfile.write(body)
+class Pool(http.server.HTTPServer):   # TrussC's MCP server: 4 workers
+    request_queue_size = 64
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.q = queue.Queue()
+        for _ in range(4):
+            threading.Thread(target=self.work, daemon=True).start()
+    def process_request(self, req, addr):
+        self.q.put((req, addr))
+    def work(self):
+        while True:
+            req, addr = self.q.get()
+            try:
+                self.finish_request(req, addr)
+            except Exception:
+                pass
+            self.shutdown_request(req)
+Pool(("127.0.0.1", port), H).serve_forever()
 EOF
 chmod +x "$T/app/smokeapp"
 export APP_PIDFILE=$T/app.pid APP_MODE=$T/appmode APP_SHOTS=$T/shots.jsonl
