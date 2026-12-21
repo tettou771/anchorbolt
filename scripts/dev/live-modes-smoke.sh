@@ -29,11 +29,13 @@
 #      X-Live-Window, the stream's "window"): from health, from the
 #      capture's own metadata when health has no size yet (1924 px at 1.25
 #      -> 1539 pt), and not at all when neither says
-#   g. (with an older anchorbolt binary, start and serve, as the second
-#      argument) versions must match (proto 0): this venue against the older
-#      serve says the mismatch once and streams nothing, the app still
-#      supervised; the older venue against this serve gets a 400 and
-#      streams nothing
+#   g. (with an older anchorbolt binary as the second argument: one binary
+#      with start and serve, or a split build's venue binary with
+#      anchorbolt-server next to it) an older build has no /api/v: this
+#      venue against the older serve gets 404, says once that the server has
+#      no /api/v and streams nothing, the app still supervised; the older
+#      venue against this serve gets 404 on its old paths and streams
+#      nothing
 #
 #   scripts/dev/live-modes-smoke.sh <path to anchorbolt binary> [<older anchorbolt binary>]
 #
@@ -252,7 +254,8 @@ class H(http.server.BaseHTTPRequestHandler):
         conn.request(method, self.path, body=body, headers=hdrs)
         r = conn.getresponse()
         data = r.read()
-        if r.status == 200 and self.path.startswith(("/api/control/", "/api/liveframe/")):
+        if r.status == 200 and self.path.startswith("/api/v/") and \
+                self.path.endswith(("/control", "/live")):
             try:
                 live = json.loads(data).get("live")
                 key = json.dumps(live, sort_keys=True)
@@ -707,15 +710,18 @@ stop_serve
 
 if [ -n "$PREV" ]; then
     log "g. an older version ($("$PREV" --version | awk '{print $2}')) on either side"
+    PREVS=$(dirname "$PREV")/anchorbolt-server
+    [ -x "$PREVS" ] || PREVS=$PREV
     MISMATCH='the fleet server does not take this venue'
+    NOAPI='HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server'
     L0=$(grep -c "$MISMATCH" "$T/start.log")
-    start_serve "$PREV"
+    start_serve "$PREVS"
     launch_venue "$BIN"
     watch_live g1 "idle=0"; W=$WATCH
     sleep 12
     grep "$MISMATCH" "$T/start.log" | tail -1 | sed 's/^/  venue: /'
-    check "this venue vs an older serve: the mismatch said once ($(( $(grep -c "$MISMATCH" "$T/start.log") - L0 )))" \
-        eval '[ $(( $(grep -c "$MISMATCH" "$T/start.log") - L0 )) = 1 ]'
+    check "this venue vs an older serve: no /api/v (404) said once ($(( $(grep -c "$MISMATCH" "$T/start.log") - L0 )))" \
+        eval '[ $(( $(grep -c "$MISMATCH" "$T/start.log") - L0 )) = 1 ] && grep "$MISMATCH" "$T/start.log" | tail -1 | grep -qF "$NOAPI"'
     check "...no live frames (got '$(frame_w)'), the app still supervised" \
         eval '[ -z "$(frame_w)" ] && [ -n "$(app_pid)" ] && kill -0 "$(app_pid)" 2>/dev/null'
     unwatch "$W"
@@ -725,9 +731,8 @@ if [ -n "$PREV" ]; then
     launch_venue "$PREV"
     watch_live g2 "idle=0"; W=$WATCH
     sleep 12
-    grep "'smoke' sent .*AnchorBolt version mismatch" "$T/serve.log" | tail -1 | sed 's/^/  serve: /'
-    check "an older venue vs this serve: 400 with both versions in the serve log" \
-        grep -q "'smoke' sent /api/[a-z]*/smoke: AnchorBolt version mismatch: .*unknown AnchorBolt version (protocol [13]).*runs AnchorBolt $("$SBIN" --version | awk '{print $2}')" "$T/serve.log"
+    check "an older venue vs this serve: its old paths get 404" \
+        eval '[ "$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d "{}" "$URL/api/control/smoke")" = 404 ]'
     check "...no live frames (got '$(frame_w)'), not reachable for commands" \
         eval '[ -z "$(frame_w)" ] && [ "$(field .live)" = false ]'
     unwatch "$W"
