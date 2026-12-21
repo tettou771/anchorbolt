@@ -127,6 +127,7 @@ struct AppState {
     // time in unix ms, count this session). Shown to the dashboard as
     // "unknown" (it ignores them).
     map<string, pair<int64_t, uint64_t>> otherKinds;
+    bool     otherSeeded = false;                   // otherKinds read from other/ once
     // "Alive time": the newest record time from this venue, of any kind. Only
     // a newer record moves it, so a resent backlog never makes an app look
     // online. lastSeen is the same instant on the steady clock (offline check).
@@ -1012,6 +1013,28 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
     vector<Todo> todo;
     vector<uint64_t> refused;
     records::RangeSet batch;   // seqs taken from this request (a seq twice = once)
+    // The per-app caps count what this request adds too (new image names,
+    // new unknown kinds), not only what is stored already.
+    set<string> newNames, newKinds;
+    {
+        // Unknown kinds stored before this serve started count toward the
+        // cap: read once per app from other/<kind>/ (count = files there,
+        // atMs 0 = not known).
+        lock_guard<mutex> lock(g_appsMutex);
+        auto& st = g_apps[id];
+        if (!st.otherSeeded) {
+            st.otherSeeded = true;
+            for (auto& k : fs::directory_iterator(dir / "other", ec)) {
+                string kind = k.path().filename().string();
+                if (!k.is_directory(ec) || !validAppId(kind)) continue;
+                uint64_t n = 0;
+                for (auto& f : fs::directory_iterator(k.path(), ec)) { (void)f; ++n; }
+                if (n == 0) continue;
+                auto& o = st.otherKinds[kind];
+                o.second += n;
+            }
+        }
+    }
     for (auto& r : recs) {
         if (r.seq == 0 || ing->have.contains(r.seq) || batch.contains(r.seq)) continue;
         batch.add(r.seq);
@@ -1038,8 +1061,12 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
             else if (r.kind == "image") {
                 lock_guard<mutex> lock(g_appsMutex);
                 auto& st = g_apps[id];
-                if (!st.images.count(r.name) && st.images.size() >= kMaxImagesPerApp)
-                    why = "the app already has " + to_string(kMaxImagesPerApp) + " named images";
+                if (!st.images.count(r.name) && !newNames.count(r.name)) {
+                    if (st.images.size() + newNames.size() >= kMaxImagesPerApp)
+                        why = "the app already has " + to_string(kMaxImagesPerApp) + " named images";
+                    else
+                        newNames.insert(r.name);
+                }
             }
         } else {
             // A kind this server does not know: kept as an opaque file.
@@ -1049,14 +1076,25 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
             else {
                 lock_guard<mutex> lock(g_appsMutex);
                 auto& st = g_apps[id];
-                if (!st.otherKinds.count(r.kind) && st.otherKinds.size() >= kMaxOtherKindsPerApp)
-                    why = "the app already has " + to_string(kMaxOtherKindsPerApp) + " unknown kinds";
+                if (!st.otherKinds.count(r.kind) && !newKinds.count(r.kind)) {
+                    if (st.otherKinds.size() + newKinds.size() >= kMaxOtherKindsPerApp)
+                        why = "the app already has " + to_string(kMaxOtherKindsPerApp) + " unknown kinds";
+                    else
+                        newKinds.insert(r.kind);
+                }
             }
         }
         if (!why.empty()) {
             // Never acceptable: settled as refused so the venue moves on.
-            logWarning("anchorbolt") << "record " << r.seq << " (" << r.kind << ") from '" << id
-                                     << "' refused: " << why;
+            // kind and name come from the venue: printable ASCII only in the log.
+            auto clean = [](const string& v) {
+                string o;
+                for (unsigned char c : v.substr(0, 64)) o += (c >= 0x20 && c < 0x7f) ? (char)c : '?';
+                return o;
+            };
+            logWarning("anchorbolt") << "record " << r.seq << " (" << clean(r.kind)
+                                     << (r.name.empty() ? string() : " '" + clean(r.name) + "'")
+                                     << ") from '" << id << "' refused: " << why;
             refused.push_back(r.seq);
             continue;
         }
@@ -1853,7 +1891,7 @@ struct AgentChannel {
                     jsafe::str(last.cmd, "tool") == "tc_mouse_move" &&
                     jsafe::object(last.cmd, "args").value("button", Json()) ==
                         (args.is_object() ? args.value("button", Json()) : Json())) {
-                    last.cmd["args"] = args;
+                    last.cmd["args"] = args.is_object() ? args : Json::object();
                     last.expires = now + chrono::seconds(kInputExpireSec);
                     continue;
                 }
@@ -1870,8 +1908,9 @@ struct AgentChannel {
             Entry e;
             e.id = newId();
             e.action = "call";
-            e.cmd = Json{{"id", e.id}, {"action", "call"}, {"tool", tool}, {"args", args},
-                         {"reply", false}};
+            // The same whitelist as every command (wireCommand).
+            e.cmd = wireCommand("call", Json{{"tool", tool}, {"args", args}, {"reply", false}});
+            e.cmd["id"] = e.id;
             e.expires = now + chrono::seconds(kInputExpireSec);
             box.push_back(std::move(e));
         }
@@ -2238,6 +2277,8 @@ void pruneData(const fs::path& dataDir, int keepDays) {
                 error_code e3;
                 if (fs::remove(k.path() / names[i], e3)) ++removed;
             }
+            error_code e3;
+            if (fs::is_empty(k.path(), e3) && !e3) fs::remove(k.path(), e3);   // a kind with nothing left
         }
         for (auto& e : fs::directory_iterator(appDir.path() / "images", e2)) {
             if (e.is_directory(e2)) removed += thinJpegs(e.path(), hourlyBefore, dropStamp);
@@ -2255,13 +2296,7 @@ void pruneData(const fs::path& dataDir, int keepDays) {
 }
 
 // App ids become directory names — restrict to a safe charset.
-bool validAppId(const string& id) {
-    if (id.empty() || id.size() > 64) return false;
-    for (char c : id) {
-        if (!isalnum((unsigned char)c) && c != '-' && c != '_' && c != '.') return false;
-    }
-    return id != "." && id != "..";
-}
+bool validAppId(const string& id) { return proto::validId(id); }
 
 // Cookie attributes. Secure is added when the request reached us over HTTPS
 // (a reverse proxy says so with X-Forwarded-Proto); plain-http LAN use keeps
@@ -7315,16 +7350,18 @@ int cmdServe(const vector<string>& args) {
         if (venueRefused(req, res, id, frames::kContentType)) return;
         vector<frames::Item> items;
         string err;
-        if (!frames::parse(req.body, items, err, SIZE_MAX)) {
-            venueError(res, 400, proto::kErrBadRequest, "malformed frames: " + err);
+        // At most the batch header and kMaxBatchRecords records: parsing
+        // stops at the first item past that (no huge item list in memory).
+        bool tooMany = false;
+        if (!frames::parse(req.body, items, err, 1 + records::kMaxBatchRecords, &tooMany)) {
+            if (tooMany)
+                venueError(res, 413, proto::kErrTooLarge,
+                           "more than " + to_string(records::kMaxBatchRecords) + " records in one request");
+            else
+                venueError(res, 400, proto::kErrBadRequest, "malformed frames: " + err);
             return;
         }
         if (protoRefused(req, res, id, items[0].header)) return;
-        if (items.size() > 1 + records::kMaxBatchRecords) {
-            venueError(res, 413, proto::kErrTooLarge,
-                       "more than " + to_string(records::kMaxBatchRecords) + " records in one request");
-            return;
-        }
         const Json& bh = items[0].header;
         string spool = jsafe::str(bh, "spool");
         int64_t sentAt = jsafe::i64(bh, "sentAt");

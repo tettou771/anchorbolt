@@ -58,6 +58,18 @@ inline std::string mismatchText(const std::string& venueProto, const std::string
            " (protocol " + std::to_string(kProto) + "). Run the same AnchorBolt version on both sides.";
 }
 
+// An app id (also a status image name and a record kind): it becomes a
+// directory name on both sides. [A-Za-z0-9._-]{1,64}, not "." or "..".
+inline bool validId(const std::string& id) {
+    if (id.empty() || id.size() > 64) return false;
+    for (char c : id) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '-' || c == '_' || c == '.';
+        if (!ok) return false;
+    }
+    return id != "." && id != "..";
+}
+
 // The venue's word for a 404 on a venue endpoint: the server has no /api/v
 // (an older AnchorBolt, or the URL is not a fleet server).
 inline const char* const kNoVenueApi =

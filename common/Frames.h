@@ -49,8 +49,10 @@ struct Item {
 
 // Split `in` into items (bodies point into `in`). False with `err` set when
 // a length runs past the end, a header is not a JSON object, the body is
-// empty, or there are more than maxItems items.
-inline bool parse(const std::string& in, std::vector<Item>& out, std::string& err, size_t maxItems) {
+// empty, or there are more than maxItems items (then *tooMany is set, and
+// parsing stops there).
+inline bool parse(const std::string& in, std::vector<Item>& out, std::string& err, size_t maxItems,
+                  bool* tooMany = nullptr) {
     out.clear();
     size_t pos = 0;
     auto u32 = [&](uint32_t& v) {
@@ -62,7 +64,11 @@ inline bool parse(const std::string& in, std::vector<Item>& out, std::string& er
     };
     if (in.empty()) { err = "empty body"; return false; }
     while (pos < in.size()) {
-        if (out.size() >= maxItems) { err = "more than " + std::to_string(maxItems) + " items"; return false; }
+        if (out.size() >= maxItems) {
+            err = "more than " + std::to_string(maxItems) + " items";
+            if (tooMany) *tooMany = true;
+            return false;
+        }
         uint32_t hl = 0, bl = 0;
         if (!u32(hl)) { err = "item " + std::to_string(out.size()) + ": truncated header length"; return false; }
         if (hl == 0 || hl > kMaxHeaderBytes || hl > in.size() - pos) {
