@@ -13,10 +13,12 @@
 #   3. has a venue resend a backlog into a day that retention has compressed
 #      (a late-row plain file next to the .lz4), then loses the position
 #      again;
-#   4. runs an older serve on the same data dir and comes back: the older
-#      serve refuses this version's requests with a 400 that names
-#      AnchorBolt, stores nothing, and this serve still matches the rows —
-#      only when an older binary is given;
+#   4. position files without a generation, as a serve before the
+#      generations wrote them ({"spool", "have"} / {"app", "sup"}, every
+#      request, fsynced): put in by hand over a newer checkpoint, they are
+#      taken as complete and newest, and delivery continues from them; with
+#      an older binary given, that serve also runs on the data dir and
+#      refuses this version's requests with a 400 naming AnchorBolt;
 #   5. switches a venue to a new spool, then loses the position files' sizes
 #      for the day files (rows of the old spool must not count for the new);
 #   6. makes a day file unreadable with a torn last line (neither cut nor
@@ -29,7 +31,7 @@
 #   scripts/dev/ingest-recovery-smoke.sh <path to anchorbolt binary> [<older binary, with serve>]
 #
 # Everything lives in a temp dir (honors TMPDIR); the server binds 127.0.0.1
-# on a port >= 18000. Needs python3, curl and liblz4 (liblz4.so.1).
+# on a port >= 18000. Needs python3, curl, jq and liblz4 (liblz4.so.1).
 # Takes about a minute.
 set -u
 
@@ -48,7 +50,7 @@ if [ ! -x "$SBIN" ]; then
 fi
 OLDBIN=${2:-}
 [ -n "$OLDBIN" ] && OLDBIN=$(cd "$(dirname "$OLDBIN")" && pwd)/$(basename "$OLDBIN")
-for t in python3 curl; do
+for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 python3 -c 'import ctypes; ctypes.CDLL("liblz4.so.1")' 2>/dev/null ||
@@ -407,8 +409,24 @@ check_all "after a compressed day and lost position writes: positions match the 
 run_venues 2; wait_venues
 check_all "after resuming: every record and line stored once"
 
+log "4. position files without a generation (a serve before the generations)"
+run_venues 2; wait_venues
+kill_serve
+for a in $APPS; do
+    for f in recpos logpos; do
+        jq -c 'del(.gen, .sizes)' "$AD/$a/$f.json" > "$T/$f-$a.nogen" && mv "$T/$f-$a.nogen" "$AD/$a/$f.json"
+    done
+done
+check "fixture: no generation in the plain copies, the checkpoints keep theirs" \
+    sh -c "! grep -q '\"gen\"' '$AD/v1/recpos.json' '$AD/v1/logpos.json' && grep -q '\"gen\"' '$AD/v1/recpos.checkpoint.json'"
+start_serve
+check_all "generation-less positions: taken as they are, positions match the rows"
+run_venues 2; wait_venues
+check_all "...and delivery continues from them: every record and line stored once"
+check "...this serve writes generations again" grep -q '"gen"' "$AD/v1/recpos.json"
+
 if [ -n "$OLDBIN" ]; then
-    log "4. an older serve ($("$OLDBIN" --version | awk '{print $2}')) on the same data dir, then this one again"
+    log "4b. an older serve ($("$OLDBIN" --version | awk '{print $2}')) on the same data dir, then this one again"
     kill_serve; start_serve "$OLDBIN"
     ROWS0=$(cat "$AD"/v1/heartbeat-*.jsonl "$AD"/v1/log-*.jsonl 2>/dev/null | wc -l)
     R=$(curl -s -w ' %{http_code}' -X POST "$URL/api/records/v1" -H "Authorization: Bearer ${TOK[v1]}" \
@@ -423,7 +441,7 @@ if [ -n "$OLDBIN" ]; then
     run_venues 1; wait_venues
     check_all "after resuming: every record and line stored once"
 else
-    log "4. skipped (no older binary given)"
+    log "4b. skipped (no older binary given)"
 fi
 
 log "5. a new spool, then the copies lose the sizes of the day files"

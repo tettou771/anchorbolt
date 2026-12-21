@@ -7062,14 +7062,22 @@ int cmdServe(const vector<string>& args) {
         if (v.size() > 32) v = v.substr(0, 32);
         static mutex warnedMu;
         static set<string> warned;   // "<app> <version> <proto>"
-        bool first;
+        static bool full = false;    // the cap was reached: said once, then silent
+        constexpr size_t kMaxWarned = 4096;
+        bool first = false, nowFull = false;
         {
             lock_guard<mutex> lock(warnedMu);
-            first = warned.size() < 4096 && warned.insert(id + " " + v + " " + p).second;
+            string key = id + " " + v + " " + p;
+            if (warned.size() < kMaxWarned) first = warned.insert(key).second;
+            else if (!full && !warned.count(key)) nowFull = full = true;
         }
         string text = proto::mismatchText(p, v);
         if (first)
             logWarning("anchorbolt") << "'" << id << "' sent " << req.path << ": " << text.substr(0, text.size() - 1);
+        if (nowFull)
+            logWarning("anchorbolt") << "version mismatches from " << kMaxWarned
+                                     << " app / version pairs logged; further ones are answered 400 "
+                                        "but not logged until serve restarts";
         res.status = 400;
         res.set_content(text, "text/plain");
         return true;
