@@ -2764,6 +2764,35 @@ Json fleetToolsList() {
     return Json{{"tools", tools}};
 }
 
+// The `instructions` of the initialize result: what this server is, how to
+// use the tools, and where tool calls and their results go. Keep the notice
+// true to the code: direct calls live only in AgentChannel's outbox and the
+// waiting promise; a queued approval is kept in state/approvals.json.
+string fleetInstructions() {
+    string s =
+        "AnchorBolt fleet server: monitors and supervises TrussC apps running on venue machines.\n"
+        "Start with list_apps for app ids and their state.\n"
+        "Stored data: search_logs, tail_logs, get_events, get_health_history, list_screenshots, "
+        "get_screenshot.\n"
+        "Live, through the venue (the app must be live): app_list_tools lists the app's own MCP tools; "
+        "app_call calls one of them (tc_get_* tools are read-only).\n";
+    if (g_autoApprove)
+        s += "restart_app, reboot_machine and app_call to tools other than tc_get_* need the operator "
+             "role and run directly on this server (--auto-approve).\n";
+    else
+        s += "restart_app, reboot_machine and app_call to tools other than tc_get_* need the operator "
+             "role and queue for human approval: the call waits ~20 s, then returns a ticket "
+             "(ap-xxxxxx) to poll with get_approval. You cannot approve your own request.\n";
+    s += "\nNotice: tool calls and their results (including screenshots and app status) pass "
+         "through this AnchorBolt server in plaintext, protected in transit only by the connection's "
+         "TLS (when it is reached over HTTPS), are held in memory only until delivered, and are not written to the server's disk.";
+    if (!g_autoApprove)
+        s += " Exception: a call queued for approval is kept on the server's disk "
+             "(state/approvals.json) with its arguments and, once approved, its result.";
+    s += " Use only with a server you trust.";
+    return s;
+}
+
 // rank: caller's role rank (3 in open mode). op: resolved operator for scope
 // filtering (nullopt = open mode / full visibility). Returns an MCP result.
 Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args,
@@ -6486,7 +6515,8 @@ int cmdServe(const vector<string>& args) {
         if (method == "initialize") {
             reply["result"] = {{"protocolVersion", jsafe::str(params, "protocolVersion", "2024-11-05")},
                                {"capabilities", {{"tools", Json::object()}}},
-                               {"serverInfo", {{"name", "anchorbolt"}, {"version", kAnchorboltVersion}}}};
+                               {"serverInfo", {{"name", "anchorbolt"}, {"version", kAnchorboltVersion}}},
+                               {"instructions", fleetInstructions()}};
         } else if (method == "tools/list") {
             reply["result"] = fleetToolsList();
         } else if (method == "tools/call") {

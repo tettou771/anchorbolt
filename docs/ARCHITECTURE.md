@@ -509,7 +509,9 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   through it. `/api/me` reports the allowed groups (`commands`) so the
   dashboard hides the other controls, and the fleet MCP tool descriptions say
   when a tool is not available. `--allow-commands restart` (no live) suits a
-  server on a shared hosting box, or one that mostly monitors.
+  server on a shared hosting box, or one that mostly monitors. Tool console
+  calls and their results pass through the server in plaintext and are not
+  written to its disk (see "Where tool calls go" under Fleet MCP).
 - **Remote restart interval.** A venue takes a remote `restart` at most once
   per 60 s; a second one inside the window is refused with how long ago the
   last one was requested. The supervisor's own restarts (exit, hang) are not
@@ -1208,6 +1210,16 @@ mirroring every app's tools into the fleet's tool list — so the list stays fix
 no matter how many apps connect. Roles apply: viewers get the read-only tools;
 `restart_app`, `reboot_machine` and mutating `app_call` need operator (and a mutating tool exists
 only if the app registered it).
+
+> **Where tool calls go.** Tool calls and their results (including
+> screenshots and app status), from the fleet MCP (`app_call`,
+> `app_list_tools`, `restart_app`, `reboot_machine`) and from the dashboard's
+> tool console and remote control, pass through the server in plaintext,
+> protected in transit only by the connection's TLS (when it is reached over
+> HTTPS). The server holds them in memory only until they are delivered and
+> does not write them to its disk. The exception is a call queued for
+> approval: it is kept in `state/approvals.json` with its arguments and, once
+> approved, its result. Use only a server you trust.
 
 ### Approval queue
 
