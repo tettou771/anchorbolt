@@ -144,7 +144,11 @@ backlog drains behind them. This is why the server keeps a set of sequence
 ranges rather than a single position. A record that the server or a proxy
 refuses as too large (413) even on its own — a big status image behind a
 proxy with a small body limit — stays in the spool and waits on its own retry
-(60 s, doubling up to an hour) while the other records go on.
+(60 s, doubling up to an hour) while the other records go on, as long as the
+server has taken smaller requests from this process (else every record waits
+a minute, like the logs' 413 rule). Such a record that can never pass stays
+held until the spool cap drops it; until then the spool cannot settle past it
+and grows toward its cap.
 
 **The wire.** Records of every kind go together to `POST
 /api/v/<id>/records`, framed: a batch header (`spool`, `from` = the oldest
