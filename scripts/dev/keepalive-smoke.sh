@@ -93,6 +93,7 @@ cat > "$T/gen.py" <<'EOF'
 import asyncio, json, os, random, sys, time, threading, urllib.request
 port, serve_pid = int(sys.argv[1]), int(sys.argv[2])
 slots = [l.split() for l in open(sys.argv[3]) if l.strip()]
+ver = sys.argv[4]   # every venue request says proto 0 and this version
 H = "127.0.0.1"
 T0 = time.monotonic()
 JPEG = b"\xff\xd8" + os.urandom(20000) + b"\xff\xd9"
@@ -163,7 +164,7 @@ async def records(sid, tok):
     while True:
         c = time.monotonic()
         seq += 1
-        body = json.dumps({"proto": 3, "spool": spool, "from": 1, "sentAt": int(time.time() * 1000),
+        body = json.dumps({"proto": 0, "version": ver, "spool": spool, "from": 1, "sentAt": int(time.time() * 1000),
                            "records": [{"at": int(time.time() * 1000), "kind": "heartbeat", "seq": seq,
                                         "data": {"status": "ok", "fps": 60, "pid": 1}}]}).encode()
         await rec.req("heartbeat" if measuring() else "", "POST", "/api/records/" + sid, body, jh, measuring())
@@ -171,7 +172,8 @@ async def records(sid, tok):
             nthumb = el() + 30
             seq += 1
             now = str(int(time.time() * 1000))
-            hd = {"Authorization": "Bearer " + tok, "Content-Type": "image/jpeg", "X-Anchorbolt-Proto": "3",
+            hd = {"Authorization": "Bearer " + tok, "Content-Type": "image/jpeg", "X-Anchorbolt-Proto": "0",
+                  "X-Anchorbolt-Version": ver,
                   "X-Anchorbolt-Spool": spool, "X-Anchorbolt-From": "1", "X-Anchorbolt-Seq": str(seq),
                   "X-Anchorbolt-At": now, "X-Anchorbolt-Sent-At": now}
             await img.req("thumb", "POST", "/api/thumb/" + sid, JPEG, hd, measuring())
@@ -179,7 +181,8 @@ async def records(sid, tok):
             nlog = el() + 10
             line = "[%s] [NOTICE] [scene] tick" % time.strftime("%H:%M:%S")
             end = logend + len(line) + 1
-            b = {"src": "app", "file": lf, "start": logend, "end": end, "lines": [line], "proto": 2, "prev": prev}
+            b = {"src": "app", "file": lf, "start": logend, "end": end, "lines": [line], "proto": 0,
+                 "version": ver, "prev": prev}
             s, _, _ = await rec.req("log", "POST", "/api/log/" + sid, json.dumps(b).encode(), jh, measuring())
             if s == 200: logend, prev = end, {"file": lf, "end": end}
         await asyncio.sleep(max(0.0, 3.0 - (time.monotonic() - c)))
@@ -196,13 +199,14 @@ async def control(sid, tok, kind):
             t = time.monotonic()
             no += 1
             fh = {"Authorization": "Bearer " + tok, "Content-Type": "image/jpeg",
+                  "X-Anchorbolt-Proto": "0", "X-Anchorbolt-Version": ver,
                   "X-Anchorbolt-Run": run, "X-Anchorbolt-Frame": str(no)}
             await frames.req("liveframe", "POST", "/api/liveframe/" + sid, JPEG, fh)
             await asyncio.sleep(max(0.0, 0.1 - (time.monotonic() - t)))
     await asyncio.sleep(random.uniform(0, 3))
     while True:
         t = time.monotonic()
-        body = json.dumps({"proto": 1, "run": run, "uptime": 1000, "agent": "0.10.0", "ack": acks,
+        body = json.dumps({"proto": 0, "version": ver, "run": run, "uptime": 1000, "agent": ver, "ack": acks,
                            "results": results, "live": {"on": bool(live)}}).encode()
         k = kind if kind != "control" or measuring() else ""
         status, rb, close = await ctl.req(k, "POST", "/api/control/" + sid, body, hd, bool(k))
@@ -283,7 +287,7 @@ asyncio.run(main())
 EOF
 
 log "running $SLOTS keep-alive venues for 75 s"
-python3 -I "$T/gen.py" "$PORT" "$SERVE_PID" "$T/slots.txt" > "$T/out.json" 2> "$T/gen.err"
+python3 -I "$T/gen.py" "$PORT" "$SERVE_PID" "$T/slots.txt" "$("$SBIN" --version | awk '{print $2}')" > "$T/out.json" 2> "$T/gen.err"
 if ! [ -s "$T/out.json" ]; then
     cat "$T/gen.err" >&2
     result FAIL "load generator ran"

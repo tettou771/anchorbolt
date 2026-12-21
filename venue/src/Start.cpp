@@ -15,6 +15,7 @@
 #include "common/JsonSafe.h"
 #include "common/FileUtil.h"
 #include "common/Records.h"
+#include "common/Proto.h"
 #include "Autostart.h"
 #include "common/Control.h"
 #include "common/Version.h"
@@ -186,8 +187,8 @@ void sleepChecked(double sec) {
 
 // Remote desktop tools on this machine (RemoteDesktop.h). Only when the
 // server asks for them: its record replies say "remoteDesktop": true when it
-// shows them (serve --remote-desktop-links on). An older server or one with
-// links off never asks, so it never receives IDs, and nothing is run here.
+// shows them (serve --remote-desktop-links on). A server with links off never
+// asks, so it never receives IDs, and nothing is run here.
 atomic<bool> g_rdWanted{false};
 
 // A thread of its own scans while the server wants it, at once and then
@@ -905,6 +906,33 @@ string localStamp(const char* fmt) {
 void storeEventLine(const string& msg);   // defined with the stores
 void eventLog(const string& msg) { storeEventLine(msg); }
 
+// The fleet server refuses this venue's protocol or version (Proto.h): said
+// once, in the log and the event log, whichever channel hits it first
+// (records, logs, control, live frames). Supervision goes on; records and
+// logs stay queued here and are retried slowly. A request that goes through
+// again clears it (noteServerTakesUs).
+atomic<bool> g_mismatchSaid{false};
+
+void noteVersionMismatch(const string& channel, int status, const string& body) {
+    if (g_mismatchSaid.exchange(true)) return;
+    string why = body.substr(0, min<size_t>(body.size(), 400));
+    while (!why.empty() && isspace((unsigned char)why.back())) why.pop_back();
+    if (why.empty()) why = "no " + channel + " endpoint";
+    string msg = "[server] the fleet server does not take this venue (" + channel + ", HTTP " +
+                 to_string(status) + "): " + why + " (this venue runs AnchorBolt " + proto::venueVersion() +
+                 ", protocol " + to_string(proto::kProto) + "). Records and logs stay queued here and are "
+                 "retried every 60 s; the app is supervised as usual";
+    logError("anchorbolt") << msg;
+    eventLog(msg);
+}
+
+void noteServerTakesUs() {
+    if (!g_mismatchSaid.exchange(false)) return;
+    string msg = "[server] the fleet server takes this venue's version now";
+    logNotice("anchorbolt") << msg;
+    eventLog(msg);
+}
+
 string machineMemNote() {
     MachineMem m = machineMem();
     return "machine mem avail " + fmtMB(m.availBytes) + " / " + fmtMB(m.totalBytes);
@@ -1095,12 +1123,11 @@ void startUpdateJob(const StartOptions& opt) {
 // in flight is frozen (a retry resends it byte-identical) and the server
 // dedups by (file, end offset), so a lost ack costs a duplicate, never a gap.
 //
-// Log protocol 2: each batch also names the position it continues from
-// ("prev" = the server's position as we last saw it). A server that holds a
-// different position answers 409 with its own, and the cursor moves there —
-// back after the server lost data (restored from an older copy), forward
-// after our cursor lagged (it is saved lazily) or was lost. An older server
-// ignores the extra fields and answers plain "ok".
+// Each batch also names the position it continues from ("prev" = the
+// server's position as we last saw it). A server that holds a different
+// position answers 409 with its own, and the cursor moves there — back after
+// the server lost data (restored from an older copy), forward after our
+// cursor lagged (it is saved lazily) or was lost.
 
 struct LogBatch {
     string file;                 // daily file name, e.g. "app-2026-07-16.log"
@@ -1115,12 +1142,14 @@ struct LogReply {
     enum Kind {
         Accepted,   // 200: the batch is stored (or was already)
         Moved,      // 409 + pos: the server holds a different position
+        Mismatch,   // the server refuses our protocol or version (Proto.h); keep the batch
         Refused,    // 401/403: credentials; keep the batch, retry slowly
         Rejected,   // 400/413: this batch will never be accepted; skip it
         Retry,      // network error, 5xx (507 = server could not store), other
     } kind = Retry;
     int status = 0;
-    optional<LogPos> pos;   // the server's position (protocol 2 replies)
+    optional<LogPos> pos;   // the server's position
+    string text;            // the reply body (Mismatch), for the log
 };
 
 // Venue wall clock in unix milliseconds (record times, send times).
@@ -1129,12 +1158,12 @@ int64_t unixMs() {
         chrono::system_clock::now().time_since_epoch()).count();
 }
 
-// What a record request came back with (record protocol 3, Records.h).
+// What a record request came back with (Records.h).
 struct RecReply {
     enum Kind {
         Stored,     // 200: the server holds the request's records
         Partial,    // 507: it could not store all of them; the rest go again
-        Mismatch,   // the server does not take record protocol 3
+        Mismatch,   // the server refuses our protocol or version (Proto.h)
         Refused,    // 401/403: credentials; keep everything, retry slowly
         Rejected,   // 400/413: the server will not take this request as sent
         Retry,      // network error, 5xx, other
@@ -1178,7 +1207,8 @@ public:
     // A batch of JSON records (heartbeats, events) as one request. `lines`
     // are the records exactly as spooled (already JSON).
     RecReply records(const string& spool, uint64_t from, const vector<string>& lines) {
-        string body = "{\"proto\":" + to_string(records::kProto) +
+        string body = "{\"proto\":" + to_string(proto::kProto) +
+                      ",\"version\":" + Json(proto::venueVersion()).dump() +
                       ",\"spool\":" + Json(spool).dump() +
                       ",\"from\":" + to_string(from) +
                       ",\"sentAt\":" + to_string(unixMs()) + ",\"records\":[";
@@ -1196,7 +1226,8 @@ public:
     // its own keeps those headers off every other request.
     RecReply image(const string& spool, uint64_t from, uint64_t seq, int64_t at,
                    const string& kind, const string& name, const string& jpg) {
-        imgCli_.addHeader(records::kHdrProto, to_string(records::kProto));
+        imgCli_.addHeader(proto::kHdrProto, to_string(proto::kProto));
+        imgCli_.addHeader(proto::kHdrVersion, proto::venueVersion());
         imgCli_.addHeader(records::kHdrSpool, spool);
         imgCli_.addHeader(records::kHdrFrom, to_string(from));
         imgCli_.addHeader(records::kHdrSeq, to_string(seq));
@@ -1212,7 +1243,7 @@ public:
     LogReply logs(const string& src, const LogBatch& b, const optional<LogPos>& prev, bool reset) {
         Json body = {{"src", src}, {"file", b.file},
                      {"start", b.start}, {"end", b.end}, {"lines", b.lines},
-                     {"proto", 2},
+                     {"proto", proto::kProto}, {"version", proto::venueVersion()},
                      {"prev", prev ? Json{{"file", prev->first}, {"end", prev->second}} : Json()}};
         if (reset) body["reset"] = true;
         auto res = cli_.request("POST", "/api/log/" + appId_, dumpSafe(body), "application/json");
@@ -1222,16 +1253,20 @@ public:
         // come from a proxy in front of a dead server.
         report(r.status >= 200 && r.status < 500,
                r.status >= 500 ? "log: HTTP " + to_string(r.status) : string("log"));
-        // A protocol 2 server answers JSON carrying "pos"; an older one "ok".
+        // The reply is JSON carrying "pos"; a 200 without it is not from a
+        // server of our version.
         Json j = Json::parse(res.body, nullptr, false);
         const Json& pj = jsafe::object(j, "pos");
         if (!jsafe::str(pj, "file").empty())
             r.pos = LogPos{jsafe::str(pj, "file"), jsafe::i64(pj, "end")};
-        if (r.status == 200)                           r.kind = LogReply::Accepted;
+        if (r.status == 200 && jsafe::boolean(j, "ok")) r.kind = LogReply::Accepted;
+        else if (r.status == 200 || proto::isMismatch(r.status, res.body))
+                                                       r.kind = LogReply::Mismatch;
         else if (r.status == 409 && r.pos)             r.kind = LogReply::Moved;
         else if (r.status == 401 || r.status == 403)   r.kind = LogReply::Refused;
         else if (r.status == 400 || r.status == 413)   r.kind = LogReply::Rejected;
         else                                           r.kind = LogReply::Retry;
+        if (r.kind == LogReply::Mismatch) r.text = res.body;
         return r;
     }
 
@@ -1242,7 +1277,8 @@ private:
         report(r.status >= 200 && r.status < 500,
                r.status >= 500 ? string(what) + ": HTTP " + to_string(r.status) : string(what));
         Json j = Json::parse(res.body, nullptr, false);
-        if ((r.status == 200 || r.status == 507) && jsafe::i64(j, "proto") == records::kProto &&
+        if ((r.status == 200 || r.status == 507) && j.contains("proto") &&
+            jsafe::i64(j, "proto", -1) == proto::kProto &&
             !jsafe::str(j, "spool").empty()) {
             // Does the server show remote desktop links (and so want the report)?
             g_rdWanted = jsafe::boolean(j, "remoteDesktop", false);
@@ -1254,14 +1290,13 @@ private:
         }
         if (r.status == 200 && r.spool)                r.kind = RecReply::Stored;
         else if (r.status == 507 && r.spool)           r.kind = RecReply::Partial;
-        else if (r.status == 404 || (r.status == 200 && !r.spool) ||
-                 (r.status == 400 && res.body.find("record protocol") != string::npos))
+        else if ((r.status == 200 && !r.spool) || proto::isMismatch(r.status, res.body))
                                                        r.kind = RecReply::Mismatch;
         else if (r.status == 401 || r.status == 403)   r.kind = RecReply::Refused;
         else if (r.status == 400 || r.status == 413)   r.kind = RecReply::Rejected;
         else                                           r.kind = RecReply::Retry;
-        if (r.kind == RecReply::Rejected || r.kind == RecReply::Mismatch)
-            r.text = res.body.substr(0, 200);
+        if (r.kind == RecReply::Rejected) r.text = res.body.substr(0, 200);
+        if (r.kind == RecReply::Mismatch) r.text = res.body;
         return r;
     }
 
@@ -1314,7 +1349,7 @@ string stampMs(int64_t ms) {
 //                            lost on power-off
 // The log shippers and the record sender only see these interfaces.
 
-// One record as the spool holds it (record protocol 3, Records.h).
+// One record as the spool holds it (Records.h).
 struct SpoolRec {
     uint64_t seq = 0;
     int64_t  at = 0;
@@ -1427,8 +1462,8 @@ public:
     LogShipper(string src, string prefix) : src_(std::move(src)), prefix_(std::move(prefix)) {}
 
     // No saved cursor: anchor at the current end of the active file — history
-    // from before anchorbolt ever pushed is not uploaded (a protocol 2 server
-    // that already holds a position moves us back to it). A saved cursor
+    // from before anchorbolt ever pushed is not uploaded (a server that
+    // already holds a position moves us back to it). A saved cursor
     // resumes exactly, including a previous session's unsent tail. A store
     // whose logs begin with this process (--no-disk) sends from the start,
     // and the first batch asks the server for a reset: it continues nothing.
@@ -1478,6 +1513,7 @@ public:
         }
         switch (r.kind) {
         case LogReply::Accepted:                   // confirmed — advance the cursor
+            noteServerTakesUs();
             offset_ = inflight_->end;
             acked_ = LogPos{inflight_->file, inflight_->end};
             resetNext_ = false;
@@ -1487,6 +1523,11 @@ public:
             break;
         case LogReply::Moved:
             moveTo(store, active, *r.pos);
+            break;
+        case LogReply::Mismatch:                   // keep the batch; said once (noteVersionMismatch)
+            noteVersionMismatch("logs", r.status, r.text);
+            retryAt_ = chrono::steady_clock::now() + chrono::seconds(kRefusedRetrySec);
+            budget_ = 0;
             break;
         case LogReply::Refused:
             if (!refused_) {
@@ -1681,8 +1722,8 @@ private:
 };
 
 // --- record spool --------------------------------------------------------------
-// Every heartbeat, event, thumbnail and status image becomes a record (record
-// protocol 3, Records.h): a sequence number, the venue time it was made, a
+// Every heartbeat, event, thumbnail and status image becomes a record
+// (Records.h): a sequence number, the venue time it was made, a
 // kind and its content. It is written here BEFORE it is sent, and deleted
 // once the fleet server holds it — so nothing is lost while the server or the
 // network is away, and the server can tell when each record really happened.
@@ -2226,8 +2267,8 @@ public:
         if (!in) return Json::object();
         Json saved = Json::parse(in, nullptr, false);
         if (!saved.is_object()) {
-            // Starts at the end of today's files; a protocol 2 server moves
-            // the cursor back to what it holds on the first batch.
+            // Starts at the end of today's files; the server moves the
+            // cursor back to what it holds on the first batch.
             string msg = "push cursor " + cursorPath_.string() +
                          " is unreadable; starting at the end of the current log files"
                          " (the server's position will correct it if it has one)";
@@ -3014,28 +3055,15 @@ private:
                     refusedWarned = false;
                     eventLog("[records] the fleet server accepts records again");
                 }
-                if (mismatchWarned) {
-                    mismatchWarned = false;
-                    eventLog("[records] the fleet server takes record protocol " +
-                                     to_string(records::kProto) + " now");
-                }
             }
             switch (r.kind) {
             case RecReply::Stored:
             case RecReply::Partial:
+                noteServerTakesUs();
                 applyServerView(r, id);
                 return r.kind == RecReply::Stored;   // 507: the rest goes next cycle
-            case RecReply::Mismatch:
-                if (!mismatchWarned) {
-                    mismatchWarned = true;
-                    string msg = "[records] the fleet server does not take record protocol " +
-                                 to_string(records::kProto) + " (HTTP " + to_string(r.status) +
-                                 "): " + records::kVersionHint + ". Records stay in the spool "
-                                 "here (retrying every " + to_string(kSlowRetrySec) +
-                                 "s); the app is supervised as usual";
-                    logError("anchorbolt") << msg;
-                    eventLog(msg);
-                }
+            case RecReply::Mismatch:   // records stay in the spool; said once
+                noteVersionMismatch("records", r.status, r.text);
                 retryAt = chrono::steady_clock::now() + chrono::seconds(kSlowRetrySec);
                 return false;
             case RecReply::Refused:
@@ -3111,10 +3139,9 @@ private:
             else if (supShip.pending())        supShip.shipOne(push, store);
             nextApp = !appFirst;
             // Cursor persistence is lazy (SD-card-friendly): after a crash the
-            // cursor can lag by ~60s. A protocol 2 server answers the first batch
-            // with its own position and the cursor jumps there (no duplicates);
-            // an older server dedups only the exact resend, so some lines can
-            // arrive twice. Gaps are impossible either way.
+            // cursor can lag by ~60s. The server answers the first batch with
+            // its own position and the cursor jumps there (no duplicates, no
+            // gaps).
             Json snap = cursorJson();
             {
                 lock_guard<mutex> lock(mu);
@@ -3229,7 +3256,7 @@ private:
         chrono::steady_clock::time_point retryAt{};   // no record request before this
         records::RangeSet done;        // seqs the server holds (its last reply)
         uint64_t acked = 0;            // ...every seq up to this one
-        bool refusedWarned = false, mismatchWarned = false;
+        bool refusedWarned = false;
     };
 
     shared_ptr<Core> core_;
@@ -3336,22 +3363,18 @@ int64_t machineUptimeSec() {
 //             one set explicitly), quality 80, and the frame rate is what the
 //             link carries: a frame is captured only when an upload slot is
 //             free for it
-//   legacy    a server before the modes (no live.mode): the six steps below
-//             with 15 fps at the small ones, as before
-enum class LiveMode { Legacy, Speed, Balanced, Detail };
+enum class LiveMode { Speed, Balanced, Detail };
 
 inline const char* liveModeName(LiveMode m) {
     switch (m) {
         case LiveMode::Speed: return "speed";
-        case LiveMode::Balanced: return "balanced";
         case LiveMode::Detail: return "detail";
-        default: return "legacy";
+        default: return "balanced";
     }
 }
-// The server's live.mode: absent = an older server (legacy); a name this
-// venue does not know (a later server) = balanced, the server's default.
+// The server's live.mode; anything but speed or detail = balanced, the
+// server's default.
 inline LiveMode parseLiveMode(const Json& live) {
-    if (!live.contains("mode")) return LiveMode::Legacy;
     string m = jsafe::str(live, "mode");
     if (m == "speed") return LiveMode::Speed;
     if (m == "detail") return LiveMode::Detail;
@@ -3372,15 +3395,9 @@ string liveWidthText(int want, int nativePx) {
 // separately, as the server's live.maxWidth, and caps every step's width).
 // Each mode has its own steps (width 0 = the cap):
 //
-//   legacy  step  width   quality  cropQuality (livecrop)  fps cap
-//           0     cap     75       80                      30
-//           1     1280    70       80                      30
-//           2     960     60       80                      30   (start: 0.10.0's fixed setting)
-//           3     640     55       80                      15
-//           4     480     50       65                      15
-//           5     320     45       55                      15
 //   speed   0 cap 70 · 1 960 60 (start) · 2 640 55 · 3 480 50 · 4 320 45, all at 30 fps
-//           (cap = min(1280, maxWidth); crop quality as legacy's by width)
+//           (cap = min(1280, maxWidth)); crop quality (livecrop) 80 down to
+//           640 px, 65 at 480, 55 at 320 (the same in balanced)
 //   balanced  0-3: the cap (min(1920, maxWidth)) at quality 75 and 30, 20,
 //           15 (start), 10 fps; 4 1280 70 · 5 960 60 · 6 640 55 · 7 480 50 ·
 //           8 320 45, all at 10 fps
@@ -3390,9 +3407,9 @@ string liveWidthText(int want, int nativePx) {
 // lines only (liveWidthText).
 //
 // The frame rate is the target (the server's live.fps; in speed also the
-// app's fps when lower) or the step's cap, whichever is lower (an older server
-// asks for 10). "The target fps" below is that rate at the current step, so
-// 15 fps at legacy step 3 is not "too few".
+// app's fps when lower) or the step's cap, whichever is lower. "The target
+// fps" below is that rate at the current step, so 10 fps at balanced step 3
+// is not "too few".
 //
 // Once a second, from that second's frames:
 //   - down one step when for 2 s in a row the frames' transfer took longer
@@ -3401,12 +3418,10 @@ string liveWidthText(int want, int nativePx) {
 //     in a row fewer than 80 % of the target fps reached the server while
 //     captured frames found every upload slot busy
 //   - up one step after 10 s in a row with room to spare: no frame found all
-//     slots busy, the target fps reached the server, and the transfer took
-//     less than half the frame interval of the step above (from legacy step 3
-//     that is the 30 fps interval: going up doubles the rate too). In the
-//     speed and balanced modes the transfer is first scaled by the step
-//     above's frame area and quality (a wider, finer frame takes longer;
-//     qualityBytes) and the limit is 3/4 of that interval
+//     slots busy, the target fps reached the server, and the transfer,
+//     scaled by the step above's frame area and quality (a wider, finer
+//     frame takes longer; qualityBytes), took less than 3/4 of the step
+//     above's frame interval
 //   - nothing moves for 5 s after a change or a (re)start
 // "Transfer" is the POST time minus the round trip, taken as the quickest
 // request of the last 5 s (control polls included, every 0.5 s while live),
@@ -3488,10 +3503,10 @@ public:
         double xferMs = sent_ ? max(0.0, postMs_ / sent_ - floorMs) : 0;
         bool slow = sent_ > 0 && xferMs > intervalMs;
         bool starved = sentFps < 0.8 * rate && busy_;
-        // Room for the step above: legacy as before; the modes scale the
-        // transfer by the step above's frame area first.
+        // Room for the step above: the transfer scaled by the step above's
+        // frame area first (step 0 has none above; it never steps up).
         bool fits;
-        if (mode_ == LiveMode::Legacy || step_ == 0) {
+        if (step_ == 0) {
             fits = xferMs < upIntervalMs / 2;
         } else {
             // A frame's bytes go with its area and its quality: 960 q60 ->
@@ -3523,7 +3538,7 @@ public:
         }
         if (to == step_) return "";
         string line = "live view: step " + to_string(step_) + " -> " + to_string(to) + " (" +
-                      (mode_ == LiveMode::Legacy ? "" : string(liveModeName(mode_)) + ", ") +
+                      liveModeName(mode_) + ", " +
                       liveWidthText(width(to, cap), native) + ", quality " + to_string(table().steps[to].quality) +
                       ", " + to_string(fps(to, target)) + " fps): " + why;
         step_ = to;
@@ -3534,15 +3549,13 @@ public:
 private:
     struct Step { int width; int quality; int cropQuality; int fps; };   // width 0 = the cap
     struct Table { const Step* steps; int count; int start; };
-    static constexpr Step kLegacy[] = {{0, 75, 80, 30},  {1280, 70, 80, 30}, {960, 60, 80, 30},
-                                       {640, 55, 80, 15}, {480, 50, 65, 15},  {320, 45, 55, 15}};
     static constexpr Step kSpeed[] = {{0, 70, 80, 30},   {960, 60, 80, 30}, {640, 55, 80, 30},
                                       {480, 50, 65, 30}, {320, 45, 55, 30}};
     static constexpr Step kBalanced[] = {{0, 75, 80, 30},    {0, 75, 80, 20},   {0, 75, 80, 15},
                                          {0, 75, 80, 10},    {1280, 70, 80, 10}, {960, 60, 80, 10},
                                          {640, 55, 80, 10},  {480, 50, 65, 10}, {320, 45, 55, 10}};
     static constexpr Step kDetail[] = {{0, 80, 80, 30}};
-    static constexpr Table kTables[4] = {{kLegacy, 6, 2}, {kSpeed, 5, 1}, {kBalanced, 9, 2}, {kDetail, 1, 0}};
+    static constexpr Table kTables[3] = {{kSpeed, 5, 1}, {kBalanced, 9, 2}, {kDetail, 1, 0}};
     static constexpr auto kHold = chrono::seconds(5);
     static constexpr auto kFloorWindow = chrono::seconds(5);
     static constexpr int kSlowSec = 2, kLowSec = 3, kSpareSec = 10;
@@ -3565,9 +3578,9 @@ private:
         winMin_ = kNone;
     }
 
-    LiveMode mode_ = LiveMode::Legacy;
-    int step_ = kTables[0].start;
-    int saved_[4] = {kTables[0].start, kTables[1].start, kTables[2].start, kTables[3].start};
+    LiveMode mode_ = LiveMode::Balanced;
+    int step_ = kTables[(int)LiveMode::Balanced].start;
+    int saved_[3] = {kTables[0].start, kTables[1].start, kTables[2].start};
     Clock::time_point hold_{}, winStart_{};
     int slow_ = 0, low_ = 0, spare_ = 0;   // seconds in a row
     // this second
@@ -3787,7 +3800,7 @@ private:
             cli.setBaseUrl(opt.serverUrl);
             if (!opt.token.empty()) cli.setBearerToken(opt.token);
             const string path = "/api/control/" + opt.appId;
-            bool reachable = true, mismatchWarned = false, refusedWarned = false;
+            bool reachable = true, refusedWarned = false;
             auto nextAt = chrono::steady_clock::now();   // first poll at once
             unique_lock<mutex> lock(mu);
             for (;;) {
@@ -3814,7 +3827,8 @@ private:
                 vector<string> acks(ackPending.begin(), ackPending.end());
                 vector<Json> sent;
                 sent.swap(results);
-                Json body = {{"proto", control::kProto}, {"run", run}, {"uptime", machineUptimeSec()},
+                Json body = {{"proto", proto::kProto}, {"version", proto::venueVersion()},
+                             {"run", run}, {"uptime", machineUptimeSec()},
                              {"agent", kAnchorboltVersion}, {"ack", acks},
                              {"results", sent}, {"live", {{"on", liveRunning.load()}}}};
                 if (last) body["closing"] = true;
@@ -3828,7 +3842,8 @@ private:
                 Json j = Json::parse(res.body, nullptr, false);
                 lock.lock();
                 int st = res.statusCode;
-                bool ok = st == 200 && j.is_object() && jsafe::i64(j, "proto") == control::kProto;
+                bool ok = st == 200 && j.is_object() && j.contains("proto") &&
+                          jsafe::i64(j, "proto", -1) == proto::kProto;
                 auto now = chrono::steady_clock::now();
                 // A small request: the live ladder's round trip floor.
                 if (ok) ladder.roundTrip(chrono::duration<double, milli>(now - sentAt).count());
@@ -3836,25 +3851,17 @@ private:
                 if (ok) {
                     for (auto& id : acks) ackPending.erase(id);
                     if (!reachable) logNotice("anchorbolt") << "command channel: fleet server reachable again";
-                    if (mismatchWarned) logNotice("anchorbolt") << "command channel: the fleet server takes commands now";
+                    noteServerTakesUs();
                     reachable = true;
-                    mismatchWarned = refusedWarned = false;
+                    refusedWarned = false;
                     hintMs = (int)jsafe::i64(j, "pollMs", 0);
                     takeReply(j);
                     wait = interval();
                 } else {
                     // Not delivered: the results go again (they are also the acks).
                     results.insert(results.begin(), sent.begin(), sent.end());
-                    if (st == 404) {
-                        if (!mismatchWarned) {
-                            mismatchWarned = true;
-                            string msg = "[control] the fleet server has no HTTP command channel (HTTP 404;"
-                                         " it is older than 0.10.0): remote restart/update/reboot, tool"
-                                         " calls and live view are off for this app. Update `anchorbolt"
-                                         " serve` to 0.10.0 or later; supervision, records and logs work as usual";
-                            logWarning("anchorbolt") << msg;
-                            eventLog(msg);
-                        }
+                    if (st == 200 || proto::isMismatch(st, res.body)) {
+                        noteVersionMismatch("control", st, res.body);   // said once
                         wait = chrono::seconds(60);
                     } else if (st == 401 || st == 403) {
                         if (!refusedWarned) {
@@ -3906,13 +3913,11 @@ private:
             if (l.is_object()) {
                 if (opt.noScreenshots) return;   // never stream (no images leave this machine)
                 liveFps = (int)std::clamp<int64_t>(jsafe::i64(l, "fps", 10), 1, kMaxLiveFps);
-                // The width cap: maxWidth (servers after 0.10.0), else the fixed
-                // width an older server asks for. The step picks the quality;
-                // the server's `quality` is for older venues.
-                int64_t cap = l.contains("maxWidth") ? jsafe::i64(l, "maxWidth", control::kLiveDefaultMaxWidth)
-                                                     : jsafe::i64(l, "width", 960);
+                // The width cap: maxWidth. The step picks the quality (the
+                // reply's width and quality are not read).
+                int64_t cap = jsafe::i64(l, "maxWidth", control::kLiveDefaultMaxWidth);
                 liveMaxWidth = (int)std::clamp<int64_t>(cap, control::kLiveMinWidth, control::kLiveMaxWidthLimit);
-                // The mode (servers with modes; none = legacy), and for detail
+                // The mode, and for detail
                 // serve's own cap when it was set explicitly (maxWidth also
                 // holds the browsers' w, which detail does not follow).
                 liveModeWant = parseLiveMode(l);
@@ -3924,14 +3929,14 @@ private:
                     if (!m.empty()) logNotice("anchorbolt") << m;
                 }
                 liveWantNs = nowNs();
-                // A browser's mouse over the frame (servers after 0.10.x).
+                // A browser's mouse over the frame.
                 const Json& f = jsafe::object(l, "focus");
                 liveFocus = f.contains("x") && f.contains("y") && f["x"].is_number() && f["y"].is_number();
                 if (liveFocus) {
                     liveFocusX = std::clamp(jsafe::num(f, "x", 0.5), 0.0, 1.0);
                     liveFocusY = std::clamp(jsafe::num(f, "y", 0.5), 0.0, 1.0);
-                    // The browser's shown width in device px (0 = an older
-                    // server or dashboard did not say).
+                    // The browser's shown width in device px (0 = the
+                    // dashboard did not say).
                     liveFocusW = (int)std::clamp<int64_t>(jsafe::i64(f, "w", 0), 0, 16384);
                 }
                 if (!liveRunning && !stopping) startLive();
@@ -4190,8 +4195,8 @@ private:
             uint64_t gen = ++liveGen;
             liveStopReason = "nobody watching";
             ladder.restart(chrono::steady_clock::now());
-            eventLog("live stream started (" +
-                     (ladder.mode() == LiveMode::Legacy ? string() : string(liveModeName(ladder.mode())) + ", ") +
+            eventLog(string("live stream started (") +
+                     liveModeName(ladder.mode()) + ", " +
                      "fps " + to_string(ladder.fps(liveTarget())) +
                      ", step " + to_string(ladder.step()) +
                      ": width " + liveWidthText(ladder.width(liveCap()), liveNativePx()) +
@@ -4244,10 +4249,9 @@ private:
             int cap = liveMaxWidth;
             switch (liveModeWant) {
                 case LiveMode::Speed: return min(cap, 1280);
-                case LiveMode::Balanced: return min(cap, 1920);
                 case LiveMode::Detail:
                     return liveMaxWidthSet ? liveServerMaxW : control::kLiveMaxWidthLimit;
-                default: return cap;
+                default: return min(cap, 1920);   // balanced
             }
         }
         // The target fps (mu held): the server's live.fps; in speed no more
@@ -4680,6 +4684,8 @@ private:
                 // Headers afresh per frame: the crop header comes and goes.
                 cli.clearHeaders();
                 if (!opt.token.empty()) cli.setBearerToken(opt.token);
+                cli.addHeader(proto::kHdrProto, to_string(proto::kProto));
+                cli.addHeader(proto::kHdrVersion, proto::venueVersion());
                 cli.addHeader(control::kHdrRun, run);
                 if (!cropHdr.empty()) cli.addHeader(control::kHdrCrop, cropHdr);
                 if (!windowH.empty()) cli.addHeader(control::kHdrWindow, windowH);
@@ -4694,7 +4700,10 @@ private:
                 Json j = Json::parse(res.body, nullptr, false);
                 lock.lock();
                 --uploading;
-                bool ok = res.statusCode == 200 && j.is_object() && jsafe::i64(j, "proto") == control::kProto;
+                bool ok = res.statusCode == 200 && j.is_object() && j.contains("proto") &&
+                          jsafe::i64(j, "proto", -1) == proto::kProto;
+                if (!ok && proto::isMismatch(res.statusCode, res.body))
+                    noteVersionMismatch("live frames", res.statusCode, res.body);
                 ladder.posted(ms, ok);
                 if (ok) {
                     for (auto& id : acks) ackPending.erase(id);
@@ -4738,7 +4747,7 @@ private:
         string liveStopReason;
         atomic<int> liveFps{10};
         atomic<int> liveMaxWidth{control::kLiveDefaultMaxWidth};   // the server's cap
-        LiveMode liveModeWant = LiveMode::Legacy;   // the server's live.mode (none = legacy)
+        LiveMode liveModeWant = LiveMode::Balanced;   // the server's live.mode
         bool liveMaxWidthSet = false;   // live.maxWidthSet: serve's cap was set explicitly
         int liveServerMaxW = control::kLiveDefaultMaxWidth;   // live.serverMaxWidth: serve's --live-max-width
         atomic<int64_t> liveWantNs{0};   // last reply that asked for live

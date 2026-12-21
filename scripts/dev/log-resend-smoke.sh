@@ -198,7 +198,7 @@ settle_and_check() {  # $1 = scenario name
 # ---------------------------------------------------------------------------
 log "temp dir $T, serve port $PORT"
 TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
-LTOKEN=$("$SBIN" token agent new legacy --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+LTOKEN=$("$SBIN" token agent new logcheck --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] && [ -n "$LTOKEN" ] || { echo "token minting failed" >&2; exit 1; }
 start_serve
 start_venue
@@ -262,40 +262,49 @@ sleep 8
 grep -h 'push cursor .* unreadable' "$VLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
 settle_and_check "g. corrupt venue cursor repaired by the server position"
 
-# f. Protocol checks with curl against a second app id ("legacy").
-log "f. old-client compatibility and protocol 2 replies"
+# f. Protocol checks with curl against a second app id ("logcheck").
+log "f. proto 0 at this version only; chained batches"
+VER=$("$SBIN" --version | awk '{print $2}')
+VRE=${VER//./\\.}
 post() {  # $1 = JSON body; prints "<status> <body>"
-    curl -s -o "$T/resp" -w '%{http_code}' -X POST "$URL/api/log/legacy" \
+    curl -s -o "$T/resp" -w '%{http_code}' -X POST "$URL/api/log/logcheck" \
         -H "Authorization: Bearer $LTOKEN" -H 'Content-Type: application/json' -d "$1"
     echo " $(cat "$T/resp")"
 }
+P0='"proto":0,"version":"'$VER'"'
 FF=0
 expect() {  # $1 = description, $2 = got, $3 = regex
     if [[ "$2" =~ $3 ]]; then echo "  ok   $1: $2"; else echo "  FAIL $1: $2 (want /$3/)"; FF=$((FF + 1)); fi
 }
 F=app-2026-01-01.log
-expect "legacy first batch" "$(post '{"src":"app","file":"'$F'","start":0,"end":10,"lines":["L1"]}')" '^200 ok$'
-expect "legacy resend" "$(post '{"src":"app","file":"'$F'","start":0,"end":10,"lines":["L1"]}')" '^200 ok \(duplicate\)$'
-expect "legacy next batch" "$(post '{"src":"app","file":"'$F'","start":10,"end":20,"lines":["L2"]}')" '^200 ok$'
-expect "v2 wrong prev" "$(post '{"proto":2,"prev":{"file":"'$F'","end":5},"src":"app","file":"'$F'","start":20,"end":30,"lines":["L3"]}')" '^409 .*"pos":\{"end":20,"file":"'$F'"\}'
-expect "v2 chained" "$(post '{"proto":2,"prev":{"file":"'$F'","end":20},"src":"app","file":"'$F'","start":20,"end":30,"lines":["L3"]}')" '^200 .*"durable":\{"end":30,.*"ok":true,"pos":\{"end":30'
-expect "v2 resend, reply lost" "$(post '{"proto":2,"prev":{"file":"'$F'","end":20},"src":"app","file":"'$F'","start":20,"end":30,"lines":["L3"]}')" '^200 .*"pos":\{"end":30'
-expect "v2 null prev" "$(post '{"proto":2,"prev":null,"src":"app","file":"'$F'","start":30,"end":40,"lines":["L4"]}')" '^409 .*"pos":\{"end":30'
-expect "v2 reset" "$(post '{"proto":2,"reset":true,"prev":null,"src":"app","file":"'$F'","start":30,"end":40,"lines":["L4"]}')" '^200 .*"pos":\{"end":40'
-LDIR=$(dirname "$(ls "$DATA"/apps/legacy/log-*.jsonl "$DATA"/legacy/log-*.jsonl 2>/dev/null | head -1)")
+expect "no proto (an old venue)" "$(post '{"src":"app","file":"'$F'","start":0,"end":10,"lines":["X"]}')" \
+    "^400 AnchorBolt version mismatch: .*protocol not given.*runs AnchorBolt $VRE \\(protocol 0\\)\\. Run the same AnchorBolt version on both sides\\.$"
+expect "proto 2" "$(post '{"proto":2,"prev":null,"src":"app","file":"'$F'","start":0,"end":10,"lines":["X"]}')" \
+    '^400 AnchorBolt version mismatch: .*\(protocol 2\)'
+expect "proto 0, another version" "$(post '{"proto":0,"version":"0.0.1","prev":null,"src":"app","file":"'$F'","start":0,"end":10,"lines":["X"]}')" \
+    "^400 AnchorBolt version mismatch: .*runs AnchorBolt 0\\.0\\.1 \\(protocol 0\\).*runs AnchorBolt $VRE "
+expect "first batch" "$(post '{'"$P0"',"prev":null,"src":"app","file":"'$F'","start":0,"end":10,"lines":["L1"]}')" '^200 .*"pos":\{"end":10'
+expect "resend, reply lost" "$(post '{'"$P0"',"prev":null,"src":"app","file":"'$F'","start":0,"end":10,"lines":["L1"]}')" '^200 .*"pos":\{"end":10'
+expect "next batch" "$(post '{'"$P0"',"prev":{"file":"'$F'","end":10},"src":"app","file":"'$F'","start":10,"end":20,"lines":["L2"]}')" '^200 .*"pos":\{"end":20'
+expect "wrong prev" "$(post '{'"$P0"',"prev":{"file":"'$F'","end":5},"src":"app","file":"'$F'","start":20,"end":30,"lines":["L3"]}')" '^409 .*"pos":\{"end":20,"file":"'$F'"\}'
+expect "chained" "$(post '{'"$P0"',"prev":{"file":"'$F'","end":20},"src":"app","file":"'$F'","start":20,"end":30,"lines":["L3"]}')" '^200 .*"durable":\{"end":30,.*"ok":true,"pos":\{"end":30'
+expect "resend of the last" "$(post '{'"$P0"',"prev":{"file":"'$F'","end":20},"src":"app","file":"'$F'","start":20,"end":30,"lines":["L3"]}')" '^200 .*"pos":\{"end":30'
+expect "null prev" "$(post '{'"$P0"',"prev":null,"src":"app","file":"'$F'","start":30,"end":40,"lines":["L4"]}')" '^409 .*"pos":\{"end":30'
+expect "reset" "$(post '{'"$P0"',"reset":true,"prev":null,"src":"app","file":"'$F'","start":30,"end":40,"lines":["L4"]}')" '^200 .*"pos":\{"end":40'
+LDIR=$(dirname "$(ls "$DATA"/apps/logcheck/log-*.jsonl "$DATA"/logcheck/log-*.jsonl 2>/dev/null | head -1)")
 ROWS=$(jq -r 'select(.src=="app") | .text' "$LDIR"/log-*.jsonl | tr '\n' ' ')
-expect "stored rows" "$ROWS" '^L1 L2 L3 L4 $'
+expect "stored rows (nothing from the refused ones)" "$ROWS" '^L1 L2 L3 L4 $'
 expect "stored position" "$(cat "$LDIR/logpos.json")" '"app":\{"end":40,"file":"'$F'"\}'
 if [ "$(id -u)" != 0 ]; then
     chmod a-w "$LDIR"/log-*.jsonl
-    expect "legacy write failure" "$(post '{"src":"app","file":"'$F'","start":40,"end":50,"lines":["L5"]}')" '^507 .*"ok":false'
+    expect "write failure" "$(post '{'"$P0"',"prev":{"file":"'$F'","end":40},"src":"app","file":"'$F'","start":40,"end":50,"lines":["L5"]}')" '^507 .*"ok":false'
     chmod u+w "$LDIR"/log-*.jsonl
-    expect "legacy after recovery" "$(post '{"src":"app","file":"'$F'","start":40,"end":50,"lines":["L5"]}')" '^200 ok$'
+    expect "after recovery" "$(post '{'"$P0"',"prev":{"file":"'$F'","end":40},"src":"app","file":"'$F'","start":40,"end":50,"lines":["L5"]}')" '^200 .*"pos":\{"end":50'
 fi
-REC=$(curl -s -X POST "$URL/api/records/legacy" -H "Authorization: Bearer $LTOKEN" \
+REC=$(curl -s -X POST "$URL/api/records/logcheck" -H "Authorization: Bearer $LTOKEN" \
     -H 'Content-Type: application/json' \
-    -d '{"proto":3,"spool":"logsmoke","from":1,"sentAt":'$(($(date +%s) * 1000))',"records":[]}')
-expect "records proto" "$REC" '"proto":3'
+    -d '{'"$P0"',"spool":"logsmoke","from":1,"sentAt":'$(($(date +%s) * 1000))',"records":[]}')
+expect "records reply says proto 0" "$REC" '"proto":0'
 if [ $FF -eq 0 ]; then RESULTS+=("PASS f. protocol checks"); log "PASS f. protocol checks"
 else RESULTS+=("FAIL f. protocol checks ($FF)"); log "FAIL f. protocol checks"; FAILS=$((FAILS + 1)); fi
 

@@ -55,14 +55,12 @@ core). The state directory and every on-disk format are shared and unchanged.
 Hot-reload builds of either project are not supported: the `common/` sources
 are added to the app target only.
 
-Both ends of the wire protocol live in one codebase, and **`start` and `serve`
-must both be AnchorBolt 0.9.0 or later**: they speak record protocol 3 (below),
-which is still provisional and may change until AnchorBolt ships with TrussC.
-A mismatch fails loudly rather than silently: a `start` that reaches an older
-`serve` logs one line saying to run the same version on both sides (and keeps
-supervising the app locally, records waiting in its spool), and `serve`
-answers a request in an older shape with a 400 whose body says the same. The
-log endpoint still accepts batches from older agents (see log delivery).
+Both ends of the wire live in one codebase. **During development the wire
+carries `proto: 0`, and `start` and `serve` must run the same AnchorBolt
+version**: every request says proto 0 and the venue's version, and `serve`
+answers anything else with a 400 that names both versions (`start` logs it
+once, keeps supervising the app and keeps records and logs queued). A
+numbered, versioned protocol will come later.
 
 Precedence for every setting: **flags > `ANCHORBOLT_TOKEN` env > config file >
 defaults.** The config is JSON with comments allowed; `anchorbolt start` next
@@ -144,7 +142,7 @@ ranges rather than a single position.
 **The wire.** JSON records go in batches to `POST /api/records/<id>`:
 
 ```json
-{"proto": 3, "spool": "<id>", "from": 1, "sentAt": 1765880000000,
+{"proto": 0, "version": "0.11.0", "spool": "<id>", "from": 1, "sentAt": 1765880000000,
  "records": [{"seq": 41, "at": 1765879990000, "kind": "heartbeat", "data": {...}},
              {"seq": 42, "at": 1765879991000, "kind": "event",
               "data": {"event": "restart", "text": "..."}}]}
@@ -152,9 +150,9 @@ ranges rather than a single position.
 
 Images keep their own endpoints (`POST /api/thumb/<id>`,
 `/api/image/<id>/<name>`) with the raw JPEG as the body; the record fields go
-in headers (`X-Anchorbolt-Proto: 3`, `-Spool`, `-Seq`, `-At` = capture time,
-`-Sent-At`, `-From`). `from` is the oldest record the venue still has. Every
-reply is `{"ok", "proto": 3, "spool", "seq", "ahead"}`: the
+in headers (`X-Anchorbolt-Proto: 0`, `-Version`, `-Spool`, `-Seq`, `-At` =
+capture time, `-Sent-At`, `-From`). `from` is the oldest record the venue
+still has. Every reply is `{"ok", "proto": 0, "spool", "seq", "ahead"}`: the
 server holds every record up to `seq`, plus the ranges in `ahead`.
 
 **The server dedups and acknowledges only what it wrote.** It keeps, per app,
@@ -275,16 +273,14 @@ move is written to the supervisor log.
 batch before it answers; if that fails (disk full, permissions) it replies
 `507`, appends nothing and keeps its position, and the venue retries the same
 batch. Other replies: `401`/`403` keep the batch and retry once a minute (logged
-once per change); `400`/`413` skip that batch (logged) and send the next one
-as a reset; network errors and other `5xx` retry as before.
+once per change); a version mismatch (a `400` naming AnchorBolt, see above)
+keeps the batch too and retries once a minute; other `400`/`413` skip that
+batch (logged) and send the next one as a reset; network errors and other
+`5xx` retry as before.
 
-**Old and new.** The venue sends `"proto": 2` with each batch. A server that
-speaks it replies JSON `{"ok": true, "pos": {...}, "durable": {...}}`
-(`durable` equals `pos` for now; it is reserved for "covered by a backup"). An older server ignores the new
-fields, replies plain `ok` and deduplicates only a resend with the same
-`(file, end)`; the venue then behaves as before. Batches without `proto` from
-an older venue get the old text replies and the same dedup, except that a
-failed write is answered `507` instead of `ok`.
+**Replies.** Each batch carries `"proto": 0` and the venue's version, and is
+answered JSON `{"ok": true, "pos": {...}, "durable": {...}}` (`durable`
+equals `pos` for now; it is reserved for "covered by a backup").
 
 The cursor is flushed lazily (every ~60s + on exit, atomic tmp-then-rename;
 a failed save stays pending and is retried) so a constantly-updated pointer
@@ -547,13 +543,12 @@ than that is still unsent instead of the kernel taking megabytes ahead: a slow
 live stream gets fewer frames instead of old ones (data in flight is not
 limited, so downloads keep their speed).
 
-**Versions.** The command channel needs `anchorbolt start` and `serve` 0.10.0 or
-later. Before 0.10.0 it ran over a WebSocket hub on a second port; that is
-gone. A 0.10 venue against an older server keeps pushing records and logs and
-logs once that commands are off; an older venue against a 0.10 server does the
-same, and the server logs once per app that it never polls. The old options
-(`start --ws-url`, `--ws-port`, config `wsUrl` / `wsPort`, `serve --ws-port`)
-are accepted with a warning and ignored.
+**Versions.** The control poll and the live frames carry proto 0 and the
+venue's version like every request (the frames in `X-Anchorbolt-Proto` /
+`X-Anchorbolt-Version`). Before 0.10.0 the commands ran over a WebSocket hub
+on a second port; that is gone. The old options (`start --ws-url`,
+`--ws-port`, config `wsUrl` / `wsPort`, `serve --ws-port`) are accepted with
+a warning and ignored.
 
 ---
 
@@ -759,9 +754,7 @@ and it goes back to balanced 10 minutes after live stopped (nobody watching).
 serve puts it in its reply as `live.mode`, with `live.maxWidthSet` (whether
 `--live-max-width` was given) and `live.serverMaxWidth` (its value, without
 the browsers' `w`), the two things detail needs apart from `maxWidth`. The poll's response says it too (`X-Live-Mode`,
-`X-Live-Mode-By`, percent-encoded). A venue before the modes ignores them
-and keeps its ladder within `maxWidth`; a server before them sends no
-`live.mode`, and the venue then keeps the legacy ladder below. A free serve
+`X-Live-Mode-By`, percent-encoded). A free serve
 that offers no live view leaves `live` out of `--allow-commands`.
 
 **Idle stop.** A dashboard with no input (mouse move, click, key, scroll,
@@ -788,7 +781,6 @@ mode's steps (width 0 = the cap; crop quality, see below, follows the width):
 | speed | 0: the cap (≤ 1280), 70 · 1: 960, 60 · 2: 640, 55 · 3: 480, 50 · 4: 320, 45 — all 30 fps | 1 |
 | balanced | 0–3: the cap (≤ 1920), 75 at 30, 20, 15, 10 fps · 4: 1280, 70 · 5: 960, 60 · 6: 640, 55 · 7: 480, 50 · 8: 320, 45 — all 10 fps | 2 |
 | detail | 0: the cap, 80, 30 fps (one step: nothing to step) | 0 |
-| legacy (a server before the modes) | 0: the cap (default 1920), 75, 30 · 1: 1280, 70, 30 · 2: 960, 60, 30 · 3: 640, 55, 15 · 4: 480, 50, 15 · 5: 320, 45, 15 | 2 |
 
 Crop quality is 80 down to 640 px, 65 at 480 and 55 at 320. Each mode keeps
 its own step for the `start` run: a later stream, or switching back to a
@@ -798,21 +790,16 @@ Build exhibit apps on TrussC 6014792e5 or later: older builds spend much more CP
 
 The frame rate is the target (the server's `live.fps`; in speed no more
 than the app's fps, but at least 10, as an event-driven or idle app reports
-1–2 fps, and the full rate while someone drives the app) or the step's cap, whichever is lower. serve asks for 30
-once the venue's frames carry their step (`X-Anchorbolt-Live-Step`, sent by
-every venue with the step ladder), else 10: a 0.10.0 venue streams a fixed
-960 px and would take a higher rate as is; the target fps below is that rate
-at the current step, so 15 fps at legacy step 3 is not "too few". Once a
+1–2 fps, and the full rate while someone drives the app) or the step's cap, whichever is lower. serve asks for 30;
+the target fps below is that rate at the current step, so 10 fps at balanced
+step 3 is not "too few". Once a
 second it looks at that second's frames. It steps down when for 2 s in a row
 their transfer took longer than the frame interval, or when for 3 s in a row
 fewer than 80 % of the target fps reached the server while captured frames
 found every upload slot busy. It steps up after 10 s in a row with room to
-spare (no frame waited for a slot, the target fps arrived, and the transfer
-fits the step above: in the legacy ladder under half its frame interval —
-from step 3 that is the 30 fps interval, as going up doubles the rate too;
-in speed and balanced the transfer scaled by the step above's frame area and
-JPEG quality (bytes per pixel taken as 1 / (110 − quality)) under 3/4 of its
-interval, so 1280 → 1920 at 10 fps, or 960 q60 → 1280 q70, is not tried on a
+spare (no frame waited for a slot, the target fps arrived, and the transfer,
+scaled by the step above's frame area and JPEG quality (bytes per pixel taken
+as 1 / (110 − quality)), fits under 3/4 of the step above's frame interval, so 1280 → 1920 at 10 fps, or 960 q60 → 1280 q70, is not tried on a
 link that only carries the smaller frames). Nothing moves for 5 s after a change. The transfer
 is the POST time minus the round trip (the quickest request of the last 5 s,
 control polls included), so a far server alone does not lower the step, and
@@ -822,9 +809,6 @@ a mode change as `live view: mode balanced -> detail, step 0 (...)`). The
 width there is what the app sends: `2560 px native` when that is the
 window's own size (detail on a 2560 px window), and `<= 3840 px` while no
 capture of this app launch has said the window's size yet.
-Versions mix: a server before this asks for 10 fps and gets 10; a 0.10.0
-venue (no ladder, no step header) is asked for 10 as before; a later 0.10.x
-venue takes the 30 it is asked for as 15 at its small steps.
 
 The cap is `live.maxWidth` in the server's reply: `serve --live-max-width`
 (default 1920, up to 3840), or less when a browser asks for less, and
@@ -851,10 +835,10 @@ that very frame, also right after an app restart, before health has a size),
 else from health; serve passes it on as `X-Live-Window` on the poll and
 `window: {width, height, dpiScale}` in the stream's record header. The
 dashboard maps with the frame's window, else health's; when neither is known
-(an older venue right after the app restarted) it sends no click and shows
-"waiting for the app" for a moment instead of guessing from the frame's px. A 0.10.0 agent ignores `maxWidth` and keeps
-streaming at the fixed `width`/`quality` the reply still carries (960 px,
-60).
+(right after the app restarted) it sends no click and shows
+"waiting for the app" for a moment instead of guessing from the frame's px.
+The reply still carries a fixed `width`/`quality` (960 px, 60) that the venue
+does not read.
 
 **Expanded view.** The live view's **expand** button lays it over the whole
 browser window, the frame fitted to the window at its aspect ratio, with a
@@ -901,10 +885,9 @@ same response, after the frame's JPEG, with `X-Live-Crop` in the same form.
 The dashboard splits it off and lays it over its rect × (shown width /
 `sourceWidth`).
 The overlay takes no pointer events, so clicks map as before, and it hides
-when the mouse leaves or a frame comes without a crop. Older versions
-mix: a venue before this ignores `focus`; a server before this sends no
-focus, so the venue never crops; a focus without `w` (an older server or
-dashboard) crops whenever the frame is scaled down; an app before #2002 has
+when the mouse leaves or a frame comes without a crop. A focus without `w`
+(a dashboard that does not say it) crops whenever the frame is scaled down;
+an app before #2002 has
 no `crop` in its schema, and one that answers a `crop` with a single image is not asked again
 until it restarts.
 
@@ -1309,8 +1292,7 @@ itself: it **detects and links**, nothing more. Every plan gets it.
 
 **Detection (`start`).** Only when the server asks for it: serve's record
 replies carry `"remoteDesktop": true` while it shows the links
-(`--remote-desktop-links on`). An older serve, or one with links off, never
-asks, so it never receives an ID and nothing is run on the venue. Not with
+(`--remote-desktop-links on`). A serve with links off never asks, so it never receives an ID and nothing is run on the venue. Not with
 `--no-disk` either (the tools write logs of their own; RustDesk does on every
 `--get-id`). While asked, a thread of its own scans at once and then every 10
 minutes, off the supervision loop and the live view; it works from a copy of

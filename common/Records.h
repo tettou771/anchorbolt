@@ -1,23 +1,27 @@
 #pragma once
 
-// Record protocol 3: the wire shape shared by `start` (venue spool) and
-// `serve` (ingest). Every heartbeat, event, thumbnail and status image is a
-// record with a sequence number and the venue time it was made; the venue
-// spools it on disk before sending and deletes it once the server holds it.
+// Records: the wire shape shared by `start` (venue spool) and `serve`
+// (ingest); the protocol number and the version check are in Proto.h. Every
+// heartbeat, event, thumbnail and status image is a record with a sequence
+// number and the venue time it was made; the venue spools it on disk before
+// sending and deletes it once the server holds it.
 //
 //   POST /api/records/<id>   JSON records, batched:
-//     {"proto":3, "spool":"<id>", "from":<oldest seq the venue still has>,
-//      "sentAt":<venue unix ms>, "records":[{"seq","at","kind","data"}]}
+//     {"proto":0, "version":"<venue's AnchorBolt version>", "spool":"<id>",
+//      "from":<oldest seq the venue still has>, "sentAt":<venue unix ms>,
+//      "records":[{"seq","at","kind","data"}]}
 //     kind "heartbeat": data = health JSON; kind "event": data = {event, text}
 //   POST /api/thumb/<id>, /api/image/<id>/<name>   one raw JPEG per request,
-//     the record fields in the headers below.
+//     the record fields in the headers below (and Proto.h's).
 //
 // Reply (200, or 507 when the server could not store everything):
-//   {"ok", "proto":3, "spool", "seq":<every seq up to this is stored>,
+//   {"ok", "proto":0, "spool", "seq":<every seq up to this is stored>,
 //    "ahead":[[a,b],...] (stored ranges past seq), "refused":[seq...]}
 // The server deduplicates by (spool, seq), so a resend is harmless.
 
 #include <TrussC.h>  // tc::Json
+
+#include "common/Proto.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -27,18 +31,11 @@
 
 namespace records {
 
-constexpr int kProto = 3;
-
-inline const char* const kHdrProto  = "X-Anchorbolt-Proto";
 inline const char* const kHdrSpool  = "X-Anchorbolt-Spool";
 inline const char* const kHdrSeq    = "X-Anchorbolt-Seq";
 inline const char* const kHdrAt     = "X-Anchorbolt-At";
 inline const char* const kHdrSentAt = "X-Anchorbolt-Sent-At";
 inline const char* const kHdrFrom   = "X-Anchorbolt-From";
-
-// What either side says when the other speaks a different protocol.
-inline const char* const kVersionHint =
-    "run AnchorBolt 0.9.0 or later for both `anchorbolt start` and `anchorbolt serve`";
 
 // A set of sequence numbers as sorted, merged, inclusive ranges. Mostly one
 // range; a second one appears while the newest records are sent ahead of a
