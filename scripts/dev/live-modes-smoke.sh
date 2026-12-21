@@ -29,12 +29,13 @@
 #      X-Live-Window, the stream's "window"): from health, from the
 #      capture's own metadata when health has no size yet (1924 px at 1.25
 #      -> 1539 pt), and not at all when neither says
-#   g. (with the previous anchorbolt binary as the second argument) an older
-#      serve sends no mode: the venue keeps the six-step ladder with 15 fps
-#      at the small steps; an older venue against this serve in detail
-#      still streams within maxWidth
+#   g. (with an older anchorbolt binary, start and serve, as the second
+#      argument) versions must match (proto 0): this venue against the older
+#      serve says the mismatch once and streams nothing, the app still
+#      supervised; the older venue against this serve gets a 400 and
+#      streams nothing
 #
-#   scripts/dev/live-modes-smoke.sh <path to anchorbolt binary> [<previous anchorbolt binary>]
+#   scripts/dev/live-modes-smoke.sh <path to anchorbolt binary> [<older anchorbolt binary>]
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
 # ports >= 18000. Needs python3, curl, jq. Takes about eight minutes.
@@ -705,37 +706,35 @@ check "default: 5 minutes ($(curl -s "$URL/api/me" | jq .liveIdleSec))" [ "$(cur
 stop_serve
 
 if [ -n "$PREV" ]; then
-    log "g. older versions ($("$PREV" --version | awk '{print $2}'))"
+    log "g. an older version ($("$PREV" --version | awk '{print $2}')) on either side"
+    MISMATCH='the fleet server does not take this venue'
+    L0=$(grep -c "$MISMATCH" "$T/start.log")
     start_serve "$PREV"
-    : > "$T/live.jsonl"
-    ML=$(grep -c 'live view: mode' "$T/start.log")
-    start_venue
-    watch_live g1 ""; W=$WATCH
-    step_mark
-    sleep 4
-    check "an older serve sends no live.mode ($(last_live | jq -c .))" [ "$(last_live | jq -r '.mode // "none"')" = none ]
-    proxy '{"up_bps": 120000}'
-    wait_steps '$2 >= 3' 80
-    sleep 2
-    TR=$(steps | tr '\n' ';')
-    check "...the venue keeps the six-step ladder: 15 fps at step 3 and below ($TR)" \
-        eval '[ -n "$TR" ] && [ "$(steps | awk "\$2 >= 3 && \$4 != 15" | wc -l)" = 0 ] && [ "$(grep -c "live view: mode" "$T/start.log")" = "$ML" ]'
-    proxy '{}'
+    launch_venue "$BIN"
+    watch_live g1 "idle=0"; W=$WATCH
+    sleep 12
+    grep "$MISMATCH" "$T/start.log" | tail -1 | sed 's/^/  venue: /'
+    check "this venue vs an older serve: the mismatch said once ($(( $(grep -c "$MISMATCH" "$T/start.log") - L0 )))" \
+        eval '[ $(( $(grep -c "$MISMATCH" "$T/start.log") - L0 )) = 1 ]'
+    check "...no live frames (got '$(frame_w)'), the app still supervised" \
+        eval '[ -z "$(frame_w)" ] && [ -n "$(app_pid)" ] && kill -0 "$(app_pid)" 2>/dev/null'
     unwatch "$W"
     stop_venue
     stop_serve
     start_serve "$SBIN"
-    start_venue "$PREV"
-    set_mode detail
+    launch_venue "$PREV"
     watch_live g2 "idle=0"; W=$WATCH
-    sleep 10
-    check "an older venue against this serve in detail: streams within maxWidth (got $(frame_w))" \
-        eval '[ -n "$(frame_w)" ] && [ "$(frame_w)" -le 1920 ]'
+    sleep 12
+    grep "'smoke' sent .*AnchorBolt version mismatch" "$T/serve.log" | tail -1 | sed 's/^/  serve: /'
+    check "an older venue vs this serve: 400 with both versions in the serve log" \
+        grep -q "'smoke' sent /api/[a-z]*/smoke: AnchorBolt version mismatch: .*unknown AnchorBolt version (protocol [13]).*runs AnchorBolt $("$SBIN" --version | awk '{print $2}')" "$T/serve.log"
+    check "...no live frames (got '$(frame_w)'), not reachable for commands" \
+        eval '[ -z "$(frame_w)" ] && [ "$(field .live)" = false ]'
     unwatch "$W"
     stop_venue
     stop_serve
 else
-    log "g. skipped (no previous binary given)"
+    log "g. skipped (no older binary given)"
 fi
 
 echo

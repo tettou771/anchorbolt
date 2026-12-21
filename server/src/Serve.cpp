@@ -2,7 +2,7 @@
 // anchorbolt-server serve — fleet server
 //
 // The observation surface. Agents (`anchorbolt start --server`) push records
-// (record protocol 3, see Records.h)
+// (Records.h; the protocol number and the version check: Proto.h)
 //   POST /api/records/<id>     heartbeats and events, batched JSON
 //   POST /api/thumb/<id>       raw JPEG bytes (image/jpeg body, no base64)
 //   POST /api/image/<id>/<n>   the same for a named status image
@@ -54,6 +54,7 @@
 #include "common/FileUtil.h"
 #include "Lz4File.h"
 #include "common/Records.h"
+#include "common/Proto.h"
 #include "common/Version.h"
 #include "common/RemoteDesktopIds.h"
 #include <tcxCurl.h>    // sink test button: one direct delivery, outcome reported
@@ -139,7 +140,6 @@ struct AppState {
     map<string, int> lateEvents;
     int64_t lateFirstMs = 0, lateLastMs = 0;        // record time range of the burst
     chrono::steady_clock::time_point lateArrived{}; // last late event's arrival
-    bool oldShapeWarned = false;                    // an older start was told once
     // Remote desktop tools the venue reported (RemoteDesktop.h), checked
     // again here. Heartbeats carry it only when it changes, so it is kept
     // apart from `health` (and out of it); persisted with the registry.
@@ -161,8 +161,7 @@ struct AppState {
     chrono::steady_clock::time_point liveWantedUntil{};  // a browser is watching
     string liveRun;                                 // run and frame number of the
     uint64_t liveFrameNo = 0;                       // newest frame (two may overtake)
-    int      liveStep = -1;                         // the venue's step for it (-1 = not said:
-                                                    // a 0.10.0 venue, no step ladder)
+    int      liveStep = -1;                         // the venue's step for it (-1 = not said)
     // The width each watching browser asks for (?w=), by viewer; an entry
     // lasts as long as that browser's stream, /view or polls keep it wanted.
     struct LiveViewer { int w; chrono::steady_clock::time_point until; };
@@ -764,7 +763,7 @@ void preloadAppLogs(const fs::path& dataDir, const string& id, AppState& st) {
     }
 }
 
-// ---- record ingest (protocol 3, see Records.h) ----------------------------
+// ---- record ingest (see Records.h) ----------------------------------------
 // Heartbeats, events, thumbnails and status images all come in as records
 // and go through ingestRecords: correct the time, write, acknowledge,
 // advance the alive time, decide on notifications.
@@ -1187,7 +1186,7 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
 
     IngestReply out;
     out.status = failed ? 507 : 200;
-    out.body = {{"ok", !failed}, {"proto", records::kProto}, {"spool", ing->spool},
+    out.body = {{"ok", !failed}, {"proto", proto::kProto}, {"spool", ing->spool},
                 {"seq", ing->have.contiguous()}, {"ahead", ing->have.aheadJson()}};
     // Asks the venue for its remote desktop report only while links are shown.
     if (g_rdLinks) out.body["remoteDesktop"] = true;
@@ -1646,8 +1645,6 @@ struct AgentChannel {
         string agent;                          // its anchorbolt version
         chrono::steady_clock::time_point lastPoll{};
         chrono::steady_clock::time_point fastUntil{};     // venue polls fast after a hand-over
-        chrono::steady_clock::time_point firstRecords{};  // records seen, never polled
-        bool oldWarned = false;
     };
     // An outcome to record for a reboot nobody waits for (set outside the lock).
     struct Late {
@@ -1692,26 +1689,6 @@ struct AgentChannel {
         lock_guard<mutex> lock(mutex_);
         auto it = apps.find(appId);
         return it == apps.end() ? string() : it->second.agent;
-    }
-
-    // Records arrived from an app that never polls the control endpoint: its
-    // `start` predates the HTTP command channel. Said once per app, after 30 s
-    // (a fresh 0.10 venue polls within seconds of its first records).
-    void noteRecords(const string& appId) {
-        bool warn = false;
-        {
-            lock_guard<mutex> lock(mutex_);
-            auto& a = apps[appId];
-            if (a.lastPoll != chrono::steady_clock::time_point{} || a.oldWarned) return;
-            auto now = chrono::steady_clock::now();
-            if (a.firstRecords == chrono::steady_clock::time_point{}) a.firstRecords = now;
-            else if (now - a.firstRecords > chrono::seconds(30)) warn = a.oldWarned = true;
-        }
-        if (warn)
-            logWarning("anchorbolt") << "'" << appId << "' sends records but never polls the "
-                                        "command channel: its `anchorbolt start` is older than 0.10.0, "
-                                        "so remote commands and live view are off for it (update "
-                                        "anchorbolt on that machine)";
     }
 
     string newId() { return epoch + "-" + to_string(nextSeq++); }
@@ -2334,7 +2311,7 @@ Json mcpImage(const vector<unsigned char>& jpg, const Json& meta) {
 }
 
 // A venue started with --no-screenshots advertises caps.screenshots=false in
-// its heartbeat (older agents omit the key = images allowed). The venue
+// its heartbeat (no key yet = images allowed). The venue
 // enforces the refusal itself; the server only uses this to answer clearly
 // instead of relaying a request that will be refused, and to skip stored images.
 const char* const kNoScreenshotsMsg =
@@ -4174,7 +4151,7 @@ async function renderDetail() {
   // this server sends that command. Viewers get no action row.
   const caps = (app.health && app.health.caps) || {};
   // caps.screenshots === false: the venue runs --no-screenshots and refuses
-  // every image request, so offer none (missing = older agent = allowed).
+  // every image request, so offer none (missing = not said yet = allowed).
   const noImg = caps.screenshots === false;
   document.getElementById('dMcp').textContent = (caps.mcp
     ? 'MCP: ' + caps.mcp + ' · control: ' + (caps.control ? 'yes' : 'no') : '')
@@ -4193,7 +4170,7 @@ async function renderDetail() {
   document.getElementById('dRestart').hidden = !cmdOk('restart');
   document.getElementById('dUpdate').hidden = !caps.update || !cmdOk('update');
   document.getElementById('dRollback').hidden = !caps.update || !cmdOk('update');
-  // caps.reboot: the venue allows it and can reboot (missing = older agent).
+  // caps.reboot: the venue allows it and can reboot (missing = not said).
   const canReboot = !!caps.reboot && cmdOk('reboot');
   document.getElementById('dReboot').hidden = !canReboot;
   if (!canReboot) document.getElementById('dRebootAsk').hidden = true;
@@ -7064,54 +7041,57 @@ int cmdServe(const vector<string>& args) {
         res.set_content(kNotifyHelpHtml, "text/html");
     });
 
-    // An agent from before record protocol 3 (`anchorbolt start` of another
-    // version): refuse with a body that says what to do, and log it once per
-    // app so the server side sees it too.
-    auto oldShape = [dataDir](const httplib::Request& req, httplib::Response& res, string id) {
-        if (id.empty()) {
-            string bearer = req.get_header_value("Authorization");
-            if (bearer.rfind("Bearer ", 0) == 0)
-                id = token::resolveAgent(dataDir.string(), bearer.substr(7)).value_or("");
+    // Every venue request says proto 0 and its AnchorBolt version (Proto.h):
+    // a JSON body in "proto" / "version", a raw JPEG body in the
+    // X-Anchorbolt-Proto / -Version headers. Anything else — another version,
+    // another protocol, or a request that says neither — is refused with 400
+    // and a body that names both versions; the server log says it once per
+    // app and venue version. True = refused (the reply is set).
+    auto protoRefused = [](const httplib::Request& req, httplib::Response& res, const string& id,
+                           const Json* body) {
+        string p, v;
+        if (body) {
+            if (body->contains("proto")) p = (*body)["proto"].dump();
+            v = jsafe::str(*body, "version");
+        } else {
+            p = req.get_header_value(proto::kHdrProto);
+            v = req.get_header_value(proto::kHdrVersion);
         }
-        if (validAppId(id)) {
-            bool first = false;
-            {
-                lock_guard<mutex> lock(g_appsMutex);
-                auto it = g_apps.find(id);
-                if (it != g_apps.end() && !it->second.oldShapeWarned) {
-                    it->second.oldShapeWarned = true;
-                    first = true;
-                }
-            }
-            if (first)
-                logWarning("anchorbolt") << "'" << id << "' sent " << req.path
-                                         << " in an older protocol; " << records::kVersionHint;
+        if (p == to_string(proto::kProto) && v == kAnchorboltVersion) return false;
+        if (p.size() > 32) p = p.substr(0, 32);
+        if (v.size() > 32) v = v.substr(0, 32);
+        static mutex warnedMu;
+        static set<string> warned;   // "<app> <version> <proto>"
+        static bool full = false;    // the cap was reached: said once, then silent
+        constexpr size_t kMaxWarned = 4096;
+        bool first = false, nowFull = false;
+        {
+            lock_guard<mutex> lock(warnedMu);
+            string key = id + " " + v + " " + p;
+            if (warned.size() < kMaxWarned) first = warned.insert(key).second;
+            else if (!full && !warned.count(key)) nowFull = full = true;
         }
+        string text = proto::mismatchText(p, v);
+        if (first)
+            logWarning("anchorbolt") << "'" << id << "' sent " << req.path << ": " << text.substr(0, text.size() - 1);
+        if (nowFull)
+            logWarning("anchorbolt") << "version mismatches from " << kMaxWarned
+                                     << " app / version pairs logged; further ones are answered 400 "
+                                        "but not logged until serve restarts";
         res.status = 400;
-        res.set_content(string("this fleet server takes record protocol ") +
-                            to_string(records::kProto) + " only (POST /api/records/<id>); " +
-                            records::kVersionHint + "\n",
-                        "text/plain");
+        res.set_content(text, "text/plain");
+        return true;
     };
 
-    // Removed with record protocol 3: heartbeats and events now come in as
-    // records (POST /api/records/<id>). Kept only to answer older agents.
-    svr.Post("/api/heartbeat", [oldShape](const httplib::Request& req, httplib::Response& res) {
-        oldShape(req, res, "");
-    });
-    svr.Post(R"(/api/alert/([^/]+))", [oldShape](const httplib::Request& req, httplib::Response& res) {
-        oldShape(req, res, req.matches[1]);
-    });
-
     // Agent push: heartbeats and events as a batch of records (Records.h).
-    svr.Post(R"(/api/records/([^/]+))", [dataDir, authOk, oldShape](const httplib::Request& req, httplib::Response& res) {
+    svr.Post(R"(/api/records/([^/]+))", [dataDir, authOk, protoRefused](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
         if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
         if (!requireJson(req, res)) return;
         Json body = Json::parse(req.body, nullptr, false);
         if (!body.is_object()) { res.status = 400; res.set_content("invalid JSON", "text/plain"); return; }
-        if (jsafe::i64(body, "proto") != records::kProto) { oldShape(req, res, id); return; }
+        if (protoRefused(req, res, id, &body)) return;
         string spool = jsafe::str(body, "spool");
         int64_t sentAt = jsafe::i64(body, "sentAt");
         if (spool.empty() || spool.size() > 64 || sentAt <= 0) {
@@ -7132,7 +7112,6 @@ int cmdServe(const vector<string>& args) {
         }
         IngestReply r = ingestRecords(dataDir, id, spool, jsafe::u64(body, "from"), sentAt, recs);
         for (auto& t : r.rdEvents) serveEvent(dataDir, id, "remote-desktop", t);
-        g_agents.noteRecords(id);   // a venue that never polls for commands is told about once
         res.status = r.status;
         res.set_content(r.body.dump(), "application/json");
     });
@@ -7140,15 +7119,12 @@ int cmdServe(const vector<string>& args) {
     // Agent push: one thumbnail (kind "thumb") or named status image (kind
     // "image") as raw JPEG bytes (no base64 on the wire); the record fields
     // ride in the X-Anchorbolt-* headers.
-    auto imageRecord = [dataDir, oldShape](const httplib::Request& req, httplib::Response& res,
+    auto imageRecord = [dataDir, protoRefused](const httplib::Request& req, httplib::Response& res,
                                            const string& id, const string& kind, const string& name) {
         auto hdrU64 = [&](const char* h) -> uint64_t {
             try { return stoull(req.get_header_value(h)); } catch (...) { return 0; }
         };
-        if (req.get_header_value(records::kHdrProto) != to_string(records::kProto)) {
-            oldShape(req, res, id);
-            return;
-        }
+        if (protoRefused(req, res, id, nullptr)) return;
         string spool = req.get_header_value(records::kHdrSpool);
         int64_t sentAt = (int64_t)hdrU64(records::kHdrSentAt);
         InRecord in;
@@ -7207,20 +7183,17 @@ int cmdServe(const vector<string>& args) {
     // end, lines}. The agent freezes an unconfirmed batch and resends it
     // verbatim (at-least-once).
     //
-    // Protocol 2 ("proto":2) chains batches: "prev" is the position the agent
+    // Batches are chained: "prev" is the position the agent
     // believes we hold — (file, end) of the last batch we accepted, null if it
     // never shipped. A batch is appended only if we hold no position for that
     // source, prev matches ours, or "reset":true; otherwise 409 with our "pos",
     // and the agent resumes from there (rewinding when we lost data, e.g. a
     // data dir restored from an older copy). A batch ending exactly at our
     // position is the resend of one whose reply got lost: confirmed, not
-    // appended. Replies are JSON {ok, pos, durable}.
-    //
-    // Without "proto" (older agents) the reply stays plain text "ok" /
-    // "ok (duplicate)", deduplicating a resend by (file, end). Either way a
-    // failed append is answered 507 and nothing advances, so it is retried
-    // instead of being acknowledged and lost.
-    svr.Post(R"(/api/log/([^/]+))", [dataDir, authOk](const httplib::Request& req, httplib::Response& res) {
+    // appended. Replies are JSON {ok, pos, durable}. A failed append is
+    // answered 507 and nothing advances, so it is retried instead of being
+    // acknowledged and lost.
+    svr.Post(R"(/api/log/([^/]+))", [dataDir, authOk, protoRefused](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
         if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
@@ -7230,6 +7203,7 @@ int cmdServe(const vector<string>& args) {
             res.status = 400;
             return;
         }
+        if (protoRefused(req, res, id, &body)) return;
         string src = jsafe::str(body, "src", "app");
         if (src != "app" && src != "sup") {
             res.status = 400;
@@ -7238,7 +7212,6 @@ int cmdServe(const vector<string>& args) {
         }
         string bfile = jsafe::str(body, "file");
         int64_t bend = jsafe::i64(body, "end");
-        const bool v2 = jsafe::i64(body, "proto") >= 2;
         const bool reset = jsafe::boolean(body, "reset");
         optional<pair<string, int64_t>> prev;
         if (const Json& pj = jsafe::object(body, "prev"); !jsafe::str(pj, "file").empty())
@@ -7264,12 +7237,7 @@ int cmdServe(const vector<string>& args) {
         loadLogPos(dir, id, *ing);
         auto stIt = ing->pos.find(src);
         const pair<string, int64_t>* stored = stIt != ing->pos.end() ? &stIt->second : nullptr;
-        if (!v2) {
-            if (!bfile.empty() && stored && stored->first == bfile && bend <= stored->second) {
-                res.set_content("ok (duplicate)", "text/plain");
-                return;
-            }
-        } else if (stored && !reset && !(prev && *prev == *stored)) {
+        if (stored && !reset && !(prev && *prev == *stored)) {
             if (!bfile.empty() && bfile == stored->first && bend == stored->second) {
                 reply(stored);   // resend of the last accepted batch
                 return;
@@ -7351,8 +7319,7 @@ int cmdServe(const vector<string>& args) {
                 if (st.logs.size() > kLogRingSize) st.logs.pop_front();
             }
         }
-        if (v2) reply(stored);
-        else res.set_content("ok", "text/plain");
+        reply(stored);
     });
 
     // Log lines newer than ?after=<seq> (0 = everything buffered).
@@ -7687,8 +7654,8 @@ int cmdServe(const vector<string>& args) {
     //
     // X-Live-Window "<width>,<height>,<dpiScale>": the app's window for this
     // frame in points (what clicks are mapped to) and px per point (0 = not
-    // known), as the venue said it; absent when it did not (an older venue,
-    // or neither the capture nor health said yet).
+    // known), as the venue said it; absent when it did not (neither the
+    // capture nor health said yet).
     //
     // Who may watch (all three live routes): the operator role or higher
     // (live comes with control, so viewers and share links get none), the app
@@ -8001,14 +7968,12 @@ int cmdServe(const vector<string>& args) {
     //
     // live.maxWidth caps the frame width: --live-max-width, or the smallest
     // width a watching browser asked for. Within it the venue picks its own
-    // step by its uplink. width/quality are the fixed setting 0.10.0 venues
-    // stream at (they do not know maxWidth). fps is the most a venue sends:
-    // 30 for a venue whose frames carry its step (its mode's step may cap it
-    // lower; a 0.10.x venue with the ladder takes 15 at most), else 10.
-    // mode is the app's live mode (liveModeNow); maxWidthSet (--live-max-width
-    // given) and serverMaxWidth (its value, without the browsers' w) are for
-    // detail, which is held to neither serve's default cap nor the browsers'
-    // w. A venue before the modes ignores all three.
+    // step by its uplink. width/quality: a fixed setting the venue does not
+    // read (kept on the wire as it is). fps is the most a venue sends, 30
+    // (its mode's step may cap it lower). mode is the app's live mode
+    // (liveModeNow); maxWidthSet (--live-max-width given) and serverMaxWidth
+    // (its value, without the browsers' w) are for detail, which is held to
+    // neither serve's default cap nor the browsers' w.
     auto venueReply = [](const string& id, Json cmds) {
         bool live = false, watched = false;
         int maxWidth = g_liveMaxWidth;
@@ -8017,18 +7982,13 @@ int cmdServe(const vector<string>& args) {
         double fx = 0, fy = 0;
         int fw = 0;
         bool liveAllowed = commandAllowed("live_start") && !appSendsNoImages(id);
-        int fps = 10;
+        const int fps = 30;
         {
             lock_guard<mutex> lock(g_appsMutex);
             auto it = g_apps.find(id);
             if (it != g_apps.end()) {
                 auto now = chrono::steady_clock::now();
                 live = liveAllowed && now < it->second.liveWantedUntil;
-                // 30 fps only for a venue with the step ladder: its frames say
-                // their step (X-Anchorbolt-Live-Step). A 0.10.0 venue streams at
-                // a fixed 960 px and takes the fps as is (up to 15), so it, and
-                // a venue before its first frame, gets 10 as before.
-                if (it->second.liveStep >= 0) fps = 30;
                 watched = now < it->second.watchedUntil;
                 for (auto& [key, v] : it->second.liveViewers)
                     if (now < v.until) maxWidth = min(maxWidth, v.w);
@@ -8039,7 +7999,7 @@ int cmdServe(const vector<string>& args) {
                 if (focus) { fx = focus->x; fy = focus->y; fw = focus->w; }
             }
         }
-        Json r = {{"proto", control::kProto}, {"cmds", std::move(cmds)}, {"live", nullptr},
+        Json r = {{"proto", proto::kProto}, {"cmds", std::move(cmds)}, {"live", nullptr},
                   {"pollMs", watched ? control::kFastPollMs : control::kIdlePollMs}};
         if (live) {
             r["live"] = {{"fps", fps}, {"width", min(960, maxWidth)}, {"quality", 60},
@@ -8058,20 +8018,14 @@ int cmdServe(const vector<string>& args) {
     // Venue -> server: the command channel poll (Control.h). Carries the
     // acknowledgements and results of earlier commands; the reply carries the
     // commands for this run.
-    svr.Post(R"(/api/control/([^/]+))", [authOk, venueReply](const httplib::Request& req, httplib::Response& res) {
+    svr.Post(R"(/api/control/([^/]+))", [authOk, venueReply, protoRefused](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
         if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
         if (!requireJson(req, res)) return;
         Json body = Json::parse(req.body, nullptr, false);
         if (!body.is_object()) { res.status = 400; res.set_content("invalid JSON", "text/plain"); return; }
-        if (jsafe::i64(body, "proto") != control::kProto) {
-            res.status = 400;
-            res.set_content("this fleet server takes control protocol " + to_string(control::kProto) +
-                                " only; run the same AnchorBolt version for start and serve\n",
-                            "text/plain");
-            return;
-        }
+        if (protoRefused(req, res, id, &body)) return;
         string run = jsafe::str(body, "run");
         string agent = jsafe::str(body, "agent");
         if (run.empty() || run.size() > 64 || agent.size() > 32) {
@@ -8106,10 +8060,11 @@ int cmdServe(const vector<string>& args) {
     // crop after it while a browser's mouse is over the frame (kHdrCrop; the
     // crop is kept with that frame only). The reply is the same as a control
     // poll's, so input lands with the next frame.
-    svr.Post(R"(/api/liveframe/([^/]+))", [authOk, venueReply](const httplib::Request& req, httplib::Response& res) {
+    svr.Post(R"(/api/liveframe/([^/]+))", [authOk, venueReply, protoRefused](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
         if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
+        if (protoRefused(req, res, id, nullptr)) return;
         string run = req.get_header_value(control::kHdrRun);
         if (run.empty() || run.size() > 64) {
             res.status = 400;
@@ -8123,7 +8078,7 @@ int cmdServe(const vector<string>& args) {
         }
         uint64_t no = 0;
         try { no = stoull(req.get_header_value(control::kHdrFrame)); } catch (...) {}
-        int step = -1;   // 0.10.0 venues do not say
+        int step = -1;   // -1 = not said
         try { step = std::clamp(stoi(req.get_header_value(control::kHdrStep)), 0, 99); } catch (...) {}
         vector<string> acks;
         {

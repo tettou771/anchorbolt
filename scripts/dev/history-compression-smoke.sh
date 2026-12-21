@@ -42,6 +42,7 @@ done
 python3 -c 'import ctypes.util, ctypes, sys; ctypes.CDLL("liblz4.so.1")' 2>/dev/null ||
     { echo "needs liblz4.so.1" >&2; exit 2; }
 
+VER=$("$SBIN" --version | awk '{print $2}')   # requests say proto 0 and this version
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-hcomp.XXXXXX")
 T=$(cd "$T" && pwd)
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
@@ -196,7 +197,7 @@ post_late() {
     local at=$(( $(date -d "$2 12:00:00" +%s) * 1000 ))
     curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/records/$APP" \
         -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-        -d '{"proto":3,"spool":"late","from":1,"sentAt":'$now',"records":[{"seq":'$3',"at":'$at',"kind":"'$1'","data":'$4'}]}'
+        -d '{"proto":0,"version":"'$VER'","spool":"late","from":1,"sentAt":'$now',"records":[{"seq":'$3',"at":'$at',"kind":"'$1'","data":'$4'}]}'
 }
 same() { cmp -s "$1" "$2"; }
 has() { grep -q -- "$2" <<<"$1"; }   # $1 = text, $2 = pattern

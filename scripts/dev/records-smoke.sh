@@ -31,6 +31,9 @@ for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 
+# Every request says proto 0 and the AnchorBolt version (common/Proto.h).
+VER=$("$SBIN" --version | awk '{print $2}')
+
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-recsmoke.XXXXXX")
 T=$(cd "$T" && pwd)                   # the app and the venue need absolute paths
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
@@ -358,7 +361,7 @@ NOWMS=$(($(date +%s%N) / 1000000))
 SENT=$((NOWMS + 300000))
 R=$(curl -s -w ' %{http_code}' -X POST "$URL/api/records/skew" -H "Authorization: Bearer $STOKEN" \
     -H 'Content-Type: application/json' \
-    -d '{"proto":3,"spool":"skewtest","from":1,"sentAt":'$SENT',"records":[{"seq":1,"at":'$((SENT - 120000))',"kind":"heartbeat","data":{"fps":1}}]}')
+    -d '{"proto":0,"version":"'$VER'","spool":"skewtest","from":1,"sentAt":'$SENT',"records":[{"seq":1,"at":'$((SENT - 120000))',"kind":"heartbeat","data":{"fps":1}}]}')
 echo "  reply: $R"
 AT=$(jq -r .at "$DATA"/apps/skew/heartbeat-*.jsonl)
 GOT=$(date -d "${AT/T/ }" +%s)
@@ -421,27 +424,48 @@ else
     result FAIL "h. spool cap"
 fi
 
-log "i. old-shape requests get a clear error; new start against a server without protocol 3"
+log "i. anything but proto 0 at this version gets a clear 400; new start against a server without /api/records"
 FF=0
 expect() {  # $1 = description, $2 = got, $3 = regex
     if [[ "$2" =~ $3 ]]; then echo "  ok   $1: $2"; else echo "  FAIL $1: $2 (want /$3/)"; FF=$((FF + 1)); fi
 }
-expect "old heartbeat" "$(curl -s -w ' %{http_code}' -X POST "$URL/api/heartbeat" \
-    -H "Authorization: Bearer $STOKEN" -H 'Content-Type: application/json' -d '{"app":"skew"}')" \
-    'record protocol 3.*0\.9\.0.* 400$'
-expect "old alert" "$(curl -s -w ' %{http_code}' -X POST "$URL/api/alert/skew" \
+VRE=${VER//./\\.}
+post_rec() {  # $1 = JSON body
+    curl -s -w ' %{http_code}' -X POST "$URL/api/records/skew" -H "Authorization: Bearer $STOKEN" \
+        -H 'Content-Type: application/json' -d "$1"
+}
+# The ingest of before the records is gone: no such endpoint.
+expect "old heartbeat endpoint" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/heartbeat" \
+    -H "Authorization: Bearer $STOKEN" -H 'Content-Type: application/json' -d '{"app":"skew"}')" '^404$'
+expect "old alert endpoint" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/alert/skew" \
     -H "Authorization: Bearer $STOKEN" -H 'Content-Type: application/json' \
-    -d '{"alerts":[{"event":"alert","text":"x"}]}')" 'record protocol 3.* 400$'
-expect "old thumbnail" "$(curl -s -w ' %{http_code}' -X POST "$URL/api/thumb/skew" \
+    -d '{"alerts":[{"event":"alert","text":"x"}]}')" '^404$'
+expect "thumbnail without record headers" "$(curl -s -w ' %{http_code}' -X POST "$URL/api/thumb/skew" \
     -H "Authorization: Bearer $STOKEN" -H 'Content-Type: image/jpeg' --data-binary 'xx')" \
-    'record protocol 3.* 400$'
-expect "records proto 2" "$(curl -s -w ' %{http_code}' -X POST "$URL/api/records/skew" \
-    -H "Authorization: Bearer $STOKEN" -H 'Content-Type: application/json' -d '{"proto":2}')" \
-    'record protocol 3.* 400$'
+    "^AnchorBolt version mismatch: .*unknown AnchorBolt version.*runs AnchorBolt $VRE .*same AnchorBolt version on both sides.* 400$"
+expect "thumbnail, proto 0 of another version" "$(curl -s -w ' %{http_code}' -X POST "$URL/api/thumb/skew" \
+    -H "Authorization: Bearer $STOKEN" -H 'Content-Type: image/jpeg' -H 'X-Anchorbolt-Proto: 0' \
+    -H 'X-Anchorbolt-Version: 0.10.0' -H 'X-Anchorbolt-Spool: skewtest' -H 'X-Anchorbolt-Seq: 9' \
+    -H "X-Anchorbolt-At: $NOWMS" -H "X-Anchorbolt-Sent-At: $NOWMS" --data-binary 'xx')" \
+    "AnchorBolt 0\\.10\\.0 .*runs AnchorBolt $VRE .* 400$"
+expect "records proto 3 (0.9 / 0.10)" "$(post_rec '{"proto":3,"spool":"skewtest","from":1,"sentAt":'$NOWMS',"records":[]}')" \
+    "^AnchorBolt version mismatch: .*protocol 3.*runs AnchorBolt $VRE \\(protocol 0\\).* 400$"
+expect "records without proto" "$(post_rec '{"spool":"skewtest","from":1,"sentAt":'$NOWMS',"records":[]}')" \
+    "AnchorBolt version mismatch: .*protocol not given.* 400$"
+expect "records proto 0, another version" "$(post_rec '{"proto":0,"version":"0.10.0","spool":"skewtest","from":1,"sentAt":'$NOWMS',"records":[]}')" \
+    "AnchorBolt version mismatch: this venue .* runs AnchorBolt 0\\.10\\.0 \\(protocol 0\\), .* runs AnchorBolt $VRE .* 400$"
+expect "records proto 0 without a version" "$(post_rec '{"proto":0,"spool":"skewtest","from":1,"sentAt":'$NOWMS',"records":[]}')" \
+    "unknown AnchorBolt version.* 400$"
+# The server log says it once per app, venue version and protocol: four here
+# (no headers / proto 3 / 0.10.0 / proto 0 without a version), and a repeat
+# adds none.
+post_rec '{"proto":3,"spool":"skewtest","from":1,"sentAt":'$NOWMS',"records":[]}' > /dev/null
+expect "the mismatch in the server log, once each" \
+    "$(grep -c "'skew' sent /api/[a-z]*/skew: AnchorBolt version mismatch" "$T/serve.log")" '^4$'
 expect "dedup by seq" "$(curl -s -X POST "$URL/api/records/skew" -H "Authorization: Bearer $STOKEN" \
     -H 'Content-Type: application/json' \
-    -d '{"proto":3,"spool":"skewtest","from":1,"sentAt":'$NOWMS',"records":[{"seq":1,"at":'$NOWMS',"kind":"heartbeat","data":{}},{"seq":3,"at":'$NOWMS',"kind":"heartbeat","data":{}}]}')" \
-    '"ahead":\[\[3,3\]\].*"seq":1'
+    -d '{"proto":0,"version":"'$VER'","spool":"skewtest","from":1,"sentAt":'$NOWMS',"records":[{"seq":1,"at":'$NOWMS',"kind":"heartbeat","data":{}},{"seq":3,"at":'$NOWMS',"kind":"heartbeat","data":{}}]}')" \
+    '"ahead":\[\[3,3\]\].*"proto":0.*"seq":1'
 expect "rows for skew" "$(cat "$DATA"/apps/skew/heartbeat-*.jsonl | wc -l)" '^2$'
 # A server that has no /api/records (an older serve): a stub that knows the
 # token's app (whoami) and answers 404 to everything else.
@@ -465,10 +489,10 @@ sleep 5
 kill -TERM $OLD_PID; wait $OLD_PID 2>/dev/null
 a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
 kill $STUB_PID; STUB_PID=
-L=$(grep -c 'does not take record protocol 3' "$T/old.log")
-grep -h 'does not take record protocol 3' "$T/old.log" | head -1 | sed 's/^/  venue: /'
+L=$(grep -c 'the fleet server does not take this venue' "$T/old.log")
+grep -h 'the fleet server does not take this venue' "$T/old.log" | head -1 | sed 's/^/  venue: /'
 expect "mismatch logged once" "$L" '^1$'
-[ $FF -eq 0 ] && result PASS "i. protocol checks" || result FAIL "i. protocol checks ($FF)"
+[ $FF -eq 0 ] && result PASS "i. protocol and version checks" || result FAIL "i. protocol and version checks ($FF)"
 
 echo
 echo "summary:"

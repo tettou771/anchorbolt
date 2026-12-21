@@ -26,12 +26,13 @@
 #   l. --no-screenshots: live refused by the server, image calls by the venue
 #   m. old WebSocket options (start --ws-url/--ws-port, config wsUrl/wsPort,
 #      serve --ws-port) warn and are ignored
-#   n. adaptive live view: with room the venue steps up to the top step at
-#      the 1920 px default cap; a tight upload limit steps it down until the
-#      frame rate recovers, and removing the limit steps it back up; a
-#      browser's ?w= caps the frames (and stops capping once it leaves);
-#      serve --live-max-width raises the cap; a 150 ms round trip alone
-#      costs at most one step (the step trace is printed)
+#   n. adaptive live view (balanced, the default mode): with room the venue
+#      steps up to the top step at the 1920 px default cap; a tight upload
+#      limit steps it down (frame rate first, then width) until the frame
+#      rate recovers, and removing the limit steps it back up; a browser's
+#      ?w= caps the frames (and stops capping once it leaves); serve
+#      --live-max-width lowers the cap; a 150 ms round trip alone costs at
+#      most one step (the step trace is printed)
 #   p. full-resolution crop (TrussC #2002 `crop`, emulated by the app): only
 #      while a browser's mouse is over the frame, only when the frame is
 #      scaled down and narrower than the browser's shown width (fw; garbage
@@ -40,30 +41,32 @@
 #      lower than the crop; crop and frame paired in one response; the browser
 #      that moved last wins; an app that ignores crop is asked once; the
 #      ladder still steps down under a 250 KB/s upload limit with crops on
-#   q. 30 fps: the app asked ~30 times a second at steps 0-2 and 15 at
-#      steps 3-5 (a tight upload), also when a capture takes 80 ms (calls
-#      overlap, at most 3); the stream (GET /api/live/<id>/stream): its
+#   q. 30 fps (speed mode): the app asked ~30 times a second, also when a
+#      capture takes 80 ms (calls overlap, at most 3); the stream (GET /api/live/<id>/stream): its
 #      headers and record form, ~30 frames a second, the crop in the record
 #      for a browser whose /view says its mouse is over the frame; /view sets
 #      the width cap and the focus, and lapses; a slow reader gets frames
 #      skipped, not a backlog; 32 streams at once, the 33rd refused with 503
 #      while other requests still answer; a stream alone keeps the venue
-#      streaming; an older serve asking 10 fps gets 10; a venue whose frames
-#      carry no step (a 0.10.0 venue, emulated by the proxy, and with a
-#      0.10.0 binary as the third argument the real one) is asked for 10, not
-#      30; serve stops promptly with a stream open; a stream whose operator
+#      streaming; a serve asking 10 fps gets 10; serve stops promptly with a stream open; a stream whose operator
 #      token is revoked ends within a few seconds. A serve started with
 #      ANCHORBOLT_TEST_NO_NOTSENT_LOWAT=1 (test only: leaves TCP_NOTSENT_LOWAT
 #      off, standing in for a platform without it, e.g. Windows) queues
 #      records for a slow reader; the dashboard detects that by the records'
 #      age and reopens the stream (checked in the browser, not here)
-#   o. (with an 0.9.x binary as the second argument) new start against an old
-#      serve: one warning, records still arrive; old start against the new
-#      serve: records arrive, serve says once that it has no commands
+#   o. versions: proto 0 means both sides run the same AnchorBolt version.
+#      A venue that says another version (ANCHORBOLT_TEST_VERSION, a test
+#      hook) gets a 400 naming both versions: it says so once, keeps
+#      supervising the app and keeps its records spooled; started again at
+#      this version, the spool drains. With older binaries as the second and
+#      third arguments (e.g. 0.9.0 and 0.10.0, each with start and serve):
+#      an old start against this serve gets the 400, nothing of it is
+#      stored; this start against an old serve says the mismatch once and
+#      keeps its records spooled
 # Then it measures the live frame rate through the proxy at 0, 80 and 150 ms
 # round-trip time (printed, not judged).
 #
-#   scripts/dev/command-http-smoke.sh <path to anchorbolt binary> [<0.9.x binary> [<0.10.0 binary>]]
+#   scripts/dev/command-http-smoke.sh <path to anchorbolt binary> [<older binary> [<another older binary>]]
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
 # ports >= 18000. The machine is never rebooted (ANCHORBOLT_REBOOT_CMD is a
@@ -71,10 +74,10 @@
 set -u
 
 BIN=${1:-}
-OLD=${2:-}
-OLD010=${3:-}
+OLDS=()
+for b in "${@:2}"; do OLDS+=("$(cd "$(dirname "$b")" && pwd)/$(basename "$b")"); done
 if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
-    echo "usage: $0 <path to anchorbolt binary> [<0.9.x binary> [<0.10.0 binary>]]" >&2
+    echo "usage: $0 <path to anchorbolt binary> [<older binary> ...]" >&2
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
@@ -85,8 +88,6 @@ if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
 fi
-[ -n "$OLD" ] && OLD=$(cd "$(dirname "$OLD")" && pwd)/$(basename "$OLD")
-[ -n "$OLD010" ] && OLD010=$(cd "$(dirname "$OLD010")" && pwd)/$(basename "$OLD010")
 for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
@@ -298,14 +299,7 @@ export APP_MODE=$T/appmode APP_SHOTS=$T/shots.jsonl
 #   up_bps     bytes/s venue -> serve (request bodies), shared by every
 #              connection like one link; 0 or unset = unlimited
 #   down_bps   the same for serve -> venue (response bodies)
-#   live_fps   rewrite live.fps in the replies to the venue (an older serve
-#              asks for 10)
-#   strip_step drop X-Anchorbolt-Live-Step from live frames (a 0.10.0 venue
-#              does not send it)
-#   strip_mode drop live.mode, maxWidthSet and serverMaxWidth from the replies
-#              to the venue (a serve before the live modes): the venue keeps
-#              the six-step ladder (sections n, p and q check it; the modes
-#              are scripts/dev/live-modes-smoke.sh's)
+#   live_fps   rewrite live.fps in the replies to the venue
 cat > "$T/proxy.py" <<'EOF'
 import http.client, http.server, json, socket, sys, threading, time
 listen, target, conf = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
@@ -373,21 +367,16 @@ class H(http.server.BaseHTTPRequestHandler):
         conn = http.client.HTTPConnection("127.0.0.1", target, timeout=60)
         conn.connect()
         conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        drop = ("host", "connection") + (("x-anchorbolt-live-step",) if c.get("strip_step") else ())
-        hdrs = {k: v for k, v in self.headers.items() if k.lower() not in drop}
+        hdrs = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection")}
         conn.request(method, self.path, body=body, headers=hdrs)
         r = conn.getresponse()
         data = r.read()
-        if (c.get("live_fps") or c.get("strip_mode")) and r.status == 200 and \
+        if c.get("live_fps") and r.status == 200 and \
                 self.path.startswith(("/api/control/", "/api/liveframe/")):
             try:
                 j = json.loads(data)
                 if isinstance(j.get("live"), dict):
-                    if c.get("live_fps"):
-                        j["live"]["fps"] = c["live_fps"]
-                    if c.get("strip_mode"):
-                        for k in ("mode", "maxWidthSet", "serverMaxWidth"):
-                            j["live"].pop(k, None)
+                    j["live"]["fps"] = c["live_fps"]
                     data = json.dumps(j).encode()
             except Exception:
                 pass
@@ -413,8 +402,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self): self.relay("GET")
 http.server.ThreadingHTTPServer(("127.0.0.1", listen), H).serve_forever()
 EOF
-# PROXY_BASE (JSON) is merged into every setting (strip_mode for n, p, q).
-proxy() { jq -c ". + ${PROXY_BASE:-{\}}" <<<"$1" > "$PCONF"; }
+proxy() { jq -c . <<<"$1" > "$PCONF"; }
 proxy '{}'
 python3 -I "$T/proxy.py" "$PROXY_PORT" "$PORT" "$PCONF" &
 PROXY_PID=$!
@@ -790,10 +778,10 @@ proxy '{}'
 stop_venue
 
 log "n. adaptive live view"
-# n, p and q check the six-step ladder a venue keeps for a serve before the
-# live modes (the proxy strips live.mode).
-PROXY_BASE='{"strip_mode": true}'
-proxy '{}'
+# n and p run in balanced, the default mode: steps 0-3 at the cap (1920 px)
+# with 30, 20, 15 and 10 fps, then 1280, 960, 640, 480 and 320 px at 10 fps.
+# A run starts at step 2. (q picks speed; the modes are
+# scripts/dev/live-modes-smoke.sh's.)
 # A browser in the background: polls /api/live like the dashboard (~9 fps).
 # $1 = viewer id, $2 = the width it asks for (empty = none). Sets WATCH.
 watch_live() {
@@ -841,19 +829,20 @@ echo "  no limit: step 0 after ${UP}s, frame $(frame_w) px"
 check "room to spare: steps up to step 0 (${UP}s)" [ "$UP" != never ]
 wait_w 1920 5
 check "top step at the default cap: 1920 px frames of a 2560 px window (got $(frame_w))" [ "$(frame_w)" = 1920 ]
+# 320 KB/s carries 640 px at 10 fps (step 6), not 960 px.
 proxy '{"up_bps": 320000}'
 F_TIGHT=$(server_fps 4)
-DOWN=$(wait_step 3 60)
-echo "  320 KB/s up: ${F_TIGHT} frames/s at first; step 3 after ${DOWN}s"
-check "tight upload: steps down to step 3 (${DOWN}s)" [ "$DOWN" != never ]
+DOWN=$(wait_step 6 100)
+echo "  320 KB/s up: ${F_TIGHT} frames/s at first; step 6 after ${DOWN}s"
+check "tight upload: steps down to step 6, 640 px (${DOWN}s)" [ "$DOWN" != never ]
 sleep 3
 F_REC=$(server_fps 5)
-echo "  320 KB/s up at step 3: ${F_REC} frames/s, frame $(frame_w) px"
-check "tight upload: frame rate recovers at step 3 (${F_REC}/s, ${F_TIGHT}/s at step 0)" le 8 "$F_REC"
+echo "  320 KB/s up at step 6: ${F_REC} frames/s, frame $(frame_w) px"
+check "tight upload: frame rate recovers at step 6 (${F_REC}/s, ${F_TIGHT}/s at step 0)" le 8 "$F_REC"
 sleep 8
-check "tight upload: stays at step 3 (step $(cur_step))" [ "$(cur_step)" = 3 ]
+check "tight upload: stays at step 6 (step $(cur_step))" [ "$(cur_step)" = 6 ]
 proxy '{}'
-UP2=$(wait_step 0 70)
+UP2=$(wait_step 0 130)
 echo "  limit removed: step 0 after ${UP2}s"
 check "limit removed: steps back up to step 0 (${UP2}s)" [ "$UP2" != never ]
 watch_live b2 640; W2=$WATCH
@@ -864,10 +853,10 @@ unwatch "$W2"
 wait_w 1920 10
 check "...and the cap goes once that browser leaves (got $(frame_w))" [ "$(frame_w)" = 1920 ]
 stop_serve
-start_serve "$SBIN" --live-max-width 2560
-wait_w 2560 15
-check "serve --live-max-width 2560: 2560 px frames (got $(frame_w))" [ "$(frame_w)" = 2560 ]
-check "serve logs the cap" grep -q 'live view frames at most 2560 px wide' "$T/serve.log"
+start_serve "$SBIN" --live-max-width 1600
+wait_w 1600 15
+check "serve --live-max-width 1600: 1600 px frames (got $(frame_w))" [ "$(frame_w)" = 1600 ]
+check "serve logs the cap" grep -q 'live view frames at most 1600 px wide' "$T/serve.log"
 # A far server is no reason to step down: the round trip is not transfer.
 N0=$(steps | wc -l)
 proxy '{"rtt": 150}'
@@ -1077,9 +1066,9 @@ echo "  crops on, no limit: step 0 after ${UPC}s"
 proxy '{"up_bps": 250000}'
 DN=never
 T0=$(date +%s)
-for _ in $(seq 300); do [ "$(cur_step)" -ge 3 ] && { DN=$(( $(date +%s) - T0 )); break; }; sleep 0.2; done
+for _ in $(seq 600); do [ "$(cur_step)" -ge 6 ] && { DN=$(( $(date +%s) - T0 )); break; }; sleep 0.2; done
 echo "  crops on, 250 KB/s up: step $(cur_step) after ${DN}s"
-check "crops on, tight upload: steps down to step 3 or lower ($(cur_step), ${DN}s)" [ "$DN" != never ]
+check "crops on, tight upload: steps down to step 6 (640 px) or lower ($(cur_step), ${DN}s)" [ "$DN" != never ]
 sleep 8
 F_CROP=$(server_fps 5)
 M=$(shots_mark); sleep 2; read -r N C <<<"$(shots_since "$M")"
@@ -1088,11 +1077,11 @@ check "crops on, tight upload: frame rate recovers (${F_CROP}/s at step $(cur_st
 check "crops on, tight upload: still a crop with every capture ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = "$N" ]'
 # Tighter still, down to the bottom step, so the per-step report has them all.
 proxy '{"up_bps": 80000}'
-B5=$(wait_step 5 90)
-echo "  crops on, 80 KB/s up: step 5 after ${B5}s"
+B8=$(wait_step 8 90)
+echo "  crops on, 80 KB/s up: step 8 after ${B8}s"
 sleep 4
-# Per frame width (= step here): frame and crop bytes, and the crop quality,
-# which follows the step (80 down to 640 px, 65 at 480, 55 at 320).
+# Per frame width: frame and crop bytes, and the crop quality, which follows
+# the step (80 down to 640 px, 65 at 480, 55 at 320).
 echo "  crops on, bytes per capture by step (frame / crop, crop quality):"
 tail -n +$((M_LADDER + 1)) "$T/shots.jsonl" | jq -rs '
     map(select(.crop != null)) | group_by(.w) | reverse | .[] |
@@ -1216,13 +1205,14 @@ view() {  # $1 = JSON body for POST /api/live/smoke/view; prints the status
 }
 appmode '{}'
 : > "$T/shots.jsonl"
-STEP_BASE=$(grep -c 'live view: step' "$T/start.log")   # a new run starts at step 2
 start_venue
+# Speed: every step at 30 fps (the server keeps the pick for this app).
+check "the live mode set to speed" [ "$(view '{"v":"q0","mode":"speed"}')" = 200 ]
 watch_live q1; WQ=$WATCH
 sleep 8
 read -r R MOST WS <<<"$(cap_rate 4)"
-echo "  step $(cur_step), no app latency: $R captures/s, at most $MOST at once ($WS px)"
-check "steps 0-2 at 30 fps: the app is asked ~30 times a second ($R/s at step $(cur_step))" le 26 "$R"
+echo "  speed, no app latency: $R captures/s, at most $MOST at once ($WS px)"
+check "speed at 30 fps: the app is asked ~30 times a second ($R/s, $WS px)" le 26 "$R"
 appmode '{"delay": 80}'
 sleep 4
 read -r R MOST WS <<<"$(cap_rate 5)"
@@ -1235,7 +1225,7 @@ check "the stream: 200, chunked octet-stream, no-store, X-Accel-Buffering: no" \
     eval '[ "$(jq -r "[.status, .type, .cache, .accel, .chunked] | join(\" \")" <<<"$S")" = "200 application/octet-stream no-store no chunked" ]'
 check "the stream's records: header {frame, seq, step, t, window}, frame JPEG whole, seq rising" \
     eval '[ "$(jq -c .keys <<<"$S")" = "[\"frame\",\"seq\",\"step\",\"t\",\"window\"]" ] && [ "$(jq .bad <<<"$S")" = 0 ] && [ "$(jq .increasing <<<"$S")" = true ]'
-check "the stream brings ~30 frames a second at step $(cur_step) ($(jq .fps <<<"$S")/s)" le 26 "$(jq .fps <<<"$S")"
+check "the stream brings ~30 frames a second ($(jq .fps <<<"$S")/s)" le 26 "$(jq .fps <<<"$S")"
 appmode '{}'
 # The crop rides in the record when this browser's mouse is over the frame (/view).
 ( for _ in $(seq 12); do view '{"v":"s2","w":1920,"fx":0.5,"fy":0.5}' >/dev/null; sleep 0.5; done ) &
@@ -1282,59 +1272,18 @@ for _ in $(seq 100); do
     sleep 0.1
 done
 check "...and stops within 10 s once it closes" [ -n "$STOPPED" ]
-# Steps 3-5 at 15 fps: a tight upload pushes the venue down.
-watch_live q2; WQ=$WATCH
-proxy '{"up_bps": 120000}'
-D=$(wait_step 3 60)
-sleep 6
-read -r R MOST WS <<<"$(cap_rate 5 640)"
-echo "  120 KB/s up: step $(cur_step) after ${D}s; $R captures/s at <= 640 px ($WS px)"
-check "steps 3-5 at 15 fps: ~15 captures a second at step $(cur_step) ($R/s, $WS px)" \
-    eval '[ "$D" != never ] && le 12 "$R" && le "$R" 16'
-proxy '{}'
-# 15 fps at steps 3-5 counts as the target: with room again it steps up.
-U=$(wait_step 2 60)
-check "...and with the limit gone it steps back up to step 2 (${U}s): 15 fps there is not 'too few'" [ "$U" != never ]
 unwatch "$WQ"
 stop_venue
-# An older serve asks for 10 fps: the venue sends 10.
+# A serve that asks for 10 fps gets 10.
 proxy '{"live_fps": 10}'
 start_venue
 watch_live q3; WQ=$WATCH
 sleep 5
 read -r R MOST WS <<<"$(cap_rate 5)"
-check "an older serve's live.fps 10: ~10 captures a second ($R/s)" eval 'le 8.5 "$R" && le "$R" 11'
+check "live.fps 10 from the serve: ~10 captures a second ($R/s)" eval 'le 8.5 "$R" && le "$R" 11'
 unwatch "$WQ"
 proxy '{}'
 stop_venue
-# serve asks for 30 only once the frames say their step (the ladder); a
-# 0.10.0 venue streams a fixed 960 px and would take up to 15 as is.
-proxy '{"strip_step": true}'
-start_venue
-watch_live q4; WQ=$WATCH
-sleep 8
-read -r R MOST WS <<<"$(cap_rate 4)"
-check "frames without a step (0.10.0 venue, emulated): asked for 10, ~10 captures a second ($R/s)" \
-    eval 'le 8.5 "$R" && le "$R" 11'
-proxy '{}'
-sleep 6
-read -r R MOST WS <<<"$(cap_rate 4)"
-check "...the step back in the frames: 30 again ($R/s)" le 26 "$R"
-unwatch "$WQ"
-stop_venue
-if [ -n "$OLD010" ]; then
-    launch_venue "$OLD010"
-    wait_app >/dev/null
-    watch_live q5; WQ=$WATCH
-    sleep 12
-    read -r R MOST WS <<<"$(cap_rate 5)"
-    check "a real $("$OLD010" --version | awk '{print $2}') venue is asked for 10: ~10 captures a second ($R/s, $WS px)" \
-        eval 'le 8.5 "$R" && le "$R" 11'
-    unwatch "$WQ"
-    stop_venue
-else
-    log "  (no 0.10.0 binary given: the real old venue is skipped)"
-fi
 # Live needs the operator role (it comes with control): viewers and share
 # links get 403 on the poll, the stream and /view; operators get them.
 start_venue
@@ -1425,32 +1374,85 @@ unwatch "$SP7"
 start_serve "$SBIN"
 stop_venue
 rm -f "$APP_MODE"
-PROXY_BASE=
 proxy '{}'
 
-if [ -n "$OLD" ]; then
-    log "o. mixed versions ($("$OLD" --version | awk '{print $2}'))"
+log "o. versions: proto 0 needs the same AnchorBolt version on both sides"
+VER=$("$SBIN" --version | awk '{print $2}')
+VRE=${VER//./\\.}
+MISMATCH='the fleet server does not take this venue'
+hb_count() { find "$DATA" -name 'heartbeat-*.jsonl' -path '*smoke*' -exec cat {} + 2>/dev/null | wc -l; }
+spooled() { cat "$VLOG"/spool/rec-*.jsonl 2>/dev/null | grep -c '"kind":"heartbeat"'; }
+mismatch_lines() { grep -c "$MISMATCH" "$T/start.log"; }
+not_reachable() {  # the server stops counting the venue reachable
+    for _ in $(seq 100); do [ "$(field .live)" = false ] && return 0; sleep 0.2; done
+    return 1
+}
+# This start, saying another version (test hook), against this serve.
+not_reachable
+H0=$(hb_count); L0=$(mismatch_lines); S0=$(spooled)
+ANCHORBOLT_TEST_VERSION=0.0.0-test launch_venue "$BIN"
+AP=$(wait_app) || AP=
+sleep 12
+grep "'smoke' sent .*AnchorBolt version mismatch" "$T/serve.log" | tail -1 | sed 's/^/  serve: /'
+grep "$MISMATCH" "$T/start.log" | tail -1 | sed 's/^/  venue: /'
+check "another version: serve answers 400 naming both versions, and logs it" \
+    grep -q "'smoke' sent /api/[a-z]*/smoke: AnchorBolt version mismatch: this venue (\`anchorbolt start\`) runs AnchorBolt 0\\.0\\.0-test (protocol 0), this fleet server (\`anchorbolt-server serve\`) runs AnchorBolt $VRE (protocol 0)\\. Run the same AnchorBolt version on both sides\\." "$T/serve.log"
+check "another version: the venue says it once ($(( $(mismatch_lines) - L0 )) lines), with the 400 and both versions" \
+    eval '[ $(( $(mismatch_lines) - L0 )) = 1 ] && grep "$MISMATCH" "$T/start.log" | tail -1 | grep -q "HTTP 400): AnchorBolt version mismatch: .*0\.0\.0-test.*runs AnchorBolt $VRE"'
+check "another version: the app is still supervised (pid ${AP:-none})" eval '[ -n "$AP" ] && kill -0 "$AP" 2>/dev/null'
+check "another version: nothing stored ($H0 -> $(hb_count)), the records wait in the spool ($S0 -> $(spooled) heartbeats)" \
+    eval '[ "$(hb_count)" = "$H0" ] && [ "$(spooled)" -gt "$S0" ]'
+check "another version: not reachable for commands" [ "$(field .live)" = false ]
+S1=$(( $(spooled) - S0 ))   # made while refused
+stop_venue
+# The same version again: the spool drains.
+launch_venue "$BIN"
+for _ in $(seq 100); do [ "$(hb_count)" -ge $((H0 + S1)) ] && [ "$(field .live)" = true ] && break; sleep 0.2; done
+check "same version: the spooled records arrive ($H0 -> $(hb_count), $S1 were waiting) and the venue is reachable" \
+    eval '[ "$(hb_count)" -ge $((H0 + S1)) ] && [ "$(field .live)" = true ]'
+stop_venue
+
+for O in "${OLDS[@]}"; do
+    OV=$("$O" --version | awk '{print $2}')
+    log "o. $OV binaries against this version"
+    # An old start against this serve: 400, nothing stored.
+    not_reachable
+    H0=$(hb_count); B0=$(grep -c 'AnchorBolt version mismatch' "$T/start.log")
+    launch_venue "$O"
+    AP=$(wait_app) || AP=
+    sleep 12
+    grep 'AnchorBolt version mismatch' "$T/start.log" | tail -1 | sed 's/^/  old venue: /'
+    check "$OV start vs this serve: it is told why (the 400's body in its log)" \
+        eval '[ "$(grep -c "AnchorBolt version mismatch" "$T/start.log")" -gt "$B0" ]'
+    check "$OV start vs this serve: serve says it (protocol 3, no version)" \
+        grep -q "'smoke' sent /api/records/smoke: AnchorBolt version mismatch: this venue (\`anchorbolt start\`) runs an unknown AnchorBolt version (protocol 3)" "$T/serve.log"
+    check "$OV start vs this serve: nothing stored ($H0 -> $(hb_count)), not reachable" \
+        eval '[ "$(hb_count)" = "$H0" ] && [ "$(field .live)" = false ]'
+    stop_venue
+    # This start against an old serve: said once, records spooled.
     stop_serve
-    start_serve "$OLD"
+    start_serve "$O"
+    H0=$(hb_count); L0=$(mismatch_lines); S0=$(spooled)
     launch_venue "$BIN"
-    for _ in $(seq 100); do venue_log | grep -q 'no HTTP command channel' && break; sleep 0.2; done
-    check "new start vs old serve: warning in the venue log" sh -c "cat '$VLOG'/anchorbolt-*.log | grep -q 'no HTTP command channel (HTTP 404'"
-    N0=$(find "$DATA" -name 'heartbeat-*.jsonl' -path '*smoke*' -exec cat {} + 2>/dev/null | wc -l)
-    sleep 8
-    N1=$(find "$DATA" -name 'heartbeat-*.jsonl' -path '*smoke*' -exec cat {} + 2>/dev/null | wc -l)
-    check "new start vs old serve: heartbeats still stored ($N0 -> $N1)" [ "$N1" -gt "$N0" ]
-    check "new start vs old serve: warned once" [ "$(venue_log | grep -c 'no HTTP command channel')" = 1 ]
+    AP=$(wait_app) || AP=
+    sleep 12
+    grep "$MISMATCH" "$T/start.log" | tail -1 | sed 's/^/  venue: /'
+    check "this start vs $OV serve: the venue says it once ($(( $(mismatch_lines) - L0 )) lines)" \
+        eval '[ $(( $(mismatch_lines) - L0 )) = 1 ]'
+    check "this start vs $OV serve: the app is still supervised (pid ${AP:-none})" eval '[ -n "$AP" ] && kill -0 "$AP" 2>/dev/null'
+    check "this start vs $OV serve: nothing stored ($H0 -> $(hb_count)), records spooled ($S0 -> $(spooled) heartbeats)" \
+        eval '[ "$(hb_count)" = "$H0" ] && [ "$(spooled)" -gt "$S0" ]'
+    S1=$(( $(spooled) - S0 ))   # made while refused
     stop_venue
     stop_serve
     start_serve "$SBIN"
-    launch_venue "$OLD"
-    for _ in $(seq 250); do grep -q 'never polls the command channel' "$T/serve.log" && break; sleep 0.2; done
-    check "old start vs new serve: serve says it once" [ "$(grep -c "'smoke' sends records but never polls" "$T/serve.log")" = 1 ]
-    check "old start vs new serve: not reachable for commands" [ "$(field .live)" = false ]
+    launch_venue "$BIN"
+    for _ in $(seq 100); do [ "$(hb_count)" -ge $((H0 + S1)) ] && break; sleep 0.2; done
+    check "...back on this serve: the spooled records arrive ($H0 -> $(hb_count), $S1 were waiting)" \
+        eval '[ "$(hb_count)" -ge $((H0 + S1)) ]'
     stop_venue
-else
-    log "o. skipped (no 0.9.x binary given)"
-fi
+done
+[ ${#OLDS[@]} = 0 ] && log "o. older binaries skipped (none given)"
 stop_serve
 
 echo

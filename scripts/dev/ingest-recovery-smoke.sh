@@ -3,9 +3,9 @@
 #
 # The server fsyncs the rows of a request but not its position files
 # (recpos.json / logpos.json); after a crash it reads back the rows past the
-# position it finds. Simulated venues (a small Python client speaking record
-# protocol 3 and log protocol 2, resending what is not acknowledged) keep
-# sending while the test:
+# position it finds. Simulated venues (a small Python client sending records
+# and chained log batches with proto 0 and this AnchorBolt version, resending
+# what is not acknowledged) keep sending while the test:
 #   1. kills serve -9 mid-ingest, twice, and restarts it;
 #   2. with serve killed, puts back an older position file, empties one and
 #      tears the last row of a data file (what a power loss can leave of
@@ -13,9 +13,12 @@
 #   3. has a venue resend a backlog into a day that retention has compressed
 #      (a late-row plain file next to the .lz4), then loses the position
 #      again;
-#   4. runs an older serve on the same data dir for a while and comes back
-#      (its position files have no generation and win over an older
-#      checkpoint) — only when an older binary is given;
+#   4. position files without a generation, as a serve before the
+#      generations wrote them ({"spool", "have"} / {"app", "sup"}, every
+#      request, fsynced): put in by hand over a newer checkpoint, they are
+#      taken as complete and newest, and delivery continues from them; with
+#      an older binary given, that serve also runs on the data dir and
+#      refuses this version's requests with a 400 naming AnchorBolt;
 #   5. switches a venue to a new spool, then loses the position files' sizes
 #      for the day files (rows of the old spool must not count for the new);
 #   6. makes a day file unreadable with a torn last line (neither cut nor
@@ -25,10 +28,10 @@
 # stored rows, and that every record and log line the venues made is stored
 # exactly once.
 #
-#   scripts/dev/ingest-recovery-smoke.sh <path to anchorbolt binary> [<older binary, 0.10.x>]
+#   scripts/dev/ingest-recovery-smoke.sh <path to anchorbolt binary> [<older binary, with serve>]
 #
 # Everything lives in a temp dir (honors TMPDIR); the server binds 127.0.0.1
-# on a port >= 18000. Needs python3, curl and liblz4 (liblz4.so.1).
+# on a port >= 18000. Needs python3, curl, jq and liblz4 (liblz4.so.1).
 # Takes about a minute.
 set -u
 
@@ -47,7 +50,7 @@ if [ ! -x "$SBIN" ]; then
 fi
 OLDBIN=${2:-}
 [ -n "$OLDBIN" ] && OLDBIN=$(cd "$(dirname "$OLDBIN")" && pwd)/$(basename "$OLDBIN")
-for t in python3 curl; do
+for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 python3 -c 'import ctypes; ctypes.CDLL("liblz4.so.1")' 2>/dev/null ||
@@ -115,6 +118,7 @@ cat > "$T/venue.py" <<'EOF'
 import ctypes, glob, http.client, json, os, sys, time
 
 url, token, app, statef, cmd = sys.argv[1:6]
+VER = os.environ["AB_VER"]   # every request says proto 0 and this version
 host, port = url.split("//")[1].split(":")
 port = int(port)
 st = {"spool": "sp-" + app + "-" + os.urandom(4).hex(), "next": 1, "pending": [],
@@ -175,7 +179,7 @@ def records_round(late_ms=None, make=True):
             data = {"event": "alert", "text": "event %d" % s} if kind == "event" else {"fps": 60, "mark": s}
             st["pending"].append({"seq": s, "at": late_ms or now, "kind": kind, "data": data})
     frm = st["pending"][0]["seq"] if st["pending"] else st["next"]
-    r = post("/api/records/" + app, {"proto": 3, "spool": st["spool"], "from": frm,
+    r = post("/api/records/" + app, {"proto": 0, "version": VER, "spool": st["spool"], "from": frm,
                                      "sentAt": int(time.time() * 1000), "records": st["pending"][:20]})
     if r is None or r[0] not in (200, 507):
         return False
@@ -192,7 +196,7 @@ def logs_round(add=True):
         if n == 0:
             return True
         lines = [line_text(k) for k in range(k0, k0 + n)]
-        st["batch"] = {"proto": 2, "src": "app", "file": st["file"], "start": off(k0),
+        st["batch"] = {"proto": 0, "version": VER, "src": "app", "file": st["file"], "start": off(k0),
                        "end": off(k0 + n), "lines": lines, "prev": st["pos"], "k1": k0 + n}
     b = dict(st["batch"]); k1 = b.pop("k1")
     r = post("/api/log/" + app, b)
@@ -222,12 +226,12 @@ def spool_tag(sp):   # as the server tags record rows ("sp")
 def probe(bad):
     """What the server reports now against what the venue made."""
     made = st["next"] - 1
-    r = post("/api/records/" + app, {"proto": 3, "spool": st["spool"], "from": 1,
+    r = post("/api/records/" + app, {"proto": 0, "version": VER, "spool": st["spool"], "from": 1,
                                      "sentAt": int(time.time() * 1000), "records": []})
     if r is None or r[0] != 200 or r[1].get("seq") != made or r[1].get("ahead"):
         bad.append("server reports records %s, stored up to %d" % (r and r[1], made))
     # A batch that claims a wrong prev gets the server's position back (409).
-    r = post("/api/log/" + app, {"proto": 2, "src": "app", "file": st["file"], "start": 0, "end": 0,
+    r = post("/api/log/" + app, {"proto": 0, "version": VER, "src": "app", "file": st["file"], "start": 0, "end": 0,
                                  "lines": [], "prev": {"file": "probe", "end": 1}})
     want_pos = {"file": st["file"], "end": off(st["lines"])} if st["lines"] else None
     if r is None or r[0] != 409 or r[1].get("pos") != want_pos:
@@ -353,6 +357,7 @@ check_all() {  # <label>
 }
 
 log "temp dir $T, serve port $PORT, binary $BIN"
+AB_VER=$("$SBIN" --version | awk '{print $2}'); export AB_VER
 start_serve
 kill_serve
 declare -A TOK
@@ -404,16 +409,39 @@ check_all "after a compressed day and lost position writes: positions match the 
 run_venues 2; wait_venues
 check_all "after resuming: every record and line stored once"
 
+log "4. position files without a generation (a serve before the generations)"
+run_venues 2; wait_venues
+kill_serve
+for a in $APPS; do
+    for f in recpos logpos; do
+        jq -c 'del(.gen, .sizes)' "$AD/$a/$f.json" > "$T/$f-$a.nogen" && mv "$T/$f-$a.nogen" "$AD/$a/$f.json"
+    done
+done
+check "fixture: no generation in the plain copies, the checkpoints keep theirs" \
+    sh -c "! grep -q '\"gen\"' '$AD/v1/recpos.json' '$AD/v1/logpos.json' && grep -q '\"gen\"' '$AD/v1/recpos.checkpoint.json'"
+start_serve
+check_all "generation-less positions: taken as they are, positions match the rows"
+run_venues 2; wait_venues
+check_all "...and delivery continues from them: every record and line stored once"
+check "...this serve writes generations again" grep -q '"gen"' "$AD/v1/recpos.json"
+
 if [ -n "$OLDBIN" ]; then
-    log "4. an older serve runs on the same data dir, then this one again"
+    log "4b. an older serve ($("$OLDBIN" --version | awk '{print $2}')) on the same data dir, then this one again"
     kill_serve; start_serve "$OLDBIN"
-    run_venues 2; wait_venues
+    ROWS0=$(cat "$AD"/v1/heartbeat-*.jsonl "$AD"/v1/log-*.jsonl 2>/dev/null | wc -l)
+    R=$(curl -s -w ' %{http_code}' -X POST "$URL/api/records/v1" -H "Authorization: Bearer ${TOK[v1]}" \
+        -H 'Content-Type: application/json' \
+        -d '{"proto":0,"version":"'$AB_VER'","spool":"probe","from":1,"sentAt":'$(date +%s%3N)',"records":[{"seq":1,"at":'$(date +%s%3N)',"kind":"heartbeat","data":{}}]}')
+    echo "  older serve: $R"
+    check "the older serve refuses this version's records with a 400 naming AnchorBolt" \
+        eval '[[ "$R" == *AnchorBolt*" 400" ]]'
+    check "...and stores nothing" test "$(cat "$AD"/v1/heartbeat-*.jsonl "$AD"/v1/log-*.jsonl 2>/dev/null | wc -l)" = "$ROWS0"
     kill_serve; start_serve
-    check_all "after a downgrade and back: the older serve's positions are used"
+    check_all "after a downgrade and back: positions match the rows"
     run_venues 1; wait_venues
     check_all "after resuming: every record and line stored once"
 else
-    log "4. skipped (no older binary given)"
+    log "4b. skipped (no older binary given)"
 fi
 
 log "5. a new spool, then the copies lose the sizes of the day files"

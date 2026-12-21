@@ -37,7 +37,7 @@ AnchorBolt は 1 つのリポジトリから 2 つの実行ファイルをビル
 
 venue 側のバイナリには `deploy`、`autostart`、`kiosk`、`where` もあり、サーバー側のバイナリにも独自の `where` があります。どちらも相手側のコマンドは受け付けず、正しいバイナリの名前を 1 行出して終了ステータス 2 で終わります。ソースも同じ分け方で、別々にビルドする TrussC のプロジェクト `venue/`（venue 側）と `server/`（フリートサーバー）、それに両方で使う `common/`（記録の形式、データディレクトリの解決、Webhook の sink、E2E の core）です。状態ディレクトリと、ディスク上の形式はすべて共通で、変わっていません。どちらのプロジェクトも hot reload のビルドには対応していません（`common/` のソースはアプリのターゲットにだけ足しています）。
 
-ワイヤープロトコルの両端は1つのコードベースに含まれていて、**`start` と `serve` はどちらも AnchorBolt 0.9.0 以降である必要があります**：両者は記録プロトコル3（下記）で話します。このプロトコルはまだ暫定で、AnchorBolt が TrussC に同梱されるまでは変わることがあります。食い違いは黙って起きず、はっきり失敗します：古い `serve` につないだ `start` は「両側を同じバージョンにする」という1行をログに出し（アプリの監視はローカルで続け、記録は spool に貯めておきます）、`serve` は古い形のリクエストに、同じことを書いた本文付きの 400 を返します。ログのエンドポイントは、古いエージェントからのバッチも引き続き受け付けます（ログ配送を参照）。
+ワイヤーの両端は1つのコードベースに含まれています。**開発中のワイヤーは `proto: 0` で、`start` と `serve` は同じバージョンの AnchorBolt を動かす必要があります**：どのリクエストも proto 0 と venue のバージョンを送り、`serve` はそれ以外には両方のバージョンを書いた 400 を返します（`start` はそれをログに1回出し、アプリの監視を続け、記録とログは手元に残します）。番号とバージョンを持つプロトコルは後で決めます。
 
 すべての設定の優先順位：**フラグ ＞ `ANCHORBOLT_TOKEN` 環境変数 ＞ 設定ファイル ＞ デフォルト。** 設定はコメントを許容する JSON で、`anchorbolt start` は `anchorbolt.json` の隣にあればそれを自動で読み込みます。
 
@@ -79,13 +79,13 @@ venue 側のバイナリには `deploy`、`autostart`、`kiosk`、`where` もあ
 **ワイヤー。** JSON の記録は `POST /api/records/<id>` にバッチで送ります：
 
 ```json
-{"proto": 3, "spool": "<id>", "from": 1, "sentAt": 1765880000000,
+{"proto": 0, "version": "0.11.0", "spool": "<id>", "from": 1, "sentAt": 1765880000000,
  "records": [{"seq": 41, "at": 1765879990000, "kind": "heartbeat", "data": {...}},
              {"seq": 42, "at": 1765879991000, "kind": "event",
               "data": {"event": "restart", "text": "..."}}]}
 ```
 
-画像はこれまでのエンドポイント（`POST /api/thumb/<id>`、`/api/image/<id>/<name>`）で、本文は生の JPEG のままです。記録のフィールドはヘッダーに入ります（`X-Anchorbolt-Proto: 3`、`-Spool`、`-Seq`、`-At` = 撮った時刻、`-Sent-At`、`-From`）。`from` は会場にまだ残っている一番古い記録です。応答はどれも `{"ok", "proto": 3, "spool", "seq", "ahead"}` で、サーバーは `seq` までのすべてと、`ahead` の範囲を持っています。
+画像はこれまでのエンドポイント（`POST /api/thumb/<id>`、`/api/image/<id>/<name>`）で、本文は生の JPEG のままです。記録のフィールドはヘッダーに入ります（`X-Anchorbolt-Proto: 0`、`-Version`、`-Spool`、`-Seq`、`-At` = 撮った時刻、`-Sent-At`、`-From`）。`from` は venue にまだ残っている一番古い記録です。応答はどれも `{"ok", "proto": 0, "spool", "seq", "ahead"}` で、サーバーは `seq` までのすべてと、`ahead` の範囲を持っています。
 
 **サーバーは重複を除き、書けたものだけを確認する。** サーバーはアプリごとに spool の id と、持っている sequence の範囲を `apps/<id>/recpos.json` に持ちます（リクエストごとにアトミックに書くので、serve を再起動しても残り、アプリのフォルダのバックアップと一緒に移動します。下の「位置のクラッシュ安全性」も参照）。もう持っている記録は飛ばします。記録を確認するのは disk に書けてからです：書き込みに失敗したら（ディスクフル、権限）書けた分だけを載せて `507` を返し、会場は残りをもう一度送ります。サーバーが決して受け取らない記録（4 MiB を超える画像、画像の名前が多すぎる）はログに出し、refused として片付けるので、後ろの記録を止めません。会場はサーバーの位置を正とします：会場が保存した位置より進んでいれば二重には送らず、遅れていれば（データフォルダが古いコピーから戻された）、手元に残っている分をそこから送り直し、ログに残します。`from` より前の seq は会場にもう無いので、そのように片付けます。新しい id の spool（入れ直したマシン）は、サーバー側でも sequence を最初から始めます。
 
@@ -116,9 +116,9 @@ venue 側のバイナリには `deploy`、`autostart`、`kiosk`、`where` もあ
 
 その位置が会場にもう無い（ファイルが間引かれた、または位置より短い）場合は、サーバーのファイルより古くない、手元に残る一番古いファイルの先頭から `reset` 付きで送り直します。どちらの移動もスーパーバイザーログに書かれます。
 
-**書き込み失敗は確認しない。** サーバーはバッチを追記して fsync してから応答します。失敗したら（ディスクフル、権限）`507` を返し、何も追記せず位置も進めず、会場は同じバッチを再送します。その他の応答：`401`/`403` はバッチを保持して1分ごとに再試行（ログは状態が変わったときに1回）、`400`/`413` はそのバッチを飛ばし（ログに残す）、次のバッチを reset として送ります。ネットワークエラーとその他の `5xx` は従来どおり再試行します。
+**書き込み失敗は確認しない。** サーバーはバッチを追記して fsync してから応答します。失敗したら（ディスクフル、権限）`507` を返し、何も追記せず位置も進めず、venue は同じバッチを再送します。その他の応答：`401`/`403` はバッチを保持して1分ごとに再試行（ログは状態が変わったときに1回）、バージョンの食い違い（AnchorBolt と書いた `400`、上記）もバッチを保持して1分ごとに再試行、それ以外の `400`/`413` はそのバッチを飛ばし（ログに残す）、次のバッチを reset として送ります。ネットワークエラーとその他の `5xx` は従来どおり再試行します。
 
-**新旧の混在。** 会場は各バッチに `"proto": 2` を付けます。対応するサーバーは JSON `{"ok": true, "pos": {...}, "durable": {...}}` で応答し（`durable` は今は `pos` と同じ。「バックアップ済み」の意味に予約）。古いサーバーは新しいフィールドを無視して `ok` を返し、同じ `(file, end)` の再送だけを重複除去します。その場合、会場は従来どおりに動きます。古い会場からの `proto` なしのバッチには従来のテキスト応答と同じ重複除去が返りますが、書き込み失敗だけは `ok` ではなく `507` になります。
+**応答。** 各バッチは `"proto": 0` と venue のバージョンを持ち、応答は JSON `{"ok": true, "pos": {...}, "durable": {...}}` です（`durable` は今は `pos` と同じ。「バックアップ済み」の意味に予約）。
 
 カーソルは遅延書き込みされます（約60秒ごと＋終了時、一時ファイルへ書いてから rename するアトミック方式。保存に失敗したら保留のまま再試行）。だから、絶えず更新されるポインタが SD カードを摩耗させることはありません。クラッシュ後のカーソルは最大1分ほど遅れていますが、サーバーの `409` が配送済みの位置まで前へ動かします。パースできないカーソルファイルはスーパーバイザーログに報告され、会場は今日のファイルの末尾から始め、最初のバッチでサーバーの位置まで戻されます。
 
@@ -218,7 +218,7 @@ anchorbolt-data/
 
 **ワーカースレッド。** serve は HTTP をワーカースレッドのプールで受けます：`--threads`（デフォルト8、どのマシンでも同じ）だけ常に動かし、負荷がかかるとその4倍まで増やします。増えた分は idle になると終わります。ダッシュボードからのコマンドは、会場の返事を待つあいだ（最大20秒）ワーカーを1つ使います。idle の keep-alive 接続も同じです（最大1秒）。応答は `TCP_NODELAY` で送るので、2つに分かれた応答（ヘッダー、そのあとサムネイル）がクライアントの delayed ACK を待つことはありません。
 
-**バージョン。** コマンドチャンネルには `anchorbolt start` と `serve` の両方が 0.10.0 以上である必要があります。0.10.0 より前は2つ目のポートの WebSocket ハブで動いていましたが、それは無くなりました。0.10 の会場を古いサーバーにつなぐと、記録とログは送り続け、コマンドが使えないことを1回ログに出します。古い会場を 0.10 のサーバーにつないだ場合も同じで、サーバーは poll しないアプリごとに1回ログに出します。古いオプション（`start --ws-url`、`--ws-port`、設定の `wsUrl`／`wsPort`、`serve --ws-port`）は警告を出して無視されます。
+**バージョン。** control の poll と live のフレームも、ほかのリクエストと同じく proto 0 と venue のバージョンを送ります（フレームは `X-Anchorbolt-Proto`／`X-Anchorbolt-Version` で）。0.10.0 より前は2つ目のポートの WebSocket ハブで動いていましたが、それは無くなりました。古いオプション（`start --ws-url`、`--ws-port`、設定の `wsUrl`／`wsPort`、`serve --ws-port`）は警告を出して無視されます。
 
 ---
 
@@ -264,7 +264,7 @@ anchorbolt-data/
 
 1秒ごとに、その1秒のフレームを見ます。転送にかかった時間がフレームの間隔より長い状態が2秒続いたとき、または目標の fps の8割未満しかサーバーに届かず、撮ったフレームが送り口2本とも埋まっているのに出会った状態が3秒続いたときに1段下げます。余裕のある状態（送り口を待ったフレームが無く、目標の fps が届き、転送がフレームの間隔の半分より短い）が10秒続いたら1段上げます。上げ下げの後5秒は動かしません。転送の時間は POST の時間から往復の時間（control poll を含む、直近5秒で一番速かったリクエスト）を引いたものなので、サーバーが遠いだけでは段は下がらず、キャプチャが遅いアプリでも下がりません。段の変化は会場のログに出ます（`live view: step 2 -> 3 (640 px, quality 55): ...`）。
 
-上限はサーバーの応答の `live.maxWidth` です：`serve --live-max-width`（デフォルト1920、最大3840）か、ブラウザがそれより小さい値を求めていればその値です。ダッシュボードは `GET /api/live/<id>?w=<px>` を送ります：表示できる一番広い幅（device pixel）で、1回のダウンロード（応答のヘッダーから最後の byte まで）が200 ms を超えることが2回続けば下げ、1段広くしても100 ms 未満で届く取得が20回続けば上げます。何人も見ている時はサーバーは一番小さい `w` を送り、ブラウザの `w` は最後の poll から5秒で消えます。ステータス行にフレームの幅を出します（`streaming · 960 px`、詳しくはマウスを乗せると出ます）。クリックの位置はフレームの大きさではなく health のウィンドウの大きさで出すので、どの段でも同じ場所に届きます。0.10.0 のエージェントは `maxWidth` を知らず、応答にまだ入っている固定の `width`／`quality`（960 px、60）でストリームします。
+上限はサーバーの応答の `live.maxWidth` です：`serve --live-max-width`（デフォルト1920、最大3840）か、ブラウザがそれより小さい値を求めていればその値です。ダッシュボードは `GET /api/live/<id>?w=<px>` を送ります：表示できる一番広い幅（device pixel）で、1回のダウンロード（応答のヘッダーから最後の byte まで）が200 ms を超えることが2回続けば下げ、1段広くしても100 ms 未満で届く取得が20回続けば上げます。何人も見ている時はサーバーは一番小さい `w` を送り、ブラウザの `w` は最後の poll から5秒で消えます。ステータス行にフレームの幅を出します（`streaming · 960 px`、詳しくはマウスを乗せると出ます）。クリックの位置はフレームの大きさではなく health のウィンドウの大きさで出すので、どの段でも同じ場所に届きます。応答には固定の `width`／`quality`（960 px、60）もまだ入っていますが、venue は読みません。
 
 **大きく見る。** live view の **expand** ボタンで、live view をブラウザのウィンドウ全体に広げます。フレームは縦横比を保ってウィンドウに合わせ、上に細いバー（ステータス、control、collapse、fullscreen、close）を重ねます。Esc か **collapse** で、live を続けたまま詳細ビューに戻ります（control 中でフレームに focus がある時は、Esc は app に送ります）。**fullscreen** は広げた live view を画面全体に出します（壁のモニター、プロジェクター用）。fullscreen を抜けると、広げた状態に戻ります。ダッシュボードが求める幅、フレームの合わせ方、crop の位置、click の位置は、どれも表示の状態とウィンドウの大きさに合わせて変わるので、大きな画面では `--live-max-width` まで広いフレームが来ます。
 
@@ -276,11 +276,11 @@ anchorbolt-data/
 | balanced | 30 から、下限 10 | 1920 | 先に fps を下げる（30 → 20 → 15 → 10）。その後で幅を下げ、10 fps を保つ |
 | detail | 回線が運べるだけ | なし（window の px そのまま） | 幅は下げない。fps が下がるだけ。quality は 80 |
 
-speed と balanced の幅の上限は、mode の上限、browser の `w`、`serve --live-max-width` の一番小さい物です。detail は、どんなに遅くても window をそのままの大きさで送ります。守るのは venue の上限（3840）と、`--live-max-width` をはっきり指定した時のその値だけで、serve の既定の 1920 も browser の `w` も無視します。dashboard は今まで通り frame を stage に合わせて表示します。detail では `start` は upload の枠が空く時だけ capture するので、遅い回線で原寸の frame を撮っては捨てる事はありません（枠は2つ、POST は30秒まで待ちます）。mode は app ごとに1つで（見ている全員が同じ stream を見るので）、serve が「今の mode、選んだ人、時刻」を持ちます。最後に選んだ人が勝ち（`POST /api/live/<id>/view` に `mode`、`/view` と同じ login と確認）、bar には今の mode と選んだ人を出し、live が止まって（誰も見ていなくなって）10分たつと balanced に戻ります。serve は応答の `live.mode` で venue に渡し、detail のために `live.maxWidthSet`（`--live-max-width` を指定したか）と `live.serverMaxWidth`（browser の `w` を含まない `--live-max-width` の値）も付けます。poll の応答にも `X-Live-Mode`、`X-Live-Mode-By` を付けます。mode を知らない古い `start` は今まで通り `maxWidth` の中で動き、mode を送らない古い serve には、新しい `start` は今までの6段（640 px 以下は15 fps）で動きます。段の表は英語版を参照してください。無料版の serve は `--allow-commands` から `live` を外せば live を出しません。
+speed と balanced の幅の上限は、mode の上限、browser の `w`、`serve --live-max-width` の一番小さい物です。detail は、どんなに遅くても window をそのままの大きさで送ります。守るのは venue の上限（3840）と、`--live-max-width` をはっきり指定した時のその値だけで、serve の既定の 1920 も browser の `w` も無視します。dashboard は今まで通り frame を stage に合わせて表示します。detail では `start` は upload の枠が空く時だけ capture するので、遅い回線で原寸の frame を撮っては捨てる事はありません（枠は2つ、POST は30秒まで待ちます）。mode は app ごとに1つで（見ている全員が同じ stream を見るので）、serve が「今の mode、選んだ人、時刻」を持ちます。最後に選んだ人が勝ち（`POST /api/live/<id>/view` に `mode`、`/view` と同じ login と確認）、bar には今の mode と選んだ人を出し、live が止まって（誰も見ていなくなって）10分たつと balanced に戻ります。serve は応答の `live.mode` で venue に渡し、detail のために `live.maxWidthSet`（`--live-max-width` を指定したか）と `live.serverMaxWidth`（browser の `w` を含まない `--live-max-width` の値）も付けます。poll の応答にも `X-Live-Mode`、`X-Live-Mode-By` を付けます。段の表は英語版を参照してください。無料版の serve は `--allow-commands` から `live` を外せば live を出しません。
 
 **操作が無ければ止めます。** dashboard の上で操作（mouse の移動、click、key、scroll、touch）が `serve --live-idle-minutes`（既定5、1〜60）分無ければ、live を止めて「Paused after 5 min without input. Click to resume.」と出します。expand や fullscreen でも止めます。click で戻ります（mouse を動かすだけでは戻りません）。dashboard は上限を `/api/me`（`liveIdleSec`）で知ります。serve の側でも止めます：`/view`、stream、poll は `idle`（最後の操作から何秒か）を付け、上限を超えた browser は見ている人に数えません（live を求めた事にならず、幅の上限と focus からも外れ、開いている stream は閉じ、新しい stream と poll は `409`）。`idle` を送らない古い dashboard は今まで通り数えます。tab が隠れた時にすぐ止めるのは今まで通りです。
 
-**マウスの周りは等倍で送ります。** マウスがフレームの上にある間（見ているだけの時も、操作中も）、ダッシュボードは poll にその位置も付けます：`GET /api/live/<id>?fx=&fy=`（フレームの上の割合、0〜1）。サーバーはこれをブラウザごとに持ち、一番最近動いた人の位置を応答の `live.focus: {x, y}` に入れます。位置は、それを送った poll から1秒で消えます。poll 数回分なので、1回の取得が遅くても消えず、黙って消えたブラウザのための crop は1秒以内に止まります。`fx` の無い poll（マウスが外に出た）で、すぐに消えます。focus があり、app の `tc_get_screenshot` の schema に `crop` があり（TrussC #2002。`start` は app の起動ごとに1回 tools/list で確かめます）、フレームが縮められている（幅がウィンドウの `sourceWidth` より小さい）間は、毎回のキャプチャに `crop` を付けます：一辺 256 px（画像の px。point では 256 / dpiScale、dpiScale は直前の応答の値）の正方形を focus を中心に置き、ウィンドウからはみ出さないようにずらします。`cropQuality` は段の表の crop の quality です。app は同じフレームから2枚を返し、crop は同じ `POST /api/liveframe/<id>` で、フレームの JPEG の後ろに付けて送ります。中身は `X-Anchorbolt-Live-Crop`（`<crop の bytes>,<x>,<y>,<w>,<h>,<sourceWidth>,<sourceHeight>`、px）で伝えます。1回の POST にすると2枚がずれず、crop の bytes も段の上げ下げが測る転送時間に入るので、細い回線ではちゃんと段が下がります。サーバーは crop をそのフレームと組にして持ちます。`fx` の付いた poll には同じ応答で、フレームの JPEG の後ろに crop を付け、同じ形の `X-Live-Crop` を返します。ダッシュボードはそれを切り分けて、範囲 ×（表示の幅 / `sourceWidth`）の位置に重ねます。重ねた画像は pointer event を受けないので、click の位置は今まで通りです。マウスが外に出た時と、crop の無いフレームが来た時は消します。古い版との組み合わせ：これより前の `start` は `focus` を無視し、これより前のサーバーは focus を送らないので `start` は crop を取りません。#2002 より前の app は schema に `crop` が無く、`crop` に1枚しか返さない app には、再起動まで二度と付けません。
+**マウスの周りは等倍で送ります。** マウスがフレームの上にある間（見ているだけの時も、操作中も）、ダッシュボードは poll にその位置も付けます：`GET /api/live/<id>?fx=&fy=`（フレームの上の割合、0〜1）。サーバーはこれをブラウザごとに持ち、一番最近動いた人の位置を応答の `live.focus: {x, y}` に入れます。位置は、それを送った poll から1秒で消えます。poll 数回分なので、1回の取得が遅くても消えず、黙って消えたブラウザのための crop は1秒以内に止まります。`fx` の無い poll（マウスが外に出た）で、すぐに消えます。focus があり、app の `tc_get_screenshot` の schema に `crop` があり（TrussC #2002。`start` は app の起動ごとに1回 tools/list で確かめます）、フレームが縮められている（幅がウィンドウの `sourceWidth` より小さい）間は、毎回のキャプチャに `crop` を付けます：一辺 256 px（画像の px。point では 256 / dpiScale、dpiScale は直前の応答の値）の正方形を focus を中心に置き、ウィンドウからはみ出さないようにずらします。`cropQuality` は段の表の crop の quality です。app は同じフレームから2枚を返し、crop は同じ `POST /api/liveframe/<id>` で、フレームの JPEG の後ろに付けて送ります。中身は `X-Anchorbolt-Live-Crop`（`<crop の bytes>,<x>,<y>,<w>,<h>,<sourceWidth>,<sourceHeight>`、px）で伝えます。1回の POST にすると2枚がずれず、crop の bytes も段の上げ下げが測る転送時間に入るので、細い回線ではちゃんと段が下がります。サーバーは crop をそのフレームと組にして持ちます。`fx` の付いた poll には同じ応答で、フレームの JPEG の後ろに crop を付け、同じ形の `X-Live-Crop` を返します。ダッシュボードはそれを切り分けて、範囲 ×（表示の幅 / `sourceWidth`）の位置に重ねます。重ねた画像は pointer event を受けないので、click の位置は今まで通りです。マウスが外に出た時と、crop の無いフレームが来た時は消します。#2002 より前の app は schema に `crop` が無く、`crop` に1枚しか返さない app には、再起動まで二度と付けません。
 
 **画面の画像と `--no-screenshots`。** 画面を見せる経路——定期的なサムネイルとステータス画像の送信（`--thumb-interval`、デフォルト30秒）、ライブビュー、サーバーから中継されるスクリーンショット系ツール呼び出し（ダッシュボードの Screenshot ボタン、`app_call`）——はどれもアプリ内でピクセルを読むので、アプリの1フレームぶんのコストになることがあります。見に行くこと自体はデフォルトで許可されています。フレーム落ちが気になるインスタレーションは、自動送信を遅い `--thumb-interval`（例：3600）か `0` にすれば、必要なときには見に行けます。画像を送ってはいけないインスタレーションは `--no-screenshots`（設定では `noScreenshots`）で起動します：エージェントはサムネイルもステータス画像も送らず、live をストリームせず、中継された `tc_get_screenshot`、`tc_save_screenshot`、`tc_get_status_image`、`tc_get_stencil`、`tc_analyze_image`、`tc_start_recording` の呼び出しをアプリに届く前に断ります。それ以外のツールの中継結果でも、画像を含むものは送りません。エージェントはこのモードを `caps.screenshots: false` として伝えるので、ダッシュボードは Live／Screenshot ボタンを出さずカードに「sends no images」と表示し、フリートの `get_screenshot`／`list_screenshots` はエラーを返します。拒否そのものはエージェント側にあり、サーバー側はあくまで表示上の配慮です。
 
@@ -430,7 +430,7 @@ void tcApp::setup() {
 
 venue のマシンに remote desktop の tool がすでに入っていれば、アプリの詳細ビューにその ID を copy の button と、operator の手元の client を開く link つきで出します。AnchorBolt は remote desktop の server を持たず、自分では何にも接続しません。**検知して link を出すだけ**です。全部のプランで使えます。
 
-**検知（`start`）。** server が求めたときだけ動きます：serve は link を出している間（`--remote-desktop-links on`）、record の返事に `"remoteDesktop": true` を入れます。古い serve や link を off にした serve は求めないので、ID を受け取る事はなく、venue でも何も実行しません。`--no-disk` でも動きません（tool は自分の log を書くため。RustDesk は `--get-id` のたびに書く）。求められている間、専用の thread がすぐと10分ごとに調べます。監視のループや live view とは別で、main thread で取った環境変数の写しを使い、start の終了時に join します（実行中の tool は kill）。tool は OS ごとの決まった install 先を見てから `PATH` を探し、shell を通さずに直接実行します（Windows は job object、POSIX は専用の process group に入れるので、timeout で tool が起こした物も終わる）。timeout は5秒、出力は16 KB までしか読まず、それ以上書く tool は詰まって timeout で kill されます。start 自身の秘密（`ANCHORBOLT_*`、`TRUSSC_MCP_TOKEN`、大文字小文字を問わない）は環境変数から外して渡します。
+**検知（`start`）。** server が求めたときだけ動きます：serve は link を出している間（`--remote-desktop-links on`）、record の返事に `"remoteDesktop": true` を入れます。link を off にした serve は求めないので、ID を受け取る事はなく、venue でも何も実行しません。`--no-disk` でも動きません（tool は自分の log を書くため。RustDesk は `--get-id` のたびに書く）。求められている間、専用の thread がすぐと10分ごとに調べます。監視のループや live view とは別で、main thread で取った環境変数の写しを使い、start の終了時に join します（実行中の tool は kill）。tool は OS ごとの決まった install 先を見てから `PATH` を探し、shell を通さずに直接実行します（Windows は job object、POSIX は専用の process group に入れるので、timeout で tool が起こした物も終わる）。timeout は5秒、出力は16 KB までしか読まず、それ以上書く tool は詰まって timeout で kill されます。start 自身の秘密（`ANCHORBOLT_*`、`TRUSSC_MCP_TOKEN`、大文字小文字を問わない）は環境変数から外して渡します。
 
 | tool | 入っているかの判断 | ID の読み方 | 一緒に読む物 |
 |---|---|---|---|

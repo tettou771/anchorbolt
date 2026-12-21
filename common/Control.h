@@ -1,6 +1,8 @@
 #pragma once
 // The command channel between `anchorbolt start` (venue) and `anchorbolt
-// serve`, over plain HTTP (control protocol 1, anchorbolt 0.10.0).
+// serve`, over plain HTTP. Every request carries the protocol number and the
+// venue's version (Proto.h): the control poll in its JSON body, a live frame
+// in the X-Anchorbolt-Proto / X-Anchorbolt-Version headers.
 //
 // The venue polls POST /api/control/<id> (every 3 s, every 0.5 s while busy)
 // and, while a browser watches, POSTs live frames to /api/liveframe/<id>. The
@@ -12,9 +14,9 @@
 // (a random id per process): serve never hands a command delivered to one
 // run to another, so a restarted venue never runs a command twice.
 
-namespace control {
+#include "common/Proto.h"
 
-constexpr int kProto = 1;
+namespace control {
 
 // Live frame request headers (the body is the raw JPEG).
 inline const char* const kHdrRun   = "X-Anchorbolt-Run";
