@@ -475,8 +475,11 @@ bad_spool_thumb() {
         -H "X-Anchorbolt-Version: $VER" -H $'X-Anchorbolt-Spool: bad\xff\xfespool' -H "X-Anchorbolt-Seq: $1" \
         -H "X-Anchorbolt-At: $NOWMS" -H "X-Anchorbolt-Sent-At: $NOWMS" --data-binary $'\xff\xd8bad spool\xff\xd9'
 }
-expect "thumbnail, spool id not UTF-8" "$(bad_spool_thumb 1)" '^(200|4[0-9][0-9])$'
-expect "thumbnail, spool id not UTF-8, again" "$(bad_spool_thumb 2)" '^(200|4[0-9][0-9])$'
+expect "thumbnail, spool id not UTF-8" "$(bad_spool_thumb 1)" '^200$'
+expect "thumbnail, spool id not UTF-8, again" "$(bad_spool_thumb 2)" '^200$'
+expect "recpos.json still valid JSON" \
+    "$(python3 -I -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8")); print("ok")' \
+        "$DATA/apps/skew/recpos.json" 2>&1)" '^ok$'
 expect "records, spool id not UTF-8" "$(post_rec $'{"proto":0,"version":"'$VER$'","spool":"bad\xff\xfe","from":1,"sentAt":'$NOWMS',"records":[]}')" \
     ' 4[0-9][0-9]$'
 expect "serve still up" "$(curl -s -o /dev/null -w '%{http_code}' "$URL/")" '^200$'

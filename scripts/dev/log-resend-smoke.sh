@@ -8,7 +8,7 @@
 #   scripts/dev/log-resend-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# ports >= 18000. Needs python3, curl, jq. Takes about six minutes.
+# ports >= 18000. Needs python3, curl, jq. Takes about eight minutes.
 set -u
 
 BIN=${1:-}
@@ -333,17 +333,19 @@ grep -h 'server rejected app log batch' "$VLOG"/anchorbolt-*.log | head -1 | sed
 if [ "$N400" = 1 ]; then RESULTS+=("PASS h. the 400 said once"); log "PASS h. the 400 said once"
 else RESULTS+=("FAIL h. the 400 said $N400 times"); log "FAIL h. the 400 said $N400 times"; FAILS=$((FAILS + 1)); fi
 
+# The oversized line is bigger than any request the server took before (the
+# venue drops a line only then).
 log "i. 413 for log bodies over 3000 bytes: batches split, one oversized line dropped"
 proxy_mode 503     # build a backlog bigger than one full batch (500 lines)
 sleep 30
 python3 -I -c 'import glob, sys
 f = sorted(glob.glob(sys.argv[1] + "/app-*.log"))[-1]
-with open(f, "a") as o: o.write("drop-me " + "x" * 5000 + "\n")' "$VLOG"
+with open(f, "a") as o: o.write("drop-me " + "x" * 60000 + "\n")' "$VLOG"
 proxy_mode 413 3000
-sleep 20
+sleep 50           # a dropped line pauses the shipper for 60 s
 settle_and_check "i. 413: batches split, every line arrives"
 NSPLIT=$(grep -c 'server refused app log batch .* as too large (HTTP 413' "$T/start.log")
-NDROP=$(cat "$VLOG"/anchorbolt-*.log | grep -c 'server refused a single app log line of 50[0-9][0-9] bytes as too large')
+NDROP=$(cat "$VLOG"/anchorbolt-*.log | grep -c 'server refused a single app log line of 600[0-9][0-9] bytes as too large')
 grep -h 'app log .* as too large' "$T/start.log" | head -2 | sed 's/^/  venue: /'
 if [ "$NSPLIT" -ge 1 ] && [ "$NDROP" = 1 ]; then
     RESULTS+=("PASS i. split $NSPLIT times, the oversized line dropped once"); log "PASS i. split and drop said"
@@ -351,6 +353,24 @@ else
     RESULTS+=("FAIL i. splits $NSPLIT, drops $NDROP"); log "FAIL i. splits $NSPLIT, drops $NDROP"; FAILS=$((FAILS + 1))
 fi
 proxy_mode pass
+sleep 5
+
+log "j. 413 for every log body for 15 s (a proxy that refuses even one line): nothing dropped"
+SUP0=$(cat "$VLOG"/anchorbolt-*.log | wc -l)
+proxy_mode 413 0
+sleep 15
+SUP1=$(cat "$VLOG"/anchorbolt-*.log | wc -l)
+proxy_mode pass
+sleep 62           # kept lines go again 60 s after the refusal
+settle_and_check "j. 413 on every body: no lines lost"
+NDROPJ=$(cat "$VLOG"/anchorbolt-*.log "$T/start.log" | grep -c 'server refused a single .* log line .*HTTP 413' )
+grep -h 'rejected app log batch .*HTTP 413' "$VLOG"/anchorbolt-*.log | head -1 | sed 's/^/  venue: /'
+echo "  supervisor log grew by $((SUP1 - SUP0)) lines during the 15 s; drop notes since i: $((NDROPJ - 2 * NDROP))"
+if [ $((SUP1 - SUP0)) -le 5 ] && [ "$NDROPJ" = $((2 * NDROP)) ]; then
+    RESULTS+=("PASS j. nothing dropped, supervisor log quiet"); log "PASS j. nothing dropped, supervisor log quiet"
+else
+    RESULTS+=("FAIL j. supervisor log +$((SUP1 - SUP0)), drop notes $NDROPJ"); log "FAIL j"; FAILS=$((FAILS + 1))
+fi
 
 # f. Protocol checks with curl against a second app id ("logcheck").
 log "f. proto 0 at this version only; chained batches"
