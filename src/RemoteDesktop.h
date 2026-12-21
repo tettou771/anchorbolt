@@ -61,6 +61,12 @@ struct Env {
 #endif
     // Set to end a scan early: a running tool is killed at once.
     const std::atomic<bool>* stop = nullptr;
+    // The tools' working directory: a private temp dir that scan() creates
+    // and removes again, never start's own cwd (RustDesk's --get-id writes
+    // get-id\rustdesk_r*.log into its cwd on Windows when it finds no
+    // config dir). Set by the caller; when it is empty or cannot be created,
+    // no tool is run.
+    std::filesystem::path workDir;
 };
 
 // Take the snapshot (call on the main thread).
@@ -68,7 +74,9 @@ Env snapshotEnv();
 
 // Look for the tools and read their IDs. Blocks for at most a few seconds
 // per tool (each command has a short timeout and an output cap); run it off
-// the supervision loop. Returns the report (already sanitized).
+// the supervision loop. Each tool runs in env.workDir, which is created for
+// the scan and removed with whatever the tools left in it. Returns the
+// report (already sanitized).
 tc::Json scan(const Env& env);
 
 } // namespace rdesk

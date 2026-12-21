@@ -216,10 +216,15 @@ async def control(sid, tok, kind):
         await asyncio.sleep(max(0.0, (0.0 if results else wait) - (time.monotonic() - t)))
 
 async def browser(sid):
+    # Polls before the venue's first frame get 404, and httplib closes the
+    # connection after an error reply; those count apart ("browser-wait") so
+    # check c only judges polls once frames flow.
     b = Client()
+    waiting = True
     while el() < 30:
         t = time.monotonic()
-        await b.req("browser-live", "GET", "/api/live/" + sid)
+        status, _, _ = await b.req("browser-wait" if waiting else "browser-live", "GET", "/api/live/" + sid)
+        if status == 200: waiting = False
         await asyncio.sleep(max(0.0, 0.11 - (time.monotonic() - t)))
 
 def command(sid):
@@ -296,7 +301,7 @@ for n in ("heartbeat", "log", "thumb", "control"):
     v = g(n)
     chk(v["n"] > 0 and v["close"] == v["n"], "b. idle %s replies say close (%d of %d)" % (n, v["close"], v["n"]))
 bl = g("browser-live")
-chk(bl["n"] >= 30 and bl["reused"] >= bl["n"] - 25,
+chk(bl["n"] >= 30 and bl["reused"] >= bl["n"] - 3,
     "c. the browser's live polls reuse their connection (%d polls, %d connections)" % (bl["n"], bl["new"]))
 lf, cl = g("liveframe"), g("control-live")
 # httplib ends a connection after 100 requests (keep-alive max count): a

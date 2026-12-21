@@ -753,6 +753,8 @@ Crop quality is 80 down to 640 px, 65 at 480 and 55 at 320. Each mode keeps
 its own step for the `start` run: a later stream, or switching back to a
 mode, resumes at the step it had.
 
+Build exhibit apps on TrussC 6014792e5 or later: older builds spend much more CPU on captures slightly below the native width.
+
 The frame rate is the target (the server's `live.fps`; in speed no more
 than the app's fps, but at least 10, as an event-driven or idle app reports
 1–2 fps, and the full rate while someone drives the app) or the step's cap, whichever is lower. serve asks for 30
@@ -775,7 +777,10 @@ is the POST time minus the round trip (the quickest request of the last 5 s,
 control polls included), so a far server alone does not lower the step, and
 an app that captures slowly does not either. Each change goes to the venue's
 log (`live view: step 2 -> 3 (balanced, 1920 px, quality 75, 10 fps): ...`;
-a mode change as `live view: mode balanced -> detail, step 0 (...)`).
+a mode change as `live view: mode balanced -> detail, step 0 (...)`). The
+width there is what the app sends: `2560 px native` when that is the
+window's own size (detail on a 2560 px window), and `<= 3840 px` while no
+capture of this app launch has said the window's size yet.
 Versions mix: a server before this asks for 10 fps and gets 10; a 0.10.0
 venue (no ladder, no step header) is asked for 10 as before; a later 0.10.x
 venue takes the 30 it is asked for as 15 at its small steps.
@@ -795,9 +800,18 @@ after 20 fetches in a row that one step wider would still download in under
 100 ms. Never under 320. With several browsers watching, the server sends the
 smallest `w`; a browser's `w` lapses 5 s after it last said it (a stream keeps
 it). The status line shows how and what comes (`streaming · 960 px · 30 fps`,
-or `polling · ...`; details on hover). Clicks are mapped with
-the app's window size from health, not the frame size, so they land in the
-same place at any step. A 0.10.0 agent ignores `maxWidth` and keeps
+or `polling · ...`; details on hover). Clicks are mapped to the app's window
+in points, not to the frame's px, so they land in the same place at any step
+and display scale (a 1924 px frame of a 1539 pt window at 125 %). The window
+comes with each frame: the venue sends it with the frame
+(`X-Anchorbolt-Live-Window: <width>,<height>,<dpiScale>`, points and px per
+point), from the capture's own `sourceWidth` / `dpiScale` first (right for
+that very frame, also right after an app restart, before health has a size),
+else from health; serve passes it on as `X-Live-Window` on the poll and
+`window: {width, height, dpiScale}` in the stream's record header. The
+dashboard maps with the frame's window, else health's; when neither is known
+(an older venue right after the app restarted) it sends no click and shows
+"waiting for the app" for a moment instead of guessing from the frame's px. A 0.10.0 agent ignores `maxWidth` and keeps
 streaming at the fixed `width`/`quality` the reply still carries (960 px,
 60).
 
@@ -875,7 +889,9 @@ Toggling **control** maps browser pointer/keyboard events onto the app: clicks
 and drags become `tc_mouse_*`, keystrokes become `tc_key_press` (sokol
 keycodes), and hover is forwarded throttled to ~20/s so hover-reactive
 installations respond without flooding the channel. Coordinates scale by the
-app's real window size (from health), not the downscaled frame.
+app's real window size in points (the frame's window record, else health;
+see "Frame size follows the connection"), not the downscaled frame; with
+neither known, nothing is sent.
 
 Control requires the operator role (server side) and an app that opted into
 input injection with `mcp::setToolLevel(mcp::ToolLevel::Control)` — that is the whole gate,
@@ -1102,7 +1118,11 @@ running tool is killed). Each tool is looked for at its known install paths
 for the OS, then on `PATH`; it is run directly (no shell; on Windows in a job
 object, on POSIX in its own process group, so a timeout also ends what it
 started), with a 5 s timeout, and at most 16 KB of its output read — a tool
-that writes more blocks and is killed at the timeout. Start's own secrets
+that writes more blocks and is killed at the timeout. Its working directory
+is a private temp dir, `<state dir>/<id>/tmp/rd-scan-<pid>`, made for each
+scan and removed after it with whatever the tools left there, never start's
+own cwd: RustDesk's `--get-id` on Windows writes `get-id\rustdesk_r*.log`
+into its cwd when it finds no config dir. Without that dir no tool is run. Start's own secrets
 (`ANCHORBOLT_*`, `TRUSSC_MCP_TOKEN`, any case) are not in its environment.
 
 | tool | installed when | ID from | also read |

@@ -192,16 +192,25 @@ class RdScanner {
 public:
     // ANCHORBOLT_TEST_RD_INTERVAL_SEC replaces the 10 minutes: a TEST HOOK ONLY.
     // The environment is copied here, on the main thread (see rdesk::Env).
-    RdScanner() : env_(rdesk::snapshotEnv()) {
+    // workDir: the tools' private cwd (each scan creates and removes it).
+    explicit RdScanner(const fs::path& workDir) : env_(rdesk::snapshotEnv()) {
         const char* v = getenv("ANCHORBOLT_TEST_RD_INTERVAL_SEC");
         int n = v && *v ? atoi(v) : 0;
         intervalSec_ = n > 0 ? n : 600;
         env_.stop = &stop_;
+        env_.workDir = workDir;
         thread_ = thread([this] { run(); });
     }
     ~RdScanner() {
         stop_ = true;
         if (thread_.joinable()) thread_.join();
+        // A scan ended early may have left its dir; the parent goes too
+        // when nothing else is in it.
+        error_code ec;
+        if (!env_.workDir.empty()) {
+            fs::remove_all(env_.workDir, ec);
+            fs::remove(env_.workDir.parent_path(), ec);
+        }
     }
     // The report to send now, if any (called per heartbeat).
     optional<Json> due() {
@@ -858,7 +867,7 @@ void startUpdateJob(const StartOptions& opt) {
 #endif
             if (code != 0) {
                 string fmsg = "update FAILED (exit " + to_string(code) + "): " + cmd +
-                              " — app keeps running on the old binary";
+                              " - app keeps running on the old binary";
                 eventLog("[update] " + fmsg);
                 if (auto n = g_notifier) n->notify("update", fmsg);
                 ok = false;
@@ -3176,6 +3185,15 @@ inline LiveMode parseLiveMode(const Json& live) {
     return LiveMode::Balanced;
 }
 
+// A frame width as the log says it: what the app sends for `want` (it never
+// scales up, so the window's px width, nativePx, at most; "native" then),
+// or "<= want" while the window's size is not known (nativePx 0).
+string liveWidthText(int want, int nativePx) {
+    if (nativePx <= 0) return "<= " + to_string(want) + " px";
+    int w = min(want, nativePx);
+    return to_string(w) + (w == nativePx ? " px native" : " px");
+}
+
 // The live view's step ladder: frame width, JPEG quality and frame rate cap,
 // picked from the venue's own upload measurements (a browser's limit arrives
 // separately, as the server's live.maxWidth, and caps every step's width).
@@ -3194,6 +3212,9 @@ inline LiveMode parseLiveMode(const Json& live) {
 //           15 (start), 10 fps; 4 1280 70 · 5 960 60 · 6 640 55 · 7 480 50 ·
 //           8 320 45, all at 10 fps
 //   detail  one step: the cap, quality 80, crop quality 80, 30 fps at most
+//
+// `native` below is the window's px width (0 = not known), for the log
+// lines only (liveWidthText).
 //
 // The frame rate is the target (the server's live.fps; in speed also the
 // app's fps when lower) or the step's cap, whichever is lower (an older server
@@ -3240,7 +3261,7 @@ public:
 
     // Another mode: back to the step it had in this run. Returns a log line
     // when the mode changed, else "".
-    string setMode(LiveMode m, Clock::time_point now, int target, int cap) {
+    string setMode(LiveMode m, Clock::time_point now, int target, int cap, int native) {
         if (m == mode_) return "";
         saved_[(int)mode_] = step_;
         LiveMode from = mode_;
@@ -3248,7 +3269,7 @@ public:
         step_ = saved_[(int)m];
         restart(now);
         return "live view: mode " + string(liveModeName(from)) + " -> " + liveModeName(m) + ", step " +
-               to_string(step_) + " (" + to_string(width(cap)) + " px, quality " + to_string(quality()) +
+               to_string(step_) + " (" + liveWidthText(width(cap), native) + ", quality " + to_string(quality()) +
                ", " + to_string(fps(target)) + " fps)";
     }
 
@@ -3275,7 +3296,7 @@ public:
 
     // Called often; decides once a second. target = the target fps (above).
     // Returns a log line when the step changed, else "".
-    string tick(Clock::time_point now, int target, int cap) {
+    string tick(Clock::time_point now, int target, int cap, int native) {
         double secs = chrono::duration<double>(now - winStart_).count();
         if (secs < 1.0) return "";
         while (!mins_.empty() && now - mins_.front().first > kFloorWindow) mins_.pop_front();
@@ -3330,7 +3351,7 @@ public:
         if (to == step_) return "";
         string line = "live view: step " + to_string(step_) + " -> " + to_string(to) + " (" +
                       (mode_ == LiveMode::Legacy ? "" : string(liveModeName(mode_)) + ", ") +
-                      to_string(width(to, cap)) + " px, quality " + to_string(table().steps[to].quality) +
+                      liveWidthText(width(to, cap), native) + ", quality " + to_string(table().steps[to].quality) +
                       ", " + to_string(fps(to, target)) + " fps): " + why;
         step_ = to;
         restart(now);
@@ -3725,7 +3746,7 @@ private:
                 liveServerMaxW = (int)std::clamp<int64_t>(jsafe::i64(l, "serverMaxWidth", liveMaxWidth),
                                                           control::kLiveMinWidth, control::kLiveMaxWidthLimit);
                 {
-                    string m = ladder.setMode(liveModeWant, now, liveTarget(), liveCap());
+                    string m = ladder.setMode(liveModeWant, now, liveTarget(), liveCap(), liveNativePx());
                     if (!m.empty()) logNotice("anchorbolt") << m;
                 }
                 liveWantNs = nowNs();
@@ -3849,7 +3870,7 @@ private:
                     startUpdateJob(opt);
                     reply["ok"] = true;
                     reply["result"] = {{"message",
-                        "update started — progress streams into the log; the app restarts only if the build succeeds"}};
+                        "update started - progress streams into the log; the app restarts only if the build succeeds"}};
                 }
             } else if (action == "rollback") {
                 fs::path prev = opt.runPath + ".prev";
@@ -3961,7 +3982,7 @@ private:
                      (ladder.mode() == LiveMode::Legacy ? string() : string(liveModeName(ladder.mode())) + ", ") +
                      "fps " + to_string(ladder.fps(liveTarget())) +
                      ", step " + to_string(ladder.step()) +
-                     ": width " + to_string(ladder.width(liveCap())) +
+                     ": width " + liveWidthText(ladder.width(liveCap()), liveNativePx()) +
                      ", quality " + to_string(ladder.quality()) +
                      "; max width " + to_string(liveCap()) + ")");
             logNotice("anchorbolt") << "live stream started";
@@ -4039,14 +4060,7 @@ private:
             bool check = false;
             {
                 lock_guard<mutex> lock(mu);
-                if (cropLaunch != launch) {
-                    cropLaunch = launch;
-                    cropAble = -1;
-                    cropCheckAt = {};
-                    cropChecking = false;
-                    shotSrcW = shotSrcH = 0;
-                    shotDpi = 0;
-                }
+                syncLaunch();
                 if (!liveFocus) return false;
                 check = cropAble < 0 && !cropChecking && chrono::steady_clock::now() >= cropCheckAt;
                 if (check) cropChecking = true;
@@ -4086,6 +4100,22 @@ private:
             return true;
         }
 
+        // A new app launch (mu held): what the last one's captures said
+        // about its window and crops is forgotten.
+        void syncLaunch() {
+            uint64_t launch = g_appLaunch;
+            if (cropLaunch == launch) return;
+            cropLaunch = launch;
+            cropAble = -1;
+            cropCheckAt = {};
+            cropChecking = false;
+            shotSrcW = shotSrcH = 0;
+            shotDpi = 0;
+        }
+        // The window's px width for this launch (mu held; 0 = no capture
+        // has said yet), for the log lines.
+        int liveNativePx() const { return cropLaunch == g_appLaunch ? shotSrcW : 0; }
+
         // What a capture's reply tells about the window (mu held). An app
         // that answered a `crop` with one image ignores it (TrussC before
         // #2002 does not check arguments): no crops until it restarts.
@@ -4104,6 +4134,27 @@ private:
                 logNotice("anchorbolt") << "live view: the app returned one image for a crop (it ignores"
                                            " crop): no full-resolution crops until it restarts";
             }
+        }
+
+        // kHdrWindow for a frame (mu held, after tookShot): the window in
+        // points and its dpiScale. The capture's own px size over its
+        // dpiScale first (it is this very frame's window), else the app's
+        // health (points; dpiScale from an earlier capture, 0 = not known).
+        // "" when neither says: the dashboard then waits for health.
+        string windowHdr(const livecrop::Shot& shot) const {
+            double dpi = shot.dpiScale > 0 ? shot.dpiScale : shotDpi;
+            long w = 0, h = 0;
+            if (shot.sourceWidth > 0 && shot.sourceHeight > 0 && dpi > 0) {
+                w = lround(shot.sourceWidth / dpi);
+                h = lround(shot.sourceHeight / dpi);
+            } else if (g_appWinW > 0 && g_appWinH > 0) {
+                w = g_appWinW;
+                h = g_appWinH;
+            }
+            if (w <= 0 || h <= 0) return "";
+            char buf[96];
+            snprintf(buf, sizeof buf, "%ld,%ld,%.4g", w, h, dpi);
+            return buf;
         }
 
         // One capture to make: its number (call order) and the step's settings.
@@ -4167,7 +4218,7 @@ private:
                         // full-size frames that are then dropped.
                         bool room = !detail || (pendingFrame.empty() && caps.inflight + uploading < uploadSlots);
                         if (caps.inflight < limit && room) issue();
-                        change = ladder.tick(now, liveTarget(), liveCap());
+                        change = ladder.tick(now, liveTarget(), liveCap(), liveNativePx());
                         fps = ladder.fps(liveTarget());
                         // Enough upload slots to keep a frame per interval
                         // going over the round trip, plus one. Detail's large
@@ -4206,6 +4257,7 @@ private:
                 pendingFrame.clear();
                 pendingCrop.clear();
                 pendingCropHdr.clear();
+                pendingWindowHdr.clear();
                 reason = stopping ? "shutdown" : liveStopReason;
             }
             eventLog("live stream stopped (" + reason + ")");
@@ -4263,6 +4315,7 @@ private:
                                              to_string(shot->h) + "," + to_string(shot->cropSourceWidth) +
                                              "," + to_string(shot->cropSourceHeight);
                         }
+                        pendingWindowHdr = windowHdr(*shot);
                         pendingNo = ++frameNo;
                         pendingStep = t.step;
                         cv.notify_all();
@@ -4303,6 +4356,8 @@ private:
                 jpg += pendingCrop;
                 cropHdr.swap(pendingCropHdr);
                 pendingCrop.clear();
+                string windowH;
+                windowH.swap(pendingWindowHdr);
                 uint64_t no = pendingNo;
                 int step = pendingStep;
                 // A detail frame is the window's own size: give it time on a
@@ -4318,6 +4373,7 @@ private:
                 if (!opt.token.empty()) cli.setBearerToken(opt.token);
                 cli.addHeader(control::kHdrRun, run);
                 if (!cropHdr.empty()) cli.addHeader(control::kHdrCrop, cropHdr);
+                if (!windowH.empty()) cli.addHeader(control::kHdrWindow, windowH);
                 cli.addHeader(control::kHdrFrame, to_string(no));
                 cli.addHeader(control::kHdrStep, to_string(step));
                 cli.addHeader(control::kHdrUptime, to_string(machineUptimeSec()));
@@ -4379,6 +4435,7 @@ private:
         string pendingFrame;       // newest captured frame waiting for a slot
         string pendingCrop;        // ...its crop ("" = none)
         string pendingCropHdr;     // ...and the crop's kHdrCrop value
+        string pendingWindowHdr;   // ...and its kHdrWindow value ("" = not known)
         uint64_t pendingNo = 0, frameNo = 0;
         int pendingStep = 0;       // ...and the step it was taken at
         int uploading = 0;         // upload slots with a frame in flight
@@ -4565,7 +4622,7 @@ bool loadConfig(const fs::path& path, StartOptions& opt) {
         return false;
     }
     if (c.contains("token")) {
-        cerr << "anchorbolt start: config contains a 'token' key — refusing to read it.\n"
+        cerr << "anchorbolt start: config contains a 'token' key - refusing to read it.\n"
              << "Configs end up in git; put the token in a separate file and point\n"
              << "'tokenFile' at it (or use the ANCHORBOLT_TOKEN env var)." << endl;
     }
@@ -4819,7 +4876,7 @@ bool promptOnboard(StartOptions& opt, const string& intro = "") {
                 logNotice("anchorbolt") << "paired as '" << opt.appId << "'";
                 return true;
             }
-            cerr << "  " << err << " — try again" << endl;
+            cerr << "  " << err << " - try again" << endl;
         } else {
             opt.token = line;   // whoami validates it and resolves the id next
             return true;
@@ -5581,7 +5638,7 @@ int cmdStart(const vector<string>& args) {
             resolvedId = true;
         } else if (sysutil::stdinIsTty()) {
             if (!promptOnboard(opt, mismatchMsg)) {
-                cerr << "  cancelled — the identity for " << saved.serverUrl
+                cerr << "  cancelled - the identity for " << saved.serverUrl
                      << " was kept." << endl;
                 return 1;
             }
@@ -5790,7 +5847,16 @@ int cmdStart(const vector<string>& args) {
     // and not with --no-disk (the tools write logs of their own, e.g.
     // RustDesk on every --get-id).
     unique_ptr<RdScanner> rdScanner;
-    if (push && !opt.noDisk) rdScanner = make_unique<RdScanner>();
+    if (push && !opt.noDisk) {
+        // The tools run in <state>/<id>/tmp/rd-scan-<pid> (a tool may write
+        // logs into its cwd), never in start's own cwd.
+#ifdef _WIN32
+        const string pid = to_string(GetCurrentProcessId());
+#else
+        const string pid = to_string(getpid());
+#endif
+        rdScanner = make_unique<RdScanner>(datadir::stateBase() / opt.appId / "tmp" / ("rd-scan-" + pid));
+    }
     int restarts = 0;
     while (!g_stop) {
         // The app's log for this run (a daily file, or none with --no-disk).
@@ -6179,7 +6245,7 @@ int cmdStart(const vector<string>& args) {
         if (!g_stop) {
             fireEvent("restart", restartReason.empty()
                 ? "restarting (#" + to_string(restarts) + ")"
-                : restartReason + " — restarting (#" + to_string(restarts) + ")");
+                : restartReason + " - restarting (#" + to_string(restarts) + ")");
         }
     }
 

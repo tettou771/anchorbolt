@@ -24,6 +24,11 @@
 #      that never says idle (an older dashboard) still counts; /api/me says
 #      the limit (test hook: seconds)
 #   f. --live-idle-minutes: 1 and 60 accepted, 0, 61 and garbage refused
+#   h. the window size: the log says what the app sends (detail on a 2560
+#      px window: "2560 px native"). The window in points rides with each frame (poll
+#      X-Live-Window, the stream's "window"): from health, from the
+#      capture's own metadata when health has no size yet (1924 px at 1.25
+#      -> 1539 pt), and not at all when neither says
 #   g. (with the previous anchorbolt binary as the second argument) an older
 #      serve sends no mode: the venue keeps the six-step ladder with 15 fps
 #      at the small steps; an older venue against this serve in detail
@@ -101,8 +106,10 @@ trap 'exit 130' INT TERM
 # w<width> q<quality>". $T/appmode (JSON, read per request): src [w, h] the
 # window in px (default [2560, 1440]), fps the app's frame rate in health
 # (default 60), delay ms a screenshot takes (default 0; calls at once each
-# take that long, like a real app's capture pipeline). Each screenshot call
-# goes to $APP_SHOTS.
+# take that long, like a real app's capture pipeline), dpi the screenshot's
+# dpiScale (default 2), srcmeta true: the screenshot also says sourceWidth /
+# sourceHeight, nosize true: health says no width / height. Each screenshot
+# call goes to $APP_SHOTS.
 cat > "$T/app/smokeapp" <<'EOF'
 #!/usr/bin/env -S python3 -I
 import base64, http.server, json, os, time
@@ -117,20 +124,22 @@ def mode():
     except Exception:
         m = {}
     src = m.get("src", [2560, 1440])
-    return int(src[0]), int(src[1]), float(m.get("fps", 60)), float(m.get("delay", 0))
+    return int(src[0]), int(src[1]), float(m.get("fps", 60)), float(m.get("delay", 0)), m
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         m, p = req.get("method"), req.get("params", {})
         name, args = p.get("name"), p.get("arguments", {})
-        SRC_W, SRC_H, FPS, DELAY = mode()
+        SRC_W, SRC_H, FPS, DELAY, M = mode()
         if m == "tools/list":
             res = {"tools": [{"name": n, "inputSchema": {"type": "object", "properties": {}}} for n in TOOLS]}
         elif name == "tc_get_health":
-            res = {"content": [{"type": "text", "text": json.dumps(
-                {"pid": os.getpid(), "fps": FPS, "width": SRC_W // 2, "height": SRC_H // 2,
-                 "uptimeSec": time.time() - t0, "toolLevel": "Control"})}]}
+            hl = {"pid": os.getpid(), "fps": FPS, "width": SRC_W // 2, "height": SRC_H // 2,
+                  "uptimeSec": time.time() - t0, "toolLevel": "Control"}
+            if M.get("nosize"):
+                del hl["width"], hl["height"]
+            res = {"content": [{"type": "text", "text": json.dumps(hl)}]}
         elif name == "tc_get_screenshot":
             t_in = time.time()
             time.sleep(DELAY / 1000.0)
@@ -140,8 +149,11 @@ class H(http.server.BaseHTTPRequestHandler):
             q = int(args.get("quality", 75))
             tag = "shot %d %f w%d q%d " % (shot[0], time.time(), w, q)
             jpg = b"\xff\xd8" + tag.encode() + os.urandom(w * h * q // 780) + b"\xff\xd9"
+            meta = {"width": w, "height": h, "dpiScale": M.get("dpi", 2)}
+            if M.get("srcmeta"):
+                meta.update(sourceWidth=SRC_W, sourceHeight=SRC_H)
             content = [{"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(jpg).decode()},
-                       {"type": "text", "text": json.dumps({"width": w, "height": h, "dpiScale": 2})}]
+                       {"type": "text", "text": json.dumps(meta)}]
             with open(os.environ["APP_SHOTS"], "a") as f:
                 f.write(json.dumps({"n": shot[0], "w": w, "q": q, "in": t_in, "out": time.time()}) + "\n")
             res = {"content": content}
@@ -320,7 +332,7 @@ in_flight() {
 step_mark() { STEP_BASE=$(grep -c 'live view: step' "$T/start.log"); }
 steps() {
     grep 'live view: step' "$T/start.log" | tail -n +$((STEP_BASE + 1)) |
-        sed -E 's/.*step ([0-9]+) -> ([0-9]+) \((.*, )?([0-9]+) px, quality [0-9]+, ([0-9]+) fps\).*/\1 \2 \4 \5/'
+        sed -E 's/.*step ([0-9]+) -> ([0-9]+) \((.*, )?(<= )?([0-9]+) px( native)?, quality [0-9]+, ([0-9]+) fps\).*/\1 \2 \5 \7/'
 }
 wait_steps() {  # $1 = awk condition on the last step line, $2 = seconds
     for _ in $(seq $(($2 * 5))); do
@@ -345,16 +357,17 @@ port, query, secs = int(sys.argv[1]), sys.argv[2], float(sys.argv[3])
 c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
 c.request("GET", "/api/live/smoke/stream?" + query)
 r = c.getresponse()
-n, t0 = 0, time.time()
+n, t0, win = 0, time.time(), None
 try:
     while r.status == 200 and time.time() - t0 < secs:
         k = struct.unpack(">I", r.read(4))[0]
         h = json.loads(r.read(k))
         r.read(h["frame"] + (h["crop"]["bytes"] if "crop" in h else 0))
+        win = h.get("window")
         n += 1
 except Exception:
     pass
-print(json.dumps({"status": r.status, "n": n, "ended": round(time.time(), 2)}))
+print(json.dumps({"status": r.status, "n": n, "ended": round(time.time(), 2), "window": win}))
 PY
 stream() { python3 -I "$T/stream.py" "$PORT" "$@"; }
 
@@ -548,6 +561,40 @@ check "--live-max-width 2560: balanced stays within 1920 (got $(frame_w))" [ "$(
 set_mode speed
 wait_w 1280 30
 check "--live-max-width 2560: speed stays within 1280 (got $(frame_w))" [ "$(frame_w)" = 1280 ]
+unwatch "$W"
+stop_venue
+stop_serve
+
+log "h. the window size"
+win_hdr() { curl -s -o /dev/null -D - "$URL/api/live/smoke?v=probe" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-window" {print $2}'; }
+wait_win() {  # $1 = X-Live-Window value ("" = none), $2 = seconds
+    for _ in $(seq $(($2 * 5))); do [ "$(win_hdr)" = "$1" ] && return 0; sleep 0.2; done
+    return 1
+}
+appmode '{}'
+start_serve "$BIN"
+start_venue
+watch_live h1 "idle=0"; W=$WATCH
+wait_w 1920 15
+ML=$(grep -c 'live view: mode' "$T/start.log")
+set_mode detail
+wait_w 2560 15
+check "detail: the window's own 2560 px (got $(frame_w))" [ "$(frame_w)" = 2560 ]
+check "...and the log says the native width ($(grep 'live view: mode' "$T/start.log" | tail -1 | sed 's/.*live view/live view/'))" \
+    eval 'grep "live view: mode" "$T/start.log" | tail -n +$((ML + 1)) | grep -q "detail, step 0 (2560 px native, "'
+wait_win "1280,720,2" 10
+check "poll: X-Live-Window from health, points (got $(win_hdr))" [ "$(win_hdr)" = "1280,720,2" ]
+stream "w=1920&v=h2&idle=0" 3 > "$T/h2.json"
+check "stream: the record header's window ($(jq -c .window "$T/h2.json"))" \
+    jq -e '.window == {"width": 1280, "height": 720, "dpiScale": 2}' "$T/h2.json" > /dev/null
+appmode '{"src": [1924, 1082], "dpi": 1.25, "srcmeta": true, "nosize": true}'
+wait_win "1539,866,1.25" 15
+check "no size in health: from the capture's own px / dpiScale, 1924 px at 1.25 -> 1539 pt (got $(win_hdr))" \
+    [ "$(win_hdr)" = "1539,866,1.25" ]
+appmode '{"src": [1924, 1082], "dpi": 1.25, "nosize": true}'
+wait_win "" 15
+check "neither says: no X-Live-Window (got '$(win_hdr)')" [ -z "$(win_hdr)" ]
+appmode '{}'
 unwatch "$W"
 stop_venue
 stop_serve

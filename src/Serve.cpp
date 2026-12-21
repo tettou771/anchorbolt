@@ -26,7 +26,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -168,6 +171,12 @@ struct AppState {
     // its "<x>,<y>,<w>,<h>,<sourceWidth>,<sourceHeight>" in px.
     shared_ptr<const vector<unsigned char>> liveCrop;   // null = none
     string liveCropRect;
+    // The app's window for liveFrame, as the venue said it (kHdrWindow):
+    // size in points and dpiScale (0 = not said). The dashboard maps clicks
+    // with it, so a frame right after an app restart (no health size yet)
+    // maps right too.
+    int      liveWinW = 0, liveWinH = 0;                // points (0 = not said)
+    double   liveWinDpi = 0;
     // Where each browser's mouse is over the frame (?fx=&fy=), by viewer;
     // the one that moved last is the venue's live.focus. w: that
     // browser's shown frame width in device px (&fw=, 0 = not said).
@@ -1955,7 +1964,7 @@ void codeGuardFail() {
     }
     if (++g_codeFails == kCodeFailLimit) {
         logWarning("anchorbolt") << "code brute-force guard tripped: " << kCodeFailLimit
-                                 << " failed redemptions — locking all codes for 10 min";
+                                 << " failed redemptions - locking all codes for 10 min";
     }
 }
 
@@ -2342,6 +2351,13 @@ bool appSendsNoImages(const string& id) {
     return sendsNoImages(it->second);
 }
 
+// X-Live-Window's value: "<width>,<height>,<dpiScale>" (points; px per point).
+string liveWindowText(double w, double h, double dpi) {
+    char buf[96];
+    snprintf(buf, sizeof buf, "%g,%g,%g", w, h, dpi);
+    return buf;
+}
+
 // What a browser says about its live view (GET /api/live, the stream's
 // query, POST /api/live/<id>/view): the widest frame it wants, who it is,
 // and where its mouse is over the frame.
@@ -2612,7 +2628,7 @@ Json enqueueApproval(const fs::path& dataDir, Approval a) {
     serveNotify(dataDir, a.app, "approval",
                 (a.action == "call" ? "call " + a.tool : a.action) +
                 " requested by " + a.requestedBy + " (" + id +
-                ") — approve on the dashboard or `anchorbolt approvals`");
+                ") - approve on the dashboard or `anchorbolt approvals`");
     for (int i = 0; i < 40 && !g_stop; i++) {
         this_thread::sleep_for(chrono::milliseconds(500));
         lock_guard<mutex> lock(g_approvalsMutex);
@@ -2724,7 +2740,7 @@ Json fleetToolsList() {
              {"lines", {{"type", "integer"}, {"description", "Line count (default 50)"}}}},
         Json::array({"app"})));
     tools.push_back(tool("get_events",
-        "Recent supervisor/app events for an app (restart/up/down/update/stop/alert) from the event store, newest first — the same list the dashboard shows.",
+        "Recent supervisor/app events for an app (restart/up/down/update/stop/alert) from the event store, newest first - the same list the dashboard shows.",
         Json{{"app", appArg["app"]},
              {"limit", {{"type", "integer"}, {"description", "Max events (default 50)"}}}},
         Json::array({"app"})));
@@ -2745,13 +2761,13 @@ Json fleetToolsList() {
         Json::array({"app"})));
     tools.push_back(tool("restart_app",
         "Restart the app via its supervisor (operator role). The venue takes at most one remote restart "
-        "per 60 s. Mutating: queues for human approval — "
+        "per 60 s. Mutating: queues for human approval - "
         "the call waits ~20s for a decision, then returns a pending ticket to poll with get_approval.",
         Json{{"app", appArg["app"]}}, Json::array({"app"})));
     tools.push_back(tool("reboot_machine",
         "Reboot the venue machine the app runs on (operator role). The venue refuses unless autostart "
         "is set up for the app (so it comes back) and it was not started with --deny-reboot. Mutating: "
-        "queues for human approval — the call waits ~20s for a decision, then returns a pending ticket "
+        "queues for human approval - the call waits ~20s for a decision, then returns a pending ticket "
         "to poll with get_approval.",
         Json{{"app", appArg["app"]}}, Json::array({"app"})));
     tools.push_back(tool("get_approval",
@@ -3290,6 +3306,11 @@ R"HTML(  .chip { background: #242832; border: 1px solid #323844; border-radius: 
                  justify-content: center; text-align: center; padding: 16px;
                  background: rgba(8,9,12,.78); color: #d4d7dd; font-size: 14px; cursor: pointer; }
   #dLivePaused[hidden] { display: none; }
+  /* A click before the app's window size is known: not sent, says so. */
+  #dLiveWait { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 2;
+               pointer-events: none; background: rgba(8,9,12,.85); color: #d4d7dd; font-size: 12px;
+               padding: 4px 10px; border-radius: 5px; white-space: nowrap; }
+  #dLiveWait[hidden] { display: none; }
 )HTML"
 R"HTML(
   /* ---- wall tabs (per-group filtering) ---- */
@@ -3560,7 +3581,7 @@ R"HTML(
           <button id="dLiveFull" title="fill the screen (wall monitor, projector)" hidden>fullscreen</button>
           <button id="dLiveClose">close</button>
         </div>
-        <div id="dLiveStage"><img id="dLiveImg" alt="" draggable="false" tabindex="0"><img id="dLiveCrop" alt="" hidden><div id="dLivePaused" hidden></div></div>
+        <div id="dLiveStage"><img id="dLiveImg" alt="" draggable="false" tabindex="0"><img id="dLiveCrop" alt="" hidden><div id="dLivePaused" hidden></div><div id="dLiveWait" hidden>waiting for the app - click again in a moment</div></div>
       </div>
       <div id="dThumbWrap"><img hidden></div>
       <div id="dScrubWrap" hidden>
@@ -4455,6 +4476,7 @@ function startLiveView() {
   document.getElementById('dLiveBtn').classList.add('on');
   document.getElementById('dLiveWrap').hidden = false;
   document.getElementById('dLiveStatus').textContent = 'waiting for stream...';
+  liveShownWin = null;
   // Control needs the operator role AND an app that exposes input tools (the
   // app advertises caps.control). myRole===null is open mode (allowed).
   const ctlApp = lastApps.find(a => a.id === detailId);
@@ -4594,8 +4616,9 @@ function fitLiveImg(img) {
   img.style.height = Math.floor(img.naturalHeight * k) + 'px';
 }
 
-// Show a frame (stream or poll): f = { blob, crop, step, seq, t, info,
-// done(img, ok) }. One decodes at a time; a newer frame arriving meanwhile
+// Show a frame (stream or poll): f = { blob, crop, step, seq, t, info, win,
+// done(img, ok) }; win = the app's window for it, { w, h, dpi } in points
+// (null = the server did not say). One decodes at a time; a newer frame arriving meanwhile
 // replaces the one waiting (liveNext), so a slow decode skips frames instead
 // of queueing them.
 let liveLoadingUrl = null, liveNext = null;
@@ -4616,6 +4639,7 @@ function showLiveFrame(f) {
   img.onload = () => {
     if (liveUrl && liveUrl !== url) URL.revokeObjectURL(liveUrl);
     liveUrl = url;
+    liveShownWin = f.win || null;
     fitLiveImg(img);
     setLiveCrop(f.crop);
     const now = performance.now();
@@ -4655,7 +4679,7 @@ async function pollLiveFrame() {
   const id = detailId, w = liveWant(), gen = livePollGen;
   const ctl = new AbortController();
   liveAbort = ctl;
-  let blob = null, step = null, dl = 0, crop = null;
+  let blob = null, step = null, dl = 0, crop = null, win = null;
   // fw: the frame's drawn width in device px; a venue frame this wide needs no crop.
   const fw = Math.round(document.getElementById('dLiveImg').getBoundingClientRect().width * (window.devicePixelRatio || 1));
   const hover = liveHover ? '&fx=' + liveHover.fx.toFixed(4) + '&fy=' + liveHover.fy.toFixed(4) +
@@ -4670,6 +4694,7 @@ async function pollLiveFrame() {
     if (m) showLiveViewMode({ mode: m, by: liveDecode(r.headers.get('X-Live-Mode-By') || '') });
     if (r.ok) {   // 404 until the first frame lands
       step = r.headers.get('X-Live-Step');
+      win = liveWin(r.headers.get('X-Live-Window'));
       blob = await r.blob();
       dl = performance.now() - t1;
       // The frame's crop follows its JPEG: "<bytes>,<x>,<y>,<w>,<h>,<srcW>,<srcH>" (px).
@@ -4684,7 +4709,7 @@ async function pollLiveFrame() {
   if (liveAbort === ctl) liveAbort = null;
   if (!liveOn || detailId !== id || liveMode !== 'poll' || gen !== livePollGen) return;
   if (!blob) { scheduleLive(); return; }
-  showLiveFrame({ blob, crop, step, seq: '', t: '',
+  showLiveFrame({ blob, crop, step, seq: '', t: '', win,
                   info: 'last download ' + Math.round(dl) + ' ms, ' + Math.round(blob.size / 1024) + ' KB',
                   done: (img, ok) => {
                     if (gen !== livePollGen) return;
@@ -4856,7 +4881,9 @@ let liveReopens = 0;
 function liveStreamFrame(s, hdr, blob, crop, bytes, linkMs) {
   const w = s.win;
   const kbs = Math.round(w.lastKBs || 0);
+  const hw = hdr.window || {};
   const frame = { blob, crop, step: hdr.step, seq: hdr.seq, t: hdr.t,
+                  win: liveWin([hw.width, hw.height, hw.dpiScale].join(',')),
                   info: 'stream ' + kbs + ' KB/s, ' + Math.round(blob.size / 1024) + ' KB a frame',
                   done: (img, ok) => { if (ok) w.frameW = img.naturalWidth; } };
   if (hdr.t > 0) {
@@ -4931,19 +4958,43 @@ document.getElementById('dCtl').addEventListener('change', e => {
   if (e.target.checked) document.getElementById('dLiveImg').focus();
 });
 
-// Map a pointer event on the frame to the app's window coords (points). The frame
-// is downscaled for bandwidth, so scale by the app's true window size from
-// health (falls back to the image's natural size).
-function liveToApp(e) {
-  const img = document.getElementById('dLiveImg');
+// The app's window for the frame shown (points, what tc_mouse_* takes;
+// frames are in px, scaled down for bandwidth and by the display's scale,
+// e.g. 1924 px for 1539 pt at 125 %).
+let liveShownWin = null;   // { w, h, dpi } from the frame's own record (null = not said)
+// "<w>,<h>,<dpiScale>" (X-Live-Window, or the stream header's window) -> { w, h, dpi }.
+function liveWin(s) {
+  const v = (s || '').split(',').map(Number);
+  return v.length === 3 && v[0] > 0 && v[1] > 0 && v.every(Number.isFinite) ? { w: v[0], h: v[1], dpi: v[2] } : null;
+}
+// The window size clicks map to: the frame's own record first, then the
+// app's health. null when neither says (right after an app restart, before
+// health and with a venue that does not say): the frame's px are no guide.
+function liveAppSize() {
+  if (liveShownWin) return liveShownWin;
   const app = lastApps.find(a => a.id === detailId);
   const h = (app && app.health) || {};
-  const aw = h.width || img.naturalWidth || img.clientWidth || 1;
-  const ah = h.height || img.naturalHeight || img.clientHeight || 1;
+  return h.width > 0 && h.height > 0 ? { w: h.width, h: h.height } : null;
+}
+// Map a pointer event on the frame to the app's window coords (points);
+// null = the window's size is not known yet (send nothing).
+function liveToApp(e) {
+  const size = liveAppSize();
+  if (!size) return null;
+  const img = document.getElementById('dLiveImg');
+  const aw = size.w, ah = size.h;
   const r = img.getBoundingClientRect();
+  if (!r.width || !r.height) return null;
   const x = Math.max(0, Math.min(aw - 1, Math.round((e.clientX - r.left) / r.width * aw)));
   const y = Math.max(0, Math.min(ah - 1, Math.round((e.clientY - r.top) / r.height * ah)));
   return { x, y };
+}
+let liveWaitTimer = null;
+function liveWaitHint() {
+  const el = document.getElementById('dLiveWait');
+  el.hidden = false;
+  clearTimeout(liveWaitTimer);
+  liveWaitTimer = setTimeout(() => { el.hidden = true; }, 2500);
 }
 
 )HTML"
@@ -5163,8 +5214,11 @@ window.addEventListener('keydown', e => {
 liveImg.addEventListener('pointerdown', e => {
   if (!ctlOn()) return;
   e.preventDefault();
+  const start = liveToApp(e);
+  // The app's window size not known yet: a guess would land elsewhere.
+  if (!start) { liveWaitHint(); return; }
   liveImg.setPointerCapture(e.pointerId);
-  liveDown = { start: liveToApp(e), sx: e.clientX, sy: e.clientY,
+  liveDown = { start, last: start, sx: e.clientX, sy: e.clientY,
                pressSent: false, button: tcButton(e.button),
                pointerId: e.pointerId };
 });
@@ -5185,6 +5239,8 @@ liveImg.addEventListener('pointermove', e => {
   if (now - lastDragSent < 50) return;
   lastDragSent = now;
   const p = liveToApp(e);
+  if (!p) return;
+  liveDown.last = p;
   // button on tc_mouse_move promotes it to a drag on the app side; without it,
   // the app's mouseDragged handler never fires (only mouseMoved does).
   sendInput(detailId, { tool: 'tc_mouse_move',
@@ -5200,6 +5256,7 @@ liveImg.addEventListener('pointermove', e => {
   if (now - lastHoverSent < 50) return;
   lastHoverSent = now;
   const p = liveToApp(e);
+  if (!p) return;
   sendInput(detailId, { tool: 'tc_mouse_move', args: { x: p.x, y: p.y } });
 });
 
@@ -5208,7 +5265,7 @@ function endPointer(e) {
   const down = liveDown;
   liveDown = null;
   if (down.pressSent) {
-    const p = liveToApp(e);
+    const p = liveToApp(e) || down.last;   // the release always goes (no stuck button)
     sendInput(detailId, { tool: 'tc_mouse_release',
                             args: { x: p.x, y: p.y, button: down.button } });
   } else {
@@ -7628,6 +7685,11 @@ int cmdServe(const vector<string>& args) {
     // X-Live-Crop "<crop bytes>,<x>,<y>,<w>,<h>,<sourceWidth>,<sourceHeight>"
     // (px), so the overlay always matches the frame under it.
     //
+    // X-Live-Window "<width>,<height>,<dpiScale>": the app's window for this
+    // frame in points (what clicks are mapped to) and px per point (0 = not
+    // known), as the venue said it; absent when it did not (an older venue,
+    // or neither the capture nor health said yet).
+    //
     // Who may watch (all three live routes): the operator role or higher
     // (live comes with control, so viewers and share links get none), the app
     // in the operator's scope, live commands allowed, an app that sends images.
@@ -7664,6 +7726,8 @@ int cmdServe(const vector<string>& args) {
         string cropRect, mode, modeBy;
         uint64_t seq = 0;
         int step = -1;
+        int winW = 0, winH = 0;
+        double winDpi = 0;
         bool idle = false;
         {
             lock_guard<mutex> lock(g_appsMutex);
@@ -7677,6 +7741,9 @@ int cmdServe(const vector<string>& args) {
                     frame = st.liveFrame;   // a reference; the send copies outside the lock
                     seq = st.liveSeq;
                     step = st.liveStep;
+                    winW = st.liveWinW;
+                    winH = st.liveWinH;
+                    winDpi = st.liveWinDpi;
                     // The crop goes only to a browser whose mouse is over the
                     // frame (only such a dashboard knows to split it off).
                     if (v.hover() && st.liveCrop) {
@@ -7702,6 +7769,7 @@ int cmdServe(const vector<string>& args) {
         }
         res.set_header("X-Live-Seq", to_string(seq));
         if (step >= 0) res.set_header("X-Live-Step", to_string(step));
+        if (winW > 0 && winH > 0) res.set_header("X-Live-Window", liveWindowText(winW, winH, winDpi));
         string body((const char*)frame->data(), frame->size());
         if (crop) {
             // Same frame, one response: the crop's JPEG follows the frame's.
@@ -7717,9 +7785,11 @@ int cmdServe(const vector<string>& args) {
     //   [u32 big-endian header length][header JSON][frame JPEG][crop JPEG]
     //
     // header {"seq", "step" (absent when the venue did not say), "frame":
-    // its JPEG's bytes, "t": unix ms the frame reached the server, and with a
-    // crop "crop": {"bytes", "x", "y", "w", "h", "sourceWidth",
-    // "sourceHeight"} (px, as X-Live-Crop)}. The crop goes to a browser whose
+    // its JPEG's bytes, "t": unix ms the frame reached the server, "window":
+    // {"width", "height", "dpiScale"} (the app's window in points, as
+    // X-Live-Window; absent when not known), and with a crop "crop":
+    // {"bytes", "x", "y", "w", "h", "sourceWidth", "sourceHeight"} (px, as
+    // X-Live-Crop)}. The crop goes to a browser whose
     // mouse is over the frame (said through /view), as with the poll.
     //
     // A record is written only once the one before has gone out, and then
@@ -7790,6 +7860,8 @@ int cmdServe(const vector<string>& args) {
                 uint64_t seq = 0;
                 int step = -1;
                 int64_t atMs = 0;
+                int winW = 0, winH = 0;
+                double winDpi = 0;
                 if (chrono::steady_clock::now() - ss->checked >= chrono::seconds(kLiveStreamCheckSec)) {
                     ss->checked = chrono::steady_clock::now();
                     if (!stillAllowed()) {
@@ -7819,6 +7891,9 @@ int cmdServe(const vector<string>& args) {
                             seq = st.liveSeq;
                             step = st.liveStep;
                             atMs = st.liveAtMs;
+                            winW = st.liveWinW;
+                            winH = st.liveWinH;
+                            winDpi = st.liveWinDpi;
                             // The crop for a browser whose mouse is over the
                             // frame now (a lapsed position, as in venueReply, is not).
                             auto f = st.liveFocus.find(viewer);
@@ -7839,6 +7914,7 @@ int cmdServe(const vector<string>& args) {
                 ss->lastFrame = chrono::steady_clock::now();
                 Json hdr = {{"seq", seq}, {"frame", frame->size()}, {"t", atMs}};
                 if (step >= 0) hdr["step"] = step;
+                if (winW > 0 && winH > 0) hdr["window"] = {{"width", winW}, {"height", winH}, {"dpiScale", winDpi}};
                 if (crop) {
                     int r[6] = {0, 0, 0, 0, 0, 0};
                     stringstream rs(cropRect);
@@ -8076,6 +8152,26 @@ int cmdServe(const vector<string>& args) {
                 for (size_t i = 1; i < v.size(); ++i) cropRect += (i > 1 ? "," : "") + to_string(v[i]);
             }
         }
+        // The app's window for this frame (kHdrWindow): points and dpiScale.
+        int winW = 0, winH = 0;
+        double winDpi = 0;
+        if (req.has_header(control::kHdrWindow)) {
+            double v[3] = {0, 0, 0};
+            stringstream ss(req.get_header_value(control::kHdrWindow));
+            string tok;
+            int n = 0;
+            while (n < 4 && getline(ss, tok, ',')) {
+                char* end = nullptr;
+                double d = strtod(tok.c_str(), &end);
+                if (n >= 3 || tok.empty() || !end || *end || !std::isfinite(d)) { n = -1; break; }
+                v[n++] = d;
+            }
+            if (n == 3 && v[0] >= 1 && v[0] <= 100000 && v[1] >= 1 && v[1] <= 100000 && v[2] >= 0 && v[2] <= 16) {
+                winW = (int)lround(v[0]);
+                winH = (int)lround(v[1]);
+                winDpi = v[2];
+            }
+        }
         if (!req.body.empty()) {
             lock_guard<mutex> lock(g_appsMutex);
             auto it = g_apps.find(id);
@@ -8093,6 +8189,9 @@ int cmdServe(const vector<string>& args) {
                 st.liveRun = run;
                 st.liveFrameNo = no;
                 st.liveStep = step;
+                st.liveWinW = winW;
+                st.liveWinH = winH;
+                st.liveWinDpi = winDpi;
                 g_liveCv.notify_all();   // the streams
             }
         }
@@ -8251,7 +8350,7 @@ int cmdServe(const vector<string>& args) {
                 } else if (kind == 1) {
                     serveNotify(dataDir, id, "offline",
                                 "nothing heard from the venue for " + to_string(opt.offlineAfterSec) +
-                                "s (no stop received — unexpected)");
+                                "s (no stop received - unexpected)");
                 } else if (kind == 2) {
                     serveNotify(dataDir, id, "online", "the venue is reporting again");
                 } else {
@@ -8322,7 +8421,7 @@ int cmdServe(const vector<string>& args) {
                                    " (--remote-desktop-links off)";
     if (token::listOperators(dataDir.string()).empty()) {
         if (opt.requireAuth)
-            logNotice("anchorbolt") << "require-auth: no operators yet — the dashboard refuses "
+            logNotice("anchorbolt") << "require-auth: no operators yet - the dashboard refuses "
                                        "everyone until one is created (anchorbolt token operator new)";
         else
             logNotice("anchorbolt") << "no operators registered: the dashboard is open to anyone "
@@ -8473,7 +8572,7 @@ int cmdApprovals(const std::vector<std::string>& args) {
         if (hits.size() > 1) {
             cerr << "ambiguous: " << hits.size() << " pending approvals match";
             if (!want.empty()) cerr << " '" << want << "'";
-            cerr << " — run 'anchorbolt approvals list'" << endl;
+            cerr << " - run 'anchorbolt approvals list'" << endl;
             return 1;
         }
         string id = hits[0];
@@ -8501,7 +8600,7 @@ int cmdApprovals(const std::vector<std::string>& args) {
             cout << st;
             if (st == "approved") {
                 string txt = resultText(cur[id]);
-                if (!txt.empty()) cout << " — " << txt;
+                if (!txt.empty()) cout << " - " << txt;
             }
             cout << endl;
             return 0;

@@ -16,6 +16,10 @@
 #   e. descriptions: save, 2000-character limit, plain text only, viewer and
 #      scoped operator refused, events, not in the fleet MCP
 #   f. start --no-disk runs no tool
+#   h. the tools run in a private temp dir under the venue's state dir,
+#      never in start's cwd: a fake RustDesk that writes get-id/*.log into
+#      its cwd (as the real one does on Windows) leaves nothing in start's
+#      cwd, and the temp dir is gone once start stops
 #   g. IDs stay in the panel: not in the heartbeat history, the fleet MCP or
 #      event texts; a tool that floods its output is killed at the timeout
 #      and the scan goes on; concurrent description saves keep both
@@ -117,7 +121,8 @@ echo "$tool $*$leak" >> "$RD_FAKE/calls.log"'
 cat > "$R/usr/bin/rustdesk" <<EOF
 $fake_head
 case "\$*" in
-  --get-id)  cat "\$RD_FAKE/rustdesk.id" ;;
+  --get-id)  mkdir -p get-id && echo log > get-id/rustdesk_rfake.log; pwd >> "\$RD_FAKE/cwd.log"
+             cat "\$RD_FAKE/rustdesk.id" ;;
   --version) echo 1.4.6 ;;
   *) exit 3 ;;
 esac
@@ -224,9 +229,11 @@ login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"; login "$JAR_SC" "$SC"
 
 log "a. detection"
 S_LOG=$T/start.log
-ANCHORBOLT_TEST_RD_ROOT=$R ANCHORBOLT_TEST_RD_INTERVAL_SEC=2 \
-    "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" --server "$URL" --token "$TOKEN" \
-    --log-dir "$T/venue-logs" --thumb-interval 0 >> "$S_LOG" 2>&1 &
+VCWD=$T/venue-cwd   # start's cwd: the tools must not write here (h)
+mkdir -p "$VCWD"
+(cd "$VCWD" && ANCHORBOLT_TEST_RD_ROOT=$R ANCHORBOLT_TEST_RD_INTERVAL_SEC=2 \
+    exec "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" --server "$URL" --token "$TOKEN" \
+    --log-dir "$T/venue-logs" --thumb-interval 0 >> "$S_LOG" 2>&1) &
 START_PID=$!
 check "a. RustDesk ID reaches serve" wait_rd rustdesk '.id == "123456789"'
 E=$(rd rustdesk)
@@ -405,7 +412,15 @@ check "d. back on: the report (kept across the restart) shows again" wait_rd rus
 check "d. bad --remote-desktop-links value is refused" \
     eval '! timeout 5 "$BIN" serve --data "$T/other" --port $((PORT + 1)) --bind 127.0.0.1 --remote-desktop-links maybe > "$T/bad.log" 2>&1 && grep -q "needs on or off" "$T/bad.log"'
 
+log "h. the tools' cwd"
+SCANTMP=$XDG_STATE_HOME/anchorbolt/smoke/tmp
+check "h. the tools ran in <state>/smoke/tmp/rd-scan-<pid> ($(sort -u "$RD_FAKE/cwd.log" | tr '\n' ' '))" \
+    eval '[ -s "$RD_FAKE/cwd.log" ] && [ "$(sort -u "$RD_FAKE/cwd.log")" = "$SCANTMP/rd-scan-$START_PID" ]'
+check "h. nothing written into start's cwd ($(ls -A "$VCWD" | tr '\n' ' '))" [ -z "$(ls -A "$VCWD")" ]
+check "h. the scan dir is emptied after each scan (no log piles up)" \
+    eval '[ "$(find "$SCANTMP" -name "rustdesk_r*.log" 2>/dev/null | wc -l)" -le 1 ]'
 stop_start
+check "h. the scan dir is gone once start stops" [ ! -e "$SCANTMP" ]
 
 log "f. --no-disk: no scan (the tools write logs of their own)"
 CALLS0=$(wc -l < "$RD_FAKE/calls.log")
