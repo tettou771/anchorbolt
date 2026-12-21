@@ -14,6 +14,7 @@
 - [8. 6桁のコードでアプリをペアリングする](#8-6桁のコードでアプリをペアリングする)
 - [9. AI オペレーションと承認キュー](#9-ai-オペレーションと承認キュー)
 - [10. サービスとして常駐させる](#10-サービスとして常駐させる)
+  - [serve を専用のシステムユーザーで動かす（systemd）](#serve-を専用のシステムユーザーで動かすsystemd)
 - [11. 新しい会場マシンをセットアップする](#11-新しい会場マシンをセットアップする)
 - [12. Remote desktop の link と description](#12-remote-desktop-の-link-と-description)
 
@@ -256,6 +257,250 @@ anchorbolt-server approvals deny            # pending が1件だけなら id は
 `id` キーはありません——id はトークンから決まります。`tokenFile` は `tc-...` トークンを収めた gitignore 済みファイルを指します。あるいは一度ペアリング（ステップ8）すれば省略できます。
 
 ログはデフォルトでプラットフォーム慣例の場所に出力されます（macOS では `~/Library/Logs/anchorbolt/<id>/`、Linux では `$XDG_STATE_HOME/anchorbolt/<id>/`、Windows では `%LOCALAPPDATA%\anchorbolt\<id>\`）——これは launchd/systemd 下で作業ディレクトリが `/` になっても問題ありません。`anchorbolt start` を launchd の plist か systemd のユニットで包めば完成です。AnchorBolt がアプリの面倒を見て、launchd/systemd が AnchorBolt の面倒を見ます。Linux のデスクトップなら、`anchorbolt autostart on` がそのユニットを書いてくれます（ステップ11）。
+
+### serve を専用のシステムユーザーで動かす（systemd）
+
+ここまでは venue マシン上の `anchorbolt start` の話でした。反対側の `anchorbolt-server serve` は、すべてのトークンと承認キューを抱えています。インターネットに面した Linux ホストでは、ログインユーザーで動かすのではなく、serve 専用のシステムユーザーを用意してください。そうすれば、serve が乗っ取られてもホームディレクトリには手が届かず、あなたとして動くシェル（やその中の AI エージェント）は serve のトークンを読むことも、キューを承認することもできません。
+
+| 何 | 場所 | 所有者、モード |
+|---|---|---|
+| バイナリ | `/opt/anchorbolt/bin/anchorbolt-server` | root、755 |
+| データ | `/var/lib/anchorbolt` | anchorbolt、700 |
+| `serve.json` | `/run/anchorbolt/anchorbolt` | anchorbolt、700 |
+| 管理用ラッパー | `/usr/local/bin/anchorbolt-admin` | root、755 |
+
+**ユーザーとバイナリ：** ステップ2のとおり `server/` プロジェクトをビルドしてから、リポジトリのルートで：
+
+```bash
+sudo useradd --system --user-group --no-create-home --home-dir /nonexistent \
+    --shell /usr/sbin/nologin anchorbolt
+sudo install -D -m 755 -o root -g root server/bin/anchorbolt-server \
+    /opt/anchorbolt/bin/anchorbolt-server
+```
+
+`ExecStart` は、このように root が所有するコピー（`/opt` か `/usr/local`）を指してください。`server/bin/anchorbolt-server` のようなビルド出力や作業ツリーを指してはいけません。`ExecStart` のファイルに書き込める人は、サービスのコードを書き換えられます。そこにはサービスユーザー自身も、あなたのログインユーザーも含まれます。更新するときは、新しいビルドで同じ `install` の行を実行し、`sudo systemctl restart anchorbolt` してください。
+
+**ユニット：** `/etc/systemd/system/anchorbolt.service` として保存します：
+
+```ini
+[Unit]
+Description=AnchorBolt fleet server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=anchorbolt
+Group=anchorbolt
+# root-owned binary; add your serve flags (--port, --require-auth, ...) here
+# behind a proxy, bind 127.0.0.1: serve trusts X-Forwarded-Proto for the Secure cookie, so a direct client could claim https
+ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data /var/lib/anchorbolt --bind 127.0.0.1
+WorkingDirectory=/var/lib/anchorbolt
+# data: /var/lib/anchorbolt, owned by anchorbolt, mode 0700
+StateDirectory=anchorbolt
+StateDirectoryMode=0700
+# serve.json goes to $XDG_STATE_HOME/anchorbolt; keep it out of any home directory
+RuntimeDirectory=anchorbolt
+RuntimeDirectoryMode=0700
+Environment=XDG_STATE_HOME=/run/anchorbolt
+UMask=0077
+Restart=always
+RestartSec=3
+
+# Sandbox
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# a syscall outside the set fails with EPERM instead of killing serve
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now anchorbolt
+```
+
+ポイントは次のとおりです：
+
+- **`serve.json`。** serve は小さなポインタファイル `serve.json` を `$XDG_STATE_HOME/anchorbolt/`（`XDG_STATE_HOME` が未設定なら `$HOME/.local/state/anchorbolt/`）に書きます。`anchorbolt-server approvals` が `--data` なしでデータを見つけられるのはこのためです。システムユーザーにはホームがないので、`RuntimeDirectory=anchorbolt` と `XDG_STATE_HOME=/run/anchorbolt` がないと、`ProtectHome` で書き込みに失敗するか、おかしな場所に書かれます。
+- **データは `StateDirectory` に。** systemd が `/var/lib/anchorbolt` をサービスユーザーの所有、モード 0700 で作ります。`UMask=0077` で、serve が書くファイルもすべて非公開になります。`/home` 以下は何も要らないので、`ProtectHome=yes` で丸ごと隠せます。
+- **`SystemCallFilter=@system-service` と `SystemCallErrorNumber=EPERM`。** 2行目がないと、セット外の syscall で serve が SIGSYS で落ちます。2行目があれば、その呼び出しが失敗するだけで serve は動き続けます。`MemoryDenyWriteExecute=yes` も問題ありません——anchorbolt-server に JIT はありません。
+
+既存のデータディレクトリから移すときは、古い serve を止めてから、最初の起動の前に `sudo rsync -a --chown=anchorbolt:anchorbolt ./anchorbolt-data/ /var/lib/anchorbolt/` を実行します。
+
+**管理用ラッパー：** `anchorbolt-server token ...` と `anchorbolt-server approvals ...` はデータに直接書き込むので、サービスユーザーとして実行する必要があります。root で実行すると、serve が読めない root 所有のファイルが残ります。かといって、動かすためにデータをログインユーザーに開放してはいけません。代わりに、次を `/usr/local/bin/anchorbolt-admin` として保存します：
+
+```bash
+#!/bin/bash
+# AnchorBolt verbs that write the data, run as the service user.
+#   sudo anchorbolt-admin approvals [list|approve <id>|deny <id>]
+#   sudo anchorbolt-admin token ...
+[ "$(id -u)" -eq 0 ] || { echo "run with sudo" >&2; exit 1; }
+case "${1:-}" in token|approvals) ;; *) echo "usage: sudo anchorbolt-admin token|approvals ..." >&2; exit 1 ;; esac
+cd / && exec runuser -u anchorbolt -- /opt/anchorbolt/bin/anchorbolt-server "$@" --data /var/lib/anchorbolt
+```
+
+```bash
+sudo install -m 755 -o root -g root anchorbolt-admin /usr/local/bin/anchorbolt-admin
+sudo anchorbolt-admin token operator new alice --role admin
+sudo anchorbolt-admin approvals list
+```
+
+ラッパーは root が所有するので、他の誰も中身を書き換えられません。通すのは決まった verb の `token` と `approvals` だけです。最初に `cd /` するので、呼び出した人のディレクトリでコマンドが動いたり、そこから何かを拾ったりすることはありません。一般形は `runuser -u <service-user> -- anchorbolt-server <verb> ... --data <dir>` です。
+
+つまり、設計上、**sudo を持たないエージェントは CLI から承認できません。** ログインシェルで動く AI エージェントは MCP 経由で再起動をキューに積めますが、承認はできません。承認するのは、sudo を持つ人間か、ダッシュボードの前にいる人間です。
+
+**確認する：**
+
+```bash
+systemd-analyze security anchorbolt          # this unit: 1.5 "OK" on systemd 255
+ps -o user= -p $(systemctl show -p MainPID --value anchorbolt)   # → anchorbolt
+ls /var/lib/anchorbolt                       # as your login user → Permission denied
+```
+
+#### 1台のホストで serve を複数動かす（テナントごとのテンプレート）
+
+1台のマシンでテナントごとに serve を1つずつ動かすには、テンプレートユニットを使います。`/etc/systemd/system/anchorbolt-serve@.service` として保存します：
+
+```ini
+# One serve per tenant: %i is the tenant name (e.g. 1, 2, ...).
+# Port comes from /etc/anchorbolt/tenant-%i.env (AB_PORT=...).
+[Unit]
+Description=AnchorBolt fleet server, tenant %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/anchorbolt/tenant-%i.env
+# one dynamic user per tenant; DynamicUser alone gives every instance the same uid
+DynamicUser=yes
+User=ab-t%i
+ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data %S/anchorbolt-%i --bind 127.0.0.1 --port ${AB_PORT} --require-auth --threads 4
+WorkingDirectory=%S/anchorbolt-%i
+StateDirectory=anchorbolt-%i
+StateDirectoryMode=0700
+RuntimeDirectory=anchorbolt-%i
+RuntimeDirectoryMode=0700
+Environment=XDG_STATE_HOME=%t/anchorbolt-%i
+UMask=0077
+Restart=on-failure
+RestartSec=2
+
+# Sandbox
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# Resources: one tenant must not take the whole host
+MemoryHigh=96M
+MemoryMax=128M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target
+```
+
+テナントごとに env ファイルでポートを決めてから起動します：
+
+```bash
+sudo mkdir -p /etc/anchorbolt
+echo 'AB_PORT=18101' | sudo tee /etc/anchorbolt/tenant-1.env
+sudo systemctl daemon-reload
+sudo systemctl enable --now anchorbolt-serve@1
+```
+
+- **`DynamicUser=yes` に `User=ab-t%i` を添える。** `DynamicUser=yes` だけだとユーザー名がテンプレート名から決まり、全インスタンスが同じ uid で動きます——同じ uid のプロセス同士はシグナルを送り合えます。テナントごとにユーザーを分ければ互いに手が届きません。
+- **インスタンスごとの `StateDirectory`。** 各テナントのデータは `/var/lib/private/anchorbolt-<n>`（0700、`/var/lib/anchorbolt-<n>` のリンク経由）に置かれ、他のテナントからは届きません。
+- **`MemoryHigh`／`MemoryMax` と `TasksMax`。** 1つのテナントがホスト全体を食い潰してはいけないからです。アイドルの serve は 10 MB を大きく下回りますが、ライブビューで 25〜35 MB 増え、それは返ってきません。128 MB ならその分の余裕があります。`--threads 4` の serve のスレッドは 10 本ほどなので、`TasksMax=64` は十分です。どちらもホストに合わせて調整してください。
+
+**トークンのコマンド：** `token` は、そのテナント自身の dynamic user として、transient unit で実行します：
+
+```bash
+sudo systemd-run --pipe --wait -q -p DynamicUser=yes -p User=ab-t1 \
+    -p StateDirectory=anchorbolt-1 -p StateDirectoryMode=0700 -p UMask=0077 \
+    /opt/anchorbolt/bin/anchorbolt-server token operator new alice --role admin --data /var/lib/anchorbolt-1
+```
+
+同じ名前の dynamic user はユニットをまたいで共有され、uid も同じになります。なので、インスタンスが動いていても止まっていてもこのまま使え、書かれたファイルは最初からそのテナントのものです。`StateDirectoryMode=0700` は外さないでください：これがないと、transient unit がディレクトリを systemd の既定の 0755 に戻してしまいます。代わりに root でテナントのディレクトリに `token` を実行してはいけません。そのディレクトリにはテナントの serve が書き込めます。serve が乗っ取られていれば、そこで作業する root のプロセスは、仕込まれた symlink で別の場所に誘導されかねません。
+
+**確認する：**
+
+```bash
+ps -o user=,uid= -p $(systemctl show -p MainPID --value anchorbolt-serve@1)   # → ab-t1, a uid of its own
+sudo ls -l /var/lib/private                  # one anchorbolt-<n> per tenant, drwx------
+# tenant 2's user can't reach tenant 1's data → Permission denied
+sudo systemd-run --pipe --wait -p DynamicUser=yes -p User=ab-t2 ls /var/lib/private/anchorbolt-1
+systemctl show -p MemoryMax -p TasksMax anchorbolt-serve@1   # → 134217728, 64
+```
+
+**127.0.0.1 に bind し、前段にバッファしないリバースプロキシを置く：** 各インスタンスはループバックだけで待ち受け、プロキシが TLS を終端して、テナントのホスト名をそれぞれのポートに振り分けます。このプロキシは**レスポンスをバッファしてはいけません**：ライブビューなどのストリームは長いレスポンスで、バッファするプロキシは serve が送る速さで読み込み、遅いクライアントはそれをゆっくり吸い出します。差分はプロキシのメモリに溜まり続け、尽きたところで——1つのテナントの遅い viewer が、全テナントへの DoS になります。（serve は遅い reader に対してフレームを落としますが、それは reader が見えている場合だけで、バッファするプロキシはそれを隠してしまいます。）serve はストリームに `X-Accel-Buffering: no` を付けていて nginx はこれに従いますが、nginx では念のため明示し、制限も加えてください：
+
+```nginx
+limit_conn_zone $binary_remote_addr zone=ab_perip:10m;
+
+server {
+    listen 443 ssl;
+    server_name t1.ops.example.com;
+    # ssl_certificate / ssl_certificate_key ...
+
+    location / {
+        proxy_pass http://127.0.0.1:18101;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;   # overwrites any client-sent value; keep that with any other proxy
+        proxy_buffering off;            # pass each live frame on at once
+        proxy_request_buffering off;
+        client_max_body_size 16m;       # serve accepts up to 16 MB; the 1m default 413s live frames and screenshots
+        proxy_read_timeout 1h;          # live streams stay open
+        limit_conn ab_perip 64;         # per client address (venues behind one NAT share it)
+    }
+}
+```
+
+プロキシ自体にもメモリの上限を設けてください（nginx なら `nginx.service` の drop-in で `MemoryMax=`）。何かが溜まっても、再起動されるのがホストではなくプロキシで済みます。他のプロキシを使う場合は、頼る前にストリーミングのレスポンスをどう扱うかを確認してください。
 
 すべてのフラグについては `anchorbolt --help`（サーバー側は `anchorbolt-server --help`）を実行してください。この裏側の設計については、[Architecture ドキュメント](ARCHITECTURE.ja.md)を読んでください。
 
