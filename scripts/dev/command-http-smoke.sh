@@ -1244,10 +1244,55 @@ if [ -n "$OLD010" ]; then
 else
     log "  (no 0.10.0 binary given: the real old venue is skipped)"
 fi
-# A stream is checked again while open: its operator token revoked, it ends.
+# Live needs the operator role (it comes with control): viewers and share
+# links get 403 on the poll, the stream and /view; operators get them.
 start_venue
-"$BIN" token operator new keeper --role admin --data "$DATA" > /dev/null
-WT=$("$BIN" token operator new watcher --role viewer --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+KT=$("$BIN" token operator new keeper --role admin --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+VT=$("$BIN" token operator new looker --role viewer --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+OT=$("$BIN" token operator new driver --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+SH=$(curl -s -X POST -H 'Content-Type: application/json' -H "Cookie: abtoken=$KT" -d '{}' \
+     "$URL/api/admin/share/new" | jq -r .token)
+# $1 = Cookie header; prints "<poll> <stream> <view>" HTTP codes.
+live_codes() {
+    local p st v
+    p=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "Cookie: $1" "$URL/api/live/smoke?v=role")
+    st=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 -H "Cookie: $1" "$URL/api/live/smoke/stream?v=role&w=320")
+    v=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST -H 'Content-Type: application/json' \
+        -H "Cookie: $1" -d '{"v":"role"}' "$URL/api/live/smoke/view")
+    echo "$p $st $v"
+}
+C=$(live_codes "abtoken=$VT")
+check "a viewer gets no live: 403 on poll, stream and /view (got $C)" [ "$C" = "403 403 403" ]
+check "a share link gets no live: 403 on poll, stream and /view (got $(live_codes "abshare=$SH"))" \
+    [ "$(live_codes "abshare=$SH")" = "403 403 403" ]
+check "...while a share link still sees the app list (got $(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: abshare=$SH" "$URL/api/apps"))" \
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: abshare=$SH" "$URL/api/apps")" = 200 ]
+for _ in $(seq 50); do
+    [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "Cookie: abtoken=$OT" "$URL/api/live/smoke?v=role")" = 200 ] && break
+    sleep 0.2
+done
+C=$(live_codes "abtoken=$OT")
+check "an operator watches: 200 on poll, stream and /view (got $C)" [ "$C" = "200 200 200" ]
+C=$(live_codes "abtoken=$KT")
+check "an admin watches: 200 on poll, stream and /view (got $C)" [ "$C" = "200 200 200" ]
+# An open stream of a dashboard session whose role is lowered to viewer ends.
+OS=$(curl -s -D - -o /dev/null -X POST -H 'Content-Type: application/json' -d "{\"token\":\"$OT\"}" \
+     "$URL/api/login" | tr -d '\r' | grep -io 'abtoken=os-[0-9a-zA-Z_-]*' | head -1)
+STREAM_COOKIE="$OS" python3 -I "$T/stream.py" "$PORT" life "w=640&v=s10" 30 > "$T/lower.json" 2>&1 &
+LP=$!; WATCH_PIDS+=("$LP")
+sleep 6
+RT=$(date +%s.%N)
+"$BIN" token operator new driver --role viewer --data "$DATA" > /dev/null   # same name: the session's role drops
+wait "$LP"
+S=$(cat "$T/lower.json")
+EA=$(python3 -c "print('%.1f' % ($(jq .ended <<<"$S" 2>/dev/null || echo 0) - $RT))")
+echo "  stream of a session lowered to viewer: $S, ended ${EA}s after the change"
+check "a session's stream ends within 4 s once its role is lowered to viewer (${OS:+session ok}, $(jq .n <<<"$S") frames before, ended after ${EA}s)" \
+    eval '[ -n "$OS" ] && [ "$(jq .status <<<"$S")" = 200 ] && [ "$(jq .n <<<"$S")" -gt 20 ] && le "$EA" 4 && le 0 "$EA"'
+"$BIN" token operator revoke looker --data "$DATA" > /dev/null
+"$BIN" token operator revoke driver --data "$DATA" > /dev/null
+# A stream is checked again while open: its operator token revoked, it ends.
+WT=$("$BIN" token operator new watcher --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
 STREAM_COOKIE="abtoken=$WT" python3 -I "$T/stream.py" "$PORT" life "w=640&v=s8" 30 > "$T/life.json" 2>&1 &
 LP=$!; WATCH_PIDS+=("$LP")
 sleep 6

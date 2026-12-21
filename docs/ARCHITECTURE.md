@@ -499,7 +499,7 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   API, the dashboard, the fleet MCP tools and the approval queue all go
   through it. `/api/me` reports the allowed groups (`commands`) so the
   dashboard hides the other controls, and the fleet MCP tool descriptions say
-  when a tool is not available. `--allow-commands restart,live` suits a
+  when a tool is not available. `--allow-commands restart` (no live) suits a
   server on a shared hosting box, or one that mostly monitors.
 - **Remote restart interval.** A venue takes a remote `restart` at most once
   per 60 s; a second one inside the window is refused with how long ago the
@@ -609,6 +609,11 @@ stream, its `/view` or its polls, below) keeps the app "watched" for 5 s, the
 replies to the venue's control polls and frames say `live` while it is, and
 `null` once the browser has left, which stops the stream (the agent also stops
 by itself if the server stops asking for 10 s).
+
+Live needs the operator role or higher, because it comes with control: the
+poll, the stream (and its re-check while open) and `/view` answer 403 to a
+viewer or a share link, and the dashboard shows them no Live button. Open
+mode (no operators) lets everyone watch, as with every other role check.
 
 **Capture in flight.** One `tc_get_screenshot` takes 2–5 of the app's frames
 (capture on the next frame, fence, encode on a worker: 30–80 ms measured),
@@ -899,6 +904,7 @@ impersonation of another id. An app with no `--server` skips all of this
 **Operator tokens** (`config/operators.json`, `{name: {role, hash, created, scope}}`) —
 humans (and AIs) at the dashboard. Roles: **viewer** (read-only), **operator**
 (+ restart / update / reboot / control / alert-clear), **admin** (+ the settings page).
+Live view needs operator or admin, because it comes with control.
 This class *does* have an open mode: with no operator registered the dashboard
 is open (the bootstrap path, so you can reach the settings page to mint the
 first admin). With any operator registered, the dashboard requires login.

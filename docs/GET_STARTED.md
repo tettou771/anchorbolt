@@ -150,7 +150,8 @@ From now on the dashboard asks for a login. Paste that `op-...` token (or a
 
 Roles: **viewer** (read-only), **operator** (+ restart / update / control), and
 **admin** (+ everything in the settings page). Manage them all from the gear
-icon → **Operators** tab.
+icon → **Operators** tab. Live view needs operator or admin, because it comes
+with control; viewers and share links keep thumbnails, screenshots and history.
 
 ![Settings — Operators tab](images/settings-operators.png)
 
@@ -279,7 +280,9 @@ go.)
 
 Now the detail view has a **Live** button. Click it to watch the screen; toggle
 **control** to drive it — clicks, drags and keystrokes go straight to the app.
-(Not shown for an app started with `--no-screenshots`; see step 2.)
+(Not shown for an app started with `--no-screenshots`; see step 2. Live
+needs the operator role or higher, because it comes with control: viewers and
+share links don't get it.)
 
 ![Live view with remote control](images/live.png)
 
@@ -316,8 +319,8 @@ Monitoring alone needs only the HTTP route.
 > A venue takes at most one remote **Restart** per 60 seconds, so a double
 > click restarts the app once. Its own restarts (crash, hang) are not limited.
 >
-> A server can send fewer commands: `serve --allow-commands restart,live`
-> sends only restart and live view (e.g. a server on a shared hosting box).
+> A server can send fewer commands: `serve --allow-commands restart`
+> sends only restart, with no live view (e.g. a server on a shared hosting box).
 > The groups are `restart`, `live`, `update` (update and roll back), `call`
 > (the app's own tools, including the tool console and remote control) and
 > `reboot`; the default is all of them. The dashboard hides the rest, and

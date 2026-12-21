@@ -213,6 +213,9 @@ constexpr int kLiveFocusMs = 1000;
 constexpr int kMaxLiveStreams = 32;
 constexpr int kLiveStreamIdleSec = 15;
 constexpr int kLiveStreamMaxSec = 600;
+// The least role that may watch live (viewer=1 operator=2 admin=3): live comes
+// with control, so it is for operators and up, not viewers or share links.
+constexpr int kLiveMinRank = 2;
 constexpr int kLiveStreamCheckSec = 2;   // an open stream re-checks who may watch
 atomic<int> g_liveStreams{0};
 // Notified (with g_appsMutex) when a live frame arrives; streams wait on it.
@@ -1433,7 +1436,7 @@ void onSignal(int) { g_stop = true; }
 
 // --- which commands this server sends -------------------------------------------
 // `serve --allow-commands <groups>` limits the commands this server sends to
-// venues, e.g. "restart,live" for shared hosting or a server that mostly
+// venues, e.g. "restart" for shared hosting or a server that mostly
 // monitors. Every command passes AgentChannel::command, which refuses an
 // action outside the allowed groups before anything reaches the venue; the
 // dashboard (via /api/me) and the fleet MCP tools only mirror it.
@@ -4157,8 +4160,11 @@ async function renderDetail() {
     + (noImg ? (caps.mcp ? ' · ' : '') + 'images: off (--no-screenshots at the venue)' : '');
   document.getElementById('dPanel').classList.toggle('noimg', noImg);
   document.getElementById('dShot').hidden = noImg;
-  document.getElementById('dLiveBtn').hidden = noImg || !cmdOk('live');
-  if ((noImg || !cmdOk('live')) && liveOn) stopLiveView();
+  // Live comes with control: operators and up only (the server refuses
+  // viewers and share links too). myRole null = open mode.
+  const liveOk = !noImg && cmdOk('live') && myRole !== 'viewer';
+  document.getElementById('dLiveBtn').hidden = !liveOk;
+  if (!liveOk && liveOn) stopLiveView();
   document.getElementById('dMcpHint').hidden = !(app.live && caps.mcp === 'closed');
   const canOperate = myRole !== 'viewer';   // null (open mode) / operator / admin
   document.getElementById('dBtns').hidden = !app.live || !canOperate;
@@ -4444,7 +4450,7 @@ document.getElementById('dLiveBtn').addEventListener('click', () => {
 document.getElementById('dLiveClose').addEventListener('click', stopLiveView);
 
 function startLiveView() {
-  if (!detailId) return;
+  if (!detailId || myRole === 'viewer') return;
   liveOn = true;
   document.getElementById('dLiveBtn').classList.add('on');
   document.getElementById('dLiveWrap').hidden = false;
@@ -7622,11 +7628,12 @@ int cmdServe(const vector<string>& args) {
     // X-Live-Crop "<crop bytes>,<x>,<y>,<w>,<h>,<sourceWidth>,<sourceHeight>"
     // (px), so the overlay always matches the frame under it.
     //
-    // Who may watch (all three live routes): the viewer role, the app in the
-    // operator's scope, live commands allowed, an app that sends images.
+    // Who may watch (all three live routes): the operator role or higher
+    // (live comes with control, so viewers and share links get none), the app
+    // in the operator's scope, live commands allowed, an app that sends images.
     auto liveRefused = [requireRole, appVisible](const httplib::Request& req, httplib::Response& res,
                                                  const string& id) {
-        if (!requireRole(req, res, 1)) return true;
+        if (!requireRole(req, res, kLiveMinRank)) return true;
         if (!validAppId(id)) { res.status = 400; return true; }
         if (!appVisible(req, id)) { res.status = 404; return true; }
         if (!commandAllowed("live_start")) {
@@ -7773,7 +7780,7 @@ int cmdServe(const vector<string>& args) {
         auto stillAllowed = [d = dataDir.string(), tok = cookieToken(req), id]() {
             if (!token::operatorsEnabled(d)) return true;
             auto op = token::verifyOperator(d, tok);
-            return op && token::roleRank(op->role) >= 1 && opSeesApp(op, d, id);
+            return op && token::roleRank(op->role) >= kLiveMinRank && opSeesApp(op, d, id);
         };
         res.set_chunked_content_provider(
             "application/octet-stream",
