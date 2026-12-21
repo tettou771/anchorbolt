@@ -941,9 +941,13 @@ atomic<bool> g_mismatchSaid{false};
 
 void noteVersionMismatch(const string& channel, int status, const string& why) {
     if (g_mismatchSaid.exchange(true)) return;
+    // A version_mismatch message names both versions already.
+    string own = why == proto::kNoVenueApi
+                     ? " (this venue runs AnchorBolt " + proto::venueVersion() + ", protocol " +
+                           to_string(proto::kProto) + ")."
+                     : (!why.empty() && why.back() == '.' ? "" : ".");
     string msg = "[server] the fleet server does not take this venue (" + channel + ", HTTP " +
-                 to_string(status) + "): " + why + " (this venue runs AnchorBolt " + proto::venueVersion() +
-                 ", protocol " + to_string(proto::kProto) + "). Records and logs stay queued here and are "
+                 to_string(status) + "): " + why + own + " Records and logs stay queued here and are "
                  "retried every 60 s; the app is supervised as usual";
     logError("anchorbolt") << msg;
     eventLog(msg);
@@ -1610,9 +1614,11 @@ public:
                 break;
             }
             // One line refused on its own. It is dropped only when the server
-            // has taken a bigger body from us before: then this line really is
-            // too big. Otherwise the server (or a proxy) refuses even small
-            // bodies, and dropping would eat every line: keep it, retry slowly.
+            // has taken a body from us before and every body it took was
+            // smaller than this one: then this line really is too big.
+            // Otherwise (nothing taken yet, or it took bodies at least this
+            // big) the server or a proxy refuses even small bodies, and
+            // dropping would eat every line: keep it, retry slowly.
             if (maxAccepted_ == 0 || r.sent <= maxAccepted_) {
                 reject(r);
                 break;
@@ -1671,8 +1677,8 @@ private:
                 hint = "; the server or a proxy refused the content type application/json";
             else if (r.status == 413)
                 hint = "; the server or a proxy refuses even this " + to_string(r.sent) +
-                       "-byte request, and has not taken a bigger one from us, so the line is "
-                       "not dropped";
+                       "-byte request, though it has taken none or ones at least this big from "
+                       "us, so the line is not dropped";
             else if (r.code == proto::kErrUnknownLogSrc)
                 hint = "; this server does not know log source '" + src_ +
                        "' and will not take these lines until it does (it is a different "
@@ -1928,17 +1934,20 @@ public:
     }
 
     // The newest records not yet held by the server (made in the last
-    // kLiveWindowMs, this session), oldest first, as many as one request
-    // takes. Empty when there is nothing live to send.
+    // kLiveWindowMs, this session), as many as one request takes: the JSON
+    // records first (heartbeats and events keep flowing however big the
+    // images are), then the images, each oldest first. Empty when there is
+    // nothing live to send.
     vector<Rec> live(const records::RangeSet& done, size_t maxRecs) override {
         lock_guard<mutex> lock(mu_);
         int64_t cutoff = unixMs() - kLiveWindowMs;
         while (!recent_.empty() && recent_.front().at < cutoff) recent_.pop_front();
         BatchPacker pack(maxRecs);
-        for (auto& r : recent_) {
-            if (done.contains(r.seq)) continue;
-            if (!pack.take(r)) break;
-        }
+        for (int images = 0; images < 2; ++images)
+            for (auto& r : recent_) {
+                if (done.contains(r.seq) || BatchPacker::isImage(r) != (images == 1)) continue;
+                if (!pack.take(r)) break;
+            }
         return std::move(pack.out);
     }
 
@@ -2592,18 +2601,19 @@ public:
     uint64_t savedAcked() const override { return 0; }
 
     // Same choice as the disk spool: the records of the last kLiveWindowMs
-    // the server lacks, as many as one request takes.
+    // the server lacks, JSON records first, as many as one request takes.
     vector<SpoolRec> live(const records::RangeSet& done, size_t maxRecs) override {
         lock_guard<mutex> lock(mu_);
         int64_t cutoff = unixMs() - kLiveWindowMs;
-        size_t i = recs_.size();
-        while (i > 0 && recs_[i - 1].r.at >= cutoff) --i;
+        size_t first = recs_.size();
+        while (first > 0 && recs_[first - 1].r.at >= cutoff) --first;
         BatchPacker pack(maxRecs);
-        for (; i < recs_.size(); ++i) {
-            const SpoolRec& r = recs_[i].r;
-            if (done.contains(r.seq)) continue;
-            if (!pack.take(r)) break;
-        }
+        for (int images = 0; images < 2; ++images)
+            for (size_t i = first; i < recs_.size(); ++i) {
+                const SpoolRec& r = recs_[i].r;
+                if (done.contains(r.seq) || BatchPacker::isImage(r) != (images == 1)) continue;
+                if (!pack.take(r)) break;
+            }
         return std::move(pack.out);
     }
 
@@ -3104,7 +3114,15 @@ private:
                 lastCapCheck = now;
                 spool.enforceCap(acked);
             }
-            vector<SpoolRec> batch = spool.live(done, batchCap);
+            // Records refused alone as too large wait out their own retry
+            // time (held); the others go on.
+            records::RangeSet skip = done;
+            for (auto it = held.begin(); it != held.end();) {
+                if (done.contains(it->first)) { it = held.erase(it); continue; }
+                if (now < it->second.until) skip.add(it->first);
+                ++it;
+            }
+            vector<SpoolRec> batch = spool.live(skip, batchCap);
             bool isLive = !batch.empty();
             if (!isLive) {
                 if (liveOnly || backlogBudget <= 0) return false;
@@ -3115,7 +3133,7 @@ private:
                     return true;
                 }
                 logTurn = true;
-                batch = spool.backlog(done, batchCap);
+                batch = spool.backlog(skip, batchCap);
                 if (batch.empty()) return false;
                 --backlogBudget;
             }
@@ -3198,7 +3216,26 @@ private:
                                             << batchCap << " per request";
                     return false;
                 }
-                [[fallthrough]];
+                {
+                    // One record alone is too large for the server or a proxy
+                    // in front of it: it stays in the spool and waits on its
+                    // own (60 s, doubling up to an hour); the rest go on.
+                    const SpoolRec& rec = batch.front();
+                    auto h = held.find(rec.seq);
+                    int sec = h == held.end() ? kHeldRetrySec : min(h->second.sec * 2, kHeldMaxSec);
+                    if (h == held.end()) {
+                        string msg = "[records] server refused record " + to_string(rec.seq) + " (" + rec.kind +
+                                     (rec.name.empty() ? string() : " '" + rec.name + "'") + ", " +
+                                     to_string(rec.bytes > 0 ? rec.bytes : (int64_t)rec.line.size()) +
+                                     " bytes) on its own as too large (HTTP 413: " + r.text +
+                                     "); it stays in the spool and is tried again later, the other records go on";
+                        logWarning("anchorbolt") << msg;
+                        eventLog(msg);
+                    }
+                    held[rec.seq] = Held{chrono::steady_clock::now() + chrono::seconds(sec), sec};
+                    batchCap = records::kMaxBatchRecords;
+                    return true;
+                }
             case RecReply::Rejected: {
                 // Said once per distinct reply; the records stay in the spool.
                 string said = to_string(r.status) + " " + r.text;
@@ -3388,6 +3425,12 @@ private:
         bool refusedWarned = false;
         string rejectedSaid;           // 400/413/415: the reply last logged ("" = none)
         size_t batchCap = records::kMaxBatchRecords;   // records per request (smaller after a 413)
+        // Records refused on their own as too large (413): not sent before
+        // `until`; the wait doubles each time.
+        struct Held { chrono::steady_clock::time_point until; int sec; };
+        map<uint64_t, Held> held;
+        static constexpr int kHeldRetrySec = 60;
+        static constexpr int kHeldMaxSec = 3600;
     };
 
     shared_ptr<Core> core_;
@@ -3865,6 +3908,13 @@ public:
 private:
     static constexpr int kDrainSec = 2;
     static constexpr chrono::seconds kRemoteRestartInterval{60};
+    // The most a command result may take in a control poll (its JSON); a
+    // bigger one is answered as an error. Well under serve's 16 MiB.
+    static constexpr size_t kMaxResultBytes = 8 * 1024 * 1024;
+    static Json resultTooLarge(const Json& r, size_t n) {
+        return Json{{"id", jsafe::str(r, "id")}, {"ok", false},
+                    {"error", "result too large (" + to_string(n) + " bytes)"}};
+    }
 
     struct Core {
         explicit Core(const StartOptions& o) : opt(o), run(randomId()) { machineUptimeSec(); }
@@ -3958,7 +4008,20 @@ private:
                 // so the server hands it no new commands.
                 vector<string> acks(ackPending.begin(), ackPending.end());
                 vector<Json> sent;
-                sent.swap(results);
+                // A result over kMaxResultBytes (a huge screenshot, say)
+                // would make every poll too large: it goes as an error
+                // instead. After a 413 the results go one per poll, and
+                // one that is refused alone is replaced the same way.
+                for (auto& r : results) {
+                    size_t n = dumpSafe(r).size();
+                    if (n > kMaxResultBytes) r = resultTooLarge(r, n);
+                }
+                if (soloResults && results.size() > 1) {
+                    sent.push_back(std::move(results.front()));
+                    results.erase(results.begin());
+                } else {
+                    sent.swap(results);
+                }
                 Json body = {{"proto", proto::kProto}, {"version", proto::venueVersion()},
                              {"run", run}, {"uptime", machineUptimeSec()},
                              {"ack", acks}, {"results", sent}};
@@ -3979,6 +4042,7 @@ private:
                 // A small request: the live ladder's round trip floor.
                 if (ok) ladder.roundTrip(chrono::duration<double, milli>(now - sentAt).count());
                 auto wait = chrono::milliseconds(control::kIdlePollMs);
+                if (ok && results.empty()) soloResults = false;
                 if (ok) {
                     for (auto& id : acks) ackPending.erase(id);
                     if (!reachable) logNotice("anchorbolt") << "command channel: fleet server reachable again";
@@ -3994,6 +4058,13 @@ private:
                     wait = interval();
                 } else {
                     // Not delivered: the results go again (they are also the acks).
+                    if (st == 413 && sent.size() == 1) {
+                        logWarning("anchorbolt") << "command channel: the result of " << jsafe::str(sent[0], "id")
+                                                 << " was refused as too large (HTTP 413); it goes as an error";
+                        sent[0] = resultTooLarge(sent[0], dumpSafe(sent[0]).size());
+                    } else if (st == 413 && sent.size() > 1) {
+                        soloResults = true;
+                    }
                     results.insert(results.begin(), sent.begin(), sent.end());
                     string why = venueRefusal(st, j);
                     if (!why.empty()) {
@@ -4893,6 +4964,7 @@ private:
         int running = 0;           // commands being run right now
         chrono::steady_clock::time_point fastUntil{}, notBefore{};
         int hintMs = 0;            // the server's pollMs
+        bool soloResults = false;  // after a 413: one result per poll until they are out
 
         atomic<bool> liveRunning{false};
         atomic<uint64_t> liveGen{0};
@@ -5282,6 +5354,11 @@ optional<string> resolveIdFromServer(const string& serverUrl, const string& toke
     Json j = Json::parse(res.body, nullptr, false);
     string id = jsafe::str(j, "app");
     if (id.empty()) { err = "whoami reply without an app id"; return nullopt; }
+    // The id names this venue's state dir: only what serve itself accepts.
+    if (!proto::validId(id)) {
+        err = "whoami reply has an invalid app id ([A-Za-z0-9._-]{1,64} expected): is --server a fleet server?";
+        return nullopt;
+    }
     return id;
 }
 
@@ -5306,6 +5383,14 @@ bool redeemPairCode(const string& serverUrl, const string& code,
     opt.token = jsafe::str(pr, "token");
     if (opt.appId.empty() || opt.token.empty()) {
         err = "pairing response missing app/token";
+        return false;
+    }
+    // The id names this venue's state dir: only what serve itself accepts.
+    if (!proto::validId(opt.appId)) {
+        err = "pairing reply has an invalid app id (" + to_string(opt.appId.size()) +
+              " chars; [A-Za-z0-9._-]{1,64} expected): is --server a fleet server?";
+        opt.appId.clear();
+        opt.token.clear();
         return false;
     }
     return true;

@@ -55,6 +55,7 @@ PORT=$((18000 + RANDOM % 1000 * 2))
 MCP_PORT=$((PORT + 2000))
 HOOK_PORT=$((PORT + 4000))            # notification catcher
 DEAD_PORT=$((PORT + 6000))            # nothing listens here
+LIMIT_PORT=$((PORT + 8000))           # a proxy with a 1 MiB body limit (j)
 URL=http://127.0.0.1:$PORT
 NOTIFY_WITHIN=20                      # serve --notify-within for this test
 
@@ -62,6 +63,7 @@ SERVE_PID=
 START_PID=
 HOOK_PID=
 STUB_PID=
+LIMIT_PID=
 FAILS=0
 RESULTS=()
 
@@ -80,6 +82,7 @@ cleanup() {
     [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
     [ -n "$HOOK_PID" ] && kill -9 "$HOOK_PID" 2>/dev/null
     [ -n "$STUB_PID" ] && kill -9 "$STUB_PID" 2>/dev/null
+    [ -n "$LIMIT_PID" ] && kill -9 "$LIMIT_PID" 2>/dev/null
     chmod -R u+rwX "$T" 2>/dev/null
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
@@ -120,6 +123,8 @@ class H(http.server.BaseHTTPRequestHandler):
         elif p.get("name") == "tc_get_screenshot":
             shot[0] += 1
             jpg = b"\xff\xd8" + ("shot %d %f" % (shot[0], time.time())).encode() + b"\xff\xd9"
+            if os.path.exists(os.environ.get("APP_BIGSHOT", "/nonexistent")):
+                jpg = jpg[:-2] + b"\0" * (1536 * 1024) + b"\xff\xd9"   # 1.5 MiB
             res = {"content": [{"type": "image", "mimeType": "image/jpeg",
                                 "data": base64.b64encode(jpg).decode()},
                                {"type": "text", "text": json.dumps({"width": 64, "height": 48})}]}
@@ -142,7 +147,7 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 EOF
 chmod +x "$T/app/smokeapp"
-export APP_PIDFILE=$T/app.pid APP_ALERTFILE=$T/alert
+export APP_PIDFILE=$T/app.pid APP_ALERTFILE=$T/alert APP_BIGSHOT=$T/bigshot
 
 # Notification catcher: every webhook body, one per line.
 cat > "$T/hook.py" <<'EOF'
@@ -607,6 +612,23 @@ expect "unknown kind: not notified" \
     "$(( $(wc -l < "$T/notify.jsonl") - N0 )) $(grep -c 'must not notify' "$T/notify.jsonl")" '^0 0$'
 expect "serve still up" "$(curl -s -o /dev/null -w '%{http_code}' "$URL/")" '^200$'
 
+# The per-app caps count what one request adds: 40 new image names when
+# the app has 2 (cap 32), 20 new unknown kinds when it has 1 (cap 16).
+python3 -I - "$T/i.bin" "$VER" "$NOWMS" "$(dirname "$WIRE")" <<'PY'
+import sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[4])
+from abwire import frame
+now = int(sys.argv[3])
+items = [({"proto": 0, "version": sys.argv[2], "spool": "mixtest", "from": 1, "sentAt": now}, b"")]
+items += [({"seq": 20 + i, "at": now, "kind": "image", "name": "n%02d" % i}, b"\xff\xd8img %d\xff\xd9" % i) for i in range(40)]
+items += [({"seq": 60 + i, "at": now, "kind": "k%02d" % i}, b"x") for i in range(20)]
+open(sys.argv[1], "wb").write(frame(items))
+PY
+CAPS=$(post_frames "$T/i.bin")
+expect "caps within one request: 10 names and 5 kinds refused" \
+    "$(jq -c '.refused | length' <<<"${CAPS% *}")" '^15$'
+expect "caps within one request: 32 image names, 16 unknown kinds" \
+    "$(curl -s "$URL/api/apps" | jq -c '.[] | select(.id == "skew") | [(.images | length), (.unknown | length)]')" '^\[32,16\]$'
+
 # A server without /api/v (an older serve, or not a fleet server): a stub
 # that answers 404 to everything except whoami (so start gets its id). The
 # venue says it once, in those words, and keeps its records spooled.
@@ -658,6 +680,85 @@ kill $STUB_PID; wait $STUB_PID 2>/dev/null; STUB_PID=
 expect "no /api/v: whoami fails clearly ($RC)" "$RC $(cat "$T/old2.log")" \
     '^1 .*whoami failed \(HTTP 404\): this server has no /api/v venue endpoints'
 [ $FF -eq 0 ] && result PASS "i. the venue wire by hand" || result FAIL "i. the venue wire by hand ($FF)"
+
+
+log "j. behind a proxy with a 1 MiB body limit, every thumbnail 1.5 MiB: heartbeats and events go on, the images wait"
+FF=0
+BTOKEN=$("$SBIN" token agent new big --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+# Like nginx's default client_max_body_size: a body over 1 MiB gets 413 (an
+# HTML page); the rest is passed on.
+cat > "$T/limit.py" <<'EOF'
+import http.client, http.server, sys
+listen, target = int(sys.argv[1]), int(sys.argv[2])
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(n)
+        if n > 1024 * 1024:
+            b = b"<html><body><h1>413 Request Entity Too Large</h1></body></html>"
+            self.send_response(413); self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+            return
+        c = http.client.HTTPConnection("127.0.0.1", target, timeout=30)
+        hd = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection")}
+        c.request("POST", self.path, body, hd)
+        r = c.getresponse(); data = r.read()
+        self.send_response(r.status)
+        for k, v in r.getheaders():
+            if k.lower() not in ("connection", "keep-alive", "transfer-encoding", "content-length"):
+                self.send_header(k, v)
+        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+        c.close()
+http.server.ThreadingHTTPServer(("127.0.0.1", listen), H).serve_forever()
+EOF
+python3 -I "$T/limit.py" "$LIMIT_PORT" "$PORT" &
+LIMIT_PID=$!
+sleep 1
+mkdir -p "$T/app5"; cp "$T/app/smokeapp" "$T/app5/smokeapp"
+touch "$T/bigshot"
+BLOG=$T/big-logs
+big_rows() { cat "$DATA"/apps/big/heartbeat-*.jsonl 2>/dev/null | wc -l; }
+"$BIN" start -p "$T/app5/smokeapp" --server "http://127.0.0.1:$LIMIT_PORT" --token "$BTOKEN" \
+    --thumb-interval 2 --watchdog-timeout 3 --port $((MCP_PORT + 1)) --log-dir "$BLOG" \
+    >> "$T/big.log" 2>&1 &
+BIG_PID=$!
+sleep 12
+H1=$(big_rows)
+echo "smoke alert BIG" > "$T/alert"
+sleep 12
+H2=$(big_rows)
+AGE=$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "big") | .ageSec | floor')
+expect "heartbeats keep arriving ($H1 -> $H2 rows, last ${AGE}s ago)" \
+    "$([ "$H1" -ge 5 ] && [ "$H2" -ge $((H1 + 5)) ] && [ "${AGE:-99}" -le 5 ] && echo yes)" '^yes$'
+expect "the event arrives" "$(cat "$DATA"/apps/big/alert-*.jsonl 2>/dev/null | grep -c 'smoke alert BIG')" '^1$'
+expect "no thumbnail got through" "$(ls "$DATA"/apps/big/thumbs 2>/dev/null | wc -l)" '^0$'
+BIGIMG=$(find "$BLOG/spool" -name 'img-*.jpg' -size +1024k | wc -l)
+expect "the thumbnails stay in the spool (over 1 MiB each)" "$BIGIMG" '^[1-9][0-9]*$'
+grep -h 'on its own as too large' "$T/big.log" | head -1 | sed 's/^/  venue: /'
+SAID=$(grep -c 'on its own as too large (HTTP 413' "$T/big.log")
+expect "the venue says it, at most once per record ($SAID lines, $BIGIMG held)" \
+    "$([ "$SAID" -ge 1 ] && [ "$SAID" -le "$BIGIMG" ] && echo yes)" '^yes$'
+kill -TERM $BIG_PID; wait $BIG_PID 2>/dev/null
+a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
+# Straight to serve (no limit): the held thumbnails arrive, none was
+# dropped (the spool keeps its newest segment and its images either way).
+rm -f "$T/bigshot"
+"$BIN" start -p "$T/app5/smokeapp" --server "$URL" --token "$BTOKEN" \
+    --thumb-interval 0 --watchdog-timeout 3 --port $((MCP_PORT + 1)) --log-dir "$BLOG" \
+    >> "$T/big.log" 2>&1 &
+BIG_PID=$!
+big_thumbs() { find "$DATA"/apps/big/thumbs -name '*.jpg' -size +1024k 2>/dev/null | wc -l; }
+for _ in $(seq 60); do [ "$(big_thumbs)" -ge "$BIGIMG" ] && break; sleep 1; done
+GOT=$(big_thumbs)
+expect "without the limit every held thumbnail arrives ($GOT stored, $BIGIMG were held)" \
+    "$([ "$GOT" -ge "$BIGIMG" ] && echo yes)" '^yes$'
+kill -TERM $BIG_PID; wait $BIG_PID 2>/dev/null
+a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
+kill $LIMIT_PID; wait $LIMIT_PID 2>/dev/null; LIMIT_PID=
+[ $FF -eq 0 ] && result PASS "j. one record too large for a proxy does not hold up the others" \
+              || result FAIL "j. one record too large for a proxy does not hold up the others ($FF)"
 
 echo
 echo "summary:"
