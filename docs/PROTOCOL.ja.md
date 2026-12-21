@@ -444,7 +444,7 @@ data はその場に残ります。venue は error で data を捨てません�
 | 507、`spool` あり | partial | 通った分は同じ。残りは次の周期 |
 | `version_mismatch`、または 404 | mismatch | 1回だけ言う（log と event log）。ゆっくり。record は spool に残る |
 | 401、403 | refused | 「check the agent token」を1回。ゆっくり |
-| 413 | too large | 1 request の record の数を半分にして次の周期に（成功するたびに倍に戻す。新しい分と backlog で別々に数え、新しい分は heartbeat と event を画像より先に詰める）。1件だけで断られた record は、この process から server が何か受け取っていて、そのどれよりも大きい時に**保留**する：spool に残し、その record だけ別に待たせ（60秒、1時間まで倍々。保留は64件まで）、他の record は送り続ける。そうでなければ（まだ何も受け取っていない、または同じ大きさ以上が通っている）保留せず、全部を60秒待たせる。server までの道がずっと受け取らない record は、spool の上限（`--spool-keep`、`--spool-max-mb`）で消えるまで保留のまま。その間 spool はそこから先を片付けられず上限まで育ち、reboot はその record を待たない |
+| 413 | too large | 断られた request の半分より大きい record が1件あれば、それを次に1件だけで送り、他はそれ抜きで送り続ける。無ければ 1 request の record の数を半分にして次の周期に（成功するたびに倍に戻す。新しい分と backlog で別々に数え、新しい分は heartbeat と event を画像より先に詰める）。1件だけで断られた record は、この process から server が何か受け取っていて、そのどれよりも大きい時に**保留**する：spool に残し、その record だけ別に待たせ（60秒、1時間まで倍々。保留は64件まで）、他の record は送り続ける。そうでなければ（まだ何も受け取っていない、または同じ大きさ以上が通っている）保留せず、全部を60秒待たせ、server が受け取った大きさを忘れる（proxy の上限が下がるなど、道が狭くなったかもしれないので）。次に通った request で測り直し、その record がまだ大きすぎれば次の試しで保留する。server までの道がずっと受け取らない record は、spool の上限（`--spool-keep`、`--spool-max-mb`）で消えるまで保留のまま。その間 spool はそこから先を片付けられず上限まで育ち、reboot はその record を待たない |
 | 400（他の code）、415、この形でない 200 | rejected | 違う返事ごとに1回 log に書く。ゆっくり。batch は残す |
 | 5xx（`spool` 無し）、429、返事無し | retry | 次の poll の周期 |
 
@@ -467,7 +467,7 @@ data はその場に残ります。venue は error で data を捨てません�
 | 200、`proto` 0 | 送った ack を消し、`cmds`、`live`、`want`、`pollMs` を取る |
 | `version_mismatch`、または 404 | 1回だけ言う。次の poll は60秒後。結果は残してまた送る |
 | 401、403 | 1回だけ言う。60秒 |
-| 413 | ここから結果を1回の poll に1つずつ送る（出し切るまで）。1つだけで断られた結果は、その poll が、この process から server が受け取ったどの poll よりも大きい時（何か1つは受け取っている事）だけ `result too large` の error にし、そうでなければ残す。60秒 |
+| 413 | ここから結果を1回の poll に1つずつ送る（出し切るまで）。1つだけで断られた結果は、その poll が、この process から server が受け取ったどの poll よりも大きい時（何か1つは受け取っている事）だけ `result too large` の error にし、そうでなければ残して、受け取った大きさを忘れ、次の poll は結果無しで送って測り直す（その結果がまた1つだけで断られたら error にする）。60秒 |
 | 400、415、この形でない 200 | 違う返事ごとに1回 log に書く。60秒 |
 | それ以外、返事無し | 「unreachable」を1回。普段の間隔 |
 

@@ -146,7 +146,9 @@ refuses as too large (413) even on its own — a big status image behind a
 proxy with a small body limit — stays in the spool and waits on its own retry
 (60 s, doubling up to an hour) while the other records go on, as long as the
 server has taken smaller requests from this process (else every record waits
-a minute, like the logs' 413 rule). Such a record that can never pass stays
+a minute, like the logs' 413 rule, and the venue forgets that measure: the
+next request that goes through sets it again, so after a proxy's limit is
+lowered the record is held on its next try). Such a record that can never pass stays
 held until the spool cap drops it; until then the spool cannot settle past it
 and grows toward its cap.
 
