@@ -7,7 +7,7 @@ choices are what they are. For step-by-step usage see the
 [Get Started guide](GET_STARTED.md); for every flag run `anchorbolt --help` (venue side) and
 `anchorbolt-server --help` (fleet server).
 
-- [Two binaries, one codebase](#two-binaries-one-codebase)
+- [Two binaries, one codebase](#two-binaries-one-codebase) (the wire between them: [Venue ⇄ server protocol](PROTOCOL.md))
 - [Supervision (`start`)](#supervision-start)
 - [Record delivery — heartbeats, events, images](#record-delivery--heartbeats-events-images)
 - [Log delivery — the offline spool](#log-delivery--the-offline-spool)
@@ -57,10 +57,13 @@ are added to the app target only.
 
 Both ends of the wire live in one codebase. **During development the wire
 carries `proto: 0`, and `start` and `serve` must run the same AnchorBolt
-version**: every request says proto 0 and the venue's version, and `serve`
-answers anything else with a 400 that names both versions (`start` logs it
+version**: every venue request (all under `/api/v/`) says proto 0 and the
+venue's version, and `serve` answers anything else with the error
+`version_mismatch`, whose message names both versions (`start` logs it
 once, keeps supervising the app and keeps records and logs queued). A
-numbered, versioned protocol will come later.
+numbered, versioned protocol will come later. Every endpoint, field, reply
+and error of the wire is in [Venue ⇄ server protocol](PROTOCOL.md); this
+page says how the two sides use it.
 
 Precedence for every setting: **flags > `ANCHORBOLT_TOKEN` env > config file >
 defaults.** The config is JSON with comments allowed; `anchorbolt start` next
@@ -139,21 +142,14 @@ dashboard's current state and any fresh event arrive within seconds, and the
 backlog drains behind them. This is why the server keeps a set of sequence
 ranges rather than a single position.
 
-**The wire.** JSON records go in batches to `POST /api/records/<id>`:
-
-```json
-{"proto": 0, "version": "0.11.0", "spool": "<id>", "from": 1, "sentAt": 1765880000000,
- "records": [{"seq": 41, "at": 1765879990000, "kind": "heartbeat", "data": {...}},
-             {"seq": 42, "at": 1765879991000, "kind": "event",
-              "data": {"event": "restart", "text": "..."}}]}
-```
-
-Images keep their own endpoints (`POST /api/thumb/<id>`,
-`/api/image/<id>/<name>`) with the raw JPEG as the body; the record fields go
-in headers (`X-Anchorbolt-Proto: 0`, `-Version`, `-Spool`, `-Seq`, `-At` =
-capture time, `-Sent-At`, `-From`). `from` is the oldest record the venue
-still has. Every reply is `{"ok", "proto": 0, "spool", "seq", "ahead"}`: the
-server holds every record up to `seq`, plus the ranges in `ahead`.
+**The wire.** Records of every kind go together to `POST
+/api/v/<id>/records`, framed: a batch header (`spool`, `from` = the oldest
+record the venue still has, `sentAt`), then one item per record, a small
+header (`seq`, `at`, `kind`, …) and its body — the health JSON, the event's
+text, or the raw JPEG (no base64). A request takes up to 500 records and 8
+MiB. Every reply is `{"ok", "proto": 0, "spool", "seq", "ahead"}`: the server
+holds every record up to `seq`, plus the ranges in `ahead`. The fields, the
+framing and the limits are in [the protocol](PROTOCOL.md#post-apivapprecords).
 
 **The server dedups and acknowledges only what it wrote.** It keeps, per app,
 the spool id and the sequence ranges it holds in `apps/<id>/recpos.json`
@@ -273,8 +269,9 @@ move is written to the supervisor log.
 batch before it answers; if that fails (disk full, permissions) it replies
 `507`, appends nothing and keeps its position, and the venue retries the same
 batch. Other replies: `401`/`403` keep the batch and retry once a minute (logged
-once per change); a version mismatch (a `400` naming AnchorBolt, see above)
-keeps the batch too and retries once a minute; so do other `400`s and `415`
+once per change); a version mismatch (`version_mismatch`, see above), or a
+`404` from a server without `/api/v`, keeps the batch too and retries once a
+minute; so do other `400`s and `415`
 (a proxy in front of the server can send them, and an empty `400` does not
 say why; the reply is logged once). A `413` means the batch is too big as
 sent: the venue halves its line count and tries again (the count doubles back
@@ -283,9 +280,9 @@ refused and the server has taken a bigger request before (logged with its
 size; the next batch is a reset); otherwise it keeps the line and retries
 once a minute. Network errors and other `5xx` retry as before.
 
-**Replies.** Each batch carries `"proto": 0` and the venue's version, and is
-answered JSON `{"ok": true, "pos": {...}, "durable": {...}}` (`durable`
-equals `pos` for now; it is reserved for "covered by a backup").
+**The wire.** Each batch is `POST /api/v/<id>/log`, JSON, and is answered
+`{"ok": true, "proto": 0, "pos": {...}}`; the 409 is the error `log_moved`
+with `pos`. See [the protocol](PROTOCOL.md#post-apivapplog).
 
 The cursor is flushed lazily (every ~60s + on exit, atomic tmp-then-rename;
 a failed save stays pending and is retried) so a constantly-updated pointer
@@ -358,18 +355,19 @@ writes itself are its own business.
 `serve` is a headless TrussC app hosting an HTTP server (via the vendored
 httplib) on one port. It answers:
 
-- **Ingest** (from agents): `POST /api/records/<id>` (heartbeats and events,
-  batched), `POST /api/thumb/<id>` and `POST /api/image/<id>/<name>` (raw
-  JPEG), all as records (see record delivery), and `POST /api/log/<id>`
-  (log lines). All record kinds go through one ingest function: correct the
-  time, write, acknowledge, move the alive time, decide on notifications.
+- **Ingest** (from venues): `POST /api/v/<id>/records` (heartbeats, events,
+  thumbnails, status images, framed; see record delivery) and `POST
+  /api/v/<id>/log` (log lines). All record kinds go through one ingest
+  function: correct the time, write, acknowledge, move the alive time, decide
+  on notifications. Pairing and token lookup are `POST /api/v/pair` and
+  `/api/v/whoami`. The whole venue wire: [the protocol](PROTOCOL.md).
 - **Read** (for the dashboard): `GET /api/apps`, `/api/thumb/<id>`,
   `/api/image/<id>/<name>`, `/api/history/<id>` (heartbeat series),
   `/api/log/<id>?after=<seq>`, `/api/alert/<id>?after=<seq>`, `/api/tenant`
   (the serve-wide description).
-- **Command channel** (from agents): `POST /api/control/<id>` (the poll that
-  fetches commands and returns results) and `POST /api/liveframe/<id>` (live
-  frames, raw JPEG); see the command channel.
+- **Command channel** (from venues): `POST /api/v/<id>/control` (the poll that
+  fetches commands and returns results) and `POST /api/v/<id>/live` (live
+  frames, framed); see the command channel.
 - **Command bridge**: `POST /api/command/<id>` queues a command for the app
   and blocks on its result; `POST /api/input/<id>` queues live-view input and
   returns at once.
@@ -465,7 +463,7 @@ it. The venue side dials out over the same HTTP(S) URL it pushes to (NAT- and
 proxy-friendly: no inbound port at the venue, no second port on the server,
 `https_proxy` honored) and asks for its commands:
 
-- **Control poll.** `anchorbolt start` posts `POST /api/control/<id>` every
+- **Control poll.** `anchorbolt start` posts `POST /api/v/<id>/control` every
   **3 s**, and every **0.5 s** for 30 s after it received a command, while it
   streams live, and while the server asks for it (`pollMs` in the reply: the
   server says 0.5 s while an operator has that app's detail view open). The
@@ -474,7 +472,11 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   a hung app never delays a command, and the poll goes on through the restart
   pause.
 - **Commands ride the reply.** The reply carries the commands queued for this
-  venue (`{"cmds": [{id, action, ...}], "live", "pollMs"}`). Commands that
+  venue (`{"proto": 0, "cmds": [{id, action, ...}], "live", "pollMs", "want"}`;
+  `want` holds what else the server asks of the venue, such as the remote
+  desktop report). The server builds each command from the fields its action
+  takes (see [the protocol](PROTOCOL.md#post-apivappcontrol)), never from the
+  dashboard's or the MCP request as it came. Commands that
   ask the app (tool calls, live input) run one at a time in arrival order on
   one runner thread (a tool call can wait 10 s on the app, live input 2 s; the
   poll goes on meanwhile); restart, reboot, update and rollback run on another
@@ -531,8 +533,9 @@ keep-alive timeout (1 s). Traffic that comes every few seconds (records, logs,
 thumbnails, idle control polls, the dashboard's 3 s refresh) would only hold
 workers without reusing the connection, so serve decides per reply: live
 frames, the dashboard's live poll, `/view` and live-view input, and control
-polls in a fast phase (live on, a command handed over within 30 s, or the
-reply asks for fast polls) keep their connection; every other reply says
+polls in a fast phase (live frames from that app within the last 2 s, a
+command handed over within 30 s, or the reply asks for fast polls) keep their
+connection; every other reply says
 `Connection: close` (a live stream too: its worker is free once it ends). It
 is the server's reply that decides, so this holds for any venue version.
 
@@ -551,8 +554,8 @@ live stream gets fewer frames instead of old ones (data in flight is not
 limited, so downloads keep their speed).
 
 **Versions.** The control poll and the live frames carry proto 0 and the
-venue's version like every request (the frames in `X-Anchorbolt-Proto` /
-`X-Anchorbolt-Version`). Before 0.10.0 the commands ran over a WebSocket hub
+venue's version like every request (the frames in their batch header).
+Before 0.10.0 the commands ran over a WebSocket hub
 on a second port; that is gone. The old options (`start --ws-url`,
 `--ws-port`, config `wsUrl` / `wsPort`, `serve --ws-port`) are accepted with
 a warning and ignored.
@@ -618,7 +621,7 @@ sends `reboot`.
 
 The **Live** button streams the app's screen: the agent asks the app's
 `tc_get_screenshot` for a frame every 1/fps (up to 30 fps, see the steps
-below) and posts each JPEG as is to `POST /api/liveframe/<id>`, only while a
+below) and posts each JPEG as is to `POST /api/v/<id>/live`, only while a
 browser is watching. Zero explicit lifecycle: a browser watching (its open
 stream, its `/view` or its polls, below) keeps the app "watched" for 5 s, the
 replies to the venue's control polls and frames say `live` while it is, and
@@ -795,9 +798,9 @@ mode, resumes at the step it had.
 
 Build exhibit apps on TrussC 6014792e5 or later: older builds spend much more CPU on captures slightly below the native width.
 
-The frame rate is the target (the server's `live.fps`; in speed no more
+The frame rate is the target (30, `control::kLiveMaxFps`; in speed no more
 than the app's fps, but at least 10, as an event-driven or idle app reports
-1–2 fps, and the full rate while someone drives the app) or the step's cap, whichever is lower. serve asks for 30;
+1–2 fps, and the full rate while someone drives the app) or the step's cap, whichever is lower;
 the target fps below is that rate at the current step, so 10 fps at balanced
 step 3 is not "too few". Once a
 second it looks at that second's frames. It steps down when for 2 s in a row
@@ -835,8 +838,8 @@ it). The status line shows how and what comes (`streaming · 960 px · 30 fps`,
 or `polling · ...`; details on hover). Clicks are mapped to the app's window
 in points, not to the frame's px, so they land in the same place at any step
 and display scale (a 1924 px frame of a 1539 pt window at 125 %). The window
-comes with each frame: the venue sends it with the frame
-(`X-Anchorbolt-Live-Window: <width>,<height>,<dpiScale>`, points and px per
+comes with each frame: the venue sends it in the frame's header
+(`window: {width, height, dpiScale}`, points and px per
 point), from the capture's own `sourceWidth` / `dpiScale` first (right for
 that very frame, also right after an app restart, before health has a size),
 else from health; serve passes it on as `X-Live-Window` on the poll and
@@ -844,8 +847,6 @@ else from health; serve passes it on as `X-Live-Window` on the poll and
 dashboard maps with the frame's window, else health's; when neither is known
 (right after the app restarted) it sends no click and shows
 "waiting for the app" for a moment instead of guessing from the frame's px.
-The reply still carries a fixed `width`/`quality` (960 px, 60) that the venue
-does not read.
 
 **Expanded view.** The live view's **expand** button lays it over the whole
 browser window, the frame fitted to the window at its aspect ratio, with a
@@ -881,9 +882,9 @@ and shifted to stay inside the window, its origin on a whole px (the app
 rounds fractional edges outward, so an origin between px would make it 257
 px), with the step's crop quality (`cropQuality`, from the step table
 above). The app returns both images
-from the same frame; the crop goes in the same `POST /api/liveframe/<id>`,
-its JPEG after the frame's, described by `X-Anchorbolt-Live-Crop`
-(`<crop bytes>,<x>,<y>,<w>,<h>,<sourceWidth>,<sourceHeight>`, px). One POST
+from the same frame; the crop goes in the same `POST /api/v/<id>/live`, as
+the item after the frame's, its header `crop: {x, y, w, h, sourceWidth,
+sourceHeight}` (px). One POST
 keeps the two paired and puts the crop's bytes into the transfer time the
 step ladder measures, so a tight link still steps down. The server keeps the
 crop with that frame only. A stream whose browser has a position gets it in
@@ -942,7 +943,7 @@ hidden}}` — the one roster, which also carries each app's group and visibility
 an app's publish-only identity. There is **no open mode**: every ingest and
 command-channel request must authenticate, so a fleet is closed by default and
 knowing the URL alone grants nothing. The id is bound to the token at mint
-time; an app derives its id from the token (`POST /api/whoami`, a hash
+time; an app derives its id from the token (`POST /api/v/whoami`, a hash
 reverse-lookup) rather than declaring one — so there is no `--id`, and a leaked
 agent token's blast radius is just that one app's fake data, never
 impersonation of another id. An app with no `--server` skips all of this
@@ -1307,8 +1308,8 @@ shows its ID with a copy button and a link that opens the operator's own
 client. AnchorBolt runs no remote desktop server and never connects anything
 itself: it **detects and links**, nothing more. Every plan gets it.
 
-**Detection (`start`).** Only when the server asks for it: serve's record
-replies carry `"remoteDesktop": true` while it shows the links
+**Detection (`start`).** Only when the server asks for it: serve's control
+replies carry `"want": {"remoteDesktop": true}` while it shows the links
 (`--remote-desktop-links on`). A serve with links off never asks, so it never receives an ID and nothing is run on the venue. Not with
 `--no-disk` either (the tools write logs of their own; RustDesk does on every
 `--get-id`). While asked, a thread of its own scans at once and then every 10
@@ -1344,8 +1345,9 @@ runs a tool with anything but `--get-id`, `--get-alias`, `--version` or
 keeps the two keys above and skips every other line. The server never
 receives or stores a password, key or token of these tools.
 
-**The report.** The heartbeat carries `remoteDesktop: [{tool, id?, alias?,
-version?, config?, server?, apiServer?}]` when the scan result changed, when
+**The report.** A record of its own, kind `remote-desktop`, carries
+`[{tool, id?, alias?, version?, config?, server?, apiServer?}]` when the scan
+result changed, when
 the server starts asking, and again once an hour (a server that lost it gets
 it back). An ID is sent only when it matches its tool's pattern:
 
@@ -1357,9 +1359,9 @@ it back). An ID is sent only when it matches its tool's pattern:
 
 Anything else (`123;rm`, `1 2`, `x://y`, very long, empty) is "installed, ID
 unknown": no ID, no link. Version and server texts must be short printable
-ASCII. `serve` takes the report out of the heartbeat before anything is
-written and checks it again with the same code (a venue's report is never
-trusted); with links off it drops it. The dashboard checks the ID a third
+ASCII. `serve` checks the report again with the same code (a venue's report
+is never trusted) and keeps it out of every history file; with links off it
+drops it. The dashboard checks the ID a third
 time before making a link.
 
 **Where IDs appear**, and nowhere else:

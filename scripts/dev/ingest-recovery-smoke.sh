@@ -17,8 +17,9 @@
 #      generations wrote them ({"spool", "have"} / {"app", "sup"}, every
 #      request, fsynced): put in by hand over a newer checkpoint, they are
 #      taken as complete and newest, and delivery continues from them; with
-#      an older binary given, that serve also runs on the data dir and
-#      refuses this version's requests with a 400 naming AnchorBolt;
+#      an older server binary given (one without /api/v, e.g. 0.11.0 from
+#      before the venue endpoints moved), that serve also runs on the data
+#      dir and answers this version's requests 404, storing nothing;
 #   5. switches a venue to a new spool, then loses the position files' sizes
 #      for the day files (rows of the old spool must not count for the new);
 #   6. makes a day file unreadable with a torn last line (neither cut nor
@@ -28,7 +29,7 @@
 # stored rows, and that every record and log line the venues made is stored
 # exactly once.
 #
-#   scripts/dev/ingest-recovery-smoke.sh <path to anchorbolt binary> [<older binary, with serve>]
+#   scripts/dev/ingest-recovery-smoke.sh <path to anchorbolt binary> [<older binary with `serve`: anchorbolt-server, or a single-binary anchorbolt>]
 #
 # Everything lives in a temp dir (honors TMPDIR); the server binds 127.0.0.1
 # on a port >= 18000. Needs python3, curl, jq and liblz4 (liblz4.so.1).
@@ -50,6 +51,7 @@ if [ ! -x "$SBIN" ]; then
 fi
 OLDBIN=${2:-}
 [ -n "$OLDBIN" ] && OLDBIN=$(cd "$(dirname "$OLDBIN")" && pwd)/$(basename "$OLDBIN")
+HERE=$(cd "$(dirname "$0")" && pwd)   # abwire.py
 for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
@@ -115,7 +117,7 @@ kill_serve() { kill -9 "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; 
 #   venue made exactly once, and the positions the server reports now (one
 #   empty records request, one empty-handed log batch probe) match them.
 cat > "$T/venue.py" <<'EOF'
-import ctypes, glob, http.client, json, os, sys, time
+import ctypes, glob, http.client, json, os, struct, sys, time
 
 url, token, app, statef, cmd = sys.argv[1:6]
 VER = os.environ["AB_VER"]   # every request says proto 0 and this version
@@ -132,12 +134,35 @@ def save():
     os.replace(statef + ".tmp", statef)
 
 
-def post(path, body):
+def frame(items):   # [(header dict, body bytes)] -> a framed body (docs/PROTOCOL.md)
+    out = b""
+    for h, b in items:
+        hb = json.dumps(h, separators=(",", ":")).encode()
+        out += struct.pack(">I", len(hb)) + hb + struct.pack(">I", len(b)) + b
+    return out
+
+
+def post_records(head, recs):
+    """The batch header and spooled records {seq, at, kind, data} as one
+    framed records request."""
+    items = [(head, b"")]
+    for r in recs:
+        h = {"seq": r["seq"], "at": r["at"], "kind": r["kind"]}
+        if r["kind"] == "event":
+            h["event"] = r["data"].get("event", "alert")
+            b = {"text": r["data"]["text"]}
+        else:
+            b = r["data"]
+        items.append((h, json.dumps(b).encode()))
+    return post("/api/v/%s/records" % app, frame(items), "application/vnd.anchorbolt.frames")
+
+
+def post(path, body, ctype="application/json"):
     """(status, json) or None when the server is unreachable."""
     try:
         c = http.client.HTTPConnection(host, port, timeout=10)
-        c.request("POST", path, json.dumps(body),
-                  {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        c.request("POST", path, body if isinstance(body, bytes) else json.dumps(body),
+                  {"Authorization": "Bearer " + token, "Content-Type": ctype})
         r = c.getresponse()
         data = r.read()
         c.close()
@@ -179,8 +204,8 @@ def records_round(late_ms=None, make=True):
             data = {"event": "alert", "text": "event %d" % s} if kind == "event" else {"fps": 60, "mark": s}
             st["pending"].append({"seq": s, "at": late_ms or now, "kind": kind, "data": data})
     frm = st["pending"][0]["seq"] if st["pending"] else st["next"]
-    r = post("/api/records/" + app, {"proto": 0, "version": VER, "spool": st["spool"], "from": frm,
-                                     "sentAt": int(time.time() * 1000), "records": st["pending"][:20]})
+    r = post_records({"proto": 0, "version": VER, "spool": st["spool"], "from": frm,
+                      "sentAt": int(time.time() * 1000)}, st["pending"][:20])
     if r is None or r[0] not in (200, 507):
         return False
     have = [[1, r[1]["seq"]]] + r[1].get("ahead", [])
@@ -196,17 +221,18 @@ def logs_round(add=True):
         if n == 0:
             return True
         lines = [line_text(k) for k in range(k0, k0 + n)]
-        st["batch"] = {"proto": 0, "version": VER, "src": "app", "file": st["file"], "start": off(k0),
+        st["batch"] = {"proto": 0, "version": VER, "src": "app", "file": st["file"],
                        "end": off(k0 + n), "lines": lines, "prev": st["pos"], "k1": k0 + n}
     b = dict(st["batch"]); k1 = b.pop("k1")
-    r = post("/api/log/" + app, b)
+    b.pop("start", None)   # a batch saved by an earlier build of this script
+    r = post("/api/v/%s/log" % app, b)
     if r is None:
         return False
     status, j = r
     if status == 200:
         st["pos"] = j["pos"]; st["sent_to"] = k1; st["batch"] = None
         st["lines"] = max(st["lines"], k1)
-    elif status == 409:
+    elif status == 409 and j.get("error") == "log_moved":
         p = j.get("pos")
         k = line_at(p["end"]) if p else 0
         st["pos"] = p; st["sent_to"] = k; st["batch"] = None
@@ -226,15 +252,15 @@ def spool_tag(sp):   # as the server tags record rows ("sp")
 def probe(bad):
     """What the server reports now against what the venue made."""
     made = st["next"] - 1
-    r = post("/api/records/" + app, {"proto": 0, "version": VER, "spool": st["spool"], "from": 1,
-                                     "sentAt": int(time.time() * 1000), "records": []})
+    r = post_records({"proto": 0, "version": VER, "spool": st["spool"], "from": 1,
+                      "sentAt": int(time.time() * 1000)}, [])
     if r is None or r[0] != 200 or r[1].get("seq") != made or r[1].get("ahead"):
         bad.append("server reports records %s, stored up to %d" % (r and r[1], made))
     # A batch that claims a wrong prev gets the server's position back (409).
-    r = post("/api/log/" + app, {"proto": 0, "version": VER, "src": "app", "file": st["file"], "start": 0, "end": 0,
-                                 "lines": [], "prev": {"file": "probe", "end": 1}})
+    r = post("/api/v/%s/log" % app, {"proto": 0, "version": VER, "src": "app", "file": st["file"], "end": 0,
+                                     "lines": [], "prev": {"file": "probe", "end": 1}})
     want_pos = {"file": st["file"], "end": off(st["lines"])} if st["lines"] else None
-    if r is None or r[0] != 409 or r[1].get("pos") != want_pos:
+    if r is None or r[0] != 409 or r[1].get("error") != "log_moved" or r[1].get("pos") != want_pos:
         bad.append("server reports log position %s, stored %s" % (r and r[1], want_pos))
 
 
@@ -429,12 +455,14 @@ if [ -n "$OLDBIN" ]; then
     log "4b. an older serve ($("$OLDBIN" --version | awk '{print $2}')) on the same data dir, then this one again"
     kill_serve; start_serve "$OLDBIN"
     ROWS0=$(cat "$AD"/v1/heartbeat-*.jsonl "$AD"/v1/log-*.jsonl 2>/dev/null | wc -l)
-    R=$(curl -s -w ' %{http_code}' -X POST "$URL/api/records/v1" -H "Authorization: Bearer ${TOK[v1]}" \
-        -H 'Content-Type: application/json' \
-        -d '{"proto":0,"version":"'$AB_VER'","spool":"probe","from":1,"sentAt":'$(date +%s%3N)',"records":[{"seq":1,"at":'$(date +%s%3N)',"kind":"heartbeat","data":{}}]}')
-    echo "  older serve: $R"
-    check "the older serve refuses this version's records with a 400 naming AnchorBolt" \
-        eval '[[ "$R" == *AnchorBolt*" 400" ]]'
+    NOWMS=$(date +%s%3N)
+    python3 -I "$HERE/abwire.py" frames "$T/probe.frames" \
+        '{"proto":0,"version":"'$AB_VER'","spool":"probe","from":1,"sentAt":'$NOWMS'}' \
+        '{"seq":1,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{}'
+    R=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/v/v1/records" -H "Authorization: Bearer ${TOK[v1]}" \
+        -H 'Content-Type: application/vnd.anchorbolt.frames' --data-binary @"$T/probe.frames")
+    echo "  older serve: HTTP $R"
+    check "the older serve has no /api/v: this version's records get 404" test "$R" = 404
     check "...and stores nothing" test "$(cat "$AD"/v1/heartbeat-*.jsonl "$AD"/v1/log-*.jsonl 2>/dev/null | wc -l)" = "$ROWS0"
     kill_serve; start_serve
     check_all "after a downgrade and back: positions match the rows"

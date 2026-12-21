@@ -6,13 +6,17 @@
 # Checks:
 #   a. detection: the report reaches serve with the IDs, the alias, versions
 #      and RustDesk's server settings; the tools are run only with read-only
-#      arguments and without start's secrets in their environment
+#      arguments and without start's secrets in their environment. The
+#      report is a record of its own (kind remote-desktop), never inside a
+#      heartbeat; serve asks for it in the control reply (want.remoteDesktop),
+#      not in the records reply
 #   b. secret files: RustDesk.toml is never opened (inotify + atime), while
 #      RustDesk2.toml is (the positive control)
 #   c. hostile IDs (`123;rm`, `1 2`, `x://y`, very long, empty, an HTML
 #      alias) give "ID unknown" and are not stored; a real ID change is an
 #      event
-#   d. serve --remote-desktop-links off: no IDs reach the dashboard
+#   d. serve --remote-desktop-links off: no IDs reach the dashboard, and the
+#      control reply no longer asks for the report (want.remoteDesktop)
 #   e. descriptions: save, 2000-character limit, plain text only, viewer and
 #      scoped operator refused, events, not in the fleet MCP
 #   f. start --no-disk runs no tool
@@ -227,7 +231,23 @@ login() {  # $1 = jar, $2 = operator token
 log "temp dir $T, serve port $PORT, binary $BIN"
 TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
-"$SBIN" token agent new other --data "$DATA" > /dev/null
+OTOKEN=$("$SBIN" token agent new other --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+VER=$("$SBIN" --version | awk '{print $2}')
+# Direct venue requests as app "other" (docs/PROTOCOL.md): a control poll's
+# want, and a records request's reply.
+want() {
+    curl -s -X POST -H "Authorization: Bearer $OTOKEN" -H 'Content-Type: application/json' \
+        -d '{"proto":0,"version":"'"$VER"'","run":"rdprobe","uptime":5,"ack":[],"results":[]}' \
+        "$URL/api/v/other/control" | jq -c '.want'
+}
+records_reply() {
+    local now; now=$(($(date +%s%N) / 1000000))
+    python3 -I "$(dirname "$0")/abwire.py" frames "$T/rec.bin" \
+        '{"proto":0,"version":"'"$VER"'","spool":"rdprobe","from":1,"sentAt":'$now'}' \
+        '{"seq":1,"at":'$now',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"fps":1}'
+    curl -s -X POST -H "Authorization: Bearer $OTOKEN" -H 'Content-Type: application/vnd.anchorbolt.frames' \
+        --data-binary @"$T/rec.bin" "$URL/api/v/other/records"
+}
 OP=$("$SBIN" token operator new opa --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
 VW=$("$SBIN" token operator new vw --role viewer --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
 SC=$("$SBIN" token operator new narrow --role operator --scope app:smoke --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
@@ -259,6 +279,14 @@ check "a. Chrome Remote Desktop: installed, no ID" \
     [ "$(rd chrome-remote-desktop | jq -c .)" = '{"tool":"chrome-remote-desktop"}' ]
 check "a. remoteDesktop is kept out of health" \
     [ "$(apps | jq '.[] | select(.id == "smoke") | .health | has("remoteDesktop")')" = false ]
+SPOOL=$(cat "$T"/venue-logs/spool/rec-*.jsonl 2>/dev/null)
+check "a. the report is spooled as its own record (kind remote-desktop), no heartbeat carries it" \
+    eval 'grep -q "\"kind\":\"remote-desktop\"" <<<"$SPOOL" && ! grep "\"kind\":\"heartbeat\"" <<<"$SPOOL" | grep -q -e remoteDesktop -e 123456789'
+W=$(want)
+check "a. the control reply asks for the report (want $W)" [ "$(jq -r '.remoteDesktop' <<<"$W")" = true ]
+RR=$(records_reply)
+check "a. the records reply does not ask (stored, no remoteDesktop: $RR)" \
+    eval '[ "$(jq -r ".ok" <<<"$RR")" = true ] && [ "$(jq "has(\"remoteDesktop\")" <<<"$RR")" = false ]'
 
 log "c. hostile IDs"
 N_BEFORE=$(grep -c 'remote desktop\|remote-desktop' "$T/serve.log")
@@ -406,6 +434,9 @@ check "d. app still reporting" [ "$(apps | jq -r '.[] | select(.id == "smoke") |
 check "d. no remoteDesktop in /api/apps" \
     [ "$(apps | jq '.[] | select(.id == "smoke") | has("remoteDesktop")')" = false ]
 check "d. said so at startup" grep -q 'remote-desktop-links off' "$T/serve.log"
+W=$(want)
+check "d. the control reply does not ask for the report (want $W)" \
+    [ "$(jq 'type == "object" and (has("remoteDesktop") | not)' <<<"$W")" = true ]
 sleep 2
 C1=$(wc -l < "$RD_FAKE/calls.log")
 sleep 6
