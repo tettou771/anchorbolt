@@ -332,6 +332,9 @@ Monitoring alone needs only the HTTP route.
 > (the app's own tools, including the tool console and remote control) and
 > `reboot`; the default is all of them. The dashboard hides the rest, and
 > anything else is refused by the server before it reaches a venue.
+>
+> Tool console calls and their results pass through the server in plaintext
+> and are not written to its disk (see "Where tool calls go" in section 9).
 
 ---
 
@@ -363,6 +366,16 @@ search last night's logs, pull screenshots, check health history:
 claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
     --header "Authorization: Bearer op-..."
 ```
+
+> **Where tool calls go.** Tool calls and their results (including
+> screenshots and app status), from the fleet MCP (`app_call`,
+> `app_list_tools`, `restart_app`, `reboot_machine`) and from the dashboard's
+> tool console and remote control, pass through the server in plaintext,
+> protected in transit only by the connection's TLS (when it is reached over
+> HTTPS). The server holds them in memory only until they are delivered and
+> does not write them to its disk. The exception is a call queued for
+> approval: it is kept in `state/approvals.json` with its arguments and, once
+> approved, its result. Use only a server you trust.
 
 Read tools run directly. **Mutating calls** — `restart_app`, `reboot_machine`,
 or an `app_call` to anything that isn't `tc_get_*` — don't: they queue for

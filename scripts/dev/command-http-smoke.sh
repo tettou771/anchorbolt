@@ -63,6 +63,10 @@
 #      an old start against this serve gets the 400, nothing of it is
 #      stored; this start against an old serve says the mismatch once and
 #      keeps its records spooled
+#   s. fleet MCP: initialize carries instructions with the notice on where
+#      tool calls go; an app_call and a tool console call with distinctive
+#      args and results: neither is found under the data dir or in serve's
+#      log; a call queued for approval (denied) is, in state/approvals.json only
 # Then it measures the live frame rate through the proxy at 0, 80 and 150 ms
 # round-trip time (printed, not judged).
 #
@@ -251,7 +255,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 time.sleep(float(args.get("sec", 3)))
             with open(calls, "a") as f:
                 f.write(json.dumps({"tool": name, "args": args}) + "\n")
-            res = {"content": [{"type": "text", "text": json.dumps({"done": name})}]}
+            out = {"done": name}
+            if "echo" in args:   # a result of its own, made from the args
+                out["said"] = "said-" + str(args["echo"])[::-1]
+            res = {"content": [{"type": "text", "text": json.dumps(out)}]}
         body = json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": res}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -506,6 +513,61 @@ read -r S2 R2 <<<"$(timed '{"action":"call","tool":"tc_count"}')"
 echo "  idle: ${S1}s, fast: ${S2}s"
 check "idle venue: call answered within 3.5 s (${S1}s)" eval 'le $S1 3.5 && okr "$R1"'
 check "fast poll: next call answered within 1 s (${S2}s)" le "$S2" 1.0
+
+log "s. fleet MCP: instructions, and tool calls are not stored"
+mcp() {  # $1 = JSON-RPC method, $2 = params JSON; prints the reply
+    curl -s --max-time 60 -X POST -H 'Content-Type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}" "$URL/mcp"
+}
+r=$(mcp initialize '{"protocolVersion":"2025-03-26"}')
+INSTR=$(jq -r '.result.instructions // empty' <<<"$r")
+echo "$INSTR" | sed 's/^/  | /'
+check "initialize returns instructions" [ -n "$INSTR" ]
+says() { local p; for p; do grep -qF -- "$p" <<<"$INSTR" || return 1; done; }
+check "the instructions carry the notice (plaintext, memory only, not on disk, approvals the exception)" \
+    says 'pass through this AnchorBolt server in plaintext' \
+         "held in memory only until delivered, and are not written to the server's disk" \
+         'state/approvals.json' 'Use only with a server you trust.'
+# Distinctive strings: an argument, and the app's result made from another
+# one (reversed, so it appears in the result only). Through the fleet MCP
+# (app_call of a tc_get_* tool runs directly) and the dashboard's tool console.
+ARG1=argsecret-$RANDOM$RANDOM; ECHO1=resecret-$RANDOM$RANDOM; RES1=said-$(rev <<<"$ECHO1")
+ARG2=argsecret-$RANDOM$RANDOM; ECHO2=resecret-$RANDOM$RANDOM; RES2=said-$(rev <<<"$ECHO2")
+r=$(mcp tools/call "{\"name\":\"app_call\",\"arguments\":{\"app\":\"smoke\",\"tool\":\"tc_get_echo\",\"args\":{\"note\":\"$ARG1\",\"echo\":\"$ECHO1\"}}}")
+check "fleet MCP app_call answered with the app's result" \
+    sh -c "jq -r '.result.content[0].text' <<'J' | grep -q '$RES1'
+$r
+J"
+r=$(cmd "{\"action\":\"call\",\"tool\":\"tc_count\",\"args\":{\"note\":\"$ARG2\",\"echo\":\"$ECHO2\"}}")
+check "tool console call answered with the app's result" \
+    eval 'okr "$r" && grep -qF -- "$RES2" <<<"$r"'
+check "the app got both calls' args" \
+    sh -c "grep -q '$ARG1' '$T/calls.jsonl' && grep -q '$ARG2' '$T/calls.jsonl'"
+# A mutating call queues for approval: the documented exception. Denied here.
+ARG3=argsecret-$RANDOM$RANDOM
+mcp tools/call "{\"name\":\"app_call\",\"arguments\":{\"app\":\"smoke\",\"tool\":\"tc_count\",\"args\":{\"note\":\"$ARG3\"}}}" \
+    > "$T/queued.json" &
+QPID=$!
+AP=
+for _ in $(seq 50); do
+    AP=$(curl -s "$URL/api/approvals" | jq -r '.[] | select(.status == "pending") | .id' | head -1)
+    [ -n "$AP" ] && break
+    sleep 0.2
+done
+curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
+    -d "{\"id\":\"$AP\",\"approve\":false}" "$URL/api/approvals/decide"
+wait $QPID
+check "the queued call was denied ($AP)" grep -q 'denied by' "$T/queued.json"
+sleep 5   # the venue's log and records reach the server meanwhile
+for s in "$ARG1" "$ECHO1" "$RES1" "$ARG2" "$ECHO2" "$RES2"; do
+    hits=$(grep -rl -- "$s" "$DATA" "$T/serve.log" 2>/dev/null)
+    check "'$s' is nowhere under the data dir nor in serve's log" [ -z "$hits" ]
+    [ -n "$hits" ] && echo "  found in: $hits"
+done
+hits=$(grep -rl -- "$ARG3" "$DATA" "$T/serve.log" 2>/dev/null)
+echo "  queued call's args found in: $hits"
+check "a queued call's args are kept in state/approvals.json only" \
+    [ "$hits" = "$DATA/state/approvals.json" ]
 
 log "i. live input"
 : > "$T/calls.jsonl"
