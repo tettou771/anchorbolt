@@ -15,6 +15,7 @@ time. Every command is copy-pasteable; stop wherever your needs are met.
 - [8. Pair an app with a 6-digit code](#8-pair-an-app-with-a-6-digit-code)
 - [9. AI operations and the approval queue](#9-ai-operations-and-the-approval-queue)
 - [10. Run it as a service](#10-run-it-as-a-service)
+  - [Run serve as a dedicated system user (systemd)](#run-serve-as-a-dedicated-system-user-systemd)
 - [11. Set up a fresh venue machine](#11-set-up-a-fresh-venue-machine)
 - [12. Remote desktop links and descriptions](#12-remote-desktop-links-and-descriptions)
 
@@ -405,6 +406,312 @@ on Windows) — which survives a working directory of `/` under launchd/systemd.
 Wrap `anchorbolt start` in a launchd plist or a systemd unit and you're done;
 AnchorBolt handles the app, launchd/systemd handles AnchorBolt. On a Linux
 desktop, `anchorbolt autostart on` writes that unit for you (step 11).
+
+### Run serve as a dedicated system user (systemd)
+
+Everything above is about `anchorbolt start` on a venue machine. The other
+end, `anchorbolt-server serve`, holds every token and the approval queue. On a
+Linux host that faces the internet, give it a system user of its own instead
+of running it as your login user: a compromised serve then can't touch your home
+directory, and a shell running as you (or an AI agent in it) can't read its
+tokens or approve its queue.
+
+| What | Where | Owner, mode |
+|---|---|---|
+| binary | `/opt/anchorbolt/bin/anchorbolt-server` | root, 755 |
+| data | `/var/lib/anchorbolt` | anchorbolt, 700 |
+| `serve.json` | `/run/anchorbolt/anchorbolt` | anchorbolt, 700 |
+| admin wrapper | `/usr/local/bin/anchorbolt-admin` | root, 755 |
+
+**The user and the binary.** Build the `server/` project as in step 2, then,
+from the repository root:
+
+```bash
+sudo useradd --system --user-group --no-create-home --home-dir /nonexistent \
+    --shell /usr/sbin/nologin anchorbolt
+sudo install -D -m 755 -o root -g root server/bin/anchorbolt-server \
+    /opt/anchorbolt/bin/anchorbolt-server
+```
+
+`ExecStart` must point at a root-owned copy like this one (`/opt` or
+`/usr/local`), never at a build output or a working tree such as
+`server/bin/anchorbolt-server`. Whoever can write the file `ExecStart` names
+can change the service's code, and that includes the service user and your
+login user. To update, run the same `install` line with
+the new build, then `sudo systemctl restart anchorbolt`.
+
+**The unit.** Save as `/etc/systemd/system/anchorbolt.service`:
+
+```ini
+[Unit]
+Description=AnchorBolt fleet server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=anchorbolt
+Group=anchorbolt
+# root-owned binary; add your serve flags (--port, --require-auth, ...) here
+# behind a proxy, bind 127.0.0.1: serve trusts X-Forwarded-Proto for the Secure cookie, so a direct client could claim https
+ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data /var/lib/anchorbolt --bind 127.0.0.1
+WorkingDirectory=/var/lib/anchorbolt
+# data: /var/lib/anchorbolt, owned by anchorbolt, mode 0700
+StateDirectory=anchorbolt
+StateDirectoryMode=0700
+# serve.json goes to $XDG_STATE_HOME/anchorbolt; keep it out of any home directory
+RuntimeDirectory=anchorbolt
+RuntimeDirectoryMode=0700
+Environment=XDG_STATE_HOME=/run/anchorbolt
+UMask=0077
+Restart=always
+RestartSec=3
+
+# Sandbox
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# a syscall outside the set fails with EPERM instead of killing serve
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now anchorbolt
+```
+
+What matters in it:
+
+- **`serve.json`.** serve writes a small pointer file, `serve.json`, to
+  `$XDG_STATE_HOME/anchorbolt/` (or `$HOME/.local/state/anchorbolt/` when
+  `XDG_STATE_HOME` is unset); that is how `anchorbolt-server approvals` finds
+  the data without `--data`. A system user has no home, so without
+  `RuntimeDirectory=anchorbolt` and `XDG_STATE_HOME=/run/anchorbolt` the write
+  either fails under `ProtectHome` or lands somewhere odd.
+- **Data in `StateDirectory`.** systemd creates `/var/lib/anchorbolt` owned by
+  the service user with mode 0700, and `UMask=0077` keeps every file serve
+  writes private. Nothing under `/home` is needed, so `ProtectHome=yes` hides
+  all of it.
+- **`SystemCallFilter=@system-service` with `SystemCallErrorNumber=EPERM`.**
+  Without the second line, a syscall outside the set kills serve with SIGSYS;
+  with it, the call just fails and serve carries on.
+  `MemoryDenyWriteExecute=yes` is safe: anchorbolt-server has no JIT.
+
+Moving from an existing data directory: stop the old serve, then
+`sudo rsync -a --chown=anchorbolt:anchorbolt ./anchorbolt-data/ /var/lib/anchorbolt/`
+before the first start.
+
+**The admin wrapper.** `anchorbolt-server token ...` and
+`anchorbolt-server approvals ...` write the data directly, so they must run as
+the service user. Run them as root and they leave root-owned files that serve
+can't read; and don't open the data up to your login user to make them work. Instead, save this as
+`/usr/local/bin/anchorbolt-admin`:
+
+```bash
+#!/bin/bash
+# AnchorBolt verbs that write the data, run as the service user.
+#   sudo anchorbolt-admin approvals [list|approve <id>|deny <id>]
+#   sudo anchorbolt-admin token ...
+[ "$(id -u)" -eq 0 ] || { echo "run with sudo" >&2; exit 1; }
+case "${1:-}" in token|approvals) ;; *) echo "usage: sudo anchorbolt-admin token|approvals ..." >&2; exit 1 ;; esac
+cd / && exec runuser -u anchorbolt -- /opt/anchorbolt/bin/anchorbolt-server "$@" --data /var/lib/anchorbolt
+```
+
+```bash
+sudo install -m 755 -o root -g root anchorbolt-admin /usr/local/bin/anchorbolt-admin
+sudo anchorbolt-admin token operator new alice --role admin
+sudo anchorbolt-admin approvals list
+```
+
+It is root-owned, so nobody else can change what it runs; it passes only the
+fixed verbs `token` and `approvals`; and it does `cd /` first, so the command
+never runs in (or picks anything up from) the caller's directory. In general:
+`runuser -u <service-user> -- anchorbolt-server <verb> ... --data <dir>`.
+
+This means, by design, **an agent without sudo can't approve through the CLI.**
+An AI agent working in your login shell can queue a restart over MCP, but it
+can't approve it; that takes a human with sudo, or a human at the dashboard.
+
+**Check it.**
+
+```bash
+systemd-analyze security anchorbolt          # this unit: 1.5 "OK" on systemd 255
+ps -o user= -p $(systemctl show -p MainPID --value anchorbolt)   # → anchorbolt
+ls /var/lib/anchorbolt                       # as your login user → Permission denied
+```
+
+#### Several serve instances on one host (per-tenant template)
+
+To host one serve per tenant on a single machine, use a template unit. Save as
+`/etc/systemd/system/anchorbolt-serve@.service`:
+
+```ini
+# One serve per tenant: %i is the tenant name (e.g. 1, 2, ...).
+# Port comes from /etc/anchorbolt/tenant-%i.env (AB_PORT=...).
+[Unit]
+Description=AnchorBolt fleet server, tenant %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/anchorbolt/tenant-%i.env
+# one dynamic user per tenant; DynamicUser alone gives every instance the same uid
+DynamicUser=yes
+User=ab-t%i
+ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data %S/anchorbolt-%i --bind 127.0.0.1 --port ${AB_PORT} --require-auth --threads 4
+WorkingDirectory=%S/anchorbolt-%i
+StateDirectory=anchorbolt-%i
+StateDirectoryMode=0700
+RuntimeDirectory=anchorbolt-%i
+RuntimeDirectoryMode=0700
+Environment=XDG_STATE_HOME=%t/anchorbolt-%i
+UMask=0077
+Restart=on-failure
+RestartSec=2
+
+# Sandbox
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# Resources: one tenant must not take the whole host
+MemoryHigh=96M
+MemoryMax=128M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Each tenant gets a port in its own env file, then starts:
+
+```bash
+sudo mkdir -p /etc/anchorbolt
+echo 'AB_PORT=18101' | sudo tee /etc/anchorbolt/tenant-1.env
+sudo systemctl daemon-reload
+sudo systemctl enable --now anchorbolt-serve@1
+```
+
+- **`User=ab-t%i` next to `DynamicUser=yes`.** `DynamicUser=yes` alone names
+  the user after the template, so every instance runs as the same uid — and
+  processes with the same uid can signal each other. One user per tenant
+  keeps them apart.
+- **One `StateDirectory` per instance.** Each tenant's data lives in
+  `/var/lib/private/anchorbolt-<n>` (0700, reached through the
+  `/var/lib/anchorbolt-<n>` link), out of reach of the others.
+- **`MemoryHigh`/`MemoryMax` and `TasksMax`.** One tenant must not take the
+  whole host. An idle serve uses well under 10 MB, but live view grows it by
+  25–35 MB that isn't handed back; 128 MB leaves room for that. With
+  `--threads 4` serve runs about 10 threads, so `TasksMax=64` is generous.
+  Tune both to your host.
+
+**Token commands.** Run `token` as the tenant's own dynamic user, in a
+transient unit:
+
+```bash
+sudo systemd-run --pipe --wait -q -p DynamicUser=yes -p User=ab-t1 \
+    -p StateDirectory=anchorbolt-1 -p StateDirectoryMode=0700 -p UMask=0077 \
+    /opt/anchorbolt/bin/anchorbolt-server token operator new alice --role admin --data /var/lib/anchorbolt-1
+```
+
+A dynamic user of the same name is shared between units and gets the same
+uid, so this works whether the instance is running or stopped, and the files
+it writes are already the tenant's. Keep `StateDirectoryMode=0700`: without
+it, the transient unit resets the directory to systemd's default 0755. Don't
+run `token` as root in a tenant's directory instead. That directory is
+writable by the tenant's serve, which may be compromised, and a root process
+working in it can be redirected by symlinks planted there.
+
+**Check it.**
+
+```bash
+ps -o user=,uid= -p $(systemctl show -p MainPID --value anchorbolt-serve@1)   # → ab-t1, a uid of its own
+sudo ls -l /var/lib/private                  # one anchorbolt-<n> per tenant, drwx------
+# tenant 2's user can't reach tenant 1's data → Permission denied
+sudo systemd-run --pipe --wait -p DynamicUser=yes -p User=ab-t2 ls /var/lib/private/anchorbolt-1
+systemctl show -p MemoryMax -p TasksMax anchorbolt-serve@1   # → 134217728, 64
+```
+
+**Bind 127.0.0.1, put a non-buffering reverse proxy in front.** Every
+instance listens on loopback only; the proxy terminates TLS and routes each
+tenant's hostname to its port. That proxy must **not buffer responses**:
+live view and other streams are long responses, and a buffering proxy reads
+them as fast as serve sends while a slow client drains them slowly. The
+backlog piles up in the proxy's memory until it runs out — and then one
+tenant's slow viewer is a DoS for every tenant. (serve already drops frames
+for a slow reader, but only when it can see the reader; a buffering proxy
+hides it.) serve sends `X-Accel-Buffering: no` on its streams, which nginx
+honors; for nginx, say it explicitly anyway and add limits:
+
+```nginx
+limit_conn_zone $binary_remote_addr zone=ab_perip:10m;
+
+server {
+    listen 443 ssl;
+    server_name t1.ops.example.com;
+    # ssl_certificate / ssl_certificate_key ...
+
+    location / {
+        proxy_pass http://127.0.0.1:18101;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;   # overwrites any client-sent value; keep that with any other proxy
+        proxy_buffering off;            # pass each live frame on at once
+        proxy_request_buffering off;
+        client_max_body_size 16m;       # serve accepts up to 16 MB; the 1m default 413s live frames and screenshots
+        proxy_read_timeout 1h;          # live streams stay open
+        limit_conn ab_perip 64;         # per client address (venues behind one NAT share it)
+    }
+}
+```
+
+Give the proxy itself a memory ceiling too (for nginx, a `MemoryMax=` in a
+drop-in for `nginx.service`), so that if something does pile up, the proxy is
+what gets restarted rather than the host. With any other proxy, check how it
+handles streaming responses before you rely on it.
 
 For every flag, run `anchorbolt --help` (and `anchorbolt-server --help` for the
 server). For the design behind all this, read
