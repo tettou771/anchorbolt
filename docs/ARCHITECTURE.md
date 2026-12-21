@@ -753,15 +753,7 @@ Crop quality is 80 down to 640 px, 65 at 480 and 55 at 320. Each mode keeps
 its own step for the `start` run: a later stream, or switching back to a
 mode, resumes at the step it had.
 
-**Near native: the window's own size.** In every mode, a step's width at or
-above 85 % of the window's px width (`kLiveNativeSnap`) asks the app for the
-window at its own size instead (and a native frame gets no crop). TrussC
-scales a screenshot down on the GPU only by halves; at a ratio under 2 it
-reads the window at full size and box-filters it on the CPU, which costs the
-app more than the larger frame saves: on Windows a 1924 px window took 168 %
-of a core at 1723 px against 69 % at native. The window's px width is what
-the last capture of this app launch said (`sourceWidth`, else health's
-points × `dpiScale`); before one says, the step's width is asked for as is.
+Build exhibit apps on TrussC 6014792e5 or later: older builds spend much more CPU on captures slightly below the native width.
 
 The frame rate is the target (the server's `live.fps`; in speed no more
 than the app's fps, but at least 10, as an event-driven or idle app reports
@@ -786,9 +778,9 @@ control polls included), so a far server alone does not lower the step, and
 an app that captures slowly does not either. Each change goes to the venue's
 log (`live view: step 2 -> 3 (balanced, 1920 px, quality 75, 10 fps): ...`;
 a mode change as `live view: mode balanced -> detail, step 0 (...)`). The
-width there is what the app is asked for: `2560 px native` when that is the
-window's own size (detail on a 2560 px window, or a step within 85 % of
-it), and `<= 3840 px` while no capture has said the window's size yet.
+width there is what the app sends: `2560 px native` when that is the
+window's own size (detail on a 2560 px window), and `<= 3840 px` while no
+capture of this app launch has said the window's size yet.
 Versions mix: a server before this asks for 10 fps and gets 10; a 0.10.0
 venue (no ladder, no step header) is asked for 10 as before; a later 0.10.x
 venue takes the 30 it is asked for as 15 at its small steps.

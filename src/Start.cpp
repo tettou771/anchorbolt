@@ -3185,24 +3185,12 @@ inline LiveMode parseLiveMode(const Json& live) {
     return LiveMode::Balanced;
 }
 
-// Near-native frames: TrussC scales a screenshot down on the GPU only by
-// halves; at a ratio under 2 it reads the window at full size and box-
-// filters it on the CPU, which costs the app more than the larger frame
-// saves (Windows, a 1924 px window: 168 % of a core at 1723 px against 69 %
-// at native). So in every mode a width at or above this share of the
-// window's px width asks for the window at its own size instead.
-constexpr double kLiveNativeSnap = 0.85;
-
-// The width to ask the app for: `want`, or the window's px width (nativePx;
-// 0 = not known yet) when want is within kLiveNativeSnap of it or above.
-int liveSnapWidth(int want, int nativePx) {
-    return nativePx > 0 && want >= kLiveNativeSnap * nativePx ? nativePx : want;
-}
-// The width as the log says it: what the app is asked for ("<= want" while
-// the window's size is not known: the app never scales up).
+// A frame width as the log says it: what the app sends for `want` (it never
+// scales up, so the window's px width, nativePx, at most; "native" then),
+// or "<= want" while the window's size is not known (nativePx 0).
 string liveWidthText(int want, int nativePx) {
     if (nativePx <= 0) return "<= " + to_string(want) + " px";
-    int w = liveSnapWidth(want, nativePx);
+    int w = min(want, nativePx);
     return to_string(w) + (w == nativePx ? " px native" : " px");
 }
 
@@ -3225,9 +3213,8 @@ string liveWidthText(int want, int nativePx) {
 //           8 320 45, all at 10 fps
 //   detail  one step: the cap, quality 80, crop quality 80, 30 fps at most
 //
-// A step's width is what the ladder wants; the app is asked for the window's
-// own px width instead when that is within kLiveNativeSnap (liveSnapWidth).
-// `native` below is that px width (0 = not known), for the log lines only.
+// `native` below is the window's px width (0 = not known), for the log
+// lines only (liveWidthText).
 //
 // The frame rate is the target (the server's live.fps; in speed also the
 // app's fps when lower) or the step's cap, whichever is lower (an older server
@@ -4126,7 +4113,7 @@ private:
             shotDpi = 0;
         }
         // The window's px width for this launch (mu held; 0 = no capture
-        // has said yet): what liveSnapWidth snaps to.
+        // has said yet), for the log lines.
         int liveNativePx() const { return cropLaunch == g_appLaunch ? shotSrcW : 0; }
 
         // What a capture's reply tells about the window (mu held). An app
@@ -4289,13 +4276,9 @@ private:
                 if (caps.done) break;
                 Ticket t = caps.tickets.front();
                 caps.tickets.pop_front();
-                // Near native: the window at its own size (kLiveNativeSnap),
-                // which also means no crop (addCrop: not scaled down).
-                syncLaunch();
-                const int width = liveSnapWidth(t.width, liveNativePx());
                 lock.unlock();
-                Json args = {{"format", "jpg"}, {"width", width}, {"quality", t.quality}};
-                bool cropAsked = addCrop(cli, args, width, t.cropQuality);
+                Json args = {{"format", "jpg"}, {"width", t.width}, {"quality", t.quality}};
+                bool cropAsked = addCrop(cli, args, t.width, t.cropQuality);
                 auto sentAt = chrono::steady_clock::now();
                 optional<livecrop::Shot> shot;
                 if (auto r = callTool(cli, "tc_get_screenshot", args)) {

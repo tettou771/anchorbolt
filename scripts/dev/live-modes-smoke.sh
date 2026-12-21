@@ -24,10 +24,8 @@
 #      that never says idle (an older dashboard) still counts; /api/me says
 #      the limit (test hook: seconds)
 #   f. --live-idle-minutes: 1 and 60 accepted, 0, 61 and garbage refused
-#   h. near native: a width within 85 % of the window's px (detail under
-#      --live-max-width 2200 of a 2560 px window) asks the app for the
-#      window's own 2560 px, and the log says so; balanced's 1920 (75 %)
-#      stays scaled down. The window in points rides with each frame (poll
+#   h. the window size: the log says what the app sends (detail on a 2560
+#      px window: "2560 px native"). The window in points rides with each frame (poll
 #      X-Live-Window, the stream's "window"): from health, from the
 #      capture's own metadata when health has no size yet (1924 px at 1.25
 #      -> 1539 pt), and not at all when neither says
@@ -111,7 +109,7 @@ trap 'exit 130' INT TERM
 # take that long, like a real app's capture pipeline), dpi the screenshot's
 # dpiScale (default 2), srcmeta true: the screenshot also says sourceWidth /
 # sourceHeight, nosize true: health says no width / height. Each screenshot
-# call goes to $APP_SHOTS (asked: the width the venue asked for).
+# call goes to $APP_SHOTS.
 cat > "$T/app/smokeapp" <<'EOF'
 #!/usr/bin/env -S python3 -I
 import base64, http.server, json, os, time
@@ -157,8 +155,7 @@ class H(http.server.BaseHTTPRequestHandler):
             content = [{"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(jpg).decode()},
                        {"type": "text", "text": json.dumps(meta)}]
             with open(os.environ["APP_SHOTS"], "a") as f:
-                f.write(json.dumps({"n": shot[0], "w": w, "asked": int(args.get("width", 0)), "q": q,
-                                    "in": t_in, "out": time.time()}) + "\n")
+                f.write(json.dumps({"n": shot[0], "w": w, "q": q, "in": t_in, "out": time.time()}) + "\n")
             res = {"content": content}
         else:
             res = {"content": [{"type": "text", "text": "{}"}]}
@@ -568,26 +565,21 @@ unwatch "$W"
 stop_venue
 stop_serve
 
-log "h. near native and the window size"
+log "h. the window size"
 win_hdr() { curl -s -o /dev/null -D - "$URL/api/live/smoke?v=probe" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-window" {print $2}'; }
 wait_win() {  # $1 = X-Live-Window value ("" = none), $2 = seconds
     for _ in $(seq $(($2 * 5))); do [ "$(win_hdr)" = "$1" ] && return 0; sleep 0.2; done
     return 1
 }
 appmode '{}'
-start_serve "$BIN" --live-max-width 2200
+start_serve "$BIN"
 start_venue
 watch_live h1 "idle=0"; W=$WATCH
 wait_w 1920 15
-check "balanced at 1920 of 2560 px (75 %): still scaled down (got $(frame_w))" [ "$(frame_w)" = 1920 ]
-: > "$T/shots.jsonl"
 ML=$(grep -c 'live view: mode' "$T/start.log")
 set_mode detail
 wait_w 2560 15
-sleep 1
-check "detail at 2200 of 2560 px (86 %): the window's own 2560 px (got $(frame_w))" [ "$(frame_w)" = 2560 ]
-ASKED=$(tail -5 "$T/shots.jsonl" | jq -s -c 'map(.asked) | unique')
-check "...the app is asked for 2560, not 2200 (asked $ASKED)" [ "$ASKED" = "[2560]" ]
+check "detail: the window's own 2560 px (got $(frame_w))" [ "$(frame_w)" = 2560 ]
 check "...and the log says the native width ($(grep 'live view: mode' "$T/start.log" | tail -1 | sed 's/.*live view/live view/'))" \
     eval 'grep "live view: mode" "$T/start.log" | tail -n +$((ML + 1)) | grep -q "detail, step 0 (2560 px native, "'
 wait_win "1280,720,2" 10
