@@ -28,14 +28,14 @@
 
 ## 1つのツール、2つの役割
 
-AnchorBolt は単一のバイナリです。**会場のマシン**ではスーパーバイザーを、**あなたのサーバー**ではフリートダッシュボードを動かします。プロトコルの両端が同じコードベースに含まれているため、両者のバージョンがずれることは決してありません。
+AnchorBolt は 1 つのリポジトリから 2 つのバイナリをビルドします。**venue のマシン**ではスーパーバイザーの `anchorbolt` を、**あなたのサーバー**ではフリートダッシュボードの `anchorbolt-server` を動かします。プロトコルの両端が同じコードベースに含まれているため、両者のバージョンがずれることは決してありません。どちらのバイナリも相手側のコマンドは受け付けず、正しいほうの名前を表示します。
 
 ```bash
 # on the venue machine — supervise the app, phone home
 anchorbolt start -p myApp --server https://ops.example.com
 
 # on your server — the dashboard everyone looks at
-anchorbolt serve
+anchorbolt-server serve
 
 # on a fresh venue machine — clone + build the app from its repository
 anchorbolt deploy git@github.com:you/myApp.git
@@ -52,7 +52,7 @@ anchorbolt where     # what AnchorBolt keeps on this machine
 
 ```bash
 # the 30-second taste (two terminals on one machine)
-anchorbolt serve                       # open http://localhost:54722/
+anchorbolt-server serve                       # open http://localhost:54722/
 anchorbolt start -p myApp --server http://localhost:54722
 ```
 
@@ -70,7 +70,17 @@ anchorbolt start -p myApp --server http://localhost:54722
 
 標準的な TrussC プロジェクトです。`tc_get_health` / `tc_get_screenshot` / `TRUSSC_LOG_FILE` を備えた TrussC core（v0.7.0 以降）が必要です。
 
+リポジトリには TrussC のプロジェクトが 2 つあり、別々にビルドします：
+
+| プロジェクト | バイナリ | コマンド |
+|---|---|---|
+| `venue/` | `venue/bin/anchorbolt` | `start`、`deploy`、`autostart`、`kiosk`、`where` |
+| `server/` | `server/bin/anchorbolt-server` | `serve`、`token`、`approvals`、`where` |
+
 ```bash
-trusscli update   # regenerate CMakeLists/CMakePresets (they are gitignored)
+cd venue                # or: cd server
+trusscli update         # regenerate CMakeLists/CMakePresets (they are gitignored)
 trusscli build
 ```
+
+どちらも `common/`（共通のソースと、各プロジェクトの `local.cmake` が読み込む `anchorbolt.cmake`：共通のソース、E2E の暗号ライブラリ、Windows のコンソールサブシステム）と `third_party/` を使います。venue 用のインストーラー（`scripts/install.sh`、`scripts/install.ps1`）がビルドするのは `venue/` だけです。

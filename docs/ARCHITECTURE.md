@@ -4,9 +4,10 @@
 
 The reference and the reasoning: how AnchorBolt is put together and why the
 choices are what they are. For step-by-step usage see the
-[Get Started guide](GET_STARTED.md); for every flag run `anchorbolt --help`.
+[Get Started guide](GET_STARTED.md); for every flag run `anchorbolt --help` (venue side) and
+`anchorbolt-server --help` (fleet server).
 
-- [One binary, two roles](#one-binary-two-roles)
+- [Two binaries, one codebase](#two-binaries-one-codebase)
 - [Supervision (`start`)](#supervision-start)
 - [Record delivery — heartbeats, events, images](#record-delivery--heartbeats-events-images)
 - [Log delivery — the offline spool](#log-delivery--the-offline-spool)
@@ -28,20 +29,29 @@ choices are what they are. For step-by-step usage see the
 
 ---
 
-## One binary, two roles
+## Two binaries, one codebase
 
-AnchorBolt ships as a single executable with four subcommands:
+AnchorBolt builds two executables from one repository: `anchorbolt` for the
+venue machine and `anchorbolt-server` for the fleet server. Their main
+subcommands:
 
 - **`anchorbolt start`** — the venue-side supervisor. Launches the app with the
   ops environment injected (`TRUSSC_MCP`, `TRUSSC_MCP_PORT`, `TRUSSC_LOG_FILE`),
   watches it, restarts it, and — with `--server` — pushes heartbeats,
   events, thumbnails and logs home.
-- **`anchorbolt serve`** — the fleet server. The dashboard, ingest endpoints,
+- **`anchorbolt-server serve`** — the fleet server. The dashboard, ingest endpoints,
   DB-free storage, the command channel, and the AI-facing `/mcp`.
-- **`anchorbolt token`** — mints and revokes the two token classes on the
+- **`anchorbolt-server token`** — mints and revokes the two token classes on the
   server side.
-- **`anchorbolt approvals`** — lists and decides the AI approval queue from
+- **`anchorbolt-server approvals`** — lists and decides the AI approval queue from
   the server machine.
+
+The venue binary also carries `deploy`, `autostart`, `kiosk` and `where`; the
+server binary has its own `where`. Each refuses the other's commands with one
+line naming the right binary (exit status 2). The sources follow the same
+line: two TrussC projects, `venue/` and `server/`, built separately, and
+`common/` for what both use (the record format, data-dir resolution, webhook sinks, the E2E
+core). The state directory and every on-disk format are shared and unchanged.
 
 Both ends of the wire protocol live in one codebase, and **`start` and `serve`
 must both be AnchorBolt 0.9.0 or later**: they speak record protocol 3 (below),
@@ -955,7 +965,7 @@ is open (the bootstrap path, so you can reach the settings page to mint the
 first admin). With any operator registered, the dashboard requires login.
 `serve --require-auth` removes the open mode: with no operator registered every
 call that needs a role is refused until one is created with
-`anchorbolt token operator new`. An `operators.json` that exists but cannot be
+`anchorbolt-server token operator new`. An `operators.json` that exists but cannot be
 read (corrupt, not a JSON object) always denies access, and is logged. Use
 `serve --bind <addr>` to listen on one interface only (both the HTTP port and
 the command channel), e.g. `--bind 127.0.0.1` behind a reverse proxy. The token rides an
@@ -991,8 +1001,8 @@ tenant's public key, so serve's disk, its backups and any copy of its data
 hold ciphertext only. The tenant's private key lives in members' browsers and
 registered devices, never on serve. **Stage 1 is only the crypto core and the
 byte formats below**: `start` and `serve` do not call it yet, nothing is
-encrypted, and no key is made or sent. The code is `src/E2E.{h,cpp}` (C++) and
-`src/dashboard/e2e.js` (browser, not yet loaded by the dashboard); both sides
+encrypted, and no key is made or sent. The code is `common/E2E.{h,cpp}` (C++) and
+`server/dashboard/e2e.js` (browser, not yet loaded by the dashboard); both sides
 produce the same bytes, which `scripts/dev/e2e-smoke.sh` checks.
 
 **Primitives.** HPKE (RFC 9180) in Base mode with DHKEM(X25519, HKDF-SHA256),
@@ -1104,7 +1114,7 @@ memory, as HPKE's key schedule needs it.
 
 | library | version | license | used for |
 |---|---|---|---|
-| [TF-PSA-Crypto](https://github.com/Mbed-TLS/TF-PSA-Crypto) (the crypto half of Mbed TLS 4.1 LTS) | 1.1.0, fetched by `local.cmake` with a pinned SHA-256 | Apache-2.0 OR GPL-2.0-or-later (used under Apache-2.0) | SHA-256, HMAC, AES-GCM (AES-NI / Arm crypto extensions when present), RNG |
+| [TF-PSA-Crypto](https://github.com/Mbed-TLS/TF-PSA-Crypto) (the crypto half of Mbed TLS 4.1 LTS) | 1.1.0, fetched by `common/anchorbolt.cmake` with a pinned SHA-256 | Apache-2.0 OR GPL-2.0-or-later (used under Apache-2.0) | SHA-256, HMAC, AES-GCM (AES-NI / Arm crypto extensions when present), RNG |
 | [Monocypher](https://monocypher.org) | 4.0.3, vendored in `third_party/monocypher` | BSD-2-Clause or CC0-1.0 (`LICENCE.md`) | X25519, Ed25519 |
 | WebCrypto | the browser's | — | everything in `e2e.js`; no JS library |
 
@@ -1230,7 +1240,7 @@ approve tool, so an AI cannot approve its own request:
 - **Dashboard:** an `approvals N` capsule appears in the header for operators
   whose scope covers the app; the panel lists pending entries with
   Approve / Deny.
-- **Server machine:** `anchorbolt approvals list | approve [id] | deny [id]`.
+- **Server machine:** `anchorbolt-server approvals list | approve [id] | deny [id]`.
   Ids accept unique prefixes (`approve 3f`); with exactly one pending entry the
   id can be omitted. CLI decisions are written one-file-per-decision under
   `state/approval-decisions/` and picked up by serve's sweeper (~2 s), so the CLI
@@ -1252,7 +1262,7 @@ pointer is per-user: run the CLI as the same user as the serve process.
 
 An approval is decided by someone other than whoever requested it: a request
 made through `/mcp` with operator `bob`'s token cannot be approved by `bob`'s
-dashboard session (use another operator, or `anchorbolt approvals` on the
+dashboard session (use another operator, or `anchorbolt-server approvals` on the
 server machine). Dashboard commands and approval decisions need a signed-in
 session (`os-...`); logging in with an operator token exchanges it for one, so
 the cookie never carries the token itself. Sessions last 30 days (the cookie's

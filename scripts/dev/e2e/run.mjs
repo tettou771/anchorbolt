@@ -9,7 +9,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 
 const [BIN, CHROME, WORK, VECTORS] = process.argv.slice(2);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const MODULE = path.resolve(HERE, '../../../src/dashboard/e2e.js');
+const MODULE = path.resolve(HERE, '../../../server/dashboard/e2e.js');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 fs.mkdirSync(WORK + '/chrome-profile', { recursive: true });

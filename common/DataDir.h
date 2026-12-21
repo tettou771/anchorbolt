@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <iosfwd>
 #include <string>
 
 // One home for "where is the data directory?" so every CLI verb resolves it
@@ -28,6 +29,10 @@ std::filesystem::path servePointerPath();
 
 // Called by serve at startup (best-effort; failures are silent).
 void writeServePointer(const std::filesystem::path& dataDir, int port);
+
+// For `where` (both binaries): the pointer file and the data dir it names,
+// as an indented block. Prints nothing when there is no pointer.
+void printServePointer(std::ostream& out);
 
 // Resolve per the order above. An explicit dir is returned verbatim (verbs
 // that mint may create it). Returns "" and sets *err when nothing resolves.

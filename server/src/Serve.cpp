@@ -1,5 +1,5 @@
 // =============================================================================
-// anchorbolt serve — fleet server
+// anchorbolt-server serve — fleet server
 //
 // The observation surface. Agents (`anchorbolt start --server`) push records
 // (record protocol 3, see Records.h)
@@ -15,7 +15,7 @@
 
 #include "Serve.h"
 #include "Token.h"
-#include "Control.h"
+#include "common/Control.h"
 
 #include <TrussC.h>
 #include <impl/httplib.h>
@@ -48,14 +48,14 @@
 #include <sys/stat.h>
 #endif
 
-#include "DataDir.h"
-#include "Sink.h"
-#include "JsonSafe.h"
-#include "FileUtil.h"
+#include "common/DataDir.h"
+#include "common/Sink.h"
+#include "common/JsonSafe.h"
+#include "common/FileUtil.h"
 #include "Lz4File.h"
-#include "Records.h"
-#include "Version.h"
-#include "RemoteDesktop.h"
+#include "common/Records.h"
+#include "common/Version.h"
+#include "common/RemoteDesktopIds.h"
 #include <tcxCurl.h>    // sink test button: one direct delivery, outcome reported
 
 using namespace std;
@@ -295,7 +295,7 @@ shared_ptr<LogIngest> logIngestFor(const string& id) {
 // ---- approval queue -------------------------------------------------------
 // Mutating fleet-/mcp/ calls (restart_app, mutating app_call) do not execute
 // directly: they enqueue here and run only once a human approves — on the
-// dashboard or via `anchorbolt approvals` on the server machine. The /mcp
+// dashboard or via `anchorbolt-server approvals` on the server machine. The /mcp
 // surface deliberately has NO approve tool, so an AI cannot approve its own
 // request. `serve --auto-approve` restores the old direct-execution behavior.
 struct Approval {
@@ -2210,7 +2210,7 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
         const string& a = args[i];
         auto next = [&](const char* flag) -> optional<string> {
             if (i + 1 >= args.size()) {
-                cerr << "anchorbolt serve: " << flag << " needs a value" << endl;
+                cerr << "anchorbolt-server serve: " << flag << " needs a value" << endl;
                 return nullopt;
             }
             return args[++i];
@@ -2220,7 +2220,7 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
             // 0.9.x: the WebSocket hub's port. Gone in 0.10.0 (commands ride
             // HTTP); accepted and ignored so an old service file still starts.
             auto v = next("--ws-port"); if (!v) return false;
-            cerr << "anchorbolt serve: --ws-port is ignored (0.10.0 has no WebSocket hub;"
+            cerr << "anchorbolt-server serve: --ws-port is ignored (0.10.0 has no WebSocket hub;"
                     " venues reach commands over the HTTP port)" << endl;
         }
         else if (a == "--data")              { auto v = next("--data"); if (!v) return false; opt.dataDir = *v; }
@@ -2236,7 +2236,7 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
             size_t used = 0;
             try { n = stoi(*v, &used); } catch (...) {}
             if (used != v->size() || n < 1 || n > kMaxThreads) {
-                cerr << "anchorbolt serve: --threads needs a number from 1 to " << kMaxThreads
+                cerr << "anchorbolt-server serve: --threads needs a number from 1 to " << kMaxThreads
                      << ", got '" << *v << "'" << endl;
                 return false;
             }
@@ -2249,7 +2249,7 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
             size_t used = 0;
             try { n = stoi(*v, &used); } catch (...) {}
             if (used != v->size() || n < control::kLiveMinWidth || n > control::kLiveMaxWidthLimit) {
-                cerr << "anchorbolt serve: --live-max-width needs a width in pixels from "
+                cerr << "anchorbolt-server serve: --live-max-width needs a width in pixels from "
                      << control::kLiveMinWidth << " to " << control::kLiveMaxWidthLimit
                      << ", got '" << *v << "'" << endl;
                 return false;
@@ -2263,7 +2263,7 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
             size_t used = 0;
             try { n = stoi(*v, &used); } catch (...) {}
             if (used != v->size() || n < 1 || n > 60) {
-                cerr << "anchorbolt serve: --live-idle-minutes needs a number of minutes from 1 to 60"
+                cerr << "anchorbolt-server serve: --live-idle-minutes needs a number of minutes from 1 to 60"
                      << ", got '" << *v << "'" << endl;
                 return false;
             }
@@ -2272,7 +2272,7 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
         else if (a == "--remote-desktop-links") {
             auto v = next("--remote-desktop-links"); if (!v) return false;
             if (*v != "on" && *v != "off") {
-                cerr << "anchorbolt serve: --remote-desktop-links needs on or off, got '" << *v
+                cerr << "anchorbolt-server serve: --remote-desktop-links needs on or off, got '" << *v
                      << "'" << endl;
                 return false;
             }
@@ -2282,14 +2282,14 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
             auto v = next("--bind"); if (!v) return false;
             in_addr probe{};
             if (inet_pton(AF_INET, v->c_str(), &probe) != 1) {
-                cerr << "anchorbolt serve: --bind needs an IPv4 address (e.g. 127.0.0.1), got '"
+                cerr << "anchorbolt-server serve: --bind needs an IPv4 address (e.g. 127.0.0.1), got '"
                      << *v << "'" << endl;
                 return false;
             }
             opt.bindAddr = *v;
         }
         else {
-            cerr << "anchorbolt serve: unknown option '" << a << "'" << endl;
+            cerr << "anchorbolt-server serve: unknown option '" << a << "'" << endl;
             return false;
         }
     }
@@ -2628,7 +2628,7 @@ Json enqueueApproval(const fs::path& dataDir, Approval a) {
     serveNotify(dataDir, a.app, "approval",
                 (a.action == "call" ? "call " + a.tool : a.action) +
                 " requested by " + a.requestedBy + " (" + id +
-                ") - approve on the dashboard or `anchorbolt approvals`");
+                ") - approve on the dashboard or `anchorbolt-server approvals`");
     for (int i = 0; i < 40 && !g_stop; i++) {
         this_thread::sleep_for(chrono::milliseconds(500));
         lock_guard<mutex> lock(g_approvalsMutex);
@@ -2645,7 +2645,7 @@ Json enqueueApproval(const fs::path& dataDir, Approval a) {
     auto it = g_approvals.find(id);
     Json ticket = (it != g_approvals.end()) ? approvalJson(id, it->second)
                                             : Json{{"id", id}, {"status", "pending"}};
-    ticket["note"] = "awaiting human approval (dashboard or `anchorbolt approvals`); "
+    ticket["note"] = "awaiting human approval (dashboard or `anchorbolt-server approvals`); "
                      "poll get_approval with this id";
     return mcpJson(ticket);
 }
@@ -6259,7 +6259,7 @@ int cmdServe(const vector<string>& args) {
     if (opt.allowCommands) {
         string err;
         if (!setAllowedCommands(*opt.allowCommands, err)) {
-            cerr << "anchorbolt serve: " << kAllowCommandsFlag << ": " << err
+            cerr << "anchorbolt-server serve: " << kAllowCommandsFlag << ": " << err
                  << " (groups: restart, live, update, call, reboot; or none)" << endl;
             return 1;
         }
@@ -6273,7 +6273,7 @@ int cmdServe(const vector<string>& args) {
     error_code ec;
     fs::create_directories(dataDir, ec);
     if (ec) {
-        cerr << "anchorbolt serve: cannot create data dir " << dataDir.string() << endl;
+        cerr << "anchorbolt-server serve: cannot create data dir " << dataDir.string() << endl;
         return 1;
     }
     g_agents.dataDir = dataDir;
@@ -8368,7 +8368,7 @@ int cmdServe(const vector<string>& args) {
     });
 
     // Approval sweeper: expire overdue pending entries, and pick up decisions
-    // the `anchorbolt approvals` CLI drops as one file per decision under
+    // the `anchorbolt-server approvals` CLI drops as one file per decision under
     // approval-decisions/ (single writer per file — no shared-file races with
     // our own approvals.json rewrites).
     thread approvalSweeper([dataDir]() {
@@ -8422,7 +8422,7 @@ int cmdServe(const vector<string>& args) {
     if (token::listOperators(dataDir.string()).empty()) {
         if (opt.requireAuth)
             logNotice("anchorbolt") << "require-auth: no operators yet - the dashboard refuses "
-                                       "everyone until one is created (anchorbolt token operator new)";
+                                       "everyone until one is created (anchorbolt-server token operator new)";
         else
             logNotice("anchorbolt") << "no operators registered: the dashboard is open to anyone "
                                        "who can reach this port (see --require-auth, --bind)";
@@ -8459,7 +8459,7 @@ int cmdServe(const vector<string>& args) {
     flushAppRegistry(dataDir);   // final snapshot so nothing since the last flush is lost
 
     if (!ok && !stoppedBySignal) {
-        cerr << "anchorbolt serve: failed to listen on port " << opt.port << "\n"
+        cerr << "anchorbolt-server serve: failed to listen on port " << opt.port << "\n"
              << "If the port looks free, on Windows it may sit inside a reserved\n"
              << "range (Hyper-V/WSL2 exclusions). Check with:\n"
              << "  netsh interface ipv4 show excludedportrange protocol=tcp\n"
@@ -8471,7 +8471,7 @@ int cmdServe(const vector<string>& args) {
 }
 
 // ---------------------------------------------------------------------------
-// `anchorbolt approvals` — server-machine CLI over the same data directory.
+// `anchorbolt-server approvals` — server-machine CLI over the same data directory.
 // list reads approvals.json; approve/deny drop a one-file-per-decision intent
 // under approval-decisions/ that the running serve's sweeper applies (so the
 // execution — which needs the command channel — always happens inside serve), then
@@ -8480,7 +8480,7 @@ int cmdServe(const vector<string>& args) {
 int cmdApprovals(const std::vector<std::string>& args) {
     for (auto& a : args) {
         if (a == "-h" || a == "--help") {
-            cout << "usage: anchorbolt approvals [list | approve [id] | deny [id]] [--data <dir>]" << endl;
+            cout << "usage: anchorbolt-server approvals [list | approve [id] | deny [id]] [--data <dir>]" << endl;
             return 0;
         }
     }
@@ -8572,7 +8572,7 @@ int cmdApprovals(const std::vector<std::string>& args) {
         if (hits.size() > 1) {
             cerr << "ambiguous: " << hits.size() << " pending approvals match";
             if (!want.empty()) cerr << " '" << want << "'";
-            cerr << " - run 'anchorbolt approvals list'" << endl;
+            cerr << " - run 'anchorbolt-server approvals list'" << endl;
             return 1;
         }
         string id = hits[0];
@@ -8605,11 +8605,11 @@ int cmdApprovals(const std::vector<std::string>& args) {
             cout << endl;
             return 0;
         }
-        cerr << "decision written but serve did not pick it up (is `anchorbolt serve` running with --data "
+        cerr << "decision written but serve did not pick it up (is `anchorbolt-server serve` running with --data "
              << dataDir << "?)" << endl;
         return 1;
     }
 
-    cerr << "usage: anchorbolt approvals [list | approve [id] | deny [id]] [--data <dir>]" << endl;
+    cerr << "usage: anchorbolt-server approvals [list | approve [id] | deny [id]] [--data <dir>]" << endl;
     return 1;
 }

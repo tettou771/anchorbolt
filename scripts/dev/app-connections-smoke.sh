@@ -3,7 +3,7 @@
 # MCP like TrussC: 4 worker threads (tcMcpLimits.h `workers`), each holding
 # its connection while keep-alive lasts (cpp-httplib, 5 s idle), so a 5th
 # connection waits until a worker is free (TrussC #2019). `anchorbolt start`
-# supervises it and streams live view to a local `anchorbolt serve` while a
+# supervises it and streams live view to a local `anchorbolt-server serve` while a
 # browser stream watches at 30 fps and live input flows (moves at ~20/s, a
 # click a second). For 20 s, every 200 ms, start's connections to the app
 # are counted (ss), and a separate client asks the app for health every
@@ -13,7 +13,7 @@
 #   b. the health poll and live input reuse their connections: their new
 #      ones (the app counts them by User-Agent and first tool) come at under
 #      1 a second. Live captures open one per call while TrussC's MCP server
-#      lacks TCP_NODELAY (kCaptureKeepAlive in src/Start.cpp): their rate
+#      lacks TCP_NODELAY (kCaptureKeepAlive in venue/src/Start.cpp): their rate
 #      and TIME_WAIT growth are printed, not judged
 #   d. live view keeps 30 fps: also catches captures kept on a connection
 #      while the app's replies wait for a delayed ACK (~13 fps)
@@ -44,6 +44,13 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+# The fleet server is its own project and binary: this repository's
+# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
+SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+if [ ! -x "$SBIN" ]; then
+    echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
+    exit 2
+fi
 for t in python3 curl jq ss; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
@@ -256,9 +263,9 @@ field() { curl -s "$URL/api/apps" | jq -r ".[] | select(.id == \"smoke\") | $1";
 
 # ---------------------------------------------------------------------------
 log "temp dir $T, serve port $PORT, app MCP port $MCP_PORT, binary $BIN"
-TOKEN=$("$BIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
-"$BIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
+"$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
 SERVE_PID=$!
 for _ in $(seq 50); do curl -s -o /dev/null "$URL/" && break; sleep 0.2; done
 # The default watchdog (10 s: a health poll every 3 s). A health poll waits

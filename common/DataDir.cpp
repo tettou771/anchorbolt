@@ -3,6 +3,7 @@
 #include <TrussC.h>
 
 #include <fstream>
+#include <ostream>
 
 #if defined(_WIN32)
 #include <windows.h>    // GetCurrentProcessId
@@ -46,6 +47,18 @@ void writeServePointer(const fs::path& dataDir, int port) {
                  getpid()
 #endif
                 }}.dump(2) << "\n";
+}
+
+void printServePointer(ostream& out) {
+    fs::path pointer = servePointerPath();
+    error_code ec;
+    if (!fs::exists(pointer, ec)) return;
+    out << "\nServe pointer (where 'anchorbolt-server serve' last kept its data):\n  "
+        << pointer.string() << "\n";
+    ifstream in(pointer);
+    Json j = Json::parse(in, nullptr, false);
+    if (j.is_object() && j.contains("dataDir") && j["dataDir"].is_string())
+        out << "      data:    " << j["dataDir"].get<string>() << "\n";
 }
 
 string resolveDataDir(const string& explicitDir, string* err) {

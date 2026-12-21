@@ -1,8 +1,9 @@
 #include "Token.h"
 #include "Sha.h"
-#include "DataDir.h"
-#include "FileUtil.h"
-#include "JsonSafe.h"
+#include "common/DataDir.h"
+#include "common/FileUtil.h"
+#include "common/JsonSafe.h"
+#include "common/Secret.h"
 
 #include <TrussC.h>
 
@@ -156,7 +157,7 @@ FileStamp stampOf(const fs::path& p) {
 // The parsed roster, kept between requests: agent auth reads it on every
 // ingest request, and parsing it each time costs O(apps) per request. Reused
 // while the registry files' stamps are unchanged; any write (serve's own or
-// `anchorbolt token ...` beside it) changes them. A read racing a write may
+// `anchorbolt-server token ...` beside it) changes them. A read racing a write may
 // cache the new content under the old stamp; the next call just reloads. A
 // read that fails (unreadable, not valid JSON) is never cached: the previous
 // roster stays in use, or, with none, this call denies and the next one reads
@@ -193,7 +194,7 @@ shared_ptr<const Json> appsView(const string& dataDir) {
 // Every load-modify-save of the roster (mintAgent, revokeAgent, setGroup,
 // setHidden, setDescription) holds this, so two HTTP workers changing
 // different apps at once cannot lose one of the changes. (Another process,
-// e.g. `anchorbolt token` beside a running serve, is not covered.)
+// e.g. `anchorbolt-server token` beside a running serve, is not covered.)
 mutex g_appsWriteMutex;
 
 bool saveApps(const string& dataDir, const Json& apps) {
@@ -229,14 +230,7 @@ void pruneAppEntry(Json& apps, const string& id) {
 
 // 32 random bytes from the OS CSPRNG, as "<prefix><hex>".
 string mintToken(const char* prefix) {
-    random_device rd;  // /dev/urandom-backed on POSIX
-    string tok = prefix;
-    static const char* hex = "0123456789abcdef";
-    for (int i = 0; i < 8; ++i) {
-        uint32_t v = rd();
-        for (int j = 28; j >= 0; j -= 4) tok.push_back(hex[(v >> j) & 0xF]);
-    }
-    return tok;
+    return prefix + secret::mint();
 }
 
 bool validRole(const string& r) {
@@ -255,13 +249,13 @@ vector<string> scopeVec(const Json& entry) {
 // To stderr with exit 1 on a bad call; to stdout with exit 0 for --help.
 int usage(bool requested = false) {
     (requested ? cout : cerr) <<
-        "usage: anchorbolt token agent new <app-id>        [--data <dir>]\n"
-        "       anchorbolt token agent revoke <app-id>     [--data <dir>]\n"
-        "       anchorbolt token operator new <name> --role viewer|operator|admin\n"
-        "                          [--scope <g1,app:id,...>] [--data <dir>]\n"
-        "       anchorbolt token operator revoke <name>    [--data <dir>]\n"
-        "       anchorbolt token renew <name>              [--data <dir>]\n"
-        "       anchorbolt token list                     [--data <dir>]" << endl;
+        "usage: anchorbolt-server token agent new <app-id>        [--data <dir>]\n"
+        "       anchorbolt-server token agent revoke <app-id>     [--data <dir>]\n"
+        "       anchorbolt-server token operator new <name> --role viewer|operator|admin\n"
+        "                                 [--scope <g1,app:id,...>] [--data <dir>]\n"
+        "       anchorbolt-server token operator revoke <name>    [--data <dir>]\n"
+        "       anchorbolt-server token renew <name>              [--data <dir>]\n"
+        "       anchorbolt-server token list                     [--data <dir>]" << endl;
     return requested ? 0 : 1;
 }
 
@@ -295,10 +289,6 @@ namespace token {
 
 // A session lasts as long as its cookie (Max-Age 30 days).
 constexpr int64_t kSessionTtlSec = 30 * 24 * 3600;
-
-string mintSecret() {
-    return mintToken("");
-}
 
 // --- agent tokens ---
 
@@ -738,13 +728,13 @@ int cmdToken(const vector<string>& args) {
     // token renew <operator-name> — re-mint keeping role + scope.
     if (rest[0] == "renew") {
         if (rest.size() < 2) {
-            cerr << "usage: anchorbolt token renew <operator-name>" << endl;
+            cerr << "usage: anchorbolt-server token renew <operator-name>" << endl;
             return 1;
         }
         string tok = token::renewOperator(dataDir, rest[1]);
         if (tok.empty()) {
             cerr << "no operator named '" << rest[1] << "'. Create one with:\n"
-                 << "  anchorbolt token operator new " << rest[1]
+                 << "  anchorbolt-server token operator new " << rest[1]
                  << " --role viewer|operator|admin" << endl;
             return 1;
         }
@@ -803,7 +793,7 @@ int cmdToken(const vector<string>& args) {
             for (auto& a : before) if (a.value("id", "") == id) replacing = true;
             string tok = token::mintAgent(dataDir, id);
             if (tok.empty()) {
-                cerr << "anchorbolt token: cannot write agent registry" << endl;
+                cerr << "anchorbolt-server token: cannot write agent registry" << endl;
                 return 1;
             }
             cout << (replacing ? "replaced agent token for '" : "new agent token for '")
@@ -830,7 +820,7 @@ int cmdToken(const vector<string>& args) {
     if (type == "operator") {
         if (verb == "new") {
             if (!validRole(role)) {
-                cerr << "anchorbolt token operator new: --role viewer|operator|admin is required" << endl;
+                cerr << "anchorbolt-server token operator new: --role viewer|operator|admin is required" << endl;
                 return 1;
             }
             vector<string> scope = parseScopeArg(scopeArg);
@@ -839,7 +829,7 @@ int cmdToken(const vector<string>& args) {
             for (auto& e : before) if (e.value("name", "") == id) replacing = true;
             string tok = token::mintOperator(dataDir, id, role, scope);
             if (tok.empty()) {
-                cerr << "anchorbolt token: cannot write operator registry" << endl;
+                cerr << "anchorbolt-server token: cannot write operator registry" << endl;
                 return 1;
             }
             cout << (replacing ? "replaced operator '" : "new operator '")

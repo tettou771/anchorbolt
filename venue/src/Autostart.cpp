@@ -18,7 +18,7 @@
 #include "Autostart.h"
 #include "Start.h"
 #include "SysUtil.h"
-#include "FileUtil.h"
+#include "common/FileUtil.h"
 #include "Kiosk.h"
 
 #include <TrussC.h>

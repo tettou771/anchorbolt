@@ -2,9 +2,9 @@
 
 [English](ARCHITECTURE.md) ・ [← README](../README.ja.md) ・ [Get started](GET_STARTED.ja.md)
 
-リファレンスと、その理由。AnchorBolt がどう組み立てられているか、そしてなぜその選択になっているか。手順に沿った使い方は [Get Started ガイド](GET_STARTED.ja.md)を、すべてのフラグは `anchorbolt --help` を参照してください。
+リファレンスと、その理由。AnchorBolt がどう組み立てられているか、そしてなぜその選択になっているか。手順に沿った使い方は [Get Started ガイド](GET_STARTED.ja.md)を、すべてのフラグは `anchorbolt --help`（venue 側）と `anchorbolt-server --help`（フリートサーバー）を参照してください。
 
-- [1つのバイナリ、2つの役割](#1つのバイナリ2つの役割)
+- [2つのバイナリ、1つのコードベース](#2つのバイナリ1つのコードベース)
 - [プロセス監視（`start`）](#プロセス監視start)
 - [記録の配送 — ハートビート、イベント、画像](#記録の配送--ハートビートイベント画像)
 - [ログ配送 — オフラインスプール](#ログ配送--オフラインスプール)
@@ -26,14 +26,16 @@
 
 ---
 
-## 1つのバイナリ、2つの役割
+## 2つのバイナリ、1つのコードベース
 
-AnchorBolt は、4つのサブコマンドを持つ単一の実行ファイルとして提供されます：
+AnchorBolt は 1 つのリポジトリから 2 つの実行ファイルをビルドします。venue のマシン用の `anchorbolt` と、フリートサーバー用の `anchorbolt-server` です。主なサブコマンド：
 
 - **`anchorbolt start`** — 会場側のスーパーバイザー。運用環境（`TRUSSC_MCP`、`TRUSSC_MCP_PORT`、`TRUSSC_LOG_FILE`）を注入した状態でアプリを起動し、監視し、再起動し、そして `--server` を指定すればハートビート、イベント、サムネイル、ログを手元へ送ります。
-- **`anchorbolt serve`** — フリートサーバー。ダッシュボード、取り込みエンドポイント、DB を使わないストレージ、コマンドチャンネル、そして AI 向けの `/mcp`。
-- **`anchorbolt token`** — サーバー側で2種類のトークンを発行・失効させます。
-- **`anchorbolt approvals`** — サーバーマシン上で AI の承認キューを一覧・裁定します。
+- **`anchorbolt-server serve`** — フリートサーバー。ダッシュボード、取り込みエンドポイント、DB を使わないストレージ、コマンドチャンネル、そして AI 向けの `/mcp`。
+- **`anchorbolt-server token`** — サーバー側で2種類のトークンを発行・失効させます。
+- **`anchorbolt-server approvals`** — サーバーマシン上で AI の承認キューを一覧・裁定します。
+
+venue 側のバイナリには `deploy`、`autostart`、`kiosk`、`where` もあり、サーバー側のバイナリにも独自の `where` があります。どちらも相手側のコマンドは受け付けず、正しいバイナリの名前を 1 行出して終了ステータス 2 で終わります。ソースも同じ分け方で、別々にビルドする TrussC のプロジェクト `venue/`（venue 側）と `server/`（フリートサーバー）、それに両方で使う `common/`（記録の形式、データディレクトリの解決、Webhook の sink、E2E の core）です。状態ディレクトリと、ディスク上の形式はすべて共通で、変わっていません。
 
 ワイヤープロトコルの両端は1つのコードベースに含まれていて、**`start` と `serve` はどちらも AnchorBolt 0.9.0 以降である必要があります**：両者は記録プロトコル3（下記）で話します。このプロトコルはまだ暫定で、AnchorBolt が TrussC に同梱されるまでは変わることがあります。食い違いは黙って起きず、はっきり失敗します：古い `serve` につないだ `start` は「両側を同じバージョンにする」という1行をログに出し（アプリの監視はローカルで続け、記録は spool に貯めておきます）、`serve` は古い形のリクエストに、同じことを書いた本文付きの 400 を返します。ログのエンドポイントは、古いエージェントからのバッチも引き続き受け付けます（ログ配送を参照）。
 
@@ -294,7 +296,7 @@ speed と balanced の幅の上限は、mode の上限、browser の `w`、`serv
 
 **エージェントトークン**（`config/apps.json` 内、`{app-id: {token: <sha256>, group, hidden}}`——アプリの唯一の台帳で、各アプリのグループと表示状態も一緒に持ちます）——アプリの、送信専用のアイデンティティ。**オープンモードはありません**：すべての取り込みリクエストとコマンドチャンネルのリクエストが認証を通らなければならず、fleet はデフォルトで閉じていて、URL を知っているだけでは何もできません。id は発行時にトークンに束縛され、アプリは id を自分で名乗るのではなくトークンから導出します（`POST /api/whoami`、ハッシュの逆引き）——だから `--id` は存在せず、エージェントトークンが漏れたときの被害範囲もそのアプリ1つの偽データに限られ、別の id へのなりすましはできません。`--server` を指定しないアプリはこれをすべてスキップします（ローカル専用の監視にトークンは不要）。
 
-**オペレータートークン**（`config/operators.json`、`{name: {role, hash, created, scope}}`）——ダッシュボードにいる人間（と AI）。ロールは **viewer**（読み取り専用）、**operator**（＋再起動／アップデート／リブート／コントロール／アラートのクリア）、**admin**（＋設定ページ）。live view はコントロールとセットなので operator 以上が要ります。このクラスには*オープンモードがあります*：オペレーターが1人も登録されていなければダッシュボードは開放状態です（ブートストラップ経路——最初の admin を発行するために設定ページへ到達できるように）。オペレーターが1人でも登録されていれば、ダッシュボードはログインを要求します。`serve --require-auth` を付けるとオープンモードが無効になり、オペレーターが1人もいない間はロールが必要な呼び出しがすべて拒否されます（`anchorbolt token operator new` で作成するまで）。`operators.json` が存在するのに読めない（壊れている、JSON オブジェクトでない）場合は、常にアクセスを拒否し、ログに記録します。`serve --bind <addr>` で特定のインターフェースだけで待ち受けられます（HTTP ポートとコマンドチャンネルの両方）。例：リバースプロキシの背後なら `--bind 127.0.0.1`。トークンは **HttpOnly クッキー**に載るので（だから `<img>` のサムネイルも認証を通せます。これは `Authorization` ヘッダーではできないことです）、リクエストのたびにハッシュと再照合されます——だから、あるオペレーターを失効させれば、次のポーリング時にロックアウトされ、無効化すべきセッションテーブルもありません。
+**オペレータートークン**（`config/operators.json`、`{name: {role, hash, created, scope}}`）——ダッシュボードにいる人間（と AI）。ロールは **viewer**（読み取り専用）、**operator**（＋再起動／アップデート／リブート／コントロール／アラートのクリア）、**admin**（＋設定ページ）。live view はコントロールとセットなので operator 以上が要ります。このクラスには*オープンモードがあります*：オペレーターが1人も登録されていなければダッシュボードは開放状態です（ブートストラップ経路——最初の admin を発行するために設定ページへ到達できるように）。オペレーターが1人でも登録されていれば、ダッシュボードはログインを要求します。`serve --require-auth` を付けるとオープンモードが無効になり、オペレーターが1人もいない間はロールが必要な呼び出しがすべて拒否されます（`anchorbolt-server token operator new` で作成するまで）。`operators.json` が存在するのに読めない（壊れている、JSON オブジェクトでない）場合は、常にアクセスを拒否し、ログに記録します。`serve --bind <addr>` で特定のインターフェースだけで待ち受けられます（HTTP ポートとコマンドチャンネルの両方）。例：リバースプロキシの背後なら `--bind 127.0.0.1`。トークンは **HttpOnly クッキー**に載るので（だから `<img>` のサムネイルも認証を通せます。これは `Authorization` ヘッダーではできないことです）、リクエストのたびにハッシュと再照合されます——だから、あるオペレーターを失効させれば、次のポーリング時にロックアウトされ、無効化すべきセッションテーブルもありません。
 
 **スコープ**はオペレーターが見られる範囲を狭めます：グループ名または `app:<id>` エントリの配列で、空はすべてを意味します。スコープ外のアプリはどこでも 404 になります——ウォール、アプリごとの全エンドポイント、そしてフリートの `/mcp`——だから、アプリの存在そのものすら、スコープを絞られたクライアントには漏れません。
 
@@ -307,7 +309,7 @@ speed と balanced の幅の上限は、mode の上限、browser の `w`、`serv
 
 ## E2E 暗号化（土台のみ、まだ使っていない）
 
-予定：venue が log、画像、heartbeat、event の本文を、tenant の公開鍵で暗号化して送ります。serve の disk、backup、data の写しには暗号文しか残りません。tenant の秘密鍵はメンバーの browser と登録した device にだけあり、serve にはありません。**段 1 は、暗号の土台と下の byte の形だけです**。`start` と `serve` はまだ呼ばず、何も暗号化せず、鍵も作らず送りません。コードは `src/E2E.{h,cpp}`（C++）と `src/dashboard/e2e.js`（browser 用。dashboard はまだ読み込みません）。両側が同じ byte を作ることを `scripts/dev/e2e-smoke.sh` で確かめます。
+予定：venue が log、画像、heartbeat、event の本文を、tenant の公開鍵で暗号化して送ります。serve の disk、backup、data の写しには暗号文しか残りません。tenant の秘密鍵はメンバーの browser と登録した device にだけあり、serve にはありません。**段 1 は、暗号の土台と下の byte の形だけです**。`start` と `serve` はまだ呼ばず、何も暗号化せず、鍵も作らず送りません。コードは `common/E2E.{h,cpp}`（C++）と `server/dashboard/e2e.js`（browser 用。dashboard はまだ読み込みません）。両側が同じ byte を作ることを `scripts/dev/e2e-smoke.sh` で確かめます。
 
 **方式。** HPKE（RFC 9180）の Base mode。DHKEM(X25519, HKDF-SHA256)、HKDF-SHA256、AES-256-GCM。どの封筒にも、venue の Ed25519 の署名を封筒全体に付けます。tenant の鍵を持つメンバーでも venue になりすませず、鍵を持たない serve も署名を確かめて偽物を捨てられます。鍵はどれも raw の 32 byte で、JSON の中では padding 無しの base64url です。X25519 の結果が全部 0 になる物（low-order の公開鍵、RFC 9180 7.1.4）は断ります。
 
@@ -335,7 +337,7 @@ speed と balanced の幅の上限は、mode の上限、browser の `w`、`serv
 
 | library | 版 | license | 使う所 |
 |---|---|---|---|
-| [TF-PSA-Crypto](https://github.com/Mbed-TLS/TF-PSA-Crypto)（Mbed TLS 4.1 LTS の暗号の部分） | 1.1.0。`local.cmake` が SHA-256 を固定して取ってくる | Apache-2.0 OR GPL-2.0-or-later（Apache-2.0 で使う） | SHA-256、HMAC、AES-GCM、乱数 |
+| [TF-PSA-Crypto](https://github.com/Mbed-TLS/TF-PSA-Crypto)（Mbed TLS 4.1 LTS の暗号の部分） | 1.1.0。`common/anchorbolt.cmake` が SHA-256 を固定して取ってくる | Apache-2.0 OR GPL-2.0-or-later（Apache-2.0 で使う） | SHA-256、HMAC、AES-GCM、乱数 |
 | [Monocypher](https://monocypher.org) | 4.0.3。`third_party/monocypher` に同梱 | BSD-2-Clause か CC0-1.0（`LICENCE.md`） | X25519、Ed25519 |
 | WebCrypto | browser の物 | — | `e2e.js` の全部。JS の library は無し |
 
@@ -395,13 +397,13 @@ claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
 決定の方法は2つ、どちらも人間専用です——`/mcp` 側には意図的に approve ツールが存在しないので、AI が自分のリクエストを自己承認することは構造的にできません：
 
 - **ダッシュボード：** スコープがそのアプリを含む operator 以上に、ヘッダーへ `approvals N` カプセルが現れます。パネルで Approve / Deny。
-- **サーバーマシン：** `anchorbolt approvals list | approve [id] | deny [id]`。ID は一意なプレフィックスで指定できます（`approve 3f`）。pending が1件だけなら ID は省略可能です。CLI の決定は `state/approval-decisions/` 以下に1決定1ファイルで書かれ、serve のスイーパー（約2秒周期）が拾います——だから CLI が serve 自身の `state/approvals.json` 書き込みと競合することはなく、実行（コマンドチャンネルが必要）は常に serve の内部で行われます。
+- **サーバーマシン：** `anchorbolt-server approvals list | approve [id] | deny [id]`。ID は一意なプレフィックスで指定できます（`approve 3f`）。pending が1件だけなら ID は省略可能です。CLI の決定は `state/approval-decisions/` 以下に1決定1ファイルで書かれ、serve のスイーパー（約2秒周期）が拾います——だから CLI が serve 自身の `state/approvals.json` 書き込みと競合することはなく、実行（コマンドチャンネルが必要）は常に serve の内部で行われます。
 
 キューは `state/approvals.json` に永続化され、serve の再起動を生き延びます。`--data` なしでデータディレクトリを見つけるために、CLI は serve が起動時に書く**ランタイムポインター**——プラットフォームの状態ディレクトリ（Linux は `~/.local/state/anchorbolt/`、macOS は `~/Library/Logs/anchorbolt/`、Windows は `%LOCALAPPDATA%\anchorbolt\`）内の `serve.json`（`dataDir`・`port`・`pid`）——を読みます。解決順は：明示的な `--data` > `./anchorbolt-data` > ポインター（そのディレクトリが実在する間だけ信用されます。serve の起動ごとに書き直され、削除はされないので、serve が停止していてもキューのファイルに対して CLI は動き続けます）。ポインターはユーザーごとです：CLI は serve プロセスと同じユーザーで実行してください。
 
 `serve --auto-approve` で従来の直接実行に戻せます（20秒の待ちが割に合わない、信頼できる LAN など）。
 
-承認は、リクエストした本人とは別の人が決定します。たとえば `/mcp` 経由でオペレーター `bob` のトークンで出したリクエストは、`bob` 自身のダッシュボードセッションでは承認できません（別のオペレーター、またはサーバーマシンでの `anchorbolt approvals` を使います）。ダッシュボードからのコマンドと承認の決定には、サインイン済みのセッション（`os-...`）が必要です。オペレータートークンでログインするとセッションに交換されるので、クッキーにトークン自体は載りません。セッションの有効期間はクッキーと同じ30日で、`/api/logout` はサーバー側でもセッションを終了します。
+承認は、リクエストした本人とは別の人が決定します。たとえば `/mcp` 経由でオペレーター `bob` のトークンで出したリクエストは、`bob` 自身のダッシュボードセッションでは承認できません（別のオペレーター、またはサーバーマシンでの `anchorbolt-server approvals` を使います）。ダッシュボードからのコマンドと承認の決定には、サインイン済みのセッション（`os-...`）が必要です。オペレータートークンでログインするとセッションに交換されるので、クッキーにトークン自体は載りません。セッションの有効期間はクッキーと同じ30日で、`/api/logout` はサーバー側でもセッションを終了します。
 
 > **オープンモードの注意：** オペレーターが1人も登録されていないと、`/mcp` は全員に admin を与えます——つまり、URL を知っている誰もがリモート再起動できてしまいます。サーバーを公に公開する*前に*、オペレーターの admin トークンを登録してください。承認キューはオープンモードでも機能しますが、ダッシュボードにいる誰もが承認できてしまいます。
 

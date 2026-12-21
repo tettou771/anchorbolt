@@ -38,6 +38,13 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+# The fleet server is its own project and binary: this repository's
+# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
+SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+if [ ! -x "$SBIN" ]; then
+    echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
+    exit 2
+fi
 OLDBIN=${2:-}
 [ -n "$OLDBIN" ] && OLDBIN=$(cd "$(dirname "$OLDBIN")" && pwd)/$(basename "$OLDBIN")
 for t in python3 curl; do
@@ -83,7 +90,7 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 start_serve() {  # [binary]
-    "${1:-$BIN}" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
+    "${1:-$SBIN}" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!
     for _ in $(seq 50); do
         curl -s -o /dev/null "$URL/" && return 0
@@ -350,7 +357,7 @@ start_serve
 kill_serve
 declare -A TOK
 for a in $APPS v4 v5; do
-    TOK[$a]=$("$BIN" token agent new "$a" --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+    TOK[$a]=$("$SBIN" token agent new "$a" --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
     [ -n "${TOK[$a]}" ] || { echo "token minting failed" >&2; exit 1; }
 done
 if [ -d "$DATA/config" ]; then AD=$DATA/apps; else AD=$DATA; fi

@@ -6,7 +6,7 @@
 #      low-order X25519 points, envelope / AAD / record layouts, every 1-bit
 #      change of an envelope, wrong keys, venue cert and rotation statement,
 #      the venue key file (0600, reload, refusals)
-#   b. headless Chrome with src/dashboard/e2e.js: the same vectors and
+#   b. headless Chrome with server/dashboard/e2e.js: the same vectors and
 #      layouts, then C++ seals and the browser opens, and the browser seals
 #      (and signs a venue cert and a rotation) and C++ opens: envelopes with
 #      signatures, exported keys, chunk and live records with counters
@@ -14,6 +14,7 @@
 #   is found. Set CHROME=<path> to pick a browser.
 #
 #   scripts/dev/e2e-smoke.sh <path to anchorbolt binary>
+#   (anchorbolt-server: server/bin/anchorbolt-server, or $ANCHORBOLT_SERVER)
 #
 # Works in a temp dir (honors TMPDIR). Chrome's own temp files go to
 # CHROME_TMPDIR (default: a new dir under /tmp; its socket paths must be
@@ -26,6 +27,13 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+# The fleet server is its own project and binary: this repository's
+# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
+SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+if [ ! -x "$SBIN" ]; then
+    echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
+    exit 2
+fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 VECTORS=$HERE/e2e/hpke-base-vectors.json
 
@@ -44,26 +52,29 @@ trap cleanup EXIT
 
 fail=0
 
-echo "== a. C++ selftest"
-if TMPDIR=$T "$BIN" e2e-selftest --vectors "$VECTORS" > "$T/selftest.out" 2>&1; then
-    tail -n 3 "$T/selftest.out"
-else
-    cat "$T/selftest.out"
-    echo "FAIL: e2e-selftest"
-    fail=1
-fi
-# The selftest must not have made a venue key in the real state dir.
-if [ -e "$XDG_STATE_HOME/anchorbolt/venue-key.json" ]; then
-    echo "FAIL: selftest wrote a venue key into the state dir"
-    fail=1
-fi
-# e2e-selftest stays out of the help.
-if "$BIN" --help --verbose 2>&1 | grep -q e2e-selftest; then
-    echo "FAIL: e2e-selftest is listed in the help"
-    fail=1
-fi
+# Both binaries carry the same E2E core.
+for B in "$BIN" "$SBIN"; do
+    echo "== a. C++ selftest ($(basename "$B"))"
+    if TMPDIR=$T "$B" e2e-selftest --vectors "$VECTORS" > "$T/selftest.out" 2>&1; then
+        tail -n 3 "$T/selftest.out"
+    else
+        cat "$T/selftest.out"
+        echo "FAIL: e2e-selftest ($(basename "$B"))"
+        fail=1
+    fi
+    # The selftest must not have made a venue key in the real state dir.
+    if [ -e "$XDG_STATE_HOME/anchorbolt/venue-key.json" ]; then
+        echo "FAIL: selftest ($(basename "$B")) wrote a venue key into the state dir"
+        fail=1
+    fi
+    # e2e-selftest stays out of the help.
+    if "$B" --help --verbose 2>&1 | grep -q e2e-selftest; then
+        echo "FAIL: e2e-selftest is listed in the help of $(basename "$B")"
+        fail=1
+    fi
+done
 
-echo "== b. browser (src/dashboard/e2e.js)"
+echo "== b. browser (server/dashboard/e2e.js)"
 CHROME=${CHROME:-}
 if [ -z "$CHROME" ]; then
     for c in google-chrome google-chrome-stable chromium chromium-browser; do

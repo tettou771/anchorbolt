@@ -2,7 +2,7 @@
 # Record delivery smoke test (Linux): a venue (`anchorbolt start`) supervises
 # a tiny fake TrussC app (health, screenshots, alerts over MCP) and sends its
 # records (heartbeats, events, thumbnails) to a local fleet server
-# (`anchorbolt serve`), while the test kills, restores and blocks things.
+# (`anchorbolt-server serve`), while the test kills, restores and blocks things.
 # After each scenario it waits for delivery to settle and checks that every
 # record the venue made is stored exactly once, with the time it was made,
 # and that notifications behave (no offline/online flapping from a resend,
@@ -20,6 +20,13 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+# The fleet server is its own project and binary: this repository's
+# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
+SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+if [ ! -x "$SBIN" ]; then
+    echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
+    exit 2
+fi
 for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
@@ -146,7 +153,7 @@ HOOK_PID=$!
 touch "$T/notify.jsonl"
 
 start_serve() {
-    "$BIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 \
+    "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 \
         --notify-within "$NOTIFY_WITHIN" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!
     for _ in $(seq 50); do
@@ -261,9 +268,9 @@ settle_and_check() {  # $1 = scenario name
 
 # ---------------------------------------------------------------------------
 log "temp dir $T, serve port $PORT"
-TOKEN=$("$BIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
-STOKEN=$("$BIN" token agent new skew --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
-CTOKEN=$("$BIN" token agent new capapp --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+STOKEN=$("$SBIN" token agent new skew --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+CTOKEN=$("$SBIN" token agent new capapp --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] && [ -n "$STOKEN" ] && [ -n "$CTOKEN" ] || { echo "token minting failed" >&2; exit 1; }
 # Fleet-wide notifications (serve moves this to config/notify.json).
 echo '[{"url": "http://127.0.0.1:'$HOOK_PORT'/hook"}]' > "$DATA/sinks.json"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Live view modes and the idle stop (Linux): `anchorbolt start` supervises a
 # tiny fake TrussC app and streams through a small proxy that can limit the
-# venue's upload to a local `anchorbolt serve`. Checks:
+# venue's upload to a local `anchorbolt-server serve`. Checks:
 #   a. the mode: balanced when nobody picked one (/view reply, poll
 #      headers); a pick through /view applies to the app, the last pick wins
 #      and names who picked it; a bad mode is refused; the pick goes back to
@@ -47,6 +47,13 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+# The fleet server is its own project and binary: this repository's
+# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
+SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+if [ ! -x "$SBIN" ]; then
+    echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
+    exit 2
+fi
 [ -n "$PREV" ] && PREV=$(cd "$(dirname "$PREV")" && pwd)/$(basename "$PREV")
 for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
@@ -402,11 +409,11 @@ stream() { python3 -I "$T/stream.py" "$PORT" "$@"; }
 
 # ---------------------------------------------------------------------------
 log "temp dir $T, serve port $PORT, proxy $PROXY_PORT, binary $BIN"
-TOKEN=$("$BIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
 
 log "a. the mode: default, last pick wins, reset"
-ANCHORBOLT_TEST_LIVE_MODE_RESET_SEC=6 start_serve "$BIN"
+ANCHORBOLT_TEST_LIVE_MODE_RESET_SEC=6 start_serve "$SBIN"
 appmode '{}'
 start_venue
 R=$(view '{"v":"a0","idle":0}')
@@ -418,9 +425,9 @@ check "the venue is told live.mode balanced, maxWidthSet false ($(last_live))" \
     eval '[ "$(last_live | jq -r "[.mode, .maxWidthSet] | join(\" \")")" = "balanced false" ]'
 H=$(curl -s -o /dev/null -D - "$URL/api/live/smoke?v=a2&idle=0" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-mode" {print $2}')
 check "the poll says X-Live-Mode: balanced (got $H)" [ "$H" = balanced ]
-"$BIN" token operator new keeper --role admin --data "$DATA" > /dev/null
-ALICE=$("$BIN" token operator new alice --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
-BOB=$("$BIN" token operator new bob --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+"$SBIN" token operator new keeper --role admin --data "$DATA" > /dev/null
+ALICE=$("$SBIN" token operator new alice --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+BOB=$("$SBIN" token operator new bob --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
 WCOOKIE=$ALICE watch_live a4 "idle=0"; WA=$WATCH   # with operators, the first watcher needs a login
 RA=$(view '{"v":"alice","idle":0,"mode":"speed"}' "$ALICE")
 check "an operator picks speed: the reply says speed by alice ($RA)" \
@@ -440,9 +447,9 @@ check "...and so is one with no login (401)" \
 for _ in $(seq 50); do [ "$(last_live | jq -r .mode)" = detail ] && break; sleep 0.2; done
 check "the venue is told live.mode detail ($(last_live | jq -c .))" [ "$(last_live | jq -r .mode)" = detail ]
 check "serve logs the pick" grep -q 'live view of smoke: mode detail (by bob)' "$T/serve.log"
-"$BIN" token operator revoke alice --data "$DATA" > /dev/null
-"$BIN" token operator revoke bob --data "$DATA" > /dev/null
-"$BIN" token operator revoke keeper --data "$DATA" > /dev/null   # open mode again
+"$SBIN" token operator revoke alice --data "$DATA" > /dev/null
+"$SBIN" token operator revoke bob --data "$DATA" > /dev/null
+"$SBIN" token operator revoke keeper --data "$DATA" > /dev/null   # open mode again
 check "open mode: the pick is by 'open' ($(view '{"v":"o","idle":0,"mode":"speed"}' | jq -c .))" \
     [ "$(view '{"v":"o","idle":0}' | jq -r .by)" = open ]
 unwatch "$W"
@@ -460,7 +467,7 @@ stop_venue
 stop_serve
 
 log "b. speed"
-start_serve "$BIN"
+start_serve "$SBIN"
 appmode '{}'
 : > "$T/shots.jsonl"
 start_venue
@@ -565,7 +572,7 @@ proxy '{}'
 unwatch "$W"
 stop_venue
 stop_serve
-start_serve "$BIN" --live-max-width 1600
+start_serve "$SBIN" --live-max-width 1600
 start_venue
 watch_live d3 "idle=0"; W=$WATCH
 set_mode detail
@@ -578,7 +585,7 @@ check "...and balanced is capped by it too (got $(frame_w))" eval '[ "$(frame_w)
 unwatch "$W"
 stop_venue
 stop_serve
-start_serve "$BIN" --live-max-width 2560
+start_serve "$SBIN" --live-max-width 2560
 start_venue
 watch_live d4 "idle=0"; W=$WATCH
 set_mode detail
@@ -601,7 +608,7 @@ wait_win() {  # $1 = X-Live-Window value ("" = none), $2 = seconds
     return 1
 }
 appmode '{}'
-start_serve "$BIN"
+start_serve "$SBIN"
 start_venue
 watch_live h1 "idle=0"; W=$WATCH
 wait_w 1920 15
@@ -629,7 +636,7 @@ stop_venue
 stop_serve
 
 log "e. idle"
-ANCHORBOLT_TEST_LIVE_IDLE_SEC=6 start_serve "$BIN"
+ANCHORBOLT_TEST_LIVE_IDLE_SEC=6 start_serve "$SBIN"
 check "/api/me says the idle limit ($(curl -s "$URL/api/me" | jq -c .liveIdleSec))" \
     [ "$(curl -s "$URL/api/me" | jq .liveIdleSec)" = 6 ]
 start_venue
@@ -681,19 +688,19 @@ stop_serve
 
 log "f. --live-idle-minutes"
 for v in 0 61 abc; do
-    timeout 10 "$BIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --live-idle-minutes "$v" > "$T/bad.out" 2>&1
+    timeout 10 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --live-idle-minutes "$v" > "$T/bad.out" 2>&1
     RC=$?
     check "--live-idle-minutes $v refused (exit $RC: $(head -1 "$T/bad.out"))" \
         eval '[ $RC != 0 ] && [ $RC != 124 ] && grep -q "live-idle-minutes needs a number of minutes from 1 to 60" "$T/bad.out"'
 done
 for v in 1 60; do
     : > "$T/serve.log"
-    start_serve "$BIN" --live-idle-minutes "$v"
+    start_serve "$SBIN" --live-idle-minutes "$v"
     check "--live-idle-minutes $v accepted (/api/me $(curl -s "$URL/api/me" | jq .liveIdleSec))" \
         eval '[ "$(curl -s "$URL/api/me" | jq .liveIdleSec)" = $((v * 60)) ] && grep -q "after $((v * 60)) s without input" "$T/serve.log"'
     stop_serve
 done
-start_serve "$BIN"
+start_serve "$SBIN"
 check "default: 5 minutes ($(curl -s "$URL/api/me" | jq .liveIdleSec))" [ "$(curl -s "$URL/api/me" | jq .liveIdleSec)" = 300 ]
 stop_serve
 
@@ -717,7 +724,7 @@ if [ -n "$PREV" ]; then
     unwatch "$W"
     stop_venue
     stop_serve
-    start_serve "$BIN"
+    start_serve "$SBIN"
     start_venue "$PREV"
     set_mode detail
     watch_live g2 "idle=0"; W=$WATCH

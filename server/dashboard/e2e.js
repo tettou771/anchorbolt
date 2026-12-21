@@ -1,6 +1,6 @@
 // anchorbolt E2E core for the browser (stage 1: not yet loaded by the
 // dashboard). WebCrypto only, no library. The byte formats are the ones in
-// src/E2E.h and docs/ARCHITECTURE.md ("E2E encryption"); C++ and this file
+// common/E2E.h and docs/ARCHITECTURE.md ("E2E encryption"); C++ and this file
 // must stay byte-identical, which scripts/dev/e2e-smoke.sh checks.
 //
 //   HPKE (RFC 9180) Base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256,

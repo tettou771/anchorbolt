@@ -19,9 +19,9 @@ vs/
 # Build scripts (generated, OS dependent)
 build-web.*
 
-# Binary output (keep data folder)
-bin/*
-!bin/data/
+# Binary output (keep data folder), venue/bin and server/bin
+**/bin/*
+!**/bin/data/
 
 # IDE specific
 .vscode/

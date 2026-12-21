@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Push thread smoke test (Linux): the supervision loop must not wait on the
 # fleet server. A venue (`anchorbolt start`) supervises a tiny app that
-# writes numbered lines and pushes to a local `anchorbolt serve`. The test
+# writes numbered lines and pushes to a local `anchorbolt-server serve`. The test
 # kills the app and times how long the venue takes to restart it, first with
 # a healthy server, then with the server frozen (SIGSTOP: connections are
 # accepted but never answered, so every request runs into its timeout).
@@ -21,6 +21,13 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+# The fleet server is its own project and binary: this repository's
+# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
+SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+if [ ! -x "$SBIN" ]; then
+    echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
+    exit 2
+fi
 for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
@@ -85,7 +92,7 @@ chmod +x "$T/app/smokeapp"
 export APP_PIDFILE=$T/app.pid
 
 start_serve() {
-    "$BIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
+    "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!
     for _ in $(seq 50); do
         curl -s -o /dev/null "$URL/" && return 0
@@ -172,7 +179,7 @@ app_age() {  # seconds since the server last heard from the venue
 
 # ---------------------------------------------------------------------------
 log "temp dir $T, serve port $PORT, binary $BIN"
-TOKEN=$("$BIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
 start_serve
 start_venue --server "$URL" --token "$TOKEN"

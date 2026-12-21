@@ -40,18 +40,13 @@
 // stat of the file shows it unchanged; any rewrite, by serve or the CLI,
 // changes that.)
 //
-// CLI: anchorbolt token agent new|revoke <app-id>
-//      anchorbolt token operator new <name> --role viewer|operator|admin [--scope a,app:b]
-//      anchorbolt token operator revoke <name>
-//      anchorbolt token list
+// CLI: anchorbolt-server token agent new|revoke <app-id>
+//      anchorbolt-server token operator new <name> --role viewer|operator|admin [--scope a,app:b]
+//      anchorbolt-server token operator revoke <name>
+//      anchorbolt-server token list
 int cmdToken(const std::vector<std::string>& args);
 
 namespace token {
-
-// 32 random bytes from the OS CSPRNG as 64 hex digits, no prefix (the same
-// source as every minted token). For secrets that are never stored hashed,
-// such as the per-launch app MCP token of `start --mcp-token`.
-std::string mintSecret();
 
 // --- agent tokens ---
 

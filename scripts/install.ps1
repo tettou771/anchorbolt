@@ -12,7 +12,8 @@
 #   1. checks for git, a Visual Studio C++ toolchain and ssh-keygen, and offers
 #      to install what is missing (winget / Windows optional feature)
 #   2. clones TrussC and builds trusscli            (skipped if trusscli is on PATH)
-#   3. clones anchorbolt and builds it with trusscli
+#   3. clones anchorbolt and builds its venue project (venue\) with trusscli;
+#      the fleet server (server\, anchorbolt-server) is not built
 #   4. adds both bin folders to your user Path
 #
 # Administrator rights are used only to install the toolchain in step 1; each
@@ -301,10 +302,13 @@ function Install-AnchorBolt {
             Note "this trusscli has no -j option; ANCHORBOLT_JOBS=$Jobs is ignored"
         }
     }
-    Invoke-Checked 'trusscli update' { & $TrussCli update -p $AbDir }
-    Invoke-Checked 'trusscli build' { & $TrussCli @buildArgs -p $AbDir }
+    # The venue project only (venue\); the fleet server (server\) is a separate
+    # project and is not built here.
+    $VenueDir = Join-Path $AbDir 'venue'
+    Invoke-Checked 'trusscli update' { & $TrussCli update -p $VenueDir }
+    Invoke-Checked 'trusscli build' { & $TrussCli @buildArgs -p $VenueDir }
 
-    $AbExe = Join-Path $AbDir 'bin\anchorbolt.exe'
+    $AbExe = Join-Path $VenueDir 'bin\anchorbolt.exe'
     if (-not (Test-Path $AbExe)) { Fail "anchorbolt was not built (expected $AbExe)" }
     $pathEntries += (Split-Path $AbExe)
 

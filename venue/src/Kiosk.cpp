@@ -15,9 +15,9 @@
 // =============================================================================
 
 #include "Kiosk.h"
-#include "DataDir.h"
+#include "common/DataDir.h"
 #include "SysUtil.h"
-#include "FileUtil.h"
+#include "common/FileUtil.h"
 
 #include <TrussC.h>
 

@@ -4,7 +4,7 @@
 // =============================================================================
 
 #include "Deploy.h"
-#include "DataDir.h"
+#include "common/DataDir.h"
 #include "SysUtil.h"
 #include "Autostart.h"
 #include "Kiosk.h"
@@ -573,15 +573,7 @@ int cmdWhere(const vector<string>& args) {
         cout << "\nExhibition setup record (what 'anchorbolt " << kKioskCommand
              << "' changed; '" << kKioskCommand << " undo' puts it back):\n  " << record.string() << "\n";
 
-    fs::path pointer = datadir::servePointerPath();
-    if (fs::exists(pointer, ec)) {
-        cout << "\nServe pointer (where 'anchorbolt serve' last kept its data):\n  "
-             << pointer.string() << "\n";
-        ifstream in(pointer);
-        Json j = Json::parse(in, nullptr, false);
-        if (j.is_object() && j.contains("dataDir") && j["dataDir"].is_string())
-            cout << "      data:    " << j["dataDir"].get<string>() << "\n";
-    }
+    datadir::printServePointer(cout);
 
     cout << "\nNot listed: app folders created by 'anchorbolt deploy', '<binary>.prev' next to\n"
             "an updated app, files an app wrote itself, and TrussC's cache (~/.trussc)." << endl;
