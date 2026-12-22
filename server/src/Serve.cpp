@@ -3268,7 +3268,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
 }
 
 // Dashboard: server/dashboard/ (index.html, dashboard.css, dashboard.js),
-// embedded at build time (DashboardFiles.h). One page, no external assets.
+// embedded at build time (DashboardFiles.h); nothing loads from elsewhere.
 // Polls /api/apps and refreshes each card's thumbnail whenever its upload
 // sequence changes. Clicking a card opens a detail view: live thumbnail,
 // app-published status values, time-series graphs (fps / memory / mode=graph
@@ -3290,8 +3290,10 @@ const dashboard::File* dashboardAsset(const string& path) {
 
 // The pages' Content Security Policy: scripts, styles, images, fetches and
 // workers from this server only, no inline script or style (the files carry
-// none), no plugins, frames, base or foreign form targets. blob: and data:
-// images are the live view's frames and a screenshot taken on demand.
+// none), no plugins, frames, base or foreign form targets. blob: images
+// are the live view's frames; data: images the tool console's image results
+// (a Screenshot download is an a[download] link, which img-src does not
+// govern).
 // Trusted Types: no string reaches an HTML or script sink (innerHTML and
 // the like); the script builds its DOM with DOM calls and <template>s.
 const char* kDashboardCsp =
@@ -3494,9 +3496,17 @@ int cmdServe(const vector<string>& args) {
         // stream, CSS and JS, errors) gets a CSP that allows nothing, so even
         // opened on its own it cannot run or load anything. A page sets its
         // own first: the dashboard (kDashboardCsp), OAuth's (with a nonce).
+        // An image gets a little more: opened in a tab of its own, the
+        // browser shows it in a page of its own making that loads the image
+        // and styles itself inline. An image cannot carry script or style of
+        // its own, so this lets only that viewer work.
         if (!res.has_header("X-Content-Type-Options")) res.set_header("X-Content-Type-Options", "nosniff");
-        if (!res.has_header("Content-Security-Policy"))
-            res.set_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
+        if (!res.has_header("Content-Security-Policy")) {
+            bool image = res.get_header_value("Content-Type").rfind("image/", 0) == 0;
+            res.set_header("Content-Security-Policy",
+                           image ? "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+                                 : "default-src 'none'; frame-ancestors 'none'");
+        }
     });
     // Every reply on a venue endpoint is JSON (Proto.h): a status that comes
     // without our JSON body (httplib's own 413 for a body over the payload

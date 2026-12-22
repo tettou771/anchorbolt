@@ -794,7 +794,7 @@ function showResult(r) {
     pre.classList.remove('err');
     pre.replaceChildren(Object.assign(new Image(), {
       src: 'data:' + payload.mimeType + ';base64,' + payload.data,
-      style: 'max-width:100%;',
+      className: 'resultImg',
     }));
     return;
   }

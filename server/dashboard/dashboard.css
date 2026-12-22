@@ -431,5 +431,6 @@
   .w70 { width: 70%; }
   .w92 { width: 92%; }
   .w96 { width: 96%; }
+  .resultImg { max-width: 100%; }
   .sClose { background: none; border: none; color: #7d838e; font-size: 22px; cursor: pointer;
             line-height: 1; }

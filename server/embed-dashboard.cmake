@@ -1,3 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+
 # Embeds the dashboard's web files (server/dashboard/) into the server binary.
 # Run at build time by server/local.cmake (add_custom_command), plain CMake so
 # it needs no other tool on any platform:

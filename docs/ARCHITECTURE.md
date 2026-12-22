@@ -393,7 +393,8 @@ httplib) on one port. It answers:
   them for a year (`Cache-Control: immutable`), and a new build names new
   ones. The pages themselves are `no-cache`. A wrong or unknown asset name is
   404. None of these need a login: the page shows its own login when the API
-  answers 401.
+  answers 401. After an upgrade, a page loaded just before the restart may ask
+  for assets the new binary no longer has (404); a reload fixes it.
 
 **Headers.** The dashboard and the webhook guide are served with this
 Content-Security-Policy:
@@ -409,12 +410,17 @@ or `<style>` block, no `style="..."` attribute, no `on...=` handler (the
 script's `el.style.x = ...` assignments are allowed). Trusted Types are
 required, so no string ever reaches `innerHTML` or another HTML sink: the
 script builds its DOM with DOM calls, and a card's markup is a `<template>`
-in `index.html`. Images are `blob:` for live frames and `data:` for a
-screenshot taken on demand; live frames come over `fetch()` from this server
-(`connect-src 'self'`). With the policy come `Cross-Origin-Opener-Policy:
-same-origin`, `Referrer-Policy: no-referrer` and `X-Frame-Options: DENY`.
-Every other reply (JSON, images, the live stream, downloads, the CSS and JS,
-errors) gets `default-src 'none'; frame-ancestors 'none'`, and every reply
+in `index.html`. Images are `blob:` for live frames and `data:` for an image
+a tool call returns in the tool console (the Screenshot button downloads a
+`data:` URL through a download link, which `img-src` does not govern); live
+frames come over `fetch()` from this server (`connect-src 'self'`). With the
+policy come `Cross-Origin-Opener-Policy: same-origin`, `Referrer-Policy:
+no-referrer` and `X-Frame-Options: DENY`. Every other reply (JSON, the live
+stream, downloads, the CSS and JS, errors) gets `default-src 'none';
+frame-ancestors 'none'`; an image gets `default-src 'none'; img-src 'self';
+style-src 'unsafe-inline'; frame-ancestors 'none'`, so that the browser's own
+viewer, which styles itself inline, works when one is opened in a tab of its
+own (an image carries no script or style). Every reply has
 `X-Content-Type-Options: nosniff`. The OAuth pages have their own policy, with
 a nonce (see "Connecting over OAuth"). `scripts/dev/dashboard-smoke.sh` checks the headers and
 clicks through the page in headless Chrome, which must report no violation.
