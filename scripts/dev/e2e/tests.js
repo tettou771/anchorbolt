@@ -306,12 +306,14 @@
 
     // Names: well-formed UTF-8 or refused. A JS string can only fail by an
     // unpaired surrogate.
-    for (const h of ['61ff62', '80', 'c0af', 'e09fbf', 'f08fbfbf', 'eda080', 'f4908080', '61e381', 'c328']) {
+    for (const h of ['61ff62', '80', 'c0af', 'e09fbf', 'f08fbfbf', 'eda080', 'f4908080', '61e381', 'c328', 'f5808080', 'f6808080', 'f7bfbfbf']) {
       const b = await rawCert(t, id, H(h), venue), rt = await rawRotation(t, H(h), from, next.kem, next.sig);
       const as = new TextDecoder().decode(H(h));
       r.check(!await read(b, as) && !await turn(rt, { ...t, tenantId: as }), `signed statements with the name ${h} are refused`);
       r.check(await thrown(() => E2E.decodeVenueCert(b)) && await thrown(() => E2E.decodeRotation(rt)), `... and do not decode`);
     }
+    for (const name of [7, undefined, new Uint8Array(2), new String('a')])
+      r.check(/must be a string/.test(await thrown(() => E2E.tenantKeyHash({ ...t, tenantId: name }))), `a name that is no string (${typeof name}) is refused as such`);
     for (const name of ['a\ud800', '\udc00b', 7, undefined, new Uint8Array(2)]) {
       const tag = `the name ${typeof name === 'string' ? JSON.stringify(name) : typeof name}`;
       const x = { ...t, tenantId: name };
@@ -460,6 +462,16 @@
       let two;
       try { two = await Promise.allSettled([s.seal(H0, zero), s.seal(H0, zero)]); } finally { S.encrypt = encrypt; }
       r.check(two[0].status === 'rejected' && two[1].value.counter === BigInt(N + 3) && (await s.seal(H0, zero)).counter === BigInt(N + 4), 'nor is one that WebCrypto failed on');
+      // The end of the counters. A record at 2^64-1, made without the check.
+      const MAX = (1n << 64n) - 1n, end = new E2E.RecordSealer(key, 'log');
+      end.next = MAX - 1n;
+      const last = await end.seal(H0, zero);
+      r.check(last.counter === MAX - 1n && !!await E2E.recordOpen(key, 'log', MAX - 1n, H0, last.ct), 'counter 2^64-2 is sealed and opens');
+      await r.fails(end.seal(H0, zero), 'a record sealer stops after counter 2^64-2');
+      await r.fails(E2E.recordSeal(key, 'log', MAX, H0, zero), 'a record with counter 2^64-1 is not sealed');
+      const aad = E2E.concat(Uint8Array.of(E2E.VERSION, E2E.KIND.log), H('ffffffffffffffff'), Uint8Array.of(0, H0.length), H0);
+      const atMax = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: H('00000000ffffffffffffffff'), additionalData: aad, tagLength: 128 }, key, zero));
+      await r.fails(E2E.recordOpen(key, 'log', MAX, H0, atMax), '... nor opened');
     }
     {
       const cts = [];
@@ -496,6 +508,12 @@
       const bad = cts[0].slice(); bad[0] ^= 1;
       const got = await settled([rc2.open(H(''), bad), rc2.open(H(''), cts[0]), rc2.open(H(''), cts[1])]);
       r.check(!got[0] && got[1] && got[2], 'HPKE open: a failed call does not use its number up');
+      const rc3 = await E2E.setupBaseR(enc, await E2E.kem.importSeed(seed, publicKey), utf8('i'));
+      const pending = rc3.open(H(''), cts[0]);
+      rc3.wipe();
+      ctx.wipe();
+      r.check(/wiped/.test(await thrown(() => pending)) && /wiped/.test(await thrown(() => ctx.seal(H(''), zero))) &&
+        /wiped/.test(await thrown(() => ctx.export(utf8('x'), 32))), 'a wiped HPKE context seals, opens and exports nothing, also an open on its way');
     }
     return done(r);
   }

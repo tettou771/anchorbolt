@@ -470,6 +470,7 @@ private:
     Secret32 key_;
     Kind kind_;
     uint64_t next_ = 0;
+    friend struct RecordSealerTest;   // the selftest starts it near the end
 };
 // Receiver side: each counter must be above the last one accepted (a replay
 // or a reordering is refused). Of several threads that open the same record,

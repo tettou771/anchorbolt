@@ -222,9 +222,10 @@
   };
   // A point of an Ed25519 key or signature (A or R) that is refused whatever
   // is signed: y not below p, or one of the eight points of small order. With
-  // such a key one signature holds for many messages. WebCrypto's verify
-  // ("Secure Curves") says the same, but engines have differed, and C++ and
-  // the browser must agree. Raw little-endian y, without the sign of x.
+  // such a key one signature holds for many messages. Engines differ: Chrome
+  // takes a small-order A or R when sB - hA = R holds, Node refuses it. C++
+  // refuses the same points, so that all agree. Raw little-endian y, without
+  // the sign of x.
   const ED_P = (1n << 255n) - 19n;
   const leY = (b) => b.reduceRight((acc, x, i) => (acc << 8n) | BigInt(i === 31 ? x & 0x7f : x), 0n);
   const ED_SMALL_ORDER_Y = [1n, ED_P - 1n, 0n,   // orders 1, 2, 4; then the two of order 8
@@ -570,6 +571,8 @@
       this.exporterSecret = exporterSecret; this.seq = 0n;
       this.turn = Promise.resolve();
     }
+    // Throws once wipe() has run.
+    live() { if (!this.key) throw new Error('E2E: this HPKE context was wiped'); }
     // The nonce of this.seq. No await may come between this and seq++.
     nonce() {
       if (this.seq >= (1n << 64n) - 1n) throw new Error('E2E: message limit reached');
@@ -581,6 +584,7 @@
     // a nonce is used at most once, also by overlapping calls and after a
     // failure.
     async seal(aad, pt) {
+      this.live();
       const iv = this.nonce();
       this.seq++;
       return new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 }, this.key, pt));
@@ -591,6 +595,7 @@
       aad = aad.slice();
       ct = ct.slice();
       const mine = this.turn.then(async () => {
+        this.live();
         const pt = await subtle.decrypt({ name: 'AES-GCM', iv: this.nonce(), additionalData: aad, tagLength: 128 }, this.key, ct);
         this.seq++;
         return new Uint8Array(pt);
@@ -598,7 +603,8 @@
       this.turn = mine.catch(() => {});
       return mine;
     }
-    export(exporterContext, L) {
+    async export(exporterContext, L) {
+      this.live();
       return labeledExpand(hpkeSuite(this.kemId, this.aead), this.exporterSecret, 'sec', exporterContext, L);
     }
     // It seals, opens and exports nothing after this.

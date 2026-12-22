@@ -486,10 +486,11 @@ Sig64 ed25519Sign(const Secret32& seed, const uint8_t* msg, size_t len) {
 // A point of an Ed25519 key or signature (A or R) that is refused whatever is
 // signed: y not reduced below p (RFC 8032 5.1.3), or one of the eight points
 // of small order. With such a key one signature holds for many messages.
-// Monocypher takes all of them; WebCrypto ("Secure Curves", Ed25519 verify)
-// refuses them, and the two ends must agree. A byte comparison only: points of
-// mixed order are not found this way, and on those the two ends differ (see
-// "Limit" in docs/ARCHITECTURE.md).
+// Monocypher takes all of them, and WebCrypto engines differ: Chrome takes a
+// small-order A or R when sB - hA = R holds, Node refuses it. e2e.js refuses
+// the same points, so that C++ and every engine agree. A byte comparison
+// only: points of mixed order are not found this way, and on those the two
+// ends differ (see "Limit" in docs/ARCHITECTURE.md).
 static bool edPointRefused(const uint8_t p[32]) {
     // y without the sign of x, little-endian
     static const uint8_t kSmallOrder[5][32] = {

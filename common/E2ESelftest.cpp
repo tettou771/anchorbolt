@@ -55,6 +55,10 @@ namespace fs = std::filesystem;
 
 namespace e2e {
 
+struct RecordSealerTest {
+    static void setNext(RecordSealer& s, uint64_t n) { s.next_ = n; }
+};
+
 namespace {
 
 struct Results {
@@ -1169,7 +1173,8 @@ void runStatementTests(Results& r) {
         {"an overlong '/'", string("\xc0\xaf")}, {"an overlong 3-byte form", string("\xe0\x9f\xbf")},
         {"an overlong 4-byte form", string("\xf0\x8f\xbf\xbf")}, {"a surrogate", string("\xed\xa0\x80")},
         {"above U+10FFFF", string("\xf4\x90\x80\x80")}, {"a truncated character", string("a\xe3\x81")},
-        {"a cut 2-byte form", string("\xc3(")},
+        {"a cut 2-byte form", string("\xc3(")}, {"the lead byte F5", string("\xf5\x80\x80\x80")},
+        {"the lead byte F6", string("\xf6\x80\x80\x80")}, {"the lead byte F7", string("\xf7\xbf\xbf\xbf")},
     };
     for (auto& [what, name] : bad) {
         const string tag = string("a name with ") + what;
@@ -1322,6 +1327,14 @@ void runStatementTests(Results& r) {
 void runCounterTests(Results& r) {
     const int kThreads = 8, kEach = 400;
     const Secret32 key = S(randomPayload(32));
+    {
+        RecordSealer s(key, Kind::Log);
+        RecordSealerTest::setNext(s, UINT64_MAX - 1);
+        Bytes ct;
+        auto last = s.seal({}, B("x"), ct);
+        r.check(last && *last == UINT64_MAX - 1 && recordOpen(key, Kind::Log, *last, {}, ct) && !s.seal({}, B("x"), ct) && !s.seal({}, B("x"), ct),
+                "a record sealer stops after counter 2^64-2");
+    }
     auto together = [&](auto f) {
         atomic<int> ready{0};
         vector<thread> ts;
