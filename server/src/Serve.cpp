@@ -8861,9 +8861,10 @@ int cmdApprovals(const std::vector<std::string>& args) {
         if (s < 3600) return to_string(s / 60) + "m";
         return to_string(s / 3600) + "h";
     };
+    // The tool's name exactly: "_reset" is not "reset" to whoever approves it.
     auto actionOf = [](const Json& e) {
         string a = e.value("action", "");
-        return a == "call" ? "call " + token::plainName(e.value("tool", "?")) : token::plainText(a);
+        return a == "call" ? "call " + token::exactText(e.value("tool", "?")) : token::plainText(a);
     };
     auto resultText = [](const Json& e) -> string {
         if (!e.contains("result") || !e["result"].is_object()) return "";

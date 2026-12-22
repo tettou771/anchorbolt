@@ -11,6 +11,7 @@
 #include <TrussC.h>
 
 #include <atomic>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -187,8 +188,14 @@ bool saveApps(const string& dataDir, const Json& apps) {
 template <class F>
 Stored changeOperators(const string& dataDir, F change, bool create = false) {
     error_code ec;
-    if (create) fs::create_directories(dataDir, ec);
-    else if (!fs::exists(operatorsPath(dataDir), ec) && !ec) return Stored::NotFound;
+    if (create) {
+        fs::create_directories(dataDir, ec);
+    } else if (!fs::exists(operatorsPath(dataDir), ec) && !ec &&
+               !fs::exists(token::operatorsLockPath(dataDir), ec) && !ec) {
+        // A wrong --data: leave nothing in it. With a lock file there, serve may
+        // be moving operators.json just now; look again once we hold the lock.
+        return Stored::NotFound;
+    }
     RegistryLock lock(token::operatorsGate(), token::operatorsLockPath(dataDir));
     if (lock.state() != Stored::Ok) {
         logError("anchorbolt") << lock.problem();
@@ -541,6 +548,45 @@ string plainText(const string& s) {
         i += n;
     }
     return out;
+}
+
+string exactText(const string& s) {
+    constexpr size_t kMaxBytes = 200;
+    string out;
+    bool plain = !s.empty();
+    size_t i = 0;
+    while (i < s.size() && i < kMaxBytes) {
+        unsigned char c = (unsigned char)s[i];
+        size_t n = c < 0x80 ? 1 : c < 0xc2 ? 0 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : c < 0xf5 ? 4 : 0;
+        uint32_t cp = n <= 1 ? c : c & (0x7f >> n);
+        for (size_t k = 1; k < n; ++k) {
+            if (i + k >= s.size() || ((unsigned char)s[i + k] & 0xc0) != 0x80) { n = 0; break; }
+            cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3f);
+        }
+        if (!(n == 1 && (isalnum(c) || (c && strchr("_-./:", c))))) plain = false;
+        // Nothing to see, or it changes how the rest is seen: controls, spaces
+        // other than ' ', fillers, joiners, direction marks, variation selectors,
+        // private use and tags.
+        bool hidden = cp < 0x20 || (cp >= 0x7f && cp <= 0xa0) || cp == 0xad || cp == 0x34f || cp == 0x61c ||
+                      cp == 0x115f || cp == 0x1160 || cp == 0x1680 || cp == 0x17b4 || cp == 0x17b5 ||
+                      (cp >= 0x180b && cp <= 0x180f) || (cp >= 0x2000 && cp <= 0x200f) ||
+                      (cp >= 0x2028 && cp <= 0x202f) || (cp >= 0x205f && cp <= 0x206f) || cp == 0x2800 ||
+                      cp == 0x3000 || cp == 0x3164 || (cp >= 0xd800 && cp <= 0xf8ff) ||
+                      (cp >= 0xfe00 && cp <= 0xfe0f) || cp == 0xfeff || cp == 0xffa0 ||
+                      (cp >= 0xfff0 && cp <= 0xfffb) || cp >= 0xe0000;
+        char esc[16] = "";
+        if (n == 0) snprintf(esc, sizeof(esc), "\\x%02x", c);
+        else if (c == '\n') snprintf(esc, sizeof(esc), "\\n");
+        else if (c == '\r') snprintf(esc, sizeof(esc), "\\r");
+        else if (c == '\t') snprintf(esc, sizeof(esc), "\\t");
+        else if (c == '"' || c == '\\') snprintf(esc, sizeof(esc), "\\%c", c);
+        else if (hidden) snprintf(esc, sizeof(esc), cp > 0xffff ? "\\U%08x" : "\\u%04x", (unsigned)cp);
+        if (*esc) out += esc;
+        else out.append(s, i, n);
+        i += max<size_t>(n, 1);
+    }
+    if (!plain) out = '"' + out + '"';
+    return i < s.size() ? out + "... (" + to_string(s.size()) + " bytes)" : out;
 }
 
 string displayName(const string& name, const string& via) {
