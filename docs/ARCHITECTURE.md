@@ -1546,8 +1546,8 @@ installed, who to call at the venue, which remote desktop tool it uses.
   newline allowed, other control characters refused. The dashboard renders it
   with `textContent` — no HTML, no markdown.
 - Everyone who can see the app reads it, viewers and share links included;
-  the edit form says so under the field ("visible to everyone in this
-  tenant, including viewers; don't put passwords here").
+  the edit form says so under the field ("Viewers can read this too. No
+  passwords.").
 - Operator and up edit it from a dashboard session
   (`POST /api/app/description {app, text}`, scope-checked like every per-app
   call). The serve-wide one (`GET /api/tenant`,

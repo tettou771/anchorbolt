@@ -1285,7 +1285,9 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
                 st.alerts.push_back(LogLine{st.nextAlertSeq++,
                                             localStampMs(d.t, "%Y-%m-%dT%H:%M:%S"), ev, text});
                 if (st.alerts.size() > 100) st.alerts.pop_front();
-                if (ev == "restart" || ev == "down" || ev == "alert") ++st.unackedAlerts;
+                // A restart someone asked for is not an incident.
+                bool asked = ev == "restart" && text.rfind("remote restart requested", 0) == 0;
+                if ((ev == "restart" && !asked) || ev == "down" || ev == "alert") ++st.unackedAlerts;
                 // A clean 'stop' announces the silence that follows: remember
                 // it so the offline watcher can tell a planned shutdown from
                 // a power cut.
@@ -3330,6 +3332,7 @@ const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
   #dEvents .ev .tag { display: inline-block; min-width: 52px; margin-right: 8px;
                       font-weight: 600; }
   .ev-restart .tag, .ev-down .tag, .ev-alert .tag { color: #ff8a80; }
+  .ev-restart.asked .tag { color: #79b8ff; }
   .ev-up .tag     { color: #4ecb71; }
   .ev-update .tag { color: #79b8ff; }
   .ev-stop .tag   { color: #8d939e; }
@@ -3709,7 +3712,7 @@ R"HTML(
   <div id="tenantMeta" class="descMeta"></div>
   <div id="tenantForm" class="descForm" hidden>
     <textarea id="tenantInput" maxlength="2000"></textarea>
-    <div class="descNote">Visible to everyone in this tenant, including viewers. Don't put passwords here.</div>
+    <div class="descNote">Viewers can read this too. No passwords.</div>
     <div class="descRow"><button class="miniBtn" id="tenantSave">Save</button>
       <button class="miniBtn" id="tenantCancel">Cancel</button>
       <span class="rdNote" id="tenantCount"></span><span class="descErr" id="tenantErr"></span></div>
@@ -3886,7 +3889,7 @@ R"HTML(
         <div id="dDescText" class="descText"></div>
         <div id="dDescForm" class="descForm" hidden>
           <textarea id="dDescInput" maxlength="2000"></textarea>
-          <div class="descNote">Visible to everyone in this tenant, including viewers. Don't put passwords here.</div>
+          <div class="descNote">Viewers can read this too. No passwords.</div>
           <div class="descRow"><button class="miniBtn" id="dDescSave">Save</button>
             <button class="miniBtn" id="dDescCancel">Cancel</button>
             <span class="rdNote" id="dDescCount"></span><span class="descErr" id="dDescErr"></span></div>
@@ -4089,6 +4092,8 @@ document.getElementById('apprBtn').addEventListener('click', () => {
   if (apprOpen) pollApprovals();
 });
 setInterval(pollApprovals, 3000);
+// Browsers slow the timers of a hidden tab: ask at once when it is shown again.
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pollApprovals(); });
 pollApprovals();
 )HTML"
 R"HTML(
@@ -5626,6 +5631,8 @@ async function pollEvents(id) {
   for (const a of r.alerts) {
     const el = document.createElement('div');
     el.className = 'ev ev-' + a.event;
+    // Asked for by a person, not a crash: not in red.
+    if (a.event === 'restart' && a.text.startsWith('remote restart requested')) el.classList.add('asked');
     const t = document.createElement('span');
     t.className = 'lt';
     t.textContent = (a.at || '').replace('T', ' ');
