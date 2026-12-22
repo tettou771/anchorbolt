@@ -501,12 +501,12 @@ images older than the cutoff, hourly. Thumbnails get an extra thinning: the last
 the venue-side `--log-keep`** — deletions never propagate in either
 direction, and the server typically keeps things *longer* than the venue machine (its
 whole reason to exist is after-the-fact investigation). All pruning of stored
-files is filename string math; no mtime, no parsing. The same hourly pass ages out
-decided entries in `state/approvals.json`, counted from the end of their
-approval window (`expires`): approved ones (the call ran, its arguments and
-result are kept) after `--keep-days`, denied and expired ones (nothing ran)
-after 24 h whatever `--keep-days` says, so a client polling `get_approval`
-still reads the outcome. Pending entries are never removed by age.
+files is filename string math; no mtime, no parsing. `state/approvals.json`
+holds a status line per approval (who asked for which tool on which app, when,
+the decision, whether the call went well), never its arguments or result.
+Counted from the end of the approval window (`expires`), an approved entry's
+line goes after `--keep-days`, a denied or expired one's after 24 h whatever
+`--keep-days` says (so a client polling `get_approval` still reads the outcome).
 
 Every row is kept, but a daily JSONL file that lies wholly more than 24 h in the
 past (so not today's or yesterday's) is stored compressed as `<name>.jsonl.lz4`
@@ -1550,10 +1550,10 @@ only if the app registered it).
 > tool console and remote control, pass through the server in plaintext,
 > protected in transit only by the connection's TLS (when it is reached over
 > HTTPS). The server holds them in memory only until they are delivered and
-> does not write them to its disk. The exception is a call queued for
-> approval: it is kept in `state/approvals.json` with its arguments and, once
-> approved, its result: an approved call until `--keep-days` (default 90) has
-> passed, a denied or expired one for 24 h. Use only a server you trust.
+> does not write them to its disk. For a call queued for approval,
+> `state/approvals.json` keeps who asked for which tool on which app, when, and
+> the decision; its arguments and result stay in memory only, at most 24 h
+> after the request ended. Use only a server you trust.
 
 ### Connecting over OAuth
 
@@ -1655,7 +1655,8 @@ not execute directly: they queue for **human approval**. The call waits ~20 s
 for a decision — approvals often happen while someone is at the dashboard —
 then returns a pending ticket (`ap-xxxxxx`) that the AI polls with the
 read-only `get_approval` tool. Approved → the action executes inside serve and
-the result lands on the ticket; denied → `denied by <name>`; undecided past
+the result lands on the ticket (in memory, for 24 h; later only whether it ran
+ok); denied → `denied by <name>`; undecided past
 `--approval-ttl` (default 900 s) → expired. Read tools are never queued.
 
 Two ways to decide, both human-only — the `/mcp` surface deliberately has no
@@ -1671,7 +1672,10 @@ approve tool, so an AI cannot approve its own request:
   never races serve's own `state/approvals.json` writes and execution — which needs
   the command channel — always happens inside serve.
 
-The queue lives in `state/approvals.json` and survives a serve restart. To find the
+The queue's status lines live in `state/approvals.json`; the arguments of a
+queued call do not, so a request still pending when serve restarts is marked
+expired ("by server restart") and the AI client has to ask again. An approved
+entry read after a restart answers how its call went, not its result. To find the
 data directory without `--data`, the CLI reads the **runtime pointer** serve
 writes at startup — `serve.json` (`dataDir`, `port`, `pid`) in the platform
 state dir (`~/.local/state/anchorbolt/` on Linux, `~/Library/Logs/anchorbolt/`
