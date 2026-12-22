@@ -1,0 +1,2571 @@
+// Red == offline: the wall shows the SERVER's offline verdict — the very
+// flag that fires the offline notification (--offline-after) — so the dot
+// and the page are one state, never two thresholds drifting apart. Real
+// crashes surface earlier anyway, via the restart/down incident badges.
+let myRole = null;   // null = open mode (everything allowed)
+// Command groups this server sends (serve --allow-commands); null = all.
+let allowedCmds = null;
+function cmdOk(group) { return !allowedCmds || allowedCmds.includes(group); }
+
+function showLogin() {
+  document.getElementById('login').hidden = false;
+  document.getElementById('loginTok').focus();
+}
+
+async function doLogin() {
+  // One field, two credentials: exactly 6 digits posts to the login-code
+  // path (mints a session), anything else is treated as an op-... token.
+  const val = document.getElementById('loginTok').value.trim();
+  if (!val) return;
+  const r = /^\d{6}$/.test(val)
+    ? await fetch('/api/login/code', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ code: val }) })
+    : await fetch('/api/login', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ token: val }) });
+  if (r.ok) location.reload();
+  else document.getElementById('loginErr').textContent = 'invalid token or code';
+}
+document.getElementById('loginBtn').addEventListener('click', doLogin);
+document.getElementById('loginTok').addEventListener('keydown', e => {
+  if (e.key === 'Enter') doLogin();
+});
+document.getElementById('addDevice').addEventListener('click', async () => {
+  const btn = document.getElementById('addDevice');
+  try {
+    const j = await (await fetch('/api/my/login-code', { method: 'POST' })).json();
+    btn.textContent = 'code ' + j.code + ' · 10 min';
+    setTimeout(() => { btn.textContent = 'Login code'; }, 60000);
+  } catch {
+    btn.textContent = 'failed';
+    setTimeout(() => { btn.textContent = 'Login code'; }, 3000);
+  }
+});
+
+document.getElementById('shareBadge').addEventListener('click', async () => {
+  await fetch('/api/share/exit', { method: 'POST' });
+  location.reload();   // back to the login that was underneath
+});
+
+document.getElementById('logoutBtn').addEventListener('click', async () => {
+  await fetch('/api/logout', { method: 'POST' });
+  location.reload();
+});
+
+// The server enforces roles regardless; this only hides what a viewer
+// cannot use anyway.
+let settingsAdmin = false;
+function applyRole(me) {
+  if (Array.isArray(me.commands)) allowedCmds = me.commands;
+  if (me.liveIdleSec > 0) liveIdleSec = me.liveIdleSec;   // serve --live-idle-minutes
+  // Open mode: admin already true, gear stays visible (server still enforces
+  // rank 3 on every admin endpoint regardless of what the UI shows).
+  if (!me.open) {
+    myRole = me.role;
+    document.getElementById('who').textContent = me.name + ' (' + me.role + ')';
+    document.getElementById('logoutBtn').hidden = false;
+    if (me.role === 'viewer') {
+      for (const id of ['dRestart', 'dUpdate', 'dRollback', 'dReboot', 'dAckBtn', 'dConsole']) {
+        const el = document.getElementById(id);
+        if (el) el.style.display = 'none';
+      }
+    }
+  }
+  // The gear opens the settings page. Everyone with a login has the AI clients
+  // they connected there; the other tabs are for an admin (or open mode).
+  if (me.open || !me.share) document.getElementById('gearBtn').hidden = false;
+  settingsAdmin = !!(me.open || me.role === 'admin');
+  for (const t of document.querySelectorAll('.sTab'))
+    t.hidden = !settingsAdmin && t.dataset.pane !== 'pAi';
+  // Share overlay with a real login underneath: offer the way back.
+  if (me.share && me.hasLogin) document.getElementById('shareBadge').hidden = false;
+  // Self-service device add: any real login, but not through a share overlay.
+  if (!me.open && !me.share) document.getElementById('addDevice').hidden = false;
+}
+
+// ---- approvals: queued AI mutating calls (fleet /mcp) --------------------
+// The badge appears when anything is pending; the panel lists pending entries
+// with Approve/Deny (operator+; the server enforces role + scope regardless)
+// and recently decided ones for context.
+let apprOpen = false;
+const apprErr = {};   // approval id -> why the last decision was refused
+async function pollApprovals() {
+  if (myRole === 'viewer') return;
+  let list = [];
+  try {
+    const r = await fetch('/api/approvals');
+    if (!r.ok) return;
+    list = await r.json();
+  } catch { return; }
+  const pend = list.filter(a => a.status === 'pending');
+  document.getElementById('apprN').textContent = pend.length;
+  // Keep the capsule while the panel is open even if the queue just drained.
+  document.getElementById('apprBtn').hidden = pend.length === 0 && !apprOpen;
+  if (apprOpen) renderApprovals(list);
+}
+
+function renderApprovals(list) {
+  const box = document.getElementById('apprPanel');
+  box.replaceChildren();
+  if (!list.length) {
+    box.appendChild(Object.assign(document.createElement('div'),
+                                  {className: 'apRow', textContent: 'no approvals'}));
+    return;
+  }
+  list.sort((a, b) => (a.status === 'pending' ? 0 : 1) - (b.status === 'pending' ? 0 : 1)
+                      || a.ageSec - b.ageSec);
+  for (const a of list) {
+    const row = document.createElement('div');
+    row.className = 'apRow' + (a.status === 'pending' ? '' : ' done');
+    const act = a.action === 'call' ? 'call ' + (a.tool || '?') : a.action;
+    row.innerHTML = '<span class="what"></span><span class="who"></span>';
+    row.querySelector('.what').textContent = a.app + ' · ' + act;
+    row.querySelector('.who').textContent = a.requestedBy
+      + (a.requestedVia ? ' (' + a.requestedVia + ')' : '') + ' · ' + fmtAgo(a.ageSec) + ' ago';
+    if (a.status === 'pending') {
+      const ok = Object.assign(document.createElement('button'), {className: 'ok', textContent: 'Approve'});
+      const no = Object.assign(document.createElement('button'), {className: 'no', textContent: 'Deny'});
+      ok.addEventListener('click', () => decideApprovalUi(a.id, true));
+      no.addEventListener('click', () => decideApprovalUi(a.id, false));
+      row.append(ok, no);
+      if (apprErr[a.id]) row.appendChild(Object.assign(document.createElement('div'),
+        {className: 'err', textContent: apprErr[a.id]}));
+    } else {
+      row.appendChild(Object.assign(document.createElement('span'), {className: 'st',
+        textContent: a.status + (a.decidedBy ? ' by ' + a.decidedBy : '')}));
+    }
+    box.appendChild(row);
+  }
+}
+
+async function decideApprovalUi(id, approve) {
+  delete apprErr[id];
+  try {
+    const r = await fetch('/api/approvals/decide', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id, approve})});
+    if (!r.ok) apprErr[id] = 'Not done: ' + (await r.text() || r.status);
+  } catch { apprErr[id] = 'Not done: no answer from the server'; }
+  pollApprovals();
+}
+
+document.getElementById('apprBtn').addEventListener('click', () => {
+  apprOpen = !apprOpen;
+  document.getElementById('apprPanel').hidden = !apprOpen;
+  if (apprOpen) pollApprovals();
+});
+setInterval(pollApprovals, 3000);
+// Browsers slow the timers of a hidden tab: ask at once when it is shown again.
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pollApprovals(); });
+pollApprovals();
+
+
+(async () => {
+  // Share link: ?share=<token> logs in read-only, then we strip it from the URL
+  // so the token isn't left sitting in the address bar / history.
+  const share = new URLSearchParams(location.search).get('share');
+  if (share) {
+    try { await fetch('/api/login', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({token: share})}); } catch {}
+    history.replaceState(null, '', location.pathname);
+  }
+  try {
+    const r = await fetch('/api/me');
+    if (r.status === 401) { showLogin(); return; }
+    if (r.ok) applyRole(await r.json());
+  } catch {}
+})();
+const seq = {};        // app id -> last rendered thumbSeq (wall)
+let lastApps = [];
+let detailId = null;
+let dThumbSeq = -1;
+
+// ---- screenshot scrubber ----
+// The slider is spaced by TIME, not by frame count, so a gap with no screenshots
+// reads as a gap (the image just doesn't change through it) instead of looking
+// like a normal interval where nothing happened.
+let thumbLive = true;    // false while a past frame is pinned by the slider
+let thumbTimes = [];     // YYYYMMDD-HHMMSS ascending
+let thumbEpochs = [];    // ms, parallel to thumbTimes
+let scrubDate = '';      // '' = today (slider's max = live); else a past day (static)
+let scrubPlay = null;
+
+function tsEpoch(ts) {
+  return new Date(+ts.slice(0, 4), +ts.slice(4, 6) - 1, +ts.slice(6, 8),
+                  +ts.slice(9, 11), +ts.slice(11, 13), +ts.slice(13, 15)).getTime();
+}
+function frameAt(t) {                       // newest frame at or before time t; -1 if none
+  let idx = -1;
+  for (let i = 0; i < thumbEpochs.length && thumbEpochs[i] <= t; i++) idx = i;
+  return idx;
+}
+function showFrame(i) {
+  if (i < 0 || i >= thumbTimes.length) return;
+  const img = document.querySelector('#dThumbWrap img');
+  img.src = '/api/thumb/' + encodeURIComponent(detailId) + '?ts=' + thumbTimes[i];
+  img.hidden = false;
+}
+
+// date '' = today (newest = live); a YYYY-MM-DD past day is all historical.
+async function loadThumbTimes(id, date = '') {
+  scrubDate = date;
+  thumbTimes = [];
+  const q = date ? '?date=' + encodeURIComponent(date) : '';
+  try { thumbTimes = (await (await fetch('/api/thumbtimes/' + encodeURIComponent(id) + q)).json()).times || []; } catch {}
+  thumbEpochs = thumbTimes.map(tsEpoch);
+  const sc = document.getElementById('dScrub');
+  const has = thumbTimes.length > 0;
+  document.getElementById('dScrubWrap').hidden = !has;
+  if (has) {
+    sc.min = thumbEpochs[0];
+    sc.max = thumbEpochs[thumbEpochs.length - 1];
+    sc.step = Math.max(1000, Math.floor((sc.max - sc.min) / 800));
+    sc.value = sc.max;                      // newest
+  }
+  if (date) { thumbLive = false; if (has) showFrame(thumbTimes.length - 1); }
+  else { thumbLive = true; }
+  updateScrubLabel();
+}
+
+function updateScrubLabel() {
+  const sc = document.getElementById('dScrub');
+  const badge = document.getElementById('dScrubTime');
+  if (!scrubDate && +sc.value >= +sc.max) { badge.textContent = 'live'; badge.classList.add('live'); return; }
+  badge.classList.remove('live');
+  const ts = thumbTimes[frameAt(+sc.value)] || thumbTimes[0];
+  const day = scrubDate || 'today';
+  badge.textContent = ts ? day + ' ' + ts.slice(9, 11) + ':' + ts.slice(11, 13) : day;
+}
+
+function stopScrubPlay() {
+  if (scrubPlay) { clearInterval(scrubPlay); scrubPlay = null; }
+  const b = document.getElementById('dScrubPlay');
+  if (b) b.innerHTML = '&#9654;';
+}
+
+document.getElementById('dScrub').addEventListener('input', () => {
+  const sc = document.getElementById('dScrub');
+  const t = +sc.value;
+  if (!scrubDate && t >= +sc.max) {         // today's newest = live
+    thumbLive = true;
+    dThumbSeq = -1;                          // force a live refresh next poll
+  } else {
+    thumbLive = false;
+    showFrame(frameAt(t));
+  }
+  updateScrubLabel();
+});
+
+document.getElementById('dScrubPlay').addEventListener('click', () => {
+  if (scrubPlay) { stopScrubPlay(); return; }
+  if (thumbTimes.length < 2) return;
+  document.getElementById('dScrubPlay').innerHTML = '&#10073;&#10073;';   // pause glyph
+  const sc = document.getElementById('dScrub');
+  // Timelapse steps frame-by-frame (skipping gaps), moving the time slider to
+  // each frame's timestamp; loops back to the first at the end.
+  let i = Math.max(0, frameAt(+sc.value));
+  scrubPlay = setInterval(() => {
+    i = (i + 1) % thumbTimes.length;
+    sc.value = thumbEpochs[i];
+    sc.dispatchEvent(new Event('input'));
+  }, 200);                                             // ~5 fps timelapse
+});
+
+function fmtUptime(s) {
+  s = Math.floor(s);
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+  return h > 0 ? `${h}h${m}m` : m > 0 ? `${m}m${s % 60}s` : `${s}s`;
+}
+
+// Coarse "how long ago" — sec/min/hours/days/weeks/months/years, one unit.
+function fmtAgo(s) {
+  s = Math.floor(s);
+  if (s < 60) return s + ' sec';
+  const m = Math.floor(s / 60);        if (m < 60) return m + (m === 1 ? ' min' : ' mins');
+  const h = Math.floor(m / 60);        if (h < 24) return h + (h === 1 ? ' hour' : ' hours');
+  const d = Math.floor(h / 24);        if (d < 7)  return d + (d === 1 ? ' day' : ' days');
+  if (d < 30) { const w = Math.floor(d / 7);   return w + (w === 1 ? ' week' : ' weeks'); }
+  if (d < 365) { const mo = Math.floor(d / 30); return mo + (mo === 1 ? ' month' : ' months'); }
+  const y = Math.floor(d / 365);       return y + (y === 1 ? ' year' : ' years');
+}
+
+// Absolute wall-clock of the last report (from ageSec), e.g. 2026-07-18 11:00:00.
+function lastSeenStamp(ageSec) {
+  const d = new Date(Date.now() - ageSec * 1000);
+  const p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' '
+       + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+// Detail view: the absolute last-seen matters (until when was it visible), so
+// show the timestamp with the relative age in parens.
+// "clock is N min ahead/behind": the venue's clock against the server's, as
+// seen on its last request (only reported from 30 s on). Stored times do not
+// depend on it; it is shown so someone fixes the machine's time sync.
+function skewNote(app) {
+  const s = app.clockSkewSec || 0;
+  if (!s) return '';
+  const a = Math.abs(s);
+  const amount = a < 120 ? a + ' s' : Math.round(a / 60) + ' min';
+  return 'clock ' + amount + (s > 0 ? ' ahead' : ' behind');
+}
+
+// A hung app: the venue still reports (every poll), with responding=false.
+function hangNote(app) {
+  const h = app.health || {};
+  return h.responding === false
+    ? 'app not responding' + (h.silentSec ? ' (' + h.silentSec + ' s)' : '') : '';
+}
+
+function statsLine(app) {
+  if (!app.reported) return 'waiting for first report';
+  const h = app.health || {};
+  const parts = [];
+  if (hangNote(app)) parts.push(hangNote(app));
+  if (skewNote(app)) parts.push(skewNote(app));
+  if (h.fps !== undefined) parts.push(h.fps.toFixed(0) + ' fps');
+  if (h.width) parts.push(h.width + 'x' + h.height);
+  if (h.uptimeSec !== undefined) parts.push('up ' + fmtUptime(h.uptimeSec));
+  if (app.offline)
+    parts.push('last seen ' + lastSeenStamp(app.ageSec) + ' (' + fmtAgo(app.ageSec) + ' ago)');
+  return parts.join(' · ');
+}
+
+// Wall cards show only uptime + freshness; fps/size live in the detail view.
+function wallStats(app) {
+  if (!app.reported) return 'waiting for first report';
+  const h = app.health || {};
+  const parts = [];
+  if (h.uptimeSec !== undefined) parts.push('up ' + fmtUptime(h.uptimeSec));
+  if (app.offline) parts.push('last seen ' + fmtAgo(app.ageSec) + ' ago');
+  if (hangNote(app)) parts.push(hangNote(app));
+  if (skewNote(app)) parts.push(skewNote(app));
+  return parts.join(' · ');
+}
+
+function card(app) {
+  const el = document.createElement('div');
+  el.className = 'card';
+  el.id = 'app-' + app.id;
+  el.innerHTML = `
+    <div class="thumbWrap"><span class="none">no thumbnail</span><img hidden>
+      <div class="offlay" hidden><span class="who"></span></div></div>
+    <div class="meta">
+      <span class="name"><span class="dot"></span><span class="gbadge" hidden></span><span class="label"></span><span class="abadge" hidden></span></span>
+      <span class="stats"></span>
+    </div>`;
+  el.addEventListener('click', () => openDetail(app.id));
+  return el;
+}
+
+// ---- detail view ----
+
+function openDetail(id) {
+  detailId = id;
+  dThumbSeq = -1;
+  logCursor = 0;
+  evCursor = 0;
+  logErrOnly = false;
+  logLiveMode = true;
+  document.getElementById('dLogDate').value = '';
+  loadLogDays(id);
+  thumbLive = true;
+  stopScrubPlay();
+  document.getElementById('dScrubWrap').hidden = true;
+  loadThumbTimes(id);
+  document.getElementById('dLogErr').classList.remove('on');
+  document.getElementById('dEvWrap').hidden = true;
+  document.getElementById('dEvents').replaceChildren();
+  document.getElementById('dImages').replaceChildren();
+  document.getElementById('dLog').replaceChildren(
+    Object.assign(document.createElement('div'), {className: 'empty', textContent: 'no log lines yet'}));
+  document.getElementById('dResult').textContent = '';
+  document.getElementById('dRebootAsk').hidden = true;
+  descClose('dDesc');                 // an edit in progress belongs to the previous app
+  stopLiveView();                     // a fresh app starts with live view closed
+  document.getElementById('detail').hidden = false;
+  loadTools(id);
+  renderDetail();
+}
+
+function closeDetail() {
+  stopLiveView();
+  stopScrubPlay();
+  detailId = null;
+  document.getElementById('detail').hidden = true;
+}
+document.getElementById('dClose').addEventListener('click', closeDetail);
+document.getElementById('detail').addEventListener('click', e => {
+  if (e.target === document.getElementById('detail')) closeDetail();
+});
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDetail(); });
+
+function fmtVal(v) {
+  if (Math.abs(v - Math.round(v)) < 1e-9) return String(Math.round(v));
+  const a = Math.abs(v);
+  return a >= 100 ? v.toFixed(0) : a >= 1 ? v.toFixed(1) : v.toFixed(2);
+}
+
+// Nice round step covering range/target (Heckbert-style: 1, 2, 2.5, 5 x 10^n)
+function niceStep(range, target) {
+  const raw = range / target;
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  for (const m of [1, 2, 2.5, 5]) if (raw <= m * mag) return m * mag;
+  return 10 * mag;
+}
+
+function niceTimeStepSec(spanSec, target) {
+  for (const s of [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200])
+    if (spanSec / target <= s) return s;
+  return 14400;
+}
+
+// Line graph with nice-number bounds, subtle grid (values + time), and a
+// hover crosshair showing the value/time under the cursor.
+function makeGraph(canvas, pts, times, color) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  canvas.width = w * dpr; canvas.height = h * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  const valid = pts.filter(p => p != null && isFinite(p));
+  if (!valid.length) return;
+
+  let lo = Math.min(...valid), hi = Math.max(...valid);
+  if (hi - lo < 1e-9) { const pad = Math.max(Math.abs(hi) * 0.1, 1); lo -= pad; hi += pad; }
+  const step = niceStep(hi - lo, 3);
+  const min = Math.floor(lo / step) * step;
+  const max = Math.ceil(hi / step) * step;
+
+  const PADB = 13;                  // room for time labels
+  const PADT = 12;                  // room for the topmost value label
+  const plotH = h - PADB;
+  const n = Math.max(pts.length - 1, 1);
+  const X = i => i / n * w;
+  const Y = v => plotH - 3 - (v - min) / (max - min) * (plotH - 3 - PADT);
+
+  const hasTime = times.length > 1 && isFinite(times[0]) && times[times.length - 1] > times[0];
+  const t0 = hasTime ? times[0] : 0, t1 = hasTime ? times[times.length - 1] : 1;
+
+  function render(hoverI) {
+    ctx.clearRect(0, 0, w, h);
+    ctx.font = '9px -apple-system, "Segoe UI", sans-serif';
+
+    // horizontal grid + value labels (on nice-number ticks)
+    for (let v = min; v <= max + step * 1e-6; v += step) {
+      const y = Y(v);
+      ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+      ctx.fillStyle = '#565c66';
+      ctx.fillText(fmtVal(v), 4, y - 3);
+    }
+
+    // vertical grid + time labels (on nice time steps)
+    if (hasTime) {
+      const ts = niceTimeStepSec((t1 - t0) / 1000, 4) * 1000;
+      for (let t = Math.ceil(t0 / ts) * ts; t <= t1; t += ts) {
+        const x = (t - t0) / (t1 - t0) * w;
+        ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, plotH); ctx.stroke();
+        const d = new Date(t);
+        const hh = String(d.getHours()).padStart(2, '0');
+        const mm = String(d.getMinutes()).padStart(2, '0');
+        const lbl = ts < 60000 ? hh + ':' + mm + ':' + String(d.getSeconds()).padStart(2, '0')
+                               : hh + ':' + mm;
+        ctx.fillStyle = '#565c66';
+        ctx.fillText(lbl, Math.min(x + 3, w - 40), h - 3);
+      }
+    }
+
+    // the series
+    ctx.strokeStyle = color; ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    let started = false;
+    pts.forEach((p, i) => {
+      if (p == null || !isFinite(p)) { started = false; return; }
+      started ? ctx.lineTo(X(i), Y(p)) : ctx.moveTo(X(i), Y(p));
+      started = true;
+    });
+    ctx.stroke();
+
+    // hover crosshair + readout
+    if (hoverI >= 0 && hoverI < pts.length && pts[hoverI] != null && isFinite(pts[hoverI])) {
+      const x = X(hoverI), y = Y(pts[hoverI]);
+      ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, plotH); ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.beginPath(); ctx.arc(x, y, 3, 0, 2 * Math.PI); ctx.fill();
+
+      let lbl = fmtVal(pts[hoverI]);
+      if (hasTime && isFinite(times[hoverI])) {
+        const d = new Date(times[hoverI]);
+        lbl += '  ' + String(d.getHours()).padStart(2, '0') + ':'
+             + String(d.getMinutes()).padStart(2, '0') + ':'
+             + String(d.getSeconds()).padStart(2, '0');
+      }
+      ctx.font = '11px -apple-system, "Segoe UI", sans-serif';
+      const tw = ctx.measureText(lbl).width;
+      const lx = (x + 10 + tw + 6 > w) ? x - tw - 14 : x + 10;
+      ctx.fillStyle = 'rgba(14,16,20,0.92)';
+      ctx.fillRect(lx - 5, 4, tw + 10, 17);
+      ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+      ctx.strokeRect(lx - 5, 4, tw + 10, 17);
+      ctx.fillStyle = '#e6e9ee';
+      ctx.fillText(lbl, lx, 16);
+    }
+  }
+
+  render(-1);
+  canvas.onmousemove = e => {
+    const r = canvas.getBoundingClientRect();
+    render(Math.round((e.clientX - r.left) / r.width * n));
+  };
+  canvas.onmouseleave = () => render(-1);
+}
+
+async function renderDetail() {
+  if (!detailId) return;
+  const app = lastApps.find(a => a.id === detailId);
+  if (!app) return;
+
+  const stale = !!app.offline;
+  document.getElementById('dDot').classList.toggle('bad', stale);
+  document.getElementById('dTitle').textContent = app.id;
+  const dg = document.getElementById('dGroup');
+  dg.hidden = !app.group;
+  if (app.group) dg.textContent = '[' + app.group + ']';
+  // The action buttons ride the command channel, so they only make sense when
+  // the venue polls it and the operator can act. Update/Rollback show
+  // only if the app allows update (it advertises this), Reboot only if the
+  // venue allows it; Restart is there for an operator. All of them only if
+  // this server sends that command. Viewers get no action row.
+  const caps = (app.health && app.health.caps) || {};
+  // caps.screenshots === false: the venue runs --no-screenshots and refuses
+  // every image request, so offer none (missing = not said yet = allowed).
+  const noImg = caps.screenshots === false;
+  document.getElementById('dMcp').textContent = (caps.mcp
+    ? 'MCP: ' + caps.mcp + ' · control: ' + (caps.control ? 'yes' : 'no') : '')
+    + (noImg ? (caps.mcp ? ' · ' : '') + 'images: off (--no-screenshots at the venue)' : '');
+  document.getElementById('dPanel').classList.toggle('noimg', noImg);
+  document.getElementById('dShot').hidden = noImg;
+  // Live comes with control: operators and up only (the server refuses
+  // viewers and share links too). myRole null = open mode.
+  const liveOk = !noImg && cmdOk('live') && myRole !== 'viewer';
+  document.getElementById('dLiveBtn').hidden = !liveOk;
+  if (!liveOk && liveOn) stopLiveView();
+  document.getElementById('dMcpHint').hidden = !(app.live && caps.mcp === 'closed');
+  const canOperate = myRole !== 'viewer';   // null (open mode) / operator / admin
+  document.getElementById('dBtns').hidden = !app.live || !canOperate;
+  // Commands this server does not send (--allow-commands) get no control.
+  document.getElementById('dRestart').hidden = !cmdOk('restart');
+  document.getElementById('dUpdate').hidden = !caps.update || !cmdOk('update');
+  document.getElementById('dRollback').hidden = !caps.update || !cmdOk('update');
+  // caps.reboot: the venue allows it and can reboot (missing = not said).
+  const canReboot = !!caps.reboot && cmdOk('reboot');
+  document.getElementById('dReboot').hidden = !canReboot;
+  if (!canReboot) document.getElementById('dRebootAsk').hidden = true;
+  document.getElementById('dConsole').style.display =
+    (myRole === 'viewer' || !cmdOk('call')) ? 'none' : '';
+  const h = app.health || {};
+  const extra = [];
+  if (h.git) extra.push('@' + h.git);
+  if (h.version) extra.push(h.version);
+  const mem = h.rssBytes ?? h.memoryBytes;
+  if (mem) extra.push((mem / 1048576).toFixed(0) + ' MB');
+  document.getElementById('dStats').textContent =
+    [statsLine(app), ...extra].filter(Boolean).join(' · ');
+  renderRd(app);
+  renderDesc(app);
+
+  // Live thumbnail (same seq mechanism as the wall) — paused while scrubbing.
+  if (!noImg && thumbLive && app.thumbSeq > 0 && dThumbSeq !== app.thumbSeq) {
+    dThumbSeq = app.thumbSeq;
+    const img = document.querySelector('#dThumbWrap img');
+    img.src = '/api/thumb/' + encodeURIComponent(app.id) + '?s=' + app.thumbSeq;
+    img.hidden = false;
+  }
+
+  // Status chips (mode=status custom values)
+  const custom = (h.custom && h.custom.values) || [];
+  const chips = custom.filter(v => v.mode === 'status').map(v => {
+    const el = document.createElement('span');
+    el.className = 'chip';
+    const b = document.createElement('b');
+    b.textContent = v.name;
+    el.appendChild(b);
+    el.appendChild(document.createTextNode(String(v.value)));
+    return el;
+  });
+  document.getElementById('dValues').replaceChildren(...chips);
+
+  // Custom images (statusImage streams)
+  syncImages(app);
+
+  await pollLog(app.id);
+  await pollEvents(app.id);
+
+  // Graphs: fps + memory + every mode=graph custom value
+  let hist = [];
+  try {
+    hist = await (await fetch('/api/history/' + encodeURIComponent(app.id))).json();
+  } catch { return; }
+  if (detailId !== app.id) return;   // closed/switched while fetching
+
+  // Memory graphs: process RSS, optional private memory, and machine-wide
+  // available memory. Sokol-tracked bytes stay in the JSONL for deep dives
+  // but aren't graphed.
+  const graphs = [
+    { label: 'fps',        color: '#58a6ff', get: e => e.health && e.health.fps },
+    { label: 'process MB', color: '#d29922',
+      get: e => e.health ? (e.health.rssBytes ?? e.health.memoryBytes) / 1048576 : null },
+  ];
+  if (h.privateBytes != null) {
+    graphs.push({ label: 'private MB', color: '#a371f7',
+      get: e => e.health && e.health.privateBytes != null ? e.health.privateBytes / 1048576 : null });
+  }
+  if (h.machine && h.machine.memAvailBytes) {
+    graphs.push({ label: 'machine free MB', color: '#8b949e',
+      get: e => e.health && e.health.machine ? e.health.machine.memAvailBytes / 1048576 : null });
+  }
+  const palette = ['#3fb950', '#f778ba', '#a371f7', '#ff7b72', '#79c0ff'];
+  custom.filter(v => v.mode === 'graph').forEach((v, i) => {
+    graphs.push({
+      label: v.name,
+      color: palette[i % palette.length],
+      get: e => {
+        const vs = e.health && e.health.custom && e.health.custom.values;
+        if (!vs) return null;
+        const found = vs.find(x => x.name === v.name);
+        return found && typeof found.value === 'number' ? found.value : null;
+      },
+    });
+  });
+
+  const times = hist.map(e => Date.parse(e.at));
+  const cont = document.getElementById('dGraphs');
+  // Don't rebuild while the pointer is inspecting a graph — a rebuild would
+  // wipe the hover crosshair mid-read. Data resumes once the mouse leaves.
+  if (cont.matches(':hover')) return;
+  cont.replaceChildren(...graphs.map(g => {
+    const el = document.createElement('div');
+    el.className = 'graph';
+    el.innerHTML = `<div class="glabel"><span></span><span class="gval"></span></div><canvas></canvas>`;
+    el.querySelector('.glabel span').textContent = g.label;
+    return el;
+  }));
+  graphs.forEach((g, i) => {
+    const el = cont.children[i];
+    const pts = hist.map(g.get);
+    makeGraph(el.querySelector('canvas'), pts, times, g.color);
+    const last = [...pts].reverse().find(p => p != null && isFinite(p));
+    el.querySelector('.gval').textContent = last != null ? fmtVal(+last) : '-';
+  });
+}
+
+// ---- remote control (restart + tool console) ----
+
+async function sendCommand(id, body) {
+  try {
+    return await (await fetch('/api/command/' + encodeURIComponent(id), {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+    })).json();
+  } catch {
+    return { ok: false, error: 'server unreachable' };
+  }
+}
+
+// Live-view input: queued on the server and not waited on (fire and forget;
+// it lands with the venue's next live frame).
+function sendInput(id, body) {
+  fetch('/api/input/' + encodeURIComponent(id), {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+  }).catch(() => {});
+}
+
+document.getElementById('dRestart').addEventListener('click', async () => {
+  if (!detailId || !confirm('Restart "' + detailId + '"?')) return;
+  const btn = document.getElementById('dRestart');
+  btn.disabled = true;
+  const r = await sendCommand(detailId, { action: 'restart' });
+  showResult(r);
+  setTimeout(() => { btn.disabled = false; }, 3000);
+});
+
+document.getElementById('dUpdate').addEventListener('click', async () => {
+  if (!detailId || !confirm('Update "' + detailId + '"?\n\nRuns the update pipeline on the venue machine ' +
+      '(default: git pull → trusscli update → trusscli build --release --yes) while the app keeps running, ' +
+      'then restarts only if the build succeeds. Progress streams into the log below.')) return;
+  const btn = document.getElementById('dUpdate');
+  btn.disabled = true;
+  showResult(await sendCommand(detailId, { action: 'update' }));
+  setTimeout(() => { btn.disabled = false; }, 3000);
+});
+
+document.getElementById('dRollback').addEventListener('click', async () => {
+  if (!detailId || !confirm('Roll back "' + detailId + '" to the previous binary and restart?')) return;
+  const btn = document.getElementById('dRollback');
+  btn.disabled = true;
+  showResult(await sendCommand(detailId, { action: 'rollback' }));
+  setTimeout(() => { btn.disabled = false; }, 3000);
+});
+
+// Reboot: confirmed in the page (the venue checks autostart and refuses if
+// the app would not come back).
+document.getElementById('dReboot').addEventListener('click', () => {
+  if (!detailId) return;
+  document.getElementById('dRebootText').textContent = 'Reboot the machine running "' + detailId +
+    '"? The app stops, the machine restarts, and the app comes back through autostart. ' +
+    'Every other app on that machine goes down too.';
+  document.getElementById('dRebootAsk').hidden = false;
+});
+document.getElementById('dRebootNo').addEventListener('click', () => {
+  document.getElementById('dRebootAsk').hidden = true;
+});
+document.getElementById('dRebootGo').addEventListener('click', async () => {
+  if (!detailId) return;
+  const btn = document.getElementById('dRebootGo');
+  btn.disabled = true;
+  showResult({ ok: true, result: 'reboot requested; waiting for the venue...' });
+  showResult(await sendCommand(detailId, { action: 'reboot' }));
+  document.getElementById('dRebootAsk').hidden = true;
+  btn.disabled = false;
+});
+
+function triggerDownload(href, filename) {
+  const a = document.createElement('a');
+  a.href = href; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+// Compact timestamp for filenames, e.g. 20260718-110000.
+function fileStamp() {
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-'
+       + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+}
+
+// Instant screenshot -> download. The button lives in the live-gated row, so it
+// relays tc_get_screenshot for a fresh full-res PNG; on any relay failure it
+// falls back to the last thumbnail on the server, so a click always yields a file.
+document.getElementById('dShot').addEventListener('click', async () => {
+  if (!detailId) return;
+  const id = detailId;
+  const btn = document.getElementById('dShot');
+  const app = lastApps.find(a => a.id === id);
+  btn.disabled = true;
+  btn.textContent = 'Grabbing...';
+  try {
+    if (app && app.live && cmdOk('call')) {
+      const r = await sendCommand(id, { action: 'call', tool: 'tc_get_screenshot', args: { format: 'png' } });
+      if (r.ok && r.result && r.result.data && r.result.mimeType) {
+        const ext = r.result.mimeType.indexOf('jpeg') >= 0 ? 'jpg' : 'png';
+        triggerDownload('data:' + r.result.mimeType + ';base64,' + r.result.data,
+                        id + '-' + fileStamp() + '.' + ext);
+        return;
+      }
+    }
+    // fallback: latest stored thumbnail (JPEG); cache-bust so it's the newest
+    triggerDownload('/api/thumb/' + encodeURIComponent(id) + '?dl=' + Date.now(),
+                    id + '-' + fileStamp() + '-thumb.jpg');
+  } finally {
+    if (detailId === id) { btn.disabled = false; btn.textContent = 'Screenshot'; }
+  }
+});
+
+async function loadTools(id) {
+  const sel = document.getElementById('dTool');
+  if (!cmdOk('call')) {
+    sel.replaceChildren(new Option('tool calls are not available on this server', ''));
+    return;
+  }
+  sel.replaceChildren(new Option('loading tools...', ''));
+  const r = await sendCommand(id, { action: 'list_tools' });
+  if (detailId !== id) return;
+  const tools = (r.ok && r.result && r.result.tools) ? r.result.tools : [];
+  sel.replaceChildren(...(tools.length
+    ? tools.map(t => {
+        const o = new Option(t.name, t.name);
+        o.title = t.description || '';
+        return o;
+      })
+    : [new Option(r.error || 'no tools (agent offline?)', '')]));
+}
+
+function showResult(r) {
+  const pre = document.getElementById('dResult');
+  pre.classList.toggle('err', !r.ok);
+  let payload = r.ok ? (r.result ?? {}) : (r.error || 'failed');
+  // Images come back as base64 — show them, don't dump the string.
+  if (r.ok && payload && typeof payload === 'object' && payload.data && payload.mimeType) {
+    pre.classList.remove('err');
+    pre.replaceChildren(Object.assign(new Image(), {
+      src: 'data:' + payload.mimeType + ';base64,' + payload.data,
+      style: 'max-width:100%;',
+    }));
+    return;
+  }
+  pre.textContent = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2);
+}
+
+document.getElementById('dRun').addEventListener('click', async () => {
+  if (!detailId) return;
+  const tool = document.getElementById('dTool').value;
+  if (!tool) return;
+  let args = {};
+  const raw = document.getElementById('dArgs').value.trim();
+  if (raw) {
+    try {
+      args = JSON.parse(raw);
+    } catch {
+      showResult({ ok: false, error: 'args is not valid JSON' });
+      return;
+    }
+  }
+  showResult({ ok: true, result: '...' });
+  showResult(await sendCommand(detailId, { action: 'call', tool, args }));
+});
+
+// ---- live view + remote control ----
+
+let liveOn = false;
+let liveTimer = null;
+
+document.getElementById('dLiveBtn').addEventListener('click', () => {
+  if (liveOn) stopLiveView(); else startLiveView();
+});
+document.getElementById('dLiveClose').addEventListener('click', stopLiveView);
+
+function startLiveView() {
+  if (!detailId || myRole === 'viewer') return;
+  liveOn = true;
+  document.getElementById('dLiveBtn').classList.add('on');
+  document.getElementById('dLiveWrap').hidden = false;
+  document.getElementById('dLiveStatus').textContent = 'waiting for stream...';
+  liveShownWin = null;
+  // Control needs the operator role AND an app that exposes input tools (the
+  // app advertises caps.control). myRole===null is open mode (allowed).
+  const ctlApp = lastApps.find(a => a.id === detailId);
+  const canControl = myRole !== 'viewer' && cmdOk('call') &&
+                     !!(ctlApp && (ctlApp.health || {}).caps && ctlApp.health.caps.control);
+  document.getElementById('dCtlToggle').hidden = !canControl;
+  document.getElementById('dCtl').checked = false;
+  document.getElementById('dLiveStage').classList.remove('ctl');
+  liveSlow = liveFast = 0;
+  liveChangedAt = Date.now();   // the first frames were sized before we asked
+  liveShown = [];
+  liveStreamRetryAt = 0;
+  liveLastInput = Date.now();
+  setLivePaused(false);
+  if (liveWatch) clearInterval(liveWatch);
+  liveWatch = setInterval(liveTick, 50);
+  openLiveStream();
+}
+
+function stopLiveView() {
+  liveOn = false;
+  if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+  if (liveWatch) { clearInterval(liveWatch); liveWatch = null; }
+  if (liveAbort) { liveAbort.abort(); liveAbort = null; }
+  livePollGen++;
+  closeLiveStream();
+  liveMode = '';
+  setLivePaused(false);
+  showLiveViewMode(null);
+  document.getElementById('dLiveBtn').classList.remove('on');
+  document.getElementById('dLiveWrap').hidden = true;
+  liveDown = null;
+  liveHover = null;
+  setLiveCrop(null);
+  setLiveExpanded(false);
+  const img = document.getElementById('dLiveImg');
+  img.onload = img.onerror = null;
+  img.removeAttribute('src');
+  img.style.width = img.style.height = '';
+  if (liveUrl) { URL.revokeObjectURL(liveUrl); liveUrl = null; }
+  if (liveLoadingUrl) { URL.revokeObjectURL(liveLoadingUrl); liveLoadingUrl = null; }
+  liveNext = null;
+}
+
+// Frame width this browser asks for (?w=): the venue streams at most the
+// smallest w of the browsers watching. Never wider than the frame can be
+// shown here (device pixels), never under 320; stepped down while the
+// download cannot keep up. On the stream (liveStreamAdapt): once a second,
+// from the frames that arrived; when polling (liveAdapt): per fetch, a frame
+// whose download (headers to last byte, so the round trip does not count)
+// takes over 200 ms twice in a row steps w down; 20 fetches in a row whose
+// download would stay under 100 ms one step wider step it up.
+const kLiveLadder = [1920, 1280, 960, 640, 480, 320];
+const liveViewer = Math.random().toString(36).slice(2, 10);
+let liveCap = Infinity;      // stepped-down limit (Infinity = as wide as shown)
+let liveSlow = 0, liveFast = 0, liveChangedAt = 0;
+let liveAbort = null, liveUrl = null;
+
+// Widest frame the stage can show, in device pixels.
+function liveShowPx() {
+  const st = document.getElementById('dLiveStage').getBoundingClientRect();
+  const img = document.getElementById('dLiveImg');
+  const app = lastApps.find(a => a.id === detailId);
+  const h = (app && app.health) || {};
+  const aspect = img.naturalWidth && img.naturalHeight ? img.naturalWidth / img.naturalHeight
+               : h.width && h.height ? h.width / h.height : 16 / 10;
+  const css = Math.min(st.width, st.height * aspect) || st.width || 960;
+  return Math.max(320, Math.round(css * (window.devicePixelRatio || 1)));
+}
+function liveWant() { return Math.max(320, Math.min(liveCap, liveShowPx())); }
+
+// One fetch measured: step liveCap down or up.
+function liveAdapt(dlMs, frameW) {
+  if (liveDetail()) { liveCap = Infinity; liveSlow = liveFast = 0; return; }   // the width is not given up
+  const w = liveWant(), now = Date.now();
+  if (now - liveChangedAt < 3000) { liveSlow = liveFast = 0; return; }   // frames sized before the change
+  liveSlow = dlMs > 200 ? liveSlow + 1 : 0;
+  if (liveSlow >= 2) {
+    const down = kLiveLadder.find(x => x < w);
+    if (down) { liveCap = down; liveChangedAt = now; }
+    liveSlow = liveFast = 0;
+    return;
+  }
+  if (liveCap === Infinity) { liveFast = 0; return; }
+  const up = kLiveLadder.slice().reverse().find(x => x > w) || Infinity;
+  const next = Math.min(up, liveShowPx());
+  const scale = next / Math.max(1, frameW || w);
+  liveFast = dlMs * scale * scale < 100 ? liveFast + 1 : 0;
+  if (liveFast >= 20 && now - liveChangedAt >= 5000) {
+    liveCap = next >= liveShowPx() ? Infinity : up;
+    liveChangedAt = now;
+    liveFast = 0;
+  }
+}
+
+// One second of the stream measured: frames that arrived, the server's
+// frames in between that it skipped because this browser was still reading
+// the one before (the seq gaps), and how long the records took to come in
+// (first to last byte; one that came in one piece counts 0). The link time
+// over the second is how busy the download was.
+//   - down one step after 2 s in a row with over a quarter of the server's
+//     frames skipped: the download does not keep up
+//   - up one step after 10 s in a row with none skipped and the link busy
+//     under half the time even with one step wider frames (busy × scale²)
+//   - nothing moves for 3 s after a change (5 s before the next step up)
+function liveStreamAdapt(win, frameW) {
+  if (liveDetail()) { liveCap = Infinity; liveSlow = liveFast = 0; return; }
+  const w = liveWant(), now = Date.now();
+  if (now - liveChangedAt < 3000) { liveSlow = liveFast = 0; return; }
+  const made = win.frames + win.skipped;
+  liveSlow = made >= 4 && win.skipped * 4 > made ? liveSlow + 1 : 0;
+  if (liveSlow >= 2) {
+    const down = kLiveLadder.find(x => x < w);
+    if (down) { liveCap = down; liveChangedAt = now; }
+    liveSlow = liveFast = 0;
+    return;
+  }
+  if (liveCap === Infinity) { liveFast = 0; return; }
+  const up = kLiveLadder.slice().reverse().find(x => x > w) || Infinity;
+  const next = Math.min(up, liveShowPx());
+  const scale = next / Math.max(1, frameW || w);
+  liveFast = win.frames > 0 && win.skipped === 0 && win.linkMs / 1000 * scale * scale < 0.5 ? liveFast + 1 : 0;
+  if (liveFast >= 10 && now - liveChangedAt >= 5000) {
+    liveCap = next >= liveShowPx() ? Infinity : up;
+    liveChangedAt = now;
+    liveFast = 0;
+  }
+}
+
+// Size the img to fit the stage (a small frame is scaled up too). The img
+// box keeps the frame's aspect, so liveToApp's mapping stays exact.
+function fitLiveImg(img) {
+  const st = document.getElementById('dLiveStage').getBoundingClientRect();
+  if (!img.naturalWidth || !img.naturalHeight || !st.width || !st.height) return;
+  const k = Math.min(st.width / img.naturalWidth, st.height / img.naturalHeight);
+  img.style.width = Math.floor(img.naturalWidth * k) + 'px';
+  img.style.height = Math.floor(img.naturalHeight * k) + 'px';
+}
+
+// Show a frame (stream or poll): f = { blob, crop, step, seq, t, info, win,
+// done(img, ok) }; win = the app's window for it, { w, h, dpi } in points
+// (null = the server did not say). One decodes at a time; a newer frame arriving meanwhile
+// replaces the one waiting (liveNext), so a slow decode skips frames instead
+// of queueing them.
+let liveLoadingUrl = null, liveNext = null;
+let liveShown = [];          // when frames were shown, the last second (fps)
+function showLiveFrame(f) {
+  if (liveLoadingUrl) { liveNext = f; return; }
+  const img = document.getElementById('dLiveImg');
+  const url = URL.createObjectURL(f.blob);
+  liveLoadingUrl = url;
+  img.dataset.seq = f.seq;
+  img.dataset.t = f.t || '';
+  const next = () => {
+    liveLoadingUrl = null;
+    const n = liveNext;
+    liveNext = null;
+    if (n && liveOn) showLiveFrame(n);
+  };
+  img.onload = () => {
+    if (liveUrl && liveUrl !== url) URL.revokeObjectURL(liveUrl);
+    liveUrl = url;
+    liveShownWin = f.win || null;
+    fitLiveImg(img);
+    setLiveCrop(f.crop);
+    const now = performance.now();
+    liveShown.push(now);
+    while (liveShown.length && now - liveShown[0] > 1000) liveShown.shift();
+    if (f.done) f.done(img, true);
+    if (livePaused) { next(); return; }
+    const st = document.getElementById('dLiveStatus');
+    st.textContent = (liveMode === 'stream' ? 'streaming' : 'polling') + ' · ' + img.naturalWidth + ' px · ' +
+                     liveShown.length + ' fps';
+    st.dataset.mode = liveMode;
+    st.dataset.fps = liveShown.length;
+    st.title = 'frame ' + img.naturalWidth + '×' + img.naturalHeight + ' px' +
+               (f.step !== null && f.step !== undefined ? ', venue step ' + f.step : '') +
+               (liveViewModeCur ? ', mode ' + liveViewModeCur.mode : '') +
+               '; this browser asks for ≤ ' + liveWant() + ' px (' + f.info + ')' +
+               (liveMode === 'poll' && liveFallbackWhy ? '; polling: ' + liveFallbackWhy : '') +
+               (f.crop ? '; full-resolution crop ' + f.crop.w + '×' + f.crop.h + ' px at the mouse' : '');
+    next();
+  };
+  img.onerror = () => {
+    URL.revokeObjectURL(url);
+    if (f.done) f.done(img, false);
+    next();
+  };
+  img.src = url;
+}
+
+// Fetch a frame, then show it; the next fetch is scheduled only once this
+// one is done, so a slow frame can't pile up requests. The stream stops ~5s
+// after these polls cease, so leaving the view IS the stop signal. Polling
+// is the fallback when the stream does not work (see openLiveStream).
+let livePollGen = 0;         // a new chain of polls (fallback, close) ends the old one
+async function pollLiveFrame() {
+  liveTimer = null;
+  if (!liveOn || !detailId || liveMode !== 'poll') return;
+  const id = detailId, w = liveWant(), gen = livePollGen;
+  const ctl = new AbortController();
+  liveAbort = ctl;
+  let blob = null, step = null, dl = 0, crop = null, win = null;
+  // fw: the frame's drawn width in device px; a venue frame this wide needs no crop.
+  const fw = Math.round(document.getElementById('dLiveImg').getBoundingClientRect().width * (window.devicePixelRatio || 1));
+  const hover = liveHover ? '&fx=' + liveHover.fx.toFixed(4) + '&fy=' + liveHover.fy.toFixed(4) +
+                            (fw > 0 ? '&fw=' + fw : '') : '';
+  try {
+    const r = await fetch('/api/live/' + encodeURIComponent(id) + '?w=' + w + '&v=' + liveViewer + hover +
+                          '&idle=' + Math.round(liveIdleNow()) + '&s=' + Date.now(),
+                          { signal: ctl.signal, cache: 'no-store' });
+    const t1 = performance.now();
+    if (r.status === 409) { if (gen === livePollGen) pauseLive(); return; }   // the server: idle
+    const m = r.headers.get('X-Live-Mode');
+    if (m) showLiveViewMode({ mode: m, by: liveDecode(r.headers.get('X-Live-Mode-By') || '') });
+    if (r.ok) {   // 404 until the first frame lands
+      step = r.headers.get('X-Live-Step');
+      win = liveWin(r.headers.get('X-Live-Window'));
+      blob = await r.blob();
+      dl = performance.now() - t1;
+      // The frame's crop follows its JPEG: "<bytes>,<x>,<y>,<w>,<h>,<srcW>,<srcH>" (px).
+      const c = (r.headers.get('X-Live-Crop') || '').split(',').map(Number);
+      if (c.length === 7 && c.every(Number.isFinite) && c[0] > 0 && c[0] < blob.size && c[5] > 0 && c[6] > 0) {
+        crop = { blob: blob.slice(blob.size - c[0], blob.size, 'image/jpeg'),
+                 x: c[1], y: c[2], w: c[3], h: c[4], sw: c[5], sh: c[6] };
+        blob = blob.slice(0, blob.size - c[0], 'image/jpeg');
+      }
+    }
+  } catch (e) {}
+  if (liveAbort === ctl) liveAbort = null;
+  if (!liveOn || detailId !== id || liveMode !== 'poll' || gen !== livePollGen) return;
+  if (!blob) { scheduleLive(); return; }
+  showLiveFrame({ blob, crop, step, seq: '', t: '', win,
+                  info: 'last download ' + Math.round(dl) + ' ms, ' + Math.round(blob.size / 1024) + ' KB',
+                  done: (img, ok) => {
+                    if (gen !== livePollGen) return;
+                    if (ok) liveAdapt(dl, img.naturalWidth);
+                    scheduleLive();
+                  } });
+}
+function scheduleLive() {
+  if (!liveOn || liveMode !== 'poll' || liveTimer) return;
+  // Time to try the stream again.
+  if (Date.now() >= liveStreamRetryAt) { openLiveStream(); return; }
+  liveTimer = setTimeout(pollLiveFrame, 110);   // ~9 fps
+}
+
+// The stream (GET /api/live/<id>/stream): one response, one record per
+// frame, [u32 header length][header JSON][frame JPEG][crop JPEG]. The server
+// writes the newest frame once the one before is read, so a slow link gets
+// fewer frames, not older ones. What the stream request cannot carry (w and
+// the mouse) goes by POST /api/live/<id>/view when it changes (at most every
+// 50 ms) and once a second anyway. Polling takes over when the stream is
+// refused (an older server, too many streams), breaks, or brings no frame
+// for 3 s (5 s before the first); the stream is tried again 30 s later.
+let liveMode = '';           // 'stream' | 'poll' ('' = closed)
+let liveStream = null;       // { ctl, opened, frames, lastAt, win }
+let liveStreamRetryAt = 0, liveFallbackWhy = '';
+let liveWatch = null;        // the 50 ms timer: /view, the watchdog, the window
+let liveViewSent = { key: '', at: 0, busy: false };
+
+function openLiveStream() {
+  if (!liveOn || !detailId || livePaused) return;
+  closeLiveStream();
+  livePollGen++;
+  liveMode = 'stream';
+  const id = detailId;
+  const s = { ctl: new AbortController(), opened: Date.now(), frames: 0, lastAt: 0, lastSeq: 0,
+              win: { start: performance.now(), frames: 0, skipped: 0, bytes: 0, linkMs: 0, frameW: 0 } };
+  liveStream = s;
+  liveViewSent = { key: '', at: 0, busy: false };
+  readLiveStream(s, id);
+}
+function closeLiveStream() {
+  if (!liveStream) return;
+  const s = liveStream;
+  liveStream = null;
+  s.ctl.abort();
+}
+// A tab in the background shows nothing: it gives up its stream (a
+// connection of the browser's few per host) or stops polling, and picks the
+// stream up again when shown. The venue stops streaming meanwhile if no one
+// else watches.
+document.addEventListener('visibilitychange', () => {
+  if (!liveOn || livePaused) return;
+  if (document.hidden) {
+    closeLiveStream();
+    if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+    if (liveAbort) { liveAbort.abort(); liveAbort = null; }
+    livePollGen++;
+    liveMode = 'hidden';
+  } else if (liveMode === 'hidden') {
+    liveStreamRetryAt = 0;
+    openLiveStream();
+  }
+});
+function liveFallback(why) {
+  if (livePaused) return;
+  closeLiveStream();
+  if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+  if (liveAbort) { liveAbort.abort(); liveAbort = null; }
+  livePollGen++;
+  liveMode = 'poll';
+  liveFallbackWhy = why;
+  liveStreamRetryAt = Date.now() + 30000;
+  pollLiveFrame();
+}
+
+async function readLiveStream(s, id) {
+  let r = null;
+  try {
+    r = await fetch('/api/live/' + encodeURIComponent(id) + '/stream?w=' + liveWant() + '&v=' + liveViewer +
+                    '&idle=' + Math.round(liveIdleNow()), { signal: s.ctl.signal, cache: 'no-store' });
+  } catch (e) {}
+  if (liveStream !== s) return;
+  if (r && r.status === 409) { pauseLive(); return; }   // the server: this browser is idle
+  if (!r || !r.ok || !r.body) {
+    if (r && r.status === 401) { liveFallback('sign in'); return; }
+    liveFallback(r ? (r.status === 503 ? 'the server has no stream free' : 'stream HTTP ' + r.status) : 'stream failed');
+    return;
+  }
+  const reader = r.body.getReader();
+  // The bytes read, as the pieces they came in: a record's parts are taken
+  // off the front without gluing the pieces together (only the 4-byte
+  // length and the small header are copied into one).
+  const q = { parts: [], size: 0 };
+  const take = n => {
+    const out = [];
+    while (n > 0) {
+      const p = q.parts[0];
+      if (p.length <= n) { out.push(p); q.parts.shift(); n -= p.length; q.size -= p.length; }
+      else { out.push(p.subarray(0, n)); q.parts[0] = p.subarray(n); q.size -= n; n = 0; }
+    }
+    return out;
+  };
+  const glue = ps => {
+    if (ps.length === 1) return ps[0];
+    const b = new Uint8Array(ps.reduce((a, p) => a + p.length, 0));
+    let o = 0;
+    for (const p of ps) { b.set(p, o); o += p.length; }
+    return b;
+  };
+  let hl = -1, hdr = null;   // the record being read: its header length, then its header
+  let recStart = 0;          // when its first byte came
+  const dec = new TextDecoder();
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done || liveStream !== s) break;
+      const now = performance.now();
+      if (!q.size && hl < 0) recStart = now;
+      q.parts.push(value);
+      q.size += value.length;
+      while (liveStream === s) {
+        if (hl < 0) {
+          if (q.size < 4) break;
+          const b = glue(take(4));
+          hl = ((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]) >>> 0;
+          if (hl > 65536) throw new Error('bad record');
+        }
+        if (!hdr) {
+          if (q.size < hl) break;
+          hdr = JSON.parse(dec.decode(glue(take(hl))));
+        }
+        const fb = hdr.frame >>> 0, c = hdr.crop || null, cb = c ? c.bytes >>> 0 : 0;
+        if (q.size < fb + cb) break;
+        const blob = new Blob(take(fb), { type: 'image/jpeg' });
+        const cparts = take(cb);
+        let crop = null;
+        if (c && cb > 0 && c.sourceWidth > 0 && c.sourceHeight > 0)
+          crop = { blob: new Blob(cparts, { type: 'image/jpeg' }),
+                   x: c.x, y: c.y, w: c.w, h: c.h, sw: c.sourceWidth, sh: c.sourceHeight };
+        const h = hdr, bytes = 4 + hl + fb + cb;
+        hl = -1;
+        hdr = null;
+        liveStreamFrame(s, h, blob, crop, bytes, now - recStart);
+        recStart = now;
+      }
+    }
+  } catch (e) {}
+  reader.cancel().catch(() => {});
+  if (liveStream !== s) return;   // closed or replaced
+  liveStream = null;
+  if (!liveOn || detailId !== id) return;
+  // The server ends a stream now and then (it was open long, or no frames
+  // came): open the next one at once if frames were coming, else poll.
+  if (livePaused) return;
+  if (s.frames > 0 && Date.now() - s.lastAt < liveStallMs()) openLiveStream();
+  else liveFallback('the stream ended');
+}
+
+// Records queueing up (where serve has no TCP_NOTSENT_LOWAT, the kernel can
+// hold seconds of them for a slow link): a record's age when its first byte
+// came (now - its time on the wire, linkMs - t, so a large frame's own
+// download does not count) beyond the smallest seen on this stream (the
+// clocks' skew cancels out) by over kLiveBacklogMs. Reopening the stream
+// drops the queue (the record that came whole is shown first); w goes a step
+// down (not in detail).
+const kLiveBacklogMs = 1000;
+let liveReopens = 0;
+function liveStreamFrame(s, hdr, blob, crop, bytes, linkMs) {
+  const w = s.win;
+  const kbs = Math.round(w.lastKBs || 0);
+  const hw = hdr.window || {};
+  const frame = { blob, crop, step: hdr.step, seq: hdr.seq, t: hdr.t,
+                  win: liveWin([hw.width, hw.height, hw.dpiScale].join(',')),
+                  info: 'stream ' + kbs + ' KB/s, ' + Math.round(blob.size / 1024) + ' KB a frame',
+                  done: (img, ok) => { if (ok) w.frameW = img.naturalWidth; } };
+  if (hdr.t > 0) {
+    const age = Date.now() - linkMs - hdr.t;
+    s.minAge = Math.min(s.minAge ?? age, age);
+    if (age - s.minAge > kLiveBacklogMs) {
+      showLiveFrame(frame);
+      const down = liveDetail() ? null : kLiveLadder.find(x => x < liveWant());
+      if (down) liveCap = down;
+      liveChangedAt = Date.now();
+      liveReopens++;
+      openLiveStream();
+      return;
+    }
+  }
+  if (s.lastSeq && hdr.seq > s.lastSeq + 1) w.skipped += Math.min(hdr.seq - s.lastSeq - 1, 1000);
+  s.lastSeq = hdr.seq;
+  s.frames++;
+  s.lastAt = Date.now();
+  w.frames++;
+  w.bytes += bytes;
+  w.linkMs += linkMs;
+  showLiveFrame(frame);
+}
+
+// Every 50 ms while the live view is open: on the stream, tell the server
+// about w and the mouse (/view), watch for a stalled stream, and once a
+// second adapt w from the frames that came.
+function liveTick() {
+  if (!liveOn || livePaused) return;
+  // No input for the idle limit: stop (expanded and fullscreen too).
+  if (liveIdleNow() > liveIdleSec) { pauseLive(); return; }
+  const s = liveStream;
+  if (liveMode !== 'stream' || !s) return;
+  const now = Date.now();
+  if (now - (s.frames ? s.lastAt : s.opened) > (s.frames ? liveStallMs() : Math.max(5000, liveStallMs()))) {
+    liveFallback(s.frames ? 'no frame for ' + liveStallMs() / 1000 + ' s' : 'no frame on the stream');
+    return;
+  }
+  const w = s.win, t = performance.now();
+  if (t - w.start >= 1000) {
+    w.lastKBs = w.bytes / 1024 / ((t - w.start) / 1000);
+    liveStreamAdapt(w, w.frameW);
+    s.win = { start: t, frames: 0, skipped: 0, bytes: 0, linkMs: 0, frameW: w.frameW, lastKBs: w.lastKBs };
+  }
+  sendLiveView();
+}
+
+function sendLiveView() {
+  const id = detailId;
+  const fw = Math.round(document.getElementById('dLiveImg').getBoundingClientRect().width * (window.devicePixelRatio || 1));
+  const v = { w: liveWant(), v: liveViewer };
+  if (liveHover) {
+    v.fx = +liveHover.fx.toFixed(4);
+    v.fy = +liveHover.fy.toFixed(4);
+    if (fw > 0) v.fw = fw;
+  }
+  const key = JSON.stringify(v), now = Date.now();
+  if (liveViewSent.busy || (key === liveViewSent.key && now - liveViewSent.at < 1000)) return;
+  liveViewSent = { key, at: now, busy: true };
+  const sent = liveViewSent;
+  // idle (seconds since the last input) rides along but is not part of the
+  // key: it changes every second by itself.
+  v.idle = Math.round(liveIdleNow());
+  postLiveView(id, v).finally(() => { sent.busy = false; });
+}
+
+function ctlOn() { return document.getElementById('dCtl').checked; }
+
+document.getElementById('dCtl').addEventListener('change', e => {
+  document.getElementById('dLiveStage').classList.toggle('ctl', e.target.checked);
+  if (e.target.checked) document.getElementById('dLiveImg').focus();
+});
+
+// The app's window for the frame shown (points, what tc_mouse_* takes;
+// frames are in px, scaled down for bandwidth and by the display's scale,
+// e.g. 1924 px for 1539 pt at 125 %).
+let liveShownWin = null;   // { w, h, dpi } from the frame's own record (null = not said)
+// "<w>,<h>,<dpiScale>" (X-Live-Window, or the stream header's window) -> { w, h, dpi }.
+function liveWin(s) {
+  const v = (s || '').split(',').map(Number);
+  return v.length === 3 && v[0] > 0 && v[1] > 0 && v.every(Number.isFinite) ? { w: v[0], h: v[1], dpi: v[2] } : null;
+}
+// The window size clicks map to: the frame's own record first, then the
+// app's health. null when neither says (right after an app restart, before
+// health and with a venue that does not say): the frame's px are no guide.
+function liveAppSize() {
+  if (liveShownWin) return liveShownWin;
+  const app = lastApps.find(a => a.id === detailId);
+  const h = (app && app.health) || {};
+  return h.width > 0 && h.height > 0 ? { w: h.width, h: h.height } : null;
+}
+// Map a pointer event on the frame to the app's window coords (points);
+// null = the window's size is not known yet (send nothing).
+function liveToApp(e) {
+  const size = liveAppSize();
+  if (!size) return null;
+  const img = document.getElementById('dLiveImg');
+  const aw = size.w, ah = size.h;
+  const r = img.getBoundingClientRect();
+  if (!r.width || !r.height) return null;
+  const x = Math.max(0, Math.min(aw - 1, Math.round((e.clientX - r.left) / r.width * aw)));
+  const y = Math.max(0, Math.min(ah - 1, Math.round((e.clientY - r.top) / r.height * ah)));
+  return { x, y };
+}
+let liveWaitTimer = null;
+function liveWaitHint() {
+  const el = document.getElementById('dLiveWait');
+  el.hidden = false;
+  clearTimeout(liveWaitTimer);
+  liveWaitTimer = setTimeout(() => { el.hidden = true; }, 2500);
+}
+
+// ---- live modes and the idle pause ----
+// One live mode per app (serve keeps it; the last pick wins, for everyone
+// watching): speed, balanced (default) or detail. The switch picks it through
+// POST /view {mode}; every /view reply (and a poll's X-Live-Mode headers)
+// says the mode now and who picked it. A server before the modes replies 204
+// and sends no headers: the switch stays hidden.
+//
+// No input (mouse, click, key, scroll, touch) on this page for serve's idle
+// limit (--live-idle-minutes, /api/me liveIdleSec) pauses the live view, in
+// the expanded view and fullscreen too: the stream or the polls stop and the
+// frame says so until a click. /view, the stream and the poll carry the
+// seconds since the last input (idle), so serve stops counting this browser
+// as watching by then too (and answers 409 when it already does).
+let liveIdleSec = 300;
+let liveLastInput = Date.now();
+let livePaused = false;
+let liveViewModeCur = null;   // { mode, by } as serve said last (null = not said)
+for (const ev of ['mousemove', 'mousedown', 'click', 'keydown', 'wheel', 'scroll', 'touchstart', 'pointerdown'])
+  window.addEventListener(ev, () => { liveLastInput = Date.now(); }, { capture: true, passive: true });
+function liveIdleNow() { return Math.max(0, (Date.now() - liveLastInput) / 1000); }
+function liveDetail() { return !!liveViewModeCur && liveViewModeCur.mode === 'detail'; }
+// Detail frames are large and come as fast as the link carries them: wait
+// longer before taking a quiet stream for a broken one.
+function liveStallMs() { return liveDetail() ? 15000 : 3000; }
+function liveDecode(x) { try { return decodeURIComponent(x); } catch (e) { return x; } }
+function liveIdleText(sec) { return sec % 60 === 0 ? sec / 60 + ' min' : sec + ' s'; }
+
+function setLivePaused(on) {
+  livePaused = on;
+  const p = document.getElementById('dLivePaused');
+  p.hidden = !on;
+  if (on) p.textContent = 'Paused after ' + liveIdleText(liveIdleSec) + ' without input. Click to resume.';
+}
+function pauseLive() {
+  if (!liveOn || livePaused) return;
+  setLivePaused(true);
+  closeLiveStream();
+  if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+  if (liveAbort) { liveAbort.abort(); liveAbort = null; }
+  livePollGen++;
+  liveMode = 'paused';
+  liveHover = null;
+  setLiveCrop(null);
+  const st = document.getElementById('dLiveStatus');
+  st.textContent = 'paused (no input)';
+  st.dataset.mode = 'paused';
+}
+function resumeLive() {
+  if (!liveOn || !livePaused) return;
+  liveLastInput = Date.now();
+  setLivePaused(false);
+  liveStreamRetryAt = 0;
+  liveChangedAt = Date.now();
+  document.getElementById('dLiveStatus').textContent = 'waiting for stream...';
+  if (document.hidden) liveMode = 'hidden';   // opened again when the tab is shown
+  else openLiveStream();
+}
+document.getElementById('dLivePaused').addEventListener('click', e => {
+  e.stopPropagation();
+  resumeLive();
+});
+
+// POST /view; a reply with the mode updates the switch.
+function postLiveView(id, v) {
+  return fetch('/api/live/' + encodeURIComponent(id) + '/view', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(v), cache: 'no-store'
+  }).then(r => r.status === 200 ? r.json() : null).then(j => {
+    if (j && j.mode && id === detailId && liveOn) showLiveViewMode(j);
+    return j;
+  }).catch(() => null);
+}
+function showLiveViewMode(m) {
+  const was = liveViewModeCur ? liveViewModeCur.mode : '';
+  liveViewModeCur = m ? { mode: m.mode, by: m.by || '' } : null;
+  const box = document.getElementById('dLiveModes'), by = document.getElementById('dLiveModeBy');
+  box.hidden = by.hidden = !m;
+  if (!m) return;
+  for (const b of box.querySelectorAll('button')) b.classList.toggle('on', b.dataset.mode === m.mode);
+  by.textContent = m.by ? 'by ' + m.by : 'default';
+  by.title = m.by ? m.mode + ' picked by ' + m.by + (m.atMs ? ' at ' + new Date(m.atMs).toLocaleTimeString() : '')
+                  : 'nobody picked a mode: balanced';
+  // Into detail: no link step-down of w (the venue sends the window at its own size anyway).
+  if (m.mode === 'detail' && was !== 'detail') { liveCap = Infinity; liveSlow = liveFast = 0; }
+}
+for (const b of document.querySelectorAll('#dLiveModes button')) {
+  b.addEventListener('click', () => {
+    if (!liveOn || !detailId) return;
+    // A click: input. While paused it resumes the view too (a click is what
+    // resumes), so the idle 0 below is true and the stream comes back.
+    liveLastInput = Date.now();
+    if (livePaused) resumeLive();
+    const v = { w: liveWant(), v: liveViewer, idle: 0, mode: b.dataset.mode };
+    if (liveHover) { v.fx = +liveHover.fx.toFixed(4); v.fy = +liveHover.fy.toFixed(4); }
+    postLiveView(detailId, v);
+  });
+}
+
+// DOM MouseEvent.button (0:L, 1:M, 2:R) → sokol/tc convention (0:L, 1:R, 2:M).
+function tcButton(domBtn) { return [0, 2, 1][domBtn] ?? 0; }
+
+let liveDown = null;   // in-progress press: { start, sx, sy, pressSent, button }
+const liveImg = document.getElementById('dLiveImg');
+
+// Full-resolution crop around the mouse. While the mouse is over the frame
+// (watching or in control), each poll sends its place on the frame (fx, fy:
+// 0-1); the venue then adds a crop there at the app's native resolution to
+// frames it has to scale down and narrower than this browser shows them (fw:
+// the frame's drawn width in device px), and the poll's reply carries the
+// crop of the very frame it returns. The crop is laid over that spot of the frame; it
+// takes no pointer events, so clicks map as before (liveToApp).
+let liveHover = null;   // { fx, fy } while the mouse is over the frame
+let liveCrop = null;    // the crop shown: { x, y, w, h, sw, sh } (px)
+let liveCropUrl = null, liveCropLoading = null;
+liveImg.addEventListener('pointermove', e => {
+  if (e.pointerType === 'touch') return;
+  const r = liveImg.getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  liveHover = { fx: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)),
+                fy: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)) };
+});
+liveImg.addEventListener('pointerleave', () => { liveHover = null; setLiveCrop(null); });
+
+// Show the crop that came with the frame on screen (null = none: hide).
+function setLiveCrop(c) {
+  const el = document.getElementById('dLiveCrop');
+  const loading = liveCropLoading;   // a crop still loading is dropped (revoked after the switch)
+  liveCropLoading = null;
+  if (!c || !liveHover || !liveOn) {
+    liveCrop = null;
+    el.hidden = true;
+    el.onload = el.onerror = null;
+    el.removeAttribute('src');
+    if (liveCropUrl) { URL.revokeObjectURL(liveCropUrl); liveCropUrl = null; }
+    if (loading) URL.revokeObjectURL(loading);
+    return;
+  }
+  const url = URL.createObjectURL(c.blob);
+  liveCropLoading = url;
+  el.onload = () => {
+    if (liveCropLoading === url) liveCropLoading = null;
+    if (liveCropUrl && liveCropUrl !== url) URL.revokeObjectURL(liveCropUrl);
+    liveCropUrl = url;
+    liveCrop = c;
+    placeLiveCrop();
+  };
+  el.onerror = () => { if (liveCropLoading === url) liveCropLoading = null; URL.revokeObjectURL(url); };
+  el.src = url;
+  if (loading) URL.revokeObjectURL(loading);
+}
+// Lay the crop over its rect of the frame as displayed: px × (shown / source).
+function placeLiveCrop() {
+  const el = document.getElementById('dLiveCrop');
+  if (!liveCrop || !liveHover || !liveOn) { el.hidden = true; return; }
+  const st = document.getElementById('dLiveStage').getBoundingClientRect();
+  const r = liveImg.getBoundingClientRect();
+  const kx = r.width / liveCrop.sw, ky = r.height / liveCrop.sh;
+  el.style.left = (r.left - st.left + liveCrop.x * kx) + 'px';
+  el.style.top = (r.top - st.top + liveCrop.y * ky) + 'px';
+  el.style.width = (liveCrop.w * kx) + 'px';
+  el.style.height = (liveCrop.h * ky) + 'px';
+  el.hidden = false;
+}
+
+// Expanded: the live view over the whole browser window, and from there the
+// whole screen (browser fullscreen of the expanded view). Everything sized
+// from the stage follows: the frame's fit and the crop overlay at once, the
+// width asked for (liveShowPx) and click mapping (liveToApp) on their next use.
+function liveRefit() {
+  const img = document.getElementById('dLiveImg');
+  if (liveOn && img.naturalWidth) fitLiveImg(img);
+  placeLiveCrop();
+}
+function setLiveExpanded(on) {
+  const wrap = document.getElementById('dLiveWrap');
+  if (!on && document.fullscreenElement === wrap) document.exitFullscreen().catch(() => {});
+  wrap.classList.toggle('expanded', on);
+  const b = document.getElementById('dLiveExpand');
+  b.textContent = on ? 'collapse' : 'expand';
+  b.title = on ? 'back to the detail view (Esc)' : 'show the live view over the whole window (Esc returns)';
+  document.getElementById('dLiveFull').hidden = !on;
+  liveFullLabel();
+  liveRefit();
+}
+function liveFullLabel() {
+  const full = document.fullscreenElement === document.getElementById('dLiveWrap');
+  document.getElementById('dLiveFull').textContent = full ? 'exit fullscreen' : 'fullscreen';
+}
+document.getElementById('dLiveExpand').addEventListener('click', () => {
+  setLiveExpanded(!document.getElementById('dLiveWrap').classList.contains('expanded'));
+});
+document.getElementById('dLiveFull').addEventListener('click', () => {
+  const wrap = document.getElementById('dLiveWrap');
+  if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
+  // Refused (no user gesture, not allowed, not supported): stay expanded.
+  try { const p = wrap.requestFullscreen && wrap.requestFullscreen(); if (p) p.catch(() => {}); } catch (e) {}
+});
+// Leaving browser fullscreen (Esc there is the browser's) returns to expanded.
+document.addEventListener('fullscreenchange', () => { liveFullLabel(); liveRefit(); });
+window.addEventListener('resize', liveRefit);
+// Esc collapses an expanded view before anything else sees it (the detail
+// view would close). In control with the frame focused, Esc goes to the app.
+window.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || !document.getElementById('dLiveWrap').classList.contains('expanded')) return;
+  if (ctlOn() && document.activeElement === liveImg) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  setLiveExpanded(false);
+}, true);
+
+// Pointer events (not mouse events) so a touchscreen drag also becomes a drag.
+// setPointerCapture on the img keeps pointermove flowing even when the finger
+// leaves the frame — so window-level listeners aren't needed for completion.
+liveImg.addEventListener('pointerdown', e => {
+  if (!ctlOn()) return;
+  e.preventDefault();
+  const start = liveToApp(e);
+  // The app's window size not known yet: a guess would land elsewhere.
+  if (!start) { liveWaitHint(); return; }
+  liveImg.setPointerCapture(e.pointerId);
+  liveDown = { start, last: start, sx: e.clientX, sy: e.clientY,
+               pressSent: false, button: tcButton(e.button),
+               pointerId: e.pointerId };
+});
+// Throttled to 50ms. Unthrottled, a fast drag floods the server with one
+// HTTP POST per event and stalls the live-view IMG refresh.
+let lastDragSent = 0;
+liveImg.addEventListener('pointermove', e => {
+  if (!liveDown || e.pointerId !== liveDown.pointerId) return;
+  if (!liveDown.pressSent) {
+    // Click vs drag: only once the pointer travels a few px is it a drag
+    // (press at the origin, then move); a still press+release stays a click.
+    if (Math.abs(e.clientX - liveDown.sx) < 3 && Math.abs(e.clientY - liveDown.sy) < 3) return;
+    liveDown.pressSent = true;
+    sendInput(detailId, { tool: 'tc_mouse_press',
+                            args: { x: liveDown.start.x, y: liveDown.start.y, button: liveDown.button } });
+  }
+  const now = Date.now();
+  if (now - lastDragSent < 50) return;
+  lastDragSent = now;
+  const p = liveToApp(e);
+  if (!p) return;
+  liveDown.last = p;
+  // button on tc_mouse_move promotes it to a drag on the app side; without it,
+  // the app's mouseDragged handler never fires (only mouseMoved does).
+  sendInput(detailId, { tool: 'tc_mouse_move',
+                          args: { x: p.x, y: p.y, button: liveDown.button } });
+});
+// Hover passthrough: mouse/pen movement without a button. Throttled to ~20/s
+// — each event is one HTTP POST, so unthrottled hover would flood the server. Touch has no true hover; drags are handled above and
+// non-drag touch movement doesn't fire pointermove.
+let lastHoverSent = 0;
+liveImg.addEventListener('pointermove', e => {
+  if (!ctlOn() || liveDown || e.pointerType === 'touch') return;
+  const now = Date.now();
+  if (now - lastHoverSent < 50) return;
+  lastHoverSent = now;
+  const p = liveToApp(e);
+  if (!p) return;
+  sendInput(detailId, { tool: 'tc_mouse_move', args: { x: p.x, y: p.y } });
+});
+
+function endPointer(e) {
+  if (!liveDown || e.pointerId !== liveDown.pointerId) return;
+  const down = liveDown;
+  liveDown = null;
+  if (down.pressSent) {
+    const p = liveToApp(e) || down.last;   // the release always goes (no stuck button)
+    sendInput(detailId, { tool: 'tc_mouse_release',
+                            args: { x: p.x, y: p.y, button: down.button } });
+  } else {
+    sendInput(detailId, { tool: 'tc_mouse_click',
+                            args: { x: down.start.x, y: down.start.y, button: down.button } });
+  }
+}
+liveImg.addEventListener('pointerup', endPointer);
+liveImg.addEventListener('pointercancel', endPointer);
+
+// Keyboard passthrough as sokol keycodes — only while control is on and the
+// frame has focus. stopPropagation keeps Escape etc. from leaking to the
+// dashboard's own shortcuts.
+const SOKOL_KEY = { 'ArrowRight': 262, 'ArrowLeft': 263, 'ArrowDown': 264, 'ArrowUp': 265,
+                    ' ': 32, 'Spacebar': 32, 'Enter': 257, 'Escape': 256 };
+function sokolKey(e) {
+  if (e.key in SOKOL_KEY) return SOKOL_KEY[e.key];
+  if (e.key.length === 1) {
+    const c = e.key.toUpperCase().charCodeAt(0);
+    if ((c >= 65 && c <= 90) || (c >= 48 && c <= 57)) return c;   // A-Z, 0-9
+  }
+  return null;
+}
+liveImg.addEventListener('keydown', e => {
+  if (!ctlOn()) return;
+  const code = sokolKey(e);
+  if (code == null) return;
+  e.preventDefault();
+  e.stopPropagation();
+  sendInput(detailId, { tool: 'tc_key_press', args: { key: code } });
+});
+liveImg.addEventListener('keyup', e => {
+  if (!ctlOn()) return;
+  const code = sokolKey(e);
+  if (code == null) return;
+  e.preventDefault();
+  e.stopPropagation();
+  sendInput(detailId, { tool: 'tc_key_release', args: { key: code } });
+});
+
+// ---- event list (supervisor + app alerts) ----
+
+let evCursor = 0;
+
+async function pollEvents(id) {
+  let r;
+  try {
+    r = await (await fetch('/api/alert/' + encodeURIComponent(id) + '?after=' + evCursor)).json();
+  } catch { return; }
+  if (detailId !== id) return;
+  evCursor = r.next;
+  if (!r.alerts.length) return;
+  document.getElementById('dEvWrap').hidden = false;
+  const box = document.getElementById('dEvents');
+  for (const a of r.alerts) {
+    const el = document.createElement('div');
+    el.className = 'ev ev-' + a.event;
+    // Asked for by a person, not a crash: not in red.
+    if (a.event === 'restart' && a.text.startsWith('remote restart requested')) el.classList.add('asked');
+    const t = document.createElement('span');
+    t.className = 'lt';
+    t.textContent = (a.at || '').replace('T', ' ');
+    const tag = document.createElement('span');
+    tag.className = 'tag';
+    tag.textContent = a.event;
+    el.appendChild(t);
+    el.appendChild(tag);
+    el.appendChild(document.createTextNode(a.text));
+    box.prepend(el);            // newest on top
+  }
+  while (box.children.length > 100) box.lastChild.remove();
+}
+
+document.getElementById('dAckBtn').addEventListener('click', async () => {
+  if (!detailId) return;
+  try {
+    await fetch('/api/alert/' + encodeURIComponent(detailId) + '/clear', { method: 'POST' });
+  } catch {}
+  // Empty the visible list too — the server dropped it, so it won't stream back.
+  document.getElementById('dEvents').replaceChildren();
+  document.getElementById('dEvWrap').hidden = true;
+});
+
+// ---- log panel ----
+
+let logCursor = 0;
+
+function lineClass(l) {
+  if (/\[ERROR\]|\[FATAL\]/.test(l.text)) return 'll err';
+  if (/\[WARNING\]/.test(l.text)) return 'll warn';
+  if (l.src === 'sup') return 'll sup';
+  return 'll';
+}
+
+let logErrOnly = false;
+
+function logLineVisible(el) {
+  if (logErrOnly && !el.classList.contains('err')) return false;
+  const filter = document.getElementById('dLogFilter').value.toLowerCase();
+  return !filter || el.dataset.text.includes(filter);
+}
+
+function applyLogFilter() {
+  for (const el of document.querySelectorAll('#dLog .ll')) {
+    el.style.display = logLineVisible(el) ? '' : 'none';
+  }
+}
+
+function appendLogLines(lines) {
+  const box = document.getElementById('dLog');
+  const empty = box.querySelector('.empty');
+  if (empty && lines.length) empty.remove();
+  const follow = box.scrollTop + box.clientHeight >= box.scrollHeight - 8;
+  for (const l of lines) {
+    const el = document.createElement('div');
+    el.className = lineClass(l);
+    const t = document.createElement('span');
+    t.className = 'lt';
+    t.textContent = l.src === 'sup' ? l.at + ' ⚑' : l.at;
+    el.appendChild(t);
+    el.appendChild(document.createTextNode(l.text));
+    el.dataset.text = (l.at + ' ' + l.text).toLowerCase();
+    if (!logLineVisible(el)) el.style.display = 'none';
+    box.appendChild(el);
+  }
+  while (box.children.length > 600) box.firstChild.remove();
+  if (follow && lines.length) box.scrollTop = box.scrollHeight;
+}
+
+document.getElementById('dLogErr').addEventListener('click', () => {
+  logErrOnly = !logErrOnly;
+  document.getElementById('dLogErr').classList.toggle('on', logErrOnly);
+  applyLogFilter();
+});
+
+let logLiveMode = true;   // false while viewing a past day (no live streaming)
+
+async function pollLog(id) {
+  if (!logLiveMode) return;   // a historical day is pinned; don't append live lines
+  let r;
+  try {
+    r = await (await fetch('/api/log/' + encodeURIComponent(id) + '?after=' + logCursor)).json();
+  } catch { return; }
+  if (detailId !== id || !logLiveMode) return;
+  logCursor = r.next;
+  appendLogLines(r.lines);
+}
+
+// Populate the date picker with the days that have stored logs.
+async function loadLogDays(id) {
+  const sel = document.getElementById('dLogDate');
+  sel.replaceChildren(Object.assign(document.createElement('option'), {value: '', textContent: 'live'}));
+  let dates = [];
+  try { dates = (await (await fetch('/api/logdays/' + encodeURIComponent(id))).json()).dates || []; } catch {}
+  const today = new Date().toISOString().slice(0, 10);
+  for (const d of dates) {
+    if (d === today) continue;   // today is the live view
+    sel.appendChild(Object.assign(document.createElement('option'), {value: d, textContent: d}));
+  }
+}
+
+// Switch between the live ring and a static past day.
+document.getElementById('dLogDate').addEventListener('change', async e => {
+  const date = e.target.value;
+  const box = document.getElementById('dLog');
+  box.replaceChildren();
+  // The date drives the screenshot scrubber too: pick a past day and both the
+  // log and the day's screenshots follow it; 'live' returns to today.
+  stopScrubPlay();
+  loadThumbTimes(detailId, date);
+  if (!date) {                    // back to live
+    logLiveMode = true;
+    logCursor = 0;
+    return;                       // the poll cycle refills from the ring
+  }
+  logLiveMode = false;
+  try {
+    const r = await (await fetch('/api/log/' + encodeURIComponent(detailId) +
+                                 '?date=' + encodeURIComponent(date))).json();
+    appendLogLines(r.lines);
+    if (r.truncated) appendLogLines([{at: '', src: 'sup', text: '(older lines truncated)'}]);
+  } catch {}
+});
+
+// Download logs + images for a range as a zip.
+document.getElementById('dLogDl').addEventListener('change', e => {
+  const range = e.target.value;
+  e.target.value = '';
+  if (!range || !detailId) return;
+  const a = document.createElement('a');
+  a.href = '/api/logdownload/' + encodeURIComponent(detailId) + '?range=' + range;
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+});
+
+document.getElementById('dLogFilter').addEventListener('input', applyLogFilter);
+
+function syncImages(app) {
+  const cont = document.getElementById('dImages');
+  const names = Object.keys(app.images || {});
+  for (const el of [...cont.children]) {
+    if (!names.includes(el.dataset.name)) el.remove();
+  }
+  for (const n of names) {
+    let fig = [...cont.children].find(el => el.dataset.name === n);
+    if (!fig) {
+      fig = document.createElement('figure');
+      fig.dataset.name = n;
+      fig.innerHTML = '<img><figcaption></figcaption>';
+      fig.querySelector('figcaption').textContent = n;
+      cont.appendChild(fig);
+    }
+    const s = app.images[n];
+    const img = fig.querySelector('img');
+    if (img.dataset.seq != s) {
+      img.dataset.seq = s;
+      img.src = '/api/image/' + encodeURIComponent(app.id) + '/' + encodeURIComponent(n) + '?s=' + s;
+    }
+  }
+}
+
+// ---- wall ----
+
+async function refresh() {
+  let apps;
+  try {
+    const r = await fetch('/api/apps');
+    if (r.status === 401) { showLogin(); return; }
+    apps = await r.json();
+  } catch { return; }
+  lastApps = apps;
+
+  const grid = document.getElementById('grid');
+  document.getElementById('empty').hidden = apps.length > 0;
+  const alive = new Set();
+
+  for (const app of apps) {
+    if (app.hidden) continue;             // hidden from the wall (still in settings)
+    alive.add('app-' + app.id);
+    let el = document.getElementById('app-' + app.id);
+    if (!el) { el = card(app); grid.appendChild(el); }
+
+    const offline = app.reported && app.offline;
+    el.classList.toggle('stale', !!app.offline);
+    el.dataset.group = app.group || '';
+    el.querySelector('.label').textContent = app.id;
+    const gb = el.querySelector('.gbadge');
+    gb.hidden = !app.group;
+    if (app.group) gb.textContent = '[' + app.group + ']';
+    el.querySelector('.stats').textContent = wallStats(app);
+    // Offline: the last screenshot is blurred (CSS) with a text overlay on top.
+    const off = el.querySelector('.offlay');
+    off.hidden = !offline;
+    if (offline) off.querySelector('.who').textContent = app.id;   // name only; last-seen is in the meta below
+    const badge = el.querySelector('.abadge');
+    badge.hidden = !(app.alerts > 0);
+    if (app.alerts > 0) badge.textContent = '\u26a0 ' + app.alerts;
+
+    // A --no-screenshots venue: say so instead of a stale or blank thumbnail.
+    const none = el.querySelector('.none');
+    const noImg = ((app.health || {}).caps || {}).screenshots === false;
+    none.textContent = noImg ? 'sends no images' : 'no thumbnail';
+    if (noImg) {
+      el.querySelector('img').hidden = true;
+      none.hidden = false;
+      delete seq[app.id];                 // reload the thumbnail if the mode is lifted
+    } else if (app.thumbSeq > 0 && seq[app.id] !== app.thumbSeq) {
+      seq[app.id] = app.thumbSeq;
+      const img = el.querySelector('img');
+      img.src = '/api/thumb/' + encodeURIComponent(app.id) + '?s=' + app.thumbSeq;
+      img.hidden = false;
+      el.querySelector('.none').hidden = true;
+    }
+  }
+  for (const el of [...grid.children]) {
+    if (!alive.has(el.id)) el.remove();
+  }
+  // Hidden apps are off the wall, so they don't count toward the summary either.
+  const counted = apps.filter(a => !a.hidden);
+  const ok = counted.filter(a => a.reported && !a.offline).length;
+  document.getElementById('summary').textContent =
+    counted.length === 0 ? '' : `${ok}/${counted.length} healthy`;
+
+  renderTabs(apps);
+  applyTabFilter();
+  renderDetail();
+  loadTenant(false);
+}
+
+// ---- remote desktop links + descriptions ----
+// IDs come checked from the server; they are checked again here before a
+// link is made, against the same strict patterns (RemoteDesktop.h). A link
+// carries the ID only: no host, key or password.
+const RD_NUM = /^[0-9]{6,12}$/;
+const RD_RUSTDESK_CUSTOM = /^[A-Za-z][A-Za-z0-9_-]{5,15}$/;
+const RD_ANYDESK_ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}@[A-Za-z0-9][A-Za-z0-9-]{0,31}$/;
+const RD_NAMES = { 'rustdesk': 'RustDesk', 'anydesk': 'AnyDesk', 'teamviewer': 'TeamViewer',
+                   'chrome-remote-desktop': 'Chrome Remote Desktop' };
+
+function rdIdOk(tool, id) {
+  if (typeof id !== 'string') return false;
+  if (tool === 'rustdesk') return RD_NUM.test(id) || RD_RUSTDESK_CUSTOM.test(id);
+  if (tool === 'anydesk' || tool === 'teamviewer') return RD_NUM.test(id);
+  return false;
+}
+
+// Clipboard: the async API needs https or localhost; a plain-http dashboard
+// falls back to a hidden textarea + execCommand.
+async function copyText(text, btn) {
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch {}
+  if (!ok) {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { ok = document.execCommand('copy'); } catch {}
+    ta.remove();
+  }
+  const label = btn.dataset.label || btn.textContent;
+  btn.dataset.label = label;
+  btn.textContent = ok ? 'copied' : 'copy failed';
+  setTimeout(() => { btn.textContent = label; }, 1500);
+}
+
+function rdButton(label, text) {
+  const b = document.createElement('button');
+  b.className = 'miniBtn'; b.textContent = label;
+  b.addEventListener('click', () => copyText(text, b));
+  return b;
+}
+
+function rdLink(label, href, newTab) {
+  const a = document.createElement('a');
+  a.className = 'miniBtn rdOpen'; a.textContent = label; a.href = href;
+  if (newTab) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+  return a;
+}
+
+function rdSpan(cls, text) {
+  const s = document.createElement('span');
+  s.className = cls; s.textContent = text;
+  return s;
+}
+
+function rdRow(t) {
+  const row = document.createElement('div');
+  row.className = 'rdRow'; row.dataset.tool = t.tool;
+  row.append(rdSpan('rdName', RD_NAMES[t.tool] || t.tool));
+  const id = rdIdOk(t.tool, t.id) ? t.id : '';
+  const alias = t.tool === 'anydesk' && RD_ANYDESK_ALIAS.test(t.alias || '') ? t.alias : '';
+  if (t.tool === 'chrome-remote-desktop') {
+    row.append(rdSpan('rdNote', 'installed (no ID: the host belongs to a Google account)'),
+               rdLink('Open Chrome Remote Desktop', 'https://remotedesktop.google.com/access', true));
+  } else if (!id && !alias) {
+    row.append(rdSpan('rdNote', 'installed, ID unknown'));
+  } else {
+    if (id) row.append(Object.assign(document.createElement('code'), {className: 'rdId', textContent: id}),
+                       rdButton('Copy ID', id));
+    if (alias) row.append(Object.assign(document.createElement('code'), {className: 'rdAlias', textContent: alias}),
+                          rdButton('Copy alias', alias));
+    if (t.tool === 'rustdesk') row.append(rdLink('Open in RustDesk', 'rustdesk://' + id));
+    if (t.tool === 'anydesk') row.append(rdLink('Open in AnyDesk', 'anydesk:' + (id || alias)));
+    // TeamViewer has no documented link; its command line takes -i <ID>.
+    if (t.tool === 'teamviewer') row.append(rdButton('Copy command', 'TeamViewer -i ' + id));
+  }
+  if (t.version) row.append(rdSpan('rdNote', 'version ' + t.version));
+  if (t.tool === 'rustdesk' && t.config) {
+    const server = t.server || '';
+    if (!server || /(^|\.)rustdesk\.com(:\d+)?$/i.test(server)) {
+      row.append(rdSpan('rdNote', 'public server (RustDesk describes it as for testing)'));
+    } else {
+      row.append(rdSpan('rdNote', 'server ' + server));
+      const api = t.apiServer || '';
+      if (!api) row.append(rdSpan('rdWarn', 'api-server is not set: RustDesk then talks plain http to port 21114 of the server host. Set api-server explicitly at the venue.'));
+      else if (/^http:\/\//i.test(api)) row.append(rdSpan('rdWarn', 'api-server uses plain http:// (' + api + ')'));
+    }
+  }
+  return row;
+}
+
+let rdShown = null;   // JSON of what the box shows (no rebuild while unchanged)
+function renderRd(app) {
+  const list = Array.isArray(app.remoteDesktop) ? app.remoteDesktop : [];
+  document.getElementById('dRdWrap').hidden = list.length === 0;
+  const key = app.id + ' ' + JSON.stringify(list);
+  if (key === rdShown) return;
+  rdShown = key;
+  document.getElementById('dRd').replaceChildren(...list.map(rdRow));
+}
+
+// One editor for both descriptions: p = element id prefix ('dDesc' / 'tenant').
+const descEditing = {};
+function descShow(p, text, canEdit) {
+  const t = document.getElementById(p === 'dDesc' ? 'dDescText' : 'tenantText');
+  t.textContent = text || (canEdit ? 'No description yet.' : '');
+  t.classList.toggle('empty', !text);
+  document.getElementById(p === 'dDesc' ? 'dDescEdit' : 'tenantEdit').hidden = !canEdit || !!descEditing[p];
+}
+function descOpen(p, text) {
+  descEditing[p] = true;
+  const inp = document.getElementById(p + 'Input');
+  inp.value = text || '';
+  document.getElementById(p + 'Form').hidden = false;
+  document.getElementById(p === 'dDesc' ? 'dDescText' : 'tenantText').hidden = true;
+  document.getElementById(p + 'Err').textContent = '';
+  document.getElementById(p === 'dDesc' ? 'dDescEdit' : 'tenantEdit').hidden = true;
+  descCount(p);
+  inp.focus();
+}
+function descClose(p) {
+  descEditing[p] = false;
+  document.getElementById(p + 'Form').hidden = true;
+  document.getElementById(p === 'dDesc' ? 'dDescText' : 'tenantText').hidden = false;
+}
+function descCount(p) {
+  const n = [...document.getElementById(p + 'Input').value].length;
+  document.getElementById(p + 'Count').textContent = n + ' / 2000';
+}
+const DESC_PLACEHOLDER = 'Where it is installed, who to call at the venue, which remote desktop tool it uses...';
+for (const p of ['dDesc', 'tenant']) {
+  const inp = document.getElementById(p + 'Input');
+  inp.placeholder = DESC_PLACEHOLDER;
+  inp.addEventListener('input', () => descCount(p));
+  document.getElementById(p + 'Cancel').addEventListener('click', () => {
+    descClose(p);
+    if (p === 'dDesc') renderDetail(); else renderTenant();
+  });
+}
+
+const canEditDesc = () => myRole !== 'viewer';
+function renderDesc(app) {
+  const canEdit = canEditDesc();
+  document.getElementById('dDescWrap').hidden = !app.description && !canEdit;
+  if (!descEditing.dDesc) descShow('dDesc', app.description || '', canEdit);
+}
+document.getElementById('dDescEdit').addEventListener('click', () => {
+  const app = lastApps.find(a => a.id === detailId);
+  if (app) descOpen('dDesc', app.description);
+});
+document.getElementById('dDescSave').addEventListener('click', async () => {
+  const id = detailId, text = document.getElementById('dDescInput').value;
+  const r = await fetch('/api/app/description', { method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ app: id, text }) });
+  if (!r.ok) { document.getElementById('dDescErr').textContent = await r.text() || ('HTTP ' + r.status); return; }
+  const app = lastApps.find(a => a.id === id);
+  if (app) app.description = text.replace(/\r/g, '');
+  descClose('dDesc');
+  renderDetail();
+});
+
+let tenant = { description: '' }, tenantAt = 0;
+function renderTenant() {
+  const canEdit = canEditDesc();
+  document.getElementById('tenantWrap').hidden = !tenant.description && !canEdit;
+  if (!descEditing.tenant) descShow('tenant', tenant.description, canEdit);
+  document.getElementById('tenantMeta').textContent = tenant.editedBy
+    ? 'edited by ' + tenant.editedBy + ' at ' + (tenant.editedAt || '').replace('T', ' ') : '';
+}
+async function loadTenant(force) {
+  if (!force && Date.now() - tenantAt < 30000) return;
+  tenantAt = Date.now();
+  try {
+    const r = await fetch('/api/tenant');
+    if (!r.ok) return;
+    tenant = await r.json();
+  } catch { return; }
+  renderTenant();
+}
+document.getElementById('tenantEdit').addEventListener('click', () => descOpen('tenant', tenant.description));
+document.getElementById('tenantSave').addEventListener('click', async () => {
+  const text = document.getElementById('tenantInput').value;
+  const r = await fetch('/api/tenant/description', { method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ text }) });
+  if (!r.ok) { document.getElementById('tenantErr').textContent = await r.text() || ('HTTP ' + r.status); return; }
+  descClose('tenant');
+  loadTenant(true);
+});
+
+// ---- wall tabs (client-side group filter, selection persisted) ----
+
+let activeTab = localStorage.getItem('abTab') || 'all';
+
+function groupsPresent(apps) {
+  const set = new Set();
+  let ungrouped = false;
+  for (const a of apps) { if (a.group) set.add(a.group); else ungrouped = true; }
+  return { groups: [...set].sort(), ungrouped };
+}
+
+// Tabs appear only when at least one group exists; "ungrouped" only when the
+// visible set actually mixes grouped and ungrouped apps.
+function renderTabs(apps) {
+  const bar = document.getElementById('tabs');
+  const { groups, ungrouped } = groupsPresent(apps);
+  if (groups.length === 0) { bar.hidden = true; bar.replaceChildren(); return; }
+  const names = ['all', ...groups];
+  if (ungrouped) names.push('ungrouped');
+  if (!names.includes(activeTab)) activeTab = 'all';
+  bar.hidden = false;
+  bar.replaceChildren(...names.map(name => {
+    const el = document.createElement('div');
+    el.className = 'tab' + (name === activeTab ? ' active' : '');
+    el.textContent = name;
+    el.addEventListener('click', () => {
+      activeTab = name;
+      localStorage.setItem('abTab', name);
+      renderTabs(lastApps);
+      applyTabFilter();
+    });
+    return el;
+  }));
+}
+
+function applyTabFilter() {
+  for (const el of document.querySelectorAll('#grid .card')) {
+    const g = el.dataset.group || '';
+    const show = activeTab === 'all'
+      || (activeTab === 'ungrouped' ? g === '' : g === activeTab);
+    el.style.display = show ? '' : 'none';
+  }
+}
+
+// ---- settings page (admin only except AI clients; the server enforces rank 3
+// regardless) ----
+
+function byId(id) { return document.getElementById(id); }
+function stCell(text) { const e = document.createElement('td'); e.textContent = text; return e; }
+function stMsg(cols, msg) {
+  const tr = document.createElement('tr');
+  const c = document.createElement('td');
+  c.colSpan = cols; c.textContent = msg; c.style.color = '#6b727e';
+  tr.appendChild(c);
+  return tr;
+}
+function stReveal(id, text) { const el = byId(id); el.textContent = text; el.hidden = false; }
+async function stPost(path, body) {
+  return fetch(path, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
+}
+
+byId('gearBtn').addEventListener('click', openSettings);
+byId('sClose').addEventListener('click', () => byId('settings').hidden = true);
+byId('settings').addEventListener('click', e => {
+  if (e.target === byId('settings')) byId('settings').hidden = true;
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') byId('settings').hidden = true;
+});
+
+function showSettingsPane(pane) {
+  for (const t of document.querySelectorAll('.sTab'))
+    t.classList.toggle('active', t.dataset.pane === pane);
+  for (const id of ['pApps', 'pOps', 'pNotify', 'pAi']) byId(id).hidden = (id !== pane);
+}
+for (const t of document.querySelectorAll('.sTab'))
+  t.addEventListener('click', () => showSettingsPane(t.dataset.pane));
+
+async function openSettings() {
+  byId('settings').hidden = false;
+  byId('sOpToken').hidden = true;
+  byId('sPairOut').hidden = true;
+  byId('sShareOut').hidden = true;
+  byId('sSinkOut').hidden = true;
+  loadSettingsAi();
+  showSettingsPane(settingsAdmin ? 'pApps' : 'pAi');
+  if (!settingsAdmin) return;
+  loadSettingsApps();
+  loadSettingsOps();
+  loadSettingsShares();
+  loadSettingsSinks();
+}
+
+// ---- Notify tab: fleet-wide webhook sinks (sinks.json) --------------------
+// Rows are edited in place; Save all posts the whole array and re-arms the
+// notifier. Test fires the ROW AS EDITED (not as saved) so a URL can be
+// verified before committing.
+let sinkRows = [];   // plain config objects backing the table
+
+// The working copy is saved per row: any edit marks the row dirty and reveals
+// a Save button beside Test; deletes confirm and persist immediately. "Save
+// all" only appears while something is dirty.
+function markSinkDirty(cfg) { cfg._dirty = true; renderSinkButtons(); }
+
+function cleanSinkRows() {
+  return sinkRows.map(c => { const o = { ...c }; delete o._dirty; return o; });
+}
+
+async function saveSinks(note) {
+  const out = byId('sSinkOut');
+  out.hidden = false;
+  try {
+    const r = await (await stPost('/api/admin/sinks', cleanSinkRows())).json();
+    sinkRows.forEach(c => delete c._dirty);
+    out.textContent = (note || 'saved') + ' — ' + r.armed + ' sink(s) armed';
+    renderSinkRows();
+  } catch {
+    out.textContent = 'save failed';
+  }
+}
+
+function sinkRowEl(cfg, idx) {
+  const tr = document.createElement('tr');
+  const presets = ['slack', 'discord', 'ntfy', 'uptime-kuma', ''];
+  const sel = document.createElement('select');
+  sel.style.width = '100%';   // fit the cell: an overflowing select makes the
+                              // td paint its text-overflow ellipsis as a stray dot
+  sel.replaceChildren(...presets.map(p =>
+    new Option(p === '' ? 'generic' : p, p, false, (cfg.preset || '') === p)));
+  sel.addEventListener('change', () => {
+    cfg.preset = sel.value;
+    if (cfg.preset) delete cfg.body;   // a stale body would override the preset
+    cfg._dirty = true;
+    renderSinkRows();
+  });
+  const url = Object.assign(document.createElement('input'),
+                            {value: cfg.url || '', placeholder: 'https://hooks...'});
+  url.style.width = '95%';
+  url.addEventListener('input', () => { cfg.url = url.value.trim(); markSinkDirty(cfg); });
+  const ev = Object.assign(document.createElement('input'),
+                           {value: (cfg.events || []).join(','), placeholder: 'all'});
+  ev.style.width = '90%';
+  ev.addEventListener('input', () => {
+    cfg.events = ev.value.split(',').map(s => s.trim()).filter(Boolean);
+    if (!cfg.events.length) delete cfg.events;
+    markSinkDirty(cfg);
+  });
+  const sc = Object.assign(document.createElement('input'),
+                           {value: (cfg.scope || []).join(','), placeholder: 'all apps'});
+  sc.style.width = '90%';
+  sc.addEventListener('input', () => {
+    cfg.scope = sc.value.split(',').map(s => s.trim()).filter(Boolean);
+    if (!cfg.scope.length) delete cfg.scope;
+    markSinkDirty(cfg);
+  });
+  const save = Object.assign(document.createElement('button'),
+                             {className: 'sBtn sinkSave', textContent: 'Save'});
+  save.hidden = !cfg._dirty;
+  save.addEventListener('click', () => saveSinks());
+  const test = Object.assign(document.createElement('button'),
+                             {className: 'sBtn', textContent: 'Test'});
+  test.addEventListener('click', async () => {
+    test.disabled = true; test.textContent = '...';
+    let r;
+    try { r = await (await stPost('/api/admin/sinks/test', cfg)).json(); }
+    catch { r = { ok: false, error: 'request failed' }; }
+    test.disabled = false; test.textContent = 'Test';
+    const out = byId('sSinkOut');
+    out.hidden = false;
+    out.textContent = r.ok ? 'test delivered (' + (r.status || '?') + ')'
+                           : 'test FAILED: ' + (r.error || 'unknown');
+  });
+  const del = Object.assign(document.createElement('button'),
+                            {className: 'sXBtn', title: 'remove this notification'});
+  del.addEventListener('click', () => {
+    const what = (cfg.preset || 'generic') + (cfg.url ? ' → ' + cfg.url : '');
+    if (!confirm('Remove this notification?\n' + what)) return;
+    sinkRows.splice(idx, 1);
+    saveSinks('removed');   // deletes persist immediately
+  });
+  for (const el of [sel, url, ev, sc]) {
+    const td = document.createElement('td');
+    td.appendChild(el);
+    tr.appendChild(td);
+  }
+  const acts = document.createElement('td');
+  acts.className = 'acts';
+  acts.append(save, test, del);
+  tr.appendChild(acts);
+  return tr;
+}
+
+// Re-sync only the per-row Save buttons + "Save all" visibility (cheap; the
+// full renderSinkRows would drop input focus mid-typing).
+function renderSinkButtons() {
+  const rows = byId('sSinks').querySelectorAll('tr');
+  let i = 0;
+  for (const cfg of sinkRows) {
+    const btn = rows[i] && rows[i].querySelector('.sinkSave');
+    if (btn) btn.hidden = !cfg._dirty;
+    i += cfg.preset ? 1 : 2;   // generic rows have a body sub-row
+  }
+  byId('sSinkSave').hidden = !sinkRows.some(c => c._dirty);
+}
+
+// A generic sink gets a second row: the JSON body template with the four
+// placeholders. Presets keep their body to themselves (that's the point).
+function sinkBodyRowEl(cfg) {
+  const tr = document.createElement('tr');
+  const td = document.createElement('td');
+  td.colSpan = 5;
+  const body = Object.assign(document.createElement('input'), {
+    value: cfg.body || '',
+    placeholder: '{"app":"{{app}}","event":"{{event}}","msg":"{{msg}}","time":"{{time}}"}  (blank = this default)',
+  });
+  body.style.width = '97%';
+  body.style.font = '11px ui-monospace, Menlo, monospace';
+  body.addEventListener('input', () => {
+    cfg.body = body.value.trim();
+    if (!cfg.body) delete cfg.body;
+    markSinkDirty(cfg);
+  });
+  td.appendChild(body);
+  tr.appendChild(td);
+  return tr;
+}
+
+function renderSinkRows() {
+  const tb = byId('sSinks');
+  if (!sinkRows.length) {
+    tb.replaceChildren(stMsg(5, 'no notifications yet — Add one and Test it'));
+    byId('sSinkSave').hidden = true;
+    return;
+  }
+  tb.replaceChildren(...sinkRows.flatMap((cfg, i) => {
+    const rows = [sinkRowEl(cfg, i)];
+    if (!cfg.preset) rows.push(sinkBodyRowEl(cfg));
+    return rows;
+  }));
+  byId('sSinkSave').hidden = !sinkRows.some(c => c._dirty);
+}
+
+async function loadSettingsSinks() {
+  try { sinkRows = await (await fetch('/api/admin/sinks')).json(); } catch { sinkRows = []; }
+  if (!Array.isArray(sinkRows)) sinkRows = [];
+  renderSinkRows();
+}
+
+byId('sSinkAdd').addEventListener('click', () => {
+  sinkRows.push({ preset: 'slack', url: '', _dirty: true });
+  renderSinkRows();
+});
+
+byId('sSinkSave').addEventListener('click', () => saveSinks());
+
+
+// One "Apps" table over every app-id this server knows: the union of apps
+// that have reported and app-ids that hold an agent token (an app can be
+// provisioned before it first connects). Each row carries its group and its
+// token status — "app" and "agent token" are the same identity, so they live
+// together instead of in two mismatched sections.
+async function loadSettingsApps() {
+  const tb = byId('sApps');
+  let apps = [], agents = [];
+  try { apps = await (await fetch('/api/apps')).json(); } catch {}
+  try { agents = await (await fetch('/api/admin/agents')).json(); } catch {}
+  const byIdMap = new Map();
+  for (const a of apps) byIdMap.set(a.id, { id: a.id, group: a.group || '', hash: null, hidden: !!a.hidden });
+  for (const g of agents) {
+    const e = byIdMap.get(g.id) || { id: g.id, group: '', hash: null };
+    e.hash = g.hashPrefix || '';
+    byIdMap.set(g.id, e);
+  }
+  const rows = [...byIdMap.values()].sort((x, y) => x.id < y.id ? -1 : 1);
+  if (!rows.length) { tb.replaceChildren(stMsg(4, 'no apps yet — mint a pairing code below')); return; }
+  tb.replaceChildren(...rows.map(a => {
+    const tr = document.createElement('tr');
+    // group cell: input + Save
+    const inp = document.createElement('input');
+    inp.value = a.group; inp.placeholder = 'ungrouped'; inp.style.width = '60%';
+    const save = document.createElement('button');
+    save.className = 'sBtn'; save.textContent = 'Save'; save.style.marginLeft = '4px';
+    save.addEventListener('click', async () => {
+      await stPost('/api/admin/group', { app: a.id, group: inp.value.trim() });
+      save.textContent = 'Saved'; setTimeout(() => save.textContent = 'Save', 1200);
+    });
+    const tdG = document.createElement('td'); tdG.append(inp, save);
+    // token cell
+    const tdT = stCell(a.hash === null ? 'none' : a.hash + '...');
+    if (a.hash === null) tdT.style.color = '#6b727e';
+    // actions
+    const pc = document.createElement('button');
+    pc.className = 'sBtn'; pc.textContent = 'Pairing code';
+    pc.addEventListener('click', () => mintPairCode(a.id));
+    const tdX = document.createElement('td'); tdX.className = 'acts'; tdX.append(pc);
+    // Hide/Show on the wall (restorable, not a delete).
+    const hb = document.createElement('button');
+    hb.className = 'sBtn'; hb.textContent = a.hidden ? 'Show' : 'Hide';
+    hb.addEventListener('click', async () => {
+      await stPost('/api/admin/app/hide', { app: a.id, hidden: !a.hidden });
+      loadSettingsApps();
+    });
+    tdX.append(hb);
+    if (a.hash !== null) {
+      const rv = document.createElement('button');
+      rv.className = 'sXBtn'; rv.title = 'Revoke this token';
+      rv.addEventListener('click', async () => {
+        if (!confirm('Revoke the token for "' + a.id + '"? It stops authenticating on its next push.')) return;
+        await stPost('/api/admin/agent/revoke', { id: a.id });
+        loadSettingsApps();
+      });
+      tdX.append(rv);
+    }
+    if (a.hidden) tr.style.opacity = '.5';   // hidden from the wall
+    tr.append(stCell(a.id), tdG, tdT, tdX);
+    return tr;
+  }));
+}
+
+async function loadSettingsOps() {
+  const tb = byId('sOps');
+  let ops = [];
+  try { ops = await (await fetch('/api/admin/operators')).json(); } catch {}
+  if (!ops.length) { tb.replaceChildren(stMsg(5, 'open mode — no operators registered')); return; }
+  tb.replaceChildren(...ops.map(o => {
+    const tr = document.createElement('tr');
+    const si = document.createElement('input');
+    si.value = (o.scope || []).join(','); si.placeholder = 'all'; si.style.width = '62%';
+    const sset = document.createElement('button');
+    sset.className = 'sBtn'; sset.textContent = 'Set'; sset.style.marginLeft = '6px';
+    sset.addEventListener('click', async () => {
+      const r = await stPost('/api/admin/operator/scope', { name: o.name, scope: si.value.trim() });
+      if (!r.ok) { alert('error: ' + (await r.text())); return; }
+      sset.textContent = 'Set!'; setTimeout(() => sset.textContent = 'Set', 1200);
+    });
+    // Plain cell (not .acts): the input starts at the column's left edge, in
+    // line with the SCOPE header and the tfoot's new-entry field.
+    const tdS = document.createElement('td'); tdS.append(si, sset);
+    const lc = document.createElement('button');
+    lc.className = 'sBtn'; lc.textContent = 'Login code';
+    lc.addEventListener('click', async () => {
+      const r = await stPost('/api/admin/login-code', { name: o.name });
+      if (r.ok) { const j = await r.json();
+        stReveal('sOpToken', 'login code for ' + o.name + ': ' + j.code + '  (valid 10 min)'); }
+    });
+    const rv = document.createElement('button');
+    rv.className = 'sXBtn'; rv.title = 'Revoke this operator';
+    rv.addEventListener('click', async () => {
+      if (!confirm('Revoke operator "' + o.name + '"? Their sessions die immediately.')) return;
+      const r = await stPost('/api/admin/operator/revoke', { name: o.name });
+      if (!r.ok) alert('error: ' + (await r.text()));
+      loadSettingsOps();
+    });
+    const tdX = document.createElement('td'); tdX.className = 'acts'; tdX.append(lc, rv);
+    tr.append(stCell(o.name), stCell(o.role), tdS, stCell(o.created || ''), tdX);
+    return tr;
+  }));
+}
+
+byId('sOpAdd').addEventListener('click', async () => {
+  const name = byId('sOpName').value.trim();
+  if (!name) return;
+  const r = await stPost('/api/admin/operator/new',
+    { name, role: byId('sOpRole').value, scope: byId('sOpScope').value.trim() });
+  if (r.ok) {
+    const j = await r.json();
+    stReveal('sOpToken', 'token for ' + j.name + ' (shown ONCE — copy it now):\n' + j.token +
+      (j.disconnected ? '\nAI clients disconnected: ' + j.disconnected : ''));
+    byId('sOpName').value = ''; byId('sOpScope').value = '';
+    loadSettingsOps();
+  } else {
+    stReveal('sOpToken', 'error: ' + (await r.text()));
+  }
+});
+
+function fmtShareExpiry(exp) {
+  return exp ? new Date(exp * 1000).toISOString().slice(0, 10) : 'never';
+}
+async function loadSettingsShares() {
+  const tb = byId('sShares');
+  let shares = [];
+  try { shares = await (await fetch('/api/admin/shares')).json(); } catch {}
+  if (!shares.length) { tb.replaceChildren(stMsg(4, 'no share links yet')); return; }
+  tb.replaceChildren(...shares.map(s => {
+    const tr = document.createElement('tr');
+    const rv = document.createElement('button');
+    rv.className = 'sXBtn'; rv.title = 'Revoke this share link';
+    rv.addEventListener('click', async () => {
+      if (!confirm('Revoke this share link? It stops working immediately.')) return;
+      await stPost('/api/admin/share/revoke', { id: s.id });
+      loadSettingsShares();
+    });
+    const tdX = document.createElement('td'); tdX.className = 'acts'; tdX.append(rv);
+    tr.append(stCell((s.scope || []).join(', ') || 'all'),
+              stCell(fmtShareExpiry(s.expires)), stCell(s.created || ''), tdX);
+    return tr;
+  }));
+}
+
+async function loadSettingsAi() {
+  const tb = byId('sAi');
+  let j = null;
+  try { const r = await fetch('/api/ai-clients'); if (r.ok) j = await r.json(); } catch {}
+  if (!j) { tb.replaceChildren(stMsg(7, 'could not read the list')); return; }
+  byId('sAiHow').hidden = !j.offered;
+  byId('sAiOpen').hidden = j.offered || j.reason !== 'open';
+  byId('sAiNo').hidden = j.offered || j.reason === 'open';
+  if (j.offered) byId('sAiCmd').textContent = 'claude mcp add --transport http anchorbolt ' + j.mcpUrl;
+  if (!j.clients.length) { tb.replaceChildren(stMsg(7, 'no AI clients connected')); return; }
+  const ago = t => fmtAgo(Math.max(0, Math.floor(Date.now() / 1000) - t)) + ' ago';
+  const cell = (text, label) => {
+    const td = stCell(text); td.title = text;
+    if (label) td.dataset.label = label;   // shown at phone width only
+    return td;
+  };
+  tb.replaceChildren(...j.clients.map(c => {
+    const tr = document.createElement('tr');
+    const rv = document.createElement('button');
+    rv.className = 'sXBtn'; rv.title = 'Revoke this AI client';
+    rv.addEventListener('click', async () => {
+      if (!confirm('Revoke "' + c.client + '" of ' + c.operator + '? It stops working immediately.')) return;
+      const r = await stPost('/api/ai-clients/revoke', { id: c.id });
+      if (!r.ok) alert('error: ' + (await r.text()));
+      loadSettingsAi();
+    });
+    const tdX = document.createElement('td'); tdX.className = 'acts'; tdX.append(rv);
+    tr.append(cell(c.client), cell(c.redirectHost, 'goes to'), cell(c.operator, 'operator'),
+              cell(c.access === 'operate' ? 'read, operate' : 'read only', 'access'),
+              cell(ago(c.created), 'added'), cell(ago(c.lastUsed), 'used'), tdX);
+    return tr;
+  }));
+}
+
+byId('sShareAdd').addEventListener('click', async () => {
+  const r = await stPost('/api/admin/share/new',
+    { scope: byId('sShareScope').value.trim(), days: parseInt(byId('sShareDays').value, 10) || 0 });
+  if (r.ok) {
+    const j = await r.json();
+    stReveal('sShareOut', 'share link (copy & send — grants read-only access to the scope):\n'
+             + location.origin + '/?share=' + j.token);
+    byId('sShareScope').value = ''; byId('sShareDays').value = '';
+    loadSettingsShares();
+  } else {
+    stReveal('sShareOut', 'error: ' + (await r.text()));
+  }
+});
+
+async function mintPairCode(app) {
+  const r = await stPost('/api/admin/pair-code', { app });
+  if (r.ok) {
+    const j = await r.json();
+    stReveal('sPairOut', 'pairing code for ' + app + ': ' + j.code + '  (valid 10 min)\n'
+      + 'on the app machine: anchorbolt start --pair ' + j.code + ' --server <this server url>');
+    loadSettingsApps();   // a code provisions the app-id — show it in the table
+  } else {
+    stReveal('sPairOut', 'error: ' + (await r.text()));
+  }
+}
+
+byId('sPairBtn').addEventListener('click', () => {
+  const app = byId('sPairApp').value.trim();
+  if (app) { mintPairCode(app); byId('sPairApp').value = ''; }
+});
+
+refresh();
+setInterval(refresh, 3000);

@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AnchorBolt — webhook setup</title>
+<link rel="stylesheet" href="{{asset:notify-help.css}}">
+</head>
+<body>
+<h1>Getting a webhook URL</h1>
+<p>Every notify sink boils down to one thing: a URL AnchorBolt can POST to.
+Create it in the service below, paste it into the <b>webhook url</b> field on
+the Notify tab, hit <b>Test</b>, then <b>Save all</b>.</p>
+
+<h2>Slack</h2>
+<ol>
+  <li>Open <a href="https://api.slack.com/apps" target="_blank" rel="noopener">api.slack.com/apps</a>
+      &rarr; <b>Create New App</b> &rarr; From scratch, pick your workspace.</li>
+  <li>In the app: <b>Incoming Webhooks</b> &rarr; toggle <b>On</b> &rarr;
+      <b>Add New Webhook to Workspace</b> &rarr; choose the channel.</li>
+  <li>Copy the generated <code>https://hooks.slack.com/services/...</code> URL.</li>
+</ol>
+
+<h2>Discord</h2>
+<ol>
+  <li>Server settings of the target channel &rarr; <b>Integrations</b> &rarr;
+      <b>Webhooks</b> &rarr; <b>New Webhook</b>.</li>
+  <li>Pick the channel, then <b>Copy Webhook URL</b>
+      (<code>https://discord.com/api/webhooks/...</code>).</li>
+</ol>
+
+<h2>ntfy (no account needed)</h2>
+<ol>
+  <li>Pick a topic name nobody would guess, e.g. <code>myfleet-x7k2q9</code>.</li>
+  <li>The URL is just <code>https://ntfy.sh/&lt;topic&gt;</code>.</li>
+  <li>Subscribe to the same topic in the ntfy phone app / web app.</li>
+</ol>
+
+<h2>Uptime Kuma</h2>
+<ol>
+  <li>Add a monitor of type <b>Push</b>; Kuma shows a push URL
+      (<code>.../api/push/&lt;token&gt;</code>). Paste that.</li>
+  <li>Scope the sink to exactly one app (<code>app:&lt;id&gt;</code>) — Kuma
+      gets pinged while that app's heartbeats stay fresh and alerts when
+      they stop.</li>
+</ol>
+
+<p class="muted">The webhook URL is a secret: anyone holding it can post to
+your channel. It is stored on the server (sinks.json in the data directory)
+and shown only on the admin Notify tab.</p>
+</body>
+</html>
