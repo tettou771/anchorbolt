@@ -3179,10 +3179,15 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         return enqueueApproval(dataDir, a);
     };
     string by = op ? token::displayName(op->name, op->via) : "open";
+    // What runs without an approval leaves its trace here.
+    auto logDirect = [&](const string& what) {
+        logNotice("anchorbolt") << what << " on " << app << " without approval (by " << by << ")";
+    };
 
     if (name == "restart_app") {
         if (rank < 2) return mcpError("restart_app needs the operator role");
         if (!g_autoApprove) return queue("restart", "", Json::object());
+        logDirect("restart");
         Json r = g_agents.command(app, Json{{"action", "restart"}});
         return r.value("ok", false) ? mcpJson(r["result"])
                                     : mcpError(r.value("error", "restart failed"));
@@ -3191,6 +3196,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
     if (name == "reboot_machine") {
         if (rank < 2) return mcpError("reboot_machine needs the operator role");
         if (!g_autoApprove) return queue("reboot", "", Json::object());
+        logDirect("reboot");
         Json r = g_agents.command(app, Json{{"action", "reboot"}, {"by", by + " (fleet MCP)"}});
         return r.value("ok", false) ? mcpJson(r["result"])
                                     : mcpError(r.value("error", "reboot failed"));
@@ -3213,6 +3219,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         Json callArgs = args.value("args", Json::object());
         if (toolName.rfind("tc_get_", 0) != 0) {
             if (!g_autoApprove) return queue("call", toolName, callArgs);
+            logDirect("call " + token::plainName(toolName));
         }
         Json r = g_agents.command(app, Json{{"action", "call"},
                                             {"tool", toolName},
