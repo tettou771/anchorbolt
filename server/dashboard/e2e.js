@@ -605,7 +605,11 @@
     }
     async export(exporterContext, L) {
       this.live();
-      return labeledExpand(hpkeSuite(this.kemId, this.aead), this.exporterSecret, 'sec', exporterContext, L);
+      // A copy: wipe() between two blocks of a longer export would zero the key.
+      const secret = this.exporterSecret.slice();
+      try {
+        return await labeledExpand(hpkeSuite(this.kemId, this.aead), secret, 'sec', exporterContext, L);
+      } finally { wipe(secret); }
     }
     // It seals, opens and exports nothing after this.
     wipe() { wipe(this.exporterSecret, this.baseNonce); this.key = this.exporterSecret = null; }

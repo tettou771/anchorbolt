@@ -508,6 +508,13 @@
       const bad = cts[0].slice(); bad[0] ^= 1;
       const got = await settled([rc2.open(H(''), bad), rc2.open(H(''), cts[0]), rc2.open(H(''), cts[1])]);
       r.check(!got[0] && got[1] && got[2], 'HPKE open: a failed call does not use its number up');
+      // an export longer than one HKDF block, wiped between two blocks
+      const rc4 = await E2E.setupBaseR(enc, await E2E.kem.importSeed(seed, publicKey), utf8('i'));
+      const whole = await rc2.export(utf8('x'), 64);
+      const half = rc4.export(utf8('x'), 64);
+      await null; await null;
+      rc4.wipe();
+      r.check(hex.to(await half) === hex.to(whole), 'HPKE export on its way when the context is wiped: still the right bytes');
       const rc3 = await E2E.setupBaseR(enc, await E2E.kem.importSeed(seed, publicKey), utf8('i'));
       const pending = rc3.open(H(''), cts[0]);
       rc3.wipe();
