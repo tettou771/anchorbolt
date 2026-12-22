@@ -1,0 +1,525 @@
+#!/usr/bin/env bash
+# OAuth smoke test: an AI client connects to the fleet server's /mcp by its
+# URL alone, and an operator allows it in the browser. curl plays both the
+# client and the browser. Checks:
+#   a. discovery: the two metadata documents, the 401 of /mcp; where OAuth is
+#      not offered (plain http on another host, open mode) there is none of it
+#   b. registration: what is kept, which redirect URIs are refused, body cap,
+#      rate limit, client cap and the 24 h of a client without a grant
+#   c. authorization: client and redirect URI first (never redirected when
+#      bad), the other errors sent back with state and iss, the login on the
+#      page (never a share link), escaping, headers, Allow / Deny
+#   d. tokens: PKCE, single-use codes, refresh rotation with its grace, reuse
+#      ends the grant, expiry, revocation, hashes only on disk
+#   e. an access token is good on /mcp only: not in a cookie, not on
+#      /api/login, not for approvals; role and scope follow the operator
+#   f. seeing and ending access: /api/ai-clients, the CLI, a revoked operator,
+#      a new one with the same name, an unreadable oauth.json
+#
+#   scripts/dev/oauth-smoke.sh [path to anchorbolt-server binary]
+#
+# Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
+# ports >= 18000. Needs python3, curl, jq. Takes about a minute.
+set -u
+
+SBIN=${1:-${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}}
+if [ ! -x "$SBIN" ]; then
+    echo "no $SBIN: build server/ first, or give the path" >&2
+    exit 2
+fi
+SBIN=$(cd "$(dirname "$SBIN")" && pwd)/$(basename "$SBIN")
+for t in python3 curl jq; do
+    command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
+done
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-oauth.XXXXXX")
+T=$(cd "$T" && pwd)
+export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
+mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
+DATA=$T/data
+PORT=$((18000 + RANDOM % 1000 * 2))
+URL=http://127.0.0.1:$PORT
+OAUTH=$DATA/state/oauth.json
+
+SERVE_PID=
+FAILS=0
+RESULTS=()
+
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+result() {  # $1 = PASS/FAIL, $2 = text
+    RESULTS+=("$1 $2"); log "$1 $2"
+    [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    return 0
+}
+check() {  # $1 = text, rest = command; PASS when it succeeds
+    local what=$1; shift
+    if "$@"; then result PASS "$what"; else result FAIL "$what"; fi
+}
+cleanup() {
+    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
+    if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+serve() {  # $1 = data dir, rest = VAR=value for its environment, then -- and options
+    local data=$1; shift
+    local envs=()
+    while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
+    shift
+    env "${envs[@]}" "$SBIN" serve --data "$data" --port "$PORT" --bind 127.0.0.1 "$@" \
+        >> "$T/serve.log" 2>&1 &
+    SERVE_PID=$!
+    for _ in $(seq 100); do
+        curl -s -o /dev/null "$URL/" && return 0
+        sleep 0.1
+    done
+    echo "serve did not start:" >&2; tail -5 "$T/serve.log" >&2; exit 1
+}
+stop_serve() { kill "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
+
+# One request: CODE, and the reply in $T/body and $T/head.
+req() { CODE=$(curl -s -o "$T/body" -D "$T/head" -w '%{http_code}' "$@"); }
+head_has() { tr -d '\r' < "$T/head" | grep -qiE "$1"; }
+body_has() { grep -qF -- "$1" "$T/body"; }
+is() { [ "$1" = "$2" ]; }
+j() { jq -r "$1" "$T/body" 2>/dev/null; }
+error_is() { is "$CODE" "$1" && is "$(j .error)" "$2"; }   # status, OAuth error
+# A parameter of the URL in $1 (its query), or nothing.
+qparam() { python3 -I -c 'import sys,urllib.parse as u
+print((u.parse_qs(u.urlsplit(sys.argv[1]).query).get(sys.argv[2]) or [""])[0])' "$1" "$2"; }
+location() { tr -d '\r' < "$T/head" | sed -n 's/^[Ll]ocation: //p'; }
+
+VERIFIER=$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(48))')
+CHALLENGE=$(python3 -I -c 'import sys,hashlib,base64
+print(base64.urlsafe_b64encode(hashlib.sha256(sys.argv[1].encode()).digest()).decode().rstrip("="))' "$VERIFIER")
+CB=http://127.0.0.1:43210/callback
+STATE='s+t/a=t&e'
+
+register() {  # $1 = JSON; CLIENT = the new id
+    req -H 'Content-Type: application/json' -d "$1" "$URL/oauth/register"
+    CLIENT=$(j '.client_id // ""')
+}
+authorize() {  # $1 = client, $2 = redirect_uri, rest = curl arguments (may override by hand)
+    local c=$1 r=$2; shift 2
+    req -G --data-urlencode "client_id=$c" --data-urlencode "redirect_uri=$r" \
+        --data-urlencode "state=$STATE" "$@" "$URL/oauth/authorize"
+}
+GOOD=(--data-urlencode response_type=code --data-urlencode code_challenge_method=S256
+      --data-urlencode "code_challenge=$CHALLENGE")
+consent() {  # $1 = cookie jar, $2 = who, $3 = client, $4 = redirect_uri, $5 = access, $6 = decision
+    req -b "$1" -H 'Content-Type: application/json' \
+        -d "$(jq -n --arg a "$2" --arg c "$3" --arg r "$4" --arg x "$5" --arg d "${6:-allow}" --arg s "$STATE" \
+              --arg ch "$CHALLENGE" --arg scope "${SCOPE:-}" \
+              '{as:$a, client_id:$c, redirect_uri:$r, access:$x, decision:$d, state:$s, response_type:"code",
+                code_challenge:$ch, code_challenge_method:"S256"} + (if $scope == "" then {} else {scope:$scope} end)')" \
+        "$URL/oauth/consent"
+}
+take_code() { AC=$(qparam "$(j .redirect)" code); }
+exchange() {  # $1 = code, $2 = client, $3 = redirect_uri, $4 = verifier
+    req --data-urlencode grant_type=authorization_code --data-urlencode "code=$1" --data-urlencode "client_id=$2" \
+        --data-urlencode "redirect_uri=$3" --data-urlencode "code_verifier=$4" "$URL/oauth/token"
+}
+refresh() {  # $1 = refresh token, $2 = client
+    req --data-urlencode grant_type=refresh_token --data-urlencode "refresh_token=$1" \
+        --data-urlencode "client_id=$2" "$URL/oauth/token"
+}
+take_tokens() { AT=$(j '.access_token // ""'); RT=$(j '.refresh_token // ""'); }
+connect() {  # $1 = jar, $2 = who, $3 = client, $4 = access; AT and RT = the tokens
+    consent "$1" "$2" "$3" "$CB" "$4"; take_code
+    exchange "$AC" "$3" "$CB" "$VERIFIER"; take_tokens
+    [ -n "$AT" ] || result FAIL "connect $2: $(cat "$T/body")"
+}
+mcp() {  # $1 = bearer, $2 = JSON-RPC
+    req -H "Authorization: Bearer $1" -H 'Content-Type: application/json' -d "$2" "$URL/mcp"
+}
+PING='{"jsonrpc":"2.0","id":1,"method":"ping"}'
+LISTAPPS='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_apps","arguments":{}}}'
+RESTART='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"restart_app","arguments":{"app":"alpha"}}}'
+mcp_ok() { mcp "$1" "$PING"; is "$CODE" 200; }
+mcp_dead() { mcp "$1" "$PING"; is "$CODE" 401; }
+login() {  # $1 = token, $2 = jar
+    req -c "$2" -H 'Content-Type: application/json' -d "$(jq -n --arg t "$1" '{token:$t}')" "$URL/api/login"
+}
+new_op() { "$SBIN" token operator new "$@" --data "$DATA" | grep -o 'op-[0-9a-f]*'; }
+
+ADMIN=$(new_op root --role admin)
+OPER=$(new_op alice --role operator --scope app:alpha)
+VIEW=$(new_op vera --role viewer)
+"$SBIN" token agent new alpha --data "$DATA" >/dev/null
+"$SBIN" token agent new beta --data "$DATA" >/dev/null
+# alice is from before operators had an id.
+jq 'del(.alice.id)' "$(ls "$DATA"/config/operators.json "$DATA"/operators.json 2>/dev/null | head -1)" > "$T/ops.json"
+cp "$T/ops.json" "$(ls "$DATA"/config/operators.json "$DATA"/operators.json 2>/dev/null | head -1)"
+
+log "a. discovery"
+serve "$DATA" ANCHORBOLT_TEST_OAUTH_GRACE_SEC=3 --
+OPS=$DATA/config/operators.json
+for p in /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp; do
+    req "$URL$p"
+    check "a1 $p" is "$CODE $(j '[.resource, .authorization_servers, .bearer_methods_supported, .scopes_supported] | tojson')" \
+        "200 [\"$URL/mcp\",[\"$URL\"],[\"header\"],[\"fleet:read\",\"fleet:operate\"]]"
+done
+req "$URL/.well-known/oauth-authorization-server"
+check "a2 authorization server metadata" is "$(jq -c '[.issuer, .authorization_endpoint, .token_endpoint,
+    .registration_endpoint, .revocation_endpoint, .response_types_supported, .grant_types_supported,
+    .code_challenge_methods_supported, .token_endpoint_auth_methods_supported,
+    .authorization_response_iss_parameter_supported]' "$T/body")" \
+    "[\"$URL\",\"$URL/oauth/authorize\",\"$URL/oauth/token\",\"$URL/oauth/register\",\"$URL/oauth/revoke\",[\"code\"],[\"authorization_code\",\"refresh_token\"],[\"S256\"],[\"none\"],true]"
+check "a3 no Client ID Metadata Documents" is "$(j .client_id_metadata_document_supported)" null
+req -H 'Content-Type: application/json' -d "$PING" "$URL/mcp"
+check "a4 401 of /mcp names the metadata" eval \
+    'is "$CODE" 401 && head_has "^www-authenticate: Bearer resource_metadata=\"$URL/.well-known/oauth-protected-resource/mcp\", scope=\"fleet:read fleet:operate\"$"'
+req -X POST "$URL/mcp"
+check "a5 ...also without a JSON body" is "$CODE" 401
+mcp oa-nope "$PING"
+check "a6 ...and invalid_token for a bad one" eval 'is "$CODE" 401 && head_has "error=\"invalid_token\""'
+req -H 'Host: ops.example.com' -H 'X-Forwarded-Proto: https' "$URL/.well-known/oauth-authorization-server"
+check "a7 behind an https proxy: its address" is "$(j .issuer)" https://ops.example.com
+req -H 'Host: 192.0.2.7:54722' "$URL/.well-known/oauth-authorization-server"
+check "a8 plain http on another host: 404" is "$CODE" 404
+for p in register token revoke consent; do
+    req -H 'Host: 192.0.2.7:54722' -H 'Content-Type: application/json' -d '{}' "$URL/oauth/$p"
+    check "a9 plain http: /oauth/$p 404" is "$CODE" 404
+done
+req -H 'Host: 192.0.2.7:54722' -H 'Content-Type: application/json' -d "$PING" "$URL/mcp"
+check "a10 plain http: 401 without metadata" eval 'is "$CODE" 401 && ! head_has resource_metadata'
+for h in 'a.example"x' 'a.example/x' 'a@b.example' 'a.example:99999' '[::1' 'a.example:80:80'; do
+    req -H "Host: $h" -H 'X-Forwarded-Proto: https' "$URL/.well-known/oauth-authorization-server"
+    check "a11 Host '$h' is not used" eval 'is "$CODE" 404 || is "$CODE" 400'
+done
+
+log "b. registration"
+register "$(jq -n --arg r "$CB" '{client_name:"Test <b>client</b>\u0007‮", redirect_uris:[$r, "https://app.example.com/cb?x=1"],
+                                 token_endpoint_auth_method:"client_secret_basic"}')"
+C1=$CLIENT
+check "b1 registered as a public client" is "$CODE $(j '[.token_endpoint_auth_method, .client_secret, .client_name] | tojson')" \
+    '201 ["none",null,"Test <b>client</b>"]'
+bad_uri() { register "$(jq -n --arg r "$1" '{redirect_uris:[$r]}')"; error_is 400 invalid_redirect_uri; }
+for r in 'http://app.example.com/cb' 'https://a.example/cb#f' 'https://user@a.example/cb' 'http://localhost@a.example/' \
+         'http://localhost.a.example/' 'myapp://cb' 'javascript:alert(1)' 'https://a.example\@b.example/' \
+         'https:///cb' "https://a.example/$(printf 'a%.0s' $(seq 600))"; do
+    check "b2 redirect URI refused: ${r:0:40}" bad_uri "$r"
+done
+register '{"redirect_uris":[]}'
+check "b3 none is refused" error_is 400 invalid_redirect_uri
+register "$(jq -n '{redirect_uris:[range(6) | "https://a.example/\(.)"]}')"
+check "b4 six are refused" error_is 400 invalid_redirect_uri
+register "$(jq -n '{client_name:("x"*20000), redirect_uris:["https://a.example/"]}')"
+check "b5 a body over the cap: 413" is "$CODE" 413
+register "$(jq -n '{client_name:("n"*500), redirect_uris:["http://[::1]:9/cb", "http://127.0.0.1:1/callback"]}')"
+check "b6 a long name is cut" is "$CODE $(j '.client_name | length')" "201 64"
+C2=$CLIENT
+check "b7 oauth.json is 0600" is "$(stat -c %a "$OAUTH")" 600
+
+log "c. authorization"
+login "$ADMIN" "$T/root"; login "$OPER" "$T/alice"; login "$VIEW" "$T/vera"
+authorize oc-nope "$CB" "${GOOD[@]}"
+check "c1 unknown client: a page, no redirect" eval 'is "$CODE" 400 && ! head_has ^location: && head_has "content-type: text/html"'
+for r in https://evil.example/cb http://127.0.0.1:43210/other http://localhost:43210/callback \
+         "$CB?x=1" https://app.example.com/cb 'https://app.example.com:8443/cb?x=1'; do
+    authorize "$C1" "$r" -b "$T/root" "${GOOD[@]}"
+    check "c2 unregistered redirect_uri: $r" eval 'is "$CODE" 400 && ! head_has ^location:'
+done
+consent "$T/root" root "$C1" https://evil.example/cb read
+check "c3 ...nor by posting the consent" eval 'is "$CODE" 400 && is "$(j .redirect)" null'
+authorize "$C1" http://127.0.0.1:50999/callback -b "$T/root" "${GOOD[@]}"
+check "c4 a loopback URI may use another port" is "$CODE" 200
+sent_back() {  # $1 = the error
+    local l; l=$(location)
+    is "$CODE" 302 && [[ $l == "$CB?"* ]] && is "$(qparam "$l" error)" "$1" &&
+        is "$(qparam "$l" state)" "$STATE" && is "$(qparam "$l" iss)" "$URL"
+}
+authorize "$C1" "$CB" --data-urlencode response_type=token
+check "c5 response_type: sent back with state and iss" sent_back unsupported_response_type
+authorize "$C1" "$CB" --data-urlencode response_type=code
+check "c6 no PKCE" sent_back invalid_request
+authorize "$C1" "$CB" --data-urlencode response_type=code --data-urlencode code_challenge_method=plain \
+    --data-urlencode "code_challenge=$VERIFIER"
+check "c7 PKCE plain" sent_back invalid_request
+authorize "$C1" "$CB" "${GOOD[@]}" --data-urlencode resource=https://other.example/mcp
+check "c8 another resource" sent_back invalid_target
+authorize "$C1" "$CB" "${GOOD[@]}" --data-urlencode scope=admin
+check "c9 a scope we do not have" sent_back invalid_scope
+authorize "$C1" "$CB" "${GOOD[@]}" --data-urlencode scope=fleet:read --data-urlencode scope=fleet:operate
+check "c10 a parameter given twice" sent_back invalid_request
+
+authorize "$C1" "$CB" "${GOOD[@]}" --data-urlencode "resource=$URL/mcp"
+check "c11 not signed in: the login, no Allow" eval 'is "$CODE" 200 && body_has "operator token or 6-digit code" && ! body_has "id=\"allow\""'
+check "c12 the name is escaped" eval 'body_has "Test &lt;b&gt;client&lt;/b&gt;" && ! body_has "<b>client"'
+check "c13 X-Frame-Options, CSP, Referrer-Policy, no-store" eval 'head_has "^x-frame-options: DENY$" &&
+    head_has "^content-security-policy:.*frame-ancestors .none." && head_has "^referrer-policy: no-referrer$" && head_has "^cache-control: no-store$"'
+req -b "$T/root" -H 'Content-Type: application/json' -d '{"days":1}' "$URL/api/admin/share/new"
+SHARE=$(j .token)
+authorize "$C1" "$CB" "${GOOD[@]}" -H "Cookie: abshare=$SHARE"
+check "c14 a share link is not a login" eval 'is "$CODE" 200 && ! body_has "id=\"allow\""'
+authorize "$C1" "$CB" "${GOOD[@]}" -H "Cookie: abtoken=$SHARE"
+check "c15 ...nor in the login cookie" eval 'is "$CODE" 200 && ! body_has "id=\"allow\""'
+for c in "abshare=$SHARE" "abtoken=$SHARE" "abtoken=$ADMIN"; do
+    for who in share root; do
+        printf '# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\t%s\t%s\n' "${c%%=*}" "${c#*=}" > "$T/forged"
+        consent "$T/forged" $who "$C1" "$CB" read
+        check "c16 consent refused: ${c:0:11}... as $who" is "$CODE" 401
+    done
+done
+consent /dev/null root "$C1" "$CB" read
+check "c17 consent without a login" is "$CODE" 401
+req -b "$T/root" -d 'decision=allow' "$URL/oauth/consent"
+check "c18 consent from a plain form" is "$CODE" 415
+req -b "$T/root" -H 'Content-Type: application/json' -H 'Origin: https://evil.example' -d '{}' "$URL/oauth/consent"
+check "c19 consent from another site" is "$CODE" 403
+consent "$T/alice" root "$C1" "$CB" read
+check "c20 signed in as someone else since: asked again" is "$CODE" 409
+
+authorize "$C1" "$CB" -b "$T/alice" "${GOOD[@]}"
+check "c21 signed in: who, where, the choice" eval 'body_has "<b>alice</b> (operator)" && body_has "an app on this computer" &&
+    body_has "value=\"read\" checked" && body_has "value=\"operate\"" && body_has "wait for approval"'
+authorize "$C1" 'https://app.example.com/cb?x=1' -b "$T/alice" "${GOOD[@]}"
+check "c22 the host of a website" eval 'body_has "<b>app.example.com</b>" && ! body_has "an app on this computer"'
+authorize "$C1" "$CB" -b "$T/vera" "${GOOD[@]}"
+check "c23 a viewer is offered read only" eval 'body_has "value=\"read\"" && ! body_has "value=\"operate\""'
+consent "$T/vera" vera "$C1" "$CB" operate
+check "c24 ...and cannot post more" error_is 403 access_denied
+SCOPE=fleet:read consent "$T/alice" alice "$C1" "$CB" operate
+check "c25 nor more than the client asked for" error_is 403 access_denied
+consent "$T/alice" alice "$C1" "$CB" read deny
+R=$(j .redirect)
+check "c26 Deny" is "$(qparam "$R" error) $(qparam "$R" state) $(qparam "$R" iss)" "access_denied $STATE $URL"
+consent "$T/alice" alice "$C1" 'https://app.example.com/cb?x=1' read
+R=$(j .redirect)
+check "c27 Allow: code, state and iss, the URI's own query kept" eval '[[ $R == "https://app.example.com/cb?x=1&"* ]] &&
+    [[ $(qparam "$R" code) == ac-* ]] && is "$(qparam "$R" state) $(qparam "$R" iss)" "$STATE $URL"'
+authorize "$C1" "$CB" -b "$T/alice" "${GOOD[@]}"
+check "c28 asked again every time" body_has 'id="allow"'
+
+log "d. tokens"
+consent "$T/alice" alice "$C1" "$CB" operate; take_code
+exchange "$AC" "$C1" "$CB" "$VERIFIER"; take_tokens
+check "d1 the code gives tokens, no-store" eval 'is "$CODE $(j "[.token_type,.expires_in,.scope]|tojson")" \
+    "200 [\"Bearer\",3600,\"fleet:read fleet:operate\"]" && [[ $AT == oa-* && $RT == or-* ]] && head_has "^cache-control: no-store$"'
+check "d2 the access token works on /mcp" mcp_ok "$AT"
+check "d3 only hashes on disk" eval '! grep -qE "o[ar]-[0-9a-f]{8}" "$OAUTH" && ! grep -q "$AC" "$OAUTH"'
+check "d4 no token in the log" eval '! grep -qE "o[ar]-[0-9a-f]{16}|ac-[0-9a-f]{16}" "$T/serve.log"'
+exchange "$AC" "$C1" "$CB" "$VERIFIER"
+check "d5 a code used twice: invalid_grant" error_is 400 invalid_grant
+check "d6 ...and what it made is revoked" eval 'mcp_dead "$AT" && { refresh "$RT" "$C1"; error_is 400 invalid_grant; }'
+
+consent "$T/alice" alice "$C1" "$CB" read; take_code
+exchange "$AC" "$C1" "$CB" "$(printf 'w%.0s' $(seq 50))"
+check "d7 a wrong PKCE verifier" error_is 400 invalid_grant
+exchange "$AC" "$C1" "$CB" "$VERIFIER"
+check "d8 ...ends the code" error_is 400 invalid_grant
+consent "$T/alice" alice "$C1" "$CB" read; take_code
+exchange "$AC" "$C1" "$CB" ""
+check "d9 no PKCE verifier" error_is 400 invalid_grant
+consent "$T/alice" alice "$C1" "$CB" read; take_code
+exchange "$AC" "$C2" "$CB" "$VERIFIER"
+check "d10 another client's code" error_is 400 invalid_grant
+consent "$T/alice" alice "$C1" "$CB" read; take_code
+exchange "$AC" "$C1" http://127.0.0.1:43211/callback "$VERIFIER"
+check "d11 another redirect_uri than the code's" error_is 400 invalid_grant
+req --data-urlencode grant_type=password --data-urlencode "client_id=$C1" "$URL/oauth/token"
+check "d12 another grant_type" error_is 400 unsupported_grant_type
+req -H 'Content-Type: application/json' -d '{"grant_type":"refresh_token"}' "$URL/oauth/token"
+check "d13 a JSON body" error_is 400 invalid_request
+req -d 'grant_type=refresh_token&grant_type=refresh_token&client_id=x' "$URL/oauth/token"
+check "d14 a parameter given twice" error_is 400 invalid_request
+
+connect "$T/alice" alice "$C1" read
+AT1=$AT RT1=$RT
+refresh "$RT1" "$C2"
+check "d15 a refresh token of another client" error_is 400 invalid_grant
+refresh "$RT1" "$C1"; take_tokens; RT2=$RT AT2=$AT
+check "d16 refresh: new tokens" eval 'is "$CODE" 200 && [ -n "$RT2" ] && [ "$RT2" != "$RT1" ] && mcp_ok "$AT2"'
+refresh "$RT1" "$C1"; take_tokens; RT3=$RT
+check "d17 the previous one still works in the grace" eval 'is "$CODE" 200 && mcp_ok "$AT"'
+refresh "$RT2" "$C1"
+check "d18 ...and so does its sibling" is "$CODE" 200
+sleep 4
+refresh "$RT1" "$C1"
+check "d19 used again after the grace: invalid_grant" error_is 400 invalid_grant
+check "d20 ...and the whole grant is gone" eval 'mcp_dead "$AT2" && mcp_dead "$AT1" && { refresh "$RT3" "$C1"; error_is 400 invalid_grant; }'
+connect "$T/alice" alice "$C1" operate
+req --data-urlencode "token=$RT" --data-urlencode "client_id=$C2" "$URL/oauth/revoke"
+check "d21 revoke by another client: refused" eval 'is "$CODE" 400 && mcp_ok "$AT"'
+req --data-urlencode "token=$RT" --data-urlencode "client_id=$C1" "$URL/oauth/revoke"
+check "d22 revoke ends the grant" eval 'is "$CODE" 200 && mcp_dead "$AT"'
+req --data-urlencode token=oa-nope "$URL/oauth/revoke"
+check "d23 revoking an unknown token is a success" is "$CODE" 200
+
+log "e. /mcp only"
+connect "$T/alice" alice "$C1" operate
+for p in /api/me /api/apps /api/approvals; do
+    req -H "Cookie: abtoken=$AT" "$URL$p"
+    check "e1 in a cookie, $p" is "$CODE" 401
+    req -H "Authorization: Bearer $AT" "$URL$p"
+    check "e2 in the header, $p" is "$CODE" 401
+done
+req -H "Cookie: abtoken=$AT" -H 'Content-Type: application/json' -d "$PING" "$URL/mcp"
+check "e3 in a cookie, not even /mcp" is "$CODE" 401
+login "$AT" "$T/ai"
+check "e4 /api/login refuses it" eval 'is "$CODE" 401 && ! head_has ^set-cookie:'
+login "$RT" "$T/ai"
+check "e5 ...and a refresh token" is "$CODE" 401
+check "e6 a refresh token is no access token" mcp_dead "$RT"
+req -H "Cookie: abtoken=$AT" -X POST "$URL/api/my/login-code"
+check "e7 no login code for it" is "$CODE" 401
+mcp "$AT" "$LISTAPPS"
+check "e8 the operator's scope: alpha, not beta" eval 'body_has alpha && ! body_has beta'
+curl -s -o "$T/restart" -H "Authorization: Bearer $AT" -H 'Content-Type: application/json' -d "$RESTART" "$URL/mcp" &
+CURL=$!
+sleep 1
+req -b "$T/root" "$URL/api/approvals"
+AP=$(j '.[] | select(.status == "pending") | .id')
+check "e9 a restart waits for approval, asked by operator and client" is \
+    "$(j '.[0] | [.requestedBy, .requestedVia] | tojson')" '["alice","Test <b>client</b>"]'
+check "e10 ...so in the CLI and the log" eval '"$SBIN" approvals list --data "$DATA" | grep -qF "alice (Test <b>client</b>)" &&
+    grep -qF "(by alice (Test <b>client</b>))" "$T/serve.log"'
+for h in "Cookie: abtoken=$AT" "Authorization: Bearer $AT"; do
+    req -H "$h" -H 'Content-Type: application/json' -d "$(jq -n --arg i "$AP" '{id:$i, approve:true}')" "$URL/api/approvals/decide"
+    check "e11 it cannot approve its own call (${h%%:*})" is "$CODE" 401
+done
+req -b "$T/root" "$URL/api/approvals"
+check "e12 ...which is still pending" is "$(j '.[0].status')" pending
+req -b "$T/alice" -H 'Content-Type: application/json' -d "$(jq -n --arg i "$AP" '{id:$i, approve:true}')" "$URL/api/approvals/decide"
+check "e13 nor can the operator who connected it (the requester)" body_has "someone other than the requester"
+req -b "$T/root" -H 'Content-Type: application/json' -d "$(jq -n --arg i "$AP" '{id:$i, approve:false}')" "$URL/api/approvals/decide"
+check "e14 someone else can" is "$CODE" 200
+wait "$CURL"
+role() { jq --arg r "$1" '.alice.role = $r' "$OPS" > "$T/ops.json" && cp "$T/ops.json" "$OPS"; }
+role viewer
+mcp "$AT" "$RESTART"
+check "e15 the operator is a viewer now: no restart" body_has 'needs the operator role'
+role admin
+connect "$T/alice" alice "$C1" read
+mcp "$AT" "$RESTART"
+check "e16 read only stays read only, even for an admin" body_has 'needs the operator role'
+role operator
+
+log "f. seeing and ending access"
+connect "$T/vera" vera "$C2" read; VAT=$AT
+req -b "$T/root" "$URL/api/ai-clients"
+check "f1 an admin sees all" is "$(j '[.clients[].operator] | unique | tojson')" '["alice","vera"]'
+VID=$(j '.clients[] | select(.operator == "vera") | .id')
+req -b "$T/alice" "$URL/api/ai-clients"
+check "f2 an operator sees their own" is "$(j '[.clients[].operator] | unique | tojson')" '["alice"]'
+check "f3 ...what is shown" is "$(j '.clients[0] | [.client, .redirectHost, (.created > 0), (.lastUsed > 0)] | tojson')" \
+    '["Test <b>client</b>","127.0.0.1:43210",true,true]'
+revoke_ui() { req -b "$1" -H 'Content-Type: application/json' -d "$(jq -n --arg i "$2" '{id:$i}')" "$URL/api/ai-clients/revoke"; }
+revoke_ui "$T/alice" "$VID"
+check "f4 not someone else's" eval 'is "$CODE" 404 && mcp_ok "$VAT"'
+req -H "Cookie: abshare=$SHARE" "$URL/api/ai-clients"
+check "f5 a share link sees none" is "$CODE" 401
+revoke_ui "$T/root" "$VID"
+check "f6 an admin revokes it" eval 'is "$CODE" 200 && mcp_dead "$VAT"'
+connect "$T/vera" vera "$C2" read
+VID=$(req -b "$T/vera" "$URL/api/ai-clients"; j '.clients[0].id')
+revoke_ui "$T/vera" "$VID"
+check "f7 and everyone their own" eval 'is "$CODE" 200 && mcp_dead "$AT"'
+connect "$T/vera" vera "$C2" read; VAT=$AT VRT=$RT
+VID=$(req -b "$T/vera" "$URL/api/ai-clients"; j '.clients[0].id')
+"$SBIN" token oauth list --data "$DATA" > "$T/list"
+check "f8 token oauth list" grep -qE "^  $VID .*operator=vera  access=read" "$T/list"
+check "f9 token list mentions them" eval '"$SBIN" token list --data "$DATA" | grep -q "AI clients (OAuth): .* connected"'
+"$SBIN" token oauth revoke nope --data "$DATA" 2>/dev/null
+check "f10 token oauth revoke of an unknown id fails" is $? 1
+"$SBIN" token oauth revoke "$VID" --data "$DATA" >/dev/null
+check "f11 token oauth revoke" eval 'mcp_dead "$VAT" && { refresh "$VRT" "$C2"; error_is 400 invalid_grant; }'
+
+connect "$T/alice" alice "$C1" operate; A1=$AT
+"$SBIN" token renew alice --data "$DATA" >/dev/null
+check "f12 a renewed operator keeps their clients" mcp_ok "$A1"
+consent "$T/alice" alice "$C1" "$CB" read; take_code; PENDING=$AC
+"$SBIN" token operator revoke alice --data "$DATA" >/dev/null
+check "f13 revoking the operator ends them" mcp_dead "$A1"
+exchange "$PENDING" "$C1" "$CB" "$VERIFIER"
+check "f14 ...and a code not used yet" error_is 400 invalid_grant
+new_op alice --role admin >/dev/null
+check "f15 a new operator with the name does not get them" eval 'mcp_dead "$A1" && { refresh "$RT" "$C1"; error_is 400 invalid_grant; }'
+
+connect "$T/vera" vera "$C2" read
+cp "$OAUTH" "$T/oauth.good"
+echo '{"clients": {' > "$OAUTH"
+check "f16 an unreadable oauth.json: no token works" mcp_dead "$AT"
+refresh "$RT" "$C2"
+check "f17 ...none is issued" eval 'is "$CODE" 500 && is "$(j .access_token)" null'
+register "$(jq -n --arg r "$CB" '{redirect_uris:[$r]}')"
+check "f18 ...nothing is registered" is "$CODE" 500
+check "f19 ...and it is not overwritten" is "$(cat "$OAUTH")" '{"clients": {'
+mcp "$ADMIN" "$PING"
+check "f20 an operator token in the header still works" is "$CODE" 200
+cp "$T/oauth.good" "$OAUTH"
+check "f21 repaired: the token works again" mcp_ok "$AT"
+stop_serve
+
+log "g. limits (shortened)"
+serve "$DATA" ANCHORBOLT_TEST_OAUTH_CODE_SEC=1 ANCHORBOLT_TEST_OAUTH_ACCESS_SEC=3 ANCHORBOLT_TEST_OAUTH_REFRESH_SEC=6 \
+    ANCHORBOLT_TEST_OAUTH_CLIENT_IDLE_SEC=12 ANCHORBOLT_TEST_OAUTH_CLIENT_CAP=3 --
+check "g1 tokens survive a restart of serve" mcp_ok "$AT"
+consent "$T/vera" vera "$C2" "$CB" read; take_code
+sleep 2
+exchange "$AC" "$C2" "$CB" "$VERIFIER"
+check "g2 an old code" error_is 400 invalid_grant
+register "$(jq -n --arg r "$CB" '{client_name:"short", redirect_uris:[$r]}')"; C3=$CLIENT
+connect "$T/vera" vera "$C3" read
+check "g3 a new access token works" mcp_ok "$AT"
+sleep 4
+check "g4 ...and expires" mcp_dead "$AT"
+refresh "$RT" "$C3"; take_tokens
+check "g5 the refresh token gives a new one" eval 'is "$CODE" 200 && mcp_ok "$AT"'
+sleep 7
+refresh "$RT" "$C3"
+check "g6 a refresh token expires too" error_is 400 invalid_grant
+FIRST=
+for i in 1 2 3 4 5; do
+    register "$(jq -n --arg r "$CB" '{redirect_uris:[$r]}')"; FIRST=${FIRST:-$CLIENT}; LAST=$CLIENT; sleep 1
+done
+has_client() { jq -e --arg c "$1" '.clients | has($c)' "$OAUTH" >/dev/null; }
+check "g7 at the cap the oldest unused client goes" eval '! has_client "$FIRST" && has_client "$LAST" &&
+    [ "$(jq --arg c "$C2" ".clients | del(.[\$c]) | length" "$OAUTH")" -le 3 ]'
+check "g8 a client with a grant stays" has_client "$C2"
+N=0
+for i in $(seq 20); do
+    register "$(jq -n --arg r "$CB" '{redirect_uris:[$r]}')"
+    [ "$CODE" = 201 ] && N=$((N + 1))
+done
+check "g9 registration is rate limited" eval 'is "$CODE" 429 && is "$N" 14 && head_has ^retry-after:'
+sleep 13
+stop_serve
+serve "$DATA" ANCHORBOLT_TEST_OAUTH_CLIENT_IDLE_SEC=12 -- --auto-approve --public-url https://ops.example.com/
+register "$(jq -n --arg r "$CB" '{redirect_uris:[$r]}')"
+check "g10 a client unused for its day is dropped" eval '! has_client "$LAST" && has_client "$C2" && has_client "$CLIENT"'
+
+log "h. --public-url, --auto-approve, open mode"
+req "$URL/.well-known/oauth-protected-resource"
+check "h1 --public-url is the address" is "$(j .resource)" https://ops.example.com/mcp
+login "$ADMIN" "$T/root2"
+authorize "$C2" http://[::1]:9/cb -b "$T/root2" "${GOOD[@]}"
+check "h2 --auto-approve: the page says so" eval 'body_has "without anyone" && ! body_has "still wait for approval"'
+stop_serve
+for u in http://ops.example.com https://ops.example.com/path ops.example.com 'https://a"b'; do
+    "$SBIN" serve --data "$T/none" --port "$PORT" --bind 127.0.0.1 --public-url "$u" > "$T/refused" 2>&1 &
+    P=$!
+    for _ in $(seq 30); do kill -0 "$P" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$P" 2>/dev/null; then kill -9 "$P"; fi
+    wait "$P" 2>/dev/null
+    check "h3 --public-url $u is refused" grep -q -- --public-url "$T/refused"
+done
+serve "$T/open" --
+for p in /.well-known/oauth-protected-resource /.well-known/oauth-authorization-server /oauth/authorize; do
+    req "$URL$p"
+    check "h4 open mode: $p 404" is "$CODE" 404
+done
+register "$(jq -n --arg r "$CB" '{redirect_uris:[$r]}')"
+check "h5 open mode: no registration" is "$CODE" 404
+stop_serve
+serve "$T/open" -- --require-auth
+req "$URL/.well-known/oauth-authorization-server"
+check "h6 --require-auth without an operator: offered" is "$CODE" 200
+stop_serve
+
+echo
+echo "summary:"
+printf '  %s\n' "${RESULTS[@]}"
+echo "$((${#RESULTS[@]} - FAILS)) passed, $FAILS failed"
+[ "$FAILS" = 0 ]
