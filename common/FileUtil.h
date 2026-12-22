@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -34,13 +35,26 @@ inline bool replaceFile(const std::filesystem::path& tmp, const std::filesystem:
 }
 
 #ifndef _WIN32
-// For a file that root has just created in a directory of another user (a
-// command run with sudo beside a service): give it that user, who could not
-// open it otherwise. By descriptor, so no link can point it elsewhere.
-inline void giveToDirOwner(int fd, const std::filesystem::path& dir) {
+// Create a file that must not exist yet, 0600, and open it. One that root makes
+// in a directory of another user (a command run with sudo beside a service)
+// goes to that user, who could not open it otherwise. The directory is opened
+// once, and asked for its owner by descriptor: one that is swapped meanwhile
+// cannot give the file to someone else.
+inline int createForDirOwner(const std::filesystem::path& p, int flags) {
+    flags |= O_CREAT | O_EXCL;
+    if (::geteuid() != 0) return ::open(p.c_str(), flags, 0600);
+    std::filesystem::path parent = p.parent_path();
+    int dir = ::open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return -1;
+    int fd = ::openat(dir, p.filename().c_str(), flags, 0600);
+    int err = errno;
     struct stat st;
-    if (::geteuid() != 0 || ::stat(dir.c_str(), &st) != 0 || st.st_uid == 0) return;
-    if (::fchown(fd, st.st_uid, st.st_gid) != 0) { /* the reader reports it */ }
+    if (fd >= 0 && ::fstat(dir, &st) == 0 && st.st_uid != 0 && ::fchown(fd, st.st_uid, st.st_gid) != 0) {
+        /* whoever cannot open it says so */
+    }
+    ::close(dir);
+    errno = err;
+    return fd;
 }
 #endif
 
@@ -70,9 +84,9 @@ inline bool writeAtomic(const std::filesystem::path& target, const std::string& 
     (void)sync;
     (void)dirOwner;
 #else
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    int fd = dirOwner ? createForDirOwner(tmp, O_WRONLY)
+                      : ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0) return false;
-    if (dirOwner) giveToDirOwner(fd, target.parent_path());
     size_t done = 0;
     bool ok = true;
     while (done < data.size()) {

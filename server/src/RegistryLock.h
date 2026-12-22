@@ -119,9 +119,8 @@ private:
     // take the lock again. To hold it, being allowed to read is enough.
     int openFile() {
         constexpr int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
-        int f = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | flags, 0600);
-        if (f >= 0) { fileutil::giveToDirOwner(f, path.parent_path()); return f; }
-        if (errno != EEXIST) return f;
+        int f = fileutil::createForDirOwner(path, O_RDWR | flags);
+        if (f >= 0 || errno != EEXIST) return f;
         f = ::open(path.c_str(), O_RDWR | flags);
         if (f < 0 && (errno == EACCES || errno == EPERM || errno == EROFS)) f = ::open(path.c_str(), O_RDONLY | flags);
         return f;
