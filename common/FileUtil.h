@@ -58,20 +58,16 @@ inline int createForDirOwner(const std::filesystem::path& p, int flags) {
 }
 #endif
 
-// Write a file atomically: the data goes to a temp file in the same directory
-// (created owner-only on POSIX), is flushed and closed, then renamed over the
-// target. A crash or a full disk leaves either the old file or the new one,
-// never a truncated mix. Returns false on any failure (the old file is left
-// as it was). With sync false the temp file is not fsynced: cheaper, but
-// after a power loss the target may hold the old data, the new data, or
-// (depending on the filesystem) nothing; only for copies that can be rebuilt. With
-// dirOwner a file written by root belongs to the owner of its directory.
-inline bool writeAtomic(const std::filesystem::path& target, const std::string& data,
-                        bool sync = true, bool dirOwner = false) {
+// The first half of writeAtomic: the data in a new temp file next to target
+// (created owner-only on POSIX), flushed and closed. The caller moves tmp into
+// place or removes it. False, and no file left, on any failure.
+// dirOwner as for writeAtomic. isTempSuffix() in FileUtil.cpp knows the form of the name.
+inline bool writeTemp(const std::filesystem::path& target, const std::string& data, bool sync,
+                      std::filesystem::path& tmp, bool dirOwner = false) {
     namespace fs = std::filesystem;
     static thread_local std::mt19937_64 rng{std::random_device{}()};
     std::error_code ec;
-    fs::path tmp = target;
+    tmp = target;
     tmp += ".tmp" + std::to_string(rng() % 100000000ULL);
 #ifdef _WIN32
     {
@@ -98,7 +94,23 @@ inline bool writeAtomic(const std::filesystem::path& target, const std::string& 
     if (::close(fd) != 0) ok = false;
     if (!ok) { fs::remove(tmp, ec); return false; }
 #endif
-    if (!replaceFile(tmp, target)) { fs::remove(tmp, ec); return false; }
+    return true;
+}
+
+// Write a file atomically: the data goes to a temp file in the same directory
+// (created owner-only on POSIX), is flushed and closed, then renamed over the
+// target. A crash or a full disk leaves either the old file or the new one,
+// never a truncated mix. Returns false on any failure (the old file is left
+// as it was). With sync false the temp file is not fsynced: cheaper, but
+// after a power loss the target may hold the old data, the new data, or
+// (depending on the filesystem) nothing; only for copies that can be rebuilt. With
+// dirOwner a file written by root belongs to the owner of its directory.
+inline bool writeAtomic(const std::filesystem::path& target, const std::string& data,
+                        bool sync = true, bool dirOwner = false) {
+    std::error_code ec;
+    std::filesystem::path tmp;
+    if (!writeTemp(target, data, sync, tmp, dirOwner)) return false;
+    if (!replaceFile(tmp, target)) { std::filesystem::remove(tmp, ec); return false; }
     return true;
 }
 
@@ -176,5 +188,27 @@ inline bool syncPath(const std::filesystem::path& p, bool dir = false) {
 // flushed too, on POSIX). dirOwner as for writeAtomic. Defined in FileUtil.cpp (it needs <windows.h>).
 bool writeOwnerOnly(const std::filesystem::path& target, const std::string& data,
                     bool dirOwner = false);
+
+// Like writeOwnerOnly, but only when target does not exist yet, decided by
+// the filesystem in one step: of several processes that create the same file
+// at once exactly one gets Created, and the file is complete from the moment
+// it appears. Never replaces anything. POSIX needs a filesystem with hard
+// links (link(2)); without them this is Failed.
+enum class Create { Created, Exists, Failed };
+Create createOwnerOnly(const std::filesystem::path& target, const std::string& data);
+
+// Remove what a createOwnerOnly(target) that died between writing its temp
+// file and moving it into place has left: regular files next to target with
+// exactly the names it makes, not modified for an hour. Does nothing unless
+// target exists, so even a creator that is still alive (stopped for an hour)
+// loses nothing: it gets Exists, as it would have.
+void removeStaleTemps(const std::filesystem::path& target);
+
+// The whole of a secret file, read into data (its final size at once, so no
+// reallocation leaves a copy behind; the caller wipes it). On Windows a file
+// that another process holds for a moment (the one that is just moving it into
+// place, a virus scanner) is waited for, 2 seconds at most.
+enum class ReadResult { Ok, TooLarge, Failed };
+ReadResult readSecretFile(const std::filesystem::path& file, std::size_t limit, std::string& data);
 
 } // namespace fileutil

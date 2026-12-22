@@ -41,6 +41,12 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly
 
+      # The dashboard's vendored crypto bundle is the file that was reviewed.
+      - name: Vendored bundle SHA-256
+        if: runner.os == 'Linux'
+        working-directory: server/dashboard
+        run: sha256sum -c noble-pqc.js.sha256
+
       # Two TrussC projects, each built on its own: venue/ (anchorbolt) and
       # server/ (anchorbolt-server). Both use common/ and third_party/.
       # project() names the folder, as trusscli writes it: the binary names
@@ -104,8 +110,11 @@ jobs:
           done
           echo 'each binary refuses the other one'"'"'s commands with exit 2'
           # Both carry the E2E core.
-          "$venue" e2e-selftest | tail -n 1
-          "$server" e2e-selftest | tail -n 1
+          v=scripts/dev/e2e
+          for b in "$venue" "$server"; do
+            "$b" e2e-selftest --vectors $v/hpke-base-vectors.json --vectors $v/hpke-pq-vectors.json \
+              --vectors $v/kat.json --vectors $v/e2e-vectors.json | tail -n 1
+          done
           # The server CLI on a scratch data dir.
           export XDG_STATE_HOME="$work/state"
           "$server" token agent new ci --data "$work/data" | grep -q 'tc-'

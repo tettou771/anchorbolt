@@ -1,16 +1,31 @@
 #!/usr/bin/env bash
 # E2E crypto core smoke test (stage 1; docs/ARCHITECTURE.md "E2E encryption").
 # Builds nothing. Checks:
-#   a. `anchorbolt e2e-selftest --vectors`: the cfrg HPKE Base-mode vectors
-#      (AES-128-GCM and AES-256-GCM, 514 encryptions), RFC 8032 Ed25519, the
-#      low-order X25519 points, envelope / AAD / record layouts, every 1-bit
-#      change of an envelope, wrong keys, venue cert and rotation statement,
-#      the venue key file (0600, reload, refusals)
-#   b. headless Chrome with server/dashboard/e2e.js: the same vectors and
-#      layouts, then C++ seals and the browser opens, and the browser seals
-#      (and signs a venue cert and a rotation) and C++ opens: envelopes with
-#      signatures, exported keys, chunk and live records with counters
-#   Part b is skipped (exit status unaffected) when no Chrome or no Node 22+
+#   a. both binaries, `e2e-selftest --vectors` with every file of
+#      scripts/dev/e2e/:
+#        hpke-base-vectors.json  RFC 9180 key schedule, seal/open and exports
+#                                (cfrg; its classical KEM is not used)
+#        hpke-pq-vectors.json    KEM 0x647a (draft-ietf-hpke-pq)
+#        kat.json                ML-KEM-768 and ML-DSA-44 (ACVP, Wycheproof),
+#                                X-Wing, the RFC 10073 composite
+#        e2e-vectors.json        our own, of the suite as a whole
+#      and RFC 8032 Ed25519, the low-order X25519 points, the layouts, and
+#      what must fail: changed and cut envelopes, one valid half of a
+#      signature, a swapped public key, an old certificate generation or
+#      another venue key at the same one, a rotation from an earlier key,
+#      the classical suite, wrong keys, another app's certificate, names that
+#      are not UTF-8, small-order and non-canonical Ed25519 points, a venue
+#      key file others can read. Records sealed and opened by several threads.
+#      Then several processes create one venue key file at once: all must
+#      print the same key id
+#   b. the SHA-256 of server/dashboard/noble-pqc.js
+#   c. headless Chrome with server/dashboard/e2e.js: the same files, then C++
+#      seals and the browser opens, and the browser seals (and signs a venue
+#      cert and a rotation) and C++ opens. Twice: with the browser's own
+#      ML-KEM / ML-DSA (skipped when it has none) and with noble-pqc.js.
+#      Also the browser's own versions of what must fail, overlapping calls,
+#      and what e2e.js leaves unwiped
+#   Part c is skipped (exit status unaffected) when no Chrome or no Node 22+
 #   is found. Set CHROME=<path> to pick a browser.
 #
 #   scripts/dev/e2e-smoke.sh <path to anchorbolt binary>
@@ -35,7 +50,12 @@ if [ ! -x "$SBIN" ]; then
     exit 2
 fi
 HERE=$(cd "$(dirname "$0")" && pwd)
-VECTORS=$HERE/e2e/hpke-base-vectors.json
+VECTORS=()
+SELFTEST_ARGS=()
+for f in hpke-base-vectors hpke-pq-vectors kat e2e-vectors; do
+    VECTORS+=("$HERE/e2e/$f.json")
+    SELFTEST_ARGS+=(--vectors "$HERE/e2e/$f.json")
+done
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-e2e.XXXXXX")
 T=$(cd "$T" && pwd)
@@ -55,8 +75,8 @@ fail=0
 # Both binaries carry the same E2E core.
 for B in "$BIN" "$SBIN"; do
     echo "== a. C++ selftest ($(basename "$B"))"
-    if TMPDIR=$T "$B" e2e-selftest --vectors "$VECTORS" > "$T/selftest.out" 2>&1; then
-        tail -n 3 "$T/selftest.out"
+    if TMPDIR=$T "$B" e2e-selftest "${SELFTEST_ARGS[@]}" > "$T/selftest.out" 2>&1; then
+        tail -n 5 "$T/selftest.out"
     else
         cat "$T/selftest.out"
         echo "FAIL: e2e-selftest ($(basename "$B"))"
@@ -74,7 +94,35 @@ for B in "$BIN" "$SBIN"; do
     fi
 done
 
-echo "== b. browser (server/dashboard/e2e.js)"
+echo "== a. concurrent venue key creation (8 processes, 20 rounds)"
+same=0
+for i in $(seq 20); do
+    D=$T/race/$i
+    mkdir -p "$D"
+    pids=()
+    for n in 1 2 3 4 5 6 7 8; do
+        "$BIN" e2e-selftest venue-key "$D/venue-key.json" > "$D/out.$n" 2>&1 &
+        pids+=($!)
+    done
+    ok=1
+    for p in "${pids[@]}"; do wait "$p" || ok=0; done
+    "$BIN" e2e-selftest venue-key "$D/venue-key.json" > "$D/out.last" 2>&1 || ok=0
+    [ "$(cat "$D"/out.* | sort -u | wc -l)" -eq 1 ] || ok=0
+    # Only the key file is left, no temp file.
+    [ "$(ls -A "$D" | grep -vc '^out\.')" -eq 1 ] || ok=0
+    if [ $ok = 1 ]; then same=$((same + 1)); else cat "$D"/out.*; fi
+done
+echo "$same of 20 rounds: one key for all"
+[ $same = 20 ] || { echo "FAIL: concurrent venue key creation"; fail=1; }
+
+echo "== b. the vendored bundle"
+if command -v sha256sum >/dev/null 2>&1; then SHA=(sha256sum); else SHA=(shasum -a 256); fi   # macOS
+if ! (cd "$HERE/../../server/dashboard" && "${SHA[@]}" -c noble-pqc.js.sha256); then
+    echo "FAIL: server/dashboard/noble-pqc.js is not the file that was reviewed (scripts/dev/e2e/build-noble.sh)"
+    fail=1
+fi
+
+echo "== c. browser (server/dashboard/e2e.js)"
 CHROME=${CHROME:-}
 if [ -z "$CHROME" ]; then
     for c in google-chrome google-chrome-stable chromium chromium-browser; do
@@ -94,9 +142,9 @@ else
         CHROME_TMP_MADE=$CHROME_TMPDIR
     fi
     mkdir -p "$CHROME_TMPDIR" "$T/browser"
-    if CHROME_TMPDIR=$CHROME_TMPDIR TMPDIR=$T node "$HERE/e2e/run.mjs" "$BIN" "$CHROME" "$T/browser" "$VECTORS" \
+    if CHROME_TMPDIR=$CHROME_TMPDIR TMPDIR=$T node "$HERE/e2e/run.mjs" "$BIN" "$CHROME" "$T/browser" "${VECTORS[@]}" \
             > "$T/browser.out" 2>&1; then
-        grep -E "^(browser|js |cpp |cross|tenant|RESULT)" "$T/browser.out"
+        grep -E "^(browser|js |cpp |cross|RESULT)" "$T/browser.out"
     else
         cat "$T/browser.out"
         echo "FAIL: browser part"
