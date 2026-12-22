@@ -441,8 +441,9 @@ void serveNotify(const fs::path& dataDir, const string& app,
 }
 
 // Persist the queue (caller holds g_approvalsMutex). Decided entries are kept
-// so `get_approval` / the CLI can report the outcome; pruneData ages the file's
-// entries out with everything else by created date.
+// so `get_approval` / the CLI can report the outcome; pruneApprovals ages them
+// out after keepDays. Written atomically (owner-only): the CLI reads this file
+// while serve rewrites it, and a crash must not leave half of it.
 void flushApprovals(const fs::path& dataDir) {
     Json all = Json::object();
     for (auto& [id, a] : g_approvals) {
@@ -457,8 +458,8 @@ void flushApprovals(const fs::path& dataDir) {
         if (!a.result.is_null()) e["result"] = a.result;
         all[id] = e;
     }
-    ofstream out(approvalsPath(dataDir));
-    out << all.dump(2) << "\n";
+    if (!fileutil::writeAtomic(approvalsPath(dataDir), all.dump(2) + "\n"))
+        logWarning("anchorbolt") << "cannot write " << approvalsPath(dataDir).string();
 }
 
 void loadApprovals(const fs::path& dataDir) {
@@ -483,6 +484,38 @@ void loadApprovals(const fs::path& dataDir) {
         a.decidedBy   = e.value("decidedBy", "");
         if (e.contains("result")) a.result = e["result"];
         g_approvals[id] = std::move(a);
+    }
+}
+
+// Retention for decided entries (approved / denied / expired): they hold the
+// call's arguments and result, so past keepDays they go like other stored
+// data. Pending entries never age out here (the sweeper expires them first).
+// An entry has no decision time of its own; `expires` is used instead: every
+// decision happens before it (decideApproval refuses later ones) and an
+// expired entry is marked right after it, so an entry is kept at least
+// keepDays after it was decided. Old entries without it fall back to created.
+// Done on the in-memory queue, which owns approvals.json, never on the file.
+void pruneApprovals(const fs::path& dataDir, int keepDays) {
+    if (keepDays <= 0) return;
+    int64_t cutoff = (int64_t)time(nullptr) - (int64_t)keepDays * 24 * 3600;
+    int removed = 0;
+    {
+        lock_guard<mutex> lock(g_approvalsMutex);
+        for (auto it = g_approvals.begin(); it != g_approvals.end();) {
+            const Approval& a = it->second;
+            int64_t done = a.expires > 0 ? a.expires : a.created;
+            if (a.status != "pending" && done < cutoff) {
+                it = g_approvals.erase(it);
+                ++removed;
+            } else {
+                ++it;
+            }
+        }
+        if (removed > 0) flushApprovals(dataDir);
+    }
+    if (removed > 0) {
+        logNotice("anchorbolt") << "retention: removed " << removed << " decided approval(s)"
+                                << " (keep " << keepDays << " days)";
     }
 }
 
@@ -5427,6 +5460,7 @@ int cmdServe(const vector<string>& args) {
     thread pruner([keepDays = opt.keepDays, dataDir]() {
         while (!g_stop) {
             pruneData(dataDir, keepDays);
+            pruneApprovals(dataDir, keepDays);
             for (int i = 0; i < 36000 && !g_stop; ++i) {
                 this_thread::sleep_for(chrono::milliseconds(100));
             }
