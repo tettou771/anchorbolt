@@ -61,7 +61,9 @@ Json loadRegistry(const fs::path& path) {
 bool saveRegistry(const string& dataDir, const fs::path& path, const Json& j) {
     error_code ec;
     fs::create_directories(dataDir, ec);
-    return fileutil::writeAtomic(path, j.dump(2) + "\n", true, true);
+    if (!fileutil::writeAtomic(path, j.dump(2) + "\n", true, true)) return false;
+    fileutil::syncPath(path.parent_path(), true);   // see writeOwnerOnly
+    return true;
 }
 
 // Layout (v0.8.1): config/ holds what a human set up (kept on cleanup),

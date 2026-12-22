@@ -54,7 +54,11 @@ bool writeOwnerOnly(const fs::path& target, const string& data, bool dirOwner) {
     if (!ok) DeleteFileW(tmp.wstring().c_str());
     return ok;
 #else
-    return fileutil::writeAtomic(target, data, true, dirOwner);
+    if (!writeAtomic(target, data, true, dirOwner)) return false;
+    // Or a power loss may bring the old file back. When this fails the new file
+    // is in place all the same, so it is no failed write.
+    syncPath(target.parent_path(), true);
+    return true;
 #endif
 }
 

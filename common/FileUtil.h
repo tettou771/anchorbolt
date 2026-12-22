@@ -172,7 +172,8 @@ inline bool syncPath(const std::filesystem::path& p, bool dir = false) {
 // rename), owner-only from creation on: POSIX mode 0600 (writeAtomic),
 // Windows a protected DACL that grants only the owner (the Windows equivalent
 // of 0600; nothing is inherited from the directory). Creates the parent
-// directory. dirOwner as for writeAtomic. Defined in FileUtil.cpp (it needs <windows.h>).
+// directory. After a power loss the new file is still there (the directory is
+// flushed too, on POSIX). dirOwner as for writeAtomic. Defined in FileUtil.cpp (it needs <windows.h>).
 bool writeOwnerOnly(const std::filesystem::path& target, const std::string& data,
                     bool dirOwner = false);
 
