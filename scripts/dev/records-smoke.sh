@@ -6,7 +6,10 @@
 # After each scenario it waits for delivery to settle and checks that every
 # record the venue made is stored exactly once, with the time it was made,
 # and that notifications behave (no offline/online flapping from a resend,
-# old events summarized instead of sent one by one).
+# old events summarized instead of sent one by one). Then the wire itself
+# (docs/PROTOCOL.md) by hand: proto 0 at this version only, JSON errors,
+# malformed frames, JSON records and images mixed in one request, a record
+# kind the server does not know, and a venue against a server without /api/v.
 #
 #   scripts/dev/records-smoke.sh <path to anchorbolt binary>
 #
@@ -33,6 +36,9 @@ done
 
 # Every request says proto 0 and the AnchorBolt version (common/Proto.h).
 VER=$("$SBIN" --version | awk '{print $2}')
+# Framed request bodies (records, live) are built with this.
+WIRE=$(cd "$(dirname "$0")" && pwd)/abwire.py
+FRAMES=application/vnd.anchorbolt.frames
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-recsmoke.XXXXXX")
 T=$(cd "$T" && pwd)                   # the app and the venue need absolute paths
@@ -49,6 +55,7 @@ PORT=$((18000 + RANDOM % 1000 * 2))
 MCP_PORT=$((PORT + 2000))
 HOOK_PORT=$((PORT + 4000))            # notification catcher
 DEAD_PORT=$((PORT + 6000))            # nothing listens here
+LIMIT_PORT=$((PORT + 8000))           # a proxy with a 1 MiB body limit (j)
 URL=http://127.0.0.1:$PORT
 NOTIFY_WITHIN=20                      # serve --notify-within for this test
 
@@ -56,6 +63,7 @@ SERVE_PID=
 START_PID=
 HOOK_PID=
 STUB_PID=
+LIMIT_PID=
 FAILS=0
 RESULTS=()
 
@@ -74,6 +82,7 @@ cleanup() {
     [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
     [ -n "$HOOK_PID" ] && kill -9 "$HOOK_PID" 2>/dev/null
     [ -n "$STUB_PID" ] && kill -9 "$STUB_PID" 2>/dev/null
+    [ -n "$LIMIT_PID" ] && kill -9 "$LIMIT_PID" 2>/dev/null
     chmod -R u+rwX "$T" 2>/dev/null
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
@@ -114,6 +123,8 @@ class H(http.server.BaseHTTPRequestHandler):
         elif p.get("name") == "tc_get_screenshot":
             shot[0] += 1
             jpg = b"\xff\xd8" + ("shot %d %f" % (shot[0], time.time())).encode() + b"\xff\xd9"
+            if os.path.exists(os.environ.get("APP_BIGSHOT", "/nonexistent")):
+                jpg = jpg[:-2] + b"\0" * (1536 * 1024) + b"\xff\xd9"   # 1.5 MiB
             res = {"content": [{"type": "image", "mimeType": "image/jpeg",
                                 "data": base64.b64encode(jpg).decode()},
                                {"type": "text", "text": json.dumps({"width": 64, "height": 48})}]}
@@ -136,7 +147,7 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 EOF
 chmod +x "$T/app/smokeapp"
-export APP_PIDFILE=$T/app.pid APP_ALERTFILE=$T/alert
+export APP_PIDFILE=$T/app.pid APP_ALERTFILE=$T/alert APP_BIGSHOT=$T/bigshot
 
 # Notification catcher: every webhook body, one per line.
 cat > "$T/hook.py" <<'EOF'
@@ -155,8 +166,10 @@ python3 -I "$T/hook.py" "$HOOK_PORT" "$T/notify.jsonl" &
 HOOK_PID=$!
 touch "$T/notify.jsonl"
 
+# Remote desktop links off: the venue then sends no remote-desktop records
+# (stored in memory only, no row), so every seq is a row or an image file.
 start_serve() {
-    "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 \
+    "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --remote-desktop-links off \
         --notify-within "$NOTIFY_WITHIN" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!
     for _ in $(seq 50); do
@@ -359,9 +372,10 @@ fi
 log "g. venue clock 5 min ahead (simulated with curl)"
 NOWMS=$(($(date +%s%N) / 1000000))
 SENT=$((NOWMS + 300000))
-R=$(curl -s -w ' %{http_code}' -X POST "$URL/api/records/skew" -H "Authorization: Bearer $STOKEN" \
-    -H 'Content-Type: application/json' \
-    -d '{"proto":0,"version":"'$VER'","spool":"skewtest","from":1,"sentAt":'$SENT',"records":[{"seq":1,"at":'$((SENT - 120000))',"kind":"heartbeat","data":{"fps":1}}]}')
+python3 -I "$WIRE" frames "$T/g.bin" '{"proto":0,"version":"'$VER'","spool":"skewtest","from":1,"sentAt":'$SENT'}' \
+    '{"seq":1,"at":'$((SENT - 120000))',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"fps":1}'
+R=$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/records" -H "Authorization: Bearer $STOKEN" \
+    -H "Content-Type: $FRAMES" --data-binary @"$T/g.bin")
 echo "  reply: $R"
 AT=$(jq -r .at "$DATA"/apps/skew/heartbeat-*.jsonl)
 GOT=$(date -d "${AT/T/ }" +%s)
@@ -424,91 +438,408 @@ else
     result FAIL "h. spool cap"
 fi
 
-log "i. anything but proto 0 at this version gets a clear 400; new start against a server without /api/records"
+log "i. the venue wire by hand: versions, JSON errors, frames, mixed records, unknown kinds; a server without /api/v"
 FF=0
 expect() {  # $1 = description, $2 = got, $3 = regex
-    if [[ "$2" =~ $3 ]]; then echo "  ok   $1: $2"; else echo "  FAIL $1: $2 (want /$3/)"; FF=$((FF + 1)); fi
+    if [[ "$2" =~ $3 ]]; then echo "  ok   $1: ${2:0:300}"; else echo "  FAIL $1: ${2:0:600} (want /$3/)"; FF=$((FF + 1)); fi
 }
 VRE=${VER//./\\.}
-post_rec() {  # $1 = JSON body
-    curl -s -w ' %{http_code}' -X POST "$URL/api/records/skew" -H "Authorization: Bearer $STOKEN" \
-        -H 'Content-Type: application/json' -d "$1"
+NOWMS=$(($(date +%s%N) / 1000000))
+# $1 = body file; the reply body and the status
+post_frames() {
+    curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/records" -H "Authorization: Bearer $STOKEN" \
+        -H "Content-Type: $FRAMES" --data-binary @"$1"
 }
-# The ingest of before the records is gone: no such endpoint.
-expect "old heartbeat endpoint" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/heartbeat" \
-    -H "Authorization: Bearer $STOKEN" -H 'Content-Type: application/json' -d '{"app":"skew"}')" '^404$'
-expect "old alert endpoint" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/alert/skew" \
-    -H "Authorization: Bearer $STOKEN" -H 'Content-Type: application/json' \
-    -d '{"alerts":[{"event":"alert","text":"x"}]}')" '^404$'
-expect "thumbnail without record headers" "$(curl -s -w ' %{http_code}' -X POST "$URL/api/thumb/skew" \
-    -H "Authorization: Bearer $STOKEN" -H 'Content-Type: image/jpeg' --data-binary 'xx')" \
-    "^AnchorBolt version mismatch: .*unknown AnchorBolt version.*runs AnchorBolt $VRE .*same AnchorBolt version on both sides.* 400$"
-expect "thumbnail, proto 0 of another version" "$(curl -s -w ' %{http_code}' -X POST "$URL/api/thumb/skew" \
-    -H "Authorization: Bearer $STOKEN" -H 'Content-Type: image/jpeg' -H 'X-Anchorbolt-Proto: 0' \
-    -H 'X-Anchorbolt-Version: 0.10.0' -H 'X-Anchorbolt-Spool: skewtest' -H 'X-Anchorbolt-Seq: 9' \
-    -H "X-Anchorbolt-At: $NOWMS" -H "X-Anchorbolt-Sent-At: $NOWMS" --data-binary 'xx')" \
-    "AnchorBolt 0\\.10\\.0 .*runs AnchorBolt $VRE .* 400$"
-expect "records proto 3 (0.9 / 0.10)" "$(post_rec '{"proto":3,"spool":"skewtest","from":1,"sentAt":'$NOWMS',"records":[]}')" \
-    "^AnchorBolt version mismatch: .*protocol 3.*runs AnchorBolt $VRE \\(protocol 0\\).* 400$"
-expect "records without proto" "$(post_rec '{"spool":"skewtest","from":1,"sentAt":'$NOWMS',"records":[]}')" \
-    "AnchorBolt version mismatch: .*protocol not given.* 400$"
-expect "records proto 0, another version" "$(post_rec '{"proto":0,"version":"0.10.0","spool":"skewtest","from":1,"sentAt":'$NOWMS',"records":[]}')" \
-    "AnchorBolt version mismatch: this venue .* runs AnchorBolt 0\\.10\\.0 \\(protocol 0\\), .* runs AnchorBolt $VRE .* 400$"
-expect "records proto 0 without a version" "$(post_rec '{"proto":0,"spool":"skewtest","from":1,"sentAt":'$NOWMS',"records":[]}')" \
-    "unknown AnchorBolt version.* 400$"
-# The server log says it once per app, venue version and protocol: four here
-# (no headers / proto 3 / 0.10.0 / proto 0 without a version), and a repeat
-# adds none.
-post_rec '{"proto":3,"spool":"skewtest","from":1,"sentAt":'$NOWMS',"records":[]}' > /dev/null
+post_json() {  # $1 = path under /api/v/, $2 = JSON body
+    curl -s -w ' %{http_code}' -X POST "$URL/api/v/$1" -H "Authorization: Bearer $STOKEN" \
+        -H 'Content-Type: application/json' -d "$2"
+}
+# A records request whose batch header is $1 (one heartbeat after it).
+batch_with() {
+    python3 -I "$WIRE" frames "$T/i.bin" "$1" '{"seq":9,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{}'
+    post_frames "$T/i.bin"
+}
+# The error shape (Proto.h): ok false, the code, a message, proto 0 and the
+# server's version. $1 = reply (body + status), $2 = code, $3 = status.
+err_shape() {
+    local body=${1% *} st=${1##* }
+    [ "$st" = "$3" ] && jq -e --arg c "$2" --arg v "$VER" \
+        '.ok == false and .error == $c and .proto == 0 and .version == $v and (.message | type == "string" and length > 0)
+         and (keys == ["error", "message", "ok", "proto", "version"] or has("pos") or has("spool"))' <<<"$body" >/dev/null &&
+        echo "$st $(jq -r .message <<<"$body")"
+}
+
+# The paths of before /api/v are gone: 404, whatever the body.
+for p in /api/records/skew /api/thumb/skew /api/image/skew/cam /api/log/skew /api/control/skew \
+         /api/liveframe/skew /api/pair /api/whoami /api/heartbeat /api/alert/skew; do
+    expect "old venue path $p" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL$p" \
+        -H "Authorization: Bearer $STOKEN" -H 'Content-Type: application/json' -d '{"proto":0,"version":"'$VER'"}')" '^404$'
+done
+
+# Versions: anything but proto 0 at this version is version_mismatch, the
+# message naming both sides; every venue endpoint, pair and whoami included.
+expect "records proto 3 (0.9 / 0.10)" "$(err_shape "$(batch_with '{"proto":3,"spool":"skewtest","from":1,"sentAt":'$NOWMS'}')" version_mismatch 400)" \
+    "^400 AnchorBolt version mismatch: .*protocol 3.*runs AnchorBolt $VRE \\(protocol 0\\)\\. Run the same AnchorBolt version on both sides\\.$"
+expect "records without proto" "$(err_shape "$(batch_with '{"spool":"skewtest","from":1,"sentAt":'$NOWMS'}')" version_mismatch 400)" \
+    "^400 AnchorBolt version mismatch: .*unknown AnchorBolt version \\(protocol not given\\)"
+expect "records proto 0, another version" "$(err_shape "$(batch_with '{"proto":0,"version":"0.10.0","spool":"skewtest","from":1,"sentAt":'$NOWMS'}')" version_mismatch 400)" \
+    "^400 AnchorBolt version mismatch: this venue .* runs AnchorBolt 0\\.10\\.0 \\(protocol 0\\), .* runs AnchorBolt $VRE "
+expect "records proto 0 without a version" "$(err_shape "$(batch_with '{"proto":0,"spool":"skewtest","from":1,"sentAt":'$NOWMS'}')" version_mismatch 400)" \
+    "^400 .*unknown AnchorBolt version \\(protocol 0\\)"
+expect "log, another version" "$(err_shape "$(post_json skew/log '{"proto":0,"version":"0.10.0","src":"app","file":"app-x.log","end":1,"lines":["x"],"prev":null}')" version_mismatch 400)" \
+    "^400 AnchorBolt version mismatch: .*0\\.10\\.0"
+expect "control, another version" "$(err_shape "$(post_json skew/control '{"proto":0,"version":"0.10.0","run":"r1"}')" version_mismatch 400)" \
+    "^400 AnchorBolt version mismatch: .*0\\.10\\.0"
+python3 -I "$WIRE" frames "$T/live.bin" '{"proto":0,"version":"0.10.0","run":"r1","uptime":1,"ack":[]}' \
+    '{"frame":1,"at":'$NOWMS',"step":0}' 'text:jpg'
+expect "live, another version" "$(err_shape "$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/live" \
+    -H "Authorization: Bearer $STOKEN" -H "Content-Type: $FRAMES" --data-binary @"$T/live.bin")" version_mismatch 400)" \
+    "^400 AnchorBolt version mismatch: .*0\\.10\\.0"
+expect "whoami without proto" "$(err_shape "$(post_json whoami '{}')" version_mismatch 400)" "^400 AnchorBolt version mismatch: "
+expect "pair, another version (the code is not looked at)" \
+    "$(err_shape "$(post_json pair '{"proto":0,"version":"0.10.0","code":"123456"}')" version_mismatch 400)" "^400 AnchorBolt version mismatch: "
+expect "whoami at this version" "$(post_json whoami '{"proto":0,"version":"'$VER'"}')" '^\{"app":"skew","ok":true,"proto":0\} 200$'
+# The server log says it once per app, venue version and protocol: four for
+# skew here (proto 3 / not given / 0.10.0 / proto 0 without a version); the
+# log, control and live requests of 0.10.0 and a repeat add none.
+batch_with '{"proto":3,"spool":"skewtest","from":1,"sentAt":'$NOWMS'}' > /dev/null
 expect "the mismatch in the server log, once each" \
-    "$(grep -c "'skew' sent /api/[a-z]*/skew: AnchorBolt version mismatch" "$T/serve.log")" '^4$'
-expect "dedup by seq" "$(curl -s -X POST "$URL/api/records/skew" -H "Authorization: Bearer $STOKEN" \
-    -H 'Content-Type: application/json' \
-    -d '{"proto":0,"version":"'$VER'","spool":"skewtest","from":1,"sentAt":'$NOWMS',"records":[{"seq":1,"at":'$NOWMS',"kind":"heartbeat","data":{}},{"seq":3,"at":'$NOWMS',"kind":"heartbeat","data":{}}]}')" \
-    '"ahead":\[\[3,3\]\].*"proto":0.*"seq":1'
-expect "rows for skew" "$(cat "$DATA"/apps/skew/heartbeat-*.jsonl | wc -l)" '^2$'
-# A spool id that is not UTF-8 (only a header can carry one: a JSON body with
-# it does not parse) must not turn into a 500 the venue retries forever.
-bad_spool_thumb() {
-    curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/thumb/skew" \
-        -H "Authorization: Bearer $STOKEN" -H 'Content-Type: image/jpeg' -H 'X-Anchorbolt-Proto: 0' \
-        -H "X-Anchorbolt-Version: $VER" -H $'X-Anchorbolt-Spool: bad\xff\xfespool' -H "X-Anchorbolt-Seq: $1" \
-        -H "X-Anchorbolt-At: $NOWMS" -H "X-Anchorbolt-Sent-At: $NOWMS" --data-binary $'\xff\xd8bad spool\xff\xd9'
+    "$(grep -c "'skew' sent /api/v/skew/[a-z]*: AnchorBolt version mismatch" "$T/serve.log")" '^4$'
+
+# Other errors, all in the same JSON shape.
+expect "unauthorized" "$(err_shape "$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/records" \
+    -H "Authorization: Bearer tc-nope" -H "Content-Type: $FRAMES" --data-binary @"$T/i.bin")" unauthorized 401)" '^401 '
+expect "records as JSON: wrong content type" "$(err_shape "$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/records" \
+    -H "Authorization: Bearer $STOKEN" -H 'Content-Type: application/json' -d '{}')" unsupported_media_type 415)" "^415 .*$FRAMES"
+expect "control as text: wrong content type" "$(err_shape "$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/control" \
+    -H "Authorization: Bearer $STOKEN" -H 'Content-Type: text/plain' -d '{}')" unsupported_media_type 415)" "^415 "
+expect "control without a run" "$(err_shape "$(post_json skew/control '{"proto":0,"version":"'$VER'"}')" bad_request 400)" '^400 .*run id'
+expect "log: unknown source" "$(err_shape "$(post_json skew/log '{"proto":0,"version":"'$VER'","src":"gpu","file":"app-x.log","end":1,"lines":["x"],"prev":null}')" unknown_log_source 400)" '^400 '
+expect "an unknown venue path" "$(err_shape "$(post_json skew/nothing '{}')" not_found 404)" '^404 '
+head -c $((16 * 1024 * 1024 + 10)) /dev/zero > "$T/big.bin"
+expect "a body over the 16 MiB cap (httplib's 413, our shape)" "$(err_shape "$(post_frames "$T/big.bin")" too_large 413)" '^413 '
+rm -f "$T/big.bin"
+
+# Malformed frames: 400 bad_request, and serve keeps running.
+malformed() {  # $1 = description, rest = abwire raw pieces
+    local d=$1; shift
+    python3 -I "$WIRE" raw "$T/bad.bin" "$@"
+    expect "malformed: $d" "$(err_shape "$(post_frames "$T/bad.bin")" bad_request 400)" '^400 malformed frames: '
 }
-expect "thumbnail, spool id not UTF-8" "$(bad_spool_thumb 1)" '^200$'
-expect "thumbnail, spool id not UTF-8, again" "$(bad_spool_thumb 2)" '^200$'
+HDR='{"proto":0,"version":"'$VER'","spool":"skewtest","from":1,"sentAt":'$NOWMS'}'
+malformed "empty body"
+malformed "two bytes" hex:0001
+malformed "header length past the end" u32:500 "text:$HDR"
+malformed "header length 0" u32:0 u32:0
+malformed "header not JSON" u32:5 text:hello u32:0
+malformed "truncated body length" u32:${#HDR} "text:$HDR" hex:0000
+malformed "body length past the end" u32:${#HDR} "text:$HDR" u32:0 u32:2 text:{} u32:99 text:short
+malformed "a record header that is an array" u32:${#HDR} "text:$HDR" u32:0 u32:2 'text:[]' u32:0
+expect "serve still up after the malformed frames" "$(curl -s -o /dev/null -w '%{http_code}' "$URL/")" '^200$'
+# A batch header that is not UTF-8 is not a JSON object either.
+python3 -I "$WIRE" raw "$T/bad.bin" u32:11 hex:7b227370223a22fffe227d u32:0
+expect "batch header not UTF-8" "$(err_shape "$(post_frames "$T/bad.bin")" bad_request 400)" '^400 '
+expect "the batch header needs spool and sentAt" "$(err_shape "$(batch_with '{"proto":0,"version":"'$VER'","from":1}')" bad_request 400)" '^400 '
 expect "recpos.json still valid JSON" \
     "$(python3 -I -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8")); print("ok")' \
         "$DATA/apps/skew/recpos.json" 2>&1)" '^ok$'
-expect "records, spool id not UTF-8" "$(post_rec $'{"proto":0,"version":"'$VER$'","spool":"bad\xff\xfe","from":1,"sentAt":'$NOWMS',"records":[]}')" \
-    ' 4[0-9][0-9]$'
+
+# Dedup by (spool, seq): seq 1 is held (g), 3 is new.
+python3 -I "$WIRE" frames "$T/i.bin" "$HDR" \
+    '{"seq":1,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{}' '{"seq":3,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{}'
+expect "dedup by seq" "$(post_frames "$T/i.bin")" '^\{"ahead":\[\[3,3\]\],"ok":true,"proto":0,"seq":1,"spool":"skewtest"\} 200$'
+expect "rows for skew" "$(cat "$DATA"/apps/skew/heartbeat-*.jsonl | wc -l)" '^2$'
+
+# JSON records and images mixed in one request: two heartbeats, an event, a
+# thumbnail and two named status images, one new spool.
+printf '\xff\xd8mixed thumb\xff\xd9' > "$T/m-thumb.jpg"
+printf '\xff\xd8mixed cam one\xff\xd9' > "$T/m-cam1.jpg"
+printf '\xff\xd8mixed cam two\xff\xd9' > "$T/m-cam2.jpg"
+python3 -I "$WIRE" frames "$T/mix.bin" '{"proto":0,"version":"'$VER'","spool":"mixtest","from":1,"sentAt":'$NOWMS'}' \
+    '{"seq":1,"at":'$NOWMS',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"mark":"mix-hb-1"}' \
+    '{"seq":2,"at":'$NOWMS',"kind":"thumb"}' "@$T/m-thumb.jpg" \
+    '{"seq":3,"at":'$NOWMS',"kind":"event","event":"up"}' 'json:{"text":"mix event"}' \
+    '{"seq":4,"at":'$NOWMS',"kind":"image","name":"cam1"}' "@$T/m-cam1.jpg" \
+    '{"seq":5,"at":'$NOWMS',"kind":"image","name":"cam2"}' "@$T/m-cam2.jpg" \
+    '{"seq":6,"at":'$NOWMS',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"mark":"mix-hb-6"}'
+expect "mixed request" "$(post_frames "$T/mix.bin")" '^\{"ahead":\[\],"ok":true,"proto":0,"seq":6,"spool":"mixtest"\} 200$'
+same() { cmp -s "$1" "$2" && echo same || echo differs; }
+expect "mixed: heartbeat rows 1 and 6" \
+    "$(jq -c 'select(.health.mark) | [.seq, .health.mark]' "$DATA"/apps/skew/heartbeat-*.jsonl | tr '\n' ' ')" \
+    '^\[1,"mix-hb-1"\] \[6,"mix-hb-6"\] $'
+expect "mixed: event row 3" "$(jq -c 'select(.text == "mix event") | [.seq, .event]' "$DATA"/apps/skew/alert-*.jsonl)" '^\[3,"up"\]$'
+expect "mixed: the thumbnail" "$(same "$T/m-thumb.jpg" "$(ls "$DATA"/apps/skew/thumbs/*.jpg | tail -1)")" '^same$'
+expect "mixed: status image cam1" "$(same "$T/m-cam1.jpg" "$(ls "$DATA"/apps/skew/images/cam1/*.jpg | tail -1)")" '^same$'
+expect "mixed: status image cam2" "$(same "$T/m-cam2.jpg" "$(ls "$DATA"/apps/skew/images/cam2/*.jpg | tail -1)")" '^same$'
+expect "mixed: the dashboard has both images" \
+    "$(curl -s "$URL/api/apps" | jq -c '.[] | select(.id == "skew") | .images | keys')" '^\["cam1","cam2"\]$'
+expect "mixed: GET /api/image serves cam2" \
+    "$(curl -s "$URL/api/image/skew/cam2" -o "$T/got.jpg" -w '%{http_code}'; echo " $(same "$T/m-cam2.jpg" "$T/got.jpg")")" '^200 same$'
+
+# Limits: an image over 4 MiB is refused by seq (settled); more than 500
+# records in one request is too_large.
+head -c $((4 * 1024 * 1024 + 1)) /dev/zero > "$T/huge.jpg"
+python3 -I "$WIRE" frames "$T/i.bin" '{"proto":0,"version":"'$VER'","spool":"mixtest","from":1,"sentAt":'$NOWMS'}' \
+    '{"seq":7,"at":'$NOWMS',"kind":"thumb"}' "@$T/huge.jpg"
+expect "an image over 4 MiB is refused" "$(post_frames "$T/i.bin")" '"refused":\[7\].*"seq":7.* 200$'
+rm -f "$T/huge.jpg"
+python3 -I - "$T/i.bin" "$VER" "$NOWMS" "$(dirname "$WIRE")" <<'PY'
+import sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[4])
+from abwire import frame
+items = [({"proto": 0, "version": sys.argv[2], "spool": "mixtest", "from": 1, "sentAt": int(sys.argv[3])}, b"")]
+items += [({"seq": 100 + i, "at": int(sys.argv[3]), "kind": "heartbeat"}, b"{}") for i in range(501)]
+open(sys.argv[1], "wb").write(frame(items))
+PY
+expect "501 records in one request" "$(err_shape "$(post_frames "$T/i.bin")" too_large 413)" '^413 '
+
+# A kind this server does not know: stored as an opaque file, shown to the
+# dashboard as unknown, never notified (even when it looks like an alert).
+N0=$(wc -l < "$T/notify.jsonl")
+printf 'opaque\x00future bytes' > "$T/future.bin"
+python3 -I "$WIRE" frames "$T/i.bin" '{"proto":0,"version":"'$VER'","spool":"mixtest","from":1,"sentAt":'$NOWMS'}' \
+    '{"seq":8,"at":'$NOWMS',"kind":"future-kind","event":"alert"}' "@$T/future.bin" \
+    '{"seq":9,"at":'$NOWMS',"kind":"future-kind","event":"alert"}' 'json:{"text":"unknown kind must not notify"}'
+expect "unknown kind accepted" "$(post_frames "$T/i.bin")" '"ok":true,"proto":0,"seq":9,.* 200$'
+expect "unknown kind: stored as files" "$(ls "$DATA"/apps/skew/other/future-kind/ | wc -l)" '^2$'
+expect "unknown kind: the bytes as sent" \
+    "$(same "$T/future.bin" "$(ls "$DATA"/apps/skew/other/future-kind/*-8.bin)")" '^same$'
+expect "unknown kind: the dashboard sees it as unknown" \
+    "$(curl -s "$URL/api/apps" | jq -c '.[] | select(.id == "skew") | .unknown["future-kind"].count')" '^2$'
+expect "unknown kind: not in the event list" \
+    "$(curl -s "$URL/api/alert/skew" | grep -c 'unknown kind must not notify')" '^0$'
+sleep 3
+expect "unknown kind: not notified" \
+    "$(( $(wc -l < "$T/notify.jsonl") - N0 )) $(grep -c 'must not notify' "$T/notify.jsonl")" '^0 0$'
 expect "serve still up" "$(curl -s -o /dev/null -w '%{http_code}' "$URL/")" '^200$'
-# A server that has no /api/records (an older serve): a stub that knows the
-# token's app (whoami) and answers 404 to everything else.
-python3 -I -c 'import http.server, sys
+
+# The per-app caps count what one request adds: 40 new image names when
+# the app has 2 (cap 32), 20 new unknown kinds when it has 1 (cap 16).
+python3 -I - "$T/i.bin" "$VER" "$NOWMS" "$(dirname "$WIRE")" <<'PY'
+import sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[4])
+from abwire import frame
+now = int(sys.argv[3])
+items = [({"proto": 0, "version": sys.argv[2], "spool": "mixtest", "from": 1, "sentAt": now}, b"")]
+items += [({"seq": 20 + i, "at": now, "kind": "image", "name": "n%02d" % i}, b"\xff\xd8img %d\xff\xd9" % i) for i in range(40)]
+items += [({"seq": 60 + i, "at": now, "kind": "k%02d" % i}, b"x") for i in range(20)]
+open(sys.argv[1], "wb").write(frame(items))
+PY
+CAPS=$(post_frames "$T/i.bin")
+expect "caps within one request: 10 names and 5 kinds refused" \
+    "$(jq -c '.refused | length' <<<"${CAPS% *}")" '^15$'
+expect "caps within one request: 32 image names, 16 unknown kinds" \
+    "$(curl -s "$URL/api/apps" | jq -c '.[] | select(.id == "skew") | [(.images | length), (.unknown | length)]')" '^\[32,16\]$'
+
+# A server without /api/v (an older serve, or not a fleet server): a stub
+# that answers 404 to everything except whoami (so start gets its id). The
+# venue says it once, in those words, and keeps its records spooled.
+cat > "$T/stub.py" <<'EOF'
+import http.server, json, sys
+whoami = sys.argv[2] == "whoami"
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
-        if self.path == "/api/whoami":
-            b = b"{\"app\":\"capapp\"}"
-            self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers()
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if whoami and self.path == "/api/v/whoami":
+            b = json.dumps({"ok": True, "proto": 0, "app": "capapp"}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b))); self.end_headers()
             self.wfile.write(b); return
         self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
-http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()' "$DEAD_PORT" &
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+EOF
+python3 -I "$T/stub.py" "$DEAD_PORT" whoami &
 STUB_PID=$!
 sleep 1
 "$BIN" start -p "$T/app3/smokeapp" --server "http://127.0.0.1:$DEAD_PORT" --token "$CTOKEN" \
     --no-screenshots --watchdog-timeout 0 --port $((MCP_PORT + 1)) --log-dir "$T/old-logs" \
     >> "$T/old.log" 2>&1 &
 OLD_PID=$!
-sleep 5
+sleep 6
 kill -TERM $OLD_PID; wait $OLD_PID 2>/dev/null
 a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
-kill $STUB_PID; STUB_PID=
+kill $STUB_PID; wait $STUB_PID 2>/dev/null; STUB_PID=
 L=$(grep -c 'the fleet server does not take this venue' "$T/old.log")
 grep -h 'the fleet server does not take this venue' "$T/old.log" | head -1 | sed 's/^/  venue: /'
-expect "mismatch logged once" "$L" '^1$'
-[ $FF -eq 0 ] && result PASS "i. protocol and version checks" || result FAIL "i. protocol and version checks ($FF)"
+expect "no /api/v: said once" "$L" '^1$'
+expect "no /api/v: in those words" \
+    "$(grep -h 'the fleet server does not take this venue' "$T/old.log" | head -1)" \
+    'HTTP 404\): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server'
+expect "no /api/v: the records stay spooled (heartbeats in the spool, nothing confirmed)" \
+    "$(cat "$T"/old-logs/spool/rec-*.jsonl 2>/dev/null | grep -c '"kind":"heartbeat"') $(jq .acked "$T/old-logs/spool/spool.json")" \
+    '^[1-9][0-9]* 0$'
+# Without whoami either: start cannot learn its id and says why.
+python3 -I "$T/stub.py" "$DEAD_PORT" none &
+STUB_PID=$!
+sleep 1
+mkdir -p "$T/app4"; cp "$T/app/smokeapp" "$T/app4/smokeapp"
+timeout 20 "$BIN" start -p "$T/app4/smokeapp" --server "http://127.0.0.1:$DEAD_PORT" --token "$CTOKEN" \
+    --no-screenshots --watchdog-timeout 0 --port $((MCP_PORT + 1)) --log-dir "$T/old-logs2" \
+    > "$T/old2.log" 2>&1
+RC=$?
+kill $STUB_PID; wait $STUB_PID 2>/dev/null; STUB_PID=
+expect "no /api/v: whoami fails clearly ($RC)" "$RC $(cat "$T/old2.log")" \
+    '^1 .*whoami failed \(HTTP 404\): this server has no /api/v venue endpoints'
+[ $FF -eq 0 ] && result PASS "i. the venue wire by hand" || result FAIL "i. the venue wire by hand ($FF)"
+
+
+log "j. behind a proxy with a 1 MiB body limit, every thumbnail 1.5 MiB: heartbeats and events go on, the images wait"
+FF=0
+BTOKEN=$("$SBIN" token agent new big --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+# Like nginx's default client_max_body_size: a body over 1 MiB gets 413 (an
+# HTML page); the rest is passed on. The limit is read from $T/limit (bytes)
+# on every request when that file exists (l lowers it while running).
+cat > "$T/limit.py" <<'EOF'
+import http.client, http.server, sys
+listen, target, limitf = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+def limit():
+    try:
+        return int(open(limitf).read().strip())
+    except Exception:
+        return 1024 * 1024
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(n)
+        if n > limit():
+            b = b"<html><body><h1>413 Request Entity Too Large</h1></body></html>"
+            self.send_response(413); self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+            return
+        c = http.client.HTTPConnection("127.0.0.1", target, timeout=30)
+        hd = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection")}
+        c.request("POST", self.path, body, hd)
+        r = c.getresponse(); data = r.read()
+        self.send_response(r.status)
+        for k, v in r.getheaders():
+            if k.lower() not in ("connection", "keep-alive", "transfer-encoding", "content-length"):
+                self.send_header(k, v)
+        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+        c.close()
+http.server.ThreadingHTTPServer(("127.0.0.1", listen), H).serve_forever()
+EOF
+python3 -I "$T/limit.py" "$LIMIT_PORT" "$PORT" "$T/limit" &
+LIMIT_PID=$!
+sleep 1
+mkdir -p "$T/app5"; cp "$T/app/smokeapp" "$T/app5/smokeapp"
+touch "$T/bigshot"
+BLOG=$T/big-logs
+big_rows() { cat "$DATA"/apps/big/heartbeat-*.jsonl 2>/dev/null | wc -l; }
+"$BIN" start -p "$T/app5/smokeapp" --server "http://127.0.0.1:$LIMIT_PORT" --token "$BTOKEN" \
+    --thumb-interval 2 --watchdog-timeout 3 --port $((MCP_PORT + 1)) --log-dir "$BLOG" \
+    >> "$T/big.log" 2>&1 &
+BIG_PID=$!
+sleep 12
+H1=$(big_rows)
+echo "smoke alert BIG" > "$T/alert"
+sleep 12
+H2=$(big_rows)
+AGE=$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "big") | .ageSec | floor')
+expect "heartbeats keep arriving ($H1 -> $H2 rows, last ${AGE}s ago)" \
+    "$([ "$H1" -ge 5 ] && [ "$H2" -ge $((H1 + 5)) ] && [ "${AGE:-99}" -le 5 ] && echo yes)" '^yes$'
+expect "the event arrives" "$(cat "$DATA"/apps/big/alert-*.jsonl 2>/dev/null | grep -c 'smoke alert BIG')" '^1$'
+expect "no thumbnail got through" "$(ls "$DATA"/apps/big/thumbs 2>/dev/null | wc -l)" '^0$'
+BIGIMG=$(find "$BLOG/spool" -name 'img-*.jpg' -size +1024k | wc -l)
+expect "the thumbnails stay in the spool (over 1 MiB each)" "$BIGIMG" '^[1-9][0-9]*$'
+grep -h 'on its own as too large' "$T/big.log" | head -1 | sed 's/^/  venue: /'
+SAID=$(grep -c 'on its own as too large (HTTP 413' "$T/big.log")
+expect "the venue says it, at most once per record ($SAID lines, $BIGIMG held)" \
+    "$([ "$SAID" -ge 1 ] && [ "$SAID" -le "$BIGIMG" ] && echo yes)" '^yes$'
+kill -TERM $BIG_PID; wait $BIG_PID 2>/dev/null
+a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
+# Straight to serve (no limit): the held thumbnails arrive, none was
+# dropped (the spool keeps its newest segment and its images either way).
+rm -f "$T/bigshot"
+"$BIN" start -p "$T/app5/smokeapp" --server "$URL" --token "$BTOKEN" \
+    --thumb-interval 0 --watchdog-timeout 3 --port $((MCP_PORT + 1)) --log-dir "$BLOG" \
+    >> "$T/big.log" 2>&1 &
+BIG_PID=$!
+big_thumbs() { find "$DATA"/apps/big/thumbs -name '*.jpg' -size +1024k 2>/dev/null | wc -l; }
+for _ in $(seq 60); do [ "$(big_thumbs)" -ge "$BIGIMG" ] && break; sleep 1; done
+GOT=$(big_thumbs)
+expect "without the limit every held thumbnail arrives ($GOT stored, $BIGIMG were held)" \
+    "$([ "$GOT" -ge "$BIGIMG" ] && echo yes)" '^yes$'
+kill -TERM $BIG_PID; wait $BIG_PID 2>/dev/null
+a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
+[ $FF -eq 0 ] && result PASS "j. one record too large for a proxy does not hold up the others" \
+              || result FAIL "j. one record too large for a proxy does not hold up the others ($FF)"
+
+log "k. the same proxy, the big image at the head of an old backlog with records behind it"
+FF=0
+# A spool from half an hour ago (outside the 10 min live window, so it goes
+# as backlog): heartbeats 1-4, a 1.5 MiB thumbnail 5, heartbeats 6-40. The
+# venue's live heartbeats go through meanwhile (their own cap), so the
+# backlog's cap keeps halving until 5 goes alone and is held.
+KTOKEN=$("$SBIN" token agent new back --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+KLOG=$T/back-logs
+mkdir -p "$KLOG/spool"
+python3 -I - "$KLOG/spool" <<'PY'
+import json, os, sys, time
+d = sys.argv[1]
+at = int(time.time() * 1000) - 30 * 60 * 1000
+json.dump({"id": "backtest", "acked": 0}, open(os.path.join(d, "spool.json"), "w"))
+name = os.path.join(d, "rec-%016d.jsonl" % 1)
+with open(name, "w") as f:
+    for s in range(1, 41):
+        if s == 5:
+            open(os.path.join(d, "img-5.jpg"), "wb").write(b"\xff\xd8" + b"\0" * (1536 * 1024) + b"\xff\xd9")
+            f.write(json.dumps({"seq": s, "at": at + s, "kind": "thumb", "bytes": 1536 * 1024 + 4}) + "\n")
+        else:
+            f.write(json.dumps({"seq": s, "at": at + s, "kind": "heartbeat", "data": {"backlog": s}}) + "\n")
+os.utime(name, (at / 1000, at / 1000))
+PY
+mkdir -p "$T/app6"; cp "$T/app/smokeapp" "$T/app6/smokeapp"
+"$BIN" start -p "$T/app6/smokeapp" --server "http://127.0.0.1:$LIMIT_PORT" --token "$KTOKEN" \
+    --thumb-interval 0 --watchdog-timeout 3 --port $((MCP_PORT + 1)) --log-dir "$KLOG" \
+    >> "$T/back.log" 2>&1 &
+K_PID=$!
+back_rows() { jq -r 'select(.health.backlog) | .seq' "$DATA"/apps/back/heartbeat-*.jsonl 2>/dev/null | sort -n | tr '\n' ' '; }
+WANT="1 2 3 4 $(seq 6 40 | tr '\n' ' ')"
+for _ in $(seq 90); do [ "$(back_rows)" = "$WANT" ] && break; sleep 1; done
+expect "the records behind the big one reach the server (1-4, 6-40)" "$(back_rows)" "^${WANT}\$"
+expect "the big one is not on the server" "$(ls "$DATA"/apps/back/thumbs 2>/dev/null | wc -l)" '^0$'
+expect "the big one is held, said once" \
+    "$(grep -c 'server refused record 5 (thumb, .*on its own as too large (HTTP 413' "$T/back.log")" '^1$'
+expect "the big one stays in the spool" "$(find "$KLOG/spool" -name 'img-5.jpg' -size +1024k | wc -l)" '^1$'
+expect "live heartbeats keep arriving" \
+    "$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "back") | .ageSec | floor')" '^[0-5]$'
+kill -TERM $K_PID; wait $K_PID 2>/dev/null
+a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
+[ $FF -eq 0 ] && result PASS "k. a big record at the backlog's head is held, the backlog behind it goes on" \
+              || result FAIL "k. a big record at the backlog's head is held, the backlog behind it goes on ($FF)"
+
+log "l. the proxy's limit is lowered while 1.5 MiB thumbnails flow: after one minute's wait they are held, heartbeats go on"
+FF=0
+# 8 MiB first: the big thumbnails go through, so the venue has seen 1.5 MiB
+# requests taken. Then 1 MiB: a thumbnail alone is refused though bigger ones
+# went through before; the venue waits a minute once, forgets that measure,
+# and holds the thumbnail on the next try while the heartbeats go on.
+LTOKEN=$("$SBIN" token agent new lower --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+echo $((8 * 1024 * 1024)) > "$T/limit"
+touch "$T/bigshot"
+mkdir -p "$T/app7"; cp "$T/app/smokeapp" "$T/app7/smokeapp"
+"$BIN" start -p "$T/app7/smokeapp" --server "http://127.0.0.1:$LIMIT_PORT" --token "$LTOKEN" \
+    --thumb-interval 2 --watchdog-timeout 3 --port $((MCP_PORT + 1)) --log-dir "$T/lower-logs" \
+    >> "$T/lower.log" 2>&1 &
+L_PID=$!
+low_thumbs() { find "$DATA"/apps/lower/thumbs -name '*.jpg' -size +1024k 2>/dev/null | wc -l; }
+for _ in $(seq 30); do [ "$(low_thumbs)" -ge 2 ] && break; sleep 1; done
+expect "under 8 MiB the big thumbnails arrive" "$(low_thumbs)" '^([2-9]|[1-9][0-9]+)$'
+echo $((1024 * 1024)) > "$T/limit"
+for _ in $(seq 100); do grep -q 'on its own as too large (HTTP 413' "$T/lower.log" && break; sleep 1; done
+grep -h 'though it took none or ones at least this big' "$T/lower.log" | head -1 | sed 's/^/  venue: /'
+grep -h 'on its own as too large' "$T/lower.log" | head -1 | sed 's/^/  venue: /'
+expect "after the wait a thumbnail is held" "$(grep -c 'on its own as too large (HTTP 413' "$T/lower.log")" '^[1-9][0-9]*$'
+sleep 8
+AGE=$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "lower") | .ageSec | floor')
+expect "heartbeats keep arriving after that (last ${AGE}s ago)" "$AGE" '^[0-5]$'
+kill -TERM $L_PID; wait $L_PID 2>/dev/null
+a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
+rm -f "$T/bigshot" "$T/limit"
+kill $LIMIT_PID; wait $LIMIT_PID 2>/dev/null; LIMIT_PID=
+[ $FF -eq 0 ] && result PASS "l. a lowered proxy limit: the measure is taken again, the big record held" \
+              || result FAIL "l. a lowered proxy limit: the measure is taken again, the big record held ($FF)"
 
 echo
 echo "summary:"

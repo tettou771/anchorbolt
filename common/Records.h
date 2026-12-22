@@ -1,18 +1,21 @@
 #pragma once
 
 // Records: the wire shape shared by `start` (venue spool) and `serve`
-// (ingest); the protocol number and the version check are in Proto.h. Every
-// heartbeat, event, thumbnail and status image is a record with a sequence
-// number and the venue time it was made; the venue spools it on disk before
-// sending and deletes it once the server holds it.
+// (ingest); the protocol number and errors are in Proto.h, the framing in
+// Frames.h, the whole wire in docs/PROTOCOL.md. Every heartbeat, event,
+// thumbnail, status image and remote desktop report is a record with a
+// sequence number and the venue time it was made; the venue spools it on
+// disk before sending and deletes it once the server holds it.
 //
-//   POST /api/records/<id>   JSON records, batched:
-//     {"proto":0, "version":"<venue's AnchorBolt version>", "spool":"<id>",
-//      "from":<oldest seq the venue still has>, "sentAt":<venue unix ms>,
-//      "records":[{"seq","at","kind","data"}]}
-//     kind "heartbeat": data = health JSON; kind "event": data = {event, text}
-//   POST /api/thumb/<id>, /api/image/<id>/<name>   one raw JPEG per request,
-//     the record fields in the headers below (and Proto.h's).
+//   POST /api/v/<app>/records   Content-Type: application/vnd.anchorbolt.frames
+//     item 0: {"proto":0, "version", "spool", "from", "sentAt"}, no body
+//     item n: {"seq", "at", "kind", "name"?, "event"?, "responding"?,
+//              "screenshots"?} + the record's body:
+//       heartbeat       the health JSON
+//       event           JSON {"text"}; the event type is the header's "event"
+//       thumb / image   the JPEG ("name": the status image's name)
+//       remote-desktop  the remote desktop report JSON (array)
+//       anything else   stored as opaque bytes, never notified
 //
 // Reply (200, or 507 when the server could not store everything):
 //   {"ok", "proto":0, "spool", "seq":<every seq up to this is stored>,
@@ -31,11 +34,14 @@
 
 namespace records {
 
-inline const char* const kHdrSpool  = "X-Anchorbolt-Spool";
-inline const char* const kHdrSeq    = "X-Anchorbolt-Seq";
-inline const char* const kHdrAt     = "X-Anchorbolt-At";
-inline const char* const kHdrSentAt = "X-Anchorbolt-Sent-At";
-inline const char* const kHdrFrom   = "X-Anchorbolt-From";
+// Limits of one records request. The venue packs at most kMaxBatchRecords
+// records, kMaxJsonBytes of JSON bodies and kMaxRequestBytes in all (the
+// first record always goes, so one image of up to kMaxImageBytes fits);
+// serve takes bodies up to its 16 MiB payload cap.
+constexpr size_t kMaxBatchRecords = 500;
+constexpr size_t kMaxJsonBytes    = 512 * 1024;
+constexpr size_t kMaxRequestBytes = 8 * 1024 * 1024;
+constexpr size_t kMaxImageBytes   = 4 * 1024 * 1024;   // one thumb / image / other body
 
 // A set of sequence numbers as sorted, merged, inclusive ranges. Mostly one
 // range; a second one appears while the newest records are sent ahead of a
@@ -63,6 +69,16 @@ struct RangeSet {
     }
     void add(uint64_t s) { add(s, s); }
     void clear() { r.clear(); }
+
+    // How many of the seqs a..b (inclusive) are in the set.
+    uint64_t countIn(uint64_t a, uint64_t b) const {
+        uint64_t n = 0;
+        for (auto& x : r) {
+            uint64_t lo = std::max(a, x.first), hi = std::min(b, x.second);
+            if (lo <= hi) n += hi - lo + 1;
+        }
+        return n;
+    }
 
     // Every seq from 1 up to this one is in the set (0 = not even 1).
     uint64_t contiguous() const {

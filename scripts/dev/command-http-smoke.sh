@@ -48,7 +48,7 @@
 #      the width cap and the focus, and lapses; a slow reader gets frames
 #      skipped, not a backlog; 32 streams at once, the 33rd refused with 503
 #      while other requests still answer; a stream alone keeps the venue
-#      streaming; a serve asking 10 fps gets 10; serve stops promptly with a stream open; a stream whose operator
+#      streaming (live.fps is gone from the wire: the venue targets 30); serve stops promptly with a stream open; a stream whose operator
 #      token is revoked ends within a few seconds. A serve started with
 #      ANCHORBOLT_TEST_NO_NOTSENT_LOWAT=1 (test only: leaves TCP_NOTSENT_LOWAT
 #      off, standing in for a platform without it, e.g. Windows) queues
@@ -56,13 +56,17 @@
 #      age and reopens the stream (checked in the browser, not here)
 #   o. versions: proto 0 means both sides run the same AnchorBolt version.
 #      A venue that says another version (ANCHORBOLT_TEST_VERSION, a test
-#      hook) gets a 400 naming both versions: it says so once, keeps
-#      supervising the app and keeps its records spooled; started again at
-#      this version, the spool drains. With older binaries as the second and
-#      third arguments (e.g. 0.9.0 and 0.10.0, each with start and serve):
-#      an old start against this serve gets the 400, nothing of it is
-#      stored; this start against an old serve says the mismatch once and
-#      keeps its records spooled
+#      hook) gets a 400 version_mismatch naming both versions: it says so
+#      once, keeps supervising the app and keeps its records spooled;
+#      started again at this version, the spool drains. With older binaries
+#      as the second and third arguments (a single 0.9.0 binary with start
+#      and serve, or a split build whose venue binary has anchorbolt-server
+#      next to it): they have no /api/v, so an old start against this serve
+#      gets 404 and nothing of it is stored; this start against an old serve
+#      gets 404, says once that the server has no /api/v and keeps its
+#      records spooled, which arrive once it is back on this serve
+#   t. the command schema: a call and a reboot sent with extra fields reach
+#      the venue with only the fields of their action (seen at the proxy)
 #   s. fleet MCP: initialize carries instructions with the notice on where
 #      tool calls go; an app_call and a tool console call with distinctive
 #      args and results: neither is found under the data dir or in serve's
@@ -299,17 +303,19 @@ export APP_MODE=$T/appmode APP_SHOTS=$T/shots.jsonl
 #   rtt        ms of round trip; a request pays 1 of them, plus 2 more on the
 #              first request of a connection (TCP and TLS handshakes)
 #   delay      {path prefix: ms} added before forwarding
-#   drop_cmds  drop this many /api/control replies that carry commands
-#   drop_acks  drop this many /api/control requests that carry acks
-#   drop_res   drop this many /api/control requests that carry results
-#   hold_cmds  hold /api/control replies that carry commands this many ms
+#   drop_cmds  drop this many control replies that carry commands
+#   drop_acks  drop this many control requests that carry acks
+#   drop_res   drop this many control requests that carry results
+#   hold_cmds  hold control replies that carry commands this many ms
 #   up_bps     bytes/s venue -> serve (request bodies), shared by every
 #              connection like one link; 0 or unset = unlimited
 #   down_bps   the same for serve -> venue (response bodies)
-#   live_fps   rewrite live.fps in the replies to the venue
+# Every command in a control or live reply is appended to $T/wirecmds.jsonl
+# as the venue gets it (the command schema check).
+# Venue paths: /api/v/<app>/{records,log,control,live} (docs/PROTOCOL.md).
 cat > "$T/proxy.py" <<'EOF'
 import http.client, http.server, json, socket, sys, threading, time
-listen, target, conf = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+listen, target, conf, wire = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
 lock = threading.Lock()
 def settings():
     try:
@@ -364,7 +370,8 @@ class H(http.server.BaseHTTPRequestHandler):
             if self.path.startswith(prefix):
                 time.sleep(ms / 1000.0)
         up.send(len(body or b""))
-        control = self.path.startswith("/api/control/")
+        venue = self.path.startswith("/api/v/")
+        control = venue and self.path.endswith("/control")
         if control and body:
             j = json.loads(body)
             if j.get("ack") and take("drop_acks"):
@@ -378,15 +385,16 @@ class H(http.server.BaseHTTPRequestHandler):
         conn.request(method, self.path, body=body, headers=hdrs)
         r = conn.getresponse()
         data = r.read()
-        if c.get("live_fps") and r.status == 200 and \
-                self.path.startswith(("/api/control/", "/api/liveframe/")):
+        if venue and r.status == 200 and self.path.endswith(("/control", "/live")):
             try:
-                j = json.loads(data)
-                if isinstance(j.get("live"), dict):
-                    j["live"]["fps"] = c["live_fps"]
-                    data = json.dumps(j).encode()
+                got = json.loads(data).get("cmds") or []
             except Exception:
-                pass
+                got = []
+            if got:
+                with lock:
+                    with open(wire, "a") as f:
+                        for x in got:
+                            f.write(json.dumps(x) + "\n")
         if control and r.status == 200:
             try:
                 cmds = json.loads(data).get("cmds")
@@ -411,7 +419,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", listen), H).serve_forever()
 EOF
 proxy() { jq -c . <<<"$1" > "$PCONF"; }
 proxy '{}'
-python3 -I "$T/proxy.py" "$PROXY_PORT" "$PORT" "$PCONF" &
+python3 -I "$T/proxy.py" "$PROXY_PORT" "$PORT" "$PCONF" "$T/wirecmds.jsonl" &
 PROXY_PID=$!
 
 cat > "$T/reboot-hook" <<EOF
@@ -513,6 +521,9 @@ read -r S2 R2 <<<"$(timed '{"action":"call","tool":"tc_count"}')"
 echo "  idle: ${S1}s, fast: ${S2}s"
 check "idle venue: call answered within 3.5 s (${S1}s)" eval 'le $S1 3.5 && okr "$R1"'
 check "fast poll: next call answered within 1 s (${S2}s)" le "$S2" 1.0
+# For the command schema check (t, after f): extra fields on a call.
+R=$(cmd '{"action":"call","tool":"tc_count","args":{"note":"schema-check"},"reply":true,"extra":"x","evil":{"a":1},"by":"mallory"}')
+check "a call with extra fields is answered" okr "$R"
 
 log "s. fleet MCP: instructions, and tool calls are not stored"
 mcp() {  # $1 = JSON-RPC method, $2 = params JSON; prints the reply
@@ -624,7 +635,7 @@ check "the proxy did drop it" [ "$(jq -r .drop_acks "$PCONF")" = 0 ]
 proxy '{}'
 
 log "k. records and logs slowed by 8 s"
-proxy '{"delay": {"/api/records/": 8000, "/api/log/": 8000, "/api/thumb/": 8000}}'
+proxy '{"delay": {"/api/v/smoke/records": 8000, "/api/v/smoke/log": 8000}}'
 sleep 10
 read -r S3 R3 <<<"$(timed '{"action":"call","tool":"tc_count"}')"
 read -r S4 R4 <<<"$(timed '{"action":"call","tool":"tc_count"}')"
@@ -758,7 +769,8 @@ for case in rebooted same; do
     rm -f "$MARK"
     UPTIME=100000 start_venue
     proxy '{"drop_res": 10}'
-    cmd '{"action":"reboot"}' > "$T/f.out" &
+    # Extra fields (and a "by" of the caller's) never reach the venue.
+    cmd '{"action":"reboot","by":"mallory","extra":"x","tool":"tc_count"}' > "$T/f.out" &
     CMDPID=$!
     for _ in $(seq 200); do [ -e "$MARK" ] && break; sleep 0.1; done
     for _ in $(seq 100); do kill -0 "$START_PID" 2>/dev/null || break; sleep 0.1; done
@@ -780,6 +792,16 @@ for case in rebooted same; do
     check "reboot not run again by the new run ($case)" [ ! -e "$MARK" ]
     stop_venue
 done
+# The command schema: only the fields the action takes travel (the proxy
+# logs every command in the venue's replies).
+WIREBOOT=$(jq -c 'select(.action == "reboot")' "$T/wirecmds.jsonl" | tail -1)
+WIRECALL=$(jq -c 'select(.action == "call" and .args.note == "schema-check")' "$T/wirecmds.jsonl" | tail -1)
+echo "  on the wire: $WIRECALL"
+echo "  on the wire: $WIREBOOT"
+check "t. a call with extra fields reaches the venue as id/action/tool/args/reply only" \
+    eval '[ "$(jq -c "keys" <<<"$WIRECALL")" = "[\"action\",\"args\",\"id\",\"reply\",\"tool\"]" ] && [ "$(jq -c .args <<<"$WIRECALL")" = "{\"note\":\"schema-check\"}" ]'
+check "t. a reboot with extra fields reaches the venue as id/action/by only, by set by serve" \
+    eval '[ "$(jq -c "keys" <<<"$WIREBOOT")" = "[\"action\",\"by\",\"id\"]" ] && ! grep -q mallory <<<"$WIREBOOT"'
 
 log "f2. reboot whose caller stopped waiting (serve waits 4 s)"
 stop_serve
@@ -1336,16 +1358,6 @@ done
 check "...and stops within 10 s once it closes" [ -n "$STOPPED" ]
 unwatch "$WQ"
 stop_venue
-# A serve that asks for 10 fps gets 10.
-proxy '{"live_fps": 10}'
-start_venue
-watch_live q3; WQ=$WATCH
-sleep 5
-read -r R MOST WS <<<"$(cap_rate 5)"
-check "live.fps 10 from the serve: ~10 captures a second ($R/s)" eval 'le 8.5 "$R" && le "$R" 11'
-unwatch "$WQ"
-proxy '{}'
-stop_venue
 # Live needs the operator role (it comes with control): viewers and share
 # links get 403 on the poll, the stream and /view; operators get them.
 start_venue
@@ -1457,8 +1469,8 @@ AP=$(wait_app) || AP=
 sleep 12
 grep "'smoke' sent .*AnchorBolt version mismatch" "$T/serve.log" | tail -1 | sed 's/^/  serve: /'
 grep "$MISMATCH" "$T/start.log" | tail -1 | sed 's/^/  venue: /'
-check "another version: serve answers 400 naming both versions, and logs it" \
-    grep -q "'smoke' sent /api/[a-z]*/smoke: AnchorBolt version mismatch: this venue (\`anchorbolt start\`) runs AnchorBolt 0\\.0\\.0-test (protocol 0), this fleet server (\`anchorbolt-server serve\`) runs AnchorBolt $VRE (protocol 0)\\. Run the same AnchorBolt version on both sides\\." "$T/serve.log"
+check "another version: serve answers 400 version_mismatch naming both versions, and logs it" \
+    grep -q "'smoke' sent /api/v/smoke/[a-z]*: AnchorBolt version mismatch: this venue (\`anchorbolt start\`) runs AnchorBolt 0\\.0\\.0-test (protocol 0), this fleet server (\`anchorbolt-server serve\`) runs AnchorBolt $VRE (protocol 0)\\. Run the same AnchorBolt version on both sides\\." "$T/serve.log"
 check "another version: the venue says it once ($(( $(mismatch_lines) - L0 )) lines), with the 400 and both versions" \
     eval '[ $(( $(mismatch_lines) - L0 )) = 1 ] && grep "$MISMATCH" "$T/start.log" | tail -1 | grep -q "HTTP 400): AnchorBolt version mismatch: .*0\.0\.0-test.*runs AnchorBolt $VRE"'
 check "another version: the app is still supervised (pid ${AP:-none})" eval '[ -n "$AP" ] && kill -0 "$AP" 2>/dev/null'
@@ -1474,33 +1486,37 @@ check "same version: the spooled records arrive ($H0 -> $(hb_count), $S1 were wa
     eval '[ "$(hb_count)" -ge $((H0 + S1)) ] && [ "$(field .live)" = true ]'
 stop_venue
 
+# An older build has no /api/v: each side gets 404 from the other. Its serve
+# is the old binary's sibling anchorbolt-server (split builds), else
+# `<old> serve` (one binary).
+NOAPI='HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server'
 for O in "${OLDS[@]}"; do
     OV=$("$O" --version | awk '{print $2}')
-    log "o. $OV binaries against this version"
-    # An old start against this serve: 400, nothing stored.
+    OS=$(dirname "$O")/anchorbolt-server
+    [ -x "$OS" ] || OS=$O
+    log "o. $OV binaries ($O, serve $OS) against this version"
+    # An old start against this serve: 404 on its old paths, nothing stored.
     not_reachable
-    H0=$(hb_count); B0=$(grep -c 'AnchorBolt version mismatch' "$T/start.log")
+    H0=$(hb_count)
     launch_venue "$O"
     AP=$(wait_app) || AP=
     sleep 12
-    grep 'AnchorBolt version mismatch' "$T/start.log" | tail -1 | sed 's/^/  old venue: /'
-    check "$OV start vs this serve: it is told why (the 400's body in its log)" \
-        eval '[ "$(grep -c "AnchorBolt version mismatch" "$T/start.log")" -gt "$B0" ]'
-    check "$OV start vs this serve: serve says it (protocol 3, no version)" \
-        grep -q "'smoke' sent /api/records/smoke: AnchorBolt version mismatch: this venue (\`anchorbolt start\`) runs an unknown AnchorBolt version (protocol 3)" "$T/serve.log"
+    grep -i -e 'mismatch' -e '404' -e 'does not take' "$T/start.log" | tail -1 | sed 's/^/  old venue: /'
+    check "$OV start vs this serve: its old paths get 404" \
+        sh -c "code=\$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Authorization: Bearer $TOKEN' -H 'Content-Type: application/json' -d '{}' '$URL/api/records/smoke'); [ \"\$code\" = 404 ]"
     check "$OV start vs this serve: nothing stored ($H0 -> $(hb_count)), not reachable" \
         eval '[ "$(hb_count)" = "$H0" ] && [ "$(field .live)" = false ]'
     stop_venue
-    # This start against an old serve: said once, records spooled.
+    # This start against an old serve: 404, said once, records spooled.
     stop_serve
-    start_serve "$O"
+    start_serve "$OS"
     H0=$(hb_count); L0=$(mismatch_lines); S0=$(spooled)
     launch_venue "$BIN"
     AP=$(wait_app) || AP=
     sleep 12
     grep "$MISMATCH" "$T/start.log" | tail -1 | sed 's/^/  venue: /'
-    check "this start vs $OV serve: the venue says it once ($(( $(mismatch_lines) - L0 )) lines)" \
-        eval '[ $(( $(mismatch_lines) - L0 )) = 1 ]'
+    check "this start vs $OV serve: the venue says it once ($(( $(mismatch_lines) - L0 )) lines), as no /api/v (404)" \
+        eval '[ $(( $(mismatch_lines) - L0 )) = 1 ] && grep "$MISMATCH" "$T/start.log" | tail -1 | grep -qF "$NOAPI"'
     check "this start vs $OV serve: the app is still supervised (pid ${AP:-none})" eval '[ -n "$AP" ] && kill -0 "$AP" 2>/dev/null'
     check "this start vs $OV serve: nothing stored ($H0 -> $(hb_count)), records spooled ($S0 -> $(spooled) heartbeats)" \
         eval '[ "$(hb_count)" = "$H0" ] && [ "$(spooled)" -gt "$S0" ]'

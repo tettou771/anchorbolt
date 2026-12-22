@@ -1,13 +1,17 @@
 #pragma once
 // The command channel between `anchorbolt start` (venue) and
-// `anchorbolt-server serve`, over plain HTTP. Every request carries the protocol number and the
-// venue's version (Proto.h): the control poll in its JSON body, a live frame
-// in the X-Anchorbolt-Proto / X-Anchorbolt-Version headers.
+// `anchorbolt-server serve`, over plain HTTP (docs/PROTOCOL.md). Every
+// request carries the protocol number and the venue's version (Proto.h).
 //
-// The venue polls POST /api/control/<id> (every 3 s, every 0.5 s while busy)
-// and, while a browser watches, POSTs live frames to /api/liveframe/<id>. The
-// reply of either carries the commands for this venue; the venue acknowledges
-// them in its next request and posts results on the control endpoint.
+// The venue polls POST /api/v/<app>/control (JSON; every 3 s, every 0.5 s
+// while busy) and, while a browser watches, POSTs live frames to
+// /api/v/<app>/live (framed, Frames.h: a batch header {proto, version, run,
+// uptime, ack}, then the frame {frame, at, step, window?} + JPEG and maybe
+// the crop {crop:{x,y,w,h,sourceWidth,sourceHeight}} + JPEG). The reply of
+// either is {proto, cmds, live, pollMs, want}: the commands for this venue,
+// whether to stream, how soon to poll, and what else the server wants (e.g.
+// want.remoteDesktop). The venue acknowledges commands in its next request
+// and posts results on the control endpoint.
 //
 // Command ids are "<serve epoch>-<n>": unique across serve restarts, so the
 // venue can drop a repeat by id alone. Every request names the `start` run
@@ -18,23 +22,9 @@
 
 namespace control {
 
-// Live frame request headers (the body is the raw JPEG).
-inline const char* const kHdrRun   = "X-Anchorbolt-Run";
-inline const char* const kHdrFrame = "X-Anchorbolt-Frame";   // frame number within the run
-inline const char* const kHdrAck   = "X-Anchorbolt-Ack";     // comma-separated command ids
-inline const char* const kHdrUptime = "X-Anchorbolt-Uptime"; // venue machine uptime, seconds
-inline const char* const kHdrStep  = "X-Anchorbolt-Live-Step"; // the venue's live step (0 = sharpest)
-// A full-resolution crop of the same frame follows the frame's JPEG in the
-// body: "<crop bytes>,<x>,<y>,<w>,<h>,<sourceWidth>,<sourceHeight>", the
-// crop's rect and the window's size in px. Sent only while the reply's
-// live.focus says a browser's mouse is over the frame, which only servers
-// that read this header send.
-inline const char* const kHdrCrop  = "X-Anchorbolt-Live-Crop";
-// The app's window for this frame: "<width>,<height>,<dpiScale>", the size in
-// points (what tc_mouse_* takes) and px per point (0 = not known). From the
-// capture's own metadata (sourceWidth / dpiScale), else the app's health.
-// Absent when neither says. The dashboard maps clicks on the frame with it.
-inline const char* const kHdrWindow = "X-Anchorbolt-Live-Window";
+// The most live frames a venue sends per second (its mode's step may cap it
+// lower).
+constexpr int kLiveMaxFps = 30;
 
 // Live frame width (px). serve's reply caps it with `live.maxWidth`: its
 // --live-max-width (default kLiveDefaultMaxWidth) or less when a browser

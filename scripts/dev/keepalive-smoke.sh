@@ -90,7 +90,7 @@ curl -s -o /dev/null "$URL/" || { echo "serve did not come up; see $T/serve.log"
 # at 20; 50-75 nothing special; at 75 the last control replies of slot000
 # and slot001 are looked at.
 cat > "$T/gen.py" <<'EOF'
-import asyncio, json, os, random, sys, time, threading, urllib.request
+import asyncio, json, os, random, struct, sys, time, threading, urllib.request
 port, serve_pid = int(sys.argv[1]), int(sys.argv[2])
 slots = [l.split() for l in open(sys.argv[3]) if l.strip()]
 ver = sys.argv[4]   # every venue request says proto 0 and this version
@@ -100,6 +100,14 @@ JPEG = b"\xff\xd8" + os.urandom(20000) + b"\xff\xd9"
 stats = {}        # kind -> {"lat": [], "err": 0, "new": 0, "reused": 0, "close": 0, "n": 0}
 last_close = {}   # control lane id -> whether its last reply said close
 threads_max = [0]
+
+FT = "application/vnd.anchorbolt.frames"
+def frame(items):   # [(header dict, body bytes)] -> a framed body (docs/PROTOCOL.md)
+    out = b""
+    for h, b in items:
+        hb = json.dumps(h, separators=(",", ":")).encode()
+        out += struct.pack(">I", len(hb)) + hb + struct.pack(">I", len(b)) + b
+    return out
 
 def el(): return time.monotonic() - T0
 def measuring(): return 10 <= el() < 50
@@ -156,6 +164,7 @@ class Client:
 
 async def records(sid, tok):
     jh = {"Authorization": "Bearer " + tok, "Content-Type": "application/json"}
+    fh = {"Authorization": "Bearer " + tok, "Content-Type": FT}
     rec, img = Client(), Client()
     spool, seq, logend, prev = os.urandom(8).hex(), 0, 0, None
     lf = "app-%s.log" % time.strftime("%Y-%m-%d")
@@ -164,26 +173,25 @@ async def records(sid, tok):
     while True:
         c = time.monotonic()
         seq += 1
-        body = json.dumps({"proto": 0, "version": ver, "spool": spool, "from": 1, "sentAt": int(time.time() * 1000),
-                           "records": [{"at": int(time.time() * 1000), "kind": "heartbeat", "seq": seq,
-                                        "data": {"status": "ok", "fps": 60, "pid": 1}}]}).encode()
-        await rec.req("heartbeat" if measuring() else "", "POST", "/api/records/" + sid, body, jh, measuring())
+        now = int(time.time() * 1000)
+        bh = {"proto": 0, "version": ver, "spool": spool, "from": 1, "sentAt": now}
+        body = frame([(bh, b""), ({"seq": seq, "at": now, "kind": "heartbeat", "responding": True,
+                                   "screenshots": True},
+                                  json.dumps({"status": "ok", "fps": 60, "pid": 1}).encode())])
+        await rec.req("heartbeat" if measuring() else "", "POST", "/api/v/%s/records" % sid, body, fh, measuring())
         if el() >= nthumb:
             nthumb = el() + 30
             seq += 1
-            now = str(int(time.time() * 1000))
-            hd = {"Authorization": "Bearer " + tok, "Content-Type": "image/jpeg", "X-Anchorbolt-Proto": "0",
-                  "X-Anchorbolt-Version": ver,
-                  "X-Anchorbolt-Spool": spool, "X-Anchorbolt-From": "1", "X-Anchorbolt-Seq": str(seq),
-                  "X-Anchorbolt-At": now, "X-Anchorbolt-Sent-At": now}
-            await img.req("thumb", "POST", "/api/thumb/" + sid, JPEG, hd, measuring())
+            now = int(time.time() * 1000)
+            body = frame([(dict(bh, sentAt=now), b""), ({"seq": seq, "at": now, "kind": "thumb"}, JPEG)])
+            await img.req("thumb", "POST", "/api/v/%s/records" % sid, body, fh, measuring())
         if el() >= nlog:
             nlog = el() + 10
             line = "[%s] [NOTICE] [scene] tick" % time.strftime("%H:%M:%S")
             end = logend + len(line) + 1
-            b = {"src": "app", "file": lf, "start": logend, "end": end, "lines": [line], "proto": 0,
+            b = {"src": "app", "file": lf, "end": end, "lines": [line], "proto": 0,
                  "version": ver, "prev": prev}
-            s, _, _ = await rec.req("log", "POST", "/api/log/" + sid, json.dumps(b).encode(), jh, measuring())
+            s, _, _ = await rec.req("log", "POST", "/api/v/%s/log" % sid, json.dumps(b).encode(), jh, measuring())
             if s == 200: logend, prev = end, {"file": lf, "end": end}
         await asyncio.sleep(max(0.0, 3.0 - (time.monotonic() - c)))
 
@@ -198,18 +206,18 @@ async def control(sid, tok, kind):
         while live:
             t = time.monotonic()
             no += 1
-            fh = {"Authorization": "Bearer " + tok, "Content-Type": "image/jpeg",
-                  "X-Anchorbolt-Proto": "0", "X-Anchorbolt-Version": ver,
-                  "X-Anchorbolt-Run": run, "X-Anchorbolt-Frame": str(no)}
-            await frames.req("liveframe", "POST", "/api/liveframe/" + sid, JPEG, fh)
+            fh = {"Authorization": "Bearer " + tok, "Content-Type": FT}
+            body = frame([({"proto": 0, "version": ver, "run": run, "uptime": 1000, "ack": []}, b""),
+                          ({"frame": no, "at": int(time.time() * 1000), "step": 0}, JPEG)])
+            await frames.req("liveframe", "POST", "/api/v/%s/live" % sid, body, fh)
             await asyncio.sleep(max(0.0, 0.1 - (time.monotonic() - t)))
     await asyncio.sleep(random.uniform(0, 3))
     while True:
         t = time.monotonic()
-        body = json.dumps({"proto": 0, "version": ver, "run": run, "uptime": 1000, "agent": ver, "ack": acks,
-                           "results": results, "live": {"on": bool(live)}}).encode()
+        body = json.dumps({"proto": 0, "version": ver, "run": run, "uptime": 1000, "ack": acks,
+                           "results": results}).encode()
         k = kind if kind != "control" or measuring() else ""
-        status, rb, close = await ctl.req(k, "POST", "/api/control/" + sid, body, hd, bool(k))
+        status, rb, close = await ctl.req(k, "POST", "/api/v/%s/control" % sid, body, hd, bool(k))
         last_close[sid] = close
         acks, results, wait = [], [], 3.0
         if status == 200:

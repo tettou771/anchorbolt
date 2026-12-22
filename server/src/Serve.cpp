@@ -1,12 +1,15 @@
 // =============================================================================
 // anchorbolt-server serve — fleet server
 //
-// The observation surface. Agents (`anchorbolt start --server`) push records
-// (Records.h; the protocol number and the version check: Proto.h)
-//   POST /api/records/<id>     heartbeats and events, batched JSON
-//   POST /api/thumb/<id>       raw JPEG bytes (image/jpeg body, no base64)
-//   POST /api/image/<id>/<n>   the same for a named status image
-// plus their logs (POST /api/log/<id>), and the browser reads
+// The observation surface. Venues (`anchorbolt start --server`) talk to it
+// under /api/v/ (docs/PROTOCOL.md; Proto.h, Frames.h, Records.h, Control.h):
+//   POST /api/v/pair, /api/v/whoami     bootstrap (code -> token, token -> id)
+//   POST /api/v/<id>/records            records, framed: heartbeats, events,
+//                                       thumbnails, status images (raw JPEG)
+//   POST /api/v/<id>/log                log batches, JSON
+//   POST /api/v/<id>/control            command poll, acks, results
+//   POST /api/v/<id>/live               live frames, framed
+// and the browser reads
 //   GET  /                     thumbnail-wall dashboard (polls /api/apps)
 //   GET  /api/apps             all known apps + latest health + freshness
 //   GET  /api/thumb/<id>       latest JPEG
@@ -55,6 +58,7 @@
 #include "Lz4File.h"
 #include "common/Records.h"
 #include "common/Proto.h"
+#include "common/Frames.h"
 #include "common/Version.h"
 #include "common/RemoteDesktopIds.h"
 #include <tcxCurl.h>    // sink test button: one direct delivery, outcome reported
@@ -114,6 +118,16 @@ struct LogLine {
 struct AppState {
     Json     health;                                // newest heartbeat payload (by record time)
     int64_t  healthMs = 0;                          // its record time (unix ms)
+    // The newest heartbeat's plaintext header fields (the server reads these,
+    // never the health body): the app answers its health check, and the
+    // venue sends images (false = --no-screenshots). Persisted with health.
+    bool     responding = true;
+    bool     screenshots = true;
+    // Records of kinds this server does not know: kind -> (newest record
+    // time in unix ms, count this session). Shown to the dashboard as
+    // "unknown" (it ignores them).
+    map<string, pair<int64_t, uint64_t>> otherKinds;
+    bool     otherSeeded = false;                   // otherKinds read from other/ once
     // "Alive time": the newest record time from this venue, of any kind. Only
     // a newer record moves it, so a resent backlog never makes an app look
     // online. lastSeen is the same instant on the steady clock (offline check).
@@ -158,6 +172,7 @@ struct AppState {
     uint64_t liveSeq = 0;                           // bumped per frame (X-Live-Seq)
     chrono::steady_clock::time_point liveAt{};      // when it arrived (staleness)
     int64_t  liveAtMs = 0;                          // ...as unix ms (the stream's "t")
+    int64_t  liveVenueAtMs = 0;                     // when the venue captured it (venue unix ms, 0 = not said)
     chrono::steady_clock::time_point liveWantedUntil{};  // a browser is watching
     string liveRun;                                 // run and frame number of the
     uint64_t liveFrameNo = 0;                       // newest frame (two may overtake)
@@ -170,7 +185,7 @@ struct AppState {
     // its "<x>,<y>,<w>,<h>,<sourceWidth>,<sourceHeight>" in px.
     shared_ptr<const vector<unsigned char>> liveCrop;   // null = none
     string liveCropRect;
-    // The app's window for liveFrame, as the venue said it (kHdrWindow):
+    // The app's window for liveFrame, as the venue said it (the frame's "window"):
     // size in points and dpiScale (0 = not said). The dashboard maps clicks
     // with it, so a frame right after an app restart (no health size yet)
     // maps right too.
@@ -891,16 +906,27 @@ string dumpSafeRow(const Json& j) {
     return j.dump(-1, ' ', false, Json::error_handler_t::replace) + "\n";
 }
 
+// One record of a records request (Records.h), its body still in the
+// request: JSON kinds are parsed into `data`, the others keep their bytes.
 struct InRecord {
     uint64_t seq = 0;
     int64_t  atMs = 0;               // when the venue made it (venue clock)
-    string   kind;                   // heartbeat | event | thumb | image
-    Json     data;                   // heartbeat: health; event: {event, text}
+    string   kind;                   // heartbeat | event | thumb | image | remote-desktop | other
+    Json     data;                   // heartbeat: health; event: {event, text};
+                                     // remote-desktop: the report (sanitized here)
     string   name;                   // image: status image name
-    const string* jpeg = nullptr;    // thumb / image: the body
-    optional<Json> remoteDesktop;    // heartbeat: the checked remote desktop report,
-                                     // taken out of `data` (never written to history)
+    const char* bytes = nullptr;     // thumb / image / other kinds: the body
+    size_t   size = 0;
+    bool     responding = true;      // heartbeat header: the app answers its health check
+    bool     screenshots = true;     // heartbeat header: images leave the venue
 };
+
+// Record kinds this server knows; any other kind is kept as opaque files
+// (other/<kind>/) under these caps, never notified.
+constexpr size_t kMaxOtherKindsPerApp = 16;
+constexpr size_t kMaxOtherFilesPerKind = 1000;   // the newest are kept (pruneData)
+
+bool validAppId(const string& id);   // also the rule for image names and record kinds
 
 // Most serious first; picks the event type a late-events summary goes out as.
 int eventRank(const string& ev) {
@@ -987,6 +1013,28 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
     vector<Todo> todo;
     vector<uint64_t> refused;
     records::RangeSet batch;   // seqs taken from this request (a seq twice = once)
+    // The per-app caps count what this request adds too (new image names,
+    // new unknown kinds), not only what is stored already.
+    set<string> newNames, newKinds;
+    {
+        // Unknown kinds stored before this serve started count toward the
+        // cap: read once per app from other/<kind>/ (count = files there,
+        // atMs 0 = not known).
+        lock_guard<mutex> lock(g_appsMutex);
+        auto& st = g_apps[id];
+        if (!st.otherSeeded) {
+            st.otherSeeded = true;
+            for (auto& k : fs::directory_iterator(dir / "other", ec)) {
+                string kind = k.path().filename().string();
+                if (!k.is_directory(ec) || !validAppId(kind)) continue;
+                uint64_t n = 0;
+                for (auto& f : fs::directory_iterator(k.path(), ec)) { (void)f; ++n; }
+                if (n == 0) continue;
+                auto& o = st.otherKinds[kind];
+                o.second += n;
+            }
+        }
+    }
     for (auto& r : recs) {
         if (r.seq == 0 || ing->have.contains(r.seq) || batch.contains(r.seq)) continue;
         batch.add(r.seq);
@@ -994,33 +1042,59 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
         string why;
         if (r.kind == "heartbeat") {
             if (!r.data.is_object()) why = "heartbeat without a health object";
-            // The remote desktop report is taken out before anything is
-            // stored: it never reaches the heartbeat history (/api/history,
-            // the fleet MCP). Kept (checked) only while links are shown.
-            else if (r.data.contains("remoteDesktop")) {
-                if (g_rdLinks) r.remoteDesktop = rdesk::sanitize(r.data["remoteDesktop"]);
-                r.data.erase("remoteDesktop");
-            }
+            // The remote desktop report is a record of its own
+            // (kind remote-desktop); it never reaches the heartbeat history.
+            else r.data.erase("remoteDesktop");
         } else if (r.kind == "event") {
             if (jsafe::str(r.data, "text").empty()) why = "event without text";
+        } else if (r.kind == "remote-desktop") {
+            if (!r.data.is_array()) why = "remote desktop report is not a JSON array";
+            // Kept (checked) only while links are shown; never written to
+            // history.
+            else r.data = rdesk::sanitize(r.data);
         } else if (r.kind == "thumb" || r.kind == "image") {
-            if (!r.jpeg || r.jpeg->empty()) why = "empty image";
-            else if (r.jpeg->size() > kMaxImageBytes)
-                why = to_string(r.jpeg->size()) + " bytes exceeds the " +
-                      to_string(kMaxImageBytes) + " byte limit";
+            if (r.size == 0) why = "empty image";
+            else if (r.size > kMaxImageBytes)
+                why = to_string(r.size) + " bytes exceeds the " + to_string(kMaxImageBytes) + " byte limit";
+            else if (r.kind == "image" && !validAppId(r.name))
+                why = "invalid image name";
             else if (r.kind == "image") {
                 lock_guard<mutex> lock(g_appsMutex);
                 auto& st = g_apps[id];
-                if (!st.images.count(r.name) && st.images.size() >= kMaxImagesPerApp)
-                    why = "the app already has " + to_string(kMaxImagesPerApp) + " named images";
+                if (!st.images.count(r.name) && !newNames.count(r.name)) {
+                    if (st.images.size() + newNames.size() >= kMaxImagesPerApp)
+                        why = "the app already has " + to_string(kMaxImagesPerApp) + " named images";
+                    else
+                        newNames.insert(r.name);
+                }
             }
         } else {
-            why = "unknown kind '" + r.kind + "'";
+            // A kind this server does not know: kept as an opaque file.
+            if (!validAppId(r.kind)) why = "invalid kind name";
+            else if (r.size > kMaxImageBytes)
+                why = to_string(r.size) + " bytes exceeds the " + to_string(kMaxImageBytes) + " byte limit";
+            else {
+                lock_guard<mutex> lock(g_appsMutex);
+                auto& st = g_apps[id];
+                if (!st.otherKinds.count(r.kind) && !newKinds.count(r.kind)) {
+                    if (st.otherKinds.size() + newKinds.size() >= kMaxOtherKindsPerApp)
+                        why = "the app already has " + to_string(kMaxOtherKindsPerApp) + " unknown kinds";
+                    else
+                        newKinds.insert(r.kind);
+                }
+            }
         }
         if (!why.empty()) {
             // Never acceptable: settled as refused so the venue moves on.
-            logWarning("anchorbolt") << "record " << r.seq << " (" << r.kind << ") from '" << id
-                                     << "' refused: " << why;
+            // kind and name come from the venue: printable ASCII only in the log.
+            auto clean = [](const string& v) {
+                string o;
+                for (unsigned char c : v.substr(0, 64)) o += (c >= 0x20 && c < 0x7f) ? (char)c : '?';
+                return o;
+            };
+            logWarning("anchorbolt") << "record " << r.seq << " (" << clean(r.kind)
+                                     << (r.name.empty() ? string() : " '" + clean(r.name) + "'")
+                                     << ") from '" << id << "' refused: " << why;
             refused.push_back(r.seq);
             continue;
         }
@@ -1028,6 +1102,7 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
     }
 
     // Rows per daily file (named by the corrected time), then the images.
+    records::RangeSet stored;
     map<fs::path, pair<string, vector<uint64_t>>> rows;
     const string tag = spoolTag(ing->spool);
     vector<Todo> images;
@@ -1045,11 +1120,13 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
                                         {"event", jsafe::str(r.data, "event", "alert")},
                                         {"text", jsafe::str(r.data, "text")}});
             g.second.push_back(r.seq);
+        } else if (r.kind == "remote-desktop") {
+            stored.add(r.seq);   // in memory only (persisted with the registry)
+            noRow = true;
         } else {
-            images.push_back(d);
+            images.push_back(d);   // thumb / image / other kinds: one file each
         }
     }
-    records::RangeSet stored;
     bool failed = false;
     auto writeFailed = [&](const fs::path& p) {
         failed = true;
@@ -1074,6 +1151,16 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
     for (auto& d : images) {
         if (failed) break;
         const InRecord& r = *d.r;
+        if (r.kind != "thumb" && r.kind != "image") {
+            // Another kind: other/<kind>/<stamp>-<seq>.bin, opaque.
+            fs::path odir = dir / "other" / r.kind;
+            fs::create_directories(odir, ec);
+            fs::path p = odir / (localStampMs(d.t, "%Y%m%d-%H%M%S") + "-" + to_string(r.seq) + ".bin");
+            if (!fileutil::writeAtomic(p, string(r.bytes ? r.bytes : "", r.size))) { writeFailed(p); break; }
+            stored.add(r.seq);
+            noRow = true;
+            continue;
+        }
         bool dup = false;
         {
             lock_guard<mutex> lock(g_appsMutex);
@@ -1085,14 +1172,14 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
                 last = it != st.images.end() ? &it->second.jpeg : nullptr;
                 lastMs = it != st.images.end() ? it->second.atMs : 0;
             }
-            dup = last && d.t >= lastMs && last->size() == r.jpeg->size() &&
-                  memcmp(last->data(), r.jpeg->data(), r.jpeg->size()) == 0;
+            dup = last && d.t >= lastMs && last->size() == r.size &&
+                  memcmp(last->data(), r.bytes, r.size) == 0;
         }
         if (!dup) {
             fs::path idir = r.kind == "thumb" ? dir / "thumbs" : dir / "images" / r.name;
             fs::create_directories(idir, ec);
             fs::path p = idir / (localStampMs(d.t, "%Y%m%d-%H%M%S") + ".jpg");
-            if (!fileutil::writeAtomic(p, *r.jpeg)) { writeFailed(p); break; }
+            if (!fileutil::writeAtomic(p, string(r.bytes, r.size))) { writeFailed(p); break; }
         }
         stored.add(r.seq);
         noRow = true;
@@ -1130,18 +1217,24 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
                 st.lastSeenUnix = d.t / 1000;
                 st.lastSeen = steadyNow - chrono::milliseconds(arrival - d.t);
             }
+            const unsigned char* b = (const unsigned char*)r.bytes;
             if (r.kind == "heartbeat") {
-                if (r.remoteDesktop && d.t >= st.remoteDesktopMs) {
-                    for (auto& t : rdIdChanges(st.rdLastIds, *r.remoteDesktop)) rdEvents.push_back(t);
-                    st.remoteDesktop = *r.remoteDesktop;
+                if (d.t >= st.healthMs) {
+                    st.health = r.data;
+                    st.healthMs = d.t;
+                    st.responding = r.responding;
+                    st.screenshots = r.screenshots;
+                }
+            } else if (r.kind == "remote-desktop") {
+                if (g_rdLinks && d.t >= st.remoteDesktopMs) {
+                    for (auto& t : rdIdChanges(st.rdLastIds, r.data)) rdEvents.push_back(t);
+                    st.remoteDesktop = r.data;
                     st.remoteDesktopMs = d.t;
                 }
-                if (d.t >= st.healthMs) { st.health = r.data; st.healthMs = d.t; }
             } else if (r.kind == "thumb") {
                 if (d.t >= st.thumbMs) {
-                    if (st.thumb.size() != r.jpeg->size() ||
-                        memcmp(st.thumb.data(), r.jpeg->data(), r.jpeg->size()) != 0) {
-                        st.thumb.assign(r.jpeg->begin(), r.jpeg->end());
+                    if (st.thumb.size() != r.size || memcmp(st.thumb.data(), b, r.size) != 0) {
+                        st.thumb.assign(b, b + r.size);
                         ++st.thumbSeq;
                     }
                     st.thumbMs = d.t;
@@ -1149,13 +1242,16 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
             } else if (r.kind == "image") {
                 auto& slot = st.images[r.name];
                 if (d.t >= slot.atMs) {
-                    if (slot.jpeg.size() != r.jpeg->size() ||
-                        memcmp(slot.jpeg.data(), r.jpeg->data(), r.jpeg->size()) != 0) {
-                        slot.jpeg.assign(r.jpeg->begin(), r.jpeg->end());
+                    if (slot.jpeg.size() != r.size || memcmp(slot.jpeg.data(), b, r.size) != 0) {
+                        slot.jpeg.assign(b, b + r.size);
                         ++slot.seq;
                     }
                     slot.atMs = d.t;
                 }
+            } else if (r.kind != "event") {   // another kind: counted, never notified
+                auto& o = st.otherKinds[r.kind];
+                o.first = max(o.first, d.t);
+                ++o.second;
             } else {   // event
                 // LogLine.src carries the event type (restart/up/down/update/
                 // stop/alert). Only incidents bump the wall badge — recoveries
@@ -1190,10 +1286,12 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
     out.status = failed ? 507 : 200;
     out.body = {{"ok", !failed}, {"proto", proto::kProto}, {"spool", ing->spool},
                 {"seq", ing->have.contiguous()}, {"ahead", ing->have.aheadJson()}};
-    // Asks the venue for its remote desktop report only while links are shown.
-    if (g_rdLinks) out.body["remoteDesktop"] = true;
     if (!refused.empty()) out.body["refused"] = refused;
-    if (failed) out.body["error"] = "the server could not store every record";
+    if (failed) {   // the error shape (Proto.h) plus what did get stored
+        out.body["error"] = proto::kErrStorageFull;
+        out.body["message"] = "the server could not store every record (disk full or not writable)";
+        out.body["version"] = kAnchorboltVersion;
+    }
     out.rdEvents = std::move(rdEvents);
     return out;
 }
@@ -1239,6 +1337,7 @@ void flushAppRegistry(const fs::path& dataDir) {
         for (auto& [id, st] : g_apps) {
             if (st.lastSeenUnix == 0) continue;  // never reported
             reg[id] = {{"lastSeen", st.lastSeenUnix}, {"health", st.health},
+                       {"responding", st.responding}, {"screenshots", st.screenshots},
                        {"lastStop", st.lastStopUnix}};
             if (!st.remoteDesktop.empty() || !st.rdLastIds.empty())
                 reg[id]["remoteDesktop"] = {{"at", st.remoteDesktopMs}, {"tools", st.remoteDesktop},
@@ -1285,6 +1384,11 @@ void loadAppRegistry(const fs::path& dataDir) {
         st.hidden = hidden;
         st.health = e.value("health", Json::object());
         st.healthMs = st.aliveMs;
+        // The heartbeat header fields; a registry from before they were kept
+        // has them only inside health.
+        st.responding = jsafe::boolean(e, "responding", jsafe::boolean(st.health, "responding", true));
+        st.screenshots = jsafe::boolean(e, "screenshots",
+                                        jsafe::boolean(jsafe::object(st.health, "caps"), "screenshots", true));
         if (auto rd = e.find("remoteDesktop"); rd != e.end() && rd->is_object()) {
             // Tolerant like the rest: a wrong type reads as nothing.
             st.remoteDesktop = rdesk::sanitize(rd->contains("tools") ? (*rd)["tools"] : Json());
@@ -1570,7 +1674,7 @@ Json loadTenant(const fs::path& dataDir) {
 }
 
 // --- agent command channel (HTTP, Control.h) -----------------------------------
-// Venues poll POST /api/control/<id>; a command waits here in the app's outbox
+// Venues poll POST /api/v/<id>/control; a command waits here in the app's outbox
 // until a poll picks it up, and the dashboard's / fleet MCP's request blocks on
 // the venue's result. Delivery rules (see Control.h): resent to the same run
 // until acknowledged, never handed to another run.
@@ -1695,6 +1799,23 @@ struct AgentChannel {
 
     string newId() { return epoch + "-" + to_string(nextSeq++); }
 
+    // The command as it goes on the wire (docs/PROTOCOL.md): only the fields
+    // its action takes, never the caller's body as it came (a dashboard or
+    // MCP request may carry anything). "id" is added when it is queued.
+    //   restart, update, rollback, list_tools: {action}
+    //   reboot: {action, by}     call: {action, tool, args, reply?}
+    static Json wireCommand(const string& action, const Json& in) {
+        Json w = {{"action", action}};
+        if (action == "reboot") {
+            w["by"] = jsafe::str(in, "by");
+        } else if (action == "call") {
+            w["tool"] = jsafe::str(in, "tool");
+            w["args"] = jsafe::object(in, "args");
+            if (in.is_object() && in.contains("reply") && in["reply"].is_boolean()) w["reply"] = in["reply"];
+        }
+        return w;
+    }
+
     // Send a command to the app's venue and wait for its result. The one path
     // every command takes: actions outside --allow-commands stop here. Reboot
     // answers only after the venue stopped the app and ran the reboot command,
@@ -1716,8 +1837,8 @@ struct AgentChannel {
             lock_guard<mutex> lock(mutex_);
             Entry e;
             e.id = id = newId();
-            cmd["id"] = id;
-            e.cmd = std::move(cmd);
+            e.cmd = wireCommand(action, cmd);
+            e.cmd["id"] = id;
             e.action = action;
             e.expires = chrono::steady_clock::now() + chrono::seconds(timeoutSec);
             e.prom = prom;
@@ -1770,7 +1891,7 @@ struct AgentChannel {
                     jsafe::str(last.cmd, "tool") == "tc_mouse_move" &&
                     jsafe::object(last.cmd, "args").value("button", Json()) ==
                         (args.is_object() ? args.value("button", Json()) : Json())) {
-                    last.cmd["args"] = args;
+                    last.cmd["args"] = args.is_object() ? args : Json::object();
                     last.expires = now + chrono::seconds(kInputExpireSec);
                     continue;
                 }
@@ -1787,8 +1908,9 @@ struct AgentChannel {
             Entry e;
             e.id = newId();
             e.action = "call";
-            e.cmd = Json{{"id", e.id}, {"action", "call"}, {"tool", tool}, {"args", args},
-                         {"reply", false}};
+            // The same whitelist as every command (wireCommand).
+            e.cmd = wireCommand("call", Json{{"tool", tool}, {"args", args}, {"reply", false}});
+            e.cmd["id"] = e.id;
             e.expires = now + chrono::seconds(kInputExpireSec);
             box.push_back(std::move(e));
         }
@@ -1816,8 +1938,9 @@ struct AgentChannel {
     // One venue request (control poll or live frame): settle its acks and
     // results, answer commands handed to an earlier run, and return the
     // commands for this run. uptimeSec = the venue machine's uptime (-1 = not
-    // sent); agent = its version ("" = not sent); closing = the venue's last
-    // request before it exits (nothing is handed to it).
+    // sent); agent = its AnchorBolt version (the control request's
+    // "version"; "" = not sent); closing = the venue's last request before it
+    // exits (nothing is handed to it).
     Json poll(const string& appId, const string& run, int64_t uptimeSec, const string& agent,
               const vector<string>& acks, const Json& results, bool closing) {
         vector<pair<shared_ptr<promise<Json>>, Json>> answers;   // set outside the lock
@@ -1915,7 +2038,7 @@ struct AgentChannel {
 AgentChannel g_agents;
 
 // --- 6-digit code brute-force guard -------------------------------------------
-// Codes are only a million-wide space, so redemption endpoints (/api/pair,
+// Codes are only a million-wide space, so redemption endpoints (/api/v/pair,
 // /api/login/code) throttle globally: >=10 failures inside a 10-minute window
 // locks ALL redemption with 429 until the window cools. In-memory only — a
 // restart clears it, which is fine (an attacker gains nothing from a bounce).
@@ -2137,6 +2260,35 @@ void pruneData(const fs::path& dataDir, int keepDays) {
         }
         packDailyFiles(appDir.path(), packBefore, packed);
         removed += thinJpegs(appDir.path() / "thumbs", hourlyBefore, dropStamp);
+        // Records of kinds this server does not know (other/<kind>/
+        // <stamp>-<seq>.bin): past keepDays they go, and only the newest
+        // kMaxOtherFilesPerKind of a kind stay.
+        for (auto& k : fs::directory_iterator(appDir.path() / "other", e2)) {
+            if (!k.is_directory(e2)) continue;
+            vector<string> names;
+            for (auto& f : fs::directory_iterator(k.path(), e2)) {
+                string n = f.path().filename().string();
+                if (n.size() > 20 && n.compare(n.size() - 4, 4, ".bin") == 0) names.push_back(n);
+            }
+            sort(names.begin(), names.end());
+            for (size_t i = 0; i < names.size(); ++i) {
+                bool tooMany = names.size() - i > kMaxOtherFilesPerKind;
+                if (!tooMany && (dropStamp.empty() || names[i].substr(0, 15) >= dropStamp)) continue;
+                error_code e3;
+                if (fs::remove(k.path() / names[i], e3)) ++removed;
+            }
+            // A kind with nothing left: its dir goes, and so does its slot
+            // (kMaxOtherKindsPerApp). Under g_appsMutex, which the ingest's
+            // cap check takes too. A write racing this (the ingest made the
+            // dir just before it went) fails and is answered 507, and the
+            // venue sends the record again, so nothing is lost.
+            lock_guard<mutex> lock(g_appsMutex);
+            error_code e3;
+            if (fs::is_empty(k.path(), e3) && !e3 && fs::remove(k.path(), e3)) {
+                auto it = g_apps.find(appDir.path().filename().string());
+                if (it != g_apps.end()) it->second.otherKinds.erase(k.path().filename().string());
+            }
+        }
         for (auto& e : fs::directory_iterator(appDir.path() / "images", e2)) {
             if (e.is_directory(e2)) removed += thinJpegs(e.path(), hourlyBefore, dropStamp);
         }
@@ -2153,13 +2305,7 @@ void pruneData(const fs::path& dataDir, int keepDays) {
 }
 
 // App ids become directory names — restrict to a safe charset.
-bool validAppId(const string& id) {
-    if (id.empty() || id.size() > 64) return false;
-    for (char c : id) {
-        if (!isalnum((unsigned char)c) && c != '-' && c != '_' && c != '.') return false;
-    }
-    return id != "." && id != "..";
-}
+bool validAppId(const string& id) { return proto::validId(id); }
 
 // Cookie attributes. Secure is added when the request reached us over HTTPS
 // (a reverse proxy says so with X-Forwarded-Proto); plain-http LAN use keeps
@@ -2283,6 +2429,43 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
 string dumpSafeS(const Json& j) {
     return j.dump(-1, ' ', false, Json::error_handler_t::replace);
 }
+
+// --- venue endpoint replies (/api/v/, Proto.h, docs/PROTOCOL.md) ----------------
+// Every reply there is JSON with "proto"; an error is {ok:false, error,
+// message, proto, version}, plus any fields in `extra`.
+void venueError(httplib::Response& res, int status, const string& code, const string& message,
+                const Json& extra = Json()) {
+    Json j = {{"ok", false}, {"error", code}, {"message", message},
+              {"proto", proto::kProto}, {"version", kAnchorboltVersion}};
+    if (extra.is_object())
+        for (auto& [k, v] : extra.items()) j[k] = v;
+    res.status = status;
+    res.set_content(dumpSafeS(j), "application/json");
+}
+
+// The error code for a status that came without our JSON (httplib's own 413
+// or 415, an exception's 500, an unknown /api/v/ path).
+const char* venueErrorCode(int status) {
+    switch (status) {
+    case 401: return proto::kErrUnauthorized;
+    case 404: return proto::kErrNotFound;
+    case 413: return proto::kErrTooLarge;
+    case 415: return proto::kErrMediaType;
+    case 429: return proto::kErrRateLimited;
+    case 507: return proto::kErrStorageFull;
+    default:  return status >= 500 ? proto::kErrServerError : proto::kErrBadRequest;
+    }
+}
+
+// The request's Content-Type is `want` (parameters allowed); else a 415.
+bool venueContentType(const httplib::Request& req, httplib::Response& res, const char* want) {
+    string ct = req.get_header_value("Content-Type");
+    for (char& c : ct) c = (char)tolower((unsigned char)c);
+    size_t n = strlen(want);
+    if (ct.compare(0, n, want) == 0 && (ct.size() == n || ct[n] == ';' || ct[n] == ' ')) return true;
+    venueError(res, 415, proto::kErrMediaType, string("Content-Type: ") + want + " required");
+    return false;
+}
 // --- fleet MCP server ---------------------------------------------------------
 // POST /mcp: the fleet server is itself an MCP server (same JSON-RPC-over-
 // HTTP transport as TrussC apps), so an AI assistant can investigate "the
@@ -2312,15 +2495,15 @@ Json mcpImage(const vector<unsigned char>& jpg, const Json& meta) {
         Json{{"type", "text"}, {"text", meta.dump()}}})}};
 }
 
-// A venue started with --no-screenshots advertises caps.screenshots=false in
-// its heartbeat (no key yet = images allowed). The venue
+// A venue started with --no-screenshots says screenshots=false in its
+// heartbeat records' header (no heartbeat yet = images allowed). The venue
 // enforces the refusal itself; the server only uses this to answer clearly
 // instead of relaying a request that will be refused, and to skip stored images.
 const char* const kNoScreenshotsMsg =
     "this app does not send screenshots (--no-screenshots at the venue)";
 
 bool sendsNoImages(const AppState& st) {
-    return !jsafe::boolean(jsafe::object(st.health, "caps"), "screenshots", true);
+    return !st.screenshots;
 }
 
 bool appSendsNoImages(const string& id) {
@@ -6410,11 +6593,33 @@ int cmdServe(const vector<string>& args) {
     svr.set_post_routing_handler([](const httplib::Request& req, httplib::Response& res) {
         if (!res.has_header("Connection")) {
             bool keep = false;
-            for (const char* p : {"/api/liveframe/", "/api/live/", "/api/input/", "/api/control/"})
+            for (const char* p : {"/api/live/", "/api/input/"})
                 keep = keep || req.path.rfind(p, 0) == 0;
+            // /api/v/<app>/live and /api/v/<app>/control
+            if (req.path.rfind(proto::kPrefix, 0) == 0) {
+                auto ends = [&](const char* sfx) {
+                    size_t n = strlen(sfx);
+                    return req.path.size() > n && req.path.compare(req.path.size() - n, n, sfx) == 0;
+                };
+                keep = keep || ends("/live") || ends("/control");
+            }
             if (!keep) res.set_header("Connection", "close");
         }
         if (res.get_header_value("Connection") == "close") res.headers.erase("Keep-Alive");
+    });
+    // Every reply on a venue endpoint is JSON (Proto.h): a status that comes
+    // without our JSON body (httplib's own 413 for a body over the payload
+    // cap, 415, 400 for a request it cannot parse, a 404 for an unknown
+    // /api/v/ path, a 500 from an exception) gets the error shape here.
+    svr.set_error_handler([](const httplib::Request& req, httplib::Response& res) {
+        if (req.path.rfind(proto::kPrefix, 0) != 0) return httplib::Server::HandlerResponse::Unhandled;
+        if (res.get_header_value("Content-Type") == "application/json" && !res.body.empty())
+            return httplib::Server::HandlerResponse::Unhandled;
+        string msg = res.status == 413 ? "request body over the " + to_string(kMaxPayloadBytes) + " byte limit"
+                   : res.status == 404 ? "no such venue endpoint: " + req.path
+                   : "HTTP " + to_string(res.status) + (res.body.empty() ? string() : ": " + res.body.substr(0, 200));
+        venueError(res, res.status, venueErrorCode(res.status), msg);
+        return httplib::Server::HandlerResponse::Handled;
     });
 
     // Login: token in, HttpOnly cookie out. The dashboard shows an overlay
@@ -6974,39 +7179,6 @@ int cmdServe(const vector<string>& args) {
 
     // ---- code redemption (NO auth — the code itself is the credential) -------
 
-    // Venue pairing: redeem the code, mint an agent token for its app, hand
-    // both back. `anchorbolt start --pair` calls this before it does anything.
-    svr.Post("/api/pair", [dataDir, parseBody](const httplib::Request& req, httplib::Response& res) {
-        if (codeGuardBlocked()) { res.status = 429; res.set_content("too many attempts, try later", "text/plain"); return; }
-        Json body;
-        if (!parseBody(req, res, body)) return;
-        auto redeemed = token::redeemCode(dataDir.string(), jsafe::str(body, "code"));
-        if (!redeemed || redeemed->first != "pair") {
-            codeGuardFail();
-            res.status = 401;
-            res.set_content("invalid or expired code", "text/plain");
-            return;
-        }
-        string app = redeemed->second;
-        string tok = token::mintAgent(dataDir.string(), app);
-        if (tok.empty()) { res.status = 500; res.set_content("could not mint token", "text/plain"); return; }
-        logNotice("anchorbolt") << "paired app '" << app << "' via code";
-        res.set_content(dumpSafeS(Json({{"app", app}, {"token", tok}})), "application/json");
-    });
-
-    // Token -> id: an app started with only its agent token (no client-side
-    // id) resolves its server-assigned id here once, then caches it. The token
-    // is the credential; a bad one just 401s.
-    svr.Post("/api/whoami", [dataDir](const httplib::Request& req, httplib::Response& res) {
-        string h = req.get_header_value("Authorization");
-        const string prefix = "Bearer ";
-        auto id = (h.rfind(prefix, 0) == 0)
-                      ? token::resolveAgent(dataDir.string(), h.substr(prefix.size()))
-                      : nullopt;
-        if (!id) { res.status = 401; res.set_content("invalid token", "text/plain"); return; }
-        res.set_content(dumpSafeS(Json({{"app", *id}})), "application/json");
-    });
-
     // Operator login by code: redeem, mint a SESSION token (os-...), set the
     // same abtoken cookie. The session resolves back to the operator on every
     // request, so revoking the operator kills the session automatically.
@@ -7073,22 +7245,18 @@ int cmdServe(const vector<string>& args) {
         res.set_content(kNotifyHelpHtml, "text/html");
     });
 
+    // ---- venue endpoints (/api/v/, docs/PROTOCOL.md) ----------------------------
     // Every venue request says proto 0 and its AnchorBolt version (Proto.h):
-    // a JSON body in "proto" / "version", a raw JPEG body in the
-    // X-Anchorbolt-Proto / -Version headers. Anything else — another version,
-    // another protocol, or a request that says neither — is refused with 400
-    // and a body that names both versions; the server log says it once per
-    // app and venue version. True = refused (the reply is set).
+    // a JSON body in "proto" / "version", a framed body (Frames.h) in its
+    // first item's header. Anything else (another version, another protocol,
+    // or a request that says neither) is refused with 400 version_mismatch
+    // and a message that names both versions; the server log says it once
+    // per app and venue version. True = refused (the reply is set).
     auto protoRefused = [](const httplib::Request& req, httplib::Response& res, const string& id,
-                           const Json* body) {
+                           const Json& said) {
         string p, v;
-        if (body) {
-            if (body->contains("proto")) p = (*body)["proto"].dump();
-            v = jsafe::str(*body, "version");
-        } else {
-            p = req.get_header_value(proto::kHdrProto);
-            v = req.get_header_value(proto::kHdrVersion);
-        }
+        if (said.is_object() && said.contains("proto")) p = said["proto"].dump();
+        v = jsafe::str(said, "version");
         if (p == to_string(proto::kProto) && v == kAnchorboltVersion) return false;
         if (p.size() > 32) p = p.substr(0, 32);
         if (v.size() > 32) v = v.substr(0, 32);
@@ -7105,94 +7273,142 @@ int cmdServe(const vector<string>& args) {
         }
         string text = proto::mismatchText(p, v);
         if (first)
-            logWarning("anchorbolt") << "'" << id << "' sent " << req.path << ": " << text.substr(0, text.size() - 1);
+            logWarning("anchorbolt") << "'" << id << "' sent " << req.path << ": " << text;
         if (nowFull)
             logWarning("anchorbolt") << "version mismatches from " << kMaxWarned
                                      << " app / version pairs logged; further ones are answered 400 "
                                         "but not logged until serve restarts";
-        res.status = 400;
-        res.set_content(text, "text/plain");
+        venueError(res, 400, proto::kErrVersionMismatch, text);
         return true;
     };
 
-    // Agent push: heartbeats and events as a batch of records (Records.h).
-    svr.Post(R"(/api/records/([^/]+))", [dataDir, authOk, protoRefused](const httplib::Request& req, httplib::Response& res) {
+    // The checks every per-app venue endpoint starts with: the app id, the
+    // agent token, the content type. True = refused (the reply is set).
+    auto venueRefused = [authOk](const httplib::Request& req, httplib::Response& res,
+                                 const string& id, const char* contentType) {
+        if (!validAppId(id)) {
+            venueError(res, 400, proto::kErrBadRequest, "invalid app id");
+            return true;
+        }
+        if (!authOk(req, id)) {
+            venueError(res, 401, proto::kErrUnauthorized,
+                       "unauthorized: the agent token is not valid for app '" + id + "'");
+            return true;
+        }
+        return !venueContentType(req, res, contentType);
+    };
+
+    // A JSON body: an object, else 400 bad_request. True = refused.
+    auto jsonRefused = [](const httplib::Request& req, httplib::Response& res, Json& body) {
+        body = Json::parse(req.body, nullptr, false);
+        if (body.is_object()) return false;
+        venueError(res, 400, proto::kErrBadRequest, "invalid JSON (an object expected)");
+        return true;
+    };
+
+    // Venue pairing: redeem the code, mint an agent token for its app, hand
+    // both back. `anchorbolt start --pair` calls this before it does anything.
+    // A request of another version is refused before the code is looked at,
+    // so the code is not used up.
+    svr.Post("/api/v/pair", [dataDir, protoRefused, jsonRefused](const httplib::Request& req, httplib::Response& res) {
+        if (codeGuardBlocked()) {
+            venueError(res, 429, proto::kErrRateLimited, "too many attempts, try later");
+            return;
+        }
+        if (!venueContentType(req, res, "application/json")) return;
+        Json body;
+        if (jsonRefused(req, res, body)) return;
+        if (protoRefused(req, res, "(pairing)", body)) return;
+        auto redeemed = token::redeemCode(dataDir.string(), jsafe::str(body, "code"));
+        if (!redeemed || redeemed->first != "pair") {
+            codeGuardFail();
+            venueError(res, 401, proto::kErrUnauthorized, "invalid or expired code");
+            return;
+        }
+        string app = redeemed->second;
+        string tok = token::mintAgent(dataDir.string(), app);
+        if (tok.empty()) { venueError(res, 500, proto::kErrServerError, "could not mint token"); return; }
+        logNotice("anchorbolt") << "paired app '" << app << "' via code";
+        res.set_content(dumpSafeS(Json({{"ok", true}, {"proto", proto::kProto}, {"app", app}, {"token", tok}})),
+                        "application/json");
+    });
+
+    // Token -> id: an app started with only its agent token (no client-side
+    // id) resolves its server-assigned id here once, then caches it. The token
+    // is the credential; a bad one gets 401 unauthorized.
+    svr.Post("/api/v/whoami", [dataDir, protoRefused, jsonRefused](const httplib::Request& req, httplib::Response& res) {
+        if (!venueContentType(req, res, "application/json")) return;
+        Json body;
+        if (jsonRefused(req, res, body)) return;
+        if (protoRefused(req, res, "(whoami)", body)) return;
+        string h = req.get_header_value("Authorization");
+        const string prefix = "Bearer ";
+        auto id = (h.rfind(prefix, 0) == 0)
+                      ? token::resolveAgent(dataDir.string(), h.substr(prefix.size()))
+                      : nullopt;
+        if (!id) { venueError(res, 401, proto::kErrUnauthorized, "invalid token"); return; }
+        res.set_content(dumpSafeS(Json({{"ok", true}, {"proto", proto::kProto}, {"app", *id}})),
+                        "application/json");
+    });
+
+    // Venue push: records (Records.h), framed (Frames.h). Item 0 is the batch
+    // header; every later item is one record, JSON or JPEG or opaque bytes by
+    // its kind. JSON records and images share one request.
+    svr.Post(R"(/api/v/([^/]+)/records)", [dataDir, venueRefused, protoRefused](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
-        if (!validAppId(id)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
-        if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
-        if (!requireJson(req, res)) return;
-        Json body = Json::parse(req.body, nullptr, false);
-        if (!body.is_object()) { res.status = 400; res.set_content("invalid JSON", "text/plain"); return; }
-        if (protoRefused(req, res, id, &body)) return;
-        string spool = jsafe::str(body, "spool");
-        int64_t sentAt = jsafe::i64(body, "sentAt");
-        if (spool.empty() || spool.size() > 64 || sentAt <= 0) {
-            res.status = 400;
-            res.set_content("records need spool and sentAt", "text/plain");
+        if (venueRefused(req, res, id, frames::kContentType)) return;
+        vector<frames::Item> items;
+        string err;
+        // At most the batch header and kMaxBatchRecords records: parsing
+        // stops at the first item past that (no huge item list in memory).
+        bool tooMany = false;
+        if (!frames::parse(req.body, items, err, 1 + records::kMaxBatchRecords, &tooMany)) {
+            if (tooMany)
+                venueError(res, 413, proto::kErrTooLarge,
+                           "more than " + to_string(records::kMaxBatchRecords) + " records in one request");
+            else
+                venueError(res, 400, proto::kErrBadRequest, "malformed frames: " + err);
+            return;
+        }
+        if (protoRefused(req, res, id, items[0].header)) return;
+        const Json& bh = items[0].header;
+        string spool = jsafe::str(bh, "spool");
+        int64_t sentAt = jsafe::i64(bh, "sentAt");
+        if (items[0].size != 0 || spool.empty() || spool.size() > 64 || sentAt <= 0) {
+            venueError(res, 400, proto::kErrBadRequest,
+                       "the batch header needs spool (1-64 chars) and sentAt, and no body");
             return;
         }
         vector<InRecord> recs;
-        for (auto& r : jsafe::array(body, "records")) {
+        recs.reserve(items.size() - 1);
+        for (size_t i = 1; i < items.size(); ++i) {
+            const frames::Item& it = items[i];
             InRecord in;
-            in.seq = jsafe::u64(r, "seq");
-            in.atMs = jsafe::i64(r, "at");
-            in.kind = jsafe::str(r, "kind");
-            if (r.is_object() && r.contains("data")) in.data = r["data"];
+            in.seq = jsafe::u64(it.header, "seq");
+            in.atMs = jsafe::i64(it.header, "at");
+            in.kind = jsafe::str(it.header, "kind");
             if (in.seq == 0 || in.atMs <= 0) continue;   // malformed: nothing to settle
-            if (in.kind == "thumb" || in.kind == "image") in.kind += " (needs its own request)";
+            auto bodyJson = [&] { return Json::parse(it.body, it.body + it.size, nullptr, false); };
+            if (in.kind == "heartbeat") {
+                in.data = bodyJson();
+                in.responding = jsafe::boolean(it.header, "responding", true);
+                in.screenshots = jsafe::boolean(it.header, "screenshots", true);
+            } else if (in.kind == "event") {
+                Json b = bodyJson();
+                in.data = {{"event", jsafe::str(it.header, "event", "alert")}, {"text", jsafe::str(b, "text")}};
+            } else if (in.kind == "remote-desktop") {
+                in.data = bodyJson();
+            } else {   // thumb, image and kinds this server does not know: bytes
+                in.name = jsafe::str(it.header, "name");
+                in.bytes = it.body;
+                in.size = it.size;
+            }
             recs.push_back(std::move(in));
         }
-        IngestReply r = ingestRecords(dataDir, id, spool, jsafe::u64(body, "from"), sentAt, recs);
+        IngestReply r = ingestRecords(dataDir, id, spool, jsafe::u64(bh, "from"), sentAt, recs);
         for (auto& t : r.rdEvents) serveEvent(dataDir, id, "remote-desktop", t);
         res.status = r.status;
         res.set_content(dumpSafeS(r.body), "application/json");
-    });
-
-    // Agent push: one thumbnail (kind "thumb") or named status image (kind
-    // "image") as raw JPEG bytes (no base64 on the wire); the record fields
-    // ride in the X-Anchorbolt-* headers.
-    auto imageRecord = [dataDir, protoRefused](const httplib::Request& req, httplib::Response& res,
-                                           const string& id, const string& kind, const string& name) {
-        auto hdrU64 = [&](const char* h) -> uint64_t {
-            try { return stoull(req.get_header_value(h)); } catch (...) { return 0; }
-        };
-        if (protoRefused(req, res, id, nullptr)) return;
-        string spool = req.get_header_value(records::kHdrSpool);
-        int64_t sentAt = (int64_t)hdrU64(records::kHdrSentAt);
-        InRecord in;
-        in.seq = hdrU64(records::kHdrSeq);
-        in.atMs = (int64_t)hdrU64(records::kHdrAt);
-        in.kind = kind;
-        in.name = name;
-        in.jpeg = &req.body;
-        if (spool.empty() || spool.size() > 64 || sentAt <= 0 || in.seq == 0 || in.atMs <= 0) {
-            res.status = 400;
-            res.set_content("image records need the spool, seq, at and sent-at headers", "text/plain");
-            return;
-        }
-        vector<InRecord> recs{std::move(in)};
-        IngestReply r = ingestRecords(dataDir, id, spool, hdrU64(records::kHdrFrom), sentAt, recs);
-        res.status = r.status;
-        res.set_content(dumpSafeS(r.body), "application/json");
-    };
-
-    svr.Post(R"(/api/thumb/([^/]+))", [authOk, imageRecord](const httplib::Request& req, httplib::Response& res) {
-        string id = req.matches[1];
-        if (!validAppId(id)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
-        if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
-        imageRecord(req, res, id, "thumb", "");
-    });
-
-    svr.Post(R"(/api/image/([^/]+)/([^/]+))", [authOk, imageRecord](const httplib::Request& req, httplib::Response& res) {
-        string id = req.matches[1];
-        string name = req.matches[2];
-        if (!validAppId(id) || !validAppId(name)) {
-            res.status = 400;
-            res.set_content("invalid app or image id", "text/plain");
-            return;
-        }
-        if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
-        imageRecord(req, res, id, "image", name);
     });
 
     svr.Get(R"(/api/image/([^/]+)/([^/]+))", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
@@ -7209,11 +7425,11 @@ int cmdServe(const vector<string>& args) {
         res.set_content((const char*)img->second.jpeg.data(), img->second.jpeg.size(), "image/jpeg");
     });
 
-    // Agent push: forwarded log lines (app log + supervisor events). Arrives
+    // Venue push: forwarded log lines (app log + supervisor events). Arrives
     // even while the app itself is down — the supervisor keeps reporting.
-    // A batch claims a byte range of one local daily file: {src, file, start,
-    // end, lines}. The agent freezes an unconfirmed batch and resends it
-    // verbatim (at-least-once).
+    // A batch claims a byte range of one local daily file, ending at "end":
+    // {proto, version, src, file, end, lines, prev, reset?}. The venue
+    // freezes an unconfirmed batch and resends it verbatim (at-least-once).
     //
     // Batches are chained: "prev" is the position the agent
     // believes we hold — (file, end) of the last batch we accepted, null if it
@@ -7222,24 +7438,19 @@ int cmdServe(const vector<string>& args) {
     // and the agent resumes from there (rewinding when we lost data, e.g. a
     // data dir restored from an older copy). A batch ending exactly at our
     // position is the resend of one whose reply got lost: confirmed, not
-    // appended. Replies are JSON {ok, pos, durable}. A failed append is
-    // answered 507 and nothing advances, so it is retried instead of being
-    // acknowledged and lost.
-    svr.Post(R"(/api/log/([^/]+))", [dataDir, authOk, protoRefused](const httplib::Request& req, httplib::Response& res) {
+    // appended. Replies are JSON {ok, proto, pos}; a different position is
+    // the error log_moved (409) with our "pos". A failed append is answered
+    // 507 storage_full and nothing advances, so it is retried instead of
+    // being acknowledged and lost.
+    svr.Post(R"(/api/v/([^/]+)/log)", [dataDir, venueRefused, protoRefused, jsonRefused](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
-        if (!validAppId(id)) { res.status = 400; return; }
-        if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
-        if (!requireJson(req, res)) return;
-        Json body = Json::parse(req.body, nullptr, false);
-        if (!body.is_object()) {
-            res.status = 400;
-            return;
-        }
-        if (protoRefused(req, res, id, &body)) return;
+        if (venueRefused(req, res, id, "application/json")) return;
+        Json body;
+        if (jsonRefused(req, res, body)) return;
+        if (protoRefused(req, res, id, body)) return;
         string src = jsafe::str(body, "src", "app");
         if (src != "app" && src != "sup") {
-            res.status = 400;
-            res.set_content("unknown log source", "text/plain");
+            venueError(res, 400, proto::kErrUnknownLogSrc, "unknown log source (app or sup)");
             return;
         }
         string bfile = jsafe::str(body, "file");
@@ -7255,10 +7466,7 @@ int cmdServe(const vector<string>& args) {
             return p ? Json{{"file", p->first}, {"end", p->second}} : Json();
         };
         auto reply = [&](const pair<string, int64_t>* p) {
-            Json pos = posJson(p);
-            // durable is reserved for "covered by backup"; for now the append
-            // itself (fsynced) is the durable point.
-            res.set_content(dumpSafeS(Json{{"ok", true}, {"pos", pos}, {"durable", pos}}),
+            res.set_content(dumpSafeS(Json{{"ok", true}, {"proto", proto::kProto}, {"pos", posJson(p)}}),
                             "application/json");
         };
 
@@ -7274,9 +7482,9 @@ int cmdServe(const vector<string>& args) {
                 reply(stored);   // resend of the last accepted batch
                 return;
             }
-            res.status = 409;
-            res.set_content(dumpSafeS(Json{{"ok", false}, {"pos", posJson(stored)}}),
-                            "application/json");
+            venueError(res, 409, proto::kErrLogMoved,
+                       "the server holds this log source at another position; continue from pos",
+                       Json{{"pos", posJson(stored)}});
             return;
         }
 
@@ -7312,9 +7520,8 @@ int cmdServe(const vector<string>& args) {
                                            << logPath.string() << " (disk full or not writable);"
                                            << " the agent keeps it and retries";
                 }
-                res.status = 507;
-                res.set_content(dumpSafeS(Json{{"ok", false}, {"error", "log append failed on the server"}}),
-                                "application/json");
+                venueError(res, 507, proto::kErrStorageFull,
+                           "log append failed on the server (disk full or not writable)");
                 return;
             }
             ing->files.sizes[logPath.filename().string()] = end;
@@ -7607,6 +7814,13 @@ int cmdServe(const vector<string>& args) {
                             {"clockSkewSec", abs(st.clockSkewSec) >= 30 ? st.clockSkewSec : 0}});
             if (descs.contains(id)) list.back()["description"] = descs[id];
             if (g_rdLinks) list.back()["remoteDesktop"] = st.remoteDesktop;
+            // Records of kinds this server does not know (the dashboard
+            // ignores them): kind -> {atMs, count}.
+            if (!st.otherKinds.empty()) {
+                Json u = Json::object();
+                for (auto& [k, v] : st.otherKinds) u[k] = {{"atMs", v.first}, {"count", v.second}};
+                list.back()["unknown"] = u;
+            }
         }
         res.set_content(list.dump(), "application/json");
     });
@@ -7995,17 +8209,18 @@ int cmdServe(const vector<string>& args) {
     });
 
     // What every venue request (control poll, live frame) gets back: the
-    // commands for its run, whether to stream live (and how), and how soon to
-    // poll again (fast while an operator has the app's detail view open).
+    // commands for its run, whether to stream live (and how), how soon to
+    // poll again (fast while an operator has the app's detail view open), and
+    // what else the server wants from the venue.
     //
     // live.maxWidth caps the frame width: --live-max-width, or the smallest
     // width a watching browser asked for. Within it the venue picks its own
-    // step by its uplink. width/quality: a fixed setting the venue does not
-    // read (kept on the wire as it is). fps is the most a venue sends, 30
-    // (its mode's step may cap it lower). mode is the app's live mode
-    // (liveModeNow); maxWidthSet (--live-max-width given) and serverMaxWidth
-    // (its value, without the browsers' w) are for detail, which is held to
-    // neither serve's default cap nor the browsers' w.
+    // step by its uplink, at most control::kLiveMaxFps frames a second. mode
+    // is the app's live mode (liveModeNow); maxWidthSet (--live-max-width
+    // given) and serverMaxWidth (its value, without the browsers' w) are for
+    // detail, which is held to neither serve's default cap nor the browsers'
+    // w. want.remoteDesktop: send the remote desktop report (only while the
+    // dashboard shows the links).
     auto venueReply = [](const string& id, Json cmds) {
         bool live = false, watched = false;
         int maxWidth = g_liveMaxWidth;
@@ -8014,7 +8229,6 @@ int cmdServe(const vector<string>& args) {
         double fx = 0, fy = 0;
         int fw = 0;
         bool liveAllowed = commandAllowed("live_start") && !appSendsNoImages(id);
-        const int fps = 30;
         {
             lock_guard<mutex> lock(g_appsMutex);
             auto it = g_apps.find(id);
@@ -8031,11 +8245,12 @@ int cmdServe(const vector<string>& args) {
                 if (focus) { fx = focus->x; fy = focus->y; fw = focus->w; }
             }
         }
+        Json want = Json::object();
+        if (g_rdLinks) want["remoteDesktop"] = true;
         Json r = {{"proto", proto::kProto}, {"cmds", std::move(cmds)}, {"live", nullptr},
-                  {"pollMs", watched ? control::kFastPollMs : control::kIdlePollMs}};
+                  {"pollMs", watched ? control::kFastPollMs : control::kIdlePollMs}, {"want", want}};
         if (live) {
-            r["live"] = {{"fps", fps}, {"width", min(960, maxWidth)}, {"quality", 60},
-                         {"maxWidth", maxWidth}, {"mode", mode}, {"maxWidthSet", g_liveMaxWidthSet},
+            r["live"] = {{"maxWidth", maxWidth}, {"mode", mode}, {"maxWidthSet", g_liveMaxWidthSet},
                          {"serverMaxWidth", g_liveMaxWidth}};
             // A browser's mouse over the frame: the venue adds a crop there.
             // w: that browser's shown width (device px), when it said one.
@@ -8047,22 +8262,28 @@ int cmdServe(const vector<string>& args) {
         return r;
     };
 
+    // Live frames arrived from this app within the last 2 s (the control
+    // poll keeps its connection then).
+    auto liveFramesRecent = [](const string& id) {
+        lock_guard<mutex> lock(g_appsMutex);
+        auto it = g_apps.find(id);
+        return it != g_apps.end() && it->second.liveAt != chrono::steady_clock::time_point{} &&
+               chrono::steady_clock::now() - it->second.liveAt < chrono::seconds(2);
+    };
+
     // Venue -> server: the command channel poll (Control.h). Carries the
     // acknowledgements and results of earlier commands; the reply carries the
     // commands for this run.
-    svr.Post(R"(/api/control/([^/]+))", [authOk, venueReply, protoRefused](const httplib::Request& req, httplib::Response& res) {
+    svr.Post(R"(/api/v/([^/]+)/control)", [venueReply, venueRefused, protoRefused, jsonRefused,
+                                           liveFramesRecent](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
-        if (!validAppId(id)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
-        if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
-        if (!requireJson(req, res)) return;
-        Json body = Json::parse(req.body, nullptr, false);
-        if (!body.is_object()) { res.status = 400; res.set_content("invalid JSON", "text/plain"); return; }
-        if (protoRefused(req, res, id, &body)) return;
+        if (venueRefused(req, res, id, "application/json")) return;
+        Json body;
+        if (jsonRefused(req, res, body)) return;
+        if (protoRefused(req, res, id, body)) return;
         string run = jsafe::str(body, "run");
-        string agent = jsafe::str(body, "agent");
-        if (run.empty() || run.size() > 64 || agent.size() > 32) {
-            res.status = 400;
-            res.set_content("control requests need a run id", "text/plain");
+        if (run.empty() || run.size() > 64) {
+            venueError(res, 400, proto::kErrBadRequest, "control requests need a run id (1-64 chars)");
             return;
         }
         vector<string> acks;
@@ -8074,7 +8295,8 @@ int cmdServe(const vector<string>& args) {
             if (v.is_object() && results.size() < 64) results.push_back(v);
         }
         int64_t uptime = body.contains("uptime") ? jsafe::i64(body, "uptime", -1) : -1;
-        Json cmds = g_agents.poll(id, run, uptime, agent, acks, results,
+        // The version passed the check above; kept for the dashboard.
+        Json cmds = g_agents.poll(id, run, uptime, jsafe::str(body, "version"), acks, results,
                                   jsafe::boolean(body, "closing"));
         Json reply = venueReply(id, std::move(cmds));
         // Keep the connection only while the venue polls fast (Control.h:
@@ -8082,97 +8304,104 @@ int cmdServe(const vector<string>& args) {
         // would hold a worker for the whole keep-alive timeout for nothing.
         bool fast = !jsafe::object(reply, "live").empty() || !jsafe::array(reply, "cmds").empty() ||
                     jsafe::i64(reply, "pollMs", control::kIdlePollMs) < control::kIdlePollMs ||
-                    jsafe::boolean(jsafe::object(body, "live"), "on") || !acks.empty() ||
-                    !results.empty() || g_agents.pollsFast(id);
+                    liveFramesRecent(id) || !acks.empty() || !results.empty() || g_agents.pollsFast(id);
         if (!fast) res.set_header("Connection", "close");
         res.set_content(dumpSafeS(reply), "application/json");
     });
 
-    // Venue -> server: one live frame as raw JPEG, plus its full-resolution
-    // crop after it while a browser's mouse is over the frame (kHdrCrop; the
-    // crop is kept with that frame only). The reply is the same as a control
-    // poll's, so input lands with the next frame.
-    svr.Post(R"(/api/liveframe/([^/]+))", [authOk, venueReply, protoRefused](const httplib::Request& req, httplib::Response& res) {
+    // Venue -> server: one live frame, framed (Frames.h): the batch header
+    // {proto, version, run, uptime, ack}, the frame {frame, at, step,
+    // window?} with its JPEG, and while a browser's mouse is over the frame
+    // the full-resolution crop {crop:{x,y,w,h,sourceWidth,sourceHeight}}
+    // with its JPEG (kept with that frame only). The reply is the same as a
+    // control poll's, so input lands with the next frame.
+    svr.Post(R"(/api/v/([^/]+)/live)", [venueReply, venueRefused, protoRefused](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
-        if (!validAppId(id)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
-        if (!authOk(req, id)) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
-        if (protoRefused(req, res, id, nullptr)) return;
-        string run = req.get_header_value(control::kHdrRun);
-        if (run.empty() || run.size() > 64) {
-            res.status = 400;
-            res.set_content("live frames need a run id", "text/plain");
+        if (venueRefused(req, res, id, frames::kContentType)) return;
+        vector<frames::Item> items;
+        string err;
+        if (!frames::parse(req.body, items, err, 3)) {
+            venueError(res, 400, proto::kErrBadRequest, "malformed frames: " + err);
             return;
         }
-        if (req.body.size() > kMaxImageBytes) {
-            res.status = 413;
-            res.set_content("frame too large", "text/plain");
+        const Json& bh = items[0].header;
+        if (protoRefused(req, res, id, bh)) return;
+        string run = jsafe::str(bh, "run");
+        if (run.empty() || run.size() > 64 || items[0].size != 0) {
+            venueError(res, 400, proto::kErrBadRequest,
+                       "the batch header needs a run id (1-64 chars), and no body");
+            return;
+        }
+        vector<string> acks;
+        for (auto& v : jsafe::array(bh, "ack"))
+            if (v.is_string() && acks.size() < 256) acks.push_back(v.get<string>());
+        int64_t uptime = bh.contains("uptime") ? jsafe::i64(bh, "uptime", -1) : -1;
+        const frames::Item* frame = items.size() > 1 ? &items[1] : nullptr;
+        const frames::Item* crop = items.size() > 2 ? &items[2] : nullptr;
+        if (frame && frame->size > kMaxImageBytes) {
+            venueError(res, 413, proto::kErrTooLarge, "frame over " + to_string(kMaxImageBytes) + " bytes");
+            return;
+        }
+        if (crop && crop->size > kMaxImageBytes) {
+            venueError(res, 413, proto::kErrTooLarge, "crop over " + to_string(kMaxImageBytes) + " bytes");
             return;
         }
         uint64_t no = 0;
-        try { no = stoull(req.get_header_value(control::kHdrFrame)); } catch (...) {}
         int step = -1;   // -1 = not said
-        try { step = std::clamp(stoi(req.get_header_value(control::kHdrStep)), 0, 99); } catch (...) {}
-        vector<string> acks;
-        {
-            string h = req.get_header_value(control::kHdrAck);
-            stringstream ss(h);
-            string tok;
-            while (getline(ss, tok, ',') && acks.size() < 256)
-                if (!tok.empty()) acks.push_back(tok);
-        }
-        // A crop of the same frame after the frame's JPEG (kHdrCrop): its
-        // size, then its rect and the window's size, all px.
-        size_t cropBytes = 0;
-        string cropRect;
-        if (req.has_header(control::kHdrCrop)) {
-            vector<long long> v;
-            stringstream ss(req.get_header_value(control::kHdrCrop));
-            string tok;
-            while (getline(ss, tok, ',') && v.size() < 8) {
-                try { v.push_back(stoll(tok)); } catch (...) { v.clear(); break; }
-            }
-            bool ok = v.size() == 7 && v[0] > 0 && (size_t)v[0] < req.body.size();
-            for (size_t i = 1; ok && i < v.size(); ++i) ok = v[i] >= 0 && v[i] <= 100000;
-            ok = ok && v[3] > 0 && v[4] > 0 && v[5] > 0 && v[6] > 0;
-            if (ok) {
-                cropBytes = (size_t)v[0];
-                for (size_t i = 1; i < v.size(); ++i) cropRect += (i > 1 ? "," : "") + to_string(v[i]);
-            }
-        }
-        // The app's window for this frame (kHdrWindow): points and dpiScale.
+        int64_t venueAt = 0;
         int winW = 0, winH = 0;
         double winDpi = 0;
-        if (req.has_header(control::kHdrWindow)) {
-            double v[3] = {0, 0, 0};
-            stringstream ss(req.get_header_value(control::kHdrWindow));
-            string tok;
-            int n = 0;
-            while (n < 4 && getline(ss, tok, ',')) {
-                char* end = nullptr;
-                double d = strtod(tok.c_str(), &end);
-                if (n >= 3 || tok.empty() || !end || *end || !std::isfinite(d)) { n = -1; break; }
-                v[n++] = d;
-            }
-            if (n == 3 && v[0] >= 1 && v[0] <= 100000 && v[1] >= 1 && v[1] <= 100000 && v[2] >= 0 && v[2] <= 16) {
-                winW = (int)lround(v[0]);
-                winH = (int)lround(v[1]);
-                winDpi = v[2];
+        if (frame) {
+            const Json& fh = frame->header;
+            no = jsafe::u64(fh, "frame");
+            if (fh.contains("step")) step = (int)std::clamp<int64_t>(jsafe::i64(fh, "step", 0), 0, 99);
+            venueAt = jsafe::i64(fh, "at");
+            // The app's window for this frame: points and dpiScale.
+            const Json& w = jsafe::object(fh, "window");
+            double ww = jsafe::num(w, "width"), wh = jsafe::num(w, "height"), wd = jsafe::num(w, "dpiScale");
+            if (ww >= 1 && ww <= 100000 && wh >= 1 && wh <= 100000 && wd >= 0 && wd <= 16) {
+                winW = (int)lround(ww);
+                winH = (int)lround(wh);
+                winDpi = wd;
             }
         }
-        if (!req.body.empty()) {
+        // The crop's rect and the window's size, px; a crop that says
+        // nothing sensible is dropped (the frame stays).
+        string cropRect;
+        if (crop && crop->size > 0) {
+            const Json& c = jsafe::object(crop->header, "crop");
+            const char* keys[] = {"x", "y", "w", "h", "sourceWidth", "sourceHeight"};
+            vector<long long> v;
+            bool ok = true;
+            for (const char* k : keys) {
+                if (!c.contains(k) || !c[k].is_number_integer()) { ok = false; break; }
+                long long x = c[k].get<long long>();
+                ok = ok && x >= 0 && x <= 100000;
+                v.push_back(x);
+            }
+            ok = ok && v[2] > 0 && v[3] > 0 && v[4] > 0 && v[5] > 0;
+            if (ok)
+                for (size_t i = 0; i < v.size(); ++i) cropRect += (i ? "," : "") + to_string(v[i]);
+        }
+        if (frame && frame->size > 0) {
             lock_guard<mutex> lock(g_appsMutex);
             auto it = g_apps.find(id);
             // Two frames can be in flight: keep only the newest of a run.
             if (it != g_apps.end() && (it->second.liveRun != run || no > it->second.liveFrameNo)) {
                 auto& st = it->second;
-                size_t frameBytes = req.body.size() - cropBytes;
-                st.liveFrame = make_shared<const vector<unsigned char>>(req.body.begin(), req.body.begin() + frameBytes);
-                st.liveCrop = cropBytes ? make_shared<const vector<unsigned char>>(req.body.begin() + frameBytes, req.body.end())
-                                        : nullptr;
+                const unsigned char* fb = (const unsigned char*)frame->body;
+                st.liveFrame = make_shared<const vector<unsigned char>>(fb, fb + frame->size);
+                if (!cropRect.empty()) {
+                    const unsigned char* cb = (const unsigned char*)crop->body;
+                    st.liveCrop = make_shared<const vector<unsigned char>>(cb, cb + crop->size);
+                } else {
+                    st.liveCrop = nullptr;
+                }
                 st.liveCropRect = cropRect;
                 st.liveSeq++;
                 st.liveAt = chrono::steady_clock::now();
                 st.liveAtMs = nowUnixMs();
+                st.liveVenueAtMs = venueAt;
                 st.liveRun = run;
                 st.liveFrameNo = no;
                 st.liveStep = step;
@@ -8182,8 +8411,6 @@ int cmdServe(const vector<string>& args) {
                 g_liveCv.notify_all();   // the streams
             }
         }
-        int64_t uptime = -1;
-        try { uptime = stoll(req.get_header_value(control::kHdrUptime)); } catch (...) {}
         Json cmds = g_agents.poll(id, run, uptime, "", acks, Json::array(), false);
         res.set_content(dumpSafeS(venueReply(id, std::move(cmds))), "application/json");
     });
@@ -8324,7 +8551,7 @@ int cmdServe(const vector<string>& args) {
                     }
                     // uptime-kuma beats while the venue reports AND the app
                     // answers its health check (a hung app still sends records).
-                    if (!offline && jsafe::boolean(st.health, "responding", true))
+                    if (!offline && st.responding)
                         events.push_back({id, 3});
                 }
             }

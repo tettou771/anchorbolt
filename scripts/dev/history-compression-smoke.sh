@@ -29,6 +29,7 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+HERE=$(cd "$(dirname "$0")" && pwd)   # abwire.py
 # The fleet server is its own project and binary: this repository's
 # server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
 SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
@@ -190,14 +191,19 @@ mcp_call() {  # $1 = tool, $2 = arguments JSON; prints the text result
         -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" \
         "$URL/mcp" | jq -r '.result.content[0].text'
 }
-# post_late <kind> <day> <seq> <data JSON>: a record whose corrected time is
-# noon of <day> (a venue resending an old backlog).
+# post_late <kind> <day> <seq> <body JSON> [<event type>]: a record whose
+# corrected time is noon of <day> (a venue resending an old backlog), as a
+# framed records request (docs/PROTOCOL.md).
 post_late() {
     local now; now=$(date +%s%3N)
     local at=$(( $(date -d "$2 12:00:00" +%s) * 1000 ))
-    curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/records/$APP" \
-        -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-        -d '{"proto":0,"version":"'$VER'","spool":"late","from":1,"sentAt":'$now',"records":[{"seq":'$3',"at":'$at',"kind":"'$1'","data":'$4'}]}'
+    local ev=""; [ -n "${5:-}" ] && ev=',"event":"'$5'"'
+    python3 -I "$HERE/abwire.py" frames "$T/late.frames" \
+        '{"proto":0,"version":"'$VER'","spool":"late","from":1,"sentAt":'$now'}' \
+        '{"seq":'$3',"at":'$at',"kind":"'$1'"'"$ev"'}' "json:$4"
+    curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/v/$APP/records" \
+        -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/vnd.anchorbolt.frames' \
+        --data-binary @"$T/late.frames"
 }
 same() { cmp -s "$1" "$2"; }
 has() { grep -q -- "$2" <<<"$1"; }   # $1 = text, $2 = pattern
@@ -283,7 +289,7 @@ check "interrupted pass's temp file removed" test ! -e "$AD/heartbeat-$OLD.jsonl
 
 log "3. late records for a compressed day"
 check "late heartbeat accepted" test "$(post_late heartbeat "$OLDER" 1 '{"fps":12.5,"lateMark":"hb-late-1"}')" = 200
-check "late event accepted" test "$(post_late event "$OLD" 2 '{"event":"alert","text":"late-event-2"}')" = 200
+check "late event accepted" test "$(post_late event "$OLD" 2 '{"text":"late-event-2"}' alert)" = 200
 check "late rows go to a plain file next to the .lz4" \
     test -s "$AD/heartbeat-$OLDER.jsonl" -a -s "$AD/heartbeat-$OLDER.jsonl.lz4" -a -s "$AD/alert-$OLD.jsonl"
 check "history API shows the late heartbeat with the packed rows" \

@@ -16,6 +16,7 @@
 #include "common/FileUtil.h"
 #include "common/Records.h"
 #include "common/Proto.h"
+#include "common/Frames.h"
 #include "Autostart.h"
 #include "common/Control.h"
 #include "common/Version.h"
@@ -186,15 +187,16 @@ void sleepChecked(double sec) {
 }
 
 // Remote desktop tools on this machine (RemoteDesktop.h). Only when the
-// server asks for them: its record replies say "remoteDesktop": true when it
-// shows them (serve --remote-desktop-links on). A server with links off never
-// asks, so it never receives IDs, and nothing is run here.
+// server asks for them: its control replies say want.remoteDesktop: true when
+// it shows them (serve --remote-desktop-links on). A server with links off
+// never asks, so it never receives IDs, and nothing is run here.
 atomic<bool> g_rdWanted{false};
 
 // A thread of its own scans while the server wants it, at once and then
-// every 10 minutes, off the supervision loop and the live view; the
-// heartbeat carries the report when it changed, when the server starts
-// wanting it, and again once an hour (a server that lost it gets it back).
+// every 10 minutes, off the supervision loop and the live view; a
+// remote-desktop record carries the report when it changed, when the server
+// starts wanting it, and again once an hour (a server that lost it gets it
+// back).
 // Joined when start ends: a running tool is killed at once.
 class RdScanner {
 public:
@@ -906,21 +908,46 @@ string localStamp(const char* fmt) {
 void storeEventLine(const string& msg);   // defined with the stores
 void eventLog(const string& msg) { storeEventLine(msg); }
 
-// The fleet server refuses this venue's protocol or version (Proto.h): said
-// once, in the log and the event log, whichever channel hits it first
-// (records, logs, control, live frames). Supervision goes on; records and
-// logs stay queued here and are retried slowly. A request that goes through
-// again clears it (noteServerTakesUs).
+// Why the fleet server does not take this venue at all, from a reply on a
+// venue endpoint (Proto.h): a version mismatch (only by its error code), or
+// a 404, which means the server has no /api/v (an older AnchorBolt, or not a
+// fleet server). "" = neither.
+string venueRefusal(int status, const Json& reply) {
+    if (jsafe::str(reply, "error") == proto::kErrVersionMismatch) {
+        string m = jsafe::str(reply, "message");
+        return m.empty() ? string("AnchorBolt version mismatch") : m;
+    }
+    if (status == 404) return proto::kNoVenueApi;
+    return "";
+}
+
+// A reply's error code and message for the log ("" when it has none).
+string replyError(const Json& reply, const string& body) {
+    string code = jsafe::str(reply, "error"), msg = jsafe::str(reply, "message");
+    if (code.empty() && msg.empty()) {
+        string t = body.substr(0, min<size_t>(body.size(), 200));
+        while (!t.empty() && isspace((unsigned char)t.back())) t.pop_back();
+        return t;
+    }
+    return code + (msg.empty() ? "" : ": " + msg);
+}
+
+// The fleet server refuses this venue (venueRefusal): said once, in the log
+// and the event log, whichever channel hits it first (records, logs,
+// control, live frames). Supervision goes on; records and logs stay queued
+// here and are retried slowly. A request that goes through again clears it
+// (noteServerTakesUs).
 atomic<bool> g_mismatchSaid{false};
 
-void noteVersionMismatch(const string& channel, int status, const string& body) {
+void noteVersionMismatch(const string& channel, int status, const string& why) {
     if (g_mismatchSaid.exchange(true)) return;
-    string why = body.substr(0, min<size_t>(body.size(), 400));
-    while (!why.empty() && isspace((unsigned char)why.back())) why.pop_back();
-    if (why.empty()) why = "no " + channel + " endpoint";
+    // A version_mismatch message names both versions already.
+    string own = why == proto::kNoVenueApi
+                     ? " (this venue runs AnchorBolt " + proto::venueVersion() + ", protocol " +
+                           to_string(proto::kProto) + ")."
+                     : (!why.empty() && why.back() == '.' ? "" : ".");
     string msg = "[server] the fleet server does not take this venue (" + channel + ", HTTP " +
-                 to_string(status) + "): " + why + " (this venue runs AnchorBolt " + proto::venueVersion() +
-                 ", protocol " + to_string(proto::kProto) + "). Records and logs stay queued here and are "
+                 to_string(status) + "): " + why + own + " Records and logs stay queued here and are "
                  "retried every 60 s; the app is supervised as usual";
     logError("anchorbolt") << msg;
     eventLog(msg);
@@ -1142,15 +1169,16 @@ struct LogReply {
     enum Kind {
         Accepted,   // 200: the batch is stored (or was already)
         Moved,      // 409 + pos: the server holds a different position
-        Mismatch,   // the server refuses our protocol or version (Proto.h); keep the batch
+        Mismatch,   // version_mismatch, or 404 (no /api/v): keep the batch
         Refused,    // 401/403: credentials; keep the batch, retry slowly
-        Rejected,   // 400 (not a mismatch) / 415: keep the batch, retry slowly
+        Rejected,   // 400 (not a mismatch) / 415 / an unexpected 200: keep the batch, retry slowly
         TooLarge,   // 413: too big as sent; split it and retry
-        Retry,      // network error, 5xx (507 = server could not store), other
+        Retry,      // network error, 5xx (507 = server could not store), 429, other
     } kind = Retry;
     int status = 0;
     optional<LogPos> pos;   // the server's position
-    string text;            // the reply body (Mismatch, Rejected), for the log
+    string code;            // the reply's error code ("" = none)
+    string text;            // why (Mismatch), or the error for the log (Rejected, TooLarge)
     size_t sent = 0;        // bytes of the request body
 };
 
@@ -1165,17 +1193,36 @@ struct RecReply {
     enum Kind {
         Stored,     // 200: the server holds the request's records
         Partial,    // 507: it could not store all of them; the rest go again
-        Mismatch,   // the server refuses our protocol or version (Proto.h)
+        Mismatch,   // version_mismatch, or 404 (no /api/v)
         Refused,    // 401/403: credentials; keep everything, retry slowly
-        Rejected,   // 400/413/415: the server will not take this request as sent
-        Retry,      // network error, 5xx, other
+        Rejected,   // 400/415, an unexpected 200: the server will not take this request as sent
+        TooLarge,   // 413: too big as sent; fewer records next time
+        Retry,      // network error, 5xx, 429, other
     } kind = Retry;
     int status = 0;
     optional<string> spool;       // the server's view (Stored / Partial)
     uint64_t seq = 0;
     records::RangeSet ahead;
     vector<uint64_t> refused;
-    string text;                  // body excerpt, for the log
+    string text;                  // why (Mismatch), or the error for the log
+    size_t sent = 0;              // bytes of the request body
+};
+
+// One record as the spool holds it (Records.h).
+struct SpoolRec {
+    uint64_t seq = 0;
+    int64_t  at = 0;
+    string   kind;   // heartbeat | event | thumb | image | remote-desktop
+    string   name;   // image name
+    string   line;   // the record as spooled (one JSON object)
+    int64_t  bytes = 0;   // thumb / image: the JPEG's size (0 = gone)
+};
+
+// One record as it goes in a records request (Frames.h): its header JSON
+// and its body.
+struct OutRec {
+    string header;
+    string body;
 };
 
 // Best-effort push to the fleet server. Failures never affect supervision;
@@ -1196,60 +1243,37 @@ public:
         // detected quickly.
         cli_.setTimeout(kTimeoutSec);
         if (!token.empty()) cli_.setBearerToken(token);
-        imgCli_.setBaseUrl(url);
-        imgCli_.setTimeout(kTimeoutSec);
-        if (!token.empty()) imgCli_.setBearerToken(token);
     }
 
     static constexpr long kTimeoutSec = 10;
 
     // Per-request timeout for the following requests (the exit drain shortens it).
-    void setTimeout(long sec) { cli_.setTimeout(sec); imgCli_.setTimeout(sec); }
+    void setTimeout(long sec) { cli_.setTimeout(sec); }
 
-    // A batch of JSON records (heartbeats, events) as one request. `lines`
-    // are the records exactly as spooled (already JSON).
-    RecReply records(const string& spool, uint64_t from, const vector<string>& lines) {
-        string body = "{\"proto\":" + to_string(proto::kProto) +
-                      ",\"version\":" + Json(proto::venueVersion()).dump() +
-                      ",\"spool\":" + Json(spool).dump() +
-                      ",\"from\":" + to_string(from) +
-                      ",\"sentAt\":" + to_string(unixMs()) + ",\"records\":[";
-        for (size_t i = 0; i < lines.size(); ++i) {
-            if (i) body += ",";
-            body += lines[i];
-        }
-        body += "]}";
-        return reply(cli_.request("POST", "/api/records/" + appId_, body, "application/json"),
-                     "records");
-    }
-
-    // One thumbnail (kind "thumb") or status image (kind "image") record; the
-    // body stays raw JPEG, the record fields go in the headers. A client of
-    // its own keeps those headers off every other request.
-    RecReply image(const string& spool, uint64_t from, uint64_t seq, int64_t at,
-                   const string& kind, const string& name, const string& jpg) {
-        imgCli_.addHeader(proto::kHdrProto, to_string(proto::kProto));
-        imgCli_.addHeader(proto::kHdrVersion, proto::venueVersion());
-        imgCli_.addHeader(records::kHdrSpool, spool);
-        imgCli_.addHeader(records::kHdrFrom, to_string(from));
-        imgCli_.addHeader(records::kHdrSeq, to_string(seq));
-        imgCli_.addHeader(records::kHdrAt, to_string(at));
-        imgCli_.addHeader(records::kHdrSentAt, to_string(unixMs()));
-        string path = kind == "thumb" ? "/api/thumb/" + appId_ : "/api/image/" + appId_ + "/" + name;
-        return reply(imgCli_.request("POST", path, jpg, "image/jpeg"), "image");
+    // Records as one framed request (Records.h): the batch header, then one
+    // item per record. JSON records and images go together.
+    RecReply records(const string& spool, uint64_t from, const vector<OutRec>& recs) {
+        string body;
+        frames::append(body, dumpSafe(Json{{"proto", proto::kProto}, {"version", proto::venueVersion()},
+                                           {"spool", spool}, {"from", from}, {"sentAt", unixMs()}}));
+        for (auto& r : recs) frames::append(body, r.header, r.body);
+        RecReply rr = reply(cli_.request("POST", string(proto::kPrefix) + appId_ + "/records", body,
+                                         frames::kContentType),
+                            "records");
+        rr.sent = body.size();
+        return rr;
     }
 
     // src is "app" (the app's TRUSSC_LOG_FILE) or "sup" (supervisor events).
     // prev: the server position this batch continues from (nullopt = none
     // known); reset: ask the server to accept it regardless (see LogShipper).
     LogReply logs(const string& src, const LogBatch& b, const optional<LogPos>& prev, bool reset) {
-        Json body = {{"src", src}, {"file", b.file},
-                     {"start", b.start}, {"end", b.end}, {"lines", b.lines},
-                     {"proto", proto::kProto}, {"version", proto::venueVersion()},
+        Json body = {{"proto", proto::kProto}, {"version", proto::venueVersion()},
+                     {"src", src}, {"file", b.file}, {"end", b.end}, {"lines", b.lines},
                      {"prev", prev ? Json{{"file", prev->first}, {"end", prev->second}} : Json()}};
         if (reset) body["reset"] = true;
         const string data = dumpSafe(body);
-        auto res = cli_.request("POST", "/api/log/" + appId_, data, "application/json");
+        auto res = cli_.request("POST", string(proto::kPrefix) + appId_ + "/log", data, "application/json");
         LogReply r;
         r.status = res.statusCode;
         r.sent = data.size();
@@ -1257,23 +1281,24 @@ public:
         // come from a proxy in front of a dead server.
         report(r.status >= 200 && r.status < 500,
                r.status >= 500 ? "log: HTTP " + to_string(r.status) : string("log"));
-        // The reply is JSON carrying "pos"; a 200 without it is not from a
-        // server of our version.
+        // The reply is JSON (Proto.h): {ok, proto, pos} or an error.
         Json j = Json::parse(res.body, nullptr, false);
         const Json& pj = jsafe::object(j, "pos");
         if (!jsafe::str(pj, "file").empty())
             r.pos = LogPos{jsafe::str(pj, "file"), jsafe::i64(pj, "end")};
-        if (r.status == 200 && jsafe::boolean(j, "ok")) r.kind = LogReply::Accepted;
-        else if (r.status == 200 || proto::isMismatch(r.status, res.body))
-                                                       r.kind = LogReply::Mismatch;
-        else if (r.status == 409 && r.pos)             r.kind = LogReply::Moved;
-        else if (r.status == 401 || r.status == 403)   r.kind = LogReply::Refused;
-        else if (r.status == 413)                      r.kind = LogReply::TooLarge;
-        else if (r.status == 400 || r.status == 415)   r.kind = LogReply::Rejected;
-        else                                           r.kind = LogReply::Retry;
-        if (r.kind == LogReply::Mismatch) r.text = res.body;
-        if (r.kind == LogReply::Rejected || r.kind == LogReply::TooLarge)
-            r.text = res.body.substr(0, 200);
+        r.code = jsafe::str(j, "error");
+        string why = venueRefusal(r.status, j);
+        if (r.status == 200 && jsafe::boolean(j, "ok") && j.contains("proto") &&
+            jsafe::i64(j, "proto", -1) == proto::kProto)  r.kind = LogReply::Accepted;
+        else if (!why.empty())                           r.kind = LogReply::Mismatch;
+        else if (r.code == proto::kErrLogMoved && r.pos) r.kind = LogReply::Moved;
+        else if (r.status == 401 || r.status == 403)     r.kind = LogReply::Refused;
+        else if (r.status == 413)                        r.kind = LogReply::TooLarge;
+        else if (r.status == 400 || r.status == 415 || r.status == 200)
+                                                         r.kind = LogReply::Rejected;
+        else                                             r.kind = LogReply::Retry;
+        if (r.kind == LogReply::Mismatch) r.text = why;
+        if (r.kind == LogReply::Rejected || r.kind == LogReply::TooLarge) r.text = replyError(j, res.body);
         return r;
     }
 
@@ -1287,24 +1312,23 @@ private:
         if ((r.status == 200 || r.status == 507) && j.contains("proto") &&
             jsafe::i64(j, "proto", -1) == proto::kProto &&
             !jsafe::str(j, "spool").empty()) {
-            // Does the server show remote desktop links (and so want the report)?
-            g_rdWanted = jsafe::boolean(j, "remoteDesktop", false);
             r.spool = jsafe::str(j, "spool");
             r.seq = jsafe::u64(j, "seq");
             r.ahead = records::RangeSet::fromJson(j.contains("ahead") ? j["ahead"] : Json());
             for (auto& v : jsafe::array(j, "refused"))
                 if (v.is_number_unsigned()) r.refused.push_back(v.get<uint64_t>());
         }
+        string why = venueRefusal(r.status, j);
         if (r.status == 200 && r.spool)                r.kind = RecReply::Stored;
         else if (r.status == 507 && r.spool)           r.kind = RecReply::Partial;
-        else if ((r.status == 200 && !r.spool) || proto::isMismatch(r.status, res.body))
-                                                       r.kind = RecReply::Mismatch;
+        else if (!why.empty())                         r.kind = RecReply::Mismatch;
         else if (r.status == 401 || r.status == 403)   r.kind = RecReply::Refused;
-        else if (r.status == 400 || r.status == 413 || r.status == 415)
+        else if (r.status == 413)                      r.kind = RecReply::TooLarge;
+        else if (r.status == 400 || r.status == 415 || r.status == 200)
                                                        r.kind = RecReply::Rejected;
         else                                           r.kind = RecReply::Retry;
-        if (r.kind == RecReply::Rejected) r.text = res.body.substr(0, 200);
-        if (r.kind == RecReply::Mismatch) r.text = res.body;
+        if (r.kind == RecReply::Mismatch) r.text = why;
+        if (r.kind == RecReply::Rejected || r.kind == RecReply::TooLarge) r.text = replyError(j, res.body);
         return r;
     }
 
@@ -1319,7 +1343,6 @@ private:
     }
 
     tcx::curl::HttpClient cli_;
-    tcx::curl::HttpClient imgCli_;   // image records (X-Anchorbolt-* headers)
     string appId_;
     bool reachable_ = true;  // assume up so the first failure logs
 };
@@ -1357,13 +1380,30 @@ string stampMs(int64_t ms) {
 //                            lost on power-off
 // The log shippers and the record sender only see these interfaces.
 
-// One record as the spool holds it (Records.h).
-struct SpoolRec {
-    uint64_t seq = 0;
-    int64_t  at = 0;
-    string   kind;   // heartbeat | event | thumb | image
-    string   name;   // image name
-    string   line;   // the record as spooled (one JSON object)
+// Packs spooled records into one records request (Records.h): at most
+// maxRecs records, records::kMaxJsonBytes of JSON records and
+// records::kMaxRequestBytes in all. The first record always goes, so one
+// image of any size the spool takes fits on its own.
+struct BatchPacker {
+    explicit BatchPacker(size_t max) : maxRecs(max) {}
+    static bool isImage(const SpoolRec& r) { return r.kind == "thumb" || r.kind == "image"; }
+    // False = full (r was not taken).
+    bool take(const SpoolRec& r) {
+        const bool img = isImage(r);
+        const size_t n = r.line.size() + (img ? (size_t)max<int64_t>(0, r.bytes) : 0);
+        if (!out.empty()) {
+            if (out.size() >= maxRecs) return false;
+            if (!img && json + r.line.size() > records::kMaxJsonBytes) return false;
+            if (total + n > records::kMaxRequestBytes) return false;
+        }
+        if (!img) json += r.line.size();
+        total += n;
+        out.push_back(r);
+        return true;
+    }
+    size_t maxRecs;
+    size_t json = 0, total = 0;
+    vector<SpoolRec> out;
 };
 
 // The record spool as the sender uses it. Thread-safe.
@@ -1380,16 +1420,18 @@ public:
     virtual uint64_t from() const = 0;
     // The position the server confirmed, as saved last time (0 = none).
     virtual uint64_t savedAcked() const = 0;
-    // The newest records the server does not hold yet (live first).
-    virtual vector<SpoolRec> live(const records::RangeSet& done) = 0;
-    // The oldest records the server does not hold yet.
-    virtual vector<SpoolRec> backlog(const records::RangeSet& done) = 0;
+    // The newest records the server does not hold yet (live first), at most
+    // maxRecs of them (BatchPacker).
+    virtual vector<SpoolRec> live(const records::RangeSet& done, size_t maxRecs) = 0;
+    // The oldest records the server does not hold yet (BatchPacker).
+    virtual vector<SpoolRec> backlog(const records::RangeSet& done, size_t maxRecs) = 0;
     // The JPEG of a thumb/image record (false = gone).
     virtual bool blob(uint64_t seq, string& out) = 0;
     // The server holds every record up to `acked`.
     virtual void settle(uint64_t acked) = 0;
-    // Apply the caps (age, size) and report what was dropped unsent.
-    virtual void enforceCap(uint64_t acked) = 0;
+    // Apply the caps (age, size) and report what was dropped unsent; `done`
+    // is what the server holds (its seq ranges), so those are not counted.
+    virtual void enforceCap(const records::RangeSet& done) = 0;
     // A new identity: the server starts a fresh sequence for it.
     virtual void newId() = 0;
     // Persist the server's confirmed position (lazily).
@@ -1576,9 +1618,11 @@ public:
                 break;
             }
             // One line refused on its own. It is dropped only when the server
-            // has taken a bigger body from us before: then this line really is
-            // too big. Otherwise the server (or a proxy) refuses even small
-            // bodies, and dropping would eat every line: keep it, retry slowly.
+            // has taken a body from us before and every body it took was
+            // smaller than this one: then this line really is too big.
+            // Otherwise (nothing taken yet, or it took bodies at least this
+            // big) the server or a proxy refuses even small bodies, and
+            // dropping would eat every line: keep it, retry slowly.
             if (maxAccepted_ == 0 || r.sent <= maxAccepted_) {
                 reject(r);
                 break;
@@ -1622,10 +1666,10 @@ private:
     static constexpr int     kRefusedRetrySec    = 60;
 
     // The server will not take the batch in flight as sent (400 that is not
-    // a mismatch, 415, or a 413 on one line it cannot be judged too big):
-    // keep it and retry slowly, like records. A 400 can come from a proxy in
-    // front of the server, and an empty 400 (bad app id or JSON) does not say
-    // which; skipping would lose the lines. Said once per distinct reply.
+    // a mismatch, 415, an unexpected 200, or a 413 on one line it cannot be
+    // judged too big): keep it and retry slowly, like records. A 400 can come
+    // from a proxy in front of the server; skipping would lose the lines.
+    // Said once per distinct reply.
     void reject(const LogReply& r) {
         string said = to_string(r.status) + " " + r.text;
         if (said != rejectedSaid_) {
@@ -1637,15 +1681,14 @@ private:
                 hint = "; the server or a proxy refused the content type application/json";
             else if (r.status == 413)
                 hint = "; the server or a proxy refuses even this " + to_string(r.sent) +
-                       "-byte request, and has not taken a bigger one from us, so the line is "
-                       "not dropped";
-            else if (why.find("unknown log source") != string::npos)
+                       "-byte request, though it has taken none or ones at least this big from "
+                       "us, so the line is not dropped";
+            else if (r.code == proto::kErrUnknownLogSrc)
                 hint = "; this server does not know log source '" + src_ +
                        "' and will not take these lines until it does (it is a different "
                        "AnchorBolt build?)";
-            else if (why.empty())
-                hint = "; an empty 400 means the server finds the app id or the JSON "
-                       "invalid, or a proxy in front of it refused the request";
+            else if (r.code.empty())
+                hint = "; the reply is not the fleet server's (a proxy in front of it?)";
             string msg = "[log] server rejected " + src_ + " log batch " + inflight_->file +
                          " bytes " + to_string(inflight_->start) + "-" + to_string(inflight_->end) +
                          " (HTTP " + to_string(r.status) +
@@ -1855,6 +1898,7 @@ public:
         r.at = unixMs();
         r.kind = kind;
         r.name = name;
+        r.bytes = (int64_t)jpg.size();
         Json meta = {{"seq", r.seq}, {"at", r.at}, {"kind", kind}, {"bytes", jpg.size()}};
         if (!name.empty()) meta["name"] = name;
         r.line = dumpSafe(meta);
@@ -1894,41 +1938,34 @@ public:
     }
 
     // The newest records not yet held by the server (made in the last
-    // kLiveWindowMs, this session): every JSON record of them as one batch,
-    // else the oldest image. Empty when there is nothing live to send.
-    vector<Rec> live(const records::RangeSet& done) override {
+    // kLiveWindowMs, this session), as many as one request takes: the JSON
+    // records first (heartbeats and events keep flowing however big the
+    // images are), then the images, each oldest first. Empty when there is
+    // nothing live to send.
+    vector<Rec> live(const records::RangeSet& done, size_t maxRecs) override {
         lock_guard<mutex> lock(mu_);
         int64_t cutoff = unixMs() - kLiveWindowMs;
         while (!recent_.empty() && recent_.front().at < cutoff) recent_.pop_front();
-        vector<Rec> out;
-        size_t bytes = 0;
-        const Rec* img = nullptr;
-        for (auto& r : recent_) {
-            if (done.contains(r.seq)) continue;
-            if (r.kind == "thumb" || r.kind == "image") {
-                if (!img) img = &r;
-                continue;
+        BatchPacker pack(maxRecs);
+        for (int images = 0; images < 2; ++images)
+            for (auto& r : recent_) {
+                if (done.contains(r.seq) || BatchPacker::isImage(r) != (images == 1)) continue;
+                if (!pack.take(r)) break;
             }
-            if (out.size() >= kMaxBatchRecords || bytes + r.line.size() > kMaxBatchBytes) break;
-            bytes += r.line.size();
-            out.push_back(r);
-        }
-        if (out.empty() && img) out.push_back(*img);
-        return out;
+        return std::move(pack.out);
     }
 
     // The oldest records the server does not hold yet, read from the
-    // segments: a run of JSON records, or one image record. An image whose
-    // JPEG is gone is put into a JSON batch as is: the server refuses it as
-    // malformed, which settles it.
-    vector<Rec> backlog(const records::RangeSet& done) override {
+    // segments, as many as one request takes. An image whose JPEG is gone
+    // goes with an empty body: the server refuses it, which settles it.
+    vector<Rec> backlog(const records::RangeSet& done, size_t maxRecs) override {
         vector<pair<uint64_t, fs::path>> segs;
         {
             lock_guard<mutex> lock(mu_);
             for (auto& g : segs_) segs.push_back({g.first, dir_ / g.name});
         }
-        vector<Rec> out;
-        if (segs.empty()) return out;
+        BatchPacker pack(maxRecs);
+        if (segs.empty()) return std::move(pack.out);
         uint64_t want = done.contiguous() + 1;
         // Resume where the last scan stopped: everything before that spot was
         // held then, and still is unless the server moved back below it.
@@ -1942,7 +1979,6 @@ public:
         if (!resumed)
             for (size_t i = 0; i < segs.size(); ++i)
                 if (segs[i].first <= want) si = i;
-        size_t bytes = 0;
         bool cursorSet = false;
         for (; si < segs.size(); ++si, off = 0) {
             ifstream in(segs[si].second, ios::binary);
@@ -1975,16 +2011,12 @@ public:
                     r.kind = jsafe::str(j, "kind");
                     r.name = jsafe::str(j, "name");
                     r.line = carry.substr(start, nl - start);
-                    bool img = r.kind == "thumb" || r.kind == "image";
-                    error_code ec;
-                    if (img && fs::exists(blobPath(seq), ec)) {
-                        if (out.empty()) out.push_back(std::move(r));
-                        return out;
+                    if (BatchPacker::isImage(r)) {
+                        error_code ec;
+                        auto sz = fs::file_size(blobPath(seq), ec);
+                        r.bytes = ec ? 0 : (int64_t)sz;
                     }
-                    if (out.size() >= kMaxBatchRecords || bytes + r.line.size() > kMaxBatchBytes)
-                        return out;
-                    bytes += r.line.size();
-                    out.push_back(std::move(r));
+                    if (!pack.take(r)) return std::move(pack.out);
                 }
                 pos += (int64_t)start;
                 carry.erase(0, start);
@@ -1996,7 +2028,7 @@ public:
             cursorOff_ = (int64_t)fs::file_size(segs.back().second, ec);
             cursorSeq_ = want;
         }
-        return out;
+        return std::move(pack.out);
     }
 
     // The server holds every record up to `acked`: drop the segments (and
@@ -2008,7 +2040,8 @@ public:
 
     // The cap: drop the oldest segments while over --spool-max-mb or older
     // than --spool-keep, even if the server has not taken them yet (logged).
-    void enforceCap(uint64_t acked) override {
+    void enforceCap(const records::RangeSet& done) override {
+        const uint64_t acked = done.contiguous();
         string msg;
         {
             lock_guard<mutex> lock(mu_);
@@ -2022,11 +2055,15 @@ public:
                 const Seg& g = segs_.front();
                 uint64_t last = segs_[1].first - 1;
                 if (last > acked) {
+                    // The ones the server holds out of order are not lost.
                     uint64_t a = max(g.first, acked + 1);
-                    if (!lost) { lostFirst = a; lostFromAt = g.firstAt; }
-                    lost += last - a + 1;
-                    lostLast = last;
-                    lostToAt = g.lastAt;
+                    uint64_t n = last - a + 1 - done.countIn(a, last);
+                    if (n > 0) {
+                        if (!lost) { lostFirst = a; lostFromAt = g.firstAt; }
+                        lost += n;
+                        lostLast = last;
+                        lostToAt = g.lastAt;
+                    }
                 }
                 total -= g.bytes + g.blobBytes;
                 dropFrontLocked();
@@ -2061,8 +2098,6 @@ public:
 
 private:
     static constexpr int64_t kLiveWindowMs    = 10 * 60 * 1000;
-    static constexpr size_t  kMaxBatchRecords = 500;
-    static constexpr size_t  kMaxBatchBytes   = 512 * 1024;
     static constexpr int64_t kSegmentBytes    = 1024 * 1024;
     static constexpr int64_t kSegmentMs       = 3600 * 1000;
     static constexpr size_t  kReadChunk       = 256 * 1024;
@@ -2555,6 +2590,7 @@ public:
             m.r.at = unixMs();
             m.r.kind = kind;
             m.r.name = name;
+            m.r.bytes = (int64_t)jpg.size();
             Json meta = {{"seq", m.r.seq}, {"at", m.r.at}, {"kind", kind}, {"bytes", jpg.size()}};
             if (!name.empty()) meta["name"] = name;
             m.r.line = dumpSafe(meta);
@@ -2573,48 +2609,32 @@ public:
     }
     uint64_t savedAcked() const override { return 0; }
 
-    // Same choice as the disk spool: every JSON record of the last
-    // kLiveWindowMs the server lacks as one batch, else the oldest image.
-    vector<SpoolRec> live(const records::RangeSet& done) override {
+    // Same choice as the disk spool: the records of the last kLiveWindowMs
+    // the server lacks, JSON records first, as many as one request takes.
+    vector<SpoolRec> live(const records::RangeSet& done, size_t maxRecs) override {
         lock_guard<mutex> lock(mu_);
         int64_t cutoff = unixMs() - kLiveWindowMs;
-        size_t i = recs_.size();
-        while (i > 0 && recs_[i - 1].r.at >= cutoff) --i;
-        vector<SpoolRec> out;
-        size_t bytes = 0;
-        const SpoolRec* img = nullptr;
-        for (; i < recs_.size(); ++i) {
-            const SpoolRec& r = recs_[i].r;
-            if (done.contains(r.seq)) continue;
-            if (r.kind == "thumb" || r.kind == "image") {
-                if (!img) img = &r;
-                continue;
+        size_t first = recs_.size();
+        while (first > 0 && recs_[first - 1].r.at >= cutoff) --first;
+        BatchPacker pack(maxRecs);
+        for (int images = 0; images < 2; ++images)
+            for (size_t i = first; i < recs_.size(); ++i) {
+                const SpoolRec& r = recs_[i].r;
+                if (done.contains(r.seq) || BatchPacker::isImage(r) != (images == 1)) continue;
+                if (!pack.take(r)) break;
             }
-            if (out.size() >= kMaxBatchRecords || bytes + r.line.size() > kMaxBatchBytes) break;
-            bytes += r.line.size();
-            out.push_back(r);
-        }
-        if (out.empty() && img) out.push_back(*img);
-        return out;
+        return std::move(pack.out);
     }
 
-    vector<SpoolRec> backlog(const records::RangeSet& done) override {
+    vector<SpoolRec> backlog(const records::RangeSet& done, size_t maxRecs) override {
         lock_guard<mutex> lock(mu_);
-        vector<SpoolRec> out;
-        size_t bytes = 0;
+        BatchPacker pack(maxRecs);
         for (size_t i = indexOf(done.contiguous() + 1); i < recs_.size(); ++i) {
             const SpoolRec& r = recs_[i].r;
             if (done.contains(r.seq)) continue;
-            if (r.kind == "thumb" || r.kind == "image") {
-                if (out.empty()) out.push_back(r);
-                return out;
-            }
-            if (out.size() >= kMaxBatchRecords || bytes + r.line.size() > kMaxBatchBytes)
-                return out;
-            bytes += r.line.size();
-            out.push_back(r);
+            if (!pack.take(r)) break;
         }
-        return out;
+        return std::move(pack.out);
     }
 
     bool blob(uint64_t seq, string& out) override {
@@ -2636,11 +2656,12 @@ public:
 
     // The age cap (--spool-keep), and the report of what the budget dropped
     // since the last one.
-    void enforceCap(uint64_t acked) override {
+    void enforceCap(const records::RangeSet& done) override {
         string report;
         {
             lock_guard<mutex> lock(mu_);
-            acked_ = acked;
+            acked_ = done.contiguous();
+            done_ = done;
             if (keepDays_ > 0) {
                 int64_t cutoff = unixMs() - (int64_t)keepDays_ * 86400000;
                 while (!recs_.empty() && recs_.front().r.at < cutoff) dropRecLocked();
@@ -2654,14 +2675,13 @@ public:
         lock_guard<mutex> lock(mu_);
         id_ = randomId();
         acked_ = 0;       // the new identity: the server holds none of it
+        done_.clear();
     }
     bool save(uint64_t) override { return true; }
     void syncAll() override {}
 
 private:
     static constexpr int64_t kLiveWindowMs    = 10 * 60 * 1000;
-    static constexpr size_t  kMaxBatchRecords = 500;
-    static constexpr size_t  kMaxBatchBytes   = 512 * 1024;
     static constexpr size_t  kChunkBytes      = 64 * 1024;
     static constexpr int64_t kRecOverhead     = 160;   // bookkeeping per record
     static constexpr int     kReportEverySec  = 60;
@@ -2774,11 +2794,11 @@ private:
     }
 
     // A record the server holds out of order (sent live past a gap, i.e.
-    // above acked_ but in its "ahead" ranges) is counted as lost here too;
-    // the store does not see those ranges. Only a report detail.
+    // above acked_ but in its "ahead" ranges, as of the last enforceCap) is
+    // not counted as lost.
     void dropRecLocked() {
         const MRec& m = recs_.front();
-        if (m.r.seq > acked_) {
+        if (m.r.seq > acked_ && !done_.contains(m.r.seq)) {
             if (!lostRecs_) { lostFirst_ = m.r.seq; lostFromAt_ = m.r.at; }
             ++lostRecs_;
             lostLast_ = m.r.seq;
@@ -2894,6 +2914,7 @@ private:
     VFile app_, sup_;
     int64_t used_ = 0;          // bytes held: records (with images) and both logs
     uint64_t acked_ = 0;        // the server holds every record up to this
+    records::RangeSet done_;    // ...and these (its ranges, as of the last enforceCap)
     uint64_t lostRecs_ = 0, lostFirst_ = 0, lostLast_ = 0;
     int64_t lostFromAt_ = 0, lostToAt_ = 0;
     bool reportedOnce_ = false;
@@ -2950,6 +2971,11 @@ public:
         core_->spool.add("event", Json{{"event", event}, {"text", text}});
         core_->post([](Core& c) { c.recordsDue = true; });
     }
+    // The remote desktop report (RemoteDesktop.h), a record of its own.
+    void remoteDesktop(Json report) {
+        core_->spool.add("remote-desktop", std::move(report));
+        core_->post([](Core& c) { c.recordsDue = true; });
+    }
     // Once per poll cycle: ship what the logs gained.
     void shipLogs() {
         core_->post([](Core& c) { c.logsDue = true; });
@@ -2966,7 +2992,9 @@ public:
         uint64_t last = c.spool.lastSeq();
         c.post([](Core& k) { k.recordsDue = true; k.logsDue = true; });
         auto until = chrono::steady_clock::now() + chrono::seconds(sec);
-        while (c.ackedSnap.load() < last && chrono::steady_clock::now() < until)
+        // Held records (too large for the server path) do not count: they
+        // would only make the reboot wait the whole time.
+        while (c.coveredSnap.load() < last && chrono::steady_clock::now() < until)
             this_thread::sleep_for(chrono::milliseconds(100));
         c.spool.save(c.ackedSnap.load());
     }
@@ -3005,7 +3033,7 @@ private:
 
     struct Core {
         Core(const StartOptions& opt, VenueStore& st)
-            : store(st), spool(st.records()),
+            : store(st), noScreenshots(opt.noScreenshots), spool(st.records()),
               push(opt.serverUrl, opt.appId, opt.token),
               appShip("app", "app-"), supShip("sup", "anchorbolt-") {
             // Resume from the persisted cursor; first contact anchors both tails
@@ -3020,7 +3048,8 @@ private:
             acked = spool.savedAcked();
             if (acked > 0) done.add(1, acked);
             ackedSnap = acked;
-            spool.enforceCap(acked);
+            coveredSnap = acked;
+            spool.enforceCap(done);
             lastCapCheck = chrono::steady_clock::now();
         }
 
@@ -3098,9 +3127,31 @@ private:
             if (now < retryAt) return false;
             if (now - lastCapCheck >= chrono::seconds(60)) {
                 lastCapCheck = now;
-                spool.enforceCap(acked);
+                spool.enforceCap(done);
             }
-            vector<SpoolRec> batch = spool.live(done);
+            // Records refused alone as too large wait out their own retry
+            // time (held); the others go on.
+            records::RangeSet skip = done;
+            for (auto it = held.begin(); it != held.end();) {
+                if (done.contains(it->first)) { it = held.erase(it); continue; }
+                if (now < it->second.until) skip.add(it->first);
+                ++it;
+            }
+            // Suspects (the big record of a request refused as too large)
+            // stay out of the batches and go alone, once the server has
+            // taken a request from us (so the 413 rule below can judge
+            // them), or when nothing else is left to send.
+            for (auto it = suspects.begin(); it != suspects.end();) {
+                if (done.contains(it->first)) { it = suspects.erase(it); continue; }
+                skip.add(it->first);
+                ++it;
+            }
+            if (!suspects.empty() && maxAccepted > 0) {
+                SpoolRec s = suspects.begin()->second;
+                suspects.erase(suspects.begin());
+                return sendBatch({s}, liveCap);
+            }
+            vector<SpoolRec> batch = spool.live(skip, liveCap);
             bool isLive = !batch.empty();
             if (!isLive) {
                 if (liveOnly || backlogBudget <= 0) return false;
@@ -3111,29 +3162,54 @@ private:
                     return true;
                 }
                 logTurn = true;
-                batch = spool.backlog(done);
+                batch = spool.backlog(skip, backlogCap);
+                if (batch.empty() && !suspects.empty()) {
+                    SpoolRec s = suspects.begin()->second;
+                    suspects.erase(suspects.begin());
+                    return sendBatch({s}, backlogCap);
+                }
                 if (batch.empty()) return false;
                 --backlogBudget;
             }
-            return sendBatch(batch);
+            // Each lane has its own cap, so a live batch that goes through
+            // does not undo the halving a big record at the backlog's head
+            // needs to go alone (and be held).
+            return sendBatch(batch, isLive ? liveCap : backlogCap);
         }
 
-        bool sendBatch(const vector<SpoolRec>& batch) {
+        // A spooled record as it goes on the wire (Records.h): the header
+        // fields the server reads in plaintext, and the body by kind.
+        OutRec outRec(const SpoolRec& rec) {
+            Json line = Json::parse(rec.line, nullptr, false);
+            Json h = {{"seq", rec.seq}, {"at", rec.at}, {"kind", rec.kind}};
+            OutRec o;
+            const Json data = line.is_object() && line.contains("data") ? line["data"] : Json();
+            if (BatchPacker::isImage(rec)) {
+                if (rec.kind == "image") h["name"] = rec.name;
+                // A JPEG that is gone goes empty: the server refuses it,
+                // which settles it.
+                if (!spool.blob(rec.seq, o.body)) o.body.clear();
+            } else if (rec.kind == "heartbeat") {
+                h["responding"] = jsafe::boolean(data, "responding", true);
+                h["screenshots"] = jsafe::boolean(jsafe::object(data, "caps"), "screenshots", !noScreenshots);
+                o.body = dumpSafe(data);
+            } else if (rec.kind == "event") {
+                h["event"] = jsafe::str(data, "event", "alert");
+                o.body = dumpSafe(Json{{"text", jsafe::str(data, "text")}});
+            } else {   // remote-desktop
+                o.body = dumpSafe(data);
+            }
+            o.header = dumpSafe(h);
+            return o;
+        }
+
+        bool sendBatch(const vector<SpoolRec>& batch, size_t& batchCap) {
             string id = spool.id();
             uint64_t from = spool.from();
-            RecReply r;
-            const auto& first = batch.front();
-            string jpg;
-            bool img = (first.kind == "thumb" || first.kind == "image") && spool.blob(first.seq, jpg);
-            if (img) {
-                r = push.image(id, from, first.seq, first.at, first.kind, first.name, jpg);
-            } else {
-                // JSON records (an image whose file is gone rides along as
-                // is: the server refuses it, which settles it).
-                vector<string> lines;
-                for (auto& rec : batch) lines.push_back(rec.line);
-                r = push.records(id, from, lines);
-            }
+            vector<OutRec> out;
+            out.reserve(batch.size());
+            for (auto& rec : batch) out.push_back(outRec(rec));
+            RecReply r = push.records(id, from, out);
             if (r.kind != RecReply::Refused && r.kind != RecReply::Mismatch && r.status > 0) {
                 if (refusedWarned) {
                     refusedWarned = false;
@@ -3148,7 +3224,10 @@ private:
             case RecReply::Stored:
             case RecReply::Partial:
                 noteServerTakesUs();
+                batchCap = min(records::kMaxBatchRecords, batchCap * 2);   // back up after a 413
+                maxAccepted = max(maxAccepted, r.sent);
                 applyServerView(r, id);
+                updateCovered();
                 return r.kind == RecReply::Stored;   // 507: the rest goes next cycle
             case RecReply::Mismatch:   // records stay in the spool; said once
                 noteVersionMismatch("records", r.status, r.text);
@@ -3165,6 +3244,75 @@ private:
                 }
                 retryAt = chrono::steady_clock::now() + chrono::seconds(kSlowRetrySec);
                 return false;
+            case RecReply::TooLarge:
+                // 413: fewer records per request (down to one) until one
+                // goes through; one record alone refused is kept and tried
+                // again slowly, like a rejection: nothing is dropped.
+                if (batch.size() > 1) {
+                    // One record that makes up over half the request (a big
+                    // image among heartbeats) goes alone next, the others go
+                    // on without it; else fewer records per request.
+                    auto big = max_element(batch.begin(), batch.end(), [](const SpoolRec& a, const SpoolRec& b) {
+                        return max<int64_t>(a.bytes, (int64_t)a.line.size()) < max<int64_t>(b.bytes, (int64_t)b.line.size());
+                    });
+                    if ((size_t)max<int64_t>(big->bytes, (int64_t)big->line.size()) * 2 > r.sent &&
+                        suspects.size() < kMaxHeld) {
+                        suspects[big->seq] = *big;
+                        return true;
+                    }
+                    batchCap = max<size_t>(1, batch.size() / 2);
+                    logNotice("anchorbolt") << "[records] server refused a request of " << batch.size()
+                                            << " records as too large (HTTP 413): sending at most "
+                                            << batchCap << " per request";
+                    return false;
+                }
+                {
+                    // One record alone is too large for the server or a proxy
+                    // in front of it: it stays in the spool and waits on its
+                    // own (60 s, doubling up to an hour); the rest go on. Only
+                    // when the server has taken a request from us and every
+                    // one it took was smaller (the logs' rule): otherwise it
+                    // refuses even small bodies (a proxy, or for a while), and
+                    // holding would only hold every record one by one, so the
+                    // whole channel waits instead. At most kMaxHeld are held.
+                    const SpoolRec& rec = batch.front();
+                    auto h = held.find(rec.seq);
+                    if (maxAccepted == 0 || r.sent <= maxAccepted || (h == held.end() && held.size() >= kMaxHeld)) {
+                        string said = "413 " + r.text;
+                        if (said != rejectedSaid) {
+                            rejectedSaid = said;
+                            string msg = "[records] server refused a request of one record (" + to_string(r.sent) +
+                                         " bytes) as too large (HTTP 413: " + r.text + ") though it took none or "
+                                         "ones at least this big from us" +
+                                         (held.size() >= kMaxHeld ? " (or " + to_string(kMaxHeld) + " records are held already)" : string()) +
+                                         "; records stay in the spool here, retrying every " + to_string(kSlowRetrySec) + "s";
+                            logWarning("anchorbolt") << msg;
+                            eventLog(msg);
+                        }
+                        retryAt = chrono::steady_clock::now() + chrono::seconds(kSlowRetrySec);
+                        batchCap = records::kMaxBatchRecords;
+                        // The path may have shrunk (a proxy's limit lowered):
+                        // what it took before says nothing now. The next
+                        // request that goes through sets the measure again, so
+                        // this record is held next time if it is still too big.
+                        maxAccepted = 0;
+                        return false;
+                    }
+                    int sec = h == held.end() ? kHeldRetrySec : min(h->second.sec * 2, kHeldMaxSec);
+                    if (h == held.end()) {
+                        string msg = "[records] server refused record " + to_string(rec.seq) + " (" + rec.kind +
+                                     (rec.name.empty() ? string() : " '" + rec.name + "'") + ", " +
+                                     to_string(rec.bytes > 0 ? rec.bytes : (int64_t)rec.line.size()) +
+                                     " bytes) on its own as too large (HTTP 413: " + r.text +
+                                     "); it stays in the spool and is tried again later, the other records go on";
+                        logWarning("anchorbolt") << msg;
+                        eventLog(msg);
+                    }
+                    held[rec.seq] = Held{chrono::steady_clock::now() + chrono::seconds(sec), sec};
+                    batchCap = records::kMaxBatchRecords;
+                    updateCovered();
+                    return true;
+                }
             case RecReply::Rejected: {
                 // Said once per distinct reply; the records stay in the spool.
                 string said = to_string(r.status) + " " + r.text;
@@ -3201,6 +3349,9 @@ private:
                 done.clear();
                 acked = 0;
                 ackedSnap = 0;
+                held.clear();   // seqs of the old identity
+                suspects.clear();
+                updateCovered();
                 return;
             }
             if (r.seq < acked) {
@@ -3223,6 +3374,7 @@ private:
             acked = r.seq;
             ackedSnap = acked;
             spool.settle(acked);
+            updateCovered();
         }
 
         // One log batch, alternating the two sources while both have work,
@@ -3318,6 +3470,7 @@ private:
         static constexpr int kSlowRetrySec = 60;
 
         VenueStore& store;
+        const bool noScreenshots;      // --no-screenshots (a heartbeat without caps says so)
 
         // --- guarded by mu (loop <-> sender) ---
         mutex mu;
@@ -3338,6 +3491,7 @@ private:
         // --- thread-safe on its own ---
         RecordStore& spool;
         atomic<uint64_t> ackedSnap{0}; // acked, for the saver
+        atomic<uint64_t> coveredSnap{0};   // every seq up to this is held by the server or held back here
 
         // --- sender thread only ---
         ServerPush push;
@@ -3352,6 +3506,25 @@ private:
         uint64_t acked = 0;            // ...every seq up to this one
         bool refusedWarned = false;
         string rejectedSaid;           // 400/413/415: the reply last logged ("" = none)
+        size_t liveCap = records::kMaxBatchRecords;      // records per request, live lane (smaller after a 413)
+        size_t backlogCap = records::kMaxBatchRecords;   // ...backlog lane
+        size_t maxAccepted = 0;        // largest records request body the server took (this process)
+        // Records refused on their own as too large (413): not sent before
+        // `until`; the wait doubles each time.
+        struct Held { chrono::steady_clock::time_point until; int sec; };
+        map<uint64_t, Held> held;
+        map<uint64_t, SpoolRec> suspects;   // to go alone next (see recordStep)
+        static constexpr int kHeldRetrySec = 60;
+        static constexpr int kHeldMaxSec = 3600;
+        static constexpr size_t kMaxHeld = 64;
+
+        // coveredSnap for deliverNow: every seq up to it is on the server or
+        // held back here.
+        void updateCovered() {
+            records::RangeSet c = done;
+            for (auto& [s, h] : held) { (void)h; c.add(s); }
+            coveredSnap = c.contiguous();
+        }
     };
 
     shared_ptr<Core> core_;
@@ -3772,7 +3945,7 @@ array<double, 4> rect(double fx, double fy, double winW, double winH, double dpi
 // server, so it goes wherever the records go (proxies included).
 //
 // Threads, each with its own connection so none waits on another:
-//   - control: polls POST /api/control/<id> every 3 s (0.5 s for 30 s after a
+//   - control: polls POST /api/v/<id>/control every 3 s (0.5 s for 30 s after a
 //     command, while live, or when the server asks), carrying the ids of
 //     received commands (ack) and finished results; the reply carries commands
 //   - runners: one runs the commands that ask the app (tool calls, live
@@ -3784,8 +3957,8 @@ array<double, 4> rect(double fx, double fy, double winW, double winH, double dpi
 //     mode's step may cap it lower) while the server says a browser is watching; a call
 //     takes longer than a frame interval, so up to kMaxCaptures run at once
 //     (each on its own capture thread and connection). Upload slots, 2 to
-//     kMaxUploadSlots by the round trip, POST them as raw JPEG to
-//     /api/liveframe/<id>, so a slow round trip does not cut the frame rate.
+//     kMaxUploadSlots by the round trip, POST them (framed, Frames.h) to
+//     /api/v/<id>/live, so a slow round trip does not cut the frame rate.
 //     Width, quality and the fps cap follow the uplink and the server's
 //     live.mode (LiveLadder), capped by the server's live.maxWidth (liveCap). While the reply's live.focus says a browser's
 //     mouse is over the frame, each capture also takes a full-resolution
@@ -3829,6 +4002,13 @@ public:
 private:
     static constexpr int kDrainSec = 2;
     static constexpr chrono::seconds kRemoteRestartInterval{60};
+    // The most a command result may take in a control poll (its JSON); a
+    // bigger one is answered as an error. Well under serve's 16 MiB.
+    static constexpr size_t kMaxResultBytes = 8 * 1024 * 1024;
+    static Json resultTooLarge(const Json& r, size_t n) {
+        return Json{{"id", jsafe::str(r, "id")}, {"ok", false},
+                    {"error", "result too large (" + to_string(n) + " bytes)"}};
+    }
 
     struct Core {
         explicit Core(const StartOptions& o) : opt(o), run(randomId()) { machineUptimeSec(); }
@@ -3894,7 +4074,7 @@ private:
             tcx::curl::HttpClient cli;
             cli.setBaseUrl(opt.serverUrl);
             if (!opt.token.empty()) cli.setBearerToken(opt.token);
-            const string path = "/api/control/" + opt.appId;
+            const string path = string(proto::kPrefix) + opt.appId + "/control";
             bool reachable = true, refusedWarned = false;
             string rejectedSaid;   // 400/415: the reply last logged ("" = none)
             auto nextAt = chrono::steady_clock::now();   // first poll at once
@@ -3918,15 +4098,31 @@ private:
                     }
                     if (results.empty() && ackPending.empty()) break;
                 }
-                // One request: acks, results and the live state. The last one
-                // says closing, so the server hands it no new commands.
+                // One request: acks and results. The last one says closing,
+                // so the server hands it no new commands.
                 vector<string> acks(ackPending.begin(), ackPending.end());
                 vector<Json> sent;
-                sent.swap(results);
+                // A result over kMaxResultBytes (a huge screenshot, say)
+                // would make every poll too large: it goes as an error
+                // instead. After a 413 the results go one per poll, and
+                // one that is refused alone is replaced the same way.
+                for (auto& r : results) {
+                    size_t n = dumpSafe(r).size();
+                    if (n > kMaxResultBytes) r = resultTooLarge(r, n);
+                }
+                if (bareNext && !last) {
+                    // A poll without results, to measure what the path takes
+                    // now (see the 413 below); the results stay queued.
+                } else if (soloResults && results.size() > 1) {
+                    sent.push_back(std::move(results.front()));
+                    results.erase(results.begin());
+                } else {
+                    sent.swap(results);
+                }
+                bareNext = false;
                 Json body = {{"proto", proto::kProto}, {"version", proto::venueVersion()},
                              {"run", run}, {"uptime", machineUptimeSec()},
-                             {"agent", kAnchorboltVersion}, {"ack", acks},
-                             {"results", sent}, {"live", {{"on", liveRunning.load()}}}};
+                             {"ack", acks}, {"results", sent}};
                 if (last) body["closing"] = true;
                 long timeout = last ? max<long>(1, (long)chrono::duration_cast<chrono::seconds>(
                                                    deadline - chrono::steady_clock::now()).count())
@@ -3934,7 +4130,8 @@ private:
                 lock.unlock();
                 cli.setTimeout(timeout);
                 auto sentAt = chrono::steady_clock::now();
-                auto res = cli.request("POST", path, dumpSafe(body), "application/json");
+                const string data = dumpSafe(body);
+                auto res = cli.request("POST", path, data, "application/json");
                 Json j = Json::parse(res.body, nullptr, false);
                 lock.lock();
                 int st = res.statusCode;
@@ -3944,6 +4141,8 @@ private:
                 // A small request: the live ladder's round trip floor.
                 if (ok) ladder.roundTrip(chrono::duration<double, milli>(now - sentAt).count());
                 auto wait = chrono::milliseconds(control::kIdlePollMs);
+                if (ok) maxAcceptedPoll = max(maxAcceptedPoll, data.size());
+                if (ok && results.empty()) soloResults = false;
                 if (ok) {
                     for (auto& id : acks) ackPending.erase(id);
                     if (!reachable) logNotice("anchorbolt") << "command channel: fleet server reachable again";
@@ -3959,9 +4158,29 @@ private:
                     wait = interval();
                 } else {
                     // Not delivered: the results go again (they are also the acks).
+                    // One result refused alone goes as an error only when the
+                    // server has taken a poll from us and every one it took
+                    // was smaller (the logs' rule); otherwise it refuses even
+                    // small polls (a proxy, or for a while): kept, tried in 60 s.
+                    if (st == 413 && sent.size() == 1 && maxAcceptedPoll > 0 && data.size() > maxAcceptedPoll) {
+                        logWarning("anchorbolt") << "command channel: the result of " << jsafe::str(sent[0], "id")
+                                                 << " was refused as too large (HTTP 413, a " << data.size()
+                                                 << "-byte poll; it took " << maxAcceptedPoll
+                                                 << "-byte ones before); it goes as an error";
+                        sent[0] = resultTooLarge(sent[0], dumpSafe(sent[0]).size());
+                    } else if (st == 413 && sent.size() > 1) {
+                        soloResults = true;
+                    } else if (st == 413 && sent.size() == 1) {
+                        // The path may have shrunk (a proxy's limit lowered):
+                        // measure it again with a poll without results, so the
+                        // next 413 of this result alone turns it into the error.
+                        maxAcceptedPoll = 0;
+                        bareNext = true;
+                    }
                     results.insert(results.begin(), sent.begin(), sent.end());
-                    if (st == 200 || proto::isMismatch(st, res.body)) {
-                        noteVersionMismatch("control", st, res.body);   // said once
+                    string why = venueRefusal(st, j);
+                    if (!why.empty()) {
+                        noteVersionMismatch("control", st, why);   // said once
                         wait = chrono::seconds(60);
                     } else if (st == 401 || st == 403) {
                         if (!refusedWarned) {
@@ -3970,14 +4189,15 @@ private:
                                                      << st << "): check the agent token; retrying every 60 s";
                         }
                         wait = chrono::seconds(60);
-                    } else if (st == 400 || st == 415) {
+                    } else if (st == 400 || st == 413 || st == 415 || st == 200) {
                         // Said once per distinct reply (415: a proxy or the
-                        // server refused the content type).
-                        string said = to_string(st) + " " + res.body.substr(0, 200);
+                        // server refused the content type; 200: a reply that
+                        // is not the fleet server's).
+                        string said = to_string(st) + " " + replyError(j, res.body);
                         if (said != rejectedSaid) {
                             rejectedSaid = said;
                             logWarning("anchorbolt") << "command channel: the fleet server rejected a poll (HTTP "
-                                                     << st << "): " << res.body.substr(0, 200)
+                                                     << st << "): " << replyError(j, res.body)
                                                      << "; retrying every 60 s";
                         }
                         wait = chrono::seconds(60);
@@ -4015,13 +4235,14 @@ private:
                 fastUntil = now + chrono::seconds(control::kFastForSec);
             }
             if (!quickJobs.empty() || !appJobs.empty()) cv.notify_all();
+            // What else the server wants from this venue.
+            g_rdWanted = jsafe::boolean(jsafe::object(j, "want"), "remoteDesktop", false);
             if (!j.is_object() || !j.contains("live")) return;
             const Json& l = j["live"];
             if (l.is_object()) {
                 if (opt.noScreenshots) return;   // never stream (no images leave this machine)
-                liveFps = (int)std::clamp<int64_t>(jsafe::i64(l, "fps", 10), 1, kMaxLiveFps);
-                // The width cap: maxWidth. The step picks the quality (the
-                // reply's width and quality are not read).
+                // The width cap: maxWidth. The step picks the quality and the
+                // frame rate (at most control::kLiveMaxFps).
                 int64_t cap = jsafe::i64(l, "maxWidth", control::kLiveDefaultMaxWidth);
                 liveMaxWidth = (int)std::clamp<int64_t>(cap, control::kLiveMinWidth, control::kLiveMaxWidthLimit);
                 // The mode, and for detail
@@ -4339,7 +4560,6 @@ private:
         // give up on a call the app is still working on and stack another behind it.
         static constexpr int kLiveFailsBeforeBackoff = 3;
         static constexpr chrono::seconds kLiveBackoff{5};
-        static constexpr int kMaxLiveFps = 30;
         static constexpr int kMaxCaptures = 3;      // tc_get_screenshot calls at once
         static constexpr int kMaxUploadSlots = 4;   // live frame POSTs at once (each holds a serve worker)
         static constexpr size_t kLatencyWindow = 30;   // captures the latency is taken over
@@ -4361,15 +4581,15 @@ private:
                 default: return min(cap, 1920);   // balanced
             }
         }
-        // The target fps (mu held): the server's live.fps; in speed no more
+        // The target fps (mu held): control::kLiveMaxFps; in speed no more
         // than the app's own frame rate (health), which it could not show,
         // but at least kSpeedMinFps: an event-driven or idle app reports 1-2
         // fps and would leave speed below balanced. While live input came in
-        // the last kSpeedInputSec (someone is driving it), the server's fps.
+        // the last kSpeedInputSec (someone is driving it), the full rate.
         static constexpr int kSpeedMinFps = 10;
         static constexpr int kSpeedInputSec = 2;
         int liveTarget() const {
-            int t = liveFps;
+            int t = control::kLiveMaxFps;
             int app = g_appFps;
             if (liveModeWant == LiveMode::Speed && app > 0 &&
                 chrono::steady_clock::now() - liveInputAt > chrono::seconds(kSpeedInputSec))
@@ -4465,12 +4685,12 @@ private:
             }
         }
 
-        // kHdrWindow for a frame (mu held, after tookShot): the window in
-        // points and its dpiScale. The capture's own px size over its
-        // dpiScale first (it is this very frame's window), else the app's
-        // health (points; dpiScale from an earlier capture, 0 = not known).
-        // "" when neither says: the dashboard then waits for health.
-        string windowHdr(const livecrop::Shot& shot) const {
+        // A frame's "window" (mu held, after tookShot): the window in points
+        // and its dpiScale. The capture's own px size over its dpiScale first
+        // (it is this very frame's window), else the app's health (points;
+        // dpiScale from an earlier capture, 0 = not known). null when
+        // neither says: the dashboard then waits for health.
+        Json windowJson(const livecrop::Shot& shot) const {
             double dpi = shot.dpiScale > 0 ? shot.dpiScale : shotDpi;
             long w = 0, h = 0;
             if (shot.sourceWidth > 0 && shot.sourceHeight > 0 && dpi > 0) {
@@ -4480,10 +4700,8 @@ private:
                 w = g_appWinW;
                 h = g_appWinH;
             }
-            if (w <= 0 || h <= 0) return "";
-            char buf[96];
-            snprintf(buf, sizeof buf, "%ld,%ld,%.4g", w, h, dpi);
-            return buf;
+            if (w <= 0 || h <= 0) return Json();
+            return Json{{"width", w}, {"height", h}, {"dpiScale", dpi}};
         }
 
         // One capture to make: its number (call order) and the step's settings.
@@ -4591,8 +4809,8 @@ private:
                 if (liveGen != gen) return;   // a newer run took over: it logs its own stop
                 pendingFrame.clear();
                 pendingCrop.clear();
-                pendingCropHdr.clear();
-                pendingWindowHdr.clear();
+                pendingCropRect = Json();
+                pendingWindow = Json();
                 reason = stopping ? "shutdown" : liveStopReason;
             }
             eventLog("live stream stopped (" + reason + ")");
@@ -4691,6 +4909,7 @@ private:
                     }
                 }
                 auto now = chrono::steady_clock::now();
+                const int64_t capturedAt = unixMs();   // the frame's "at"
                 usedAt = now;
                 lock.lock();
                 --caps.inflight;
@@ -4726,18 +4945,18 @@ private:
                         ladder.captured(uploading >= uploadSlots || !pendingFrame.empty());
                         pendingFrame = std::move(shot->jpg);
                         pendingCrop.clear();
-                        pendingCropHdr.clear();
+                        pendingCropRect = Json();
                         if (cropAsked && !shot->cropJpg.empty() && shot->cropSourceWidth > 0 &&
                             shot->cropSourceHeight > 0) {
                             pendingCrop = std::move(shot->cropJpg);
-                            pendingCropHdr = to_string(pendingCrop.size()) + "," + to_string(shot->x) + "," +
-                                             to_string(shot->y) + "," + to_string(shot->w) + "," +
-                                             to_string(shot->h) + "," + to_string(shot->cropSourceWidth) +
-                                             "," + to_string(shot->cropSourceHeight);
+                            pendingCropRect = {{"x", shot->x}, {"y", shot->y}, {"w", shot->w}, {"h", shot->h},
+                                               {"sourceWidth", shot->cropSourceWidth},
+                                               {"sourceHeight", shot->cropSourceHeight}};
                         }
-                        pendingWindowHdr = windowHdr(*shot);
+                        pendingWindow = windowJson(*shot);
                         pendingNo = ++frameNo;
                         pendingStep = t.step;
+                        pendingAt = capturedAt;
                         cv.notify_all();
                     }
                     caps.fails = 0;
@@ -4760,57 +4979,56 @@ private:
 
         // One upload slot (index i; slots from uploadSlots on wait): sends the
         // newest captured frame and takes the reply like a control poll's. A
-        // frame with a crop goes as one body, the crop's JPEG after the
-        // frame's (kHdrCrop), so the two stay paired and the ladder times both.
+        // frame with a crop goes as one body (Frames.h): the batch header,
+        // the frame, then the crop, so the two stay paired and the ladder
+        // times both.
         void uploadLoop(int i) {
             tcx::curl::HttpClient cli;
             cli.setBaseUrl(opt.serverUrl);
             cli.setTimeout(5);
-            const string path = "/api/liveframe/" + opt.appId;
+            if (!opt.token.empty()) cli.setBearerToken(opt.token);
+            const string path = string(proto::kPrefix) + opt.appId + "/live";
             unique_lock<mutex> lock(mu);
             for (;;) {
                 cv.wait(lock, [&] { return stopping || (!pendingFrame.empty() && i < uploadSlots); });
                 if (stopping) break;
-                string jpg, cropHdr;
+                string jpg, crop;
                 jpg.swap(pendingFrame);
-                jpg += pendingCrop;
-                cropHdr.swap(pendingCropHdr);
-                pendingCrop.clear();
-                string windowH;
-                windowH.swap(pendingWindowHdr);
+                crop.swap(pendingCrop);
+                Json cropRect, window;
+                cropRect.swap(pendingCropRect);
+                window.swap(pendingWindow);
                 uint64_t no = pendingNo;
                 int step = pendingStep;
+                int64_t at = pendingAt;
                 // A detail frame is the window's own size: give it time on a
                 // slow link (the others are small enough for 5 s).
                 const int timeoutSec = ladder.mode() == LiveMode::Detail ? 30 : 5;
                 vector<string> acks(ackPending.begin(), ackPending.end());
                 ++uploading;
                 lock.unlock();
-                string ackHdr;
-                for (auto& a : acks) ackHdr += (ackHdr.empty() ? "" : ",") + a;
-                // Headers afresh per frame: the crop header comes and goes.
-                cli.clearHeaders();
-                if (!opt.token.empty()) cli.setBearerToken(opt.token);
-                cli.addHeader(proto::kHdrProto, to_string(proto::kProto));
-                cli.addHeader(proto::kHdrVersion, proto::venueVersion());
-                cli.addHeader(control::kHdrRun, run);
-                if (!cropHdr.empty()) cli.addHeader(control::kHdrCrop, cropHdr);
-                if (!windowH.empty()) cli.addHeader(control::kHdrWindow, windowH);
-                cli.addHeader(control::kHdrFrame, to_string(no));
-                cli.addHeader(control::kHdrStep, to_string(step));
-                cli.addHeader(control::kHdrUptime, to_string(machineUptimeSec()));
-                cli.addHeader(control::kHdrAck, ackHdr.empty() ? "-" : ackHdr);
+                string body;
+                frames::append(body, dumpSafe(Json{{"proto", proto::kProto}, {"version", proto::venueVersion()},
+                                                   {"run", run}, {"uptime", machineUptimeSec()},
+                                                   {"ack", acks}}));
+                Json fh = {{"frame", no}, {"at", at}, {"step", step}};
+                if (!window.is_null()) fh["window"] = window;
+                frames::append(body, dumpSafe(fh), jpg);
+                if (!crop.empty() && !cropRect.is_null())
+                    frames::append(body, dumpSafe(Json{{"crop", cropRect}}), crop);
                 cli.setTimeout(timeoutSec);
                 auto sentAt = chrono::steady_clock::now();
-                auto res = cli.request("POST", path, jpg, "image/jpeg");
+                auto res = cli.request("POST", path, body, frames::kContentType);
                 double ms = chrono::duration<double, milli>(chrono::steady_clock::now() - sentAt).count();
                 Json j = Json::parse(res.body, nullptr, false);
                 lock.lock();
                 --uploading;
                 bool ok = res.statusCode == 200 && j.is_object() && j.contains("proto") &&
                           jsafe::i64(j, "proto", -1) == proto::kProto;
-                if (!ok && proto::isMismatch(res.statusCode, res.body))
-                    noteVersionMismatch("live frames", res.statusCode, res.body);
+                if (!ok) {
+                    string why = venueRefusal(res.statusCode, j);
+                    if (!why.empty()) noteVersionMismatch("live frames", res.statusCode, why);
+                }
                 if (!ok && (res.statusCode == 401 || res.statusCode == 403)) {
                     if (!liveRefusedWarned) {   // said once, like the command channel
                         liveRefusedWarned = true;
@@ -4858,11 +5076,13 @@ private:
         int running = 0;           // commands being run right now
         chrono::steady_clock::time_point fastUntil{}, notBefore{};
         int hintMs = 0;            // the server's pollMs
+        bool soloResults = false;  // after a 413: one result per poll until they are out
+        size_t maxAcceptedPoll = 0;   // largest control poll body the server took (this process)
+        bool bareNext = false;     // the next poll goes without results (re-measure after a 413)
 
         atomic<bool> liveRunning{false};
         atomic<uint64_t> liveGen{0};
         string liveStopReason;
-        atomic<int> liveFps{10};
         atomic<int> liveMaxWidth{control::kLiveDefaultMaxWidth};   // the server's cap
         LiveMode liveModeWant = LiveMode::Balanced;   // the server's live.mode
         bool liveMaxWidthSet = false;   // live.maxWidthSet: serve's cap was set explicitly
@@ -4871,10 +5091,11 @@ private:
         LiveLadder ladder;         // width and quality; kept across streams of this run
         string pendingFrame;       // newest captured frame waiting for a slot
         string pendingCrop;        // ...its crop ("" = none)
-        string pendingCropHdr;     // ...and the crop's kHdrCrop value
-        string pendingWindowHdr;   // ...and its kHdrWindow value ("" = not known)
+        Json pendingCropRect;      // ...the crop's rect and the window in px (null = no crop)
+        Json pendingWindow;        // ...the frame's window (null = not known)
         uint64_t pendingNo = 0, frameNo = 0;
         int pendingStep = 0;       // ...and the step it was taken at
+        int64_t pendingAt = 0;     // ...and when it was captured (venue unix ms)
         int uploading = 0;         // upload slots with a frame in flight
         int uploadSlots = 2;       // ...slots in use now (2 to kMaxUploadSlots, by the round trip)
         double captureMs = 0;      // a capture's latency: the slowest of captureLat (0 = none yet)
@@ -5218,21 +5439,41 @@ bool savePairTokenFile(const fs::path& file, const string& appId,
     return fs::exists(file, ec);
 }
 
+// Why a bootstrap request (pair, whoami) failed, for the person at the
+// terminal: the server's message, or what a 404 or no answer means.
+string bootstrapError(const string& what, const string& serverUrl, const tcx::curl::HttpResponse& res) {
+    if (res.statusCode == 0) return "server " + serverUrl + " unreachable";
+    Json j = Json::parse(res.body, nullptr, false);
+    string why = venueRefusal(res.statusCode, j);
+    if (why.empty()) why = replyError(j, res.body);
+    return what + " failed (HTTP " + to_string(res.statusCode) + "): " + why;
+}
+
 // Ask the fleet server which id this agent token authenticates (POST
-// /api/whoami). Lets an app run with just its token and no client-side id.
-optional<string> resolveIdFromServer(const string& serverUrl, const string& token) {
+// /api/v/whoami). Lets an app run with just its token and no client-side id.
+// On failure, err says why (a bad token, another version, no /api/v).
+optional<string> resolveIdFromServer(const string& serverUrl, const string& token, string& err) {
     tcx::curl::HttpClient cli;
     cli.setBaseUrl(serverUrl);
     cli.setTimeout(5);
     cli.setBearerToken(token);
-    auto res = cli.request("POST", "/api/whoami", "", "application/json");
-    if (res.statusCode != 200) return nullopt;
-    try {
-        Json j = Json::parse(res.body);
-        string id = jsafe::str(j, "app");
-        if (!id.empty()) return id;
-    } catch (...) {}
-    return nullopt;
+    auto res = cli.request("POST", string(proto::kPrefix) + "whoami",
+                           Json({{"proto", proto::kProto}, {"version", proto::venueVersion()}}).dump(),
+                           "application/json");
+    if (res.statusCode != 200) {
+        err = bootstrapError("whoami", serverUrl, res);
+        if (res.statusCode == 401) err += " (the token is revoked, or --server is another fleet server)";
+        return nullopt;
+    }
+    Json j = Json::parse(res.body, nullptr, false);
+    string id = jsafe::str(j, "app");
+    if (id.empty()) { err = "whoami reply without an app id"; return nullopt; }
+    // The id names this venue's state dir: only what serve itself accepts.
+    if (!proto::validId(id)) {
+        err = "whoami reply has an invalid app id ([A-Za-z0-9._-]{1,64} expected): is --server a fleet server?";
+        return nullopt;
+    }
+    return id;
 }
 
 // Redeem a 6-digit pairing code at the fleet server for this app's
@@ -5242,19 +5483,28 @@ bool redeemPairCode(const string& serverUrl, const string& code,
     tcx::curl::HttpClient cli;
     cli.setBaseUrl(serverUrl);
     cli.setTimeout(5);
-    auto res = cli.request("POST", "/api/pair", Json({{"code", code}}).dump(), "application/json");
+    auto res = cli.request("POST", string(proto::kPrefix) + "pair",
+                           Json({{"proto", proto::kProto}, {"version", proto::venueVersion()},
+                                 {"code", code}}).dump(),
+                           "application/json");
     if (res.statusCode != 200) {
-        err = res.statusCode ? "pairing failed (HTTP " + to_string(res.statusCode) + ": " + res.body + ")"
-                             : "server " + serverUrl + " unreachable";
+        err = bootstrapError("pairing", serverUrl, res);
         return false;
     }
-    Json pr;
-    try { pr = Json::parse(res.body); }
-    catch (...) { err = "pairing response was not JSON"; return false; }
+    Json pr = Json::parse(res.body, nullptr, false);
+    if (!pr.is_object()) { err = "pairing response was not JSON"; return false; }
     opt.appId = jsafe::str(pr, "app");
     opt.token = jsafe::str(pr, "token");
     if (opt.appId.empty() || opt.token.empty()) {
         err = "pairing response missing app/token";
+        return false;
+    }
+    // The id names this venue's state dir: only what serve itself accepts.
+    if (!proto::validId(opt.appId)) {
+        err = "pairing reply has an invalid app id (" + to_string(opt.appId.size()) +
+              " chars; [A-Za-z0-9._-]{1,64} expected): is --server a fleet server?";
+        opt.appId.clear();
+        opt.token.clear();
         return false;
     }
     return true;
@@ -6026,7 +6276,7 @@ int cmdStart(const vector<string>& args) {
     // Fleet identity. Joining a fleet (--server) is secure by default: it needs
     // an agent token (from `token agent new` or a pairing code), and the id is
     // derived from that token server-side — never supplied by the app. A
-    // token with no cached id resolves once via /api/whoami, then persists.
+    // token with no cached id resolves once via /api/v/whoami, then persists.
     bool resolvedId = false;
 
     if (serverMismatch) {
@@ -6070,10 +6320,10 @@ int cmdStart(const vector<string>& args) {
             }
         }
         if (opt.appId.empty()) {
-            auto id = resolveIdFromServer(opt.serverUrl, opt.token);
+            string err;
+            auto id = resolveIdFromServer(opt.serverUrl, opt.token, err);
             if (!id) {
-                cerr << "anchorbolt start: the server did not recognize this token"
-                        " (revoked, or wrong --server)" << endl;
+                cerr << "anchorbolt start: could not resolve the app id for this token: " << err << endl;
                 return 1;
             }
             opt.appId = *id;
@@ -6343,7 +6593,7 @@ int cmdStart(const vector<string>& args) {
                           {"screenshots", !opt.noScreenshots}, {"mcp", mcpState}};
             if (!appGit.empty()) hb["git"] = appGit;
             if (rdScanner)
-                if (auto rd = rdScanner->due()) hb["remoteDesktop"] = std::move(*rd);
+                if (auto rd = rdScanner->due()) push->remoteDesktop(rdesk::sanitize(*rd));
             push->heartbeat(std::move(hb));
         };
 

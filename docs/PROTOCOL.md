@@ -1,0 +1,543 @@
+# Venue ⇄ server protocol
+
+[日本語](PROTOCOL.ja.md) ・ [← Architecture](ARCHITECTURE.md)
+
+> **This is the development protocol: `"proto": 0`.** A venue (`anchorbolt
+> start`) and a fleet server (`anchorbolt-server serve`) talk only when both
+> run **the same AnchorBolt version**; anything else is refused with
+> `version_mismatch`. The wire may change in any release. A numbered,
+> versioned protocol comes later.
+
+This page is the complete reference of what goes between `anchorbolt start`
+(the venue side) and `anchorbolt-server serve`: every request the venue
+makes, the framing, every field, the replies, the errors and what the venue
+does on each. The dashboard's and the fleet MCP's endpoints (`GET /api/...`,
+`POST /api/command/...`, `/mcp`) are not part of it. The code that holds the
+constants: `common/Proto.h` (proto, error codes), `common/Frames.h`
+(framing), `common/Records.h` (records, limits), `common/Control.h` (control
+and live).
+
+- [Endpoints](#endpoints)
+- [Common to every request](#common-to-every-request)
+- [Framing](#framing)
+- [Errors](#errors)
+- [pair](#post-apivpair)
+- [whoami](#post-apivwhoami)
+- [records](#post-apivapprecords)
+- [log](#post-apivapplog)
+- [control](#post-apivappcontrol)
+- [live](#post-apivapplive)
+- [What the venue does on each reply](#what-the-venue-does-on-each-reply)
+- [Limits](#limits)
+- [Ids and times](#ids-and-times)
+
+---
+
+## Endpoints
+
+Every venue request is a `POST` under `/api/v/` (`v` for venue), so a proxy
+can tell venue traffic from browser traffic by the path.
+
+| path | auth | body | what |
+|---|---|---|---|
+| `POST /api/v/pair` | none: the code is the credential | JSON | a pairing code → the app id and its agent token |
+| `POST /api/v/whoami` | agent token | JSON | the agent token → its app id |
+| `POST /api/v/<app>/records` | agent token | framed | heartbeats, events, thumbnails, status images, remote desktop reports |
+| `POST /api/v/<app>/log` | agent token | JSON | a batch of log lines |
+| `POST /api/v/<app>/control` | agent token | JSON | the command poll: acks and results up, commands down |
+| `POST /api/v/<app>/live` | agent token | framed | one live frame (and its crop) |
+
+Any other path under `/api/v/` is a `404 not_found`. A server without
+`/api/v/` at all (an older AnchorBolt, or a URL that is not a fleet server)
+answers 404 too; the venue reads a 404 on any of these paths as exactly that
+(see [below](#what-the-venue-does-on-each-reply)).
+
+## Common to every request
+
+- **Version.** Every request carries `proto` (the integer `0`) and
+  `version` (the venue's AnchorBolt version, e.g. `"0.12.0"`): JSON bodies at
+  the top level, framed bodies in the first item's header. The server takes a
+  request only when `proto` is `0` and `version` is exactly its own version.
+  Pair and whoami carry them too, and pair is checked before the code is
+  looked at, so a code is not used up by a venue of another version.
+- **Auth.** `Authorization: Bearer <agent token>`, an agent token minted for
+  the app id in the path (`anchorbolt-server token agent new <app>` or a
+  pairing code). The server compares its SHA-256 with `config/apps.json`.
+  There is no open mode for venues. Operator tokens, sessions and share links
+  are never accepted here, and agent tokens never on dashboard endpoints.
+- **App id** (`<app>`, also a status image `name` and a record `kind`):
+  `[A-Za-z0-9._-]{1,64}`, not `.` or `..`. It becomes a directory name.
+- **Content-Type.** JSON bodies: `application/json`. Framed bodies:
+  `application/vnd.anchorbolt.frames`. Anything else is `415
+  unsupported_media_type`.
+- **Replies** are always JSON (`application/json`) and always carry `proto`.
+- **Body size.** At most 16 MiB (16,777,216 bytes) per request; more is `413
+  too_large`.
+- **Connections.** The server keeps a connection open (1 s keep-alive) only
+  for `/api/v/<app>/live` and for control polls in a fast phase; every other
+  reply says `Connection: close`.
+
+The order of the checks on a per-app endpoint: app id (`400 bad_request`),
+token (`401 unauthorized`), Content-Type (`415`), body syntax (`400
+bad_request`), version (`400 version_mismatch`), then the endpoint's own
+fields.
+
+## Framing
+
+`records` and `live` bodies are a sequence of items:
+
+```
+[u32 header length][header JSON][u32 body length][body bytes]
+[u32 header length][header JSON][u32 body length][body bytes]
+...
+```
+
+- Both lengths are unsigned 32-bit **big-endian** byte counts.
+- The header is one JSON object, UTF-8, 1 to 65,536 bytes.
+- The body is any bytes, 0 or more (a JPEG, a JSON text, opaque bytes).
+- The first item is the **batch header**; its body length is 0.
+- The items fill the body exactly: no padding, nothing after the last item.
+
+It is the browser live stream's convention (`GET /api/live/<id>/stream`)
+with a body length added. A body that does not parse this way (a length past
+the end, a truncated length, a header that is not a JSON object, an empty
+body) is `400 bad_request` with `message` saying where (`malformed frames:
+item 2: body length 99 runs past the end`). Nothing of such a request is
+stored.
+
+Later, with E2E encryption, the bodies become ciphertext and the headers stay
+the plaintext part; the framing does not change.
+
+## Errors
+
+Every error reply on a venue endpoint has this shape:
+
+```json
+{"ok": false, "error": "version_mismatch",
+ "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`) runs AnchorBolt 0.10.0 (protocol 0), this fleet server (`anchorbolt-server serve`) runs AnchorBolt 0.12.0 (protocol 0). Run the same AnchorBolt version on both sides.",
+ "proto": 0, "version": "0.12.0"}
+```
+
+| field | type | meaning |
+|---|---|---|
+| `ok` | bool | always `false` |
+| `error` | string | the code below; programs act on this |
+| `message` | string | for people; may change in any release |
+| `proto` | int | the server's protocol (0) |
+| `version` | string | the server's AnchorBolt version |
+
+Some errors carry more fields (`pos` with `log_moved`; `spool`, `seq`, `ahead`
+with `storage_full` on records).
+
+| code | status | when |
+|---|---|---|
+| `version_mismatch` | 400 | `proto` is not 0, or `version` is not the server's (or either is missing) |
+| `unauthorized` | 401 | no token, a wrong one, or one of another app; pair: an invalid or expired code |
+| `bad_request` | 400 | an invalid app id, a body that is not a JSON object, malformed frames, a missing required field (`spool`, `sentAt`, `run`) |
+| `unsupported_media_type` | 415 | the wrong Content-Type |
+| `too_large` | 413 | a body over 16 MiB (httplib's own 413, in this shape), more than 500 records in one request, a live frame or crop over 4 MiB |
+| `storage_full` | 507 | the server could not write (disk full, permissions); nothing that failed is acknowledged |
+| `unknown_log_source` | 400 | a log batch whose `src` is not `app` or `sup` |
+| `log_moved` | 409 | a log batch that does not continue the server's position; `pos` says where it is |
+| `rate_limited` | 429 | pair: 10 failed codes within 10 minutes lock all code redemption until the window passes |
+| `not_found` | 404 | a path under `/api/v/` that does not exist |
+| `server_error` | 500 | anything else that went wrong on the server (e.g. a token could not be minted) |
+
+The venue tells a version mismatch **only** by `error == "version_mismatch"`,
+never by a status or the message.
+
+---
+
+## POST /api/v/pair
+
+Turns a 6-digit pairing code into the app's id and a fresh agent token. An
+admin makes the code on the dashboard (`POST /api/admin/pair-code`); `start
+--pair <code>` (or the onboarding prompt) redeems it. No auth.
+
+Request (JSON):
+
+| field | type | req | meaning |
+|---|---|---|---|
+| `proto` | int | yes | 0 |
+| `version` | string | yes | the venue's AnchorBolt version |
+| `code` | string | yes | the 6-digit code, single use, valid 600 s |
+
+Reply `200`:
+
+| field | type | meaning |
+|---|---|---|
+| `ok` | bool | true |
+| `proto` | int | 0 |
+| `app` | string | the app id |
+| `token` | string | the agent token, `tc-` + 64 hex digits; shown once |
+
+Errors: `version_mismatch` (the code is not used), `unauthorized` (an
+invalid, expired or non-pairing code; counts toward the guard), `rate_limited`,
+`bad_request`, `unsupported_media_type`, `server_error`. Redeeming consumes the
+code even when it has expired. Pairing again replaces the app's token: the
+old one stops working.
+
+The venue saves the id and token and goes on; on any error it prints
+`pairing failed (HTTP <status>): <why>` and exits (`start --pair`)
+or asks again (the prompt).
+
+## POST /api/v/whoami
+
+Resolves the app id of an agent token, for a venue started with only a token.
+Called once, when a token is known and no app id is; the venue then saves
+the id.
+
+Request: `Authorization: Bearer <agent token>`, JSON:
+
+| field | type | req | meaning |
+|---|---|---|---|
+| `proto` | int | yes | 0 |
+| `version` | string | yes | the venue's version |
+
+Reply `200`: `{"ok": true, "proto": 0, "app": "<id>"}`.
+
+Errors: `version_mismatch` (checked before the token), `unauthorized` (an
+unknown or revoked token), `bad_request`, `unsupported_media_type`. The venue
+prints `could not resolve the app id for this token: whoami failed (HTTP
+<status>): <why>` and exits 1; for a 404 the why is "this server has no
+/api/v venue endpoints: it runs an older AnchorBolt, or --server is not a
+fleet server".
+
+## POST /api/v/&lt;app&gt;/records
+
+Everything the venue reports except logs and live frames is a **record**: a
+sequence number in the venue's spool, the venue time it was made, a kind and
+a body. The venue writes each record to its spool before sending it and
+deletes it once the server holds it (see
+[Record delivery](ARCHITECTURE.md#record-delivery--heartbeats-events-images)).
+One request carries any mix of kinds.
+
+Request: framed, `Content-Type: application/vnd.anchorbolt.frames`.
+
+**Item 0, the batch header** (body length 0):
+
+| field | type | unit | req | meaning |
+|---|---|---|---|---|
+| `proto` | int | — | yes | 0 |
+| `version` | string | — | yes | the venue's version |
+| `spool` | string | — | yes, 1–64 chars | the spool's identity: 16 random hex digits, new when the spool is reset |
+| `from` | u64 | seq | no (0) | the oldest seq the venue still has; the server counts every seq below it as settled |
+| `sentAt` | i64 | venue Unix ms | yes, > 0 | when this request was sent |
+
+**Items 1…n, one per record.** Header:
+
+| field | type | unit | req | meaning |
+|---|---|---|---|---|
+| `seq` | u64 | — | yes, ≥ 1 | the record's number in the spool, from 1 |
+| `at` | i64 | venue Unix ms | yes, > 0 | when the venue made it |
+| `kind` | string | — | yes | see below; `[A-Za-z0-9._-]{1,64}` for kinds the server does not know |
+| `name` | string | — | `image` | the status image's name (app id rule) |
+| `event` | string | — | `event` | the event type: `restart`, `up`, `down`, `update`, `stop`, `alert` (missing = `alert`) |
+| `responding` | bool | — | `heartbeat` | the app answers its health check (missing = true) |
+| `screenshots` | bool | — | `heartbeat` | images may leave this venue; false under `--no-screenshots` (missing = true) |
+
+A record with `seq` 0 or `at` ≤ 0 is skipped without being settled.
+
+Body by kind:
+
+| kind | body | the server |
+|---|---|---|
+| `heartbeat` | JSON object: the app's `tc_get_health` reply passed through, plus the venue's fields: `machine {memTotalBytes, memAvailBytes}` (bytes), `caps {control, update, reboot, screenshots, mcp}`, `git`, `custom` (the `tc_get_status` reply, when not empty). While the app does not answer: `{pid}` or `{pid, responding: false, silentSec}` | appends a row to `heartbeat-<day>.jsonl`; the newest becomes the app's health. It reads `responding` and `screenshots` from the **header**, never from the body |
+| `event` | JSON `{"text": "<string>"}` | appends a row to `alert-<day>.jsonl` and notifies (see late events); an empty `text` is refused |
+| `thumb` | the JPEG, 1 byte to 4 MiB | writes `thumbs/<stamp>.jpg`; a frame byte-identical to the newest and newer than it is acknowledged without a new file |
+| `image` | the JPEG, 1 byte to 4 MiB | writes `images/<name>/<stamp>.jpg`; at most 32 names per app, counting the new names in the same request (serve keeps the newest JPEG of each name in memory, so at most 32 × 4 MiB per app) |
+| `remote-desktop` | JSON array: the report `[{tool, id?, alias?, version?, config?, server?, apiServer?}]` (≤ 8 entries) | checks it again (`rdesk::sanitize`) and keeps it in memory and the app registry only, never in history; dropped when `--remote-desktop-links off`; an ID change records a `remote-desktop` event without the IDs |
+| any other kind | any bytes, up to 4 MiB | stores it opaque as `other/<kind>/<stamp>-<seq>.bin` (at most 16 such kinds per app, counting the ones already in `other/` and the new ones in the same request; the newest 1000 files per kind; removed after `--keep-days` like everything else, and an emptied kind dir goes too), counts it, never notifies, and shows it to the dashboard as `unknown: {<kind>: {atMs, count}}` in `/api/apps` (`count`: files known for the kind; `atMs` 0 for kinds only found on disk; the dashboard ignores it) |
+
+A record the server will never take (an empty or oversized image, a 33rd
+image name, an event without text, a heartbeat body that is not an object, a
+kind name outside the rule) is logged on the server and **refused**: settled
+and listed in `refused`, so it does not block the ones behind it. A thumb or
+image whose JPEG is gone from the venue goes with an empty body and is
+refused this way.
+
+Reply (`200`, or `507` when something could not be written):
+
+| field | type | meaning |
+|---|---|---|
+| `ok` | bool | false when a write failed |
+| `proto` | int | 0 |
+| `spool` | string | the spool the server tracks (the venue ignores a reply for another one) |
+| `seq` | u64 | every seq up to this one is stored or settled |
+| `ahead` | `[[a, b], …]` | stored ranges past `seq` (inclusive) |
+| `refused` | `[seq, …]` | only when some were: refused and settled in this request |
+| `error`, `message`, `version` | | only with 507: `storage_full` |
+
+The server deduplicates by (`spool`, `seq`): a resend is harmless, and a seq
+it holds is skipped. A new `spool` starts a new sequence. Records are
+acknowledged only once they are on disk.
+
+**Time.** The server stores a record at `arrival − max(0, sentAt − at)`,
+i.e. the elapsed time on the venue's clock applied to the server's clock;
+`sentAt − arrival` is shown on the dashboard as the venue's clock skew when it
+is 30 s or more.
+
+## POST /api/v/&lt;app&gt;/log
+
+The app's log and the supervisor's event log, shipped from the venue's daily
+files. The position is the venue file's name and a byte offset, per source.
+(Logs become records later; until then they keep this endpoint.)
+
+Request (JSON):
+
+| field | type | unit | req | meaning |
+|---|---|---|---|---|
+| `proto` | int | — | yes | 0 |
+| `version` | string | — | yes | the venue's version |
+| `src` | string | — | no (`app`) | `app` (the app's `TRUSSC_LOG_FILE`) or `sup` (the supervisor's log) |
+| `file` | string | — | yes | the venue's daily file name, e.g. `app-2026-12-22.log`; in `--no-disk` `app-mem-<id>.log` |
+| `end` | i64 | byte offset | yes | the batch ends here in `file` |
+| `lines` | string[] | — | yes | complete lines as written (no newline); any time stamp is inside the text |
+| `prev` | `{file, end}` or `null` | byte offset | yes | the server position the venue believes this continues (null = none) |
+| `reset` | bool | — | no | take it regardless of `prev` (a fresh `--no-disk` store, after a dropped line, or a resend from a file the server's position is not in) |
+
+The server appends a batch when it holds no position for `src`, when `prev`
+equals its position, or when `reset` is true. A batch that ends exactly at its
+position (same `file` and `end`) is the resend of one whose reply was lost:
+confirmed, not appended again. Each line is stored with the server's local
+time (`HH:MM:SS`) in `log-<server day>.jsonl`.
+
+Reply `200`:
+
+| field | type | meaning |
+|---|---|---|
+| `ok` | bool | true |
+| `proto` | int | 0 |
+| `pos` | `{file, end}` or `null` | the server's position for `src` now |
+
+Errors: `log_moved` (409, with `pos`: the venue moves its cursor there),
+`storage_full` (507: nothing appended, the position stays),
+`unknown_log_source`, and the common ones.
+
+## POST /api/v/&lt;app&gt;/control
+
+The command channel's poll. The venue sends it every 3 s, every 0.5 s for 30
+s after it received a command, while it streams live, and while the reply's
+`pollMs` asks for it. Commands also arrive in the replies to live frames.
+
+Request (JSON):
+
+| field | type | unit | req | meaning |
+|---|---|---|---|---|
+| `proto` | int | — | yes | 0 |
+| `version` | string | — | yes | the venue's version; the server keeps it for the dashboard (`agent` in `/api/apps`) |
+| `run` | string | — | yes, 1–64 chars | this `start` process: 16 random hex digits, new on every start |
+| `uptime` | i64 | s | no (−1) | the venue machine's uptime (monotonic), −1 = unknown; used to tell whether a reboot happened |
+| `ack` | string[] | — | no | ids of commands received (the server reads up to 256) |
+| `results` | object[] | — | no | finished commands (the server reads up to 64), below |
+| `closing` | bool | — | no | the venue's last poll before it exits: nothing new is handed to it |
+
+A result: `{"id": "<command id>", "ok": true, "result": {...}}` or `{"id",
+"ok": false, "error": "<text>"}`. `result` is `{message}` for restart, update,
+rollback and reboot, the MCP `tools/list` result for `list_tools`, and the
+tool's raw result for `call` (for an image tool it holds the base64 JPEG).
+Live input (`reply: false`) gets no result. Tool calls and their results
+pass through the server in plaintext and are not written to its disk. A
+result whose JSON is over 8 MiB is sent as `{"id", "ok": false, "error":
+"result too large (<n> bytes)"}` instead; after a 413 the venue sends the
+results one per poll, and one refused alone is replaced the same way.
+
+Reply `200`:
+
+| field | type | unit | meaning |
+|---|---|---|---|
+| `proto` | int | — | 0 |
+| `cmds` | object[] | — | commands for this run, at most 32 |
+| `live` | object or `null` | — | `null` = do not stream; an object = stream, below |
+| `pollMs` | int | ms | 500 while an operator has the app's detail view open, else 3000; the venue clamps it to 500–3000 |
+| `want` | object | — | what else the server asks of the venue; `{}` = nothing |
+
+`want`:
+
+| field | type | meaning |
+|---|---|---|
+| `remoteDesktop` | bool | send `remote-desktop` records (present, true, while `serve --remote-desktop-links on`); absent = do not scan |
+
+`live` (fields the venue reads):
+
+| field | type | unit | meaning |
+|---|---|---|---|
+| `maxWidth` | int | px | the frame width cap: `--live-max-width` (default 1920), or the smallest width a watching browser asked for; the venue clamps it to 320–3840 |
+| `mode` | string | — | `speed`, `balanced` or `detail` (anything else = balanced) |
+| `maxWidthSet` | bool | — | `--live-max-width` was given (detail honours only that cap) |
+| `serverMaxWidth` | int | px | `--live-max-width` without the browsers' widths |
+| `focus` | `{x, y, w?}` | x, y: 0–1 of the image; w: device px | a browser's mouse is over the frame: send a 256 px crop around it; `w` = that browser's shown width |
+
+The venue sends at most 30 frames a second (`control::kLiveMaxFps`); its
+mode's step may cap it lower. It stops by itself 10 s after the last reply
+that carried a `live` object.
+
+**Commands.** Every command has `id` (`"<8 hex serve epoch>-<n>"`, unique
+across serve restarts) and `action`. The server builds the command from
+these fields only, never from the caller's request as it came:
+
+| action | other fields | what the venue does |
+|---|---|---|
+| `restart` | — | restarts the app; at most one per 60 s |
+| `reboot` | `by` (string: who asked; the venue cuts it to 120 chars) | stops the app and reboots the machine, or refuses with the reason; answered by the supervision loop |
+| `update` | — | runs the update pipeline (refused under `--deny-update` or while one runs) |
+| `rollback` | — | restores `<binary>.prev` |
+| `list_tools` | — | MCP `tools/list` against the app |
+| `call` | `tool` (string), `args` (object), `reply` (bool, optional) | calls the app's MCP tool; `reply: false` = live input: no result, dropped if older than 3 s at the venue, expires on the server after 5 s, at most 64 queued, `tc_mouse_move` coalesced |
+
+Delivery: a command handed to a run is resent in every reply to that run
+until it is acknowledged or answered. It is never handed to another run; a
+new run makes the server answer it for the caller (`the venue's anchorbolt
+restarted before answering`, or for a reboot the verdict by `uptime`). The
+venue drops a repeat by id (it remembers the last 1024). A venue counts as
+connected for 10 s after its last poll; a command for a venue that is not
+fails at once. A caller waits 20 s for the result (45 s for reboot).
+
+Keep-alive: the server keeps the connection while the poll is in a fast
+phase (a `live` object or commands in the reply, `pollMs` < 3000, acks or
+results in the request, a command handed over within 30 s, or live frames
+from this app within the last 2 s); otherwise it answers `Connection: close`.
+
+## POST /api/v/&lt;app&gt;/live
+
+One live frame while a browser watches (`live` in the replies). Up to 4
+requests are in flight at once (2 in detail mode); the server keeps only the
+newest frame of a run.
+
+Request: framed, `Content-Type: application/vnd.anchorbolt.frames`.
+
+**Item 0, the batch header** (body length 0):
+
+| field | type | unit | req | meaning |
+|---|---|---|---|---|
+| `proto` | int | — | yes | 0 |
+| `version` | string | — | yes | the venue's version |
+| `run` | string | — | yes, 1–64 | same as control |
+| `uptime` | i64 | s | no | same as control |
+| `ack` | string[] | — | no | same as control (up to 256) |
+
+**Item 1, the frame** (body: the frame's JPEG, at most 4 MiB):
+
+| field | type | unit | req | meaning |
+|---|---|---|---|---|
+| `frame` | u64 | — | yes | the frame's number in the run, from 1; an older number than the newest stored for the run is not stored |
+| `at` | i64 | venue Unix ms | yes | when the venue got the frame from the app; the server keeps its own receive time too |
+| `step` | int | — | yes | the venue's ladder step (0 = sharpest; its meaning depends on `live.mode`), clamped to 0–99 |
+| `window` | `{width, height, dpiScale}` | points, points, px per point (0 = unknown) | no | the app's window for this frame, for click mapping; absent when unknown |
+
+**Item 2, the crop** (only while `live.focus` asks for one; body: the crop's
+JPEG, at most 4 MiB):
+
+| field | type | unit | meaning |
+|---|---|---|---|
+| `crop` | `{x, y, w, h, sourceWidth, sourceHeight}` | image px | the crop's rect in the window's image and the window's size, integers 0–100000 (w, h, sourceWidth, sourceHeight > 0); a crop that says otherwise is dropped, the frame kept |
+
+A request without item 1 only acknowledges (and gets a reply). The frame's
+width and quality are the venue's own choice by its step; they are not sent
+as values.
+
+Reply `200`: the same as control's (`{proto, cmds, live, pollMs, want}`), so
+input lands with the next frame. Live requests have no `results` and do not
+update the version kept for the dashboard. Errors: the common ones, and
+`too_large` for a frame or crop over 4 MiB.
+
+---
+
+## What the venue does on each reply
+
+"Slowly" = the request (or the same batch) is tried again in 60 s; the data
+stays where it is. The venue never drops data on an error: only a record the
+server names in `refused` is settled without being stored, and a log line
+only in the 413 case below.
+
+**Records** (`ServerPush::reply`, `PushSender::sendBatch`):
+
+| reply | class | venue |
+|---|---|---|
+| 200 with `proto` 0 and `spool` | stored | takes `seq` / `ahead` as the truth, settles the spool, logs `refused`; if `seq` is past its own last seq it starts a new spool id |
+| 507 with `spool` | partial | the same for what got through; the rest goes next cycle |
+| `version_mismatch`, or 404 | mismatch | says it once (log and event log) and retries slowly; records stay spooled |
+| 401, 403 | refused | says once "check the agent token"; slowly |
+| 413 | too large | a record that makes up over half the refused request goes alone next while the others go on without it; otherwise halves the records per request and tries again next cycle (doubles back after each success; the live window and the backlog keep separate counts, and the live window packs heartbeats and events before images). One record refused alone is **held** when the server has taken a request from this process and every one it took was smaller: it stays in the spool and waits on its own (60 s, doubling up to 1 h; at most 64 held) while the other records go on. Otherwise (nothing taken yet, or a request at least as big went through) nothing is held, all records wait 60 s, and the venue forgets what the server took: the path may have shrunk (a proxy's limit lowered), so the next request that goes through sets the measure again and the record is held on its next try if it is still too big. A record the server path never accepts stays held until the spool cap (`--spool-keep`, `--spool-max-mb`) drops it; meanwhile the spool cannot settle past it and grows toward the cap, and a reboot does not wait for it |
+| 400 (other codes), 415, a 200 that is not this shape | rejected | logs the error once per distinct reply; slowly; the batch is kept |
+| 5xx (no `spool`), 429, no answer | retry | next poll cycle |
+
+**Log** (`ServerPush::logs`, `LogShipper::shipOne`):
+
+| reply | class | venue |
+|---|---|---|
+| 200 with `ok` and `proto` 0 | accepted | advances its cursor |
+| `log_moved` (409) with `pos` | moved | moves its cursor to `pos` (back or forward); if that spot is gone locally, resends from the oldest file not older than it, as a reset |
+| `version_mismatch`, or 404 | mismatch | says it once; slowly; the batch is kept |
+| 401, 403 | refused | says once; slowly |
+| 413 | too large | halves the lines per batch and rebuilds it; a single line refused is dropped only when its request is bigger than every request the server took from this process before, and it took one (logged with its size; the next batch is a reset); else (nothing taken yet, or one at least as big went through) kept and tried slowly |
+| 400 (incl. `unknown_log_source`), 415, a 200 that is not this shape | rejected | logs once per distinct reply; slowly; the batch is kept |
+| 5xx (incl. `storage_full`), 429, no answer | retry | next poll cycle, same batch |
+
+**Control** (`CommandChannel::controlLoop`):
+
+| reply | venue |
+|---|---|
+| 200 with `proto` 0 | clears the acks it sent, takes `cmds`, `live`, `want`, `pollMs` |
+| `version_mismatch`, or 404 | says it once; next poll in 60 s; results are kept and sent again |
+| 401, 403 | says once; 60 s |
+| 413 | the results go one per poll from now on (until they are out); a result refused alone becomes the `result too large` error when its poll is bigger than every poll the server took from this process (and it took one), else it is kept, the measure is forgotten and the next poll goes without results to take it again (so the next 413 of that result alone turns it into the error); 60 s |
+| 400, 415, a 200 that is not this shape | logs once per distinct reply; 60 s |
+| anything else, no answer | "unreachable" once; the normal interval |
+
+**Live** (`CommandChannel::uploadLoop`): 200 with `proto` 0 → clears the
+acks it sent and takes the reply like control's; `version_mismatch` or 404 →
+said once (same note as the others); 401/403 → said once; any failure counts
+as a failed post for the ladder (the frame is not resent: the next one
+follows).
+
+**The one note.** Whichever channel hits a mismatch or a 404 first, the venue
+says it once, in its log and its event log:
+
+```
+[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.12.0, protocol 0). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
+```
+
+(for a mismatch the text after the status is the server's `message`). The
+first request that goes through again says `[server] the fleet server takes
+this venue's version now`.
+
+## Limits
+
+| what | value |
+|---|---|
+| request body | 16 MiB (`413 too_large`) |
+| frame header | 64 KiB |
+| records per request | 500 (`413 too_large`) |
+| JSON records per request (venue) | 512 KiB of their spooled lines |
+| one records request (venue) | 8 MiB in all, the first record always fits |
+| thumb / image / other-kind body | 4 MiB (refused) |
+| status image names per app | 32 (a new name past that is refused) |
+| other kinds per app | 16 (refused); 1000 files per kind kept |
+| one command result (venue) | 8 MiB of JSON (bigger: sent as an error) |
+| live frame, crop | 4 MiB each (`413 too_large`) |
+| control acks / results per request | 256 / 64 (more are ignored) |
+| commands per reply | 32 |
+| pairing code | 6 digits, 600 s, single use; 10 failures in 10 min lock redemption |
+| log batch (venue) | 500 lines, 256 KiB of file text |
+| live | 30 fps at most; `maxWidth` 320–3840 |
+| venue request timeouts | records and log 10 s (exit drain 3 s); control 10 s, 30 s with results (exit 2 s); live 5 s (detail 30 s); pair and whoami 5 s |
+
+## Ids and times
+
+| item | form | clock / scope |
+|---|---|---|
+| app id, image name, record kind | `[A-Za-z0-9._-]{1,64}` | chosen by an admin / the app |
+| agent token | `tc-` + 64 hex digits | per app; re-pairing replaces it |
+| `spool` | 16 hex digits | per venue spool (new when reset; per process under `--no-disk`) |
+| `seq` | u64 from 1 | per spool; dedup key (`spool`, `seq`) |
+| `run` | 16 hex digits | per `start` process |
+| command `id` | `<8 hex>-<n>` | per serve process epoch |
+| `frame` | u64 from 1 | per run |
+| log position | (`file`, byte offset `end`) | per `src` |
+| `at`, `sentAt` (records), `at` (live) | i64 ms | venue Unix time |
+| stored record time | `arrival − max(0, sentAt − at)` | server clock (local `YYYY-MM-DDTHH:MM:SS` in rows, `YYYYMMDD-HHMMSS` in file names) |
+| log line time | `HH:MM:SS` | server local time at arrival |
+| `uptime` | i64 s | venue machine, monotonic |
+| `pollMs` | int ms | — |
+| `silentSec` (heartbeat) | s | venue |
