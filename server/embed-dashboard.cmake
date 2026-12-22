@@ -4,18 +4,26 @@ cmake_minimum_required(VERSION 3.20)
 # Run at build time by server/local.cmake (add_custom_command), plain CMake so
 # it needs no other tool on any platform:
 #
-#   cmake -DIN=<server/dashboard> -DOUT=<DashboardFiles.cpp> -P embed-dashboard.cmake <file>...
+#   cmake -DIN=<server/dashboard> -DOUT=<DashboardFiles.cpp> [-DPREVIEW=<name>,...]
+#         -P embed-dashboard.cmake <file>...
 #
 # Writes OUT: each file as a byte array (not a string literal: MSVC limits
 # those to 16 KB) and the table dashboard::kFiles (server/src/DashboardFiles.h).
 # A file that is not .html is an asset, served at
 # /assets/<stem>.<first 16 hex of its SHA-256>.<ext> so a browser may cache it
 # for good; an .html file names it as {{asset:<file>}}, replaced here by that
-# path. Assets come first, so every page sees all of them.
+# path. Assets come first, so every page sees all of them. A .js asset may
+# name an asset listed before it the same way; its path is then the hash of
+# the replaced text. A file is a name in IN, or an absolute path elsewhere in
+# the repository (named by its file name). The files in PREVIEW are marked
+# as such in the table: serve sends them only with --e2e-preview.
 
 if(NOT IN OR NOT OUT)
     message(FATAL_ERROR "embed-dashboard.cmake: set -DIN=<dir> and -DOUT=<file>")
 endif()
+
+# PREVIEW: comma-separated (add_custom_command splits an argument at each ;).
+string(REPLACE "," ";" PREVIEW "${PREVIEW}")
 
 # The file names: the arguments after the script's own path.
 set(files)
@@ -54,37 +62,63 @@ endforeach()
 set(arrays "")
 set(table "")
 set(n 0)
+# Names an earlier asset ({{asset:<file>}}) in text; every name must be one.
+set(named)
+macro(replace_assets what)
+    foreach(a IN LISTS named)
+        string(REPLACE "{{asset:${a}}}" "${path_${a}}" text "${text}")
+    endforeach()
+    if(text MATCHES "{{asset:([^}]*)}}")
+        message(FATAL_ERROR "embed-dashboard.cmake: ${what} names {{asset:${CMAKE_MATCH_1}}}, which is not embedded before it")
+    endif()
+endmacro()
+
 foreach(f IN LISTS assets pages)
-    set(src "${IN}/${f}")
+    if(IS_ABSOLUTE "${f}")
+        set(src "${f}")
+        get_filename_component(name "${f}" NAME)
+    else()
+        set(src "${IN}/${f}")
+        set(name "${f}")
+    endif()
     if(NOT EXISTS "${src}")
         message(FATAL_ERROR "embed-dashboard.cmake: ${src} does not exist")
     endif()
-    if(f MATCHES "\\.html$")
+    if(name IN_LIST PREVIEW)
+        set(preview true)
+    else()
+        set(preview false)
+    endif()
+    if(name MATCHES "\\.html$")
         file(READ "${src}" text)
-        foreach(a IN LISTS assets)
-            string(REPLACE "{{asset:${a}}}" "${path_${a}}" text "${text}")
-        endforeach()
-        if(text MATCHES "{{asset:([^}]*)}}")
-            message(FATAL_ERROR "embed-dashboard.cmake: ${f} names {{asset:${CMAKE_MATCH_1}}}, which is not embedded")
-        endif()
+        replace_assets("${name}")
         string(HEX "${text}" hex)
         set(path "")
     else()
         file(READ "${src}" hex HEX)
         file(SHA256 "${src}" sum)
+        if(name MATCHES "\\.js$")
+            file(READ "${src}" text)
+            if(text MATCHES "{{asset:")
+                replace_assets("${name}")
+                string(HEX "${text}" hex)
+                string(SHA256 sum "${text}")
+            endif()
+        endif()
         string(SUBSTRING "${sum}" 0 16 sum)
-        string(REGEX REPLACE "^(.*)\\.([^.]*)$" "\\1" stem "${f}")
-        string(REGEX REPLACE "^(.*)\\.([^.]*)$" "\\2" ext "${f}")
+        string(REGEX REPLACE "^(.*)\\.([^.]*)$" "\\1" stem "${name}")
+        string(REGEX REPLACE "^(.*)\\.([^.]*)$" "\\2" ext "${name}")
         set(path "/assets/${stem}.${sum}.${ext}")
-        set(path_${f} "${path}")
+        set(path_${name} "${path}")
+        list(APPEND named "${name}")
     endif()
     if(hex STREQUAL "")
         message(FATAL_ERROR "embed-dashboard.cmake: ${src} is empty")
     endif()
     string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," bytes "${hex}")
     string(REGEX REPLACE "(${line_re})" "\\1\n" bytes "${bytes}")
-    string(APPEND arrays "// ${f}\nconst unsigned char kData${n}[] = {\n${bytes}\n};\n\n")
-    string(APPEND table "    {\"${f}\", \"${path}\", kData${n}, sizeof kData${n}},\n")
+    string(APPEND arrays "// ${name}\nconst unsigned char kData${n}[] = {\n${bytes}\n};\n\n")
+    string(APPEND table "    {\"${name}\", \"${path}\", kData${n}, sizeof kData${n}, ${preview}},\n")
     math(EXPR n "${n} + 1")
 endforeach()
 

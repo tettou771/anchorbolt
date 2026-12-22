@@ -15,6 +15,9 @@ struct File {
     const char* path;
     const unsigned char* data;
     size_t size;
+    // Served only with serve --e2e-preview (AB_DASHBOARD_PREVIEW_FILES in
+    // server/local.cmake); without it the server answers 404 for it.
+    bool preview;
 };
 
 extern const File kFiles[];
