@@ -12,7 +12,6 @@
 
 #include <atomic>
 #include <cstring>
-#include <fstream>
 #include <mutex>
 
 #ifndef _WIN32
@@ -71,10 +70,41 @@ bool putStr16(Bytes& out, const uint8_t* p, size_t n) {
     put(out, p, n);
     return true;
 }
-bool putStr16(Bytes& out, const string& s) {
-    return putStr16(out, (const uint8_t*)s.data(), s.size());
-}
 bool putStr16(Bytes& out, const Bytes& b) { return putStr16(out, b.data(), b.size()); }
+
+// Well-formed UTF-8 (RFC 3629 section 4): no overlong form, no surrogate,
+// nothing above U+10FFFF. What the browser's fatal TextDecoder accepts.
+bool validUtf8(const uint8_t* p, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        const uint8_t c = p[i++];
+        if (c < 0x80) continue;
+        int more;
+        uint8_t lo = 0x80, hi = 0xbf;   // range of the second byte
+        if (c >= 0xc2 && c <= 0xdf) more = 1;
+        else if (c >= 0xe0 && c <= 0xef) {
+            more = 2;
+            if (c == 0xe0) lo = 0xa0;
+            if (c == 0xed) hi = 0x9f;
+        } else if (c >= 0xf0 && c <= 0xf4) {
+            more = 3;
+            if (c == 0xf0) lo = 0x90;
+            if (c == 0xf4) hi = 0x8f;
+        } else return false;
+        for (; more > 0; more--) {
+            if (i == n || p[i] < lo || p[i] > hi) return false;
+            i++;
+            lo = 0x80;
+            hi = 0xbf;
+        }
+    }
+    return true;
+}
+// A name (tenant_id, app_id): str16, and only when it is valid UTF-8.
+bool putName(Bytes& out, const string& s) {
+    const uint8_t* p = (const uint8_t*)s.data();
+    return validUtf8(p, s.size()) && putStr16(out, p, s.size());
+}
 
 // Bounds-checked reader for the strict decoders.
 struct Reader {
@@ -104,6 +134,11 @@ struct Reader {
         return r;
     }
     Bytes str16() { size_t n = (size_t)be(2); return bytes(n); }
+    string name() {
+        Bytes n = str16();
+        if (!validUtf8(n.data(), n.size())) ok = false;
+        return string(n.begin(), n.end());
+    }
     bool done() const { return ok && pos == b.size(); }
 };
 
@@ -448,8 +483,52 @@ Sig64 ed25519Sign(const Secret32& seed, const uint8_t* msg, size_t len) {
     return sig;
 }
 
+// A point of an Ed25519 key or signature (A or R) that is refused whatever is
+// signed: y not reduced below p (RFC 8032 5.1.3), or one of the eight points
+// of small order. With such a key one signature holds for many messages.
+// Monocypher takes all of them; WebCrypto ("Secure Curves", Ed25519 verify)
+// refuses them, and the two ends must agree.
+static bool edPointRefused(const uint8_t p[32]) {
+    // y without the sign of x, little-endian
+    static const uint8_t kSmallOrder[5][32] = {
+        {0x01},   // order 1
+        {0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,   // p-1: order 2
+         0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+         0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},
+        {0x00},   // order 4
+        {0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4,   // order 8
+         0x89, 0xf2, 0xef, 0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6,
+         0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05},
+        {0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b,   // order 8
+         0x76, 0x0d, 0x10, 0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39,
+         0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a},
+    };
+    uint8_t y[32];
+    memcpy(y, p, 32);
+    y[31] &= 0x7f;
+    for (auto& s : kSmallOrder)
+        if (memcmp(y, s, 32) == 0) return true;
+    // y >= p = 2^255 - 19
+    if (y[31] != 0x7f || y[0] < 0xed) return false;
+    for (int i = 1; i < 31; i++)
+        if (y[i] != 0xff) return false;
+    return true;
+}
+
+bool sigPublicValid(const SigPublic& pk) { return !edPointRefused(pk.data() + kMldsaPk); }
+
 bool ed25519Verify(const Key32& pk, const uint8_t* msg, size_t len, const Sig64& sig) {
-    return crypto_ed25519_check(sig.data(), pk.data(), msg, len) == 0;
+    if (edPointRefused(pk.data()) || edPointRefused(sig.data())) return false;
+    // h = SHA-512(R | A | M) mod L (RFC 8032 5.1.7)
+    uint8_t h64[64], h[32];
+    crypto_sha512_ctx ctx;
+    crypto_sha512_init(&ctx);
+    crypto_sha512_update(&ctx, sig.data(), 32);
+    crypto_sha512_update(&ctx, pk.data(), 32);
+    crypto_sha512_update(&ctx, msg, len);
+    crypto_sha512_final(&ctx, h64);
+    crypto_eddsa_reduce(h, h64);
+    return ab_ed25519_check_exact(sig.data(), pk.data(), h) == 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -469,17 +548,23 @@ static void computeNonce(const Bytes& base, uint64_t seq, uint8_t out[12]) {
 }
 
 optional<Bytes> Context::seal(const Bytes& aad, const Bytes& pt) {
-    // RFC 9180 5.2: the sequence number must not wrap.
-    if (seq == UINT64_MAX || baseNonce.size() != Nn) return nullopt;
+    if (baseNonce.size() != Nn) return nullopt;
     uint8_t nonce[Nn];
-    computeNonce(baseNonce, seq, nonce);
+    {
+        // Taken before anything is encrypted and never given back: a nonce
+        // is used at most once, also by two threads and after a failure.
+        lock_guard<mutex> lk(m_);
+        // RFC 9180 5.2: the sequence number must not wrap.
+        if (seq == UINT64_MAX) return nullopt;
+        computeNonce(baseNonce, seq++, nonce);
+    }
     Bytes ct;
     if (!aesGcm(true, key, nonce, aad, pt, ct)) return nullopt;
-    seq++;
     return ct;
 }
 
 optional<Bytes> Context::open(const Bytes& aad, const Bytes& ct) {
+    lock_guard<mutex> lk(m_);
     if (seq == UINT64_MAX || baseNonce.size() != Nn) return nullopt;
     uint8_t nonce[Nn];
     computeNonce(baseNonce, seq, nonce);
@@ -573,7 +658,7 @@ Bytes buildAad(const Meta& m, const Bytes& kid) {
     if (!kindName(m.kind)) return {};
     Bytes a;
     putU8(a, kVersion);
-    if (!putStr16(a, m.tenantId) || !putStr16(a, m.appId)) return {};
+    if (!putName(a, m.tenantId) || !putName(a, m.appId)) return {};
     putU8(a, (uint8_t)m.kind);
     putBE(a, m.seq, 8);
     putBE(a, (uint64_t)m.timeMs, 8);
@@ -630,7 +715,7 @@ Bytes envelopeSigInput(const Bytes& aad, const Envelope& e) {
 
 optional<Key32> tenantKeyHash(const TenantPublic& t) {
     Bytes m = str("anchorbolt/tenant-key/v1");
-    if (!putStr16(m, t.tenantId)) return nullopt;
+    if (!putName(m, t.tenantId)) return nullopt;
     putKeys(m, t.kem, t.sig);
     Key32 h{};
     if (!sha256(m.data(), m.size(), h)) return nullopt;
@@ -650,7 +735,7 @@ string pairingCode(const TenantPublic& t) {
 }
 
 bool pairingCodeMatches(const TenantPublic& t, const string& code) {
-    if (!init()) return false;
+    if (!init() || !sigPublicValid(t.sig)) return false;
     string norm;
     for (char c : code) {
         if (c == '-' || c == ' ') continue;
@@ -669,7 +754,7 @@ static const char kSigningKeyTag[] = "anchorbolt/tenant-signing-key/v1";
 // tag | str16 tenant_id | u16 suite: what each form starts with.
 static bool secretHead(const char* tag, const string& tenantId, uint16_t suite, Bytes& out) {
     put(out, tag);
-    if (!putStr16(out, tenantId)) return false;
+    if (!putName(out, tenantId)) return false;
     putBE(out, suite, 2);
     return true;
 }
@@ -684,7 +769,8 @@ Bytes exportTenantSecret(const TenantSecret& s) {
 
 optional<TenantSecret> importTenantSecret(const Bytes& b, const TenantPublic& pinned) {
     Bytes head;
-    if (!secretHead(kDecryptKeyTag, pinned.tenantId, kKemMlkem768X25519, head) ||
+    if (!sigPublicValid(pinned.sig) ||
+        !secretHead(kDecryptKeyTag, pinned.tenantId, kKemMlkem768X25519, head) ||
         b.size() != head.size() + 32 || !equal(head.begin(), head.end(), b.begin()))
         return nullopt;
     TenantSecret s;
@@ -777,10 +863,19 @@ optional<VenueKey> loadOrCreateVenueKey(const fs::path& file, string* err) {
         wipe(&body[0], body.size());
         if (made == fileutil::Create::Failed)
             return fail("cannot write the venue key to " + file.string() +
+#ifdef _WIN32
+                        " (is the directory writable?)");
+#else
                         " (is the directory writable, on a filesystem with hard links?)");
-        if (made == fileutil::Create::Created) return v;
+#endif
+        if (made == fileutil::Create::Created) {
+            fileutil::removeStaleTemps(file);
+            return v;
+        }
         // Another process was faster: drop this key and load that one.
     }
+    // A run that died while creating the key has left its own in a temp file.
+    fileutil::removeStaleTemps(file);
 #ifndef _WIN32
     struct stat st{};
     if (::stat(file.c_str(), &st) != 0) return fail("cannot read " + file.string());
@@ -796,26 +891,15 @@ optional<VenueKey> loadOrCreateVenueKey(const fs::path& file, string* err) {
 #endif
     const string bad = "venue key " + file.string() +
                        " is damaged; remove it to make a new key (then pair this venue again)";
-    // Every copy of the text that this function makes is wiped: the stream is
-    // unbuffered and reads into one string of the final size, and the parsed
-    // strings are wiped in place. What cannot be reached is the JSON parser's
-    // own token buffer, which it frees without wiping.
+    // Every copy of the text that this function makes is wiped: the file is
+    // read into one string of its size, and the parsed strings are wiped in
+    // place. What cannot be reached is the JSON parser's own token buffer,
+    // which it frees without wiping.
     string body;
-    {
-        ifstream in;
-        // libstdc++ takes this only before open(), MSVC only after.
-        in.rdbuf()->pubsetbuf(nullptr, 0);
-        in.open(file, ios::binary);
-        in.rdbuf()->pubsetbuf(nullptr, 0);
-        const uintmax_t size = fs::file_size(file, ec);
-        if (!in || ec) return fail("cannot read " + file.string());
-        if (size > 65536) return fail(bad);
-        body.assign((size_t)size, '\0');
-        in.read(body.data(), (streamsize)size);
-        if (in.gcount() != (streamsize)size) {
-            wipe(body.data(), body.size());
-            return fail("cannot read " + file.string());
-        }
+    const auto got = fileutil::readSecretFile(file, 65536, body);
+    if (got != fileutil::ReadResult::Ok) {
+        if (!body.empty()) wipe(&body[0], body.size());
+        return fail(got == fileutil::ReadResult::TooLarge ? bad : "cannot read " + file.string());
     }
     VenueKey v;
     bool ok = false;
@@ -998,14 +1082,23 @@ optional<Bytes> recordOpen(const Secret32& key, Kind kind, uint64_t counter, con
 }
 
 optional<uint64_t> RecordSealer::seal(const Bytes& header, const Bytes& pt, Bytes& ct) {
-    if (next_ == UINT64_MAX) return nullopt;
-    auto c = recordSeal(key_, kind_, next_, header, pt);
+    uint64_t counter;
+    {
+        // Taken before anything is encrypted and never given back.
+        lock_guard<mutex> lk(m_);
+        if (next_ == UINT64_MAX) return nullopt;
+        counter = next_++;
+    }
+    auto c = recordSeal(key_, kind_, counter, header, pt);
     if (!c) return nullopt;
     ct = std::move(*c);
-    return next_++;
+    return counter;
 }
 
 optional<Bytes> RecordOpener::open(uint64_t counter, const Bytes& header, const Bytes& ct) {
+    // Check, decrypt and advance as one step, or two threads could both open
+    // the same record.
+    lock_guard<mutex> lk(m_);
     if (any_ && counter <= last_) return nullopt;
     auto pt = recordOpen(key_, kind_, counter, header, ct);
     if (!pt) return nullopt;
@@ -1044,10 +1137,13 @@ optional<Secret32> liveSetupOpen(const Meta& m, const Bytes& envelope, const Ten
 // ---------------------------------------------------------------------------
 // venue certificate
 
+static const char kCertTag[] = "anchorbolt/venue-cert/v1";
+static const char kRotateTag[] = "anchorbolt/rotate/v1";
+
 static bool encodeVenueCertBody(const VenueCert& c, Bytes& out) {
     putU8(out, c.ver);
     putBE(out, c.sigId, 2);
-    if (!putStr16(out, c.tenantId) || !putStr16(out, c.appId)) return false;
+    if (!putName(out, c.tenantId) || !putName(out, c.appId)) return false;
     putBE(out, c.generation, 8);
     putKeys(out, c.venue.kem, c.venue.sig);
     return true;
@@ -1065,19 +1161,26 @@ optional<VenueCert> decodeVenueCert(const Bytes& b) {
     VenueCert c;
     c.ver = (uint8_t)r.be(1);
     c.sigId = (uint16_t)r.be(2);
-    Bytes t = r.str16(), v = r.str16();
+    c.tenantId = r.name();
+    c.appId = r.name();
     c.generation = r.be(8);
     bool suites = readKeys(r, c.venue.kem, c.venue.sig);
     r.raw(c.sig.data(), c.sig.size());
     if (!r.done() || !suites) return nullopt;
-    c.tenantId.assign(t.begin(), t.end());
-    c.appId.assign(v.begin(), v.end());
     return c;
 }
 
 Bytes venueCertSigInput(const VenueCert& c) {
-    Bytes m = str("anchorbolt/venue-cert/v1");
+    Bytes m = str(kCertTag);
     if (!encodeVenueCertBody(c, m)) return {};
+    return m;
+}
+
+// What a certificate or rotation statement is signed over, from the bytes that
+// arrived: the tag and everything before the signature.
+static Bytes receivedSigInput(const char* tag, const Bytes& b) {
+    Bytes m = str(tag);
+    put(m, b.data(), b.size() - kSignatureLen);   // the decoder has checked the length
     return m;
 }
 
@@ -1111,17 +1214,17 @@ bool RememberedCert::allows(uint64_t generation, const Bytes& venueKeyId) const 
 }
 
 optional<VerifiedVenue> verifyVenueCert(const Bytes& cert, const TenantPublic& tenant,
+                                        const string& expectedAppId,
                                         const RememberedCert& remembered) {
     auto c = decodeVenueCert(cert);
     if (!c || c->ver != kVersion || c->sigId != kSigMldsa44Ed25519 ||
-        c->tenantId != tenant.tenantId)
+        c->tenantId != tenant.tenantId || c->appId != expectedAppId)
         return nullopt;
     Bytes kid = keyId(tenant), vkid = venueKeyId(c->venue);
     if (kid.size() != kKeyIdLen || vkid.size() != kKeyIdLen) return nullopt;
     if (!remembered.allows(c->generation, vkid)) return nullopt;
-    Bytes in = venueCertSigInput(*c);
-    if (in.empty() || !sigVerify(tenant.sig, in, c->sig)) return nullopt;
-    if (!kemPublicValid(c->venue.kem)) return nullopt;
+    if (!sigVerify(tenant.sig, receivedSigInput(kCertTag, cert), c->sig)) return nullopt;
+    if (!kemPublicValid(c->venue.kem) || !sigPublicValid(c->venue.sig)) return nullopt;
     VerifiedVenue v;
     v.tenantId_ = c->tenantId;
     v.appId_ = c->appId;
@@ -1138,7 +1241,7 @@ optional<VerifiedVenue> verifyVenueCert(const Bytes& cert, const TenantPublic& t
 static bool encodeRotationBody(const Rotation& r, Bytes& out) {
     putU8(out, r.ver);
     putBE(out, r.sigId, 2);
-    if (!putStr16(out, r.tenantId)) return false;
+    if (!putName(out, r.tenantId)) return false;
     put(out, r.fromHash.data(), r.fromHash.size());
     putBE(out, r.generation, 8);
     putKeys(out, r.newKem, r.newSig);
@@ -1158,26 +1261,27 @@ optional<Rotation> decodeRotation(const Bytes& b) {
     Rotation r;
     r.ver = (uint8_t)rd.be(1);
     r.sigId = (uint16_t)rd.be(2);
-    Bytes t = rd.str16();
+    r.tenantId = rd.name();
     rd.raw(r.fromHash.data(), r.fromHash.size());
     r.generation = rd.be(8);
     bool suites = readKeys(rd, r.newKem, r.newSig);
     r.timeMs = (int64_t)rd.be(8);
     rd.raw(r.sig.data(), r.sig.size());
     if (!rd.done() || !suites) return nullopt;
-    r.tenantId.assign(t.begin(), t.end());
     return r;
 }
 
 Bytes rotationSigInput(const Rotation& r) {
-    Bytes m = str("anchorbolt/rotate/v1");
+    Bytes m = str(kRotateTag);
     if (!encodeRotationBody(r, m)) return {};
     return m;
 }
 
 Bytes signRotation(Rotation r, const TenantPublic& from, const TenantSigningKey& key) {
-    if (r.tenantId != from.tenantId || from.tenantId != key.tenantId || from.sig != key.key.pk)
+    // Every holder refuses generation 0, so it is never signed.
+    if (r.generation == 0 || r.tenantId != from.tenantId || from.tenantId != key.tenantId || from.sig != key.key.pk)
         return {};
+    if (r.newKem == from.kem && r.newSig == from.sig) return {};   // replaces nothing
     auto h = tenantKeyHash(from);
     if (!h) return {};
     r.fromHash = *h;
@@ -1196,9 +1300,8 @@ optional<Rotation> verifyRotation(const Bytes& stmt, const TenantPublic& current
     // with the same signing key.
     auto h = tenantKeyHash(current);
     if (!h || !ctEqual(r->fromHash.data(), h->data(), h->size())) return nullopt;
-    Bytes in = rotationSigInput(*r);
-    if (in.empty() || !sigVerify(current.sig, in, r->sig)) return nullopt;
-    if (!kemPublicValid(r->newKem)) return nullopt;
+    if (!sigVerify(current.sig, receivedSigInput(kRotateTag, stmt), r->sig)) return nullopt;
+    if (!kemPublicValid(r->newKem) || !sigPublicValid(r->newSig)) return nullopt;
     return r;
 }
 

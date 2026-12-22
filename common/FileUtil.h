@@ -16,6 +16,7 @@ namespace fileutil {
 // The first half of writeAtomic: the data in a new temp file next to target
 // (created owner-only on POSIX), flushed and closed. The caller moves tmp into
 // place or removes it. False, and no file left, on any failure.
+// isTempSuffix() in FileUtil.cpp knows the form of the name.
 inline bool writeTemp(const std::filesystem::path& target, const std::string& data, bool sync,
                       std::filesystem::path& tmp) {
     namespace fs = std::filesystem;
@@ -146,5 +147,19 @@ bool writeOwnerOnly(const std::filesystem::path& target, const std::string& data
 // links (link(2)); without them this is Failed.
 enum class Create { Created, Exists, Failed };
 Create createOwnerOnly(const std::filesystem::path& target, const std::string& data);
+
+// Remove what a createOwnerOnly(target) that died between writing its temp
+// file and moving it into place has left: regular files next to target with
+// exactly the names it makes, not modified for an hour. Does nothing unless
+// target exists, so even a creator that is still alive (stopped for an hour)
+// loses nothing: it gets Exists, as it would have.
+void removeStaleTemps(const std::filesystem::path& target);
+
+// The whole of a secret file, read into data (its final size at once, so no
+// reallocation leaves a copy behind; the caller wipes it). On Windows a file
+// that another process holds for a moment (the one that is just moving it into
+// place, a virus scanner) is waited for, 2 seconds at most.
+enum class ReadResult { Ok, TooLarge, Failed };
+ReadResult readSecretFile(const std::filesystem::path& file, std::size_t limit, std::string& data);
 
 } // namespace fileutil

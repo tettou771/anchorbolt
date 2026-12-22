@@ -1,0 +1,5 @@
+# Checked byte for byte (noble-pqc.js by its .sha256) or generated: no CRLF on
+# Windows checkouts. Nothing else is normalised here.
+/server/dashboard/noble-pqc.js         text eol=lf
+/server/dashboard/noble-pqc.js.sha256  text eol=lf
+/scripts/dev/e2e/*.json                text eol=lf

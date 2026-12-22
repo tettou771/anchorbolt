@@ -21,6 +21,8 @@
 #include "FileUtil.h"
 #include "pqc/pqc.h"
 
+#include "monocypher-ed25519.h"
+
 #include <TrussC.h>   // tc::Json
 
 #include <algorithm>
@@ -29,6 +31,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -36,6 +39,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <process.h>
 #endif
 
@@ -261,6 +271,72 @@ void runEd25519Vectors(Results& r) {
     }
 }
 
+// Ed25519 points refused as A or R: the eight of small order, and y >= p.
+const char* const kRefusedPoints[] = {
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000080",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+    "0100000000000000000000000000000000000000000000000000000000000080",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+};
+
+// Where Ed25519 implementations differ. The same table is in tests.js: C++ and
+// the browser give the same answers.
+void runEd25519EdgeTests(Results& r) {
+    struct V { const char *name, *pk, *msg, *sig; bool ok; };
+    const V vs[] = {
+        {"ordinary", "c1de54e150a9d0aa137fcc8322cce7953e44b3aa6823dea09fef589fa4e0352e", "00",
+         "033377d6d9c46d4a9f1d5ed533ca3ae15b6321d6c86bf5dc6a70281ded5a7ffd99a3b93dd4941093b9c60f35292655a0d5d6268131da385199f60d2fefaa8705", true},
+        {"mixed-order key, holds only with the cofactor", "3a5af045eeb3ee5e040367f3d735dfba19cbf431ebab3302cfe49cb642af81ed", "00",
+         "033377d6d9c46d4a9f1d5ed533ca3ae15b6321d6c86bf5dc6a70281ded5a7ffdabe8bc47f6c8c3243c10fd33104ea987443f07b5902c3252eb5b17ad2b695608", false},
+        {"mixed-order key, holds exactly", "3a5af045eeb3ee5e040367f3d735dfba19cbf431ebab3302cfe49cb642af81ed", "01",
+         "4e9909c6cc1b8ba1c42732af6d29c8d1d3963b4ac0ffcd0b13a433cdf1ad48b669ad37bae9365976d6df9cfe1f7d5f4f300adff93c250455b1b58bd77a1af906", true},
+        {"mixed-order R, holds only with the cofactor", "c1de54e150a9d0aa137fcc8322cce7953e44b3aa6823dea09fef589fa4e0352e", "00",
+         "fc23af0be8f49017be5493c5f3c69eaa314b802e235b34c11b433fde1ca2de8e6d6e25c8a5483ce21f14d5b4456612d91846e739365eabd7f38b0744fe964c09", false},
+        {"small-order key, holds exactly for any message", "0100000000000000000000000000000000000000000000000000000000000000", "00",
+         "b3dfb558cb7dc22a6f6b5256786aa19b1dc392a45c9b2ef52c397445f648aab8be10408b6bd2025150500b96cf33cec20f59f2da87f2dbbd45eb9c57d1fa6c06", false},
+        {"small-order R, holds exactly", "c1de54e150a9d0aa137fcc8322cce7953e44b3aa6823dea09fef589fa4e0352e", "00",
+         "01000000000000000000000000000000000000000000000000000000000000000abe7c320d32020ed93afb190753546b14ddc75abd6062813dca157f5a84420b", false},
+        {"non-canonical R", "c1de54e150a9d0aa137fcc8322cce7953e44b3aa6823dea09fef589fa4e0352e", "00",
+         "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7ffb6f2219492eb77aae8f84738e131860f6447e238e079e5a672cc7a752409208", false},
+    };
+    for (auto& v : vs) {
+        Bytes msg = H(v.msg), sg = H(v.sig);
+        Sig64 sig{};
+        fill(sig, sg);
+        const Key32 pk = K(H(v.pk));
+        // Monocypher alone takes every one of them.
+        r.check(crypto_ed25519_check(sig.data(), pk.data(), msg.data(), msg.size()) == 0, string("ed25519: a real case: ") + v.name);
+        r.check(ed25519Verify(pk, msg.data(), msg.size(), sig) == v.ok,
+                string("ed25519: ") + v.name + (v.ok ? " verifies" : " is refused"));
+    }
+    const Secret32 seed = S(randomPayload(32));
+    const Bytes m = B("m");
+    const Sig64 good = ed25519Sign(seed, m.data(), m.size());
+    const Key32 pk = ed25519FromSeed(seed).pk;
+    int pass = 0, valid = 0;
+    auto sigKey = sigGenerate();
+    for (const char* h : kRefusedPoints) {
+        const Key32 p = K(H(h));
+        Sig64 s = good;
+        copy(p.begin(), p.end(), s.begin());
+        if (ed25519Verify(pk, m.data(), m.size(), s) || ed25519Verify(p, m.data(), m.size(), good)) pass++;
+        SigPublic k = sigKey->pk;
+        copy(p.begin(), p.end(), k.end() - 32);
+        if (sigPublicValid(k)) valid++;
+    }
+    r.check(pass == 0 && valid == 0 && sigPublicValid(sigKey->pk), "small-order and non-canonical Ed25519 points are no public keys");
+}
+
 struct TenantKeys {
     TenantSecret sec;         // every member
     TenantSigningKey sign;    // admins
@@ -291,7 +367,7 @@ Bytes makeCert(const TenantKeys& t, const string& appId, const VenuePublic& v, u
 }
 const RememberedCert kNoCert = RememberedCert::none();
 optional<VerifiedVenue> certify(const TenantKeys& t, const string& appId, const VenuePublic& v) {
-    return verifyVenueCert(makeCert(t, appId, v), t.sec.pub, kNoCert);
+    return verifyVenueCert(makeCert(t, appId, v), t.sec.pub, appId, kNoCert);
 }
 // What a reader remembers after a certificate for v at this generation.
 RememberedCert seen(uint64_t generation, const VenuePublic& v) {
@@ -836,29 +912,29 @@ void runEnvelopeTests(Results& r) {
     {
         const TenantPublic& tp = t.sec.pub;
         Bytes cert = makeCert(t, "app-7", vp, 3);
-        auto v = verifyVenueCert(cert, tp, kNoCert);
+        auto v = verifyVenueCert(cert, tp, "app-7", kNoCert);
         r.check(v && v->appId() == "app-7" && v->generation() == 3 && v->venue().sig == vp.sig &&
                     v->venue().kem == vp.kem && v->tenantKeyId() == keyId(tp),
                 "venue cert verifies");
         r.check(cert.size() == 1 + 2 + 2 + 8 + 2 + 5 + 8 + 2564 + 2484, "venue cert size");
-        r.check(verifyVenueCert(cert, tp, seen(2, vp2)) && verifyVenueCert(cert, tp, seen(3, vp)),
+        r.check(verifyVenueCert(cert, tp, "app-7", seen(2, vp2)) && verifyVenueCert(cert, tp, "app-7", seen(3, vp)),
                 "venue cert above the remembered generation, or the remembered one again, verifies");
-        r.check(!verifyVenueCert(cert, tp, seen(4, vp)) && !verifyVenueCert(cert, tp, seen(UINT64_MAX, vp)),
+        r.check(!verifyVenueCert(cert, tp, "app-7", seen(4, vp)) && !verifyVenueCert(cert, tp, "app-7", seen(UINT64_MAX, vp)),
                 "venue cert below the remembered generation refused");
         // Two certificates with one generation: whichever the reader accepted
         // first stands, the other venue key is refused.
         Bytes twin = makeCert(t, "app-7", vp2, 3);
-        auto tv = verifyVenueCert(twin, tp, kNoCert);
+        auto tv = verifyVenueCert(twin, tp, "app-7", kNoCert);
         r.check(v && tv && v->venueKeyId() == venueKeyId(vp) && tv->venueKeyId() == venueKeyId(vp2), "two certs of one generation");
-        r.check(v && tv && !verifyVenueCert(twin, tp, v->remembered()) && !verifyVenueCert(cert, tp, tv->remembered()),
+        r.check(v && tv && !verifyVenueCert(twin, tp, "app-7", v->remembered()) && !verifyVenueCert(cert, tp, "app-7", tv->remembered()),
                 "another venue key at the remembered generation refused");
-        r.check(v && verifyVenueCert(cert, tp, v->remembered()) && verifyVenueCert(makeCert(t, "app-7", vp2, 4), tp, v->remembered()),
+        r.check(v && verifyVenueCert(cert, tp, "app-7", v->remembered()) && verifyVenueCert(makeCert(t, "app-7", vp2, 4), tp, "app-7", v->remembered()),
                 "the same cert again, and another venue key one generation up, verify");
         // A memory that was never written, or is damaged, allows nothing.
-        r.check(!verifyVenueCert(cert, tp, seen(0, vp)), "a remembered generation 0 is refused");
-        r.check(!verifyVenueCert(cert, tp, RememberedCert::of(1, {})) &&
-                    !verifyVenueCert(cert, tp, RememberedCert::of(1, Bytes(15))) &&
-                    !verifyVenueCert(cert, tp, RememberedCert::of(0, {})),
+        r.check(!verifyVenueCert(cert, tp, "app-7", seen(0, vp)), "a remembered generation 0 is refused");
+        r.check(!verifyVenueCert(cert, tp, "app-7", RememberedCert::of(1, {})) &&
+                    !verifyVenueCert(cert, tp, "app-7", RememberedCert::of(1, Bytes(15))) &&
+                    !verifyVenueCert(cert, tp, "app-7", RememberedCert::of(0, {})),
                 "a remembered certificate without its venue key id is refused");
         r.check(makeCert(t, "app-7", vp, 0).empty(), "generation 0 is not signed");
         {
@@ -866,39 +942,39 @@ void runEnvelopeTests(Results& r) {
             VenueCert c = *decodeVenueCert(cert);
             c.generation = 0;
             sigSign(t.sign.key, venueCertSigInput(c), c.sig);
-            r.check(!verifyVenueCert(encodeVenueCert(c), tp, kNoCert) && !verifyVenueCert(encodeVenueCert(c), tp, seen(0, vp)),
+            r.check(!verifyVenueCert(encodeVenueCert(c), tp, "app-7", kNoCert) && !verifyVenueCert(encodeVenueCert(c), tp, "app-7", seen(0, vp)),
                     "a signed generation 0 is refused");
             // A venue key that cannot be used is not certified.
             c.generation = 1;
             fill_n(c.venue.kem.end() - 32, 32, (uint8_t)0);
             sigSign(t.sign.key, venueCertSigInput(c), c.sig);
-            r.check(!verifyVenueCert(encodeVenueCert(c), tp, kNoCert), "a cert for a low-order X25519 key is refused");
+            r.check(!verifyVenueCert(encodeVenueCert(c), tp, "app-7", kNoCert), "a cert for a low-order X25519 key is refused");
             c.venue.kem = vp.kem;
             c.venue.kem[0] = c.venue.kem[1] = 0xff;
             sigSign(t.sign.key, venueCertSigInput(c), c.sig);
-            r.check(!verifyVenueCert(encodeVenueCert(c), tp, kNoCert), "a cert for a malformed ML-KEM key is refused");
+            r.check(!verifyVenueCert(encodeVenueCert(c), tp, "app-7", kNoCert), "a cert for a malformed ML-KEM key is refused");
         }
         int pass = 0;
         for (size_t i = 0; i < cert.size(); i++) {
             Bytes e = cert;
             e[i] ^= 0x04;
-            if (verifyVenueCert(e, tp, kNoCert)) pass++;
-            if (verifyVenueCert(Bytes(cert.begin(), cert.begin() + i), tp, kNoCert)) pass++;
+            if (verifyVenueCert(e, tp, "app-7", kNoCert)) pass++;
+            if (verifyVenueCert(Bytes(cert.begin(), cert.begin() + i), tp, "app-7", kNoCert)) pass++;
         }
         Bytes longer = cert;
         longer.push_back(0);
-        if (verifyVenueCert(longer, tp, kNoCert)) pass++;
+        if (verifyVenueCert(longer, tp, "app-7", kNoCert)) pass++;
         r.check(pass == 0, "a venue cert with any byte changed, cut or added fails");
         auto c = decodeVenueCert(cert), c2 = decodeVenueCert(makeCert(t, "app-8", vp, 3));
         for (auto& [name, sg] : brokenSigs(c->sig, c2->sig)) {
             c->sig = sg;
-            r.check(!verifyVenueCert(encodeVenueCert(*c), tp, kNoCert), "venue cert: " + name + " fails");
+            r.check(!verifyVenueCert(encodeVenueCert(*c), tp, "app-7", kNoCert), "venue cert: " + name + " fails");
         }
-        r.check(!verifyVenueCert(cert, other.sec.pub, kNoCert), "venue cert under another tenant key fails");
+        r.check(!verifyVenueCert(cert, other.sec.pub, "app-7", kNoCert), "venue cert under another tenant key fails");
         TenantPublic renamed = tp;
         renamed.tenantId = "tenant-b";
-        r.check(!verifyVenueCert(cert, renamed, kNoCert), "venue cert for another tenant id fails");
-        r.check(!verifyVenueCert(makeCert(other, "app-7", vp), tp, kNoCert), "venue cert signed by another key fails");
+        r.check(!verifyVenueCert(cert, renamed, "app-7", kNoCert), "venue cert for another tenant id fails");
+        r.check(!verifyVenueCert(makeCert(other, "app-7", vp), tp, "app-7", kNoCert), "venue cert signed by another key fails");
         VenueCert foreign;
         foreign.tenantId = "tenant-b";
         foreign.appId = "app-7";
@@ -954,7 +1030,7 @@ void runEnvelopeTests(Results& r) {
         fill_n(rot.newKem.end() - 32, 32, (uint8_t)0);
         r.check(!verifyRotation(signRotation(rot, t.sec.pub, t.sign), tp, 1), "rotation to a low-order X25519 key refused");
         // Statements and certificates are not interchangeable.
-        r.check(!verifyVenueCert(st, tp, kNoCert), "a rotation is not a venue cert");
+        r.check(!verifyVenueCert(st, tp, "app-7", kNoCert), "a rotation is not a venue cert");
     }
 
     // The decryption key replaced twice, K1 -> K2 -> K3, the signing key kept.
@@ -992,8 +1068,8 @@ void runEnvelopeTests(Results& r) {
         sec3.pub = p3;
         sec3.kemSeed = k3->seed;
         Meta m{"tenant-a", "app-1", Kind::Log, 1, 1766300000000LL};
-        auto oldView = verifyVenueCert(cert, p1, kNoCert);
-        auto newView = oldView ? verifyVenueCert(cert, p3, oldView->remembered()) : nullopt;
+        auto oldView = verifyVenueCert(cert, p1, "app-1", kNoCert);
+        auto newView = oldView ? verifyVenueCert(cert, p3, "app-1", oldView->remembered()) : nullopt;
         auto env = seal(m, p3, *venue, B("after the rotation"));
         r.check(oldView && newView && env, "a cert verifies again after a decryption-key-only rotation");
         if (oldView && newView && env) {
@@ -1007,10 +1083,330 @@ void runEnvelopeTests(Results& r) {
         TenantKeys next = makeTenant("tenant-a");
         if (oldView) {
             const RememberedCert mem = oldView->remembered();
-            r.check(!verifyVenueCert(cert, next.sec.pub, mem), "a cert of the replaced signing key is refused");
-            r.check(!verifyVenueCert(makeCert(next, "app-1", vp, 1), next.sec.pub, mem), "a re-issue that restarts at generation 1 is refused");
-            r.check((bool)verifyVenueCert(makeCert(next, "app-1", vp, 4), next.sec.pub, mem), "a re-issue that continues the generation verifies");
+            r.check(!verifyVenueCert(cert, next.sec.pub, "app-1", mem), "a cert of the replaced signing key is refused");
+            r.check(!verifyVenueCert(makeCert(next, "app-1", vp, 1), next.sec.pub, "app-1", mem), "a re-issue that restarts at generation 1 is refused");
+            r.check((bool)verifyVenueCert(makeCert(next, "app-1", vp, 4), next.sec.pub, "app-1", mem), "a re-issue that continues the generation verifies");
         }
+    }
+}
+
+// Bytes signed by hand, as only the holder of the tenant's signing key could:
+// what the signing functions refuse to make, the verifying ones must refuse
+// too.
+Bytes signedBytes(const TenantKeys& t, const string& tag, Bytes body) {
+    Bytes in = B(tag);
+    in.insert(in.end(), body.begin(), body.end());
+    Signature sg{};
+    sigSign(t.sign.key, in, sg);
+    body.insert(body.end(), sg.begin(), sg.end());
+    return body;
+}
+void addBe(Bytes& b, uint64_t v, int n) {
+    while (n-- > 0) b.push_back((uint8_t)(v >> (8 * n)));
+}
+void addStr(Bytes& b, const string& s) {
+    addBe(b, s.size(), 2);
+    b.insert(b.end(), s.begin(), s.end());
+}
+void addKeys(Bytes& b, const KemPublic& k, const SigPublic& s) {
+    addBe(b, kKemMlkem768X25519, 2);
+    b.insert(b.end(), k.begin(), k.end());
+    addBe(b, kSigMldsa44Ed25519, 2);
+    b.insert(b.end(), s.begin(), s.end());
+}
+Bytes rawCert(const TenantKeys& t, const string& tenantId, const string& appId, const VenuePublic& v) {
+    Bytes b{1};
+    addBe(b, kSigMldsa44Ed25519, 2);
+    addStr(b, tenantId);
+    addStr(b, appId);
+    addBe(b, 1, 8);
+    addKeys(b, v.kem, v.sig);
+    return signedBytes(t, "anchorbolt/venue-cert/v1", b);
+}
+Bytes rawRotation(const TenantKeys& t, const string& tenantId, const Bytes& fromHash, const KemPublic& k, const SigPublic& s) {
+    Bytes b{1};
+    addBe(b, kSigMldsa44Ed25519, 2);
+    addStr(b, tenantId);
+    b.insert(b.end(), fromHash.begin(), fromHash.end());
+    addBe(b, 2, 8);
+    addKeys(b, k, s);
+    addBe(b, 1, 8);
+    return signedBytes(t, "anchorbolt/rotate/v1", b);
+}
+
+// Certificates and rotations: which app, which names, which bytes, which keys.
+void runStatementTests(Results& r) {
+    TenantKeys t = makeTenant("tenant-a"), next = makeTenant("tenant-a");
+    const TenantPublic& tp = t.sec.pub;
+    auto v1 = venueKeyGenerate(), v2 = venueKeyGenerate();
+    auto h = tenantKeyHash(tp);
+    r.check(v1 && v2 && h, "statement test keys");
+    if (!v1 || !v2 || !h) return;
+    const VenuePublic vp = venuePublic(*v1);
+    const Bytes from(h->begin(), h->end());
+
+    // The reader asks for app A's certificate for the first time; the server
+    // answers with B's old one.
+    {
+        Bytes certB = makeCert(t, "app-b", vp);
+        r.check(verifyVenueCert(certB, tp, "app-b", kNoCert) && !verifyVenueCert(certB, tp, "app-a", kNoCert) &&
+                    !verifyVenueCert(certB, tp, "", kNoCert) && !verifyVenueCert(certB, tp, "app-b2", kNoCert),
+                "another app's certificate is refused");
+    }
+
+    // Statements made here byte by byte are what the core makes.
+    r.check(verifyVenueCert(rawCert(t, "tenant-a", "app-1", vp), tp, "app-1", kNoCert) &&
+                verifyRotation(rawRotation(t, "tenant-a", from, next.sec.pub.kem, next.sec.pub.sig), tp, 1),
+            "statements built by hand verify");
+
+    // Names: well-formed UTF-8 or refused, when written and when read.
+    const pair<const char*, string> bad[] = {
+        {"a stray byte", string("a\xff" "b")}, {"a lone continuation byte", string("\x80")},
+        {"an overlong '/'", string("\xc0\xaf")}, {"an overlong 3-byte form", string("\xe0\x9f\xbf")},
+        {"an overlong 4-byte form", string("\xf0\x8f\xbf\xbf")}, {"a surrogate", string("\xed\xa0\x80")},
+        {"above U+10FFFF", string("\xf4\x90\x80\x80")}, {"a truncated character", string("a\xe3\x81")},
+        {"a cut 2-byte form", string("\xc3(")},
+    };
+    for (auto& [what, name] : bad) {
+        const string tag = string("a name with ") + what;
+        r.check(makeCert(t, name, vp).empty(), tag + ": no certificate is signed");
+        r.check(!verifyVenueCert(rawCert(t, "tenant-a", name, vp), tp, name, kNoCert), tag + ": a signed certificate is refused");
+        TenantKeys x = t;
+        x.sec.pub.tenantId = x.sign.tenantId = name;
+        Rotation rot;
+        rot.tenantId = name;
+        rot.generation = 2;
+        rot.newKem = next.sec.pub.kem;
+        rot.newSig = next.sec.pub.sig;
+        r.check(!tenantKeyHash(x.sec.pub) && keyId(x.sec.pub).empty() && pairingCode(x.sec.pub).empty(), tag + ": no tenant key hash");
+        r.check(exportTenantSecret(x.sec).empty() && exportTenantSigningKey(x.sign).empty(), tag + ": no key export");
+        r.check(makeCert(x, "app-1", vp).empty() && signRotation(rot, x.sec.pub, x.sign).empty(), tag + ": nothing is signed for the tenant");
+        r.check(!verifyVenueCert(rawCert(x, name, "app-1", vp), x.sec.pub, "app-1", kNoCert) &&
+                    !decodeRotation(rawRotation(x, name, from, rot.newKem, rot.newSig)),
+                tag + ": statements of the tenant are refused");
+        Meta m{"tenant-a", name, Kind::Log, 1, 1}, m2{name, "app-1", Kind::Log, 1, 1};
+        r.check(!seal(m, tp, *v1, B("x")) && !seal(m2, x.sec.pub, *v1, B("x")), tag + ": nothing is sealed");
+    }
+    // Everything else is a name, and the bytes decide: U+FEFF in front counts.
+    int nameNo = 0;
+    for (const string& name : {string("\xef\xbb\xbf" "app-1"), string("\xe3\x81\x82\xf0\x9f\x94\xa9"), string("a\0b", 3), string(), string("\xf4\x8f\xbf\xbf\xed\x9f\xbf")}) {
+        Bytes c = makeCert(t, name, vp);
+        r.check(verifyVenueCert(c, tp, name, kNoCert) && (name == "app-1" || !verifyVenueCert(c, tp, "app-1", kNoCert)),
+                "a certificate for the name " + to_string(nameNo++) + " verifies, for that name only");
+    }
+    // EF BB BF put into a signed statement, the length adjusted.
+    {
+        auto insert = [](Bytes b, size_t len) {
+            b[len + 1] += 3;
+            const uint8_t bom[3] = {0xef, 0xbb, 0xbf};
+            b.insert(b.begin() + len + 2, bom, bom + 3);
+            return b;
+        };
+        const string bom = "\xef\xbb\xbf";
+        Bytes c = makeCert(t, "app-1", vp);
+        const size_t appAt = 3 + 2 + 8;
+        TenantPublic bt = tp;
+        bt.tenantId = bom + "tenant-a";
+        r.check(decodeVenueCert(insert(c, appAt)) && !verifyVenueCert(insert(c, appAt), tp, "app-1", kNoCert) &&
+                    !verifyVenueCert(insert(c, appAt), tp, bom + "app-1", kNoCert),
+                "a certificate with EF BB BF put before the app id is refused");
+        r.check(!verifyVenueCert(insert(c, 3), tp, "app-1", kNoCert) && !verifyVenueCert(insert(c, 3), bt, "app-1", kNoCert),
+                "a certificate with EF BB BF put before the tenant id is refused");
+        Bytes s = rawRotation(t, "tenant-a", from, next.sec.pub.kem, next.sec.pub.sig);
+        r.check(decodeRotation(insert(s, 3)) && !verifyRotation(insert(s, 3), tp, 1) && !verifyRotation(insert(s, 3), bt, 1),
+                "a rotation with EF BB BF put before the tenant id is refused");
+    }
+
+    // Keys no signature of which means anything.
+    {
+        int certs = 0, rotations = 0, pinned = 0, codes = 0;
+        const Bytes sec = exportTenantSecret(t.sec);
+        r.check((bool)importTenantSecret(sec, tp) && pairingCodeMatches(tp, pairingCode(tp)), "the tenant's own key imports");
+        for (const char* p : kRefusedPoints) {
+            const Bytes pt = H(p);
+            VenuePublic bv = vp;
+            copy(pt.begin(), pt.end(), bv.sig.end() - 32);
+            if (verifyVenueCert(rawCert(t, "tenant-a", "app-1", bv), tp, "app-1", kNoCert)) certs++;
+            SigPublic bs = next.sec.pub.sig;
+            copy(pt.begin(), pt.end(), bs.end() - 32);
+            if (verifyRotation(rawRotation(t, "tenant-a", from, next.sec.pub.kem, bs), tp, 1)) rotations++;
+            TenantPublic bt = tp;
+            copy(pt.begin(), pt.end(), bt.sig.end() - 32);
+            if (importTenantSecret(sec, bt)) pinned++;
+            if (pairingCodeMatches(bt, pairingCode(bt))) codes++;
+        }
+        r.check(certs == 0, "a certificate for a venue key with such an Ed25519 point is refused");
+        r.check(rotations == 0, "a rotation to a signing key with such an Ed25519 point is refused");
+        r.check(pinned == 0 && codes == 0, "a tenant key with such an Ed25519 point is not pinned");
+    }
+
+    // Rotations.
+    {
+        Rotation rot;
+        rot.tenantId = "tenant-a";
+        rot.generation = 2;
+        rot.newKem = next.sec.pub.kem;
+        rot.newSig = next.sec.pub.sig;
+        r.check(!signRotation(rot, tp, t.sign).empty(), "a rotation is signed");
+        Rotation x = rot;
+        x.generation = 0;
+        r.check(signRotation(x, tp, t.sign).empty(), "a rotation with generation 0 is not signed");
+        x = rot;
+        x.newKem = tp.kem;
+        x.newSig = tp.sig;
+        r.check(signRotation(x, tp, t.sign).empty(), "a rotation to the same keys is not signed");
+        x.newKem = rot.newKem;
+        Rotation y = rot;
+        y.newKem = tp.kem;
+        r.check(!signRotation(x, tp, t.sign).empty() && !signRotation(y, tp, t.sign).empty(), "a rotation of one of the two keys is signed");
+        // Three tenant ids: the statement's, the replaced key's, the signing key's.
+        x = rot;
+        x.tenantId = "tenant-b";
+        TenantPublic otherId = tp;
+        otherId.tenantId = "tenant-b";
+        TenantSigningKey otherKey = t.sign;
+        otherKey.tenantId = "tenant-b";
+        r.check(signRotation(x, tp, t.sign).empty() && signRotation(rot, otherId, t.sign).empty() && signRotation(rot, tp, otherKey).empty() &&
+                    signRotation(x, otherId, t.sign).empty(),
+                "a rotation is signed only when all three tenant ids agree");
+        // Every byte of from_hash counts.
+        int pass = 0;
+        for (size_t i = 0; i < 32; i++) {
+            Bytes f = from;
+            f[i] ^= 1;
+            if (verifyRotation(rawRotation(t, "tenant-a", f, rot.newKem, rot.newSig), tp, 1)) pass++;
+        }
+        r.check(pass == 0, "a signed rotation with any byte of from_hash changed is refused (" + to_string(pass) + " of 32 passed)");
+    }
+
+    // A signed envelope that names another tenant key: anyone can check it,
+    // the tenant does not open it.
+    {
+        Meta m{"tenant-a", "app-1", Kind::Log, 1, 1};
+        auto cert = certify(t, "app-1", vp);
+        auto e = seal(m, tp, *v1, B("x"));
+        auto d = e ? decodeEnvelope(*e) : nullopt;
+        r.check(cert && d, "envelope to re-sign");
+        if (!cert || !d) return;
+        auto resign = [&](uint8_t flip) {
+            Envelope x = *d;
+            x.keyId[15] ^= flip;
+            hpke::Context ctx;
+            hpke::setupBaseS(tp.kem, infoFor(m.kind), x.enc, ctx);
+            const Bytes aad = buildAad(m, x.keyId);
+            x.ct = ctx.seal(aad, B("x")).value_or(Bytes{});
+            sigSign(v1->sig, envelopeSigInput(aad, x), x.sig);
+            return encodeEnvelope(x);
+        };
+        const uint64_t before = kemDecapCount();
+        r.check(verifyEnvelope(m, resign(1), *cert) && !open(m, resign(1), t.sec, *cert) && kemDecapCount() == before,
+                "a signed envelope for another key_id verifies and does not open");
+        r.check((bool)open(m, resign(0), t.sec, *cert), "... and with the tenant's own key_id it opens");
+    }
+
+    // ML-DSA signing is hedged: two signatures of one message differ.
+    {
+        Signature a{}, b{};
+        const Bytes m = B("one message");
+        const bool made = sigSign(t.sign.key, m, a) && sigSign(t.sign.key, m, b);
+        r.check(made && sigVerify(tp.sig, m, a) && sigVerify(tp.sig, m, b) && !equal(a.begin(), a.end() - 64, b.begin()),
+                "ML-DSA signing is hedged");
+    }
+}
+
+// Counters under concurrent use, and after a failure.
+void runCounterTests(Results& r) {
+    const int kThreads = 8, kEach = 400;
+    const Secret32 key = S(randomPayload(32));
+    auto together = [&](auto f) {
+        atomic<int> ready{0};
+        vector<thread> ts;
+        for (int i = 0; i < kThreads; i++)
+            ts.emplace_back([&, i] {
+                ready++;
+                while (ready < kThreads) this_thread::yield();
+                f(i);
+            });
+        for (auto& th : ts) th.join();
+    };
+    {
+        RecordSealer sealer(key, Kind::Log);
+        vector<vector<pair<uint64_t, Bytes>>> out(kThreads);
+        together([&](int i) {
+            for (int k = 0; k < kEach; k++) {
+                Bytes ct;
+                auto c = sealer.seal(B("h"), Bytes(16), ct);   // one plaintext: equal ct means equal nonce
+                if (c) out[i].push_back({*c, ct});
+            }
+        });
+        set<uint64_t> counters;
+        set<string> cts;
+        int right = 0;
+        for (auto& v : out)
+            for (auto& [c, ct] : v) {
+                counters.insert(c);
+                cts.insert(b64(ct));
+                if (recordOpen(key, Kind::Log, c, B("h"), ct)) right++;
+            }
+        const size_t n = (size_t)kThreads * kEach;
+        r.check(counters.size() == n && cts.size() == n && right == (int)n && *counters.rbegin() == n - 1,
+                "records sealed by several threads: one counter each (" + to_string(counters.size()) + " counters, " +
+                    to_string(cts.size()) + " ciphertexts, " + to_string(right) + " right, of " + to_string(n) + ")");
+        // A failed call has used its counter up.
+        Bytes ct;
+        r.check(!sealer.seal(Bytes(65536), B("x"), ct), "a record header over 65535 bytes is refused");
+        auto c = sealer.seal(B("h"), B("x"), ct);
+        r.check(c && *c == n + 1, "the counter of a failed record is not used again");
+    }
+    {
+        // Every thread opens every record once.
+        const int kRecords = 300;
+        vector<Bytes> cts;
+        for (int i = 0; i < kRecords; i++) cts.push_back(recordSeal(key, Kind::Log, i, {}, Bytes(64)).value_or(Bytes{}));
+        RecordOpener opener(key, Kind::Log);
+        vector<atomic<int>> opened(kRecords);
+        together([&](int) {
+            for (int i = 0; i < kRecords; i++)
+                if (opener.open(i, {}, cts[i])) opened[i]++;
+        });
+        r.check(all_of(opened.begin(), opened.end(), [](auto& n) { return n <= 1; }), "a record opens for one of several threads");
+        r.check(opened[kRecords - 1] == 1, "the last record opens for one thread");
+        r.check(!opener.open(kRecords - 2, {}, cts[kRecords - 2]), "the opener never goes back");
+    }
+    {
+        // A record that does not authenticate does not move the opener.
+        RecordOpener opener(key, Kind::Log);
+        Bytes a = *recordSeal(key, Kind::Log, 1, {}, B("x"));
+        r.check(!opener.open(9, {}, a) && opener.open(1, {}, a), "a record that fails changes nothing");
+    }
+    {
+        // The HPKE context itself.
+        auto kp = kemGenerate();
+        KemEnc enc{};
+        hpke::Context s, o;
+        r.check(kp && hpke::setupBaseS(kp->pk, B("i"), enc, s) && hpke::setupBaseR(enc, kp->seed, B("i"), o), "HPKE contexts");
+        vector<vector<Bytes>> out(kThreads);
+        together([&](int i) {
+            for (int k = 0; k < kEach; k++)
+                if (auto c = s.seal({}, Bytes(16))) out[i].push_back(*c);
+        });
+        set<string> cts;
+        for (auto& v : out)
+            for (auto& ct : v) cts.insert(b64(ct));
+        r.check(cts.size() == (size_t)kThreads * kEach && s.seq == (uint64_t)kThreads * kEach,
+                "HPKE seal by several threads: one nonce each (" + to_string(cts.size()) + ")");
+        // One ciphertext opens once: opening it moves the context on.
+        atomic<int> once{0};
+        int rounds = 0;
+        for (int i = 0; i < 50; i++) {
+            hpke::Context a, b;
+            KemEnc e{};
+            if (!hpke::setupBaseS(kp->pk, B("i"), e, a) || !hpke::setupBaseR(e, kp->seed, B("i"), b)) break;
+            const Bytes ct = a.seal({}, Bytes(4096)).value_or(Bytes{});
+            together([&](int) { if (b.open({}, ct)) once++; });
+            rounds++;
+        }
+        r.check(rounds == 50 && once == 50, "an HPKE ciphertext opens for one of several threads (" + to_string(once.load()) + " of 50)");
     }
 }
 
@@ -1070,6 +1466,53 @@ void runVenueKeyFileTests(Results& r) {
                 "concurrent creators all get the venue key in the file (" + to_string(same) + "/" + to_string(kRounds) + ")");
         r.check(alone == kRounds, "concurrent creators leave no other file");
     }
+    // What a creator that died has left: gone at the next load, when it is old
+    // and has exactly the name of a temp file.
+    {
+#ifdef _WIN32
+        const string stale[] = {"venue-key.json.123.0.tmp", "venue-key.json.4294967295.17.tmp"}, fresh = "venue-key.json.124.0.tmp";
+        const string others[] = {"venue-key.json.tmp", "venue-key.json.12.tmp", "venue-key.json.1.2.3.tmp", "venue-key.json.a.0.tmp",
+                                 "venue-key.json.1.2.tmpx", "xvenue-key.json.1.2.tmp", "other.json.1.2.tmp", "venue-key.json.bak"};
+        const string folder = "venue-key.json.5.5.tmp";
+#else
+        const string stale[] = {"venue-key.json.tmp0", "venue-key.json.tmp12345678"}, fresh = "venue-key.json.tmp7";
+        const string others[] = {"venue-key.json.tmp", "venue-key.json.tmp123456789", "venue-key.json.tmp12a", "venue-key.json.tmp-1",
+                                 "venue-key.json.1.2.tmp", "xvenue-key.json.tmp1", "other.json.tmp1", "venue-key.json.bak"};
+        const string folder = "venue-key.json.tmp55";
+#endif
+        for (bool exists : {true, false}) {
+            const fs::path d = dir / (exists ? "stale-load" : "stale-create"), key = d / "venue-key.json";
+            fs::create_directories(d / folder, ec);
+            if (exists) loadOrCreateVenueKey(key, nullptr);
+            const auto old = fs::file_time_type::clock::now() - chrono::hours(2);
+            auto put = [&](const string& n, bool aged) {
+                ofstream(d / n) << "x";
+                if (aged) fs::last_write_time(d / n, old, ec);
+            };
+            for (auto& n : stale) put(n, true);
+            for (auto& n : others) put(n, true);
+            put(fresh, false);
+            fs::last_write_time(d / folder, old, ec);
+            if (!exists) {
+                fileutil::removeStaleTemps(key);
+                r.check(fs::exists(d / stale[0]), "without the key file no temp file is removed");
+            }
+            auto k = loadOrCreateVenueKey(key, &err);
+            const string tag = exists ? " (load)" : " (create)";
+            r.check(k && !fs::exists(d / stale[0]) && !fs::exists(d / stale[1]), "stale temp files of the venue key are removed" + tag);
+            r.check(fs::exists(d / fresh) && fs::exists(d / folder) && all_of(begin(others), end(others), [&](auto& n) { return fs::exists(d / n); }),
+                    "a new temp file and other files stay" + tag);
+        }
+    }
+#ifdef _WIN32
+    // Another process holds the file for a moment, as MoveFileEx or a scanner.
+    {
+        HANDLE h = CreateFileW(f.wstring().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        thread release([&] { Sleep(300); CloseHandle(h); });
+        r.check(h != INVALID_HANDLE_VALUE && loadOrCreateVenueKey(f, &err), "a venue key file that is in use is waited for (" + err + ")");
+        release.join();
+    }
+#endif
     auto b = loadOrCreateVenueKey(f, &err);
     r.check(a && b && a->kem.pk == b->kem.pk && a->sig.pk == b->sig.pk && a->kem.seed.b == b->kem.seed.b &&
                 a->sig.mldsaSeed.b == b->sig.mldsaSeed.b && a->sig.edSeed.b == b->sig.edSeed.b,
@@ -1351,9 +1794,9 @@ void runSuiteVectors(Results& r, const Json& file) {
     r.check((bool)t, "suite vectors: tenant");
     if (!t) return;
     auto sec = importTenantSecret(unb64(file["tenant"]["decryptKey"]), *t);
-    auto cert = verifyVenueCert(unb64(file["cert"]["bytes"]), *t, seen(3, venueFromJson(file["venue"])));
+    auto cert = verifyVenueCert(unb64(file["cert"]["bytes"]), *t, file["cert"]["appId"], seen(3, venueFromJson(file["venue"])));
     r.check(sec && importTenantSigningKey(unb64(file["tenant"]["signingKey"]), *t), "suite vectors: exported tenant keys import");
-    r.check((bool)cert && !verifyVenueCert(unb64(file["cert"]["bytes"]), *t, seen(4, venueFromJson(file["venue"]))), "suite vectors: cert, generation 3");
+    r.check((bool)cert && !verifyVenueCert(unb64(file["cert"]["bytes"]), *t, file["cert"]["appId"], seen(4, venueFromJson(file["venue"]))), "suite vectors: cert, generation 3");
     r.check(verifyRotation(unb64(file["rotation"]["bytes"]), *t, 1) && !verifyRotation(unb64(file["rotation"]["bytes"]), *t, 2),
             "suite vectors: rotation to generation 2");
     if (!sec || !cert) return;
@@ -1640,12 +2083,12 @@ int crossOpen(const vector<string>& a) {
 
     // The browser's tenant signed a venue cert for our venue and a rotation.
     if (jsTenant) {
-        auto c = verifyVenueCert(unb64((*jj)["cert"]), *jsTenant, seen(5, venue));
+        auto c = verifyVenueCert(unb64((*jj)["cert"]), *jsTenant, "app-1", seen(5, venue));
         r.check(c && c->venue().kem == venue.kem && c->venue().sig == venue.sig && c->appId() == "app-1" &&
                     c->generation() == 5,
                 "browser-made venue cert verifies");
-        r.check(!verifyVenueCert(unb64((*jj)["cert"]), *jsTenant, seen(6, venue)), "browser venue cert refused below generation 6");
-        r.check(!verifyVenueCert(unb64((*jj)["cert"]), *jsTenant, seen(5, jsVenue)), "browser venue cert refused for another venue key at generation 5");
+        r.check(!verifyVenueCert(unb64((*jj)["cert"]), *jsTenant, "app-1", seen(6, venue)), "browser venue cert refused below generation 6");
+        r.check(!verifyVenueCert(unb64((*jj)["cert"]), *jsTenant, "app-1", seen(5, jsVenue)), "browser venue cert refused for another venue key at generation 5");
         // The browser exported its tenant's two secrets.
         auto sec = importTenantSecret(unb64((*jj)["decryptKey"]), *jsTenant);
         auto sign = importTenantSigningKey(unb64((*jj)["signingKey"]), *jsTenant);
@@ -1655,7 +2098,7 @@ int crossOpen(const vector<string>& a) {
                 "the browser's exported tenant keys do not import as each other");
         Bytes cb = unb64((*jj)["cert"]);
         if (!cb.empty()) { cb[cb.size() / 2] ^= 1; }
-        r.check(!verifyVenueCert(cb, *jsTenant, kNoCert), "changed browser venue cert fails");
+        r.check(!verifyVenueCert(cb, *jsTenant, "app-1", kNoCert), "changed browser venue cert fails");
         auto rot = verifyRotation(unb64((*jj)["rotation"]), *jsTenant, 1);
         r.check(rot && rot->generation == 2, "browser-made rotation verifies (generation 2 over 1)");
         r.check(!verifyRotation(unb64((*jj)["rotation"]), *jsTenant, 2), "browser rotation refused at generation 2");
@@ -1723,11 +2166,14 @@ int cmdSelftest(const vector<string>& args) {
     }
     int before = r.checks;
     runEd25519Vectors(r);
+    runEd25519EdgeTests(r);
     runHybridTests(r);
     runLowOrderTests(r);
     runFormatTests(r);
     runTenantSecretTests(r);
     runEnvelopeTests(r);
+    runStatementTests(r);
+    runCounterTests(r);
     runVenueKeyFileTests(r);
     cout << "other checks: " << (r.checks - before) << endl;
     return r.report("e2e-selftest");

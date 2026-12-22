@@ -18,7 +18,9 @@
 // ML-KEM / ML-DSA half is an expanded key in JS memory for as long as the
 // handle lives (the X25519 / Ed25519 half is a CryptoKey all the same).
 // HPKE's key schedule needs the KEM's shared secret, so that does pass
-// through JS memory; it is zeroed after use. Integers that may exceed 2^53
+// through JS memory; it is zeroed after use, also when a call fails. That
+// covers the arrays of this file only: copies inside WebCrypto, inside noble
+// or left by the garbage collector are out of reach. Integers that may exceed 2^53
 // (seq, counter, generation) are BigInt.
 //
 // Verify before decrypting: open() uses the private key only after both
@@ -30,7 +32,15 @@
   const subtle = crypto.subtle;
   const te = new TextEncoder();
   // Fatal: a name that is not valid UTF-8 makes the whole structure invalid.
-  const td = new TextDecoder('utf-8', { fatal: true });
+  // ignoreBOM: a leading EF BB BF stays in the name instead of vanishing.
+  const td = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+  // This browser cannot do it, or a script is missing. Never taken for a bad
+  // signature: the functions that answer false or null throw this.
+  class Unsupported extends Error {}
+  const raiseUnsupported = (e) => {
+    if (e instanceof Unsupported || (e && e.name === 'NotSupportedError')) throw e;
+  };
 
   const VERSION = 1;
   const KEM_ID = 0x647a, KDF_ID = 0x0001;
@@ -59,17 +69,32 @@
     return out;
   };
   const utf8 = (s) => te.encode(s);
-  const u8 = (v) => Uint8Array.of(v & 0xff);
+  // v as n big-endian bytes. Throws when it does not fit: a cut number would
+  // be signed as another one.
   const beN = (v, n) => {
-    let b = BigInt.asUintN(n * 8, BigInt(v));
+    let b = BigInt(v);
+    if (b < 0n || b >> BigInt(n * 8) !== 0n) throw new Error('E2E: ' + b + ' is not a u' + n * 8);
     const out = new Uint8Array(n);
     for (let i = n - 1; i >= 0; i--) { out[i] = Number(b & 0xffn); b >>= 8n; }
     return out;
   };
+  const u8 = (v) => beN(v, 1);
+  const i64 = (v) => {
+    const b = BigInt(v);
+    if (b !== BigInt.asIntN(64, b)) throw new Error('E2E: ' + b + ' is not an i64');
+    return beN(BigInt.asUintN(64, b), 8);
+  };
   const str16 = (b) => {
-    if (typeof b === 'string') b = utf8(b);
     if (b.length > 0xffff) throw new Error('E2E: field longer than 65535 bytes');
     return concat(beN(b.length, 2), b);
+  };
+  // tenant_id / app_id. An unpaired surrogate has no UTF-8 form; TextEncoder
+  // would write U+FFFD, another name.
+  const name16 = (s) => {
+    if (typeof s !== 'string') throw new Error('E2E: a name must be a string');
+    const b = utf8(s);
+    if (td.decode(b) !== s) throw new Error('E2E: a name with an unpaired surrogate');
+    return str16(b);
   };
   const equal = (a, b) => {
     if (a.length !== b.length) return false;
@@ -160,15 +185,22 @@
     return new Uint8Array(await subtle.sign('HMAC', k, msg));
   }
   async function expand(prk, info, L) {
-    let t = new Uint8Array(0), out = new Uint8Array(0);
-    for (let i = 1; out.length < L; i++) {
-      t = await hmac(prk, concat(t, info, Uint8Array.of(i)));
-      out = concat(out, t);
-    }
-    return out.slice(0, L);
+    const out = new Uint8Array(L);
+    let t = new Uint8Array(0);
+    try {
+      for (let i = 1, o = 0; o < L; i++, o += Nh) {
+        const input = concat(t, info, u8(i));
+        wipe(t);
+        t = await hmac(prk, input).finally(() => wipe(input));
+        out.set(t.subarray(0, Math.min(Nh, L - o)), o);
+      }
+      return out;
+    } catch (err) { wipe(out); throw err; } finally { wipe(t); }
   }
-  const labeledExtract = (suite, salt, label, ikm) =>
-    hmac(salt, concat(utf8('HPKE-v1'), suite, utf8(label), ikm));
+  const labeledExtract = (suite, salt, label, ikm) => {
+    const input = concat(utf8('HPKE-v1'), suite, utf8(label), ikm);
+    return hmac(salt, input).finally(() => wipe(input));
+  };
   const labeledExpand = (suite, prk, label, info, L) =>
     expand(prk, concat(beN(L, 2), utf8('HPKE-v1'), suite, utf8(label), info), L);
 
@@ -188,6 +220,17 @@
     importPublic: (raw) => subtle.importKey('raw', raw, { name: 'X25519' }, true, []),
     exportPublic: async (key) => new Uint8Array(await subtle.exportKey('raw', key)),
   };
+  // A point of an Ed25519 key or signature (A or R) that is refused whatever
+  // is signed: y not below p, or one of the eight points of small order. With
+  // such a key one signature holds for many messages. WebCrypto's verify
+  // ("Secure Curves") says the same, but engines have differed, and C++ and
+  // the browser must agree. Raw little-endian y, without the sign of x.
+  const ED_P = (1n << 255n) - 19n;
+  const leY = (b) => b.reduceRight((acc, x, i) => (acc << 8n) | BigInt(i === 31 ? x & 0x7f : x), 0n);
+  const ED_SMALL_ORDER_Y = [1n, ED_P - 1n, 0n,   // orders 1, 2, 4; then the two of order 8
+    leY(hex.from('26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05')),
+    leY(hex.from('c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a'))];
+  const edPointRefused = (b) => { const y = leY(b); return y >= ED_P || ED_SMALL_ORDER_Y.includes(y); };
   const ed25519 = {
     generate: (extractable = false) => subtle.generateKey({ name: 'Ed25519' }, extractable, ['sign', 'verify']),
     importPrivate: (seed, extractable = false) => {
@@ -199,9 +242,10 @@
     sign: async (key, msg) => new Uint8Array(await subtle.sign({ name: 'Ed25519' }, key, msg)),
     verify: async (pubRaw, msg, sig) => {
       if (pubRaw.length !== 32 || sig.length !== 64) return false;
+      if (edPointRefused(pubRaw) || edPointRefused(sig.subarray(0, 32))) return false;
       try {
         return await subtle.verify({ name: 'Ed25519' }, await ed25519.importPublic(pubRaw), sig, msg);
-      } catch { return false; }
+      } catch (err) { raiseUnsupported(err); return false; }
     },
   };
 
@@ -217,7 +261,7 @@
 
   const NATIVE_KEM = { name: 'MLKEM768-X25519' };
   const nobleLib = () => {
-    if (!global.E2E_PQC) throw new Error('E2E: this browser needs noble-pqc.js');
+    if (!global.E2E_PQC) throw new Unsupported('E2E: this browser needs noble-pqc.js');
     return global.E2E_PQC;
   };
   // Found out by use: a key of each kind is made, imported from its raw seed
@@ -281,9 +325,7 @@
   };
   const combine = (ssM, ssX, ctX, pkX) => {
     const input = concat(ssM, ssX, ctX, pkX, XWING_LABEL);
-    const ss = nobleLib().sha3_256(input);
-    wipe(input);
-    return ss;
+    try { return nobleLib().sha3_256(input); } finally { wipe(input); }
   };
   let lowOrderProbe;   // any private key: a low-order point gives zero with all
   async function checkX25519(pubRaw) {
@@ -310,23 +352,28 @@
     async generateRaw() {
       if (await native('kem')) {
         const kp = await subtle.generateKey(NATIVE_KEM, true, ['encapsulateBits', 'decapsulateBits']);
-        return { seed: new Uint8Array(await subtle.exportKey('raw-seed', kp.privateKey)),
-          publicKey: new Uint8Array(await subtle.exportKey('raw-public', kp.publicKey)) };
+        const publicKey = new Uint8Array(await subtle.exportKey('raw-public', kp.publicKey));
+        return { seed: new Uint8Array(await subtle.exportKey('raw-seed', kp.privateKey)), publicKey };
       }
       const seed = random(32);
-      const e = await kem.expand(seed);
-      wipe(e.mlkem);
-      return { seed, publicKey: e.publicKey };
+      try {
+        const e = await kem.expand(seed);
+        wipe(e.mlkem);
+        return { seed, publicKey: e.publicKey };
+      } catch (err) { wipe(seed); throw err; }
     },
     // X-Wing 5.2, expandDecapsulationKey.
     async expand(seed) {
       need(seed, 32, 'a KEM seed');
       const n = nobleLib();
       const e = n.shake256(seed, { dkLen: 96 });
-      const kp = n.ml_kem768.keygen(e.subarray(0, 64));
-      const x = await x25519.importPrivate(e.subarray(64)).finally(() => wipe(e));
-      const pkX = await dh(x, BASE_POINT);
-      return { mlkem: kp.secretKey, x, pkX, publicKey: concat(kp.publicKey, pkX) };
+      let kp;
+      try {
+        kp = n.ml_kem768.keygen(e.subarray(0, 64));
+        const x = await x25519.importPrivate(e.subarray(64));
+        const pkX = await dh(x, BASE_POINT);
+        return { mlkem: kp.secretKey, x, pkX, publicKey: concat(kp.publicKey, pkX) };
+      } catch (err) { wipe(kp && kp.secretKey); throw err; } finally { wipe(e); }
     },
     // The handle of the private key for publicKey; throws when the seed is
     // another key's. The seed is not kept; the caller wipes its copy.
@@ -347,9 +394,11 @@
         // WebCrypto does not give the public key of a private one: check the
         // pair by using it.
         const { enc, ss } = await kem.encap(publicKey);
-        const back = await kem.decap(key, enc);
-        const same = equal(ss, back);
-        wipe(ss, back);
+        let back, same;
+        try {
+          back = await kem.decap(key, enc);
+          same = equal(ss, back);
+        } finally { wipe(ss, back); }
         if (!same) throw new Error('E2E: not the private key of this public key');
       }
       return key;
@@ -363,24 +412,25 @@
         const { sharedKey, ciphertext } = await subtle.encapsulateBits(NATIVE_KEM, pub);
         return { enc: new Uint8Array(ciphertext), ss: new Uint8Array(sharedKey) };
       }
-      let skE, ctX, m;
-      if (eseed) {
-        need(eseed, 64, 'eseed');
-        m = eseed.slice(0, 32);
-        skE = await x25519.importPrivate(eseed.subarray(32));
-        ctX = await dh(skE, BASE_POINT);
-      } else {
-        m = random(32);
-        const kp = await x25519.generate(false);
-        skE = kp.privateKey;
-        ctX = await x25519.exportPublic(kp.publicKey);
-      }
-      const pkX = pk.slice(MLKEM_PK);
-      const ssX = await dh(skE, pkX);
-      const { cipherText, sharedSecret } = nobleLib().ml_kem768.encapsulate(pk.slice(0, MLKEM_PK), m);
-      const ss = combine(sharedSecret, ssX, ctX, pkX);
-      wipe(m, ssX, sharedSecret);
-      return { enc: concat(cipherText, ctX), ss };
+      if (eseed) need(eseed, 64, 'eseed');
+      const m = eseed ? eseed.slice(0, 32) : random(32);
+      let ssX, ssM;
+      try {
+        let skE, ctX;
+        if (eseed) {
+          skE = await x25519.importPrivate(eseed.subarray(32));
+          ctX = await dh(skE, BASE_POINT);
+        } else {
+          const kp = await x25519.generate(false);
+          skE = kp.privateKey;
+          ctX = await x25519.exportPublic(kp.publicKey);
+        }
+        const pkX = pk.slice(MLKEM_PK);
+        ssX = await dh(skE, pkX);
+        const r = nobleLib().ml_kem768.encapsulate(pk.slice(0, MLKEM_PK), m);
+        ssM = r.sharedSecret;
+        return { enc: concat(r.cipherText, ctX), ss: combine(ssM, ssX, ctX, pkX) };
+      } finally { wipe(m, ssX, ssM); }
     },
     // X-Wing 5.5. A changed ML-KEM half gives another secret, not an error; a
     // low-order X25519 half throws.
@@ -392,11 +442,12 @@
         await checkX25519(ctX);
         return new Uint8Array(await subtle.decapsulateBits(NATIVE_KEM, k.native, enc));
       }
-      const ssX = await dh(k.x, ctX);
-      const ssM = nobleLib().ml_kem768.decapsulate(enc.slice(0, MLKEM_CT), k.mlkem);
-      const ss = combine(ssM, ssX, ctX, k.pkX);
-      wipe(ssM, ssX);
-      return ss;
+      let ssX, ssM;
+      try {
+        ssX = await dh(k.x, ctX);
+        ssM = nobleLib().ml_kem768.decapsulate(enc.slice(0, MLKEM_CT), k.mlkem);
+        return combine(ssM, ssX, ctX, k.pkX);
+      } finally { wipe(ssM, ssX); }
     },
   };
 
@@ -416,26 +467,34 @@
   const sigKeys = new WeakMap();
   const NO_CTX = new Uint8Array(0);
   const sig = {
+    // Throws unless pk is a public key to trust signatures of: its Ed25519
+    // half has y below p and is no point of small order. The ML-DSA half has
+    // no bad values.
+    checkPublic(pk) {
+      need(pk, SIG_PK, 'a signature public key');
+      if (edPointRefused(pk.subarray(MLDSA_PK))) throw new Error('E2E: unusable Ed25519 public key');
+    },
     // A new key as {mldsaSeed, edSeed (32 bytes each), publicKey}. The caller
     // wipes the seeds.
     async generateRaw() {
-      let mldsaSeed, pkM;
-      if (await native('sig')) {
-        const kp = await subtle.generateKey({ name: 'ML-DSA-44' }, true, ['sign', 'verify']);
-        mldsaSeed = new Uint8Array(await subtle.exportKey('raw-seed', kp.privateKey));
-        pkM = new Uint8Array(await subtle.exportKey('raw-public', kp.publicKey));
-      } else {
-        mldsaSeed = random(32);
-        const kp = nobleLib().ml_dsa44.keygen(mldsaSeed);
-        wipe(kp.secretKey);
-        pkM = kp.publicKey;
-      }
       const ed = await ed25519.generate(true);
-      const p8 = new Uint8Array(await subtle.exportKey('pkcs8', ed.privateKey));
-      if (p8.length !== 48 || !equal(p8.subarray(0, 16), PKCS8_ED25519)) throw new Error('E2E: unexpected PKCS#8');
-      const edSeed = p8.slice(16);
-      wipe(p8);
-      return { mldsaSeed, edSeed, publicKey: concat(pkM, await ed25519.exportPublic(ed.publicKey)) };
+      const pkEd = await ed25519.exportPublic(ed.publicKey);
+      let mldsaSeed, pkM, p8;
+      try {
+        if (await native('sig')) {
+          const kp = await subtle.generateKey({ name: 'ML-DSA-44' }, true, ['sign', 'verify']);
+          pkM = new Uint8Array(await subtle.exportKey('raw-public', kp.publicKey));
+          mldsaSeed = new Uint8Array(await subtle.exportKey('raw-seed', kp.privateKey));
+        } else {
+          mldsaSeed = random(32);
+          const kp = nobleLib().ml_dsa44.keygen(mldsaSeed);
+          wipe(kp.secretKey);
+          pkM = kp.publicKey;
+        }
+        p8 = new Uint8Array(await subtle.exportKey('pkcs8', ed.privateKey));
+        if (p8.length !== 48 || !equal(p8.subarray(0, 16), PKCS8_ED25519)) throw new Error('E2E: unexpected PKCS#8');
+        return { mldsaSeed, edSeed: p8.slice(16), publicKey: concat(pkM, pkEd) };
+      } catch (err) { wipe(mldsaSeed); throw err; } finally { wipe(p8); }
     },
     // The handle of the private key for publicKey; throws when a seed is
     // another key's. The seeds are not kept; the caller wipes its copies.
@@ -446,19 +505,21 @@
       const inside = await native('sig')
         ? { native: await subtle.importKey('raw-seed', mldsaSeed, { name: 'ML-DSA-44' }, false, ['sign']) }
         : { mldsa: nobleLib().ml_dsa44.keygen(mldsaSeed).secretKey };
-      inside.ed = await ed25519.importPrivate(edSeed);
       const key = Object.freeze({ type: 'signature-private' });
-      sigKeys.set(key, inside);
-      // WebCrypto does not give the public key of a private one: check the
-      // pair by using it. This signs a random number, which starts with none
-      // of the tags of the formats.
-      const m = random(32);
-      if (!await sig.verify(publicKey, m, await sig.sign(key, m))) {
+      try {
+        inside.ed = await ed25519.importPrivate(edSeed);
+        sigKeys.set(key, inside);
+        // WebCrypto does not give the public key of a private one: check the
+        // pair by using it. This signs a random number, which starts with none
+        // of the tags of the formats.
+        const m = random(32);
+        if (!await sig.verify(publicKey, m, await sig.sign(key, m))) throw new Error('E2E: not the private key of this public key');
+        return key;
+      } catch (err) {
         sigKeys.delete(key);
         wipe(inside.mldsa);
-        throw new Error('E2E: not the private key of this public key');
+        throw err;
       }
-      return key;
     },
     // ctx is empty in every AnchorBolt format; the test vectors use it.
     async sign(key, msg, ctx = NO_CTX) {
@@ -470,8 +531,9 @@
         sM = new Uint8Array(await subtle.sign(NATIVE_SIG, k.native, m));
       } else {
         const rnd = random(32);   // hedged signing
-        sM = nobleLib().ml_dsa44.sign(m, k.mldsa, { context: COMPOSITE_LABEL, extraEntropy: rnd });
-        wipe(rnd);
+        try {
+          sM = nobleLib().ml_dsa44.sign(m, k.mldsa, { context: COMPOSITE_LABEL, extraEntropy: rnd });
+        } finally { wipe(rnd); }
       }
       return concat(sM, await ed25519.sign(k.ed, m));
     },
@@ -485,7 +547,7 @@
         try {
           const pub = await subtle.importKey('raw-public', pkM, { name: 'ML-DSA-44' }, true, ['verify']);
           pq = await subtle.verify(NATIVE_SIG, pub, sM, m);
-        } catch { pq = false; }
+        } catch (err) { raiseUnsupported(err); pq = false; }
       } else {
         const lib = nobleLib();   // missing is an error, not a bad signature
         try { pq = lib.ml_dsa44.verify(sM, m, pkM, { context: COMPOSITE_LABEL }); } catch { pq = false; }
@@ -495,34 +557,52 @@
     },
   };
 
+  // For a pair of public keys that a verified statement carries.
+  async function usableKeys(k, s) {
+    try { sig.checkPublic(s); await kem.checkPublic(k); return true; } catch (err) { raiseUnsupported(err); return false; }
+  }
+
   // --- HPKE Base mode ---
 
   class Context {
     constructor(kemId, aead, key, baseNonce, exporterSecret) {
       this.kemId = kemId; this.aead = aead; this.key = key; this.baseNonce = baseNonce;
       this.exporterSecret = exporterSecret; this.seq = 0n;
+      this.turn = Promise.resolve();
     }
+    // The nonce of this.seq. No await may come between this and seq++.
     nonce() {
       if (this.seq >= (1n << 64n) - 1n) throw new Error('E2E: message limit reached');
       const s = beN(this.seq, Nn), n = this.baseNonce.slice();
       for (let i = 0; i < Nn; i++) n[i] ^= s[i];
       return n;
     }
+    // The number is taken before anything is encrypted and never given back:
+    // a nonce is used at most once, also by overlapping calls and after a
+    // failure.
     async seal(aad, pt) {
-      const ct = await subtle.encrypt({ name: 'AES-GCM', iv: this.nonce(), additionalData: aad, tagLength: 128 }, this.key, pt);
+      const iv = this.nonce();
       this.seq++;
-      return new Uint8Array(ct);
+      return new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 }, this.key, pt));
     }
-    // Throws on a bad tag; seq advances only on success (RFC 9180 5.2).
+    // Throws on a bad tag; seq advances only on success (RFC 9180 5.2), so
+    // calls run one after the other.
     async open(aad, ct) {
-      const pt = await subtle.decrypt({ name: 'AES-GCM', iv: this.nonce(), additionalData: aad, tagLength: 128 }, this.key, ct);
-      this.seq++;
-      return new Uint8Array(pt);
+      aad = aad.slice();
+      ct = ct.slice();
+      const mine = this.turn.then(async () => {
+        const pt = await subtle.decrypt({ name: 'AES-GCM', iv: this.nonce(), additionalData: aad, tagLength: 128 }, this.key, ct);
+        this.seq++;
+        return new Uint8Array(pt);
+      });
+      this.turn = mine.catch(() => {});
+      return mine;
     }
     export(exporterContext, L) {
       return labeledExpand(hpkeSuite(this.kemId, this.aead), this.exporterSecret, 'sec', exporterContext, L);
     }
-    wipe() { wipe(this.exporterSecret); wipe(this.baseNonce); }
+    // It seals, opens and exports nothing after this.
+    wipe() { wipe(this.exporterSecret, this.baseNonce); this.key = this.exporterSecret = null; }
   }
 
   // RFC 9180 5.1, Base mode. The suite numbers are inputs so that the
@@ -535,27 +615,25 @@
     const pskIdHash = await labeledExtract(suite, empty, 'psk_id_hash', empty);
     const infoHash = await labeledExtract(suite, empty, 'info_hash', info);
     const ksc = concat(Uint8Array.of(0x00), pskIdHash, infoHash);
-    const secret = await labeledExtract(suite, sharedSecret, 'secret', empty);
-    const keyRaw = await labeledExpand(suite, secret, 'key', ksc, AEAD_NK[aead]);
-    const baseNonce = await labeledExpand(suite, secret, 'base_nonce', ksc, Nn);
-    const exporterSecret = await labeledExpand(suite, secret, 'exp', ksc, Nh);
-    const key = await subtle.importKey('raw', keyRaw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
-    wipe(keyRaw); wipe(secret);
-    return new Context(kemId, aead, key, baseNonce, exporterSecret);
+    let secret, keyRaw, baseNonce, exporterSecret;
+    try {
+      secret = await labeledExtract(suite, sharedSecret, 'secret', empty);
+      keyRaw = await labeledExpand(suite, secret, 'key', ksc, AEAD_NK[aead]);
+      baseNonce = await labeledExpand(suite, secret, 'base_nonce', ksc, Nn);
+      exporterSecret = await labeledExpand(suite, secret, 'exp', ksc, Nh);
+      const key = await subtle.importKey('raw', keyRaw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+      return new Context(kemId, aead, key, baseNonce, exporterSecret);
+    } catch (err) { wipe(baseNonce, exporterSecret); throw err; } finally { wipe(keyRaw, secret); }
   }
 
   // eseed: see kem.encap (tests only).
   async function setupBaseS(pkR, info, eseed) {
     const { enc, ss } = await kem.encap(pkR, eseed);
-    const ctx = await keySchedule(KEM_ID, AEAD_AES256GCM, ss, info);
-    wipe(ss);
-    return { enc, ctx };
+    return { enc, ctx: await keySchedule(KEM_ID, AEAD_AES256GCM, ss, info).finally(() => wipe(ss)) };
   }
   async function setupBaseR(enc, kemKey, info) {
     const ss = await kem.decap(kemKey, enc);
-    const ctx = await keySchedule(KEM_ID, AEAD_AES256GCM, ss, info);
-    wipe(ss);
-    return ctx;
+    return keySchedule(KEM_ID, AEAD_AES256GCM, ss, info).finally(() => wipe(ss));
   }
 
   // --- formats ---
@@ -569,8 +647,8 @@
 
   // meta: {tenantId, appId, kind, seq (BigInt or number), timeMs (BigInt or number)}
   function buildAad(meta, keyId) {
-    return concat(u8(VERSION), str16(meta.tenantId), str16(meta.appId), u8(kindByte(meta.kind)),
-      beN(meta.seq, 8), beN(meta.timeMs, 8), str16(keyId));
+    return concat(u8(VERSION), name16(meta.tenantId), name16(meta.appId), u8(kindByte(meta.kind)),
+      beN(meta.seq, 8), i64(meta.timeMs), str16(keyId));
   }
 
   function encodeEnvelopeBody(e) {
@@ -610,7 +688,7 @@
 
   // tenant public: {tenantId, kem: Uint8Array(1216), sig: Uint8Array(1344)}
   const tenantKeyHash = async (t) =>
-    sha256(concat(utf8('anchorbolt/tenant-key/v1'), str16(t.tenantId), encodeKeys(t.kem, t.sig)));
+    sha256(concat(utf8('anchorbolt/tenant-key/v1'), name16(t.tenantId), encodeKeys(t.kem, t.sig)));
   const keyId = async (t) => (await tenantKeyHash(t)).slice(0, KEY_ID_LEN);
   const pairingCode = async (t) => base32((await tenantKeyHash(t)).slice(0, PAIRING_HASH_BYTES));
   // venue public: {kem, sig}
@@ -629,15 +707,22 @@
   // exported forms, bytes)}. The caller wraps the two, imports them with the
   // functions below, and wipes them.
   async function newTenant(tenantId) {
-    const k = await kem.generateRaw(), s = await sig.generateRaw();
-    const decryptKey = concat(DECRYPT_TAG, str16(tenantId), beN(KEM_ID, 2), k.seed);
-    const signingKey = concat(SIGNING_TAG, str16(tenantId), beN(SIG_ID, 2), s.mldsaSeed, s.edSeed);
-    wipe(k.seed, s.mldsaSeed, s.edSeed);
+    const id = name16(tenantId);
+    let k, s, decryptKey, signingKey;
+    try {
+      k = await kem.generateRaw();
+      s = await sig.generateRaw();
+      decryptKey = concat(DECRYPT_TAG, id, beN(KEM_ID, 2), k.seed);
+      signingKey = concat(SIGNING_TAG, id, beN(SIG_ID, 2), s.mldsaSeed, s.edSeed);
+    } finally {
+      if (k) wipe(k.seed);
+      if (s) wipe(s.mldsaSeed, s.edSeed);
+    }
     return { tenant: { tenantId, kem: k.publicKey, sig: s.publicKey }, decryptKey, signingKey };
   }
   // The seed bytes after tag | tenant_id | suite, or a throw.
   function secretBody(bytes, tag, suite, tenantId, n) {
-    const head = concat(tag, str16(tenantId), beN(suite, 2));
+    const head = concat(tag, name16(tenantId), beN(suite, 2));
     if (bytes.length !== head.length + n || !equal(bytes.subarray(0, head.length), head))
       throw new Error('E2E: not this tenant\'s exported key');
     return bytes.slice(head.length);
@@ -645,6 +730,7 @@
   // pinned: the tenant public keys the caller already trusts. Both throw when
   // the secret is not theirs. Returns what open() takes.
   async function importDecryptKey(bytes, pinned) {
+    sig.checkPublic(pinned.sig);
     const seed = secretBody(bytes, DECRYPT_TAG, KEM_ID, pinned.tenantId, 32);
     try {
       const kemKey = await kem.importSeed(seed, pinned.kem);
@@ -667,9 +753,7 @@
   async function exportFrom(ctx, label) {
     if (!label) return {};
     const raw = await ctx.export(utf8(label), 32);
-    const recordKey = await importRecordKey(raw);
-    wipe(raw);
-    return { recordKey };
+    return { recordKey: await importRecordKey(raw).finally(() => wipe(raw)) };
   }
 
   // Seal pt to the tenant, signed by a venue key {kem, sig (public),
@@ -682,10 +766,12 @@
     };
     const aad = buildAad(meta, e.keyId);
     const { enc, ctx } = await setupBaseS(tenant.kem, infoFor(meta.kind));
-    e.enc = enc;
-    e.ct = await ctx.seal(aad, pt);
-    const ex = await exportFrom(ctx, opts.export);
-    ctx.wipe();
+    let ex;
+    try {
+      e.enc = enc;
+      e.ct = await ctx.seal(aad, pt);
+      ex = await exportFrom(ctx, opts.export);
+    } finally { ctx.wipe(); }
     e.sig = await sig.sign(venue.sigKey, envelopeSigInput(aad, e));
     return { envelope: encodeEnvelope(e), ...ex };
   }
@@ -718,9 +804,9 @@
     return { e, aad, c };
   }
   // cert: what verifyVenueCert() returned for meta.appId. What serve can do
-  // without any secret.
+  // without any secret. Throws only when this browser cannot check it.
   async function verifyEnvelope(meta, envelope, cert) {
-    try { await verifyInto(meta, envelope, cert); return true; } catch { return false; }
+    try { await verifyInto(meta, envelope, cert); return true; } catch (err) { raiseUnsupported(err); return false; }
   }
 
   // tenant: what importDecryptKey() returned; cert: what
@@ -733,10 +819,11 @@
     if (!equal(c.tenantKeyId, kid)) throw new Error('E2E: certificate from another tenant key');
     if (!equal(e.keyId, kid)) throw new Error('E2E: other tenant key');
     const ctx = await setupBaseR(e.enc, tenant.kemKey, infoFor(meta.kind));
-    const pt = await ctx.open(aad, e.ct);
-    const ex = await exportFrom(ctx, opts.export);
-    ctx.wipe();
-    return { pt, ...ex };
+    let pt;
+    try {
+      pt = await ctx.open(aad, e.ct);
+      return { pt, ...await exportFrom(ctx, opts.export) };
+    } catch (err) { wipe(pt); throw err; } finally { ctx.wipe(); }
   }
 
   // --- records under an exported key ---
@@ -759,23 +846,34 @@
       additionalData: recordAad(kind, counter, header), tagLength: 128 }, key, ct));
   }
   // Receiver side: each counter must be above the last one accepted.
+  // Overlapping calls are accepted in the order they were made, so of two that
+  // open the same record one fails. A record that does not authenticate
+  // changes nothing.
   class RecordOpener {
-    constructor(key, kind) { this.key = key; this.kind = kind; this.last = -1n; }
+    constructor(key, kind) { this.key = key; this.kind = kind; this.last = -1n; this.turn = Promise.resolve(); }
     async open(counter, header, ct) {
       counter = BigInt(counter);
-      if (counter <= this.last) throw new Error('E2E: replayed or reordered record');
-      const pt = await recordOpen(this.key, this.kind, counter, header, ct);
-      this.last = counter;
-      return pt;
+      const above = () => { if (counter <= this.last) throw new Error('E2E: replayed or reordered record'); };
+      above();
+      const opened = recordOpen(this.key, this.kind, counter, header, ct);
+      opened.catch(() => {});   // reported by `mine`
+      const mine = this.turn.then(async () => {
+        const pt = await opened;
+        try { above(); } catch (err) { wipe(pt); throw err; }
+        this.last = counter;
+        return pt;
+      });
+      this.turn = mine.catch(() => {});
+      return mine;
     }
   }
+  // Sender side: counters 0, 1, 2, ... A counter is taken before anything is
+  // encrypted and never given back, also when the call fails.
   class RecordSealer {
     constructor(key, kind) { this.key = key; this.kind = kind; this.next = 0n; }
     async seal(header, pt) {
-      const counter = this.next;
-      const ct = await recordSeal(this.key, this.kind, counter, header, pt);
-      this.next++;
-      return { counter, ct };
+      const counter = this.next++;
+      return { counter, ct: await recordSeal(this.key, this.kind, counter, header, pt) };
     }
   }
 
@@ -799,9 +897,13 @@
 
   // --- venue certificate ---
 
-  const encodeVenueCertBody = (c) => concat(u8(c.ver ?? VERSION), beN(c.sigId ?? SIG_ID, 2), str16(c.tenantId),
-    str16(c.appId), beN(c.generation, 8), encodeKeys(c.venue.kem, c.venue.sig));
-  const venueCertSigInput = (c) => concat(utf8('anchorbolt/venue-cert/v1'), encodeVenueCertBody(c));
+  const CERT_TAG = utf8('anchorbolt/venue-cert/v1');
+  const encodeVenueCertBody = (c) => concat(u8(c.ver ?? VERSION), beN(c.sigId ?? SIG_ID, 2), name16(c.tenantId),
+    name16(c.appId), beN(c.generation, 8), encodeKeys(c.venue.kem, c.venue.sig));
+  const venueCertSigInput = (c) => concat(CERT_TAG, encodeVenueCertBody(c));
+  // What a certificate or rotation statement is signed over, from the bytes
+  // that arrived (the decoder has checked the length).
+  const receivedSigInput = (tag, b) => concat(tag, b.subarray(0, b.length - SIG_LEN));
   function decodeVenueCert(b) {
     const r = new Reader(b);
     const c = { ver: Number(r.be(1)), sigId: Number(r.be(2)) };
@@ -822,6 +924,9 @@
     const s = await sig.sign(signingKey.sigKey, venueCertSigInput(c));
     return concat(encodeVenueCertBody(c), s);
   }
+  // expectedAppId: the app the caller asked a certificate for. Without it, a
+  // server could answer with another app's old certificate, and storing that
+  // would take the other app back to an old venue key.
   // remembered: what the caller has kept for this app from the last
   // certificate it accepted, {generation, venueKeyId} (the returned object has
   // both), or NO_CERT_YET when it has never accepted one. A lower generation,
@@ -838,16 +943,18 @@
     need(m.venueKeyId, KEY_ID_LEN, 'a remembered venue key id');
     return { generation, venueKeyId: m.venueKeyId.slice() };
   }
-  async function verifyVenueCert(bytes, tenant, remembered) {
+  async function verifyVenueCert(bytes, tenant, expectedAppId, remembered) {
+    if (typeof expectedAppId !== 'string') throw new Error('E2E: which app is the certificate for?');
     const last = rememberedCert(remembered);
     let c;
     try { c = decodeVenueCert(bytes); } catch { return null; }
-    if (c.ver !== VERSION || c.sigId !== SIG_ID || c.tenantId !== tenant.tenantId) return null;
-    if (!await sig.verify(tenant.sig, venueCertSigInput(c), c.sig)) return null;
+    const signed = receivedSigInput(CERT_TAG, bytes);
+    if (c.ver !== VERSION || c.sigId !== SIG_ID || c.tenantId !== tenant.tenantId || c.appId !== expectedAppId) return null;
+    if (!await sig.verify(tenant.sig, signed, c.sig)) return null;
     const id = await venueKeyId(c.venue);
     if (c.generation < 1n) return null;
     if (last && (c.generation < last.generation || (c.generation === last.generation && !equal(id, last.venueKeyId)))) return null;
-    try { await kem.checkPublic(c.venue.kem); } catch { return null; }
+    if (!await usableKeys(c.venue.kem, c.venue.sig)) return null;
     const tenantKeyId = await keyId(tenant);
     const venue = () => Object.freeze({ kem: c.venue.kem.slice(), sig: c.venue.sig.slice() });
     const view = Object.freeze({ tenantId: c.tenantId, appId: c.appId, generation: c.generation, venueKeyId: id, venue: venue() });
@@ -859,10 +966,11 @@
 
   const encodeRotationBody = (r) => {
     need(r.fromHash, 32, 'a tenant key hash');
-    return concat(u8(r.ver ?? VERSION), beN(r.sigId ?? SIG_ID, 2), str16(r.tenantId), r.fromHash,
-      beN(r.generation, 8), encodeKeys(r.newKem, r.newSig), beN(r.timeMs, 8));
+    return concat(u8(r.ver ?? VERSION), beN(r.sigId ?? SIG_ID, 2), name16(r.tenantId), r.fromHash,
+      beN(r.generation, 8), encodeKeys(r.newKem, r.newSig), i64(r.timeMs));
   };
-  const rotationSigInput = (r) => concat(utf8('anchorbolt/rotate/v1'), encodeRotationBody(r));
+  const ROTATE_TAG = utf8('anchorbolt/rotate/v1');
+  const rotationSigInput = (r) => concat(ROTATE_TAG, encodeRotationBody(r));
   function decodeRotation(b) {
     const rd = new Reader(b);
     const r = { ver: Number(rd.be(1)), sigId: Number(rd.be(2)) };
@@ -877,8 +985,10 @@
   }
   // r: {tenantId, generation, newKem, newSig, timeMs}; from: the tenant
   // public keys being replaced (their full hash is signed too); signingKey:
-  // theirs.
+  // theirs. The new keys must not be the ones being replaced.
   async function signRotation(r, from, signingKey) {
+    if (BigInt(r.generation) < 1n) throw new Error('E2E: a rotation generation starts at 1');
+    if (equal(r.newKem, from.kem) && equal(r.newSig, from.sig)) throw new Error('E2E: a rotation to the same keys');
     if (r.tenantId !== from.tenantId || from.tenantId !== signingKey.tenantId || !equal(from.sig, signingKey.sig))
       throw new Error('E2E: another tenant\'s signing key');
     r = { ...r, fromHash: await tenantKeyHash(from) };
@@ -888,16 +998,17 @@
   // Accept only a statement for this tenant that rotates from exactly
   // `current` (not from an earlier key with the same signing key), is signed
   // by its signing key, has a generation above currentGeneration (0 for a
-  // holder that does not know it) and a usable new KEM key. Returns it, or
+  // holder that does not know it) and usable new keys. Returns it, or
   // null.
   async function verifyRotation(bytes, current, currentGeneration) {
     const cur = BigInt(currentGeneration);
     let r;
     try { r = decodeRotation(bytes); } catch { return null; }
+    const signed = receivedSigInput(ROTATE_TAG, bytes);
     if (r.ver !== VERSION || r.sigId !== SIG_ID || r.tenantId !== current.tenantId || r.generation <= cur) return null;
     if (!equal(r.fromHash, await tenantKeyHash(current))) return null;
-    if (!await sig.verify(current.sig, rotationSigInput(r), r.sig)) return null;
-    try { await kem.checkPublic(r.newKem); } catch { return null; }
+    if (!await sig.verify(current.sig, signed, r.sig)) return null;
+    if (!await usableKeys(r.newKem, r.newSig)) return null;
     return r;
   }
 

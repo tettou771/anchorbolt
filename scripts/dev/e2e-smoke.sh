@@ -13,14 +13,18 @@
 #      what must fail: changed and cut envelopes, one valid half of a
 #      signature, a swapped public key, an old certificate generation or
 #      another venue key at the same one, a rotation from an earlier key,
-#      the classical suite, wrong keys, a venue key file others can read.
+#      the classical suite, wrong keys, another app's certificate, names that
+#      are not UTF-8, small-order and non-canonical Ed25519 points, a venue
+#      key file others can read. Records sealed and opened by several threads.
 #      Then several processes create one venue key file at once: all must
 #      print the same key id
 #   b. the SHA-256 of server/dashboard/noble-pqc.js
 #   c. headless Chrome with server/dashboard/e2e.js: the same files, then C++
 #      seals and the browser opens, and the browser seals (and signs a venue
 #      cert and a rotation) and C++ opens. Twice: with the browser's own
-#      ML-KEM / ML-DSA (skipped when it has none) and with noble-pqc.js
+#      ML-KEM / ML-DSA (skipped when it has none) and with noble-pqc.js.
+#      Also the browser's own versions of what must fail, overlapping calls,
+#      and what e2e.js leaves unwiped
 #   Part c is skipped (exit status unaffected) when no Chrome or no Node 22+
 #   is found. Set CHROME=<path> to pick a browser.
 #

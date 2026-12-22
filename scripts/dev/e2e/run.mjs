@@ -23,6 +23,18 @@ fs.writeFileSync(page, `<!doctype html><meta charset="utf-8"><title>e2e</title>
 <script src="${pathToFileURL(HERE + '/tests.js')}"></script>
 <p>ready</p>\n`);
 
+// The page of T.leakTests(): the same, but every Uint8Array e2e.js makes is
+// kept in LEAK.all.
+const leakPage = WORK + '/leak.html';
+fs.writeFileSync(leakPage, fs.readFileSync(page, 'utf8').replace(/(<script src="[^"]*\/e2e\.js">)/, `<script>
+globalThis.LEAK = { all: [], Plain: Uint8Array };
+globalThis.Uint8Array = class extends LEAK.Plain {
+  constructor(...a) { super(...a); LEAK.all.push(this); }
+  static get [Symbol.species]() { return Uint8Array; }
+};
+</script>
+$1`));
+
 const port = 18400 + Math.floor(Math.random() * 1500);
 const log = fs.openSync(WORK + '/chrome.out', 'a');
 const chrome = spawn(CHROME, ['--headless=new', '--remote-debugging-port=' + port,
@@ -74,13 +86,16 @@ try {
     return m.result.result.value;
   };
 
-  await send('Page.navigate', { url: pathToFileURL(page).href });
-  let ready = false;
-  for (let i = 0; i < 100 && !ready; i++) {
-    try { ready = await ev('typeof T === "object" && typeof E2E === "object" && isSecureContext'); } catch {}
-    if (!ready) await sleep(100);
-  }
-  if (!ready) throw new Error('test page did not load');
+  const load = async (file) => {
+    await send('Page.navigate', { url: pathToFileURL(file).href });
+    let ready = false;
+    for (let i = 0; i < 100 && !ready; i++) {
+      try { ready = await ev(`location.pathname.endsWith('/${path.basename(file)}') && typeof T === "object" && typeof E2E === "object" && isSecureContext`); } catch {}
+      if (!ready) await sleep(100);
+    }
+    if (!ready) throw new Error('test page did not load');
+  };
+  await load(page);
   console.log('browser: ' + await ev('T.ua()'));
 
   // An array is HPKE vectors; the two other files say what they are.
@@ -105,6 +120,8 @@ try {
     report(`js ${mode} keys`, await ev('T.importTests()'));
     fs.writeFileSync(w + '/tenant.json', JSON.stringify(await ev('T.makeTenant()')));
     report(`js ${mode} local`, await ev('T.localTests()'));
+    report(`js ${mode} statements`, await ev('T.statementTests()'));
+    report(`js ${mode} counters`, await ev('T.counterTests()'));
 
     // 3. C++ seals to the browser's tenant; the browser opens.
     runCpp(['cross-seal', w + '/tenant.json', w + '/cpp-out.json', w + '/cpp-state.json']);
@@ -118,6 +135,10 @@ try {
     runCpp(['cross-open', w + '/cpp-state.json', w + '/tenant.json', w + '/js-out.json']);
     console.log(`js ${mode} bench: ` + await ev('T.bench()'));
   }
+
+  await load(leakPage);
+  for (const mode of ['native', 'js'])
+    if (await ev(`T.use('${mode}')`)) report(`js ${mode} wiping`, await ev('T.leakTests()'));
 
   console.log(bad ? `RESULT: ${bad} failure(s)` : 'RESULT: all passed');
   exitCode = bad ? 1 : 0;

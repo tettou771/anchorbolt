@@ -20,6 +20,10 @@
 //   ML-DSA: mldsa-native.
 //
 // Every multi-byte integer below is big-endian. "str16" = u16 length + bytes.
+// tenant_id and app_id are valid UTF-8 (no overlong forms, no surrogates).
+// Any other name is refused when it is written and when it is read, here and
+// in the browser. The bytes are the name: they are compared as they are, with
+// no normalization, and a leading U+FEFF is part of the name.
 //
 // Suites. Numbers are in what is hashed or signed, so none can be changed:
 //   kem_id 0x647a, kdf_id 0x0001, aead_id 0x0002: HPKE registry numbers.
@@ -136,6 +140,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -211,6 +216,11 @@ bool kemDecap(const Secret32& seed, const KemEnc& enc, Secret32& ss);
 // must stop open() before the private key is used.
 uint64_t kemDecapCount();
 
+// The check of a signature public key that came from outside. The Ed25519 half
+// must have y below p and not be a point of small order; for those, one
+// signature can hold for many messages. The ML-DSA half has no bad values.
+bool sigPublicValid(const SigPublic& pk);
+
 // The composite signature key. The two halves are made for this and used
 // for nothing else (RFC 10073 section 9.3).
 struct SigPair { Secret32 mldsaSeed, edSeed; SigPublic pk{}; };
@@ -222,6 +232,8 @@ bool sigSign(const SigPair& key, const Bytes& msg, Signature& sig, const Bytes& 
 bool sigVerify(const SigPublic& pk, const Bytes& msg, const Signature& sig, const Bytes& ctx = {});
 
 // Ed25519 alone (RFC 8032): a half of the above, exposed for its vectors.
+// Verify answers as WebCrypto does: A and R as in sigPublicValid(), S < L,
+// and sB - hA must encode to the bytes of R (no cofactor).
 struct Ed25519Pair { Secret32 seed; Key32 pk{}; };
 Ed25519Pair ed25519FromSeed(const Secret32& seed);
 Sig64 ed25519Sign(const Secret32& seed, const uint8_t* msg, size_t len);
@@ -238,12 +250,14 @@ class Context {
 public:
     uint16_t kem = kKemMlkem768X25519, aead = kAeadAes256Gcm;
     Bytes key, baseNonce, exporterSecret;
-    uint64_t seq = 0;
+    uint64_t seq = 0;   // the next one; seal() takes it even when it fails
     ~Context();
     std::optional<Bytes> seal(const Bytes& aad, const Bytes& pt);
     std::optional<Bytes> open(const Bytes& aad, const Bytes& ct);
     // RFC 9180 5.3 Export. Empty on failure.
     Bytes exportSecret(const Bytes& exporterContext, size_t len) const;
+private:
+    std::mutex m_;   // seq
 };
 
 // KEM 0x647a, HKDF-SHA256, AES-256-GCM; nothing else. False on a failed RNG,
@@ -288,7 +302,7 @@ struct Meta {
     uint64_t seq = 0;
     int64_t timeMs = 0;
 };
-// Empty when a string is longer than 65535 bytes.
+// Empty when a name is not valid UTF-8 or longer than 65535 bytes.
 Bytes buildAad(const Meta& m, const Bytes& keyId);
 
 struct Envelope {
@@ -339,7 +353,7 @@ std::optional<Key32> tenantKeyHash(const TenantPublic& t);
 Bytes keyId(const TenantPublic& t);                // 16 bytes, empty on failure
 std::string pairingCode(const TenantPublic& t);    // 32 base32 characters, empty on failure
 // Case-insensitive; ignores '-' and spaces; constant-time on the hash bytes.
-// False when hashing fails.
+// False when hashing fails, and for a tenant key that sigPublicValid() refuses.
 bool pairingCodeMatches(const TenantPublic& t, const std::string& code);
 
 // The venue's keys: a KEM key (for data sent to the venue later, e.g. live
@@ -398,6 +412,7 @@ private:
     Bytes venueKeyId_, tenantKeyId_;
     friend std::optional<VerifiedVenue> verifyVenueCert(const Bytes& cert,
                                                         const TenantPublic& tenant,
+                                                        const std::string& expectedAppId,
                                                         const RememberedCert& remembered);
 };
 std::optional<VenueKey> venueKeyGenerate();
@@ -440,24 +455,29 @@ std::optional<Bytes> recordSeal(const Secret32& key, Kind kind, uint64_t counter
 std::optional<Bytes> recordOpen(const Secret32& key, Kind kind, uint64_t counter,
                                 const Bytes& header, const Bytes& ct);
 
-// Sender side: counters 0, 1, 2, ... never reused.
+// Sender side: counters 0, 1, 2, ... never reused. seal() may be called from
+// several threads. A call that fails has used its counter up, so a receiver
+// may see a gap. Not copyable: a copy would use the same counters again.
 class RecordSealer {
 public:
     RecordSealer(const Secret32& key, Kind kind) : key_(key), kind_(kind) {}
     // Returns the counter used, or nullopt (exhausted or failed).
     std::optional<uint64_t> seal(const Bytes& header, const Bytes& pt, Bytes& ct);
 private:
+    std::mutex m_;   // next_
     Secret32 key_;
     Kind kind_;
     uint64_t next_ = 0;
 };
 // Receiver side: each counter must be above the last one accepted (a replay
-// or a reordering is refused).
+// or a reordering is refused). Of several threads that open the same record,
+// one gets it. A record that does not authenticate changes nothing.
 class RecordOpener {
 public:
     RecordOpener(const Secret32& key, Kind kind) : key_(key), kind_(kind) {}
     std::optional<Bytes> open(uint64_t counter, const Bytes& header, const Bytes& ct);
 private:
+    std::mutex m_;   // any_, last_
     Secret32 key_;
     Kind kind_;
     bool any_ = false;
@@ -488,13 +508,19 @@ Bytes encodeVenueCert(const VenueCert& c);
 std::optional<VenueCert> decodeVenueCert(const Bytes& b);
 Bytes venueCertSigInput(const VenueCert& c);
 // Sign with the tenant's signing key; returns the encoded certificate. Empty
-// when the key is another tenant's or the generation is 0.
+// when the key is another tenant's, the generation is 0 or a name is not
+// valid UTF-8.
 Bytes signVenueCert(VenueCert c, const TenantSigningKey& key);
-// Decode, then check version, suite, tenant id, that `remembered` (what the
-// caller has kept for this app) allows its generation and venue key, the
-// tenant signature, and that the venue's KEM key is well-formed. Generation 0
-// is always refused.
+// expectedAppId: the app the caller asked a certificate for. Without it, a
+// server could answer with another app's old certificate, and storing that
+// would take the other app back to an old venue key.
+// Decode, then check version, suite, tenant id, app id, that `remembered`
+// (what the caller has kept for this app) allows its generation and venue key, the
+// tenant signature (over the bytes as they arrived), and that the venue's
+// keys pass kemPublicValid() and sigPublicValid(). Generation 0 is always
+// refused.
 std::optional<VerifiedVenue> verifyVenueCert(const Bytes& cert, const TenantPublic& tenant,
+                                             const std::string& expectedAppId,
                                              const RememberedCert& remembered);
 
 // --- rotation statement ---
@@ -514,12 +540,13 @@ Bytes encodeRotation(const Rotation& r);
 std::optional<Rotation> decodeRotation(const Bytes& b);
 Bytes rotationSigInput(const Rotation& r);
 // from: the tenant keys being replaced; key: their signing key. Returns the
-// encoded statement, or empty when the two do not belong together.
+// encoded statement, or empty when the two do not belong together, the
+// generation is 0 or the new keys are the ones being replaced.
 Bytes signRotation(Rotation r, const TenantPublic& from, const TenantSigningKey& key);
 // Accept only a statement for this tenant that rotates from exactly
 // `current`, is signed by its signing key, has a generation above
-// currentGeneration (0 for a holder that does not know it) and a well-formed
-// new KEM key.
+// currentGeneration (0 for a holder that does not know it) and new keys that
+// pass kemPublicValid() and sigPublicValid().
 std::optional<Rotation> verifyRotation(const Bytes& stmt, const TenantPublic& current,
                                        uint64_t currentGeneration);
 
