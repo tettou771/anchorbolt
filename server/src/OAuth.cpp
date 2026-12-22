@@ -1,4 +1,5 @@
 #include "OAuth.h"
+#include "RegistryLock.h"
 #include "Sha.h"
 #include "common/FileUtil.h"
 #include "common/JsonSafe.h"
@@ -19,13 +20,6 @@
 #include <mutex>
 #include <set>
 #include <thread>
-#ifdef _WIN32
-#include <share.h>
-#else
-#include <fcntl.h>
-#include <sys/file.h>
-#include <unistd.h>
-#endif
 
 using namespace std;
 using namespace tc;
@@ -43,7 +37,9 @@ constexpr size_t kMaxRedirects    = 5;
 constexpr size_t kMaxUriLen       = 512;
 constexpr size_t kMaxNameChars    = 64;
 constexpr size_t kMaxStateLen     = 2048;
-constexpr size_t kMaxLiveCodes    = 256;
+constexpr size_t kMaxPendingCodes = 8;      // per operator; the oldest go first
+constexpr size_t kMaxUsedCodes    = 32;     // per operator, kept to catch a second use
+constexpr size_t kMaxGrants       = 32;     // per operator; the least recently used go first
 constexpr size_t kMaxAccessTokens = 64;     // per grant; the oldest go first
 constexpr size_t kMaxRefreshKept  = 2000;   // per grant, used ones included
 constexpr int    kRegisterLimit   = 20;     // new clients per window, everyone together
@@ -66,8 +62,8 @@ int64_t clientCap()    { static int64_t v = limitOf("ANCHORBOLT_TEST_OAUTH_CLIEN
 
 oauth::Options g_opt;
 
-// Held for every change of the registry and for the codes: two requests with
-// the same code or refresh token are decided one after the other.
+// For what is in memory only: the codes and the registrations. Never held
+// while a file is read, written or waited for.
 mutex g_mutex;
 
 int64_t nowSec() { return (int64_t)time(nullptr); }
@@ -187,6 +183,13 @@ bool redirectMatches(const string& registered, const string& asked) {
            a.host == b.host && a.rest == b.rest;
 }
 
+// An origin as browsers write it: without the port when it is the scheme's own.
+string originOf(const string& scheme, const string& host, const string& port) {
+    int n = port.empty() ? 0 : stoi(port);
+    if (n == 0 || n == (scheme == "https" ? 443 : 80)) return scheme + "://" + host;
+    return scheme + "://" + host + ":" + to_string(n);
+}
+
 // Our own address for this request, or "" when OAuth is not offered on it:
 // tokens must not travel in the clear, so it is https, or http that never
 // leaves this computer.
@@ -195,7 +198,7 @@ string baseOf(const httplib::Request& req) {
     string scheme = oauth::requestScheme(req), host, port;
     if (!splitHostPort(req.get_header_value("Host"), host, port)) return "";
     if (scheme != "https" && !isLoopbackHost(host)) return "";
-    return scheme + "://" + host + (port.empty() ? "" : ":" + port);
+    return originOf(scheme, host, port);
 }
 
 // Offered = the address is fit for it and the server asks for a login at all.
@@ -207,6 +210,7 @@ string offeredBase(const httplib::Request& req) {
 // ---- registry (state/oauth.json) --------------------------------------------
 
 fs::path registryPath(const string& dataDir) { return fs::path(dataDir) / "state" / "oauth.json"; }
+fs::path lockPath(const string& dataDir)     { return fs::path(dataDir) / "state" / "oauth.lock"; }
 
 // False = the file is there but cannot be trusted: every token is refused and
 // nothing is written over it. A missing file is an empty registry.
@@ -216,6 +220,14 @@ bool loadRegistry(const string& dataDir, Json& out) {
     error_code ec;
     if (!fs::exists(path, ec) && !ec) return true;
     ifstream in(path);
+#ifdef _WIN32
+    // It cannot be opened in the moment it is replaced.
+    for (int i = 0; i < 20 && !in; ++i) {
+        this_thread::sleep_for(chrono::milliseconds(10));
+        in.clear();
+        in.open(path);
+    }
+#endif
     Json j = in ? Json::parse(in, nullptr, false) : Json();
     auto isMap = [&](const char* key) {
         auto it = j.find(key);
@@ -231,46 +243,12 @@ bool loadRegistry(const string& dataDir, Json& out) {
     return true;
 }
 
-// Held while the registry is read, changed and written back, so that
-// `anchorbolt-server token oauth revoke` beside a running serve is not undone
-// by a write of serve's that started from the older content.
-class FileLock {
-public:
-    explicit FileLock(const fs::path& path) {
-#ifdef _WIN32
-        // A second opener with no sharing is refused; wait for the first.
-        for (int i = 0; i < 500 && !file; ++i) {
-            file = _wfsopen(path.wstring().c_str(), L"w", _SH_DENYRW);
-            if (!file) this_thread::sleep_for(chrono::milliseconds(10));
-        }
-#else
-        fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        if (fd >= 0 && ::flock(fd, LOCK_EX) != 0) { ::close(fd); fd = -1; }
-#endif
-    }
-    ~FileLock() {
-#ifdef _WIN32
-        if (file) fclose(file);
-#else
-        if (fd >= 0) ::close(fd);
-#endif
-    }
-    FileLock(const FileLock&) = delete;
-    FileLock& operator=(const FileLock&) = delete;
-#ifdef _WIN32
-    bool ok() const { return file != nullptr; }
-private:
-    FILE* file = nullptr;
-#else
-    bool ok() const { return fd >= 0; }
-private:
-    int fd = -1;
-#endif
-};
+RegistryLock::Gate g_gate;   // state/oauth.lock
 
 // The operator a grant belongs to, when they still exist and are still the
 // one who gave it (operatorId: not a later operator with the same name).
-// *unknown is set when operators.json cannot be read.
+// *unknown is set when operators.json is missing or cannot be read: the grant is
+// then of no use, but not over either.
 optional<token::Operator> grantOwner(const string& dataDir, const Json& g, bool* unknown = nullptr) {
     auto op = token::operatorNamed(dataDir, jsafe::str(g, "operator"), unknown);
     if (!op || op->id.empty() || op->id != jsafe::str(g, "operatorId")) return nullopt;
@@ -348,35 +326,45 @@ bool prune(const string& dataDir, Json& reg, const string& keepClient = "") {
     return changed;
 }
 
-// Load, change, save. `change` returns true when there is something to write.
-// False = the registry could not be read or written; the caller then hands
-// out nothing. Caller holds g_mutex.
+// Load, change, save, under the lock that serve and the CLI share. `change`
+// returns true when there is something to write. Anything but Ok = nothing was
+// stored, and the caller hands out nothing. With `wait` false it gives up at
+// once when the lock is taken.
 template <class F>
-bool update(const string& dataDir, F change, const string& keepClient = "") {
+Stored update(const string& dataDir, F change, const string& keepClient = "", bool wait = true) {
     error_code ec;
     fs::create_directories(fs::path(dataDir) / "state", ec);
-    FileLock lock(fs::path(dataDir) / "state" / "oauth.lock");
-    if (!lock.ok()) {
-        logError("anchorbolt") << "cannot lock state/oauth.lock";
-        return false;
+    RegistryLock lock(g_gate, lockPath(dataDir), wait);
+    if (lock.state() != Stored::Ok) {
+        if (wait || lock.state() != Stored::Busy)
+            logError("anchorbolt") << (lock.state() == Stored::Busy ? "timed out waiting for " : "cannot open ")
+                                   << lockPath(dataDir).string();
+        return lock.state();
     }
     Json reg;
-    if (!loadRegistry(dataDir, reg)) return false;
+    if (!loadRegistry(dataDir, reg)) return Stored::Failed;
     bool changed = change(reg);
     changed = prune(dataDir, reg, keepClient) || changed;
-    if (!changed) return true;
-    if (fileutil::writeAtomic(registryPath(dataDir), reg.dump(2) + "\n")) return true;
+    if (!changed) return Stored::Ok;
+    if (fileutil::writeOwnerOnly(registryPath(dataDir), reg.dump(2) + "\n")) return Stored::Ok;
     logError("anchorbolt") << "cannot write " << registryPath(dataDir).string();
-    return false;
+    return Stored::Failed;
 }
 
-void eraseGrant(Json& reg, const string& id, const string& why) {
+// What to log once a change is saved.
+using Notes = vector<string>;
+
+void logNotes(const Notes& notes) {
+    for (auto& n : notes) logNotice("anchorbolt") << n;
+}
+
+void eraseGrant(Json& reg, const string& id, const string& why, Notes& notes) {
     Json& grants = reg["grants"];
     auto it = grants.find(id);
     if (it == grants.end()) return;
     string client = jsafe::str(*it, "client");
-    logNotice("anchorbolt") << "AI client '" << jsafe::str(*it, "clientName") << "' of "
-                            << jsafe::str(*it, "operator") << " disconnected (" << why << ")";
+    notes.push_back("AI client '" + jsafe::str(*it, "clientName") + "' of " +
+                    jsafe::str(*it, "operator") + " disconnected (" + why + ")");
     if (reg["clients"].contains(client)) reg["clients"][client]["idleSince"] = nowSec();
     grants.erase(it);
 }
@@ -387,8 +375,11 @@ struct Code {
     string clientId, redirectUri, challenge;
     string operatorName, operatorId, access;
     int64_t expires = 0;
+    int64_t seq = 0;            // later codes have a higher one
     bool used = false;
-    string grantId;             // the grant its first use made
+    bool reused = false;        // someone came with it a second time
+    bool done = false;          // the first use has ended
+    string grantId;             // the grant its first use makes
 };
 map<string, Code> g_codes;      // sha256(code) -> code; g_mutex
 
@@ -409,6 +400,23 @@ void replyJson(httplib::Response& res, const Json& j, int status = 200) {
 // RFC 6749 5.2 / RFC 7591 3.2.2 error body.
 void replyError(httplib::Response& res, int status, const string& code, const string& text) {
     replyJson(res, Json{{"error", code}, {"error_description", text}}, status);
+}
+
+// The reply when a change of the registry was not stored.
+void replyNotStored(httplib::Response& res, Stored how, const string& what) {
+    if (how == Stored::Busy) {
+        res.set_header("Retry-After", "5");
+        replyError(res, 503, "temporarily_unavailable", what + ": the registry is busy, try again");
+    } else {
+        replyError(res, 500, "server_error", what);
+    }
+}
+
+// Not invalid_grant: that ends the login in the client, and the operator may
+// still be there when operators.json is back.
+void replyNoOperators(httplib::Response& res) {
+    res.set_header("Retry-After", "30");
+    replyError(res, 503, "temporarily_unavailable", "the operator registry is missing or cannot be read");
 }
 
 bool contentTypeIs(const httplib::Request& req, const string& want) {
@@ -557,7 +565,7 @@ AuthRequest checkAuthRequest(const Params& p, const set<string>& twice, const st
     auto it = reg["clients"].find(r.clientId);
     if (r.clientId.empty() || it == reg["clients"].end()) {
         r.page = "This server does not know the app that sent you here. It may have been removed: "
-                 "in the app, remove the connection and add it again.";
+                 "in the app, sign out of this server, or remove the connection, then connect again.";
         return r;
     }
     bool registered = false;
@@ -801,6 +809,7 @@ void handleRegister(const httplib::Request& req, httplib::Response& res, const h
     {
         lock_guard<mutex> lock(g_mutex);
         // Nobody has signed in yet, so the limit is one for everyone together.
+        // It counts tries: what waits for the file below is limited too.
         auto t = chrono::steady_clock::now();
         while (!g_registrations.empty() && t - g_registrations.front() >= kRegisterWindow)
             g_registrations.pop_front();
@@ -809,13 +818,13 @@ void handleRegister(const httplib::Request& req, httplib::Response& res, const h
             replyError(res, 429, "temporarily_unavailable", "too many new clients, try later");
             return;
         }
-        bool saved = update(g_opt.dataDir, [&](Json& reg) {
-            reg["clients"][id] = {{"name", name}, {"redirect_uris", uris}, {"created", now}};
-            return true;
-        }, id);
-        if (!saved) { replyError(res, 500, "server_error", "could not store the client"); return; }
         g_registrations.push_back(t);
     }
+    Stored saved = update(g_opt.dataDir, [&](Json& reg) {
+        reg["clients"][id] = {{"name", name}, {"redirect_uris", uris}, {"created", now}};
+        return true;
+    }, id);
+    if (saved != Stored::Ok) { replyNotStored(res, saved, "could not store the client"); return; }
     replyJson(res, Json{{"client_id", id}, {"client_id_issued_at", now}, {"client_name", name},
                         {"redirect_uris", uris}, {"token_endpoint_auth_method", "none"},
                         {"grant_types", Json::array({"authorization_code", "refresh_token"})},
@@ -832,6 +841,14 @@ void handleAuthorize(const httplib::Request& req, httplib::Response& res, const 
         return;
     }
     if (!r.error.empty()) {
+        // Anyone can register a website's address, so without a login this
+        // would send whoever opens the link there: a redirect in our name. An
+        // address on the visitor's own computer is no such target.
+        if (!r.target.loopback && !sessionOf(req)) {
+            replyPage(res, 400, "<div class=\"name\">This link does not work</div>\n<p>The app's request is not "
+                                "valid: " + htmlEscape(r.errorText) + ".</p>\n");
+            return;
+        }
         noStore(res);
         res.set_header("Referrer-Policy", "no-referrer");
         res.set_redirect(errorUrl(r, base));
@@ -880,20 +897,32 @@ void handleConsent(const httplib::Request& req, httplib::Response& res, const ht
         return;
     }
     // An operator from before ids existed gets one now: the grant is tied to it.
-    string opId = op->id.empty() ? token::ensureOperatorId(g_opt.dataDir, op->name) : op->id;
-    if (opId.empty()) { replyError(res, 500, "server_error", "could not write the operator registry"); return; }
+    string opId = op->id;
+    if (opId.empty()) {
+        Stored how = token::ensureOperatorId(g_opt.dataDir, op->name, opId);
+        // Revoked in this moment: the page is asked again, and wants a login.
+        if (how == Stored::NotFound) { replyError(res, 401, "login_required", "sign in first"); return; }
+        if (how != Stored::Ok) { replyNotStored(res, how, "could not write the operator registry"); return; }
+    }
     string code = "ac-" + secret::mint();
     {
         lock_guard<mutex> lock(g_mutex);
         int64_t now = nowSec();
         for (auto it = g_codes.begin(); it != g_codes.end();)
             it = now >= it->second.expires + kUsedCodeKeepSec ? g_codes.erase(it) : next(it);
-        if (g_codes.size() >= kMaxLiveCodes) {
-            replyError(res, 429, "temporarily_unavailable", "too many requests, try later");
-            return;
-        }
+        // A cap for each operator, so nobody can use up the codes of others.
+        auto keepNewest = [&](bool used, size_t keep) {
+            vector<pair<int64_t, string>> own;
+            for (auto& [hash, c] : g_codes)
+                if (c.operatorId == opId && c.used == used) own.push_back({c.seq, hash});
+            sort(own.begin(), own.end());
+            for (size_t i = 0; i + keep < own.size(); ++i) g_codes.erase(own[i].second);
+        };
+        keepNewest(false, kMaxPendingCodes - 1);
+        keepNewest(true, kMaxUsedCodes);
+        static int64_t seq = 0;
         g_codes[sha::sha256Hex(code)] = Code{r.clientId, r.redirectUri, r.challenge,
-                                             op->name, opId, access, now + codeTtl()};
+                                             op->name, opId, access, now + codeTtl(), ++seq};
     }
     replyJson(res, Json{{"redirect", answerUrl(r, base, {{"code", code}})}});
 }
@@ -912,23 +941,33 @@ Json issueTokens(Json& g) {
 
 void exchangeCode(const Params& p, httplib::Response& res) {
     auto dead = [&] { replyError(res, 400, "invalid_grant", "the code is invalid, expired or already used"); };
-    string verifier = param(p, "code_verifier");
-    lock_guard<mutex> lock(g_mutex);
-    auto it = g_codes.find(sha::sha256Hex(param(p, "code")));
-    if (it == g_codes.end()) { dead(); return; }
-    Code& c = it->second;
-    if (c.used) {
+    string hash = sha::sha256Hex(param(p, "code")), verifier = param(p, "code_verifier");
+    Code c;
+    bool again = false;
+    {
+        lock_guard<mutex> lock(g_mutex);
+        auto it = g_codes.find(hash);
+        if (it == g_codes.end()) { dead(); return; }
+        again = it->second.used;
+        if (again) it->second.reused = true;
+        it->second.used = true;   // one try, right or wrong
+        if (it->second.grantId.empty()) it->second.grantId = secret::mint().substr(0, 12);
+        c = it->second;
+    }
+    Notes notes;
+    if (again) {
         // Someone else has seen this code: what it made is no longer trusted.
-        if (!c.grantId.empty())
-            update(g_opt.dataDir, [&](Json& reg) {
-                eraseGrant(reg, c.grantId, "its authorization code was used twice");
-                return true;
-            });
+        // (A first use that has not ended sees `reused`, or is waited for here.)
+        Json reg;
+        if (c.done && loadRegistry(g_opt.dataDir, reg) && !reg["grants"].contains(c.grantId)) { dead(); return; }
+        Stored saved = update(g_opt.dataDir, [&](Json& reg) {
+            eraseGrant(reg, c.grantId, "its authorization code was used twice", notes);
+            return true;
+        });
+        if (saved == Stored::Ok) logNotes(notes);
         dead();
         return;
     }
-    // One try, right or wrong.
-    c.used = true;
     int64_t now = nowSec();
     if (now >= c.expires) { dead(); return; }
     if (param(p, "client_id") != c.clientId || param(p, "redirect_uri") != c.redirectUri) { dead(); return; }
@@ -936,12 +975,17 @@ void exchangeCode(const Params& p, httplib::Response& res) {
         replyError(res, 400, "invalid_grant", "code_verifier does not match");
         return;
     }
-    string id = secret::mint().substr(0, 12);
     Json reply;
     string name;
-    bool saved = update(g_opt.dataDir, [&](Json& reg) {
+    bool unknown = false;
+    Stored saved = update(g_opt.dataDir, [&](Json& reg) {
         auto client = reg["clients"].find(c.clientId);
         if (client == reg["clients"].end()) return false;
+        {
+            lock_guard<mutex> lock(g_mutex);
+            auto it = g_codes.find(hash);
+            if (it == g_codes.end() || it->second.reused) return false;
+        }
         name = jsafe::str(*client, "name", "unnamed client");
         RedirectUri target;
         parseRedirectUri(c.redirectUri, target);
@@ -950,61 +994,90 @@ void exchangeCode(const Params& p, httplib::Response& res) {
                   {"created", now}, {"lastUsed", now},
                   {"accessTokens", Json::object()}, {"refreshTokens", Json::object()}};
         // The operator may have been revoked since they pressed Allow.
-        if (!grantOwner(g_opt.dataDir, g)) return false;
+        if (!grantOwner(g_opt.dataDir, g, &unknown)) return false;
+        vector<pair<int64_t, string>> own;
+        for (auto& [id, other] : reg["grants"].items())
+            if (jsafe::str(other, "operatorId") == c.operatorId) own.push_back({jsafe::i64(other, "lastUsed"), id});
+        sort(own.begin(), own.end());
+        for (size_t i = 0; i + kMaxGrants - 1 < own.size(); ++i)
+            eraseGrant(reg, own[i].second, "too many AI clients of one operator, this one unused the longest", notes);
         reply = issueTokens(g);
-        reg["grants"][id] = g;
+        reg["grants"][c.grantId] = g;
         return true;
     });
-    if (!saved) { replyError(res, 500, "server_error", "could not store the tokens"); return; }
+    {
+        // Nothing stored = nothing handed out: the client may come again with it.
+        lock_guard<mutex> lock(g_mutex);
+        auto it = g_codes.find(hash);
+        if (it != g_codes.end()) {
+            it->second.done = saved == Stored::Ok && !unknown;
+            if (!it->second.done && !it->second.reused) it->second.used = false;
+        }
+    }
+    if (saved != Stored::Ok) {
+        replyNotStored(res, saved, "could not store the tokens");
+        return;
+    }
+    if (unknown) { replyNoOperators(res); return; }
     if (reply.is_null()) { dead(); return; }
-    c.grantId = id;
+    logNotes(notes);
     logNotice("anchorbolt") << "AI client '" << name << "' connected by " << c.operatorName
                             << " (" << (c.access == "operate" ? "read and operate" : "read only") << ")";
     replyJson(res, reply);
 }
 
-void exchangeRefresh(const Params& p, httplib::Response& res) {
+// The grant a token hash belongs to, or end().
+Json::iterator grantWith(Json& reg, const string& hash, initializer_list<const char*> kinds) {
+    Json& grants = reg["grants"];
+    for (auto it = grants.begin(); it != grants.end(); ++it)
+        for (const char* kind : kinds)
+            if (jsafe::object(*it, kind).contains(hash)) return it;
+    return grants.end();
+}
+
+void exchangeRefresh(const Params& p, httplib::Response& res, Json& known) {
+    auto dead = [&] {
+        replyError(res, 400, "invalid_grant", "the refresh token is invalid, expired or revoked");
+    };
     string hash = sha::sha256Hex(param(p, "refresh_token")), clientId = param(p, "client_id");
     string access = scopeAccess(param(p, "scope"));
     bool scopeGiven = p.count("scope") && !param(p, "scope").empty();
+    // A token that is not ours never gets to the lock.
+    if (grantWith(known, hash, {"refreshTokens"}) == known["grants"].end()) { dead(); return; }
     Json reply;
-    bool badScope = false;
-    lock_guard<mutex> lock(g_mutex);
-    bool saved = update(g_opt.dataDir, [&](Json& reg) {
-        for (auto it = reg["grants"].begin(); it != reg["grants"].end(); ++it) {
-            Json& g = *it;
-            const Json& tokens = jsafe::object(g, "refreshTokens");
-            auto t = tokens.find(hash);
-            if (t == tokens.end()) continue;
-            int64_t now = nowSec();
-            if (jsafe::str(g, "client") != clientId || now >= jsafe::i64(*t, "expires")) return false;
-            // A used token still works for a moment: its reply may have been
-            // lost, or two processes share one login. Later than that, someone
-            // is holding a copy, and nobody can tell which of the two is the
-            // real client: the grant ends.
-            if (t->contains("used") && now - jsafe::i64(*t, "used") >= refreshGrace()) {
-                eraseGrant(reg, it.key(), "an old refresh token was used again");
-                return true;
-            }
-            if (!grantOwner(g_opt.dataDir, g)) return false;
-            if (scopeGiven && (access.empty() ||
-                               (access == "operate" && jsafe::str(g, "access") != "operate"))) {
-                badScope = true;
-                return false;
-            }
-            if (!t->contains("used")) g["refreshTokens"][hash]["used"] = now;
-            g["lastUsed"] = now;
-            reply = issueTokens(g);
+    bool badScope = false, unknown = false;
+    Notes notes;
+    Stored saved = update(g_opt.dataDir, [&](Json& reg) {
+        auto it = grantWith(reg, hash, {"refreshTokens"});
+        if (it == reg["grants"].end()) return false;
+        Json& g = *it;
+        const Json& t = g["refreshTokens"][hash];
+        int64_t now = nowSec();
+        if (jsafe::str(g, "client") != clientId || now >= jsafe::i64(t, "expires")) return false;
+        // A used token still works for a moment: its reply may have been
+        // lost, or two processes share one login. Later than that, someone
+        // is holding a copy, and nobody can tell which of the two is the
+        // real client: the grant ends.
+        if (t.contains("used") && now - jsafe::i64(t, "used") >= refreshGrace()) {
+            eraseGrant(reg, string(it.key()), "an old refresh token was used again", notes);
             return true;
         }
-        return false;
+        if (!grantOwner(g_opt.dataDir, g, &unknown)) return false;
+        if (scopeGiven && (access.empty() ||
+                           (access == "operate" && jsafe::str(g, "access") != "operate"))) {
+            badScope = true;
+            return false;
+        }
+        if (!t.contains("used")) g["refreshTokens"][hash]["used"] = now;
+        g["lastUsed"] = now;
+        reply = issueTokens(g);
+        return true;
     });
-    if (!saved) { replyError(res, 500, "server_error", "could not store the tokens"); return; }
+    if (saved != Stored::Ok) { replyNotStored(res, saved, "could not store the tokens"); return; }
+    logNotes(notes);
+    if (unknown) { replyNoOperators(res); return; }
     if (badScope) { replyError(res, 400, "invalid_scope", "more than the operator allowed"); return; }
-    if (reply.is_null()) {
-        replyError(res, 400, "invalid_grant", "the refresh token is invalid, expired or revoked");
-        return;
-    }
+    if (reply.is_null()) { dead(); return; }
     replyJson(res, reply);
 }
 
@@ -1032,10 +1105,26 @@ void handleToken(const httplib::Request& req, httplib::Response& res, const http
         return;
     }
     string type = param(p, "grant_type");
+    if (type != "authorization_code" && type != "refresh_token") {
+        replyError(res, 400, type.empty() ? "invalid_request" : "unsupported_grant_type",
+                   "grant_type is authorization_code or refresh_token");
+        return;
+    }
+    // A client we do not know (any more: it was unused for a day, or state/ was
+    // deleted) hears so, and registers again. invalid_grant would send it to
+    // /oauth/authorize with the same id, where a person can only read that the
+    // app is unknown.
+    Json reg;
+    if (!loadRegistry(g_opt.dataDir, reg)) {
+        replyError(res, 500, "server_error", "the list of AI clients cannot be read");
+        return;
+    }
+    if (!reg["clients"].contains(param(p, "client_id"))) {
+        replyError(res, 401, "invalid_client", "unknown client_id: register again");
+        return;
+    }
     if (type == "authorization_code") exchangeCode(p, res);
-    else if (type == "refresh_token") exchangeRefresh(p, res);
-    else replyError(res, 400, type.empty() ? "invalid_request" : "unsupported_grant_type",
-                    "grant_type is authorization_code or refresh_token");
+    else exchangeRefresh(p, res, reg);
 }
 
 // RFC 7009. Either token of a grant ends the whole grant; an unknown token is
@@ -1046,21 +1135,29 @@ void handleRevoke(const httplib::Request& req, httplib::Response& res, const htt
     string tok = param(p, "token"), clientId = param(p, "client_id");
     if (tok.empty()) { replyError(res, 400, "invalid_request", "token is required"); return; }
     string hash = sha::sha256Hex(tok);
-    bool wrongClient = false;
-    lock_guard<mutex> lock(g_mutex);
-    bool saved = update(g_opt.dataDir, [&](Json& reg) {
-        for (auto it = reg["grants"].begin(); it != reg["grants"].end(); ++it) {
-            if (!jsafe::object(*it, "accessTokens").contains(hash) &&
-                !jsafe::object(*it, "refreshTokens").contains(hash)) continue;
-            if (!clientId.empty() && clientId != jsafe::str(*it, "client")) { wrongClient = true; return false; }
-            eraseGrant(reg, it.key(), "revoked by the client");
-            return true;
-        }
-        return false;
+    Json known;
+    if (!loadRegistry(g_opt.dataDir, known)) {
+        replyError(res, 503, "server_error", "could not revoke, try again");
+        return;
+    }
+    auto grant = grantWith(known, hash, {"accessTokens", "refreshTokens"});
+    if (grant == known["grants"].end()) { replyJson(res, Json::object()); return; }
+    if (!clientId.empty() && clientId != jsafe::str(*grant, "client")) {
+        replyError(res, 400, "invalid_client", "the token belongs to another client");
+        return;
+    }
+    Notes notes;
+    Stored saved = update(g_opt.dataDir, [&](Json& reg) {
+        eraseGrant(reg, string(grant.key()), "revoked by the client", notes);
+        return !notes.empty();
     });
-    if (!saved) replyError(res, 503, "server_error", "could not revoke, try again");
-    else if (wrongClient) replyError(res, 400, "invalid_client", "the token belongs to another client");
-    else replyJson(res, Json::object());
+    if (saved != Stored::Ok) {
+        res.set_header("Retry-After", "5");
+        replyError(res, 503, "server_error", "could not revoke, try again");
+        return;
+    }
+    logNotes(notes);
+    replyJson(res, Json::object());
 }
 
 } // namespace
@@ -1089,7 +1186,7 @@ bool normalizePublicUrl(string& url, string* err) {
         *err = "needs https (http is accepted for localhost only)";
         return false;
     }
-    url = scheme + "://" + host + (port.empty() ? "" : ":" + port);
+    url = originOf(scheme, host, port);
     return true;
 }
 
@@ -1126,13 +1223,13 @@ optional<token::Operator> verifyAccess(const string& dataDir, const string& tok)
         op->role = rank == 2 ? "operator" : "viewer";
         op->via = jsafe::str(g, "clientName", "unnamed client");
         if (now - jsafe::i64(g, "lastUsed") >= kLastUsedEverySec) {
-            lock_guard<mutex> lock(g_mutex);
+            // Only a note: when the lock is taken, a later call makes it.
             update(dataDir, [&, gid = id](Json& fresh) {
                 auto it = fresh["grants"].find(gid);
-                if (it == fresh["grants"].end()) return false;
+                if (it == fresh["grants"].end() || jsafe::i64(*it, "lastUsed") >= now) return false;
                 (*it)["lastUsed"] = now;
                 return true;
-            });
+            }, "", false);
         }
         return op;
     }
@@ -1155,18 +1252,24 @@ bool listGrants(const string& dataDir, Json& out) {
     return true;
 }
 
-bool revokeGrant(const string& dataDir, const string& id, const token::Operator* op) {
-    bool found = false;
-    lock_guard<mutex> lock(g_mutex);
-    bool saved = update(dataDir, [&](Json& reg) {
+size_t grantsOf(const string& dataDir, const string& name) {
+    Json all;
+    listGrants(dataDir, all);
+    return (size_t)count_if(all.begin(), all.end(), [&](const Json& g) { return g["operator"] == name; });
+}
+
+Stored revokeGrant(const string& dataDir, const string& id, const string& by, const token::Operator* owner) {
+    Notes notes;
+    Stored saved = update(dataDir, [&](Json& reg) {
         auto it = reg["grants"].find(id);
         if (it == reg["grants"].end()) return false;
-        if (op && (op->id.empty() || op->id != jsafe::str(*it, "operatorId"))) return false;
-        eraseGrant(reg, id, op ? "revoked by " + op->name : "revoked");
-        found = true;
+        if (owner && (owner->id.empty() || owner->id != jsafe::str(*it, "operatorId"))) return false;
+        eraseGrant(reg, id, "revoked by " + by, notes);
         return true;
     });
-    return saved && found;
+    if (saved != Stored::Ok) return saved;
+    logNotes(notes);
+    return notes.empty() ? Stored::NotFound : Stored::Ok;
 }
 
 void mount(httplib::Server& svr, const Options& opt) {
@@ -1225,7 +1328,7 @@ void mount(httplib::Server& svr, const Options& opt) {
     svr.Get("/api/ai-clients", [](const httplib::Request& req, httplib::Response& res) {
         noStore(res);
         if (!token::operatorsEnabled(g_opt.dataDir)) {   // open mode: no login, no OAuth
-            replyJson(res, Json{{"offered", false}, {"clients", Json::array()}});
+            replyJson(res, Json{{"offered", false}, {"reason", "open"}, {"clients", Json::array()}});
             return;
         }
         auto op = sessionOf(req);
@@ -1239,8 +1342,10 @@ void mount(httplib::Server& svr, const Options& opt) {
         for (auto& g : all)
             if (op->role == "admin" || g["operator"] == op->name) mine.push_back(g);
         string base = offeredBase(req);
-        replyJson(res, Json{{"offered", !base.empty()}, {"mcpUrl", base.empty() ? "" : base + "/mcp"},
-                            {"clients", mine}});
+        Json reply = {{"offered", !base.empty()}, {"mcpUrl", base.empty() ? "" : base + "/mcp"},
+                      {"clients", mine}};
+        if (base.empty()) reply["reason"] = "https";
+        replyJson(res, reply);
     });
     svr.Post("/api/ai-clients/revoke", [](const httplib::Request& req, httplib::Response& res,
                                           const httplib::ContentReader& reader) {
@@ -1255,9 +1360,20 @@ void mount(httplib::Server& svr, const Options& opt) {
         string raw;
         if (!readBody(reader, res, raw)) return;
         string id = jsafe::str(Json::parse(raw, nullptr, false), "id");
-        if (!revokeGrant(g_opt.dataDir, id, op->role == "admin" ? nullptr : &*op)) {
+        switch (revokeGrant(g_opt.dataDir, id, op->name, op->role == "admin" ? nullptr : &*op)) {
+        case Stored::Ok: break;
+        case Stored::NotFound:
             res.status = 404;
             res.set_content("no such AI client", "text/plain");
+            return;
+        case Stored::Busy:
+            res.status = 503;
+            res.set_header("Retry-After", "5");
+            res.set_content("not revoked: the registry is busy, try again", "text/plain");
+            return;
+        case Stored::Failed:
+            res.status = 500;
+            res.set_content("not revoked: the change could not be saved (the server's log says why)", "text/plain");
             return;
         }
         res.set_content("ok", "text/plain");
@@ -1303,8 +1419,13 @@ int cmdOauth(const string& dataDir, const vector<string>& args) {
                  << args[1] << "' (see: anchorbolt-server token oauth list)" << endl;
             return 1;
         }
-        if (!revokeGrant(dataDir, hits[0])) {
-            cerr << "could not revoke " << hits[0] << endl;
+        Stored how = revokeGrant(dataDir, hits[0], "a command on the server");
+        if (how != Stored::Ok) {
+            cerr << "could not revoke " << hits[0]
+                 << (how == Stored::Busy ? ": " + lockPath(dataDir).string() + " is held by another process, try again"
+                     : how == Stored::NotFound ? ": it is gone already"
+                     : ": cannot write " + registryPath(dataDir).string())
+                 << endl;
             return 1;
         }
         cout << "revoked AI client " << hits[0] << " - its tokens stopped working" << endl;

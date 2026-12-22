@@ -1,11 +1,14 @@
 #pragma once
 
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <TrussC.h>  // tc::Json
+
+#include "RegistryLock.h"
 
 // Token management. Registries live under the data dir's config/ (human-set,
 // kept on cleanup) and state/ (machine-made, safe to wipe); a dir without
@@ -37,7 +40,8 @@
 // Tokens are shown once; only SHA-256 hashes are stored. A missing or empty
 // operator registry = open dashboard (bootstrap path), unless
 // `serve --require-auth`; a registry that is present but corrupt denies
-// everything instead. All registry writes are atomic (temp file + rename).
+// everything instead. All registry writes are atomic (temp file + rename), and
+// those of operators.json are made under operators.lock.
 // Verification checks the file per request: revocation is instant, no
 // sessions to invalidate. (The app roster is parsed once and reused while a
 // stat of the file shows it unchanged; any rewrite, by serve or the CLI,
@@ -100,14 +104,25 @@ std::optional<Operator> verifyOperator(const std::string& dataDir,
                                        const std::string& tok);
 
 // The operator with this name as they are now. nullopt = none; *unknown is set
-// when the registry cannot be read.
+// when the registry is missing or cannot be read.
 std::optional<Operator> operatorNamed(const std::string& dataDir,
                                       const std::string& name, bool* unknown = nullptr);
 
-// The operator's id, created now if they have none yet. Empty on failure.
-std::string ensureOperatorId(const std::string& dataDir, const std::string& name);
+// The operator's id in `id`, created now if they have none yet.
+Stored ensureOperatorId(const std::string& dataDir, const std::string& name, std::string& id);
 
-// "<operator>" or "<operator> (<AI client>)", for people to read.
+// The lock every writer of operators.json holds (serve, and the CLI beside it).
+RegistryLock::Gate& operatorsGate();
+std::filesystem::path operatorsLockPath(const std::string& dataDir);
+
+// A name that someone we do not know chose (an AI client's, or a tool's it
+// asked for), for a line of text that is also read by other software: letters,
+// digits and - _ only, the rest becomes a space. So it is no mention, link
+// or markup in a chat, and cannot close a bracket to add words of ours.
+std::string plainName(const std::string& s);
+
+// "<operator>" or "<operator> (<AI client>)", for people to read; the client's
+// name goes through plainName.
 std::string displayName(const std::string& name, const std::string& via);
 
 // viewer=1 operator=2 admin=3; unknown=0. For "at least this role" checks.
@@ -119,23 +134,24 @@ bool inScope(const Operator& op, const std::string& appId,
              const std::string& group);
 
 // Mint (or replace) an operator. Returns the plaintext "op-..." token
-// (shown once). Empty on invalid role or write failure. Replacing makes a new
-// operator: the AI clients the old one had connected stop working.
+// (shown once). Empty on invalid role (*how is NotFound) or write failure.
+// Replacing makes a new operator: the AI clients the old one had connected stop
+// working.
 std::string mintOperator(const std::string& dataDir, const std::string& name,
                          const std::string& role,
-                         const std::vector<std::string>& scope);
+                         const std::vector<std::string>& scope, Stored* how = nullptr);
 
 // Re-mint an operator's token keeping its role + scope (recovery without the
 // risk of changing the role). Returns the new token, or empty if not found.
-std::string renewOperator(const std::string& dataDir, const std::string& name);
+std::string renewOperator(const std::string& dataDir, const std::string& name, Stored* how = nullptr);
 
 // Remove an operator (and, implicitly, all their sessions — verifyOperator
 // resolves sessions through operators.json, so an absent operator is dead).
-bool revokeOperator(const std::string& dataDir, const std::string& name);
+Stored revokeOperator(const std::string& dataDir, const std::string& name);
 
-// Replace an operator's scope. False if the operator does not exist.
-bool setOperatorScope(const std::string& dataDir, const std::string& name,
-                      const std::vector<std::string>& scope);
+// Replace an operator's scope.
+Stored setOperatorScope(const std::string& dataDir, const std::string& name,
+                        const std::vector<std::string>& scope);
 
 // Operators as a JSON array [{name, role, scope, created}] for admin UIs.
 tc::Json listOperators(const std::string& dataDir);

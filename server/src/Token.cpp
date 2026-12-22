@@ -1,5 +1,6 @@
 #include "Token.h"
 #include "OAuth.h"
+#include "RegistryLock.h"
 #include "Sha.h"
 #include "common/DataDir.h"
 #include "common/FileUtil.h"
@@ -35,7 +36,7 @@ enum class Reg { Missing, Ok, Bad };
 Reg loadRegistryEx(const fs::path& path, Json& out) {
     out = Json::object();
     error_code ec;
-    if (!fs::exists(path, ec)) return Reg::Missing;
+    if (!fs::exists(path, ec) && !ec) return Reg::Missing;   // an error is not "missing"
     ifstream in(path);
     if (!in) {
         logError("anchorbolt") << "cannot read " << path.string();
@@ -219,6 +220,27 @@ bool saveApps(const string& dataDir, const Json& apps) {
            saveRegistry(dataDir, fs::path(dataDir) / "groups.json", groups);
 }
 
+// Load, change, save operators.json, under the lock that every writer of it
+// takes, in serve and in the CLI. `change` returns false when there is no such
+// operator; nothing is written then.
+template <class F>
+Stored changeOperators(const string& dataDir, F change) {
+    error_code ec;
+    fs::create_directories(dataDir, ec);
+    RegistryLock lock(token::operatorsGate(), token::operatorsLockPath(dataDir));
+    if (lock.state() != Stored::Ok) {
+        logError("anchorbolt") << (lock.state() == Stored::Busy ? "timed out waiting for " : "cannot open ")
+                               << token::operatorsLockPath(dataDir).string();
+        return lock.state();
+    }
+    Json ops;
+    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return Stored::Failed;
+    if (!change(ops)) return Stored::NotFound;
+    if (saveRegistry(dataDir, operatorsPath(dataDir), ops)) return Stored::Ok;
+    logError("anchorbolt") << "cannot write " << operatorsPath(dataDir).string();
+    return Stored::Failed;
+}
+
 // Drop an entry once nothing is left in it (no token, no group, not hidden,
 // no description) — a fully-reset app should disappear from the roster.
 void pruneAppEntry(Json& apps, const string& id) {
@@ -258,6 +280,8 @@ int usage(bool requested = false) {
         "       anchorbolt-server token agent revoke <app-id>     [--data <dir>]\n"
         "       anchorbolt-server token operator new <name> --role viewer|operator|admin\n"
         "                                 [--scope <g1,app:id,...>] [--data <dir>]\n"
+        "           (an existing name is replaced: its old token, its role and the AI\n"
+        "           clients it connected over OAuth end; 'renew' changes the token only)\n"
         "       anchorbolt-server token operator revoke <name>    [--data <dir>]\n"
         "       anchorbolt-server token renew <name>              [--data <dir>]\n"
         "       anchorbolt-server token oauth list               [--data <dir>]\n"
@@ -471,7 +495,7 @@ bool revokeShare(const string& dataDir, const string& hashPrefix) {
 
 optional<Operator> operatorNamed(const string& dataDir, const string& name, bool* unknown) {
     Json ops;
-    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) {
+    if (loadRegistryEx(operatorsPath(dataDir), ops) != Reg::Ok) {
         if (unknown) *unknown = true;
         return nullopt;
     }
@@ -480,19 +504,60 @@ optional<Operator> operatorNamed(const string& dataDir, const string& name, bool
     return operatorFrom(name, *it);
 }
 
-string ensureOperatorId(const string& dataDir, const string& name) {
-    Json ops;
-    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return "";
-    if (!ops.contains(name) || !ops[name].is_object()) return "";
-    string id = jsafe::str(ops[name], "id");
-    if (!id.empty()) return id;
-    id = secret::mint().substr(0, 16);
-    ops[name]["id"] = id;
-    return saveRegistry(dataDir, operatorsPath(dataDir), ops) ? id : "";
+RegistryLock::Gate& operatorsGate() {
+    static RegistryLock::Gate gate;
+    return gate;
+}
+
+// In the data dir itself, so it is the same file before and after serve moves
+// operators.json into config/.
+fs::path operatorsLockPath(const string& dataDir) { return fs::path(dataDir) / "operators.lock"; }
+
+Stored ensureOperatorId(const string& dataDir, const string& name, string& id) {
+    return changeOperators(dataDir, [&](Json& ops) {
+        if (!ops.contains(name) || !ops[name].is_object()) return false;
+        id = jsafe::str(ops[name], "id");
+        if (id.empty()) ops[name]["id"] = id = secret::mint().substr(0, 16);
+        return true;
+    });
+}
+
+string plainName(const string& s) {
+    constexpr size_t kMaxChars = 64;
+    string out;
+    size_t chars = 0;
+    bool gap = false;
+    for (size_t i = 0; i < s.size() && chars < kMaxChars;) {
+        unsigned char c = (unsigned char)s[i];
+        size_t n = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+        if (i + n > s.size()) break;
+        uint32_t cp = n == 1 ? c : c & (0x7f >> n);
+        for (size_t k = 1; k < n; ++k) cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3f);
+        // A point only in a number ("2.1"): chats make a link of "a.example".
+        bool point = c == '.' && i > 0 && isdigit((unsigned char)s[i - 1]) &&
+                     i + 1 < s.size() && isdigit((unsigned char)s[i + 1]);
+        // Letters and digits of any script. Symbols and punctuation go: ASCII,
+        // Latin-1, U+2000-2BFF, CJK and full-width forms (their brackets, @
+        // and < look like the ASCII ones).
+        bool keep = n == 1 ? isalnum(c) || c == '-' || c == '_' || point
+                           : cp >= 0xc0 && !(cp >= 0x2000 && cp <= 0x2bff) && !(cp >= 0x3000 && cp <= 0x303f) &&
+                             cp != 0xfd3e && cp != 0xfd3f && !(cp >= 0xfe00 && cp <= 0xfe6f) &&
+                             !(cp >= 0xff00 && cp <= 0xff0f) && !(cp >= 0xff1a && cp <= 0xff20) &&
+                             !(cp >= 0xff3b && cp <= 0xff40) && !(cp >= 0xff5b && cp <= 0xff65) &&
+                             !(cp >= 0xffe0 && cp <= 0xffff) && cp < 0xe0000;
+        if (keep) {
+            if (gap && !out.empty()) { out.push_back(' '); ++chars; }
+            out.append(s, i, n);
+            ++chars;
+        }
+        gap = !keep;
+        i += n;
+    }
+    return out.empty() ? "unnamed" : out;
 }
 
 string displayName(const string& name, const string& via) {
-    return via.empty() ? name : name + " (" + via + ")";
+    return via.empty() ? name : name + " (" + plainName(via) + ")";
 }
 
 int roleRank(const string& role) {
@@ -513,54 +578,54 @@ bool inScope(const Operator& op, const string& appId, const string& group) {
 }
 
 string mintOperator(const string& dataDir, const string& name,
-                    const string& role, const vector<string>& scope) {
+                    const string& role, const vector<string>& scope, Stored* how) {
+    if (how) *how = Stored::NotFound;
     if (!validRole(role)) return "";
-    Json ops;
-    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return "";
     string tok = mintToken("op-");
-    Json entry = {{"id", secret::mint().substr(0, 16)},
-                  {"role", role},
-                  {"hash", sha::sha256Hex(tok)},
-                  {"created", getTimestampString("%Y-%m-%d")}};
-    if (!scope.empty()) entry["scope"] = scope;
-    // Preserve an existing scope when replacing without an explicit new one.
-    else if (ops.contains(name) && ops[name].is_object() && ops[name].contains("scope"))
-        entry["scope"] = ops[name]["scope"];
-    ops[name] = entry;
-    if (!saveRegistry(dataDir, operatorsPath(dataDir), ops)) return "";
-    return tok;
+    Stored r = changeOperators(dataDir, [&](Json& ops) {
+        Json entry = {{"id", secret::mint().substr(0, 16)},
+                      {"role", role},
+                      {"hash", sha::sha256Hex(tok)},
+                      {"created", getTimestampString("%Y-%m-%d")}};
+        if (!scope.empty()) entry["scope"] = scope;
+        // Preserve an existing scope when replacing without an explicit new one.
+        else if (ops.contains(name) && ops[name].is_object() && ops[name].contains("scope"))
+            entry["scope"] = ops[name]["scope"];
+        ops[name] = entry;
+        return true;
+    });
+    if (how) *how = r;
+    return r == Stored::Ok ? tok : "";
 }
 
-bool revokeOperator(const string& dataDir, const string& name) {
-    Json ops;
-    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return false;
-    if (!ops.contains(name)) return false;
-    ops.erase(name);
-    return saveRegistry(dataDir, operatorsPath(dataDir), ops);
+Stored revokeOperator(const string& dataDir, const string& name) {
+    return changeOperators(dataDir, [&](Json& ops) { return ops.erase(name) > 0; });
 }
 
 // Re-mint an existing operator's token, keeping its role + scope unchanged (so a
 // recovery can't accidentally change the role). Empty if the operator is unknown.
-string renewOperator(const string& dataDir, const string& name) {
-    Json ops;
-    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return "";
-    if (!ops.contains(name) || !ops[name].is_object()) return "";
-    // The same person with a new token: the id stays, and with it the AI
-    // clients they connected.
+string renewOperator(const string& dataDir, const string& name, Stored* how) {
     string tok = mintToken("op-");
-    ops[name]["hash"] = sha::sha256Hex(tok);
-    ops[name]["created"] = getTimestampString("%Y-%m-%d");
-    return saveRegistry(dataDir, operatorsPath(dataDir), ops) ? tok : "";
+    Stored r = changeOperators(dataDir, [&](Json& ops) {
+        if (!ops.contains(name) || !ops[name].is_object()) return false;
+        // The same person with a new token: the id stays, and with it the AI
+        // clients they connected.
+        ops[name]["hash"] = sha::sha256Hex(tok);
+        ops[name]["created"] = getTimestampString("%Y-%m-%d");
+        return true;
+    });
+    if (how) *how = r;
+    return r == Stored::Ok ? tok : "";
 }
 
-bool setOperatorScope(const string& dataDir, const string& name,
-                      const vector<string>& scope) {
-    Json ops;
-    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return false;
-    if (!ops.contains(name) || !ops[name].is_object()) return false;
-    if (scope.empty()) ops[name].erase("scope");
-    else ops[name]["scope"] = scope;
-    return saveRegistry(dataDir, operatorsPath(dataDir), ops);
+Stored setOperatorScope(const string& dataDir, const string& name,
+                        const vector<string>& scope) {
+    return changeOperators(dataDir, [&](Json& ops) {
+        if (!ops.contains(name) || !ops[name].is_object()) return false;
+        if (scope.empty()) ops[name].erase("scope");
+        else ops[name]["scope"] = scope;
+        return true;
+    });
 }
 
 Json listOperators(const string& dataDir) {
@@ -743,6 +808,20 @@ optional<pair<string, string>> redeemCode(const string& dataDir, const string& c
 
 } // namespace token
 
+namespace {
+
+// The CLI's error for a change of operators.json that was not saved.
+int operatorsNotSaved(const string& dataDir, Stored how) {
+    if (how == Stored::Busy)
+        cerr << "anchorbolt-server token: " << token::operatorsLockPath(dataDir).string()
+             << " is held by another command - nothing was changed, try again" << endl;
+    else
+        cerr << "anchorbolt-server token: cannot write operator registry - nothing was changed" << endl;
+    return 1;
+}
+
+} // namespace
+
 int cmdToken(const vector<string>& args) {
     for (auto& a : args) if (a == "-h" || a == "--help") return usage(true);
     string dataDir;
@@ -772,7 +851,9 @@ int cmdToken(const vector<string>& args) {
             cerr << "usage: anchorbolt-server token renew <operator-name>" << endl;
             return 1;
         }
-        string tok = token::renewOperator(dataDir, rest[1]);
+        Stored how = Stored::Ok;
+        string tok = token::renewOperator(dataDir, rest[1], &how);
+        if (how == Stored::Busy || how == Stored::Failed) return operatorsNotSaved(dataDir, how);
         if (tok.empty()) {
             cerr << "no operator named '" << rest[1] << "'. Create one with:\n"
                  << "  anchorbolt-server token operator new " << rest[1]
@@ -878,11 +959,11 @@ int cmdToken(const vector<string>& args) {
             Json before = token::listOperators(dataDir);
             bool replacing = false;
             for (auto& e : before) if (e.value("name", "") == id) replacing = true;
-            string tok = token::mintOperator(dataDir, id, role, scope);
-            if (tok.empty()) {
-                cerr << "anchorbolt-server token: cannot write operator registry" << endl;
-                return 1;
-            }
+            // Asked before: replacing them takes these away.
+            size_t clients = oauth::grantsOf(dataDir, id);
+            Stored how = Stored::Ok;
+            string tok = token::mintOperator(dataDir, id, role, scope, &how);
+            if (tok.empty()) return operatorsNotSaved(dataDir, how);
             cout << (replacing ? "replaced operator '" : "new operator '")
                  << id << "' (" << role;
             if (!scope.empty()) {
@@ -893,10 +974,16 @@ int cmdToken(const vector<string>& args) {
                  << "shown once - only its hash is stored. Paste it into the dashboard\n"
                  << "login. NOTE: with at least one operator registered, the dashboard\n"
                  << "now REQUIRES login (viewing open mode is off)." << endl;
+            if (clients > 0)
+                cout << "\nThis also disconnected " << clients << " AI client" << (clients == 1 ? "" : "s")
+                     << " that '" << id << "' had connected\nover OAuth. (To replace only the token, use: "
+                        "anchorbolt-server token renew " << id << ")" << endl;
             return 0;
         }
         if (verb == "revoke") {
-            if (!token::revokeOperator(dataDir, id)) {
+            Stored how = token::revokeOperator(dataDir, id);
+            if (how == Stored::Busy || how == Stored::Failed) return operatorsNotSaved(dataDir, how);
+            if (how != Stored::Ok) {
                 cerr << "no operator named '" << id << "'" << endl;
                 return 1;
             }

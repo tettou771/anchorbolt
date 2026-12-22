@@ -1493,6 +1493,10 @@ void migrateDataDir(const fs::path& dataDir) {
     if (newLayout(dataDir)) return;
     error_code ec;
     if (!fs::exists(dataDir)) return;   // fresh dir: created lazily in new layout
+    // An operator command run in this moment writes before the move or after it.
+    RegistryLock lock(token::operatorsGate(), token::operatorsLockPath(dataDir.string()));
+    if (lock.state() != Stored::Ok)
+        logWarning("anchorbolt") << "cannot lock operators.lock; the data dir is migrated without it";
     fs::create_directories(dataDir / "state", ec);
     fs::create_directories(dataDir / "apps", ec);
 
@@ -2802,7 +2806,7 @@ Json enqueueApproval(const fs::path& dataDir, Approval a) {
     logNotice("anchorbolt") << "approval " << id << " queued: " << a.action
                             << " on " << a.app << " (by " << a.requester() << ")";
     serveNotify(dataDir, a.app, "approval",
-                (a.action == "call" ? "call " + a.tool : a.action) +
+                (a.action == "call" ? "call " + token::plainName(a.tool) : a.action) +
                 " requested by " + a.requester() + " (" + id +
                 ") - approve on the dashboard or `anchorbolt-server approvals`");
     for (int i = 0; i < 40 && !g_stop; i++) {
@@ -3174,6 +3178,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         if (op) a.requestedVia = op->via;
         return enqueueApproval(dataDir, a);
     };
+    string by = op ? token::displayName(op->name, op->via) : "open";
 
     if (name == "restart_app") {
         if (rank < 2) return mcpError("restart_app needs the operator role");
@@ -3186,7 +3191,6 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
     if (name == "reboot_machine") {
         if (rank < 2) return mcpError("reboot_machine needs the operator role");
         if (!g_autoApprove) return queue("reboot", "", Json::object());
-        string by = op ? token::displayName(op->name, op->via) : "open";
         Json r = g_agents.command(app, Json{{"action", "reboot"}, {"by", by + " (fleet MCP)"}});
         return r.value("ok", false) ? mcpJson(r["result"])
                                     : mcpError(r.value("error", "reboot failed"));
@@ -3207,8 +3211,9 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
             return mcpError("'" + toolName + "' is not read-only; it needs the operator role");
         }
         Json callArgs = args.value("args", Json::object());
-        if (toolName.rfind("tc_get_", 0) != 0 && !g_autoApprove)
-            return queue("call", toolName, callArgs);
+        if (toolName.rfind("tc_get_", 0) != 0) {
+            if (!g_autoApprove) return queue("call", toolName, callArgs);
+        }
         Json r = g_agents.command(app, Json{{"action", "call"},
                                             {"tool", toolName},
                                             {"args", callArgs}});
@@ -3727,6 +3732,8 @@ R"HTML(
           <td></td><td></td>
         </tr></tfoot>
       </table>
+      <div class="sNote">Creating an operator under a name that exists replaces them: the old token
+        stops working and the AI clients they connected are disconnected.</div>
       <div class="sReveal" id="sOpToken" hidden></div>
 
       <h4 class="sSub">Share links &mdash; read-only, no login</h4>
@@ -3774,6 +3781,9 @@ R"HTML(
         A client chose its own name. Revoke stops its tokens at once.</div>
       <div class="sNote" id="sAiHow" hidden>To connect one, give it this URL and sign in when the browser opens, e.g.
         <code id="sAiCmd"></code></div>
+      <div class="sNote" id="sAiOpen" hidden>This server is in open mode: no operator exists, so its
+        MCP endpoint asks nobody to sign in, and there is nothing to connect from a browser. Create an
+        operator (Operators tab) to have one.</div>
       <div class="sNote" id="sAiNo" hidden>Connecting from a browser needs https on this server
         (or http on localhost). Until then an AI client uses an operator token in its
         <code>Authorization</code> header.</div>
@@ -6326,7 +6336,8 @@ async function loadSettingsOps() {
     const sset = document.createElement('button');
     sset.className = 'sBtn'; sset.textContent = 'Set'; sset.style.marginLeft = '6px';
     sset.addEventListener('click', async () => {
-      await stPost('/api/admin/operator/scope', { name: o.name, scope: si.value.trim() });
+      const r = await stPost('/api/admin/operator/scope', { name: o.name, scope: si.value.trim() });
+      if (!r.ok) { alert('error: ' + (await r.text())); return; }
       sset.textContent = 'Set!'; setTimeout(() => sset.textContent = 'Set', 1200);
     });
     // Plain cell (not .acts): the input starts at the column's left edge, in
@@ -6343,7 +6354,8 @@ async function loadSettingsOps() {
     rv.className = 'sXBtn'; rv.title = 'Revoke this operator';
     rv.addEventListener('click', async () => {
       if (!confirm('Revoke operator "' + o.name + '"? Their sessions die immediately.')) return;
-      await stPost('/api/admin/operator/revoke', { name: o.name });
+      const r = await stPost('/api/admin/operator/revoke', { name: o.name });
+      if (!r.ok) alert('error: ' + (await r.text()));
       loadSettingsOps();
     });
     const tdX = document.createElement('td'); tdX.className = 'acts'; tdX.append(lc, rv);
@@ -6359,7 +6371,8 @@ byId('sOpAdd').addEventListener('click', async () => {
     { name, role: byId('sOpRole').value, scope: byId('sOpScope').value.trim() });
   if (r.ok) {
     const j = await r.json();
-    stReveal('sOpToken', 'token for ' + j.name + ' (shown ONCE — copy it now):\n' + j.token);
+    stReveal('sOpToken', 'token for ' + j.name + ' (shown ONCE — copy it now):\n' + j.token +
+      (j.disconnected ? '\nAI clients disconnected: ' + j.disconnected : ''));
     byId('sOpName').value = ''; byId('sOpScope').value = '';
     loadSettingsOps();
   } else {
@@ -6397,7 +6410,8 @@ async function loadSettingsAi() {
   try { const r = await fetch('/api/ai-clients'); if (r.ok) j = await r.json(); } catch {}
   if (!j) { tb.replaceChildren(stMsg(7, 'could not read the list')); return; }
   byId('sAiHow').hidden = !j.offered;
-  byId('sAiNo').hidden = j.offered;
+  byId('sAiOpen').hidden = j.offered || j.reason !== 'open';
+  byId('sAiNo').hidden = j.offered || j.reason === 'open';
   if (j.offered) byId('sAiCmd').textContent = 'claude mcp add --transport http anchorbolt ' + j.mcpUrl;
   if (!j.clients.length) { tb.replaceChildren(stMsg(7, 'no AI clients connected')); return; }
   const ago = t => fmtAgo(Math.max(0, Math.floor(Date.now() / 1000) - t)) + ' ago';
@@ -7165,22 +7179,35 @@ int cmdServe(const vector<string>& args) {
                         "application/json");
     });
 
+    // Answers for a change of operators.json that was not made; true = it was.
+    auto operatorStored = [](httplib::Response& res, Stored how) {
+        if (how == Stored::Ok) return true;
+        res.status = how == Stored::NotFound ? 404 : how == Stored::Busy ? 503 : 500;
+        res.set_content(how == Stored::NotFound ? "no such operator"
+                        : how == Stored::Busy   ? "nothing was changed: the registry is busy, try again"
+                                                : "nothing was changed: could not write the operator registry", "text/plain");
+        return false;
+    };
+
     svr.Get("/api/admin/operators", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         res.set_content(dumpSafeS(token::listOperators(dataDir.string())), "application/json");
     });
 
-    svr.Post("/api/admin/operator/new", [dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/api/admin/operator/new", [operatorStored, dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
         string name = body.value("name", "");
         string role = body.value("role", "");
         if (name.empty()) { res.status = 400; res.set_content("name required", "text/plain"); return; }
-        string tok = token::mintOperator(dataDir.string(), name, role, parseScope(body.value("scope", Json())));
-        if (tok.empty()) { res.status = 400; res.set_content("invalid role (viewer|operator|admin)", "text/plain"); return; }
+        size_t clients = oauth::grantsOf(dataDir.string(), name);   // replaced with the operator
+        Stored how = Stored::Ok;
+        string tok = token::mintOperator(dataDir.string(), name, role, parseScope(body.value("scope", Json())), &how);
+        if (how == Stored::NotFound) { res.status = 400; res.set_content("invalid role (viewer|operator|admin)", "text/plain"); return; }
+        if (!operatorStored(res, how)) return;
         // The plaintext token is returned ONCE — the UI shows it and nowhere else.
-        res.set_content(dumpSafeS(Json({{"name", name}, {"token", tok}})), "application/json");
+        res.set_content(dumpSafeS(Json({{"name", name}, {"token", tok}, {"disconnected", clients}})), "application/json");
     });
 
     // Share links: a viewer-scoped token delivered as a URL (?share=...). Admin
@@ -7210,21 +7237,20 @@ int cmdServe(const vector<string>& args) {
         res.set_content("ok", "text/plain");
     });
 
-    svr.Post("/api/admin/operator/revoke", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/api/admin/operator/revoke", [operatorStored, dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
-        bool ok = token::revokeOperator(dataDir.string(), body.value("name", ""));
-        if (!ok) { res.status = 404; res.set_content("no such operator", "text/plain"); return; }
+        if (!operatorStored(res, token::revokeOperator(dataDir.string(), body.value("name", "")))) return;
         res.set_content("ok", "text/plain");
     });
 
-    svr.Post("/api/admin/operator/scope", [dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/api/admin/operator/scope", [operatorStored, dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
-        bool ok = token::setOperatorScope(dataDir.string(), body.value("name", ""), parseScope(body.value("scope", Json())));
-        if (!ok) { res.status = 404; res.set_content("no such operator", "text/plain"); return; }
+        if (!operatorStored(res, token::setOperatorScope(dataDir.string(), body.value("name", ""),
+                                                         parseScope(body.value("scope", Json()))))) return;
         res.set_content("ok", "text/plain");
     });
 

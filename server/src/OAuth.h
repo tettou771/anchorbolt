@@ -65,9 +65,13 @@ std::optional<token::Operator> verifyAccess(const std::string& dataDir, const st
 // lastUsed}]. False when the registry cannot be read.
 bool listGrants(const std::string& dataDir, tc::Json& out);
 
-// End a grant by id. With `op`, only one that belongs to that operator.
-bool revokeGrant(const std::string& dataDir, const std::string& id,
-                 const token::Operator* op = nullptr);
+// How many AI clients the operator with this name has connected.
+size_t grantsOf(const std::string& dataDir, const std::string& name);
+
+// End a grant by id. With `owner`, only one that belongs to that operator. `by`
+// is who asked for it, for the log.
+Stored revokeGrant(const std::string& dataDir, const std::string& id, const std::string& by,
+                   const token::Operator* owner = nullptr);
 
 // `anchorbolt-server token oauth list | revoke <id>` (args after "oauth").
 int cmdOauth(const std::string& dataDir, const std::vector<std::string>& args);
