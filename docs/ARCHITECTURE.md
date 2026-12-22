@@ -1292,13 +1292,24 @@ code they already have. The pieces, in `server/src/OAuth.{h,cpp}`:
   in between forgets it). Only hashes of tokens are stored (`state/oauth.json`,
   0600). A file that cannot be read refuses every OAuth token and is not
   overwritten.
-- **Old refresh tokens** are recognised without a list of them. A refresh token
-  is the id of its connection, a secret, and a MAC over both with a key that the
-  connection has in `state/oauth.json`. It works only while its hash is stored;
-  one with a good MAC and no hash is an old one, however long ago it was
-  replaced or expired, and ends the connection. A made-up one has no good MAC and
-  does nothing. Someone who reads the file can end a connection with the key, but
-  not use one. A connection keeps at most 32 tokens of each kind.
+- **One refresh token is current** in each connection. Its first use replaces it.
+  For 60 seconds after that, the replaced one is answered with whichever token is
+  current by then, so a lost reply, a retry or two processes that share one login
+  all end up with the same one. Replaced tokens are kept for those 60 seconds,
+  and nothing is ever dropped to make room: a connection that has replaced 32
+  tokens within them keeps its current one for the moment. After the 60 seconds
+  a replaced token ends the connection, however old it is. Two processes that
+  share a login but not the file it is in are not told apart from a copy: once
+  one of them comes with a token that the other replaced more than 60 seconds
+  ago, both have to sign in again.
+- **Replaced tokens are recognised** without a list of them. A refresh token is
+  the id of its connection, a secret, and a MAC over both with a key that the
+  connection has in `state/oauth.json`. One with a good MAC whose hash is not
+  stored has been replaced; a made-up one has no good MAC and does nothing.
+  Someone who reads the file can end a connection with the key, but the file
+  alone is not enough to use one.
+- **Access tokens:** 128 for each connection; when there are more, the one issued
+  first goes, and its holder refreshes.
 - **An access token is good on `/mcp` and nowhere else**: not in a cookie, not at
   login, not on the dashboard's API. So an AI client can never approve its own
   call.
@@ -1324,9 +1335,12 @@ code they already have. The pieces, in `server/src/OAuth.{h,cpp}`:
   revokes their own, an admin all. On the server machine:
   `anchorbolt-server token oauth list | revoke <id>`. Approvals show such a
   request as `<operator> (<client name>)`. In notifications, in the log, in
-  `approvals list` and in the reboot record the client's name, like the name of
-  the tool it asked for, is reduced to letters, digits, `-` and `_`, so it cannot
-  carry a mention, a link, markup or a line of its own.
+  `approvals list` and in the reboot record the client's name is reduced to
+  letters, digits, `-` and `_`, so it cannot carry a mention, a link, markup or a
+  line of its own. So is the name of the tool it asked for, except in
+  `approvals list`: that shows it exactly, with an escape (`\u202e`) for what
+  cannot be seen, and in quotes when it has more than letters, digits and
+  `_-./:`.
 
 ### Approval queue
 
