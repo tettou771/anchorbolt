@@ -486,8 +486,7 @@ check "f21 repaired: the token works again" mcp_ok "$AT"
 stop_serve
 
 log "g. limits (shortened)"
-serve "$DATA" ANCHORBOLT_TEST_OAUTH_CODE_SEC=1 ANCHORBOLT_TEST_OAUTH_ACCESS_SEC=3 ANCHORBOLT_TEST_OAUTH_REFRESH_SEC=6 \
-    ANCHORBOLT_TEST_OAUTH_CLIENT_IDLE_SEC=12 ANCHORBOLT_TEST_OAUTH_CLIENT_CAP=3 --
+serve "$DATA" ANCHORBOLT_TEST_OAUTH_CODE_SEC=1 ANCHORBOLT_TEST_OAUTH_ACCESS_SEC=3 ANCHORBOLT_TEST_OAUTH_REFRESH_SEC=6 --
 check "g1 tokens survive a restart of serve" mcp_ok "$AT"
 consent "$T/vera" vera "$C2" "$CB" read; take_code
 sleep 2
@@ -503,6 +502,10 @@ check "g5 the refresh token gives a new one" eval 'is "$CODE" 200 && mcp_ok "$AT
 sleep 7
 refresh "$RT" "$C3"
 check "g6 a refresh token expires too" error_is 400 invalid_grant
+stop_serve
+serve "$DATA" ANCHORBOLT_TEST_OAUTH_CLIENT_IDLE_SEC=12 ANCHORBOLT_TEST_OAUTH_CLIENT_CAP=3 --
+register "$(jq -n --arg r "$CB" '{client_name:"granted", redirect_uris:[$r, "http://[::1]:7/cb"]}')"; C2=$CLIENT
+connect "$T/vera" vera "$C2" read
 FIRST=
 for i in 1 2 3 4 5; do
     register "$(jq -n --arg r "$CB" '{redirect_uris:[$r]}')"; FIRST=${FIRST:-$CLIENT}; LAST=$CLIENT; sleep 1
@@ -852,6 +855,8 @@ again pairs 40
 check "j11 40 times two refreshes of one token: the login lives" eval 'is "$OK" 2 && is "$LIVE" 11'
 again series 2
 check "j11b ...then one token twice inside its grace: both work" eval 'is "$OK" 2 && is "$LIVE" 11 && is "$NEXT" 1'
+check "j11f ...every replaced one has a salt of its own" is \
+    "$(jq --arg i "$GRANT" '[.grants[$i].refreshTokens[] | select(has("used")) | .salt] | length >= 32 and length == (unique | length)' "$OAUTH")" true
 check "j11c ...no unused token is left behind" is \
     "$(jq --arg i "$GRANT" '[.grants[$i].refreshTokens[] | select(has("used") | not)] | length' "$OAUTH")" 1
 sleep 4
@@ -861,6 +866,15 @@ refresh "$RT" "$C1"; is "$CODE" 200 || result FAIL "j11: refresh: $CODE"; take_t
 sleep 4
 refresh "$NEW" "$C1"
 check "j11d ...one used again after the grace still ends the login" eval 'error_is 400 invalid_grant && mcp_dead "$AT" && ! stored "$GRANT"'
+connect "$T/root" root "$C1" read; GRANT=$(newest)
+read -r RT AT < <(python3 -I "$T/rotate.py" "$PORT" "$RT" "$C1" 32)
+OLD=$RT; refresh "$RT" "$C1"
+check "j14 32 tokens replaced within one grace: the current one stays" eval \
+    'is "$CODE" 200 && is "$(j .refresh_token)" "$OLD" && mcp_ok "$(j .access_token)"'
+sleep 4
+refresh "$RT" "$C1"; take_tokens
+check "j14b ...and is replaced again after it" eval 'is "$CODE" 200 && [ "$RT" != "$OLD" ] && mcp_ok "$AT"'
+
 connect "$T/root" root "$C1" read; GRANT=$(newest); EARLY=$RT
 again parallel 40
 check "j12 40 refreshes of one token at once: all work, one next token" eval \
@@ -872,6 +886,43 @@ check "j13 150 access tokens at once: the last 128 work, the first ones do not" 
 sleep 4
 refresh "$EARLY" "$C1"
 check "j12b the token of j12 after its grace ends the login" eval 'error_is 400 invalid_grant && ! stored "$GRANT"'
+
+# The clock was a year ahead and has been set back: the same file with every time
+# of it a year later.
+later() {   # later SECONDS
+    jq --argjson s "$1" '(.clients[] | (.created, .idleSince | numbers)) += $s |
+        (.grants[] | (.created, .lastUsed, (.accessTokens[], .refreshTokens[]).expires,
+                      (.refreshTokens[].used | numbers))) += $s' "$OAUTH" > "$OAUTH.new" && mv "$OAUTH.new" "$OAUTH"
+}
+connect "$T/root" root "$C1" read; GRANT=$(newest); OLD=$RT
+again series 100
+later 31536000
+again series 100
+check "j15 the clock set back a year: 100 new access tokens all work" eval 'is "$OK" 100 && is "$LIVE" "$(ones 100)"'
+check "j15b ...no time in the file is later than it can be now" is \
+    "$(jq '(now + 1) as $n | [(.clients[] | .created, .idleSince // 0), (.grants[] | .created, .lastUsed,
+        (.accessTokens[].expires - 3600), (.refreshTokens[] | .expires - 2592000, .used // 0))] | max <= $n' "$OAUTH")" true
+sleep 4
+refresh "$OLD" "$C1"
+check "j15c ...and a replaced token has no more than its grace" eval 'error_is 400 invalid_grant && ! stored "$GRANT"'
+
+# Nobody comes for a while: serve takes the salts out by itself, and then leaves
+# the file alone.
+salts() { jq '[.grants[].refreshTokens[] | select(has("salt"))] | length' "$OAUTH"; }
+connect "$T/root" root "$C1" read; refresh "$RT" "$C1"; take_tokens
+check "j16 a replaced token has a salt" [ "$(salts)" -gt 0 ]
+for _ in $(seq 40); do [ "$(salts)" = 0 ] && break; sleep 1; done
+check "j16b ...gone soon after its grace, with no request" is "$(salts)" 0
+refresh "$RT" "$C1"; take_tokens
+stop_serve
+sleep 4
+check "j16c one left by a serve that stopped" is "$(salts)" 1
+serve "$DATA" ANCHORBOLT_TEST_OAUTH_GRACE_SEC=3 --
+for _ in $(seq 5); do [ "$(salts)" = 0 ] && break; sleep 1; done
+check "j16d ...is gone when the next one starts" is "$(salts)" 0
+STAT=$(stat -c '%i %y' "$OAUTH")
+sleep 32
+check "j16e ...and an idle serve does not write the file" is "$(stat -c '%i %y' "$OAUTH")" "$STAT"
 
 if [ "$(id -u)" != 0 ]; then
     consent "$T/root" root "$C1" "$CB" read; take_code
@@ -892,11 +943,15 @@ if [ "$(id -u)" != 0 ]; then
     chmod 500 "$DATA/state"
     refresh "$OLD" "$C1"
     check "j5 an old refresh token when nothing can be saved: 500" is "$CODE" 500
-    check "j5b ...the grant is over all the same" eval 'stored "$GRANT" && mcp_dead "$AT"'
     mark_log
+    check "j5b ...the grant is over all the same" eval 'stored "$GRANT" && mcp_dead "$AT"'
     for i in $(seq 30); do mcp_dead "$AT" || result FAIL "j5d: $CODE"; done
-    N=$(tail -n +"$((LOG0 + 1))" "$T/serve.log" | grep -c "cannot write")
-    check "j5d ...30 calls with its token try to save it a few times only ($N)" [ "$N" -le 2 ]
+    tries() { tail -n +"$((LOG0 + 1))" "$T/serve.log" | grep -c "cannot write"; }
+    N=$(tries)
+    check "j5d ...31 calls with its token try to save it a few times only ($N)" [ "$N" -le 2 ]
+    # None = serve itself had tried a moment before; then the next try is 5 s later.
+    [ "$N" -gt 0 ] || { sleep 6; mcp_dead "$AT"; N=$(tries); }
+    check "j5e ...but they do try" [ "$N" -gt 0 ]
     chmod 700 "$DATA/state"
     refresh "$RT" "$C1"
     check "j5c ...for its newest refresh token too, and leaves the file" eval \
@@ -934,14 +989,19 @@ wait "$CURL"
 
 # approve, with this script in the place of serve.
 NOW=$(date +%s)
-jq -n --argjson t "$NOW" '[["ap-1", "_reset"], ["ap-2", "reset"], ["ap-3", "re\u202eset"], ["ap-4", "re\\u202eset"]] |
+jq -n --argjson t "$NOW" '[["ap-1", "_reset"], ["ap-2", "reset"], ["ap-3", "re\u202eset"], ["ap-4", "re\\u202eset"],
+        ["ap-5", "\ud834\udd73\ud82f\udca0\ud80d\udc30\ufffe\ufdd0"], ["ap-6", ("a" * 250 + "x")], ["ap-7", ("a" * 250 + "y")]] |
     map({(.[0]): {action:"call", tool:.[1], app:"alpha", requestedBy:"root", status:"pending", created:$t, expires:($t+900)}}) | add' \
     > "$DATA/state/approvals.json"
 "$SBIN" approvals list --data "$DATA" > "$T/list"
 row() { grep "^$1 " "$T/list" | grep -qF -- " alpha                    call $2 "; }
 check "j8c approvals list shows a tool's name exactly: _reset, reset" eval 'row ap-1 _reset && row ap-2 reset'
 check "j8d ...what cannot be seen as an escape, a backslash doubled" eval \
-    'row ap-3 "\"re\\u202eset\"" && row ap-4 "\"re\\\\u202eset\""'
+    'row ap-3 "\"re\\u202eset\"" && row ap-4 "\"re\\\\u202eset\"" &&
+     row ap-5 "\"\\U0001d173\\U0001bca0\\U00013430\\ufffe\\ufdd0\""'
+long() { printf '%s... (251 bytes, sha256 %.16s)' "$(printf 'a%.0s' $(seq 200))" "$(printf 'a%.0s' $(seq 250) | cat - <(printf %s "$1") | sha256sum)"; }
+check "j8e ...and two long names that differ at the end only do not look the same" eval \
+    'row ap-6 "$(long x)" && row ap-7 "$(long y)" && [ "$(long x)" != "$(long y)" ]'
 approval() {  # $1 = status, $2 = more fields
     jq -n --arg s "$1" --argjson t "$NOW" --argjson more "$2" '{"ap-000001": ({action:"call", tool:"x\u001b[2Ky", app:"al\npha",
         requestedBy:"root", requestedVia:"", status:$s, created:$t, expires:($t+900)} + $more)}' > "$DATA/state/approvals.json"
