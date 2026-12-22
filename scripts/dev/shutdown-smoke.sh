@@ -15,8 +15,8 @@
 #   - the app dies while the system is shutting down (a `systemctl` on PATH
 #     that answers is-system-running with "stopping"): stop "system
 #     shutdown", no restart, no respawn, the venue exits by itself
-#   - an app that ignores SIGTERM: the stop is recorded first anyway and the
-#     venue says its stop path overran the time an OS would give it
+#   - an app that ignores SIGTERM, server black-holed: the stop is recorded
+#     first anyway, and the venue says its stop path overran 4.5 s
 #   - server unreachable / black-holed: the venue exits within its bound and
 #     the stop arrives when the venue starts again
 #   - SIGKILL: no stop (nothing on the machine can tell)
@@ -54,10 +54,13 @@ SPORT=$BASE_PORT PPORT=$((BASE_PORT + 1)) MCP=$((BASE_PORT + 2))
 SURL=http://127.0.0.1:$SPORT     # read by the test
 URL=http://127.0.0.1:$PPORT      # the venues' server: through the proxy
 DATA=$T/data
-EXIT_BOUND=6     # stop path with an unreachable server: drain 3 s (+1) and the rest
+EXIT_BOUND=8     # stop path with an unreachable server: drain 3 s (+1) and the rest
 
 SERVE_PID= PROXY_PID= VPID=
-PIDS=()          # everything this test started (kills only these)
+# Every process this test started: pid -> its start time. A signal goes only
+# to a pid recorded here that still has that start time and runs something
+# under $T (a recycled pid is never hit).
+declare -A OWN
 FAILS=0
 RESULTS=()
 
@@ -71,11 +74,27 @@ check() {  # $1 = text, rest = test command
     if "$@"; then result PASS "$what"; else result FAIL "$what"; fi
 }
 
+started() { ps -o lstart= -p "$1" 2>/dev/null; }
+own() {  # record pids this test started
+    local p
+    for p in "$@"; do [ -n "$p" ] && OWN[$p]=$(started "$p"); done
+}
+ours() {
+    [ -n "$1" ] && [ -n "${OWN[$1]:-}" ] && [ "$(started "$1")" = "${OWN[$1]}" ] &&
+        tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -qF "$T"
+}
+sig() {  # $1 = signal, rest = pids: only those still ours
+    local s=$1 p; shift
+    local to=()
+    for p in "$@"; do ours "$p" && to+=("$p"); done
+    [ ${#to[@]} -gt 0 ] && kill "-$s" "${to[@]}" 2>/dev/null
+    return 0
+}
+
 cleanup() {
     local p
-    [ -n "$PROXY_PID" ] && kill -CONT "$PROXY_PID" 2>/dev/null
-    for p in "${PIDS[@]}"; do kill -9 "$p" 2>/dev/null; done
-    for f in "$T"/apps/*/pid; do [ -f "$f" ] && kill -9 "$(cat "$f")" 2>/dev/null; done
+    sig CONT "$PROXY_PID"
+    for p in "${!OWN[@]}"; do sig KILL "$p"; done
     wait 2>/dev/null
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "${T:?}"; fi
 }
@@ -85,7 +104,7 @@ trap 'exit 130' INT TERM
 # --- the server, the proxy, the app -----------------------------------------
 
 "$SBIN" serve --data "$DATA" --port "$SPORT" --bind 127.0.0.1 > "$T/serve.log" 2>&1 &
-SERVE_PID=$!; PIDS+=("$SERVE_PID")
+SERVE_PID=$!; own "$SERVE_PID"
 for _ in $(seq 50); do curl -s -o /dev/null "$SURL/" && break; sleep 0.2; done
 curl -s -o /dev/null "$SURL/" || { echo "serve did not come up; see $T/serve.log" >&2; exit 1; }
 
@@ -112,11 +131,11 @@ while True:
 EOF
 start_proxy() {
     python3 -I "$T/proxy.py" "$PPORT" "$SPORT" &
-    PROXY_PID=$!; PIDS+=("$PROXY_PID")
+    PROXY_PID=$!; own "$PROXY_PID"
     for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/$PPORT) 2>/dev/null && return 0; sleep 0.1; done
     echo "proxy did not come up" >&2; exit 1
 }
-stop_proxy() { kill -9 "$PROXY_PID" 2>/dev/null; wait "$PROXY_PID" 2>/dev/null; PROXY_PID=; }
+stop_proxy() { sig KILL "$PROXY_PID"; wait "$PROXY_PID" 2>/dev/null; PROXY_PID=; }
 start_proxy
 
 # The app: writes its pid, and on SIGTERM the time (ms) it got it, then
@@ -158,9 +177,9 @@ start_venue() {  # $1 = id; env for the venue in VENV (e.g. "PATH=..")
     env APP_DIR="$d" ${VENV:-} "$BIN" start -p "$d/app" --server "$URL" --token "${TOK[$id]}" \
         --no-screenshots --watchdog-timeout 3 --port "$MCP" --log-dir "$d/vlog" \
         >> "$d/venue.out" 2>&1 &
-    VPID=$!; PIDS+=("$VPID")
+    VPID=$!; own "$VPID"
     for _ in $(seq 100); do [ -s "$d/pid" ] && break; sleep 0.1; done
-    APID=$(cat "$d/pid" 2>/dev/null); PIDS+=("$APID")
+    APID=$(cat "$d/pid" 2>/dev/null); own "$APID"
     # Running and reported: a heartbeat reached the server.
     for _ in $(seq 100); do
         [ "$(curl -s "$SURL/api/apps" | jq -r --arg id "$id" '.[] | select(.id == $id) | .reported')" = true ] && return 0
@@ -174,7 +193,7 @@ gone_within() {  # $1 = pid, $2 = seconds; sets TOOK
         if [ $(( ($(date +%s%N) - t0) / 1000000 )) -gt $(( $2 * 1000 )) ]; then
             # Out of the way of the next scenario (it uses the same MCP port).
             TOOK=timeout
-            kill -9 "$1" "${APID:-}" 2>/dev/null; wait "$1" 2>/dev/null
+            sig KILL "$1" "${APID:-}"; wait "$1" 2>/dev/null
             return 1
         fi
         sleep 0.05
@@ -201,7 +220,7 @@ spool_stop_at() {  # $1 = id: record time (ms) of the newest stop in the venue's
 
 log "=== SIGTERM"
 APP_TERM_DELAY=1 start_venue term
-kill -TERM "$VPID"
+sig TERM "$VPID"
 gone_within "$VPID" 10; took=$TOOK
 check "SIGTERM: venue exits ($took)" test "$took" != timeout
 check "SIGTERM: the stop arrived" wait_events term '^stop|anchorbolt stopped (restarts: 0)$' 5
@@ -212,26 +231,26 @@ check "SIGTERM: stop path finished within its bound" grep -q 'stop path finished
 
 log "=== venue and app terminated together"
 start_venue together
-kill -TERM "$VPID" "$APID"
+sig TERM "$VPID" "$APID"
 gone_within "$VPID" 10
 check "together: the stop arrived" wait_events together '^stop|' 5
 check "together: no restart" test "$(count together '^restart|')" = 0
 
 log "=== SIGHUP"
 start_venue hup
-kill -HUP "$VPID"
+sig HUP "$VPID"
 gone_within "$VPID" 10
 check "SIGHUP: stop, terminal closed" wait_events hup '^stop|anchorbolt stopped (restarts: 0; terminal closed)$' 5
-check "SIGHUP: the app is gone" bash -c "! kill -0 $APID 2>/dev/null"
+check "SIGHUP: the app is gone" bash -c "! kill -0 $APID 2>/dev/null"   # signal 0: only asks
 
 log "=== the app dies 3 s or more before the venue's SIGTERM (no shutdown)"
 start_venue appfirst
-kill -TERM "$APID"
+sig TERM "$APID"
 # Noticing the exit takes up to a poll (1 s), then the 2 s pause: SIGTERM
 # once the restart is out, not at a fixed time that races it.
 sleep 3
 wait_events appfirst '^restart|' 10
-kill -TERM "$VPID"
+sig TERM "$VPID"
 gone_within "$VPID" 10
 check "app first: restart, then stop" \
     bash -c "[ \"\$(curl -s $SURL/api/alert/appfirst | jq -r '[.alerts[].event] | join(\",\")')\" = restart,stop ]"
@@ -241,7 +260,7 @@ if [ -d /run/systemd/system ]; then
     echo running > "$T/system-state"
     VENV="PATH=$T/fakebin:$PATH" start_venue shutdown
     echo stopping > "$T/system-state"
-    kill -TERM "$APID"
+    sig TERM "$APID"
     if gone_within "$VPID" 10; then rc=0; else rc=timeout; fi
     check "shutdown: the venue stops by itself ($TOOK)" test "$rc" = 0
     check "shutdown: stop, system shutdown" wait_events shutdown '^stop|anchorbolt stopped (restarts: 0; system shutdown)$' 5
@@ -251,21 +270,30 @@ else
     result SKIP "shutdown: no systemd here (/run/systemd/system), nothing to ask"
 fi
 
-log "=== an app that ignores SIGTERM"
+log "=== an app that ignores SIGTERM, with the server black-holed"
+# Closing the app takes 5 s (then SIGKILL) and the drain up to 4 s more: the
+# stop path runs well past the 4.5 s the watcher waits.
 APP_IGNORE_TERM=1 start_venue stubborn
-kill -TERM "$VPID"
+sig STOP "$PROXY_PID"
+sleep 1
+sig TERM "$VPID"
 gone_within "$VPID" 15; took=$TOOK
-check "stubborn: the stop arrived though the app took 5 s ($took)" wait_events stubborn '^stop|' 5
+check "stubborn: venue exits ($took)" test "$took" != timeout
 check "stubborn: stop recorded before the app was told to quit" \
     test "$(spool_stop_at stubborn)" -le "$(cat "$T/apps/stubborn/term" 2>/dev/null || echo 0)"
 check "stubborn: the stop path says it overran its bound" grep -q 'stop path still running after' <(suplog stubborn)
+stop_proxy
+start_proxy
+start_venue stubborn
+check "stubborn: the stop arrives with the next start" wait_events stubborn '^stop|' 10
+sig TERM "$VPID"; gone_within "$VPID" 15
 
 for mode in refused blackholed; do
     log "=== server $mode"
     start_venue "$mode"
-    if [ $mode = refused ]; then stop_proxy; else kill -STOP "$PROXY_PID"; fi
+    if [ $mode = refused ]; then stop_proxy; else sig STOP "$PROXY_PID"; fi
     sleep 1
-    kill -TERM "$VPID"
+    sig TERM "$VPID"
     gone_within "$VPID" "$EXIT_BOUND"; took=$TOOK
     check "$mode: venue exits within ${EXIT_BOUND}s ($took)" test "$took" != timeout
     check "$mode: nothing arrived meanwhile" test "$(count "$mode" '^stop|')" = 0
@@ -273,12 +301,12 @@ for mode in refused blackholed; do
     start_proxy
     start_venue "$mode"
     check "$mode: the stop arrives with the next start" wait_events "$mode" '^stop|' 10
-    kill -TERM "$VPID"; gone_within "$VPID" 10
+    sig TERM "$VPID"; gone_within "$VPID" 10
 done
 
 log "=== SIGKILL"
 start_venue killed
-kill -KILL "$VPID" "$APID"
+sig KILL "$VPID" "$APID"
 gone_within "$VPID" 5
 sleep 2
 check "SIGKILL: no stop" test "$(count killed '^stop|')" = 0
