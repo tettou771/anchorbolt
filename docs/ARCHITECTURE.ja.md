@@ -146,7 +146,17 @@ venue から報告するもののうち、ログ以外はすべて**記録（rec
 - **読み取り**（ダッシュボード用）：`GET /api/apps`、`/api/thumb/<id>`、`/api/image/<id>/<name>`、`/api/history/<id>`（ハートビートの時系列）、`/api/log/<id>?after=<seq>`、`/api/alert/<id>?after=<seq>`。
 - **コマンドチャンネル**（venue から）：`POST /api/v/<id>/control`（コマンドを取りに来て結果を返す poll）と `POST /api/v/<id>/live`（live のフレーム、枠に入れる）。コマンドチャンネルの節を参照。
 - **コマンドブリッジ**：`POST /api/command/<id>` はアプリ宛てのコマンドを積み、結果が返るまでブロックします。`POST /api/input/<id>` は live 中の入力を積み、すぐに返ります。
-- **ダッシュボード**（`/`）——外部アセットのない、自己完結した1枚の HTML ページ。
+- **ダッシュボード**（`/`）——1枚の HTML ページと、その CSS とスクリプト。すべてこのサーバーから出し、ほかからは何も読みません。ファイルは `server/dashboard/` にあり（`index.html`、`dashboard.css`、`dashboard.js`。`/help/notify` の webhook ガイドは `notify-help.html` と `notify-help.css`）、ビルドがバイナリに埋め込みます（`server/embed-dashboard.cmake`）。だから `anchorbolt-server` は今も横にファイルを要りません。CSS と JS は `/assets/<name>.<hash>.<ext>` で出します。hash はファイルの SHA-256 の先頭 16 桁（hex）です：ブラウザは1年持っていてよく（`Cache-Control: immutable`）、新しいビルドは新しい名前を付けます。ページ自体は `no-cache` です。違う名前、知らない名前は 404 です。どれもログインは要りません：API が 401 を返すと、ページが自分のログインを出します。アップグレードの後、再起動の直前に読み込んだページは、新しいバイナリにもう無いアセットを求めることがあります（404）。再読み込みで直ります。
+
+**ヘッダー。** ダッシュボードと webhook ガイドは、この Content-Security-Policy で出します：
+
+```
+default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:;
+connect-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none';
+form-action 'self'; require-trusted-types-for 'script'
+```
+
+インラインのスクリプトとスタイルは許さず、ファイルにもありません：`<script>` や `<style>` のブロックも、`style="..."` 属性も、`on...=` のハンドラーもありません（スクリプトの `el.style.x = ...` は許されます）。Trusted Types を必須にしているので、文字列が `innerHTML` などの HTML の sink に渡ることはありません：スクリプトは DOM を DOM の呼び出しで組み、カードのマークアップは `index.html` の `<template>` です。画像は、live のフレームが `blob:`、tool console でツールの呼び出しが返した画像が `data:` です（Screenshot ボタンは `data:` の URL をダウンロードのリンクで落とすので、`img-src` には関わりません）。live のフレームはこのサーバーから `fetch()` で来ます（`connect-src 'self'`）。ポリシーと一緒に `Cross-Origin-Opener-Policy: same-origin`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY` を付けます。ほかの返事（JSON、live のストリーム、ダウンロード、CSS と JS、エラー）はすべて `default-src 'none'; frame-ancestors 'none'` です。画像（`image/jpeg`。出している型はこれだけです）は `default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'` です：画像を1つだけタブで開くと、ブラウザ自身のビューアーがインラインのスタイルで自分を整えるので、それを動かすためです（JPEG はスクリプトもスタイルも持ちません）。どの返事にも `X-Content-Type-Options: nosniff` が付きます。OAuth のページは nonce 付きの自分のポリシーを持ちます（「OAuth での接続」を参照）。`scripts/dev/dashboard-smoke.sh` がヘッダーを確かめ、headless Chrome でページをひと通りクリックします。違反の報告が1つもないことが条件です。
 
 ダッシュボードは**ウォール**（アプリごとのライブサムネイル、緑／赤、タブでグループ化）を表示し、クリックすると**詳細ビュー**を表示します：より大きなライブサムネイル、fps／メモリ／カスタムのグラフ、カスタム画像ストリーム、イベント一覧、そして重要度で色分けされ検索可能なログパネル。
 

@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+# A stand-in venue for scripts/dev/dashboard-smoke.sh (docs/PROTOCOL.md): one
+# app that polls for commands (so it counts as reachable), sends heartbeats,
+# thumbnails and a status image, and streams live frames all the time (the
+# server keeps the newest; a dashboard that watches gets them). Runs until
+# killed.
+#
+#   fake-venue.py <server url> <app id> <agent token> <AnchorBolt version>
+import base64
+import json
+import os
+import sys
+import time
+import urllib.request
+
+sys.dont_write_bytecode = True   # no __pycache__ in the repository
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from abwire import frame  # noqa: E402
+
+URL, APP, TOKEN, VER = sys.argv[1:5]
+FRAMES = "application/vnd.anchorbolt.frames"
+# A 64x36 JPEG, one colour.
+JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABALDA4MChAODQ4SERATGCgaGBYWGDEjJR0oOjM9PDkzODdASFxOQERXRTc4UG1RV19iZ2hnPk1x"
+    "eXBkeFxlZ2P/2wBDARESEhgVGC8aGi9jQjhCY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2P/wAAR"
+    "CAAkAEADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEG"
+    "E1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWG"
+    "h4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEB"
+    "AQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYk"
+    "NOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0"
+    "tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwCnRRRXsnkhRRRQAUUUUAFFFFABRRRQAUUU"
+    "UAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAf/2Q==")
+RUN = "smoke-%d" % os.getpid()
+START = time.time()
+
+
+def post(path, body, ctype):
+    req = urllib.request.Request(URL + "/api/v/" + APP + path, data=body, method="POST",
+                                 headers={"Authorization": "Bearer " + TOKEN, "Content-Type": ctype})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            r.read()
+    except Exception as e:  # the server may be stopping; keep going
+        print("fake-venue: %s: %s" % (path, e), file=sys.stderr, flush=True)
+
+
+def ms():
+    return int(time.time() * 1000)
+
+
+seq = 0
+frame_no = 0
+next_records = 0.0
+next_control = 0.0
+while True:
+    now = time.time()
+    if now >= next_control:
+        post("/control", json.dumps({"proto": 0, "version": VER, "run": RUN,
+                                     "uptime": int(now - START), "ack": []}).encode(), "application/json")
+        next_control = now + 0.5
+    if now >= next_records:
+        # A heartbeat, a thumbnail and a status image: two thumbnails a
+        # second apart give the detail view its time slider.
+        items = []
+        for kind, extra, body in (("heartbeat", {"responding": True, "screenshots": True},
+                                   json.dumps({"fps": 60, "frameCount": seq}).encode()),
+                                  ("thumb", {}, JPEG),
+                                  ("image", {"name": "cam"}, JPEG)):
+            seq += 1
+            items.append((dict({"seq": seq, "at": ms(), "kind": kind}, **extra), body))
+        header = {"proto": 0, "version": VER, "spool": RUN, "from": seq - len(items) + 1, "sentAt": ms()}
+        post("/records", frame([(header, b"")] + items), FRAMES)
+        next_records = now + 1.5
+    frame_no += 1
+    post("/live", frame([({"proto": 0, "version": VER, "run": RUN, "uptime": int(now - START), "ack": []}, b""),
+                         ({"frame": frame_no, "at": ms(), "step": 0,
+                           "window": {"width": 64, "height": 36, "dpiScale": 1}}, JPEG)]), FRAMES)
+    time.sleep(0.15)

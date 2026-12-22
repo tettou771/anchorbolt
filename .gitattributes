@@ -1,5 +1,10 @@
-# Checked byte for byte (noble-pqc.js by its .sha256) or generated: no CRLF on
-# Windows checkouts. Nothing else is normalised here.
+# Checked byte for byte (noble-pqc.js by its .sha256), generated, or embedded
+# in the server binary with a content hash in its URL (the dashboard's files,
+# server/embed-dashboard.cmake): no CRLF on Windows checkouts, the same bytes
+# on every platform. Nothing else is normalised here.
 /server/dashboard/noble-pqc.js         text eol=lf
 /server/dashboard/noble-pqc.js.sha256  text eol=lf
 /scripts/dev/e2e/*.json                text eol=lf
+/server/dashboard/*.html               text eol=lf
+/server/dashboard/*.css                text eol=lf
+/server/dashboard/dashboard.js         text eol=lf

@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AnchorBolt</title>
+<link rel="stylesheet" href="{{asset:dashboard.css}}">
+</head>
+<body>
+<header>
+  <h1>AnchorBolt</h1>
+  <span class="sub" id="summary"></span>
+  <span class="flex1"></span>
+  <span class="sub" id="who"></span>
+  <button id="addDevice" hidden title="get a 6-digit code to sign in as yourself on another device (valid 10 min, single use)">Login code</button>
+  <button id="shareBadge" hidden title="you opened a share link — your own login is untouched; click to return to it">shared view &times;</button>
+  <button id="apprBtn" hidden title="queued AI calls awaiting approval">approvals <b id="apprN"></b></button>
+  <button id="gearBtn" hidden title="settings">&#9881;</button>
+  <button id="logoutBtn" hidden>logout</button>
+</header>
+<div id="apprPanel" hidden></div>
+<div id="tenantWrap" class="boxWrap" hidden>
+  <div class="boxHead"><span class="glabel">about this server</span>
+    <button class="miniBtn" id="tenantEdit" hidden>Edit</button></div>
+  <div id="tenantText" class="descText"></div>
+  <div id="tenantMeta" class="descMeta"></div>
+  <div id="tenantForm" class="descForm" hidden>
+    <textarea id="tenantInput" maxlength="2000"></textarea>
+    <div class="descNote">Viewers can read this too. No passwords.</div>
+    <div class="descRow"><button class="miniBtn" id="tenantSave">Save</button>
+      <button class="miniBtn" id="tenantCancel">Cancel</button>
+      <span class="rdNote" id="tenantCount"></span><span class="descErr" id="tenantErr"></span></div>
+  </div>
+</div>
+<div id="tabs" hidden></div>
+<div id="grid"></div>
+<div id="empty" hidden>no apps have reported yet &mdash; run
+  <code>anchorbolt start &lt;app&gt; --server &lt;this url&gt;</code></div>
+
+<div id="login" hidden>
+  <div id="loginBox">
+    <h2>AnchorBolt</h2>
+    <input id="loginTok" type="password" placeholder="operator token or 6-digit code" autocomplete="off">
+    <button id="loginBtn">Sign in</button>
+    <div id="loginErr"></div>
+  </div>
+</div>
+
+<div id="settings" hidden>
+  <div id="sPanel">
+    <div class="sHead">
+      <h2>Settings</h2>
+      <div class="sTabs">
+        <button class="sTab active" data-pane="pApps">Apps</button>
+        <button class="sTab" data-pane="pOps">Operators</button>
+        <button class="sTab" data-pane="pNotify">Notify</button>
+        <button class="sTab" data-pane="pAi">AI clients</button>
+      </div>
+      <span class="flex1"></span>
+      <button class="sClose" id="sClose" title="close">&times;</button>
+    </div>
+
+    <div id="pApps" class="sPane">
+      <table class="sTable">
+        <colgroup><col class="w40"><col class="w18"><col class="w12"><col></colgroup>
+        <thead><tr><th>app</th><th>group</th><th>token</th><th></th></tr></thead>
+        <tbody id="sApps"></tbody>
+        <tfoot><tr>
+          <td><input class="w70" id="sPairApp" placeholder="app-id for a new pairing code"><button
+            class="sBtn ml6" id="sPairBtn">Create</button></td>
+          <td></td><td></td><td></td>
+        </tr></tfoot>
+      </table>
+      <div class="sNote">A pairing code lets an app's machine run
+        <code>anchorbolt start --pair &lt;code&gt;</code> to fetch its token — no
+        <code>tc-...</code> string is copied by hand.</div>
+      <div class="sReveal" id="sPairOut" hidden></div>
+    </div>
+
+    <div id="pOps" class="sPane" hidden>
+      <table class="sTable">
+        <colgroup><col class="w20"><col class="w13"><col class="w31"><col class="w14"><col></colgroup>
+        <thead><tr><th>name</th><th>role</th><th>scope</th><th>created</th><th></th></tr></thead>
+        <tbody id="sOps"></tbody>
+        <tfoot><tr>
+          <td><input class="w92" id="sOpName" placeholder="new operator name"></td>
+          <td><select class="w96" id="sOpRole"><option value="viewer">viewer</option><option value="operator">operator</option><option value="admin">admin</option></select></td>
+          <td><input class="w62" id="sOpScope" placeholder="scope — blank = all"><button
+            class="sBtn ml6" id="sOpAdd">Create</button></td>
+          <td></td><td></td>
+        </tr></tfoot>
+      </table>
+      <div class="sNote">Creating an operator under a name that exists replaces them: the old token
+        stops working and the AI clients they connected are disconnected.</div>
+      <div class="sReveal" id="sOpToken" hidden></div>
+
+      <h4 class="sSub">Share links &mdash; read-only, no login</h4>
+      <table class="sTable">
+        <colgroup><col class="w46"><col class="w22"><col class="w16"><col></colgroup>
+        <thead><tr><th>scope</th><th>expires</th><th>created</th><th></th></tr></thead>
+        <tbody id="sShares"></tbody>
+        <tfoot><tr>
+          <td><input class="w92" id="sShareScope" placeholder="scope — blank = all"></td>
+          <td><input class="w55" id="sShareDays" type="number" min="0" placeholder="days (0 = never)"><button
+            class="sBtn ml6" id="sShareAdd">Create</button></td>
+          <td></td><td></td>
+        </tr></tfoot>
+      </table>
+      <div class="sReveal" id="sShareOut" hidden></div>
+    </div>
+
+    <div id="pNotify" class="sPane" hidden>
+      <table class="sTable">
+        <colgroup><col class="w13"><col class="w41"><col class="w15"><col class="w15"><col></colgroup>
+        <thead><tr><th>preset</th><th>webhook url</th><th>events</th><th>scope</th><th></th></tr></thead>
+        <tbody id="sSinks"></tbody>
+      </table>
+      <div class="sRow">
+        <button class="sBtn" id="sSinkAdd">Add</button>
+        <button class="sBtn" id="sSinkSave" hidden>Save all</button>
+        <span class="flex1"></span>
+        <a class="sHelpLink" href="/help/notify" target="_blank" rel="noopener">How to get a webhook URL &nearr;</a>
+      </div>
+      <div class="sNote">Fleet-wide notifications, one place for every app.
+        <b>events</b>: comma list of restart, up, down, update, stop, alert,
+        approval, offline, online, remote-desktop (an ID changed), description — blank = all. <b>scope</b>: groups /
+        <code>app:&lt;id&gt;</code> like operator scope — blank = every app.
+        An app's own <code>sinks</code> config keeps working independently.</div>
+      <div class="sReveal" id="sSinkOut" hidden></div>
+    </div>
+
+    <div id="pAi" class="sPane" hidden>
+      <table class="sTable">
+        <colgroup><col class="w28"><col class="w22"><col class="w14"><col class="w12"><col class="w9"><col class="w9"><col></colgroup>
+        <thead><tr><th>client</th><th>goes to</th><th>operator</th><th>access</th><th>added</th><th>used</th><th></th></tr></thead>
+        <tbody id="sAi"></tbody>
+      </table>
+      <div class="sNote">AI clients that signed in to this server's MCP endpoint from a browser.
+        A client chose its own name. Revoke stops its tokens at once.</div>
+      <div class="sNote" id="sAiHow" hidden>To connect one, give it this URL and sign in when the browser opens, e.g.
+        <code id="sAiCmd"></code></div>
+      <div class="sNote" id="sAiOpen" hidden>This server is in open mode: no operator exists, so its
+        MCP endpoint asks nobody to sign in, and there is nothing to connect from a browser. Create an
+        operator (Operators tab) to have one.</div>
+      <div class="sNote" id="sAiNo" hidden>Connecting from a browser needs https on this server
+        (or http on localhost). Until then an AI client uses an operator token in its
+        <code>Authorization</code> header.</div>
+    </div>
+  </div>
+</div>
+
+<div id="detail" hidden>
+  <div id="dPanel">
+    <div class="dhead">
+      <div class="dTitleRow">
+        <span class="dot" id="dDot"></span>
+        <span id="dGroup" class="gbadge" hidden></span>
+        <h2 id="dTitle"></h2>
+        <button id="dClose" title="close">&times;</button>
+      </div>
+      <div class="dBtnRow" id="dBtns" hidden>
+        <button id="dShot" title="grab a screenshot now and download it">Screenshot</button>
+        <button id="dLiveBtn" title="live view + remote control">Live</button>
+        <button id="dUpdate" title="git pull + build + restart on the venue machine">Update</button>
+        <button id="dRollback" title="restore the previous binary">Roll back</button>
+        <button id="dRestart">Restart</button>
+        <button id="dReboot" title="reboot the venue machine; the app comes back through autostart">Reboot machine</button>
+      </div>
+      <div id="dRebootAsk" hidden>
+        <span id="dRebootText"></span>
+        <button id="dRebootGo">Reboot now</button>
+        <button id="dRebootNo">Cancel</button>
+      </div>
+      <div class="dStatusRow"><span class="stats" id="dStats"></span></div>
+      <div class="dStatusRow"><span class="stats" id="dMcp"></span></div>
+      <div class="dStatusRow" id="dMcpHint" hidden><span class="stats">no health reply; logs and restart only. A TrussC ≥ 0.8 app answers health when <code>TRUSSC_MCP_PORT</code> is set; for screenshots and status add <code>mcp::setToolLevel(ReadOnly)</code> in setup()</span></div>
+    </div>
+    <div class="dbody">
+      <div id="dLiveWrap" hidden>
+        <div id="dLiveBar">
+          <span class="glabel">live view</span>
+          <span id="dLiveModes" hidden title="one live mode per app, for everyone watching: the last pick wins">
+            <button data-mode="speed" title="Speed: smooth motion. Up to 30 fps (the app's own fps if lower), at most 1280 px; width and quality go down first on a slow link">Speed</button><button data-mode="balanced" title="Balanced (default): up to 1920 px; on a slow link the frame rate goes down to 10 fps before the width does">Balanced</button><button data-mode="detail" title="Detail: the app's window at its own size, quality 80; the frame rate is what the link carries">Detail</button>
+          </span>
+          <span id="dLiveModeBy" hidden></span>
+          <label id="dCtlToggle" hidden><input type="checkbox" id="dCtl"> control</label>
+          <span id="dLiveStatus">waiting for stream...</span>
+          <button id="dLiveExpand" title="show the live view over the whole window (Esc returns)">expand</button>
+          <button id="dLiveFull" title="fill the screen (wall monitor, projector)" hidden>fullscreen</button>
+          <button id="dLiveClose">close</button>
+        </div>
+        <div id="dLiveStage"><img id="dLiveImg" alt="" draggable="false" tabindex="0"><img id="dLiveCrop" alt="" hidden><div id="dLivePaused" hidden></div><div id="dLiveWait" hidden>waiting for the app - click again in a moment</div></div>
+      </div>
+      <div id="dThumbWrap"><img hidden></div>
+      <div id="dScrubWrap" hidden>
+        <button id="dScrubPlay" title="play a timelapse of the day">&#9654;</button>
+        <input id="dScrub" type="range" min="0" max="0" value="0">
+        <span id="dScrubTime">live</span>
+      </div>
+      <div id="dDescWrap" class="boxWrap" hidden>
+        <div class="boxHead"><span class="glabel">description</span>
+          <button class="miniBtn" id="dDescEdit" hidden>Edit</button></div>
+        <div id="dDescText" class="descText"></div>
+        <div id="dDescForm" class="descForm" hidden>
+          <textarea id="dDescInput" maxlength="2000"></textarea>
+          <div class="descNote">Viewers can read this too. No passwords.</div>
+          <div class="descRow"><button class="miniBtn" id="dDescSave">Save</button>
+            <button class="miniBtn" id="dDescCancel">Cancel</button>
+            <span class="rdNote" id="dDescCount"></span><span class="descErr" id="dDescErr"></span></div>
+        </div>
+      </div>
+      <div id="dRdWrap" class="boxWrap" hidden>
+        <div class="boxHead"><span class="glabel">remote desktop</span></div>
+        <div id="dRd"></div>
+        <div class="rdTip">If the tool asks for a password when it normally does not, don't connect: check the ID with someone at the venue first.</div>
+      </div>
+      <div id="dValues"></div>
+      <div id="dEvWrap" hidden>
+        <div id="dEvHead">
+          <span class="glabel">events</span>
+          <button id="dAckBtn" title="clear the event list and the wall badge (the on-disk log is kept)">Clear</button>
+        </div>
+        <div id="dEvents"></div>
+      </div>
+      <div id="dGraphs"></div>
+      <div id="dImages"></div>
+      <div id="dLogWrap">
+        <div id="dLogHead">
+          <span class="glabel">log</span>
+          <select id="dLogDate" title="view a past day"><option value="">live</option></select>
+          <input id="dLogFilter" type="text" placeholder="filter...">
+          <button id="dLogErr" title="show only ERROR / FATAL lines">errors</button>
+          <select id="dLogDl" title="download logs as a text file">
+            <option value="">⬇ download…</option>
+            <option value="today">today</option>
+            <option value="month">last 30 days</option>
+            <option value="all">everything</option>
+          </select>
+        </div>
+        <div id="dLog"><div class="empty">no log lines yet</div></div>
+      </div>
+      <div id="dConsole">
+        <div class="row">
+          <select id="dTool"><option value="">loading tools...</option></select>
+          <input id="dArgs" type="text" placeholder='args JSON, e.g. {"width": 256}'>
+          <button id="dRun">Run</button>
+        </div>
+        <pre id="dResult"></pre>
+      </div>
+    </div>
+  </div>
+</div>
+
+<template id="cardTpl">
+    <div class="thumbWrap"><span class="none">no thumbnail</span><img hidden>
+      <div class="offlay" hidden><span class="who"></span></div></div>
+    <div class="meta">
+      <span class="name"><span class="dot"></span><span class="gbadge" hidden></span><span class="label"></span><span class="abadge" hidden></span></span>
+      <span class="stats"></span>
+    </div></template>
+<script src="{{asset:dashboard.js}}"></script>
+</body>
+</html>
