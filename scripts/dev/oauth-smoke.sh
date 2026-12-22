@@ -12,7 +12,8 @@
 #   d. tokens: PKCE, single-use codes, refresh rotation with its grace, reuse
 #      ends the grant, expiry, revocation, hashes only on disk
 #   e. an access token is good on /mcp only: not in a cookie, not on
-#      /api/login, not for approvals; role and scope follow the operator
+#      /api/login, not for approvals; role and scope follow the operator; an
+#      unknown tool is answered as one
 #   f. seeing and ending access: /api/ai-clients, the CLI, a revoked operator,
 #      a new one with the same name, an unreadable oauth.json
 #   g/h. limits (shortened), --public-url, --auto-approve, open mode
@@ -23,7 +24,8 @@
 #   j. an old refresh token after thousands of refreshes, a made-up one; saves
 #      that fail; a reuse seen while nothing can be saved still ends the grant;
 #      names in the log and the CLI; a wrong --data; lock files; many
-#      refreshes of one token inside its grace; the cap of the access tokens
+#      refreshes of one token inside its grace; the cap of the access tokens;
+#      no agent token for an invalid app id
 #
 #   scripts/dev/oauth-smoke.sh [path to anchorbolt-server binary]
 #
@@ -379,6 +381,12 @@ req -H "Cookie: abtoken=$AT" -X POST "$URL/api/my/login-code"
 check "e7 no login code for it" is "$CODE" 401
 mcp "$AT" "$LISTAPPS"
 check "e8 the operator's scope: alpha, not beta" eval 'body_has alpha && ! body_has beta'
+mcp "$AT" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}'
+check "e8b an unknown tool is named, not taken for a bad app" \
+    is "$(j '[.error.code, .error.message] | tojson')" "[-32602,\"unknown tool 'no_such_tool' (see tools/list)\"]"
+mcp "$AT" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tail_logs","arguments":{}}}'
+check "e8c a known tool without an app still says so" \
+    eval 'is "$(j .result.isError)" true && body_has "missing or invalid '"'app'"' (see list_apps)"'
 curl -s -o "$T/restart" -H "Authorization: Bearer $AT" -H 'Content-Type: application/json' -d "$RESTART" "$URL/mcp" &
 CURL=$!
 sleep 1
@@ -1053,6 +1061,9 @@ rm -f "$DATA/operators.lock"
 ln -s "$T/elsewhere" "$DATA/operators.lock"
 "$SBIN" token renew root --data "$DATA" > "$T/out" 2>&1; RC=$?
 check "j10c a symbolic link is not followed" eval 'is "$RC" 1 && grep -q "symbolic link" "$T/out" && [ ! -e "$T/elsewhere" ]'
+"$SBIN" token agent new 'bad id' --data "$T/data4" > "$T/out" 2>&1; RC=$?
+check "j11 token agent new refuses an id the server would not take" \
+    eval 'is "$RC" 1 && grep -qF "invalid app id '"'bad id'"'" "$T/out" && ! grep -q "tc-" "$T/out"'
 
 echo
 echo "summary:"
