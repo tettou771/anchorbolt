@@ -8635,8 +8635,10 @@ int cmdServe(const vector<string>& args) {
 
     // Persist the app registry every ~30s (and once at shutdown, below) so
     // offline cards + hidden flags survive a restart without per-heartbeat I/O.
+    // The OAuth registry is tidied with it, and at startup.
     thread registrar([dataDir]() {
         while (!g_stop) {
+            oauth::tidy(dataDir.string());
             for (int i = 0; i < 300 && !g_stop; ++i)
                 this_thread::sleep_for(chrono::milliseconds(100));
             flushAppRegistry(dataDir);

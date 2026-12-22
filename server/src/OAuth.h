@@ -24,8 +24,8 @@ struct Response;
 //   state/oauth.json   {clients: {client-id: {name, redirect_uris, created, idleSince}},
 //                       grants:  {grant-id: {client, clientName, redirectHost,
 //                                 operator, operatorId, access, created, lastUsed,
-//                                 accessTokens: {hash: expires},
-//                                 refreshTokens: {hash: {expires, used?}}}}}
+//                                 accessTokens: {hash: {expires, n}},   (n: order of issue)
+//                                 refreshTokens: {hash: {expires, used?, salt?}}}}}
 //
 // Access tokens (oa-...) and refresh tokens (or-...) are stored as SHA-256
 // hashes only. Authorization codes live in memory. An access token is good on
@@ -60,6 +60,11 @@ void challenge(const httplib::Request& req, httplib::Response& res, bool tokenPr
 // capped at what the grant allows, `via` set to the client's name. nullopt =
 // invalid, expired or revoked.
 std::optional<token::Operator> verifyAccess(const std::string& dataDir, const std::string& tok);
+
+// Take what is over out of the registry, such as replaced tokens past their grace.
+// serve calls it when it starts and every half minute, always from the same
+// thread. It writes only when there is something to take out.
+void tidy(const std::string& dataDir);
 
 // Connected AI clients [{id, client, redirectHost, operator, access, created,
 // lastUsed}]. False when the registry cannot be read.

@@ -49,6 +49,7 @@ constexpr auto   kRegisterWindow  = chrono::minutes(10);
 constexpr int64_t kLastUsedEverySec = 60;   // how often lastUsed is written
 constexpr int64_t kNoteRetrySec     = 5;    // after a write that failed
 constexpr int64_t kUsedCodeKeepSec  = 600;  // a used code is remembered to catch its reuse
+constexpr int64_t kClockUnset       = 1796083200;   // 2026-12-01; no registry is older than this
 
 // A limit that a test may lower, never raise.
 int64_t limitOf(const char* env, int64_t normal) {
@@ -70,6 +71,11 @@ oauth::Options g_opt;
 mutex g_mutex;
 
 int64_t nowSec() { return (int64_t)time(nullptr); }
+
+// For what is in memory only: it does not follow a clock that is set.
+int64_t steadySec() {
+    return chrono::duration_cast<chrono::seconds>(chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 string lower(string s) {
     for (char& c : s) c = (char)tolower((unsigned char)c);
@@ -287,8 +293,34 @@ bool grantExpired(const Json& g, int64_t now) {
     for (auto& t : jsafe::object(g, "refreshTokens"))
         if (!t.contains("used") && now < jsafe::i64(t, "expires")) return false;
     for (auto& t : jsafe::object(g, "accessTokens"))
-        if (t.is_number() && now < t.get<double>()) return false;
+        if (now < jsafe::i64(t, "expires")) return false;
     return true;
+}
+
+// Bring the times of a registry that lie in the future (the clock was ahead when
+// they were written, and has been set back) to the latest that `now` allows.
+// Returns true when something changed.
+bool clampTimes(Json& reg, int64_t now) {
+    // A machine without a clock battery starts in the past until it has asked the
+    // network. Clamped to that, every login would be over a moment later.
+    if (now < kClockUnset) return false;
+    bool changed = false;
+    auto clamp = [&](Json& j, const char* key, int64_t latest) {
+        if (jsafe::i64(j, key) <= latest) return;
+        j[key] = latest;
+        changed = true;
+    };
+    for (auto& c : reg["clients"])
+        for (const char* key : {"created", "idleSince"}) clamp(c, key, now);
+    for (auto& g : reg["grants"]) {
+        for (const char* key : {"created", "lastUsed"}) clamp(g, key, now);
+        for (auto& t : g["accessTokens"]) clamp(t, "expires", now + accessTtl());
+        for (auto& t : g["refreshTokens"]) {
+            clamp(t, "expires", now + refreshTtl());
+            clamp(t, "used", now);
+        }
+    }
+    return changed;
 }
 
 // Drop what is dead: expired tokens, grants that are over or whose operator is
@@ -307,11 +339,9 @@ bool prune(const string& dataDir, Json& reg, const string& keepClient = "") {
             if (!g.contains(key) || !g[key].is_object()) g[key] = Json::object();
             Json& m = g[key];
             for (auto t = m.begin(); t != m.end();) {
-                double exp = t->is_object() ? jsafe::num(*t, "expires")
-                             : t->is_number() ? t->get<double>() : 0;
                 // A replaced refresh token is known by its MAC once its grace is over.
-                bool replaced = t->is_object() && t->contains("used");
-                if (replaced ? !inGrace(*t, now) : now >= exp) { t = m.erase(t); changed = true; }
+                bool replaced = t->contains("used");
+                if (replaced ? !inGrace(*t, now) : now >= jsafe::i64(*t, "expires")) { t = m.erase(t); changed = true; }
                 else ++t;
             }
         }
@@ -328,6 +358,7 @@ bool prune(const string& dataDir, Json& reg, const string& keepClient = "") {
             ++it;
         }
     }
+    changed = clampTimes(reg, now) || changed;
     vector<pair<int64_t, string>> idle;
     for (auto it = clients.begin(); it != clients.end();) {
         if (inUse.count(it.key())) { ++it; continue; }
@@ -423,8 +454,8 @@ Stored update(const string& dataDir, F change, const string& keepClient = "", bo
 // not with every request.
 template <class F>
 void updateNote(const string& dataDir, F change) {
-    static atomic<int64_t> quietUntil{0};   // steady clock, seconds
-    int64_t now = chrono::duration_cast<chrono::seconds>(chrono::steady_clock::now().time_since_epoch()).count();
+    static atomic<int64_t> quietUntil{0};   // steadySec
+    int64_t now = steadySec();
     int64_t until = quietUntil;
     if (now < until) return;
     // Only one of the requests that come at once tries.
@@ -439,7 +470,7 @@ void updateNote(const string& dataDir, F change) {
 struct Code {
     string clientId, redirectUri, challenge;
     string operatorName, operatorId, access;
-    int64_t expires = 0;
+    int64_t expires = 0;        // steadySec
     int64_t seq = 0;            // later codes have a higher one
     bool used = false;
     bool reused = false;        // someone came with it a second time
@@ -962,7 +993,7 @@ void handleConsent(const httplib::Request& req, httplib::Response& res, const ht
     string code = "ac-" + secret::mint();
     {
         lock_guard<mutex> lock(g_mutex);
-        int64_t now = nowSec();
+        int64_t now = steadySec();
         for (auto it = g_codes.begin(); it != g_codes.end();)
             it = now >= it->second.expires + kUsedCodeKeepSec ? g_codes.erase(it) : next(it);
         // A cap for each operator, so nobody can use up the codes of others.
@@ -1079,19 +1110,16 @@ string currentRefresh(const string& grantId, Json& g, const string& tok) {
 // A new access token in grant `g`, and the reply of the token endpoint.
 Json issueTokens(Json& g, const string& refreshToken) {
     Json& tokens = g["accessTokens"];
-    // The order of issue is the order of the expiry times: a fraction of a
-    // second keeps those of one second apart.
-    double expires = (double)(nowSec() + accessTtl());
-    for (auto& t : tokens)
-        if (t.is_number()) expires = max(expires, t.get<double>() + 1e-6);
+    int64_t n = 1;   // the order of issue; the expiry times follow the clock
+    for (auto& t : tokens) n = max(n, jsafe::i64(t, "n") + 1);
     while (tokens.size() >= kMaxAccessTokens) {
         auto first = tokens.begin();
         for (auto it = tokens.begin(); it != tokens.end(); ++it)
-            if (!it->is_number() || (first->is_number() && it->get<double>() < first->get<double>())) first = it;
+            if (jsafe::i64(*it, "n") < jsafe::i64(*first, "n")) first = it;
         tokens.erase(first);
     }
     string at = "oa-" + secret::mint();
-    tokens[sha::sha256Hex(at)] = expires;
+    tokens[sha::sha256Hex(at)] = {{"expires", nowSec() + accessTtl()}, {"n", n}};
     return Json{{"access_token", at}, {"token_type", "Bearer"}, {"expires_in", accessTtl()},
                 {"refresh_token", refreshToken}, {"scope", accessScope(jsafe::str(g, "access"))}};
 }
@@ -1123,8 +1151,8 @@ void exchangeCode(const Params& p, httplib::Response& res) {
         else replyNotStored(res, saved, "could not end the connection this code made");
         return;
     }
+    if (steadySec() >= c.expires) { dead(); return; }
     int64_t now = nowSec();
-    if (now >= c.expires) { dead(); return; }
     if (param(p, "client_id") != c.clientId || param(p, "redirect_uri") != c.redirectUri) { dead(); return; }
     if (verifier.size() < 43 || verifier.size() > 128 || s256(verifier) != c.challenge) {
         replyError(res, 400, "invalid_grant", "code_verifier does not match");
@@ -1365,7 +1393,7 @@ optional<token::Operator> verifyAccess(const string& dataDir, const string& tok)
             updateNote(dataDir, [](Json&) { return false; });
             return nullopt;
         }
-        if (now >= jsafe::num(tokens, hash.c_str())) return nullopt;
+        if (now >= jsafe::i64(tokens[hash], "expires")) return nullopt;
         auto op = grantOwner(dataDir, g);
         if (!op) return nullopt;
         // What the operator may do now, capped at what they allowed here.
@@ -1387,6 +1415,25 @@ optional<token::Operator> verifyAccess(const string& dataDir, const string& tok)
         return op;
     }
     return nullopt;
+}
+
+void tidy(const string& dataDir) {
+    static optional<FileStamp> unread;   // said once for each file that cannot be read
+    FileStamp stamp = stampOf(registryPath(dataDir));
+    if (!stamp.exists || (unread && *unread == stamp)) return;
+    auto reg = registryView(dataDir);
+    if (!reg) { unread = stamp; return; }
+    unread.reset();
+    bool due;
+    {
+        lock_guard<mutex> lock(g_mutex);
+        due = !g_condemned.empty();
+    }
+    if (!due) {
+        Json copy = *reg;
+        due = prune(dataDir, copy);
+    }
+    if (due) updateNote(dataDir, [](Json&) { return false; });
 }
 
 bool listGrants(const string& dataDir, Json& out) {
