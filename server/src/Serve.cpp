@@ -907,6 +907,24 @@ string localStampMs(int64_t ms, const char* fmt) {
     return string(buf, n);
 }
 
+// A stored server-local "YYYY-MM-DD?HH:MM:SS" with its UTC offset added
+// ("...+09:00"), for readers that cannot know this server's timezone.
+// Anything else comes back as it is.
+string withUtcOffset(const string& stamp) {
+    tm t{};
+    if (stamp.size() != 19 ||
+        sscanf(stamp.c_str(), "%4d-%2d-%2d%*c%2d:%2d:%2d", &t.tm_year, &t.tm_mon, &t.tm_mday,
+               &t.tm_hour, &t.tm_min, &t.tm_sec) != 6) return stamp;
+    t.tm_year -= 1900;
+    t.tm_mon -= 1;
+    t.tm_isdst = -1;
+    time_t at = mktime(&t);
+    if (at == (time_t)-1) return stamp;
+    string z = localStampMs((int64_t)at * 1000, "%z");   // "+0900"
+    if (z.size() != 5) return stamp;
+    return stamp + z.substr(0, 3) + ":" + z.substr(3);
+}
+
 // One JSONL row; venue text can carry invalid UTF-8 (U+FFFD, never a throw).
 string dumpSafeRow(const Json& j) {
     return j.dump(-1, ' ', false, Json::error_handler_t::replace) + "\n";
@@ -2750,7 +2768,8 @@ bool decideApproval(const fs::path& dataDir, const string& id, bool approve,
         // need someone else. An AI client's token (OAuth, requestedVia) works
         // on /mcp only and can never decide, so the operator who connected it may.
         if (by == a.requestedBy && a.requestedVia.empty()) {
-            *err = "must be decided by someone other than the requester";
+            *err = "this was requested with your own operator token, so another operator has to decide it "
+                   "(an AI client connected by signing in, without a token, can be approved by you)";
             return false;
         }
         if (time(nullptr) > a.expires) {
@@ -2905,17 +2924,17 @@ Json fleetToolsList() {
     Json appArg = Json{{"app", {{"type", "string"}, {"description", "App id as shown by list_apps"}}}};
     Json tools = Json::array();
     tools.push_back(tool("list_apps",
-        "All apps this fleet server knows: id, live (venue reachable for commands), seconds since the venue last reported, unacked incident count, and the latest health snapshot (fps, uptime, memory, git commit).",
+        "All apps this fleet server knows: id, live (venue reachable for commands), seconds since the venue last reported, unacked incident count, and, for those the app reports, the latest fps, uptime, memory and git commit (left out when it does not).",
         Json::object(), Json::array()));
     tools.push_back(tool("search_logs",
-        "Case-insensitive substring search over an app's stored log lines (app log + supervisor events), newest day first. Great for 'what happened last night': try queries like ERROR, unresponsive, restarting, [update].",
+        "Case-insensitive substring search over an app's stored log lines (app log + supervisor events), newest day first. Great for 'what happened last night': try queries like ERROR, unresponsive, restarting, [update]. Lines start with the time this server got them; a time inside the text is the venue's own clock.",
         Json{{"app", appArg["app"]},
              {"query", {{"type", "string"}, {"description", "Substring to match (case-insensitive). Empty matches everything."}}},
              {"days", {{"type", "integer"}, {"description", "How many recent days of files to scan (default 7)"}}},
              {"limit", {{"type", "integer"}, {"description", "Max matching lines returned (default 100)"}}}},
         Json::array({"app"})));
     tools.push_back(tool("tail_logs",
-        "The last N stored log lines for an app (app log + supervisor events interleaved as received).",
+        "The last N stored log lines for an app (app log + supervisor events interleaved as received). Lines start with the time this server got them; a time inside the text is the venue's own clock.",
         Json{{"app", appArg["app"]},
              {"lines", {{"type", "integer"}, {"description", "Line count (default 50)"}}}},
         Json::array({"app"})));
@@ -2925,7 +2944,7 @@ Json fleetToolsList() {
              {"limit", {{"type", "integer"}, {"description", "Max events (default 50)"}}}},
         Json::array({"app"})));
     tools.push_back(tool("get_health_history",
-        "Recent heartbeat entries for an app (timestamped health snapshots: fps, rssBytes, machine memory, custom status values). Thinned to at most `entries` evenly spaced samples from today's records.",
+        "Recent heartbeat entries for an app (timestamped health snapshots: machine memory and, when the app reports them, fps, uptimeSec, rssBytes and custom status values). Thinned to at most `entries` evenly spaced samples from today's records.",
         Json{{"app", appArg["app"]},
              {"entries", {{"type", "integer"}, {"description", "Max samples returned (default 60)"}}}},
         Json::array({"app"})));
@@ -2977,15 +2996,25 @@ string fleetInstructions() {
         "Start with list_apps for app ids and their state.\n"
         "Stored data: search_logs, tail_logs, get_events, get_health_history, list_screenshots, "
         "get_screenshot.\n"
-        "Live, through the venue (the app must be live): app_list_tools lists the app's own MCP tools; "
-        "app_call calls one of them (tc_get_* tools are read-only).\n";
-    if (g_autoApprove)
-        s += "restart_app, reboot_machine and app_call to tools other than tc_get_* need the operator "
-             "role and run directly on this server (--auto-approve).\n";
-    else
-        s += "restart_app, reboot_machine and app_call to tools other than tc_get_* need the operator "
-             "role and queue for human approval: the call waits ~20 s, then returns a ticket "
-             "(ap-xxxxxx) to poll with get_approval. You cannot approve your own request.\n";
+        "Times are this server's local time, with its UTC offset.\n";
+    if (groupAllowed("call"))
+        s += "Live, through the venue (the app must be live): app_list_tools lists the app's own MCP "
+             "tools; app_call calls one of them (tc_get_* tools are read-only).\n";
+    // Name only the tools this server sends commands for (the others say
+    // NOT AVAILABLE in their description).
+    string mutating, off;
+    auto add = [](string& list, const char* what) { list += (list.empty() ? "" : ", ") + string(what); };
+    add(groupAllowed("restart") ? mutating : off, "restart_app");
+    add(groupAllowed("reboot") ? mutating : off, "reboot_machine");
+    if (groupAllowed("call")) add(mutating, "app_call to tools other than tc_get_*");
+    else add(off, "app_list_tools, app_call");
+    if (!off.empty()) s += "Not available on this server: " + off + ".\n";
+    if (!mutating.empty() && g_autoApprove)
+        s += "Need the operator role and run directly on this server (--auto-approve): " + mutating + ".\n";
+    else if (!mutating.empty())
+        s += "Need the operator role and queue for human approval: " + mutating +
+             ". The call waits ~20 s, then returns a ticket (ap-xxxxxx) to poll with get_approval. "
+             "You cannot approve your own request.\n";
     s += "\nNotice: tool calls and their results (including screenshots and app status) pass "
          "through this AnchorBolt server in plaintext, protected in transit only by the connection's "
          "TLS (when it is reached over HTTPS), are held in memory only until delivered, and are not written to the server's disk.";
@@ -3073,7 +3102,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
                     transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
                     if (lower.find(query) == string::npos) continue;
                 }
-                lines.push_back(date + " " + j.value("at", "") + " [" + j.value("src", "app") + "] " + text);
+                lines.push_back(withUtcOffset(date + " " + j.value("at", "")) + " [" + j.value("src", "app") + "] " + text);
             }
             for (auto it = lines.rbegin(); it != lines.rend() && (int)hits.size() < limit; ++it) {
                 hits.push_back(*it);
@@ -3096,7 +3125,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
             while (getline(in, line)) {
                 Json j;
                 try { j = Json::parse(line); } catch (...) { continue; }
-                lines.push_back(j.value("at", "") + " [" + j.value("event", "alert") + "] " + j.value("text", ""));
+                lines.push_back(withUtcOffset(j.value("at", "")) + " [" + j.value("event", "alert") + "] " + j.value("text", ""));
             }
             for (auto it = lines.rbegin(); it != lines.rend() && (int)out.size() < limit; ++it) {
                 out.push_back(*it);
@@ -3120,9 +3149,13 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         }
         if (all.empty()) return mcpText("no heartbeats recorded");
         Json out = Json::array();
-        size_t step = max<size_t>(1, all.size() / entries);
-        for (size_t i = 0; i < all.size(); i += step) out.push_back(all[i]);
-        if (out.back() != all.back()) out.push_back(all.back());
+        // Evenly spaced, ending with the newest.
+        size_t n = min(all.size(), (size_t)entries);
+        for (size_t i = 0; i < n; ++i) {
+            Json& e = all[n == 1 ? all.size() - 1 : i * (all.size() - 1) / (n - 1)];
+            if (string at = jsafe::str(e, "at"); !at.empty()) e["at"] = withUtcOffset(at);
+            out.push_back(e);
+        }
         return mcpJson(out);
     }
 
@@ -3319,7 +3352,7 @@ const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
       border: 1px solid #2a2e36; border-radius: 10px; padding: 4px 0;
       box-shadow: 0 10px 40px rgba(0,0,0,.5); z-index: 60; }
   #apprPanel[hidden] { display: none; }
-  .apRow { display: flex; align-items: center; gap: 8px; padding: 8px 14px;
+  .apRow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 14px;
            font-size: 12px; }
   .apRow + .apRow { border-top: 1px solid #21252d; }
   .apRow .what { flex: 1; min-width: 0; overflow: hidden;
@@ -3329,6 +3362,7 @@ const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
                   cursor: pointer; flex: none; }
   .apRow .ok { background: #1a2f22; color: #4ecb71; border: 1px solid #2b4a35; }
   .apRow .no { background: #33251a; color: #e0a06a; border: 1px solid #55402c; }
+  .apRow .err { flex-basis: 100%; color: #e0a06a; }
   .apRow.done { opacity: .55; }
   #login { position: fixed; inset: 0; background: #16181d; z-index: 100;
            display: flex; align-items: center; justify-content: center; }
@@ -3990,6 +4024,7 @@ R"HTML(// ---- approvals: queued AI mutating calls (fleet /mcp) ----------------
 // with Approve/Deny (operator+; the server enforces role + scope regardless)
 // and recently decided ones for context.
 let apprOpen = false;
+const apprErr = {};   // approval id -> why the last decision was refused
 async function pollApprovals() {
   if (myRole === 'viewer') return;
   let list = [];
@@ -4029,6 +4064,8 @@ function renderApprovals(list) {
       ok.addEventListener('click', () => decideApprovalUi(a.id, true));
       no.addEventListener('click', () => decideApprovalUi(a.id, false));
       row.append(ok, no);
+      if (apprErr[a.id]) row.appendChild(Object.assign(document.createElement('div'),
+        {className: 'err', textContent: apprErr[a.id]}));
     } else {
       row.appendChild(Object.assign(document.createElement('span'), {className: 'st',
         textContent: a.status + (a.decidedBy ? ' by ' + a.decidedBy : '')}));
@@ -4038,9 +4075,11 @@ function renderApprovals(list) {
 }
 
 async function decideApprovalUi(id, approve) {
+  delete apprErr[id];
   try {
-    await fetch('/api/approvals/decide', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id, approve})});
-  } catch {}
+    const r = await fetch('/api/approvals/decide', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id, approve})});
+    if (!r.ok) apprErr[id] = 'Not done: ' + (await r.text() || r.status);
+  } catch { apprErr[id] = 'Not done: no answer from the server'; }
   pollApprovals();
 }
 

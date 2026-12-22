@@ -405,7 +405,7 @@ sleep 1
 req -b "$T/root" "$URL/api/approvals"
 AP=$(j '.[] | select(.status == "pending") | .id')
 req -b "$T/alice" -H 'Content-Type: application/json' -d "$(jq -n --arg i "$AP" '{id:$i, approve:true}')" "$URL/api/approvals/decide"
-check "e14b a request made with their operator token they cannot" body_has "someone other than the requester"
+check "e14b a request made with their operator token they cannot" body_has "another operator has to decide it"
 req -b "$T/root" -H 'Content-Type: application/json' -d "$(jq -n --arg i "$AP" '{id:$i, approve:false}')" "$URL/api/approvals/decide"
 check "e14c ...someone else can" is "$CODE" 200
 wait "$CURL"
