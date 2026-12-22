@@ -176,7 +176,98 @@ atomic<uint64_t> g_appLaunch{0};
 atomic<int> g_appWinW{0}, g_appWinH{0};
 atomic<int> g_appFps{0};   // 0 = not known
 atomic<uint64_t> g_appUp{0};   // bumped each time a launch turns healthy
-void onSignal(int) { g_stop = true; }
+
+// Why the supervisor stops: a suffix on the stop event's text. The first
+// reason given wins (a shutdown that also closes the terminal stays a
+// shutdown). Set from signal handlers too, so a lock-free int.
+enum StopReason : int { kStopUnknown = 0, kStopShutdown, kStopSessionEnded,
+                        kStopTerminalClosed, kStopConsoleClosed, kStopAsked };
+atomic<int> g_stopReason{kStopUnknown};
+static_assert(atomic<int>::is_always_lock_free, "set from signal handlers");
+
+void requestStop(StopReason why) {
+    int none = kStopUnknown;
+    if (why != kStopUnknown) g_stopReason.compare_exchange_strong(none, why);
+    g_stop = true;
+}
+
+const char* stopReasonText(int why) {
+    switch (why) {
+        case kStopShutdown:       return "system shutdown";
+        case kStopSessionEnded:   return "session ended";
+        case kStopTerminalClosed: return "terminal closed";
+        case kStopConsoleClosed:  return "console closed";
+        case kStopAsked:          return "asked to close";
+        default:                  return "";
+    }
+}
+
+void onSignal(int sig) {
+#ifndef _WIN32
+    if (sig == SIGHUP) { requestStop(kStopTerminalClosed); return; }
+#endif
+    (void)sig;
+    requestStop(kStopUnknown);
+}
+
+// The end of the stop path (records out, cursor saved), for OS notifications
+// that must not return before it: on Windows the process is ended as soon as
+// a console close/logoff/shutdown handler or WM_ENDSESSION returns. Each
+// waiter has its own bound, so a stop path that hangs can never hold up the
+// system longer than that.
+class StopGate {
+public:
+    void done() {
+        {
+            lock_guard<mutex> lock(mu_);
+            done_ = true;
+        }
+        cv_.notify_all();
+    }
+    bool isDone() {
+        lock_guard<mutex> lock(mu_);
+        return done_;
+    }
+    // True when the stop path finished within `bound`.
+    bool wait(chrono::milliseconds bound) {
+        unique_lock<mutex> lock(mu_);
+        return cv_.wait_for(lock, bound, [&] { return done_; });
+    }
+private:
+    mutex mu_;
+    condition_variable cv_;
+    bool done_ = false;
+};
+StopGate g_stopGate;
+// What a waiter gives the stop path: under the ~5 s Windows allows a console
+// handler or a session-end message before ending the process.
+constexpr chrono::milliseconds kStopWaitConsole{4500};
+constexpr chrono::milliseconds kStopWaitEndSession{4000};
+
+// Is the operating system going down right now? Asked only when the app has
+// exited or a stop was requested, never per poll.
+//   Windows: GetSystemMetrics(SM_SHUTTINGDOWN).
+//   Linux:   the system manager's own state, `systemctl is-system-running`
+//            = "stopping" (set from the moment the shutdown job is queued).
+//            No file says so for an immediate shutdown (/run/nologin and
+//            /run/systemd/shutdown/scheduled appear only for a scheduled
+//            one, and /run/nologin also by hand), and asking over D-Bus
+//            would need a D-Bus client; systemctl answers in milliseconds.
+//            Found on PATH, bounded by `timeout`; only where systemd runs.
+//   macOS:   not detected ("" reason; launchd's SIGTERM still stops cleanly).
+bool systemShuttingDown() {
+#ifdef _WIN32
+    return GetSystemMetrics(SM_SHUTTINGDOWN) != 0;
+#elif defined(__linux__)
+    error_code ec;
+    if (!fs::exists("/run/systemd/system", ec)) return false;
+    string out;
+    sysutil::runCapture("timeout 2 systemctl is-system-running", out);   // non-zero unless "running"
+    return sysutil::trimWs(out) == "stopping";
+#else
+    return false;
+#endif
+}
 
 // Sleep in small slices so SIGINT stays responsive.
 void sleepChecked(double sec) {
@@ -6403,10 +6494,15 @@ int cmdStart(const vector<string>& args) {
         error_code ec;
         fs::remove(mcpTokenFile, ec);   // a leftover of a run that was killed
     }
+    // Waits, bounded, for the stop path once a stop is requested and says how
+    // it went: the same wait an OS notification makes (StopGate) before it
+    // lets the process end.
+    thread stopWatch;
     // Exit with the fleet-server threads done. When one overran its drain it is
     // still inside a request (curl, the logger) and must not meet the static
     // destructors: everything durable is written by then (event lines and the
     // cursor are saved synchronously), so the process ends at once instead.
+    // The stop gate opens last: whoever waits on it may let the OS end us.
     auto finish = [&](int rc) -> int {
         if (mcpTokenWritten) {
             error_code ec;
@@ -6417,6 +6513,8 @@ int cmdStart(const vector<string>& args) {
         bool clean = true;
         if (push) clean = push->shutdown() && clean;
         if (channel) clean = channel->shutdown() && clean;
+        g_stopGate.done();
+        if (stopWatch.joinable()) stopWatch.join();
         if (!clean) {
             logNotice("anchorbolt") << "exiting with a fleet-server request still in flight";
             cout.flush();
@@ -6463,6 +6561,30 @@ int cmdStart(const vector<string>& args) {
 
     signal(SIGINT, onSignal);
     signal(SIGTERM, onSignal);
+#ifndef _WIN32
+    // The terminal it runs in was closed: a stop like any other, unless we
+    // were started to survive that (nohup leaves SIGHUP ignored).
+    if (signal(SIGHUP, onSignal) == SIG_IGN) signal(SIGHUP, SIG_IGN);
+#endif
+    stopWatch = thread([] {
+        while (!g_stop && !g_stopGate.isDone()) this_thread::sleep_for(chrono::milliseconds(100));
+        if (!g_stop) return;   // ended without a stop request (gave up)
+        auto t0 = chrono::steady_clock::now();
+        // Into the supervisor log too: after a shutdown it is the one place
+        // that says whether the stop path had the time it needed.
+        if (g_stopGate.wait(kStopWaitConsole)) {
+            auto ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - t0).count();
+            string msg = "stop path finished in " + to_string(ms) + " ms";
+            logNotice("anchorbolt") << msg;
+            eventLog(msg);
+        } else {
+            string msg = "stop path still running after " + to_string(kStopWaitConsole.count()) +
+                         " ms, the time an OS gives before ending the process"
+                         " (the stop event is recorded already)";
+            logWarning("anchorbolt") << msg;
+            eventLog(msg);
+        }
+    });
 
     logNotice("anchorbolt") << "supervising " << opt.runPath
                        << " (mcp port " << opt.port << ", " << g_store->describe() << ")";
@@ -6510,6 +6632,22 @@ int cmdStart(const vector<string>& args) {
         rdScanner = make_unique<RdScanner>(datadir::stateBase() / opt.appId / "tmp" / ("rd-scan-" + pid));
     }
     int restarts = 0;
+    // The stop event, once. Recorded (spooled with fsync) and on its way to
+    // the server BEFORE the app is stopped and the sinks are flushed: an OS
+    // that ends the process part-way through the stop path still finds it.
+    bool stopRecorded = false;
+    auto recordStop = [&]() {
+        if (stopRecorded) return;
+        stopRecorded = true;
+        if (g_stopReason.load() == kStopUnknown && systemShuttingDown())
+            g_stopReason = kStopShutdown;   // SIGTERM from a system going down
+        string why = stopReasonText(g_stopReason.load());
+        string text = "anchorbolt stopped (restarts: " + to_string(restarts) +
+                      (why.empty() ? "" : "; " + why) + ")";
+        logNotice("anchorbolt") << text;
+        eventLog(text);
+        fireEvent("stop", text);
+    };
     while (!g_stop) {
         // The app's log for this run (a daily file, or none with --no-disk).
         string logFile = g_store->appLogTarget();
@@ -6538,6 +6676,13 @@ int cmdStart(const vector<string>& args) {
         Proc proc = spawnApp(opt, logFile, g_store, launchToken);
         if (!proc.valid()) {
 #ifdef _WIN32
+            // No new processes while Windows shuts down: that is the stop.
+            if (systemShuttingDown()) {
+                logNotice("anchorbolt") << "app not started again: the system is shutting down";
+                eventLog("app not started again: the system is shutting down");
+                requestStop(kStopShutdown);
+                break;
+            }
             // CreateProcess fails synchronously — almost always a bad path.
             logError("anchorbolt") << "app failed to launch (bad path?); giving up";
             eventLog("app failed to launch; giving up");
@@ -6847,12 +6992,27 @@ int cmdStart(const vector<string>& args) {
         }
 
         if (g_stop) {
+            recordStop();
             if (childAlive) terminateApp(proc);
             closeProc(proc);
             waitOutputReaders(1000);   // its last lines, before the final push
             break;
         }
         closeProc(proc);
+
+        // The app ended because the system is going down (Windows ends its
+        // window, a Linux session takes its display away, before our own
+        // turn comes): that is the stop, not an incident. No restart event,
+        // no respawn, no update rollback.
+        if (!rebooting && systemShuttingDown()) {
+            logNotice("anchorbolt") << "app ended during system shutdown (" << restartReason
+                                    << "); stopping";
+            eventLog("app ended during system shutdown (" + restartReason + "); stopping");
+            requestStop(kStopShutdown);
+            recordStop();
+            waitOutputReaders(1000);
+            break;
+        }
 
         if (rebooting) {
             // The app is down. Records to disk and the event out (briefly),
@@ -6913,6 +7073,7 @@ int cmdStart(const vector<string>& args) {
         // Fire only if we are actually going to respawn — if g_stop arrived
         // during the pause (OS shutdown killed the app first), this was never
         // an incident and only the "stop" event goes out.
+        if (!g_stop && systemShuttingDown()) requestStop(kStopShutdown);
         if (!g_stop) {
             fireEvent("restart", restartReason.empty()
                 ? "restarting (#" + to_string(restarts) + ")"
@@ -6920,9 +7081,7 @@ int cmdStart(const vector<string>& args) {
         }
     }
 
-    logNotice("anchorbolt") << "anchorbolt stopped (restarts: " << restarts << ")";
-    eventLog("anchorbolt stopped (restarts: " + to_string(restarts) + ")");
-    fireEvent("stop", "anchorbolt stopped (restarts: " + to_string(restarts) + ")");
+    recordStop();
     if (channel) channel->stop();   // its last results go out while the records drain
     if (notifier) {
         notifier->flushAndStop();
