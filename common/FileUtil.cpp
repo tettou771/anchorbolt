@@ -49,8 +49,14 @@ bool writeOwnerOnly(const fs::path& target, const string& data) {
         done += n;
     }
     if (!CloseHandle(h)) ok = false;
-    if (ok) ok = MoveFileExW(tmp.wstring().c_str(), target.wstring().c_str(),
-                             MOVEFILE_REPLACE_EXISTING) != 0;
+    // A file that someone has open for reading cannot be replaced; readers of a
+    // file this small are gone in a moment.
+    for (int i = 0; ok; ++i) {
+        if (MoveFileExW(tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) break;
+        DWORD e = GetLastError();
+        ok = i < 50 && (e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION);
+        if (ok) Sleep(10);
+    }
     if (!ok) DeleteFileW(tmp.wstring().c_str());
     return ok;
 #else
