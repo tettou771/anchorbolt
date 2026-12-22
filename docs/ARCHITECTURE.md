@@ -1926,20 +1926,25 @@ forcibly), then gives the fleet server up to 3 s for what is left. An OS that
 ends the process part-way through still finds the stop on disk; if the server
 was not reached it arrives with the next start. The event's text says why when
 the supervisor can tell: `anchorbolt stopped (restarts: N; system shutdown)`,
-`…; session ended`, `…; terminal closed`, `…; console closed`. An app that
-ends while the system is shutting down is not restarted and raises no
-`restart` event: that is the stop.
+`…; session ended`, `…; session ending`, `…; terminal closed`, `…; console
+closed`, `…; asked to close`. An app that ends while the session or the system
+is going down is not restarted and raises no `restart` event: that is the
+stop.
 
 | platform, how it is stopped | what the supervisor gets | result |
 |---|---|---|
-| Linux, `anchorbolt autostart` unit (logout, shutdown, reboot) | SIGTERM to `anchorbolt` only (`KillMode=mixed`), up to 30 s (`TimeoutStopSec=30`) | `stop`; the supervisor closes the app itself |
+| Linux, `anchorbolt autostart` unit (logout, shutdown, reboot) | SIGTERM, to the supervisor and the app at the same moment | `stop … system shutdown` at a shutdown (asked of `systemctl is-system-running`), `stop` at a logout |
 | Linux, started in a terminal that is closed | SIGHUP | `stop … terminal closed` |
 | Linux, shutdown with the app ending first (its display is gone) | `systemctl is-system-running` says `stopping` | `stop … system shutdown`, no `restart` |
 | macOS, launchd at shutdown | SIGTERM, then SIGKILL after launchd's exit timeout | `stop` (no reason: macOS is not asked) |
-| Windows, shutdown / sign-out | `WM_QUERYENDSESSION` / `WM_ENDSESSION` at a hidden window; the supervisor holds `WM_ENDSESSION` up to 4 s for the stop path | `stop … system shutdown` / `… session ended` |
+| Windows, shutdown | `WM_QUERYENDSESSION` / `WM_ENDSESSION` at a hidden window; `WM_ENDSESSION` is held up to 4 s for the stop path | `stop … system shutdown`; the app is closed or left to Windows (below) |
+| Windows, sign-out | the same, with `ENDSESSION_LOGOFF` | `stop … session ended`; the same for the app |
+| Windows, the app ends first while the session ends | `SM_SHUTTINGDOWN` (set at sign-out as well as at shutdown) | `stop … session ending`, no `restart` |
+| Windows, Restart Manager (an installer or update closing programs: `ENDSESSION_CLOSEAPP`) | `WM_QUERYENDSESSION` / `WM_ENDSESSION`; Windows keeps running | `stop … asked to close`, an ordinary stop; nothing starts the supervisor again until the next sign-in or start |
 | Windows, console window closed | `CTRL_CLOSE_EVENT`; the handler holds up to 4.5 s | `stop … console closed` |
 | Windows, `taskkill` without `/f` | `WM_CLOSE` at the hidden window | `stop … asked to close` |
-| forced shutdown (`shutdown /s /f` on Windows), `taskkill /f`, Task Scheduler ending the task, SIGKILL | nothing | no `stop`: looks like a power cut |
+| forced shutdown (`shutdown /s /f` on Windows), `taskkill /f`, SIGKILL | nothing | no `stop`: looks like a power cut |
+| Windows, Task Scheduler ending the task (*End*, the 3-day limit, battery) | not verified: nothing if it terminates the process, `stop … asked to close` if it sends `WM_CLOSE` first | not verified |
 | hibernate / suspend (what many UPS agents do instead of shutting down) | nothing: the process is frozen, not stopped | no `stop`; `offline` while asleep, `online` after resume with the same pid and sequence |
 | power cut | nothing | no `stop` |
 
@@ -1948,17 +1953,33 @@ so Windows treats it as a GUI program at sign-out and shutdown: the console
 handler never sees `CTRL_LOGOFF_EVENT` or `CTRL_SHUTDOWN_EVENT`, and those
 come as window messages to a top-level window instead. The supervisor asks to
 be told before the app it supervises (`SetProcessShutdownParameters`, the top
-of the application range) so it records the stop and closes the app itself.
-The waits are bounded under the ~5 s Windows allows; the supervisor log
-says `stop path finished in N ms`, or that it was still running when the time
-was up.
+of the application range), so it records the stop before Windows touches the
+app. At a sign-out or shutdown it then posts `WM_CLOSE` to the app's windows
+and gives it 2 s. An app still running after that is **released, not
+killed**: the supervisor takes it out of its job's kill-on-close and exits
+without terminating it, so Windows ends the app later with its own session-end
+messages and timeouts, as it would without a supervisor. The supervisor log
+says so (`app still running 2000 ms into the session end: left for Windows to
+end, not killed`). Every other stop (console closed, `taskkill`, Restart
+Manager, Ctrl+C) closes the app and kills it after 5 s, as before.
+
+A Restart Manager stop leaves the machine running with no supervisor:
+nothing starts it again until the next sign-in or start of whatever launches
+it. (Registering with `RegisterApplicationRestart` would have Windows start
+it again after an update; not done yet.)
+
+The waits are bounded under the ~5 s Windows allows; the supervisor log says
+`stop path finished in N ms`, or `stop path still running after 4500 ms`.
+`SM_SHUTTINGDOWN` is only trusted while no cancelled session end was seen
+since the last query.
 
 **Starting the supervisor from Task Scheduler** (there is no `anchorbolt
 autostart` for Windows yet): a new task, by default, is stopped when the
 computer switches to battery power, is not started on battery, and is stopped
 after running 3 days. A UPS connected over USB shows up as a battery, so on a
-power failure the task — and with it the app — is ended at once, with no
-`stop`, long before any shutdown. In the task's properties untick *Conditions →
+power failure the task — and with it the app — is ended at once, long before
+any shutdown (whether a `stop` is recorded then is not verified, see the
+table). In the task's properties untick *Conditions →
 Stop if the computer switches to battery power* and *Start the task only if
 the computer is on AC power*, and *Settings → Stop the task if it runs longer
 than* (3 days).

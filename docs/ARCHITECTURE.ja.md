@@ -592,24 +592,32 @@ venue からのイベントは、起きてから `--notify-within`（デフォ�
 
 #### プラットフォームごとのシャットダウン
 
-停止を求められたスーパーバイザーは、まず `stop` イベントを記録し（fsync 付きで spool に書き、すぐ送信）、次にアプリを閉じ（5 秒、その後は強制終了）、最後に残りの送信に最大 3 秒をかけます。途中で OS にプロセスを終わらされても stop はディスクに残っていて、サーバーに届いていなければ次の起動時に届きます。理由が分かるときはイベントの文面に付きます：`anchorbolt stopped (restarts: N; system shutdown)`、`…; session ended`、`…; terminal closed`、`…; console closed`。システムのシャットダウン中にアプリが終わった場合は、再起動も `restart` イベントもありません——それが stop です。
+停止を求められたスーパーバイザーは、まず `stop` イベントを記録し（fsync 付きで spool に書き、すぐ送信）、次にアプリを閉じ（5 秒、その後は強制終了）、最後に残りの送信に最大 3 秒をかけます。途中で OS にプロセスを終わらされても stop はディスクに残っていて、サーバーに届いていなければ次の起動時に届きます。理由が分かるときはイベントの文面に付きます：`anchorbolt stopped (restarts: N; system shutdown)`、`…; session ended`、`…; session ending`、`…; terminal closed`、`…; console closed`、`…; asked to close`。セッションやシステムが終わる途中でアプリが終わった場合は、再起動も `restart` イベントもありません——それが stop です。
 
 | プラットフォームと止め方 | スーパーバイザーに届くもの | 結果 |
 |---|---|---|
-| Linux、`anchorbolt autostart` のユニット（ログアウト、シャットダウン、再起動） | `anchorbolt` だけに SIGTERM（`KillMode=mixed`）、最大 30 秒（`TimeoutStopSec=30`） | `stop`。アプリはスーパーバイザーが自分で閉じる |
+| Linux、`anchorbolt autostart` のユニット（ログアウト、シャットダウン、再起動） | スーパーバイザーとアプリに同時に SIGTERM | シャットダウンなら `stop … system shutdown`（`systemctl is-system-running` に問い合わせる）、ログアウトなら `stop` |
 | Linux、ターミナルで起動していて、そのターミナルを閉じた | SIGHUP | `stop … terminal closed` |
 | Linux、シャットダウンでアプリが先に終わった（ディスプレイが無くなった） | `systemctl is-system-running` が `stopping` | `stop … system shutdown`、`restart` は無し |
 | macOS、シャットダウン時の launchd | SIGTERM、launchd の終了待ちの後に SIGKILL | `stop`（理由なし：macOS には問い合わせない） |
-| Windows、シャットダウン／サインアウト | 隠しウィンドウへの `WM_QUERYENDSESSION` / `WM_ENDSESSION`。`WM_ENDSESSION` は stop の処理のために最大 4 秒待たせる | `stop … system shutdown` / `… session ended` |
+| Windows、シャットダウン | 隠しウィンドウへの `WM_QUERYENDSESSION` / `WM_ENDSESSION`。`WM_ENDSESSION` は stop の処理のために最大 4 秒待たせる | `stop … system shutdown`。アプリは閉じるか、Windows に任せる（下記） |
+| Windows、サインアウト | 同じもので、`ENDSESSION_LOGOFF` 付き | `stop … session ended`。アプリの扱いも同じ |
+| Windows、セッションの終了中にアプリが先に終わった | `SM_SHUTTINGDOWN`（シャットダウンだけでなくサインアウトでも立つ） | `stop … session ending`、`restart` は無し |
+| Windows、Restart Manager（インストーラーや更新がプログラムを閉じる：`ENDSESSION_CLOSEAPP`） | `WM_QUERYENDSESSION` / `WM_ENDSESSION`。Windows は動き続ける | `stop … asked to close`、普通の停止。次のサインインか起動まで、スーパーバイザーを起動し直すものは無い |
 | Windows、コンソールウィンドウを閉じた | `CTRL_CLOSE_EVENT`。ハンドラーが最大 4.5 秒待つ | `stop … console closed` |
 | Windows、`/f` なしの `taskkill` | 隠しウィンドウへの `WM_CLOSE` | `stop … asked to close` |
-| 強制シャットダウン（Windows の `shutdown /s /f`）、`taskkill /f`、タスク スケジューラによるタスクの終了、SIGKILL | 何も届かない | `stop` なし：電源断と同じに見える |
+| 強制シャットダウン（Windows の `shutdown /s /f`）、`taskkill /f`、SIGKILL | 何も届かない | `stop` なし：電源断と同じに見える |
+| Windows、タスク スケジューラがタスクを終わらせる（*終了*、3 日の制限、バッテリ） | 未確認：プロセスを終了させるなら何も届かない、先に `WM_CLOSE` を送るなら `stop … asked to close` | 未確認 |
 | 休止状態／スリープ（多くの UPS エージェントはシャットダウンの代わりにこれを行う） | 何も届かない：プロセスは止まるのではなく凍結される | `stop` なし。眠っている間は `offline`、復帰後は同じ pid、連続したシーケンスのまま `online` |
 | 電源断 | 何も届かない | `stop` なし |
 
-Windows の詳細。`anchorbolt start` は user32 を読み込むコンソールプログラムなので、Windows はサインアウトとシャットダウンのとき GUI プログラムとして扱います：コンソールハンドラーには `CTRL_LOGOFF_EVENT` も `CTRL_SHUTDOWN_EVENT` も届かず、代わりにトップレベルウィンドウへのウィンドウメッセージとして届きます。スーパーバイザーは、監視しているアプリより先に知らされるよう求めます（`SetProcessShutdownParameters`、アプリケーション用の範囲の最上位）。これで stop を記録してから、アプリを自分で閉じられます。待ち時間は Windows が許す約 5 秒より短く区切ってあり、スーパーバイザーのログに `stop path finished in N ms`、または時間切れの時点でまだ処理中だったことが残ります。
+Windows の詳細。`anchorbolt start` は user32 を読み込むコンソールプログラムなので、Windows はサインアウトとシャットダウンのとき GUI プログラムとして扱います：コンソールハンドラーには `CTRL_LOGOFF_EVENT` も `CTRL_SHUTDOWN_EVENT` も届かず、代わりにトップレベルウィンドウへのウィンドウメッセージとして届きます。スーパーバイザーは、監視しているアプリより先に知らされるよう求めます（`SetProcessShutdownParameters`、アプリケーション用の範囲の最上位）。これで Windows がアプリに触る前に stop を記録できます。サインアウトとシャットダウンでは、その後アプリのウィンドウに `WM_CLOSE` を送り、2 秒待ちます。それでも動いているアプリは**殺さずに手放します**：ジョブの kill-on-close から外し、終了させずにスーパーバイザーだけが終わるので、アプリは後で Windows が自分のセッション終了のメッセージと待ち時間で終わらせます——スーパーバイザーが無い場合と同じです。スーパーバイザーのログにそう残ります（`app still running 2000 ms into the session end: left for Windows to end, not killed`）。それ以外の停止（コンソールを閉じた、`taskkill`、Restart Manager、Ctrl+C）では、これまで通りアプリを閉じて、5 秒後に殺します。
 
-**タスク スケジューラからスーパーバイザーを起動する場合**（Windows 用の `anchorbolt autostart` はまだありません）：新しいタスクは既定で、コンピューターがバッテリ電源に切り替わると停止され、バッテリ電源では開始されず、3 日間動き続けると停止されます。USB でつないだ UPS はバッテリとして見えるので、停電した瞬間にタスクが——そしてアプリも——終わらされます。`stop` は無く、シャットダウンよりずっと前です。タスクのプロパティで次の 3 つのチェックを外してください（英語版 Windows の表記。日本語版では同じ位置にある同じ意味の項目）：*Conditions → Stop if the computer switches to battery power*、*Conditions → Start the task only if the computer is on AC power*、*Settings → Stop the task if it runs longer than*（3 days）。
+Restart Manager による停止の後は、マシンは動いているのにスーパーバイザーがいません：起動しているもの（タスクなど）の次のサインインか起動まで、何も起動し直しません。（`RegisterApplicationRestart` に登録すれば、更新の後に Windows が起動し直してくれます。まだしていません。）
+
+待ち時間は Windows が許す約 5 秒より短く区切ってあり、スーパーバイザーのログに `stop path finished in N ms` か `stop path still running after 4500 ms` が残ります。`SM_SHUTTINGDOWN` は、前回の問い合わせ以降にセッション終了の取り消しを見ていない間だけ信用します。
+
+**タスク スケジューラからスーパーバイザーを起動する場合**（Windows 用の `anchorbolt autostart` はまだありません）：新しいタスクは既定で、コンピューターがバッテリ電源に切り替わると停止され、バッテリ電源では開始されず、3 日間動き続けると停止されます。USB でつないだ UPS はバッテリとして見えるので、停電した瞬間にタスクが——そしてアプリも——終わらされます。シャットダウンよりずっと前です（そのとき `stop` が記録されるかは未確認。表を参照）。タスクのプロパティで次の 3 つのチェックを外してください（英語版 Windows の表記。日本語版では同じ位置にある同じ意味の項目）：*Conditions → Stop if the computer switches to battery power*、*Conditions → Start the task only if the computer is on AC power*、*Settings → Stop the task if it runs longer than*（3 days）。
 
 トレードオフも正直に：マシンが正常にシャットダウンした後、*戻ってこなかった*場合、Webhook は鳴りません——ウォールの赤ドットだけが手がかりです。「10時までに必ず起動していること」を固く保証したいアプリには、uptime-kuma のモニター（scope `app:<id>`）を向けてください——Kuma はこのロジックとは独立に、push の欠如そのものに自分のスケジュールで警報を鳴らします。
 
