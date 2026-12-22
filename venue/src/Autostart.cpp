@@ -195,11 +195,6 @@ string unitContent(const Target& t, const fs::path& self) {
     if (const char* path = getenv("PATH"); path && *path)
         o << "Environment=" << unitQuote(string("PATH=") + path) << "\n";
     o << "ExecStart=" << unitQuote(self.string()) << " start -p " << unitQuote(t.path.string()) << "\n"
-         "# Stopping (logout, shutdown): SIGTERM to anchorbolt only, which records\n"
-         "# the stop and then closes the app itself; whatever is left after it exits\n"
-         "# gets SIGKILL. 30 s is well past what that takes.\n"
-         "KillMode=mixed\n"
-         "TimeoutStopSec=30\n"
          "Restart=on-failure\n";
     if (restartBackoff()) {
         o << "# After a failed start: wait " << kRestartFirstSec << " s, growing to " << kRestartMaxSec
