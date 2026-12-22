@@ -102,6 +102,7 @@ struct ServeOptions {
     bool   liveMaxWidthSet = false;  // ...given with --live-max-width (detail keeps it)
     int    liveIdleMinutes = 5;      // --live-idle-minutes: a viewer without input stops counting
     bool   remoteDesktopLinks = true;  // --remote-desktop-links on|off
+    bool   e2ePreview = false;         // kE2ePreviewFlag (Serve.h): the E2E Worker
 };
 
 struct ImageSlot {
@@ -2403,6 +2404,7 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
             }
             opt.threads = n;
         }
+        else if (a == kE2ePreviewFlag)       { opt.e2ePreview = true; }
         else if (a == kAllowCommandsFlag)    { auto v = next(kAllowCommandsFlag); if (!v) return false; opt.allowCommands = *v; }
         else if (a == "--live-max-width") {
             auto v = next("--live-max-width"); if (!v) return false;
@@ -3273,19 +3275,39 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
 // sequence changes. Clicking a card opens a detail view: live thumbnail,
 // app-published status values, time-series graphs (fps / memory / mode=graph
 // customs, fed by /api/history), and custom statusImage streams.
+//
+// E2E preview (kE2ePreviewFlag, docs/ARCHITECTURE.md "E2E preview: the
+// Worker"): only then are the files marked preview served (else 404, as if
+// they were not there), index.html gets the script that starts the E2E
+// Worker, and the page's CSP allows its one Trusted Types policy. Without it
+// every reply is what it was before the preview existed.
+bool g_e2ePreview = false;
+string g_e2ePreviewIndex;   // index.html with e2e-preview.js, made at start
+
 // A page by its file name; null when there is none.
 const dashboard::File* dashboardPage(const string& name) {
-    for (size_t i = 0; i < dashboard::kFileCount; i++)
-        if (!*dashboard::kFiles[i].path && name == dashboard::kFiles[i].name) return &dashboard::kFiles[i];
+    for (size_t i = 0; i < dashboard::kFileCount; i++) {
+        const dashboard::File& f = dashboard::kFiles[i];
+        if (!*f.path && name == f.name && (!f.preview || g_e2ePreview)) return &f;
+    }
     return nullptr;
 }
 
 // An asset (CSS, JS) by its URL path, /assets/<stem>.<hash>.<ext>; null when
 // there is none.
 const dashboard::File* dashboardAsset(const string& path) {
-    for (size_t i = 0; i < dashboard::kFileCount; i++)
-        if (*dashboard::kFiles[i].path && path == dashboard::kFiles[i].path) return &dashboard::kFiles[i];
+    for (size_t i = 0; i < dashboard::kFileCount; i++) {
+        const dashboard::File& f = dashboard::kFiles[i];
+        if (*f.path && path == f.path && (!f.preview || g_e2ePreview)) return &f;
+    }
     return nullptr;
+}
+
+// The asset's path by file name, preview files included; empty when none.
+string dashboardAssetPath(const string& name) {
+    for (size_t i = 0; i < dashboard::kFileCount; i++)
+        if (*dashboard::kFiles[i].path && name == dashboard::kFiles[i].name) return dashboard::kFiles[i].path;
+    return "";
 }
 
 // The pages' Content Security Policy: scripts, styles, images, fetches and
@@ -3301,6 +3323,28 @@ const char* kDashboardCsp =
     "connect-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
     "form-action 'self'; require-trusted-types-for 'script'";
 
+// E2E preview: the page may create one Trusted Types policy, the one
+// e2e-preview.js makes to start the Worker; no other name, no second one
+// of that name, and so no default policy.
+const string kE2ePreviewPageCsp = string(kDashboardCsp) + "; trusted-types anchorbolt-e2e-worker";
+
+// The E2E Worker's own CSP. A Worker is governed by the policy of its own
+// script response, not by the page's, so e2e-worker.js gets this one and
+// the other assets keep theirs. What it allows, and why:
+//   default-src 'none'     everything not named below: no nested worker, no
+//                          image, font or style, no eval (no 'unsafe-eval')
+//   script-src 'self'      importScripts() of noble-pqc.js, e2e.js and
+//                          tests.js from this server
+//   connect-src 'self'     fetch() of the two vector files from this server
+//   require-trusted-types-for 'script' / trusted-types anchorbolt-e2e-import
+//                          importScripts() takes only what the Worker's one
+//                          policy makes (those three paths)
+// No WebAssembly, so no 'wasm-unsafe-eval'. The page's frame-ancestors,
+// base-uri and form-action have no meaning in a Worker.
+const char* kE2eWorkerCsp =
+    "default-src 'none'; script-src 'self'; connect-src 'self'; "
+    "require-trusted-types-for 'script'; trusted-types anchorbolt-e2e-import";
+
 void replyDashboardFile(httplib::Response& res, const dashboard::File& f) {
     string name = f.name;
     auto ends = [&](const char* sfx) {
@@ -3309,22 +3353,41 @@ void replyDashboardFile(httplib::Response& res, const dashboard::File& f) {
     };
     const char* type = ends(".css")  ? "text/css; charset=utf-8"
                      : ends(".js")   ? "text/javascript; charset=utf-8"
+                     : ends(".json") ? "application/json"
                      : "text/html; charset=utf-8";
     // X-Content-Type-Options comes with every reply (post-routing handler).
     if (*f.path) {
         // An asset's path names its content: a new build serves new bytes
         // under a new path, which the page it comes with names.
         res.set_header("Cache-Control", "public, max-age=31536000, immutable");
+        if (name == "e2e-worker.js") res.set_header("Content-Security-Policy", kE2eWorkerCsp);
     } else {
         // A page is fetched again each time, so after an upgrade it names
         // the new assets at once.
         res.set_header("Cache-Control", "no-cache");
-        res.set_header("Content-Security-Policy", kDashboardCsp);
+        res.set_header("Content-Security-Policy", g_e2ePreview ? kE2ePreviewPageCsp.c_str() : kDashboardCsp);
         res.set_header("Cross-Origin-Opener-Policy", "same-origin");
         res.set_header("Referrer-Policy", "no-referrer");
         res.set_header("X-Frame-Options", "DENY");
+        if (g_e2ePreview && name == "index.html") {
+            res.set_content(g_e2ePreviewIndex, type);
+            return;
+        }
     }
     res.set_content(reinterpret_cast<const char*>(f.data), f.size, type);
+}
+
+// index.html with the script that starts the E2E Worker, before </body>;
+// false when either is missing.
+bool makeE2ePreviewIndex() {
+    const dashboard::File* f = dashboardPage("index.html");
+    string script = dashboardAssetPath("e2e-preview.js");
+    if (!f || script.empty()) return false;
+    string html(reinterpret_cast<const char*>(f->data), f->size);
+    size_t at = html.rfind("</body>");
+    if (at == string::npos) return false;
+    g_e2ePreviewIndex = html.substr(0, at) + "<script src=\"" + script + "\"></script>\n" + html.substr(at);
+    return true;
 }
 
 } // namespace
@@ -3344,6 +3407,14 @@ int cmdServe(const vector<string>& args) {
     umask(077);   // new data files (registries, logs, images) are owner-only
 #endif
     token::setRequireAuth(opt.requireAuth);
+    if (opt.e2ePreview) {
+        if (!makeE2ePreviewIndex()) {
+            cerr << "anchorbolt-server serve: " << kE2ePreviewFlag
+                 << ": this build has no e2e-preview.js or no </body> in index.html" << endl;
+            return 1;
+        }
+        g_e2ePreview = true;
+    }
 
     fs::path dataDir = fs::absolute(opt.dataDir);
     error_code ec;
@@ -5569,6 +5640,9 @@ int cmdServe(const vector<string>& args) {
     if (!opt.remoteDesktopLinks)
         logNotice("anchorbolt") << "remote desktop IDs and links are not shown on the dashboard"
                                    " (--remote-desktop-links off)";
+    if (g_e2ePreview)
+        logNotice("anchorbolt") << "E2E preview: the dashboard starts the E2E Worker and runs its selftest ("
+                                << kE2ePreviewFlag << "; a preview, may change in any release)";
     if (token::listOperators(dataDir.string()).empty()) {
         if (opt.requireAuth)
             logNotice("anchorbolt") << "require-auth: no operators yet - the dashboard refuses "
