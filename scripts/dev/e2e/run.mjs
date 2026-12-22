@@ -2,14 +2,14 @@
 // vectors in the browser, then C++ -> browser and browser -> C++. All of it
 // twice: with the browser's own ML-KEM / ML-DSA when it has them, and with
 // server/dashboard/noble-pqc.js.
-//   node run.mjs <anchorbolt> <chrome> <work dir> <vectors.json>
+//   node run.mjs <anchorbolt> <chrome> <work dir> <vectors.json>...
 // Env: CHROME_TMPDIR (a short dir; Chrome's sockets live there).
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
-const [BIN, CHROME, WORK, VECTORS] = process.argv.slice(2);
+const [BIN, CHROME, WORK, ...VECTORS] = process.argv.slice(2);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DASH = path.resolve(HERE, '../../../server/dashboard');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -83,7 +83,11 @@ try {
   if (!ready) throw new Error('test page did not load');
   console.log('browser: ' + await ev('T.ua()'));
 
-  const vectors = fs.readFileSync(VECTORS, 'utf8');
+  // An array is HPKE vectors; the two other files say what they are.
+  const files = VECTORS.map((f) => {
+    const text = fs.readFileSync(f, 'utf8'), j = JSON.parse(text);
+    return { name: path.basename(f), text, run: Array.isArray(j) ? 'runVectors' : j.kat ? 'runKat' : 'runSuiteVectors' };
+  });
   for (const mode of ['native', 'js']) {
     if (!await ev(`T.use('${mode}')`)) {
       console.log(`js SKIP: this browser has no MLKEM768-X25519 and ML-DSA-44 in WebCrypto; only the noble path is tested`);
@@ -93,7 +97,7 @@ try {
     fs.mkdirSync(w, { recursive: true });
 
     // 1. The vectors, low-order points, layouts.
-    report(`js ${mode} vectors`, await ev(`T.runVectors(${vectors})`));
+    for (const f of files) report(`js ${mode} ${f.name}`, await ev(`T.${f.run}(${f.text})`));
     if (mode === 'native')
       for (const [k, v] of Object.entries(await ev('T.nativeKemProbe()'))) console.log(`js native KEM alone: ${k}: ${v}`);
 
@@ -112,6 +116,7 @@ try {
     report(`js ${mode} seal`, js);
     fs.writeFileSync(w + '/js-out.json', JSON.stringify(js.jsOut));
     runCpp(['cross-open', w + '/cpp-state.json', w + '/tenant.json', w + '/js-out.json']);
+    console.log(`js ${mode} bench: ` + await ev('T.bench()'));
   }
 
   console.log(bad ? `RESULT: ${bad} failure(s)` : 'RESULT: all passed');

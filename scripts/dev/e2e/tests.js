@@ -623,7 +623,187 @@
     });
   }
 
+  // kat.json: published vectors of the parts. ML-KEM-768 and ML-DSA-44 on
+  // their own are noble's or the browser's; e2e.js uses the first only
+  // inside the hybrid KEM. WebCrypto takes no randomness and gives no public
+  // key of a private one, so natively the keys come from seeds and a
+  // signature is checked by verifying it.
+  async function runKat(k) {
+    const r = R(), native = await mode() === 'native', n = globalThis.E2E_PQC, s = crypto.subtle;
+    const get = (t, f) => unb64u(t[f] || '');
+    const isHash = async (b, t, f) => equal(await E2E.sha256(b), get(t, f));
+    const attempt = (f) => { try { return f(); } catch { return null; } };
+    const count = {};
+    const part = (name, from) => { count[name] = r.checks - from; return r.checks; };
+    let at = 0;
+    const KEM = { name: 'ML-KEM-768' }, SIG = { name: 'ML-DSA-44' };
+    if (!native) {
+      for (const t of k.mlkemKeygen) {
+        const kp = n.ml_kem768.keygen(get(t, 'coins'));
+        r.check(await isHash(kp.publicKey, t, 'ek') && await isHash(kp.secretKey, t, 'dk'), 'ML-KEM-768 keygen ' + t.id);
+      }
+      for (const t of k.mlkemEncaps) {
+        const m = new Uint8Array(32); m.set(get(t, 'm'));
+        const x = attempt(() => n.ml_kem768.encapsulate(get(t, 'ek'), m));
+        r.check(!!x === t.ok, 'ML-KEM-768 encaps ' + t.id);
+        if (x) r.check(await isHash(x.cipherText, t, 'c') && equal(x.sharedSecret, get(t, 'k')), 'ML-KEM-768 encaps output ' + t.id);
+      }
+      for (const t of k.mlkemDecaps) {
+        const sk = t.coins ? n.ml_kem768.keygen(get(t, 'coins')).secretKey : get(t, 'dk');
+        const ss = attempt(() => n.ml_kem768.decapsulate(get(t, 'c'), sk));
+        r.check(!!ss === t.ok, 'ML-KEM-768 decaps ' + t.id);
+        if (ss) r.check(equal(ss, get(t, 'k')), 'ML-KEM-768 decaps output ' + t.id);
+      }
+      at = part('ML-KEM-768', at);
+      for (const t of k.mldsaKeygen) {
+        const kp = n.ml_dsa44.keygen(get(t, 'seed'));
+        r.check(await isHash(kp.publicKey, t, 'pk') && await isHash(kp.secretKey, t, 'sk'), 'ML-DSA-44 keygen ' + t.id);
+      }
+      for (const t of k.mldsaSign) {
+        const sk = t.seed ? n.ml_dsa44.keygen(get(t, 'seed')).secretKey : get(t, 'sk');
+        const sig = attempt(() => n.ml_dsa44.sign(get(t, 'msg'), sk, { context: get(t, 'ctx'), extraEntropy: t.rnd ? get(t, 'rnd') : false }));
+        r.check(!!sig === t.ok, 'ML-DSA-44 sign ' + t.id);
+        if (sig) r.check(await isHash(sig, t, 'sig'), 'ML-DSA-44 sign output ' + t.id);
+      }
+    } else {
+      const has = await s.importKey('raw-seed', new Uint8Array(64), KEM, false, ['decapsulateBits']).then(() => true, () => false);
+      for (const t of has ? k.mlkemDecaps.filter((x) => x.coins) : []) {
+        let ss = null;
+        try {
+          const sk = await s.importKey('raw-seed', get(t, 'coins'), KEM, false, ['decapsulateBits']);
+          ss = new Uint8Array(await s.decapsulateBits(KEM, sk, get(t, 'c')));
+        } catch {}
+        r.check(!!ss === t.ok && (!ss || equal(ss, get(t, 'k'))), 'ML-KEM-768 decaps ' + t.id);
+      }
+      at = part('ML-KEM-768', at);
+      for (const t of k.mldsaSign.filter((x) => x.seed)) {
+        let ok = false;
+        try {
+          const alg = { ...SIG, context: get(t, 'ctx') };
+          const sk = await s.importKey('raw-seed', get(t, 'seed'), SIG, false, ['sign']);
+          const sig = new Uint8Array(await s.sign(alg, sk, get(t, 'msg')));
+          const pk = n.ml_dsa44.keygen(get(t, 'seed')).publicKey;
+          ok = await isHash(pk, t, 'pk') && n.ml_dsa44.verify(sig, get(t, 'msg'), pk, { context: get(t, 'ctx') });
+        } catch {}
+        r.check(ok === t.ok, 'ML-DSA-44 sign, checked by noble ' + t.id);
+      }
+    }
+    for (const t of k.mldsaVerify) {
+      const pk = unb64u(k.mldsaPublicKeys[t.pk]), ctx = get(t, 'ctx'), sig = get(t, 'sig'), msg = get(t, 'msg');
+      let ok = false;
+      try {
+        ok = native
+          ? await s.verify({ ...SIG, context: ctx }, await s.importKey('raw-public', pk, SIG, true, ['verify']), sig, msg)
+          : n.ml_dsa44.verify(sig, msg, pk, { context: ctx });
+      } catch {}
+      r.check(ok === t.ok, 'ML-DSA-44 verify ' + t.id);
+    }
+    at = part('ML-DSA-44', at);
+    for (const t of k.xwing) {
+      const own = await E2E.kem.expand(get(t, 'sk'));
+      r.check(await isHash(own.publicKey, t, 'pk'), 'X-Wing pk');
+      const { enc, ss } = await E2E.kem.encap(own.publicKey, get(t, 'eseed'));
+      r.check(await isHash(enc, t, 'ct') && equal(ss, get(t, 'ss')), 'X-Wing encapsulate');
+      const key = await E2E.kem.importSeed(get(t, 'sk'), own.publicKey);
+      r.check(equal(await E2E.kem.decap(key, enc), get(t, 'ss')), 'X-Wing decapsulate');
+    }
+    at = part('X-Wing', at);
+    const c = k.composite, pk = get(c, 'pk'), m = get(c, 'm'), ctx = get(c, 'ctx'), sig = get(c, 's'), sigC = get(c, 'sWithContext');
+    r.check(await E2E.sig.verify(pk, m, sig), 'RFC 10073 s');
+    r.check(await E2E.sig.verify(pk, m, sigC, ctx), 'RFC 10073 sWithContext');
+    r.check(!await E2E.sig.verify(pk, m, sigC) && !await E2E.sig.verify(pk, m, sig, ctx), 'RFC 10073: the context counts');
+    for (const [name, b] of brokenSigs(sig, sigC)) r.check(!await E2E.sig.verify(pk, m, b), `RFC 10073: ${name} fails`);
+    const sk = await E2E.sig.importSeeds(get(c, 'sk').slice(0, 32), get(c, 'sk').slice(32), pk).catch(() => null);
+    r.check(!!sk, 'RFC 10073 sk gives pk');
+    if (sk) {
+      r.check(await E2E.sig.verify(pk, m, await E2E.sig.sign(sk, m, ctx), ctx), 'RFC 10073 sk signs');
+      r.check(equal((await E2E.sig.sign(sk, m)).slice(2420), sig.slice(2420)), 'RFC 10073 Ed25519 half');
+    }
+    part('RFC 10073', at);
+    r.notes.push('checks: ' + Object.entries(count).map(([a, b]) => `${a} ${b}`).join(', '));
+    return done(r);
+  }
+
+  // e2e-vectors.json: this suite as a whole, as C++ wrote it. Everything but
+  // the signatures is computed again here and must be the same bytes.
+  async function runSuiteVectors(f) {
+    const r = R();
+    const dec = (o, ...names) => Object.fromEntries(names.map((x) => [x, unb64u(o[x])]));
+    const body = (b) => b.slice(0, -2484);
+    r.check(f.suite.kem === E2E.KEM_ID && f.suite.kdf === 1 && f.suite.aead === E2E.AEAD_AES256GCM && f.suite.sig === E2E.SIG_ID, 'suite numbers');
+    const tp = { tenantId: f.tenant.tenantId, ...dec(f.tenant, 'kem', 'sig') };
+    r.check(b64u(await E2E.keyId(tp)) === f.tenant.keyId && await E2E.pairingCode(tp) === f.tenant.pairingCode, 'tenant key id, pairing code');
+    const t = await E2E.importDecryptKey(unb64u(f.tenant.decryptKey), tp);
+    const signing = await E2E.importSigningKey(unb64u(f.tenant.signingKey), tp);
+    const v = dec(f.venue, 'kem', 'sig', 'mldsaSeed', 'ed25519Seed');
+    const vid = await E2E.venueKeyId(v);
+    r.check(b64u(vid) === f.venue.keyId, 'venue key id');
+    const sigKey = await E2E.sig.importSeeds(v.mldsaSeed, v.ed25519Seed, v.sig);
+
+    const certBytes = unb64u(f.cert.bytes);
+    const cert = await E2E.verifyVenueCert(certBytes, tp, 3n);
+    r.check(!!cert && cert.appId === f.cert.appId && cert.generation === BigInt(f.cert.generation), 'cert verifies');
+    r.check(!await E2E.verifyVenueCert(certBytes, tp, 4n), 'cert below the minimum generation is refused');
+    r.check(equal(body(await E2E.signVenueCert({ tenantId: tp.tenantId, appId: f.cert.appId, generation: BigInt(f.cert.generation), venue: v }, signing)),
+      body(certBytes)), 'cert bytes');
+    const rotBytes = unb64u(f.rotation.bytes);
+    r.check(!!await E2E.verifyRotation(rotBytes, tp, 1n) && !await E2E.verifyRotation(rotBytes, tp, 2n), 'rotation verifies, once');
+    r.check(equal(body(await E2E.signRotation({ tenantId: tp.tenantId, generation: BigInt(f.rotation.generation),
+      ...dec(f.rotation, 'newKem', 'newSig'), timeMs: BigInt(f.rotation.timeMs) }, signing)), body(rotBytes)), 'rotation bytes');
+
+    for (const e of f.envelopes) {
+      const m = meta(e.meta), x = dec(e, 'eseed', 'pt', 'aad', 'key', 'baseNonce', 'exporterSecret', 'chunkKey', 'liveKey', 'env');
+      const tag = `envelope kind ${e.meta.kind}: `;
+      const keyId = await E2E.keyId(tp), aad = E2E.buildAad(m, keyId);
+      r.check(equal(aad, x.aad), tag + 'AAD');
+      const { enc, ctx } = await E2E.setupBaseS(tp.kem, E2E.infoFor(m.kind), x.eseed);
+      const back = await E2E.setupBaseR(enc, t.kemKey, E2E.infoFor(m.kind));
+      for (const [name, c] of [['sender', ctx], ['receiver', back]]) {
+        r.check(equal(c.baseNonce, x.baseNonce) && equal(c.exporterSecret, x.exporterSecret), tag + name + ' nonce, exporter secret');
+        r.check(equal(await c.export(utf8('chunk-key'), 32), x.chunkKey) && equal(await c.export(utf8('live-key'), 32), x.liveKey), tag + name + ' exported keys');
+      }
+      // The key is not exposed: the vector's key opens what the context sealed.
+      const ct = await ctx.seal(aad, x.pt);
+      const ref = await crypto.subtle.importKey('raw', x.key, 'AES-GCM', false, ['decrypt']);
+      r.check(equal(new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: x.baseNonce, additionalData: aad }, ref, ct)), x.pt), tag + 'key');
+      const env = { ver: 1, kem: E2E.KEM_ID, kdf: 1, aead: E2E.AEAD_AES256GCM, sigId: E2E.SIG_ID, keyId, enc, ct, venueKeyId: vid };
+      env.sig = await E2E.sig.sign(sigKey, E2E.envelopeSigInput(aad, env));
+      const own = E2E.encodeEnvelope(env);
+      r.check(equal(body(own), body(x.env)), tag + 'bytes');
+      for (const [name, b] of [['the published one', x.env], ['our own', own]])
+        r.check(equal((await E2E.open(m, b, t, cert)).pt, x.pt), tag + name + ' opens');
+    }
+    for (const c of f.records) {
+      const x = dec(c, 'key', 'header', 'pt', 'ct'), key = await E2E.importRecordKey(x.key);
+      r.check(equal(await E2E.recordSeal(key, c.kind, BigInt(c.counter), x.header, x.pt), x.ct), 'record ' + c.counter);
+      r.check(equal(await E2E.recordOpen(key, c.kind, BigInt(c.counter), x.header, x.ct), x.pt), 'record open ' + c.counter);
+    }
+    return done(r);
+  }
+
+  // Mean milliseconds per operation, for the docs; no check.
+  async function bench() {
+    const t = await newTenant('tenant-bench'), venue = await newVenue(), cert = await certify(t, 'app-1', venue);
+    const m = { tenantId: t.tenantId, appId: 'app-1', kind: 'log', seq: 1n, timeMs: 1766300000000n };
+    const out = {};
+    const time = async (name, f) => {
+      await f();   // warm up
+      const t0 = performance.now(); let n = 0;
+      do { await f(); n++; } while (performance.now() - t0 < 250);
+      out[name] = ((performance.now() - t0) / n).toFixed(2);
+    };
+    const msg = rand(1000), sig = await E2E.sig.sign(venue.sigKey, msg);
+    await time('sign', () => E2E.sig.sign(venue.sigKey, msg));
+    await time('verify', () => E2E.sig.verify(venue.sig, msg, sig));
+    for (const kib of [1, 256]) {
+      const pt = randBig(kib * 1024), { envelope } = await E2E.seal(m, t, venue, pt);
+      await time(`seal ${kib} KiB`, () => E2E.seal(m, t, venue, pt));
+      await time(`open ${kib} KiB`, () => E2E.open(m, envelope, t, cert));
+    }
+    return Object.entries(out).map(([k, v]) => `${k} ${v} ms`).join(', ');
+  }
+
   globalThis.T = {
-    ua: () => navigator.userAgent, use, runVectors, makeTenant, importTests, nativeKemProbe, localTests, openCpp, sealForCpp,
+    ua: () => navigator.userAgent, use, runVectors, runKat, runSuiteVectors, bench, makeTenant, importTests, nativeKemProbe, localTests, openCpp, sealForCpp,
   };
 })();

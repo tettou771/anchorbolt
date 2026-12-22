@@ -1009,16 +1009,45 @@ encrypted, and no key is made or sent. The code is `common/E2E.{h,cpp}` (C++) an
 `server/dashboard/e2e.js` (browser, not yet loaded by the dashboard); both sides
 produce the same bytes, which `scripts/dev/e2e-smoke.sh` checks.
 
-**Primitives.** HPKE (RFC 9180) in Base mode with DHKEM(X25519, HKDF-SHA256),
-HKDF-SHA256 and AES-256-GCM. Every envelope also carries an Ed25519 signature
-by the venue over the whole envelope, so a member (who holds the tenant key and
-could therefore fake an HPKE sender) cannot pass off data as a venue's, and
-serve, without any key, can verify a signature and drop forgeries. All keys
-are raw 32-byte strings; JSON carries them as base64url without padding. X25519
-outputs that are all zero (low-order public keys, RFC 9180 7.1.4) are refused;
-WebCrypto refuses them on its own, the C++ side checks explicitly.
+**Primitives.** Everything is hybrid: a classical and a post-quantum half, and
+breaking one of them gains nothing.
+
+- *Encryption*: HPKE (RFC 9180) in Base mode with KEM `0x647a`,
+  MLKEM768-X25519 (draft-ietf-hpke-pq-05 section 8.2, the same construction as
+  X-Wing, draft-connolly-cfrg-xwing-kem-11), HKDF-SHA256 and AES-256-GCM. The
+  number is registered with IANA; the document is still a draft.
+- *Signatures*: ML-DSA-44 with Ed25519, the composite
+  `id-MLDSA44-Ed25519-SHA512` of RFC 10073. Both halves must verify. Its `ctx`
+  is empty, as everything signed starts with a tag of its own (below).
+
+Every envelope also carries a signature by the venue over the whole envelope,
+so a member (who holds the tenant's decryption key and could therefore fake an
+HPKE sender) cannot pass off data as a venue's, and serve, without any key, can
+verify a signature and drop forgeries. The signature is verified before the
+private key is used. A public key of a KEM is ML-KEM-768 (1184 bytes) then
+X25519 (32); a public signature key is ML-DSA-44 (1312) then Ed25519 (32); a
+signature is ML-DSA-44 (2420) then Ed25519 (64). JSON carries bytes as
+base64url without padding. X25519 outputs that are all zero (low-order public
+keys, RFC 9180 7.1.4) and malformed ML-KEM keys (FIPS 203 7.2) are refused on
+both sides by our own checks. A signature is not unique for its message
+(ML-DSA is randomised, and RFC 10073 claims no more), so its bytes are never an
+id and never detect a replay.
+
+There is one suite, and nothing negotiates. Every signed or hashed input
+contains the suite numbers, and a reader accepts exactly the suite of the key
+it has pinned, whatever number a message carries. An X25519- or Ed25519-only
+key, envelope or certificate does not decode.
+
+| number | value | from |
+|---|---|---|
+| kem_id | 0x647a | HPKE registry |
+| kdf_id | 0x0001 | HPKE registry |
+| aead_id | 0x0002 | HPKE registry |
+| sig_id | 0x0027 | our own number: 39, the last arc of the algorithm's OID 1.3.6.1.5.5.7.6.39 |
 
 Integers are big-endian; `str16` is a u16 length followed by that many bytes.
+`keys` is a pair of public keys with their suites, 2564 bytes:
+`u16 kem_id | 1216 KEM pk | u16 sig_id | 1344 signature pk`.
 
 **AAD** — never sent as such; both ends rebuild it from the record's plaintext
 metadata, so a ciphertext cannot be moved to another tenant, app, kind,
@@ -1042,17 +1071,18 @@ HPKE `info` is `"anchorbolt/e2e/v1/" + kind name` (`log`, `thumb`, ...,
 | field | size |
 |---|---|
 | ver | u8 = 1 |
-| kem_id, kdf_id, aead_id | u16 each: 0x0020, 0x0001, 0x0002 |
+| kem_id, kdf_id, aead_id, sig_id | u16 each: 0x647a, 0x0001, 0x0002, 0x0027 |
 | key_id | str16: the tenant key id (also in the AAD) |
-| enc | 32: the HPKE encapsulated key |
+| enc | 1120: the HPKE encapsulated key, ML-KEM-768 (1088) then X25519 (32) |
 | ct_len, ct | u32, then the HPKE ciphertext with its 16-byte tag |
 | venue_key_id | str16: the sealing venue's key id |
-| sig | 64: Ed25519 by the venue |
+| sig | 2484: by the venue |
 
 The signature covers `"anchorbolt/e2e/v1/envelope-sig" | u32 len(AAD) | AAD |
 every envelope byte before sig`. Nothing may follow `sig`; the decoders are
-strict. The suite is part of HPKE's key schedule, so it cannot be downgraded;
-anything other than the three ids above is refused today.
+strict. An envelope is 3669 bytes longer than its plaintext (with a
+16-byte `key_id` and `venue_key_id`), so small records should share one, as
+chunks do; a record under an exported key adds only its 16-byte tag.
 
 **Chunks and live frames.** A stream (a log or heartbeat chunk series, a live
 view) starts with one envelope; its HPKE context exports a 32-byte record key
@@ -1070,27 +1100,48 @@ and sends it through serve to the venue; it accepts the stream only when the
 nonce is its own, so serve cannot replay an old recorded stream as live.
 
 **Tenant key hash, key_id and pairing code:**
-`SHA-256("anchorbolt/tenant-key/v1" | str16 tenant_id | X25519 pk | Ed25519 pk)`.
+`SHA-256("anchorbolt/tenant-key/v1" | str16 tenant_id | keys)`, so all four
+public keys are under it.
 `key_id` is its first 16 bytes. The pairing code that the dashboard will put
 into the `start --pair` command is base32 (RFC 4648, no padding) of its first
 20 bytes: 32 characters, 160 bits, compared case-insensitively with `-` and
 spaces ignored. A venue accepts the tenant keys serve hands it only when they
 hash to that code.
 
-**Venue key** — one per venue machine, in the state dir as `venue-key.json`
-(`{"v":1,"x25519":{"sk","pk"},"ed25519":{"seed","pk"}}`), created owner-only
-(0600 on POSIX, a protected owner-only DACL on Windows, like the token files)
-on first use. Loading refuses a file another user can read or own, one whose
-public keys do not match its private keys, or a damaged one, and says what to
-do; it never silently replaces it. Its id is the first 16 bytes of
-`SHA-256("anchorbolt/venue-key/v1" | X25519 pk | Ed25519 pk)`.
+**The tenant's two secrets** are separate objects with separate exported forms:
 
-**Venue certificate** — made by an admin's browser with the tenant's Ed25519
+| secret | exported form | who holds it |
+|---|---|---|
+| decryption key | `"anchorbolt/tenant-decrypt-key/v1" \| str16 tenant_id \| u16 kem_id \| 32 seed` | every member and registered device |
+| signing key | `"anchorbolt/tenant-signing-key/v1" \| str16 tenant_id \| u16 sig_id \| 32 ML-DSA seed \| 32 Ed25519 seed` | admins only |
+
+The signing key makes venue certificates and rotation statements; a viewer, or
+someone who has left, must not be able to. In C++ they are two types without a
+conversion, in JS two kinds of handle, and importing one form as the other
+fails. Importing takes the public keys the caller already trusts and refuses a
+secret that is not theirs. These are the plain bytes; whatever stores or sends
+them wraps them first.
+
+**Venue key** — one per venue machine, in the state dir as `venue-key.json`
+(`{"v":1,"kem":{"id":25722,"seed","pk"},"sig":{"id":39,"mldsaSeed",
+"ed25519Seed","pk"}}`), created owner-only (0600 on POSIX, a protected
+owner-only DACL on Windows, like the token files) on first use. Loading refuses
+a file another user can read or own, one whose public keys do not match its
+private keys, one with other suite numbers, or a damaged one, and says what to
+do; it never silently replaces it. Its id is the first 16 bytes of
+`SHA-256("anchorbolt/venue-key/v1" | keys)`.
+
+**Venue certificate** — made by an admin's browser with the tenant's signing
 key when it approves the pairing of one app; it says "this venue key may speak
-for this app": `u8 ver | str16 tenant_id | str16 app_id | 32 venue X25519 pk |
-32 venue Ed25519 pk | 64 sig`, the signature over `"anchorbolt/venue-cert/v1" |
-every byte before sig`. One certificate per app: a machine that supervises
-several apps keeps one venue key and holds one certificate per app.
+for this app": `u8 ver | u16 sig_id | str16 tenant_id | str16 app_id |
+u64 generation | keys | 2484 sig`, the signature over
+`"anchorbolt/venue-cert/v1" | every byte before sig`. One certificate per app: a
+machine that supervises several apps keeps one venue key and holds one
+certificate per app. `generation` starts at 1 and goes up each time an app gets
+a new certificate. Verifying takes the lowest generation the caller accepts (the
+highest it has seen for the app, or 1) and refuses anything below, so serve
+cannot bring back the certificate of a replaced venue key. A reader that has
+never seen the app cannot tell an old certificate from the current one.
 Verifying or opening an envelope takes only a certificate that has passed
 `verifyVenueCert` (in C++ a `VerifiedVenue`, which nothing else can make; in
 JS an object that `verifyVenueCert` returned), and only when its tenant and
@@ -1099,28 +1150,57 @@ that opens. So a venue can never pass its data off as another app's, even
 with a valid signature of its own. Readers find the certificate by the app
 (app → its certificate), never by the envelope's `venue_key_id`.
 
-**Rotation statement** — new tenant keys, signed by the current tenant Ed25519
-key: `u8 ver | str16 tenant_id | u64 generation | 32 new X25519 pk | 32 new
-Ed25519 pk | i64 time_ms | 64 sig`, the signature over
-`"anchorbolt/rotate/v1" | every byte before sig`. A venue accepts it only for
-its tenant and only when the generation is above the one it holds.
+**Rotation statement** — new tenant keys, signed by the current tenant signing
+key: `u8 ver | u16 sig_id | str16 tenant_id | u64 generation | keys |
+i64 time_ms | 2484 sig`, the signature over `"anchorbolt/rotate/v1" | every
+byte before sig`. A venue accepts it only for its tenant and only when the
+generation is above the one it holds.
 
 **Hygiene.** Secrets are wiped after use (`mbedtls_platform_zeroize`,
 `crypto_wipe`, and zero-fill in JS); ids, codes and tags are compared in
-constant time. Keys come from `psa_generate_random` (OS entropy). If PSA
-Crypto fails to initialise, every operation fails: no key is made, nothing is
-sealed or opened. The PSA calls are serialized by one lock (this build of
-TF-PSA-Crypto has no threading layer). In the browser the tenant's private
-keys are non-extractable `CryptoKey`s; the X25519 output does pass through JS
-memory, as HPKE's key schedule needs it.
+constant time. Keys, and the randomness of each encapsulation and signature,
+come from `psa_generate_random` (OS entropy). If PSA Crypto fails to
+initialise, every operation fails: no key is made, nothing is sealed or
+opened. The PSA calls are serialized by one lock (this build of TF-PSA-Crypto
+has no threading layer).
 
-**Dependencies** (all static, symbols hidden):
+**In the browser** the classical halves are always WebCrypto. The post-quantum
+halves are WebCrypto where the browser has them (`MLKEM768-X25519` and
+`ML-DSA-44`, each found out by using it; Chrome and Edge from 155) and
+`server/dashboard/noble-pqc.js` where it does not (Safari 27 and Firefox 162).
+Both make the same bytes. They differ in this:
+
+- With WebCrypto every private key is a non-extractable `CryptoKey`. With noble
+  the ML-KEM or ML-DSA half is an expanded key in JS memory for as long as its
+  handle lives; only the X25519 or Ed25519 half is non-extractable. The seed is
+  wiped as soon as it is expanded or imported.
+- noble has had no independent audit and does not promise constant time.
+  Because `open()` verifies the venue's signature first, only a certified
+  venue can choose what the private key is used on.
+- In both cases HPKE's shared secret passes through JS memory, as its key
+  schedule needs it, and is wiped.
+- WebCrypto in Chrome 156 imports a low-order X25519 half and a malformed
+  ML-KEM key without complaint and refuses them on use: encapsulate and
+  decapsulate each refused all 7 low-order points. `e2e.js` does not rely on
+  that and checks both itself, at import too. The smoke prints what the browser
+  it runs in does.
+
+**Dependencies** (in the binaries: all static, symbols hidden):
 
 | library | version | license | used for |
 |---|---|---|---|
 | [TF-PSA-Crypto](https://github.com/Mbed-TLS/TF-PSA-Crypto) (the crypto half of Mbed TLS 4.1 LTS) | 1.1.2, fetched by `common/anchorbolt.cmake` with a pinned SHA-256 | Apache-2.0 OR GPL-2.0-or-later (used under Apache-2.0) | SHA-256, HMAC, AES-GCM (AES-NI / Arm crypto extensions when present), RNG |
-| [Monocypher](https://monocypher.org) | 4.0.3, vendored in `third_party/monocypher` | BSD-2-Clause or CC0-1.0 (`LICENCE.md`) | X25519, Ed25519 |
-| WebCrypto | the browser's | — | everything in `e2e.js`; no JS library |
+| [Monocypher](https://monocypher.org) | 4.0.3, vendored in `third_party/monocypher` | BSD-2-Clause or CC0-1.0 (`LICENCE.md`) | X25519, Ed25519, SHA-512 |
+| [mlkem-native](https://github.com/pq-code-package/mlkem-native) | 2.1.0 (commit `4d69d6b0358e`), vendored in `third_party/mlkem-native` | Apache-2.0 OR ISC OR MIT (`LICENSE`) | ML-KEM-768, SHA3-256, SHAKE256 |
+| [mldsa-native](https://github.com/pq-code-package/mldsa-native) | 2.1.0 (commit `c9999d77599a`), vendored in `third_party/mldsa-native` | Apache-2.0 OR ISC OR MIT (`LICENSE`) | ML-DSA-44 |
+| [@noble/post-quantum](https://github.com/paulmillr/noble-post-quantum) with the parts of @noble/hashes and @noble/curves it uses | 0.8.0 (both others 2.5.0), one file, `server/dashboard/noble-pqc.js` (49 KB, 17 KB gzipped) | MIT (in the file's header) | ML-KEM-768, ML-DSA-44, SHA3-256, SHAKE256 in browsers without them |
+| WebCrypto | the browser's | — | everything else in `e2e.js` |
+
+mlkem-native and mldsa-native are the unchanged upstream C sources without
+their assembly: portable C on every platform. `scripts/dev/e2e/build-noble.sh`
+builds `noble-pqc.js` from npm packages with pinned hashes and has the exact
+command; `noble-pqc.js.sha256` is checked by CI and by the smoke. The dashboard
+never fetches it from elsewhere.
 
 `third_party/tf-psa-crypto/anchorbolt_crypto_config.h` switches off every
 algorithm the core does not use (except the Curve25519 key type, which keeps
@@ -1130,23 +1210,48 @@ files). On Linux the process also loads the system `libmbedcrypto.so` (Mbed TLS
 `psa_*` and `crypto_*` names. The crypto libraries are built with
 `-fvisibility=hidden` and the binary is linked with `--exclude-libs,ALL`, so
 no such symbol is exported: `nm -D --defined-only anchorbolt | grep -E
-'mbedtls_|psa_|crypto_'` prints nothing, and our calls never bind to the
-system copies. Never link TrussC's `tcxTls` addon (all of Mbed TLS) into this
-binary as well: two PSA cores would define every `psa_*` twice.
+'mbedtls_|psa_|crypto_|ab_|mlk|mld'` prints nothing, and our calls never bind to
+the system copies. Never link TrussC's `tcxTls` addon (all of Mbed TLS) into
+this binary as well: two PSA cores would define every `psa_*` twice.
 
-**Tests.** `anchorbolt e2e-selftest` (not in the help) runs the RFC 9180 Base
-vectors from the cfrg test-vector file (AES-128-GCM and AES-256-GCM,
-`scripts/dev/e2e/hpke-base-vectors.json`), RFC 8032 Ed25519, the low-order
-points, the layouts, every 1-bit change of an envelope, wrong keys, the
-certificate, the rotation statement and the venue key file.
-`scripts/dev/e2e-smoke.sh <binary>` runs that, then the same vectors in
-headless Chrome, then C++ → browser and browser → C++ for signed envelopes,
-exported keys and records, including envelopes that a venue signed for an
-app it is not certified for, which must fail.
+**Tests.** `anchorbolt e2e-selftest` (not in the help) takes the files of
+`scripts/dev/e2e/` with `--vectors`:
+
+| file | what |
+|---|---|
+| `hpke-base-vectors.json` | RFC 9180 key schedule, seal/open and exports (the cfrg file, HKDF-SHA256 with AES-128-GCM and AES-256-GCM) |
+| `hpke-pq-vectors.json` | KEM 0x647a from draft-ietf-hpke-pq |
+| `kat.json` | ML-KEM-768 and ML-DSA-44 (NIST ACVP, Wycheproof), X-Wing, the RFC 10073 composite; `make-kat.py` builds this and the previous file from pinned sources, listed in it (the Wycheproof part is Apache-2.0) |
+| `e2e-vectors.json` | our own, of the whole suite and every format, written by `e2e-selftest make-vectors`: no published vector has 0x647a with AES-256-GCM. A changed file means a changed format |
+
+Without a file it checks RFC 8032 Ed25519, the layouts, the venue key file, and
+what must fail: every 1-bit change of an envelope, cut and longer input, a
+signature with one valid half, one swapped public key of the four, the
+classical suite, low-order points, malformed keys, a certificate below the
+minimum generation or for another app, one exported secret imported as the
+other. `e2e-selftest --bench` times each operation; on a desktop x86-64 sealing
+1 KiB takes about 0.5 ms and opening it 0.35 ms.
+`scripts/dev/e2e-smoke.sh <binary>` runs all that in both binaries, then the
+same files in headless Chrome, then C++ → browser and browser → C++ for signed
+envelopes, exported keys and records; the browser part twice, with WebCrypto and
+with noble.
 
 **Before activation** (stage 2 and later; nothing uses the core until these
 are done):
 
+- the venue's public key is authenticated to the admin's browser. The pairing
+  code only shows the venue the right tenant key; serve could still hand the
+  browser another venue key to certify. The pairing command carries a one-time
+  secret made in the browser, and the venue sends its public keys with a MAC
+  under it, which the browser checks before it signs the certificate.
+- the tenant key hash is in the invite link (after the `#`) and inside each
+  member's own key wrapping, so that a member can tell the tenant key it is
+  handed is the real one: HPKE Base mode does not say who sealed it.
+- the dashboard's private keys live in a dedicated Worker that the page can
+  only ask to decrypt, and a raw key is never stored in IndexedDB.
+- the dashboard has a Content-Security-Policy before it handles any key.
+- browsers and venues remember the highest certificate generation seen for
+  each app, and the highest rotation generation.
 - serve re-sends stored ciphertext as is (never re-encrypts or rebuilds an
   envelope), so a counter or nonce is never reused.
 - serve keeps the chain of rotation statements, and venues and browsers walk

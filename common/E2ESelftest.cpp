@@ -1,17 +1,25 @@
 // `anchorbolt e2e-selftest` (not in the help): known-answer and negative
 // tests of the E2E core, and the C++ half of scripts/dev/e2e-smoke.sh.
 //
-//   anchorbolt e2e-selftest [--vectors <hpke-base-vectors.json>]
+//   anchorbolt e2e-selftest [--vectors <file.json>]... [--bench]
+//   anchorbolt e2e-selftest make-vectors <e2e-vectors.json>
 //   anchorbolt e2e-selftest cross-seal <tenant.json> <out.json> <state.json>
 //   anchorbolt e2e-selftest cross-open <state.json> <tenant.json> <js-out.json>
+//
+// --vectors takes the files of scripts/dev/e2e/: HPKE vectors, kat.json (the
+// parts: ML-KEM-768, ML-DSA-44, X-Wing, the RFC 10073 composite) and
+// e2e-vectors.json (this suite as a whole, written by make-vectors). --bench
+// times the operations instead of testing.
 //
 // Exit 0 when every check passed, 1 otherwise, 2 on a usage error.
 
 #include "E2E.h"
+#include "pqc/pqc.h"
 
 #include <TrussC.h>   // tc::Json
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -951,9 +959,6 @@ void runVenueKeyFileTests(Results& r) {
     fs::remove_all(dir, ec);
 }
 
-// ---------------------------------------------------------------------------
-// cross tests with the browser module (scripts/dev/e2e-smoke.sh)
-
 optional<TenantPublic> tenantFromJson(const Json& j) {
     TenantPublic t;
     t.tenantId = j.value("tenantId", "");
@@ -969,6 +974,286 @@ VenuePublic venueFromJson(const Json& j) {
 Json venueJson(const VenuePublic& v) {
     return Json{{"kem", b64(v.kem)}, {"sig", b64(v.sig)}, {"keyId", b64(venueKeyId(v))}};
 }
+
+// ---------------------------------------------------------------------------
+// published vectors of the parts (scripts/dev/e2e/kat.json, see make-kat.py)
+
+Bytes shaOf(const uint8_t* p, size_t n) {
+    Key32 h{};
+    return sha256(p, n, h) ? B(h) : Bytes{};
+}
+Bytes shaOf(const Bytes& b) { return shaOf(b.data(), b.size()); }
+
+void runKat(Results& r, const Json& k) {
+    auto get = [](const Json& t, const char* f) { return t.contains(f) ? unb64(t[f]) : Bytes{}; };
+    auto name = [](const char* what, const Json& t) { return string(what) + " " + t.value("id", ""); };
+    int before = r.checks;
+    Bytes ek(AB_MLKEM768_PK), dk(AB_MLKEM768_SK), ct(AB_MLKEM768_CT), ss(32);
+    for (auto& t : k["mlkemKeygen"]) {
+        Bytes coins = get(t, "coins");
+        r.check(coins.size() == 64 && ab_mlkem768_keypair(ek.data(), dk.data(), coins.data()) == 0 &&
+                    shaOf(ek) == get(t, "ek") && shaOf(dk) == get(t, "dk"),
+                name("ML-KEM-768 keygen", t));
+    }
+    for (auto& t : k["mlkemEncaps"]) {
+        Bytes pk = get(t, "ek"), m = get(t, "m");
+        m.resize(32);   // refused keys come without one
+        bool ran = pk.size() == ek.size() && ab_mlkem768_encaps(ct.data(), ss.data(), pk.data(), m.data()) == 0;
+        r.check(ran == t.value("ok", false), name("ML-KEM-768 encaps", t));
+        if (ran) r.check(shaOf(ct) == get(t, "c") && ss == get(t, "k"), name("ML-KEM-768 encaps output", t));
+    }
+    for (auto& t : k["mlkemDecaps"]) {
+        Bytes sk = get(t, "dk"), coins = get(t, "coins"), c = get(t, "c");
+        if (coins.size() == 64 && ab_mlkem768_keypair(ek.data(), dk.data(), coins.data()) == 0) sk = dk;
+        bool ran = sk.size() == dk.size() && c.size() == ct.size() && ab_mlkem768_decaps(ss.data(), c.data(), sk.data()) == 0;
+        r.check(ran == t.value("ok", false), name("ML-KEM-768 decaps", t));
+        if (ran) r.check(ss == get(t, "k"), name("ML-KEM-768 decaps output", t));
+    }
+    int mlkem = r.checks - before;
+    before = r.checks;
+    Bytes pk(AB_MLDSA44_PK), sk(AB_MLDSA44_SK), sig(AB_MLDSA44_SIG);
+    for (auto& t : k["mldsaKeygen"]) {
+        Bytes seed = get(t, "seed");
+        r.check(seed.size() == 32 && ab_mldsa44_keypair(pk.data(), sk.data(), seed.data()) == 0 &&
+                    shaOf(pk) == get(t, "pk") && shaOf(sk) == get(t, "sk"),
+                name("ML-DSA-44 keygen", t));
+    }
+    for (auto& t : k["mldsaSign"]) {
+        Bytes key = get(t, "sk"), seed = get(t, "seed"), msg = get(t, "msg"), ctx = get(t, "ctx"), rnd = get(t, "rnd");
+        rnd.resize(32);   // zeros = deterministic
+        bool haveSeed = seed.size() == 32;
+        if (haveSeed) {
+            r.check(ab_mldsa44_keypair(pk.data(), sk.data(), seed.data()) == 0 && shaOf(pk) == get(t, "pk"),
+                    name("ML-DSA-44 sign, key", t));
+            key = sk;
+        }
+        bool ran = key.size() == sk.size() &&
+                   ab_mldsa44_sign(sig.data(), msg.data(), msg.size(), ctx.data(), ctx.size(), rnd.data(), key.data()) == 0;
+        r.check(ran == t.value("ok", false), name("ML-DSA-44 sign", t));
+        if (!ran) continue;
+        r.check(shaOf(sig) == get(t, "sig"), name("ML-DSA-44 sign output", t));
+        if (haveSeed)
+            r.check(ab_mldsa44_verify(sig.data(), msg.data(), msg.size(), ctx.data(), ctx.size(), pk.data()) == 0,
+                    name("ML-DSA-44 sign, verify", t));
+    }
+    for (auto& t : k["mldsaVerify"]) {
+        Bytes key = unb64(k["mldsaPublicKeys"][t.value("pk", 0)]), msg = get(t, "msg"), ctx = get(t, "ctx"), s = get(t, "sig");
+        bool ok = key.size() == pk.size() && s.size() == sig.size() &&
+                  ab_mldsa44_verify(s.data(), msg.data(), msg.size(), ctx.data(), ctx.size(), key.data()) == 0;
+        r.check(ok == t.value("ok", false), name("ML-DSA-44 verify", t));
+    }
+    int mldsa = r.checks - before;
+    before = r.checks;
+    for (auto& t : k["xwing"]) {
+        Secret32 seed = S(get(t, "sk")), out, back;
+        Bytes eseed = get(t, "eseed");
+        KemEnc enc{};
+        auto kp = kemFromSeed(seed);
+        r.check(kp && shaOf(B(kp->pk)) == get(t, "pk"), "X-Wing pk");
+        r.check(kp && kemEncap(kp->pk, enc, out, &eseed) && shaOf(B(enc)) == get(t, "ct") && B(out) == get(t, "ss"), "X-Wing encapsulate");
+        r.check(kemDecap(seed, enc, back) && B(back) == get(t, "ss"), "X-Wing decapsulate");
+    }
+    int xwing = r.checks - before;
+    before = r.checks;
+    {
+        const Json& c = k["composite"];
+        Bytes m = get(c, "m"), ctx = get(c, "ctx"), seeds = get(c, "sk");
+        SigPublic pub;
+        Signature s, sc, own;
+        r.check(fill(pub, get(c, "pk")) && fill(s, get(c, "s")) && fill(sc, get(c, "sWithContext")) && seeds.size() == 64, "RFC 10073 vector sizes");
+        seeds.resize(64);
+        r.check(sigVerify(pub, m, s), "RFC 10073 s");
+        r.check(sigVerify(pub, m, sc, ctx), "RFC 10073 sWithContext");
+        r.check(!sigVerify(pub, m, sc) && !sigVerify(pub, m, s, ctx), "RFC 10073: the context counts");
+        for (auto& [what, bad] : brokenSigs(s, sc)) r.check(!sigVerify(pub, m, bad), "RFC 10073: " + what + " fails");
+        auto kp = sigFromSeeds(S(Bytes(seeds.begin(), seeds.begin() + 32)), S(Bytes(seeds.begin() + 32, seeds.end())));
+        r.check(kp && kp->pk == pub, "RFC 10073 sk gives pk");
+        r.check(kp && sigSign(*kp, m, own, ctx) && sigVerify(pub, m, own, ctx), "RFC 10073 sk signs");
+        // Ed25519 is deterministic, so that half must be the published one.
+        r.check(kp && sigSign(*kp, m, own) && equal(own.end() - 64, own.end(), s.end() - 64), "RFC 10073 Ed25519 half");
+    }
+    cout << "part vectors: ML-KEM-768 " << mlkem << ", ML-DSA-44 " << mldsa << ", X-Wing " << xwing
+         << ", RFC 10073 " << (r.checks - before) << " checks" << endl;
+}
+
+// ---------------------------------------------------------------------------
+// vectors of the whole suite (scripts/dev/e2e/e2e-vectors.json)
+//
+// No published vectors use 0x647a with AES-256-GCM, and none can know these
+// formats. This file was written once by make-vectors; C++ and the browser
+// both recompute it. Every input is fixed, so all of it except the
+// signatures (which are randomised) comes out the same each time.
+
+Secret32 fixedSecret(const string& label) {
+    Bytes in = B("anchorbolt test vector: " + label);
+    return S(shaOf(in));
+}
+
+bool makeSuiteVectors(Json& out) {
+    TenantKeys t;
+    auto tk = kemFromSeed(fixedSecret("tenant kem"));
+    auto ts = sigFromSeeds(fixedSecret("tenant ml-dsa"), fixedSecret("tenant ed25519"));
+    auto nk = kemFromSeed(fixedSecret("next kem"));
+    auto ns = sigFromSeeds(fixedSecret("next ml-dsa"), fixedSecret("next ed25519"));
+    auto vk = kemFromSeed(fixedSecret("venue kem"));
+    auto vs = sigFromSeeds(fixedSecret("venue ml-dsa"), fixedSecret("venue ed25519"));
+    if (!tk || !ts || !nk || !ns || !vk || !vs) return false;
+    t.sec.pub = TenantPublic{"tenant-vectors", tk->pk, ts->pk};
+    t.sec.kemSeed = tk->seed;
+    t.sign = TenantSigningKey{"tenant-vectors", *ts};
+    VenueKey venue{*vk, *vs};
+    VenuePublic vp = venuePublic(venue);
+
+    out["about"] = "Vectors of the whole AnchorBolt E2E suite, written by `anchorbolt e2e-selftest make-vectors`. "
+                   "The keys are fixed test keys. Bytes are base64url.";
+    out["suite"] = Json{{"kem", kKemMlkem768X25519}, {"kdf", kKdfHkdfSha256}, {"aead", kAeadAes256Gcm}, {"sig", kSigMldsa44Ed25519}};
+    out["tenant"] = Json{{"tenantId", t.sec.pub.tenantId}, {"kem", b64(tk->pk)}, {"sig", b64(ts->pk)},
+                         {"decryptKey", b64(exportTenantSecret(t.sec))}, {"signingKey", b64(exportTenantSigningKey(t.sign))},
+                         {"keyId", b64(keyId(t.sec.pub))}, {"pairingCode", pairingCode(t.sec.pub)}};
+    out["venue"] = venueJson(vp);
+    out["venue"]["mldsaSeed"] = b64(B(vs->mldsaSeed));
+    out["venue"]["ed25519Seed"] = b64(B(vs->edSeed));
+    out["cert"] = Json{{"appId", "app-vectors"}, {"generation", 3}, {"bytes", b64(makeCert(t, "app-vectors", vp, 3))}};
+    Rotation rot;
+    rot.tenantId = t.sec.pub.tenantId;
+    rot.generation = 2;
+    rot.newKem = nk->pk;
+    rot.newSig = ns->pk;
+    rot.timeMs = 1766300000000LL;
+    out["rotation"] = Json{{"generation", 2}, {"timeMs", rot.timeMs}, {"newKem", b64(rot.newKem)}, {"newSig", b64(rot.newSig)},
+                           {"bytes", b64(signRotation(rot, t.sign))}};
+
+    Json envs = Json::array();
+    uint64_t seq = 9007199254740993ULL;   // above 2^53
+    for (uint8_t k = 1; k <= 9; k++) {
+        Meta m{t.sec.pub.tenantId, "app-vectors", (Kind)k, seq++, 1766300000000LL + k};
+        string text = k == 1 ? "" : string("vector ") + kindName((Kind)k) + " / \xe8\xa8\x98\xe9\x8c\xb2";
+        Bytes eseed = B(fixedSecret("eseed ml-kem " + to_string(k))), x = B(fixedSecret("eseed x25519 " + to_string(k)));
+        eseed.insert(eseed.end(), x.begin(), x.end());
+        Envelope e;
+        e.keyId = keyId(t.sec.pub);
+        e.venueKeyId = venueKeyId(vp);
+        Bytes aad = buildAad(m, e.keyId);
+        hpke::Context ctx;
+        if (!hpke::setupBaseS(t.sec.pub.kem, infoFor(m.kind), e.enc, ctx, &eseed)) return false;
+        auto ct = ctx.seal(aad, B(text));
+        if (!ct) return false;
+        e.ct = *ct;
+        if (!sigSign(venue.sig, envelopeSigInput(aad, e), e.sig)) return false;
+        envs.push_back(Json{{"meta", metaJson(m)}, {"eseed", b64(eseed)}, {"pt", b64(B(text))}, {"aad", b64(aad)},
+                            {"key", b64(ctx.key)}, {"baseNonce", b64(ctx.baseNonce)}, {"exporterSecret", b64(ctx.exporterSecret)},
+                            {"chunkKey", b64(ctx.exportSecret(B(exportLabel(Export::ChunkKey)), 32))},
+                            {"liveKey", b64(ctx.exportSecret(B(exportLabel(Export::LiveKey)), 32))},
+                            {"env", b64(encodeEnvelope(e))}});
+        // The seq goes through JSON as text: above 2^53 a browser would round it.
+        envs.back()["meta"]["seq"] = to_string(m.seq);
+    }
+    out["envelopes"] = envs;
+    Json recs = Json::array();
+    for (uint64_t c : {(uint64_t)0, (uint64_t)1, (uint64_t)9007199254740993ULL}) {
+        Bytes header = B("header " + to_string(c)), pt = B("record " + to_string(c));
+        Secret32 key = fixedSecret("record key");
+        auto ct = recordSeal(key, Kind::Live, c, header, pt);
+        if (!ct) return false;
+        recs.push_back(Json{{"key", b64(B(key))}, {"kind", (int)Kind::Live}, {"counter", to_string(c)},
+                            {"header", b64(header)}, {"pt", b64(pt)}, {"ct", b64(*ct)}});
+    }
+    out["records"] = recs;
+    return true;
+}
+
+void runSuiteVectors(Results& r, const Json& file) {
+    int before = r.checks;
+    // Recompute the whole file; only the signatures may differ.
+    Json own;
+    r.check(makeSuiteVectors(own), "suite vectors recomputed");
+    auto cut = [](const Json& j) {
+        Bytes b = unb64(j);
+        b.resize(b.size() > kSignatureLen ? b.size() - kSignatureLen : 0);
+        return b;
+    };
+    for (const char* k : {"suite", "tenant", "venue", "records"}) r.check(own[k] == file.value(k, Json()), string("suite vectors: ") + k);
+    for (const char* k : {"cert", "rotation"}) {
+        Json a = own[k], b = file.value(k, Json::object());
+        r.check(!cut(a["bytes"]).empty() && cut(a["bytes"]) == cut(b["bytes"]), string("suite vectors: ") + k + " bytes");
+        a.erase("bytes");
+        b.erase("bytes");
+        r.check(a == b, string("suite vectors: ") + k);
+    }
+    const Json fe = file.value("envelopes", Json::array());
+    r.check(fe.size() == 9 && own["envelopes"].size() == 9, "suite vectors: 9 envelopes");
+    for (size_t i = 0; i < fe.size() && i < own["envelopes"].size(); i++) {
+        Json a = own["envelopes"][i], b = fe[i];
+        r.check(!cut(a["env"]).empty() && cut(a["env"]) == cut(b["env"]), "suite vectors: envelope bytes " + to_string(i));
+        a.erase("env");
+        b.erase("env");
+        r.check(a == b, "suite vectors: envelope " + to_string(i) + " key, nonce, exports");
+    }
+    // The file's own signatures verify and its envelopes open.
+    auto t = tenantFromJson(file.value("tenant", Json::object()));
+    r.check((bool)t, "suite vectors: tenant");
+    if (!t) return;
+    auto sec = importTenantSecret(unb64(file["tenant"]["decryptKey"]), *t);
+    auto cert = verifyVenueCert(unb64(file["cert"]["bytes"]), *t, 3);
+    r.check(sec && importTenantSigningKey(unb64(file["tenant"]["signingKey"]), *t), "suite vectors: exported tenant keys import");
+    r.check((bool)cert && !verifyVenueCert(unb64(file["cert"]["bytes"]), *t, 4), "suite vectors: cert, generation 3");
+    r.check(verifyRotation(unb64(file["rotation"]["bytes"]), *t, 1) && !verifyRotation(unb64(file["rotation"]["bytes"]), *t, 2),
+            "suite vectors: rotation to generation 2");
+    if (!sec || !cert) return;
+    for (auto& e : fe) {
+        Json mj = e["meta"];
+        mj["seq"] = strtoull(mj.value("seq", "0").c_str(), nullptr, 10);
+        auto pt = open(metaFrom(mj), unb64(e["env"]), *sec, *cert);
+        r.check(pt && *pt == unb64(e["pt"]), "suite vectors: envelope seq " + e["meta"].value("seq", "") + " opens");
+    }
+    cout << "suite vectors: " << (r.checks - before) << " checks" << endl;
+}
+
+// Mean time of each operation, over about half a second each.
+int runBench() {
+    TenantKeys t = makeTenant("tenant-bench");
+    auto venue = venueKeyGenerate();
+    if (!venue) return 1;
+    auto cert = certify(t, "app-1", venuePublic(*venue));
+    if (!cert) return 1;
+    bool allOk = true;
+    auto time = [&](const string& name, auto f) {
+        using clock = chrono::steady_clock;
+        int n = 0;
+        auto t0 = clock::now();
+        double ms = 0;
+        do {
+            if (!f()) allOk = false;
+            n++;
+            ms = chrono::duration<double, milli>(clock::now() - t0).count();
+        } while (ms < 500);
+        ostringstream o;
+        o.precision(3);
+        o << fixed << ms / n;
+        cout << "bench: " << name << string(name.size() < 26 ? 26 - name.size() : 1, ' ') << o.str() << " ms (" << n << " runs)" << endl;
+    };
+    KemEnc enc{};
+    Secret32 ss, ss2;
+    Signature sig{};
+    Bytes msg = randomPayload(1000);
+    time("KEM keygen", [&] { return (bool)kemGenerate(); });
+    time("KEM encapsulate", [&] { return kemEncap(t.sec.pub.kem, enc, ss); });
+    time("KEM decapsulate", [&] { return kemDecap(t.sec.kemSeed, enc, ss2); });
+    time("signature keygen", [&] { return (bool)sigGenerate(); });
+    time("sign", [&] { return sigSign(venue->sig, msg, sig); });
+    time("verify", [&] { return sigVerify(venue->sig.pk, msg, sig); });
+    for (size_t n : {(size_t)1024, (size_t)262144}) {
+        Meta m{"tenant-bench", "app-1", Kind::Log, 1, 1766300000000LL};
+        Bytes pt = randomPayload(n), env;
+        string of = " " + to_string(n / 1024) + " KiB";
+        time("seal" + of, [&] { auto e = seal(m, t.sec.pub, *venue, pt); if (e) env = *e; return (bool)e; });
+        time("open" + of, [&] { return (bool)open(m, env, t.sec, *cert); });
+    }
+    return allOk ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------
+// cross tests with the browser module (scripts/dev/e2e-smoke.sh)
 
 Json recordsJson(const Secret32& key, Kind kind, int n, const string& label) {
     RecordSealer s(key, kind);
@@ -1230,11 +1515,20 @@ int cmdSelftest(const vector<string>& args) {
     }
     if (!args.empty() && args[0] == "cross-seal") return crossSeal(args);
     if (!args.empty() && args[0] == "cross-open") return crossOpen(args);
-    string vectorsFile;
+    if (args.size() == 2 && args[0] == "make-vectors") {
+        Json out;
+        bool ok = makeSuiteVectors(out) && writeJson(args[1], out);
+        cout << (ok ? "wrote " : "could not write ") << args[1] << endl;
+        return ok ? 0 : 1;
+    }
+    if (args.size() == 1 && args[0] == "--bench") return runBench();
+    vector<string> files;
     for (size_t i = 0; i < args.size(); i++) {
-        if (args[i] == "--vectors" && i + 1 < args.size()) vectorsFile = args[++i];
+        if (args[i] == "--vectors" && i + 1 < args.size()) files.push_back(args[++i]);
         else {
-            cerr << "usage: anchorbolt e2e-selftest [--vectors <file>]\n"
+            cerr << "usage: anchorbolt e2e-selftest [--vectors <file>]...\n"
+                    "       anchorbolt e2e-selftest --bench\n"
+                    "       anchorbolt e2e-selftest make-vectors <out.json>\n"
                     "       anchorbolt e2e-selftest cross-seal <tenant.json> <out.json> <state.json>\n"
                     "       anchorbolt e2e-selftest cross-open <state.json> <tenant.json> <js-out.json>\n";
             return 2;
@@ -1243,16 +1537,23 @@ int cmdSelftest(const vector<string>& args) {
     Results r;
     int encs = 0, vecs = 0;
     for (auto& v : embeddedVectors()) runHpkeVector(r, v, nullptr);
-    if (!vectorsFile.empty()) {
-        auto vj = readJson(vectorsFile);
-        r.check(vj && vj->is_array(), "vectors file readable");
-        if (vj && vj->is_array()) {
-            for (auto& v : *vj) {
-                if (v.value("mode", -1) != 0 || v.value("kdf_id", 0) != kKdfHkdfSha256) continue;
-                runHpkeVector(r, v, &encs);
-                vecs++;
-            }
+    for (auto& f : files) {
+        auto vj = readJson(f);
+        bool known = vj && (vj->is_array() || (vj->is_object() && (vj->contains("kat") || vj->contains("suite"))));
+        r.check(known, "vectors file readable: " + f);
+        if (!known) continue;
+        if (vj->is_object()) {
+            if (vj->contains("kat")) runKat(r, *vj);
+            else runSuiteVectors(r, *vj);
+            continue;
         }
+        for (auto& v : *vj) {
+            if (v.value("mode", -1) != 0 || v.value("kdf_id", 0) != kKdfHkdfSha256) continue;
+            runHpkeVector(r, v, &encs);
+            vecs++;
+        }
+    }
+    if (vecs) {
         cout << "hpke vectors: " << vecs << " Base-mode suites, " << encs << " encryptions" << endl;
     }
     int before = r.checks;

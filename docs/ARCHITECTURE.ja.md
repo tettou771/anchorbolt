@@ -302,45 +302,78 @@ speed と balanced の幅の上限は、mode の上限、browser の `w`、`serv
 
 予定：venue が log、画像、heartbeat、event の本文を、tenant の公開鍵で暗号化して送ります。serve の disk、backup、data の写しには暗号文しか残りません。tenant の秘密鍵はメンバーの browser と登録した device にだけあり、serve にはありません。**段 1 は、暗号の土台と下の byte の形だけです**。`start` と `serve` はまだ呼ばず、何も暗号化せず、鍵も作らず送りません。コードは `common/E2E.{h,cpp}`（C++）と `server/dashboard/e2e.js`（browser 用。dashboard はまだ読み込みません）。両側が同じ byte を作ることを `scripts/dev/e2e-smoke.sh` で確かめます。
 
-**方式。** HPKE（RFC 9180）の Base mode。DHKEM(X25519, HKDF-SHA256)、HKDF-SHA256、AES-256-GCM。どの封筒にも、venue の Ed25519 の署名を封筒全体に付けます。tenant の鍵を持つメンバーでも venue になりすませず、鍵を持たない serve も署名を確かめて偽物を捨てられます。鍵はどれも raw の 32 byte で、JSON の中では padding 無しの base64url です。X25519 の結果が全部 0 になる物（low-order の公開鍵、RFC 9180 7.1.4）は断ります。
+**方式。** 全部 hybrid で、従来の暗号と post-quantum の両方を使います。片方が破れても何も得られません。
 
-整数は big-endian。`str16` は u16 の長さとその byte 列です。
+- 暗号化：HPKE（RFC 9180）の Base mode。KEM は `0x647a`、MLKEM768-X25519（draft-ietf-hpke-pq-05 の 8.2。X-Wing、draft-connolly-cfrg-xwing-kem-11 と同じ作り）、HKDF-SHA256、AES-256-GCM。番号は IANA に登録済みですが、文書はまだ draft です。
+- 署名：ML-DSA-44 と Ed25519 の composite、`id-MLDSA44-Ed25519-SHA512`（RFC 10073）。両方の署名が正しい時だけ通します。`ctx` は空です。署名の対象は、どれも専用の tag で始まります。
+
+どの envelope にも、venue の署名を envelope 全体に付けます。tenant の復号の鍵を持つメンバーでも venue になりすませず、鍵を持たない serve も署名を確かめて偽物を捨てられます。署名を確かめてから、秘密鍵を使います。KEM の公開鍵は ML-KEM-768（1184 byte）と X25519（32）、署名の公開鍵は ML-DSA-44（1312）と Ed25519（32）、署名は ML-DSA-44（2420）と Ed25519（64）を、この順に並べた物です。JSON の中では padding 無しの base64url です。X25519 の結果が全部 0 になる物（low-order の公開鍵、RFC 9180 7.1.4）と、形の正しくない ML-KEM の公開鍵（FIPS 203 7.2）は、両側とも自前の検査で断ります。署名の byte 列は message ごとに 1 つとは限らないので、ID や replay の検出には使いません。
+
+suite は 1 つだけで、交渉はしません。署名と hash の対象には必ず suite の番号が入り、受け手は、固定した鍵の suite だけを受け取ります。message に書かれた番号では選びません。X25519 だけ、Ed25519 だけの鍵、envelope、証明書は decode できません。番号は kem_id `0x647a`、kdf_id `0x0001`、aead_id `0x0002`（どれも HPKE の registry）、sig_id `0x0027`（AnchorBolt だけの番号。OID 1.3.6.1.5.5.7.6.39 の最後の 39）。
+
+整数は big-endian。`str16` は u16 の長さとその byte 列です。`keys` は公開鍵の組で、`u16 kem_id | 1216 KEM の pk | u16 sig_id | 1344 署名の pk`（2564 byte）です。
 
 **AAD**（送らず、両側が平文の metadata から作り直す）：`u8 ver(1) | str16 tenant_id | str16 app_id | u8 kind | u64 seq | i64 time_ms | str16 key_id`。kind は 1 log、2 thumb、3 screenshot、4 heartbeat、5 health、6 event、7 meta（app の名前、Description）、8 live（stream の setup）、9 member-key。HPKE の `info` は `"anchorbolt/e2e/v1/" + kind の名前`。
 
-**封筒**：`u8 ver(1) | u16 kem_id(0x0020) | u16 kdf_id(0x0001) | u16 aead_id(0x0002) | str16 key_id | 32 enc | u32 ct_len | ct | str16 venue_key_id | 64 sig`。署名は `"anchorbolt/e2e/v1/envelope-sig" | u32 len(AAD) | AAD | sig より前の封筒の全 byte` にかけます。sig の後ろに byte があれば断ります。
+**envelope**：`u8 ver(1) | u16 kem_id | u16 kdf_id | u16 aead_id | u16 sig_id | str16 key_id | 1120 enc | u32 ct_len | ct | str16 venue_key_id | 2484 sig`。`enc` は ML-KEM-768（1088）と X25519（32）。署名は `"anchorbolt/e2e/v1/envelope-sig" | u32 len(AAD) | AAD | sig より前の envelope の全 byte` にかけます。sig の後ろに byte があれば断ります。envelope は平文より 3669 byte 長くなるので、小さい record は chunk のように 1 つの envelope にまとめます。Export した鍵の record に増えるのは、tag の 16 byte だけです。
 
-**塊と live の frame**：stream の最初の封筒の HPKE context から、`chunk-key` か `live-key` で 32 byte の鍵を Export します。各 record はその鍵の AES-256-GCM で、nonce は `0 が 4 byte | u64 counter`、AAD は `u8 ver | u8 kind | u64 counter | str16 header`（live なら段、幅、crop、window の大きさ）。受け手は前より大きい counter だけを受け取ります。つなぎ直す時は必ず新しい封筒を作るので、同じ鍵で counter を 0 から始めることはありません。
+**chunk と live の frame**：stream の最初の envelope の HPKE context から、`chunk-key` か `live-key` で 32 byte の鍵を Export します。各 record はその鍵の AES-256-GCM で、nonce は `0 が 4 byte | u64 counter`、AAD は `u8 ver | u8 kind | u64 counter | str16 header`（live なら step、幅、crop、window の大きさ）。受け手は前より大きい counter だけを受け取ります。つなぎ直す時は必ず新しい envelope を作るので、同じ鍵で counter を 0 から始めることはありません。
 
-**live の setup**：kind が live の封筒で、平文は `u8 ver | u8 len | browser の nonce（16〜64 byte）`。browser は自分が出した nonce の時だけ受け取るので、serve は録っておいた古い stream を流せません。
+**live の setup**：kind が live の envelope で、平文は `u8 ver | u8 len | browser の nonce（16〜64 byte）`。browser は自分が出した nonce の時だけ受け取るので、serve は録っておいた古い stream を流せません。
 
-**tenant の鍵の hash**：`SHA-256("anchorbolt/tenant-key/v1" | str16 tenant_id | X25519 pk | Ed25519 pk)`。`key_id` は頭の 16 byte。pairing の command に入れる code は、頭の 20 byte の base32（RFC 4648、padding 無し）で 32 文字、160 bit。
+**tenant の鍵の hash**：`SHA-256("anchorbolt/tenant-key/v1" | str16 tenant_id | keys)`。4 つの公開鍵の全部にかかります。`key_id` は頭の 16 byte。pairing の command に入れる code は、頭の 20 byte の base32（RFC 4648、padding 無し）で 32 文字、160 bit。
 
-**venue の鍵**：venue のマシンごとに 1 つ。状態ディレクトリの `venue-key.json` に、初めて使う時に所有者だけが読める形（POSIX は 0600、Windows は token の file と同じ所有者だけの DACL）で作ります。他のユーザーが読める file、公開鍵が秘密鍵と合わない file、壊れた file は、黙って作り直さずに断り、どうすればいいかを出します。ID は `SHA-256("anchorbolt/venue-key/v1" | X25519 pk | Ed25519 pk)` の頭の 16 byte。
+**tenant の 2 つの秘密**は別の object で、書き出す形も別です：
 
-**venue の証明書**（app の pairing を承認する admin の browser が、tenant の Ed25519 の鍵で作る。「この venue の鍵は、この app の分を作ってよい」という意味）：`u8 ver | str16 tenant_id | str16 app_id | 32 venue の X25519 pk | 32 venue の Ed25519 pk | 64 sig`。署名は `"anchorbolt/venue-cert/v1" | sig より前の全 byte` にかけます。証明書は app ごとに 1 つ。いくつもの app を動かすマシンは、venue の鍵は 1 つで、証明書を app の数だけ持ちます。封筒の検証と復号は、`verifyVenueCert` を通った証明書（C++ は `VerifiedVenue`、JS は `verifyVenueCert` が返した object）しか受け取らず、その tenant と `app_id` が封筒の物と同じ時だけ通します。だから venue は、自分の署名が正しくても、別の app の data になりすませません。証明書は app から引きます。封筒の `venue_key_id` からは引きません。
+| 秘密 | 書き出す形 | 持つ人 |
+|---|---|---|
+| 復号の鍵 | `"anchorbolt/tenant-decrypt-key/v1" \| str16 tenant_id \| u16 kem_id \| 32 seed` | メンバー全員と登録した device |
+| 署名の鍵 | `"anchorbolt/tenant-signing-key/v1" \| str16 tenant_id \| u16 sig_id \| 32 ML-DSA の seed \| 32 Ed25519 の seed` | admin だけ |
 
-**鍵の作り直しの文書**（今の tenant の Ed25519 の鍵で署名）：`u8 ver | str16 tenant_id | u64 generation | 32 新しい X25519 pk | 32 新しい Ed25519 pk | i64 time_ms | 64 sig`。署名は `"anchorbolt/rotate/v1" | sig より前の全 byte` にかけます。venue は、自分の tenant の物で、今の generation より大きい時だけ受け取ります。
+署名の鍵は、venue の証明書と rotation statement を作ります。viewer や抜けた人には作れないようにします。C++ では変換の無い 2 つの型、JS では 2 種類の handle で、片方の形をもう片方として import すると失敗します。import には、もう信じている公開鍵を渡し、それに合わない秘密は断ります。上は生の byte なので、保存や送信の時は必ず包みます。
 
-**後始末**：秘密は使い終わったら消し（`mbedtls_platform_zeroize`、`crypto_wipe`、JS では 0 で埋める）、ID や code は定数時間で比べます。鍵は `psa_generate_random`（OS の entropy）で作ります。PSA Crypto の初期化に失敗したら、どの操作も失敗します（鍵を作らず、暗号化も復号もしない）。
+**venue の鍵**：venue のマシンごとに 1 つ。状態ディレクトリの `venue-key.json`（`{"v":1,"kem":{"id":25722,"seed","pk"},"sig":{"id":39,"mldsaSeed","ed25519Seed","pk"}}`）に、初めて使う時に所有者だけが読める形（POSIX は 0600、Windows は token の file と同じ所有者だけの DACL）で作ります。他のユーザーが読める file、公開鍵が秘密鍵と合わない file、suite の番号が違う file、壊れた file は、黙って作り直さずに断り、どうすればいいかを出します。ID は `SHA-256("anchorbolt/venue-key/v1" | keys)` の頭の 16 byte。
 
-**依存**（どれも static で、symbol は外に出しません）：
+**venue の証明書**（app の pairing を承認する admin の browser が、tenant の署名の鍵で作る。「この venue の鍵は、この app の分を作ってよい」という意味）：`u8 ver | u16 sig_id | str16 tenant_id | str16 app_id | u64 generation | keys | 2484 sig`。署名は `"anchorbolt/venue-cert/v1" | sig より前の全 byte` にかけます。証明書は app ごとに 1 つ。いくつもの app を動かすマシンは、venue の鍵は 1 つで、証明書を app の数だけ持ちます。`generation` は 1 から始まり、その app の証明書を作り直すたびに増えます。検証には、受け付ける最小の generation（その app で見た最大の物。初めてなら 1）を渡し、それより小さい物は断ります。だから serve は、交換した venue の鍵の古い証明書を出し直せません。ただし、その app を初めて見る受け手は、古い証明書と今の証明書を見分けられません。envelope の検証と復号は、`verifyVenueCert` を通った証明書（C++ は `VerifiedVenue`、JS は `verifyVenueCert` が返した object）しか受け取らず、その tenant と `app_id` が envelope の物と同じ時だけ通します。だから venue は、自分の署名が正しくても、別の app の data になりすませません。証明書は app から引きます。envelope の `venue_key_id` からは引きません。
 
-| library | 版 | license | 使う所 |
+**rotation statement**（tenant の新しい鍵。今の tenant の署名の鍵で署名）：`u8 ver | u16 sig_id | str16 tenant_id | u64 generation | keys | i64 time_ms | 2484 sig`。署名は `"anchorbolt/rotate/v1" | sig より前の全 byte` にかけます。venue は、自分の tenant の物で、今の generation より大きい時だけ受け取ります。
+
+**後始末**：秘密は使い終わったら消し（`mbedtls_platform_zeroize`、`crypto_wipe`、JS では 0 で埋める）、ID や code は定数時間で比べます。鍵と、encapsulate と署名ごとの乱数は、`psa_generate_random`（OS の entropy）で作ります。PSA Crypto の初期化に失敗したら、どの操作も失敗します（鍵を作らず、暗号化も復号もしない）。
+
+**browser では**、従来の暗号の側はいつも WebCrypto です。post-quantum の側は、browser にあれば WebCrypto（`MLKEM768-X25519` と `ML-DSA-44`。実際に使ってみて判定する。Chrome と Edge は 155 以降）、無ければ `server/dashboard/noble-pqc.js`（Safari 27、Firefox 162）を使います。作る byte は同じですが、次の違いがあります：
+
+- WebCrypto では、秘密鍵は全部 non-extractable の `CryptoKey` です。noble では、ML-KEM と ML-DSA の側の展開した鍵が、handle がある間ずっと JS の memory に残ります。non-extractable なのは X25519 と Ed25519 の側だけです。seed は、展開か import をしたらすぐ消します。
+- noble は第三者の監査を受けておらず、処理時間が一定である保証もありません。`open()` は venue の署名を先に確かめるので、秘密鍵を使う対象を選べるのは、証明書のある venue だけです。
+- どちらでも、HPKE の shared secret は key schedule のために JS の memory を通り、その後で消します。
+- Chrome 156 の WebCrypto は、low-order の X25519 と、形の正しくない ML-KEM の公開鍵を、import では断らず、使う時に断ります（low-order の 7 点は、encapsulate も decapsulate も全部断った）。`e2e.js` はそれに頼らず、import の時も含めて自分で検査します。smoke は、動かした browser がどうだったかを表示します。
+
+**依存**（binary の中の物はどれも static で、symbol は外に出しません）：
+
+| library | version | license | 使う所 |
 |---|---|---|---|
 | [TF-PSA-Crypto](https://github.com/Mbed-TLS/TF-PSA-Crypto)（Mbed TLS 4.1 LTS の暗号の部分） | 1.1.2。`common/anchorbolt.cmake` が SHA-256 を固定して取ってくる | Apache-2.0 OR GPL-2.0-or-later（Apache-2.0 で使う） | SHA-256、HMAC、AES-GCM、乱数 |
-| [Monocypher](https://monocypher.org) | 4.0.3。`third_party/monocypher` に同梱 | BSD-2-Clause か CC0-1.0（`LICENCE.md`） | X25519、Ed25519 |
-| WebCrypto | browser の物 | — | `e2e.js` の全部。JS の library は無し |
+| [Monocypher](https://monocypher.org) | 4.0.3。`third_party/monocypher` に同梱 | BSD-2-Clause か CC0-1.0（`LICENCE.md`） | X25519、Ed25519、SHA-512 |
+| [mlkem-native](https://github.com/pq-code-package/mlkem-native) | 2.1.0（commit `4d69d6b0358e`）。`third_party/mlkem-native` に同梱 | Apache-2.0 OR ISC OR MIT（`LICENSE`） | ML-KEM-768、SHA3-256、SHAKE256 |
+| [mldsa-native](https://github.com/pq-code-package/mldsa-native) | 2.1.0（commit `c9999d77599a`）。`third_party/mldsa-native` に同梱 | Apache-2.0 OR ISC OR MIT（`LICENSE`） | ML-DSA-44 |
+| [@noble/post-quantum](https://github.com/paulmillr/noble-post-quantum) と、それが使う @noble/hashes、@noble/curves の一部 | 0.8.0（他の 2 つは 2.5.0）。1 file にまとめた `server/dashboard/noble-pqc.js`（49 KB、gzip で 17 KB） | MIT（file の頭に全文） | WebCrypto に無い browser での ML-KEM-768、ML-DSA-44、SHA3-256、SHAKE256 |
+| WebCrypto | browser の物 | — | `e2e.js` の残り全部 |
+
+mlkem-native と mldsa-native は、upstream の C の source をそのまま、assembly 抜きで入れています（どの platform でも portable な C）。`noble-pqc.js` は `scripts/dev/e2e/build-noble.sh` が、hash を固定した npm の package から作ります（正確な command もその中）。`noble-pqc.js.sha256` は CI と smoke が確かめます。dashboard が外から取ってくることはありません。
 
 Linux では、process に system の `libmbedcrypto.so`（Mbed TLS 2.28、ffmpeg と librist 経由）と `libsodium` も読み込まれ、同じ `psa_*`、`crypto_*` の名前を持っています。暗号の library は `-fvisibility=hidden` で build し、binary は `--exclude-libs,ALL` で link するので、そういう symbol は 1 つも export されません。TrussC の `tcxTls`（Mbed TLS の全部）を同じ binary に入れないでください。PSA の core が 2 つになり、`psa_*` が二重に定義されます。
 
-**試験**：`anchorbolt e2e-selftest`（help には出さない）と `scripts/dev/e2e-smoke.sh <binary>`。詳しくは英語版を見てください。
+**試験**：`anchorbolt e2e-selftest`（help には出さない）に、`scripts/dev/e2e/` の file を `--vectors` で渡します。公式の vector は RFC 9180、KEM 0x647a（draft-ietf-hpke-pq）、ML-KEM-768 と ML-DSA-44（ACVP、Wycheproof）、X-Wing、RFC 10073。suite 全体の物は公式に無いので、自前の `e2e-vectors.json` を C++ と browser の両方で確かめます。`e2e-selftest --bench` は、操作ごとの時間を出します。`scripts/dev/e2e-smoke.sh <binary>` は、それを両方の binary と headless Chrome（WebCrypto と noble で 1 回ずつ）で動かし、C++ と browser の間を両方向で確かめます。詳しくは英語版を見てください。
 
 **有効にする前にやる事**（段 2 以降。これが済むまで、この土台は使いません）：
 
-- serve は、保存した暗号文をそのまま送り直す（封筒を作り直さない）。
-- serve が鍵の作り直しの文書の chain を持ち、venue と browser は信じている鍵から今の鍵までたどる。
-- 鍵を作り直したら、venue の証明書を全部、新しい鍵で出し直す。
+- venue の公開鍵が本物だと、admin の browser が確かめられるようにする。pairing の code で分かるのは、venue から見た tenant の鍵だけで、serve は browser に別の venue の鍵を渡せる。pairing の command に browser が作った 1 回だけの秘密を入れ、venue は公開鍵にその秘密の MAC を付けて送り、browser はそれを確かめてから証明書に署名する。
+- tenant の鍵の hash を、招待の link（`#` の後ろ）と、メンバーごとの鍵の包みの中に入れる。HPKE の Base mode では誰が作ったか分からないので、渡された tenant の鍵が本物かをこれで確かめる。
+- dashboard の秘密鍵は専用の Worker に置き、page からは復号を頼むことしかできない形にする。生の鍵を IndexedDB に置かない。
+- 鍵を扱う前に、dashboard に Content-Security-Policy を入れる。
+- browser と venue は、app ごとに見た証明書の最大の generation と、rotation の最大の generation を覚える。
+- serve は、保存した暗号文をそのまま送り直す（envelope を作り直さない）。
+- serve が rotation statement の chain を持ち、venue と browser は信じている鍵から今の鍵までたどる。
+- rotation の後は、venue の証明書を全部、新しい鍵で出し直す。
 - venue の証明書の取り消し（外したマシン、pairing し直した app）。
 - Windows では、venue の鍵の file を読む時にも DACL を確かめる（今は作る時だけ）。
 

@@ -1,16 +1,24 @@
 #!/usr/bin/env bash
 # E2E crypto core smoke test (stage 1; docs/ARCHITECTURE.md "E2E encryption").
 # Builds nothing. Checks:
-#   a. `anchorbolt e2e-selftest --vectors`: the cfrg HPKE Base-mode vectors
-#      (AES-128-GCM and AES-256-GCM, 514 encryptions), RFC 8032 Ed25519, the
-#      low-order X25519 points, envelope / AAD / record layouts, every 1-bit
-#      change of an envelope, wrong keys, venue cert and rotation statement,
-#      the venue key file (0600, reload, refusals)
-#   b. headless Chrome with server/dashboard/e2e.js: the same vectors and
-#      layouts, then C++ seals and the browser opens, and the browser seals
-#      (and signs a venue cert and a rotation) and C++ opens: envelopes with
-#      signatures, exported keys, chunk and live records with counters
-#   Part b is skipped (exit status unaffected) when no Chrome or no Node 22+
+#   a. both binaries, `e2e-selftest --vectors` with every file of
+#      scripts/dev/e2e/:
+#        hpke-base-vectors.json  RFC 9180 key schedule, seal/open and exports
+#                                (cfrg; its classical KEM is not used)
+#        hpke-pq-vectors.json    KEM 0x647a (draft-ietf-hpke-pq)
+#        kat.json                ML-KEM-768 and ML-DSA-44 (ACVP, Wycheproof),
+#                                X-Wing, the RFC 10073 composite
+#        e2e-vectors.json        our own, of the suite as a whole
+#      and RFC 8032 Ed25519, the low-order X25519 points, the layouts, and
+#      what must fail: changed and cut envelopes, one valid half of a
+#      signature, a swapped public key, an old certificate generation, the
+#      classical suite, wrong keys, a venue key file others can read
+#   b. the SHA-256 of server/dashboard/noble-pqc.js
+#   c. headless Chrome with server/dashboard/e2e.js: the same files, then C++
+#      seals and the browser opens, and the browser seals (and signs a venue
+#      cert and a rotation) and C++ opens. Twice: with the browser's own
+#      ML-KEM / ML-DSA (skipped when it has none) and with noble-pqc.js
+#   Part c is skipped (exit status unaffected) when no Chrome or no Node 22+
 #   is found. Set CHROME=<path> to pick a browser.
 #
 #   scripts/dev/e2e-smoke.sh <path to anchorbolt binary>
@@ -35,7 +43,12 @@ if [ ! -x "$SBIN" ]; then
     exit 2
 fi
 HERE=$(cd "$(dirname "$0")" && pwd)
-VECTORS=$HERE/e2e/hpke-base-vectors.json
+VECTORS=()
+SELFTEST_ARGS=()
+for f in hpke-base-vectors hpke-pq-vectors kat e2e-vectors; do
+    VECTORS+=("$HERE/e2e/$f.json")
+    SELFTEST_ARGS+=(--vectors "$HERE/e2e/$f.json")
+done
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-e2e.XXXXXX")
 T=$(cd "$T" && pwd)
@@ -55,8 +68,8 @@ fail=0
 # Both binaries carry the same E2E core.
 for B in "$BIN" "$SBIN"; do
     echo "== a. C++ selftest ($(basename "$B"))"
-    if TMPDIR=$T "$B" e2e-selftest --vectors "$VECTORS" > "$T/selftest.out" 2>&1; then
-        tail -n 3 "$T/selftest.out"
+    if TMPDIR=$T "$B" e2e-selftest "${SELFTEST_ARGS[@]}" > "$T/selftest.out" 2>&1; then
+        tail -n 5 "$T/selftest.out"
     else
         cat "$T/selftest.out"
         echo "FAIL: e2e-selftest ($(basename "$B"))"
@@ -74,11 +87,14 @@ for B in "$BIN" "$SBIN"; do
     fi
 done
 
-echo "== b. browser (server/dashboard/e2e.js, noble-pqc.js)"
-if ! (cd "$HERE/../../server/dashboard" && sha256sum -c noble-pqc.js.sha256); then
+echo "== b. the vendored bundle"
+if command -v sha256sum >/dev/null 2>&1; then SHA=(sha256sum); else SHA=(shasum -a 256); fi   # macOS
+if ! (cd "$HERE/../../server/dashboard" && "${SHA[@]}" -c noble-pqc.js.sha256); then
     echo "FAIL: server/dashboard/noble-pqc.js is not the file that was reviewed (scripts/dev/e2e/build-noble.sh)"
     fail=1
 fi
+
+echo "== c. browser (server/dashboard/e2e.js)"
 CHROME=${CHROME:-}
 if [ -z "$CHROME" ]; then
     for c in google-chrome google-chrome-stable chromium chromium-browser; do
@@ -98,7 +114,7 @@ else
         CHROME_TMP_MADE=$CHROME_TMPDIR
     fi
     mkdir -p "$CHROME_TMPDIR" "$T/browser"
-    if CHROME_TMPDIR=$CHROME_TMPDIR TMPDIR=$T node "$HERE/e2e/run.mjs" "$BIN" "$CHROME" "$T/browser" "$VECTORS" \
+    if CHROME_TMPDIR=$CHROME_TMPDIR TMPDIR=$T node "$HERE/e2e/run.mjs" "$BIN" "$CHROME" "$T/browser" "${VECTORS[@]}" \
             > "$T/browser.out" 2>&1; then
         grep -E "^(browser|js |cpp |cross|RESULT)" "$T/browser.out"
     else
