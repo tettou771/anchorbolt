@@ -74,7 +74,11 @@ for B in "$BIN" "$SBIN"; do
     fi
 done
 
-echo "== b. browser (server/dashboard/e2e.js)"
+echo "== b. browser (server/dashboard/e2e.js, noble-pqc.js)"
+if ! (cd "$HERE/../../server/dashboard" && sha256sum -c noble-pqc.js.sha256); then
+    echo "FAIL: server/dashboard/noble-pqc.js is not the file that was reviewed (scripts/dev/e2e/build-noble.sh)"
+    fail=1
+fi
 CHROME=${CHROME:-}
 if [ -z "$CHROME" ]; then
     for c in google-chrome google-chrome-stable chromium chromium-browser; do
@@ -96,7 +100,7 @@ else
     mkdir -p "$CHROME_TMPDIR" "$T/browser"
     if CHROME_TMPDIR=$CHROME_TMPDIR TMPDIR=$T node "$HERE/e2e/run.mjs" "$BIN" "$CHROME" "$T/browser" "$VECTORS" \
             > "$T/browser.out" 2>&1; then
-        grep -E "^(browser|js |cpp |cross|tenant|RESULT)" "$T/browser.out"
+        grep -E "^(browser|js |cpp |cross|RESULT)" "$T/browser.out"
     else
         cat "$T/browser.out"
         echo "FAIL: browser part"
