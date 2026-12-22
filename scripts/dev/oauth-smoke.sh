@@ -1062,7 +1062,7 @@ ln -s "$T/elsewhere" "$DATA/operators.lock"
 "$SBIN" token renew root --data "$DATA" > "$T/out" 2>&1; RC=$?
 check "j10c a symbolic link is not followed" eval 'is "$RC" 1 && grep -q "symbolic link" "$T/out" && [ ! -e "$T/elsewhere" ]'
 "$SBIN" token agent new 'bad id' --data "$T/data4" > "$T/out" 2>&1; RC=$?
-check "j11 token agent new refuses an id the server would not take" \
+check "j10d token agent new refuses an id the server would not take" \
     eval 'is "$RC" 1 && grep -qF "invalid app id '"'bad id'"'" "$T/out" && ! grep -q "tc-" "$T/out"'
 
 echo
