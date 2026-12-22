@@ -327,6 +327,8 @@ struct Approval {
     string  status = "pending";  // pending | approved | denied | expired
     string  decidedBy;
     Json    result;          // MCP-shaped execution result (set on approval)
+    string  outcome;         // once an approved call finished: "ok" | "failed";
+                             // "unknown" = serve restarted while it ran
     string  requestedVia;    // the AI client asking for them (OAuth), else empty
     string requester() const { return token::displayName(requestedBy, requestedVia); }
 };
@@ -440,9 +442,28 @@ void serveNotify(const fs::path& dataDir, const string& app,
     if (n) n->notify(event, msg, app, token::groupOf(dataDir.string(), app));
 }
 
-// Persist the queue (caller holds g_approvalsMutex). Decided entries are kept
-// so `get_approval` / the CLI can report the outcome; pruneApprovals ages them
-// out after keepDays. Written atomically (owner-only): the CLI reads this file
+// What the server writes of an approval: a status line — who asked for which
+// tool on which app, when, the decision and (once an approved call finished)
+// whether it went well. Its arguments and result are content: they live in
+// memory only (g_approvals), at most kApprovalContentSec after the request
+// ended, and are never written. That clock and the retention below count from
+// `expires`, the end of the approval window: there is no decision time of its
+// own, but every decision happens before it (decideApproval refuses later
+// ones) and an expired entry is marked right after it. Old entries without it
+// fall back to created.
+constexpr int64_t kApprovalContentSec = 24 * 3600;
+
+int64_t approvalEnded(const Approval& a) { return a.expires > 0 ? a.expires : a.created; }
+
+// An approved call's result (caller holds g_approvalsMutex).
+void setApprovalResult(Approval& a, Json result) {
+    a.outcome = result.is_object() && result.value("isError", false) ? "failed" : "ok";
+    a.result = std::move(result);
+}
+
+// Persist the status lines (caller holds g_approvalsMutex). Decided entries
+// are kept so `get_approval` / the CLI can report the outcome; pruneApprovals
+// ages them out. Written atomically (owner-only): the CLI reads this file
 // while serve rewrites it, and a crash must not leave half of it.
 void flushApprovals(const fs::path& dataDir) {
     Json all = Json::object();
@@ -453,21 +474,29 @@ void flushApprovals(const fs::path& dataDir) {
                   {"status", a.status}};
         if (!a.requestedVia.empty()) e["requestedVia"] = a.requestedVia;
         if (!a.tool.empty()) e["tool"] = a.tool;
-        if (!a.args.is_null() && !a.args.empty()) e["args"] = a.args;
         if (!a.decidedBy.empty()) e["decidedBy"] = a.decidedBy;
-        if (!a.result.is_null()) e["result"] = a.result;
+        if (!a.outcome.empty()) e["outcome"] = a.outcome;
         all[id] = e;
     }
     if (!fileutil::writeAtomic(approvalsPath(dataDir), all.dump(2) + "\n"))
         logWarning("anchorbolt") << "cannot write " << approvalsPath(dataDir).string();
 }
 
+// Load the status lines at serve start. Nothing loaded has its arguments, so
+// a pending entry could only run with none: it is marked expired ("by server
+// restart"), and the requester asks again. An approved entry without an
+// outcome was cut off by the restart: "unknown". A file from before 0.13 has
+// args and result in it; they are read for the outcome only, and the file is
+// rewritten without them at once.
 void loadApprovals(const fs::path& dataDir) {
     ifstream in(approvalsPath(dataDir));
     if (!in) return;
     Json all;
     try { all = Json::parse(in); } catch (...) { return; }
     if (!all.is_object()) return;
+    int64_t now = time(nullptr);
+    int dropped = 0, scrubbed = 0;
+    bool dirty = false;
     lock_guard<mutex> lock(g_approvalsMutex);
     for (auto& [id, e] : all.items()) {
         if (!e.is_object()) continue;
@@ -475,36 +504,48 @@ void loadApprovals(const fs::path& dataDir) {
         a.app         = e.value("app", "");
         a.action      = e.value("action", "");
         a.tool        = e.value("tool", "");
-        a.args        = e.value("args", Json::object());
         a.requestedBy = e.value("requestedBy", "");
         a.requestedVia = e.value("requestedVia", "");
         a.created     = e.value("created", (int64_t)0);
         a.expires     = e.value("expires", (int64_t)0);
         a.status      = e.value("status", "pending");
         a.decidedBy   = e.value("decidedBy", "");
-        if (e.contains("result")) a.result = e["result"];
+        a.outcome     = e.value("outcome", "");
+        if (e.contains("args") || e.contains("result")) ++scrubbed;
+        if (a.status == "approved" && a.outcome.empty()) {
+            const Json* r = e.contains("result") && e["result"].is_object() ? &e["result"] : nullptr;
+            a.outcome = r ? (r->value("isError", false) ? "failed" : "ok") : "unknown";
+            dirty = true;
+        }
+        if (a.status == "pending") {
+            a.status = "expired";
+            if (now <= a.expires) { a.decidedBy = "server restart"; ++dropped; }
+            dirty = true;
+        }
         g_approvals[id] = std::move(a);
     }
+    if (dropped > 0)
+        logNotice("anchorbolt") << "approvals: " << dropped << " pending request(s) dropped by the restart "
+                                   "(their arguments are not kept on disk); the requester has to ask again";
+    if (scrubbed > 0)
+        logNotice("anchorbolt") << "approvals: removed the arguments and results of " << scrubbed
+                                << " entr(ies) from " << approvalsPath(dataDir).string()
+                                << " (written by an older version)";
+    if (dirty || scrubbed > 0) flushApprovals(dataDir);
 }
 
-// Retention for decided entries. They hold the call's arguments and, once
-// run, its result. One that ended without running (denied, expired) goes
-// kUnrunApprovalGraceSec after it ended, whatever --keep-days says: the grace
-// is only so a client polling get_approval still reads "denied" / "expired"
-// instead of "unknown". One that was approved and ran stays for keepDays like
-// other stored data (0 = forever); approvalKeepSec is the one place that
-// decides that. Pending entries never age out here (the sweeper expires them
-// first). An entry has no decision time of its own; `expires` is used
-// instead: every decision happens before it (decideApproval refuses later
-// ones) and an expired entry is marked right after it, so an entry is kept
-// at least its time after it was decided. Old entries without it fall back
-// to created. Done on the in-memory queue, which owns approvals.json, never
-// on the file.
-constexpr int64_t kUnrunApprovalGraceSec = 24 * 3600;
-
-// Seconds a decided entry is kept after it ended; -1 = forever.
-int64_t approvalKeepSec(const string& status, int keepDays) {
-    if (status == "denied" || status == "expired") return kUnrunApprovalGraceSec;
+// Retention, run by the approval sweeper (every 2 s):
+// - arguments and results leave memory kApprovalContentSec after the request
+//   ended, whatever its state;
+// - a denied / expired entry (nothing ran) goes at that same time; the
+//   status line is kept that long only so a client polling get_approval
+//   still reads "denied" / "expired" instead of "unknown";
+// - an approved entry's status line stays for keepDays like other stored
+//   data (0 = forever); approvalKeepSec is the one place that decides that;
+// - pending entries never age out here (the sweeper expires them first).
+// Done on the in-memory queue, which owns approvals.json, never on the file.
+int64_t approvalKeepSec(const string& status, int keepDays) {   // -1 = forever
+    if (status == "denied" || status == "expired") return kApprovalContentSec;
     return keepDays > 0 ? (int64_t)keepDays * 24 * 3600 : -1;
 }
 
@@ -514,9 +555,14 @@ void pruneApprovals(const fs::path& dataDir, int keepDays) {
     {
         lock_guard<mutex> lock(g_approvalsMutex);
         for (auto it = g_approvals.begin(); it != g_approvals.end();) {
-            const Approval& a = it->second;
-            int64_t keep = a.status == "pending" ? -1 : approvalKeepSec(a.status, keepDays);
-            int64_t ended = a.expires > 0 ? a.expires : a.created;
+            Approval& a = it->second;
+            if (a.status == "pending") { ++it; continue; }
+            int64_t ended = approvalEnded(a);
+            if (ended < now - kApprovalContentSec) {   // memory only, nothing to flush
+                a.args = Json();
+                a.result = Json();
+            }
+            int64_t keep = approvalKeepSec(a.status, keepDays);
             if (keep >= 0 && ended < now - keep) {
                 it = g_approvals.erase(it);
                 ++removed;
@@ -528,7 +574,7 @@ void pruneApprovals(const fs::path& dataDir, int keepDays) {
     }
     if (removed > 0) {
         logNotice("anchorbolt") << "retention: removed " << removed << " decided approval(s)"
-                                << " (denied / expired after " << kUnrunApprovalGraceSec / 3600 << " h"
+                                << " (denied / expired after " << kApprovalContentSec / 3600 << " h"
                                 << (keepDays > 0 ? ", approved after " + to_string(keepDays) + " days)" : ")");
     }
 }
@@ -2109,7 +2155,7 @@ struct AgentChannel {
         lock_guard<mutex> lock(g_approvalsMutex);
         auto it = g_approvals.find(l.approval);
         if (it == g_approvals.end()) return;
-        it->second.result = ok ? mcpJson(l.reply["result"]) : mcpError(jsafe::str(l.reply, "error"));
+        setApprovalResult(it->second, ok ? mcpJson(l.reply["result"]) : mcpError(jsafe::str(l.reply, "error")));
         if (!dataDir.empty()) flushApprovals(dataDir);
     }
 };
@@ -2840,7 +2886,7 @@ bool decideApproval(const fs::path& dataDir, const string& id, bool approve,
     {
         lock_guard<mutex> lock(g_approvalsMutex);
         auto it = g_approvals.find(id);
-        if (it != g_approvals.end()) it->second.result = result;
+        if (it != g_approvals.end()) setApprovalResult(it->second, result);
         flushApprovals(dataDir);
     }
     return true;
@@ -2856,6 +2902,7 @@ Json approvalJson(const string& id, const Approval& a) {
     if (!a.requestedVia.empty()) e["requestedVia"] = a.requestedVia;
     if (!a.tool.empty()) e["tool"] = a.tool;
     if (!a.decidedBy.empty()) e["decidedBy"] = a.decidedBy;
+    if (!a.outcome.empty()) e["outcome"] = a.outcome;
     return e;
 }
 
@@ -3021,7 +3068,8 @@ Json fleetToolsList() {
         "to poll with get_approval.",
         Json{{"app", appArg["app"]}}, Json::array({"app"})));
     tools.push_back(tool("get_approval",
-        "Status of a queued mutating call by ticket id. Returns the execution result once approved, "
+        "Status of a queued mutating call by ticket id. Returns the execution result once approved "
+        "(for 24 h, and not across a server restart; after that only whether it ran ok), "
         "an error if denied/expired, or the pending ticket while a human is deciding.",
         Json{{"id", {{"type", "string"}, {"description", "Ticket id (ap-xxxxxx) from the pending response"}}}},
         Json::array({"id"})));
@@ -3040,7 +3088,8 @@ Json fleetToolsList() {
 // The `instructions` of the initialize result: what this server is, how to
 // use the tools, and where tool calls and their results go. Keep the notice
 // true to the code: direct calls live only in AgentChannel's outbox and the
-// waiting promise; a queued approval is kept in state/approvals.json.
+// waiting promise; a queued approval's status line is kept in
+// state/approvals.json, its arguments and result in memory (kApprovalContentSec).
 string fleetInstructions() {
     string s =
         "AnchorBolt fleet server: monitors and supervises TrussC apps running on venue machines.\n"
@@ -3070,8 +3119,9 @@ string fleetInstructions() {
          "through this AnchorBolt server in plaintext, protected in transit only by the connection's "
          "TLS (when it is reached over HTTPS), are held in memory only until delivered, and are not written to the server's disk.";
     if (!g_autoApprove)
-        s += " Exception: a call queued for approval is kept on the server's disk "
-             "(state/approvals.json) with its arguments and, once approved, its result.";
+        s += " Exception: for a call queued for approval, the server's disk (state/approvals.json) "
+             "keeps who asked for which tool on which app, when, and the decision; its arguments and "
+             "result stay in memory only, at most 24 h after the request ended.";
     s += " Use only with a server you trust.";
     return s;
 }
@@ -3116,7 +3166,23 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
             return mcpError("unknown approval id '" + id + "'");
         if (a.status == "approved" && !a.result.is_null()) return a.result;
         if (a.status == "denied") return mcpError("denied by " + a.decidedBy);
+        if (a.status == "expired" && a.decidedBy == "server restart")
+            return mcpError("approval expired undecided: the server restarted, and a queued call's "
+                            "arguments are not kept across a restart; ask again");
         if (a.status == "expired") return mcpError("approval expired undecided");
+        // Approved, and the call finished (or the restart cut it off), but its
+        // result is no longer held: say so rather than look like it still runs.
+        if (a.status == "approved" && !a.outcome.empty()) {
+            string why = "its result is no longer held (results are kept in memory only, for 24 h "
+                         "after the request ended, and not across a server restart)";
+            string by = "approved by " + a.decidedBy;
+            if (a.outcome == "failed") return mcpError(by + "; the call failed; " + why);
+            Json t = approvalJson(id, a);
+            t["note"] = a.outcome == "ok" ? by + "; the call ran; " + why
+                                          : by + "; the server restarted while the call ran, so "
+                                                 "whether it finished is not known";
+            return mcpJson(t);
+        }
         return mcpJson(approvalJson(id, a));
     }
 
@@ -5474,7 +5540,6 @@ int cmdServe(const vector<string>& args) {
     thread pruner([keepDays = opt.keepDays, dataDir]() {
         while (!g_stop) {
             pruneData(dataDir, keepDays);
-            pruneApprovals(dataDir, keepDays);
             for (int i = 0; i < 36000 && !g_stop; ++i) {
                 this_thread::sleep_for(chrono::milliseconds(100));
             }
@@ -5565,11 +5630,13 @@ int cmdServe(const vector<string>& args) {
         }
     });
 
-    // Approval sweeper: expire overdue pending entries, and pick up decisions
+    // Approval sweeper: expire overdue pending entries, age decided ones out
+    // (pruneApprovals; also once right here, before the first request), and pick up decisions
     // the `anchorbolt-server approvals` CLI drops as one file per decision under
     // approval-decisions/ (single writer per file — no shared-file races with
     // our own approvals.json rewrites).
-    thread approvalSweeper([dataDir]() {
+    pruneApprovals(dataDir, opt.keepDays);
+    thread approvalSweeper([dataDir, keepDays = opt.keepDays]() {
         fs::path decDir = decisionsDir(dataDir);
         while (!g_stop) {
             for (int i = 0; i < 20 && !g_stop; ++i)
@@ -5598,6 +5665,7 @@ int cmdServe(const vector<string>& args) {
                 }
                 if (dirty) flushApprovals(dataDir);
             }
+            pruneApprovals(dataDir, keepDays);
         }
     });
 
@@ -5716,11 +5784,12 @@ int cmdApprovals(const std::vector<std::string>& args) {
         string a = e.value("action", "");
         return a == "call" ? "call " + token::exactText(e.value("tool", "?")) : token::plainText(a);
     };
-    auto resultText = [](const Json& e) -> string {
-        if (!e.contains("result") || !e["result"].is_object()) return "";
-        const Json& r = e["result"];
-        for (auto& c : r.value("content", Json::array()))
-            if (c.value("type", "") == "text") return token::plainText(c.value("text", ""));
+    // The file holds no results (memory only, in serve): just how it went.
+    auto outcomeText = [](const Json& e) -> string {
+        string o = e.value("outcome", "");
+        if (o == "ok") return "the call ran";
+        if (o == "failed") return "the call failed";
+        if (o == "unknown") return "serve restarted while the call ran; whether it finished is not known";
         return "";
     };
     // Names that came over the network never move the cursor or start a line.
@@ -5751,7 +5820,8 @@ int cmdApprovals(const std::vector<std::string>& args) {
             string st = e.value("status", "");
             string tail = st == "pending"
                 ? "expires " + fmtAge(e.value("expires", (int64_t)0) - now)
-                : st + (e.contains("decidedBy") ? " by " + textOf(e, "decidedBy") : "");
+                : st + (e.contains("decidedBy") ? " by " + textOf(e, "decidedBy") : "") +
+                  (e.contains("outcome") ? " (" + textOf(e, "outcome") + ")" : "");
             printf("%-11s %-5s %-24s %-28s %-10s %s\n", id.c_str(),
                    fmtAge(now - e.value("created", (int64_t)0)).c_str(),
                    textOf(e, "app").c_str(), actionOf(e).c_str(), requesterOf(e).c_str(),
@@ -5795,16 +5865,23 @@ int cmdApprovals(const std::vector<std::string>& args) {
              << " (requested by " << requesterOf(entry) << ")" << endl;
         // Wait for the running serve to pick the decision up and (on approve)
         // execute; the sweeper polls every 2s.
+        string st;
+        Json cur;
         for (int i = 0; i < 15; i++) {
             this_thread::sleep_for(chrono::seconds(1));
-            Json cur = load();
+            cur = load();
             if (!cur.contains(id)) continue;
-            string st = cur[id].value("status", "");
+            st = cur[id].value("status", "");
             if (st == "pending") continue;
+            // An approved call: wait a little more for how it went.
+            if (st == "approved" && !cur[id].contains("outcome") && i < 14) continue;
+            break;
+        }
+        if (!st.empty() && st != "pending") {
             cout << st;
             if (st == "approved") {
-                string txt = resultText(cur[id]);
-                if (!txt.empty()) cout << " - " << txt;
+                string txt = outcomeText(cur[id]);
+                cout << " - " << (txt.empty() ? "the call is still running" : txt);
             }
             cout << endl;
             return 0;

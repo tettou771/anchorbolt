@@ -130,7 +130,8 @@ function renderApprovals(list) {
         {className: 'err', textContent: apprErr[a.id]}));
     } else {
       row.appendChild(Object.assign(document.createElement('span'), {className: 'st',
-        textContent: a.status + (a.decidedBy ? ' by ' + a.decidedBy : '')}));
+        textContent: a.status + (a.decidedBy ? ' by ' + a.decidedBy : '')
+                     + (a.outcome ? ' · ' + ({ok: 'ran', failed: 'failed', unknown: 'outcome unknown'}[a.outcome] || a.outcome) : '')}));
     }
     box.appendChild(row);
   }
