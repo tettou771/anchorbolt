@@ -329,11 +329,11 @@ speed と balanced の幅の上限は、mode の上限、browser の `w`、`serv
 
 | library | 版 | license | 使う所 |
 |---|---|---|---|
-| [TF-PSA-Crypto](https://github.com/Mbed-TLS/TF-PSA-Crypto)（Mbed TLS 4.1 LTS の暗号の部分） | 1.1.0。`common/anchorbolt.cmake` が SHA-256 を固定して取ってくる | Apache-2.0 OR GPL-2.0-or-later（Apache-2.0 で使う） | SHA-256、HMAC、AES-GCM、乱数 |
+| [TF-PSA-Crypto](https://github.com/Mbed-TLS/TF-PSA-Crypto)（Mbed TLS 4.1 LTS の暗号の部分） | 1.1.2。`common/anchorbolt.cmake` が SHA-256 を固定して取ってくる | Apache-2.0 OR GPL-2.0-or-later（Apache-2.0 で使う） | SHA-256、HMAC、AES-GCM、乱数 |
 | [Monocypher](https://monocypher.org) | 4.0.3。`third_party/monocypher` に同梱 | BSD-2-Clause か CC0-1.0（`LICENCE.md`） | X25519、Ed25519 |
 | WebCrypto | browser の物 | — | `e2e.js` の全部。JS の library は無し |
 
-Linux では、process に system の `libmbedcrypto.so`（Mbed TLS 2.28、ffmpeg と librist 経由）と `libsodium` も読み込まれ、同じ `psa_*`、`crypto_*` の名前を持っています。暗号の library は `-fvisibility=hidden` で build し、binary は `--exclude-libs,ALL` で link するので、そういう symbol は 1 つも export されません。TrussC の `tcxTls`（Mbed TLS 3.6）を同じ binary に入れないでください。PSA の core が 2 つになり、`psa_*` が二重に定義されます。
+Linux では、process に system の `libmbedcrypto.so`（Mbed TLS 2.28、ffmpeg と librist 経由）と `libsodium` も読み込まれ、同じ `psa_*`、`crypto_*` の名前を持っています。暗号の library は `-fvisibility=hidden` で build し、binary は `--exclude-libs,ALL` で link するので、そういう symbol は 1 つも export されません。TrussC の `tcxTls`（Mbed TLS の全部）を同じ binary に入れないでください。PSA の core が 2 つになり、`psa_*` が二重に定義されます。
 
 **試験**：`anchorbolt e2e-selftest`（help には出さない）と `scripts/dev/e2e-smoke.sh <binary>`。詳しくは英語版を見てください。
 

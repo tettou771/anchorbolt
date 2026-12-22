@@ -1131,7 +1131,7 @@ memory, as HPKE's key schedule needs it.
 
 | library | version | license | used for |
 |---|---|---|---|
-| [TF-PSA-Crypto](https://github.com/Mbed-TLS/TF-PSA-Crypto) (the crypto half of Mbed TLS 4.1 LTS) | 1.1.0, fetched by `common/anchorbolt.cmake` with a pinned SHA-256 | Apache-2.0 OR GPL-2.0-or-later (used under Apache-2.0) | SHA-256, HMAC, AES-GCM (AES-NI / Arm crypto extensions when present), RNG |
+| [TF-PSA-Crypto](https://github.com/Mbed-TLS/TF-PSA-Crypto) (the crypto half of Mbed TLS 4.1 LTS) | 1.1.2, fetched by `common/anchorbolt.cmake` with a pinned SHA-256 | Apache-2.0 OR GPL-2.0-or-later (used under Apache-2.0) | SHA-256, HMAC, AES-GCM (AES-NI / Arm crypto extensions when present), RNG |
 | [Monocypher](https://monocypher.org) | 4.0.3, vendored in `third_party/monocypher` | BSD-2-Clause or CC0-1.0 (`LICENCE.md`) | X25519, Ed25519 |
 | WebCrypto | the browser's | — | everything in `e2e.js`; no JS library |
 
@@ -1144,7 +1144,7 @@ files). On Linux the process also loads the system `libmbedcrypto.so` (Mbed TLS
 `-fvisibility=hidden` and the binary is linked with `--exclude-libs,ALL`, so
 no such symbol is exported: `nm -D --defined-only anchorbolt | grep -E
 'mbedtls_|psa_|crypto_'` prints nothing, and our calls never bind to the
-system copies. Never link TrussC's `tcxTls` addon (Mbed TLS 3.6) into this
+system copies. Never link TrussC's `tcxTls` addon (all of Mbed TLS) into this
 binary as well: two PSA cores would define every `psa_*` twice.
 
 **Tests.** `anchorbolt e2e-selftest` (not in the help) runs the RFC 9180 Base
