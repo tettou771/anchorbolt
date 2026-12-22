@@ -232,8 +232,10 @@ bool sigSign(const SigPair& key, const Bytes& msg, Signature& sig, const Bytes& 
 bool sigVerify(const SigPublic& pk, const Bytes& msg, const Signature& sig, const Bytes& ctx = {});
 
 // Ed25519 alone (RFC 8032): a half of the above, exposed for its vectors.
-// Verify answers as WebCrypto does: A and R as in sigPublicValid(), S < L,
-// and sB - hA must encode to the bytes of R (no cofactor).
+// Verify refuses A and R as sigPublicValid() does, then is Monocypher's (S < L,
+// the cofactored equation). WebCrypto checks sB - hA = R without the cofactor:
+// a signature that holds only with the cofactor verifies here and not in a
+// browser (see "Limit" in docs/ARCHITECTURE.md).
 struct Ed25519Pair { Secret32 seed; Key32 pk{}; };
 Ed25519Pair ed25519FromSeed(const Secret32& seed);
 Sig64 ed25519Sign(const Secret32& seed, const uint8_t* msg, size_t len);

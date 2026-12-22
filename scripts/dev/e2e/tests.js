@@ -88,15 +88,18 @@
     'eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',
   ];
   // name, A, message, signature, verifies. The same table is in E2ESelftest.cpp.
+  // null: holds only with the cofactor. C++ (Monocypher) accepts it; WebCrypto
+  // answers by its engine, so edDiffer() reports the answer and run.mjs
+  // compares it with Chrome's (docs/ARCHITECTURE.md, "Limit").
   const ED_EDGE = [
     ['ordinary', 'c1de54e150a9d0aa137fcc8322cce7953e44b3aa6823dea09fef589fa4e0352e', '00',
       '033377d6d9c46d4a9f1d5ed533ca3ae15b6321d6c86bf5dc6a70281ded5a7ffd99a3b93dd4941093b9c60f35292655a0d5d6268131da385199f60d2fefaa8705', true],
     ['mixed-order key, holds only with the cofactor', '3a5af045eeb3ee5e040367f3d735dfba19cbf431ebab3302cfe49cb642af81ed', '00',
-      '033377d6d9c46d4a9f1d5ed533ca3ae15b6321d6c86bf5dc6a70281ded5a7ffdabe8bc47f6c8c3243c10fd33104ea987443f07b5902c3252eb5b17ad2b695608', false],
+      '033377d6d9c46d4a9f1d5ed533ca3ae15b6321d6c86bf5dc6a70281ded5a7ffdabe8bc47f6c8c3243c10fd33104ea987443f07b5902c3252eb5b17ad2b695608', null],
     ['mixed-order key, holds exactly', '3a5af045eeb3ee5e040367f3d735dfba19cbf431ebab3302cfe49cb642af81ed', '01',
       '4e9909c6cc1b8ba1c42732af6d29c8d1d3963b4ac0ffcd0b13a433cdf1ad48b669ad37bae9365976d6df9cfe1f7d5f4f300adff93c250455b1b58bd77a1af906', true],
     ['mixed-order R, holds only with the cofactor', 'c1de54e150a9d0aa137fcc8322cce7953e44b3aa6823dea09fef589fa4e0352e', '00',
-      'fc23af0be8f49017be5493c5f3c69eaa314b802e235b34c11b433fde1ca2de8e6d6e25c8a5483ce21f14d5b4456612d91846e739365eabd7f38b0744fe964c09', false],
+      'fc23af0be8f49017be5493c5f3c69eaa314b802e235b34c11b433fde1ca2de8e6d6e25c8a5483ce21f14d5b4456612d91846e739365eabd7f38b0744fe964c09', null],
     ['small-order key, holds exactly for any message', '0100000000000000000000000000000000000000000000000000000000000000', '00',
       'b3dfb558cb7dc22a6f6b5256786aa19b1dc392a45c9b2ef52c397445f648aab8be10408b6bd2025150500b96cf33cec20f59f2da87f2dbbd45eb9c57d1fa6c06', false],
     ['small-order R, holds exactly', 'c1de54e150a9d0aa137fcc8322cce7953e44b3aa6823dea09fef589fa4e0352e', '00',
@@ -105,9 +108,15 @@
       'eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7ffb6f2219492eb77aae8f84738e131860f6447e238e079e5a672cc7a752409208', false],
   ];
 
+  async function edDiffer() {
+    const out = {};
+    for (const [name, pk, msg, sg, ok] of ED_EDGE)
+      if (ok === null) out[name] = await E2E.ed25519.verify(H(pk), H(msg), H(sg)) ? 'accepted' : 'refused';
+    return out;
+  }
   async function edgeTests(r) {
     for (const [name, pk, msg, sg, ok] of ED_EDGE)
-      r.check(await E2E.ed25519.verify(H(pk), H(msg), H(sg)) === ok, `ed25519: ${name} ${ok ? 'verifies' : 'is refused'}`);
+      if (ok !== null) r.check(await E2E.ed25519.verify(H(pk), H(msg), H(sg)) === ok, `ed25519: ${name} ${ok ? 'verifies' : 'is refused'}`);
     const g = await E2E.sig.generateRaw(), m = utf8('m');
     const good = await E2E.ed25519.sign(await E2E.ed25519.importPrivate(g.edSeed), m);
     let pass = 0;
@@ -1262,7 +1271,7 @@
   }
 
   globalThis.T = {
-    ua: () => navigator.userAgent, use, runVectors, runKat, runSuiteVectors, bench, makeTenant, importTests, nativeKemProbe, localTests,
+    ua: () => navigator.userAgent, use, runVectors, runKat, runSuiteVectors, bench, makeTenant, importTests, nativeKemProbe, edDiffer, localTests,
     statementTests, counterTests, leakTests, openCpp, sealForCpp,
   };
 })();

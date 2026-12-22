@@ -289,19 +289,22 @@ const char* const kRefusedPoints[] = {
     "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
 };
 
-// Where Ed25519 implementations differ. The same table is in tests.js: C++ and
-// the browser give the same answers.
+// Where Ed25519 implementations differ. The same table is in tests.js. C++ and
+// WebCrypto give the same answers, except on the two marked `differs`: they
+// hold only with the cofactor, Monocypher checks it and WebCrypto does not, so
+// C++ accepts what a browser refuses (Chrome and Node do; the limit is in
+// docs/ARCHITECTURE.md). They stay here so that a change on this side shows.
 void runEd25519EdgeTests(Results& r) {
-    struct V { const char *name, *pk, *msg, *sig; bool ok; };
+    struct V { const char *name, *pk, *msg, *sig; bool ok; bool differs = false; };
     const V vs[] = {
         {"ordinary", "c1de54e150a9d0aa137fcc8322cce7953e44b3aa6823dea09fef589fa4e0352e", "00",
          "033377d6d9c46d4a9f1d5ed533ca3ae15b6321d6c86bf5dc6a70281ded5a7ffd99a3b93dd4941093b9c60f35292655a0d5d6268131da385199f60d2fefaa8705", true},
         {"mixed-order key, holds only with the cofactor", "3a5af045eeb3ee5e040367f3d735dfba19cbf431ebab3302cfe49cb642af81ed", "00",
-         "033377d6d9c46d4a9f1d5ed533ca3ae15b6321d6c86bf5dc6a70281ded5a7ffdabe8bc47f6c8c3243c10fd33104ea987443f07b5902c3252eb5b17ad2b695608", false},
+         "033377d6d9c46d4a9f1d5ed533ca3ae15b6321d6c86bf5dc6a70281ded5a7ffdabe8bc47f6c8c3243c10fd33104ea987443f07b5902c3252eb5b17ad2b695608", true, true},
         {"mixed-order key, holds exactly", "3a5af045eeb3ee5e040367f3d735dfba19cbf431ebab3302cfe49cb642af81ed", "01",
          "4e9909c6cc1b8ba1c42732af6d29c8d1d3963b4ac0ffcd0b13a433cdf1ad48b669ad37bae9365976d6df9cfe1f7d5f4f300adff93c250455b1b58bd77a1af906", true},
         {"mixed-order R, holds only with the cofactor", "c1de54e150a9d0aa137fcc8322cce7953e44b3aa6823dea09fef589fa4e0352e", "00",
-         "fc23af0be8f49017be5493c5f3c69eaa314b802e235b34c11b433fde1ca2de8e6d6e25c8a5483ce21f14d5b4456612d91846e739365eabd7f38b0744fe964c09", false},
+         "fc23af0be8f49017be5493c5f3c69eaa314b802e235b34c11b433fde1ca2de8e6d6e25c8a5483ce21f14d5b4456612d91846e739365eabd7f38b0744fe964c09", true, true},
         {"small-order key, holds exactly for any message", "0100000000000000000000000000000000000000000000000000000000000000", "00",
          "b3dfb558cb7dc22a6f6b5256786aa19b1dc392a45c9b2ef52c397445f648aab8be10408b6bd2025150500b96cf33cec20f59f2da87f2dbbd45eb9c57d1fa6c06", false},
         {"small-order R, holds exactly", "c1de54e150a9d0aa137fcc8322cce7953e44b3aa6823dea09fef589fa4e0352e", "00",
@@ -317,7 +320,8 @@ void runEd25519EdgeTests(Results& r) {
         // Monocypher alone takes every one of them.
         r.check(crypto_ed25519_check(sig.data(), pk.data(), msg.data(), msg.size()) == 0, string("ed25519: a real case: ") + v.name);
         r.check(ed25519Verify(pk, msg.data(), msg.size(), sig) == v.ok,
-                string("ed25519: ") + v.name + (v.ok ? " verifies" : " is refused"));
+                string("ed25519: ") + v.name + (v.ok ? " verifies" : " is refused") +
+                    (v.differs ? " (a browser refuses it: the documented difference)" : ""));
     }
     const Secret32 seed = S(randomPayload(32));
     const Bytes m = B("m");

@@ -103,6 +103,14 @@ try {
     const text = fs.readFileSync(f, 'utf8'), j = JSON.parse(text);
     return { name: path.basename(f), text, run: Array.isArray(j) ? 'runVectors' : j.kat ? 'runKat' : 'runSuiteVectors' };
   });
+  // Signatures that hold only with the cofactor: C++ accepts them, and this is
+  // what Chrome answers (always WebCrypto, whatever the mode). The test pages
+  // only report it; here a change from Chrome's recorded answer fails.
+  const CHROME_ED = 'refused';
+  for (const [k, v] of Object.entries(await ev('T.edDiffer()'))) {
+    console.log(`js Ed25519 ${k}: ${v} (C++ accepts it)`);
+    if (v !== CHROME_ED) { console.log(`  FAIL Chrome's answer was ${CHROME_ED}; see "Limit" in docs/ARCHITECTURE.md`); bad++; }
+  }
   for (const mode of ['native', 'js']) {
     if (!await ev(`T.use('${mode}')`)) {
       console.log(`js SKIP: this browser has no MLKEM768-X25519 and ML-DSA-44 in WebCrypto; only the noble path is tested`);

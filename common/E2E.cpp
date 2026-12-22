@@ -487,7 +487,9 @@ Sig64 ed25519Sign(const Secret32& seed, const uint8_t* msg, size_t len) {
 // signed: y not reduced below p (RFC 8032 5.1.3), or one of the eight points
 // of small order. With such a key one signature holds for many messages.
 // Monocypher takes all of them; WebCrypto ("Secure Curves", Ed25519 verify)
-// refuses them, and the two ends must agree.
+// refuses them, and the two ends must agree. A byte comparison only: points of
+// mixed order are not found this way, and on those the two ends differ (see
+// "Limit" in docs/ARCHITECTURE.md).
 static bool edPointRefused(const uint8_t p[32]) {
     // y without the sign of x, little-endian
     static const uint8_t kSmallOrder[5][32] = {
@@ -519,16 +521,8 @@ bool sigPublicValid(const SigPublic& pk) { return !edPointRefused(pk.data() + kM
 
 bool ed25519Verify(const Key32& pk, const uint8_t* msg, size_t len, const Sig64& sig) {
     if (edPointRefused(pk.data()) || edPointRefused(sig.data())) return false;
-    // h = SHA-512(R | A | M) mod L (RFC 8032 5.1.7)
-    uint8_t h64[64], h[32];
-    crypto_sha512_ctx ctx;
-    crypto_sha512_init(&ctx);
-    crypto_sha512_update(&ctx, sig.data(), 32);
-    crypto_sha512_update(&ctx, pk.data(), 32);
-    crypto_sha512_update(&ctx, msg, len);
-    crypto_sha512_final(&ctx, h64);
-    crypto_eddsa_reduce(h, h64);
-    return ab_ed25519_check_exact(sig.data(), pk.data(), h) == 0;
+    // RFC 8032 5.1.7 with the cofactored equation, [8](sB - hA - R) = 0
+    return crypto_ed25519_check(sig.data(), pk.data(), msg, len) == 0;
 }
 
 // ---------------------------------------------------------------------------

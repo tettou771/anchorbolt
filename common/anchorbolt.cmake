@@ -75,9 +75,8 @@ else()
     FetchContent_MakeAvailable(tfpsacrypto)
 endif()
 
-# common/pqc/ed25519.c includes monocypher.c and adds one function to it.
 add_library(ab_monocypher STATIC
-    "${AB_ROOT}/common/pqc/ed25519.c"
+    "${AB_ROOT}/third_party/monocypher/monocypher.c"
     "${AB_ROOT}/third_party/monocypher/monocypher-ed25519.c")
 target_include_directories(ab_monocypher PUBLIC "${AB_ROOT}/third_party/monocypher")
 # The two PQ libraries, each compiled as one C file behind the few functions of

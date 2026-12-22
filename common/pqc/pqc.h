@@ -1,7 +1,6 @@
 #pragma once
 
-/* The post-quantum parts of the E2E core, and one Ed25519 check that Monocypher
- * does not have (ed25519.c, see there), as plain C functions over the
+/* The post-quantum parts of the E2E core, as plain C functions over the
  * vendored mlkem-native and mldsa-native (third_party/). Each library is
  * compiled as one C file (mlkem768.c, mldsa44.c) with all of its own symbols
  * static, so these functions are all the archive defines.
@@ -48,10 +47,6 @@ int ab_mldsa44_sign(uint8_t sig[AB_MLDSA44_SIG], const uint8_t* m, size_t mlen,
                     const uint8_t sk[AB_MLDSA44_SK]);
 int ab_mldsa44_verify(const uint8_t sig[AB_MLDSA44_SIG], const uint8_t* m, size_t mlen,
                       const uint8_t* ctx, size_t ctxlen, const uint8_t pk[AB_MLDSA44_PK]);
-
-/* Ed25519 verification (RFC 8032 5.1.7) with the exact equation: sB - hA must
- * encode to the bytes of R. h = SHA-512(R | A | M) mod L. */
-int ab_ed25519_check_exact(const uint8_t sig[64], const uint8_t pk[32], const uint8_t h[32]);
 
 #ifdef __cplusplus
 }
