@@ -2,15 +2,18 @@
 // dashboard loads under its Content Security Policy, the login works, and
 // clicking through the wall, an app's detail view (thumbnail, time slider,
 // status image, live view), the approvals panel and every settings tab
-// causes no CSP or Trusted Types violation and no script error.
-//   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir>
+// causes no CSP or Trusted Types violation and no script error, and starts
+// no Worker. Then the same build with serve --e2e-preview: the E2E Worker
+// starts and passes its selftest, and the Trusted Types policies are the
+// ones allowed, in the page and in the Worker.
+//   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir> <preview server url>
 // Env: CHROME_TMPDIR (a short dir; Chrome's sockets live there), CDP_PORT
 // (Chrome's debugging port; default a random one in 18800-18939, apart from
 // the server's ports in dashboard-smoke.sh).
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 
-const [URL, APP, TOKFILE, CHROME, WORK] = process.argv.slice(2);
+const [URL, APP, TOKFILE, CHROME, WORK, PURL] = process.argv.slice(2);
 const TOKEN = fs.readFileSync(TOKFILE, 'utf8').trim();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -45,6 +48,8 @@ const check = (what, ok, more = '') => {
 // the login (the page asks, then shows its login), and /favicon.ico (none).
 const problems = [];
 const expected = (t) => /status of 401/.test(t) || /favicon\.ico/.test(t);
+// Workers the pages start (Target.attachedToTarget): {url, sessionId}.
+const workers = [];
 
 let exitCode = 1;
 try {
@@ -60,23 +65,34 @@ try {
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
     if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); return; }
+    // A Worker: what it reports goes to the same list (a Worker's CSP
+    // violations come as its console's security messages); it runs once
+    // its console is watched.
+    if (m.method === 'Target.attachedToTarget') {
+      const s = m.params.sessionId;
+      workers.push({ url: m.params.targetInfo.url, type: m.params.targetInfo.type, sessionId: s });
+      Promise.all([send('Runtime.enable', {}, s), send('Log.enable', {}, s)])
+        .then(() => send('Runtime.runIfWaitingForDebugger', {}, s));
+      return;
+    }
+    const at = m.sessionId ? 'worker ' : '';
     if (m.method === 'Page.javascriptDialogOpening') send('Page.handleJavaScriptDialog', { accept: false });
-    if (m.method === 'Runtime.bindingCalled' && m.params.name === 'abViolation') problems.push('violation: ' + m.params.payload);
+    if (m.method === 'Runtime.bindingCalled' && m.params.name === 'abViolation') problems.push(at + 'violation: ' + m.params.payload);
     if (m.method === 'Runtime.consoleAPICalled' && m.params.type === 'error')
-      problems.push('console.error: ' + JSON.stringify(m.params.args.map((a) => a.value ?? a.description)).slice(0, 300));
+      problems.push(at + 'console.error: ' + JSON.stringify(m.params.args.map((a) => a.value ?? a.description)).slice(0, 300));
     if (m.method === 'Runtime.exceptionThrown')
-      problems.push('exception: ' + JSON.stringify(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text).slice(0, 300));
+      problems.push(at + 'exception: ' + JSON.stringify(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text).slice(0, 300));
     if (m.method === 'Log.entryAdded' && (m.params.entry.level === 'error' || m.params.entry.source === 'security')) {
       const t = m.params.entry.text + ' ' + (m.params.entry.url || '');
-      if (!expected(t)) problems.push('log: ' + t.slice(0, 300));
+      if (!expected(t)) problems.push(at + 'log: ' + t.slice(0, 300));
     }
   };
   await new Promise((r) => (ws.onopen = r));
-  const send = (method, params = {}) => new Promise((res) => {
-    const i = ++id; pending.set(i, res); ws.send(JSON.stringify({ id: i, method, params }));
+  const send = (method, params = {}, sessionId) => new Promise((res) => {
+    const i = ++id; pending.set(i, res); ws.send(JSON.stringify({ id: i, method, params, ...(sessionId && { sessionId }) }));
   });
-  const ev = async (expr) => {
-    const m = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
+  const ev = async (expr, sessionId) => {
+    const m = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true }, sessionId);
     if (m.error || m.result.exceptionDetails) throw new Error('eval: ' + JSON.stringify(m.error || m.result.exceptionDetails).slice(0, 800));
     return m.result.result.value;
   };
@@ -91,6 +107,7 @@ try {
     await sleep(ms);
   };
   await send('Page.enable'); await send('Runtime.enable'); await send('Log.enable');
+  await send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
   // Every document reports its violations through a binding (CDP's, not the
   // page's: the page's CSP does not apply to it).
   await send('Runtime.addBinding', { name: 'abViolation' });
@@ -102,6 +119,7 @@ try {
   await go(URL + '/');
   check('dashboard loads (script ran, login shown)',
         await until(`typeof refresh === 'function' && !document.getElementById('login').hidden`));
+  check('without --e2e-preview: no E2E selftest on the page', await ev(`!('e2eSelftest' in document.documentElement.dataset)`));
   check('stylesheet applied', await ev(`getComputedStyle(document.body).backgroundColor === 'rgb(22, 24, 29)'`));
   // The listener sees a violation: an HTML string into innerHTML is refused
   // (Trusted Types), and reported once.
@@ -186,6 +204,60 @@ try {
     body: JSON.stringify({token: ${JSON.stringify(TOKEN)}})}).then(r => r.status)`);
   await go(URL + '/api/thumb/' + APP);
   check('a thumbnail opened on its own shows', await until(`document.images.length === 1 && document.images[0].naturalWidth > 0`));
+  check('without --e2e-preview: no page started a Worker', workers.length === 0, JSON.stringify(workers));
+
+  // 6. serve --e2e-preview: the E2E Worker. The page's one Trusted Types
+  // policy is kept where this test can reach it (a CDP script, run before
+  // the page's own; the page cannot see it otherwise).
+  await send('Page.addScriptToEvaluateOnNewDocument', { source:
+    `if (self.trustedTypes) { const made = {}, create = trustedTypes.createPolicy.bind(trustedTypes);
+       Object.defineProperty(self, 'abPolicies', { value: made });
+       trustedTypes.createPolicy = (name, rules) => (made[name] = create(name, rules)); }` });
+  await go(PURL + '/');
+  check('preview: dashboard loads', await until(`typeof refresh === 'function'`));
+  check('preview: the Worker passes its selftest', await until(`/^pass /.test(document.documentElement.dataset.e2eSelftest)`, 60000),
+        await ev(`document.documentElement.dataset.e2eSelftest`));
+  console.log('  data-e2e-selftest="' + await ev(`document.documentElement.dataset.e2eSelftest`) + '"');
+  // The Worker's path, as the page's E2E script names it.
+  const previewJs = await ev(`[...document.scripts].map((s) => s.src).find((u) => /e2e-preview/.test(u)) || ''`);
+  const WORKER = ((previewJs && await (await fetch(previewJs)).text()) || '').match(/\/assets\/e2e-worker\.[0-9a-f]{16}\.js/)?.[0] || '';
+  const w = workers.find((x) => x.type === 'worker');
+  check('preview: one Worker, the E2E Worker', workers.length === 1 && w && w.url === PURL + WORKER,
+        JSON.stringify(workers.map((x) => [x.type, x.url])));
+  check('preview: no default Trusted Types policy', await ev(`trustedTypes.defaultPolicy === null`));
+
+  // What must be refused, and reported (the page's as a violation event and
+  // a console line, a Worker's as a console line only): then taken out of
+  // the list, as the innerHTML test above does.
+  const refusedHere = async (what, expr, directive, sessionId) => {
+    const before = problems.length;
+    const threw = await ev(`(() => { try { ${expr}; return false; } catch (e) { return e instanceof TypeError; } })()`, sessionId);
+    await sleep(300);
+    const seen = problems.slice(before);
+    check(what, threw && seen.some((p) => p.includes(directive)), seen.join(' | ') || 'no report');
+    problems.length = before;
+  };
+  await refusedHere(`preview page: createPolicy('x') refused`, `trustedTypes.createPolicy('x', {})`, 'trusted-types');
+  await refusedHere(`preview page: a second policy of the Worker's name refused`,
+    `trustedTypes.createPolicy('anchorbolt-e2e-worker', {})`, 'trusted-types');
+  await refusedHere('preview page: new Worker() with a string refused', `new Worker(${JSON.stringify(WORKER)})`, 'require-trusted-types-for');
+  check(`preview page: the policy makes the Worker's URL`,
+        await ev(`String(abPolicies['anchorbolt-e2e-worker'].createScriptURL(${JSON.stringify(WORKER)})) === ${JSON.stringify(WORKER)}`));
+  const others = [WORKER + '?x', WORKER + '#x', PURL + WORKER, WORKER.replace('e2e-worker', 'e2e'), WORKER.toUpperCase(),
+    '/assets/dashboard.0000000000000000.js', 'data:text/javascript,1', 'blob:' + PURL + '/x', 'https://example.com' + WORKER, ''];
+  const made = await ev(`${JSON.stringify(others)}.filter((u) => { try { abPolicies['anchorbolt-e2e-worker'].createScriptURL(u); return true; }
+    catch (e) { return !(e instanceof TypeError); } })`);
+  check(`preview page: the policy makes no other URL (${others.length} tried)`, made.length === 0, made.join(' '));
+
+  // In the Worker: its own CSP (the Worker's response), not the page's.
+  if (w) {
+    await refusedHere(`preview Worker: createPolicy('x') refused`, `trustedTypes.createPolicy('x', {})`, 'trusted-types', w.sessionId);
+    await refusedHere(`preview Worker: the page's policy name refused (its CSP is its own, not the page's)`,
+      `trustedTypes.createPolicy('anchorbolt-e2e-worker', {})`, 'trusted-types', w.sessionId);
+    await refusedHere('preview Worker: importScripts() with a string refused', `importScripts(${JSON.stringify(WORKER)})`,
+      'TrustedScriptURL', w.sessionId);
+    check('preview Worker: the core is loaded', await ev(`typeof E2E === 'object' && typeof E2E_PQC === 'object'`, w.sessionId));
+  }
 
   console.log(problems.length ? `problems (${problems.length}):` : 'no CSP / Trusted Types violation, console error or exception');
   for (const p of problems) console.log('  ' + p);

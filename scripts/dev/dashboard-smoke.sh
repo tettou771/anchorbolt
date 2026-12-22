@@ -17,13 +17,26 @@
 #      settings tab, the webhook guide in a new tab, logout; a thumbnail
 #      opened on its own. Zero CSP or Trusted Types violations, console
 #      errors or exceptions throughout
-#   Part b is skipped (exit status unaffected) when no Chrome or no Node 22+
-#   is found. Set CHROME=<path> to pick a browser.
+#   a2. the E2E preview (serve --e2e-preview, a second server): without the
+#      flag the page is unchanged and its seven files (the Worker, the
+#      page's script for it, noble-pqc.js, e2e.js, the test code, two vector
+#      files) are 404; with it the page differs by one script line, its CSP
+#      by the trusted-types directive, the files are served by content hash,
+#      the Worker's script with the Worker's own CSP, the others with the CSP
+#      that allows nothing, and noble-pqc.js is the pinned bundle. In the
+#      browser (dashboard/run.mjs): the page without the flag starts no
+#      Worker; with it the Worker starts and passes its selftest, no other
+#      Trusted Types policy can be made in the page or the Worker, the page's
+#      policy makes no URL but the Worker's, and nothing is reported
+#   Part b and the browser half of a2 are skipped (exit status unaffected)
+#   when no Chrome or no Node 22+ is found. Set CHROME=<path> to pick a
+#   browser.
 #
 #   scripts/dev/dashboard-smoke.sh [path to anchorbolt-server binary]
 #
 # Works in a temp dir (honors TMPDIR); the server binds 127.0.0.1 on a port
-# in 18000-18798 (PORT=<n> to pick it), Chrome's debugging port is in
+# in 18000-18798 (PORT=<n> to pick it), the preview server on the next one,
+# Chrome's debugging port is in
 # 18800-18939 (CDP_PORT=<n>). Chrome's own temp files go to
 # CHROME_TMPDIR (default: a new dir under /tmp; its socket paths must be
 # short). Needs python3, curl. Takes about 30 seconds.
@@ -50,7 +63,9 @@ PORT=${PORT:-$((18000 + RANDOM % 400 * 2))}
 URL=http://127.0.0.1:$PORT
 APP=smoke-app
 
+PURL=http://127.0.0.1:$((PORT + 1))   # serve --e2e-preview
 SERVE_PID=
+PSERVE_PID=
 VENUE_PID=
 CHROME_TMP_MADE=
 FAILS=0
@@ -66,6 +81,7 @@ stop_own() {  # $1 = PID, $2 = its start time as recorded
 cleanup() {
     stop_own "$VENUE_PID" "${VENUE_START:-}"
     stop_own "$SERVE_PID" "${SERVE_START:-}"
+    stop_own "$PSERVE_PID" "${PSERVE_START:-}"
     if [ -f "$T/browser/chrome.pid" ] && [ -f "$T/browser/chrome.start" ]; then
         stop_own "$(cat "$T/browser/chrome.pid")" "$(cat "$T/browser/chrome.start")"
     fi
@@ -97,6 +113,9 @@ is() { [ "$1" = "$2" ]; }
 PAGE_CSP="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; require-trusted-types-for 'script'"
 NONE_CSP="default-src 'none'; frame-ancestors 'none'"
 IMAGE_CSP="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+# serve --e2e-preview: the page's, and the E2E Worker's own.
+PREVIEW_PAGE_CSP="$PAGE_CSP; trusted-types anchorbolt-e2e-worker"
+WORKER_CSP="default-src 'none'; script-src 'self'; connect-src 'self'; require-trusted-types-for 'script'; trusted-types anchorbolt-e2e-import"
 
 "$SBIN" token operator new smoke --role admin --data "$DATA" | grep -oE 'op-[A-Za-z0-9]+' | head -1 > "$T/op-token"
 ATOKEN=$("$SBIN" token agent new "$APP" --data "$DATA" | grep -oE 'tc-[0-9a-f]+' | head -1)
@@ -114,15 +133,27 @@ ours() {
 }
 for _ in $(seq 100); do ours && break; sleep 0.1; done
 ours || { echo "serve did not start, or another server answers on $PORT:" >&2; tail -5 "$T/serve.log" >&2; exit 1; }
+# The same build with the E2E preview, on a data dir of its own.
+"$SBIN" serve --data "$T/data-preview" --port "$((PORT + 1))" --bind 127.0.0.1 --e2e-preview \
+    > "$T/serve-preview.log" 2>&1 &
+PSERVE_PID=$!
+PSERVE_START=$(pstart "$PSERVE_PID")
+pours() {
+    kill -0 "$PSERVE_PID" 2>/dev/null && grep -q 'E2E preview' "$T/serve-preview.log" &&
+        curl -s "$PURL/" | grep -q '/assets/e2e-preview\.'
+}
+for _ in $(seq 100); do pours && break; sleep 0.1; done
+pours || { echo "serve --e2e-preview did not start, or another server answers on $((PORT + 1)):" >&2
+           tail -5 "$T/serve-preview.log" >&2; exit 1; }
 python3 -I "$HERE/dashboard/fake-venue.py" "$URL" "$APP" "$ATOKEN" "$VER" > "$T/venue.log" 2>&1 &
 VENUE_PID=$!
 VENUE_START=$(pstart "$VENUE_PID")
 
 echo "== a. headers"
-page_headers() {  # $1 = path
-    req "$URL$1"
+page_headers() {  # $1 = path, [$2 = server, $3 = its page CSP]
+    req "${2:-$URL}$1"
     check "$1: 200 text/html" is "$CODE $(hval content-type)" "200 text/html; charset=utf-8"
-    check "$1: the page's CSP, once" is "$(hval content-security-policy) $(hcount content-security-policy)" "$PAGE_CSP 1"
+    check "$1: the page's CSP, once" is "$(hval content-security-policy) $(hcount content-security-policy)" "${3:-$PAGE_CSP} 1"
     check "$1: nosniff, once" is "$(hval x-content-type-options) $(hcount x-content-type-options)" "nosniff 1"
     check "$1: Referrer-Policy" is "$(hval referrer-policy)" "no-referrer"
     check "$1: X-Frame-Options" is "$(hval x-frame-options)" "DENY"
@@ -130,8 +161,8 @@ page_headers() {  # $1 = path
     check "$1: Cache-Control" is "$(hval cache-control)" "no-cache"
     check "$1: no inline style or script" bash -c "! grep -qiE '<style|<script>|style=\"| on[a-z]+=\"' '$T/body'"
 }
-asset() {  # $1 = path, $2 = content type
-    req "$URL$1"
+asset() {  # $1 = path, $2 = content type, [$3 = server]
+    req "${3:-$URL}$1"
     check "$1: 200 $2" is "$CODE $(hval content-type)" "200 $2"
     check "$1: immutable" is "$(hval cache-control)" "public, max-age=31536000, immutable"
     check "$1: nosniff" is "$(hval x-content-type-options)" "nosniff"
@@ -145,6 +176,7 @@ page_headers /help/notify
 check "/help/notify names its stylesheet" grep -qE 'href="/assets/notify-help\.[0-9a-f]{16}\.css"' "$T/body"
 NOTIFY_CSS=$(grep -oE '/assets/notify-help\.[0-9a-f]{16}\.css' "$T/body" | head -1)
 page_headers /
+cp "$T/body" "$T/page.html"
 CSS=$(grep -oE '/assets/dashboard\.[0-9a-f]{16}\.css' "$T/body" | head -1)
 JS=$(grep -oE '/assets/dashboard\.[0-9a-f]{16}\.js' "$T/body" | head -1)
 check "/ names its CSS and JS" test -n "$CSS" -a -n "$JS"
@@ -190,6 +222,40 @@ req -H "Host: localhost:$PORT" "$URL/oauth/authorize"
 check "an OAuth page: its own nonce CSP, once, and nosniff once" \
     is "$(hval content-security-policy | grep -c "script-src 'nonce-")|$(hcount content-security-policy)|$(hcount x-content-type-options)" "1|1|1"
 
+echo "== a2. E2E preview (serve --e2e-preview)"
+check "without it: / names no E2E script" bash -c "! grep -q 'e2e' '$T/page.html'"
+page_headers / "$PURL" "$PREVIEW_PAGE_CSP"
+check "with it: / is the same page and one script line more" \
+    bash -c "[ \"\$(grep -c . '$T/body')\" = \$((\$(grep -c . '$T/page.html') + 1)) ] &&
+             grep -v '^<script src=\"/assets/e2e-preview\.[0-9a-f]\{16\}\.js\"></script>\$' '$T/body' | cmp -s - '$T/page.html'"
+PREVIEW_JS=$(grep -oE '/assets/e2e-preview\.[0-9a-f]{16}\.js' "$T/body" | head -1)
+check "with it: the E2E script comes after dashboard.js" \
+    bash -c "grep -n 'src=\"/assets/' '$T/body' | tail -2 | tr '\n' ' ' | grep -qE 'dashboard\.[0-9a-f]{16}\.js.*e2e-preview'"
+asset "$PREVIEW_JS" "text/javascript; charset=utf-8" "$PURL"
+check "$PREVIEW_JS: the CSP that allows nothing" is "$(hval content-security-policy)" "$NONE_CSP"
+WORKER=$(grep -oE "/assets/e2e-worker\.[0-9a-f]{16}\.js" "$T/body" | head -1)
+check "the E2E script names the Worker" test -n "$WORKER"
+asset "$WORKER" "text/javascript; charset=utf-8" "$PURL"
+check "$WORKER: the Worker's own CSP, once" is "$(hval content-security-policy) $(hcount content-security-policy)" "$WORKER_CSP 1"
+cp "$T/head" "$T/worker-head"
+PREVIEW_FILES=$(grep -oE "/assets/[a-z0-9-]+\.[0-9a-f]{16}\.(js|json)" "$T/body" | sort -u)
+check "the Worker names its five files" is "$(echo "$PREVIEW_FILES" | sed -E 's/\.[0-9a-f]{16}\./ /' | tr '\n' ' ')" \
+    "/assets/e2e js /assets/e2e-vectors json /assets/hpke-pq-vectors json /assets/noble-pqc js /assets/tests js "
+for f in $PREVIEW_FILES; do
+    case $f in *.json) type=application/json ;; *) type="text/javascript; charset=utf-8" ;; esac
+    asset "$f" "$type" "$PURL"
+    check "$f: the CSP that allows nothing" is "$(hval content-security-policy)" "$NONE_CSP"
+    case $f in */noble-pqc.*)
+        check "$f: the pinned bundle (noble-pqc.js.sha256)" \
+            is "$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$T/body")" \
+               "$(awk '{print $1}' "$HERE/../../server/dashboard/noble-pqc.js.sha256")" ;;
+    esac
+done
+for f in $PREVIEW_JS $WORKER $PREVIEW_FILES; do
+    req "$URL$f"
+    check "without it: $f is 404" is "$CODE" 404
+done
+
 echo "== b. browser"
 CHROME=${CHROME:-}
 if [ -z "$CHROME" ]; then
@@ -211,7 +277,7 @@ else
     fi
     mkdir -p "$CHROME_TMPDIR" "$T/browser"
     if CHROME_TMPDIR=$CHROME_TMPDIR TMPDIR=$T node "$HERE/dashboard/run.mjs" "$URL" "$APP" "$T/op-token" "$CHROME" \
-            "$T/browser" > "$T/browser.out" 2>&1; then
+            "$T/browser" "$PURL" > "$T/browser.out" 2>&1; then
         grep -vE '^PASS click ' "$T/browser.out"
     else
         cat "$T/browser.out"
