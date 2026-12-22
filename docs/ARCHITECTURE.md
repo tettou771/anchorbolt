@@ -1049,12 +1049,25 @@ keys, RFC 9180 7.1.4) and malformed ML-KEM keys (FIPS 203 7.2) are refused on
 both sides by our own checks. So are Ed25519 points that no signature should
 rely on: a public key, or the R of a signature, that is of small order or not
 reduced below p. A signature public key is checked when it is pinned, imported
-or taken from a certificate or rotation, and at every verify. The Ed25519
-equation is checked exactly (sB - hA encodes to R, without the cofactor), as
-WebCrypto does it, so C++ and the browser accept the same signatures. A
-signature is not unique for its message
-(ML-DSA is randomised, and RFC 10073 claims no more), so its bytes are never an
-id and never detect a replay.
+or taken from a certificate or rotation, and at every verify. Past those
+checks C++ verifies Ed25519 with Monocypher and the browser with WebCrypto,
+and the two do not check the same equation (the limit below). A signature is
+not unique for its message (ML-DSA is randomised, and RFC 10073 claims no
+more), so its bytes are never an id and never detect a replay.
+
+**Limit: Ed25519 signatures that verify on one side only.** Monocypher checks
+the cofactored equation of RFC 8032, [8](sB - hA - R) = 0; WebCrypto in Chrome
+and in Node (OpenSSL) checks sB - hA = R. The holder of a signing key can make
+a signature that holds only with the cofactor, by using a point of mixed order
+(a valid point plus one of small order) as the public key or as R. C++ accepts
+it and a browser refuses it, so the same envelope, certificate or rotation can
+show as valid in a venue or in serve and as invalid in a browser. This is not
+a forgery: it needs the private key, and every signature made the normal way
+gets the same answer on both sides. The tests keep two such signatures (a
+mixed-order key and a mixed-order R): C++ must accept them, and the Chrome run
+compares Chrome's answer with the recorded one (Chrome 156: both refused) and
+fails when it changes. Node 24 (OpenSSL 3.5) refuses both too. Safari and
+Firefox have not been checked.
 
 There is one suite, and nothing negotiates. Every signed or hashed input
 contains the suite numbers, and a reader accepts exactly the suite of the key
@@ -1283,9 +1296,8 @@ Both make the same bytes. They differ in this:
 | WebCrypto | the browser's | — | everything else in `e2e.js` |
 
 mlkem-native and mldsa-native are the unchanged upstream C sources without
-their assembly: portable C on every platform. Monocypher is unchanged too, but
-compiled through `common/pqc/ed25519.c`, which includes it and adds the exact
-Ed25519 check. **A binary release must ship the third-party notices**: the
+their assembly: portable C on every platform. Monocypher is unchanged too, and
+only its public API is used. **A binary release must ship the third-party notices**: the
 license texts of the libraries above (and of the other parts of the binary) go
 into the archive or beside it. `noble-pqc.js` has its own in its header.
 `scripts/dev/e2e/build-noble.sh`
@@ -1323,7 +1335,7 @@ remembered generation, of another venue key at that generation, or for another
 app, a re-issue that restarts the generation, an old rotation replayed to the
 holder of a later key, one exported secret imported as the other, kind 9,
 small-order and non-canonical Ed25519 points, signatures that hold only with
-the cofactor, names that are not UTF-8, a BOM inserted into a signed statement,
+the cofactor (accepted: the limit above), names that are not UTF-8, a BOM inserted into a signed statement,
 a `from_hash` with any one byte changed, a signed envelope for another
 `key_id`. Several threads seal and open records at once. The browser tests do
 the same, count what `e2e.js` leaves unwiped (also with each WebCrypto call made
