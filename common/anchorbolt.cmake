@@ -42,12 +42,12 @@ endif()
 # Both are static and hidden: the Linux process also loads the system
 # libmbedcrypto.so (Mbed TLS 2.28, via ffmpeg -> librist) and libsodium, whose
 # psa_* / crypto_* names must never bind to ours or ours to theirs. Never link
-# TrussC's tcxTls (Mbed TLS 3.6) into either binary as well: two PSA cores would
+# TrussC's tcxTls (all of Mbed TLS) into either binary as well: two PSA cores would
 # define every psa_* twice.
 include(FetchContent)
 FetchContent_Declare(tfpsacrypto
-    URL https://github.com/Mbed-TLS/TF-PSA-Crypto/releases/download/tf-psa-crypto-1.1.0/tf-psa-crypto-1.1.0.tar.bz2
-    URL_HASH SHA256=a0b011b7f2c427cc8ee70116bb2d859543014534ae4d7020a69613aec10dc1b4
+    URL https://github.com/Mbed-TLS/TF-PSA-Crypto/releases/download/tf-psa-crypto-1.1.2/tf-psa-crypto-1.1.2.tar.bz2
+    URL_HASH SHA256=799764c15cebd0d8cc161c71f9601009b2992f471828739fb4d72573b87f8298
 )
 set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
 set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
