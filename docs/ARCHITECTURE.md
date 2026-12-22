@@ -1057,13 +1057,17 @@ more), so its bytes are never an id and never detect a replay.
 
 **Limit: Ed25519 signatures that verify on one side only.** Monocypher checks
 the cofactored equation of RFC 8032, [8](sB - hA - R) = 0; WebCrypto in Chrome
-and in Node (OpenSSL) checks sB - hA = R. The holder of a signing key can make
-a signature that holds only with the cofactor, by using a point of mixed order
-(a valid point plus one of small order) as the public key or as R. C++ accepts
-it and a browser refuses it, so the same envelope, certificate or rotation can
-show as valid in a venue or in serve and as invalid in a browser. This is not
-a forgery: it needs the private key, and every signature made the normal way
-gets the same answer on both sides. The tests keep two such signatures (a
+and in Node (OpenSSL) checks sB - hA = R. The holder of a signing key can add
+a point of small order to the public key, to R, or to both (a point of mixed
+order) and still sign: C++ accepts every such signature, a browser only some
+of them. So C++ accepts more than a browser, never less, and the same
+envelope, certificate or rotation can show as valid in a venue or in serve and
+as invalid in a browser. This is not a forgery: it needs the private key, and
+every signature made the normal way gets the same answer on both sides. Points
+of small order themselves, and y not below p, are refused as A and as R on
+both sides by our own byte checks: Chrome's WebCrypto accepts such an A or R
+when sB - hA = R holds and Node's refuses it, so without these checks the
+engines would not even agree among themselves. The tests keep two such signatures (a
 mixed-order key and a mixed-order R): C++ must accept them, and the Chrome run
 compares Chrome's answer with the recorded one (Chrome 156: both refused) and
 fails when it changes. Node 24 (OpenSSL 3.5) refuses both too. Safari and
