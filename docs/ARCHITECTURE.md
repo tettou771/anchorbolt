@@ -1301,13 +1301,21 @@ code they already have. The pieces, in `server/src/OAuth.{h,cpp}`:
   a replaced token ends the connection, however old it is. Two processes that
   share a login but not the file it is in are not told apart from a copy: once
   one of them comes with a token that the other replaced more than 60 seconds
-  ago, both have to sign in again.
+  ago, both have to sign in again. So does a client whose refresh got no reply
+  and is tried again only after those 60 seconds.
+- **Restoring `state/oauth.json` from a backup** brings back tokens that were
+  replaced since. The AI clients hold newer ones, which the older file does not
+  know, so they have to sign in again.
 - **Replaced tokens are recognised** without a list of them. A refresh token is
   the id of its connection, a secret, and a MAC over both with a key that the
   connection has in `state/oauth.json`. One with a good MAC whose hash is not
   stored has been replaced; a made-up one has no good MAC and does nothing.
   Someone who reads the file can end a connection with the key, but the file
   alone is not enough to use one.
+- **What is over leaves the file** with the next change of it, or within half a
+  minute while `serve` runs, and when it starts. When nothing is over, nothing is
+  written. Times that lie too far ahead because the clock was set back are cut to
+  what a token issued now would get.
 - **Access tokens:** 128 for each connection; when there are more, the one issued
   first goes, and its holder refreshes.
 - **An access token is good on `/mcp` and nowhere else**: not in a cookie, not at
