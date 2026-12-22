@@ -3498,11 +3498,14 @@ int cmdServe(const vector<string>& args) {
         // own first: the dashboard (kDashboardCsp), OAuth's (with a nonce).
         // An image gets a little more: opened in a tab of its own, the
         // browser shows it in a page of its own making that loads the image
-        // and styles itself inline. An image cannot carry script or style of
-        // its own, so this lets only that viewer work.
+        // and styles itself inline. A JPEG cannot carry script or style of
+        // its own, so this lets only that viewer work. Only image/jpeg, the
+        // one image type served: another type gets the policy that allows
+        // nothing until it is named here (SVG must never be: it is a
+        // document with styles of its own).
         if (!res.has_header("X-Content-Type-Options")) res.set_header("X-Content-Type-Options", "nosniff");
         if (!res.has_header("Content-Security-Policy")) {
-            bool image = res.get_header_value("Content-Type").rfind("image/", 0) == 0;
+            bool image = res.get_header_value("Content-Type") == "image/jpeg";
             res.set_header("Content-Security-Policy",
                            image ? "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
                                  : "default-src 'none'; frame-ancestors 'none'");

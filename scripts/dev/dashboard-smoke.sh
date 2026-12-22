@@ -167,7 +167,7 @@ for _ in $(seq 50); do
 done
 not_page() {  # $1 = text, $2 = status, $3 = content type, rest = curl arguments
     local what=$1 code=$2 type=$3 csp=$NONE_CSP csp_name="the CSP that allows nothing"; shift 3
-    case $type in image/*) csp=$IMAGE_CSP csp_name="the image CSP" ;; esac
+    case $type in image/jpeg) csp=$IMAGE_CSP csp_name="the image CSP" ;; esac
     req "$@"
     check "$what: $code $type" is "$CODE $(hval content-type)" "$code $type"
     check "$what: $csp_name, once" is "$(hval content-security-policy) $(hcount content-security-policy)" "$csp 1"

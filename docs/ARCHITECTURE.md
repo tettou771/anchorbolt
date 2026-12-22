@@ -417,10 +417,11 @@ frames come over `fetch()` from this server (`connect-src 'self'`). With the
 policy come `Cross-Origin-Opener-Policy: same-origin`, `Referrer-Policy:
 no-referrer` and `X-Frame-Options: DENY`. Every other reply (JSON, the live
 stream, downloads, the CSS and JS, errors) gets `default-src 'none';
-frame-ancestors 'none'`; an image gets `default-src 'none'; img-src 'self';
+frame-ancestors 'none'`; an image (`image/jpeg`, the one type served) gets
+`default-src 'none'; img-src 'self';
 style-src 'unsafe-inline'; frame-ancestors 'none'`, so that the browser's own
 viewer, which styles itself inline, works when one is opened in a tab of its
-own (an image carries no script or style). Every reply has
+own (a JPEG carries no script or style). Every reply has
 `X-Content-Type-Options: nosniff`. The OAuth pages have their own policy, with
 a nonce (see "Connecting over OAuth"). `scripts/dev/dashboard-smoke.sh` checks the headers and
 clicks through the page in headless Chrome, which must report no violation.
