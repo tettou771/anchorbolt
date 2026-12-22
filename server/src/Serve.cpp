@@ -3288,6 +3288,15 @@ const dashboard::File* dashboardAsset(const string& path) {
     return nullptr;
 }
 
+// The pages' Content Security Policy: scripts, styles, images, fetches and
+// workers from this server only, no inline script or style (the files carry
+// none), no plugins, frames, base or foreign form targets. blob: and data:
+// images are the live view's frames and a screenshot taken on demand.
+const char* kDashboardCsp =
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; "
+    "connect-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+    "form-action 'self'";
+
 void replyDashboardFile(httplib::Response& res, const dashboard::File& f) {
     string name = f.name;
     auto ends = [&](const char* sfx) {
@@ -3297,6 +3306,20 @@ void replyDashboardFile(httplib::Response& res, const dashboard::File& f) {
     const char* type = ends(".css")  ? "text/css; charset=utf-8"
                      : ends(".js")   ? "text/javascript; charset=utf-8"
                      : "text/html; charset=utf-8";
+    // X-Content-Type-Options comes with every reply (post-routing handler).
+    if (*f.path) {
+        // An asset's path names its content: a new build serves new bytes
+        // under a new path, which the page it comes with names.
+        res.set_header("Cache-Control", "public, max-age=31536000, immutable");
+    } else {
+        // A page is fetched again each time, so after an upgrade it names
+        // the new assets at once.
+        res.set_header("Cache-Control", "no-cache");
+        res.set_header("Content-Security-Policy", kDashboardCsp);
+        res.set_header("Cross-Origin-Opener-Policy", "same-origin");
+        res.set_header("Referrer-Policy", "no-referrer");
+        res.set_header("X-Frame-Options", "DENY");
+    }
     res.set_content(reinterpret_cast<const char*>(f.data), f.size, type);
 }
 
@@ -3447,7 +3470,7 @@ int cmdServe(const vector<string>& args) {
     // Which connections stay open: live frames, the dashboard's live poll and
     // its live-view input, and control polls in a fast phase (that handler
     // decides). Every other reply says Connection: close. httplib already
-    // closes after an error reply.
+    // closes after an error reply. Also the headers every reply carries.
     svr.set_post_routing_handler([](const httplib::Request& req, httplib::Response& res) {
         if (!res.has_header("Connection")) {
             bool keep = false;
@@ -3464,6 +3487,14 @@ int cmdServe(const vector<string>& args) {
             if (!keep) res.set_header("Connection", "close");
         }
         if (res.get_header_value("Connection") == "close") res.headers.erase("Keep-Alive");
+        // Every reply, errors included: the browser takes its Content-Type
+        // as given, and a reply that is not a page (JSON, images, the live
+        // stream, CSS and JS, errors) gets a CSP that allows nothing, so even
+        // opened on its own it cannot run or load anything. A page sets its
+        // own first: the dashboard (kDashboardCsp), OAuth's (with a nonce).
+        if (!res.has_header("X-Content-Type-Options")) res.set_header("X-Content-Type-Options", "nosniff");
+        if (!res.has_header("Content-Security-Policy"))
+            res.set_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
     });
     // Every reply on a venue endpoint is JSON (Proto.h): a status that comes
     // without our JSON body (httplib's own 413 for a body over the payload
