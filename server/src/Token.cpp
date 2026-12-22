@@ -6,6 +6,7 @@
 #include "common/DataDir.h"
 #include "common/FileUtil.h"
 #include "common/JsonSafe.h"
+#include "common/Proto.h"
 #include "common/Secret.h"
 
 #include <TrussC.h>
@@ -968,6 +969,13 @@ int cmdToken(const vector<string>& args) {
 
     if (type == "agent") {
         if (verb == "new") {
+            // The same rule as pairing and ingest; revoke stays open so an
+            // id minted before this check can still be removed.
+            if (!proto::validId(id)) {
+                cerr << "anchorbolt-server token agent new: invalid app id '" << id
+                     << "' (use 1-64 of A-Z a-z 0-9 . _ -, not . or ..)" << endl;
+                return 1;
+            }
             Json before = token::listAgents(dataDir);
             bool replacing = false;
             for (auto& a : before) if (a.value("id", "") == id) replacing = true;
