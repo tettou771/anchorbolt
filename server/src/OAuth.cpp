@@ -10,6 +10,7 @@
 #include <impl/httplib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
@@ -41,10 +42,12 @@ constexpr size_t kMaxStateLen     = 2048;
 constexpr size_t kMaxPendingCodes = 8;      // per operator; the oldest go first
 constexpr size_t kMaxUsedCodes    = 32;     // per operator, kept to catch a second use
 constexpr size_t kMaxGrants       = 32;     // per operator; the least recently used go first
-constexpr size_t kMaxTokens       = 32;     // per grant and kind; the oldest go first
+constexpr size_t kMaxAccessTokens = 128;    // per grant; the first issued go first
+constexpr size_t kMaxReplaced     = 32;     // refresh tokens a grant replaces within the grace
 constexpr int    kRegisterLimit   = 20;     // new clients per window, everyone together
 constexpr auto   kRegisterWindow  = chrono::minutes(10);
 constexpr int64_t kLastUsedEverySec = 60;   // how often lastUsed is written
+constexpr int64_t kNoteRetrySec     = 5;    // after a write that failed
 constexpr int64_t kUsedCodeKeepSec  = 600;  // a used code is remembered to catch its reuse
 
 // A limit that a test may lower, never raise.
@@ -274,23 +277,18 @@ optional<token::Operator> grantOwner(const string& dataDir, const Json& g, bool*
     return op;
 }
 
+// Whether a refresh token was replaced a moment ago and still works. The clock
+// has whole seconds, so the grace is never shorter than it says.
+bool inGrace(const Json& t, int64_t now) {
+    return t.contains("used") && now - jsafe::i64(t, "used") <= refreshGrace();
+}
+
 bool grantExpired(const Json& g, int64_t now) {
     for (auto& t : jsafe::object(g, "refreshTokens"))
         if (!t.contains("used") && now < jsafe::i64(t, "expires")) return false;
     for (auto& t : jsafe::object(g, "accessTokens"))
-        if (t.is_number_integer() && now < t.get<int64_t>()) return false;
+        if (t.is_number() && now < t.get<double>()) return false;
     return true;
-}
-
-// Keep the newest `keep` entries of a token map.
-template <class Expires>
-void dropOldest(Json& map, size_t keep, Expires expires) {
-    while (map.size() > keep) {
-        auto oldest = map.begin();
-        for (auto it = map.begin(); it != map.end(); ++it)
-            if (expires(*it) < expires(*oldest)) oldest = it;
-        map.erase(oldest);
-    }
 }
 
 // Drop what is dead: expired tokens, grants that are over or whose operator is
@@ -309,11 +307,11 @@ bool prune(const string& dataDir, Json& reg, const string& keepClient = "") {
             if (!g.contains(key) || !g[key].is_object()) g[key] = Json::object();
             Json& m = g[key];
             for (auto t = m.begin(); t != m.end();) {
-                int64_t exp = t->is_object() ? jsafe::i64(*t, "expires")
-                              : t->is_number_integer() ? t->get<int64_t>() : 0;
-                // A used refresh token is known by its MAC once its grace is over.
-                bool spent = t->is_object() && t->contains("used") && now - jsafe::i64(*t, "used") >= refreshGrace();
-                if (now >= exp || spent) { t = m.erase(t); changed = true; }
+                double exp = t->is_object() ? jsafe::num(*t, "expires")
+                             : t->is_number() ? t->get<double>() : 0;
+                // A replaced refresh token is known by its MAC once its grace is over.
+                bool replaced = t->is_object() && t->contains("used");
+                if (replaced ? !inGrace(*t, now) : now >= exp) { t = m.erase(t); changed = true; }
                 else ++t;
             }
         }
@@ -418,6 +416,22 @@ Stored update(const string& dataDir, F change, const string& keepClient = "", bo
     lock_guard<mutex> memory(g_mutex);
     for (auto& [id, why] : ending) g_condemned.erase(id);
     return Stored::Ok;
+}
+
+// A change that nobody waits for: it gives up at once when the lock is taken, and
+// after a write that failed (a full disk) the next one is tried a little later,
+// not with every request.
+template <class F>
+void updateNote(const string& dataDir, F change) {
+    static atomic<int64_t> quietUntil{0};   // steady clock, seconds
+    int64_t now = chrono::duration_cast<chrono::seconds>(chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t until = quietUntil;
+    if (now < until) return;
+    // Only one of the requests that come at once tries.
+    if (until != 0 && !quietUntil.compare_exchange_strong(until, now + kNoteRetrySec)) return;
+    Stored saved = update(dataDir, change, "", false);
+    if (saved == Stored::Failed) quietUntil = now + kNoteRetrySec;
+    else if (saved == Stored::Ok) quietUntil = 0;
 }
 
 // ---- authorization codes (memory only) --------------------------------------
@@ -970,11 +984,22 @@ void handleConsent(const httplib::Request& req, httplib::Response& res, const ht
 
 // ---- refresh tokens ---------------------------------------------------------
 //
-// "or-" <grant id> <secret> <mac>. A token works only while its hash is in the
-// grant. The MAC, made with the grant's own key, is what tells a token that was
-// once good from a made-up one after its hash is gone: such a token has been
-// used before, so there is a copy of it, and the grant ends. Whoever reads the
-// key in the file can end a grant with it, but not make a token that works.
+// A grant has one refresh token that is current. Its first use replaces it, and
+// for the grace after that the replaced one is answered with whichever token is
+// current by then: the reply may have been lost, or two processes share one
+// login. So a grant holds no refresh token that nobody has used and nobody will.
+// After the grace a replaced token ends the grant: there is a copy of it.
+//
+// A token is "or-" <grant id> <secret> <mac>. The file has the hash of the
+// current one and of those in their grace. The MAC, made with the grant's own
+// key, tells a token that was once good from a made-up one after its hash is
+// gone. The secret of the next token is made from the one before it and a salt
+// that is kept for the grace only, so it can be made again for whoever comes
+// with that one, and the file alone gives away no token: whoever reads the key
+// can end a grant with it, not use it.
+//
+// Nothing here is ever dropped to make room. When a grant has replaced
+// kMaxReplaced tokens within one grace, the current one just stays current.
 
 constexpr size_t kGrantIdLen = 12, kSecretLen = 64, kMacLen = 64;
 
@@ -988,9 +1013,14 @@ string hmac(const string& key, const string& text) {
     return sha::sha256Hex(out + inner);
 }
 
-string mintRefresh(const string& grantId, const string& key) {
-    string body = grantId + secret::mint();
+string makeRefresh(const string& grantId, const string& key, const string& secret) {
+    string body = grantId + secret;
     return "or-" + body + hmac(key, body);
+}
+
+// The token that replaced `tok`.
+string nextRefresh(const string& grantId, const string& key, const string& tok, const string& salt) {
+    return makeRefresh(grantId, key, hmac(salt, tok));
 }
 
 // The id of the grant that `tok` was made for, or "" when it is not one of ours
@@ -1009,29 +1039,61 @@ string refreshGrant(const Json& reg, const string& tok) {
     return diff == 0 ? id : "";
 }
 
-// Whether a token of `g` is one that has had its turn. A used token still works
-// for a moment: its reply may have been lost, or two processes share one login.
+// Whether a token of `g` is one that has had its turn, grace included. A current
+// one that expired is not: it ends nothing, and works no more.
 bool refreshSpent(const Json& g, const string& hash) {
     const Json& tokens = jsafe::object(g, "refreshTokens");
     auto t = tokens.find(hash);
-    int64_t now = nowSec();
-    return t == tokens.end() || now >= jsafe::i64(*t, "expires") ||
-           (t->contains("used") && now - jsafe::i64(*t, "used") >= refreshGrace());
+    return t == tokens.end() || (t->contains("used") && !inGrace(*t, nowSec()));
 }
 
-// New tokens in grant `g`; the reply of the token endpoint.
-Json issueTokens(const string& grantId, Json& g) {
+// The current refresh token of `g` for someone who holds `tok`, a token of it that
+// is not spent. When that is the current one, it is replaced. "" = it expired.
+string currentRefresh(const string& grantId, Json& g, const string& tok) {
+    Json& tokens = g["refreshTokens"];
+    string key = jsafe::str(g, "refreshKey"), cur = tok;
     int64_t now = nowSec();
-    string at = "oa-" + secret::mint(), rt = mintRefresh(grantId, jsafe::str(g, "refreshKey"));
-    // Room first, so the new ones stay also when all are of the same second.
-    dropOldest(g["accessTokens"], kMaxTokens - 1, [](const Json& t) { return t.get<int64_t>(); });
-    dropOldest(g["refreshTokens"], kMaxTokens - 1, [](const Json& t) {   // used ones before the others
-        return make_pair(!t.contains("used"), jsafe::i64(t, "expires"));
-    });
-    g["accessTokens"][sha::sha256Hex(at)] = now + accessTtl();
-    g["refreshTokens"][sha::sha256Hex(rt)] = {{"expires", now + refreshTtl()}};
+    auto t = tokens.find(sha::sha256Hex(cur));
+    for (size_t i = 0; t != tokens.end() && t->contains("used"); ++i) {
+        string salt = jsafe::str(*t, "salt");
+        if (i > tokens.size() || salt.size() != 64) return "";   // not a file of ours
+        cur = nextRefresh(grantId, key, cur, salt);
+        t = tokens.find(sha::sha256Hex(cur));
+    }
+    if (t == tokens.end() || now >= jsafe::i64(*t, "expires")) return "";
+    if (cur != tok) return cur;
+    size_t replaced = 0;
+    for (auto& e : tokens)
+        if (inGrace(e, now)) ++replaced;
+    if (replaced >= kMaxReplaced) {
+        (*t)["expires"] = now + refreshTtl();
+        return cur;
+    }
+    string salt = secret::mint(), next = nextRefresh(grantId, key, tok, salt);
+    (*t)["used"] = now;
+    (*t)["salt"] = salt;
+    tokens[sha::sha256Hex(next)] = {{"expires", now + refreshTtl()}};
+    return next;
+}
+
+// A new access token in grant `g`, and the reply of the token endpoint.
+Json issueTokens(Json& g, const string& refreshToken) {
+    Json& tokens = g["accessTokens"];
+    // The order of issue is the order of the expiry times: a fraction of a
+    // second keeps those of one second apart.
+    double expires = (double)(nowSec() + accessTtl());
+    for (auto& t : tokens)
+        if (t.is_number()) expires = max(expires, t.get<double>() + 1e-6);
+    while (tokens.size() >= kMaxAccessTokens) {
+        auto first = tokens.begin();
+        for (auto it = tokens.begin(); it != tokens.end(); ++it)
+            if (!it->is_number() || (first->is_number() && it->get<double>() < first->get<double>())) first = it;
+        tokens.erase(first);
+    }
+    string at = "oa-" + secret::mint();
+    tokens[sha::sha256Hex(at)] = expires;
     return Json{{"access_token", at}, {"token_type", "Bearer"}, {"expires_in", accessTtl()},
-                {"refresh_token", rt}, {"scope", accessScope(jsafe::str(g, "access"))}};
+                {"refresh_token", refreshToken}, {"scope", accessScope(jsafe::str(g, "access"))}};
 }
 
 void exchangeCode(const Params& p, httplib::Response& res) {
@@ -1094,7 +1156,9 @@ void exchangeCode(const Params& p, httplib::Response& res) {
         sort(own.begin(), own.end());
         for (size_t i = 0; i + kMaxGrants - 1 < own.size(); ++i)
             eraseGrant(reg, own[i].second, "too many AI clients of one operator, this one unused the longest", notes);
-        reply = issueTokens(c.grantId, g);
+        string rt = makeRefresh(c.grantId, jsafe::str(g, "refreshKey"), secret::mint());
+        g["refreshTokens"][sha::sha256Hex(rt)] = {{"expires", now + refreshTtl()}};
+        reply = issueTokens(g, rt);
         reg["grants"][c.grantId] = g;
         return true;
     });
@@ -1150,10 +1214,10 @@ void exchangeRefresh(const Params& p, httplib::Response& res, const Json& known)
             badScope = true;
             return false;
         }
-        Json& t = g["refreshTokens"][hash];
-        if (!t.contains("used")) t["used"] = now;
+        string rt = currentRefresh(id, g, tok);
+        if (rt.empty()) return false;
         g["lastUsed"] = now;
-        reply = issueTokens(id, g);
+        reply = issueTokens(g, rt);
         return true;
     });
     if (saved != Stored::Ok) { replyNotStored(res, saved, "could not store the tokens"); return; }
@@ -1298,10 +1362,10 @@ optional<token::Operator> verifyAccess(const string& dataDir, const string& tok)
         const Json& tokens = jsafe::object(g, "accessTokens");
         if (!tokens.contains(hash)) continue;
         if (condemned(id)) {   // the save that should have ended it failed; try again
-            update(dataDir, [](Json&) { return false; }, "", false);
+            updateNote(dataDir, [](Json&) { return false; });
             return nullopt;
         }
-        if (now >= jsafe::i64(tokens, hash.c_str())) return nullopt;
+        if (now >= jsafe::num(tokens, hash.c_str())) return nullopt;
         auto op = grantOwner(dataDir, g);
         if (!op) return nullopt;
         // What the operator may do now, capped at what they allowed here.
@@ -1313,12 +1377,12 @@ optional<token::Operator> verifyAccess(const string& dataDir, const string& tok)
         op->via = jsafe::str(g, "clientName", "unnamed client");
         if (now - jsafe::i64(g, "lastUsed") >= kLastUsedEverySec) {
             // Only a note: when the lock is taken, a later call makes it.
-            update(dataDir, [&, gid = id](Json& fresh) {
+            updateNote(dataDir, [&, gid = id](Json& fresh) {
                 auto it = fresh["grants"].find(gid);
                 if (it == fresh["grants"].end() || jsafe::i64(*it, "lastUsed") >= now) return false;
                 (*it)["lastUsed"] = now;
                 return true;
-            }, "", false);
+            });
         }
         return op;
     }
