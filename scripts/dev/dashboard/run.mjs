@@ -5,8 +5,9 @@
 // causes no CSP or Trusted Types violation and no script error.
 //   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir>
 // Env: CHROME_TMPDIR (a short dir; Chrome's sockets live there), CDP_PORT
-// (Chrome's debugging port; default a random one in 18400-18899).
-import { spawn } from 'node:child_process';
+// (Chrome's debugging port; default a random one in 18800-18939, apart from
+// the server's ports in dashboard-smoke.sh).
+import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 
 const [URL, APP, TOKFILE, CHROME, WORK] = process.argv.slice(2);
@@ -15,7 +16,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 fs.mkdirSync(WORK + '/chrome-profile', { recursive: true });
 fs.mkdirSync(WORK + '/home', { recursive: true });
-const port = +process.env.CDP_PORT || 18400 + Math.floor(Math.random() * 500);
+const port = +process.env.CDP_PORT || 18800 + Math.floor(Math.random() * 140);
 const log = fs.openSync(WORK + '/chrome.out', 'a');
 const chrome = spawn(CHROME, ['--headless=new', '--remote-debugging-port=' + port,
   '--remote-debugging-address=127.0.0.1', '--user-data-dir=' + WORK + '/chrome-profile', '--no-first-run',
@@ -24,7 +25,14 @@ const chrome = spawn(CHROME, ['--headless=new', '--remote-debugging-port=' + por
   '--window-size=1440,900', 'about:blank'],
   { stdio: ['ignore', log, log],
     env: { ...process.env, TMPDIR: process.env.CHROME_TMPDIR || WORK, HOME: WORK + '/home' } });
+// The PID and its start time (as dashboard-smoke.sh reads it), so a cleanup
+// stops this Chrome only, never a process that got the PID later.
+const startOf = (pid) => {
+  try { return fs.readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /, '').split(' ')[19]; } catch {}
+  try { return execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)]).toString().trim(); } catch { return ''; }
+};
 fs.writeFileSync(WORK + '/chrome.pid', String(chrome.pid));
+fs.writeFileSync(WORK + '/chrome.start', startOf(chrome.pid));
 
 let bad = 0;
 const check = (what, ok, more = '') => {
@@ -170,19 +178,14 @@ try {
   check('logout shows the login again', await until(`!document.getElementById('login').hidden`));
 
   // 5. The guide and an image on their own, under their CSPs: the guide
-  // styled by its stylesheet; the thumbnail (default-src 'none') still shows.
+  // styled by its stylesheet; the thumbnail shown by the browser's own image
+  // viewer, which styles itself inline (the image's CSP allows that).
   await go(URL + '/help/notify');
   check('webhook guide styled', await until(`getComputedStyle(document.body).maxWidth === '720px'`));
   await ev(`fetch('/api/login', {method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({token: ${JSON.stringify(TOKEN)}})}).then(r => r.status)`);
-  // Chrome's image viewer styles its own page inline, which the image's
-  // CSP (default-src 'none') refuses: the image shows, unstyled. Expected
-  // here and only here.
-  const own = problems.length;
   await go(URL + '/api/thumb/' + APP);
   check('a thumbnail opened on its own shows', await until(`document.images.length === 1 && document.images[0].naturalWidth > 0`));
-  const viewer = problems.splice(own).filter((p) => !/style-src-attr|Applying inline style violates/.test(p));
-  problems.push(...viewer);
 
   console.log(problems.length ? `problems (${problems.length}):` : 'no CSP / Trusted Types violation, console error or exception');
   for (const p of problems) console.log('  ' + p);

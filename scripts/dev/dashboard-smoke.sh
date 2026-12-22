@@ -7,9 +7,10 @@
 #      Referrer-Policy, X-Frame-Options, Cross-Origin-Opener-Policy and
 #      Cache-Control: no-cache; the CSS and JS they name, by content hash,
 #      with their types and immutable caching; a wrong hash and an unknown
-#      name are 404; a JSON route, an image route, a download, an error and
-#      a venue endpoint with nosniff and the CSP that allows nothing; an
-#      OAuth page keeps its own (nonce) policy
+#      name are 404; a JSON route, a download, an error and a venue
+#      endpoint with nosniff and the CSP that allows nothing, an image with
+#      the one that lets the browser's own viewer show it; an OAuth page
+#      keeps its own (nonce) policy
 #   b. headless Chrome (dashboard/run.mjs): the page loads and logs in with
 #      an operator token, then the wall, the app's detail view (thumbnail,
 #      time slider, status image, graph, live view), approvals and every
@@ -22,7 +23,8 @@
 #   scripts/dev/dashboard-smoke.sh [path to anchorbolt-server binary]
 #
 # Works in a temp dir (honors TMPDIR); the server binds 127.0.0.1 on a port
-# >= 18000 (PORT=<n> to pick it). Chrome's own temp files go to
+# in 18000-18798 (PORT=<n> to pick it), Chrome's debugging port is in
+# 18800-18939 (CDP_PORT=<n>). Chrome's own temp files go to
 # CHROME_TMPDIR (default: a new dir under /tmp; its socket paths must be
 # short). Needs python3, curl. Takes about 30 seconds.
 set -u
@@ -44,7 +46,7 @@ T=$(cd "$T" && pwd)
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
 DATA=$T/data
-PORT=${PORT:-$((18000 + RANDOM % 900 * 2))}
+PORT=${PORT:-$((18000 + RANDOM % 400 * 2))}
 URL=http://127.0.0.1:$PORT
 APP=smoke-app
 
@@ -52,11 +54,20 @@ SERVE_PID=
 VENUE_PID=
 CHROME_TMP_MADE=
 FAILS=0
+# A process's start time (run.mjs records Chrome's the same way): stop a PID
+# only while it is still the process this script started.
+pstart() {
+    if [ -r "/proc/$1/stat" ]; then sed 's/^.*) //' "/proc/$1/stat" | awk '{print $20}'
+    else ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//'; fi
+}
+stop_own() {  # $1 = PID, $2 = its start time as recorded
+    [ -n "$1" ] && [ -n "$2" ] && [ "$(pstart "$1")" = "$2" ] && kill "$1" 2>/dev/null
+}
 cleanup() {
-    [ -n "$VENUE_PID" ] && kill "$VENUE_PID" 2>/dev/null
-    [ -n "$SERVE_PID" ] && kill "$SERVE_PID" 2>/dev/null
-    if [ -f "$T/browser/chrome.pid" ]; then
-        kill "$(cat "$T/browser/chrome.pid")" 2>/dev/null
+    stop_own "$VENUE_PID" "${VENUE_START:-}"
+    stop_own "$SERVE_PID" "${SERVE_START:-}"
+    if [ -f "$T/browser/chrome.pid" ] && [ -f "$T/browser/chrome.start" ]; then
+        stop_own "$(cat "$T/browser/chrome.pid")" "$(cat "$T/browser/chrome.start")"
     fi
     [ -n "$CHROME_TMP_MADE" ] && rm -rf "$CHROME_TMP_MADE"
     wait 2>/dev/null
@@ -85,6 +96,7 @@ is() { [ "$1" = "$2" ]; }
 
 PAGE_CSP="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; require-trusted-types-for 'script'"
 NONE_CSP="default-src 'none'; frame-ancestors 'none'"
+IMAGE_CSP="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
 
 "$SBIN" token operator new smoke --role admin --data "$DATA" | grep -oE 'op-[A-Za-z0-9]+' | head -1 > "$T/op-token"
 ATOKEN=$("$SBIN" token agent new "$APP" --data "$DATA" | grep -oE 'tc-[0-9a-f]+' | head -1)
@@ -92,10 +104,19 @@ ATOKEN=$("$SBIN" token agent new "$APP" --data "$DATA" | grep -oE 'tc-[0-9a-f]+'
 
 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 > "$T/serve.log" 2>&1 &
 SERVE_PID=$!
-for _ in $(seq 100); do curl -s -o /dev/null "$URL/" && break; sleep 0.1; done
-curl -s -o /dev/null "$URL/" || { echo "serve did not start:" >&2; tail -5 "$T/serve.log" >&2; exit 1; }
+SERVE_START=$(pstart "$SERVE_PID")
+# The server that answers must be this one: still running (a failed bind
+# exits), and it knows the operator token just minted into this data dir.
+ours() {
+    kill -0 "$SERVE_PID" 2>/dev/null &&
+        [ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+              -d "{\"token\":\"$(cat "$T/op-token")\"}" "$URL/api/login")" = 200 ]
+}
+for _ in $(seq 100); do ours && break; sleep 0.1; done
+ours || { echo "serve did not start, or another server answers on $PORT:" >&2; tail -5 "$T/serve.log" >&2; exit 1; }
 python3 -I "$HERE/dashboard/fake-venue.py" "$URL" "$APP" "$ATOKEN" "$VER" > "$T/venue.log" 2>&1 &
 VENUE_PID=$!
+VENUE_START=$(pstart "$VENUE_PID")
 
 echo "== a. headers"
 page_headers() {  # $1 = path
@@ -145,10 +166,11 @@ for _ in $(seq 50); do
     sleep 0.2
 done
 not_page() {  # $1 = text, $2 = status, $3 = content type, rest = curl arguments
-    local what=$1 code=$2 type=$3; shift 3
+    local what=$1 code=$2 type=$3 csp=$NONE_CSP csp_name="the CSP that allows nothing"; shift 3
+    case $type in image/*) csp=$IMAGE_CSP csp_name="the image CSP" ;; esac
     req "$@"
     check "$what: $code $type" is "$CODE $(hval content-type)" "$code $type"
-    check "$what: the CSP that allows nothing, once" is "$(hval content-security-policy) $(hcount content-security-policy)" "$NONE_CSP 1"
+    check "$what: $csp_name, once" is "$(hval content-security-policy) $(hcount content-security-policy)" "$csp 1"
     check "$what: nosniff, once" is "$(hval x-content-type-options) $(hcount x-content-type-options)" "nosniff 1"
 }
 not_page "JSON (/api/apps)" 200 application/json -b "$T/jar" "$URL/api/apps"
