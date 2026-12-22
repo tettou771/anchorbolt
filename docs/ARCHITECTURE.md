@@ -1022,9 +1022,13 @@ breaking one of them gains nothing.
 
 Every envelope also carries a signature by the venue over the whole envelope,
 so a member (who holds the tenant's decryption key and could therefore fake an
-HPKE sender) cannot pass off data as a venue's, and serve, without any key, can
-verify a signature and drop forgeries. The signature is verified before the
-private key is used. A public key of a KEM is ML-KEM-768 (1184 bytes) then
+HPKE sender) cannot forge an envelope of a venue, and serve, without any key,
+can verify a signature and drop forgeries. The signature is verified before the
+private key is used. That holds per envelope, **not for the records under an
+exported key** (chunks and live frames, below): they carry no signature, and
+whoever holds the tenant's decryption key can export their key from the
+envelope. With serve's help (or on serve) such a person can forge, change or
+drop records of a stream. A public key of a KEM is ML-KEM-768 (1184 bytes) then
 X25519 (32); a public signature key is ML-DSA-44 (1312) then Ed25519 (32); a
 signature is ML-DSA-44 (2420) then Ed25519 (64). JSON carries bytes as
 base64url without padding. X25519 outputs that are all zero (low-order public
@@ -1058,13 +1062,15 @@ sequence number or time:
 | ver | u8 = 1 |
 | tenant_id | str16 |
 | app_id | str16 |
-| kind | u8: 1 log, 2 thumb, 3 screenshot, 4 heartbeat, 5 health, 6 event, 7 meta (app name, descriptions), 8 live (stream setup), 9 member-key |
+| kind | u8: 1 log, 2 thumb, 3 screenshot, 4 heartbeat, 5 health, 6 event, 7 meta (app name, descriptions), 8 live (stream setup); 9 is reserved |
 | seq | u64 |
 | time_ms | i64, Unix ms |
 | key_id | str16 (16 bytes) |
 
 HPKE `info` is `"anchorbolt/e2e/v1/" + kind name` (`log`, `thumb`, ...,
-`member-key`).
+`live`). Kind 9 is kept for the tenant's decryption key wrapped for a member or
+device. An envelope is always signed by a venue, so that needs a format of its
+own; until then 9 is refused everywhere.
 
 **Envelope:**
 
@@ -1090,7 +1096,8 @@ with the exporter context `chunk-key` or `live-key`. Each record is then
 AES-256-GCM under that key with nonce `4 zero bytes | u64 counter` and AAD
 `u8 ver | u8 kind | u64 counter | str16 header`, where `header` is the record's
 plaintext header (for live: step, width, crop, window size, as sent; changing
-it is detected). The receiver accepts each counter only above the last one.
+it is detected, except when a holder of the decryption key does it). The
+receiver accepts each counter only above the last one.
 A reconnect always seals a new envelope and so exports a new key; a counter is
 never restarted under the same key.
 
@@ -1128,7 +1135,11 @@ them wraps them first.
 owner-only DACL on Windows, like the token files) on first use. Loading refuses
 a file another user can read or own, one whose public keys do not match its
 private keys, one with other suite numbers, or a damaged one, and says what to
-do; it never silently replaces it. Its id is the first 16 bytes of
+do; it never silently replaces it. Creating never replaces a file either: the
+complete file appears in one step and only if there is none (`link` on POSIX, a
+move without replace on Windows), so when several processes start at once one
+makes the key and the others load it. On POSIX the state dir must be on a
+filesystem with hard links. Its id is the first 16 bytes of
 `SHA-256("anchorbolt/venue-key/v1" | keys)`.
 
 **Venue certificate** — made by an admin's browser with the tenant's signing
@@ -1138,10 +1149,16 @@ u64 generation | keys | 2484 sig`, the signature over
 `"anchorbolt/venue-cert/v1" | every byte before sig`. One certificate per app: a
 machine that supervises several apps keeps one venue key and holds one
 certificate per app. `generation` starts at 1 and goes up each time an app gets
-a new certificate. Verifying takes the lowest generation the caller accepts (the
-highest it has seen for the app, or 1) and refuses anything below, so serve
-cannot bring back the certificate of a replaced venue key. A reader that has
-never seen the app cannot tell an old certificate from the current one.
+a new certificate. A reader remembers, per app, the highest generation it has
+accepted **and the venue key id at that generation**, and `verifyVenueCert`
+cannot be called without that memory (C++ `RememberedCert`, JS
+`{generation, venueKeyId}`) or an explicit "none accepted yet"
+(`RememberedCert::none()`, `NO_CERT_YET`). It refuses a lower generation, and
+another venue key at the same generation, so serve cannot bring back the
+certificate of a replaced venue key, nor swap two certificates of one
+generation. A generation of 0 or a missing key id looks like an uninitialised
+value and is never accepted. A reader that has never seen the app cannot tell
+an old certificate from the current one.
 Verifying or opening an envelope takes only a certificate that has passed
 `verifyVenueCert` (in C++ a `VerifiedVenue`, which nothing else can make; in
 JS an object that `verifyVenueCert` returned), and only when its tenant and
@@ -1150,18 +1167,39 @@ that opens. So a venue can never pass its data off as another app's, even
 with a valid signature of its own. Readers find the certificate by the app
 (app → its certificate), never by the envelope's `venue_key_id`.
 
+What a rotation of the tenant's keys means for certificates:
+
+- *Only the decryption key changes*: the certificates stay valid, as they are
+  signed by the signing key, and none is re-issued. But the object
+  `verifyVenueCert` returned belongs to the tenant public key it was verified
+  with, and `open()` checks that: verify the same certificate again under the
+  new tenant public key. The old object is refused.
+- *The signing key changes*: every certificate must be re-issued under the new
+  one. Each app's `generation` continues from its last value. It never restarts
+  at 1, or browsers that remember the earlier generation refuse the new
+  certificate.
+
 **Rotation statement** — new tenant keys, signed by the current tenant signing
-key: `u8 ver | u16 sig_id | str16 tenant_id | u64 generation | keys |
-i64 time_ms | 2484 sig`, the signature over `"anchorbolt/rotate/v1" | every
-byte before sig`. A venue accepts it only for its tenant and only when the
-generation is above the one it holds.
+key: `u8 ver | u16 sig_id | str16 tenant_id | 32 from_hash | u64 generation |
+keys | i64 time_ms | 2484 sig`, the signature over `"anchorbolt/rotate/v1" |
+every byte before sig`. `from_hash` is the full tenant key hash of the keys it
+replaces. A venue or browser accepts it only for its tenant, only when it holds
+exactly the keys of `from_hash`, and only when the generation is above the one
+it holds. So the decryption key can be replaced on its own, with the signing
+key kept: an old statement K1 → K2 does not take a holder of K3 back to K2,
+even one that does not know its generation (0). This needs a rotation to always
+make new keys, never to return to earlier ones.
 
 **Hygiene.** Secrets are wiped after use (`mbedtls_platform_zeroize`,
 `crypto_wipe`, and zero-fill in JS); ids, codes and tags are compared in
 constant time. Keys, and the randomness of each encapsulation and signature,
 come from `psa_generate_random` (OS entropy). If PSA Crypto fails to
 initialise, every operation fails: no key is made, nothing is sealed or
-opened. The PSA calls are serialized by one lock (this build of TF-PSA-Crypto
+opened. One exception: `venue-key.json` is parsed by the JSON library, which
+frees its internal token buffer without wiping it, so part of a seed can stay in
+freed memory of the process that read the file (the library also drops partly
+parsed values when the file is damaged). Everything else that reading makes (the
+text, the parsed strings, the decoded seeds) is wiped. The PSA calls are serialized by one lock (this build of TF-PSA-Crypto
 has no threading layer).
 
 **In the browser** the classical halves are always WebCrypto. The post-quantum
@@ -1228,13 +1266,15 @@ Without a file it checks RFC 8032 Ed25519, the layouts, the venue key file, and
 what must fail: every 1-bit change of an envelope, cut and longer input, a
 signature with one valid half, one swapped public key of the four, the
 classical suite, low-order points, malformed keys, a certificate below the
-minimum generation or for another app, one exported secret imported as the
-other. `e2e-selftest --bench` times each operation; on a desktop x86-64 sealing
+remembered generation, of another venue key at that generation, or for another
+app, a re-issue that restarts the generation, an old rotation replayed to the
+holder of a later key, one exported secret imported as the other, kind 9. `e2e-selftest --bench` times each operation; on a desktop x86-64 sealing
 1 KiB takes about 0.5 ms and opening it 0.35 ms.
-`scripts/dev/e2e-smoke.sh <binary>` runs all that in both binaries, then the
-same files in headless Chrome, then C++ → browser and browser → C++ for signed
-envelopes, exported keys and records; the browser part twice, with WebCrypto and
-with noble.
+`scripts/dev/e2e-smoke.sh <binary>` runs all that in both binaries, lets
+several processes create one venue key file at once, then runs the same files
+in headless Chrome, then C++ → browser and browser → C++ for signed envelopes,
+exported keys and records; the browser part twice, with WebCrypto and with
+noble.
 
 **Before activation** (stage 2 and later; nothing uses the core until these
 are done):
@@ -1250,14 +1290,44 @@ are done):
 - the dashboard's private keys live in a dedicated Worker that the page can
   only ask to decrypt, and a raw key is never stored in IndexedDB.
 - the dashboard has a Content-Security-Policy before it handles any key.
-- browsers and venues remember the highest certificate generation seen for
-  each app, and the highest rotation generation.
+- browsers store, for each app, the highest certificate generation accepted
+  with its venue key id; browsers and venues store the tenant keys they trust
+  and the highest rotation generation.
 - serve re-sends stored ciphertext as is (never re-encrypts or rebuilds an
   envelope), so a counter or nonce is never reused.
 - serve keeps the chain of rotation statements, and venues and browsers walk
   it from the key they trust to the current one.
-- after a rotation, every venue certificate is re-issued under the new key.
-- revocation of a venue certificate (a removed machine, a re-paired app).
+- after a rotation, certificates are verified again under the new tenant public
+  key; when the signing key changed, every venue certificate is re-issued under
+  the new one, with its generation continued.
+- old records stay readable, without trusting an old venue key for ever. When
+  an app moves to certificate generation 2, a log signed by the generation 1
+  venue key no longer opens for a reader that remembers 2, and accepting
+  generation 1 again for the history would let someone with the stolen old key
+  forge back-dated records. This needs a closing record signed by the tenant
+  ("generation G is valid up to seq N"). The same record can serve to revoke a
+  certificate (a removed machine, a re-paired app) and as the signed list of
+  current certificates that a browser needs the first time it sees an app.
+- members keep the earlier tenant decryption keys: data sealed before a
+  rotation opens only with the key of its time.
+- a format for what is not sealed by a venue. `seal()` always signs as a venue
+  and `open()` always needs a venue certificate, so there is none yet for the
+  decryption key wrapped for a member (the reserved kind 9), nor for what serve
+  seals itself (the command history, old plaintext that is encrypted later).
+  Data sealed by serve gets a type of its own, which can never be displayed as
+  coming from a venue.
+- log chunks get a signature by the venue over the whole chunk when it is
+  closed. Until then a holder of the tenant's decryption key can, with serve's
+  help, forge the records in it; the signature also shows when the end is cut
+  off. For live frames this stays a stated limit.
+- no fallback to plaintext. For an app whose certificate the browser has ever
+  seen, a plaintext record is refused or clearly flagged; a venue that has
+  sealed once never sends plaintext again either.
+- the signing key goes to a new admin only when an existing admin confirms that
+  person in their own UI, never automatically from serve's role table. Removing
+  or demoting an admin rotates the signing key too. A former admin's old key can
+  still deceive a venue that has not seen the rotation; the remedy is to pair
+  that venue again.
 - on Windows, check the venue key file's DACL when reading it, not only when
   creating it.
 
