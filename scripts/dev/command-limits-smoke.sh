@@ -14,9 +14,20 @@
 #      entries before serve starts): entries that ended without running
 #      (denied, expired) are removed 24 h after they ended, also with
 #      --keep-days 0; approved ones (and an old one without `expires`) after
-#      --keep-days; pending ones and newer ones stay, unchanged; get_approval
+#      --keep-days; newer ones stay, unchanged (a pending one is expired at load:
+#      its arguments are not on disk, so it goes too); get_approval
 #      and `anchorbolt-server approvals approve` answer a removed ticket as
-#      unknown; the file is 0600 with no temp file left.
+#      unknown; the file is 0600 with no temp file left. A file written by
+#      0.12.0 (with args and result) is rewritten without them at start; an
+#      approved entry's outcome is kept, and get_approval says its result is
+#      no longer held.
+#   4. Approval content stays off the disk (serve and a venue whose app
+#      speaks MCP): a call queued and approved (it runs), one denied, one
+#      left pending: their argument values and the app's result text are
+#      nowhere under the data dir nor in serve's log, while the caller gets
+#      the result. After a serve restart the pending one is expired "by
+#      server restart" (cannot be approved), the approved one answers "ran,
+#      result no longer held"; the CLI and /api/approvals say the same.
 #
 # The machine is never rebooted: the venue's reboot command is replaced
 # through ANCHORBOLT_REBOOT_CMD (a test hook). Autostart is "set up" by
@@ -131,10 +142,10 @@ start_serve() {  # extra args
 }
 stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
 
-start_venue() {  # $1 = reboot hook, rest = extra args
+start_venue() {  # $1 = reboot hook, rest = extra args; the app is $VENUE_APP
     local hook=$1; shift
     rm -f "$T/app.pid"
-    ANCHORBOLT_REBOOT_CMD=$hook "$BIN" start -p "$T/app/smokeapp" --no-screenshots \
+    ANCHORBOLT_REBOOT_CMD=$hook "$BIN" start -p "${VENUE_APP:-$T/app/smokeapp}" --no-screenshots \
         --watchdog-timeout 3 --port "$MCP_PORT" --log-dir "$VLOG" \
         --server "$URL" --token "$TOKEN" "$@" >> "$T/start.log" 2>&1 &
     START_PID=$!
@@ -331,44 +342,46 @@ seed_approvals() {  # $1 = data dir
                         result: {content: [{type: "text", text: "secret-result"}]}}),
       "ap-ranlegacy": (e("approved"; $now - 86400*200) | del(.expires)),
       "ap-ran89d":    e("approved"; $now - 86400*89),
-      "ap-ranedge":   (e("approved"; $now - 86400*90 + 300) + {action: "call", tool: "tc_set", args: {v: 1},
-                        result: {content: [{type: "text", text: "ok"}]}}),
+      "ap-ranedge":   (e("approved"; $now - 86400*90 + 300) + {action: "call", tool: "tc_set",
+                        args: {v: "old-arg-mark"}, result: {content: [{type: "text", text: "old-result-mark"}]}}),
       "ap-den91d":    e("denied"; $now - 86400*91),
       "ap-exp95d":    e("expired"; $now - 86400*95),
       "ap-den25h":    e("denied"; $now - 3600*25),
       "ap-exp25h":    e("expired"; $now - 3600*25),
       "ap-den23h":    e("denied"; $now - 3600*23),
-      "ap-pend100d":  e("pending"; $d100)
+      "ap-pendold":   e("pending"; $d100)
     }' > "$1/state/approvals.json"
 }
 ids() { jq -r 'keys | join(" ")' "$DATA/state/approvals.json"; }
-wait_swept() {  # the sweeper has expired the old pending entry
-    for _ in $(seq 50); do
-        [ "$(jq -r '."ap-pend100d".status' "$DATA/state/approvals.json")" = expired ] && return 0
-        sleep 0.1
-    done
-    return 1
-}
 DATA=$T/data-approvals
 seed_approvals "$DATA"
-BEFORE=$(jq -cS '."ap-den23h", ."ap-ran89d", ."ap-ranedge"' "$DATA/state/approvals.json")
+status_lines() { jq -cS '."ap-den23h", ."ap-ran89d", ."ap-ranedge" | del(.args, .result, .outcome)' "$DATA/state/approvals.json"; }
+BEFORE=$(status_lines)
 start_serve
-for _ in $(seq 50); do grep -q 'retention: removed 6 decided approval' "$T/serve.log" && break; sleep 0.1; done
+for _ in $(seq 50); do grep -q 'retention: removed 7 decided approval' "$T/serve.log" && break; sleep 0.1; done
 echo "  left: $(ids)"
+# A pending entry is expired at load (its arguments are not on disk); this
+# one's window ended long ago, so it goes with the other expired ones.
 check "denied / expired removed 24 h after they ended, approved after --keep-days 90" \
-    [ "$(ids)" = "ap-den23h ap-pend100d ap-ran89d ap-ranedge" ]
+    [ "$(ids)" = "ap-den23h ap-ran89d ap-ranedge" ]
 check "the removal is logged" \
-    grep -q 'retention: removed 6 decided approval(s) (denied / expired after 24 h, approved after 90 days)' "$T/serve.log"
-check "nothing of a removed entry's args or result left in the data dir" \
-    sh -c "! grep -rq -e secret-arg -e secret-result '$DATA'"
-check "kept decided entries unchanged on disk" \
-    [ "$(jq -cS '."ap-den23h", ."ap-ran89d", ."ap-ranedge"' "$DATA/state/approvals.json")" = "$BEFORE" ]
+    grep -q 'retention: removed 7 decided approval(s) (denied / expired after 24 h, approved after 90 days)' "$T/serve.log"
+check "no args or result of the 0.12.0 file left in the data dir" \
+    sh -c "! grep -rq -e secret-arg -e secret-result -e old-arg-mark -e old-result-mark '$DATA'"
+check "the scrub is logged" grep -q 'approvals: removed the arguments and results of 2 entr(ies)' "$T/serve.log"
+check "kept entries' status lines unchanged on disk" [ "$(status_lines)" = "$BEFORE" ]
+check "outcome from the old result, unknown without one" \
+    [ "$(jq -r '[."ap-ranedge".outcome, ."ap-ran89d".outcome] | join(" ")' "$DATA/state/approvals.json")" = "ok unknown" ]
 mcp_text() { jq -r '"\(.result.isError // false): \(.result.content[0].text)"' <<<"$1"; }
 for id in ap-ran100d ap-exp25h; do
     r=$(mcp_text "$(mcp_call get_approval "{\"id\":\"$id\"}")")
     echo "  get_approval $id -> $r"
     check "get_approval on removed $id: unknown approval id" [ "$r" = "true: unknown approval id '$id'" ]
 done
+r=$(mcp_call get_approval '{"id":"ap-ranedge"}' | jq -r '.result.content[0].text | fromjson | "\(.status) \(.outcome): \(.note)"')
+echo "  get_approval ap-ranedge -> $r"
+check "get_approval on an old approved ticket: ran, result no longer held" \
+    [ "$r" = "approved ok: approved by alice; the call ran; its result is no longer held (results are kept in memory only, for 24 h after the request ended, and not across a server restart)" ]
 r=$(mcp_text "$(mcp_call get_approval '{"id":"ap-den23h"}')")
 check "get_approval on a denied ticket inside the 24 h still says denied" [ "$r" = "true: denied by alice" ]
 out=$("$SBIN" approvals approve ran100d --data "$DATA" 2>&1); rc=$?
@@ -376,7 +389,6 @@ echo "  approvals approve ran100d -> $out (exit $rc)"
 check "approvals approve on a removed ticket: no pending approval matches" \
     [ "$rc: $out" = "1: no pending approval matches 'ran100d'" ]
 check "approvals list still runs" "$SBIN" approvals list --data "$DATA"
-check "the old pending entry is expired by the sweeper, not removed" wait_swept
 check "approvals.json is 0600, no temp file left" \
     sh -c "[ \"\$(stat -c %a '$DATA/state/approvals.json')\" = 600 ] && ! ls '$DATA/state' | grep -q 'approvals.json.tmp'"
 stop_serve
@@ -385,12 +397,120 @@ log "3b. approval retention with --keep-days 0"
 DATA=$T/data-approvals-keep
 seed_approvals "$DATA"
 start_serve --keep-days 0
-wait_swept
+for _ in $(seq 50); do grep -q 'retention: removed 5 decided approval' "$T/serve.log" && break; sleep 0.1; done
 echo "  left: $(ids)"
 check "--keep-days 0 keeps approved entries; denied / expired still go after 24 h" \
-    [ "$(ids)" = "ap-den23h ap-pend100d ap-ran100d ap-ran89d ap-ranedge ap-ranlegacy" ]
+    [ "$(ids)" = "ap-den23h ap-ran100d ap-ran89d ap-ranedge ap-ranlegacy" ]
+check "...and their args and results are scrubbed all the same" \
+    sh -c "! grep -rq -e secret-arg -e secret-result -e old-arg-mark -e old-result-mark '$DATA'"
 check "the removal is logged" \
-    grep -q 'retention: removed 4 decided approval(s) (denied / expired after 24 h)' "$T/serve.log"
+    grep -q 'retention: removed 5 decided approval(s) (denied / expired after 24 h)' "$T/serve.log"
+stop_serve
+
+log "4. approval content stays off the disk"
+# An app that speaks MCP: health, and tc_set, whose result is made from its
+# "echo" argument (reversed), so that text appears in the result only.
+cat > "$T/app/mcpapp" <<'EOF'
+#!/usr/bin/env -S python3 -I
+import http.server, json, os
+open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        p = req.get("params", {})
+        name, args = p.get("name"), p.get("arguments", {})
+        if req.get("method") == "tools/list":
+            res = {"tools": [{"name": n, "inputSchema": {"type": "object", "properties": {}}}
+                             for n in ("tc_get_health", "tc_set")]}
+        elif name == "tc_get_health":
+            res = {"content": [{"type": "text", "text": json.dumps({"pid": os.getpid(), "fps": 60, "toolLevel": "Control"})}]}
+        else:
+            said = "said-" + str(args.get("echo", ""))[::-1]
+            res = {"content": [{"type": "text", "text": json.dumps({"said": said})}]}
+        body = json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": res}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["TRUSSC_MCP_PORT"])), H).serve_forever()
+EOF
+chmod +x "$T/app/mcpapp"
+DATA=$T/data-content
+TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+start_serve
+VENUE_APP=$T/app/mcpapp start_venue "$T/reboot-ok"
+pending_id() {  # the newest pending approval
+    for _ in $(seq 50); do
+        local id; id=$(curl -s "$URL/api/approvals" | jq -r '[.[] | select(.status == "pending")] | sort_by(.ageSec) | .[0].id // empty')
+        [ -n "$id" ] && { echo "$id"; return 0; }
+        sleep 0.2
+    done
+    return 1
+}
+queue_call() {  # $1 = marker; the caller's answer goes to $T/q-$1.json
+    mcp_call app_call "{\"app\":\"smoke\",\"tool\":\"tc_set\",\"args\":{\"note\":\"$1-arg\",\"echo\":\"$1-echo\"}}" \
+        > "$T/q-$1.json" &
+}
+M=mk$RANDOM$RANDOM
+rev_of() { rev <<<"$1-echo"; }
+# a. approved with the CLI: it runs
+queue_call "${M}a"; QA=$!
+IDA=$(pending_id)
+out=$("$SBIN" approvals approve "$IDA" --data "$DATA" 2>&1)
+echo "  approvals approve $IDA -> $(tail -1 <<<"$out")"
+check "the CLI says the approved call ran" [ "$(tail -1 <<<"$out")" = "approved - the call ran" ]
+wait "$QA"
+echo "  caller got: $(jq -c .result "$T/q-${M}a.json")"
+check "the caller got the app's result" grep -qF "said-$(rev_of "${M}a")" "$T/q-${M}a.json"
+r=$(mcp_text "$(mcp_call get_approval "{\"id\":\"$IDA\"}")")
+ok=0; [ "${r%%:*}" = false ] && grep -qF "said-$(rev_of "${M}a")" <<<"$r" && ok=1
+check "get_approval gives the result while serve holds it" [ $ok = 1 ]
+# b. denied on the dashboard
+queue_call "${M}b"; QB=$!
+IDB=$(pending_id)
+curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
+    -d "{\"id\":\"$IDB\",\"approve\":false}" "$URL/api/approvals/decide"
+wait "$QB"
+check "the denied call was denied" grep -q 'denied by' "$T/q-${M}b.json"
+# c. left pending (the caller gets a ticket after ~20 s)
+queue_call "${M}c"; QC=$!
+IDC=$(pending_id)
+wait "$QC"
+check "the pending call gave a ticket" [ "$(jq -r '.result.content[0].text | fromjson | .status' "$T/q-${M}c.json")" = pending ]
+hits=$(grep -rl -e "$M" -e "said-$(rev_of "${M}a")" "$DATA" "$T/serve.log" 2>/dev/null)
+[ -n "$hits" ] && echo "  found in: $hits"
+check "no argument value nor result text under the data dir or in serve's log" [ -z "$hits" ]
+check "approvals.json has the status lines (tool, decision, outcome)" \
+    [ "$(jq -r --arg a "$IDA" --arg b "$IDB" --arg c "$IDC" \
+         '[.[$a].tool, .[$a].status, .[$a].outcome, .[$b].status, .[$c].status] | join(" ")' \
+         "$DATA/state/approvals.json")" = "tc_set approved ok denied pending" ]
+stop_venue
+stop_serve
+log "4b. serve restarted"
+start_serve
+check "the restart says one pending request was dropped" \
+    grep -q 'approvals: 1 pending request(s) dropped by the restart' "$T/serve.log"
+r=$(mcp_text "$(mcp_call get_approval "{\"id\":\"$IDC\"}")")
+echo "  get_approval $IDC -> $r"
+check "get_approval: the pending one expired by the restart" \
+    [ "$r" = "true: approval expired undecided: the server restarted, and a queued call's arguments are not kept across a restart; ask again" ]
+out=$("$SBIN" approvals approve "$IDC" --data "$DATA" 2>&1); rc=$?
+check "...and the CLI cannot approve it" [ "$rc: $out" = "1: no pending approval matches '$IDC'" ]
+r=$(mcp_call get_approval "{\"id\":\"$IDA\"}" | jq -r '.result.content[0].text | fromjson? // . | "\(.status) \(.outcome)"')
+echo "  get_approval $IDA -> $r"
+check "get_approval: the approved one ran, result no longer held" [ "$r" = "approved ok" ]
+check "/api/approvals says the same" \
+    [ "$(curl -s "$URL/api/approvals" | jq -r --arg a "$IDA" --arg c "$IDC" \
+         '[(.[] | select(.id == $a) | .outcome), (.[] | select(.id == $c) | .status + " by " + .decidedBy)] | join(", ")')" \
+      = "ok, expired by server restart" ]
+"$SBIN" approvals list --data "$DATA" | sed 's/^/  | /'
+check "approvals list says how each ended" \
+    sh -c "\"$SBIN\" approvals list --data '$DATA' | grep '^$IDA ' | grep -q 'approved by cli (ok)' &&
+           \"$SBIN\" approvals list --data '$DATA' | grep '^$IDC ' | grep -q 'expired by server restart'"
+hits=$(grep -rl -e "$M" -e "said-$(rev_of "${M}a")" "$DATA" "$T/serve.log" 2>/dev/null)
+check "still nothing of the content on disk after the restart" [ -z "$hits" ]
 stop_serve
 
 echo
