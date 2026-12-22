@@ -10,7 +10,7 @@
 <header>
   <h1>AnchorBolt</h1>
   <span class="sub" id="summary"></span>
-  <span style="flex:1"></span>
+  <span class="flex1"></span>
   <span class="sub" id="who"></span>
   <button id="addDevice" hidden title="get a 6-digit code to sign in as yourself on another device (valid 10 min, single use)">Login code</button>
   <button id="shareBadge" hidden title="you opened a share link — your own login is untouched; click to return to it">shared view &times;</button>
@@ -56,18 +56,18 @@
         <button class="sTab" data-pane="pNotify">Notify</button>
         <button class="sTab" data-pane="pAi">AI clients</button>
       </div>
-      <span style="flex:1"></span>
-      <button id="sClose" title="close" style="background:none;border:none;color:#7d838e;font-size:22px;cursor:pointer;line-height:1">&times;</button>
+      <span class="flex1"></span>
+      <button class="sClose" id="sClose" title="close">&times;</button>
     </div>
 
     <div id="pApps" class="sPane">
       <table class="sTable">
-        <colgroup><col style="width:40%"><col style="width:18%"><col style="width:12%"><col></colgroup>
+        <colgroup><col class="w40"><col class="w18"><col class="w12"><col></colgroup>
         <thead><tr><th>app</th><th>group</th><th>token</th><th></th></tr></thead>
         <tbody id="sApps"></tbody>
         <tfoot><tr>
-          <td><input id="sPairApp" placeholder="app-id for a new pairing code" style="width:70%"><button
-            class="sBtn" id="sPairBtn" style="margin-left:6px">Create</button></td>
+          <td><input class="w70" id="sPairApp" placeholder="app-id for a new pairing code"><button
+            class="sBtn ml6" id="sPairBtn">Create</button></td>
           <td></td><td></td><td></td>
         </tr></tfoot>
       </table>
@@ -79,14 +79,14 @@
 
     <div id="pOps" class="sPane" hidden>
       <table class="sTable">
-        <colgroup><col style="width:20%"><col style="width:13%"><col style="width:31%"><col style="width:14%"><col></colgroup>
+        <colgroup><col class="w20"><col class="w13"><col class="w31"><col class="w14"><col></colgroup>
         <thead><tr><th>name</th><th>role</th><th>scope</th><th>created</th><th></th></tr></thead>
         <tbody id="sOps"></tbody>
         <tfoot><tr>
-          <td><input id="sOpName" placeholder="new operator name" style="width:92%"></td>
-          <td><select id="sOpRole" style="width:96%"><option value="viewer">viewer</option><option value="operator">operator</option><option value="admin">admin</option></select></td>
-          <td><input id="sOpScope" placeholder="scope — blank = all" style="width:62%"><button
-            class="sBtn" id="sOpAdd" style="margin-left:6px">Create</button></td>
+          <td><input class="w92" id="sOpName" placeholder="new operator name"></td>
+          <td><select class="w96" id="sOpRole"><option value="viewer">viewer</option><option value="operator">operator</option><option value="admin">admin</option></select></td>
+          <td><input class="w62" id="sOpScope" placeholder="scope — blank = all"><button
+            class="sBtn ml6" id="sOpAdd">Create</button></td>
           <td></td><td></td>
         </tr></tfoot>
       </table>
@@ -96,13 +96,13 @@
 
       <h4 class="sSub">Share links &mdash; read-only, no login</h4>
       <table class="sTable">
-        <colgroup><col style="width:46%"><col style="width:22%"><col style="width:16%"><col></colgroup>
+        <colgroup><col class="w46"><col class="w22"><col class="w16"><col></colgroup>
         <thead><tr><th>scope</th><th>expires</th><th>created</th><th></th></tr></thead>
         <tbody id="sShares"></tbody>
         <tfoot><tr>
-          <td><input id="sShareScope" placeholder="scope — blank = all" style="width:92%"></td>
-          <td><input id="sShareDays" type="number" min="0" placeholder="days (0 = never)" style="width:55%"><button
-            class="sBtn" id="sShareAdd" style="margin-left:6px">Create</button></td>
+          <td><input class="w92" id="sShareScope" placeholder="scope — blank = all"></td>
+          <td><input class="w55" id="sShareDays" type="number" min="0" placeholder="days (0 = never)"><button
+            class="sBtn ml6" id="sShareAdd">Create</button></td>
           <td></td><td></td>
         </tr></tfoot>
       </table>
@@ -111,14 +111,14 @@
 
     <div id="pNotify" class="sPane" hidden>
       <table class="sTable">
-        <colgroup><col style="width:13%"><col style="width:41%"><col style="width:15%"><col style="width:15%"><col></colgroup>
+        <colgroup><col class="w13"><col class="w41"><col class="w15"><col class="w15"><col></colgroup>
         <thead><tr><th>preset</th><th>webhook url</th><th>events</th><th>scope</th><th></th></tr></thead>
         <tbody id="sSinks"></tbody>
       </table>
       <div class="sRow">
         <button class="sBtn" id="sSinkAdd">Add</button>
         <button class="sBtn" id="sSinkSave" hidden>Save all</button>
-        <span style="flex:1"></span>
+        <span class="flex1"></span>
         <a class="sHelpLink" href="/help/notify" target="_blank" rel="noopener">How to get a webhook URL &nearr;</a>
       </div>
       <div class="sNote">Fleet-wide notifications, one place for every app.
@@ -131,7 +131,7 @@
 
     <div id="pAi" class="sPane" hidden>
       <table class="sTable">
-        <colgroup><col style="width:28%"><col style="width:22%"><col style="width:14%"><col style="width:12%"><col style="width:9%"><col style="width:9%"><col></colgroup>
+        <colgroup><col class="w28"><col class="w22"><col class="w14"><col class="w12"><col class="w9"><col class="w9"><col></colgroup>
         <thead><tr><th>client</th><th>goes to</th><th>operator</th><th>access</th><th>added</th><th>used</th><th></th></tr></thead>
         <tbody id="sAi"></tbody>
       </table>
