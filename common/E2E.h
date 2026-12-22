@@ -6,14 +6,38 @@
 // serve stores and relays ciphertext. docs/ARCHITECTURE.md, "E2E encryption
 // (core, not yet active)", has the same formats in prose.
 //
+// Everything is hybrid: a key exchange of X25519 AND ML-KEM-768, a signature
+// of Ed25519 AND ML-DSA-44. Breaking one half of either gains nothing.
+//
 // Primitives
-//   HPKE (RFC 9180) Base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256,
-//   AES-256-GCM (AES-128-GCM only for the RFC test vectors).
-//   Ed25519 (RFC 8032, pure) signatures by the venue over each envelope.
+//   HPKE (RFC 9180) Base mode with KEM 0x647a, MLKEM768-X25519
+//   (draft-ietf-hpke-pq-05 section 8.2; the same construction as X-Wing,
+//   draft-connolly-cfrg-xwing-kem-11), HKDF-SHA256, AES-256-GCM.
+//   Signatures: the composite id-MLDSA44-Ed25519-SHA512 (RFC 10073) with an
+//   empty ctx: what is signed starts with one of the tags below instead.
 //   SHA-256 / HMAC / AES-GCM / RNG: TF-PSA-Crypto (PSA Crypto API).
-//   X25519 / Ed25519: Monocypher. All keys are raw 32-byte strings.
+//   X25519 / Ed25519 / SHA-512: Monocypher. ML-KEM / SHA-3: mlkem-native.
+//   ML-DSA: mldsa-native.
 //
 // Every multi-byte integer below is big-endian. "str16" = u16 length + bytes.
+//
+// Suites. Numbers are in what is hashed or signed, so none can be changed:
+//   kem_id 0x647a, kdf_id 0x0001, aead_id 0x0002: HPKE registry numbers.
+//   sig_id 0x0027: 39, the last arc of the algorithm's OID
+//   1.3.6.1.5.5.7.6.39 (RFC 10073 section 6).
+// A reader accepts exactly the suite of the key it has pinned. It never
+// chooses one by the number in a message: any other number is refused.
+//
+// "keys", a pair of public keys with their suites (2564 bytes):
+//   u16    kem_id       0x647a
+//   1216   KEM pk       ML-KEM-768 (1184) | X25519 (32)
+//   u16    sig_id       0x0027
+//   1344   signature pk ML-DSA-44 (1312) | Ed25519 (32)
+//
+// "sig", a composite signature (2484 bytes): ML-DSA-44 (2420) | Ed25519 (64).
+//   It is not unique per message (RFC 10073 claims no strong unforgeability
+//   against a quantum attacker): never use its bytes as an id or to detect
+//   a replay.
 //
 // AAD (bound into every envelope; built by both ends from the plaintext
 // record metadata, never sent as such):
@@ -27,15 +51,16 @@
 //
 // Envelope:
 //   u8     ver          1
-//   u16    kem_id       0x0020 DHKEM(X25519, HKDF-SHA256)
+//   u16    kem_id       0x647a
 //   u16    kdf_id       0x0001 HKDF-SHA256
 //   u16    aead_id      0x0002 AES-256-GCM
+//   u16    sig_id       0x0027
 //   str16  key_id       tenant key id, also in the AAD
-//   32     enc          HPKE encapsulated key
+//   1120   enc          HPKE encapsulated key: ML-KEM-768 ct (1088) | X25519 (32)
 //   u32    ct_len       >= 16
 //   ct_len ct           HPKE ciphertext (AES-GCM tag included)
 //   str16  venue_key_id the sealing venue's key id (16 bytes, see venueKeyId)
-//   64     sig          Ed25519 by the venue over
+//   2484   sig          by the venue over
 //                       "anchorbolt/e2e/v1/envelope-sig" | u32 len(AAD) | AAD
 //                       | every envelope byte before sig
 //   Nothing may follow sig. HPKE info = "anchorbolt/e2e/v1/" + kindName(kind).
@@ -50,17 +75,26 @@
 // and so exports a new key: a counter never restarts under the same key.
 //
 // Tenant key hash (key_id and the pairing code):
-//   SHA-256("anchorbolt/tenant-key/v1" | str16 tenant_id | X25519 pk | Ed25519 pk)
+//   SHA-256("anchorbolt/tenant-key/v1" | str16 tenant_id | keys)
 //   key_id = its first 16 bytes; pairing code = base32 (RFC 4648, no
 //   padding) of its first 20 bytes, 32 characters, 160 bits.
 //
 // Venue key id: first 16 bytes of
-//   SHA-256("anchorbolt/venue-key/v1" | X25519 pk | Ed25519 pk)
+//   SHA-256("anchorbolt/venue-key/v1" | keys)
 //
-// Venue certificate (made in the browser by the tenant's Ed25519 key when it
-// approves the pairing of one app):
-//   u8 ver(1) | str16 tenant_id | str16 app_id | 32 venue X25519 pk
-//   | 32 venue Ed25519 pk | 64 sig
+// The tenant has two secrets, in two types and two exported forms:
+//   TenantSecret      decrypts; every member and device gets it.
+//     "anchorbolt/tenant-decrypt-key/v1" | str16 tenant_id | u16 kem_id
+//     | 32 KEM seed
+//   TenantSigningKey  signs venue certificates and rotation statements;
+//                     admins only.
+//     "anchorbolt/tenant-signing-key/v1" | str16 tenant_id | u16 sig_id
+//     | 32 ML-DSA seed | 32 Ed25519 seed
+//
+// Venue certificate (made in an admin's browser with the tenant's signing key
+// when it approves the pairing of one app):
+//   u8 ver(1) | u16 sig_id | str16 tenant_id | str16 app_id | u64 generation
+//   | keys (the venue's) | sig
 //   sig over "anchorbolt/venue-cert/v1" | every byte before sig.
 // One certificate per app: it says "this venue key may speak for this app".
 // A machine that supervises several apps keeps one venue key and holds one
@@ -68,11 +102,14 @@
 // that verified (VerifiedVenue) for the envelope's tenant AND app_id, so a
 // venue can never pass its data off as another app's. Callers find the
 // certificate by the app (app -> its certificate), never by the envelope's
-// venue_key_id.
+// venue_key_id. The generation starts at 1 and grows each time the app gets
+// another certificate; the verifier passes the lowest one it still accepts
+// (the highest it has seen for that app), so an old certificate cannot be
+// played back.
 //
-// Rotation statement (new tenant keys, signed by the current tenant Ed25519 key):
-//   u8 ver(1) | str16 tenant_id | u64 generation | 32 new X25519 pk
-//   | 32 new Ed25519 pk | i64 time_ms | 64 sig
+// Rotation statement (new tenant keys, signed by the current signing key):
+//   u8 ver(1) | u16 sig_id | str16 tenant_id | u64 generation
+//   | keys (the tenant's new ones) | i64 time_ms | sig
 //   sig over "anchorbolt/rotate/v1" | every byte before sig. Accepted only
 //   when generation is above the one the verifier holds.
 //
@@ -98,10 +135,20 @@ using Bytes = std::vector<uint8_t>;
 using Key32 = std::array<uint8_t, 32>;   // a public key or other non-secret 32 bytes
 using Sig64 = std::array<uint8_t, 64>;
 
+constexpr size_t kKemPublicLen = 1184 + 32;       // ML-KEM-768 | X25519
+constexpr size_t kKemEncLen = 1088 + 32;          // ML-KEM-768 ct | X25519
+constexpr size_t kSigPublicLen = 1312 + 32;       // ML-DSA-44 | Ed25519
+constexpr size_t kSignatureLen = 2420 + 64;       // ML-DSA-44 | Ed25519
+using KemPublic = std::array<uint8_t, kKemPublicLen>;
+using KemEnc = std::array<uint8_t, kKemEncLen>;
+using SigPublic = std::array<uint8_t, kSigPublicLen>;
+using Signature = std::array<uint8_t, kSignatureLen>;
+
 constexpr uint8_t kVersion = 1;
-constexpr uint16_t kKemX25519Sha256 = 0x0020;
+constexpr uint16_t kKemMlkem768X25519 = 0x647a;
+constexpr uint16_t kSigMldsa44Ed25519 = 0x0027;
 constexpr uint16_t kKdfHkdfSha256 = 0x0001;
-constexpr uint16_t kAeadAes128Gcm = 0x0001;   // test vectors only
+constexpr uint16_t kAeadAes128Gcm = 0x0001;   // key schedule vectors only
 constexpr uint16_t kAeadAes256Gcm = 0x0002;
 constexpr size_t kKeyIdLen = 16;
 constexpr size_t kPairingHashBytes = 20;
@@ -135,12 +182,36 @@ bool randomBytes(uint8_t* out, size_t n);
 
 // --- keys ---
 
-struct X25519Pair { Secret32 sk; Key32 pk{}; };
-struct Ed25519Pair { Secret32 seed; Key32 pk{}; };   // seed = RFC 8032 private key
+// The hybrid KEM key: 32 secret bytes (the X-Wing decapsulation key) that
+// both private halves are derived from. Only the seed is ever stored.
+struct KemPair { Secret32 seed; KemPublic pk{}; };
+std::optional<KemPair> kemGenerate();
+std::optional<KemPair> kemFromSeed(const Secret32& seed);
+// The checks of a public key that came from outside: the ML-KEM half is
+// well-formed (FIPS 203 7.2) and the X25519 half is not a low-order point.
+bool kemPublicValid(const KemPublic& pk);
+// Encapsulate / decapsulate (X-Wing draft-11, 5.4 and 5.5). eseed: 64 fixed
+// bytes for the test vectors (ML-KEM m | X25519 secret); null = fresh random.
+// Both refuse a low-order X25519 share, encapsulation also a malformed
+// ML-KEM key. A changed ML-KEM half gives another secret, not an error.
+bool kemEncap(const KemPublic& pk, KemEnc& enc, Secret32& ss, const Bytes* eseed = nullptr);
+bool kemDecap(const Secret32& seed, const KemEnc& enc, Secret32& ss);
+// How many kemDecap() calls there were. For the selftest: a bad signature
+// must stop open() before the private key is used.
+uint64_t kemDecapCount();
 
-std::optional<X25519Pair> x25519Generate();
-X25519Pair x25519FromSecret(const Secret32& sk);
-std::optional<Ed25519Pair> ed25519Generate();
+// The composite signature key. The two halves are made for this and used
+// for nothing else (RFC 10073 section 9.3).
+struct SigPair { Secret32 mldsaSeed, edSeed; SigPublic pk{}; };
+std::optional<SigPair> sigGenerate();
+std::optional<SigPair> sigFromSeeds(const Secret32& mldsaSeed, const Secret32& edSeed);
+// RFC 10073 Composite-ML-DSA.Sign / Verify. ctx is empty in every AnchorBolt
+// format; the test vectors use it. Verify needs both halves to be valid.
+bool sigSign(const SigPair& key, const Bytes& msg, Signature& sig, const Bytes& ctx = {});
+bool sigVerify(const SigPublic& pk, const Bytes& msg, const Signature& sig, const Bytes& ctx = {});
+
+// Ed25519 alone (RFC 8032): a half of the above, exposed for its vectors.
+struct Ed25519Pair { Secret32 seed; Key32 pk{}; };
 Ed25519Pair ed25519FromSeed(const Secret32& seed);
 Sig64 ed25519Sign(const Secret32& seed, const uint8_t* msg, size_t len);
 bool ed25519Verify(const Key32& pk, const uint8_t* msg, size_t len, const Sig64& sig);
@@ -154,7 +225,7 @@ namespace hpke {
 
 class Context {
 public:
-    uint16_t aead = kAeadAes256Gcm;
+    uint16_t kem = kKemMlkem768X25519, aead = kAeadAes256Gcm;
     Bytes key, baseNonce, exporterSecret;
     uint64_t seq = 0;
     ~Context();
@@ -164,15 +235,17 @@ public:
     Bytes exportSecret(const Bytes& exporterContext, size_t len) const;
 };
 
-// skE: a fixed ephemeral secret for the test vectors; null = fresh random.
-// False on an unsupported AEAD, a failed RNG, or an all-zero X25519 output
-// (a low-order public key, RFC 9180 7.1.4).
-bool setupBaseS(uint16_t aead, const Key32& pkR, const Bytes& info, Key32& enc, Context& ctx,
-                const Secret32* skE = nullptr);
-bool setupBaseR(uint16_t aead, const Key32& enc, const X25519Pair& recipient, const Bytes& info,
-                Context& ctx);
-// RFC 9180 7.1.3 DeriveKeyPair (test vectors).
-X25519Pair deriveKeyPair(const Bytes& ikm);
+// KEM 0x647a, HKDF-SHA256, AES-256-GCM; nothing else. False on a failed RNG,
+// a malformed key or an all-zero X25519 output (RFC 9180 7.1.4). eseed as in
+// kemEncap().
+bool setupBaseS(const KemPublic& pkR, const Bytes& info, KemEnc& enc, Context& ctx,
+                const Bytes* eseed = nullptr);
+bool setupBaseR(const KemEnc& enc, const Secret32& seedR, const Bytes& info, Context& ctx);
+// The RFC 9180 5.1 key schedule (Base mode, HKDF-SHA256) from a KEM shared
+// secret. The suite numbers are inputs so that the published vectors, which
+// use other suites, can check it; setupBase* pass the only suite in use.
+bool keySchedule(uint16_t kem, uint16_t aead, const Bytes& sharedSecret, const Bytes& info,
+                 Context& ctx);
 
 } // namespace hpke
 
@@ -187,7 +260,7 @@ enum class Kind : uint8_t {
     Event = 6,       // event bodies (alerts included)
     Meta = 7,        // app name and descriptions
     Live = 8,        // live stream setup
-    MemberKey = 9,   // tenant private key wrapped for a member or device
+    MemberKey = 9,   // tenant decryption key wrapped for a member or device
 };
 // "log", "thumb", ... ; nullptr for a value outside the enum.
 const char* kindName(Kind k);
@@ -207,12 +280,13 @@ Bytes buildAad(const Meta& m, const Bytes& keyId);
 
 struct Envelope {
     uint8_t ver = kVersion;
-    uint16_t kem = kKemX25519Sha256, kdf = kKdfHkdfSha256, aead = kAeadAes256Gcm;
+    uint16_t kem = kKemMlkem768X25519, kdf = kKdfHkdfSha256, aead = kAeadAes256Gcm;
+    uint16_t sigId = kSigMldsa44Ed25519;
     Bytes keyId;
-    Key32 enc{};
+    KemEnc enc{};
     Bytes ct;
     Bytes venueKeyId;
-    Sig64 sig{};
+    Signature sig{};
 };
 Bytes encodeEnvelope(const Envelope& e);
 // Strict: exact lengths, nothing trailing. Any ver/suite is decoded; open()
@@ -224,12 +298,29 @@ Bytes envelopeSigInput(const Bytes& aad, const Envelope& e);
 // The tenant's public half, as venues hold it.
 struct TenantPublic {
     std::string tenantId;
-    Key32 x25519{}, ed25519{};
+    KemPublic kem{};
+    SigPublic sig{};
 };
+// What every member holds: it decrypts, and that is all it can do.
 struct TenantSecret {
     TenantPublic pub;
-    Secret32 x25519Sk;   // the decryption key; the Ed25519 seed is not needed to open
+    Secret32 kemSeed;
 };
+// What only admins hold. A separate type with no conversion to or from
+// TenantSecret, and nothing takes both, so that sharing the one can never
+// carry the other along.
+struct TenantSigningKey {
+    std::string tenantId;
+    SigPair key;
+};
+// The exported forms (see the top). Importing needs the tenant public keys
+// the caller already trusts and fails when the secret is not theirs. Each
+// refuses the other's form. Empty / nullopt on failure; the caller wipes.
+Bytes exportTenantSecret(const TenantSecret& s);
+std::optional<TenantSecret> importTenantSecret(const Bytes& b, const TenantPublic& pinned);
+Bytes exportTenantSigningKey(const TenantSigningKey& k);
+std::optional<TenantSigningKey> importTenantSigningKey(const Bytes& b, const TenantPublic& pinned);
+
 // These fail closed when hashing fails: nullopt / empty.
 std::optional<Key32> tenantKeyHash(const TenantPublic& t);
 Bytes keyId(const TenantPublic& t);                // 16 bytes, empty on failure
@@ -238,14 +329,15 @@ std::string pairingCode(const TenantPublic& t);    // 32 base32 characters, empt
 // False when hashing fails.
 bool pairingCodeMatches(const TenantPublic& t, const std::string& code);
 
-// The venue's key pair: X25519 (for data sent to the venue later, e.g. live
-// input) and Ed25519 (signs every envelope).
+// The venue's keys: a KEM key (for data sent to the venue later, e.g. live
+// input) and a signature key (signs every envelope).
 struct VenueKey {
-    X25519Pair x;
-    Ed25519Pair ed;
+    KemPair kem;
+    SigPair sig;
 };
 struct VenuePublic {
-    Key32 x25519{}, ed25519{};
+    KemPublic kem{};
+    SigPublic sig{};
 };
 VenuePublic venuePublic(const VenueKey& v);
 Bytes venueKeyId(const VenuePublic& v);   // 16 bytes, empty on failure
@@ -257,15 +349,18 @@ class VerifiedVenue {
 public:
     const std::string& tenantId() const { return tenantId_; }
     const std::string& appId() const { return appId_; }
+    uint64_t generation() const { return generation_; }
     const VenuePublic& venue() const { return venue_; }
     const Bytes& tenantKeyId() const { return tenantKeyId_; }   // the key that signed it
 private:
     VerifiedVenue() = default;
     std::string tenantId_, appId_;
+    uint64_t generation_ = 0;
     VenuePublic venue_;
     Bytes tenantKeyId_;
     friend std::optional<VerifiedVenue> verifyVenueCert(const Bytes& cert,
-                                                        const TenantPublic& tenant);
+                                                        const TenantPublic& tenant,
+                                                        uint64_t minGeneration);
 };
 std::optional<VenueKey> venueKeyGenerate();
 
@@ -287,8 +382,8 @@ const char* exportLabel(Export e);   // "chunk-key" / "live-key"
 std::optional<Bytes> seal(const Meta& m, const TenantPublic& to, const VenueKey& from,
                           const Bytes& pt, Export exp = Export::None,
                           Secret32* exported = nullptr);
-// Verify the venue signature and the suite without any secret (what serve
-// can do). The AAD is rebuilt from m and the envelope's key_id. `from` must
+// Verify the venue signature (both halves) and the suite without any secret
+// (what serve can do). The AAD is rebuilt from m and the envelope's key_id. `from` must
 // be the certificate of m.appId under m.tenantId; anything else fails.
 bool verifyEnvelope(const Meta& m, const Bytes& envelope, const VerifiedVenue& from);
 // Verify as above, check that the certificate was signed by this tenant key
@@ -343,35 +438,46 @@ std::optional<Secret32> liveSetupOpen(const Meta& m, const Bytes& envelope,
 
 struct VenueCert {
     uint8_t ver = kVersion;
+    uint16_t sigId = kSigMldsa44Ed25519;
     std::string tenantId, appId;
+    uint64_t generation = 0;   // 1, 2, ... per app; 0 is refused on both sides
     VenuePublic venue;
-    Sig64 sig{};
+    Signature sig{};
 };
 Bytes encodeVenueCert(const VenueCert& c);
+// Refuses a venue key of any other suite than the one above.
 std::optional<VenueCert> decodeVenueCert(const Bytes& b);
 Bytes venueCertSigInput(const VenueCert& c);
-// Sign with the tenant's Ed25519 seed; returns the encoded certificate.
-Bytes signVenueCert(VenueCert c, const Secret32& tenantEdSeed);
-// Decode, then check version, tenant id and the tenant signature.
-std::optional<VerifiedVenue> verifyVenueCert(const Bytes& cert, const TenantPublic& tenant);
+// Sign with the tenant's signing key; returns the encoded certificate. Empty
+// when the key is another tenant's or the generation is 0.
+Bytes signVenueCert(VenueCert c, const TenantSigningKey& key);
+// Decode, then check version, suite, tenant id, the tenant signature, that
+// the generation is not below minGeneration (at least 1), and that the
+// venue's KEM key is well-formed. minGeneration: the highest generation the
+// caller has accepted for this app, or 1 when it has seen none.
+std::optional<VerifiedVenue> verifyVenueCert(const Bytes& cert, const TenantPublic& tenant,
+                                             uint64_t minGeneration);
 
 // --- rotation statement ---
 
 struct Rotation {
     uint8_t ver = kVersion;
+    uint16_t sigId = kSigMldsa44Ed25519;
     std::string tenantId;
     uint64_t generation = 0;
-    Key32 newX25519{}, newEd25519{};
+    KemPublic newKem{};
+    SigPublic newSig{};
     int64_t timeMs = 0;
-    Sig64 sig{};
+    Signature sig{};
 };
 Bytes encodeRotation(const Rotation& r);
 std::optional<Rotation> decodeRotation(const Bytes& b);
 Bytes rotationSigInput(const Rotation& r);
-// Sign with the CURRENT tenant Ed25519 seed; returns the encoded statement.
-Bytes signRotation(Rotation r, const Secret32& currentEdSeed);
-// Accept only a statement for this tenant, signed by its current Ed25519 key,
-// whose generation is above currentGeneration.
+// Sign with the CURRENT signing key; returns the encoded statement.
+Bytes signRotation(Rotation r, const TenantSigningKey& current);
+// Accept only a statement for this tenant, signed by its current signing key,
+// whose generation is above currentGeneration and whose new KEM key is
+// well-formed.
 std::optional<Rotation> verifyRotation(const Bytes& stmt, const TenantPublic& current,
                                        uint64_t currentGeneration);
 

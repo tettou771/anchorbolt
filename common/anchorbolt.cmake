@@ -4,8 +4,9 @@
 #   - the shared sources in common/ (the repository root is an include root,
 #     so they are included as "common/X.h"),
 #   - the console subsystem on Windows,
-#   - the E2E crypto libraries (TF-PSA-Crypto + Monocypher), statically
-#     linked with their symbols kept out of the dynamic symbol table.
+#   - the E2E crypto libraries (TF-PSA-Crypto, Monocypher, mlkem-native,
+#     mldsa-native), statically linked with their symbols kept out of the
+#     dynamic symbol table.
 
 get_filename_component(AB_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 
@@ -38,8 +39,12 @@ endif()
 # --- E2E crypto (docs/ARCHITECTURE.md, "E2E encryption") ----------------------
 # TF-PSA-Crypto 1.1 LTS (the crypto half of Mbed TLS 4.1, Apache-2.0): SHA-256,
 # HMAC, AES-GCM and the OS-seeded RNG through the PSA Crypto API. Monocypher
-# 4.0.3 (BSD-2 / CC0, vendored in third_party/monocypher): X25519 and Ed25519.
-# Both are static and hidden: the Linux process also loads the system
+# 4.0.3 (BSD-2 / CC0, vendored in third_party/monocypher): X25519, Ed25519 and
+# SHA-512. mlkem-native 2.1.0 (commit 4d69d6b0358e678e3a694ea1bb8404a41770f68e)
+# and mldsa-native 2.1.0 (commit c9999d77599a9f0f0281ad745ad59a83f177b22c), both
+# Apache-2.0 OR ISC OR MIT, vendored unchanged in third_party/ without their
+# assembly backends (src/native, src/fips202/native): ML-KEM-768, SHA-3, ML-DSA-44.
+# All are static and hidden: the Linux process also loads the system
 # libmbedcrypto.so (Mbed TLS 2.28, via ffmpeg -> librist) and libsodium, whose
 # psa_* / crypto_* names must never bind to ours or ours to theirs. Never link
 # TrussC's tcxTls (all of Mbed TLS) into either binary as well: two PSA cores would
@@ -74,11 +79,19 @@ add_library(ab_monocypher STATIC
     "${AB_ROOT}/third_party/monocypher/monocypher.c"
     "${AB_ROOT}/third_party/monocypher/monocypher-ed25519.c")
 target_include_directories(ab_monocypher PUBLIC "${AB_ROOT}/third_party/monocypher")
+# The two PQ libraries, each compiled as one C file behind the few functions of
+# common/pqc/pqc.h.
+add_library(ab_pqc STATIC
+    "${AB_ROOT}/common/pqc/mlkem768.c"
+    "${AB_ROOT}/common/pqc/mldsa44.c")
+target_include_directories(ab_pqc PRIVATE
+    "${AB_ROOT}/third_party/mlkem-native"
+    "${AB_ROOT}/third_party/mldsa-native")
 unset(CMAKE_C_VISIBILITY_PRESET)
 unset(CMAKE_CXX_VISIBILITY_PRESET)
 unset(CMAKE_VISIBILITY_INLINES_HIDDEN)
 
-target_link_libraries(${PROJECT_NAME} PRIVATE tfpsacrypto ab_monocypher)
+target_link_libraries(${PROJECT_NAME} PRIVATE tfpsacrypto ab_monocypher ab_pqc)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT _TC_HOT_RELOAD)
     # Keep every symbol from a static archive out of the dynamic symbol table.
     # (A hot-reload build exports the TrussC archive to its guest on purpose,
@@ -86,5 +99,5 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT _TC_HOT_RELOAD)
     target_link_options(${PROJECT_NAME} PRIVATE "LINKER:--exclude-libs,ALL")
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(${PROJECT_NAME} PRIVATE
-        "LINKER:--exclude-libs,libtfpsacrypto.a:libab_monocypher.a")
+        "LINKER:--exclude-libs,libtfpsacrypto.a:libab_monocypher.a:libab_pqc.a")
 endif()

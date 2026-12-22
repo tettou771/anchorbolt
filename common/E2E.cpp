@@ -8,7 +8,9 @@
 #include <mbedtls/platform_util.h>   // mbedtls_platform_zeroize
 #include "monocypher.h"
 #include "monocypher-ed25519.h"
+#include "pqc/pqc.h"
 
+#include <atomic>
 #include <cstring>
 #include <fstream>
 #include <mutex>
@@ -205,60 +207,92 @@ Bytes labeledExpand(const Bytes& suite, const Bytes& prk, const char* label, con
     return hkdfExpand(prk, in, L);
 }
 
-Bytes kemSuite() {
-    Bytes s = str("KEM");
-    putBE(s, kKemX25519Sha256, 2);
-    return s;
-}
-Bytes hpkeSuite(uint16_t aead) {
+Bytes hpkeSuite(uint16_t kem, uint16_t aead) {
     Bytes s = str("HPKE");
-    putBE(s, kKemX25519Sha256, 2);
+    putBE(s, kem, 2);
     putBE(s, kKdfHkdfSha256, 2);
     putBE(s, aead, 2);
     return s;
 }
-bool validAead(uint16_t aead) { return aead == kAeadAes128Gcm || aead == kAeadAes256Gcm; }
-size_t keyLen(uint16_t aead) { return aead == kAeadAes128Gcm ? 16 : 32; }
 
 // X25519 with the all-zero check of RFC 9180 7.1.4: Monocypher returns the
 // zero output of a low-order public key instead of failing.
-bool dh(const Secret32& sk, const Key32& pk, Bytes& out) {
-    out.assign(32, 0);
-    crypto_x25519(out.data(), sk.data(), pk.data());
-    uint8_t acc = 0;
-    for (uint8_t b : out) acc |= b;
-    if (acc == 0) { out.clear(); return false; }
-    return true;
+bool dh(const uint8_t sk[32], const uint8_t pk[32], uint8_t out[32]) {
+    crypto_x25519(out, sk, pk);
+    volatile uint8_t acc = 0;
+    for (int i = 0; i < 32; i++) acc = acc | out[i];
+    return acc != 0;
 }
 
-Bytes extractAndExpand(const Bytes& dhv, const Bytes& kemContext) {
-    Bytes suite = kemSuite();
-    Bytes prk = labeledExtract(suite, {}, "eae_prk", dhv);
-    if (prk.empty()) return {};
-    Bytes ss = labeledExpand(suite, prk, "shared_secret", kemContext, Nh);
-    wipe(prk);
-    return ss;
+const size_t kMlkemPk = AB_MLKEM768_PK, kMlkemCt = AB_MLKEM768_CT;
+const size_t kMldsaPk = AB_MLDSA44_PK, kMldsaSig = AB_MLDSA44_SIG;
+static_assert(kKemPublicLen == AB_MLKEM768_PK + 32 && kKemEncLen == AB_MLKEM768_CT + 32 &&
+                  kSigPublicLen == AB_MLDSA44_PK + 32 && kSignatureLen == AB_MLDSA44_SIG + 64,
+              "hybrid sizes");
+
+// The private halves of a KEM key, wiped when destroyed.
+struct KemExpanded {
+    uint8_t mlkem[AB_MLKEM768_SK] = {};
+    uint8_t x[32] = {};
+    ~KemExpanded() { wipe(mlkem, sizeof mlkem); wipe(x, sizeof x); }
+};
+
+// X-Wing draft-11 5.2, expandDecapsulationKey: SHAKE256(seed, 96) is the
+// ML-KEM d | z | the X25519 private key.
+bool kemExpand(const Secret32& seed, KemExpanded& sk, KemPublic& pk) {
+    uint8_t e[96];
+    ab_shake256(e, sizeof e, seed.data(), 32);
+    bool ok = ab_mlkem768_keypair(pk.data(), sk.mlkem, e) == 0;
+    memcpy(sk.x, e + 64, 32);
+    wipe(e, sizeof e);
+    crypto_x25519_public_key(pk.data() + kMlkemPk, sk.x);
+    return ok;
 }
 
-bool keySchedule(uint16_t aead, const Bytes& sharedSecret, const Bytes& info, hpke::Context& ctx) {
-    const uint8_t modeBase = 0x00;
-    Bytes suite = hpkeSuite(aead);
-    Bytes pskIdHash = labeledExtract(suite, {}, "psk_id_hash", {});
-    Bytes infoHash = labeledExtract(suite, {}, "info_hash", info);
-    if (pskIdHash.empty() || infoHash.empty()) return false;
-    Bytes ksc{modeBase};
-    put(ksc, pskIdHash);
-    put(ksc, infoHash);
-    Bytes secret = labeledExtract(suite, sharedSecret, "secret", {});
-    if (secret.empty()) return false;
-    ctx.aead = aead;
-    ctx.key = labeledExpand(suite, secret, "key", ksc, keyLen(aead));
-    ctx.baseNonce = labeledExpand(suite, secret, "base_nonce", ksc, Nn);
-    ctx.exporterSecret = labeledExpand(suite, secret, "exp", ksc, Nh);
-    ctx.seq = 0;
-    wipe(secret);
-    return ctx.key.size() == keyLen(aead) && ctx.baseNonce.size() == Nn &&
-           ctx.exporterSecret.size() == Nh;
+// X-Wing draft-11 5.3, Combiner: SHA3-256(ss_M | ss_X | ct_X | pk_X | label).
+void kemCombine(const uint8_t ssM[32], const uint8_t ssX[32], const uint8_t ctX[32],
+                const uint8_t pkX[32], Secret32& out) {
+    static const uint8_t label[6] = {0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c};   // the draft's ASCII art
+    uint8_t in[32 * 4 + sizeof label];
+    memcpy(in, ssM, 32);
+    memcpy(in + 32, ssX, 32);
+    memcpy(in + 64, ctX, 32);
+    memcpy(in + 96, pkX, 32);
+    memcpy(in + 128, label, sizeof label);
+    ab_sha3_256(out.data(), in, sizeof in);
+    wipe(in, sizeof in);
+}
+
+// RFC 10073 2.2: M' = Prefix | Label | len(ctx) | ctx | SHA-512(M). The label
+// is also the ML-DSA context, so the ML-DSA half verifies nowhere else.
+const char kCompositePrefix[] = "CompositeAlgorithmSignatures2025";
+const char kCompositeLabel[] = "COMPSIG-MLDSA44-Ed25519-SHA512";
+
+Bytes compositeMessage(const Bytes& msg, const Bytes& ctx) {
+    if (ctx.size() > 255) return {};
+    Bytes m = str(kCompositePrefix);
+    put(m, kCompositeLabel);
+    putU8(m, (uint8_t)ctx.size());
+    put(m, ctx);
+    uint8_t ph[64];
+    crypto_sha512(ph, msg.data(), msg.size());
+    put(m, ph, sizeof ph);
+    return m;
+}
+
+// "keys" of the formats: both public keys, each behind its suite number.
+void putKeys(Bytes& out, const KemPublic& kem, const SigPublic& sig) {
+    putBE(out, kKemMlkem768X25519, 2);
+    put(out, kem.data(), kem.size());
+    putBE(out, kSigMldsa44Ed25519, 2);
+    put(out, sig.data(), sig.size());
+}
+bool readKeys(Reader& r, KemPublic& kem, SigPublic& sig) {
+    bool ok = r.be(2) == kKemMlkem768X25519;
+    r.raw(kem.data(), kem.size());
+    ok = r.be(2) == kSigMldsa44Ed25519 && ok;
+    r.raw(sig.data(), sig.size());
+    return ok && r.ok;
 }
 
 } // namespace
@@ -293,17 +327,106 @@ bool sha256(const uint8_t* p, size_t n, Key32& out) {
 // ---------------------------------------------------------------------------
 // keys
 
-X25519Pair x25519FromSecret(const Secret32& sk) {
-    X25519Pair kp;
-    kp.sk = sk;
-    crypto_x25519_public_key(kp.pk.data(), kp.sk.data());
+optional<KemPair> kemFromSeed(const Secret32& seed) {
+    KemPair kp;
+    kp.seed = seed;
+    KemExpanded sk;
+    if (!kemExpand(seed, sk, kp.pk)) return nullopt;
     return kp;
 }
 
-optional<X25519Pair> x25519Generate() {
-    Secret32 sk;
-    if (!randomBytes(sk.data(), 32)) return nullopt;
-    return x25519FromSecret(sk);
+optional<KemPair> kemGenerate() {
+    Secret32 seed;
+    if (!randomBytes(seed.data(), 32)) return nullopt;
+    return kemFromSeed(seed);
+}
+
+bool kemPublicValid(const KemPublic& pk) {
+    // Any clamped scalar is a multiple of the cofactor, so a low-order point
+    // gives zero; this one (2^254 + 8) is no multiple of either prime order.
+    uint8_t scalar[32] = {8}, out[32];
+    scalar[31] = 0x40;
+    return ab_mlkem768_check_pk(pk.data()) == 0 && dh(scalar, pk.data() + kMlkemPk, out);
+}
+
+bool kemEncap(const KemPublic& pk, KemEnc& enc, Secret32& ss, const Bytes* eseed) {
+    Secret32 m, skE, ssM, ssX;
+    if (eseed) {
+        if (eseed->size() != 64) return false;
+        memcpy(m.data(), eseed->data(), 32);
+        memcpy(skE.data(), eseed->data() + 32, 32);
+    } else if (!randomBytes(m.data(), 32) || !randomBytes(skE.data(), 32)) {
+        return false;
+    }
+    const uint8_t* pkX = pk.data() + kMlkemPk;
+    if (ab_mlkem768_encaps(enc.data(), ssM.data(), pk.data(), m.data()) != 0) return false;
+    crypto_x25519_public_key(enc.data() + kMlkemCt, skE.data());
+    if (!dh(skE.data(), pkX, ssX.data())) return false;
+    kemCombine(ssM.data(), ssX.data(), enc.data() + kMlkemCt, pkX, ss);
+    return true;
+}
+
+static atomic<uint64_t> g_decaps{0};
+uint64_t kemDecapCount() { return g_decaps; }
+
+bool kemDecap(const Secret32& seed, const KemEnc& enc, Secret32& ss) {
+    g_decaps++;
+    KemExpanded sk;
+    KemPublic pk;
+    Secret32 ssM, ssX;
+    if (!kemExpand(seed, sk, pk)) return false;
+    if (ab_mlkem768_decaps(ssM.data(), enc.data(), sk.mlkem) != 0) return false;
+    if (!dh(sk.x, enc.data() + kMlkemCt, ssX.data())) return false;
+    kemCombine(ssM.data(), ssX.data(), enc.data() + kMlkemCt, pk.data() + kMlkemPk, ss);
+    return true;
+}
+
+optional<SigPair> sigFromSeeds(const Secret32& mldsaSeed, const Secret32& edSeed) {
+    SigPair kp;
+    kp.mldsaSeed = mldsaSeed;
+    kp.edSeed = edSeed;
+    uint8_t sk[AB_MLDSA44_SK];
+    bool ok = ab_mldsa44_keypair(kp.pk.data(), sk, mldsaSeed.data()) == 0;
+    wipe(sk, sizeof sk);
+    if (!ok) return nullopt;
+    Ed25519Pair ed = ed25519FromSeed(edSeed);
+    memcpy(kp.pk.data() + kMldsaPk, ed.pk.data(), 32);
+    return kp;
+}
+
+optional<SigPair> sigGenerate() {
+    Secret32 m, ed;
+    if (!randomBytes(m.data(), 32) || !randomBytes(ed.data(), 32)) return nullopt;
+    return sigFromSeeds(m, ed);
+}
+
+bool sigSign(const SigPair& key, const Bytes& msg, Signature& sig, const Bytes& ctx) {
+    sig.fill(0);
+    Bytes m = compositeMessage(msg, ctx);
+    Secret32 rnd;
+    if (m.empty() || !randomBytes(rnd.data(), 32)) return false;
+    uint8_t sk[AB_MLDSA44_SK], pk[AB_MLDSA44_PK];
+    bool ok = ab_mldsa44_keypair(pk, sk, key.mldsaSeed.data()) == 0 &&
+              ab_mldsa44_sign(sig.data(), m.data(), m.size(), (const uint8_t*)kCompositeLabel,
+                              strlen(kCompositeLabel), rnd.data(), sk) == 0;
+    wipe(sk, sizeof sk);
+    if (!ok) { sig.fill(0); return false; }
+    Sig64 ed = ed25519Sign(key.edSeed, m.data(), m.size());
+    memcpy(sig.data() + kMldsaSig, ed.data(), 64);
+    return true;
+}
+
+bool sigVerify(const SigPublic& pk, const Bytes& msg, const Signature& sig, const Bytes& ctx) {
+    Bytes m = compositeMessage(msg, ctx);
+    if (m.empty()) return false;
+    bool pq = ab_mldsa44_verify(sig.data(), m.data(), m.size(), (const uint8_t*)kCompositeLabel,
+                                strlen(kCompositeLabel), pk.data()) == 0;
+    Key32 edPk;
+    Sig64 edSig;
+    memcpy(edPk.data(), pk.data() + kMldsaPk, 32);
+    memcpy(edSig.data(), sig.data() + kMldsaSig, 64);
+    bool ed = ed25519Verify(edPk, m.data(), m.size(), edSig);
+    return pq && ed;
 }
 
 Ed25519Pair ed25519FromSeed(const Secret32& seed) {
@@ -314,12 +437,6 @@ Ed25519Pair ed25519FromSeed(const Secret32& seed) {
     crypto_ed25519_key_pair(sk, kp.pk.data(), s.data());
     crypto_wipe(sk, sizeof sk);
     return kp;
-}
-
-optional<Ed25519Pair> ed25519Generate() {
-    Secret32 seed;
-    if (!randomBytes(seed.data(), 32)) return nullopt;
-    return ed25519FromSeed(seed);
 }
 
 Sig64 ed25519Sign(const Secret32& seed, const uint8_t* msg, size_t len) {
@@ -375,59 +492,50 @@ optional<Bytes> Context::open(const Bytes& aad, const Bytes& ct) {
 
 Bytes Context::exportSecret(const Bytes& exporterContext, size_t len) const {
     if (exporterSecret.size() != Nh) return {};
-    return labeledExpand(hpkeSuite(aead), exporterSecret, "sec", exporterContext, len);
+    return labeledExpand(hpkeSuite(kem, aead), exporterSecret, "sec", exporterContext, len);
 }
 
-bool setupBaseS(uint16_t aead, const Key32& pkR, const Bytes& info, Key32& enc, Context& ctx,
-                const Secret32* skE) {
-    if (!validAead(aead) || !init()) return false;
-    X25519Pair e;
-    if (skE) {
-        e = x25519FromSecret(*skE);
-    } else {
-        auto g = x25519Generate();
-        if (!g) return false;
-        e = *g;
-    }
-    Bytes d;
-    if (!dh(e.sk, pkR, d)) return false;
-    enc = e.pk;
-    Bytes kemCtx;
-    put(kemCtx, enc.data(), 32);
-    put(kemCtx, pkR.data(), 32);
-    Bytes ss = extractAndExpand(d, kemCtx);
-    wipe(d);
-    if (ss.empty()) return false;
-    bool ok = keySchedule(aead, ss, info, ctx);
-    wipe(ss);
+bool keySchedule(uint16_t kem, uint16_t aead, const Bytes& sharedSecret, const Bytes& info,
+                 Context& ctx) {
+    const uint8_t modeBase = 0x00;
+    const size_t Nk = aead == kAeadAes128Gcm ? 16 : 32;
+    Bytes suite = hpkeSuite(kem, aead);
+    Bytes pskIdHash = labeledExtract(suite, {}, "psk_id_hash", {});
+    Bytes infoHash = labeledExtract(suite, {}, "info_hash", info);
+    if (pskIdHash.empty() || infoHash.empty()) return false;
+    Bytes ksc{modeBase};
+    put(ksc, pskIdHash);
+    put(ksc, infoHash);
+    Bytes secret = labeledExtract(suite, sharedSecret, "secret", {});
+    if (secret.empty()) return false;
+    ctx.kem = kem;
+    ctx.aead = aead;
+    ctx.key = labeledExpand(suite, secret, "key", ksc, Nk);
+    ctx.baseNonce = labeledExpand(suite, secret, "base_nonce", ksc, Nn);
+    ctx.exporterSecret = labeledExpand(suite, secret, "exp", ksc, Nh);
+    ctx.seq = 0;
+    wipe(secret);
+    return ctx.key.size() == Nk && ctx.baseNonce.size() == Nn && ctx.exporterSecret.size() == Nh;
+}
+
+// The KEM's 32-byte output is the shared secret as it is: only the DHKEMs of
+// RFC 9180 add ExtractAndExpand.
+static bool scheduleFrom(const Secret32& ss, const Bytes& info, Context& ctx) {
+    Bytes s(ss.b.begin(), ss.b.end());
+    bool ok = keySchedule(kKemMlkem768X25519, kAeadAes256Gcm, s, info, ctx);
+    wipe(s);
     return ok;
 }
 
-bool setupBaseR(uint16_t aead, const Key32& enc, const X25519Pair& r, const Bytes& info,
-                Context& ctx) {
-    if (!validAead(aead) || !init()) return false;
-    Bytes d;
-    if (!dh(r.sk, enc, d)) return false;
-    Bytes kemCtx;
-    put(kemCtx, enc.data(), 32);
-    put(kemCtx, r.pk.data(), 32);
-    Bytes ss = extractAndExpand(d, kemCtx);
-    wipe(d);
-    if (ss.empty()) return false;
-    bool ok = keySchedule(aead, ss, info, ctx);
-    wipe(ss);
-    return ok;
+bool setupBaseS(const KemPublic& pkR, const Bytes& info, KemEnc& enc, Context& ctx,
+                const Bytes* eseed) {
+    Secret32 ss;
+    return init() && kemEncap(pkR, enc, ss, eseed) && scheduleFrom(ss, info, ctx);
 }
 
-X25519Pair deriveKeyPair(const Bytes& ikm) {
-    Bytes suite = kemSuite();
-    Bytes prk = labeledExtract(suite, {}, "dkp_prk", ikm);
-    Bytes sk = labeledExpand(suite, prk, "sk", {}, 32);
-    wipe(prk);
-    Secret32 s;
-    if (sk.size() == 32) memcpy(s.data(), sk.data(), 32);
-    wipe(sk);
-    return x25519FromSecret(s);
+bool setupBaseR(const KemEnc& enc, const Secret32& seedR, const Bytes& info, Context& ctx) {
+    Secret32 ss;
+    return init() && kemDecap(seedR, enc, ss) && scheduleFrom(ss, info, ctx);
 }
 
 } // namespace hpke
@@ -480,8 +588,9 @@ static bool encodeEnvelopeBody(const Envelope& e, Bytes& out) {
     putBE(out, e.kem, 2);
     putBE(out, e.kdf, 2);
     putBE(out, e.aead, 2);
+    putBE(out, e.sigId, 2);
     if (!putStr16(out, e.keyId)) return false;
-    put(out, e.enc.data(), 32);
+    put(out, e.enc.data(), e.enc.size());
     if (e.ct.size() > 0xffffffffULL) return false;
     putBE(out, e.ct.size(), 4);
     put(out, e.ct);
@@ -491,7 +600,7 @@ static bool encodeEnvelopeBody(const Envelope& e, Bytes& out) {
 Bytes encodeEnvelope(const Envelope& e) {
     Bytes out;
     if (!encodeEnvelopeBody(e, out)) return {};
-    put(out, e.sig.data(), 64);
+    put(out, e.sig.data(), e.sig.size());
     return out;
 }
 
@@ -502,12 +611,13 @@ optional<Envelope> decodeEnvelope(const Bytes& b) {
     e.kem = (uint16_t)r.be(2);
     e.kdf = (uint16_t)r.be(2);
     e.aead = (uint16_t)r.be(2);
+    e.sigId = (uint16_t)r.be(2);
     e.keyId = r.str16();
-    r.raw(e.enc.data(), 32);
+    r.raw(e.enc.data(), e.enc.size());
     size_t ctLen = (size_t)r.be(4);
     e.ct = r.bytes(ctLen);
     e.venueKeyId = r.str16();
-    r.raw(e.sig.data(), 64);
+    r.raw(e.sig.data(), e.sig.size());
     if (!r.done()) return nullopt;
     return e;
 }
@@ -523,8 +633,7 @@ Bytes envelopeSigInput(const Bytes& aad, const Envelope& e) {
 optional<Key32> tenantKeyHash(const TenantPublic& t) {
     Bytes m = str("anchorbolt/tenant-key/v1");
     if (!putStr16(m, t.tenantId)) return nullopt;
-    put(m, t.x25519.data(), 32);
-    put(m, t.ed25519.data(), 32);
+    putKeys(m, t.kem, t.sig);
     Key32 h{};
     if (!sha256(m.data(), m.size(), h)) return nullopt;
     return h;
@@ -554,22 +663,77 @@ bool pairingCodeMatches(const TenantPublic& t, const string& code) {
            ctEqual((const uint8_t*)norm.data(), (const uint8_t*)want.data(), want.size());
 }
 
-VenuePublic venuePublic(const VenueKey& v) { return VenuePublic{v.x.pk, v.ed.pk}; }
+// --- the two exported tenant secrets ---
+
+static const char kDecryptKeyTag[] = "anchorbolt/tenant-decrypt-key/v1";
+static const char kSigningKeyTag[] = "anchorbolt/tenant-signing-key/v1";
+
+// tag | str16 tenant_id | u16 suite: what each form starts with.
+static bool secretHead(const char* tag, const string& tenantId, uint16_t suite, Bytes& out) {
+    put(out, tag);
+    if (!putStr16(out, tenantId)) return false;
+    putBE(out, suite, 2);
+    return true;
+}
+
+Bytes exportTenantSecret(const TenantSecret& s) {
+    Bytes out;
+    out.reserve(256 + s.pub.tenantId.size());   // no reallocation leaves a copy behind
+    if (!secretHead(kDecryptKeyTag, s.pub.tenantId, kKemMlkem768X25519, out)) return {};
+    put(out, s.kemSeed.data(), 32);
+    return out;
+}
+
+optional<TenantSecret> importTenantSecret(const Bytes& b, const TenantPublic& pinned) {
+    Bytes head;
+    if (!secretHead(kDecryptKeyTag, pinned.tenantId, kKemMlkem768X25519, head) ||
+        b.size() != head.size() + 32 || !equal(head.begin(), head.end(), b.begin()))
+        return nullopt;
+    TenantSecret s;
+    s.pub = pinned;
+    memcpy(s.kemSeed.data(), b.data() + head.size(), 32);
+    auto kp = kemFromSeed(s.kemSeed);
+    if (!kp || kp->pk != pinned.kem) return nullopt;
+    return s;
+}
+
+Bytes exportTenantSigningKey(const TenantSigningKey& k) {
+    Bytes out;
+    out.reserve(256 + k.tenantId.size());
+    if (!secretHead(kSigningKeyTag, k.tenantId, kSigMldsa44Ed25519, out)) return {};
+    put(out, k.key.mldsaSeed.data(), 32);
+    put(out, k.key.edSeed.data(), 32);
+    return out;
+}
+
+optional<TenantSigningKey> importTenantSigningKey(const Bytes& b, const TenantPublic& pinned) {
+    Bytes head;
+    if (!secretHead(kSigningKeyTag, pinned.tenantId, kSigMldsa44Ed25519, head) ||
+        b.size() != head.size() + 64 || !equal(head.begin(), head.end(), b.begin()))
+        return nullopt;
+    Secret32 m, ed;
+    memcpy(m.data(), b.data() + head.size(), 32);
+    memcpy(ed.data(), b.data() + head.size() + 32, 32);
+    auto kp = sigFromSeeds(m, ed);
+    if (!kp || kp->pk != pinned.sig) return nullopt;
+    return TenantSigningKey{pinned.tenantId, *kp};
+}
+
+VenuePublic venuePublic(const VenueKey& v) { return VenuePublic{v.kem.pk, v.sig.pk}; }
 
 Bytes venueKeyId(const VenuePublic& v) {
     Bytes m = str("anchorbolt/venue-key/v1");
-    put(m, v.x25519.data(), 32);
-    put(m, v.ed25519.data(), 32);
+    putKeys(m, v.kem, v.sig);
     Key32 h{};
     if (!sha256(m.data(), m.size(), h)) return {};
     return Bytes(h.begin(), h.begin() + kKeyIdLen);
 }
 
 optional<VenueKey> venueKeyGenerate() {
-    auto x = x25519Generate();
-    auto ed = ed25519Generate();
-    if (!x || !ed) return nullopt;
-    return VenueKey{*x, *ed};
+    auto kem = kemGenerate();
+    auto sig = sigGenerate();
+    if (!kem || !sig) return nullopt;
+    return VenueKey{*kem, *sig};
 }
 
 fs::path venueKeyPath() { return datadir::stateBase() / "venue-key.json"; }
@@ -585,10 +749,22 @@ optional<VenueKey> loadOrCreateVenueKey(const fs::path& file, string* err) {
         auto v = venueKeyGenerate();
         if (!v) return fail("no venue key made: the crypto library did not initialise "
                             "(no OS random source?)");
-        string body = string("{\"v\":1,\"x25519\":{\"sk\":\"") + base64url(v->x.sk.data(), 32) +
-                      "\",\"pk\":\"" + base64url(v->x.pk.data(), 32) +
-                      "\"},\"ed25519\":{\"seed\":\"" + base64url(v->ed.seed.data(), 32) +
-                      "\",\"pk\":\"" + base64url(v->ed.pk.data(), 32) + "\"}}\n";
+        const string kemId = to_string(kKemMlkem768X25519), sigId = to_string(kSigMldsa44Ed25519);
+        string body;
+        body.reserve(8192);   // no reallocation leaves a copy of the secrets behind
+        auto secret = [&](const Secret32& k) {
+            string b = base64url(k.data(), 32);
+            body += b;
+            wipe(&b[0], b.size());
+        };
+        body += "{\"v\":1,\"kem\":{\"id\":" + kemId + ",\"seed\":\"";
+        secret(v->kem.seed);
+        body += "\",\"pk\":\"" + base64url(v->kem.pk.data(), v->kem.pk.size()) +
+                "\"},\"sig\":{\"id\":" + sigId + ",\"mldsaSeed\":\"";
+        secret(v->sig.mldsaSeed);
+        body += "\",\"ed25519Seed\":\"";
+        secret(v->sig.edSeed);
+        body += "\",\"pk\":\"" + base64url(v->sig.pk.data(), v->sig.pk.size()) + "\"}}\n";
         bool ok = fileutil::writeOwnerOnly(file, body);
         wipe(&body[0], body.size());
         if (!ok) return fail("cannot write the venue key to " + file.string() +
@@ -622,26 +798,37 @@ optional<VenueKey> loadOrCreateVenueKey(const fs::path& file, string* err) {
     bool ok = false;
     try {
         tc::Json j = tc::Json::parse(body);
-        auto field = [&](const char* group, const char* name, uint8_t* out) {
+        auto field = [&](const char* group, const char* name, uint8_t* out, size_t len) {
             if (!j.contains(group) || !j[group].is_object() || !j[group].contains(name) ||
                 !j[group][name].is_string())
                 return false;
             string s = j[group][name].get<string>();
             auto d = base64urlDecode(s);
             wipe(&s[0], s.size());
-            if (!d || d->size() != 32) return false;
-            memcpy(out, d->data(), 32);
-            wipe(*d);
-            return true;
+            bool good = d && d->size() == len;
+            if (good) memcpy(out, d->data(), len);
+            if (d) wipe(*d);
+            return good;
         };
-        Key32 xpk{}, edpk{};
-        Secret32 xsk, seed;
-        if (j.value("v", 0) == 1 && field("x25519", "sk", xsk.data()) &&
-            field("x25519", "pk", xpk.data()) && field("ed25519", "seed", seed.data()) &&
-            field("ed25519", "pk", edpk.data())) {
-            v.x = x25519FromSecret(xsk);
-            v.ed = ed25519FromSeed(seed);
-            ok = ctEqual(v.x.pk.data(), xpk.data(), 32) && ctEqual(v.ed.pk.data(), edpk.data(), 32);
+        auto suite = [&](const char* group, uint16_t id) {
+            return j.contains(group) && j[group].is_object() && j[group].value("id", 0) == id;
+        };
+        KemPublic kpk{};
+        SigPublic spk{};
+        Secret32 kemSeed, mldsaSeed, edSeed;
+        if (j.value("v", 0) == 1 && suite("kem", kKemMlkem768X25519) &&
+            suite("sig", kSigMldsa44Ed25519) && field("kem", "seed", kemSeed.data(), 32) &&
+            field("kem", "pk", kpk.data(), kpk.size()) &&
+            field("sig", "mldsaSeed", mldsaSeed.data(), 32) &&
+            field("sig", "ed25519Seed", edSeed.data(), 32) &&
+            field("sig", "pk", spk.data(), spk.size())) {
+            auto kem = kemFromSeed(kemSeed);
+            auto sig = sigFromSeeds(mldsaSeed, edSeed);
+            if (kem && sig && kem->pk == kpk && sig->pk == spk) {
+                v.kem = *kem;
+                v.sig = *sig;
+                ok = true;
+            }
         }
     } catch (...) {
         ok = false;
@@ -680,14 +867,13 @@ optional<Bytes> seal(const Meta& m, const TenantPublic& to, const VenueKey& from
     Bytes info = infoFor(m.kind);
     if (aad.empty() || info.empty()) return nullopt;
     hpke::Context ctx;
-    if (!hpke::setupBaseS(e.aead, to.x25519, info, e.enc, ctx)) return nullopt;
+    if (!hpke::setupBaseS(to.kem, info, e.enc, ctx)) return nullopt;
     auto ct = ctx.seal(aad, pt);
     if (!ct) return nullopt;
     e.ct = std::move(*ct);
     if (!doExport(ctx, exp, exported)) return nullopt;
     Bytes sigIn = envelopeSigInput(aad, e);
-    if (sigIn.empty()) return nullopt;
-    e.sig = ed25519Sign(from.ed.seed, sigIn.data(), sigIn.size());
+    if (sigIn.empty() || !sigSign(from.sig, sigIn, e.sig)) return nullopt;
     Bytes out = encodeEnvelope(e);
     if (out.empty()) return nullopt;
     return out;
@@ -704,15 +890,16 @@ static bool verifyInto(const Meta& m, const Bytes& envelope, const VerifiedVenue
     auto d = decodeEnvelope(envelope);
     if (!d) return false;
     e = std::move(*d);
-    if (e.ver != kVersion || e.kem != kKemX25519Sha256 || e.kdf != kKdfHkdfSha256 ||
-        e.aead != kAeadAes256Gcm || e.keyId.size() != kKeyIdLen ||
+    // The one suite of the pinned keys, whatever the message says.
+    if (e.ver != kVersion || e.kem != kKemMlkem768X25519 || e.kdf != kKdfHkdfSha256 ||
+        e.aead != kAeadAes256Gcm || e.sigId != kSigMldsa44Ed25519 || e.keyId.size() != kKeyIdLen ||
         e.venueKeyId.size() != kKeyIdLen || e.ct.size() < Nt)
         return false;
     if (!ctEqual(e.venueKeyId, vkid)) return false;
     aad = buildAad(m, e.keyId);
     if (aad.empty()) return false;
     Bytes sigIn = envelopeSigInput(aad, e);
-    return !sigIn.empty() && ed25519Verify(from.ed25519, sigIn.data(), sigIn.size(), e.sig);
+    return !sigIn.empty() && sigVerify(from.sig, sigIn, e.sig);
 }
 
 bool verifyEnvelope(const Meta& m, const Bytes& envelope, const VerifiedVenue& from) {
@@ -732,11 +919,8 @@ optional<Bytes> open(const Meta& m, const Bytes& envelope, const TenantSecret& t
     if (!ctEqual(e.keyId, kid)) return nullopt;
     Bytes info = infoFor(m.kind);
     if (info.empty()) return nullopt;
-    X25519Pair r;
-    r.sk = tenant.x25519Sk;
-    r.pk = tenant.pub.x25519;
     hpke::Context ctx;
-    if (!hpke::setupBaseR(e.aead, e.enc, r, info, ctx)) return nullopt;
+    if (!hpke::setupBaseR(e.enc, tenant.kemSeed, info, ctx)) return nullopt;
     auto pt = ctx.open(aad, e.ct);
     if (!pt) return nullopt;
     if (!doExport(ctx, exp, exported)) { wipe(*pt); return nullopt; }
@@ -839,16 +1023,17 @@ optional<Secret32> liveSetupOpen(const Meta& m, const Bytes& envelope, const Ten
 
 static bool encodeVenueCertBody(const VenueCert& c, Bytes& out) {
     putU8(out, c.ver);
+    putBE(out, c.sigId, 2);
     if (!putStr16(out, c.tenantId) || !putStr16(out, c.appId)) return false;
-    put(out, c.venue.x25519.data(), 32);
-    put(out, c.venue.ed25519.data(), 32);
+    putBE(out, c.generation, 8);
+    putKeys(out, c.venue.kem, c.venue.sig);
     return true;
 }
 
 Bytes encodeVenueCert(const VenueCert& c) {
     Bytes out;
     if (!encodeVenueCertBody(c, out)) return {};
-    put(out, c.sig.data(), 64);
+    put(out, c.sig.data(), c.sig.size());
     return out;
 }
 
@@ -856,11 +1041,12 @@ optional<VenueCert> decodeVenueCert(const Bytes& b) {
     Reader r(b);
     VenueCert c;
     c.ver = (uint8_t)r.be(1);
+    c.sigId = (uint16_t)r.be(2);
     Bytes t = r.str16(), v = r.str16();
-    r.raw(c.venue.x25519.data(), 32);
-    r.raw(c.venue.ed25519.data(), 32);
-    r.raw(c.sig.data(), 64);
-    if (!r.done()) return nullopt;
+    c.generation = r.be(8);
+    bool suites = readKeys(r, c.venue.kem, c.venue.sig);
+    r.raw(c.sig.data(), c.sig.size());
+    if (!r.done() || !suites) return nullopt;
     c.tenantId.assign(t.begin(), t.end());
     c.appId.assign(v.begin(), v.end());
     return c;
@@ -872,23 +1058,28 @@ Bytes venueCertSigInput(const VenueCert& c) {
     return m;
 }
 
-Bytes signVenueCert(VenueCert c, const Secret32& tenantEdSeed) {
+Bytes signVenueCert(VenueCert c, const TenantSigningKey& key) {
+    if (c.generation == 0 || c.tenantId != key.tenantId) return {};
     Bytes in = venueCertSigInput(c);
-    if (in.empty()) return {};
-    c.sig = ed25519Sign(tenantEdSeed, in.data(), in.size());
+    if (in.empty() || !sigSign(key.key, in, c.sig)) return {};
     return encodeVenueCert(c);
 }
 
-optional<VerifiedVenue> verifyVenueCert(const Bytes& cert, const TenantPublic& tenant) {
+optional<VerifiedVenue> verifyVenueCert(const Bytes& cert, const TenantPublic& tenant,
+                                        uint64_t minGeneration) {
     auto c = decodeVenueCert(cert);
-    if (!c || c->ver != kVersion || c->tenantId != tenant.tenantId) return nullopt;
+    if (!c || c->ver != kVersion || c->sigId != kSigMldsa44Ed25519 ||
+        c->tenantId != tenant.tenantId || c->generation == 0 || c->generation < minGeneration)
+        return nullopt;
     Bytes kid = keyId(tenant);
     if (kid.size() != kKeyIdLen) return nullopt;
     Bytes in = venueCertSigInput(*c);
-    if (in.empty() || !ed25519Verify(tenant.ed25519, in.data(), in.size(), c->sig)) return nullopt;
+    if (in.empty() || !sigVerify(tenant.sig, in, c->sig)) return nullopt;
+    if (!kemPublicValid(c->venue.kem)) return nullopt;
     VerifiedVenue v;
     v.tenantId_ = c->tenantId;
     v.appId_ = c->appId;
+    v.generation_ = c->generation;
     v.venue_ = c->venue;
     v.tenantKeyId_ = kid;
     return v;
@@ -899,10 +1090,10 @@ optional<VerifiedVenue> verifyVenueCert(const Bytes& cert, const TenantPublic& t
 
 static bool encodeRotationBody(const Rotation& r, Bytes& out) {
     putU8(out, r.ver);
+    putBE(out, r.sigId, 2);
     if (!putStr16(out, r.tenantId)) return false;
     putBE(out, r.generation, 8);
-    put(out, r.newX25519.data(), 32);
-    put(out, r.newEd25519.data(), 32);
+    putKeys(out, r.newKem, r.newSig);
     putBE(out, (uint64_t)r.timeMs, 8);
     return true;
 }
@@ -910,7 +1101,7 @@ static bool encodeRotationBody(const Rotation& r, Bytes& out) {
 Bytes encodeRotation(const Rotation& r) {
     Bytes out;
     if (!encodeRotationBody(r, out)) return {};
-    put(out, r.sig.data(), 64);
+    put(out, r.sig.data(), r.sig.size());
     return out;
 }
 
@@ -918,13 +1109,13 @@ optional<Rotation> decodeRotation(const Bytes& b) {
     Reader rd(b);
     Rotation r;
     r.ver = (uint8_t)rd.be(1);
+    r.sigId = (uint16_t)rd.be(2);
     Bytes t = rd.str16();
     r.generation = rd.be(8);
-    rd.raw(r.newX25519.data(), 32);
-    rd.raw(r.newEd25519.data(), 32);
+    bool suites = readKeys(rd, r.newKem, r.newSig);
     r.timeMs = (int64_t)rd.be(8);
-    rd.raw(r.sig.data(), 64);
-    if (!rd.done()) return nullopt;
+    rd.raw(r.sig.data(), r.sig.size());
+    if (!rd.done() || !suites) return nullopt;
     r.tenantId.assign(t.begin(), t.end());
     return r;
 }
@@ -935,22 +1126,22 @@ Bytes rotationSigInput(const Rotation& r) {
     return m;
 }
 
-Bytes signRotation(Rotation r, const Secret32& currentEdSeed) {
+Bytes signRotation(Rotation r, const TenantSigningKey& current) {
+    if (r.tenantId != current.tenantId) return {};
     Bytes in = rotationSigInput(r);
-    if (in.empty()) return {};
-    r.sig = ed25519Sign(currentEdSeed, in.data(), in.size());
+    if (in.empty() || !sigSign(current.key, in, r.sig)) return {};
     return encodeRotation(r);
 }
 
 optional<Rotation> verifyRotation(const Bytes& stmt, const TenantPublic& current,
                                   uint64_t currentGeneration) {
     auto r = decodeRotation(stmt);
-    if (!r || r->ver != kVersion || r->tenantId != current.tenantId ||
-        r->generation <= currentGeneration)
+    if (!r || r->ver != kVersion || r->sigId != kSigMldsa44Ed25519 ||
+        r->tenantId != current.tenantId || r->generation <= currentGeneration)
         return nullopt;
     Bytes in = rotationSigInput(*r);
-    if (in.empty() || !ed25519Verify(current.ed25519, in.data(), in.size(), r->sig))
-        return nullopt;
+    if (in.empty() || !sigVerify(current.sig, in, r->sig)) return nullopt;
+    if (!kemPublicValid(r->newKem)) return nullopt;
     return r;
 }
 
