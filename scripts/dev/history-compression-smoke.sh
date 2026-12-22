@@ -266,6 +266,12 @@ import sys, zipfile
 t = zipfile.ZipFile(sys.argv[1]).read("logs.txt").decode()
 sys.exit(0 if t.count(sys.argv[2] + " ") == 3000 and "oldlog line 1234:" in t else 1)
 EOF
+for n in 1 5 1500 5000; do
+    H=$(mcp_call get_health_history '{"app":"'$APP'","entries":'$n'}')
+    check "get_health_history entries $n: at most that many, ending with the newest, times with a UTC offset" \
+        jq -e --argjson n "$n" 'length == ([$n, 2000] | min) and .[-1].seq == 701999
+            and all(.[]; .at | test("[+-][0-9]{2}:[0-9]{2}$"))' <<<"$H"
+done
 SL=$(mcp_call search_logs '{"app":"'$APP'","query":"oldlog line 2345:"}')
 check "search_logs finds a line in the compressed day" has "$SL" "$OLD .*oldlog line 2345:"
 EV=$(mcp_call get_events '{"app":"'$APP'"}')

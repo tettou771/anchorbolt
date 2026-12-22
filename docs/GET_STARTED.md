@@ -363,9 +363,29 @@ The server is itself an MCP endpoint, so an AI assistant can work the fleet —
 search last night's logs, pull screenshots, check health history:
 
 ```bash
+claude mcp add --transport http anchorbolt https://ops.example.com/mcp
+```
+
+Then sign in from the browser: the AI client opens a page of your server (in
+Claude Code, `claude mcp login anchorbolt`, or `/mcp` inside a session). Sign in with an
+operator token or a login code, choose **Read only** or **Read and operate**, and
+press **Allow**. Any MCP client that supports OAuth connects the same way from the
+URL alone. The dashboard's settings, **AI clients** tab, lists what you connected
+and revokes it. Creating your operator again under the same name
+(`token operator new`) disconnects them too; `token renew` keeps them.
+
+This needs `https` (or `http` on localhost) and at least one operator. For a
+server reached over plain `http` on a LAN, and for scripts, put an operator token
+in the header instead:
+
+```bash
 claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
     --header "Authorization: Bearer op-..."
 ```
+
+Behind a proxy that does not pass the original `Host` and `X-Forwarded-Proto`,
+start the server with `--public-url https://ops.example.com`, so that it knows its
+own address.
 
 > **Where tool calls go.** Tool calls and their results (including
 > screenshots and app status), from the fleet MCP (`app_call`,

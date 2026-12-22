@@ -1,17 +1,62 @@
 #pragma once
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <random>
 #include <string>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <chrono>
+#include <thread>
+#else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 namespace fileutil {
+
+// Rename a finished temp file over the target. On Windows a file that someone
+// has open cannot be replaced, so that is tried again for half a second:
+// readers of files this small are gone in a moment.
+inline bool replaceFile(const std::filesystem::path& tmp, const std::filesystem::path& target) {
+    std::error_code ec;
+    std::filesystem::rename(tmp, target, ec);
+#ifdef _WIN32
+    // 5 = ERROR_ACCESS_DENIED, 32 = ERROR_SHARING_VIOLATION
+    for (int i = 0; i < 50 && (ec.value() == 5 || ec.value() == 32); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::filesystem::rename(tmp, target, ec);
+    }
+#endif
+    return !ec;
+}
+
+#ifndef _WIN32
+// Create a file that must not exist yet, 0600, and open it. One that root makes
+// in a directory of another user (a command run with sudo beside a service)
+// goes to that user, who could not open it otherwise. The directory is opened
+// once, and asked for its owner by descriptor: one that is swapped meanwhile
+// cannot give the file to someone else.
+inline int createForDirOwner(const std::filesystem::path& p, int flags) {
+    flags |= O_CREAT | O_EXCL;
+    if (::geteuid() != 0) return ::open(p.c_str(), flags, 0600);
+    std::filesystem::path parent = p.parent_path();
+    int dir = ::open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return -1;
+    int fd = ::openat(dir, p.filename().c_str(), flags, 0600);
+    int err = errno;
+    struct stat st;
+    if (fd >= 0 && ::fstat(dir, &st) == 0 && st.st_uid != 0 && ::fchown(fd, st.st_uid, st.st_gid) != 0) {
+        /* whoever cannot open it says so */
+    }
+    ::close(dir);
+    errno = err;
+    return fd;
+}
+#endif
 
 // Write a file atomically: the data goes to a temp file in the same directory
 // (created owner-only on POSIX), is flushed and closed, then renamed over the
@@ -19,9 +64,10 @@ namespace fileutil {
 // never a truncated mix. Returns false on any failure (the old file is left
 // as it was). With sync false the temp file is not fsynced: cheaper, but
 // after a power loss the target may hold the old data, the new data, or
-// (depending on the filesystem) nothing; only for copies that can be rebuilt.
+// (depending on the filesystem) nothing; only for copies that can be rebuilt. With
+// dirOwner a file written by root belongs to the owner of its directory.
 inline bool writeAtomic(const std::filesystem::path& target, const std::string& data,
-                        bool sync = true) {
+                        bool sync = true, bool dirOwner = false) {
     namespace fs = std::filesystem;
     static thread_local std::mt19937_64 rng{std::random_device{}()};
     std::error_code ec;
@@ -36,8 +82,10 @@ inline bool writeAtomic(const std::filesystem::path& target, const std::string& 
         if (!out) { out.close(); fs::remove(tmp, ec); return false; }
     }
     (void)sync;
+    (void)dirOwner;
 #else
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    int fd = dirOwner ? createForDirOwner(tmp, O_WRONLY)
+                      : ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0) return false;
     size_t done = 0;
     bool ok = true;
@@ -50,8 +98,7 @@ inline bool writeAtomic(const std::filesystem::path& target, const std::string& 
     if (::close(fd) != 0) ok = false;
     if (!ok) { fs::remove(tmp, ec); return false; }
 #endif
-    fs::rename(tmp, target, ec);
-    if (ec) { fs::remove(tmp, ec); return false; }
+    if (!replaceFile(tmp, target)) { fs::remove(tmp, ec); return false; }
     return true;
 }
 
@@ -125,7 +172,9 @@ inline bool syncPath(const std::filesystem::path& p, bool dir = false) {
 // rename), owner-only from creation on: POSIX mode 0600 (writeAtomic),
 // Windows a protected DACL that grants only the owner (the Windows equivalent
 // of 0600; nothing is inherited from the directory). Creates the parent
-// directory. Defined in FileUtil.cpp (it needs <windows.h>).
-bool writeOwnerOnly(const std::filesystem::path& target, const std::string& data);
+// directory. After a power loss the new file is still there (the directory is
+// flushed too, on POSIX). dirOwner as for writeAtomic. Defined in FileUtil.cpp (it needs <windows.h>).
+bool writeOwnerOnly(const std::filesystem::path& target, const std::string& data,
+                    bool dirOwner = false);
 
 } // namespace fileutil

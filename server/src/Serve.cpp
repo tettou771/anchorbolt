@@ -17,6 +17,7 @@
 // =============================================================================
 
 #include "Serve.h"
+#include "OAuth.h"
 #include "Token.h"
 #include "common/Control.h"
 
@@ -91,6 +92,7 @@ struct ServeOptions {
                                   // stored only (one summary per resend burst)
     string bindAddr;          // IPv4 address to listen on; empty = all interfaces
     bool   requireAuth = false; // never fall back to the open dashboard
+    string publicUrl;         // --public-url: our own address (OAuth); empty = per request
     optional<string> allowCommands;  // --allow-commands: command groups sent to
                                      // venues (unset = all of them)
     int    threads = kDefaultThreads;  // HTTP worker threads kept running
@@ -323,6 +325,8 @@ struct Approval {
     string  status = "pending";  // pending | approved | denied | expired
     string  decidedBy;
     Json    result;          // MCP-shaped execution result (set on approval)
+    string  requestedVia;    // the AI client asking for them (OAuth), else empty
+    string requester() const { return token::displayName(requestedBy, requestedVia); }
 };
 map<string, Approval> g_approvals;   // id ("ap-xxxxxx") -> entry
 mutex g_approvalsMutex;
@@ -444,6 +448,7 @@ void flushApprovals(const fs::path& dataDir) {
                   {"requestedBy", a.requestedBy},
                   {"created", a.created}, {"expires", a.expires},
                   {"status", a.status}};
+        if (!a.requestedVia.empty()) e["requestedVia"] = a.requestedVia;
         if (!a.tool.empty()) e["tool"] = a.tool;
         if (!a.args.is_null() && !a.args.empty()) e["args"] = a.args;
         if (!a.decidedBy.empty()) e["decidedBy"] = a.decidedBy;
@@ -469,6 +474,7 @@ void loadApprovals(const fs::path& dataDir) {
         a.tool        = e.value("tool", "");
         a.args        = e.value("args", Json::object());
         a.requestedBy = e.value("requestedBy", "");
+        a.requestedVia = e.value("requestedVia", "");
         a.created     = e.value("created", (int64_t)0);
         a.expires     = e.value("expires", (int64_t)0);
         a.status      = e.value("status", "pending");
@@ -901,6 +907,24 @@ string localStampMs(int64_t ms, const char* fmt) {
     return string(buf, n);
 }
 
+// A stored server-local "YYYY-MM-DD?HH:MM:SS" with its UTC offset added
+// ("...+09:00"), for readers that cannot know this server's timezone.
+// Anything else comes back as it is.
+string withUtcOffset(const string& stamp) {
+    tm t{};
+    if (stamp.size() != 19 ||
+        sscanf(stamp.c_str(), "%4d-%2d-%2d%*c%2d:%2d:%2d", &t.tm_year, &t.tm_mon, &t.tm_mday,
+               &t.tm_hour, &t.tm_min, &t.tm_sec) != 6) return stamp;
+    t.tm_year -= 1900;
+    t.tm_mon -= 1;
+    t.tm_isdst = -1;
+    time_t at = mktime(&t);
+    if (at == (time_t)-1) return stamp;
+    string z = localStampMs((int64_t)at * 1000, "%z");   // "+0900"
+    if (z.size() != 5) return stamp;
+    return stamp + z.substr(0, 3) + ":" + z.substr(3);
+}
+
 // One JSONL row; venue text can carry invalid UTF-8 (U+FFFD, never a throw).
 string dumpSafeRow(const Json& j) {
     return j.dump(-1, ' ', false, Json::error_handler_t::replace) + "\n";
@@ -1261,7 +1285,9 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
                 st.alerts.push_back(LogLine{st.nextAlertSeq++,
                                             localStampMs(d.t, "%Y-%m-%dT%H:%M:%S"), ev, text});
                 if (st.alerts.size() > 100) st.alerts.pop_front();
-                if (ev == "restart" || ev == "down" || ev == "alert") ++st.unackedAlerts;
+                // A restart someone asked for is not an incident.
+                bool asked = ev == "restart" && text.rfind("remote restart requested", 0) == 0;
+                if ((ev == "restart" && !asked) || ev == "down" || ev == "alert") ++st.unackedAlerts;
                 // A clean 'stop' announces the silence that follows: remember
                 // it so the offline watcher can tell a planned shutdown from
                 // a power cut.
@@ -1487,6 +1513,10 @@ void migrateDataDir(const fs::path& dataDir) {
     if (newLayout(dataDir)) return;
     error_code ec;
     if (!fs::exists(dataDir)) return;   // fresh dir: created lazily in new layout
+    // An operator command run in this moment writes before the move or after it.
+    RegistryLock lock(token::operatorsGate(), token::operatorsLockPath(dataDir.string()));
+    if (lock.state() != Stored::Ok)
+        logWarning("anchorbolt") << "cannot lock operators.lock; the data dir is migrated without it";
     fs::create_directories(dataDir / "state", ec);
     fs::create_directories(dataDir / "apps", ec);
 
@@ -2311,13 +2341,8 @@ bool validAppId(const string& id) { return proto::validId(id); }
 // (a reverse proxy says so with X-Forwarded-Proto); plain-http LAN use keeps
 // working without it.
 string cookieFlags(const httplib::Request& req) {
-    string proto = req.get_header_value("X-Forwarded-Proto");
-    size_t comma = proto.find(',');
-    if (comma != string::npos) proto = proto.substr(0, comma);
-    while (!proto.empty() && proto.back() == ' ') proto.pop_back();
-    while (!proto.empty() && proto.front() == ' ') proto.erase(proto.begin());
-    for (char& c : proto) c = (char)tolower((unsigned char)c);
-    return string("; HttpOnly; SameSite=Lax; Path=/") + (proto == "https" ? "; Secure" : "");
+    return string("; HttpOnly; SameSite=Lax; Path=/") +
+           (oauth::requestScheme(req) == "https" ? "; Secure" : "");
 }
 
 // State-changing endpoints that take a JSON body want it declared as such.
@@ -2355,6 +2380,15 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
         else if (a == "--offline-after")     { auto v = next("--offline-after"); if (!v) return false; opt.offlineAfterSec = stoi(*v); }
         else if (a == "--notify-within")     { auto v = next("--notify-within"); if (!v) return false; opt.notifyWithinSec = stoi(*v); }
         else if (a == "--require-auth")      { opt.requireAuth = true; }
+        else if (a == "--public-url") {
+            auto v = next("--public-url"); if (!v) return false;
+            string err;
+            opt.publicUrl = *v;
+            if (!oauth::normalizePublicUrl(opt.publicUrl, &err)) {
+                cerr << "anchorbolt-server serve: --public-url " << err << ", got '" << *v << "'" << endl;
+                return false;
+            }
+        }
         else if (a == "--threads") {
             auto v = next("--threads"); if (!v) return false;
             int n = 0;
@@ -2703,7 +2737,7 @@ string newApprovalId() {
 Json execApproval(const string& id, const Approval& a) {
     if (a.action == "reboot") {
         Json r = g_agents.command(a.app, Json{{"action", "reboot"},
-                                              {"by", a.requestedBy + " (approved by " + a.decidedBy + ")"}},
+                                              {"by", a.requester() + " (approved by " + a.decidedBy + ")"}},
                                   0, id);
         return r.value("ok", false) ? mcpJson(r["result"])
                                     : mcpError(r.value("error", "reboot failed"));
@@ -2732,8 +2766,12 @@ bool decideApproval(const fs::path& dataDir, const string& id, bool approve,
         if (it == g_approvals.end()) { *err = "unknown approval id"; return false; }
         auto& a = it->second;
         if (a.status != "pending") { *err = "already " + a.status; return false; }
-        if (by == a.requestedBy) {
-            *err = "must be decided by someone other than the requester";
+        // An operator token can also sign in to the dashboard, so its requests
+        // need someone else. An AI client's token (OAuth, requestedVia) works
+        // on /mcp only and can never decide, so the operator who connected it may.
+        if (by == a.requestedBy && a.requestedVia.empty()) {
+            *err = "this was requested with your own operator token, so another operator has to decide it "
+                   "(an AI client connected by signing in, without a token, can be approved by you)";
             return false;
         }
         if (time(nullptr) > a.expires) {
@@ -2766,6 +2804,7 @@ Json approvalJson(const string& id, const Approval& a) {
               {"requestedBy", a.requestedBy}, {"status", a.status},
               {"ageSec", now - a.created},
               {"expiresInSec", a.status == "pending" ? a.expires - now : 0}};
+    if (!a.requestedVia.empty()) e["requestedVia"] = a.requestedVia;
     if (!a.tool.empty()) e["tool"] = a.tool;
     if (!a.decidedBy.empty()) e["decidedBy"] = a.decidedBy;
     return e;
@@ -2786,10 +2825,10 @@ Json enqueueApproval(const fs::path& dataDir, Approval a) {
         flushApprovals(dataDir);
     }
     logNotice("anchorbolt") << "approval " << id << " queued: " << a.action
-                            << " on " << a.app << " (by " << a.requestedBy << ")";
+                            << " on " << a.app << " (by " << a.requester() << ")";
     serveNotify(dataDir, a.app, "approval",
-                (a.action == "call" ? "call " + a.tool : a.action) +
-                " requested by " + a.requestedBy + " (" + id +
+                (a.action == "call" ? "call " + token::plainName(a.tool) : a.action) +
+                " requested by " + a.requester() + " (" + id +
                 ") - approve on the dashboard or `anchorbolt-server approvals`");
     for (int i = 0; i < 40 && !g_stop; i++) {
         this_thread::sleep_for(chrono::milliseconds(500));
@@ -2887,17 +2926,17 @@ Json fleetToolsList() {
     Json appArg = Json{{"app", {{"type", "string"}, {"description", "App id as shown by list_apps"}}}};
     Json tools = Json::array();
     tools.push_back(tool("list_apps",
-        "All apps this fleet server knows: id, live (venue reachable for commands), seconds since the venue last reported, unacked incident count, and the latest health snapshot (fps, uptime, memory, git commit).",
+        "All apps this fleet server knows: id, live (venue reachable for commands), seconds since the venue last reported, unacked incident count, and, for those the app reports, the latest fps, uptime, memory and git commit (left out when it does not).",
         Json::object(), Json::array()));
     tools.push_back(tool("search_logs",
-        "Case-insensitive substring search over an app's stored log lines (app log + supervisor events), newest day first. Great for 'what happened last night': try queries like ERROR, unresponsive, restarting, [update].",
+        "Case-insensitive substring search over an app's stored log lines (app log + supervisor events), newest day first. Great for 'what happened last night': try queries like ERROR, unresponsive, restarting, [update]. Lines start with the time this server got them; a time inside the text is the venue's own clock.",
         Json{{"app", appArg["app"]},
              {"query", {{"type", "string"}, {"description", "Substring to match (case-insensitive). Empty matches everything."}}},
              {"days", {{"type", "integer"}, {"description", "How many recent days of files to scan (default 7)"}}},
              {"limit", {{"type", "integer"}, {"description", "Max matching lines returned (default 100)"}}}},
         Json::array({"app"})));
     tools.push_back(tool("tail_logs",
-        "The last N stored log lines for an app (app log + supervisor events interleaved as received).",
+        "The last N stored log lines for an app (app log + supervisor events interleaved as received). Lines start with the time this server got them; a time inside the text is the venue's own clock.",
         Json{{"app", appArg["app"]},
              {"lines", {{"type", "integer"}, {"description", "Line count (default 50)"}}}},
         Json::array({"app"})));
@@ -2907,7 +2946,7 @@ Json fleetToolsList() {
              {"limit", {{"type", "integer"}, {"description", "Max events (default 50)"}}}},
         Json::array({"app"})));
     tools.push_back(tool("get_health_history",
-        "Recent heartbeat entries for an app (timestamped health snapshots: fps, rssBytes, machine memory, custom status values). Thinned to at most `entries` evenly spaced samples from today's records.",
+        "Recent heartbeat entries for an app (timestamped health snapshots: machine memory and, when the app reports them, fps, uptimeSec, rssBytes and custom status values). Thinned to at most `entries` evenly spaced samples from today's records.",
         Json{{"app", appArg["app"]},
              {"entries", {{"type", "integer"}, {"description", "Max samples returned (default 60)"}}}},
         Json::array({"app"})));
@@ -2959,15 +2998,25 @@ string fleetInstructions() {
         "Start with list_apps for app ids and their state.\n"
         "Stored data: search_logs, tail_logs, get_events, get_health_history, list_screenshots, "
         "get_screenshot.\n"
-        "Live, through the venue (the app must be live): app_list_tools lists the app's own MCP tools; "
-        "app_call calls one of them (tc_get_* tools are read-only).\n";
-    if (g_autoApprove)
-        s += "restart_app, reboot_machine and app_call to tools other than tc_get_* need the operator "
-             "role and run directly on this server (--auto-approve).\n";
-    else
-        s += "restart_app, reboot_machine and app_call to tools other than tc_get_* need the operator "
-             "role and queue for human approval: the call waits ~20 s, then returns a ticket "
-             "(ap-xxxxxx) to poll with get_approval. You cannot approve your own request.\n";
+        "Times are this server's local time, with its UTC offset.\n";
+    if (groupAllowed("call"))
+        s += "Live, through the venue (the app must be live): app_list_tools lists the app's own MCP "
+             "tools; app_call calls one of them (tc_get_* tools are read-only).\n";
+    // Name only the tools this server sends commands for (the others say
+    // NOT AVAILABLE in their description).
+    string mutating, off;
+    auto add = [](string& list, const char* what) { list += (list.empty() ? "" : ", ") + string(what); };
+    add(groupAllowed("restart") ? mutating : off, "restart_app");
+    add(groupAllowed("reboot") ? mutating : off, "reboot_machine");
+    if (groupAllowed("call")) add(mutating, "app_call to tools other than tc_get_*");
+    else add(off, "app_list_tools, app_call");
+    if (!off.empty()) s += "Not available on this server: " + off + ".\n";
+    if (!mutating.empty() && g_autoApprove)
+        s += "Need the operator role and run directly on this server (--auto-approve): " + mutating + ".\n";
+    else if (!mutating.empty())
+        s += "Need the operator role and queue for human approval: " + mutating +
+             ". The call waits ~20 s, then returns a ticket (ap-xxxxxx) to poll with get_approval. "
+             "You cannot approve your own request.\n";
     s += "\nNotice: tool calls and their results (including screenshots and app status) pass "
          "through this AnchorBolt server in plaintext, protected in transit only by the connection's "
          "TLS (when it is reached over HTTPS), are held in memory only until delivered, and are not written to the server's disk.";
@@ -3055,7 +3104,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
                     transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
                     if (lower.find(query) == string::npos) continue;
                 }
-                lines.push_back(date + " " + j.value("at", "") + " [" + j.value("src", "app") + "] " + text);
+                lines.push_back(withUtcOffset(date + " " + j.value("at", "")) + " [" + j.value("src", "app") + "] " + text);
             }
             for (auto it = lines.rbegin(); it != lines.rend() && (int)hits.size() < limit; ++it) {
                 hits.push_back(*it);
@@ -3078,7 +3127,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
             while (getline(in, line)) {
                 Json j;
                 try { j = Json::parse(line); } catch (...) { continue; }
-                lines.push_back(j.value("at", "") + " [" + j.value("event", "alert") + "] " + j.value("text", ""));
+                lines.push_back(withUtcOffset(j.value("at", "")) + " [" + j.value("event", "alert") + "] " + j.value("text", ""));
             }
             for (auto it = lines.rbegin(); it != lines.rend() && (int)out.size() < limit; ++it) {
                 out.push_back(*it);
@@ -3102,9 +3151,13 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         }
         if (all.empty()) return mcpText("no heartbeats recorded");
         Json out = Json::array();
-        size_t step = max<size_t>(1, all.size() / entries);
-        for (size_t i = 0; i < all.size(); i += step) out.push_back(all[i]);
-        if (out.back() != all.back()) out.push_back(all.back());
+        // Evenly spaced, ending with the newest.
+        size_t n = min(all.size(), (size_t)entries);
+        for (size_t i = 0; i < n; ++i) {
+            Json& e = all[n == 1 ? all.size() - 1 : i * (all.size() - 1) / (n - 1)];
+            if (string at = jsafe::str(e, "at"); !at.empty()) e["at"] = withUtcOffset(at);
+            out.push_back(e);
+        }
         return mcpJson(out);
     }
 
@@ -3155,11 +3208,21 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         return mcpImage(jpg, Json{{"app", app}, {"at", pick.substr(0, 15)}});
     }
 
+    auto queue = [&](const char* action, const string& toolName, const Json& callArgs) {
+        Approval a{app, action, toolName, callArgs, op ? op->name : "open"};
+        if (op) a.requestedVia = op->via;
+        return enqueueApproval(dataDir, a);
+    };
+    string by = op ? token::displayName(op->name, op->via) : "open";
+    // What runs without an approval leaves its trace here.
+    auto logDirect = [&](const string& what) {
+        logNotice("anchorbolt") << what << " on " << app << " without approval (by " << by << ")";
+    };
+
     if (name == "restart_app") {
         if (rank < 2) return mcpError("restart_app needs the operator role");
-        if (!g_autoApprove)
-            return enqueueApproval(dataDir, Approval{app, "restart", "", Json::object(),
-                                                     op ? op->name : "open"});
+        if (!g_autoApprove) return queue("restart", "", Json::object());
+        logDirect("restart");
         Json r = g_agents.command(app, Json{{"action", "restart"}});
         return r.value("ok", false) ? mcpJson(r["result"])
                                     : mcpError(r.value("error", "restart failed"));
@@ -3167,9 +3230,8 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
 
     if (name == "reboot_machine") {
         if (rank < 2) return mcpError("reboot_machine needs the operator role");
-        string by = op ? op->name : "open";
-        if (!g_autoApprove)
-            return enqueueApproval(dataDir, Approval{app, "reboot", "", Json::object(), by});
+        if (!g_autoApprove) return queue("reboot", "", Json::object());
+        logDirect("reboot");
         Json r = g_agents.command(app, Json{{"action", "reboot"}, {"by", by + " (fleet MCP)"}});
         return r.value("ok", false) ? mcpJson(r["result"])
                                     : mcpError(r.value("error", "reboot failed"));
@@ -3190,9 +3252,10 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
             return mcpError("'" + toolName + "' is not read-only; it needs the operator role");
         }
         Json callArgs = args.value("args", Json::object());
-        if (toolName.rfind("tc_get_", 0) != 0 && !g_autoApprove)
-            return enqueueApproval(dataDir, Approval{app, "call", toolName, callArgs,
-                                                     op ? op->name : "open"});
+        if (toolName.rfind("tc_get_", 0) != 0) {
+            if (!g_autoApprove) return queue("call", toolName, callArgs);
+            logDirect("call " + token::plainName(toolName));
+        }
         Json r = g_agents.command(app, Json{{"action", "call"},
                                             {"tool", toolName},
                                             {"args", callArgs}});
@@ -3269,6 +3332,7 @@ const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
   #dEvents .ev .tag { display: inline-block; min-width: 52px; margin-right: 8px;
                       font-weight: 600; }
   .ev-restart .tag, .ev-down .tag, .ev-alert .tag { color: #ff8a80; }
+  .ev-restart.asked .tag { color: #79b8ff; }
   .ev-up .tag     { color: #4ecb71; }
   .ev-update .tag { color: #79b8ff; }
   .ev-stop .tag   { color: #8d939e; }
@@ -3291,7 +3355,7 @@ const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
       border: 1px solid #2a2e36; border-radius: 10px; padding: 4px 0;
       box-shadow: 0 10px 40px rgba(0,0,0,.5); z-index: 60; }
   #apprPanel[hidden] { display: none; }
-  .apRow { display: flex; align-items: center; gap: 8px; padding: 8px 14px;
+  .apRow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 14px;
            font-size: 12px; }
   .apRow + .apRow { border-top: 1px solid #21252d; }
   .apRow .what { flex: 1; min-width: 0; overflow: hidden;
@@ -3301,6 +3365,7 @@ const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
                   cursor: pointer; flex: none; }
   .apRow .ok { background: #1a2f22; color: #4ecb71; border: 1px solid #2b4a35; }
   .apRow .no { background: #33251a; color: #e0a06a; border: 1px solid #55402c; }
+  .apRow .err { flex-basis: 100%; color: #e0a06a; }
   .apRow.done { opacity: .55; }
   #login { position: fixed; inset: 0; background: #16181d; z-index: 100;
            display: flex; align-items: center; justify-content: center; }
@@ -3559,6 +3624,23 @@ R"HTML(
   .sTable td.acts button + button { margin-left: 6px; }
   /* Footer row = the "create new" entry, aligned to the same columns. */
   .sTable tfoot td { padding: 10px 8px 4px; border-top: 1px solid #2a2e36; }
+  /* Phone width: the tabs take a line of their own, and each AI client becomes
+     a short block instead of a seven-column row. */
+  @media (max-width: 640px) {
+    .sHead { flex-wrap: wrap; gap: 10px; }
+    .sTabs { order: 1; width: 100%; }
+    .sTab { padding: 3px 10px; white-space: nowrap; }
+    #pAi thead { display: none; }
+    #pAi .sTable, #pAi tbody { display: block; }
+    #pAi colgroup { display: none; }
+    #sAi tr { display: flex; flex-wrap: wrap; gap: 2px 14px; position: relative;
+              padding: 8px 32px 8px 0; border-top: 1px solid #23262d; }
+    #sAi td { border: none; padding: 0; color: #9aa3b2; white-space: normal;
+              overflow-wrap: anywhere; }
+    #sAi td:first-child { width: 100%; color: #d4d7dd; }
+    #sAi td[data-label]::before { content: attr(data-label) ' '; color: #6b727e; }
+    #sAi td.acts { position: absolute; right: 4px; top: 8px; }
+  }
   .sBtn { background: #1c2a3a; color: #79b8ff; border: 1px solid #2c405a;
           border-radius: 5px; font-size: 12px; padding: 3px 10px; cursor: pointer; }
   .sBtn:hover { background: #223449; }
@@ -3630,7 +3712,7 @@ R"HTML(
   <div id="tenantMeta" class="descMeta"></div>
   <div id="tenantForm" class="descForm" hidden>
     <textarea id="tenantInput" maxlength="2000"></textarea>
-    <div class="descNote">Visible to everyone in this tenant, including viewers. Don't put passwords here.</div>
+    <div class="descNote">Viewers can read this too. No passwords.</div>
     <div class="descRow"><button class="miniBtn" id="tenantSave">Save</button>
       <button class="miniBtn" id="tenantCancel">Cancel</button>
       <span class="rdNote" id="tenantCount"></span><span class="descErr" id="tenantErr"></span></div>
@@ -3658,6 +3740,7 @@ R"HTML(
         <button class="sTab active" data-pane="pApps">Apps</button>
         <button class="sTab" data-pane="pOps">Operators</button>
         <button class="sTab" data-pane="pNotify">Notify</button>
+        <button class="sTab" data-pane="pAi">AI clients</button>
       </div>
       <span style="flex:1"></span>
       <button id="sClose" title="close" style="background:none;border:none;color:#7d838e;font-size:22px;cursor:pointer;line-height:1">&times;</button>
@@ -3693,6 +3776,8 @@ R"HTML(
           <td></td><td></td>
         </tr></tfoot>
       </table>
+      <div class="sNote">Creating an operator under a name that exists replaces them: the old token
+        stops working and the AI clients they connected are disconnected.</div>
       <div class="sReveal" id="sOpToken" hidden></div>
 
       <h4 class="sSub">Share links &mdash; read-only, no login</h4>
@@ -3728,6 +3813,24 @@ R"HTML(
         <code>app:&lt;id&gt;</code> like operator scope — blank = every app.
         An app's own <code>sinks</code> config keeps working independently.</div>
       <div class="sReveal" id="sSinkOut" hidden></div>
+    </div>
+
+    <div id="pAi" class="sPane" hidden>
+      <table class="sTable">
+        <colgroup><col style="width:28%"><col style="width:22%"><col style="width:14%"><col style="width:12%"><col style="width:9%"><col style="width:9%"><col></colgroup>
+        <thead><tr><th>client</th><th>goes to</th><th>operator</th><th>access</th><th>added</th><th>used</th><th></th></tr></thead>
+        <tbody id="sAi"></tbody>
+      </table>
+      <div class="sNote">AI clients that signed in to this server's MCP endpoint from a browser.
+        A client chose its own name. Revoke stops its tokens at once.</div>
+      <div class="sNote" id="sAiHow" hidden>To connect one, give it this URL and sign in when the browser opens, e.g.
+        <code id="sAiCmd"></code></div>
+      <div class="sNote" id="sAiOpen" hidden>This server is in open mode: no operator exists, so its
+        MCP endpoint asks nobody to sign in, and there is nothing to connect from a browser. Create an
+        operator (Operators tab) to have one.</div>
+      <div class="sNote" id="sAiNo" hidden>Connecting from a browser needs https on this server
+        (or http on localhost). Until then an AI client uses an operator token in its
+        <code>Authorization</code> header.</div>
     </div>
   </div>
 </div>
@@ -3786,7 +3889,7 @@ R"HTML(
         <div id="dDescText" class="descText"></div>
         <div id="dDescForm" class="descForm" hidden>
           <textarea id="dDescInput" maxlength="2000"></textarea>
-          <div class="descNote">Visible to everyone in this tenant, including viewers. Don't put passwords here.</div>
+          <div class="descNote">Viewers can read this too. No passwords.</div>
           <div class="descRow"><button class="miniBtn" id="dDescSave">Save</button>
             <button class="miniBtn" id="dDescCancel">Cancel</button>
             <span class="rdNote" id="dDescCount"></span><span class="descErr" id="dDescErr"></span></div>
@@ -3889,6 +3992,7 @@ document.getElementById('logoutBtn').addEventListener('click', async () => {
 
 // The server enforces roles regardless; this only hides what a viewer
 // cannot use anyway.
+let settingsAdmin = false;
 function applyRole(me) {
   if (Array.isArray(me.commands)) allowedCmds = me.commands;
   if (me.liveIdleSec > 0) liveIdleSec = me.liveIdleSec;   // serve --live-idle-minutes
@@ -3905,8 +4009,12 @@ function applyRole(me) {
       }
     }
   }
-  // The gear opens the settings page — admin only (or open mode).
-  if (me.open || me.role === 'admin') document.getElementById('gearBtn').hidden = false;
+  // The gear opens the settings page. Everyone with a login has the AI clients
+  // they connected there; the other tabs are for an admin (or open mode).
+  if (me.open || !me.share) document.getElementById('gearBtn').hidden = false;
+  settingsAdmin = !!(me.open || me.role === 'admin');
+  for (const t of document.querySelectorAll('.sTab'))
+    t.hidden = !settingsAdmin && t.dataset.pane !== 'pAi';
   // Share overlay with a real login underneath: offer the way back.
   if (me.share && me.hasLogin) document.getElementById('shareBadge').hidden = false;
   // Self-service device add: any real login, but not through a share overlay.
@@ -3919,6 +4027,7 @@ R"HTML(// ---- approvals: queued AI mutating calls (fleet /mcp) ----------------
 // with Approve/Deny (operator+; the server enforces role + scope regardless)
 // and recently decided ones for context.
 let apprOpen = false;
+const apprErr = {};   // approval id -> why the last decision was refused
 async function pollApprovals() {
   if (myRole === 'viewer') return;
   let list = [];
@@ -3950,13 +4059,16 @@ function renderApprovals(list) {
     const act = a.action === 'call' ? 'call ' + (a.tool || '?') : a.action;
     row.innerHTML = '<span class="what"></span><span class="who"></span>';
     row.querySelector('.what').textContent = a.app + ' · ' + act;
-    row.querySelector('.who').textContent = a.requestedBy + ' · ' + fmtAgo(a.ageSec) + ' ago';
+    row.querySelector('.who').textContent = a.requestedBy
+      + (a.requestedVia ? ' (' + a.requestedVia + ')' : '') + ' · ' + fmtAgo(a.ageSec) + ' ago';
     if (a.status === 'pending') {
       const ok = Object.assign(document.createElement('button'), {className: 'ok', textContent: 'Approve'});
       const no = Object.assign(document.createElement('button'), {className: 'no', textContent: 'Deny'});
       ok.addEventListener('click', () => decideApprovalUi(a.id, true));
       no.addEventListener('click', () => decideApprovalUi(a.id, false));
       row.append(ok, no);
+      if (apprErr[a.id]) row.appendChild(Object.assign(document.createElement('div'),
+        {className: 'err', textContent: apprErr[a.id]}));
     } else {
       row.appendChild(Object.assign(document.createElement('span'), {className: 'st',
         textContent: a.status + (a.decidedBy ? ' by ' + a.decidedBy : '')}));
@@ -3966,9 +4078,11 @@ function renderApprovals(list) {
 }
 
 async function decideApprovalUi(id, approve) {
+  delete apprErr[id];
   try {
-    await fetch('/api/approvals/decide', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id, approve})});
-  } catch {}
+    const r = await fetch('/api/approvals/decide', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id, approve})});
+    if (!r.ok) apprErr[id] = 'Not done: ' + (await r.text() || r.status);
+  } catch { apprErr[id] = 'Not done: no answer from the server'; }
   pollApprovals();
 }
 
@@ -3978,6 +4092,8 @@ document.getElementById('apprBtn').addEventListener('click', () => {
   if (apprOpen) pollApprovals();
 });
 setInterval(pollApprovals, 3000);
+// Browsers slow the timers of a hidden tab: ask at once when it is shown again.
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pollApprovals(); });
 pollApprovals();
 )HTML"
 R"HTML(
@@ -5515,6 +5631,8 @@ async function pollEvents(id) {
   for (const a of r.alerts) {
     const el = document.createElement('div');
     el.className = 'ev ev-' + a.event;
+    // Asked for by a person, not a crash: not in red.
+    if (a.event === 'restart' && a.text.startsWith('remote restart requested')) el.classList.add('asked');
     const t = document.createElement('span');
     t.className = 'lt';
     t.textContent = (a.at || '').replace('T', ' ');
@@ -5982,7 +6100,8 @@ function applyTabFilter() {
   }
 }
 
-// ---- settings page (admin only; the server enforces rank 3 regardless) ----
+// ---- settings page (admin only except AI clients; the server enforces rank 3
+// regardless) ----
 
 function byId(id) { return document.getElementById(id); }
 function stCell(text) { const e = document.createElement('td'); e.textContent = text; return e; }
@@ -6010,7 +6129,7 @@ document.addEventListener('keydown', e => {
 function showSettingsPane(pane) {
   for (const t of document.querySelectorAll('.sTab'))
     t.classList.toggle('active', t.dataset.pane === pane);
-  for (const id of ['pApps', 'pOps', 'pNotify']) byId(id).hidden = (id !== pane);
+  for (const id of ['pApps', 'pOps', 'pNotify', 'pAi']) byId(id).hidden = (id !== pane);
 }
 for (const t of document.querySelectorAll('.sTab'))
   t.addEventListener('click', () => showSettingsPane(t.dataset.pane));
@@ -6021,7 +6140,9 @@ async function openSettings() {
   byId('sPairOut').hidden = true;
   byId('sShareOut').hidden = true;
   byId('sSinkOut').hidden = true;
-  showSettingsPane('pApps');
+  loadSettingsAi();
+  showSettingsPane(settingsAdmin ? 'pApps' : 'pAi');
+  if (!settingsAdmin) return;
   loadSettingsApps();
   loadSettingsOps();
   loadSettingsShares();
@@ -6268,7 +6389,8 @@ async function loadSettingsOps() {
     const sset = document.createElement('button');
     sset.className = 'sBtn'; sset.textContent = 'Set'; sset.style.marginLeft = '6px';
     sset.addEventListener('click', async () => {
-      await stPost('/api/admin/operator/scope', { name: o.name, scope: si.value.trim() });
+      const r = await stPost('/api/admin/operator/scope', { name: o.name, scope: si.value.trim() });
+      if (!r.ok) { alert('error: ' + (await r.text())); return; }
       sset.textContent = 'Set!'; setTimeout(() => sset.textContent = 'Set', 1200);
     });
     // Plain cell (not .acts): the input starts at the column's left edge, in
@@ -6285,7 +6407,8 @@ async function loadSettingsOps() {
     rv.className = 'sXBtn'; rv.title = 'Revoke this operator';
     rv.addEventListener('click', async () => {
       if (!confirm('Revoke operator "' + o.name + '"? Their sessions die immediately.')) return;
-      await stPost('/api/admin/operator/revoke', { name: o.name });
+      const r = await stPost('/api/admin/operator/revoke', { name: o.name });
+      if (!r.ok) alert('error: ' + (await r.text()));
       loadSettingsOps();
     });
     const tdX = document.createElement('td'); tdX.className = 'acts'; tdX.append(lc, rv);
@@ -6301,7 +6424,8 @@ byId('sOpAdd').addEventListener('click', async () => {
     { name, role: byId('sOpRole').value, scope: byId('sOpScope').value.trim() });
   if (r.ok) {
     const j = await r.json();
-    stReveal('sOpToken', 'token for ' + j.name + ' (shown ONCE — copy it now):\n' + j.token);
+    stReveal('sOpToken', 'token for ' + j.name + ' (shown ONCE — copy it now):\n' + j.token +
+      (j.disconnected ? '\nAI clients disconnected: ' + j.disconnected : ''));
     byId('sOpName').value = ''; byId('sOpScope').value = '';
     loadSettingsOps();
   } else {
@@ -6329,6 +6453,40 @@ async function loadSettingsShares() {
     const tdX = document.createElement('td'); tdX.className = 'acts'; tdX.append(rv);
     tr.append(stCell((s.scope || []).join(', ') || 'all'),
               stCell(fmtShareExpiry(s.expires)), stCell(s.created || ''), tdX);
+    return tr;
+  }));
+}
+
+async function loadSettingsAi() {
+  const tb = byId('sAi');
+  let j = null;
+  try { const r = await fetch('/api/ai-clients'); if (r.ok) j = await r.json(); } catch {}
+  if (!j) { tb.replaceChildren(stMsg(7, 'could not read the list')); return; }
+  byId('sAiHow').hidden = !j.offered;
+  byId('sAiOpen').hidden = j.offered || j.reason !== 'open';
+  byId('sAiNo').hidden = j.offered || j.reason === 'open';
+  if (j.offered) byId('sAiCmd').textContent = 'claude mcp add --transport http anchorbolt ' + j.mcpUrl;
+  if (!j.clients.length) { tb.replaceChildren(stMsg(7, 'no AI clients connected')); return; }
+  const ago = t => fmtAgo(Math.max(0, Math.floor(Date.now() / 1000) - t)) + ' ago';
+  const cell = (text, label) => {
+    const td = stCell(text); td.title = text;
+    if (label) td.dataset.label = label;   // shown at phone width only
+    return td;
+  };
+  tb.replaceChildren(...j.clients.map(c => {
+    const tr = document.createElement('tr');
+    const rv = document.createElement('button');
+    rv.className = 'sXBtn'; rv.title = 'Revoke this AI client';
+    rv.addEventListener('click', async () => {
+      if (!confirm('Revoke "' + c.client + '" of ' + c.operator + '? It stops working immediately.')) return;
+      const r = await stPost('/api/ai-clients/revoke', { id: c.id });
+      if (!r.ok) alert('error: ' + (await r.text()));
+      loadSettingsAi();
+    });
+    const tdX = document.createElement('td'); tdX.className = 'acts'; tdX.append(rv);
+    tr.append(cell(c.client), cell(c.redirectHost, 'goes to'), cell(c.operator, 'operator'),
+              cell(c.access === 'operate' ? 'read, operate' : 'read only', 'access'),
+              cell(ago(c.created), 'added'), cell(ago(c.lastUsed), 'used'), tdX);
     return tr;
   }));
 }
@@ -6684,11 +6842,15 @@ int cmdServe(const vector<string>& args) {
     });
 
 
+    // OAuth for /mcp: discovery, registration, consent, tokens.
+    oauth::mount(svr, {dataDir.string(), opt.publicUrl, opt.autoApprove,
+                       [cookieNamed](const httplib::Request& req) { return cookieNamed(req, "abtoken"); }});
+
     // The fleet server is itself an MCP server. Auth: Bearer operator token
-    // (Authorization header — MCP clients can send headers; the dashboard
-    // cookie also works). Open mode admits everyone at admin rank.
+    // or an OAuth access token (Authorization header; the dashboard cookie
+    // also works, for an access token it does not). Open mode admits everyone
+    // at admin rank.
     svr.Post("/mcp", [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res) {
-        if (!requireJson(req, res)) return;
         int rank = 3;
         string d = dataDir.string();
         optional<token::Operator> op;  // nullopt = open mode / full visibility
@@ -6696,15 +6858,21 @@ int cmdServe(const vector<string>& args) {
             string tok;
             string h = req.get_header_value("Authorization");
             if (h.rfind("Bearer ", 0) == 0) tok = h.substr(7);
-            if (tok.empty()) tok = cookieToken(req);
-            op = token::verifyOperator(d, tok);
+            // An access token counts in this header only, never from a cookie.
+            if (tok.rfind("oa-", 0) == 0) {
+                op = oauth::verifyAccess(d, tok);
+            } else {
+                op = token::verifyOperator(d, tok.empty() ? cookieToken(req) : tok);
+            }
             if (!op) {
+                oauth::challenge(req, res, !tok.empty());
                 res.status = 401;
                 res.set_content("unauthorized (Bearer operator token required)", "text/plain");
                 return;
             }
             rank = token::roleRank(op->role);
         }
+        if (!requireJson(req, res)) return;
         Json rpc = Json::parse(req.body, nullptr, false);
         if (!rpc.is_object()) {
             res.status = 400;
@@ -7064,22 +7232,35 @@ int cmdServe(const vector<string>& args) {
                         "application/json");
     });
 
+    // Answers for a change of operators.json that was not made; true = it was.
+    auto operatorStored = [](httplib::Response& res, Stored how) {
+        if (how == Stored::Ok) return true;
+        res.status = how == Stored::NotFound ? 404 : how == Stored::Busy ? 503 : 500;
+        res.set_content(how == Stored::NotFound ? "no such operator"
+                        : how == Stored::Busy   ? "nothing was changed: the registry is busy, try again"
+                                                : "nothing was changed: could not write the operator registry", "text/plain");
+        return false;
+    };
+
     svr.Get("/api/admin/operators", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         res.set_content(dumpSafeS(token::listOperators(dataDir.string())), "application/json");
     });
 
-    svr.Post("/api/admin/operator/new", [dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/api/admin/operator/new", [operatorStored, dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
         string name = body.value("name", "");
         string role = body.value("role", "");
         if (name.empty()) { res.status = 400; res.set_content("name required", "text/plain"); return; }
-        string tok = token::mintOperator(dataDir.string(), name, role, parseScope(body.value("scope", Json())));
-        if (tok.empty()) { res.status = 400; res.set_content("invalid role (viewer|operator|admin)", "text/plain"); return; }
+        size_t clients = oauth::grantsOf(dataDir.string(), name);   // replaced with the operator
+        Stored how = Stored::Ok;
+        string tok = token::mintOperator(dataDir.string(), name, role, parseScope(body.value("scope", Json())), &how);
+        if (how == Stored::NotFound) { res.status = 400; res.set_content("invalid role (viewer|operator|admin)", "text/plain"); return; }
+        if (!operatorStored(res, how)) return;
         // The plaintext token is returned ONCE — the UI shows it and nowhere else.
-        res.set_content(dumpSafeS(Json({{"name", name}, {"token", tok}})), "application/json");
+        res.set_content(dumpSafeS(Json({{"name", name}, {"token", tok}, {"disconnected", clients}})), "application/json");
     });
 
     // Share links: a viewer-scoped token delivered as a URL (?share=...). Admin
@@ -7109,21 +7290,20 @@ int cmdServe(const vector<string>& args) {
         res.set_content("ok", "text/plain");
     });
 
-    svr.Post("/api/admin/operator/revoke", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/api/admin/operator/revoke", [operatorStored, dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
-        bool ok = token::revokeOperator(dataDir.string(), body.value("name", ""));
-        if (!ok) { res.status = 404; res.set_content("no such operator", "text/plain"); return; }
+        if (!operatorStored(res, token::revokeOperator(dataDir.string(), body.value("name", "")))) return;
         res.set_content("ok", "text/plain");
     });
 
-    svr.Post("/api/admin/operator/scope", [dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/api/admin/operator/scope", [operatorStored, dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
-        bool ok = token::setOperatorScope(dataDir.string(), body.value("name", ""), parseScope(body.value("scope", Json())));
-        if (!ok) { res.status = 404; res.set_content("no such operator", "text/plain"); return; }
+        if (!operatorStored(res, token::setOperatorScope(dataDir.string(), body.value("name", ""),
+                                                         parseScope(body.value("scope", Json()))))) return;
         res.set_content("ok", "text/plain");
     });
 
@@ -8501,8 +8681,10 @@ int cmdServe(const vector<string>& args) {
 
     // Persist the app registry every ~30s (and once at shutdown, below) so
     // offline cards + hidden flags survive a restart without per-heartbeat I/O.
+    // The OAuth registry is tidied with it, and at startup.
     thread registrar([dataDir]() {
         while (!g_stop) {
+            oauth::tidy(dataDir.string());
             for (int i = 0; i < 300 && !g_stop; ++i)
                 this_thread::sleep_for(chrono::milliseconds(100));
             flushAppRegistry(dataDir);
@@ -8727,16 +8909,22 @@ int cmdApprovals(const std::vector<std::string>& args) {
         if (s < 3600) return to_string(s / 60) + "m";
         return to_string(s / 3600) + "h";
     };
+    // The tool's name exactly: "_reset" is not "reset" to whoever approves it.
     auto actionOf = [](const Json& e) {
         string a = e.value("action", "");
-        return a == "call" ? "call " + e.value("tool", "?") : a;
+        return a == "call" ? "call " + token::exactText(e.value("tool", "?")) : token::plainText(a);
     };
     auto resultText = [](const Json& e) -> string {
         if (!e.contains("result") || !e["result"].is_object()) return "";
         const Json& r = e["result"];
         for (auto& c : r.value("content", Json::array()))
-            if (c.value("type", "") == "text") return c.value("text", "");
+            if (c.value("type", "") == "text") return token::plainText(c.value("text", ""));
         return "";
+    };
+    // Names that came over the network never move the cursor or start a line.
+    auto textOf = [](const Json& e, const char* key) { return token::plainText(e.value(key, "")); };
+    auto requesterOf = [&](const Json& e) {
+        return token::displayName(textOf(e, "requestedBy"), e.value("requestedVia", ""));
     };
 
     Json all = load();
@@ -8761,11 +8949,11 @@ int cmdApprovals(const std::vector<std::string>& args) {
             string st = e.value("status", "");
             string tail = st == "pending"
                 ? "expires " + fmtAge(e.value("expires", (int64_t)0) - now)
-                : st + (e.contains("decidedBy") ? " by " + e["decidedBy"].get<string>() : "");
+                : st + (e.contains("decidedBy") ? " by " + textOf(e, "decidedBy") : "");
             printf("%-11s %-5s %-24s %-28s %-10s %s\n", id.c_str(),
                    fmtAge(now - e.value("created", (int64_t)0)).c_str(),
-                   e.value("app", "").c_str(), actionOf(e).c_str(),
-                   e.value("requestedBy", "").c_str(), tail.c_str());
+                   textOf(e, "app").c_str(), actionOf(e).c_str(), requesterOf(e).c_str(),
+                   tail.c_str());
         }
         return 0;
     }
@@ -8801,8 +8989,8 @@ int cmdApprovals(const std::vector<std::string>& args) {
                         {"by", "cli"}}.dump() << "\n";
         }
         cout << (verb == "approve" ? "approving " : "denying ") << id << ": "
-             << actionOf(entry) << " on " << entry.value("app", "")
-             << " (requested by " << entry.value("requestedBy", "") << ")" << endl;
+             << actionOf(entry) << " on " << textOf(entry, "app")
+             << " (requested by " << requesterOf(entry) << ")" << endl;
         // Wait for the running serve to pick the decision up and (on approve)
         // execute; the sweeper polls every 2s.
         for (int i = 0; i < 15; i++) {

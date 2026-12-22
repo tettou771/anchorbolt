@@ -20,10 +20,11 @@ namespace fs = std::filesystem;
 
 namespace fileutil {
 
-bool writeOwnerOnly(const fs::path& target, const string& data) {
+bool writeOwnerOnly(const fs::path& target, const string& data, bool dirOwner) {
     error_code ec;
     fs::create_directories(target.parent_path(), ec);
 #ifdef _WIN32
+    (void)dirOwner;
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;OW)", SDDL_REVISION_1,
                                                               &sd, nullptr))
@@ -49,12 +50,15 @@ bool writeOwnerOnly(const fs::path& target, const string& data) {
         done += n;
     }
     if (!CloseHandle(h)) ok = false;
-    if (ok) ok = MoveFileExW(tmp.wstring().c_str(), target.wstring().c_str(),
-                             MOVEFILE_REPLACE_EXISTING) != 0;
+    if (ok) ok = replaceFile(tmp, target);
     if (!ok) DeleteFileW(tmp.wstring().c_str());
     return ok;
 #else
-    return fileutil::writeAtomic(target, data);
+    if (!writeAtomic(target, data, true, dirOwner)) return false;
+    // Or a power loss may bring the old file back. When this fails the new file
+    // is in place all the same, so it is no failed write.
+    syncPath(target.parent_path(), true);
+    return true;
 #endif
 }
 
