@@ -45,7 +45,8 @@
   const KEY_ID_LEN = 16, PAIRING_HASH_BYTES = 20;
   const MIN_BROWSER_NONCE = 16, MAX_BROWSER_NONCE = 64;
 
-  const KIND = { log: 1, thumb: 2, screenshot: 3, heartbeat: 4, health: 5, event: 6, meta: 7, live: 8, 'member-key': 9 };
+  const KIND = { log: 1, thumb: 2, screenshot: 3, heartbeat: 4, health: 5, event: 6, meta: 7, live: 8 };
+  // 9 is reserved (see Kind in common/E2E.h): refused, and never another kind.
   const KIND_NAME = Object.fromEntries(Object.entries(KIND).map(([k, v]) => [v, k]));
   const EXPORT = { none: '', chunk: 'chunk-key', live: 'live-key' };
 
@@ -655,7 +656,7 @@
     const seeds = secretBody(bytes, SIGNING_TAG, SIG_ID, pinned.tenantId, 64);
     try {
       const sigKey = await sig.importSeeds(seeds.subarray(0, 32), seeds.subarray(32), pinned.sig);
-      return Object.freeze({ tenantId: pinned.tenantId, sigKey });
+      return Object.freeze({ tenantId: pinned.tenantId, sig: pinned.sig.slice(), sigKey });
     } finally { wipe(seeds); }
   }
 
@@ -821,34 +822,52 @@
     const s = await sig.sign(signingKey.sigKey, venueCertSigInput(c));
     return concat(encodeVenueCertBody(c), s);
   }
-  // minGeneration: the highest generation the caller has accepted for this
-  // app, or 1 when it has seen none; a lower certificate is an old one played
-  // back. Returns a frozen verified certificate {tenantId, appId, generation,
-  // venue: {kem, sig}} for open() / verifyEnvelope(), or null.
-  async function verifyVenueCert(bytes, tenant, minGeneration) {
-    const min = BigInt(minGeneration);   // throws when missing
+  // remembered: what the caller has kept for this app from the last
+  // certificate it accepted, {generation, venueKeyId} (the returned object has
+  // both), or NO_CERT_YET when it has never accepted one. A lower generation,
+  // or another venue key at the same one, is an old certificate played back.
+  // Anything else as `remembered` (missing, generation 0, no id) throws.
+  // Returns a frozen verified certificate {tenantId, appId, generation,
+  // venueKeyId, venue: {kem, sig}} for open() / verifyEnvelope(), or null.
+  // It works with this tenant key only: after a rotation, verify again.
+  const NO_CERT_YET = Symbol('no certificate accepted yet');
+  function rememberedCert(m) {
+    if (m === NO_CERT_YET) return null;
+    const generation = BigInt(m.generation);
+    if (generation < 1n) throw new Error('E2E: a remembered generation starts at 1');
+    need(m.venueKeyId, KEY_ID_LEN, 'a remembered venue key id');
+    return { generation, venueKeyId: m.venueKeyId.slice() };
+  }
+  async function verifyVenueCert(bytes, tenant, remembered) {
+    const last = rememberedCert(remembered);
     let c;
     try { c = decodeVenueCert(bytes); } catch { return null; }
     if (c.ver !== VERSION || c.sigId !== SIG_ID || c.tenantId !== tenant.tenantId) return null;
     if (!await sig.verify(tenant.sig, venueCertSigInput(c), c.sig)) return null;
-    if (c.generation < 1n || c.generation < min) return null;
+    const id = await venueKeyId(c.venue);
+    if (c.generation < 1n) return null;
+    if (last && (c.generation < last.generation || (c.generation === last.generation && !equal(id, last.venueKeyId)))) return null;
     try { await kem.checkPublic(c.venue.kem); } catch { return null; }
     const tenantKeyId = await keyId(tenant);
     const venue = () => Object.freeze({ kem: c.venue.kem.slice(), sig: c.venue.sig.slice() });
-    const view = Object.freeze({ tenantId: c.tenantId, appId: c.appId, generation: c.generation, venue: venue() });
+    const view = Object.freeze({ tenantId: c.tenantId, appId: c.appId, generation: c.generation, venueKeyId: id, venue: venue() });
     verifiedCerts.set(view, Object.freeze({ tenantId: c.tenantId, appId: c.appId, tenantKeyId, venue: venue() }));
     return view;
   }
 
   // --- rotation statement ---
 
-  const encodeRotationBody = (r) => concat(u8(r.ver ?? VERSION), beN(r.sigId ?? SIG_ID, 2), str16(r.tenantId),
-    beN(r.generation, 8), encodeKeys(r.newKem, r.newSig), beN(r.timeMs, 8));
+  const encodeRotationBody = (r) => {
+    need(r.fromHash, 32, 'a tenant key hash');
+    return concat(u8(r.ver ?? VERSION), beN(r.sigId ?? SIG_ID, 2), str16(r.tenantId), r.fromHash,
+      beN(r.generation, 8), encodeKeys(r.newKem, r.newSig), beN(r.timeMs, 8));
+  };
   const rotationSigInput = (r) => concat(utf8('anchorbolt/rotate/v1'), encodeRotationBody(r));
   function decodeRotation(b) {
     const rd = new Reader(b);
     const r = { ver: Number(rd.be(1)), sigId: Number(rd.be(2)) };
     r.tenantId = td.decode(rd.str16());
+    r.fromHash = rd.bytes(32);
     r.generation = rd.be(8);
     ({ kem: r.newKem, sig: r.newSig } = readKeys(rd));
     r.timeMs = BigInt.asIntN(64, rd.be(8));
@@ -856,21 +875,27 @@
     rd.done();
     return r;
   }
-  // r: {tenantId, generation, newKem, newSig, timeMs}; signed by the CURRENT
-  // signing key.
-  async function signRotation(r, signingKey) {
-    if (r.tenantId !== signingKey.tenantId) throw new Error('E2E: another tenant\'s signing key');
+  // r: {tenantId, generation, newKem, newSig, timeMs}; from: the tenant
+  // public keys being replaced (their full hash is signed too); signingKey:
+  // theirs.
+  async function signRotation(r, from, signingKey) {
+    if (r.tenantId !== from.tenantId || from.tenantId !== signingKey.tenantId || !equal(from.sig, signingKey.sig))
+      throw new Error('E2E: another tenant\'s signing key');
+    r = { ...r, fromHash: await tenantKeyHash(from) };
     const s = await sig.sign(signingKey.sigKey, rotationSigInput(r));
     return concat(encodeRotationBody(r), s);
   }
-  // Accept only a statement for this tenant, signed by its current signing
-  // key, whose generation is above currentGeneration and whose new KEM key is
-  // usable. Returns it, or null.
+  // Accept only a statement for this tenant that rotates from exactly
+  // `current` (not from an earlier key with the same signing key), is signed
+  // by its signing key, has a generation above currentGeneration (0 for a
+  // holder that does not know it) and a usable new KEM key. Returns it, or
+  // null.
   async function verifyRotation(bytes, current, currentGeneration) {
     const cur = BigInt(currentGeneration);
     let r;
     try { r = decodeRotation(bytes); } catch { return null; }
     if (r.ver !== VERSION || r.sigId !== SIG_ID || r.tenantId !== current.tenantId || r.generation <= cur) return null;
+    if (!equal(r.fromHash, await tenantKeyHash(current))) return null;
     if (!await sig.verify(current.sig, rotationSigInput(r), r.sig)) return null;
     try { await kem.checkPublic(r.newKem); } catch { return null; }
     return r;
@@ -890,7 +915,7 @@
     seal, open, verifyEnvelope,
     recordAad, recordNonce, recordSeal, recordOpen, importRecordKey, RecordSealer, RecordOpener,
     liveSetupSeal, liveSetupOpen,
-    signVenueCert, verifyVenueCert, decodeVenueCert, venueCertSigInput,
+    NO_CERT_YET, signVenueCert, verifyVenueCert, decodeVenueCert, venueCertSigInput,
     signRotation, verifyRotation, decodeRotation, rotationSigInput,
   };
   for (const v of Object.values(api)) {

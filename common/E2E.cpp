@@ -14,7 +14,6 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
-#include <sstream>
 
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -553,13 +552,12 @@ const char* kindName(Kind k) {
     case Kind::Event: return "event";
     case Kind::Meta: return "meta";
     case Kind::Live: return "live";
-    case Kind::MemberKey: return "member-key";
     }
     return nullptr;
 }
 
 optional<Kind> kindFromByte(uint8_t b) {
-    if (b < 1 || b > 9) return nullopt;
+    if (!kindName((Kind)b)) return nullopt;
     return (Kind)b;
 }
 
@@ -736,6 +734,16 @@ optional<VenueKey> venueKeyGenerate() {
     return VenueKey{*kem, *sig};
 }
 
+// Wipe every string value of a parsed JSON tree in place.
+static void wipeStrings(tc::Json& j) {
+    if (j.is_string()) {
+        auto& s = j.get_ref<string&>();
+        wipe(s.data(), s.size());
+    } else if (j.is_structured()) {
+        for (auto& child : j) wipeStrings(child);
+    }
+}
+
 fs::path venueKeyPath() { return datadir::stateBase() / "venue-key.json"; }
 
 optional<VenueKey> loadOrCreateVenueKey(const fs::path& file, string* err) {
@@ -765,11 +773,13 @@ optional<VenueKey> loadOrCreateVenueKey(const fs::path& file, string* err) {
         body += "\",\"ed25519Seed\":\"";
         secret(v->sig.edSeed);
         body += "\",\"pk\":\"" + base64url(v->sig.pk.data(), v->sig.pk.size()) + "\"}}\n";
-        bool ok = fileutil::writeOwnerOnly(file, body);
+        auto made = fileutil::createOwnerOnly(file, body);
         wipe(&body[0], body.size());
-        if (!ok) return fail("cannot write the venue key to " + file.string() +
-                             " (is the directory writable?)");
-        return v;
+        if (made == fileutil::Create::Failed)
+            return fail("cannot write the venue key to " + file.string() +
+                        " (is the directory writable, on a filesystem with hard links?)");
+        if (made == fileutil::Create::Created) return v;
+        // Another process was faster: drop this key and load that one.
     }
 #ifndef _WIN32
     struct stat st{};
@@ -784,27 +794,39 @@ optional<VenueKey> loadOrCreateVenueKey(const fs::path& file, string* err) {
                     "); run: chmod 600 '" + file.string() + "'");
     }
 #endif
-    string body;
-    {
-        ifstream in(file, ios::binary);
-        if (!in) return fail("cannot read " + file.string());
-        ostringstream ss;
-        ss << in.rdbuf();
-        body = ss.str();
-    }
     const string bad = "venue key " + file.string() +
                        " is damaged; remove it to make a new key (then pair this venue again)";
+    // Every copy of the text that this function makes is wiped: the stream is
+    // unbuffered and reads into one string of the final size, and the parsed
+    // strings are wiped in place. What cannot be reached is the JSON parser's
+    // own token buffer, which it frees without wiping.
+    string body;
+    {
+        ifstream in;
+        // libstdc++ takes this only before open(), MSVC only after.
+        in.rdbuf()->pubsetbuf(nullptr, 0);
+        in.open(file, ios::binary);
+        in.rdbuf()->pubsetbuf(nullptr, 0);
+        const uintmax_t size = fs::file_size(file, ec);
+        if (!in || ec) return fail("cannot read " + file.string());
+        if (size > 65536) return fail(bad);
+        body.assign((size_t)size, '\0');
+        in.read(body.data(), (streamsize)size);
+        if (in.gcount() != (streamsize)size) {
+            wipe(body.data(), body.size());
+            return fail("cannot read " + file.string());
+        }
+    }
     VenueKey v;
     bool ok = false;
+    tc::Json j;
     try {
-        tc::Json j = tc::Json::parse(body);
+        j = tc::Json::parse(body);
         auto field = [&](const char* group, const char* name, uint8_t* out, size_t len) {
             if (!j.contains(group) || !j[group].is_object() || !j[group].contains(name) ||
                 !j[group][name].is_string())
                 return false;
-            string s = j[group][name].get<string>();
-            auto d = base64urlDecode(s);
-            wipe(&s[0], s.size());
+            auto d = base64urlDecode(j[group][name].get_ref<const string&>());
             bool good = d && d->size() == len;
             if (good) memcpy(out, d->data(), len);
             if (d) wipe(*d);
@@ -833,7 +855,8 @@ optional<VenueKey> loadOrCreateVenueKey(const fs::path& file, string* err) {
     } catch (...) {
         ok = false;
     }
-    wipe(&body[0], body.size());
+    wipeStrings(j);
+    wipe(body.data(), body.size());
     if (!ok) return fail(bad);
     return v;
 }
@@ -1065,14 +1088,37 @@ Bytes signVenueCert(VenueCert c, const TenantSigningKey& key) {
     return encodeVenueCert(c);
 }
 
+RememberedCert RememberedCert::none() {
+    RememberedCert r;
+    r.none_ = true;
+    return r;
+}
+
+RememberedCert RememberedCert::of(uint64_t generation, const Bytes& venueKeyId) {
+    RememberedCert r;
+    r.generation_ = generation;
+    r.venueKeyId_ = venueKeyId;
+    return r;
+}
+
+bool RememberedCert::allows(uint64_t generation, const Bytes& venueKeyId) const {
+    if (generation == 0) return false;
+    if (none_) return true;
+    // An uninitialised or damaged memory allows nothing.
+    if (generation_ == 0 || venueKeyId_.size() != kKeyIdLen) return false;
+    return generation > generation_ ||
+           (generation == generation_ && ctEqual(venueKeyId, venueKeyId_));
+}
+
 optional<VerifiedVenue> verifyVenueCert(const Bytes& cert, const TenantPublic& tenant,
-                                        uint64_t minGeneration) {
+                                        const RememberedCert& remembered) {
     auto c = decodeVenueCert(cert);
     if (!c || c->ver != kVersion || c->sigId != kSigMldsa44Ed25519 ||
-        c->tenantId != tenant.tenantId || c->generation == 0 || c->generation < minGeneration)
+        c->tenantId != tenant.tenantId)
         return nullopt;
-    Bytes kid = keyId(tenant);
-    if (kid.size() != kKeyIdLen) return nullopt;
+    Bytes kid = keyId(tenant), vkid = venueKeyId(c->venue);
+    if (kid.size() != kKeyIdLen || vkid.size() != kKeyIdLen) return nullopt;
+    if (!remembered.allows(c->generation, vkid)) return nullopt;
     Bytes in = venueCertSigInput(*c);
     if (in.empty() || !sigVerify(tenant.sig, in, c->sig)) return nullopt;
     if (!kemPublicValid(c->venue.kem)) return nullopt;
@@ -1081,6 +1127,7 @@ optional<VerifiedVenue> verifyVenueCert(const Bytes& cert, const TenantPublic& t
     v.appId_ = c->appId;
     v.generation_ = c->generation;
     v.venue_ = c->venue;
+    v.venueKeyId_ = vkid;
     v.tenantKeyId_ = kid;
     return v;
 }
@@ -1092,6 +1139,7 @@ static bool encodeRotationBody(const Rotation& r, Bytes& out) {
     putU8(out, r.ver);
     putBE(out, r.sigId, 2);
     if (!putStr16(out, r.tenantId)) return false;
+    put(out, r.fromHash.data(), r.fromHash.size());
     putBE(out, r.generation, 8);
     putKeys(out, r.newKem, r.newSig);
     putBE(out, (uint64_t)r.timeMs, 8);
@@ -1111,6 +1159,7 @@ optional<Rotation> decodeRotation(const Bytes& b) {
     r.ver = (uint8_t)rd.be(1);
     r.sigId = (uint16_t)rd.be(2);
     Bytes t = rd.str16();
+    rd.raw(r.fromHash.data(), r.fromHash.size());
     r.generation = rd.be(8);
     bool suites = readKeys(rd, r.newKem, r.newSig);
     r.timeMs = (int64_t)rd.be(8);
@@ -1126,10 +1175,14 @@ Bytes rotationSigInput(const Rotation& r) {
     return m;
 }
 
-Bytes signRotation(Rotation r, const TenantSigningKey& current) {
-    if (r.tenantId != current.tenantId) return {};
+Bytes signRotation(Rotation r, const TenantPublic& from, const TenantSigningKey& key) {
+    if (r.tenantId != from.tenantId || from.tenantId != key.tenantId || from.sig != key.key.pk)
+        return {};
+    auto h = tenantKeyHash(from);
+    if (!h) return {};
+    r.fromHash = *h;
     Bytes in = rotationSigInput(r);
-    if (in.empty() || !sigSign(current.key, in, r.sig)) return {};
+    if (in.empty() || !sigSign(key.key, in, r.sig)) return {};
     return encodeRotation(r);
 }
 
@@ -1139,6 +1192,10 @@ optional<Rotation> verifyRotation(const Bytes& stmt, const TenantPublic& current
     if (!r || r->ver != kVersion || r->sigId != kSigMldsa44Ed25519 ||
         r->tenantId != current.tenantId || r->generation <= currentGeneration)
         return nullopt;
+    // It must rotate from exactly the key held now, not from an earlier one
+    // with the same signing key.
+    auto h = tenantKeyHash(current);
+    if (!h || !ctEqual(r->fromHash.data(), h->data(), h->size())) return nullopt;
     Bytes in = rotationSigInput(*r);
     if (in.empty() || !sigVerify(current.sig, in, r->sig)) return nullopt;
     if (!kemPublicValid(r->newKem)) return nullopt;

@@ -13,19 +13,15 @@
 
 namespace fileutil {
 
-// Write a file atomically: the data goes to a temp file in the same directory
-// (created owner-only on POSIX), is flushed and closed, then renamed over the
-// target. A crash or a full disk leaves either the old file or the new one,
-// never a truncated mix. Returns false on any failure (the old file is left
-// as it was). With sync false the temp file is not fsynced: cheaper, but
-// after a power loss the target may hold the old data, the new data, or
-// (depending on the filesystem) nothing; only for copies that can be rebuilt.
-inline bool writeAtomic(const std::filesystem::path& target, const std::string& data,
-                        bool sync = true) {
+// The first half of writeAtomic: the data in a new temp file next to target
+// (created owner-only on POSIX), flushed and closed. The caller moves tmp into
+// place or removes it. False, and no file left, on any failure.
+inline bool writeTemp(const std::filesystem::path& target, const std::string& data, bool sync,
+                      std::filesystem::path& tmp) {
     namespace fs = std::filesystem;
     static thread_local std::mt19937_64 rng{std::random_device{}()};
     std::error_code ec;
-    fs::path tmp = target;
+    tmp = target;
     tmp += ".tmp" + std::to_string(rng() % 100000000ULL);
 #ifdef _WIN32
     {
@@ -50,8 +46,23 @@ inline bool writeAtomic(const std::filesystem::path& target, const std::string& 
     if (::close(fd) != 0) ok = false;
     if (!ok) { fs::remove(tmp, ec); return false; }
 #endif
-    fs::rename(tmp, target, ec);
-    if (ec) { fs::remove(tmp, ec); return false; }
+    return true;
+}
+
+// Write a file atomically: the data goes to a temp file in the same directory
+// (created owner-only on POSIX), is flushed and closed, then renamed over the
+// target. A crash or a full disk leaves either the old file or the new one,
+// never a truncated mix. Returns false on any failure (the old file is left
+// as it was). With sync false the temp file is not fsynced: cheaper, but
+// after a power loss the target may hold the old data, the new data, or
+// (depending on the filesystem) nothing; only for copies that can be rebuilt.
+inline bool writeAtomic(const std::filesystem::path& target, const std::string& data,
+                        bool sync = true) {
+    std::error_code ec;
+    std::filesystem::path tmp;
+    if (!writeTemp(target, data, sync, tmp)) return false;
+    std::filesystem::rename(tmp, target, ec);
+    if (ec) { std::filesystem::remove(tmp, ec); return false; }
     return true;
 }
 
@@ -127,5 +138,13 @@ inline bool syncPath(const std::filesystem::path& p, bool dir = false) {
 // of 0600; nothing is inherited from the directory). Creates the parent
 // directory. Defined in FileUtil.cpp (it needs <windows.h>).
 bool writeOwnerOnly(const std::filesystem::path& target, const std::string& data);
+
+// Like writeOwnerOnly, but only when target does not exist yet, decided by
+// the filesystem in one step: of several processes that create the same file
+// at once exactly one gets Created, and the file is complete from the moment
+// it appears. Never replaces anything. POSIX needs a filesystem with hard
+// links (link(2)); without them this is Failed.
+enum class Create { Created, Exists, Failed };
+Create createOwnerOnly(const std::filesystem::path& target, const std::string& data);
 
 } // namespace fileutil

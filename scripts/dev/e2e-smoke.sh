@@ -11,8 +11,11 @@
 #        e2e-vectors.json        our own, of the suite as a whole
 #      and RFC 8032 Ed25519, the low-order X25519 points, the layouts, and
 #      what must fail: changed and cut envelopes, one valid half of a
-#      signature, a swapped public key, an old certificate generation, the
-#      classical suite, wrong keys, a venue key file others can read
+#      signature, a swapped public key, an old certificate generation or
+#      another venue key at the same one, a rotation from an earlier key,
+#      the classical suite, wrong keys, a venue key file others can read.
+#      Then several processes create one venue key file at once: all must
+#      print the same key id
 #   b. the SHA-256 of server/dashboard/noble-pqc.js
 #   c. headless Chrome with server/dashboard/e2e.js: the same files, then C++
 #      seals and the browser opens, and the browser seals (and signs a venue
@@ -86,6 +89,27 @@ for B in "$BIN" "$SBIN"; do
         fail=1
     fi
 done
+
+echo "== a. concurrent venue key creation (8 processes, 20 rounds)"
+same=0
+for i in $(seq 20); do
+    D=$T/race/$i
+    mkdir -p "$D"
+    pids=()
+    for n in 1 2 3 4 5 6 7 8; do
+        "$BIN" e2e-selftest venue-key "$D/venue-key.json" > "$D/out.$n" 2>&1 &
+        pids+=($!)
+    done
+    ok=1
+    for p in "${pids[@]}"; do wait "$p" || ok=0; done
+    "$BIN" e2e-selftest venue-key "$D/venue-key.json" > "$D/out.last" 2>&1 || ok=0
+    [ "$(cat "$D"/out.* | sort -u | wc -l)" -eq 1 ] || ok=0
+    # Only the key file is left, no temp file.
+    [ "$(ls -A "$D" | grep -vc '^out\.')" -eq 1 ] || ok=0
+    if [ $ok = 1 ]; then same=$((same + 1)); else cat "$D"/out.*; fi
+done
+echo "$same of 20 rounds: one key for all"
+[ $same = 20 ] || { echo "FAIL: concurrent venue key creation"; fail=1; }
 
 echo "== b. the vendored bundle"
 if command -v sha256sum >/dev/null 2>&1; then SHA=(sha256sum); else SHA=(shasum -a 256); fi   # macOS

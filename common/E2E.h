@@ -103,15 +103,26 @@
 // venue can never pass its data off as another app's. Callers find the
 // certificate by the app (app -> its certificate), never by the envelope's
 // venue_key_id. The generation starts at 1 and grows each time the app gets
-// another certificate; the verifier passes the lowest one it still accepts
-// (the highest it has seen for that app), so an old certificate cannot be
-// played back.
+// another certificate. The verifier remembers, per app, the highest
+// generation it has accepted and that certificate's venue key id
+// (RememberedCert): a lower generation, or another key at the same one, is
+// refused, so an old certificate cannot be played back.
+// A certificate stays valid while the tenant's signing key is unchanged. When
+// only the decryption key is replaced, nothing is re-issued, but the same
+// bytes must be verified again under the new tenant public key: open()
+// refuses a VerifiedVenue made under the old one. When the signing key is
+// replaced every certificate is re-issued, and each app's generation
+// continues from its last value. It never restarts at 1, or readers that
+// remember the earlier one refuse the new certificate.
 //
 // Rotation statement (new tenant keys, signed by the current signing key):
-//   u8 ver(1) | u16 sig_id | str16 tenant_id | u64 generation
+//   u8 ver(1) | u16 sig_id | str16 tenant_id | 32 from_hash | u64 generation
 //   | keys (the tenant's new ones) | i64 time_ms | sig
-//   sig over "anchorbolt/rotate/v1" | every byte before sig. Accepted only
-//   when generation is above the one the verifier holds.
+//   sig over "anchorbolt/rotate/v1" | every byte before sig. from_hash is the
+//   full tenant key hash of the key it replaces. Accepted only by a holder of
+//   exactly that key, and only when generation is above the one it holds. So
+//   the decryption key can be replaced on its own: a statement of an earlier
+//   step, signed by the same signing key, takes nobody back.
 //
 // Live stream setup: an envelope of kind Live whose plaintext is
 //   u8 ver(1) | u8 len | browser nonce (16-64 bytes)
@@ -260,7 +271,9 @@ enum class Kind : uint8_t {
     Event = 6,       // event bodies (alerts included)
     Meta = 7,        // app name and descriptions
     Live = 8,        // live stream setup
-    MemberKey = 9,   // tenant decryption key wrapped for a member or device
+    // 9 is reserved (the tenant decryption key wrapped for a member or
+    // device): it needs a format of its own, as an Envelope is always signed
+    // by a venue. Refused everywhere until then; never use it for another kind.
 };
 // "log", "thumb", ... ; nullptr for a value outside the enum.
 const char* kindName(Kind k);
@@ -342,6 +355,28 @@ struct VenuePublic {
 VenuePublic venuePublic(const VenueKey& v);
 Bytes venueKeyId(const VenuePublic& v);   // 16 bytes, empty on failure
 
+class VerifiedVenue;
+
+// What a reader has to remember of one app's certificate between runs: the
+// highest generation it accepted and the venue key id at that generation.
+// verifyVenueCert() cannot be called without one. There is no default: a
+// reader that has never accepted a certificate for the app says none().
+class RememberedCert {
+public:
+    static RememberedCert none();
+    // From storage. Generation 0 or an id that is not 16 bytes (never
+    // written, damaged) makes a memory under which every certificate is
+    // refused.
+    static RememberedCert of(uint64_t generation, const Bytes& venueKeyId);
+    // A higher generation, or the same one with the same venue key.
+    bool allows(uint64_t generation, const Bytes& venueKeyId) const;
+private:
+    RememberedCert() = default;
+    bool none_ = false;
+    uint64_t generation_ = 0;
+    Bytes venueKeyId_;
+};
+
 // A venue certificate that verified under a tenant key. Only
 // verifyVenueCert() makes one, so open() and verifyEnvelope() cannot be
 // handed an unchecked venue key.
@@ -351,16 +386,19 @@ public:
     const std::string& appId() const { return appId_; }
     uint64_t generation() const { return generation_; }
     const VenuePublic& venue() const { return venue_; }
+    const Bytes& venueKeyId() const { return venueKeyId_; }
+    // What to store and pass for this app's next certificate.
+    RememberedCert remembered() const { return RememberedCert::of(generation_, venueKeyId_); }
     const Bytes& tenantKeyId() const { return tenantKeyId_; }   // the key that signed it
 private:
     VerifiedVenue() = default;
     std::string tenantId_, appId_;
     uint64_t generation_ = 0;
     VenuePublic venue_;
-    Bytes tenantKeyId_;
+    Bytes venueKeyId_, tenantKeyId_;
     friend std::optional<VerifiedVenue> verifyVenueCert(const Bytes& cert,
                                                         const TenantPublic& tenant,
-                                                        uint64_t minGeneration);
+                                                        const RememberedCert& remembered);
 };
 std::optional<VenueKey> venueKeyGenerate();
 
@@ -369,7 +407,8 @@ std::filesystem::path venueKeyPath();
 // Load the venue key from `file`, or create it (owner-only) when the file
 // does not exist. A file that exists but is unreadable, malformed, does not
 // match its own public keys, or (POSIX) can be read by other users is an
-// error, never silently replaced: err says what to do.
+// error, never silently replaced: err says what to do. When several processes
+// create it at once, all of them return the key of the one that was first.
 std::optional<VenueKey> loadOrCreateVenueKey(const std::filesystem::path& file, std::string* err);
 
 // What a sealed envelope may also hand back: a key exported from its HPKE
@@ -451,12 +490,12 @@ Bytes venueCertSigInput(const VenueCert& c);
 // Sign with the tenant's signing key; returns the encoded certificate. Empty
 // when the key is another tenant's or the generation is 0.
 Bytes signVenueCert(VenueCert c, const TenantSigningKey& key);
-// Decode, then check version, suite, tenant id, the tenant signature, that
-// the generation is not below minGeneration (at least 1), and that the
-// venue's KEM key is well-formed. minGeneration: the highest generation the
-// caller has accepted for this app, or 1 when it has seen none.
+// Decode, then check version, suite, tenant id, that `remembered` (what the
+// caller has kept for this app) allows its generation and venue key, the
+// tenant signature, and that the venue's KEM key is well-formed. Generation 0
+// is always refused.
 std::optional<VerifiedVenue> verifyVenueCert(const Bytes& cert, const TenantPublic& tenant,
-                                             uint64_t minGeneration);
+                                             const RememberedCert& remembered);
 
 // --- rotation statement ---
 
@@ -464,6 +503,7 @@ struct Rotation {
     uint8_t ver = kVersion;
     uint16_t sigId = kSigMldsa44Ed25519;
     std::string tenantId;
+    Key32 fromHash{};   // tenantKeyHash() of the key it replaces; signRotation() sets it
     uint64_t generation = 0;
     KemPublic newKem{};
     SigPublic newSig{};
@@ -473,11 +513,13 @@ struct Rotation {
 Bytes encodeRotation(const Rotation& r);
 std::optional<Rotation> decodeRotation(const Bytes& b);
 Bytes rotationSigInput(const Rotation& r);
-// Sign with the CURRENT signing key; returns the encoded statement.
-Bytes signRotation(Rotation r, const TenantSigningKey& current);
-// Accept only a statement for this tenant, signed by its current signing key,
-// whose generation is above currentGeneration and whose new KEM key is
-// well-formed.
+// from: the tenant keys being replaced; key: their signing key. Returns the
+// encoded statement, or empty when the two do not belong together.
+Bytes signRotation(Rotation r, const TenantPublic& from, const TenantSigningKey& key);
+// Accept only a statement for this tenant that rotates from exactly
+// `current`, is signed by its signing key, has a generation above
+// currentGeneration (0 for a holder that does not know it) and a well-formed
+// new KEM key.
 std::optional<Rotation> verifyRotation(const Bytes& stmt, const TenantPublic& current,
                                        uint64_t currentGeneration);
 
