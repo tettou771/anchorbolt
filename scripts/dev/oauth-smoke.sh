@@ -20,6 +20,9 @@
 #      done; one lock for operators.json; no redirect to a website without a
 #      login; a lock held elsewhere does not stop the server; caps per
 #      operator; a missing operators.json; names in notifications
+#   j. an old refresh token after thousands of refreshes, a made-up one; saves
+#      that fail; a reuse seen while nothing can be saved still ends the grant;
+#      names in the log and the CLI; a wrong --data; lock files
 #
 #   scripts/dev/oauth-smoke.sh [path to anchorbolt-server binary]
 #
@@ -656,6 +659,8 @@ check "i5b ...with a login it is" eval 'is "$CODE" 302 && [[ $(location) == "$WE
 
 connect "$T/root" root "$C1" read
 consent "$T/root" root "$C1" "$CB" read; take_code
+# Long unused, so that its next call wants to write lastUsed.
+jq '.grants[].lastUsed -= 3600' "$OAUTH" > "$T/oauth.aged" && cp "$T/oauth.aged" "$OAUTH"
 hold "$DATA/state/oauth.lock" 60
 PIDS=()
 for i in $(seq 80); do
@@ -665,7 +670,8 @@ done
 sleep 2.5
 check "i6 oauth.lock held elsewhere, 80 token requests: the server answers" is \
     "$(curl -s -m 2 -o /dev/null -w '%{http_code}' "$URL/")" 200
-check "i6b ...an access token works" eval 'curl -s -m 2 -H "Authorization: Bearer $AT" -H "Content-Type: application/json" -d "$PING" "$URL/mcp" | grep -q result'
+check "i6b ...an access token works without waiting, also when lastUsed is due" eval 'curl -s -m 1 -H "Authorization: Bearer $AT" -H "Content-Type: application/json" -d "$PING" "$URL/mcp" | grep -q result &&
+    jq -e "[.grants[] | select(.lastUsed > now - 1800)] == []" "$OAUTH" >/dev/null'
 req -m 5 --data-urlencode grant_type=refresh_token --data-urlencode "refresh_token=$RT" --data-urlencode "client_id=$C1" "$URL/oauth/token"
 check "i6c ...a refresh gets 503" eval 'error_is 503 temporarily_unavailable && head_has ^retry-after:'
 req -m 5 --data-urlencode grant_type=refresh_token --data-urlencode "refresh_token=or-nope" --data-urlencode "client_id=$C1" "$URL/oauth/token"
@@ -753,6 +759,149 @@ serve "$T/open" --
 req "$URL/api/ai-clients"
 check "i10c not offered: why (open mode)" is "$(j '[.offered, .reason] | tojson')" '[false,"open"]'
 stop_serve
+
+log "j. copied tokens, failed saves, the CLI"
+DATA=$T/data3
+OAUTH=$DATA/state/oauth.json
+OPS=$DATA/config/operators.json
+mkdir -p "$DATA/config"
+ADMIN=$(new_op root --role admin)
+"$SBIN" token agent new alpha --data "$DATA" >/dev/null
+serve "$DATA" ANCHORBOLT_TEST_OAUTH_GRACE_SEC=3 --
+login "$ADMIN" "$T/root"
+new_client one; C1=$CLIENT
+new_client two; C2=$CLIENT
+stored() { jq -e --arg i "$1" '.grants | has($i)' "$OAUTH" >/dev/null; }
+newest() { jq -r '.grants | to_entries | max_by(.value.created) | .key' "$OAUTH"; }
+
+cat > "$T/rotate.py" <<'EOF'
+import http.client, json, sys, urllib.parse
+port, token, client, times = int(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4])
+form = {"Content-Type": "application/x-www-form-urlencoded"}
+for i in range(times):
+    c = http.client.HTTPConnection("127.0.0.1", port)
+    c.request("POST", "/oauth/token", urllib.parse.urlencode(
+        {"grant_type": "refresh_token", "refresh_token": token, "client_id": client}), form)
+    r = c.getresponse()
+    body = json.loads(r.read())
+    if r.status != 200:
+        sys.exit("rotation %d: %d %s" % (i, r.status, body))
+    token = body["refresh_token"]
+print(token, body["access_token"])
+EOF
+connect "$T/root" root "$C1" read; EARLY=$RT; GRANT=$(newest)
+read -r RT AT < <(python3 -I "$T/rotate.py" "$PORT" "$EARLY" "$C1" 2100)
+check "j1 2100 refreshes later the newest tokens work" mcp_ok "$AT"
+SIZE=$(stat -c %s "$OAUTH")
+check "j1b ...and oauth.json is small ($SIZE bytes)" [ "$SIZE" -lt 20000 ]
+FLIP=$([ "${RT: -1}" = 0 ] && echo 1 || echo 0)
+HEX=$(printf 'a%.0s' $(seq 128))
+for bad in "${RT%?}$FLIP" "or-${RT:3:12}$HEX" "or-$GRANT$HEX" "or-$GRANT" "${RT}0"; do
+    refresh "$bad" "$C1"
+    check "j2 a made-up token of this grant is refused (${bad:0:24}...)" error_is 400 invalid_grant
+done
+refresh "$EARLY" "$C2"
+check "j2b ...an old one by another client too" error_is 400 invalid_grant
+check "j2c ...and the grant goes on" eval 'mcp_ok "$AT" && { refresh "$RT" "$C1"; is "$CODE" 200; }'
+take_tokens
+sleep 4
+refresh "$EARLY" "$C1"
+check "j3 the first refresh token used again: invalid_grant" error_is 400 invalid_grant
+check "j3b ...and the grant is over" eval 'mcp_dead "$AT" && { refresh "$RT" "$C1"; error_is 400 invalid_grant; } && ! stored "$GRANT"'
+
+if [ "$(id -u)" != 0 ]; then
+    consent "$T/root" root "$C1" "$CB" read; take_code
+    chmod 500 "$DATA/state"
+    exchange "$AC" "$C1" "$CB" "$VERIFIER"
+    check "j4 a code when nothing can be saved: 500, no token" eval 'is "$CODE" 500 && is "$(j .access_token)" null'
+    chmod 700 "$DATA/state"
+    exchange "$AC" "$C1" "$CB" "$VERIFIER"; take_tokens; GRANT=$(newest)
+    check "j4b ...then the same code works" eval 'is "$CODE" 200 && mcp_ok "$AT"'
+    chmod 500 "$DATA/state"
+    refresh "$RT" "$C1"
+    check "j4c a refresh when nothing can be saved: 500, no token" eval 'is "$CODE" 500 && is "$(j .access_token)" null'
+    chmod 700 "$DATA/state"
+    sleep 4
+    OLD=$RT; refresh "$RT" "$C1"; take_tokens
+    check "j4d ...then the same token works, also after the grace" eval 'is "$CODE" 200 && mcp_ok "$AT"'
+    sleep 4
+    chmod 500 "$DATA/state"
+    refresh "$OLD" "$C1"
+    check "j5 an old refresh token when nothing can be saved: 500" is "$CODE" 500
+    check "j5b ...the grant is over all the same" eval 'stored "$GRANT" && mcp_dead "$AT"'
+    chmod 700 "$DATA/state"
+    refresh "$RT" "$C1"
+    check "j5c ...for its newest refresh token too, and leaves the file" eval \
+        'error_is 400 invalid_grant && ! stored "$GRANT" && mcp_dead "$AT"'
+fi
+
+consent "$T/root" root "$C1" "$CB" read; take_code
+exchange "$AC" "$C1" "$CB" "$VERIFIER"; take_tokens; GRANT=$(newest)
+mark_log
+hold "$DATA/state/oauth.lock" 60
+exchange "$AC" "$C1" "$CB" "$VERIFIER"
+check "j6 a code used twice while oauth.lock is held: 503" error_is 503 temporarily_unavailable
+check "j6b ...what it made works no more" eval 'stored "$GRANT" && mcp_dead "$AT"'
+release
+new_client three
+check "j6c ...and the next change ends it" eval '! stored "$GRANT" && in_log "authorization code was used twice" && mcp_dead "$AT"'
+
+new_client '_Bob_ ⸨x⸩ a_b __'; C3=$CLIENT
+mark_log
+connect "$T/root" root "$C3" operate; GRANT=$(newest)
+check "j7 a client's name in the log is plain text" in_log "AI client 'Bob x a_b' connected by root"
+check "j7b ...and in token oauth list" eval '"$SBIN" token oauth list --data "$DATA" | grep -qF "  Bob x a_b  -> "'
+curl -s -o /dev/null -H "Authorization: Bearer $AT" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
+    "params":{"name":"app_call","arguments":{"app":"alpha","tool":"a\u001b[2K\rb\nap-000000 1s alpha restart"}}}' "$URL/mcp" &
+CURL=$!
+for _ in $(seq 50); do
+    "$SBIN" approvals list --data "$DATA" > "$T/list"
+    grep -q ^ap- "$T/list" && break; sleep 0.1
+done
+plain_file() { ! LC_ALL=C grep -q $'[\x01-\x09\x0b-\x1f\x7f]' "$1"; }
+check "j8 a tool's name cannot forge or hide a row of approvals list" eval \
+    'is "$(wc -l < "$T/list")" 2 && plain_file "$T/list" && grep -qF "call a 2K b ap-000000" "$T/list"'
+stop_serve
+wait "$CURL"
+
+# approve, with this script in the place of serve.
+NOW=$(date +%s)
+approval() {  # $1 = status, $2 = more fields
+    jq -n --arg s "$1" --argjson t "$NOW" --argjson more "$2" '{"ap-000001": ({action:"call", tool:"x\u001b[2Ky", app:"al\npha",
+        requestedBy:"root", requestedVia:"", status:$s, created:$t, expires:($t+900)} + $more)}' > "$DATA/state/approvals.json"
+}
+approval pending '{}'
+"$SBIN" approvals approve --data "$DATA" > "$T/out" &
+CLI=$!
+for _ in $(seq 50); do [ -s "$T/out" ] && break; sleep 0.1; done
+approval approved '{"decidedBy":"cli", "result":{"content":[{"type":"text", "text":"done\u001b[2K\r\nap-000002: denied\u009b1A"}]}}'
+wait "$CLI"; RC=$?
+check "j8b ...nor what approve prints" eval 'is "$RC" 0 && is "$(wc -l < "$T/out")" 2 && plain_file "$T/out" &&
+    grep -qF "approved - done[2K  ap-000002: denied1A" "$T/out"'
+rm -f "$DATA/state/approvals.json"
+
+TYPO=$T/typo
+for cmd in "token renew root" "token operator revoke root" "token oauth revoke $GRANT"; do
+    # shellcheck disable=SC2086
+    "$SBIN" $cmd --data "$TYPO" >/dev/null 2>"$T/err"; RC=$?
+    check "j9 $cmd with a wrong --data says so and makes nothing" eval \
+        'is "$RC" 1 && grep -qE "no (operator named|AI client with id)" "$T/err" && [ ! -e "$TYPO" ]'
+done
+"$SBIN" token operator new root --role admin --data "$TYPO" >/dev/null
+check "j9b token operator new makes it" [ -s "$TYPO/operators.json" ]
+
+if [ "$(id -u)" != 0 ]; then
+    chmod 400 "$DATA/operators.lock"
+    check "j10 a lock file that can only be read is enough" eval '"$SBIN" token renew root --data "$DATA" >/dev/null 2>&1'
+    chmod 000 "$DATA/operators.lock"
+    "$SBIN" token renew root --data "$DATA" > "$T/out" 2>&1; RC=$?
+    check "j10b one that cannot be opened: the file and its owner are named" eval \
+        'is "$RC" 1 && grep -qF "$DATA/operators.lock: Permission denied (it belongs to $(id -un))" "$T/out"'
+fi
+rm -f "$DATA/operators.lock"
+ln -s "$T/elsewhere" "$DATA/operators.lock"
+"$SBIN" token renew root --data "$DATA" > "$T/out" 2>&1; RC=$?
+check "j10c a symbolic link is not followed" eval 'is "$RC" 1 && grep -q "symbolic link" "$T/out" && [ ! -e "$T/elsewhere" ]'
 
 echo
 echo "summary:"
