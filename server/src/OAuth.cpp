@@ -755,7 +755,7 @@ string consentBody(const AuthRequest& r, const optional<token::Operator>& op) {
             ? "<p class=\"note warn\">This server runs with --auto-approve: restarts, reboots and calls that "
               "change something run at once, without anyone's approval.</p>\n"
             : "<p class=\"note\">Restarts, reboots and calls that change something still wait for approval "
-              "by a person other than you.</p>\n";
+              "on the dashboard, by you or another operator.</p>\n";
     } else if (!canOperate) {
         b += "<p class=\"note\">Your role is viewer, so it can only read.</p>\n";
     }

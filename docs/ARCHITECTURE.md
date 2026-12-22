@@ -1327,10 +1327,11 @@ pointer is per-user: run the CLI as the same user as the serve process.
 `serve --auto-approve` restores direct execution (e.g. a trusted LAN where the
 20 s wait is not worth it).
 
-An approval is decided by someone other than whoever requested it: a request
-made through `/mcp` with operator `bob`'s token, or by an AI client `bob`
-connected, cannot be approved by `bob`'s dashboard session (use another operator, or `anchorbolt-server approvals` on the
-server machine). Dashboard commands and approval decisions need a signed-in
+A request made through `/mcp` with operator `bob`'s token cannot be approved by
+`bob`'s dashboard session, because that token can sign in to the dashboard too
+(use another operator, or `anchorbolt-server approvals` on the server machine).
+A request from an AI client `bob` connected over OAuth can be: the client's
+token works on `/mcp` only, so the client cannot decide it itself. Dashboard commands and approval decisions need a signed-in
 session (`os-...`); logging in with an operator token exchanges it for one, so
 the cookie never carries the token itself. Sessions last 30 days (the cookie's
 lifetime) and `/api/logout` ends the session on the server.

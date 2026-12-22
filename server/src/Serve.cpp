@@ -326,7 +326,6 @@ struct Approval {
     string  decidedBy;
     Json    result;          // MCP-shaped execution result (set on approval)
     string  requestedVia;    // the AI client asking for them (OAuth), else empty
-    // For display only: who may decide is checked against requestedBy.
     string requester() const { return token::displayName(requestedBy, requestedVia); }
 };
 map<string, Approval> g_approvals;   // id ("ap-xxxxxx") -> entry
@@ -2743,7 +2742,10 @@ bool decideApproval(const fs::path& dataDir, const string& id, bool approve,
         if (it == g_approvals.end()) { *err = "unknown approval id"; return false; }
         auto& a = it->second;
         if (a.status != "pending") { *err = "already " + a.status; return false; }
-        if (by == a.requestedBy) {
+        // An operator token can also sign in to the dashboard, so its requests
+        // need someone else. An AI client's token (OAuth, requestedVia) works
+        // on /mcp only and can never decide, so the operator who connected it may.
+        if (by == a.requestedBy && a.requestedVia.empty()) {
             *err = "must be decided by someone other than the requester";
             return false;
         }

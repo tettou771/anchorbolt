@@ -382,9 +382,19 @@ done
 req -b "$T/root" "$URL/api/approvals"
 check "e12 ...which is still pending" is "$(j '.[0].status')" pending
 req -b "$T/alice" -H 'Content-Type: application/json' -d "$(jq -n --arg i "$AP" '{id:$i, approve:true}')" "$URL/api/approvals/decide"
-check "e13 nor can the operator who connected it (the requester)" body_has "someone other than the requester"
+check "e13 the operator who connected it can" is "$CODE" 200
+wait "$CURL"
+req -b "$T/root" "$URL/api/approvals"
+check "e14 ...and it is approved by them" is "$(j '.[] | select(.id == "'"$AP"'") | [.status, .decidedBy] | tojson')" '["approved","alice"]'
+curl -s -o "$T/restart2" -H "Authorization: Bearer $OPER" -H 'Content-Type: application/json' -d "$RESTART" "$URL/mcp" &
+CURL=$!
+sleep 1
+req -b "$T/root" "$URL/api/approvals"
+AP=$(j '.[] | select(.status == "pending") | .id')
+req -b "$T/alice" -H 'Content-Type: application/json' -d "$(jq -n --arg i "$AP" '{id:$i, approve:true}')" "$URL/api/approvals/decide"
+check "e14b a request made with their operator token they cannot" body_has "someone other than the requester"
 req -b "$T/root" -H 'Content-Type: application/json' -d "$(jq -n --arg i "$AP" '{id:$i, approve:false}')" "$URL/api/approvals/decide"
-check "e14 someone else can" is "$CODE" 200
+check "e14c ...someone else can" is "$CODE" 200
 wait "$CURL"
 role() { jq --arg r "$1" '.alice.role = $r' "$OPS" > "$T/ops.json" && cp "$T/ops.json" "$OPS"; }
 role viewer
