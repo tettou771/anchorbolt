@@ -3292,10 +3292,12 @@ const dashboard::File* dashboardAsset(const string& path) {
 // workers from this server only, no inline script or style (the files carry
 // none), no plugins, frames, base or foreign form targets. blob: and data:
 // images are the live view's frames and a screenshot taken on demand.
+// Trusted Types: no string reaches an HTML or script sink (innerHTML and
+// the like); the script builds its DOM with DOM calls and <template>s.
 const char* kDashboardCsp =
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; "
     "connect-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
-    "form-action 'self'";
+    "form-action 'self'; require-trusted-types-for 'script'";
 
 void replyDashboardFile(httplib::Response& res, const dashboard::File& f) {
     string name = f.name;

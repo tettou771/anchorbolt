@@ -115,7 +115,8 @@ function renderApprovals(list) {
     const row = document.createElement('div');
     row.className = 'apRow' + (a.status === 'pending' ? '' : ' done');
     const act = a.action === 'call' ? 'call ' + (a.tool || '?') : a.action;
-    row.innerHTML = '<span class="what"></span><span class="who"></span>';
+    row.append(Object.assign(document.createElement('span'), { className: 'what' }),
+               Object.assign(document.createElement('span'), { className: 'who' }));
     row.querySelector('.what').textContent = a.app + ' · ' + act;
     row.querySelector('.who').textContent = a.requestedBy
       + (a.requestedVia ? ' (' + a.requestedVia + ')' : '') + ' · ' + fmtAgo(a.ageSec) + ' ago';
@@ -234,7 +235,7 @@ function updateScrubLabel() {
 function stopScrubPlay() {
   if (scrubPlay) { clearInterval(scrubPlay); scrubPlay = null; }
   const b = document.getElementById('dScrubPlay');
-  if (b) b.innerHTML = '&#9654;';
+  if (b) b.textContent = '\u25B6';   // play glyph
 }
 
 document.getElementById('dScrub').addEventListener('input', () => {
@@ -253,7 +254,7 @@ document.getElementById('dScrub').addEventListener('input', () => {
 document.getElementById('dScrubPlay').addEventListener('click', () => {
   if (scrubPlay) { stopScrubPlay(); return; }
   if (thumbTimes.length < 2) return;
-  document.getElementById('dScrubPlay').innerHTML = '&#10073;&#10073;';   // pause glyph
+  document.getElementById('dScrubPlay').textContent = '\u2759\u2759';   // pause glyph
   const sc = document.getElementById('dScrub');
   // Timelapse steps frame-by-frame (skipping gaps), moving the time slider to
   // each frame's timestamp; loops back to the first at the end.
@@ -341,13 +342,9 @@ function card(app) {
   const el = document.createElement('div');
   el.className = 'card';
   el.id = 'app-' + app.id;
-  el.innerHTML = `
-    <div class="thumbWrap"><span class="none">no thumbnail</span><img hidden>
-      <div class="offlay" hidden><span class="who"></span></div></div>
-    <div class="meta">
-      <span class="name"><span class="dot"></span><span class="gbadge" hidden></span><span class="label"></span><span class="abadge" hidden></span></span>
-      <span class="stats"></span>
-    </div>`;
+  // The card's markup is the <template id="cardTpl"> in index.html: no HTML
+  // strings in the script (the page requires Trusted Types).
+  el.append(document.getElementById('cardTpl').content.cloneNode(true));
   el.addEventListener('click', () => openDetail(app.id));
   return el;
 }
@@ -644,7 +641,9 @@ async function renderDetail() {
   cont.replaceChildren(...graphs.map(g => {
     const el = document.createElement('div');
     el.className = 'graph';
-    el.innerHTML = `<div class="glabel"><span></span><span class="gval"></span></div><canvas></canvas>`;
+    const label = Object.assign(document.createElement('div'), { className: 'glabel' });
+    label.append(document.createElement('span'), Object.assign(document.createElement('span'), { className: 'gval' }));
+    el.append(label, document.createElement('canvas'));
     el.querySelector('.glabel span').textContent = g.label;
     return el;
   }));
@@ -1833,7 +1832,7 @@ function syncImages(app) {
     if (!fig) {
       fig = document.createElement('figure');
       fig.dataset.name = n;
-      fig.innerHTML = '<img><figcaption></figcaption>';
+      fig.append(document.createElement('img'), document.createElement('figcaption'));
       fig.querySelector('figcaption').textContent = n;
       cont.appendChild(fig);
     }
