@@ -390,10 +390,12 @@ role() { jq --arg r "$1" '.alice.role = $r' "$OPS" > "$T/ops.json" && cp "$T/ops
 role viewer
 mcp "$AT" "$RESTART"
 check "e15 the operator is a viewer now: no restart" body_has 'needs the operator role'
-role admin
 connect "$T/alice" alice "$C1" read
-mcp "$AT" "$RESTART"
-check "e16 read only stays read only, even for an admin" body_has 'needs the operator role'
+for r in operator admin; do
+    role $r
+    mcp "$AT" "$RESTART"
+    check "e16 read only stays read only when the operator is $r" body_has 'needs the operator role'
+done
 role operator
 
 log "f. seeing and ending access"
@@ -436,6 +438,14 @@ exchange "$PENDING" "$C1" "$CB" "$VERIFIER"
 check "f14 ...and a code not used yet" error_is 400 invalid_grant
 new_op alice --role admin >/dev/null
 check "f15 a new operator with the name does not get them" eval 'mcp_dead "$A1" && { refresh "$RT" "$C1"; error_is 400 invalid_grant; }'
+
+# Again with nothing in between, so the grant is still in oauth.json.
+NEWOP=$(new_op zoe --role operator); login "$NEWOP" "$T/zoe"
+connect "$T/zoe" zoe "$C1" read
+"$SBIN" token operator revoke zoe --data "$DATA" >/dev/null
+new_op zoe --role operator >/dev/null
+check "f15b ...nor right after, with the grant still stored" eval \
+    'grep -q "\"zoe\"" "$OAUTH" && mcp_dead "$AT" && { refresh "$RT" "$C1"; error_is 400 invalid_grant; }'
 
 connect "$T/vera" vera "$C2" read
 cp "$OAUTH" "$T/oauth.good"
