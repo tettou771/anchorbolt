@@ -17,6 +17,7 @@
 // =============================================================================
 
 #include "Serve.h"
+#include "OAuth.h"
 #include "Token.h"
 #include "common/Control.h"
 
@@ -91,6 +92,7 @@ struct ServeOptions {
                                   // stored only (one summary per resend burst)
     string bindAddr;          // IPv4 address to listen on; empty = all interfaces
     bool   requireAuth = false; // never fall back to the open dashboard
+    string publicUrl;         // --public-url: our own address (OAuth); empty = per request
     optional<string> allowCommands;  // --allow-commands: command groups sent to
                                      // venues (unset = all of them)
     int    threads = kDefaultThreads;  // HTTP worker threads kept running
@@ -323,6 +325,9 @@ struct Approval {
     string  status = "pending";  // pending | approved | denied | expired
     string  decidedBy;
     Json    result;          // MCP-shaped execution result (set on approval)
+    string  requestedVia;    // the AI client asking for them (OAuth), else empty
+    // For display only: who may decide is checked against requestedBy.
+    string requester() const { return token::displayName(requestedBy, requestedVia); }
 };
 map<string, Approval> g_approvals;   // id ("ap-xxxxxx") -> entry
 mutex g_approvalsMutex;
@@ -444,6 +449,7 @@ void flushApprovals(const fs::path& dataDir) {
                   {"requestedBy", a.requestedBy},
                   {"created", a.created}, {"expires", a.expires},
                   {"status", a.status}};
+        if (!a.requestedVia.empty()) e["requestedVia"] = a.requestedVia;
         if (!a.tool.empty()) e["tool"] = a.tool;
         if (!a.args.is_null() && !a.args.empty()) e["args"] = a.args;
         if (!a.decidedBy.empty()) e["decidedBy"] = a.decidedBy;
@@ -469,6 +475,7 @@ void loadApprovals(const fs::path& dataDir) {
         a.tool        = e.value("tool", "");
         a.args        = e.value("args", Json::object());
         a.requestedBy = e.value("requestedBy", "");
+        a.requestedVia = e.value("requestedVia", "");
         a.created     = e.value("created", (int64_t)0);
         a.expires     = e.value("expires", (int64_t)0);
         a.status      = e.value("status", "pending");
@@ -2311,13 +2318,8 @@ bool validAppId(const string& id) { return proto::validId(id); }
 // (a reverse proxy says so with X-Forwarded-Proto); plain-http LAN use keeps
 // working without it.
 string cookieFlags(const httplib::Request& req) {
-    string proto = req.get_header_value("X-Forwarded-Proto");
-    size_t comma = proto.find(',');
-    if (comma != string::npos) proto = proto.substr(0, comma);
-    while (!proto.empty() && proto.back() == ' ') proto.pop_back();
-    while (!proto.empty() && proto.front() == ' ') proto.erase(proto.begin());
-    for (char& c : proto) c = (char)tolower((unsigned char)c);
-    return string("; HttpOnly; SameSite=Lax; Path=/") + (proto == "https" ? "; Secure" : "");
+    return string("; HttpOnly; SameSite=Lax; Path=/") +
+           (oauth::requestScheme(req) == "https" ? "; Secure" : "");
 }
 
 // State-changing endpoints that take a JSON body want it declared as such.
@@ -2355,6 +2357,15 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
         else if (a == "--offline-after")     { auto v = next("--offline-after"); if (!v) return false; opt.offlineAfterSec = stoi(*v); }
         else if (a == "--notify-within")     { auto v = next("--notify-within"); if (!v) return false; opt.notifyWithinSec = stoi(*v); }
         else if (a == "--require-auth")      { opt.requireAuth = true; }
+        else if (a == "--public-url") {
+            auto v = next("--public-url"); if (!v) return false;
+            string err;
+            opt.publicUrl = *v;
+            if (!oauth::normalizePublicUrl(opt.publicUrl, &err)) {
+                cerr << "anchorbolt-server serve: --public-url " << err << ", got '" << *v << "'" << endl;
+                return false;
+            }
+        }
         else if (a == "--threads") {
             auto v = next("--threads"); if (!v) return false;
             int n = 0;
@@ -2703,7 +2714,7 @@ string newApprovalId() {
 Json execApproval(const string& id, const Approval& a) {
     if (a.action == "reboot") {
         Json r = g_agents.command(a.app, Json{{"action", "reboot"},
-                                              {"by", a.requestedBy + " (approved by " + a.decidedBy + ")"}},
+                                              {"by", a.requester() + " (approved by " + a.decidedBy + ")"}},
                                   0, id);
         return r.value("ok", false) ? mcpJson(r["result"])
                                     : mcpError(r.value("error", "reboot failed"));
@@ -2766,6 +2777,7 @@ Json approvalJson(const string& id, const Approval& a) {
               {"requestedBy", a.requestedBy}, {"status", a.status},
               {"ageSec", now - a.created},
               {"expiresInSec", a.status == "pending" ? a.expires - now : 0}};
+    if (!a.requestedVia.empty()) e["requestedVia"] = a.requestedVia;
     if (!a.tool.empty()) e["tool"] = a.tool;
     if (!a.decidedBy.empty()) e["decidedBy"] = a.decidedBy;
     return e;
@@ -2786,10 +2798,10 @@ Json enqueueApproval(const fs::path& dataDir, Approval a) {
         flushApprovals(dataDir);
     }
     logNotice("anchorbolt") << "approval " << id << " queued: " << a.action
-                            << " on " << a.app << " (by " << a.requestedBy << ")";
+                            << " on " << a.app << " (by " << a.requester() << ")";
     serveNotify(dataDir, a.app, "approval",
                 (a.action == "call" ? "call " + a.tool : a.action) +
-                " requested by " + a.requestedBy + " (" + id +
+                " requested by " + a.requester() + " (" + id +
                 ") - approve on the dashboard or `anchorbolt-server approvals`");
     for (int i = 0; i < 40 && !g_stop; i++) {
         this_thread::sleep_for(chrono::milliseconds(500));
@@ -3155,11 +3167,15 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         return mcpImage(jpg, Json{{"app", app}, {"at", pick.substr(0, 15)}});
     }
 
+    auto queue = [&](const char* action, const string& toolName, const Json& callArgs) {
+        Approval a{app, action, toolName, callArgs, op ? op->name : "open"};
+        if (op) a.requestedVia = op->via;
+        return enqueueApproval(dataDir, a);
+    };
+
     if (name == "restart_app") {
         if (rank < 2) return mcpError("restart_app needs the operator role");
-        if (!g_autoApprove)
-            return enqueueApproval(dataDir, Approval{app, "restart", "", Json::object(),
-                                                     op ? op->name : "open"});
+        if (!g_autoApprove) return queue("restart", "", Json::object());
         Json r = g_agents.command(app, Json{{"action", "restart"}});
         return r.value("ok", false) ? mcpJson(r["result"])
                                     : mcpError(r.value("error", "restart failed"));
@@ -3167,9 +3183,8 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
 
     if (name == "reboot_machine") {
         if (rank < 2) return mcpError("reboot_machine needs the operator role");
-        string by = op ? op->name : "open";
-        if (!g_autoApprove)
-            return enqueueApproval(dataDir, Approval{app, "reboot", "", Json::object(), by});
+        if (!g_autoApprove) return queue("reboot", "", Json::object());
+        string by = op ? token::displayName(op->name, op->via) : "open";
         Json r = g_agents.command(app, Json{{"action", "reboot"}, {"by", by + " (fleet MCP)"}});
         return r.value("ok", false) ? mcpJson(r["result"])
                                     : mcpError(r.value("error", "reboot failed"));
@@ -3191,8 +3206,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         }
         Json callArgs = args.value("args", Json::object());
         if (toolName.rfind("tc_get_", 0) != 0 && !g_autoApprove)
-            return enqueueApproval(dataDir, Approval{app, "call", toolName, callArgs,
-                                                     op ? op->name : "open"});
+            return queue("call", toolName, callArgs);
         Json r = g_agents.command(app, Json{{"action", "call"},
                                             {"tool", toolName},
                                             {"args", callArgs}});
@@ -3658,6 +3672,7 @@ R"HTML(
         <button class="sTab active" data-pane="pApps">Apps</button>
         <button class="sTab" data-pane="pOps">Operators</button>
         <button class="sTab" data-pane="pNotify">Notify</button>
+        <button class="sTab" data-pane="pAi">AI clients</button>
       </div>
       <span style="flex:1"></span>
       <button id="sClose" title="close" style="background:none;border:none;color:#7d838e;font-size:22px;cursor:pointer;line-height:1">&times;</button>
@@ -3728,6 +3743,21 @@ R"HTML(
         <code>app:&lt;id&gt;</code> like operator scope — blank = every app.
         An app's own <code>sinks</code> config keeps working independently.</div>
       <div class="sReveal" id="sSinkOut" hidden></div>
+    </div>
+
+    <div id="pAi" class="sPane" hidden>
+      <table class="sTable">
+        <colgroup><col style="width:28%"><col style="width:22%"><col style="width:14%"><col style="width:12%"><col style="width:9%"><col style="width:9%"><col></colgroup>
+        <thead><tr><th>client</th><th>goes to</th><th>operator</th><th>access</th><th>added</th><th>used</th><th></th></tr></thead>
+        <tbody id="sAi"></tbody>
+      </table>
+      <div class="sNote">AI clients that signed in to this server's MCP endpoint from a browser.
+        A client chose its own name. Revoke stops its tokens at once.</div>
+      <div class="sNote" id="sAiHow" hidden>To connect one, give it this URL and sign in when the browser opens, e.g.
+        <code id="sAiCmd"></code></div>
+      <div class="sNote" id="sAiNo" hidden>Connecting from a browser needs https on this server
+        (or http on localhost). Until then an AI client uses an operator token in its
+        <code>Authorization</code> header.</div>
     </div>
   </div>
 </div>
@@ -3889,6 +3919,7 @@ document.getElementById('logoutBtn').addEventListener('click', async () => {
 
 // The server enforces roles regardless; this only hides what a viewer
 // cannot use anyway.
+let settingsAdmin = false;
 function applyRole(me) {
   if (Array.isArray(me.commands)) allowedCmds = me.commands;
   if (me.liveIdleSec > 0) liveIdleSec = me.liveIdleSec;   // serve --live-idle-minutes
@@ -3905,8 +3936,12 @@ function applyRole(me) {
       }
     }
   }
-  // The gear opens the settings page — admin only (or open mode).
-  if (me.open || me.role === 'admin') document.getElementById('gearBtn').hidden = false;
+  // The gear opens the settings page. Everyone with a login has the AI clients
+  // they connected there; the other tabs are for an admin (or open mode).
+  if (me.open || !me.share) document.getElementById('gearBtn').hidden = false;
+  settingsAdmin = !!(me.open || me.role === 'admin');
+  for (const t of document.querySelectorAll('.sTab'))
+    t.hidden = !settingsAdmin && t.dataset.pane !== 'pAi';
   // Share overlay with a real login underneath: offer the way back.
   if (me.share && me.hasLogin) document.getElementById('shareBadge').hidden = false;
   // Self-service device add: any real login, but not through a share overlay.
@@ -3950,7 +3985,8 @@ function renderApprovals(list) {
     const act = a.action === 'call' ? 'call ' + (a.tool || '?') : a.action;
     row.innerHTML = '<span class="what"></span><span class="who"></span>';
     row.querySelector('.what').textContent = a.app + ' · ' + act;
-    row.querySelector('.who').textContent = a.requestedBy + ' · ' + fmtAgo(a.ageSec) + ' ago';
+    row.querySelector('.who').textContent = a.requestedBy
+      + (a.requestedVia ? ' (' + a.requestedVia + ')' : '') + ' · ' + fmtAgo(a.ageSec) + ' ago';
     if (a.status === 'pending') {
       const ok = Object.assign(document.createElement('button'), {className: 'ok', textContent: 'Approve'});
       const no = Object.assign(document.createElement('button'), {className: 'no', textContent: 'Deny'});
@@ -5982,7 +6018,8 @@ function applyTabFilter() {
   }
 }
 
-// ---- settings page (admin only; the server enforces rank 3 regardless) ----
+// ---- settings page (admin only except AI clients; the server enforces rank 3
+// regardless) ----
 
 function byId(id) { return document.getElementById(id); }
 function stCell(text) { const e = document.createElement('td'); e.textContent = text; return e; }
@@ -6010,7 +6047,7 @@ document.addEventListener('keydown', e => {
 function showSettingsPane(pane) {
   for (const t of document.querySelectorAll('.sTab'))
     t.classList.toggle('active', t.dataset.pane === pane);
-  for (const id of ['pApps', 'pOps', 'pNotify']) byId(id).hidden = (id !== pane);
+  for (const id of ['pApps', 'pOps', 'pNotify', 'pAi']) byId(id).hidden = (id !== pane);
 }
 for (const t of document.querySelectorAll('.sTab'))
   t.addEventListener('click', () => showSettingsPane(t.dataset.pane));
@@ -6021,7 +6058,9 @@ async function openSettings() {
   byId('sPairOut').hidden = true;
   byId('sShareOut').hidden = true;
   byId('sSinkOut').hidden = true;
-  showSettingsPane('pApps');
+  loadSettingsAi();
+  showSettingsPane(settingsAdmin ? 'pApps' : 'pAi');
+  if (!settingsAdmin) return;
   loadSettingsApps();
   loadSettingsOps();
   loadSettingsShares();
@@ -6329,6 +6368,35 @@ async function loadSettingsShares() {
     const tdX = document.createElement('td'); tdX.className = 'acts'; tdX.append(rv);
     tr.append(stCell((s.scope || []).join(', ') || 'all'),
               stCell(fmtShareExpiry(s.expires)), stCell(s.created || ''), tdX);
+    return tr;
+  }));
+}
+
+async function loadSettingsAi() {
+  const tb = byId('sAi');
+  let j = null;
+  try { const r = await fetch('/api/ai-clients'); if (r.ok) j = await r.json(); } catch {}
+  if (!j) { tb.replaceChildren(stMsg(7, 'could not read the list')); return; }
+  byId('sAiHow').hidden = !j.offered;
+  byId('sAiNo').hidden = j.offered;
+  if (j.offered) byId('sAiCmd').textContent = 'claude mcp add --transport http anchorbolt ' + j.mcpUrl;
+  if (!j.clients.length) { tb.replaceChildren(stMsg(7, 'no AI clients connected')); return; }
+  const ago = t => fmtAgo(Math.max(0, Math.floor(Date.now() / 1000) - t)) + ' ago';
+  const cell = text => { const td = stCell(text); td.title = text; return td; };
+  tb.replaceChildren(...j.clients.map(c => {
+    const tr = document.createElement('tr');
+    const rv = document.createElement('button');
+    rv.className = 'sXBtn'; rv.title = 'Revoke this AI client';
+    rv.addEventListener('click', async () => {
+      if (!confirm('Revoke "' + c.client + '" of ' + c.operator + '? It stops working immediately.')) return;
+      const r = await stPost('/api/ai-clients/revoke', { id: c.id });
+      if (!r.ok) alert('error: ' + (await r.text()));
+      loadSettingsAi();
+    });
+    const tdX = document.createElement('td'); tdX.className = 'acts'; tdX.append(rv);
+    tr.append(cell(c.client), cell(c.redirectHost), cell(c.operator),
+              cell(c.access === 'operate' ? 'read, operate' : 'read only'),
+              cell(ago(c.created)), cell(ago(c.lastUsed)), tdX);
     return tr;
   }));
 }
@@ -6684,11 +6752,15 @@ int cmdServe(const vector<string>& args) {
     });
 
 
+    // OAuth for /mcp: discovery, registration, consent, tokens.
+    oauth::mount(svr, {dataDir.string(), opt.publicUrl, opt.autoApprove,
+                       [cookieNamed](const httplib::Request& req) { return cookieNamed(req, "abtoken"); }});
+
     // The fleet server is itself an MCP server. Auth: Bearer operator token
-    // (Authorization header — MCP clients can send headers; the dashboard
-    // cookie also works). Open mode admits everyone at admin rank.
+    // or an OAuth access token (Authorization header; the dashboard cookie
+    // also works, for an access token it does not). Open mode admits everyone
+    // at admin rank.
     svr.Post("/mcp", [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res) {
-        if (!requireJson(req, res)) return;
         int rank = 3;
         string d = dataDir.string();
         optional<token::Operator> op;  // nullopt = open mode / full visibility
@@ -6696,15 +6768,21 @@ int cmdServe(const vector<string>& args) {
             string tok;
             string h = req.get_header_value("Authorization");
             if (h.rfind("Bearer ", 0) == 0) tok = h.substr(7);
-            if (tok.empty()) tok = cookieToken(req);
-            op = token::verifyOperator(d, tok);
+            // An access token counts in this header only, never from a cookie.
+            if (tok.rfind("oa-", 0) == 0) {
+                op = oauth::verifyAccess(d, tok);
+            } else {
+                op = token::verifyOperator(d, tok.empty() ? cookieToken(req) : tok);
+            }
             if (!op) {
+                oauth::challenge(req, res, !tok.empty());
                 res.status = 401;
                 res.set_content("unauthorized (Bearer operator token required)", "text/plain");
                 return;
             }
             rank = token::roleRank(op->role);
         }
+        if (!requireJson(req, res)) return;
         Json rpc = Json::parse(req.body, nullptr, false);
         if (!rpc.is_object()) {
             res.status = 400;
@@ -8765,7 +8843,8 @@ int cmdApprovals(const std::vector<std::string>& args) {
             printf("%-11s %-5s %-24s %-28s %-10s %s\n", id.c_str(),
                    fmtAge(now - e.value("created", (int64_t)0)).c_str(),
                    e.value("app", "").c_str(), actionOf(e).c_str(),
-                   e.value("requestedBy", "").c_str(), tail.c_str());
+                   token::displayName(e.value("requestedBy", ""), e.value("requestedVia", "")).c_str(),
+                   tail.c_str());
         }
         return 0;
     }
@@ -8802,7 +8881,8 @@ int cmdApprovals(const std::vector<std::string>& args) {
         }
         cout << (verb == "approve" ? "approving " : "denying ") << id << ": "
              << actionOf(entry) << " on " << entry.value("app", "")
-             << " (requested by " << entry.value("requestedBy", "") << ")" << endl;
+             << " (requested by "
+             << token::displayName(entry.value("requestedBy", ""), entry.value("requestedVia", "")) << ")" << endl;
         // Wait for the running serve to pick the decision up and (on approve)
         // execute; the sweeper polls every 2s.
         for (int i = 0; i < 15; i++) {

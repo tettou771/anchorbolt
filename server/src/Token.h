@@ -18,11 +18,13 @@
 //     frames) must carry it), its wall group, the hidden flag and the
 //     operator's description. Mirrors the settings Apps tab.
 //
-//   config/operators.json  {name: {role, hash, created, scope?}}
+//   config/operators.json  {name: {id, role, hash, created, scope?}}
 //     humans (and AIs) at the dashboard. Roles: viewer (read-only),
 //     operator (+ restart/update/tools/clear), admin (+ token management).
 //     Any registered => the dashboard requires login (cookie). Optional
-//     "scope" narrows what an operator sees (groups / app:<id>).
+//     "scope" narrows what an operator sees (groups / app:<id>). "id" is
+//     random and stays through a renew: it tells an operator from a later
+//     one with the same name (missing in older files until it is needed).
 //
 //   config/shares.json     {sha256(share-tok): {scope?, expires, created}}
 //                          — read-only share links delivered as URLs
@@ -30,6 +32,7 @@
 //                          — login-code sessions (resolve to a live operator)
 //   state/codes.json       {6-digit: {kind, subject, expires}}
 //                          — single-use pairing / login codes (10 min TTL)
+//   state/oauth.json       AI clients connected over OAuth (see OAuth.h)
 //
 // Tokens are shown once; only SHA-256 hashes are stored. A missing or empty
 // operator registry = open dashboard (bootstrap path), unless
@@ -43,6 +46,7 @@
 // CLI: anchorbolt-server token agent new|revoke <app-id>
 //      anchorbolt-server token operator new <name> --role viewer|operator|admin [--scope a,app:b]
 //      anchorbolt-server token operator revoke <name>
+//      anchorbolt-server token oauth list | revoke <id>
 //      anchorbolt-server token list
 int cmdToken(const std::vector<std::string>& args);
 
@@ -75,6 +79,8 @@ struct Operator {
     std::string name;
     std::string role;                 // "viewer" | "operator" | "admin"
     std::vector<std::string> scope;   // group names or "app:<id>"; empty = all
+    std::string id;                   // operators.json "id"; empty for a share link
+    std::string via;                  // the AI client asking on their behalf (OAuth), else empty
 };
 
 // Never fall back to open mode: with no operators registered every call that
@@ -88,9 +94,21 @@ bool operatorsEnabled(const std::string& dataDir);
 
 // Who is this token? Accepts operator tokens AND login-code session tokens
 // (resolved back to their operator, so revoking the operator kills sessions).
-// nullopt = invalid/revoked.
+// nullopt = invalid/revoked. An OAuth access token is never accepted here: it
+// is good on /mcp only (oauth::verifyAccess).
 std::optional<Operator> verifyOperator(const std::string& dataDir,
                                        const std::string& tok);
+
+// The operator with this name as they are now. nullopt = none; *unknown is set
+// when the registry cannot be read.
+std::optional<Operator> operatorNamed(const std::string& dataDir,
+                                      const std::string& name, bool* unknown = nullptr);
+
+// The operator's id, created now if they have none yet. Empty on failure.
+std::string ensureOperatorId(const std::string& dataDir, const std::string& name);
+
+// "<operator>" or "<operator> (<AI client>)", for people to read.
+std::string displayName(const std::string& name, const std::string& via);
 
 // viewer=1 operator=2 admin=3; unknown=0. For "at least this role" checks.
 int roleRank(const std::string& role);
@@ -101,7 +119,8 @@ bool inScope(const Operator& op, const std::string& appId,
              const std::string& group);
 
 // Mint (or replace) an operator. Returns the plaintext "op-..." token
-// (shown once). Empty on invalid role or write failure.
+// (shown once). Empty on invalid role or write failure. Replacing makes a new
+// operator: the AI clients the old one had connected stop working.
 std::string mintOperator(const std::string& dataDir, const std::string& name,
                          const std::string& role,
                          const std::vector<std::string>& scope);

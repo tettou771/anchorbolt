@@ -1,4 +1,5 @@
 #include "Token.h"
+#include "OAuth.h"
 #include "Sha.h"
 #include "common/DataDir.h"
 #include "common/FileUtil.h"
@@ -246,6 +247,10 @@ vector<string> scopeVec(const Json& entry) {
     return out;
 }
 
+token::Operator operatorFrom(const string& name, const Json& entry) {
+    return token::Operator{name, jsafe::str(entry, "role", "viewer"), scopeVec(entry), jsafe::str(entry, "id"), ""};
+}
+
 // To stderr with exit 1 on a bad call; to stdout with exit 0 for --help.
 int usage(bool requested = false) {
     (requested ? cout : cerr) <<
@@ -255,6 +260,8 @@ int usage(bool requested = false) {
         "                                 [--scope <g1,app:id,...>] [--data <dir>]\n"
         "       anchorbolt-server token operator revoke <name>    [--data <dir>]\n"
         "       anchorbolt-server token renew <name>              [--data <dir>]\n"
+        "       anchorbolt-server token oauth list               [--data <dir>]\n"
+        "       anchorbolt-server token oauth revoke <id>        [--data <dir>]\n"
         "       anchorbolt-server token list                     [--data <dir>]" << endl;
     return requested ? 0 : 1;
 }
@@ -369,13 +376,15 @@ bool operatorsEnabled(const string& dataDir) {
 
 optional<Operator> verifyOperator(const string& dataDir, const string& tok) {
     if (tok.empty()) return nullopt;
+    // An AI client's token is no login: it must never decide an approval.
+    if (tok.rfind("oa-", 0) == 0 || tok.rfind("or-", 0) == 0) return nullopt;
     Json ops;
     if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return nullopt;  // fail closed
     string hash = sha::sha256Hex(tok);
     // Direct operator token.
     for (auto& [name, entry] : ops.items()) {
         if (entry.is_object() && entry.value("hash", "") == hash) {
-            return Operator{name, entry.value("role", "viewer"), scopeVec(entry)};
+            return operatorFrom(name, entry);
         }
     }
     // Login-code session token: resolve the session hash back to a live
@@ -395,7 +404,7 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok) {
         }
         string name = jsafe::str(sessions[hash], "name");
         if (live && ops.contains(name) && ops[name].is_object()) {
-            return Operator{name, jsafe::str(ops[name], "role", "viewer"), scopeVec(ops[name])};
+            return operatorFrom(name, ops[name]);
         }
         sessions.erase(hash);
         saveRegistry(dataDir, sessionsPath(dataDir), sessions);
@@ -406,7 +415,7 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok) {
     if (shares.contains(hash) && shares[hash].is_object()) {
         int64_t exp = shares[hash].value("expires", (int64_t)0);
         if (exp == 0 || (int64_t)time(nullptr) < exp)
-            return Operator{"share", "viewer", scopeVec(shares[hash])};
+            return Operator{"share", "viewer", scopeVec(shares[hash]), "", ""};
         shares.erase(hash);
         saveRegistry(dataDir, sharesPath(dataDir), shares);
     }
@@ -460,6 +469,32 @@ bool revokeShare(const string& dataDir, const string& hashPrefix) {
     return false;
 }
 
+optional<Operator> operatorNamed(const string& dataDir, const string& name, bool* unknown) {
+    Json ops;
+    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) {
+        if (unknown) *unknown = true;
+        return nullopt;
+    }
+    auto it = ops.find(name);
+    if (it == ops.end() || !it->is_object()) return nullopt;
+    return operatorFrom(name, *it);
+}
+
+string ensureOperatorId(const string& dataDir, const string& name) {
+    Json ops;
+    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return "";
+    if (!ops.contains(name) || !ops[name].is_object()) return "";
+    string id = jsafe::str(ops[name], "id");
+    if (!id.empty()) return id;
+    id = secret::mint().substr(0, 16);
+    ops[name]["id"] = id;
+    return saveRegistry(dataDir, operatorsPath(dataDir), ops) ? id : "";
+}
+
+string displayName(const string& name, const string& via) {
+    return via.empty() ? name : name + " (" + via + ")";
+}
+
 int roleRank(const string& role) {
     if (role == "admin") return 3;
     if (role == "operator") return 2;
@@ -483,7 +518,8 @@ string mintOperator(const string& dataDir, const string& name,
     Json ops;
     if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return "";
     string tok = mintToken("op-");
-    Json entry = {{"role", role},
+    Json entry = {{"id", secret::mint().substr(0, 16)},
+                  {"role", role},
                   {"hash", sha::sha256Hex(tok)},
                   {"created", getTimestampString("%Y-%m-%d")}};
     if (!scope.empty()) entry["scope"] = scope;
@@ -509,7 +545,12 @@ string renewOperator(const string& dataDir, const string& name) {
     Json ops;
     if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return "";
     if (!ops.contains(name) || !ops[name].is_object()) return "";
-    return mintOperator(dataDir, name, ops[name].value("role", "viewer"), scopeVec(ops[name]));
+    // The same person with a new token: the id stays, and with it the AI
+    // clients they connected.
+    string tok = mintToken("op-");
+    ops[name]["hash"] = sha::sha256Hex(tok);
+    ops[name]["created"] = getTimestampString("%Y-%m-%d");
+    return saveRegistry(dataDir, operatorsPath(dataDir), ops) ? tok : "";
 }
 
 bool setOperatorScope(const string& dataDir, const string& name,
@@ -743,6 +784,10 @@ int cmdToken(const vector<string>& args) {
         return 0;
     }
 
+    // token oauth list | revoke <id> — AI clients connected from a browser.
+    if (rest[0] == "oauth")
+        return oauth::cmdOauth(dataDir, vector<string>(rest.begin() + 1, rest.end()));
+
     // token list — both classes in one view.
     if (rest[0] == "list") {
         Json agents = token::listAgents(dataDir);
@@ -778,6 +823,12 @@ int cmdToken(const vector<string>& args) {
         } else {
             cout << "operators: none (dashboard is open)" << endl;
         }
+        Json clients;
+        if (!oauth::listGrants(dataDir, clients))
+            cout << "AI clients (OAuth): cannot read state/oauth.json" << endl;
+        else if (!clients.empty())
+            cout << "AI clients (OAuth): " << clients.size()
+                 << " connected - see: anchorbolt-server token oauth list" << endl;
         return 0;
     }
 
