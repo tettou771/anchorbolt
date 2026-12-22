@@ -1,17 +1,24 @@
 #pragma once
 
+#include "common/FileUtil.h"
+
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <string>
 #include <thread>
 #ifdef _WIN32
 #include <share.h>
 #else
 #include <fcntl.h>
+#include <pwd.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -39,13 +46,13 @@ public:
         std::atomic<bool> stuck{false};
     };
 
-    RegistryLock(Gate& g, const std::filesystem::path& path, bool wait = true) : gate(g) {
+    RegistryLock(Gate& g, const std::filesystem::path& p, bool wait = true) : gate(g), path(p) {
         auto deadline = std::chrono::steady_clock::now();
         bool patient = wait && !gate.stuck;
         if (patient) deadline += kWait;
         owned = patient ? gate.mutex.try_lock_until(deadline) : gate.mutex.try_lock();
         if (owned) {
-            while (!open(path) && result == Stored::Busy && std::chrono::steady_clock::now() < deadline)
+            while (!open() && result == Stored::Busy && std::chrono::steady_clock::now() < deadline)
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         if (result == Stored::Ok) gate.stuck = false;
@@ -65,27 +72,70 @@ public:
     // Ok = held; Busy = someone else has it; Failed = no lock file can be made.
     Stored state() const { return result; }
 
+    // Why state() is not Ok, for the log and for a person: the file, and when it
+    // cannot be opened also whose it is.
+    std::string problem() const {
+        if (result != Stored::Failed) return "timed out waiting for " + path.string();
+#ifdef _WIN32
+        return "cannot open " + path.string();
+#else
+        std::string why = "cannot open " + path.string() + ": " + std::strerror(err);
+        struct stat st;
+        bool file = ::lstat(path.c_str(), &st) == 0;
+        if (file && S_ISLNK(st.st_mode)) return why + " (it is a symbolic link)";
+        if (!file && ::stat(path.parent_path().c_str(), &st) != 0) return why;
+        passwd entry, *pw = nullptr;
+        char buf[4096];
+        if (::getpwuid_r(st.st_uid, &entry, buf, sizeof(buf), &pw) != 0) pw = nullptr;
+        return why + (file ? " (it" : " (its directory") + " belongs to " +
+               (pw ? std::string(pw->pw_name) : "uid " + std::to_string(st.st_uid)) + ")";
+#endif
+    }
+
 private:
-    bool open(const std::filesystem::path& path) {
+    bool open() {
 #ifdef _WIN32
         // A second opener with no sharing is refused ("N": not inherited).
+        // 32 = ERROR_SHARING_VIOLATION, 33 = ERROR_LOCK_VIOLATION; any other
+        // refusal does not go away by waiting.
         file = _wfsopen(path.wstring().c_str(), L"wN", _SH_DENYRW);
-        result = file ? Stored::Ok : errno == EACCES ? Stored::Busy : Stored::Failed;
+        unsigned long why = file ? 0 : _doserrno;
+        result = file ? Stored::Ok : why == 32 || why == 33 ? Stored::Busy : Stored::Failed;
 #else
-        if (fd < 0) fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        if (fd < 0) result = Stored::Failed;
-        else if (::flock(fd, LOCK_EX | LOCK_NB) == 0) result = Stored::Ok;
-        else result = errno == EWOULDBLOCK || errno == EINTR ? Stored::Busy : Stored::Failed;
+        if (fd < 0) fd = openFile();
+        if (fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            result = Stored::Ok;
+        } else {
+            err = errno;
+            result = fd >= 0 && (err == EWOULDBLOCK || err == EINTR) ? Stored::Busy : Stored::Failed;
+        }
 #endif
         return result == Stored::Ok;
     }
 
+#ifndef _WIN32
+    // The lock file is made once and stays. One that root makes goes to the
+    // owner of the directory, or a serve that runs as that user could never
+    // take the lock again. To hold it, being allowed to read is enough.
+    int openFile() {
+        constexpr int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+        int f = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | flags, 0600);
+        if (f >= 0) { fileutil::giveToDirOwner(f, path.parent_path()); return f; }
+        if (errno != EEXIST) return f;
+        f = ::open(path.c_str(), O_RDWR | flags);
+        if (f < 0 && (errno == EACCES || errno == EPERM || errno == EROFS)) f = ::open(path.c_str(), O_RDONLY | flags);
+        return f;
+    }
+#endif
+
     Gate& gate;
+    std::filesystem::path path;
     bool owned = false;
     Stored result = Stored::Busy;
 #ifdef _WIN32
     FILE* file = nullptr;
 #else
     int fd = -1;
+    int err = 0;
 #endif
 };

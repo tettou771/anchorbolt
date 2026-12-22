@@ -20,10 +20,11 @@ namespace fs = std::filesystem;
 
 namespace fileutil {
 
-bool writeOwnerOnly(const fs::path& target, const string& data) {
+bool writeOwnerOnly(const fs::path& target, const string& data, bool dirOwner) {
     error_code ec;
     fs::create_directories(target.parent_path(), ec);
 #ifdef _WIN32
+    (void)dirOwner;
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;OW)", SDDL_REVISION_1,
                                                               &sd, nullptr))
@@ -49,18 +50,11 @@ bool writeOwnerOnly(const fs::path& target, const string& data) {
         done += n;
     }
     if (!CloseHandle(h)) ok = false;
-    // A file that someone has open for reading cannot be replaced; readers of a
-    // file this small are gone in a moment.
-    for (int i = 0; ok; ++i) {
-        if (MoveFileExW(tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) break;
-        DWORD e = GetLastError();
-        ok = i < 50 && (e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION);
-        if (ok) Sleep(10);
-    }
+    if (ok) ok = replaceFile(tmp, target);
     if (!ok) DeleteFileW(tmp.wstring().c_str());
     return ok;
 #else
-    return fileutil::writeAtomic(target, data);
+    return fileutil::writeAtomic(target, data, true, dirOwner);
 #endif
 }
 
