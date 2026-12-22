@@ -22,7 +22,8 @@
 #      operator; a missing operators.json; names in notifications
 #   j. an old refresh token after thousands of refreshes, a made-up one; saves
 #      that fail; a reuse seen while nothing can be saved still ends the grant;
-#      names in the log and the CLI; a wrong --data; lock files
+#      names in the log and the CLI; a wrong --data; lock files; many
+#      refreshes of one token inside its grace; the cap of the access tokens
 #
 #   scripts/dev/oauth-smoke.sh [path to anchorbolt-server binary]
 #
@@ -793,7 +794,7 @@ connect "$T/root" root "$C1" read; EARLY=$RT; GRANT=$(newest)
 read -r RT AT < <(python3 -I "$T/rotate.py" "$PORT" "$EARLY" "$C1" 2100)
 check "j1 2100 refreshes later the newest tokens work" mcp_ok "$AT"
 SIZE=$(stat -c %s "$OAUTH")
-check "j1b ...and oauth.json is small ($SIZE bytes)" [ "$SIZE" -lt 20000 ]
+check "j1b ...and oauth.json is small ($SIZE bytes)" [ "$SIZE" -lt 40000 ]
 FLIP=$([ "${RT: -1}" = 0 ] && echo 1 || echo 0)
 HEX=$(printf 'a%.0s' $(seq 128))
 for bad in "${RT%?}$FLIP" "or-${RT:3:12}$HEX" "or-$GRANT$HEX" "or-$GRANT" "${RT}0"; do
@@ -808,6 +809,69 @@ sleep 4
 refresh "$EARLY" "$C1"
 check "j3 the first refresh token used again: invalid_grant" error_is 400 invalid_grant
 check "j3b ...and the grant is over" eval 'mcp_dead "$AT" && { refresh "$RT" "$C1"; error_is 400 invalid_grant; } && ! stored "$GRANT"'
+
+# Many refreshes of one token inside its grace: two processes that share a
+# login, replies that got lost.
+cat > "$T/again.py" <<'EOF'
+import http.client, json, sys, threading, urllib.parse
+port, token, client, how, times = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+def post(path, body, headers):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    c.request("POST", path, body, headers)
+    r = c.getresponse()
+    return r.status, r.read()
+def refresh(t):
+    status, body = post("/oauth/token", urllib.parse.urlencode(
+        {"grant_type": "refresh_token", "refresh_token": t, "client_id": client}),
+        {"Content-Type": "application/x-www-form-urlencoded"})
+    return json.loads(body) if status == 200 else {"error": status}
+def alive(at):
+    return post("/mcp", '{"jsonrpc":"2.0","id":1,"method":"ping"}',
+                {"Authorization": "Bearer " + at, "Content-Type": "application/json"})[0] == 200
+out = []
+if how == "pairs":       # each token twice, on with the second reply
+    for i in range(times):
+        out = [refresh(token), refresh(token)]
+        if any("error" in o for o in out):
+            sys.exit("pair %d: %s" % (i, out))
+        token = out[1]["refresh_token"]
+elif how == "parallel":
+    threads = [threading.Thread(target=lambda: out.append(refresh(token))) for _ in range(times)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+else:                    # one after the other
+    out = [refresh(token) for _ in range(times)]
+good = [o for o in out if "error" not in o]
+live = "".join("1" if alive(o["access_token"]) else "0" for o in good)
+print(len(good), live or "-", len({o["refresh_token"] for o in good}), good[-1]["refresh_token"] if good else "-")
+EOF
+again() { read -r OK LIVE NEXT RT < <(python3 -I "$T/again.py" "$PORT" "$RT" "$C1" "$@"); }
+ones() { printf '1%.0s' $(seq "$1"); }
+connect "$T/root" root "$C1" read; GRANT=$(newest)
+again pairs 40
+check "j11 40 times two refreshes of one token: the login lives" eval 'is "$OK" 2 && is "$LIVE" 11'
+again series 2
+check "j11b ...then one token twice inside its grace: both work" eval 'is "$OK" 2 && is "$LIVE" 11 && is "$NEXT" 1'
+check "j11c ...no unused token is left behind" is \
+    "$(jq --arg i "$GRANT" '[.grants[$i].refreshTokens[] | select(has("used") | not)] | length' "$OAUTH")" 1
+sleep 4
+refresh "$RT" "$C1"; take_tokens; NEW=$RT
+sleep 4
+refresh "$RT" "$C1"; is "$CODE" 200 || result FAIL "j11: refresh: $CODE"; take_tokens
+sleep 4
+refresh "$NEW" "$C1"
+check "j11d ...one used again after the grace still ends the login" eval 'error_is 400 invalid_grant && mcp_dead "$AT" && ! stored "$GRANT"'
+connect "$T/root" root "$C1" read; GRANT=$(newest); EARLY=$RT
+again parallel 40
+check "j12 40 refreshes of one token at once: all work, one next token" eval \
+    'is "$OK" 40 && is "$LIVE" "$(ones 40)" && is "$NEXT" 1 && stored "$GRANT"'
+sleep 4
+again series 150
+check "j13 150 access tokens at once: the last 128 work, the first ones do not" eval \
+    'is "$OK" 150 && is "$LIVE" "$(printf "0%.0s" $(seq 22))$(ones 128)"'
+sleep 4
+refresh "$EARLY" "$C1"
+check "j12b the token of j12 after its grace ends the login" eval 'error_is 400 invalid_grant && ! stored "$GRANT"'
 
 if [ "$(id -u)" != 0 ]; then
     consent "$T/root" root "$C1" "$CB" read; take_code
@@ -829,6 +893,10 @@ if [ "$(id -u)" != 0 ]; then
     refresh "$OLD" "$C1"
     check "j5 an old refresh token when nothing can be saved: 500" is "$CODE" 500
     check "j5b ...the grant is over all the same" eval 'stored "$GRANT" && mcp_dead "$AT"'
+    mark_log
+    for i in $(seq 30); do mcp_dead "$AT" || result FAIL "j5d: $CODE"; done
+    N=$(tail -n +"$((LOG0 + 1))" "$T/serve.log" | grep -c "cannot write")
+    check "j5d ...30 calls with its token try to save it a few times only ($N)" [ "$N" -le 2 ]
     chmod 700 "$DATA/state"
     refresh "$RT" "$C1"
     check "j5c ...for its newest refresh token too, and leaves the file" eval \
@@ -860,12 +928,20 @@ for _ in $(seq 50); do
 done
 plain_file() { ! LC_ALL=C grep -q $'[\x01-\x09\x0b-\x1f\x7f]' "$1"; }
 check "j8 a tool's name cannot forge or hide a row of approvals list" eval \
-    'is "$(wc -l < "$T/list")" 2 && plain_file "$T/list" && grep -qF "call a 2K b ap-000000" "$T/list"'
+    'is "$(wc -l < "$T/list")" 2 && plain_file "$T/list" && grep -qF 'call "a\u001b[2K\rb\nap-000000 1s alpha restart" ' "$T/list"'
 stop_serve
 wait "$CURL"
 
 # approve, with this script in the place of serve.
 NOW=$(date +%s)
+jq -n --argjson t "$NOW" '[["ap-1", "_reset"], ["ap-2", "reset"], ["ap-3", "re\u202eset"], ["ap-4", "re\\u202eset"]] |
+    map({(.[0]): {action:"call", tool:.[1], app:"alpha", requestedBy:"root", status:"pending", created:$t, expires:($t+900)}}) | add' \
+    > "$DATA/state/approvals.json"
+"$SBIN" approvals list --data "$DATA" > "$T/list"
+row() { grep "^$1 " "$T/list" | grep -qF -- " alpha                    call $2 "; }
+check "j8c approvals list shows a tool's name exactly: _reset, reset" eval 'row ap-1 _reset && row ap-2 reset'
+check "j8d ...what cannot be seen as an escape, a backslash doubled" eval \
+    'row ap-3 "\"re\\u202eset\"" && row ap-4 "\"re\\\\u202eset\""'
 approval() {  # $1 = status, $2 = more fields
     jq -n --arg s "$1" --argjson t "$NOW" --argjson more "$2" '{"ap-000001": ({action:"call", tool:"x\u001b[2Ky", app:"al\npha",
         requestedBy:"root", requestedVia:"", status:$s, created:$t, expires:($t+900)} + $more)}' > "$DATA/state/approvals.json"
@@ -889,6 +965,20 @@ for cmd in "token renew root" "token operator revoke root" "token oauth revoke $
 done
 "$SBIN" token operator new root --role admin --data "$TYPO" >/dev/null
 check "j9b token operator new makes it" [ -s "$TYPO/operators.json" ]
+
+# serve moves operators.json into config/ while it holds the lock.
+MOVING=$T/moving
+"$SBIN" token operator new root --role admin --data "$MOVING" >/dev/null
+mkdir "$MOVING/config"
+hold "$MOVING/operators.lock" 60
+"$SBIN" token operator revoke root --data "$MOVING" > "$T/out" 2>&1 &
+CLI=$!
+sleep 0.5
+mv "$MOVING/operators.json" "$MOVING/config/operators.json"
+release
+wait "$CLI"; RC=$?
+check "j9c a revoke while the data dir is migrated finds the operator" eval \
+    'is "$RC" 0 && jq -e "has(\"root\") | not" "$MOVING/config/operators.json" >/dev/null'
 
 if [ "$(id -u)" != 0 ]; then
     chmod 400 "$DATA/operators.lock"
