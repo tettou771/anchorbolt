@@ -1287,8 +1287,18 @@ code they already have. The pieces, in `server/src/OAuth.{h,cpp}`:
   lasts 1 hour. The refresh token (`or-...`) lasts 30 days from its last use and
   is replaced on every use; the previous one still works for 60 seconds, and
   using it later than that ends the connection, as does using a code twice.
-  Only hashes are stored (`state/oauth.json`, 0600). A file that cannot be read
-  refuses every OAuth token and is not overwritten.
+  When that end cannot be saved at once, the tokens are refused from then on all
+  the same, and the next change of the file takes them out (a restart of `serve`
+  in between forgets it). Only hashes of tokens are stored (`state/oauth.json`,
+  0600). A file that cannot be read refuses every OAuth token and is not
+  overwritten.
+- **Old refresh tokens** are recognised without a list of them. A refresh token
+  is the id of its connection, a secret, and a MAC over both with a key that the
+  connection has in `state/oauth.json`. It works only while its hash is stored;
+  one with a good MAC and no hash is an old one, however long ago it was
+  replaced or expired, and ends the connection. A made-up one has no good MAC and
+  does nothing. Someone who reads the file can end a connection with the key, but
+  not use one. A connection keeps at most 32 tokens of each kind.
 - **An access token is good on `/mcp` and nowhere else**: not in a cookie, not at
   login, not on the dashboard's API. So an AI client can never approve its own
   call.
@@ -1296,8 +1306,11 @@ code they already have. The pieces, in `server/src/OAuth.{h,cpp}`:
   they are now, and never more than what was allowed. Revoking the operator ends
   their AI clients, and a new operator with the same name does not get them back
   (that is what `id` in `operators.json` is for). So does replacing them with
-  `token operator new`; renewing a token keeps them. While `operators.json` is
-  missing or cannot be read, every OAuth token is refused, but none is dropped.
+  `token operator new`; renewing a token keeps them. While `operators.json`
+  cannot be read, every OAuth token is refused, but none is dropped. The same
+  holds while it is missing, but only with `serve --require-auth`: without that,
+  a missing `operators.json` is open mode, where `/mcp` lets everyone in and
+  looks at no token.
 - **Limits per operator.** 8 codes not used yet and 32 connected AI clients; the
   oldest code, or the client unused for the longest, makes room for a new one.
 - **An error goes back to the client's redirect URI** only when that is on
@@ -1310,9 +1323,10 @@ code they already have. The pieces, in `server/src/OAuth.{h,cpp}`:
 - **Seeing and ending it.** The settings page, AI clients tab: everyone sees and
   revokes their own, an admin all. On the server machine:
   `anchorbolt-server token oauth list | revoke <id>`. Approvals show such a
-  request as `<operator> (<client name>)`. In notifications, in `approvals list`
-  and in the reboot record the client's name is reduced to letters, digits, `-`
-  and `_`, so it cannot carry a mention, a link or markup.
+  request as `<operator> (<client name>)`. In notifications, in the log, in
+  `approvals list` and in the reboot record the client's name, like the name of
+  the tool it asked for, is reduced to letters, digits, `-` and `_`, so it cannot
+  carry a mention, a link, markup or a line of its own.
 
 ### Approval queue
 
@@ -1355,10 +1369,16 @@ A request made through `/mcp` with operator `bob`'s token cannot be approved by
 `bob`'s dashboard session, because that token can sign in to the dashboard too
 (use another operator, or `anchorbolt-server approvals` on the server machine).
 A request from an AI client `bob` connected over OAuth can be: the client's
-token works on `/mcp` only, so the client cannot decide it itself. Dashboard commands and approval decisions need a signed-in
-session (`os-...`); logging in with an operator token exchanges it for one, so
-the cookie never carries the token itself. Sessions last 30 days (the cookie's
-lifetime) and `/api/logout` ends the session on the server.
+token works on `/mcp` only, so the client cannot decide it itself. This rule
+guards against mistakes, such as an AI that is given `bob`'s token and approves
+its own call. It does not guard against someone who holds an operator token and
+means to get around it: they can sign in, connect an AI client of their own and
+approve its request, or simply send the command from the dashboard, which needs
+no approval. Whoever has an operator token can do what that operator can.
+Dashboard commands and approval decisions need a signed-in session (`os-...`);
+logging in with an operator token exchanges it for one, so the cookie never
+carries the token itself. Sessions last 30 days (the cookie's lifetime) and
+`/api/logout` ends the session on the server.
 
 > **Open-mode caution:** with no operators registered, `/mcp` grants everyone
 > admin — which means remote restart to anyone with the URL. Register an
