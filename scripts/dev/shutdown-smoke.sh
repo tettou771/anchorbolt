@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+# Shutdown smoke test (Linux): how a venue (`anchorbolt start`) that is being
+# stopped tells the fleet server (`anchorbolt-server serve`). A tiny app (a
+# shell loop) is supervised by each venue; the venue talks to the server
+# through a small TCP proxy, so the test can make the server unreachable
+# (proxy gone: connection refused) or black-holed (proxy frozen with SIGSTOP:
+# connections are accepted, never answered) while the server keeps running.
+#
+#   - SIGTERM: the stop event arrives, it was recorded before the app was
+#     told to quit, and the stop path finished within its bound
+#   - venue and app terminated at the same moment: stop, no restart
+#   - SIGHUP (the terminal closed): stop, "terminal closed"
+#   - the app dies 3 s or more before the venue's SIGTERM, no system shutdown:
+#     restart, then stop (unchanged behaviour)
+#   - the app dies while the system is shutting down (a `systemctl` on PATH
+#     that answers is-system-running with "stopping"): stop "system
+#     shutdown", no restart, no respawn, the venue exits by itself
+#   - an app that ignores SIGTERM: the stop is recorded first anyway and the
+#     venue says its stop path overran the time an OS would give it
+#   - server unreachable / black-holed: the venue exits within its bound and
+#     the stop arrives when the venue starts again
+#   - SIGKILL: no stop (nothing on the machine can tell)
+#
+#   scripts/dev/shutdown-smoke.sh <path to anchorbolt binary>
+#
+# Everything lives in a temp dir (honors TMPDIR); the server, proxy and app
+# MCP ports are BASE_PORT, +1 and +2 (BASE_PORT defaults to 18360). Needs
+# python3, curl, jq. Takes under a minute.
+set -u
+
+BIN=${1:-}
+if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+    echo "usage: $0 <path to anchorbolt binary>" >&2
+    exit 2
+fi
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+if [ ! -x "$SBIN" ]; then
+    echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
+    exit 2
+fi
+for t in python3 curl jq; do
+    command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
+done
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-shutdownsmoke.XXXXXX")
+export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
+# start looks for remote desktop tools under this (empty) root instead of the
+# real install paths (a test hook), so none installed here is ever run.
+export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
+mkdir -p "$ANCHORBOLT_TEST_RD_ROOT" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
+BASE_PORT=${BASE_PORT:-18360}
+SPORT=$BASE_PORT PPORT=$((BASE_PORT + 1)) MCP=$((BASE_PORT + 2))
+SURL=http://127.0.0.1:$SPORT     # read by the test
+URL=http://127.0.0.1:$PPORT      # the venues' server: through the proxy
+DATA=$T/data
+EXIT_BOUND=6     # stop path with an unreachable server: drain 3 s (+1) and the rest
+
+SERVE_PID= PROXY_PID= VPID=
+PIDS=()          # everything this test started (kills only these)
+FAILS=0
+RESULTS=()
+
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+result() {  # $1 = PASS/FAIL, $2 = text
+    RESULTS+=("$1 $2"); log "$1 $2"
+    [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+}
+check() {  # $1 = text, rest = test command
+    local what=$1; shift
+    if "$@"; then result PASS "$what"; else result FAIL "$what"; fi
+}
+
+cleanup() {
+    local p
+    [ -n "$PROXY_PID" ] && kill -CONT "$PROXY_PID" 2>/dev/null
+    for p in "${PIDS[@]}"; do kill -9 "$p" 2>/dev/null; done
+    for f in "$T"/apps/*/pid; do [ -f "$f" ] && kill -9 "$(cat "$f")" 2>/dev/null; done
+    wait 2>/dev/null
+    if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "${T:?}"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# --- the server, the proxy, the app -----------------------------------------
+
+"$SBIN" serve --data "$DATA" --port "$SPORT" --bind 127.0.0.1 > "$T/serve.log" 2>&1 &
+SERVE_PID=$!; PIDS+=("$SERVE_PID")
+for _ in $(seq 50); do curl -s -o /dev/null "$SURL/" && break; sleep 0.2; done
+curl -s -o /dev/null "$SURL/" || { echo "serve did not come up; see $T/serve.log" >&2; exit 1; }
+
+cat > "$T/proxy.py" <<'EOF'
+import socket, sys, threading
+def pipe(a, b):
+    try:
+        while True:
+            d = a.recv(65536)
+            if not d: break
+            b.sendall(d)
+    except OSError: pass
+    for s in (a, b):
+        try: s.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+ls = socket.socket(); ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+ls.bind(('127.0.0.1', int(sys.argv[1]))); ls.listen(64)
+while True:
+    c, _ = ls.accept()
+    try: u = socket.create_connection(('127.0.0.1', int(sys.argv[2])))
+    except OSError: c.close(); continue
+    threading.Thread(target=pipe, args=(c, u), daemon=True).start()
+    threading.Thread(target=pipe, args=(u, c), daemon=True).start()
+EOF
+start_proxy() {
+    python3 -I "$T/proxy.py" "$PPORT" "$SPORT" &
+    PROXY_PID=$!; PIDS+=("$PROXY_PID")
+    for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/$PPORT) 2>/dev/null && return 0; sleep 0.1; done
+    echo "proxy did not come up" >&2; exit 1
+}
+stop_proxy() { kill -9 "$PROXY_PID" 2>/dev/null; wait "$PROXY_PID" 2>/dev/null; PROXY_PID=; }
+start_proxy
+
+# The app: writes its pid, and on SIGTERM the time (ms) it got it, then
+# quits after APP_TERM_DELAY seconds. APP_IGNORE_TERM=1: ignores SIGTERM.
+mkdir -p "$T/apps"
+cat > "$T/app.sh" <<'EOF'
+#!/bin/sh
+echo $$ > "$APP_DIR/pid"
+if [ "${APP_IGNORE_TERM:-0}" = 1 ]; then
+    trap 'date +%s%3N > "$APP_DIR/term"' TERM
+else
+    trap 'date +%s%3N > "$APP_DIR/term"; sleep "${APP_TERM_DELAY:-0}"; exit 143' TERM
+fi
+while :; do sleep 0.2; done
+EOF
+chmod +x "$T/app.sh"
+
+# A systemctl that reports the system state from a file (default "running")
+# and passes anything else on. On PATH for one scenario only.
+mkdir -p "$T/fakebin"
+cat > "$T/fakebin/systemctl" <<EOF
+#!/bin/sh
+if [ "\$1" = is-system-running ]; then cat "$T/system-state" 2>/dev/null || echo running; exit 1; fi
+exec $(command -v systemctl || echo /bin/false) "\$@"
+EOF
+chmod +x "$T/fakebin/systemctl"
+
+# --- helpers ------------------------------------------------------------------
+
+declare -A TOK
+start_venue() {  # $1 = id; env for the venue in VENV (e.g. "PATH=..")
+    local id=$1 d=$T/apps/$1
+    if [ -z "${TOK[$id]:-}" ]; then
+        mkdir -p "$d"
+        cp "$T/app.sh" "$d/app"
+        TOK[$id]=$("$SBIN" token agent new "$id" --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+    fi
+    rm -f "$d/pid" "$d/term"
+    env APP_DIR="$d" ${VENV:-} "$BIN" start -p "$d/app" --server "$URL" --token "${TOK[$id]}" \
+        --no-screenshots --watchdog-timeout 3 --port "$MCP" --log-dir "$d/vlog" \
+        >> "$d/venue.out" 2>&1 &
+    VPID=$!; PIDS+=("$VPID")
+    for _ in $(seq 100); do [ -s "$d/pid" ] && break; sleep 0.1; done
+    APID=$(cat "$d/pid" 2>/dev/null); PIDS+=("$APID")
+    # Running and reported: a heartbeat reached the server.
+    for _ in $(seq 100); do
+        [ "$(curl -s "$SURL/api/apps" | jq -r --arg id "$id" '.[] | select(.id == $id) | .reported')" = true ] && return 0
+        sleep 0.1
+    done
+    echo "venue $id did not report" >&2
+}
+gone_within() {  # $1 = pid, $2 = seconds; sets TOOK
+    local t0; t0=$(date +%s%N)
+    while kill -0 "$1" 2>/dev/null; do
+        if [ $(( ($(date +%s%N) - t0) / 1000000 )) -gt $(( $2 * 1000 )) ]; then
+            # Out of the way of the next scenario (it uses the same MCP port).
+            TOOK=timeout
+            kill -9 "$1" "${APID:-}" 2>/dev/null; wait "$1" 2>/dev/null
+            return 1
+        fi
+        sleep 0.05
+    done
+    TOOK=$(( ($(date +%s%N) - t0) / 1000000 ))ms
+    wait "$1" 2>/dev/null
+    return 0
+}
+events() {  # $1 = id: "event|text" per stored event, in arrival order
+    curl -s "$SURL/api/alert/$1" | jq -r '.alerts[] | "\(.event)|\(.text)"'
+}
+wait_events() {  # $1 = id, $2 = grep pattern, $3 = seconds
+    for _ in $(seq $(( $3 * 10 ))); do events "$1" | grep -q -- "$2" && return 0; sleep 0.1; done
+    return 1
+}
+count() { events "$1" | grep -c -- "$2"; }
+suplog() { cat "$T/apps/$1"/vlog/anchorbolt-*.log 2>/dev/null; }
+spool_stop_at() {  # $1 = id: record time (ms) of the newest stop in the venue's spool
+    cat "$T/apps/$1"/vlog/spool/rec-*.jsonl 2>/dev/null |
+        jq -r 'select(.kind == "event" and .data.event == "stop") | .at' | tail -n 1
+}
+
+# --- scenarios ----------------------------------------------------------------
+
+log "=== SIGTERM"
+APP_TERM_DELAY=1 start_venue term
+kill -TERM "$VPID"
+gone_within "$VPID" 10; took=$TOOK
+check "SIGTERM: venue exits ($took)" test "$took" != timeout
+check "SIGTERM: the stop arrived" wait_events term '^stop|anchorbolt stopped (restarts: 0)$' 5
+stopAt=$(spool_stop_at term); termAt=$(cat "$T/apps/term/term" 2>/dev/null)
+check "SIGTERM: stop recorded ($stopAt) before the app was told to quit ($termAt)" \
+    test -n "$stopAt" -a -n "$termAt" -a "${stopAt:-0}" -le "${termAt:-0}"
+check "SIGTERM: stop path finished within its bound" grep -q 'stop path finished in' <(suplog term)
+
+log "=== venue and app terminated together"
+start_venue together
+kill -TERM "$VPID" "$APID"
+gone_within "$VPID" 10
+check "together: the stop arrived" wait_events together '^stop|' 5
+check "together: no restart" test "$(count together '^restart|')" = 0
+
+log "=== SIGHUP"
+start_venue hup
+kill -HUP "$VPID"
+gone_within "$VPID" 10
+check "SIGHUP: stop, terminal closed" wait_events hup '^stop|anchorbolt stopped (restarts: 0; terminal closed)$' 5
+check "SIGHUP: the app is gone" bash -c "! kill -0 $APID 2>/dev/null"
+
+log "=== the app dies 3 s or more before the venue's SIGTERM (no shutdown)"
+start_venue appfirst
+kill -TERM "$APID"
+# Noticing the exit takes up to a poll (1 s), then the 2 s pause: SIGTERM
+# once the restart is out, not at a fixed time that races it.
+sleep 3
+wait_events appfirst '^restart|' 10
+kill -TERM "$VPID"
+gone_within "$VPID" 10
+check "app first: restart, then stop" \
+    bash -c "[ \"\$(curl -s $SURL/api/alert/appfirst | jq -r '[.alerts[].event] | join(\",\")')\" = restart,stop ]"
+
+log "=== the app dies while the system shuts down"
+if [ -d /run/systemd/system ]; then
+    echo running > "$T/system-state"
+    VENV="PATH=$T/fakebin:$PATH" start_venue shutdown
+    echo stopping > "$T/system-state"
+    kill -TERM "$APID"
+    if gone_within "$VPID" 10; then rc=0; else rc=timeout; fi
+    check "shutdown: the venue stops by itself ($TOOK)" test "$rc" = 0
+    check "shutdown: stop, system shutdown" wait_events shutdown '^stop|anchorbolt stopped (restarts: 0; system shutdown)$' 5
+    check "shutdown: no restart" test "$(count shutdown '^restart|')" = 0
+    check "shutdown: not started again" test "$(grep -c 'app launched' <(suplog shutdown))" = 1
+else
+    result SKIP "shutdown: no systemd here (/run/systemd/system), nothing to ask"
+fi
+
+log "=== an app that ignores SIGTERM"
+APP_IGNORE_TERM=1 start_venue stubborn
+kill -TERM "$VPID"
+gone_within "$VPID" 15; took=$TOOK
+check "stubborn: the stop arrived though the app took 5 s ($took)" wait_events stubborn '^stop|' 5
+check "stubborn: stop recorded before the app was told to quit" \
+    test "$(spool_stop_at stubborn)" -le "$(cat "$T/apps/stubborn/term" 2>/dev/null || echo 0)"
+check "stubborn: the stop path says it overran its bound" grep -q 'stop path still running after' <(suplog stubborn)
+
+for mode in refused blackholed; do
+    log "=== server $mode"
+    start_venue "$mode"
+    if [ $mode = refused ]; then stop_proxy; else kill -STOP "$PROXY_PID"; fi
+    sleep 1
+    kill -TERM "$VPID"
+    gone_within "$VPID" "$EXIT_BOUND"; took=$TOOK
+    check "$mode: venue exits within ${EXIT_BOUND}s ($took)" test "$took" != timeout
+    check "$mode: nothing arrived meanwhile" test "$(count "$mode" '^stop|')" = 0
+    [ $mode = blackholed ] && stop_proxy
+    start_proxy
+    start_venue "$mode"
+    check "$mode: the stop arrives with the next start" wait_events "$mode" '^stop|' 10
+    kill -TERM "$VPID"; gone_within "$VPID" 10
+done
+
+log "=== SIGKILL"
+start_venue killed
+kill -KILL "$VPID" "$APID"
+gone_within "$VPID" 5
+sleep 2
+check "SIGKILL: no stop" test "$(count killed '^stop|')" = 0
+
+echo
+log "summary:"
+for r in "${RESULTS[@]}"; do echo "  $r"; done
+if [ "$FAILS" -gt 0 ]; then
+    log "$FAILS check(s) FAILED (run with KEEP=1 to keep the scratch dir)"
+    exit 1
+fi
+log "all checks passed"
