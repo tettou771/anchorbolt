@@ -565,17 +565,20 @@ string exactText(const string& s) {
             if (i + k >= s.size() || ((unsigned char)s[i + k] & 0xc0) != 0x80) { n = 0; break; }
             cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3f);
         }
+        if ((n == 3 && cp < 0x800) || (n == 4 && (cp < 0x10000 || cp > 0x10ffff))) n = 0;   // overlong
         if (!(n == 1 && (isalnum(c) || (c && strchr("_-./:", c))))) plain = false;
         // Nothing to see, or it changes how the rest is seen: controls, spaces
         // other than ' ', fillers, joiners, direction marks, variation selectors,
-        // private use and tags.
+        // private use, tags, format controls of scripts and music, noncharacters.
         bool hidden = cp < 0x20 || (cp >= 0x7f && cp <= 0xa0) || cp == 0xad || cp == 0x34f || cp == 0x61c ||
                       cp == 0x115f || cp == 0x1160 || cp == 0x1680 || cp == 0x17b4 || cp == 0x17b5 ||
                       (cp >= 0x180b && cp <= 0x180f) || (cp >= 0x2000 && cp <= 0x200f) ||
                       (cp >= 0x2028 && cp <= 0x202f) || (cp >= 0x205f && cp <= 0x206f) || cp == 0x2800 ||
                       cp == 0x3000 || cp == 0x3164 || (cp >= 0xd800 && cp <= 0xf8ff) ||
                       (cp >= 0xfe00 && cp <= 0xfe0f) || cp == 0xfeff || cp == 0xffa0 ||
-                      (cp >= 0xfff0 && cp <= 0xfffb) || cp >= 0xe0000;
+                      (cp >= 0xfff0 && cp <= 0xfffb) || (cp >= 0xfdd0 && cp <= 0xfdef) ||
+                      (cp & 0xfffe) == 0xfffe || (cp >= 0x13430 && cp <= 0x13440) ||
+                      (cp >= 0x1bca0 && cp <= 0x1bca3) || (cp >= 0x1d173 && cp <= 0x1d17a) || cp >= 0xe0000;
         char esc[16] = "";
         if (n == 0) snprintf(esc, sizeof(esc), "\\x%02x", c);
         else if (c == '\n') snprintf(esc, sizeof(esc), "\\n");
@@ -588,7 +591,9 @@ string exactText(const string& s) {
         i += max<size_t>(n, 1);
     }
     if (!plain) out = '"' + out + '"';
-    return i < s.size() ? out + "... (" + to_string(s.size()) + " bytes)" : out;
+    if (i >= s.size()) return out;
+    // Two long names that start the same are told apart by the hash of the whole.
+    return out + "... (" + to_string(s.size()) + " bytes, sha256 " + sha::sha256Hex(s).substr(0, 16) + ")";
 }
 
 string displayName(const string& name, const string& via) {

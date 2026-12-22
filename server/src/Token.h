@@ -128,7 +128,8 @@ std::string plainText(const std::string& s);
 
 // Text from outside as it is, for telling two names apart on a terminal: what
 // cannot be seen is written as an escape (\n, \u202e), and anything but letters,
-// digits and _-./: puts it in quotes, so its spaces are no columns of ours.
+// digits and _-./: puts it in quotes, so its spaces are no columns of ours. One of
+// more than 200 bytes is cut, with its size and a hash of the whole.
 std::string exactText(const std::string& s);
 
 // "<operator>" or "<operator> (<AI client>)", for people to read; the client's
