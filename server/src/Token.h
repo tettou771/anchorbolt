@@ -1,11 +1,14 @@
 #pragma once
 
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <TrussC.h>  // tc::Json
+
+#include "RegistryLock.h"
 
 // Token management. Registries live under the data dir's config/ (human-set,
 // kept on cleanup) and state/ (machine-made, safe to wipe); a dir without
@@ -18,11 +21,13 @@
 //     frames) must carry it), its wall group, the hidden flag and the
 //     operator's description. Mirrors the settings Apps tab.
 //
-//   config/operators.json  {name: {role, hash, created, scope?}}
+//   config/operators.json  {name: {id, role, hash, created, scope?}}
 //     humans (and AIs) at the dashboard. Roles: viewer (read-only),
 //     operator (+ restart/update/tools/clear), admin (+ token management).
 //     Any registered => the dashboard requires login (cookie). Optional
-//     "scope" narrows what an operator sees (groups / app:<id>).
+//     "scope" narrows what an operator sees (groups / app:<id>). "id" is
+//     random and stays through a renew: it tells an operator from a later
+//     one with the same name (missing in older files until it is needed).
 //
 //   config/shares.json     {sha256(share-tok): {scope?, expires, created}}
 //                          — read-only share links delivered as URLs
@@ -30,11 +35,13 @@
 //                          — login-code sessions (resolve to a live operator)
 //   state/codes.json       {6-digit: {kind, subject, expires}}
 //                          — single-use pairing / login codes (10 min TTL)
+//   state/oauth.json       AI clients connected over OAuth (see OAuth.h)
 //
 // Tokens are shown once; only SHA-256 hashes are stored. A missing or empty
 // operator registry = open dashboard (bootstrap path), unless
 // `serve --require-auth`; a registry that is present but corrupt denies
-// everything instead. All registry writes are atomic (temp file + rename).
+// everything instead. All registry writes are atomic (temp file + rename), and
+// those of operators.json are made under operators.lock.
 // Verification checks the file per request: revocation is instant, no
 // sessions to invalidate. (The app roster is parsed once and reused while a
 // stat of the file shows it unchanged; any rewrite, by serve or the CLI,
@@ -43,6 +50,7 @@
 // CLI: anchorbolt-server token agent new|revoke <app-id>
 //      anchorbolt-server token operator new <name> --role viewer|operator|admin [--scope a,app:b]
 //      anchorbolt-server token operator revoke <name>
+//      anchorbolt-server token oauth list | revoke <id>
 //      anchorbolt-server token list
 int cmdToken(const std::vector<std::string>& args);
 
@@ -75,6 +83,8 @@ struct Operator {
     std::string name;
     std::string role;                 // "viewer" | "operator" | "admin"
     std::vector<std::string> scope;   // group names or "app:<id>"; empty = all
+    std::string id;                   // operators.json "id"; empty for a share link
+    std::string via;                  // the AI client asking on their behalf (OAuth), else empty
 };
 
 // Never fall back to open mode: with no operators registered every call that
@@ -88,9 +98,43 @@ bool operatorsEnabled(const std::string& dataDir);
 
 // Who is this token? Accepts operator tokens AND login-code session tokens
 // (resolved back to their operator, so revoking the operator kills sessions).
-// nullopt = invalid/revoked.
+// nullopt = invalid/revoked. An OAuth access token is never accepted here: it
+// is good on /mcp only (oauth::verifyAccess).
 std::optional<Operator> verifyOperator(const std::string& dataDir,
                                        const std::string& tok);
+
+// The operator with this name as they are now. nullopt = none; *unknown is set
+// when the registry is missing or cannot be read.
+std::optional<Operator> operatorNamed(const std::string& dataDir,
+                                      const std::string& name, bool* unknown = nullptr);
+
+// The operator's id in `id`, created now if they have none yet.
+Stored ensureOperatorId(const std::string& dataDir, const std::string& name, std::string& id);
+
+// The lock every writer of operators.json holds (serve, and the CLI beside it).
+RegistryLock::Gate& operatorsGate();
+std::filesystem::path operatorsLockPath(const std::string& dataDir);
+
+// A name that someone we do not know chose (an AI client's, or a tool's it
+// asked for), for a line of text that is also read by other software: letters,
+// digits, - and (inside a word) _ only, the rest becomes a space. So it is no mention, link
+// or markup in a chat, and cannot close a bracket to add words of ours.
+std::string plainName(const std::string& s);
+
+// Text from outside on one line of a terminal: without control characters,
+// invisible ones and those that turn the writing direction; a line break or a
+// tab becomes a space.
+std::string plainText(const std::string& s);
+
+// Text from outside as it is, for telling two names apart on a terminal: what
+// cannot be seen is written as an escape (\n, \u202e), and anything but letters,
+// digits and _-./: puts it in quotes, so its spaces are no columns of ours. One of
+// more than 200 bytes is cut, with its size and a hash of the whole.
+std::string exactText(const std::string& s);
+
+// "<operator>" or "<operator> (<AI client>)", for people to read; the client's
+// name goes through plainName.
+std::string displayName(const std::string& name, const std::string& via);
 
 // viewer=1 operator=2 admin=3; unknown=0. For "at least this role" checks.
 int roleRank(const std::string& role);
@@ -101,22 +145,24 @@ bool inScope(const Operator& op, const std::string& appId,
              const std::string& group);
 
 // Mint (or replace) an operator. Returns the plaintext "op-..." token
-// (shown once). Empty on invalid role or write failure.
+// (shown once). Empty on invalid role (*how is NotFound) or write failure.
+// Replacing makes a new operator: the AI clients the old one had connected stop
+// working.
 std::string mintOperator(const std::string& dataDir, const std::string& name,
                          const std::string& role,
-                         const std::vector<std::string>& scope);
+                         const std::vector<std::string>& scope, Stored* how = nullptr);
 
 // Re-mint an operator's token keeping its role + scope (recovery without the
 // risk of changing the role). Returns the new token, or empty if not found.
-std::string renewOperator(const std::string& dataDir, const std::string& name);
+std::string renewOperator(const std::string& dataDir, const std::string& name, Stored* how = nullptr);
 
 // Remove an operator (and, implicitly, all their sessions — verifyOperator
 // resolves sessions through operators.json, so an absent operator is dead).
-bool revokeOperator(const std::string& dataDir, const std::string& name);
+Stored revokeOperator(const std::string& dataDir, const std::string& name);
 
-// Replace an operator's scope. False if the operator does not exist.
-bool setOperatorScope(const std::string& dataDir, const std::string& name,
-                      const std::vector<std::string>& scope);
+// Replace an operator's scope.
+Stored setOperatorScope(const std::string& dataDir, const std::string& name,
+                        const std::vector<std::string>& scope);
 
 // Operators as a JSON array [{name, role, scope, created}] for admin UIs.
 tc::Json listOperators(const std::string& dataDir);

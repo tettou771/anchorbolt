@@ -1,4 +1,7 @@
 #include "Token.h"
+#include "FileStamp.h"
+#include "OAuth.h"
+#include "RegistryLock.h"
 #include "Sha.h"
 #include "common/DataDir.h"
 #include "common/FileUtil.h"
@@ -8,6 +11,7 @@
 #include <TrussC.h>
 
 #include <atomic>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -15,9 +19,6 @@
 #include <memory>
 #include <mutex>
 #include <random>
-#ifndef _WIN32
-#include <sys/stat.h>
-#endif
 
 using namespace std;
 using namespace tc;
@@ -34,7 +35,7 @@ enum class Reg { Missing, Ok, Bad };
 Reg loadRegistryEx(const fs::path& path, Json& out) {
     out = Json::object();
     error_code ec;
-    if (!fs::exists(path, ec)) return Reg::Missing;
+    if (!fs::exists(path, ec) && !ec) return Reg::Missing;   // an error is not "missing"
     ifstream in(path);
     if (!in) {
         logError("anchorbolt") << "cannot read " << path.string();
@@ -60,7 +61,9 @@ Json loadRegistry(const fs::path& path) {
 bool saveRegistry(const string& dataDir, const fs::path& path, const Json& j) {
     error_code ec;
     fs::create_directories(dataDir, ec);
-    return fileutil::writeAtomic(path, j.dump(2) + "\n");
+    if (!fileutil::writeAtomic(path, j.dump(2) + "\n", true, true)) return false;
+    fileutil::syncPath(path.parent_path(), true);   // see writeOwnerOnly
+    return true;
 }
 
 // Layout (v0.8.1): config/ holds what a human set up (kept on cleanup),
@@ -114,44 +117,6 @@ Json loadApps(const string& dataDir, bool* bad = nullptr) {
     for (auto& [id, g] : groups.items())
         if (g.is_string() && !g.get<string>().empty()) out[id]["group"] = g;
     return out;
-}
-
-// What a stat says about a registry file. Every write replaces the file
-// (temp + rename: a new inode, new times), whether serve or a CLI command on
-// the same machine made it, so a changed stamp means changed content.
-struct FileStamp {
-    bool exists = false;
-    uintmax_t ino = 0, size = 0;
-    int64_t mtimeNs = 0, ctimeNs = 0;
-    bool operator==(const FileStamp& o) const {
-        return exists == o.exists && ino == o.ino && size == o.size &&
-               mtimeNs == o.mtimeNs && ctimeNs == o.ctimeNs;
-    }
-};
-
-FileStamp stampOf(const fs::path& p) {
-    FileStamp s;
-#ifdef _WIN32
-    error_code ec;
-    s.size = fs::file_size(p, ec);
-    if (ec) return FileStamp{};
-    s.mtimeNs = (int64_t)fs::last_write_time(p, ec).time_since_epoch().count();
-    s.exists = !ec;
-#else
-    struct stat st;
-    if (::stat(p.c_str(), &st) != 0) return s;
-    s.exists = true;
-    s.ino = (uintmax_t)st.st_ino;
-    s.size = (uintmax_t)st.st_size;
-#ifdef __APPLE__
-    s.mtimeNs = (int64_t)st.st_mtimespec.tv_sec * 1000000000 + st.st_mtimespec.tv_nsec;
-    s.ctimeNs = (int64_t)st.st_ctimespec.tv_sec * 1000000000 + st.st_ctimespec.tv_nsec;
-#else
-    s.mtimeNs = (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
-    s.ctimeNs = (int64_t)st.st_ctim.tv_sec * 1000000000 + st.st_ctim.tv_nsec;
-#endif
-#endif
-    return s;
 }
 
 // The parsed roster, kept between requests: agent auth reads it on every
@@ -218,6 +183,34 @@ bool saveApps(const string& dataDir, const Json& apps) {
            saveRegistry(dataDir, fs::path(dataDir) / "groups.json", groups);
 }
 
+// Load, change, save operators.json, under the lock that every writer of it
+// takes, in serve and in the CLI. `change` returns false when there is no such
+// operator; nothing is written then. Only with `create` may there be no
+// operators.json, or no data dir, yet.
+template <class F>
+Stored changeOperators(const string& dataDir, F change, bool create = false) {
+    error_code ec;
+    if (create) {
+        fs::create_directories(dataDir, ec);
+    } else if (!fs::exists(operatorsPath(dataDir), ec) && !ec &&
+               !fs::exists(token::operatorsLockPath(dataDir), ec) && !ec) {
+        // A wrong --data: leave nothing in it. With a lock file there, serve may
+        // be moving operators.json just now; look again once we hold the lock.
+        return Stored::NotFound;
+    }
+    RegistryLock lock(token::operatorsGate(), token::operatorsLockPath(dataDir));
+    if (lock.state() != Stored::Ok) {
+        logError("anchorbolt") << lock.problem();
+        return lock.state();
+    }
+    Json ops;
+    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return Stored::Failed;
+    if (!change(ops)) return Stored::NotFound;
+    if (saveRegistry(dataDir, operatorsPath(dataDir), ops)) return Stored::Ok;
+    logError("anchorbolt") << "cannot write " << operatorsPath(dataDir).string();
+    return Stored::Failed;
+}
+
 // Drop an entry once nothing is left in it (no token, no group, not hidden,
 // no description) — a fully-reset app should disappear from the roster.
 void pruneAppEntry(Json& apps, const string& id) {
@@ -246,6 +239,10 @@ vector<string> scopeVec(const Json& entry) {
     return out;
 }
 
+token::Operator operatorFrom(const string& name, const Json& entry) {
+    return token::Operator{name, jsafe::str(entry, "role", "viewer"), scopeVec(entry), jsafe::str(entry, "id"), ""};
+}
+
 // To stderr with exit 1 on a bad call; to stdout with exit 0 for --help.
 int usage(bool requested = false) {
     (requested ? cout : cerr) <<
@@ -253,8 +250,12 @@ int usage(bool requested = false) {
         "       anchorbolt-server token agent revoke <app-id>     [--data <dir>]\n"
         "       anchorbolt-server token operator new <name> --role viewer|operator|admin\n"
         "                                 [--scope <g1,app:id,...>] [--data <dir>]\n"
+        "           (an existing name is replaced: its old token, its role and the AI\n"
+        "           clients it connected over OAuth end; 'renew' changes the token only)\n"
         "       anchorbolt-server token operator revoke <name>    [--data <dir>]\n"
         "       anchorbolt-server token renew <name>              [--data <dir>]\n"
+        "       anchorbolt-server token oauth list               [--data <dir>]\n"
+        "       anchorbolt-server token oauth revoke <id>        [--data <dir>]\n"
         "       anchorbolt-server token list                     [--data <dir>]" << endl;
     return requested ? 0 : 1;
 }
@@ -369,13 +370,15 @@ bool operatorsEnabled(const string& dataDir) {
 
 optional<Operator> verifyOperator(const string& dataDir, const string& tok) {
     if (tok.empty()) return nullopt;
+    // An AI client's token is no login: it must never decide an approval.
+    if (tok.rfind("oa-", 0) == 0 || tok.rfind("or-", 0) == 0) return nullopt;
     Json ops;
     if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return nullopt;  // fail closed
     string hash = sha::sha256Hex(tok);
     // Direct operator token.
     for (auto& [name, entry] : ops.items()) {
         if (entry.is_object() && entry.value("hash", "") == hash) {
-            return Operator{name, entry.value("role", "viewer"), scopeVec(entry)};
+            return operatorFrom(name, entry);
         }
     }
     // Login-code session token: resolve the session hash back to a live
@@ -395,7 +398,7 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok) {
         }
         string name = jsafe::str(sessions[hash], "name");
         if (live && ops.contains(name) && ops[name].is_object()) {
-            return Operator{name, jsafe::str(ops[name], "role", "viewer"), scopeVec(ops[name])};
+            return operatorFrom(name, ops[name]);
         }
         sessions.erase(hash);
         saveRegistry(dataDir, sessionsPath(dataDir), sessions);
@@ -406,7 +409,7 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok) {
     if (shares.contains(hash) && shares[hash].is_object()) {
         int64_t exp = shares[hash].value("expires", (int64_t)0);
         if (exp == 0 || (int64_t)time(nullptr) < exp)
-            return Operator{"share", "viewer", scopeVec(shares[hash])};
+            return Operator{"share", "viewer", scopeVec(shares[hash]), "", ""};
         shares.erase(hash);
         saveRegistry(dataDir, sharesPath(dataDir), shares);
     }
@@ -460,6 +463,143 @@ bool revokeShare(const string& dataDir, const string& hashPrefix) {
     return false;
 }
 
+optional<Operator> operatorNamed(const string& dataDir, const string& name, bool* unknown) {
+    Json ops;
+    if (loadRegistryEx(operatorsPath(dataDir), ops) != Reg::Ok) {
+        if (unknown) *unknown = true;
+        return nullopt;
+    }
+    auto it = ops.find(name);
+    if (it == ops.end() || !it->is_object()) return nullopt;
+    return operatorFrom(name, *it);
+}
+
+RegistryLock::Gate& operatorsGate() {
+    static RegistryLock::Gate gate;
+    return gate;
+}
+
+// In the data dir itself, so it is the same file before and after serve moves
+// operators.json into config/.
+fs::path operatorsLockPath(const string& dataDir) { return fs::path(dataDir) / "operators.lock"; }
+
+Stored ensureOperatorId(const string& dataDir, const string& name, string& id) {
+    return changeOperators(dataDir, [&](Json& ops) {
+        if (!ops.contains(name) || !ops[name].is_object()) return false;
+        id = jsafe::str(ops[name], "id");
+        if (id.empty()) ops[name]["id"] = id = secret::mint().substr(0, 16);
+        return true;
+    });
+}
+
+string plainName(const string& s) {
+    constexpr size_t kMaxChars = 64;
+    string out;
+    size_t chars = 0;
+    bool gap = false;
+    for (size_t i = 0; i < s.size() && chars < kMaxChars;) {
+        unsigned char c = (unsigned char)s[i];
+        size_t n = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+        if (i + n > s.size()) break;
+        uint32_t cp = n == 1 ? c : c & (0x7f >> n);
+        for (size_t k = 1; k < n; ++k) cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3f);
+        // A point only in a number ("2.1"): chats make a link of "a.example".
+        bool point = c == '.' && i > 0 && isdigit((unsigned char)s[i - 1]) &&
+                     i + 1 < s.size() && isdigit((unsigned char)s[i + 1]);
+        // Letters and digits of any script. Symbols and punctuation go: ASCII,
+        // Latin-1, U+2000-2BFF and 2E00-2E7F, CJK and full-width forms (their brackets, @
+        // and < look like the ASCII ones).
+        bool keep = n == 1 ? isalnum(c) || c == '-' || c == '_' || point
+                           : cp >= 0xc0 && !(cp >= 0x2000 && cp <= 0x2bff) && !(cp >= 0x3000 && cp <= 0x303f) &&
+                             !(cp >= 0x2e00 && cp <= 0x2e7f) && cp != 0xfd3e && cp != 0xfd3f && !(cp >= 0xfe00 && cp <= 0xfe6f) &&
+                             !(cp >= 0xff00 && cp <= 0xff0f) && !(cp >= 0xff1a && cp <= 0xff20) &&
+                             !(cp >= 0xff3b && cp <= 0xff40) && !(cp >= 0xff5b && cp <= 0xff65) &&
+                             !(cp >= 0xffe0 && cp <= 0xffff) && cp < 0xe0000;
+        if (keep) {
+            if (gap && !out.empty()) { out.push_back(' '); ++chars; }
+            out.append(s, i, n);
+            ++chars;
+        }
+        gap = !keep;
+        i += n;
+    }
+    // "_word_" is markup in a chat: a _ stays only inside a word.
+    string text;
+    for (size_t i = 0; i < out.size();) {
+        size_t end = min(out.find(' ', i), out.size());
+        size_t a = out.find_first_not_of('_', i), b = out.find_last_not_of('_', end - 1);
+        if (a < end) text += (text.empty() ? "" : " ") + out.substr(a, b + 1 - a);
+        i = end + 1;
+    }
+    return text.empty() ? "unnamed" : text;
+}
+
+string plainText(const string& s) {
+    string out;
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = (unsigned char)s[i];
+        size_t n = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+        if (i + n > s.size()) break;
+        uint32_t cp = n == 1 ? c : c & (0x7f >> n);
+        for (size_t k = 1; k < n; ++k) cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3f);
+        bool drop = cp < 0x20 || (cp >= 0x7f && cp < 0xa0) || cp == 0xad || cp == 0x61c ||
+                    (cp >= 0x200b && cp <= 0x200f) || (cp >= 0x2028 && cp <= 0x202e) ||
+                    (cp >= 0x2060 && cp <= 0x206f) || cp == 0xfeff || cp >= 0xe0000;
+        if (c == '\n' || c == '\r' || c == '\t') out.push_back(' ');
+        else if (!drop) out.append(s, i, n);
+        i += n;
+    }
+    return out;
+}
+
+string exactText(const string& s) {
+    constexpr size_t kMaxBytes = 200;
+    string out;
+    bool plain = !s.empty();
+    size_t i = 0;
+    while (i < s.size() && i < kMaxBytes) {
+        unsigned char c = (unsigned char)s[i];
+        size_t n = c < 0x80 ? 1 : c < 0xc2 ? 0 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : c < 0xf5 ? 4 : 0;
+        uint32_t cp = n <= 1 ? c : c & (0x7f >> n);
+        for (size_t k = 1; k < n; ++k) {
+            if (i + k >= s.size() || ((unsigned char)s[i + k] & 0xc0) != 0x80) { n = 0; break; }
+            cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3f);
+        }
+        if ((n == 3 && cp < 0x800) || (n == 4 && (cp < 0x10000 || cp > 0x10ffff))) n = 0;   // overlong
+        if (!(n == 1 && (isalnum(c) || (c && strchr("_-./:", c))))) plain = false;
+        // Nothing to see, or it changes how the rest is seen: controls, spaces
+        // other than ' ', fillers, joiners, direction marks, variation selectors,
+        // private use, tags, format controls of scripts and music, noncharacters.
+        bool hidden = cp < 0x20 || (cp >= 0x7f && cp <= 0xa0) || cp == 0xad || cp == 0x34f || cp == 0x61c ||
+                      cp == 0x115f || cp == 0x1160 || cp == 0x1680 || cp == 0x17b4 || cp == 0x17b5 ||
+                      (cp >= 0x180b && cp <= 0x180f) || (cp >= 0x2000 && cp <= 0x200f) ||
+                      (cp >= 0x2028 && cp <= 0x202f) || (cp >= 0x205f && cp <= 0x206f) || cp == 0x2800 ||
+                      cp == 0x3000 || cp == 0x3164 || (cp >= 0xd800 && cp <= 0xf8ff) ||
+                      (cp >= 0xfe00 && cp <= 0xfe0f) || cp == 0xfeff || cp == 0xffa0 ||
+                      (cp >= 0xfff0 && cp <= 0xfffb) || (cp >= 0xfdd0 && cp <= 0xfdef) ||
+                      (cp & 0xfffe) == 0xfffe || (cp >= 0x13430 && cp <= 0x13440) ||
+                      (cp >= 0x1bca0 && cp <= 0x1bca3) || (cp >= 0x1d173 && cp <= 0x1d17a) || cp >= 0xe0000;
+        char esc[16] = "";
+        if (n == 0) snprintf(esc, sizeof(esc), "\\x%02x", c);
+        else if (c == '\n') snprintf(esc, sizeof(esc), "\\n");
+        else if (c == '\r') snprintf(esc, sizeof(esc), "\\r");
+        else if (c == '\t') snprintf(esc, sizeof(esc), "\\t");
+        else if (c == '"' || c == '\\') snprintf(esc, sizeof(esc), "\\%c", c);
+        else if (hidden) snprintf(esc, sizeof(esc), cp > 0xffff ? "\\U%08x" : "\\u%04x", (unsigned)cp);
+        if (*esc) out += esc;
+        else out.append(s, i, n);
+        i += max<size_t>(n, 1);
+    }
+    if (!plain) out = '"' + out + '"';
+    if (i >= s.size()) return out;
+    // Two long names that start the same are told apart by the hash of the whole.
+    return out + "... (" + to_string(s.size()) + " bytes, sha256 " + sha::sha256Hex(s).substr(0, 16) + ")";
+}
+
+string displayName(const string& name, const string& via) {
+    return via.empty() ? name : name + " (" + plainName(via) + ")";
+}
+
 int roleRank(const string& role) {
     if (role == "admin") return 3;
     if (role == "operator") return 2;
@@ -478,48 +618,54 @@ bool inScope(const Operator& op, const string& appId, const string& group) {
 }
 
 string mintOperator(const string& dataDir, const string& name,
-                    const string& role, const vector<string>& scope) {
+                    const string& role, const vector<string>& scope, Stored* how) {
+    if (how) *how = Stored::NotFound;
     if (!validRole(role)) return "";
-    Json ops;
-    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return "";
     string tok = mintToken("op-");
-    Json entry = {{"role", role},
-                  {"hash", sha::sha256Hex(tok)},
-                  {"created", getTimestampString("%Y-%m-%d")}};
-    if (!scope.empty()) entry["scope"] = scope;
-    // Preserve an existing scope when replacing without an explicit new one.
-    else if (ops.contains(name) && ops[name].is_object() && ops[name].contains("scope"))
-        entry["scope"] = ops[name]["scope"];
-    ops[name] = entry;
-    if (!saveRegistry(dataDir, operatorsPath(dataDir), ops)) return "";
-    return tok;
+    Stored r = changeOperators(dataDir, [&](Json& ops) {
+        Json entry = {{"id", secret::mint().substr(0, 16)},
+                      {"role", role},
+                      {"hash", sha::sha256Hex(tok)},
+                      {"created", getTimestampString("%Y-%m-%d")}};
+        if (!scope.empty()) entry["scope"] = scope;
+        // Preserve an existing scope when replacing without an explicit new one.
+        else if (ops.contains(name) && ops[name].is_object() && ops[name].contains("scope"))
+            entry["scope"] = ops[name]["scope"];
+        ops[name] = entry;
+        return true;
+    }, true);
+    if (how) *how = r;
+    return r == Stored::Ok ? tok : "";
 }
 
-bool revokeOperator(const string& dataDir, const string& name) {
-    Json ops;
-    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return false;
-    if (!ops.contains(name)) return false;
-    ops.erase(name);
-    return saveRegistry(dataDir, operatorsPath(dataDir), ops);
+Stored revokeOperator(const string& dataDir, const string& name) {
+    return changeOperators(dataDir, [&](Json& ops) { return ops.erase(name) > 0; });
 }
 
 // Re-mint an existing operator's token, keeping its role + scope unchanged (so a
 // recovery can't accidentally change the role). Empty if the operator is unknown.
-string renewOperator(const string& dataDir, const string& name) {
-    Json ops;
-    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return "";
-    if (!ops.contains(name) || !ops[name].is_object()) return "";
-    return mintOperator(dataDir, name, ops[name].value("role", "viewer"), scopeVec(ops[name]));
+string renewOperator(const string& dataDir, const string& name, Stored* how) {
+    string tok = mintToken("op-");
+    Stored r = changeOperators(dataDir, [&](Json& ops) {
+        if (!ops.contains(name) || !ops[name].is_object()) return false;
+        // The same person with a new token: the id stays, and with it the AI
+        // clients they connected.
+        ops[name]["hash"] = sha::sha256Hex(tok);
+        ops[name]["created"] = getTimestampString("%Y-%m-%d");
+        return true;
+    });
+    if (how) *how = r;
+    return r == Stored::Ok ? tok : "";
 }
 
-bool setOperatorScope(const string& dataDir, const string& name,
-                      const vector<string>& scope) {
-    Json ops;
-    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return false;
-    if (!ops.contains(name) || !ops[name].is_object()) return false;
-    if (scope.empty()) ops[name].erase("scope");
-    else ops[name]["scope"] = scope;
-    return saveRegistry(dataDir, operatorsPath(dataDir), ops);
+Stored setOperatorScope(const string& dataDir, const string& name,
+                        const vector<string>& scope) {
+    return changeOperators(dataDir, [&](Json& ops) {
+        if (!ops.contains(name) || !ops[name].is_object()) return false;
+        if (scope.empty()) ops[name].erase("scope");
+        else ops[name]["scope"] = scope;
+        return true;
+    });
 }
 
 Json listOperators(const string& dataDir) {
@@ -702,6 +848,20 @@ optional<pair<string, string>> redeemCode(const string& dataDir, const string& c
 
 } // namespace token
 
+namespace {
+
+// The CLI's error for a change of operators.json that was not saved.
+int operatorsNotSaved(const string& dataDir, Stored how) {
+    if (how == Stored::Busy)
+        cerr << "anchorbolt-server token: " << token::operatorsLockPath(dataDir).string()
+             << " is held by another command - nothing was changed, try again" << endl;
+    else
+        cerr << "anchorbolt-server token: cannot write operator registry - nothing was changed" << endl;
+    return 1;
+}
+
+} // namespace
+
 int cmdToken(const vector<string>& args) {
     for (auto& a : args) if (a == "-h" || a == "--help") return usage(true);
     string dataDir;
@@ -731,7 +891,9 @@ int cmdToken(const vector<string>& args) {
             cerr << "usage: anchorbolt-server token renew <operator-name>" << endl;
             return 1;
         }
-        string tok = token::renewOperator(dataDir, rest[1]);
+        Stored how = Stored::Ok;
+        string tok = token::renewOperator(dataDir, rest[1], &how);
+        if (how == Stored::Busy || how == Stored::Failed) return operatorsNotSaved(dataDir, how);
         if (tok.empty()) {
             cerr << "no operator named '" << rest[1] << "'. Create one with:\n"
                  << "  anchorbolt-server token operator new " << rest[1]
@@ -740,8 +902,20 @@ int cmdToken(const vector<string>& args) {
         }
         cout << "renewed operator '" << rest[1] << "' (role + scope unchanged):\n\n  "
              << tok << "\n\nshown once - paste it into the dashboard login." << endl;
+        // The one who runs this after a leak must not think it ended those too.
+        size_t clients = oauth::grantsOf(dataDir, rest[1]);
+        if (clients > 0)
+            cout << "\n" << clients << " AI client" << (clients == 1 ? "" : "s") << " that '" << rest[1]
+                 << "' connected over OAuth stay" << (clients == 1 ? "s" : "") << " connected\n"
+                    "(see: anchorbolt-server token oauth list). If the old token leaked, end them\n"
+                    "too, giving the same --role and --scope again: anchorbolt-server token operator new "
+                 << rest[1] << endl;
         return 0;
     }
+
+    // token oauth list | revoke <id> — AI clients connected from a browser.
+    if (rest[0] == "oauth")
+        return oauth::cmdOauth(dataDir, vector<string>(rest.begin() + 1, rest.end()));
 
     // token list — both classes in one view.
     if (rest[0] == "list") {
@@ -778,6 +952,12 @@ int cmdToken(const vector<string>& args) {
         } else {
             cout << "operators: none (dashboard is open)" << endl;
         }
+        Json clients;
+        if (!oauth::listGrants(dataDir, clients))
+            cout << "AI clients (OAuth): cannot read state/oauth.json" << endl;
+        else if (!clients.empty())
+            cout << "AI clients (OAuth): " << clients.size()
+                 << " connected - see: anchorbolt-server token oauth list" << endl;
         return 0;
     }
 
@@ -827,11 +1007,11 @@ int cmdToken(const vector<string>& args) {
             Json before = token::listOperators(dataDir);
             bool replacing = false;
             for (auto& e : before) if (e.value("name", "") == id) replacing = true;
-            string tok = token::mintOperator(dataDir, id, role, scope);
-            if (tok.empty()) {
-                cerr << "anchorbolt-server token: cannot write operator registry" << endl;
-                return 1;
-            }
+            // Asked before: replacing them takes these away.
+            size_t clients = oauth::grantsOf(dataDir, id);
+            Stored how = Stored::Ok;
+            string tok = token::mintOperator(dataDir, id, role, scope, &how);
+            if (tok.empty()) return operatorsNotSaved(dataDir, how);
             cout << (replacing ? "replaced operator '" : "new operator '")
                  << id << "' (" << role;
             if (!scope.empty()) {
@@ -842,10 +1022,16 @@ int cmdToken(const vector<string>& args) {
                  << "shown once - only its hash is stored. Paste it into the dashboard\n"
                  << "login. NOTE: with at least one operator registered, the dashboard\n"
                  << "now REQUIRES login (viewing open mode is off)." << endl;
+            if (clients > 0)
+                cout << "\nThis also disconnected " << clients << " AI client" << (clients == 1 ? "" : "s")
+                     << " that '" << id << "' had connected\nover OAuth. (To replace only the token, use: "
+                        "anchorbolt-server token renew " << id << ")" << endl;
             return 0;
         }
         if (verb == "revoke") {
-            if (!token::revokeOperator(dataDir, id)) {
+            Stored how = token::revokeOperator(dataDir, id);
+            if (how == Stored::Busy || how == Stored::Failed) return operatorsNotSaved(dataDir, how);
+            if (how != Stored::Ok) {
                 cerr << "no operator named '" << id << "'" << endl;
                 return 1;
             }

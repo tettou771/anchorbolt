@@ -201,6 +201,13 @@ check "fleet MCP describes reboot_machine as not available" \
     sh -c "jq -r '.result.tools[] | select(.name == \"reboot_machine\") | .description' <<'J' | grep -q '^NOT AVAILABLE on this server'
 $r
 J"
+INSTR=$(curl -s -X POST -H 'Content-Type: application/json' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' "$URL/mcp" |
+    jq -r .result.instructions)
+check "the instructions name the tools that are not available" \
+    grep -q '^Not available on this server: reboot_machine, app_list_tools, app_call\.' <<<"$INSTR"
+check "the instructions do not offer the live tools" \
+    [ "${INSTR#*Live, through the venue}" = "$INSTR" ]
 r=$(mcp_call reboot_machine '{"app":"smoke"}')
 echo "  mcp reboot_machine -> $(jq -r '.result.content[0].text' <<<"$r")"
 check "fleet MCP reboot_machine refused without queueing an approval" \
