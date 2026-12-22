@@ -146,7 +146,7 @@ venue から報告するもののうち、ログ以外はすべて**記録（rec
 - **読み取り**（ダッシュボード用）：`GET /api/apps`、`/api/thumb/<id>`、`/api/image/<id>/<name>`、`/api/history/<id>`（ハートビートの時系列）、`/api/log/<id>?after=<seq>`、`/api/alert/<id>?after=<seq>`。
 - **コマンドチャンネル**（venue から）：`POST /api/v/<id>/control`（コマンドを取りに来て結果を返す poll）と `POST /api/v/<id>/live`（live のフレーム、枠に入れる）。コマンドチャンネルの節を参照。
 - **コマンドブリッジ**：`POST /api/command/<id>` はアプリ宛てのコマンドを積み、結果が返るまでブロックします。`POST /api/input/<id>` は live 中の入力を積み、すぐに返ります。
-- **ダッシュボード**（`/`）——1枚の HTML ページと、その CSS とスクリプト。すべてこのサーバーから出し、ほかからは何も読みません。ファイルは `server/dashboard/` にあり（`index.html`、`dashboard.css`、`dashboard.js`。`/help/notify` の webhook ガイドは `notify-help.html` と `notify-help.css`）、ビルドがバイナリに埋め込みます（`server/embed-dashboard.cmake`）。だから `anchorbolt-server` は今も横にファイルを要りません。CSS と JS は `/assets/<name>.<hash>.<ext>` で出します。hash はファイルの SHA-256 の先頭 16 桁（hex）です：ブラウザは1年持っていてよく（`Cache-Control: immutable`）、新しいビルドは新しい名前を付けます。ページ自体は `no-cache` です。違う名前、知らない名前は 404 です。どれもログインは要りません：API が 401 を返すと、ページが自分のログインを出します。アップグレードの後、再起動の直前に読み込んだページは、新しいバイナリにもう無いアセットを求めることがあります（404）。再読み込みで直ります。
+- **ダッシュボード**（`/`）——1枚の HTML ページと、その CSS とスクリプト。すべてこのサーバーから出し、ほかからは何も読みません。ファイルは `server/dashboard/` にあり（`index.html`、`dashboard.css`、`dashboard.js`。`/help/notify` の webhook ガイドは `notify-help.html` と `notify-help.css`）、ビルドがバイナリに埋め込みます（`server/embed-dashboard.cmake`）。だから `anchorbolt-server` は今も横にファイルを要りません。CSS と JS は `/assets/<name>.<hash>.<ext>` で出します。hash はファイルの SHA-256 の先頭 16 桁（hex）です：ブラウザは1年持っていてよく（`Cache-Control: immutable`）、新しいビルドは新しい名前を付けます。ページ自体は `no-cache` です。違う名前、知らない名前は 404 です。どれもログインは要りません：API が 401 を返すと、ページが自分のログインを出します。アップグレードの後、再起動の直前に読み込んだページは、新しいバイナリにもう無いアセットを求めることがあります（404）。再読み込みで直ります。`serve --e2e-preview` の時は、ファイルがいくつか増え、ページが 1 行変わります（「E2E preview：Worker」を参照）。この option が無ければ、それらは 404 です。
 
 **ヘッダー。** ダッシュボードと webhook ガイドは、この Content-Security-Policy で出します：
 
@@ -311,7 +311,7 @@ speed と balanced の幅の上限は、mode の上限、browser の `w`、`serv
 
 ## E2E 暗号化（土台のみ、まだ使っていない）
 
-予定：venue が log、画像、heartbeat、event の本文を、tenant の公開鍵で暗号化して送ります。serve の disk、backup、data の写しには暗号文しか残りません。tenant の秘密鍵はメンバーの browser と登録した device にだけあり、serve にはありません。**段 1 は、暗号の土台と下の byte の形だけです**。`start` と `serve` はまだ呼ばず、何も暗号化せず、鍵も作らず送りません。コードは `common/E2E.{h,cpp}`（C++）と `server/dashboard/e2e.js`（browser 用。dashboard はまだ読み込みません）。両側が同じ byte を作ることを `scripts/dev/e2e-smoke.sh` で確かめます。
+予定：venue が log、画像、heartbeat、event の本文を、tenant の公開鍵で暗号化して送ります。serve の disk、backup、data の写しには暗号文しか残りません。tenant の秘密鍵はメンバーの browser と登録した device にだけあり、serve にはありません。**段 1 は、暗号の土台と下の byte の形だけです**。`start` と `serve` はまだ呼ばず、何も暗号化せず、鍵も作らず送りません。コードは `common/E2E.{h,cpp}`（C++）と `server/dashboard/e2e.js`（browser 用。dashboard が読み込むのは、下の preview、`serve --e2e-preview` の時だけ）。両側が同じ byte を作ることを `scripts/dev/e2e-smoke.sh` で確かめます。
 
 **方式。** 全部 hybrid で、従来の暗号と post-quantum の両方を使います。片方が破れても何も得られません。
 
@@ -383,6 +383,27 @@ mlkem-native と mldsa-native は、upstream の C の source をそのまま、
 Linux では、process に system の `libmbedcrypto.so`（Mbed TLS 2.28、ffmpeg と librist 経由）と `libsodium` も読み込まれ、同じ `psa_*`、`crypto_*` の名前を持っています。暗号の library は `-fvisibility=hidden` で build し、binary は `--exclude-libs,ALL` で link するので、そういう symbol は 1 つも export されません。TrussC の `tcxTls`（Mbed TLS の全部）を同じ binary に入れないでください。PSA の core が 2 つになり、`psa_*` が二重に定義されます。
 
 **試験**：`anchorbolt e2e-selftest`（help には出さない）に、`scripts/dev/e2e/` の file を `--vectors` で渡します。公式の vector は RFC 9180、KEM 0x647a（draft-ietf-hpke-pq）、ML-KEM-768 と ML-DSA-44（ACVP、Wycheproof）、X-Wing、RFC 10073。suite 全体の物は公式に無いので、自前の `e2e-vectors.json` を C++ と browser の両方で確かめます。`e2e-selftest --bench` は、操作ごとの時間を出します。`scripts/dev/e2e-smoke.sh <binary>` は、いくつもの process に venue の鍵の file を同時に作らせる試験もします。上の vector は両方の binary と headless Chrome（WebCrypto と noble で 1 回ずつ）で動かし、thread や `Promise.all` で同時に record を扱う試験と、`e2e.js` が消し残した配列を数える試験（WebCrypto の呼び出しを 1 つずつ失敗させる場合も）もして、C++ と browser の間を両方向で確かめます。詳しくは英語版を見てください。
+
+### E2E preview：Worker（`serve --e2e-preview`）
+
+preview で、既定では off です。option の名前も動きも、どの release でも変わるか無くなる事があり、互換は何も約束しません。次の段では tenant の鍵を browser の専用の Worker に置きます。これはその下回りだけです。鍵はまだ作らず、置かず、使わず、何も暗号化せず、API の route も増やしません。
+
+- **option が無い時**は何も変わりません。ページ、ヘッダー、ファイルは preview を入れる前と同じで、下の 7 つのファイルは 404 です。
+- **option がある時**、serve はほかのアセットと同じく content hash の名前で、`e2e-preview.js` と `e2e-worker.js`（`server/dashboard/`）、`noble-pqc.js`、`e2e.js`、それに `scripts/dev/e2e/` の試験のコード `tests.js` と vector のファイル 2 つ、`e2e-vectors.json`（suite 全体）と `hpke-pq-vectors.json`（KEM 0x647a）も出します。`e2e-smoke.sh` が使うのと同じファイルを、その場所から埋め込みます。写しではありません（`server/local.cmake` の `AB_DASHBOARD_PREVIEW_FILES`。そこの `.js` ファイルは、前にあるファイルを `{{asset:<file>}}` と書き、ビルドがその path に置き換えます）。ページには 1 行、`dashboard.js` の後に `e2e-preview.js` の `<script>` が増えます。このスクリプトが Worker を起動して `selftest` を送ります。Worker は暗号の土台を読み込み、browser が持っている post-quantum の実装ごと（WebCrypto、noble）に vector を動かし、pass か fail を件数と一緒に返します。ページはその答えを root の要素に付けます（例：`data-e2e-selftest="pass 364/364 native,js"`）。画面には何も出しません。
+- **module ではなく classic の Worker です。** `noble-pqc.js`、`e2e.js`、`tests.js` は、API を global（`E2E_PQC`、`E2E`、`T`）に置く classic のスクリプトで、module として import すると、それが module の中に閉じてしまいます。Worker はこれらを、ビルドが書き込んだ path で `importScripts()` します。
+
+**Worker の CSP。** Worker には、ページのではなく、Worker 自身のスクリプトの返事の Content-Security-Policy が効きます。`e2e-worker.js` にはこれを付けます：
+
+```
+default-src 'none'; script-src 'self'; connect-src 'self';
+require-trusted-types-for 'script'; trusted-types anchorbolt-e2e-import
+```
+
+`script-src 'self'` は 3 つのスクリプトの `importScripts()` のため、`connect-src 'self'` は vector のファイル 2 つの `fetch()` のため、`default-src 'none'` はそれ以外を全部断ります：Worker の中の Worker、`eval`、WebAssembly（コードはどれも使わないので `'wasm-unsafe-eval'` もありません）。ページの `frame-ancestors`、`base-uri`、`form-action` は Worker では意味がありません。preview のほかのファイルは、何も許さないポリシーのままです。
+
+**Trusted Types。** ページの `require-trusted-types-for 'script'` の下では、`new Worker()` は `TrustedScriptURL` しか受け取りません。preview の時、ページの CSP の最後に `; trusted-types anchorbolt-e2e-worker` が付きます：ページが作れるポリシーは、この名前の物 1 つを 1 回だけです（`'allow-duplicates'` なし）。だからほかのポリシーも default のポリシーもありえません。`dashboard.js` はポリシーを作りません（HTML や script の sink を使わない）。このポリシーは `e2e-preview.js` が作り、その `createScriptURL` は、ビルドがスクリプトに書き込んだ Worker の path だけを返し、ほかは全部 throw します。Worker の中では、`anchorbolt-e2e-import` が `importScripts()` に対して、3 つのスクリプトの path で同じ事をします。`scripts/dev/dashboard-smoke.sh` は Chrome でこれを全部確かめます：Worker の返事に Worker の CSP が付いている、selftest が pass する、ほかの名前のポリシーはページでも Worker でも断られる（Worker ではページの名前も断られ、Worker が自分のポリシーで動いている事が分かる）、`new Worker()` と `importScripts()` は文字列を断る、ページのポリシーは Worker の URL しか作らない、それ以外の報告は 1 つも無い。option が無い時、ページは Worker を起動しません。
+
+**Worker でも守れない物。** Worker は、鍵に触るコードを狭めます：鍵を Worker に置けば、持つのは Worker 自身のスクリプトだけで、ページは Worker に message を送る事しかできません。でも、鍵の lock を外している間にページで動くスクリプトからは守れません：そのスクリプトは dashboard と同じ message を Worker に送り、dashboard と同じ物（平文、署名）を受け取れます。ページに出ている物も読めます。これらのスクリプトは全部 serve から来るので、別のスクリプトを送る serve は、別のコードを動かせます。preview は試験のコードも出しますが、後の段では出しません。
 
 **有効にする前にやる事**（段 2 以降。これが済むまで、この土台は使いません）：
 

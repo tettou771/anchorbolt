@@ -395,6 +395,8 @@ httplib) on one port. It answers:
   404. None of these need a login: the page shows its own login when the API
   answers 401. After an upgrade, a page loaded just before the restart may ask
   for assets the new binary no longer has (404); a reload fixes it.
+  `serve --e2e-preview` serves a few more files and changes the page by one
+  line (see "E2E preview: the Worker"); without it they are 404.
 
 **Headers.** The dashboard and the webhook guide are served with this
 Content-Security-Policy:
@@ -1061,8 +1063,9 @@ hold ciphertext only. The tenant's private key lives in members' browsers and
 registered devices, never on serve. **Stage 1 is only the crypto core and the
 byte formats below**: `start` and `serve` do not call it yet, nothing is
 encrypted, and no key is made or sent. The code is `common/E2E.{h,cpp}` (C++) and
-`server/dashboard/e2e.js` (browser, not yet loaded by the dashboard); both sides
-produce the same bytes, which `scripts/dev/e2e-smoke.sh` checks.
+`server/dashboard/e2e.js` (browser; the dashboard loads it only in the preview
+below, `serve --e2e-preview`); both sides produce the same bytes, which
+`scripts/dev/e2e-smoke.sh` checks.
 
 **Primitives.** Everything is hybrid: a classical and a post-quantum half, and
 breaking one of them gains nothing.
@@ -1393,6 +1396,75 @@ several processes create one venue key file at once, then runs the same files
 in headless Chrome, then C++ → browser and browser → C++ for signed envelopes,
 exported keys and records; the browser part twice, with WebCrypto and with
 noble.
+
+### E2E preview: the Worker (`serve --e2e-preview`)
+
+A preview, off by default: the option's name and what it does may change or go
+in any release, and nothing about it is promised to stay compatible. It is the
+plumbing for the next stage, which keeps the tenant's keys in the browser
+inside a dedicated Worker. No key is made, kept or used yet, nothing is
+encrypted, and there is no new API route.
+
+- **Without the flag** nothing changes: the same page, headers and files as
+  before the preview existed, and the seven files below answer 404.
+- **With it** serve also serves, by content hash like the other assets,
+  `e2e-preview.js` and `e2e-worker.js` (`server/dashboard/`), `noble-pqc.js`
+  and `e2e.js`, and from `scripts/dev/e2e/` the test code `tests.js` with two
+  of its vector files, `e2e-vectors.json` (the suite as a whole) and
+  `hpke-pq-vectors.json` (KEM 0x647a). These are the files `e2e-smoke.sh`
+  runs, embedded from where they are, not copies (`AB_DASHBOARD_PREVIEW_FILES`
+  in `server/local.cmake`; a `.js` file there names the files before it as
+  `{{asset:<file>}}`, which the build replaces with their paths). The page
+  gets one more line, a `<script>` for `e2e-preview.js` after `dashboard.js`.
+  That script starts the Worker and sends it `selftest`; the Worker loads the
+  core, runs the vectors with each implementation of the post-quantum halves
+  the browser has (WebCrypto, noble), and answers pass or fail with a count.
+  The page puts the answer on its root element, e.g.
+  `data-e2e-selftest="pass 364/364 native,js"`, and nothing on screen.
+- **A classic Worker, not a module.** `noble-pqc.js`, `e2e.js` and `tests.js`
+  are classic scripts that leave their API in a global (`E2E_PQC`, `E2E`,
+  `T`), which a module import would keep to itself. The Worker loads them
+  with `importScripts()`, by the paths the build wrote into it.
+
+**The Worker's CSP.** A Worker is governed by the Content-Security-Policy of
+its own script response, not by the page's. `e2e-worker.js` comes with:
+
+```
+default-src 'none'; script-src 'self'; connect-src 'self';
+require-trusted-types-for 'script'; trusted-types anchorbolt-e2e-import
+```
+
+`script-src 'self'` is for `importScripts()` of the three scripts,
+`connect-src 'self'` for `fetch()` of the two vector files, and
+`default-src 'none'` refuses everything else: no nested Worker, no `eval`, no
+WebAssembly (the code uses none, so there is no `'wasm-unsafe-eval'`). The
+page's `frame-ancestors`, `base-uri` and `form-action` have no meaning in a
+Worker. The other preview files keep the policy that allows nothing.
+
+**Trusted Types.** `new Worker()` takes a `TrustedScriptURL` under the page's
+`require-trusted-types-for 'script'`. In the preview the page's CSP ends with
+`; trusted-types anchorbolt-e2e-worker`: the page can make one policy, of that
+name, once (no `'allow-duplicates'`), so no other policy and no default policy
+can exist. `dashboard.js` makes none: it uses no HTML or script sink.
+`e2e-preview.js` makes that policy; its `createScriptURL` returns the Worker's
+path, as the build wrote it into the script, and throws for anything else. In
+the Worker, `anchorbolt-e2e-import` does the same for `importScripts()` with the
+three script paths. `scripts/dev/dashboard-smoke.sh` checks all of this in
+Chrome: the Worker's response carries its CSP, its selftest passes, another
+policy name is refused in the page and in the Worker (the page's name too,
+which shows the Worker runs under its own policy), strings are refused by
+`new Worker()` and `importScripts()`, the page's policy makes no URL but the
+Worker's, and nothing else is reported. Without the flag the page starts no
+Worker.
+
+**What the Worker does not give.** It narrows which code touches key
+material: once keys are there, only the Worker's own scripts hold them, and
+the page can only send it messages. It does not protect the keys from script
+running in the page while they are unlocked: such script can send the Worker
+the messages the dashboard sends and get what the dashboard gets (plaintext,
+signatures), and it reads whatever the page shows. All these scripts come from
+serve, so a serve that sends other scripts runs other code. The preview also
+serves the test code, which a later stage will not.
 
 **Before activation** (stage 2 and later; nothing uses the core until these
 are done):
