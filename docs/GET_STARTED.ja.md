@@ -272,6 +272,8 @@ anchorbolt-server approvals deny            # pending が1件だけなら id は
 
 ログはデフォルトでプラットフォーム慣例の場所に出力されます（macOS では `~/Library/Logs/anchorbolt/<id>/`、Linux では `$XDG_STATE_HOME/anchorbolt/<id>/`、Windows では `%LOCALAPPDATA%\anchorbolt\<id>\`）——これは launchd/systemd 下で作業ディレクトリが `/` になっても問題ありません。`anchorbolt start` を launchd の plist か systemd のユニットで包めば完成です。AnchorBolt がアプリの面倒を見て、launchd/systemd が AnchorBolt の面倒を見ます。Linux のデスクトップなら、`anchorbolt autostart on` がそのユニットを書いてくれます（ステップ11）。
 
+Windows にはまだ `autostart` がありません。タスク スケジューラから `anchorbolt start` を起動する場合は、新しいタスクの既定の設定を 3 つ外してください。外さないと、タスクが（そしてアプリも）`stop` イベント無しで終わらされます：*Conditions → Stop if the computer switches to battery power*（USB でつないだ UPS はバッテリとして見えるので、停電した瞬間に終わります）、*Conditions → Start the task only if the computer is on AC power*、*Settings → Stop the task if it runs longer than*（3 days）。表記は英語版 Windows のもので、日本語版では同じ位置にある同じ意味の項目です。シャットダウンのとき各プラットフォームがスーパーバイザーに何を伝えるか、休止状態や強制シャットダウンが dashboard でどう見えるかは [アーキテクチャ](ARCHITECTURE.ja.md#プラットフォームごとのシャットダウン) を見てください。
+
 ### serve を専用のシステムユーザーで動かす（systemd）
 
 ここまでは venue マシン上の `anchorbolt start` の話でした。反対側の `anchorbolt-server serve` は、すべてのトークンと承認キューを抱えています。インターネットに面した Linux ホストでは、ログインユーザーで動かすのではなく、serve 専用のシステムユーザーを用意してください。そうすれば、serve が乗っ取られてもホームディレクトリには手が届かず、あなたとして動くシェル（やその中の AI エージェント）は serve のトークンを読むことも、キューを承認することもできません。
@@ -600,7 +602,7 @@ anchorbolt autostart off -p myApp      # 削除
 
 `-p` は `start -p` と同じものを受け付けます（デフォルトはカレントディレクトリ）。`on` はまず書き込む内容——ファイルのパス、コマンドライン、作業ディレクトリ——を表示し、このユーザーがデスクトップにログインしたときに `anchorbolt start -p <app>` が動くよう登録します。サーバーの URL とトークンは手動でペアリングしたときに保存された ID から取られるので、先にペアリングしておきます。`on` はその場では**何も起動しません**：今回は手で起動してください。同じアプリに対する2つ目の `anchorbolt start` は起動を拒否する（終了ステータス 3）ので、ログイン時のエントリが手で起動したものと二重になることはありません。
 
-Linux では、エントリは systemd のユーザーユニット（`~/.config/systemd/user/`）で、グラフィカルセッションと一緒に起動し、AnchorBolt がエラーで終了すれば再起動します——たとえばアップデート中でアプリのバイナリが無いとき。最初は 5 秒待ち、待ち時間は 6 回の再起動で 5 分まで伸び（`RestartSec=5`、`RestartSteps=6`、`RestartMaxDelaySec=300`）、その後は 5 分ごとに試し続けて諦めません。原因が無くなればマシンはひとりでに戻ります。回数はログインのたびに数え直しです。`RestartSteps=` は systemd 254 以降が必要で（Ubuntu 24.04 は 255）、それより古い systemd ではユニットは 30 秒ごとに再試行します。`on` は書き込むポリシーを表示します。systemd のユーザーセッションに接続できない場合や `--desktop-file` を付けた場合は、代わりに `~/.config/autostart/` の自動起動エントリになります。root は不要です。他の OS にはまだ対応していません。
+Linux では、エントリは systemd のユーザーユニット（`~/.config/systemd/user/`）で、グラフィカルセッションと一緒に起動し、AnchorBolt がエラーで終了すれば再起動します——たとえばアップデート中でアプリのバイナリが無いとき。最初は 5 秒待ち、待ち時間は 6 回の再起動で 5 分まで伸び（`RestartSec=5`、`RestartSteps=6`、`RestartMaxDelaySec=300`）、その後は 5 分ごとに試し続けて諦めません。原因が無くなればマシンはひとりでに戻ります。回数はログインのたびに数え直しです。`RestartSteps=` は systemd 254 以降が必要で（Ubuntu 24.04 は 255）、それより古い systemd ではユニットは 30 秒ごとに再試行します。`on` は書き込むポリシーを表示します。ログアウトとシャットダウンのとき、ユニットは AnchorBolt だけに SIGTERM を送ります（`KillMode=mixed`、`TimeoutStopSec=30`）。AnchorBolt は先に `stop` イベントを記録してから、アプリを自分で閉じます。以前の AnchorBolt が書いたユニットにはこの 2 行が無く、両方を同時に止めます。`anchorbolt autostart on -p <app>` をもう一度実行すると書き直されます。systemd のユーザーセッションに接続できない場合や `--desktop-file` を付けた場合は、代わりに `~/.config/autostart/` の自動起動エントリになります。root は不要です。他の OS にはまだ対応していません。
 
 このエントリが動くのはログイン時で、電源投入時ではありません。ひとりでに立ち上がってほしいマシンでは、このユーザーの自動ログインも有効にします：`anchorbolt kiosk` の `autologin` 項目（後述）、または *設定 → システム → ユーザー → 自動ログイン*。`on` は `/etc/gdm3/custom.conf` を読んで、すでに有効かどうかを表示します。
 

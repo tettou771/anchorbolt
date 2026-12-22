@@ -93,8 +93,9 @@ get the full feature set — the contract is specified in
 Termination is graceful-then-forceful: SIGTERM → 5s → SIGKILL on POSIX; WM_CLOSE
 to the app's windows → 5s → TerminateProcess on Windows. A restart waits a
 short backoff, and the `restart` event fires at the *actual respawn*, not at
-detection — so an OS shutdown that kills the app moments before the supervisor
-records only a quiet `stop`, never a phantom incident.
+detection. An app that ends while the system is shutting down is not
+restarted at all: the supervisor records a quiet `stop`, never a phantom
+incident (see [Shutdown, per platform](#shutdown-per-platform)).
 
 **Port-collision safety:** `tc_get_health` returns the app's pid, and the
 supervisor checks it against its own child. If a foreign app answers on a shared
@@ -1908,14 +1909,59 @@ The failure classes deliberately map to different signals, so a webhook means
 | OS / UPS shutdown (planned) | the supervisor, on its way out | a quiet gray `stop` event; **the `offline` that follows is NOT notified** |
 | power cut, kernel panic, vanished network | nobody on the machine | `offline` after `--offline-after` of silence, marked `(no stop received — unexpected)` |
 
-The middle row is the subtle one. A graceful shutdown (systemd/launchd sends
-SIGTERM — a UPS-initiated shutdown takes this same path, no app code needed)
-fires a `stop` event before the silence starts. The server remembers it: when
+The middle row is the subtle one. A graceful shutdown fires a `stop` event
+before the silence starts (no app code needed; see below for what each
+platform gives the supervisor). The server remembers it: when
 the offline threshold later passes, a silence that was *announced by a clean
 stop* turns the wall dot red but sends **no** webhook (the matching `online`
 on reboot is equally quiet). A silence with no stop on record is the scary
 kind, and that one notifies. So a nightly powered-down installation stays
 silent in your Slack, while a tripped breaker pages you.
+
+#### Shutdown, per platform
+
+On a stop request the supervisor first records the `stop` event (written to
+the spool with fsync, and sent at once), then closes the app (5 s, then
+forcibly), then gives the fleet server up to 3 s for what is left. An OS that
+ends the process part-way through still finds the stop on disk; if the server
+was not reached it arrives with the next start. The event's text says why when
+the supervisor can tell: `anchorbolt stopped (restarts: N; system shutdown)`,
+`…; session ended`, `…; terminal closed`, `…; console closed`. An app that
+ends while the system is shutting down is not restarted and raises no
+`restart` event: that is the stop.
+
+| platform, how it is stopped | what the supervisor gets | result |
+|---|---|---|
+| Linux, `anchorbolt autostart` unit (logout, shutdown, reboot) | SIGTERM to `anchorbolt` only (`KillMode=mixed`), up to 30 s (`TimeoutStopSec=30`) | `stop`; the supervisor closes the app itself |
+| Linux, started in a terminal that is closed | SIGHUP | `stop … terminal closed` |
+| Linux, shutdown with the app ending first (its display is gone) | `systemctl is-system-running` says `stopping` | `stop … system shutdown`, no `restart` |
+| macOS, launchd at shutdown | SIGTERM, then SIGKILL after launchd's exit timeout | `stop` (no reason: macOS is not asked) |
+| Windows, shutdown / sign-out | `WM_QUERYENDSESSION` / `WM_ENDSESSION` at a hidden window; the supervisor holds `WM_ENDSESSION` up to 4 s for the stop path | `stop … system shutdown` / `… session ended` |
+| Windows, console window closed | `CTRL_CLOSE_EVENT`; the handler holds up to 4.5 s | `stop … console closed` |
+| Windows, `taskkill` without `/f` | `WM_CLOSE` at the hidden window | `stop … asked to close` |
+| forced shutdown (`shutdown /s /f` on Windows), `taskkill /f`, Task Scheduler ending the task, SIGKILL | nothing | no `stop`: looks like a power cut |
+| hibernate / suspend (what many UPS agents do instead of shutting down) | nothing: the process is frozen, not stopped | no `stop`; `offline` while asleep, `online` after resume with the same pid and sequence |
+| power cut | nothing | no `stop` |
+
+Windows details. `anchorbolt start` is a console program that loads user32,
+so Windows treats it as a GUI program at sign-out and shutdown: the console
+handler never sees `CTRL_LOGOFF_EVENT` or `CTRL_SHUTDOWN_EVENT`, and those
+come as window messages to a top-level window instead. The supervisor asks to
+be told before the app it supervises (`SetProcessShutdownParameters`, the top
+of the application range) so it records the stop and closes the app itself.
+The waits are bounded under the ~5 s Windows allows; the supervisor log
+says `stop path finished in N ms`, or that it was still running when the time
+was up.
+
+**Starting the supervisor from Task Scheduler** (there is no `anchorbolt
+autostart` for Windows yet): a new task, by default, is stopped when the
+computer switches to battery power, is not started on battery, and is stopped
+after running 3 days. A UPS connected over USB shows up as a battery, so on a
+power failure the task — and with it the app — is ended at once, with no
+`stop`, long before any shutdown. In the task's properties untick *Conditions →
+Stop if the computer switches to battery power* and *Start the task only if
+the computer is on AC power*, and *Settings → Stop the task if it runs longer
+than* (3 days).
 
 The trade-off, stated honestly: if a machine shuts down cleanly and then
 *fails to come back*, no webhook fires — the red dot on the wall is the only

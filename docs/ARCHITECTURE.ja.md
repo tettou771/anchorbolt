@@ -52,7 +52,7 @@ venue 側のバイナリには `deploy`、`autostart`、`kiosk`、`where` もあ
 
 ウォッチドッグは、応答回数のミスカウントではなく、最後に正常応答があった時点からの実時間で測ります。だから HTTP のタイムアウトによって実効的な監視ウィンドウが伸びることはありません。起動猶予期間（`--grace`、デフォルト120秒）は、起動の遅いアプリが最初の正常報告を返す前に殺されないよう守ります。`--watchdog-timeout 0` はプロセスの終了だけを監視します——これこそが、MCP エンドポイントを持つ TrussC アプリだけでなく、**あらゆる**バイナリに対して AnchorBolt を役立たせている仕組みです。（TrussC 以外のアプリも、エンドポイントを自前実装すればフル機能が得られます——契約は [App protocol](APP_PROTOCOL.ja.md) に規定されています。）
 
-終了は、まず穏やかに、それから強制的に：POSIX では SIGTERM → 5秒 → SIGKILL、Windows ではアプリのウィンドウへの WM_CLOSE → 5秒 → TerminateProcess。再起動は短いバックオフを待ち、`restart` イベントは検知時点ではなく*実際に再起動した時点*で発火します——だから、OS のシャットダウンがスーパーバイザーの直前にアプリを殺した場合でも、記録されるのは静かな `stop` だけで、幻のインシデントにはなりません。
+終了は、まず穏やかに、それから強制的に：POSIX では SIGTERM → 5秒 → SIGKILL、Windows ではアプリのウィンドウへの WM_CLOSE → 5秒 → TerminateProcess。再起動は短いバックオフを待ち、`restart` イベントは検知時点ではなく*実際に再起動した時点*で発火します。システムのシャットダウン中に終わったアプリはそもそも再起動されません：記録されるのは静かな `stop` だけで、幻のインシデントにはなりません（[プラットフォームごとのシャットダウン](#プラットフォームごとのシャットダウン)）。
 
 **ポート衝突への安全策：** `tc_get_health` はアプリの pid を返し、スーパーバイザーはそれを自分の子プロセスと照合します。もし別のアプリが共有ポートで応答した場合、それは死んだ子プロセスを覆い隠すのではなく「ミス」として数えられます。MCP ポート自体もデフォルト値から上へスキャンされるので、複数のスーパーバイザーが1台のマシンで共存できます。
 
@@ -588,7 +588,28 @@ venue からのイベントは、起きてから `--notify-within`（デフォ�
 | OS / UPS のシャットダウン（計画的） | スーパーバイザーが、終了する間際に | 灰色の静かな `stop` イベント。**その後の `offline` は通知されない** |
 | 電源断・カーネルパニック・ネットワーク消失 | マシン上の誰にも不可能 | `--offline-after` の沈黙後に `offline`、文面は `(no stop received — unexpected)` |
 
-微妙なのは真ん中の行です。正常なシャットダウン（systemd/launchd が SIGTERM を送る——UPS 起点のシャットダウンも同じ経路を通るので、アプリ側のコードは不要）は、沈黙が始まる前に `stop` イベントを発火します。サーバーはそれを覚えていて、後で offline のしきい値を越えたとき、*clean stop によって予告された沈黙*はウォールのドットを赤にするだけで **Webhook は送りません**（再起動時の `online` も同様に静かです）。stop の記録がない沈黙こそが怖い種類で、そちらは通知されます。つまり、毎晩電源を落とすインスタレーションは Slack を騒がせず、ブレーカーが落ちたときは呼び出されます。
+微妙なのは真ん中の行です。正常なシャットダウンは、沈黙が始まる前に `stop` イベントを発火します（アプリ側のコードは不要。各プラットフォームでスーパーバイザーに何が届くかは下の表を参照）。サーバーはそれを覚えていて、後で offline のしきい値を越えたとき、*clean stop によって予告された沈黙*はウォールのドットを赤にするだけで **Webhook は送りません**（再起動時の `online` も同様に静かです）。stop の記録がない沈黙こそが怖い種類で、そちらは通知されます。つまり、毎晩電源を落とすインスタレーションは Slack を騒がせず、ブレーカーが落ちたときは呼び出されます。
+
+#### プラットフォームごとのシャットダウン
+
+停止を求められたスーパーバイザーは、まず `stop` イベントを記録し（fsync 付きで spool に書き、すぐ送信）、次にアプリを閉じ（5 秒、その後は強制終了）、最後に残りの送信に最大 3 秒をかけます。途中で OS にプロセスを終わらされても stop はディスクに残っていて、サーバーに届いていなければ次の起動時に届きます。理由が分かるときはイベントの文面に付きます：`anchorbolt stopped (restarts: N; system shutdown)`、`…; session ended`、`…; terminal closed`、`…; console closed`。システムのシャットダウン中にアプリが終わった場合は、再起動も `restart` イベントもありません——それが stop です。
+
+| プラットフォームと止め方 | スーパーバイザーに届くもの | 結果 |
+|---|---|---|
+| Linux、`anchorbolt autostart` のユニット（ログアウト、シャットダウン、再起動） | `anchorbolt` だけに SIGTERM（`KillMode=mixed`）、最大 30 秒（`TimeoutStopSec=30`） | `stop`。アプリはスーパーバイザーが自分で閉じる |
+| Linux、ターミナルで起動していて、そのターミナルを閉じた | SIGHUP | `stop … terminal closed` |
+| Linux、シャットダウンでアプリが先に終わった（ディスプレイが無くなった） | `systemctl is-system-running` が `stopping` | `stop … system shutdown`、`restart` は無し |
+| macOS、シャットダウン時の launchd | SIGTERM、launchd の終了待ちの後に SIGKILL | `stop`（理由なし：macOS には問い合わせない） |
+| Windows、シャットダウン／サインアウト | 隠しウィンドウへの `WM_QUERYENDSESSION` / `WM_ENDSESSION`。`WM_ENDSESSION` は stop の処理のために最大 4 秒待たせる | `stop … system shutdown` / `… session ended` |
+| Windows、コンソールウィンドウを閉じた | `CTRL_CLOSE_EVENT`。ハンドラーが最大 4.5 秒待つ | `stop … console closed` |
+| Windows、`/f` なしの `taskkill` | 隠しウィンドウへの `WM_CLOSE` | `stop … asked to close` |
+| 強制シャットダウン（Windows の `shutdown /s /f`）、`taskkill /f`、タスク スケジューラによるタスクの終了、SIGKILL | 何も届かない | `stop` なし：電源断と同じに見える |
+| 休止状態／スリープ（多くの UPS エージェントはシャットダウンの代わりにこれを行う） | 何も届かない：プロセスは止まるのではなく凍結される | `stop` なし。眠っている間は `offline`、復帰後は同じ pid、連続したシーケンスのまま `online` |
+| 電源断 | 何も届かない | `stop` なし |
+
+Windows の詳細。`anchorbolt start` は user32 を読み込むコンソールプログラムなので、Windows はサインアウトとシャットダウンのとき GUI プログラムとして扱います：コンソールハンドラーには `CTRL_LOGOFF_EVENT` も `CTRL_SHUTDOWN_EVENT` も届かず、代わりにトップレベルウィンドウへのウィンドウメッセージとして届きます。スーパーバイザーは、監視しているアプリより先に知らされるよう求めます（`SetProcessShutdownParameters`、アプリケーション用の範囲の最上位）。これで stop を記録してから、アプリを自分で閉じられます。待ち時間は Windows が許す約 5 秒より短く区切ってあり、スーパーバイザーのログに `stop path finished in N ms`、または時間切れの時点でまだ処理中だったことが残ります。
+
+**タスク スケジューラからスーパーバイザーを起動する場合**（Windows 用の `anchorbolt autostart` はまだありません）：新しいタスクは既定で、コンピューターがバッテリ電源に切り替わると停止され、バッテリ電源では開始されず、3 日間動き続けると停止されます。USB でつないだ UPS はバッテリとして見えるので、停電した瞬間にタスクが——そしてアプリも——終わらされます。`stop` は無く、シャットダウンよりずっと前です。タスクのプロパティで次の 3 つのチェックを外してください（英語版 Windows の表記。日本語版では同じ位置にある同じ意味の項目）：*Conditions → Stop if the computer switches to battery power*、*Conditions → Start the task only if the computer is on AC power*、*Settings → Stop the task if it runs longer than*（3 days）。
 
 トレードオフも正直に：マシンが正常にシャットダウンした後、*戻ってこなかった*場合、Webhook は鳴りません——ウォールの赤ドットだけが手がかりです。「10時までに必ず起動していること」を固く保証したいアプリには、uptime-kuma のモニター（scope `app:<id>`）を向けてください——Kuma はこのロジックとは独立に、push の欠如そのものに自分のスケジュールで警報を鳴らします。
 
