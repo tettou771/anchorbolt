@@ -500,8 +500,11 @@ images older than the cutoff, hourly. Thumbnails get an extra thinning: the last
 24h is kept complete, older shots thin to one per hour. This is **independent of
 the venue-side `--log-keep`** — deletions never propagate in either
 direction, and the server typically keeps things *longer* than the venue machine (its
-whole reason to exist is after-the-fact investigation). All pruning is filename
-string math; no mtime, no parsing.
+whole reason to exist is after-the-fact investigation). All pruning of stored
+files is filename string math; no mtime, no parsing. The same hourly pass removes
+decided entries (approved, denied, expired) from `state/approvals.json` once the
+end of their approval window (`expires`) is past the cutoff; pending entries are
+never removed by age.
 
 Every row is kept, but a daily JSONL file that lies wholly more than 24 h in the
 past (so not today's or yesterday's) is stored compressed as `<name>.jsonl.lz4`
@@ -1547,7 +1550,8 @@ only if the app registered it).
 > HTTPS). The server holds them in memory only until they are delivered and
 > does not write them to its disk. The exception is a call queued for
 > approval: it is kept in `state/approvals.json` with its arguments and, once
-> approved, its result. Use only a server you trust.
+> approved, its result, until `--keep-days` (default 90) has passed. Use only a
+> server you trust.
 
 ### Connecting over OAuth
 
