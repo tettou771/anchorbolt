@@ -739,6 +739,7 @@ const char* kPageHead = R"HTML(<!DOCTYPE html>
   .login input { background: #101216; border: 1px solid #2a2e36; border-radius: 6px; color: #d4d7dd;
           padding: 9px 12px; font-size: 16px; width: 100%; }
   .err { color: #ff8a80; font-size: 12px; text-align: center; min-height: 18px; margin-top: 10px; }
+  .err.ok { color: #4ecb71; }
 </style>
 </head>
 <body><main>
@@ -790,7 +791,12 @@ async function answer(decision) {
     const r = await fetch('/oauth/consent', { method: 'POST',
       headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
     const j = await r.json();
-    if (r.ok) { err.textContent = 'done, returning to the app'; location.replace(j.redirect); return; }
+    if (r.ok) {
+      err.classList.add('ok');
+      err.textContent = 'done, returning to the app';
+      location.replace(j.redirect);
+      return;
+    }
     if (r.status === 401 || r.status === 409) { location.reload(); return; }
     err.textContent = j.error_description || 'failed';
   } catch { err.textContent = 'the server did not answer'; }
