@@ -501,10 +501,12 @@ images older than the cutoff, hourly. Thumbnails get an extra thinning: the last
 the venue-side `--log-keep`** — deletions never propagate in either
 direction, and the server typically keeps things *longer* than the venue machine (its
 whole reason to exist is after-the-fact investigation). All pruning of stored
-files is filename string math; no mtime, no parsing. The same hourly pass removes
-decided entries (approved, denied, expired) from `state/approvals.json` once the
-end of their approval window (`expires`) is past the cutoff; pending entries are
-never removed by age.
+files is filename string math; no mtime, no parsing. The same hourly pass ages out
+decided entries in `state/approvals.json`, counted from the end of their
+approval window (`expires`): approved ones (the call ran, its arguments and
+result are kept) after `--keep-days`, denied and expired ones (nothing ran)
+after 24 h whatever `--keep-days` says, so a client polling `get_approval`
+still reads the outcome. Pending entries are never removed by age.
 
 Every row is kept, but a daily JSONL file that lies wholly more than 24 h in the
 past (so not today's or yesterday's) is stored compressed as `<name>.jsonl.lz4`
@@ -1550,8 +1552,8 @@ only if the app registered it).
 > HTTPS). The server holds them in memory only until they are delivered and
 > does not write them to its disk. The exception is a call queued for
 > approval: it is kept in `state/approvals.json` with its arguments and, once
-> approved, its result, until `--keep-days` (default 90) has passed. Use only a
-> server you trust.
+> approved, its result: an approved call until `--keep-days` (default 90) has
+> passed, a denied or expired one for 24 h. Use only a server you trust.
 
 ### Connecting over OAuth
 

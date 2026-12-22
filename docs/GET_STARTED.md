@@ -395,8 +395,8 @@ own address.
 > HTTPS). The server holds them in memory only until they are delivered and
 > does not write them to its disk. The exception is a call queued for
 > approval: it is kept in `state/approvals.json` with its arguments and, once
-> approved, its result, until `--keep-days` (default 90) has passed. Use only a
-> server you trust.
+> approved, its result: an approved call until `--keep-days` (default 90) has
+> passed, a denied or expired one for 24 h. Use only a server you trust.
 
 Read tools run directly. **Mutating calls** — `restart_app`, `reboot_machine`,
 or an `app_call` to anything that isn't `tc_get_*` — don't: they queue for

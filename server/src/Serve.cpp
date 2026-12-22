@@ -487,24 +487,37 @@ void loadApprovals(const fs::path& dataDir) {
     }
 }
 
-// Retention for decided entries (approved / denied / expired): they hold the
-// call's arguments and result, so past keepDays they go like other stored
-// data. Pending entries never age out here (the sweeper expires them first).
-// An entry has no decision time of its own; `expires` is used instead: every
-// decision happens before it (decideApproval refuses later ones) and an
-// expired entry is marked right after it, so an entry is kept at least
-// keepDays after it was decided. Old entries without it fall back to created.
-// Done on the in-memory queue, which owns approvals.json, never on the file.
+// Retention for decided entries. They hold the call's arguments and, once
+// run, its result. One that ended without running (denied, expired) goes
+// kUnrunApprovalGraceSec after it ended, whatever --keep-days says: the grace
+// is only so a client polling get_approval still reads "denied" / "expired"
+// instead of "unknown". One that was approved and ran stays for keepDays like
+// other stored data (0 = forever); approvalKeepSec is the one place that
+// decides that. Pending entries never age out here (the sweeper expires them
+// first). An entry has no decision time of its own; `expires` is used
+// instead: every decision happens before it (decideApproval refuses later
+// ones) and an expired entry is marked right after it, so an entry is kept
+// at least its time after it was decided. Old entries without it fall back
+// to created. Done on the in-memory queue, which owns approvals.json, never
+// on the file.
+constexpr int64_t kUnrunApprovalGraceSec = 24 * 3600;
+
+// Seconds a decided entry is kept after it ended; -1 = forever.
+int64_t approvalKeepSec(const string& status, int keepDays) {
+    if (status == "denied" || status == "expired") return kUnrunApprovalGraceSec;
+    return keepDays > 0 ? (int64_t)keepDays * 24 * 3600 : -1;
+}
+
 void pruneApprovals(const fs::path& dataDir, int keepDays) {
-    if (keepDays <= 0) return;
-    int64_t cutoff = (int64_t)time(nullptr) - (int64_t)keepDays * 24 * 3600;
+    int64_t now = time(nullptr);
     int removed = 0;
     {
         lock_guard<mutex> lock(g_approvalsMutex);
         for (auto it = g_approvals.begin(); it != g_approvals.end();) {
             const Approval& a = it->second;
-            int64_t done = a.expires > 0 ? a.expires : a.created;
-            if (a.status != "pending" && done < cutoff) {
+            int64_t keep = a.status == "pending" ? -1 : approvalKeepSec(a.status, keepDays);
+            int64_t ended = a.expires > 0 ? a.expires : a.created;
+            if (keep >= 0 && ended < now - keep) {
                 it = g_approvals.erase(it);
                 ++removed;
             } else {
@@ -515,7 +528,8 @@ void pruneApprovals(const fs::path& dataDir, int keepDays) {
     }
     if (removed > 0) {
         logNotice("anchorbolt") << "retention: removed " << removed << " decided approval(s)"
-                                << " (keep " << keepDays << " days)";
+                                << " (denied / expired after " << kUnrunApprovalGraceSec / 3600 << " h"
+                                << (keepDays > 0 ? ", approved after " + to_string(keepDays) + " days)" : ")");
     }
 }
 

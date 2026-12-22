@@ -11,12 +11,12 @@
 #      would), a failing reboot command is reported back and the app comes
 #      back, --deny-reboot refuses, and a venue without autostart refuses.
 #   3. Approval retention (serve only, a state/approvals.json seeded with old
-#      entries before serve starts): decided entries (approved, denied,
-#      expired, and an old one without `expires`) whose approval window ended
-#      more than --keep-days ago are removed at startup; pending ones and
-#      newer ones stay, unchanged; get_approval and `anchorbolt-server
-#      approvals approve` answer a removed ticket as unknown; the file is
-#      0600 with no temp file left; with --keep-days 0 nothing is removed.
+#      entries before serve starts): entries that ended without running
+#      (denied, expired) are removed 24 h after they ended, also with
+#      --keep-days 0; approved ones (and an old one without `expires`) after
+#      --keep-days; pending ones and newer ones stay, unchanged; get_approval
+#      and `anchorbolt-server approvals approve` answer a removed ticket as
+#      unknown; the file is 0600 with no temp file left.
 #
 # The machine is never rebooted: the venue's reboot command is replaced
 # through ANCHORBOLT_REBOOT_CMD (a test hook). Autostart is "set up" by
@@ -317,66 +317,66 @@ stop_venue
 stop_serve
 
 log "3. approval retention"
-# Seeded before serve starts: ids "gone-*" must be removed by the startup
-# pass of the default --keep-days 90, "kept-*" must stay. Age counts from
-# `expires` (the end of the approval window), else from `created`.
+# Seeded before serve starts, removed or kept by the startup pass. Age counts
+# from `expires` (the end of the approval window), else from `created`.
 seed_approvals() {  # $1 = data dir
-    local now day; now=$(date +%s); day=86400
+    local now; now=$(date +%s)
     mkdir -p "$1/config" "$1/state"
-    jq -n --argjson now "$now" --argjson d "$day" '{
-      "ap-gone01": {app: "smoke", action: "call", tool: "tc_set", args: {v: "secret-arg"},
-                    requestedBy: "open", created: ($now - 100*$d), expires: ($now - 100*$d + 900),
-                    status: "approved", decidedBy: "alice",
-                    result: {content: [{type: "text", text: "secret-result"}]}},
-      "ap-gone02": {app: "smoke", action: "restart", requestedBy: "open",
-                    created: ($now - 91*$d), expires: ($now - 91*$d + 900),
-                    status: "denied", decidedBy: "alice"},
-      "ap-gone03": {app: "smoke", action: "reboot", requestedBy: "open",
-                    created: ($now - 95*$d), expires: ($now - 95*$d + 900), status: "expired"},
-      "ap-gone04": {app: "smoke", action: "restart", requestedBy: "open",
-                    created: ($now - 200*$d), status: "approved", decidedBy: "alice"},
-      "ap-kept01": {app: "smoke", action: "restart", requestedBy: "open",
-                    created: ($now - 100*$d), expires: ($now - 100*$d + 900), status: "pending"},
-      "ap-kept02": {app: "smoke", action: "restart", requestedBy: "open",
-                    created: ($now - 89*$d), expires: ($now - 89*$d + 900),
-                    status: "denied", decidedBy: "alice"},
-      "ap-kept03": {app: "smoke", action: "call", tool: "tc_set", args: {v: 1},
-                    requestedBy: "open", created: ($now - 90*$d - 600), expires: ($now - 90*$d + 300),
-                    status: "approved", decidedBy: "alice",
-                    result: {content: [{type: "text", text: "ok"}]}}
+    jq -n --argjson now "$now" '
+      def e(st; ended): {app: "smoke", action: "restart", requestedBy: "open",
+                         created: (ended - 900), expires: ended, status: st}
+                        + (if st == "approved" or st == "denied" then {decidedBy: "alice"} else {} end);
+      ($now - 86400*100) as $d100 | {
+      "ap-ran100d":   (e("approved"; $d100) + {action: "call", tool: "tc_set", args: {v: "secret-arg"},
+                        result: {content: [{type: "text", text: "secret-result"}]}}),
+      "ap-ranlegacy": (e("approved"; $now - 86400*200) | del(.expires)),
+      "ap-ran89d":    e("approved"; $now - 86400*89),
+      "ap-ranedge":   (e("approved"; $now - 86400*90 + 300) + {action: "call", tool: "tc_set", args: {v: 1},
+                        result: {content: [{type: "text", text: "ok"}]}}),
+      "ap-den91d":    e("denied"; $now - 86400*91),
+      "ap-exp95d":    e("expired"; $now - 86400*95),
+      "ap-den25h":    e("denied"; $now - 3600*25),
+      "ap-exp25h":    e("expired"; $now - 3600*25),
+      "ap-den23h":    e("denied"; $now - 3600*23),
+      "ap-pend100d":  e("pending"; $d100)
     }' > "$1/state/approvals.json"
 }
 ids() { jq -r 'keys | join(" ")' "$DATA/state/approvals.json"; }
+wait_swept() {  # the sweeper has expired the old pending entry
+    for _ in $(seq 50); do
+        [ "$(jq -r '."ap-pend100d".status' "$DATA/state/approvals.json")" = expired ] && return 0
+        sleep 0.1
+    done
+    return 1
+}
 DATA=$T/data-approvals
 seed_approvals "$DATA"
-BEFORE=$(jq -cS '."ap-kept02", ."ap-kept03"' "$DATA/state/approvals.json")
+BEFORE=$(jq -cS '."ap-den23h", ."ap-ran89d", ."ap-ranedge"' "$DATA/state/approvals.json")
 start_serve
-for _ in $(seq 50); do grep -q 'retention: removed 4 decided approval' "$T/serve.log" && break; sleep 0.1; done
+for _ in $(seq 50); do grep -q 'retention: removed 6 decided approval' "$T/serve.log" && break; sleep 0.1; done
 echo "  left: $(ids)"
-check "decided entries past --keep-days removed, pending and newer kept" \
-    [ "$(ids)" = "ap-kept01 ap-kept02 ap-kept03" ]
-check "the removal is logged" grep -q 'retention: removed 4 decided approval(s) (keep 90 days)' "$T/serve.log"
+check "denied / expired removed 24 h after they ended, approved after --keep-days 90" \
+    [ "$(ids)" = "ap-den23h ap-pend100d ap-ran89d ap-ranedge" ]
+check "the removal is logged" \
+    grep -q 'retention: removed 6 decided approval(s) (denied / expired after 24 h, approved after 90 days)' "$T/serve.log"
 check "nothing of a removed entry's args or result left in the data dir" \
     sh -c "! grep -rq -e secret-arg -e secret-result '$DATA'"
 check "kept decided entries unchanged on disk" \
-    [ "$(jq -cS '."ap-kept02", ."ap-kept03"' "$DATA/state/approvals.json")" = "$BEFORE" ]
+    [ "$(jq -cS '."ap-den23h", ."ap-ran89d", ."ap-ranedge"' "$DATA/state/approvals.json")" = "$BEFORE" ]
 mcp_text() { jq -r '"\(.result.isError // false): \(.result.content[0].text)"' <<<"$1"; }
-r=$(mcp_text "$(mcp_call get_approval '{"id":"ap-gone01"}')")
-echo "  get_approval ap-gone01 -> $r"
-check "get_approval on a removed ticket: unknown approval id" \
-    [ "$r" = "true: unknown approval id 'ap-gone01'" ]
-r=$(mcp_text "$(mcp_call get_approval '{"id":"ap-kept02"}')")
-check "get_approval on a kept decided ticket still answers" [ "$r" = "true: denied by alice" ]
-out=$("$SBIN" approvals approve gone01 --data "$DATA" 2>&1); rc=$?
-echo "  approvals approve gone01 -> $out (exit $rc)"
-check "approvals approve on a removed ticket: no pending approval matches" \
-    [ "$rc: $out" = "1: no pending approval matches 'gone01'" ]
-check "approvals list still runs" "$SBIN" approvals list --data "$DATA"
-for _ in $(seq 50); do
-    [ "$(jq -r '."ap-kept01".status' "$DATA/state/approvals.json")" = expired ] && break; sleep 0.1
+for id in ap-ran100d ap-exp25h; do
+    r=$(mcp_text "$(mcp_call get_approval "{\"id\":\"$id\"}")")
+    echo "  get_approval $id -> $r"
+    check "get_approval on removed $id: unknown approval id" [ "$r" = "true: unknown approval id '$id'" ]
 done
-check "the old pending entry is expired by the sweeper, not removed" \
-    [ "$(jq -r '."ap-kept01".status' "$DATA/state/approvals.json")" = expired ]
+r=$(mcp_text "$(mcp_call get_approval '{"id":"ap-den23h"}')")
+check "get_approval on a denied ticket inside the 24 h still says denied" [ "$r" = "true: denied by alice" ]
+out=$("$SBIN" approvals approve ran100d --data "$DATA" 2>&1); rc=$?
+echo "  approvals approve ran100d -> $out (exit $rc)"
+check "approvals approve on a removed ticket: no pending approval matches" \
+    [ "$rc: $out" = "1: no pending approval matches 'ran100d'" ]
+check "approvals list still runs" "$SBIN" approvals list --data "$DATA"
+check "the old pending entry is expired by the sweeper, not removed" wait_swept
 check "approvals.json is 0600, no temp file left" \
     sh -c "[ \"\$(stat -c %a '$DATA/state/approvals.json')\" = 600 ] && ! ls '$DATA/state' | grep -q 'approvals.json.tmp'"
 stop_serve
@@ -385,12 +385,12 @@ log "3b. approval retention with --keep-days 0"
 DATA=$T/data-approvals-keep
 seed_approvals "$DATA"
 start_serve --keep-days 0
-for _ in $(seq 50); do
-    [ "$(jq -r '."ap-kept01".status' "$DATA/state/approvals.json")" = expired ] && break; sleep 0.1
-done
+wait_swept
 echo "  left: $(ids)"
-check "--keep-days 0 keeps every entry" \
-    [ "$(ids)" = "ap-gone01 ap-gone02 ap-gone03 ap-gone04 ap-kept01 ap-kept02 ap-kept03" ]
+check "--keep-days 0 keeps approved entries; denied / expired still go after 24 h" \
+    [ "$(ids)" = "ap-den23h ap-pend100d ap-ran100d ap-ran89d ap-ranedge ap-ranlegacy" ]
+check "the removal is logged" \
+    grep -q 'retention: removed 4 decided approval(s) (denied / expired after 24 h)' "$T/serve.log"
 stop_serve
 
 echo
