@@ -3573,6 +3573,23 @@ R"HTML(
   .sTable td.acts button + button { margin-left: 6px; }
   /* Footer row = the "create new" entry, aligned to the same columns. */
   .sTable tfoot td { padding: 10px 8px 4px; border-top: 1px solid #2a2e36; }
+  /* Phone width: the tabs take a line of their own, and each AI client becomes
+     a short block instead of a seven-column row. */
+  @media (max-width: 640px) {
+    .sHead { flex-wrap: wrap; gap: 10px; }
+    .sTabs { order: 1; width: 100%; }
+    .sTab { padding: 3px 10px; white-space: nowrap; }
+    #pAi thead { display: none; }
+    #pAi .sTable, #pAi tbody { display: block; }
+    #pAi colgroup { display: none; }
+    #sAi tr { display: flex; flex-wrap: wrap; gap: 2px 14px; position: relative;
+              padding: 8px 32px 8px 0; border-top: 1px solid #23262d; }
+    #sAi td { border: none; padding: 0; color: #9aa3b2; white-space: normal;
+              overflow-wrap: anywhere; }
+    #sAi td:first-child { width: 100%; color: #d4d7dd; }
+    #sAi td[data-label]::before { content: attr(data-label) ' '; color: #6b727e; }
+    #sAi td.acts { position: absolute; right: 4px; top: 8px; }
+  }
   .sBtn { background: #1c2a3a; color: #79b8ff; border: 1px solid #2c405a;
           border-radius: 5px; font-size: 12px; padding: 3px 10px; cursor: pointer; }
   .sBtn:hover { background: #223449; }
@@ -6382,7 +6399,11 @@ async function loadSettingsAi() {
   if (j.offered) byId('sAiCmd').textContent = 'claude mcp add --transport http anchorbolt ' + j.mcpUrl;
   if (!j.clients.length) { tb.replaceChildren(stMsg(7, 'no AI clients connected')); return; }
   const ago = t => fmtAgo(Math.max(0, Math.floor(Date.now() / 1000) - t)) + ' ago';
-  const cell = text => { const td = stCell(text); td.title = text; return td; };
+  const cell = (text, label) => {
+    const td = stCell(text); td.title = text;
+    if (label) td.dataset.label = label;   // shown at phone width only
+    return td;
+  };
   tb.replaceChildren(...j.clients.map(c => {
     const tr = document.createElement('tr');
     const rv = document.createElement('button');
@@ -6394,9 +6415,9 @@ async function loadSettingsAi() {
       loadSettingsAi();
     });
     const tdX = document.createElement('td'); tdX.className = 'acts'; tdX.append(rv);
-    tr.append(cell(c.client), cell(c.redirectHost), cell(c.operator),
-              cell(c.access === 'operate' ? 'read, operate' : 'read only'),
-              cell(ago(c.created)), cell(ago(c.lastUsed)), tdX);
+    tr.append(cell(c.client), cell(c.redirectHost, 'goes to'), cell(c.operator, 'operator'),
+              cell(c.access === 'operate' ? 'read, operate' : 'read only', 'access'),
+              cell(ago(c.created), 'added'), cell(ago(c.lastUsed), 'used'), tdX);
     return tr;
   }));
 }
