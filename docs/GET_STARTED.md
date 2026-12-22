@@ -371,7 +371,8 @@ Claude Code, `claude mcp login anchorbolt`, or `/mcp` inside a session). Sign in
 operator token or a login code, choose **Read only** or **Read and operate**, and
 press **Allow**. Any MCP client that supports OAuth connects the same way from the
 URL alone. The dashboard's settings, **AI clients** tab, lists what you connected
-and revokes it.
+and revokes it. Creating your operator again under the same name
+(`token operator new`) disconnects them too; `token renew` keeps them.
 
 This needs `https` (or `http` on localhost) and at least one operator. For a
 server reached over plain `http` on a LAN, and for scripts, put an operator token

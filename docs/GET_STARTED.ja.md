@@ -228,7 +228,7 @@ anchorbolt start -p myApp --server https://ops.example.com --pair 483201
 claude mcp add --transport http anchorbolt https://ops.example.com/mcp
 ```
 
-あとはブラウザからサインインします：AI クライアントがサーバーのページを開くので（Claude Code なら `claude mcp login anchorbolt`、またはセッションの中で `/mcp`）、オペレータートークンかログインコードでサインインし、**Read only**（読み取りだけ）か **Read and operate**（読み取りと操作）を選んで **Allow** を押します。OAuth に対応した MCP クライアントなら、どれも同じように URL だけでつながります。つないだクライアントはダッシュボードの設定の **AI clients** タブに並び、そこで失効できます。
+あとはブラウザからサインインします：AI クライアントがサーバーのページを開くので（Claude Code なら `claude mcp login anchorbolt`、またはセッションの中で `/mcp`）、オペレータートークンかログインコードでサインインし、**Read only**（読み取りだけ）か **Read and operate**（読み取りと操作）を選んで **Allow** を押します。OAuth に対応した MCP クライアントなら、どれも同じように URL だけでつながります。つないだクライアントはダッシュボードの設定の **AI clients** タブに並び、そこで失効できます。同じ名前でオペレーターを作り直しても（`token operator new`）接続は切れます。`token renew` なら残ります。
 
 これには `https`（または localhost の `http`）と、1人以上のオペレーターが必要です。LAN で素の `http` のまま使うサーバーや、スクリプトからは、代わりにオペレータートークンをヘッダーに入れます：
 

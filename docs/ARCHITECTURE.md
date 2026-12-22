@@ -426,8 +426,12 @@ anchorbolt-data/
   share links, notification settings. Cleanup never touches it; copy `config/`
   to move a server.
 - **`state/`** regenerates itself — sessions, login codes, the approval queue,
-  the health cache, the connected AI clients. Deleting it logs everyone out and
-  disconnects the AI clients (they sign in again), and nothing more.
+  the health cache, the connected AI clients. Deleting it (with
+  serve stopped) logs everyone out, drops the approvals and disconnects the AI
+  clients, and nothing more. An AI client learns of it the next time it uses the
+  server and registers again when you sign in. If its sign-in page says that the
+  server does not know the app, sign out in the client first (Claude Code:
+  `claude mcp logout <name>`).
 - **`apps/<id>/`** is the big per-client content. When a job ends, delete that
   one directory. Heartbeat and event rows carry the record's `seq`; their
   `at`, the daily file they are in and the JPEG names use the record's
@@ -979,7 +983,13 @@ the command channel), e.g. `--bind 127.0.0.1` behind a reverse proxy. The token 
 **HttpOnly cookie** (so `<img>` thumbnails authenticate too, which an
 `Authorization` header can't do), re-verified against the hash on every request —
 so revoking an operator locks them out on their next poll, no session table to
-invalidate.
+invalidate. `token renew` replaces the token of an operator and nothing else.
+`token operator new` with a name that exists (or the same on the settings page)
+replaces the operator: the old token ends, and so do the AI clients they had
+connected, so it is the one to use when a login has leaked. Every change of the
+file, by serve or by a command beside it, is made under `operators.lock` in the
+data directory; when that is held for longer than 1.5 seconds, the change is
+refused and nothing is written.
 
 **Scope** narrows what an operator sees: an array of group names or `app:<id>`
 entries; empty = everything. Out-of-scope apps 404 everywhere — the wall, every
@@ -1285,11 +1295,24 @@ code they already have. The pieces, in `server/src/OAuth.{h,cpp}`:
 - **It follows the operator.** Every request uses the operator's role and scope as
   they are now, and never more than what was allowed. Revoking the operator ends
   their AI clients, and a new operator with the same name does not get them back
-  (that is what `id` in `operators.json` is for). Renewing a token keeps them.
+  (that is what `id` in `operators.json` is for). So does replacing them with
+  `token operator new`; renewing a token keeps them. While `operators.json` is
+  missing or cannot be read, every OAuth token is refused, but none is dropped.
+- **Limits per operator.** 8 codes not used yet and 32 connected AI clients; the
+  oldest code, or the client unused for the longest, makes room for a new one.
+- **An error goes back to the client's redirect URI** only when that is on
+  loopback, or the person is signed in. Otherwise the page shows it: anyone can
+  register a website, and a link to this server must not lead there.
+- **A busy registry.** Changes of `state/oauth.json` are made under
+  `state/oauth.lock`. When that cannot be had within 1.5 seconds the answer is
+  `503`, and the client tries again. A client this server does not know gets
+  `invalid_client` from the token endpoint, and registers again.
 - **Seeing and ending it.** The settings page, AI clients tab: everyone sees and
   revokes their own, an admin all. On the server machine:
   `anchorbolt-server token oauth list | revoke <id>`. Approvals show such a
-  request as `<operator> (<client name>)`.
+  request as `<operator> (<client name>)`. In notifications, in `approvals list`
+  and in the reboot record the client's name is reduced to letters, digits, `-`
+  and `_`, so it cannot carry a mention, a link or markup.
 
 ### Approval queue
 
@@ -1325,7 +1348,8 @@ CLI keeps working against the queue file even while serve is down). Note the
 pointer is per-user: run the CLI as the same user as the serve process.
 
 `serve --auto-approve` restores direct execution (e.g. a trusted LAN where the
-20 s wait is not worth it).
+20 s wait is not worth it). Each such call is then logged: what, on which app and
+by whom, without the arguments.
 
 A request made through `/mcp` with operator `bob`'s token cannot be approved by
 `bob`'s dashboard session, because that token can sign in to the dashboard too
