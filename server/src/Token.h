@@ -117,9 +117,14 @@ std::filesystem::path operatorsLockPath(const std::string& dataDir);
 
 // A name that someone we do not know chose (an AI client's, or a tool's it
 // asked for), for a line of text that is also read by other software: letters,
-// digits and - _ only, the rest becomes a space. So it is no mention, link
+// digits, - and (inside a word) _ only, the rest becomes a space. So it is no mention, link
 // or markup in a chat, and cannot close a bracket to add words of ours.
 std::string plainName(const std::string& s);
+
+// Text from outside on one line of a terminal: without control characters,
+// invisible ones and those that turn the writing direction; a line break or a
+// tab becomes a space.
+std::string plainText(const std::string& s);
 
 // "<operator>" or "<operator> (<AI client>)", for people to read; the client's
 // name goes through plainName.

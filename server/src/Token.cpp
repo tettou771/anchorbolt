@@ -1,4 +1,5 @@
 #include "Token.h"
+#include "FileStamp.h"
 #include "OAuth.h"
 #include "RegistryLock.h"
 #include "Sha.h"
@@ -17,9 +18,6 @@
 #include <memory>
 #include <mutex>
 #include <random>
-#ifndef _WIN32
-#include <sys/stat.h>
-#endif
 
 using namespace std;
 using namespace tc;
@@ -62,7 +60,7 @@ Json loadRegistry(const fs::path& path) {
 bool saveRegistry(const string& dataDir, const fs::path& path, const Json& j) {
     error_code ec;
     fs::create_directories(dataDir, ec);
-    return fileutil::writeAtomic(path, j.dump(2) + "\n");
+    return fileutil::writeAtomic(path, j.dump(2) + "\n", true, true);
 }
 
 // Layout (v0.8.1): config/ holds what a human set up (kept on cleanup),
@@ -116,44 +114,6 @@ Json loadApps(const string& dataDir, bool* bad = nullptr) {
     for (auto& [id, g] : groups.items())
         if (g.is_string() && !g.get<string>().empty()) out[id]["group"] = g;
     return out;
-}
-
-// What a stat says about a registry file. Every write replaces the file
-// (temp + rename: a new inode, new times), whether serve or a CLI command on
-// the same machine made it, so a changed stamp means changed content.
-struct FileStamp {
-    bool exists = false;
-    uintmax_t ino = 0, size = 0;
-    int64_t mtimeNs = 0, ctimeNs = 0;
-    bool operator==(const FileStamp& o) const {
-        return exists == o.exists && ino == o.ino && size == o.size &&
-               mtimeNs == o.mtimeNs && ctimeNs == o.ctimeNs;
-    }
-};
-
-FileStamp stampOf(const fs::path& p) {
-    FileStamp s;
-#ifdef _WIN32
-    error_code ec;
-    s.size = fs::file_size(p, ec);
-    if (ec) return FileStamp{};
-    s.mtimeNs = (int64_t)fs::last_write_time(p, ec).time_since_epoch().count();
-    s.exists = !ec;
-#else
-    struct stat st;
-    if (::stat(p.c_str(), &st) != 0) return s;
-    s.exists = true;
-    s.ino = (uintmax_t)st.st_ino;
-    s.size = (uintmax_t)st.st_size;
-#ifdef __APPLE__
-    s.mtimeNs = (int64_t)st.st_mtimespec.tv_sec * 1000000000 + st.st_mtimespec.tv_nsec;
-    s.ctimeNs = (int64_t)st.st_ctimespec.tv_sec * 1000000000 + st.st_ctimespec.tv_nsec;
-#else
-    s.mtimeNs = (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
-    s.ctimeNs = (int64_t)st.st_ctim.tv_sec * 1000000000 + st.st_ctim.tv_nsec;
-#endif
-#endif
-    return s;
 }
 
 // The parsed roster, kept between requests: agent auth reads it on every
@@ -222,15 +182,16 @@ bool saveApps(const string& dataDir, const Json& apps) {
 
 // Load, change, save operators.json, under the lock that every writer of it
 // takes, in serve and in the CLI. `change` returns false when there is no such
-// operator; nothing is written then.
+// operator; nothing is written then. Only with `create` may there be no
+// operators.json, or no data dir, yet.
 template <class F>
-Stored changeOperators(const string& dataDir, F change) {
+Stored changeOperators(const string& dataDir, F change, bool create = false) {
     error_code ec;
-    fs::create_directories(dataDir, ec);
+    if (create) fs::create_directories(dataDir, ec);
+    else if (!fs::exists(operatorsPath(dataDir), ec) && !ec) return Stored::NotFound;
     RegistryLock lock(token::operatorsGate(), token::operatorsLockPath(dataDir));
     if (lock.state() != Stored::Ok) {
-        logError("anchorbolt") << (lock.state() == Stored::Busy ? "timed out waiting for " : "cannot open ")
-                               << token::operatorsLockPath(dataDir).string();
+        logError("anchorbolt") << lock.problem();
         return lock.state();
     }
     Json ops;
@@ -537,11 +498,11 @@ string plainName(const string& s) {
         bool point = c == '.' && i > 0 && isdigit((unsigned char)s[i - 1]) &&
                      i + 1 < s.size() && isdigit((unsigned char)s[i + 1]);
         // Letters and digits of any script. Symbols and punctuation go: ASCII,
-        // Latin-1, U+2000-2BFF, CJK and full-width forms (their brackets, @
+        // Latin-1, U+2000-2BFF and 2E00-2E7F, CJK and full-width forms (their brackets, @
         // and < look like the ASCII ones).
         bool keep = n == 1 ? isalnum(c) || c == '-' || c == '_' || point
                            : cp >= 0xc0 && !(cp >= 0x2000 && cp <= 0x2bff) && !(cp >= 0x3000 && cp <= 0x303f) &&
-                             cp != 0xfd3e && cp != 0xfd3f && !(cp >= 0xfe00 && cp <= 0xfe6f) &&
+                             !(cp >= 0x2e00 && cp <= 0x2e7f) && cp != 0xfd3e && cp != 0xfd3f && !(cp >= 0xfe00 && cp <= 0xfe6f) &&
                              !(cp >= 0xff00 && cp <= 0xff0f) && !(cp >= 0xff1a && cp <= 0xff20) &&
                              !(cp >= 0xff3b && cp <= 0xff40) && !(cp >= 0xff5b && cp <= 0xff65) &&
                              !(cp >= 0xffe0 && cp <= 0xffff) && cp < 0xe0000;
@@ -553,7 +514,33 @@ string plainName(const string& s) {
         gap = !keep;
         i += n;
     }
-    return out.empty() ? "unnamed" : out;
+    // "_word_" is markup in a chat: a _ stays only inside a word.
+    string text;
+    for (size_t i = 0; i < out.size();) {
+        size_t end = min(out.find(' ', i), out.size());
+        size_t a = out.find_first_not_of('_', i), b = out.find_last_not_of('_', end - 1);
+        if (a < end) text += (text.empty() ? "" : " ") + out.substr(a, b + 1 - a);
+        i = end + 1;
+    }
+    return text.empty() ? "unnamed" : text;
+}
+
+string plainText(const string& s) {
+    string out;
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = (unsigned char)s[i];
+        size_t n = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+        if (i + n > s.size()) break;
+        uint32_t cp = n == 1 ? c : c & (0x7f >> n);
+        for (size_t k = 1; k < n; ++k) cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3f);
+        bool drop = cp < 0x20 || (cp >= 0x7f && cp < 0xa0) || cp == 0xad || cp == 0x61c ||
+                    (cp >= 0x200b && cp <= 0x200f) || (cp >= 0x2028 && cp <= 0x202e) ||
+                    (cp >= 0x2060 && cp <= 0x206f) || cp == 0xfeff || cp >= 0xe0000;
+        if (c == '\n' || c == '\r' || c == '\t') out.push_back(' ');
+        else if (!drop) out.append(s, i, n);
+        i += n;
+    }
+    return out;
 }
 
 string displayName(const string& name, const string& via) {
@@ -593,7 +580,7 @@ string mintOperator(const string& dataDir, const string& name,
             entry["scope"] = ops[name]["scope"];
         ops[name] = entry;
         return true;
-    });
+    }, true);
     if (how) *how = r;
     return r == Stored::Ok ? tok : "";
 }

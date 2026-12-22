@@ -8863,14 +8863,19 @@ int cmdApprovals(const std::vector<std::string>& args) {
     };
     auto actionOf = [](const Json& e) {
         string a = e.value("action", "");
-        return a == "call" ? "call " + e.value("tool", "?") : a;
+        return a == "call" ? "call " + token::plainName(e.value("tool", "?")) : token::plainText(a);
     };
     auto resultText = [](const Json& e) -> string {
         if (!e.contains("result") || !e["result"].is_object()) return "";
         const Json& r = e["result"];
         for (auto& c : r.value("content", Json::array()))
-            if (c.value("type", "") == "text") return c.value("text", "");
+            if (c.value("type", "") == "text") return token::plainText(c.value("text", ""));
         return "";
+    };
+    // Names that came over the network never move the cursor or start a line.
+    auto textOf = [](const Json& e, const char* key) { return token::plainText(e.value(key, "")); };
+    auto requesterOf = [&](const Json& e) {
+        return token::displayName(textOf(e, "requestedBy"), e.value("requestedVia", ""));
     };
 
     Json all = load();
@@ -8895,11 +8900,10 @@ int cmdApprovals(const std::vector<std::string>& args) {
             string st = e.value("status", "");
             string tail = st == "pending"
                 ? "expires " + fmtAge(e.value("expires", (int64_t)0) - now)
-                : st + (e.contains("decidedBy") ? " by " + e["decidedBy"].get<string>() : "");
+                : st + (e.contains("decidedBy") ? " by " + textOf(e, "decidedBy") : "");
             printf("%-11s %-5s %-24s %-28s %-10s %s\n", id.c_str(),
                    fmtAge(now - e.value("created", (int64_t)0)).c_str(),
-                   e.value("app", "").c_str(), actionOf(e).c_str(),
-                   token::displayName(e.value("requestedBy", ""), e.value("requestedVia", "")).c_str(),
+                   textOf(e, "app").c_str(), actionOf(e).c_str(), requesterOf(e).c_str(),
                    tail.c_str());
         }
         return 0;
@@ -8936,9 +8940,8 @@ int cmdApprovals(const std::vector<std::string>& args) {
                         {"by", "cli"}}.dump() << "\n";
         }
         cout << (verb == "approve" ? "approving " : "denying ") << id << ": "
-             << actionOf(entry) << " on " << entry.value("app", "")
-             << " (requested by "
-             << token::displayName(entry.value("requestedBy", ""), entry.value("requestedVia", "")) << ")" << endl;
+             << actionOf(entry) << " on " << textOf(entry, "app")
+             << " (requested by " << requesterOf(entry) << ")" << endl;
         // Wait for the running serve to pick the decision up and (on approve)
         // execute; the sweeper polls every 2s.
         for (int i = 0; i < 15; i++) {
