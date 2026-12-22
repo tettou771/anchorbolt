@@ -15,11 +15,16 @@
 #      /api/login, not for approvals; role and scope follow the operator
 #   f. seeing and ending access: /api/ai-clients, the CLI, a revoked operator,
 #      a new one with the same name, an unreadable oauth.json
+#   g/h. limits (shortened), --public-url, --auto-approve, open mode
+#   i. an unknown client registers again; what cannot be saved is not called
+#      done; one lock for operators.json; no redirect to a website without a
+#      login; a lock held elsewhere does not stop the server; caps per
+#      operator; a missing operators.json; names in notifications
 #
 #   scripts/dev/oauth-smoke.sh [path to anchorbolt-server binary]
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# ports >= 18000. Needs python3, curl, jq. Takes about a minute.
+# ports >= 18000. Needs python3, curl, jq. Takes about two minutes.
 set -u
 
 SBIN=${1:-${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}}
@@ -42,6 +47,8 @@ URL=http://127.0.0.1:$PORT
 OAUTH=$DATA/state/oauth.json
 
 SERVE_PID=
+HOOK_PID=
+HOLD_PID=
 FAILS=0
 RESULTS=()
 
@@ -57,6 +64,8 @@ check() {  # $1 = text, rest = command; PASS when it succeeds
 }
 cleanup() {
     [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
+    [ -n "$HOOK_PID" ] && kill -9 "$HOOK_PID" 2>/dev/null
+    [ -n "$HOLD_PID" ] && kill -9 "$HOLD_PID" 2>/dev/null
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
 trap cleanup EXIT
@@ -373,8 +382,8 @@ req -b "$T/root" "$URL/api/approvals"
 AP=$(j '.[] | select(.status == "pending") | .id')
 check "e9 a restart waits for approval, asked by operator and client" is \
     "$(j '.[0] | [.requestedBy, .requestedVia] | tojson')" '["alice","Test <b>client</b>"]'
-check "e10 ...so in the CLI and the log" eval '"$SBIN" approvals list --data "$DATA" | grep -qF "alice (Test <b>client</b>)" &&
-    grep -qF "(by alice (Test <b>client</b>))" "$T/serve.log"'
+check "e10 ...so in the CLI and the log" eval '"$SBIN" approvals list --data "$DATA" | grep -qF "alice (Test b client b)" &&
+    grep -qF "(by alice (Test b client b))" "$T/serve.log"'
 for h in "Cookie: abtoken=$AT" "Authorization: Bearer $AT"; do
     req -H "$h" -H 'Content-Type: application/json' -d "$(jq -n --arg i "$AP" '{id:$i, approve:true}')" "$URL/api/approvals/decide"
     check "e11 it cannot approve its own call (${h%%:*})" is "$CODE" 401
@@ -536,6 +545,213 @@ stop_serve
 serve "$T/open" -- --require-auth
 req "$URL/.well-known/oauth-authorization-server"
 check "h6 --require-auth without an operator: offered" is "$CODE" 200
+stop_serve
+
+log "i. a file that is busy, missing or read-only; names; caps"
+DATA=$T/data2
+OAUTH=$DATA/state/oauth.json
+OPS=$DATA/config/operators.json
+mkdir -p "$DATA/config"
+ADMIN=$(new_op root --role admin); new_op alice --role operator >/dev/null; VIEW=$(new_op vera --role viewer)
+"$SBIN" token agent new alpha --data "$DATA" >/dev/null
+HOOK_PORT=$((PORT + 1))
+cat > "$T/hook.py" <<'EOF'
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        b = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        with open(sys.argv[2], "ab") as f:
+            f.write(b.replace(b"\n", b" ") + b"\n")
+        self.send_response(200); self.end_headers()
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+EOF
+: > "$T/notify"
+python3 -I "$T/hook.py" "$HOOK_PORT" "$T/notify" &
+HOOK_PID=$!
+echo '[{"url": "http://127.0.0.1:'$HOOK_PORT'/hook"}]' > "$DATA/config/notify.json"
+hold() {  # $1 = lock file, $2 = seconds: another process has it
+    python3 -I -c 'import fcntl,sys,time
+f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); print("held", flush=True); time.sleep(float(sys.argv[2]))' \
+        "$1" "$2" > "$T/held" &
+    HOLD_PID=$!
+    for _ in $(seq 50); do [ -s "$T/held" ] && return 0; sleep 0.1; done
+    echo "cannot hold $1" >&2; exit 1
+}
+release() { kill -9 "$HOLD_PID" 2>/dev/null; wait "$HOLD_PID" 2>/dev/null; HOLD_PID=; : > "$T/held"; }
+new_client() { register "$(jq -n --arg r "$CB" --arg n "$1" '{client_name:$n, redirect_uris:[$r, "https://app.example.com/cb"]}')"; }
+in_log() { tail -n +"$((LOG0 + 1))" "$T/serve.log" | grep -qF -- "$1"; }
+mark_log() { LOG0=$(wc -l < "$T/serve.log"); }
+WEB=https://app.example.com/cb
+
+serve "$DATA" -- --require-auth
+login "$ADMIN" "$T/root"; login "$VIEW" "$T/vera"
+new_client one; C1=$CLIENT
+connect "$T/root" root "$C1" operate
+exchange ac-nope oc-nope "$CB" "$VERIFIER"
+check "i1 an unknown client with a code: invalid_client" error_is 401 invalid_client
+refresh "$RT" oc-nope
+check "i1b ...with a refresh token" error_is 401 invalid_client
+exchange ac-nope "$C1" "$CB" "$VERIFIER"
+check "i1c a known client with a bad code: invalid_grant" error_is 400 invalid_grant
+stop_serve
+rm -rf "${DATA:?}/state"
+serve "$DATA" -- --require-auth
+refresh "$RT" "$C1"
+check "i1d state/ deleted: invalid_client, so it registers again" error_is 401 invalid_client
+login "$ADMIN" "$T/root"; login "$VIEW" "$T/vera"
+new_client one; C1=$CLIENT
+connect "$T/root" root "$C1" operate
+check "i1e ...and connects" mcp_ok "$AT"
+
+ID=$(req -b "$T/root" "$URL/api/ai-clients"; j '.clients[0].id')
+if [ "$(id -u)" != 0 ]; then
+    mark_log
+    chmod 500 "$DATA/state"
+    revoke_ui "$T/root" "$ID"
+    check "i2 a revoke that cannot be saved: 500" eval 'is "$CODE" 500 && mcp_ok "$AT"'
+    "$SBIN" token oauth revoke "$ID" --data "$DATA" >/dev/null 2>"$T/err"; RC=$?
+    check "i2b ...the CLI says so too" eval 'is "$RC" 1 && grep -q "cannot write" "$T/err"'
+    chmod 700 "$DATA/state"
+    check "i2c ...and is not logged as done" eval '! in_log disconnected'
+fi
+mark_log
+revoke_ui "$T/root" "$ID"
+check "i2d a revoke says who did it" eval 'is "$CODE" 200 && in_log "disconnected (revoked by root)"'
+revoke_ui "$T/root" "$ID"
+check "i2e not there any more: 404" is "$CODE" 404
+
+noid() { jq 'del(.vera.id)' "$OPS" > "$T/ops.json" && cp "$T/ops.json" "$OPS"; }
+noid
+hold "$DATA/operators.lock" 60
+consent "$T/vera" vera "$C1" "$CB" read
+check "i3 operators.json is being changed: consent answers 503" eval 'is "$CODE" 503 && jq -e ".vera.id == null" "$OPS" >/dev/null'
+"$SBIN" token operator revoke alice --data "$DATA" >/dev/null 2>"$T/err"; RC=$?
+check "i3b ...the CLI fails and says why" eval 'is "$RC" 1 && grep -q "operators.lock is held" "$T/err" && jq -e ".alice" "$OPS" >/dev/null'
+req -b "$T/root" -H 'Content-Type: application/json' -d '{"name":"alice"}' "$URL/api/admin/operator/revoke"
+check "i3c ...the dashboard too" is "$CODE" 503
+release
+consent "$T/vera" vera "$C1" "$CB" read
+check "i3d free again: it works" is "$CODE" 200
+LOST=0
+for i in $(seq 5); do
+    for n in $(seq 12); do new_op "gone$n" --role viewer >/dev/null; done
+    noid
+    PIDS=()
+    for n in $(seq 12); do "$SBIN" token operator revoke "gone$n" --data "$DATA" >/dev/null & PIDS+=($!); done
+    consent "$T/vera" vera "$C1" "$CB" read
+    wait "${PIDS[@]}"
+    jq -e '([keys[] | select(startswith("gone"))] == []) and (.vera.id // "" | length) == 16' "$OPS" >/dev/null ||
+        LOST=$((LOST + 1))
+done
+check "i3e 12 revokes beside a consent, 5 times: none undone ($LOST times)" is "$LOST" 0
+
+for who in none "abshare=nope"; do
+    authorize "$C1" "$WEB" -H "Cookie: $who" --data-urlencode response_type=token
+    check "i5 a bad request without a login is not sent to a website ($who)" eval \
+        'is "$CODE" 400 && ! head_has ^location: && body_has "This link does not work"'
+done
+authorize "$C1" "$WEB" -b "$T/root" --data-urlencode response_type=token
+check "i5b ...with a login it is" eval 'is "$CODE" 302 && [[ $(location) == "$WEB?error=unsupported_response_type"* ]]'
+
+connect "$T/root" root "$C1" read
+consent "$T/root" root "$C1" "$CB" read; take_code
+hold "$DATA/state/oauth.lock" 60
+PIDS=()
+for i in $(seq 80); do
+    curl -s -m 30 -o /dev/null --data-urlencode grant_type=refresh_token --data-urlencode "refresh_token=$RT" \
+        --data-urlencode "client_id=$C1" "$URL/oauth/token" & PIDS+=($!)
+done
+sleep 2.5
+check "i6 oauth.lock held elsewhere, 80 token requests: the server answers" is \
+    "$(curl -s -m 2 -o /dev/null -w '%{http_code}' "$URL/")" 200
+check "i6b ...an access token works" eval 'curl -s -m 2 -H "Authorization: Bearer $AT" -H "Content-Type: application/json" -d "$PING" "$URL/mcp" | grep -q result'
+req -m 5 --data-urlencode grant_type=refresh_token --data-urlencode "refresh_token=$RT" --data-urlencode "client_id=$C1" "$URL/oauth/token"
+check "i6c ...a refresh gets 503" eval 'error_is 503 temporarily_unavailable && head_has ^retry-after:'
+req -m 5 --data-urlencode grant_type=refresh_token --data-urlencode "refresh_token=or-nope" --data-urlencode "client_id=$C1" "$URL/oauth/token"
+check "i6d ...a token that is not ours never waits" error_is 400 invalid_grant
+req -m 5 --data-urlencode grant_type=authorization_code --data-urlencode "code=$AC" --data-urlencode "client_id=$C1" \
+    --data-urlencode "redirect_uri=$CB" --data-urlencode "code_verifier=$VERIFIER" "$URL/oauth/token"
+check "i6e ...a code gets 503" is "$CODE" 503
+release
+for p in "${PIDS[@]}"; do wait "$p"; done
+exchange "$AC" "$C1" "$CB" "$VERIFIER"
+check "i6f free again: the same code works" is "$CODE" 200
+refresh "$RT" "$C1"
+check "i6g ...and the refresh token" is "$CODE" 200
+
+CODES=()
+for i in $(seq 9); do consent "$T/vera" vera "$C1" "$CB" read; take_code; CODES+=("$AC"); done
+exchange "${CODES[0]}" "$C1" "$CB" "$VERIFIER"
+check "i7 the ninth pending code drops the first" error_is 400 invalid_grant
+exchange "${CODES[1]}" "$C1" "$CB" "$VERIFIER"
+check "i7b ...not the second" is "$CODE" 200
+for i in $(seq 260); do consent "$T/vera" vera "$C1" "$CB" read; done
+consent "$T/root" root "$C1" "$CB" read
+check "i7c 260 codes of one viewer block nobody" is "$CODE" 200
+connect "$T/vera" vera "$C1" read; A1=$AT
+sleep 1
+for i in $(seq 32); do connect "$T/vera" vera "$C1" read; done
+check "i7d an operator keeps 32 AI clients, the least used one goes" eval \
+    'is "$(jq "[.grants[] | select(.operator == \"vera\")] | length" "$OAUTH")" 32 && mcp_dead "$A1" && mcp_ok "$AT"'
+
+mv "$OPS" "$T/ops.away"
+check "i8 operators.json is missing: no token works" mcp_dead "$AT"
+refresh "$RT" "$C1"
+check "i8b ...none is issued, for now" error_is 503 temporarily_unavailable
+new_client other
+mv "$T/ops.away" "$OPS"
+check "i8c it is back: the AI clients are still connected" eval 'mcp_ok "$AT" && { refresh "$RT" "$C1"; is "$CODE" 200; }'
+
+req -H "Cookie: abtoken=$(awk '$6 == "abtoken" { print $7 }' "$T/root")" -H 'Host: 192.0.2.7:54722' "$URL/api/ai-clients"
+check "i10 not offered: why (https)" is "$(j '[.offered, .reason] | tojson')" '[false,"https"]'
+req -b "$T/root" "$URL/api/ai-clients"
+check "i10b offered: no reason" is "$(j '[.offered, .reason] | tojson')" '[true,null]'
+for h in 'https ops.example.com:443 https://ops.example.com' 'https ops.example.com:0443 https://ops.example.com' \
+         'https ops.example.com:80 https://ops.example.com:80' 'http localhost:80 http://localhost'; do
+    read -r proto host want <<< "$h"
+    req -H "Host: $host" -H "X-Forwarded-Proto: $proto" "$URL/.well-known/oauth-authorization-server"
+    check "i11 $proto, Host $host" is "$(j .issuer)" "$want"
+done
+
+"$SBIN" token operator new vera --role viewer --data "$DATA" > "$T/new"
+check "i4 replacing an operator says that their AI clients go" grep -q "disconnected 32 AI clients" "$T/new"
+connect "$T/root" root "$C1" read
+req -b "$T/root" -H 'Content-Type: application/json' -d '{"name":"vera","role":"viewer"}' "$URL/api/admin/operator/new"
+check "i4b ...also the dashboard (none here)" is "$(j .disconnected)" 0
+
+new_client 'x) (approved by root <!channel> <https://a.example|y> @b ＠c 会議'; C2=$CLIENT
+connect "$T/root" root "$C2" operate
+curl -s -o /dev/null -H "Authorization: Bearer $AT" -H 'Content-Type: application/json' -d "$RESTART" "$URL/mcp" &
+CURL=$!
+curl -s -o /dev/null -H "Authorization: Bearer $AT" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
+    "params":{"name":"app_call","arguments":{"app":"alpha","tool":"<!here> do_it"}}}' "$URL/mcp" &
+CURL2=$!
+for _ in $(seq 50); do [ "$(grep -c 'requested by' "$T/notify")" = 2 ] && break; sleep 0.1; done
+NAME='root (x approved by root channel https a example y b c 会議)'
+check "i12 a client's name in a notification is plain text" is "$(grep -cF "requested by $NAME" "$T/notify")" 2
+check "i12b ...and so is a tool's" eval 'grep -qF "call here do_it" "$T/notify" && ! grep -qE "<|@|u003c" "$T/notify"'
+check "i12c ...and both in the CLI" eval '"$SBIN" approvals list --data "$DATA" | grep -qF "$NAME"'
+req -b "$T/root" "$URL/api/approvals"
+for AP in $(j '.[] | select(.status == "pending") | .id'); do
+    req -b "$T/root" -H 'Content-Type: application/json' -d "$(jq -n --arg i "$AP" '{id:$i, approve:false}')" "$URL/api/approvals/decide"
+done
+wait "$CURL" "$CURL2"
+stop_serve
+
+serve "$DATA" -- --auto-approve --public-url https://ops.example.com:443/
+req "$URL/.well-known/oauth-protected-resource"
+check "i11b --public-url with the default port" is "$(j .resource)" https://ops.example.com/mcp
+mark_log
+mcp "$AT" "$RESTART"
+mcp "$AT" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"app_call","arguments":{"app":"alpha","tool":"do_it","args":{"k":"SECRET-ARG"}}}}'
+check "i13 --auto-approve: the log says what, and by whom" eval 'in_log "restart on alpha without approval (by $NAME)" &&
+    in_log "call do_it on alpha without approval (by $NAME)"'
+check "i13b ...not the arguments" eval '! in_log SECRET-ARG'
+stop_serve
+serve "$T/open" --
+req "$URL/api/ai-clients"
+check "i10c not offered: why (open mode)" is "$(j '[.offered, .reason] | tojson')" '[false,"open"]'
 stop_serve
 
 echo
