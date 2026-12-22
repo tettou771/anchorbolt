@@ -407,11 +407,12 @@ deleted?*:
 anchorbolt-data/
 ├── config/                  # human-set — cleanup keeps this
 │   ├── apps.json            #   {app-id: {token: <sha256>, group, hidden}} — the one roster
-│   ├── operators.json       #   operator accounts (role, hash, scope)
+│   ├── operators.json       #   operator accounts (id, role, hash, scope)
 │   ├── shares.json          #   share links
 │   └── notify.json          #   fleet-wide notifications (the Notify tab)
 ├── state/                   # machine-made — `rm -rf state/` is safe
 │   ├── sessions.json  codes.json  approvals.json  apps-health.json
+│   ├── oauth.json           #   connected AI clients (token hashes)
 │   └── approval-decisions/
 └── apps/<id>/               # per-app content — delete per client
     ├── heartbeat-*.jsonl  log-*.jsonl  alert-*.jsonl   # older days: *.jsonl.lz4
@@ -425,7 +426,8 @@ anchorbolt-data/
   share links, notification settings. Cleanup never touches it; copy `config/`
   to move a server.
 - **`state/`** regenerates itself — sessions, login codes, the approval queue,
-  the health cache. Deleting it logs everyone out and nothing more.
+  the health cache, the connected AI clients. Deleting it logs everyone out and
+  disconnects the AI clients (they sign in again), and nothing more.
 - **`apps/<id>/`** is the big per-client content. When a job ends, delete that
   one directory. Heartbeat and event rows carry the record's `seq`; their
   `at`, the daily file they are in and the JPEG names use the record's
@@ -947,7 +949,8 @@ app's own MCP surface *is* the control opt-in; the agent advertises this
 ## Authentication
 
 Two token classes, both minted on the server, shown once, stored only as
-SHA-256 hashes.
+SHA-256 hashes. (An AI client can also get tokens of its own from an operator, on
+the fleet MCP only: see [Connecting over OAuth](#connecting-over-oauth).)
 
 **Agent tokens** (in `config/apps.json`, `{app-id: {token: <sha256>, group,
 hidden}}` — the one roster, which also carries each app's group and visibility) —
@@ -960,7 +963,7 @@ agent token's blast radius is just that one app's fake data, never
 impersonation of another id. An app with no `--server` skips all of this
 (local-only supervision needs no token).
 
-**Operator tokens** (`config/operators.json`, `{name: {role, hash, created, scope}}`) —
+**Operator tokens** (`config/operators.json`, `{name: {id, role, hash, created, scope}}`) —
 humans (and AIs) at the dashboard. Roles: **viewer** (read-only), **operator**
 (+ restart / update / reboot / control / alert-clear), **admin** (+ the settings page).
 Live view needs operator or admin, because it comes with control.
@@ -1213,6 +1216,13 @@ the health poll then counts as missed as before.
 transport as TrussC apps), so an AI assistant can be pointed at the fleet:
 
 ```bash
+claude mcp add --transport http anchorbolt https://ops.example.com/mcp
+```
+
+The client signs in from the browser (below). A client that cannot, a script, or
+a server on plain `http` uses an operator token in the header:
+
+```bash
 claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
     --header "Authorization: Bearer op-..."
 ```
@@ -1237,6 +1247,49 @@ only if the app registered it).
 > does not write them to its disk. The exception is a call queued for
 > approval: it is kept in `state/approvals.json` with its arguments and, once
 > approved, its result. Use only a server you trust.
+
+### Connecting over OAuth
+
+The server is its own OAuth 2.1 authorization server, for `/mcp` only. There is
+no outside login service: the person signs in with the operator token or login
+code they already have. The pieces, in `server/src/OAuth.{h,cpp}`:
+
+| endpoint | |
+|---|---|
+| `GET /.well-known/oauth-protected-resource` (also with `/mcp`), `GET /.well-known/oauth-authorization-server` | discovery (RFC 9728, RFC 8414). A `401` from `/mcp` points here in `WWW-Authenticate` |
+| `POST /oauth/register` | a client registers its name and redirect URIs (RFC 7591); public clients only |
+| `GET /oauth/authorize`, `POST /oauth/consent` | the page, and its Allow / Deny. PKCE `S256` is required |
+| `POST /oauth/token`, `POST /oauth/revoke` | tokens, and their end (RFC 7009) |
+
+- **When it is offered.** Only when the server's own address is `https`, or `http`
+  on localhost, and login is required. Otherwise these endpoints are `404`. The
+  address is `serve --public-url` when given, else the request's
+  `X-Forwarded-Proto` and `Host`.
+- **Registration** needs no login, so it is limited: 20 per 10 minutes for the
+  whole server, 200 stored clients, and a client nobody allowed is dropped after
+  24 hours. A redirect URI is `https`, or `http` on loopback (where the port may
+  differ later). The name is the client's own claim, and the page says so; the
+  host the access goes to is what to check.
+- **Consent** is asked every time and needs a signed-in session; a share link is
+  not one. The person chooses read only, or read and operate, never above their
+  own role; admin is never given.
+- **Tokens.** The code works once, for 60 seconds. The access token (`oa-...`)
+  lasts 1 hour. The refresh token (`or-...`) lasts 30 days from its last use and
+  is replaced on every use; the previous one still works for 60 seconds, and
+  using it later than that ends the connection, as does using a code twice.
+  Only hashes are stored (`state/oauth.json`, 0600). A file that cannot be read
+  refuses every OAuth token and is not overwritten.
+- **An access token is good on `/mcp` and nowhere else**: not in a cookie, not at
+  login, not on the dashboard's API. So an AI client can never approve its own
+  call.
+- **It follows the operator.** Every request uses the operator's role and scope as
+  they are now, and never more than what was allowed. Revoking the operator ends
+  their AI clients, and a new operator with the same name does not get them back
+  (that is what `id` in `operators.json` is for). Renewing a token keeps them.
+- **Seeing and ending it.** The settings page, AI clients tab: everyone sees and
+  revokes their own, an admin all. On the server machine:
+  `anchorbolt-server token oauth list | revoke <id>`. Approvals show such a
+  request as `<operator> (<client name>)`.
 
 ### Approval queue
 
@@ -1275,8 +1328,8 @@ pointer is per-user: run the CLI as the same user as the serve process.
 20 s wait is not worth it).
 
 An approval is decided by someone other than whoever requested it: a request
-made through `/mcp` with operator `bob`'s token cannot be approved by `bob`'s
-dashboard session (use another operator, or `anchorbolt-server approvals` on the
+made through `/mcp` with operator `bob`'s token, or by an AI client `bob`
+connected, cannot be approved by `bob`'s dashboard session (use another operator, or `anchorbolt-server approvals` on the
 server machine). Dashboard commands and approval decisions need a signed-in
 session (`os-...`); logging in with an operator token exchanges it for one, so
 the cookie never carries the token itself. Sessions last 30 days (the cookie's
@@ -1580,10 +1633,13 @@ greppable, and need no daemon. A database (SQLite as an FTS index) is a possible
 *later* optimization over long ranges, with files staying the source of truth —
 not a day-one dependency.
 
-**Tokens, not OAuth.** Offline operation is a hard requirement — a venue on a
+**No outside login service.** Offline operation is a hard requirement — a venue on a
 flaky network must keep working, and the server must deploy per-project without
 a Google/SSO dependency. Hashed tokens give instant revocation (which matters
-more than statelessness here) and an offline hash check. If SSO is ever needed,
+more than statelessness here) and an offline hash check. The fleet MCP speaks
+OAuth because that is how AI clients connect from a URL, but the server itself is
+the authorization server, and its tokens are the same kind of hashed tokens,
+checked against files on every request. If SSO is ever needed,
 it terminates at a reverse proxy, not in AnchorBolt.
 
 **One templated webhook engine, not per-service adapters.** Slack, Discord,

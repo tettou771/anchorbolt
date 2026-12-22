@@ -102,7 +102,7 @@ The [Architecture doc](docs/ARCHITECTURE.md) covers the design: the two-layer
 supervision model, the DB-free file storage, the offline-proof log delivery
 cursor, the two token classes, the HTTP command channel, the fleet MCP
 surface, and the reasoning behind the choices (why it's separate from
-`trusscli`, why files instead of a database, why tokens instead of OAuth).
+`trusscli`, why files instead of a database, why no outside login service).
 
 ## Status
 

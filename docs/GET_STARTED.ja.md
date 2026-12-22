@@ -225,9 +225,19 @@ anchorbolt start -p myApp --server https://ops.example.com --pair 483201
 サーバー自体が MCP エンドポイントなので、AI アシスタントにフリートの運用を任せられます——昨夜のログを検索し、スクリーンショットを取得し、ヘルス履歴を確認する、など：
 
 ```bash
+claude mcp add --transport http anchorbolt https://ops.example.com/mcp
+```
+
+あとはブラウザからサインインします：AI クライアントがサーバーのページを開くので（Claude Code なら `claude mcp login anchorbolt`、またはセッションの中で `/mcp`）、オペレータートークンかログインコードでサインインし、**Read only**（読み取りだけ）か **Read and operate**（読み取りと操作）を選んで **Allow** を押します。OAuth に対応した MCP クライアントなら、どれも同じように URL だけでつながります。つないだクライアントはダッシュボードの設定の **AI clients** タブに並び、そこで失効できます。
+
+これには `https`（または localhost の `http`）と、1人以上のオペレーターが必要です。LAN で素の `http` のまま使うサーバーや、スクリプトからは、代わりにオペレータートークンをヘッダーに入れます：
+
+```bash
 claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
     --header "Authorization: Bearer op-..."
 ```
+
+元の `Host` と `X-Forwarded-Proto` を渡さないプロキシの背後では、サーバーが自分のアドレスを知ることができるように `--public-url https://ops.example.com` を付けて起動してください。
 
 > **ツール呼び出しの行き先。** フリート MCP（`app_call`、`app_list_tools`、`restart_app`、`reboot_machine`）や、ダッシュボードのツールコンソールとリモートコントロールからのツール呼び出しとその結果（スクリーンショットやアプリのステータスを含む）は、平文のままサーバーを通ります。通信路で守っているのは接続の TLS（HTTPS で接続している場合）だけです。サーバーはそれらを届けるまでメモリに置くだけで、ディスクには書きません。例外は承認キューに入った呼び出しで、引数と、承認後はその結果が `state/approvals.json` に残ります。信頼できるサーバーでだけ使ってください。
 
