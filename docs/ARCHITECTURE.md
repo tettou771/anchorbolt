@@ -1305,7 +1305,8 @@ code they already have. The pieces, in `server/src/OAuth.{h,cpp}`:
   and is tried again only after those 60 seconds.
 - **Restoring `state/oauth.json` from a backup** brings back tokens that were
   replaced since. The AI clients hold newer ones, which the older file does not
-  know, so they have to sign in again.
+  know, so they have to sign in again. It also brings back connections that were
+  ended since: look at `token oauth list` afterwards and revoke those.
 - **Replaced tokens are recognised** without a list of them. A refresh token is
   the id of its connection, a secret, and a MAC over both with a key that the
   connection has in `state/oauth.json`. One with a good MAC whose hash is not

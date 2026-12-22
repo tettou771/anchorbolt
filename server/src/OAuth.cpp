@@ -1107,7 +1107,9 @@ string currentRefresh(const string& grantId, Json& g, const string& tok) {
     return next;
 }
 
-// A new access token in grant `g`, and the reply of the token endpoint.
+// A new access token in grant `g`, and the reply of the token endpoint. It always
+// has the access of the grant: a narrower `scope` in a refresh is not honoured,
+// and the reply says which one was given (RFC 6749 section 5.1).
 Json issueTokens(Json& g, const string& refreshToken) {
     Json& tokens = g["accessTokens"];
     int64_t n = 1;   // the order of issue; the expiry times follow the clock

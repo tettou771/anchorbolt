@@ -452,8 +452,9 @@ check "f10 token oauth revoke of an unknown id fails" is $? 1
 check "f11 token oauth revoke" eval 'mcp_dead "$VAT" && { refresh "$VRT" "$C2"; error_is 400 invalid_grant; }'
 
 connect "$T/alice" alice "$C1" operate; A1=$AT
-"$SBIN" token renew alice --data "$DATA" >/dev/null
+"$SBIN" token renew alice --data "$DATA" > "$T/out"
 check "f12 a renewed operator keeps their clients" mcp_ok "$A1"
+check "f12b and renew says so" grep -qE "^[0-9]+ AI clients? that 'alice' connected" "$T/out"
 consent "$T/alice" alice "$C1" "$CB" read; take_code; PENDING=$AC
 "$SBIN" token operator revoke alice --data "$DATA" >/dev/null
 check "f13 revoking the operator ends them" mcp_dead "$A1"

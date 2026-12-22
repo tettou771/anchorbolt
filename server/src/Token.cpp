@@ -902,6 +902,14 @@ int cmdToken(const vector<string>& args) {
         }
         cout << "renewed operator '" << rest[1] << "' (role + scope unchanged):\n\n  "
              << tok << "\n\nshown once - paste it into the dashboard login." << endl;
+        // The one who runs this after a leak must not think it ended those too.
+        size_t clients = oauth::grantsOf(dataDir, rest[1]);
+        if (clients > 0)
+            cout << "\n" << clients << " AI client" << (clients == 1 ? "" : "s") << " that '" << rest[1]
+                 << "' connected over OAuth stay" << (clients == 1 ? "s" : "") << " connected\n"
+                    "(see: anchorbolt-server token oauth list). If the old token leaked, end them\n"
+                    "too, giving the same --role and --scope again: anchorbolt-server token operator new "
+                 << rest[1] << endl;
         return 0;
     }
 
