@@ -9,12 +9,15 @@
 # old events summarized instead of sent one by one). Then the wire itself
 # (docs/PROTOCOL.md) by hand: proto 0 at this version only, JSON errors,
 # malformed frames, JSON records and images mixed in one request, a record
-# kind the server does not know, and a venue against a server without /api/v.
+# kind the server does not know, and a venue against a server without /api/v;
+# thumbnail timing in /api/apps (thumbAgeSec, thumbEverySec) and
+# Cache-Control: no-store on API replies.
 #
 #   scripts/dev/records-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# ports >= 18000. Needs python3, curl, jq. Takes about five minutes.
+# ports >= 18000 (PORT, MCP_PORT, HOOK_PORT, DEAD_PORT, LIMIT_PORT=<n> pick
+# them). Needs python3, curl, jq. Takes about five minutes.
 set -u
 
 BIN=${1:-}
@@ -51,11 +54,11 @@ mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
 VLOG=$T/venue-logs
-PORT=$((18000 + RANDOM % 1000 * 2))
-MCP_PORT=$((PORT + 2000))
-HOOK_PORT=$((PORT + 4000))            # notification catcher
-DEAD_PORT=$((PORT + 6000))            # nothing listens here
-LIMIT_PORT=$((PORT + 8000))           # a proxy with a 1 MiB body limit (j)
+PORT=${PORT:-$((18000 + RANDOM % 1000 * 2))}
+MCP_PORT=${MCP_PORT:-$((PORT + 2000))}         # the app's; the second venue's app takes MCP_PORT + 1
+HOOK_PORT=${HOOK_PORT:-$((PORT + 4000))}       # notification catcher
+DEAD_PORT=${DEAD_PORT:-$((PORT + 6000))}       # nothing listens here
+LIMIT_PORT=${LIMIT_PORT:-$((PORT + 8000))}     # a proxy with a 1 MiB body limit (j)
 URL=http://127.0.0.1:$PORT
 NOTIFY_WITHIN=20                      # serve --notify-within for this test
 
@@ -575,6 +578,51 @@ expect "mixed: the dashboard has both images" \
     "$(curl -s "$URL/api/apps" | jq -c '.[] | select(.id == "skew") | .images | keys')" '^\["cam1","cam2"\]$'
 expect "mixed: GET /api/image serves cam2" \
     "$(curl -s "$URL/api/image/skew/cam2" -o "$T/got.jpg" -w '%{http_code}'; echo " $(same "$T/m-cam2.jpg" "$T/got.jpg")")" '^200 same$'
+
+# Thumbnail timing in /api/apps (app "pace", by hand, sentAt = at so the
+# server's own arrival time counts): thumbAgeSec after the first thumbnail,
+# thumbEverySec once two arrived; a duplicate frame (not stored again)
+# resets the age all the same.
+PTOKEN=$("$SBIN" token agent new pace --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+post_thumb() {  # $1 = seq, $2 = JPEG file
+    local now=$(($(date +%s%N) / 1000000))
+    python3 -I "$WIRE" frames "$T/p.bin" '{"proto":0,"version":"'$VER'","spool":"pacetest","from":1,"sentAt":'$now'}' \
+        '{"seq":'$1',"at":'$now',"kind":"thumb"}' "@$2"
+    curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/v/pace/records" -H "Authorization: Bearer $PTOKEN" \
+        -H "Content-Type: $FRAMES" --data-binary @"$T/p.bin"
+}
+pace() { curl -s "$URL/api/apps" | jq -c '.[] | select(.id == "pace") | {thumbAgeSec, thumbEverySec, thumbSeq}'; }
+printf '\xff\xd8pace one\xff\xd9' > "$T/p1.jpg"
+printf '\xff\xd8pace two\xff\xd9' > "$T/p2.jpg"
+expect "thumb timing: first thumbnail" "$(post_thumb 1 "$T/p1.jpg")" '^200$'
+P=$(pace)
+expect "thumb timing: age after one thumbnail, no interval yet" "$P" '^\{"thumbAgeSec":0(\.[0-9]+)?,"thumbEverySec":null,"thumbSeq":1\}$'
+sleep 1
+post_thumb 2 "$T/p2.jpg" > /dev/null
+P=$(pace)
+expect "thumb timing: the interval after two (about 1 s)" "$P" '"thumbEverySec":1\.[0-9]+'
+sleep 2
+P=$(pace)
+expect "thumb timing: the age grows (2 s or more)" "$P" '"thumbAgeSec":[2-9]\.[0-9]+'
+NTH=$(ls "$DATA"/apps/pace/thumbs | wc -l)
+post_thumb 3 "$T/p2.jpg" > /dev/null
+P=$(pace)
+expect "thumb timing: a duplicate frame resets the age, the picture stays (seq 2)" "$P" \
+    '^\{"thumbAgeSec":0(\.[0-9]+)?,"thumbEverySec":[12]\.[0-9]+,"thumbSeq":2\}$'
+expect "thumb timing: the duplicate is not stored again" "$(ls "$DATA"/apps/pace/thumbs | wc -l)" "^$NTH\$"
+expect "thumb timing: named images do not count" \
+    "$(curl -s "$URL/api/apps" | jq -c '.[] | select(.id == "skew") | [has("thumbAgeSec"), has("thumbEverySec")]')" \
+    '^\[true,false\]$'
+
+# Cache-Control: no-store on API replies, errors included; the dashboard
+# page keeps no-cache.
+cc() { curl -s -o /dev/null -D - "$@" | tr -d '\r' | grep -i '^cache-control:' | cut -d' ' -f2-; }
+expect "Cache-Control on /api/apps" "$(cc "$URL/api/apps")" '^no-store$'
+expect "Cache-Control on a 404 under /api/" "$(cc "$URL/api/nothing-here")" '^no-store$'
+expect "Cache-Control on a venue error (401)" "$(cc -X POST "$URL/api/v/skew/records" -H "Authorization: Bearer tc-nope" \
+    -H "Content-Type: $FRAMES" --data-binary @"$T/p.bin")" '^no-store$'
+expect "Cache-Control on a thumbnail" "$(cc "$URL/api/thumb/pace")" '^no-store$'
+expect "Cache-Control on the dashboard page (unchanged)" "$(cc "$URL/")" '^no-cache$'
 
 # Limits: an image over 4 MiB is refused by seq (settled); more than 500
 # records in one request is too_large.
