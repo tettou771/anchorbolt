@@ -11,6 +11,8 @@
 #      24:00); a range across midnight (yesterday's, still running) is
 #      saved, read back and "in"; list_apps carries hours
 #   c. notifications:
+#      c0 serve down longer than --offline-after while the venue keeps
+#         running -> nothing at all once serve is back
 #      c1 in hours, offline after a clean stop -> announced; online after it;
 #         offlineSince / offlineCause "stop" while offline
 #      c2 unset, after a clean stop -> quiet (today's rule), also when serve
@@ -31,7 +33,8 @@
 #   scripts/dev/scheduled-hours-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# ports 18320-18324. Needs python3, curl, jq. Takes about seven minutes.
+# ports 18320-18324 (PORT, MCP_PORT, HOOK_PORT=<n> pick others). Needs
+# python3, curl, jq. Takes about seven minutes.
 set -u
 
 BIN=${1:-}
@@ -61,9 +64,9 @@ export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
 mkdir -p "$ANCHORBOLT_TEST_RD_ROOT" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
 VLOG=$T/venue-logs
-PORT=18320
-MCP_PORT=18322                        # the fake app's MCP port
-HOOK_PORT=18324                       # notification catcher
+PORT=${PORT:-18320}
+MCP_PORT=${MCP_PORT:-$((PORT + 2))}   # the fake app's MCP port
+HOOK_PORT=${HOOK_PORT:-$((PORT + 4))} # notification catcher
 URL=http://127.0.0.1:$PORT
 OFFLINE_AFTER=5                       # serve --offline-after
 
@@ -311,6 +314,18 @@ ML=$(curl -s -H "Authorization: Bearer $OP" -X POST -H 'Content-Type: applicatio
     -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_apps","arguments":{}}}' "$URL/mcp" |
      jq -r '.result.content[0].text' | jq -c '.[] | select(.id=="smoke") | .hours')
 check "b. list_apps carries hours" [ "$ML" = '"out"' ]
+
+log "c0. serve down longer than --offline-after while the venue runs: nothing"
+set_hours "$IN"
+: > "$T/notify.jsonl"
+stop_serve
+sleep $((OFFLINE_AFTER * 2))
+start_serve
+login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
+wait_app '.offline | not'
+sleep 12            # a watcher pass after the grace from serve start
+check "c0. no notification at all, app online" \
+    eval '[ "$(notified "$OFF_RE|$ON_RE")" = 0 ] && [ "$(app_json | jq -r .offline)" = false ]'
 
 log "c1. in hours, offline after a clean stop: announced"
 set_hours "$IN"
