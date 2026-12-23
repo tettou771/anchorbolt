@@ -115,6 +115,8 @@ jobs:
             "$b" e2e-selftest --vectors $v/hpke-base-vectors.json --vectors $v/hpke-pq-vectors.json \
               --vectors $v/kat.json --vectors $v/e2e-vectors.json | tail -n 1
           done
+          # Which Host values serve answers without a login.
+          "$server" host-selftest
           # The venue's CPU % arithmetic (health poll).
           "$venue" cpu-selftest
           # The server CLI on a scratch data dir.
