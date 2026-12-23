@@ -75,19 +75,35 @@ void preload();
 // only follows an announced offline.
 
 struct PassIn {
-    bool offline = false;      // silent longer than --offline-after now
-    bool wasOffline = false;   // at the previous pass (first pass: see restored)
-    bool announced = false;    // this offline was announced (first pass: as restored)
+    bool offline = false;      // silent longer than --offline-after now (see Restored.grace)
+    bool wasOffline = false;   // at the previous pass (first pass: Restored.offline)
+    bool announced = false;    // this offline was announced (first pass: Restored.announced)
     Kind hoursNow = Kind::Unset;
-    Kind hoursBefore = Kind::Unset;   // at the previous pass
+    Kind hoursBefore = Kind::Unset;   // at the previous pass (first pass: unset)
     bool afterStop = false;    // a clean stop came right before the silence
-    bool firstPass = false;    // first pass after serve started
-    // First pass only: the registry held this app's announced flag. When it
-    // did, the app counts as offline at the previous pass (it was loaded as
-    // an offline card) with that flag; when not (a registry from an older
-    // serve), as offline only if offline now, announced unless after a stop.
-    bool restored = false;
 };
+
+// What the watcher starts from after a serve restart, per app in the
+// registry (state/apps-health.json).
+struct RestoreIn {
+    bool hasFlags = false;        // the registry has "offline" and "announced"
+    bool storedOffline = false;   // the watcher's offline state at the last flush
+    bool storedAnnounced = false;
+    // For a registry from an older serve (no flags):
+    int64_t lastSeenUnix = 0;
+    int64_t lastStopUnix = 0;
+    int64_t fileTimeUnix = 0;     // the registry file's mtime (its last flush)
+    int offlineAfterSec = 60;
+};
+struct Restored {
+    bool offline = false;     // offline at the last flush: the per-pass rules go on from there
+    bool announced = false;
+    // Not offline then: its silence counts from serve start, so an app that
+    // reports within --offline-after of the start sends nothing, and one that
+    // does not is a new offline then.
+    bool grace = false;
+};
+Restored restore(const RestoreIn& in);
 
 enum class Say { Nothing, Log, Offline, Online };
 

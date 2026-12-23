@@ -274,21 +274,26 @@ void preload() {
 #endif
 }
 
-PassOut decide(const PassIn& p) {
-    bool wasOffline = p.wasOffline, announced = p.announced;
-    if (p.firstPass) {
-        if (p.restored) {
-            wasOffline = true;   // loaded as an offline card
-        } else {
-            // An older serve kept no flag: an offline counts as announced
-            // unless a clean stop came first (what that serve did).
-            wasOffline = p.offline;
-            announced = p.offline && !p.afterStop;
-        }
+Restored restore(const RestoreIn& in) {
+    Restored r;
+    if (in.hasFlags) {
+        r.offline = in.storedOffline;
+        r.announced = in.storedOffline && in.storedAnnounced;
+    } else {
+        // An older serve kept no flags: offline when its last record is
+        // older than --offline-after at the last flush; announced unless a
+        // clean stop came first (what that serve did).
+        r.offline = in.lastSeenUnix > 0 && in.lastSeenUnix < in.fileTimeUnix - in.offlineAfterSec;
+        r.announced = r.offline && !(in.lastStopUnix >= in.lastSeenUnix - 15);
     }
+    r.grace = !r.offline;
+    return r;
+}
+
+PassOut decide(const PassIn& p) {
     PassOut o;
-    o.announced = announced;
-    if (p.offline && !wasOffline) {
+    o.announced = p.announced;
+    if (p.offline && !p.wasOffline) {
         if (p.hoursNow == Kind::In) {
             // In hours an offline is announced even after a clean stop: a
             // stop only says the venue got to run its stop path, not that a
@@ -304,17 +309,16 @@ PassOut decide(const PassIn& p) {
         } else {
             o = {Say::Offline, Text::Unexpected, true, false};
         }
-    } else if (!p.offline && wasOffline) {
+    } else if (!p.offline && p.wasOffline) {
         // online: only worth a page if the offline paged.
-        if (announced) o = {Say::Online, Text::Online, false, false};
-        else if (p.firstPass) o = {Say::Nothing, Text::None, false, false};   // a card from before the restart
+        if (p.announced) o = {Say::Online, Text::Online, false, false};
         else o = {Say::Log, Text::QuietOnline, false, false};
-    } else if (p.offline && !announced) {
+    } else if (p.offline && !p.announced) {
         if (p.hoursNow == Kind::In) {
             // Still offline, never announced, and now inside the hours: they
             // began while it was off (a machine nobody switched on in the
             // morning, or serve was down then), or were just set so.
-            bool atStart = !p.firstPass && p.hoursBefore == Kind::Out;
+            bool atStart = p.hoursBefore == Kind::Out;
             o = {Say::Offline, atStart ? Text::AtStart : Text::During, true, true};
         } else if (p.hoursNow == Kind::Unset && !p.afterStop) {
             // Hours cleared (or their zone stopped loading) during an
@@ -323,6 +327,8 @@ PassOut decide(const PassIn& p) {
             o = {Say::Offline, Text::Unexpected, true, true};
         }
     }
+    // The flag only means something while offline.
+    o.announced = o.announced && p.offline;
     return o;
 }
 
@@ -606,12 +612,10 @@ int cmdSelftest(const vector<string>& args) {
             PassIn in;
             Say say; Text text; bool announced; bool late;
         };
-        auto P = [](bool offline, bool wasOffline, bool announced, K now, K before, bool afterStop,
-                    bool first = false, bool restored = false) {
+        auto P = [](bool offline, bool wasOffline, bool announced, K now, K before, bool afterStop) {
             PassIn p;
             p.offline = offline; p.wasOffline = wasOffline; p.announced = announced;
             p.hoursNow = now; p.hoursBefore = before; p.afterStop = afterStop;
-            p.firstPass = first; p.restored = restored;
             return p;
         };
         const Row rows[] = {
@@ -650,31 +654,8 @@ int cmdSelftest(const vector<string>& args) {
              Say::Nothing, Text::None, false, false},
             {"online, nothing changes", P(false, false, false, K::In, K::Out, false),
              Say::Nothing, Text::None, false, false},
-            // first pass, flag restored from the registry
-            {"restart: announced offline, still offline", P(true, false, true, K::In, K::Unset, false, true, true),
-             Say::Nothing, Text::None, true, false},
-            {"restart: announced offline, back -> online", P(false, false, true, K::Unset, K::Unset, false, true, true),
-             Say::Online, Text::Online, false, false},
-            {"restart: quiet offline (unset, stop), back -> nothing",
-             P(false, false, false, K::Unset, K::Unset, true, true, true), Say::Nothing, Text::None, false, false},
-            {"restart: online card, still online -> nothing", P(false, false, false, K::In, K::Unset, false, true, true),
-             Say::Nothing, Text::None, false, false},
-            {"restart: quiet offline (out), now in -> during", P(true, false, false, K::In, K::Unset, false, true, true),
-             Say::Offline, Text::During, true, true},
-            {"restart: quiet offline (out), still out -> nothing", P(true, false, false, K::Out, K::Unset, false, true, true),
-             Say::Nothing, Text::None, false, false},
-            {"restart: quiet offline (unset, stop), still offline -> nothing",
-             P(true, false, false, K::Unset, K::Unset, true, true, true), Say::Nothing, Text::None, false, false},
-            {"restart: not yet announced, unset, no stop -> unset text",
-             P(true, false, false, K::Unset, K::Unset, false, true, true), Say::Offline, Text::Unexpected, true, true},
-            // first pass, registry from an older serve (no flag)
-            {"old registry: offline without a stop counts as announced", P(true, false, false, K::Unset, K::Unset, false, true),
-             Say::Nothing, Text::None, true, false},
-            {"old registry: offline after a stop, unset -> quiet", P(true, false, false, K::Unset, K::Unset, true, true),
-             Say::Nothing, Text::None, false, false},
-            {"old registry: offline after a stop, in -> during", P(true, false, false, K::In, K::Unset, true, true),
-             Say::Offline, Text::During, true, true},
-            {"old registry: online -> nothing", P(false, false, false, K::In, K::Unset, false, true),
+            // the flag is false while online, by construction
+            {"online, a stale announced flag is dropped", P(false, false, true, K::In, K::In, false),
              Say::Nothing, Text::None, false, false},
         };
         for (auto& r : rows) {
@@ -684,6 +665,82 @@ int cmdSelftest(const vector<string>& args) {
                      "say " + to_string((int)o.say) + " text " + to_string((int)o.text) +
                          " announced " + to_string(o.announced) + " late " + to_string(o.late));
         }
+    }
+
+    // --- serve restarts: restore() then decide() pass by pass, as the
+    // watcher runs them. `passes` is the app's offline state at each pass
+    // (during the grace an app not offline at the last flush is not
+    // offline); the result lists what was sent: "offline:<text>",
+    // "online", and "log" for a quiet line.
+    {
+        auto run = [&](const string& what, RestoreIn ri, Kind hoursNow, bool afterStop,
+                       const vector<bool>& passes, const string& want) {
+            Restored r = restore(ri);
+            bool wasOffline = r.offline, announced = r.announced;
+            Kind before = Kind::Unset;
+            string got;
+            for (bool offline : passes) {
+                PassOut o = decide(PassIn{offline, wasOffline, announced, hoursNow, before, afterStop});
+                if (o.say == Say::Offline) got += "offline:" + to_string((int)o.text) + " ";
+                else if (o.say == Say::Online) got += "online ";
+                else if (o.say == Say::Log) got += "log ";
+                wasOffline = offline;
+                announced = o.announced;
+                before = hoursNow;
+            }
+            if (!got.empty()) got.pop_back();
+            c.expect(got == want, "restart: " + what + " -> [" + want + "]", "[" + got + "]");
+        };
+        auto flags = [](bool offline, bool announced) {
+            RestoreIn ri;
+            ri.hasFlags = true; ri.storedOffline = offline; ri.storedAnnounced = announced;
+            return ri;
+        };
+        // An old registry: written at 10000, --offline-after 60.
+        auto old = [](int64_t lastSeen, int64_t lastStop) {
+            RestoreIn ri;
+            ri.lastSeenUnix = lastSeen; ri.lastStopUnix = lastStop; ri.fileTimeUnix = 10000;
+            ri.offlineAfterSec = 60;
+            return ri;
+        };
+        string unexpected = "offline:" + to_string((int)Text::Unexpected);
+        string duringNoStop = "offline:" + to_string((int)Text::DuringNoStop);
+        string during = "offline:" + to_string((int)Text::During);
+        c.expect(restore(flags(false, true)).grace && !restore(flags(false, true)).announced,
+                 "restore: online at the last flush -> grace, not announced");
+        c.expect(!restore(flags(true, false)).grace && restore(flags(true, false)).offline,
+                 "restore: offline at the last flush -> offline, no grace");
+        // online at shutdown, a restart longer than --offline-after
+        run("online at shutdown, returns within the grace", flags(false, false), Kind::Unset, false,
+            {false, false, false}, "");
+        run("online at shutdown, in hours, returns within the grace", flags(false, false), Kind::In, false,
+            {false, false}, "");
+        run("online at shutdown, never returns: one offline after the grace", flags(false, false),
+            Kind::Unset, false, {false, true, true}, unexpected);
+        run("online at shutdown, in hours, never returns", flags(false, false), Kind::In, false,
+            {false, true, true}, duringNoStop);
+        run("online at shutdown, out of hours, never returns", flags(false, false), Kind::Out, false,
+            {false, true, true}, "log");
+        // offline at shutdown
+        run("offline+announced: nothing on the first pass, online when it returns", flags(true, true),
+            Kind::Unset, false, {true, true, false}, "online");
+        run("offline, not announced, now in hours: announced on the first pass", flags(true, false),
+            Kind::In, false, {true, true, false}, during + " online");
+        run("offline after a stop, unset: quiet, also when it returns", flags(true, false), Kind::Unset,
+            true, {true, false}, "log");
+        run("offline, not announced, out: nothing, quiet return", flags(true, false), Kind::Out, false,
+            {true, false}, "log");
+        // a registry from an older serve (no flags)
+        run("old registry: offline without a stop counts as announced", old(9000, 0), Kind::Unset, false,
+            {true, false}, "online");
+        run("old registry: offline after a clean stop, unset: quiet", old(9000, 8995), Kind::Unset, true,
+            {true, false}, "log");
+        run("old registry: offline after a clean stop, now in: announced", old(9000, 8995), Kind::In, true,
+            {true, false}, during + " online");
+        run("old registry: online at the flush, returns within the grace", old(9990, 0), Kind::Unset, false,
+            {false, false}, "");
+        run("old registry: online at the flush, never returns", old(9990, 0), Kind::Unset, false,
+            {false, true}, unexpected);
     }
 
     if (c.fails) {
