@@ -1999,7 +1999,12 @@ events only the server can know**:
   that long is it a new offline. A registry from an older serve has no such
   flags; there an app counts as offline when its last record was older than
   `--offline-after` when the registry was last written, and its offline as
-  notified unless a clean stop came before it. The wall dot stays plain
+  notified unless a clean stop came before it. An app missing from the
+  registry (lost or unreadable) but known from its thumbnails starts as an
+  offline that was not notified: notified on the first pass when its hours
+  are `in`, quiet otherwise, so a lost registry does not page every app.
+  The grace counts from when serve starts listening. The wall dot and the
+  uptime-kuma beats stay plain
   silence: a restored app shows offline until it reports. A resent backlog
   cannot cause an `online` (see alive time above).
 
