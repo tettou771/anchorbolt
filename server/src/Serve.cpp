@@ -54,6 +54,8 @@
 
 #ifndef _WIN32
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #endif
 
@@ -3585,51 +3587,55 @@ void replyDashboardFile(httplib::Response& res, const dashboard::File& f) {
     res.set_content(reinterpret_cast<const char*>(f.data), f.size, type);
 }
 
-// The listener's address options, in place of httplib's default: that sets
-// SO_REUSEPORT (Linux, macOS) or SO_REUSEADDR (Windows), and either lets a
-// second serve listen on the same port and silently take half the requests.
-// POSIX SO_REUSEADDR alone still allows a restart over TIME_WAIT leftovers.
-// Windows gets no option: its default already refuses a second bind and
-// allows a restart at once (SO_EXCLUSIVEADDRUSE would also refuse one, but
-// can hold the port while connections of the old listener linger).
-void setListenerAddrOptions(socket_t sock) {
-#ifdef _WIN32
-    (void)sock;
-#else
-    httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
-#endif
-}
-
-// After a failed listen: does a live listener hold host:port? A bind with
-// the listener's own options answers it (EADDRINUSE); other failures, such
-// as a port in a Windows reserved range, are not this.
-bool listenAddrInUse(const string& host, int port) {
-    addrinfo hints{};
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_PASSIVE;
-    addrinfo* res = nullptr;
-    if (getaddrinfo(host.c_str(), to_string(port).c_str(), &hints, &res) != 0) return false;
-    bool inUse = false;
-    for (auto rp = res; rp && !inUse; rp = rp->ai_next) {
-        socket_t s = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (s == INVALID_SOCKET) continue;
-        if (rp->ai_family == AF_INET6) httplib::set_socket_opt(s, IPPROTO_IPV6, IPV6_V6ONLY, 0);
-        setListenerAddrOptions(s);
-        if (::bind(s, rp->ai_addr, static_cast<socklen_t>(rp->ai_addrlen)) != 0) {
-#ifdef _WIN32
-            inUse = WSAGetLastError() == WSAEADDRINUSE;
-#else
-            inUse = errno == EADDRINUSE;
-#endif
-        }
-#ifdef _WIN32
-        closesocket(s);
-#else
-        close(s);
-#endif
+// Does something accept connections on host:port (an IP literal)? A
+// non-blocking connect with a short deadline answers it; sockets left in
+// TIME_WAIT by a stopped serve accept nothing, so they do not count. Run
+// before listening, it catches a double start, not a simultaneous one.
+bool acceptsConnections(const string& host, int port) {
+    sockaddr_storage addr{};
+    socklen_t len;
+    auto* a4 = reinterpret_cast<sockaddr_in*>(&addr);
+    auto* a6 = reinterpret_cast<sockaddr_in6*>(&addr);
+    if (inet_pton(AF_INET, host.c_str(), &a4->sin_addr) == 1) {
+        a4->sin_family = AF_INET;
+        a4->sin_port = htons(static_cast<uint16_t>(port));
+        len = sizeof(*a4);
+    } else if (inet_pton(AF_INET6, host.c_str(), &a6->sin6_addr) == 1) {
+        a6->sin6_family = AF_INET6;
+        a6->sin6_port = htons(static_cast<uint16_t>(port));
+        len = sizeof(*a6);
+    } else {
+        return false;
     }
-    freeaddrinfo(res);
-    return inUse;
+    socket_t s = ::socket(addr.ss_family, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) return false;   // no such stack here
+#ifdef _WIN32
+    u_long nonblocking = 1;
+    ioctlsocket(s, FIONBIO, &nonblocking);
+    bool up = ::connect(s, reinterpret_cast<sockaddr*>(&addr), len) == 0;
+    bool pending = !up && WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
+    bool up = ::connect(s, reinterpret_cast<sockaddr*>(&addr), len) == 0;
+    bool pending = !up && errno == EINPROGRESS;
+#endif
+    if (pending) {
+        fd_set w;
+        FD_ZERO(&w);
+        FD_SET(s, &w);
+        timeval tv{0, 300 * 1000};   // loopback answers in microseconds
+        int err = 0;
+        socklen_t errLen = sizeof(err);
+        up = select(static_cast<int>(s) + 1, nullptr, &w, nullptr, &tv) == 1
+             && getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &errLen) == 0
+             && err == 0;
+    }
+#ifdef _WIN32
+    closesocket(s);
+#else
+    close(s);
+#endif
+    return up;
 }
 
 } // namespace
@@ -3642,6 +3648,23 @@ int cmdServe(const vector<string>& args) {
         if (!setAllowedCommands(*opt.allowCommands, err)) {
             cerr << "anchorbolt-server serve: " << kAllowCommandsFlag << ": " << err
                  << " (groups: restart, live, update, call, reboot; or none)" << endl;
+            return 1;
+        }
+    }
+    // A serve already on this port (a double start) would otherwise listen
+    // beside it on some systems and take half its requests unnoticed: stop
+    // here, before anything is bound or written. The default bind serves both
+    // stacks, so both loopbacks are tried.
+    {
+        vector<string> probes;
+        if (opt.bindAddr.empty()) probes = {"::1", "127.0.0.1"};
+        else if (opt.bindAddr == "0.0.0.0") probes = {"127.0.0.1"};
+        else probes = {opt.bindAddr};
+        for (auto& host : probes) {
+            if (!acceptsConnections(host, opt.port)) continue;
+            cerr << "anchorbolt-server serve: something is already listening on "
+                 << (host.find(':') != string::npos ? "[" + host + "]" : host) << ":" << opt.port
+                 << " (another serve?); not starting" << endl;
             return 1;
         }
     }
@@ -3762,7 +3785,7 @@ int cmdServe(const vector<string>& args) {
     // (ANCHORBOLT_TEST_NO_NOTSENT_LOWAT=1 leaves it off: a test stand-in for
     // a platform without it, e.g. Windows; see scripts/dev/command-http-smoke.sh.)
     svr.set_socket_options([lowat = !getenv("ANCHORBOLT_TEST_NO_NOTSENT_LOWAT")](auto sock) {
-        setListenerAddrOptions(sock);   // a second serve on this port is refused
+        httplib::default_socket_options(sock);
 #ifdef TCP_NOTSENT_LOWAT
         if (lowat) httplib::set_socket_opt(sock, IPPROTO_TCP, TCP_NOTSENT_LOWAT, 64 * 1024);
 #endif
@@ -6033,23 +6056,14 @@ int cmdServe(const vector<string>& args) {
     // IPv4-only listener made agent POSTs fail silently there. "::" with the httplib
     // default v6only=false accepts both stacks; fall back to plain IPv4 on
     // systems without IPv6.
-    // A port another listener holds (a second serve) is reported as such,
-    // without the IPv4 fallback and its misleading notice.
     // Venues can reach serve from here on: the restart grace starts now.
     g_serveStart = steadySec(chrono::steady_clock::now());
     bool ok;
-    string busyAt;   // "host:port" when the port is taken
-    auto taken = [&](const string& host) {
-        if (g_stop || !listenAddrInUse(host, opt.port)) return false;
-        busyAt = (host.find(':') != string::npos ? "[" + host + "]" : host) + ":" + to_string(opt.port);
-        return true;
-    };
     if (!opt.bindAddr.empty()) {
         ok = svr.listen(opt.bindAddr, opt.port);
-        if (!ok) taken(opt.bindAddr);
     } else {
         ok = svr.listen("::", opt.port);
-        if (!ok && !taken("::") && !g_stop) {
+        if (!ok && !g_stop) {
             logNotice("anchorbolt") << "IPv6 listen unavailable; falling back to IPv4";
             ok = svr.listen("0.0.0.0", opt.port);
         }
@@ -6071,11 +6085,6 @@ int cmdServe(const vector<string>& args) {
     }
     flushAppRegistry(dataDir);   // final snapshot so nothing since the last flush is lost
 
-    if (!ok && !stoppedBySignal && !busyAt.empty()) {
-        cerr << "anchorbolt-server serve: something is already listening on " << busyAt
-             << " (another serve?); not starting" << endl;
-        return 1;
-    }
     if (!ok && !stoppedBySignal) {
         cerr << "anchorbolt-server serve: failed to listen on port " << opt.port << "\n"
              << "If the port looks free, on Windows it may sit inside a reserved\n"
