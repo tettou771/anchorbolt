@@ -145,7 +145,13 @@ struct AppState {
     bool     hidden = false;                        // hidden from the wall (restorable)
     bool     notifiedOffline = false;               // offline state (red dot; may be quiet)
     bool     offlineAnnounced = false;              // this offline was sent to the sinks; persisted
-    bool     announcedRestored = false;             // ...read back from the registry at start
+    // The offline watcher's own offline state (hours::decide), persisted.
+    // notifiedOffline is the plain one shown to the dashboard; the two differ
+    // only during the grace after a serve restart.
+    bool     watchOffline = false;
+    // Restored as online after a restart: its silence counts from serve
+    // start (g_serveStart) until it reports (hours::Restored::grace).
+    bool     graceFromStart = false;
     hours::Kind hoursSeen = hours::Kind::Unset;     // scheduled hours at the watcher's last pass
     int64_t  lastStopUnix = 0;                      // last clean 'stop' event; persisted
     vector<unsigned char> thumb;                    // newest JPEG (by record time)
@@ -1481,7 +1487,8 @@ void flushAppRegistry(const fs::path& dataDir) {
             if (st.lastSeenUnix == 0) continue;  // never reported
             reg[id] = {{"lastSeen", st.lastSeenUnix}, {"health", st.health},
                        {"responding", st.responding}, {"screenshots", st.screenshots},
-                       {"lastStop", st.lastStopUnix}, {"announced", st.offlineAnnounced}};
+                       {"lastStop", st.lastStopUnix},
+                       {"offline", st.watchOffline}, {"announced", st.offlineAnnounced}};
             if (!st.remoteDesktop.empty() || !st.rdLastIds.empty())
                 reg[id]["remoteDesktop"] = {{"at", st.remoteDesktopMs}, {"tools", st.remoteDesktop},
                                             {"lastIds", st.rdLastIds}};
@@ -1489,8 +1496,10 @@ void flushAppRegistry(const fs::path& dataDir) {
     }
     error_code ec;
     fs::create_directories(appsRegistryPath(dataDir).parent_path(), ec);
-    ofstream out(appsRegistryPath(dataDir));
-    if (out) out << reg.dump() << "\n";
+    // Temp file + rename: a crash mid-write leaves the old registry, never a
+    // torn one (it is written often: the watcher flushes flag changes).
+    if (!fileutil::writeAtomic(appsRegistryPath(dataDir), reg.dump() + "\n", false))
+        logWarning("anchorbolt") << "could not write " << appsRegistryPath(dataDir).string();
 }
 
 // Load the registry at startup: recreate each app as an offline entry with its
@@ -1498,7 +1507,7 @@ void flushAppRegistry(const fs::path& dataDir) {
 // stored thumbnail loaded for the card. Live reports then update them in place.
 int64_t parseStampName(const string& n);  // below
 
-void loadAppRegistry(const fs::path& dataDir) {
+void loadAppRegistry(const fs::path& dataDir, int offlineAfterSec) {
     ifstream in(appsRegistryPath(dataDir));
     if (!in) return;
     Json reg;
@@ -1507,6 +1516,16 @@ void loadAppRegistry(const fs::path& dataDir) {
     auto nowSteady = chrono::steady_clock::now();
     int64_t nowUnix = (int64_t)time(nullptr);
     error_code ec;
+    // When it was last flushed (for a registry from an older serve, which
+    // has no offline flags), as unix seconds.
+    int64_t fileTimeUnix = nowUnix;
+    {
+        auto wt = fs::last_write_time(appsRegistryPath(dataDir), ec);
+        if (!ec)
+            fileTimeUnix = nowUnix - chrono::duration_cast<chrono::seconds>(
+                                         fs::file_time_type::clock::now() - wt).count();
+        ec.clear();
+    }
     // An app whose token was revoked can never report again — don't resurrect
     // it as an un-fulfillable card. Keep it only if it still holds a token, or
     // it was explicitly hidden (a kept-but-off-wall app; hidden is config now).
@@ -1524,11 +1543,24 @@ void loadAppRegistry(const fs::path& dataDir) {
         st.lastSeenUnix = e.value("lastSeen", (int64_t)0);
         st.aliveMs = st.lastSeenUnix * 1000;
         st.lastStopUnix = e.value("lastStop", (int64_t)0);
-        // Whether its offline was announced (missing from an older serve's
-        // registry: the watcher's first pass decides, hours::decide).
-        if (auto an = e.find("announced"); an != e.end() && an->is_boolean()) {
-            st.offlineAnnounced = an->get<bool>();
-            st.announcedRestored = true;
+        // Where the offline watcher goes on from (hours::restore): offline
+        // and announced at the last flush, or online with a grace.
+        {
+            hours::RestoreIn ri;
+            auto off = e.find("offline"), an = e.find("announced");
+            ri.hasFlags = off != e.end() && off->is_boolean() && an != e.end() && an->is_boolean();
+            if (ri.hasFlags) {
+                ri.storedOffline = off->get<bool>();
+                ri.storedAnnounced = an->get<bool>();
+            }
+            ri.lastSeenUnix = st.lastSeenUnix;
+            ri.lastStopUnix = st.lastStopUnix;
+            ri.fileTimeUnix = fileTimeUnix;
+            ri.offlineAfterSec = offlineAfterSec;
+            hours::Restored r = hours::restore(ri);
+            st.watchOffline = r.offline;
+            st.offlineAnnounced = r.announced;
+            st.graceFromStart = r.grace;
         }
         st.hidden = hidden;
         st.health = e.value("health", Json::object());
@@ -1817,6 +1849,9 @@ string cleanDescription(const string& in, string& out) {
 // unset, with one notice per app.
 
 mutex g_hoursProblemMutex;
+
+// When this serve started (the grace for apps restored as online).
+chrono::steady_clock::time_point g_serveStart = chrono::steady_clock::now();
 set<string> g_hoursProblemLogged;
 
 // `all` is token::scheduledHours(): {app-id: stored object}.
@@ -5684,7 +5719,8 @@ int cmdServe(const vector<string>& args) {
         fs::create_directories(dataDir / "apps", ec);
     }
     hours::preload();   // the zone database, before any lookup under a lock
-    loadAppRegistry(dataDir);
+    g_serveStart = chrono::steady_clock::now();
+    loadAppRegistry(dataDir, opt.offlineAfterSec);
     loadKnownAgents(dataDir);
     loadApprovals(dataDir);
     g_autoApprove = opt.autoApprove;
@@ -5744,7 +5780,6 @@ int cmdServe(const vector<string>& args) {
     // re-announces long-gone apps nor forgets one it still owes.
     // Fresh apps also feed per-app uptime-kuma sinks.
     thread offlineWatcher([dataDir, opt]() {
-        bool firstPass = true;
         // "for 45s", "for 12 min", "for 3 h 5 min"
         auto silence = [](int64_t sec) {
             if (sec < 120) return to_string(max<int64_t>(sec, 0)) + "s";
@@ -5769,9 +5804,14 @@ int cmdServe(const vector<string>& args) {
                         late.push_back({id, sum});
                     bool reported = st.lastSeen != chrono::steady_clock::time_point{};
                     if (!reported) continue;
+                    auto after = chrono::seconds(opt.offlineAfterSec);
+                    // Shown to the dashboard: plain silence, as always.
+                    st.notifiedOffline = now - st.lastSeen > after;
                     hours::PassIn in;
-                    in.offline = now - st.lastSeen > chrono::seconds(opt.offlineAfterSec);
-                    in.wasOffline = st.notifiedOffline;
+                    // The watcher's: after a restart, an app that was online
+                    // then gets --offline-after from serve start to report.
+                    in.offline = now - (st.graceFromStart ? max(st.lastSeen, g_serveStart) : st.lastSeen) > after;
+                    in.wasOffline = st.watchOffline;
                     in.announced = st.offlineAnnounced;
                     in.hoursNow = appHours(id, schedules, wallNow).kind;
                     in.hoursBefore = st.hoursSeen;
@@ -5779,13 +5819,11 @@ int cmdServe(const vector<string>& args) {
                     // this silence (UPS / OS shutdown). No stop -> power cut /
                     // crash / vanished network.
                     in.afterStop = st.lastStopUnix >= st.lastSeenUnix - 15;
-                    in.firstPass = firstPass;
-                    in.restored = st.announcedRestored;
                     hours::PassOut out = hours::decide(in);
-                    st.notifiedOffline = in.offline;
-                    st.hoursSeen = in.hoursNow;
-                    if (out.announced != st.offlineAnnounced || (firstPass && !st.announcedRestored))
+                    if (out.announced != st.offlineAnnounced || in.offline != st.watchOffline)
                         flagsChanged = true;
+                    st.watchOffline = in.offline;
+                    st.hoursSeen = in.hoursNow;
                     st.offlineAnnounced = out.announced;
                     string waited = "nothing heard from the venue for " +
                                     (out.late ? silence(nowUnix - st.lastSeenUnix)
@@ -5817,8 +5855,7 @@ int cmdServe(const vector<string>& args) {
                         events.push_back({id, Kuma, ""});
                 }
             }
-            firstPass = false;
-            // The announced flags survive a restart (the registry), so a
+            // The watcher's flags survive a restart (the registry), so a
             // change is written now rather than at the next timed flush.
             if (flagsChanged) flushAppRegistry(dataDir);
             for (auto& [id, sum] : late) serveNotify(dataDir, id, sum.first, sum.second);
