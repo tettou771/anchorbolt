@@ -15,6 +15,10 @@
 #      other stop.
 #   4. taskkill without /f (WM_CLOSE to the hidden window): "asked to close".
 #
+# In each case the supervisor log says the stop path finished ("stop path
+# finished in N ms"): written by the stop path before it lets Windows end
+# the process.
+#
 #   pwsh scripts/dev/windows-session-smoke.ps1 -Binary <path to anchorbolt.exe>
 #
 # Everything lives in a temp dir, removed at the end. Takes about a minute.
@@ -138,13 +142,16 @@ try {
     $log = Get-SupLog 'shutdown'
     Check 'shutdown: stop, system shutdown' ($log -match 'anchorbolt stopped \(restarts: 0; system shutdown\)')
     Check 'shutdown: the release is logged' ($log -match 'left for Windows to end, not killed')
+    Check 'shutdown: the stop path says it finished' ($log -match 'stop path finished in \d+ ms')
 
     # --- 2. sign-out ---
     $v = Start-Venue 'logoff'
     $held = End-Session $v $ENDSESSION_LOGOFF 'logoff'
     Check "logoff: WM_ENDSESSION held within its bound ($held ms)" ($held -lt 4800)
     Check 'logoff: the supervisor exits' ($v.Proc.WaitForExit(15000))
-    Check 'logoff: stop, session ended' ((Get-SupLog 'logoff') -match 'anchorbolt stopped \(restarts: 0; session ended\)')
+    $log = Get-SupLog 'logoff'
+    Check 'logoff: stop, session ended' ($log -match 'anchorbolt stopped \(restarts: 0; session ended\)')
+    Check 'logoff: the stop path says it finished' ($log -match 'stop path finished in \d+ ms')
 
     # --- 3. Restart Manager: an ordinary stop ---
     $v = Start-Venue 'closeapp'
@@ -154,6 +161,7 @@ try {
     $log = Get-SupLog 'closeapp'
     Check 'closeapp: stop, asked to close' ($log -match 'anchorbolt stopped \(restarts: 0; asked to close\)')
     Check 'closeapp: not a shutdown' (-not ($log -match 'system shutdown|session ended|left for Windows'))
+    Check 'closeapp: the stop path says it finished' ($log -match 'stop path finished in \d+ ms')
     Start-Sleep -Milliseconds 500
     Check 'closeapp: the app is closed (killed after WM_CLOSE)' (-not (Alive $v.App))
 
@@ -161,7 +169,9 @@ try {
     $v = Start-Venue 'taskkill'
     & taskkill.exe /pid $v.Proc.Id | Out-Host
     Check 'taskkill: the supervisor exits' ($v.Proc.WaitForExit(20000))
-    Check 'taskkill: stop, asked to close' ((Get-SupLog 'taskkill') -match 'anchorbolt stopped \(restarts: 0; asked to close\)')
+    $log = Get-SupLog 'taskkill'
+    Check 'taskkill: stop, asked to close' ($log -match 'anchorbolt stopped \(restarts: 0; asked to close\)')
+    Check 'taskkill: the stop path says it finished' ($log -match 'stop path finished in \d+ ms')
     Start-Sleep -Milliseconds 500
     Check 'taskkill: the app is gone' (-not (Alive $v.App))
 }

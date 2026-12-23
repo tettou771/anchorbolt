@@ -9,14 +9,16 @@
 #   - SIGTERM: the stop event arrives, it was recorded before the app was
 #     told to quit, and the stop path finished within its bound
 #   - venue and app terminated at the same moment: stop, no restart
-#   - SIGHUP (the terminal closed): stop, "terminal closed"
+#   - SIGHUP (the terminal closed): stop, "terminal closed"; a quick stop
+#     path says once that it finished and never that it is still running
 #   - the app dies 3 s or more before the venue's SIGTERM, no system shutdown:
 #     restart, then stop (unchanged behaviour)
 #   - the app dies while the system is shutting down (a `systemctl` on PATH
 #     that answers is-system-running with "stopping"): stop "system
 #     shutdown", no restart, no respawn, the venue exits by itself
 #   - an app that ignores SIGTERM, server black-holed: the stop is recorded
-#     first anyway, and the venue says its stop path overran 4.5 s
+#     first anyway, the venue says its stop path is still running at 3.5 s,
+#     and later that it finished
 #   - server unreachable / black-holed: the venue exits within its bound and
 #     the stop arrives when the venue starts again
 #   - SIGKILL: no stop (nothing on the machine can tell)
@@ -242,6 +244,8 @@ sig HUP "$VPID"
 gone_within "$VPID" 10
 check "SIGHUP: stop, terminal closed" wait_events hup '^stop|anchorbolt stopped (restarts: 0; terminal closed)$' 5
 check "SIGHUP: the app is gone" bash -c "! kill -0 $APID 2>/dev/null"   # signal 0: only asks
+check "SIGHUP: one 'stop path finished' line" test "$(grep -c 'stop path finished in' <(suplog hup))" = 1
+check "SIGHUP: no 'still running' line" test "$(grep -c 'stop path still running' <(suplog hup))" = 0
 
 log "=== the app dies 3 s or more before the venue's SIGTERM (no shutdown)"
 start_venue appfirst
@@ -272,7 +276,7 @@ fi
 
 log "=== an app that ignores SIGTERM, with the server black-holed"
 # Closing the app takes 5 s (then SIGKILL) and the drain up to 4 s more: the
-# stop path runs well past the 4.5 s the watcher waits.
+# stop path runs well past the 3.5 s after which the watcher warns.
 APP_IGNORE_TERM=1 start_venue stubborn
 sig STOP "$PROXY_PID"
 sleep 1
@@ -281,7 +285,8 @@ gone_within "$VPID" 15; took=$TOOK
 check "stubborn: venue exits ($took)" test "$took" != timeout
 check "stubborn: stop recorded before the app was told to quit" \
     test "$(spool_stop_at stubborn)" -le "$(cat "$T/apps/stubborn/term" 2>/dev/null || echo 0)"
-check "stubborn: the stop path says it overran its bound" grep -q 'stop path still running after' <(suplog stubborn)
+check "stubborn: the stop path says it overran its bound" grep -q 'stop path still running after 3500 ms' <(suplog stubborn)
+check "stubborn: ...and when it finished" grep -q 'stop path finished in' <(suplog stubborn)
 stop_proxy
 start_proxy
 start_venue stubborn

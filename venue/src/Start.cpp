@@ -194,10 +194,36 @@ atomic<bool> g_sessionEnd{false};
 // FALSE). Until the next query, SM_SHUTTINGDOWN alone does not count.
 atomic<bool> g_sessionEndCancelled{false};
 
-void requestStop(StopReason why) {
+// When the stop was asked for (steady clock, ns; 0 = not yet): where
+// "stop path finished in N ms" counts from. The first call wins.
+atomic<int64_t> g_stopAskedNs{0};
+
+void noteStopAsked() {
+    int64_t none = 0;
+    int64_t now = chrono::duration_cast<chrono::nanoseconds>(
+        chrono::steady_clock::now().time_since_epoch()).count();
+    g_stopAskedNs.compare_exchange_strong(none, now);
+}
+
+int64_t msSinceStopAsked() {
+    noteStopAsked();   // not recorded yet: counts from now
+    int64_t now = chrono::duration_cast<chrono::nanoseconds>(
+        chrono::steady_clock::now().time_since_epoch()).count();
+    return (now - g_stopAskedNs.load()) / 1000000;
+}
+
+// Async-signal-safe: the reason and the flag only (onSignal).
+void markStop(StopReason why) {
     int none = kStopUnknown;
     if (why != kStopUnknown) g_stopReason.compare_exchange_strong(none, why);
     g_stop = true;
+}
+
+// From threads (the console handler, the session window, the loop): the
+// time of the request is recorded too.
+void requestStop(StopReason why) {
+    noteStopAsked();
+    markStop(why);
 }
 
 const char* stopReasonText(int why) {
@@ -212,12 +238,15 @@ const char* stopReasonText(int why) {
     }
 }
 
+// The clock is not read here (not async-signal-safe everywhere): for a
+// signal, the stop counts from when start first noticed it (the loop, or
+// the stop watcher, which looks every 100 ms).
 void onSignal(int sig) {
 #ifndef _WIN32
-    if (sig == SIGHUP) { requestStop(kStopTerminalClosed); return; }
+    if (sig == SIGHUP) { markStop(kStopTerminalClosed); return; }
 #endif
     (void)sig;
-    requestStop(kStopUnknown);
+    markStop(kStopUnknown);
 }
 
 // The end of the stop path (records out, cursor saved), for OS notifications
@@ -255,6 +284,10 @@ StopGate& g_stopGate = *new StopGate;
 // handler or a session-end message before ending the process.
 constexpr chrono::milliseconds kStopWaitConsole{4500};
 constexpr chrono::milliseconds kStopWaitEndSession{4000};
+// When the stop watcher says the stop path is still running: before either
+// bound above, so the line is written while the process is still alive.
+constexpr chrono::milliseconds kStopWarnAfter{3500};
+static_assert(kStopWarnAfter < kStopWaitEndSession && kStopWarnAfter < kStopWaitConsole);
 // At a session end, how long the app gets to close on WM_CLOSE before it is
 // left to Windows: short enough that it is released well before the 4 s
 // above run out (a process ended with the app still in its job would take
@@ -6671,9 +6704,9 @@ int cmdStart(const vector<string>& args) {
         error_code ec;
         fs::remove(mcpTokenFile, ec);   // a leftover of a run that was killed
     }
-    // Waits, bounded, for the stop path once a stop is requested and says how
-    // it went: the same wait an OS notification makes (StopGate) before it
-    // lets the process end.
+    // Says, while the process is still alive, when the stop path overruns
+    // (an OS notification lets the process end at its own bound). The
+    // stop path itself says when it finished (finish below).
     thread stopWatch;
 #ifdef _WIN32
     SessionWatch sessionWatch;
@@ -6693,6 +6726,15 @@ int cmdStart(const vector<string>& args) {
         bool clean = true;
         if (push) clean = push->shutdown() && clean;
         if (channel) clean = channel->shutdown() && clean;
+        // Before the gate opens: a console handler or WM_ENDSESSION waiting
+        // on it lets Windows end the process the moment it returns. Both
+        // writes are flushed when they return (the console with endl, the
+        // event line through a file closed per line).
+        if (g_stop) {
+            string msg = "stop path finished in " + to_string(msSinceStopAsked()) + " ms";
+            logNotice("anchorbolt") << msg;
+            eventLog(msg);
+        }
         g_stopGate.done();
         if (stopWatch.joinable()) stopWatch.join();
 #ifdef _WIN32
@@ -6754,16 +6796,13 @@ int cmdStart(const vector<string>& args) {
     stopWatch = thread([] {
         while (!g_stop && !g_stopGate.isDone()) this_thread::sleep_for(chrono::milliseconds(100));
         if (!g_stop) return;   // ended without a stop request (gave up)
-        auto t0 = chrono::steady_clock::now();
+        // Counted from the request, like the "finished" line.
+        auto left = kStopWarnAfter - chrono::milliseconds(msSinceStopAsked());
+        if (left < chrono::milliseconds(0)) left = chrono::milliseconds(0);
         // Into the supervisor log too: after a shutdown it is the one place
         // that says whether the stop path had the time it needed.
-        if (g_stopGate.wait(kStopWaitConsole)) {
-            auto ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - t0).count();
-            string msg = "stop path finished in " + to_string(ms) + " ms";
-            logNotice("anchorbolt") << msg;
-            eventLog(msg);
-        } else {
-            string msg = "stop path still running after " + to_string(kStopWaitConsole.count()) + " ms";
+        if (!g_stopGate.wait(left)) {
+            string msg = "stop path still running after " + to_string(kStopWarnAfter.count()) + " ms";
             logWarning("anchorbolt") << msg;
             eventLog(msg);
         }
@@ -6822,6 +6861,7 @@ int cmdStart(const vector<string>& args) {
     auto recordStop = [&]() {
         if (stopRecorded) return;
         stopRecorded = true;
+        noteStopAsked();   // a signal records no time of its own
         if (g_stopReason.load() == kStopUnknown)   // e.g. SIGTERM from a system going down
             if (StopReason r = systemGoingDown(); r != kStopUnknown) g_stopReason = r;
         string why = stopReasonText(g_stopReason.load());

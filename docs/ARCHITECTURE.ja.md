@@ -605,7 +605,7 @@ venue からのイベントは、起きてから `--notify-within`（デフォ�
 | Windows、セッションの終了中にアプリが先に終わった | `SM_SHUTTINGDOWN`（シャットダウンだけでなくサインアウトでも立つ） | `stop … session ending`、`restart` は無し |
 | Windows、Restart Manager（インストーラーや更新がプログラムを閉じる：`ENDSESSION_CLOSEAPP`） | `WM_QUERYENDSESSION` / `WM_ENDSESSION`。Windows は動き続ける | `stop … asked to close`、普通の停止。次のサインインか起動まで、スーパーバイザーを起動し直すものは無い |
 | Windows、コンソールウィンドウを閉じた | `CTRL_CLOSE_EVENT`。ハンドラーが最大 4.5 秒待つ | `stop … console closed` |
-| Windows、`/f` なしの `taskkill` | 隠しウィンドウへの `WM_CLOSE` | `stop … asked to close` |
+| Windows、`/f` なしの `taskkill` | 隠しウィンドウへの `WM_CLOSE` | `stop … asked to close`。スーパーバイザーが自分のコンソールウィンドウを持っているときは `taskkill` がそのウィンドウも閉じ、stop は `console closed` になる（`CTRL_CLOSE_EVENT`。Windows 11 で確認） |
 | 強制シャットダウン（Windows の `shutdown /s /f`）、`taskkill /f`、SIGKILL | 何も届かない | `stop` なし：電源断と同じに見える |
 | Windows、タスク スケジューラがタスクを終わらせる（*終了*、3 日の制限、バッテリ） | 未確認：プロセスを終了させるなら何も届かない、先に `WM_CLOSE` を送るなら `stop … asked to close` | 未確認 |
 | 休止状態／スリープ（多くの UPS エージェントはシャットダウンの代わりにこれを行う） | 何も届かない：プロセスは止まるのではなく凍結される | `stop` なし。眠っている間は `offline`、復帰後は同じ pid、連続したシーケンスのまま `online` |
@@ -615,7 +615,7 @@ Windows の詳細。`anchorbolt start` は user32 を読み込むコンソール
 
 Restart Manager による停止の後は、マシンは動いているのにスーパーバイザーがいません：起動しているもの（タスクなど）の次のサインインか起動まで、何も起動し直しません。（`RegisterApplicationRestart` に登録すれば、更新の後に Windows が起動し直してくれます。まだしていません。）
 
-待ち時間は Windows が許す約 5 秒より短く区切ってあり、スーパーバイザーのログに `stop path finished in N ms` か `stop path still running after 4500 ms` が残ります。`SM_SHUTTINGDOWN` は、前回の問い合わせ以降にセッション終了の取り消しを見ていない間だけ信用します。
+待ち時間は Windows が許す約 5 秒より短く区切ってあります。stop の処理は、待っているハンドラーを返す前に自分で `stop path finished in N ms`（N は停止を求められた時から）をスーパーバイザーのログに書き、長引いたときは監視スレッドが、どちらの待ち時間も切れる前に `stop path still running after 3500 ms` を書きます。`SM_SHUTTINGDOWN` は、前回の問い合わせ以降にセッション終了の取り消しを見ていない間だけ信用します。
 
 **タスク スケジューラからスーパーバイザーを起動する場合**（Windows 用の `anchorbolt autostart` はまだありません）：新しいタスクは既定で、コンピューターがバッテリ電源に切り替わると停止され、バッテリ電源では開始されず、3 日間動き続けると停止されます。USB でつないだ UPS はバッテリとして見えるので、停電した瞬間にタスクが——そしてアプリも——終わらされます。シャットダウンよりずっと前です（そのとき `stop` が記録されるかは未確認。表を参照）。タスクのプロパティで次の 3 つのチェックを外してください（英語版 Windows の表記。日本語版では同じ位置にある同じ意味の項目）：*Conditions → Stop if the computer switches to battery power*、*Conditions → Start the task only if the computer is on AC power*、*Settings → Stop the task if it runs longer than*（3 days）。
 

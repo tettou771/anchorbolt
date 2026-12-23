@@ -1942,7 +1942,7 @@ stop.
 | Windows, the app ends first while the session ends | `SM_SHUTTINGDOWN` (set at sign-out as well as at shutdown) | `stop … session ending`, no `restart` |
 | Windows, Restart Manager (an installer or update closing programs: `ENDSESSION_CLOSEAPP`) | `WM_QUERYENDSESSION` / `WM_ENDSESSION`; Windows keeps running | `stop … asked to close`, an ordinary stop; nothing starts the supervisor again until the next sign-in or start |
 | Windows, console window closed | `CTRL_CLOSE_EVENT`; the handler holds up to 4.5 s | `stop … console closed` |
-| Windows, `taskkill` without `/f` | `WM_CLOSE` at the hidden window | `stop … asked to close` |
+| Windows, `taskkill` without `/f` | `WM_CLOSE` at the hidden window | `stop … asked to close`; when the supervisor has a console window of its own, `taskkill` closes that window too and the stop says `console closed` (`CTRL_CLOSE_EVENT`; verified on Windows 11) |
 | forced shutdown (`shutdown /s /f` on Windows), `taskkill /f`, SIGKILL | nothing | no `stop`: looks like a power cut |
 | Windows, Task Scheduler ending the task (*End*, the 3-day limit, battery) | not verified: nothing if it terminates the process, `stop … asked to close` if it sends `WM_CLOSE` first | not verified |
 | hibernate / suspend (what many UPS agents do instead of shutting down) | nothing: the process is frozen, not stopped | no `stop`; `offline` while asleep, `online` after resume with the same pid and sequence |
@@ -1968,8 +1968,10 @@ nothing starts it again until the next sign-in or start of whatever launches
 it. (Registering with `RegisterApplicationRestart` would have Windows start
 it again after an update; not done yet.)
 
-The waits are bounded under the ~5 s Windows allows; the supervisor log says
-`stop path finished in N ms`, or `stop path still running after 4500 ms`.
+The waits are bounded under the ~5 s Windows allows. The stop path itself
+writes `stop path finished in N ms` (N from the stop request) before it lets
+the waiting handler return, and a watcher writes `stop path still running
+after 3500 ms` when it overruns, before either bound runs out.
 `SM_SHUTTINGDOWN` is only trusted while no cancelled session end was seen
 since the last query.
 
