@@ -7,7 +7,9 @@
 #      bodies (400 with the reason), save and clear as events naming who,
 #      no event when nothing changed
 #   b. /api/apps for unset / in / out: hours, hoursUntil, nextFrom,
-#      scheduledHours (normalised, all seven days); list_apps carries hours
+#      scheduledHours (normalised, all seven days, to 00:00 stored as
+#      24:00); a range across midnight (yesterday's, still running) is
+#      saved, read back and "in"; list_apps carries hours
 #   c. notifications:
 #      - in hours, offline after a clean stop -> announced; online after it
 #      - unset, after a clean stop -> quiet (today's rule); offline/online
@@ -85,6 +87,7 @@ cleanup() {
     local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
     [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
     [ -n "$HOOK_PID" ] && kill -9 "$HOOK_PID" 2>/dev/null
+    wait 2>/dev/null
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
 trap cleanup EXIT
@@ -213,6 +216,7 @@ H=$(date -u +%H); H=$((10#$H)); OFF=$((12 - H)); [ $OFF -gt 12 ] && OFF=$((OFF -
 if [ $OFF = 0 ]; then ZONE=Etc/GMT; elif [ $OFF -gt 0 ]; then ZONE=Etc/GMT-$OFF; else ZONE=Etc/GMT+$((-OFF)); fi
 TODAY=$(TZ=$ZONE date +%a | tr 'A-Z' 'a-z')
 TOMORROW=$(TZ=$ZONE date -d tomorrow +%a | tr 'A-Z' 'a-z')
+YESTERDAY=$(TZ=$ZONE date -d yesterday +%a | tr 'A-Z' 'a-z')
 TOMORROW0=$(TZ=$ZONE date -d 'tomorrow 00:00' +%s)
 IN=$(jq -nc --arg z "$ZONE" --arg d "$TODAY" '{tz:$z, week:{($d):{from:"00:00",to:"24:00"}}}')
 OUT=$(jq -nc --arg z "$ZONE" --arg d "$TOMORROW" '{tz:$z, week:{($d):{from:"00:00",to:"24:00"}}}')
@@ -249,10 +253,9 @@ bad() {  # $1 = text, $2 = scheduledHours JSON, $3 = expected reply text ("" = a
         result FAIL "a. $1 -> $c $(cat "$T/post.out")"
     fi
 }
-END_MSG='End must be after start. Midnight is 24:00.'
 bad "unknown time zone" '{"tz":"Nowhere/City","week":{}}' "unknown time zone"
-bad "to before from" '{"tz":"UTC","week":{"mon":{"from":"22:00","to":"02:00"}}}' "$END_MSG"
-bad "to 00:00" '{"tz":"UTC","week":{"mon":{"from":"09:00","to":"00:00"}}}' "$END_MSG"
+bad "from 24:00" '{"tz":"UTC","week":{"mon":{"from":"24:00","to":"02:00"}}}' ""
+bad "to 25:00" '{"tz":"UTC","week":{"mon":{"from":"09:00","to":"25:00"}}}' 'mon to: invalid time "25:00" (HH:MM, 00:00 to 24:00)'
 bad "from 9:05" '{"tz":"UTC","week":{"mon":{"from":"9:05","to":"10:00"}}}' ""
 bad "unknown key" '{"tz":"UTC","week":{},"closed":[]}' ""
 bad "unknown day key" '{"tz":"UTC","week":{"monday":null}}' ""
@@ -273,8 +276,18 @@ check "b. unset: hours unset, no scheduledHours / hoursUntil / nextFrom / offlin
     [ "$(jq -c '[.hours, has("scheduledHours"), has("hoursUntil"), has("nextFrom"), has("offlineSince"), has("offlineCause")]' <<<"$A")" = '["unset",false,false,false,false,false]' ]
 set_hours "$IN"
 A=$(app_json)
-check "b. in: hours in until 24:00, all seven days stored" \
-    [ "$(jq -c --arg d "$TODAY" '[.hours, .hoursUntil, has("nextFrom"), (.scheduledHours.week | length), .scheduledHours.week[$d].to, .scheduledHours.tz]' <<<"$A")" = "[\"in\",\"24:00\",false,7,\"24:00\",\"$ZONE\"]" ]
+check "b. in: hours in until tomorrow 00:00, all seven days stored" \
+    [ "$(jq -c --arg d "$TODAY" '[.hours, .hoursUntil, has("nextFrom"), (.scheduledHours.week | length), .scheduledHours.week[$d].to, .scheduledHours.tz]' <<<"$A")" = "[\"in\",{\"day\":\"$TOMORROW\",\"time\":\"00:00\",\"today\":false,\"unix\":$TOMORROW0},false,7,\"24:00\",\"$ZONE\"]" ]
+set_hours "$(jq -nc --arg z "$ZONE" --arg d "$TODAY" '{tz:$z, week:{($d):{from:"00:00",to:"00:00"}}}')"
+check "b. to 00:00 is stored as 24:00" \
+    [ "$(app_json | jq -c --arg d "$TODAY" '.scheduledHours.week[$d]')" = '{"from":"00:00","to":"24:00"}' ]
+# Across midnight: yesterday 23:00 until two hours from now (today).
+TO=$(printf '%02d:00' $(( 10#$(TZ=$ZONE date +%H) + 2 )))
+TO_UNIX=$(TZ=$ZONE date -d "today $TO" +%s)
+set_hours "$(jq -nc --arg z "$ZONE" --arg d "$YESTERDAY" --arg t "$TO" '{tz:$z, week:{($d):{from:"23:00",to:$t}}}')"
+A=$(app_json)
+check "b. across midnight: saved, read back, in until today $TO (yesterday's range)" \
+    [ "$(jq -c --arg d "$YESTERDAY" '[.scheduledHours.week[$d], .hours, .hoursUntil]' <<<"$A")" = "[{\"from\":\"23:00\",\"to\":\"$TO\"},\"in\",{\"day\":\"$TODAY\",\"time\":\"$TO\",\"today\":true,\"unix\":$TO_UNIX}]" ]
 set_hours "$OUT"
 A=$(app_json)
 check "b. out: nextFrom is tomorrow 00:00 (unix, day, time, today=false)" \
@@ -352,7 +365,8 @@ done
 check "c4. nothing announced before the start" [ "$(notified "$OFF_RE")" = 0 ]
 check "c4. offline at the start of scheduled hours -> announced" \
     wait_notified "$OFF_RE.*offline at the start of scheduled hours: nothing heard from the venue for" 25
-check "c4. /api/apps: in until 24:00" [ "$(app_json | jq -c '[.hours, .hoursUntil]')" = '["in","24:00"]' ]
+check "c4. /api/apps: in until tomorrow 00:00" \
+    [ "$(app_json | jq -c '[.hours, .hoursUntil.time, .hoursUntil.today]')" = '["in","00:00",false]' ]
 start_venue
 check "c4. online notification after it" wait_notified "$ON_RE" 40
 
