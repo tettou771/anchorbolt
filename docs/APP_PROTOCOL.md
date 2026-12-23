@@ -31,7 +31,7 @@ being worth it. Level 0 costs nothing and is already useful.
 |---|---|---|
 | **0 — launchable** | nothing | crash detection + auto-restart, supervisor events on the dashboard, remote restart/update |
 | **1 — logs** | append your log lines to the file named by `TRUSSC_LOG_FILE` | log collection, shipping to the server, `search_logs` / dashboard log view |
-| **2 — health** | an HTTP JSON-RPC endpoint with `tc_get_health` | hang detection (not just crash), fps/memory graphs, green/red on the wall |
+| **2 — health** | an HTTP JSON-RPC endpoint with `tc_get_health` | hang detection (not just crash), fps/CPU/memory graphs, green/red on the wall |
 | **3 — screenshots** | `tc_get_screenshot` | live thumbnails on the wall, the live view |
 | **4 — extras** | any of `tc_get_status`, `tc_get_alerts`, input tools | custom graphs & status values, phone-reaching alerts, remote control from the browser |
 
@@ -142,7 +142,9 @@ yourself is never overridden.
 Polled on the health cadence (see [Timing](#timing)). Must be cheap — read
 counters, touch nothing heavy.
 
-No arguments. Return a JSON object; two rules and the rest is yours:
+The supervisor calls it with `{"threads": true}` (for the per-thread CPU
+times below); an app that has no use for the argument ignores it. Return a
+JSON object; two rules and the rest is yours:
 
 - **`pid` is mandatory** — your process id, as a number. The supervisor
   checks it against its own child, and a mismatch counts as a miss. This is
@@ -154,6 +156,15 @@ No arguments. Return a JSON object; two rules and the rest is yours:
   only when present), `uptimeSec`. Omit `privateBytes` when unavailable.
   `version`, `width`, `height`
   are displayed where relevant. Extra fields are harmless.
+- **CPU** (optional): `cpuSeconds`, the user + system CPU time of the whole
+  process so far, and, when asked with `threads: true`, `threadCpuSeconds`:
+  `[{"id": <OS thread id>, "cpuSeconds": <n>}, ...]`. The supervisor turns
+  two consecutive polls into `cpuPercent` (the whole process; 100 = one busy
+  core, so a multi-threaded app can read 300) and `cpuThreadMaxPercent` (the
+  busiest thread, at most 100), sends those two, and does not forward
+  `threadCpuSeconds`. The dashboard shows CPU only for apps built with a
+  TrussC whose `tc_get_health` reports `cpuSeconds`; older apps simply show
+  no CPU.
 
 ```json
 {"status": "ok", "fps": 60.0, "frameCount": 86400, "uptimeSec": 1440.5,

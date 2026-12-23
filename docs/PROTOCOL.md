@@ -242,7 +242,7 @@ Body by kind:
 
 | kind | body | the server |
 |---|---|---|
-| `heartbeat` | JSON object: the app's `tc_get_health` reply passed through, plus the venue's fields: `machine {memTotalBytes, memAvailBytes}` (bytes), `caps {control, update, reboot, screenshots, mcp}`, `git`, `custom` (the `tc_get_status` reply, when not empty). While the app does not answer: `{pid}` or `{pid, responding: false, silentSec}` | appends a row to `heartbeat-<day>.jsonl`; the newest becomes the app's health. It reads `responding` and `screenshots` from the **header**, never from the body |
+| `heartbeat` | JSON object: the app's `tc_get_health` reply passed through (without `threadCpuSeconds`), plus the venue's fields: `cpuPercent` and `cpuThreadMaxPercent` (CPU % from two consecutive replies, only for apps that report `cpuSeconds`), `machine {memTotalBytes, memAvailBytes}` (bytes), `caps {control, update, reboot, screenshots, mcp}`, `git`, `custom` (the `tc_get_status` reply, when not empty). While the app does not answer: `{pid}` or `{pid, responding: false, silentSec}` | appends a row to `heartbeat-<day>.jsonl`; the newest becomes the app's health. It reads `responding` and `screenshots` from the **header**, never from the body |
 | `event` | JSON `{"text": "<string>"}` | appends a row to `alert-<day>.jsonl` and notifies (see late events); an empty `text` is refused |
 | `thumb` | the JPEG, 1 byte to 4 MiB | writes `thumbs/<stamp>.jpg`; a frame byte-identical to the newest and newer than it is acknowledged without a new file |
 | `image` | the JPEG, 1 byte to 4 MiB | writes `images/<name>/<stamp>.jpg`; at most 32 names per app, counting the new names in the same request (serve keeps the newest JPEG of each name in memory, so at most 32 × 4 MiB per app) |

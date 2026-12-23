@@ -428,8 +428,23 @@ clicks through the page in headless Chrome, which must report no violation.
 
 The dashboard shows the **wall** (a live thumbnail per app, green/red,
 grouped into tabs) and, on click, the **detail view**: a bigger live thumbnail,
-fps / memory / custom graphs, custom image streams, the event list, and a
+fps / CPU / memory / custom graphs, custom image streams, the event list, and a
 severity-colored searchable log panel.
+
+**CPU %.** The health poll asks `tc_get_health` with `threads: true`, and
+`start` turns the CPU time in two consecutive replies (`cpuSeconds` for the
+process, `threadCpuSeconds` per thread) into two health values:
+`cpuPercent`, the whole process (100 = one busy core, so a multi-threaded app
+can read 300), and `cpuThreadMaxPercent`, the busiest thread among those in
+both replies (at most 100). The time between replies comes from the venue's
+monotonic clock; the first reply of a run, and one after the counter went
+backwards or the pid changed, gives nothing. No extra poll, and the raw
+per-thread list never leaves the venue machine (`cpuSeconds` itself is
+forwarded like the rest of the reply). The detail view shows `CPU 135 %` after
+the fps and a **CPU (%)** graph under the fps one: the process as the line, the
+busiest thread as a faint line, a guide at 100. Apps built with a TrussC whose
+`tc_get_health` does not report `cpuSeconds` send neither value and get
+neither. `anchorbolt cpu-selftest` (not in the help) checks the arithmetic.
 
 **Incident badges:** every app event (`restart` / `up` / `down` / `update` /
 `stop` / `alert`) lands in the detail view's event list; incidents
