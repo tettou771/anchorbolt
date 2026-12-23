@@ -70,7 +70,8 @@
 #   s. fleet MCP: initialize carries instructions with the notice on where
 #      tool calls go; an app_call and a tool console call with distinctive
 #      args and results: neither is found under the data dir or in serve's
-#      log; a call queued for approval (denied) is, in state/approvals.json only
+#      log; nor are a call's args that was queued for approval (denied): only
+#      its status line is written, to state/approvals.json
 # Then it measures the live frame rate through the proxy at 0, 80 and 150 ms
 # round-trip time (printed, not judged).
 #
@@ -554,7 +555,8 @@ check "tool console call answered with the app's result" \
     eval 'okr "$r" && grep -qF -- "$RES2" <<<"$r"'
 check "the app got both calls' args" \
     sh -c "grep -q '$ARG1' '$T/calls.jsonl' && grep -q '$ARG2' '$T/calls.jsonl'"
-# A mutating call queues for approval: the documented exception. Denied here.
+# A mutating call queues for approval: its status line is written, its args
+# are not. Denied here.
 ARG3=argsecret-$RANDOM$RANDOM
 mcp tools/call "{\"name\":\"app_call\",\"arguments\":{\"app\":\"smoke\",\"tool\":\"tc_count\",\"args\":{\"note\":\"$ARG3\"}}}" \
     > "$T/queued.json" &
@@ -576,9 +578,10 @@ for s in "$ARG1" "$ECHO1" "$RES1" "$ARG2" "$ECHO2" "$RES2"; do
     [ -n "$hits" ] && echo "  found in: $hits"
 done
 hits=$(grep -rl -- "$ARG3" "$DATA" "$T/serve.log" 2>/dev/null)
-echo "  queued call's args found in: $hits"
-check "a queued call's args are kept in state/approvals.json only" \
-    [ "$hits" = "$DATA/state/approvals.json" ]
+[ -n "$hits" ] && echo "  queued call's args found in: $hits"
+check "a queued call's args are nowhere under the data dir nor in serve's log" [ -z "$hits" ]
+check "...while its status line is in state/approvals.json" \
+    [ "$(jq -r --arg i "$AP" '.[$i] | "\(.tool) \(.status)"' "$DATA/state/approvals.json")" = "tc_count denied" ]
 
 log "i. live input"
 : > "$T/calls.jsonl"

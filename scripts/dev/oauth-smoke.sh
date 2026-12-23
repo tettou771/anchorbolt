@@ -1019,10 +1019,11 @@ approval pending '{}'
 "$SBIN" approvals approve --data "$DATA" > "$T/out" &
 CLI=$!
 for _ in $(seq 50); do [ -s "$T/out" ] && break; sleep 0.1; done
-approval approved '{"decidedBy":"cli", "result":{"content":[{"type":"text", "text":"done\u001b[2K\r\nap-000002: denied\u009b1A"}]}}'
+# A result in the file (as 0.12.0 wrote it) is never printed: only the outcome.
+approval approved '{"decidedBy":"cli", "outcome":"ok", "result":{"content":[{"type":"text", "text":"done\u001b[2K\r\nap-000002: denied\u009b1A"}]}}'
 wait "$CLI"; RC=$?
 check "j8b ...nor what approve prints" eval 'is "$RC" 0 && is "$(wc -l < "$T/out")" 2 && plain_file "$T/out" &&
-    grep -qF "approved - done[2K  ap-000002: denied1A" "$T/out"'
+    grep -qxF "approved - the call ran" "$T/out" && ! grep -q denied "$T/out"'
 rm -f "$DATA/state/approvals.json"
 
 TYPO=$T/typo

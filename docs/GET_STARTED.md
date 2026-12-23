@@ -393,9 +393,10 @@ own address.
 > tool console and remote control, pass through the server in plaintext,
 > protected in transit only by the connection's TLS (when it is reached over
 > HTTPS). The server holds them in memory only until they are delivered and
-> does not write them to its disk. The exception is a call queued for
-> approval: it is kept in `state/approvals.json` with its arguments and, once
-> approved, its result. Use only a server you trust.
+> does not write them to its disk. For a call queued for approval,
+> `state/approvals.json` keeps who asked for which tool on which app, when, and
+> the decision; its arguments and result stay in memory only, at most 24 h
+> after the request ended. Use only a server you trust.
 
 Read tools run directly. **Mutating calls** — `restart_app`, `reboot_machine`,
 or an `app_call` to anything that isn't `tc_get_*` — don't: they queue for
