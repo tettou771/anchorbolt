@@ -422,7 +422,9 @@ frame-ancestors 'none'`; an image (`image/jpeg`, the one type served) gets
 style-src 'unsafe-inline'; frame-ancestors 'none'`, so that the browser's own
 viewer, which styles itself inline, works when one is opened in a tab of its
 own (a JPEG carries no script or style). Every reply has
-`X-Content-Type-Options: nosniff`. The OAuth pages have their own policy, with
+`X-Content-Type-Options: nosniff`. Every reply under `/api/` and from `/mcp`
+(JSON, text, images, downloads, the live stream, errors) has `Cache-Control:
+no-store`, so no browser or proxy keeps call arguments, logs or tokens. The OAuth pages have their own policy, with
 a nonce (see "Connecting over OAuth"). `scripts/dev/dashboard-smoke.sh` checks the headers and
 clicks through the page in headless Chrome, which must report no violation.
 

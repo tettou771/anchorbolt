@@ -3595,7 +3595,8 @@ int cmdServe(const vector<string>& args) {
     // Which connections stay open: live frames, the dashboard's live poll and
     // its live-view input, and control polls in a fast phase (that handler
     // decides). Every other reply says Connection: close. httplib already
-    // closes after an error reply. Also the headers every reply carries.
+    // closes after an error reply. Also the headers every reply carries, and
+    // Cache-Control: no-store on /api/ and /mcp.
     svr.set_post_routing_handler([](const httplib::Request& req, httplib::Response& res) {
         if (!res.has_header("Connection")) {
             bool keep = false;
@@ -3625,6 +3626,11 @@ int cmdServe(const vector<string>& args) {
         // nothing until it is named here (SVG must never be: it is a
         // document with styles of its own).
         if (!res.has_header("X-Content-Type-Options")) res.set_header("X-Content-Type-Options", "nosniff");
+        // API and MCP replies carry call arguments and results, logs,
+        // screenshots and tokens: no browser or proxy keeps a copy. A route
+        // that sets its own Cache-Control keeps it.
+        if ((req.path.rfind("/api/", 0) == 0 || req.path == "/mcp") && !res.has_header("Cache-Control"))
+            res.set_header("Cache-Control", "no-store");
         if (!res.has_header("Content-Security-Policy")) {
             bool image = res.get_header_value("Content-Type") == "image/jpeg";
             res.set_header("Content-Security-Policy",
