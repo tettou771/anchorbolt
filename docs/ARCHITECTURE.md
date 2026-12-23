@@ -1902,6 +1902,63 @@ installed, who to call at the venue, which remote desktop tool it uses.
 
 ---
 
+## Scheduled hours
+
+Alerts if the app is offline during these hours. AnchorBolt does not start or
+stop it.
+
+- Per app: a time zone and, per weekday, one range or none. Stored with the
+  app's other settings in `config/apps.json` as `scheduledHours`:
+
+  ```json
+  {"tz": "Asia/Tokyo",
+   "week": {"mon": null, "tue": {"from": "09:05", "to": "19:30"}, "wed": {"from": "09:05", "to": "19:30"},
+            "thu": null, "fri": null, "sat": null, "sun": null}}
+  ```
+
+  `tz` is an IANA zone name the server can load. Times are `HH:MM` (two digits
+  each), wall-clock times in that zone: `from` 00:00 to 23:59, `to` 00:00 to
+  24:00; `from` is inclusive, `to` exclusive. `to` later than `from` ends the
+  same day, `to` earlier than `from` ends the next day at `to` (Monday 22:00
+  to 05:00 runs into Tuesday morning), and `to` equal to `from` is exactly 24
+  hours. `to` `00:00` is stored as `24:00`, the end of the start day. A range
+  belongs to the weekday it starts on; ranges of neighbouring days may touch
+  or overlap. A missing day is off. A week with every day off is valid (the
+  app is never expected to run).
+- Operator and up set it from a dashboard session, scope-checked like a
+  description: `POST /api/app/scheduled-hours {app, scheduledHours}`, with
+  `null` to clear it. 200 `ok`; 400 with a one-line reason (`unknown time
+  zone`, `mon to: invalid time "25:00" (HH:MM, 00:00 to 24:00)`, an unknown
+  key, ...);
+  403 for viewers and share links; 404 for an app out of scope or unknown.
+  The server stores it with all seven days. Every change is an app event
+  `hours`: `scheduled hours changed by <name>` / `scheduled hours cleared by
+  <name>`.
+- Every role reads it in `GET /api/apps`, per app: `scheduledHours` (absent
+  when unset), `hours` (`unset` / `in` / `out`), `hoursUntil` (when `in`: the
+  end of the range covering now, carried on through ranges that start by
+  then; absent when that carries on for a whole week, i.e. the hours never
+  end), `nextFrom` (when `out` and some day runs: the next start), both as
+  `{unix, day, time, today}` (`day` and `time` in the zone, `today` whether it
+  is still today there; a `24:00` end reads as the next day at `00:00`), and,
+  while the app is offline,
+  `offlineSince` (unix seconds of the last record) and `offlineCause`
+  (`stop` when a clean stop came at most 15 s before that, else `noStop`).
+  An offline app is an alert unless its hours are `out`.
+- The fleet MCP's `list_apps` gives `hours` (and `nextFrom` when `out`); MCP
+  cannot change them.
+- The hours change only how loud an offline is (see notifications).
+- DST: a range runs from its start's local date and wall-clock `from` to
+  the wall-clock `to` (on the next date when it crosses midnight). Both
+  become instants, and the in/out test compares the current instant with
+  them: a time that the change skips is the moment the clock jumps past it,
+  a time that happens twice is its first occurrence (a range ending at a
+  repeated 02:30 ends at the first one and does not open again). A stored
+  zone that the server cannot load at run time makes the app `unset`, with
+  one notice in the serve log (again after the next save).
+
+---
+
 ## Notifications
 
 One templated webhook engine delivers every outbound notification: each entry
@@ -1932,11 +1989,34 @@ events only the server can know**:
 - **`remote-desktop`** — a venue's remote desktop ID changed (see remote
   desktop links).
 - **`description`** — an operator changed an app's description.
+- **`hours`** — an operator changed an app's scheduled hours.
 - **`offline` / `online`** — no record newer than `--offline-after`
   (default 60 s) ago, and its recovery. A machine that dies can't report its
-  own death; only the server sees the silence. The watcher baselines on its
-  first pass, so a serve restart never re-announces long-gone apps, and a
-  resent backlog cannot cause an `online` (see alive time above).
+  own death; only the server sees the silence. The app registry
+  (`state/apps-health.json`) keeps, per app, whether it was offline and
+  whether that offline was notified (`offline`, `announced`), so a serve
+  restart neither re-announces long-gone apps nor forgets an `online` it
+  owes: an offline notified before a restart gets its `online` after it. An
+  app that was online when serve stopped gets `--offline-after` from serve
+  start to report (however long serve was down); only if it stays silent
+  that long is it a new offline. A registry from an older serve has no such
+  flags; there an app counts as offline when its last record was older than
+  `--offline-after` when the registry was last written, and its offline as
+  notified unless a clean stop came before it. An app missing from the
+  registry (lost or unreadable) but known from its thumbnails starts as an
+  offline that was not notified, until it first reports: notified on the
+  first pass when its hours are `in`, quiet otherwise, so a lost registry
+  does not page every app.
+  The grace counts from when serve starts listening. The wall dot and the
+  uptime-kuma beats stay plain
+  silence: a restored app shows offline until it reports.
+
+  The one difference from earlier versions for an app without scheduled
+  hours: an app that was online when serve stopped and does not report
+  within `--offline-after` of serve listening again is notified as offline
+  after that grace. Earlier, a serve restart never notified for apps that
+  were already silent at start. A resent backlog
+  cannot cause an `online` (see alive time above).
 
 Events from the venue are notified when they happened within
 `--notify-within` (default 600 s); older ones arrive as one summary per
@@ -1962,9 +2042,28 @@ on reboot is equally quiet). A silence with no stop on record is the scary
 kind, and that one notifies. So a nightly powered-down installation stays
 silent in your Slack, while a tripped breaker pages you.
 
+That is the rule for an app without scheduled hours. With them, the hours
+decide instead of the stop:
+
+- `in`: an offline is notified even after a clean stop
+  (`offline during scheduled hours (after a stop)`). A stop only says the
+  venue got to run its stop path, not that a person meant to stop the app: a
+  UPS that shuts the machine down on a power cut produces a clean stop.
+- `out`: an offline is not notified, with or without a stop.
+- An app that is offline and not yet notified when its hours begin is
+  notified then (`offline at the start of scheduled hours`), so a machine
+  nobody switched on in the morning is noticed. The same when the hours are
+  set so that an offline app is inside them, or when serve was down while
+  they began (`offline during scheduled hours`).
+- If the hours are cleared (or their zone stops loading) during an offline
+  that began outside them without a stop, it is notified as an app without
+  hours would have been (`(no stop received - unexpected)`).
+- `online` is notified only after a notified offline, also across a serve
+  restart.
+
 The trade-off, stated honestly: if a machine shuts down cleanly and then
 *fails to come back*, no webhook fires — the red dot on the wall is the only
-sign. If you need a hard guarantee for "it must be up by 10:00", point an
+sign, unless the app has scheduled hours that begin while it is off. If you need a hard guarantee for "it must be up by 10:00", point an
 uptime-kuma monitor (scope `app:<id>`) at it — Kuma alerts on the absence of
 pushes on its own schedule, independent of this logic.
 

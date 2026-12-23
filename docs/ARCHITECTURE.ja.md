@@ -562,6 +562,27 @@ TeamViewer の Windows / macOS の ID と、root 無しの `teamviewer info` は
 
 ---
 
+## Scheduled hours
+
+Alerts if the app is offline during these hours. AnchorBolt does not start or stop it.（この時間にアプリが offline なら知らせます。AnchorBolt がアプリを起動したり止めたりはしません。）
+
+- アプリごとに、time zone と、曜日ごとに1つの範囲か無しを持ちます。保存先はアプリの他の設定と同じ `config/apps.json` の `scheduledHours` です：
+
+  ```json
+  {"tz": "Asia/Tokyo",
+   "week": {"mon": null, "tue": {"from": "09:05", "to": "19:30"}, "wed": {"from": "09:05", "to": "19:30"},
+            "thu": null, "fri": null, "sat": null, "sun": null}}
+  ```
+
+  `tz` は server が読める IANA の zone 名です。時刻はその zone の時計の `HH:MM`（2桁ずつ）で、`from` は 00:00 から 23:59、`to` は 00:00 から 24:00 です。`from` は含み、`to` は含みません。`to` が `from` より後ならその日のうちに終わり、前なら次の日の `to` に終わり（月曜 22:00 から 05:00 なら火曜の朝まで）、同じならちょうど 24 時間です。`to` の `00:00` は `24:00`（始まった日の終わり）として保存します。範囲は始まる曜日のものです。隣の曜日の範囲と接しても重なってもかまいません。書いていない曜日は無しです。全部の曜日が無しの週も正しい値です（そのアプリは動いている予定が無い）。
+- 書き換えられるのは dashboard の session の operator 以上で、scope の検査は description と同じです：`POST /api/app/scheduled-hours {app, scheduledHours}`、`null` で消します。200 `ok`。400 は1行の理由付き（`unknown time zone`、`mon to: invalid time "25:00" (HH:MM, 00:00 to 24:00)`、知らない key など）。viewer と share link は 403、scope 外か知らないアプリは 404 です。server は7つの曜日を全部入れた形で保存します。変更はすべてアプリの event `hours` になります：`scheduled hours changed by <name>` / `scheduled hours cleared by <name>`。
+- どの role も `GET /api/apps` でアプリごとに読めます：`scheduledHours`（未設定なら無し）、`hours`（`unset` / `in` / `out`）、`hoursUntil`（`in` のとき、今を含む範囲の終わり。そこまでに始まる範囲があれば、その終わりまで続けます。それが丸1週間続く、つまり終わらない hours なら無し）、`nextFrom`（`out` で、どこかの曜日に範囲があるとき、次の開始）。どちらも `{unix, day, time, today}` の形です（`day` と `time` はその zone のもの、`today` はそこでまだ今日かどうか。`24:00` の終わりは次の日の `00:00` になります）、そしてアプリが offline の間だけ `offlineSince`（最後の記録の unix 秒）と `offlineCause`（その 15 秒前より後に clean stop があれば `stop`、無ければ `noStop`）。offline のアプリは、hours が `out` でなければ alert です。
+- fleet MCP の `list_apps` は `hours`（`out` なら `nextFrom` も）を返します。MCP からは変えられません。
+- hours が変えるのは、offline をどれだけ大きく知らせるかだけです（通知を参照）。
+- DST：範囲は、始まる日の日付と時計の `from` から、時計の `to`（日付をまたぐなら次の日）までです。どちらも時点に直し、in か out かは今の時点と比べて決めます：切り替えで飛ばされる時刻は、時計がそこを飛び越えた時点、2回ある時刻は1回目です（2回ある 02:30 に終わる範囲は1回目で終わり、もう一度は始まりません）。保存した zone を server が動いている間に読めないときは、そのアプリを `unset` として扱い、serve の log に1度だけ notice を出します（次に保存した後はまた1度）。
+
+---
+
 ## 通知
 
 外向きの通知はすべて、1つのテンプレート式 Webhook エンジンが配送します：通知先の各エントリ（内部名は「sink」）は URL と、`{{app}}` `{{event}}` `{{msg}}` `{{time}}` のプレースホルダを持つ任意の body テンプレートのことで、プリセット（slack / discord / ntfy / uptime-kuma）はそれを埋めるだけです。配送は通知先ごとのキューとバックオフを備えた at-least-once（少なくとも1回）です——ネットワーク断の間はイベントを保持して回復を待ち、4xx はそのイベントを破棄します（壊れた Webhook URL を永遠にリトライしてはいけないからです）。
@@ -576,7 +597,8 @@ TeamViewer の Windows / macOS の ID と、root 無しの `teamviewer info` は
 - **`approval`** — 変更を伴う AI の呼び出しが承認キューに入った。
 - **`remote-desktop`** — venue の remote desktop の ID が変わった（Remote desktop の link を参照）。
 - **`description`** — operator がアプリの description を変えた。
-- **`offline` / `online`** — `--offline-after`（デフォルト60秒）より新しい記録が無いことと、その回復。死んだマシンは自分の死を報告できません——沈黙が見えるのはサーバーだけです。ウォッチャーは初回スキャンでベースラインを取るだけなので、serve の再起動が昔に消えたアプリを再通知することはなく、再送されたバックログで `online` になることもありません（上の「生きていた時刻」を参照）。
+- **`hours`** — operator がアプリの scheduled hours を変えた。
+- **`offline` / `online`** — `--offline-after`（デフォルト60秒）より新しい記録が無いことと、その回復。死んだマシンは自分の死を報告できません——沈黙が見えるのはサーバーだけです。アプリの registry（`state/apps-health.json`）に、アプリごとに offline だったか、その offline を通知したか（`offline`、`announced`）を残すので、serve を再起動しても、昔に消えたアプリを通知し直さず、送るべき `online` も忘れません：再起動の前に通知した offline には、再起動の後に `online` が届きます。serve が止まった時に online だったアプリは、serve がどれだけ止まっていても、起動から `--offline-after` の間に報告すればよく、その間ずっと黙っていたときだけ新しい offline になります。古い serve の registry にはこの印が無いので、registry を最後に書いた時に最後の記録が `--offline-after` より古ければ offline とみなし、clean stop の後でなければ通知済みとみなします。registry に無い（失った、読めない）けれどサムネイルから分かるアプリは、最初に報告するまで、通知していない offline として扱います：hours が `in` なら最初のスキャンで通知し、それ以外は静かです。registry を失っても全アプリを呼び出すことはありません。猶予は serve が待ち受けを始めた時から数えます。ウォールのドットと uptime-kuma の beat は今までどおり沈黙だけで決まります：戻したアプリは報告するまで offline と出ます。scheduled hours の無いアプリで以前と違うのは1点だけです：serve が止まった時に online だったアプリが、serve が待ち受けを再開してから `--offline-after` の間に報告しなければ、その猶予の後に offline として通知します。以前は、serve の再起動の時点ですでに黙っていたアプリについて通知することはありませんでした。再送されたバックログで `online` になることはありません（上の「生きていた時刻」を参照）。
 
 venue からのイベントは、起きてから `--notify-within`（デフォルト600秒）以内なら通知します。それより古いものは、再送のまとまりごとに1通のまとめになります（記録の配送を参照）。
 
@@ -592,7 +614,15 @@ venue からのイベントは、起きてから `--notify-within`（デフォ�
 
 微妙なのは真ん中の行です。正常なシャットダウン（systemd/launchd が SIGTERM を送る——UPS 起点のシャットダウンも同じ経路を通るので、アプリ側のコードは不要）は、沈黙が始まる前に `stop` イベントを発火します。サーバーはそれを覚えていて、後で offline のしきい値を越えたとき、*clean stop によって予告された沈黙*はウォールのドットを赤にするだけで **Webhook は送りません**（再起動時の `online` も同様に静かです）。stop の記録がない沈黙こそが怖い種類で、そちらは通知されます。つまり、毎晩電源を落とすインスタレーションは Slack を騒がせず、ブレーカーが落ちたときは呼び出されます。
 
-トレードオフも正直に：マシンが正常にシャットダウンした後、*戻ってこなかった*場合、Webhook は鳴りません——ウォールの赤ドットだけが手がかりです。「10時までに必ず起動していること」を固く保証したいアプリには、uptime-kuma のモニター（scope `app:<id>`）を向けてください——Kuma はこのロジックとは独立に、push の欠如そのものに自分のスケジュールで警報を鳴らします。
+これは scheduled hours の無いアプリの規則です。hours があるアプリでは、stop ではなく hours で決めます：
+
+- `in`：clean stop の後でも offline を通知します（`offline during scheduled hours (after a stop)`）。stop が言えるのは venue が止まる処理を走らせられたことだけで、人が止めるつもりだったことではありません：停電で UPS がマシンを落としても clean stop になります。
+- `out`：stop があっても無くても offline は通知しません。
+- offline でまだ通知していないアプリは、hours が始まった時点で通知します（`offline at the start of scheduled hours`）。朝に誰も電源を入れなかったマシンはこれで気づけます。offline のアプリが hours の中に入るように hours を設定したとき、hours が始まったときに serve が止まっていたときも同じです（`offline during scheduled hours`）。
+- hours の外で stop なしに始まった offline の間に hours を消すと（または zone が読めなくなると）、hours の無いアプリと同じように通知します（`(no stop received - unexpected)`）。
+- `online` は、通知した offline の後だけ通知します。serve を再起動しても同じです。
+
+トレードオフも正直に：マシンが正常にシャットダウンした後、*戻ってこなかった*場合、Webhook は鳴りません——ウォールの赤ドットだけが手がかりです（その間に scheduled hours が始まるアプリは別です）。「10時までに必ず起動していること」を固く保証したいアプリには、uptime-kuma のモニター（scope `app:<id>`）を向けてください——Kuma はこのロジックとは独立に、push の欠如そのものに自分のスケジュールで警報を鳴らします。
 
 サーバー側の uptime-kuma は、scope をちょうど1つの `app:<id>` に絞ることを要求します——そのアプリの記録が新鮮で、ハートビートがアプリの無応答を示していない間だけ push し、venue 側の kuma エントリと同じ意味になります。より広い scope の kuma には健全な「healthy」の定義が無いため、読み込み時に警告して弾かれます。
 

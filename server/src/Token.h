@@ -15,11 +15,13 @@
 // config/ is the legacy flat layout, which every helper here still reads and
 // writes until serve migrates it at startup.
 //
-//   config/apps.json       {app-id: {token: hash, group?, hidden?, description?}}
+//   config/apps.json       {app-id: {token: hash, group?, hidden?, description?,
+//                                     scheduledHours?}}
 //     ONE roster per app: the agent token (publish-only identity for the
 //     app's supervisor; every venue request (records, logs, control, live
-//     frames) must carry it), its wall group, the hidden flag and the
-//     operator's description. Mirrors the settings Apps tab.
+//     frames) must carry it), its wall group, the hidden flag, the
+//     operator's description and the scheduled hours (ScheduledHours.h).
+//     Mirrors the settings Apps tab.
 //
 //   config/operators.json  {name: {id, role, hash, created, scope?}}
 //     humans (and AIs) at the dashboard. Roles: viewer (read-only),
@@ -195,6 +197,15 @@ bool setDescription(const std::string& dataDir, const std::string& appId,
 
 // Every app's description as {app-id: text}.
 tc::Json descriptions(const std::string& dataDir);
+
+// --- scheduled hours (ScheduledHours.h; already validated and normalised) ---
+
+// Set (null = remove, back to unset). Persists the roster (config/apps.json).
+bool setScheduledHours(const std::string& dataDir, const std::string& appId,
+                       const tc::Json& hours);
+
+// Every app's stored scheduled hours as {app-id: {tz, week}}.
+tc::Json scheduledHours(const std::string& dataDir);
 
 // --- sessions ---
 

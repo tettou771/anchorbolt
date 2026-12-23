@@ -8,6 +8,7 @@
 
 #include <TrussC.h>
 #include "HostCheck.h"
+#include "ScheduledHours.h"
 #include "Serve.h"
 #include "Token.h"
 #include "common/Cli.h"
@@ -186,6 +187,8 @@ int main(int argc, char* argv[]) {
     if (cmd == "e2e-selftest") return e2e::cmdSelftest(rest);
     // Not in the help: which Host values serve answers without a login.
     if (cmd == "host-selftest") return hostcheck::cmdSelftest(rest);
+    // Not in the help either: the scheduled hours rules (ScheduledHours.h).
+    if (cmd == "hours-selftest") return hours::cmdSelftest(rest);
     int rc = cli::rejectOtherBinary(true, cmd);
     if (rc >= 0) return rc;
 
