@@ -850,6 +850,46 @@ int cmdSelftest(const vector<string>& args) {
                      !watchSilence(1500, 1490, 1000, false, 60, true).offline,
                  "watchSilence: untilReport offline until a report after serve start");
 
+        // What /api/apps shows as "offline" across a restart: the watcher's
+        // value (restore + watchSilence), pass by pass. Serve listens at
+        // 1000, --offline-after 60; a pass is {now, lastSeen}, the first runs
+        // before listen. The result is one digit per pass (1 = shown
+        // offline), then "!" where decide() sends an offline (unset, no stop).
+        auto shown = [&](const string& what, RestoreIn ri, const vector<pair<int64_t, int64_t>>& passes,
+                         const string& want) {
+            Restored r = restore(ri);
+            bool wasOffline = r.offline, announced = r.announced, outside = r.outside;
+            string got;
+            bool first = true;
+            for (auto [now, lastSeen] : passes) {
+                int64_t start = first ? numeric_limits<int64_t>::max() : 1000;
+                first = false;
+                bool offline = watchSilence(now, lastSeen, start, r.grace, 60, r.untilReport).offline;
+                PassOut o = decide(PassIn{offline, wasOffline, announced, Kind::Unset, Kind::Unset, false, outside});
+                got += offline ? "1" : "0";
+                if (o.say == Say::Offline) got += "!";
+                wasOffline = offline;
+                announced = o.announced;
+                outside = o.outside;
+            }
+            c.expect(got == want, "shown offline: " + what + " -> " + want, got);
+        };
+        RestoreIn online = flags(false, false), offlineAtStop = flags(true, true);
+        // last record at 900: silent for longer than --offline-after at listen
+        shown("online at stop, returns within the grace: never", online,
+              {{995, 900}, {1000, 900}, {1030, 900}, {1040, 1035}, {1100, 1095}}, "00000");
+        shown("online at stop, never returns: once the grace is over, with the offline", online,
+              {{995, 900}, {1000, 900}, {1050, 900}, {1060, 900}, {1061, 900}, {1100, 900}}, "00001!1");
+        shown("offline at stop: from the first pass until it reports", offlineAtStop,
+              {{995, 900}, {1000, 900}, {1030, 900}, {1040, 1035}}, "1110");
+        shown("old registry, offline at the flush: from the first pass", old(9000, 0),
+              {{9995, 9000}, {10000, 9000}, {10040, 10035}}, "110");
+        shown("thumbnails, young thumbnail: from the first pass until it reports", thumb,
+              {{995, 980}, {1000, 980}, {1030, 980}, {1040, 1035}}, "1110");
+        // ...and the uptime-kuma beat's plain silence (grace off) in the grace
+        c.expect(watchSilence(1030, 900, 1000, false, 60).offline && !watchSilence(1030, 900, 1000, true, 60).offline,
+                 "plain silence (kuma) offline while the shown value is in the grace");
+
         // watchSilence (seconds): serve started at 1000, --offline-after 60
         auto ws = [&](const string& what, int64_t now, int64_t lastSeen, bool grace, bool off, bool real) {
             Silence x = watchSilence(now, lastSeen, 1000, grace, 60);
