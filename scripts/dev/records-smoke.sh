@@ -910,6 +910,12 @@ expect "the refusal is plain text with the common headers" \
     "$(echo "$R" | grep -ci -e '^content-type: text/plain' -e '^cache-control: no-store' \
         -e '^content-security-policy: default-src' -e '^connection: close')" '^4$'
 expect "the refusal names the ways in" "$R" 'IP address, localhost or this machine.s name.*--public-url <url>'
+desc() { st "$1" -X POST "$URL/api/app/description" -H 'Content-Type: application/json' \
+    -d '{"app":"skew","text":"'"$2"'"}'; }
+skew_desc() { curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "skew") | .description'; }
+expect "open, a description saved through 127.0.0.1" "$(desc "" "saved by address") $(skew_desc)" '^200 saved by address$'
+expect "open, the same save with Host 'other.example' is refused, nothing changes" \
+    "$(desc other.example "saved by name") $(skew_desc)" '^421 saved by address$'
 expect "a refused name is logged once" \
     "$(grep -c "refused requests for Host 'other.example'" "$T/serve.log")" '^1$'
 expect "venue whoami with another Host is answered" \
