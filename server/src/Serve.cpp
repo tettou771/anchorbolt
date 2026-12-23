@@ -19,6 +19,7 @@
 
 #include "Serve.h"
 #include "DashboardFiles.h"
+#include "HostCheck.h"
 #include "OAuth.h"
 #include "ScheduledHours.h"
 #include "Token.h"
@@ -3786,6 +3787,39 @@ int cmdServe(const vector<string>& args) {
                    : res.status == 404 ? "no such venue endpoint: " + req.path
                    : "HTTP " + to_string(res.status) + (res.body.empty() ? string() : ": " + res.body.substr(0, 200));
         venueError(res, res.status, venueErrorCode(res.status), msg);
+        return httplib::Server::HandlerResponse::Handled;
+    });
+
+    // Without a login (no operator, no --require-auth) every route answers
+    // anyone, so the request must name this server by an IP address,
+    // localhost, this machine's own name or the host of --public-url
+    // (HostCheck.h); anything else gets a 421. Decided per request, so
+    // registering the first operator turns it off. Venue endpoints (/api/v/)
+    // authenticate with their own tokens and may use any name for the server.
+    // Each refused name is logged once, for the first kMaxRefusedHosts names.
+    svr.set_pre_routing_handler([dataDir, names = hostcheck::ownNames(hostcheck::machineName(), opt.publicUrl)](
+                                    const httplib::Request& req, httplib::Response& res) {
+        if (req.path.rfind(proto::kPrefix, 0) == 0) return httplib::Server::HandlerResponse::Unhandled;
+        string host = req.get_header_value("Host");
+        if (hostcheck::allowed(host, names) || token::operatorsEnabled(dataDir.string()))
+            return httplib::Server::HandlerResponse::Unhandled;
+        constexpr size_t kMaxRefusedHosts = 32;
+        static mutex m;
+        static set<string> logged;
+        {
+            lock_guard<mutex> lk(m);
+            string shown = host.substr(0, 100);
+            for (char& c : shown) if ((unsigned char)c < 0x20 || (unsigned char)c >= 0x7f) c = '?';
+            if (logged.size() < kMaxRefusedHosts && logged.insert(shown).second)
+                logNotice("anchorbolt") << "no login: refused requests for Host '" << shown
+                                        << "' (only IP addresses, localhost and this machine's name are answered;"
+                                           " --public-url adds a name)"
+                                        << (logged.size() == kMaxRefusedHosts ? "; further names are not logged" : "");
+        }
+        res.status = 421;
+        res.set_content("This server has no login, so it answers only by IP address, localhost or this machine's name.\n"
+                        "Add a name with --public-url <url>, or register an operator.\n",
+                        "text/plain");
         return httplib::Server::HandlerResponse::Handled;
     });
 
