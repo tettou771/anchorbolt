@@ -122,7 +122,7 @@ struct LogLine {
 constexpr size_t kThumbGapsKept = 5;   // AppState::thumbGaps
 
 struct AppState {
-    Json     health;                               // newest heartbeat payload (by record time)
+    Json     health;                                // newest heartbeat payload (by record time)
     int64_t  healthMs = 0;                          // its record time (unix ms)
     // The newest heartbeat's plaintext header fields (the server reads these,
     // never the health body): the app answers its health check, and the
