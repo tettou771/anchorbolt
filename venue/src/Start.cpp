@@ -6666,8 +6666,16 @@ int cmdStart(const vector<string>& args) {
             optional<Json> h;
             const bool skipped = !pollLink.open(healthSlotWait(), [] { return g_stop.load(); });
             // threads: per-thread CPU times for cpuThreadMaxPercent (TrussC
-            // builds before it ignore the argument).
-            if (!skipped) h = callTool(pollLink.cli(2), "tc_get_health", {{"threads", true}});
+            // builds before it ignore the argument). Not on Windows: the app
+            // lists its threads from a system-wide snapshot on its main
+            // thread, tens of milliseconds per poll (40-60 ms measured), so
+            // there only the process total is asked for.
+#ifdef _WIN32
+            const Json healthArgs = Json::object();
+#else
+            const Json healthArgs = {{"threads", true}};
+#endif
+            if (!skipped) h = callTool(pollLink.cli(2), "tc_get_health", healthArgs);
             if (h) {
                 // Confirm the reply is from OUR child — on a shared port a
                 // stale or foreign app could answer and mask a dead child.

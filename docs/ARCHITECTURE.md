@@ -442,7 +442,10 @@ backwards or the pid changed, gives nothing. No extra poll, and the raw
 per-thread list never leaves the venue machine (`cpuSeconds` itself is
 forwarded like the rest of the reply). The detail view shows `CPU 135 %` after
 the fps and a **CPU (%)** graph under the fps one: the process as the line, the
-busiest thread as a faint line, a guide at 100. Apps built with a TrussC whose
+busiest thread as a faint line, a guide at 100. On Windows `start` does not
+ask for `threads`, so there is no `cpuThreadMaxPercent` and no faint line:
+TrussC lists an app's threads there from a system-wide snapshot on the app's
+main thread, which measured 40-60 ms per call. Apps built with a TrussC whose
 `tc_get_health` does not report `cpuSeconds` send neither value and get
 neither. `anchorbolt cpu-selftest` (not in the help) checks the arithmetic.
 

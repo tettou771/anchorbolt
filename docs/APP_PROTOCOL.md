@@ -143,7 +143,8 @@ Polled on the health cadence (see [Timing](#timing)). Must be cheap — read
 counters, touch nothing heavy.
 
 The supervisor calls it with `{"threads": true}` (for the per-thread CPU
-times below); an app that has no use for the argument ignores it. Return a
+times below), except on Windows, where it sends no arguments; an app that has
+no use for the argument ignores it. Return a
 JSON object; two rules and the rest is yours:
 
 - **`pid` is mandatory** — your process id, as a number. The supervisor

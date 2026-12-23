@@ -638,9 +638,11 @@ async function renderDetail() {
   // history counts too: the first reply after a restart has no CPU value.
   if (typeof h.cpuPercent === 'number' ||
       hist.some(e => e.health && typeof e.health.cpuPercent === 'number')) {
+    // The busiest thread is not measured on Windows venues: no faint line.
+    const hasThread = hist.some(e => e.health && typeof e.health.cpuThreadMaxPercent === 'number');
     graphs.push({ label: 'CPU (%)', color: '#39c5cf', guide: 100,
       title: 'CPU time used by this app. 100% is one busy core, so a multi-threaded app ' +
-             'can go above 100%. The faint line is its busiest thread.',
+             'can go above 100%.' + (hasThread ? ' The faint line is its busiest thread.' : ''),
       get: e => e.health && typeof e.health.cpuPercent === 'number' ? e.health.cpuPercent : null,
       faint: e => e.health && typeof e.health.cpuThreadMaxPercent === 'number' ? e.health.cpuThreadMaxPercent : null });
   }
