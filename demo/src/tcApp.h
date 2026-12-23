@@ -25,7 +25,7 @@ private:
 
     string sceneName = "intro";
     double visitors = 20.0;   // random-walk fake visitor count
-    double load = 0.0;        // smooth fake load metric
+    double demoWave = 0.0;    // smooth fake sine-wave value (a made-up number, not CPU)
     bool frozen = false;      // set by the 'freeze' MCP tool (hang-test)
 
     Vec2 cursor;                       // last pointer position

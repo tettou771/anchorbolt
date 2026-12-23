@@ -5,7 +5,7 @@ void tcApp::setup() {
     // discovers tc_get_status via tools/list, no config anywhere else.
     mcp::status("scene",           [this] { return sceneName; });
     mcp::statusGraph("visitors",   [this] { return visitors; });
-    mcp::statusGraph("load",       [this] { return load; });
+    mcp::statusGraph("demoWave",   [this] { return demoWave; });
     mcp::statusImage("entranceCam", [this] { return makeCamFrame(); });
 
     // Opt in to input injection (tc_mouse_click/press/move/release, tc_key_press)
@@ -37,7 +37,7 @@ void tcApp::update() {
     double t = getElapsedTime();
     // Deterministic fake metrics that still look alive on a graph.
     visitors = 50.0 + 30.0 * sin(t * 0.11) + 10.0 * sin(t * 0.47);
-    load     = 0.5 + 0.35 * sin(t * 0.23) + 0.15 * sin(t * 1.31);
+    demoWave = 0.5 + 0.35 * sin(t * 0.23) + 0.15 * sin(t * 1.31);
     const char* scenes[] = {"intro", "main", "finale"};
     sceneName = scenes[int(t / 20.0) % 3];
 }
@@ -46,14 +46,14 @@ void tcApp::draw() {
     double t = getElapsedTime();
     clear(Color::fromHSB(fmod(t * 0.01, 1.0), 0.5, 0.18));
 
-    // Orbiting circles; radius follows the fake load metric.
+    // Orbiting circles; radius follows the fake demoWave value.
     translate(getWidth() / 2.0f, getHeight() / 2.0f);
     int n = 10;
     for (int i = 0; i < n; ++i) {
         double a = t * 0.4 + TAU * i / n;
         setColor(Color::fromHSB(fmod(t * 0.01 + (float)i / n, 1.0f), 0.7f, 0.9f));
         drawCircle(cos(a) * 180.0f, sin(a) * 180.0f,
-                   14.0f + 24.0f * (float)load * (0.5f + 0.5f * (float)sin(t * 2.0 + i)));
+                   14.0f + 24.0f * (float)demoWave * (0.5f + 0.5f * (float)sin(t * 2.0 + i)));
     }
 
     setColor(1.0f);
