@@ -3482,9 +3482,12 @@ void replyDashboardFile(httplib::Response& res, const dashboard::File& f) {
 // SO_REUSEPORT (Linux, macOS) or SO_REUSEADDR (Windows), and either lets a
 // second serve listen on the same port and silently take half the requests.
 // POSIX SO_REUSEADDR alone still allows a restart over TIME_WAIT leftovers.
+// Windows gets no option: its default already refuses a second bind and
+// allows a restart at once (SO_EXCLUSIVEADDRUSE would also refuse one, but
+// can hold the port while connections of the old listener linger).
 void setListenerAddrOptions(socket_t sock) {
 #ifdef _WIN32
-    httplib::set_socket_opt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+    (void)sock;
 #else
     httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
 #endif
