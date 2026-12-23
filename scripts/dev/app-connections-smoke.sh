@@ -8,8 +8,11 @@
 # click a second). For 20 s, every 200 ms, start's connections to the app
 # are counted (ss), and a separate client asks the app for health every
 # 0.5 s. Checks:
-#   a. start never holds more than 3 connections to the app (ESTABLISHED,
-#      start's own sockets), so one worker stays free for others
+#   a. start never holds more than 3 connections to the app, so one worker
+#      stays free for others, and does hold 2 or more at once (live captures
+#      overlap): counted both by ss samples of start's ESTABLISHED sockets and
+#      by the app (each connection's open and close), since ss misses most
+#      40 ms capture connections on a busy host (see held.py)
 #   b. the health poll and live input reuse their connections: their new
 #      ones (the app counts them by User-Agent and first tool) come at under
 #      1 a second. Live captures open one per call while TrussC's MCP server
@@ -105,16 +108,18 @@ trap 'exit 130' INT TERM
 # real GPU's capture), input tools that log each call. $APP_DELAY (a file,
 # read per call) sets the screenshot's ms instead. Each new connection's
 # first request goes to $APP_CONNS with its User-Agent (start's:
-# cpp-httplib) and tool.
+# cpp-httplib) and tool; it also goes to $APP_HELD (an id, User-Agent, the
+# time), and so does its close (the id, the time).
 cat > "$T/app/smokeapp" <<'EOF'
 #!/usr/bin/env -S python3 -I
-import base64, http.server, json, os, queue, threading, time
+import base64, http.server, itertools, json, os, queue, threading, time
 WORKERS = 4       # TrussC tcMcpLimits.h: workers = 4
 KEEPALIVE = 5     # cpp-httplib's keep-alive timeout, s
 port = int(os.environ["TRUSSC_MCP_PORT"])
 open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
-calls, conns = os.environ["APP_CALLS"], os.environ["APP_CONNS"]
+calls, conns, held = os.environ["APP_CALLS"], os.environ["APP_CONNS"], os.environ["APP_HELD"]
 lock = threading.Lock()
+ids = itertools.count()
 TOOLS = ("tc_get_health", "tc_get_screenshot", "tc_mouse_move", "tc_mouse_click", "tc_count")
 def append(path, rec):
     with lock, open(path, "a") as f:
@@ -126,13 +131,19 @@ class H(http.server.BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         self.first = True
+    def finish(self):
+        super().finish()
+        if not self.first:
+            append(held, {"id": self.id, "close": time.time()})
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         m, p = req.get("method"), req.get("params", {})
         name, args = p.get("name"), p.get("arguments", {})
         if self.first:
             self.first = False
+            self.id = next(ids)
             append(conns, {"t": time.time(), "ua": self.headers.get("User-Agent", ""), "tool": name or m})
+            append(held, {"id": self.id, "ua": self.headers.get("User-Agent", ""), "open": time.time()})
         if m == "tools/list":
             res = {"tools": [{"name": n, "inputSchema": {"type": "object", "properties": {}}} for n in TOOLS]}
         elif name == "tc_get_health":
@@ -184,6 +195,7 @@ Pool(("127.0.0.1", port), H).serve_forever()
 EOF
 chmod +x "$T/app/smokeapp"
 export APP_PIDFILE=$T/app.pid APP_CALLS=$T/calls.jsonl APP_CONNS=$T/conns.jsonl APP_DELAY=$T/appdelay
+export APP_HELD=$T/held.jsonl
 
 # The stream reader (GET /api/live/smoke/stream): reads records for <secs>,
 # writing each one's arrival time to <file>; prints {status, n}.
@@ -233,9 +245,46 @@ while time.time() < t_end:
 print(json.dumps({"n": n, "fails": fails, "max_ms": round(worst * 1000)}))
 PY
 
+# start's connections as the app saw them between <from> and <to> (epoch s),
+# from $APP_HELD: the most open at once, then the share of the window at each
+# count ("max 1:0.00 2:0.75 3:0.25"). Exact, where ss samples miss short ones:
+# a live capture's connection lasts ~40 ms, and on a host with many processes
+# ss -p takes longer than that to read /proc before it lists the sockets, so
+# it finds the capture's socket without a pid (or gone) and only start's
+# kept connection is counted. A connection counts from its first request
+# to its close at the app (not while it waits for a worker), so this never
+# counts more than start held.
+cat > "$T/held.py" <<'PY'
+import json, sys
+path, a, b = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
+opened, ev = {}, []
+for line in open(path):
+    r = json.loads(line)
+    if "open" in r:
+        if r["ua"].startswith("cpp-httplib"):
+            opened[r["id"]] = r["open"]
+    elif r["id"] in opened:
+        ev += [(opened.pop(r["id"]), 1), (r["close"], -1)]
+ev += [(t, 1) for t in opened.values()]   # still open
+ev.sort()
+n, at, last = 0, {}, a   # open now; seconds at each count; time counted up to
+for t, d in ev:
+    if t >= b:
+        break
+    if t > a:
+        at[n] = at.get(n, 0) + t - last
+        last = t
+    n += d
+at[n] = at.get(n, 0) + b - last
+at = {k: v for k, v in at.items() if v > 0}
+print(max(at), " ".join("%d:%.2f" % (k, v / (b - a)) for k, v in sorted(at.items())))
+PY
+
 # Every 200 ms for <secs>: start's ESTABLISHED connections to the app
 # (its own sockets, by pid) and TIME_WAIT sockets on the app's port. One
-# line per sample: "<established> <time_wait>".
+# line per sample: "<established> <time_wait>". The pid only shows for a
+# socket older than ss's read of /proc, so short connections may be missed
+# (held.py has the app's exact count).
 sample_conns() {  # $1 = secs, $2 = out file
     local n=$(($1 * 5))
     for _ in $(seq $n); do
@@ -306,6 +355,7 @@ wait "$PROBE"
 FPS=$(awk -v a="$T0" -v b="$T1" '$1 >= a && $1 <= b {n++} END {printf "%.1f", n / (b - a)}' "$T/frames.txt")
 
 MAXEST=$(awk 'BEGIN{m=0} $1>m{m=$1} END{print m}' "$T/samples.txt")
+read -r MAXAPP HELDAT <<<"$(python3 -I "$T/held.py" "$APP_HELD" "$T0" "$T1")"
 HIST=$(awk '{c[$1]++} END{for (k in c) printf "%s:%d ", k, c[k]}' "$T/samples.txt")
 TW0=$(head -1 "$T/samples.txt" | awk '{print $2}'); TW1=$(tail -1 "$T/samples.txt" | awk '{print $2}')
 RATE=$(python3 -c "print('%.2f' % ((${N1:-0} - ${N0:-0}) / ($T1 - $T0)))")
@@ -313,12 +363,14 @@ SRATE=$(python3 -c "print('%.1f' % ((${S1:-0} - ${S0:-0}) / ($T1 - $T0)))")
 NP=$(jq .n "$T/probe.json")   # the probe's connections, one per call
 TWR=$(python3 -c "print('%.1f' % ((${TW1:-0} - ${TW0:-0} - ${NP:-0}) / ($T1 - $T0)))")
 echo "  ESTABLISHED samples (count:samples): $HIST"
+echo "  start's connections as the app saw them (count:share of the window): $HELDAT"
 echo "  start's new connections in $(python3 -c "print('%.1f' % ($T1 - $T0))") s: $((N1 - N0)) for health and" \
      "input ($RATE/s), $((S1 - S0)) for live captures ($SRATE/s, one per call: see kCaptureKeepAlive);" \
      "TIME_WAIT on the app port $TW0 -> $TW1 (less the probe's $NP: $TWR/s)"
 echo "  probe: $(cat "$T/probe.json"), stream: $FPS fps"
-check "a. start held at most 3 connections to the app (max $MAXEST)" [ "$MAXEST" -le 3 ]
-check "a. ...and used them (max $MAXEST >= 2)" [ "$MAXEST" -ge 2 ]
+check "a. start held at most 3 connections to the app (max $MAXEST sampled, $MAXAPP at the app)" \
+    eval '[ "$MAXEST" -le 3 ] && [ "${MAXAPP:-9}" -le 3 ]'
+check "a. ...and used them (max ${MAXAPP:-0} at the app >= 2)" [ "${MAXAPP:-0}" -ge 2 ]
 check "b. health and input reuse their connections: new ones under 1 a second ($RATE/s)" \
     python3 -c "import sys; sys.exit(0 if $RATE < 1 else 1)"
 check "c. the other client always answered within 1 s ($(jq -c . "$T/probe.json"))" \
@@ -340,10 +392,12 @@ T3=$(date +%s.%N)
 wait "$PROBE"
 FPS2=$(awk -v a="$T2" -v b="$T3" '$1 >= a && $1 <= b {n++} END {printf "%.1f", n / (b - a)}' "$T/frames.txt")
 MAX2=$(awk 'BEGIN{m=0} $1>m{m=$1} END{print m}' "$T/samples2.txt")
+read -r MAXAPP2 HELDAT2 <<<"$(python3 -I "$T/held.py" "$APP_HELD" "$T2" "$T3")"
 echo "  ESTABLISHED samples: $(awk '{c[$1]++} END{for (k in c) printf "%s:%d ", k, c[k]}' "$T/samples2.txt")," \
+     "at the app: $HELDAT2," \
      "probe: $(cat "$T/probe2.json"), stream: $FPS2 fps (not judged: 2 calls at once give ~20)"
-check "h. still at most 3 connections (max $MAX2) and the other client answered within 1 s" \
-    eval '[ "$MAX2" -le 3 ] && [ "$(jq .fails "$T/probe2.json")" = 0 ] && [ "$(jq .max_ms "$T/probe2.json")" -lt 1000 ]'
+check "h. still at most 3 connections (max $MAX2 sampled, $MAXAPP2 at the app) and the other client answered within 1 s" \
+    eval '[ "$MAX2" -le 3 ] && [ "${MAXAPP2:-9}" -le 3 ] && [ "$(jq .fails "$T/probe2.json")" = 0 ] && [ "$(jq .max_ms "$T/probe2.json")" -lt 1000 ]'
 
 log "captures of 6.5 s (longer than the health poll's wait for a slot), 30 s"
 APP0=$(app_pid)
