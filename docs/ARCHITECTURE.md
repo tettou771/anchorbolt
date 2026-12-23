@@ -2001,11 +2001,18 @@ events only the server can know**:
   `--offline-after` when the registry was last written, and its offline as
   notified unless a clean stop came before it. An app missing from the
   registry (lost or unreadable) but known from its thumbnails starts as an
-  offline that was not notified: notified on the first pass when its hours
-  are `in`, quiet otherwise, so a lost registry does not page every app.
+  offline that was not notified, until it first reports: notified on the
+  first pass when its hours are `in`, quiet otherwise, so a lost registry
+  does not page every app.
   The grace counts from when serve starts listening. The wall dot and the
   uptime-kuma beats stay plain
-  silence: a restored app shows offline until it reports. A resent backlog
+  silence: a restored app shows offline until it reports.
+
+  The one difference from earlier versions for an app without scheduled
+  hours: an app that was online when serve stopped and does not report
+  within `--offline-after` of serve listening again is notified as offline
+  after that grace. Earlier, a serve restart never notified for apps that
+  were already silent at start. A resent backlog
   cannot cause an `online` (see alive time above).
 
 Events from the venue are notified when they happened within
