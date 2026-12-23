@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <iostream>
+#include <limits>
 
 using namespace std;
 using namespace tc;
@@ -284,8 +285,11 @@ Restored restore(const RestoreIn& in) {
         // Nothing known but its last thumbnail: an existing offline, not
         // announced, of unknown start. In hours it is announced on the first
         // pass; unset stays quiet (outside is false), so a serve that lost
-        // its registry does not page every app.
+        // its registry does not page every app. It stays offline until it
+        // reports, so a young thumbnail never makes it "back" and then a new
+        // offline.
         r.offline = true;
+        r.untilReport = true;
     } else {
         // An older serve kept no flags: offline when its last record is
         // older than --offline-after at the last flush; announced unless a
@@ -297,8 +301,13 @@ Restored restore(const RestoreIn& in) {
     return r;
 }
 
-Silence watchSilence(int64_t now, int64_t lastSeen, int64_t serveStart, bool grace, int offlineAfter) {
+Silence watchSilence(int64_t now, int64_t lastSeen, int64_t serveStart, bool grace, int offlineAfter,
+                     bool untilReport) {
     Silence s;
+    if (untilReport && lastSeen < serveStart) {
+        s.offline = true;
+        return s;
+    }
     bool fromStart = grace && lastSeen < serveStart;
     s.offline = now - (fromStart ? serveStart : lastSeen) > offlineAfter;
     s.real = fromStart;
@@ -794,6 +803,53 @@ int cmdSelftest(const vector<string>& args) {
             o = decide(PassIn{true, true, false, Kind::In, Kind::Out, false, true});
             c.expect(o.outside && o.say == Say::Offline, "decide: outside kept while offline");
         }
+        // Thumbnail-rebuilt with a young thumbnail (980; serve listens at
+        // 1000, --offline-after 60): watchSilence + decide pass by pass. A
+        // pass is {now, lastSeen}; the first runs before listen.
+        auto timed = [&](const string& what, Kind hoursNow, bool afterStop,
+                         const vector<pair<int64_t, int64_t>>& passes, const string& want) {
+            RestoreIn ri;
+            ri.source = Source::Thumbnails;
+            Restored r = restore(ri);
+            bool wasOffline = r.offline, announced = r.announced, outside = r.outside;
+            Kind before = Kind::Unset;
+            string got;
+            bool first = true;
+            for (auto [now, lastSeen] : passes) {
+                int64_t start = first ? numeric_limits<int64_t>::max() : 1000;
+                first = false;
+                bool offline = watchSilence(now, lastSeen, start, r.grace, 60, r.untilReport).offline;
+                PassOut o = decide(PassIn{offline, wasOffline, announced, hoursNow, before, afterStop, outside});
+                if (o.say == Say::Offline) got += "offline:" + to_string((int)o.text) + " ";
+                else if (o.say == Say::Online) got += "online ";
+                else if (o.say == Say::Log) got += "log ";
+                wasOffline = offline;
+                announced = o.announced;
+                outside = o.outside;
+                before = hoursNow;
+            }
+            if (!got.empty()) got.pop_back();
+            c.expect(got == want, "young thumbnail: " + what + " -> [" + want + "]", "[" + got + "]");
+        };
+        vector<pair<int64_t, int64_t>> dead = {{990, 980}, {1000, 980}, {1050, 980}, {1100, 980}, {1500, 980}};
+        vector<pair<int64_t, int64_t>> back5 = {{990, 980}, {1000, 980}, {1010, 1005}, {1020, 1018}, {1200, 1198}};
+        vector<pair<int64_t, int64_t>> back90 = {{990, 980}, {1000, 980}, {1050, 980}, {1095, 1090}, {1200, 1198}};
+        for (bool stop : {false, true}) {
+            string st = stop ? ", after a stop" : ", no stop";
+            timed("unset, venue dead" + st, Kind::Unset, stop, dead, "");
+            timed("out, venue dead" + st, Kind::Out, stop, dead, "");
+            timed("in, venue dead" + st, Kind::In, stop, dead, during);
+            timed("unset, reports after 5 s" + st, Kind::Unset, stop, back5, "log");
+            timed("out, reports after 5 s" + st, Kind::Out, stop, back5, "log");
+            timed("in, reports after 5 s" + st, Kind::In, stop, back5, during + " online");
+            timed("unset, reports after 90 s" + st, Kind::Unset, stop, back90, "log");
+            timed("out, reports after 90 s" + st, Kind::Out, stop, back90, "log");
+            timed("in, reports after 90 s" + st, Kind::In, stop, back90, during + " online");
+        }
+        c.expect(watchSilence(1500, 980, 1000, false, 60, true).offline &&
+                     !watchSilence(1500, 1490, 1000, false, 60, true).offline,
+                 "watchSilence: untilReport offline until a report after serve start");
+
         // watchSilence (seconds): serve started at 1000, --offline-after 60
         auto ws = [&](const string& what, int64_t now, int64_t lastSeen, bool grace, bool off, bool real) {
             Silence x = watchSilence(now, lastSeen, 1000, grace, 60);

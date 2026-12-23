@@ -111,15 +111,20 @@ struct Restored {
     // reports within --offline-after of the start sends nothing, and one that
     // does not is a new offline then.
     bool grace = false;
+    // Rebuilt from a thumbnail: offline until its first report after serve
+    // start, however young the thumbnail (watchSilence).
+    bool untilReport = false;
 };
 Restored restore(const RestoreIn& in);
 
 // The watcher's offline test, in seconds on one clock: silent longer than
 // offlineAfter, counted from serve start instead of the last record while
-// in the grace (until it reports). real: the text gives the real silence,
-// not offlineAfter (it began before serve started).
+// in the grace (until it reports); with untilReport, offline until it
+// reports after serve start. real: the text gives the real silence, not
+// offlineAfter (it began before serve started).
 struct Silence { bool offline = false; bool real = false; };
-Silence watchSilence(int64_t now, int64_t lastSeen, int64_t serveStart, bool grace, int offlineAfter);
+Silence watchSilence(int64_t now, int64_t lastSeen, int64_t serveStart, bool grace, int offlineAfter,
+                     bool untilReport = false);
 
 enum class Say { Nothing, Log, Offline, Online };
 

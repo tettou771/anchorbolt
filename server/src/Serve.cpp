@@ -154,6 +154,7 @@ struct AppState {
     // Restored as online after a restart: its silence counts from serve
     // start (g_serveStart) until it reports (hours::Restored::grace).
     bool     graceFromStart = false;
+    bool     offlineUntilReport = false;            // rebuilt from a thumbnail (hours::Restored)
     hours::Kind hoursSeen = hours::Kind::Unset;     // scheduled hours at the watcher's last pass
     int64_t  lastStopUnix = 0;                      // last clean 'stop' event; persisted
     vector<unsigned char> thumb;                    // newest JPEG (by record time)
@@ -1670,6 +1671,7 @@ void loadKnownAgents(const fs::path& dataDir) {
             st.offlineAnnounced = r.announced;
             st.offlineOutside = r.outside;
             st.graceFromStart = r.grace;
+            st.offlineUntilReport = r.untilReport;
         }
         ifstream tin(latest, ios::binary);
         string data((istreambuf_iterator<char>(tin)), istreambuf_iterator<char>());
@@ -5841,7 +5843,7 @@ int cmdServe(const vector<string>& args) {
                     // then gets --offline-after from serve start to report.
                     hours::Silence sil = hours::watchSilence(steadySec(now), steadySec(st.lastSeen),
                                                              g_serveStart.load(), st.graceFromStart,
-                                                             opt.offlineAfterSec);
+                                                             opt.offlineAfterSec, st.offlineUntilReport);
                     in.offline = sil.offline;
                     in.wasOffline = st.watchOffline;
                     in.outside = st.offlineOutside;
