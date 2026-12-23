@@ -375,7 +375,13 @@ httplib) on one port. It answers:
 - **Read** (for the dashboard): `GET /api/apps`, `/api/thumb/<id>`,
   `/api/image/<id>/<name>`, `/api/history/<id>` (heartbeat series),
   `/api/log/<id>?after=<seq>`, `/api/alert/<id>?after=<seq>`, `/api/tenant`
-  (the serve-wide description).
+  (the serve-wide description). Per app, `/api/apps` also gives
+  `thumbAgeSec`, seconds since the newest thumbnail (a duplicate frame of a
+  static screen counts; absent before the first), and `thumbEverySec`, the
+  median of the last five gaps between thumbnails this serve received
+  (absent until two arrived), so a late thumbnail can be told from a slow
+  `--thumb-interval`. Both use record times on the server's clock (corrected
+  for the venue's) and only the main thumbnail, not the named images.
 - **Command channel** (from venues): `POST /api/v/<id>/control` (the poll that
   fetches commands and returns results) and `POST /api/v/<id>/live` (live
   frames, framed); see the command channel.
@@ -422,7 +428,9 @@ frame-ancestors 'none'`; an image (`image/jpeg`, the one type served) gets
 style-src 'unsafe-inline'; frame-ancestors 'none'`, so that the browser's own
 viewer, which styles itself inline, works when one is opened in a tab of its
 own (a JPEG carries no script or style). Every reply has
-`X-Content-Type-Options: nosniff`. The OAuth pages have their own policy, with
+`X-Content-Type-Options: nosniff`. Every reply under `/api/` and from `/mcp`
+(JSON, text, images, downloads, the live stream, errors) has `Cache-Control:
+no-store`, so no browser or proxy keeps call arguments, logs or tokens. The OAuth pages have their own policy, with
 a nonce (see "Connecting over OAuth"). `scripts/dev/dashboard-smoke.sh` checks the headers and
 clicks through the page in headless Chrome, which must report no violation.
 
@@ -1682,7 +1690,13 @@ approve tool, so an AI cannot approve its own request:
 
 - **Dashboard:** an `approvals N` capsule appears in the header for operators
   whose scope covers the app; the panel lists pending entries with
-  Approve / Deny.
+  Approve / Deny. For a `call`, `GET /api/approvals` and the reply of `POST
+  /api/approvals/decide` include its `args` (as received) while serve still
+  holds them, only for whom may decide it: an operator or admin dashboard
+  session whose scope covers the app (anyone in open mode). Viewers and share
+  links get the entry without them; arguments over 16 KB are left out and
+  `argsBytes` gives their size. MCP replies (`get_approval`, the ticket) and
+  notifications never include them.
 - **Server machine:** `anchorbolt-server approvals list | approve [id] | deny [id]`.
   Ids accept unique prefixes (`approve 3f`); with exactly one pending entry the
   id can be omitted. CLI decisions are written one-file-per-decision under

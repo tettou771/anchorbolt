@@ -119,6 +119,8 @@ struct LogLine {
     string   text;
 };
 
+constexpr size_t kThumbGapsKept = 5;   // AppState::thumbGaps
+
 struct AppState {
     Json     health;                                // newest heartbeat payload (by record time)
     int64_t  healthMs = 0;                          // its record time (unix ms)
@@ -146,6 +148,11 @@ struct AppState {
     vector<unsigned char> thumb;                    // newest JPEG (by record time)
     int64_t  thumbMs = 0;                           // its record time (unix ms)
     uint64_t thumbSeq = 0;                          // bumped per change (cache busting)
+    // The venue's thumbnail interval as seen here: the gaps (ms) between the
+    // newest thumbnails received this session, newest last, at most
+    // kThumbGapsKept; thumbSessMs is the time of the last one (0 = none yet).
+    deque<int64_t> thumbGaps;
+    int64_t  thumbSessMs = 0;
     map<string, ImageSlot> images;                  // custom statusImage uploads
     deque<LogLine> logs;                            // ring buffer, newest last
     uint64_t nextLogSeq = 1;
@@ -1351,7 +1358,14 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
                     st.remoteDesktopMs = d.t;
                 }
             } else if (r.kind == "thumb") {
+                // A duplicate frame (a static screen, not stored again) counts
+                // as received too: it moves thumbMs and adds a gap.
                 if (d.t >= st.thumbMs) {
+                    if (st.thumbSessMs > 0 && d.t > st.thumbSessMs) {
+                        st.thumbGaps.push_back(d.t - st.thumbSessMs);
+                        if (st.thumbGaps.size() > kThumbGapsKept) st.thumbGaps.pop_front();
+                    }
+                    st.thumbSessMs = d.t;
                     if (st.thumb.size() != r.size || memcmp(st.thumb.data(), b, r.size) != 0) {
                         st.thumb.assign(b, b + r.size);
                         ++st.thumbSeq;
@@ -2906,6 +2920,21 @@ Json approvalJson(const string& id, const Approval& a) {
     return e;
 }
 
+// The entry as shown to someone who may decide it (the dashboard's
+// GET /api/approvals and /api/approvals/decide only): approvalJson plus the
+// call's arguments while memory still holds them, so the approver sees what
+// they approve. Over kApprovalArgsShowBytes only their size (argsBytes). MCP
+// replies and notifications keep approvalJson.
+constexpr size_t kApprovalArgsShowBytes = 16 * 1024;
+Json approvalJsonForDecider(const string& id, const Approval& a) {
+    Json e = approvalJson(id, a);
+    if (a.action != "call" || a.args.is_null()) return e;
+    size_t bytes = dumpSafeS(a.args).size();
+    if (bytes > kApprovalArgsShowBytes) e["argsBytes"] = bytes;
+    else e["args"] = a.args;
+    return e;
+}
+
 // Queue a mutating call and give a human a short window to decide before the
 // MCP call returns: many approvals happen within seconds of the request when
 // someone is at the dashboard. Undecided after ~20s -> a pending ticket the
@@ -3595,7 +3624,8 @@ int cmdServe(const vector<string>& args) {
     // Which connections stay open: live frames, the dashboard's live poll and
     // its live-view input, and control polls in a fast phase (that handler
     // decides). Every other reply says Connection: close. httplib already
-    // closes after an error reply. Also the headers every reply carries.
+    // closes after an error reply. Also the headers every reply carries, and
+    // Cache-Control: no-store on /api/ and /mcp.
     svr.set_post_routing_handler([](const httplib::Request& req, httplib::Response& res) {
         if (!res.has_header("Connection")) {
             bool keep = false;
@@ -3625,6 +3655,11 @@ int cmdServe(const vector<string>& args) {
         // nothing until it is named here (SVG must never be: it is a
         // document with styles of its own).
         if (!res.has_header("X-Content-Type-Options")) res.set_header("X-Content-Type-Options", "nosniff");
+        // API and MCP replies carry call arguments and results, logs,
+        // screenshots and tokens: no browser or proxy keeps a copy. A route
+        // that sets its own Cache-Control keeps it.
+        if ((req.path.rfind("/api/", 0) == 0 || req.path == "/mcp") && !res.has_header("Cache-Control"))
+            res.set_header("Cache-Control", "no-store");
         if (!res.has_header("Content-Security-Policy")) {
             bool image = res.get_header_value("Content-Type") == "image/jpeg";
             res.set_header("Content-Security-Policy",
@@ -3955,10 +3990,15 @@ int cmdServe(const vector<string>& args) {
 
     // Approvals: pending + recently decided mutating calls. Any logged-in role
     // may look (the dashboard badge), scope-filtered like everything else.
-    svr.Get("/api/approvals", [dataDir, requireRole, currentOp](const httplib::Request& req, httplib::Response& res) {
+    // A call's arguments only for whom /api/approvals/decide admits: an
+    // operator+ dashboard session (the list is in their scope already), or
+    // anyone in open mode. Viewers and share links get the entry without them.
+    svr.Get("/api/approvals", [dataDir, requireRole, currentOp, cookieToken](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         auto op = currentOp(req);
         string d = dataDir.string();
+        bool decider = !token::operatorsEnabled(d) ||
+                       (op && token::roleRank(op->role) >= 2 && cookieToken(req).rfind("os-", 0) == 0);
         int64_t now = time(nullptr);
         Json list = Json::array();
         lock_guard<mutex> lock(g_approvalsMutex);
@@ -3966,9 +4006,9 @@ int cmdServe(const vector<string>& args) {
             if (op && !token::inScope(*op, a.app, token::groupOf(d, a.app))) continue;
             // decided entries linger 10 min for context, then drop off the list
             if (a.status != "pending" && now - a.created > 600) continue;
-            list.push_back(approvalJson(id, a));
+            list.push_back(decider ? approvalJsonForDecider(id, a) : approvalJson(id, a));
         }
-        res.set_content(list.dump(), "application/json");
+        res.set_content(dumpSafeS(list), "application/json");
     });
 
     // Human decision from the dashboard: operator+ whose scope covers the app.
@@ -3998,9 +4038,9 @@ int cmdServe(const vector<string>& args) {
         {
             lock_guard<mutex> lock(g_approvalsMutex);
             auto it = g_approvals.find(id);
-            if (it != g_approvals.end()) out["approval"] = approvalJson(id, it->second);
+            if (it != g_approvals.end()) out["approval"] = approvalJsonForDecider(id, it->second);
         }
-        res.set_content(out.dump(), "application/json");
+        res.set_content(dumpSafeS(out), "application/json");
     });
 
     // Notify sinks (settings "Notify" tab): the raw sinks.json array. Admin
@@ -4846,6 +4886,7 @@ int cmdServe(const vector<string>& args) {
         Json descs = token::descriptions(d);
         Json list = Json::array();
         auto now = chrono::steady_clock::now();
+        int64_t nowMs = nowUnixMs();
         lock_guard<mutex> lock(g_appsMutex);
         for (auto& [id, st] : g_apps) {
             string group = (groups.contains(id) && groups[id].is_string())
@@ -4872,6 +4913,18 @@ int cmdServe(const vector<string>& args) {
                             {"health", st.health},
                             // venue clock minus ours, only when it is off by 30 s or more
                             {"clockSkewSec", abs(st.clockSkewSec) >= 30 ? st.clockSkewSec : 0}});
+            // Thumbnail timing, for telling a late frame from a slow interval:
+            // age of the newest thumbnail (record times are on our clock,
+            // ingest corrects the venue's; a duplicate frame counts), and the
+            // median of the last gaps between thumbnails this session.
+            if (st.thumbMs > 0)
+                list.back()["thumbAgeSec"] = max<int64_t>(0, nowMs - st.thumbMs) / 1000.0;
+            if (!st.thumbGaps.empty()) {
+                vector<int64_t> g(st.thumbGaps.begin(), st.thumbGaps.end());
+                sort(g.begin(), g.end());
+                size_t n = g.size();
+                list.back()["thumbEverySec"] = (n % 2 ? g[n / 2] : (g[n / 2 - 1] + g[n / 2]) / 2) / 1000.0;
+            }
             if (descs.contains(id)) list.back()["description"] = descs[id];
             if (g_rdLinks) list.back()["remoteDesktop"] = st.remoteDesktop;
             // Records of kinds this server does not know (the dashboard
