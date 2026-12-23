@@ -3185,7 +3185,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
             }
             hours::State hs = appHours(id, schedules, wallNow);
             e["hours"] = hours::kindName(hs.kind);
-            if (hs.next) e["nextFrom"] = hours::nextFromJson(*hs.next);
+            if (hs.next) e["nextFrom"] = hours::momentJson(*hs.next);
             list.push_back(e);
         }
         return mcpJson(list);
@@ -4956,8 +4956,8 @@ int cmdServe(const vector<string>& args) {
                 hours::State hs = appHours(id, schedules, wallNow);
                 if (schedules.contains(id)) e["scheduledHours"] = schedules[id];
                 e["hours"] = hours::kindName(hs.kind);
-                if (hs.kind == hours::Kind::In) e["hoursUntil"] = hs.until;
-                if (hs.next) e["nextFrom"] = hours::nextFromJson(*hs.next);
+                if (hs.until) e["hoursUntil"] = hours::momentJson(*hs.until);
+                if (hs.next) e["nextFrom"] = hours::momentJson(*hs.next);
                 if (st.notifiedOffline) {
                     e["offlineSince"] = st.lastSeenUnix;
                     // the watcher's test for a clean stop before the silence

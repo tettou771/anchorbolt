@@ -29,8 +29,6 @@ namespace {
 const char* const kByWeekday[7] = {"sun", "mon", "tue", "wed", "thu", "fri", "sat"};
 const char* const kWeek[7] = {"mon", "tue", "wed", "thu", "fri", "sat", "sun"};
 
-const char* const kEndAfterStart = "End must be after start. Midnight is 24:00.";
-
 // "HH:MM" (two digits each) -> minutes of the day, 0..1440 (24:00 only as
 // exactly that); -1 when malformed.
 int parseTime(const Json& v) {
@@ -49,6 +47,11 @@ string formatTime(int minutes) {
     char buf[16];
     snprintf(buf, sizeof buf, "%02d:%02d", minutes / 60, minutes % 60);
     return buf;
+}
+
+// A value as the reason quotes it: the string itself, else its JSON.
+string quoted(const Json& v) {
+    return v.is_string() ? "\"" + v.get<string>() + "\"" : v.dump();
 }
 
 #if AB_HAVE_TZDB
@@ -72,13 +75,44 @@ bool zoneLoads(const string& name) {
 }
 
 #if AB_HAVE_TZDB
-// One day's range out of a normalised week: false when the day is off.
-bool dayRange(const Json& week, const char* key, int& from, int& to) {
+// One day's range out of a normalised week, as minutes from the local
+// midnight that starts that day: end in (start, start + 1440]. false when
+// the day is off. to > from ends the same day; to < from ends the next day
+// at to; to == from is exactly 24 hours.
+bool dayRange(const Json& week, const char* key, int& start, int& end) {
     auto it = week.find(key);
     if (it == week.end() || !it->is_object()) return false;
-    from = parseTime(it->value("from", Json()));
-    to = parseTime(it->value("to", Json()));
-    return from >= 0 && to > from;
+    int from = parseTime(it->value("from", Json()));
+    int to = parseTime(it->value("to", Json()));
+    if (from < 0 || from >= 1440 || to < 0) return false;
+    start = from;
+    end = to > from ? to : to + 1440;
+    return true;
+}
+
+// The instant of a wall-clock time in the zone, never throwing: a time the
+// DST change skips is the moment the clock jumps past it; a time that
+// happens twice is its first occurrence still after `now` (else the first).
+chrono::sys_seconds resolve(const chrono::time_zone* tz, chrono::local_seconds lt,
+                            chrono::sys_seconds now) {
+    using namespace chrono;
+    local_info info = tz->get_info(lt);
+    if (info.result == local_info::nonexistent) return info.first.end;
+    sys_seconds at = sys_seconds((lt - info.first.offset).time_since_epoch());
+    if (info.result == local_info::ambiguous && at <= now)
+        at = sys_seconds((lt - info.second.offset).time_since_epoch());
+    return at;
+}
+
+// A wall-clock time in the zone as a Moment ("today" against `today`).
+Moment moment(const chrono::time_zone* tz, chrono::local_seconds lt, chrono::local_days today,
+              chrono::sys_seconds now) {
+    using namespace chrono;
+    local_days d = floor<days>(lt);
+    int min = (int)floor<minutes>(lt - d).count();
+    sys_seconds at = resolve(tz, lt, now);
+    return Moment{(int64_t)at.time_since_epoch().count(), kByWeekday[weekday(d).c_encoding()],
+                  formatTime(min), d == today};
 }
 #endif
 
@@ -117,11 +151,15 @@ string validate(const Json& in, Json& out) {
         }
         if (!it->contains("from") || !it->contains("to"))
             return string(d) + " needs both from and to";
-        int from = parseTime((*it)["from"]);
-        int to = parseTime((*it)["to"]);
-        if (from < 0) return string(d) + " from: use HH:MM, two digits each (e.g. 09:05)";
-        if (to < 0) return string(d) + " to: use HH:MM, two digits each (e.g. 19:30)";
-        if (from >= 1440 || to <= from) return kEndAfterStart;
+        const Json& fromV = (*it)["from"];
+        const Json& toV = (*it)["to"];
+        int from = parseTime(fromV);
+        int to = parseTime(toV);
+        if (from < 0) return string(d) + " from: invalid time " + quoted(fromV) + " (HH:MM, 00:00 to 23:59)";
+        if (from == 1440) return string(d) + " from: invalid time \"24:00\" (a start is 00:00 to 23:59)";
+        if (to < 0) return string(d) + " to: invalid time " + quoted(toV) + " (HH:MM, 00:00 to 24:00)";
+        // to 00:00 is the end of the start day, the same instant as 24:00.
+        if (to == 0) to = 1440;
         normWeek[d] = Json{{"from", formatTime(from)}, {"to", formatTime(to)}};
     }
     // The zone last: a malformed week is reported even with a wrong zone.
@@ -153,38 +191,50 @@ State stateAt(const Json& stored, chrono::system_clock::time_point t) {
         sys_seconds now = floor<seconds>(t);
         local_seconds lt = tz->to_local(now);
         local_days today = floor<days>(lt);
-        int nowMin = (int)floor<minutes>(lt - today).count();
-        int from = 0, to = 0;
-        const char* todayKey = kByWeekday[weekday(today).c_encoding()];
-        // Local clock time decides: on a DST day the hour that is skipped
-        // simply never comes, the repeated one counts twice.
-        if (dayRange(week, todayKey, from, to) && nowMin >= from && nowMin < to) {
+        // Ranges are compared on the zone's wall clock, from the local date
+        // they start on: on a DST day the skipped hour never comes and the
+        // repeated one counts twice. A range belongs to the day it starts
+        // on, so yesterday's may still run (it crosses midnight).
+        auto rangeOf = [&](int d, local_seconds& from, local_seconds& to) {
+            local_days day = today + days(d);
+            int a = 0, b = 0;
+            if (!dayRange(week, kByWeekday[weekday(day).c_encoding()], a, b)) return false;
+            from = local_seconds(day) + minutes(a);
+            to = local_seconds(day) + minutes(b);
+            return true;
+        };
+        local_seconds from, to, end{};
+        bool in = false;
+        for (int d : {-1, 0}) {
+            if (rangeOf(d, from, to) && from <= lt && lt < to) {
+                if (!in || to > end) end = to;
+                in = true;
+            }
+        }
+        if (in) {
+            // Until: the latest end of the ranges covering now, carried on
+            // through ranges that start by then (touching or overlapping).
+            for (bool grew = true; grew;) {
+                grew = false;
+                for (int d = 0; d <= 8; ++d) {
+                    if (rangeOf(d, from, to) && from <= end && to > end) {
+                        end = to;
+                        grew = true;
+                    }
+                }
+            }
             s.kind = Kind::In;
-            s.until = formatTime(to);
+            s.until = moment(tz, end, today, now);
             return s;
         }
         s.kind = Kind::Out;
         // Next start: later today, then the following 7 days (the same
         // weekday a week on included).
         for (int d = 0; d <= 7; ++d) {
-            local_days day = today + days(d);
-            const char* key = kByWeekday[weekday(day).c_encoding()];
-            if (!dayRange(week, key, from, to)) continue;
-            if (d == 0 && nowMin >= from) continue;   // today's start has passed
-            local_seconds start = local_seconds(day) + minutes(from);
-            // A start the DST change skips begins when the clock jumps past
-            // it; a repeated one at its first occurrence still ahead.
-            local_info info = tz->get_info(start);
-            sys_seconds at;
-            if (info.result == local_info::nonexistent) {
-                at = info.first.end;
-            } else {
-                at = sys_seconds((start - info.first.offset).time_since_epoch());
-                if (info.result == local_info::ambiguous && at <= now)
-                    at = sys_seconds((start - info.second.offset).time_since_epoch());
-            }
-            if (at <= now) continue;
-            s.next = NextFrom{(int64_t)at.time_since_epoch().count(), key, formatTime(from), d == 0};
+            if (!rangeOf(d, from, to) || from <= lt) continue;
+            Moment m = moment(tz, from, today, now);
+            if (m.unixSec <= now.time_since_epoch().count()) continue;
+            s.next = m;
             break;
         }
     } catch (const exception& e) {
@@ -205,8 +255,8 @@ const char* kindName(Kind k) {
     }
 }
 
-Json nextFromJson(const NextFrom& n) {
-    return Json{{"unix", n.unixSec}, {"day", n.day}, {"time", n.time}, {"today", n.today}};
+Json momentJson(const Moment& m) {
+    return Json{{"unix", m.unixSec}, {"day", m.day}, {"time", m.time}, {"today", m.today}};
 }
 
 // --- selftest ---------------------------------------------------------------
@@ -237,8 +287,8 @@ int64_t unixOf(chrono::system_clock::time_point t) {
 
 string describe(const State& s) {
     string r = kindName(s.kind);
-    if (s.kind == Kind::In) r += " until " + s.until;
-    if (s.next) r += " next " + nextFromJson(*s.next).dump();
+    if (s.until) r += " until " + momentJson(*s.until).dump();
+    if (s.next) r += " next " + momentJson(*s.next).dump();
     if (!s.problem.empty()) r += " problem: " + s.problem;
     return r;
 }
@@ -267,7 +317,6 @@ int cmdSelftest(const vector<string>& args) {
     auto withDay = [&](const char* key, Json v) {
         return Json{{"tz", "Asia/Tokyo"}, {"week", Json{{key, v}}}};
     };
-    const string kEnd = kEndAfterStart;
 
     // --- validation
     rejects("a string", Json("x"));
@@ -284,18 +333,18 @@ int cmdSelftest(const vector<string>& args) {
     rejects("a day that is an array", withDay("mon", Json::array()));
     rejects("a day without to", withDay("mon", Json{{"from", "09:00"}}));
     rejects("a day with an extra key", withDay("mon", Json{{"from", "09:00"}, {"to", "10:00"}, {"x", 1}}));
-    rejects("from 9:05", withDay("mon", day("9:05", "10:00")));
+    rejects("from 9:05", withDay("mon", day("9:05", "10:00")),
+            "mon from: invalid time \"9:05\" (HH:MM, 00:00 to 23:59)");
     rejects("from 09:5", withDay("mon", day("09:5", "10:00")));
     rejects("from 09:60", withDay("mon", day("09:60", "10:00")));
-    rejects("from 25:00", withDay("mon", day("25:00", "26:00")));
+    rejects("from 25:00", withDay("mon", day("25:00", "10:00")),
+            "mon from: invalid time \"25:00\" (HH:MM, 00:00 to 23:59)");
     rejects("from 09-05", withDay("mon", day("09-05", "10:00")));
     rejects("a number as from", withDay("mon", Json{{"from", 905}, {"to", "10:00"}}));
+    rejects("from 24:00", withDay("mon", day("24:00", "02:00")));
     rejects("to 24:01", withDay("mon", day("09:00", "24:01")));
-    rejects("to 24:30", withDay("mon", day("09:00", "24:30")));
-    rejects("from 24:00", withDay("mon", day("24:00", "24:00")), kEnd);
-    rejects("to 00:00", withDay("mon", day("22:00", "00:00")), kEnd);
-    rejects("to equal to from", withDay("mon", day("10:00", "10:00")), kEnd);
-    rejects("to before from (across midnight)", withDay("mon", day("22:00", "02:00")), kEnd);
+    rejects("to 24:30", withDay("mon", day("09:00", "24:30")),
+            "mon to: invalid time \"24:30\" (HH:MM, 00:00 to 24:00)");
 #if AB_HAVE_TZDB   // without a zone database every zone is unknown
     {
         Json out = accepts("missing days", withDay("tue", day("09:05", "19:30")));
@@ -309,36 +358,89 @@ int cmdSelftest(const vector<string>& args) {
     accepts("00:00 to 24:00", withDay("sun", day("00:00", "24:00")));
     accepts("23:59 to 24:00", withDay("sun", day("23:59", "24:00")));
     accepts("explicit nulls", Json{{"tz", "Europe/Rome"}, {"week", Json{{"mon", nullptr}}}});
+    accepts("across midnight (22:00 to 02:00)", withDay("mon", day("22:00", "02:00")));
+    accepts("to equal to from (24 hours)", withDay("mon", day("10:00", "10:00")));
+    {
+        Json out = accepts("to 00:00", withDay("mon", day("22:00", "00:00")));
+        c.expect(out["week"]["mon"] == day("22:00", "24:00"), "to 00:00 is stored as 24:00", out.dump());
+        out = accepts("00:00 to 00:00", withDay("mon", day("00:00", "00:00")));
+        c.expect(out["week"]["mon"] == day("00:00", "24:00"), "00:00 to 00:00 is stored as the whole day",
+                 out.dump());
+    }
 
     auto at = [&](const string& what, const Json& stored, chrono::system_clock::time_point t,
                   const string& want) {
         string got = describe(stateAt(stored, t));
         c.expect(got == want, what + " -> " + want, got);
     };
-    auto nextJ = [](int64_t sec, const char* d, const char* tm, bool today) {
-        return nextFromJson(NextFrom{sec, d, tm, today}).dump();
+    auto mj = [](int64_t sec, const char* d, const char* tm, bool today) {
+        return momentJson(Moment{sec, d, tm, today}).dump();
+    };
+    auto inUntil = [&](int64_t sec, const char* d, const char* tm, bool today) {
+        return "in until " + mj(sec, d, tm, today);
+    };
+    auto outNext = [&](int64_t sec, const char* d, const char* tm, bool today) {
+        return "out next " + mj(sec, d, tm, today);
     };
 
     // --- in / out at the boundaries (Asia/Tokyo is UTC+9, no DST)
     // 2026-12-28 is a Monday.
     Json mon = withDay("mon", day("09:05", "19:30"));
     int64_t mon0905 = unixOf(utc(2026, 12, 28, 0, 5));
+    int64_t mon1930 = unixOf(utc(2026, 12, 28, 10, 30));
     at("unset (null)", Json(), utc(2026, 12, 28, 3, 0), "unset");
-    at("one second before from", mon, utc(2026, 12, 28, 0, 4, 59),
-       "out next " + nextJ(mon0905, "mon", "09:05", true));
-    at("from is inclusive", mon, utc(2026, 12, 28, 0, 5), "in until 19:30");
-    at("one second before to", mon, utc(2026, 12, 28, 10, 29, 59), "in until 19:30");
+    at("one second before from", mon, utc(2026, 12, 28, 0, 4, 59), outNext(mon0905, "mon", "09:05", true));
+    at("from is inclusive", mon, utc(2026, 12, 28, 0, 5), inUntil(mon1930, "mon", "19:30", true));
+    at("one second before to", mon, utc(2026, 12, 28, 10, 29, 59), inUntil(mon1930, "mon", "19:30", true));
     at("to is exclusive; next start a week on", mon, utc(2026, 12, 28, 10, 30),
-       "out next " + nextJ(mon0905 + 7 * 86400, "mon", "09:05", false));
+       outNext(mon0905 + 7 * 86400, "mon", "09:05", false));
     at("week wrap: Sunday evening -> Monday", mon, utc(2026, 12, 27, 11, 0),
-       "out next " + nextJ(mon0905, "mon", "09:05", false));
-    // Back to back: Monday 18:00-24:00, Tuesday 00:00-02:00.
+       outNext(mon0905, "mon", "09:05", false));
+    // Back to back: Monday 18:00-24:00, Tuesday 00:00-02:00 -> one stretch.
     Json b2b = Json{{"tz", "Asia/Tokyo"},
                     {"week", Json{{"mon", day("18:00", "24:00")}, {"tue", day("00:00", "02:00")}}}};
-    at("24:00: last second of the day", b2b, utc(2026, 12, 28, 14, 59, 59), "in until 24:00");
-    at("24:00 -> 00:00 the next day", b2b, utc(2026, 12, 28, 15, 0), "in until 02:00");
+    int64_t tue0200 = unixOf(utc(2026, 12, 28, 17, 0));
+    at("24:00 followed by 00:00: until the end of both", b2b, utc(2026, 12, 28, 14, 59, 59),
+       inUntil(tue0200, "tue", "02:00", false));
+    at("24:00 -> 00:00 the next day", b2b, utc(2026, 12, 28, 15, 0), inUntil(tue0200, "tue", "02:00", true));
     at("after the back-to-back pair", b2b, utc(2026, 12, 28, 17, 0),
-       "out next " + nextJ(unixOf(utc(2027, 1, 4, 9, 0)), "mon", "18:00", false));
+       outNext(unixOf(utc(2027, 1, 4, 9, 0)), "mon", "18:00", false));
+    {   // 24:00 alone: the end is the next day's 00:00
+        Json m24 = withDay("mon", day("18:00", "24:00"));
+        at("until 24:00 is the next day at 00:00", m24, utc(2026, 12, 28, 10, 0),
+           inUntil(unixOf(utc(2026, 12, 28, 15, 0)), "tue", "00:00", false));
+    }
+    // Across midnight: Monday 22:00 to 05:00 (Tuesday).
+    Json night = withDay("mon", day("22:00", "05:00"));
+    int64_t tue0500 = unixOf(utc(2026, 12, 28, 20, 0));
+    at("across midnight: before the start", night, utc(2026, 12, 28, 12, 59, 59),
+       outNext(unixOf(utc(2026, 12, 28, 13, 0)), "mon", "22:00", true));
+    at("across midnight: in before midnight", night, utc(2026, 12, 28, 13, 0),
+       inUntil(tue0500, "tue", "05:00", false));
+    at("across midnight: in after midnight (yesterday's range)", night, utc(2026, 12, 28, 19, 59, 59),
+       inUntil(tue0500, "tue", "05:00", true));
+    at("across midnight: out at the end, the next day", night, utc(2026, 12, 28, 20, 0),
+       outNext(unixOf(utc(2027, 1, 4, 13, 0)), "mon", "22:00", false));
+    at("across midnight, week wrap: Sunday 22:00-05:00 seen on Monday 03:00",
+       withDay("sun", day("22:00", "05:00")), utc(2026, 12, 27, 18, 0),
+       inUntil(unixOf(utc(2026, 12, 27, 20, 0)), "mon", "05:00", true));
+    // to == from: Wednesday 09:00 for 24 hours (2026-12-30 is a Wednesday).
+    Json day24 = withDay("wed", day("09:00", "09:00"));
+    at("24 hours: in at the start", day24, utc(2026, 12, 30, 0, 0),
+       inUntil(unixOf(utc(2026, 12, 31, 0, 0)), "thu", "09:00", false));
+    at("24 hours: in until the same time the next day", day24, utc(2026, 12, 30, 23, 59, 59),
+       inUntil(unixOf(utc(2026, 12, 31, 0, 0)), "thu", "09:00", true));
+    at("24 hours: out after them", day24, utc(2026, 12, 31, 0, 0),
+       outNext(unixOf(utc(2027, 1, 6, 0, 0)), "wed", "09:00", false));
+    // Overlapping neighbours: Monday 20:00-04:00 and Tuesday 02:00-06:00.
+    Json overlap = Json{{"tz", "Asia/Tokyo"},
+                        {"week", Json{{"mon", day("20:00", "04:00")}, {"tue", day("02:00", "06:00")}}}};
+    int64_t tue0600 = unixOf(utc(2026, 12, 28, 21, 0));
+    at("overlap: in Monday's range, until the end of Tuesday's", overlap, utc(2026, 12, 28, 12, 0),
+       inUntil(tue0600, "tue", "06:00", false));
+    at("overlap: covered by both, the latest end", overlap, utc(2026, 12, 28, 18, 0),
+       inUntil(tue0600, "tue", "06:00", true));
+    at("overlap: only Tuesday's", overlap, utc(2026, 12, 28, 20, 0), inUntil(tue0600, "tue", "06:00", true));
     at("an all-null week: out, no next start", Json{{"tz", "UTC"}, {"week", Json::object()}},
        utc(2026, 12, 28, 3, 0), "out");
     at("unknown zone at run time: unset", Json{{"tz", "Nowhere/City"}, {"week", Json::object()}},
@@ -348,24 +450,44 @@ int cmdSelftest(const vector<string>& args) {
     // CEST at 01:00 UTC; 02:30 does not exist that day.
     Json spring = Json{{"tz", "Europe/Rome"}, {"week", Json{{"sun", day("02:30", "05:00")}}}};
     int64_t jump = unixOf(utc(2026, 3, 29, 1, 0));
-    at("spring: before the skipped start", spring, utc(2026, 3, 29, 0, 30),
-       "out next " + nextJ(jump, "sun", "02:30", true));
+    int64_t sun0500 = unixOf(utc(2026, 3, 29, 3, 0));
+    at("spring: before the skipped start", spring, utc(2026, 3, 29, 0, 30), outNext(jump, "sun", "02:30", true));
     at("spring: one second before the jump", spring, utc(2026, 3, 29, 0, 59, 59),
-       "out next " + nextJ(jump, "sun", "02:30", true));
-    at("spring: in from the jump (03:00 CEST)", spring, utc(2026, 3, 29, 1, 0), "in until 05:00");
+       outNext(jump, "sun", "02:30", true));
+    at("spring: in from the jump (03:00 CEST)", spring, utc(2026, 3, 29, 1, 0),
+       inUntil(sun0500, "sun", "05:00", true));
     at("spring: to in CEST (05:00 = 03:00 UTC)", spring, utc(2026, 3, 29, 3, 0),
-       "out next " + nextJ(unixOf(utc(2026, 4, 5, 0, 30)), "sun", "02:30", false));
+       outNext(unixOf(utc(2026, 4, 5, 0, 30)), "sun", "02:30", false));
+    // Across midnight over the spring change: Saturday 22:00 CET to Sunday 04:00 CEST.
+    Json springNight = Json{{"tz", "Europe/Rome"}, {"week", Json{{"sat", day("22:00", "04:00")}}}};
+    at("spring, across midnight: in on Saturday", springNight, utc(2026, 3, 28, 21, 0),
+       inUntil(unixOf(utc(2026, 3, 29, 2, 0)), "sun", "04:00", false));
+    at("spring, across midnight: in after the jump", springNight, utc(2026, 3, 29, 1, 30),
+       inUntil(unixOf(utc(2026, 3, 29, 2, 0)), "sun", "04:00", true));
+    at("spring, across midnight: out at 04:00 CEST", springNight, utc(2026, 3, 29, 2, 0),
+       outNext(unixOf(utc(2026, 4, 4, 20, 0)), "sat", "22:00", false));
     // Autumn: 2026-10-25 (Sunday) 03:00 CEST -> 02:00 CET at 01:00 UTC;
     // 02:30 happens twice (00:30 and 01:30 UTC).
     Json autumn = Json{{"tz", "Europe/Rome"}, {"week", Json{{"sun", day("02:30", "04:00")}}}};
+    int64_t sun0400 = unixOf(utc(2026, 10, 25, 3, 0));
     at("autumn: start at its first occurrence", autumn, utc(2026, 10, 25, 0, 0),
-       "out next " + nextJ(unixOf(utc(2026, 10, 25, 0, 30)), "sun", "02:30", true));
-    at("autumn: in at the first 02:30", autumn, utc(2026, 10, 25, 0, 30), "in until 04:00");
+       outNext(unixOf(utc(2026, 10, 25, 0, 30)), "sun", "02:30", true));
+    at("autumn: in at the first 02:30", autumn, utc(2026, 10, 25, 0, 30), inUntil(sun0400, "sun", "04:00", true));
     at("autumn: the repeated 02:15 CET is before from again", autumn, utc(2026, 10, 25, 1, 15),
-       "out next " + nextJ(unixOf(utc(2026, 10, 25, 1, 30)), "sun", "02:30", true));
-    at("autumn: to in CET (04:00 = 03:00 UTC)", autumn, utc(2026, 10, 25, 2, 59, 59), "in until 04:00");
+       outNext(unixOf(utc(2026, 10, 25, 1, 30)), "sun", "02:30", true));
+    at("autumn: to in CET (04:00 = 03:00 UTC)", autumn, utc(2026, 10, 25, 2, 59, 59),
+       inUntil(sun0400, "sun", "04:00", true));
     at("autumn: out at 04:00 CET", autumn, utc(2026, 10, 25, 3, 0),
-       "out next " + nextJ(unixOf(utc(2026, 11, 1, 1, 30)), "sun", "02:30", false));
+       outNext(unixOf(utc(2026, 11, 1, 1, 30)), "sun", "02:30", false));
+    // Across midnight over the autumn change: Saturday 22:00 CEST to Sunday 03:00 CET.
+    Json autumnNight = Json{{"tz", "Europe/Rome"}, {"week", Json{{"sat", day("22:00", "03:00")}}}};
+    int64_t sun0300 = unixOf(utc(2026, 10, 25, 2, 0));
+    at("autumn, across midnight: in during the first 02:30", autumnNight, utc(2026, 10, 25, 0, 30),
+       inUntil(sun0300, "sun", "03:00", true));
+    at("autumn, across midnight: in during the repeated 02:30", autumnNight, utc(2026, 10, 25, 1, 30),
+       inUntil(sun0300, "sun", "03:00", true));
+    at("autumn, across midnight: out at 03:00 CET", autumnNight, utc(2026, 10, 25, 2, 0),
+       outNext(unixOf(utc(2026, 10, 31, 21, 0)), "sat", "22:00", false));
 #else
     cout << "hours-selftest: no time zone database in this build; zone cases skipped" << endl;
 #endif
