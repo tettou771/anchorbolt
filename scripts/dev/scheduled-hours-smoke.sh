@@ -12,7 +12,11 @@
 #      saved, read back and "in"; list_apps carries hours
 #   c. notifications:
 #      c0 serve down longer than --offline-after while the venue keeps
-#         running -> nothing at all once serve is back
+#         running -> nothing at all once serve is back, and /api/apps never
+#         shows the app offline
+#      c0b the venue gone while serve is down, never back -> shown offline
+#         only after the grace, on the pass that sends the notification;
+#         ageSec gives the real silence meanwhile
 #      c1 in hours, offline after a clean stop -> announced; online after it;
 #         offlineSince / offlineCause "stop" while offline
 #      c2 unset, after a clean stop -> quiet (today's rule), also when serve
@@ -36,7 +40,7 @@
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
 # ports 18320-18324 (PORT, MCP_PORT, HOOK_PORT=<n> pick others). Needs
-# python3, curl, jq. Takes about seven minutes.
+# python3, curl, jq. Takes about eight minutes.
 set -u
 
 BIN=${1:-}
@@ -174,13 +178,22 @@ start_serve() {
     exit 1
 }
 stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
-# Restart serve and wait for the watcher's first pass: it marks the app
-# offline (the app is offline whenever this is called).
+# Restart serve and wait for the watcher's first pass (its log line: /api/apps
+# shows the restored state before it already). The app is offline whenever
+# this is called, so /api/apps shows it offline from the start.
+FIRST_PASS_RE='offline watcher: first pass done'
 restart_serve() {
+    local n; n=$(grep -c "$FIRST_PASS_RE" "$T/serve.log")
     stop_serve
     start_serve
     login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
-    wait_app '.offline' || log "restart_serve: the first watcher pass did not show up"
+    local ok=
+    for _ in $(seq 40); do
+        [ "$(grep -c "$FIRST_PASS_RE" "$T/serve.log")" -gt "$n" ] && { ok=1; break; }
+        sleep 0.5
+    done
+    [ -n "$ok" ] || log "restart_serve: the first watcher pass did not show up"
+    wait_app '.offline' || log "restart_serve: the app is not shown offline"
 }
 
 start_venue() {
@@ -330,10 +343,52 @@ stop_serve
 sleep $((OFFLINE_AFTER * 2))
 start_serve
 login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
-wait_app '.offline | not'
-sleep 12            # a watcher pass after the grace from serve start
+# Poll from right after the start until a watcher pass after the grace (12 s):
+# never shown offline. (The venue usually reports before the first poll; c0b
+# checks that ageSec gives the real silence meanwhile.)
+SHOWN=; MAXAGE=0
+END=$(( $(date +%s) + 12 ))
+while [ "$(date +%s)" -lt "$END" ]; do
+    A=$(app_json)
+    SHOWN="$SHOWN$(jq -r 'if .offline then 1 else 0 end' <<<"$A")"
+    MAXAGE=$(jq -r --argjson m "$MAXAGE" '[.ageSec, $m] | max | floor' <<<"$A")
+    sleep 0.3
+done
+log "  c0: offline per poll $SHOWN, largest ageSec $MAXAGE"
+check "c0. /api/apps never shows the app offline after the restart" [ "${SHOWN//0/}" = "" ]
 check "c0. no notification at all, app online" \
     eval '[ "$(notified "$OFF_RE|$ON_RE")" = 0 ] && [ "$(app_json | jq -r .offline)" = false ]'
+
+log "c0b. venue gone while serve is down: shown offline after the grace, with the notification"
+: > "$T/notify.jsonl"
+stop_serve
+kill_venue_hard
+sleep $((OFFLINE_AFTER * 2))
+T0=$(date +%s%3N)
+start_serve
+login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
+# Times (ms since the start) when /api/apps first shows it offline and when the
+# notification first is there; polled every 0.3 s for up to 25 s.
+T_SHOWN=; T_NOTE=; FIRSTAGE=
+END=$(( $(date +%s) + 25 ))
+while [ "$(date +%s)" -lt "$END" ] && { [ -z "$T_SHOWN" ] || [ -z "$T_NOTE" ]; }; do
+    A=$(app_json)
+    NOTE=$(notified "$OFF_RE")
+    EL=$(( $(date +%s%3N) - T0 ))
+    [ -n "$FIRSTAGE" ] || FIRSTAGE=$(jq -r '.ageSec | floor' <<<"$A")
+    [ -z "$T_SHOWN" ] && [ "$(jq -r .offline <<<"$A")" = true ] && T_SHOWN=$EL
+    [ -z "$T_NOTE" ] && [ "$NOTE" -gt 0 ] && T_NOTE=$EL
+    sleep 0.3
+done
+log "  c0b: ageSec at the first poll $FIRSTAGE, shown offline at +${T_SHOWN:-never} ms, notified at +${T_NOTE:-never} ms"
+check "c0b. not shown offline during the grace (first poll: ageSec $FIRSTAGE, not offline yet)" \
+    eval '[ -n "$T_SHOWN" ] && [ "$T_SHOWN" -ge $((OFFLINE_AFTER * 1000)) ] && [ "$FIRSTAGE" -gt "$OFFLINE_AFTER" ]'
+check "c0b. offline notification after the grace" \
+    eval '[ -n "$T_NOTE" ] && grep -qE "$OFF_RE.*offline during scheduled hours \\(no stop received\\)" "$T/notify.jsonl"'
+check "c0b. shown offline on the same watcher pass as the notification (within 2 s)" \
+    eval '[ -n "$T_SHOWN" ] && [ -n "$T_NOTE" ] && [ $(( T_SHOWN - T_NOTE )) -lt 2000 ] && [ $(( T_NOTE - T_SHOWN )) -lt 2000 ]'
+start_venue
+wait_notified "$ON_RE" 40 || log "c0b: no online notification after the venue came back"
 
 log "c1. in hours, offline after a clean stop: announced"
 set_hours "$IN"

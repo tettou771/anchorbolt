@@ -148,11 +148,11 @@ struct AppState {
     int64_t  aliveMs = 0;                           // alive time, unix ms
     int      clockSkewSec = 0;                      // venue clock minus ours, last request
     bool     hidden = false;                        // hidden from the wall (restorable)
-    bool     notifiedOffline = false;               // offline state (red dot; may be quiet)
     bool     offlineAnnounced = false;              // this offline was sent to the sinks; persisted
-    // The offline watcher's own offline state (hours::decide), persisted.
-    // notifiedOffline is the plain one shown to the dashboard; the two differ
-    // only during the grace after a serve restart.
+    // The offline watcher's offline state (hours::watchSilence, so with the
+    // grace after a serve restart), persisted. It drives hours::decide() and
+    // is the "offline" /api/apps shows (red dot; may be quiet). The
+    // uptime-kuma beat uses plain silence instead (offline watcher).
     bool     watchOffline = false;
     bool     offlineOutside = false;                // this offline began outside the hours; persisted
     // Restored as online after a restart: its silence counts from serve
@@ -5161,6 +5161,7 @@ int cmdServe(const vector<string>& args) {
             // it as unreported rather than "last seen <uptime> ago".
             bool reported = st.lastSeen != chrono::steady_clock::time_point{};
             double age = reported ? chrono::duration<double>(now - st.lastSeen).count() : 0.0;
+            bool offline = reported && st.watchOffline;
             Json images = Json::object();
             for (auto& [name, slot] : st.images) images[name] = slot.seq;
             list.push_back({{"id", id},
@@ -5171,7 +5172,8 @@ int cmdServe(const vector<string>& args) {
                             {"images", images},
                             {"live", g_agents.live(id)},
                             {"agent", g_agents.agentVersion(id)},
-                            {"offline", st.notifiedOffline},
+                            // the watcher's state: not offline in the restart grace
+                            {"offline", offline},
                             {"hidden", st.hidden},
                             {"alerts", st.unackedAlerts},
                             {"health", st.health},
@@ -5198,7 +5200,7 @@ int cmdServe(const vector<string>& args) {
                 e["hours"] = hours::kindName(hs.kind);
                 if (hs.until) e["hoursUntil"] = hours::momentJson(*hs.until);
                 if (hs.next) e["nextFrom"] = hours::momentJson(*hs.next);
-                if (st.notifiedOffline) {
+                if (offline) {
                     e["offlineSince"] = st.lastSeenUnix;
                     // the watcher's test for a clean stop before the silence
                     e["offlineCause"] = st.lastStopUnix >= st.lastSeenUnix - 15 ? "stop" : "noStop";
@@ -5923,6 +5925,7 @@ int cmdServe(const vector<string>& args) {
             if (m < 120) return to_string(m) + " min";
             return to_string(m / 60) + " h " + to_string(m % 60) + " min";
         };
+        bool firstPass = true;
         while (!g_stop) {
             enum Kind { Quiet, Offline, Online, Kuma };
             struct Ev { string id; Kind kind; string text; };   // Quiet: a log line
@@ -5940,15 +5943,22 @@ int cmdServe(const vector<string>& args) {
                         late.push_back({id, sum});
                     bool reported = st.lastSeen != chrono::steady_clock::time_point{};
                     if (!reported) continue;
-                    auto after = chrono::seconds(opt.offlineAfterSec);
-                    // Shown to the dashboard: plain silence, as always.
-                    st.notifiedOffline = now - st.lastSeen > after;
-                    hours::PassIn in;
-                    // The watcher's: after a restart, an app that was online
-                    // then gets --offline-after from serve start to report.
+                    // Two offline tests per pass:
+                    // - the watcher's (sil): after a restart, an app that was
+                    //   online then gets --offline-after from serve start to
+                    //   report. It drives decide() and is what /api/apps shows
+                    //   (st.watchOffline), so the wall does not flash every app
+                    //   as offline after a restart.
+                    // - plain silence since the last record (silent): only for
+                    //   the uptime-kuma beat, so no healthy beat goes out for an
+                    //   app that has not been heard, grace or not.
                     hours::Silence sil = hours::watchSilence(steadySec(now), steadySec(st.lastSeen),
                                                              g_serveStart.load(), st.graceFromStart,
                                                              opt.offlineAfterSec, st.offlineUntilReport);
+                    bool silent = hours::watchSilence(steadySec(now), steadySec(st.lastSeen),
+                                                      g_serveStart.load(), false, opt.offlineAfterSec)
+                                      .offline;
+                    hours::PassIn in;
                     in.offline = sil.offline;
                     in.wasOffline = st.watchOffline;
                     in.outside = st.offlineOutside;
@@ -5993,7 +6003,7 @@ int cmdServe(const vector<string>& args) {
                     }
                     // uptime-kuma beats while the venue reports AND the app
                     // answers its health check (a hung app still sends records).
-                    if (!st.notifiedOffline && st.responding)
+                    if (!silent && st.responding)
                         events.push_back({id, Kuma, ""});
                 }
             }
@@ -6017,6 +6027,13 @@ int cmdServe(const vector<string>& args) {
                     }
                     if (n) n->healthyTick(ev.id);
                 }
+            }
+            if (firstPass) {
+                // /api/apps shows the restored state before this too, so the
+                // log is the only sign that the watcher has run (tests wait for it).
+                logNotice("anchorbolt") << "offline watcher: first pass done (every 10 s, --offline-after "
+                                        << opt.offlineAfterSec << " s)";
+                firstPass = false;
             }
             for (int i = 0; i < 100 && !g_stop; ++i)
                 this_thread::sleep_for(chrono::milliseconds(100));
