@@ -1900,32 +1900,40 @@ stop it.
   ```
 
   `tz` is an IANA zone name the server can load. Times are `HH:MM` (two digits
-  each) in that zone; `from` is inclusive, `to` exclusive. `to` is later than
-  `from` and may be `24:00` (the end of that day), so a range never crosses
-  midnight: a night is Monday 18:00-24:00 plus Tuesday 00:00-02:00. A missing
-  day is off. A week with every day off is valid (the app is never expected
-  to run).
+  each), wall-clock times in that zone: `from` 00:00 to 23:59, `to` 00:00 to
+  24:00; `from` is inclusive, `to` exclusive. `to` later than `from` ends the
+  same day, `to` earlier than `from` ends the next day at `to` (Monday 22:00
+  to 05:00 runs into Tuesday morning), and `to` equal to `from` is exactly 24
+  hours. `to` `00:00` is stored as `24:00`, the end of the start day. A range
+  belongs to the weekday it starts on; ranges of neighbouring days may touch
+  or overlap. A missing day is off. A week with every day off is valid (the
+  app is never expected to run).
 - Operator and up set it from a dashboard session, scope-checked like a
   description: `POST /api/app/scheduled-hours {app, scheduledHours}`, with
   `null` to clear it. 200 `ok`; 400 with a one-line reason (`unknown time
-  zone`, `End must be after start. Midnight is 24:00.`, an unknown key, ...);
+  zone`, `mon to: invalid time "25:00" (HH:MM, 00:00 to 24:00)`, an unknown
+  key, ...);
   403 for viewers and share links; 404 for an app out of scope or unknown.
   The server stores it with all seven days. Every change is an app event
   `hours`: `scheduled hours changed by <name>` / `scheduled hours cleared by
   <name>`.
 - Every role reads it in `GET /api/apps`, per app: `scheduledHours` (absent
-  when unset), `hours` (`unset` / `in` / `out`), `hoursUntil` (today's end
-  as `HH:MM`, when `in`), `nextFrom` (`{unix, day, time, today}`: the next
-  start, when `out` and some day runs), and, while the app is offline,
+  when unset), `hours` (`unset` / `in` / `out`), `hoursUntil` (when `in`: the
+  end of the range covering now, carried on through ranges that start by
+  then), `nextFrom` (when `out` and some day runs: the next start), both as
+  `{unix, day, time, today}` (`day` and `time` in the zone, `today` whether it
+  is still today there; a `24:00` end reads as the next day at `00:00`), and,
+  while the app is offline,
   `offlineSince` (unix seconds of the last record) and `offlineCause`
   (`stop` when a clean stop came at most 15 s before that, else `noStop`).
   An offline app is an alert unless its hours are `out`.
 - The fleet MCP's `list_apps` gives `hours` (and `nextFrom` when `out`); MCP
   cannot change them.
 - The hours change only how loud an offline is (see notifications).
-- Local clock time decides, also on DST days: a start that the change skips
-  begins when the clock jumps past it, a start that happens twice counts
-  from its first occurrence. A stored zone that the server cannot load at
+- Local clock time decides, also on DST days: a range runs from its start's
+  local date and wall-clock `from` to the wall-clock `to` (on the next date
+  when it crosses midnight). A time that the change skips is the moment the
+  clock jumps past it; a time that happens twice is its first occurrence. A stored zone that the server cannot load at
   run time makes the app `unset`, with one notice in the serve log.
 
 ---
