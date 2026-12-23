@@ -143,8 +143,10 @@ machine's clock is off by 30 s or more.
 The venue side is already locked: a fleet needs a token (step 2), so nobody
 can POST fake data or connect without one. The **dashboard** is the other
 door — with no operators registered it's open, and so is the AI endpoint,
-which means anyone with the URL could view — and restart — every app. Before
-you put it on the public internet, create yourself an admin:
+which means anyone with the URL could view — and restart — every app. (While
+it is open, serve answers only when it is opened by IP address, `localhost` or
+the machine's own name; `--public-url <url>` adds a name.) Before you put it
+on the public internet, create yourself an admin:
 
 ```bash
 # on the server
