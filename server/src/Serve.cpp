@@ -119,8 +119,10 @@ struct LogLine {
     string   text;
 };
 
+constexpr size_t kThumbGapsKept = 5;   // AppState::thumbGaps
+
 struct AppState {
-    Json     health;                                // newest heartbeat payload (by record time)
+    Json     health;                               // newest heartbeat payload (by record time)
     int64_t  healthMs = 0;                          // its record time (unix ms)
     // The newest heartbeat's plaintext header fields (the server reads these,
     // never the health body): the app answers its health check, and the
@@ -146,6 +148,11 @@ struct AppState {
     vector<unsigned char> thumb;                    // newest JPEG (by record time)
     int64_t  thumbMs = 0;                           // its record time (unix ms)
     uint64_t thumbSeq = 0;                          // bumped per change (cache busting)
+    // The venue's thumbnail interval as seen here: the gaps (ms) between the
+    // newest thumbnails received this session, newest last, at most
+    // kThumbGapsKept; thumbSessMs is the time of the last one (0 = none yet).
+    deque<int64_t> thumbGaps;
+    int64_t  thumbSessMs = 0;
     map<string, ImageSlot> images;                  // custom statusImage uploads
     deque<LogLine> logs;                            // ring buffer, newest last
     uint64_t nextLogSeq = 1;
@@ -1351,7 +1358,14 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
                     st.remoteDesktopMs = d.t;
                 }
             } else if (r.kind == "thumb") {
+                // A duplicate frame (a static screen, not stored again) counts
+                // as received too: it moves thumbMs and adds a gap.
                 if (d.t >= st.thumbMs) {
+                    if (st.thumbSessMs > 0 && d.t > st.thumbSessMs) {
+                        st.thumbGaps.push_back(d.t - st.thumbSessMs);
+                        if (st.thumbGaps.size() > kThumbGapsKept) st.thumbGaps.pop_front();
+                    }
+                    st.thumbSessMs = d.t;
                     if (st.thumb.size() != r.size || memcmp(st.thumb.data(), b, r.size) != 0) {
                         st.thumb.assign(b, b + r.size);
                         ++st.thumbSeq;
@@ -4852,6 +4866,7 @@ int cmdServe(const vector<string>& args) {
         Json descs = token::descriptions(d);
         Json list = Json::array();
         auto now = chrono::steady_clock::now();
+        int64_t nowMs = nowUnixMs();
         lock_guard<mutex> lock(g_appsMutex);
         for (auto& [id, st] : g_apps) {
             string group = (groups.contains(id) && groups[id].is_string())
@@ -4878,6 +4893,18 @@ int cmdServe(const vector<string>& args) {
                             {"health", st.health},
                             // venue clock minus ours, only when it is off by 30 s or more
                             {"clockSkewSec", abs(st.clockSkewSec) >= 30 ? st.clockSkewSec : 0}});
+            // Thumbnail timing, for telling a late frame from a slow interval:
+            // age of the newest thumbnail (record times are on our clock,
+            // ingest corrects the venue's; a duplicate frame counts), and the
+            // median of the last gaps between thumbnails this session.
+            if (st.thumbMs > 0)
+                list.back()["thumbAgeSec"] = max<int64_t>(0, nowMs - st.thumbMs) / 1000.0;
+            if (!st.thumbGaps.empty()) {
+                vector<int64_t> g(st.thumbGaps.begin(), st.thumbGaps.end());
+                sort(g.begin(), g.end());
+                size_t n = g.size();
+                list.back()["thumbEverySec"] = (n % 2 ? g[n / 2] : (g[n / 2 - 1] + g[n / 2]) / 2) / 1000.0;
+            }
             if (descs.contains(id)) list.back()["description"] = descs[id];
             if (g_rdLinks) list.back()["remoteDesktop"] = st.remoteDesktop;
             // Records of kinds this server does not know (the dashboard

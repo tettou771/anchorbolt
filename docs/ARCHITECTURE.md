@@ -375,7 +375,13 @@ httplib) on one port. It answers:
 - **Read** (for the dashboard): `GET /api/apps`, `/api/thumb/<id>`,
   `/api/image/<id>/<name>`, `/api/history/<id>` (heartbeat series),
   `/api/log/<id>?after=<seq>`, `/api/alert/<id>?after=<seq>`, `/api/tenant`
-  (the serve-wide description).
+  (the serve-wide description). Per app, `/api/apps` also gives
+  `thumbAgeSec`, seconds since the newest thumbnail (a duplicate frame of a
+  static screen counts; absent before the first), and `thumbEverySec`, the
+  median of the last five gaps between thumbnails this serve received
+  (absent until two arrived), so a late thumbnail can be told from a slow
+  `--thumb-interval`. Both use record times on the server's clock (corrected
+  for the venue's) and only the main thumbnail, not the named images.
 - **Command channel** (from venues): `POST /api/v/<id>/control` (the poll that
   fetches commands and returns results) and `POST /api/v/<id>/live` (live
   frames, framed); see the command channel.
