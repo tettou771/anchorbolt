@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -149,6 +150,7 @@ struct AppState {
     // notifiedOffline is the plain one shown to the dashboard; the two differ
     // only during the grace after a serve restart.
     bool     watchOffline = false;
+    bool     offlineOutside = false;                // this offline began outside the hours; persisted
     // Restored as online after a restart: its silence counts from serve
     // start (g_serveStart) until it reports (hours::Restored::grace).
     bool     graceFromStart = false;
@@ -1488,7 +1490,8 @@ void flushAppRegistry(const fs::path& dataDir) {
             reg[id] = {{"lastSeen", st.lastSeenUnix}, {"health", st.health},
                        {"responding", st.responding}, {"screenshots", st.screenshots},
                        {"lastStop", st.lastStopUnix},
-                       {"offline", st.watchOffline}, {"announced", st.offlineAnnounced}};
+                       {"offline", st.watchOffline}, {"announced", st.offlineAnnounced},
+                       {"outside", st.offlineOutside}};
             if (!st.remoteDesktop.empty() || !st.rdLastIds.empty())
                 reg[id]["remoteDesktop"] = {{"at", st.remoteDesktopMs}, {"tools", st.remoteDesktop},
                                             {"lastIds", st.rdLastIds}};
@@ -1498,8 +1501,15 @@ void flushAppRegistry(const fs::path& dataDir) {
     fs::create_directories(appsRegistryPath(dataDir).parent_path(), ec);
     // Temp file + rename: a crash mid-write leaves the old registry, never a
     // torn one (it is written often: the watcher flushes flag changes).
-    if (!fileutil::writeAtomic(appsRegistryPath(dataDir), reg.dump() + "\n", false))
-        logWarning("anchorbolt") << "could not write " << appsRegistryPath(dataDir).string();
+    // A failure is logged when it starts and when it ends, not every flush.
+    static bool lastOk = true;
+    bool ok = fileutil::writeAtomic(appsRegistryPath(dataDir), reg.dump() + "\n", false);
+    if (!ok && lastOk)
+        logWarning("anchorbolt") << "could not write " << appsRegistryPath(dataDir).string()
+                                 << " (offline cards and notify state may not survive a restart)";
+    else if (ok && !lastOk)
+        logNotice("anchorbolt") << "wrote " << appsRegistryPath(dataDir).string() << " again";
+    lastOk = ok;
 }
 
 // Load the registry at startup: recreate each app as an offline entry with its
@@ -1548,10 +1558,12 @@ void loadAppRegistry(const fs::path& dataDir, int offlineAfterSec) {
         {
             hours::RestoreIn ri;
             auto off = e.find("offline"), an = e.find("announced");
-            ri.hasFlags = off != e.end() && off->is_boolean() && an != e.end() && an->is_boolean();
-            if (ri.hasFlags) {
+            bool flags = off != e.end() && off->is_boolean() && an != e.end() && an->is_boolean();
+            ri.source = flags ? hours::Source::Flags : hours::Source::OldRegistry;
+            if (flags) {
                 ri.storedOffline = off->get<bool>();
                 ri.storedAnnounced = an->get<bool>();
+                ri.storedOutside = jsafe::boolean(e, "outside", false);
             }
             ri.lastSeenUnix = st.lastSeenUnix;
             ri.lastStopUnix = st.lastStopUnix;
@@ -1560,6 +1572,7 @@ void loadAppRegistry(const fs::path& dataDir, int offlineAfterSec) {
             hours::Restored r = hours::restore(ri);
             st.watchOffline = r.offline;
             st.offlineAnnounced = r.announced;
+            st.offlineOutside = r.outside;
             st.graceFromStart = r.grace;
         }
         st.hidden = hidden;
@@ -1648,6 +1661,15 @@ void loadKnownAgents(const fs::path& dataDir) {
             st.lastSeenUnix = ts;
             st.aliveMs = ts * 1000;
             st.lastSeen = nowSteady - chrono::seconds(nowUnix - ts);
+            // The watcher starts it as an offline of unknown start, not
+            // announced (hours::restore, Source::Thumbnails).
+            hours::RestoreIn ri;
+            ri.source = hours::Source::Thumbnails;
+            hours::Restored r = hours::restore(ri);
+            st.watchOffline = r.offline;
+            st.offlineAnnounced = r.announced;
+            st.offlineOutside = r.outside;
+            st.graceFromStart = r.grace;
         }
         ifstream tin(latest, ios::binary);
         string data((istreambuf_iterator<char>(tin)), istreambuf_iterator<char>());
@@ -1850,8 +1872,14 @@ string cleanDescription(const string& in, string& out) {
 
 mutex g_hoursProblemMutex;
 
-// When this serve started (the grace for apps restored as online).
-chrono::steady_clock::time_point g_serveStart = chrono::steady_clock::now();
+// When this serve started listening, in seconds on the steady clock (the
+// grace for apps restored as online counts from it). Until then no app in
+// its grace counts as offline.
+atomic<int64_t> g_serveStart{numeric_limits<int64_t>::max()};
+
+int64_t steadySec(chrono::steady_clock::time_point t) {
+    return chrono::duration_cast<chrono::seconds>(t.time_since_epoch()).count();
+}
 set<string> g_hoursProblemLogged;
 
 // `all` is token::scheduledHours(): {app-id: stored object}.
@@ -5719,7 +5747,8 @@ int cmdServe(const vector<string>& args) {
         fs::create_directories(dataDir / "apps", ec);
     }
     hours::preload();   // the zone database, before any lookup under a lock
-    g_serveStart = chrono::steady_clock::now();
+    // What a crash in the middle of a registry flush left behind.
+    fileutil::removeStaleTemps(appsRegistryPath(dataDir));
     loadAppRegistry(dataDir, opt.offlineAfterSec);
     loadKnownAgents(dataDir);
     loadApprovals(dataDir);
@@ -5810,8 +5839,12 @@ int cmdServe(const vector<string>& args) {
                     hours::PassIn in;
                     // The watcher's: after a restart, an app that was online
                     // then gets --offline-after from serve start to report.
-                    in.offline = now - (st.graceFromStart ? max(st.lastSeen, g_serveStart) : st.lastSeen) > after;
+                    hours::Silence sil = hours::watchSilence(steadySec(now), steadySec(st.lastSeen),
+                                                             g_serveStart.load(), st.graceFromStart,
+                                                             opt.offlineAfterSec);
+                    in.offline = sil.offline;
                     in.wasOffline = st.watchOffline;
+                    in.outside = st.offlineOutside;
                     in.announced = st.offlineAnnounced;
                     in.hoursNow = appHours(id, schedules, wallNow).kind;
                     in.hoursBefore = st.hoursSeen;
@@ -5820,13 +5853,15 @@ int cmdServe(const vector<string>& args) {
                     // crash / vanished network.
                     in.afterStop = st.lastStopUnix >= st.lastSeenUnix - 15;
                     hours::PassOut out = hours::decide(in);
-                    if (out.announced != st.offlineAnnounced || in.offline != st.watchOffline)
+                    if (out.announced != st.offlineAnnounced || in.offline != st.watchOffline ||
+                        out.outside != st.offlineOutside)
                         flagsChanged = true;
                     st.watchOffline = in.offline;
+                    st.offlineOutside = out.outside;
                     st.hoursSeen = in.hoursNow;
                     st.offlineAnnounced = out.announced;
                     string waited = "nothing heard from the venue for " +
-                                    (out.late ? silence(nowUnix - st.lastSeenUnix)
+                                    (out.late || sil.real ? silence(nowUnix - st.lastSeenUnix)
                                               : to_string(opt.offlineAfterSec) + "s");
                     switch (out.text) {
                         case hours::Text::Unexpected:
@@ -5851,7 +5886,7 @@ int cmdServe(const vector<string>& args) {
                     }
                     // uptime-kuma beats while the venue reports AND the app
                     // answers its health check (a hung app still sends records).
-                    if (!in.offline && st.responding)
+                    if (!st.notifiedOffline && st.responding)
                         events.push_back({id, Kuma, ""});
                 }
             }
@@ -5948,6 +5983,8 @@ int cmdServe(const vector<string>& args) {
     // IPv4-only listener made agent POSTs fail silently there. "::" with the httplib
     // default v6only=false accepts both stacks; fall back to plain IPv4 on
     // systems without IPv6.
+    // Venues can reach serve from here on: the restart grace starts now.
+    g_serveStart = steadySec(chrono::steady_clock::now());
     bool ok;
     if (!opt.bindAddr.empty()) {
         ok = svr.listen(opt.bindAddr, opt.port);
