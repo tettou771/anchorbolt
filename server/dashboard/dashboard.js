@@ -313,6 +313,11 @@ function hangNote(app) {
     ? 'app not responding' + (h.silentSec ? ' (' + h.silentSec + ' s)' : '') : '';
 }
 
+// CPU % (100 = one busy core): whole numbers, one decimal below 10.
+function fmtCpu(v) {
+  return v < 10 ? v.toFixed(1) : v.toFixed(0);
+}
+
 function statsLine(app) {
   if (!app.reported) return 'waiting for first report';
   const h = app.health || {};
@@ -320,6 +325,7 @@ function statsLine(app) {
   if (hangNote(app)) parts.push(hangNote(app));
   if (skewNote(app)) parts.push(skewNote(app));
   if (h.fps !== undefined) parts.push(h.fps.toFixed(0) + ' fps');
+  if (typeof h.cpuPercent === 'number') parts.push('CPU ' + fmtCpu(h.cpuPercent) + ' %');
   if (h.width) parts.push(h.width + 'x' + h.height);
   if (h.uptimeSec !== undefined) parts.push('up ' + fmtUptime(h.uptimeSec));
   if (app.offline)
@@ -413,17 +419,22 @@ function niceTimeStepSec(spanSec, target) {
 }
 
 // Line graph with nice-number bounds, subtle grid (values + time), and a
-// hover crosshair showing the value/time under the cursor.
-function makeGraph(canvas, pts, times, color) {
+// hover crosshair showing the value/time under the cursor. opt.faint: a
+// second series drawn as a faint line; opt.guide: a value the range always
+// covers (from 0) and marks with a brighter line.
+function makeGraph(canvas, pts, times, color, opt = {}) {
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth, h = canvas.clientHeight;
   canvas.width = w * dpr; canvas.height = h * dpr;
   const ctx = canvas.getContext('2d');
   ctx.scale(dpr, dpr);
+  const faint = opt.faint || [];
   const valid = pts.filter(p => p != null && isFinite(p));
   if (!valid.length) return;
 
-  let lo = Math.min(...valid), hi = Math.max(...valid);
+  const all = valid.concat(faint.filter(p => p != null && isFinite(p)));
+  if (opt.guide != null) all.push(0, opt.guide);
+  let lo = Math.min(...all), hi = Math.max(...all);
   if (hi - lo < 1e-9) { const pad = Math.max(Math.abs(hi) * 0.1, 1); lo -= pad; hi += pad; }
   const step = niceStep(hi - lo, 3);
   const min = Math.floor(lo / step) * step;
@@ -470,16 +481,27 @@ function makeGraph(canvas, pts, times, color) {
       }
     }
 
-    // the series
-    ctx.strokeStyle = color; ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    let started = false;
-    pts.forEach((p, i) => {
-      if (p == null || !isFinite(p)) { started = false; return; }
-      started ? ctx.lineTo(X(i), Y(p)) : ctx.moveTo(X(i), Y(p));
-      started = true;
-    });
-    ctx.stroke();
+    if (opt.guide != null) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(0, Y(opt.guide)); ctx.lineTo(w, Y(opt.guide)); ctx.stroke();
+    }
+
+    // the series (the faint one first, under the main line)
+    const line = (series, width, alpha) => {
+      ctx.strokeStyle = color; ctx.lineWidth = width; ctx.globalAlpha = alpha;
+      ctx.beginPath();
+      let started = false;
+      series.forEach((p, i) => {
+        if (p == null || !isFinite(p)) { started = false; return; }
+        started ? ctx.lineTo(X(i), Y(p)) : ctx.moveTo(X(i), Y(p));
+        started = true;
+      });
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    };
+    if (faint.length) line(faint, 1, 0.35);
+    line(pts, 1.5, 1);
 
     // hover crosshair + readout
     if (hoverI >= 0 && hoverI < pts.length && pts[hoverI] != null && isFinite(pts[hoverI])) {
@@ -490,6 +512,7 @@ function makeGraph(canvas, pts, times, color) {
       ctx.beginPath(); ctx.arc(x, y, 3, 0, 2 * Math.PI); ctx.fill();
 
       let lbl = fmtVal(pts[hoverI]);
+      if (faint[hoverI] != null && isFinite(faint[hoverI])) lbl += ' (' + fmtVal(faint[hoverI]) + ')';
       if (hasTime && isFinite(times[hoverI])) {
         const d = new Date(times[hoverI]);
         lbl += '  ' + String(d.getHours()).padStart(2, '0') + ':'
@@ -597,7 +620,7 @@ async function renderDetail() {
   await pollLog(app.id);
   await pollEvents(app.id);
 
-  // Graphs: fps + memory + every mode=graph custom value
+  // Graphs: fps + CPU (when reported) + memory + every mode=graph custom value
   let hist = [];
   try {
     hist = await (await fetch('/api/history/' + encodeURIComponent(app.id))).json();
@@ -609,9 +632,18 @@ async function renderDetail() {
   // but aren't graphed.
   const graphs = [
     { label: 'fps',        color: '#58a6ff', get: e => e.health && e.health.fps },
-    { label: 'process MB', color: '#d29922',
-      get: e => e.health ? (e.health.rssBytes ?? e.health.memoryBytes) / 1048576 : null },
   ];
+  // CPU only for apps that report it (TrussC builds with cpuSeconds): the
+  // process total, its busiest thread faint, a guide at one core.
+  if (typeof h.cpuPercent === 'number') {
+    graphs.push({ label: 'CPU (%)', color: '#39c5cf', guide: 100,
+      title: 'CPU time used by this app. 100% is one busy core, so a multi-threaded app ' +
+             'can go above 100%. The faint line is its busiest thread.',
+      get: e => e.health && typeof e.health.cpuPercent === 'number' ? e.health.cpuPercent : null,
+      faint: e => e.health && typeof e.health.cpuThreadMaxPercent === 'number' ? e.health.cpuThreadMaxPercent : null });
+  }
+  graphs.push({ label: 'process MB', color: '#d29922',
+    get: e => e.health ? (e.health.rssBytes ?? e.health.memoryBytes) / 1048576 : null });
   if (h.privateBytes != null) {
     graphs.push({ label: 'private MB', color: '#a371f7',
       get: e => e.health && e.health.privateBytes != null ? e.health.privateBytes / 1048576 : null });
@@ -642,6 +674,7 @@ async function renderDetail() {
   cont.replaceChildren(...graphs.map(g => {
     const el = document.createElement('div');
     el.className = 'graph';
+    if (g.title) el.title = g.title;
     const label = Object.assign(document.createElement('div'), { className: 'glabel' });
     label.append(document.createElement('span'), Object.assign(document.createElement('span'), { className: 'gval' }));
     el.append(label, document.createElement('canvas'));
@@ -651,7 +684,8 @@ async function renderDetail() {
   graphs.forEach((g, i) => {
     const el = cont.children[i];
     const pts = hist.map(g.get);
-    makeGraph(el.querySelector('canvas'), pts, times, g.color);
+    makeGraph(el.querySelector('canvas'), pts, times, g.color,
+              { faint: g.faint && hist.map(g.faint), guide: g.guide });
     const last = [...pts].reverse().find(p => p != null && isFinite(p));
     el.querySelector('.gval').textContent = last != null ? fmtVal(+last) : '-';
   });
