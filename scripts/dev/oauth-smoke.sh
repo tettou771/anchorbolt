@@ -495,10 +495,12 @@ check "f21 repaired: the token works again" mcp_ok "$AT"
 stop_serve
 
 log "g. limits (shortened)"
-serve "$DATA" ANCHORBOLT_TEST_OAUTH_CODE_SEC=1 ANCHORBOLT_TEST_OAUTH_ACCESS_SEC=3 ANCHORBOLT_TEST_OAUTH_REFRESH_SEC=6 --
+# A code lives 2 s, not 1: lifetimes count whole seconds, so a 1 s code made
+# late in a second is gone a moment later, before connect below can use it.
+serve "$DATA" ANCHORBOLT_TEST_OAUTH_CODE_SEC=2 ANCHORBOLT_TEST_OAUTH_ACCESS_SEC=3 ANCHORBOLT_TEST_OAUTH_REFRESH_SEC=6 --
 check "g1 tokens survive a restart of serve" mcp_ok "$AT"
 consent "$T/vera" vera "$C2" "$CB" read; take_code
-sleep 2
+sleep 3
 exchange "$AC" "$C2" "$CB" "$VERIFIER"
 check "g2 an old code" error_is 400 invalid_grant
 register "$(jq -n --arg r "$CB" '{client_name:"short", redirect_uris:[$r]}')"; C3=$CLIENT
