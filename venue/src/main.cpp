@@ -11,6 +11,7 @@
 #include "Deploy.h"
 #include "Autostart.h"
 #include "Kiosk.h"
+#include "CpuUsage.h"
 #include "common/Cli.h"
 #include "common/E2E.h"
 
@@ -208,6 +209,8 @@ int main(int argc, char* argv[]) {
     // Not in the help: the E2E core's known-answer and negative tests
     // (scripts/dev/e2e-smoke.sh).
     if (cmd == "e2e-selftest") return e2e::cmdSelftest(rest);
+    // Not in the help: the CPU % arithmetic of the health poll.
+    if (cmd == "cpu-selftest") return cpuusage::cmdSelftest(rest);
     int rc = cli::rejectOtherBinary(false, cmd);
     if (rc >= 0) return rc;
 
