@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -3477,6 +3478,50 @@ void replyDashboardFile(httplib::Response& res, const dashboard::File& f) {
     res.set_content(reinterpret_cast<const char*>(f.data), f.size, type);
 }
 
+// The listener's address options, in place of httplib's default: that sets
+// SO_REUSEPORT (Linux, macOS) or SO_REUSEADDR (Windows), and either lets a
+// second serve listen on the same port and silently take half the requests.
+// POSIX SO_REUSEADDR alone still allows a restart over TIME_WAIT leftovers.
+void setListenerAddrOptions(socket_t sock) {
+#ifdef _WIN32
+    httplib::set_socket_opt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#else
+    httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
+#endif
+}
+
+// After a failed listen: does a live listener hold host:port? A bind with
+// the listener's own options answers it (EADDRINUSE); other failures, such
+// as a port in a Windows reserved range, are not this.
+bool listenAddrInUse(const string& host, int port) {
+    addrinfo hints{};
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    addrinfo* res = nullptr;
+    if (getaddrinfo(host.c_str(), to_string(port).c_str(), &hints, &res) != 0) return false;
+    bool inUse = false;
+    for (auto rp = res; rp && !inUse; rp = rp->ai_next) {
+        socket_t s = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (s == INVALID_SOCKET) continue;
+        if (rp->ai_family == AF_INET6) httplib::set_socket_opt(s, IPPROTO_IPV6, IPV6_V6ONLY, 0);
+        setListenerAddrOptions(s);
+        if (::bind(s, rp->ai_addr, static_cast<socklen_t>(rp->ai_addrlen)) != 0) {
+#ifdef _WIN32
+            inUse = WSAGetLastError() == WSAEADDRINUSE;
+#else
+            inUse = errno == EADDRINUSE;
+#endif
+        }
+#ifdef _WIN32
+        closesocket(s);
+#else
+        close(s);
+#endif
+    }
+    freeaddrinfo(res);
+    return inUse;
+}
+
 } // namespace
 
 int cmdServe(const vector<string>& args) {
@@ -3607,7 +3652,7 @@ int cmdServe(const vector<string>& args) {
     // (ANCHORBOLT_TEST_NO_NOTSENT_LOWAT=1 leaves it off: a test stand-in for
     // a platform without it, e.g. Windows; see scripts/dev/command-http-smoke.sh.)
     svr.set_socket_options([lowat = !getenv("ANCHORBOLT_TEST_NO_NOTSENT_LOWAT")](auto sock) {
-        httplib::default_socket_options(sock);
+        setListenerAddrOptions(sock);   // a second serve on this port is refused
 #ifdef TCP_NOTSENT_LOWAT
         if (lowat) httplib::set_socket_opt(sock, IPPROTO_TCP, TCP_NOTSENT_LOWAT, 64 * 1024);
 #endif
@@ -5763,12 +5808,21 @@ int cmdServe(const vector<string>& args) {
     // IPv4-only listener made agent POSTs fail silently there. "::" with the httplib
     // default v6only=false accepts both stacks; fall back to plain IPv4 on
     // systems without IPv6.
+    // A port another listener holds (a second serve) is reported as such,
+    // without the IPv4 fallback and its misleading notice.
     bool ok;
+    string busyAt;   // "host:port" when the port is taken
+    auto taken = [&](const string& host) {
+        if (g_stop || !listenAddrInUse(host, opt.port)) return false;
+        busyAt = (host.find(':') != string::npos ? "[" + host + "]" : host) + ":" + to_string(opt.port);
+        return true;
+    };
     if (!opt.bindAddr.empty()) {
         ok = svr.listen(opt.bindAddr, opt.port);
+        if (!ok) taken(opt.bindAddr);
     } else {
         ok = svr.listen("::", opt.port);
-        if (!ok && !g_stop) {
+        if (!ok && !taken("::") && !g_stop) {
             logNotice("anchorbolt") << "IPv6 listen unavailable; falling back to IPv4";
             ok = svr.listen("0.0.0.0", opt.port);
         }
@@ -5790,6 +5844,11 @@ int cmdServe(const vector<string>& args) {
     }
     flushAppRegistry(dataDir);   // final snapshot so nothing since the last flush is lost
 
+    if (!ok && !stoppedBySignal && !busyAt.empty()) {
+        cerr << "anchorbolt-server serve: something is already listening on " << busyAt
+             << " (another serve?); not starting" << endl;
+        return 1;
+    }
     if (!ok && !stoppedBySignal) {
         cerr << "anchorbolt-server serve: failed to listen on port " << opt.port << "\n"
              << "If the port looks free, on Windows it may sit inside a reserved\n"
