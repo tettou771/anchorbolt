@@ -5820,6 +5820,7 @@ int cmdServe(const vector<string>& args) {
             if (m < 120) return to_string(m) + " min";
             return to_string(m / 60) + " h " + to_string(m % 60) + " min";
         };
+        bool firstPass = true;
         while (!g_stop) {
             enum Kind { Quiet, Offline, Online, Kuma };
             struct Ev { string id; Kind kind; string text; };   // Quiet: a log line
@@ -5921,6 +5922,13 @@ int cmdServe(const vector<string>& args) {
                     }
                     if (n) n->healthyTick(ev.id);
                 }
+            }
+            if (firstPass) {
+                // /api/apps shows the restored state before this too, so the
+                // log is the only sign that the watcher has run (tests wait for it).
+                logNotice("anchorbolt") << "offline watcher: first pass done (every 10 s, --offline-after "
+                                        << opt.offlineAfterSec << " s)";
+                firstPass = false;
             }
             for (int i = 0; i < 100 && !g_stop; ++i)
                 this_thread::sleep_for(chrono::milliseconds(100));
