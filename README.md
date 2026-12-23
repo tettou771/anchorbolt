@@ -49,7 +49,7 @@ and notification parts work for any program you can launch.
   succeeds, and rolls back automatically if the new build won't start.
 - **Live view + remote control** — watch the app's screen live and, when you
   allow it, click and type into it from the browser.
-- **Graphs & status** — fps, memory (the app's and the whole machine's), and
+- **Graphs & status** — fps, CPU, memory (the app's and the whole machine's), and
   any numbers/images your app chooses to publish, plotted over time.
 - **For AI** — the server is itself an MCP endpoint, so an assistant can search
   last night's logs, pull screenshots, and (with human approval) restart an app.

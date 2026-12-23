@@ -3022,7 +3022,7 @@ Json fleetToolsList() {
     Json appArg = Json{{"app", {{"type", "string"}, {"description", "App id as shown by list_apps"}}}};
     Json tools = Json::array();
     tools.push_back(tool("list_apps",
-        "All apps this fleet server knows: id, live (venue reachable for commands), seconds since the venue last reported, unacked incident count, and, for those the app reports, the latest fps, uptime, memory and git commit (left out when it does not).",
+        "All apps this fleet server knows: id, live (venue reachable for commands), seconds since the venue last reported, unacked incident count, and, for those the app reports, the latest fps, uptime, memory, CPU % (cpuPercent: whole process, 100 = one busy core, can exceed 100; cpuThreadMaxPercent: busiest thread, at most 100) and git commit (left out when it does not).",
         Json::object(), Json::array()));
     tools.push_back(tool("search_logs",
         "Case-insensitive substring search over an app's stored log lines (app log + supervisor events), newest day first. Great for 'what happened last night': try queries like ERROR, unresponsive, restarting, [update]. Lines start with the time this server got them; a time inside the text is the venue's own clock.",
@@ -3042,7 +3042,7 @@ Json fleetToolsList() {
              {"limit", {{"type", "integer"}, {"description", "Max events (default 50)"}}}},
         Json::array({"app"})));
     tools.push_back(tool("get_health_history",
-        "Recent heartbeat entries for an app (timestamped health snapshots: machine memory and, when the app reports them, fps, uptimeSec, rssBytes and custom status values). Thinned to at most `entries` evenly spaced samples from today's records.",
+        "Recent heartbeat entries for an app (timestamped health snapshots: machine memory and, when the app reports them, fps, uptimeSec, rssBytes, cpuPercent, cpuThreadMaxPercent and custom status values). Thinned to at most `entries` evenly spaced samples from today's records.",
         Json{{"app", appArg["app"]},
              {"entries", {{"type", "integer"}, {"description", "Max samples returned (default 60)"}}}},
         Json::array({"app"})));
@@ -3152,7 +3152,8 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
                       {"live", g_agents.live(id)},
                       {"lastSeenSec", (int)chrono::duration<double>(now - st.lastSeen).count()},
                       {"unackedAlerts", st.unackedAlerts}};
-            for (auto key : {"fps", "uptimeSec", "rssBytes", "privateBytes", "git", "version"}) {
+            for (auto key : {"fps", "uptimeSec", "rssBytes", "privateBytes", "cpuPercent",
+                              "cpuThreadMaxPercent", "git", "version"}) {
                 if (h.contains(key)) e[key] = h[key];
             }
             list.push_back(e);

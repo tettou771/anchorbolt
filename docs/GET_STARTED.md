@@ -84,8 +84,10 @@ later.
 
 Open **http://localhost:54722/** — your app appears on the wall with a live
 thumbnail, pushing a heartbeat, a thumbnail every 30s, and its logs. Click a
-card for the **detail view**: a bigger thumbnail, fps / memory graphs, the
-event history, and a searchable log panel.
+card for the **detail view**: a bigger thumbnail, fps / CPU / memory graphs, the
+event history, and a searchable log panel. CPU % (100 = one busy core, so a
+multi-threaded app can read above 100) needs an app built with a TrussC that
+reports `cpuSeconds` in `tc_get_health`; an older app simply shows no CPU.
 
 While the server or the network is away, the venue machine keeps every
 heartbeat, event and thumbnail in a spool and sends it when the server is

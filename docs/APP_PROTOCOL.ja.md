@@ -26,7 +26,7 @@ TrussC は health、サムネイル、ステータス、リモート操作用に
 |---|---|---|
 | **0 — 起動できる** | 何も | クラッシュ検知 + 自動再起動、ダッシュボードの supervisor イベント、リモート再起動/更新 |
 | **1 — ログ** | `TRUSSC_LOG_FILE` が指すファイルへログを追記 | ログ収集、サーバーへの送信、`search_logs` / ダッシュボードのログビュー |
-| **2 — health** | HTTP JSON-RPC エンドポイント + `tc_get_health` | ハング検知（クラッシュだけでなく）、fps/メモリのグラフ、wall の緑/赤 |
+| **2 — health** | HTTP JSON-RPC エンドポイント + `tc_get_health` | ハング検知（クラッシュだけでなく）、fps/CPU/メモリのグラフ、wall の緑/赤 |
 | **3 — スクリーンショット** | `tc_get_screenshot` | wall のライブサムネイル、ライブビュー |
 | **4 — 拡張** | `tc_get_status`、`tc_get_alerts`、入力系ツールの任意の組み合わせ | カスタムグラフとステータス値、スマホまで届くアラート、ブラウザからのリモート操作 |
 
@@ -134,7 +134,8 @@ MCP エラー（`isError: true`）を返します。supervisor は一覧の先�
 health のポーリング周期（[タイミング](#タイミング)参照）で呼ばれます。
 安価であること — カウンタを読むだけ、重いものには触らないこと。
 
-引数なし。JSON オブジェクトを返します。ルールは2つ、あとは自由です:
+supervisor は `{"threads": true}` を付けて呼びます（下の thread ごとの CPU 時間のため）。
+使わないアプリは無視して構いません。JSON オブジェクトを返します。ルールは2つ、あとは自由です:
 
 - **`pid` は必須** — 自プロセスの id を数値で。supervisor は自分の子プロセスと
   照合し、不一致は miss と数えます。共有ポート上の古い/他人のアプリが
@@ -145,6 +146,14 @@ health のポーリング周期（[タイミング](#タイミング)参照）�
   存在する場合のみ **private MB** としてグラフ化）、`uptimeSec`。
   取得できない場合は `privateBytes` を省略します。`version`、
   `width`、`height` は関連箇所に表示されます。余分なフィールドは無害です。
+- **CPU**（任意）: `cpuSeconds` はプロセス全体がこれまでに使った CPU 時間（user + system、秒）。
+  `threads: true` で呼ばれた時は `threadCpuSeconds`:
+  `[{"id": <OS の thread id>, "cpuSeconds": <n>}, ...]` も返します。supervisor は続く2回の
+  poll から `cpuPercent`（プロセス全体。100 で core 1つが埋まった状態なので、multi-thread の
+  アプリは 300 にもなる）と `cpuThreadMaxPercent`（一番忙しい thread。最大 100）を計算して
+  この2つを送り、`threadCpuSeconds` は転送しません。ダッシュボードが CPU を表示するのは、
+  `tc_get_health` が `cpuSeconds` を返す version の TrussC でビルドしたアプリだけです。
+  古いアプリでは CPU が出ないだけです。
 
 ```json
 {"status": "ok", "fps": 60.0, "frameCount": 86400, "uptimeSec": 1440.5,

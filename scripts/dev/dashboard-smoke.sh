@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Dashboard smoke test: the page, its files and its headers. A stand-in
-# venue (dashboard/fake-venue.py) gives the server one app with heartbeats,
-# thumbnails, a status image and live frames. Checks:
+# venue (dashboard/fake-venue.py) gives the server one app with heartbeats
+# (with CPU %), thumbnails, a status image and live frames; a second one an
+# app whose health has no CPU fields. Checks:
 #   a. headers: the dashboard (/) and the webhook guide (/help/notify) with
 #      their Content-Security-Policy, X-Content-Type-Options,
 #      Referrer-Policy, X-Frame-Options, Cross-Origin-Opener-Policy and
@@ -13,7 +14,9 @@
 #      keeps its own (nonce) policy
 #   b. headless Chrome (dashboard/run.mjs): the page loads and logs in with
 #      an operator token, then the wall, the app's detail view (thumbnail,
-#      time slider, status image, graph, live view), approvals and every
+#      time slider, status image, graph, CPU in the stats line and its
+#      graph right after fps; neither for the app without CPU fields, live
+#      view), approvals and every
 #      settings tab, the webhook guide in a new tab, logout; a thumbnail
 #      opened on its own. Zero CSP or Trusted Types violations, console
 #      errors or exceptions throughout
@@ -49,9 +52,11 @@ DATA=$T/data
 PORT=${PORT:-$((18000 + RANDOM % 400 * 2))}
 URL=http://127.0.0.1:$PORT
 APP=smoke-app
+APP2=smoke-nocpu   # health without cpuPercent / cpuThreadMaxPercent
 
 SERVE_PID=
 VENUE_PID=
+VENUE2_PID=
 CHROME_TMP_MADE=
 FAILS=0
 # A process's start time (run.mjs records Chrome's the same way): stop a PID
@@ -65,6 +70,7 @@ stop_own() {  # $1 = PID, $2 = its start time as recorded
 }
 cleanup() {
     stop_own "$VENUE_PID" "${VENUE_START:-}"
+    stop_own "$VENUE2_PID" "${VENUE2_START:-}"
     stop_own "$SERVE_PID" "${SERVE_START:-}"
     if [ -f "$T/browser/chrome.pid" ] && [ -f "$T/browser/chrome.start" ]; then
         stop_own "$(cat "$T/browser/chrome.pid")" "$(cat "$T/browser/chrome.start")"
@@ -100,7 +106,8 @@ IMAGE_CSP="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-
 
 "$SBIN" token operator new smoke --role admin --data "$DATA" | grep -oE 'op-[A-Za-z0-9]+' | head -1 > "$T/op-token"
 ATOKEN=$("$SBIN" token agent new "$APP" --data "$DATA" | grep -oE 'tc-[0-9a-f]+' | head -1)
-[ -s "$T/op-token" ] && [ -n "$ATOKEN" ] || { echo "token minting failed" >&2; exit 1; }
+ATOKEN2=$("$SBIN" token agent new "$APP2" --data "$DATA" | grep -oE 'tc-[0-9a-f]+' | head -1)
+[ -s "$T/op-token" ] && [ -n "$ATOKEN" ] && [ -n "$ATOKEN2" ] || { echo "token minting failed" >&2; exit 1; }
 
 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 > "$T/serve.log" 2>&1 &
 SERVE_PID=$!
@@ -117,6 +124,9 @@ ours || { echo "serve did not start, or another server answers on $PORT:" >&2; t
 python3 -I "$HERE/dashboard/fake-venue.py" "$URL" "$APP" "$ATOKEN" "$VER" > "$T/venue.log" 2>&1 &
 VENUE_PID=$!
 VENUE_START=$(pstart "$VENUE_PID")
+python3 -I "$HERE/dashboard/fake-venue.py" "$URL" "$APP2" "$ATOKEN2" "$VER" --no-cpu > "$T/venue2.log" 2>&1 &
+VENUE2_PID=$!
+VENUE2_START=$(pstart "$VENUE2_PID")
 
 echo "== a. headers"
 page_headers() {  # $1 = path
@@ -174,6 +184,19 @@ not_page() {  # $1 = text, $2 = status, $3 = content type, rest = curl arguments
     check "$what: nosniff, once" is "$(hval x-content-type-options) $(hcount x-content-type-options)" "nosniff 1"
 }
 not_page "JSON (/api/apps)" 200 application/json -b "$T/jar" "$URL/api/apps"
+# CPU % is in the health of the app that sends it, and only there.
+for _ in $(seq 50); do
+    curl -s -b "$T/jar" "$URL/api/apps" > "$T/apps.json"
+    grep -q "\"$APP2\"" "$T/apps.json" && grep -q cpuPercent "$T/apps.json" && break
+    sleep 0.2
+done
+cpu_fields() {  # $1 = app id: the CPU fields its health has, as "total thread"
+    python3 -I -c 'import json, sys
+h = next(a for a in json.load(open(sys.argv[1])) if a["id"] == sys.argv[2])["health"]
+print(" ".join(str(type(h.get(k)).__name__) for k in ("cpuPercent", "cpuThreadMaxPercent")))' "$T/apps.json" "$1"
+}
+check "/api/apps: health has cpuPercent and cpuThreadMaxPercent" is "$(cpu_fields "$APP")" "float float"
+check "/api/apps: no CPU fields for the app that sends none" is "$(cpu_fields "$APP2")" "NoneType NoneType"
 not_page "image (/api/thumb)" 200 image/jpeg -b "$T/jar" "$URL/api/thumb/$APP"
 not_page "download (/api/logdownload)" 200 application/zip -b "$T/jar" "$URL/api/logdownload/$APP?range=today"
 not_page "not signed in (/api/apps)" 401 text/plain "$URL/api/apps"
@@ -211,7 +234,7 @@ else
     fi
     mkdir -p "$CHROME_TMPDIR" "$T/browser"
     if CHROME_TMPDIR=$CHROME_TMPDIR TMPDIR=$T node "$HERE/dashboard/run.mjs" "$URL" "$APP" "$T/op-token" "$CHROME" \
-            "$T/browser" > "$T/browser.out" 2>&1; then
+            "$T/browser" "$APP2" > "$T/browser.out" 2>&1; then
         grep -vE '^PASS click ' "$T/browser.out"
     else
         cat "$T/browser.out"

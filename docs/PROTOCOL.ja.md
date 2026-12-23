@@ -233,7 +233,7 @@ kind ごとの body：
 
 | kind | body | server |
 |---|---|---|
-| `heartbeat` | JSON の object：app の `tc_get_health` の返事をそのまま、そこに venue の項目：`machine {memTotalBytes, memAvailBytes}`（byte）、`caps {control, update, reboot, screenshots, mcp}`、`git`、`custom`（`tc_get_status` の返事、空でない時）。app が答えない間は `{pid}` か `{pid, responding: false, silentSec}` | `heartbeat-<日>.jsonl` に1行足し、一番新しい物を app の health にします。`responding` と `screenshots` は **header** から読み、body からは読みません |
+| `heartbeat` | JSON の object：app の `tc_get_health` の返事をそのまま（`threadCpuSeconds` は除く）、そこに venue の項目：`cpuPercent` と `cpuThreadMaxPercent`（続く2回の返事から計算した CPU %。`cpuSeconds` を返す app だけ）、`machine {memTotalBytes, memAvailBytes}`（byte）、`caps {control, update, reboot, screenshots, mcp}`、`git`、`custom`（`tc_get_status` の返事、空でない時）。app が答えない間は `{pid}` か `{pid, responding: false, silentSec}` | `heartbeat-<日>.jsonl` に1行足し、一番新しい物を app の health にします。`responding` と `screenshots` は **header** から読み、body からは読みません |
 | `event` | JSON `{"text": "<文>"}` | `alert-<日>.jsonl` に1行足し、通知します（遅れて来た event の扱いあり）。`text` が空なら断ります |
 | `thumb` | JPEG、1 byte〜4 MiB | `thumbs/<stamp>.jpg` に書きます。一番新しい物と byte まで同じで、それより新しい frame は、新しい file を作らずに確認します |
 | `image` | JPEG、1 byte〜4 MiB | `images/<name>/<stamp>.jpg` に書きます。名前は app ごとに32まで（同じ request の新しい名前も数える。serve は名前ごとに一番新しい JPEG を memory に持つので、app ごとに最大 32 × 4 MiB） |
