@@ -11,23 +11,27 @@
 #      24:00); a range across midnight (yesterday's, still running) is
 #      saved, read back and "in"; list_apps carries hours
 #   c. notifications:
-#      - in hours, offline after a clean stop -> announced; online after it
-#      - unset, after a clean stop -> quiet (today's rule); offline/online
-#        fields while offline (offlineSince, offlineCause "stop")
-#      - hours set to "in" while that offline lasts -> announced then
-#      - unset, no stop -> announced with the old text
-#      - out of hours, no stop -> quiet (offlineCause "noStop")
-#      - serve restarted meanwhile, then the hours begin (a minute boundary,
-#        real clock) -> "offline at the start of scheduled hours"
-#      - in hours, no stop -> announced; serve restarted -> not announced
-#        again; online after it
+#      c1 in hours, offline after a clean stop -> announced; online after it;
+#         offlineSince / offlineCause "stop" while offline
+#      c2 unset, after a clean stop -> quiet (today's rule), also when serve
+#         restarts and the venue comes back; hours set to "in" while that
+#         offline lasts -> announced then
+#      c3 unset, no stop -> announced with the old text
+#      c4 out of hours, no stop -> quiet (offlineCause "noStop"); hours
+#         cleared meanwhile -> announced with the unset text
+#      c5 out of hours, offline and back while out -> nothing at all
+#      c6 serve restarted meanwhile, then the hours begin (a minute boundary,
+#         real clock) -> "offline at the start of scheduled hours"
+#      c7 serve down while the hours begin -> announced after the restart
+#      c8 in hours, no stop -> announced; serve restarted -> not announced
+#         again; online after it (the flag is kept in the registry)
 # "In" and "out" are built around the real clock, in an Etc/GMT zone where
 # it is about noon (far from a day change).
 #
 #   scripts/dev/scheduled-hours-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# ports 18320-18324. Needs python3, curl, jq. Takes about six minutes.
+# ports 18320-18324. Needs python3, curl, jq. Takes about seven minutes.
 set -u
 
 BIN=${1:-}
@@ -159,6 +163,14 @@ start_serve() {
     exit 1
 }
 stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
+# Restart serve and wait for the watcher's first pass: it marks the app
+# offline (the app is offline whenever this is called).
+restart_serve() {
+    stop_serve
+    start_serve
+    login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
+    wait_app '.offline' || log "restart_serve: the first watcher pass did not show up"
+}
 
 start_venue() {
     "$BIN" start -p "$T/app/smokeapp" --server "$URL" --token "$TOKEN" \
@@ -313,15 +325,23 @@ check "c1. /api/apps: offline, offlineCause stop, offlineSince a few seconds bac
 start_venue
 check "c1. online notification after the announced offline" wait_notified "$ON_RE" 40
 
-log "c2. unset, offline after a clean stop: quiet; then set to in: announced"
+log "c2. unset, offline after a clean stop: quiet, also across a serve restart; then set to in: announced"
 set_hours null
 wait_app '.offline | not'
 : > "$T/notify.jsonl"
 stop_venue_clean
 wait_app '.offline'
-sleep 12            # one more watcher pass
 check "c2. no notification (unset + clean stop)" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
 check "c2. logged as quiet" grep -q "smoke offline after a clean stop; not notifying" "$T/serve.log"
+restart_serve
+start_venue
+wait_app '.offline | not'       # the watcher saw it come back
+sleep 2
+check "c2. serve restarted, venue back: no notification at all" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
+check "c2. its return logged as quiet" \
+    grep -q "smoke online again after an offline that was not announced; not notifying" "$T/serve.log"
+stop_venue_clean
+wait_app '.offline'
 set_hours "$IN"
 check "c2. hours set to in while offline -> announced on the next pass" \
     wait_notified "$OFF_RE.*offline during scheduled hours: nothing heard" 25
@@ -338,52 +358,89 @@ check "c3. offline notification with the old text" \
 start_venue
 check "c3. online notification" wait_notified "$ON_RE" 40
 
-log "c4. out of hours, offline without a stop: quiet; serve restart; then the hours begin"
+log "c4. out of hours: offline without a stop is quiet; clearing the hours announces it"
 set_hours "$OUT"
 wait_app '.offline | not'
 : > "$T/notify.jsonl"
 kill_venue_hard
 wait_app '.offline'
-sleep 12
 check "c4. no notification (out of hours)" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
 check "c4. /api/apps: offlineCause noStop, hours out" \
     [ "$(app_json | jq -c '[.offline, .offlineCause, .hours]')" = '[true,"noStop","out"]' ]
-stop_serve
-start_serve
-login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
-# Hours from the minute after next until 24:00 (today, in the zone).
-START_AT=$(( ($(date +%s) / 60 + 2) * 60 ))
-FROM=$(TZ=$ZONE date -d "@$START_AT" +%H:%M)
-set_hours "$(jq -nc --arg z "$ZONE" --arg d "$TODAY" --arg f "$FROM" '{tz:$z, week:{($d):{from:$f,to:"24:00"}}}')"
-check "c4. before the start: out, nextFrom today at $FROM" \
+set_hours null
+check "c4. hours cleared -> announced with the unset text" \
+    wait_notified "$OFF_RE.*nothing heard from the venue for [0-9]+s \\(no stop received - unexpected\\)" 25
+start_venue
+check "c4. online notification after it" wait_notified "$ON_RE" 40
+
+log "c5. out of hours: offline and back while still out -> nothing"
+set_hours "$OUT"
+wait_app '.offline | not'
+: > "$T/notify.jsonl"
+kill_venue_hard
+wait_app '.offline'
+start_venue
+wait_app '.offline | not'
+sleep 2
+check "c5. no notification at all" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
+
+# Hours today from the minute after next until 24:00 (in the zone).
+hours_from_soon() {
+    START_AT=$(( ($(date +%s) / 60 + 2) * 60 ))
+    FROM=$(TZ=$ZONE date -d "@$START_AT" +%H:%M)
+    set_hours "$(jq -nc --arg z "$ZONE" --arg d "$TODAY" --arg f "$FROM" '{tz:$z, week:{($d):{from:$f,to:"24:00"}}}')"
+}
+
+log "c6. out of hours, offline without a stop; serve restart; then the hours begin"
+: > "$T/notify.jsonl"
+kill_venue_hard
+wait_app '.offline'
+restart_serve
+hours_from_soon
+check "c6. before the start: out, nextFrom today at $FROM" \
     [ "$(app_json | jq -c '[.hours, .nextFrom.time, .nextFrom.today, .nextFrom.unix]')" = "[\"out\",\"$FROM\",true,$START_AT]" ]
 log "  waiting for $FROM ($(( START_AT - $(date +%s) )) s)"
 while [ "$(date +%s)" -lt "$START_AT" ]; do
     [ "$(notified "$OFF_RE")" = 0 ] || break
     sleep 1
 done
-check "c4. nothing announced before the start" [ "$(notified "$OFF_RE")" = 0 ]
-check "c4. offline at the start of scheduled hours -> announced" \
+check "c6. nothing announced before the start" [ "$(notified "$OFF_RE")" = 0 ]
+check "c6. offline at the start of scheduled hours -> announced" \
     wait_notified "$OFF_RE.*offline at the start of scheduled hours: nothing heard from the venue for" 25
-check "c4. /api/apps: in until tomorrow 00:00" \
+check "c6. /api/apps: in until tomorrow 00:00" \
     [ "$(app_json | jq -c '[.hours, .hoursUntil.time, .hoursUntil.today]')" = '["in","00:00",false]' ]
 start_venue
-check "c4. online notification after it" wait_notified "$ON_RE" 40
+check "c6. online notification after it" wait_notified "$ON_RE" 40
 
-log "c5. in hours, offline without a stop: announced once, not again after a serve restart"
+log "c7. serve down while the hours begin: announced after the restart"
+set_hours "$OUT"
+wait_app '.offline | not'
+: > "$T/notify.jsonl"
+kill_venue_hard
+wait_app '.offline'
+hours_from_soon
+stop_serve
+log "  serve down until after $FROM ($(( START_AT - $(date +%s) )) s)"
+while [ "$(date +%s)" -le "$START_AT" ]; do sleep 1; done
+start_serve
+login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
+check "c7. announced on the first pass after the restart" \
+    wait_notified "$OFF_RE.*offline during scheduled hours: nothing heard from the venue for" 15
+start_venue
+check "c7. online notification after it" wait_notified "$ON_RE" 40
+
+log "c8. in hours, offline without a stop: announced once, not again after a serve restart"
 set_hours "$IN"
 wait_app '.offline | not'
 : > "$T/notify.jsonl"
 kill_venue_hard
-check "c5. offline notification: during scheduled hours (no stop received)" \
+check "c8. offline notification: during scheduled hours (no stop received)" \
     wait_notified "$OFF_RE.*offline during scheduled hours \\(no stop received\\)" 40
-stop_serve
-start_serve
-login "$JAR_VW" "$VW"
-sleep 25            # two watcher passes after the baseline
-check "c5. not announced again after the restart" [ "$(notified "$OFF_RE")" = 1 ]
+restart_serve
+sleep 11            # one more watcher pass after the first one
+check "c8. not announced again after the restart" [ "$(notified "$OFF_RE")" = 1 ]
 start_venue
-check "c5. online notification after it" wait_notified "$ON_RE" 40
+check "c8. online notification after it (the flag survived the restart)" wait_notified "$ON_RE" 40
 
 echo
 echo "notifications of the last scenario:"; sed 's/^/  /' "$T/notify.jsonl"
