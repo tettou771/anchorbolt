@@ -81,14 +81,22 @@ struct PassIn {
     Kind hoursNow = Kind::Unset;
     Kind hoursBefore = Kind::Unset;   // at the previous pass (first pass: unset)
     bool afterStop = false;    // a clean stop came right before the silence
+    // This offline began outside the hours (quiet for that reason). Only
+    // such an offline is announced when the hours become unset.
+    bool outside = false;
 };
 
-// What the watcher starts from after a serve restart, per app in the
-// registry (state/apps-health.json).
+// What the watcher starts from after a serve restart, per app.
+enum class Source {
+    Flags,        // the registry (state/apps-health.json) has the watcher's flags
+    OldRegistry,  // a registry from an older serve: no flags
+    Thumbnails,   // not in the registry (lost, unreadable): rebuilt from its newest thumbnail
+};
 struct RestoreIn {
-    bool hasFlags = false;        // the registry has "offline" and "announced"
-    bool storedOffline = false;   // the watcher's offline state at the last flush
+    Source source = Source::Flags;
+    bool storedOffline = false;   // Flags: the watcher's state at the last flush
     bool storedAnnounced = false;
+    bool storedOutside = false;
     // For a registry from an older serve (no flags):
     int64_t lastSeenUnix = 0;
     int64_t lastStopUnix = 0;
@@ -98,12 +106,20 @@ struct RestoreIn {
 struct Restored {
     bool offline = false;     // offline at the last flush: the per-pass rules go on from there
     bool announced = false;
+    bool outside = false;
     // Not offline then: its silence counts from serve start, so an app that
     // reports within --offline-after of the start sends nothing, and one that
     // does not is a new offline then.
     bool grace = false;
 };
 Restored restore(const RestoreIn& in);
+
+// The watcher's offline test, in seconds on one clock: silent longer than
+// offlineAfter, counted from serve start instead of the last record while
+// in the grace (until it reports). real: the text gives the real silence,
+// not offlineAfter (it began before serve started).
+struct Silence { bool offline = false; bool real = false; };
+Silence watchSilence(int64_t now, int64_t lastSeen, int64_t serveStart, bool grace, int offlineAfter);
 
 enum class Say { Nothing, Log, Offline, Online };
 
@@ -126,6 +142,7 @@ struct PassOut {
     Text text = Text::None;
     bool announced = false;    // the new flag
     bool late = false;         // announces an offline that began before this pass
+    bool outside = false;      // the new PassIn::outside
 };
 
 PassOut decide(const PassIn& in);

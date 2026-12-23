@@ -276,9 +276,16 @@ void preload() {
 
 Restored restore(const RestoreIn& in) {
     Restored r;
-    if (in.hasFlags) {
+    if (in.source == Source::Flags) {
         r.offline = in.storedOffline;
         r.announced = in.storedOffline && in.storedAnnounced;
+        r.outside = in.storedOffline && in.storedOutside;
+    } else if (in.source == Source::Thumbnails) {
+        // Nothing known but its last thumbnail: an existing offline, not
+        // announced, of unknown start. In hours it is announced on the first
+        // pass; unset stays quiet (outside is false), so a serve that lost
+        // its registry does not page every app.
+        r.offline = true;
     } else {
         // An older serve kept no flags: offline when its last record is
         // older than --offline-after at the last flush; announced unless a
@@ -288,6 +295,14 @@ Restored restore(const RestoreIn& in) {
     }
     r.grace = !r.offline;
     return r;
+}
+
+Silence watchSilence(int64_t now, int64_t lastSeen, int64_t serveStart, bool grace, int offlineAfter) {
+    Silence s;
+    bool fromStart = grace && lastSeen < serveStart;
+    s.offline = now - (fromStart ? serveStart : lastSeen) > offlineAfter;
+    s.real = fromStart;
+    return s;
 }
 
 PassOut decide(const PassIn& p) {
@@ -320,15 +335,16 @@ PassOut decide(const PassIn& p) {
             // morning, or serve was down then), or were just set so.
             bool atStart = p.hoursBefore == Kind::Out;
             o = {Say::Offline, atStart ? Text::AtStart : Text::During, true, true};
-        } else if (p.hoursNow == Kind::Unset && !p.afterStop) {
+        } else if (p.hoursNow == Kind::Unset && !p.afterStop && p.outside) {
             // Hours cleared (or their zone stopped loading) during an
             // offline that began outside them, without a stop: what unset
             // would have announced.
             o = {Say::Offline, Text::Unexpected, true, true};
         }
     }
-    // The flag only means something while offline.
+    // The flags only mean something while offline.
     o.announced = o.announced && p.offline;
+    o.outside = p.offline && (p.wasOffline ? p.outside : p.hoursNow == Kind::Out);
     return o;
 }
 
@@ -612,10 +628,11 @@ int cmdSelftest(const vector<string>& args) {
             PassIn in;
             Say say; Text text; bool announced; bool late;
         };
-        auto P = [](bool offline, bool wasOffline, bool announced, K now, K before, bool afterStop) {
+        auto P = [](bool offline, bool wasOffline, bool announced, K now, K before, bool afterStop,
+                    bool outside = false) {
             PassIn p;
             p.offline = offline; p.wasOffline = wasOffline; p.announced = announced;
-            p.hoursNow = now; p.hoursBefore = before; p.afterStop = afterStop;
+            p.hoursNow = now; p.hoursBefore = before; p.afterStop = afterStop; p.outside = outside;
             return p;
         };
         const Row rows[] = {
@@ -642,7 +659,7 @@ int cmdSelftest(const vector<string>& args) {
              Say::Offline, Text::AtStart, true, true},
             {"offline after a stop, unset -> in: during", P(true, true, false, K::In, K::Unset, true),
              Say::Offline, Text::During, true, true},
-            {"offline without a stop, out -> unset: unset text", P(true, true, false, K::Unset, K::Out, false),
+            {"offline without a stop, out -> unset: unset text", P(true, true, false, K::Unset, K::Out, false, true),
              Say::Offline, Text::Unexpected, true, true},
             {"offline after a stop, out -> unset: quiet", P(true, true, false, K::Unset, K::Out, true),
              Say::Nothing, Text::None, false, false},
@@ -654,6 +671,8 @@ int cmdSelftest(const vector<string>& args) {
              Say::Nothing, Text::None, false, false},
             {"online, nothing changes", P(false, false, false, K::In, K::Out, false),
              Say::Nothing, Text::None, false, false},
+            {"offline of unknown start (not outside), unset, no stop: quiet",
+             P(true, true, false, K::Unset, K::Unset, false, false), Say::Nothing, Text::None, false, false},
             // the flag is false while online, by construction
             {"online, a stale announced flag is dropped", P(false, false, true, K::In, K::In, false),
              Say::Nothing, Text::None, false, false},
@@ -676,11 +695,12 @@ int cmdSelftest(const vector<string>& args) {
         auto run = [&](const string& what, RestoreIn ri, Kind hoursNow, bool afterStop,
                        const vector<bool>& passes, const string& want) {
             Restored r = restore(ri);
-            bool wasOffline = r.offline, announced = r.announced;
+            bool wasOffline = r.offline, announced = r.announced, outside = r.outside;
             Kind before = Kind::Unset;
             string got;
             for (bool offline : passes) {
-                PassOut o = decide(PassIn{offline, wasOffline, announced, hoursNow, before, afterStop});
+                PassOut o = decide(PassIn{offline, wasOffline, announced, hoursNow, before, afterStop, outside});
+                outside = o.outside;
                 if (o.say == Say::Offline) got += "offline:" + to_string((int)o.text) + " ";
                 else if (o.say == Say::Online) got += "online ";
                 else if (o.say == Say::Log) got += "log ";
@@ -693,12 +713,13 @@ int cmdSelftest(const vector<string>& args) {
         };
         auto flags = [](bool offline, bool announced) {
             RestoreIn ri;
-            ri.hasFlags = true; ri.storedOffline = offline; ri.storedAnnounced = announced;
+            ri.source = Source::Flags; ri.storedOffline = offline; ri.storedAnnounced = announced;
             return ri;
         };
         // An old registry: written at 10000, --offline-after 60.
         auto old = [](int64_t lastSeen, int64_t lastStop) {
             RestoreIn ri;
+            ri.source = Source::OldRegistry;
             ri.lastSeenUnix = lastSeen; ri.lastStopUnix = lastStop; ri.fileTimeUnix = 10000;
             ri.offlineAfterSec = 60;
             return ri;
@@ -741,6 +762,50 @@ int cmdSelftest(const vector<string>& args) {
             {false, false}, "");
         run("old registry: online at the flush, never returns", old(9990, 0), Kind::Unset, false,
             {false, true}, unexpected);
+        // not in the registry: rebuilt from a thumbnail (registry lost)
+        RestoreIn thumb;
+        thumb.source = Source::Thumbnails;
+        run("thumbnails, unset, no stop: quiet, quiet return", thumb, Kind::Unset, false,
+            {true, true, false}, "log");
+        run("thumbnails, unset, after a stop: quiet, quiet return", thumb, Kind::Unset, true,
+            {true, false}, "log");
+        run("thumbnails, out, no stop: quiet, quiet return", thumb, Kind::Out, false, {true, false}, "log");
+        run("thumbnails, out, after a stop: quiet, quiet return", thumb, Kind::Out, true, {true, false}, "log");
+        run("thumbnails, in, no stop: announced on the first pass", thumb, Kind::In, false,
+            {true, true, false}, during + " online");
+        run("thumbnails, in, after a stop: announced on the first pass", thumb, Kind::In, true,
+            {true, false}, during + " online");
+        run("thumbnails, unset, venue reporting already: quiet return", thumb, Kind::Unset, false,
+            {false}, "log");
+        // outside: kept across a restart, so clearing the hours still announces
+        {
+            RestoreIn ri = flags(true, false);
+            ri.storedOutside = true;
+            Restored r = restore(ri);
+            PassOut o = decide(PassIn{true, r.offline, r.announced, Kind::Unset, Kind::Unset, false, r.outside});
+            c.expect(o.say == Say::Offline && o.text == Text::Unexpected,
+                     "restart: offline that began outside, hours now unset -> unset text");
+        }
+        {
+            PassOut o = decide(PassIn{true, false, false, Kind::Out, Kind::Out, false, false});
+            c.expect(o.outside, "decide: going offline out of hours sets outside");
+            o = decide(PassIn{false, true, false, Kind::Out, Kind::Out, false, true});
+            c.expect(!o.outside, "decide: outside is false once online");
+            o = decide(PassIn{true, true, false, Kind::In, Kind::Out, false, true});
+            c.expect(o.outside && o.say == Say::Offline, "decide: outside kept while offline");
+        }
+        // watchSilence (seconds): serve started at 1000, --offline-after 60
+        auto ws = [&](const string& what, int64_t now, int64_t lastSeen, bool grace, bool off, bool real) {
+            Silence x = watchSilence(now, lastSeen, 1000, grace, 60);
+            c.expect(x.offline == off && x.real == real, "watchSilence: " + what,
+                     to_string(x.offline) + " " + to_string(x.real));
+        };
+        ws("no grace: plain silence", 1030, 900, false, true, false);
+        ws("grace: counted from serve start", 1030, 900, true, false, true);
+        ws("grace: offline once --offline-after passed since start", 1061, 900, true, true, true);
+        ws("grace: a report after the start counts as usual", 1100, 1050, true, false, false);
+        ws("grace: silent again after reporting", 1200, 1050, true, true, false);
+
     }
 
     if (c.fails) {
