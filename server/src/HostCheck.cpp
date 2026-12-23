@@ -165,6 +165,14 @@ int cmdSelftest(const vector<string>&) {
         {"[]", false},
         {"[localhost]", false},
         {"[::1]x", false},
+        {"[::1]:0", false},
+        {"[::1]:", false},
+        {"127.0.0.1:", false},
+        {"localhost..", false},
+        {"0.0.0.0", true},
+        {"127.0.0.1:080", true},
+        {"127.0.0.1:00080", true},
+        {"127.0.0.1:000080", false},
     };
     for (const Row& r : rows) {
         ++checks;
@@ -174,6 +182,12 @@ int cmdSelftest(const vector<string>&) {
             cerr << "FAIL '" << r.host << "': got " << (got ? "allowed" : "refused")
                  << ", want " << (r.want ? "allowed" : "refused") << endl;
         }
+    }
+    // A machine name with '_' is not a valid host name: it never matches.
+    ++checks;
+    if (allowed("my_box", ownNames("My_Box", "")) || allowed("my_box.local:8080", ownNames("My_Box", ""))) {
+        ++fails;
+        cerr << "FAIL 'my_box' with machine name My_Box: got allowed, want refused" << endl;
     }
     // ownNames(): a name that already ends in .local, no machine name, no
     // public URL, a public URL with an IPv6 host.
