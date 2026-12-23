@@ -134,7 +134,7 @@ MCP エラー（`isError: true`）を返します。supervisor は一覧の先�
 health のポーリング周期（[タイミング](#タイミング)参照）で呼ばれます。
 安価であること — カウンタを読むだけ、重いものには触らないこと。
 
-supervisor は `{"threads": true}` を付けて呼びます（下の thread ごとの CPU 時間のため）。
+supervisor は `{"threads": true}` を付けて呼びます（下の thread ごとの CPU 時間のため）。Windows では引数を付けません。
 使わないアプリは無視して構いません。JSON オブジェクトを返します。ルールは2つ、あとは自由です:
 
 - **`pid` は必須** — 自プロセスの id を数値で。supervisor は自分の子プロセスと
