@@ -138,7 +138,8 @@ EOF
 }
 
 # fab_hb <file> <day> <rows> <first seq>: a day of heartbeats every 86400/rows s
-# shaped like a real venue's (fps, rssBytes, uptimeSec, frameCount vary).
+# shaped like a real venue's (fps, rssBytes, uptimeSec, frameCount, cpuPercent,
+# cpuThreadMaxPercent vary).
 fab_hb() {
     python3 - "$@" <<'EOF'
 import json, random, sys
@@ -155,6 +156,9 @@ with open(path, "w") as f:
         rss += rnd.randint(-40000, 48000)
         h = {"fps": fps, "frameCount": frames, "uptimeSec": round(s + 812.4 + rnd.random(), 1),
              "rssBytes": rss, "privateBytes": rss - 61_000_000 + rnd.randint(0, 9000),
+             "cpuSeconds": round(s * 1.31 + 1060.5, 3),
+             "cpuPercent": round(rnd.uniform(118, 145), 1),
+             "cpuThreadMaxPercent": round(rnd.uniform(70, 99), 1),
              "pid": 48213, "version": "1.4.2",
              "git": "3f9c2a1d7e8b6c5a4f3e2d1c0b9a8f7e6d5c4b3a",
              "machine": {"memTotalBytes": 34_359_738_368,
@@ -252,6 +256,9 @@ check "history API returns the compressed day" \
     jq -e --arg d "$OLD" 'length > 1100 and length <= 1200
         and (.[0].at | startswith($d)) and (.[-1].at == $d + "T23:59:57")
         and ([.[].at] == ([.[].at] | sort))' "$T/hist.json" >/dev/null
+check "history API: the compressed day keeps cpuPercent and cpuThreadMaxPercent" \
+    jq -e 'all(.[]; (.health.cpuPercent | type) == "number" and (.health.cpuThreadMaxPercent | type) == "number")' \
+    "$T/hist.json" >/dev/null
 check "history API (today) unchanged" \
     sh -c "curl -s '$URL/api/history/$APP' | jq -e 'length == 1200' >/dev/null"
 check "history API refuses a bad date" \
@@ -272,6 +279,8 @@ for n in 1 5 1500 5000; do
         jq -e --argjson n "$n" 'length == ([$n, 2000] | min) and .[-1].seq == 701999
             and all(.[]; .at | test("[+-][0-9]{2}:[0-9]{2}$"))' <<<"$H"
 done
+check "get_health_history has cpuPercent and cpuThreadMaxPercent" \
+    jq -e 'all(.[]; (.health.cpuPercent | type) == "number" and (.health.cpuThreadMaxPercent | type) == "number")' <<<"$H"
 SL=$(mcp_call search_logs '{"app":"'$APP'","query":"oldlog line 2345:"}')
 check "search_logs finds a line in the compressed day" has "$SL" "$OLD .*oldlog line 2345:"
 EV=$(mcp_call get_events '{"app":"'$APP'"}')
