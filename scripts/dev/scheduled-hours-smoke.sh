@@ -27,6 +27,8 @@
 #      c7 serve down while the hours begin -> announced after the restart
 #      c8 in hours, no stop -> announced; serve restarted -> not announced
 #         again; online after it (the flag is kept in the registry)
+#      c9 registry lost while serve was down and the venue gone: the app is
+#         rebuilt from its thumbnail; unset -> no offline, no online
 # "In" and "out" are built around the real clock, in an Etc/GMT zone where
 # it is about noon (far from a day change).
 #
@@ -106,10 +108,11 @@ for p in $PORT $MCP_PORT $HOOK_PORT; do
     fi
 done
 
-# The app: answers tc_get_health and nothing else of note.
+# The app: answers tc_get_health and tc_get_screenshot (a tiny fake JPEG,
+# so serve keeps thumbnails: c9 rebuilds the app from them).
 cat > "$T/app/smokeapp" <<'EOF'
 #!/usr/bin/env -S python3 -I
-import http.server, json, os, time
+import base64, http.server, json, os, time
 port = int(os.environ["TRUSSC_MCP_PORT"])
 open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
 t0 = time.time()
@@ -119,7 +122,12 @@ class H(http.server.BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         m, p = req.get("method"), req.get("params", {})
         if m == "tools/list":
-            res = {"tools": [{"name": "tc_get_health"}]}
+            res = {"tools": [{"name": "tc_get_health"}, {"name": "tc_get_screenshot"}]}
+        elif p.get("name") == "tc_get_screenshot":
+            jpg = b"\xff\xd8" + ("shot %f" % time.time()).encode() + b"\xff\xd9"
+            res = {"content": [{"type": "image", "mimeType": "image/jpeg",
+                                "data": base64.b64encode(jpg).decode()},
+                               {"type": "text", "text": json.dumps({"width": 64, "height": 48})}]}
         elif p.get("name") == "tc_get_health":
             res = {"content": [{"type": "text", "text": json.dumps(
                 {"pid": os.getpid(), "fps": 60, "width": 640, "height": 480,
@@ -177,7 +185,7 @@ restart_serve() {
 
 start_venue() {
     "$BIN" start -p "$T/app/smokeapp" --server "$URL" --token "$TOKEN" \
-        --watchdog-timeout 3 --port "$MCP_PORT" --log-dir "$VLOG" >> "$T/start.log" 2>&1 &
+        --watchdog-timeout 3 --thumb-interval 2 --port "$MCP_PORT" --log-dir "$VLOG" >> "$T/start.log" 2>&1 &
     START_PID=$!
 }
 stop_venue_clean() {   # SIGTERM: the venue sends its 'stop' event first
@@ -456,6 +464,25 @@ sleep 11            # one more watcher pass after the first one
 check "c8. not announced again after the restart" [ "$(notified "$OFF_RE")" = 1 ]
 start_venue
 check "c8. online notification after it (the flag survived the restart)" wait_notified "$ON_RE" 40
+
+log "c9. registry lost while serve is down (venue gone too): no page, no online"
+set_hours null
+wait_app '.offline | not'
+sleep 3             # a thumbnail on disk for the rebuild
+: > "$T/notify.jsonl"
+stop_serve
+kill_venue_hard     # serve never hears a stop
+rm -f "$DATA/state/apps-health.json"
+sleep $((OFFLINE_AFTER + 2))   # its last thumbnail older than --offline-after
+start_serve
+login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
+check "c9. rebuilt from its thumbnail: reported, offline" wait_app '.reported and .offline'
+sleep 11            # a watcher pass after the first one
+check "c9. no notification (unset, unknown start)" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
+start_venue
+wait_app '.offline | not'
+sleep 2
+check "c9. venue back: no online either" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
 
 echo
 echo "notifications of the last scenario:"; sed 's/^/  /' "$T/notify.jsonl"
