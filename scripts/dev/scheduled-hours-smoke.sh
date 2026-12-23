@@ -473,7 +473,6 @@ sleep 3             # a thumbnail on disk for the rebuild
 stop_serve
 kill_venue_hard     # serve never hears a stop
 rm -f "$DATA/state/apps-health.json"
-sleep $((OFFLINE_AFTER + 2))   # its last thumbnail older than --offline-after
 start_serve
 login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
 check "c9. rebuilt from its thumbnail: reported, offline" wait_app '.reported and .offline'
