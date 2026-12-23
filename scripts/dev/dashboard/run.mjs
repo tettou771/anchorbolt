@@ -103,7 +103,7 @@ try {
   await go(URL + '/');
   check('dashboard loads (script ran, login shown)',
         await until(`typeof refresh === 'function' && !document.getElementById('login').hidden`));
-  check('stylesheet applied', await ev(`getComputedStyle(document.body).backgroundColor === 'rgb(22, 24, 29)'`));
+  check('stylesheet applied', await ev(`getComputedStyle(document.body).backgroundColor === 'rgb(10, 10, 10)'`));
   // The listener sees a violation: an HTML string into innerHTML is refused
   // (Trusted Types), and reported once.
   const before = problems.length;
@@ -120,7 +120,7 @@ try {
   check('login with an operator token', await until(`document.getElementById('login').hidden &&
     !document.getElementById('gearBtn').hidden`));
   check('the app is on the wall', await until(`!!document.getElementById('app-${APP}')`));
-  check('its thumbnail loads', await until(`(() => { const i = document.querySelector('#app-${APP} .thumbWrap img');
+  check('its thumbnail loads', await until(`(() => { const i = document.querySelector('#app-${APP} .thumb img');
     return i && !i.hidden && i.complete && i.naturalWidth > 0; })()`));
 
   // 3. The detail view.

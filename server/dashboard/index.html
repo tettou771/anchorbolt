@@ -7,35 +7,47 @@
 <link rel="stylesheet" href="{{asset:dashboard.css}}">
 </head>
 <body>
-<header>
-  <h1>AnchorBolt</h1>
-  <span class="sub" id="summary"></span>
-  <span class="flex1"></span>
-  <span class="sub" id="who"></span>
-  <button id="addDevice" hidden title="get a 6-digit code to sign in as yourself on another device (valid 10 min, single use)">Login code</button>
-  <button id="shareBadge" hidden title="you opened a share link — your own login is untouched; click to return to it">shared view &times;</button>
-  <button id="apprBtn" hidden title="queued AI calls awaiting approval">approvals <b id="apprN"></b></button>
-  <button id="gearBtn" hidden title="settings">&#9881;</button>
-  <button id="logoutBtn" hidden>logout</button>
+<header class="top">
+  <div class="brand">Anchor<b>Bolt</b></div>
+  <div class="sum" id="summary"></div>
+  <div class="acts">
+    <span class="who" id="who"></span>
+    <button id="apprBtn" class="btn" hidden title="AI calls that wait for a person, and the recent decisions">Approvals <b id="apprN"></b></button>
+    <button id="shareBadge" class="btn" hidden title="you opened a share link — your own login is untouched; click to return to it">Shared view &times;</button>
+    <button id="addDevice" class="btn grow" hidden title="get a 6-digit code to sign in as yourself on another device (valid 10 min, single use)">Login code</button>
+    <button id="gearBtn" class="btn icon" hidden title="Settings" aria-label="Settings"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"></path></svg></button>
+    <button id="logoutBtn" class="txt" hidden>Log out</button>
+  </div>
 </header>
 <div id="apprPanel" hidden></div>
-<div id="tenantWrap" class="boxWrap" hidden>
-  <div class="boxHead"><span class="glabel">about this server</span>
-    <button class="miniBtn" id="tenantEdit" hidden>Edit</button></div>
-  <div id="tenantText" class="descText"></div>
-  <div id="tenantMeta" class="descMeta"></div>
-  <div id="tenantForm" class="descForm" hidden>
-    <textarea id="tenantInput" maxlength="2000"></textarea>
-    <div class="descNote">Viewers can read this too. No passwords.</div>
-    <div class="descRow"><button class="miniBtn" id="tenantSave">Save</button>
-      <button class="miniBtn" id="tenantCancel">Cancel</button>
-      <span class="rdNote" id="tenantCount"></span><span class="descErr" id="tenantErr"></span></div>
-  </div>
-</div>
-<div id="tabs" hidden></div>
-<div id="grid"></div>
-<div id="empty" hidden>no apps have reported yet &mdash; run
-  <code>anchorbolt start &lt;app&gt; --server &lt;this url&gt;</code></div>
+<main class="page">
+  <section class="sheet" id="attn" hidden>
+    <div class="rule" id="attnRule"></div>
+    <div id="attnNow"></div>
+    <div class="empty" id="attnEmpty" hidden>Nothing. Every app that reports is running, and nothing happened since the last clear.</div>
+    <div id="attnPast" hidden><div class="sub" id="attnPastRule"></div><div id="attnPastRows"></div></div>
+  </section>
+  <section class="sheet tiles" id="appsSheet">
+    <div class="rule" id="appsRule">Apps</div>
+    <div id="tabs" class="seg" hidden></div>
+    <div id="grid" class="grid"></div>
+    <div id="empty" hidden>No app has reported yet. On the venue machine, run
+      <code>anchorbolt start &lt;app&gt; --server &lt;this url&gt;</code></div>
+  </section>
+  <section class="sheet about" id="tenantWrap" hidden>
+    <div class="rule">About this server</div>
+    <button class="rule r" id="tenantEdit" hidden>Edit</button>
+    <div id="tenantText" class="descText"></div>
+    <div id="tenantMeta" class="descMeta"></div>
+    <div id="tenantForm" class="descForm" hidden>
+      <textarea id="tenantInput" maxlength="2000"></textarea>
+      <div class="descNote">Viewers can read this too. No passwords.</div>
+      <div class="descRow"><button class="btn sm" id="tenantSave">Save</button>
+        <button class="btn sm" id="tenantCancel">Cancel</button>
+        <span class="rdNote" id="tenantCount"></span><span class="descErr" id="tenantErr"></span></div>
+    </div>
+  </section>
+</main>
 
 <div id="login" hidden>
   <div id="loginBox">
@@ -252,11 +264,11 @@
 </div>
 
 <template id="cardTpl">
-    <div class="thumbWrap"><span class="none">no thumbnail</span><img hidden>
-      <div class="offlay" hidden><span class="who"></span></div></div>
+    <div class="thumb"><img hidden alt=""><div class="over" hidden></div><div class="flag chip" hidden></div></div>
     <div class="meta">
-      <span class="name"><span class="dot"></span><span class="gbadge" hidden></span><span class="label"></span><span class="abadge" hidden></span></span>
-      <span class="stats"></span>
+      <div class="grp"></div>
+      <div class="nm"><span class="title"></span><span class="badge" hidden></span></div>
+      <div class="stat"><span class="st"><span class="up"></span><span class="note"></span></span><span class="age" hidden></span><button class="btn sm set" hidden>Set hours</button></div>
     </div></template>
 <script src="{{asset:dashboard.js}}"></script>
 </body>
