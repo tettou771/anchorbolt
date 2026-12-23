@@ -20,6 +20,7 @@
 #include "Serve.h"
 #include "DashboardFiles.h"
 #include "OAuth.h"
+#include "ScheduledHours.h"
 #include "Token.h"
 #include "common/Control.h"
 
@@ -141,7 +142,8 @@ struct AppState {
     int      clockSkewSec = 0;                      // venue clock minus ours, last request
     bool     hidden = false;                        // hidden from the wall (restorable)
     bool     notifiedOffline = false;               // offline state (red dot; may be quiet)
-    bool     offlineQuiet = false;                  // this offline followed a clean stop
+    bool     offlineAnnounced = false;              // this offline was sent to the sinks
+    hours::Kind hoursSeen = hours::Kind::Unset;     // scheduled hours at the watcher's last pass
     int64_t  lastStopUnix = 0;                      // last clean 'stop' event; persisted
     vector<unsigned char> thumb;                    // newest JPEG (by record time)
     int64_t  thumbMs = 0;                           // its record time (unix ms)
@@ -1782,6 +1784,29 @@ string cleanDescription(const string& in, string& out) {
     return "";
 }
 
+// --- scheduled hours (ScheduledHours.h) ---------------------------------------
+// Per app, the hours in which it is supposed to run; only used to decide how
+// loud an offline is (the offline watcher, /api/apps, list_apps). A stored
+// object this machine cannot use (its zone does not load here) counts as
+// unset, with one notice per app.
+
+mutex g_hoursProblemMutex;
+set<string> g_hoursProblemLogged;
+
+// `all` is token::scheduledHours(): {app-id: stored object}.
+hours::State appHours(const string& id, const Json& all, chrono::system_clock::time_point now) {
+    auto it = all.find(id);
+    if (it == all.end()) return hours::State();
+    hours::State s = hours::stateAt(*it, now);
+    if (!s.problem.empty()) {
+        lock_guard<mutex> lock(g_hoursProblemMutex);
+        if (g_hoursProblemLogged.insert(id).second)
+            logNotice("anchorbolt") << id << ": scheduled hours not used, treated as unset ("
+                                    << s.problem << ")";
+    }
+    return s;
+}
+
 // The serve-wide description: config/tenant.json {description, editedBy, editedAt}.
 mutex g_tenantMutex;
 
@@ -3022,7 +3047,7 @@ Json fleetToolsList() {
     Json appArg = Json{{"app", {{"type", "string"}, {"description", "App id as shown by list_apps"}}}};
     Json tools = Json::array();
     tools.push_back(tool("list_apps",
-        "All apps this fleet server knows: id, live (venue reachable for commands), seconds since the venue last reported, unacked incident count, and, for those the app reports, the latest fps, uptime, memory, CPU % (cpuPercent: whole process, 100 = one busy core, can exceed 100; cpuThreadMaxPercent: busiest thread, at most 100) and git commit (left out when it does not).",
+        "All apps this fleet server knows: id, live (venue reachable for commands), seconds since the venue last reported, unacked incident count, and, for those the app reports, the latest fps, uptime, memory, CPU % (cpuPercent: whole process, 100 = one busy core, can exceed 100; cpuThreadMaxPercent: busiest thread, at most 100) and git commit (left out when it does not). hours says whether the app is inside its scheduled hours (in / out / unset, with nextFrom, the next start, when out); an offline app whose hours are out is expected to be off.",
         Json::object(), Json::array()));
     tools.push_back(tool("search_logs",
         "Case-insensitive substring search over an app's stored log lines (app log + supervisor events), newest day first. Great for 'what happened last night': try queries like ERROR, unresponsive, restarting, [update]. Lines start with the time this server got them; a time inside the text is the venue's own clock.",
@@ -3143,6 +3168,8 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         Json list = Json::array();
         auto now = chrono::steady_clock::now();
         string d = dataDir.string();
+        Json schedules = token::scheduledHours(d);
+        auto wallNow = chrono::system_clock::now();
         lock_guard<mutex> lock(g_appsMutex);
         for (auto& [id, st] : g_apps) {
             if (!opSeesApp(op, d, id)) continue;  // out-of-scope apps stay hidden
@@ -3156,6 +3183,9 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
                               "cpuThreadMaxPercent", "git", "version"}) {
                 if (h.contains(key)) e[key] = h[key];
             }
+            hours::State hs = appHours(id, schedules, wallNow);
+            e["hours"] = hours::kindName(hs.kind);
+            if (hs.next) e["nextFrom"] = hours::nextFromJson(*hs.next);
             list.push_back(e);
         }
         return mcpJson(list);
@@ -3902,6 +3932,51 @@ int cmdServe(const vector<string>& args) {
         serveEvent(dataDir, app, "description",
                    text.empty() ? "description cleared by " + by
                                 : "description changed by " + by);
+        res.set_content("ok", "text/plain");
+    });
+
+    // Scheduled hours (ScheduledHours.h): written like a description
+    // (operator and up, dashboard session, app in scope), read by every role
+    // on /api/apps. {"app", "scheduledHours": {tz, week} | null}; null clears
+    // them (back to unset). Every change is an app event.
+    svr.Post("/api/app/scheduled-hours", [dataDir, requireSession, appVisible, currentOp, parseBody](
+                                              const httplib::Request& req, httplib::Response& res) {
+        if (!requireSession(req, res, 2)) return;
+        Json body;
+        if (!parseBody(req, res, body)) return;
+        string app = jsafe::str(body, "app");
+        if (!validAppId(app)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
+        if (!appVisible(req, app)) { res.status = 404; return; }
+        if (!body.contains("scheduledHours")) {
+            res.status = 400;
+            res.set_content("scheduledHours is required (null clears it)", "text/plain");
+            return;
+        }
+        Json norm;   // null = unset
+        if (!body["scheduledHours"].is_null()) {
+            string err = hours::validate(body["scheduledHours"], norm);
+            if (!err.empty()) { res.status = 400; res.set_content(err, "text/plain"); return; }
+        }
+        // Only an app this serve knows (it reported, or holds a token).
+        bool known = false;
+        {
+            lock_guard<mutex> lock(g_appsMutex);
+            known = g_apps.count(app) > 0;
+        }
+        Json all = token::scheduledHours(dataDir.string());
+        if (!known && !all.contains(app)) { res.status = 404; return; }
+        Json before = all.contains(app) ? all[app] : Json();
+        if (before == norm) { res.set_content("ok", "text/plain"); return; }
+        if (!token::setScheduledHours(dataDir.string(), app, norm)) {
+            res.status = 500;
+            res.set_content("could not save the scheduled hours", "text/plain");
+            return;
+        }
+        auto op = currentOp(req);
+        string by = op ? op->name : string("open dashboard");
+        serveEvent(dataDir, app, "hours",
+                   norm.is_null() ? "scheduled hours cleared by " + by
+                                  : "scheduled hours changed by " + by);
         res.set_content("ok", "text/plain");
     });
 
@@ -4844,6 +4919,8 @@ int cmdServe(const vector<string>& args) {
         string d = dataDir.string();
         Json groups = token::loadGroups(d);
         Json descs = token::descriptions(d);
+        Json schedules = token::scheduledHours(d);
+        auto wallNow = chrono::system_clock::now();
         Json list = Json::array();
         auto now = chrono::steady_clock::now();
         lock_guard<mutex> lock(g_appsMutex);
@@ -4872,6 +4949,21 @@ int cmdServe(const vector<string>& args) {
                             {"health", st.health},
                             // venue clock minus ours, only when it is off by 30 s or more
                             {"clockSkewSec", abs(st.clockSkewSec) >= 30 ? st.clockSkewSec : 0}});
+            {
+                // Scheduled hours and, while offline, since when and why: the
+                // dashboard alerts on an offline unless the hours are "out".
+                Json& e = list.back();
+                hours::State hs = appHours(id, schedules, wallNow);
+                if (schedules.contains(id)) e["scheduledHours"] = schedules[id];
+                e["hours"] = hours::kindName(hs.kind);
+                if (hs.kind == hours::Kind::In) e["hoursUntil"] = hs.until;
+                if (hs.next) e["nextFrom"] = hours::nextFromJson(*hs.next);
+                if (st.notifiedOffline) {
+                    e["offlineSince"] = st.lastSeenUnix;
+                    // the watcher's test for a clean stop before the silence
+                    e["offlineCause"] = st.lastStopUnix >= st.lastSeenUnix - 15 ? "stop" : "noStop";
+                }
+            }
             if (descs.contains(id)) list.back()["description"] = descs[id];
             if (g_rdLinks) list.back()["remoteDesktop"] = st.remoteDesktop;
             // Records of kinds this server does not know (the dashboard
@@ -5576,14 +5668,29 @@ int cmdServe(const vector<string>& args) {
     // time stops moving). It also sends each app's late-events summary once
     // a resend burst is over. First pass only baselines (a serve restart must not re-announce
     // every long-gone app); transitions after that fire offline / online.
+    // How loud an offline is depends on the app's scheduled hours
+    // (ScheduledHours.h): in -> always announced, out -> never, unset -> unless
+    // a clean stop came first. An offline app whose hours begin (or are set
+    // so that it is in them) is announced then; "online" goes out only after
+    // an announced offline.
     // Fresh apps also feed per-app uptime-kuma sinks.
     thread offlineWatcher([dataDir, opt]() {
         bool baseline = true;
+        // "for 45s", "for 12 min", "for 3 h 5 min"
+        auto silence = [](int64_t sec) {
+            if (sec < 120) return to_string(max<int64_t>(sec, 0)) + "s";
+            int64_t m = sec / 60;
+            if (m < 120) return to_string(m) + " min";
+            return to_string(m / 60) + " h " + to_string(m % 60) + " min";
+        };
         while (!g_stop) {
-            // kinds: 0 = offline (announced by a clean stop -> quiet),
-            //        1 = offline unexpected, 2 = online, 3 = kuma tick
-            vector<pair<string, int>> events;
+            enum Kind { Quiet, Offline, Online, Kuma };
+            struct Ev { string id; Kind kind; string text; };   // Quiet: a log line
+            vector<Ev> events;
             vector<pair<string, pair<string, string>>> late;   // id -> (event, text)
+            Json schedules = token::scheduledHours(dataDir.string());
+            auto wallNow = chrono::system_clock::now();
+            int64_t nowUnix = chrono::duration_cast<chrono::seconds>(wallNow.time_since_epoch()).count();
             {
                 lock_guard<mutex> lock(g_appsMutex);
                 auto now = chrono::steady_clock::now();
@@ -5594,48 +5701,89 @@ int cmdServe(const vector<string>& args) {
                     if (!reported) continue;
                     bool offline =
                         now - st.lastSeen > chrono::seconds(opt.offlineAfterSec);
+                    hours::Kind hk = appHours(id, schedules, wallNow).kind;
                     if (baseline) {
                         st.notifiedOffline = offline;
-                        st.offlineQuiet = offline;   // never re-announce across a serve restart
+                        // Never re-announce across a serve restart, except an
+                        // offline outside the hours: the start of the hours
+                        // announces it, as without the restart.
+                        st.offlineAnnounced = offline && hk != hours::Kind::Out;
                     } else if (offline != st.notifiedOffline) {
                         st.notifiedOffline = offline;
                         if (offline) {
-                            // A clean 'stop' at/after the last heartbeat announced
-                            // this silence (UPS / OS shutdown): red dot, no page.
-                            // No stop -> power cut / crash / vanished network.
-                            st.offlineQuiet = st.lastStopUnix >= st.lastSeenUnix - 15;
-                            events.push_back({id, st.offlineQuiet ? 0 : 1});
+                            // A clean 'stop' at/after the last heartbeat came
+                            // before this silence (UPS / OS shutdown). No stop ->
+                            // power cut / crash / vanished network.
+                            bool afterStop = st.lastStopUnix >= st.lastSeenUnix - 15;
+                            string waited = "nothing heard from the venue for " +
+                                            to_string(opt.offlineAfterSec) + "s";
+                            if (hk == hours::Kind::In) {
+                                // In hours an offline is announced even after a
+                                // clean stop: a stop only says the venue got to
+                                // run its stop path, not that a person meant to
+                                // stop it (a UPS that shuts the machine down on a
+                                // power cut produces a clean stop). Intent is
+                                // expressed by the scheduled hours, not by the stop.
+                                st.offlineAnnounced = true;
+                                events.push_back({id, Offline,
+                                                  string("offline during scheduled hours (") +
+                                                      (afterStop ? "after a stop" : "no stop received") +
+                                                      "): " + waited});
+                            } else if (hk == hours::Kind::Out) {
+                                st.offlineAnnounced = false;
+                                events.push_back({id, Quiet, "offline outside scheduled hours; not notifying"});
+                            } else if (afterStop) {
+                                // No hours set: the stop announced this silence.
+                                st.offlineAnnounced = false;
+                                events.push_back({id, Quiet, "offline after a clean stop; not notifying"});
+                            } else {
+                                st.offlineAnnounced = true;
+                                events.push_back({id, Offline, waited + " (no stop received - unexpected)"});
+                            }
                         } else {
                             // online: only worth a page if the offline paged.
-                            events.push_back({id, st.offlineQuiet ? 0 : 2});
-                            st.offlineQuiet = false;
+                            if (st.offlineAnnounced)
+                                events.push_back({id, Online, "the venue is reporting again"});
+                            else
+                                events.push_back({id, Quiet, "online again after an offline that was not announced; not notifying"});
+                            st.offlineAnnounced = false;
                         }
+                    } else if (offline && !st.offlineAnnounced && hk == hours::Kind::In) {
+                        // Still offline, never announced, and now inside the
+                        // hours: they began while it was off (a machine nobody
+                        // switched on in the morning), or were just set so.
+                        st.offlineAnnounced = true;
+                        events.push_back({id, Offline,
+                                          string(st.hoursSeen == hours::Kind::Out
+                                                     ? "offline at the start of scheduled hours"
+                                                     : "offline during scheduled hours") +
+                                              ": nothing heard from the venue for " +
+                                              silence(nowUnix - st.lastSeenUnix)});
                     }
+                    st.hoursSeen = hk;
                     // uptime-kuma beats while the venue reports AND the app
                     // answers its health check (a hung app still sends records).
                     if (!offline && st.responding)
-                        events.push_back({id, 3});
+                        events.push_back({id, Kuma, ""});
                 }
             }
             baseline = false;
             for (auto& [id, sum] : late) serveNotify(dataDir, id, sum.first, sum.second);
-            for (auto& [id, kind] : events) {
-                if (kind == 0) {
-                    // quiet transition — the record lives in the log, not a webhook
-                    logNotice("anchorbolt") << id << " offline/online after a clean stop; not notifying";
-                } else if (kind == 1) {
-                    serveNotify(dataDir, id, "offline",
-                                "nothing heard from the venue for " + to_string(opt.offlineAfterSec) +
-                                "s (no stop received - unexpected)");
-                } else if (kind == 2) {
-                    serveNotify(dataDir, id, "online", "the venue is reporting again");
+            for (auto& ev : events) {
+                if (ev.kind == Quiet) {
+                    // the record lives in the log, not a webhook
+                    logNotice("anchorbolt") << ev.id << " " << ev.text;
+                } else if (ev.kind == Offline) {
+                    serveNotify(dataDir, ev.id, "offline", ev.text);
+                } else if (ev.kind == Online) {
+                    serveNotify(dataDir, ev.id, "online", ev.text);
                 } else {
                     shared_ptr<Notifier> n;
                     {
                         lock_guard<mutex> lk(g_serveNotifierMutex);
                         n = g_serveNotifier;
                     }
-                    if (n) n->healthyTick(id);
+                    if (n) n->healthyTick(ev.id);
                 }
             }
             for (int i = 0; i < 100 && !g_stop; ++i)
