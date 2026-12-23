@@ -11,7 +11,8 @@
 # malformed frames, JSON records and images mixed in one request, a record
 # kind the server does not know, and a venue against a server without /api/v;
 # thumbnail timing in /api/apps (thumbAgeSec, thumbEverySec) and
-# Cache-Control: no-store on API replies.
+# Cache-Control: no-store on API replies. Also: a second serve on the same
+# port refuses to start.
 #
 #   scripts/dev/records-smoke.sh <path to anchorbolt binary>
 #
@@ -63,6 +64,7 @@ URL=http://127.0.0.1:$PORT
 NOTIFY_WITHIN=20                      # serve --notify-within for this test
 
 SERVE_PID=
+SERVE2_PID=
 START_PID=
 HOOK_PID=
 STUB_PID=
@@ -83,6 +85,7 @@ cleanup() {
     [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
     local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
     [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
+    [ -n "$SERVE2_PID" ] && kill -9 "$SERVE2_PID" 2>/dev/null
     [ -n "$HOOK_PID" ] && kill -9 "$HOOK_PID" 2>/dev/null
     [ -n "$STUB_PID" ] && kill -9 "$STUB_PID" 2>/dev/null
     [ -n "$LIMIT_PID" ] && kill -9 "$LIMIT_PID" 2>/dev/null
@@ -294,6 +297,30 @@ CTOKEN=$("$SBIN" token agent new capapp --data "$DATA" | grep -o 'tc-[0-9a-f]*' 
 # Fleet-wide notifications (serve moves this to config/notify.json).
 echo '[{"url": "http://127.0.0.1:'$HOOK_PORT'/hook"}]' > "$DATA/sinks.json"
 start_serve
+
+# A second serve on the same port must refuse to start, not listen beside the
+# first and take half its requests. (A serve stopped and started again at
+# once on the same port, over TIME_WAIT leftovers, is c. and e. below.)
+log "0. a second serve on the same port is refused"
+"$SBIN" serve --data "$T/data-second" --port "$PORT" --bind 127.0.0.1 --remote-desktop-links off \
+    > "$T/serve2.log" 2>&1 &
+SERVE2_PID=$!
+for _ in $(seq 50); do kill -0 "$SERVE2_PID" 2>/dev/null || break; sleep 0.1; done
+if kill -0 "$SERVE2_PID" 2>/dev/null; then
+    kill -9 "$SERVE2_PID"; wait "$SERVE2_PID" 2>/dev/null; RC2="still running after 5 s"
+else
+    wait "$SERVE2_PID"; RC2=$?
+fi
+SERVE2_PID=
+grep -h 'already listening' "$T/serve2.log" | sed 's/^/  second serve: /'
+UP=$(curl -s -o /dev/null -w '%{http_code}' "$URL/")
+if [[ "$RC2" =~ ^[1-9][0-9]*$ ]] && grep -q "already listening on 127.0.0.1:$PORT" "$T/serve2.log" \
+        && [ "$UP" = 200 ] && kill -0 "$SERVE_PID" 2>/dev/null; then
+    result PASS "0. second serve on port $PORT exits $RC2 with the message; the first still answers"
+else
+    result FAIL "0. second serve: exit $RC2, first serve HTTP $UP (see $T/serve2.log)"
+fi
+
 start_venue
 
 log "a. baseline (20 s)"
