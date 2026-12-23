@@ -8,11 +8,17 @@ using namespace tc;
 
 // Time zones come from C++20 <chrono> (the IANA database: libstdc++ reads
 // the system's tzdata, MSVC asks the ICU that ships with Windows 10 1903 and
-// later). libc++ (macOS) has no time zone database in its default build yet;
-// there every zone counts as unknown, so hours cannot be saved and stored
-// ones are unset.
+// later). libc++ (macOS) has no time zone database in its default build yet
+// (it says so with _LIBCPP_HAS_NO_TIME_ZONE_DATABASE, or
+// _LIBCPP_HAS_TIME_ZONE_DATABASE 0 in newer versions, and keeps
+// __cpp_lib_chrono below 201907 until it is complete); there every zone
+// counts as unknown, so hours cannot be saved and stored ones are unset.
 #if defined(_LIBCPP_VERSION)
-#  if defined(__cpp_lib_chrono) && __cpp_lib_chrono >= 201907L
+#  if defined(_LIBCPP_HAS_NO_TIME_ZONE_DATABASE)
+#    define AB_HAVE_TZDB 0
+#  elif defined(_LIBCPP_HAS_TIME_ZONE_DATABASE) && !_LIBCPP_HAS_TIME_ZONE_DATABASE
+#    define AB_HAVE_TZDB 0
+#  elif defined(__cpp_lib_chrono) && __cpp_lib_chrono >= 201907L
 #    define AB_HAVE_TZDB 1
 #  else
 #    define AB_HAVE_TZDB 0
@@ -25,8 +31,11 @@ namespace hours {
 
 namespace {
 
-// Day keys by weekday::c_encoding() (0 = Sunday), and in the stored order.
+#if AB_HAVE_TZDB
+// Day keys by weekday::c_encoding() (0 = Sunday).
 const char* const kByWeekday[7] = {"sun", "mon", "tue", "wed", "thu", "fri", "sat"};
+#endif
+// Day keys in the stored order.
 const char* const kWeek[7] = {"mon", "tue", "wed", "thu", "fri", "sat", "sun"};
 
 // "HH:MM" (two digits each) -> minutes of the day, 0..1440 (24:00 only as
@@ -92,25 +101,19 @@ bool dayRange(const Json& week, const char* key, int& start, int& end) {
 
 // The instant of a wall-clock time in the zone, never throwing: a time the
 // DST change skips is the moment the clock jumps past it; a time that
-// happens twice is its first occurrence still after `now` (else the first).
-chrono::sys_seconds resolve(const chrono::time_zone* tz, chrono::local_seconds lt,
-                            chrono::sys_seconds now) {
+// happens twice is its first occurrence. Starts and ends alike.
+chrono::sys_seconds resolve(const chrono::time_zone* tz, chrono::local_seconds lt) {
     using namespace chrono;
     local_info info = tz->get_info(lt);
     if (info.result == local_info::nonexistent) return info.first.end;
-    sys_seconds at = sys_seconds((lt - info.first.offset).time_since_epoch());
-    if (info.result == local_info::ambiguous && at <= now)
-        at = sys_seconds((lt - info.second.offset).time_since_epoch());
-    return at;
+    return sys_seconds((lt - info.first.offset).time_since_epoch());
 }
 
-// A wall-clock time in the zone as a Moment ("today" against `today`).
-Moment moment(const chrono::time_zone* tz, chrono::local_seconds lt, chrono::local_days today,
-              chrono::sys_seconds now) {
+// A range's wall-clock bound as a Moment ("today" against `today`).
+Moment moment(chrono::local_seconds lt, chrono::sys_seconds at, chrono::local_days today) {
     using namespace chrono;
     local_days d = floor<days>(lt);
     int min = (int)floor<minutes>(lt - d).count();
-    sys_seconds at = resolve(tz, lt, now);
     return Moment{(int64_t)at.time_since_epoch().count(), kByWeekday[weekday(d).c_encoding()],
                   formatTime(min), d == today};
 }
@@ -191,23 +194,27 @@ State stateAt(const Json& stored, chrono::system_clock::time_point t) {
         sys_seconds now = floor<seconds>(t);
         local_seconds lt = tz->to_local(now);
         local_days today = floor<days>(lt);
-        // Ranges are compared on the zone's wall clock, from the local date
-        // they start on: on a DST day the skipped hour never comes and the
-        // repeated one counts twice. A range belongs to the day it starts
-        // on, so yesterday's may still run (it crosses midnight).
-        auto rangeOf = [&](int d, local_seconds& from, local_seconds& to) {
+        // A range belongs to the local date it starts on and runs from its
+        // wall-clock "from" to its wall-clock "to" (the next date when it
+        // crosses midnight), each made an instant (resolve()); now is
+        // tested against the instants, so a time the DST change repeats
+        // does not open the range twice. Yesterday's range may still run.
+        struct Range { local_seconds fromL, toL; sys_seconds from, to; };
+        auto rangeOf = [&](int d, Range& r) {
             local_days day = today + days(d);
             int a = 0, b = 0;
             if (!dayRange(week, kByWeekday[weekday(day).c_encoding()], a, b)) return false;
-            from = local_seconds(day) + minutes(a);
-            to = local_seconds(day) + minutes(b);
-            return true;
+            r.fromL = local_seconds(day) + minutes(a);
+            r.toL = local_seconds(day) + minutes(b);
+            r.from = resolve(tz, r.fromL);
+            r.to = resolve(tz, r.toL);
+            return r.to > r.from;   // empty only if a DST change swallows it
         };
-        local_seconds from, to, end{};
+        Range r, end{};
         bool in = false;
         for (int d : {-1, 0}) {
-            if (rangeOf(d, from, to) && from <= lt && lt < to) {
-                if (!in || to > end) end = to;
+            if (rangeOf(d, r) && r.from <= now && now < r.to) {
+                if (!in || r.to > end.to) end = r;
                 in = true;
             }
         }
@@ -217,24 +224,23 @@ State stateAt(const Json& stored, chrono::system_clock::time_point t) {
             for (bool grew = true; grew;) {
                 grew = false;
                 for (int d = 0; d <= 8; ++d) {
-                    if (rangeOf(d, from, to) && from <= end && to > end) {
-                        end = to;
+                    if (rangeOf(d, r) && r.from <= end.to && r.to > end.to) {
+                        end = r;
                         grew = true;
                     }
                 }
             }
             s.kind = Kind::In;
-            s.until = moment(tz, end, today, now);
+            // Carried on for a whole week, the hours never end: no until.
+            if (end.to - now < days(7)) s.until = moment(end.toL, end.to, today);
             return s;
         }
         s.kind = Kind::Out;
         // Next start: later today, then the following 7 days (the same
         // weekday a week on included).
         for (int d = 0; d <= 7; ++d) {
-            if (!rangeOf(d, from, to) || from <= lt) continue;
-            Moment m = moment(tz, from, today, now);
-            if (m.unixSec <= now.time_since_epoch().count()) continue;
-            s.next = m;
+            if (!rangeOf(d, r) || r.from <= now) continue;
+            s.next = moment(r.fromL, r.from, today);
             break;
         }
     } catch (const exception& e) {
@@ -257,6 +263,67 @@ const char* kindName(Kind k) {
 
 Json momentJson(const Moment& m) {
     return Json{{"unix", m.unixSec}, {"day", m.day}, {"time", m.time}, {"today", m.today}};
+}
+
+void preload() {
+#if AB_HAVE_TZDB
+    try {
+        (void)chrono::get_tzdb();
+    } catch (...) {   // no database here: every zone counts as unknown
+    }
+#endif
+}
+
+PassOut decide(const PassIn& p) {
+    bool wasOffline = p.wasOffline, announced = p.announced;
+    if (p.firstPass) {
+        if (p.restored) {
+            wasOffline = true;   // loaded as an offline card
+        } else {
+            // An older serve kept no flag: an offline counts as announced
+            // unless a clean stop came first (what that serve did).
+            wasOffline = p.offline;
+            announced = p.offline && !p.afterStop;
+        }
+    }
+    PassOut o;
+    o.announced = announced;
+    if (p.offline && !wasOffline) {
+        if (p.hoursNow == Kind::In) {
+            // In hours an offline is announced even after a clean stop: a
+            // stop only says the venue got to run its stop path, not that a
+            // person meant to stop it (a UPS that shuts the machine down on a
+            // power cut produces a clean stop). Intent is expressed by the
+            // scheduled hours, not by the stop.
+            o = {Say::Offline, p.afterStop ? Text::DuringAfterStop : Text::DuringNoStop, true, false};
+        } else if (p.hoursNow == Kind::Out) {
+            o = {Say::Log, Text::QuietOutside, false, false};
+        } else if (p.afterStop) {
+            // No hours set: the stop announced this silence.
+            o = {Say::Log, Text::QuietAfterStop, false, false};
+        } else {
+            o = {Say::Offline, Text::Unexpected, true, false};
+        }
+    } else if (!p.offline && wasOffline) {
+        // online: only worth a page if the offline paged.
+        if (announced) o = {Say::Online, Text::Online, false, false};
+        else if (p.firstPass) o = {Say::Nothing, Text::None, false, false};   // a card from before the restart
+        else o = {Say::Log, Text::QuietOnline, false, false};
+    } else if (p.offline && !announced) {
+        if (p.hoursNow == Kind::In) {
+            // Still offline, never announced, and now inside the hours: they
+            // began while it was off (a machine nobody switched on in the
+            // morning, or serve was down then), or were just set so.
+            bool atStart = !p.firstPass && p.hoursBefore == Kind::Out;
+            o = {Say::Offline, atStart ? Text::AtStart : Text::During, true, true};
+        } else if (p.hoursNow == Kind::Unset && !p.afterStop) {
+            // Hours cleared (or their zone stopped loading) during an
+            // offline that began outside them, without a stop: what unset
+            // would have announced.
+            o = {Say::Offline, Text::Unexpected, true, true};
+        }
+    }
+    return o;
 }
 
 // --- selftest ---------------------------------------------------------------
@@ -473,8 +540,8 @@ int cmdSelftest(const vector<string>& args) {
     at("autumn: start at its first occurrence", autumn, utc(2026, 10, 25, 0, 0),
        outNext(unixOf(utc(2026, 10, 25, 0, 30)), "sun", "02:30", true));
     at("autumn: in at the first 02:30", autumn, utc(2026, 10, 25, 0, 30), inUntil(sun0400, "sun", "04:00", true));
-    at("autumn: the repeated 02:15 CET is before from again", autumn, utc(2026, 10, 25, 1, 15),
-       outNext(unixOf(utc(2026, 10, 25, 1, 30)), "sun", "02:30", true));
+    at("autumn: the repeated 02:15 CET is inside (the range began at the first 02:30)", autumn,
+       utc(2026, 10, 25, 1, 15), inUntil(sun0400, "sun", "04:00", true));
     at("autumn: to in CET (04:00 = 03:00 UTC)", autumn, utc(2026, 10, 25, 2, 59, 59),
        inUntil(sun0400, "sun", "04:00", true));
     at("autumn: out at 04:00 CET", autumn, utc(2026, 10, 25, 3, 0),
@@ -488,9 +555,136 @@ int cmdSelftest(const vector<string>& args) {
        inUntil(sun0300, "sun", "03:00", true));
     at("autumn, across midnight: out at 03:00 CET", autumnNight, utc(2026, 10, 25, 2, 0),
        outNext(unixOf(utc(2026, 10, 31, 21, 0)), "sat", "22:00", false));
+    // Ending at a time that happens twice: Saturday 22:00 to 02:30, autumn
+    // night. It ends at the first 02:30 (00:30 UTC) and does not open again
+    // during the repeated hour.
+    Json autumnEnd = Json{{"tz", "Europe/Rome"}, {"week", Json{{"sat", day("22:00", "02:30")}}}};
+    int64_t endFirst = unixOf(utc(2026, 10, 25, 0, 30));
+    string nextSat = outNext(unixOf(utc(2026, 10, 31, 21, 0)), "sat", "22:00", false);
+    at("autumn, ends at a repeated time: in before the first 02:30", autumnEnd, utc(2026, 10, 25, 0, 15),
+       inUntil(endFirst, "sun", "02:30", true));
+    at("autumn, ends at a repeated time: out at the first 02:30", autumnEnd, utc(2026, 10, 25, 0, 30), nextSat);
+    at("autumn, ends at a repeated time: out at the repeated 02:15", autumnEnd, utc(2026, 10, 25, 1, 15), nextSat);
+    at("autumn, ends at a repeated time: out after the repeated 02:30", autumnEnd, utc(2026, 10, 25, 1, 45),
+       nextSat);
+
+    // A zone with a non-hour offset: Asia/Kolkata (UTC+5:30), Asia/Kathmandu (UTC+5:45).
+    Json kolkata = Json{{"tz", "Asia/Kolkata"}, {"week", Json{{"mon", day("09:00", "17:00")}}}};
+    at("UTC+5:30: one second before from", kolkata, utc(2026, 12, 28, 3, 29, 59),
+       outNext(unixOf(utc(2026, 12, 28, 3, 30)), "mon", "09:00", true));
+    at("UTC+5:30: in at from", kolkata, utc(2026, 12, 28, 3, 30),
+       inUntil(unixOf(utc(2026, 12, 28, 11, 30)), "mon", "17:00", true));
+    at("UTC+5:30: out at to", kolkata, utc(2026, 12, 28, 11, 30),
+       outNext(unixOf(utc(2027, 1, 4, 3, 30)), "mon", "09:00", false));
+    at("UTC+5:45: in across midnight", Json{{"tz", "Asia/Kathmandu"}, {"week", Json{{"sun", day("23:00", "01:00")}}}},
+       utc(2026, 12, 27, 18, 45), inUntil(unixOf(utc(2026, 12, 27, 19, 15)), "mon", "01:00", true));
+
+    // Hours that never end: no until.
+    {
+        Json allDay = Json::object(), allFrom9 = Json::object(), sixDays = Json::object();
+        for (auto d : kWeek) {
+            allDay[d] = day("00:00", "24:00");
+            allFrom9[d] = day("09:00", "09:00");
+            if (string(d) != "thu") sixDays[d] = day("00:00", "24:00");
+        }
+        at("seven whole days: in, no until", Json{{"tz", "Asia/Tokyo"}, {"week", allDay}},
+           utc(2026, 12, 28, 3, 0), "in");
+        at("seven 09:00-09:00 days: in, no until", Json{{"tz", "Asia/Tokyo"}, {"week", allFrom9}},
+           utc(2026, 12, 28, 3, 0), "in");
+        at("six whole days: until the gap (Thursday 00:00)", Json{{"tz", "Asia/Tokyo"}, {"week", sixDays}},
+           utc(2026, 12, 28, 3, 0), inUntil(unixOf(utc(2026, 12, 30, 15, 0)), "thu", "00:00", false));
+    }
 #else
     cout << "hours-selftest: no time zone database in this build; zone cases skipped" << endl;
 #endif
+
+    // --- the offline watcher's decision (decide), its state table
+    {
+        using K = Kind;
+        struct Row {
+            const char* what;
+            PassIn in;
+            Say say; Text text; bool announced; bool late;
+        };
+        auto P = [](bool offline, bool wasOffline, bool announced, K now, K before, bool afterStop,
+                    bool first = false, bool restored = false) {
+            PassIn p;
+            p.offline = offline; p.wasOffline = wasOffline; p.announced = announced;
+            p.hoursNow = now; p.hoursBefore = before; p.afterStop = afterStop;
+            p.firstPass = first; p.restored = restored;
+            return p;
+        };
+        const Row rows[] = {
+            // going offline
+            {"in, offline after a stop", P(true, false, false, K::In, K::In, true),
+             Say::Offline, Text::DuringAfterStop, true, false},
+            {"in, offline without a stop", P(true, false, false, K::In, K::In, false),
+             Say::Offline, Text::DuringNoStop, true, false},
+            {"out, offline without a stop", P(true, false, false, K::Out, K::Out, false),
+             Say::Log, Text::QuietOutside, false, false},
+            {"out, offline after a stop", P(true, false, false, K::Out, K::Out, true),
+             Say::Log, Text::QuietOutside, false, false},
+            {"unset, offline after a stop", P(true, false, false, K::Unset, K::Unset, true),
+             Say::Log, Text::QuietAfterStop, false, false},
+            {"unset, offline without a stop", P(true, false, false, K::Unset, K::Unset, false),
+             Say::Offline, Text::Unexpected, true, false},
+            // coming back
+            {"back after an announced offline", P(false, true, true, K::Out, K::In, false),
+             Say::Online, Text::Online, false, false},
+            {"back after a quiet offline", P(false, true, false, K::Out, K::Out, false),
+             Say::Log, Text::QuietOnline, false, false},
+            // staying offline
+            {"offline, out -> in: at the start", P(true, true, false, K::In, K::Out, false),
+             Say::Offline, Text::AtStart, true, true},
+            {"offline after a stop, unset -> in: during", P(true, true, false, K::In, K::Unset, true),
+             Say::Offline, Text::During, true, true},
+            {"offline without a stop, out -> unset: unset text", P(true, true, false, K::Unset, K::Out, false),
+             Say::Offline, Text::Unexpected, true, true},
+            {"offline after a stop, out -> unset: quiet", P(true, true, false, K::Unset, K::Out, true),
+             Say::Nothing, Text::None, false, false},
+            {"offline, announced, in -> out: nothing", P(true, true, true, K::Out, K::In, false),
+             Say::Nothing, Text::None, true, false},
+            {"offline, announced, still in: nothing", P(true, true, true, K::In, K::In, true),
+             Say::Nothing, Text::None, true, false},
+            {"offline, out, still out: nothing", P(true, true, false, K::Out, K::Out, false),
+             Say::Nothing, Text::None, false, false},
+            {"online, nothing changes", P(false, false, false, K::In, K::Out, false),
+             Say::Nothing, Text::None, false, false},
+            // first pass, flag restored from the registry
+            {"restart: announced offline, still offline", P(true, false, true, K::In, K::Unset, false, true, true),
+             Say::Nothing, Text::None, true, false},
+            {"restart: announced offline, back -> online", P(false, false, true, K::Unset, K::Unset, false, true, true),
+             Say::Online, Text::Online, false, false},
+            {"restart: quiet offline (unset, stop), back -> nothing",
+             P(false, false, false, K::Unset, K::Unset, true, true, true), Say::Nothing, Text::None, false, false},
+            {"restart: online card, still online -> nothing", P(false, false, false, K::In, K::Unset, false, true, true),
+             Say::Nothing, Text::None, false, false},
+            {"restart: quiet offline (out), now in -> during", P(true, false, false, K::In, K::Unset, false, true, true),
+             Say::Offline, Text::During, true, true},
+            {"restart: quiet offline (out), still out -> nothing", P(true, false, false, K::Out, K::Unset, false, true, true),
+             Say::Nothing, Text::None, false, false},
+            {"restart: quiet offline (unset, stop), still offline -> nothing",
+             P(true, false, false, K::Unset, K::Unset, true, true, true), Say::Nothing, Text::None, false, false},
+            {"restart: not yet announced, unset, no stop -> unset text",
+             P(true, false, false, K::Unset, K::Unset, false, true, true), Say::Offline, Text::Unexpected, true, true},
+            // first pass, registry from an older serve (no flag)
+            {"old registry: offline without a stop counts as announced", P(true, false, false, K::Unset, K::Unset, false, true),
+             Say::Nothing, Text::None, true, false},
+            {"old registry: offline after a stop, unset -> quiet", P(true, false, false, K::Unset, K::Unset, true, true),
+             Say::Nothing, Text::None, false, false},
+            {"old registry: offline after a stop, in -> during", P(true, false, false, K::In, K::Unset, true, true),
+             Say::Offline, Text::During, true, true},
+            {"old registry: online -> nothing", P(false, false, false, K::In, K::Unset, false, true),
+             Say::Nothing, Text::None, false, false},
+        };
+        for (auto& r : rows) {
+            PassOut o = decide(r.in);
+            bool ok = o.say == r.say && o.text == r.text && o.announced == r.announced && o.late == r.late;
+            c.expect(ok, string("decide: ") + r.what,
+                     "say " + to_string((int)o.say) + " text " + to_string((int)o.text) +
+                         " announced " + to_string(o.announced) + " late " + to_string(o.late));
+        }
+    }
 
     if (c.fails) {
         cerr << "hours-selftest: " << c.fails << " of " << c.checks << " checks failed" << endl;

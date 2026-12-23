@@ -45,7 +45,8 @@ enum class Kind { Unset, In, Out };
 struct State {
     Kind kind = Kind::Unset;
     // In: the end of the range covering now (the latest, carried on through
-    // ranges that start by then).
+    // ranges that start by then). None when that carries on for a whole
+    // week (the hours never end).
     std::optional<Moment> until;
     std::optional<Moment> next;        // Out: next start (none when no day runs)
     // Set when a stored object could not be used (its zone does not load
@@ -61,6 +62,57 @@ const char* kindName(Kind k);   // "unset" | "in" | "out"
 
 // {"unix", "day", "time", "today"} for the API and MCP.
 tc::Json momentJson(const Moment& m);
+
+// Load the zone database now (serve start), so the first lookup does not
+// parse it while a caller holds a lock. Never throws.
+void preload();
+
+// --- the offline watcher's decision, one app, one pass ---------------------
+// How loud an offline is: hours in -> announced even after a clean stop;
+// out -> never; unset -> unless a clean stop came first. An offline app not
+// yet announced is announced once it is in hours (they began, or were set
+// so), or once its hours are unset and no clean stop came first. "online"
+// only follows an announced offline.
+
+struct PassIn {
+    bool offline = false;      // silent longer than --offline-after now
+    bool wasOffline = false;   // at the previous pass (first pass: see restored)
+    bool announced = false;    // this offline was announced (first pass: as restored)
+    Kind hoursNow = Kind::Unset;
+    Kind hoursBefore = Kind::Unset;   // at the previous pass
+    bool afterStop = false;    // a clean stop came right before the silence
+    bool firstPass = false;    // first pass after serve started
+    // First pass only: the registry held this app's announced flag. When it
+    // did, the app counts as offline at the previous pass (it was loaded as
+    // an offline card) with that flag; when not (a registry from an older
+    // serve), as offline only if offline now, announced unless after a stop.
+    bool restored = false;
+};
+
+enum class Say { Nothing, Log, Offline, Online };
+
+// Which text goes with it (the watcher words them).
+enum class Text {
+    None,
+    Unexpected,        // unset, no stop: "nothing heard ... (no stop received - unexpected)"
+    DuringAfterStop,   // in, went offline after a stop
+    DuringNoStop,      // in, went offline without a stop
+    AtStart,           // already offline when the hours began
+    During,            // already offline, now in hours (set so, or after a restart)
+    QuietAfterStop,    // log: unset, after a clean stop
+    QuietOutside,      // log: out of hours
+    QuietOnline,       // log: back, but the offline was not announced
+    Online,            // "the venue is reporting again"
+};
+
+struct PassOut {
+    Say say = Say::Nothing;
+    Text text = Text::None;
+    bool announced = false;    // the new flag
+    bool late = false;         // announces an offline that began before this pass
+};
+
+PassOut decide(const PassIn& in);
 
 // `anchorbolt-server hours-selftest` (not in the help): validation and
 // in/out/next-start cases, DST days included. Exit 0 when all pass.
