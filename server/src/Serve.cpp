@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <limits>
 #include <chrono>
 #include <cmath>
@@ -54,6 +55,8 @@
 
 #ifndef _WIN32
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #endif
 
@@ -3585,6 +3588,57 @@ void replyDashboardFile(httplib::Response& res, const dashboard::File& f) {
     res.set_content(reinterpret_cast<const char*>(f.data), f.size, type);
 }
 
+// Does something accept connections on host:port (an IP literal)? A
+// non-blocking connect with a short deadline answers it; sockets left in
+// TIME_WAIT by a stopped serve accept nothing, so they do not count. Run
+// before listening, it catches a double start, not a simultaneous one.
+bool acceptsConnections(const string& host, int port) {
+    sockaddr_storage addr{};
+    socklen_t len;
+    auto* a4 = reinterpret_cast<sockaddr_in*>(&addr);
+    auto* a6 = reinterpret_cast<sockaddr_in6*>(&addr);
+    if (inet_pton(AF_INET, host.c_str(), &a4->sin_addr) == 1) {
+        a4->sin_family = AF_INET;
+        a4->sin_port = htons(static_cast<uint16_t>(port));
+        len = sizeof(*a4);
+    } else if (inet_pton(AF_INET6, host.c_str(), &a6->sin6_addr) == 1) {
+        a6->sin6_family = AF_INET6;
+        a6->sin6_port = htons(static_cast<uint16_t>(port));
+        len = sizeof(*a6);
+    } else {
+        return false;
+    }
+    socket_t s = ::socket(addr.ss_family, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) return false;   // no such stack here
+#ifdef _WIN32
+    u_long nonblocking = 1;
+    ioctlsocket(s, FIONBIO, &nonblocking);
+    bool up = ::connect(s, reinterpret_cast<sockaddr*>(&addr), len) == 0;
+    bool pending = !up && WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
+    bool up = ::connect(s, reinterpret_cast<sockaddr*>(&addr), len) == 0;
+    bool pending = !up && errno == EINPROGRESS;
+#endif
+    if (pending) {
+        fd_set w;
+        FD_ZERO(&w);
+        FD_SET(s, &w);
+        timeval tv{0, 300 * 1000};   // loopback answers in microseconds
+        int err = 0;
+        socklen_t errLen = sizeof(err);
+        up = select(static_cast<int>(s) + 1, nullptr, &w, nullptr, &tv) == 1
+             && getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &errLen) == 0
+             && err == 0;
+    }
+#ifdef _WIN32
+    closesocket(s);
+#else
+    close(s);
+#endif
+    return up;
+}
+
 } // namespace
 
 int cmdServe(const vector<string>& args) {
@@ -3595,6 +3649,23 @@ int cmdServe(const vector<string>& args) {
         if (!setAllowedCommands(*opt.allowCommands, err)) {
             cerr << "anchorbolt-server serve: " << kAllowCommandsFlag << ": " << err
                  << " (groups: restart, live, update, call, reboot; or none)" << endl;
+            return 1;
+        }
+    }
+    // A serve already on this port (a double start) would otherwise listen
+    // beside it on some systems and take half its requests unnoticed: stop
+    // here, before anything is bound or written. The default bind serves both
+    // stacks, so both loopbacks are tried.
+    {
+        vector<string> probes;
+        if (opt.bindAddr.empty()) probes = {"::1", "127.0.0.1"};
+        else if (opt.bindAddr == "0.0.0.0") probes = {"127.0.0.1"};
+        else probes = {opt.bindAddr};
+        for (auto& host : probes) {
+            if (!acceptsConnections(host, opt.port)) continue;
+            cerr << "anchorbolt-server serve: something is already listening on "
+                 << (host.find(':') != string::npos ? "[" + host + "]" : host) << ":" << opt.port
+                 << " (another serve?); not starting" << endl;
             return 1;
         }
     }
