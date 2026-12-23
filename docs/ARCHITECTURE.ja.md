@@ -562,6 +562,27 @@ TeamViewer の Windows / macOS の ID と、root 無しの `teamviewer info` は
 
 ---
 
+## Scheduled hours
+
+Alerts if the app is offline during these hours. AnchorBolt does not start or stop it.（この時間にアプリが offline なら知らせます。AnchorBolt がアプリを起動したり止めたりはしません。）
+
+- アプリごとに、time zone と、曜日ごとに1つの範囲か無しを持ちます。保存先はアプリの他の設定と同じ `config/apps.json` の `scheduledHours` です：
+
+  ```json
+  {"tz": "Asia/Tokyo",
+   "week": {"mon": null, "tue": {"from": "09:05", "to": "19:30"}, "wed": {"from": "09:05", "to": "19:30"},
+            "thu": null, "fri": null, "sat": null, "sun": null}}
+  ```
+
+  `tz` は server が読める IANA の zone 名です。時刻はその zone の `HH:MM`（2桁ずつ）で、`from` は含み、`to` は含みません。`to` は `from` より後で、`24:00`（その日の終わり）も使えます。範囲は日付をまたぎません：夜通しなら月曜 18:00-24:00 と火曜 00:00-02:00 の2つにします。書いていない曜日は無しです。全部の曜日が無しの週も正しい値です（そのアプリは動いている予定が無い）。
+- 書き換えられるのは dashboard の session の operator 以上で、scope の検査は description と同じです：`POST /api/app/scheduled-hours {app, scheduledHours}`、`null` で消します。200 `ok`。400 は1行の理由付き（`unknown time zone`、`End must be after start. Midnight is 24:00.`、知らない key など）。viewer と share link は 403、scope 外か知らないアプリは 404 です。server は7つの曜日を全部入れた形で保存します。変更はすべてアプリの event `hours` になります：`scheduled hours changed by <name>` / `scheduled hours cleared by <name>`。
+- どの role も `GET /api/apps` でアプリごとに読めます：`scheduledHours`（未設定なら無し）、`hours`（`unset` / `in` / `out`）、`hoursUntil`（`in` のとき、今日の終わりの `HH:MM`）、`nextFrom`（`out` で、どこかの曜日に範囲があるとき、次の開始：`{unix, day, time, today}`）、そしてアプリが offline の間だけ `offlineSince`（最後の記録の unix 秒）と `offlineCause`（その 15 秒前より後に clean stop があれば `stop`、無ければ `noStop`）。offline のアプリは、hours が `out` でなければ alert です。
+- fleet MCP の `list_apps` は `hours`（`out` なら `nextFrom` も）を返します。MCP からは変えられません。
+- hours が変えるのは、offline をどれだけ大きく知らせるかだけです（通知を参照）。
+- DST の日も、その zone の時計の時刻で決めます：切り替えで飛ばされる開始時刻は、時計がそこを飛び越えた時点から、2回ある開始時刻は1回目から数えます。保存した zone を server が動いている間に読めないときは、そのアプリを `unset` として扱い、serve の log に1度だけ notice を出します。
+
+---
+
 ## 通知
 
 外向きの通知はすべて、1つのテンプレート式 Webhook エンジンが配送します：通知先の各エントリ（内部名は「sink」）は URL と、`{{app}}` `{{event}}` `{{msg}}` `{{time}}` のプレースホルダを持つ任意の body テンプレートのことで、プリセット（slack / discord / ntfy / uptime-kuma）はそれを埋めるだけです。配送は通知先ごとのキューとバックオフを備えた at-least-once（少なくとも1回）です——ネットワーク断の間はイベントを保持して回復を待ち、4xx はそのイベントを破棄します（壊れた Webhook URL を永遠にリトライしてはいけないからです）。
@@ -576,6 +597,7 @@ TeamViewer の Windows / macOS の ID と、root 無しの `teamviewer info` は
 - **`approval`** — 変更を伴う AI の呼び出しが承認キューに入った。
 - **`remote-desktop`** — venue の remote desktop の ID が変わった（Remote desktop の link を参照）。
 - **`description`** — operator がアプリの description を変えた。
+- **`hours`** — operator がアプリの scheduled hours を変えた。
 - **`offline` / `online`** — `--offline-after`（デフォルト60秒）より新しい記録が無いことと、その回復。死んだマシンは自分の死を報告できません——沈黙が見えるのはサーバーだけです。ウォッチャーは初回スキャンでベースラインを取るだけなので、serve の再起動が昔に消えたアプリを再通知することはなく、再送されたバックログで `online` になることもありません（上の「生きていた時刻」を参照）。
 
 venue からのイベントは、起きてから `--notify-within`（デフォルト600秒）以内なら通知します。それより古いものは、再送のまとまりごとに1通のまとめになります（記録の配送を参照）。
@@ -592,7 +614,15 @@ venue からのイベントは、起きてから `--notify-within`（デフォ�
 
 微妙なのは真ん中の行です。正常なシャットダウン（systemd/launchd が SIGTERM を送る——UPS 起点のシャットダウンも同じ経路を通るので、アプリ側のコードは不要）は、沈黙が始まる前に `stop` イベントを発火します。サーバーはそれを覚えていて、後で offline のしきい値を越えたとき、*clean stop によって予告された沈黙*はウォールのドットを赤にするだけで **Webhook は送りません**（再起動時の `online` も同様に静かです）。stop の記録がない沈黙こそが怖い種類で、そちらは通知されます。つまり、毎晩電源を落とすインスタレーションは Slack を騒がせず、ブレーカーが落ちたときは呼び出されます。
 
-トレードオフも正直に：マシンが正常にシャットダウンした後、*戻ってこなかった*場合、Webhook は鳴りません——ウォールの赤ドットだけが手がかりです。「10時までに必ず起動していること」を固く保証したいアプリには、uptime-kuma のモニター（scope `app:<id>`）を向けてください——Kuma はこのロジックとは独立に、push の欠如そのものに自分のスケジュールで警報を鳴らします。
+これは scheduled hours の無いアプリの規則です。hours があるアプリでは、stop ではなく hours で決めます：
+
+- `in`：clean stop の後でも offline を通知します（`offline during scheduled hours (after a stop)`）。stop が言えるのは venue が止まる処理を走らせられたことだけで、人が止めるつもりだったことではありません：停電で UPS がマシンを落としても clean stop になります。
+- `out`：stop があっても無くても offline は通知しません。
+- offline でまだ通知していないアプリは、hours が始まった時点で通知します（`offline at the start of scheduled hours`）。朝に誰も電源を入れなかったマシンはこれで気づけます。offline のアプリが hours の中に入るように hours を設定したときも同じです（`offline during scheduled hours`）。
+- `online` は、通知した offline の後だけ通知します。
+- serve の再起動の後、すでに offline のアプリは、hours が `in` か未設定なら通知し直しません。`out` なら hours が始まった時点で通知します。
+
+トレードオフも正直に：マシンが正常にシャットダウンした後、*戻ってこなかった*場合、Webhook は鳴りません——ウォールの赤ドットだけが手がかりです（その間に scheduled hours が始まるアプリは別です）。「10時までに必ず起動していること」を固く保証したいアプリには、uptime-kuma のモニター（scope `app:<id>`）を向けてください——Kuma はこのロジックとは独立に、push の欠如そのものに自分のスケジュールで警報を鳴らします。
 
 サーバー側の uptime-kuma は、scope をちょうど1つの `app:<id>` に絞ることを要求します——そのアプリの記録が新鮮で、ハートビートがアプリの無応答を示していない間だけ push し、venue 側の kuma エントリと同じ意味になります。より広い scope の kuma には健全な「healthy」の定義が無いため、読み込み時に警告して弾かれます。
 

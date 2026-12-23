@@ -1885,6 +1885,51 @@ installed, who to call at the venue, which remote desktop tool it uses.
 
 ---
 
+## Scheduled hours
+
+Alerts if the app is offline during these hours. AnchorBolt does not start or
+stop it.
+
+- Per app: a time zone and, per weekday, one range or none. Stored with the
+  app's other settings in `config/apps.json` as `scheduledHours`:
+
+  ```json
+  {"tz": "Asia/Tokyo",
+   "week": {"mon": null, "tue": {"from": "09:05", "to": "19:30"}, "wed": {"from": "09:05", "to": "19:30"},
+            "thu": null, "fri": null, "sat": null, "sun": null}}
+  ```
+
+  `tz` is an IANA zone name the server can load. Times are `HH:MM` (two digits
+  each) in that zone; `from` is inclusive, `to` exclusive. `to` is later than
+  `from` and may be `24:00` (the end of that day), so a range never crosses
+  midnight: a night is Monday 18:00-24:00 plus Tuesday 00:00-02:00. A missing
+  day is off. A week with every day off is valid (the app is never expected
+  to run).
+- Operator and up set it from a dashboard session, scope-checked like a
+  description: `POST /api/app/scheduled-hours {app, scheduledHours}`, with
+  `null` to clear it. 200 `ok`; 400 with a one-line reason (`unknown time
+  zone`, `End must be after start. Midnight is 24:00.`, an unknown key, ...);
+  403 for viewers and share links; 404 for an app out of scope or unknown.
+  The server stores it with all seven days. Every change is an app event
+  `hours`: `scheduled hours changed by <name>` / `scheduled hours cleared by
+  <name>`.
+- Every role reads it in `GET /api/apps`, per app: `scheduledHours` (absent
+  when unset), `hours` (`unset` / `in` / `out`), `hoursUntil` (today's end
+  as `HH:MM`, when `in`), `nextFrom` (`{unix, day, time, today}`: the next
+  start, when `out` and some day runs), and, while the app is offline,
+  `offlineSince` (unix seconds of the last record) and `offlineCause`
+  (`stop` when a clean stop came at most 15 s before that, else `noStop`).
+  An offline app is an alert unless its hours are `out`.
+- The fleet MCP's `list_apps` gives `hours` (and `nextFrom` when `out`); MCP
+  cannot change them.
+- The hours change only how loud an offline is (see notifications).
+- Local clock time decides, also on DST days: a start that the change skips
+  begins when the clock jumps past it, a start that happens twice counts
+  from its first occurrence. A stored zone that the server cannot load at
+  run time makes the app `unset`, with one notice in the serve log.
+
+---
+
 ## Notifications
 
 One templated webhook engine delivers every outbound notification: each entry
@@ -1915,6 +1960,7 @@ events only the server can know**:
 - **`remote-desktop`** — a venue's remote desktop ID changed (see remote
   desktop links).
 - **`description`** — an operator changed an app's description.
+- **`hours`** — an operator changed an app's scheduled hours.
 - **`offline` / `online`** — no record newer than `--offline-after`
   (default 60 s) ago, and its recovery. A machine that dies can't report its
   own death; only the server sees the silence. The watcher baselines on its
@@ -1945,9 +1991,27 @@ on reboot is equally quiet). A silence with no stop on record is the scary
 kind, and that one notifies. So a nightly powered-down installation stays
 silent in your Slack, while a tripped breaker pages you.
 
+That is the rule for an app without scheduled hours. With them, the hours
+decide instead of the stop:
+
+- `in`: an offline is notified even after a clean stop
+  (`offline during scheduled hours (after a stop)`). A stop only says the
+  venue got to run its stop path, not that a person meant to stop the app: a
+  UPS that shuts the machine down on a power cut produces a clean stop.
+- `out`: an offline is not notified, with or without a stop.
+- An app that is offline and not yet notified when its hours begin is
+  notified then (`offline at the start of scheduled hours`), so a machine
+  nobody switched on in the morning is noticed. The same when the hours are
+  set so that an offline app is inside them (`offline during scheduled
+  hours`).
+- `online` is notified only after a notified offline.
+- After a serve restart an app that is already offline is not notified again
+  when its hours are `in` or unset; with `out` it is notified when its hours
+  begin.
+
 The trade-off, stated honestly: if a machine shuts down cleanly and then
 *fails to come back*, no webhook fires — the red dot on the wall is the only
-sign. If you need a hard guarantee for "it must be up by 10:00", point an
+sign, unless the app has scheduled hours that begin while it is off. If you need a hard guarantee for "it must be up by 10:00", point an
 uptime-kuma monitor (scope `app:<id>`) at it — Kuma alerts on the absence of
 pushes on its own schedule, independent of this logic.
 
