@@ -634,8 +634,10 @@ async function renderDetail() {
     { label: 'fps',        color: '#58a6ff', get: e => e.health && e.health.fps },
   ];
   // CPU only for apps that report it (TrussC builds with cpuSeconds): the
-  // process total, its busiest thread faint, a guide at one core.
-  if (typeof h.cpuPercent === 'number') {
+  // process total, its busiest thread faint, a guide at one core. The
+  // history counts too: the first reply after a restart has no CPU value.
+  if (typeof h.cpuPercent === 'number' ||
+      hist.some(e => e.health && typeof e.health.cpuPercent === 'number')) {
     graphs.push({ label: 'CPU (%)', color: '#39c5cf', guide: 100,
       title: 'CPU time used by this app. 100% is one busy core, so a multi-threaded app ' +
              'can go above 100%. The faint line is its busiest thread.',
