@@ -2920,6 +2920,21 @@ Json approvalJson(const string& id, const Approval& a) {
     return e;
 }
 
+// The entry as shown to someone who may decide it (the dashboard's
+// GET /api/approvals and /api/approvals/decide only): approvalJson plus the
+// call's arguments while memory still holds them, so the approver sees what
+// they approve. Over kApprovalArgsShowBytes only their size (argsBytes). MCP
+// replies and notifications keep approvalJson.
+constexpr size_t kApprovalArgsShowBytes = 16 * 1024;
+Json approvalJsonForDecider(const string& id, const Approval& a) {
+    Json e = approvalJson(id, a);
+    if (a.action != "call" || a.args.is_null()) return e;
+    size_t bytes = dumpSafeS(a.args).size();
+    if (bytes > kApprovalArgsShowBytes) e["argsBytes"] = bytes;
+    else e["args"] = a.args;
+    return e;
+}
+
 // Queue a mutating call and give a human a short window to decide before the
 // MCP call returns: many approvals happen within seconds of the request when
 // someone is at the dashboard. Undecided after ~20s -> a pending ticket the
@@ -3975,10 +3990,15 @@ int cmdServe(const vector<string>& args) {
 
     // Approvals: pending + recently decided mutating calls. Any logged-in role
     // may look (the dashboard badge), scope-filtered like everything else.
-    svr.Get("/api/approvals", [dataDir, requireRole, currentOp](const httplib::Request& req, httplib::Response& res) {
+    // A call's arguments only for whom /api/approvals/decide admits: an
+    // operator+ dashboard session (the list is in their scope already), or
+    // anyone in open mode. Viewers and share links get the entry without them.
+    svr.Get("/api/approvals", [dataDir, requireRole, currentOp, cookieToken](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         auto op = currentOp(req);
         string d = dataDir.string();
+        bool decider = !token::operatorsEnabled(d) ||
+                       (op && token::roleRank(op->role) >= 2 && cookieToken(req).rfind("os-", 0) == 0);
         int64_t now = time(nullptr);
         Json list = Json::array();
         lock_guard<mutex> lock(g_approvalsMutex);
@@ -3986,9 +4006,9 @@ int cmdServe(const vector<string>& args) {
             if (op && !token::inScope(*op, a.app, token::groupOf(d, a.app))) continue;
             // decided entries linger 10 min for context, then drop off the list
             if (a.status != "pending" && now - a.created > 600) continue;
-            list.push_back(approvalJson(id, a));
+            list.push_back(decider ? approvalJsonForDecider(id, a) : approvalJson(id, a));
         }
-        res.set_content(list.dump(), "application/json");
+        res.set_content(dumpSafeS(list), "application/json");
     });
 
     // Human decision from the dashboard: operator+ whose scope covers the app.
@@ -4018,9 +4038,9 @@ int cmdServe(const vector<string>& args) {
         {
             lock_guard<mutex> lock(g_approvalsMutex);
             auto it = g_approvals.find(id);
-            if (it != g_approvals.end()) out["approval"] = approvalJson(id, it->second);
+            if (it != g_approvals.end()) out["approval"] = approvalJsonForDecider(id, it->second);
         }
-        res.set_content(out.dump(), "application/json");
+        res.set_content(dumpSafeS(out), "application/json");
     });
 
     // Notify sinks (settings "Notify" tab): the raw sinks.json array. Admin

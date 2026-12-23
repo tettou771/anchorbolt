@@ -28,6 +28,11 @@
 #      the result. After a serve restart the pending one is expired "by
 #      server restart" (cannot be approved), the approved one answers "ran,
 #      result no longer held"; the CLI and /api/approvals say the same.
+#      Meanwhile the call's arguments are shown to whom may decide it
+#      (/api/approvals and the decide reply: anyone in open mode, then an
+#      operator's dashboard session in scope), never to a viewer, a share
+#      link, an operator out of scope nor in an MCP reply; over 16 KB only
+#      their size (argsBytes). MCP replies say Cache-Control: no-store.
 #
 # The machine is never rebooted: the venue's reboot command is replaced
 # through ANCHORBOLT_REBOOT_CMD (a test hook). Autostart is "set up" by
@@ -467,18 +472,87 @@ check "the caller got the app's result" grep -qF "said-$(rev_of "${M}a")" "$T/q-
 r=$(mcp_text "$(mcp_call get_approval "{\"id\":\"$IDA\"}")")
 ok=0; [ "${r%%:*}" = false ] && grep -qF "said-$(rev_of "${M}a")" <<<"$r" && ok=1
 check "get_approval gives the result while serve holds it" [ $ok = 1 ]
-# b. denied on the dashboard
+# b. denied on the dashboard; the decide reply shows the arguments
 queue_call "${M}b"; QB=$!
 IDB=$(pending_id)
-curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
-    -d "{\"id\":\"$IDB\",\"approve\":false}" "$URL/api/approvals/decide"
+r=$(curl -s -X POST -H 'Content-Type: application/json' \
+    -d "{\"id\":\"$IDB\",\"approve\":false}" "$URL/api/approvals/decide")
 wait "$QB"
 check "the denied call was denied" grep -q 'denied by' "$T/q-${M}b.json"
+check "the decide reply shows the call's arguments" \
+    [ "$(jq -r '.approval.args.note' <<<"$r")" = "${M}b-arg" ]
 # c. left pending (the caller gets a ticket after ~20 s)
 queue_call "${M}c"; QC=$!
 IDC=$(pending_id)
+check "/api/approvals shows a pending call's arguments (open mode: anyone may decide)" \
+    [ "$(curl -s "$URL/api/approvals" | jq -r --arg c "$IDC" '.[] | select(.id == $c) | .args.note')" = "${M}c-arg" ]
+r=$(mcp_call get_approval "{\"id\":\"$IDC\"}" | jq -r '.result.content[0].text | fromjson | [.status, has("args"), has("argsBytes")] | join(" ")')
+check "get_approval (MCP) has no arguments (got $r)" [ "$r" = "pending false false" ]
 wait "$QC"
 check "the pending call gave a ticket" [ "$(jq -r '.result.content[0].text | fromjson | .status' "$T/q-${M}c.json")" = pending ]
+check "...without the arguments" [ "$(jq -r '.result.content[0].text | fromjson | has("args")' "$T/q-${M}c.json")" = false ]
+check "Cache-Control: no-store on the MCP reply" \
+    sh -c "curl -s -o /dev/null -D - -X POST -H 'Content-Type: application/json' \
+        -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}' '$URL/mcp' | tr -d '\r' | grep -qix 'cache-control: no-store'"
+# d. arguments over 16 KB: only their size is shown; denied
+BIG=$(head -c 20000 /dev/zero | tr '\0' x)
+mcp_call app_call "{\"app\":\"smoke\",\"tool\":\"tc_set\",\"args\":{\"note\":\"${M}d-$BIG\"}}" > "$T/q-${M}d.json" &
+QD=$!
+IDD=
+for _ in $(seq 50); do
+    IDD=$(curl -s "$URL/api/approvals" | jq -r --arg c "$IDC" '[.[] | select(.status == "pending" and .id != $c)] | .[0].id // empty')
+    [ -n "$IDD" ] && break
+    sleep 0.2
+done
+r=$(curl -s "$URL/api/approvals" | jq -c --arg d "$IDD" '.[] | select(.id == $d) | [has("args"), .argsBytes > 16384]')
+check "an oversized call shows argsBytes instead of args (got $r)" [ "$r" = "[false,true]" ]
+r=$(curl -s -X POST -H 'Content-Type: application/json' \
+    -d "{\"id\":\"$IDD\",\"approve\":false}" "$URL/api/approvals/decide" | jq -c '.approval | [has("args"), .argsBytes > 16384]')
+check "...in the decide reply too (got $r)" [ "$r" = "[false,true]" ]
+wait "$QD"
+
+log "4a. who sees a call's arguments (operators registered)"
+new_op() { "$SBIN" token operator new "$@" --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1; }
+login() {  # $1 = operator token; prints the dashboard session cookie
+    curl -s -D - -o /dev/null -X POST -H 'Content-Type: application/json' -d "{\"token\":\"$1\"}" \
+        "$URL/api/login" | tr -d '\r' | grep -io 'abtoken=os-[0-9a-zA-Z_-]*' | head -1
+}
+ADM=$(new_op boss --role admin)
+OPR=$(new_op opal --role operator)
+OUTS=$(new_op otto --role operator --scope app:elsewhere)
+VW=$(new_op vic --role viewer)
+OPR_S=$(login "$OPR"); VW_S=$(login "$VW"); OUTS_S=$(login "$OUTS")
+SH=$(curl -s -X POST -H 'Content-Type: application/json' -H "Cookie: abtoken=$ADM" -d '{}' \
+     "$URL/api/admin/share/new" | jq -r .token)
+curl -s --max-time 60 -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $ADM" \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"app_call\",\"arguments\":{\"app\":\"smoke\",\"tool\":\"tc_set\",\"args\":{\"note\":\"${M}e-arg\"}}}}" \
+    "$URL/mcp" > "$T/q-${M}e.json" &
+QE=$!
+IDE=
+for _ in $(seq 50); do
+    IDE=$(curl -s -H "Cookie: $OPR_S" "$URL/api/approvals" |
+          jq -r --arg c "$IDC" '[.[] | select(.status == "pending" and .id != $c)] | .[0].id // empty')
+    [ -n "$IDE" ] && break
+    sleep 0.2
+done
+seen() {  # $1 = Cookie header; prints "<listed> <args note or ->"
+    curl -s -H "Cookie: $1" "$URL/api/approvals" |
+        jq -r --arg e "$IDE" '[.[] | select(.id == $e)] | "\(length) \(.[0].args.note // "-")"'
+}
+check "an operator's session in scope sees the arguments" [ "$(seen "$OPR_S")" = "1 ${M}e-arg" ]
+check "a viewer gets the entry without them" [ "$(seen "$VW_S")" = "1 -" ]
+check "a share link gets the entry without them" [ "$(seen "abshare=$SH")" = "1 -" ]
+check "an operator token in the cookie (no dashboard session, cannot decide) gets none" [ "$(seen "abtoken=$OPR")" = "1 -" ]
+check "an operator out of scope does not see the entry" [ "$(seen "$OUTS_S")" = "0 -" ]
+r=$(curl -s -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $ADM" \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_approval\",\"arguments\":{\"id\":\"$IDE\"}}}" \
+    "$URL/mcp" | jq -r '.result.content[0].text | fromjson | has("args")')
+check "get_approval (MCP, admin) has no arguments" [ "$r" = false ]
+r=$(curl -s -X POST -H 'Content-Type: application/json' -H "Cookie: $OPR_S" \
+    -d "{\"id\":\"$IDE\",\"approve\":false}" "$URL/api/approvals/decide" | jq -r '.approval.args.note')
+check "the operator's decide reply shows them" [ "$r" = "${M}e-arg" ]
+wait "$QE"
+for n in boss opal otto vic; do "$SBIN" token operator revoke "$n" --data "$DATA" > /dev/null; done
 hits=$(grep -rl -e "$M" -e "said-$(rev_of "${M}a")" "$DATA" "$T/serve.log" 2>/dev/null)
 [ -n "$hits" ] && echo "  found in: $hits"
 check "no argument value nor result text under the data dir or in serve's log" [ -z "$hits" ]

@@ -484,7 +484,7 @@ claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
 
 決定の方法は2つ、どちらも人間専用です——`/mcp` 側には意図的に approve ツールが存在しないので、AI が自分のリクエストを自己承認することは構造的にできません：
 
-- **ダッシュボード：** スコープがそのアプリを含む operator 以上に、ヘッダーへ `approvals N` カプセルが現れます。パネルで Approve / Deny。
+- **ダッシュボード：** スコープがそのアプリを含む operator 以上に、ヘッダーへ `approvals N` カプセルが現れます。パネルで Approve / Deny。`call` の場合、`GET /api/approvals` と `POST /api/approvals/decide` の返事は、serve がまだ持っている間、その `args`（受け取ったまま）を含みます。決定できる人にだけです：スコープがそのアプリを含む operator か admin のダッシュボードセッション（オープンモードでは全員）。viewer と共有リンクには引数無しの項目を返します。16 KB を超える引数は省き、`argsBytes` でその大きさを示します。MCP の返事（`get_approval`、チケット）と通知には決して含めません。
 - **サーバーマシン：** `anchorbolt-server approvals list | approve [id] | deny [id]`。ID は一意なプレフィックスで指定できます（`approve 3f`）。pending が1件だけなら ID は省略可能です。CLI の決定は `state/approval-decisions/` 以下に1決定1ファイルで書かれ、serve のスイーパー（約2秒周期）が拾います——だから CLI が serve 自身の `state/approvals.json` 書き込みと競合することはなく、実行（コマンドチャンネルが必要）は常に serve の内部で行われます。
 
 キューの状態の行は `state/approvals.json` に書かれますが、待っている呼び出しの引数は書かれません。そのため serve の再起動のときに pending だったリクエストは expired（「by server restart」）になり、AI クライアントはもう一度求めることになります。再起動の後の approved のエントリは、呼び出しがどうなったかは答えますが、結果は返しません。`--data` なしでデータディレクトリを見つけるために、CLI は serve が起動時に書く**ランタイムポインター**——プラットフォームの状態ディレクトリ（Linux は `~/.local/state/anchorbolt/`、macOS は `~/Library/Logs/anchorbolt/`、Windows は `%LOCALAPPDATA%\anchorbolt\`）内の `serve.json`（`dataDir`・`port`・`pid`）——を読みます。解決順は：明示的な `--data` > `./anchorbolt-data` > ポインター（そのディレクトリが実在する間だけ信用されます。serve の起動ごとに書き直され、削除はされないので、serve が停止していてもキューのファイルに対して CLI は動き続けます）。ポインターはユーザーごとです：CLI は serve プロセスと同じユーザーで実行してください。

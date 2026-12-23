@@ -1690,7 +1690,13 @@ approve tool, so an AI cannot approve its own request:
 
 - **Dashboard:** an `approvals N` capsule appears in the header for operators
   whose scope covers the app; the panel lists pending entries with
-  Approve / Deny.
+  Approve / Deny. For a `call`, `GET /api/approvals` and the reply of `POST
+  /api/approvals/decide` include its `args` (as received) while serve still
+  holds them, only for whom may decide it: an operator or admin dashboard
+  session whose scope covers the app (anyone in open mode). Viewers and share
+  links get the entry without them; arguments over 16 KB are left out and
+  `argsBytes` gives their size. MCP replies (`get_approval`, the ticket) and
+  notifications never include them.
 - **Server machine:** `anchorbolt-server approvals list | approve [id] | deny [id]`.
   Ids accept unique prefixes (`approve 3f`); with exactly one pending entry the
   id can be omitted. CLI decisions are written one-file-per-decision under
