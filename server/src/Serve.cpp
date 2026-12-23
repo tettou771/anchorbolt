@@ -3085,6 +3085,13 @@ Json fleetToolsList() {
     return Json{{"tools", tools}};
 }
 
+bool fleetToolKnown(const string& name) {
+    Json list = fleetToolsList();
+    for (auto& t : list["tools"])
+        if (jsafe::str(t, "name") == name) return true;
+    return false;
+}
+
 // The `instructions` of the initialize result: what this server is, how to
 // use the tools, and where tool calls and their results go. Keep the notice
 // true to the code: direct calls live only in AgentChannel's outbox and the
@@ -3756,7 +3763,12 @@ int cmdServe(const vector<string>& args) {
         } else if (method == "tools/call") {
             string name = jsafe::str(params, "name");
             Json args = jsafe::object(params, "arguments");
-            reply["result"] = fleetToolCall(dataDir, name, args, rank, op);
+            // An unknown tool is a protocol error (MCP: -32602), said before
+            // any argument check so it is not reported as a bad 'app'.
+            if (!fleetToolKnown(name))
+                reply["error"] = {{"code", -32602}, {"message", "unknown tool '" + name + "' (see tools/list)"}};
+            else
+                reply["result"] = fleetToolCall(dataDir, name, args, rank, op);
         } else if (method == "ping") {
             reply["result"] = Json::object();
         } else {
