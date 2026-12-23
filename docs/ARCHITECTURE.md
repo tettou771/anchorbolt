@@ -2004,9 +2004,14 @@ events only the server can know**:
   offline that was not notified, until it first reports: notified on the
   first pass when its hours are `in`, quiet otherwise, so a lost registry
   does not page every app.
-  The grace counts from when serve starts listening. The wall dot and the
-  uptime-kuma beats stay plain
-  silence: a restored app shows offline until it reports.
+  The grace counts from when serve starts listening. The wall follows the
+  same grace (`offline` in `/api/apps`, and with it `offlineSince` /
+  `offlineCause`): an app in its grace is not shown offline, and one that
+  stays silent turns red on the pass that notifies it; `ageSec` still gives
+  the real silence. An app restored as offline, or rebuilt from its
+  thumbnails, shows offline from the start until it reports. The
+  uptime-kuma beats stay plain silence: none for an app not heard since the
+  restart.
 
   The one difference from earlier versions for an app without scheduled
   hours: an app that was online when serve stopped and does not report
