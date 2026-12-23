@@ -142,7 +142,8 @@ struct AppState {
     int      clockSkewSec = 0;                      // venue clock minus ours, last request
     bool     hidden = false;                        // hidden from the wall (restorable)
     bool     notifiedOffline = false;               // offline state (red dot; may be quiet)
-    bool     offlineAnnounced = false;              // this offline was sent to the sinks
+    bool     offlineAnnounced = false;              // this offline was sent to the sinks; persisted
+    bool     announcedRestored = false;             // ...read back from the registry at start
     hours::Kind hoursSeen = hours::Kind::Unset;     // scheduled hours at the watcher's last pass
     int64_t  lastStopUnix = 0;                      // last clean 'stop' event; persisted
     vector<unsigned char> thumb;                    // newest JPEG (by record time)
@@ -1447,13 +1448,18 @@ pair<string, string> takeLateSummary(AppState& st, chrono::steady_clock::time_po
 // wall survive a serve restart — apps come back as offline cards (with their
 // last screenshot + last-seen) so history stays browsable. Pure machine state
 // (state/apps-health.json); the admin-set hidden flag lives in the config
-// roster instead. Written on a timer / at shutdown, never per heartbeat.
+// roster instead. Written on a timer / at shutdown, never per heartbeat (and
+// by the offline watcher when an app's announced flag changes).
 fs::path appsRegistryPath(const fs::path& dataDir) {
     return newLayout(dataDir) ? dataDir / "state" / "apps-health.json"
                               : dataDir / "apps.json";
 }
 
 void flushAppRegistry(const fs::path& dataDir) {
+    // Several threads flush (the timer, the offline watcher, revoke): one
+    // writer at a time, so two snapshots never interleave in the file.
+    static mutex writeMutex;
+    lock_guard<mutex> writeLock(writeMutex);
     Json reg = Json::object();
     {
         lock_guard<mutex> lock(g_appsMutex);
@@ -1461,7 +1467,7 @@ void flushAppRegistry(const fs::path& dataDir) {
             if (st.lastSeenUnix == 0) continue;  // never reported
             reg[id] = {{"lastSeen", st.lastSeenUnix}, {"health", st.health},
                        {"responding", st.responding}, {"screenshots", st.screenshots},
-                       {"lastStop", st.lastStopUnix}};
+                       {"lastStop", st.lastStopUnix}, {"announced", st.offlineAnnounced}};
             if (!st.remoteDesktop.empty() || !st.rdLastIds.empty())
                 reg[id]["remoteDesktop"] = {{"at", st.remoteDesktopMs}, {"tools", st.remoteDesktop},
                                             {"lastIds", st.rdLastIds}};
@@ -1504,6 +1510,12 @@ void loadAppRegistry(const fs::path& dataDir) {
         st.lastSeenUnix = e.value("lastSeen", (int64_t)0);
         st.aliveMs = st.lastSeenUnix * 1000;
         st.lastStopUnix = e.value("lastStop", (int64_t)0);
+        // Whether its offline was announced (missing from an older serve's
+        // registry: the watcher's first pass decides, hours::decide).
+        if (auto an = e.find("announced"); an != e.end() && an->is_boolean()) {
+            st.offlineAnnounced = an->get<bool>();
+            st.announcedRestored = true;
+        }
         st.hidden = hidden;
         st.health = e.value("health", Json::object());
         st.healthMs = st.aliveMs;
@@ -3972,6 +3984,11 @@ int cmdServe(const vector<string>& args) {
             res.set_content("could not save the scheduled hours", "text/plain");
             return;
         }
+        {
+            // A new value gets its own "does not load" notice, if any.
+            lock_guard<mutex> lock(g_hoursProblemMutex);
+            g_hoursProblemLogged.erase(app);
+        }
         auto op = currentOp(req);
         string by = op ? op->name : string("open dashboard");
         serveEvent(dataDir, app, "hours",
@@ -5613,6 +5630,7 @@ int cmdServe(const vector<string>& args) {
         fs::create_directories(dataDir / "state", ec);
         fs::create_directories(dataDir / "apps", ec);
     }
+    hours::preload();   // the zone database, before any lookup under a lock
     loadAppRegistry(dataDir);
     loadKnownAgents(dataDir);
     loadApprovals(dataDir);
@@ -5666,16 +5684,14 @@ int cmdServe(const vector<string>& args) {
     // Offline/online watcher for the notify sinks: a venue that goes silent
     // can't report its own death — only serve can see the silence (the alive
     // time stops moving). It also sends each app's late-events summary once
-    // a resend burst is over. First pass only baselines (a serve restart must not re-announce
-    // every long-gone app); transitions after that fire offline / online.
-    // How loud an offline is depends on the app's scheduled hours
-    // (ScheduledHours.h): in -> always announced, out -> never, unset -> unless
-    // a clean stop came first. An offline app whose hours begin (or are set
-    // so that it is in them) is announced then; "online" goes out only after
-    // an announced offline.
+    // a resend burst is over. What to send is hours::decide() (ScheduledHours.h):
+    // how loud an offline is depends on the app's scheduled hours, and
+    // "online" goes out only after an announced offline. Whether an offline
+    // was announced is kept in the app registry, so a serve restart neither
+    // re-announces long-gone apps nor forgets one it still owes.
     // Fresh apps also feed per-app uptime-kuma sinks.
     thread offlineWatcher([dataDir, opt]() {
-        bool baseline = true;
+        bool firstPass = true;
         // "for 45s", "for 12 min", "for 3 h 5 min"
         auto silence = [](int64_t sec) {
             if (sec < 120) return to_string(max<int64_t>(sec, 0)) + "s";
@@ -5688,6 +5704,7 @@ int cmdServe(const vector<string>& args) {
             struct Ev { string id; Kind kind; string text; };   // Quiet: a log line
             vector<Ev> events;
             vector<pair<string, pair<string, string>>> late;   // id -> (event, text)
+            bool flagsChanged = false;
             Json schedules = token::scheduledHours(dataDir.string());
             auto wallNow = chrono::system_clock::now();
             int64_t nowUnix = chrono::duration_cast<chrono::seconds>(wallNow.time_since_epoch()).count();
@@ -5699,75 +5716,58 @@ int cmdServe(const vector<string>& args) {
                         late.push_back({id, sum});
                     bool reported = st.lastSeen != chrono::steady_clock::time_point{};
                     if (!reported) continue;
-                    bool offline =
-                        now - st.lastSeen > chrono::seconds(opt.offlineAfterSec);
-                    hours::Kind hk = appHours(id, schedules, wallNow).kind;
-                    if (baseline) {
-                        st.notifiedOffline = offline;
-                        // Never re-announce across a serve restart, except an
-                        // offline outside the hours: the start of the hours
-                        // announces it, as without the restart.
-                        st.offlineAnnounced = offline && hk != hours::Kind::Out;
-                    } else if (offline != st.notifiedOffline) {
-                        st.notifiedOffline = offline;
-                        if (offline) {
-                            // A clean 'stop' at/after the last heartbeat came
-                            // before this silence (UPS / OS shutdown). No stop ->
-                            // power cut / crash / vanished network.
-                            bool afterStop = st.lastStopUnix >= st.lastSeenUnix - 15;
-                            string waited = "nothing heard from the venue for " +
-                                            to_string(opt.offlineAfterSec) + "s";
-                            if (hk == hours::Kind::In) {
-                                // In hours an offline is announced even after a
-                                // clean stop: a stop only says the venue got to
-                                // run its stop path, not that a person meant to
-                                // stop it (a UPS that shuts the machine down on a
-                                // power cut produces a clean stop). Intent is
-                                // expressed by the scheduled hours, not by the stop.
-                                st.offlineAnnounced = true;
-                                events.push_back({id, Offline,
-                                                  string("offline during scheduled hours (") +
-                                                      (afterStop ? "after a stop" : "no stop received") +
-                                                      "): " + waited});
-                            } else if (hk == hours::Kind::Out) {
-                                st.offlineAnnounced = false;
-                                events.push_back({id, Quiet, "offline outside scheduled hours; not notifying"});
-                            } else if (afterStop) {
-                                // No hours set: the stop announced this silence.
-                                st.offlineAnnounced = false;
-                                events.push_back({id, Quiet, "offline after a clean stop; not notifying"});
-                            } else {
-                                st.offlineAnnounced = true;
-                                events.push_back({id, Offline, waited + " (no stop received - unexpected)"});
-                            }
-                        } else {
-                            // online: only worth a page if the offline paged.
-                            if (st.offlineAnnounced)
-                                events.push_back({id, Online, "the venue is reporting again"});
-                            else
-                                events.push_back({id, Quiet, "online again after an offline that was not announced; not notifying"});
-                            st.offlineAnnounced = false;
-                        }
-                    } else if (offline && !st.offlineAnnounced && hk == hours::Kind::In) {
-                        // Still offline, never announced, and now inside the
-                        // hours: they began while it was off (a machine nobody
-                        // switched on in the morning), or were just set so.
-                        st.offlineAnnounced = true;
-                        events.push_back({id, Offline,
-                                          string(st.hoursSeen == hours::Kind::Out
-                                                     ? "offline at the start of scheduled hours"
-                                                     : "offline during scheduled hours") +
-                                              ": nothing heard from the venue for " +
-                                              silence(nowUnix - st.lastSeenUnix)});
+                    hours::PassIn in;
+                    in.offline = now - st.lastSeen > chrono::seconds(opt.offlineAfterSec);
+                    in.wasOffline = st.notifiedOffline;
+                    in.announced = st.offlineAnnounced;
+                    in.hoursNow = appHours(id, schedules, wallNow).kind;
+                    in.hoursBefore = st.hoursSeen;
+                    // A clean 'stop' at/after the last heartbeat came before
+                    // this silence (UPS / OS shutdown). No stop -> power cut /
+                    // crash / vanished network.
+                    in.afterStop = st.lastStopUnix >= st.lastSeenUnix - 15;
+                    in.firstPass = firstPass;
+                    in.restored = st.announcedRestored;
+                    hours::PassOut out = hours::decide(in);
+                    st.notifiedOffline = in.offline;
+                    st.hoursSeen = in.hoursNow;
+                    if (out.announced != st.offlineAnnounced || (firstPass && !st.announcedRestored))
+                        flagsChanged = true;
+                    st.offlineAnnounced = out.announced;
+                    string waited = "nothing heard from the venue for " +
+                                    (out.late ? silence(nowUnix - st.lastSeenUnix)
+                                              : to_string(opt.offlineAfterSec) + "s");
+                    switch (out.text) {
+                        case hours::Text::Unexpected:
+                            events.push_back({id, Offline, waited + " (no stop received - unexpected)"}); break;
+                        case hours::Text::DuringAfterStop:
+                            events.push_back({id, Offline, "offline during scheduled hours (after a stop): " + waited}); break;
+                        case hours::Text::DuringNoStop:
+                            events.push_back({id, Offline, "offline during scheduled hours (no stop received): " + waited}); break;
+                        case hours::Text::AtStart:
+                            events.push_back({id, Offline, "offline at the start of scheduled hours: " + waited}); break;
+                        case hours::Text::During:
+                            events.push_back({id, Offline, "offline during scheduled hours: " + waited}); break;
+                        case hours::Text::QuietAfterStop:
+                            events.push_back({id, Quiet, "offline after a clean stop; not notifying"}); break;
+                        case hours::Text::QuietOutside:
+                            events.push_back({id, Quiet, "offline outside scheduled hours; not notifying"}); break;
+                        case hours::Text::QuietOnline:
+                            events.push_back({id, Quiet, "online again after an offline that was not announced; not notifying"}); break;
+                        case hours::Text::Online:
+                            events.push_back({id, Online, "the venue is reporting again"}); break;
+                        case hours::Text::None: break;
                     }
-                    st.hoursSeen = hk;
                     // uptime-kuma beats while the venue reports AND the app
                     // answers its health check (a hung app still sends records).
-                    if (!offline && st.responding)
+                    if (!in.offline && st.responding)
                         events.push_back({id, Kuma, ""});
                 }
             }
-            baseline = false;
+            firstPass = false;
+            // The announced flags survive a restart (the registry), so a
+            // change is written now rather than at the next timed flush.
+            if (flagsChanged) flushAppRegistry(dataDir);
             for (auto& [id, sum] : late) serveNotify(dataDir, id, sum.first, sum.second);
             for (auto& ev : events) {
                 if (ev.kind == Quiet) {
