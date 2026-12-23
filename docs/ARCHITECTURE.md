@@ -1046,7 +1046,10 @@ humans (and AIs) at the dashboard. Roles: **viewer** (read-only), **operator**
 Live view needs operator or admin, because it comes with control.
 This class *does* have an open mode: with no operator registered the dashboard
 is open (the bootstrap path, so you can reach the settings page to mint the
-first admin). With any operator registered, the dashboard requires login.
+first admin). While it is open, serve answers only requests addressed to an IP
+address, `localhost`, the machine's own host name (also with `.local`) or the
+host of `--public-url`; any other `Host` gets `421` (venue endpoints under
+`/api/v/` are not affected). With any operator registered, the dashboard requires login.
 `serve --require-auth` removes the open mode: with no operator registered every
 call that needs a role is refused until one is created with
 `anchorbolt-server token operator new`. An `operators.json` that exists but cannot be

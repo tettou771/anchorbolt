@@ -11,7 +11,8 @@
 # malformed frames, JSON records and images mixed in one request, a record
 # kind the server does not know, and a venue against a server without /api/v;
 # thumbnail timing in /api/apps (thumbAgeSec, thumbEverySec) and
-# Cache-Control: no-store on API replies.
+# Cache-Control: no-store on API replies. Last, the Host names serve answers
+# without a login, and that an operator turns that check off.
 #
 #   scripts/dev/records-smoke.sh <path to anchorbolt binary>
 #
@@ -888,6 +889,43 @@ rm -f "$T/bigshot" "$T/limit"
 kill $LIMIT_PID; wait $LIMIT_PID 2>/dev/null; LIMIT_PID=
 [ $FF -eq 0 ] && result PASS "l. a lowered proxy limit: the measure is taken again, the big record held" \
               || result FAIL "l. a lowered proxy limit: the measure is taken again, the big record held ($FF)"
+
+log "m. without a login serve answers only to its own names; venue endpoints and a server with operators are not affected"
+FF=0
+# $1 = Host header ("" = curl's own), rest = curl arguments; the status.
+st() { local h=$1; shift; curl -s -o /dev/null -w '%{http_code}' ${h:+-H "Host: $h"} "$@"; }
+MCP_INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+mcp() { st "$1" -X POST "$URL/mcp" -H 'Content-Type: application/json' -d "$MCP_INIT"; }
+for h in "" "localhost:$PORT" "LOCALHOST" "[::1]:$PORT" "$(hostname)"; do
+    expect "open, Host '${h:-127.0.0.1:$PORT}': / /api/apps /mcp" \
+        "$(st "$h" "$URL/") $(st "$h" "$URL/api/apps") $(mcp "$h")" '^200 200 200$'
+done
+for h in other.example "localhost.example.com:$PORT" "127.0.0.1.example.com" "2130706433"; do
+    expect "open, Host '$h': / /api/apps /mcp refused" \
+        "$(st "$h" "$URL/") $(st "$h" "$URL/api/apps") $(mcp "$h")" '^421 421 421$'
+done
+R=$(curl -s -D - -H 'Host: other.example' "$URL/api/apps" | tr -d '\r')
+echo "$R" | sed -n '/^$/,$p' | sed '/^$/d; s/^/  reply: /'
+expect "the refusal is plain text with the common headers" \
+    "$(echo "$R" | grep -ci -e '^content-type: text/plain' -e '^cache-control: no-store' \
+        -e '^content-security-policy: default-src' -e '^connection: close')" '^4$'
+expect "the refusal names the ways in" "$R" 'IP address, localhost or this machine.s name.*--public-url <url>'
+desc() { st "$1" -X POST "$URL/api/app/description" -H 'Content-Type: application/json' \
+    -d '{"app":"skew","text":"'"$2"'"}'; }
+skew_desc() { curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "skew") | .description'; }
+expect "open, a description saved through 127.0.0.1" "$(desc "" "saved by address") $(skew_desc)" '^200 saved by address$'
+expect "open, the same save with Host 'other.example' is refused, nothing changes" \
+    "$(desc other.example "saved by name") $(skew_desc)" '^421 saved by address$'
+expect "a refused name is logged once" \
+    "$(grep -c "refused requests for Host 'other.example'" "$T/serve.log")" '^1$'
+expect "venue whoami with another Host is answered" \
+    "$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/whoami" -H 'Host: other.example' \
+        -H "Authorization: Bearer $STOKEN" -H 'Content-Type: application/json' \
+        -d '{"proto":0,"version":"'$VER'"}')" '"ok":true.* 200$'
+"$SBIN" token operator new hostcheck --role viewer --data "$DATA" > /dev/null
+expect "with an operator, another Host gets the login's 401 (/ is the page: 200)" \
+    "$(st other.example "$URL/") $(st other.example "$URL/api/apps") $(mcp other.example)" '^200 401 401$'
+[ $FF -eq 0 ] && result PASS "m. Host names without a login" || result FAIL "m. Host names without a login ($FF)"
 
 echo
 echo "summary:"
