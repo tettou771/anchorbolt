@@ -1920,7 +1920,8 @@ stop it.
 - Every role reads it in `GET /api/apps`, per app: `scheduledHours` (absent
   when unset), `hours` (`unset` / `in` / `out`), `hoursUntil` (when `in`: the
   end of the range covering now, carried on through ranges that start by
-  then), `nextFrom` (when `out` and some day runs: the next start), both as
+  then; absent when that carries on for a whole week, i.e. the hours never
+  end), `nextFrom` (when `out` and some day runs: the next start), both as
   `{unix, day, time, today}` (`day` and `time` in the zone, `today` whether it
   is still today there; a `24:00` end reads as the next day at `00:00`), and,
   while the app is offline,
@@ -1930,11 +1931,14 @@ stop it.
 - The fleet MCP's `list_apps` gives `hours` (and `nextFrom` when `out`); MCP
   cannot change them.
 - The hours change only how loud an offline is (see notifications).
-- Local clock time decides, also on DST days: a range runs from its start's
-  local date and wall-clock `from` to the wall-clock `to` (on the next date
-  when it crosses midnight). A time that the change skips is the moment the
-  clock jumps past it; a time that happens twice is its first occurrence. A stored zone that the server cannot load at
-  run time makes the app `unset`, with one notice in the serve log.
+- DST: a range runs from its start's local date and wall-clock `from` to
+  the wall-clock `to` (on the next date when it crosses midnight). Both
+  become instants, and the in/out test compares the current instant with
+  them: a time that the change skips is the moment the clock jumps past it,
+  a time that happens twice is its first occurrence (a range ending at a
+  repeated 02:30 ends at the first one and does not open again). A stored
+  zone that the server cannot load at run time makes the app `unset`, with
+  one notice in the serve log (again after the next save).
 
 ---
 
@@ -1971,8 +1975,12 @@ events only the server can know**:
 - **`hours`** — an operator changed an app's scheduled hours.
 - **`offline` / `online`** — no record newer than `--offline-after`
   (default 60 s) ago, and its recovery. A machine that dies can't report its
-  own death; only the server sees the silence. The watcher baselines on its
-  first pass, so a serve restart never re-announces long-gone apps, and a
+  own death; only the server sees the silence. Whether an app's offline was
+  notified is kept in the app registry (`state/apps-health.json`,
+  `announced`), so a serve restart neither re-announces long-gone apps nor
+  forgets an `online` it owes: an offline notified before a restart gets its
+  `online` after it. A registry from an older serve has no such flag; there
+  an offline counts as notified unless a clean stop came before it. A
   resent backlog cannot cause an `online` (see alive time above).
 
 Events from the venue are notified when they happened within
@@ -2010,12 +2018,13 @@ decide instead of the stop:
 - An app that is offline and not yet notified when its hours begin is
   notified then (`offline at the start of scheduled hours`), so a machine
   nobody switched on in the morning is noticed. The same when the hours are
-  set so that an offline app is inside them (`offline during scheduled
-  hours`).
-- `online` is notified only after a notified offline.
-- After a serve restart an app that is already offline is not notified again
-  when its hours are `in` or unset; with `out` it is notified when its hours
-  begin.
+  set so that an offline app is inside them, or when serve was down while
+  they began (`offline during scheduled hours`).
+- If the hours are cleared (or their zone stops loading) during an offline
+  that began outside them without a stop, it is notified as an app without
+  hours would have been (`(no stop received - unexpected)`).
+- `online` is notified only after a notified offline, also across a serve
+  restart.
 
 The trade-off, stated honestly: if a machine shuts down cleanly and then
 *fails to come back*, no webhook fires — the red dot on the wall is the only

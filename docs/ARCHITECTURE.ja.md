@@ -576,10 +576,10 @@ Alerts if the app is offline during these hours. AnchorBolt does not start or st
 
   `tz` は server が読める IANA の zone 名です。時刻はその zone の時計の `HH:MM`（2桁ずつ）で、`from` は 00:00 から 23:59、`to` は 00:00 から 24:00 です。`from` は含み、`to` は含みません。`to` が `from` より後ならその日のうちに終わり、前なら次の日の `to` に終わり（月曜 22:00 から 05:00 なら火曜の朝まで）、同じならちょうど 24 時間です。`to` の `00:00` は `24:00`（始まった日の終わり）として保存します。範囲は始まる曜日のものです。隣の曜日の範囲と接しても重なってもかまいません。書いていない曜日は無しです。全部の曜日が無しの週も正しい値です（そのアプリは動いている予定が無い）。
 - 書き換えられるのは dashboard の session の operator 以上で、scope の検査は description と同じです：`POST /api/app/scheduled-hours {app, scheduledHours}`、`null` で消します。200 `ok`。400 は1行の理由付き（`unknown time zone`、`mon to: invalid time "25:00" (HH:MM, 00:00 to 24:00)`、知らない key など）。viewer と share link は 403、scope 外か知らないアプリは 404 です。server は7つの曜日を全部入れた形で保存します。変更はすべてアプリの event `hours` になります：`scheduled hours changed by <name>` / `scheduled hours cleared by <name>`。
-- どの role も `GET /api/apps` でアプリごとに読めます：`scheduledHours`（未設定なら無し）、`hours`（`unset` / `in` / `out`）、`hoursUntil`（`in` のとき、今を含む範囲の終わり。そこまでに始まる範囲があれば、その終わりまで続けます）、`nextFrom`（`out` で、どこかの曜日に範囲があるとき、次の開始）。どちらも `{unix, day, time, today}` の形です（`day` と `time` はその zone のもの、`today` はそこでまだ今日かどうか。`24:00` の終わりは次の日の `00:00` になります）、そしてアプリが offline の間だけ `offlineSince`（最後の記録の unix 秒）と `offlineCause`（その 15 秒前より後に clean stop があれば `stop`、無ければ `noStop`）。offline のアプリは、hours が `out` でなければ alert です。
+- どの role も `GET /api/apps` でアプリごとに読めます：`scheduledHours`（未設定なら無し）、`hours`（`unset` / `in` / `out`）、`hoursUntil`（`in` のとき、今を含む範囲の終わり。そこまでに始まる範囲があれば、その終わりまで続けます。それが丸1週間続く、つまり終わらない hours なら無し）、`nextFrom`（`out` で、どこかの曜日に範囲があるとき、次の開始）。どちらも `{unix, day, time, today}` の形です（`day` と `time` はその zone のもの、`today` はそこでまだ今日かどうか。`24:00` の終わりは次の日の `00:00` になります）、そしてアプリが offline の間だけ `offlineSince`（最後の記録の unix 秒）と `offlineCause`（その 15 秒前より後に clean stop があれば `stop`、無ければ `noStop`）。offline のアプリは、hours が `out` でなければ alert です。
 - fleet MCP の `list_apps` は `hours`（`out` なら `nextFrom` も）を返します。MCP からは変えられません。
 - hours が変えるのは、offline をどれだけ大きく知らせるかだけです（通知を参照）。
-- DST の日も、その zone の時計の時刻で決めます：範囲は、始まる日の日付と時計の `from` から、時計の `to`（日付をまたぐなら次の日）までです。切り替えで飛ばされる時刻は、時計がそこを飛び越えた時点、2回ある時刻は1回目とします。保存した zone を server が動いている間に読めないときは、そのアプリを `unset` として扱い、serve の log に1度だけ notice を出します。
+- DST：範囲は、始まる日の日付と時計の `from` から、時計の `to`（日付をまたぐなら次の日）までです。どちらも時点に直し、in か out かは今の時点と比べて決めます：切り替えで飛ばされる時刻は、時計がそこを飛び越えた時点、2回ある時刻は1回目です（2回ある 02:30 に終わる範囲は1回目で終わり、もう一度は始まりません）。保存した zone を server が動いている間に読めないときは、そのアプリを `unset` として扱い、serve の log に1度だけ notice を出します（次に保存した後はまた1度）。
 
 ---
 
@@ -598,7 +598,7 @@ Alerts if the app is offline during these hours. AnchorBolt does not start or st
 - **`remote-desktop`** — venue の remote desktop の ID が変わった（Remote desktop の link を参照）。
 - **`description`** — operator がアプリの description を変えた。
 - **`hours`** — operator がアプリの scheduled hours を変えた。
-- **`offline` / `online`** — `--offline-after`（デフォルト60秒）より新しい記録が無いことと、その回復。死んだマシンは自分の死を報告できません——沈黙が見えるのはサーバーだけです。ウォッチャーは初回スキャンでベースラインを取るだけなので、serve の再起動が昔に消えたアプリを再通知することはなく、再送されたバックログで `online` になることもありません（上の「生きていた時刻」を参照）。
+- **`offline` / `online`** — `--offline-after`（デフォルト60秒）より新しい記録が無いことと、その回復。死んだマシンは自分の死を報告できません——沈黙が見えるのはサーバーだけです。アプリの offline を通知したかどうかはアプリの registry（`state/apps-health.json` の `announced`）に残すので、serve を再起動しても、昔に消えたアプリを通知し直さず、送るべき `online` も忘れません：再起動の前に通知した offline には、再起動の後に `online` が届きます。古い serve の registry にはこの印が無いので、clean stop の後でなければ通知済みとみなします。再送されたバックログで `online` になることはありません（上の「生きていた時刻」を参照）。
 
 venue からのイベントは、起きてから `--notify-within`（デフォルト600秒）以内なら通知します。それより古いものは、再送のまとまりごとに1通のまとめになります（記録の配送を参照）。
 
@@ -618,9 +618,9 @@ venue からのイベントは、起きてから `--notify-within`（デフォ�
 
 - `in`：clean stop の後でも offline を通知します（`offline during scheduled hours (after a stop)`）。stop が言えるのは venue が止まる処理を走らせられたことだけで、人が止めるつもりだったことではありません：停電で UPS がマシンを落としても clean stop になります。
 - `out`：stop があっても無くても offline は通知しません。
-- offline でまだ通知していないアプリは、hours が始まった時点で通知します（`offline at the start of scheduled hours`）。朝に誰も電源を入れなかったマシンはこれで気づけます。offline のアプリが hours の中に入るように hours を設定したときも同じです（`offline during scheduled hours`）。
-- `online` は、通知した offline の後だけ通知します。
-- serve の再起動の後、すでに offline のアプリは、hours が `in` か未設定なら通知し直しません。`out` なら hours が始まった時点で通知します。
+- offline でまだ通知していないアプリは、hours が始まった時点で通知します（`offline at the start of scheduled hours`）。朝に誰も電源を入れなかったマシンはこれで気づけます。offline のアプリが hours の中に入るように hours を設定したとき、hours が始まったときに serve が止まっていたときも同じです（`offline during scheduled hours`）。
+- hours の外で stop なしに始まった offline の間に hours を消すと（または zone が読めなくなると）、hours の無いアプリと同じように通知します（`(no stop received - unexpected)`）。
+- `online` は、通知した offline の後だけ通知します。serve を再起動しても同じです。
 
 トレードオフも正直に：マシンが正常にシャットダウンした後、*戻ってこなかった*場合、Webhook は鳴りません——ウォールの赤ドットだけが手がかりです（その間に scheduled hours が始まるアプリは別です）。「10時までに必ず起動していること」を固く保証したいアプリには、uptime-kuma のモニター（scope `app:<id>`）を向けてください——Kuma はこのロジックとは独立に、push の欠如そのものに自分のスケジュールで警報を鳴らします。
 
