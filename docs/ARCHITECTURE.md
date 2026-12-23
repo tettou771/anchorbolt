@@ -1989,13 +1989,19 @@ events only the server can know**:
 - **`hours`** — an operator changed an app's scheduled hours.
 - **`offline` / `online`** — no record newer than `--offline-after`
   (default 60 s) ago, and its recovery. A machine that dies can't report its
-  own death; only the server sees the silence. Whether an app's offline was
-  notified is kept in the app registry (`state/apps-health.json`,
-  `announced`), so a serve restart neither re-announces long-gone apps nor
-  forgets an `online` it owes: an offline notified before a restart gets its
-  `online` after it. A registry from an older serve has no such flag; there
-  an offline counts as notified unless a clean stop came before it. A
-  resent backlog cannot cause an `online` (see alive time above).
+  own death; only the server sees the silence. The app registry
+  (`state/apps-health.json`) keeps, per app, whether it was offline and
+  whether that offline was notified (`offline`, `announced`), so a serve
+  restart neither re-announces long-gone apps nor forgets an `online` it
+  owes: an offline notified before a restart gets its `online` after it. An
+  app that was online when serve stopped gets `--offline-after` from serve
+  start to report (however long serve was down); only if it stays silent
+  that long is it a new offline. A registry from an older serve has no such
+  flags; there an app counts as offline when its last record was older than
+  `--offline-after` when the registry was last written, and its offline as
+  notified unless a clean stop came before it. The wall dot stays plain
+  silence: a restored app shows offline until it reports. A resent backlog
+  cannot cause an `online` (see alive time above).
 
 Events from the venue are notified when they happened within
 `--notify-within` (default 600 s); older ones arrive as one summary per
