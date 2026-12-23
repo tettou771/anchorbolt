@@ -7,6 +7,7 @@
 // =============================================================================
 
 #include <TrussC.h>
+#include "ScheduledHours.h"
 #include "Serve.h"
 #include "Token.h"
 #include "common/Cli.h"
@@ -183,6 +184,8 @@ int main(int argc, char* argv[]) {
     // Not in the help: the E2E core's known-answer and negative tests
     // (scripts/dev/e2e-smoke.sh).
     if (cmd == "e2e-selftest") return e2e::cmdSelftest(rest);
+    // Not in the help either: the scheduled hours rules (ScheduledHours.h).
+    if (cmd == "hours-selftest") return hours::cmdSelftest(rest);
     int rc = cli::rejectOtherBinary(true, cmd);
     if (rc >= 0) return rc;
 

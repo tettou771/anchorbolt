@@ -213,12 +213,14 @@ Stored changeOperators(const string& dataDir, F change, bool create = false) {
 }
 
 // Drop an entry once nothing is left in it (no token, no group, not hidden,
-// no description) — a fully-reset app should disappear from the roster.
+// no description, no scheduled hours) — a fully-reset app should disappear
+// from the roster.
 void pruneAppEntry(Json& apps, const string& id) {
     if (!apps.contains(id) || !apps[id].is_object()) return;
     const Json& e = apps[id];
     if (e.value("token", "").empty() && e.value("group", "").empty() &&
-        !e.value("hidden", false) && e.value("description", "").empty())
+        !e.value("hidden", false) && e.value("description", "").empty() &&
+        !e.contains("scheduledHours"))
         apps.erase(id);
 }
 
@@ -764,6 +766,33 @@ Json descriptions(const string& dataDir) {
         if (!e.is_object()) continue;
         auto it = e.find("description");
         if (it != e.end() && it->is_string() && !it->get<string>().empty()) out[id] = *it;
+    }
+    return out;
+}
+
+// --- scheduled hours ---
+
+bool setScheduledHours(const string& dataDir, const string& appId, const Json& hours) {
+    lock_guard<mutex> writeLock(g_appsWriteMutex);
+    bool bad = false;
+    Json apps = loadApps(dataDir, &bad);
+    if (bad) return false;
+    if (hours.is_null()) {
+        if (apps.contains(appId) && apps[appId].is_object()) apps[appId].erase("scheduledHours");
+        pruneAppEntry(apps, appId);
+    } else {
+        apps[appId]["scheduledHours"] = hours;
+    }
+    return saveApps(dataDir, apps);
+}
+
+Json scheduledHours(const string& dataDir) {
+    auto view = appsView(dataDir);
+    Json out = Json::object();
+    for (auto& [id, e] : view->items()) {
+        if (!e.is_object()) continue;
+        auto it = e.find("scheduledHours");
+        if (it != e.end() && it->is_object()) out[id] = *it;
     }
     return out;
 }

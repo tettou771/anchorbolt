@@ -117,6 +117,8 @@ jobs:
           done
           # The venue's CPU % arithmetic (health poll).
           "$venue" cpu-selftest
+          # The server's scheduled hours rules (time zones, DST days).
+          "$server" hours-selftest
           # The server CLI on a scratch data dir.
           export XDG_STATE_HOME="$work/state"
           "$server" token agent new ci --data "$work/data" | grep -q 'tc-'
