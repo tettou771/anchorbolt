@@ -2,12 +2,14 @@
 # A stand-in venue for scripts/dev/dashboard-smoke.sh (docs/PROTOCOL.md): one
 # app that polls for commands (so it counts as reachable), sends heartbeats,
 # thumbnails and a status image, and streams live frames all the time (the
-# server keeps the newest; a dashboard that watches gets them). Runs until
-# killed.
+# server keeps the newest; a dashboard that watches gets them). Its health
+# has CPU % (cpuPercent, cpuThreadMaxPercent) unless --no-cpu is given, like
+# an app built with a TrussC that reports no CPU time. Runs until killed.
 #
-#   fake-venue.py <server url> <app id> <agent token> <AnchorBolt version>
+#   fake-venue.py <server url> <app id> <agent token> <AnchorBolt version> [--no-cpu]
 import base64
 import json
+import math
 import os
 import sys
 import time
@@ -18,6 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from abwire import frame  # noqa: E402
 
 URL, APP, TOKEN, VER = sys.argv[1:5]
+CPU = "--no-cpu" not in sys.argv[5:]
 FRAMES = "application/vnd.anchorbolt.frames"
 # A 64x36 JPEG, one colour.
 JPEG = base64.b64decode(
@@ -62,8 +65,12 @@ while True:
         # A heartbeat, a thumbnail and a status image: two thumbnails a
         # second apart give the detail view its time slider.
         items = []
+        health = {"fps": 60, "frameCount": seq}
+        if CPU:   # a multi-threaded app: more than one core in all
+            health["cpuPercent"] = round(135 + 10 * math.sin(now / 5), 1)
+            health["cpuThreadMaxPercent"] = round(80 + 10 * math.sin(now / 3), 1)
         for kind, extra, body in (("heartbeat", {"responding": True, "screenshots": True},
-                                   json.dumps({"fps": 60, "frameCount": seq}).encode()),
+                                   json.dumps(health).encode()),
                                   ("thumb", {}, JPEG),
                                   ("image", {"name": "cam"}, JPEG)):
             seq += 1
