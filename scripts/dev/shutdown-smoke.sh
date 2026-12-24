@@ -26,8 +26,10 @@
 #   scripts/dev/shutdown-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); the server, proxy and app
-# MCP ports are BASE_PORT, +1 and +2 (BASE_PORT defaults to 18360). Needs
-# python3, curl, jq. Takes under a minute.
+# MCP ports are free ports (SMOKE_SPORT, SMOKE_PPORT, SMOKE_MCP=<n> pick them;
+# the venues use MCP one after another). Needs python3, curl, jq. Takes under
+# a minute.
+# Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
 BIN=${1:-}
@@ -45,14 +47,15 @@ for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 
+source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
+pick_port SPORT PPORT MCP
+
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-shutdownsmoke.XXXXXX")
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 # start looks for remote desktop tools under this (empty) root instead of the
 # real install paths (a test hook), so none installed here is ever run.
 export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
 mkdir -p "$ANCHORBOLT_TEST_RD_ROOT" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
-BASE_PORT=${BASE_PORT:-18360}
-SPORT=$BASE_PORT PPORT=$((BASE_PORT + 1)) MCP=$((BASE_PORT + 2))
 SURL=http://127.0.0.1:$SPORT     # read by the test
 URL=http://127.0.0.1:$PPORT      # the venues' server: through the proxy
 DATA=$T/data
