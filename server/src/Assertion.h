@@ -81,8 +81,12 @@ struct Result {
 // is checked after the header, including for an empty alg:none signature.
 // Times whose skew bounds cannot fit in int64_t are refused.
 // The verifier keeps no state: the caller must refuse a jti it has already
-// seen within the acceptance window. If it remembers them only in memory,
-// it must also refuse any assertion whose iat is before its own start time.
+// seen within the acceptance window. A caller that remembers them only in
+// memory must also refuse any assertion whose iat is earlier than its own
+// start time plus kClockSkew (an assertion used just before a restart must
+// not be usable again after it, even when the issuer's clock runs ahead),
+// and must remember each jti for longer than the whole acceptance window
+// (kMaxLifetime plus kClockSkew on both sides, so more than 120 s).
 Result verify(const Prepared& prepared, std::string_view token,
               std::string_view expectedNonce, int64_t now) noexcept;
 

@@ -50,7 +50,8 @@ bool optionalString(const Json& j, const char* key, size_t cap, bool identifier,
     if (!j.contains(key)) return true;
     if (!stringClaim(j, key)) return false;
     string s = jsafe::str(j, key);
-    if (s.size() > cap || (identifier && s.empty())) return false;
+    // Present but empty does not count as present.
+    if (s.empty() || s.size() > cap) return false;
     for (unsigned char ch : s)
         if (identifier ? !idCharacter(ch) : (ch < 0x20 || ch == 0x7f)) return false;
     out = move(s);
@@ -192,6 +193,9 @@ Result verify(const Prepared& prepared, string_view token,
         if (j.contains("auth_time")) {
             int64_t t;
             if (!integerClaim(j, "auth_time", t)) return {Reason::BadAuthTime};
+            // Not in the future beyond the skew (now + skew may not fit).
+            if (now <= INT64_MAX - kClockSkew && t > now + kClockSkew)
+                return {Reason::BadAuthTime};
             c.auth_time = t;
         }
         if (!stringClaim(j, "jti")) return {Reason::BadJti};
@@ -529,7 +533,7 @@ int cmdSelftest(const vector<string>&) {
             claim(string(row.key) + " cap", row.key, '"' + string(row.cap, 'a') + '"', Reason::Ok);
             claim(string(row.key) + " over cap", row.key, '"' + string(row.cap + 1, 'a') + '"', row.reason);
             bool identifier = string(row.key) == "sid" || string(row.key) == "jti";
-            claim(string(row.key) + " empty", row.key, R"("")", identifier ? row.reason : Reason::Ok);
+            claim(string(row.key) + " empty", row.key, R"("")", row.reason);
             if (identifier) {
                 for (const string& value : {string(R"("a.b")"), string(R"("a b")")})
                     claim(string(row.key) + " invalid", row.key, value, row.reason);
@@ -546,7 +550,10 @@ int cmdSelftest(const vector<string>&) {
         }
         for (const string& value : vector<string>{"null", "1.5", "1e9", R"("999")", "true", "9223372036854775808"})
             claim("auth_time type/range", "auth_time", value, Reason::BadAuthTime);
-        claim("auth_time max", "auth_time", "9223372036854775807", Reason::Ok);
+        // Verified at now = 1030: at most now + 30 = 1060.
+        claim("auth_time now plus 30", "auth_time", "1060", Reason::Ok);
+        claim("auth_time now plus 31", "auth_time", "1061", Reason::BadAuthTime);
+        claim("auth_time max", "auth_time", "9223372036854775807", Reason::BadAuthTime);
         claim("auth_time min", "auth_time", "-9223372036854775808", Reason::Ok);
 
         // From scripts/dev/assertion-vector.mjs (Node WebCrypto); regenerate together.
