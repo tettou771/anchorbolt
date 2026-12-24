@@ -1,24 +1,16 @@
 #pragma once
 
-#include <cstdint>
-#include <random>
+#include "OsRandom.h"
 #include <string>
 
 namespace secret {
 
-// 32 random bytes from the OS CSPRNG as 64 lowercase hex digits, no prefix.
+// 32 bytes from the OS source via osrandom, as 64 lowercase hex digits.
+// Throws osrandom::Unavailable when unavailable; no other source is used.
 // The source of every minted token (serve) and of secrets that are never
 // stored hashed, such as the per-launch app MCP token of `start --mcp-token`.
 inline std::string mint() {
-    std::random_device rd;  // /dev/urandom-backed on POSIX
-    static const char* hex = "0123456789abcdef";
-    std::string out;
-    out.reserve(64);
-    for (int i = 0; i < 8; ++i) {
-        uint32_t v = rd();
-        for (int j = 28; j >= 0; j -= 4) out.push_back(hex[(v >> j) & 0xF]);
-    }
-    return out;
+    return osrandom::hex(32);
 }
 
 } // namespace secret

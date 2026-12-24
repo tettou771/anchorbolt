@@ -68,6 +68,16 @@ std::optional<token::Operator> verifyAccess(const std::string& dataDir, const st
 // thread. It writes only when there is something to take out.
 void tidy(const std::string& dataDir);
 
+struct IdentifierRepair {
+    Stored status = Stored::Ok;
+    size_t operatorsRegenerated = 0;
+    size_t grantsRemoved = 0;
+};
+// Repair degenerate identifiers at serve/token startup. Missing or unreadable
+// registries are left alone; random-source failures propagate to the caller.
+// Counts reflect saved changes; the two registries are saved separately.
+IdentifierRepair repairIdentifiers(const std::string& dataDir);
+
 // Connected AI clients [{id, client, redirectHost, operator, access, created,
 // lastUsed}]. False when the registry cannot be read.
 bool listGrants(const std::string& dataDir, tc::Json& out);

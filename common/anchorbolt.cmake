@@ -34,6 +34,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE "${AB_ROOT}")
 # build. No effect on macOS/Linux.
 if(WIN32)
     target_compile_definitions(${PROJECT_NAME} PRIVATE TRUSSC_SHOW_CONSOLE)
+    target_link_libraries(${PROJECT_NAME} PRIVATE bcrypt)
 endif()
 
 # --- E2E crypto (docs/ARCHITECTURE.md, "E2E encryption") ----------------------
