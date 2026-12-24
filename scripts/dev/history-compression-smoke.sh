@@ -21,11 +21,12 @@
 #       24h complete thumbnail/status-image window.
 #   5c. Invalid retention counts fail quickly with one diagnostic line.
 #
-#   PORT=19000 scripts/dev/history-compression-smoke.sh <path to anchorbolt binary>
+#   scripts/dev/history-compression-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); the server binds 127.0.0.1
-# on a random port >= 18000 unless PORT is set. Needs python3, curl, jq,
-# timeout and liblz4 (liblz4.so.1). Takes about twenty seconds.
+# on a free port. Needs python3, curl, jq, timeout and liblz4 (liblz4.so.1).
+# Takes about twenty seconds.
+# Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
 BIN=${1:-}
@@ -49,6 +50,9 @@ python3 -c 'import ctypes.util, ctypes, sys; ctypes.CDLL("liblz4.so.1")' 2>/dev/
     { echo "needs liblz4.so.1" >&2; exit 2; }
 
 VER=$("$SBIN" --version | awk '{print $2}')   # requests say proto 0 and this version
+source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
+pick_port PORT BAD_PORT
+
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-hcomp.XXXXXX")
 T=$(cd "$T" && pwd)
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
@@ -59,7 +63,6 @@ export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
 mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
 DATA=$T/data
-PORT=${PORT:-$((18000 + RANDOM % 1000 * 2))}
 URL=http://127.0.0.1:$PORT
 APP=cmp
 
@@ -444,7 +447,8 @@ stop_serve
 log "5c. bad retention options fail before listening"
 reject_count() {  # option, bad value
     local rc
-    timeout --kill-after=1s 3s "$SBIN" serve --data "$T/invalid-retention" "$1" "$2" \
+    timeout --kill-after=1s 3s "$SBIN" serve --data "$T/invalid-retention" --port "$BAD_PORT" \
+        --bind 127.0.0.1 "$1" "$2" \
         > "$T/invalid.out" 2> "$T/invalid.err"
     rc=$?
     [ "$rc" -eq 1 ] && [ ! -s "$T/invalid.out" ] && \

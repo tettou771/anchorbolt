@@ -42,8 +42,9 @@
 #   scripts/dev/command-limits-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# ports >= 18000 (PORT=<n> picks serve's, MCP_PORT=<n> the app's). Needs
+# free ports (SMOKE_PORT=<n> picks serve's, SMOKE_MCP_PORT=<n> the app's). Needs
 # python3, curl, jq. Takes about one minute.
+# Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
 BIN=${1:-}
@@ -63,6 +64,9 @@ for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 
+source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
+pick_port PORT MCP_PORT
+
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-cmdsmoke.XXXXXX")
 T=$(cd "$T" && pwd)
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
@@ -74,8 +78,6 @@ mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
 VLOG=$T/venue-logs
-PORT=${PORT:-$((18000 + RANDOM % 1000 * 2))}
-MCP_PORT=${MCP_PORT:-$((PORT + 2000))}
 URL=http://127.0.0.1:$PORT
 MARK=$T/reboot-marker
 

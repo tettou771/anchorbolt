@@ -8,7 +8,8 @@
 #   scripts/dev/log-resend-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# ports >= 18000. Needs python3, curl, jq. Takes about eight minutes.
+# free ports. Needs python3, curl, jq. Takes about eight minutes.
+# Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
 BIN=${1:-}
@@ -28,6 +29,9 @@ for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 
+source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
+pick_port PORT MCP_PORT PROXY_PORT
+
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-logsmoke.XXXXXX")
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 # start looks for remote desktop tools under this (empty) root instead of the
@@ -38,10 +42,7 @@ mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
 VLOG=$T/venue-logs
-PORT=$((18000 + RANDOM % 1000 * 2))
-MCP_PORT=$((PORT + 2000))
 URL=http://127.0.0.1:$PORT
-PROXY_PORT=$((PORT + 1))
 VURL=$URL            # what the venue is pointed at (h/i: the fault proxy)
 
 SERVE_PID=

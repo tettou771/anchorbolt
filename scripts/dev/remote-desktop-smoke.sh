@@ -31,8 +31,9 @@
 #   scripts/dev/remote-desktop-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# ports >= 18000. Needs python3, curl, jq; inotifywait is used when present.
+# free ports. Needs python3, curl, jq; inotifywait is used when present.
 # Takes about a minute.
+# Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
 BIN=${1:-}
@@ -52,13 +53,14 @@ for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 
+source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
+pick_port PORT MCP_PORT BAD_PORT NO_DISK_MCP_PORT
+
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-rdesk.XXXXXX")
 T=$(cd "$T" && pwd)
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
-PORT=$((18000 + RANDOM % 1000 * 2))
-MCP_PORT=$((PORT + 2000))
 URL=http://127.0.0.1:$PORT
 
 SERVE_PID=
@@ -448,7 +450,7 @@ start_serve
 login "$JAR_OP" "$OP"
 check "d. back on: the report (kept across the restart) shows again" wait_rd rustdesk '.id == "222333444"'
 check "d. bad --remote-desktop-links value is refused" \
-    eval '! timeout 5 "$SBIN" serve --data "$T/other" --port $((PORT + 1)) --bind 127.0.0.1 --remote-desktop-links maybe > "$T/bad.log" 2>&1 && grep -q "needs on or off" "$T/bad.log"'
+    eval '! timeout 5 "$SBIN" serve --data "$T/other" --port "$BAD_PORT" --bind 127.0.0.1 --remote-desktop-links maybe > "$T/bad.log" 2>&1 && grep -q "needs on or off" "$T/bad.log"'
 
 log "h. the tools' cwd"
 SCANTMP=$XDG_STATE_HOME/anchorbolt/smoke/tmp
@@ -463,7 +465,7 @@ check "h. the scan dir is gone once start stops" [ ! -e "$SCANTMP" ]
 log "f. --no-disk: no scan (the tools write logs of their own)"
 CALLS0=$(wc -l < "$RD_FAKE/calls.log")
 ANCHORBOLT_TEST_RD_ROOT=$R ANCHORBOLT_TEST_RD_INTERVAL_SEC=1 \
-    "$BIN" start -p "$T/app/smokeapp" --port $((MCP_PORT + 2)) --server "$URL" --token "$TOKEN" \
+    "$BIN" start -p "$T/app/smokeapp" --port "$NO_DISK_MCP_PORT" --server "$URL" --token "$TOKEN" \
     --no-disk --thumb-interval 0 >> "$T/start-nodisk.log" 2>&1 &
 START_PID=$!
 sleep 5
