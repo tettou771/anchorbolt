@@ -121,6 +121,8 @@ jobs:
           "$venue" cpu-selftest
           # The server's scheduled hours rules (time zones, DST days).
           "$server" hours-selftest
+          # The server's signed login assertions.
+          "$server" assertion-selftest
           # The server CLI on a scratch data dir.
           export XDG_STATE_HOME="$work/state"
           "$server" token agent new ci --data "$work/data" | grep -q 'tc-'
