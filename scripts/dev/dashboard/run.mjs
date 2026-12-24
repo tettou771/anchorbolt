@@ -6,8 +6,8 @@
 // The app sends CPU %; the optional second app (no CPU fields) shows none.
 //   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir> [app id without CPU]
 // Env: CHROME_TMPDIR (a short dir; Chrome's sockets live there), CDP_PORT
-// (Chrome's debugging port; default a random one in 18800-18939, apart from
-// the server's ports in dashboard-smoke.sh).
+// (Chrome's debugging port, supplied by dashboard-smoke.sh via lib/ports.sh).
+// SMOKE_PORT_MIN / SMOKE_PORT_MAX set the automatic range in that script.
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 
@@ -17,7 +17,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 fs.mkdirSync(WORK + '/chrome-profile', { recursive: true });
 fs.mkdirSync(WORK + '/home', { recursive: true });
-const port = +process.env.CDP_PORT || 18800 + Math.floor(Math.random() * 140);
+if (process.env.CDP_PORT === undefined) throw new Error('CDP_PORT is required; run dashboard-smoke.sh');
+const port = process.env.CDP_PORT;
 const log = fs.openSync(WORK + '/chrome.out', 'a');
 const chrome = spawn(CHROME, ['--headless=new', '--remote-debugging-port=' + port,
   '--remote-debugging-address=127.0.0.1', '--user-data-dir=' + WORK + '/chrome-profile', '--no-first-run',

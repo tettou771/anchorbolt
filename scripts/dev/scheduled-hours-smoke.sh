@@ -39,8 +39,9 @@
 #   scripts/dev/scheduled-hours-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# ports 18320-18324 (PORT, MCP_PORT, HOOK_PORT=<n> pick others). Needs
+# free ports (SMOKE_PORT, SMOKE_MCP_PORT, SMOKE_HOOK_PORT=<n> pick them). Needs
 # python3, curl, jq. Takes about eight minutes.
+# Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
 BIN=${1:-}
@@ -61,6 +62,9 @@ for t in python3 curl jq; do
 done
 export LC_ALL=C
 
+source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
+pick_port PORT MCP_PORT HOOK_PORT
+
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-hours.XXXXXX")
 T=$(cd "$T" && pwd)                   # the app and the venue need absolute paths
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
@@ -70,9 +74,6 @@ export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
 mkdir -p "$ANCHORBOLT_TEST_RD_ROOT" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
 VLOG=$T/venue-logs
-PORT=${PORT:-18320}
-MCP_PORT=${MCP_PORT:-$((PORT + 2))}   # the fake app's MCP port
-HOOK_PORT=${HOOK_PORT:-$((PORT + 4))} # notification catcher
 URL=http://127.0.0.1:$PORT
 OFFLINE_AFTER=5                       # serve --offline-after
 
@@ -105,12 +106,6 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
-
-for p in $PORT $MCP_PORT $HOOK_PORT; do
-    if curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$p/"; then
-        echo "port $p is in use" >&2; exit 2
-    fi
-done
 
 # The app: answers tc_get_health and tc_get_screenshot (a tiny fake JPEG,
 # so serve keeps thumbnails: c9 rebuilds the app from them).

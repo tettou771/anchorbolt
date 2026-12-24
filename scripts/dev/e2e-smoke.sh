@@ -34,6 +34,7 @@
 # Works in a temp dir (honors TMPDIR). Chrome's own temp files go to
 # CHROME_TMPDIR (default: a new dir under /tmp; its socket paths must be
 # short). Takes about 15 seconds.
+# Chrome picks its own port; SMOKE_<NAME> overrides and SMOKE_PORT_MIN / SMOKE_PORT_MAX do not apply; plain PORT etc. are ignored.
 set -u
 
 BIN=${1:-}

@@ -272,6 +272,8 @@ anchorbolt-server approvals deny            # pending が1件だけなら id は
 
 ログはデフォルトでプラットフォーム慣例の場所に出力されます（macOS では `~/Library/Logs/anchorbolt/<id>/`、Linux では `$XDG_STATE_HOME/anchorbolt/<id>/`、Windows では `%LOCALAPPDATA%\anchorbolt\<id>\`）——これは launchd/systemd 下で作業ディレクトリが `/` になっても問題ありません。`anchorbolt start` を launchd の plist か systemd のユニットで包めば完成です。AnchorBolt がアプリの面倒を見て、launchd/systemd が AnchorBolt の面倒を見ます。Linux のデスクトップなら、`anchorbolt autostart on` がそのユニットを書いてくれます（ステップ11）。
 
+Windows にはまだ `autostart` がありません。タスク スケジューラから `anchorbolt start` を起動する場合は、新しいタスクの既定の設定を 3 つ外してください。外さないと、何も問題が無いのにタスクが（そしてアプリも）終わらされます（そのとき `stop` イベントが残るかは未確認）：*Conditions → Stop if the computer switches to battery power*（USB でつないだ UPS はバッテリとして見えるので、停電した瞬間に終わります）、*Conditions → Start the task only if the computer is on AC power*、*Settings → Stop the task if it runs longer than*（3 days）。表記は英語版 Windows のもので、日本語版では同じ位置にある同じ意味の項目です。シャットダウンのとき各プラットフォームがスーパーバイザーに何を伝えるか、休止状態や強制シャットダウンが dashboard でどう見えるかは [アーキテクチャ](ARCHITECTURE.ja.md#プラットフォームごとのシャットダウン) を見てください。
+
 ### serve を専用のシステムユーザーで動かす（systemd）
 
 ここまでは venue マシン上の `anchorbolt start` の話でした。反対側の `anchorbolt-server serve` は、すべてのトークンと承認キューを抱えています。インターネットに面した Linux ホストでは、ログインユーザーで動かすのではなく、serve 専用のシステムユーザーを用意してください。そうすれば、serve が乗っ取られてもホームディレクトリには手が届かず、あなたとして動くシェル（やその中の AI エージェント）は serve のトークンを読むことも、キューを承認することもできません。

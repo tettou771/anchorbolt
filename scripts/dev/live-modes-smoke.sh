@@ -40,7 +40,8 @@
 #   scripts/dev/live-modes-smoke.sh <path to anchorbolt binary> [<older anchorbolt binary>]
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# ports >= 18000. Needs python3, curl, jq. Takes about eight minutes.
+# free ports. Needs python3, curl, jq. Takes about eight minutes.
+# Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
 BIN=${1:-}
@@ -62,6 +63,9 @@ for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 
+source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
+pick_port PORT MCP_PORT PROXY_PORT
+
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-livemodes.XXXXXX")
 T=$(cd "$T" && pwd)
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
@@ -72,9 +76,6 @@ export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
 mkdir -p "$ANCHORBOLT_TEST_RD_ROOT" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
 VLOG=$T/venue-logs
-PORT=$((18000 + RANDOM % 1000 * 2))
-MCP_PORT=$((PORT + 2000))
-PROXY_PORT=$((PORT + 4000))
 URL=http://127.0.0.1:$PORT          # the dashboard side: straight to serve
 VURL=http://127.0.0.1:$PROXY_PORT   # the venue side: through the proxy
 PCONF=$T/proxy.json

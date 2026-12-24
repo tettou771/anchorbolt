@@ -448,6 +448,17 @@ Wrap `anchorbolt start` in a launchd plist or a systemd unit and you're done;
 AnchorBolt handles the app, launchd/systemd handles AnchorBolt. On a Linux
 desktop, `anchorbolt autostart on` writes that unit for you (step 11).
 
+On Windows there is no `autostart` yet. If you start `anchorbolt start` from
+Task Scheduler, untick three defaults of a new task, or the task is ended, and
+the app with it, while nothing is wrong (whether that leaves a `stop` event is
+not verified): *Conditions → Stop if the computer
+switches to battery power* (a UPS on USB counts as a battery, so a power
+failure ends it at once), *Conditions → Start the task only if the computer is
+on AC power*, and *Settings → Stop the task if it runs longer than* (3 days).
+What each platform tells the supervisor at shutdown, and what hibernation and
+a forced shutdown look like on the dashboard:
+[Architecture](ARCHITECTURE.md#shutdown-per-platform).
+
 ### Run serve as a dedicated system user (systemd)
 
 Everything above is about `anchorbolt start` on a venue machine. The other

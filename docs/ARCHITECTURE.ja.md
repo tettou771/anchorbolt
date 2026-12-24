@@ -52,7 +52,7 @@ venue 側のバイナリには `deploy`、`autostart`、`kiosk`、`where` もあ
 
 ウォッチドッグは、応答回数のミスカウントではなく、最後に正常応答があった時点からの実時間で測ります。だから HTTP のタイムアウトによって実効的な監視ウィンドウが伸びることはありません。起動猶予期間（`--grace`、デフォルト120秒）は、起動の遅いアプリが最初の正常報告を返す前に殺されないよう守ります。`--watchdog-timeout 0` はプロセスの終了だけを監視します——これこそが、MCP エンドポイントを持つ TrussC アプリだけでなく、**あらゆる**バイナリに対して AnchorBolt を役立たせている仕組みです。（TrussC 以外のアプリも、エンドポイントを自前実装すればフル機能が得られます——契約は [App protocol](APP_PROTOCOL.ja.md) に規定されています。）
 
-終了は、まず穏やかに、それから強制的に：POSIX では SIGTERM → 5秒 → SIGKILL、Windows ではアプリのウィンドウへの WM_CLOSE → 5秒 → TerminateProcess。再起動は短いバックオフを待ち、`restart` イベントは検知時点ではなく*実際に再起動した時点*で発火します——だから、OS のシャットダウンがスーパーバイザーの直前にアプリを殺した場合でも、記録されるのは静かな `stop` だけで、幻のインシデントにはなりません。
+終了は、まず穏やかに、それから強制的に：POSIX では SIGTERM → 5秒 → SIGKILL、Windows ではアプリのウィンドウへの WM_CLOSE → 5秒 → TerminateProcess。再起動は短いバックオフを待ち、`restart` イベントは検知時点ではなく*実際に再起動した時点*で発火します。システムのシャットダウン中に終わったアプリはそもそも再起動されません：記録されるのは静かな `stop` だけで、幻のインシデントにはなりません（[プラットフォームごとのシャットダウン](#プラットフォームごとのシャットダウン)）。
 
 **ポート衝突への安全策：** `tc_get_health` はアプリの pid を返し、スーパーバイザーはそれを自分の子プロセスと照合します。もし別のアプリが共有ポートで応答した場合、それは死んだ子プロセスを覆い隠すのではなく「ミス」として数えられます。MCP ポート自体もデフォルト値から上へスキャンされるので、複数のスーパーバイザーが1台のマシンで共存できます。
 
@@ -612,7 +612,36 @@ venue からのイベントは、起きてから `--notify-within`（デフォ�
 | OS / UPS のシャットダウン（計画的） | スーパーバイザーが、終了する間際に | 灰色の静かな `stop` イベント。**その後の `offline` は通知されない** |
 | 電源断・カーネルパニック・ネットワーク消失 | マシン上の誰にも不可能 | `--offline-after` の沈黙後に `offline`、文面は `(no stop received — unexpected)` |
 
-微妙なのは真ん中の行です。正常なシャットダウン（systemd/launchd が SIGTERM を送る——UPS 起点のシャットダウンも同じ経路を通るので、アプリ側のコードは不要）は、沈黙が始まる前に `stop` イベントを発火します。サーバーはそれを覚えていて、後で offline のしきい値を越えたとき、*clean stop によって予告された沈黙*はウォールのドットを赤にするだけで **Webhook は送りません**（再起動時の `online` も同様に静かです）。stop の記録がない沈黙こそが怖い種類で、そちらは通知されます。つまり、毎晩電源を落とすインスタレーションは Slack を騒がせず、ブレーカーが落ちたときは呼び出されます。
+微妙なのは真ん中の行です。正常なシャットダウンは、沈黙が始まる前に `stop` イベントを発火します（アプリ側のコードは不要。各プラットフォームでスーパーバイザーに何が届くかは下の表を参照）。サーバーはそれを覚えていて、後で offline のしきい値を越えたとき、*clean stop によって予告された沈黙*はウォールのドットを赤にするだけで **Webhook は送りません**（再起動時の `online` も同様に静かです）。stop の記録がない沈黙こそが怖い種類で、そちらは通知されます。つまり、毎晩電源を落とすインスタレーションは Slack を騒がせず、ブレーカーが落ちたときは呼び出されます。
+
+#### プラットフォームごとのシャットダウン
+
+停止を求められたスーパーバイザーは、まず `stop` イベントを記録し（fsync 付きで spool に書き、すぐ送信）、次にアプリを閉じ（5 秒、その後は強制終了）、最後に残りの送信に最大 3 秒をかけます。途中で OS にプロセスを終わらされても stop はディスクに残っていて、サーバーに届いていなければ次の起動時に届きます。理由が分かるときはイベントの文面に付きます：`anchorbolt stopped (restarts: N; system shutdown)`、`…; session ended`、`…; session ending`、`…; terminal closed`、`…; console closed`、`…; asked to close`。セッションやシステムが終わる途中でアプリが終わった場合は、再起動も `restart` イベントもありません——それが stop です。
+
+| プラットフォームと止め方 | スーパーバイザーに届くもの | 結果 |
+|---|---|---|
+| Linux、`anchorbolt autostart` のユニット（ログアウト、シャットダウン、再起動） | スーパーバイザーとアプリに同時に SIGTERM | シャットダウンなら `stop … system shutdown`（`systemctl is-system-running` に問い合わせる）、ログアウトなら `stop` |
+| Linux、ターミナルで起動していて、そのターミナルを閉じた | SIGHUP | `stop … terminal closed` |
+| Linux、シャットダウンでアプリが先に終わった（ディスプレイが無くなった） | `systemctl is-system-running` が `stopping` | `stop … system shutdown`、`restart` は無し |
+| macOS、シャットダウン時の launchd | SIGTERM、launchd の終了待ちの後に SIGKILL | `stop`（理由なし：macOS には問い合わせない） |
+| Windows、シャットダウン | 隠しウィンドウへの `WM_QUERYENDSESSION` / `WM_ENDSESSION`。`WM_ENDSESSION` は stop の処理のために最大 4 秒待たせる | `stop … system shutdown`。アプリは閉じるか、Windows に任せる（下記） |
+| Windows、サインアウト | 同じもので、`ENDSESSION_LOGOFF` 付き | `stop … session ended`。アプリの扱いも同じ |
+| Windows、セッションの終了中にアプリが先に終わった | `SM_SHUTTINGDOWN`（シャットダウンだけでなくサインアウトでも立つ） | `stop … session ending`、`restart` は無し |
+| Windows、Restart Manager（インストーラーや更新がプログラムを閉じる：`ENDSESSION_CLOSEAPP`） | `WM_QUERYENDSESSION` / `WM_ENDSESSION`。Windows は動き続ける | `stop … asked to close`、普通の停止。次のサインインか起動まで、スーパーバイザーを起動し直すものは無い |
+| Windows、コンソールウィンドウを閉じた | `CTRL_CLOSE_EVENT`。ハンドラーが最大 4.5 秒待つ | `stop … console closed` |
+| Windows、`/f` なしの `taskkill` | 隠しウィンドウへの `WM_CLOSE` | `stop … asked to close`。スーパーバイザーが自分のコンソールウィンドウを持っているときは `taskkill` がそのウィンドウも閉じ、stop は `console closed` になる（`CTRL_CLOSE_EVENT`。Windows 11 で確認） |
+| 強制シャットダウン（Windows の `shutdown /s /f`）、`taskkill /f`、SIGKILL | 何も届かない | `stop` なし：電源断と同じに見える |
+| Windows、タスク スケジューラがタスクを終わらせる（*終了*、3 日の制限、バッテリ） | 未確認：プロセスを終了させるなら何も届かない、先に `WM_CLOSE` を送るなら `stop … asked to close` | 未確認 |
+| 休止状態／スリープ（多くの UPS エージェントはシャットダウンの代わりにこれを行う） | 何も届かない：プロセスは止まるのではなく凍結される | `stop` なし。眠っている間は `offline`、復帰後は同じ pid、連続したシーケンスのまま `online` |
+| 電源断 | 何も届かない | `stop` なし |
+
+Windows の詳細。`anchorbolt start` は user32 を読み込むコンソールプログラムなので、Windows はサインアウトとシャットダウンのとき GUI プログラムとして扱います：コンソールハンドラーには `CTRL_LOGOFF_EVENT` も `CTRL_SHUTDOWN_EVENT` も届かず、代わりにトップレベルウィンドウへのウィンドウメッセージとして届きます。スーパーバイザーは、監視しているアプリより先に知らされるよう求めます（`SetProcessShutdownParameters`、アプリケーション用の範囲の最上位）。これで Windows がアプリに触る前に stop を記録できます。サインアウトとシャットダウンでは、その後アプリのウィンドウに `WM_CLOSE` を送り、2 秒待ちます。それでも動いているアプリは**殺さずに手放します**：ジョブの kill-on-close から外し、終了させずにスーパーバイザーだけが終わるので、アプリは後で Windows が自分のセッション終了のメッセージと待ち時間で終わらせます——スーパーバイザーが無い場合と同じです。スーパーバイザーのログにそう残ります（`app still running 2000 ms into the session end: left for Windows to end, not killed`）。それ以外の停止（コンソールを閉じた、`taskkill`、Restart Manager、Ctrl+C）では、これまで通りアプリを閉じて、5 秒後に殺します。
+
+Restart Manager による停止の後は、マシンは動いているのにスーパーバイザーがいません：起動しているもの（タスクなど）の次のサインインか起動まで、何も起動し直しません。（`RegisterApplicationRestart` に登録すれば、更新の後に Windows が起動し直してくれます。まだしていません。）
+
+待ち時間は Windows が許す約 5 秒より短く区切ってあります。stop の処理は、待っているハンドラーを返す前に自分で `stop path finished in N ms`（N は停止を求められた時から）をスーパーバイザーのログに書き、長引いたときは監視スレッドが、どちらの待ち時間も切れる前に `stop path still running after 3500 ms` を書きます。`SM_SHUTTINGDOWN` は、前回の問い合わせ以降にセッション終了の取り消しを見ていない間だけ信用します。
+
+**タスク スケジューラからスーパーバイザーを起動する場合**（Windows 用の `anchorbolt autostart` はまだありません）：新しいタスクは既定で、コンピューターがバッテリ電源に切り替わると停止され、バッテリ電源では開始されず、3 日間動き続けると停止されます。USB でつないだ UPS はバッテリとして見えるので、停電した瞬間にタスクが——そしてアプリも——終わらされます。シャットダウンよりずっと前です（そのとき `stop` が記録されるかは未確認。表を参照）。タスクのプロパティで次の 3 つのチェックを外してください（英語版 Windows の表記。日本語版では同じ位置にある同じ意味の項目）：*Conditions → Stop if the computer switches to battery power*、*Conditions → Start the task only if the computer is on AC power*、*Settings → Stop the task if it runs longer than*（3 days）。
 
 これは scheduled hours の無いアプリの規則です。hours があるアプリでは、stop ではなく hours で決めます：
 

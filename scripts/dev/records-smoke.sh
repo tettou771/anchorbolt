@@ -19,8 +19,10 @@
 #   scripts/dev/records-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# ports >= 18000 (PORT, MCP_PORT, HOOK_PORT, DEAD_PORT, LIMIT_PORT=<n> pick
-# them). Needs python3, curl, jq. Takes about five minutes.
+# free ports (SMOKE_PORT, SMOKE_MCP_PORT, SMOKE_HOOK_PORT, SMOKE_DEAD_PORT, SMOKE_LIMIT_PORT=<n> pick
+# them; SMOKE_SECOND_MCP_PORT for the other venues). Needs python3, curl, jq.
+# Takes about five minutes.
+# Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
 BIN=${1:-}
@@ -46,6 +48,9 @@ VER=$("$SBIN" --version | awk '{print $2}')
 WIRE=$(cd "$(dirname "$0")" && pwd)/abwire.py
 FRAMES=application/vnd.anchorbolt.frames
 
+source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
+pick_port PORT MCP_PORT HOOK_PORT DEAD_PORT LIMIT_PORT SECOND_MCP_PORT
+
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-recsmoke.XXXXXX")
 T=$(cd "$T" && pwd)                   # the app and the venue need absolute paths
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
@@ -57,11 +62,6 @@ mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
 VLOG=$T/venue-logs
-PORT=${PORT:-$((18000 + RANDOM % 1000 * 2))}
-MCP_PORT=${MCP_PORT:-$((PORT + 2000))}         # the app's; the second venue's app takes MCP_PORT + 1
-HOOK_PORT=${HOOK_PORT:-$((PORT + 4000))}       # notification catcher
-DEAD_PORT=${DEAD_PORT:-$((PORT + 6000))}       # nothing listens here
-LIMIT_PORT=${LIMIT_PORT:-$((PORT + 8000))}     # a proxy with a 1 MiB body limit (j)
 URL=http://127.0.0.1:$PORT
 NOTIFY_WITHIN=20                      # serve --notify-within for this test
 
@@ -459,7 +459,7 @@ seg(201, 100, now - 600000, False)          # recent, small
 PY
 # Sent to the real server: the cap applies at startup, before anything goes out.
 "$BIN" start -p "$T/app2/smokeapp" --server "$URL" --token "$CTOKEN" \
-    --no-screenshots --watchdog-timeout 0 --port $((MCP_PORT + 1)) --log-dir "$CLOG" \
+    --no-screenshots --watchdog-timeout 0 --port "$SECOND_MCP_PORT" --log-dir "$CLOG" \
     --spool-max-mb 1 >> "$T/cap.log" 2>&1 &
 CAP_PID=$!
 sleep 4
@@ -736,7 +736,7 @@ python3 -I "$T/stub.py" "$DEAD_PORT" whoami &
 STUB_PID=$!
 sleep 1
 "$BIN" start -p "$T/app3/smokeapp" --server "http://127.0.0.1:$DEAD_PORT" --token "$CTOKEN" \
-    --no-screenshots --watchdog-timeout 0 --port $((MCP_PORT + 1)) --log-dir "$T/old-logs" \
+    --no-screenshots --watchdog-timeout 0 --port "$SECOND_MCP_PORT" --log-dir "$T/old-logs" \
     >> "$T/old.log" 2>&1 &
 OLD_PID=$!
 sleep 6
@@ -758,7 +758,7 @@ STUB_PID=$!
 sleep 1
 mkdir -p "$T/app4"; cp "$T/app/smokeapp" "$T/app4/smokeapp"
 timeout 20 "$BIN" start -p "$T/app4/smokeapp" --server "http://127.0.0.1:$DEAD_PORT" --token "$CTOKEN" \
-    --no-screenshots --watchdog-timeout 0 --port $((MCP_PORT + 1)) --log-dir "$T/old-logs2" \
+    --no-screenshots --watchdog-timeout 0 --port "$SECOND_MCP_PORT" --log-dir "$T/old-logs2" \
     > "$T/old2.log" 2>&1
 RC=$?
 kill $STUB_PID; wait $STUB_PID 2>/dev/null; STUB_PID=
@@ -812,7 +812,7 @@ touch "$T/bigshot"
 BLOG=$T/big-logs
 big_rows() { cat "$DATA"/apps/big/heartbeat-*.jsonl 2>/dev/null | wc -l; }
 "$BIN" start -p "$T/app5/smokeapp" --server "http://127.0.0.1:$LIMIT_PORT" --token "$BTOKEN" \
-    --thumb-interval 2 --watchdog-timeout 3 --port $((MCP_PORT + 1)) --log-dir "$BLOG" \
+    --thumb-interval 2 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --log-dir "$BLOG" \
     >> "$T/big.log" 2>&1 &
 BIG_PID=$!
 sleep 12
@@ -837,7 +837,7 @@ a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
 # dropped (the spool keeps its newest segment and its images either way).
 rm -f "$T/bigshot"
 "$BIN" start -p "$T/app5/smokeapp" --server "$URL" --token "$BTOKEN" \
-    --thumb-interval 0 --watchdog-timeout 3 --port $((MCP_PORT + 1)) --log-dir "$BLOG" \
+    --thumb-interval 0 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --log-dir "$BLOG" \
     >> "$T/big.log" 2>&1 &
 BIG_PID=$!
 big_thumbs() { find "$DATA"/apps/big/thumbs -name '*.jpg' -size +1024k 2>/dev/null | wc -l; }
@@ -876,7 +876,7 @@ os.utime(name, (at / 1000, at / 1000))
 PY
 mkdir -p "$T/app6"; cp "$T/app/smokeapp" "$T/app6/smokeapp"
 "$BIN" start -p "$T/app6/smokeapp" --server "http://127.0.0.1:$LIMIT_PORT" --token "$KTOKEN" \
-    --thumb-interval 0 --watchdog-timeout 3 --port $((MCP_PORT + 1)) --log-dir "$KLOG" \
+    --thumb-interval 0 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --log-dir "$KLOG" \
     >> "$T/back.log" 2>&1 &
 K_PID=$!
 back_rows() { jq -r 'select(.health.backlog) | .seq' "$DATA"/apps/back/heartbeat-*.jsonl 2>/dev/null | sort -n | tr '\n' ' '; }
@@ -905,7 +905,7 @@ echo $((8 * 1024 * 1024)) > "$T/limit"
 touch "$T/bigshot"
 mkdir -p "$T/app7"; cp "$T/app/smokeapp" "$T/app7/smokeapp"
 "$BIN" start -p "$T/app7/smokeapp" --server "http://127.0.0.1:$LIMIT_PORT" --token "$LTOKEN" \
-    --thumb-interval 2 --watchdog-timeout 3 --port $((MCP_PORT + 1)) --log-dir "$T/lower-logs" \
+    --thumb-interval 2 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --log-dir "$T/lower-logs" \
     >> "$T/lower.log" 2>&1 &
 L_PID=$!
 low_thumbs() { find "$DATA"/apps/lower/thumbs -name '*.jpg' -size +1024k 2>/dev/null | wc -l; }
