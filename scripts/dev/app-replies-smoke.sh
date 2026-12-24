@@ -238,16 +238,16 @@ state_is() {  # jq predicate on this app's state
 alive() { [ -n "$START_PID" ] && kill -0 "$START_PID" 2>/dev/null; }
 healthy() {
     local p; p=$(app_pid)
-    [ -n "$p" ] && alive && state_is ".live == true and .health.responding != false and .health.pid == $p"
+    [ -n "$p" ] && alive && state_is ".live == true and .health.venue.responding != false and .health.app.pid == $p"
 }
-responding() { alive && state_is '.live == true and .health.responding != false'; }
+responding() { alive && state_is '.live == true and .health.venue.responding != false'; }
 unchanged() { alive && [ "$(app_pid)" = "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; }
 nreq() { jq -s "[.[] | select($1)] | length" "$T/$CASE.requests"; }
 window_seen() { [ "$(nreq ".tool == \"tc_get_health\" and .arguments.window == $1")" -gt 0 ]; }
 alert_arrived() {
     curl -s --max-time 2 "$URL/api/alert/smoke" | jq -e '.alerts[] | select(.text == "smoke-alert")' >/dev/null
 }
-custom_arrived() { healthy && state_is '.health.custom.values[0].label == "x"'; }
+custom_arrived() { healthy && state_is '.health.venue.custom.values[0].label == "x"'; }
 discovery_ready() { custom_arrived && alert_arrived; }
 thumb_count() {
     curl -s --max-time 2 "$URL/api/thumbtimes/smoke" | jq -er '.times | length'
