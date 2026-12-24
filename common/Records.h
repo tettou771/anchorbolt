@@ -5,7 +5,8 @@
 // Frames.h, the whole wire in docs/PROTOCOL.md. Every heartbeat, event,
 // thumbnail, status image and remote desktop report is a record with a
 // sequence number and the venue time it was made; the venue spools it on
-// disk before sending and deletes it once the server holds it.
+// disk before sending and deletes it once the server has stored or settled
+// it.
 //
 //   POST /api/v/<app>/records   Content-Type: application/vnd.anchorbolt.frames
 //     item 0: {"proto":0, "version", "spool", "from", "sentAt"}, no body
@@ -20,8 +21,10 @@
 //       anything else   stored as opaque bytes, never notified
 //
 // Reply (200, or 507 when the server could not store everything):
-//   {"ok", "proto":0, "spool", "seq":<every seq up to this is stored>,
-//    "ahead":[[a,b],...] (stored ranges past seq), "refused":[seq...]}
+//   {"ok", "proto":0, "spool", "seq":<every seq up to this is stored or
+//    settled>, "ahead":[[a,b],...] (stored or settled ranges past seq),
+//    "refused":[seq...]}
+// Settled without being stored: a refused record, or a seq below "from".
 // The server deduplicates by (spool, seq), so a resend is harmless.
 
 #include <TrussC.h>  // tc::Json

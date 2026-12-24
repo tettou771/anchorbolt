@@ -22,6 +22,7 @@ live）。
 - [どの request にも共通](#どの-request-にも共通)
 - [枠（framing）](#枠framing)
 - [Error](#error)
+- [互換の決まり](#互換の決まり)
 - [pair](#post-apivpair)
 - [whoami](#post-apivwhoami)
 - [records](#post-apivapprecords)
@@ -143,6 +144,48 @@ venue の endpoint の error の返事は、どれもこの形です：
 venue は version の不一致を **`error == "version_mismatch"` だけ**で判断します。
 status や message からは推測しません。
 
+## 互換の決まり
+
+このページのどの request と返事でも、両側がこの決まりに従います。相手がまだ知らない
+項目、値、kind を足しても、相手を壊さないための決まりです。
+
+- **知らない項目は無視します。** 受け手は知っている項目を名前で読み、それ以外は
+  全部無視します：JSON の body、batch header と item の header、返事、command、
+  `want`、`live` のどれでも。余分な項目があっても、request も返事も断りません。
+- **知らない kind の record は保存するだけです。** server は知らない kind の
+  record を中身を読まずに byte のまま、既定の上限と保存期間で保存します
+  （[records](#post-apivapprecords) を参照）。通知はせず、dashboard は無視します。
+  kind は venue から server への向きにだけあります。
+- **知らない event の種類は保存し、数えません。** server は知らない `event` の
+  event も、ほかの event と同じく保存して一覧に出します。wall の incident の
+  badge には数えず（数えるのは `restart`、`down`、`alert` だけ）、通知先には、
+  その通知先が全部の event を受ける設定か、その種類を名指ししている時だけ渡します。
+- **知らない error の code で data を失いません。** venue は error の返事を
+  HTTP の status で扱います（[下](#返事ごとに-venue-がする事)）。venue が自分で
+  読む code は `version_mismatch` と、log の endpoint の `log_moved`（`pos` 付き）
+  だけです。知らない code を受けても record、log の行、command の結果を捨てず、
+  持ったまま送り直します。
+- **知らない action には答えます。** venue は知らない `action` の command に
+  `{"id", "ok": false, "error": "unknown action"}` を返します（`reply: false` の
+  command にはいつもどおり結果を返しません）。
+- **整数は JSON の整数です。** 型が int、i64、u64 の項目は、小数点も指数も無い
+  JSON の整数で書きます（`3000`。`3000.0` や `3e3` ではない）。受け手は、整数の
+  項目にそれ以外が入っていれば、その項目が無いものとして、表に書いた「無い時」の
+  扱いをします（正しい `seq` か `at` の無い record は済みにせず飛ばし、正しい
+  `sentAt` の無い batch header は `bad_request`）。`proto` は整数の `0` です。
+- **計測の値はどんな数でも読みます。** heartbeat の body の数（app の health と
+  venue の計測）は、送り手が桁を決めて書きます。受け手はそこでどんな JSON の数も
+  読みます。
+- **単位は変わりません。** 項目ごとに単位は 1 つで、その項目の表と
+  [id と時刻](#id-と時刻) に書いたまま変わりません。後から足す項目は、名前の最後に
+  単位を付けます（`...Ms`、`...Sec`、`...Bytes`）。時刻は venue の Unix ms です。
+- **文字は UTF-8 です。** JSON の body と枠の header は BOM の無い UTF-8 で、
+  1 つの object に同じ key を 2 回書きません。app、その log、マシンから来た文字が
+  UTF-8 として正しくない時は、その byte を U+FFFD に置き換えて送ります。解釈できない
+  JSON の body や枠の header は `400 bad_request` です。
+- **名前。** app id、status image の名前、record の kind は
+  `[A-Za-z0-9._-]{1,64}` で、`.` と `..` は除きます。
+
 ---
 
 ## POST /api/v/pair
@@ -201,7 +244,7 @@ endpoints: it runs an older AnchorBolt, or --server is not a fleet server」で�
 
 log と live の frame 以外に venue が報告する物は全部 **record** です：venue の
 spool の通し番号、venue が作った時刻、kind、body。venue は record を送る前に
-spool に書き、server が持ったら消します
+spool に書き、server が保存したか済みにしたら消します
 （[記録の配送](ARCHITECTURE.ja.md#記録の配送--ハートビートイベント画像)）。1つの
 request に、どの kind でも混ぜられます。
 
@@ -256,13 +299,16 @@ text の無い event、object でない heartbeat の body、決まりに合わ�
 | `proto` | int | 0 |
 | `spool` | string | server が追っている spool（venue は別の spool の返事を無視します） |
 | `seq` | u64 | この seq までは全部、保存したか済み |
-| `ahead` | `[[a, b], …]` | `seq` より先の、保存した範囲（両端を含む） |
+| `ahead` | `[[a, b], …]` | `seq` より先の、保存したか済みの範囲（両端を含む） |
 | `refused` | `[seq, …]` | ある時だけ：この request で断って済みにした物 |
 | `error`、`message`、`version` | | 507 の時だけ：`storage_full` |
 
 server は（`spool`、`seq`）で重複を除きます：送り直しても害はなく、持っている
-seq は飛ばします。新しい `spool` は新しい通し番号を始めます。record を確認する
-のは disk に書いた後だけです。
+seq は飛ばします。新しい `spool` は新しい通し番号を始めます。record は、server が上の表の
+その kind の扱いを終えた時（ほとんどの kind では disk に書いた時）に**保存した**
+ことになり、server が断った時（`refused` に載せます）と、seq が batch header の
+`from` より前の時に、保存せずに**済み**になります。`seq` と `ahead` はこの両方を
+含み、それ以外は確認しません。
 
 **時刻。** server は record を `到着 − max(0, sentAt − at)` で保存します。
 venue の時計で測った経過時間を、server の時計に当てる形です。`sentAt − 到着`
