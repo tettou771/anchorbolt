@@ -902,12 +902,12 @@ bool windowWarnDue(WindowChoice& wc, const string& name) {
 
 // JSON-RPC tools/call against the app's local MCP endpoint.
 // nullopt = transport failure or malformed reply (both count as a miss).
-// On an MCP error, ask tc_list_windows for IDs (cached for 1 s), falling
-// back to the error's list only when that tool is unavailable. Pick the
-// remembered window if still open, else the first, and remember successful
-// retries. A caller's own `window` always wins. Successful single-window
-// calls do no discovery. beforeRetry runs before every call after the first;
-// false returns the first reply (live capture must take a fresh slot).
+// Retry window-related errors using tc_list_windows (cached for 1 s), or
+// the error's IDs when unavailable. A missing remembered window is cleared;
+// with one window left, retry without `window`. Otherwise remember successful
+// choices and warn only on a change. A caller's own `window` always wins.
+// beforeRetry runs before every call after the first; false returns the first
+// reply (live capture must take a fresh slot).
 optional<Json> callTool(httplib::Client& cli, const string& name,
                         const Json& arguments = Json::object(),
                         const function<bool()>& beforeRetry = {}) {
@@ -939,6 +939,13 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
     }
     if (args.is_object() && args.contains("window") && !injected) return std::move(r.out);
     if (!args.is_object()) return std::move(r.out);
+    auto errIds = windowIdsFromError(r);
+    const char window[] = "window";
+    bool aboutWindow = !errIds.empty() ||
+        search(r.text.begin(), r.text.end(), window, window + 6, [](unsigned char c, char lower) {
+            return (c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c) == lower;
+        }) != r.text.end();
+    if (!aboutWindow && !injected) return std::move(r.out);
     vector<int64_t> ids;
     bool fromList = false, usable = false, cached = false;
     auto& at = appTools();
@@ -976,12 +983,24 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
         }
     }
     if (g_appLaunch != launch) return std::move(r.out);
-    if (fromList) {
-        if (ids.size() < 2) return std::move(r.out);
-    } else {
-        ids = windowIdsFromError(r);
-        if (ids.empty()) return std::move(r.out);
+    if (!fromList) ids = std::move(errIds);
+    if (injected) {
+        if (find(ids.begin(), ids.end(), remembered) != ids.end()) return std::move(r.out);
+        if (fromList || !ids.empty()) {
+            {
+                lock_guard<mutex> lock(wc.mtx);
+                if (wc.launch == launch && wc.id == remembered) {
+                    wc.id = 0;
+                    wc.tools.clear();
+                    logWarning("anchorbolt") << "multi-window app: window " << remembered
+                                             << " is gone; choosing again";
+                }
+            }
+            remembered = 0;
+            args.erase("window");
+        }
     }
+    if (ids.empty()) return std::move(r.out);
 
     string list;
     for (int64_t v : ids) list += (list.empty() ? "" : ", ") + to_string(v);
@@ -993,13 +1012,18 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
         return std::move(r.out);
     }
 
+    if (ids.size() == 1) {
+        if (!injected) return std::move(r.out);
+        if (beforeRetry && !beforeRetry()) return std::move(r.out);
+        ToolReply retry = callToolOnce(cli, name, args);
+        return std::move(retry.out);
+    }
     int64_t pick = ids.front();
     if (remembered != 0 && find(ids.begin(), ids.end(), remembered) != ids.end()) pick = remembered;
-    if (fromList && injected && pick == remembered) return std::move(r.out);
     args["window"] = pick;
     if (beforeRetry && !beforeRetry()) return std::move(r.out);
     ToolReply retry = callToolOnce(cli, name, args);
-    if (retry.isError || (fromList && !retry.out)) {
+    if (retry.isError || !retry.hasResult) {
         // Only the compatibility fallback interprets another window-list
         // error as a tool that takes no `window` argument.
         bool noArg = !fromList && !windowIdsFromError(retry).empty();
@@ -1017,16 +1041,20 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
         }
         return std::move(retry.out);
     }
+    bool changed;
     {
         lock_guard<mutex> lock(wc.mtx);
         wc.syncLaunch();
         if (wc.launch != launch) return std::move(retry.out);
+        changed = wc.id != pick;
         wc.id = pick;
         wc.tools.insert(name);
     }
-    logWarning("anchorbolt") << "multi-window app (windows " << list << "): " << name
-                             << " needs a window; using window " << pick
-                             << (pick == ids.front() ? " (first listed)" : " (as before)");
+    if (changed) {
+        logWarning("anchorbolt") << "multi-window app (windows " << list << "): " << name
+                                 << " needs a window; using window " << pick
+                                 << (pick == ids.front() ? " (first listed)" : " (as before)");
+    }
     return std::move(retry.out);
 }
 
@@ -7210,7 +7238,7 @@ int cmdStart(const vector<string>& args) {
                     healthy = true;
                     ++g_appUp;
                     logNotice("anchorbolt") << "app healthy (fps "
-                                       << g_appFps.load() << ", "
+                                       << (float)jsafe::num(*h, "fps", 0) << ", "
                                        << g_appWinW.load() << "x" << g_appWinH.load() << ")";
                     eventLog("app healthy");
                     if (restarts > 0) {
