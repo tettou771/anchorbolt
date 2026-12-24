@@ -14,7 +14,9 @@
 set +x
 set -u
 
-SBIN=${1:-${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}}
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${1:-${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or give the path" >&2
     exit 2
@@ -28,7 +30,10 @@ source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-auth.XXXXXX") || exit 2
-T=$(cd "$T" && pwd)
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
 DATA=$T/data
@@ -50,13 +55,19 @@ check() {  # $1 = text, rest = command; PASS when it succeeds
 stop_serve() {
     if [ -n "$SERVE_PID" ]; then
         kill "$SERVE_PID" 2>/dev/null
-        wait "$SERVE_PID" 2>/dev/null
+        ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null
         SERVE_PID=
     fi
 }
-cleanup() { stop_serve; rm -rf "$T"; }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+cleanup() {
+    ab_cleanup_children || return 1
+    rm -rf "$T"
+}
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 finish() {
     echo "$((${#RESULTS[@]} - FAILS)) passed, $FAILS failed"
     [ "$FAILS" -eq 0 ] && exit 0
@@ -65,7 +76,7 @@ finish() {
 serve() {
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" \
         >> "$T/serve.log" 2>&1 &
-    SERVE_PID=$!
+    SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     for _ in $(seq 100); do
         kill -0 "$SERVE_PID" 2>/dev/null || break
         curl -s --max-time 5 -o /dev/null "$URL/" && return 0
@@ -185,9 +196,8 @@ DASHBOARD_COUNT=0
 while IFS=$'\t' read -r method pattern caller minrole sessiononly; do
     [ "$caller" = Dashboard ] || continue
     DASHBOARD_COUNT=$((DASHBOARD_COUNT + 1))
-    path=${pattern//"([^/]+)"/smoke}
-    path=${path//"[^/]+"/x}
-    path=${path//'\.'/.}
+    path=$(python3 -I -c 'import sys
+print(sys.argv[1].replace("([^/]+)", "smoke").replace("[^/]+", "x").replace(r"\.", "."))' "$pattern")
     case "$method" in
         GET) req "$URL$path" ;;
         POST) req -H 'Content-Type: application/json' -d '{}' "$URL$path" ;;

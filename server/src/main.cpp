@@ -11,10 +11,12 @@
 #include "HostCheck.h"
 #include "HttpAuth.h"
 #include "StoreLimits.h"
+#include "MessageLimit.h"
 #include "ScheduledHours.h"
 #include "Serve.h"
 #include "Token.h"
 #include "common/Cli.h"
+#include "common/OsRandom.h"
 #include "common/DataDir.h"
 #include "common/E2E.h"
 #include "common/Sink.h"
@@ -100,6 +102,11 @@ static void printHelp(bool verbose) {
         "  --notify-within <sec>  notify an event only if it happened at most this long\n"
         "                     ago; older ones (resent after a gap) are stored, and one\n"
         "                     summary per resend burst is sent instead (default 600)\n"
+        "  --messages-per-min <n>  alert and note events stored per app per minute;\n"
+        "                     over it they are accepted from the venue but not stored,\n"
+        "                     listed or notified, and when the minute ends one summary\n"
+        "                     event with the real counts is stored (and notified if it\n"
+        "                     includes alerts) (default 0 = no limit)\n"
         "  --bind <addr>      IPv4 address to listen on, for both the HTTP port and the\n"
         "                     command channel (default: all interfaces). E.g. 127.0.0.1\n"
         "                     behind a reverse proxy on the same machine.\n"
@@ -190,32 +197,48 @@ int main(int argc, char* argv[]) {
                          [](const string& a) { return a == "--verbose"; }));
         return 0;
     }
-    vector<string> rest(args.begin() + 1, args.end());
-    if (cmd == "serve") return cmdServe(rest);
-    if (cmd == "token") return cmdToken(rest);
-    if (cmd == "approvals") return cmdApprovals(rest);
-    if (cmd == "where") return cmdServerWhere(rest);
-    // Not in the help: the E2E core's known-answer and negative tests
-    // (scripts/dev/e2e-smoke.sh).
-    if (cmd == "e2e-selftest") return e2e::cmdSelftest(rest);
-    // Not in the help: which Host values serve answers without a login.
-    if (cmd == "host-selftest") return hostcheck::cmdSelftest(rest);
-    // Not in the help either: the scheduled hours rules (ScheduledHours.h).
-    if (cmd == "hours-selftest") return hours::cmdSelftest(rest);
-    // Not in the help either: the server retention limits (StoreLimits.h).
-    if (cmd == "limits-selftest") return limits::cmdSelftest(rest);
-    // Not in the help: signed login assertions and their claim boundaries.
-    if (cmd == "assertion-selftest") return assertion::cmdSelftest(rest);
-    // Not in the help: tolerant venue command result readers.
-    if (cmd == "relay-selftest") return cmdRelaySelftest(rest);
-    // Not in the help: exact cookies, cookie attributes and HTTP route tags.
-    if (cmd == "auth-selftest") return httpauth::cmdSelftest(rest);
-    // Not in the help either: notification retries and queue overflow summaries.
-    if (cmd == "sink-selftest") return sink::cmdSelftest(rest);
-    int rc = cli::rejectOtherBinary(true, cmd);
-    if (rc >= 0) return rc;
+    if (cmd.size() < 9 || cmd.compare(cmd.size() - 9, 9, "-selftest") != 0) {
+        string why;
+        if (!osrandom::selfCheck(why)) {
+            cerr << "anchorbolt-server: cannot read the operating system's random source: " << why << endl;
+            return 1;
+        }
+    }
+    try {
+        vector<string> rest(args.begin() + 1, args.end());
+        if (cmd == "serve") return cmdServe(rest);
+        if (cmd == "token") return cmdToken(rest);
+        if (cmd == "approvals") return cmdApprovals(rest);
+        if (cmd == "where") return cmdServerWhere(rest);
+        // Not in the help: OS random source and temp-file collision checks.
+        if (cmd == "random-selftest") return osrandom::cmdSelftest(rest);
+        // Not in the help: the E2E core's known-answer and negative tests
+        // (scripts/dev/e2e-smoke.sh).
+        if (cmd == "e2e-selftest") return e2e::cmdSelftest(rest);
+        // Not in the help: which Host values serve answers without a login.
+        if (cmd == "host-selftest") return hostcheck::cmdSelftest(rest);
+        // Not in the help either: the scheduled hours rules (ScheduledHours.h).
+        if (cmd == "hours-selftest") return hours::cmdSelftest(rest);
+        // Not in the help either: per-app venue message windows (MessageLimit.h).
+        if (cmd == "message-limit-selftest") return msglimit::cmdSelftest(rest);
+        // Not in the help either: the server retention limits (StoreLimits.h).
+        if (cmd == "limits-selftest") return limits::cmdSelftest(rest);
+        // Not in the help: signed login assertions and their claim boundaries.
+        if (cmd == "assertion-selftest") return assertion::cmdSelftest(rest);
+        // Not in the help: tolerant venue command result readers.
+        if (cmd == "relay-selftest") return cmdRelaySelftest(rest);
+        // Not in the help: exact cookies, cookie attributes and HTTP route tags.
+        if (cmd == "auth-selftest") return httpauth::cmdSelftest(rest);
+        // Not in the help either: notification retries and queue overflow summaries.
+        if (cmd == "sink-selftest") return sink::cmdSelftest(rest);
+        int rc = cli::rejectOtherBinary(true, cmd);
+        if (rc >= 0) return rc;
 
-    cerr << "anchorbolt-server: unknown command '" << cmd << "'\n" << endl;
-    printHelp(false);
-    return 1;
+        cerr << "anchorbolt-server: unknown command '" << cmd << "'\n" << endl;
+        printHelp(false);
+        return 1;
+    } catch (const osrandom::Unavailable& e) {
+        cerr << "anchorbolt-server: cannot read the operating system's random source: " << e.what() << endl;
+        return 1;
+    }
 }

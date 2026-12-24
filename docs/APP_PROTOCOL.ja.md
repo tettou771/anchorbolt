@@ -150,7 +150,8 @@ supervisor は `{"threads": true}` を付けて呼びます（下の thread ご�
 - **`pid` は必須** — 自プロセスの id を数値で。supervisor は自分の子プロセスと
   照合し、不一致は miss と数えます。共有ポート上の古い/他人のアプリが
   死んだ子プロセスを覆い隠すのを防ぐ仕組みです。
-- オブジェクト全体がハートビートとしてフリートサーバーへ転送されます。
+- オブジェクト全体（`threadCpuSeconds` を除く）がハートビート本文 `{app, venue}` の
+  `app` に入ってフリートサーバーへ転送されます。
   ダッシュボードが既にグラフ化を知っているフィールド: `fps`、`rssBytes`
   （プロセスの RSS）、任意の `privateBytes`（プライベートメモリのバイト数。
   存在する場合のみ **private MB** としてグラフ化）、`uptimeSec`。
@@ -161,7 +162,7 @@ supervisor は `{"threads": true}` を付けて呼びます（下の thread ご�
   `[{"id": <OS の thread id>, "cpuSeconds": <n>}, ...]` も返します。supervisor は続く2回の
   poll から `cpuPercent`（プロセス全体。100 で core 1つが埋まった状態なので、multi-thread の
   アプリは 300 にもなる）と `cpuThreadMaxPercent`（一番忙しい thread。最大 100）を計算して
-  この2つを送り、`threadCpuSeconds` は転送しません。ダッシュボードが CPU を表示するのは、
+  この2つを `venue` に入れて送り、`threadCpuSeconds` は転送しません。ダッシュボードが CPU を表示するのは、
   `tc_get_health` が `cpuSeconds` を返す version の TrussC でビルドしたアプリだけです。
   古いアプリでは CPU が出ないだけです。
 
@@ -173,7 +174,7 @@ supervisor は `{"threads": true}` を付けて呼びます（下の thread ご�
 
 任意の **`toolLevel`** は `"Public"`、`"ReadOnly"`、`"Control"` です。
 AnchorBolt は実行ごとの MCP 状態として、ダッシュボードの control 機能の隣に表示し、
-ハートビートの `caps.mcp` に載せます。フィールドがなければ healthy な応答は
+ハートビートの `venue.caps.mcp` に載せます。フィールドがなければ healthy な応答は
 ReadOnly、`tools/list` に入力ツールがあれば Control と判定します。Public は
 フレームワークが応答を許可している場合の health のみです。プロセスは生きているが
 一度も応答していない場合（旧 TrussC か TrussC 以外のアプリ）は `closed` と表示し、次のヒントを添えます:
@@ -222,7 +223,7 @@ supervisor は回答が得られるまで `tools/list` を呼びます。失敗�
 
 `mode:"graph"` は「時系列でプロットして」、`"status"` は「現在値を表示して」。
 `images` は `tc_get_status_image` で取得できる名前の一覧です。ペイロードは
-ハートビートに載ってダッシュボードへ届きます。
+ハートビートの `venue.custom` に載ってダッシュボードへ届きます。
 
 **`tc_get_status_image`** — 引数 `{name, width?, quality?}`。screenshot ツールと
 同様に JPEG の `image` ブロックを返します。`tc_get_status` が列挙した各名前に
@@ -240,6 +241,12 @@ supervisor は回答が得られるまで `tools/list` を呼びます。失敗�
 health の周期で drain され、各エントリは通知シンク（Slack / Discord / ntfy /
 …）を発火します。文字通り誰かのスマホまで届き得ます。メッセージは自分の
 ログにも書いてください — supervisor が居なくてもローカルに残るべきものです。
+サーバーは出所に関係なく venue の `alert` / `note` をすべて合わせて、アプリごとの
+1分間の件数を制限できます（`--messages-per-min`）。このアプリの alert
+（`tc_get_alerts`）、`send-message`、supervisor 自身のまれな alert
+（例：`reboot failed: ...`）も含みます。窓が閉じると上限を超えた分のまとめを
+1件保存します。イベントの型が `restart`、`up`、`down`、`update`、`stop` のものと、
+サーバーが作るイベントは制限しません。venue 側の通知先は独立して発火します。
 
 **入力系ツール — リモート操作へのオプトイン。** `tools/list` に
 `tc_mouse_move` か `tc_key_press` があれば、そのアプリはリモート操作に

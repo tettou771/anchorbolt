@@ -161,7 +161,8 @@ JSON object; two rules and the rest is yours:
   checks it against its own child, and a mismatch counts as a miss. This is
   what keeps a stale or foreign app on a shared port from masking a dead
   child.
-- The whole object is forwarded to the fleet server as the heartbeat. Fields
+- The whole object (except `threadCpuSeconds`) is forwarded to the fleet
+  server under `app` in the heartbeat body `{app, venue}`. Fields
   the dashboard already knows how to graph: `fps`, `rssBytes` (process RSS),
   optional `privateBytes` (private memory in bytes, graphed as **private MB**
   only when present), `uptimeSec`. Omit `privateBytes` when unavailable.
@@ -172,7 +173,7 @@ JSON object; two rules and the rest is yours:
   `[{"id": <OS thread id>, "cpuSeconds": <n>}, ...]`. The supervisor turns
   two consecutive polls into `cpuPercent` (the whole process; 100 = one busy
   core, so a multi-threaded app can read 300) and `cpuThreadMaxPercent` (the
-  busiest thread, at most 100), sends those two, and does not forward
+  busiest thread, at most 100), sends those two under `venue`, and does not forward
   `threadCpuSeconds`. The dashboard shows CPU only for apps built with a
   TrussC whose `tc_get_health` reports `cpuSeconds`; older apps simply show
   no CPU.
@@ -185,7 +186,7 @@ JSON object; two rules and the rest is yours:
 
 Optional **`toolLevel`** is `"Public"`, `"ReadOnly"`, or `"Control"`. AnchorBolt
 uses it for the per-run MCP state beside the dashboard's control capability
-and forwards the state as heartbeat `caps.mcp`. Without it, a healthy reply
+and forwards the state as heartbeat `venue.caps.mcp`. Without it, a healthy reply
 means ReadOnly, or Control if `tools/list` includes input tools. Public is
 health-only when the framework permits that reply. A live process that has
 never replied shows `closed` (an older TrussC or a non-TrussC app), with the
@@ -233,7 +234,7 @@ Absence is fine; there is no registration anywhere else.
 
 `mode:"graph"` means "plot me over time"; `"status"` means "show the current
 value". `images` lists names fetchable via `tc_get_status_image`. The payload
-rides the heartbeat to the dashboard.
+rides the heartbeat under `venue.custom` to the dashboard.
 
 **`tc_get_status_image`** — arguments `{name, width?, quality?}`; return an
 `image` block, JPEG, like the screenshot tool. Polled on the thumbnail
@@ -252,6 +253,12 @@ Drained on the health cadence; each entry fires the notification sinks
 (Slack / Discord / ntfy / …), so this can literally end up on someone's
 phone. Also write the message to your own log — it should survive locally
 even with no supervisor attached.
+A server may limit all venue `alert` / `note` events per app per minute
+(`--messages-per-min`), whatever produced them: these app alerts
+(`tc_get_alerts`), `send-message`, and the supervisor's own rare alerts
+(for example, `reboot failed: ...`). It stores one summary of the excess
+when the window closes. Event types `restart`, `up`, `down`, `update`, `stop`
+and server-made events are not limited. Venue-side sinks fire independently.
 
 **Input tools — the remote-control opt-in.** If `tools/list` contains
 `tc_mouse_move` or `tc_key_press`, the app has opted into remote control and

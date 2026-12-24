@@ -6,7 +6,9 @@
 > start`）と fleet server（`anchorbolt-server serve`）は、両方が**同じ
 > AnchorBolt の version** を動かしている時だけ繋がります。それ以外は
 > `version_mismatch` で断ります。wire はどの release でも変わり得ます。番号と
-> version を持つ protocol は後で決めます。
+> version を持つ protocol は後で決めます。古い build の venue が spool に残した
+> record は、upgrade の後もそのまま送られ、header の項目は今の body の形から
+> 作られます。
 
 このページは、`anchorbolt start`（venue の側）と `anchorbolt-server serve` の間を
 通る物の完全な reference です：venue が出す request の全部、枠（framing）、
@@ -55,7 +57,7 @@ venue はこれらの path の 404 を、そのままその意味に読みます
 ## どの request にも共通
 
 - **version。** どの request も `proto`（整数 `0`）と `version`（venue の
-  AnchorBolt の version、例 `"0.12.0"`）を持ちます：JSON の body なら一番上の
+  AnchorBolt の version、例 `"0.13.0"`）を持ちます：JSON の body なら一番上の
   階層、枠の body なら1つ目の item の header。server は `proto` が `0` で
   `version` が自分の version と完全に同じ時だけ受け取ります。pair と whoami
   も持ち、pair は code を見る前に確かめるので、別の version の venue が code を
@@ -113,8 +115,8 @@ venue の endpoint の error の返事は、どれもこの形です：
 
 ```json
 {"ok": false, "error": "version_mismatch",
- "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`) runs AnchorBolt 0.10.0 (protocol 0), this fleet server (`anchorbolt-server serve`) runs AnchorBolt 0.12.0 (protocol 0). Run the same AnchorBolt version on both sides.",
- "proto": 0, "version": "0.12.0"}
+ "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`) runs AnchorBolt 0.10.0 (protocol 0), this fleet server (`anchorbolt-server serve`) runs AnchorBolt 0.13.0 (protocol 0). Run the same AnchorBolt version on both sides.",
+ "proto": 0, "version": "0.13.0"}
 ```
 
 | 項目 | 型 | 中身 |
@@ -269,9 +271,15 @@ request：枠、`Content-Type: application/vnd.anchorbolt.frames`。
 | `at` | i64 | venue の Unix ms | yes、> 0 | venue が作った時刻 |
 | `kind` | string | — | yes | 下を参照。server の知らない kind は `[A-Za-z0-9._-]{1,64}` |
 | `name` | string | — | `image` | status image の名前（app id と同じ決まり） |
-| `event` | string | — | `event` | event の種類：`restart`、`up`、`down`、`update`、`stop`、`alert`（無ければ `alert`） |
+| `event` | string | — | `event` | event の種類：`restart`、`up`、`down`、`update`、`stop`、`alert`、`note`（無いか string でなければ `alert`）。string は `[A-Za-z0-9._-]{1,32}`（`.` と `..` は除く）に合わなければ `invalid event type` として断る |
+| `origin` | string | — | no | event の出所（任意）：`send-message` は `cli`、他の venue の event では省略 |
 | `responding` | bool | — | `heartbeat` | app が health の確認に答えている（無ければ true） |
 | `screenshots` | bool | — | `heartbeat` | 画像をこの venue から出してよい。`--no-screenshots` なら false（無ければ true） |
+
+任意の header 項目 `origin` を足しても、event の body と protocol の番号（0）は変わりません。
+venue と server は同じ AnchorBolt の version が必要で、不一致は version の検査で
+断ります。そのため、`note` や `origin` を知らない server と、それを送る venue が
+record をやり取りすることはありません。
 
 `seq` が 0、または `at` が 0 以下の record は、済みにせずに飛ばします。
 
@@ -279,15 +287,15 @@ kind ごとの body：
 
 | kind | body | server |
 |---|---|---|
-| `heartbeat` | JSON の object：app の `tc_get_health` の返事をそのまま（`threadCpuSeconds` は除く）、そこに venue の項目：`cpuPercent` と `cpuThreadMaxPercent`（続く2回の返事から計算した CPU %。`cpuSeconds` を返す app だけ）、`machine {memTotalBytes, memAvailBytes}`（byte）、`caps {control, update, reboot, screenshots, mcp}`、`git`、`custom`（`tc_get_status` の返事、空でない時）。app が答えない間は `{pid}` か `{pid, responding: false, silentSec}` | `heartbeat-<日>.jsonl` に1行足し、一番新しい物を app の health にします。`responding` と `screenshots` は **header** から読み、body からは読みません |
-| `event` | JSON `{"text": "<文>"}` | `alert-<日>.jsonl` に1行足し、通知します（遅れて来た event の扱いあり）。`text` が空なら断ります |
+| `heartbeat` | JSON の object `{app, venue}`：`app` は app の `tc_get_health` の返事をそのまま（未知のキーも含め、`threadCpuSeconds` だけ除く）。`venue` は venue の項目：`cpuPercent` と `cpuThreadMaxPercent`（続く2回の返事から計算した CPU %。`cpuSeconds` を返す app だけ）、`machine {memTotalBytes, memAvailBytes}`（byte）、`caps {control, update, reboot, screenshots, mcp}`、`git`、`custom`（`tc_get_status` の返事、空でない時）。`venue.custom` は app 自身の status の返事をそのまま運び、`venue` のそれ以外の key はすべて supervisor が書く。app がまだ答えていない時や答えない間、それと返事が JSON の object でない時（答えたとみなし、問題は venue の log にだけ出す）は `app` が無く、`venue` に `pid`、一度答えた後の miss では `responding: false` と `silentSec` も入る。`machine`、`caps`、`git` はいつもどおり `venue` に入る。venue は `venue.responding`（無ければ true）と `venue.caps.screenshots` から header の項目を作る | `heartbeat-<日>.jsonl` に1行足し、一番新しい物を app の health にします。`responding` と `screenshots` は **header** から読み、body からは読みません |
+| `event` | JSON `{"text": "<文>"}` | `alert-<日>.jsonl` に1行足します。`note` は一覧に載せますが、通知も badge の加算もしません（他の種類は遅れて来た event の扱いあり）。上限を超えた `alert` / `note` は行も通知も作らずに済みにします（上限を参照）。`text` が空、または event の種類が不正なら断ります |
 | `thumb` | JPEG、1 byte〜4 MiB | `thumbs/<stamp>.jpg` に書きます。一番新しい物と byte まで同じで、それより新しい frame は、新しい file を作らずに確認します |
 | `image` | JPEG、1 byte〜4 MiB | `images/<name>/<stamp>.jpg` に書きます。名前は app ごとに32まで（同じ request の新しい名前も数える。serve は名前ごとに一番新しい JPEG を memory に持つので、app ごとに最大 32 × 4 MiB） |
 | `remote-desktop` | JSON の配列：報告 `[{tool, id?, alias?, version?, config?, server?, apiServer?}]`（8件まで） | もう一度検査し（`rdesk::sanitize`）、memory と app の registry にだけ持ち、履歴には書きません。`--remote-desktop-links off` なら捨てます。ID が変われば ID を書かない `remote-desktop` event を残します |
 | それ以外の kind | 任意の byte、4 MiB まで | 中身を見ずに `other/<kind>/<stamp>-<seq>.bin` に置き（app ごとに16種類まで。`other/` にすでにある kind と、同じ request の新しい kind も数える。kind ごとに新しい1000個まで、`--keep-image-days`（省略時は `--keep-days`）を過ぎたら消し、空になった kind の dir も消す）、数え、通知はせず、`/api/apps` の `unknown: {<kind>: {atMs, count}}` で dashboard に渡します（`count` はその kind の分かっている file の数、disk で見つけただけの kind の `atMs` は 0。dashboard は無視します） |
 
 server がずっと受け取れない record（空か大きすぎる画像、33個目の画像の名前、
-text の無い event、object でない heartbeat の body、決まりに合わない kind の
+text の無い event や種類が不正な event、object でない heartbeat の body、決まりに合わない kind の
 名前）は server の log に書いて**断り**（refused）、済みにして `refused` に
 並べます。後ろの record を止めません。venue から JPEG が消えた thumb や image は
 空の body で送り、こうして断られます。
@@ -307,7 +315,8 @@ text の無い event、object でない heartbeat の body、決まりに合わ�
 server は（`spool`、`seq`）で重複を除きます：送り直しても害はなく、持っている
 seq は飛ばします。新しい `spool` は新しい通し番号を始めます。record は、server が上の表の
 その kind の扱いを終えた時（ほとんどの kind では disk に書いた時）に**保存した**
-ことになり、server が断った時（`refused` に載せます）と、seq が batch header の
+ことになり、server が断った時（`refused` に載せます）、`--messages-per-min` を超えた
+`alert` / `note` の event の時（`refused` には載せません。上限を参照）、seq が batch header の
 `from` より前の時に、保存せずに**済み**になります。`seq` と `ahead` はこの両方を
 含み、それ以外は確認しません。
 
@@ -484,8 +493,8 @@ crop の `too_large`。
 
 「ゆっくり」= 60秒後にその request（同じ batch）をもう一度試す、の意味です。
 data はその場に残ります。venue は error で data を捨てません：保存せずに済みに
-するのは server が `refused` で名指しした record だけ、log の行は下の 413 の
-場合だけです。
+するのは server が `refused` で名指しした record と `--messages-per-min` を
+超えた message、log の行は下の 413 の場合だけです。
 
 **records**（`ServerPush::reply`、`PushSender::sendBatch`）：
 
@@ -531,7 +540,7 @@ post です（frame は送り直さず、次の frame が続く）。
 event log に1回だけこう書きます：
 
 ```
-[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.12.0, protocol 0). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
+[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.13.0, protocol 0). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
 ```
 
 （不一致なら status の後ろは server の `message`）。また通った最初の request で
@@ -546,6 +555,8 @@ event log に1回だけこう書きます：
 | 1 request の record | 500（`413 too_large`） |
 | 1 request の JSON の record（venue） | spool の行で 512 KiB |
 | 1つの records の request（venue） | 全部で 8 MiB。1件目は必ず入る |
+| event の種類 | `[A-Za-z0-9._-]{1,32}`（`.` と `..` は除く）。合わなければ `invalid event type` として断る |
+| app ごとの venue の `alert` / `note` | `serve --messages-per-min <n>`（0〜10000、デフォルト 0 = 上限なし）。最初の message から60秒の窓を共有。超えた分は行を作らずに済みにし、`refused` にも載せない |
 | thumb、image、それ以外の kind の body | 4 MiB（断る） |
 | app ごとの status image の名前 | 32（それを超える新しい名前は断る） |
 | app ごとの知らない kind | 16（断る）。kind ごとに file は1000個まで残す |
@@ -557,6 +568,18 @@ event log に1回だけこう書きます：
 | log の batch（venue） | 500行、file の文で 256 KiB |
 | live | 毎秒30枚まで。`maxWidth` は 320〜3840 |
 | venue の request の timeout | records と log 10秒（終了時の吐き出し 3秒）。control 10秒、結果付きは30秒（終了時 2秒）。live 5秒（detail 30秒）。pair と whoami 5秒 |
+
+`--messages-per-min` は、出所に関係なく venue の `alert` / `note` をすべて数えます：
+app の alert（`tc_get_alerts`）、`send-message`、supervisor 自身のまれな alert
+（例：`reboot failed: ...`）も含みます。行を書けなかった message（disk が一杯で
+`507` になる場合など）は上限の件数に含めず、再送で二重に数えません。
+
+上限を超えた message は件数だけ数え、保存・一覧表示・通知はしません。窓が
+閉じると（期限後の次の records request、server の10秒ごとの watcher、または serve の
+正常終了時）、数えた分があれば `origin: "server"` のまとめの event を1件残します。
+alert が1件でも含まれれば `alert`、そうでなければ `note` です。event の型が
+`restart`、`up`、`down`、`update`、`stop` のものと、server が作る event は
+制限しません。件数は memory にだけ持ちます。
 
 ## id と時刻
 
@@ -575,4 +598,4 @@ event log に1回だけこう書きます：
 | log の行の時刻 | `HH:MM:SS` | 到着時の server の現地時刻 |
 | `uptime` | i64 秒 | venue のマシン、単調 |
 | `pollMs` | int ms | — |
-| `silentSec`（heartbeat） | 秒 | venue |
+| `venue.silentSec`（heartbeat） | 秒 | venue |

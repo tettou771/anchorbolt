@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Odd app MCP replies (Linux). Checks:
+# Odd app MCP replies (Linux/macOS). Checks:
 #   a. wrong health types, huge strings/integers, deep text and non-object
 #      health still feed the watchdog; each problem is logged once per run
 #   b. tools/list fails twice, then status and alerts start working; discovery
@@ -25,7 +25,9 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
@@ -36,8 +38,11 @@ done
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT MCP_PORT
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-replies.XXXXXX")
-T=$(cd "$T" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-replies.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$ANCHORBOLT_TEST_RD_ROOT" "$T/app"
@@ -68,29 +73,23 @@ stop_start() {
             sleep 0.1
         done
         kill -0 "$START_PID" 2>/dev/null && kill -KILL "$START_PID" 2>/dev/null
-        wait "$START_PID" 2>/dev/null
+        ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null
         START_PID=
     fi
     # Only children recorded by this fake app, including any watchdog restart.
     if [ -n "$CASE" ] && [ -f "$T/$CASE.pids" ]; then
-        while read -r p; do kill -TERM "$p" 2>/dev/null; done < "$T/$CASE.pids"
+        while read -r p; do ab_kill_pid TERM "$p" 2>/dev/null; done < "$T/$CASE.pids"
     fi
 }
 cleanup() {
-    stop_start
-    if [ -n "$SERVE_PID" ]; then
-        kill -TERM "$SERVE_PID" 2>/dev/null
-        for _ in $(seq 30); do
-            kill -0 "$SERVE_PID" 2>/dev/null || break
-            sleep 0.1
-        done
-        kill -0 "$SERVE_PID" 2>/dev/null && kill -KILL "$SERVE_PID" 2>/dev/null
-        wait "$SERVE_PID" 2>/dev/null
-    fi
+    ab_cleanup_children || return 1
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 cat > "$T/app/smokeapp" <<'APP'
 #!/bin/sh
@@ -107,6 +106,9 @@ health_calls = 0
 alert_sent = False
 with open(os.environ["APP_PIDFILE"], "w") as f:
     f.write(str(os.getpid()))
+import subprocess
+with open(os.environ["AB_CHILDREN"], "a") as f:
+    f.write("%d %s\n" % (os.getpid(), subprocess.check_output(["ps", "-o", "lstart=", "-p", str(os.getpid())], env=dict(os.environ, LC_ALL="C")).decode().strip()))
 with open(os.environ["APP_PIDS"], "a") as f:
     f.write(str(os.getpid()) + "\n")
 with open(os.environ["APP_PIDS"]) as f:
@@ -240,7 +242,7 @@ start_case() {
     "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" "${watchdog[@]}" \
         --thumb-interval 0 --server "$URL" --token "$TOKEN" --log-dir "$T/logs-$CASE" "$@" \
         > "$T/start-$CASE.log" 2>&1 &
-    START_PID=$!
+    START_PID=$!; ab_track_pid "$START_PID"
 }
 settle() {  # $1 = seconds, rest = a check
     local seconds=$1; shift
@@ -257,16 +259,16 @@ state_is() {  # jq predicate on this app's state
 alive() { [ -n "$START_PID" ] && kill -0 "$START_PID" 2>/dev/null; }
 healthy() {
     local p; p=$(app_pid)
-    [ -n "$p" ] && alive && state_is ".live == true and .health.responding != false and .health.pid == $p"
+    [ -n "$p" ] && alive && state_is ".live == true and .health.venue.responding != false and .health.app.pid == $p"
 }
-responding() { alive && state_is '.live == true and .health.responding != false'; }
+responding() { alive && state_is '.live == true and .health.venue.responding != false'; }
 unchanged() { alive && [ "$(app_pid)" = "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; }
 nreq() { jq -s "[.[] | select($1)] | length" "$T/$CASE.requests"; }
 window_seen() { [ "$(nreq ".tool == \"tc_get_health\" and .arguments.window == $1")" -gt 0 ]; }
 alert_arrived() {
     curl -s --max-time 2 "$URL/api/alert/smoke" | jq -e '.alerts[] | select(.text == "smoke-alert")' >/dev/null
 }
-custom_arrived() { healthy && state_is '.health.custom.values[0].label == "x"'; }
+custom_arrived() { healthy && state_is '.health.venue.custom.values[0].label == "x"'; }
 discovery_ready() { custom_arrived && alert_arrived; }
 thumb_count() {
     curl -s --max-time 2 "$URL/api/thumbtimes/smoke" | jq -er '.times | length'
@@ -285,7 +287,7 @@ log "temp dir $T, serve port $PORT, app MCP port $MCP_PORT, binary $BIN"
 TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 > "$T/serve.log" 2>&1 &
-SERVE_PID=$!
+SERVE_PID=$!; ab_track_pid "$SERVE_PID"
 check "serve ready" settle 10 curl -fs --max-time 1 -o /dev/null "$URL/api/apps"
 
 log "a. malformed health, same process throughout"
@@ -420,5 +422,5 @@ stop_start
 
 echo
 echo "summary:"
-for r in "${RESULTS[@]}"; do echo "  $r"; done
+for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $r"; done
 [ "$FAILS" -eq 0 ]

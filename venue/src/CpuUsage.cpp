@@ -66,12 +66,12 @@ Percent update(Reading& last, const Json& health, int64_t pid, double nowSec) {
     return out;
 }
 
-void apply(Json& health, Reading& last, int64_t pid, double nowSec) {
+void apply(Json& health, Json& venue, Reading& last, int64_t pid, double nowSec) {
     if (!health.is_object()) return;
     Percent p = update(last, health, pid, nowSec);
     health.erase("threadCpuSeconds");
-    if (p.total) health["cpuPercent"] = *p.total;
-    if (p.threadMax) health["cpuThreadMaxPercent"] = *p.threadMax;
+    if (p.total) venue["cpuPercent"] = *p.total;
+    if (p.threadMax) venue["cpuThreadMaxPercent"] = *p.threadMax;
 }
 
 // ---- selftest ----
@@ -168,27 +168,33 @@ int cmdSelftest(const vector<string>&) {
     {   // apply(): fields set, raw thread list dropped, cpuSeconds kept
         Reading r;
         Json h = reply(1.0, T{{1, 1.0}});
-        apply(h, r, 100, 0.0);
+        Json venue = Json::object();
+        apply(h, venue, r, 100, 0.0);
         ++checks;
-        if (h.contains("cpuPercent") || h.contains("cpuThreadMaxPercent") ||
+        if (venue.contains("cpuPercent") || venue.contains("cpuThreadMaxPercent") ||
+            h.contains("cpuPercent") || h.contains("cpuThreadMaxPercent") ||
             h.contains("threadCpuSeconds") || !h.contains("cpuSeconds")) {
             ++fails;
-            cerr << "FAIL apply on first reply: " << h.dump() << endl;
+            cerr << "FAIL apply on first reply: " << h.dump() << ", venue: " << venue.dump() << endl;
         }
         h = reply(1.5, T{{1, 1.4}});
-        apply(h, r, 100, 1.0);
+        venue = Json::object();
+        apply(h, venue, r, 100, 1.0);
         ++checks;
-        if (h.value("cpuPercent", -1.0) != 50.0 || h.value("cpuThreadMaxPercent", -1.0) != 40.0 ||
+        if (venue.value("cpuPercent", -1.0) != 50.0 || venue.value("cpuThreadMaxPercent", -1.0) != 40.0 ||
+            h.contains("cpuPercent") || h.contains("cpuThreadMaxPercent") ||
             h.contains("threadCpuSeconds") || !h.contains("cpuSeconds")) {
             ++fails;
-            cerr << "FAIL apply: " << h.dump() << endl;
+            cerr << "FAIL apply: " << h.dump() << ", venue: " << venue.dump() << endl;
         }
         h = reply(nullopt, {}, false);
-        apply(h, r, 100, 2.0);
+        venue = Json::object();
+        apply(h, venue, r, 100, 2.0);
         ++checks;
-        if (h.contains("cpuPercent") || h.contains("cpuThreadMaxPercent")) {
+        if (venue.contains("cpuPercent") || venue.contains("cpuThreadMaxPercent") ||
+            h.contains("cpuPercent") || h.contains("cpuThreadMaxPercent")) {
             ++fails;
-            cerr << "FAIL apply without cpuSeconds: " << h.dump() << endl;
+            cerr << "FAIL apply without cpuSeconds: " << h.dump() << ", venue: " << venue.dump() << endl;
         }
     }
 
