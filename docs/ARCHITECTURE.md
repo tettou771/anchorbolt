@@ -527,8 +527,9 @@ JSONL), `--keep-event-days` (alert JSONL), and `--keep-image-days` (thumbnails,
 status images, and `other/<kind>/` records). Each accepts 0–36500 days; 0 means
 no age cutoff for that kind. The server prunes at startup and hourly. Whole
 JSONL day files are dropped when their date is before the local date of
-now minus N × 24 hours, so N days keeps between N and N+1 days of records;
-images use second-precision timestamp cutoffs. Thumbnails and status images
+now minus N × 24 hours, so N days keeps about N days of records. Day files
+are removed whole, so up to one more day of records can still be there.
+Images use second-precision timestamp cutoffs. Thumbnails and status images
 also thin to the first shot per hour outside `--thumb-full-hours` (default 24,
 0–8760 hours; 0 thins everything older than now). Shots within that window
 stay complete until their image cutoff. This is **independent of
