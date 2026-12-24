@@ -23,7 +23,7 @@
 #include "common/Secret.h"
 #include "RemoteDesktop.h"
 #include "CpuUsage.h"
-#include "MessageText.h"
+#include "common/MessageText.h"
 #include "SendMessage.h"
 #include "AppReply.h"
 
@@ -2344,8 +2344,14 @@ public:
         {
             lock_guard<mutex> lock(mu_);
             int64_t total = 0;
-            for (auto& g : segs_) total += g.bytes + g.blobBytes;
-            int64_t cutoff = keepDays_ > 0 ? unixMs() - (int64_t)keepDays_ * 86400000 : INT64_MIN;
+            const int64_t now = unixMs();
+            for (auto& g : segs_) {
+                total += g.bytes + g.blobBytes;
+                // Rebase future intake times after a backward clock jump.
+                g.firstAt = msgtime::clampStoredAt(g.firstAt, now);
+                g.lastAt = msgtime::clampStoredAt(g.lastAt, now);
+            }
+            int64_t cutoff = keepDays_ > 0 ? now - (int64_t)keepDays_ * 86400000 : INT64_MIN;
             uint64_t lostFirst = 0, lostLast = 0, lost = 0;
             int64_t lostFromAt = 0, lostToAt = 0;
             while (segs_.size() > 1 &&
@@ -2428,6 +2434,10 @@ private:
     // Start a new segment for a record made at `at` if the current one is
     // full or old. Caller holds mu_.
     void roll(uint64_t seq, int64_t at) {
+        if (!segs_.empty()) {
+            segs_.back().firstAt = msgtime::clampStoredAt(segs_.back().firstAt, at);
+            segs_.back().lastAt = msgtime::clampStoredAt(segs_.back().lastAt, at);
+        }
         if (!segs_.empty() && segs_.back().bytes < kSegmentBytes &&
             at - segs_.back().firstAt < kSegmentMs)
             return;
@@ -2959,8 +2969,10 @@ public:
             lock_guard<mutex> lock(mu_);
             acked_ = done.contiguous();
             done_ = done;
+            const int64_t now = unixMs();
+            for (auto& m : recs_) m.storedAt = msgtime::clampStoredAt(m.storedAt, now);
             if (keepDays_ > 0) {
-                int64_t cutoff = unixMs() - (int64_t)keepDays_ * 86400000;
+                int64_t cutoff = now - (int64_t)keepDays_ * 86400000;
                 while (!recs_.empty() && recs_.front().storedAt < cutoff) dropRecLocked();
             }
             report = reportLocked(true);
@@ -3029,7 +3041,9 @@ private:
     }
 
     void pushLocked(MRec m) {
-        m.storedAt = recs_.empty() ? unixMs() : max(unixMs(), recs_.back().storedAt);
+        // A future tail from a clock jump must not date new records in the future.
+        const int64_t now = unixMs();
+        m.storedAt = recs_.empty() ? now : max(now, msgtime::clampStoredAt(recs_.back().storedAt, now));
         m.cost = (int64_t)(m.r.line.capacity() + m.jpg.capacity()) + kRecOverhead;
         used_ += m.cost;
         recs_.push_back(std::move(m));
@@ -3835,8 +3849,11 @@ private:
     bool clean_ = true;
 };
 
+// Match the fleet server's default --notify-within: older alerts are recorded only.
+constexpr int64_t kMessageNotifyWithinMs = 600 * 1000;
+
 // The inbox is independent of app health and never uses the supervisor lock.
-void drainMessages(const fs::path& inbox, Notifier* notifier, PushSender* push) {
+void drainMessages(const fs::path& inbox, Notifier* notifier, PushSender* push, int keepDays) {
     error_code ec;
     if (!fs::is_directory(inbox, ec)) return;
     const int64_t now = unixMs();
@@ -3845,62 +3862,62 @@ void drainMessages(const fs::path& inbox, Notifier* notifier, PushSender* push) 
 #else
     const auto pid = getpid();
 #endif
-    fileutil::writeAtomic(inbox / ".supervisor", Json{{"pid", pid}, {"at", now}}.dump() + "\n", false);
-    vector<fs::path> files;
-    fs::directory_iterator it(inbox, ec), end;
-    while (!ec && it != end) {
-        if (msginbox::isMessageFile(it->path().filename().string()) && it->is_regular_file(ec))
-            files.push_back(it->path());
-        if (!ec) it.increment(ec);
-    }
-    sort(files.begin(), files.end());
-    if (files.size() > 200) files.resize(200);
+    fileutil::writeAtomic(inbox / ".supervisor",
+                         Json{{"pid", pid}, {"at", now}, {"server", push != nullptr}}.dump() + "\n", false);
+    auto files = msginbox::take(inbox, now, eventLog);
     for (const auto& file : files) {
-        string why, raw;
-        {
-            ifstream in(file, ios::binary);
-            if (!in) why = "cannot read";
-            else {
-                raw.resize(64 * 1024);
-                in.read(raw.data(), (streamsize)raw.size());
-                raw.resize((size_t)in.gcount());
-                if (in.bad()) why = "read failed";
-                else if (raw.size() == 64 * 1024 && in.peek() != char_traits<char>::eof())
-                    why = "file too large";
+        string name = "<unreadable name>";
+        try {
+            name = msginbox::pathText(file.filename());
+            string why, raw;
+            msginbox::read(file, raw, why);
+            // Close before deleting (also on Windows); never deliver a file we
+            // could not remove, or it would be delivered on every subsequent poll.
+            if (!fs::remove(file, ec)) {
+                if (ec) eventLog("[send-message] cannot remove inbox file " + name + ": " + ec.message());
+                continue;
             }
-        }
-        // Close before deleting (also on Windows); never deliver a file we
-        // could not remove, or it would be delivered on every subsequent poll.
-        if (!fs::remove(file, ec)) {
-            if (ec) eventLog("[send-message] cannot remove inbox file " + file.filename().string() + ": " + ec.message());
-            continue;
-        }
-        Json j;
-        string level, text;
-        if (why.empty()) {
-            j = Json::parse(raw, nullptr, false);
-            if (!j.is_object()) why = "not a JSON object";
-            else if (!j.contains("v") || !j["v"].is_number() || j["v"] != 1) why = "unsupported version";
-            else {
-                level = jsafe::str(j, "level");
-                if (level != "note" && level != "alert") why = "invalid level";
-                else if (!j.contains("text") || !j["text"].is_string()) why = "text is not a string";
+            Json j;
+            string level, text;
+            if (why.empty()) {
+                j = Json::parse(raw, nullptr, false);
+                if (!j.is_object()) why = "not a JSON object";
+                else if (!j.contains("v") || !j["v"].is_number() || j["v"] != 1) why = "unsupported version";
                 else {
-                    text = msgtext::clean(j["text"].get<string>());
-                    if (text.empty()) why = "text is empty after cleaning";
-                    else if (!msgtext::withinLimit(text)) why = "text exceeds 1000 bytes after cleaning";
+                    level = jsafe::str(j, "level");
+                    if (level != "note" && level != "alert") why = "invalid level";
+                    else if (!j.contains("text") || !j["text"].is_string()) why = "text is not a string";
+                    else {
+                        text = msgtext::clean(j["text"].get<string>());
+                        if (text.empty()) why = "text is empty after cleaning";
+                        else if (!msgtext::withinLimit(text)) why = "text exceeds 1000 bytes after cleaning";
+                    }
                 }
             }
+            if (!why.empty()) {
+                eventLog("[send-message] dropped inbox file " + name + ": " + why);
+                continue;
+            }
+            double suppliedAt = jsafe::num(j, "at");
+            const int64_t drainedAt = unixMs();
+            bool replaced = suppliedAt < 1 || suppliedAt > drainedAt + 300000.0 ||
+                            (keepDays > 0 && suppliedAt < drainedAt - (int64_t)keepDays * 86400000);
+            int64_t at = replaced ? drainedAt : (int64_t)suppliedAt;
+            string timeNote;
+            if (replaced) {
+                string was = j.contains("at") && j["at"].is_number() ?
+                             j["at"].dump() + " ms since epoch" : "missing or invalid";
+                timeNote = " (time replaced: was " + was + ")";
+            }
+            eventLog("[send-message] " + level + ": " + text + timeNote);
+            if (push) push->alert(level, text, "cli", at);
+            if (level == "alert" && notifier && at >= drainedAt - kMessageNotifyWithinMs)
+                notifier->notify("alert", "send-message: " + text);
+        } catch (const exception& e) {
+            eventLog("[send-message] failed inbox file " + name + ": " + e.what());
+        } catch (...) {
+            eventLog("[send-message] failed inbox file " + name + ": unknown exception");
         }
-        if (!why.empty()) {
-            eventLog("[send-message] dropped inbox file " + file.filename().string() + ": " + why);
-            continue;
-        }
-        double suppliedAt = jsafe::num(j, "at");
-        int64_t at = suppliedAt >= 1 && suppliedAt <= now + 300000.0 ? (int64_t)suppliedAt : now;
-        eventLog("[send-message] " + level + ": " + text);
-        if (level == "alert" && notifier) notifier->notify("alert", "send-message: " + text);
-        if (push) push->alert(level, text, "cli", at);
     }
 }
 
@@ -7106,7 +7123,13 @@ int cmdStart(const vector<string>& args) {
         auto now = chrono::steady_clock::now();
         if (now - lastInboxPoll < chrono::seconds(opt.pollSec())) return;
         lastInboxPoll = now;
-        drainMessages(inbox, notifier.get(), push.get());
+        try {
+            drainMessages(inbox, notifier.get(), push.get(), opt.spoolKeepDays);
+        } catch (const exception& e) {
+            eventLog(string("[send-message] inbox drain failed: ") + e.what());
+        } catch (...) {
+            eventLog("[send-message] inbox drain failed: unknown exception");
+        }
     };
     // Keep draining during restart/fork/reboot waits too. The same cadence
     // gate serves these waits and the app's main poll loop.

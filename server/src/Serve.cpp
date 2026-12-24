@@ -26,6 +26,7 @@
 #include "ScheduledHours.h"
 #include "Token.h"
 #include "common/Control.h"
+#include "common/MessageText.h"
 
 #include <TrussC.h>
 #include <impl/httplib.h>
@@ -1267,6 +1268,7 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
     }
 
     records::RangeSet stored;
+    vector<pair<uint64_t, int64_t>> admittedMessages;   // seq -> admission window
     optional<msglimit::Summary> messageSummary;
     {
         // Over-limit messages are settled without a row, so the venue can
@@ -1276,8 +1278,13 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
         int64_t now = messageSteadyMs(steadyNow);
         todo.erase(remove_if(todo.begin(), todo.end(), [&](const Todo& d) {
             const InRecord& r = *d.r;
-            if (msglimit::admit(st.messages, r.kind, jsafe::str(r.data, "event"),
-                               g_messagesPerMin, g_messageWindowMs, now, arrival, d.t)) return false;
+            string ev = jsafe::str(r.data, "event");
+            if (msglimit::admit(st.messages, r.kind, ev,
+                               g_messagesPerMin, g_messageWindowMs, now, arrival, d.t)) {
+                if (g_messagesPerMin > 0 && msglimit::isMessage(r.kind, ev))
+                    admittedMessages.emplace_back(r.seq, st.messages.windowStartMs);
+                return false;
+            }
             stored.add(r.seq);
             noRow = true;
             return true;
@@ -1392,6 +1399,10 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
     {
         lock_guard<mutex> lock(g_appsMutex);
         auto& st = g_apps[id];
+        // Failed and unattempted rows will be resent. Never charge them
+        // twice, or undo an admission in a newer window.
+        for (auto& [seq, window] : admittedMessages)
+            if (!stored.contains(seq)) msglimit::unadmit(st.messages, window);
         preloadAppLogs(dataDir, id, st);   // seed the log ring on first contact
         if (sentAtMs > 0) st.clockSkewSec = (int)((sentAtMs - arrival) / 1000);
         for (auto& d : todo) {
@@ -3491,8 +3502,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
                 string tag = jsafe::str(j, "event", "alert");
                 if (!origin.empty()) tag += ", " + (origin == "cli" ? "send-message" : origin);
                 string text = withUtcOffset(jsafe::str(j, "at")) + " [" + tag + "] " + jsafe::str(j, "text");
-                for (char& ch : text) if ((unsigned char)ch < 0x20) ch = ' ';
-                lines.push_back(std::move(text));
+                lines.push_back(msgtext::clean(text));
             }
             for (auto it = lines.rbegin(); it != lines.rend() && (int)out.size() < limit; ++it) {
                 out.push_back(*it);

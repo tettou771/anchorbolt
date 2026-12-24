@@ -5,7 +5,7 @@
 
 namespace msgtext {
 
-constexpr size_t kMaxBytes = 1000;
+constexpr std::size_t kMaxBytes = 1000;
 
 // One line of valid UTF-8, without controls. Never truncates.
 std::string clean(const std::string& in);

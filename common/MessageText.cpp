@@ -1,4 +1,4 @@
-#include "MessageText.h"
+#include "common/MessageText.h"
 
 #include <cstdint>
 
@@ -48,8 +48,11 @@ string clean(const string& in) {
         uint32_t cp;
         bool valid = next(in, pos, cp);
         if (!valid) cp = 0xfffd;
-        if (cp == '\r' || cp == '\n' || cp == '\t') cp = ' ';
+        if (cp == '\r' || cp == '\n' || cp == '\t' ||
+            cp == 0x85 || cp == 0x2028 || cp == 0x2029) cp = ' ';
         if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f) ||
+            cp == 0x61c || cp == 0x200e || cp == 0x200f ||
+            cp == 0x200b || cp == 0xfeff ||
             (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069))
             continue;
         if (cp == ' ') { space = !out.empty(); continue; }

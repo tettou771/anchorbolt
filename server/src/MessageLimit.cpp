@@ -66,6 +66,11 @@ bool admit(State& st, const string& kind, const string& event,
     return false;
 }
 
+void unadmit(State& st, int64_t windowStartMs) {
+    if (windowStartMs != 0 && st.windowStartMs == windowStartMs && st.admitted > 0)
+        --st.admitted;
+}
+
 optional<Summary> take(State& st, int64_t windowMs, int64_t steadyMs, bool flush) {
     if (st.windowStartMs != 0 && (flush || steadyMs - st.windowStartMs >= windowMs)) close(st);
     if (st.pending.empty()) return nullopt;
@@ -100,6 +105,27 @@ int cmdSelftest(const vector<string>& args) {
     c.expect(lone.windowStartMs == start, "take before boundary preserves window");
     c.expect(!take(lone, window, start + window), "no counted messages means no summary");
     c.expect(cleared(lone), "empty expired window cleared");
+
+    State retry;
+    c.expect(message(retry, "note", start), "message admitted before failed write");
+    unadmit(retry, start);
+    c.expect(retry.windowStartMs == start && retry.admitted == 0,
+             "failed write restores admission in the same window");
+    unadmit(retry, start);
+    c.expect(retry.admitted == 0, "unadmit cannot underflow");
+    c.expect(message(retry, "note", start + 1), "resent message admitted");
+    c.expect(message(retry, "alert", start + 2), "full limit still admitted after failed write");
+    c.expect(!message(retry, "note", start + 3), "limit still enforced after unadmit");
+    c.expect(message(retry, "alert", start + window), "retry window rolls over");
+    unadmit(retry, start);
+    c.expect(retry.windowStartMs == start + window && retry.admitted == 1,
+             "unadmit from an old window leaves the new window alone");
+    c.expect(message(retry, "note", start + window + 1), "remaining new-window slot admitted");
+    c.expect(!message(retry, "note", start + window + 2), "old unadmit does not extend new limit");
+    take(retry, window, start + 2 * window);
+    unadmit(retry, start + window);
+    unadmit(retry, 0);
+    c.expect(cleared(retry), "unadmit leaves a closed window alone");
 
     State mixed;
     c.expect(message(mixed, "alert", start, 100, 50), "first of N admitted");

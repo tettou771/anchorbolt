@@ -1,9 +1,11 @@
 #include "SendMessage.h"
-#include "MessageText.h"
+#include "common/MessageText.h"
 #include "Start.h"
 #include "common/FileUtil.h"
 #include "common/JsonSafe.h"
 
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -22,6 +24,7 @@
 #include <io.h>
 #pragma comment(lib, "shell32.lib")
 #else
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -51,6 +54,107 @@ bool isMessageFile(const string& name) {
            name.compare(name.size() - 5, 5, ".json") == 0;
 }
 
+string pathText(const fs::path& path) {
+    auto utf8 = path.u8string();
+    return string(utf8.begin(), utf8.end());
+}
+
+vector<fs::path> take(const fs::path& inbox, int64_t nowMs,
+                      const function<void(const string&)>& log) {
+    vector<fs::path> files;
+    size_t bad = 0;
+    error_code ec;
+    fs::directory_iterator it(inbox, ec), end;
+    if (ec) return files;
+    while (it != end) {
+        try {
+            const auto& file = it->path();
+            const string name = pathText(file.filename());
+            auto status = it->symlink_status(ec);
+            if (!ec) {
+                if (isMessageFile(name)) {
+                    if (fs::is_regular_file(status)) files.push_back(file);
+                    else {
+                        bool removed = fs::remove(file, ec);
+                        if (++bad <= 5)
+                            log("[send-message] " + string(removed ? "removed" : "cannot remove") +
+                                " non-regular inbox entry " + name + (ec ? ": " + ec.message() : ""));
+                    }
+                } else if (name != ".supervisor" && fs::is_regular_file(status)) {
+                    auto written = fs::last_write_time(file, ec);
+                    if (!ec) {
+                        auto at = chrono::time_point_cast<chrono::milliseconds>(
+                            written - fs::file_time_type::clock::now() + chrono::system_clock::now());
+                        if (at.time_since_epoch().count() < nowMs - 5 * 60 * 1000)
+                            fs::remove(file, ec);
+                    }
+                }
+            }
+        } catch (const exception&) {
+            // A name that cannot be converted must not hide later messages.
+        }
+        ec.clear();
+        it.increment(ec);
+        if (ec) break;
+    }
+    if (bad > 5) log("[send-message] and " + to_string(bad - 5) + " more non-regular inbox entries");
+    sort(files.begin(), files.end());
+    if (files.size() > 200) files.resize(200);
+    return files;
+}
+
+bool read(const fs::path& file, string& raw, string& why) {
+    raw.clear();
+    why.clear();
+#ifdef _WIN32
+    struct Input {
+        HANDLE handle;
+        ~Input() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+    } in{CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (in.handle == INVALID_HANDLE_VALUE || GetFileType(in.handle) != FILE_TYPE_DISK ||
+        !GetFileInformationByHandle(in.handle, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+        why = "cannot read regular file without following links";
+        return false;
+    }
+#else
+    struct Input {
+        int fd;
+        ~Input() { if (fd >= 0) ::close(fd); }
+    } in{::open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+    struct stat st{};
+    if (in.fd < 0 || fstat(in.fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        why = "cannot read regular file without following links";
+        return false;
+    }
+#endif
+    constexpr size_t limit = 64 * 1024;
+    char buf[4096];
+    while (raw.size() <= limit) {
+        size_t want = min(sizeof(buf), limit + 1 - raw.size());
+#ifdef _WIN32
+        DWORD n = 0;
+        if (!ReadFile(in.handle, buf, (DWORD)want, &n, nullptr)) {
+            why = "read failed";
+            return false;
+        }
+#else
+        ssize_t n = ::read(in.fd, buf, want);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            why = "read failed";
+            return false;
+        }
+#endif
+        if (n == 0) return true;
+        raw.append(buf, (size_t)n);
+    }
+    why = "file too large";
+    return false;
+}
+
 } // namespace msginbox
 
 namespace {
@@ -60,11 +164,6 @@ constexpr size_t kStdinBytes = 64 * 1024;
 int64_t unixMs() {
     return chrono::duration_cast<chrono::milliseconds>(
         chrono::system_clock::now().time_since_epoch()).count();
-}
-
-string pathText(const fs::path& path) {
-    auto utf8 = path.u8string();
-    return string(utf8.begin(), utf8.end());
 }
 
 unsigned long processId() {
@@ -99,9 +198,10 @@ void printMessageHelp() {
         "\n"
         "Hands a message to this machine's 'anchorbolt start' for the app at <path>\n"
         "(project dir, .app bundle or binary, as for 'start -p'; default: the current\n"
-        "directory). start records it as an event on the fleet server; an alert also\n"
-        "goes to its notification destinations. Without a running start it waits and\n"
-        "is sent, with its original time, when start runs.\n"
+        "directory). start records the message in its own log and, when connected\n"
+        "to a fleet server, as an event there; an alert also goes to its notification\n"
+        "destinations. Without a running start it waits until start runs. Invalid\n"
+        "or expired times are replaced; alerts over 600 seconds old do not notify.\n"
         "\n"
         "  --alert   an alert (counts on the dashboard's warning badge and is sent to\n"
         "            the notification destinations); default: a note (recorded and\n"
@@ -113,7 +213,8 @@ void printMessageHelp() {
         "\n"
         "Exit codes: 0 handed over (or queued, see stderr), 1 usage error,\n"
         "2 no paired app at <path>, 3 inbox full (too many unsent messages),\n"
-        "4 text empty or too long after cleaning.\n";
+        "4 text empty or too long after cleaning,\n"
+        "5 the running start has no fleet server.\n";
 }
 
 #ifdef _WIN32
@@ -256,16 +357,30 @@ int cmdSendMessage(const vector<string>& narrowArgs) {
     const fs::path identity = startIdentityFile(runPath);
     error_code ec;
     if (!fs::is_directory(identity.parent_path(), ec))
-        return failure(2, "no anchorbolt identity for " + pathText(runPath) +
+        return failure(2, "no anchorbolt identity for " + msginbox::pathText(runPath) +
                        "; run 'anchorbolt start' there first ('anchorbolt where' lists them)");
     const fs::path inbox = identity.parent_path() / "inbox";
     if (!msginbox::create(inbox, ec))
-        return failure(1, "cannot create inbox " + pathText(inbox) + ": " + ec.message());
+        return failure(1, "cannot create inbox " + msginbox::pathText(inbox) + ": " + ec.message());
+    Json marker;
+    if (ifstream in(inbox / ".supervisor"); in) marker = Json::parse(in, nullptr, false);
+    bool fresh = supervisorFresh(jsafe::num(marker, "at"), unixMs());
+    string app;
+    if (fresh) {
+        Json id;
+        if (ifstream in(identity); in) id = Json::parse(in, nullptr, false);
+        app = jsafe::str(id, "id");
+        if (app.empty()) app = msginbox::pathText(runPath.filename());
+        if (!jsafe::boolean(marker, "server", true))
+            return failure(5, "the running 'anchorbolt start' for " + app +
+                           " is not connected to a fleet server (local-only); nothing was sent");
+    }
     size_t count = 0;
     uintmax_t bytes = 0;
     fs::directory_iterator it(inbox, ec), end;
     while (!ec && it != end) {
-        if (msginbox::isMessageFile(pathText(it->path().filename())) && it->is_regular_file(ec)) {
+        if (msginbox::isMessageFile(msginbox::pathText(it->path().filename())) &&
+            fs::is_regular_file(it->symlink_status(ec))) {
             auto size = it->file_size(ec);
             if (!ec) { ++count; bytes += size; }
             else if (ec == errc::no_such_file_or_directory) ec.clear(); // drained meanwhile
@@ -280,19 +395,13 @@ int cmdSendMessage(const vector<string>& narrowArgs) {
     fs::path target;
     do { target = inbox / messageName(at); } while (fs::exists(target, ec) && !ec);
     if (ec || !fileutil::writeAtomic(target, message(at, level, text).dump() + "\n"))
-        return failure(1, "cannot write inbox message " + pathText(target));
+        return failure(1, "cannot write inbox message " + msginbox::pathText(target));
 
-    Json marker;
-    if (ifstream in(inbox / ".supervisor"); in) marker = Json::parse(in, nullptr, false);
-    if (supervisorFresh(jsafe::num(marker, "at"), unixMs())) {
-        Json id;
-        if (ifstream in(identity); in) id = Json::parse(in, nullptr, false);
-        string app = jsafe::str(id, "id");
-        if (app.empty()) app = pathText(runPath.filename());
+    if (fresh) {
         cout << "sent to anchorbolt start for " << app << " (" << level << ")" << endl;
     } else {
-        cerr << "queued: no anchorbolt start is running for " << pathText(runPath)
-             << "; it is sent when one starts" << endl;
+        cerr << "queued; it will be sent when 'anchorbolt start' is running for "
+             << msginbox::pathText(runPath) << endl;
     }
     return 0;
 }
@@ -307,8 +416,25 @@ int cmdMessageSelftest(const vector<string>&) {
     string controls;
     for (int c = 0; c < 32; ++c) if (c != 9 && c != 10 && c != 13) controls += (char)c;
     controls += '\x7f';
-    for (int c = 0x80; c <= 0x9f; ++c) { controls += '\xc2'; controls += (char)c; }
+    for (int c = 0x80; c <= 0x9f; ++c) {
+        if (c == 0x85) continue; // NEXT LINE is a separator.
+        controls += '\xc2'; controls += (char)c;
+    }
     expect("controls removed", msgtext::clean("a" + controls + "b") == "ab");
+    for (const auto& cp : vector<pair<string, string>>{
+             {"U+0085", "\xc2\x85"}, {"U+2028", "\xe2\x80\xa8"}, {"U+2029", "\xe2\x80\xa9"}}) {
+        expect(cp.first + " becomes a space", msgtext::clean("a" + cp.second + "b") == "a b");
+        expect(cp.first + " spaces collapse", msgtext::clean(" a " + cp.second + " b ") == "a b");
+    }
+    for (const auto& cp : vector<pair<string, string>>{
+             {"U+007F", "\x7f"}, {"U+061C", "\xd8\x9c"},
+             {"U+200E", "\xe2\x80\x8e"}, {"U+200F", "\xe2\x80\x8f"},
+             {"U+202A", "\xe2\x80\xaa"}, {"U+202B", "\xe2\x80\xab"}, {"U+202C", "\xe2\x80\xac"},
+             {"U+202D", "\xe2\x80\xad"}, {"U+202E", "\xe2\x80\xae"},
+             {"U+2066", "\xe2\x81\xa6"}, {"U+2067", "\xe2\x81\xa7"},
+             {"U+2068", "\xe2\x81\xa8"}, {"U+2069", "\xe2\x81\xa9"},
+             {"U+200B", "\xe2\x80\x8b"}, {"U+FEFF", "\xef\xbb\xbf"}})
+        expect(cp.first + " removed", msgtext::clean("a" + cp.second + "b") == "ab");
     string bidi;
     for (int c = 0xaa; c <= 0xae; ++c) bidi += string("\xe2\x80") + (char)c;
     for (int c = 0xa6; c <= 0xa9; ++c) bidi += string("\xe2\x81") + (char)c;
@@ -333,11 +459,17 @@ int cmdMessageSelftest(const vector<string>&) {
     for (int i = 0; i < 333; ++i) multibyte += "\xe6\x97\xa5";
     expect("UTF-8 byte limit", msgtext::withinLimit(multibyte + "x") && !msgtext::withinLimit(multibyte + "xx"));
     const int64_t now = 1700000000000;
+    expect("past spool intake time kept", msgtime::clampStoredAt(now - 1000, now) == now - 1000);
+    expect("current spool intake time kept", msgtime::clampStoredAt(now, now) == now);
+    expect("future spool intake time clamped", msgtime::clampStoredAt(now + 86400000, now) == now);
     expect("fresh marker", supervisorFresh(now, now));
     expect("marker past boundary", supervisorFresh(now - 15000, now) && !supervisorFresh(now - 15001, now));
     expect("marker future boundary", supervisorFresh(now + 15000, now) && !supervisorFresh(now + 15001, now));
     expect("missing marker", !supervisorFresh(0, now));
     expect("malformed marker", !supervisorFresh(jsafe::num(Json{{"at", "bad"}}, "at"), now));
+    expect("older marker permits sending", jsafe::boolean(Json{{"at", now}}, "server", true));
+    expect("local-only marker refuses sending", !jsafe::boolean(Json{{"server", false}}, "server", true));
+    expect("server marker permits sending", jsafe::boolean(Json{{"server", true}}, "server", true));
     string name = messageName(now);
     expect("inbox filename", regex_match(name, regex("msg-[0-9]{13}-[0-9]+-[0-9a-f]{4}\\.json")));
     expect("ignore unrelated and temp files", msginbox::isMessageFile(name) &&
@@ -356,11 +488,78 @@ int cmdMessageSelftest(const vector<string>&) {
         Json read;
         if (ifstream in(inbox / name); in) read = Json::parse(in, nullptr, false);
         expect("inbox JSON round trip", written && read == sent);
+        string raw, why;
+        expect("bounded message read", msginbox::read(inbox / name, raw, why) && raw == sent.dump() + "\n");
+        expect("UTF-8 path text", msginbox::pathText(fs::path(u8"\u65e5\u672c\u8a9e")) == japanese);
 #ifndef _WIN32
         struct stat st{};
         expect("inbox mode 0700", stat(inbox.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700);
         expect("message mode 0600", stat((inbox / name).c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+        fs::path listing = dir / "listing";
+        expect("listing inbox directory", msginbox::create(listing, ec));
+        fs::path first = listing / "msg-100-first.json", second = listing / "msg-200-second.json";
+        expect("two valid messages", fileutil::writeAtomic(second, sent.dump()) &&
+                                    fileutil::writeAtomic(first, sent.dump()));
+        fs::path dangling = listing / "msg-000-dangling.json";
+        fs::path link = listing / "msg-010-link.json", emptyDir = listing / "msg-020-dir.json";
+        fs::create_symlink("missing", dangling, ec);
+        expect("dangling message symlink created", !ec);
+        fs::create_symlink(first.filename(), link, ec);
+        expect("message symlink created", !ec);
+        expect("message directory created", fs::create_directory(emptyDir, ec) && !ec);
+        expect("symlink read refused", !msginbox::read(link, raw, why));
+        fs::path stale = listing / "stale.tmp", fresh = listing / "fresh.tmp";
+        fs::path marker = listing / ".supervisor";
+        expect("temporary files written", fileutil::writeAtomic(stale, "old") &&
+               fileutil::writeAtomic(fresh, "new") && fileutil::writeAtomic(marker, "marker"));
+        auto oldTime = fs::file_time_type::clock::now() - chrono::minutes(10);
+        fs::last_write_time(stale, oldTime, ec);
+        expect("temporary file aged", !ec);
+        fs::last_write_time(marker, oldTime, ec);
+        expect("supervisor marker aged", !ec);
+        vector<string> logs;
+        auto log = [&](const string& line) { logs.push_back(line); };
+        auto files = msginbox::take(listing, unixMs(), log);
+        expect("listing skips bad entries and sorts valid messages", files == vector<fs::path>{first, second});
+        auto gone = [&](const fs::path& p) {
+            return fs::symlink_status(p, ec).type() == fs::file_type::not_found;
+        };
+        expect("both message symlinks removed", gone(dangling) && gone(link));
+        expect("empty message directory removed", gone(emptyDir));
+        expect("stale temporary file removed", gone(stale));
+        expect("fresh temporary file kept", fs::is_regular_file(fresh, ec));
+        expect("supervisor marker kept", fs::is_regular_file(marker, ec));
+        expect("invalid entry removals logged", logs.size() == 3 &&
+               all_of(logs.begin(), logs.end(), [](const string& line) {
+                   return line.find("[send-message] removed non-regular inbox entry msg-") == 0;
+               }));
+        fs::remove(second, ec);
+        fs::create_symlink(first.filename(), second, ec);
+        expect("replacement symlink created", !ec);
+        expect("symlink substituted after listing refused", !msginbox::read(second, raw, why));
+        fs::remove(second, ec);
+        for (int i = 0; i < 8; ++i) {
+            fs::create_symlink("missing", listing / ("msg-bad-" + to_string(i) + ".json"), ec);
+            expect("extra bad entry created", !ec);
+        }
+        logs.clear();
+        files = msginbox::take(listing, unixMs(), log);
+        expect("bad entry log limit", logs.size() == 6 &&
+               logs.back() == "[send-message] and 3 more non-regular inbox entries");
+        expect("valid message survives bad entries", files == vector<fs::path>{first});
+        fs::path fifo = listing / "msg-fifo.json";
+        expect("FIFO created", mkfifo(fifo.c_str(), 0600) == 0);
+        expect("FIFO read refused without blocking", !msginbox::read(fifo, raw, why));
+        msginbox::take(listing, unixMs(), log);
+        expect("FIFO removed", gone(fifo));
+#else
+        cout << "msg-selftest: POSIX inbox symlink/mtime checks skipped on Windows" << endl;
 #endif
+        fs::path large = inbox / "large.tmp";
+        expect("read limit fixture", fileutil::writeAtomic(large, string(65536, 'x')));
+        expect("read accepts 64 KiB", msginbox::read(large, raw, why) && raw.size() == 65536);
+        expect("oversized read fixture", fileutil::writeAtomic(large, string(65537, 'x')));
+        expect("read rejects over 64 KiB", !msginbox::read(large, raw, why) && why == "file too large");
         fs::remove_all(dir, ec);
         expect("temporary files removed", !ec);
     }

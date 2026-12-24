@@ -32,6 +32,9 @@ bool isMessage(const std::string& kind, const std::string& event);
 bool admit(State& st, const std::string& kind, const std::string& event,
            int limit, int64_t windowMs, int64_t steadyMs, int64_t receivedMs, int64_t madeMs);
 
+// Undo a failed write's admission only while its original window is still open.
+void unadmit(State& st, int64_t windowStartMs);
+
 // Close an expired window and take any pending counts exactly once.
 // flush also closes a still-open window, for a clean serve shutdown.
 std::optional<Summary> take(State& st, int64_t windowMs, int64_t steadyMs, bool flush = false);
