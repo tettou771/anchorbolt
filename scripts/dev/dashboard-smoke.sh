@@ -194,10 +194,10 @@ for _ in $(seq 50); do
 done
 cpu_fields() {  # $1 = app id: the CPU fields its health has, as "total thread"
     python3 -I -c 'import json, sys
-h = next(a for a in json.load(open(sys.argv[1])) if a["id"] == sys.argv[2])["health"]
+h = next(a for a in json.load(open(sys.argv[1])) if a["id"] == sys.argv[2])["health"]["venue"]
 print(" ".join(str(type(h.get(k)).__name__) for k in ("cpuPercent", "cpuThreadMaxPercent")))' "$T/apps.json" "$1"
 }
-check "/api/apps: health has cpuPercent and cpuThreadMaxPercent" is "$(cpu_fields "$APP")" "float float"
+check "/api/apps: health.venue has cpuPercent and cpuThreadMaxPercent" is "$(cpu_fields "$APP")" "float float"
 check "/api/apps: no CPU fields for the app that sends none" is "$(cpu_fields "$APP2")" "NoneType NoneType"
 
 for tool in odd_ok int_ok normal_ok; do

@@ -232,14 +232,25 @@ def pixel_size(expected, window):
     return tuple(math.floor(dimension * scale + 0.5) for dimension in expected)
 
 
+def app_part(row):
+    # The app's own health reply: health.app (absent while it does not answer).
+    return (row.get("health") or {}).get("app") or {}
+
+
+def venue_part(row):
+    # What the venue supervisor adds: health.venue.
+    return (row.get("health") or {}).get("venue") or {}
+
+
 def healthy_reply(row, pid):
-    health = row.get("health") or {}
-    # /api/apps exposes the last reply in health. Successful framework replies
-    # have status=ok; misses replace them with pid/responding=false/silentSec.
-    return (bool(pid) and health.get("status") == "ok"
-            and health.get("responding", True) is True
+    app, venue = app_part(row), venue_part(row)
+    # /api/apps exposes the last heartbeat in health. Successful framework
+    # replies have app.status=ok; misses drop app and put pid,
+    # responding=false and silentSec under venue.
+    return (bool(pid) and app.get("status") == "ok"
+            and venue.get("responding", True) is True
             and row.get("responding", True) is True
-            and health.get("pid") == pid and health.get("fps", 0) > 0)
+            and app.get("pid") == pid and app.get("fps", 0) > 0)
 
 
 def live_row(row, pid):
@@ -390,7 +401,7 @@ class Smoke:
         return reply
 
     def values(self, row):
-        return {v["name"]: v for v in (row.get("health") or {}).get("custom", {}).get("values", [])}
+        return {v["name"]: v for v in venue_part(row).get("custom", {}).get("values", [])}
 
     def history(self, app="probe"):
         # Fetch current and previous local day so a midnight run has its
@@ -425,8 +436,8 @@ class Smoke:
 
     def validate_thumbnail(self, app, row, data):
         width, height = image_size(data, "jpg")
-        health = row.get("health") or {}
-        w, h = health.get("width", 0), health.get("height", 0)
+        app_health = app_part(row)
+        w, h = app_health.get("width", 0), app_health.get("height", 0)
         require(w > 0 and h > 0, "no window dimensions for thumbnail aspect check")
         require(width <= 512 and height <= 512, f"thumbnail exceeds 512: {width}x{height}")
         require(abs(height - width * h / w) <= 2 and abs(width - height * w / h) <= 2,
@@ -504,15 +515,16 @@ class Smoke:
     def health_row(self):
         def complete():
             row = self.live()
-            if row and "cpuPercent" in row["health"]:
+            if row and "cpuPercent" in venue_part(row):
                 return row
             return None
-        return wait_for("health including second-poll CPU reading", complete)["health"]
+        return wait_for("health including second-poll CPU reading", complete)
 
     def check_1a(self):
-        health = self.health_row()
-        print("  health:", json.dumps(health, ensure_ascii=False, sort_keys=True))
-        require(health["pid"] == self.pid(), "health PID differs from venue launch")
+        row = self.health_row()
+        print("  health:", json.dumps(row["health"], ensure_ascii=False, sort_keys=True))
+        health = app_part(row)
+        require(health.get("pid") == self.pid(), "health PID differs from venue launch")
         require(health.get("fps", 0) > 5, "fps <=5")
 
     def check_1b(self):
@@ -520,7 +532,7 @@ class Smoke:
         # divided by dpiScale (tcStandardTools.cpp framebufferResizeArgs with
         # appSizeDpi), so 640x360 points on a 2x display too. In pixel-perfect
         # mode appSizeDpi() is 1 and the same fields are framebuffer pixels.
-        health = self.health_row()
+        health = app_part(self.health_row())
         windows = self.windows(report=True, app="probe")
         require(len(windows) == 1, f"expected one probe window: {windows}")
         actual = health.get("width", 0), health.get("height", 0)
@@ -528,14 +540,15 @@ class Smoke:
         require(actual == (640, 360), f"health size {actual} != 640x360 points")
 
     def check_1c(self):
-        health = self.health_row()
+        health = app_part(self.health_row())
         require(health.get("rssBytes", 0) > 1024 * 1024, "RSS <=1 MiB")
         require(health.get("toolLevel") == "Control", f"toolLevel is {health.get('toolLevel')!r}, not Control")
 
     def check_1d(self):
-        health = self.health_row()
-        for metric in ("cpuSeconds", "cpuPercent"):
-            value = health.get(metric)
+        row = self.health_row()
+        # cpuSeconds is the app's reply; cpuPercent the venue's reading.
+        for metric, part in (("cpuSeconds", app_part(row)), ("cpuPercent", venue_part(row))):
+            value = part.get(metric)
             require(type(value) in (int, float) and math.isfinite(value) and value >= 0,
                     f"{metric} missing or not finite/nonnegative on {self.system}")
 
@@ -659,9 +672,9 @@ class Smoke:
             require(any(line.endswith(unicode_line) for line in logs.splitlines()), "Unicode log line changed bytes")
             # Bracket the burst with later heartbeats, even when the worker
             # writes the entire burst between two health polls (~1 second).
-            completed_frame = self.app().get("health", {}).get("frameCount", -1)
+            completed_frame = app_part(self.app()).get("frameCount", -1)
             time.sleep(HEALTH_INTERVAL * 2 + 1)
-            require(self.app().get("health", {}).get("frameCount", -1) > completed_frame,
+            require(app_part(self.app()).get("frameCount", -1) > completed_frame,
                     "no fresh healthy heartbeat after burst delivery")
         monitor.same_live_pid(pid)
         rows = [row for row in self.history() if row["at"] >= baseline["at"]]
@@ -680,7 +693,7 @@ class Smoke:
     def check_11(self):
         row = self.wait_live()
         pid = self.pid()
-        health = row["health"]
+        health = app_part(row)
         metric = "privateBytes"
         require(metric in health, f"privateBytes missing on {self.system}")
         before = health[metric]
@@ -693,8 +706,8 @@ class Smoke:
         def increased():
             current = self.live(pid=pid)
             if current:
-                require(metric in current["health"], f"privateBytes disappeared on {self.system}")
-                delta = current["health"][metric] - before
+                require(metric in app_part(current), f"privateBytes disappeared on {self.system}")
+                delta = app_part(current)[metric] - before
                 leak = self.values(current).get("leakKiB", {}).get("value", 0) - leak_before
                 if delta >= 40 * 1024 * 1024 and leak >= 40 * 1024:
                     return delta, leak
@@ -757,15 +770,15 @@ class Smoke:
         missed = False
         while time.monotonic() < hold:
             require(self.pid() == old and alive(old), "process did not survive MCP stop for 3 seconds")
-            health = self.app().get("health", {})
-            missed |= health.get("pid") == old and health.get("responding") is False
+            venue = venue_part(self.app())
+            missed |= venue.get("pid") == old and venue.get("responding") is False
             time.sleep(0.25)
         tail = self.local_app_logs("probe")[len(app_before):]
         after_stop = tail.split("mcp server stopped; still drawing", 1)[1]
         require(len(re.findall(r"\btick \d+", after_stop)) >= 2, "main loop stopped ticking with MCP")
         while time.monotonic() < start + HANG_RESTART_BOUND and self.pid() == old:
-            health = self.app().get("health", {})
-            missed |= health.get("pid") == old and health.get("responding") is False
+            venue = venue_part(self.app())
+            missed |= venue.get("pid") == old and venue.get("responding") is False
             time.sleep(0.2)
         new = self.wait_new_pid(old, start + HANG_RESTART_BOUND)
         elapsed = time.monotonic() - start

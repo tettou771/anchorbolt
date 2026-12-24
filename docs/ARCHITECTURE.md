@@ -108,7 +108,7 @@ machine.
 ## Record delivery — heartbeats, events, images
 
 Everything the venue reports except logs is a **record**: a heartbeat (the
-health JSON, every poll cycle), an event (`restart` / `up` / `down` /
+`{app, venue}` health JSON, every poll cycle), an event (`restart` / `up` / `down` /
 `update` / `stop` from the supervisor, `alert` from the app, `note` / `alert`
 from `send-message`), a thumbnail, or a status image. All of them are handled
 the same way.
@@ -202,7 +202,7 @@ and grows toward its cap.
 **The wire.** Records of every kind go together to `POST
 /api/v/<id>/records`, framed: a batch header (`spool`, `from` = the oldest
 record the venue still has, `sentAt`), then one item per record, a small
-header (`seq`, `at`, `kind`, …) and its body — the health JSON, the event's
+header (`seq`, `at`, `kind`, …) and its body — the `{app, venue}` health JSON, the event's
 text, or the raw JPEG (no base64). A request takes up to 500 records and 8
 MiB. Every reply is `{"ok", "proto": 0, "spool", "seq", "ahead"}`: the server
 holds every record up to `seq`, plus the ranges in `ahead`. The fields, the
@@ -248,7 +248,8 @@ newest record time.
 connected* = records keep arriving (the supervisor sends a heartbeat every
 poll cycle no matter what). *App healthy* = what the heartbeat says and the
 watchdog events: while the app does not answer its health check, the
-heartbeat says `"responding": false` with `silentSec`, the dashboard shows
+heartbeat has `pid`, `responding: false` and `silentSec` under `venue`,
+with no `app` object and header `responding: false`; the dashboard shows
 "app not responding", and the watchdog restarts it after `--watchdog-timeout`
 as before. So a hung app is not `offline`; only a venue that went silent is.
 
@@ -544,14 +545,14 @@ severity-colored searchable log panel.
 
 **CPU %.** The health poll asks `tc_get_health` with `threads: true`, and
 `start` turns the CPU time in two consecutive replies (`cpuSeconds` for the
-process, `threadCpuSeconds` per thread) into two health values:
+process, `threadCpuSeconds` per thread) into two values under heartbeat `venue`:
 `cpuPercent`, the whole process (100 = one busy core, so a multi-threaded app
 can read 300), and `cpuThreadMaxPercent`, the busiest thread among those in
 both replies (at most 100). The time between replies comes from the venue's
 monotonic clock; the first reply of a run, and one after the counter went
 backwards or the pid changed, gives nothing. No extra poll, and the raw
 per-thread list never leaves the venue machine (`cpuSeconds` itself is
-forwarded like the rest of the reply). The detail view shows `CPU 135 %` after
+forwarded under `app` like the rest of the reply). The detail view shows `CPU 135 %` after
 the fps and a **CPU (%)** graph under the fps one: the process as the line, the
 busiest thread as a faint line, a guide at 100. On Windows `start` does not
 ask for `threads`, so there is no `cpuThreadMaxPercent` and no faint line:
@@ -783,7 +784,7 @@ Two conveniences: if `git pull` brings nothing new, the default pipeline stops
 there and doesn't touch the app (pressing Update "just in case" is free); and a
 failed attempt remembers the commit it failed at, so a retry on the same commit
 runs fully instead of being skipped. The agent reports the project's git commit
-on every heartbeat, so the wall shows which app runs which version.
+under `venue.git` on every heartbeat, so the wall shows which app runs which version.
 
 It is remote code execution by definition, so it is gated on the operator role
 server-side; an app that must never be updated remotely opts out with
@@ -813,7 +814,7 @@ confirm it, then runs the reboot command — `systemctl reboot` on Linux,
 for that user), the reply carries its output, an `alert` event records it, and
 the app is started again. If the command succeeds but the system has not
 stopped the supervisor 120 s later, the same happens. The heartbeat's
-`caps.reboot` says whether the venue may reboot (not denied, platform
+`venue.caps.reboot` says whether the venue may reboot (not denied, platform
 supported); the dashboard shows the button only then and only when the server
 sends `reboot`.
 
@@ -1113,7 +1114,7 @@ thumbnails or status images, never streams live, and refuses relayed calls to
 `tc_get_screenshot`, `tc_save_screenshot`, `tc_get_status_image`,
 `tc_get_stencil`, `tc_analyze_image` and `tc_start_recording` before they reach
 the app; a relayed reply from any other tool that carries an image is withheld
-too. The agent advertises the mode as `caps.screenshots: false`, so the
+too. The agent advertises the mode as `venue.caps.screenshots: false`, so the
 dashboard drops the Live / Screenshot buttons and the card says "sends no
 images", and the fleet `get_screenshot` / `list_screenshots` answer with an
 error. The refusal itself lives in the agent; the server side is only a
@@ -1131,7 +1132,7 @@ Control requires the operator role (server side) and an app that opted into
 input injection with `mcp::setToolLevel(mcp::ToolLevel::Control)` — that is the whole gate,
 no venue-side flag. A mutating tool exists only if the app registered it, so the
 app's own MCP surface *is* the control opt-in; the agent advertises this
-(`caps.control`) so the dashboard shows the control toggle only when it applies.
+(`venue.caps.control`) so the dashboard shows the control toggle only when it applies.
 
 ---
 
@@ -1892,7 +1893,7 @@ void tcApp::setup() {
 }
 ```
 
-`status` values ride every heartbeat; `statusImage` streams are fetched on the
+`status` values ride every heartbeat under `venue.custom`; `statusImage` streams are fetched on the
 thumbnail interval; `alert` is drained from the standard `tc_get_alerts` tool
 and fanned out to the notification webhooks and the dashboard event list. It is
 deliberately named **alert**, not notify — raise it for events a human should

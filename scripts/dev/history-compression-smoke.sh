@@ -171,17 +171,17 @@ with open(path, "w") as f:
         fps = round(60 - abs(rnd.gauss(0, 0.6)), 2)
         frames += int(fps * step)
         rss += rnd.randint(-40000, 48000)
-        h = {"fps": fps, "frameCount": frames, "uptimeSec": round(s + 812.4 + rnd.random(), 1),
-             "rssBytes": rss, "privateBytes": rss - 61_000_000 + rnd.randint(0, 9000),
-             "cpuSeconds": round(s * 1.31 + 1060.5, 3),
-             "cpuPercent": round(rnd.uniform(118, 145), 1),
-             "cpuThreadMaxPercent": round(rnd.uniform(70, 99), 1),
-             "pid": 48213, "version": "1.4.2",
-             "git": "3f9c2a1d7e8b6c5a4f3e2d1c0b9a8f7e6d5c4b3a",
-             "machine": {"memTotalBytes": 34_359_738_368,
-                         "memAvailBytes": 21_000_000_000 + rnd.randint(-80_000_000, 80_000_000)},
-             "caps": {"control": True, "update": True, "reboot": True,
-                      "screenshots": True, "mcp": "ReadOnly"}}
+        h = {"app": {"fps": fps, "frameCount": frames, "uptimeSec": round(s + 812.4 + rnd.random(), 1),
+                     "rssBytes": rss, "privateBytes": rss - 61_000_000 + rnd.randint(0, 9000),
+                     "cpuSeconds": round(s * 1.31 + 1060.5, 3),
+                     "pid": 48213, "version": "1.4.2"},
+             "venue": {"cpuPercent": round(rnd.uniform(118, 145), 1),
+                       "cpuThreadMaxPercent": round(rnd.uniform(70, 99), 1),
+                       "git": "3f9c2a1d7e8b6c5a4f3e2d1c0b9a8f7e6d5c4b3a",
+                       "machine": {"memTotalBytes": 34_359_738_368,
+                                   "memAvailBytes": 21_000_000_000 + rnd.randint(-80_000_000, 80_000_000)},
+                       "caps": {"control": True, "update": True, "reboot": True,
+                                "screenshots": True, "mcp": "ReadOnly"}}}
         f.write(json.dumps({"at": at, "seq": seq + i, "health": h}, separators=(",", ":")) + "\n")
 EOF
 }
@@ -274,7 +274,7 @@ check "history API returns the compressed day" \
         and (.[0].at | startswith($d)) and (.[-1].at == $d + "T23:59:57")
         and ([.[].at] == ([.[].at] | sort))' "$T/hist.json" >/dev/null
 check "history API: the compressed day keeps cpuPercent and cpuThreadMaxPercent" \
-    jq -e 'all(.[]; (.health.cpuPercent | type) == "number" and (.health.cpuThreadMaxPercent | type) == "number")' \
+    jq -e 'all(.[]; (.health.venue.cpuPercent | type) == "number" and (.health.venue.cpuThreadMaxPercent | type) == "number")' \
     "$T/hist.json" >/dev/null
 check "history API (today) unchanged" \
     sh -c "curl -s '$URL/api/history/$APP' | jq -e 'length == 1200' >/dev/null"
@@ -297,7 +297,7 @@ for n in 1 5 1500 5000; do
             and all(.[]; .at | test("[+-][0-9]{2}:[0-9]{2}$"))' <<<"$H"
 done
 check "get_health_history has cpuPercent and cpuThreadMaxPercent" \
-    jq -e 'all(.[]; (.health.cpuPercent | type) == "number" and (.health.cpuThreadMaxPercent | type) == "number")' <<<"$H"
+    jq -e 'all(.[]; (.health.venue.cpuPercent | type) == "number" and (.health.venue.cpuThreadMaxPercent | type) == "number")' <<<"$H"
 SL=$(mcp_call search_logs '{"app":"'$APP'","query":"oldlog line 2345:"}')
 check "search_logs finds a line in the compressed day" has "$SL" "$OLD .*oldlog line 2345:"
 EV=$(mcp_call get_events '{"app":"'$APP'"}')
@@ -320,12 +320,12 @@ check "compressed days untouched (inode, mtime, size)" \
 check "interrupted pass's temp file removed" test ! -e "$AD/heartbeat-$OLD.jsonl.lz4.tmp12345"
 
 log "3. late records for a compressed day"
-check "late heartbeat accepted" test "$(post_late heartbeat "$OLDER" 1 '{"fps":12.5,"lateMark":"hb-late-1"}')" = 200
+check "late heartbeat accepted" test "$(post_late heartbeat "$OLDER" 1 '{"app":{"fps":12.5,"lateMark":"hb-late-1"}}')" = 200
 check "late event accepted" test "$(post_late event "$OLD" 2 '{"text":"late-event-2"}' alert)" = 200
 check "late rows go to a plain file next to the .lz4" \
     test -s "$AD/heartbeat-$OLDER.jsonl" -a -s "$AD/heartbeat-$OLDER.jsonl.lz4" -a -s "$AD/alert-$OLD.jsonl"
 check "history API shows the late heartbeat with the packed rows" \
-    sh -c "curl -s '$URL/api/history/$APP?date=$OLDER' | jq -e 'length == 101 and ([.[] | select(.health.lateMark == \"hb-late-1\")] | length) == 1' >/dev/null"
+    sh -c "curl -s '$URL/api/history/$APP?date=$OLDER' | jq -e 'length == 101 and ([.[] | select(.health.app.lateMark == \"hb-late-1\")] | length) == 1' >/dev/null"
 check "get_events shows the late event" has "$(mcp_call get_events '{"app":"'$APP'"}')" late-event-2
 stop_serve
 start_serve
@@ -346,10 +346,10 @@ python3 - "$AD/heartbeat-$OLDER.jsonl" "$OLDER" <<'EOF'
 import json, sys
 with open(sys.argv[1], "a") as f:
     f.write(json.dumps({"at": sys.argv[2] + "T13:00:00", "seq": 3,
-                        "health": {"fps": 1.0, "lateMark": "hb-late-3"}}, separators=(",", ":")) + "\n")
+                        "health": {"app": {"fps": 1.0, "lateMark": "hb-late-3"}}}, separators=(",", ":")) + "\n")
 EOF
 check "after a crash, readers count the leftover rows once" \
-    sh -c "curl -s '$URL/api/history/$APP?date=$OLDER' | jq -e 'length == 102 and ([.[] | select(.health.lateMark == \"hb-late-1\")] | length) == 1' >/dev/null"
+    sh -c "curl -s '$URL/api/history/$APP?date=$OLDER' | jq -e 'length == 102 and ([.[] | select(.health.app.lateMark == \"hb-late-1\")] | length) == 1' >/dev/null"
 stop_serve
 start_serve
 check "fourth pass ran" wait_lines 'retention: compressed' 4
