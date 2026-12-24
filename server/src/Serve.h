@@ -13,5 +13,7 @@ int cmdServe(const std::vector<std::string>& args);
 // server machine (same --data directory as the running serve).
 int cmdApprovals(const std::vector<std::string>& args);
 
+// `anchorbolt-server relay-selftest` — tolerant command result readers.
+int cmdRelaySelftest(const std::vector<std::string>& args);
 // Register every HTTP route without listening, writing files or starting threads.
 std::vector<std::pair<std::string, std::string>> serveRoutesForSelftest();

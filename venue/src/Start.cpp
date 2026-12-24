@@ -121,6 +121,7 @@ struct StartOptions {
     string appId;                // id on the fleet server (default: binary name)
     string token;                // agent token (--token > ANCHORBOLT_TOKEN > tokenFile > pair file)
     string pairCode;             // --pair <code>: redeem for id+token, then persist
+    bool   pairCodeSet = false;
     string configPath;           // config file that was loaded (empty = none)
     int    thumbIntervalSec = 30;    // 0 = never push on a timer (a look on
                                      // request still works; see noScreenshots)
@@ -5458,7 +5459,7 @@ bool parseArgs(const vector<string>& args, StartOptions& opt) {
             while (!tok.empty() && (tok.back() == '\r' || tok.back() == ' ')) tok.pop_back();
             opt.token = tok;
         }
-        else if (a == "--pair")     { auto v = next("--pair");     if (!v) return false; opt.pairCode = *v; }
+        else if (a == "--pair")     { auto v = next("--pair");     if (!v) return false; opt.pairCode = *v; opt.pairCodeSet = true; }
         else if (a == "--ws-port" || a == "--ws-url") {
             // 0.9.x: the WebSocket command channel. Gone in 0.10.0 (commands
             // ride HTTP to --server); accepted and ignored so an autostart
@@ -5752,7 +5753,7 @@ optional<string> resolveIdFromServer(const string& serverUrl, const string& toke
     cli.setTimeout(5);
     cli.setBearerToken(token);
     auto res = cli.request("POST", string(proto::kPrefix) + "whoami",
-                           Json({{"proto", proto::kProto}, {"version", proto::venueVersion()}}).dump(),
+                           dumpSafe(Json{{"proto", proto::kProto}, {"version", proto::venueVersion()}}),
                            "application/json");
     if (res.statusCode != 200) {
         err = bootstrapError("whoami", serverUrl, res);
@@ -5778,8 +5779,8 @@ bool redeemPairCode(const string& serverUrl, const string& code,
     cli.setBaseUrl(serverUrl);
     cli.setTimeout(5);
     auto res = cli.request("POST", string(proto::kPrefix) + "pair",
-                           Json({{"proto", proto::kProto}, {"version", proto::venueVersion()},
-                                 {"code", code}}).dump(),
+                           dumpSafe(Json{{"proto", proto::kProto}, {"version", proto::venueVersion()},
+                                         {"code", code}}),
                            "application/json");
     if (res.statusCode != 200) {
         err = bootstrapError("pairing", serverUrl, res);
@@ -5827,6 +5828,11 @@ bool sysutil::stdinIsTty() {
 
 namespace {
 
+bool isPairCode(const string& code) {
+    return code.size() == 6 &&
+           all_of(code.begin(), code.end(), [](char c){ return c >= '0' && c <= '9'; });
+}
+
 // Interactive onboarding: with a terminal attached, ask for a 6-digit pairing
 // code (redeemed immediately) or an agent token (validated later by whoami).
 // Fills opt.token (+ opt.appId for the pairing path). Never called without a
@@ -5856,9 +5862,7 @@ bool promptOnboard(StartOptions& opt, const string& intro = "") {
             continue;
         }
 
-        bool sixDigits = line.size() == 6 &&
-                         all_of(line.begin(), line.end(), [](char c){ return isdigit((unsigned char)c); });
-        if (sixDigits) {
+        if (isPairCode(line)) {
             string err;
             if (redeemPairCode(opt.serverUrl, line, opt, err)) {
                 logNotice("anchorbolt") << "paired as '" << opt.appId << "'";
@@ -6626,7 +6630,7 @@ int cmdStart(const vector<string>& args) {
     // Env token sits between config (tokenFile) and the --token flag.
     if (const char* envTok = getenv("ANCHORBOLT_TOKEN")) opt.token = envTok;
     if (!parseArgs(args, opt)) return 1;
-    const bool pairArg = !opt.pairCode.empty();  // now that flags are parsed
+    const bool pairArg = opt.pairCodeSet;  // now that flags are parsed
     if (opt.noDisk) {
         if (!opt.logDir.empty() || opt.logKeepSet) {
             cerr << "anchorbolt start: --no-disk writes no log files, so --log-dir and --log-keep\n"
@@ -6644,6 +6648,11 @@ int cmdStart(const vector<string>& args) {
     }
     if (pairArg && opt.serverUrl.empty()) {
         cerr << "anchorbolt start: --pair needs --server <fleet url>" << endl;
+        return 1;
+    }
+    if (pairArg && !isPairCode(opt.pairCode)) {
+        cerr << "anchorbolt start: --pair expects the 6-digit pairing code shown on the fleet dashboard (got "
+             << opt.pairCode.size() << " characters)" << endl;
         return 1;
     }
 

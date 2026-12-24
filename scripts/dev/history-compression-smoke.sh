@@ -90,11 +90,20 @@ trap 'exit 130' INT TERM
 start_serve() {  # extra args
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!
-    for _ in $(seq 50); do
-        curl -s -o /dev/null "$URL/" && return 0
+    # Up to 30 s by the clock (a loaded host can take a while), but give up
+    # at once when serve exits (a port taken since pick_port, say).
+    local until=$((SECONDS + 30))
+    while [ $SECONDS -lt $until ]; do
+        curl -s -o /dev/null --max-time 2 "$URL/" && return 0
+        if ! kill -0 "$SERVE_PID" 2>/dev/null; then
+            echo "serve exited before it came up; see $T/serve.log:" >&2
+            tail -5 "$T/serve.log" >&2
+            exit 1
+        fi
         sleep 0.2
     done
-    echo "serve did not come up; see $T/serve.log" >&2
+    echo "serve did not come up within 30 s; see $T/serve.log:" >&2
+    tail -5 "$T/serve.log" >&2
     exit 1
 }
 stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
