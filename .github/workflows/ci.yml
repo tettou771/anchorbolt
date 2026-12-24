@@ -23,6 +23,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Random source check
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/dev/check-random-sources.sh
+
       - uses: actions/checkout@v4
         with:
           repository: TrussC-org/TrussC
@@ -132,7 +137,7 @@ jobs:
           "$server" assertion-selftest
           # The server's tolerant venue command result readers.
           "$server" relay-selftest
-          # The server's login cookie names and the tags of its HTTP routes.
+          # Login cookies, HTTP route tags, and operator/OAuth identifier repair.
           "$server" auth-selftest
           # Notification retries and queue overflow summaries (no network).
           "$server" sink-selftest
