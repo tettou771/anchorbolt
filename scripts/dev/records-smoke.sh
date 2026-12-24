@@ -14,6 +14,8 @@
 # Cache-Control: no-store on API replies. Also: a second serve on the same
 # port refuses to start. Last, the Host names serve answers without a login,
 # and that an operator turns that check off.
+# d2. cuts already-delivered spool rows to simulate power loss, then restarts.
+# d3. a clean TERM restart skips no seq.
 # Notification sinks (n., through the catcher on HOOK_PORT, which it stops and
 # restarts) retry 429s, pace delivery, and collapse full queues into one summary.
 #
@@ -232,14 +234,15 @@ notified() {  # $1 = regex over the notify lines; prints the count
 }
 
 # Server side vs venue side. The venue's spool keeps the newest segment, so
-# its last seq is the number of records made; JSON rows on the server carry
+# its last seq is the newest record made; JSON rows on the server carry
 # their seq, image files do not, so: every seq up to the last one is either a
-# stored row (exactly once) or an image, and the images stored match the gap.
+# stored row (exactly once), an image, or one the venue skipped at a restart
+# (its start log says which), and the images stored match the gap.
 # Heartbeat times must match the app's own clock ("now" in its health).
 verify() {  # $1 = wait|check
-    python3 -I - "$1" "$DATA" "$VLOG" <<'PY'
-import glob, json, os, sys, time, datetime
-mode, data, vlog = sys.argv[1:4]
+    python3 -I - "$1" "$DATA" "$VLOG" "$T/start.log" <<'PY'
+import glob, json, os, re, sys, time, datetime
+mode, data, vlog, startlog = sys.argv[1:5]
 app = os.path.join(data, "apps", "smoke")
 rows, dups, skew = {}, [], []
 for f in sorted(glob.glob(os.path.join(app, "heartbeat-*.jsonl")) +
@@ -263,8 +266,18 @@ for ln in open(segs[-1]) if segs else []:
         last = max(last, json.loads(ln)["seq"])
     except Exception:
         pass
-missing = [s for s in range(1, last + 1) if s not in rows]
+skipped = []
+for line in open(startlog, encoding="utf-8", errors="replace"):
+    m = re.search(r"\[records\] spool continues at seq (\d+); seqs (\d+)\.\.(\d+) were reserved before the restart and are skipped", line)
+    if m:
+        skipped.append((int(m[2]), int(m[3])))
+missing = [s for s in range(1, last + 1) if s not in rows and
+           not any(a <= s <= b for a, b in skipped)]
 thumbs = len(glob.glob(os.path.join(app, "thumbs", "*.jpg")))
+# Thumbnails stored before d2 cut their rows: their seqs are skipped now.
+cutfile = os.path.join(os.path.dirname(startlog), "d2-cut.json")
+if os.path.exists(cutfile):
+    thumbs -= sum(1 for r in json.load(open(cutfile)) if r.get("kind") == "thumb")
 have = json.load(open(os.path.join(app, "recpos.json")))["have"] if os.path.exists(os.path.join(app, "recpos.json")) else []
 settled = len(have) == 1 and have[0][0] == 1 and have[0][1] >= last
 if mode == "wait":
@@ -409,6 +422,133 @@ start_venue
 sleep 5
 settle_and_check "d. start killed mid-send"
 
+log "d2. power loss: spool rows the server holds are cut, venue restarted"
+kill_venue_hard
+if ! python3 -I - "$VLOG/spool" "$T/d2-cut.json" "$DATA/apps/smoke/recpos.json" <<'PY'
+import json, pathlib, sys, time
+path = sorted(pathlib.Path(sys.argv[1]).glob("rec-*.jsonl"))[-1]
+lines = path.read_bytes().splitlines(keepends=True)
+rows = [json.loads(line) for line in lines]
+if len(rows) < 2:
+    raise SystemExit("not enough spool rows to simulate power loss")
+# The venue is dead: its final row cannot move while the server finishes a send.
+deadline = time.monotonic() + 10
+have = []
+while True:
+    try:
+        have = json.loads(pathlib.Path(sys.argv[3]).read_text())["have"]
+    except (OSError, ValueError, KeyError):
+        have = []
+    if any(a <= rows[-1]["seq"] <= b for a, b in have) or time.monotonic() >= deadline:
+        break
+    time.sleep(0.2)
+n = 0
+for row in reversed(rows[1:]):
+    if n == 5 or not any(a <= row["seq"] <= b for a, b in have):
+        break
+    n += 1
+if n < 1:
+    raise SystemExit("no trailing spool row is held by the server after waiting 10 seconds")
+cut = rows[-n:]
+pathlib.Path(sys.argv[2]).write_text(json.dumps(cut))
+path.write_bytes(b"".join(lines[:-n]))
+print("  cut seqs %s from %s" % ([row["seq"] for row in cut], path.name))
+PY
+then
+    result FAIL "d2. cannot cut at least one trailing spool row confirmed in the server's have ranges"
+fi
+start_venue
+sleep 12
+settle_and_check "d2. power loss: spool rows the server holds are cut, venue restarted"
+for check in heartbeat first position; do
+    case "$check" in
+        heartbeat) label="every new heartbeat has the same health now on the server" ;;
+        first) label="the first new seq is greater than every cut seq" ;;
+        position) label="the server position is one range from 1 through the venue's last seq" ;;
+    esac
+    rc=1
+    for _ in 1 2 3 4 5; do
+        python3 -I - "$check" "$DATA" "$VLOG" "$T/d2-cut.json" <<'PY'
+import json, pathlib, sys
+check, data, vlog, cutfile = sys.argv[1:5]
+app = pathlib.Path(data) / "apps" / "smoke"
+newest = sorted((pathlib.Path(vlog) / "spool").glob("rec-*.jsonl"))[-1]
+rows = [json.loads(line) for line in newest.read_bytes().splitlines()]
+if check == "heartbeat":
+    server = {}
+    for path in app.glob("heartbeat-*.jsonl"):
+        for line in path.read_bytes().splitlines():
+            row = json.loads(line)
+            server[row["seq"]] = row
+    heartbeats = [r for r in rows if r["kind"] == "heartbeat"]
+    ok = bool(heartbeats) and all(r["seq"] in server and
+        r["data"].get("now") == (server[r["seq"]].get("health") or {}).get("now")
+        for r in heartbeats)
+elif check == "first":
+    cut = json.loads(pathlib.Path(cutfile).read_text())
+    ok = bool(rows) and rows[0]["seq"] > max(r["seq"] for r in cut)
+else:
+    have = json.loads((app / "recpos.json").read_text())["have"]
+    ok = bool(rows) and len(have) == 1 and have[0][0] == 1 and have[0][1] >= rows[-1]["seq"]
+sys.exit(0 if ok else 1)
+PY
+        rc=$?
+        [ $rc -eq 0 ] && break
+        sleep 0.5
+    done
+    [ $rc -eq 0 ] && result PASS "d2. $label" || result FAIL "d2. $label"
+done
+
+log "d3. clean restart skips no seq"
+settle_and_check "d3. before clean stop"
+D3_START_LINES=$(wc -l < "$T/start.log")
+D3_SERVE_LINES=$(wc -l < "$T/serve.log")
+kill -TERM "$START_PID" 2>/dev/null
+wait "$START_PID" 2>/dev/null
+START_PID=
+D3_APP_PID=$(app_pid)
+[ -n "$D3_APP_PID" ] && kill -9 "$D3_APP_PID" 2>/dev/null
+rm -f "$T/app.pid"
+# The clean stop wrote the exact next seq as the bound.
+D3_STOP=$(python3 -I - "$VLOG/spool" <<'PY'
+import json, pathlib, sys
+d = pathlib.Path(sys.argv[1])
+newest = sorted(d.glob("rec-*.jsonl"))[-1]
+last = json.loads(newest.read_bytes().splitlines()[-1])["seq"]
+r = json.loads((d / "spool.json").read_text())["reserved"]
+print("ok" if r == last + 1 else "bad", r, newest.name, last)
+PY
+)
+read -r D3_CHECK D3_BOUND D3_SEGMENT D3_LAST <<< "$D3_STOP"
+[ "$D3_CHECK" = ok ] && result PASS "d3. clean stop set reserved to the next seq" \
+                     || result FAIL "d3. clean stop: reserved $D3_BOUND, last row $D3_LAST, segment $D3_SEGMENT"
+start_venue
+sleep 8
+settle_and_check "d3. clean restart skips no seq"
+D3_ROWS=$(python3 -I - "$VLOG/spool" "$D3_BOUND" "$D3_SEGMENT" <<'PY'
+import json, pathlib, sys
+d, bound, saved = pathlib.Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+paths = sorted(d.glob("rec-*.jsonl"))
+newest = paths[-1] if paths else None
+seqs = [json.loads(line)["seq"] for line in newest.read_bytes().splitlines()] if newest else []
+same = newest is not None and newest.name == saved
+found = bound in seqs
+print("saved bound %s, saved segment %s, newest %s, bound row found %s" %
+      (bound, saved, newest.name if newest else "none", found))
+sys.exit(0 if same and found else 1)
+PY
+)
+D3_ROWS_OK=$?
+if [ "$D3_ROWS_OK" -ne 0 ]; then
+    result FAIL "d3. clean restart: $D3_ROWS (saved stop: $D3_STOP)"
+elif tail -n +"$((D3_START_LINES + 1))" "$T/start.log" | grep -qF "[records] spool continues at seq"; then
+    result FAIL "d3. clean restart logged skipped seqs: $D3_ROWS"
+elif tail -n +"$((D3_SERVE_LINES + 1))" "$T/serve.log" | grep -qE "'smoke': records .* are not stored here and no longer on the venue"; then
+    result FAIL "d3. clean restart left records missing from both venue and server: $D3_ROWS"
+else
+    result PASS "d3. clean restart keeps $D3_SEGMENT, writes seq $D3_BOUND, and loses no records"
+fi
+
 log "e. restore serve's data dir from a copy taken 15 s earlier"
 stop_serve TERM
 rm -rf "$T/data-snap"; cp -a "$DATA" "$T/data-snap"
@@ -467,7 +607,9 @@ python3 -I - "$CLOG/spool" <<'PY'
 import json, os, sys, time
 d = sys.argv[1]
 now = int(time.time() * 1000)
-json.dump({"id": "captest", "acked": 0}, open(os.path.join(d, "spool.json"), "w"))
+# "reserved" just past the last row: numbering goes on in the newest segment
+# (no seqs skipped), so that segment stays as the newest one.
+json.dump({"id": "captest", "acked": 0, "reserved": 301}, open(os.path.join(d, "spool.json"), "w"))
 def seg(first, n, at, blob):
     name = os.path.join(d, "rec-%016d.jsonl" % first)
     with open(name, "w") as f:
