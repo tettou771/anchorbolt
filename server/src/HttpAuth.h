@@ -16,10 +16,11 @@ std::string cookieValue(const httplib::Request& req, const std::string& name,
 
 struct CookieNames {
     std::string session, share;
-    bool secure = false;
+    bool secure = false;  // HTTPS public URL: __Host- names and Secure required.
 };
 CookieNames cookieNamesFor(const std::string& publicUrl);
-std::string cookieAttributes(const CookieNames& names);
+bool cookieSecure(const CookieNames& names, bool publicUrlSet, bool requestSaysHttps);
+std::string cookieAttributes(const CookieNames& names, bool publicUrlSet, bool requestSaysHttps);
 
 enum class Caller {
     Public,     // Pages, assets and discovery; no credential or state change.

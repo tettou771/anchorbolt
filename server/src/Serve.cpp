@@ -283,8 +283,9 @@ int g_liveModeResetSec = 10 * 60;
 // --remote-desktop-links off: the dashboard gets no remote desktop IDs or
 // links (the venues' reports are still kept).
 bool g_rdLinks = true;
-// Login cookie names and attributes, from --public-url (set in cmdServe).
+// Login cookie names and public URL presence (set in cmdServe).
 httpauth::CookieNames g_cookieNames = httpauth::cookieNamesFor("");
+bool g_publicUrlSet = false;
 
 
 constexpr size_t kLogRingSize = 500;
@@ -2572,11 +2573,18 @@ void pruneData(const fs::path& dataDir, const limits::Retention& retention) {
 // App ids become directory names — restrict to a safe charset.
 bool validAppId(const string& id) { return proto::validId(id); }
 
-// Drop cookies left by a version that used plain names on HTTPS.
-void expirePlainCookies(httplib::Response& res) {
+string cookieFlags(const httplib::Request& req) {
+    return httpauth::cookieAttributes(g_cookieNames, g_publicUrlSet, oauth::requestScheme(req) == "https");
+}
+
+// End sessions left by a version that used plain names on HTTPS. The plain
+// name is read only for revocation, never to authenticate in this mode.
+void expirePlainCookies(const httplib::Request& req, httplib::Response& res, const fs::path& dataDir) {
     if (!g_cookieNames.secure) return;
+    string old = httpauth::cookieValue(req, "abtoken");
+    if (old.rfind("os-", 0) == 0) token::revokeSession(dataDir.string(), old);
     for (const char* name : {"abtoken", "abshare"})
-        res.set_header("Set-Cookie", string(name) + "=" + httpauth::cookieAttributes(g_cookieNames) + "; Max-Age=0");
+        res.set_header("Set-Cookie", string(name) + "=" + cookieFlags(req) + "; Max-Age=0");
 }
 
 // State-changing endpoints that take a JSON body want it declared as such.
@@ -3907,7 +3915,7 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         // carries the operator token itself, and a session can be ended
         // server-side (logout, expiry).
         if (tok.rfind("sh-", 0) == 0) {
-            res.set_header("Set-Cookie", g_cookieNames.share + "=" + tok + httpauth::cookieAttributes(g_cookieNames));
+            res.set_header("Set-Cookie", g_cookieNames.share + "=" + tok + cookieFlags(req));
         } else {
             string cookieTok = tok;
             if (tok.rfind("op-", 0) == 0) {
@@ -3918,10 +3926,10 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                     return;
                 }
             }
-            res.set_header("Set-Cookie", g_cookieNames.session + "=" + cookieTok + httpauth::cookieAttributes(g_cookieNames) +
+            res.set_header("Set-Cookie", g_cookieNames.session + "=" + cookieTok + cookieFlags(req) +
                            "; Max-Age=2592000");
         }
-        expirePlainCookies(res);
+        expirePlainCookies(req, res, dataDir);
         res.set_content(Json({{"name", op->name}, {"role", op->role}}).dump(),
                         "application/json");
     });
@@ -3940,8 +3948,8 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     });
 
     // Drop only the share overlay: back to whoever was logged in underneath.
-    routes.Post("/api/share/exit", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Set-Cookie", g_cookieNames.share + "=" + httpauth::cookieAttributes(g_cookieNames) + "; Max-Age=0");
+    routes.Post("/api/share/exit", [](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Set-Cookie", g_cookieNames.share + "=" + cookieFlags(req) + "; Max-Age=0");
         res.set_content("ok", "text/plain");
     });
 
@@ -4019,9 +4027,9 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         // End the session on the server too, not just in the browser.
         string cur = httpauth::cookieValue(req, g_cookieNames.session);
         if (cur.rfind("os-", 0) == 0) token::revokeSession(dataDir.string(), cur);
-        res.set_header("Set-Cookie", g_cookieNames.session + "=" + httpauth::cookieAttributes(g_cookieNames) + "; Max-Age=0");
-        res.set_header("Set-Cookie", g_cookieNames.share + "=" + httpauth::cookieAttributes(g_cookieNames) + "; Max-Age=0");
-        expirePlainCookies(res);
+        res.set_header("Set-Cookie", g_cookieNames.session + "=" + cookieFlags(req) + "; Max-Age=0");
+        res.set_header("Set-Cookie", g_cookieNames.share + "=" + cookieFlags(req) + "; Max-Age=0");
+        expirePlainCookies(req, res, dataDir);
         res.set_content("ok", "text/plain");
     });
 
@@ -4542,9 +4550,9 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         string sess = token::mintSession(dataDir.string(), name);
         if (sess.empty()) { res.status = 500; res.set_content("could not mint session", "text/plain"); return; }
         auto op = token::verifyOperator(dataDir.string(), sess);  // resolve role for the reply
-        res.set_header("Set-Cookie", g_cookieNames.session + "=" + sess + httpauth::cookieAttributes(g_cookieNames) +
+        res.set_header("Set-Cookie", g_cookieNames.session + "=" + sess + cookieFlags(req) +
                        "; Max-Age=2592000");
-        expirePlainCookies(res);
+        expirePlainCookies(req, res, dataDir);
         res.set_content(dumpSafeS(Json({{"name", name}, {"role", op ? op->role : "viewer"}})), "application/json");
     });
 
@@ -5885,6 +5893,7 @@ int cmdServe(const vector<string>& args) {
     g_agents.dataDir = dataDir;
 
     g_cookieNames = httpauth::cookieNamesFor(opt.publicUrl);
+    g_publicUrlSet = !opt.publicUrl.empty();
     httplib::Server svr;
     httpauth::RouteRecorder routes(svr);
     mountRoutes(svr, routes, opt, dataDir);

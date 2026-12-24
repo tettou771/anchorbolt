@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <map>
 #include <set>
 
 using namespace std;
@@ -11,42 +12,92 @@ namespace httpauth {
 
 namespace {
 
+// Bound cookie parsing work; exceeding either limit discards ALL cookies.
+constexpr size_t kMaxCookieBytes = 64 * 1024;
+constexpr size_t kMaxCookiePieces = 300;
+
+struct Cookie {
+    string value;
+    bool duplicated = false;
+};
+using Cookies = map<string, Cookie>;
+
 string trim(const string& s) {
     size_t first = s.find_first_not_of(" \t");
     if (first == string::npos) return "";
     return s.substr(first, s.find_last_not_of(" \t") - first + 1);
 }
 
-} // namespace
-
-string cookieValue(const vector<string>& headerLines, const string& name, bool* duplicated) {
-    if (duplicated) *duplicated = false;
-    bool found = false;
-    string value;
+Cookies parseCookies(const vector<string>& headerLines) {
+    size_t bytes = 0, pieces = 0;
+    for (const auto& line : headerLines) {
+        if (line.size() > kMaxCookieBytes - bytes) return {};
+        bytes += line.size();
+    }
+    Cookies cookies;
     for (const auto& line : headerLines) {
         size_t pos = 0;
         while (pos < line.size()) {
+            if (++pieces > kMaxCookiePieces) return {};
             size_t end = min(line.find(';', pos), line.size());
             string piece = trim(line.substr(pos, end - pos));
             pos = end + 1;
             size_t eq = piece.find('=');
-            if (eq == string::npos || trim(piece.substr(0, eq)) != name) continue;
-            if (found) {
-                if (duplicated) *duplicated = true;
-                return "";
+            if (eq == string::npos) continue;
+            auto inserted = cookies.emplace(trim(piece.substr(0, eq)), Cookie{trim(piece.substr(eq + 1))});
+            if (!inserted.second) {
+                inserted.first->second.value.clear();
+                inserted.first->second.duplicated = true;
             }
-            found = true;
-            value = trim(piece.substr(eq + 1));
         }
     }
-    return value;
+    return cookies;
+}
+
+string lookupCookie(const Cookies& cookies, const string& name, bool* duplicated) {
+    auto it = cookies.find(name);
+    if (duplicated) *duplicated = it != cookies.end() && it->second.duplicated;
+    return it == cookies.end() ? "" : it->second.value;
+}
+
+} // namespace
+
+string cookieValue(const vector<string>& headerLines, const string& name, bool* duplicated) {
+    return lookupCookie(parseCookies(headerLines), name, duplicated);
 }
 
 string cookieValue(const httplib::Request& req, const string& name, bool* duplicated) {
-    vector<string> lines;
-    size_t count = req.get_header_value_count("Cookie");
-    for (size_t i = 0; i < count; ++i) lines.push_back(req.get_header_value("Cookie", "", i));
-    return cookieValue(lines, name, duplicated);
+    // httplib handles one request at a time per worker. Cache the parsed map,
+    // checking every header's full contents before reuse, without copying or
+    // parsing them again. Address/length/first-line checks alone would miss a
+    // later header changed by a new request at the same address. Identical
+    // headers may safely reuse the map: it holds no authentication decisions.
+    struct Cache {
+        const httplib::Request* request = nullptr;
+        vector<string> lines;
+        Cookies cookies;
+    };
+    thread_local Cache cache;
+    auto range = req.headers.equal_range("Cookie");
+    size_t bytes = 0, count = 0;
+    bool same = cache.request == &req;
+    for (auto it = range.first; it != range.second; ++it) {
+        if (it->second.size() > kMaxCookieBytes - bytes) {
+            cache = {};
+            if (duplicated) *duplicated = false;
+            return "";
+        }
+        bytes += it->second.size();
+        if (count >= cache.lines.size() || cache.lines[count] != it->second) same = false;
+        ++count;
+    }
+    if (!same || count != cache.lines.size()) {
+        cache.request = &req;
+        cache.lines.clear();
+        for (auto it = range.first; it != range.second; ++it) cache.lines.push_back(it->second);
+        cache.cookies = parseCookies(cache.lines);
+    }
+    return lookupCookie(cache.cookies, name, duplicated);
 }
 
 CookieNames cookieNamesFor(const string& publicUrl) {
@@ -54,8 +105,13 @@ CookieNames cookieNamesFor(const string& publicUrl) {
     return {"abtoken", "abshare", false};
 }
 
-string cookieAttributes(const CookieNames& names) {
-    return string("; HttpOnly; SameSite=Lax; Path=/") + (names.secure ? "; Secure" : "");
+bool cookieSecure(const CookieNames& names, bool publicUrlSet, bool requestSaysHttps) {
+    return names.secure || (!publicUrlSet && requestSaysHttps);
+}
+
+string cookieAttributes(const CookieNames& names, bool publicUrlSet, bool requestSaysHttps) {
+    return string("; HttpOnly; SameSite=Lax; Path=/") +
+           (cookieSecure(names, publicUrlSet, requestSaysHttps) ? "; Secure" : "");
 }
 
 const vector<Route>& routeTable() {
@@ -172,7 +228,13 @@ vector<string> routeProblems(const vector<pair<string, string>>& seen) {
     return problems;
 }
 
-int cmdSelftest(const vector<string>&) {
+int cmdSelftest(const vector<string>& args) {
+    if (args == vector<string>{"--routes"}) {
+        for (const auto& r : routeTable())
+            cout << r.method << '\t' << r.pattern << '\t' << callerName(r.caller) << '\t'
+                 << r.minRole << '\t' << (r.sessionOnly ? 1 : 0) << '\n';
+        return 0;
+    }
     int checks = 0, fails = 0;
     auto check = [&](const string& what, bool ok) {
         ++checks;
@@ -218,6 +280,20 @@ int cmdSelftest(const vector<string>&) {
         string got = cookieValue(c.lines, c.name, &duplicated);
         check(string("cookie ") + c.what, got == c.want && duplicated == c.duplicated);
     }
+    for (size_t bytes : {kMaxCookieBytes - 1, kMaxCookieBytes, kMaxCookieBytes + 1}) {
+        vector<string> lines = {"abtoken=V", "padding="};
+        lines.back() += string(bytes - lines.front().size() - lines.back().size(), 'x');
+        bool duplicated = true;
+        check("cookie byte limit " + to_string(bytes),
+              cookieValue(lines, "abtoken", &duplicated) == (bytes <= kMaxCookieBytes ? "V" : "") && !duplicated);
+    }
+    for (size_t pieces : {kMaxCookiePieces - 1, kMaxCookiePieces, kMaxCookiePieces + 1}) {
+        vector<string> lines = {"abtoken=V", ""};
+        for (size_t i = 1; i < pieces; ++i) lines.back() += "x=" + to_string(i) + ";";
+        bool duplicated = true;
+        check("cookie piece limit " + to_string(pieces),
+              cookieValue(lines, "abtoken", &duplicated) == (pieces <= kMaxCookiePieces ? "V" : "") && !duplicated);
+    }
     httplib::Request req;
     req.headers.emplace("Cookie", "a=1");
     req.headers.emplace("Cookie", "abtoken=V");
@@ -225,15 +301,48 @@ int cmdSelftest(const vector<string>&) {
     req.headers.emplace("Cookie", "abtoken=V");
     bool duplicated = false;
     check("request rejects duplicate across headers", cookieValue(req, "abtoken", &duplicated).empty() && duplicated);
+    req = httplib::Request{};
+    req.headers.emplace("Cookie", "a=1");
+    req.headers.emplace("Cookie", "abtoken=A; abshare=S");
+    check("request cache reads multiple names", cookieValue(req, "abtoken") == "A" && cookieValue(req, "abshare") == "S");
+    req = httplib::Request{};
+    req.headers.emplace("Cookie", "a=1");
+    req.headers.emplace("Cookie", "abtoken=B; abshare=T");
+    check("request cache checks later headers with same address and lengths",
+          cookieValue(req, "abtoken") == "B" && cookieValue(req, "abshare") == "T");
+    req.headers.clear();
+    check("request cache forgets removed headers", cookieValue(req, "abtoken").empty());
+    req.headers.emplace("Cookie", "abtoken=V");
+    req.headers.emplace("Cookie", string(kMaxCookieBytes, 'x'));
+    check("request rejects oversized headers", cookieValue(req, "abtoken").empty());
+    req.headers.clear();
+    string pieces = "abtoken=V;";
+    for (size_t i = 0; i < kMaxCookiePieces; ++i) pieces += "x=1;";
+    req.headers.emplace("Cookie", pieces);
+    check("request rejects too many pieces", cookieValue(req, "abtoken").empty());
+    req.headers.clear();
+    req.headers.emplace("Cookie", "abtoken=C");
+    check("request cache recovers after limits", cookieValue(req, "abtoken") == "C");
 
     auto secure = cookieNamesFor("https://ops.example.com");
     check("https names and attributes", secure.session == "__Host-abtoken" && secure.share == "__Host-abshare" &&
-          secure.secure && cookieAttributes(secure) == "; HttpOnly; SameSite=Lax; Path=/; Secure");
+          secure.secure && cookieAttributes(secure, true, false) == "; HttpOnly; SameSite=Lax; Path=/; Secure");
     for (const char* url : {"", "http://localhost:8080"}) {
         auto plain = cookieNamesFor(url);
         check(string("plain names and attributes '") + url + "'", plain.session == "abtoken" && plain.share == "abshare" &&
-              !plain.secure && cookieAttributes(plain) == "; HttpOnly; SameSite=Lax; Path=/");
+              !plain.secure && cookieAttributes(plain, *url != '\0', false) == "; HttpOnly; SameSite=Lax; Path=/");
     }
+    for (bool requestSaysHttps : {false, true}) {
+        check(string("https public URL Secure with header ") + (requestSaysHttps ? "https" : "absent"),
+              cookieSecure(secure, true, requestSaysHttps));
+        auto plain = cookieNamesFor("");
+        check(string("no public URL Secure with header ") + (requestSaysHttps ? "https" : "absent"),
+              cookieSecure(plain, false, requestSaysHttps) == requestSaysHttps &&
+              cookieAttributes(plain, false, requestSaysHttps) ==
+                  string("; HttpOnly; SameSite=Lax; Path=/") + (requestSaysHttps ? "; Secure" : ""));
+    }
+    check("http localhost public URL ignores https header",
+          !cookieSecure(cookieNamesFor("http://localhost:8080"), true, true));
 
     auto seen = serveRoutesForSelftest();
     auto problems = routeProblems(seen);
