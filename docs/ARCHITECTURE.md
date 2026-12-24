@@ -139,40 +139,45 @@ oldest segments are dropped even unsent, with a line in the supervisor log.
 Heartbeats are not thinned: three days of a 3 s heartbeat is about 86,000
 records, sent in batches of up to 500.
 
-Seqs are handed out in blocks of 1000: `spool.json` holds the bound of the
-current block (`reserved`, or R). Before a block is used, that file is
-written durably: file and directory fsync on Linux/macOS; `FlushFileBuffers`
-and a write-through replacement on Windows. A new segment's directory
-entry is synced once after its first successful append. R never goes down
-except to exactly the next seq on a clean stop, after every segment and the
-spool directory are synced and the sender has finished. A clean restart
-continues with the next seq in the same segment (unless it is full or old),
-without a skip message. A crash or power loss still resumes at R, past
-whatever the last surviving row was, so new records do not reuse numbers
-the server may already hold.
+Seqs use blocks of 1000. Before each block is used, its bound (`reserved`,
+or R) is persisted in `spool.json`: file and directory fsync on Linux/macOS;
+`FlushFileBuffers` and write-through replacement on Windows. A new segment's
+directory entry is synced after its first append, retrying until it works.
+Within an identity, R only drops on a clean stop: after the sender finishes
+and all segments and the directory are synced, it becomes the next seq.
+A clean restart continues in the same segment (unless full or old), without
+skipping or logging a skip. A crash or power loss resumes at R, beyond the
+surviving rows, avoiding numbers the server may already hold.
 
-A killed or crashed `start` leaves successfully appended rows in the OS
-cache. On Linux/macOS, a power loss can lose up to about the last minute of
-unsent non-event records; events are fsynced. Windows appends, including
-events, are handed to the OS without forcing them to disk. Records the
-server already holds stay there. If a reservation write fails, numbering
-continues past R and records still go out, but a crash or power loss may
-then reuse numbers the server holds. This is reported once per failure
-episode; the reservation is retried at most once every 10 seconds, and
-recovery is logged. Skipped seqs leave no lasting hole: the first record
-after a skip starts a new segment, the old one is deleted once the server
-holds its rows, and `from` then moves past the skipped range. An unreadable
+A killed or crashed `start` leaves appended rows in the OS cache. Power
+loss on Linux/macOS can lose about the last minute of unsent non-event
+records; events are fsynced. Windows appends only reach the OS. Records
+already on the server stay there. Failed reservation writes do not stop
+numbering or sending, but a crash or power loss may then reuse numbers
+the server holds. Failure is reported once per episode, retries at most
+once every 10 seconds, and recovery is logged.
+Directory-sync failure and recovery are reported separately: rows are
+written, but may not survive power loss until the directory sync works.
+Skipped seqs leave no lasting hole: the next record starts a new segment;
+once the server holds the old segment's rows, it is deleted and `from`
+moves past the gap. An unreadable
 segment (including a last seq below its filename's first seq) keeps its
-images and uses the next segment's first seq minus one as its settlement
-bound until it can be read again.
+images and holds back the server's position. It is retried about once a
+minute; if it stays unreadable, the cap eventually drops it, reported as
+an unreadable segment with rows unknown. Numbering past it uses
+`first + file size`: size bounds row count, not the seq range. This is a
+strict bound unless appends to that segment failed for a long time while
+numbering continued; the exception matters only when that failure, an
+unreadable segment and missing/damaged `reserved` coincide.
 
 Damaged metadata is recovered in place. Unparseable `spool.json` or a
-missing id gives the retained rows a new identity, with numbering continuing
-from those rows. A missing, non-unsigned, or too-large `reserved` keeps the
+missing id gives retained rows a new identity and continues numbering from
+them. A missing, non-unsigned, or too-large `reserved` keeps the
 identity but uses `lastRow + 1 + 1000`, never below a valid `acked + 1`.
 Invalid `acked` is zero; row seqs above `UINT64_MAX / 4` are ignored as
-unparseable. That is also the maximum reservation: approaching it switches
-to a new identity while keeping numbering, without raising R above it.
+unparseable. That is also the maximum reservation: approaching it drops
+all segments and images, reports unconfirmed rows dropped, and starts a
+new identity at seq 1.
 
 **Live first.** Sending runs on its own thread. Before each request it
 looks for records of the last ten minutes the server does not hold yet and
