@@ -69,6 +69,9 @@ venue はこれらの path の 404 を、そのままその意味に読みます
 - **Content-Type。** JSON の body は `application/json`、枠の body は
   `application/vnd.anchorbolt.frames`。それ以外は `415 unsupported_media_type`。
 - **返事**はいつも JSON（`application/json`）で、いつも `proto` を持ちます。
+- **項目の型。** 受け手は、表の型と違う JSON の型が入った項目（bool の所に
+  文字列、整数の所に小数など）を、無いものとして扱います：表に書いた「無い時」の
+  扱いになり、request や返事のほかの所は変わりません。
 - **body の大きさ。** 1 request 16 MiB（16,777,216 byte）まで。超えると `413
   too_large`。
 - **接続。** server が接続を残す（keep-alive 1秒）のは `/api/v/<app>/live` と、
@@ -419,7 +422,7 @@ request：枠、`Content-Type: application/vnd.anchorbolt.frames`。
 |---|---|---|---|
 | `crop` | `{x, y, w, h, sourceWidth, sourceHeight}` | 画像の px | window の画像の中の crop の矩形と window の大きさ、0〜100000 の整数（w、h、sourceWidth、sourceHeight は > 0）。外れた crop は捨て、frame は残します |
 
-item 1 の無い request は ack だけです（返事は来ます）。frame の幅と quality は
+crop より後の item は無視します。item 1 の無い request は ack だけです（返事は来ます）。frame の幅と quality は
 venue が段で決める物で、値としては送りません。
 
 返事 `200`：control と同じ（`{proto, cmds, live, pollMs, want}`）なので、入力は
