@@ -26,6 +26,11 @@ bool idCharacter(char ch) {
            (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
 }
 
+bool identifier(string_view value, size_t minLength, size_t maxLength) {
+    return value.size() >= minLength && value.size() <= maxLength &&
+           all_of(value.begin(), value.end(), idCharacter);
+}
+
 bool stringClaim(const Json& j, const char* key) {
     auto it = j.find(key);
     return it != j.end() && it->is_string();
@@ -70,7 +75,7 @@ const char* reasonName(Reason reason) {
         case Reason::BadIss: return "bad_iss";
         case Reason::BadAud: return "bad_aud";
         case Reason::BadSub: return "bad_sub";
-        case Reason::BadRole: return "bad_role";
+        case Reason::BadNonce: return "bad_nonce";
         case Reason::BadIat: return "bad_iat";
         case Reason::BadExp: return "bad_exp";
         case Reason::BadLifetime: return "bad_lifetime";
@@ -91,8 +96,7 @@ const char* reasonName(Reason reason) {
 
 Prepared::Prepared(const Config& config)
     : config_(config),
-      humanHeader_(encode("{\"alg\":\"EdDSA\",\"typ\":\"ab-human+jwt\",\"kid\":\"" + config.keyId + "\"}")),
-      machineHeader_(encode("{\"alg\":\"EdDSA\",\"typ\":\"ab-machine+jwt\",\"kid\":\"" + config.keyId + "\"}")) {}
+      header_(encode("{\"alg\":\"EdDSA\",\"typ\":\"ab-login+jwt\",\"kid\":\"" + config.keyId + "\"}")) {}
 
 optional<Prepared> prepare(const Config& config) noexcept {
     try {
@@ -107,7 +111,8 @@ optional<Prepared> prepare(const Config& config) noexcept {
     }
 }
 
-Result verify(const Prepared& prepared, Kind expected, string_view token, int64_t now) noexcept {
+Result verify(const Prepared& prepared, string_view token,
+              string_view expectedNonce, int64_t now) noexcept {
     try {
         if (token.size() > kMaxTokenLength) return {Reason::TooLong};
         size_t first = token.find('.');
@@ -121,9 +126,7 @@ Result verify(const Prepared& prepared, Kind expected, string_view token, int64_
         if (header.size() > kMaxHeaderLength || payload.size() > kMaxPayloadLength ||
             signature.size() > kSignatureLength) return {Reason::TooLong};
         if (header.empty() || payload.empty()) return {Reason::BadShape};
-        if ((expected != Kind::Human && expected != Kind::Machine) ||
-            header != prepared.header(expected))
-            return {Reason::BadHeader};
+        if (header != prepared.header()) return {Reason::BadHeader};
         if (signature.size() != kSignatureLength) return {Reason::BadShape};
         auto decodedSignature = e2e::base64urlDecode(string(signature));
         if (!decodedSignature || decodedSignature->size() != 64) return {Reason::BadShape};
@@ -133,6 +136,8 @@ Result verify(const Prepared& prepared, Kind expected, string_view token, int64_
                               reinterpret_cast<const uint8_t*>(token.data()), second, sig))
             return {Reason::BadSignature};
 
+        if (!identifier(expectedNonce, kMinNonceLength, kMaxNonceLength))
+            return {Reason::BadNonce};
         auto decodedPayload = e2e::base64urlDecode(string(payload));
         if (!decodedPayload) return {Reason::BadShape};
         string raw(decodedPayload->begin(), decodedPayload->end());
@@ -154,6 +159,10 @@ Result verify(const Prepared& prepared, Kind expected, string_view token, int64_
         Json j = Json::parse(raw, callback, false);
         if (j.is_discarded() || !j.is_object()) return {Reason::BadPayload};
         if (duplicate) return {Reason::DuplicateClaim};
+        if (!stringClaim(j, "nonce")) return {Reason::BadNonce};
+        const string nonce = jsafe::str(j, "nonce");
+        if (!identifier(nonce, kMinNonceLength, kMaxNonceLength) || nonce != expectedNonce)
+            return {Reason::BadNonce};
         Claims c;
         if (!stringClaim(j, "iss") || jsafe::str(j, "iss") != prepared.issuer())
             return {Reason::BadIss};
@@ -166,12 +175,6 @@ Result verify(const Prepared& prepared, Kind expected, string_view token, int64_
         if (c.sub.empty() || c.sub.size() > kMaxSubjectLength) return {Reason::BadSub};
         for (char ch : c.sub)
             if (!idCharacter(ch)) return {Reason::BadSub};
-        if (!stringClaim(j, "role")) return {Reason::BadRole};
-        string role = jsafe::str(j, "role");
-        if (role == "viewer") c.role = Role::Viewer;
-        else if (role == "operator") c.role = Role::Operator;
-        else if (role == "admin") c.role = Role::Admin;
-        else return {Reason::BadRole};
         if (!integerClaim(j, "iat", c.iat)) return {Reason::BadIat};
         if (!integerClaim(j, "exp", c.exp)) return {Reason::BadExp};
         if (c.exp <= c.iat) return {Reason::BadLifetime};
@@ -191,7 +194,9 @@ Result verify(const Prepared& prepared, Kind expected, string_view token, int64_
             if (!integerClaim(j, "auth_time", t)) return {Reason::BadAuthTime};
             c.auth_time = t;
         }
-        if (!optionalString(j, "jti", kMaxJtiLength, true, c.jti)) return {Reason::BadJti};
+        if (!stringClaim(j, "jti")) return {Reason::BadJti};
+        c.jti = jsafe::str(j, "jti");
+        if (!identifier(c.jti, 1, kMaxJtiLength)) return {Reason::BadJti};
         return {Reason::Ok, move(c)};
     } catch (...) {
         return {Reason::InternalError};
@@ -261,14 +266,12 @@ int cmdSelftest(const vector<string>&) {
         auto prepared = prepare(config);
         property("prepare", prepared.has_value());
         if (!prepared) throw runtime_error("prepare");
-        const string human = R"({"alg":"EdDSA","typ":"ab-human+jwt","kid":"test-key"})";
-        const string machine = R"({"alg":"EdDSA","typ":"ab-machine+jwt","kid":"test-key"})";
+        const string login = R"({"alg":"EdDSA","typ":"ab-login+jwt","kid":"test-key"})";
         auto decodedHeader = [&](const string& encoded, const string& want) {
             auto b = e2e::base64urlDecode(encoded);
             return b && string(b->begin(), b->end()) == want;
         };
-        property("prepared human bytes", decodedHeader(prepared->header(Kind::Human), human));
-        property("prepared machine bytes", decodedHeader(prepared->header(Kind::Machine), machine));
+        property("prepared login bytes", decodedHeader(prepared->header(), login));
         for (const string& kid : vector<string>{"", "quote\"", "slash\\", "line\n", "\x7f",
                                                "\xc3\xa9", string(kMaxKeyIdLength + 1, 'a')}) {
             Config bad = config;
@@ -303,9 +306,11 @@ int cmdSelftest(const vector<string>&) {
         property("zero key and signature refused", !e2e::ed25519Verify(bad.publicKey,
                  reinterpret_cast<const uint8_t*>(zeroMessage.data()), zeroMessage.size(), zeroSig));
 
+        const string nonce = "n0nce_selftest-0123456789";
         const vector<pair<string, string>> fields = {
             {"iss", R"("https://issuer.example")"}, {"aud", R"("serve:tenant-1")"},
-            {"sub", R"("User_01-x")"}, {"role", R"("operator")"}, {"iat", "1000"}, {"exp", "1060"}
+            {"sub", R"("User_01-x")"}, {"iat", "1000"}, {"exp", "1060"},
+            {"nonce", '"' + nonce + '"'}, {"jti", R"("id")"}
         };
         auto payload = [&](const string& key = "", const string& value = "") {
             string out = "{";
@@ -333,41 +338,41 @@ int cmdSelftest(const vector<string>&) {
         };
         auto sign = [&](const string& h, const string& p) { return signParts(encode(h), encode(p)); };
         auto test = [&](const string& name, const string& token, Reason want,
-                        int64_t now = 1030, Kind kind = Kind::Human) {
-            Result got = verify(*prepared, kind, token, now);
+                        int64_t now = 1030) {
+            Result got = verify(*prepared, token, nonce, now);
             // Refusals must never retain any untrusted claim text.
-            check(name, (got.reason != Reason::Ok && got.claims) ? Reason::InternalError : got.reason, want);
+            check(name, (got.reason == Reason::Ok && !got.claims) ||
+                  (got.reason != Reason::Ok && got.claims) ? Reason::InternalError : got.reason, want);
         };
         auto claim = [&](const string& name, const string& key, const string& value, Reason want) {
-            test(name, sign(human, payload(key, value)), want);
+            test(name, sign(login, payload(key, value)), want);
         };
-        const string good = sign(human, payload());
-        const string goodMachine = sign(machine, payload());
-        test("good human", good, Reason::Ok);
-        test("good machine", goodMachine, Reason::Ok, 1030, Kind::Machine);
-        test("human as machine", good, Reason::BadHeader, 1030, Kind::Machine);
-        test("machine as human", goodMachine, Reason::BadHeader);
-        string allOptional = append(payload(), R"("email":"a@example.test","name":"Example","sid":"session","auth_time":999,"jti":"id")");
-        auto returned = verify(*prepared, Kind::Human, sign(human, allOptional), 1030);
+        const string good = sign(login, payload());
+        test("good login", good, Reason::Ok);
+        string allOptional = append(payload(), R"("email":"a@example.test","name":"Example","sid":"session","auth_time":999)");
+        auto returned = verify(*prepared, sign(login, allOptional), nonce, 1030);
         property("claims returned", returned.reason == Reason::Ok && returned.claims &&
                  returned.claims->iss == config.issuer && returned.claims->aud == config.audience &&
-                 returned.claims->sub == "User_01-x" && returned.claims->role == Role::Operator &&
+                 returned.claims->sub == "User_01-x" &&
                  returned.claims->iat == 1000 && returned.claims->exp == 1060 &&
                  returned.claims->email == "a@example.test" && returned.claims->name == "Example" &&
                  returned.claims->sid == "session" && returned.claims->auth_time == 999 && returned.claims->jti == "id");
-        returned = verify(*prepared, Kind::Human, good, 1030);
+        returned = verify(*prepared, good, nonce, 1030);
         property("optional fields absent", returned.claims && !returned.claims->email && !returned.claims->name &&
-                 !returned.claims->sid && !returned.claims->auth_time && !returned.claims->jti);
+                 !returned.claims->sid && !returned.claims->auth_time && returned.claims->jti == "id");
 
         const pair<const char*, const char*> headers[] = {
-            {"header order", R"({"typ":"ab-human+jwt","alg":"EdDSA","kid":"test-key"})"},
-            {"header whitespace", R"({"alg": "EdDSA","typ":"ab-human+jwt","kid":"test-key"})"},
-            {"header extra", R"({"alg":"EdDSA","typ":"ab-human+jwt","kid":"test-key","x":1})"},
-            {"header kid", R"({"alg":"EdDSA","typ":"ab-human+jwt","kid":"other"})"},
-            {"header none", R"({"alg":"none","typ":"ab-human+jwt","kid":"test-key"})"},
-            {"header HS256", R"({"alg":"HS256","typ":"ab-human+jwt","kid":"test-key"})"}
+            {"header order", R"({"typ":"ab-login+jwt","alg":"EdDSA","kid":"test-key"})"},
+            {"header whitespace", R"({"alg": "EdDSA","typ":"ab-login+jwt","kid":"test-key"})"},
+            {"header extra", R"({"alg":"EdDSA","typ":"ab-login+jwt","kid":"test-key","x":1})"},
+            {"header kid", R"({"alg":"EdDSA","typ":"ab-login+jwt","kid":"other"})"},
+            {"header none", R"({"alg":"none","typ":"ab-login+jwt","kid":"test-key"})"},
+            {"header HS256", R"({"alg":"HS256","typ":"ab-login+jwt","kid":"test-key"})"},
+            {"header human", R"({"alg":"EdDSA","typ":"ab-human+jwt","kid":"test-key"})"},
+            {"header machine", R"({"alg":"EdDSA","typ":"ab-machine+jwt","kid":"test-key"})"}
         };
         for (const auto& [name, raw] : headers) {
+            test(string(name) + " signed", sign(raw, payload()), Reason::BadHeader);
             // Deliberately invalid signature: the header reason must win.
             test(name, encode(raw) + '.' + encode(payload()) + '.' + string(kSignatureLength, 'A'), Reason::BadHeader);
         }
@@ -378,21 +383,21 @@ int cmdSelftest(const vector<string>&) {
         test("signature bit", good.substr(0, dot + 1) + e2e::base64url(*sig), Reason::BadSignature);
         e2e::Secret32 otherSeed;
         otherSeed.b.fill(0x5a);
-        string message = encode(human) + '.' + encode(payload());
+        string message = encode(login) + '.' + encode(payload());
         auto otherSig = e2e::ed25519Sign(otherSeed, reinterpret_cast<const uint8_t*>(message.data()), message.size());
         test("other key", message + '.' + e2e::base64url(otherSig.data(), otherSig.size()), Reason::BadSignature);
         string changed = payload();
         changed[0] ^= 1;
-        test("payload bit", encode(human) + '.' + encode(changed) + good.substr(dot), Reason::BadSignature);
+        test("payload bit", encode(login) + '.' + encode(changed) + good.substr(dot), Reason::BadSignature);
         test("short signature", good.substr(0, good.size() - 1), Reason::BadShape);
         test("long signature", good + 'A', Reason::TooLong);
         test("empty signature", good.substr(0, dot + 1), Reason::BadShape);
-        test("signature before payload parsing", encode(human) + ".!!!!." + string(86, 'A'), Reason::BadSignature);
+        test("signature before payload parsing", encode(login) + ".!!!!." + string(86, 'A'), Reason::BadSignature);
         for (const string& raw : {string("not json"), string("[]"), string(R"("text")"), string("null")})
-            test("not an object", sign(human, raw), Reason::BadPayload);
-        test("payload NUL suffix", sign(human, payload() + '\0' + "junk"), Reason::BadPayload);
-        test("payload trailing JSON", sign(human, payload() + "{}"), Reason::BadPayload);
-        test("payload invalid UTF-8", sign(human, payload("name", string("\"\xff\""))), Reason::BadPayload);
+            test("not an object", sign(login, raw), Reason::BadPayload);
+        test("payload NUL suffix", sign(login, payload() + '\0' + "junk"), Reason::BadPayload);
+        test("payload trailing JSON", sign(login, payload() + "{}"), Reason::BadPayload);
+        test("payload invalid UTF-8", sign(login, payload("name", string("\"\xff\""))), Reason::BadPayload);
 
         claim("aud array", "aud", R"(["serve:tenant-1"])", Reason::BadAud);
         claim("aud mismatch", "aud", R"("serve:other")", Reason::BadAud);
@@ -405,15 +410,37 @@ int cmdSelftest(const vector<string>&) {
             claim("iss missing/type", "iss", value, Reason::BadIss);
             claim("aud missing/type", "aud", value, Reason::BadAud);
         }
-        const pair<const char*, Role> roles[] = {{"viewer", Role::Viewer}, {"operator", Role::Operator}, {"admin", Role::Admin}};
-        for (const auto& [name, role] : roles) {
-            Result r = verify(*prepared, Kind::Human, sign(human, payload("role", '"' + string(name) + '"')), 1030);
-            check(string("role ") + name, r.reason == Reason::Ok && (!r.claims || r.claims->role != role)
-                  ? Reason::InternalError : r.reason, Reason::Ok);
+        for (const string& value : {string(R"("viewer")"), string(R"("operator")"),
+                                   string(R"("admin")"), string(R"("owner")"), string("42")})
+            claim("role ignored", "role", value, Reason::Ok);
+        claim("role absent", "role", "", Reason::Ok);
+        auto testNonce = [&](const string& name, const string& token, string_view expected, Reason want) {
+            auto r = verify(*prepared, token, expected, 1030);
+            check(name, (r.reason == Reason::Ok && !r.claims) ||
+                  (r.reason != Reason::Ok && r.claims) ? Reason::InternalError : r.reason, want);
+        };
+        claim("nonce missing", "nonce", "", Reason::BadNonce);
+        claim("nonce wrong", "nonce", R"("different_nonce-0123456789")", Reason::BadNonce);
+        for (const string& value : vector<string>{"", string(15, 'a'), string(129, 'a'),
+                                                  "n0nce.invalid-0123456789", "n0nce invalid-0123456789"}) {
+            const string token = sign(login, payload("nonce", '"' + value + '"'));
+            test("nonce malformed", token, Reason::BadNonce);
+            testNonce("expected nonce malformed matching claim", token, value, Reason::BadNonce);
+            testNonce("expected nonce malformed valid claim", good, value, Reason::BadNonce);
         }
-        claim("unknown role", "role", R"("owner")", Reason::BadRole);
-        claim("role type", "role", "42", Reason::BadRole);
-        claim("role missing", "role", "", Reason::BadRole);
+        for (size_t length : {kMinNonceLength, kMaxNonceLength}) {
+            const string value(length, 'a');
+            testNonce("nonce length " + to_string(length), sign(login, payload("nonce", '"' + value + '"')), value, Reason::Ok);
+        }
+        const string mixedNonce = "Az09_-0123456789a";
+        const string mixedNonceToken = sign(login, payload("nonce", '"' + mixedNonce + '"'));
+        testNonce("nonce alphabet", mixedNonceToken, mixedNonce, Reason::Ok);
+        testNonce("nonce case mismatch", mixedNonceToken, "az09_-0123456789a", Reason::BadNonce);
+        for (const string& value : vector<string>{"42", "true", "null", "[]", "{}"})
+            claim("nonce type", "nonce", value, Reason::BadNonce);
+        testNonce("expected nonce mismatch", good, "different_nonce-0123456789", Reason::BadNonce);
+        testNonce("signature before nonce checking", encode(login) + ".!!!!." + string(86, 'A'), "", Reason::BadSignature);
+        claim("jti missing", "jti", "", Reason::BadJti);
         for (const string& value : vector<string>{R"("")", R"("a.b")", R"("a b")", "\"\xc3\xa9\"", "42", ""})
             claim("sub invalid", "sub", value, Reason::BadSub);
         claim("sub cap", "sub", '"' + string(kMaxSubjectLength, 'a') + '"', Reason::Ok);
@@ -434,7 +461,7 @@ int cmdSelftest(const vector<string>&) {
             string raw = payload("iat", iat);
             size_t pos = raw.find("\"exp\":1060");
             raw.replace(pos, 10, "\"exp\":" + exp);
-            return sign(human, raw);
+            return sign(login, raw);
         };
         test("max skew overflow", times("9223372036854775806", "9223372036854775807"), Reason::BadExp, INT64_MAX);
         test("min skew overflow", times("-9223372036854775808", "-9223372036854775807"), Reason::BadIat, INT64_MIN);
@@ -451,24 +478,24 @@ int cmdSelftest(const vector<string>&) {
         test("header oversized", signParts(string(kMaxHeaderLength + 1, 'A'), encode(payload())), Reason::TooLong);
         string atCap = payload();
         atCap.resize(kMaxPayloadLength * 3 / 4, ' ');
-        test("payload at cap", sign(human, atCap), Reason::Ok);
+        test("payload at cap", sign(login, atCap), Reason::Ok);
         // Stay below the total cap, so this exercises the part limit itself.
-        test("payload oversized signed", sign(human, atCap + ' '), Reason::TooLong);
+        test("payload oversized signed", sign(login, atCap + ' '), Reason::TooLong);
         for (char ch : string("=+/ ")) {
-            string h = encode(human), p = encode(payload()), s = good.substr(dot + 1);
+            string h = encode(login), p = encode(payload()), s = good.substr(dot + 1);
             h[0] = ch;
             test("header alphabet", signParts(h, p), Reason::BadHeader);
             p[0] = ch;
-            test("payload alphabet signed", signParts(encode(human), p), Reason::BadShape);
+            test("payload alphabet signed", signParts(encode(login), p), Reason::BadShape);
             s[0] = ch;
             test("signature alphabet", good.substr(0, dot + 1) + s, Reason::BadShape);
         }
-        test("header padding", signParts(encode(human) + '=', encode(payload())), Reason::BadHeader);
-        test("payload padding", signParts(encode(human), encode(payload()) + '='), Reason::BadShape);
+        test("header padding", signParts(encode(login) + '=', encode(payload())), Reason::BadHeader);
+        test("payload padding", signParts(encode(login), encode(payload()) + '='), Reason::BadShape);
         test("signature over cap", good + '=', Reason::TooLong);
         test("signature padding", good.substr(0, dot + 1) + string(84, 'A') + "==", Reason::BadShape);
-        test("payload length mod four", signParts(encode(human), "A"), Reason::BadShape);
-        test("payload trailing bits", signParts(encode(human), "Zh"), Reason::BadShape);
+        test("payload length mod four", signParts(encode(login), "A"), Reason::BadShape);
+        test("payload trailing bits", signParts(encode(login), "Zh"), Reason::BadShape);
         string noncanonical = good;
         // A 64-byte signature has four unused low bits in its final character.
         const string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -477,25 +504,25 @@ int cmdSelftest(const vector<string>&) {
         for (const string& token : vector<string>{"a", "a.b", "", "..", ".a.b", "a..b", "a.b.c.d"})
             test("part count/empty", token, Reason::BadShape);
 
-        test("duplicate role", sign(human, append(payload("role", R"("viewer")"), R"("role":"admin")")), Reason::DuplicateClaim);
-        test("duplicate sub", sign(human, append(payload(), R"("sub":"second")")), Reason::DuplicateClaim);
-        test("escaped duplicate", sign(human, append(payload(), R"("s\u0075b":"second")")), Reason::DuplicateClaim);
-        for (const char* key : {"iss", "aud", "sub", "role", "iat", "exp",
+        test("duplicate role", sign(login, append(payload("role", R"("viewer")"), R"("role":"admin")")), Reason::DuplicateClaim);
+        test("duplicate sub", sign(login, append(payload(), R"("sub":"second")")), Reason::DuplicateClaim);
+        test("escaped duplicate", sign(login, append(payload(), R"("s\u0075b":"second")")), Reason::DuplicateClaim);
+        for (const char* key : {"iss", "aud", "sub", "role", "nonce", "iat", "exp",
                                 "email", "name", "sid", "auth_time", "jti"}) {
             string extra = '"' + string(key) + "\":null";
             string raw = payload();
             if (find_if(fields.begin(), fields.end(), [&](const auto& f) { return f.first == key; }) == fields.end())
                 raw = append(raw, extra);
-            test(string("duplicate ") + key, sign(human, append(raw, extra)), Reason::DuplicateClaim);
+            test(string("duplicate ") + key, sign(login, append(raw, extra)), Reason::DuplicateClaim);
         }
         // nlohmann keeps the last duplicate; the verifier must catch it first.
         Json duplicate = Json::parse(R"({"unknown":1,"unknown":2})", nullptr, false);
         property("nlohmann duplicate last wins", jsafe::i64(duplicate, "unknown") == 2);
-        test("unknown duplicate", sign(human, append(payload(), R"("unknown":1,"unknown":2)")), Reason::DuplicateClaim);
-        test("escaped unknown duplicate", sign(human, append(payload(), R"("unknown":1,"unkn\u006fwn":2)")), Reason::DuplicateClaim);
-        test("unknown claims", sign(human, append(payload(), R"("extra":{"sub":"nested","sub":"again"},"array":[{"role":"ignored"}])")), Reason::Ok);
-        struct OptionalCase { const char* key; size_t cap; Reason reason; };
-        for (const auto& row : {OptionalCase{"email", kMaxEmailLength, Reason::BadEmail},
+        test("unknown duplicate", sign(login, append(payload(), R"("unknown":1,"unknown":2)")), Reason::DuplicateClaim);
+        test("escaped unknown duplicate", sign(login, append(payload(), R"("unknown":1,"unkn\u006fwn":2)")), Reason::DuplicateClaim);
+        test("unknown claims", sign(login, append(payload(), R"("extra":{"sub":"nested","sub":"again"},"array":[{"role":"ignored"}])")), Reason::Ok);
+        struct StringCase { const char* key; size_t cap; Reason reason; };
+        for (const auto& row : {StringCase{"email", kMaxEmailLength, Reason::BadEmail},
                                {"name", kMaxNameLength, Reason::BadName},
                                {"sid", kMaxSidLength, Reason::BadSid},
                                {"jti", kMaxJtiLength, Reason::BadJti}}) {
@@ -523,18 +550,15 @@ int cmdSelftest(const vector<string>&) {
         claim("auth_time min", "auth_time", "-9223372036854775808", Reason::Ok);
 
         // From scripts/dev/assertion-vector.mjs (Node WebCrypto); regenerate together.
-        const string vectorPublicKey = "fMuVriH0OGLAEhotZhMEhcJG2_1-jABPsIa_AtKQN-I";
+        const string vectorPublicKey = "BqcpajBFAu7CfxIScgblN98i2gbYuLmPDv0A1__v9M4";
         const string vectorKid = "vector-1", vectorIssuer = "https://issuer.example";
         const string vectorAudience = "serve:tenant-vector";
+        const string vectorNonce = "n0nce_vector-0123456789";
         const int64_t vectorNow = 1798000010;
-        const string vectorHuman =
-            "eyJhbGciOiJFZERTQSIsInR5cCI6ImFiLWh1bWFuK2p3dCIsImtpZCI6InZlY3Rvci0xIn0."
-            "eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwiYXVkIjoic2VydmU6dGVuYW50LXZlY3RvciIsInN1YiI6InVzZXItNDIiLCJyb2xlIjoiYWRtaW4iLCJpYXQiOjE3OTgwMDAwMDAsImV4cCI6MTc5ODAwMDA2MCwiZW1haWwiOiJwZXJzb25AZXhhbXBsZS50ZXN0IiwibmFtZSI6IlRlc3QgUGVyc29uIiwic2lkIjoic2Vzc18xIiwianRpIjoib25jZS0xIiwiYXV0aF90aW1lIjoxNzk3OTk5OTk1fQ."
-            "mwJOMVhqNlZ2z3zS5TQfCKxpFm38xwgFfPSvmRMSsbtBxe8BRzwzC6wtjnwyRU_e9BI2QtMpdcAJgW1SDRqMCQ";
-        const string vectorMachine =
-            "eyJhbGciOiJFZERTQSIsInR5cCI6ImFiLW1hY2hpbmUrand0Iiwia2lkIjoidmVjdG9yLTEifQ."
-            "eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwiYXVkIjoic2VydmU6dGVuYW50LXZlY3RvciIsInN1YiI6InVzZXItNDIiLCJyb2xlIjoidmlld2VyIiwiaWF0IjoxNzk4MDAwMDAwLCJleHAiOjE3OTgwMDAwNjB9."
-            "_5im2DQuCHMdecwnY8euTT4HOZ-ovKKO3cXvfWAivouMbZow7EXeL48E-4h3Rg8igiwPcMfP8lVPUpP0h6B0CQ";
+        const string vectorToken =
+            "eyJhbGciOiJFZERTQSIsInR5cCI6ImFiLWxvZ2luK2p3dCIsImtpZCI6InZlY3Rvci0xIn0."
+            "eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwiYXVkIjoic2VydmU6dGVuYW50LXZlY3RvciIsInN1YiI6InVzZXItNDIiLCJpYXQiOjE3OTgwMDAwMDAsImV4cCI6MTc5ODAwMDA2MCwibm9uY2UiOiJuMG5jZV92ZWN0b3ItMDEyMzQ1Njc4OSIsImp0aSI6Im9uY2UtMSIsImVtYWlsIjoicGVyc29uQGV4YW1wbGUudGVzdCIsIm5hbWUiOiJUZXN0IFBlcnNvbiIsInNpZCI6InNlc3NfMSIsImF1dGhfdGltZSI6MTc5Nzk5OTk5NX0."
+            "_2uIkzL32fJ_AdxDNbYKY0hmCnO8yeKtZv5RwYC0fvqF9qtzKh6sWZ94ax-2H599gqMpUsdzA0V5bePxWTHuCA";
         auto vectorBytes = e2e::base64urlDecode(vectorPublicKey);
         property("vector public key decoded", vectorBytes && vectorBytes->size() == 32);
         if (!vectorBytes || vectorBytes->size() != 32) throw runtime_error("vector public key");
@@ -543,25 +567,21 @@ int cmdSelftest(const vector<string>&) {
         auto vectorPrepared = prepare(vectorConfig);
         property("vector prepare", vectorPrepared.has_value());
         if (!vectorPrepared) throw runtime_error("vector prepare");
-        auto vectorResult = verify(*vectorPrepared, Kind::Human, vectorHuman, vectorNow);
-        check("vector human", vectorResult.reason, Reason::Ok);
-        property("vector human claims", vectorResult.claims &&
+        auto vectorResult = verify(*vectorPrepared, vectorToken, vectorNonce, vectorNow);
+        check("vector login", vectorResult.reason, Reason::Ok);
+        property("vector login claims", vectorResult.claims &&
                  vectorResult.claims->iss == vectorIssuer && vectorResult.claims->aud == vectorAudience &&
-                 vectorResult.claims->sub == "user-42" && vectorResult.claims->role == Role::Admin &&
+                 vectorResult.claims->sub == "user-42" &&
                  vectorResult.claims->iat == 1798000000 && vectorResult.claims->exp == 1798000060 &&
                  vectorResult.claims->email == "person@example.test" && vectorResult.claims->name == "Test Person" &&
                  vectorResult.claims->sid == "sess_1" && vectorResult.claims->jti == "once-1" &&
                  vectorResult.claims->auth_time == 1797999995);
-        vectorResult = verify(*vectorPrepared, Kind::Machine, vectorMachine, vectorNow);
-        check("vector machine", vectorResult.reason, Reason::Ok);
-        property("vector machine role", vectorResult.claims && vectorResult.claims->role == Role::Viewer);
-        auto vectorRefusal = [&](const string& name, Kind kind, const string& token, int64_t now, Reason want) {
-            auto r = verify(*vectorPrepared, kind, token, now);
+        auto vectorRefusal = [&](const string& name, string_view expected, int64_t now, Reason want) {
+            auto r = verify(*vectorPrepared, vectorToken, expected, now);
             check(name, r.claims ? Reason::InternalError : r.reason, want);
         };
-        vectorRefusal("vector human as machine", Kind::Machine, vectorHuman, vectorNow, Reason::BadHeader);
-        vectorRefusal("vector machine as human", Kind::Human, vectorMachine, vectorNow, Reason::BadHeader);
-        vectorRefusal("vector human expired", Kind::Human, vectorHuman, 1798000060 + 31, Reason::Expired);
+        vectorRefusal("vector wrong nonce", "different_nonce-0123456789", vectorNow, Reason::BadNonce);
+        vectorRefusal("vector expired", vectorNonce, 1798000060 + 31, Reason::Expired);
 
         struct TempDir {
             filesystem::path path;
