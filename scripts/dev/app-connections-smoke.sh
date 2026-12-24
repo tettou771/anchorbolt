@@ -21,7 +21,8 @@
 #   d. live view keeps 30 fps: also catches captures kept on a connection
 #      while the app's replies wait for a delayed ACK (~13 fps)
 #   c. the separate client is always answered within 1 s
-#   e. every click arrives
+#   e. every click arrives (each by its x; the last ones sent get up to
+#      5 s, as the app sees them after start's next poll), none refused
 #   h. a slower capture (90 ms, so live would want 3 calls at once): still
 #      at most 3 connections, the separate client still answered within 1 s
 #   i. captures of 6.5 s each, so start's slots stay busy longer than the
@@ -111,10 +112,11 @@ trap 'exit 130' INT TERM
 # read per call) sets the screenshot's ms instead. Each new connection's
 # first request goes to $APP_CONNS with its User-Agent (start's:
 # cpp-httplib) and tool; it also goes to $APP_HELD (an id, User-Agent, the
-# time), and so does its close (the id, the time).
+# time), and so does its close (the id, the time): when its worker sees it
+# end, or earlier, when a new connection of start's finds its FIN queued.
 cat > "$T/app/smokeapp" <<'EOF'
 #!/usr/bin/env -S python3 -I
-import base64, http.server, itertools, json, os, queue, threading, time
+import base64, http.server, itertools, json, os, queue, socket, threading, time
 WORKERS = 4       # TrussC tcMcpLimits.h: workers = 4
 KEEPALIVE = 5     # cpp-httplib's keep-alive timeout, s
 port = int(os.environ["TRUSSC_MCP_PORT"])
@@ -123,9 +125,22 @@ calls, conns, held = os.environ["APP_CALLS"], os.environ["APP_CONNS"], os.enviro
 lock = threading.Lock()
 ids = itertools.count()
 TOOLS = ("tc_get_health", "tc_get_screenshot", "tc_mouse_move", "tc_mouse_click", "tc_count")
+socks = {}       # start's open connections by id (under lock)
 def append(path, rec):
     with lock, open(path, "a") as f:
         f.write(json.dumps(rec) + "\n")
+def peer_closed(s):   # the peer's FIN is queued (a read would return EOF)
+    try:
+        d = socket.socket(fileno=os.dup(s.fileno()))   # nonblocking peek, owner untouched
+    except OSError:
+        return False
+    try:
+        d.setblocking(False)
+        return d.recv(1, socket.MSG_PEEK) == b""
+    except OSError:   # no data yet (BlockingIOError), or the socket is gone
+        return False
+    finally:
+        d.close()
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"   # keep-alive unless the client says close
     timeout = KEEPALIVE             # an idle connection closes after this
@@ -135,8 +150,11 @@ class H(http.server.BaseHTTPRequestHandler):
         self.first = True
     def finish(self):
         super().finish()
+        t = time.time()   # before it leaves socks: a later open finds it there or opens after t
+        with lock:
+            socks.pop(getattr(self, "id", None), None)
         if not self.first:
-            append(held, {"id": self.id, "close": time.time()})
+            append(held, {"id": self.id, "close": t})
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         m, p = req.get("method"), req.get("params", {})
@@ -144,8 +162,21 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.first:
             self.first = False
             self.id = next(ids)
-            append(conns, {"t": time.time(), "ua": self.headers.get("User-Agent", ""), "tool": name or m})
-            append(held, {"id": self.id, "ua": self.headers.get("User-Agent", ""), "open": time.time()})
+            ua = self.headers.get("User-Agent", "")
+            append(conns, {"t": time.time(), "ua": ua, "tool": name or m})
+            # start closes a connection before it opens another, but the
+            # worker that served it may not have read the FIN yet: one whose
+            # FIN is already queued here is closed as of now. Under the lock,
+            # so no worker closes a socket while it is looked at (one that
+            # left socks before has its close recorded before now).
+            with lock:
+                now = time.time()
+                ended = [j for j, s in socks.items() if peer_closed(s)]
+                if ua.startswith("cpp-httplib"):
+                    socks[self.id] = self.connection
+            append(held, {"id": self.id, "ua": ua, "open": now})
+            for j in ended:
+                append(held, {"id": j, "close": now})
         if m == "tools/list":
             res = {"tools": [{"name": n, "inputSchema": {"type": "object", "properties": {}}} for n in TOOLS]}
         elif name == "tc_get_health":
@@ -255,19 +286,23 @@ PY
 # it finds the capture's socket without a pid (or gone) and only start's
 # kept connection is counted. A connection counts from its first request
 # to its close at the app (not while it waits for a worker), so this never
-# counts more than start held.
+# counts more than start held. Its close is the earlier of: its worker saw
+# it end, or a new connection of start's found its FIN already queued (on
+# a busy host the worker can notice a few ms after start's next connection
+# began).
 cat > "$T/held.py" <<'PY'
 import json, sys
 path, a, b = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
-opened, ev = {}, []
+opened, closed = {}, {}
 for line in open(path):
     r = json.loads(line)
     if "open" in r:
         if r["ua"].startswith("cpp-httplib"):
             opened[r["id"]] = r["open"]
-    elif r["id"] in opened:
-        ev += [(opened.pop(r["id"]), 1), (r["close"], -1)]
-ev += [(t, 1) for t in opened.values()]   # still open
+    else:   # an id may have two closes (FIN seen, worker done): the earlier
+        closed[r["id"]] = min(r["close"], closed.get(r["id"], r["close"]))
+ev = [(t, 1) for t in opened.values()]   # a close sorts before an open at the same time
+ev += [(closed[i], -1) for i in opened if i in closed]
 ev.sort()
 n, at, last = 0, {}, a   # open now; seconds at each count; time counted up to
 for t, d in ev:
@@ -304,8 +339,13 @@ start_new_conns() {
         ((.tool == "tc_get_screenshot") == ($k == "shots")))] | length' "$T/conns.jsonl" 2>/dev/null || echo 0
 }
 
-input() {  # $1 = JSON body for /api/input/smoke
-    curl -s -o /dev/null --max-time 2 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/input/smoke"
+input() {  # $1 = JSON body for /api/input/smoke; prints the HTTP status
+    curl -s -o /dev/null -w '%{http_code}' --max-time 2 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/input/smoke"
+}
+# Clicks in $1 (lines "<x> <status>") that have not reached the app.
+clicks_missing() {
+    comm -23 <(awk '{print $1}' "$1" | sort -u) \
+        <(jq -r 'select(.tool == "tc_mouse_click") | .args.x' "$T/calls.jsonl" 2>/dev/null | sort -u) | wc -l
 }
 cmd() {  # $1 = JSON body for /api/command/smoke; prints the reply
     curl -s --max-time 30 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/command/smoke"
@@ -343,7 +383,8 @@ grep -q 'quality [0-9]*, 30 fps): room' "$T/start.log" || echo "  (the ladder ne
 ( i=0; while :; do
     i=$((i + 1))
     input "{\"tool\":\"tc_mouse_move\",\"args\":{\"x\":$((i % 1000)),\"y\":10}}"
-    [ $((i % 20)) = 0 ] && input "{\"tool\":\"tc_mouse_click\",\"args\":{\"x\":$i,\"y\":20,\"button\":0}}" && echo "$i" >> "$T/clicks.sent"
+    # A click: its x (unique) and the server's HTTP status (202 = queued).
+    [ $((i % 20)) = 0 ] && echo "$i $(input "{\"tool\":\"tc_mouse_click\",\"args\":{\"x\":$i,\"y\":20,\"button\":0}}")" >> "$T/clicks.sent"
     sleep 0.05
   done ) >/dev/null 2>&1 &
 INPUT=$!; BG_PIDS+=("$INPUT")
@@ -378,10 +419,20 @@ check "b. health and input reuse their connections: new ones under 1 a second ($
 check "c. the other client always answered within 1 s ($(jq -c . "$T/probe.json"))" \
     eval '[ "$(jq .fails "$T/probe.json")" = 0 ] && [ "$(jq .max_ms "$T/probe.json")" -lt 1000 ] && [ "$(jq .n "$T/probe.json")" -ge 30 ]'
 check "d. live kept 30 fps ($FPS at the stream)" python3 -c "import sys; sys.exit(0 if $FPS >= 24 else 1)"
-sleep 1
-SENT=$(wc -l < "$T/clicks.sent" 2>/dev/null || echo 0)
-GOT=$(grep -c tc_mouse_click "$T/calls.jsonl" 2>/dev/null || echo 0)
-check "e. every click arrived ($GOT of $SENT)" eval '[ "$SENT" -gt 10 ] && [ "$GOT" = "$SENT" ]'
+# The server answers a click once it is queued; start fetches it on its
+# next poll, so the app sees it a little later (up to ~0.5 s here, more on
+# a busy host). Take the clicks sent so far and wait for each of them, by
+# its x, until 5 s have passed: by then the server has expired anything
+# undelivered (kInputExpireSec) and start drops input older than 3 s
+# (kInputStaleSec), so a click still missing is lost, not late. A click
+# the server refused (not 202) is lost too.
+cp "$T/clicks.sent" "$T/clicks.e" 2>/dev/null || : > "$T/clicks.e"
+SENT=$(wc -l < "$T/clicks.e")
+REFUSED=$(awk '$2 != 202' "$T/clicks.e" | wc -l)
+E_UNTIL=$((SECONDS + 5))
+while MISSING=$(clicks_missing "$T/clicks.e"); [ "$MISSING" -gt 0 ] && [ $SECONDS -lt $E_UNTIL ]; do sleep 0.1; done
+check "e. every click arrived ($((SENT - MISSING)) of $SENT, $REFUSED refused)" \
+    eval '[ "$SENT" -gt 10 ] && [ "$MISSING" = 0 ] && [ "$REFUSED" = 0 ]'
 
 log "a slow capture (90 ms: live would want 3 at once), 10 s"
 echo 90 > "$T/appdelay"
