@@ -17,8 +17,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 
 using namespace std;
 using namespace tc;
@@ -498,6 +500,45 @@ Stored ensureOperatorId(const string& dataDir, const string& name, string& id) {
     });
 }
 
+Stored repairOperatorIds(const string& dataDir, vector<OperatorIdChange>& changed) {
+    changed.clear();
+    // Retry a concurrent roster change without drawing under the lock or
+    // overwriting another writer's work. No attempt writes a partial batch.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        Json before;
+        if (loadRegistryEx(operatorsPath(dataDir), before) != Reg::Ok) return Stored::Ok;
+        map<string, size_t> counts;
+        for (auto& op : before)
+            if (op.is_object()) ++counts[jsafe::str(op, "id")];
+        set<string> used;
+        for (auto& [id, count] : counts) used.insert(id);
+        map<string, string> replacements;
+        vector<OperatorIdChange> pending;
+        for (auto& [name, op] : before.items()) {
+            if (!op.is_object()) continue;
+            string id = jsafe::str(op, "id");
+            // An empty id is given one when first needed (ensureOperatorId).
+            if (id.empty() || (id.find_first_not_of('0') != string::npos && counts[id] == 1)) continue;
+            string fresh;
+            do { fresh = secret::mint().substr(0, 16); }
+            while (fresh.find_first_not_of('0') == string::npos || !used.insert(fresh).second);
+            replacements[name] = fresh;
+            pending.push_back({name, id});
+        }
+        if (pending.empty()) return Stored::Ok;
+        bool retry = false;
+        Stored saved = changeOperators(dataDir, [&](Json& ops) {
+            if (ops != before) { retry = true; return false; }
+            for (auto& [name, id] : replacements) ops[name]["id"] = id;
+            return true;
+        });
+        if (retry) continue;
+        if (saved == Stored::Ok) changed = std::move(pending);
+        return saved == Stored::NotFound ? Stored::Ok : saved;
+    }
+    return Stored::Busy;
+}
+
 string plainName(const string& s) {
     constexpr size_t kMaxChars = 64;
     string out;
@@ -919,6 +960,13 @@ int cmdToken(const vector<string>& args) {
         string err;
         dataDir = datadir::resolveDataDir(dataDir, &err);
         if (dataDir.empty()) { cerr << err << endl; return 1; }
+    }
+
+    if (Stored how = oauth::repairIdentifiers(dataDir).status; how != Stored::Ok) {
+        cerr << "anchorbolt-server token: cannot save identifier repairs"
+             << (how == Stored::Busy ? " (a registry lock is held by another command)" : "")
+             << " - command stopped, try again" << endl;
+        return 1;
     }
 
     // token renew <operator-name> — re-mint keeping role + scope.

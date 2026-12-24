@@ -78,13 +78,6 @@ using namespace std;
 using namespace tc;
 namespace fs = std::filesystem;
 
-// Redemption draws the credential before consuming the code. These overloads
-// store that already drawn token; the ordinary callers mint inside Token.cpp.
-namespace token {
-string mintAgent(const string& dataDir, const string& appId, const string& tok);
-string mintSession(const string& dataDir, const string& name, const string& tok);
-}
-
 namespace {
 
 // HTTP worker threads: a fixed default sized for a small box instead of
@@ -6112,6 +6105,18 @@ int cmdServe(const vector<string>& args) {
     }
     g_agents.dataDir = dataDir;
 
+    migrateDataDir(dataDir);            // legacy flat layout -> config/state/apps
+    if (oauth::repairIdentifiers(dataDir.string()).status != Stored::Ok) {
+        cerr << "anchorbolt-server serve: cannot save identifier repairs; not starting" << endl;
+        return 1;
+    }
+    {
+        error_code ec;                  // fresh dir: start in the new layout
+        fs::create_directories(dataDir / "config", ec);
+        fs::create_directories(dataDir / "state", ec);
+        fs::create_directories(dataDir / "apps", ec);
+    }
+
     g_cookieNames = httpauth::cookieNamesFor(opt.publicUrl);
     g_publicUrlSet = !opt.publicUrl.empty();
     httplib::Server svr;
@@ -6129,13 +6134,6 @@ int cmdServe(const vector<string>& args) {
     // Bring known apps back so the wall survives a restart: registry first
     // (last-seen + health + thumbnail), then every token-holding app (so a
     // provisioned-but-quiet app still shows, matching the settings Apps list).
-    migrateDataDir(dataDir);            // legacy flat layout -> config/state/apps
-    {
-        error_code ec;                  // fresh dir: start in the new layout
-        fs::create_directories(dataDir / "config", ec);
-        fs::create_directories(dataDir / "state", ec);
-        fs::create_directories(dataDir / "apps", ec);
-    }
     hours::preload();   // the zone database, before any lookup under a lock
     // What a crash in the middle of a registry flush left behind.
     fileutil::removeStaleTemps(appsRegistryPath(dataDir));

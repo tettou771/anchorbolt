@@ -1681,6 +1681,8 @@ code they already have. The pieces, in `server/src/OAuth.{h,cpp}`:
   holds while it is missing, but only with `serve --require-auth`: without that,
   a missing `operators.json` is open mode, where `/mcp` lets everyone in and
   looks at no token.
+  At start, operator ids that are all zero or shared by two operators are
+  regenerated, and the AI-client grants tied to the old id are removed.
 - **Limits per operator.** 8 codes not used yet and 32 connected AI clients; the
   oldest code, or the client unused for the longest, makes room for a new one.
 - **An error goes back to the client's redirect URI** only when that is on

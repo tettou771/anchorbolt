@@ -414,9 +414,11 @@ bool condemned(const string& id) {
 // Load, change, save, under the lock that serve and the CLI share. `change`
 // returns true when there is something to write. Anything but Ok = nothing was
 // stored, and the caller hands out nothing. With `wait` false it gives up at
-// once when the lock is taken.
+// once when the lock is taken. Startup identifier repair skips housekeeping
+// so unrelated grants and clients stay as they were.
 template <class F>
-Stored update(const string& dataDir, F change, const string& keepClient = "", bool wait = true) {
+Stored update(const string& dataDir, F change, const string& keepClient = "", bool wait = true,
+              bool housekeeping = true) {
     error_code ec;
     fs::create_directories(fs::path(dataDir) / "state", ec);
     RegistryLock lock(g_gate, lockPath(dataDir), wait);
@@ -435,7 +437,7 @@ Stored update(const string& dataDir, F change, const string& keepClient = "", bo
     Notes notes;
     for (auto& [id, why] : ending) eraseGrant(reg, id, why, notes);
     bool changed = change(reg) || !notes.empty();
-    changed = prune(dataDir, reg, keepClient) || changed;
+    if (housekeeping) changed = prune(dataDir, reg, keepClient) || changed;
     if (changed && !fileutil::writeOwnerOnly(registryPath(dataDir), reg.dump(2) + "\n", true)) {
         logError("anchorbolt") << "cannot write " << registryPath(dataDir).string();
         return Stored::Failed;
@@ -1353,6 +1355,60 @@ void handleRevoke(const httplib::Request& req, httplib::Response& res, const htt
 } // namespace
 
 namespace oauth {
+
+IdentifierRepair repairIdentifiers(const string& dataDir) {
+    IdentifierRepair result;
+    vector<token::OperatorIdChange> changed;
+    result.status = token::repairOperatorIds(dataDir, changed);
+    if (result.status != Stored::Ok) return result;
+    result.operatorsRegenerated = changed.size();
+    set<string> oldIds;
+    for (auto& op : changed)
+        if (!op.oldId.empty()) oldIds.insert(op.oldId);
+    {
+        lock_guard<mutex> memory(g_mutex);
+        for (auto it = g_codes.begin(); it != g_codes.end();) {
+            if (oldIds.count(it->second.operatorId)) it = g_codes.erase(it);
+            else ++it;
+        }
+    }
+    auto allZero = [](const string& id) {
+        return !id.empty() && id.find_first_not_of('0') == string::npos;
+    };
+    map<string, size_t> removedById;
+    size_t invalidRemoved = 0, removed = 0;
+    Notes notes;
+    Json before;
+    // A missing file loads as empty. Do not create it, or overwrite a file
+    // that cannot be read. Ordinary expiry/pruning belongs to tidy(), not here.
+    if (loadRegistry(dataDir, before) && !before["grants"].empty()) {
+        result.status = update(dataDir, [&](Json& reg) {
+            vector<string> ending;
+            for (auto& [id, grant] : reg["grants"].items()) {
+                string owner = jsafe::str(grant, "operatorId");
+                bool invalid = allZero(id) || allZero(jsafe::str(grant, "refreshKey"));
+                if (!invalid && !oldIds.count(owner)) continue;
+                ending.push_back(id);
+                if (oldIds.count(owner)) ++removedById[owner];
+                if (invalid) ++invalidRemoved;
+            }
+            for (auto& id : ending) eraseGrant(reg, id, "invalid identifier", notes);
+            removed = ending.size();
+            return !ending.empty();
+        }, "", true, false);
+    }
+    if (result.status == Stored::Ok) {
+        result.grantsRemoved = removed;
+        logNotes(notes);
+        for (size_t i = 0; i < invalidRemoved; ++i)
+            logNotice("anchorbolt") << "client grant removed: invalid identifier";
+    }
+    for (auto& op : changed)
+        logNotice("anchorbolt") << "operator '" << token::plainText(op.name)
+            << "': id regenerated; " << (result.status == Stored::Ok ? removedById[op.oldId] : 0)
+            << " client grant(s) removed";
+    return result;
+}
 
 string requestScheme(const httplib::Request& req) {
     string proto = req.get_header_value("X-Forwarded-Proto");
