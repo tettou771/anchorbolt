@@ -90,8 +90,30 @@ scripts/dev/real-app-smoke.sh /c/path/to/anchorbolt.exe
 ```
 
 WSL is **not** the Windows target: the apps must be native Windows binaries.
-The script has been run on Linux only so far; macOS and Windows runs are
-untested.
+Runs so far: Linux (private Xvfb, dpiScale 1) and macOS (built-in 2x
+display at 120 Hz); Windows is untested. On macOS, before health size was
+checked in points, 20 of 21 checks passed: the old check 1 expected
+1280x720 from `tc_get_health`, which reports 640x360 points. The other numbers
+from that run: fps about 120, thumbnails 512x288 (probe) and 512x341 (multi),
+the status image 160x90, window PNGs 960x640 and 720x480 (2x), all 20000
+burst lines intact with a largest health gap of 2.0 s, and a hang restart
+after 14.7 s.
+
+On Windows 11 (D3D11, dpiScale 1, Git Bash) the unchanged script passed
+21 of 21 on its first run: fps about 60, health 640x360, thumbnail and status
+image sizes as expected, all 20000 burst lines intact including the 4000-byte
+and Japanese lines with a largest health gap of 3.0 s, the crash reported as
+code 0xC0000005, the apps built without warnings, and a hang restart after
+14.7 s (8 s to detect, 5 s for WM_CLOSE, 2 s pause).
+
+Other windows must not cover the test apps: on some desktops a fully covered
+window renders no frames and cannot be captured, so its screenshot and
+thumbnail checks fail. The apps place their windows at (40, 60), (40, 460)
+and (560, 460); keep terminals and other windows away from those areas.
+
+The crash check (13) crashes probeapp on purpose. On macOS each run leaves a
+crash report `~/Library/Logs/DiagnosticReports/probeapp-*.ips`; it is written
+outside the smoke's temp dir and cannot be redirected. Delete it if unwanted.
 
 `ANCHORBOLT_SERVER` overrides `server/bin/anchorbolt-server`. Set `PROBEAPP`
 and/or `MULTIWINAPP` to prebuilt executables to skip their builds; otherwise
@@ -117,9 +139,11 @@ KEEP=1 ONLY=1,7,18 PROBEAPP="$PWD/scripts/dev/apps/probeapp/bin/probeapp" \
   scripts/dev/real-app-smoke.sh /path/to/anchorbolt
 ```
 
-Check 1 requires exact 640×360 × reported `tc_list_windows.dpiScale` pixel
-dimensions (rounded), and numeric CPU time/percentage on all three platforms,
-including Windows. Check 3 requires JPEG SOF dimensions of exactly 160×90.
+Check 1 is four results (`ONLY=1` runs all): 1a PID and fps, 1b the health
+size, 1c RSS and toolLevel, 1d CPU time and percentage on all three platforms.
+`tc_get_health` reports the size in App coordinates (points: framebuffer
+pixels divided by dpiScale), so 1b expects 640×360 at any dpiScale; window
+screenshots (check 18) are pixels, points × dpiScale. Check 3 requires JPEG SOF dimensions of exactly 160×90.
 Checks 4 and 17 require two distinct JPEG thumbnails delivered over time;
 both dimensions must be ≤512 and match the window aspect within 2 px.
 
@@ -135,6 +159,12 @@ Check 14 invokes `app_call probe_exit {"code":7}` through fleet MCP with an
 independent approver, then requires a healthy new PID and a **server restart
 event** carrying exit code 7. Check 15 also requires a server watchdog restart
 event, in addition to local ticking, missed health and restart evidence.
+Restart deadlines come from the venue's constants: a hang or MCP stop must
+restart within watchdog (6) + poll interval (2) + health read timeout (2) +
+grace before a forced kill (SIGTERM or WM_CLOSE, 5) + respawn pause (2) + 5 s
+margin = 22 s; a crash or exit within poll interval (2) + health connect
+timeout (2) + respawn pause (2) + 6 s margin = 12 s (the venue looks at the
+child's exit between health polls).
 
 Checks 16, 18 and 19 print `tc_list_windows`, including `occluded`.
 Check 18 decodes both PNGs using stdlib zlib and PNG filters (8-bit RGB/RGBA,
@@ -146,6 +176,6 @@ the second window, resetting the frame/thumbnail baseline after each
 transition and requiring another advance. It cannot see whether the venue
 sent `window` internally.
 
-Expected last line on success: `ok: <N> passed` (21 including setup for a full
+Expected last line on success: `ok: <N> passed` (24 including setup for a full
 run). A failure ends with `FAILED: N of M` and exits 1. Elapsed time includes
 builds and cleanup. Missing prerequisites or invalid options exit 2.
