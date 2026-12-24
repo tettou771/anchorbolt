@@ -617,6 +617,26 @@ expect "mixed: the dashboard has both images" \
 expect "mixed: GET /api/image serves cam2" \
     "$(curl -s "$URL/api/image/skew/cam2" -o "$T/got.jpg" -w '%{http_code}'; echo " $(same "$T/m-cam2.jpg" "$T/got.jpg")")" '^200 same$'
 
+# A heartbeat that carries a remote desktop report inside its body (a row an
+# older venue build spooled): the server drops it at the top level and under
+# venue, so it is in neither /api/apps nor the history. An app of its own:
+# a new spool would reset skew's.
+RTOKEN=$("$SBIN" token agent new rdstrip --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+RDMS=$(($(date +%s%N) / 1000000))
+python3 -I "$WIRE" frames "$T/rd.bin" '{"proto":0,"version":"'$VER'","spool":"rdstrip","from":1,"sentAt":'$RDMS'}' \
+    '{"seq":1,"at":'$RDMS',"kind":"heartbeat","responding":true,"screenshots":true}' \
+    'json:{"remoteDesktop":[{"tool":"x","id":"111222333"}],"app":{"mark":"rd-strip"},"venue":{"remoteDesktop":[{"tool":"x","id":"444555666"}]}}'
+expect "heartbeat with a remote desktop report" \
+    "$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/rdstrip/records" -H "Authorization: Bearer $RTOKEN" \
+        -H "Content-Type: $FRAMES" --data-binary @"$T/rd.bin")" '"ok":true.* 200$'
+expect "remote desktop report not in /api/apps health" \
+    "$(curl -s "$URL/api/apps" | jq -c '.[] | select(.id == "rdstrip") | .health | [.app.mark, has("remoteDesktop"), (.venue | has("remoteDesktop"))]')" \
+    '^\["rd-strip",false,false\]$'
+expect "remote desktop report not in the history" \
+    "$(echo "$(curl -s "$URL/api/history/rdstrip" | jq -c '[.[] | select(.health.app.mark == "rd-strip")] | length')" \
+            "$(curl -s "$URL/api/history/rdstrip" | grep -c -e 111222333 -e 444555666)")" \
+    '^1 0$'
+
 # Thumbnail timing in /api/apps (app "pace", by hand, sentAt = at so the
 # server's own arrival time counts): thumbAgeSec after the first thumbnail,
 # thumbEverySec once two arrived; a duplicate frame (not stored again)
