@@ -9,6 +9,8 @@
 #   d. older apps without tc_list_windows still use the error's window IDs
 #   e. closing the remembered window restores plain calls and periodic thumbnails;
 #      the app stays healthy without restarting, one window-gone warning
+#   f. exits just after health relaunch within 2.8 s with the default watchdog;
+#      exit code 3 is still reported exactly once
 #
 #   scripts/dev/app-replies-smoke.sh <path to anchorbolt binary>
 #
@@ -100,6 +102,7 @@ import base64, http.server, json, os, threading, time
 case = os.environ["APP_CASE"]
 lock = threading.Lock()
 list_calls = 0
+health_calls = 0
 alert_sent = False
 with open(os.environ["APP_PIDFILE"], "w") as f:
     f.write(str(os.getpid()))
@@ -108,6 +111,8 @@ with open(os.environ["AB_CHILDREN"], "a") as f:
     f.write("%d %s\n" % (os.getpid(), subprocess.check_output(["ps", "-o", "lstart=", "-p", str(os.getpid())], env=dict(os.environ, LC_ALL="C")).decode().strip()))
 with open(os.environ["APP_PIDS"], "a") as f:
     f.write(str(os.getpid()) + "\n")
+with open(os.environ["APP_PIDS"]) as f:
+    run = len(f.readlines())
 
 def text(value):
     return {"content": [{"type": "text", "text": json.dumps(value)}]}
@@ -117,7 +122,7 @@ class H(http.server.BaseHTTPRequestHandler):
     timeout = 3
     def log_message(self, *args): pass
     def do_POST(self):
-        global list_calls, alert_sent
+        global list_calls, health_calls, alert_sent
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         method = req.get("method")
         params = req.get("params", {})
@@ -206,6 +211,18 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+        if case == "f" and name == "tc_get_health":
+            self.wfile.flush()
+            with lock:
+                health_calls += 1
+                exiting = health_calls == 2 and run <= 4
+            if exiting:
+                # The second reply leaves discovery out of the measured interval.
+                time.sleep(0.2)
+                code = 3 if run == 4 else 1
+                with open(os.environ["APP_PIDFILE"] + ".exit-" + str(os.getpid()), "w") as f:
+                    json.dump({"at": time.monotonic(), "code": code}, f)
+                os._exit(code)
 
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
@@ -217,10 +234,12 @@ export APP_SCRIPT=$T/app.py APP_MODE=$T/mode
 mode() { echo "$1" > "$T/mode.next"; mv "$T/mode.next" "$T/mode"; }
 start_case() {
     CASE=$1; shift
+    local watchdog=()
+    [ "$CASE" != f ] && watchdog=(--watchdog-timeout 3)
     mode good
     export APP_CASE=$CASE APP_PIDFILE=$T/$CASE.pid APP_PIDS=$T/$CASE.pids APP_REQUESTS=$T/$CASE.requests
     : > "$APP_REQUESTS"
-    "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" --watchdog-timeout 3 \
+    "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" "${watchdog[@]}" \
         --thumb-interval 0 --server "$URL" --token "$TOKEN" --log-dir "$T/logs-$CASE" "$@" \
         > "$T/start-$CASE.log" 2>&1 &
     START_PID=$!; ab_track_pid "$START_PID"
@@ -350,6 +369,55 @@ check "e. no further window-3 calls for 5 s" [ "$(nreq '.mode == "one" and .argu
 check "e. app stays healthy" healthy
 check "e. same app pid" unchanged
 check "e. window gone logged exactly once" [ "$(grep -Fc 'window 3 is gone; choosing again' "$T/start-e.log")" -eq 1 ]
+stop_start
+
+log "f. exit during the default 3 s poll sleep (three runs, then exit code 3)"
+start_case f
+# Old code sleeps almost 3 s after the reply, then makes a failed health poll
+# before noticing the exit: ~2.8 s left asleep + the 2 s restart pause > 2.8 s.
+if python3 -I - "$T/start-f.log" "$T/f.pid" <<'PY'
+import json, pathlib, re, sys, time
+
+log, pidfile = pathlib.Path(sys.argv[1]), sys.argv[2]
+def launches():
+    try:
+        return re.findall(r"app launched \(pid (\d+)\)", log.read_text())
+    except FileNotFoundError:
+        return []
+
+def exited(pid):
+    try:
+        return json.loads(pathlib.Path(pidfile + ".exit-" + pid).read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+def wait_for(check, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        value = check()
+        if value:
+            return value
+        time.sleep(0.01)
+    raise SystemExit("timed out waiting for the fake app's exit/relaunch")
+
+ok = True
+for repetition in range(1, 5):
+    wait_for(lambda: len(launches()) >= repetition, 10)
+    pid = launches()[repetition - 1]
+    event = wait_for(lambda: exited(pid), 12)
+    wait_for(lambda: len(launches()) > repetition, 10)
+    elapsed = time.monotonic() - event["at"]
+    code = 3 if repetition == 4 else 1
+    print(f"  run {repetition}, pid {pid}, exit {event['code']}: {elapsed:.3f} s to next launch", flush=True)
+    ok = ok and elapsed <= 2.8 and event["code"] == code
+sys.exit(0 if ok else 1)
+PY
+then result PASS "f. every exit relaunched within 2.8 s"
+else result FAIL "f. every exit relaunched within 2.8 s"
+fi
+check "f. exit code 3 reported exactly once" [ "$(grep -Fc 'app exited (code 3)' "$T/start-f.log")" -eq 1 ]
+check "f. exactly four exit reports" [ "$(grep -Fc 'app exited (code ' "$T/start-f.log")" -eq 4 ]
+check "f. no health poll miss for an exited app" bash -c '! grep -q "health poll miss" "$1"' _ "$T/start-f.log"
 stop_start
 
 echo

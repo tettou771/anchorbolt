@@ -299,8 +299,8 @@ static_assert(kStopWarnAfter < kStopWaitEndSession && kStopWarnAfter < kStopWait
 constexpr int kSessionEndCloseMs = 2000;
 
 // Is the operating system going down right now? The reason to stop with, or
-// kStopUnknown when it is not. Asked once when the app has exited and when a
-// stop came without a reason, never per poll.
+// kStopUnknown when it is not. Asked when the app has exited, before respawn,
+// and when a stop came without a reason, never per poll.
 //   Windows: GetSystemMetrics(SM_SHUTTINGDOWN), which is set for this session
 //            at sign-out as well as at shutdown: "session ending". Not after
 //            a session end we saw cancelled (until the next query).
@@ -6408,8 +6408,8 @@ bool lockSupervisor(const fs::path& lockFile, string& holder, bool noDisk) {
 }
 
 // --- child process control (platform layer) -----------------------------------
-// Proc + spawnApp / pollExit / terminateApp / closeProc. The supervision loop
-// only sees these five names; everything OS-specific lives here.
+// Proc + spawnApp / appExited / pollExit / terminateApp / closeProc.
+// Everything OS-specific lives here.
 //
 // With an empty log file the app gets TRUSSC_LOG_FILE="" (no log file). A
 // non-empty mcpToken is set as TRUSSC_MCP_TOKEN (--mcp-token). If the
@@ -6538,6 +6538,11 @@ Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* captur
         }).detach();
     }
     return p;
+}
+
+// Observe only: pollExit owns the exit status and reporting.
+bool appExited(const Proc& p) {
+    return WaitForSingleObject(p.process, 0) == WAIT_OBJECT_0;
 }
 
 // Exited? Fills `how` for the event log; giveUp = unrecoverable, stop retrying.
@@ -6810,6 +6815,12 @@ Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* captur
         }
     }
     return Proc{pid};
+}
+
+// Leave the child waitable for pollExit.
+bool appExited(const Proc& p) {
+    siginfo_t info{};
+    return waitid(P_PID, p.pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == p.pid;
 }
 
 // Exited? Fills `how` for the event log; giveUp = exec failure (bad path) —
@@ -7396,14 +7407,17 @@ int cmdStart(const vector<string>& args) {
         }
     };
     // Keep draining during restart/fork/reboot waits too. The same cadence
-    // gate serves these waits and the app's main poll loop.
-    auto waitWithInbox = [&](double sec) {
+    // gate serves these waits and the app's main poll loop. A given `wake`
+    // is checked each step and ends the wait early: true when it did.
+    auto waitWithInbox = [&](double sec, const function<bool()>& wake = {}) {
         auto until = chrono::steady_clock::now() + chrono::duration<double>(sec);
         while (!g_stop && chrono::steady_clock::now() < until) {
             pollInbox();
+            if (wake && wake()) return true;
             sleepChecked(min(0.1, chrono::duration<double>(until - chrono::steady_clock::now()).count()));
         }
         if (!g_stop) pollInbox();
+        return !g_stop && wake && wake();
     };
     while (!g_stop) {
         pollInbox();
@@ -7532,7 +7546,13 @@ int cmdStart(const vector<string>& args) {
                 break;
             }
 
-            waitWithInbox(opt.pollSec());
+            // An exit goes straight to the exit handling above, unless a remote
+            // reboot or restart is pending: those run as before, so an app that
+            // keeps exiting within the interval cannot hold them off. Observe
+            // only while the child is owned: pollExit reaps it.
+            if (waitWithInbox(opt.pollSec(), [&] { return appExited(proc); }) &&
+                !g_rebootRequested && !g_restartRequested)
+                continue;
             if (g_stop) break;
 
             // Day changed? Prune old logs once per day.
@@ -7735,6 +7755,7 @@ int cmdStart(const vector<string>& args) {
                 pollLink.close();
             } else {
                 pollLink.close();
+                if (appExited(proc)) continue;
                 auto now = chrono::steady_clock::now();
                 if (healthy && opt.watchdogTimeoutSec > 0) {
                     int silentSec = (int)chrono::duration_cast<chrono::seconds>(now - lastOkAt).count();
@@ -7876,6 +7897,8 @@ int cmdStart(const vector<string>& args) {
         logNotice("anchorbolt") << "restarting app (#" << restarts << ") in 2s";
         eventLog("restarting app (#" + to_string(restarts) + ")");
         waitWithInbox(2);
+        if (!g_stop)
+            if (StopReason r = systemGoingDown(); r != kStopUnknown) requestStop(r);
         // Fire only if we are actually going to respawn — if g_stop arrived
         // during the pause (OS shutdown killed the app first), this was never
         // an incident and only the "stop" event goes out.
