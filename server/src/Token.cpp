@@ -17,9 +17,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
-#include <random>
+#include <set>
 
 using namespace std;
 using namespace tc;
@@ -315,15 +316,18 @@ optional<string> resolveAgent(const string& dataDir, const string& tok) {
     return nullopt;
 }
 
-string mintAgent(const string& dataDir, const string& appId) {
+string mintAgent(const string& dataDir, const string& appId, const string& tok) {
     lock_guard<mutex> writeLock(g_appsWriteMutex);
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return "";
-    string tok = mintToken("tc-");
     apps[appId]["token"] = sha::sha256Hex(tok);
     if (!saveApps(dataDir, apps)) return "";
     return tok;
+}
+
+string mintAgent(const string& dataDir, const string& appId) {
+    return mintAgent(dataDir, appId, mintToken("tc-"));
 }
 
 bool revokeAgent(const string& dataDir, const string& appId) {
@@ -487,12 +491,52 @@ RegistryLock::Gate& operatorsGate() {
 fs::path operatorsLockPath(const string& dataDir) { return fs::path(dataDir) / "operators.lock"; }
 
 Stored ensureOperatorId(const string& dataDir, const string& name, string& id) {
+    string freshId = secret::mint().substr(0, 16);
     return changeOperators(dataDir, [&](Json& ops) {
         if (!ops.contains(name) || !ops[name].is_object()) return false;
         id = jsafe::str(ops[name], "id");
-        if (id.empty()) ops[name]["id"] = id = secret::mint().substr(0, 16);
+        if (id.empty()) ops[name]["id"] = id = freshId;
         return true;
     });
+}
+
+Stored repairOperatorIds(const string& dataDir, vector<OperatorIdChange>& changed) {
+    changed.clear();
+    // Retry a concurrent roster change without drawing under the lock or
+    // overwriting another writer's work. No attempt writes a partial batch.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        Json before;
+        if (loadRegistryEx(operatorsPath(dataDir), before) != Reg::Ok) return Stored::Ok;
+        map<string, size_t> counts;
+        for (auto& op : before)
+            if (op.is_object()) ++counts[jsafe::str(op, "id")];
+        set<string> used;
+        for (auto& [id, count] : counts) used.insert(id);
+        map<string, string> replacements;
+        vector<OperatorIdChange> pending;
+        for (auto& [name, op] : before.items()) {
+            if (!op.is_object()) continue;
+            string id = jsafe::str(op, "id");
+            // An empty id is given one when first needed (ensureOperatorId).
+            if (id.empty() || (id.find_first_not_of('0') != string::npos && counts[id] == 1)) continue;
+            string fresh;
+            do { fresh = secret::mint().substr(0, 16); }
+            while (fresh.find_first_not_of('0') == string::npos || !used.insert(fresh).second);
+            replacements[name] = fresh;
+            pending.push_back({name, id});
+        }
+        if (pending.empty()) return Stored::Ok;
+        bool retry = false;
+        Stored saved = changeOperators(dataDir, [&](Json& ops) {
+            if (ops != before) { retry = true; return false; }
+            for (auto& [name, id] : replacements) ops[name]["id"] = id;
+            return true;
+        });
+        if (retry) continue;
+        if (saved == Stored::Ok) changed = std::move(pending);
+        return saved == Stored::NotFound ? Stored::Ok : saved;
+    }
+    return Stored::Busy;
 }
 
 string plainName(const string& s) {
@@ -625,8 +669,9 @@ string mintOperator(const string& dataDir, const string& name,
     if (how) *how = Stored::NotFound;
     if (!validRole(role)) return "";
     string tok = mintToken("op-");
+    string id = secret::mint().substr(0, 16);
     Stored r = changeOperators(dataDir, [&](Json& ops) {
-        Json entry = {{"id", secret::mint().substr(0, 16)},
+        Json entry = {{"id", id},
                       {"role", role},
                       {"hash", sha::sha256Hex(tok)},
                       {"created", getTimestampString("%Y-%m-%d")}};
@@ -799,7 +844,7 @@ Json scheduledHours(const string& dataDir) {
 
 // --- sessions ---
 
-string mintSession(const string& dataDir, const string& name) {
+string mintSession(const string& dataDir, const string& name, const string& tok) {
     Json sessions = loadRegistry(sessionsPath(dataDir));
     int64_t now = (int64_t)time(nullptr);
     // Drop expired sessions while the file is open anyway.
@@ -808,12 +853,15 @@ string mintSession(const string& dataDir, const string& name) {
         if (exp != 0 && now >= exp) it = sessions.erase(it);
         else ++it;
     }
-    string tok = mintToken("os-");
     sessions[sha::sha256Hex(tok)] = {{"name", name},
                                      {"created", getTimestampString("%Y-%m-%dT%H:%M:%S")},
                                      {"expires", now + kSessionTtlSec}};
     if (!saveRegistry(dataDir, sessionsPath(dataDir), sessions)) return "";
     return tok;
+}
+
+string mintSession(const string& dataDir, const string& name) {
+    return mintSession(dataDir, name, mintToken("os-"));
 }
 
 bool revokeSession(const string& dataDir, const string& tok) {
@@ -846,11 +894,10 @@ string mintCode(const string& dataDir, const string& kind,
     Json codes = loadRegistry(codesPath(dataDir));
     int64_t now = (int64_t)time(nullptr);
     pruneCodes(codes, now);
-    random_device rd;
     string code;
     do {
         char buf[8];
-        snprintf(buf, sizeof(buf), "%06u", (unsigned)(rd() % 1000000u));
+        snprintf(buf, sizeof(buf), "%06u", (unsigned)osrandom::uniform(1000000));
         code = buf;
     } while (codes.contains(code));
     codes[code] = {{"kind", kind}, {"subject", subject}, {"expires", now + ttlSec}};
@@ -913,6 +960,13 @@ int cmdToken(const vector<string>& args) {
         string err;
         dataDir = datadir::resolveDataDir(dataDir, &err);
         if (dataDir.empty()) { cerr << err << endl; return 1; }
+    }
+
+    if (Stored how = oauth::repairIdentifiers(dataDir).status; how != Stored::Ok) {
+        cerr << "anchorbolt-server token: cannot save identifier repairs"
+             << (how == Stored::Busy ? " (a registry lock is held by another command)" : "")
+             << " - command stopped, try again" << endl;
+        return 1;
     }
 
     // token renew <operator-name> — re-mint keeping role + scope.

@@ -1630,8 +1630,9 @@ cannot reach it either way. By default it takes requests from any process on
 the same machine.
 
 `start --mcp-token` (config `"mcpToken": true`, off by default) gives the app
-a random `TRUSSC_MCP_TOKEN` (32 bytes from the OS CSPRNG, as hex) on each
-launch. TrussC apps built with this variable's support (TrussC #1991 and
+a random `TRUSSC_MCP_TOKEN` (32 bytes directly from the OS CSPRNG via
+`osrandom`, as hex) on each launch. If the source is unavailable, `start`
+stops without launching the app. TrussC apps built with this variable's support (TrussC #1991 and
 later) then require `Authorization: Bearer <token>` on every `POST /mcp`, and
 `start` sends it on every request it makes. The token is never logged.
 
@@ -1789,6 +1790,8 @@ code they already have. The pieces, in `server/src/OAuth.{h,cpp}`:
   holds while it is missing, but only with `serve --require-auth`: without that,
   a missing `operators.json` is open mode, where `/mcp` lets everyone in and
   looks at no token.
+  At start, operator ids that are all zero or shared by two operators are
+  regenerated, and the AI-client grants tied to the old id are removed.
 - **Limits per operator.** 8 codes not used yet and 32 connected AI clients; the
   oldest code, or the client unused for the longest, makes room for a new one.
 - **An error goes back to the client's redirect URI** only when that is on
@@ -2063,10 +2066,13 @@ stop it.
   app is never expected to run).
 - Operator and up set it from a dashboard session, scope-checked like a
   description: `POST /api/app/scheduled-hours {app, scheduledHours}`, with
-  `null` to clear it. 200 `ok`; 400 with a one-line reason (`unknown time
-  zone`, `mon to: invalid time "25:00" (HH:MM, 00:00 to 24:00)`, an unknown
+  `null` to clear it. 200 `ok`; 400 with a one-line reason (`unknown time zone`,
+  `this build cannot use named time zones (no time-zone database; scheduled hours are unavailable)`,
+  `mon to: invalid time "25:00" (HH:MM, 00:00 to 24:00)`, an unknown
   key, ...);
   403 for viewers and share links; 404 for an app out of scope or unknown.
+  Builds without a time-zone database (currently macOS builds with Apple
+  clang's libc++) cannot use scheduled hours.
   The server stores it with all seven days. Every change is an app event
   `hours`: `scheduled hours changed by <name>` / `scheduled hours cleared by
   <name>`.

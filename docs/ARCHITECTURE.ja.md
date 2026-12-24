@@ -435,7 +435,7 @@ Linux では、process に system の `libmbedcrypto.so`（Mbed TLS 2.28、ffmpe
 
 `start` はアプリ自身の MCP サーバーを通してアプリと話します（ヘルスの poll、`tools/list` の確認、ステータスとアラート、サムネイル、ライブビュー、中継された `call`／`list_tools`）。このサーバーは 127.0.0.1 だけで待ち受けるので、どちらにしても他のマシンからは届きません。デフォルトでは、同じマシンのどのプロセスからのリクエストも受け付けます。
 
-`start --mcp-token`（設定では `"mcpToken": true`。デフォルトはオフ）は、アプリを起動するたびにランダムな `TRUSSC_MCP_TOKEN`（OS の CSPRNG から 32 バイト、hex）を渡します。この変数に対応した TrussC（TrussC #1991 以降）でビルドしたアプリは、すべての `POST /mcp` に `Authorization: Bearer <token>` を求め、`start` は自分が送るすべてのリクエストにそれを付けます。token の値はログに出しません。
+`start --mcp-token`（設定では `"mcpToken": true`。デフォルトはオフ）は、アプリを起動するたびにランダムな `TRUSSC_MCP_TOKEN`（`osrandom` 経由で OS の CSPRNG から直接取得する 32 バイト、hex。取得に失敗した場合はアプリを起動せず終了）を渡します。この変数に対応した TrussC（TrussC #1991 以降）でビルドしたアプリは、すべての `POST /mcp` に `Authorization: Bearer <token>` を求め、`start` は自分が送るすべてのリクエストにそれを付けます。token の値はログに出しません。
 
 **できること、できないこと。** 防げるのは、同じマシン上の*別の OS ユーザー*のプロセスです。`start` と同じユーザーで動くプロセスは token を読めます（アプリの環境変数や token ファイルから）。だからそれに対しては何も足しません。venue の PC を複数の OS ユーザーで共有しているとき、または信用できない別のユーザーでほかのソフトが動いているときにオンにします。ユーザーが1人だけのキオスクでは、意味のある違いはありません。#1991 より前の TrussC でビルドしたアプリはこの変数を無視します。そのときオプションは害はありませんが、守りにもなりません。
 
@@ -497,7 +497,7 @@ claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
 - **終わった物**は、このファイルを次に書き換えるときか、`serve` が動いている間は30秒以内に、また `serve` の起動時に消します。終わった物がなければ、何も書きません。時計が戻されて先になりすぎた時刻は、今発行する token と同じ所まで縮めます。
 - **access token** は接続ごとに128個までです。それを超えると、最初に発行した物から消え、持っていた側は refresh します。
 - **access token は `/mcp` でしか使えません**：クッキーでも、ログインでも、ダッシュボードの API でも使えません。だから、AI クライアントが自分の呼び出しを承認することはできません。
-- **オペレーターに従います。** リクエストのたびに、オペレーターの今のロールとスコープを使い、許可した範囲を超えません。オペレーターを失効させると、その人の AI クライアントも使えなくなり、同じ名前で新しく作ったオペレーターには引き継がれません（`operators.json` の `id` はそのためにあります）。`token operator new` で置き換えたときも同じです。トークンの再発行（`token renew`）では、そのまま残ります。`operators.json` が読めない間は、OAuth のトークンをすべて拒否しますが、消すことはしません。ファイルがない間も同じですが、それは `serve --require-auth` のときだけです。付けていなければ、`operators.json` がない状態はオープンモードで、`/mcp` はトークンを見ずに全員を通します。
+- **オペレーターに従います。** リクエストのたびに、オペレーターの今のロールとスコープを使い、許可した範囲を超えません。オペレーターを失効させると、その人の AI クライアントも使えなくなり、同じ名前で新しく作ったオペレーターには引き継がれません（`operators.json` の `id` はそのためにあります）。`token operator new` で置き換えたときも同じです。トークンの再発行（`token renew`）では、そのまま残ります。`operators.json` が読めない間は、OAuth のトークンをすべて拒否しますが、消すことはしません。ファイルがない間も同じですが、それは `serve --require-auth` のときだけです。付けていなければ、`operators.json` がない状態はオープンモードで、`/mcp` はトークンを見ずに全員を通します。起動時に、すべて 0 の `id` と、2 人のオペレーターで同じ `id` は作り直し、古い `id` に結びついていた AI クライアントの接続は削除します。
 - **オペレーターごとの上限。** まだ使っていない code は8個、つながっている AI クライアントは32個までです。超えると、いちばん古い code、いちばん長く使われていないクライアントから消えます。
 - **エラーをクライアントの redirect URI に返す**のは、それがループバックのときか、本人がサインインしているときだけです。それ以外ではページに表示します：ウェブサイトは誰でも登録できるので、このサーバーへのリンクがそこへ飛ばすことがあってはなりません。
 - **registry が使用中のとき。** `state/oauth.json` は `state/oauth.lock` を取って書き換えます。1.5秒以内に取れなければ `503` を返し、クライアントが後でやり直します。サーバーが知らないクライアントには、token endpoint が `invalid_client` を返し、クライアントは登録し直します。
@@ -601,7 +601,7 @@ Alerts if the app is offline during these hours. AnchorBolt does not start or st
   ```
 
   `tz` は server が読める IANA の zone 名です。時刻はその zone の時計の `HH:MM`（2桁ずつ）で、`from` は 00:00 から 23:59、`to` は 00:00 から 24:00 です。`from` は含み、`to` は含みません。`to` が `from` より後ならその日のうちに終わり、前なら次の日の `to` に終わり（月曜 22:00 から 05:00 なら火曜の朝まで）、同じならちょうど 24 時間です。`to` の `00:00` は `24:00`（始まった日の終わり）として保存します。範囲は始まる曜日のものです。隣の曜日の範囲と接しても重なってもかまいません。書いていない曜日は無しです。全部の曜日が無しの週も正しい値です（そのアプリは動いている予定が無い）。
-- 書き換えられるのは dashboard の session の operator 以上で、scope の検査は description と同じです：`POST /api/app/scheduled-hours {app, scheduledHours}`、`null` で消します。200 `ok`。400 は1行の理由付き（`unknown time zone`、`mon to: invalid time "25:00" (HH:MM, 00:00 to 24:00)`、知らない key など）。viewer と share link は 403、scope 外か知らないアプリは 404 です。server は7つの曜日を全部入れた形で保存します。変更はすべてアプリの event `hours` になります：`scheduled hours changed by <name>` / `scheduled hours cleared by <name>`。
+- 書き換えられるのは dashboard の session の operator 以上で、scope の検査は description と同じです：`POST /api/app/scheduled-hours {app, scheduledHours}`、`null` で消します。200 `ok`。400 は1行の理由付き（`unknown time zone`、`this build cannot use named time zones (no time-zone database; scheduled hours are unavailable)`、`mon to: invalid time "25:00" (HH:MM, 00:00 to 24:00)`、知らない key など）。viewer と share link は 403、scope 外か知らないアプリは 404 です。time-zone database のないビルド（現在は Apple clang の libc++ を使う macOS ビルド）では scheduled hours を使えません。server は7つの曜日を全部入れた形で保存します。変更はすべてアプリの event `hours` になります：`scheduled hours changed by <name>` / `scheduled hours cleared by <name>`。
 - どの role も `GET /api/apps` でアプリごとに読めます：`scheduledHours`（未設定なら無し）、`hours`（`unset` / `in` / `out`）、`hoursUntil`（`in` のとき、今を含む範囲の終わり。そこまでに始まる範囲があれば、その終わりまで続けます。それが丸1週間続く、つまり終わらない hours なら無し）、`nextFrom`（`out` で、どこかの曜日に範囲があるとき、次の開始）。どちらも `{unix, day, time, today}` の形です（`day` と `time` はその zone のもの、`today` はそこでまだ今日かどうか。`24:00` の終わりは次の日の `00:00` になります）、そしてアプリが offline の間だけ `offlineSince`（最後の記録の unix 秒）と `offlineCause`（その 15 秒前より後に clean stop があれば `stop`、無ければ `noStop`）。offline のアプリは、hours が `out` でなければ alert です。
 - fleet MCP の `list_apps` は `hours`（`out` なら `nextFrom` も）を返します。MCP からは変えられません。
 - hours が変えるのは、offline をどれだけ大きく知らせるかだけです（通知を参照）。

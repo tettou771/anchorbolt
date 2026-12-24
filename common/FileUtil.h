@@ -1,14 +1,21 @@
 #pragma once
 
+#include "OsRandom.h"
+
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
-#include <random>
+#include <functional>
+#include <limits>
 #include <string>
 #ifdef _WIN32
 #include <chrono>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
 #include <thread>
 #else
 #include <fcntl.h>
@@ -17,6 +24,11 @@
 #endif
 
 namespace fileutil {
+
+namespace detail {
+// Test-only override for deterministic temp-name collisions, on this thread.
+inline thread_local std::function<std::uint32_t()> tempNameForTest;
+}
 
 // Rename a finished temp file over the target. On Windows a file that someone
 // has open cannot be replaced, so that is tried again for half a second:
@@ -65,35 +77,49 @@ inline int createForDirOwner(const std::filesystem::path& p, int flags) {
 inline bool writeTemp(const std::filesystem::path& target, const std::string& data, bool sync,
                       std::filesystem::path& tmp, bool dirOwner = false) {
     namespace fs = std::filesystem;
-    static thread_local std::mt19937_64 rng{std::random_device{}()};
     std::error_code ec;
-    tmp = target;
-    tmp += ".tmp" + std::to_string(rng() % 100000000ULL);
+    int fd = -1;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        std::uint32_t n;
+        try {
+            if (detail::tempNameForTest) n = detail::tempNameForTest();
+            else if (!osrandom::uniform(100000000, n)) return false;
+        } catch (...) { return false; }
+        tmp = target;
+        tmp += ".tmp" + std::to_string(n);
 #ifdef _WIN32
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
-        out.write(data.data(), (std::streamsize)data.size());
-        out.flush();
-        if (!out) { out.close(); fs::remove(tmp, ec); return false; }
-    }
-    (void)sync;
-    (void)dirOwner;
+        fd = ::_wopen(tmp.c_str(), _O_CREAT | _O_EXCL | _O_BINARY | _O_WRONLY,
+                      _S_IREAD | _S_IWRITE);
 #else
-    int fd = dirOwner ? createForDirOwner(tmp, O_WRONLY)
+        fd = dirOwner ? createForDirOwner(tmp, O_WRONLY)
                       : ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+#endif
+        if (fd >= 0) break;
+        if (errno != EEXIST) return false;
+    }
     if (fd < 0) return false;
     size_t done = 0;
     bool ok = true;
     while (done < data.size()) {
+#ifdef _WIN32
+        int n = ::_write(fd, data.data() + done,
+                         (unsigned)(std::min)(data.size() - done, (std::size_t)(std::numeric_limits<int>::max)()));
+#else
         ssize_t n = ::write(fd, data.data() + done, data.size() - done);
-        if (n < 0) { ok = false; break; }
+#endif
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { ok = false; break; }
         done += (size_t)n;
     }
+#ifdef _WIN32
+    if (ok && sync && ::_commit(fd) != 0) ok = false;
+    if (::_close(fd) != 0) ok = false;
+    (void)dirOwner;
+#else
     if (ok && sync && ::fsync(fd) != 0) ok = false;
     if (::close(fd) != 0) ok = false;
-    if (!ok) { fs::remove(tmp, ec); return false; }
 #endif
+    if (!ok) { fs::remove(tmp, ec); return false; }
     return true;
 }
 

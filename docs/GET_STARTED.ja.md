@@ -20,6 +20,14 @@
 
 以降、`myApp` はあなたの TrussC アプリを指します——プロジェクトディレクトリ、`.app` バンドル、あるいは素のバイナリのいずれでも構いません。
 
+> **macOS。** バイナリは app bundle です。
+> `venue/bin/anchorbolt.app/Contents/MacOS/anchorbolt` と
+> `server/bin/anchorbolt-server.app/Contents/MacOS/anchorbolt-server` を実行してください。
+> ユーザーごとの state とログは `~/Library/Logs/anchorbolt` に置かれます。macOS では
+> `XDG_STATE_HOME` は使いません。`reboot` と `autostart` は未対応です（venue は
+> `caps.reboot` を false として報告し、reboot を拒否します）。Apple の libc++ に
+> time-zone database がないため、macOS ビルドでは scheduled hours も使えません。
+
 ---
 
 ## 1. ローカルで試す（30秒）

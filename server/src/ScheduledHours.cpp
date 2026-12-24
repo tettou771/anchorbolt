@@ -12,8 +12,9 @@ using namespace tc;
 // later). libc++ (macOS) has no time zone database in its default build yet
 // (it says so with _LIBCPP_HAS_NO_TIME_ZONE_DATABASE, or
 // _LIBCPP_HAS_TIME_ZONE_DATABASE 0 in newer versions, and keeps
-// __cpp_lib_chrono below 201907 until it is complete); there every zone
-// counts as unknown, so hours cannot be saved and stored ones are unset.
+// __cpp_lib_chrono below 201907 until it is complete); hours cannot be saved
+// there and stored ones are unset. Allow an override to test that build path.
+#ifndef AB_HAVE_TZDB
 #if defined(_LIBCPP_VERSION)
 #  if defined(_LIBCPP_HAS_NO_TIME_ZONE_DATABASE)
 #    define AB_HAVE_TZDB 0
@@ -27,10 +28,16 @@ using namespace tc;
 #else
 #  define AB_HAVE_TZDB 1
 #endif
+#endif
 
 namespace hours {
 
 namespace {
+
+#if !AB_HAVE_TZDB
+const char* const kNoZones =
+    "this build cannot use named time zones (no time-zone database; scheduled hours are unavailable)";
+#endif
 
 #if AB_HAVE_TZDB
 // Day keys by weekday::c_encoding() (0 = Sunday).
@@ -74,15 +81,6 @@ const chrono::time_zone* findZone(const string& name) {
     }
 }
 #endif
-
-bool zoneLoads(const string& name) {
-#if AB_HAVE_TZDB
-    return findZone(name) != nullptr;
-#else
-    (void)name;
-    return false;
-#endif
-}
 
 #if AB_HAVE_TZDB
 // One day's range out of a normalised week, as minutes from the local
@@ -167,7 +165,11 @@ string validate(const Json& in, Json& out) {
         normWeek[d] = Json{{"from", formatTime(from)}, {"to", formatTime(to)}};
     }
     // The zone last: a malformed week is reported even with a wrong zone.
-    if (!zoneLoads(tz)) return "unknown time zone";
+#if AB_HAVE_TZDB
+    if (!findZone(tz)) return "unknown time zone";
+#else
+    return kNoZones;
+#endif
     out = Json{{"tz", tz}, {"week", normWeek}};
     return "";
 }
@@ -178,9 +180,15 @@ State stateAt(const Json& stored, chrono::system_clock::time_point t) {
     Json norm;
     string err = validate(stored, norm);
     if (!err.empty()) {
+#if AB_HAVE_TZDB
         s.problem = err == "unknown time zone"
                         ? "time zone '" + stored.value("tz", string()) + "' does not load here"
                         : err;
+#else
+        s.problem = err == kNoZones
+                        ? "this build cannot use named time zones (no time-zone database; stored hours are treated as unset)"
+                        : err;
+#endif
         return s;
     }
 #if AB_HAVE_TZDB
@@ -265,6 +273,8 @@ const char* kindName(Kind k) {
 Json momentJson(const Moment& m) {
     return Json{{"unix", m.unixSec}, {"day", m.day}, {"time", m.time}, {"today", m.today}};
 }
+
+bool zonesAvailable() { return AB_HAVE_TZDB != 0; }
 
 void preload() {
 #if AB_HAVE_TZDB
@@ -361,6 +371,8 @@ PassOut decide(const PassIn& p) {
 
 namespace {
 
+constexpr int kZoneChecks = 61;  // Checks compiled out without a time-zone database; verified below.
+
 struct Check {
     int checks = 0, fails = 0;
     void expect(bool ok, const string& what, const string& got = "") {
@@ -399,18 +411,21 @@ int cmdSelftest(const vector<string>& args) {
         return 2;
     }
     Check c;
+    int skipped = 0;
     auto rejects = [&](const string& what, const Json& in, const string& want = "") {
         Json out;
         string err = validate(in, out);
         c.expect(!err.empty() && (want.empty() || err == want), "rejects " + what,
                  err.empty() ? "accepted" : err);
     };
+#if AB_HAVE_TZDB
     auto accepts = [&](const string& what, const Json& in) {
         Json out;
         string err = validate(in, out);
         c.expect(err.empty(), "accepts " + what, err);
         return out;
     };
+#endif
     auto day = [](const char* from, const char* to) { return Json{{"from", from}, {"to", to}}; };
     auto withDay = [&](const char* key, Json v) {
         return Json{{"tz", "Asia/Tokyo"}, {"week", Json{{key, v}}}};
@@ -423,7 +438,19 @@ int cmdSelftest(const vector<string>& args) {
     rejects("a missing tz", Json{{"week", Json::object()}});
     rejects("a tz that is not a string", Json{{"tz", 9}, {"week", Json::object()}});
     rejects("an unknown zone", Json{{"tz", "Nowhere/City"}, {"week", Json::object()}},
+#if AB_HAVE_TZDB
             "unknown time zone");
+#else
+            kNoZones);
+    rejects("UTC without a zone database", Json{{"tz", "UTC"}, {"week", Json::object()}},
+            "this build cannot use named time zones (no time-zone database; scheduled hours are unavailable)");
+    rejects("a malformed week before the unavailable zone", Json{{"tz", "UTC"}, {"week", Json::array()}},
+            "week must be an object");
+    c.expect(!zonesAvailable(), "named time zones are unavailable");
+    string state = describe(stateAt(Json{{"tz", "UTC"}, {"week", Json::object()}}, {}));
+    c.expect(state == "unset problem: this build cannot use named time zones (no time-zone database; stored hours are treated as unset)",
+             "stored hours without a zone database are unset", state);
+#endif
     rejects("a missing week", Json{{"tz", "UTC"}});
     rejects("a week that is not an object", Json{{"tz", "UTC"}, {"week", Json::array()}});
     rejects("an unknown day key", withDay("mo", day("09:00", "10:00")));
@@ -443,7 +470,8 @@ int cmdSelftest(const vector<string>& args) {
     rejects("to 24:01", withDay("mon", day("09:00", "24:01")));
     rejects("to 24:30", withDay("mon", day("09:00", "24:30")),
             "mon to: invalid time \"24:30\" (HH:MM, 00:00 to 24:00)");
-#if AB_HAVE_TZDB   // without a zone database every zone is unknown
+#if AB_HAVE_TZDB
+    const int before = c.checks;
     {
         Json out = accepts("missing days", withDay("tue", day("09:05", "19:30")));
         bool seven = out.contains("week") && out["week"].size() == 7;
@@ -625,8 +653,11 @@ int cmdSelftest(const vector<string>& args) {
         at("six whole days: until the gap (Thursday 00:00)", Json{{"tz", "Asia/Tokyo"}, {"week", sixDays}},
            utc(2026, 12, 28, 3, 0), inUntil(unixOf(utc(2026, 12, 30, 15, 0)), "thu", "00:00", false));
     }
+    const int zoneChecks = c.checks - before;
+    c.expect(zoneChecks == kZoneChecks, "the zone cases number kZoneChecks (keep the SKIP count true)",
+             to_string(zoneChecks));
 #else
-    cout << "hours-selftest: no time zone database in this build; zone cases skipped" << endl;
+    skipped += kZoneChecks;
 #endif
 
     // --- the offline watcher's decision (decide), its state table
@@ -904,6 +935,8 @@ int cmdSelftest(const vector<string>& args) {
 
     }
 
+    if (skipped)
+        cout << "SKIP " << skipped << " time-zone checks: this build has no time-zone database" << endl;
     if (c.fails) {
         cerr << "hours-selftest: " << c.fails << " of " << c.checks << " checks failed" << endl;
         return 1;

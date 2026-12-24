@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Scheduled hours smoke test (Linux): a fleet server (`anchorbolt-server
+# Scheduled hours smoke test (Linux/macOS): a fleet server (`anchorbolt-server
 # serve`) and a venue (`anchorbolt start`) with a tiny fake app, a local
 # webhook catcher as the notify sink. Checks:
 #   a. POST /api/app/scheduled-hours: viewer refused (403), operator out of
@@ -51,8 +51,10 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
-# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+# server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
@@ -62,11 +64,28 @@ for t in python3 curl jq; do
 done
 export LC_ALL=C
 
+# Capability detection must not save hours or create an event.
+HOURS_SELFTEST=$("$SBIN" hours-selftest) || {
+    echo "FAIL hours-selftest: $HOURS_SELFTEST" >&2
+    exit 1
+}
+TZ_AVAILABLE=1
+if grep -qE '^SKIP [0-9]+ time-zone checks: this build has no time-zone database$' <<< "$HOURS_SELFTEST"; then
+    if [ "$(ab_os)" = linux ]; then
+        echo "FAIL scheduled hours: Linux build has no time-zone database" >&2
+        exit 1
+    fi
+    TZ_AVAILABLE=0
+fi
+
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT MCP_PORT HOOK_PORT
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-hours.XXXXXX")
-T=$(cd "$T" && pwd)                   # the app and the venue need absolute paths
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-hours.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 # start looks for remote desktop tools under this (empty) root (a test hook),
 # so a remote desktop tool installed on this machine is never run.
@@ -81,12 +100,14 @@ SERVE_PID=
 START_PID=
 HOOK_PID=
 FAILS=0
+SKIPS=0
 RESULTS=()
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 result() {  # $1 = PASS/FAIL, $2 = text
     RESULTS+=("$1 $2"); log "$1 $2"
     [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    [ "$1" = SKIP ] && SKIPS=$((SKIPS + 1))
     return 0
 }
 check() {  # $1 = text, rest = command
@@ -97,15 +118,14 @@ check() {  # $1 = text, rest = command
 app_pid() { cat "$T/app.pid" 2>/dev/null; }
 
 cleanup() {
-    [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
-    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
-    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
-    [ -n "$HOOK_PID" ] && kill -9 "$HOOK_PID" 2>/dev/null
-    wait 2>/dev/null
+    ab_cleanup_children || return 1
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # The app: answers tc_get_health and tc_get_screenshot (a tiny fake JPEG,
 # so serve keeps thumbnails: c9 rebuilds the app from them).
@@ -114,6 +134,9 @@ cat > "$T/app/smokeapp" <<'EOF'
 import base64, http.server, json, os, time
 port = int(os.environ["TRUSSC_MCP_PORT"])
 open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
+import subprocess
+with open(os.environ["AB_CHILDREN"], "a") as f:
+    f.write("%d %s\n" % (os.getpid(), subprocess.check_output(["ps", "-o", "lstart=", "-p", str(os.getpid())], env=dict(os.environ, LC_ALL="C")).decode().strip()))
 t0 = time.time()
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -159,20 +182,20 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 EOF
 touch "$T/notify.jsonl"
 python3 -I "$T/hook.py" "$HOOK_PORT" "$T/notify.jsonl" &
-HOOK_PID=$!
+HOOK_PID=$!; ab_track_pid "$HOOK_PID"
 
 start_serve() {
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --remote-desktop-links off \
         --offline-after "$OFFLINE_AFTER" >> "$T/serve.log" 2>&1 &
-    SERVE_PID=$!
+    SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     for _ in $(seq 50); do
-        curl -s -o /dev/null "$URL/" && return 0
+        curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
     echo "serve did not come up; see $T/serve.log" >&2
     exit 1
 }
-stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
+stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
 # Restart serve and wait for the watcher's first pass (its log line: /api/apps
 # shows the restored state before it already). The app is offline whenever
 # this is called, so /api/apps shows it offline from the start.
@@ -194,20 +217,20 @@ restart_serve() {
 start_venue() {
     "$BIN" start -p "$T/app/smokeapp" --server "$URL" --token "$TOKEN" \
         --watchdog-timeout 3 --thumb-interval 2 --port "$MCP_PORT" --log-dir "$VLOG" >> "$T/start.log" 2>&1 &
-    START_PID=$!
+    START_PID=$!; ab_track_pid "$START_PID"
 }
 stop_venue_clean() {   # SIGTERM: the venue sends its 'stop' event first
     kill -TERM "$START_PID" 2>/dev/null
-    wait "$START_PID" 2>/dev/null
+    ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null
     START_PID=
-    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
+    local a; a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null
     rm -f "$T/app.pid"
 }
 kill_venue_hard() {    # no stop event: a power cut as far as serve can tell
     kill -9 "$START_PID" 2>/dev/null
-    wait "$START_PID" 2>/dev/null
+    ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null
     START_PID=
-    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
+    local a; a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null
     rm -f "$T/app.pid"
 }
 
@@ -223,7 +246,7 @@ set_hours() {  # $1 = scheduledHours JSON (or null), as operator opa
     local c; c=$(post_hours "$JAR_OP" "$(jq -nc --argjson h "$1" '{app:"smoke",scheduledHours:$h}')")
     [ "$c" = 200 ] || { log "set_hours: HTTP $c $(cat "$T/post.out")"; return 1; }
 }
-app_json() { curl -s -b "$JAR_VW" "$URL/api/apps" | jq -c '.[] | select(.id=="smoke")'; }
+app_json() { curl -s --max-time 2 -b "$JAR_VW" "$URL/api/apps" | jq -c '.[] | select(.id=="smoke")'; }
 wait_app() {  # $1 = jq condition over the app; up to 40 s
     for _ in $(seq 80); do
         [ "$(app_json | jq -r "$1" 2>/dev/null)" = true ] && return 0
@@ -246,9 +269,9 @@ ON_RE='"event":"online"'
 H=$(date -u +%H); H=$((10#$H)); OFF=$((12 - H)); [ $OFF -gt 12 ] && OFF=$((OFF - 24))
 if [ $OFF = 0 ]; then ZONE=Etc/GMT; elif [ $OFF -gt 0 ]; then ZONE=Etc/GMT-$OFF; else ZONE=Etc/GMT+$((-OFF)); fi
 TODAY=$(TZ=$ZONE date +%a | tr 'A-Z' 'a-z')
-TOMORROW=$(TZ=$ZONE date -d tomorrow +%a | tr 'A-Z' 'a-z')
-YESTERDAY=$(TZ=$ZONE date -d yesterday +%a | tr 'A-Z' 'a-z')
-TOMORROW0=$(TZ=$ZONE date -d 'tomorrow 00:00' +%s)
+TOMORROW=$(TZ=$ZONE ab_date weekday tomorrow | tr 'A-Z' 'a-z')
+YESTERDAY=$(TZ=$ZONE ab_date weekday yesterday | tr 'A-Z' 'a-z')
+TOMORROW0=$(TZ=$ZONE ab_date local-epoch tomorrow 00:00)
 IN=$(jq -nc --arg z "$ZONE" --arg d "$TODAY" '{tz:$z, week:{($d):{from:"00:00",to:"24:00"}}}')
 OUT=$(jq -nc --arg z "$ZONE" --arg d "$TOMORROW" '{tz:$z, week:{($d):{from:"00:00",to:"24:00"}}}')
 
@@ -272,8 +295,12 @@ log "a. saving: roles, scope, validation, events"
 BODY_IN=$(jq -nc --argjson h "$IN" '{app:"smoke",scheduledHours:$h}')
 check "a. viewer -> 403" [ "$(post_hours "$JAR_VW" "$BODY_IN")" = 403 ]
 check "a. operator out of scope -> 404" [ "$(post_hours "$JAR_SC" "$BODY_IN")" = 404 ]
+# The known-app check comes after validation: a build without a time-zone
+# database rejects $IN first (400), so it asks with null (clear) instead.
+UNKNOWN_HOURS=$IN
+[ "$TZ_AVAILABLE" = 1 ] || UNKNOWN_HOURS=null
 check "a. unknown app -> 404" \
-    [ "$(post_hours "$JAR_OP" "$(jq -nc --argjson h "$IN" '{app:"nosuch",scheduledHours:$h}')")" = 404 ]
+    [ "$(post_hours "$JAR_OP" "$(jq -nc --argjson h "$UNKNOWN_HOURS" '{app:"nosuch",scheduledHours:$h}')")" = 404 ]
 check "a. operator token in the cookie by hand (no session) -> 401" \
     [ "$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: abtoken=$OP" -X POST -H 'Content-Type: application/json' -d "$BODY_IN" "$URL/api/app/scheduled-hours")" = 401 ]
 bad() {  # $1 = text, $2 = scheduledHours JSON, $3 = expected reply text ("" = any)
@@ -284,16 +311,27 @@ bad() {  # $1 = text, $2 = scheduledHours JSON, $3 = expected reply text ("" = a
         result FAIL "a. $1 -> $c $(cat "$T/post.out")"
     fi
 }
+# Authorization has been checked without any successful save. A 400 must
+# leave both stored hours and the full event list untouched below.
+NO_TZ_REASON='this build cannot use named time zones (no time-zone database; scheduled hours are unavailable)'
+if [ "$TZ_AVAILABLE" = 1 ]; then
 bad "unknown time zone" '{"tz":"Nowhere/City","week":{}}' "unknown time zone"
-bad "from 24:00" '{"tz":"UTC","week":{"mon":{"from":"24:00","to":"02:00"}}}' ""
+else
+    bad "valid UTC week without a time-zone database" '{"tz":"UTC","week":{"mon":{"from":"09:00","to":"10:00"}}}' "$NO_TZ_REASON"
+    result SKIP "a. unknown named zone: no time-zone database in this build"
+fi
+bad "from 24:00" '{"tz":"UTC","week":{"mon":{"from":"24:00","to":"02:00"}}}' 'mon from: invalid time "24:00" (a start is 00:00 to 23:59)'
 bad "to 25:00" '{"tz":"UTC","week":{"mon":{"from":"09:00","to":"25:00"}}}' 'mon to: invalid time "25:00" (HH:MM, 00:00 to 24:00)'
-bad "from 9:05" '{"tz":"UTC","week":{"mon":{"from":"9:05","to":"10:00"}}}' ""
-bad "unknown key" '{"tz":"UTC","week":{},"closed":[]}' ""
-bad "unknown day key" '{"tz":"UTC","week":{"monday":null}}' ""
-bad "unknown key in a day" '{"tz":"UTC","week":{"mon":{"from":"09:00","to":"10:00","x":1}}}' ""
+bad "from 9:05" '{"tz":"UTC","week":{"mon":{"from":"9:05","to":"10:00"}}}' 'mon from: invalid time "9:05" (HH:MM, 00:00 to 23:59)'
+bad "unknown key" '{"tz":"UTC","week":{},"closed":[]}' 'unknown key '"'"'closed'"'"' in scheduledHours'
+bad "unknown day key" '{"tz":"UTC","week":{"monday":null}}' 'unknown day '"'"'monday'"'"' (use mon tue wed thu fri sat sun)'
+bad "unknown key in a day" '{"tz":"UTC","week":{"mon":{"from":"09:00","to":"10:00","x":1}}}' 'unknown key '"'"'x'"'"' in mon'
 check "a. no scheduledHours key -> 400" [ "$(post_hours "$JAR_OP" '{"app":"smoke"}')" = 400 ]
-events() { curl -s -b "$JAR_OP" "$URL/api/alert/smoke" | jq -c "[.alerts[] | select(.event == \"hours\") | .text]"; }
+events() { curl -s -b "$JAR_OP" "$URL/api/alert/smoke" | jq -c '[.alerts[] | select(.event == "hours") | .text]'; }
+check "a. rejected requests saved no scheduledHours" \
+    eval '[ "$(app_json | jq -r '\''has("scheduledHours")'\'')" = false ] && { [ ! -e "$DATA/config/apps.json" ] || jq -e '\''.smoke.scheduledHours == null'\'' "$DATA/config/apps.json" >/dev/null; }'
 check "a. nothing saved, no event yet" [ "$(events)" = '[]' ]
+if [ "$TZ_AVAILABLE" = 1 ]; then
 check "a. operator saves -> 200" set_hours "$IN"
 set_hours "$IN"     # the same again: no event
 check "a. one event naming who (none for an unchanged save)" [ "$(events)" = '["scheduled hours changed by opa"]' ]
@@ -301,10 +339,15 @@ check "a. stored normalised in config/apps.json" \
     [ "$(jq -c '.smoke.scheduledHours.week | keys | length' "$DATA/config/apps.json")" = 7 ]
 check "a. null clears -> event" eval 'set_hours null && [ "$(events)" = "[\"scheduled hours changed by opa\",\"scheduled hours cleared by opa\"]" ]'
 
+else
+    result SKIP "a. save, unchanged save, normalisation and clear events: no time-zone database in this build"
+fi
+
 log "b. /api/apps fields"
 A=$(app_json)
 check "b. unset: hours unset, no scheduledHours / hoursUntil / nextFrom / offline fields" \
     [ "$(jq -c '[.hours, has("scheduledHours"), has("hoursUntil"), has("nextFrom"), has("offlineSince"), has("offlineCause")]' <<<"$A")" = '["unset",false,false,false,false,false]' ]
+if [ "$TZ_AVAILABLE" = 1 ]; then
 set_hours "$IN"
 A=$(app_json)
 check "b. in: hours in until tomorrow 00:00, all seven days stored" \
@@ -314,7 +357,7 @@ check "b. to 00:00 is stored as 24:00" \
     [ "$(app_json | jq -c --arg d "$TODAY" '.scheduledHours.week[$d]')" = '{"from":"00:00","to":"24:00"}' ]
 # Across midnight: yesterday 23:00 until two hours from now (today).
 TO=$(printf '%02d:00' $(( 10#$(TZ=$ZONE date +%H) + 2 )))
-TO_UNIX=$(TZ=$ZONE date -d "today $TO" +%s)
+TO_UNIX=$(TZ=$ZONE ab_date local-epoch today "$TO")
 set_hours "$(jq -nc --arg z "$ZONE" --arg d "$YESTERDAY" --arg t "$TO" '{tz:$z, week:{($d):{from:"23:00",to:$t}}}')"
 A=$(app_json)
 check "b. across midnight: saved, read back, in until today $TO (yesterday's range)" \
@@ -331,6 +374,11 @@ ML=$(curl -s -H "Authorization: Bearer $OP" -X POST -H 'Content-Type: applicatio
      jq -r '.result.content[0].text' | jq -c '.[] | select(.id=="smoke") | .hours')
 check "b. list_apps carries hours" [ "$ML" = '"out"' ]
 
+else
+    result SKIP "b. in/out hours, midnight range, nextFrom, normalisation and list_apps: no time-zone database in this build"
+fi
+
+if [ "$TZ_AVAILABLE" = 1 ]; then
 log "c0. serve down longer than --offline-after while the venue runs: nothing"
 set_hours "$IN"
 : > "$T/notify.jsonl"
@@ -359,7 +407,7 @@ log "c0b. venue gone while serve is down: shown offline after the grace, with th
 stop_serve
 kill_venue_hard
 sleep $((OFFLINE_AFTER * 2))
-T0=$(date +%s%3N)
+T0=$(ab_date now ms)
 start_serve
 login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
 # Times (ms since the start) when /api/apps first shows it offline and when the
@@ -369,7 +417,7 @@ END=$(( $(date +%s) + 25 ))
 while [ "$(date +%s)" -lt "$END" ] && { [ -z "$T_SHOWN" ] || [ -z "$T_NOTE" ]; }; do
     A=$(app_json)
     NOTE=$(notified "$OFF_RE")
-    EL=$(( $(date +%s%3N) - T0 ))
+    EL=$(( $(ab_date now ms) - T0 ))
     [ -n "$FIRSTAGE" ] || FIRSTAGE=$(jq -r '.ageSec | floor' <<<"$A")
     [ -z "$T_SHOWN" ] && [ "$(jq -r .offline <<<"$A")" = true ] && T_SHOWN=$EL
     [ -z "$T_NOTE" ] && [ "$NOTE" -gt 0 ] && T_NOTE=$EL
@@ -398,6 +446,12 @@ check "c1. /api/apps: offline, offlineCause stop, offlineSince a few seconds bac
 start_venue
 check "c1. online notification after the announced offline" wait_notified "$ON_RE" 40
 
+else
+    result SKIP "c0. restart while venue runs during scheduled hours: no time-zone database in this build"
+    result SKIP "c0b. grace and offline notification during scheduled hours: no time-zone database in this build"
+    result SKIP "c1. clean stop and return during scheduled hours: no time-zone database in this build"
+fi
+
 log "c2. unset, offline after a clean stop: quiet, also across a serve restart; then set to in: announced"
 set_hours null
 wait_app '.offline | not'
@@ -413,6 +467,7 @@ sleep 2
 check "c2. serve restarted, venue back: no notification at all" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
 check "c2. its return logged as quiet" \
     grep -q "smoke online again after an offline that was not announced; not notifying" "$T/serve.log"
+if [ "$TZ_AVAILABLE" = 1 ]; then
 stop_venue_clean
 wait_app '.offline'
 set_hours "$IN"
@@ -420,6 +475,10 @@ check "c2. hours set to in while offline -> announced on the next pass" \
     wait_notified "$OFF_RE.*offline during scheduled hours: nothing heard" 25
 start_venue
 check "c2. online notification after it" wait_notified "$ON_RE" 40
+
+else
+    result SKIP "c2. set hours to in while offline and announce return: no time-zone database in this build"
+fi
 
 log "c3. unset, offline without a stop: announced as before"
 set_hours null
@@ -431,6 +490,7 @@ check "c3. offline notification with the old text" \
 start_venue
 check "c3. online notification" wait_notified "$ON_RE" 40
 
+if [ "$TZ_AVAILABLE" = 1 ]; then
 log "c4. out of hours: offline without a stop is quiet; clearing the hours announces it"
 set_hours "$OUT"
 wait_app '.offline | not'
@@ -460,7 +520,7 @@ check "c5. no notification at all" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
 # Hours today from the minute after next until 24:00 (in the zone).
 hours_from_soon() {
     START_AT=$(( ($(date +%s) / 60 + 2) * 60 ))
-    FROM=$(TZ=$ZONE date -d "@$START_AT" +%H:%M)
+    FROM=$(TZ=$ZONE ab_date epoch "@$START_AT" +%H:%M)
     set_hours "$(jq -nc --arg z "$ZONE" --arg d "$TODAY" --arg f "$FROM" '{tz:$z, week:{($d):{from:$f,to:"24:00"}}}')"
 }
 
@@ -473,11 +533,21 @@ hours_from_soon
 check "c6. before the start: out, nextFrom today at $FROM" \
     [ "$(app_json | jq -c '[.hours, .nextFrom.time, .nextFrom.today, .nextFrom.unix]')" = "[\"out\",\"$FROM\",true,$START_AT]" ]
 log "  waiting for $FROM ($(( START_AT - $(date +%s) )) s)"
-while [ "$(date +%s)" -lt "$START_AT" ]; do
-    [ "$(notified "$OFF_RE")" = 0 ] || break
-    sleep 1
+# Retain a sample completed strictly before START_AT. Never read the
+# notification file for this assertion after the boundary has passed.
+BEFORE_NOTE= BEFORE_AT=0
+while :; do
+    SAMPLE_NOTE=$(notified "$OFF_RE")
+    SAMPLE_AT=$(ab_date now ms)
+    [ "$SAMPLE_AT" -lt "$((START_AT * 1000))" ] || break
+    BEFORE_NOTE=$SAMPLE_NOTE; BEFORE_AT=$SAMPLE_AT
+    [ "$BEFORE_NOTE" = 0 ] || break
+    [ "$BEFORE_AT" -lt "$((START_AT * 1000 - 1000))" ] || break
+    sleep 0.1
 done
-check "c6. nothing announced before the start" [ "$(notified "$OFF_RE")" = 0 ]
+check "c6. nothing announced before the start (sample in the final second)" \
+    eval '[ "$BEFORE_NOTE" = 0 ] && [ "$BEFORE_AT" -ge "$((START_AT * 1000 - 1000))" ] && [ "$BEFORE_AT" -lt "$((START_AT * 1000))" ]'
+while [ "$(date +%s)" -lt "$START_AT" ]; do sleep 0.1; done
 check "c6. offline at the start of scheduled hours -> announced" \
     wait_notified "$OFF_RE.*offline at the start of scheduled hours: nothing heard from the venue for" 25
 check "c6. /api/apps: in until tomorrow 00:00" \
@@ -515,6 +585,14 @@ check "c8. not announced again after the restart" [ "$(notified "$OFF_RE")" = 1 
 start_venue
 check "c8. online notification after it (the flag survived the restart)" wait_notified "$ON_RE" 40
 
+else
+    result SKIP "c4. out-of-hours stop and clearing hours: no time-zone database in this build"
+    result SKIP "c5. offline and return outside hours: no time-zone database in this build"
+    result SKIP "c6. scheduled hours begin across restart: no time-zone database in this build"
+    result SKIP "c7. server down when scheduled hours begin: no time-zone database in this build"
+    result SKIP "c8. in-hours notification persists across restart: no time-zone database in this build"
+fi
+
 log "c9. registry lost while serve is down (venue gone too): no page, no online"
 set_hours null
 wait_app '.offline | not'
@@ -536,9 +614,9 @@ check "c9. venue back: no online either" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
 echo
 echo "notifications of the last scenario:"; sed 's/^/  /' "$T/notify.jsonl"
 echo
-for r in "${RESULTS[@]}"; do echo "$r"; done
+for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "$r"; done
 if [ $FAILS -gt 0 ]; then
-    echo "FAILED: $FAILS check(s); serve log: $T/serve.log (KEEP=1 keeps the temp dir)"
+    echo "FAILED: $FAILS check(s), $SKIPS skipped; serve log: $T/serve.log (KEEP=1 keeps the temp dir)"
     exit 1
 fi
-echo "all ${#RESULTS[@]} checks passed"
+echo "$((${#RESULTS[@]} - SKIPS)) checks passed, $SKIPS skipped"

@@ -55,7 +55,6 @@ static const char* const kAppMcpHost = "127.0.0.1";
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <random>
 #include <set>
 #include <thread>
 
@@ -1651,11 +1650,7 @@ private:
 
 // A random spool identity (16 hex digits).
 string randomId() {
-    static const char* hex = "0123456789abcdef";
-    random_device rd;
-    string s;
-    for (int i = 0; i < 16; ++i) s += hex[rd() % 16];
-    return s;
+    return osrandom::hex(8);
 }
 
 // Venue unix ms as local "YYYY-MM-DD HH:MM", for log lines.
@@ -2182,9 +2177,9 @@ class RecordSpool final : public RecordStore {
 public:
     using Rec = SpoolRec;
 
-    RecordSpool(const fs::path& logDir, int keepDays, int64_t maxBytes)
+    RecordSpool(const fs::path& logDir, int keepDays, int64_t maxBytes, const string& initialId)
         : dir_(logDir / "spool"), keepDays_(keepDays), maxBytes_(maxBytes) {
-        open();
+        open(initialId);
     }
 
     // --- any thread ---------------------------------------------------------
@@ -2688,7 +2683,7 @@ private:
     // Load the spool: identity, segments, the next sequence number. A torn
     // last line (killed mid-append) is cut off; images without a line are
     // removed.
-    void open() {
+    void open(const string& initialId) {
         error_code ec;
         fs::create_directories(dir_, ec);
         uint64_t acked = 0;
@@ -2704,7 +2699,7 @@ private:
             written_ = reserved_;
         }
         if (id_.empty()) {
-            id_ = randomId();
+            id_ = initialId;
             acked = reserved_ = written_ = 0;
             upgrade = false;   // a new identity can continue directly from its rows
         }
@@ -2826,9 +2821,9 @@ private:
 // The log files are the offline spool of the log channel.
 class DiskStore final : public VenueStore {
 public:
-    DiskStore(const fs::path& logDir, int spoolKeepDays, int64_t spoolMaxBytes)
+    DiskStore(const fs::path& logDir, int spoolKeepDays, int64_t spoolMaxBytes, const string& initialId)
         : dir_(logDir), cursorPath_(logDir / "push-cursor.json"),
-          spoolKeepDays_(spoolKeepDays), spoolMaxBytes_(spoolMaxBytes) {
+          spoolKeepDays_(spoolKeepDays), spoolMaxBytes_(spoolMaxBytes), initialId_(initialId) {
         fs::create_directories(dir_);
         appActive_ = dayFile("app-");
     }
@@ -2948,7 +2943,7 @@ public:
 
     RecordStore& records() override {
         lock_guard<mutex> lock(mu_);
-        if (!spool_) spool_ = make_unique<RecordSpool>(dir_, spoolKeepDays_, spoolMaxBytes_);
+        if (!spool_) spool_ = make_unique<RecordSpool>(dir_, spoolKeepDays_, spoolMaxBytes_, initialId_);
         return *spool_;
     }
 
@@ -2960,6 +2955,7 @@ private:
     const fs::path dir_, cursorPath_;
     const int spoolKeepDays_;
     const int64_t spoolMaxBytes_;
+    const string initialId_;
     mutex eventMu_;
     mutex mu_;                       // appActive_, spool_
     string appActive_;
@@ -2986,8 +2982,8 @@ mutex& stdoutMutex() {
 // event lines go to stdout and the app keeps its own console.
 class MemoryStore final : public VenueStore, public RecordStore {
 public:
-    MemoryStore(int64_t budgetBytes, int keepDays, bool retain)
-        : budget_(budgetBytes), keepDays_(keepDays), retain_(retain), boot_(randomId()) {
+    MemoryStore(int64_t budgetBytes, int keepDays, bool retain, const string& boot)
+        : budget_(budgetBytes), keepDays_(keepDays), retain_(retain), boot_(boot) {
         id_ = boot_;
         app_.name = "app-mem-" + boot_ + ".log";
         sup_.name = "anchorbolt-mem-" + boot_ + ".log";
@@ -3897,7 +3893,12 @@ private:
                              "; the spool was restored or reset?): starting a new spool identity";
                 logWarning("anchorbolt") << msg;
                 eventLog(msg);
-                spool.newId();
+                try { spool.newId(); }
+                catch (const osrandom::Unavailable& e) {
+                    logError("anchorbolt") << "spool identity unchanged: cannot read the operating system's random source: "
+                                          << e.what();
+                    return;
+                }
                 done.clear();
                 acked = 0;
                 ackedSnap = 0;
@@ -4599,7 +4600,7 @@ array<double, 4> rect(double fx, double fy, double winW, double winH, double dpi
 // if not (a request in flight cannot be aborted).
 class CommandChannel {
 public:
-    explicit CommandChannel(const StartOptions& opt) : core_(make_shared<Core>(opt)) {
+    CommandChannel(const StartOptions& opt, const string& run) : core_(make_shared<Core>(opt, run)) {
         Core::launch(core_);
     }
     ~CommandChannel() { shutdown(); }
@@ -4635,7 +4636,7 @@ private:
     }
 
     struct Core {
-        explicit Core(const StartOptions& o) : opt(o), run(randomId()) { machineUptimeSec(); }
+        Core(const StartOptions& o, const string& runId) : opt(o), run(runId) { machineUptimeSec(); }
 
         static void launch(const shared_ptr<Core>& c) {
             c->self = c;
@@ -6926,6 +6927,16 @@ int cmdStart(const vector<string>& args) {
         if (a == "--generate-config") { printConfigTemplate(); return 0; }
         if (a == "--") break;   // everything after -- is the app's own args
     }
+    // Draw startup identities on the main thread, before files or workers exist.
+    string initialSpoolId, runId;
+    try {
+        initialSpoolId = randomId();
+        runId = randomId();
+    } catch (const osrandom::Unavailable& e) {
+        cerr << "anchorbolt start: cannot read the operating system's random source: "
+             << e.what() << "; not starting" << endl;
+        return 1;
+    }
 #ifndef _WIN32
     // Files this supervisor creates (logs, state, tokens) are owner-only; the
     // supervised app keeps the umask it was started under (see spawnApp).
@@ -7142,11 +7153,11 @@ int cmdStart(const vector<string>& args) {
     // a detached sender thread may still log at exit.
     if (opt.noDisk) {
         g_store = new MemoryStore((int64_t)opt.spoolMaxMB * 1048576, opt.spoolKeepDays,
-                                  /*retain=*/!opt.serverUrl.empty());
+                                  /*retain=*/!opt.serverUrl.empty(), initialSpoolId);
     } else {
         fs::path logDir = opt.logDir.empty() ? platformLogDir(opt.appId)
                                              : fs::absolute(opt.logDir);
-        g_store = new DiskStore(logDir, opt.spoolKeepDays, (int64_t)opt.spoolMaxMB * 1048576);
+        g_store = new DiskStore(logDir, opt.spoolKeepDays, (int64_t)opt.spoolMaxMB * 1048576, initialSpoolId);
     }
 
     // Persist id + token + server URL when we have a fleet identity to save
@@ -7261,7 +7272,7 @@ int cmdStart(const vector<string>& args) {
         // Each source keeps a delivery cursor (see LogShipper): what the server
         // hasn't confirmed stays pending in the local files and ships later.
         push = make_unique<PushSender>(opt, *g_store);
-        channel.emplace(opt);
+        channel.emplace(opt, runId);
         logNotice("anchorbolt") << "pushing to fleet server " << opt.serverUrl
                                 << " as '" << opt.appId << "'"
                                 << (opt.denyUpdate ? " (remote update DENIED)" : "")
@@ -7369,6 +7380,7 @@ int cmdStart(const vector<string>& args) {
         eventLog(text);
         fireEvent("stop", text);
     };
+    int exitCode = 0;
     auto lastInboxPoll = chrono::steady_clock::time_point{};
     auto pollInbox = [&]() {
         if (opt.noDisk) return; // Leave even an existing inbox entirely untouched.
@@ -7408,7 +7420,14 @@ int cmdStart(const vector<string>& args) {
         // start was given one; without the flag only a given one is used.
         // launchToken ("" = leave the environment alone) goes to the child.
         string launchToken;
-        if (opt.mcpToken && inheritedMcpToken.empty()) launchToken = secret::mint();
+        try {
+            if (opt.mcpToken && inheritedMcpToken.empty()) launchToken = secret::mint();
+        } catch (const osrandom::Unavailable& e) {
+            cerr << "anchorbolt start: cannot read the operating system's random source: "
+                 << e.what() << "; app not launched" << endl;
+            exitCode = 1;
+            break;
+        }
         setAppMcpToken(launchToken.empty() ? inheritedMcpToken : launchToken);
         if (opt.mcpToken && !opt.noDisk) {
             if (fileutil::writeOwnerOnly(mcpTokenFile, appMcpToken() + "\n")) {
@@ -7876,7 +7895,7 @@ int cmdStart(const vector<string>& args) {
     // Final flush so the shutdown events reach the server too (bounded: an
     // unreachable server must not hold up exit), then persist the cursor
     // unconditionally — the lazy 60s cadence doesn't apply to exit.
-    return finish(0);
+    return finish(exitCode);
 }
 
 int cmdSpoolSelftest(const vector<string>&) {
@@ -7935,7 +7954,7 @@ int cmdSpoolSelftest(const vector<string>&) {
 
         fs::path fresh = root / "fresh";
         {
-            RecordSpool spool(fresh, 0, 0);
+            RecordSpool spool(fresh, 0, 0, randomId());
             add(spool);
             expect("a. fresh spool starts at seq 1", spool.lastSeq() == 1);
             spool.addImage("thumb", "", jpg);
@@ -7953,14 +7972,14 @@ int cmdSpoolSelftest(const vector<string>&) {
             fs::path dir = root / ("loss-" + to_string(lost));
             uint64_t handed, bound;
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 for (int i = 0; i < 7; ++i) add(spool);
                 spool.addImage("thumb", "", jpg);
                 handed = spool.lastSeq();
                 bound = reserved(dir);
             }
             keepLines(segments(dir).back(), 8 - lost);
-            RecordSpool spool(dir, 0, 0);
+            RecordSpool spool(dir, 0, 0, randomId());
             add(spool);
             expect("b. restart after losing " + to_string(lost) + " rows never reuses a seq",
                    spool.lastSeq() > handed && spool.lastSeq() >= bound && reserved(dir) > spool.lastSeq());
@@ -7972,7 +7991,7 @@ int cmdSpoolSelftest(const vector<string>&) {
         uint64_t raised = 0;
         size_t beforeRaise = 0;
         {
-            RecordSpool spool(crossing, 0, 0);
+            RecordSpool spool(crossing, 0, 0, randomId());
             uint64_t bound = reserved(crossing);
             bool covered = true;
             for (uint64_t i = 1; i <= bound; ++i) {
@@ -7991,7 +8010,7 @@ int cmdSpoolSelftest(const vector<string>&) {
         }
         keepLines(segments(crossing).back(), beforeRaise);
         {
-            RecordSpool spool(crossing, 0, 0);
+            RecordSpool spool(crossing, 0, 0, randomId());
             add(spool);
             expect("d. restart after reservation but before its row skips the raised bound",
                    spool.lastSeq() >= raised);
@@ -8002,7 +8021,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             fs::path dir = root / ("upgrade-" + to_string(checks));
             string id;
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 id = spool.id();
                 for (int i = 0; i < 9; ++i) add(spool);
             }
@@ -8010,7 +8029,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             if (value != "missing") j["reserved"] = Json::parse(value);
             if (!fileutil::writeAtomic(dir / "spool" / "spool.json", j.dump()))
                 throw runtime_error("cannot write upgrade metadata");
-            RecordSpool spool(dir, 0, 0);
+            RecordSpool spool(dir, 0, 0, randomId());
             add(spool);
             expect("e. reserved " + value + " skips a block and persists reserved",
                    spool.id() == id && spool.lastSeq() == 9 + 1 + 1000 && reserved(dir) > spool.lastSeq());
@@ -8019,18 +8038,18 @@ int cmdSpoolSelftest(const vector<string>&) {
         for (const string& test : {string("settle"), string("cap"), string("empty-cap")}) {
             fs::path dir = root / test;
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 for (int i = 0; i < 6; ++i) add(spool);
             }
             bool empty = test == "empty-cap";
             if (empty) {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 add(spool);
                 spool.settle(6);
             }
             fs::path old = segments(dir).back();
             keepLines(old, empty ? 0 : 5);
-            RecordSpool spool(dir, 0, 1);
+            RecordSpool spool(dir, 0, 1, randomId());
             add(spool);
             uint64_t first = spool.lastSeq();
             auto paths = segments(dir);
@@ -8057,13 +8076,13 @@ int cmdSpoolSelftest(const vector<string>&) {
         for (const string& test : {string("settle"), string("cap"), string("cap-lost")}) {
             fs::path dir = root / ("twice-" + test);
             for (int restart = 0; restart < 2; ++restart) {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 for (int i = 0; i < 5; ++i) add(spool);
             }
             auto paths = segments(dir);
             fs::path oldest = paths.front();
             uint64_t second = jsafe::u64(Json::parse(lines(paths.back()).at(0)), "seq");
-            RecordSpool spool(dir, 0, 1);
+            RecordSpool spool(dir, 0, 1, randomId());
             for (int i = 0; i < 5; ++i) add(spool);
             uint64_t third = spool.lastSeq() - 4;
             expect("h. " + test + ": two restarts retain all three segments",
@@ -8089,7 +8108,7 @@ int cmdSpoolSelftest(const vector<string>&) {
         for (bool large : {false, true}) {
             fs::path dir = root / (large ? "corrupt-chunks" : "corrupt-line");
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 add(spool);
                 spool.addImage("thumb", "", jpg);
             }
@@ -8105,16 +8124,16 @@ int cmdSpoolSelftest(const vector<string>&) {
             if (!fileutil::writeAtomic(dir / "spool" / "spool.json", j.dump()))
                 throw runtime_error("cannot write test metadata");
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 expect("i. corrupt tail: lastRow is the last valid row and its image survives",
                        spool.lastSeq() == 2 && fs::exists(dir / "spool" / "img-2.jpg") &&
                        fs::file_size(old) == size);
             }
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 add(spool);
             }
-            RecordSpool spool(dir, 0, 0);
+            RecordSpool spool(dir, 0, 0, randomId());
             add(spool);
             spool.settle(1);
             expect("i. corrupt older tail: settling before the image retains its segment",
@@ -8127,13 +8146,13 @@ int cmdSpoolSelftest(const vector<string>&) {
             fs::path dir = root / ("huge-" + test);
             string id;
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 id = spool.id();
                 add(spool);
             }
             fs::path old = segments(dir).front();
             if (test == "older-row") {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 add(spool);
             }
             if (test == "reserved") {
@@ -8145,7 +8164,7 @@ int cmdSpoolSelftest(const vector<string>&) {
                 throw runtime_error("cannot append huge seq");
             }
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 add(spool);
                 uint64_t expected = test == "reserved" ? 1002 : test == "row" ? 1001 : 2001;
                 expect("j. huge " + test + " retains identity and rows",
@@ -8159,7 +8178,7 @@ int cmdSpoolSelftest(const vector<string>&) {
                        }));
             }
             uint64_t bound = reserved(dir);
-            RecordSpool spool(dir, 0, 0);
+            RecordSpool spool(dir, 0, 0, randomId());
             add(spool);
             expect("j. damaged value reopens with the same identity and reservation",
                    spool.id() == id && spool.lastSeq() == bound && fs::exists(old));
@@ -8171,7 +8190,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             fs::path ignored = dir / "spool" / RecordSpool::segName(first);
             if (!fileutil::writeAtomic(ignored, Json{{"seq", UINT64_MAX}}.dump() + "\n"))
                 throw runtime_error("cannot write invalid first seq segment");
-            RecordSpool spool(dir, 0, 0);
+            RecordSpool spool(dir, 0, 0, randomId());
             add(spool);
             expect("j. segment starting at " + to_string(first) + " is ignored",
                    spool.from() == 1 && spool.lastSeq() == 1 && fs::exists(ignored));
@@ -8182,12 +8201,12 @@ int cmdSpoolSelftest(const vector<string>&) {
             // leading zero cannot stand in for (or shadow) rec-<16 digits>.
             fs::path dir = root / "noncanonical";
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 add(spool);
             }
             fs::path odd = dir / "spool" / ("rec-0" + RecordSpool::segName(1).substr(4));
             fileutil::writeAtomic(odd, Json{{"seq", 999}}.dump() + "\n");
-            RecordSpool spool(dir, 0, 0);
+            RecordSpool spool(dir, 0, 0, randomId());
             add(spool);
             expect("j. a non-canonical segment name is ignored and stays",
                    spool.lastSeq() == 1001 && spool.from() == 1 && fs::exists(odd));
@@ -8197,7 +8216,7 @@ int cmdSpoolSelftest(const vector<string>&) {
                                     string("true"), to_string(RecordSpool::kMaxSeq + 500)}) {
             fs::path dir = root / ("acked-" + to_string(checks));
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 add(spool);
             }
             Json j = meta(dir);
@@ -8205,7 +8224,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             j["reserved"] = 2;
             if (!fileutil::writeAtomic(dir / "spool" / "spool.json", j.dump()))
                 throw runtime_error("cannot write invalid acked");
-            RecordSpool spool(dir, 0, 0);
+            RecordSpool spool(dir, 0, 0, randomId());
             add(spool);
             expect("j. acked " + value + " is zero",
                    spool.savedAcked() == 0 && spool.lastSeq() == 2 && spool.id() == jsafe::str(j, "id"));
@@ -8214,14 +8233,14 @@ int cmdSpoolSelftest(const vector<string>&) {
             fs::path dir = root / (parseable ? "no-id" : "bad-json");
             string id;
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 id = spool.id();
                 add(spool);
             }
             if (!fileutil::writeAtomic(dir / "spool" / "spool.json",
                                        parseable ? "{\"acked\":4000,\"reserved\":5000}" : "broken"))
                 throw runtime_error("cannot damage metadata");
-            RecordSpool spool(dir, 0, 0);
+            RecordSpool spool(dir, 0, 0, randomId());
             add(spool);
             records::RangeSet done;
             expect("j. invalid metadata gets a new identity and continues its rows",
@@ -8231,7 +8250,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             fs::path dir = root / "unknown-acked";
             fs::create_directories(dir / "spool");
             fileutil::writeAtomic(dir / "spool" / "spool.json", "{\"id\":\"kept\",\"acked\":5000}");
-            RecordSpool spool(dir, 0, 0);
+            RecordSpool spool(dir, 0, 0, randomId());
             add(spool);
             expect("j. unknown reservation never starts below valid acked + 1",
                    spool.id() == "kept" && spool.lastSeq() == 5001);
@@ -8244,7 +8263,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             string number = to_string(first);
             fs::path path = dir / "spool" / ("rec-" + string(digits - number.size(), '0') + number + ".jsonl");
             fileutil::writeAtomic(path, Json{{"seq", first}, {"kind", "heartbeat"}}.dump() + "\n");
-            RecordSpool spool(dir, 0, 0);
+            RecordSpool spool(dir, 0, 0, randomId());
             add(spool);
             expect("j. discovers " + to_string(digits) + " digit segment name",
                    spool.from() == first && spool.lastSeq() == first + 1 && segments(dir).size() == 1);
@@ -8265,7 +8284,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             }
             fs::path dir = root / ("limit-" + test + "-" + to_string(v));
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 for (int i = 0; i < 4; ++i) add(spool);
                 spool.addImage("thumb", "", jpg);
             }
@@ -8289,7 +8308,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             auto before = segments(dir);
             auto oldSize = fs::file_size(old);
             size_t count = limitReports.size();
-            RecordSpool spool(dir, 0, 0);
+            RecordSpool spool(dir, 0, 0, randomId());
             if (test == "runtime") {
                 spool.nextSeq_ = spool.reserved_ = RecordSpool::kMaxSeq - 10;
                 // Exhaustion must also take precedence over reservation backoff.
@@ -8332,7 +8351,7 @@ int cmdSpoolSelftest(const vector<string>&) {
         // read-only directory open, exercising sync failures without hooks.
         if (canChmod) {
             fs::path dir = root / "directory-sync";
-            RecordSpool spool(dir, 0, 0);
+            RecordSpool spool(dir, 0, 0, randomId());
             fs::path path = dir / "spool";
             auto perms = fs::status(path).permissions();
             fs::permissions(path, fs::perms::owner_write | fs::perms::owner_exec);
@@ -8360,13 +8379,13 @@ int cmdSpoolSelftest(const vector<string>&) {
             }
             fs::path dir = root / (recover ? "unreadable-recovery" : "unreadable-cap");
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 for (int i = 0; i < 3; ++i) add(spool);
             }
             fs::path old = segments(dir).front();
             auto perms = fs::status(old).permissions();
             fs::permissions(old, fs::perms::none);
-            RecordSpool spool(dir, 0, recover ? 0 : 1);
+            RecordSpool spool(dir, 0, recover ? 0 : 1, randomId());
             add(spool);
             uint64_t next = spool.lastSeq();
             records::RangeSet done;
@@ -8397,7 +8416,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             }
             fs::path dir = root / ("unreadable-reserved-" + value);
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 for (int i = 0; i < 1500; ++i) add(spool);
             }
             fs::path old = segments(dir).front();
@@ -8407,7 +8426,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             if (!fileutil::writeAtomic(dir / "spool" / "spool.json", j.dump()))
                 throw runtime_error("cannot damage unreadable segment reservation");
             fs::permissions(old, fs::perms::none);
-            RecordSpool spool(dir, 0, 0);
+            RecordSpool spool(dir, 0, 0, randomId());
             add(spool);
             expect("k. unreadable segment with reserved " + value + " resumes above all 1500 rows",
                    spool.lastSeq() > 1500 && segments(dir).size() == 2);
@@ -8426,11 +8445,11 @@ int cmdSpoolSelftest(const vector<string>&) {
             fs::path old;
             uint64_t first;
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 add(spool);
             }
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 spool.addImage("thumb", "", jpg);
                 first = spool.lastSeq();
                 old = segments(dir).back();
@@ -8438,14 +8457,14 @@ int cmdSpoolSelftest(const vector<string>&) {
             }
             // The damaged file is already an older segment at the restart.
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 add(spool);
             }
             if (unreadable) fs::permissions(old, fs::perms::none);
             else if (!fileutil::writeAtomic(old, Json{{"seq", first - 1}}.dump() + "\n"))
                 throw runtime_error("cannot write below-first row");
             {
-                RecordSpool spool(dir, 0, 0);
+                RecordSpool spool(dir, 0, 0, randomId());
                 add(spool);
                 spool.settle(0);
                 expect(string("k. ") + (unreadable ? "unreadable" : "below-first") + " older segment and its image survive settle(0)",
@@ -8459,7 +8478,7 @@ int cmdSpoolSelftest(const vector<string>&) {
         fs::path failing = root / "write-failure";
         size_t count = reports.size();
         {
-            RecordSpool spool(failing, 0, 0);
+            RecordSpool spool(failing, 0, 0, randomId());
             uint64_t bound = reserved(failing);
             for (uint64_t i = 1; i < bound; ++i) add(spool);
             fs::remove(failing / "spool" / "spool.json");
@@ -8501,7 +8520,7 @@ int cmdSpoolSelftest(const vector<string>&) {
         uint64_t last;
         vector<fs::path> cleanSegments;
         {
-            RecordSpool spool(clean, 0, 0);
+            RecordSpool spool(clean, 0, 0, randomId());
             for (int i = 0; i < 5; ++i) add(spool);
             spool.add("event", Json{{"event", "stop"}});
             last = spool.lastSeq();
@@ -8512,7 +8531,7 @@ int cmdSpoolSelftest(const vector<string>&) {
         }
         size_t skipCount = skipsLogged.size();
         {
-            RecordSpool spool(clean, 0, 0);
+            RecordSpool spool(clean, 0, 0, randomId());
             add(spool);
             expect("m. clean restart skips no seq, keeps the segment, and logs no skip",
                    spool.lastSeq() == last + 1 && segments(clean) == cleanSegments && skipsLogged.size() == skipCount);
@@ -8522,7 +8541,7 @@ int cmdSpoolSelftest(const vector<string>&) {
         }
         {
             uint64_t bound = reserved(clean);
-            RecordSpool spool(clean, 0, 0);
+            RecordSpool spool(clean, 0, 0, randomId());
             add(spool);
             expect("m. restart without clean close still skips and rolls",
                    spool.lastSeq() == bound && segments(clean).size() == 2 && skipsLogged.size() == skipCount + 1);
@@ -8552,20 +8571,20 @@ int cmdSpoolSelftest(const vector<string>&) {
         // make its segment look old after a restart: ages count from intake.
         fs::path oldAt = root / "old-at";
         {
-            RecordSpool spool(oldAt, 3, 0);
+            RecordSpool spool(oldAt, 3, 0, randomId());
             spool.add("event", Json{{"event", "note"}}, unixMs() - 5LL * 86400000);
             spool.closeClean();
         }
         {
             vector<fs::path> before = segments(oldAt);
-            RecordSpool spool(oldAt, 3, 0);
+            RecordSpool spool(oldAt, 3, 0, randomId());
             add(spool);
             expect("n. an old-at first row does not roll the segment after a restart",
                    segments(oldAt) == before && before.size() == 1);
             spool.closeClean();
         }
         {
-            RecordSpool spool(oldAt, 3, 0);
+            RecordSpool spool(oldAt, 3, 0, randomId());
             add(spool);   // a skip-free restart, then force a second segment
             spool.nextSeq_ = spool.reserved_ = spool.lastSeq() + 1;
             spool.segs_.back().last = spool.lastSeq();
@@ -8586,7 +8605,7 @@ int cmdSpoolSelftest(const vector<string>&) {
         fs::current_path(memory);
         string id;
         {
-            MemoryStore spool(1024 * 1024, 0, true);
+            MemoryStore spool(1024 * 1024, 0, true, randomId());
             id = spool.id();
             add(spool);
             spool.addImage("thumb", "", jpg);
@@ -8595,7 +8614,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             spool.closeClean();
         }
         {
-            MemoryStore spool(1024 * 1024, 0, true);
+            MemoryStore spool(1024 * 1024, 0, true, randomId());
             add(spool);
             expect("g. memory stores start with different ids and seq 1",
                    spool.id() != id && spool.lastSeq() == 1);

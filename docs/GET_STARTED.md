@@ -22,6 +22,14 @@ time. Every command is copy-pasteable; stop wherever your needs are met.
 Throughout, `myApp` means your TrussC app — a project directory, a `.app`
 bundle, or a plain binary.
 
+> **macOS.** The binaries are app bundles; run
+> `venue/bin/anchorbolt.app/Contents/MacOS/anchorbolt` and
+> `server/bin/anchorbolt-server.app/Contents/MacOS/anchorbolt-server`.
+> Per-user state and logs live in `~/Library/Logs/anchorbolt`; macOS does not
+> use `XDG_STATE_HOME`. `reboot` and `autostart` are unsupported (the venue
+> reports `caps.reboot` as false and refuses reboot). Scheduled hours are
+> unavailable in macOS builds because Apple's libc++ has no time-zone database.
+
 ---
 
 ## 1. Try it locally (30 seconds)

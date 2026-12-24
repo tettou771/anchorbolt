@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Remote desktop links + descriptions smoke test (Linux). `anchorbolt start`
+# Remote desktop links + descriptions smoke test (Linux/macOS). `anchorbolt start`
 # finds fake RustDesk / AnyDesk / TeamViewer / Chrome Remote Desktop installs
 # (ANCHORBOLT_TEST_RD_ROOT: the known install paths and PATH are looked up
 # under a temp dir, so the real tools on this machine are never run).
@@ -43,8 +43,10 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
-# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+# server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
@@ -56,8 +58,10 @@ done
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT MCP_PORT BAD_PORT NO_DISK_MCP_PORT
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-rdesk.XXXXXX")
-T=$(cd "$T" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-rdesk.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
@@ -67,12 +71,14 @@ SERVE_PID=
 START_PID=
 INOTIFY_PID=
 FAILS=0
+SKIPS=0
 RESULTS=()
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 result() {  # $1 = PASS/FAIL, $2 = text
     RESULTS+=("$1 $2"); log "$1 $2"
     [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    [ "$1" = SKIP ] && SKIPS=$((SKIPS + 1))
     return 0
 }
 check() {  # $1 = text, rest = command; PASS when it succeeds
@@ -83,14 +89,14 @@ check() {  # $1 = text, rest = command; PASS when it succeeds
 app_pid() { cat "$T/app.pid" 2>/dev/null; }
 
 cleanup() {
-    [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
-    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
-    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
-    [ -n "$INOTIFY_PID" ] && kill -9 "$INOTIFY_PID" 2>/dev/null
+    ab_cleanup_children || return 1
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # A minimal app: answers tc_get_health so start sends full heartbeats.
 cat > "$T/app/smokeapp" <<'EOF'
@@ -98,6 +104,9 @@ cat > "$T/app/smokeapp" <<'EOF'
 import http.server, json, os, time
 port = int(os.environ["TRUSSC_MCP_PORT"])
 open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
+import subprocess
+with open(os.environ["AB_CHILDREN"], "a") as f:
+    f.write("%d %s\n" % (os.getpid(), subprocess.check_output(["ps", "-o", "lstart=", "-p", str(os.getpid())], env=dict(os.environ, LC_ALL="C")).decode().strip()))
 t0 = time.time()
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -127,7 +136,8 @@ R=$T/rdroot
 export RD_FAKE=$T/fake
 mkdir -p "$R/usr/bin" "$R/path" "$R/opt/google/chrome-remote-desktop" "$RD_FAKE"
 fake_head='#!/bin/sh
-tool=$(basename "$0")
+printf "%s %s\n" "$$" "$(LC_ALL=C ps -o lstart= -p $$)" >> "$AB_CHILDREN"
+tool=$(basename "$0" | tr 'A-Z' 'a-z')
 leak=
 [ -n "${ANCHORBOLT_TEST_RD_ROOT:-}${ANCHORBOLT_TOKEN:-}${TRUSSC_MCP_TOKEN:-}" ] && leak=" LEAK"
 echo "$tool $*$leak" >> "$RD_FAKE/calls.log"'
@@ -145,7 +155,11 @@ cat > "$R/path/anydesk" <<EOF
 $fake_head
 case "\$*" in
   --get-id)    cat "\$RD_FAKE/anydesk.id" ;;
-  --get-alias) if [ -e "\$RD_FAKE/flood" ]; then yes $FLOOD; else cat "\$RD_FAKE/anydesk.alias"; fi ;;
+  --get-alias) if [ -e "\$RD_FAKE/flood" ]; then
+                  yes $FLOOD & flood_pid=\$!
+                  printf '%s %s\n' "\$flood_pid" "\$(LC_ALL=C ps -o lstart= -p "\$flood_pid")" >> "\$AB_CHILDREN"
+                  wait "\$flood_pid"
+              else cat "\$RD_FAKE/anydesk.alias"; fi ;;
   --version)   echo 7.0.2 ;;
   *) exit 3 ;;
 esac
@@ -160,6 +174,27 @@ EOF
 echo '#!/bin/sh' > "$R/opt/google/chrome-remote-desktop/chrome-remote-desktop"
 chmod +x "$R/usr/bin/rustdesk" "$R/path/anydesk" "$R/usr/bin/teamviewer" \
          "$R/opt/google/chrome-remote-desktop/chrome-remote-desktop"
+if [ "$(ab_os)" = macos ]; then
+    mkdir -p "$R/Applications/RustDesk.app/Contents/MacOS" \
+        "$R/Applications/AnyDesk.app/Contents/MacOS" \
+        "$R/Applications/TeamViewer.app/Contents" "$R/Library/Preferences" \
+        "$R/Library/PrivilegedHelperTools/ChromeRemoteDesktopHost.app"
+    mv "$R/usr/bin/rustdesk" "$R/Applications/RustDesk.app/Contents/MacOS/RustDesk"
+    cp "$R/path/anydesk" "$R/Applications/AnyDesk.app/Contents/MacOS/AnyDesk"
+    echo ClientID=1122334455 > "$R/Library/Preferences/com.teamviewer.teamviewer.preferences.plist"
+    echo CFBundleShortVersionString=15.60.3 > "$R/Applications/TeamViewer.app/Contents/Info.plist"
+    cat > "$R/usr/bin/plutil" <<EOF
+$fake_head
+[ "\$#" = 6 ] && [ "\$1" = -extract ] && [ "\$3 \$4 \$5" = 'raw -o -' ] || exit 3
+case "\$2:\$6" in
+    ClientID:*/Library/Preferences/com.teamviewer.teamviewer.preferences.plist|\\
+    CFBundleShortVersionString:*/Applications/TeamViewer.app/Contents/Info.plist)
+        sed -n "s/^\$2=//p" "\$6" ;;
+    *) exit 3 ;;
+esac
+EOF
+    chmod +x "$R/usr/bin/plutil"
+fi
 echo 123456789 > "$RD_FAKE/rustdesk.id"
 echo 987654321 > "$RD_FAKE/anydesk.id"
 echo studio-pc@ad > "$RD_FAKE/anydesk.alias"
@@ -167,6 +202,7 @@ echo studio-pc@ad > "$RD_FAKE/anydesk.alias"
 # RustDesk's config: RustDesk2.toml may be read ([options] only); RustDesk.toml
 # holds secrets and must never be opened.
 RDC=$XDG_CONFIG_HOME/rustdesk
+if [ "$(ab_os)" = macos ]; then RDC=$HOME/Library/Preferences/com.carriez.RustDesk; fi
 mkdir -p "$RDC"
 cat > "$RDC/RustDesk2.toml" <<'EOF'
 rendezvous_server = 'rd.example.net:21116'
@@ -183,33 +219,47 @@ password = 'sentinel-password'
 key_pair = 'sentinel-keypair'
 EOF
 chmod 600 "$RDC/RustDesk.toml"
-touch -a -d '2001-01-01 00:00' "$RDC/RustDesk.toml"
-ATIME0=$(stat -c %X "$RDC/RustDesk.toml")
+# Probe the same filesystem with a sacrificial file; APFS/noatime may not
+# update access times at all. Never read the secret file to test the probe.
+python3 -I - "$RDC" <<'PYAT'
+import os, sys
+root = sys.argv[1]
+probe = os.path.join(root, "atime-control")
+with open(probe, "w") as f: f.write("read control")
+for name in ("RustDesk.toml", "RustDesk2.toml", "atime-control"):
+    os.utime(os.path.join(root, name), (978307200, 978307200))
+PYAT
+CONTROL0=$(ab_stat "$RDC/atime-control" atime)
+cat "$RDC/atime-control" >/dev/null
+ATIME_WORKS=1
+[ "$(ab_stat "$RDC/atime-control" atime)" != "$CONTROL0" ] || ATIME_WORKS=0
+rm -f "$RDC/atime-control"
+ATIME0=$(ab_stat "$RDC/RustDesk.toml" atime)
 if command -v inotifywait >/dev/null; then
     inotifywait -m -q -e open -e access --format '%f %e' "$RDC" > "$T/inotify.log" 2>&1 &
-    INOTIFY_PID=$!
+    INOTIFY_PID=$!; ab_track_pid "$INOTIFY_PID"
     sleep 0.5
 fi
 
 start_serve() {  # extra serve args
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
-    SERVE_PID=$!
+    SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     for _ in $(seq 50); do
-        curl -s -o /dev/null "$URL/" && return 0
+        curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
     echo "serve did not come up; see $T/serve.log" >&2
     exit 1
 }
-stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
+stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
 stop_start() {
     [ -n "$START_PID" ] || return 0
-    kill -TERM "$START_PID" 2>/dev/null; wait "$START_PID" 2>/dev/null; START_PID=
+    kill -TERM "$START_PID" 2>/dev/null; ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
     rm -f "$T/app.pid"
 }
 
 JAR_OP=$T/op.cookies JAR_VW=$T/viewer.cookies JAR_SC=$T/scoped.cookies
-apps() { curl -s -b "$JAR_OP" "$URL/api/apps"; }
+apps() { curl -s --max-time 2 -b "$JAR_OP" "$URL/api/apps"; }
 rd() {  # $1 = tool; prints its report entry as JSON ("null" when absent)
     apps | jq -c ".[] | select(.id == \"smoke\") | (.remoteDesktop // []) | map(select(.tool == \"$1\")) | .[0]"
 }
@@ -243,7 +293,7 @@ want() {
         "$URL/api/v/other/control" | jq -c '.want'
 }
 records_reply() {
-    local now; now=$(($(date +%s%N) / 1000000))
+    local now; now=$(ab_date now ms)
     python3 -I "$(dirname "$0")/abwire.py" frames "$T/rec.bin" \
         '{"proto":0,"version":"'"$VER"'","spool":"rdprobe","from":1,"sentAt":'$now'}' \
         '{"seq":1,"at":'$now',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"app":{"fps":1}}'
@@ -263,7 +313,7 @@ mkdir -p "$VCWD"
 (cd "$VCWD" && ANCHORBOLT_TEST_RD_ROOT=$R ANCHORBOLT_TEST_RD_INTERVAL_SEC=2 \
     exec "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" --server "$URL" --token "$TOKEN" \
     --log-dir "$T/venue-logs" --thumb-interval 0 >> "$S_LOG" 2>&1) &
-START_PID=$!
+START_PID=$!; ab_track_pid "$START_PID"
 check "a. RustDesk ID reaches serve" wait_rd rustdesk '.id == "123456789"'
 E=$(rd rustdesk)
 check "a. RustDesk version" [ "$(jq -r .version <<<"$E")" = 1.4.6 ]
@@ -272,10 +322,19 @@ check "a. RustDesk server settings from RustDesk2.toml" \
 check "a. no other RustDesk2.toml value reaches serve" \
     eval '! apps | grep -q -e sentinel -e "21116"'
 E=$(rd anydesk)
-check "a. AnyDesk (found on PATH): ID, alias, version" \
+check "a. AnyDesk: ID, alias, version" \
     [ "$(jq -r '[.id, .alias, .version] | join(" ")' <<<"$E")" = "987654321 studio-pc@ad 7.0.2" ]
+if [ "$(ab_os)" = macos ]; then
+    rm "$R/Applications/AnyDesk.app/Contents/MacOS/AnyDesk"
+    echo 998877665 > "$RD_FAKE/anydesk.id"
+    check "a. AnyDesk PATH fallback after removing the app bundle" wait_rd anydesk '.id == "998877665" and .version == "7.0.2" and .alias == "studio-pc@ad"'
+    echo 987654321 > "$RD_FAKE/anydesk.id"
+    check "a. AnyDesk PATH ID restored" wait_rd anydesk '.id == "987654321"'
+fi
 E=$(rd teamviewer)
-check "a. TeamViewer from 'info' (colour codes stripped): ID and version" \
+TV_SOURCE="'info' (colour codes stripped)"
+[ "$(ab_os)" != macos ] || TV_SOURCE="plutil (preferences and app Info.plist)"
+check "a. TeamViewer from $TV_SOURCE: ID and version" \
     [ "$(jq -r '[.id, .version] | join(" ")' <<<"$E")" = "1122334455 15.60.3" ]
 check "a. Chrome Remote Desktop: installed, no ID" \
     [ "$(rd chrome-remote-desktop | jq -c .)" = '{"tool":"chrome-remote-desktop"}' ]
@@ -354,19 +413,42 @@ check "g. no flooding child left behind" eval '! pgrep -f "$FLOOD" > /dev/null'
 check "g. start still running" kill -0 "$START_PID"
 
 log "a. what the tools were run with"
+if [ "$(ab_os)" = macos ]; then
+    check "a. only read-only tool and plutil arguments, with the exact plist paths" \
+        python3 -I - "$RD_FAKE/calls.log" "$R" <<'PYARGS'
+import sys
+root = sys.argv[2]
+allowed = {"%s %s" % (tool, arg) for tool in ("rustdesk", "anydesk")
+           for arg in ("--get-id", "--get-alias", "--version")}
+plist = {"plutil -extract ClientID raw -o - " + root + "/Library/Preferences/com.teamviewer.teamviewer.preferences.plist",
+         "plutil -extract CFBundleShortVersionString raw -o - " + root + "/Applications/TeamViewer.app/Contents/Info.plist"}
+lines = set(open(sys.argv[1]).read().splitlines())
+assert lines <= allowed | plist
+assert plist <= lines and {"rustdesk --get-id", "anydesk --get-alias"} <= lines
+PYARGS
+else
 check "a. only read-only arguments (--get-id, --get-alias, --version, info)" \
     eval '! grep -vE "^(rustdesk|anydesk) (--get-id|--get-alias|--version)\$|^teamviewer info\$" "$RD_FAKE/calls.log"'
 check "a. every tool was run" \
     eval 'grep -q "^rustdesk --get-id" "$RD_FAKE/calls.log" && grep -q "^anydesk --get-alias" "$RD_FAKE/calls.log" && grep -q "^teamviewer info" "$RD_FAKE/calls.log"'
+fi
 check "a. start's secrets are not in the tools' environment" eval '! grep -q LEAK "$RD_FAKE/calls.log"'
 
 log "b. secret files"
-check "b. RustDesk.toml atime unchanged (never read)" [ "$(stat -c %X "$RDC/RustDesk.toml")" = "$ATIME0" ]
+if [ "$(ab_os)" = macos ] && [ "$ATIME_WORKS" = 0 ]; then
+    result SKIP "b. RustDesk.toml never read (atime): this filesystem does not update atime on read (APFS/noatime)"
+    result SKIP "b. RustDesk2.toml positive atime control: this filesystem does not update atime on read (APFS/noatime)"
+else
+    check "b. RustDesk.toml atime unchanged (never read)" [ "$(ab_stat "$RDC/RustDesk.toml" atime)" = "$ATIME0" ]
+    check "b. RustDesk2.toml atime advanced (positive read control)" \
+        [ "$(ab_stat "$RDC/RustDesk2.toml" atime)" -gt 978307200 ]
+fi
 if [ -n "$INOTIFY_PID" ]; then
     check "b. inotify: RustDesk2.toml opened (control)" grep -q '^RustDesk2.toml OPEN' "$T/inotify.log"
     check "b. inotify: RustDesk.toml never opened" eval '! grep -q "^RustDesk.toml " "$T/inotify.log"'
 else
-    result PASS "b. inotify checks skipped (no inotifywait)"
+    result SKIP "b. inotify RustDesk2.toml opened: inotifywait unavailable on this platform"
+    result SKIP "b. inotify RustDesk.toml never opened: inotifywait unavailable on this platform"
 fi
 
 log "e. descriptions"
@@ -400,10 +482,10 @@ for i in $(seq 12); do
     for a in smoke other; do
         curl -s -o /dev/null -b "$JAR_OP" -X POST -H 'Content-Type: application/json' \
             -d "{\"app\":\"$a\",\"text\":\"$a $i\"}" "$URL/api/app/description" &
-        SAVERS+=($!)
+        SAVERS+=($!); ab_track_child "$!"
     done
 done
-wait "${SAVERS[@]}"
+for saver in ${SAVERS[@]+"${SAVERS[@]}"}; do ab_wait_or_fail "$saver" 20; wait "$saver"; done
 check "g. concurrent saves to two apps keep both descriptions" \
     eval '[ -n "$(jq -r ".smoke.description // empty" "$DATA/config/apps.json")" ] && [ -n "$(jq -r ".other.description // empty" "$DATA/config/apps.json")" ] && [ -n "$(jq -r ".other.token // empty" "$DATA/config/apps.json")" ]'
 post "$JAR_OP" /api/app/description "$(jq -nc --arg t "$DESC" '{app:"smoke",text:$t}')" > /dev/null
@@ -440,9 +522,9 @@ W=$(want)
 check "d. the control reply does not ask for the report (want $W)" \
     [ "$(jq 'type == "object" and (has("remoteDesktop") | not)' <<<"$W")" = true ]
 sleep 2
-C1=$(wc -l < "$RD_FAKE/calls.log")
+C1=$(ab_count < "$RD_FAKE/calls.log")
 sleep 6
-check "d. the venue stops scanning (serve does not ask for the report)" [ "$(wc -l < "$RD_FAKE/calls.log")" = "$C1" ]
+check "d. the venue stops scanning (serve does not ask for the report)" [ "$(ab_count < "$RD_FAKE/calls.log")" = "$C1" ]
 check "d. descriptions still there" \
     [ "$(apps | jq -r '.[] | select(.id == "smoke") | .description')" = "$DESC" ]
 stop_serve
@@ -450,29 +532,30 @@ start_serve
 login "$JAR_OP" "$OP"
 check "d. back on: the report (kept across the restart) shows again" wait_rd rustdesk '.id == "222333444"'
 check "d. bad --remote-desktop-links value is refused" \
-    eval '! timeout 5 "$SBIN" serve --data "$T/other" --port "$BAD_PORT" --bind 127.0.0.1 --remote-desktop-links maybe > "$T/bad.log" 2>&1 && grep -q "needs on or off" "$T/bad.log"'
+    eval '! ab_timeout 5 "$SBIN" serve --data "$T/other" --port "$BAD_PORT" --bind 127.0.0.1 --remote-desktop-links maybe > "$T/bad.log" 2>&1 && grep -q "needs on or off" "$T/bad.log"'
 
 log "h. the tools' cwd"
-SCANTMP=$XDG_STATE_HOME/anchorbolt/smoke/tmp
+SCANTMP=$(ab_state_base)/smoke/tmp
 check "h. the tools ran in <state>/smoke/tmp/rd-scan-<pid> ($(sort -u "$RD_FAKE/cwd.log" | tr '\n' ' '))" \
     eval '[ -s "$RD_FAKE/cwd.log" ] && [ "$(sort -u "$RD_FAKE/cwd.log")" = "$SCANTMP/rd-scan-$START_PID" ]'
 check "h. nothing written into start's cwd ($(ls -A "$VCWD" | tr '\n' ' '))" [ -z "$(ls -A "$VCWD")" ]
 check "h. the scan dir is emptied after each scan (no log piles up)" \
-    eval '[ "$(find "$SCANTMP" -name "rustdesk_r*.log" 2>/dev/null | wc -l)" -le 1 ]'
+    eval '[ "$(find "$SCANTMP" -name "rustdesk_r*.log" 2>/dev/null | ab_count)" -le 1 ]'
 stop_start
 check "h. the scan dir is gone once start stops" [ ! -e "$SCANTMP" ]
 
 log "f. --no-disk: no scan (the tools write logs of their own)"
-CALLS0=$(wc -l < "$RD_FAKE/calls.log")
+CALLS0=$(ab_count < "$RD_FAKE/calls.log")
 ANCHORBOLT_TEST_RD_ROOT=$R ANCHORBOLT_TEST_RD_INTERVAL_SEC=1 \
     "$BIN" start -p "$T/app/smokeapp" --port "$NO_DISK_MCP_PORT" --server "$URL" --token "$TOKEN" \
     --no-disk --thumb-interval 0 >> "$T/start-nodisk.log" 2>&1 &
-START_PID=$!
+START_PID=$!; ab_track_pid "$START_PID"
 sleep 5
-check "f. no tool was run" [ "$(wc -l < "$RD_FAKE/calls.log")" = "$CALLS0" ]
+check "f. no tool was run" [ "$(ab_count < "$RD_FAKE/calls.log")" = "$CALLS0" ]
 stop_start
 stop_serve
 echo
 echo "summary:"
-for r in "${RESULTS[@]}"; do echo "  $r"; done
+for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $r"; done
+echo "$((${#RESULTS[@]} - FAILS - SKIPS)) passed, $FAILS failed, $SKIPS skipped"
 [ $FAILS -eq 0 ]
