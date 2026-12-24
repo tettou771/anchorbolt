@@ -101,7 +101,7 @@ struct Setting {
 struct Item {
     Item() = default;
     Item(string k, string l, string d, vector<Setting> s)
-        : key(move(k)), label(move(l)), detail(move(d)), settings(move(s)) {}
+        : key(std::move(k)), label(std::move(l)), detail(std::move(d)), settings(std::move(s)) {}
     string key, label, detail;
     vector<Setting> settings;
     // One line printed when the item is applied: what it does not do.

@@ -50,6 +50,9 @@ endif()
 # TrussC's tcxTls (all of Mbed TLS) into either binary as well: two PSA cores would
 # define every psa_* twice.
 include(FetchContent)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
 FetchContent_Declare(tfpsacrypto
     URL https://github.com/Mbed-TLS/TF-PSA-Crypto/releases/download/tf-psa-crypto-1.1.2/tf-psa-crypto-1.1.2.tar.bz2
     URL_HASH SHA256=799764c15cebd0d8cc161c71f9601009b2992f471828739fb4d72573b87f8298
