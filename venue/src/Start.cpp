@@ -68,6 +68,7 @@ static const char* const kAppMcpHost = "127.0.0.1";
 #include <windows.h>
 #include <sddl.h>
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "user32.lib")   // session window, SM_SHUTTINGDOWN
 #else
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -177,7 +178,151 @@ atomic<uint64_t> g_appLaunch{0};
 atomic<int> g_appWinW{0}, g_appWinH{0};
 atomic<int> g_appFps{0};   // 0 = not known
 atomic<uint64_t> g_appUp{0};   // bumped each time a launch turns healthy
-void onSignal(int) { g_stop = true; }
+
+// Why the supervisor stops: a suffix on the stop event's text. The first
+// reason given wins (a shutdown that also closes the terminal stays a
+// shutdown). Set from signal handlers too, so a lock-free int.
+enum StopReason : int { kStopUnknown = 0, kStopShutdown, kStopSessionEnded,
+                        kStopSessionEnding, kStopTerminalClosed, kStopConsoleClosed,
+                        kStopAsked };
+atomic<int> g_stopReason{kStopUnknown};
+static_assert(atomic<int>::is_always_lock_free, "set from signal handlers");
+// Windows: the stop comes from the end of the session (WM_ENDSESSION, or a
+// logoff/shutdown console event). The app is then closed but, if it is still
+// running when the time is up, left for Windows to end instead of killed.
+atomic<bool> g_sessionEnd{false};
+// Windows: a session end was queried and then cancelled (WM_ENDSESSION with
+// FALSE). Until the next query, SM_SHUTTINGDOWN alone does not count.
+atomic<bool> g_sessionEndCancelled{false};
+
+// When the stop was asked for (steady clock, ns; 0 = not yet): where
+// "stop path finished in N ms" counts from. The first call wins.
+atomic<int64_t> g_stopAskedNs{0};
+
+void noteStopAsked() {
+    int64_t none = 0;
+    int64_t now = chrono::duration_cast<chrono::nanoseconds>(
+        chrono::steady_clock::now().time_since_epoch()).count();
+    g_stopAskedNs.compare_exchange_strong(none, now);
+}
+
+int64_t msSinceStopAsked() {
+    noteStopAsked();   // not recorded yet: counts from now
+    int64_t now = chrono::duration_cast<chrono::nanoseconds>(
+        chrono::steady_clock::now().time_since_epoch()).count();
+    return (now - g_stopAskedNs.load()) / 1000000;
+}
+
+// Async-signal-safe: the reason and the flag only (onSignal).
+void markStop(StopReason why) {
+    int none = kStopUnknown;
+    if (why != kStopUnknown) g_stopReason.compare_exchange_strong(none, why);
+    g_stop = true;
+}
+
+// From threads (the console handler, the session window, the loop): the
+// time of the request is recorded too.
+void requestStop(StopReason why) {
+    noteStopAsked();
+    markStop(why);
+}
+
+const char* stopReasonText(int why) {
+    switch (why) {
+        case kStopShutdown:       return "system shutdown";
+        case kStopSessionEnded:   return "session ended";
+        case kStopSessionEnding:  return "session ending";
+        case kStopTerminalClosed: return "terminal closed";
+        case kStopConsoleClosed:  return "console closed";
+        case kStopAsked:          return "asked to close";
+        default:                  return "";
+    }
+}
+
+// The clock is not read here (not async-signal-safe everywhere): for a
+// signal, the stop counts from when start first noticed it (the loop, or
+// the stop watcher, which looks every 100 ms).
+void onSignal(int sig) {
+#ifndef _WIN32
+    if (sig == SIGHUP) { markStop(kStopTerminalClosed); return; }
+#endif
+    (void)sig;
+    markStop(kStopUnknown);
+}
+
+// The end of the stop path (records out, cursor saved), for OS notifications
+// that must not return before it: on Windows the process is ended as soon as
+// a console close/logoff/shutdown handler or WM_ENDSESSION returns. Each
+// waiter has its own bound, so a stop path that hangs can never hold up the
+// system longer than that.
+class StopGate {
+public:
+    void done() {
+        {
+            lock_guard<mutex> lock(mu_);
+            done_ = true;
+        }
+        cv_.notify_all();
+    }
+    bool isDone() {
+        lock_guard<mutex> lock(mu_);
+        return done_;
+    }
+    // True when the stop path finished within `bound`.
+    bool wait(chrono::milliseconds bound) {
+        unique_lock<mutex> lock(mu_);
+        return cv_.wait_for(lock, bound, [&] { return done_; });
+    }
+private:
+    mutex mu_;
+    condition_variable cv_;
+    bool done_ = false;
+};
+// Never destroyed (like g_store): a console handler thread Windows started
+// may still wait on it while the process exits.
+StopGate& g_stopGate = *new StopGate;
+// What a waiter gives the stop path: under the ~5 s Windows allows a console
+// handler or a session-end message before ending the process.
+constexpr chrono::milliseconds kStopWaitConsole{4500};
+constexpr chrono::milliseconds kStopWaitEndSession{4000};
+// When the stop watcher says the stop path is still running: before either
+// bound above, so the line is written while the process is still alive.
+constexpr chrono::milliseconds kStopWarnAfter{3500};
+static_assert(kStopWarnAfter < kStopWaitEndSession && kStopWarnAfter < kStopWaitConsole);
+// At a session end, how long the app gets to close on WM_CLOSE before it is
+// left to Windows: short enough that it is released well before the 4 s
+// above run out (a process ended with the app still in its job would take
+// the app with it).
+constexpr int kSessionEndCloseMs = 2000;
+
+// Is the operating system going down right now? The reason to stop with, or
+// kStopUnknown when it is not. Asked once when the app has exited and when a
+// stop came without a reason, never per poll.
+//   Windows: GetSystemMetrics(SM_SHUTTINGDOWN), which is set for this session
+//            at sign-out as well as at shutdown: "session ending". Not after
+//            a session end we saw cancelled (until the next query).
+//   Linux:   the system manager's own state, `systemctl is-system-running`
+//            = "stopping" (set from the moment the shutdown job is queued).
+//            No file says so for an immediate shutdown (/run/nologin and
+//            /run/systemd/shutdown/scheduled appear only for a scheduled
+//            one, and /run/nologin also by hand), and asking over D-Bus
+//            would need a D-Bus client; systemctl answers in milliseconds.
+//            Found on PATH, bounded by `timeout`; only where systemd runs.
+//   macOS:   not detected ("" reason; launchd's SIGTERM still stops cleanly).
+StopReason systemGoingDown() {
+#ifdef _WIN32
+    if (g_sessionEndCancelled) return kStopUnknown;
+    return GetSystemMetrics(SM_SHUTTINGDOWN) != 0 ? kStopSessionEnding : kStopUnknown;
+#elif defined(__linux__)
+    error_code ec;
+    if (!fs::exists("/run/systemd/system", ec)) return kStopUnknown;
+    string out;
+    sysutil::runCapture("timeout 2 systemctl is-system-running", out);   // non-zero unless "running"
+    return sysutil::trimWs(out) == "stopping" ? kStopShutdown : kStopUnknown;
+#else
+    return kStopUnknown;
+#endif
+}
 
 // Sleep in small slices so SIGINT stays responsive.
 void sleepChecked(double sec) {
@@ -5918,6 +6063,11 @@ bool pollExit(Proc& p, string& how, bool& giveUp) {
 
 // WM_CLOSE to the app's top-level windows first (a clean quit request — the
 // sokol window handles it), then TerminateProcess. Windows has no SIGTERM.
+//
+// At the end of the session (g_sessionEnd) the app gets kSessionEndCloseMs
+// instead, and if it is still running then it is released, not killed: out
+// of the job's kill-on-close, so it outlives us and Windows ends it with its
+// own session-end messages and timeouts, as it would without a supervisor.
 void terminateApp(Proc& p) {
     struct Ctx { DWORD pid; };
     Ctx ctx{p.pid};
@@ -5927,6 +6077,20 @@ void terminateApp(Proc& p) {
         if (wpid == ((Ctx*)lp)->pid) PostMessageA(h, WM_CLOSE, 0, 0);
         return TRUE;
     }, (LPARAM)&ctx);
+    if (g_sessionEnd) {
+        if (WaitForSingleObject(p.process, kSessionEndCloseMs) == WAIT_OBJECT_0) return;
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};   // no KILL_ON_JOB_CLOSE
+        bool released = !p.job || SetInformationJobObject(p.job, JobObjectExtendedLimitInformation,
+                                                          &li, sizeof(li));
+        string msg = released
+            ? "app still running " + to_string(kSessionEndCloseMs) +
+              " ms into the session end: left for Windows to end, not killed"
+            : "app still running at the session end and could not be released from its job"
+              " (error " + to_string(GetLastError()) + "): it ends with us";
+        logNotice("anchorbolt") << msg;
+        eventLog(msg);
+        return;
+    }
     if (WaitForSingleObject(p.process, 5000) != WAIT_OBJECT_0) {
         logWarning("anchorbolt") << "app ignored WM_CLOSE for 5s; terminating";
         TerminateProcess(p.process, 1);
@@ -5940,6 +6104,136 @@ void closeProc(Proc& p) {
     if (p.job) CloseHandle(p.job);
     p = Proc{};
 }
+
+// --- Windows: stopping with the session ---------------------------------------
+// start is a console program that loads user32, so Windows treats it as a GUI
+// program at logoff and shutdown: its console handler gets CTRL_CLOSE_EVENT
+// (console window closed) but never CTRL_LOGOFF_EVENT / CTRL_SHUTDOWN_EVENT.
+// Those arrive as WM_QUERYENDSESSION / WM_ENDSESSION, and only at a top-level
+// window (a message-only window gets no broadcasts), so a hidden one on a
+// thread of its own receives them. Both paths return only when the stop path
+// has finished or their bound has passed: the process is ended as soon as
+// they return.
+
+// Ctrl+C / Ctrl+Break: the loop stops as before and the process lives on.
+// Close / logoff / shutdown: wait for the stop path, then let it end.
+BOOL WINAPI consoleCtrl(DWORD type) {
+    switch (type) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+            requestStop(kStopUnknown);
+            return TRUE;
+        case CTRL_CLOSE_EVENT:    requestStop(kStopConsoleClosed); break;
+        case CTRL_LOGOFF_EVENT:   g_sessionEnd = true; requestStop(kStopSessionEnded); break;
+        case CTRL_SHUTDOWN_EVENT: g_sessionEnd = true; requestStop(kStopShutdown); break;
+        default: return FALSE;
+    }
+    g_stopGate.wait(kStopWaitConsole);
+    return TRUE;
+}
+
+const wchar_t kSessionWindowClass[] = L"AnchorBoltVenueSession";
+constexpr UINT kSessionWindowQuit = WM_APP + 1;   // our own "end the thread"...
+atomic<bool> g_sessionWindowQuitting{false};      // ...honoured only once we post it
+
+// ENDSESSION_CLOSEAPP is the Restart Manager (an installer or update wants
+// files we hold): the system keeps running, so that is a request to close,
+// not the end of the session.
+LRESULT CALLBACK sessionWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_QUERYENDSESSION:
+            // Agree at once; the stop starts when the session really ends
+            // (another program may still cancel it). The reason is what
+            // Windows shows if it lists programs holding up the shutdown.
+            if (!(lp & ENDSESSION_CLOSEAPP)) {
+                g_sessionEndCancelled = false;
+                ShutdownBlockReasonCreate(h, L"AnchorBolt is recording that the app stopped");
+            }
+            return TRUE;
+        case WM_ENDSESSION:
+            if (!wp) {
+                // Cancelled: SM_SHUTTINGDOWN no longer says anything.
+                if (!(lp & ENDSESSION_CLOSEAPP)) g_sessionEndCancelled = true;
+            } else if (lp & ENDSESSION_CLOSEAPP) {
+                requestStop(kStopAsked);
+                g_stopGate.wait(kStopWaitEndSession);
+            } else {
+                g_sessionEnd = true;
+                requestStop((lp & ENDSESSION_LOGOFF) ? kStopSessionEnded : kStopShutdown);
+                g_stopGate.wait(kStopWaitEndSession);
+            }
+            ShutdownBlockReasonDestroy(h);
+            return 0;
+        case WM_CLOSE:
+            // From outside (taskkill without /f): a polite request to stop.
+            requestStop(kStopAsked);
+            return 0;
+        case kSessionWindowQuit:
+            if (g_sessionWindowQuitting) DestroyWindow(h);
+            return 0;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+// The hidden window's thread. Its message loop only ever sees this thread's
+// own messages; the supervised app's windows live in another process.
+class SessionWatch {
+public:
+    void start() {
+        thread_ = thread([this] { run(); });
+        unique_lock<mutex> lock(mu_);
+        cv_.wait_for(lock, chrono::seconds(2), [&] { return ready_; });
+    }
+    // Normal stop: end the thread (after the stop gate opened, so a
+    // WM_ENDSESSION in progress returns first).
+    void stop() {
+        if (!thread_.joinable()) return;
+        HWND h;
+        {
+            lock_guard<mutex> lock(mu_);
+            h = hwnd_;
+        }
+        g_sessionWindowQuitting = true;
+        if (h && PostMessageW(h, kSessionWindowQuit, 0, 0)) thread_.join();
+        else thread_.detach();   // never came up: nothing to wait for
+    }
+private:
+    void run() {
+        HINSTANCE inst = GetModuleHandleW(nullptr);
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = sessionWndProc;
+        wc.hInstance = inst;
+        wc.lpszClassName = kSessionWindowClass;
+        RegisterClassW(&wc);
+        // Top-level and never shown: WS_OVERLAPPED without WS_VISIBLE.
+        HWND h = CreateWindowExW(0, kSessionWindowClass, L"AnchorBolt venue", WS_OVERLAPPED,
+                                 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
+        {
+            lock_guard<mutex> lock(mu_);
+            hwnd_ = h;
+            ready_ = true;
+        }
+        cv_.notify_all();
+        if (!h) {
+            logWarning("anchorbolt") << "no session window (error " << GetLastError()
+                                     << "): a logoff or shutdown will not be reported as a stop";
+            return;
+        }
+        MSG m;
+        while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    thread thread_;
+    mutex mu_;
+    condition_variable cv_;
+    bool ready_ = false;
+    HWND hwnd_ = nullptr;
+};
 
 #else  // POSIX
 
@@ -6153,8 +6447,15 @@ int cmdStart(const vector<string>& args) {
     // Raw port probes may run before any library socket use.
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
-    // Console close / logoff / shutdown all funnel into the same clean stop.
-    SetConsoleCtrlHandler([](DWORD) -> BOOL { g_stop = true; return TRUE; }, TRUE);
+    // Console close / logoff / shutdown all funnel into the same clean stop
+    // (consoleCtrl, SessionWatch).
+    SetConsoleCtrlHandler(consoleCtrl, TRUE);
+    // At shutdown Windows notifies processes from the highest level down
+    // (applications: 0x100-0x3FF, default 0x280): at the top of that range we
+    // hear of it before the app we supervise does, so the stop is recorded
+    // and the app is closed by us, not ended under us first. NORETRY: if we
+    // overrun, Windows ends us without a dialog instead of waiting.
+    SetProcessShutdownParameters(0x3FF, SHUTDOWN_NORETRY);
 #endif
     StartOptions opt;
     // Read before anything sets it (the Windows spawn path sets it in our own
@@ -6404,10 +6705,18 @@ int cmdStart(const vector<string>& args) {
         error_code ec;
         fs::remove(mcpTokenFile, ec);   // a leftover of a run that was killed
     }
+    // Says, while the process is still alive, when the stop path overruns
+    // (an OS notification lets the process end at its own bound). The
+    // stop path itself says when it finished (finish below).
+    thread stopWatch;
+#ifdef _WIN32
+    SessionWatch sessionWatch;
+#endif
     // Exit with the fleet-server threads done. When one overran its drain it is
     // still inside a request (curl, the logger) and must not meet the static
     // destructors: everything durable is written by then (event lines and the
     // cursor are saved synchronously), so the process ends at once instead.
+    // The stop gate opens last: whoever waits on it may let the OS end us.
     auto finish = [&](int rc) -> int {
         if (mcpTokenWritten) {
             error_code ec;
@@ -6418,6 +6727,20 @@ int cmdStart(const vector<string>& args) {
         bool clean = true;
         if (push) clean = push->shutdown() && clean;
         if (channel) clean = channel->shutdown() && clean;
+        // Before the gate opens: a console handler or WM_ENDSESSION waiting
+        // on it lets Windows end the process the moment it returns. Both
+        // writes are flushed when they return (the console with endl, the
+        // event line through a file closed per line).
+        if (g_stop) {
+            string msg = "stop path finished in " + to_string(msSinceStopAsked()) + " ms";
+            logNotice("anchorbolt") << msg;
+            eventLog(msg);
+        }
+        g_stopGate.done();
+        if (stopWatch.joinable()) stopWatch.join();
+#ifdef _WIN32
+        sessionWatch.stop();
+#endif
         if (!clean) {
             logNotice("anchorbolt") << "exiting with a fleet-server request still in flight";
             cout.flush();
@@ -6464,6 +6787,27 @@ int cmdStart(const vector<string>& args) {
 
     signal(SIGINT, onSignal);
     signal(SIGTERM, onSignal);
+#ifndef _WIN32
+    // The terminal it runs in was closed: a stop like any other, unless we
+    // were started to survive that (nohup leaves SIGHUP ignored).
+    if (signal(SIGHUP, onSignal) == SIG_IGN) signal(SIGHUP, SIG_IGN);
+#else
+    sessionWatch.start();
+#endif
+    stopWatch = thread([] {
+        while (!g_stop && !g_stopGate.isDone()) this_thread::sleep_for(chrono::milliseconds(100));
+        if (!g_stop) return;   // ended without a stop request (gave up)
+        // Counted from the request, like the "finished" line.
+        auto left = kStopWarnAfter - chrono::milliseconds(msSinceStopAsked());
+        if (left < chrono::milliseconds(0)) left = chrono::milliseconds(0);
+        // Into the supervisor log too: after a shutdown it is the one place
+        // that says whether the stop path had the time it needed.
+        if (!g_stopGate.wait(left)) {
+            string msg = "stop path still running after " + to_string(kStopWarnAfter.count()) + " ms";
+            logWarning("anchorbolt") << msg;
+            eventLog(msg);
+        }
+    });
 
     logNotice("anchorbolt") << "supervising " << opt.runPath
                        << " (mcp port " << opt.port << ", " << g_store->describe() << ")";
@@ -6511,6 +6855,23 @@ int cmdStart(const vector<string>& args) {
         rdScanner = make_unique<RdScanner>(datadir::stateBase() / opt.appId / "tmp" / ("rd-scan-" + pid));
     }
     int restarts = 0;
+    // The stop event, once. Recorded (spooled with fsync) and on its way to
+    // the server BEFORE the app is stopped and the sinks are flushed: an OS
+    // that ends the process part-way through the stop path still finds it.
+    bool stopRecorded = false;
+    auto recordStop = [&]() {
+        if (stopRecorded) return;
+        stopRecorded = true;
+        noteStopAsked();   // a signal records no time of its own
+        if (g_stopReason.load() == kStopUnknown)   // e.g. SIGTERM from a system going down
+            if (StopReason r = systemGoingDown(); r != kStopUnknown) g_stopReason = r;
+        string why = stopReasonText(g_stopReason.load());
+        string text = "anchorbolt stopped (restarts: " + to_string(restarts) +
+                      (why.empty() ? "" : "; " + why) + ")";
+        logNotice("anchorbolt") << text;
+        eventLog(text);
+        fireEvent("stop", text);
+    };
     while (!g_stop) {
         // The app's log for this run (a daily file, or none with --no-disk).
         string logFile = g_store->appLogTarget();
@@ -6539,6 +6900,13 @@ int cmdStart(const vector<string>& args) {
         Proc proc = spawnApp(opt, logFile, g_store, launchToken);
         if (!proc.valid()) {
 #ifdef _WIN32
+            // No new processes while Windows shuts down: that is the stop.
+            if (StopReason r = systemGoingDown(); r != kStopUnknown) {
+                logNotice("anchorbolt") << "app not started again: the session is ending";
+                eventLog("app not started again: the session is ending");
+                requestStop(r);
+                break;
+            }
             // CreateProcess fails synchronously — almost always a bad path.
             logError("anchorbolt") << "app failed to launch (bad path?); giving up";
             eventLog("app failed to launch; giving up");
@@ -6862,12 +7230,27 @@ int cmdStart(const vector<string>& args) {
         }
 
         if (g_stop) {
+            recordStop();
             if (childAlive) terminateApp(proc);
             closeProc(proc);
             waitOutputReaders(1000);   // its last lines, before the final push
             break;
         }
         closeProc(proc);
+
+        // The app ended because the session or the system is going down
+        // (Windows may end it before we hear of the session end; a Linux
+        // session takes its display away): that is the stop, not an
+        // incident. No restart event, no respawn, no update rollback.
+        if (StopReason r = rebooting ? kStopUnknown : systemGoingDown(); r != kStopUnknown) {
+            string msg = "app ended (" + restartReason + "), " + stopReasonText(r) + ": stopping";
+            logNotice("anchorbolt") << msg;
+            eventLog(msg);
+            requestStop(r);
+            recordStop();
+            waitOutputReaders(1000);
+            break;
+        }
 
         if (rebooting) {
             // The app is down. Records to disk and the event out (briefly),
@@ -6935,9 +7318,7 @@ int cmdStart(const vector<string>& args) {
         }
     }
 
-    logNotice("anchorbolt") << "anchorbolt stopped (restarts: " << restarts << ")";
-    eventLog("anchorbolt stopped (restarts: " + to_string(restarts) + ")");
-    fireEvent("stop", "anchorbolt stopped (restarts: " + to_string(restarts) + ")");
+    recordStop();
     if (channel) channel->stop();   // its last results go out while the records drain
     if (notifier) {
         notifier->flushAndStop();

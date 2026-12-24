@@ -126,6 +126,14 @@ jobs:
           "$server" token agent new ci --data "$work/data" | grep -q 'tc-'
           "$server" token list --data "$work/data"
 
+      # The end of the Windows session is a stop: the test sends the
+      # supervisor's hidden window what Windows sends at shutdown.
+      - name: Windows session-end smoke
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./scripts/dev/windows-session-smoke.ps1 -Binary "$PWD\venue\bin\anchorbolt.exe"
+
       - name: Linux serve smoke
         if: runner.os == 'Linux'
         shell: bash
