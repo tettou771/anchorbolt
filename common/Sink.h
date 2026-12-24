@@ -116,7 +116,7 @@ private:
         std::chrono::steady_clock::time_point lastBeat{};
         std::chrono::steady_clock::time_point lastHealthyScoped{};  // per-app kuma (serve)
         bool failing = false;   // one-shot reachability logging
-        bool rateLimited = false;
+        int rateLimits = 0;     // consecutive 429s; 0 after a delivery
     };
 
     void worker();

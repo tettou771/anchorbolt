@@ -21,9 +21,11 @@ namespace {
 constexpr size_t kQueueCap = 50;
 constexpr auto kMinSendInterval = chrono::seconds(1);
 constexpr auto kRetryDelay = chrono::seconds(15);
-// The HTTP client does not expose response headers, so Retry-After cannot be
-// honoured: a 429 waits the ordinary retry delay.
-constexpr auto kRateLimitDelay = kRetryDelay;
+// The HTTP client in use does not expose response headers, so the receiver's
+// own Retry-After is not available: a 429 waits 2 s, doubling on each
+// consecutive 429 up to 60 s, back to 2 s after the next delivery.
+constexpr auto kRateLimitFirst = chrono::seconds(2);
+constexpr auto kRateLimitMax = chrono::seconds(60);
 constexpr size_t kMaxSummaryTypes = 8;
 
 SinkSendResult classifyStatus(int status) {
@@ -33,11 +35,28 @@ SinkSendResult classifyStatus(int status) {
     return SinkSendResult::Retry;
 }
 
-chrono::milliseconds retryAfter(SinkSendResult result) {
+// Consecutive 429s after a response: one more on 429, back to 0 on a
+// delivery, unchanged otherwise (a 5xx between two 429s does not reset it).
+int countRateLimits(int n, int status) {
+    if (status == 429) return n + 1;
+    if (status >= 200 && status < 300) return 0;
+    return n;
+}
+
+// Wait after the n-th consecutive 429 (n >= 1).
+chrono::milliseconds rateLimitWait(int n) {
+    chrono::milliseconds w = kRateLimitFirst;
+    for (int i = 1; i < n && w < kRateLimitMax; ++i) w *= 2;
+    return min<chrono::milliseconds>(w, kRateLimitMax);
+}
+
+// rateLimits = consecutive 429s so far, this one included.
+chrono::milliseconds retryAfter(SinkSendResult result, int rateLimits = 0) {
     switch (result) {
         case SinkSendResult::Done: return kMinSendInterval;
         case SinkSendResult::Retry: return kRetryDelay;
-        case SinkSendResult::RateLimited: return max(kMinSendInterval, kRateLimitDelay);
+        case SinkSendResult::RateLimited:
+            return max<chrono::milliseconds>(kMinSendInterval, rateLimitWait(rateLimits));
     }
     return kRetryDelay;
 }
@@ -391,21 +410,22 @@ SinkSendResult Notifier::send(SinkState& s, const SinkEvent& p) {
     auto res = cli.request(s.cfg.method, "", body, s.cfg.contentType);
 
     SinkSendResult result = classifyStatus(res.statusCode);
+    const int rateLimitsBefore = s.rateLimits;
+    s.rateLimits = countRateLimits(s.rateLimits, res.statusCode);
     if (res.statusCode >= 200 && res.statusCode < 300) {
         if (s.failing) {
             s.failing = false;
             logNotice("anchorbolt") << "sink '" << s.cfg.name << "' reachable again";
         }
-        if (s.rateLimited) {
-            s.rateLimited = false;
+        if (rateLimitsBefore > 0) {
             logNotice("anchorbolt") << "sink '" << s.cfg.name << "' no longer rate-limited";
         }
     } else if (result == SinkSendResult::RateLimited) {
-        if (!s.rateLimited) {
-            s.rateLimited = true;
+        if (rateLimitsBefore == 0) {
             logWarning("anchorbolt") << "sink '" << s.cfg.name
-                                     << "' rate-limited (429); will retry in "
-                                     << kRateLimitDelay.count() << " s";
+                                     << "' rate-limited (429); backing off from "
+                                     << kRateLimitFirst.count() << " s up to "
+                                     << kRateLimitMax.count() << " s";
         }
     } else if (result == SinkSendResult::Done) {
         // The service understood us and said no — retrying can't fix a bad
@@ -435,7 +455,7 @@ SinkSendResult Notifier::attempt(SinkState& s) {
     {
         lock_guard<mutex> lock(mutex_);
         s.sending = false;
-        s.nextAttempt = started + retryAfter(result);
+        s.nextAttempt = started + retryAfter(result, s.rateLimits);
         if (result == SinkSendResult::Done) s.queue.pop_front();
         else mergeLeadingSummaries(s.queue);
     }
@@ -535,8 +555,23 @@ int cmdSelftest(const vector<string>&) {
 
     check(retryAfter(SinkSendResult::Done) == kMinSendInterval, "done pacing");
     check(retryAfter(SinkSendResult::Retry) == kRetryDelay, "retry delay");
-    check(retryAfter(SinkSendResult::RateLimited) == max(kMinSendInterval, kRateLimitDelay),
+    check(rateLimitWait(1) == chrono::seconds(2) && rateLimitWait(2) == chrono::seconds(4) &&
+          rateLimitWait(3) == chrono::seconds(8) && rateLimitWait(4) == chrono::seconds(16) &&
+          rateLimitWait(5) == chrono::seconds(32), "429 waits 2, 4, 8, 16, 32 s");
+    check(rateLimitWait(6) == kRateLimitMax && rateLimitWait(100) == kRateLimitMax,
+          "429 wait capped at 60 s");
+    check(retryAfter(SinkSendResult::RateLimited, 1) == kRateLimitFirst &&
+          retryAfter(SinkSendResult::RateLimited, 7) == kRateLimitMax,
           "rate-limit delay");
+    int n = 0;
+    for (int status : {429, 429, 429}) n = countRateLimits(n, status);
+    check(n == 3 && retryAfter(SinkSendResult::RateLimited, n) == chrono::seconds(8),
+          "three consecutive 429s wait 8 s");
+    n = countRateLimits(n, 503);
+    check(n == 3, "a 5xx between 429s keeps the step");
+    n = countRateLimits(n, 200);
+    check(n == 0 && retryAfter(SinkSendResult::RateLimited, countRateLimits(n, 429)) == kRateLimitFirst,
+          "a delivery resets the step to 2 s");
 
     NotSent t;
     check(t.empty(), "new tally is empty");
