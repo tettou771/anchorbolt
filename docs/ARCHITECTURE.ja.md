@@ -624,24 +624,30 @@ venue からのイベントは、起きてから `--notify-within`（デフォ�
 | Linux、ターミナルで起動していて、そのターミナルを閉じた | SIGHUP | `stop … terminal closed` |
 | Linux、シャットダウンでアプリが先に終わった（ディスプレイが無くなった） | `systemctl is-system-running` が `stopping` | `stop … system shutdown`、`restart` は無し |
 | macOS、シャットダウン時の launchd | SIGTERM、launchd の終了待ちの後に SIGKILL | `stop`（理由なし：macOS には問い合わせない） |
-| Windows、シャットダウン | 隠しウィンドウへの `WM_QUERYENDSESSION` / `WM_ENDSESSION`。`WM_ENDSESSION` は stop の処理のために最大 4 秒待たせる | `stop … system shutdown`。アプリは閉じるか、Windows に任せる（下記） |
-| Windows、サインアウト | 同じもので、`ENDSESSION_LOGOFF` 付き | `stop … session ended`。アプリの扱いも同じ |
+| Windows、シャットダウン | 隠しウィンドウへの `WM_QUERYENDSESSION` / `WM_ENDSESSION`。`WM_ENDSESSION` は stop の処理のために最大 4 秒待たせる | `stop … system shutdown`。アプリは閉じるか、Windows に任せる（下記）。Windows 11 で、`shutdown /s /t 0`、別のユーザーのセッションから求めた再起動、高速スタートアップが有効なときの *スタート → シャットダウン*（ハイブリッド シャットダウン：電源を入れるとサインイン時に新しいスーパーバイザーとアプリが起動する）で確認 |
+| Windows、サインアウト | 同じもので、`ENDSESSION_LOGOFF` 付き | `stop … session ended`。アプリの扱いも同じ（Windows 11 で確認） |
 | Windows、セッションの終了中にアプリが先に終わった | `SM_SHUTTINGDOWN`（シャットダウンだけでなくサインアウトでも立つ） | `stop … session ending`、`restart` は無し |
 | Windows、Restart Manager（インストーラーや更新がプログラムを閉じる：`ENDSESSION_CLOSEAPP`） | `WM_QUERYENDSESSION` / `WM_ENDSESSION`。Windows は動き続ける | `stop … asked to close`、普通の停止。次のサインインか起動まで、スーパーバイザーを起動し直すものは無い |
 | Windows、コンソールウィンドウを閉じた | `CTRL_CLOSE_EVENT`。ハンドラーが最大 4.5 秒待つ | `stop … console closed` |
 | Windows、`/f` なしの `taskkill` | 隠しウィンドウへの `WM_CLOSE` | `stop … asked to close`。スーパーバイザーが自分のコンソールウィンドウを持っているときは `taskkill` がそのウィンドウも閉じ、stop は `console closed` になる（`CTRL_CLOSE_EVENT`。Windows 11 で確認） |
-| 強制シャットダウン（Windows の `shutdown /s /f`）、`taskkill /f`、SIGKILL | 何も届かない | `stop` なし：電源断と同じに見える |
-| Windows、タスク スケジューラがタスクを終わらせる（*終了*、3 日の制限、バッテリ） | 未確認：プロセスを終了させるなら何も届かない、先に `WM_CLOSE` を送るなら `stop … asked to close` | 未確認 |
-| 休止状態／スリープ（多くの UPS エージェントはシャットダウンの代わりにこれを行う） | 何も届かない：プロセスは止まるのではなく凍結される | `stop` なし。眠っている間は `offline`、復帰後は同じ pid、連続したシーケンスのまま `online` |
+| Windows、強制シャットダウン（`shutdown /s /f`） | シャットダウンと同じメッセージ | `stop … system shutdown`（Windows 11 で確認） |
+| `taskkill /f`、SIGKILL | 何も届かない | `stop` なし：電源断と同じに見える |
+| Windows、タスク スケジューラがタスクを終わらせる：*終了*（`schtasks /end`）、または既定の *Stop if the computer switches to battery power* のままバッテリ電源に切り替わった | 隠しウィンドウへの `WM_CLOSE` | `stop … asked to close`（Windows 11 で確認。バッテリでは電源が切り替わって約 1 秒後）。AC 電源が戻ってもタスクは起動し直され**ない** |
+| Windows、タスク スケジューラの制限 *Stop the task if it runs longer than*（既定は 3 日） | 未確認。*終了* と同じになるはず | 未確認 |
+| 休止状態／スリープ（多くの UPS エージェントはシャットダウンの代わりにこれを行う） | 何も届かない：プロセスは止まるのではなく凍結される | `stop` なし。眠っている間は `offline`、復帰後は同じ pid、連続したシーケンスのまま `online`。Windows 11 で確認（`shutdown /h`、31 分後に復帰）：同じプロセスが動き続け、再起動も、アプリが応答しないという報告も無かった |
 | 電源断 | 何も届かない | `stop` なし |
 
-Windows の詳細。`anchorbolt start` は user32 を読み込むコンソールプログラムなので、Windows はサインアウトとシャットダウンのとき GUI プログラムとして扱います：コンソールハンドラーには `CTRL_LOGOFF_EVENT` も `CTRL_SHUTDOWN_EVENT` も届かず、代わりにトップレベルウィンドウへのウィンドウメッセージとして届きます。スーパーバイザーは、監視しているアプリより先に知らされるよう求めます（`SetProcessShutdownParameters`、アプリケーション用の範囲の最上位）。これで Windows がアプリに触る前に stop を記録できます。サインアウトとシャットダウンでは、その後アプリのウィンドウに `WM_CLOSE` を送り、2 秒待ちます。それでも動いているアプリは**殺さずに手放します**：ジョブの kill-on-close から外し、終了させずにスーパーバイザーだけが終わるので、アプリは後で Windows が自分のセッション終了のメッセージと待ち時間で終わらせます——スーパーバイザーが無い場合と同じです。スーパーバイザーのログにそう残ります（`app still running 2000 ms into the session end: left for Windows to end, not killed`）。それ以外の停止（コンソールを閉じた、`taskkill`、Restart Manager、Ctrl+C）では、これまで通りアプリを閉じて、5 秒後に殺します。
+Windows の詳細。`anchorbolt start` は user32 を読み込むコンソールプログラムなので、Windows はサインアウトとシャットダウンのとき GUI プログラムとして扱います：コンソールハンドラーには `CTRL_LOGOFF_EVENT` も `CTRL_SHUTDOWN_EVENT` も届かず、代わりにトップレベルウィンドウへのウィンドウメッセージとして届きます。スーパーバイザーは、監視しているアプリより先に知らされるよう求めます（`SetProcessShutdownParameters`、アプリケーション用の範囲の最上位）。これで Windows がアプリに触る前に stop を記録できます。サインアウトとシャットダウンでは、その後アプリのウィンドウに `WM_CLOSE` を送り、2 秒待ちます。それでも動いているアプリは**殺さずに手放します**：ジョブの kill-on-close から外し、終了させずにスーパーバイザーだけが終わるので、アプリは後で Windows が自分のセッション終了のメッセージと待ち時間で終わらせます——スーパーバイザーが無い場合と同じです。スーパーバイザーのログにそう残ります（`app still running 2000 ms into the session end: left for Windows to end, not killed`）。`WM_CLOSE` を無視するコンソールアプリで Windows 11 で確認した結果：stop は `system shutdown`、このログの行が書かれ、"this app is preventing shutdown" の画面は出ず、シャットダウンが約 11 秒長くかかりました。それ以外の停止（コンソールを閉じた、`taskkill`、Restart Manager、Ctrl+C）では、これまで通りアプリを閉じて、5 秒後に殺します。
 
 Restart Manager による停止の後は、マシンは動いているのにスーパーバイザーがいません：起動しているもの（タスクなど）の次のサインインか起動まで、何も起動し直しません。（`RegisterApplicationRestart` に登録すれば、更新の後に Windows が起動し直してくれます。まだしていません。）
 
-待ち時間は Windows が許す約 5 秒より短く区切ってあります。stop の処理は、待っているハンドラーを返す前に自分で `stop path finished in N ms`（N は停止を求められた時から）をスーパーバイザーのログに書き、長引いたときは監視スレッドが、どちらの待ち時間も切れる前に `stop path still running after 3500 ms` を書きます。`SM_SHUTTINGDOWN` は、前回の問い合わせ以降にセッション終了の取り消しを見ていない間だけ信用します。
+待ち時間は Windows が許す約 5 秒より短く区切ってあります。stop の処理は、待っているハンドラーを返す前に自分で `stop path finished in N ms`（N は停止を求められた時から）をスーパーバイザーのログに書き、長引いたときは監視スレッドが、どちらの待ち時間も切れる前に `stop path still running after 3500 ms` を書きます。`SM_SHUTTINGDOWN` は、前回の問い合わせ以降にセッション終了の取り消しを見ていない間だけ信用します。表のうち Windows 11 で試したどの場合も、stop の処理は 85〜201 ms で終わり、`stop` は同じ秒のうちに fleet server に届きました。
 
-**タスク スケジューラからスーパーバイザーを起動する場合**（Windows 用の `anchorbolt autostart` はまだありません）：新しいタスクは既定で、コンピューターがバッテリ電源に切り替わると停止され、バッテリ電源では開始されず、3 日間動き続けると停止されます。USB でつないだ UPS はバッテリとして見えるので、停電した瞬間にタスクが——そしてアプリも——終わらされます。シャットダウンよりずっと前です（そのとき `stop` が記録されるかは未確認。表を参照）。タスクのプロパティで次の 3 つのチェックを外してください（英語版 Windows の表記。日本語版では同じ位置にある同じ意味の項目）：*Conditions → Stop if the computer switches to battery power*、*Conditions → Start the task only if the computer is on AC power*、*Settings → Stop the task if it runs longer than*（3 days）。
+**取り消したシャットダウンの後も venue は止まったまま**です（既知の制限）。Windows は、別のプログラムがシャットダウンを止めるより前に、セッションが終わることをプログラムに知らせます。そして、ユーザーが"this app is preventing shutdown" の画面で取り消しても、それは知らせません。その時点でスーパーバイザーはもう止まっていて（`stop … system shutdown`、シャットダウンが始まって約 1 秒後。Windows 11 で確認）、起動しているものの次のサインインか起動まで、何も起動し直しません。シャットダウンを取り消したら、venue を起動し直すか、サインインで起動するタスクならサインアウトしてサインインし直してください。
+
+未確認のもの：実際のインストール中の Restart Manager（上の表の行はコードの動き）、タスク スケジューラの 3 日の制限、macOS と実機の Linux でのシャットダウン。
+
+**タスク スケジューラからスーパーバイザーを起動する場合**（Windows 用の `anchorbolt autostart` はまだありません）：新しいタスクは既定で、コンピューターがバッテリ電源に切り替わると停止され、バッテリ電源では開始されず、3 日間動き続けると停止されます。USB でつないだ UPS はバッテリとして見えるので、停電した瞬間にタスクが——そしてアプリも——終わらされます。シャットダウンよりずっと前です。これは `stop … asked to close` として記録され（Windows 11 で確認）、AC 電源が戻ってもタスクは起動し直されないので、マシンがシャットダウンしなくても venue は止まったままです。*Start the task only if the computer is on AC power* があると、バッテリ電源でサインインしたときはタスクがまったく起動されません。タスクのプロパティで次の 3 つのチェックを外してください（英語版 Windows の表記。日本語版では同じ位置にある同じ意味の項目）：*Conditions → Stop if the computer switches to battery power*、*Conditions → Start the task only if the computer is on AC power*、*Settings → Stop the task if it runs longer than*（3 days）。
 
 これは scheduled hours の無いアプリの規則です。hours があるアプリでは、stop ではなく hours で決めます：
 

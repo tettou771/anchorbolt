@@ -7,6 +7,7 @@
 // =============================================================================
 
 #include <TrussC.h>
+#include "Assertion.h"
 #include "HostCheck.h"
 #include "StoreLimits.h"
 #include "ScheduledHours.h"
@@ -201,6 +202,8 @@ int main(int argc, char* argv[]) {
     if (cmd == "hours-selftest") return hours::cmdSelftest(rest);
     // Not in the help either: the server retention limits (StoreLimits.h).
     if (cmd == "limits-selftest") return limits::cmdSelftest(rest);
+    // Not in the help: signed login assertions and their claim boundaries.
+    if (cmd == "assertion-selftest") return assertion::cmdSelftest(rest);
     int rc = cli::rejectOtherBinary(true, cmd);
     if (rc >= 0) return rc;
 
