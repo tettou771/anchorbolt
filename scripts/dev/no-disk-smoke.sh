@@ -21,7 +21,8 @@
 #   scripts/dev/no-disk-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# ports >= 18000. Needs python3, curl, jq. Takes about two minutes.
+# free ports. Needs python3, curl, jq. Takes about two minutes.
+# Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
 BIN=${1:-}
@@ -41,6 +42,9 @@ for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 
+source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
+pick_port PORT MCP_PORT TINY_MCP_PORT LOCAL_MCP_PORT NORMAL_MCP_PORT ORPHAN_MCP_PORT
+
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-nodisk.XXXXXX")
 T=$(cd "$T" && pwd)
 # The venue's whole world: state, config, home, its cwd and its temp dir
@@ -56,8 +60,6 @@ VTMP=$T/vtmp
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$VCWD" "$VTMP" \
          "$T/app" "$T/app2" "$T/app3" "$T/app4" "$T/app5"
 DATA=$T/data
-PORT=$((18000 + RANDOM % 1000 * 2))
-MCP_PORT=$((PORT + 2000))
 URL=http://127.0.0.1:$PORT
 
 SERVE_PID=
@@ -388,7 +390,7 @@ check "a. nothing written at exit either" [ "$SNAP1" = "$SNAP3" ]
 
 log "d. 1 MB budget, chatty app (~300 KB/s of log, 200 KB thumbnails), serve down 30 s"
 APP_SPAM=150 APP_SHOT_BYTES=200000 start_venue "$T/app2" "$T/start-tiny.log" \
-    --server "$URL" --token "$TTOKEN" --no-disk --spool-max-mb 1 --thumb-interval 1 --port $((MCP_PORT + 1))
+    --server "$URL" --token "$TTOKEN" --no-disk --spool-max-mb 1 --thumb-interval 1 --port "$TINY_MCP_PORT"
 sleep 6
 SPID=$START_PID
 BASE=$(rss_kb "$SPID")
@@ -431,7 +433,7 @@ X"
 
 log "f. --no-disk --no-server, 5 s"
 BEFORE=$(venue_files)
-start_venue "$T/app3" "$T/start-local.log" --no-disk --no-server --port $((MCP_PORT + 2))
+start_venue "$T/app3" "$T/start-local.log" --no-disk --no-server --port "$LOCAL_MCP_PORT"
 sleep 5
 stop_venue
 AFTER=$(venue_files)
@@ -445,7 +447,7 @@ echo "  new files: ${NEW:-(none)}"
 check "f. only lock files written" only_allowed "$NEW"
 
 log "g. normal mode (no --no-disk), 8 s"
-start_venue "$T/app4" "$T/start-normal.log" --server "$URL" --token "$NTOKEN" --thumb-interval 2 --port $((MCP_PORT + 3))
+start_venue "$T/app4" "$T/start-normal.log" --server "$URL" --token "$NTOKEN" --thumb-interval 2 --port "$NORMAL_MCP_PORT"
 sleep 8
 stop_venue
 ND=$(ls -d "$XDG_STATE_HOME"/anchorbolt/normal 2>/dev/null)
@@ -466,7 +468,7 @@ while :; do i=$((i + 1)); echo "run $$ line $i"; sleep 0.1; done
 EOF
 chmod +x "$T/app5/smokeapp"
 start_venue "$T/app5" "$T/start-orphan.log" --server "$URL" --token "$OTOKEN" --no-disk \
-    --watchdog-timeout 0 --port $((MCP_PORT + 4))
+    --watchdog-timeout 0 --port "$ORPHAN_MCP_PORT"
 sleep 3
 A=$(app_pid)
 kill -9 "$START_PID"; wait "$START_PID" 2>/dev/null; START_PID=
