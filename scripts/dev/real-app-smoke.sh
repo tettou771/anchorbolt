@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Real TrussC apps -> anchorbolt start -> local anchorbolt-server serve.
 # Checks (ONLY=1,7,... selects numbers; setup always runs):
-#  1 health/PID/FPS/size/memory/CPU; 2 custom status; 3 status JPEG;
+#  1a PID/FPS, 1b size in points, 1c memory/toolLevel, 1d CPU (ONLY=1 selects all); 2 custom status; 3 status JPEG;
 #  4 animated thumbnails; 5 file/tool alerts; 6 Unicode tool arguments;
 #  7a error-result isError/text; 7b exception isError/text (ONLY=7 selects both);
 #  8 slow tool without restart; 9 remote restart;
@@ -266,7 +266,10 @@ run_check() { python3 -I "$HELPER" run "$1" "$URL" "$T" "$OS"; }
 check 'setup: both real apps answer health through their venues; fleet tool lists arrive' run_check setup
 [ "$FAILS" -eq 0 ] || finish
 labels=(
-    '1. probe health matches launched PID, FPS, exact 640x360*dpiScale pixels, memory, Control and CPU on all platforms'
+    '1a. probe health comes from the launched PID with fps > 5'
+    '1b. probe health size is 640x360 in points (App coordinates) at any dpiScale'
+    '1c. probe health reports RSS > 1 MiB and toolLevel Control'
+    '1d. probe health carries cpuSeconds and the venue-derived cpuPercent on every platform'
     '2. custom values have correct modes and frames grow between heartbeats'
     '3. gradient status image reaches the server as exactly 160x90 JPEG'
     '4. probe delivers two distinct JPEG thumbnails over time, both dimensions <=512 and window aspect within 2 px'
@@ -278,10 +281,10 @@ labels=(
     '9. remote restart produces a new live PID confirmed by health'
     '10. all 20000 burst lines, full long/Unicode lines, health gaps <=2 intervals, no restart'
     '11. privateBytes and leakKiB grow by >=40 MiB during a 12 second leak'
-    '12. hang logs unresponsive, restarts within 16 seconds, and reaches server events'
-    '13. crash restarts to healthy new PID and server records abnormal termination'
+    '12. hang logs unresponsive, restarts within the bound derived from the venue watchdog, poll, read timeout, SIGTERM grace and respawn pause (+5 s), and reaches server events'
+    '13. crash restarts to healthy new PID within poll interval + connect timeout + respawn pause (+6 s) and server records abnormal termination'
     '14. approved fleet MCP probe_exit code 7 restarts to healthy new PID and server restart event carries code 7'
-    '15. MCP stops while the same process ticks; watchdog restarts within 16 seconds and server records restart'
+    '15. MCP stops while the same process ticks; watchdog restarts within the derived hang bound and server records restart'
     '16. multi is healthy with two titled windows; venue window choice is printed'
     '17. multi delivers two distinct JPEG thumbnails over time, both dimensions <=512 and window aspect within 2 px'
     '18. explicit window PNGs have exact expected*dpiScale pixel sizes and blue-ish main/orange second mean colours'
@@ -289,7 +292,7 @@ labels=(
 )
 for label in "${labels[@]}"; do
     number=${label%%.*}
-    n=${number%[ab]}
+    n=${number%[abcd]}
     case ",${ONLY:-}," in
         ,,|*,"$n",*) check "$label" run_check "$number" ;;
     esac
