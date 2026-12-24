@@ -7,6 +7,7 @@
 // =============================================================================
 
 #include <TrussC.h>
+#include "Assertion.h"
 #include "HostCheck.h"
 #include "ScheduledHours.h"
 #include "Serve.h"
@@ -189,6 +190,8 @@ int main(int argc, char* argv[]) {
     if (cmd == "host-selftest") return hostcheck::cmdSelftest(rest);
     // Not in the help either: the scheduled hours rules (ScheduledHours.h).
     if (cmd == "hours-selftest") return hours::cmdSelftest(rest);
+    // Not in the help: signed login assertions and their claim boundaries.
+    if (cmd == "assertion-selftest") return assertion::cmdSelftest(rest);
     int rc = cli::rejectOtherBinary(true, cmd);
     if (rc >= 0) return rc;
 
