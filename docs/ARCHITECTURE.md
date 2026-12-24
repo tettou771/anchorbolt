@@ -121,7 +121,7 @@ nothing — the records go out when the server is reachable again:
 
 ```
 <log dir>/spool/
-├── spool.json                  # {"id": <random>, "acked": <seq>} — identity + confirmed position
+├── spool.json                  # {"id": <random>, "acked": <seq>, "reserved": <seq>} — identity + confirmed position + reservation
 ├── rec-0000000000000001.jsonl  # one record per line: {"seq","at","kind","data"}
 ├── rec-0000000000001207.jsonl  #   a new segment every 1 MiB or hour
 └── img-1210.jpg                # the JPEG of a thumb / image record
@@ -135,6 +135,21 @@ The spool has a cap — **3 days or 500 MB, whichever is reached first**
 oldest segments are dropped even unsent, with a line in the supervisor log.
 Heartbeats are not thinned: three days of a 3 s heartbeat is about 86,000
 records, sent in batches of up to 500.
+
+Seqs are handed out in blocks of 1000: `spool.json` holds the bound of the
+current block (`reserved`; no seq at or above it was ever used) and is
+fsynced, with its directory, before a block is used. After a restart,
+numbering continues at that bound, past whatever the last surviving row
+was, so a new record never gets a seq the server may already hold. A killed
+or crashed `start` loses nothing (written lines are in the OS cache). A
+power loss can lose up to about the last minute of non-event records that
+had not been sent yet (events are fsynced); records the server already had
+stay there, and the records made after the restart are all stored, none
+taken for a duplicate. This holds while the spool can be written; a write
+failure is logged and records still go out live. The skipped seqs leave no
+hole: the first record after a restart starts a new segment, the old one is
+deleted once the server holds its rows, and `from` then moves past the
+skipped range.
 
 **Live first.** Sending runs on its own thread. Before each request it
 looks for records of the last ten minutes the server does not hold yet and
