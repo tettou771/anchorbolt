@@ -373,8 +373,10 @@ request（JSON）：
 結果：`{"id": "<command の id>", "ok": true, "result": {...}}` か `{"id", "ok":
 false, "error": "<文>"}`。`result` は restart、update、rollback、reboot では
 `{message}`、`list_tools` では MCP の `tools/list` の結果、`call` では tool の
-返事そのまま（画像の tool なら base64 の JPEG を含む）。live の入力
-（`reply: false`）には結果がありません。tool の呼び出しとその結果は平文で
+返事そのまま（画像の tool なら base64 の JPEG を含む）。app の tool が
+error を返した時、`call` の結果には `isError: true` が付きます。`ok: true`
+なら tool の内容が `result` に、`ok: false` なら tool の文が `error` に入ります。
+live の入力（`reply: false`）には結果がありません。tool の呼び出しとその結果は平文で
 server を通り、server の disk には書きません。JSON で 8 MiB を超える結果は、
 代わりに `{"id", "ok": false, "error": "result too large (<n> bytes)"}` として
 送ります。413 の後は結果を1回の poll に1つずつ送り、1つだけで断られた結果も

@@ -392,11 +392,14 @@ A result: `{"id": "<command id>", "ok": true, "result": {...}}` or `{"id",
 "ok": false, "error": "<text>"}`. `result` is `{message}` for restart, update,
 rollback and reboot, the MCP `tools/list` result for `list_tools`, and the
 tool's raw result for `call` (for an image tool it holds the base64 JPEG).
-Live input (`reply: false`) gets no result. Tool calls and their results
-pass through the server in plaintext and are not written to its disk. A
-result whose JSON is over 8 MiB is sent as `{"id", "ok": false, "error":
-"result too large (<n> bytes)"}` instead; after a 413 the venue sends the
-results one per poll, and one refused alone is replaced the same way.
+A `call` result carries `isError: true` when the app's tool reported an
+error: with `ok: true` and the tool's content as `result`, or `ok: false`
+and the tool's text as `error`. Live input (`reply: false`) gets no result.
+Tool calls and their results pass through the server in plaintext and are
+not written to its disk. A result whose JSON is over 8 MiB is sent as
+`{"id", "ok": false, "error": "result too large (<n> bytes)"}` instead; after
+a 413 the venue sends the results one per poll, and one refused alone is
+replaced the same way.
 
 Reply `200`:
 
