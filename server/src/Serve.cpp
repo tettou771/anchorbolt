@@ -3977,8 +3977,8 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     routes.Get("/auth/oidc/callback", [oidcClient, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!oidcClient) { oidcPage(res, 404, "Not found"); return; }
         if (!oidcDocument(req, res)) return;
-        oidc::Parameters params(req.params.begin(), req.params.end());
-        auto result = oidcClient->finishLogin(httpauth::cookieValue(req, "__Host-aboidc"), params, time(nullptr));
+        auto params = oidc::callbackParameters(req.target);
+        auto result = oidcClient->finishLogin(httpauth::cookieValue(req, "__Host-aboidc"), params);
         if (result.status != 302) {
             logWarning("oidc") << result.logReason;
             oidcPage(res, result.status, result.page);

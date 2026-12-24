@@ -49,7 +49,8 @@ bool ipv6(string_view host) {
     auto count = [&](string_view side, bool last) {
         if (side.empty()) return true;
         while (!side.empty()) {
-            size_t end = min(side.find(':'), side.size());
+            size_t end = 0;
+            while (end < side.size() && side[end] != ':') ++end;
             auto part = side.substr(0, end);
             if (part.find('.') != string_view::npos) {
                 if (!last || end != side.size() || !ipv4(part)) return false;

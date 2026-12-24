@@ -1,6 +1,7 @@
 #include "Token.h"
 #include "FileStamp.h"
 #include "OAuth.h"
+#include "Oidc.h"
 #include "RegistryLock.h"
 #include "Sha.h"
 #include "common/DataDir.h"
@@ -247,7 +248,7 @@ token::Operator operatorFrom(const string& name, const Json& entry) {
 }
 
 bool validOidcIssuer(const string& iss) {
-    if (iss.size() > 255 || iss.rfind("https://", 0) != 0) return false;
+    if (iss.size() > oidc::kMaxIssuerBytes || iss.rfind("https://", 0) != 0) return false;
     for (unsigned char c : iss)
         if (c <= 0x20 || c == 0x7f || c == '#' || c == '\\') return false;
     size_t slash = iss.find('/', 8);
@@ -280,7 +281,7 @@ bool hasOidcPair(const Json& entry, const string& iss, const string& sub) {
 Stored bindOperatorOidcImpl(const string& dataDir, const string& name,
                             const string& iss, const string& sub, string* problem = nullptr) {
     if (!validOidcIssuer(iss)) {
-        if (problem) *problem = "bad issuer: --issuer must be an https URL (at most 255 bytes, no userinfo, whitespace or fragment)";
+        if (problem) *problem = "bad issuer: --issuer must be an https URL (at most 2048 bytes, no userinfo, whitespace or fragment)";
         return Stored::Failed;
     }
     if (!validOidcSubject(sub)) {

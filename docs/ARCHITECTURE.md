@@ -1124,6 +1124,8 @@ codes and share links keep working.
 | `--oidc-ca-file <pem>` | Use this CA bundle instead of the system trust store. Certificate chain and host name verification stay enabled. |
 | `--oidc-same-origin` | Also require authorization and token endpoints to have the issuer's scheme, host and port. Off by default; providers such as Google use different hosts. |
 
+The issuer is limited to 2048 bytes in both `serve` and `bind-oidc`.
+
 With no OIDC options or secret environment variable, OIDC is off. To enable it,
 provide both issuer and client id, a client secret, and an `https://`
 `--public-url`. Missing either identifier, missing the secret, an HTTP issuer
@@ -1156,6 +1158,7 @@ are ignored. Duplicate callback parameters and missing, duplicated or malformed
 state cookies are refused. Both routes refuse a `Sec-Fetch-Dest` other than
 `document`, if present. Responses use `Cache-Control: no-store` and
 `Referrer-Policy: no-referrer`; every callback response clears the state cookie.
+Only standard OAuth/OIDC error codes from the callback or token endpoint are logged.
 
 Discovery must report the exact configured issuer and HTTPS authorization and
 token endpoints. Outbound requests never follow redirects or use proxies. TLS
@@ -1167,8 +1170,8 @@ sign-in fails closed. At most four outbound discovery/token requests run at
 once; an additional sign-in gets 503 (`busy`).
 
 The ID token must have three base64url parts, at most 16 KiB in total, and
-object header/payload without duplicate members. The header must have a string
-`alg` other than `none` (case-insensitive), and no `crit`. Claim checks require:
+object header/payload without duplicate members. The header must name a registered
+JWS algorithm in `alg` (case-sensitive), and have no `crit`. Claim checks require:
 
 - `iss` equal to the configured issuer; `aud` a string equal to the client id
   (arrays are refused); `azp`, if present, equal to the client id.

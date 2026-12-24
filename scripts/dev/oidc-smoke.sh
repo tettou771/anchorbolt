@@ -438,6 +438,11 @@ callback
 check "wrong state" refusal_ok 400 '[oidc] login refused: state mismatch'
 
 prepare
+CALLBACK="$CALLBACK&state=$STATE"
+callback
+check "identical duplicate state refused" refusal_ok 400 '[oidc] login refused: duplicate parameter'
+
+prepare
 A_COOKIE=$STATE_COOKIE A_STATE=$STATE
 prepare
 B_CODE=$AUTH_CODE

@@ -323,6 +323,8 @@ OIDC を使うと、オペレータートークンを配る代わりに、既存
 | `--oidc-ca-file <pem>` | システムの trust store の代わりに使う CA bundle。証明書チェーンとホスト名の検証は有効なままです。 |
 | `--oidc-same-origin` | authorization endpoint と token endpoint の scheme、host、port も issuer と一致させます。Google のように別のホストを使う provider があるため、デフォルトは無効です。 |
 
+issuer の上限は `serve` と `bind-oidc` のどちらも2048 byte です。
+
 OIDC のオプションも secret の環境変数もなければ、OIDC は無効です。有効にするには issuer と client id の両方、client secret、`https://` の `--public-url` が必要です。識別子の片方や secret がない、issuer が HTTP、public URL が HTTP または未指定、といった場合は終了ステータス1で起動を拒否します。localhost でも HTTPS の public URL が必要です。secret のファイルと環境変数を両方指定した場合も起動しません。POSIX ではファイルが group や others から読めると警告します。serve の実行ユーザーだけが読めるファイル（0600）にしてください。secret はログに残しません。
 
 | ルート | 用途 |
@@ -337,7 +339,9 @@ authorization code はブラウザー経由で戻ります。callback では正�
 
 discovery の issuer は設定値と完全一致し、authorization endpoint と token endpoint は HTTPS URL でなければなりません。外向きのリクエストではリダイレクトを追わず、proxy も使いません。TLS はシステムの trust store または `--oidc-ca-file` で証明書チェーンとホスト名の両方を検証し、検証を切るスイッチはありません。起動時にバックグラウンドで discovery を取得し、成功は1時間キャッシュ、失敗後の再試行は最短10秒おきです。失敗しても serve は動き続けますが、サインインは通しません。discovery と token exchange を合わせた外向きリクエストは同時に4件までで、それを超えたサインインには503（`busy`）を返します。
 
-ID token は3つの base64url 部分からなり、合計16 KiB 以下で、header と payload は重複メンバーのない JSON object である必要があります。header の `alg` は文字列かつ `none` 以外（大文字小文字は区別しません）で、`crit` は禁止です。claim は次を確かめます。
+callback と token endpoint のエラーは、標準の OAuth/OIDC エラーコードだけをログに残します。
+
+ID token は3つの base64url 部分からなり、合計16 KiB 以下で、header と payload は重複メンバーのない JSON object である必要があります。header の `alg` は登録済みの JWS アルゴリズム名（大文字小文字を区別）で、`crit` は禁止です。claim は次を確かめます。
 
 - `iss` は設定した issuer と一致。`aud` は client id と一致する文字列（配列は拒否）。`azp` があれば client id と一致。
 - `sub` は空白を除く表示可能な ASCII で1〜255 byte。nonce も導出した値と一致。

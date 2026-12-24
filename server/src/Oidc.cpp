@@ -4,6 +4,7 @@
 #include "Token.h"
 #include "common/E2E.h"
 
+#include <impl/httplib.h>
 #include <algorithm>
 #include <fstream>
 #include <iostream>
@@ -65,9 +66,15 @@ bool constantEqual(const string& a, const string& b) {
     return diff == 0;
 }
 
-string plainError(const string& text) {
-    return token::plainText(text.substr(0, 64));
-}
+const vector<string> tokenErrors = {"invalid_request", "invalid_client", "invalid_grant",
+    "unauthorized_client", "unsupported_grant_type", "invalid_scope"};
+const vector<string> providerErrors = {"invalid_request", "unauthorized_client", "access_denied",
+    "unsupported_response_type", "invalid_scope", "server_error", "temporarily_unavailable",
+    "interaction_required", "login_required", "account_selection_required", "consent_required",
+    "invalid_request_uri", "invalid_request_object", "request_not_supported",
+    "request_uri_not_supported", "registration_not_supported"};
+const vector<string> algorithms = {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512",
+    "ES256", "ES384", "ES512", "EdDSA", "HS256", "HS384", "HS512"};
 
 Result refused(int status, const string& reason, const string& page = "Sign-in failed, start again") {
     Result result;
@@ -87,10 +94,9 @@ Result discoveryFailure(const string& reason) {
 bool validateClaims(const Json& header, const Json& payload, const Config& config,
                     const string& expectedNonce, int64_t now, Claims& out, string& reason) {
     string alg;
-    if (!jwtclaims::stringClaim(header, "alg", 0, 16384, alg) || header.contains("crit"))
+    if (!jwtclaims::stringClaim(header, "alg", 1, 16384, alg) || header.contains("crit") ||
+        find(algorithms.begin(), algorithms.end(), alg) == algorithms.end())
         return fail(reason, "bad id_token header");
-    for (char& c : alg) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-    if (alg == "none") return fail(reason, "bad id_token header");
     if (!equalClaim(payload, "iss", config.issuer)) return fail(reason, "iss mismatch");
     if (!equalClaim(payload, "aud", config.clientId)) return fail(reason, "aud mismatch");
     if (payload.contains("azp") && !equalClaim(payload, "azp", config.clientId))
@@ -135,7 +141,9 @@ bool callbackInput(const string& cookie, const Parameters& params, Derived& deri
     }
     auto providerError = values.find("error");
     if (providerError != values.end()) {
-        error = refused(400, "provider error " + plainError(providerError->second),
+        const auto& value = providerError->second;
+        bool standard = find(providerErrors.begin(), providerErrors.end(), value) != providerErrors.end();
+        error = refused(400, "provider error " + (standard ? value : "(other)"),
                         "the provider did not sign you in");
         return false;
     }
@@ -145,6 +153,30 @@ bool callbackInput(const string& cookie, const Parameters& params, Derived& deri
         return false;
     }
     return true;
+}
+
+Result tokenResponse(const httpsfetch::Response& response, const Config& config,
+                     const string& nonce, const Clock& clock) {
+    // Only standard error codes from an endpoint answer are safe to log.
+    bool answered = response.status >= 400 && response.error == "HTTP " + to_string(response.status);
+    if (!response.ok && !answered) return refused(502, "token request failed: " + response.error);
+    string reason;
+    if (response.status != 200) {
+        reason = "token endpoint answered HTTP " + to_string(response.status);
+        Json j;
+        string error;
+        if (jwtclaims::parseObject(response.body, 64 * 1024, j) == jwtclaims::ObjectResult::Ok &&
+            jwtclaims::stringClaim(j, "error", 1, 64, error) &&
+            find(tokenErrors.begin(), tokenErrors.end(), error) != tokenErrors.end())
+            reason += " " + error;
+        return refused(502, reason);
+    }
+    string idToken;
+    Result result;
+    if (!parseTokenResponse(response.body, idToken, reason) ||
+        !validateIdToken(idToken, config, nonce, clock(), result.claims, reason))
+        return refused(502, reason);
+    return result;
 }
 
 } // namespace
@@ -160,6 +192,8 @@ bool validateOptions(Config& config, const optional<string>& secretFile, bool an
     if (!config.issuer.empty() && (!httpsfetch::isHttpsUrl(config.issuer) ||
         config.issuer.find_first_of("?#") != string::npos))
         return fail(reason, "--oidc-issuer must be an https URL");
+    if (config.issuer.size() > kMaxIssuerBytes)
+        return fail(reason, "--oidc-issuer must be an https URL of at most 2048 bytes");
     if (config.issuer.empty() || config.clientId.empty())
         return fail(reason, "--oidc-issuer and --oidc-client-id go together");
     if (!jwtclaims::printableAscii(config.clientId, 1, 255, true))
@@ -387,7 +421,25 @@ Result Client::beginLogin(const string& returnPath) {
     return result;
 }
 
-Result Client::finishLogin(const string& stateCookie, const Parameters& params, int64_t now) {
+Parameters callbackParameters(const string& target) {
+    Parameters params;
+    size_t query = target.find('?');
+    if (query == string::npos) return params;
+    size_t start = query + 1;
+    while (start < target.size()) {
+        size_t end = min(target.find('&', start), target.size());
+        if (end != start) {
+            size_t equal = min(target.find('=', start), end);
+            string name = target.substr(start, equal - start);
+            string value = equal == end ? "" : target.substr(equal + 1, end - equal - 1);
+            params.emplace_back(httplib::decode_query_component(name), httplib::decode_query_component(value));
+        }
+        start = end + 1;
+    }
+    return params;
+}
+
+Result Client::finishLogin(const string& stateCookie, const Parameters& params, const Clock& clock) {
     Derived derived;
     string code, path;
     Result result;
@@ -411,21 +463,8 @@ Result Client::finishLogin(const string& stateCookie, const Parameters& params, 
     if (d.basicAuth) request.headers.emplace_back("Authorization", "Basic " + httpsfetch::base64Encode(client + ":" + secret));
     else request.body += "&client_id=" + client + "&client_secret=" + secret;
     auto response = httpsfetch::fetch(request, policy_);
-    // An error status is an answer from the endpoint (its error JSON is worth
-    // logging); anything else that is not ok failed in transport or policy.
-    bool answered = response.status >= 400 && response.error == "HTTP " + to_string(response.status);
-    if (!response.ok && !answered) return refused(502, "token request failed: " + response.error);
-    if (response.status != 200) {
-        reason = "token endpoint answered HTTP " + to_string(response.status);
-        Json j;
-        if (jwtclaims::parseObject(response.body, 64 * 1024, j) == jwtclaims::ObjectResult::Ok &&
-            jwtclaims::stringClaim(j, "error")) reason += " " + plainError(j["error"].get<string>());
-        return refused(502, reason);
-    }
-    string idToken;
-    if (!parseTokenResponse(response.body, idToken, reason) ||
-        !validateIdToken(idToken, config_, derived.nonce, now, result.claims, reason))
-        return refused(502, reason);
+    result = tokenResponse(response, config_, derived.nonce, clock);
+    if (result.status != 302) return result;
     result.returnPath = safeReturnPath(path) ? path : "/";
     return result;
 }
@@ -570,8 +609,14 @@ int cmdSelftest(const vector<string>& args) {
             p["azp"] = azp; tokenTest("bad azp", header, p, "azp mismatch");
         }
         auto h = header; h.erase("alg"); tokenTest("missing alg", h, payload, "bad id_token header");
-        for (const Json& alg : {Json(1), Json(nullptr), Json::array(), Json("none"), Json("NONE"), Json("NoNe")}) {
+        for (const Json& alg : {Json(1), Json(nullptr), Json::array(), Json(""), Json("none"),
+                               Json("None"), Json("NONE"), Json("NoNe"), Json("unknown"),
+                               Json("rs256"), Json("EDDSA"), Json("RS256 "), Json("HS257")}) {
             h = header; h["alg"] = alg; tokenTest("bad alg", h, payload, "bad id_token header");
+        }
+        for (const char* alg : {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512",
+                               "ES256", "ES384", "ES512", "EdDSA", "HS256", "HS384", "HS512"}) {
+            h = header; h["alg"] = alg; tokenTest(string("registered alg ") + alg, h, payload, "");
         }
         for (const Json& crit : {Json(nullptr), Json::array(), Json::array({"x"})}) {
             h = header; h["crit"] = crit; tokenTest("crit present", h, payload, "bad id_token header");
@@ -628,6 +673,47 @@ int cmdSelftest(const vector<string>& args) {
                                   string("{\"id_token\":null}"), string("{\"id_token\":\"a\",\"id_token\":\"b\"}")})
             check("bad token response", !parseTokenResponse(body, idToken, reason) && reason == "bad token response");
 
+        int64_t currentTime = now;
+        int clockReads = 0;
+        Clock clock = [&] { ++clockReads; return currentTime; };
+        httpsfetch::Response response;
+        response.ok = true; response.status = 200;
+        p = payload; p["exp"] = now - 59; p["iat"] = now - 100;
+        response.body = Json({{"id_token", pack(header, p)}}).dump();
+        check("token valid before exchange delay", tokenResponse(response, config, d.nonce, clock).status == 302);
+        currentTime += 2;
+        auto result = tokenResponse(response, config, d.nonce, clock);
+        check("clock refreshed after exchange delay", clockReads == 2 && result.status == 502 &&
+              result.logReason == "login refused: token expired");
+        p = payload; p["iat"] = now + 61;
+        response.body = Json({{"id_token", pack(header, p)}}).dump();
+        result = tokenResponse(response, config, d.nonce, clock);
+        check("iat uses refreshed clock", result.status == 302 && result.claims.sub == "user-1");
+        p = payload; p["iat"] = now - 600;
+        response.body = Json({{"id_token", pack(header, p)}}).dump();
+        check("iat ages during exchange", tokenResponse(response, config, d.nonce, clock).logReason ==
+              "login refused: iat out of range");
+        clockReads = 0;
+        response.body = "{}";
+        check("bad response does not read clock", tokenResponse(response, config, d.nonce, clock).status == 502 && clockReads == 0);
+        response.ok = false; response.status = 400; response.error = "HTTP 400";
+        for (const char* value : {"invalid_request", "invalid_client", "invalid_grant",
+                                 "unauthorized_client", "unsupported_grant_type", "invalid_scope"}) {
+            response.body = Json({{"error", value}}).dump();
+            result = tokenResponse(response, config, d.nonce, clock);
+            check(string("standard token error ") + value, result.status == 502 &&
+                  result.logReason == string("login refused: token endpoint answered HTTP 400 ") + value);
+        }
+        for (const Json& value : {Json(""), Json("secret-code"), Json("invalid_grant\ninjected"),
+                                 Json("INVALID_GRANT"), Json("invalid_grant "), Json("access_denied"),
+                                 Json(string(100, 'x')), Json(nullptr), Json(1), Json::array()}) {
+            response.body = Json({{"error", value}, {"error_description", "secret-description"}}).dump();
+            result = tokenResponse(response, config, d.nonce, clock);
+            check("nonstandard token error omitted", result.status == 502 &&
+                  result.logReason == "login refused: token endpoint answered HTTP 400");
+        }
+        check("error response does not read clock", clockReads == 0);
+
         Result error;
         Derived callbackDerived;
         string code;
@@ -646,8 +732,31 @@ int cmdSelftest(const vector<string>& args) {
             auto query = params; query.emplace_back(key, "x"); query.emplace_back(key, "y");
             inputTest(string("duplicate ") + key, cookie, query, "duplicate parameter");
         }
-        inputTest("provider error", cookie, {{"state", d.state}, {"error", "denied\ninjected"}}, "provider error denied injected");
-        inputTest("provider error capped", cookie, {{"state", d.state}, {"error", string(100, 'x')}}, "provider error " + string(64, 'x'));
+        check("raw callback query decoding", callbackParameters("/auth/oidc/callback?st%61te=s+v&code=c%2B%26%3D&flag&&") ==
+              Parameters({{"state", "s v"}, {"code", "c+&="}, {"flag", ""}}));
+        check("callback without query", callbackParameters("/auth/oidc/callback").empty());
+        for (const string& query : {"state=" + d.state + "&state=" + d.state + "&code=c",
+                "state=" + d.state + "&st%61te=" + d.state + "&code=c",
+                "st%61te=" + d.state + "&%73tate=" + d.state + "&code=c",
+                "state=" + d.state + "&code=c&code=c", "state=" + d.state + "&x&x",
+                "state=" + d.state + "&x+y=1&x%20y=1", "state=" + d.state + "&%2f=1&%2F=1",
+                "state=" + d.state + "&error=access_denied&error=access_denied"}) {
+            auto raw = callbackParameters("/auth/oidc/callback?" + query);
+            inputTest("duplicate raw query name", cookie, raw, "duplicate parameter");
+            Client client(config);
+            result = client.finishLogin(cookie, raw, clock);
+            check("duplicate refused before exchange", result.status == 400 &&
+                  result.logReason == "login refused: duplicate parameter" && clockReads == 0);
+        }
+        for (const char* value : {"invalid_request", "unauthorized_client", "access_denied",
+                "unsupported_response_type", "invalid_scope", "server_error", "temporarily_unavailable",
+                "interaction_required", "login_required", "account_selection_required", "consent_required",
+                "invalid_request_uri", "invalid_request_object", "request_not_supported",
+                "request_uri_not_supported", "registration_not_supported"})
+            inputTest("standard provider error", cookie, {{"state", d.state}, {"error", value}}, string("provider error ") + value);
+        for (const string& value : {string(), string("denied\ninjected"), string(100, 'x'),
+                                   string("ACCESS_DENIED"), string("access_denied "), string("invalid_grant")})
+            inputTest("nonstandard provider error", cookie, {{"state", d.state}, {"error", value}}, "provider error (other)");
         inputTest("missing code", cookie, {{"state", d.state}}, "bad code");
         for (const string& value : {string(), string(2049, 'a'), string("\n"), string("\x7f"), string("\xc3\xa9")})
             inputTest("bad code", cookie, {{"state", d.state}, {"code", value}}, "bad code");
@@ -665,6 +774,37 @@ int cmdSelftest(const vector<string>& args) {
         optionTest("http issuer", c, true, "secret", "--oidc-issuer must be an https URL");
         for (const string& issuer : {string("https://user@issuer.example"), config.issuer + "?q=1", config.issuer + "#f"}) {
             c = config; c.issuer = issuer; optionTest("invalid issuer", c, true, "secret", "--oidc-issuer must be an https URL");
+        }
+        struct TempDir {
+            filesystem::path path;
+            ~TempDir() { if (!path.empty()) { error_code ec; filesystem::remove_all(path, ec); } }
+        } temp;
+        auto stamp = chrono::steady_clock::now().time_since_epoch().count();
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            auto dir = filesystem::temp_directory_path() / ("oidc-selftest-" + to_string(stamp) + '-' + to_string(attempt));
+            if (filesystem::create_directory(dir)) { temp.path = move(dir); break; }
+        }
+        if (temp.path.empty()) throw runtime_error("temp directory");
+        string dataDir = temp.path.string();
+        check("create issuer limit test operator", !token::mintOperator(dataDir, "alice", "admin", {}).empty());
+        for (size_t size : {size_t(255), size_t(256), size_t(2047), size_t(2048), size_t(2049)}) {
+            c = config; c.issuer += "/" + string(size - c.issuer.size() - 1, 'a');
+            optionTest("issuer length " + to_string(size), c, true, "secret",
+                       size > 2048 ? "--oidc-issuer must be an https URL of at most 2048 bytes" : "");
+            check("bind issuer length " + to_string(size), token::bindOperatorOidc(dataDir, "alice", c.issuer, "user-1") ==
+                  (size > 2048 ? Stored::Failed : Stored::Ok));
+            if (size <= 2048)
+                check("resolve long issuer", bool(token::operatorByOidc(dataDir, c.issuer, "user-1")));
+        }
+        c = config; c.issuer = "http://issuer.example/" + string(2048, 'a');
+        optionTest("long http issuer keeps scheme error", c, true, "secret", "--oidc-issuer must be an https URL");
+        for (const char* host : {"::", "1::", "::1", "1:2:3:4:5:6:7:8", "::ffff:192.0.2.1", "1:2:3:4:5:6:192.0.2.1"}) {
+            c = config; c.issuer = string("https://[") + host + "]";
+            optionTest("IPv6 issuer", c, true, "secret", "");
+        }
+        for (const char* host : {":1", "1:", "1:::2", "1:2:3:4:5:6:7:8::", "::12345", "::ffff:192.0.2.256", "192.0.2.1::"}) {
+            c = config; c.issuer = string("https://[") + host + "]";
+            optionTest("invalid IPv6 issuer", c, true, "secret", "--oidc-issuer must be an https URL");
         }
         c = config; c.clientId.clear(); optionTest("missing client id", c, true, "secret", "--oidc-issuer and --oidc-client-id go together");
         c = config; c.issuer.clear(); optionTest("missing issuer", c, true, "secret", "--oidc-issuer and --oidc-client-id go together");

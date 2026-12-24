@@ -5,6 +5,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <ctime>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -13,6 +15,8 @@
 #include <vector>
 
 namespace oidc {
+
+constexpr size_t kMaxIssuerBytes = 2048;
 
 struct Config {
     std::string issuer, clientId, clientSecret, caFile, publicUrl;
@@ -45,6 +49,9 @@ bool validateIdToken(const std::string& idToken, const Config& config,
                      Claims& out, std::string& reason);
 
 using Parameters = std::vector<std::pair<std::string, std::string>>;
+// Parse the raw request target without collapsing identical query pairs.
+Parameters callbackParameters(const std::string& target);
+using Clock = std::function<int64_t()>;
 struct Result {
     int status = 302;
     std::string page, logReason, cookie, location;
@@ -57,7 +64,8 @@ public:
     ~Client();
     void startupProbe();
     Result beginLogin(const std::string& returnPath);
-    Result finishLogin(const std::string& stateCookie, const Parameters& params, int64_t now);
+    Result finishLogin(const std::string& stateCookie, const Parameters& params,
+                       const Clock& clock = [] { return std::time(nullptr); });
 private:
     // Callers hold one gate slot throughout discovery and token exchange.
     bool discovery(Discovery& out, std::string& reason);
