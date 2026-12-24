@@ -521,9 +521,17 @@ and HTTP bodies over 16 MiB are refused. Each refusal is logged. JSON endpoints
 (`/mcp`, the dashboard API, and the agents' record and log pushes) require
 `Content-Type: application/json`; `anchorbolt start` already sends it.
 
-**Retention** (`--keep-days`, default 90, 0 = forever) prunes stored JSONL and
-images older than the cutoff, hourly. Thumbnails get an extra thinning: the last
-24h is kept complete, older shots thin to one per hour. This is **independent of
+**Retention** is serve-wide, not per app. `--keep-days` (default 90) is the
+fallback for `--keep-log-days` (log JSONL), `--keep-heartbeat-days` (heartbeat
+JSONL), `--keep-event-days` (alert JSONL), and `--keep-image-days` (thumbnails,
+status images, and `other/<kind>/` records). Each accepts 0–36500 days; 0 means
+no age cutoff for that kind. The server prunes at startup and hourly. Whole
+JSONL day files are dropped when their date is before the local date of
+now minus N × 24 hours, so N days keeps between N and N+1 days of records;
+images use second-precision timestamp cutoffs. Thumbnails and status images
+also thin to the first shot per hour outside `--thumb-full-hours` (default 24,
+0–8760 hours; 0 thins everything older than now). Shots within that window
+stay complete until their image cutoff. This is **independent of
 the venue-side `--log-keep`** — deletions never propagate in either
 direction, and the server typically keeps things *longer* than the venue machine (its
 whole reason to exist is after-the-fact investigation). All pruning of stored
