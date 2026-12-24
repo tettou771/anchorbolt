@@ -15,12 +15,17 @@
 #      .lz4 by the next pass. A plain file left by a crash between writing the
 #      .lz4 and removing the plain file is not counted twice.
 #   4. --keep-days deletes old .lz4 files.
+#   5. Per-kind cutoffs keep different JSONL days, expire images/other kinds,
+#      and keep both shots in an hour inside --thumb-full-hours 48.
+#   5b. The same tree with only --keep-days 5 uses the old shared cutoff and
+#       24h complete thumbnail/status-image window.
+#   5c. Invalid retention counts fail quickly with one diagnostic line.
 #
-#   scripts/dev/history-compression-smoke.sh <path to anchorbolt binary>
+#   PORT=19000 scripts/dev/history-compression-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); the server binds 127.0.0.1
-# on a port >= 18000. Needs python3, curl, jq and liblz4 (liblz4.so.1).
-# Takes about fifteen seconds.
+# on a random port >= 18000 unless PORT is set. Needs python3, curl, jq,
+# timeout and liblz4 (liblz4.so.1). Takes about twenty seconds.
 set -u
 
 BIN=${1:-}
@@ -37,7 +42,7 @@ if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
 fi
-for t in python3 curl jq; do
+for t in python3 curl jq timeout; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 python3 -c 'import ctypes.util, ctypes, sys; ctypes.CDLL("liblz4.so.1")' 2>/dev/null ||
@@ -54,7 +59,7 @@ export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
 mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
 DATA=$T/data
-PORT=$((18000 + RANDOM % 1000 * 2))
+PORT=${PORT:-$((18000 + RANDOM % 1000 * 2))}
 URL=http://127.0.0.1:$PORT
 APP=cmp
 
@@ -347,6 +352,109 @@ check "keep-days pass ran" wait_lines 'retention: removed' 1
 check "old .lz4 files deleted" sh -c "! ls '$AD'/*-$OLD.jsonl.lz4 '$AD'/*-$OLDER.jsonl.lz4 '$AD'/*-$OLDEST.jsonl.lz4 2>/dev/null | grep -q ."
 check "yesterday and today kept" test -e "$AD/heartbeat-$YDAY.jsonl" -a -e "$AD/heartbeat-$TODAY.jsonl"
 stop_serve
+
+log "5. per-kind retention and the complete image window"
+# Copy the same fixture for both passes. Dates are local, and the older
+# days (3, 6, 11) are away from each cutoff (2, 5, 10).
+FIXTURE=$T/retention-fixture
+FAD=$FIXTURE/apps/retention
+mkdir -p "$FIXTURE/config" "$FIXTURE/state" "$FAD"
+for age in 0 1 3 6 11; do
+    day=$(day_ago "$age")
+    fab_hb "$FAD/heartbeat-$day.jsonl" "$day" 2 1
+    fab_log "$FAD/log-$day.jsonl" "$day" 2 retention
+    fab_alert "$FAD/alert-$day.jsonl" "$day" retention
+    printf '%s %s\n' "$age" "$day" >> "$T/retention-days"
+done
+python3 - "$FAD" "$T/retention-images.json" <<'EOF'
+import datetime as dt, json, pathlib, sys, time
+app = pathlib.Path(sys.argv[1])
+now = time.time()
+stamp = lambda seconds: dt.datetime.fromtimestamp(seconds).strftime("%Y%m%d-%H%M%S")
+hour30 = dt.datetime.fromtimestamp(now - 30 * 3600).replace(minute=0, second=0, microsecond=0)
+names = [stamp(now - 3600) + ".jpg",
+         (hour30 + dt.timedelta(minutes=10)).strftime("%Y%m%d-%H%M%S.jpg"),
+         (hour30 + dt.timedelta(minutes=20)).strftime("%Y%m%d-%H%M%S.jpg"),
+         stamp(now - 84 * 3600) + ".jpg"]
+for directory in (app / "thumbs", app / "images" / "status"):
+    directory.mkdir(parents=True)
+    for name in names:
+        (directory / name).write_bytes(b"jpeg fixture: retention uses only the name")
+other = app / "other" / "sensor"
+other.mkdir(parents=True)
+bin_name = stamp(now - 96 * 3600) + "-00001.bin"
+(other / bin_name).write_bytes(b"opaque fixture")
+pathlib.Path(sys.argv[2]).write_text(json.dumps({"images": names, "bin": bin_name}))
+EOF
+
+check_retained_days() {  # prefix, days; either storage form counts as present
+    local prefix=$1 days=$2 age day present
+    while read -r age day; do
+        present=0
+        if [ -e "$DATA/apps/retention/$prefix-$day.jsonl" ] || \
+           [ -e "$DATA/apps/retention/$prefix-$day.jsonl.lz4" ]; then present=1; fi
+        if { [ "$age" -le "$days" ] && [ "$present" -ne 1 ]; } || \
+           { [ "$age" -gt "$days" ] && [ "$present" -ne 0 ]; }; then
+            echo "  $prefix age $age: present=$present, keep=$days" >&2
+            return 1
+        fi
+    done < "$T/retention-days"
+}
+check_retained_images() {  # per-kind or shared
+    python3 - "$DATA/apps/retention" "$T/retention-images.json" "$1" <<'EOF'
+import json, pathlib, sys
+app = pathlib.Path(sys.argv[1])
+fixture = json.loads(pathlib.Path(sys.argv[2]).read_text())
+names = fixture["images"]
+per_kind = sys.argv[3] == "per-kind"
+expected = set(names[:3] if per_kind else [names[0], names[1], names[3]])
+for directory in (app / "thumbs", app / "images" / "status"):
+    actual = {p.name for p in directory.glob("*.jpg")}
+    assert actual == expected, (str(directory), actual, expected)
+other = app / "other" / "sensor"
+assert (other / fixture["bin"]).exists() == (not per_kind), "4-day opaque record"
+assert other.exists() == (not per_kind), "empty other-kind directory removed"
+EOF
+}
+
+DATA=$T/retention-per-kind
+cp -R "$FIXTURE" "$DATA"
+passes=$(grep -c 'retention: removed' "$T/serve.log")
+start_serve --keep-log-days 2 --keep-heartbeat-days 5 --keep-event-days 10 \
+    --keep-image-days 3 --thumb-full-hours 48
+check "per-kind startup pass ran" wait_lines 'retention: removed' "$((passes + 1))"
+check "logs keep only days up to age 2" check_retained_days log 2
+check "heartbeats keep only days up to age 5" check_retained_days heartbeat 5
+check "alerts keep only days up to age 10" check_retained_days alert 10
+check "3.5-day images and 4-day bin gone; both 30h shots kept" check_retained_images per-kind
+stop_serve
+
+log "5b. --keep-days alone preserves the shared cutoff and 24h thinning"
+DATA=$T/retention-shared
+cp -R "$FIXTURE" "$DATA"
+passes=$(grep -c 'retention: removed' "$T/serve.log")
+start_serve --keep-days 5
+check "shared-cutoff startup pass ran" wait_lines 'retention: removed' "$((passes + 1))"
+for prefix in log heartbeat alert; do
+    check "$prefix keeps only days up to age 5" check_retained_days "$prefix" 5
+done
+check "3.5-day images and 4-day bin kept; 30h shots thin to first" check_retained_images shared
+stop_serve
+
+log "5c. bad retention options fail before listening"
+reject_count() {  # option, bad value
+    local rc
+    timeout --kill-after=1s 3s "$SBIN" serve --data "$T/invalid-retention" "$1" "$2" \
+        > "$T/invalid.out" 2> "$T/invalid.err"
+    rc=$?
+    [ "$rc" -eq 1 ] && [ ! -s "$T/invalid.out" ] && \
+        [ "$(wc -l < "$T/invalid.err")" -eq 1 ] && \
+        grep -Fq -- "anchorbolt-server serve: $1 needs a number of " "$T/invalid.err"
+}
+check "--keep-log-days rejects -1" reject_count --keep-log-days -1
+check "--keep-log-days rejects abc" reject_count --keep-log-days abc
+check "--keep-days rejects abc" reject_count --keep-days abc
+check "--thumb-full-hours rejects 9000" reject_count --thumb-full-hours 9000
 
 echo
 echo "summary:"
