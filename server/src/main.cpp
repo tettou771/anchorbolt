@@ -14,6 +14,7 @@
 #include "common/Cli.h"
 #include "common/DataDir.h"
 #include "common/E2E.h"
+#include "common/Sink.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -189,6 +190,8 @@ int main(int argc, char* argv[]) {
     if (cmd == "host-selftest") return hostcheck::cmdSelftest(rest);
     // Not in the help either: the scheduled hours rules (ScheduledHours.h).
     if (cmd == "hours-selftest") return hours::cmdSelftest(rest);
+    // Not in the help either: notification retries and queue overflow summaries.
+    if (cmd == "sink-selftest") return sink::cmdSelftest(rest);
     int rc = cli::rejectOtherBinary(true, cmd);
     if (rc >= 0) return rc;
 

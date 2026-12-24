@@ -3,8 +3,10 @@
 // (slack / discord / ntfy / uptime-kuma) just prefill the template. No
 // per-service adapters, ever. Delivery is at-least-once with per-sink queues:
 // a venue-network outage holds events until it heals (in-memory; events are
-// rare, unlike logs). 4xx responses drop the event — a bad webhook URL must
-// not retry forever.
+// rare, unlike logs). 429 waits and retries; other 4xx drop the event so a
+// bad webhook URL cannot retry forever. Each sink sends at most one queued
+// event per second; a full queue collapses into one summary, with later
+// events queued behind it. The in-flight head is preserved during collapse.
 // =============================================================================
 #pragma once
 
@@ -15,6 +17,7 @@
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -54,6 +57,30 @@ std::string validateApiSink(const tc::Json& entry, const tc::Json* existing = nu
 std::vector<SinkConfig> parseSinks(const tc::Json& arr,
                                    const std::filesystem::path& configDir);
 
+struct NotSent {
+    int total = 0;
+    std::map<std::string, int> perEvent;
+
+    void add(const std::string& event, int n = 1);
+    void merge(const NotSent& other);
+    bool empty() const { return total == 0; }
+};
+
+struct SinkEvent {
+    std::string event, msg, time;
+    std::string app;        // per-event app (serve); empty = the fixed appId_
+    NotSent notSent;       // non-empty marks a queue-overflow summary
+};
+
+enum class SinkSendResult { Done, Retry, RateLimited };
+
+// Most serious first; picks the event type a summary goes out as.
+int eventRank(const std::string& ev);
+
+namespace sink {
+int cmdSelftest(const std::vector<std::string>& args);
+}
+
 class Notifier {
 public:
     Notifier(std::vector<SinkConfig> sinks, std::string appId);
@@ -81,22 +108,23 @@ public:
     void flushAndStop();
 
 private:
-    struct Pending {
-        std::string event, msg, time;
-        std::string app;        // per-event app (serve); empty = the fixed appId_
-    };
     struct SinkState {
         SinkConfig cfg;
-        std::deque<Pending> queue;
-        std::chrono::steady_clock::time_point lastAttempt{};
+        std::deque<SinkEvent> queue;
+        bool sending = false;       // the queue head (possibly a summary) is being sent
+        std::chrono::steady_clock::time_point nextAttempt{};
         std::chrono::steady_clock::time_point lastBeat{};
         std::chrono::steady_clock::time_point lastHealthyScoped{};  // per-app kuma (serve)
-        bool failing = false;   // one-shot reachability logging + retry backoff
+        bool failing = false;   // one-shot reachability logging
+        bool rateLimited = false;
     };
 
     void worker();
     bool wants(const SinkState& s, const std::string& event) const;
-    bool send(SinkState& s, const Pending& p);   // false = retryable failure
+    SinkSendResult attempt(SinkState& s);
+    // Render normal events or full-queue summaries through the same template.
+    // Worker sends at most once per second; 429 waits, other 4xx drop.
+    SinkSendResult send(SinkState& s, const SinkEvent& p);
     void beat(SinkState& s);
 
     std::string appId_;

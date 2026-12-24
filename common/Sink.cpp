@@ -3,7 +3,9 @@
 
 #include <tcxCurl.h>
 
+#include <algorithm>
 #include <fstream>
+#include <iostream>
 
 using namespace std;
 using namespace tc;
@@ -12,6 +14,78 @@ namespace fs = std::filesystem;
 shared_ptr<Notifier> g_notifier;
 
 namespace {
+
+// Each sink sends at most one queued event per kMinSendInterval, so
+// kQueueCap × kMinSendInterval (about 50 s) is the most a notification can
+// be late from queuing; beyond that the queue collapses into one summary.
+constexpr size_t kQueueCap = 50;
+constexpr auto kMinSendInterval = chrono::seconds(1);
+constexpr auto kRetryDelay = chrono::seconds(15);
+// The HTTP client does not expose response headers, so Retry-After cannot be
+// honoured: a 429 waits the ordinary retry delay.
+constexpr auto kRateLimitDelay = kRetryDelay;
+constexpr size_t kMaxSummaryTypes = 8;
+
+SinkSendResult classifyStatus(int status) {
+    if (status == 429) return SinkSendResult::RateLimited;
+    if ((status >= 200 && status < 300) || (status >= 400 && status < 500))
+        return SinkSendResult::Done;
+    return SinkSendResult::Retry;
+}
+
+chrono::milliseconds retryAfter(SinkSendResult result) {
+    switch (result) {
+        case SinkSendResult::Done: return kMinSendInterval;
+        case SinkSendResult::Retry: return kRetryDelay;
+        case SinkSendResult::RateLimited: return max(kMinSendInterval, kRateLimitDelay);
+    }
+    return kRetryDelay;
+}
+
+string summaryEvent(const NotSent& t) {
+    string worst;
+    for (const auto& [ev, n] : t.perEvent)
+        if (worst.empty() || eventRank(ev) < eventRank(worst)) worst = ev;
+    return worst;
+}
+
+string notSentText(const NotSent& t) {
+    string parts;
+    auto part = [&](const string& ev, int n) {
+        parts += (parts.empty() ? "" : ", ") + to_string(n) + " " + ev;
+    };
+    for (const auto& [ev, n] : t.perEvent)
+        if (ev != "other") part(ev, n);
+    auto other = t.perEvent.find("other");
+    if (other != t.perEvent.end()) part(other->first, other->second);
+    return to_string(t.total) + (t.total == 1 ? " notification was" : " notifications were") +
+           " not sent (this sink's queue was full): " + parts + "; see the event list";
+}
+
+bool pushBounded(deque<SinkEvent>& q, SinkEvent e, bool keepHead) {
+    if (q.size() < kQueueCap) {
+        q.push_back(std::move(e));
+        return false;
+    }
+    NotSent tally;
+    auto fold = [&](const SinkEvent& p) {
+        if (p.notSent.empty()) tally.add(p.event);
+        else tally.merge(p.notSent);
+    };
+    auto first = q.begin() + (keepHead ? 1 : 0);
+    for (auto it = first; it != q.end(); ++it) fold(*it);
+    fold(e);
+    q.erase(first, q.end());
+    q.push_back({summaryEvent(tally), "", e.time, "", std::move(tally)});
+    return true;
+}
+
+void mergeLeadingSummaries(deque<SinkEvent>& q) {
+    if (q.size() < 2 || q[0].notSent.empty() || q[1].notSent.empty()) return;
+    q[0].notSent.merge(q[1].notSent);
+    q[0].event = summaryEvent(q[0].notSent);
+    q.erase(q.begin() + 1);
+}
 
 // JSON-string-escape a substituted value (no surrounding quotes) so an app
 // name or log line with quotes can't break a JSON body template.
@@ -85,6 +159,26 @@ string hostOf(const string& url) {
 }
 
 } // namespace
+
+// Most serious first; picks the event type a summary goes out as.
+int eventRank(const string& ev) {
+    static const char* const order[] = {"down", "restart", "alert", "update", "up", "stop"};
+    for (int i = 0; i < 6; ++i) if (ev == order[i]) return i;
+    return 6;
+}
+
+void NotSent::add(const string& event, int n) {
+    total += n;
+    const size_t types = perEvent.size() - perEvent.count("other");
+    if (event == "other" || perEvent.count(event) || types < kMaxSummaryTypes)
+        perEvent[event] += n;
+    else
+        perEvent["other"] += n;
+}
+
+void NotSent::merge(const NotSent& other) {
+    for (const auto& [ev, n] : other.perEvent) add(ev, n);
+}
 
 bool sinkCovers(const SinkConfig& cfg, const string& app, const string& group) {
     if (cfg.scope.empty()) return true;
@@ -238,13 +332,17 @@ void Notifier::notify(const string& event, const string& msg) {
 
 void Notifier::notify(const string& event, const string& msg,
                       const string& app, const string& group) {
-    Pending p{event, msg, getTimestampString("%Y-%m-%dT%H:%M:%S"), app};
+    SinkEvent p{event, msg, getTimestampString("%Y-%m-%dT%H:%M:%S"), app, {}};
     lock_guard<mutex> lock(mutex_);
     for (auto& s : sinks_) {
         if (s.cfg.heartbeat || !wants(s, event)) continue;
         if (!app.empty() && !sinkCovers(s.cfg, app, group)) continue;
-        s.queue.push_back(p);
-        if (s.queue.size() > 100) s.queue.pop_front();  // bounded; oldest goes
+        if (pushBounded(s.queue, p, s.sending)) {
+            logWarning("anchorbolt") << "sink '" << s.cfg.name << "' queue full ("
+                                     << kQueueCap << "); collapsed into one summary, "
+                                     << s.queue.back().notSent.total
+                                     << " notifications not sent so far";
+        }
     }
     cv_.notify_all();
 }
@@ -272,9 +370,10 @@ bool Notifier::wants(const SinkState& s, const string& event) const {
     return false;
 }
 
-// One delivery attempt. true = done with this event (delivered, or 4xx =
-// permanently rejected and dropped); false = retry later (network / 5xx).
-bool Notifier::send(SinkState& s, const Pending& p) {
+// One delivery attempt. Done = delivered or permanently rejected (other 4xx);
+// Full queues collapse into summary entries rendered here like normal events.
+// The worker paces Done at one second; Retry / 429 wait before trying again.
+SinkSendResult Notifier::send(SinkState& s, const SinkEvent& p) {
     string body = s.cfg.bodyTemplate;
     bool json = s.cfg.contentType.find("json") != string::npos;
     auto sub = [&](const char* key, const string& v) {
@@ -282,7 +381,7 @@ bool Notifier::send(SinkState& s, const Pending& p) {
     };
     sub("{{app}}", p.app.empty() ? appId_ : p.app);
     sub("{{event}}", p.event);
-    sub("{{msg}}", p.msg);
+    sub("{{msg}}", p.notSent.empty() ? p.msg : notSentText(p.notSent));
     sub("{{time}}", p.time);
 
     tcx::curl::HttpClient cli;
@@ -291,27 +390,56 @@ bool Notifier::send(SinkState& s, const Pending& p) {
     cli.setFollowRedirects(true);
     auto res = cli.request(s.cfg.method, "", body, s.cfg.contentType);
 
-    if (res.ok()) {
+    SinkSendResult result = classifyStatus(res.statusCode);
+    if (res.statusCode >= 200 && res.statusCode < 300) {
         if (s.failing) {
             s.failing = false;
             logNotice("anchorbolt") << "sink '" << s.cfg.name << "' reachable again";
         }
-        return true;
-    }
-    if (res.statusCode >= 400 && res.statusCode < 500) {
+        if (s.rateLimited) {
+            s.rateLimited = false;
+            logNotice("anchorbolt") << "sink '" << s.cfg.name << "' no longer rate-limited";
+        }
+    } else if (result == SinkSendResult::RateLimited) {
+        if (!s.rateLimited) {
+            s.rateLimited = true;
+            logWarning("anchorbolt") << "sink '" << s.cfg.name
+                                     << "' rate-limited (429); will retry in "
+                                     << kRateLimitDelay.count() << " s";
+        }
+    } else if (result == SinkSendResult::Done) {
         // The service understood us and said no — retrying can't fix a bad
         // webhook URL or a malformed template. Drop THIS event, keep the sink.
         logError("anchorbolt") << "sink '" << s.cfg.name << "' rejected event ("
                                << res.statusCode << "); dropped: " << p.event;
-        return true;
-    }
-    if (!s.failing) {
+    } else if (!s.failing) {
         s.failing = true;
         logWarning("anchorbolt") << "sink '" << s.cfg.name << "' unreachable ("
                                  << (res.statusCode ? to_string(res.statusCode) : res.error)
                                  << "); will retry";
     }
-    return false;
+    return result;
+}
+
+SinkSendResult Notifier::attempt(SinkState& s) {
+    SinkEvent p;
+    {
+        // Snapshot under the lock, send without it (HTTP can take seconds).
+        lock_guard<mutex> lock(mutex_);
+        if (s.queue.empty()) return SinkSendResult::Done;
+        p = s.queue.front();
+        s.sending = true;
+    }
+    const auto started = chrono::steady_clock::now();
+    SinkSendResult result = send(s, p);
+    {
+        lock_guard<mutex> lock(mutex_);
+        s.sending = false;
+        s.nextAttempt = started + retryAfter(result);
+        if (result == SinkSendResult::Done) s.queue.pop_front();
+        else mergeLeadingSummaries(s.queue);
+    }
+    return result;
 }
 
 // uptime-kuma push: GET <url>?status=up — the monitor alerts when these stop.
@@ -333,34 +461,17 @@ void Notifier::beat(SinkState& s) {
 
 void Notifier::worker() {
     while (!stop_) {
-        {
-            unique_lock<mutex> lock(mutex_);
-            cv_.wait_for(lock, chrono::seconds(2));
-        }
-        if (stop_) break;
-        auto now = chrono::steady_clock::now();
-        for (size_t i = 0; i < sinks_.size(); ++i) {
-            // Snapshot under the lock, send without it (HTTP can take seconds).
-            while (!stop_) {
-                Pending p;
-                {
-                    lock_guard<mutex> lock(mutex_);
-                    auto& s = sinks_[i];
-                    if (s.queue.empty()) break;
-                    if (s.failing && now - s.lastAttempt < chrono::seconds(15)) break;
-                    p = s.queue.front();
-                }
-                sinks_[i].lastAttempt = now;
-                if (send(sinks_[i], p)) {
-                    lock_guard<mutex> lock(mutex_);
-                    auto& q = sinks_[i].queue;
-                    if (!q.empty()) q.pop_front();
-                } else {
-                    break;  // sink down; keep the queue, retry next round
-                }
+        for (auto& s : sinks_) {
+            if (stop_) break;
+            bool ready;
+            {
+                lock_guard<mutex> lock(mutex_);
+                ready = !s.cfg.heartbeat && !s.queue.empty() &&
+                        chrono::steady_clock::now() >= s.nextAttempt;
             }
+            if (ready) attempt(s);
+            auto now = chrono::steady_clock::now();
             // Heartbeat sinks: ping while the app is actually healthy.
-            auto& s = sinks_[i];
             if (s.cfg.heartbeat && !stop_) {
                 bool healthyNow;
                 {
@@ -378,20 +489,185 @@ void Notifier::worker() {
                 }
             }
         }
+        unique_lock<mutex> lock(mutex_);
+        if (stop_) break;
+        auto wake = chrono::steady_clock::now() + chrono::seconds(2);
+        for (const auto& s : sinks_)
+            if (!s.cfg.heartbeat && !s.queue.empty()) wake = min(wake, s.nextAttempt);
+        cv_.wait_until(lock, wake);
     }
 }
 
 void Notifier::flushAndStop() {
     // Stop the worker FIRST (otherwise it could race this flush into a double
-    // delivery), then drain synchronously — single-threaded, no locks needed.
+    // delivery), then drain synchronously. notify() may still add events.
     // A dead sink costs at most one 5s timeout here.
     stop_ = true;
     cv_.notify_all();
     if (worker_.joinable()) worker_.join();
     for (auto& s : sinks_) {
-        while (!s.queue.empty()) {
-            if (!send(s, s.queue.front())) break;
-            s.queue.pop_front();
+        while (true) {
+            {
+                lock_guard<mutex> lock(mutex_);
+                if (s.queue.empty()) break;
+            }
+            if (attempt(s) != SinkSendResult::Done) break;
         }
     }
 }
+
+namespace sink {
+
+int cmdSelftest(const vector<string>&) {
+    int checks = 0, fails = 0;
+    auto check = [&](bool ok, const string& what) {
+        ++checks;
+        if (!ok) {
+            ++fails;
+            cerr << "FAIL " << what << endl;
+        }
+    };
+    for (int status : {200, 204, 299, 400, 404, 410, 499})
+        check(classifyStatus(status) == SinkSendResult::Done, "status " + to_string(status) + " done");
+    check(classifyStatus(429) == SinkSendResult::RateLimited, "status 429 rate-limited");
+    for (int status : {0, 100, 199, 300, 302, 500, 503, 600})
+        check(classifyStatus(status) == SinkSendResult::Retry, "status " + to_string(status) + " retry");
+
+    check(retryAfter(SinkSendResult::Done) == kMinSendInterval, "done pacing");
+    check(retryAfter(SinkSendResult::Retry) == kRetryDelay, "retry delay");
+    check(retryAfter(SinkSendResult::RateLimited) == max(kMinSendInterval, kRateLimitDelay),
+          "rate-limit delay");
+
+    NotSent t;
+    check(t.empty(), "new tally is empty");
+    t.add("alert");
+    check(!t.empty() && t.total == 1 && t.perEvent == map<string, int>{{"alert", 1}},
+          "one notification counted");
+    check(notSentText(t) == "1 notification was not sent (this sink's queue was full): "
+                            "1 alert; see the event list", "singular wording");
+    t.add("alert", 2);
+    NotSent more;
+    more.add("restart", 2);
+    more.add("other", 4);
+    t.merge(more);
+    check(t.total == 9 && t.perEvent == map<string, int>{{"alert", 3}, {"restart", 2}, {"other", 4}},
+          "add and merge keep exact totals");
+    check(notSentText(t) == "9 notifications were not sent (this sink's queue was full): "
+                            "3 alert, 2 restart, 4 other; see the event list",
+          "plural wording, map order, other last");
+    t.merge(NotSent{});
+    check(t.total == 9, "merge empty tally");
+
+    t = {};
+    for (size_t i = 0; i < kMaxSummaryTypes + 1; ++i) t.add("type" + to_string(i));
+    bool kept = true;
+    for (size_t i = 0; i < kMaxSummaryTypes; ++i)
+        kept = kept && t.perEvent.count("type" + to_string(i)) == 1;
+    check(kept && t.total == int(kMaxSummaryTypes + 1) &&
+          t.perEvent.size() == kMaxSummaryTypes + 1 && t.perEvent.at("other") == 1 &&
+          !t.perEvent.count("type" + to_string(kMaxSummaryTypes)),
+          "eight distinct types retained, ninth goes to other");
+    t.add("type0", 2);
+    check(t.perEvent.at("type0") == 3 && t.perEvent.at("other") == 1,
+          "existing type still counted separately at the limit");
+    more = {};
+    for (size_t i = kMaxSummaryTypes / 2; i < 2 * kMaxSummaryTypes; ++i)
+        more.add("type" + to_string(i), 2);
+    const int combined = t.total + more.total;
+    t.merge(more);
+    int sum = 0;
+    for (const auto& [ev, n] : t.perEvent) sum += n;
+    check(t.perEvent.size() == kMaxSummaryTypes + 1 && t.total == combined && sum == combined &&
+          t.perEvent.at("type0") == 3 && t.perEvent.at("type4") == 3,
+          "merging overlapping tallies bounds types and preserves every count");
+    t = {};
+    t.add("other");
+    for (size_t i = 0; i < kMaxSummaryTypes; ++i) t.add("type" + to_string(i));
+    check(t.perEvent.size() == kMaxSummaryTypes + 1 && t.perEvent.at("other") == 1,
+          "other does not consume a named type slot");
+
+    const int cap = static_cast<int>(kQueueCap);
+    const string first = "2026-12-24T09:01:02", now = "2026-12-24T11:05:06";
+    deque<SinkEvent> q;
+    for (size_t i = 0; i < kQueueCap; ++i)
+        check(!pushBounded(q, {"alert", to_string(i), first, "burst", {}}, false),
+              "no collapse before capacity " + to_string(i));
+    bool ordered = q.size() == kQueueCap;
+    for (size_t i = 0; i < q.size(); ++i)
+        ordered = ordered && q[i].msg == to_string(i) && q[i].notSent.empty();
+    check(ordered, "queue at capacity preserves order");
+    check(pushBounded(q, {"down", "overflow", now, "burst", {}}, false), "first collapse");
+    check(q.size() == 1 && q.front().notSent.total == cap + 1 &&
+          q.front().notSent.perEvent == map<string, int>{{"alert", cap}, {"down", 1}},
+          "first summary counts the whole queue and overflowing event");
+    check(q.front().event == "down" && q.front().app.empty() && q.front().msg.empty() &&
+          q.front().time == now, "summary severity, notifier app, empty message and overflow time");
+    for (int i = 0; i < 9; ++i)
+        check(!pushBounded(q, {"restart", to_string(i), first, "burst", {}}, false),
+              "later events queue behind summary " + to_string(i));
+    check(q.size() == 10 && !q.front().notSent.empty(), "summary plus nine events");
+    ordered = true;
+    for (size_t i = 1; i < q.size(); ++i) ordered = ordered && q[i].msg == to_string(i - 1);
+    check(ordered, "later events retain order behind summary");
+    for (size_t i = 10; i < kQueueCap; ++i)
+        check(!pushBounded(q, {"alert", "fill", first, "burst", {}}, false),
+              "refill to capacity " + to_string(i));
+    check(pushBounded(q, {"down", "overflow again", now, "burst", {}}, false), "second collapse");
+    check(q.size() == 1 && q.front().notSent.total == 2 * cap + 1 &&
+          q.front().notSent.perEvent == map<string, int>{{"alert", 2 * cap - 10},
+                                                       {"down", 2}, {"restart", 9}},
+          "second collapse merges old summary and all new events exactly");
+    check(!pushBounded(q, {"up", "later", now, "burst", {}}, false) && q.size() == 2 &&
+          q.back().msg == "later" && q.back().notSent.empty(), "later event follows second summary");
+    mergeLeadingSummaries(q);
+    check(q.size() == 2 && q.front().notSent.total == 2 * cap + 1,
+          "summary followed by normal event is not merged");
+
+    q.clear();
+    for (size_t i = 0; i < kQueueCap; ++i)
+        pushBounded(q, {"alert", to_string(i), first, "burst", {}}, false);
+    const SinkEvent head = q.front();
+    check(pushBounded(q, {"down", "new", now, "another", {}}, true), "collapse keeps in-flight head");
+    check(q.size() == 2 && q.front().event == head.event && q.front().msg == head.msg &&
+          q.front().time == head.time && q.front().app == head.app && q.front().notSent.empty() &&
+          q[1].notSent.total == cap &&
+          q[1].notSent.perEvent == map<string, int>{{"alert", cap - 1}, {"down", 1}},
+          "in-flight normal head unchanged and excluded from summary");
+    mergeLeadingSummaries(q);
+    check(q.size() == 2 && q.front().notSent.empty(), "normal head is not merged into summary");
+
+    q.clear();
+    for (size_t i = 0; i <= kQueueCap; ++i)
+        pushBounded(q, {"alert", to_string(i), first, "burst", {}}, false);
+    for (size_t i = 1; i < kQueueCap; ++i)
+        pushBounded(q, {"restart", to_string(i), first, "burst", {}}, true);
+    check(pushBounded(q, {"down", "new", now, "another", {}}, true), "collapse behind in-flight summary");
+    check(q.size() == 2 && q[0].notSent.total == cap + 1 && q[1].notSent.total == cap &&
+          q[0].event == "alert" && q[0].time == first && q[1].event == "down" && q[1].time == now,
+          "in-flight summary and newer summary retain separate counts");
+    auto delivered = q;
+    delivered.pop_front();
+    check(delivered.size() == 1 && delivered.front().notSent.total == cap,
+          "successful summary leaves only newer counts");
+    mergeLeadingSummaries(q);
+    check(q.size() == 1 && q.front().notSent.total == 2 * cap + 1 && q.front().event == "down" &&
+          q.front().notSent.perEvent == map<string, int>{{"alert", cap + 1},
+                                                       {"restart", cap - 1}, {"down", 1}},
+          "failed summary merges newer summary and updates severity without losing counts");
+    mergeLeadingSummaries(q);
+    check(q.size() == 1 && q.front().notSent.total == 2 * cap + 1, "single summary merge is a no-op");
+    q.clear();
+    mergeLeadingSummaries(q);
+    check(q.empty(), "empty queue merge is a no-op");
+    check(eventRank("down") < eventRank("alert") && eventRank("stop") < eventRank("unknown"),
+          "shared event severity order");
+
+    if (fails) {
+        cerr << "sink-selftest: " << fails << " of " << checks << " checks failed" << endl;
+        return 1;
+    }
+    cout << "sink-selftest: all " << checks << " checks passed" << endl;
+    return 0;
+}
+
+} // namespace sink
