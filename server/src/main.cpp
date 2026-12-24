@@ -8,6 +8,7 @@
 
 #include <TrussC.h>
 #include "HostCheck.h"
+#include "Limits.h"
 #include "ScheduledHours.h"
 #include "Serve.h"
 #include "Token.h"
@@ -70,11 +71,20 @@ static void printHelp(bool verbose) {
         "  --port <n>         HTTP port (default 54722 - 'truss' on the number row)\n"
         "  --data <dir>       storage directory for heartbeats/thumbnails\n"
         "                     (default ./anchorbolt-data)\n"
-        "  --keep-days <n>    delete stored logs/heartbeats/images older than this\n"
-        "                     (default 90; 0 = keep forever). Independent of the\n"
-        "                     app-side --log-keep. Thumbnails older than 24h are\n"
-        "                     additionally thinned to one per hour; daily JSONL\n"
+        "  --keep-days <n>    retention default for all kinds and approved entries\n"
+        "                     (default 90; 0 = keep forever; days: 0-36500).\n"
+        "                     Independent of the app-side --log-keep.\n"
+        "  --keep-log-days <n>       log JSONL retention\n"
+        "  --keep-heartbeat-days <n> heartbeat JSONL retention\n"
+        "  --keep-event-days <n>     event (alert) JSONL retention\n"
+        "  --keep-image-days <n>     thumbnails, status images, other-kind records\n"
+        "                     Each defaults to --keep-days; 0 = keep forever.\n"
+        "                     Serve-wide. Whole JSONL days: N keeps N to N+1 days;\n"
+        "                     images use second-precision cutoffs. Daily JSONL\n"
         "                     older than 24h is stored as .jsonl.lz4 (lz4cat).\n"
+        "  --thumb-full-hours <h>  thumbnails/status images stay complete for this\n"
+        "                     long, then thin to one per hour (default 24; 0-8760;\n"
+        "                     0 = thin everything older than now).\n"
         "  --auto-approve     execute mutating /mcp calls (restart_app, reboot_machine,\n"
         "                     mutating app_call) immediately. Default: they queue for human\n"
         "                     approval - dashboard Approvals badge, or on this machine\n"
@@ -189,6 +199,8 @@ int main(int argc, char* argv[]) {
     if (cmd == "host-selftest") return hostcheck::cmdSelftest(rest);
     // Not in the help either: the scheduled hours rules (ScheduledHours.h).
     if (cmd == "hours-selftest") return hours::cmdSelftest(rest);
+    // Not in the help either: the server retention limits (Limits.h).
+    if (cmd == "limits-selftest") return limits::cmdSelftest(rest);
     int rc = cli::rejectOtherBinary(true, cmd);
     if (rc >= 0) return rc;
 
