@@ -3,6 +3,7 @@
 #include "Start.h"
 #include "common/FileUtil.h"
 #include "common/JsonSafe.h"
+#include "common/OsRandom.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -11,7 +12,6 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
-#include <random>
 #include <regex>
 
 #ifdef _WIN32
@@ -178,11 +178,11 @@ bool supervisorFresh(double at, int64_t now) {
     return isfinite(at) && at > 0 && at >= now - 15000.0 && at <= now + 15000.0;
 }
 
+// Throws osrandom::Unavailable when the OS random source cannot be read.
 string messageName(int64_t at) {
-    static thread_local mt19937 rng{random_device{}()};
     char name[80];
-    snprintf(name, sizeof(name), "msg-%013lld-%lu-%04x.json",
-             (long long)at, processId(), (unsigned)(rng() & 0xffff));
+    snprintf(name, sizeof(name), "msg-%013lld-%lu-%s.json",
+             (long long)at, processId(), osrandom::hex(2).c_str());
     return name;
 }
 
@@ -410,7 +410,11 @@ int cmdSendMessage(const vector<string>& narrowArgs) {
         return failure(3, "inbox full: " + to_string(count) + " unsent messages (" +
                        to_string(bytes) + " bytes); wait for 'anchorbolt start' to drain it");
     fs::path target;
-    do { target = inbox / messageName(at); } while (fs::exists(target, ec) && !ec);
+    try {
+        do { target = inbox / messageName(at); } while (fs::exists(target, ec) && !ec);
+    } catch (const osrandom::Unavailable& e) {
+        return failure(1, string("cannot read the operating system's random source: ") + e.what());
+    }
     if (ec || !fileutil::writeAtomic(target, message(at, level, text).dump() + "\n"))
         return failure(1, "cannot write inbox message " + msginbox::pathText(target));
 
