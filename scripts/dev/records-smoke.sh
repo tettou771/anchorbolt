@@ -486,25 +486,43 @@ D3_APP_PID=$(app_pid)
 [ -n "$D3_APP_PID" ] && kill -9 "$D3_APP_PID" 2>/dev/null
 rm -f "$T/app.pid"
 # The clean stop wrote the exact next seq as the bound.
-D3_BOUND=$(python3 -I - "$VLOG/spool" <<'PY'
+D3_STOP=$(python3 -I - "$VLOG/spool" <<'PY'
 import json, pathlib, sys
 d = pathlib.Path(sys.argv[1])
-last = json.loads(sorted(d.glob("rec-*.jsonl"))[-1].read_bytes().splitlines()[-1])["seq"]
+newest = sorted(d.glob("rec-*.jsonl"))[-1]
+last = json.loads(newest.read_bytes().splitlines()[-1])["seq"]
 r = json.loads((d / "spool.json").read_text())["reserved"]
-print("ok" if r == last + 1 else "reserved %s, last row %s" % (r, last))
+print("ok" if r == last + 1 else "bad", r, newest.name, last)
 PY
 )
-[ "$D3_BOUND" = ok ] && result PASS "d3. clean stop set reserved to the next seq" \
-                     || result FAIL "d3. clean stop bound: $D3_BOUND"
+read -r D3_CHECK D3_BOUND D3_SEGMENT D3_LAST <<< "$D3_STOP"
+[ "$D3_CHECK" = ok ] && result PASS "d3. clean stop set reserved to the next seq" \
+                     || result FAIL "d3. clean stop: reserved $D3_BOUND, last row $D3_LAST, segment $D3_SEGMENT"
 start_venue
 sleep 8
 settle_and_check "d3. clean restart skips no seq"
-if tail -n +"$((D3_START_LINES + 1))" "$T/start.log" | grep -qF "[records] spool continues at seq"; then
-    result FAIL "d3. clean restart logged skipped seqs"
+D3_ROWS=$(python3 -I - "$VLOG/spool" "$D3_BOUND" "$D3_SEGMENT" <<'PY'
+import json, pathlib, sys
+d, bound, saved = pathlib.Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+paths = sorted(d.glob("rec-*.jsonl"))
+newest = paths[-1] if paths else None
+seqs = [json.loads(line)["seq"] for line in newest.read_bytes().splitlines()] if newest else []
+same = newest is not None and newest.name == saved
+found = bound in seqs
+print("saved bound %s, saved segment %s, newest %s, bound row found %s" %
+      (bound, saved, newest.name if newest else "none", found))
+sys.exit(0 if same and found else 1)
+PY
+)
+D3_ROWS_OK=$?
+if [ "$D3_ROWS_OK" -ne 0 ]; then
+    result FAIL "d3. clean restart: $D3_ROWS (saved stop: $D3_STOP)"
+elif tail -n +"$((D3_START_LINES + 1))" "$T/start.log" | grep -qF "[records] spool continues at seq"; then
+    result FAIL "d3. clean restart logged skipped seqs: $D3_ROWS"
 elif tail -n +"$((D3_SERVE_LINES + 1))" "$T/serve.log" | grep -qE "'smoke': records .* are not stored here and no longer on the venue"; then
-    result FAIL "d3. clean restart left records missing from both venue and server"
+    result FAIL "d3. clean restart left records missing from both venue and server: $D3_ROWS"
 else
-    result PASS "d3. clean restart skips no seq and loses no records"
+    result PASS "d3. clean restart keeps $D3_SEGMENT, writes seq $D3_BOUND, and loses no records"
 fi
 
 log "e. restore serve's data dir from a copy taken 15 s earlier"

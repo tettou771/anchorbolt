@@ -2479,8 +2479,8 @@ private:
                 eventLog("[records] the spool is being written again");
             }
             if (g.syncDir) {
-                g.syncDir = false;
-                if (!fileutil::syncPath(dir_, true)) writeFailed("segment directory sync");
+                if (fileutil::syncPath(dir_, true)) g.syncDir = false;
+                else writeFailed("segment directory sync");
             }
         } else {
             writeFailed(g.name);
@@ -2548,7 +2548,8 @@ private:
         if (reserveFailing_ && now - reserveAttemptAt_ < reserveRetry_) return;
         reserveAttemptAt_ = now;
         ++reserveAttempts_;
-        if (nextSeq_ > kMaxSeq - kSeqBlock) {
+        if (nextSeq_ > kMaxSeq - kSeqBlock && !limitReached_) {
+            limitReached_ = true;
             id_ = randomId();
             logWarning("anchorbolt") << "[records] spool sequence reservation limit; starting a new identity";
         }
@@ -2645,7 +2646,7 @@ private:
                 try {
                     if (n.find_first_not_of("0123456789", 4) != n.size() - 6) continue;
                     uint64_t first = stoull(n.substr(4, n.size() - 10));
-                    if (first > 0) names[first] = n;
+                    if (first > 0 && first <= kMaxSeq) names[first] = n;
                 } catch (...) {}
             }
         }
@@ -2654,6 +2655,7 @@ private:
             g.first = first;
             g.name = n;
             g.bytes = (int64_t)fs::file_size(dir_ / n, ec);
+            if (ec) g.bytes = -1;
             auto ft = fs::last_write_time(dir_ / n, ec);
             g.lastAt = chrono::duration_cast<chrono::milliseconds>(
                 (ft - fs::file_time_type::clock::now() + chrono::system_clock::now())
@@ -2661,12 +2663,19 @@ private:
             g.firstAt = g.lastAt;
             segs_.push_back(std::move(g));
         }
-        uint64_t lastRow = 0;
+        uint64_t lastRow = 0, unreadableLast = 0;
         for (size_t i = 0; i < segs_.size(); ++i) {
             Seg& g = segs_[i];
             bool newest = i + 1 == segs_.size();
             auto row = lastRowSeq(g, newest);
-            if (!row) { g.unreadable = true; continue; }
+            if (!row) {
+                g.unreadable = true;
+                // Each row takes at least two bytes. If size is unknown,
+                // allow four full segments of headroom for numbering only.
+                uint64_t bytes = g.bytes >= 0 ? (uint64_t)g.bytes : kSegmentBytes * 4;
+                unreadableLast = max(unreadableLast, g.first + bytes);
+                continue;
+            }
             uint64_t last = *row;
             if (last > 0) lastRow = max(lastRow, last);
             uint64_t end = last > 0 ? last : g.first - 1;
@@ -2681,7 +2690,7 @@ private:
         uint64_t lower = max<uint64_t>(acked + 1, segs_.empty() ? 1 : segs_.back().first);
         uint64_t strayFrom = lastRow == 0 ? lower : lastRow + 1;
         if (upgrade) reserved_ = min(kMaxSeq, max(lastRow + 1 + kSeqBlock, acked + 1));
-        nextSeq_ = max({lastRow + 1, reserved_, lower});
+        nextSeq_ = max({lastRow + 1, unreadableLast + 1, reserved_, lower});
         if (!segs_.empty() && segs_.back().last == nextSeq_ - 1) segs_.back().last.reset();
         if (nextSeq_ > lastRow + 1) {
             logNotice("anchorbolt") << "[records] spool continues at seq " << nextSeq_
@@ -2719,6 +2728,7 @@ private:
     deque<Rec> recent_;        // this session's records of the last kLiveWindowMs
     bool writeFailing_ = false;
     bool reserveFailing_ = false;
+    bool limitReached_ = false;
     size_t reserveAttempts_ = 0;   // inspected by spool-selftest
     chrono::milliseconds reserveRetry_{10000};
     chrono::steady_clock::time_point reserveAttemptAt_{};
@@ -7958,15 +7968,16 @@ int cmdSpoolSelftest(const vector<string>&) {
                    spool.id() == id && spool.lastSeq() == bound && fs::exists(old));
         }
 
-        fs::path zero = root / "zero";
-        fs::create_directories(zero / "spool");
-        fs::path ignored = zero / "spool" / "rec-0000000000000000.jsonl";
-        if (!fileutil::writeAtomic(ignored, Json{{"seq", UINT64_MAX}}.dump() + "\n"))
-            throw runtime_error("cannot write seq zero segment");
-        {
-            RecordSpool spool(zero, 0, 0);
+        for (uint64_t first : {uint64_t(0), RecordSpool::kMaxSeq + 1, uint64_t(UINT64_MAX)}) {
+            fs::path dir = root / ("invalid-first-" + to_string(first));
+            fs::create_directories(dir / "spool");
+            fs::path ignored = dir / "spool" / RecordSpool::segName(first);
+            if (!fileutil::writeAtomic(ignored, Json{{"seq", UINT64_MAX}}.dump() + "\n"))
+                throw runtime_error("cannot write invalid first seq segment");
+            RecordSpool spool(dir, 0, 0);
             add(spool);
-            expect("j. seq zero segment is ignored", spool.from() == 1 && spool.lastSeq() == 1 && fs::exists(ignored));
+            expect("j. segment starting at " + to_string(first) + " is ignored",
+                   spool.from() == 1 && spool.lastSeq() == 1 && fs::exists(ignored));
         }
 
         for (const string& value : {string("-1"), string("null"), string("1.5"),
@@ -8035,14 +8046,49 @@ int cmdSpoolSelftest(const vector<string>&) {
             add(spool);
             expect("j. reservation limit changes identity and keeps numbering within the bound",
                    spool.id() != "limit" && spool.lastSeq() == next && reserved(dir) == RecordSpool::kMaxSeq);
+            string id = spool.id();
+            int switches = id != "limit" ? 1 : 0;
+            for (int i = 1; i < 600; ++i) {
+                add(spool);
+                if (spool.id() != id) { ++switches; id = spool.id(); }
+            }
+            expect("j. 600 adds across the reservation limit switch identity exactly once",
+                   switches == 1 && spool.lastSeq() == next + 599);
+        }
+
+#ifdef _WIN32
+        bool canChmod = false;
+#else
+        bool canChmod = geteuid() != 0;
+#endif
+        for (const string& value : {string("missing"), to_string(UINT64_MAX)}) {
+            if (!canChmod) {
+                ++skips;
+                cout << "SKIP k. unreadable segment with reserved " << value << " (requires POSIX non-root)" << endl;
+                continue;
+            }
+            fs::path dir = root / ("unreadable-reserved-" + value);
+            {
+                RecordSpool spool(dir, 0, 0);
+                for (int i = 0; i < 1500; ++i) add(spool);
+            }
+            fs::path old = segments(dir).front();
+            Json j = meta(dir);
+            if (value == "missing") j.erase("reserved");
+            else j["reserved"] = UINT64_MAX;
+            if (!fileutil::writeAtomic(dir / "spool" / "spool.json", j.dump()))
+                throw runtime_error("cannot damage unreadable segment reservation");
+            fs::permissions(old, fs::perms::none);
+            RecordSpool spool(dir, 0, 0);
+            add(spool);
+            expect("k. unreadable segment with reserved " + value + " resumes above all 1500 rows",
+                   spool.lastSeq() > 1500 && segments(dir).size() == 2);
+            spool.settle(1001);
+            expect("k. unreadable segment with reserved " + value + " survives settle(1001)",
+                   fs::exists(old) && spool.from() == 1 && !spool.segs_.front().last);
         }
 
         for (bool unreadable : {false, true}) {
-#ifdef _WIN32
-            bool canChmod = false;
-#else
-            bool canChmod = geteuid() != 0;
-#endif
             if (unreadable && !canChmod) {
                 ++skips;
                 cout << "SKIP k. unreadable older segment (requires POSIX non-root)" << endl;
@@ -8091,20 +8137,20 @@ int cmdSpoolSelftest(const vector<string>&) {
             fs::remove(failing / "spool" / "spool.json");
             fs::create_directory(failing / "spool" / "spool.json");
             size_t attempts = spool.reserveAttempts_;
+            spool.reserveRetry_ = chrono::hours(1);
             for (int i = 0; i < 100; ++i) add(spool);
             records::RangeSet done;
             done.add(1, bound - 1);
             expect("l. reservation failures are reported once and records remain live",
                    reports.size() == count + 1 && spool.live(done, 100).size() == 100 &&
                    reports.back().find("[records] cannot write the spool's sequence reservation (spool.json): until the disk is writable again, a crash or power loss may make the venue reuse record numbers the fleet server already holds; records are still sent") != string::npos);
-            expect("l. many adds make only one reservation attempt within 10 seconds",
+            expect("l. many adds make only one reservation attempt during backoff",
                    spool.reserveAttempts_ == attempts + 1);
             fs::remove(failing / "spool" / "spool.json");
             add(spool);
             expect("l. making the disk writable does not bypass the backoff",
                    spool.reserveAttempts_ == attempts + 1);
-            spool.reserveRetry_ = chrono::milliseconds(1);
-            this_thread::sleep_for(chrono::milliseconds(2));
+            spool.reserveRetry_ = chrono::milliseconds(0);
             size_t recovered = recoveries.size();
             add(spool);
             expect("l. the next add after backoff writes the reservation and reports recovery",
