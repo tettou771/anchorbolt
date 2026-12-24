@@ -78,8 +78,9 @@
 #   scripts/dev/command-http-smoke.sh <path to anchorbolt binary> [<older binary> [<another older binary>]]
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# ports >= 18000. The machine is never rebooted (ANCHORBOLT_REBOOT_CMD is a
+# free ports. The machine is never rebooted (ANCHORBOLT_REBOOT_CMD is a
 # script that leaves a marker). Needs python3, curl, jq. Takes about thirteen minutes.
+# Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
 BIN=${1:-}
@@ -101,6 +102,9 @@ for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 
+source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
+pick_port PORT MCP_PORT PROXY_PORT WS_PORT DEAD_PORT
+
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-httpcmd.XXXXXX")
 T=$(cd "$T" && pwd)
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
@@ -112,9 +116,6 @@ mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
 VLOG=$T/venue-logs
-PORT=$((18000 + RANDOM % 1000 * 2))
-MCP_PORT=$((PORT + 2000))
-PROXY_PORT=$((PORT + 4000))
 URL=http://127.0.0.1:$PORT          # the dashboard side: straight to serve
 VURL=http://127.0.0.1:$PROXY_PORT   # the venue side: through the proxy
 MARK=$T/reboot-marker
@@ -505,10 +506,10 @@ TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | 
 [ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
 
 log "m. old WebSocket options"
-start_serve "$SBIN" --ws-port $((PORT + 1))
+start_serve "$SBIN" --ws-port "$WS_PORT"
 check "serve --ws-port warns and is ignored" grep -q -- '--ws-port is ignored' "$T/serve.log"
-echo '{"wsUrl": "ws://127.0.0.1:1/", "wsPort": 1}' > "$T/old.json"
-start_venue --ws-url ws://127.0.0.1:1/ --ws-port 1 --config "$T/old.json"
+echo '{"wsUrl": "ws://127.0.0.1:'$DEAD_PORT'/", "wsPort": '$DEAD_PORT'}' > "$T/old.json"
+start_venue --ws-url "ws://127.0.0.1:$DEAD_PORT/" --ws-port "$DEAD_PORT" --config "$T/old.json"
 check "start --ws-url / --ws-port warn and are ignored" \
     sh -c "grep -q -- '--ws-url is ignored' '$T/start.log' && grep -q -- '--ws-port is ignored' '$T/start.log'"
 check "config wsUrl / wsPort warn and are ignored" \

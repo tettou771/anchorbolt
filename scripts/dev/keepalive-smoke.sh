@@ -17,7 +17,8 @@
 #   scripts/dev/keepalive-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); serve binds 127.0.0.1 on a
-# port >= 18000. Needs python3, curl. Takes about a minute and a half.
+# free port. Needs python3, curl. Takes about a minute and a half.
+# Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
 BIN=${1:-}
@@ -37,6 +38,9 @@ for t in python3 curl; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 
+source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
+pick_port PORT
+
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-keepalive.XXXXXX")
 T=$(cd "$T" && pwd)
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
@@ -47,7 +51,6 @@ export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
 mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
 DATA=$T/data
-PORT=$((18000 + RANDOM % 1000 * 2))
 URL=http://127.0.0.1:$PORT
 SLOTS=60
 
