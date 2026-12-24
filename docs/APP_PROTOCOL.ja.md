@@ -228,6 +228,8 @@ supervisor はアプリの実行ごとに一度 `tools/list` を呼び、名前�
 health の周期で drain され、各エントリは通知シンク（Slack / Discord / ntfy /
 …）を発火します。文字通り誰かのスマホまで届き得ます。メッセージは自分の
 ログにも書いてください — supervisor が居なくてもローカルに残るべきものです。
+サーバーはアプリごとの1分間の alert/note イベント数を制限でき（`--messages-per-min`）、
+窓が閉じると上限を超えた分のまとめを1件保存します。
 
 **入力系ツール — リモート操作へのオプトイン。** `tools/list` に
 `tc_mouse_move` か `tc_key_press` があれば、そのアプリはリモート操作に

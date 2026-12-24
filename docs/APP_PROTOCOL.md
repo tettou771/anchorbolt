@@ -241,6 +241,8 @@ Drained on the health cadence; each entry fires the notification sinks
 (Slack / Discord / ntfy / …), so this can literally end up on someone's
 phone. Also write the message to your own log — it should survive locally
 even with no supervisor attached.
+A server may limit alert/note events per app per minute (`--messages-per-min`)
+and store one summary of the excess when the window closes.
 
 **Input tools — the remote-control opt-in.** If `tools/list` contains
 `tc_mouse_move` or `tc_key_press`, the app has opted into remote control and
