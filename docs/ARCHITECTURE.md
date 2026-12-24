@@ -1077,6 +1077,13 @@ file, by serve or by a command beside it, is made under `operators.lock` in the
 data directory; when that is held for longer than 1.5 seconds, the change is
 refused and nothing is written.
 
+The cookies are `abtoken` (login session) and `abshare` (share link). With an
+`https` `--public-url`, they are `__Host-abtoken` / `__Host-abshare`, always
+`Secure`, and the plain names are not read. `Secure` follows `--public-url`
+only, never request headers. Cookie names match exactly; a name sent twice
+counts as no cookie. Every HTTP route is listed with who may call it in
+`server/src/HttpAuth.cpp`; `serve` refuses to start if a route is missing from that list.
+
 **Scope** narrows what an operator sees: an array of group names or `app:<id>`
 entries; empty = everything. Out-of-scope apps 404 everywhere — the wall, every
 per-app endpoint, and the fleet `/mcp` — so an app's existence doesn't even

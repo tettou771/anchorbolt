@@ -507,7 +507,7 @@ Type=simple
 User=anchorbolt
 Group=anchorbolt
 # root-owned binary; add your serve flags (--port, --require-auth, ...) here
-# behind a proxy, bind 127.0.0.1: serve trusts X-Forwarded-Proto for the Secure cookie, so a direct client could claim https
+# behind a proxy, bind 127.0.0.1 and pass --public-url https://... (the login cookie is Secure only with an https --public-url)
 ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data /var/lib/anchorbolt --bind 127.0.0.1
 WorkingDirectory=/var/lib/anchorbolt
 # data: /var/lib/anchorbolt, owned by anchorbolt, mode 0700
