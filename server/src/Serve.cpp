@@ -1097,13 +1097,6 @@ constexpr size_t kMaxOtherFilesPerKind = 1000;   // the newest are kept (pruneDa
 
 bool validAppId(const string& id);   // also the rule for image names and record kinds
 
-// Most serious first; picks the event type a late-events summary goes out as.
-int eventRank(const string& ev) {
-    static const char* const order[] = {"down", "restart", "alert", "update", "up", "stop"};
-    for (int i = 0; i < 6; ++i) if (ev == order[i]) return i;
-    return 6;
-}
-
 struct IngestReply {
     int  status = 200;
     Json body;

@@ -123,12 +123,16 @@ jobs:
           "$venue" msg-selftest
           # The server's per-app message limit windows.
           "$server" message-limit-selftest
+          # The venue's reading of odd MCP replies from the app.
+          "$venue" appreply-selftest
           # The server's scheduled hours rules (time zones, DST days).
           "$server" hours-selftest
           # The server's retention cutoffs and option counts.
           "$server" limits-selftest
           # The server's signed login assertions.
           "$server" assertion-selftest
+          # Notification retries and queue overflow summaries (no network).
+          "$server" sink-selftest
           # The server CLI on a scratch data dir.
           export XDG_STATE_HOME="$work/state"
           "$server" token agent new ci --data "$work/data" | grep -q 'tc-'
