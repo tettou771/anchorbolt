@@ -522,9 +522,18 @@ and HTTP bodies over 16 MiB are refused. Each refusal is logged. JSON endpoints
 (`/mcp`, the dashboard API, and the agents' record and log pushes) require
 `Content-Type: application/json`; `anchorbolt start` already sends it.
 
-**Retention** (`--keep-days`, default 90, 0 = forever) prunes stored JSONL and
-images older than the cutoff, hourly. Thumbnails get an extra thinning: the last
-24h is kept complete, older shots thin to one per hour. This is **independent of
+**Retention** is serve-wide, not per app. `--keep-days` (default 90) is the
+fallback for `--keep-log-days` (log JSONL), `--keep-heartbeat-days` (heartbeat
+JSONL), `--keep-event-days` (alert JSONL), and `--keep-image-days` (thumbnails,
+status images, and `other/<kind>/` records). Each accepts 0–36500 days; 0 means
+no age cutoff for that kind. The server prunes at startup and hourly. Whole
+JSONL day files are dropped when their date is before the local date of
+now minus N × 24 hours, so N days keeps about N days of records. Day files
+are removed whole, so up to one more day of records can still be there.
+Images use second-precision timestamp cutoffs. Thumbnails and status images
+also thin to the first shot per hour outside `--thumb-full-hours` (default 24,
+0–8760 hours; 0 thins everything older than now). Shots within that window
+stay complete until their image cutoff. This is **independent of
 the venue-side `--log-keep`** — deletions never propagate in either
 direction, and the server typically keeps things *longer* than the venue machine (its
 whole reason to exist is after-the-fact investigation). All pruning of stored
@@ -2103,15 +2112,17 @@ stop.
 | Linux, started in a terminal that is closed | SIGHUP | `stop … terminal closed` |
 | Linux, shutdown with the app ending first (its display is gone) | `systemctl is-system-running` says `stopping` | `stop … system shutdown`, no `restart` |
 | macOS, launchd at shutdown | SIGTERM, then SIGKILL after launchd's exit timeout | `stop` (no reason: macOS is not asked) |
-| Windows, shutdown | `WM_QUERYENDSESSION` / `WM_ENDSESSION` at a hidden window; `WM_ENDSESSION` is held up to 4 s for the stop path | `stop … system shutdown`; the app is closed or left to Windows (below) |
-| Windows, sign-out | the same, with `ENDSESSION_LOGOFF` | `stop … session ended`; the same for the app |
+| Windows, shutdown | `WM_QUERYENDSESSION` / `WM_ENDSESSION` at a hidden window; `WM_ENDSESSION` is held up to 4 s for the stop path | `stop … system shutdown`; the app is closed or left to Windows (below). Seen on Windows 11 for `shutdown /s /t 0`, a restart requested from another user's session, and *Start → Shut down* with Fast Startup on (a hybrid shutdown: after power-on a fresh supervisor and app start at sign-in) |
+| Windows, sign-out | the same, with `ENDSESSION_LOGOFF` | `stop … session ended`; the same for the app (seen on Windows 11) |
 | Windows, the app ends first while the session ends | `SM_SHUTTINGDOWN` (set at sign-out as well as at shutdown) | `stop … session ending`, no `restart` |
 | Windows, Restart Manager (an installer or update closing programs: `ENDSESSION_CLOSEAPP`) | `WM_QUERYENDSESSION` / `WM_ENDSESSION`; Windows keeps running | `stop … asked to close`, an ordinary stop; nothing starts the supervisor again until the next sign-in or start |
 | Windows, console window closed | `CTRL_CLOSE_EVENT`; the handler holds up to 4.5 s | `stop … console closed` |
 | Windows, `taskkill` without `/f` | `WM_CLOSE` at the hidden window | `stop … asked to close`; when the supervisor has a console window of its own, `taskkill` closes that window too and the stop says `console closed` (`CTRL_CLOSE_EVENT`; verified on Windows 11) |
-| forced shutdown (`shutdown /s /f` on Windows), `taskkill /f`, SIGKILL | nothing | no `stop`: looks like a power cut |
-| Windows, Task Scheduler ending the task (*End*, the 3-day limit, battery) | not verified: nothing if it terminates the process, `stop … asked to close` if it sends `WM_CLOSE` first | not verified |
-| hibernate / suspend (what many UPS agents do instead of shutting down) | nothing: the process is frozen, not stopped | no `stop`; `offline` while asleep, `online` after resume with the same pid and sequence |
+| Windows, forced shutdown (`shutdown /s /f`) | the same messages as a shutdown | `stop … system shutdown` (seen on Windows 11) |
+| `taskkill /f`, SIGKILL | nothing | no `stop`: looks like a power cut |
+| Windows, Task Scheduler ending the task: *End* (`schtasks /end`), or a switch to battery power with the default *Stop if the computer switches to battery power* | `WM_CLOSE` at the hidden window | `stop … asked to close` (seen on Windows 11; on battery about 1 s after the power change). The task is **not** started again when AC power returns |
+| Windows, Task Scheduler's limit *Stop the task if it runs longer than* (3 days by default) | not verified; expected to be the same as *End* | not verified |
+| hibernate / suspend (what many UPS agents do instead of shutting down) | nothing: the process is frozen, not stopped | no `stop`; `offline` while asleep, `online` after resume with the same pid and sequence. Seen on Windows 11 (`shutdown /h`, resumed after 31 minutes): the same processes kept running, with no restart and no unresponsive-app report |
 | power cut | nothing | no `stop` |
 
 Windows details. `anchorbolt start` is a console program that loads user32,
@@ -2126,7 +2137,10 @@ killed**: the supervisor takes it out of its job's kill-on-close and exits
 without terminating it, so Windows ends the app later with its own session-end
 messages and timeouts, as it would without a supervisor. The supervisor log
 says so (`app still running 2000 ms into the session end: left for Windows to
-end, not killed`). Every other stop (console closed, `taskkill`, Restart
+end, not killed`). Seen on Windows 11 with a console app that ignores
+`WM_CLOSE`: the stop says `system shutdown`, that line is written, no "this
+app is preventing shutdown" screen appears, and the shutdown takes about 11 s
+longer. Every other stop (console closed, `taskkill`, Restart
 Manager, Ctrl+C) closes the app and kills it after 5 s, as before.
 
 A Restart Manager stop leaves the machine running with no supervisor:
@@ -2139,15 +2153,33 @@ writes `stop path finished in N ms` (N from the stop request) before it lets
 the waiting handler return, and a watcher writes `stop path still running
 after 3500 ms` when it overruns, before either bound runs out.
 `SM_SHUTTINGDOWN` is only trusted while no cancelled session end was seen
-since the last query.
+since the last query. On Windows 11 the stop path took between 85 and 201 ms in
+every case in the table that was tried there, and each `stop` reached the
+fleet server in the same second.
+
+**A cancelled shutdown leaves the venue stopped** (a known limitation).
+Windows tells programs that the session is ending before another program
+holds the shutdown up, and does not tell them when the user then cancels it at
+the "this app is preventing shutdown" screen. By then the supervisor has
+stopped (`stop … system shutdown`, about a second after the shutdown began;
+seen on Windows 11), and nothing starts it again until the next sign-in or
+start of whatever launches it. After cancelling a shutdown, start the venue
+again, or sign out and in again if a sign-in task starts it.
+
+Not verified: Restart Manager during a real install (the row above is what the
+code does), Task Scheduler's 3-day limit, and shutdown on macOS and on a real
+Linux machine.
 
 **Starting the supervisor from Task Scheduler** (there is no `anchorbolt
 autostart` for Windows yet): a new task, by default, is stopped when the
 computer switches to battery power, is not started on battery, and is stopped
 after running 3 days. A UPS connected over USB shows up as a battery, so on a
 power failure the task — and with it the app — is ended at once, long before
-any shutdown (whether a `stop` is recorded then is not verified, see the
-table). In the task's properties untick *Conditions →
+any shutdown. It is recorded as `stop … asked to close` (seen on Windows 11),
+and the task is not started again when AC power returns, so the venue stays
+stopped even if the machine never shuts down. With *Start the task only if
+the computer is on AC power*, a sign-in on battery does not start the task at
+all. In the task's properties untick *Conditions →
 Stop if the computer switches to battery power* and *Start the task only if
 the computer is on AC power*, and *Settings → Stop the task if it runs longer
 than* (3 days).

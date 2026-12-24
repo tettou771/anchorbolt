@@ -240,6 +240,8 @@ struct Ed25519Pair { Secret32 seed; Key32 pk{}; };
 Ed25519Pair ed25519FromSeed(const Secret32& seed);
 Sig64 ed25519Sign(const Secret32& seed, const uint8_t* msg, size_t len);
 bool ed25519Verify(const Key32& pk, const uint8_t* msg, size_t len, const Sig64& sig);
+// The public-key point check used by ed25519Verify().
+bool ed25519PublicValid(const Key32& pk);
 
 // False when PSA is unusable (out is then zeroed).
 bool sha256(const uint8_t* p, size_t n, Key32& out);
