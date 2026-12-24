@@ -72,6 +72,10 @@ answers 404 too; the venue reads a 404 on any of these paths as exactly that
   `application/vnd.anchorbolt.frames`. Anything else is `415
   unsupported_media_type`.
 - **Replies** are always JSON (`application/json`) and always carry `proto`.
+- **Field types.** A receiver treats a field that holds another JSON type
+  than its table gives (a string for a bool, a fraction for an integer) as
+  missing: what the table says for a missing field applies, and nothing
+  else about the request or reply changes.
 - **Body size.** At most 16 MiB (16,777,216 bytes) per request; more is `413
   too_large`.
 - **Connections.** The server keeps a connection open (1 s keep-alive) only
@@ -484,7 +488,8 @@ JPEG, at most 4 MiB):
 |---|---|---|---|
 | `crop` | `{x, y, w, h, sourceWidth, sourceHeight}` | image px | the crop's rect in the window's image and the window's size, integers 0–100000 (w, h, sourceWidth, sourceHeight > 0); a crop that says otherwise is dropped, the frame kept |
 
-A request without item 1 only acknowledges (and gets a reply). The frame's
+Items after the crop are ignored. A request without item 1 only
+acknowledges (and gets a reply). The frame's
 width and quality are the venue's own choice by its step; they are not sent
 as values.
 

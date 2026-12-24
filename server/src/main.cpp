@@ -206,6 +206,8 @@ int main(int argc, char* argv[]) {
     if (cmd == "limits-selftest") return limits::cmdSelftest(rest);
     // Not in the help: signed login assertions and their claim boundaries.
     if (cmd == "assertion-selftest") return assertion::cmdSelftest(rest);
+    // Not in the help: tolerant venue command result readers.
+    if (cmd == "relay-selftest") return cmdRelaySelftest(rest);
     // Not in the help: exact cookies, cookie attributes and HTTP route tags.
     if (cmd == "auth-selftest") return httpauth::cmdSelftest(rest);
     // Not in the help either: notification retries and queue overflow summaries.
