@@ -46,24 +46,36 @@ struct Config {
     std::string issuer, audience, keyId;
     e2e::Key32 publicKey{};
 };
-struct Prepared {
-    Config config;
-    std::string humanHeader, machineHeader;
+class Prepared {
+public:
+    const std::string& issuer() const { return config_.issuer; }
+    const std::string& audience() const { return config_.audience; }
+    const e2e::Key32& publicKey() const { return config_.publicKey; }
+    const std::string& header(Kind kind) const {
+        return kind == Kind::Human ? humanHeader_ : machineHeader_;
+    }
+private:
+    explicit Prepared(const Config& config);
+    const Config config_;
+    const std::string humanHeader_, machineHeader_;
+    friend std::optional<Prepared> prepare(const Config& config) noexcept;
 };
 
-// nullopt for an empty, overlong or non-printable key id, quotes or
-// backslashes, or an allocation failure. Treat the result as immutable.
+// nullopt for an empty issuer/audience, a refused public key, a key id
+// outside non-empty A-Za-z0-9._- (at most kMaxKeyIdLength), or allocation failure.
 std::optional<Prepared> prepare(const Config& config) noexcept;
 
 struct Claims {
     std::string iss, aud, sub;
     Role role = Role::Viewer;
     int64_t iat = 0, exp = 0;
+    // name and email are display text chosen by a person and must be
+    // escaped by whoever prints or stores them.
     std::optional<std::string> email, name, sid, jti;
     std::optional<int64_t> auth_time;
 };
 struct Result {
-    Reason reason;
+    Reason reason = Reason::InternalError;
     // Engaged only on success; refusals never carry assertion text.
     std::optional<Claims> claims = std::nullopt;
 };
@@ -75,7 +87,7 @@ Result verify(const Prepared& prepared, Kind expected, std::string_view token,
               int64_t now) noexcept;
 
 struct KeyResult {
-    Reason reason;
+    Reason reason = Reason::InternalError;
     std::optional<e2e::Key32> key = std::nullopt;
 };
 // Strict base64url (unpadded) or standard base64 (padding optional),

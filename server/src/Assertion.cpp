@@ -6,7 +6,9 @@
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <stdexcept>
+#include <type_traits>
 
 using namespace std;
 using namespace tc;
@@ -19,10 +21,10 @@ string encode(string_view s) {
     return e2e::base64url(reinterpret_cast<const uint8_t*>(s.data()), s.size());
 }
 
-constexpr const char* kReadClaims[] = {
-    "iss", "aud", "sub", "role", "iat", "exp",
-    "email", "name", "sid", "auth_time", "jti"
-};
+bool idCharacter(char ch) {
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+           (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+}
 
 bool stringClaim(const Json& j, const char* key) {
     auto it = j.find(key);
@@ -39,11 +41,13 @@ bool integerClaim(const Json& j, const char* key, int64_t& out) {
     return true;
 }
 
-bool optionalString(const Json& j, const char* key, size_t cap, optional<string>& out) {
+bool optionalString(const Json& j, const char* key, size_t cap, bool identifier, optional<string>& out) {
     if (!j.contains(key)) return true;
     if (!stringClaim(j, key)) return false;
     string s = jsafe::str(j, key);
-    if (s.size() > cap) return false;
+    if (s.size() > cap || (identifier && s.empty())) return false;
+    for (unsigned char ch : s)
+        if (identifier ? !idCharacter(ch) : (ch < 0x20 || ch == 0x7f)) return false;
     out = move(s);
     return true;
 }
@@ -85,15 +89,19 @@ const char* reasonName(Reason reason) {
     return "internal_error";
 }
 
+Prepared::Prepared(const Config& config)
+    : config_(config),
+      humanHeader_(encode("{\"alg\":\"EdDSA\",\"typ\":\"ab-human+jwt\",\"kid\":\"" + config.keyId + "\"}")),
+      machineHeader_(encode("{\"alg\":\"EdDSA\",\"typ\":\"ab-machine+jwt\",\"kid\":\"" + config.keyId + "\"}")) {}
+
 optional<Prepared> prepare(const Config& config) noexcept {
     try {
+        if (config.issuer.empty() || config.audience.empty() ||
+            !e2e::ed25519PublicValid(config.publicKey)) return nullopt;
         if (config.keyId.empty() || config.keyId.size() > kMaxKeyIdLength) return nullopt;
-        for (unsigned char c : config.keyId)
-            if (c < 0x20 || c > 0x7e || c == '"' || c == '\\') return nullopt;
-        Prepared p{config, {}, {}};
-        p.humanHeader = encode("{\"alg\":\"EdDSA\",\"typ\":\"ab-human+jwt\",\"kid\":\"" + config.keyId + "\"}");
-        p.machineHeader = encode("{\"alg\":\"EdDSA\",\"typ\":\"ab-machine+jwt\",\"kid\":\"" + config.keyId + "\"}");
-        return p;
+        for (char ch : config.keyId)
+            if (!idCharacter(ch) && ch != '.') return nullopt;
+        return Prepared(config);
     } catch (...) {
         return nullopt;
     }
@@ -114,14 +122,14 @@ Result verify(const Prepared& prepared, Kind expected, string_view token, int64_
             signature.size() > kSignatureLength) return {Reason::TooLong};
         if (header.empty() || payload.empty()) return {Reason::BadShape};
         if ((expected != Kind::Human && expected != Kind::Machine) ||
-            header != (expected == Kind::Human ? prepared.humanHeader : prepared.machineHeader))
+            header != prepared.header(expected))
             return {Reason::BadHeader};
         if (signature.size() != kSignatureLength) return {Reason::BadShape};
         auto decodedSignature = e2e::base64urlDecode(string(signature));
         if (!decodedSignature || decodedSignature->size() != 64) return {Reason::BadShape};
         e2e::Sig64 sig{};
         copy(decodedSignature->begin(), decodedSignature->end(), sig.begin());
-        if (!e2e::ed25519Verify(prepared.config.publicKey,
+        if (!e2e::ed25519Verify(prepared.publicKey(),
                               reinterpret_cast<const uint8_t*>(token.data()), second, sig))
             return {Reason::BadSignature};
 
@@ -131,18 +139,15 @@ Result verify(const Prepared& prepared, Kind expected, string_view token, int64_
         // The JSON lexer treats a literal NUL as end-of-input. It cannot
         // occur in JSON text (an escaped \u0000 inside a string is fine).
         if (raw.find('\0') != string::npos) return {Reason::BadPayload};
-        array<bool, size(kReadClaims)> seen{};
+        // The payload cap bounds the total storage for decoded root keys.
+        set<string> seen;
         bool duplicate = false;
         // nlohmann 3.12.0 keeps the last duplicate value. Its callback sees
         // decoded keys before that overwrite, at depth 1 for the root object.
         auto callback = [&](int depth, Json::parse_event_t event, Json& value) {
             if (depth == 1 && event == Json::parse_event_t::key) {
                 const string& key = value.get_ref<const string&>();
-                for (size_t i = 0; i < seen.size(); ++i) {
-                    if (key != kReadClaims[i]) continue;
-                    if (seen[i]) duplicate = true;
-                    seen[i] = true;
-                }
+                if (!seen.insert(key).second) duplicate = true;
             }
             return true;
         };
@@ -150,18 +155,17 @@ Result verify(const Prepared& prepared, Kind expected, string_view token, int64_
         if (j.is_discarded() || !j.is_object()) return {Reason::BadPayload};
         if (duplicate) return {Reason::DuplicateClaim};
         Claims c;
-        if (!stringClaim(j, "iss") || jsafe::str(j, "iss") != prepared.config.issuer)
+        if (!stringClaim(j, "iss") || jsafe::str(j, "iss") != prepared.issuer())
             return {Reason::BadIss};
         c.iss = jsafe::str(j, "iss");
-        if (!stringClaim(j, "aud") || jsafe::str(j, "aud") != prepared.config.audience)
+        if (!stringClaim(j, "aud") || jsafe::str(j, "aud") != prepared.audience())
             return {Reason::BadAud};
         c.aud = jsafe::str(j, "aud");
         if (!stringClaim(j, "sub")) return {Reason::BadSub};
         c.sub = jsafe::str(j, "sub");
         if (c.sub.empty() || c.sub.size() > kMaxSubjectLength) return {Reason::BadSub};
         for (char ch : c.sub)
-            if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
-                  (ch >= '0' && ch <= '9') || ch == '_' || ch == '-')) return {Reason::BadSub};
+            if (!idCharacter(ch)) return {Reason::BadSub};
         if (!stringClaim(j, "role")) return {Reason::BadRole};
         string role = jsafe::str(j, "role");
         if (role == "viewer") c.role = Role::Viewer;
@@ -179,15 +183,15 @@ Result verify(const Prepared& prepared, Kind expected, string_view token, int64_
         if (c.exp > INT64_MAX - kClockSkew) return {Reason::BadExp};
         if (now < c.iat - kClockSkew) return {Reason::NotYetValid};
         if (now > c.exp + kClockSkew) return {Reason::Expired};
-        if (!optionalString(j, "email", kMaxEmailLength, c.email)) return {Reason::BadEmail};
-        if (!optionalString(j, "name", kMaxNameLength, c.name)) return {Reason::BadName};
-        if (!optionalString(j, "sid", kMaxSidLength, c.sid)) return {Reason::BadSid};
+        if (!optionalString(j, "email", kMaxEmailLength, false, c.email)) return {Reason::BadEmail};
+        if (!optionalString(j, "name", kMaxNameLength, false, c.name)) return {Reason::BadName};
+        if (!optionalString(j, "sid", kMaxSidLength, true, c.sid)) return {Reason::BadSid};
         if (j.contains("auth_time")) {
             int64_t t;
             if (!integerClaim(j, "auth_time", t)) return {Reason::BadAuthTime};
             c.auth_time = t;
         }
-        if (!optionalString(j, "jti", kMaxJtiLength, c.jti)) return {Reason::BadJti};
+        if (!optionalString(j, "jti", kMaxJtiLength, true, c.jti)) return {Reason::BadJti};
         return {Reason::Ok, move(c)};
     } catch (...) {
         return {Reason::InternalError};
@@ -222,6 +226,7 @@ KeyResult loadPublicKey(const filesystem::path& path) noexcept {
         if (!bytes || bytes->size() != 32) return {Reason::BadPublicKey};
         e2e::Key32 key{};
         copy(bytes->begin(), bytes->end(), key.begin());
+        if (!e2e::ed25519PublicValid(key)) return {Reason::BadPublicKey};
         return {Reason::Ok, key};
     } catch (...) {
         return {Reason::KeyFileRead};
@@ -241,6 +246,12 @@ int cmdSelftest(const vector<string>&) {
         check(name, ok ? Reason::Ok : Reason::InternalError, Reason::Ok);
     };
     try {
+        Result defaultResult{};
+        KeyResult defaultKeyResult{};
+        property("default result refuses", defaultResult.reason != Reason::Ok && !defaultResult.claims);
+        property("default key result refuses", defaultKeyResult.reason != Reason::Ok && !defaultKeyResult.key);
+        static_assert(!is_default_constructible_v<Prepared>);
+        static_assert(!is_copy_assignable_v<Prepared> && !is_move_assignable_v<Prepared>);
         // A fixed test seed; both header and payload JSON are handwritten,
         // so whitespace, order, number spelling and duplicates stay intact.
         e2e::Secret32 seed;
@@ -256,8 +267,8 @@ int cmdSelftest(const vector<string>&) {
             auto b = e2e::base64urlDecode(encoded);
             return b && string(b->begin(), b->end()) == want;
         };
-        property("prepared human bytes", decodedHeader(prepared->humanHeader, human));
-        property("prepared machine bytes", decodedHeader(prepared->machineHeader, machine));
+        property("prepared human bytes", decodedHeader(prepared->header(Kind::Human), human));
+        property("prepared machine bytes", decodedHeader(prepared->header(Kind::Machine), machine));
         for (const string& kid : vector<string>{"", "quote\"", "slash\\", "line\n", "\x7f",
                                                "\xc3\xa9", string(kMaxKeyIdLength + 1, 'a')}) {
             Config bad = config;
@@ -265,10 +276,32 @@ int cmdSelftest(const vector<string>&) {
             property("invalid key id", !prepare(bad));
         }
         Config maxKid = config;
-        maxKid.keyId = string(kMaxKeyIdLength, '~');
+        maxKid.keyId = string(kMaxKeyIdLength, 'a');
         property("key id cap", prepare(maxKid).has_value());
         maxKid.keyId = " !#$%&'()*+,-./:;<=>?@[]^_`{|}~";
-        property("printable key id", prepare(maxKid).has_value());
+        property("printable punctuation key id refused", !prepare(maxKid));
+        for (const string& kid : {string("key.1"), string("key_1"), string("key-1")}) {
+            Config valid = config;
+            valid.keyId = kid;
+            property("key id punctuation", prepare(valid).has_value());
+        }
+        Config bad = config;
+        bad.issuer.clear();
+        property("empty issuer", !prepare(bad));
+        bad = config;
+        bad.audience.clear();
+        property("empty audience", !prepare(bad));
+        bad = config;
+        bad.publicKey = {};
+        property("zero public key", !prepare(bad));
+        auto zeroBytes = e2e::base64urlDecode(string(86, 'A'));
+        property("zero signature decoded", zeroBytes && zeroBytes->size() == 64);
+        if (!zeroBytes || zeroBytes->size() != 64) throw runtime_error("zero signature");
+        e2e::Sig64 zeroSig{};
+        copy(zeroBytes->begin(), zeroBytes->end(), zeroSig.begin());
+        const string zeroMessage = "assertion selftest";
+        property("zero key and signature refused", !e2e::ed25519Verify(bad.publicKey,
+                 reinterpret_cast<const uint8_t*>(zeroMessage.data()), zeroMessage.size(), zeroSig));
 
         const vector<pair<string, string>> fields = {
             {"iss", R"("https://issuer.example")"}, {"aud", R"("serve:tenant-1")"},
@@ -432,7 +465,8 @@ int cmdSelftest(const vector<string>&) {
         }
         test("header padding", signParts(encode(human) + '=', encode(payload())), Reason::BadHeader);
         test("payload padding", signParts(encode(human), encode(payload()) + '='), Reason::BadShape);
-        test("signature padding", good + '=', Reason::TooLong);
+        test("signature over cap", good + '=', Reason::TooLong);
+        test("signature padding", good.substr(0, dot + 1) + string(84, 'A') + "==", Reason::BadShape);
         test("payload length mod four", signParts(encode(human), "A"), Reason::BadShape);
         test("payload trailing bits", signParts(encode(human), "Zh"), Reason::BadShape);
         string noncanonical = good;
@@ -446,17 +480,19 @@ int cmdSelftest(const vector<string>&) {
         test("duplicate role", sign(human, append(payload("role", R"("viewer")"), R"("role":"admin")")), Reason::DuplicateClaim);
         test("duplicate sub", sign(human, append(payload(), R"("sub":"second")")), Reason::DuplicateClaim);
         test("escaped duplicate", sign(human, append(payload(), R"("s\u0075b":"second")")), Reason::DuplicateClaim);
-        for (const char* key : kReadClaims) {
+        for (const char* key : {"iss", "aud", "sub", "role", "iat", "exp",
+                                "email", "name", "sid", "auth_time", "jti"}) {
             string extra = '"' + string(key) + "\":null";
             string raw = payload();
             if (find_if(fields.begin(), fields.end(), [&](const auto& f) { return f.first == key; }) == fields.end())
                 raw = append(raw, extra);
             test(string("duplicate ") + key, sign(human, append(raw, extra)), Reason::DuplicateClaim);
         }
-        // Unknown duplicates are allowed and ignored; nlohmann keeps the last.
+        // nlohmann keeps the last duplicate; the verifier must catch it first.
         Json duplicate = Json::parse(R"({"unknown":1,"unknown":2})", nullptr, false);
         property("nlohmann duplicate last wins", jsafe::i64(duplicate, "unknown") == 2);
-        test("unknown duplicate allowed", sign(human, append(payload(), R"("unknown":1,"unknown":2)")), Reason::Ok);
+        test("unknown duplicate", sign(human, append(payload(), R"("unknown":1,"unknown":2)")), Reason::DuplicateClaim);
+        test("escaped unknown duplicate", sign(human, append(payload(), R"("unknown":1,"unkn\u006fwn":2)")), Reason::DuplicateClaim);
         test("unknown claims", sign(human, append(payload(), R"("extra":{"sub":"nested","sub":"again"},"array":[{"role":"ignored"}])")), Reason::Ok);
         struct OptionalCase { const char* key; size_t cap; Reason reason; };
         for (const auto& row : {OptionalCase{"email", kMaxEmailLength, Reason::BadEmail},
@@ -465,7 +501,19 @@ int cmdSelftest(const vector<string>&) {
                                {"jti", kMaxJtiLength, Reason::BadJti}}) {
             claim(string(row.key) + " cap", row.key, '"' + string(row.cap, 'a') + '"', Reason::Ok);
             claim(string(row.key) + " over cap", row.key, '"' + string(row.cap + 1, 'a') + '"', row.reason);
-            claim(string(row.key) + " empty", row.key, R"("")", Reason::Ok);
+            bool identifier = string(row.key) == "sid" || string(row.key) == "jti";
+            claim(string(row.key) + " empty", row.key, R"("")", identifier ? row.reason : Reason::Ok);
+            if (identifier) {
+                for (const string& value : {string(R"("a.b")"), string(R"("a b")")})
+                    claim(string(row.key) + " invalid", row.key, value, row.reason);
+                claim(string(row.key) + " alphabet", row.key, R"("Az09_-")", Reason::Ok);
+            } else {
+                for (const string& value : {string(R"("a\nb")"), string(R"("a\tb")"),
+                                           string(R"("a\u0000b")"), string(R"("a\u001fb")"),
+                                           string(R"("a\u007fb")")})
+                    claim(string(row.key) + " control", row.key, value, row.reason);
+                claim(string(row.key) + " display text", row.key, R"("Person <a@example.test> é")", Reason::Ok);
+            }
             for (const string& value : vector<string>{"null", "42", "true", "[]", "{}"})
                 claim(string(row.key) + " type", row.key, value, row.reason);
         }
@@ -506,6 +554,7 @@ int cmdSelftest(const vector<string>&) {
         keyFile("key standard unpadded", standard.substr(0, 43), Reason::Ok);
         keyFile("key newline", url + '\n', Reason::Ok);
         keyFile("key surrounding whitespace", " \t\r\n" + standard + "\r\n ", Reason::Ok);
+        keyFile("key zero bytes", e2e::base64url(e2e::Bytes(32)), Reason::BadPublicKey);
         keyFile("key 31 bytes", e2e::base64url(e2e::Bytes(31)), Reason::BadPublicKey);
         keyFile("key 33 bytes", e2e::base64url(e2e::Bytes(33)), Reason::BadPublicKey);
         keyFile("key garbage", string(43, '!'), Reason::BadPublicKey);
