@@ -219,6 +219,24 @@ bool tlsError(CURLcode code) {
     }
 }
 
+string sanitizeDetail(string_view detail) {
+    string out;
+    bool space = false;
+    for (unsigned char c : detail) {
+        if (c <= 0x20 || c >= 0x7f) {
+            space = !out.empty();
+            continue;
+        }
+        if (space) out += ' ';
+        if (out.size() == 300) break;
+        out += c;
+        if (out.size() == 300) break;
+        space = false;
+    }
+    if (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
 string safeDetail(const char* buffer, CURLcode code, const Request& req) {
     string detail(buffer);
     if (detail.empty()) return curl_easy_strerror(code);
@@ -249,10 +267,7 @@ string safeDetail(const char* buffer, CURLcode code, const Request& req) {
         }
     }
     if (sensitive || detail.find('?') != string::npos) return curl_easy_strerror(code);
-    for (char& c : detail) {
-        if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) >= 0x7f) c = ' ';
-    }
-    return detail;
+    return sanitizeDetail(detail);
 }
 
 string curlError(CURLcode code, const char* buffer, const Request& req, const Policy& policy) {
@@ -566,8 +581,13 @@ int cmdSelftest(const vector<string>& args) {
     req.headers = {{"Authorization", "Basic private"}};
     for (const char* detail : {"URL https://a/?code=secret", "echo private-body", "echo Basic private", "echo Basic priv"})
         check(safeDetail(detail, CURLE_RECV_ERROR, req) == curl_easy_strerror(CURLE_RECV_ERROR), "redact diagnostic");
+    check(sanitizeDetail("bad \xc3\xa9\xff cert \xe3\x81\x82") == "bad cert", "non-ASCII diagnostic bytes");
+    check(sanitizeDetail(" \r\nbad\r\n\t  cert\t\r\n ") == "bad cert", "collapse diagnostic whitespace");
+    check(sanitizeDetail(" \xff\r\n\t ").empty(), "empty sanitized diagnostic");
+    check(sanitizeDetail(string(301, 'x')) == string(300, 'x'), "bounded diagnostic");
+    check(sanitizeDetail(string(299, 'x') + "  next") == string(299, 'x'), "trim diagnostic cut at space");
     check(curlError(CURLE_PEER_FAILED_VERIFICATION, "bad cert\r\nnext", req, Policy{}) ==
-          "TLS verification failed: bad cert  next", "one-line TLS diagnostic");
+          "TLS verification failed: bad cert next", "one-line TLS diagnostic");
     check(curlError(CURLE_OPERATION_TIMEDOUT, "", req, Policy{}) == "timed out after 5000 ms", "timeout diagnostic");
     cout << "fetch-selftest: " << passed << " passed, " << failed << " failed" << endl;
     return failed ? 1 : 0;

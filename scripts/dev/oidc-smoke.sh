@@ -9,21 +9,39 @@ set -u
 set -o pipefail
 umask 077
 
-SBIN=${1:-${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}}
+# Normalize captured output from native Windows tools without hiding failures.
+capture() { "$@" | tr -d '\r'; }
+WINDOWS=0
+case "$(capture uname -s)" in MINGW*|MSYS*|CYGWIN*) WINDOWS=1 ;; esac
+
+SBIN=${1:-${ANCHORBOLT_SERVER:-$(cd "$(capture dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or give the path" >&2
     exit 2
 fi
-SBIN=$(cd "$(dirname "$SBIN")" && pwd)/$(basename "$SBIN")
+SBIN=$(cd "$(capture dirname "$SBIN")" && pwd)/$(capture basename "$SBIN")
 for t in python3 curl jq openssl; do
     command -v "$t" >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
-DEV=$(cd "$(dirname "$0")" && pwd)
+openssl() { MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 command openssl "$@"; }
+DEV=$(cd "$(capture dirname "$0")" && pwd)
 source "$DEV/lib/ports.sh"
 pick_port PORT IPORT TPORT PPORT
+# ports.sh captures native Python output; normalize its returned values here.
+PORT=${PORT//$'\r'/} IPORT=${IPORT//$'\r'/} TPORT=${TPORT//$'\r'/} PPORT=${PPORT//$'\r'/}
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-oidc.XXXXXX") || exit 2
+T=$(capture mktemp -d "${TMPDIR:-/tmp}/ab-oidc.XXXXXX") || exit 2
 T=$(cd "$T" && pwd)
+# OpenSSL receives literal arguments, so give it paths native tools can open.
+if [ "$WINDOWS" = 1 ]; then T=$(capture cygpath -m "$T") || exit 2; fi
+PROFILE_ENV=()
+ISSUER_CURL=()
+if [ "$WINDOWS" = 1 ]; then
+    mkdir -p "$T/localappdata" "$T/appdata"
+    PROFILE_ENV=("LOCALAPPDATA=$T/localappdata" "APPDATA=$T/appdata")
+    ISSUER_CURL=(--ssl-revoke-best-effort)
+fi
+server() { env "${PROFILE_ENV[@]+${PROFILE_ENV[@]}}" "$SBIN" "$@"; }
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home TMPDIR=$T/tmp
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$TMPDIR"
 # A caller's credentials must neither enable OIDC-off nor affect file tests.
@@ -40,13 +58,15 @@ SERVE_ENV=()
 SYSTEM_TRUST=0
 SAME_ORIGIN=0
 FAILS=0
+SKIPS=0
 RESULTS=()
 touch "$T/serve.log"
 
-log() { echo "[$(date +%H:%M:%S)] $*"; }
+log() { echo "[$(capture date +%H:%M:%S)] $*"; }
 result() {
     RESULTS+=("$1 $2"); log "$1 $2"
     [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    [ "$1" = SKIP ] && SKIPS=$((SKIPS + 1))
     return 0
 }
 check() {
@@ -67,7 +87,7 @@ cleanup() { stop_serve; stop_issuer; stop_pid "$TOKEN_ISSUER_PID"; rm -rf "$T"; 
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 finish() {
-    echo "$((${#RESULTS[@]} - FAILS)) passed, $FAILS failed"
+    echo "$((${#RESULTS[@]} - FAILS - SKIPS)) passed, $FAILS failed, $SKIPS skipped"
     if [ "$FAILS" -ne 0 ]; then
         # Whitelist fixed messages; an unexpected server debug dump must never
         # turn our failure report into a dump of a secret, token or query string.
@@ -99,7 +119,7 @@ is() { [ "$1" = "$2" ]; }
 
 # Writes are atomic because the issuer reads this file on every request.
 mode() { printf '%s\n' "$1" > "$T/mode.next" && mv "$T/mode.next" "$T/mode.json"; }
-mark_log() { LOG_MARK=$(wc -c < "$T/serve.log"); }
+mark_log() { LOG_MARK=$(capture wc -c < "$T/serve.log"); }
 log_since() {
     python3 -I - "$T/serve.log" "$1" "$2" <<'PY'
 import sys
@@ -118,8 +138,9 @@ await_log() {
 }
 req() {
     # Ignore user curlrc, never follow redirects or use proxy environment vars.
+    # Keep form values such as return=/settings literal under MSYS.
     : > "$T/head"; : > "$T/body"
-    CODE=$(curl -q -s --noproxy '*' --max-time 5 -o "$T/body" -D "$T/head" -w '%{http_code}' "$@")
+    CODE=$(capture env MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 curl -q -s --noproxy '*' --max-time 5 -o "$T/body" -D "$T/head" -w '%{http_code}' "$@")
 }
 header() {
     python3 -I - "$T/head" "$1" <<'PY'
@@ -184,9 +205,9 @@ with_query() {  # callback URL from a code and state (captured, never printed)
 print(sys.argv[1] + "?" + u.urlencode({"code":sys.argv[2], "state":sys.argv[3]}))' \
         "$URL/auth/oidc/callback" "$1" "$2"
 }
-csp_ok() { [[ "$(header Content-Security-Policy)" == *"frame-ancestors 'none'"* ]]; }
+csp_ok() { [[ "$(capture header Content-Security-Policy)" == *"frame-ancestors 'none'"* ]]; }
 privacy_headers() {
-    is "$(header Cache-Control)" no-store && is "$(header Referrer-Policy)" no-referrer
+    is "$(capture header Cache-Control)" no-store && is "$(capture header Referrer-Policy)" no-referrer
 }
 authorization_ok() {
     is "$CODE" 302 && cookie __Host-aboidc state && privacy_headers &&
@@ -208,19 +229,19 @@ PY
 }
 start_login() {
     req -G --data-urlencode "return=${1:-/settings}" "$URL/auth/oidc/login" || return 1
-    AUTH_URL=$(header Location) || return 1
-    STATE_COOKIE=$(cookie __Host-aboidc value) || return 1
+    AUTH_URL=$(capture header Location) || return 1
+    STATE_COOKIE=$(capture cookie __Host-aboidc value) || return 1
     authorization_ok
 }
 authorize() {
-    req --cacert "$T/ca.pem" "$AUTH_URL" || return 1
+    req "${ISSUER_CURL[@]+${ISSUER_CURL[@]}}" --cacert "$T/ca.pem" "$AUTH_URL" || return 1
     is "$CODE" 302 || return 1
     local location
-    location=$(header Location) || return 1
+    location=$(capture header Location) || return 1
     [[ "$location" == "$REDIRECT?"* ]] || return 1
-    AUTH_CODE=$(qparam "$location" code) || return 1
-    STATE=$(qparam "$location" state) || return 1
-    is "$STATE" "$(qparam "$AUTH_URL" state)" || return 1
+    AUTH_CODE=$(capture qparam "$location" code) || return 1
+    STATE=$(capture qparam "$location" state) || return 1
+    is "$STATE" "$(capture qparam "$AUTH_URL" state)" || return 1
     CALLBACK=$URL/auth/oidc/callback?${location#*\?}
 }
 prepare() {
@@ -231,7 +252,7 @@ callback() {
     req -H "Cookie: __Host-aboidc=$STATE_COOKIE${CALLBACK_SESSION:+; __Host-abtoken=$CALLBACK_SESSION}" "$@" "$CALLBACK"
 }
 callback_ok() {
-    is "$CODE" 302 && is "$(header Location)" "$1" &&
+    is "$CODE" 302 && is "$(capture header Location)" "$1" &&
         cookie __Host-abtoken session && cookie __Host-aboidc expired && privacy_headers
 }
 happy() {
@@ -242,7 +263,7 @@ happy() {
     callback
     check "$label: session, cleared state and safe return path" callback_ok "$return_path"
     check "$label: fresh signed-in log" await_log "$LOG_MARK" "[oidc] signed in 'alice'"
-    SESSION=$(cookie __Host-abtoken value)
+    SESSION=$(capture cookie __Host-abtoken value)
     req -H "Cookie: __Host-abtoken=$SESSION" "$URL/api/me"
     check "$label: api/me identifies alice as admin" me_ok
 }
@@ -268,14 +289,14 @@ claim_refusal() {
 }
 
 bind_alice() {
-    "$SBIN" token operator bind-oidc alice --issuer "$ISSUER" --subject "$1" --data "$DATA" "${@:2}" \
+    server token operator bind-oidc alice --issuer "$ISSUER" --subject "$1" --data "$DATA" "${@:2}" \
         > "$T/bind.out" 2> "$T/bind.err"
 }
 unbind_count_ok() { is "$STATUS" 0 && grep -qF "unbound 'alice' (1 sessions ended)" "$T/unbind.out"; }
 current_binding_refused() { is "$STATUS" 1 && grep -qF user-1 "$T/bind.err" && grep -qF -- --replace "$T/bind.err"; }
 session_metadata() {
     local hash
-    hash=$(printf '%s' "$SESSION" | openssl dgst -sha256 -r | cut -d ' ' -f 1) || return 1
+    hash=$(printf '%s' "$SESSION" | openssl dgst -sha256 -r | cut -d ' ' -f 1 | tr -d '\r') || return 1
     jq -e --arg hash "$hash" --arg iss "$ISSUER" \
         '.[$hash] | .via == "oidc" and .iss == $iss and .sub == "user-1" and (.authTime | type == "number")' \
         "$DATA/state/sessions.json" >/dev/null
@@ -292,7 +313,7 @@ start_token_issuer() {
         --mode-file "$T/mode.json" > "$T/token.ready" 2> "$T/token.err" &
     TOKEN_ISSUER_PID=$!
     while kill -0 "$TOKEN_ISSUER_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
-        grep -qx ready "$T/token.ready" && return 0
+        tr -d '\r' < "$T/token.ready" | grep -qx ready && return 0
         sleep 0.1
     done
     fatal "second fake issuer did not become ready"
@@ -348,20 +369,23 @@ start_issuer() {
         --mode-file "$T/mode.json" --log "$T/issuer.log" > "$T/issuer.ready" 2> "$T/issuer.err" &
     ISSUER_PID=$!
     while kill -0 "$ISSUER_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
-        grep -qx ready "$T/issuer.ready" && return 0
+        tr -d '\r' < "$T/issuer.ready" | grep -qx ready && return 0
         sleep 0.1
     done
     fatal "fake issuer did not become ready"
 }
 launch_serve() {  # raw options, SECRET_SOURCE=file/env/off/both
     mark_log; SERVE_MARK=$LOG_MARK
+    local launch_env=("${SERVE_ENV[@]+${SERVE_ENV[@]}}")
     if [ "$SECRET_SOURCE" = env ] || [ "$SECRET_SOURCE" = both ]; then
-        env "${SERVE_ENV[@]+${SERVE_ENV[@]}}" ANCHORBOLT_OIDC_CLIENT_SECRET="$SECRET" "$SBIN" serve --data "$DATA" \
-            --bind 127.0.0.1 --port "$PORT" "$@" >> "$T/serve.log" 2>> "${SERVE_ERR:-$T/serve.log}" &
-    else
-        env "${SERVE_ENV[@]+${SERVE_ENV[@]}}" "$SBIN" serve --data "$DATA" --bind 127.0.0.1 --port "$PORT" "$@" \
-            >> "$T/serve.log" 2>> "${SERVE_ERR:-$T/serve.log}" &
+        launch_env+=("ANCHORBOLT_OIDC_CLIENT_SECRET=$SECRET")
     fi
+    {
+        # Open the combined log once; startup refusal tests need separate stderr.
+        if [ -n "${SERVE_ERR:-}" ]; then exec 2>> "$SERVE_ERR"; fi
+        exec env "${PROFILE_ENV[@]+${PROFILE_ENV[@]}}" "${launch_env[@]+${launch_env[@]}}" \
+            "$SBIN" serve --data "$DATA" --bind 127.0.0.1 --port "$PORT" "$@"
+    } >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!
 }
 serve() {
@@ -415,40 +439,56 @@ startup_refusal() {  # label, expected message, secret source, raw options
     check "$label" startup_refusal_ok "$status" "$message"
 }
 startup_refusal_ok() { is "$1" 1 && grep -qF -- "$2" "$T/startup.err"; }
-secret_absent() {  # inspect argv without printing it; Linux /proc, ps elsewhere
-    python3 -I - "$T/secret" "$T/serve.log" "$SERVE_PID" <<'PY'
+secret_absent() {
+    python3 -I - "$T/secret" "$T/serve.log" <<'PYLOG'
+import pathlib
+import sys
+secret = pathlib.Path(sys.argv[1]).read_bytes().strip()
+sys.exit(0 if secret and secret not in pathlib.Path(sys.argv[2]).read_bytes() else 1)
+PYLOG
+}
+secret_absent_argv() {  # inspect argv without printing it; Linux /proc, ps elsewhere
+    python3 -I - "$T/secret" "$SERVE_PID" <<'PYARGV'
 import pathlib
 import subprocess
 import sys
 secret = pathlib.Path(sys.argv[1]).read_bytes().strip()
 try:
-    cmdline = pathlib.Path("/proc", sys.argv[3], "cmdline").read_bytes()
+    cmdline = pathlib.Path("/proc", sys.argv[2], "cmdline").read_bytes()
 except FileNotFoundError:
-    cmdline = subprocess.check_output(["ps", "-ww", "-p", sys.argv[3], "-o", "args="], stderr=subprocess.DEVNULL)
-sys.exit(0 if secret and secret not in pathlib.Path(sys.argv[2]).read_bytes() and secret not in cmdline else 1)
-PY
+    cmdline = subprocess.check_output(["ps", "-ww", "-p", sys.argv[2], "-o", "args="], stderr=subprocess.DEVNULL)
+sys.exit(0 if secret and secret not in cmdline else 1)
+PYARGV
+}
+check_secret() {
+    check "secret absent from all serve logs ($1)" secret_absent
+    if [ "$WINDOWS" = 1 ]; then
+        result SKIP "argv check: no portable way to read another process's command line on Windows"
+    else
+        check "secret absent from $1 argv" secret_absent_argv
+    fi
 }
 
 make_certificates > "$T/openssl.log" 2>&1 || fatal "test certificate generation"
 result PASS "private CA, localhost, wrong-host and self-signed certificates created"
-SECRET=$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))') || fatal "client secret generation"
+SECRET=$(capture python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))') || fatal "client secret generation"
 printf '%s\n' "$SECRET" > "$T/secret"
 chmod 600 "$T/secret"
 mode '{}'
-if ! "$SBIN" token operator new alice --role admin --data "$DATA" > "$T/alice.out" 2> "$T/operator.err"; then
+if ! server token operator new alice --role admin --data "$DATA" > "$T/alice.out" 2> "$T/operator.err"; then
     fatal "create alice"
 fi
-OP=$(grep -o 'op-[0-9a-f]*' "$T/alice.out")
+OP=$(capture grep -o 'op-[0-9a-f]*' "$T/alice.out")
 [ -n "$OP" ] || fatal "capture alice operator token"
-if "$SBIN" token operator bind-oidc alice --issuer "$ISSUER" --subject user-1 --data "$DATA" \
+if server token operator bind-oidc alice --issuer "$ISSUER" --subject user-1 --data "$DATA" \
         > "$T/bind.out" 2> "$T/bind.err"; then
     result PASS "bind alice to issuer and user-1"
 else
     fatal "bind alice to issuer and user-1"
 fi
-"$SBIN" token operator new bob --role viewer --data "$DATA" > "$T/bob.out" 2> "$T/operator.err" || fatal "create bob"
+server token operator new bob --role viewer --data "$DATA" > "$T/bob.out" 2> "$T/operator.err" || fatal "create bob"
 STATUS=0
-"$SBIN" token operator bind-oidc bob --issuer "$ISSUER" --subject user-1 --data "$DATA" \
+server token operator bind-oidc bob --issuer "$ISSUER" --subject user-1 --data "$DATA" \
     > "$T/bind.out" 2> "$T/bind.err" || STATUS=$?
 check "same issuer/subject cannot bind to bob" is "$STATUS" 1
 
@@ -468,11 +508,11 @@ OLD_SESSION=$SESSION
 prepare
 CALLBACK_SESSION=$OLD_SESSION callback
 check "repeat sign-in issues a session" callback_ok /settings
-SESSION=$(cookie __Host-abtoken value)
+SESSION=$(capture cookie __Host-abtoken value)
 req -H "Cookie: __Host-abtoken=$OLD_SESSION" "$URL/api/me"
 check "repeat sign-in ends previous session" is "$CODE" 401
 STATUS=0
-"$SBIN" token operator unbind-oidc alice --data "$DATA" > "$T/unbind.out" 2> "$T/bind.err" || STATUS=$?
+server token operator unbind-oidc alice --data "$DATA" > "$T/unbind.out" 2> "$T/bind.err" || STATUS=$?
 check "unbind succeeds and reports session count" unbind_count_ok
 req -H "Cookie: __Host-abtoken=$SESSION" "$URL/api/me"
 check "unbind ends live session" is "$CODE" 401
@@ -480,7 +520,7 @@ bind_alice user-1 || fatal "rebind after unbinding"
 prepare
 callback
 check "sign-in after rebind succeeds" callback_ok /settings
-SESSION=$(cookie __Host-abtoken value)
+SESSION=$(capture cookie __Host-abtoken value)
 check "identical rebind succeeds" bind_alice user-1
 req -H "Cookie: __Host-abtoken=$SESSION" "$URL/api/me"
 check "identical rebind keeps live session" me_ok
@@ -514,7 +554,7 @@ req "$CALLBACK"
 check "callback without state cookie" refusal_ok 400 '[oidc] login refused: no state cookie'
 check "callback refusal CSP prevents framing" csp_ok
 prepare
-CALLBACK=$(with_query "$AUTH_CODE" wrong-state)
+CALLBACK=$(capture with_query "$AUTH_CODE" wrong-state)
 callback
 check "wrong state" refusal_ok 400 '[oidc] login refused: state mismatch'
 
@@ -532,7 +572,7 @@ B_CODE=$AUTH_CODE
 STATE_COOKIE=$A_COOKIE
 callback
 check "another login's state and code with A's cookie" refusal_ok 400 '[oidc] login refused: state mismatch'
-CALLBACK=$(with_query "$B_CODE" "$A_STATE")
+CALLBACK=$(capture with_query "$B_CODE" "$A_STATE")
 callback
 check "another login's code with A's state and cookie (PKCE)" refusal_ok 502 '[oidc] login refused: token endpoint answered HTTP 400'
 prepare
@@ -636,10 +676,10 @@ check "ambiguous-secret diagnostic names the environment variable" grep -qF ANCH
 
 serve env
 happy "environment secret happy path"
-check "secret absent from all serve logs and environment-mode argv" secret_absent
+check_secret environment-mode
 serve
-check "secret absent from file-mode argv and all serve logs" secret_absent
-LOGIN_BODY=$(jq -nc --arg token "$OP" '{token:$token}')
+check_secret file-mode
+LOGIN_BODY=$(capture jq -nc --arg token "$OP" '{token:$token}')
 req -H 'Content-Type: application/json' -d "$LOGIN_BODY" "$URL/api/login"
 check "operator token login still works" operator_login_ok
 
@@ -650,5 +690,5 @@ req "$URL/auth/oidc/callback"
 check "OIDC-off callback is 404 without a session" off_route_ok
 req "$URL/api/login/options"
 check "OIDC-off login options" options_off
-check "secret absent from complete serve log" secret_absent
+check_secret OIDC-off
 finish
