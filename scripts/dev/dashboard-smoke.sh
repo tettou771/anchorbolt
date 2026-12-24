@@ -199,6 +199,16 @@ print(" ".join(str(type(h.get(k)).__name__) for k in ("cpuPercent", "cpuThreadMa
 }
 check "/api/apps: health.venue has cpuPercent and cpuThreadMaxPercent" is "$(cpu_fields "$APP")" "float float"
 check "/api/apps: no CPU fields for the app that sends none" is "$(cpu_fields "$APP2")" "NoneType NoneType"
+
+for tool in odd_ok int_ok normal_ok; do
+    want=false
+    [ "$tool" = normal_ok ] && want=true
+    req -b "$T/jar" -H 'Content-Type: application/json' \
+        -d "{\"action\":\"call\",\"tool\":\"$tool\"}" "$URL/api/command/$APP"
+    check "command $tool: HTTP 200" is "$CODE" 200
+    check "command $tool: ok is boolean $want" python3 -I -c \
+        'import json, sys; assert json.load(open(sys.argv[1]))["ok"] is (sys.argv[2] == "true")' "$T/body" "$want"
+done
 not_page "image (/api/thumb)" 200 image/jpeg -b "$T/jar" "$URL/api/thumb/$APP"
 not_page "download (/api/logdownload)" 200 application/zip -b "$T/jar" "$URL/api/logdownload/$APP?range=today"
 not_page "not signed in (/api/apps)" 401 text/plain "$URL/api/apps"

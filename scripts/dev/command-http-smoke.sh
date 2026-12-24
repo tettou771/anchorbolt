@@ -185,7 +185,7 @@ t0 = time.time()
 shot = [0]
 TOOLS = ("tc_get_health", "tc_get_screenshot", "tc_mouse_move", "tc_mouse_press",
          "tc_mouse_release", "tc_mouse_click", "tc_key_press", "tc_key_release",
-         "tc_count", "tc_slow")
+         "tc_count", "tc_slow", "tc_get_fails", "tc_get_fails_text", "tc_fail")
 def mode():
     try:
         m = json.load(open(os.environ["APP_MODE"]))
@@ -216,6 +216,10 @@ class H(http.server.BaseHTTPRequestHandler):
         text = "{}"
         if m == "tools/list":
             res = {"tools": [schema(n, CROP) for n in TOOLS]}
+        elif name in ("tc_get_fails", "tc_get_fails_text", "tc_fail"):
+            text = ("broken on purpose (text)" if name == "tc_get_fails_text"
+                    else json.dumps({"reason": "broken on purpose"}))
+            res = {"content": [{"type": "text", "text": text}], "isError": True}
         elif name == "tc_get_health":
             res = {"content": [{"type": "text", "text": json.dumps(
                 {"pid": os.getpid(), "fps": 60, "width": round(SRC_W / DPI), "height": round(SRC_H / DPI),
@@ -541,6 +545,14 @@ check "the instructions carry the notice (plaintext, memory only, not on disk, a
     says 'pass through this AnchorBolt server in plaintext' \
          "held in memory only until delivered, and are not written to the server's disk" \
          'state/approvals.json' 'Use only with a server you trust.'
+for tool in tc_get_fails tc_get_fails_text; do
+    r=$(mcp tools/call "{\"name\":\"app_call\",\"arguments\":{\"app\":\"smoke\",\"tool\":\"$tool\"}}")
+    check "fleet MCP $tool keeps the tool error and text" \
+        jq -e '.result.isError == true and any(.result.content[]; .type == "text" and (.text | contains("broken on purpose")))' <<<"$r"
+done
+r=$(cmd '{"action":"call","tool":"tc_get_fails"}')
+check "tool console reports the app's tool error" \
+    jq -e '.ok == false and .isError == true and .result.reason == "broken on purpose"' <<<"$r"
 # Distinctive strings: an argument, and the app's result made from another
 # one (reversed, so it appears in the result only). Through the fleet MCP
 # (app_call of a tc_get_* tool runs directly) and the dashboard's tool console.
@@ -583,6 +595,27 @@ hits=$(grep -rl -- "$ARG3" "$DATA" "$T/serve.log" 2>/dev/null)
 check "a queued call's args are nowhere under the data dir nor in serve's log" [ -z "$hits" ]
 check "...while its status line is in state/approvals.json" \
     [ "$(jq -r --arg i "$AP" '.[$i] | "\(.tool) \(.status)"' "$DATA/state/approvals.json")" = "tc_count denied" ]
+
+# Reuse the approval flow for a mutating tool that fails at the app.
+mcp tools/call '{"name":"app_call","arguments":{"app":"smoke","tool":"tc_fail"}}' \
+    > "$T/failed-call.json" &
+QPID=$!
+AP=
+for _ in $(seq 50); do
+    AP=$(curl -s "$URL/api/approvals" | jq -r '.[] | select(.status == "pending" and .tool == "tc_fail") | .id' | head -1)
+    [ -n "$AP" ] && break
+    sleep 0.2
+done
+curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
+    -d "{\"id\":\"$AP\",\"approve\":true}" "$URL/api/approvals/decide"
+wait $QPID
+OUTCOME=
+for _ in $(seq 50); do
+    OUTCOME=$(curl -s "$URL/api/approvals" | jq -r --arg id "$AP" '.[] | select(.id == $id) | .outcome')
+    [ "$OUTCOME" = failed ] && break
+    sleep 0.2
+done
+check "an approved tool error records outcome failed ($AP)" [ "$OUTCOME" = failed ]
 
 log "i. live input"
 : > "$T/calls.jsonl"
