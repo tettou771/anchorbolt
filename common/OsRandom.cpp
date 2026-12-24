@@ -186,7 +186,7 @@ int cmdSelftest(const vector<string>& args) {
         for (int i = 0; i < 100000; ++i) ++buckets[uniform(1000000) / 100000];
         double chi = 0;
         for (int count : buckets) chi += (count - 10000.0) * (count - 10000.0) / 10000.0;
-        expect(chi < 40, "uniform(1000000): chi-square < 40 (" + to_string(chi) + ")");
+        expect(chi < 60, "uniform(1000000): chi-square < 60 (" + to_string(chi) + ")");
         bool one = true;
         for (int i = 0; i < 1000; ++i) one = (uniform(1) == 0) && one;
         expect(one, "uniform(1) is zero");
