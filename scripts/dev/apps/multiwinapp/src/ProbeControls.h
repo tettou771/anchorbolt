@@ -30,7 +30,7 @@ public:
 
     void update() {
         // MCP is pumped before update; leave one update boundary for its reply.
-        auto actions = move(ready);
+        auto actions = std::move(ready);
         ready = exchange(pending, {});
         for (const auto& action : actions) act(action.first, action.second);
 
