@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# start's connections to the app's MCP server (Linux). The fake app serves
+# start's connections to the app's MCP server (Linux/macOS). The fake app serves
 # MCP like TrussC: 4 worker threads (tcMcpLimits.h `workers`), each holding
 # its connection while keep-alive lasts (cpp-httplib, 5 s idle), so a 5th
 # connection waits until a worker is free (TrussC #2019). `anchorbolt start`
@@ -39,7 +39,7 @@
 #   scripts/dev/app-connections-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# free ports. Needs python3, curl, jq, ss. Takes about three minutes.
+# free ports. Needs python3, curl, jq, and ss (Linux) or lsof (macOS). Takes about three minutes.
 # Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
@@ -50,21 +50,28 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
-# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+# server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
 fi
-for t in python3 curl jq ss; do
+SOCKET_TOOL=ss
+[ "$(ab_os)" != macos ] || SOCKET_TOOL=lsof
+for t in python3 curl jq "$SOCKET_TOOL"; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT MCP_PORT
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-conns.XXXXXX")
-T=$(cd "$T" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-conns.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 # start looks for remote desktop tools under this (empty) root instead of the
 # real install paths and PATH (a test hook), so none installed here is run.
@@ -78,12 +85,14 @@ SERVE_PID=
 START_PID=
 BG_PIDS=()
 FAILS=0
+SKIPS=0
 RESULTS=()
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 result() {  # $1 = PASS/FAIL, $2 = text
     RESULTS+=("$1 $2"); log "$1 $2"
     [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    [ "$1" = SKIP ] && SKIPS=$((SKIPS + 1))
     return 0
 }
 check() {  # $1 = text, rest = command; PASS when it succeeds
@@ -93,14 +102,14 @@ check() {  # $1 = text, rest = command; PASS when it succeeds
 app_pid() { cat "$T/app.pid" 2>/dev/null; }
 
 cleanup() {
-    for p in "${BG_PIDS[@]}"; do kill -9 "$p" 2>/dev/null; done
-    [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
-    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
-    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
+    ab_cleanup_children || return 1
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # The app: MCP on a pool of 4 workers like TrussC. A worker serves one
 # connection until it closes or sits idle for 5 s (keep-alive); connections
@@ -121,6 +130,9 @@ WORKERS = 4       # TrussC tcMcpLimits.h: workers = 4
 KEEPALIVE = 5     # cpp-httplib's keep-alive timeout, s
 port = int(os.environ["TRUSSC_MCP_PORT"])
 open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
+import subprocess
+with open(os.environ["AB_CHILDREN"], "a") as f:
+    f.write("%d %s\n" % (os.getpid(), subprocess.check_output(["ps", "-o", "lstart=", "-p", str(os.getpid())], env=dict(os.environ, LC_ALL="C")).decode().strip()))
 calls, conns, held = os.environ["APP_CALLS"], os.environ["APP_CONNS"], os.environ["APP_HELD"]
 lock = threading.Lock()
 ids = itertools.count()
@@ -323,16 +335,20 @@ PY
 # socket older than ss's read of /proc, so short connections may be missed
 # (held.py has the app's exact count).
 sample_conns() {  # $1 = secs, $2 = out file
-    local n=$(($1 * 5))
+    local n=$(($1 * 5)) failed=0
     for _ in $(seq $n); do
         local est tw
-        est=$(ss -Htnp state established "( dport = :$MCP_PORT )" 2>/dev/null | grep -c "pid=$START_PID,")
-        tw=$(ss -Htn state time-wait "( dport = :$MCP_PORT or sport = :$MCP_PORT )" 2>/dev/null | wc -l)
+        est=$(ab_tcp_count "$START_PID" "$MCP_PORT" established) || { est=9999; failed=1; }
+        tw=unavailable
+        if [ "$(ab_os)" = linux ]; then
+            tw=$(ab_tcp_count "$START_PID" "$MCP_PORT" time-wait) || return 1
+        fi
         echo "$est $tw"
         sleep 0.2
     done > "$2"
+    return "$failed"
 }
-start_conns() { ss -Htnp state established "( dport = :$MCP_PORT )" 2>/dev/null | grep -c "pid=$START_PID,"; }
+start_conns() { ab_tcp_count "$START_PID" "$MCP_PORT" established || echo 9999; }
 # start's new connections: $1 = "shots" (live captures) or "other".
 start_new_conns() {
     jq -s --arg k "$1" '[.[] | select((.ua | startswith("cpp-httplib")) and
@@ -345,26 +361,26 @@ input() {  # $1 = JSON body for /api/input/smoke; prints the HTTP status
 # Clicks in $1 (lines "<x> <status>") that have not reached the app.
 clicks_missing() {
     comm -23 <(awk '{print $1}' "$1" | sort -u) \
-        <(jq -r 'select(.tool == "tc_mouse_click") | .args.x' "$T/calls.jsonl" 2>/dev/null | sort -u) | wc -l
+        <(jq -r 'select(.tool == "tc_mouse_click") | .args.x' "$T/calls.jsonl" 2>/dev/null | sort -u) | ab_count
 }
 cmd() {  # $1 = JSON body for /api/command/smoke; prints the reply
     curl -s --max-time 30 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/command/smoke"
 }
-field() { curl -s "$URL/api/apps" | jq -r ".[] | select(.id == \"smoke\") | $1"; }
+field() { curl -s --max-time 2 "$URL/api/apps" | jq -r ".[] | select(.id == \"smoke\") | $1"; }
 
 # ---------------------------------------------------------------------------
 log "temp dir $T, serve port $PORT, app MCP port $MCP_PORT, binary $BIN"
 TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
-SERVE_PID=$!
-for _ in $(seq 50); do curl -s -o /dev/null "$URL/" && break; sleep 0.2; done
+SERVE_PID=$!; ab_track_pid "$SERVE_PID"
+for _ in $(seq 50); do curl -s --max-time 2 -o /dev/null "$URL/" && break; sleep 0.2; done
 # The default watchdog (10 s: a health poll every 3 s). A health poll waits
 # 1 s for a slot instead of 5 (a test hook), so section i's slow captures
 # make it skip.
 ANCHORBOLT_TEST_HEALTH_SLOT_WAIT_MS=1000 "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" --log-dir "$VLOG" --thumb-interval 0 \
     --server "$URL" --token "$TOKEN" >> "$T/start.log" 2>&1 &
-START_PID=$!
+START_PID=$!; ab_track_pid "$START_PID"
 UP=
 for _ in $(seq 150); do
     a=$(app_pid)
@@ -375,7 +391,7 @@ done
 
 log "live at 30 fps with input flowing, 20 s"
 python3 -I "$T/stream.py" "$PORT" "w=1280&v=c1&idle=0" 120 "$T/frames.txt" > "$T/stream.json" &
-STREAM=$!; BG_PIDS+=("$STREAM")
+STREAM=$!; ab_track_pid "$STREAM"; BG_PIDS+=("$STREAM")
 # The ladder starts at 10 fps and steps up every 10 s or so with room.
 for _ in $(seq 500); do grep -q 'quality [0-9]*, 30 fps): room' "$T/start.log" && break; sleep 0.1; done
 grep -q 'quality [0-9]*, 30 fps): room' "$T/start.log" || echo "  (the ladder never said 30 fps)"
@@ -387,14 +403,14 @@ grep -q 'quality [0-9]*, 30 fps): room' "$T/start.log" || echo "  (the ladder ne
     [ $((i % 20)) = 0 ] && echo "$i $(input "{\"tool\":\"tc_mouse_click\",\"args\":{\"x\":$i,\"y\":20,\"button\":0}}")" >> "$T/clicks.sent"
     sleep 0.05
   done ) >/dev/null 2>&1 &
-INPUT=$!; BG_PIDS+=("$INPUT")
+INPUT=$!; ab_track_pid "$INPUT"; BG_PIDS+=("$INPUT")
 sleep 1
 python3 -I "$T/probe.py" "$MCP_PORT" 20 > "$T/probe.json" &
-PROBE=$!; BG_PIDS+=("$PROBE")
-N0=$(start_new_conns other); S0=$(start_new_conns shots); T0=$(date +%s.%N)
-sample_conns 20 "$T/samples.txt"
-N1=$(start_new_conns other); S1=$(start_new_conns shots); T1=$(date +%s.%N)
-wait "$PROBE"
+PROBE=$!; ab_track_pid "$PROBE"; BG_PIDS+=("$PROBE")
+N0=$(start_new_conns other); S0=$(start_new_conns shots); T0=$(ab_date now seconds)
+check "a. socket samples available" sample_conns 20 "$T/samples.txt"
+N1=$(start_new_conns other); S1=$(start_new_conns shots); T1=$(ab_date now seconds)
+ab_wait_or_fail "$PROBE" 180; wait "$PROBE"
 FPS=$(awk -v a="$T0" -v b="$T1" '$1 >= a && $1 <= b {n++} END {printf "%.1f", n / (b - a)}' "$T/frames.txt")
 
 MAXEST=$(awk 'BEGIN{m=0} $1>m{m=$1} END{print m}' "$T/samples.txt")
@@ -404,7 +420,12 @@ TW0=$(head -1 "$T/samples.txt" | awk '{print $2}'); TW1=$(tail -1 "$T/samples.tx
 RATE=$(python3 -c "print('%.2f' % ((${N1:-0} - ${N0:-0}) / ($T1 - $T0)))")
 SRATE=$(python3 -c "print('%.1f' % ((${S1:-0} - ${S0:-0}) / ($T1 - $T0)))")
 NP=$(jq .n "$T/probe.json")   # the probe's connections, one per call
+if [ "$(ab_os)" = linux ]; then
 TWR=$(python3 -c "print('%.1f' % ((${TW1:-0} - ${TW0:-0} - ${NP:-0}) / ($T1 - $T0)))")
+else
+    TWR=unavailable
+    result SKIP "b. TIME-WAIT growth figure: lsof cannot observe ownerless TIME-WAIT sockets on this platform"
+fi
 echo "  ESTABLISHED samples (count:samples): $HIST"
 echo "  start's connections as the app saw them (count:share of the window): $HELDAT"
 echo "  start's new connections in $(python3 -c "print('%.1f' % ($T1 - $T0))") s: $((N1 - N0)) for health and" \
@@ -427,8 +448,8 @@ check "d. live kept 30 fps ($FPS at the stream)" python3 -c "import sys; sys.exi
 # (kInputStaleSec), so a click still missing is lost, not late. A click
 # the server refused (not 202) is lost too.
 cp "$T/clicks.sent" "$T/clicks.e" 2>/dev/null || : > "$T/clicks.e"
-SENT=$(wc -l < "$T/clicks.e")
-REFUSED=$(awk '$2 != 202' "$T/clicks.e" | wc -l)
+SENT=$(ab_count < "$T/clicks.e")
+REFUSED=$(awk '$2 != 202' "$T/clicks.e" | ab_count)
 E_UNTIL=$((SECONDS + 5))
 while MISSING=$(clicks_missing "$T/clicks.e"); [ "$MISSING" -gt 0 ] && [ $SECONDS -lt $E_UNTIL ]; do sleep 0.1; done
 check "e. every click arrived ($((SENT - MISSING)) of $SENT, $REFUSED refused)" \
@@ -438,11 +459,11 @@ log "a slow capture (90 ms: live would want 3 at once), 10 s"
 echo 90 > "$T/appdelay"
 sleep 2
 python3 -I "$T/probe.py" "$MCP_PORT" 10 > "$T/probe2.json" &
-PROBE=$!; BG_PIDS+=("$PROBE")
-T2=$(date +%s.%N)
-sample_conns 10 "$T/samples2.txt"
-T3=$(date +%s.%N)
-wait "$PROBE"
+PROBE=$!; ab_track_pid "$PROBE"; BG_PIDS+=("$PROBE")
+T2=$(ab_date now seconds)
+check "h. socket samples available" sample_conns 10 "$T/samples2.txt"
+T3=$(ab_date now seconds)
+ab_wait_or_fail "$PROBE" 180; wait "$PROBE"
 FPS2=$(awk -v a="$T2" -v b="$T3" '$1 >= a && $1 <= b {n++} END {printf "%.1f", n / (b - a)}' "$T/frames.txt")
 MAX2=$(awk 'BEGIN{m=0} $1>m{m=$1} END{print m}' "$T/samples2.txt")
 read -r MAXAPP2 HELDAT2 <<<"$(python3 -I "$T/held.py" "$APP_HELD" "$T2" "$T3")"
@@ -458,13 +479,13 @@ MISS0=$(grep -c 'health poll miss' "$T/start.log")
 SKIP0=$(grep -c 'health poll skipped' "$T/start.log")
 echo 6500 > "$T/appdelay"
 python3 -I "$T/probe.py" "$MCP_PORT" 30 > "$T/probe3.json" &
-PROBE=$!; BG_PIDS+=("$PROBE")
+PROBE=$!; ab_track_pid "$PROBE"; BG_PIDS+=("$PROBE")
 NOTRESP=0
 for _ in $(seq 30); do
     [ "$(field '.health.responding')" = false ] && NOTRESP=$((NOTRESP + 1))
     sleep 1
 done
-wait "$PROBE"
+ab_wait_or_fail "$PROBE" 180; wait "$PROBE"
 echo 40 > "$T/appdelay"
 MISS=$(( $(grep -c 'health poll miss' "$T/start.log") - MISS0 ))
 SKIP=$(( $(grep -c 'health poll skipped' "$T/start.log") - SKIP0 ))
@@ -474,8 +495,8 @@ check "i. slow captures: health polls skipped (a notice), no miss, never respond
     eval '[ "$SKIP" -ge 1 ] && [ "$MISS" = 0 ] && [ "$NOTRESP" = 0 ] && [ "$(app_pid)" = "$APP0" ]'
 check "i. ...and the other client answered within 1 s" \
     eval '[ "$(jq .fails "$T/probe3.json")" = 0 ] && [ "$(jq .max_ms "$T/probe3.json")" -lt 1000 ]'
-kill "$INPUT" 2>/dev/null; wait "$INPUT" 2>/dev/null
-kill "$STREAM" 2>/dev/null; wait "$STREAM" 2>/dev/null
+kill "$INPUT" 2>/dev/null; ab_wait_or_fail "$INPUT" 180; wait "$INPUT" 2>/dev/null
+kill "$STREAM" 2>/dev/null; ab_wait_or_fail "$STREAM" 180; wait "$STREAM" 2>/dev/null
 
 log "live stops"
 LEFT=99
@@ -485,7 +506,7 @@ check "f. after live stopped start keeps at most a health poll's connection (lef
 
 log "live again"
 STOPS0=$(grep -c 'live stream stopped' "$T/start.log")
-R0=$(date +%s.%N)
+R0=$(ab_date now seconds)
 python3 -I "$T/stream.py" "$PORT" "w=1280&v=c2&idle=0" 8 "$T/frames2.txt" > /dev/null
 GAPS=$(awk -v r="$R0" 'NR == 1 {first = $1 - r} NR > 1 && $1 - p > m {m = $1 - p} {p = $1}
     END {printf "%.2f %.2f %d", first, m, NR}' "$T/frames2.txt")
@@ -522,10 +543,11 @@ done
 check "g. tool calls answered ($OK of 3); between them at most a health poll's connection (max $IDLE_MAX), none held (held $HELD)" \
     eval '[ $OK = 3 ] && [ $IDLE_MAX -le 1 ] && [ $HELD = 0 ]'
 
-kill -TERM "$START_PID" 2>/dev/null; wait "$START_PID" 2>/dev/null; START_PID=
-kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=
+kill -TERM "$START_PID" 2>/dev/null; ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
+kill -TERM "$SERVE_PID" 2>/dev/null; ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=
 
 echo
 echo "summary:"
-for r in "${RESULTS[@]}"; do echo "  $r"; done
+for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $r"; done
+echo "$((${#RESULTS[@]} - FAILS - SKIPS)) passed, $FAILS failed, $SKIPS skipped"
 [ $FAILS = 0 ]

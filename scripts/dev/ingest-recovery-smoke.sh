@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Ingest position recovery smoke test (Linux).
+# Ingest position recovery smoke test (Linux/macOS).
 #
 # The server fsyncs the rows of a request but not its position files
 # (recpos.json / logpos.json); after a crash it reads back the rows past the
@@ -32,7 +32,7 @@
 #   scripts/dev/ingest-recovery-smoke.sh <path to anchorbolt binary> [<older binary with `serve`: anchorbolt-server, or a single-binary anchorbolt>]
 #
 # Everything lives in a temp dir (honors TMPDIR); the server binds 127.0.0.1
-# on a free port. Needs python3, curl, jq and liblz4 (liblz4.so.1).
+# on a free port. Needs python3, curl, jq; liblz4 is required on Linux (optional decode checks elsewhere).
 # Takes about a minute.
 # Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
@@ -44,8 +44,10 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
-# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+# server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
@@ -56,14 +58,21 @@ HERE=$(cd "$(dirname "$0")" && pwd)   # abwire.py
 for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
-python3 -c 'import ctypes; ctypes.CDLL("liblz4.so.1")' 2>/dev/null ||
-    { echo "needs liblz4.so.1" >&2; exit 2; }
+LZ4_LIB=$(ab_lz4_lib) || LZ4_LIB=
+if [ "$(ab_os)" = linux ] && [ -z "$LZ4_LIB" ]; then
+    echo "needs liblz4 (liblz4.so.1)" >&2
+    exit 2
+fi
+export LZ4_LIB
 
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-ingrec.XXXXXX")
-T=$(cd "$T" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-ingrec.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 # start looks for remote desktop tools under this (empty) root instead of the
 # real install paths and PATH (a test hook), so a RustDesk / AnyDesk /
@@ -77,12 +86,15 @@ APPS="v1 v2 v3"
 
 SERVE_PID=
 FAILS=0
+SKIPS=0
 RESULTS=()
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 result() {  # $1 = PASS/FAIL, $2 = text
     RESULTS+=("$1 $2"); log "$1 $2"
     [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    [ "$1" = SKIP ] && SKIPS=$((SKIPS + 1))
+    return 0
 }
 check() {  # $1 = text, rest = command; PASS when it succeeds
     local what=$1; shift
@@ -90,24 +102,26 @@ check() {  # $1 = text, rest = command; PASS when it succeeds
 }
 
 cleanup() {
-    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
-    jobs -p | xargs -r kill 2>/dev/null
+    ab_cleanup_children || return 1
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 start_serve() {  # [binary]
     "${1:-$SBIN}" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
-    SERVE_PID=$!
+    SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     for _ in $(seq 50); do
-        curl -s -o /dev/null "$URL/" && return 0
+        curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
     echo "serve did not come up; see $T/serve.log" >&2
     exit 1
 }
-kill_serve() { kill -9 "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
+kill_serve() { kill -9 "$SERVE_PID" 2>/dev/null; ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
 
 # ---- the simulated venue -----------------------------------------------------
 # venue.py <url> <token> <app> <state.json> run <seconds> [late-day]
@@ -304,8 +318,8 @@ if cmd == "run":
 def read_day(plain):
     """Plain rows of a day: <plain>.lz4 (all frames) then <plain>."""
     out = b""
-    if os.path.exists(plain + ".lz4"):
-        L = ctypes.CDLL("liblz4.so.1")
+    if os.path.exists(plain + ".lz4") and os.environ["LZ4_LIB"]:
+        L = ctypes.CDLL(os.environ["LZ4_LIB"])
         L.LZ4F_decompress.restype = ctypes.c_size_t
         L.LZ4F_isError.argtypes = [ctypes.c_size_t]
         ctx = ctypes.c_void_p()
@@ -340,59 +354,86 @@ if cmd == "check":
     # the rows back), then what the files hold.
     probe(bad)
     tag = spool_tag(st["spool"])
-    seqs = [r["seq"] for f in days(d, "heartbeat-") + days(d, "alert-") for r in read_day(f)
+    record_days = days(d, "heartbeat-") + days(d, "alert-")
+    log_days = days(d, "log-")
+    skip_records = not os.environ["LZ4_LIB"] and any(os.path.exists(f + ".lz4") for f in record_days)
+    skip_logs = not os.environ["LZ4_LIB"] and any(os.path.exists(f + ".lz4") for f in log_days)
+    # Without liblz4 still parse every plain file, including late rows next
+    # to a compressed file. Only completeness across compressed rows is unknown.
+    seqs = [r["seq"] for f in record_days for r in read_day(f)
             if "seq" in r and r.get("sp", tag) == tag]   # this spool's rows
     dup = len(seqs) - len(set(seqs))
     missing = sorted(set(range(1, made + 1)) - set(seqs))
     if dup:
         bad.append("%d record row(s) stored twice" % dup)
-    if missing:
+    if any(s < 1 or s > made for s in seqs):
+        bad.append("record sequence outside the generated range")
+    if missing and not skip_records:
         bad.append("records missing: %s" % missing[:10])
-    texts = [r["text"] for f in days(d, "log-") for r in read_day(f) if r.get("src") == "app"]
+    texts = [r["text"] for f in log_days for r in read_day(f) if r.get("src") == "app"]
     want = [line_text(k) for k in range(st["lines"])]
-    if texts != want:
+    if skip_logs:
+        # Plain rows must remain an ordered subset, with no corrupt or
+        # duplicated text; missing compressed rows cannot be checked.
+        positions = {text: i for i, text in enumerate(want)}
+        indices = [positions.get(text, -1) for text in texts]
+        if any(i < 0 for i in indices) or any(a >= b for a, b in zip(indices, indices[1:])):
+            bad.append("plain log lines corrupt, duplicated or out of order")
+    if texts != want and not skip_logs:
         bad.append("log lines: stored %d, made %d, first difference at %s" % (
             len(texts), len(want), next((i for i, (a, b) in enumerate(zip(texts, want)) if a != b),
                                        min(len(texts), len(want)))))
     for b in bad:
         print("  %s: %s" % (app, b))
-    print("  %s: %d records, %d log lines checked" % (app, made, st["lines"]))
+    for kind, skipped in (("records", skip_records), ("logs", skip_logs)):
+        if skipped:
+            print("  %s: plain %s rows checked" % (app, kind))
+            print("SKIP %s compressed %s decode/completeness: liblz4 not found (install lz4)" % (app, kind))
+        else:
+            print("  %s: %s rows checked" % (app, kind))
     sys.exit(1 if bad else 0)
 EOF
 
 run_venues() {  # <seconds> [late-day]: all venues ($APPS) in parallel; wait_venues waits
     local pids=()
     for a in $APPS; do
-        python3 -I "$T/venue.py" "$URL" "${TOK[$a]}" "$a" "$T/state-$a.json" run "$@" >> "$T/venue.log" 2>&1 &
-        pids+=($!)
+        python3 -I "$T/venue.py" "$URL" "$(cat "$T/tokens/$a")" "$a" "$T/state-$a.json" run "$@" >> "$T/venue.log" 2>&1 &
+        pids+=($!); ab_track_child "$!"
     done
-    VENUE_PIDS=("${pids[@]}")
+    VENUE_PIDS=(${pids[@]+"${pids[@]}"})
 }
 wait_venues() {
     local ok=0
-    for p in "${VENUE_PIDS[@]}"; do wait "$p" || ok=1; done
+    for p in ${VENUE_PIDS[@]+"${VENUE_PIDS[@]}"}; do ab_wait_or_fail "$p" 180; wait "$p" || ok=1; done
     return $ok
 }
 venue() {  # <app> <command> [args]: one venue, in the foreground
     local a=$1; shift
-    python3 -I "$T/venue.py" "$URL" "${TOK[$a]}" "$a" "$T/state-$a.json" "$@" >> "$T/venue.log" 2>&1
+    python3 -I "$T/venue.py" "$URL" "$(cat "$T/tokens/$a")" "$a" "$T/state-$a.json" "$@" >> "$T/venue.log" 2>&1
 }
-check_all() {  # <label>
-    local ok=0
+check_all() {  # <label>; report decode skips separately from performed checks
+    local ok=0 a line
     for a in $APPS; do
-        python3 -I "$T/venue.py" "$URL" "${TOK[$a]}" "$a" "$T/state-$a.json" check "$AD/$a" || ok=1
+        python3 -I "$T/venue.py" "$URL" "$(cat "$T/tokens/$a")" "$a" "$T/state-$a.json" check "$AD/$a" > "$T/check-$a.out" || ok=1
+        while IFS= read -r line; do
+            case $line in
+                SKIP\ *) result SKIP "$1 / ${line#SKIP }" ;;
+                *) echo "$line" ;;
+            esac
+        done < "$T/check-$a.out"
     done
-    check "$1" test $ok = 0
+    check "$1 (server positions and available row checks)" test $ok = 0
 }
 
 log "temp dir $T, serve port $PORT, binary $BIN"
 AB_VER=$("$SBIN" --version | awk '{print $2}'); export AB_VER
 start_serve
 kill_serve
-declare -A TOK
+mkdir -p "$T/tokens"
 for a in $APPS v4 v5; do
-    TOK[$a]=$("$SBIN" token agent new "$a" --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
-    [ -n "${TOK[$a]}" ] || { echo "token minting failed" >&2; exit 1; }
+    token=$("$SBIN" token agent new "$a" --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+    printf '%s\n' "$token" > "$T/tokens/$a"
+    [ -n "$token" ] || { echo "token minting failed" >&2; exit 1; }
 done
 if [ -d "$DATA/config" ]; then AD=$DATA/apps; else AD=$DATA; fi
 
@@ -422,7 +463,7 @@ run_venues 3; wait_venues
 check_all "after resuming: every record and line stored once"
 
 log "3. a backlog into a compressed day, then lost position writes"
-OLD=$(date -d '-3 day' +%Y-%m-%d)
+OLD=$(ab_date days-ago 3)
 run_venues 1 "$OLD"; wait_venues
 kill_serve; start_serve          # the startup retention pass packs $OLD
 for _ in $(seq 50); do ls "$AD"/v1/heartbeat-"$OLD".jsonl.lz4 >/dev/null 2>&1 && break; sleep 0.1; done
@@ -457,22 +498,22 @@ check "...this serve writes generations again" grep -q '"gen"' "$AD/v1/recpos.js
 if [ -n "$OLDBIN" ]; then
     log "4b. an older serve ($("$OLDBIN" --version | awk '{print $2}')) on the same data dir, then this one again"
     kill_serve; start_serve "$OLDBIN"
-    ROWS0=$(cat "$AD"/v1/heartbeat-*.jsonl "$AD"/v1/log-*.jsonl 2>/dev/null | wc -l)
-    NOWMS=$(date +%s%3N)
+    ROWS0=$(cat "$AD"/v1/heartbeat-*.jsonl "$AD"/v1/log-*.jsonl 2>/dev/null | ab_count)
+    NOWMS=$(ab_date now ms)
     python3 -I "$HERE/abwire.py" frames "$T/probe.frames" \
         '{"proto":0,"version":"'$AB_VER'","spool":"probe","from":1,"sentAt":'$NOWMS'}' \
         '{"seq":1,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{}'
-    R=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/v/v1/records" -H "Authorization: Bearer ${TOK[v1]}" \
+    R=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/v/v1/records" -H "Authorization: Bearer $(cat "$T/tokens/v1")" \
         -H 'Content-Type: application/vnd.anchorbolt.frames' --data-binary @"$T/probe.frames")
     echo "  older serve: HTTP $R"
     check "the older serve has no /api/v: this version's records get 404" test "$R" = 404
-    check "...and stores nothing" test "$(cat "$AD"/v1/heartbeat-*.jsonl "$AD"/v1/log-*.jsonl 2>/dev/null | wc -l)" = "$ROWS0"
+    check "...and stores nothing" test "$(cat "$AD"/v1/heartbeat-*.jsonl "$AD"/v1/log-*.jsonl 2>/dev/null | ab_count)" = "$ROWS0"
     kill_serve; start_serve
     check_all "after a downgrade and back: positions match the rows"
     run_venues 1; wait_venues
     check_all "after resuming: every record and line stored once"
 else
-    log "4b. skipped (no older binary given)"
+    result SKIP "4b. downgrade compatibility: no older binary given"
 fi
 
 log "5. a new spool, then the copies lose the sizes of the day files"
@@ -501,12 +542,12 @@ kill_serve
 cp "$T/old-recpos-v3.json" "$AD/v3/recpos.json"
 HB=$(ls "$AD"/v3/heartbeat-*.jsonl | tail -1)
 printf '{"at":"x","seq":999999,"hea' >> "$HB"
-SIZE=$(stat -c %s "$HB")
+SIZE=$(ab_stat "$HB" size)
 chmod 000 "$HB"
 start_serve
-python3 -I "$T/venue.py" "$URL" "${TOK[v3]}" v3 "$T/state-v3.json" probe >> "$T/venue.log" 2>&1
+python3 -I "$T/venue.py" "$URL" "$(cat "$T/tokens/v3")" v3 "$T/state-v3.json" probe >> "$T/venue.log" 2>&1
 chmod 644 "$HB"
-check "unreadable file left as it was" test "$(stat -c %s "$HB")" = "$SIZE"
+check "unreadable file left as it was" test "$(ab_stat "$HB" size)" = "$SIZE"
 check "unreadable file reported" grep -q "cannot read $HB back" "$T/serve.log"
 kill_serve; start_serve
 check_all "readable again: positions rebuilt, every record and line stored once"
@@ -530,10 +571,11 @@ open(p, "w").write("\n".join(rows) + "\n")
 EOF
 start_serve
 check "same generation twice: the later batch's position is reported" \
-    python3 -I "$T/venue.py" "$URL" "${TOK[v5]}" v5 "$T/state-v5.json" probe
+    python3 -I "$T/venue.py" "$URL" "$(cat "$T/tokens/v5")" v5 "$T/state-v5.json" probe
 kill_serve
 
 echo
 echo "summary:"
-for r in "${RESULTS[@]}"; do echo "  $r"; done
+for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $r"; done
+echo "$((${#RESULTS[@]} - FAILS - SKIPS)) passed, $FAILS failed, $SKIPS skipped"
 [ $FAILS -eq 0 ]

@@ -32,7 +32,9 @@
 # Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
-SBIN=${1:-${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}}
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${1:-${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or give the path" >&2
     exit 2
@@ -47,8 +49,11 @@ VER=$("$SBIN" --version | awk '{print $2}')
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT CDP_PORT
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-dash.XXXXXX")
-T=$(cd "$T" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-dash.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
 DATA=$T/data
@@ -61,27 +66,30 @@ VENUE_PID=
 VENUE2_PID=
 CHROME_TMP_MADE=
 FAILS=0
+SKIPS=0
 # A process's start time (run.mjs records Chrome's the same way): stop a PID
 # only while it is still the process this script started.
 pstart() {
     if [ -r "/proc/$1/stat" ]; then sed 's/^.*) //' "/proc/$1/stat" | awk '{print $20}'
+    # macOS has no /proc; match run.mjs's trimmed ps start time.
     else ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//'; fi
 }
 stop_own() {  # $1 = PID, $2 = its start time as recorded
     [ -n "$1" ] && [ -n "$2" ] && [ "$(pstart "$1")" = "$2" ] && kill "$1" 2>/dev/null
 }
 cleanup() {
-    stop_own "$VENUE_PID" "${VENUE_START:-}"
-    stop_own "$VENUE2_PID" "${VENUE2_START:-}"
-    stop_own "$SERVE_PID" "${SERVE_START:-}"
-    if [ -f "$T/browser/chrome.pid" ] && [ -f "$T/browser/chrome.start" ]; then
-        stop_own "$(cat "$T/browser/chrome.pid")" "$(cat "$T/browser/chrome.start")"
+    if [ -f "$T/browser/chrome.pid" ]; then
+        ab_track_browser "$T/browser"
     fi
-    [ -n "$CHROME_TMP_MADE" ] && rm -rf "$CHROME_TMP_MADE"
-    wait 2>/dev/null
+    ab_cleanup_children || return 1
+    if [ -n "$CHROME_TMP_MADE" ]; then rm -rf "$CHROME_TMP_MADE"; fi
+    return 0
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 result() {  # $1 = PASS/FAIL, $2 = text
     echo "$1 $2"
@@ -112,7 +120,7 @@ ATOKEN2=$("$SBIN" token agent new "$APP2" --data "$DATA" | grep -oE 'tc-[0-9a-f]
 [ -s "$T/op-token" ] && [ -n "$ATOKEN" ] && [ -n "$ATOKEN2" ] || { echo "token minting failed" >&2; exit 1; }
 
 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 > "$T/serve.log" 2>&1 &
-SERVE_PID=$!
+SERVE_PID=$!; ab_track_pid "$SERVE_PID"
 SERVE_START=$(pstart "$SERVE_PID")
 # The server that answers must be this one: still running (a failed bind
 # exits), and it knows the operator token just minted into this data dir.
@@ -124,10 +132,10 @@ ours() {
 for _ in $(seq 100); do ours && break; sleep 0.1; done
 ours || { echo "serve did not start, or another server answers on $PORT:" >&2; tail -5 "$T/serve.log" >&2; exit 1; }
 python3 -I "$HERE/dashboard/fake-venue.py" "$URL" "$APP" "$ATOKEN" "$VER" > "$T/venue.log" 2>&1 &
-VENUE_PID=$!
+VENUE_PID=$!; ab_track_pid "$VENUE_PID"
 VENUE_START=$(pstart "$VENUE_PID")
 python3 -I "$HERE/dashboard/fake-venue.py" "$URL" "$APP2" "$ATOKEN2" "$VER" --no-cpu > "$T/venue2.log" 2>&1 &
-VENUE2_PID=$!
+VENUE2_PID=$!; ab_track_pid "$VENUE2_PID"
 VENUE2_START=$(pstart "$VENUE2_PID")
 
 echo "== a. headers"
@@ -222,21 +230,31 @@ if [ -z "$CHROME" ]; then
         if command -v "$c" >/dev/null 2>&1; then CHROME=$(command -v "$c"); break; fi
     done
 fi
+if [ -z "$CHROME" ] && [ "$(ab_os)" = macos ]; then
+    for c in "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+             "/Applications/Chromium.app/Contents/MacOS/Chromium"; do
+        if [ -x "$c" ]; then CHROME=$c; break; fi
+    done
+fi
 NODE_OK=
 if command -v node >/dev/null 2>&1 &&
    node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' 2>/dev/null; then
     NODE_OK=1
 fi
 if [ -z "$CHROME" ] || [ -z "$NODE_OK" ]; then
-    echo "SKIP: browser part (needs Chrome/Chromium and Node 22+; chrome='${CHROME}')"
+    echo "SKIP browser part: needs Chrome/Chromium and Node 22+; chrome='${CHROME}'"
+    SKIPS=$((SKIPS + 1))
 else
     if [ -z "${CHROME_TMPDIR:-}" ]; then
         CHROME_TMPDIR=$(mktemp -d /tmp/ab-dashc.XXXXXX)
         CHROME_TMP_MADE=$CHROME_TMPDIR
     fi
     mkdir -p "$CHROME_TMPDIR" "$T/browser"
-    if CDP_PORT=$CDP_PORT CHROME_TMPDIR=$CHROME_TMPDIR TMPDIR=$T node "$HERE/dashboard/run.mjs" "$URL" "$APP" "$T/op-token" "$CHROME" \
-            "$T/browser" "$APP2" > "$T/browser.out" 2>&1; then
+    LC_ALL=C CDP_PORT=$CDP_PORT CHROME_TMPDIR=$CHROME_TMPDIR TMPDIR=$T node "$HERE/dashboard/run.mjs" "$URL" "$APP" "$T/op-token" "$CHROME" \
+            "$T/browser" "$APP2" > "$T/browser.out" 2>&1 &
+    BROWSER_PID=$!; ab_track_pid "$BROWSER_PID"
+    ab_wait_or_fail "$BROWSER_PID" 300
+    if wait "$BROWSER_PID"; then
         grep -vE '^PASS click ' "$T/browser.out"
     else
         cat "$T/browser.out"
@@ -245,11 +263,11 @@ else
 fi
 
 if [ $FAILS = 0 ]; then
-    echo "dashboard-smoke: PASS"
-    cleanup
+    echo "dashboard-smoke: PASS ($SKIPS skipped)"
+    cleanup || exit 1
     trap - EXIT
     rm -rf "$T"
 else
-    echo "dashboard-smoke: FAIL ($FAILS; work dir kept: $T)"
+    echo "dashboard-smoke: FAIL ($FAILS; $SKIPS skipped; work dir kept: $T)"
 fi
 exit $((FAILS > 0))
