@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Log delivery smoke test (Linux): a venue (`anchorbolt start`) ships the log
+# Log delivery smoke test (Linux/macOS): a venue (`anchorbolt start`) ships the log
 # of a tiny app that writes numbered lines to a local fleet server
 # (`anchorbolt-server serve`), while the test kills, restores and blocks things.
 # After each scenario it waits for delivery to settle and checks that the
@@ -19,8 +19,10 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
-# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+# server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
@@ -32,7 +34,11 @@ done
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT MCP_PORT PROXY_PORT
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-logsmoke.XXXXXX")
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-logsmoke.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 # start looks for remote desktop tools under this (empty) root instead of the
 # real install paths and PATH (a test hook), so a RustDesk / AnyDesk /
@@ -49,6 +55,7 @@ SERVE_PID=
 START_PID=
 PROXY_PID=
 FAILS=0
+SKIPS=0
 RESULTS=()
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
@@ -56,22 +63,23 @@ log() { echo "[$(date +%H:%M:%S)] $*"; }
 app_pid() { cat "$T/app.pid" 2>/dev/null; }
 
 cleanup() {
-    [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
-    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
-    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
-    [ -n "$PROXY_PID" ] && kill -9 "$PROXY_PID" 2>/dev/null
+    ab_cleanup_children || return 1
     chmod -R u+rwX "$T" 2>/dev/null
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # The app: one numbered line every 50 ms into $TRUSSC_LOG_FILE (start sets
 # it), tagged with a per-run id so each run's numbering can be checked.
 cat > "$T/app/smokeapp" <<'EOF'
 #!/bin/sh
-run=$(date +%s%N | cut -c1-13)-$$
+run=$(python3 -I -c 'import time; print(time.time_ns() // 1000000)')-$$
 echo $$ > "$APP_PIDFILE"
+printf '%s %s\n' "$$" "$(LC_ALL=C ps -o lstart= -p $$)" >> "$AB_CHILDREN"
 i=0
 while :; do
     i=$((i + 1))
@@ -84,9 +92,9 @@ export APP_PIDFILE=$T/app.pid
 
 start_serve() {
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
-    SERVE_PID=$!
+    SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     for _ in $(seq 50); do
-        curl -s -o /dev/null "$URL/" && return 0
+        curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
     echo "serve did not come up; see $T/serve.log" >&2
@@ -95,7 +103,7 @@ start_serve() {
 
 stop_serve() {  # $1 = signal
     kill "-$1" "$SERVE_PID" 2>/dev/null
-    wait "$SERVE_PID" 2>/dev/null
+    ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null
     SERVE_PID=
 }
 
@@ -103,18 +111,18 @@ start_venue() {
     "$BIN" start -p "$T/app/smokeapp" --server "$VURL" --token "$TOKEN" \
         --no-screenshots --watchdog-timeout 3 --port "$MCP_PORT" \
         --log-dir "$VLOG" >> "$T/start.log" 2>&1 &
-    START_PID=$!
+    START_PID=$!; ab_track_pid "$START_PID"
 }
 
 kill_venue_hard() {
     kill -9 "$START_PID" 2>/dev/null
-    wait "$START_PID" 2>/dev/null
+    ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null
     START_PID=
 }
 
 kill_app() {
     local a; a=$(app_pid)
-    [ -n "$a" ] && kill -9 "$a" 2>/dev/null
+    [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null
     rm -f "$T/app.pid"
 }
 
@@ -246,7 +254,8 @@ grep -h '\[log\] server holds' "$VLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  v
 settle_and_check "d. data dir restored from an older copy"
 
 if [ "$(id -u)" = 0 ]; then
-    RESULTS+=("SKIP e. write failure (running as root, chmod does not block)")
+    SKIPS=$((SKIPS + 1))
+    RESULTS+=("SKIP e. write failure: running as root, chmod does not block")
     log "SKIP e. write failure: running as root"
 else
     log "e. app content dir and log file unwritable for 10 s"
@@ -316,7 +325,7 @@ proxy_mode() { echo "$*" > "$T/proxy.mode"; }
 
 proxy_mode pass
 python3 -I "$T/proxy.py" "$PROXY_PORT" "$PORT" "$T/proxy.mode" >> "$T/proxy.log" 2>&1 &
-PROXY_PID=$!
+PROXY_PID=$!; ab_track_pid "$PROXY_PID"
 sleep 1
 log "h. a plain 400 on the log endpoint (a proxy) for 10 s: lines kept and resent"
 kill_venue_hard
@@ -357,14 +366,14 @@ proxy_mode pass
 sleep 5
 
 log "j. 413 for every log body for 15 s (a proxy that refuses even one line): nothing dropped"
-SUP0=$(cat "$VLOG"/anchorbolt-*.log | wc -l)
+SUP0=$(cat "$VLOG"/anchorbolt-*.log | ab_count)
 proxy_mode 413 0
 sleep 15
-SUP1=$(cat "$VLOG"/anchorbolt-*.log | wc -l)
+SUP1=$(cat "$VLOG"/anchorbolt-*.log | ab_count)
 proxy_mode pass
 sleep 62           # kept lines go again 60 s after the refusal
 settle_and_check "j. 413 on every body: no lines lost"
-NDROPJ=$(cat "$VLOG"/anchorbolt-*.log "$T/start.log" | grep -c 'server refused a single .* log line .*HTTP 413' )
+NDROPJ=$(cat "$VLOG"/anchorbolt-*.log "$T/start.log" | grep -c 'server refused a single .* log line .*HTTP 413')
 grep -h 'rejected app log batch .*HTTP 413' "$VLOG"/anchorbolt-*.log | head -1 | sed 's/^/  venue: /'
 echo "  supervisor log grew by $((SUP1 - SUP0)) lines during the 15 s; drop notes since i: $((NDROPJ - 2 * NDROP))"
 if [ $((SUP1 - SUP0)) -le 5 ] && [ "$NDROPJ" = $((2 * NDROP)) ]; then
@@ -418,6 +427,9 @@ if [ "$(id -u)" != 0 ]; then
     expect "write failure" "$(post '{'"$P0"',"prev":{"file":"'$F'","end":40},"src":"app","file":"'$F'","end":50,"lines":["L5"]}')" '^507 \{"error":"storage_full",.*"ok":false'
     chmod u+w "$LDIR"/log-*.jsonl
     expect "after recovery" "$(post '{'"$P0"',"prev":{"file":"'$F'","end":40},"src":"app","file":"'$F'","end":50,"lines":["L5"]}')" '^200 .*"pos":\{"end":50'
+else
+    SKIPS=$((SKIPS + 1))
+    RESULTS+=("SKIP f. write failure and recovery: running as root, chmod does not block")
 fi
 python3 -I "$(dirname "$0")/abwire.py" frames "$T/rec.frames" \
     '{'"$P0"',"spool":"logsmoke","from":1,"sentAt":'$(($(date +%s) * 1000))'}'
@@ -429,5 +441,6 @@ else RESULTS+=("FAIL f. protocol checks ($FF)"); log "FAIL f. protocol checks"; 
 
 echo
 echo "summary:"
-for r in "${RESULTS[@]}"; do echo "  $r"; done
+for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $r"; done
+echo "$((${#RESULTS[@]} - FAILS - SKIPS)) passed, $FAILS failed, $SKIPS skipped"
 [ $FAILS -eq 0 ]

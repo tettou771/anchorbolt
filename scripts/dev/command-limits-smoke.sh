@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Command limits smoke test (Linux).
+# Command limits smoke test (Linux/macOS).
 #
 #   1. `serve --allow-commands restart,live`: update, rollback, call,
 #      list_tools and reboot are refused by the server with its own message
@@ -54,8 +54,10 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
-# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+# server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
@@ -67,8 +69,11 @@ done
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT MCP_PORT
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-cmdsmoke.XXXXXX")
-T=$(cd "$T" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-cmdsmoke.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 # start looks for remote desktop tools under this (empty) root instead of the
 # real install paths and PATH (a test hook), so a RustDesk / AnyDesk /
@@ -84,12 +89,15 @@ MARK=$T/reboot-marker
 SERVE_PID=
 START_PID=
 FAILS=0
+SKIPS=0
 RESULTS=()
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 result() {  # $1 = PASS/FAIL, $2 = text
     RESULTS+=("$1 $2"); log "$1 $2"
     [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    [ "$1" = SKIP ] && SKIPS=$((SKIPS + 1))
+    return 0
 }
 check() {  # $1 = text, rest = command; PASS when it succeeds
     local what=$1; shift
@@ -99,18 +107,20 @@ check() {  # $1 = text, rest = command; PASS when it succeeds
 app_pid() { cat "$T/app.pid" 2>/dev/null; }
 
 cleanup() {
-    [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
-    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
-    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
+    ab_cleanup_children || return 1
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # The app: a loop with no health endpoint (supervised by process exit).
 cat > "$T/app/smokeapp" <<'EOF'
 #!/bin/sh
 echo $$ > "$APP_PIDFILE"
+printf '%s %s\n' "$$" "$(LC_ALL=C ps -o lstart= -p $$)" >> "$AB_CHILDREN"
 while :; do sleep 0.1; done
 EOF
 chmod +x "$T/app/smokeapp"
@@ -139,15 +149,15 @@ autostart_off() { rm -f "$XDG_CONFIG_HOME/autostart/anchorbolt-smokeapp-test.des
 
 start_serve() {  # extra args
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
-    SERVE_PID=$!
+    SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     for _ in $(seq 50); do
-        curl -s -o /dev/null "$URL/" && return 0
+        curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
     echo "serve did not come up; see $T/serve.log" >&2
     exit 1
 }
-stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
+stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
 
 start_venue() {  # $1 = reboot hook, rest = extra args; the app is $VENUE_APP
     local hook=$1; shift
@@ -155,15 +165,15 @@ start_venue() {  # $1 = reboot hook, rest = extra args; the app is $VENUE_APP
     ANCHORBOLT_REBOOT_CMD=$hook "$BIN" start -p "${VENUE_APP:-$T/app/smokeapp}" --no-screenshots \
         --watchdog-timeout 3 --port "$MCP_PORT" --log-dir "$VLOG" \
         --server "$URL" --token "$TOKEN" "$@" >> "$T/start.log" 2>&1 &
-    START_PID=$!
+    START_PID=$!; ab_track_pid "$START_PID"
     echo "$START_PID" > "$T/start.pid"
     wait_app >/dev/null || { echo "app never started; see $T/start.log" >&2; exit 1; }
     # The command channel is up once the server lists the agent as live, and
     # the health shown is this run's (its heartbeat carries the new app pid).
     local pid; pid=$(app_pid)
     for _ in $(seq 100); do
-        [ "$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .live')" = true ] &&
-            [ "$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .health.app.pid // .health.venue.pid // empty')" = "$pid" ] &&
+        [ "$(curl -s --max-time 2 "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .live')" = true ] &&
+            [ "$(curl -s --max-time 2 "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .health.app.pid // .health.venue.pid // empty')" = "$pid" ] &&
             return 0
         sleep 0.2
     done
@@ -172,7 +182,7 @@ start_venue() {  # $1 = reboot hook, rest = extra args; the app is $VENUE_APP
 }
 stop_venue() {
     [ -n "$START_PID" ] || return 0
-    kill -TERM "$START_PID" 2>/dev/null; wait "$START_PID" 2>/dev/null; START_PID=
+    kill -TERM "$START_PID" 2>/dev/null; ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
 }
 
 wait_app() {  # wait for an app pid other than $1; prints it
@@ -272,8 +282,18 @@ check "/api/me lists every group by default" \
 
 log "2a. reboot with autostart set up"
 start_venue "$T/reboot-ok"
-check "caps.reboot advertised" \
-    sh -c "[ \"\$(curl -s '$URL/api/apps' | jq -r '.[] | select(.id == \"smoke\") | .health.venue.caps.reboot')\" = true ]"
+REBOOT_CAP=$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .health.venue.caps.reboot')
+if [ "$(ab_os)" != linux ] && [ "$REBOOT_CAP" = false ]; then
+    r=$(cmd '{"action":"reboot"}')
+    check "unsupported reboot returns the autostart refusal" \
+        [ "$(jq -r '.error' <<<"$r")" = "refused: autostart is not available on this platform, so nothing would start the app again after the reboot" ]
+    check "unsupported reboot runs no hook and leaves the app running" \
+        eval '[ ! -e "$MARK" ] && kill -0 "$(app_pid)"'
+    result SKIP "2a. successful reboot hook: reboot/autostart not supported on this platform (caps.reboot false)"
+    result SKIP "2b. failed reboot hook and app recovery: reboot/autostart not supported on this platform (caps.reboot false)"
+    stop_venue
+else
+    check "caps.reboot advertised" [ "$REBOOT_CAP" = true ]
 APP=$(app_pid)
 r=$(cmd '{"action":"reboot","by":"someone else"}')
 echo "  reboot -> $(jq -c . <<<"$r")"
@@ -283,7 +303,7 @@ J"
 check "reboot hook ran (marker file)" [ -e "$MARK" ]
 for _ in $(seq 100); do kill -0 "$START_PID" 2>/dev/null || break; sleep 0.1; done
 check "venue stopped by the (simulated) shutdown" sh -c "! kill -0 $START_PID 2>/dev/null"
-wait "$START_PID" 2>/dev/null; START_PID=
+ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
 check "app stopped before the reboot" sh -c "! kill -0 $APP 2>/dev/null"
 check "venue logged who asked (the server's name, not the client's)" \
     sh -c "cat '$VLOG'/anchorbolt-*.log | grep -q 'remote reboot requested by open (dashboard); terminating app'"
@@ -309,6 +329,8 @@ if new=$(wait_app "$old"); then result PASS "app restarted after the failed rebo
 else result FAIL "app not restarted after the failed reboot"; fi
 stop_venue
 
+fi
+
 log "2c. --deny-reboot"
 start_venue "$T/reboot-ok" --deny-reboot
 check "caps.reboot false" \
@@ -326,7 +348,9 @@ autostart_off
 start_venue "$T/reboot-ok"
 r=$(cmd '{"action":"reboot"}')
 echo "  reboot -> $(jq -r '.error' <<<"$r")"
-check "missing autostart refuses" sh -c "jq -r .error <<'J' | grep -q '^refused: autostart is not set up for this app'
+AUTOSTART_REFUSAL='refused: autostart is not set up for this app'
+[ "$(ab_os)" != macos ] || AUTOSTART_REFUSAL='refused: autostart is not available on this platform'
+check "missing autostart refuses" sh -c "jq -r .error <<'J' | grep -q '^$AUTOSTART_REFUSAL'
 $r
 J"
 check "no reboot hook run" [ ! -e "$MARK" ]
@@ -397,7 +421,7 @@ check "approvals approve on a removed ticket: no pending approval matches" \
     [ "$rc: $out" = "1: no pending approval matches 'ran100d'" ]
 check "approvals list still runs" "$SBIN" approvals list --data "$DATA"
 check "approvals.json is 0600, no temp file left" \
-    sh -c "[ \"\$(stat -c %a '$DATA/state/approvals.json')\" = 600 ] && ! ls '$DATA/state' | grep -q 'approvals.json.tmp'"
+    eval '[ "$(ab_stat "$DATA/state/approvals.json" mode)" = 600 ] && ! ls "$DATA/state" | grep -q "approvals.json.tmp"'
 stop_serve
 
 log "3b. approval retention with --keep-days 0"
@@ -421,6 +445,9 @@ cat > "$T/app/mcpapp" <<'EOF'
 #!/usr/bin/env -S python3 -I
 import http.server, json, os
 open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
+import subprocess
+with open(os.environ["AB_CHILDREN"], "a") as f:
+    f.write("%d %s\n" % (os.getpid(), subprocess.check_output(["ps", "-o", "lstart=", "-p", str(os.getpid())], env=dict(os.environ, LC_ALL="C")).decode().strip()))
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
@@ -463,34 +490,34 @@ queue_call() {  # $1 = marker; the caller's answer goes to $T/q-$1.json
 M=mk$RANDOM$RANDOM
 rev_of() { rev <<<"$1-echo"; }
 # a. approved with the CLI: it runs
-queue_call "${M}a"; QA=$!
+queue_call "${M}a"; QA=$!; ab_track_pid "$QA"
 IDA=$(pending_id)
 out=$("$SBIN" approvals approve "$IDA" --data "$DATA" 2>&1)
 echo "  approvals approve $IDA -> $(tail -1 <<<"$out")"
 check "the CLI says the approved call ran" [ "$(tail -1 <<<"$out")" = "approved - the call ran" ]
-wait "$QA"
+ab_wait_or_fail "$QA" 180; wait "$QA"
 echo "  caller got: $(jq -c .result "$T/q-${M}a.json")"
 check "the caller got the app's result" grep -qF "said-$(rev_of "${M}a")" "$T/q-${M}a.json"
 r=$(mcp_text "$(mcp_call get_approval "{\"id\":\"$IDA\"}")")
 ok=0; [ "${r%%:*}" = false ] && grep -qF "said-$(rev_of "${M}a")" <<<"$r" && ok=1
 check "get_approval gives the result while serve holds it" [ $ok = 1 ]
 # b. denied on the dashboard; the decide reply shows the arguments
-queue_call "${M}b"; QB=$!
+queue_call "${M}b"; QB=$!; ab_track_pid "$QB"
 IDB=$(pending_id)
 r=$(curl -s -X POST -H 'Content-Type: application/json' \
     -d "{\"id\":\"$IDB\",\"approve\":false}" "$URL/api/approvals/decide")
-wait "$QB"
+ab_wait_or_fail "$QB" 180; wait "$QB"
 check "the denied call was denied" grep -q 'denied by' "$T/q-${M}b.json"
 check "the decide reply shows the call's arguments" \
     [ "$(jq -r '.approval.args.note' <<<"$r")" = "${M}b-arg" ]
 # c. left pending (the caller gets a ticket after ~20 s)
-queue_call "${M}c"; QC=$!
+queue_call "${M}c"; QC=$!; ab_track_pid "$QC"
 IDC=$(pending_id)
 check "/api/approvals shows a pending call's arguments (open mode: anyone may decide)" \
     [ "$(curl -s "$URL/api/approvals" | jq -r --arg c "$IDC" '.[] | select(.id == $c) | .args.note')" = "${M}c-arg" ]
 r=$(mcp_call get_approval "{\"id\":\"$IDC\"}" | jq -r '.result.content[0].text | fromjson | [.status, has("args"), has("argsBytes")] | join(" ")')
 check "get_approval (MCP) has no arguments (got $r)" [ "$r" = "pending false false" ]
-wait "$QC"
+ab_wait_or_fail "$QC" 180; wait "$QC"
 check "the pending call gave a ticket" [ "$(jq -r '.result.content[0].text | fromjson | .status' "$T/q-${M}c.json")" = pending ]
 check "...without the arguments" [ "$(jq -r '.result.content[0].text | fromjson | has("args")' "$T/q-${M}c.json")" = false ]
 check "Cache-Control: no-store on the MCP reply" \
@@ -499,7 +526,7 @@ check "Cache-Control: no-store on the MCP reply" \
 # d. arguments over 16 KB: only their size is shown; denied
 BIG=$(head -c 20000 /dev/zero | tr '\0' x)
 mcp_call app_call "{\"app\":\"smoke\",\"tool\":\"tc_set\",\"args\":{\"note\":\"${M}d-$BIG\"}}" > "$T/q-${M}d.json" &
-QD=$!
+QD=$!; ab_track_pid "$QD"
 IDD=
 for _ in $(seq 50); do
     IDD=$(curl -s "$URL/api/approvals" | jq -r --arg c "$IDC" '[.[] | select(.status == "pending" and .id != $c)] | .[0].id // empty')
@@ -511,7 +538,7 @@ check "an oversized call shows argsBytes instead of args (got $r)" [ "$r" = "[fa
 r=$(curl -s -X POST -H 'Content-Type: application/json' \
     -d "{\"id\":\"$IDD\",\"approve\":false}" "$URL/api/approvals/decide" | jq -c '.approval | [has("args"), .argsBytes > 16384]')
 check "...in the decide reply too (got $r)" [ "$r" = "[false,true]" ]
-wait "$QD"
+ab_wait_or_fail "$QD" 180; wait "$QD"
 
 log "4a. who sees a call's arguments (operators registered)"
 new_op() { "$SBIN" token operator new "$@" --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1; }
@@ -529,7 +556,7 @@ SH=$(curl -s -X POST -H 'Content-Type: application/json' -H "Cookie: abtoken=$AD
 curl -s --max-time 60 -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $ADM" \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"app_call\",\"arguments\":{\"app\":\"smoke\",\"tool\":\"tc_set\",\"args\":{\"note\":\"${M}e-arg\"}}}}" \
     "$URL/mcp" > "$T/q-${M}e.json" &
-QE=$!
+QE=$!; ab_track_pid "$QE"
 IDE=
 for _ in $(seq 50); do
     IDE=$(curl -s -H "Cookie: $OPR_S" "$URL/api/approvals" |
@@ -553,7 +580,7 @@ check "get_approval (MCP, admin) has no arguments" [ "$r" = false ]
 r=$(curl -s -X POST -H 'Content-Type: application/json' -H "Cookie: $OPR_S" \
     -d "{\"id\":\"$IDE\",\"approve\":false}" "$URL/api/approvals/decide" | jq -r '.approval.args.note')
 check "the operator's decide reply shows them" [ "$r" = "${M}e-arg" ]
-wait "$QE"
+ab_wait_or_fail "$QE" 180; wait "$QE"
 for n in boss opal otto vic; do "$SBIN" token operator revoke "$n" --data "$DATA" > /dev/null; done
 hits=$(grep -rl -e "$M" -e "said-$(rev_of "${M}a")" "$DATA" "$T/serve.log" 2>/dev/null)
 [ -n "$hits" ] && echo "  found in: $hits"
@@ -591,5 +618,6 @@ stop_serve
 
 echo
 echo "summary:"
-for r in "${RESULTS[@]}"; do echo "  $r"; done
+for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $r"; done
+echo "$((${#RESULTS[@]} - FAILS - SKIPS)) passed, $FAILS failed, $SKIPS skipped"
 [ $FAILS -eq 0 ]

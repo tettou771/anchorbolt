@@ -154,7 +154,11 @@ void removeStaleTemps(const fs::path& target) {
         const auto n = it->path().filename().native();
         if (n.size() <= name.size() || n.compare(0, name.size(), name) != 0) continue;
         string rest;
-        for (size_t i = name.size(); i < n.size(); i++) rest += n[i] > 0 && n[i] < 128 ? (char)n[i] : '?';
+        for (size_t i = name.size(); i < n.size(); i++) {
+            unsigned char c = (unsigned char)n[i];
+            // Wide filenames must also match before narrowing to ASCII.
+            rest += c > 0 && c < 128 && n[i] == c ? (char)c : '?';
+        }
         if (!isTempSuffix(rest)) continue;
         error_code e;
         if (it->symlink_status(e).type() != fs::file_type::regular || e) continue;

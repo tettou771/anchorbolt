@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# History compression smoke test (Linux).
+# History compression smoke test (Linux/macOS).
 #
 # Fabricates daily heartbeat / log / alert files in a fresh server data dir
 # and lets the retention pass that `anchorbolt-server serve` runs at startup
@@ -24,7 +24,7 @@
 #   scripts/dev/history-compression-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); the server binds 127.0.0.1
-# on a free port. Needs python3, curl, jq, timeout and liblz4 (liblz4.so.1).
+# on a free port. Needs python3, curl, jq; liblz4 is required on Linux (optional decode checks elsewhere).
 # Takes about twenty seconds.
 # Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
@@ -37,24 +37,33 @@ fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 HERE=$(cd "$(dirname "$0")" && pwd)   # abwire.py
 # The fleet server is its own project and binary: this repository's
-# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+# server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
 fi
-for t in python3 curl jq timeout; do
+for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
-python3 -c 'import ctypes.util, ctypes, sys; ctypes.CDLL("liblz4.so.1")' 2>/dev/null ||
-    { echo "needs liblz4.so.1" >&2; exit 2; }
+LZ4_LIB=$(ab_lz4_lib) || LZ4_LIB=
+if [ "$(ab_os)" = linux ] && [ -z "$LZ4_LIB" ]; then
+    echo "needs liblz4 (liblz4.so.1)" >&2
+    exit 2
+fi
+
 
 VER=$("$SBIN" --version | awk '{print $2}')   # requests say proto 0 and this version
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT BAD_PORT
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-hcomp.XXXXXX")
-T=$(cd "$T" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-hcomp.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 # start looks for remote desktop tools under this (empty) root instead of the
 # real install paths and PATH (a test hook), so a RustDesk / AnyDesk /
@@ -68,12 +77,15 @@ APP=cmp
 
 SERVE_PID=
 FAILS=0
+SKIPS=0
 RESULTS=()
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 result() {  # $1 = PASS/FAIL, $2 = text
     RESULTS+=("$1 $2"); log "$1 $2"
     [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    [ "$1" = SKIP ] && SKIPS=$((SKIPS + 1))
+    return 0
 }
 check() {  # $1 = text, rest = command; PASS when it succeeds
     local what=$1; shift
@@ -81,15 +93,18 @@ check() {  # $1 = text, rest = command; PASS when it succeeds
 }
 
 cleanup() {
-    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
+    ab_cleanup_children || return 1
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 start_serve() {  # extra args
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
-    SERVE_PID=$!
+    SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     # Up to 30 s by the clock (a loaded host can take a while), but give up
     # at once when serve exits (a port taken since pick_port, say).
     local until=$((SECONDS + 30))
@@ -106,7 +121,7 @@ start_serve() {  # extra args
     tail -5 "$T/serve.log" >&2
     exit 1
 }
-stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
+stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
 
 # Wait until the serve log has $2 lines matching $1 (the startup pass ran).
 wait_lines() {
@@ -118,7 +133,7 @@ wait_lines() {
 }
 packed_lines() { grep -c 'retention: compressed' "$T/serve.log"; }
 
-day_ago() { date -d "-$1 day" +%Y-%m-%d; }
+day_ago() { ab_date days-ago "$1"; }
 OLD=$(day_ago 3)
 OLDER=$(day_ago 4)
 OLDEST=$(day_ago 5)
@@ -127,9 +142,9 @@ TODAY=$(date +%Y-%m-%d)
 
 # lz4dec <file.lz4> <out>: decode with liblz4's frame API (all frames).
 lz4dec() {
-    python3 - "$1" "$2" <<'EOF'
+    python3 - "$1" "$2" "$LZ4_LIB" <<'EOF'
 import ctypes, sys
-L = ctypes.CDLL("liblz4.so.1")
+L = ctypes.CDLL(sys.argv[3])
 L.LZ4F_decompress.restype = ctypes.c_size_t
 L.LZ4F_isError.argtypes = [ctypes.c_size_t]
 ctx = ctypes.c_void_p()
@@ -216,8 +231,8 @@ mcp_call() {  # $1 = tool, $2 = arguments JSON; prints the text result
 # corrected time is noon of <day> (a venue resending an old backlog), as a
 # framed records request (docs/PROTOCOL.md).
 post_late() {
-    local now; now=$(date +%s%3N)
-    local at=$(( $(date -d "$2 12:00:00" +%s) * 1000 ))
+    local now; now=$(ab_date now ms)
+    local at=$(( $(ab_date local-epoch "$2" 12:00:00) * 1000 ))
     local ev=""; [ -n "${5:-}" ] && ev=',"event":"'$5'"'
     python3 -I "$HERE/abwire.py" frames "$T/late.frames" \
         '{"proto":0,"version":"'$VER'","spool":"late","from":1,"sentAt":'$now'}' \
@@ -228,7 +243,7 @@ post_late() {
 }
 same() { cmp -s "$1" "$2"; }
 has() { grep -q -- "$2" <<<"$1"; }   # $1 = text, $2 = pattern
-stamp() { stat -c '%i %Y %s' "$1"; }
+stamp() { ab_stat "$1" inode mtime size; }
 
 log "temp dir $T, serve port $PORT, binary $BIN"
 
@@ -257,13 +272,15 @@ check "startup pass compressed" wait_lines 'retention: compressed' 1
 grep 'retention: compressed' "$T/serve.log" | sed 's/^/  /'
 for f in heartbeat-$OLD log-$OLD alert-$OLD heartbeat-$OLDER; do
     check "$f: .lz4 written, plain removed" test -s "$AD/$f.jsonl.lz4" -a ! -e "$AD/$f.jsonl"
-    if lz4dec "$AD/$f.jsonl.lz4" "$T/$f.dec"; then
+    if [ -z "$LZ4_LIB" ]; then
+        result SKIP "$f: liblz4 decodes to the original bytes: liblz4 not found (install lz4)"
+    elif lz4dec "$AD/$f.jsonl.lz4" "$T/$f.dec"; then
         check "$f: liblz4 decodes to the original bytes" same "$T/$f.dec" "$T/orig/$f.jsonl"
     else
         result FAIL "$f: liblz4 decodes to the original bytes"
     fi
 done
-log "  heartbeat-$OLD: $(stat -c %s "$T/orig/heartbeat-$OLD.jsonl") bytes plain -> $(stat -c %s "$AD/heartbeat-$OLD.jsonl.lz4") bytes .lz4"
+log "  heartbeat-$OLD: $(ab_stat "$T/orig/heartbeat-$OLD.jsonl" size) bytes plain -> $(ab_stat "$AD/heartbeat-$OLD.jsonl.lz4" size) bytes .lz4"
 for f in heartbeat-$YDAY heartbeat-$TODAY log-$YDAY log-$TODAY alert-$TODAY; do
     check "$f untouched" sh -c "cmp -s '$AD/$f.jsonl' '$T/orig/$f.jsonl' && test ! -e '$AD/$f.jsonl.lz4'"
 done
@@ -327,21 +344,27 @@ check "late rows go to a plain file next to the .lz4" \
 check "history API shows the late heartbeat with the packed rows" \
     sh -c "curl -s '$URL/api/history/$APP?date=$OLDER' | jq -e 'length == 101 and ([.[] | select(.health.app.lateMark == \"hb-late-1\")] | length) == 1' >/dev/null"
 check "get_events shows the late event" has "$(mcp_call get_events '{"app":"'$APP'"}')" late-event-2
+cp "$AD/heartbeat-$OLDER.jsonl" "$T/late-row.jsonl"
 stop_serve
 start_serve
 check "third pass ran" wait_lines 'retention: compressed' 3
 check "late rows folded into the .lz4, plain removed" \
     test ! -e "$AD/heartbeat-$OLDER.jsonl" -a ! -e "$AD/alert-$OLD.jsonl"
-lz4dec "$AD/heartbeat-$OLDER.jsonl.lz4" "$T/older.dec"
-check "packed day = original rows + the late row, each once" \
-    sh -c "head -c $(stat -c %s "$T/orig/heartbeat-$OLDER.jsonl") '$T/older.dec' | cmp -s - '$T/orig/heartbeat-$OLDER.jsonl' && test \$(wc -l < '$T/older.dec') = 101 && tail -1 '$T/older.dec' | grep -q hb-late-1"
-lz4dec "$AD/alert-$OLD.jsonl.lz4" "$T/alert.dec"
-check "packed event day has the late event once" test "$(grep -c late-event-2 "$T/alert.dec")" = 1
+if [ -n "$LZ4_LIB" ]; then
+    check "late heartbeat decodes" lz4dec "$AD/heartbeat-$OLDER.jsonl.lz4" "$T/older.dec"
+    check "packed day = original rows + the late row, each once" \
+        eval 'head -c "$(ab_stat "$T/orig/heartbeat-$OLDER.jsonl" size)" "$T/older.dec" | cmp -s - "$T/orig/heartbeat-$OLDER.jsonl" && [ "$(ab_count < "$T/older.dec")" -eq 101 ] && tail -1 "$T/older.dec" | grep -q hb-late-1'
+    check "late event decodes" lz4dec "$AD/alert-$OLD.jsonl.lz4" "$T/alert.dec"
+    check "packed event day has the late event once" test "$(grep -c late-event-2 "$T/alert.dec")" = 1
+else
+    result SKIP "packed heartbeat day contains original and late rows once: liblz4 not found (install lz4)"
+    result SKIP "packed event day contains the late event once: liblz4 not found (install lz4)"
+fi
 
 # A crash between renaming the new .lz4 into place and removing the plain
 # file leaves the plain file whose rows already are the .lz4's last frame;
 # a row appended after the restart follows them.
-tail -1 "$T/older.dec" > "$AD/heartbeat-$OLDER.jsonl"
+tail -1 "$T/late-row.jsonl" > "$AD/heartbeat-$OLDER.jsonl"
 python3 - "$AD/heartbeat-$OLDER.jsonl" "$OLDER" <<'EOF'
 import json, sys
 with open(sys.argv[1], "a") as f:
@@ -353,9 +376,14 @@ check "after a crash, readers count the leftover rows once" \
 stop_serve
 start_serve
 check "fourth pass ran" wait_lines 'retention: compressed' 4
-lz4dec "$AD/heartbeat-$OLDER.jsonl.lz4" "$T/older2.dec"
-check "after a crash, the next pass stores the leftover rows once" \
-    sh -c "test ! -e '$AD/heartbeat-$OLDER.jsonl' && test \$(wc -l < '$T/older2.dec') = 102 && test \$(grep -c hb-late-1 '$T/older2.dec') = 1 && grep -q hb-late-3 '$T/older2.dec'"
+check "after a crash, the next pass removed the plain file" test ! -e "$AD/heartbeat-$OLDER.jsonl"
+if [ -n "$LZ4_LIB" ]; then
+    check "crash recovery packed day decodes" lz4dec "$AD/heartbeat-$OLDER.jsonl.lz4" "$T/older2.dec"
+    check "after a crash, the next pass stores the leftover rows once" \
+        eval '[ "$(ab_count < "$T/older2.dec")" -eq 102 ] && [ "$(grep -c hb-late-1 "$T/older2.dec")" -eq 1 ] && grep -q hb-late-3 "$T/older2.dec"'
+else
+    result SKIP "after a crash, packed rows stored once: liblz4 not found (install lz4)"
+fi
 stop_serve
 
 log "4. --keep-days deletes old .lz4 files"
@@ -456,12 +484,12 @@ stop_serve
 log "5c. bad retention options fail before listening"
 reject_count() {  # option, bad value
     local rc
-    timeout --kill-after=1s 3s "$SBIN" serve --data "$T/invalid-retention" --port "$BAD_PORT" \
+    ab_timeout --kill-after=1s 3s "$SBIN" serve --data "$T/invalid-retention" --port "$BAD_PORT" \
         --bind 127.0.0.1 "$1" "$2" \
         > "$T/invalid.out" 2> "$T/invalid.err"
     rc=$?
     [ "$rc" -eq 1 ] && [ ! -s "$T/invalid.out" ] && \
-        [ "$(wc -l < "$T/invalid.err")" -eq 1 ] && \
+        [ "$(ab_count < "$T/invalid.err")" -eq 1 ] && \
         grep -Fq -- "anchorbolt-server serve: $1 needs a number of " "$T/invalid.err"
 }
 check "--keep-log-days rejects -1" reject_count --keep-log-days -1
@@ -471,5 +499,6 @@ check "--thumb-full-hours rejects 9000" reject_count --thumb-full-hours 9000
 
 echo
 echo "summary:"
-for r in "${RESULTS[@]}"; do echo "  $r"; done
+for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $r"; done
+echo "$((${#RESULTS[@]} - FAILS - SKIPS)) passed, $FAILS failed, $SKIPS skipped"
 [ $FAILS -eq 0 ]

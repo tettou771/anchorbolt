@@ -202,17 +202,17 @@ RouteRecorder::RouteRecorder(httplib::Server& svr) : svr_(svr) {}
 
 httplib::Server& RouteRecorder::Get(const string& pattern, httplib::Server::Handler h) {
     seen_.emplace_back("GET", pattern);
-    return svr_.Get(pattern, move(h));
+    return svr_.Get(pattern, std::move(h));
 }
 
 httplib::Server& RouteRecorder::Post(const string& pattern, httplib::Server::Handler h) {
     seen_.emplace_back("POST", pattern);
-    return svr_.Post(pattern, move(h));
+    return svr_.Post(pattern, std::move(h));
 }
 
 httplib::Server& RouteRecorder::Post(const string& pattern, httplib::Server::HandlerWithContentReader h) {
     seen_.emplace_back("POST", pattern);
-    return svr_.Post(pattern, move(h));
+    return svr_.Post(pattern, std::move(h));
 }
 
 const vector<pair<string, string>>& RouteRecorder::seen() const { return seen_; }

@@ -6466,6 +6466,8 @@ int cmdServe(const vector<string>& args) {
                             << (opt.bindAddr.empty() ? "localhost" : opt.bindAddr) << ":" << opt.port
                             << " (data " << dataDir.string() << ", " << opt.threads
                             << " HTTP worker threads" << (opt.requireAuth ? ", auth required" : "") << ")";
+    if (!hours::zonesAvailable())
+        logNotice("anchorbolt") << "scheduled hours: unavailable in this build (no time-zone database; named time zones cannot be used)";
     if (g_allowedGroups.size() < kCommandGroups.size())
         logNotice("anchorbolt") << "commands sent to venues: " << allowedGroupsText()
                                 << " only (" << kAllowCommandsFlag << ")";
