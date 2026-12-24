@@ -1,6 +1,8 @@
 #include "AppReply.h"
 #include "common/JsonSafe.h"
 
+#include <atomic>
+#include <chrono>
 #include <iostream>
 #include <limits>
 
@@ -9,34 +11,92 @@ using tc::Json;
 
 namespace appreply {
 
+namespace {
+atomic<uint64_t> droppedReplies{0};
+
+void recordDepthDrop() {
+    droppedReplies.fetch_add(1, memory_order_relaxed);
+    using Clock = chrono::steady_clock;
+    static atomic<Clock::rep> nextWarning{Clock::duration::min().count()};
+    auto now = Clock::now().time_since_epoch();
+    auto next = nextWarning.load(memory_order_relaxed);
+    while (now.count() >= next) {
+        auto later = now + chrono::duration_cast<Clock::duration>(chrono::hours(1));
+        if (nextWarning.compare_exchange_weak(next, later.count(), memory_order_relaxed)) {
+            tc::logWarning("anchorbolt") << "an app reply nested deeper than " << kMaxDepth
+                                        << " levels; the over-deep part was dropped";
+            break;
+        }
+    }
+}
+}  // namespace
+
+uint64_t depthDrops() noexcept {
+    return droppedReplies.load(memory_order_relaxed);
+}
+
 Json parse(const string& text) noexcept {
     try {
-        bool rootObject = false, tooDeep = false;
-        return Json::parse(text, [&](int depth, Json::parse_event_t event, Json& value) {
-            using E = Json::parse_event_t;
-            if (event == E::object_start || event == E::array_start) {
-                if (depth == 0) rootObject = event == E::object_start;
-                if (depth >= kMaxDepth) {
-                    tooDeep = true;
-                    return false;
+        size_t depth = 0, maxDepth = 0;
+        bool quoted = false;
+        for (size_t i = 0; i < text.size(); ++i) {
+            char c = text[i];
+            if (quoted) {
+                if (c == '\\' && i + 1 < text.size()) ++i;
+                else if (c == '"') quoted = false;
+            } else if (c == '"') quoted = true;
+            else if (c == '[' || c == '{') {
+                ++depth;
+                if (depth > maxDepth) maxDepth = depth;
+            } else if ((c == ']' || c == '}') && depth > 0) --depth;
+        }
+        if (maxDepth <= kMaxDepth) return Json::parse(text, nullptr, false);
+
+        // Validate without a DOM, including syntax in fields we will drop.
+        if (!Json::accept(text)) return Json(Json::value_t::discarded);
+        size_t root = text.find_first_not_of(" \t\r\n");
+        if (root == string::npos || text[root] != '{') {
+            recordDepthDrop();
+            return Json();
+        }
+        string kept;
+        kept.reserve(text.size());
+        kept.append(text, 0, root + 1);
+        size_t start = string::npos;
+        bool haveMember = false, dropped = false;
+        depth = maxDepth = 1;
+        quoted = false;
+        for (size_t i = root + 1; i < text.size(); ++i) {
+            char c = text[i];
+            if (!quoted && depth == 1 && (c == ',' || c == '}')) {
+                if (start != string::npos) {
+                    if (maxDepth <= kMaxDepth) {
+                        if (haveMember) kept += ',';
+                        kept.append(text, start, i - start);
+                        haveMember = true;
+                    } else dropped = true;
                 }
+                if (c == '}') {
+                    kept.append(text, i, text.size() - i);
+                    if (dropped) recordDepthDrop();
+                    return Json::parse(kept, nullptr, false);
+                }
+                start = string::npos;
+                maxDepth = 1;
+                continue;
             }
-            if (event == E::object_end || event == E::array_end) {
-                // Discard the whole enclosing field, not a misleading partial
-                // value. A root array has no field to discard: drop the root.
-                if (tooDeep && depth == (rootObject ? 1 : 0)) {
-                    tooDeep = false;
-                    return false;
-                }
-                if (value.is_object()) {
-                    for (auto it = value.begin(); it != value.end();) {
-                        if (it->is_discarded()) it = value.erase(it);
-                        else ++it;
-                    }
-                }
-            }
-            return depth <= kMaxDepth;
-        }, false);
+            if (start == string::npos && c != ' ' && c != '\t' && c != '\r' && c != '\n')
+                start = i;
+            if (quoted) {
+                if (c == '\\' && i + 1 < text.size()) ++i;
+                else if (c == '"') quoted = false;
+            } else if (c == '"') quoted = true;
+            else if (c == '[' || c == '{') {
+                ++depth;
+                if (depth > maxDepth) maxDepth = depth;
+            } else if (c == ']' || c == '}') --depth;
+        }
+        return Json(Json::value_t::discarded);
     } catch (...) {
         return Json(Json::value_t::discarded);
     }
@@ -172,7 +232,7 @@ int toolsListRetrySec(int failures) {
 // ---- selftest ----
 
 int cmdSelftest(const vector<string>&) {
-    int checks = 0, fails = 0;
+    int checks = 0, fails = 0, skipped = 0;
     auto expect = [&](const string& what, bool ok) {
         ++checks;
         if (!ok) { ++fails; cerr << "FAIL " << what << endl; }
@@ -304,15 +364,83 @@ int cmdSelftest(const vector<string>&) {
     expect("depth boundary preserved", parse(boundary) == Json::parse(boundary));
     for (const string& text : {string("{"), string("[true,]"), string("1e9999"), deep + "!"})
         expect("parse error", parse(text).is_discarded());
+    uint64_t drops = depthDrops();
+    expect("drop counted", parse(deep).is_null() && depthDrops() == drops + 1);
+    drops = depthDrops();
+    expect("within cap not counted", parse(boundary) == Json::parse(boundary) && depthDrops() == drops);
+    for (int nodes : {255, 256}) {
+        string chain = "{\"status\":\"ok\",\"tree\":";
+        for (int i = 0; i < nodes; ++i) chain += "{\"children\":[";
+        chain += '0';
+        for (int i = 0; i < nodes; ++i) chain += "]}";
+        chain += '}';
+        Json result = parse(chain);
+        expect("node chain", result.is_object() && result["status"] == "ok" &&
+               result.contains("tree") == (nodes == 255));
+    }
+    for (const string& text : {string("{\"fps\":NaN}"), string("{\"fps\":Infinity}"),
+                              string("{\"fps\":1e400}"), "{\"pid\":" + string(5000, '9') + "}"})
+        expect("unrepresentable number", parse(text).is_discarded());
+    p.clear();
+    Json zero = parse("{\"pid\":-0}");
+    expect("negative zero parses", !zero.is_discarded());
+    expect("negative zero pid", readHealth(zero, p).pid == 0 && p.empty());
+    p.clear();
+    Json exponent = parse("{\"pid\":1e2}");
+    expect("exponent parses", !exponent.is_discarded());
+    readHealth(exponent, p);
+    expect("exponent pid is not integer", p.size() == 1);
+    string brackets = "{\"a\":\"" + string(600, '[') + "\"}";
+    expect("brackets in string", parse(brackets) == Json::parse(brackets));
+    string escaped = R"({"a":"x\"[[[","b":1})";
+    expect("escaped quote", parse(escaped) == Json::parse(escaped));
+    string over = string(kMaxDepth + 10, '[') + "0" + string(kMaxDepth + 10, ']');
+    expect("deep only member", parse("{\"deep\":" + over + "}") == Json::object());
+    expect("deep first member", parse("{\"deep\":" + over + ",\"a\":1}") == Json({{"a", 1}}));
+    expect("deep last member", parse("{\"a\":1,\"deep\":" + over + "}") == Json({{"a", 1}}));
+    expect("member whitespace", parse(" \n { \t \"deep\" : " + over + " , \"a\" : 1 \n } \t") == Json({{"a", 1}}));
+    expect("escaped quote with deep member", parse(escaped.substr(0, escaped.size() - 1) +
+           ",\"deep\":" + over + "}") == Json::parse(escaped));
+    expect("deep object trailing garbage", parse("{\"deep\":" + over + "}!").is_discarded());
+    expect("unbalanced deep text", parse("{\"a\":" + string(1000, '[')).is_discarded());
+
+    for (bool withDeep : {false, true}) {
+        double times[2];
+        int index = 0;
+        for (int n : {50000, 200000}) {
+            string text = "{\"values\":[";
+            for (int i = 0; i < n; ++i) {
+                if (i) text += ',';
+                text += R"({"label":"x","value":1})";
+            }
+            text += ']';
+            if (withDeep) text += ",\"deep\":" + over;
+            text += '}';
+            double best = numeric_limits<double>::max();
+            for (int run = 0; run < 3; ++run) {
+                auto begin = chrono::steady_clock::now();
+                Json result = parse(text);
+                double elapsed = chrono::duration<double>(chrono::steady_clock::now() - begin).count();
+                if (elapsed < best) best = elapsed;
+                expect("wide reply values", result.is_object() && result.contains("values") &&
+                       result["values"].is_array() && result["values"].size() == (size_t)n &&
+                       !result.contains("deep"));
+                if (!withDeep) expect("wide plain parse unchanged", result == Json::parse(text));
+            }
+            times[index++] = best;
+        }
+        if (times[0] < 0.001) ++skipped;
+        else expect(withDeep ? "over-cap parse linearity" : "plain parse linearity", times[1] / times[0] <= 10);
+    }
     vector<int> backoff = {5, 10, 20, 40, 60, 60, 60};
     for (size_t i = 0; i < backoff.size(); ++i)
         expect("back-off", toolsListRetrySec((int)i + 1) == backoff[i]);
     expect("back-off large", toolsListRetrySec(numeric_limits<int>::max()) == 60);
     if (fails) {
-        cerr << "appreply-selftest: " << fails << " of " << checks << " checks failed" << endl;
+        cerr << "appreply-selftest: " << fails << " of " << checks << " checks failed (" << skipped << " skipped)" << endl;
         return 1;
     }
-    cout << "appreply-selftest: all " << checks << " checks passed" << endl;
+    cout << "appreply-selftest: all " << checks << " checks passed (" << skipped << " skipped)" << endl;
     return 0;
 }
 

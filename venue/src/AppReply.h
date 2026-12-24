@@ -10,15 +10,16 @@
 
 namespace appreply {
 
-// Deeper than any real reply (a TrussC node tree uses two levels per node),
-// shallow enough for the recursive Json copies and dumps that follow on a
-// secondary thread's stack.
-constexpr int kMaxDepth = 256;
+// Deeper than real replies: two levels per TrussC node fit 256 nested nodes.
+// At -O2 recursive Json copies, dumps and walks use about 160 bytes per level
+// (about 85 KB at 512), within our smallest secondary-thread stack (512 KB on macOS).
+constexpr int kMaxDepth = 512;
 using Problems = std::vector<std::string>;
 
 // Invalid text returns discarded. Over-deep fields are absent; no deep tree
 // is built, including for a root array. Shallow replies are unchanged.
 tc::Json parse(const std::string& text) noexcept;
+uint64_t depthDrops() noexcept;
 
 struct Health {
     int64_t pid = 0;
