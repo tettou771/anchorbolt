@@ -246,7 +246,7 @@ records_reply() {
     local now; now=$(($(date +%s%N) / 1000000))
     python3 -I "$(dirname "$0")/abwire.py" frames "$T/rec.bin" \
         '{"proto":0,"version":"'"$VER"'","spool":"rdprobe","from":1,"sentAt":'$now'}' \
-        '{"seq":1,"at":'$now',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"fps":1}'
+        '{"seq":1,"at":'$now',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"app":{"fps":1}}'
     curl -s -X POST -H "Authorization: Bearer $OTOKEN" -H 'Content-Type: application/vnd.anchorbolt.frames' \
         --data-binary @"$T/rec.bin" "$URL/api/v/other/records"
 }
