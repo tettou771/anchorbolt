@@ -3,14 +3,15 @@
 // clicking through the wall, an app's detail view (thumbnail, time slider,
 // status image, live view), the approvals panel and every settings tab
 // causes no CSP or Trusted Types violation and no script error.
-//   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir>
+// The app sends CPU %; the optional second app (no CPU fields) shows none.
+//   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir> [app id without CPU]
 // Env: CHROME_TMPDIR (a short dir; Chrome's sockets live there), CDP_PORT
 // (Chrome's debugging port; default a random one in 18800-18939, apart from
 // the server's ports in dashboard-smoke.sh).
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 
-const [URL, APP, TOKFILE, CHROME, WORK] = process.argv.slice(2);
+const [URL, APP, TOKFILE, CHROME, WORK, APP2] = process.argv.slice(2);
 const TOKEN = fs.readFileSync(TOKFILE, 'utf8').trim();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -128,6 +129,14 @@ try {
   check('status image loads', await until(`(() => { const i = document.querySelector('#dImages figure img');
     return i && i.complete && i.naturalWidth > 0; })()`));
   check('a graph is drawn', await until(`!!document.querySelector('#dGraphs .graph canvas')`));
+  // CPU %: in the stats line right after fps, and its graph right after fps.
+  check('stats line shows CPU after fps', await until(`/\\d+ fps · CPU [\\d.]+ %/.test(document.getElementById('dStats').textContent)`),
+        await ev(`document.getElementById('dStats').textContent`));
+  const labels = `[...document.querySelectorAll('#dGraphs .graph .glabel span:first-child')].map(s => s.textContent)`;
+  check('CPU graph right after fps', await until(`(${labels}).slice(0, 3).join('|') === 'fps|CPU (%)|process MB'`),
+        await ev(`(${labels}).join('|')`));
+  check('CPU graph has its tooltip', await ev(`/one busy core/.test(document.querySelector('#dGraphs .graph:nth-child(2)').title)`));
+  check('wall card shows no CPU', await ev(`!/CPU/.test(document.querySelector('#app-${APP}').textContent)`));
   check('time slider shown', await until(`!document.getElementById('dScrubWrap').hidden`, 10000));
   await click('#dScrubPlay', 1200);
   await click('#dScrubPlay', 300);
@@ -146,6 +155,18 @@ try {
   await ev(`setLiveExpanded(false)`);
   await click('#dLiveClose', 500);
   await click('#dClose', 500);
+
+  // An app whose health has no CPU fields: no CPU in the stats line, no graph.
+  if (APP2) {
+    check('second app on the wall', await until(`!!document.getElementById('app-${APP2}')`));
+    await click(`#app-${APP2}`, 2500);
+    check('no-CPU app: stats line without CPU', await until(`/fps/.test(document.getElementById('dStats').textContent)`) &&
+          !(await ev(`/CPU/.test(document.getElementById('dStats').textContent)`)),
+          await ev(`document.getElementById('dStats').textContent`));
+    check('no-CPU app: no CPU graph', await until(`(${labels})[0] === 'fps'`) && !(await ev(`(${labels}).includes('CPU (%)')`)),
+          await ev(`(${labels}).join('|')`));
+    await click('#dClose', 500);
+  }
 
   // 4. Approvals and the settings tabs (each pane loads its list).
   await ev(`document.getElementById('apprBtn').hidden = false`);   // shown only while some wait

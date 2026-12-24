@@ -22,6 +22,7 @@
 #include "common/Version.h"
 #include "common/Secret.h"
 #include "RemoteDesktop.h"
+#include "CpuUsage.h"
 
 #include <TrussC.h>
 #include <impl/httplib.h>   // localhost MCP calls only (plain http)
@@ -6945,6 +6946,7 @@ int cmdStart(const vector<string>& args) {
         string restartReason;
         bool rebooting = false;       // this run ended for a remote reboot
         vector<string> imageNames;    // statusImage names from the last status
+        cpuusage::Reading cpuLast;    // CPU counters of the last health reply
         auto sendHeartbeat = [&](Json hb) {
             if (!push) return;
             MachineMem mm = machineMem();
@@ -7031,7 +7033,17 @@ int cmdStart(const vector<string>& args) {
             AppLink pollLink(opt.port, false);
             optional<Json> h;
             const bool skipped = !pollLink.open(healthSlotWait(), [] { return g_stop.load(); });
-            if (!skipped) h = callTool(pollLink.cli(2), "tc_get_health");
+            // threads: per-thread CPU times for cpuThreadMaxPercent (TrussC
+            // builds before it ignore the argument). Not on Windows: the app
+            // lists its threads from a system-wide snapshot on its main
+            // thread, tens of milliseconds per poll (40-60 ms measured), so
+            // there only the process total is asked for.
+#ifdef _WIN32
+            const Json healthArgs = Json::object();
+#else
+            const Json healthArgs = {{"threads", true}};
+#endif
+            if (!skipped) h = callTool(pollLink.cli(2), "tc_get_health", healthArgs);
             if (h) {
                 // Confirm the reply is from OUR child — on a shared port a
                 // stale or foreign app could answer and mask a dead child.
@@ -7062,6 +7074,9 @@ int cmdStart(const vector<string>& args) {
                 }
             } else if (h) {
                 lastOkAt = chrono::steady_clock::now();
+                // CPU % against the previous reply; the raw thread list stays here.
+                cpuusage::apply(*h, cpuLast, (int64_t)proc.pid,
+                                chrono::duration<double>(lastOkAt.time_since_epoch()).count());
                 g_appWinW = (int)std::clamp(jsafe::num(*h, "width", 0), 0.0, 100000.0);
                 g_appWinH = (int)std::clamp(jsafe::num(*h, "height", 0), 0.0, 100000.0);
                 g_appFps = (int)lround(std::clamp(jsafe::num(*h, "fps", 0), 0.0, 1000.0));

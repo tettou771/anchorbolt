@@ -6,6 +6,7 @@
 #include "common/DataDir.h"
 #include "common/FileUtil.h"
 #include "common/JsonSafe.h"
+#include "common/Proto.h"
 #include "common/Secret.h"
 
 #include <TrussC.h>
@@ -212,12 +213,14 @@ Stored changeOperators(const string& dataDir, F change, bool create = false) {
 }
 
 // Drop an entry once nothing is left in it (no token, no group, not hidden,
-// no description) — a fully-reset app should disappear from the roster.
+// no description, no scheduled hours) — a fully-reset app should disappear
+// from the roster.
 void pruneAppEntry(Json& apps, const string& id) {
     if (!apps.contains(id) || !apps[id].is_object()) return;
     const Json& e = apps[id];
     if (e.value("token", "").empty() && e.value("group", "").empty() &&
-        !e.value("hidden", false) && e.value("description", "").empty())
+        !e.value("hidden", false) && e.value("description", "").empty() &&
+        !e.contains("scheduledHours"))
         apps.erase(id);
 }
 
@@ -767,6 +770,33 @@ Json descriptions(const string& dataDir) {
     return out;
 }
 
+// --- scheduled hours ---
+
+bool setScheduledHours(const string& dataDir, const string& appId, const Json& hours) {
+    lock_guard<mutex> writeLock(g_appsWriteMutex);
+    bool bad = false;
+    Json apps = loadApps(dataDir, &bad);
+    if (bad) return false;
+    if (hours.is_null()) {
+        if (apps.contains(appId) && apps[appId].is_object()) apps[appId].erase("scheduledHours");
+        pruneAppEntry(apps, appId);
+    } else {
+        apps[appId]["scheduledHours"] = hours;
+    }
+    return saveApps(dataDir, apps);
+}
+
+Json scheduledHours(const string& dataDir) {
+    auto view = appsView(dataDir);
+    Json out = Json::object();
+    for (auto& [id, e] : view->items()) {
+        if (!e.is_object()) continue;
+        auto it = e.find("scheduledHours");
+        if (it != e.end() && it->is_object()) out[id] = *it;
+    }
+    return out;
+}
+
 // --- sessions ---
 
 string mintSession(const string& dataDir, const string& name) {
@@ -968,6 +998,13 @@ int cmdToken(const vector<string>& args) {
 
     if (type == "agent") {
         if (verb == "new") {
+            // The same rule as pairing and ingest; revoke stays open so an
+            // id minted before this check can still be removed.
+            if (!proto::validId(id)) {
+                cerr << "anchorbolt-server token agent new: invalid app id '" << id
+                     << "' (use 1-64 of A-Z a-z 0-9 . _ -, not . or ..)" << endl;
+                return 1;
+            }
             Json before = token::listAgents(dataDir);
             bool replacing = false;
             for (auto& a : before) if (a.value("id", "") == id) replacing = true;

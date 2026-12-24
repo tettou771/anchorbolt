@@ -376,7 +376,13 @@ httplib) on one port. It answers:
 - **Read** (for the dashboard): `GET /api/apps`, `/api/thumb/<id>`,
   `/api/image/<id>/<name>`, `/api/history/<id>` (heartbeat series),
   `/api/log/<id>?after=<seq>`, `/api/alert/<id>?after=<seq>`, `/api/tenant`
-  (the serve-wide description).
+  (the serve-wide description). Per app, `/api/apps` also gives
+  `thumbAgeSec`, seconds since the newest thumbnail (a duplicate frame of a
+  static screen counts; absent before the first), and `thumbEverySec`, the
+  median of the last five gaps between thumbnails this serve received
+  (absent until two arrived), so a late thumbnail can be told from a slow
+  `--thumb-interval`. Both use record times on the server's clock (corrected
+  for the venue's) and only the main thumbnail, not the named images.
 - **Command channel** (from venues): `POST /api/v/<id>/control` (the poll that
   fetches commands and returns results) and `POST /api/v/<id>/live` (live
   frames, framed); see the command channel.
@@ -423,14 +429,34 @@ frame-ancestors 'none'`; an image (`image/jpeg`, the one type served) gets
 style-src 'unsafe-inline'; frame-ancestors 'none'`, so that the browser's own
 viewer, which styles itself inline, works when one is opened in a tab of its
 own (a JPEG carries no script or style). Every reply has
-`X-Content-Type-Options: nosniff`. The OAuth pages have their own policy, with
+`X-Content-Type-Options: nosniff`. Every reply under `/api/` and from `/mcp`
+(JSON, text, images, downloads, the live stream, errors) has `Cache-Control:
+no-store`, so no browser or proxy keeps call arguments, logs or tokens. The OAuth pages have their own policy, with
 a nonce (see "Connecting over OAuth"). `scripts/dev/dashboard-smoke.sh` checks the headers and
 clicks through the page in headless Chrome, which must report no violation.
 
 The dashboard shows the **wall** (a live thumbnail per app, green/red,
 grouped into tabs) and, on click, the **detail view**: a bigger live thumbnail,
-fps / memory / custom graphs, custom image streams, the event list, and a
+fps / CPU / memory / custom graphs, custom image streams, the event list, and a
 severity-colored searchable log panel.
+
+**CPU %.** The health poll asks `tc_get_health` with `threads: true`, and
+`start` turns the CPU time in two consecutive replies (`cpuSeconds` for the
+process, `threadCpuSeconds` per thread) into two health values:
+`cpuPercent`, the whole process (100 = one busy core, so a multi-threaded app
+can read 300), and `cpuThreadMaxPercent`, the busiest thread among those in
+both replies (at most 100). The time between replies comes from the venue's
+monotonic clock; the first reply of a run, and one after the counter went
+backwards or the pid changed, gives nothing. No extra poll, and the raw
+per-thread list never leaves the venue machine (`cpuSeconds` itself is
+forwarded like the rest of the reply). The detail view shows `CPU 135 %` after
+the fps and a **CPU (%)** graph under the fps one: the process as the line, the
+busiest thread as a faint line, a guide at 100. On Windows `start` does not
+ask for `threads`, so there is no `cpuThreadMaxPercent` and no faint line:
+TrussC lists an app's threads there from a system-wide snapshot on the app's
+main thread, which measured 40-60 ms per call. Apps built with a TrussC whose
+`tc_get_health` does not report `cpuSeconds` send neither value and get
+neither. `anchorbolt cpu-selftest` (not in the help) checks the arithmetic.
 
 **Incident badges:** every app event (`restart` / `up` / `down` / `update` /
 `stop` / `alert`) lands in the detail view's event list; incidents
@@ -501,8 +527,13 @@ images older than the cutoff, hourly. Thumbnails get an extra thinning: the last
 24h is kept complete, older shots thin to one per hour. This is **independent of
 the venue-side `--log-keep`** — deletions never propagate in either
 direction, and the server typically keeps things *longer* than the venue machine (its
-whole reason to exist is after-the-fact investigation). All pruning is filename
-string math; no mtime, no parsing.
+whole reason to exist is after-the-fact investigation). All pruning of stored
+files is filename string math; no mtime, no parsing. `state/approvals.json`
+holds a status line per approval (who asked for which tool on which app, when,
+the decision, whether the call went well), never its arguments or result.
+Counted from the end of the approval window (`expires`), an approved entry's
+line goes after `--keep-days`, a denied or expired one's after 24 h whatever
+`--keep-days` says (so a client polling `get_approval` still reads the outcome).
 
 Every row is kept, but a daily JSONL file that lies wholly more than 24 h in the
 past (so not today's or yesterday's) is stored compressed as `<name>.jsonl.lz4`
@@ -1016,7 +1047,10 @@ humans (and AIs) at the dashboard. Roles: **viewer** (read-only), **operator**
 Live view needs operator or admin, because it comes with control.
 This class *does* have an open mode: with no operator registered the dashboard
 is open (the bootstrap path, so you can reach the settings page to mint the
-first admin). With any operator registered, the dashboard requires login.
+first admin). While it is open, serve answers only requests addressed to an IP
+address, `localhost`, the machine's own host name (also with `.local`) or the
+host of `--public-url`; any other `Host` gets `421` (venue endpoints under
+`/api/v/` are not affected). With any operator registered, the dashboard requires login.
 `serve --require-auth` removes the open mode: with no operator registered every
 call that needs a role is refused until one is created with
 `anchorbolt-server token operator new`. An `operators.json` that exists but cannot be
@@ -1546,9 +1580,10 @@ only if the app registered it).
 > tool console and remote control, pass through the server in plaintext,
 > protected in transit only by the connection's TLS (when it is reached over
 > HTTPS). The server holds them in memory only until they are delivered and
-> does not write them to its disk. The exception is a call queued for
-> approval: it is kept in `state/approvals.json` with its arguments and, once
-> approved, its result. Use only a server you trust.
+> does not write them to its disk. For a call queued for approval,
+> `state/approvals.json` keeps who asked for which tool on which app, when, and
+> the decision; its arguments and result stay in memory only, at most 24 h
+> after the request ended. Use only a server you trust.
 
 ### Connecting over OAuth
 
@@ -1650,7 +1685,8 @@ not execute directly: they queue for **human approval**. The call waits ~20 s
 for a decision — approvals often happen while someone is at the dashboard —
 then returns a pending ticket (`ap-xxxxxx`) that the AI polls with the
 read-only `get_approval` tool. Approved → the action executes inside serve and
-the result lands on the ticket; denied → `denied by <name>`; undecided past
+the result lands on the ticket (in memory, for 24 h; later only whether it ran
+ok); denied → `denied by <name>`; undecided past
 `--approval-ttl` (default 900 s) → expired. Read tools are never queued.
 
 Two ways to decide, both human-only — the `/mcp` surface deliberately has no
@@ -1658,7 +1694,13 @@ approve tool, so an AI cannot approve its own request:
 
 - **Dashboard:** an `approvals N` capsule appears in the header for operators
   whose scope covers the app; the panel lists pending entries with
-  Approve / Deny.
+  Approve / Deny. For a `call`, `GET /api/approvals` and the reply of `POST
+  /api/approvals/decide` include its `args` (as received) while serve still
+  holds them, only for whom may decide it: an operator or admin dashboard
+  session whose scope covers the app (anyone in open mode). Viewers and share
+  links get the entry without them; arguments over 16 KB are left out and
+  `argsBytes` gives their size. MCP replies (`get_approval`, the ticket) and
+  notifications never include them.
 - **Server machine:** `anchorbolt-server approvals list | approve [id] | deny [id]`.
   Ids accept unique prefixes (`approve 3f`); with exactly one pending entry the
   id can be omitted. CLI decisions are written one-file-per-decision under
@@ -1666,7 +1708,10 @@ approve tool, so an AI cannot approve its own request:
   never races serve's own `state/approvals.json` writes and execution — which needs
   the command channel — always happens inside serve.
 
-The queue lives in `state/approvals.json` and survives a serve restart. To find the
+The queue's status lines live in `state/approvals.json`; the arguments of a
+queued call do not, so a request still pending when serve restarts is marked
+expired ("by server restart") and the AI client has to ask again. An approved
+entry read after a restart answers how its call went, not its result. To find the
 data directory without `--data`, the CLI reads the **runtime pointer** serve
 writes at startup — `serve.json` (`dataDir`, `port`, `pid`) in the platform
 state dir (`~/.local/state/anchorbolt/` on Linux, `~/Library/Logs/anchorbolt/`
@@ -1858,6 +1903,63 @@ installed, who to call at the venue, which remote desktop tool it uses.
 
 ---
 
+## Scheduled hours
+
+Alerts if the app is offline during these hours. AnchorBolt does not start or
+stop it.
+
+- Per app: a time zone and, per weekday, one range or none. Stored with the
+  app's other settings in `config/apps.json` as `scheduledHours`:
+
+  ```json
+  {"tz": "Asia/Tokyo",
+   "week": {"mon": null, "tue": {"from": "09:05", "to": "19:30"}, "wed": {"from": "09:05", "to": "19:30"},
+            "thu": null, "fri": null, "sat": null, "sun": null}}
+  ```
+
+  `tz` is an IANA zone name the server can load. Times are `HH:MM` (two digits
+  each), wall-clock times in that zone: `from` 00:00 to 23:59, `to` 00:00 to
+  24:00; `from` is inclusive, `to` exclusive. `to` later than `from` ends the
+  same day, `to` earlier than `from` ends the next day at `to` (Monday 22:00
+  to 05:00 runs into Tuesday morning), and `to` equal to `from` is exactly 24
+  hours. `to` `00:00` is stored as `24:00`, the end of the start day. A range
+  belongs to the weekday it starts on; ranges of neighbouring days may touch
+  or overlap. A missing day is off. A week with every day off is valid (the
+  app is never expected to run).
+- Operator and up set it from a dashboard session, scope-checked like a
+  description: `POST /api/app/scheduled-hours {app, scheduledHours}`, with
+  `null` to clear it. 200 `ok`; 400 with a one-line reason (`unknown time
+  zone`, `mon to: invalid time "25:00" (HH:MM, 00:00 to 24:00)`, an unknown
+  key, ...);
+  403 for viewers and share links; 404 for an app out of scope or unknown.
+  The server stores it with all seven days. Every change is an app event
+  `hours`: `scheduled hours changed by <name>` / `scheduled hours cleared by
+  <name>`.
+- Every role reads it in `GET /api/apps`, per app: `scheduledHours` (absent
+  when unset), `hours` (`unset` / `in` / `out`), `hoursUntil` (when `in`: the
+  end of the range covering now, carried on through ranges that start by
+  then; absent when that carries on for a whole week, i.e. the hours never
+  end), `nextFrom` (when `out` and some day runs: the next start), both as
+  `{unix, day, time, today}` (`day` and `time` in the zone, `today` whether it
+  is still today there; a `24:00` end reads as the next day at `00:00`), and,
+  while the app is offline,
+  `offlineSince` (unix seconds of the last record) and `offlineCause`
+  (`stop` when a clean stop came at most 15 s before that, else `noStop`).
+  An offline app is an alert unless its hours are `out`.
+- The fleet MCP's `list_apps` gives `hours` (and `nextFrom` when `out`); MCP
+  cannot change them.
+- The hours change only how loud an offline is (see notifications).
+- DST: a range runs from its start's local date and wall-clock `from` to
+  the wall-clock `to` (on the next date when it crosses midnight). Both
+  become instants, and the in/out test compares the current instant with
+  them: a time that the change skips is the moment the clock jumps past it,
+  a time that happens twice is its first occurrence (a range ending at a
+  repeated 02:30 ends at the first one and does not open again). A stored
+  zone that the server cannot load at run time makes the app `unset`, with
+  one notice in the serve log (again after the next save).
+
+---
+
 ## Notifications
 
 One templated webhook engine delivers every outbound notification: each entry
@@ -1888,11 +1990,39 @@ events only the server can know**:
 - **`remote-desktop`** — a venue's remote desktop ID changed (see remote
   desktop links).
 - **`description`** — an operator changed an app's description.
+- **`hours`** — an operator changed an app's scheduled hours.
 - **`offline` / `online`** — no record newer than `--offline-after`
   (default 60 s) ago, and its recovery. A machine that dies can't report its
-  own death; only the server sees the silence. The watcher baselines on its
-  first pass, so a serve restart never re-announces long-gone apps, and a
-  resent backlog cannot cause an `online` (see alive time above).
+  own death; only the server sees the silence. The app registry
+  (`state/apps-health.json`) keeps, per app, whether it was offline and
+  whether that offline was notified (`offline`, `announced`), so a serve
+  restart neither re-announces long-gone apps nor forgets an `online` it
+  owes: an offline notified before a restart gets its `online` after it. An
+  app that was online when serve stopped gets `--offline-after` from serve
+  start to report (however long serve was down); only if it stays silent
+  that long is it a new offline. A registry from an older serve has no such
+  flags; there an app counts as offline when its last record was older than
+  `--offline-after` when the registry was last written, and its offline as
+  notified unless a clean stop came before it. An app missing from the
+  registry (lost or unreadable) but known from its thumbnails starts as an
+  offline that was not notified, until it first reports: notified on the
+  first pass when its hours are `in`, quiet otherwise, so a lost registry
+  does not page every app.
+  The grace counts from when serve starts listening. The wall follows the
+  same grace (`offline` in `/api/apps`, and with it `offlineSince` /
+  `offlineCause`): an app in its grace is not shown offline, and one that
+  stays silent turns red on the pass that notifies it; `ageSec` still gives
+  the real silence. An app restored as offline, or rebuilt from its
+  thumbnails, shows offline from the start until it reports. The
+  uptime-kuma beats stay plain silence: none for an app not heard since the
+  restart.
+
+  The one difference from earlier versions for an app without scheduled
+  hours: an app that was online when serve stopped and does not report
+  within `--offline-after` of serve listening again is notified as offline
+  after that grace. Earlier, a serve restart never notified for apps that
+  were already silent at start. A resent backlog
+  cannot cause an `online` (see alive time above).
 
 Events from the venue are notified when they happened within
 `--notify-within` (default 600 s); older ones arrive as one summary per
@@ -1917,6 +2047,42 @@ stop* turns the wall dot red but sends **no** webhook (the matching `online`
 on reboot is equally quiet). A silence with no stop on record is the scary
 kind, and that one notifies. So a nightly powered-down installation stays
 silent in your Slack, while a tripped breaker pages you.
+
+That is the rule for an app without scheduled hours. With them, the hours
+decide instead of the stop:
+
+- `in`: an offline is notified even after a clean stop
+  (`offline during scheduled hours (after a stop)`). A stop only says the
+  venue got to run its stop path, not that a person meant to stop the app: a
+  UPS that shuts the machine down on a power cut produces a clean stop.
+- `out`: an offline is not notified, with or without a stop.
+- An app that is offline and not yet notified when its hours begin is
+  notified then (`offline at the start of scheduled hours`), so a machine
+  nobody switched on in the morning is noticed. The same when the hours are
+  set so that an offline app is inside them, or when serve was down while
+  they began (`offline during scheduled hours`).
+- If the hours are cleared (or their zone stops loading) during an offline
+  that began outside them without a stop, it is notified as an app without
+  hours would have been (`(no stop received - unexpected)`).
+- `online` is notified only after a notified offline, also across a serve
+  restart.
+
+The trade-off, stated honestly: if a machine shuts down cleanly and then
+*fails to come back*, no webhook fires — the red dot on the wall is the only
+sign, unless the app has scheduled hours that begin while it is off. If you need a hard guarantee for "it must be up by 10:00", point an
+uptime-kuma monitor (scope `app:<id>`) at it — Kuma alerts on the absence of
+pushes on its own schedule, independent of this logic.
+
+uptime-kuma on the server requires a scope of exactly one `app:<id>` — it
+beats while that app's records stay fresh and its heartbeat does not say the
+app stopped responding, matching a venue-side kuma entry.
+Broader kuma scopes have no sound "healthy" semantics and are rejected at load
+with a warning.
+
+Every Notify-tab row has a **Test** button that fires the row *as edited*
+synchronously and reports the outcome (HTTP status or connection error), and
+the tab links `/help/notify` — short webhook walkthroughs for each service.
+Saving re-arms the notifier immediately; no restart needed.
 
 #### Shutdown, per platform
 
@@ -1985,23 +2151,6 @@ table). In the task's properties untick *Conditions →
 Stop if the computer switches to battery power* and *Start the task only if
 the computer is on AC power*, and *Settings → Stop the task if it runs longer
 than* (3 days).
-
-The trade-off, stated honestly: if a machine shuts down cleanly and then
-*fails to come back*, no webhook fires — the red dot on the wall is the only
-sign. If you need a hard guarantee for "it must be up by 10:00", point an
-uptime-kuma monitor (scope `app:<id>`) at it — Kuma alerts on the absence of
-pushes on its own schedule, independent of this logic.
-
-uptime-kuma on the server requires a scope of exactly one `app:<id>` — it
-beats while that app's records stay fresh and its heartbeat does not say the
-app stopped responding, matching a venue-side kuma entry.
-Broader kuma scopes have no sound "healthy" semantics and are rejected at load
-with a warning.
-
-Every Notify-tab row has a **Test** button that fires the row *as edited*
-synchronously and reports the outcome (HTTP status or connection error), and
-the tab links `/help/notify` — short webhook walkthroughs for each service.
-Saving re-arms the notifier immediately; no restart needed.
 
 ---
 

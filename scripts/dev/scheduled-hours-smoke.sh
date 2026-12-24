@@ -1,0 +1,549 @@
+#!/usr/bin/env bash
+# Scheduled hours smoke test (Linux): a fleet server (`anchorbolt-server
+# serve`) and a venue (`anchorbolt start`) with a tiny fake app, a local
+# webhook catcher as the notify sink. Checks:
+#   a. POST /api/app/scheduled-hours: viewer refused (403), operator out of
+#      scope (404), unknown app (404), session required (401), malformed
+#      bodies (400 with the reason), save and clear as events naming who,
+#      no event when nothing changed
+#   b. /api/apps for unset / in / out: hours, hoursUntil, nextFrom,
+#      scheduledHours (normalised, all seven days, to 00:00 stored as
+#      24:00); a range across midnight (yesterday's, still running) is
+#      saved, read back and "in"; list_apps carries hours
+#   c. notifications:
+#      c0 serve down longer than --offline-after while the venue keeps
+#         running -> nothing at all once serve is back, and /api/apps never
+#         shows the app offline
+#      c0b the venue gone while serve is down, never back -> shown offline
+#         only after the grace, on the pass that sends the notification;
+#         ageSec gives the real silence meanwhile
+#      c1 in hours, offline after a clean stop -> announced; online after it;
+#         offlineSince / offlineCause "stop" while offline
+#      c2 unset, after a clean stop -> quiet (today's rule), also when serve
+#         restarts and the venue comes back; hours set to "in" while that
+#         offline lasts -> announced then
+#      c3 unset, no stop -> announced with the old text
+#      c4 out of hours, no stop -> quiet (offlineCause "noStop"); hours
+#         cleared meanwhile -> announced with the unset text
+#      c5 out of hours, offline and back while out -> nothing at all
+#      c6 serve restarted meanwhile, then the hours begin (a minute boundary,
+#         real clock) -> "offline at the start of scheduled hours"
+#      c7 serve down while the hours begin -> announced after the restart
+#      c8 in hours, no stop -> announced; serve restarted -> not announced
+#         again; online after it (the flag is kept in the registry)
+#      c9 registry lost while serve was down and the venue gone: the app is
+#         rebuilt from its thumbnail; unset -> no offline, no online
+# "In" and "out" are built around the real clock, in an Etc/GMT zone where
+# it is about noon (far from a day change).
+#
+#   scripts/dev/scheduled-hours-smoke.sh <path to anchorbolt binary>
+#
+# Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
+# ports 18320-18324 (PORT, MCP_PORT, HOOK_PORT=<n> pick others). Needs
+# python3, curl, jq. Takes about eight minutes.
+set -u
+
+BIN=${1:-}
+if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+    echo "usage: $0 <path to anchorbolt binary>" >&2
+    exit 2
+fi
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+# The fleet server is its own project and binary: this repository's
+# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
+SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+if [ ! -x "$SBIN" ]; then
+    echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
+    exit 2
+fi
+for t in python3 curl jq; do
+    command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
+done
+export LC_ALL=C
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-hours.XXXXXX")
+T=$(cd "$T" && pwd)                   # the app and the venue need absolute paths
+export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
+# start looks for remote desktop tools under this (empty) root (a test hook),
+# so a remote desktop tool installed on this machine is never run.
+export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
+mkdir -p "$ANCHORBOLT_TEST_RD_ROOT" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
+DATA=$T/data
+VLOG=$T/venue-logs
+PORT=${PORT:-18320}
+MCP_PORT=${MCP_PORT:-$((PORT + 2))}   # the fake app's MCP port
+HOOK_PORT=${HOOK_PORT:-$((PORT + 4))} # notification catcher
+URL=http://127.0.0.1:$PORT
+OFFLINE_AFTER=5                       # serve --offline-after
+
+SERVE_PID=
+START_PID=
+HOOK_PID=
+FAILS=0
+RESULTS=()
+
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+result() {  # $1 = PASS/FAIL, $2 = text
+    RESULTS+=("$1 $2"); log "$1 $2"
+    [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    return 0
+}
+check() {  # $1 = text, rest = command
+    local what=$1; shift
+    if "$@"; then result PASS "$what"; else result FAIL "$what"; fi
+}
+
+app_pid() { cat "$T/app.pid" 2>/dev/null; }
+
+cleanup() {
+    [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
+    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
+    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
+    [ -n "$HOOK_PID" ] && kill -9 "$HOOK_PID" 2>/dev/null
+    wait 2>/dev/null
+    if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+for p in $PORT $MCP_PORT $HOOK_PORT; do
+    if curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$p/"; then
+        echo "port $p is in use" >&2; exit 2
+    fi
+done
+
+# The app: answers tc_get_health and tc_get_screenshot (a tiny fake JPEG,
+# so serve keeps thumbnails: c9 rebuilds the app from them).
+cat > "$T/app/smokeapp" <<'EOF'
+#!/usr/bin/env -S python3 -I
+import base64, http.server, json, os, time
+port = int(os.environ["TRUSSC_MCP_PORT"])
+open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
+t0 = time.time()
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        m, p = req.get("method"), req.get("params", {})
+        if m == "tools/list":
+            res = {"tools": [{"name": "tc_get_health"}, {"name": "tc_get_screenshot"}]}
+        elif p.get("name") == "tc_get_screenshot":
+            jpg = b"\xff\xd8" + ("shot %f" % time.time()).encode() + b"\xff\xd9"
+            res = {"content": [{"type": "image", "mimeType": "image/jpeg",
+                                "data": base64.b64encode(jpg).decode()},
+                               {"type": "text", "text": json.dumps({"width": 64, "height": 48})}]}
+        elif p.get("name") == "tc_get_health":
+            res = {"content": [{"type": "text", "text": json.dumps(
+                {"pid": os.getpid(), "fps": 60, "width": 640, "height": 480,
+                 "uptimeSec": time.time() - t0})}]}
+        else:
+            res = {"content": [{"type": "text", "text": "{}"}]}
+        body = json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": res}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+EOF
+chmod +x "$T/app/smokeapp"
+export APP_PIDFILE=$T/app.pid
+
+# Notification catcher: every webhook body, one per line.
+cat > "$T/hook.py" <<'EOF'
+import http.server, sys
+out = sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        b = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        with open(out, "ab") as f:
+            f.write(b.replace(b"\n", b" ") + b"\n")
+        self.send_response(200); self.end_headers()
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+EOF
+touch "$T/notify.jsonl"
+python3 -I "$T/hook.py" "$HOOK_PORT" "$T/notify.jsonl" &
+HOOK_PID=$!
+
+start_serve() {
+    "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --remote-desktop-links off \
+        --offline-after "$OFFLINE_AFTER" >> "$T/serve.log" 2>&1 &
+    SERVE_PID=$!
+    for _ in $(seq 50); do
+        curl -s -o /dev/null "$URL/" && return 0
+        sleep 0.2
+    done
+    echo "serve did not come up; see $T/serve.log" >&2
+    exit 1
+}
+stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
+# Restart serve and wait for the watcher's first pass (its log line: /api/apps
+# shows the restored state before it already). The app is offline whenever
+# this is called, so /api/apps shows it offline from the start.
+FIRST_PASS_RE='offline watcher: first pass done'
+restart_serve() {
+    local n; n=$(grep -c "$FIRST_PASS_RE" "$T/serve.log")
+    stop_serve
+    start_serve
+    login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
+    local ok=
+    for _ in $(seq 40); do
+        [ "$(grep -c "$FIRST_PASS_RE" "$T/serve.log")" -gt "$n" ] && { ok=1; break; }
+        sleep 0.5
+    done
+    [ -n "$ok" ] || log "restart_serve: the first watcher pass did not show up"
+    wait_app '.offline' || log "restart_serve: the app is not shown offline"
+}
+
+start_venue() {
+    "$BIN" start -p "$T/app/smokeapp" --server "$URL" --token "$TOKEN" \
+        --watchdog-timeout 3 --thumb-interval 2 --port "$MCP_PORT" --log-dir "$VLOG" >> "$T/start.log" 2>&1 &
+    START_PID=$!
+}
+stop_venue_clean() {   # SIGTERM: the venue sends its 'stop' event first
+    kill -TERM "$START_PID" 2>/dev/null
+    wait "$START_PID" 2>/dev/null
+    START_PID=
+    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
+    rm -f "$T/app.pid"
+}
+kill_venue_hard() {    # no stop event: a power cut as far as serve can tell
+    kill -9 "$START_PID" 2>/dev/null
+    wait "$START_PID" 2>/dev/null
+    START_PID=
+    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
+    rm -f "$T/app.pid"
+}
+
+login() {  # $1 = jar, $2 = operator token
+    curl -s -o /dev/null -c "$1" -X POST -H 'Content-Type: application/json' \
+        -d "{\"token\":\"$2\"}" "$URL/api/login"
+}
+post_hours() {  # $1 = jar, $2 = JSON body; prints the HTTP status, body in $T/post.out
+    curl -s -o "$T/post.out" -w '%{http_code}' -b "$1" -X POST -H 'Content-Type: application/json' \
+        -d "$2" "$URL/api/app/scheduled-hours"
+}
+set_hours() {  # $1 = scheduledHours JSON (or null), as operator opa
+    local c; c=$(post_hours "$JAR_OP" "$(jq -nc --argjson h "$1" '{app:"smoke",scheduledHours:$h}')")
+    [ "$c" = 200 ] || { log "set_hours: HTTP $c $(cat "$T/post.out")"; return 1; }
+}
+app_json() { curl -s -b "$JAR_VW" "$URL/api/apps" | jq -c '.[] | select(.id=="smoke")'; }
+wait_app() {  # $1 = jq condition over the app; up to 40 s
+    for _ in $(seq 80); do
+        [ "$(app_json | jq -r "$1" 2>/dev/null)" = true ] && return 0
+        sleep 0.5
+    done
+    return 1
+}
+notified() { grep -cE "$1" "$T/notify.jsonl"; }   # $1 = regex over the notify lines
+wait_notified() {  # $1 = regex, $2 = seconds
+    for _ in $(seq $(($2 * 2))); do
+        [ "$(notified "$1")" -gt 0 ] && return 0
+        sleep 0.5
+    done
+    return 1
+}
+OFF_RE='"event":"offline"'
+ON_RE='"event":"online"'
+
+# A zone where it is about noon now: Etc/GMT-N is UTC+N.
+H=$(date -u +%H); H=$((10#$H)); OFF=$((12 - H)); [ $OFF -gt 12 ] && OFF=$((OFF - 24))
+if [ $OFF = 0 ]; then ZONE=Etc/GMT; elif [ $OFF -gt 0 ]; then ZONE=Etc/GMT-$OFF; else ZONE=Etc/GMT+$((-OFF)); fi
+TODAY=$(TZ=$ZONE date +%a | tr 'A-Z' 'a-z')
+TOMORROW=$(TZ=$ZONE date -d tomorrow +%a | tr 'A-Z' 'a-z')
+YESTERDAY=$(TZ=$ZONE date -d yesterday +%a | tr 'A-Z' 'a-z')
+TOMORROW0=$(TZ=$ZONE date -d 'tomorrow 00:00' +%s)
+IN=$(jq -nc --arg z "$ZONE" --arg d "$TODAY" '{tz:$z, week:{($d):{from:"00:00",to:"24:00"}}}')
+OUT=$(jq -nc --arg z "$ZONE" --arg d "$TOMORROW" '{tz:$z, week:{($d):{from:"00:00",to:"24:00"}}}')
+
+# ---------------------------------------------------------------------------
+log "temp dir $T, serve port $PORT, zone $ZONE (today $TODAY, local $(TZ=$ZONE date +%H:%M))"
+TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+"$SBIN" token agent new other --data "$DATA" > /dev/null
+"$SBIN" token operator new keeper --role admin --data "$DATA" > /dev/null
+OP=$("$SBIN" token operator new opa --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+VW=$("$SBIN" token operator new vw --role viewer --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+SC=$("$SBIN" token operator new narrow --role operator --scope app:other --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+[ -n "$TOKEN" ] && [ -n "$OP" ] && [ -n "$VW" ] && [ -n "$SC" ] || { echo "token minting failed" >&2; exit 1; }
+echo '[{"url": "http://127.0.0.1:'$HOOK_PORT'/hook"}]' > "$DATA/sinks.json"
+JAR_OP=$T/jar-op JAR_VW=$T/jar-vw JAR_SC=$T/jar-sc
+start_serve
+login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"; login "$JAR_SC" "$SC"
+start_venue
+wait_app '.reported and (.offline | not)' || { echo "the venue did not report; see $T/start.log" >&2; exit 1; }
+
+log "a. saving: roles, scope, validation, events"
+BODY_IN=$(jq -nc --argjson h "$IN" '{app:"smoke",scheduledHours:$h}')
+check "a. viewer -> 403" [ "$(post_hours "$JAR_VW" "$BODY_IN")" = 403 ]
+check "a. operator out of scope -> 404" [ "$(post_hours "$JAR_SC" "$BODY_IN")" = 404 ]
+check "a. unknown app -> 404" \
+    [ "$(post_hours "$JAR_OP" "$(jq -nc --argjson h "$IN" '{app:"nosuch",scheduledHours:$h}')")" = 404 ]
+check "a. operator token in the cookie by hand (no session) -> 401" \
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: abtoken=$OP" -X POST -H 'Content-Type: application/json' -d "$BODY_IN" "$URL/api/app/scheduled-hours")" = 401 ]
+bad() {  # $1 = text, $2 = scheduledHours JSON, $3 = expected reply text ("" = any)
+    local c; c=$(post_hours "$JAR_OP" "$(jq -nc --argjson h "$2" '{app:"smoke",scheduledHours:$h}')")
+    if [ "$c" = 400 ] && { [ -z "$3" ] || [ "$(cat "$T/post.out")" = "$3" ]; }; then
+        result PASS "a. $1 -> 400 ($(cat "$T/post.out"))"
+    else
+        result FAIL "a. $1 -> $c $(cat "$T/post.out")"
+    fi
+}
+bad "unknown time zone" '{"tz":"Nowhere/City","week":{}}' "unknown time zone"
+bad "from 24:00" '{"tz":"UTC","week":{"mon":{"from":"24:00","to":"02:00"}}}' ""
+bad "to 25:00" '{"tz":"UTC","week":{"mon":{"from":"09:00","to":"25:00"}}}' 'mon to: invalid time "25:00" (HH:MM, 00:00 to 24:00)'
+bad "from 9:05" '{"tz":"UTC","week":{"mon":{"from":"9:05","to":"10:00"}}}' ""
+bad "unknown key" '{"tz":"UTC","week":{},"closed":[]}' ""
+bad "unknown day key" '{"tz":"UTC","week":{"monday":null}}' ""
+bad "unknown key in a day" '{"tz":"UTC","week":{"mon":{"from":"09:00","to":"10:00","x":1}}}' ""
+check "a. no scheduledHours key -> 400" [ "$(post_hours "$JAR_OP" '{"app":"smoke"}')" = 400 ]
+events() { curl -s -b "$JAR_OP" "$URL/api/alert/smoke" | jq -c "[.alerts[] | select(.event == \"hours\") | .text]"; }
+check "a. nothing saved, no event yet" [ "$(events)" = '[]' ]
+check "a. operator saves -> 200" set_hours "$IN"
+set_hours "$IN"     # the same again: no event
+check "a. one event naming who (none for an unchanged save)" [ "$(events)" = '["scheduled hours changed by opa"]' ]
+check "a. stored normalised in config/apps.json" \
+    [ "$(jq -c '.smoke.scheduledHours.week | keys | length' "$DATA/config/apps.json")" = 7 ]
+check "a. null clears -> event" eval 'set_hours null && [ "$(events)" = "[\"scheduled hours changed by opa\",\"scheduled hours cleared by opa\"]" ]'
+
+log "b. /api/apps fields"
+A=$(app_json)
+check "b. unset: hours unset, no scheduledHours / hoursUntil / nextFrom / offline fields" \
+    [ "$(jq -c '[.hours, has("scheduledHours"), has("hoursUntil"), has("nextFrom"), has("offlineSince"), has("offlineCause")]' <<<"$A")" = '["unset",false,false,false,false,false]' ]
+set_hours "$IN"
+A=$(app_json)
+check "b. in: hours in until tomorrow 00:00, all seven days stored" \
+    [ "$(jq -c --arg d "$TODAY" '[.hours, .hoursUntil, has("nextFrom"), (.scheduledHours.week | length), .scheduledHours.week[$d].to, .scheduledHours.tz]' <<<"$A")" = "[\"in\",{\"day\":\"$TOMORROW\",\"time\":\"00:00\",\"today\":false,\"unix\":$TOMORROW0},false,7,\"24:00\",\"$ZONE\"]" ]
+set_hours "$(jq -nc --arg z "$ZONE" --arg d "$TODAY" '{tz:$z, week:{($d):{from:"00:00",to:"00:00"}}}')"
+check "b. to 00:00 is stored as 24:00" \
+    [ "$(app_json | jq -c --arg d "$TODAY" '.scheduledHours.week[$d]')" = '{"from":"00:00","to":"24:00"}' ]
+# Across midnight: yesterday 23:00 until two hours from now (today).
+TO=$(printf '%02d:00' $(( 10#$(TZ=$ZONE date +%H) + 2 )))
+TO_UNIX=$(TZ=$ZONE date -d "today $TO" +%s)
+set_hours "$(jq -nc --arg z "$ZONE" --arg d "$YESTERDAY" --arg t "$TO" '{tz:$z, week:{($d):{from:"23:00",to:$t}}}')"
+A=$(app_json)
+check "b. across midnight: saved, read back, in until today $TO (yesterday's range)" \
+    [ "$(jq -c --arg d "$YESTERDAY" '[.scheduledHours.week[$d], .hours, .hoursUntil]' <<<"$A")" = "[{\"from\":\"23:00\",\"to\":\"$TO\"},\"in\",{\"day\":\"$TODAY\",\"time\":\"$TO\",\"today\":true,\"unix\":$TO_UNIX}]" ]
+set_hours "$OUT"
+A=$(app_json)
+check "b. out: nextFrom is tomorrow 00:00 (unix, day, time, today=false)" \
+    [ "$(jq -c '[.hours, has("hoursUntil"), .nextFrom]' <<<"$A")" = "[\"out\",false,{\"day\":\"$TOMORROW\",\"time\":\"00:00\",\"today\":false,\"unix\":$TOMORROW0}]" ]
+set_hours "$(jq -nc --arg z "$ZONE" '{tz:$z, week:{}}')"
+check "b. a week with every day null: out, no nextFrom" \
+    [ "$(app_json | jq -c '[.hours, has("nextFrom")]')" = '["out",false]' ]
+ML=$(curl -s -H "Authorization: Bearer $OP" -X POST -H 'Content-Type: application/json' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_apps","arguments":{}}}' "$URL/mcp" |
+     jq -r '.result.content[0].text' | jq -c '.[] | select(.id=="smoke") | .hours')
+check "b. list_apps carries hours" [ "$ML" = '"out"' ]
+
+log "c0. serve down longer than --offline-after while the venue runs: nothing"
+set_hours "$IN"
+: > "$T/notify.jsonl"
+stop_serve
+sleep $((OFFLINE_AFTER * 2))
+start_serve
+login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
+# Poll from right after the start until a watcher pass after the grace (12 s):
+# never shown offline. (The venue usually reports before the first poll; c0b
+# checks that ageSec gives the real silence meanwhile.)
+SHOWN=; MAXAGE=0
+END=$(( $(date +%s) + 12 ))
+while [ "$(date +%s)" -lt "$END" ]; do
+    A=$(app_json)
+    SHOWN="$SHOWN$(jq -r 'if .offline then 1 else 0 end' <<<"$A")"
+    MAXAGE=$(jq -r --argjson m "$MAXAGE" '[.ageSec, $m] | max | floor' <<<"$A")
+    sleep 0.3
+done
+log "  c0: offline per poll $SHOWN, largest ageSec $MAXAGE"
+check "c0. /api/apps never shows the app offline after the restart" [ "${SHOWN//0/}" = "" ]
+check "c0. no notification at all, app online" \
+    eval '[ "$(notified "$OFF_RE|$ON_RE")" = 0 ] && [ "$(app_json | jq -r .offline)" = false ]'
+
+log "c0b. venue gone while serve is down: shown offline after the grace, with the notification"
+: > "$T/notify.jsonl"
+stop_serve
+kill_venue_hard
+sleep $((OFFLINE_AFTER * 2))
+T0=$(date +%s%3N)
+start_serve
+login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
+# Times (ms since the start) when /api/apps first shows it offline and when the
+# notification first is there; polled every 0.3 s for up to 25 s.
+T_SHOWN=; T_NOTE=; FIRSTAGE=
+END=$(( $(date +%s) + 25 ))
+while [ "$(date +%s)" -lt "$END" ] && { [ -z "$T_SHOWN" ] || [ -z "$T_NOTE" ]; }; do
+    A=$(app_json)
+    NOTE=$(notified "$OFF_RE")
+    EL=$(( $(date +%s%3N) - T0 ))
+    [ -n "$FIRSTAGE" ] || FIRSTAGE=$(jq -r '.ageSec | floor' <<<"$A")
+    [ -z "$T_SHOWN" ] && [ "$(jq -r .offline <<<"$A")" = true ] && T_SHOWN=$EL
+    [ -z "$T_NOTE" ] && [ "$NOTE" -gt 0 ] && T_NOTE=$EL
+    sleep 0.3
+done
+log "  c0b: ageSec at the first poll $FIRSTAGE, shown offline at +${T_SHOWN:-never} ms, notified at +${T_NOTE:-never} ms"
+check "c0b. not shown offline during the grace (first poll: ageSec $FIRSTAGE, not offline yet)" \
+    eval '[ -n "$T_SHOWN" ] && [ "$T_SHOWN" -ge $((OFFLINE_AFTER * 1000)) ] && [ "$FIRSTAGE" -gt "$OFFLINE_AFTER" ]'
+check "c0b. offline notification after the grace" \
+    eval '[ -n "$T_NOTE" ] && grep -qE "$OFF_RE.*offline during scheduled hours \\(no stop received\\)" "$T/notify.jsonl"'
+check "c0b. shown offline on the same watcher pass as the notification (within 2 s)" \
+    eval '[ -n "$T_SHOWN" ] && [ -n "$T_NOTE" ] && [ $(( T_SHOWN - T_NOTE )) -lt 2000 ] && [ $(( T_NOTE - T_SHOWN )) -lt 2000 ]'
+start_venue
+wait_notified "$ON_RE" 40 || log "c0b: no online notification after the venue came back"
+
+log "c1. in hours, offline after a clean stop: announced"
+set_hours "$IN"
+: > "$T/notify.jsonl"
+stop_venue_clean
+check "c1. offline notification: during scheduled hours (after a stop)" \
+    wait_notified "$OFF_RE.*offline during scheduled hours \\(after a stop\\)" 40
+A=$(app_json)
+NOW=$(date +%s)
+check "c1. /api/apps: offline, offlineCause stop, offlineSince a few seconds back" \
+    [ "$(jq -c --argjson n "$NOW" '[.offline, .offlineCause, (.offlineSince > $n - 60 and .offlineSince <= $n)]' <<<"$A")" = '[true,"stop",true]' ]
+start_venue
+check "c1. online notification after the announced offline" wait_notified "$ON_RE" 40
+
+log "c2. unset, offline after a clean stop: quiet, also across a serve restart; then set to in: announced"
+set_hours null
+wait_app '.offline | not'
+: > "$T/notify.jsonl"
+stop_venue_clean
+wait_app '.offline'
+check "c2. no notification (unset + clean stop)" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
+check "c2. logged as quiet" grep -q "smoke offline after a clean stop; not notifying" "$T/serve.log"
+restart_serve
+start_venue
+wait_app '.offline | not'       # the watcher saw it come back
+sleep 2
+check "c2. serve restarted, venue back: no notification at all" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
+check "c2. its return logged as quiet" \
+    grep -q "smoke online again after an offline that was not announced; not notifying" "$T/serve.log"
+stop_venue_clean
+wait_app '.offline'
+set_hours "$IN"
+check "c2. hours set to in while offline -> announced on the next pass" \
+    wait_notified "$OFF_RE.*offline during scheduled hours: nothing heard" 25
+start_venue
+check "c2. online notification after it" wait_notified "$ON_RE" 40
+
+log "c3. unset, offline without a stop: announced as before"
+set_hours null
+wait_app '.offline | not'
+: > "$T/notify.jsonl"
+kill_venue_hard
+check "c3. offline notification with the old text" \
+    wait_notified "$OFF_RE.*nothing heard from the venue for ${OFFLINE_AFTER}s \\(no stop received - unexpected\\)" 40
+start_venue
+check "c3. online notification" wait_notified "$ON_RE" 40
+
+log "c4. out of hours: offline without a stop is quiet; clearing the hours announces it"
+set_hours "$OUT"
+wait_app '.offline | not'
+: > "$T/notify.jsonl"
+kill_venue_hard
+wait_app '.offline'
+check "c4. no notification (out of hours)" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
+check "c4. /api/apps: offlineCause noStop, hours out" \
+    [ "$(app_json | jq -c '[.offline, .offlineCause, .hours]')" = '[true,"noStop","out"]' ]
+set_hours null
+check "c4. hours cleared -> announced with the unset text" \
+    wait_notified "$OFF_RE.*nothing heard from the venue for [0-9]+s \\(no stop received - unexpected\\)" 25
+start_venue
+check "c4. online notification after it" wait_notified "$ON_RE" 40
+
+log "c5. out of hours: offline and back while still out -> nothing"
+set_hours "$OUT"
+wait_app '.offline | not'
+: > "$T/notify.jsonl"
+kill_venue_hard
+wait_app '.offline'
+start_venue
+wait_app '.offline | not'
+sleep 2
+check "c5. no notification at all" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
+
+# Hours today from the minute after next until 24:00 (in the zone).
+hours_from_soon() {
+    START_AT=$(( ($(date +%s) / 60 + 2) * 60 ))
+    FROM=$(TZ=$ZONE date -d "@$START_AT" +%H:%M)
+    set_hours "$(jq -nc --arg z "$ZONE" --arg d "$TODAY" --arg f "$FROM" '{tz:$z, week:{($d):{from:$f,to:"24:00"}}}')"
+}
+
+log "c6. out of hours, offline without a stop; serve restart; then the hours begin"
+: > "$T/notify.jsonl"
+kill_venue_hard
+wait_app '.offline'
+restart_serve
+hours_from_soon
+check "c6. before the start: out, nextFrom today at $FROM" \
+    [ "$(app_json | jq -c '[.hours, .nextFrom.time, .nextFrom.today, .nextFrom.unix]')" = "[\"out\",\"$FROM\",true,$START_AT]" ]
+log "  waiting for $FROM ($(( START_AT - $(date +%s) )) s)"
+while [ "$(date +%s)" -lt "$START_AT" ]; do
+    [ "$(notified "$OFF_RE")" = 0 ] || break
+    sleep 1
+done
+check "c6. nothing announced before the start" [ "$(notified "$OFF_RE")" = 0 ]
+check "c6. offline at the start of scheduled hours -> announced" \
+    wait_notified "$OFF_RE.*offline at the start of scheduled hours: nothing heard from the venue for" 25
+check "c6. /api/apps: in until tomorrow 00:00" \
+    [ "$(app_json | jq -c '[.hours, .hoursUntil.time, .hoursUntil.today]')" = '["in","00:00",false]' ]
+start_venue
+check "c6. online notification after it" wait_notified "$ON_RE" 40
+
+log "c7. serve down while the hours begin: announced after the restart"
+set_hours "$OUT"
+wait_app '.offline | not'
+: > "$T/notify.jsonl"
+kill_venue_hard
+wait_app '.offline'
+hours_from_soon
+stop_serve
+log "  serve down until after $FROM ($(( START_AT - $(date +%s) )) s)"
+while [ "$(date +%s)" -le "$START_AT" ]; do sleep 1; done
+start_serve
+login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
+check "c7. announced on the first pass after the restart" \
+    wait_notified "$OFF_RE.*offline during scheduled hours: nothing heard from the venue for" 15
+start_venue
+check "c7. online notification after it" wait_notified "$ON_RE" 40
+
+log "c8. in hours, offline without a stop: announced once, not again after a serve restart"
+set_hours "$IN"
+wait_app '.offline | not'
+: > "$T/notify.jsonl"
+kill_venue_hard
+check "c8. offline notification: during scheduled hours (no stop received)" \
+    wait_notified "$OFF_RE.*offline during scheduled hours \\(no stop received\\)" 40
+restart_serve
+sleep 11            # one more watcher pass after the first one
+check "c8. not announced again after the restart" [ "$(notified "$OFF_RE")" = 1 ]
+start_venue
+check "c8. online notification after it (the flag survived the restart)" wait_notified "$ON_RE" 40
+
+log "c9. registry lost while serve is down (venue gone too): no page, no online"
+set_hours null
+wait_app '.offline | not'
+sleep 3             # a thumbnail on disk for the rebuild
+: > "$T/notify.jsonl"
+stop_serve
+kill_venue_hard     # serve never hears a stop
+rm -f "$DATA/state/apps-health.json"
+start_serve
+login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
+check "c9. rebuilt from its thumbnail: reported, offline" wait_app '.reported and .offline'
+sleep 11            # a watcher pass after the first one
+check "c9. no notification (unset, unknown start)" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
+start_venue
+wait_app '.offline | not'
+sleep 2
+check "c9. venue back: no online either" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
+
+echo
+echo "notifications of the last scenario:"; sed 's/^/  /' "$T/notify.jsonl"
+echo
+for r in "${RESULTS[@]}"; do echo "$r"; done
+if [ $FAILS -gt 0 ]; then
+    echo "FAILED: $FAILS check(s); serve log: $T/serve.log (KEEP=1 keeps the temp dir)"
+    exit 1
+fi
+echo "all ${#RESULTS[@]} checks passed"

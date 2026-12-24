@@ -9,12 +9,17 @@
 # old events summarized instead of sent one by one). Then the wire itself
 # (docs/PROTOCOL.md) by hand: proto 0 at this version only, JSON errors,
 # malformed frames, JSON records and images mixed in one request, a record
-# kind the server does not know, and a venue against a server without /api/v.
+# kind the server does not know, and a venue against a server without /api/v;
+# thumbnail timing in /api/apps (thumbAgeSec, thumbEverySec) and
+# Cache-Control: no-store on API replies. Also: a second serve on the same
+# port refuses to start. Last, the Host names serve answers without a login,
+# and that an operator turns that check off.
 #
 #   scripts/dev/records-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# ports >= 18000. Needs python3, curl, jq. Takes about five minutes.
+# ports >= 18000 (PORT, MCP_PORT, HOOK_PORT, DEAD_PORT, LIMIT_PORT=<n> pick
+# them). Needs python3, curl, jq. Takes about five minutes.
 set -u
 
 BIN=${1:-}
@@ -51,15 +56,16 @@ mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
 VLOG=$T/venue-logs
-PORT=$((18000 + RANDOM % 1000 * 2))
-MCP_PORT=$((PORT + 2000))
-HOOK_PORT=$((PORT + 4000))            # notification catcher
-DEAD_PORT=$((PORT + 6000))            # nothing listens here
-LIMIT_PORT=$((PORT + 8000))           # a proxy with a 1 MiB body limit (j)
+PORT=${PORT:-$((18000 + RANDOM % 1000 * 2))}
+MCP_PORT=${MCP_PORT:-$((PORT + 2000))}         # the app's; the second venue's app takes MCP_PORT + 1
+HOOK_PORT=${HOOK_PORT:-$((PORT + 4000))}       # notification catcher
+DEAD_PORT=${DEAD_PORT:-$((PORT + 6000))}       # nothing listens here
+LIMIT_PORT=${LIMIT_PORT:-$((PORT + 8000))}     # a proxy with a 1 MiB body limit (j)
 URL=http://127.0.0.1:$PORT
 NOTIFY_WITHIN=20                      # serve --notify-within for this test
 
 SERVE_PID=
+SERVE2_PID=
 START_PID=
 HOOK_PID=
 STUB_PID=
@@ -80,6 +86,7 @@ cleanup() {
     [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
     local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
     [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
+    [ -n "$SERVE2_PID" ] && kill -9 "$SERVE2_PID" 2>/dev/null
     [ -n "$HOOK_PID" ] && kill -9 "$HOOK_PID" 2>/dev/null
     [ -n "$STUB_PID" ] && kill -9 "$STUB_PID" 2>/dev/null
     [ -n "$LIMIT_PID" ] && kill -9 "$LIMIT_PID" 2>/dev/null
@@ -291,6 +298,30 @@ CTOKEN=$("$SBIN" token agent new capapp --data "$DATA" | grep -o 'tc-[0-9a-f]*' 
 # Fleet-wide notifications (serve moves this to config/notify.json).
 echo '[{"url": "http://127.0.0.1:'$HOOK_PORT'/hook"}]' > "$DATA/sinks.json"
 start_serve
+
+# A second serve on the same port must refuse to start, not listen beside the
+# first and take half its requests. (A serve stopped and started again at
+# once on the same port, over TIME_WAIT leftovers, is c. and e. below.)
+log "0. a second serve on the same port is refused"
+"$SBIN" serve --data "$T/data-second" --port "$PORT" --bind 127.0.0.1 --remote-desktop-links off \
+    > "$T/serve2.log" 2>&1 &
+SERVE2_PID=$!
+for _ in $(seq 50); do kill -0 "$SERVE2_PID" 2>/dev/null || break; sleep 0.1; done
+if kill -0 "$SERVE2_PID" 2>/dev/null; then
+    kill -9 "$SERVE2_PID"; wait "$SERVE2_PID" 2>/dev/null; RC2="still running after 5 s"
+else
+    wait "$SERVE2_PID"; RC2=$?
+fi
+SERVE2_PID=
+grep -h 'already listening' "$T/serve2.log" | sed 's/^/  second serve: /'
+UP=$(curl -s -o /dev/null -w '%{http_code}' "$URL/")
+if [[ "$RC2" =~ ^[1-9][0-9]*$ ]] && grep -q "already listening on 127.0.0.1:$PORT" "$T/serve2.log" \
+        && [ "$UP" = 200 ] && kill -0 "$SERVE_PID" 2>/dev/null; then
+    result PASS "0. second serve on port $PORT exits $RC2 with the message; the first still answers"
+else
+    result FAIL "0. second serve: exit $RC2, first serve HTTP $UP (see $T/serve2.log)"
+fi
+
 start_venue
 
 log "a. baseline (20 s)"
@@ -576,6 +607,51 @@ expect "mixed: the dashboard has both images" \
 expect "mixed: GET /api/image serves cam2" \
     "$(curl -s "$URL/api/image/skew/cam2" -o "$T/got.jpg" -w '%{http_code}'; echo " $(same "$T/m-cam2.jpg" "$T/got.jpg")")" '^200 same$'
 
+# Thumbnail timing in /api/apps (app "pace", by hand, sentAt = at so the
+# server's own arrival time counts): thumbAgeSec after the first thumbnail,
+# thumbEverySec once two arrived; a duplicate frame (not stored again)
+# resets the age all the same.
+PTOKEN=$("$SBIN" token agent new pace --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+post_thumb() {  # $1 = seq, $2 = JPEG file
+    local now=$(($(date +%s%N) / 1000000))
+    python3 -I "$WIRE" frames "$T/p.bin" '{"proto":0,"version":"'$VER'","spool":"pacetest","from":1,"sentAt":'$now'}' \
+        '{"seq":'$1',"at":'$now',"kind":"thumb"}' "@$2"
+    curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/v/pace/records" -H "Authorization: Bearer $PTOKEN" \
+        -H "Content-Type: $FRAMES" --data-binary @"$T/p.bin"
+}
+pace() { curl -s "$URL/api/apps" | jq -c '.[] | select(.id == "pace") | {thumbAgeSec, thumbEverySec, thumbSeq}'; }
+printf '\xff\xd8pace one\xff\xd9' > "$T/p1.jpg"
+printf '\xff\xd8pace two\xff\xd9' > "$T/p2.jpg"
+expect "thumb timing: first thumbnail" "$(post_thumb 1 "$T/p1.jpg")" '^200$'
+P=$(pace)
+expect "thumb timing: age after one thumbnail, no interval yet" "$P" '^\{"thumbAgeSec":0(\.[0-9]+)?,"thumbEverySec":null,"thumbSeq":1\}$'
+sleep 1
+post_thumb 2 "$T/p2.jpg" > /dev/null
+P=$(pace)
+expect "thumb timing: the interval after two (about 1 s)" "$P" '"thumbEverySec":1\.[0-9]+'
+sleep 2
+P=$(pace)
+expect "thumb timing: the age grows (2 s or more)" "$P" '"thumbAgeSec":[2-9]\.[0-9]+'
+NTH=$(ls "$DATA"/apps/pace/thumbs | wc -l)
+post_thumb 3 "$T/p2.jpg" > /dev/null
+P=$(pace)
+expect "thumb timing: a duplicate frame resets the age, the picture stays (seq 2)" "$P" \
+    '^\{"thumbAgeSec":0(\.[0-9]+)?,"thumbEverySec":[12]\.[0-9]+,"thumbSeq":2\}$'
+expect "thumb timing: the duplicate is not stored again" "$(ls "$DATA"/apps/pace/thumbs | wc -l)" "^$NTH\$"
+expect "thumb timing: named images do not count" \
+    "$(curl -s "$URL/api/apps" | jq -c '.[] | select(.id == "skew") | [has("thumbAgeSec"), has("thumbEverySec")]')" \
+    '^\[true,false\]$'
+
+# Cache-Control: no-store on API replies, errors included; the dashboard
+# page keeps no-cache.
+cc() { curl -s -o /dev/null -D - "$@" | tr -d '\r' | grep -i '^cache-control:' | cut -d' ' -f2-; }
+expect "Cache-Control on /api/apps" "$(cc "$URL/api/apps")" '^no-store$'
+expect "Cache-Control on a 404 under /api/" "$(cc "$URL/api/nothing-here")" '^no-store$'
+expect "Cache-Control on a venue error (401)" "$(cc -X POST "$URL/api/v/skew/records" -H "Authorization: Bearer tc-nope" \
+    -H "Content-Type: $FRAMES" --data-binary @"$T/p.bin")" '^no-store$'
+expect "Cache-Control on a thumbnail" "$(cc "$URL/api/thumb/pace")" '^no-store$'
+expect "Cache-Control on the dashboard page (unchanged)" "$(cc "$URL/")" '^no-cache$'
+
 # Limits: an image over 4 MiB is refused by seq (settled); more than 500
 # records in one request is too_large.
 head -c $((4 * 1024 * 1024 + 1)) /dev/zero > "$T/huge.jpg"
@@ -840,6 +916,43 @@ rm -f "$T/bigshot" "$T/limit"
 kill $LIMIT_PID; wait $LIMIT_PID 2>/dev/null; LIMIT_PID=
 [ $FF -eq 0 ] && result PASS "l. a lowered proxy limit: the measure is taken again, the big record held" \
               || result FAIL "l. a lowered proxy limit: the measure is taken again, the big record held ($FF)"
+
+log "m. without a login serve answers only to its own names; venue endpoints and a server with operators are not affected"
+FF=0
+# $1 = Host header ("" = curl's own), rest = curl arguments; the status.
+st() { local h=$1; shift; curl -s -o /dev/null -w '%{http_code}' ${h:+-H "Host: $h"} "$@"; }
+MCP_INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+mcp() { st "$1" -X POST "$URL/mcp" -H 'Content-Type: application/json' -d "$MCP_INIT"; }
+for h in "" "localhost:$PORT" "LOCALHOST" "[::1]:$PORT" "$(hostname)"; do
+    expect "open, Host '${h:-127.0.0.1:$PORT}': / /api/apps /mcp" \
+        "$(st "$h" "$URL/") $(st "$h" "$URL/api/apps") $(mcp "$h")" '^200 200 200$'
+done
+for h in other.example "localhost.example.com:$PORT" "127.0.0.1.example.com" "2130706433"; do
+    expect "open, Host '$h': / /api/apps /mcp refused" \
+        "$(st "$h" "$URL/") $(st "$h" "$URL/api/apps") $(mcp "$h")" '^421 421 421$'
+done
+R=$(curl -s -D - -H 'Host: other.example' "$URL/api/apps" | tr -d '\r')
+echo "$R" | sed -n '/^$/,$p' | sed '/^$/d; s/^/  reply: /'
+expect "the refusal is plain text with the common headers" \
+    "$(echo "$R" | grep -ci -e '^content-type: text/plain' -e '^cache-control: no-store' \
+        -e '^content-security-policy: default-src' -e '^connection: close')" '^4$'
+expect "the refusal names the ways in" "$R" 'IP address, localhost or this machine.s name.*--public-url <url>'
+desc() { st "$1" -X POST "$URL/api/app/description" -H 'Content-Type: application/json' \
+    -d '{"app":"skew","text":"'"$2"'"}'; }
+skew_desc() { curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "skew") | .description'; }
+expect "open, a description saved through 127.0.0.1" "$(desc "" "saved by address") $(skew_desc)" '^200 saved by address$'
+expect "open, the same save with Host 'other.example' is refused, nothing changes" \
+    "$(desc other.example "saved by name") $(skew_desc)" '^421 saved by address$'
+expect "a refused name is logged once" \
+    "$(grep -c "refused requests for Host 'other.example'" "$T/serve.log")" '^1$'
+expect "venue whoami with another Host is answered" \
+    "$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/whoami" -H 'Host: other.example' \
+        -H "Authorization: Bearer $STOKEN" -H 'Content-Type: application/json' \
+        -d '{"proto":0,"version":"'$VER'"}')" '"ok":true.* 200$'
+"$SBIN" token operator new hostcheck --role viewer --data "$DATA" > /dev/null
+expect "with an operator, another Host gets the login's 401 (/ is the page: 200)" \
+    "$(st other.example "$URL/") $(st other.example "$URL/api/apps") $(mcp other.example)" '^200 401 401$'
+[ $FF -eq 0 ] && result PASS "m. Host names without a login" || result FAIL "m. Host names without a login ($FF)"
 
 echo
 echo "summary:"

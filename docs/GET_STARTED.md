@@ -84,8 +84,10 @@ later.
 
 Open **http://localhost:54722/** — your app appears on the wall with a live
 thumbnail, pushing a heartbeat, a thumbnail every 30s, and its logs. Click a
-card for the **detail view**: a bigger thumbnail, fps / memory graphs, the
-event history, and a searchable log panel.
+card for the **detail view**: a bigger thumbnail, fps / CPU / memory graphs, the
+event history, and a searchable log panel. CPU % (100 = one busy core, so a
+multi-threaded app can read above 100) needs an app built with a TrussC that
+reports `cpuSeconds` in `tc_get_health`; an older app simply shows no CPU.
 
 While the server or the network is away, the venue machine keeps every
 heartbeat, event and thumbnail in a spool and sends it when the server is
@@ -141,8 +143,10 @@ machine's clock is off by 30 s or more.
 The venue side is already locked: a fleet needs a token (step 2), so nobody
 can POST fake data or connect without one. The **dashboard** is the other
 door — with no operators registered it's open, and so is the AI endpoint,
-which means anyone with the URL could view — and restart — every app. Before
-you put it on the public internet, create yourself an admin:
+which means anyone with the URL could view — and restart — every app. (While
+it is open, serve answers only when it is opened by IP address, `localhost` or
+the machine's own name; `--public-url <url>` adds a name.) Before you put it
+on the public internet, create yourself an admin:
 
 ```bash
 # on the server
@@ -393,9 +397,10 @@ own address.
 > tool console and remote control, pass through the server in plaintext,
 > protected in transit only by the connection's TLS (when it is reached over
 > HTTPS). The server holds them in memory only until they are delivered and
-> does not write them to its disk. The exception is a call queued for
-> approval: it is kept in `state/approvals.json` with its arguments and, once
-> approved, its result. Use only a server you trust.
+> does not write them to its disk. For a call queued for approval,
+> `state/approvals.json` keeps who asked for which tool on which app, when, and
+> the decision; its arguments and result stay in memory only, at most 24 h
+> after the request ended. Use only a server you trust.
 
 Read tools run directly. **Mutating calls** — `restart_app`, `reboot_machine`,
 or an `app_call` to anything that isn't `tc_get_*` — don't: they queue for

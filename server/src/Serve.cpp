@@ -19,7 +19,9 @@
 
 #include "Serve.h"
 #include "DashboardFiles.h"
+#include "HostCheck.h"
 #include "OAuth.h"
+#include "ScheduledHours.h"
 #include "Token.h"
 #include "common/Control.h"
 
@@ -31,6 +33,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <limits>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -51,6 +55,8 @@
 
 #ifndef _WIN32
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #endif
 
@@ -119,6 +125,8 @@ struct LogLine {
     string   text;
 };
 
+constexpr size_t kThumbGapsKept = 5;   // AppState::thumbGaps
+
 struct AppState {
     Json     health;                                // newest heartbeat payload (by record time)
     int64_t  healthMs = 0;                          // its record time (unix ms)
@@ -140,12 +148,27 @@ struct AppState {
     int64_t  aliveMs = 0;                           // alive time, unix ms
     int      clockSkewSec = 0;                      // venue clock minus ours, last request
     bool     hidden = false;                        // hidden from the wall (restorable)
-    bool     notifiedOffline = false;               // offline state (red dot; may be quiet)
-    bool     offlineQuiet = false;                  // this offline followed a clean stop
+    bool     offlineAnnounced = false;              // this offline was sent to the sinks; persisted
+    // The offline watcher's offline state (hours::watchSilence, so with the
+    // grace after a serve restart), persisted. It drives hours::decide() and
+    // is the "offline" /api/apps shows (red dot; may be quiet). The
+    // uptime-kuma beat uses plain silence instead (offline watcher).
+    bool     watchOffline = false;
+    bool     offlineOutside = false;                // this offline began outside the hours; persisted
+    // Restored as online after a restart: its silence counts from serve
+    // start (g_serveStart) until it reports (hours::Restored::grace).
+    bool     graceFromStart = false;
+    bool     offlineUntilReport = false;            // rebuilt from a thumbnail (hours::Restored)
+    hours::Kind hoursSeen = hours::Kind::Unset;     // scheduled hours at the watcher's last pass
     int64_t  lastStopUnix = 0;                      // last clean 'stop' event; persisted
     vector<unsigned char> thumb;                    // newest JPEG (by record time)
     int64_t  thumbMs = 0;                           // its record time (unix ms)
     uint64_t thumbSeq = 0;                          // bumped per change (cache busting)
+    // The venue's thumbnail interval as seen here: the gaps (ms) between the
+    // newest thumbnails received this session, newest last, at most
+    // kThumbGapsKept; thumbSessMs is the time of the last one (0 = none yet).
+    deque<int64_t> thumbGaps;
+    int64_t  thumbSessMs = 0;
     map<string, ImageSlot> images;                  // custom statusImage uploads
     deque<LogLine> logs;                            // ring buffer, newest last
     uint64_t nextLogSeq = 1;
@@ -327,6 +350,8 @@ struct Approval {
     string  status = "pending";  // pending | approved | denied | expired
     string  decidedBy;
     Json    result;          // MCP-shaped execution result (set on approval)
+    string  outcome;         // once an approved call finished: "ok" | "failed";
+                             // "unknown" = serve restarted while it ran
     string  requestedVia;    // the AI client asking for them (OAuth), else empty
     string requester() const { return token::displayName(requestedBy, requestedVia); }
 };
@@ -440,9 +465,29 @@ void serveNotify(const fs::path& dataDir, const string& app,
     if (n) n->notify(event, msg, app, token::groupOf(dataDir.string(), app));
 }
 
-// Persist the queue (caller holds g_approvalsMutex). Decided entries are kept
-// so `get_approval` / the CLI can report the outcome; pruneData ages the file's
-// entries out with everything else by created date.
+// What the server writes of an approval: a status line — who asked for which
+// tool on which app, when, the decision and (once an approved call finished)
+// whether it went well. Its arguments and result are content: they live in
+// memory only (g_approvals), at most kApprovalContentSec after the request
+// ended, and are never written. That clock and the retention below count from
+// `expires`, the end of the approval window: there is no decision time of its
+// own, but every decision happens before it (decideApproval refuses later
+// ones) and an expired entry is marked right after it. Old entries without it
+// fall back to created.
+constexpr int64_t kApprovalContentSec = 24 * 3600;
+
+int64_t approvalEnded(const Approval& a) { return a.expires > 0 ? a.expires : a.created; }
+
+// An approved call's result (caller holds g_approvalsMutex).
+void setApprovalResult(Approval& a, Json result) {
+    a.outcome = result.is_object() && result.value("isError", false) ? "failed" : "ok";
+    a.result = std::move(result);
+}
+
+// Persist the status lines (caller holds g_approvalsMutex). Decided entries
+// are kept so `get_approval` / the CLI can report the outcome; pruneApprovals
+// ages them out. Written atomically (owner-only): the CLI reads this file
+// while serve rewrites it, and a crash must not leave half of it.
 void flushApprovals(const fs::path& dataDir) {
     Json all = Json::object();
     for (auto& [id, a] : g_approvals) {
@@ -452,21 +497,29 @@ void flushApprovals(const fs::path& dataDir) {
                   {"status", a.status}};
         if (!a.requestedVia.empty()) e["requestedVia"] = a.requestedVia;
         if (!a.tool.empty()) e["tool"] = a.tool;
-        if (!a.args.is_null() && !a.args.empty()) e["args"] = a.args;
         if (!a.decidedBy.empty()) e["decidedBy"] = a.decidedBy;
-        if (!a.result.is_null()) e["result"] = a.result;
+        if (!a.outcome.empty()) e["outcome"] = a.outcome;
         all[id] = e;
     }
-    ofstream out(approvalsPath(dataDir));
-    out << all.dump(2) << "\n";
+    if (!fileutil::writeAtomic(approvalsPath(dataDir), all.dump(2) + "\n"))
+        logWarning("anchorbolt") << "cannot write " << approvalsPath(dataDir).string();
 }
 
+// Load the status lines at serve start. Nothing loaded has its arguments, so
+// a pending entry could only run with none: it is marked expired ("by server
+// restart"), and the requester asks again. An approved entry without an
+// outcome was cut off by the restart: "unknown". A file from before 0.13 has
+// args and result in it; they are read for the outcome only, and the file is
+// rewritten without them at once.
 void loadApprovals(const fs::path& dataDir) {
     ifstream in(approvalsPath(dataDir));
     if (!in) return;
     Json all;
     try { all = Json::parse(in); } catch (...) { return; }
     if (!all.is_object()) return;
+    int64_t now = time(nullptr);
+    int dropped = 0, scrubbed = 0;
+    bool dirty = false;
     lock_guard<mutex> lock(g_approvalsMutex);
     for (auto& [id, e] : all.items()) {
         if (!e.is_object()) continue;
@@ -474,15 +527,78 @@ void loadApprovals(const fs::path& dataDir) {
         a.app         = e.value("app", "");
         a.action      = e.value("action", "");
         a.tool        = e.value("tool", "");
-        a.args        = e.value("args", Json::object());
         a.requestedBy = e.value("requestedBy", "");
         a.requestedVia = e.value("requestedVia", "");
         a.created     = e.value("created", (int64_t)0);
         a.expires     = e.value("expires", (int64_t)0);
         a.status      = e.value("status", "pending");
         a.decidedBy   = e.value("decidedBy", "");
-        if (e.contains("result")) a.result = e["result"];
+        a.outcome     = e.value("outcome", "");
+        if (e.contains("args") || e.contains("result")) ++scrubbed;
+        if (a.status == "approved" && a.outcome.empty()) {
+            const Json* r = e.contains("result") && e["result"].is_object() ? &e["result"] : nullptr;
+            a.outcome = r ? (r->value("isError", false) ? "failed" : "ok") : "unknown";
+            dirty = true;
+        }
+        if (a.status == "pending") {
+            a.status = "expired";
+            if (now <= a.expires) { a.decidedBy = "server restart"; ++dropped; }
+            dirty = true;
+        }
         g_approvals[id] = std::move(a);
+    }
+    if (dropped > 0)
+        logNotice("anchorbolt") << "approvals: " << dropped << " pending request(s) dropped by the restart "
+                                   "(their arguments are not kept on disk); the requester has to ask again";
+    if (scrubbed > 0)
+        logNotice("anchorbolt") << "approvals: removed the arguments and results of " << scrubbed
+                                << " entr(ies) from " << approvalsPath(dataDir).string()
+                                << " (written by an older version)";
+    if (dirty || scrubbed > 0) flushApprovals(dataDir);
+}
+
+// Retention, run by the approval sweeper (every 2 s):
+// - arguments and results leave memory kApprovalContentSec after the request
+//   ended, whatever its state;
+// - a denied / expired entry (nothing ran) goes at that same time; the
+//   status line is kept that long only so a client polling get_approval
+//   still reads "denied" / "expired" instead of "unknown";
+// - an approved entry's status line stays for keepDays like other stored
+//   data (0 = forever); approvalKeepSec is the one place that decides that;
+// - pending entries never age out here (the sweeper expires them first).
+// Done on the in-memory queue, which owns approvals.json, never on the file.
+int64_t approvalKeepSec(const string& status, int keepDays) {   // -1 = forever
+    if (status == "denied" || status == "expired") return kApprovalContentSec;
+    return keepDays > 0 ? (int64_t)keepDays * 24 * 3600 : -1;
+}
+
+void pruneApprovals(const fs::path& dataDir, int keepDays) {
+    int64_t now = time(nullptr);
+    int removed = 0;
+    {
+        lock_guard<mutex> lock(g_approvalsMutex);
+        for (auto it = g_approvals.begin(); it != g_approvals.end();) {
+            Approval& a = it->second;
+            if (a.status == "pending") { ++it; continue; }
+            int64_t ended = approvalEnded(a);
+            if (ended < now - kApprovalContentSec) {   // memory only, nothing to flush
+                a.args = Json();
+                a.result = Json();
+            }
+            int64_t keep = approvalKeepSec(a.status, keepDays);
+            if (keep >= 0 && ended < now - keep) {
+                it = g_approvals.erase(it);
+                ++removed;
+            } else {
+                ++it;
+            }
+        }
+        if (removed > 0) flushApprovals(dataDir);
+    }
+    if (removed > 0) {
+        logNotice("anchorbolt") << "retention: removed " << removed << " decided approval(s)"
+                                << " (denied / expired after " << kApprovalContentSec / 3600 << " h"
+                                << (keepDays > 0 ? ", approved after " + to_string(keepDays) + " days)" : ")");
     }
 }
 
@@ -1258,7 +1374,14 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
                     st.remoteDesktopMs = d.t;
                 }
             } else if (r.kind == "thumb") {
+                // A duplicate frame (a static screen, not stored again) counts
+                // as received too: it moves thumbMs and adds a gap.
                 if (d.t >= st.thumbMs) {
+                    if (st.thumbSessMs > 0 && d.t > st.thumbSessMs) {
+                        st.thumbGaps.push_back(d.t - st.thumbSessMs);
+                        if (st.thumbGaps.size() > kThumbGapsKept) st.thumbGaps.pop_front();
+                    }
+                    st.thumbSessMs = d.t;
                     if (st.thumb.size() != r.size || memcmp(st.thumb.data(), b, r.size) != 0) {
                         st.thumb.assign(b, b + r.size);
                         ++st.thumbSeq;
@@ -1352,13 +1475,18 @@ pair<string, string> takeLateSummary(AppState& st, chrono::steady_clock::time_po
 // wall survive a serve restart — apps come back as offline cards (with their
 // last screenshot + last-seen) so history stays browsable. Pure machine state
 // (state/apps-health.json); the admin-set hidden flag lives in the config
-// roster instead. Written on a timer / at shutdown, never per heartbeat.
+// roster instead. Written on a timer / at shutdown, never per heartbeat (and
+// by the offline watcher when an app's announced flag changes).
 fs::path appsRegistryPath(const fs::path& dataDir) {
     return newLayout(dataDir) ? dataDir / "state" / "apps-health.json"
                               : dataDir / "apps.json";
 }
 
 void flushAppRegistry(const fs::path& dataDir) {
+    // Several threads flush (the timer, the offline watcher, revoke): one
+    // writer at a time, so two snapshots never interleave in the file.
+    static mutex writeMutex;
+    lock_guard<mutex> writeLock(writeMutex);
     Json reg = Json::object();
     {
         lock_guard<mutex> lock(g_appsMutex);
@@ -1366,7 +1494,9 @@ void flushAppRegistry(const fs::path& dataDir) {
             if (st.lastSeenUnix == 0) continue;  // never reported
             reg[id] = {{"lastSeen", st.lastSeenUnix}, {"health", st.health},
                        {"responding", st.responding}, {"screenshots", st.screenshots},
-                       {"lastStop", st.lastStopUnix}};
+                       {"lastStop", st.lastStopUnix},
+                       {"offline", st.watchOffline}, {"announced", st.offlineAnnounced},
+                       {"outside", st.offlineOutside}};
             if (!st.remoteDesktop.empty() || !st.rdLastIds.empty())
                 reg[id]["remoteDesktop"] = {{"at", st.remoteDesktopMs}, {"tools", st.remoteDesktop},
                                             {"lastIds", st.rdLastIds}};
@@ -1374,8 +1504,17 @@ void flushAppRegistry(const fs::path& dataDir) {
     }
     error_code ec;
     fs::create_directories(appsRegistryPath(dataDir).parent_path(), ec);
-    ofstream out(appsRegistryPath(dataDir));
-    if (out) out << reg.dump() << "\n";
+    // Temp file + rename: a crash mid-write leaves the old registry, never a
+    // torn one (it is written often: the watcher flushes flag changes).
+    // A failure is logged when it starts and when it ends, not every flush.
+    static bool lastOk = true;
+    bool ok = fileutil::writeAtomic(appsRegistryPath(dataDir), reg.dump() + "\n", false);
+    if (!ok && lastOk)
+        logWarning("anchorbolt") << "could not write " << appsRegistryPath(dataDir).string()
+                                 << " (offline cards and notify state may not survive a restart)";
+    else if (ok && !lastOk)
+        logNotice("anchorbolt") << "wrote " << appsRegistryPath(dataDir).string() << " again";
+    lastOk = ok;
 }
 
 // Load the registry at startup: recreate each app as an offline entry with its
@@ -1383,7 +1522,7 @@ void flushAppRegistry(const fs::path& dataDir) {
 // stored thumbnail loaded for the card. Live reports then update them in place.
 int64_t parseStampName(const string& n);  // below
 
-void loadAppRegistry(const fs::path& dataDir) {
+void loadAppRegistry(const fs::path& dataDir, int offlineAfterSec) {
     ifstream in(appsRegistryPath(dataDir));
     if (!in) return;
     Json reg;
@@ -1392,6 +1531,16 @@ void loadAppRegistry(const fs::path& dataDir) {
     auto nowSteady = chrono::steady_clock::now();
     int64_t nowUnix = (int64_t)time(nullptr);
     error_code ec;
+    // When it was last flushed (for a registry from an older serve, which
+    // has no offline flags), as unix seconds.
+    int64_t fileTimeUnix = nowUnix;
+    {
+        auto wt = fs::last_write_time(appsRegistryPath(dataDir), ec);
+        if (!ec)
+            fileTimeUnix = nowUnix - chrono::duration_cast<chrono::seconds>(
+                                         fs::file_time_type::clock::now() - wt).count();
+        ec.clear();
+    }
     // An app whose token was revoked can never report again — don't resurrect
     // it as an un-fulfillable card. Keep it only if it still holds a token, or
     // it was explicitly hidden (a kept-but-off-wall app; hidden is config now).
@@ -1409,6 +1558,28 @@ void loadAppRegistry(const fs::path& dataDir) {
         st.lastSeenUnix = e.value("lastSeen", (int64_t)0);
         st.aliveMs = st.lastSeenUnix * 1000;
         st.lastStopUnix = e.value("lastStop", (int64_t)0);
+        // Where the offline watcher goes on from (hours::restore): offline
+        // and announced at the last flush, or online with a grace.
+        {
+            hours::RestoreIn ri;
+            auto off = e.find("offline"), an = e.find("announced");
+            bool flags = off != e.end() && off->is_boolean() && an != e.end() && an->is_boolean();
+            ri.source = flags ? hours::Source::Flags : hours::Source::OldRegistry;
+            if (flags) {
+                ri.storedOffline = off->get<bool>();
+                ri.storedAnnounced = an->get<bool>();
+                ri.storedOutside = jsafe::boolean(e, "outside", false);
+            }
+            ri.lastSeenUnix = st.lastSeenUnix;
+            ri.lastStopUnix = st.lastStopUnix;
+            ri.fileTimeUnix = fileTimeUnix;
+            ri.offlineAfterSec = offlineAfterSec;
+            hours::Restored r = hours::restore(ri);
+            st.watchOffline = r.offline;
+            st.offlineAnnounced = r.announced;
+            st.offlineOutside = r.outside;
+            st.graceFromStart = r.grace;
+        }
         st.hidden = hidden;
         st.health = e.value("health", Json::object());
         st.healthMs = st.aliveMs;
@@ -1495,6 +1666,16 @@ void loadKnownAgents(const fs::path& dataDir) {
             st.lastSeenUnix = ts;
             st.aliveMs = ts * 1000;
             st.lastSeen = nowSteady - chrono::seconds(nowUnix - ts);
+            // The watcher starts it as an offline of unknown start, not
+            // announced (hours::restore, Source::Thumbnails).
+            hours::RestoreIn ri;
+            ri.source = hours::Source::Thumbnails;
+            hours::Restored r = hours::restore(ri);
+            st.watchOffline = r.offline;
+            st.offlineAnnounced = r.announced;
+            st.offlineOutside = r.outside;
+            st.graceFromStart = r.grace;
+            st.offlineUntilReport = r.untilReport;
         }
         ifstream tin(latest, ios::binary);
         string data((istreambuf_iterator<char>(tin)), istreambuf_iterator<char>());
@@ -1687,6 +1868,38 @@ string cleanDescription(const string& in, string& out) {
     if (chars > kDescriptionMaxChars)
         return "description is longer than " + to_string(kDescriptionMaxChars) + " characters";
     return "";
+}
+
+// --- scheduled hours (ScheduledHours.h) ---------------------------------------
+// Per app, the hours in which it is supposed to run; only used to decide how
+// loud an offline is (the offline watcher, /api/apps, list_apps). A stored
+// object this machine cannot use (its zone does not load here) counts as
+// unset, with one notice per app.
+
+mutex g_hoursProblemMutex;
+
+// When this serve started listening, in seconds on the steady clock (the
+// grace for apps restored as online counts from it). Until then no app in
+// its grace counts as offline.
+atomic<int64_t> g_serveStart{numeric_limits<int64_t>::max()};
+
+int64_t steadySec(chrono::steady_clock::time_point t) {
+    return chrono::duration_cast<chrono::seconds>(t.time_since_epoch()).count();
+}
+set<string> g_hoursProblemLogged;
+
+// `all` is token::scheduledHours(): {app-id: stored object}.
+hours::State appHours(const string& id, const Json& all, chrono::system_clock::time_point now) {
+    auto it = all.find(id);
+    if (it == all.end()) return hours::State();
+    hours::State s = hours::stateAt(*it, now);
+    if (!s.problem.empty()) {
+        lock_guard<mutex> lock(g_hoursProblemMutex);
+        if (g_hoursProblemLogged.insert(id).second)
+            logNotice("anchorbolt") << id << ": scheduled hours not used, treated as unset ("
+                                    << s.problem << ")";
+    }
+    return s;
 }
 
 // The serve-wide description: config/tenant.json {description, editedBy, editedAt}.
@@ -2062,7 +2275,7 @@ struct AgentChannel {
         lock_guard<mutex> lock(g_approvalsMutex);
         auto it = g_approvals.find(l.approval);
         if (it == g_approvals.end()) return;
-        it->second.result = ok ? mcpJson(l.reply["result"]) : mcpError(jsafe::str(l.reply, "error"));
+        setApprovalResult(it->second, ok ? mcpJson(l.reply["result"]) : mcpError(jsafe::str(l.reply, "error")));
         if (!dataDir.empty()) flushApprovals(dataDir);
     }
 };
@@ -2793,7 +3006,7 @@ bool decideApproval(const fs::path& dataDir, const string& id, bool approve,
     {
         lock_guard<mutex> lock(g_approvalsMutex);
         auto it = g_approvals.find(id);
-        if (it != g_approvals.end()) it->second.result = result;
+        if (it != g_approvals.end()) setApprovalResult(it->second, result);
         flushApprovals(dataDir);
     }
     return true;
@@ -2809,6 +3022,22 @@ Json approvalJson(const string& id, const Approval& a) {
     if (!a.requestedVia.empty()) e["requestedVia"] = a.requestedVia;
     if (!a.tool.empty()) e["tool"] = a.tool;
     if (!a.decidedBy.empty()) e["decidedBy"] = a.decidedBy;
+    if (!a.outcome.empty()) e["outcome"] = a.outcome;
+    return e;
+}
+
+// The entry as shown to someone who may decide it (the dashboard's
+// GET /api/approvals and /api/approvals/decide only): approvalJson plus the
+// call's arguments while memory still holds them, so the approver sees what
+// they approve. Over kApprovalArgsShowBytes only their size (argsBytes). MCP
+// replies and notifications keep approvalJson.
+constexpr size_t kApprovalArgsShowBytes = 16 * 1024;
+Json approvalJsonForDecider(const string& id, const Approval& a) {
+    Json e = approvalJson(id, a);
+    if (a.action != "call" || a.args.is_null()) return e;
+    size_t bytes = dumpSafeS(a.args).size();
+    if (bytes > kApprovalArgsShowBytes) e["argsBytes"] = bytes;
+    else e["args"] = a.args;
     return e;
 }
 
@@ -2928,7 +3157,7 @@ Json fleetToolsList() {
     Json appArg = Json{{"app", {{"type", "string"}, {"description", "App id as shown by list_apps"}}}};
     Json tools = Json::array();
     tools.push_back(tool("list_apps",
-        "All apps this fleet server knows: id, live (venue reachable for commands), seconds since the venue last reported, unacked incident count, and, for those the app reports, the latest fps, uptime, memory and git commit (left out when it does not).",
+        "All apps this fleet server knows: id, live (venue reachable for commands), seconds since the venue last reported, unacked incident count, and, for those the app reports, the latest fps, uptime, memory, CPU % (cpuPercent: whole process, 100 = one busy core, can exceed 100; cpuThreadMaxPercent: busiest thread, at most 100) and git commit (left out when it does not). hours says whether the app is inside its scheduled hours (in / out / unset, with nextFrom, the next start, when out); an offline app whose hours are out is expected to be off.",
         Json::object(), Json::array()));
     tools.push_back(tool("search_logs",
         "Case-insensitive substring search over an app's stored log lines (app log + supervisor events), newest day first. Great for 'what happened last night': try queries like ERROR, unresponsive, restarting, [update]. Lines start with the time this server got them; a time inside the text is the venue's own clock.",
@@ -2948,7 +3177,7 @@ Json fleetToolsList() {
              {"limit", {{"type", "integer"}, {"description", "Max events (default 50)"}}}},
         Json::array({"app"})));
     tools.push_back(tool("get_health_history",
-        "Recent heartbeat entries for an app (timestamped health snapshots: machine memory and, when the app reports them, fps, uptimeSec, rssBytes and custom status values). Thinned to at most `entries` evenly spaced samples from today's records.",
+        "Recent heartbeat entries for an app (timestamped health snapshots: machine memory and, when the app reports them, fps, uptimeSec, rssBytes, cpuPercent, cpuThreadMaxPercent and custom status values). Thinned to at most `entries` evenly spaced samples from today's records.",
         Json{{"app", appArg["app"]},
              {"entries", {{"type", "integer"}, {"description", "Max samples returned (default 60)"}}}},
         Json::array({"app"})));
@@ -2974,7 +3203,8 @@ Json fleetToolsList() {
         "to poll with get_approval.",
         Json{{"app", appArg["app"]}}, Json::array({"app"})));
     tools.push_back(tool("get_approval",
-        "Status of a queued mutating call by ticket id. Returns the execution result once approved, "
+        "Status of a queued mutating call by ticket id. Returns the execution result once approved "
+        "(for 24 h, and not across a server restart; after that only whether it ran ok), "
         "an error if denied/expired, or the pending ticket while a human is deciding.",
         Json{{"id", {{"type", "string"}, {"description", "Ticket id (ap-xxxxxx) from the pending response"}}}},
         Json::array({"id"})));
@@ -2990,10 +3220,18 @@ Json fleetToolsList() {
     return Json{{"tools", tools}};
 }
 
+bool fleetToolKnown(const string& name) {
+    Json list = fleetToolsList();
+    for (auto& t : list["tools"])
+        if (jsafe::str(t, "name") == name) return true;
+    return false;
+}
+
 // The `instructions` of the initialize result: what this server is, how to
 // use the tools, and where tool calls and their results go. Keep the notice
 // true to the code: direct calls live only in AgentChannel's outbox and the
-// waiting promise; a queued approval is kept in state/approvals.json.
+// waiting promise; a queued approval's status line is kept in
+// state/approvals.json, its arguments and result in memory (kApprovalContentSec).
 string fleetInstructions() {
     string s =
         "AnchorBolt fleet server: monitors and supervises TrussC apps running on venue machines.\n"
@@ -3023,8 +3261,9 @@ string fleetInstructions() {
          "through this AnchorBolt server in plaintext, protected in transit only by the connection's "
          "TLS (when it is reached over HTTPS), are held in memory only until delivered, and are not written to the server's disk.";
     if (!g_autoApprove)
-        s += " Exception: a call queued for approval is kept on the server's disk "
-             "(state/approvals.json) with its arguments and, once approved, its result.";
+        s += " Exception: for a call queued for approval, the server's disk (state/approvals.json) "
+             "keeps who asked for which tool on which app, when, and the decision; its arguments and "
+             "result stay in memory only, at most 24 h after the request ended.";
     s += " Use only with a server you trust.";
     return s;
 }
@@ -3039,6 +3278,8 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         Json list = Json::array();
         auto now = chrono::steady_clock::now();
         string d = dataDir.string();
+        Json schedules = token::scheduledHours(d);
+        auto wallNow = chrono::system_clock::now();
         lock_guard<mutex> lock(g_appsMutex);
         for (auto& [id, st] : g_apps) {
             if (!opSeesApp(op, d, id)) continue;  // out-of-scope apps stay hidden
@@ -3048,9 +3289,13 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
                       {"live", g_agents.live(id)},
                       {"lastSeenSec", (int)chrono::duration<double>(now - st.lastSeen).count()},
                       {"unackedAlerts", st.unackedAlerts}};
-            for (auto key : {"fps", "uptimeSec", "rssBytes", "privateBytes", "git", "version"}) {
+            for (auto key : {"fps", "uptimeSec", "rssBytes", "privateBytes", "cpuPercent",
+                              "cpuThreadMaxPercent", "git", "version"}) {
                 if (h.contains(key)) e[key] = h[key];
             }
+            hours::State hs = appHours(id, schedules, wallNow);
+            e["hours"] = hours::kindName(hs.kind);
+            if (hs.next) e["nextFrom"] = hours::momentJson(*hs.next);
             list.push_back(e);
         }
         return mcpJson(list);
@@ -3069,7 +3314,23 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
             return mcpError("unknown approval id '" + id + "'");
         if (a.status == "approved" && !a.result.is_null()) return a.result;
         if (a.status == "denied") return mcpError("denied by " + a.decidedBy);
+        if (a.status == "expired" && a.decidedBy == "server restart")
+            return mcpError("approval expired undecided: the server restarted, and a queued call's "
+                            "arguments are not kept across a restart; ask again");
         if (a.status == "expired") return mcpError("approval expired undecided");
+        // Approved, and the call finished (or the restart cut it off), but its
+        // result is no longer held: say so rather than look like it still runs.
+        if (a.status == "approved" && !a.outcome.empty()) {
+            string why = "its result is no longer held (results are kept in memory only, for 24 h "
+                         "after the request ended, and not across a server restart)";
+            string by = "approved by " + a.decidedBy;
+            if (a.outcome == "failed") return mcpError(by + "; the call failed; " + why);
+            Json t = approvalJson(id, a);
+            t["note"] = a.outcome == "ok" ? by + "; the call ran; " + why
+                                          : by + "; the server restarted while the call ran, so "
+                                                 "whether it finished is not known";
+            return mcpJson(t);
+        }
         return mcpJson(approvalJson(id, a));
     }
 
@@ -3327,6 +3588,57 @@ void replyDashboardFile(httplib::Response& res, const dashboard::File& f) {
     res.set_content(reinterpret_cast<const char*>(f.data), f.size, type);
 }
 
+// Does something accept connections on host:port (an IP literal)? A
+// non-blocking connect with a short deadline answers it; sockets left in
+// TIME_WAIT by a stopped serve accept nothing, so they do not count. Run
+// before listening, it catches a double start, not a simultaneous one.
+bool acceptsConnections(const string& host, int port) {
+    sockaddr_storage addr{};
+    socklen_t len;
+    auto* a4 = reinterpret_cast<sockaddr_in*>(&addr);
+    auto* a6 = reinterpret_cast<sockaddr_in6*>(&addr);
+    if (inet_pton(AF_INET, host.c_str(), &a4->sin_addr) == 1) {
+        a4->sin_family = AF_INET;
+        a4->sin_port = htons(static_cast<uint16_t>(port));
+        len = sizeof(*a4);
+    } else if (inet_pton(AF_INET6, host.c_str(), &a6->sin6_addr) == 1) {
+        a6->sin6_family = AF_INET6;
+        a6->sin6_port = htons(static_cast<uint16_t>(port));
+        len = sizeof(*a6);
+    } else {
+        return false;
+    }
+    socket_t s = ::socket(addr.ss_family, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) return false;   // no such stack here
+#ifdef _WIN32
+    u_long nonblocking = 1;
+    ioctlsocket(s, FIONBIO, &nonblocking);
+    bool up = ::connect(s, reinterpret_cast<sockaddr*>(&addr), len) == 0;
+    bool pending = !up && WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
+    bool up = ::connect(s, reinterpret_cast<sockaddr*>(&addr), len) == 0;
+    bool pending = !up && errno == EINPROGRESS;
+#endif
+    if (pending) {
+        fd_set w;
+        FD_ZERO(&w);
+        FD_SET(s, &w);
+        timeval tv{0, 300 * 1000};   // loopback answers in microseconds
+        int err = 0;
+        socklen_t errLen = sizeof(err);
+        up = select(static_cast<int>(s) + 1, nullptr, &w, nullptr, &tv) == 1
+             && getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &errLen) == 0
+             && err == 0;
+    }
+#ifdef _WIN32
+    closesocket(s);
+#else
+    close(s);
+#endif
+    return up;
+}
+
 } // namespace
 
 int cmdServe(const vector<string>& args) {
@@ -3337,6 +3649,23 @@ int cmdServe(const vector<string>& args) {
         if (!setAllowedCommands(*opt.allowCommands, err)) {
             cerr << "anchorbolt-server serve: " << kAllowCommandsFlag << ": " << err
                  << " (groups: restart, live, update, call, reboot; or none)" << endl;
+            return 1;
+        }
+    }
+    // A serve already on this port (a double start) would otherwise listen
+    // beside it on some systems and take half its requests unnoticed: stop
+    // here, before anything is bound or written. The default bind serves both
+    // stacks, so both loopbacks are tried.
+    {
+        vector<string> probes;
+        if (opt.bindAddr.empty()) probes = {"::1", "127.0.0.1"};
+        else if (opt.bindAddr == "0.0.0.0") probes = {"127.0.0.1"};
+        else probes = {opt.bindAddr};
+        for (auto& host : probes) {
+            if (!acceptsConnections(host, opt.port)) continue;
+            cerr << "anchorbolt-server serve: something is already listening on "
+                 << (host.find(':') != string::npos ? "[" + host + "]" : host) << ":" << opt.port
+                 << " (another serve?); not starting" << endl;
             return 1;
         }
     }
@@ -3474,7 +3803,8 @@ int cmdServe(const vector<string>& args) {
     // Which connections stay open: live frames, the dashboard's live poll and
     // its live-view input, and control polls in a fast phase (that handler
     // decides). Every other reply says Connection: close. httplib already
-    // closes after an error reply. Also the headers every reply carries.
+    // closes after an error reply. Also the headers every reply carries, and
+    // Cache-Control: no-store on /api/ and /mcp.
     svr.set_post_routing_handler([](const httplib::Request& req, httplib::Response& res) {
         if (!res.has_header("Connection")) {
             bool keep = false;
@@ -3504,6 +3834,11 @@ int cmdServe(const vector<string>& args) {
         // nothing until it is named here (SVG must never be: it is a
         // document with styles of its own).
         if (!res.has_header("X-Content-Type-Options")) res.set_header("X-Content-Type-Options", "nosniff");
+        // API and MCP replies carry call arguments and results, logs,
+        // screenshots and tokens: no browser or proxy keeps a copy. A route
+        // that sets its own Cache-Control keeps it.
+        if ((req.path.rfind("/api/", 0) == 0 || req.path == "/mcp") && !res.has_header("Cache-Control"))
+            res.set_header("Cache-Control", "no-store");
         if (!res.has_header("Content-Security-Policy")) {
             bool image = res.get_header_value("Content-Type") == "image/jpeg";
             res.set_header("Content-Security-Policy",
@@ -3523,6 +3858,39 @@ int cmdServe(const vector<string>& args) {
                    : res.status == 404 ? "no such venue endpoint: " + req.path
                    : "HTTP " + to_string(res.status) + (res.body.empty() ? string() : ": " + res.body.substr(0, 200));
         venueError(res, res.status, venueErrorCode(res.status), msg);
+        return httplib::Server::HandlerResponse::Handled;
+    });
+
+    // Without a login (no operator, no --require-auth) every route answers
+    // anyone, so the request must name this server by an IP address,
+    // localhost, this machine's own name or the host of --public-url
+    // (HostCheck.h); anything else gets a 421. Decided per request, so
+    // registering the first operator turns it off. Venue endpoints (/api/v/)
+    // authenticate with their own tokens and may use any name for the server.
+    // Each refused name is logged once, for the first kMaxRefusedHosts names.
+    svr.set_pre_routing_handler([dataDir, names = hostcheck::ownNames(hostcheck::machineName(), opt.publicUrl)](
+                                    const httplib::Request& req, httplib::Response& res) {
+        if (req.path.rfind(proto::kPrefix, 0) == 0) return httplib::Server::HandlerResponse::Unhandled;
+        string host = req.get_header_value("Host");
+        if (hostcheck::allowed(host, names) || token::operatorsEnabled(dataDir.string()))
+            return httplib::Server::HandlerResponse::Unhandled;
+        constexpr size_t kMaxRefusedHosts = 32;
+        static mutex m;
+        static set<string> logged;
+        {
+            lock_guard<mutex> lk(m);
+            string shown = host.substr(0, 100);
+            for (char& c : shown) if ((unsigned char)c < 0x20 || (unsigned char)c >= 0x7f) c = '?';
+            if (logged.size() < kMaxRefusedHosts && logged.insert(shown).second)
+                logNotice("anchorbolt") << "no login: refused requests for Host '" << shown
+                                        << "' (only IP addresses, localhost and this machine's name are answered;"
+                                           " --public-url adds a name)"
+                                        << (logged.size() == kMaxRefusedHosts ? "; further names are not logged" : "");
+        }
+        res.status = 421;
+        res.set_content("This server has no login, so it answers only by IP address, localhost or this machine's name.\n"
+                        "Add a name with --public-url <url>, or register an operator.\n",
+                        "text/plain");
         return httplib::Server::HandlerResponse::Handled;
     });
 
@@ -3643,7 +4011,12 @@ int cmdServe(const vector<string>& args) {
         } else if (method == "tools/call") {
             string name = jsafe::str(params, "name");
             Json args = jsafe::object(params, "arguments");
-            reply["result"] = fleetToolCall(dataDir, name, args, rank, op);
+            // An unknown tool is a protocol error (MCP: -32602), said before
+            // any argument check so it is not reported as a bad 'app'.
+            if (!fleetToolKnown(name))
+                reply["error"] = {{"code", -32602}, {"message", "unknown tool '" + name + "' (see tools/list)"}};
+            else
+                reply["result"] = fleetToolCall(dataDir, name, args, rank, op);
         } else if (method == "ping") {
             reply["result"] = Json::object();
         } else {
@@ -3779,6 +4152,56 @@ int cmdServe(const vector<string>& args) {
         res.set_content("ok", "text/plain");
     });
 
+    // Scheduled hours (ScheduledHours.h): written like a description
+    // (operator and up, dashboard session, app in scope), read by every role
+    // on /api/apps. {"app", "scheduledHours": {tz, week} | null}; null clears
+    // them (back to unset). Every change is an app event.
+    svr.Post("/api/app/scheduled-hours", [dataDir, requireSession, appVisible, currentOp, parseBody](
+                                              const httplib::Request& req, httplib::Response& res) {
+        if (!requireSession(req, res, 2)) return;
+        Json body;
+        if (!parseBody(req, res, body)) return;
+        string app = jsafe::str(body, "app");
+        if (!validAppId(app)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
+        if (!appVisible(req, app)) { res.status = 404; return; }
+        if (!body.contains("scheduledHours")) {
+            res.status = 400;
+            res.set_content("scheduledHours is required (null clears it)", "text/plain");
+            return;
+        }
+        Json norm;   // null = unset
+        if (!body["scheduledHours"].is_null()) {
+            string err = hours::validate(body["scheduledHours"], norm);
+            if (!err.empty()) { res.status = 400; res.set_content(err, "text/plain"); return; }
+        }
+        // Only an app this serve knows (it reported, or holds a token).
+        bool known = false;
+        {
+            lock_guard<mutex> lock(g_appsMutex);
+            known = g_apps.count(app) > 0;
+        }
+        Json all = token::scheduledHours(dataDir.string());
+        if (!known && !all.contains(app)) { res.status = 404; return; }
+        Json before = all.contains(app) ? all[app] : Json();
+        if (before == norm) { res.set_content("ok", "text/plain"); return; }
+        if (!token::setScheduledHours(dataDir.string(), app, norm)) {
+            res.status = 500;
+            res.set_content("could not save the scheduled hours", "text/plain");
+            return;
+        }
+        {
+            // A new value gets its own "does not load" notice, if any.
+            lock_guard<mutex> lock(g_hoursProblemMutex);
+            g_hoursProblemLogged.erase(app);
+        }
+        auto op = currentOp(req);
+        string by = op ? op->name : string("open dashboard");
+        serveEvent(dataDir, app, "hours",
+                   norm.is_null() ? "scheduled hours cleared by " + by
+                                  : "scheduled hours changed by " + by);
+        res.set_content("ok", "text/plain");
+    });
+
     svr.Get("/api/tenant", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         lock_guard<mutex> lock(g_tenantMutex);
@@ -3829,10 +4252,15 @@ int cmdServe(const vector<string>& args) {
 
     // Approvals: pending + recently decided mutating calls. Any logged-in role
     // may look (the dashboard badge), scope-filtered like everything else.
-    svr.Get("/api/approvals", [dataDir, requireRole, currentOp](const httplib::Request& req, httplib::Response& res) {
+    // A call's arguments only for whom /api/approvals/decide admits: an
+    // operator+ dashboard session (the list is in their scope already), or
+    // anyone in open mode. Viewers and share links get the entry without them.
+    svr.Get("/api/approvals", [dataDir, requireRole, currentOp, cookieToken](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         auto op = currentOp(req);
         string d = dataDir.string();
+        bool decider = !token::operatorsEnabled(d) ||
+                       (op && token::roleRank(op->role) >= 2 && cookieToken(req).rfind("os-", 0) == 0);
         int64_t now = time(nullptr);
         Json list = Json::array();
         lock_guard<mutex> lock(g_approvalsMutex);
@@ -3840,9 +4268,9 @@ int cmdServe(const vector<string>& args) {
             if (op && !token::inScope(*op, a.app, token::groupOf(d, a.app))) continue;
             // decided entries linger 10 min for context, then drop off the list
             if (a.status != "pending" && now - a.created > 600) continue;
-            list.push_back(approvalJson(id, a));
+            list.push_back(decider ? approvalJsonForDecider(id, a) : approvalJson(id, a));
         }
-        res.set_content(list.dump(), "application/json");
+        res.set_content(dumpSafeS(list), "application/json");
     });
 
     // Human decision from the dashboard: operator+ whose scope covers the app.
@@ -3872,9 +4300,9 @@ int cmdServe(const vector<string>& args) {
         {
             lock_guard<mutex> lock(g_approvalsMutex);
             auto it = g_approvals.find(id);
-            if (it != g_approvals.end()) out["approval"] = approvalJson(id, it->second);
+            if (it != g_approvals.end()) out["approval"] = approvalJsonForDecider(id, it->second);
         }
-        res.set_content(out.dump(), "application/json");
+        res.set_content(dumpSafeS(out), "application/json");
     });
 
     // Notify sinks (settings "Notify" tab): the raw sinks.json array. Admin
@@ -4718,8 +5146,11 @@ int cmdServe(const vector<string>& args) {
         string d = dataDir.string();
         Json groups = token::loadGroups(d);
         Json descs = token::descriptions(d);
+        Json schedules = token::scheduledHours(d);
+        auto wallNow = chrono::system_clock::now();
         Json list = Json::array();
         auto now = chrono::steady_clock::now();
+        int64_t nowMs = nowUnixMs();
         lock_guard<mutex> lock(g_appsMutex);
         for (auto& [id, st] : g_apps) {
             string group = (groups.contains(id) && groups[id].is_string())
@@ -4730,6 +5161,7 @@ int cmdServe(const vector<string>& args) {
             // it as unreported rather than "last seen <uptime> ago".
             bool reported = st.lastSeen != chrono::steady_clock::time_point{};
             double age = reported ? chrono::duration<double>(now - st.lastSeen).count() : 0.0;
+            bool offline = reported && st.watchOffline;
             Json images = Json::object();
             for (auto& [name, slot] : st.images) images[name] = slot.seq;
             list.push_back({{"id", id},
@@ -4740,12 +5172,40 @@ int cmdServe(const vector<string>& args) {
                             {"images", images},
                             {"live", g_agents.live(id)},
                             {"agent", g_agents.agentVersion(id)},
-                            {"offline", st.notifiedOffline},
+                            // the watcher's state: not offline in the restart grace
+                            {"offline", offline},
                             {"hidden", st.hidden},
                             {"alerts", st.unackedAlerts},
                             {"health", st.health},
                             // venue clock minus ours, only when it is off by 30 s or more
                             {"clockSkewSec", abs(st.clockSkewSec) >= 30 ? st.clockSkewSec : 0}});
+            // Thumbnail timing, for telling a late frame from a slow interval:
+            // age of the newest thumbnail (record times are on our clock,
+            // ingest corrects the venue's; a duplicate frame counts), and the
+            // median of the last gaps between thumbnails this session.
+            if (st.thumbMs > 0)
+                list.back()["thumbAgeSec"] = max<int64_t>(0, nowMs - st.thumbMs) / 1000.0;
+            if (!st.thumbGaps.empty()) {
+                vector<int64_t> g(st.thumbGaps.begin(), st.thumbGaps.end());
+                sort(g.begin(), g.end());
+                size_t n = g.size();
+                list.back()["thumbEverySec"] = (n % 2 ? g[n / 2] : (g[n / 2 - 1] + g[n / 2]) / 2) / 1000.0;
+            }
+            {
+                // Scheduled hours and, while offline, since when and why: the
+                // dashboard alerts on an offline unless the hours are "out".
+                Json& e = list.back();
+                hours::State hs = appHours(id, schedules, wallNow);
+                if (schedules.contains(id)) e["scheduledHours"] = schedules[id];
+                e["hours"] = hours::kindName(hs.kind);
+                if (hs.until) e["hoursUntil"] = hours::momentJson(*hs.until);
+                if (hs.next) e["nextFrom"] = hours::momentJson(*hs.next);
+                if (offline) {
+                    e["offlineSince"] = st.lastSeenUnix;
+                    // the watcher's test for a clean stop before the silence
+                    e["offlineCause"] = st.lastStopUnix >= st.lastSeenUnix - 15 ? "stop" : "noStop";
+                }
+            }
             if (descs.contains(id)) list.back()["description"] = descs[id];
             if (g_rdLinks) list.back()["remoteDesktop"] = st.remoteDesktop;
             // Records of kinds this server does not know (the dashboard
@@ -5395,7 +5855,10 @@ int cmdServe(const vector<string>& args) {
         fs::create_directories(dataDir / "state", ec);
         fs::create_directories(dataDir / "apps", ec);
     }
-    loadAppRegistry(dataDir);
+    hours::preload();   // the zone database, before any lookup under a lock
+    // What a crash in the middle of a registry flush left behind.
+    fileutil::removeStaleTemps(appsRegistryPath(dataDir));
+    loadAppRegistry(dataDir, opt.offlineAfterSec);
     loadKnownAgents(dataDir);
     loadApprovals(dataDir);
     g_autoApprove = opt.autoApprove;
@@ -5448,16 +5911,30 @@ int cmdServe(const vector<string>& args) {
     // Offline/online watcher for the notify sinks: a venue that goes silent
     // can't report its own death — only serve can see the silence (the alive
     // time stops moving). It also sends each app's late-events summary once
-    // a resend burst is over. First pass only baselines (a serve restart must not re-announce
-    // every long-gone app); transitions after that fire offline / online.
+    // a resend burst is over. What to send is hours::decide() (ScheduledHours.h):
+    // how loud an offline is depends on the app's scheduled hours, and
+    // "online" goes out only after an announced offline. Whether an offline
+    // was announced is kept in the app registry, so a serve restart neither
+    // re-announces long-gone apps nor forgets one it still owes.
     // Fresh apps also feed per-app uptime-kuma sinks.
     thread offlineWatcher([dataDir, opt]() {
-        bool baseline = true;
+        // "for 45s", "for 12 min", "for 3 h 5 min"
+        auto silence = [](int64_t sec) {
+            if (sec < 120) return to_string(max<int64_t>(sec, 0)) + "s";
+            int64_t m = sec / 60;
+            if (m < 120) return to_string(m) + " min";
+            return to_string(m / 60) + " h " + to_string(m % 60) + " min";
+        };
+        bool firstPass = true;
         while (!g_stop) {
-            // kinds: 0 = offline (announced by a clean stop -> quiet),
-            //        1 = offline unexpected, 2 = online, 3 = kuma tick
-            vector<pair<string, int>> events;
+            enum Kind { Quiet, Offline, Online, Kuma };
+            struct Ev { string id; Kind kind; string text; };   // Quiet: a log line
+            vector<Ev> events;
             vector<pair<string, pair<string, string>>> late;   // id -> (event, text)
+            bool flagsChanged = false;
+            Json schedules = token::scheduledHours(dataDir.string());
+            auto wallNow = chrono::system_clock::now();
+            int64_t nowUnix = chrono::duration_cast<chrono::seconds>(wallNow.time_since_epoch()).count();
             {
                 lock_guard<mutex> lock(g_appsMutex);
                 auto now = chrono::steady_clock::now();
@@ -5466,62 +5943,110 @@ int cmdServe(const vector<string>& args) {
                         late.push_back({id, sum});
                     bool reported = st.lastSeen != chrono::steady_clock::time_point{};
                     if (!reported) continue;
-                    bool offline =
-                        now - st.lastSeen > chrono::seconds(opt.offlineAfterSec);
-                    if (baseline) {
-                        st.notifiedOffline = offline;
-                        st.offlineQuiet = offline;   // never re-announce across a serve restart
-                    } else if (offline != st.notifiedOffline) {
-                        st.notifiedOffline = offline;
-                        if (offline) {
-                            // A clean 'stop' at/after the last heartbeat announced
-                            // this silence (UPS / OS shutdown): red dot, no page.
-                            // No stop -> power cut / crash / vanished network.
-                            st.offlineQuiet = st.lastStopUnix >= st.lastSeenUnix - 15;
-                            events.push_back({id, st.offlineQuiet ? 0 : 1});
-                        } else {
-                            // online: only worth a page if the offline paged.
-                            events.push_back({id, st.offlineQuiet ? 0 : 2});
-                            st.offlineQuiet = false;
-                        }
+                    // Two offline tests per pass:
+                    // - the watcher's (sil): after a restart, an app that was
+                    //   online then gets --offline-after from serve start to
+                    //   report. It drives decide() and is what /api/apps shows
+                    //   (st.watchOffline), so the wall does not flash every app
+                    //   as offline after a restart.
+                    // - plain silence since the last record (silent): only for
+                    //   the uptime-kuma beat, so no healthy beat goes out for an
+                    //   app that has not been heard, grace or not.
+                    hours::Silence sil = hours::watchSilence(steadySec(now), steadySec(st.lastSeen),
+                                                             g_serveStart.load(), st.graceFromStart,
+                                                             opt.offlineAfterSec, st.offlineUntilReport);
+                    bool silent = hours::watchSilence(steadySec(now), steadySec(st.lastSeen),
+                                                      g_serveStart.load(), false, opt.offlineAfterSec)
+                                      .offline;
+                    hours::PassIn in;
+                    in.offline = sil.offline;
+                    in.wasOffline = st.watchOffline;
+                    in.outside = st.offlineOutside;
+                    in.announced = st.offlineAnnounced;
+                    in.hoursNow = appHours(id, schedules, wallNow).kind;
+                    in.hoursBefore = st.hoursSeen;
+                    // A clean 'stop' at/after the last heartbeat came before
+                    // this silence (UPS / OS shutdown). No stop -> power cut /
+                    // crash / vanished network.
+                    in.afterStop = st.lastStopUnix >= st.lastSeenUnix - 15;
+                    hours::PassOut out = hours::decide(in);
+                    if (out.announced != st.offlineAnnounced || in.offline != st.watchOffline ||
+                        out.outside != st.offlineOutside)
+                        flagsChanged = true;
+                    st.watchOffline = in.offline;
+                    st.offlineOutside = out.outside;
+                    st.hoursSeen = in.hoursNow;
+                    st.offlineAnnounced = out.announced;
+                    string waited = "nothing heard from the venue for " +
+                                    (out.late || sil.real ? silence(nowUnix - st.lastSeenUnix)
+                                              : to_string(opt.offlineAfterSec) + "s");
+                    switch (out.text) {
+                        case hours::Text::Unexpected:
+                            events.push_back({id, Offline, waited + " (no stop received - unexpected)"}); break;
+                        case hours::Text::DuringAfterStop:
+                            events.push_back({id, Offline, "offline during scheduled hours (after a stop): " + waited}); break;
+                        case hours::Text::DuringNoStop:
+                            events.push_back({id, Offline, "offline during scheduled hours (no stop received): " + waited}); break;
+                        case hours::Text::AtStart:
+                            events.push_back({id, Offline, "offline at the start of scheduled hours: " + waited}); break;
+                        case hours::Text::During:
+                            events.push_back({id, Offline, "offline during scheduled hours: " + waited}); break;
+                        case hours::Text::QuietAfterStop:
+                            events.push_back({id, Quiet, "offline after a clean stop; not notifying"}); break;
+                        case hours::Text::QuietOutside:
+                            events.push_back({id, Quiet, "offline outside scheduled hours; not notifying"}); break;
+                        case hours::Text::QuietOnline:
+                            events.push_back({id, Quiet, "online again after an offline that was not announced; not notifying"}); break;
+                        case hours::Text::Online:
+                            events.push_back({id, Online, "the venue is reporting again"}); break;
+                        case hours::Text::None: break;
                     }
                     // uptime-kuma beats while the venue reports AND the app
                     // answers its health check (a hung app still sends records).
-                    if (!offline && st.responding)
-                        events.push_back({id, 3});
+                    if (!silent && st.responding)
+                        events.push_back({id, Kuma, ""});
                 }
             }
-            baseline = false;
+            // The watcher's flags survive a restart (the registry), so a
+            // change is written now rather than at the next timed flush.
+            if (flagsChanged) flushAppRegistry(dataDir);
             for (auto& [id, sum] : late) serveNotify(dataDir, id, sum.first, sum.second);
-            for (auto& [id, kind] : events) {
-                if (kind == 0) {
-                    // quiet transition — the record lives in the log, not a webhook
-                    logNotice("anchorbolt") << id << " offline/online after a clean stop; not notifying";
-                } else if (kind == 1) {
-                    serveNotify(dataDir, id, "offline",
-                                "nothing heard from the venue for " + to_string(opt.offlineAfterSec) +
-                                "s (no stop received - unexpected)");
-                } else if (kind == 2) {
-                    serveNotify(dataDir, id, "online", "the venue is reporting again");
+            for (auto& ev : events) {
+                if (ev.kind == Quiet) {
+                    // the record lives in the log, not a webhook
+                    logNotice("anchorbolt") << ev.id << " " << ev.text;
+                } else if (ev.kind == Offline) {
+                    serveNotify(dataDir, ev.id, "offline", ev.text);
+                } else if (ev.kind == Online) {
+                    serveNotify(dataDir, ev.id, "online", ev.text);
                 } else {
                     shared_ptr<Notifier> n;
                     {
                         lock_guard<mutex> lk(g_serveNotifierMutex);
                         n = g_serveNotifier;
                     }
-                    if (n) n->healthyTick(id);
+                    if (n) n->healthyTick(ev.id);
                 }
+            }
+            if (firstPass) {
+                // /api/apps shows the restored state before this too, so the
+                // log is the only sign that the watcher has run (tests wait for it).
+                logNotice("anchorbolt") << "offline watcher: first pass done (every 10 s, --offline-after "
+                                        << opt.offlineAfterSec << " s)";
+                firstPass = false;
             }
             for (int i = 0; i < 100 && !g_stop; ++i)
                 this_thread::sleep_for(chrono::milliseconds(100));
         }
     });
 
-    // Approval sweeper: expire overdue pending entries, and pick up decisions
+    // Approval sweeper: expire overdue pending entries, age decided ones out
+    // (pruneApprovals; also once right here, before the first request), and pick up decisions
     // the `anchorbolt-server approvals` CLI drops as one file per decision under
     // approval-decisions/ (single writer per file — no shared-file races with
     // our own approvals.json rewrites).
-    thread approvalSweeper([dataDir]() {
+    pruneApprovals(dataDir, opt.keepDays);
+    thread approvalSweeper([dataDir, keepDays = opt.keepDays]() {
         fs::path decDir = decisionsDir(dataDir);
         while (!g_stop) {
             for (int i = 0; i < 20 && !g_stop; ++i)
@@ -5550,6 +6075,7 @@ int cmdServe(const vector<string>& args) {
                 }
                 if (dirty) flushApprovals(dataDir);
             }
+            pruneApprovals(dataDir, keepDays);
         }
     });
 
@@ -5581,6 +6107,8 @@ int cmdServe(const vector<string>& args) {
     // IPv4-only listener made agent POSTs fail silently there. "::" with the httplib
     // default v6only=false accepts both stacks; fall back to plain IPv4 on
     // systems without IPv6.
+    // Venues can reach serve from here on: the restart grace starts now.
+    g_serveStart = steadySec(chrono::steady_clock::now());
     bool ok;
     if (!opt.bindAddr.empty()) {
         ok = svr.listen(opt.bindAddr, opt.port);
@@ -5668,11 +6196,12 @@ int cmdApprovals(const std::vector<std::string>& args) {
         string a = e.value("action", "");
         return a == "call" ? "call " + token::exactText(e.value("tool", "?")) : token::plainText(a);
     };
-    auto resultText = [](const Json& e) -> string {
-        if (!e.contains("result") || !e["result"].is_object()) return "";
-        const Json& r = e["result"];
-        for (auto& c : r.value("content", Json::array()))
-            if (c.value("type", "") == "text") return token::plainText(c.value("text", ""));
+    // The file holds no results (memory only, in serve): just how it went.
+    auto outcomeText = [](const Json& e) -> string {
+        string o = e.value("outcome", "");
+        if (o == "ok") return "the call ran";
+        if (o == "failed") return "the call failed";
+        if (o == "unknown") return "serve restarted while the call ran; whether it finished is not known";
         return "";
     };
     // Names that came over the network never move the cursor or start a line.
@@ -5703,7 +6232,8 @@ int cmdApprovals(const std::vector<std::string>& args) {
             string st = e.value("status", "");
             string tail = st == "pending"
                 ? "expires " + fmtAge(e.value("expires", (int64_t)0) - now)
-                : st + (e.contains("decidedBy") ? " by " + textOf(e, "decidedBy") : "");
+                : st + (e.contains("decidedBy") ? " by " + textOf(e, "decidedBy") : "") +
+                  (e.contains("outcome") ? " (" + textOf(e, "outcome") + ")" : "");
             printf("%-11s %-5s %-24s %-28s %-10s %s\n", id.c_str(),
                    fmtAge(now - e.value("created", (int64_t)0)).c_str(),
                    textOf(e, "app").c_str(), actionOf(e).c_str(), requesterOf(e).c_str(),
@@ -5747,16 +6277,23 @@ int cmdApprovals(const std::vector<std::string>& args) {
              << " (requested by " << requesterOf(entry) << ")" << endl;
         // Wait for the running serve to pick the decision up and (on approve)
         // execute; the sweeper polls every 2s.
+        string st;
+        Json cur;
         for (int i = 0; i < 15; i++) {
             this_thread::sleep_for(chrono::seconds(1));
-            Json cur = load();
+            cur = load();
             if (!cur.contains(id)) continue;
-            string st = cur[id].value("status", "");
+            st = cur[id].value("status", "");
             if (st == "pending") continue;
+            // An approved call: wait a little more for how it went.
+            if (st == "approved" && !cur[id].contains("outcome") && i < 14) continue;
+            break;
+        }
+        if (!st.empty() && st != "pending") {
             cout << st;
             if (st == "approved") {
-                string txt = resultText(cur[id]);
-                if (!txt.empty()) cout << " - " << txt;
+                string txt = outcomeText(cur[id]);
+                cout << " - " << (txt.empty() ? "the call is still running" : txt);
             }
             cout << endl;
             return 0;

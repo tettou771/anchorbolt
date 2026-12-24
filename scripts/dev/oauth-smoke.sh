@@ -12,7 +12,8 @@
 #   d. tokens: PKCE, single-use codes, refresh rotation with its grace, reuse
 #      ends the grant, expiry, revocation, hashes only on disk
 #   e. an access token is good on /mcp only: not in a cookie, not on
-#      /api/login, not for approvals; role and scope follow the operator
+#      /api/login, not for approvals; role and scope follow the operator; an
+#      unknown tool is answered as one
 #   f. seeing and ending access: /api/ai-clients, the CLI, a revoked operator,
 #      a new one with the same name, an unreadable oauth.json
 #   g/h. limits (shortened), --public-url, --auto-approve, open mode
@@ -23,7 +24,8 @@
 #   j. an old refresh token after thousands of refreshes, a made-up one; saves
 #      that fail; a reuse seen while nothing can be saved still ends the grant;
 #      names in the log and the CLI; a wrong --data; lock files; many
-#      refreshes of one token inside its grace; the cap of the access tokens
+#      refreshes of one token inside its grace; the cap of the access tokens;
+#      no agent token for an invalid app id
 #
 #   scripts/dev/oauth-smoke.sh [path to anchorbolt-server binary]
 #
@@ -379,6 +381,12 @@ req -H "Cookie: abtoken=$AT" -X POST "$URL/api/my/login-code"
 check "e7 no login code for it" is "$CODE" 401
 mcp "$AT" "$LISTAPPS"
 check "e8 the operator's scope: alpha, not beta" eval 'body_has alpha && ! body_has beta'
+mcp "$AT" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}'
+check "e8b an unknown tool is named, not taken for a bad app" \
+    is "$(j '[.error.code, .error.message] | tojson')" "[-32602,\"unknown tool 'no_such_tool' (see tools/list)\"]"
+mcp "$AT" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tail_logs","arguments":{}}}'
+check "e8c a known tool without an app still says so" \
+    eval 'is "$(j .result.isError)" true && body_has "missing or invalid '"'app'"' (see list_apps)"'
 curl -s -o "$T/restart" -H "Authorization: Bearer $AT" -H 'Content-Type: application/json' -d "$RESTART" "$URL/mcp" &
 CURL=$!
 sleep 1
@@ -487,10 +495,12 @@ check "f21 repaired: the token works again" mcp_ok "$AT"
 stop_serve
 
 log "g. limits (shortened)"
-serve "$DATA" ANCHORBOLT_TEST_OAUTH_CODE_SEC=1 ANCHORBOLT_TEST_OAUTH_ACCESS_SEC=3 ANCHORBOLT_TEST_OAUTH_REFRESH_SEC=6 --
+# A code lives 2 s, not 1: lifetimes count whole seconds, so a 1 s code made
+# late in a second is gone a moment later, before connect below can use it.
+serve "$DATA" ANCHORBOLT_TEST_OAUTH_CODE_SEC=2 ANCHORBOLT_TEST_OAUTH_ACCESS_SEC=3 ANCHORBOLT_TEST_OAUTH_REFRESH_SEC=6 --
 check "g1 tokens survive a restart of serve" mcp_ok "$AT"
 consent "$T/vera" vera "$C2" "$CB" read; take_code
-sleep 2
+sleep 3
 exchange "$AC" "$C2" "$CB" "$VERIFIER"
 check "g2 an old code" error_is 400 invalid_grant
 register "$(jq -n --arg r "$CB" '{client_name:"short", redirect_uris:[$r]}')"; C3=$CLIENT
@@ -1011,10 +1021,11 @@ approval pending '{}'
 "$SBIN" approvals approve --data "$DATA" > "$T/out" &
 CLI=$!
 for _ in $(seq 50); do [ -s "$T/out" ] && break; sleep 0.1; done
-approval approved '{"decidedBy":"cli", "result":{"content":[{"type":"text", "text":"done\u001b[2K\r\nap-000002: denied\u009b1A"}]}}'
+# A result in the file (as 0.12.0 wrote it) is never printed: only the outcome.
+approval approved '{"decidedBy":"cli", "outcome":"ok", "result":{"content":[{"type":"text", "text":"done\u001b[2K\r\nap-000002: denied\u009b1A"}]}}'
 wait "$CLI"; RC=$?
 check "j8b ...nor what approve prints" eval 'is "$RC" 0 && is "$(wc -l < "$T/out")" 2 && plain_file "$T/out" &&
-    grep -qF "approved - done[2K  ap-000002: denied1A" "$T/out"'
+    grep -qxF "approved - the call ran" "$T/out" && ! grep -q denied "$T/out"'
 rm -f "$DATA/state/approvals.json"
 
 TYPO=$T/typo
@@ -1053,6 +1064,9 @@ rm -f "$DATA/operators.lock"
 ln -s "$T/elsewhere" "$DATA/operators.lock"
 "$SBIN" token renew root --data "$DATA" > "$T/out" 2>&1; RC=$?
 check "j10c a symbolic link is not followed" eval 'is "$RC" 1 && grep -q "symbolic link" "$T/out" && [ ! -e "$T/elsewhere" ]'
+"$SBIN" token agent new 'bad id' --data "$T/data4" > "$T/out" 2>&1; RC=$?
+check "j10d token agent new refuses an id the server would not take" \
+    eval 'is "$RC" 1 && grep -qF "invalid app id '"'bad id'"'" "$T/out" && ! grep -q "tc-" "$T/out"'
 
 echo
 echo "summary:"

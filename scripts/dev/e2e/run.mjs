@@ -35,9 +35,11 @@ globalThis.Uint8Array = class extends LEAK.Plain {
 </script>
 $1`));
 
-const port = 18400 + Math.floor(Math.random() * 1500);
+// Port 0: Chrome takes a free port and writes it to DevToolsActivePort in its
+// profile. A number picked here may already belong to something else.
+const portFile = WORK + '/chrome-profile/DevToolsActivePort';
 const log = fs.openSync(WORK + '/chrome.out', 'a');
-const chrome = spawn(CHROME, ['--headless=new', '--remote-debugging-port=' + port,
+const chrome = spawn(CHROME, ['--headless=new', '--remote-debugging-port=0',
   '--remote-debugging-address=127.0.0.1', '--user-data-dir=' + WORK + '/chrome-profile', '--no-first-run',
   '--no-default-browser-check', '--disable-extensions', '--disable-sync', '--disable-background-networking',
   '--disable-component-update', '--no-proxy-server', '--password-store=basic', '--use-mock-keychain', 'about:blank'],
@@ -65,7 +67,11 @@ let exitCode = 1;
 try {
   let target;
   for (let i = 0; i < 150 && !target; i++) {
-    try { target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page'); } catch {}
+    try {
+      const port = parseInt(fs.readFileSync(portFile, 'utf8'), 10);
+      const list = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2000) });
+      target = (await list.json()).find((t) => t.type === 'page');
+    } catch {}
     if (!target) await sleep(100);
   }
   if (!target) throw new Error('Chrome did not start (see ' + WORK + '/chrome.out)');

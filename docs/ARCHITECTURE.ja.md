@@ -143,7 +143,7 @@ venue から報告するもののうち、ログ以外はすべて**記録（rec
 `serve` は、1つのポートで HTTP サーバー（同梱の httplib による）をホストするヘッドレスな TrussC アプリです。以下に応答します：
 
 - **取り込み**（venue から）：`POST /api/v/<id>/records`（ハートビート、イベント、サムネイル、ステータス画像。枠に入れる。記録の配送を参照）と `POST /api/v/<id>/log`（ログ行）。記録はどの種類も1つの取り込み関数を通ります：時刻を直す、書く、確認を返す、生きていた時刻を進める、通知するか決める。pairing と token からの id の引き当ては `POST /api/v/pair` と `/api/v/whoami` です。venue のワイヤーの全部は [protocol](PROTOCOL.ja.md) にあります。
-- **読み取り**（ダッシュボード用）：`GET /api/apps`、`/api/thumb/<id>`、`/api/image/<id>/<name>`、`/api/history/<id>`（ハートビートの時系列）、`/api/log/<id>?after=<seq>`、`/api/alert/<id>?after=<seq>`。
+- **読み取り**（ダッシュボード用）：`GET /api/apps`、`/api/thumb/<id>`、`/api/image/<id>/<name>`、`/api/history/<id>`（ハートビートの時系列）、`/api/log/<id>?after=<seq>`、`/api/alert/<id>?after=<seq>`。`/api/apps` は app ごとに `thumbAgeSec`（いちばん新しいサムネイルからの秒数。静止した画面の重複フレームも数える。最初の1枚までは無し）と `thumbEverySec`（この serve が受け取ったサムネイルの間隔の、直近5つの中央値。2枚届くまでは無し）も返すので、サムネイルの遅れと遅い `--thumb-interval` を見分けられます。どちらもサーバーの時計での record の時刻（venue の時計のずれは直したもの）を使い、メインのサムネイルだけを数えます（名前付きの画像は数えません）。
 - **コマンドチャンネル**（venue から）：`POST /api/v/<id>/control`（コマンドを取りに来て結果を返す poll）と `POST /api/v/<id>/live`（live のフレーム、枠に入れる）。コマンドチャンネルの節を参照。
 - **コマンドブリッジ**：`POST /api/command/<id>` はアプリ宛てのコマンドを積み、結果が返るまでブロックします。`POST /api/input/<id>` は live 中の入力を積み、すぐに返ります。
 - **ダッシュボード**（`/`）——1枚の HTML ページと、その CSS とスクリプト。すべてこのサーバーから出し、ほかからは何も読みません。ファイルは `server/dashboard/` にあり（`index.html`、`dashboard.css`、`dashboard.js`。`/help/notify` の webhook ガイドは `notify-help.html` と `notify-help.css`）、ビルドがバイナリに埋め込みます（`server/embed-dashboard.cmake`）。だから `anchorbolt-server` は今も横にファイルを要りません。CSS と JS は `/assets/<name>.<hash>.<ext>` で出します。hash はファイルの SHA-256 の先頭 16 桁（hex）です：ブラウザは1年持っていてよく（`Cache-Control: immutable`）、新しいビルドは新しい名前を付けます。ページ自体は `no-cache` です。違う名前、知らない名前は 404 です。どれもログインは要りません：API が 401 を返すと、ページが自分のログインを出します。アップグレードの後、再起動の直前に読み込んだページは、新しいバイナリにもう無いアセットを求めることがあります（404）。再読み込みで直ります。
@@ -156,9 +156,11 @@ connect-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none';
 form-action 'self'; require-trusted-types-for 'script'
 ```
 
-インラインのスクリプトとスタイルは許さず、ファイルにもありません：`<script>` や `<style>` のブロックも、`style="..."` 属性も、`on...=` のハンドラーもありません（スクリプトの `el.style.x = ...` は許されます）。Trusted Types を必須にしているので、文字列が `innerHTML` などの HTML の sink に渡ることはありません：スクリプトは DOM を DOM の呼び出しで組み、カードのマークアップは `index.html` の `<template>` です。画像は、live のフレームが `blob:`、tool console でツールの呼び出しが返した画像が `data:` です（Screenshot ボタンは `data:` の URL をダウンロードのリンクで落とすので、`img-src` には関わりません）。live のフレームはこのサーバーから `fetch()` で来ます（`connect-src 'self'`）。ポリシーと一緒に `Cross-Origin-Opener-Policy: same-origin`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY` を付けます。ほかの返事（JSON、live のストリーム、ダウンロード、CSS と JS、エラー）はすべて `default-src 'none'; frame-ancestors 'none'` です。画像（`image/jpeg`。出している型はこれだけです）は `default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'` です：画像を1つだけタブで開くと、ブラウザ自身のビューアーがインラインのスタイルで自分を整えるので、それを動かすためです（JPEG はスクリプトもスタイルも持ちません）。どの返事にも `X-Content-Type-Options: nosniff` が付きます。OAuth のページは nonce 付きの自分のポリシーを持ちます（「OAuth での接続」を参照）。`scripts/dev/dashboard-smoke.sh` がヘッダーを確かめ、headless Chrome でページをひと通りクリックします。違反の報告が1つもないことが条件です。
+インラインのスクリプトとスタイルは許さず、ファイルにもありません：`<script>` や `<style>` のブロックも、`style="..."` 属性も、`on...=` のハンドラーもありません（スクリプトの `el.style.x = ...` は許されます）。Trusted Types を必須にしているので、文字列が `innerHTML` などの HTML の sink に渡ることはありません：スクリプトは DOM を DOM の呼び出しで組み、カードのマークアップは `index.html` の `<template>` です。画像は、live のフレームが `blob:`、tool console でツールの呼び出しが返した画像が `data:` です（Screenshot ボタンは `data:` の URL をダウンロードのリンクで落とすので、`img-src` には関わりません）。live のフレームはこのサーバーから `fetch()` で来ます（`connect-src 'self'`）。ポリシーと一緒に `Cross-Origin-Opener-Policy: same-origin`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY` を付けます。ほかの返事（JSON、live のストリーム、ダウンロード、CSS と JS、エラー）はすべて `default-src 'none'; frame-ancestors 'none'` です。画像（`image/jpeg`。出している型はこれだけです）は `default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'` です：画像を1つだけタブで開くと、ブラウザ自身のビューアーがインラインのスタイルで自分を整えるので、それを動かすためです（JPEG はスクリプトもスタイルも持ちません）。どの返事にも `X-Content-Type-Options: nosniff` が付きます。`/api/` の下と `/mcp` の返事（JSON、テキスト、画像、ダウンロード、live のストリーム、エラー）にはすべて `Cache-Control: no-store` が付くので、ブラウザもプロキシも呼び出しの引数、ログ、トークンを手元に残しません。OAuth のページは nonce 付きの自分のポリシーを持ちます（「OAuth での接続」を参照）。`scripts/dev/dashboard-smoke.sh` がヘッダーを確かめ、headless Chrome でページをひと通りクリックします。違反の報告が1つもないことが条件です。
 
-ダッシュボードは**ウォール**（アプリごとのライブサムネイル、緑／赤、タブでグループ化）を表示し、クリックすると**詳細ビュー**を表示します：より大きなライブサムネイル、fps／メモリ／カスタムのグラフ、カスタム画像ストリーム、イベント一覧、そして重要度で色分けされ検索可能なログパネル。
+ダッシュボードは**ウォール**（アプリごとのライブサムネイル、緑／赤、タブでグループ化）を表示し、クリックすると**詳細ビュー**を表示します：より大きなライブサムネイル、fps／CPU／メモリ／カスタムのグラフ、カスタム画像ストリーム、イベント一覧、そして重要度で色分けされ検索可能なログパネル。
+
+**CPU %。** health の poll は `tc_get_health` を `threads: true` 付きで呼び、`start` は続く2回の返事の CPU 時間（プロセスの `cpuSeconds`、thread ごとの `threadCpuSeconds`）から health の値を2つ作ります。`cpuPercent` はプロセス全体（100 で core 1つが埋まった状態なので、multi-thread のアプリは 300 にもなる）、`cpuThreadMaxPercent` は両方の返事にある thread のうち一番忙しいもの（最大 100）。返事の間の時間は venue の monotonic な時計で測ります。run の最初の返事と、カウンタが戻った時や pid が変わった時の返事からは何も出ません。poll は増えず、thread ごとの生の一覧は venue のマシンから出ません（`cpuSeconds` 自体は返事の他の項目と同じく送ります）。詳細ビューでは fps の後に `CPU 135 %` と出て、fps のグラフの下に **CPU (%)** のグラフが出ます。線がプロセス全体、薄い線が一番忙しい thread、100 に目安の線。Windows では `start` は `threads` を付けないので、`cpuThreadMaxPercent` と薄い線は出ません（TrussC は Windows で、アプリの thread の一覧をシステム全体の snapshot からアプリの main thread で作り、実測で1回 40〜60 ms かかるため）。`tc_get_health` が `cpuSeconds` を返さない version の TrussC でビルドしたアプリは、どちらの値も送らず、何も表示されません。`anchorbolt cpu-selftest`（help には出さない）で計算を確かめます。
 
 **インシデントバッジ：** アプリのあらゆるイベント（`restart` / `up` / `down` / `update` / `stop` / `alert`）が詳細ビューのイベント一覧に載り、インシデント（`restart` / `down` / `alert`）はさらに、オペレーターが Clear をクリックするまでウォールのカードに赤いバッジを点灯させます——だから「osaka が夜のうちに3回再起動した」ことが、翌朝に何も開かなくても目に入ります。
 
@@ -197,7 +199,7 @@ anchorbolt-data/
 
 **取り込みの上限**（アプリごと、venue 側からの入力）：4 MiB を超えるサムネイル／ステータス画像は拒否（413）、1アプリが持てる名前付きステータス画像は最大32枚（429）、16 MiB を超える HTTP ボディも拒否します。拒否のたびにログに残ります。JSON エンドポイント（`/mcp`、ダッシュボード API、エージェントの記録とログの送信）は `Content-Type: application/json` が必須です（`anchorbolt start` は送信済み）。
 
-**保持期間**（`--keep-days`、デフォルト90、0 = 無期限）は、区切りより古い JSONL と画像を1時間ごとに間引きます。サムネイルにはさらに追加の間引きがあります：直近24時間は完全に保持し、それより古いショットは1時間あたり1枚まで薄めます。これは**`start` の `--log-keep` とは独立**しています——削除がどちらの方向にも伝播することはなく、サーバーは通常 venue のマシンよりも*長く*データを保持します（事後調査こそがサーバーの存在理由だからです）。すべての間引きはファイル名の文字列計算で行われ、mtime もパースも使いません。
+**保持期間**（`--keep-days`、デフォルト90、0 = 無期限）は、区切りより古い JSONL と画像を1時間ごとに間引きます。サムネイルにはさらに追加の間引きがあります：直近24時間は完全に保持し、それより古いショットは1時間あたり1枚まで薄めます。これは**`start` の `--log-keep` とは独立**しています——削除がどちらの方向にも伝播することはなく、サーバーは通常 venue のマシンよりも*長く*データを保持します（事後調査こそがサーバーの存在理由だからです）。保存したファイルの間引きはすべてファイル名の文字列計算で行われ、mtime もパースも使いません。`state/approvals.json` には承認ごとに状態の行（誰が、どの app の、どのツールを、いつ求めたか、決定、呼び出しがうまくいったか）だけを書き、引数や結果は書きません。承認の期限（`expires`）から数えて、approved の行は `--keep-days` が過ぎたら、denied と expired の行は `--keep-days` に関係なく24時間後に消します（`get_approval` で poll しているクライアントが結果を読めるように）。
 
 行はすべて残しますが、丸ごと24時間より前の日ごとの JSONL（今日と昨日以外）は `<name>.jsonl.lz4` に圧縮して保存します。標準の LZ4 frame 形式なので `lz4cat` で読めます（ハートビートの1日分はおよそ7分の1）。圧縮済みの日に後から再送された行は、隣の plain な `<name>.jsonl` に入り、次の1時間ごとの処理で `.lz4` に frame として追記されます。ダッシュボード、MCP ツール、エクスポートはどちらの形も読みます。バックアップや手で見るときは `lz4cat heartbeat-<day>.jsonl.lz4`（plain なファイルがあればそれも）でその日の中身になります。
 
@@ -298,7 +300,7 @@ speed と balanced の幅の上限は、mode の上限、browser の `w`、`serv
 
 **エージェントトークン**（`config/apps.json` 内、`{app-id: {token: <sha256>, group, hidden}}`——アプリの唯一の台帳で、各アプリのグループと表示状態も一緒に持ちます）——アプリの、送信専用のアイデンティティ。**オープンモードはありません**：すべての取り込みリクエストとコマンドチャンネルのリクエストが認証を通らなければならず、fleet はデフォルトで閉じていて、URL を知っているだけでは何もできません。id は発行時にトークンに束縛され、アプリは id を自分で名乗るのではなくトークンから導出します（`POST /api/v/whoami`、ハッシュの逆引き）——だから `--id` は存在せず、エージェントトークンが漏れたときの被害範囲もそのアプリ1つの偽データに限られ、別の id へのなりすましはできません。`--server` を指定しないアプリはこれをすべてスキップします（ローカル専用の監視にトークンは不要）。
 
-**オペレータートークン**（`config/operators.json`、`{name: {id, role, hash, created, scope}}`）——ダッシュボードにいる人間（と AI）。ロールは **viewer**（読み取り専用）、**operator**（＋再起動／アップデート／リブート／コントロール／アラートのクリア）、**admin**（＋設定ページ）。live view はコントロールとセットなので operator 以上が要ります。このクラスには*オープンモードがあります*：オペレーターが1人も登録されていなければダッシュボードは開放状態です（ブートストラップ経路——最初の admin を発行するために設定ページへ到達できるように）。オペレーターが1人でも登録されていれば、ダッシュボードはログインを要求します。`serve --require-auth` を付けるとオープンモードが無効になり、オペレーターが1人もいない間はロールが必要な呼び出しがすべて拒否されます（`anchorbolt-server token operator new` で作成するまで）。`operators.json` が存在するのに読めない（壊れている、JSON オブジェクトでない）場合は、常にアクセスを拒否し、ログに記録します。`serve --bind <addr>` で特定のインターフェースだけで待ち受けられます（HTTP ポートとコマンドチャンネルの両方）。例：リバースプロキシの背後なら `--bind 127.0.0.1`。トークンは **HttpOnly クッキー**に載るので（だから `<img>` のサムネイルも認証を通せます。これは `Authorization` ヘッダーではできないことです）、リクエストのたびにハッシュと再照合されます——だから、あるオペレーターを失効させれば、次のポーリング時にロックアウトされ、無効化すべきセッションテーブルもありません。`token renew` が替えるのは、そのオペレーターのトークンだけです。既にある名前で `token operator new` をすると（設定ページでも同じ）、オペレーターごと置き換わります：前のトークンも、その人がつないだ AI クライアントも使えなくなるので、ログインが漏れたときはこちらを使ってください。このファイルの変更は、serve からでも、横で実行したコマンドからでも、データディレクトリの `operators.lock` を取って行います。1.5秒以内に取れなければ、変更を断り、何も書きません。
+**オペレータートークン**（`config/operators.json`、`{name: {id, role, hash, created, scope}}`）——ダッシュボードにいる人間（と AI）。ロールは **viewer**（読み取り専用）、**operator**（＋再起動／アップデート／リブート／コントロール／アラートのクリア）、**admin**（＋設定ページ）。live view はコントロールとセットなので operator 以上が要ります。このクラスには*オープンモードがあります*：オペレーターが1人も登録されていなければダッシュボードは開放状態です（ブートストラップ経路——最初の admin を発行するために設定ページへ到達できるように）。開放状態の間、serve が答えるのは、IP アドレス、`localhost`、マシン自身のホスト名（`.local` 付きも）、`--public-url` のホストに宛てたリクエストだけで、それ以外の `Host` には `421` を返します（`/api/v/` の venue エンドポイントは対象外）。オペレーターが1人でも登録されていれば、ダッシュボードはログインを要求します。`serve --require-auth` を付けるとオープンモードが無効になり、オペレーターが1人もいない間はロールが必要な呼び出しがすべて拒否されます（`anchorbolt-server token operator new` で作成するまで）。`operators.json` が存在するのに読めない（壊れている、JSON オブジェクトでない）場合は、常にアクセスを拒否し、ログに記録します。`serve --bind <addr>` で特定のインターフェースだけで待ち受けられます（HTTP ポートとコマンドチャンネルの両方）。例：リバースプロキシの背後なら `--bind 127.0.0.1`。トークンは **HttpOnly クッキー**に載るので（だから `<img>` のサムネイルも認証を通せます。これは `Authorization` ヘッダーではできないことです）、リクエストのたびにハッシュと再照合されます——だから、あるオペレーターを失効させれば、次のポーリング時にロックアウトされ、無効化すべきセッションテーブルもありません。`token renew` が替えるのは、そのオペレーターのトークンだけです。既にある名前で `token operator new` をすると（設定ページでも同じ）、オペレーターごと置き換わります：前のトークンも、その人がつないだ AI クライアントも使えなくなるので、ログインが漏れたときはこちらを使ってください。このファイルの変更は、serve からでも、横で実行したコマンドからでも、データディレクトリの `operators.lock` を取って行います。1.5秒以内に取れなければ、変更を断り、何も書きません。
 
 **スコープ**はオペレーターが見られる範囲を狭めます：グループ名または `app:<id>` エントリの配列で、空はすべてを意味します。スコープ外のアプリはどこでも 404 になります——ウォール、アプリごとの全エンドポイント、そしてフリートの `/mcp`——だから、アプリの存在そのものすら、スコープを絞られたクライアントには漏れません。
 
@@ -447,7 +449,7 @@ claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
 
 ツール：`list_apps`、`search_logs`、`tail_logs`、`get_events`、`get_health_history`、`list_screenshots`、`get_screenshot`（本物の MCP イメージブロックを返すので、アシスタントはインスタレーションを*見る*ことができます）、`restart_app`、`reboot_machine`、そして各アプリ自身の MCP ツールへの `app_list_tools` / `app_call` パススルー。パススルーは、すべてのアプリのツールをフリートのツール一覧にミラーするのではなく、アプリを引数に取る2つの固定プロキシを使います——だから、いくつのアプリが接続しても一覧は固定のままです。ロールは適用されます：viewer には読み取り専用のツールが与えられ、`restart_app`、`reboot_machine`、変更を伴う `app_call` には operator が必要です（変更を伴うツールはアプリが登録したときにだけ存在します）。
 
-> **ツール呼び出しの行き先。** フリート MCP（`app_call`、`app_list_tools`、`restart_app`、`reboot_machine`）や、ダッシュボードのツールコンソールとリモートコントロールからのツール呼び出しとその結果（スクリーンショットやアプリのステータスを含む）は、平文のままサーバーを通ります。通信路で守っているのは接続の TLS（HTTPS で接続している場合）だけです。サーバーはそれらを届けるまでメモリに置くだけで、ディスクには書きません。例外は承認キューに入った呼び出しで、引数と、承認後はその結果が `state/approvals.json` に残ります。信頼できるサーバーでだけ使ってください。
+> **ツール呼び出しの行き先。** フリート MCP（`app_call`、`app_list_tools`、`restart_app`、`reboot_machine`）や、ダッシュボードのツールコンソールとリモートコントロールからのツール呼び出しとその結果（スクリーンショットやアプリのステータスを含む）は、平文のままサーバーを通ります。通信路で守っているのは接続の TLS（HTTPS で接続している場合）だけです。サーバーはそれらを届けるまでメモリに置くだけで、ディスクには書きません。承認キューに入った呼び出しは、誰が、どの app の、どのツールを、いつ求めたかと決定が `state/approvals.json` に残ります。引数と結果はメモリにだけ置き、リクエストが終わってから長くて24時間です。信頼できるサーバーでだけ使ってください。
 
 ### OAuth での接続
 
@@ -478,14 +480,14 @@ claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
 
 ### 承認キュー
 
-変更を伴う `/mcp` 呼び出し（`restart_app`、`reboot_machine`、`tc_get_*` 以外の `app_call`）は直接実行されません：**人間の承認**を待つキューに入ります。呼び出しは約20秒だけ決定を待ち——誰かがダッシュボードにいるとき、承認は数秒で済むことが多いので——未決なら pending チケット（`ap-xxxxxx`）を返します。AI は読み取り専用の `get_approval` ツールでそれをポーリングします。承認 → アクションは serve の内部で実行され、結果がチケットに載る。拒否 → `denied by <名前>`。`--approval-ttl`（デフォルト 900 秒）を過ぎても未決なら失効。読み取りツールは決してキューされません。
+変更を伴う `/mcp` 呼び出し（`restart_app`、`reboot_machine`、`tc_get_*` 以外の `app_call`）は直接実行されません：**人間の承認**を待つキューに入ります。呼び出しは約20秒だけ決定を待ち——誰かがダッシュボードにいるとき、承認は数秒で済むことが多いので——未決なら pending チケット（`ap-xxxxxx`）を返します。AI は読み取り専用の `get_approval` ツールでそれをポーリングします。承認 → アクションは serve の内部で実行され、結果がチケットに載る（メモリに24時間。その後はうまくいったかだけ）。拒否 → `denied by <名前>`。`--approval-ttl`（デフォルト 900 秒）を過ぎても未決なら失効。読み取りツールは決してキューされません。
 
 決定の方法は2つ、どちらも人間専用です——`/mcp` 側には意図的に approve ツールが存在しないので、AI が自分のリクエストを自己承認することは構造的にできません：
 
-- **ダッシュボード：** スコープがそのアプリを含む operator 以上に、ヘッダーへ `approvals N` カプセルが現れます。パネルで Approve / Deny。
+- **ダッシュボード：** スコープがそのアプリを含む operator 以上に、ヘッダーへ `approvals N` カプセルが現れます。パネルで Approve / Deny。`call` の場合、`GET /api/approvals` と `POST /api/approvals/decide` の返事は、serve がまだ持っている間、その `args`（受け取ったまま）を含みます。決定できる人にだけです：スコープがそのアプリを含む operator か admin のダッシュボードセッション（オープンモードでは全員）。viewer と共有リンクには引数無しの項目を返します。16 KB を超える引数は省き、`argsBytes` でその大きさを示します。MCP の返事（`get_approval`、チケット）と通知には決して含めません。
 - **サーバーマシン：** `anchorbolt-server approvals list | approve [id] | deny [id]`。ID は一意なプレフィックスで指定できます（`approve 3f`）。pending が1件だけなら ID は省略可能です。CLI の決定は `state/approval-decisions/` 以下に1決定1ファイルで書かれ、serve のスイーパー（約2秒周期）が拾います——だから CLI が serve 自身の `state/approvals.json` 書き込みと競合することはなく、実行（コマンドチャンネルが必要）は常に serve の内部で行われます。
 
-キューは `state/approvals.json` に永続化され、serve の再起動を生き延びます。`--data` なしでデータディレクトリを見つけるために、CLI は serve が起動時に書く**ランタイムポインター**——プラットフォームの状態ディレクトリ（Linux は `~/.local/state/anchorbolt/`、macOS は `~/Library/Logs/anchorbolt/`、Windows は `%LOCALAPPDATA%\anchorbolt\`）内の `serve.json`（`dataDir`・`port`・`pid`）——を読みます。解決順は：明示的な `--data` > `./anchorbolt-data` > ポインター（そのディレクトリが実在する間だけ信用されます。serve の起動ごとに書き直され、削除はされないので、serve が停止していてもキューのファイルに対して CLI は動き続けます）。ポインターはユーザーごとです：CLI は serve プロセスと同じユーザーで実行してください。
+キューの状態の行は `state/approvals.json` に書かれますが、待っている呼び出しの引数は書かれません。そのため serve の再起動のときに pending だったリクエストは expired（「by server restart」）になり、AI クライアントはもう一度求めることになります。再起動の後の approved のエントリは、呼び出しがどうなったかは答えますが、結果は返しません。`--data` なしでデータディレクトリを見つけるために、CLI は serve が起動時に書く**ランタイムポインター**——プラットフォームの状態ディレクトリ（Linux は `~/.local/state/anchorbolt/`、macOS は `~/Library/Logs/anchorbolt/`、Windows は `%LOCALAPPDATA%\anchorbolt\`）内の `serve.json`（`dataDir`・`port`・`pid`）——を読みます。解決順は：明示的な `--data` > `./anchorbolt-data` > ポインター（そのディレクトリが実在する間だけ信用されます。serve の起動ごとに書き直され、削除はされないので、serve が停止していてもキューのファイルに対して CLI は動き続けます）。ポインターはユーザーごとです：CLI は serve プロセスと同じユーザーで実行してください。
 
 `serve --auto-approve` で従来の直接実行に戻せます（20秒の待ちが割に合わない、信頼できる LAN など）。そのときは、呼び出しごとに、何を、どのアプリに、誰がしたかをログに残します（引数は残しません）。
 
@@ -560,6 +562,27 @@ TeamViewer の Windows / macOS の ID と、root 無しの `teamviewer info` は
 
 ---
 
+## Scheduled hours
+
+Alerts if the app is offline during these hours. AnchorBolt does not start or stop it.（この時間にアプリが offline なら知らせます。AnchorBolt がアプリを起動したり止めたりはしません。）
+
+- アプリごとに、time zone と、曜日ごとに1つの範囲か無しを持ちます。保存先はアプリの他の設定と同じ `config/apps.json` の `scheduledHours` です：
+
+  ```json
+  {"tz": "Asia/Tokyo",
+   "week": {"mon": null, "tue": {"from": "09:05", "to": "19:30"}, "wed": {"from": "09:05", "to": "19:30"},
+            "thu": null, "fri": null, "sat": null, "sun": null}}
+  ```
+
+  `tz` は server が読める IANA の zone 名です。時刻はその zone の時計の `HH:MM`（2桁ずつ）で、`from` は 00:00 から 23:59、`to` は 00:00 から 24:00 です。`from` は含み、`to` は含みません。`to` が `from` より後ならその日のうちに終わり、前なら次の日の `to` に終わり（月曜 22:00 から 05:00 なら火曜の朝まで）、同じならちょうど 24 時間です。`to` の `00:00` は `24:00`（始まった日の終わり）として保存します。範囲は始まる曜日のものです。隣の曜日の範囲と接しても重なってもかまいません。書いていない曜日は無しです。全部の曜日が無しの週も正しい値です（そのアプリは動いている予定が無い）。
+- 書き換えられるのは dashboard の session の operator 以上で、scope の検査は description と同じです：`POST /api/app/scheduled-hours {app, scheduledHours}`、`null` で消します。200 `ok`。400 は1行の理由付き（`unknown time zone`、`mon to: invalid time "25:00" (HH:MM, 00:00 to 24:00)`、知らない key など）。viewer と share link は 403、scope 外か知らないアプリは 404 です。server は7つの曜日を全部入れた形で保存します。変更はすべてアプリの event `hours` になります：`scheduled hours changed by <name>` / `scheduled hours cleared by <name>`。
+- どの role も `GET /api/apps` でアプリごとに読めます：`scheduledHours`（未設定なら無し）、`hours`（`unset` / `in` / `out`）、`hoursUntil`（`in` のとき、今を含む範囲の終わり。そこまでに始まる範囲があれば、その終わりまで続けます。それが丸1週間続く、つまり終わらない hours なら無し）、`nextFrom`（`out` で、どこかの曜日に範囲があるとき、次の開始）。どちらも `{unix, day, time, today}` の形です（`day` と `time` はその zone のもの、`today` はそこでまだ今日かどうか。`24:00` の終わりは次の日の `00:00` になります）、そしてアプリが offline の間だけ `offlineSince`（最後の記録の unix 秒）と `offlineCause`（その 15 秒前より後に clean stop があれば `stop`、無ければ `noStop`）。offline のアプリは、hours が `out` でなければ alert です。
+- fleet MCP の `list_apps` は `hours`（`out` なら `nextFrom` も）を返します。MCP からは変えられません。
+- hours が変えるのは、offline をどれだけ大きく知らせるかだけです（通知を参照）。
+- DST：範囲は、始まる日の日付と時計の `from` から、時計の `to`（日付をまたぐなら次の日）までです。どちらも時点に直し、in か out かは今の時点と比べて決めます：切り替えで飛ばされる時刻は、時計がそこを飛び越えた時点、2回ある時刻は1回目です（2回ある 02:30 に終わる範囲は1回目で終わり、もう一度は始まりません）。保存した zone を server が動いている間に読めないときは、そのアプリを `unset` として扱い、serve の log に1度だけ notice を出します（次に保存した後はまた1度）。
+
+---
+
 ## 通知
 
 外向きの通知はすべて、1つのテンプレート式 Webhook エンジンが配送します：通知先の各エントリ（内部名は「sink」）は URL と、`{{app}}` `{{event}}` `{{msg}}` `{{time}}` のプレースホルダを持つ任意の body テンプレートのことで、プリセット（slack / discord / ntfy / uptime-kuma）はそれを埋めるだけです。配送は通知先ごとのキューとバックオフを備えた at-least-once（少なくとも1回）です——ネットワーク断の間はイベントを保持して回復を待ち、4xx はそのイベントを破棄します（壊れた Webhook URL を永遠にリトライしてはいけないからです）。
@@ -574,7 +597,8 @@ TeamViewer の Windows / macOS の ID と、root 無しの `teamviewer info` は
 - **`approval`** — 変更を伴う AI の呼び出しが承認キューに入った。
 - **`remote-desktop`** — venue の remote desktop の ID が変わった（Remote desktop の link を参照）。
 - **`description`** — operator がアプリの description を変えた。
-- **`offline` / `online`** — `--offline-after`（デフォルト60秒）より新しい記録が無いことと、その回復。死んだマシンは自分の死を報告できません——沈黙が見えるのはサーバーだけです。ウォッチャーは初回スキャンでベースラインを取るだけなので、serve の再起動が昔に消えたアプリを再通知することはなく、再送されたバックログで `online` になることもありません（上の「生きていた時刻」を参照）。
+- **`hours`** — operator がアプリの scheduled hours を変えた。
+- **`offline` / `online`** — `--offline-after`（デフォルト60秒）より新しい記録が無いことと、その回復。死んだマシンは自分の死を報告できません——沈黙が見えるのはサーバーだけです。アプリの registry（`state/apps-health.json`）に、アプリごとに offline だったか、その offline を通知したか（`offline`、`announced`）を残すので、serve を再起動しても、昔に消えたアプリを通知し直さず、送るべき `online` も忘れません：再起動の前に通知した offline には、再起動の後に `online` が届きます。serve が止まった時に online だったアプリは、serve がどれだけ止まっていても、起動から `--offline-after` の間に報告すればよく、その間ずっと黙っていたときだけ新しい offline になります。古い serve の registry にはこの印が無いので、registry を最後に書いた時に最後の記録が `--offline-after` より古ければ offline とみなし、clean stop の後でなければ通知済みとみなします。registry に無い（失った、読めない）けれどサムネイルから分かるアプリは、最初に報告するまで、通知していない offline として扱います：hours が `in` なら最初のスキャンで通知し、それ以外は静かです。registry を失っても全アプリを呼び出すことはありません。猶予は serve が待ち受けを始めた時から数えます。ウォール（`/api/apps` の `offline`、それと一緒に出る `offlineSince` / `offlineCause`）も同じ猶予に従います：猶予の間のアプリは offline と出ず、黙ったままのアプリは通知するスキャンで赤になります。`ageSec` は本当の沈黙の長さのままです。offline として戻したアプリと、サムネイルから作り直したアプリは、最初から報告するまで offline と出ます。uptime-kuma の beat は今までどおり沈黙だけで決まります：再起動の後に一度も報告の無いアプリには beat を送りません。scheduled hours の無いアプリで以前と違うのは1点だけです：serve が止まった時に online だったアプリが、serve が待ち受けを再開してから `--offline-after` の間に報告しなければ、その猶予の後に offline として通知します。以前は、serve の再起動の時点ですでに黙っていたアプリについて通知することはありませんでした。再送されたバックログで `online` になることはありません（上の「生きていた時刻」を参照）。
 
 venue からのイベントは、起きてから `--notify-within`（デフォルト600秒）以内なら通知します。それより古いものは、再送のまとまりごとに1通のまとめになります（記録の配送を参照）。
 
@@ -619,7 +643,15 @@ Restart Manager による停止の後は、マシンは動いているのにス�
 
 **タスク スケジューラからスーパーバイザーを起動する場合**（Windows 用の `anchorbolt autostart` はまだありません）：新しいタスクは既定で、コンピューターがバッテリ電源に切り替わると停止され、バッテリ電源では開始されず、3 日間動き続けると停止されます。USB でつないだ UPS はバッテリとして見えるので、停電した瞬間にタスクが——そしてアプリも——終わらされます。シャットダウンよりずっと前です（そのとき `stop` が記録されるかは未確認。表を参照）。タスクのプロパティで次の 3 つのチェックを外してください（英語版 Windows の表記。日本語版では同じ位置にある同じ意味の項目）：*Conditions → Stop if the computer switches to battery power*、*Conditions → Start the task only if the computer is on AC power*、*Settings → Stop the task if it runs longer than*（3 days）。
 
-トレードオフも正直に：マシンが正常にシャットダウンした後、*戻ってこなかった*場合、Webhook は鳴りません——ウォールの赤ドットだけが手がかりです。「10時までに必ず起動していること」を固く保証したいアプリには、uptime-kuma のモニター（scope `app:<id>`）を向けてください——Kuma はこのロジックとは独立に、push の欠如そのものに自分のスケジュールで警報を鳴らします。
+これは scheduled hours の無いアプリの規則です。hours があるアプリでは、stop ではなく hours で決めます：
+
+- `in`：clean stop の後でも offline を通知します（`offline during scheduled hours (after a stop)`）。stop が言えるのは venue が止まる処理を走らせられたことだけで、人が止めるつもりだったことではありません：停電で UPS がマシンを落としても clean stop になります。
+- `out`：stop があっても無くても offline は通知しません。
+- offline でまだ通知していないアプリは、hours が始まった時点で通知します（`offline at the start of scheduled hours`）。朝に誰も電源を入れなかったマシンはこれで気づけます。offline のアプリが hours の中に入るように hours を設定したとき、hours が始まったときに serve が止まっていたときも同じです（`offline during scheduled hours`）。
+- hours の外で stop なしに始まった offline の間に hours を消すと（または zone が読めなくなると）、hours の無いアプリと同じように通知します（`(no stop received - unexpected)`）。
+- `online` は、通知した offline の後だけ通知します。serve を再起動しても同じです。
+
+トレードオフも正直に：マシンが正常にシャットダウンした後、*戻ってこなかった*場合、Webhook は鳴りません——ウォールの赤ドットだけが手がかりです（その間に scheduled hours が始まるアプリは別です）。「10時までに必ず起動していること」を固く保証したいアプリには、uptime-kuma のモニター（scope `app:<id>`）を向けてください——Kuma はこのロジックとは独立に、push の欠如そのものに自分のスケジュールで警報を鳴らします。
 
 サーバー側の uptime-kuma は、scope をちょうど1つの `app:<id>` に絞ることを要求します——そのアプリの記録が新鮮で、ハートビートがアプリの無応答を示していない間だけ push し、venue 側の kuma エントリと同じ意味になります。より広い scope の kuma には健全な「healthy」の定義が無いため、読み込み時に警告して弾かれます。
 
