@@ -13,6 +13,7 @@
 #include <iostream>
 #include <random>
 #include <regex>
+#include <set>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -54,14 +55,43 @@ bool isMessageFile(const string& name) {
            name.compare(name.size() - 5, 5, ".json") == 0;
 }
 
-string pathText(const fs::path& path) {
-    auto utf8 = path.u8string();
-    return string(utf8.begin(), utf8.end());
+string pathText(const fs::path& path) noexcept try {
+#ifdef _WIN32
+    const auto& native = path.native();
+    return msgtext::utf16ToUtf8Lenient(u16string(native.begin(), native.end()));
+#else
+    return msgtext::utf8Lenient(path.native());
+#endif
+} catch (...) {
+    return {};
 }
+
+namespace {
+// Test the original encoding, not the presence of U+FFFD in the result:
+// a literal replacement character is a perfectly representable filename.
+bool exactName(const fs::path& name) {
+#ifdef _WIN32
+    const auto& native = name.native();
+    for (size_t i = 0; i < native.size(); ++i) {
+        const auto c = native[i];
+        if (c >= 0xd800 && c <= 0xdbff) {
+            if (++i == native.size() || native[i] < 0xdc00 || native[i] > 0xdfff)
+                return false;
+        } else if (c >= 0xdc00 && c <= 0xdfff) return false;
+    }
+    return true;
+#else
+    return msgtext::validUtf8(name.native());
+#endif
+}
+} // namespace
 
 vector<fs::path> take(const fs::path& inbox, int64_t nowMs,
                       const function<void(const string&)>& log) {
     vector<fs::path> files;
+    // Native names avoid conflating different invalid byte/surrogate sequences.
+    // start drains on its supervision thread; retain at most 100 for its lifetime.
+    static set<fs::path::string_type> loggedOddNames;
     size_t bad = 0;
     error_code ec;
     fs::directory_iterator it(inbox, ec), end;
@@ -69,10 +99,16 @@ vector<fs::path> take(const fs::path& inbox, int64_t nowMs,
     while (it != end) {
         try {
             const auto& file = it->path();
-            const string name = pathText(file.filename());
+            const auto filename = file.filename();
+            const string name = pathText(filename);
+            const bool messageFile = isMessageFile(name);
+            const bool foreignOddName = !messageFile && !exactName(filename);
+            if (foreignOddName && loggedOddNames.size() < 100 &&
+                loggedOddNames.insert(filename.native()).second)
+                log("[send-message] leaving foreign inbox entry with invalid name " + name);
             auto status = it->symlink_status(ec);
             if (!ec) {
-                if (isMessageFile(name)) {
+                if (messageFile) {
                     if (fs::is_regular_file(status)) files.push_back(file);
                     else {
                         bool removed = fs::remove(file, ec);
@@ -80,7 +116,7 @@ vector<fs::path> take(const fs::path& inbox, int64_t nowMs,
                             log("[send-message] " + string(removed ? "removed" : "cannot remove") +
                                 " non-regular inbox entry " + name + (ec ? ": " + ec.message() : ""));
                     }
-                } else if (name != ".supervisor" && fs::is_regular_file(status)) {
+                } else if (!foreignOddName && name != ".supervisor" && fs::is_regular_file(status)) {
                     auto written = fs::last_write_time(file, ec);
                     if (!ec) {
                         auto at = chrono::time_point_cast<chrono::milliseconds>(
@@ -90,8 +126,8 @@ vector<fs::path> take(const fs::path& inbox, int64_t nowMs,
                     }
                 }
             }
-        } catch (const exception&) {
-            // A name that cannot be converted must not hide later messages.
+        } catch (...) {
+            // One failing entry must not hide later messages.
         }
         ec.clear();
         it.increment(ec);
@@ -221,6 +257,9 @@ void printMessageHelp() {
         "  -         read the text from stdin\n"
         "Text: one line, at most 1000 bytes of UTF-8. Line breaks and tabs become\n"
         "spaces; control characters are removed.\n"
+        "On Windows PowerShell 5, non-ASCII text piped to send-message - arrives\n"
+        "as '?' (PowerShell converts it before it arrives); pass text as an\n"
+        "argument, or set $OutputEncoding = [Text.Encoding]::UTF8 first.\n"
         "\n"
         "Exit codes: 0 handed over (or queued, see stderr), 1 usage error,\n"
         "2 no paired app at <path>, 3 inbox full (too many unsent messages),\n"
@@ -309,7 +348,7 @@ int failure(int code, const string& text) {
 
 } // namespace
 
-int cmdSendMessage(const vector<string>& narrowArgs) {
+int cmdSendMessage(const vector<string>& narrowArgs) try {
     const int64_t at = unixMs();
 #ifndef _WIN32
     umask(077);
@@ -396,14 +435,19 @@ int cmdSendMessage(const vector<string>& narrowArgs) {
     uintmax_t bytes = 0;
     fs::directory_iterator it(inbox, ec), end;
     while (!ec && it != end) {
-        if (msginbox::isMessageFile(msginbox::pathText(it->path().filename())) &&
-            fs::is_regular_file(it->symlink_status(ec))) {
-            auto size = it->file_size(ec);
-            if (!ec) { ++count; bytes += size; }
-            else if (ec == errc::no_such_file_or_directory) ec.clear(); // drained meanwhile
+        try {
+            error_code entryError;
+            if (msginbox::isMessageFile(msginbox::pathText(it->path().filename()))) {
+                auto status = it->symlink_status(entryError);
+                if (!entryError && fs::is_regular_file(status)) {
+                    auto size = it->file_size(entryError);
+                    if (!entryError) { ++count; bytes += size; }
+                }
+            }
+        } catch (...) {
+            // Skip this entry; even an unreadable name must not block delivery.
         }
-        if (ec == errc::no_such_file_or_directory) ec.clear();
-        if (!ec) it.increment(ec);
+        it.increment(ec);
     }
     if (ec) return failure(1, "cannot inspect inbox: " + ec.message());
     if (count >= 200 || bytes >= 1048576)
@@ -421,10 +465,16 @@ int cmdSendMessage(const vector<string>& narrowArgs) {
              << msginbox::pathText(runPath) << endl;
     }
     return 0;
+} catch (const exception& e) {
+    fprintf(stderr, "anchorbolt send-message: unexpected error: %s\n", e.what());
+    return 1;
+} catch (...) {
+    fprintf(stderr, "anchorbolt send-message: unexpected error: unknown exception\n");
+    return 1;
 }
 
 int cmdMessageSelftest(const vector<string>&) {
-    int checks = 0, fails = 0;
+    int checks = 0, fails = 0, skipped = 0;
     auto expect = [&](const string& what, bool ok) {
         ++checks;
         if (!ok) { ++fails; cerr << "FAIL " << what << endl; }
@@ -470,6 +520,56 @@ int cmdMessageSelftest(const vector<string>&) {
     expect("all controls empty", msgtext::clean(controls + bidi + "\r\n\t").empty());
     const string japanese = "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e";
     expect("Japanese unchanged", msgtext::clean(japanese) == japanese);
+    struct Utf16Case {
+        const char* label;
+        u16string input;
+        string expected;
+        bool exact;
+    };
+    const vector<Utf16Case> utf16Cases = {
+        {"lone high surrogate", u16string(1, 0xd800), replacement, false},
+        {"lone low surrogate", u16string(1, 0xdc00), replacement, false},
+        {"emoji pair", u"\U0001f600", "\xf0\x9f\x98\x80", true},
+        {"Japanese", u"\u65e5\u672c\u8a9e", japanese, true},
+        {"separated surrogates", u16string{0xd800, u'a', 0xdc00}, replacement + "a" + replacement, false},
+        {"literal U+FFFD and controls", u"\ufffd\t\n  ", replacement + "\t\n  ", true}
+    };
+    for (const auto& sample : utf16Cases) {
+        expect(string("lenient UTF-16: ") + sample.label,
+               msgtext::utf16ToUtf8Lenient(sample.input) == sample.expected);
+        try {
+#ifdef _WIN32
+            fs::path p(wstring(sample.input.begin(), sample.input.end()));
+            expect("UTF-16 filename exactness", msginbox::exactName(p) == sample.exact);
+#else
+            fs::path p(sample.expected);
+#endif
+            expect("UTF-16 path text never throws", msginbox::pathText(p) == sample.expected);
+        } catch (...) {
+            expect("UTF-16 path text never throws", false);
+        }
+    }
+    const vector<pair<string, string>> utf8Cases = {
+        {"\xff", replacement}, {"\xe3\x81", replacement},
+        {"\xc0\xaf", replacement + replacement}, {japanese, japanese},
+        {"\xed\xa0\x80", replacement + replacement + replacement},
+        {"\xf0\x9f\x98\x80", "\xf0\x9f\x98\x80"},
+        {string("\0\t\n  ", 5) + replacement, string("\0\t\n  ", 5) + replacement}
+    };
+    for (const auto& sample : utf8Cases) {
+        expect("lenient UTF-8 conversion", msgtext::utf8Lenient(sample.first) == sample.second);
+        try {
+#ifdef _WIN32
+            // Windows paths use UTF-16; malformed native input is covered above.
+            fs::path p = fs::u8path(sample.second);
+#else
+            fs::path p(sample.first);
+#endif
+            expect("UTF-8 path text never throws", msginbox::pathText(p) == sample.second);
+        } catch (...) {
+            expect("UTF-8 path text never throws", false);
+        }
+    }
     expect("1000 bytes accepted", msgtext::withinLimit(msgtext::clean(string(1000, 'x'))));
     expect("1001 bytes refused", !msgtext::withinLimit(msgtext::clean(string(1001, 'x'))));
     string multibyte;
@@ -572,6 +672,61 @@ int cmdMessageSelftest(const vector<string>&) {
         expect("FIFO read refused without blocking", !msginbox::read(fifo, raw, why));
         msginbox::take(listing, unixMs(), log);
         expect("FIFO removed", gone(fifo));
+
+        fs::path oddInbox = dir / "odd-names";
+        expect("odd-name inbox created", msginbox::create(oddInbox, ec));
+        fs::path oddMessage = oddInbox / "msg-0000000000001-1-ab\xff" "c.json";
+        fs::path foreign = oddInbox / "zz-odd\xff.txt";
+        fs::path literalReplacement = oddInbox / ("literal-" + replacement + ".tmp");
+        const string oddJson = message(unixMs(), "note", "odd name").dump();
+        // Probe creation directly so later write/rename errors cannot be
+        // mistaken for a filesystem rejecting the filename's encoding.
+        const int probeFd = ::open(oddMessage.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        const int probeError = errno;
+        if (probeFd < 0 && (probeError == EILSEQ || probeError == EINVAL)) {
+            constexpr int oddNameChecks = 14; // Fixture write plus the 13 checks below.
+            skipped += oddNameChecks;
+            cout << "msg-selftest: skipped " << oddNameChecks
+                 << " odd-name checks (this filesystem refuses non-UTF-8 file names)" << endl;
+        } else {
+            const bool probeClosed = probeFd >= 0 && ::close(probeFd) == 0;
+            const bool oddWritten = probeClosed && fileutil::writeAtomic(oddMessage, oddJson) &&
+                fileutil::writeAtomic(foreign, "foreign") &&
+                fileutil::writeAtomic(literalReplacement, "valid UTF-8");
+            const int fixtureError = errno;
+            expect("odd-name fixtures written", oddWritten);
+            if (!oddWritten)
+                cerr << "msg-selftest: cannot create odd-name fixtures: "
+                     << error_code(fixtureError, generic_category()).message() << endl;
+            if (oddWritten) {
+                fs::last_write_time(foreign, oldTime, ec);
+                expect("foreign odd-name fixture aged", !ec);
+                fs::last_write_time(literalReplacement, oldTime, ec);
+                expect("literal replacement fixture aged", !ec);
+                logs.clear();
+                files = msginbox::take(oddInbox, unixMs(), log);
+                expect("odd-name message returned", files == vector<fs::path>{oddMessage});
+                expect("odd-name message readable", msginbox::read(oddMessage, raw, why) && raw == oddJson);
+                expect("foreign odd-name file preserved despite age", fs::is_regular_file(foreign, ec));
+                expect("literal U+FFFD follows normal stale-temp rule", gone(literalReplacement));
+                expect("foreign odd-name file logged once", logs == vector<string>{
+                       "[send-message] leaving foreign inbox entry with invalid name zz-odd" + replacement + ".txt"});
+                expect("odd-name message removable", fs::remove(oddMessage, ec) && !ec);
+                logs.clear();
+                files = msginbox::take(oddInbox, unixMs(), log);
+                expect("second odd-name drain empty and silent", files.empty() && logs.empty());
+                expect("second drain preserves foreign odd-name file", fs::is_regular_file(foreign, ec));
+                bool capFixtures = true;
+                for (int i = 0; i < 101; ++i)
+                    capFixtures &= fileutil::writeAtomic(oddInbox / ("foreign-" + to_string(i) + "\xff"), "foreign");
+                expect("odd-name log cap fixtures written", capFixtures);
+                msginbox::take(oddInbox, unixMs(), log);
+                expect("odd-name log cap includes earlier name", logs.size() == 99);
+                logs.clear();
+                msginbox::take(oddInbox, unixMs(), log);
+                expect("odd-name log cap stays silent on later polls", logs.empty());
+            }
+        }
 #else
         cout << "msg-selftest: POSIX inbox symlink/mtime checks skipped on Windows" << endl;
 #endif
@@ -583,6 +738,7 @@ int cmdMessageSelftest(const vector<string>&) {
         fs::remove_all(dir, ec);
         expect("temporary files removed", !ec);
     }
-    cout << "msg-selftest: " << checks - fails << " passed, " << fails << " failed" << endl;
+    cout << "msg-selftest: " << checks - fails << " passed, " << fails << " failed, "
+         << skipped << " skipped" << endl;
     return fails ? 1 : 0;
 }

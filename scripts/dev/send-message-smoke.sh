@@ -18,6 +18,12 @@ if [ "$#" -ne 1 ] || [ ! -x "$BIN" ]; then
     echo "usage: scripts/dev/send-message-smoke.sh <path to anchorbolt binary>" >&2
     exit 2
 fi
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        echo 'SKIP: send-message-smoke.sh runs on Linux only (its fake app is a shebang script and it reads the Linux state dir)'
+        exit 0
+        ;;
+esac
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 SDIR=$(cd "$(dirname "$0")" && pwd)
 SBIN=${ANCHORBOLT_SERVER:-$(cd "$SDIR/../.." && pwd)/server/bin/anchorbolt-server}
@@ -49,6 +55,7 @@ RESULTS=()
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 result() {
     RESULTS+=("$1 $2"); log "$1 $2"
+    # PASS and SKIP are both non-failures.
     [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
     return 0
 }
@@ -409,6 +416,59 @@ if send 'after burst' && await 10 stored 'after burst' && probe rows | burst_row
 else
     result FAIL '5c. fresh-window delivery or duplicate summary'
 fi
+
+# The fresh window contains only 'after burst', leaving room for both notes.
+ODD_MESSAGE=$INBOX/$'msg-0000000000001-1-ab\xffc.json'
+ODD_FOREIGN=$INBOX/$'zz-odd\xff.txt'
+python3 -I - "$ODD_MESSAGE" "$ODD_FOREIGN" <<'PY'
+import errno, json, os, sys, time
+# Only rejection of the first filename is a skip; later I/O errors fail.
+try:
+    foreign = open(sys.argv[2], 'w')
+except OSError as e:
+    if e.errno in (errno.EILSEQ, errno.EINVAL):
+        sys.exit(77)
+    raise
+with foreign as f:
+    f.write('foreign file\n')
+old = time.time() - 600
+os.utime(sys.argv[2], (old, old))
+# Publish complete JSON atomically so the live drain cannot read a partial file.
+tmp = sys.argv[1] + '.tmp'
+with open(tmp, 'w') as f:
+    json.dump({'v': 1, 'at': int(time.time() * 1000), 'level': 'note', 'text': 'odd name'}, f)
+os.replace(tmp, sys.argv[1])
+PY
+ODD_RC=$?
+odd_names_ready() {
+    stored 'odd name' && stored 'after odd names' &&
+        [ ! -e "$ODD_MESSAGE" ] && [ -f "$ODD_FOREIGN" ]
+}
+odd_name_logged_once() {
+    python3 -I - "$VLOG" <<'PY'
+import pathlib, sys
+needle = '[send-message] leaving foreign inbox entry with invalid name zz-odd\ufffd.txt'
+lines = [line for p in pathlib.Path(sys.argv[1]).glob('anchorbolt-*.log')
+         for line in p.read_text(encoding='utf-8').splitlines() if needle in line]
+sys.exit(0 if len(lines) == 1 else 1)
+PY
+}
+if [ "$ODD_RC" -eq 77 ]; then
+    result SKIP '5d. odd-name checks (this filesystem refuses non-UTF-8 file names)'
+elif [ "$ODD_RC" -ne 0 ]; then
+    fatal '5d. cannot create odd-name fixtures'
+elif send 'after odd names' && await 15 odd_names_ready; then
+    # Leave it through subsequent inbox polls to catch repeated warnings.
+    quiet_for 6
+    if [ -f "$ODD_FOREIGN" ] && odd_name_logged_once; then
+        result PASS '5d. odd-name message and later CLI note stored; foreign file kept and logged once'
+    else
+        result FAIL '5d. foreign odd-name file removed or not logged exactly once'
+    fi
+else
+    result FAIL '5d. odd names blocked CLI delivery or message drain'
+fi
+if [ "$ODD_RC" -eq 0 ]; then rm -f "$ODD_FOREIGN"; fi
 
 STOP_BASE=$(api /api/alert/smoke | jq '[.alerts[] | select(.event == "stop")] | length') || fatal '6. cannot read stop baseline'
 stop_venue || fatal '6. venue did not stop cleanly on SIGTERM'

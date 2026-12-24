@@ -238,6 +238,9 @@ Repeated spaces collapse, and leading and trailing spaces are trimmed.
 Invalid UTF-8 becomes U+FFFD. Empty text or text over 1000 bytes after cleaning
 is refused, not truncated; stdin input also has a 64 KiB cap. On Windows, arguments are read from the UTF-16 command
 line to preserve non-ASCII text.
+On Windows PowerShell 5, non-ASCII text piped to `send-message -` arrives as
+`?` (PowerShell converts it before it arrives); pass the text as an argument,
+or set `$OutputEncoding = [Text.Encoding]::UTF8` first.
 Run it as the OS user that runs `start`, which can already read the token
 file. On POSIX, new inbox directories and files are owner-only (0700/0600);
 on Windows, they inherit filesystem permissions.
@@ -252,6 +255,14 @@ files or 1 MiB.
 The drain does not follow message symlinks. Entries with a message name
 (`msg-*.json`) that are not regular files are removed and logged; if removal
 fails, that failure is logged. Stale temporary files are removed after 5 minutes.
+Names are converted leniently to UTF-8, replacing invalid UTF-8 bytes or unpaired
+UTF-16 surrogates with U+FFFD while filesystem operations keep the native path.
+A converted name matching `msg-*.json` follows the normal message rules. Other
+names requiring replacement are foreign entries: they are left in place even
+when stale and logged once per native name per `start` process (at most 100
+names; new names beyond that cap are not logged). A literal U+FFFD does not
+trigger this exception. Entries that cannot be inspected are skipped when the
+CLI counts pending messages.
 
 The command's time is kept unless it is missing, invalid, more than 5 minutes
 in the future, or older than the spool age cap (`--spool-keep`, when not 0).

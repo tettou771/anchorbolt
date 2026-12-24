@@ -15,7 +15,8 @@ namespace msginbox {
 // Shared with start: owner-only directory and completed message names.
 bool create(const std::filesystem::path& dir, std::error_code& ec);
 bool isMessageFile(const std::string& name);
-std::string pathText(const std::filesystem::path& path);
+// Lenient UTF-8 for display/matching; keep the native path for filesystem I/O.
+std::string pathText(const std::filesystem::path& path) noexcept;
 std::vector<std::filesystem::path> take(const std::filesystem::path& inbox, std::int64_t nowMs,
                                       const std::function<void(const std::string&)>& log);
 // Bounded read of a regular file, without following a replacement symlink.

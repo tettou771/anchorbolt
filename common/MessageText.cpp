@@ -32,6 +32,47 @@ bool next(const string& in, size_t& pos, uint32_t& cp) {
 
 } // namespace
 
+string utf16ToUtf8Lenient(const u16string& in) noexcept try {
+    string out;
+    for (size_t i = 0; i < in.size(); ++i) {
+        uint32_t cp = in[i];
+        if (cp >= 0xd800 && cp <= 0xdbff) {
+            if (i + 1 < in.size() && in[i + 1] >= 0xdc00 && in[i + 1] <= 0xdfff) {
+                cp = 0x10000 + ((cp - 0xd800) << 10) + (in[++i] - 0xdc00);
+            } else cp = 0xfffd;
+        } else if (cp >= 0xdc00 && cp <= 0xdfff) cp = 0xfffd;
+        if (cp < 0x80) out += (char)cp;
+        else {
+            if (cp < 0x800) out += (char)(0xc0 | (cp >> 6));
+            else {
+                if (cp < 0x10000) out += (char)(0xe0 | (cp >> 12));
+                else {
+                    out += (char)(0xf0 | (cp >> 18));
+                    out += (char)(0x80 | ((cp >> 12) & 0x3f));
+                }
+                out += (char)(0x80 | ((cp >> 6) & 0x3f));
+            }
+            out += (char)(0x80 | (cp & 0x3f));
+        }
+    }
+    return out;
+} catch (...) {
+    return {};
+}
+
+string utf8Lenient(const string& in) noexcept try {
+    string out;
+    for (size_t pos = 0; pos < in.size();) {
+        size_t start = pos;
+        uint32_t cp;
+        if (next(in, pos, cp)) out.append(in, start, pos - start);
+        else out += "\xef\xbf\xbd";
+    }
+    return out;
+} catch (...) {
+    return {};
+}
+
 bool validUtf8(const string& in) {
     for (size_t pos = 0; pos < in.size();) {
         uint32_t cp;
