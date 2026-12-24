@@ -170,6 +170,14 @@ mcp::alert("IR camera disconnected!");
 
 どこからでもアプリに到達できるようにするには、`serve` をリバースプロキシか Cloudflare トンネルの背後に置きます。ダッシュボードも、venue からの送信も、インタラクティブな機能（Restart／Update ボタン、ライブビュー、リモートコントロール）も、すべて1つのポート（54722）の素の HTTP なので、ルートは1本で足ります。
 
+`serve` の `--public-url` には、利用者がアクセスする https のアドレスを指定して起動してください：
+
+```bash
+anchorbolt-server serve --bind 127.0.0.1 --public-url https://ops.example.com
+```
+
+https の `--public-url` を指定したら、ダッシュボードもそのアドレスで開いてください。LAN のアドレスで平文の http を使うと、ログイン状態を保てません。ログインクッキーに `Secure` と `__Host-` 接頭辞が付くためです。すでに https の `--public-url` で動かしているサーバーでは、このバージョンへの更新後、一度だけ全員がダッシュボードからログアウトされます。AI クライアントと venue には影響しません。
+
 **cloudflared ingress**：
 
 ```yaml
@@ -309,8 +317,8 @@ Type=simple
 User=anchorbolt
 Group=anchorbolt
 # root-owned binary; add your serve flags (--port, --require-auth, ...) here
-# behind a proxy, bind 127.0.0.1: serve trusts X-Forwarded-Proto for the Secure cookie, so a direct client could claim https
-ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data /var/lib/anchorbolt --bind 127.0.0.1
+# behind a proxy, bind 127.0.0.1 and set --public-url to the https address
+ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data /var/lib/anchorbolt --bind 127.0.0.1 --public-url https://ops.example.com
 WorkingDirectory=/var/lib/anchorbolt
 # data: /var/lib/anchorbolt, owned by anchorbolt, mode 0700
 StateDirectory=anchorbolt
@@ -402,7 +410,7 @@ ls /var/lib/anchorbolt                       # as your login user → Permission
 
 ```ini
 # One serve per tenant: %i is the tenant name (e.g. 1, 2, ...).
-# Port comes from /etc/anchorbolt/tenant-%i.env (AB_PORT=...).
+# Port and public URL come from /etc/anchorbolt/tenant-%i.env (AB_PORT=..., AB_PUBLIC_URL=https://...).
 [Unit]
 Description=AnchorBolt fleet server, tenant %i
 After=network-online.target
@@ -414,7 +422,7 @@ EnvironmentFile=/etc/anchorbolt/tenant-%i.env
 # one dynamic user per tenant; DynamicUser alone gives every instance the same uid
 DynamicUser=yes
 User=ab-t%i
-ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data %S/anchorbolt-%i --bind 127.0.0.1 --port ${AB_PORT} --require-auth --threads 4
+ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data %S/anchorbolt-%i --bind 127.0.0.1 --port ${AB_PORT} --public-url ${AB_PUBLIC_URL} --require-auth --threads 4
 WorkingDirectory=%S/anchorbolt-%i
 StateDirectory=anchorbolt-%i
 StateDirectoryMode=0700
@@ -459,11 +467,11 @@ TasksMax=64
 WantedBy=multi-user.target
 ```
 
-テナントごとに env ファイルでポートを決めてから起動します：
+テナントごとに env ファイルでポートと公開先の https URL を指定してから起動します：
 
 ```bash
 sudo mkdir -p /etc/anchorbolt
-echo 'AB_PORT=18101' | sudo tee /etc/anchorbolt/tenant-1.env
+printf '%s\n' 'AB_PORT=18101' 'AB_PUBLIC_URL=https://t1.example.com' | sudo tee /etc/anchorbolt/tenant-1.env
 sudo systemctl daemon-reload
 sudo systemctl enable --now anchorbolt-serve@1
 ```
