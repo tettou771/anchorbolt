@@ -14,6 +14,7 @@
 # Cache-Control: no-store on API replies. Also: a second serve on the same
 # port refuses to start. Last, the Host names serve answers without a login,
 # and that an operator turns that check off.
+# Notification sinks retry 429s, pace delivery, and collapse full queues into one summary.
 #
 #   scripts/dev/records-smoke.sh <path to anchorbolt binary>
 #
@@ -158,12 +159,18 @@ export APP_PIDFILE=$T/app.pid APP_ALERTFILE=$T/alert APP_BIGSHOT=$T/bigshot
 
 # Notification catcher: every webhook body, one per line.
 cat > "$T/hook.py" <<'EOF'
-import http.server, sys
+import http.server, pathlib, sys
 out = sys.argv[2]
+limited = pathlib.Path(out).with_name("hook-429")
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
         b = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        n = int(limited.read_text()) if limited.exists() else 0
+        if n > 0:
+            limited.write_text(str(n - 1))
+            self.send_response(429); self.send_header("Retry-After", "1"); self.end_headers()
+            return
         with open(out, "ab") as f:
             f.write(b.replace(b"\n", b" ") + b"\n")
         self.send_response(200); self.end_headers()
@@ -294,7 +301,9 @@ log "temp dir $T, serve port $PORT"
 TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 STOKEN=$("$SBIN" token agent new skew --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 CTOKEN=$("$SBIN" token agent new capapp --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
-[ -n "$TOKEN" ] && [ -n "$STOKEN" ] && [ -n "$CTOKEN" ] || { echo "token minting failed" >&2; exit 1; }
+SBTOKEN=$("$SBIN" token agent new sinkburst --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+[ -n "$TOKEN" ] && [ -n "$STOKEN" ] && [ -n "$CTOKEN" ] && [ -n "$SBTOKEN" ] \
+    || { echo "token minting failed" >&2; exit 1; }
 # Fleet-wide notifications (serve moves this to config/notify.json).
 echo '[{"url": "http://127.0.0.1:'$HOOK_PORT'/hook"}]' > "$DATA/sinks.json"
 start_serve
@@ -953,6 +962,106 @@ expect "venue whoami with another Host is answered" \
 expect "with an operator, another Host gets the login's 401 (/ is the page: 200)" \
     "$(st other.example "$URL/") $(st other.example "$URL/api/apps") $(mcp other.example)" '^200 401 401$'
 [ $FF -eq 0 ] && result PASS "m. Host names without a login" || result FAIL "m. Host names without a login ($FF)"
+
+log "n. notification rate limits, pacing and queue collapse"
+FF=0
+CAP=$(grep -oE 'kQueueCap = [0-9]+' "$(cd "$(dirname "$0")/../.." && pwd)/common/Sink.cpp" | grep -oE '[0-9]+$')
+if [ -z "$CAP" ]; then
+    result FAIL "n. could not read kQueueCap from common/Sink.cpp"
+else
+# $1 = app, $2 = token, $3 = first seq, $4 = count, $5 = message prefix.
+sink_events() {
+    python3 -I - "$T/n.bin" "$VER" "$(dirname "$WIRE")" "$1" "$3" "$4" "$5" <<'PY'
+import json, sys, time
+sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[3])
+from abwire import frame
+now = time.time_ns() // 1000000
+items = [({"proto": 0, "version": sys.argv[2], "spool": sys.argv[4] + "test", "from": 1, "sentAt": now}, b"")]
+for i in range(int(sys.argv[6])):
+    items.append(({"seq": int(sys.argv[5]) + i, "at": now, "kind": "event", "event": "alert"},
+                  json.dumps({"event": "alert", "text": sys.argv[7] + str(i + 1)}).encode()))
+open(sys.argv[1], "wb").write(frame(items))
+PY
+    curl -s -w ' %{http_code}' -X POST "$URL/api/v/$1/records" -H "Authorization: Bearer $2" \
+        -H "Content-Type: $FRAMES" --data-binary @"$T/n.bin"
+}
+
+log "n.1 two 429s keep all five events in order"
+echo 2 > "$T/hook-429"
+expect "rate-limit events accepted" "$(sink_events sinkburst "$SBTOKEN" 1 5 rl-)" '"seq":5.* 200$'
+for _ in $(seq 60); do
+    [ "$(jq -r 'select(.app == "sinkburst" and (.msg | test("^rl-[1-5]$"))) | .msg' "$T/notify.jsonl" | wc -l)" -ge 5 ] && break
+    sleep 1
+done
+expect "rl-1..rl-5 delivered exactly once, in order" \
+    "$(jq -r 'select(.app == "sinkburst" and (.msg | startswith("rl-"))) | .msg' "$T/notify.jsonl" | tr '\n' ' ')" \
+    '^rl-1 rl-2 rl-3 rl-4 rl-5 $'
+expect "rate limit logged once" "$(grep -c "sink '127.0.0.1' rate-limited (429)" "$T/serve.log")" '^1$'
+expect "rate limit recovery logged once" "$(grep -c "sink '127.0.0.1' no longer rate-limited" "$T/serve.log")" '^1$'
+
+log "n.2 two overflows collapse into one summary before the newest events"
+NLOG0=$(wc -l < "$T/serve.log")
+kill "$HOOK_PID"; wait "$HOOK_PID" 2>/dev/null; HOOK_PID=
+# A collapses once, then leaves nine events behind its summary. B fills
+# that queue and collapses again, folding in the first summary, with four
+# newest events left. Other apps may also notify during this section.
+expect "burst A accepted" "$(sink_events sinkburst "$SBTOKEN" 6 "$((CAP + 10))" a-)" \
+    "\"seq\":$((CAP + 15)).* 200$"
+expect "burst B accepted" "$(sink_events sinkburst "$SBTOKEN" "$((CAP + 16))" "$((CAP - 5))" b-)" \
+    "\"seq\":$((2 * CAP + 10)).* 200$"
+sleep 3
+expect "exactly two queue collapses logged in this section" \
+    "$(tail -n +"$((NLOG0 + 1))" "$T/serve.log" | grep -c 'collapsed into one summary')" '^2$'
+N0=$(wc -l < "$T/notify.jsonl")
+python3 -I "$T/hook.py" "$HOOK_PORT" "$T/notify.jsonl" &
+HOOK_PID=$!
+LAST=$N0
+QUIET=0
+for _ in $(seq 60); do
+    sleep 1
+    N=$(wc -l < "$T/notify.jsonl")
+    if [ "$N" -eq "$LAST" ]; then QUIET=$((QUIET + 1)); else QUIET=0; fi
+    LAST=$N
+    # Do not mistake the initial retry backoff for a settled queue.
+    [ "$N" -gt "$N0" ] && [ "$QUIET" -ge 5 ] && break
+done
+expect "catcher received notifications and settled for five seconds" \
+    "$([ "$LAST" -gt "$N0" ] && [ "$QUIET" -ge 5 ] && echo yes)" '^yes$'
+R=$(python3 -I - "$T/notify.jsonl" "$N0" "$CAP" <<'PYTEST'
+import json, re, sys
+rows = [json.loads(line) for line in open(sys.argv[1]).readlines()[int(sys.argv[2]):]]
+cap = int(sys.argv[3])
+errors = []
+def check(ok, what):
+    if not ok: errors.append(what)
+summaries = [(i, r) for i, r in enumerate(rows) if "were not sent" in r.get("msg", "")]
+burst = [(i, r) for i, r in enumerate(rows) if re.fullmatch(r"b-\d+", r.get("msg", ""))]
+check(len(summaries) == 1, "exactly one not-sent summary")
+check(not any(re.fullmatch(r"a-\d+", r.get("msg", "")) for r in rows), "no A events delivered")
+k = len(burst)
+end = cap - 5
+check(0 < k <= end and [r["msg"] for _, r in burst] == [f"b-{i}" for i in range(end - k + 1, end + 1)] and
+      all(r.get("app") == "sinkburst" for _, r in burst), "newest contiguous B range in order")
+for _, summary in summaries:
+    print("  summary: " + summary["msg"], file=sys.stderr)
+if len(summaries) == 1:
+    index, summary = summaries[0]
+    check(all(index < i for i, _ in burst), "summary precedes every B event")
+    check(re.fullmatch(r"[0-9]+ notifications were not sent \(this sink's queue was full\): .*; see the event list",
+                       summary["msg"]) is not None, "summary wording")
+    count = re.search(r"(?:full\): |, )(\d+) alert(?:, |;)", summary["msg"])
+    check(count is not None and int(count[1]) == (2 * cap + 5) - k, "summary alert count equals missing test events")
+for r in rows:
+    if "were not sent" not in r.get("msg", "") and not (
+            r.get("app") == "sinkburst" and re.fullmatch(r"[ab]-\d+", r.get("msg", ""))):
+        print("  non-test: " + json.dumps(r), file=sys.stderr)
+print("; ".join(errors) if errors else "ok")
+PYTEST
+)
+expect "overflow summary counts and delivery order" "$R" '^ok$'
+[ $FF -eq 0 ] && result PASS "n. notification retries, pacing and queue collapse" \
+              || result FAIL "n. notification retries, pacing and queue collapse ($FF)"
+fi
 
 echo
 echo "summary:"
