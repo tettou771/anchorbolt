@@ -121,6 +121,8 @@ jobs:
           "$venue" cpu-selftest
           # The venue's reading of odd MCP replies from the app.
           "$venue" appreply-selftest
+          # The venue's durable record sequences and restart gaps.
+          "$venue" spool-selftest
           # The server's scheduled hours rules (time zones, DST days).
           "$server" hours-selftest
           # The server's retention cutoffs and option counts.

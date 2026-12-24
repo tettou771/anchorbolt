@@ -8,6 +8,7 @@
 // Supervises the app until SIGINT/SIGTERM: spawn -> poll get_health over
 // local MCP -> restart on exit or hang.
 int cmdStart(const std::vector<std::string>& args);
+int cmdSpoolSelftest(const std::vector<std::string>& args);
 
 #include <filesystem>
 

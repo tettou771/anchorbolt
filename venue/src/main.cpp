@@ -214,6 +214,8 @@ int main(int argc, char* argv[]) {
     if (cmd == "cpu-selftest") return cpuusage::cmdSelftest(rest);
     // Not in the help: reading odd MCP replies from the app.
     if (cmd == "appreply-selftest") return appreply::cmdSelftest(rest);
+    // Not in the help: durable record sequences and restart gaps.
+    if (cmd == "spool-selftest") return cmdSpoolSelftest(rest);
     int rc = cli::rejectOtherBinary(false, cmd);
     if (rc >= 0) return rc;
 
