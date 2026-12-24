@@ -311,6 +311,52 @@ speed と balanced の幅の上限は、mode の上限、browser の `w`、`serv
 - **ペアリング** — `anchorbolt start --pair <code>` は、そのコードを（認証なしで。コード*そのもの*が認証です）新たに発行されたエージェントトークンと引き換え、venue のマシン上に非公開で保存します（プラットフォームの状態ディレクトリ内の `anchorbolt.token.json`、パーミッション 0600、バイナリ名をキーとするので、以降の素の実行ではマシンがそれを再利用します）。`tc-...` の文字列が手作業でコピーされることは一切ありません。
 - **ログインコード** — オペレーター用に1つ発行すると、6桁を入力するだけでサインインできます。これは `os-...` セッショントークン（`state/sessions.json`）を発行し、それが `config/operators.json` を通して解決されるので、オペレーターを失効させればそのセッションも自動で無効になります。
 
+### OpenID Connect でサインインする
+
+OIDC を使うと、オペレータートークンを配る代わりに、既存の identity provider でダッシュボードにサインインできます。`serve` が relying party になります。provider が答えるのはセッション開始時の「誰か」だけで、オペレーター、ロール、スコープ、ダッシュボードのセッションは引き続き AnchorBolt が管理します。オペレータートークン、ログインコード、share link もそのまま使えます。
+
+| serve のオプション | 意味 |
+|---|---|
+| `--oidc-issuer <url>` | 完全一致で照合する issuer 識別子。userinfo、query、fragment のない `https://` URL。末尾の `/` を1つ除いた issuer に `/.well-known/openid-configuration` を付けた URL で discovery を取得します。 |
+| `--oidc-client-id <id>` | 登録済みの client id。表示可能な ASCII で1〜255 byte。 |
+| `--oidc-client-secret-file <path>` | client secret のファイル。前後の空白を除いて1〜1024 byte。代わりに環境変数 `ANCHORBOLT_OIDC_CLIENT_SECRET` も使えます。secret の値を直接渡すコマンドラインオプションはありません。 |
+| `--oidc-ca-file <pem>` | システムの trust store の代わりに使う CA bundle。証明書チェーンとホスト名の検証は有効なままです。 |
+| `--oidc-same-origin` | authorization endpoint と token endpoint の scheme、host、port も issuer と一致させます。Google のように別のホストを使う provider があるため、デフォルトは無効です。 |
+
+OIDC のオプションも secret の環境変数もなければ、OIDC は無効です。有効にするには issuer と client id の両方、client secret、`https://` の `--public-url` が必要です。識別子の片方や secret がない、issuer が HTTP、public URL が HTTP または未指定、といった場合は終了ステータス1で起動を拒否します。localhost でも HTTPS の public URL が必要です。secret のファイルと環境変数を両方指定した場合も起動しません。POSIX ではファイルが group や others から読めると警告します。serve の実行ユーザーだけが読めるファイル（0600）にしてください。secret はログに残しません。
+
+| ルート | 用途 |
+|---|---|
+| `GET /api/login/options` | ログイン画面用の公開 API。`{"oidc":true}` または `{"oidc":false}`。 |
+| `GET /auth/oidc/login?return=<path>` | 認証前に使えるルート。state cookie を設定し、provider にリダイレクトします。 |
+| `GET /auth/oidc/callback` | 認証前に使う、状態を変える GET。state を確認して code を交換し、ダッシュボードのセッションを開始します。 |
+
+OIDC が無効なら、`/auth/oidc/*` の両ルートは404です。provider に登録する callback は `<public-url>/auth/oidc/callback` です（public URL の末尾の `/` は除きます）。ログイン開始時に32 byte の乱数を作り、それから state、nonce、PKCE S256 の verifier を導出します。`__Host-aboidc` に乱数と戻り先を入れ、`HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600` を付けます。Domain は付けません。戻り先はローカルなパスだけです。1〜512 byte の表示可能な ASCII で、先頭は `/`、2文字目は `/` 以外、空白とバックスラッシュは不可です。それ以外は `/` にします。
+
+authorization code はブラウザー経由で戻ります。callback では正確な名前の state cookie と state の一致を確かめてから、code と PKCE verifier を token endpoint に直接送ります。client 認証は `client_secret_basic`、discovery がそれを含まず対応する代替として `client_secret_post` を示す場合は後者を使います。使う ID token は token response のものだけで、callback URL 内の token は無視します。callback の重複パラメーターや、欠落・重複・不正な state cookie は拒否します。両ルートとも `Sec-Fetch-Dest` があって `document` 以外なら拒否します。レスポンスには `Cache-Control: no-store` と `Referrer-Policy: no-referrer` を付け、callback はどの結果でも state cookie を消します。
+
+discovery の issuer は設定値と完全一致し、authorization endpoint と token endpoint は HTTPS URL でなければなりません。外向きのリクエストではリダイレクトを追わず、proxy も使いません。TLS はシステムの trust store または `--oidc-ca-file` で証明書チェーンとホスト名の両方を検証し、検証を切るスイッチはありません。起動時にバックグラウンドで discovery を取得し、成功は1時間キャッシュ、失敗後の再試行は最短10秒おきです。失敗しても serve は動き続けますが、サインインは通しません。discovery と token exchange を合わせた外向きリクエストは同時に4件までで、それを超えたサインインには503（`busy`）を返します。
+
+ID token は3つの base64url 部分からなり、合計16 KiB 以下で、header と payload は重複メンバーのない JSON object である必要があります。header の `alg` は文字列かつ `none` 以外（大文字小文字は区別しません）で、`crit` は禁止です。claim は次を確かめます。
+
+- `iss` は設定した issuer と一致。`aud` は client id と一致する文字列（配列は拒否）。`azp` があれば client id と一致。
+- `sub` は空白を除く表示可能な ASCII で1〜255 byte。nonce も導出した値と一致。
+- `exp` は整数で `exp + 60 > now`。`iat` は整数で `now - 600` 以上、`now + 60` 以下。さらに `exp > iat`。
+- `auth_time` があれば整数で `0 < auth_time <= now + 60`。`auth_time` は必須ではありません。
+
+**ID token の署名は検証しません。** 証明書チェーンとホスト名を検証した TLS 接続で token endpoint から直接届くため、その token を信頼します。このフローでは OpenID Connect Core 1.0 の3.1.3.7、項目6が認めている方法です。JWKS の取得はまだありません。後で署名検証を前段に足せるよう、claim の検査は分けてあります。
+
+既存のオペレーターを、完全一致の `(issuer, subject)` ペアに結び付けます。
+
+```bash
+anchorbolt-server token operator bind-oidc alice \
+    --issuer https://accounts.google.com --subject <sub> --data ./anchorbolt-data
+```
+
+`config/operators.json` の任意メンバー `oidc: {iss, sub}` に記録されます。同じペアを持てるオペレーターは1人だけで、同じオペレーターへの再設定は前のペアを置き換えます。`token operator unbind-oidc alice` で解除できます。`token renew` では保持し、オペレーターの再作成や revoke では削除します。`token list` と管理者用の operators JSON にも表示します。台帳を読めない場合はメンバーとして認めません。
+
+未登録の identity には403のページ “This account is not a member of this server” を返し、エスケープした issuer、subject、管理者が使う登録コマンドを表示します。登録済みならオペレータートークンでのログインと同じ30日間の `__Host-abtoken=os-...` セッションを発行し、保存したローカルな戻り先へリダイレクトします。venue の通信や、その後のダッシュボードのリクエストが provider に依存することはありません。`scripts/dev/oidc-smoke.sh` がローカルの fake issuer とテスト用の private CA でこのフローと拒否ケースを確かめます。
+
 ---
 
 ## E2E 暗号化（土台のみ、まだ使っていない）
@@ -455,7 +501,7 @@ claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
 
 ### OAuth での接続
 
-サーバー自身が、`/mcp` 専用の OAuth 2.1 の authorization server になります。外部のログインサービスは使いません：手元のオペレータートークンかログインコードでサインインします。実装は `server/src/OAuth.{h,cpp}` にあります：
+サーバー自身が、`/mcp` 専用の OAuth 2.1 の authorization server になります。オペレータートークン、ログインコード、または設定済みの OIDC provider でサインインし、AI クライアント用の token は AnchorBolt 自身が発行します。実装は `server/src/OAuth.{h,cpp}` にあります：
 
 | エンドポイント | |
 |---|---|
@@ -701,7 +747,7 @@ Notify タブの各行には **Test** ボタンがあり、*編集中の内容�
 
 **データベースではなく、ファイル。** 履歴は必須要件なので、ストアは常に存在します。追記専用の JSONL ＋タイムスタンプ付きの JPEG は、クラッシュに強く、マイグレーション不要で、grep でき、デーモンも要りません。データベース（FTS インデックスとしての SQLite）は、長期間にわたる検索に対する*後々の*最適化として考えうるものであって、ファイルを信頼できる情報源に据えたままにします——初日からの依存物ではありません。
 
-**外部のログインサービスを使わない。** オフライン動作は必須要件です——不安定なネットワーク上の venue も動き続けなければならず、サーバーは Google/SSO への依存なしにプロジェクトごとにデプロイできなければなりません。ハッシュ化されたトークンは、即時の失効（ここではステートレス性より重要です）と、オフラインでのハッシュ照合をもたらします。フリート MCP が OAuth を話すのは、AI クライアントが URL だけでつながるための方法だからで、authorization server はサーバー自身です。そのトークンも同じハッシュ化されたトークンで、リクエストのたびにファイルと照合します。SSO がどうしても必要になった場合は、AnchorBolt の中ではなくリバースプロキシで終端します。
+**外部のログインサービスを必須にしない。** オフライン動作は必須要件です——不安定なネットワーク上の venue も動き続けなければならず、サーバーは Google/SSO への依存なしにプロジェクトごとにデプロイできなければなりません。ハッシュ化されたトークンは、即時の失効（ここではステートレス性より重要です）と、オフラインでのハッシュ照合をもたらします。フリート MCP が OAuth を話すのは、AI クライアントが URL だけでつながるための方法だからで、authorization server はサーバー自身です。そのトークンも同じハッシュ化されたトークンで、リクエストのたびにファイルと照合します。任意の OIDC サインインが外部の provider に接続するのは、ダッシュボードのセッション開始時だけです。オペレータートークンとログインコードはそれがなくても使えます。
 
 **サービスごとのアダプターではなく、1つのテンプレート化された Webhook エンジン。** Slack、Discord、ntfy、Kuma、そして任意の汎用エンドポイントは、いずれもボディテンプレートを持つ同じ HTTP POST であり、プリセットはそれを事前に埋めるだけです。サービスを追加するとは、アダプターを追加することではなく、プリセットを追加することです。同じエンジンが venue のマシン上（`anchorbolt.json` のアプリごとの `notify`）とサーバー上（`config/notify.json` のフリート全体の通知——ダッシュボードの Notify タブ）の両方で動きます。
 

@@ -1108,6 +1108,103 @@ global brute-force guard that 429s after 10 failures) serve two flows:
   through `config/operators.json`, so revoking the operator kills their sessions
   automatically.
 
+### Signing in with OpenID Connect
+
+OIDC lets people sign in to the dashboard with an existing identity provider,
+instead of handing out operator tokens. `serve` is the relying party: the
+provider identifies the person when a session starts; AnchorBolt still owns
+the operators, roles, scopes and dashboard sessions. Operator tokens, login
+codes and share links keep working.
+
+| Serve option | Meaning |
+|---|---|
+| `--oidc-issuer <url>` | Exact issuer identifier; an `https://` URL without userinfo, query or fragment. Discovery is at the issuer with one trailing slash removed, plus `/.well-known/openid-configuration`. |
+| `--oidc-client-id <id>` | Registered client id, 1–255 printable ASCII bytes. |
+| `--oidc-client-secret-file <path>` | Client secret, trimmed of surrounding whitespace, 1–1024 bytes. `ANCHORBOLT_OIDC_CLIENT_SECRET` is the alternative; there is no secret-value command-line option. |
+| `--oidc-ca-file <pem>` | Use this CA bundle instead of the system trust store. Certificate chain and host name verification stay enabled. |
+| `--oidc-same-origin` | Also require authorization and token endpoints to have the issuer's scheme, host and port. Off by default; providers such as Google use different hosts. |
+
+With no OIDC options or secret environment variable, OIDC is off. To enable it,
+provide both issuer and client id, a client secret, and an `https://`
+`--public-url`. Missing either identifier, missing the secret, an HTTP issuer
+or an HTTP/missing public URL makes serve exit with status 1. Even localhost
+needs an HTTPS public URL. Giving both secret sources also refuses startup.
+On POSIX a secret file readable by group or others produces a warning; use a
+file readable only by the serve user (0600). Secrets are not logged.
+
+| Route | Purpose |
+|---|---|
+| `GET /api/login/options` | Public `{"oidc":true}` or `{"oidc":false}` for the login overlay. |
+| `GET /auth/oidc/login?return=<path>` | Pre-authentication route: sets the state cookie and redirects to the provider. |
+| `GET /auth/oidc/callback` | Pre-authentication, state-changing GET: checks state, exchanges the code, and starts the dashboard session. |
+
+Both `/auth/oidc/*` routes return 404 when OIDC is off. The callback registered
+at the provider is `<public-url>/auth/oidc/callback` (no trailing slash on the
+public URL). Login generates 32 random bytes and derives state, nonce and a
+PKCE S256 verifier from them. `__Host-aboidc` carries those random bytes and
+the return path, with `HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600`
+and no Domain. Only a local return path is allowed: 1–512 printable ASCII
+bytes, starting with `/`, with no second `/`, spaces or backslashes; anything
+else becomes `/`.
+
+The authorization code returns through the browser; the callback requires the
+exact state cookie and matching state, then sends the code and PKCE verifier
+directly to the token endpoint. Client authentication uses `client_secret_basic`,
+or `client_secret_post` if discovery advertises only that supported alternative.
+Only the ID token in the token response is used; tokens in the callback URL
+are ignored. Duplicate callback parameters and missing, duplicated or malformed
+state cookies are refused. Both routes refuse a `Sec-Fetch-Dest` other than
+`document`, if present. Responses use `Cache-Control: no-store` and
+`Referrer-Policy: no-referrer`; every callback response clears the state cookie.
+
+Discovery must report the exact configured issuer and HTTPS authorization and
+token endpoints. Outbound requests never follow redirects or use proxies. TLS
+verifies both the certificate chain and the host name against the system store
+or `--oidc-ca-file`; there is no verification-off switch. Discovery starts in
+the background at startup, caches success for one hour, and retries failures
+at most once every ten seconds. A discovery failure leaves serve running but
+sign-in fails closed. At most four outbound discovery/token requests run at
+once; an additional sign-in gets 503 (`busy`).
+
+The ID token must have three base64url parts, at most 16 KiB in total, and
+object header/payload without duplicate members. The header must have a string
+`alg` other than `none` (case-insensitive), and no `crit`. Claim checks require:
+
+- `iss` equal to the configured issuer; `aud` a string equal to the client id
+  (arrays are refused); `azp`, if present, equal to the client id.
+- `sub` of 1–255 printable ASCII bytes without spaces, and the matching nonce.
+- Integer `exp` with `exp + 60 > now`; integer `iat` between `now - 600` and
+  `now + 60`, inclusive; and `exp > iat`.
+- If present, integer `auth_time` with `0 < auth_time <= now + 60`.
+  `auth_time` is not required.
+
+**The ID token signature is not verified.** The token is trusted because it
+comes directly from the token endpoint over TLS with a verified certificate
+chain and host name, as OpenID Connect Core 1.0 section 3.1.3.7, item 6 allows
+for this flow. There is no JWKS fetch yet. Claim checking is kept separate so
+signature verification can be added before it later.
+
+Bind an existing operator to the exact `(issuer, subject)` pair:
+
+```bash
+anchorbolt-server token operator bind-oidc alice \
+    --issuer https://accounts.google.com --subject <sub> --data ./anchorbolt-data
+```
+
+The optional `oidc: {iss, sub}` member lives in `config/operators.json`. A pair
+can belong to only one operator; rebinding replaces that operator's pair.
+`token operator unbind-oidc alice` removes it. `token renew` keeps the binding;
+recreating or revoking the operator removes it. `token list` and the admin
+operators JSON show it. An unreadable registry grants no membership.
+
+An unbound identity gets a 403 page, “This account is not a member of this
+server”, showing its escaped issuer, subject and the admin binding command.
+A bound identity gets the same 30-day `__Host-abtoken=os-...` session as an
+operator-token login and a redirect to the saved local return path. OIDC adds
+no provider dependency to venue traffic or subsequent dashboard requests.
+`scripts/dev/oidc-smoke.sh` exercises this flow and its refusal cases with a
+local fake issuer and private test CA.
+
 ---
 
 ## E2E encryption (core, not yet active)
@@ -1609,9 +1706,10 @@ only if the app registered it).
 
 ### Connecting over OAuth
 
-The server is its own OAuth 2.1 authorization server, for `/mcp` only. There is
-no outside login service: the person signs in with the operator token or login
-code they already have. The pieces, in `server/src/OAuth.{h,cpp}`:
+The server is its own OAuth 2.1 authorization server, for `/mcp` only. The
+person signs in with an operator token, login code, or configured OIDC provider;
+AnchorBolt issues the AI client's tokens itself. The pieces, in
+`server/src/OAuth.{h,cpp}`:
 
 | endpoint | |
 |---|---|
@@ -2255,14 +2353,15 @@ greppable, and need no daemon. A database (SQLite as an FTS index) is a possible
 *later* optimization over long ranges, with files staying the source of truth —
 not a day-one dependency.
 
-**No outside login service.** Offline operation is a hard requirement — a venue on a
+**No required outside login service.** Offline operation is a hard requirement — a venue on a
 flaky network must keep working, and the server must deploy per-project without
 a Google/SSO dependency. Hashed tokens give instant revocation (which matters
 more than statelessness here) and an offline hash check. The fleet MCP speaks
 OAuth because that is how AI clients connect from a URL, but the server itself is
 the authorization server, and its tokens are the same kind of hashed tokens,
-checked against files on every request. If SSO is ever needed,
-it terminates at a reverse proxy, not in AnchorBolt.
+checked against files on every request. Optional OIDC sign-in contacts an
+external provider only when starting a dashboard session; operator tokens and
+login codes still work without it.
 
 **One templated webhook engine, not per-service adapters.** Slack, Discord,
 ntfy, Kuma and any generic endpoint are the same HTTP POST with a body

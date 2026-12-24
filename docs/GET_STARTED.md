@@ -166,6 +166,35 @@ with control; viewers and share links keep thumbnails, screenshots and history.
 
 ![Settings — Operators tab](images/settings-operators.png)
 
+### Sign in with Google (self-hosted)
+
+**Not yet tested against Google.** In Google Cloud Console, create an OAuth
+client of type **Web application** with authorized redirect URI
+`https://<your server>/auth/oidc/callback`. Save the client secret in a file
+readable only by the serve user (`chmod 600 <file>`), then start serve:
+
+```bash
+anchorbolt-server serve --public-url https://<your server> \
+    --oidc-issuer https://accounts.google.com \
+    --oidc-client-id <id>.apps.googleusercontent.com \
+    --oidc-client-secret-file <file>
+```
+
+Use the same `--data` directory as your existing server. Choose OIDC sign-in
+on the dashboard and sign in once: the “not a member” page shows your subject
+(`sub`). Bind it to an existing operator on the server:
+
+```bash
+anchorbolt-server token operator bind-oidc <name> \
+    --issuer https://accounts.google.com --subject <sub>
+```
+
+Sign in again to use that operator's role and scope. Google requires HTTPS
+redirect URIs for this setup; a plain-HTTP LAN server keeps using operator
+tokens. The other sign-in methods remain available. See
+[Signing in with OpenID Connect](ARCHITECTURE.md#signing-in-with-openid-connect)
+for the verification policy and options.
+
 ---
 
 ## 4. Group apps and scope clients

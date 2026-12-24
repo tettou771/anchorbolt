@@ -98,6 +98,26 @@ anchorbolt-server token operator new toru --role admin --data ./anchorbolt-data
 
 ![設定 — Operators タブ](images/settings-operators.png)
 
+### Google でサインインする（セルフホスト）
+
+**Google との接続はまだ未検証です。** Google Cloud Console で種類が **Web application** の OAuth client を作り、authorized redirect URI に `https://<your server>/auth/oidc/callback` を登録します。client secret は serve の実行ユーザーだけが読めるファイルに保存し（`chmod 600 <file>`）、serve を起動します。
+
+```bash
+anchorbolt-server serve --public-url https://<your server> \
+    --oidc-issuer https://accounts.google.com \
+    --oidc-client-id <id>.apps.googleusercontent.com \
+    --oidc-client-secret-file <file>
+```
+
+`--data` は既存のサーバーと同じディレクトリにしてください。ダッシュボードから OIDC のサインインを選んで一度ログインすると、“not a member” のページに自分の subject（`sub`）が表示されます。サーバー上で、既存のオペレーターと結び付けます。
+
+```bash
+anchorbolt-server token operator bind-oidc <name> \
+    --issuer https://accounts.google.com --subject <sub>
+```
+
+もう一度サインインすると、そのオペレーターのロールとスコープで使えます。この構成では Google の redirect URI に HTTPS が必要なので、plain HTTP の LAN サーバーでは引き続きオペレータートークンを使ってください。ほかのサインイン方法もそのまま使えます。検証方針とオプションは [OpenID Connect でサインインする](ARCHITECTURE.ja.md#openid-connect-でサインインする)を参照してください。
+
 ---
 
 ## 4. アプリをグループ化し、クライアントの表示範囲を絞る
