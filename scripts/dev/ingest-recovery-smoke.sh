@@ -32,8 +32,9 @@
 #   scripts/dev/ingest-recovery-smoke.sh <path to anchorbolt binary> [<older binary with `serve`: anchorbolt-server, or a single-binary anchorbolt>]
 #
 # Everything lives in a temp dir (honors TMPDIR); the server binds 127.0.0.1
-# on a port >= 18000. Needs python3, curl, jq and liblz4 (liblz4.so.1).
+# on a free port. Needs python3, curl, jq and liblz4 (liblz4.so.1).
 # Takes about a minute.
+# Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
 BIN=${1:-}
@@ -58,6 +59,9 @@ done
 python3 -c 'import ctypes; ctypes.CDLL("liblz4.so.1")' 2>/dev/null ||
     { echo "needs liblz4.so.1" >&2; exit 2; }
 
+source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
+pick_port PORT
+
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-ingrec.XXXXXX")
 T=$(cd "$T" && pwd)
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
@@ -68,7 +72,6 @@ export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
 mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
 DATA=$T/data
-PORT=$((18000 + RANDOM % 1000 * 2))
 URL=http://127.0.0.1:$PORT
 APPS="v1 v2 v3"
 

@@ -25,11 +25,11 @@
 #
 #   scripts/dev/dashboard-smoke.sh [path to anchorbolt-server binary]
 #
-# Works in a temp dir (honors TMPDIR); the server binds 127.0.0.1 on a port
-# in 18000-18798 (PORT=<n> to pick it), Chrome's debugging port is in
-# 18800-18939 (CDP_PORT=<n>). Chrome's own temp files go to
-# CHROME_TMPDIR (default: a new dir under /tmp; its socket paths must be
+# Works in a temp dir (honors TMPDIR); the server and Chrome bind free
+# loopback ports (SMOKE_PORT=<n> for serve, SMOKE_CDP_PORT=<n> for Chrome). Chrome's
+# own temp files go to CHROME_TMPDIR (default: a new dir under /tmp; its socket paths must be
 # short). Needs python3, curl. Takes about 30 seconds.
+# Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
 SBIN=${1:-${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}}
@@ -44,12 +44,14 @@ done
 HERE=$(cd "$(dirname "$0")" && pwd)
 VER=$("$SBIN" --version | awk '{print $2}')
 
+source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
+pick_port PORT CDP_PORT
+
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-dash.XXXXXX")
 T=$(cd "$T" && pwd)
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
 DATA=$T/data
-PORT=${PORT:-$((18000 + RANDOM % 400 * 2))}
 URL=http://127.0.0.1:$PORT
 APP=smoke-app
 APP2=smoke-nocpu   # health without cpuPercent / cpuThreadMaxPercent
@@ -233,7 +235,7 @@ else
         CHROME_TMP_MADE=$CHROME_TMPDIR
     fi
     mkdir -p "$CHROME_TMPDIR" "$T/browser"
-    if CHROME_TMPDIR=$CHROME_TMPDIR TMPDIR=$T node "$HERE/dashboard/run.mjs" "$URL" "$APP" "$T/op-token" "$CHROME" \
+    if CDP_PORT=$CDP_PORT CHROME_TMPDIR=$CHROME_TMPDIR TMPDIR=$T node "$HERE/dashboard/run.mjs" "$URL" "$APP" "$T/op-token" "$CHROME" \
             "$T/browser" "$APP2" > "$T/browser.out" 2>&1; then
         grep -vE '^PASS click ' "$T/browser.out"
     else

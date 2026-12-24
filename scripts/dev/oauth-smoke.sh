@@ -30,7 +30,8 @@
 #   scripts/dev/oauth-smoke.sh [path to anchorbolt-server binary]
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# ports >= 18000. Needs python3, curl, jq. Takes about two minutes.
+# free ports. Needs python3, curl, jq. Takes about two minutes.
+# Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
 SBIN=${1:-${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}}
@@ -43,12 +44,14 @@ for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 
+source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
+pick_port PORT HOOK_PORT CALLBACK_PORT ALT_CALLBACK_PORT
+
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-oauth.XXXXXX")
 T=$(cd "$T" && pwd)
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
 DATA=$T/data
-PORT=$((18000 + RANDOM % 1000 * 2))
 URL=http://127.0.0.1:$PORT
 OAUTH=$DATA/state/oauth.json
 
@@ -108,7 +111,7 @@ location() { tr -d '\r' < "$T/head" | sed -n 's/^[Ll]ocation: //p'; }
 VERIFIER=$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(48))')
 CHALLENGE=$(python3 -I -c 'import sys,hashlib,base64
 print(base64.urlsafe_b64encode(hashlib.sha256(sys.argv[1].encode()).digest()).decode().rstrip("="))' "$VERIFIER")
-CB=http://127.0.0.1:43210/callback
+CB=http://127.0.0.1:$CALLBACK_PORT/callback
 STATE='s+t/a=t&e'
 
 register() {  # $1 = JSON; CLIENT = the new id
@@ -222,7 +225,7 @@ register "$(jq -n '{redirect_uris:[range(6) | "https://a.example/\(.)"]}')"
 check "b4 six are refused" error_is 400 invalid_redirect_uri
 register "$(jq -n '{client_name:("x"*20000), redirect_uris:["https://a.example/"]}')"
 check "b5 a body over the cap: 413" is "$CODE" 413
-register "$(jq -n '{client_name:("n"*500), redirect_uris:["http://[::1]:9/cb", "http://127.0.0.1:1/callback"]}')"
+register "$(jq -n --arg p "$CALLBACK_PORT" --arg q "$ALT_CALLBACK_PORT" '{client_name:("n"*500), redirect_uris:["http://[::1]:\($p)/cb", "http://127.0.0.1:\($q)/callback"]}')"
 check "b6 a long name is cut" is "$CODE $(j '.client_name | length')" "201 64"
 C2=$CLIENT
 check "b7 oauth.json is 0600" is "$(stat -c %a "$OAUTH")" 600
@@ -231,14 +234,14 @@ log "c. authorization"
 login "$ADMIN" "$T/root"; login "$OPER" "$T/alice"; login "$VIEW" "$T/vera"
 authorize oc-nope "$CB" "${GOOD[@]}"
 check "c1 unknown client: a page, no redirect" eval 'is "$CODE" 400 && ! head_has ^location: && head_has "content-type: text/html"'
-for r in https://evil.example/cb http://127.0.0.1:43210/other http://localhost:43210/callback \
+for r in https://evil.example/cb http://127.0.0.1:$CALLBACK_PORT/other http://localhost:$CALLBACK_PORT/callback \
          "$CB?x=1" https://app.example.com/cb 'https://app.example.com:8443/cb?x=1'; do
     authorize "$C1" "$r" -b "$T/root" "${GOOD[@]}"
     check "c2 unregistered redirect_uri: $r" eval 'is "$CODE" 400 && ! head_has ^location:'
 done
 consent "$T/root" root "$C1" https://evil.example/cb read
 check "c3 ...nor by posting the consent" eval 'is "$CODE" 400 && is "$(j .redirect)" null'
-authorize "$C1" http://127.0.0.1:50999/callback -b "$T/root" "${GOOD[@]}"
+authorize "$C1" http://127.0.0.1:$ALT_CALLBACK_PORT/callback -b "$T/root" "${GOOD[@]}"
 check "c4 a loopback URI may use another port" is "$CODE" 200
 sent_back() {  # $1 = the error
     local l; l=$(location)
@@ -331,7 +334,7 @@ consent "$T/alice" alice "$C1" "$CB" read; take_code
 exchange "$AC" "$C2" "$CB" "$VERIFIER"
 check "d10 another client's code" error_is 400 invalid_grant
 consent "$T/alice" alice "$C1" "$CB" read; take_code
-exchange "$AC" "$C1" http://127.0.0.1:43211/callback "$VERIFIER"
+exchange "$AC" "$C1" http://127.0.0.1:$ALT_CALLBACK_PORT/callback "$VERIFIER"
 check "d11 another redirect_uri than the code's" error_is 400 invalid_grant
 req --data-urlencode grant_type=password --data-urlencode "client_id=$C1" "$URL/oauth/token"
 check "d12 another grant_type" error_is 400 unsupported_grant_type
@@ -437,7 +440,7 @@ VID=$(j '.clients[] | select(.operator == "vera") | .id')
 req -b "$T/alice" "$URL/api/ai-clients"
 check "f2 an operator sees their own" is "$(j '[.clients[].operator] | unique | tojson')" '["alice"]'
 check "f3 ...what is shown" is "$(j '.clients[0] | [.client, .redirectHost, (.created > 0), (.lastUsed > 0)] | tojson')" \
-    '["Test <b>client</b>","127.0.0.1:43210",true,true]'
+    '["Test <b>client</b>","127.0.0.1:'"$CALLBACK_PORT"'",true,true]'
 revoke_ui() { req -b "$1" -H 'Content-Type: application/json' -d "$(jq -n --arg i "$2" '{id:$i}')" "$URL/api/ai-clients/revoke"; }
 revoke_ui "$T/alice" "$VID"
 check "f4 not someone else's" eval 'is "$CODE" 404 && mcp_ok "$VAT"'
@@ -515,7 +518,7 @@ refresh "$RT" "$C3"
 check "g6 a refresh token expires too" error_is 400 invalid_grant
 stop_serve
 serve "$DATA" ANCHORBOLT_TEST_OAUTH_CLIENT_IDLE_SEC=12 ANCHORBOLT_TEST_OAUTH_CLIENT_CAP=3 --
-register "$(jq -n --arg r "$CB" '{client_name:"granted", redirect_uris:[$r, "http://[::1]:7/cb"]}')"; C2=$CLIENT
+register "$(jq -n --arg r "$CB" --arg p "$CALLBACK_PORT" '{client_name:"granted", redirect_uris:[$r, "http://[::1]:\($p)/cb"]}')"; C2=$CLIENT
 connect "$T/vera" vera "$C2" read
 FIRST=
 for i in 1 2 3 4 5; do
@@ -541,7 +544,7 @@ log "h. --public-url, --auto-approve, open mode"
 req "$URL/.well-known/oauth-protected-resource"
 check "h1 --public-url is the address" is "$(j .resource)" https://ops.example.com/mcp
 login "$ADMIN" "$T/root2"
-authorize "$C2" http://[::1]:9/cb -b "$T/root2" "${GOOD[@]}"
+authorize "$C2" "http://[::1]:$ALT_CALLBACK_PORT/cb" -b "$T/root2" "${GOOD[@]}"
 check "h2 --auto-approve: the page says so" eval 'body_has "without anyone" && ! body_has "still wait for approval"'
 stop_serve
 for u in http://ops.example.com https://ops.example.com/path ops.example.com 'https://a"b'; do
@@ -572,7 +575,6 @@ OPS=$DATA/config/operators.json
 mkdir -p "$DATA/config"
 ADMIN=$(new_op root --role admin); new_op alice --role operator >/dev/null; VIEW=$(new_op vera --role viewer)
 "$SBIN" token agent new alpha --data "$DATA" >/dev/null
-HOOK_PORT=$((PORT + 1))
 cat > "$T/hook.py" <<'EOF'
 import http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
