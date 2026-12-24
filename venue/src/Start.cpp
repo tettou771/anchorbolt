@@ -7300,7 +7300,10 @@ int cmdStart(const vector<string>& args) {
                     }
                 }
                 if (push) {
-                    Json hb = {{"app", h->is_object() ? *h : Json::object()}, {"venue", std::move(venue)}};
+                    // The reply goes under app only when it is a JSON object
+                    // (readHealth logged the problem otherwise).
+                    Json hb = {{"venue", std::move(venue)}};
+                    if (h->is_object()) hb["app"] = *h;
                     if (hasStatus) {
                         if (auto s = callTool(pollLink.cli(2), "tc_get_status")) {
                             appreply::Problems problems;

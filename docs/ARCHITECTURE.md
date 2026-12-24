@@ -1012,7 +1012,7 @@ thumbnails or status images, never streams live, and refuses relayed calls to
 `tc_get_screenshot`, `tc_save_screenshot`, `tc_get_status_image`,
 `tc_get_stencil`, `tc_analyze_image` and `tc_start_recording` before they reach
 the app; a relayed reply from any other tool that carries an image is withheld
-too. The agent advertises the mode as `caps.screenshots: false`, so the
+too. The agent advertises the mode as `venue.caps.screenshots: false`, so the
 dashboard drops the Live / Screenshot buttons and the card says "sends no
 images", and the fleet `get_screenshot` / `list_screenshots` answer with an
 error. The refusal itself lives in the agent; the server side is only a
@@ -1030,7 +1030,7 @@ Control requires the operator role (server side) and an app that opted into
 input injection with `mcp::setToolLevel(mcp::ToolLevel::Control)` — that is the whole gate,
 no venue-side flag. A mutating tool exists only if the app registered it, so the
 app's own MCP surface *is* the control opt-in; the agent advertises this
-(`caps.control`) so the dashboard shows the control toggle only when it applies.
+(`venue.caps.control`) so the dashboard shows the control toggle only when it applies.
 
 ---
 

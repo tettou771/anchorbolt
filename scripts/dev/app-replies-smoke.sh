@@ -238,7 +238,7 @@ state_is() {  # jq predicate on this app's state
 alive() { [ -n "$START_PID" ] && kill -0 "$START_PID" 2>/dev/null; }
 healthy() {
     local p; p=$(app_pid)
-    [ -n "$p" ] && alive && state_is ".live == true and .health.venue.responding != false and (.health.app.pid // .health.venue.pid) == $p"
+    [ -n "$p" ] && alive && state_is ".live == true and .health.venue.responding != false and .health.app.pid == $p"
 }
 responding() { alive && state_is '.live == true and .health.venue.responding != false'; }
 unchanged() { alive && [ "$(app_pid)" = "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; }

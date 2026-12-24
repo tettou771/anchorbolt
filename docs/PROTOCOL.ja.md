@@ -6,7 +6,9 @@
 > start`）と fleet server（`anchorbolt-server serve`）は、両方が**同じ
 > AnchorBolt の version** を動かしている時だけ繋がります。それ以外は
 > `version_mismatch` で断ります。wire はどの release でも変わり得ます。番号と
-> version を持つ protocol は後で決めます。
+> version を持つ protocol は後で決めます。古い build の venue が spool に残した
+> record は、upgrade の後もそのまま送られ、header の項目は今の body の形から
+> 作られます。
 
 このページは、`anchorbolt start`（venue の側）と `anchorbolt-server serve` の間を
 通る物の完全な reference です：venue が出す request の全部、枠（framing）、
@@ -233,7 +235,7 @@ kind ごとの body：
 
 | kind | body | server |
 |---|---|---|
-| `heartbeat` | JSON の object `{app, venue}`：`app` は app の `tc_get_health` の返事をそのまま（未知のキーも含め、`threadCpuSeconds` だけ除く）。`venue` は venue の項目：`cpuPercent` と `cpuThreadMaxPercent`（続く2回の返事から計算した CPU %。`cpuSeconds` を返す app だけ）、`machine {memTotalBytes, memAvailBytes}`（byte）、`caps {control, update, reboot, screenshots, mcp}`、`git`、`custom`（`tc_get_status` の返事、空でない時）。app がまだ答えていない時や答えない間は `app` が無く、`venue` に `pid`、一度答えた後の miss では `responding: false` と `silentSec` も入る。`machine`、`caps`、`git` はいつもどおり `venue` に入る。venue は `venue.responding`（無ければ true）と `venue.caps.screenshots` から header の項目を作る | `heartbeat-<日>.jsonl` に1行足し、一番新しい物を app の health にします。`responding` と `screenshots` は **header** から読み、body からは読みません |
+| `heartbeat` | JSON の object `{app, venue}`：`app` は app の `tc_get_health` の返事をそのまま（未知のキーも含め、`threadCpuSeconds` だけ除く）。`venue` は venue の項目：`cpuPercent` と `cpuThreadMaxPercent`（続く2回の返事から計算した CPU %。`cpuSeconds` を返す app だけ）、`machine {memTotalBytes, memAvailBytes}`（byte）、`caps {control, update, reboot, screenshots, mcp}`、`git`、`custom`（`tc_get_status` の返事、空でない時）。`venue.custom` は app 自身の status の返事をそのまま運び、`venue` のそれ以外の key はすべて supervisor が書く。app がまだ答えていない時や答えない間、それと返事が JSON の object でない時（答えたとみなし、問題は venue の log にだけ出す）は `app` が無く、`venue` に `pid`、一度答えた後の miss では `responding: false` と `silentSec` も入る。`machine`、`caps`、`git` はいつもどおり `venue` に入る。venue は `venue.responding`（無ければ true）と `venue.caps.screenshots` から header の項目を作る | `heartbeat-<日>.jsonl` に1行足し、一番新しい物を app の health にします。`responding` と `screenshots` は **header** から読み、body からは読みません |
 | `event` | JSON `{"text": "<文>"}` | `alert-<日>.jsonl` に1行足し、通知します（遅れて来た event の扱いあり）。`text` が空なら断ります |
 | `thumb` | JPEG、1 byte〜4 MiB | `thumbs/<stamp>.jpg` に書きます。一番新しい物と byte まで同じで、それより新しい frame は、新しい file を作らずに確認します |
 | `image` | JPEG、1 byte〜4 MiB | `images/<name>/<stamp>.jpg` に書きます。名前は app ごとに32まで（同じ request の新しい名前も数える。serve は名前ごとに一番新しい JPEG を memory に持つので、app ごとに最大 32 × 4 MiB） |

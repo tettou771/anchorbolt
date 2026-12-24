@@ -1180,6 +1180,14 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
         string why;
         if (r.kind == "heartbeat") {
             if (!r.data.is_object()) why = "heartbeat without a health object";
+            else {
+                // The remote desktop report is a record of its own (kind
+                // remote-desktop) and never reaches the heartbeat history,
+                // even from rows an older venue build spooled.
+                r.data.erase("remoteDesktop");
+                if (auto v = r.data.find("venue"); v != r.data.end() && v->is_object())
+                    v->erase("remoteDesktop");
+            }
         } else if (r.kind == "event") {
             if (jsafe::str(r.data, "text").empty()) why = "event without text";
         } else if (r.kind == "remote-desktop") {
