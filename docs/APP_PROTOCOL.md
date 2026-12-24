@@ -128,10 +128,11 @@ same way: as a **miss** on the watchdog clock.
 
 **Multi-window apps.** TrussC answers a window-scoped tool called without a
 `window` argument, while more than one window is open, with an MCP error
-(`isError: true`) that lists the open window IDs. The supervisor then retries
-that call with `window` set to the first listed ID and remembers the choice
-for later calls (it logs a warning when it picks). A `window` you pass
-yourself is never overridden.
+(`isError: true`). The supervisor asks `tc_list_windows` for the window IDs
+when the app has it, and falls back to the IDs listed in the error otherwise.
+It then retries that call with `window` set to the first listed ID and
+remembers the choice for later calls (it logs a warning when it picks).
+A `window` you pass yourself is never overridden.
 
 ---
 
@@ -140,7 +141,9 @@ yourself is never overridden.
 ### `tc_get_health` — required for level 2
 
 Polled on the health cadence (see [Timing](#timing)). Must be cheap — read
-counters, touch nothing heavy.
+counters, touch nothing heavy. A field with an unexpected type is ignored as
+if absent (the reply still counts as an answer), and each distinct problem is
+logged once per app run.
 
 The supervisor calls it with `{"threads": true}` (for the per-thread CPU
 times below), except on Windows, where it sends no arguments; an app that has
@@ -206,9 +209,10 @@ on-loop encoder becomes visible stutter in the installation.
 
 ### Optional conventions — level 4
 
-The supervisor calls `tools/list` once per app run and enables each of these
-only if the name is present. Absence is fine; there is no registration
-anywhere else.
+The supervisor asks `tools/list` until it gets an answer, retrying with
+back-off (5 s, 10 s, 20 s, 40 s, then every 60 s), and does not ask again
+during that app run. It enables each of these only if the name is present.
+Absence is fine; there is no registration anywhere else.
 
 **`tc_get_status`** — app-published ops values. No arguments; return:
 
