@@ -246,6 +246,74 @@ token::Operator operatorFrom(const string& name, const Json& entry) {
     return token::Operator{name, jsafe::str(entry, "role", "viewer"), scopeVec(entry), jsafe::str(entry, "id"), ""};
 }
 
+bool validOidcIssuer(const string& iss) {
+    if (iss.size() > 255 || iss.rfind("https://", 0) != 0) return false;
+    for (unsigned char c : iss)
+        if (c <= 0x20 || c == 0x7f || c == '#' || c == '\\') return false;
+    size_t slash = iss.find('/', 8);
+    size_t at = iss.find('@', 8);
+    if (at != string::npos && (slash == string::npos || at < slash)) return false;
+    string authority = iss.substr(8, iss.find_first_of("/?", 8) - 8);
+    if (authority.empty()) return false;
+    if (authority[0] == '[') {
+        size_t close = authority.find(']');
+        return close != string::npos && close > 1 &&
+               (close + 1 == authority.size() || authority[close + 1] == ':');
+    }
+    return !authority.substr(0, authority.find(':')).empty();
+}
+
+bool validOidcSubject(const string& sub) {
+    if (sub.empty() || sub.size() > 255) return false;
+    for (unsigned char c : sub) if (c < 0x21 || c > 0x7e) return false;
+    return true;
+}
+
+bool hasOidcPair(const Json& entry, const string& iss, const string& sub) {
+    if (!entry.is_object() || !entry.contains("oidc")) return false;
+    return jsafe::str(entry["oidc"], "iss") == iss &&
+           jsafe::str(entry["oidc"], "sub") == sub;
+}
+
+// Keep the CLI's refusal details and the previous binding under the same lock
+// as the change, so another writer cannot make the message describe a new state.
+Stored bindOperatorOidcImpl(const string& dataDir, const string& name,
+                            const string& iss, const string& sub, string* problem = nullptr) {
+    if (!validOidcIssuer(iss)) {
+        if (problem) *problem = "bad issuer: --issuer must be an https URL (at most 255 bytes, no userinfo, whitespace or fragment)";
+        return Stored::Failed;
+    }
+    if (!validOidcSubject(sub)) {
+        if (problem) *problem = "bad subject: --subject must be 1-255 printable ASCII bytes (no spaces)";
+        return Stored::Failed;
+    }
+    bool held = false;
+    Stored r = changeOperators(dataDir, [&](Json& ops) {
+        if (!ops.contains(name) || !ops[name].is_object()) return false;
+        for (auto& [other, entry] : ops.items()) {
+            if (other != name && hasOidcPair(entry, iss, sub)) {
+                held = true;
+                if (problem) *problem = "pair held by '" + token::exactText(other) + "'";
+                return false;
+            }
+        }
+        if (jsafe::str(ops[name], "id").empty())
+            ops[name]["id"] = secret::mint().substr(0, 16);
+        ops[name]["oidc"] = {{"iss", iss}, {"sub", sub}};
+        return true;
+    });
+    return held ? Stored::Failed : r;
+}
+
+Stored unbindOperatorOidcImpl(const string& dataDir, const string& name, bool* had = nullptr) {
+    return changeOperators(dataDir, [&](Json& ops) {
+        if (!ops.contains(name) || !ops[name].is_object()) return false;
+        bool removed = ops[name].erase("oidc") > 0;
+        if (had) *had = removed;
+        return true;
+    });
+}
+
 // To stderr with exit 1 on a bad call; to stdout with exit 0 for --help.
 int usage(bool requested = false) {
     (requested ? cout : cerr) <<
@@ -256,6 +324,9 @@ int usage(bool requested = false) {
         "           (an existing name is replaced: its old token, its role and the AI\n"
         "           clients it connected over OAuth end; 'renew' changes the token only)\n"
         "       anchorbolt-server token operator revoke <name>    [--data <dir>]\n"
+        "       anchorbolt-server token operator bind-oidc <name> --issuer <url> --subject <sub>\n"
+        "                                                        [--data <dir>]\n"
+        "       anchorbolt-server token operator unbind-oidc <name> [--data <dir>]\n"
         "       anchorbolt-server token renew <name>              [--data <dir>]\n"
         "       anchorbolt-server token oauth list               [--data <dir>]\n"
         "       anchorbolt-server token oauth revoke <id>        [--data <dir>]\n"
@@ -477,6 +548,19 @@ optional<Operator> operatorNamed(const string& dataDir, const string& name, bool
     return operatorFrom(name, *it);
 }
 
+optional<Operator> operatorByOidc(const string& dataDir, const string& iss, const string& sub) {
+    if (iss.empty() || sub.empty()) return nullopt;
+    Json ops;
+    if (loadRegistryEx(operatorsPath(dataDir), ops) != Reg::Ok) return nullopt;
+    optional<Operator> found;
+    for (auto& [name, entry] : ops.items()) {
+        if (!hasOidcPair(entry, iss, sub)) continue;
+        if (found) return nullopt;
+        found = operatorFrom(name, entry);
+    }
+    return found;
+}
+
 RegistryLock::Gate& operatorsGate() {
     static RegistryLock::Gate gate;
     return gate;
@@ -671,6 +755,15 @@ Stored setOperatorScope(const string& dataDir, const string& name,
     });
 }
 
+Stored bindOperatorOidc(const string& dataDir, const string& name,
+                        const string& iss, const string& sub) {
+    return bindOperatorOidcImpl(dataDir, name, iss, sub);
+}
+
+Stored unbindOperatorOidc(const string& dataDir, const string& name) {
+    return unbindOperatorOidcImpl(dataDir, name);
+}
+
 Json listOperators(const string& dataDir) {
     Json ops = loadRegistry(operatorsPath(dataDir));
     Json out = Json::array();
@@ -679,6 +772,9 @@ Json listOperators(const string& dataDir) {
                        {"role", e.value("role", "viewer")},
                        {"created", e.value("created", "")},
                        {"scope", scopeVec(e)}});
+        if (e.contains("oidc") && e["oidc"].is_object() &&
+            !jsafe::str(e["oidc"], "iss").empty() && !jsafe::str(e["oidc"], "sub").empty())
+            out.back()["oidc"] = {{"iss", e["oidc"]["iss"]}, {"sub", e["oidc"]["sub"]}};
     }
     return out;
 }
@@ -897,11 +993,15 @@ int cmdToken(const vector<string>& args) {
     string dataDir;
     string role;
     string scopeArg;
+    string issuer;
+    string subject;
     vector<string> rest;
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--data" && i + 1 < args.size()) dataDir = args[++i];
         else if (args[i] == "--role" && i + 1 < args.size()) role = args[++i];
         else if (args[i] == "--scope" && i + 1 < args.size()) scopeArg = args[++i];
+        else if (args[i] == "--issuer" && i + 1 < args.size()) issuer = args[++i];
+        else if (args[i] == "--subject" && i + 1 < args.size()) subject = args[++i];
         else rest.push_back(args[i]);
     }
     if (rest.empty()) return usage();
@@ -977,7 +1077,11 @@ int cmdToken(const vector<string>& args) {
                 } else {
                     cout << "  scope=all";
                 }
-                cout << "  since " << e.value("created", "?") << endl;
+                cout << "  since " << e.value("created", "?");
+                if (e.contains("oidc"))
+                    cout << "  oidc=" << token::exactText(jsafe::str(e["oidc"], "iss"))
+                         << " " << token::exactText(jsafe::str(e["oidc"], "sub"));
+                cout << endl;
             }
         } else {
             cout << "operators: none (dashboard is open)" << endl;
@@ -1035,6 +1139,34 @@ int cmdToken(const vector<string>& args) {
     }
 
     if (type == "operator") {
+        if (verb == "bind-oidc") {
+            string problem;
+            Stored how = bindOperatorOidcImpl(dataDir, id, issuer, subject, &problem);
+            if (!problem.empty()) {
+                cerr << "anchorbolt-server token operator bind-oidc: " << problem << endl;
+                return 1;
+            }
+            if (how == Stored::Busy || how == Stored::Failed) return operatorsNotSaved(dataDir, how);
+            if (how != Stored::Ok) {
+                cerr << "no operator named '" << token::exactText(id) << "'" << endl;
+                return 1;
+            }
+            cout << "bound '" << token::exactText(id) << "' to " << token::exactText(issuer)
+                 << " " << token::exactText(subject) << endl;
+            return 0;
+        }
+        if (verb == "unbind-oidc") {
+            bool had = false;
+            Stored how = unbindOperatorOidcImpl(dataDir, id, &had);
+            if (how == Stored::Busy || how == Stored::Failed) return operatorsNotSaved(dataDir, how);
+            if (how != Stored::Ok) {
+                cerr << "no operator named '" << token::exactText(id) << "'" << endl;
+                return 1;
+            }
+            if (had) cout << "unbound '" << token::exactText(id) << "'" << endl;
+            else cout << "('" << token::exactText(id) << "' had no binding)" << endl;
+            return 0;
+        }
         if (verb == "new") {
             if (!validRole(role)) {
                 cerr << "anchorbolt-server token operator new: --role viewer|operator|admin is required" << endl;

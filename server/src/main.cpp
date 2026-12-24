@@ -61,6 +61,8 @@ static void printHelp(bool verbose) {
         "                                             (an existing name is replaced, and the AI\n"
         "                                             clients it connected are disconnected)\n"
         "  anchorbolt-server token operator revoke <name>\n"
+        "  anchorbolt-server token operator bind-oidc <name> --issuer <url> --subject <sub> [--data <dir>]\n"
+        "  anchorbolt-server token operator unbind-oidc <name> [--data <dir>]\n"
         "  anchorbolt-server token renew <name>       re-mint an operator's token, keeping its\n"
         "                                             role + scope + AI clients (recovery / rotation)\n"
         "  anchorbolt-server token oauth list|revoke <id>  AI clients connected from a browser\n"
