@@ -571,6 +571,24 @@ batch_with '{"proto":3,"spool":"skewtest","from":1,"sentAt":'$NOWMS'}' > /dev/nu
 expect "the mismatch in the server log, once each" \
     "$(grep -c "'skew' sent /api/v/skew/[a-z]*: AnchorBolt version mismatch" "$T/serve.log")" '^4$'
 
+# Live keeps the frame and crop and ignores items after them.
+post_live() {
+    curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/live" -H "Authorization: Bearer $STOKEN" \
+        -H "Content-Type: $FRAMES" --data-binary @"$T/live.bin"
+}
+LIVEHDR='{"proto":0,"version":"'$VER'","run":"r1","uptime":1,"ack":[]}'
+printf '\xff\xd8live\xff\xd9' > "$T/live.jpg"
+python3 -I "$WIRE" frames "$T/live.bin" "$LIVEHDR" \
+    '{"frame":1,"at":'$NOWMS',"step":0}' "@$T/live.jpg" \
+    '{"crop":{"x":0,"y":0,"w":1,"h":1,"sourceWidth":1,"sourceHeight":1}}' "@$T/live.jpg" \
+    '{"extra":1}' 'text:ignored' '{"extra":2}' 'text:ignored too'
+expect "live with five items" "$(post_live)" ' 200$'
+python3 -I "$WIRE" frames "$T/live.bin" "$LIVEHDR" 'not JSON' "@$T/live.jpg"
+expect "live frame header not JSON" "$(err_shape "$(post_live)" bad_request 400)" '^400 malformed frames: '
+python3 -I "$WIRE" frames "$T/live.bin" "$LIVEHDR" \
+    '{"frame":2,"at":'$NOWMS',"step":"wrong"}' "@$T/live.jpg"
+expect "live with a string step" "$(post_live)" ' 200$'
+
 # Other errors, all in the same JSON shape.
 expect "unauthorized" "$(err_shape "$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/records" \
     -H "Authorization: Bearer tc-nope" -H "Content-Type: $FRAMES" --data-binary @"$T/i.bin")" unauthorized 401)" '^401 '

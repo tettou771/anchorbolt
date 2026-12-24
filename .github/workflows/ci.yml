@@ -121,6 +121,10 @@ jobs:
           "$server" host-selftest
           # The venue's CPU % arithmetic (health poll).
           "$venue" cpu-selftest
+          # send-message text cleaning and the inbox file format.
+          "$venue" msg-selftest
+          # The server's per-app message limit windows.
+          "$server" message-limit-selftest
           # The venue's reading of odd MCP replies from the app.
           "$venue" appreply-selftest
           # The server's scheduled hours rules (time zones, DST days).
@@ -361,6 +365,10 @@ jobs:
           "$server" host-selftest
           # The venue's CPU % arithmetic (health poll).
           "$venue" cpu-selftest
+          # send-message text cleaning and the inbox file format.
+          "$venue" msg-selftest
+          # The server's per-app message limit windows.
+          "$server" message-limit-selftest
           # The venue's reading of odd MCP replies from the app.
           "$venue" appreply-selftest
           # The server's scheduled hours rules (time zones, DST days).

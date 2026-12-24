@@ -790,7 +790,8 @@ document.getElementById('dShot').addEventListener('click', async () => {
   try {
     if (app && app.live && cmdOk('call')) {
       const r = await sendCommand(id, { action: 'call', tool: 'tc_get_screenshot', args: { format: 'png' } });
-      if (r.ok && r.result && r.result.data && r.result.mimeType) {
+      if (r.ok === true && r.result && r.result.data && r.result.mimeType &&
+          typeof r.result.data === 'string' && typeof r.result.mimeType === 'string') {
         const ext = r.result.mimeType.indexOf('jpeg') >= 0 ? 'jpg' : 'png';
         triggerDownload('data:' + r.result.mimeType + ';base64,' + r.result.data,
                         id + '-' + fileStamp() + '.' + ext);
@@ -814,7 +815,7 @@ async function loadTools(id) {
   sel.replaceChildren(new Option('loading tools...', ''));
   const r = await sendCommand(id, { action: 'list_tools' });
   if (detailId !== id) return;
-  const tools = (r.ok && r.result && r.result.tools) ? r.result.tools : [];
+  const tools = (r.ok === true && r.result && r.result.tools) ? r.result.tools : [];
   sel.replaceChildren(...(tools.length
     ? tools.map(t => {
         const o = new Option(t.name, t.name);
@@ -826,10 +827,11 @@ async function loadTools(id) {
 
 function showResult(r) {
   const pre = document.getElementById('dResult');
-  pre.classList.toggle('err', !r.ok);
-  let payload = r.ok ? (r.result ?? {}) : (r.error || 'failed');
+  pre.classList.toggle('err', r.ok !== true);
+  let payload = r.ok === true ? (r.result ?? {}) : (r.error || 'failed');
   // Images come back as base64 — show them, don't dump the string.
-  if (r.ok && payload && typeof payload === 'object' && payload.data && payload.mimeType) {
+  if (r.ok === true && payload && typeof payload === 'object' && payload.data && payload.mimeType &&
+      typeof payload.data === 'string' && typeof payload.mimeType === 'string') {
     pre.classList.remove('err');
     pre.replaceChildren(Object.assign(new Image(), {
       src: 'data:' + payload.mimeType + ';base64,' + payload.data,
@@ -1728,6 +1730,12 @@ async function pollEvents(id) {
     tag.textContent = a.event;
     el.appendChild(t);
     el.appendChild(tag);
+    if (a.origin === 'cli') {
+      const origin = document.createElement('span');
+      origin.className = 'ev-origin';
+      origin.textContent = 'send-message';
+      el.appendChild(origin);
+    }
     el.appendChild(document.createTextNode(a.text));
     box.prepend(el);            // newest on top
   }

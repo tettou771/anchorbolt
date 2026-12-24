@@ -74,7 +74,7 @@ anchorbolt start -p myApp --server http://localhost:54722
 
 | プロジェクト | バイナリ | コマンド |
 |---|---|---|
-| `venue/` | `venue/bin/anchorbolt` | `start`、`deploy`、`autostart`、`kiosk`、`where` |
+| `venue/` | `venue/bin/anchorbolt` | `start`、`send-message`、`deploy`、`autostart`、`kiosk`、`where` |
 | `server/` | `server/bin/anchorbolt-server` | `serve`、`token`、`approvals`、`where` |
 
 ```bash

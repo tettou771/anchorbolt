@@ -56,7 +56,8 @@
   .ev-restart.asked .tag { color: #79b8ff; }
   .ev-up .tag     { color: #4ecb71; }
   .ev-update .tag { color: #79b8ff; }
-  .ev-stop .tag   { color: #8d939e; }
+  .ev-stop .tag, .ev-note .tag { color: #8d939e; }
+  #dEvents .ev .ev-origin { font-size: 10px; color: #8d939e; margin-right: 8px; }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
          margin-right: 6px; background: #3fb950; vertical-align: baseline;
          flex: none; }
