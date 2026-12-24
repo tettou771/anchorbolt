@@ -15,6 +15,7 @@
 # port refuses to start. Last, the Host names serve answers without a login,
 # and that an operator turns that check off.
 # d2. cuts already-delivered spool rows to simulate power loss, then restarts.
+# d3. a clean TERM restart skips no seq.
 # Notification sinks (n., through the catcher on HOOK_PORT, which it stops and
 # restarts) retry 429s, pace delivery, and collapse full queues into one summary.
 #
@@ -473,6 +474,38 @@ PY
     done
     [ $rc -eq 0 ] && result PASS "d2. $label" || result FAIL "d2. $label"
 done
+
+log "d3. clean restart skips no seq"
+settle_and_check "d3. before clean stop"
+D3_START_LINES=$(wc -l < "$T/start.log")
+D3_SERVE_LINES=$(wc -l < "$T/serve.log")
+kill -TERM "$START_PID" 2>/dev/null
+wait "$START_PID" 2>/dev/null
+START_PID=
+D3_APP_PID=$(app_pid)
+[ -n "$D3_APP_PID" ] && kill -9 "$D3_APP_PID" 2>/dev/null
+rm -f "$T/app.pid"
+# The clean stop wrote the exact next seq as the bound.
+D3_BOUND=$(python3 -I - "$VLOG/spool" <<'PY'
+import json, pathlib, sys
+d = pathlib.Path(sys.argv[1])
+last = json.loads(sorted(d.glob("rec-*.jsonl"))[-1].read_bytes().splitlines()[-1])["seq"]
+r = json.loads((d / "spool.json").read_text())["reserved"]
+print("ok" if r == last + 1 else "reserved %s, last row %s" % (r, last))
+PY
+)
+[ "$D3_BOUND" = ok ] && result PASS "d3. clean stop set reserved to the next seq" \
+                     || result FAIL "d3. clean stop bound: $D3_BOUND"
+start_venue
+sleep 8
+settle_and_check "d3. clean restart skips no seq"
+if tail -n +"$((D3_START_LINES + 1))" "$T/start.log" | grep -qF "[records] spool continues at seq"; then
+    result FAIL "d3. clean restart logged skipped seqs"
+elif tail -n +"$((D3_SERVE_LINES + 1))" "$T/serve.log" | grep -qE "'smoke': records .* are not stored here and no longer on the venue"; then
+    result FAIL "d3. clean restart left records missing from both venue and server"
+else
+    result PASS "d3. clean restart skips no seq and loses no records"
+fi
 
 log "e. restore serve's data dir from a copy taken 15 s earlier"
 stop_serve TERM

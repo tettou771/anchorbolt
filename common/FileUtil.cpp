@@ -79,6 +79,26 @@ static bool writeTempOwnerOnly(const fs::path& target, const string& data, fs::p
 }
 #endif
 
+bool writeDurable(const fs::path& target, const string& data) {
+#ifdef _WIN32
+    fs::path tmp;
+    if (!writeTempOwnerOnly(target, data, tmp)) return false;
+    bool ok = MoveFileExW(tmp.c_str(), target.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    for (int i = 0; !ok && i < 50 && isBusy(GetLastError()); ++i) {
+        Sleep(10);
+        ok = MoveFileExW(tmp.c_str(), target.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    }
+    if (!ok) retryBusy([&] { return DeleteFileW(tmp.c_str()) != 0; }, isBusy);
+    return ok;
+#else
+    if (!writeAtomic(target, data, true)) return false;
+    fs::path parent = target.parent_path();
+    return syncPath(parent.empty() ? fs::path(".") : parent, true);
+#endif
+}
+
 bool writeOwnerOnly(const fs::path& target, const string& data, bool dirOwner) {
     error_code ec;
     fs::create_directories(target.parent_path(), ec);

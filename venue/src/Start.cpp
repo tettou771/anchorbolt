@@ -1738,6 +1738,8 @@ public:
     virtual bool save(uint64_t acked) = 0;
     // Before a reboot: make everything recorded so far durable.
     virtual void syncAll() = 0;
+    // After all producers and the sender stop: persist the exact next seq.
+    virtual void closeClean() = 0;
 };
 
 // Byte range [base, end) of one log "file" that is still here.
@@ -2167,10 +2169,12 @@ private:
 // A segment goes once the server holds every record in it. Over the cap
 // (--spool-keep days or --spool-max-mb, whichever is hit first) the oldest
 // segments go even unsent. The newest segment always stays; spool.json's
-// reserved bound carries the sequence across restarts.
+// reserved bound carries the sequence across restarts. It never goes down
+// except on a clean stop, to exactly the next seq after every row is synced.
+// A crash or power loss still skips the rest of the reserved block.
 //
-// Records are appended without fsync except events (rare, and the ones that
-// matter after a power cut); the rest is flushed at most a minute later.
+// On Linux/macOS events are fsynced; other rows at most a minute later.
+// On Windows appends go to the OS at once but are not forced to disk.
 class RecordSpool final : public RecordStore {
 public:
     using Rec = SpoolRec;
@@ -2218,13 +2222,18 @@ public:
 
     string id() const override { lock_guard<mutex> lock(mu_); return id_; }
     uint64_t lastSeq() const override { lock_guard<mutex> lock(mu_); return nextSeq_ - 1; }
-    // Flush every segment to disk (appends are synced only for events and
-    // once a minute). Before a reboot.
+    // Flush every segment to disk before a reboot.
     void syncAll() override {
         lock_guard<mutex> lock(mu_);
-        error_code ec;
-        for (const Seg& g : segs_)
-            if (fs::exists(dir_ / g.name, ec)) fileutil::appendAll(dir_ / g.name, "", true);
+        syncSegmentsLocked();
+    }
+    void closeClean() override {
+        lock_guard<mutex> lock(mu_);
+        if (nextSeq_ > kMaxSeq || !syncSegmentsLocked() || !fileutil::syncPath(dir_, true)) return;
+        string data = Json{{"id", id_}, {"acked", savedAcked_.load()}, {"reserved", nextSeq_}}.dump() + "\n";
+        if (!fileutil::writeDurable(dir_ / "spool.json", data)) return;
+        reserved_ = written_ = nextSeq_;
+        reservationWritten();
     }
     // The oldest record still here (the server settles everything below it).
     uint64_t from() const override {
@@ -2301,7 +2310,7 @@ public:
                     Json j = Json::parse(carry.begin() + (ptrdiff_t)start,
                                          carry.begin() + (ptrdiff_t)nl, nullptr, false);
                     uint64_t seq = jsafe::u64(j, "seq");
-                    if (seq == 0 || done.contains(seq)) continue;
+                    if (seq == 0 || seq > kMaxSeq || done.contains(seq)) continue;
                     if (!cursorSet) {   // first record still owed: next scan starts here
                         cursorSet = true;
                         cursorFirst_ = segs[si].first;
@@ -2404,11 +2413,15 @@ private:
     static constexpr int64_t kSegmentBytes    = 1024 * 1024;
     static constexpr int64_t kSegmentMs       = 3600 * 1000;
     static constexpr size_t  kReadChunk       = 256 * 1024;
+    friend int ::cmdSpoolSelftest(const vector<string>&);
     static constexpr uint64_t kSeqBlock       = 1000;
+    static constexpr uint64_t kMaxSeq         = UINT64_MAX / 4;
 
     struct Seg {
         uint64_t first = 0;
         optional<uint64_t> last;   // known end before a restart's skipped seqs
+        bool unreadable = false;
+        bool syncDir = false;     // first successful append must sync the new entry
         string   name;
         int64_t  bytes = 0, blobBytes = 0;
         int64_t  firstAt = 0, lastAt = 0;   // venue unix ms
@@ -2439,11 +2452,12 @@ private:
     // Start a new segment for a record made at `at` if the current one is
     // full or old. Caller holds mu_.
     void roll(uint64_t seq, int64_t at) {
-        if (!segs_.empty() && !segs_.back().last && segs_.back().bytes < kSegmentBytes &&
+        if (!segs_.empty() && !segs_.back().last && !segs_.back().unreadable && segs_.back().bytes < kSegmentBytes &&
             at - segs_.back().firstAt < kSegmentMs)
             return;
         Seg g;
         g.first = seq;
+        g.syncDir = true;
         g.name = segName(g.first);
         g.firstAt = g.lastAt = at;
         segs_.push_back(std::move(g));
@@ -2464,6 +2478,10 @@ private:
                 writeFailing_ = false;
                 eventLog("[records] the spool is being written again");
             }
+            if (g.syncDir) {
+                g.syncDir = false;
+                if (!fileutil::syncPath(dir_, true)) writeFailed("segment directory sync");
+            }
         } else {
             writeFailed(g.name);
             if (blob > 0) { g.blobBytes += blob; g.blobs.push_back(r.seq); }
@@ -2480,39 +2498,79 @@ private:
         segs_.erase(segs_.begin());
     }
 
+    bool syncSegmentsLocked() {
+        bool ok = true;
+        for (const Seg& g : segs_) {
+#ifdef _WIN32
+            HANDLE h = CreateFileW((dir_ / g.name).c_str(), GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE) { ok = false; continue; }
+            if (!FlushFileBuffers(h)) ok = false;
+            if (!CloseHandle(h)) ok = false;
+#else
+            if (!fileutil::syncPath(dir_ / g.name)) ok = false;
+#endif
+        }
+        return ok;
+    }
+
     bool saveLocked(uint64_t acked, optional<uint64_t> reserve = nullopt) {
         uint64_t bound = max(reserve.value_or(reserved_), written_);
         string data = Json{{"id", id_}, {"acked", acked}, {"reserved", bound}}.dump() + "\n";
+        // A failed durable write may have renamed successfully. Never let a
+        // later lazy save lower that possible on-disk bound.
+        written_ = bound;
 #ifdef _WIN32
-        // Reservation writes must flush the temp file with FlushFileBuffers.
-        bool ok = reserve ? fileutil::writeOwnerOnly(dir_ / "spool.json", data)
-                          : fileutil::writeAtomic(dir_ / "spool.json", data, true);
+        bool ok = fileutil::writeDurable(dir_ / "spool.json", data);
 #else
-        bool ok = fileutil::writeAtomic(dir_ / "spool.json", data, true);
+        bool ok = reserve ? fileutil::writeDurable(dir_ / "spool.json", data)
+                          : fileutil::writeAtomic(dir_ / "spool.json", data, true);
 #endif
         if (!ok) return false;
-        written_ = bound;   // the rename succeeded even if the directory fsync fails
-#ifndef _WIN32
-        if (reserve && !fileutil::syncPath(dir_, true)) return false;
-#endif
         if (reserve) reserved_ = bound;
         savedAcked_ = acked;
         return true;
     }
 
-    // Reserve before handing out a seq; a failed write is retried next time.
+    void reservationWritten() {
+        if (!reserveFailing_) return;
+        reserveFailing_ = false;
+        string msg = "[records] spool sequence reservation written again; crash protection is back";
+        logNotice("anchorbolt") << msg;
+        eventLog(msg);
+    }
+
+    // Keep sending past the bound on failure, but do not fsync on every add.
     void reserveLocked() {
-        if (nextSeq_ >= reserved_ && !saveLocked(savedAcked_, nextSeq_ + kSeqBlock))
-            writeFailed("spool.json reservation");
+        if (nextSeq_ < reserved_) return;
+        auto now = chrono::steady_clock::now();
+        if (reserveFailing_ && now - reserveAttemptAt_ < reserveRetry_) return;
+        reserveAttemptAt_ = now;
+        ++reserveAttempts_;
+        if (nextSeq_ > kMaxSeq - kSeqBlock) {
+            id_ = randomId();
+            logWarning("anchorbolt") << "[records] spool sequence reservation limit; starting a new identity";
+        }
+        uint64_t bound = nextSeq_ > kMaxSeq - kSeqBlock ? kMaxSeq : nextSeq_ + kSeqBlock;
+        if (saveLocked(savedAcked_, bound)) {
+            reservationWritten();
+        } else if (!reserveFailing_) {
+            reserveFailing_ = true;
+            string msg = "[records] cannot write the spool's sequence reservation (spool.json): until the disk is writable again, a crash or power loss may make the venue reuse record numbers the fleet server already holds; records are still sent";
+            logWarning("anchorbolt") << msg;
+            eventLog(msg);
+        }
     }
 
     // Read backwards in chunks, stopping at the last complete row with a seq.
+    // Zero means no valid row; nullopt means unreadable (never an empty file).
     // Only the newest segment has its torn tail cut; older files stay untouched.
-    uint64_t lastRowSeq(Seg& g, bool trim) {
+    optional<uint64_t> lastRowSeq(Seg& g, bool trim) {
         ifstream in(dir_ / g.name, ios::binary | ios::ate);
-        if (!in) return 0;
+        if (!in) return nullopt;
         int64_t pos = (int64_t)in.tellg();
-        if (pos < 0) return 0;
+        if (pos < 0) return nullopt;
         int64_t keep = 0;
         bool complete = false;
         string chunk(kReadChunk, '\0'), line;
@@ -2520,9 +2578,10 @@ private:
             reverse(line.begin(), line.end());
             uint64_t s = jsafe::u64(Json::parse(line, nullptr, false), "seq");
             line.clear();
-            return s;
+            return s <= kMaxSeq ? s : 0;
         };
-        auto finish = [&](uint64_t s) {
+        auto finish = [&](uint64_t s) -> optional<uint64_t> {
+            if (s > 0 && s < g.first) return nullopt;
             in.close();
             if (trim && keep < g.bytes) {
                 error_code ec;
@@ -2536,7 +2595,7 @@ private:
             pos -= (int64_t)n;
             in.seekg(pos);
             in.read(chunk.data(), (streamsize)n);
-            if (!in) return 0;
+            if (!in) return nullopt;
             for (size_t i = n; i-- > 0;) {
                 if (chunk[i] == '\n') {
                     if (complete) {
@@ -2564,21 +2623,28 @@ private:
         if (ifstream in(dir_ / "spool.json"); in) {
             Json j = Json::parse(in, nullptr, false);
             id_ = jsafe::str(j, "id");
-            acked = jsafe::u64(j, "acked");
-            upgrade = !j.contains("reserved") || !j["reserved"].is_number_unsigned();
+            acked = j.contains("acked") && j["acked"].is_number_unsigned() ? jsafe::u64(j, "acked") : 0;
+            if (acked > kMaxSeq) acked = 0;
+            upgrade = !j.contains("reserved") || !j["reserved"].is_number_unsigned() ||
+                      jsafe::u64(j, "reserved") > kMaxSeq;
             reserved_ = upgrade ? 0 : j["reserved"].get<uint64_t>();
             written_ = reserved_;
         }
-        if (id_.empty()) id_ = randomId();
+        if (id_.empty()) {
+            id_ = randomId();
+            acked = reserved_ = written_ = 0;
+            upgrade = false;   // a new identity can continue directly from its rows
+        }
         savedAcked_ = acked;
 
         map<uint64_t, string> names;
         for (auto& e : fs::directory_iterator(dir_, ec)) {
             string n = e.path().filename().string();
-            if (n.size() == 26 && n.rfind("rec-", 0) == 0 && n.compare(20, 6, ".jsonl") == 0) {
+            if (n.size() >= 26 && n.size() <= 30 && n.rfind("rec-", 0) == 0 &&
+                n.compare(n.size() - 6, 6, ".jsonl") == 0) {
                 try {
-                    if (n.find_first_not_of("0123456789", 4) != 20) continue;
-                    uint64_t first = stoull(n.substr(4, 16));
+                    if (n.find_first_not_of("0123456789", 4) != n.size() - 6) continue;
+                    uint64_t first = stoull(n.substr(4, n.size() - 10));
                     if (first > 0) names[first] = n;
                 } catch (...) {}
             }
@@ -2596,13 +2662,13 @@ private:
             segs_.push_back(std::move(g));
         }
         uint64_t lastRow = 0;
-        bool unusable = reserved_ > UINT64_MAX / 2 || acked > UINT64_MAX / 2;
         for (size_t i = 0; i < segs_.size(); ++i) {
             Seg& g = segs_[i];
             bool newest = i + 1 == segs_.size();
-            uint64_t last = lastRowSeq(g, newest);
-            if (last > UINT64_MAX / 2) unusable = true;
-            if (last > 0) lastRow = last;
+            auto row = lastRowSeq(g, newest);
+            if (!row) { g.unreadable = true; continue; }
+            uint64_t last = *row;
+            if (last > 0) lastRow = max(lastRow, last);
             uint64_t end = last > 0 ? last : g.first - 1;
             if (newest || end != segs_[i + 1].first - 1) g.last = end;
             if (newest) {
@@ -2612,25 +2678,9 @@ private:
                     g.firstAt = jsafe::i64(Json::parse(line, nullptr, false), "at", g.lastAt);
             }
         }
-        if (unusable) {
-            // Keep the unusable files aside so seq 1 starts in a fresh segment.
-            fs::path old = dir_.string() + ".unusable-" + randomId();
-            // On failure the files stay and the next start lands here again,
-            // with another new identity: still never a seq the server holds.
-            fs::rename(dir_, old, ec);
-            fs::create_directories(dir_, ec);
-            id_ = randomId();
-            segs_.clear();
-            nextSeq_ = 1;
-            reserved_ = written_ = savedAcked_ = 0;
-            logWarning("anchorbolt") << "[records] unusable spool sequence; starting a new identity at seq 1 (old spool: "
-                << old.string() << ")";
-            reserveLocked();
-            return;
-        }
         uint64_t lower = max<uint64_t>(acked + 1, segs_.empty() ? 1 : segs_.back().first);
         uint64_t strayFrom = lastRow == 0 ? lower : lastRow + 1;
-        if (upgrade) reserved_ = lastRow + 1 + kSeqBlock;
+        if (upgrade) reserved_ = min(kMaxSeq, max(lastRow + 1 + kSeqBlock, acked + 1));
         nextSeq_ = max({lastRow + 1, reserved_, lower});
         if (!segs_.empty() && segs_.back().last == nextSeq_ - 1) segs_.back().last.reset();
         if (nextSeq_ > lastRow + 1) {
@@ -2649,7 +2699,7 @@ private:
             Seg* owner = nullptr;
             for (auto& g : segs_) if (g.first <= seq) owner = &g;
             error_code e2;
-            if (!owner || seq >= strayFrom) { fs::remove(e.path(), e2); continue; }
+            if (!owner || (!owner->unreadable && seq >= strayFrom)) { fs::remove(e.path(), e2); continue; }
             owner->blobBytes += (int64_t)fs::file_size(e.path(), e2);
             owner->blobs.push_back(seq);
         }
@@ -2663,11 +2713,15 @@ private:
     mutable mutex mu_;
     string id_;
     uint64_t nextSeq_ = 1;
-    uint64_t reserved_ = 0;     // no seq at or above this bound has been handed out
-    uint64_t written_ = 0;      // highest bound written, even if directory fsync failed
+    uint64_t reserved_ = 0;     // durable bound; adds may pass it while writes fail
+    uint64_t written_ = 0;      // highest bound attempted since open or clean stop
     vector<Seg> segs_;
     deque<Rec> recent_;        // this session's records of the last kLiveWindowMs
     bool writeFailing_ = false;
+    bool reserveFailing_ = false;
+    size_t reserveAttempts_ = 0;   // inspected by spool-selftest
+    chrono::milliseconds reserveRetry_{10000};
+    chrono::steady_clock::time_point reserveAttemptAt_{};
     chrono::steady_clock::time_point lastSync_{};
     atomic<uint64_t> savedAcked_{0};
 
@@ -3079,6 +3133,7 @@ public:
     }
     bool save(uint64_t) override { return true; }
     void syncAll() override {}
+    void closeClean() override {}
 
 private:
     static constexpr int64_t kLiveWindowMs    = 10 * 60 * 1000;
@@ -6994,6 +7049,9 @@ int cmdStart(const vector<string>& args) {
         bool clean = true;
         if (push) clean = push->shutdown() && clean;
         if (channel) clean = channel->shutdown() && clean;
+        // The stop record is already spooled and both fleet threads joined.
+        // A detached sender must keep its crash reservation instead.
+        if (clean && push) g_store->records().closeClean();
         // Before the gate opens: a console handler or WM_ENDSESSION waiting
         // on it lets Windows end the process the moment it returns. Both
         // writes are flushed when they return (the console with endl, the
@@ -7619,7 +7677,7 @@ int cmdStart(const vector<string>& args) {
 }
 
 int cmdSpoolSelftest(const vector<string>&) {
-    int checks = 0, fails = 0;
+    int checks = 0, fails = 0, skips = 0;
     auto expect = [&](const string& name, bool ok) {
         ++checks;
         if (!ok) ++fails;
@@ -7655,11 +7713,15 @@ int cmdSpoolSelftest(const vector<string>&) {
         };
         auto add = [](RecordStore& spool) { spool.add("heartbeat", Json{{"now", 123}}); };
         vector<unsigned char> jpg{0xff, 0xd8, 0xff, 0xd9};
-        vector<string> reports;
+        vector<string> reports, skipsLogged, recoveries;
         auto listener = getLogger().onLog.listen([&](LogEventArgs& e) {
             if (e.message.find("[records] spool over its cap") != string::npos ||
                 e.message.find("[records] cannot write the spool") != string::npos)
                 reports.push_back(e.message);
+            if (e.message.find("[records] spool continues at seq") != string::npos)
+                skipsLogged.push_back(e.message);
+            if (e.message.find("[records] spool sequence reservation written again; crash protection is back") != string::npos)
+                recoveries.push_back(e.message);
         });
 
         fs::path fresh = root / "fresh";
@@ -7728,7 +7790,8 @@ int cmdSpoolSelftest(const vector<string>&) {
                    spool.lastSeq() >= raised);
         }
 
-        for (const string& value : {string("missing"), string("null"), string("\"x\""), string("-1")}) {
+        for (const string& value : {string("missing"), string("null"), string("\"x\""), string("-1"),
+                                    string("true"), string("1.5"), to_string(UINT64_MAX / 4 + 1)}) {
             fs::path dir = root / ("upgrade-" + to_string(checks));
             string id;
             {
@@ -7743,7 +7806,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             RecordSpool spool(dir, 0, 0);
             add(spool);
             expect("e. reserved " + value + " skips a block and persists reserved",
-                   spool.lastSeq() == 9 + 1 + 1000 && reserved(dir) > spool.lastSeq());
+                   spool.id() == id && spool.lastSeq() == 9 + 1 + 1000 && reserved(dir) > spool.lastSeq());
         }
 
         for (const string& test : {string("settle"), string("cap"), string("empty-cap")}) {
@@ -7877,16 +7940,22 @@ int cmdSpoolSelftest(const vector<string>&) {
             {
                 RecordSpool spool(dir, 0, 0);
                 add(spool);
-                expect("j. huge " + test + " starts a new identity at seq 1 in a fresh segment",
-                       spool.id() != id && spool.lastSeq() == 1 && spool.from() == 1 &&
-                       reserved(dir) == 1001 && segments(dir).size() == 1 &&
-                       lines(segments(dir).front()).size() == 1);
-                id = spool.id();
+                uint64_t expected = test == "reserved" ? 1002 : test == "row" ? 1001 : 2001;
+                expect("j. huge " + test + " retains identity and rows",
+                       spool.id() == id && spool.lastSeq() == expected && spool.from() == 1 &&
+                       reserved(dir) == expected + 1000 && fs::exists(old));
+                records::RangeSet done;
+                auto rows = spool.backlog(done, 10);
+                expect("j. huge " + test + " is never sent as a row seq",
+                       !rows.empty() && all_of(rows.begin(), rows.end(), [](const auto& r) {
+                           return r.seq <= RecordSpool::kMaxSeq;
+                       }));
             }
+            uint64_t bound = reserved(dir);
             RecordSpool spool(dir, 0, 0);
             add(spool);
-            expect("j. reset spool reopens without the unusable rows",
-                   spool.id() == id && spool.lastSeq() == 1001);
+            expect("j. damaged value reopens with the same identity and reservation",
+                   spool.id() == id && spool.lastSeq() == bound && fs::exists(old));
         }
 
         fs::path zero = root / "zero";
@@ -7900,6 +7969,119 @@ int cmdSpoolSelftest(const vector<string>&) {
             expect("j. seq zero segment is ignored", spool.from() == 1 && spool.lastSeq() == 1 && fs::exists(ignored));
         }
 
+        for (const string& value : {string("-1"), string("null"), string("1.5"),
+                                    string("true"), to_string(UINT64_MAX / 4 + 1)}) {
+            fs::path dir = root / ("acked-" + to_string(checks));
+            {
+                RecordSpool spool(dir, 0, 0);
+                add(spool);
+            }
+            Json j = meta(dir);
+            j["acked"] = Json::parse(value);
+            j["reserved"] = 2;
+            if (!fileutil::writeAtomic(dir / "spool" / "spool.json", j.dump()))
+                throw runtime_error("cannot write invalid acked");
+            RecordSpool spool(dir, 0, 0);
+            add(spool);
+            expect("j. acked " + value + " is zero",
+                   spool.savedAcked() == 0 && spool.lastSeq() == 2 && spool.id() == jsafe::str(j, "id"));
+        }
+        for (bool parseable : {false, true}) {
+            fs::path dir = root / (parseable ? "no-id" : "bad-json");
+            string id;
+            {
+                RecordSpool spool(dir, 0, 0);
+                id = spool.id();
+                add(spool);
+            }
+            if (!fileutil::writeAtomic(dir / "spool" / "spool.json",
+                                       parseable ? "{\"acked\":4000,\"reserved\":5000}" : "broken"))
+                throw runtime_error("cannot damage metadata");
+            RecordSpool spool(dir, 0, 0);
+            add(spool);
+            records::RangeSet done;
+            expect("j. invalid metadata gets a new identity and continues its rows",
+                   spool.id() != id && spool.lastSeq() == 2 && spool.backlog(done, 10).size() == 2);
+        }
+        {
+            fs::path dir = root / "unknown-acked";
+            fs::create_directories(dir / "spool");
+            fileutil::writeAtomic(dir / "spool" / "spool.json", "{\"id\":\"kept\",\"acked\":5000}");
+            RecordSpool spool(dir, 0, 0);
+            add(spool);
+            expect("j. unknown reservation never starts below valid acked + 1",
+                   spool.id() == "kept" && spool.lastSeq() == 5001);
+        }
+        for (int digits = 16; digits <= 20; ++digits) {
+            fs::path dir = root / ("digits-" + to_string(digits));
+            fs::create_directories(dir / "spool");
+            uint64_t first = 1;
+            for (int i = 1; i < min(digits, 19); ++i) first *= 10;
+            string number = to_string(first);
+            fs::path path = dir / "spool" / ("rec-" + string(digits - number.size(), '0') + number + ".jsonl");
+            fileutil::writeAtomic(path, Json{{"seq", first}, {"kind", "heartbeat"}}.dump() + "\n");
+            RecordSpool spool(dir, 0, 0);
+            add(spool);
+            expect("j. discovers " + to_string(digits) + " digit segment name",
+                   spool.from() == first && spool.lastSeq() == first + 1 && segments(dir).size() == 1);
+        }
+        {
+            fs::path dir = root / "reservation-limit";
+            fs::create_directories(dir / "spool");
+            uint64_t next = RecordSpool::kMaxSeq - 500;
+            fileutil::writeAtomic(dir / "spool" / "spool.json",
+                                 Json{{"id", "limit"}, {"acked", 0}, {"reserved", next}}.dump());
+            RecordSpool spool(dir, 0, 0);
+            add(spool);
+            expect("j. reservation limit changes identity and keeps numbering within the bound",
+                   spool.id() != "limit" && spool.lastSeq() == next && reserved(dir) == RecordSpool::kMaxSeq);
+        }
+
+        for (bool unreadable : {false, true}) {
+#ifdef _WIN32
+            bool canChmod = false;
+#else
+            bool canChmod = geteuid() != 0;
+#endif
+            if (unreadable && !canChmod) {
+                ++skips;
+                cout << "SKIP k. unreadable older segment (requires POSIX non-root)" << endl;
+                continue;
+            }
+            fs::path dir = root / (unreadable ? "unreadable" : "below-first");
+            fs::path old;
+            uint64_t first;
+            {
+                RecordSpool spool(dir, 0, 0);
+                add(spool);
+            }
+            {
+                RecordSpool spool(dir, 0, 0);
+                spool.addImage("thumb", "", jpg);
+                first = spool.lastSeq();
+                old = segments(dir).back();
+                spool.settle(1);
+            }
+            // The damaged file is already an older segment at the restart.
+            {
+                RecordSpool spool(dir, 0, 0);
+                add(spool);
+            }
+            if (unreadable) fs::permissions(old, fs::perms::none);
+            else if (!fileutil::writeAtomic(old, Json{{"seq", first - 1}}.dump() + "\n"))
+                throw runtime_error("cannot write below-first row");
+            {
+                RecordSpool spool(dir, 0, 0);
+                add(spool);
+                spool.settle(0);
+                expect(string("k. ") + (unreadable ? "unreadable" : "below-first") + " older segment and its image survive settle(0)",
+                       fs::exists(old) && spool.from() == first &&
+                       fs::exists(dir / "spool" / ("img-" + to_string(first) + ".jpg")));
+                spool.settle(spool.lastSeq() - 1);
+                expect("k. unknown end retains the next.first - 1 settle rule", !fs::exists(old));
+            }
+        }
+
         fs::path failing = root / "write-failure";
         size_t count = reports.size();
         {
@@ -7908,16 +8090,79 @@ int cmdSpoolSelftest(const vector<string>&) {
             for (uint64_t i = 1; i < bound; ++i) add(spool);
             fs::remove(failing / "spool" / "spool.json");
             fs::create_directory(failing / "spool" / "spool.json");
-            add(spool);
-            add(spool);
+            size_t attempts = spool.reserveAttempts_;
+            for (int i = 0; i < 100; ++i) add(spool);
             records::RangeSet done;
             done.add(1, bound - 1);
-            expect("reservation failures are reported once and records remain live",
-                   reports.size() == count + 1 && spool.live(done, 10).size() == 2);
+            expect("l. reservation failures are reported once and records remain live",
+                   reports.size() == count + 1 && spool.live(done, 100).size() == 100 &&
+                   reports.back().find("[records] cannot write the spool's sequence reservation (spool.json): until the disk is writable again, a crash or power loss may make the venue reuse record numbers the fleet server already holds; records are still sent") != string::npos);
+            expect("l. many adds make only one reservation attempt within 10 seconds",
+                   spool.reserveAttempts_ == attempts + 1);
             fs::remove(failing / "spool" / "spool.json");
             add(spool);
-            expect("a failed reservation is retried on the next record",
-                   reserved(failing) > spool.lastSeq());
+            expect("l. making the disk writable does not bypass the backoff",
+                   spool.reserveAttempts_ == attempts + 1);
+            spool.reserveRetry_ = chrono::milliseconds(1);
+            this_thread::sleep_for(chrono::milliseconds(2));
+            size_t recovered = recoveries.size();
+            add(spool);
+            expect("l. the next add after backoff writes the reservation and reports recovery",
+                   reserved(failing) > spool.lastSeq() && spool.reserveAttempts_ == attempts + 2 &&
+                   recoveries.size() == recovered + 1);
+            fs::remove(failing / "spool" / "spool.json");
+            fs::create_directory(failing / "spool" / "spool.json");
+            spool.nextSeq_ = spool.reserved_;
+            add(spool);
+            expect("l. a new failure episode reports again", reports.size() == count + 2);
+            fs::remove(failing / "spool" / "spool.json");
+            spool.closeClean();
+            attempts = spool.reserveAttempts_;
+            add(spool);
+            expect("l. an add after clean close immediately re-reserves after failure",
+                   spool.reserveAttempts_ == attempts + 1 && reserved(failing) > spool.lastSeq());
+        }
+
+        fs::path clean = root / "clean-stop";
+        uint64_t last;
+        vector<fs::path> cleanSegments;
+        {
+            RecordSpool spool(clean, 0, 0);
+            for (int i = 0; i < 5; ++i) add(spool);
+            spool.add("event", Json{{"event", "stop"}});
+            last = spool.lastSeq();
+            cleanSegments = segments(clean);
+            spool.closeClean();
+            expect("m. clean stop lowers the reservation to exactly the next seq",
+                   reserved(clean) == last + 1 && spool.reserved_ == last + 1 && spool.written_ == last + 1);
+        }
+        size_t skipCount = skipsLogged.size();
+        {
+            RecordSpool spool(clean, 0, 0);
+            add(spool);
+            expect("m. clean restart skips no seq, keeps the segment, and logs no skip",
+                   spool.lastSeq() == last + 1 && segments(clean) == cleanSegments && skipsLogged.size() == skipCount);
+            spool.closeClean();
+            add(spool);
+            expect("m. an add after clean close reserves again", reserved(clean) > spool.lastSeq());
+        }
+        {
+            uint64_t bound = reserved(clean);
+            RecordSpool spool(clean, 0, 0);
+            add(spool);
+            expect("m. restart without clean close still skips and rolls",
+                   spool.lastSeq() == bound && segments(clean).size() == 2 && skipsLogged.size() == skipCount + 1);
+            uint64_t r = spool.reserved_, w = spool.written_;
+            fs::remove(clean / "spool" / "spool.json");
+            fs::create_directory(clean / "spool" / "spool.json");
+            spool.closeClean();
+            expect("m. failed clean-stop write leaves the reservation unchanged", spool.reserved_ == r && spool.written_ == w);
+            fs::remove(clean / "spool" / "spool.json");
+            spool.save(0);
+            auto path = segments(clean).back();
+            fs::rename(path, path.string() + ".held");
+            spool.closeClean();
+            expect("m. failed clean-stop sync leaves the disk reservation unchanged", reserved(clean) == r);
         }
 
         fs::path memory = root / "memory";
@@ -7936,6 +8181,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             spool.addImage("thumb", "", jpg);
             spool.save(1);
             spool.syncAll();
+            spool.closeClean();
         }
         {
             MemoryStore spool(1024 * 1024, 0, true);
@@ -7950,7 +8196,7 @@ int cmdSpoolSelftest(const vector<string>&) {
     error_code ec;
     if (!root.empty()) fs::remove_all(root, ec);
     expect("temporary directory removed", !ec && !root.empty() && !fs::exists(root));
-    cout << "spool-selftest: " << checks - fails << "/" << checks << " checks passed" << endl;
+    cout << "spool-selftest: " << checks - fails << "/" << checks << " checks passed; " << skips << " skipped" << endl;
     return fails ? 1 : 0;
 }
 

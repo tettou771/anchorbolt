@@ -180,6 +180,10 @@ inline bool syncPath(const std::filesystem::path& p, bool dir = false) {
 #endif
 }
 
+// Atomically replace target and make both its contents and replacement durable.
+// False on any failure, including a directory sync after a successful rename.
+bool writeDurable(const std::filesystem::path& target, const std::string& data);
+
 // Write a secret file readable by its owner only, atomically (temp file +
 // rename), owner-only from creation on: POSIX mode 0600 (writeAtomic),
 // Windows a protected DACL that grants only the owner (the Windows equivalent
