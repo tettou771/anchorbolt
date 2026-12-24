@@ -18,6 +18,7 @@ import concurrent.futures
 import datetime
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -29,6 +30,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+import zlib
 
 
 WATCHDOG = 6
@@ -131,9 +133,101 @@ def image_size(data, kind):
     return width, height
 
 
-def scaled_size(width, height, expected):
-    w, h = expected
-    return width >= w and height >= h and width * h == height * w
+def png_mean(data):
+    """Decode non-interlaced 8-bit RGB/RGBA PNGs; return size and mean RGB."""
+    require(data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG")
+    pos, header, compressed, ended = 8, None, bytearray(), False
+    while pos < len(data):
+        require(pos + 12 <= len(data), "truncated PNG chunk")
+        length = struct.unpack_from(">I", data, pos)[0]
+        kind = data[pos + 4:pos + 8]
+        end = pos + 8 + length
+        require(end + 4 <= len(data), "truncated PNG chunk data")
+        payload = data[pos + 8:end]
+        require(zlib.crc32(kind + payload) == struct.unpack_from(">I", data, end)[0],
+                f"PNG {kind!r} CRC mismatch")
+        require(header is not None or kind == b"IHDR", "PNG IHDR must be first")
+        if kind == b"IHDR":
+            require(header is None and length == 13, "invalid PNG IHDR")
+            header = struct.unpack(">IIBBBBB", payload)
+            width, height, depth, colour, compression, filtering, interlace = header
+            require(width > 0 and height > 0, "PNG has no positive dimensions")
+            require(depth == 8 and colour in (2, 6) and compression == filtering == interlace == 0,
+                    "unsupported PNG format: need 8-bit RGB/RGBA, non-interlaced "
+                    f"(depth={depth}, colour={colour}, compression={compression}, "
+                    f"filter={filtering}, interlace={interlace})")
+        elif kind == b"IDAT":
+            compressed.extend(payload)
+        elif kind == b"IEND":
+            require(length == 0, "invalid PNG IEND")
+            ended = True
+            pos = end + 4
+            break
+        else:
+            require(kind == b"PLTE" or kind[0] & 0x20, f"unsupported PNG chunk {kind!r}")
+        pos = end + 4
+    require(header is not None and ended and pos == len(data) and compressed,
+            "incomplete PNG or trailing data")
+    try:
+        decoder = zlib.decompressobj()
+        raw = decoder.decompress(compressed) + decoder.flush()
+        require(decoder.eof and not decoder.unused_data, "incomplete PNG zlib stream or trailing data")
+    except zlib.error as error:
+        raise AssertionError(f"invalid PNG zlib stream: {error}") from None
+    channels = 3 if colour == 2 else 4
+    stride = width * channels
+    require(len(raw) == height * (stride + 1), "PNG decompressed size mismatch")
+    previous = bytearray(stride)
+    totals = [0, 0, 0]
+    for y in range(height):
+        offset = y * (stride + 1)
+        filter_type = raw[offset]
+        require(filter_type <= 4, f"unsupported PNG row filter {filter_type}")
+        row = bytearray(raw[offset + 1:offset + 1 + stride])
+        for x in range(stride):
+            left = row[x - channels] if x >= channels else 0
+            up = previous[x]
+            upper_left = previous[x - channels] if x >= channels else 0
+            if filter_type == 0:
+                predictor = 0
+            elif filter_type == 1:
+                predictor = left
+            elif filter_type == 2:
+                predictor = up
+            elif filter_type == 3:
+                predictor = (left + up) // 2
+            else:
+                p = left + up - upper_left
+                distances = (abs(p - left), abs(p - up), abs(p - upper_left))
+                predictor = (left, up, upper_left)[distances.index(min(distances))]
+            row[x] = (row[x] + predictor) & 255
+        for channel in range(3):
+            totals[channel] += sum(row[channel::channels])
+        previous = row
+    return width, height, tuple(total / (width * height) for total in totals)
+
+
+def pixel_size(expected, window):
+    scale = window.get("dpiScale")
+    require(type(scale) in (int, float) and math.isfinite(scale) and scale > 0,
+            f"window has no positive finite dpiScale: {window}")
+    # Match positive pixel-size rounding in the framework (half up).
+    return tuple(math.floor(dimension * scale + 0.5) for dimension in expected)
+
+
+def healthy_reply(row, pid):
+    health = row.get("health") or {}
+    # /api/apps exposes the last reply in health. Successful framework replies
+    # have status=ok; misses replace them with pid/responding=false/silentSec.
+    return (bool(pid) and health.get("status") == "ok"
+            and health.get("responding", True) is True
+            and row.get("responding", True) is True
+            and health.get("pid") == pid and health.get("fps", 0) > 0)
+
+
+def live_row(row, pid):
+    return (healthy_reply(row, pid) and row.get("live") is True
+            and row.get("offline") is False and row.get("ageSec", 99) <= 6)
 
 
 def is_error(reply):
@@ -227,11 +321,8 @@ class Smoke:
 
     def live(self, app="probe", pid=None):
         row = self.app(app)
-        health = row.get("health") or {}
         expected = pid if pid is not None else self.pid(app)
-        return (row if expected and row.get("live") is True and row.get("offline") is False
-                and health.get("pid") == expected and health.get("responding", True)
-                and health.get("fps", 0) > 0 and row.get("ageSec", 99) <= 6 else None)
+        return row if live_row(row, expected) else None
 
     def wait_live(self, app="probe", pid=None, seconds=25):
         return wait_for(f"{app} live with its real app PID {pid or ''}",
@@ -312,18 +403,41 @@ class Smoke:
     def thumbnail(self, app="probe"):
         row = wait_for(f"{app} fresh thumbnail", lambda: self.fresh_thumb(app))
         data = self.request(f"/api/thumb/{app}", raw=True)
+        self.validate_thumbnail(app, row, data)
+        return row, data
+
+    def validate_thumbnail(self, app, row, data):
         width, height = image_size(data, "jpg")
-        require(width <= 512, f"thumbnail too wide: {width}")
+        health = row.get("health") or {}
+        w, h = health.get("width", 0), health.get("height", 0)
+        require(w > 0 and h > 0, "no window dimensions for thumbnail aspect check")
+        require(width <= 512 and height <= 512, f"thumbnail exceeds 512: {width}x{height}")
+        require(abs(height - width * h / w) <= 2 and abs(width - height * w / h) <= 2,
+                f"thumbnail {width}x{height} does not match window aspect {w}x{h} within 2 px")
         (self.tmp / f"{app}-thumb-{row['thumbSeq']}.jpg").write_bytes(data)
         print(f"  {app} thumbnail {width}x{height}, age {row['thumbAgeSec']:.2f}s")
-        return row, data
+
+    def continuing_thumbnails(self, app):
+        row, first = self.thumbnail(app)
+        # Read the sequence again AFTER fetching the first bytes: a race between
+        # the metadata and image endpoints must not count as a later delivery.
+        sequence = max(row["thumbSeq"], self.app(app).get("thumbSeq", 0))
+        def changed():
+            current = self.fresh_thumb(app)
+            if not current or current["thumbSeq"] <= sequence:
+                return None
+            data = self.request(f"/api/thumb/{app}", raw=True)
+            return (current, data) if data != first else None
+        later, data = wait_for(f"{app} distinct JPEG received after the first thumbnail", changed)
+        self.validate_thumbnail(app, later, data)
+        print(f"  {app} distinct thumbnails at sequences {row['thumbSeq']} -> {later['thumbSeq']}")
 
     def fresh_thumb(self, app):
         row = self.app(app)
         return row if row.get("thumbSeq", 0) > 0 and row.get("thumbAgeSec", 99) <= 6 else None
 
-    def windows(self, report=False):
-        reply = self.call("multi", "tc_list_windows")
+    def windows(self, report=False, app="multi"):
+        reply = self.call(app, "tc_list_windows")
         data = text_result(reply)
         windows = data.get("windows")
         require(isinstance(windows, list) and all(isinstance(w, dict) for w in windows),
@@ -373,7 +487,7 @@ class Smoke:
     def check_1(self):
         def complete():
             row = self.live()
-            if row and (self.system == "Windows" or "cpuPercent" in row["health"]):
+            if row and "cpuPercent" in row["health"]:
                 return row
             return None
         row = wait_for("health including second-poll CPU reading", complete)
@@ -381,12 +495,17 @@ class Smoke:
         print("  health:", json.dumps(health, ensure_ascii=False, sort_keys=True))
         require(health["pid"] == self.pid(), "health PID differs from venue launch")
         require(health.get("fps", 0) > 5, "fps <=5")
-        require(scaled_size(health.get("width", 0), health.get("height", 0), (640, 360)),
-                "health dimensions are not a 640x360 HiDPI multiple")
+        windows = self.windows(report=True, app="probe")
+        require(len(windows) == 1, f"expected one probe window: {windows}")
+        expected = pixel_size((640, 360), windows[0])
+        actual = health.get("width", 0), health.get("height", 0)
+        require(actual == expected, f"health size {actual} != 640x360 * dpiScale rounded: {expected}")
         require(health.get("rssBytes", 0) > 1024 * 1024, "RSS <=1 MiB")
         require(health.get("toolLevel") == "Control", "toolLevel is not Control")
-        if self.system != "Windows":
-            require(isinstance(health.get("cpuPercent"), (int, float)), "cpuPercent missing/non-numeric")
+        for metric in ("cpuSeconds", "cpuPercent"):
+            value = health.get(metric)
+            require(type(value) in (int, float) and math.isfinite(value) and value >= 0,
+                    f"{metric} missing or not finite/nonnegative on {self.system}")
 
     def check_2(self):
         row = wait_for("all custom status values", lambda: self.custom_ready())
@@ -413,17 +532,10 @@ class Smoke:
         (self.tmp / "gradient.jpg").write_bytes(data)
         width, height = image_size(data, "jpg")
         print(f"  gradient: JPEG {width}x{height}")
-        require(width <= 160, "gradient wider than 160")
+        require((width, height) == (160, 90), f"gradient must be exactly 160x90, got {width}x{height}")
 
     def check_4(self):
-        row, first = self.thumbnail()
-        def changed():
-            current = self.fresh_thumb("probe")
-            if not current or current["thumbSeq"] <= row["thumbSeq"]:
-                return False
-            return self.request("/api/thumb/probe", raw=True) != first
-        wait_for("a different later animated thumbnail", changed)
-        self.thumbnail()
+        self.continuing_thumbnails("probe")
 
     def check_5(self):
         for via in ("file", "tool"):
@@ -463,7 +575,7 @@ class Smoke:
         require(self.pid() == pid, f"{tool} restarted the app instead of returning an error; raw reply: {raw}")
 
     def check_7a(self):
-        self.check_tool_error("probe_fail")
+        self.check_tool_error("probe_fail", "probe_fail: deliberate failure")
 
     def check_7b(self):
         self.check_tool_error("probe_throw", "probe_throw: deliberate exception")
@@ -522,15 +634,12 @@ class Smoke:
         monitor.same_live_pid(pid)
         rows = [row for row in self.history() if row["at"] >= baseline["at"]]
         (self.tmp / "burst-history.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
-        healthy = [row for row in rows if row.get("health", {}).get("pid") == pid
-                   and row.get("health", {}).get("fps", 0) > 0
-                   and row.get("health", {}).get("responding", True) and row.get("responding", True)]
+        healthy = [row for row in rows if healthy_reply(row, pid)]
         stamps = sorted(set(datetime.datetime.fromisoformat(row["at"]).timestamp() for row in healthy))
         require(len(stamps) >= 3, "not enough successful health history to bracket the burst")
         gaps = [b - a for a, b in zip(stamps, stamps[1:])]
         require(max(gaps) <= 2 * HEALTH_INTERVAL, f"healthy heartbeat gap {max(gaps)}s > {2 * HEALTH_INTERVAL}s")
-        require(not any(row.get("responding") is False or row.get("health", {}).get("responding") is False
-                        for row in rows), "a heartbeat reports unresponsive during burst")
+        require(len(healthy) == len(rows), "a heartbeat reports unhealthy/wrong PID/zero FPS during burst")
         require(self.pid() == pid and "app unresponsive" not in read_text(self.venue_log())[len(log_before):],
                 "hang/restart during burst")
         print(f"  20000 unique lines; long payload 4000 bytes; exact UTF-8; worst health gap {max(gaps):.1f}s"
@@ -540,9 +649,8 @@ class Smoke:
         row = self.wait_live()
         pid = self.pid()
         health = row["health"]
-        metric = "privateBytes" if "privateBytes" in health else "rssBytes"
-        if metric == "rssBytes":
-            print("  privateBytes absent; falling back to rssBytes")
+        metric = "privateBytes"
+        require(metric in health, f"privateBytes missing on {self.system}")
         before = health[metric]
         leak_before = self.values(row)["leakKiB"]["value"]
         try:
@@ -553,7 +661,8 @@ class Smoke:
         def increased():
             current = self.live(pid=pid)
             if current:
-                delta = current["health"].get(metric, 0) - before
+                require(metric in current["health"], f"privateBytes disappeared on {self.system}")
+                delta = current["health"][metric] - before
                 leak = self.values(current).get("leakKiB", {}).get("value", 0) - leak_before
                 if delta >= 40 * 1024 * 1024 and leak >= 40 * 1024:
                     return delta, leak
@@ -590,15 +699,22 @@ class Smoke:
         self.event(cursor, abnormal)
 
     def check_14(self):
-        cursor, log = self.restart_fault("exit", 7)
-        if "app exited (code 7)" not in log:
-            self.event(cursor, lambda row: "app exited (code 7)" in row["text"])
-        else:
-            print("  venue:", next((line for line in log.splitlines() if "app exited (code 7)" in line), ""))
+        self.wait_live()
+        old = self.pid()
+        cursor = self.alerts()["next"]
+        reply = text_result(self.call("probe", "probe_exit", {"code": 7}))
+        require(reply.get("status") == "ok" and reply.get("scheduled") == "exit",
+                "approved probe_exit did not schedule exit")
+        new = self.wait_new_pid(old, time.monotonic() + WATCHDOG + 10)
+        self.wait_live(pid=new)
+        self.event(cursor, lambda row: row.get("event") == "restart"
+                   and "app exited (code 7)" in row["text"])
+        print(f"  approved MCP exit 7: PID {old} -> {new}; server preserved exit code")
 
     def check_15(self):
         self.wait_live()
         old = self.pid()
+        cursor = self.alerts()["next"]
         before = read_text(self.venue_log())
         app_before = self.local_app_logs("probe")
         start = time.monotonic()
@@ -625,6 +741,7 @@ class Smoke:
         require(elapsed <= WATCHDOG + 10, "MCP-off restart exceeded 16 seconds")
         require("app unresponsive" in read_text(self.venue_log())[len(before):], "MCP-off restart was not watchdog")
         self.wait_live(pid=new)
+        self.event(cursor, lambda row: row.get("event") == "restart" and "unresponsive" in row["text"])
         print(f"  same PID ticked for >=3s without MCP; watchdog {old} -> {new} in {elapsed:.2f}s")
 
     def check_16(self):
@@ -636,7 +753,7 @@ class Smoke:
                 "health custom status does not confirm two open windows")
 
     def check_17(self):
-        self.thumbnail("multi")
+        self.continuing_thumbnails("multi")
 
     def check_18(self):
         images = []
@@ -649,12 +766,17 @@ class Smoke:
                     + reply_text(reply))
             try:
                 data = base64.b64decode(block.get("data"), validate=True)
-                width, height = image_size(data, "png")
+                width, height, mean = png_mean(data)
             except (AssertionError, TypeError, ValueError, struct.error) as error:
                 raise AssertionError(f"invalid screenshot image: {error}; raw reply: {reply_text(reply)}") from None
-            expected = (480, 320) if window["title"] == "multiwinapp main" else (360, 240)
-            require(scaled_size(width, height, expected), f"{window['title']} unexpected size {width}x{height}")
-            print(f"  window {window['id']} {window['title']}: PNG {width}x{height}")
+            main = window["title"] == "multiwinapp main"
+            expected = pixel_size((480, 320) if main else (360, 240), window)
+            require((width, height) == expected,
+                    f"{window['title']} size {width}x{height} != expected pixels {expected}")
+            red, green, blue = mean
+            require(blue > red if main else red > blue,
+                    f"{window['title']} mean RGB {mean} is not {'blue-ish (B > R)' if main else 'orange (R > B)'}")
+            print(f"  window {window['id']} {window['title']}: PNG {width}x{height}, mean RGB {mean}")
             (self.tmp / f"window-{window['id']}.png").write_bytes(data)
             images.append(data)
         require(images[0] != images[1], "the two explicit window screenshots are identical")
@@ -682,9 +804,14 @@ class Smoke:
                     values = self.values(row) if row else {}
                     return (row and values.get("windows", {}).get("value") == count
                             and values.get("frames", {}).get("value", 0) > old_frame
-                            and row.get("thumbSeq", 0) > old_thumb and row.get("thumbAgeSec", 99) <= 6)
+                            and row.get("thumbSeq", 0) > old_thumb and row.get("thumbAgeSec", 99) <= 6
+                            and row)
 
-                wait_for(f"health and thumbnails advancing with {count} window(s)", advanced)
+                baseline = wait_for(f"health and thumbnails advancing with {count} window(s)", advanced)
+                # Rebase AFTER the transition: one advance followed by a stall
+                # must not satisfy both observations of this phase.
+                old_frame = self.values(baseline)["frames"]["value"]
+                old_thumb = baseline["thumbSeq"]
                 time.sleep(HEALTH_INTERVAL * 2)
                 require(advanced(), f"health/thumbnails stopped after {tool}")
             monitor.same_live_pid(pid)
@@ -703,6 +830,7 @@ class Smoke:
             print("\n".join(self.local_app_logs(app).splitlines()[-18:]))
             print(f"  --- {app} venue log tail ---")
             print("\n".join(read_text(self.venue_log(app)).splitlines()[-25:]))
+    def startup_hint(self):
         print("  Hint: on a host without OpenGL drivers, a TrussC app cannot create a window.")
 
     def report_failure(self, number, error):
@@ -721,6 +849,8 @@ class Smoke:
             print(f"  FAIL {number} window diagnostics: {detail}")
         try:
             self.diagnostics()
+            if number == "setup":
+                self.startup_hint()
         except Exception as detail:
             print(f"  diagnostics unavailable: {type(detail).__name__}: {detail}")
 
@@ -754,9 +884,8 @@ class Monitor:
 
     def same_live_pid(self, pid):
         require(not self.errors and self.samples, f"state polling failed: {self.errors}")
-        require(all(s["pid"] == pid and s["app"].get("live") is True and s["app"].get("offline") is False
-                    and s["app"].get("health", {}).get("pid") == pid for s in self.samples),
-                "PID changed or app lost live status during operation")
+        gaps = [s["at"] for s in self.samples if s["pid"] != pid or not live_row(s["app"], pid)]
+        require(not gaps, f"liveness gaps (unhealthy reply, FPS <=0, stale/offline, or PID changed): {gaps}")
 
 
 def tc_root(project, system, explicit):

@@ -3,7 +3,7 @@
 # Checks (ONLY=1,7,... selects numbers; setup always runs):
 #  1 health/PID/FPS/size/memory/CPU; 2 custom status; 3 status JPEG;
 #  4 animated thumbnails; 5 file/tool alerts; 6 Unicode tool arguments;
-#  7a error-result isError; 7b exception isError/text (ONLY=7 selects both);
+#  7a error-result isError/text; 7b exception isError/text (ONLY=7 selects both);
 #  8 slow tool without restart; 9 remote restart;
 # 10 20,000 log lines, long/Unicode lines and uninterrupted heartbeats;
 # 11 memory leak telemetry; 12 hang; 13 crash; 14 exit code; 15 MCP stops;
@@ -18,7 +18,23 @@
 # No fake apps: real TrussC builds. Takes about two minutes after the builds.
 set -u
 
-OS=$(uname -s)
+# Native Windows tools can emit CRLF under Git Bash. Normalize captured text
+# before it becomes a path, PID, token, display number or numeric argument.
+capture() {
+    local output status
+    output=$("$@")
+    status=$?
+    printf '%s' "${output//$'\r'/}"
+    return "$status"
+}
+# ports.sh captures python3 internally. Strip CR at the source here (also for
+# our helper), preserving Python's status without changing the shared library.
+python3() {
+    command python3 "$@" | tr -d '\r'
+    return "${PIPESTATUS[0]}"
+}
+
+OS=$(capture uname -s)
 DISPLAY_MODE=${REAL_APP_DISPLAY:-auto}
 USE_XVFB=0
 case "$OS" in
@@ -31,7 +47,7 @@ case "$OS" in
                 fi ;;
             xvfb)
                 if command -v Xvfb >/dev/null 2>&1; then USE_XVFB=1
-                else echo 'SKIP: no display server available'; exit 0; fi ;;
+                else echo 'REAL_APP_DISPLAY=xvfb requires Xvfb on PATH' >&2; exit 2; fi ;;
             current)
                 if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
                     echo 'SKIP: no display server available'; exit 0
@@ -44,9 +60,9 @@ case "$OS" in
 esac
 
 for t in python3 curl jq; do
-    command -v "$t" >/dev/null 2>&1 || { echo "needs $t" >&2; exit 2; }
+    type -P "$t" >/dev/null 2>&1 || { echo "needs $t" >&2; exit 2; }
 done
-DEV=$(cd "$(dirname "$0")" && pwd)
+DEV=$(cd "$(capture dirname "$0")" && pwd)
 ROOT=$(cd "$DEV/../.." && pwd)
 HELPER=$DEV/apps/real_app_smoke.py
 BIN=${1:-}
@@ -55,8 +71,8 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     echo "usage: $0 <path to anchorbolt binary>" >&2; exit 2
 fi
 [ -x "$SBIN" ] || { echo "no $SBIN: build server/ or set ANCHORBOLT_SERVER" >&2; exit 2; }
-BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
-SBIN=$(cd "$(dirname "$SBIN")" && pwd)/$(basename "$SBIN")
+BIN=$(cd "$(capture dirname "$BIN")" && pwd)/$(capture basename "$BIN")
+SBIN=$(cd "$(capture dirname "$SBIN")" && pwd)/$(capture basename "$SBIN")
 python3 -I "$HELPER" selection "${ONLY:-}" || exit 2
 if [ "$OS" = Windows ]; then
     for t in cygpath taskkill; do
@@ -64,13 +80,13 @@ if [ "$OS" = Windows ]; then
     done
 fi
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-real-apps.XXXXXX") || exit 2
+T=$(capture mktemp -d "${TMPDIR:-/tmp}/ab-real-apps.XXXXXX") || exit 2
 T=$(cd "$T" && pwd)
 STARTED=$(python3 -I -c 'import time; print(time.monotonic())')
 SERVE_PID= START_A= START_B= XVFB_A_PID= XVFB_B_PID=
 FAILS=0
 RESULTS=()
-log() { echo "[$(date +%H:%M:%S)] $*"; }
+log() { echo "[$(capture date +%H:%M:%S)] $*"; }
 result() {
     RESULTS+=("$1 $2"); log "$1 $2"
     [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
@@ -81,7 +97,7 @@ check() {
     if "$@"; then result PASS "$what"; else result FAIL "$what"; fi
 }
 app_pid() { python3 -I "$HELPER" pid "$1"; }
-native_path() { if [ "$OS" = Windows ]; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
+native_path() { if [ "$OS" = Windows ]; then capture cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
 
 # Only our own bash children, or the latest app PID from our venue log.
 # Native Windows PIDs from the log already ARE winpids; bash's $! is not.
@@ -92,7 +108,7 @@ stop_tree() {
         if [ "$kind" = native ]; then winpid=$pid
         else
             [ -r "/proc/$pid/winpid" ] || return 0
-            winpid=$(cat "/proc/$pid/winpid")
+            winpid=$(capture cat "/proc/$pid/winpid")
         fi
         taskkill //PID "$winpid" //T //F >/dev/null 2>&1 || true
     else
@@ -163,7 +179,7 @@ build_app() {
         fi
     fi
     [ -x "$path" ] || { result FAIL "setup: executable missing: $path"; return 1; }
-    path=$(cd "$(dirname "$path")" && pwd)/$(basename "$path")
+    path=$(cd "$(capture dirname "$path")" && pwd)/$(capture basename "$path")
     tcroot=$(python3 -I "$HELPER" tc-root "$project" "$OS" "${TRUSSC_ROOT:-}")
     if [ -n "$tcroot" ]; then
         log "$name TrussC root (build metadata): $tcroot"
@@ -199,7 +215,7 @@ start_xvfb() {
         kill -0 "$pid" 2>/dev/null || break
         sleep 0.1
     done
-    d=$(cat "$T/display-$venue")
+    d=$(capture cat "$T/display-$venue")
     if [[ ! "$d" =~ ^[0-9]+$ ]] || ! kill -0 "$pid" 2>/dev/null; then
         result FAIL "setup: $venue private Xvfb failed to start"; cat "$T/xvfb-$venue.log"; finish
     fi
@@ -219,12 +235,12 @@ pick_port PORT MCP_A_PORT MCP_B_PORT
 DATA=$T/data
 URL=http://127.0.0.1:$PORT
 log "temp dir $T; serve $URL; app MCP ports $MCP_A_PORT / $MCP_B_PORT"
-TOKEN_A=$("$SBIN" token agent new probe --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
-TOKEN_B=$("$SBIN" token agent new multi --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+TOKEN_A=$(capture "$SBIN" token agent new probe --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1 | tr -d '\r')
+TOKEN_B=$(capture "$SBIN" token agent new multi --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1 | tr -d '\r')
 # Serve.cpp rejects approval by the requesting operator. /api/login exchanges
 # the second operator's token for the session cookie required for decisions.
-export CALLER_TOKEN=$("$SBIN" token operator new smoke-caller --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
-export DECIDER_TOKEN=$("$SBIN" token operator new smoke-decider --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+export CALLER_TOKEN=$(capture "$SBIN" token operator new smoke-caller --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1 | tr -d '\r')
+export DECIDER_TOKEN=$(capture "$SBIN" token operator new smoke-decider --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1 | tr -d '\r')
 if [ -z "$TOKEN_A" ] || [ -z "$TOKEN_B" ] || [ -z "$CALLER_TOKEN" ] || [ -z "$DECIDER_TOKEN" ]; then
     result FAIL 'setup: agent and independent operator tokens minted'; finish
 fi
@@ -250,25 +266,25 @@ run_check() { python3 -I "$HELPER" run "$1" "$URL" "$T" "$OS"; }
 check 'setup: both real apps answer health through their venues; fleet tool lists arrive' run_check setup
 [ "$FAILS" -eq 0 ] || finish
 labels=(
-    '1. probe health matches launched PID, FPS, 640x360 scale, memory, Control and CPU'
+    '1. probe health matches launched PID, FPS, exact 640x360*dpiScale pixels, memory, Control and CPU on all platforms'
     '2. custom values have correct modes and frames grow between heartbeats'
-    '3. gradient status image reaches the server as JPEG, width <=160'
-    '4. fresh JPEG thumbnails <=512 pixels change as probe animates'
+    '3. gradient status image reaches the server as exactly 160x90 JPEG'
+    '4. probe delivers two distinct JPEG thumbnails over time, both dimensions <=512 and window aspect within 2 px'
     '5. file and approved tool alerts reach the server, including WARNING logs'
     '6. approved probe_echo preserves Unicode arguments and repeats exactly'
-    '7a. probe_fail ({"status":"error"} result) reaches the fleet MCP caller with isError: true'
+    '7a. probe_fail reaches the fleet MCP caller with isError: true AND app text "probe_fail: deliberate failure"'
     "7b. probe_throw (exception) reaches the caller with isError: true AND the app's error text \"probe_throw: deliberate exception\""
     '8. approved 3000 ms tool takes 3..20 seconds while probe stays live without restart'
     '9. remote restart produces a new live PID confirmed by health'
     '10. all 20000 burst lines, full long/Unicode lines, health gaps <=2 intervals, no restart'
-    '11. retained memory and leakKiB grow by >=40 MiB during a 12 second leak'
+    '11. privateBytes and leakKiB grow by >=40 MiB during a 12 second leak'
     '12. hang logs unresponsive, restarts within 16 seconds, and reaches server events'
     '13. crash restarts to healthy new PID and server records abnormal termination'
-    '14. exit 7 restarts to healthy new PID and preserves exit code'
-    '15. MCP stops while the same process ticks, then watchdog restarts within 16 seconds'
+    '14. approved fleet MCP probe_exit code 7 restarts to healthy new PID and server restart event carries code 7'
+    '15. MCP stops while the same process ticks; watchdog restarts within 16 seconds and server records restart'
     '16. multi is healthy with two titled windows; venue window choice is printed'
-    '17. multi receives fresh JPEG thumbnails'
-    '18. both explicit window IDs return distinct PNGs at their expected sizes'
+    '17. multi delivers two distinct JPEG thumbnails over time, both dimensions <=512 and window aspect within 2 px'
+    '18. explicit window PNGs have exact expected*dpiScale pixel sizes and blue-ish main/orange second mean colours'
     '19. closing/reopening second window preserves PID, advancing health and thumbnails'
 )
 for label in "${labels[@]}"; do

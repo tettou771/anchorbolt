@@ -99,9 +99,12 @@ the smoke invokes `trusscli build --release`. `TRUSSC_ROOT` adds `--tc-root`.
 It prints the configured TrussC root/version when discoverable and the real
 probe health JSON in check 1. `REAL_APP_DISPLAY=current` opts into the existing
 Linux display, relying on the separated window positions; `xvfb` requires
-Xvfb. Private Xvfb mode gives probe and multi separate displays allocated
-with `-displayfd`, and cleans up both Xvfb PIDs. Only absence of a display is a SKIP;
-startup, graphics-driver and build failures are FAILs.
+Xvfb on PATH (otherwise configuration error, exit 2). Private Xvfb mode gives
+probe and multi separate displays allocated with `-displayfd`, and cleans up
+both Xvfb PIDs. Only absence of a display in `auto`/`current` mode is a SKIP;
+startup, graphics-driver and build failures are FAILs. Captured tool/Python
+output is stripped of CR in this script, including ports from the shared port
+helper, for Git Bash with native Windows Python.
 
 `ONLY=1,7,18` selects checks (both apps still start; `ONLY=7` runs both 7a
 and 7b). `KEEP=1` keeps logs,
@@ -114,12 +117,34 @@ KEEP=1 ONLY=1,7,18 PROBEAPP="$PWD/scripts/dev/apps/probeapp/bin/probeapp" \
   scripts/dev/real-app-smoke.sh /path/to/anchorbolt
 ```
 
-Check 7a requires the `probe_fail` error result to reach the fleet MCP caller
-with `isError: true`; 7b requires `isError: true` and the original exception
-text `probe_throw: deliberate exception`. Failures print the raw fleet reply.
+Check 1 requires exact 640×360 × reported `tc_list_windows.dpiScale` pixel
+dimensions (rounded), and numeric CPU time/percentage on all three platforms,
+including Windows. Check 3 requires JPEG SOF dimensions of exactly 160×90.
+Checks 4 and 17 require two distinct JPEG thumbnails delivered over time;
+both dimensions must be ≤512 and match the window aspect within 2 px.
+
+Check 7a requires `isError: true` and the app text
+`probe_fail: deliberate failure`; 7b requires `isError: true` and
+`probe_throw: deliberate exception`. Failures print the raw fleet reply.
+The liveness monitor in checks 8, 10 and 19 requires a successful last health
+reply (`status: "ok"`, no `responding: false`), positive FPS and the same PID;
+any failing sample is a liveness gap and fails the check. Check 11 requires
+`privateBytes` on Linux/macOS/Windows, with no RSS fallback.
+
+Check 14 invokes `app_call probe_exit {"code":7}` through fleet MCP with an
+independent approver, then requires a healthy new PID and a **server restart
+event** carrying exit code 7. Check 15 also requires a server watchdog restart
+event, in addition to local ticking, missed health and restart evidence.
+
 Checks 16, 18 and 19 print `tc_list_windows`, including `occluded`.
-Check 19 proves health and screenshots continue across closing and reopening
-the second window; it cannot see whether the venue sent `window` internally.
+Check 18 decodes both PNGs using stdlib zlib and PNG filters (8-bit RGB/RGBA,
+non-interlaced only). Each must have its exact expected size × its reported
+`dpiScale`, rounded: main 480×320, second 360×240. Mean RGB must be blue-ish
+(B > R) for main and orange (R > B) for second.
+Check 19 proves health and thumbnails continue across closing and reopening
+the second window, resetting the frame/thumbnail baseline after each
+transition and requiring another advance. It cannot see whether the venue
+sent `window` internally.
 
 Expected last line on success: `ok: <N> passed` (21 including setup for a full
 run). A failure ends with `FAILED: N of M` and exits 1. Elapsed time includes
