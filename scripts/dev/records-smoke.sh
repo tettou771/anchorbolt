@@ -234,7 +234,7 @@ for f in sorted(glob.glob(os.path.join(app, "heartbeat-*.jsonl")) +
         if s in rows:
             dups.append(s)
         rows[s] = j
-        now = (j.get("health") or {}).get("now")
+        now = ((j.get("health") or {}).get("app") or {}).get("now")
         if now is not None:
             at = datetime.datetime.strptime(j["at"], "%Y-%m-%dT%H:%M:%S").timestamp()
             skew.append(at - now)
@@ -404,7 +404,7 @@ log "g. venue clock 5 min ahead (simulated with curl)"
 NOWMS=$(($(date +%s%N) / 1000000))
 SENT=$((NOWMS + 300000))
 python3 -I "$WIRE" frames "$T/g.bin" '{"proto":0,"version":"'$VER'","spool":"skewtest","from":1,"sentAt":'$SENT'}' \
-    '{"seq":1,"at":'$((SENT - 120000))',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"fps":1}'
+    '{"seq":1,"at":'$((SENT - 120000))',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"app":{"fps":1}}'
 R=$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/records" -H "Authorization: Bearer $STOKEN" \
     -H "Content-Type: $FRAMES" --data-binary @"$T/g.bin")
 echo "  reply: $R"
@@ -442,7 +442,7 @@ def seg(first, n, at, blob):
                 open(os.path.join(d, "img-%d.jpg" % s), "wb").write(b"\xff" * 200000)
                 f.write(json.dumps({"seq": s, "at": at, "kind": "thumb", "bytes": 200000}) + "\n")
             else:
-                f.write(json.dumps({"seq": s, "at": at, "kind": "heartbeat", "data": {"old": True}}) + "\n")
+                f.write(json.dumps({"seq": s, "at": at, "kind": "heartbeat", "data": {"app": {"old": True}}}) + "\n")
     os.utime(name, (at / 1000, at / 1000))
 seg(1, 100, now - 4 * 86400000, False)      # older than --spool-keep 3
 seg(101, 100, now - 3600000, True)          # 2 MB of images: over --spool-max-mb 1
@@ -487,7 +487,7 @@ post_json() {  # $1 = path under /api/v/, $2 = JSON body
 }
 # A records request whose batch header is $1 (one heartbeat after it).
 batch_with() {
-    python3 -I "$WIRE" frames "$T/i.bin" "$1" '{"seq":9,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{}'
+    python3 -I "$WIRE" frames "$T/i.bin" "$1" '{"seq":9,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{"app":{}}'
     post_frames "$T/i.bin"
 }
 # The error shape (Proto.h): ok false, the code, a message, proto 0 and the
@@ -577,7 +577,7 @@ expect "recpos.json still valid JSON" \
 
 # Dedup by (spool, seq): seq 1 is held (g), 3 is new.
 python3 -I "$WIRE" frames "$T/i.bin" "$HDR" \
-    '{"seq":1,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{}' '{"seq":3,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{}'
+    '{"seq":1,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{"app":{}}' '{"seq":3,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{"app":{}}'
 expect "dedup by seq" "$(post_frames "$T/i.bin")" '^\{"ahead":\[\[3,3\]\],"ok":true,"proto":0,"seq":1,"spool":"skewtest"\} 200$'
 expect "rows for skew" "$(cat "$DATA"/apps/skew/heartbeat-*.jsonl | wc -l)" '^2$'
 
@@ -587,16 +587,16 @@ printf '\xff\xd8mixed thumb\xff\xd9' > "$T/m-thumb.jpg"
 printf '\xff\xd8mixed cam one\xff\xd9' > "$T/m-cam1.jpg"
 printf '\xff\xd8mixed cam two\xff\xd9' > "$T/m-cam2.jpg"
 python3 -I "$WIRE" frames "$T/mix.bin" '{"proto":0,"version":"'$VER'","spool":"mixtest","from":1,"sentAt":'$NOWMS'}' \
-    '{"seq":1,"at":'$NOWMS',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"mark":"mix-hb-1"}' \
+    '{"seq":1,"at":'$NOWMS',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"app":{"mark":"mix-hb-1"}}' \
     '{"seq":2,"at":'$NOWMS',"kind":"thumb"}' "@$T/m-thumb.jpg" \
     '{"seq":3,"at":'$NOWMS',"kind":"event","event":"up"}' 'json:{"text":"mix event"}' \
     '{"seq":4,"at":'$NOWMS',"kind":"image","name":"cam1"}' "@$T/m-cam1.jpg" \
     '{"seq":5,"at":'$NOWMS',"kind":"image","name":"cam2"}' "@$T/m-cam2.jpg" \
-    '{"seq":6,"at":'$NOWMS',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"mark":"mix-hb-6"}'
+    '{"seq":6,"at":'$NOWMS',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"app":{"mark":"mix-hb-6"}}'
 expect "mixed request" "$(post_frames "$T/mix.bin")" '^\{"ahead":\[\],"ok":true,"proto":0,"seq":6,"spool":"mixtest"\} 200$'
 same() { cmp -s "$1" "$2" && echo same || echo differs; }
 expect "mixed: heartbeat rows 1 and 6" \
-    "$(jq -c 'select(.health.mark) | [.seq, .health.mark]' "$DATA"/apps/skew/heartbeat-*.jsonl | tr '\n' ' ')" \
+    "$(jq -c 'select(.health.app.mark) | [.seq, .health.app.mark]' "$DATA"/apps/skew/heartbeat-*.jsonl | tr '\n' ' ')" \
     '^\[1,"mix-hb-1"\] \[6,"mix-hb-6"\] $'
 expect "mixed: event row 3" "$(jq -c 'select(.text == "mix event") | [.seq, .event]' "$DATA"/apps/skew/alert-*.jsonl)" '^\[3,"up"\]$'
 expect "mixed: the thumbnail" "$(same "$T/m-thumb.jpg" "$(ls "$DATA"/apps/skew/thumbs/*.jpg | tail -1)")" '^same$'
@@ -663,7 +663,7 @@ python3 -I - "$T/i.bin" "$VER" "$NOWMS" "$(dirname "$WIRE")" <<'PY'
 import sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[4])
 from abwire import frame
 items = [({"proto": 0, "version": sys.argv[2], "spool": "mixtest", "from": 1, "sentAt": int(sys.argv[3])}, b"")]
-items += [({"seq": 100 + i, "at": int(sys.argv[3]), "kind": "heartbeat"}, b"{}") for i in range(501)]
+items += [({"seq": 100 + i, "at": int(sys.argv[3]), "kind": "heartbeat"}, b'{"app":{}}') for i in range(501)]
 open(sys.argv[1], "wb").write(frame(items))
 PY
 expect "501 records in one request" "$(err_shape "$(post_frames "$T/i.bin")" too_large 413)" '^413 '
@@ -862,7 +862,7 @@ with open(name, "w") as f:
             open(os.path.join(d, "img-5.jpg"), "wb").write(b"\xff\xd8" + b"\0" * (1536 * 1024) + b"\xff\xd9")
             f.write(json.dumps({"seq": s, "at": at + s, "kind": "thumb", "bytes": 1536 * 1024 + 4}) + "\n")
         else:
-            f.write(json.dumps({"seq": s, "at": at + s, "kind": "heartbeat", "data": {"backlog": s}}) + "\n")
+            f.write(json.dumps({"seq": s, "at": at + s, "kind": "heartbeat", "data": {"app": {"backlog": s}}}) + "\n")
 os.utime(name, (at / 1000, at / 1000))
 PY
 mkdir -p "$T/app6"; cp "$T/app/smokeapp" "$T/app6/smokeapp"
@@ -870,7 +870,7 @@ mkdir -p "$T/app6"; cp "$T/app/smokeapp" "$T/app6/smokeapp"
     --thumb-interval 0 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --log-dir "$KLOG" \
     >> "$T/back.log" 2>&1 &
 K_PID=$!
-back_rows() { jq -r 'select(.health.backlog) | .seq' "$DATA"/apps/back/heartbeat-*.jsonl 2>/dev/null | sort -n | tr '\n' ' '; }
+back_rows() { jq -r 'select(.health.app.backlog) | .seq' "$DATA"/apps/back/heartbeat-*.jsonl 2>/dev/null | sort -n | tr '\n' ' '; }
 WANT="1 2 3 4 $(seq 6 40 | tr '\n' ' ')"
 for _ in $(seq 90); do [ "$(back_rows)" = "$WANT" ] && break; sleep 1; done
 expect "the records behind the big one reach the server (1-4, 6-40)" "$(back_rows)" "^${WANT}\$"

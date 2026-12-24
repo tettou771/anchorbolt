@@ -65,10 +65,10 @@ while True:
         # A heartbeat, a thumbnail and a status image: two thumbnails a
         # second apart give the detail view its time slider.
         items = []
-        health = {"fps": 60, "frameCount": seq}
+        health = {"app": {"fps": 60, "frameCount": seq}, "venue": {}}
         if CPU:   # a multi-threaded app: more than one core in all
-            health["cpuPercent"] = round(135 + 10 * math.sin(now / 5), 1)
-            health["cpuThreadMaxPercent"] = round(80 + 10 * math.sin(now / 3), 1)
+            health["venue"]["cpuPercent"] = round(135 + 10 * math.sin(now / 5), 1)
+            health["venue"]["cpuThreadMaxPercent"] = round(80 + 10 * math.sin(now / 3), 1)
         for kind, extra, body in (("heartbeat", {"responding": True, "screenshots": True},
                                    json.dumps(health).encode()),
                                   ("thumb", {}, JPEG),

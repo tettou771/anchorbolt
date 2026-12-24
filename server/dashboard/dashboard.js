@@ -308,7 +308,7 @@ function skewNote(app) {
 
 // A hung app: the venue still reports (every poll), with responding=false.
 function hangNote(app) {
-  const h = app.health || {};
+  const h = (app.health || {}).venue || {};
   return h.responding === false
     ? 'app not responding' + (h.silentSec ? ' (' + h.silentSec + ' s)' : '') : '';
 }
@@ -320,12 +320,13 @@ function fmtCpu(v) {
 
 function statsLine(app) {
   if (!app.reported) return 'waiting for first report';
-  const h = app.health || {};
+  const h = (app.health || {}).app || {};
+  const v = (app.health || {}).venue || {};
   const parts = [];
   if (hangNote(app)) parts.push(hangNote(app));
   if (skewNote(app)) parts.push(skewNote(app));
   if (h.fps !== undefined) parts.push(h.fps.toFixed(0) + ' fps');
-  if (typeof h.cpuPercent === 'number') parts.push('CPU ' + fmtCpu(h.cpuPercent) + ' %');
+  if (typeof v.cpuPercent === 'number') parts.push('CPU ' + fmtCpu(v.cpuPercent) + ' %');
   if (h.width) parts.push(h.width + 'x' + h.height);
   if (h.uptimeSec !== undefined) parts.push('up ' + fmtUptime(h.uptimeSec));
   if (app.offline)
@@ -336,7 +337,7 @@ function statsLine(app) {
 // Wall cards show only uptime + freshness; fps/size live in the detail view.
 function wallStats(app) {
   if (!app.reported) return 'waiting for first report';
-  const h = app.health || {};
+  const h = (app.health || {}).app || {};
   const parts = [];
   if (h.uptimeSec !== undefined) parts.push('up ' + fmtUptime(h.uptimeSec));
   if (app.offline) parts.push('last seen ' + fmtAgo(app.ageSec) + ' ago');
@@ -555,7 +556,8 @@ async function renderDetail() {
   // only if the app allows update (it advertises this), Reboot only if the
   // venue allows it; Restart is there for an operator. All of them only if
   // this server sends that command. Viewers get no action row.
-  const caps = (app.health && app.health.caps) || {};
+  const v = (app.health || {}).venue || {};
+  const caps = v.caps || {};
   // caps.screenshots === false: the venue runs --no-screenshots and refuses
   // every image request, so offer none (missing = not said yet = allowed).
   const noImg = caps.screenshots === false;
@@ -582,9 +584,9 @@ async function renderDetail() {
   if (!canReboot) document.getElementById('dRebootAsk').hidden = true;
   document.getElementById('dConsole').style.display =
     (myRole === 'viewer' || !cmdOk('call')) ? 'none' : '';
-  const h = app.health || {};
+  const h = (app.health || {}).app || {};
   const extra = [];
-  if (h.git) extra.push('@' + h.git);
+  if (v.git) extra.push('@' + v.git);
   if (h.version) extra.push(h.version);
   const mem = h.rssBytes ?? h.memoryBytes;
   if (mem) extra.push((mem / 1048576).toFixed(0) + ' MB');
@@ -602,7 +604,7 @@ async function renderDetail() {
   }
 
   // Status chips (mode=status custom values)
-  const custom = (h.custom && h.custom.values) || [];
+  const custom = (v.custom && v.custom.values) || [];
   const chips = custom.filter(v => v.mode === 'status').map(v => {
     const el = document.createElement('span');
     el.className = 'chip';
@@ -631,30 +633,30 @@ async function renderDetail() {
   // available memory. Sokol-tracked bytes stay in the JSONL for deep dives
   // but aren't graphed.
   const graphs = [
-    { label: 'fps',        color: '#58a6ff', get: e => e.health && e.health.fps },
+    { label: 'fps',        color: '#58a6ff', get: e => ((e.health || {}).app || {}).fps },
   ];
   // CPU only for apps that report it (TrussC builds with cpuSeconds): the
   // process total, its busiest thread faint, a guide at one core. The
   // history counts too: the first reply after a restart has no CPU value.
-  if (typeof h.cpuPercent === 'number' ||
-      hist.some(e => e.health && typeof e.health.cpuPercent === 'number')) {
+  if (typeof v.cpuPercent === 'number' ||
+      hist.some(e => typeof ((e.health || {}).venue || {}).cpuPercent === 'number')) {
     // The busiest thread is not measured on Windows venues: no faint line.
-    const hasThread = hist.some(e => e.health && typeof e.health.cpuThreadMaxPercent === 'number');
+    const hasThread = hist.some(e => typeof ((e.health || {}).venue || {}).cpuThreadMaxPercent === 'number');
     graphs.push({ label: 'CPU (%)', color: '#39c5cf', guide: 100,
       title: 'CPU time used by this app. 100% is one busy core, so a multi-threaded app ' +
              'can go above 100%.' + (hasThread ? ' The faint line is its busiest thread.' : ''),
-      get: e => e.health && typeof e.health.cpuPercent === 'number' ? e.health.cpuPercent : null,
-      faint: e => e.health && typeof e.health.cpuThreadMaxPercent === 'number' ? e.health.cpuThreadMaxPercent : null });
+      get: e => typeof ((e.health || {}).venue || {}).cpuPercent === 'number' ? ((e.health || {}).venue || {}).cpuPercent : null,
+      faint: e => typeof ((e.health || {}).venue || {}).cpuThreadMaxPercent === 'number' ? ((e.health || {}).venue || {}).cpuThreadMaxPercent : null });
   }
   graphs.push({ label: 'process MB', color: '#d29922',
-    get: e => e.health ? (e.health.rssBytes ?? e.health.memoryBytes) / 1048576 : null });
+    get: e => e.health && e.health.app ? (e.health.app.rssBytes ?? e.health.app.memoryBytes) / 1048576 : null });
   if (h.privateBytes != null) {
     graphs.push({ label: 'private MB', color: '#a371f7',
-      get: e => e.health && e.health.privateBytes != null ? e.health.privateBytes / 1048576 : null });
+      get: e => ((e.health || {}).app || {}).privateBytes != null ? e.health.app.privateBytes / 1048576 : null });
   }
-  if (h.machine && h.machine.memAvailBytes) {
+  if (v.machine && v.machine.memAvailBytes) {
     graphs.push({ label: 'machine free MB', color: '#8b949e',
-      get: e => e.health && e.health.machine ? e.health.machine.memAvailBytes / 1048576 : null });
+      get: e => ((e.health || {}).venue || {}).machine ? e.health.venue.machine.memAvailBytes / 1048576 : null });
   }
   const palette = ['#3fb950', '#f778ba', '#a371f7', '#ff7b72', '#79c0ff'];
   custom.filter(v => v.mode === 'graph').forEach((v, i) => {
@@ -662,7 +664,8 @@ async function renderDetail() {
       label: v.name,
       color: palette[i % palette.length],
       get: e => {
-        const vs = e.health && e.health.custom && e.health.custom.values;
+        const custom = ((e.health || {}).venue || {}).custom;
+        const vs = custom && custom.values;
         if (!vs) return null;
         const found = vs.find(x => x.name === v.name);
         return found && typeof found.value === 'number' ? found.value : null;
@@ -879,7 +882,7 @@ function startLiveView() {
   // app advertises caps.control). myRole===null is open mode (allowed).
   const ctlApp = lastApps.find(a => a.id === detailId);
   const canControl = myRole !== 'viewer' && cmdOk('call') &&
-                     !!(ctlApp && (ctlApp.health || {}).caps && ctlApp.health.caps.control);
+                     !!((((ctlApp && ctlApp.health) || {}).venue || {}).caps || {}).control;
   document.getElementById('dCtlToggle').hidden = !canControl;
   document.getElementById('dCtl').checked = false;
   document.getElementById('dLiveStage').classList.remove('ctl');
@@ -938,7 +941,7 @@ function liveShowPx() {
   const st = document.getElementById('dLiveStage').getBoundingClientRect();
   const img = document.getElementById('dLiveImg');
   const app = lastApps.find(a => a.id === detailId);
-  const h = (app && app.health) || {};
+  const h = ((app && app.health) || {}).app || {};
   const aspect = img.naturalWidth && img.naturalHeight ? img.naturalWidth / img.naturalHeight
                : h.width && h.height ? h.width / h.height : 16 / 10;
   const css = Math.min(st.width, st.height * aspect) || st.width || 960;
@@ -1370,7 +1373,7 @@ function liveWin(s) {
 function liveAppSize() {
   if (liveShownWin) return liveShownWin;
   const app = lastApps.find(a => a.id === detailId);
-  const h = (app && app.health) || {};
+  const h = ((app && app.health) || {}).app || {};
   return h.width > 0 && h.height > 0 ? { w: h.width, h: h.height } : null;
 }
 // Map a pointer event on the frame to the app's window coords (points);
@@ -1923,7 +1926,7 @@ async function refresh() {
 
     // A --no-screenshots venue: say so instead of a stale or blank thumbnail.
     const none = el.querySelector('.none');
-    const noImg = ((app.health || {}).caps || {}).screenshots === false;
+    const noImg = (((app.health || {}).venue || {}).caps || {}).screenshots === false;
     none.textContent = noImg ? 'sends no images' : 'no thumbnail';
     if (noImg) {
       el.querySelector('img').hidden = true;

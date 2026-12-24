@@ -1583,11 +1583,9 @@ void loadAppRegistry(const fs::path& dataDir, int offlineAfterSec) {
         st.hidden = hidden;
         st.health = e.value("health", Json::object());
         st.healthMs = st.aliveMs;
-        // The heartbeat header fields; a registry from before they were kept
-        // has them only inside health.
-        st.responding = jsafe::boolean(e, "responding", jsafe::boolean(st.health, "responding", true));
-        st.screenshots = jsafe::boolean(e, "screenshots",
-                                        jsafe::boolean(jsafe::object(st.health, "caps"), "screenshots", true));
+        // The heartbeat header fields; missing means true.
+        st.responding = jsafe::boolean(e, "responding", true);
+        st.screenshots = jsafe::boolean(e, "screenshots", true);
         if (auto rd = e.find("remoteDesktop"); rd != e.end() && rd->is_object()) {
             // Tolerant like the rest: a wrong type reads as nothing.
             st.remoteDesktop = rdesk::sanitize(rd->contains("tools") ? (*rd)["tools"] : Json());
@@ -3190,7 +3188,7 @@ Json fleetToolsList() {
     Json appArg = Json{{"app", {{"type", "string"}, {"description", "App id as shown by list_apps"}}}};
     Json tools = Json::array();
     tools.push_back(tool("list_apps",
-        "All apps this fleet server knows: id, live (venue reachable for commands), seconds since the venue last reported, unacked incident count, and, for those the app reports, the latest fps, uptime, memory, CPU % (cpuPercent: whole process, 100 = one busy core, can exceed 100; cpuThreadMaxPercent: busiest thread, at most 100) and git commit (left out when it does not). hours says whether the app is inside its scheduled hours (in / out / unset, with nextFrom, the next start, when out); an offline app whose hours are out is expected to be off.",
+        "All apps this fleet server knows: id, live (venue reachable for commands), seconds since the venue last reported, unacked incident count, and the latest fps, uptime, memory and version from health.app, CPU % (cpuPercent: whole process, 100 = one busy core, can exceed 100; cpuThreadMaxPercent: busiest thread, at most 100) and git commit from health.venue (fields left out when absent). Output keys stay flat. hours says whether the app is inside its scheduled hours (in / out / unset, with nextFrom, the next start, when out); an offline app whose hours are out is expected to be off.",
         Json::object(), Json::array()));
     tools.push_back(tool("search_logs",
         "Case-insensitive substring search over an app's stored log lines (app log + supervisor events), newest day first. Great for 'what happened last night': try queries like ERROR, unresponsive, restarting, [update]. Lines start with the time this server got them; a time inside the text is the venue's own clock.",
@@ -3210,7 +3208,7 @@ Json fleetToolsList() {
              {"limit", {{"type", "integer"}, {"description", "Max events (default 50)"}}}},
         Json::array({"app"})));
     tools.push_back(tool("get_health_history",
-        "Recent heartbeat entries for an app (timestamped health snapshots: machine memory and, when the app reports them, fps, uptimeSec, rssBytes, cpuPercent, cpuThreadMaxPercent and custom status values). Thinned to at most `entries` evenly spaced samples from today's records.",
+        "Recent heartbeat entries for an app. Each row's health has app (what the app reported: fps, uptimeSec, rssBytes, etc.) and venue (machine memory, CPU %: cpuPercent and cpuThreadMaxPercent, caps, git, custom status values; pid/responding/silentSec while the app does not answer). No app object while the app does not answer. Thinned to at most `entries` evenly spaced samples from today's records.",
         Json{{"app", appArg["app"]},
              {"entries", {{"type", "integer"}, {"description", "Max samples returned (default 60)"}}}},
         Json::array({"app"})));
@@ -3317,15 +3315,18 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         lock_guard<mutex> lock(g_appsMutex);
         for (auto& [id, st] : g_apps) {
             if (!opSeesApp(op, d, id)) continue;  // out-of-scope apps stay hidden
-            Json h = st.health;
+            const Json& app = jsafe::object(st.health, "app");
+            const Json& venue = jsafe::object(st.health, "venue");
             Json e = {{"id", id},
                       {"group", token::groupOf(d, id)},
                       {"live", g_agents.live(id)},
                       {"lastSeenSec", (int)chrono::duration<double>(now - st.lastSeen).count()},
                       {"unackedAlerts", st.unackedAlerts}};
-            for (auto key : {"fps", "uptimeSec", "rssBytes", "privateBytes", "cpuPercent",
-                              "cpuThreadMaxPercent", "git", "version"}) {
-                if (h.contains(key)) e[key] = h[key];
+            for (auto key : {"fps", "uptimeSec", "rssBytes", "privateBytes", "version"}) {
+                if (app.contains(key)) e[key] = app[key];
+            }
+            for (auto key : {"cpuPercent", "cpuThreadMaxPercent", "git"}) {
+                if (venue.contains(key)) e[key] = venue[key];
             }
             hours::State hs = appHours(id, schedules, wallNow);
             e["hours"] = hours::kindName(hs.kind);

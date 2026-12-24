@@ -464,7 +464,7 @@ start_venue() {  # waits until the server sees it (reachable, this run's health)
     local pid
     pid=$(wait_app) || { echo "app never started; see $T/start.log" >&2; exit 1; }
     for _ in $(seq 100); do
-        [ "$(field .live)" = true ] && [ "$(field '.health.pid // empty')" = "$pid" ] && return 0
+        [ "$(field .live)" = true ] && [ "$(field '.health.app.pid // .health.venue.pid // empty')" = "$pid" ] && return 0
         sleep 0.2
     done
     echo "venue never reachable; see $T/start.log" >&2
