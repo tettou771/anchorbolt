@@ -12,6 +12,7 @@
 #include "Autostart.h"
 #include "Kiosk.h"
 #include "CpuUsage.h"
+#include "AppReply.h"
 #include "common/Cli.h"
 #include "common/E2E.h"
 
@@ -211,6 +212,8 @@ int main(int argc, char* argv[]) {
     if (cmd == "e2e-selftest") return e2e::cmdSelftest(rest);
     // Not in the help: the CPU % arithmetic of the health poll.
     if (cmd == "cpu-selftest") return cpuusage::cmdSelftest(rest);
+    // Not in the help: reading odd MCP replies from the app.
+    if (cmd == "appreply-selftest") return appreply::cmdSelftest(rest);
     int rc = cli::rejectOtherBinary(false, cmd);
     if (rc >= 0) return rc;
 
