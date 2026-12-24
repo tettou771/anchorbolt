@@ -520,6 +520,8 @@ static bool edPointRefused(const uint8_t p[32]) {
 
 bool sigPublicValid(const SigPublic& pk) { return !edPointRefused(pk.data() + kMldsaPk); }
 
+bool ed25519PublicValid(const Key32& pk) { return !edPointRefused(pk.data()); }
+
 bool ed25519Verify(const Key32& pk, const uint8_t* msg, size_t len, const Sig64& sig) {
     if (edPointRefused(pk.data()) || edPointRefused(sig.data())) return false;
     // RFC 8032 5.1.7 with the cofactored equation, [8](sB - hA - R) = 0

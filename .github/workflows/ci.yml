@@ -121,6 +121,10 @@ jobs:
           "$venue" cpu-selftest
           # The server's scheduled hours rules (time zones, DST days).
           "$server" hours-selftest
+          # The server's retention cutoffs and option counts.
+          "$server" limits-selftest
+          # The server's signed login assertions.
+          "$server" assertion-selftest
           # Notification retries and queue overflow summaries (no network).
           "$server" sink-selftest
           # The server CLI on a scratch data dir.

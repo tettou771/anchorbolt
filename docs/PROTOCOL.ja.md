@@ -238,7 +238,7 @@ kind ごとの body：
 | `thumb` | JPEG、1 byte〜4 MiB | `thumbs/<stamp>.jpg` に書きます。一番新しい物と byte まで同じで、それより新しい frame は、新しい file を作らずに確認します |
 | `image` | JPEG、1 byte〜4 MiB | `images/<name>/<stamp>.jpg` に書きます。名前は app ごとに32まで（同じ request の新しい名前も数える。serve は名前ごとに一番新しい JPEG を memory に持つので、app ごとに最大 32 × 4 MiB） |
 | `remote-desktop` | JSON の配列：報告 `[{tool, id?, alias?, version?, config?, server?, apiServer?}]`（8件まで） | もう一度検査し（`rdesk::sanitize`）、memory と app の registry にだけ持ち、履歴には書きません。`--remote-desktop-links off` なら捨てます。ID が変われば ID を書かない `remote-desktop` event を残します |
-| それ以外の kind | 任意の byte、4 MiB まで | 中身を見ずに `other/<kind>/<stamp>-<seq>.bin` に置き（app ごとに16種類まで。`other/` にすでにある kind と、同じ request の新しい kind も数える。kind ごとに新しい1000個まで、他と同じく `--keep-days` を過ぎたら消し、空になった kind の dir も消す）、数え、通知はせず、`/api/apps` の `unknown: {<kind>: {atMs, count}}` で dashboard に渡します（`count` はその kind の分かっている file の数、disk で見つけただけの kind の `atMs` は 0。dashboard は無視します） |
+| それ以外の kind | 任意の byte、4 MiB まで | 中身を見ずに `other/<kind>/<stamp>-<seq>.bin` に置き（app ごとに16種類まで。`other/` にすでにある kind と、同じ request の新しい kind も数える。kind ごとに新しい1000個まで、`--keep-image-days`（省略時は `--keep-days`）を過ぎたら消し、空になった kind の dir も消す）、数え、通知はせず、`/api/apps` の `unknown: {<kind>: {atMs, count}}` で dashboard に渡します（`count` はその kind の分かっている file の数、disk で見つけただけの kind の `atMs` は 0。dashboard は無視します） |
 
 server がずっと受け取れない record（空か大きすぎる画像、33個目の画像の名前、
 text の無い event、object でない heartbeat の body、決まりに合わない kind の
