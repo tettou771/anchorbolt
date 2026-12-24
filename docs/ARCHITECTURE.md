@@ -122,20 +122,64 @@ nothing — the records go out when the server is reachable again:
 
 ```
 <log dir>/spool/
-├── spool.json                  # {"id": <random>, "acked": <seq>} — identity + confirmed position
+├── spool.json                  # {"id": <random>, "acked": <seq>, "reserved": <seq>} — identity + confirmed position + reservation
 ├── rec-0000000000000001.jsonl  # one record per line: {"seq","at","kind","data"}
 ├── rec-0000000000001207.jsonl  #   a new segment every 1 MiB or hour
 └── img-1210.jpg                # the JPEG of a thumb / image record
 ```
 
-Events are flushed to disk at once; other records at most a minute later
-(SD-card wear). A segment is deleted when the server has stored or settled every record in it.
+On Linux/macOS, events are fsynced at once; other records at most a minute
+later (SD-card wear). On Windows, events are handed to the OS at once but
+are not forced to disk. A segment is deleted when the server has stored or
+settled every record in it.
 The spool has a cap — **3 days or 500 MB, whichever is reached first**
 (`--spool-keep <days>`, `--spool-max-mb <MB>`, config
 `"spool": {"keepDays", "maxMB"}`; 0 = no limit for that one) — past which the
 oldest segments are dropped even unsent, with a line in the supervisor log.
 Heartbeats are not thinned: three days of a 3 s heartbeat is about 86,000
 records, sent in batches of up to 500.
+
+Seqs use blocks of 1000. Before each block is used, its bound (`reserved`,
+or R) is persisted in `spool.json`: file and directory fsync on Linux/macOS;
+`FlushFileBuffers` and write-through replacement on Windows. A new segment's
+directory entry is synced after its first append, retrying until it works.
+Within an identity, R only drops on a clean stop: after the sender finishes
+and all segments and the directory are synced, it becomes the next seq.
+A clean restart continues in the same segment (unless full or old), without
+skipping or logging a skip. A crash or power loss resumes at R, beyond the
+surviving rows, avoiding numbers the server may already hold.
+
+A killed or crashed `start` leaves appended rows in the OS cache. Power
+loss on Linux/macOS can lose about the last minute of unsent non-event
+records; events are fsynced. Windows appends only reach the OS. Records
+already on the server stay there. Failed reservation writes do not stop
+numbering or sending, but a crash or power loss may then reuse numbers
+the server holds. Failure is reported once per episode, retries at most
+once every 10 seconds, and recovery is logged.
+Directory-sync failure and recovery are reported separately: rows are
+written, but may not survive power loss until the directory sync works.
+Skipped seqs leave no lasting hole: the next record starts a new segment;
+once the server holds the old segment's rows, it is deleted and `from`
+moves past the gap. An unreadable
+segment (including a last seq below its filename's first seq) keeps its
+images and holds back the server's position. It is retried about once a
+minute; if it stays unreadable, the cap eventually drops it, reported as
+an unreadable segment with rows unknown. Numbering past it uses
+`first + file size`: size bounds row count, not the seq range. This is a
+strict bound unless appends to that segment failed for a long time while
+numbering continued; the exception matters only when that failure, an
+unreadable segment and missing/damaged `reserved` coincide.
+
+Damaged metadata is recovered in place. Unparseable `spool.json` or a
+missing id gives retained rows a new identity and continues numbering from
+them. A missing, non-unsigned, or too-large `reserved` keeps the
+identity but uses `lastRow + 1 + 1000`, never below a valid `acked + 1`.
+Invalid `acked` is zero. Any seq value above `2^59` read from disk (or a
+segment name not in the writer's own form) is treated as damaged, and rows
+above `2^60` are never sent, so nothing on disk can bring numbering near
+the hard limit (`2^61`). If numbering ever
+reached it, new records would be dropped and reported; nothing stored is
+deleted.
 
 **Live first.** Sending runs on its own thread. Before each request it
 looks for records of the last ten minutes the server does not hold yet and
