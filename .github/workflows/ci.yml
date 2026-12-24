@@ -125,6 +125,8 @@ jobs:
           "$server" limits-selftest
           # The server's signed login assertions.
           "$server" assertion-selftest
+          # The server's tolerant venue command result readers.
+          "$server" relay-selftest
           # The server CLI on a scratch data dir.
           export XDG_STATE_HOME="$work/state"
           "$server" token agent new ci --data "$work/data" | grep -q 'tc-'

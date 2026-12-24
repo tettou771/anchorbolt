@@ -482,7 +482,7 @@ int64_t approvalEnded(const Approval& a) { return a.expires > 0 ? a.expires : a.
 
 // An approved call's result (caller holds g_approvalsMutex).
 void setApprovalResult(Approval& a, Json result) {
-    a.outcome = result.is_object() && result.value("isError", false) ? "failed" : "ok";
+    a.outcome = jsafe::boolean(result, "isError") ? "failed" : "ok";
     a.result = std::move(result);
 }
 
@@ -539,7 +539,7 @@ void loadApprovals(const fs::path& dataDir) {
         if (e.contains("args") || e.contains("result")) ++scrubbed;
         if (a.status == "approved" && a.outcome.empty()) {
             const Json* r = e.contains("result") && e["result"].is_object() ? &e["result"] : nullptr;
-            a.outcome = r ? (r->value("isError", false) ? "failed" : "ok") : "unknown";
+            a.outcome = r ? (jsafe::boolean(*r, "isError") ? "failed" : "ok") : "unknown";
             dirty = true;
         }
         if (a.status == "pending") {
@@ -1930,6 +1930,20 @@ Json loadTenant(const fs::path& dataDir) {
 Json mcpJson(const Json& j);
 Json mcpError(const string& msg);
 
+Json mcpFromCommand(const Json& r, const string& failMsg) {
+    if (!jsafe::boolean(r, "ok")) {
+        string error = jsafe::str(r, "error", failMsg);
+        return mcpError(error.empty() ? failMsg : error);
+    }
+    return mcpJson(r.contains("result") ? r["result"] : Json());
+}
+
+pair<bool, string> lateCommandSummary(const Json& r) {
+    bool ok = jsafe::boolean(r, "ok");
+    return {ok, "reboot: " + (ok ? jsafe::str(jsafe::object(r, "result"), "message")
+                                : jsafe::str(r, "error"))};
+}
+
 // An event the server records for an app itself (not sent by its venue): into
 // the app's event list and daily event file, and out to the serve-side sinks,
 // like one from the venue. "alert" counts on the wall badge.
@@ -2269,16 +2283,14 @@ struct AgentChannel {
     // A reboot's outcome after its caller stopped waiting: server log, an
     // event for the app, and the approval's result when it came through one.
     void recordLate(const Late& l) {
-        bool ok = l.reply.value("ok", false);
-        string text = ok ? "reboot: " + jsafe::str(jsafe::object(l.reply, "result"), "message")
-                         : "reboot: " + jsafe::str(l.reply, "error");
+        auto [ok, text] = lateCommandSummary(l.reply);
         logNotice("anchorbolt") << "'" << l.app << "' " << text;
         if (!dataDir.empty()) serveEvent(dataDir, l.app, ok ? "up" : "alert", text);
         if (l.approval.empty()) return;
         lock_guard<mutex> lock(g_approvalsMutex);
         auto it = g_approvals.find(l.approval);
         if (it == g_approvals.end()) return;
-        setApprovalResult(it->second, ok ? mcpJson(l.reply["result"]) : mcpError(jsafe::str(l.reply, "error")));
+        setApprovalResult(it->second, mcpFromCommand(l.reply, ""));
         if (!dataDir.empty()) flushApprovals(dataDir);
     }
 };
@@ -2958,8 +2970,8 @@ bool keepLiveStream(AppState& st, const string& viewer, int openW, chrono::stead
 // blocks into {data, mimeType, ...}; unfold back into a real image block so
 // the AI sees the picture. (Shared by app_call and approved-call execution.)
 Json mcpFromRelay(const Json& r, const string& failMsg) {
-    if (!r.value("ok", false)) return mcpError(r.value("error", failMsg));
-    Json result = r["result"];
+    if (!jsafe::boolean(r, "ok")) return mcpFromCommand(r, failMsg);
+    Json result = r.contains("result") ? r["result"] : Json();
     if (result.is_object() && result.contains("data") && result.contains("mimeType") &&
         result["data"].is_string()) {
         Json meta = Json::object();
@@ -2990,13 +3002,11 @@ Json execApproval(const string& id, const Approval& a) {
         Json r = g_agents.command(a.app, Json{{"action", "reboot"},
                                               {"by", a.requester() + " (approved by " + a.decidedBy + ")"}},
                                   0, id);
-        return r.value("ok", false) ? mcpJson(r["result"])
-                                    : mcpError(r.value("error", "reboot failed"));
+        return mcpFromCommand(r, "reboot failed");
     }
     if (a.action == "restart") {
         Json r = g_agents.command(a.app, Json{{"action", "restart"}});
-        return r.value("ok", false) ? mcpJson(r["result"])
-                                    : mcpError(r.value("error", "restart failed"));
+        return mcpFromCommand(r, "restart failed");
     }
     Json r = g_agents.command(a.app, Json{{"action", "call"},
                                           {"tool", a.tool},
@@ -3524,8 +3534,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         if (!g_autoApprove) return queue("restart", "", Json::object());
         logDirect("restart");
         Json r = g_agents.command(app, Json{{"action", "restart"}});
-        return r.value("ok", false) ? mcpJson(r["result"])
-                                    : mcpError(r.value("error", "restart failed"));
+        return mcpFromCommand(r, "restart failed");
     }
 
     if (name == "reboot_machine") {
@@ -3533,14 +3542,12 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         if (!g_autoApprove) return queue("reboot", "", Json::object());
         logDirect("reboot");
         Json r = g_agents.command(app, Json{{"action", "reboot"}, {"by", by + " (fleet MCP)"}});
-        return r.value("ok", false) ? mcpJson(r["result"])
-                                    : mcpError(r.value("error", "reboot failed"));
+        return mcpFromCommand(r, "reboot failed");
     }
 
     if (name == "app_list_tools") {
         Json r = g_agents.command(app, Json{{"action", "list_tools"}});
-        return r.value("ok", false) ? mcpJson(r["result"])
-                                    : mcpError(r.value("error", "agent not reachable"));
+        return mcpFromCommand(r, "agent not reachable");
     }
 
     if (name == "app_call") {
@@ -3677,6 +3684,84 @@ bool acceptsConnections(const string& host, int port) {
 }
 
 } // namespace
+
+int cmdRelaySelftest(const vector<string>& args) {
+    if (!args.empty()) {
+        cerr << "usage: anchorbolt-server relay-selftest" << endl;
+        return 2;
+    }
+    int checks = 0, fails = 0;
+    auto expect = [&](bool ok, const string& what) {
+        ++checks;
+        if (!ok) {
+            ++fails;
+            cerr << "FAIL " << what << endl;
+        }
+    };
+    try {
+        const string failMsg = "command failed";
+        struct Case {
+            Json reply;
+            bool error;
+            string text;
+        };
+        const Case cases[] = {
+            {Json{{"ok", true}, {"result", Json{{"message", "x"}}}}, false, ""},
+            {Json{{"ok", "yes"}, {"result", Json::object()}}, true, failMsg},
+            {Json{{"ok", 1}}, true, failMsg},
+            {Json{{"ok", false}, {"error", 5}}, true, failMsg},
+            {Json{{"ok", false}, {"error", "boom"}}, true, "boom"},
+            {Json{{"ok", true}}, false, "null"},
+            {Json("string"), true, failMsg},
+            {Json::array(), true, failMsg},
+            {Json(), true, failMsg},
+            {Json{{"ok", false}, {"error", ""}}, true, failMsg},
+        };
+        for (auto format : {mcpFromCommand, mcpFromRelay}) {
+            for (const auto& c : cases) {
+                Json result = format(c.reply, failMsg);
+                const Json& content = jsafe::array(result, "content");
+                expect(jsafe::boolean(result, "isError") == c.error &&
+                       (c.text.empty() || (!content.empty() && jsafe::str(content[0], "text") == c.text)),
+                       string(format == mcpFromRelay ? "relay " : "command ") + c.reply.dump());
+            }
+        }
+        Json image = mcpFromRelay(Json{{"ok", true}, {"result", Json{
+            {"data", "QUJD"}, {"mimeType", "image/jpeg"}, {"width", 2}}}}, failMsg);
+        const Json& content = jsafe::array(image, "content");
+        expect(!jsafe::boolean(image, "isError") && !content.empty() &&
+               jsafe::str(content[0], "type") == "image", "relay image passthrough");
+
+        Approval a;
+        setApprovalResult(a, Json{{"isError", "yes"}});
+        expect(a.outcome == "ok", "approval ignores non-boolean isError");
+        setApprovalResult(a, Json{{"isError", true}});
+        expect(a.outcome == "failed", "approval error");
+        setApprovalResult(a, Json("string"));
+        expect(a.outcome == "ok", "approval non-object result");
+
+        auto late = [&](const Json& reply, bool ok, const string& text) {
+            auto summary = lateCommandSummary(reply);
+            expect(summary.first == ok && summary.second == text, "late " + reply.dump());
+        };
+        late(Json{{"ok", "yes"}, {"result", Json{{"message", "m"}}}}, false, "reboot: ");
+        late(Json{{"ok", "yes"}, {"result", Json{{"message", "m"}}}, {"error", "boom"}}, false, "reboot: boom");
+        late(Json{{"ok", true}, {"result", Json{{"message", "m"}}}}, true, "reboot: m");
+        late(Json{{"ok", false}, {"error", 7}}, false, "reboot: ");
+        late(Json{{"ok", true}}, true, "reboot: ");
+        late(Json("string"), false, "reboot: ");
+    } catch (const exception& e) {
+        expect(false, string("unexpected exception: ") + e.what());
+    } catch (...) {
+        expect(false, "unexpected exception");
+    }
+    if (fails) {
+        cerr << "relay-selftest: " << fails << " of " << checks << " checks failed" << endl;
+        return 1;
+    }
+    cout << "relay-selftest: all " << checks << " checks passed" << endl;
+    return 0;
+}
 
 int cmdServe(const vector<string>& args) {
     ServeOptions opt;
@@ -5744,14 +5829,16 @@ int cmdServe(const vector<string>& args) {
     // {proto, version, run, uptime, ack}, the frame {frame, at, step,
     // window?} with its JPEG, and while a browser's mouse is over the frame
     // the full-resolution crop {crop:{x,y,w,h,sourceWidth,sourceHeight}}
-    // with its JPEG (kept with that frame only). The reply is the same as a
-    // control poll's, so input lands with the next frame.
+    // with its JPEG (kept with that frame only). Items past the crop are
+    // ignored. The reply is the same as a control poll's, so input lands
+    // with the next frame.
     svr.Post(R"(/api/v/([^/]+)/live)", [venueReply, venueRefused, protoRefused](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         if (venueRefused(req, res, id, frames::kContentType)) return;
         vector<frames::Item> items;
         string err;
-        if (!frames::parse(req.body, items, err, 3)) {
+        bool tooMany = false;
+        if (!frames::parse(req.body, items, err, 3, &tooMany) && !tooMany) {
             venueError(res, 400, proto::kErrBadRequest, "malformed frames: " + err);
             return;
         }
@@ -5875,7 +5962,7 @@ int cmdServe(const vector<string>& args) {
         }
         markWatched(id);
         Json r = g_agents.input(id, calls);
-        res.status = r.value("ok", false) ? 202 : 409;
+        res.status = jsafe::boolean(r, "ok") ? 202 : 409;
         res.set_content(r.dump(), "application/json");
     });
 

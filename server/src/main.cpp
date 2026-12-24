@@ -204,6 +204,8 @@ int main(int argc, char* argv[]) {
     if (cmd == "limits-selftest") return limits::cmdSelftest(rest);
     // Not in the help: signed login assertions and their claim boundaries.
     if (cmd == "assertion-selftest") return assertion::cmdSelftest(rest);
+    // Not in the help: tolerant venue command result readers.
+    if (cmd == "relay-selftest") return cmdRelaySelftest(rest);
     int rc = cli::rejectOtherBinary(true, cmd);
     if (rc >= 0) return rc;
 

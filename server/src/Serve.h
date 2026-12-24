@@ -11,3 +11,6 @@ int cmdServe(const std::vector<std::string>& args);
 // `anchorbolt-server approvals` — list / approve / deny queued mutating calls on the
 // server machine (same --data directory as the running serve).
 int cmdApprovals(const std::vector<std::string>& args);
+
+// `anchorbolt-server relay-selftest` — tolerant command result readers.
+int cmdRelaySelftest(const std::vector<std::string>& args);
