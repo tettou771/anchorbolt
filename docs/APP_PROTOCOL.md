@@ -128,10 +128,14 @@ same way: as a **miss** on the watchdog clock.
 
 **Multi-window apps.** TrussC answers a window-scoped tool called without a
 `window` argument, while more than one window is open, with an MCP error
-(`isError: true`) that lists the open window IDs. The supervisor then retries
-that call with `window` set to the first listed ID and remembers the choice
-for later calls (it logs a warning when it picks). A `window` you pass
-yourself is never overridden.
+(`isError: true`). The supervisor retries only when the error is about the
+window argument (it lists window IDs or mentions a window), or when its
+remembered window is no longer listed. It asks `tc_list_windows` for the IDs
+when the app has it, and falls back to the IDs listed in the error otherwise.
+It retries with `window` set to the first listed ID and remembers a successful
+choice for later calls (it logs a warning when the choice changes). If the
+remembered window is gone, it chooses again; with one window left, it goes
+back to calls without `window`. A `window` you pass yourself is never overridden.
 
 ---
 
@@ -140,7 +144,13 @@ yourself is never overridden.
 ### `tc_get_health` — required for level 2
 
 Polled on the health cadence (see [Timing](#timing)). Must be cheap — read
-counters, touch nothing heavy.
+counters, touch nothing heavy. A field with an unexpected type is ignored as
+if absent (the reply still counts as an answer), and each distinct problem is
+logged once per app run. A reply that is not valid JSON counts as a miss;
+this includes numbers JSON parsers cannot hold (`NaN`, `Infinity`, or a value
+beyond double range such as `1e400` or a very long integer). Fields nested
+deeper than 512 levels are dropped as a whole top-level field, with at most
+one warning in the log per hour.
 
 The supervisor calls it with `{"threads": true}` (for the per-thread CPU
 times below), except on Windows, where it sends no arguments; an app that has
@@ -207,9 +217,10 @@ on-loop encoder becomes visible stutter in the installation.
 
 ### Optional conventions — level 4
 
-The supervisor calls `tools/list` once per app run and enables each of these
-only if the name is present. Absence is fine; there is no registration
-anywhere else.
+The supervisor asks `tools/list` until it gets an answer, retrying with
+back-off (5 s, 10 s, 20 s, 40 s, then every 60 s), and does not ask again
+during that app run. It enables each of these only if the name is present.
+Absence is fine; there is no registration anywhere else.
 
 **`tc_get_status`** — app-published ops values. No arguments; return:
 

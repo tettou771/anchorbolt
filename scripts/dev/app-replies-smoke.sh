@@ -1,0 +1,356 @@
+#!/usr/bin/env bash
+# Odd app MCP replies (Linux). Checks:
+#   a. wrong health types, huge strings/integers, deep text and non-object
+#      health still feed the watchdog; each problem is logged once per run
+#   b. tools/list fails twice, then status and alerts start working; discovery
+#      stops after the third attempt
+#   c. multi-window tools work via tc_list_windows without IDs in the error;
+#      health remembers its window, command screenshots work, one choice warning
+#   d. older apps without tc_list_windows still use the error's window IDs
+#   e. closing the remembered window restores plain calls and periodic thumbnails;
+#      the app stays healthy without restarting, one window-gone warning
+#
+#   scripts/dev/app-replies-smoke.sh <path to anchorbolt binary>
+#
+# Everything lives in a temp dir (honors TMPDIR); binds 127.0.0.1 only.
+# Needs python3, curl, jq. Takes about two minutes, allow four with readiness waits.
+# SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
+set -u
+
+BIN=${1:-}
+if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+    echo "usage: $0 <path to anchorbolt binary>" >&2
+    exit 2
+fi
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+if [ ! -x "$SBIN" ]; then
+    echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
+    exit 2
+fi
+for t in python3 curl jq; do
+    command -v "$t" >/dev/null || { echo "needs $t" >&2; exit 2; }
+done
+source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
+pick_port PORT MCP_PORT
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-replies.XXXXXX")
+T=$(cd "$T" && pwd)
+export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
+export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
+mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$ANCHORBOLT_TEST_RD_ROOT" "$T/app"
+DATA=$T/data
+URL=http://127.0.0.1:$PORT
+SERVE_PID=
+START_PID=
+CASE=
+FAILS=0
+RESULTS=()
+
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+result() {
+    RESULTS+=("$1 $2"); log "$1 $2"
+    [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    return 0
+}
+check() {
+    local what=$1; shift
+    if "$@"; then result PASS "$what"; else result FAIL "$what"; fi
+}
+app_pid() { cat "$T/$CASE.pid" 2>/dev/null; }
+stop_start() {
+    if [ -n "$START_PID" ]; then
+        kill -TERM "$START_PID" 2>/dev/null
+        for _ in $(seq 50); do
+            kill -0 "$START_PID" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -0 "$START_PID" 2>/dev/null && kill -KILL "$START_PID" 2>/dev/null
+        wait "$START_PID" 2>/dev/null
+        START_PID=
+    fi
+    # Only children recorded by this fake app, including any watchdog restart.
+    if [ -n "$CASE" ] && [ -f "$T/$CASE.pids" ]; then
+        while read -r p; do kill -TERM "$p" 2>/dev/null; done < "$T/$CASE.pids"
+    fi
+}
+cleanup() {
+    stop_start
+    if [ -n "$SERVE_PID" ]; then
+        kill -TERM "$SERVE_PID" 2>/dev/null
+        for _ in $(seq 30); do
+            kill -0 "$SERVE_PID" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -0 "$SERVE_PID" 2>/dev/null && kill -KILL "$SERVE_PID" 2>/dev/null
+        wait "$SERVE_PID" 2>/dev/null
+    fi
+    if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+cat > "$T/app/smokeapp" <<'APP'
+#!/bin/sh
+exec python3 -I "$APP_SCRIPT"
+APP
+chmod +x "$T/app/smokeapp"
+cat > "$T/app.py" <<'PY'
+import base64, http.server, json, os, threading, time
+
+case = os.environ["APP_CASE"]
+lock = threading.Lock()
+list_calls = 0
+alert_sent = False
+with open(os.environ["APP_PIDFILE"], "w") as f:
+    f.write(str(os.getpid()))
+with open(os.environ["APP_PIDS"], "a") as f:
+    f.write(str(os.getpid()) + "\n")
+
+def text(value):
+    return {"content": [{"type": "text", "text": json.dumps(value)}]}
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 3
+    def log_message(self, *args): pass
+    def do_POST(self):
+        global list_calls, alert_sent
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        method = req.get("method")
+        params = req.get("params", {})
+        name, args = params.get("name", ""), params.get("arguments", {})
+        with open(os.environ["APP_MODE"]) as f:
+            mode = f.read().strip()
+        with lock, open(os.environ["APP_REQUESTS"], "a") as f:
+            f.write(json.dumps({"method": method, "tool": name, "arguments": args,
+                                "pid": os.getpid(), "mode": mode, "at": time.time()}) + "\n")
+        code, error = 200, None
+        if method == "tools/list":
+            with lock:
+                list_calls += 1
+                count = list_calls
+            if case == "b" and count == 1:
+                code = 500
+                res = {}
+            elif case == "b" and count == 2:
+                error = {"code": -32603, "message": "try again"}
+                res = {}
+            else:
+                names = ["tc_get_health"]
+                if case == "b": names += ["tc_get_status", "tc_get_alerts"]
+                if case in ("c", "d", "e"): names += ["tc_get_status", "tc_get_screenshot"]
+                if case in ("c", "e"): names += ["tc_list_windows"]
+                scoped = {"tc_get_health", "tc_get_status", "tc_get_screenshot"}
+                res = {"tools": [{"name": n, "inputSchema": {"type": "object", "properties":
+                        {"window": {"type": "integer"}} if case in ("c", "d", "e") and n in scoped else {}}}
+                        for n in names]}
+        elif name == "tc_list_windows":
+            if case in ("c", "e"):
+                windows = [{"id": 3, "title": "main", "width": 640, "height": 480, "occluded": False},
+                           {"id": 7, "title": "other", "width": 640, "height": 480, "occluded": False}]
+                if case == "e" and mode == "one": windows = windows[1:]
+                res = text({"windows": windows})
+            else:
+                res = {}
+                error = {"code": -32601, "message": "Tool not found"}
+        elif case in ("c", "d", "e") and name in ("tc_get_health", "tc_get_status", "tc_get_screenshot") and args.get("window") not in (
+                (None, 7) if case == "e" and mode == "one" else (4, 9) if case == "d" else (3, 7)):
+            if case == "e" and mode == "one":
+                res = text({"status": "error", "message": "no Window 3"})
+            elif case in ("c", "e"):
+                res = text({"status": "error", "message": "Specify a window ID"})
+            else:
+                res = {"content": [{"type": "text", "text": "Specify a window; available IDs: [4, 9]"}]}
+            res["isError"] = True
+        elif name == "tc_get_health":
+            health = {"pid": os.getpid(), "fps": 60, "width": 640, "height": 480, "toolLevel": "ReadOnly"}
+            if case == "a":
+                if mode == "pid-string": health["pid"] = "wrong"
+                elif mode == "fps-string": health["fps"] = "wrong"
+                elif mode == "width-array": health["width"] = []
+                elif mode == "level-number": health["toolLevel"] = 42
+                elif mode == "pid-big": health["pid"] = 2**70
+                elif mode == "version-big": health["version"] = "v" * (1024 * 1024)
+                elif mode == "level-big": health["toolLevel"] = "a" * (1024 * 1024)
+                elif mode == "array": health = []
+                elif mode == "null": health = None
+                elif mode == "string": health = "str"
+            res = text(health)
+            if mode == "deep":
+                res["content"][0]["text"] = json.dumps(health)[:-1] + ',"deep":' + '[' * 100000 + '0' + ']' * 100000 + '}'
+            elif mode == "content-object": res = {"content": {"type": "text", "text": "{}"}}
+        elif name == "tc_get_status":
+            res = text({"values": [{"label": "x", "value": 1}], "images": []})
+        elif name == "tc_get_alerts":
+            with lock:
+                alerts = [] if alert_sent else [{"text": "smoke-alert"}]
+                alert_sent = True
+            res = text({"alerts": alerts})
+        elif name == "tc_get_screenshot":
+            # Distinct bytes per call: the server stores no repeated thumbnail.
+            shot = b"\xff\xd8smoke-shot-" + str(time.time()).encode() + b"\xff\xd9"
+            res = {"content": [{"type": "image", "mimeType": "image/jpeg",
+                                "data": base64.b64encode(shot).decode()},
+                               {"type": "text", "text": json.dumps({"width": 64, "height": 48})}]}
+        else:
+            res = {}
+            error = {"code": -32601, "message": "Tool not found"}
+        doc = {"jsonrpc": "2.0", "id": req.get("id")}
+        doc["error" if error else "result"] = error if error else res
+        body = json.dumps(doc).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+Server(("127.0.0.1", int(os.environ["TRUSSC_MCP_PORT"])), H).serve_forever()
+PY
+export APP_SCRIPT=$T/app.py APP_MODE=$T/mode
+
+mode() { echo "$1" > "$T/mode.next"; mv "$T/mode.next" "$T/mode"; }
+start_case() {
+    CASE=$1; shift
+    mode good
+    export APP_CASE=$CASE APP_PIDFILE=$T/$CASE.pid APP_PIDS=$T/$CASE.pids APP_REQUESTS=$T/$CASE.requests
+    : > "$APP_REQUESTS"
+    "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" --watchdog-timeout 3 \
+        --thumb-interval 0 --server "$URL" --token "$TOKEN" --log-dir "$T/logs-$CASE" "$@" \
+        > "$T/start-$CASE.log" 2>&1 &
+    START_PID=$!
+}
+settle() {  # $1 = seconds, rest = a check
+    local seconds=$1; shift
+    local end=$((SECONDS + seconds))
+    while :; do
+        "$@" && return 0
+        [ "$SECONDS" -ge "$end" ] && return 1
+        sleep 0.25
+    done
+}
+state_is() {  # jq predicate on this app's state
+    curl -s --max-time 2 "$URL/api/apps" | jq -e ".[] | select(.id == \"smoke\") | $1" >/dev/null
+}
+alive() { [ -n "$START_PID" ] && kill -0 "$START_PID" 2>/dev/null; }
+healthy() {
+    local p; p=$(app_pid)
+    [ -n "$p" ] && alive && state_is ".live == true and .health.venue.responding != false and (.health.app.pid // .health.venue.pid) == $p"
+}
+responding() { alive && state_is '.live == true and .health.venue.responding != false'; }
+unchanged() { alive && [ "$(app_pid)" = "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; }
+nreq() { jq -s "[.[] | select($1)] | length" "$T/$CASE.requests"; }
+window_seen() { [ "$(nreq ".tool == \"tc_get_health\" and .arguments.window == $1")" -gt 0 ]; }
+alert_arrived() {
+    curl -s --max-time 2 "$URL/api/alert/smoke" | jq -e '.alerts[] | select(.text == "smoke-alert")' >/dev/null
+}
+custom_arrived() { healthy && state_is '.health.venue.custom.values[0].label == "x"'; }
+discovery_ready() { custom_arrived && alert_arrived; }
+thumb_count() {
+    curl -s --max-time 2 "$URL/api/thumbtimes/smoke" | jq -er '.times | length'
+}
+thumb_arrived() { local n; n=$(thumb_count) && [ "$n" -ge 1 ]; }
+window_recovered() {
+    local n
+    [ "$(nreq '.tool == "tc_get_screenshot" and .mode == "one" and .arguments.window != 3')" -ge 1 ] &&
+        n=$(thumb_count) && [ "$n" -ge "$((THUMBS_BEFORE + 2))" ]
+}
+cmd() {
+    curl -s --max-time 15 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/command/smoke"
+}
+
+log "temp dir $T, serve port $PORT, app MCP port $MCP_PORT, binary $BIN"
+TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+[ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
+"$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 > "$T/serve.log" 2>&1 &
+SERVE_PID=$!
+check "serve ready" settle 10 curl -fs --max-time 1 -o /dev/null "$URL/api/apps"
+
+log "a. malformed health, same process throughout"
+start_case a
+check "a. good health before malformed replies" settle 12 healthy
+APP_PID=$(app_pid)
+for m in pid-string fps-string width-array level-number pid-big version-big level-big deep array null string; do
+    mode "$m"
+    stable=true
+    for _ in $(seq 4); do
+        sleep 1
+        unchanged || stable=false
+    done
+    check "a. $m: supervisor and app survived throughout" "$stable"
+    check "a. $m: app live and responding" responding
+    check "a. $m: health polled more than once" [ "$(nreq ".tool == \"tc_get_health\" and .mode == \"$m\"")" -ge 2 ]
+done
+# Only two seconds of malformed content: it is a miss, unlike non-object health.
+mode content-object
+sleep 2
+check "a. malformed content: start survives" alive
+check "a. malformed content was polled" [ "$(nreq '.tool == "tc_get_health" and .mode == "content-object"')" -ge 1 ]
+mode good
+check "a. good health restores the real pid" settle 8 healthy
+check "a. no app restart" unchanged
+check "a. exactly one app launch" [ "$(grep -c 'app launched (pid' "$T/start-a.log")" -eq 1 ]
+check "a. no unresponsive warning" bash -c '! grep -q unresponsive "$1"' _ "$T/start-a.log"
+for problem in 'health: "pid" is not an integer' 'health: "toolLevel" is not a string' \
+               'health: "toolLevel" must be 1..32 bytes' 'health: reply is not a JSON object'; do
+    check "a. problem logged exactly once: $problem" \
+        [ "$(grep -Fc "the app's reply is malformed, ignoring it: $problem" "$T/start-a.log")" -eq 1 ]
+done
+stop_start
+
+log "b. tools/list fails twice, then answers"
+start_case b
+check "b. custom status and alert arrive within 30 s" settle 30 discovery_ready
+check "b. custom status reached the server" custom_arrived
+check "b. alert reached the server" alert_arrived
+check "b. retry notice" grep -Fq 'tools/list did not answer; status, alerts and remote control stay off until it does (retrying with back-off)' "$T/start-b.log"
+check "b. discovery recovered after 3 attempts" grep -Fq 'tools/list answered after 3 attempts' "$T/start-b.log"
+check "b. exactly 3 tools/list calls" [ "$(nreq '.method == "tools/list"')" -eq 3 ]
+sleep 10
+check "b. still 3 tools/list calls 10 s later" [ "$(nreq '.method == "tools/list"')" -eq 3 ]
+stop_start
+
+log "c. window discovery without IDs in the error"
+start_case c
+check "c. healthy with tc_list_windows" settle 12 healthy
+check "c. health uses window 3" window_seen 3
+check "c. tc_list_windows called" [ "$(nreq '.tool == "tc_list_windows"')" -ge 1 ]
+SHOT=$(cmd '{"action":"call","tool":"tc_get_screenshot","args":{"format":"jpg","width":64}}')
+check "c. command screenshot contains image data" jq -e '.ok == true and (.result.data | type == "string" and length > 0)' <<< "$SHOT"
+sleep 10
+check "c. fewer than 10 window-list calls after 10 s" [ "$(nreq '.tool == "tc_list_windows"')" -lt 10 ]
+check "c. app stays healthy" healthy
+check "c. window choice logged exactly once" [ "$(grep -Fc 'needs a window; using window' "$T/start-c.log")" -eq 1 ]
+stop_start
+
+log "d. old app falls back to IDs in the error"
+start_case d
+check "d. healthy without tc_list_windows" settle 12 healthy
+check "d. fallback health uses window 4" window_seen 4
+stop_start
+
+log "e. remembered window closes, one window remains"
+start_case e --thumb-interval 1
+check "e. healthy with tc_list_windows" settle 12 healthy
+APP_PID=$(app_pid)
+check "e. health uses window 3" window_seen 3
+check "e. tc_list_windows called" [ "$(nreq '.tool == "tc_list_windows"')" -ge 1 ]
+check "e. thumbnail arrives" settle 12 thumb_arrived
+THUMBS_BEFORE=$(thumb_count)
+mode one
+check "e. screenshots recover and two thumbnails arrive within 15 s" settle 15 window_recovered
+OLD_WINDOW_REQUESTS=$(nreq '.mode == "one" and .arguments.window == 3')
+sleep 5
+check "e. no further window-3 calls for 5 s" [ "$(nreq '.mode == "one" and .arguments.window == 3')" -eq "$OLD_WINDOW_REQUESTS" ]
+check "e. app stays healthy" healthy
+check "e. same app pid" unchanged
+check "e. window gone logged exactly once" [ "$(grep -Fc 'window 3 is gone; choosing again' "$T/start-e.log")" -eq 1 ]
+stop_start
+
+echo
+echo "summary:"
+for r in "${RESULTS[@]}"; do echo "  $r"; done
+[ "$FAILS" -eq 0 ]
