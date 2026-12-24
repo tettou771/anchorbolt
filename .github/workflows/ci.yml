@@ -130,6 +130,8 @@ jobs:
           # Outbound HTTPS policy and the OIDC relying party (no network).
           "$server" fetch-selftest
           "$server" oidc-selftest
+          # The server's tolerant venue command result readers.
+          "$server" relay-selftest
           # The server's login cookie names and the tags of its HTTP routes.
           "$server" auth-selftest
           # Notification retries and queue overflow summaries (no network).
