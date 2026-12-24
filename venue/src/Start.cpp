@@ -911,7 +911,13 @@ bool windowWarnDue(WindowChoice& wc, const string& name) {
 // reply (live capture must take a fresh slot).
 optional<Json> callTool(httplib::Client& cli, const string& name,
                         const Json& arguments = Json::object(),
-                        const function<bool()>& beforeRetry = {}) {
+                        const function<bool()>& beforeRetry = {},
+                        bool* toolError = nullptr, string* errorText = nullptr) {
+    auto finish = [&](ToolReply& reply) {
+        if (toolError) *toolError = reply.isError;
+        if (errorText) *errorText = reply.text;
+        return std::move(reply.out);
+    };
     auto& wc = windowChoice();
     Json args = arguments;
     bool injected = false, known = false;
@@ -929,33 +935,33 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
         }
     }
     ToolReply r = callToolOnce(cli, name, args);
-    if (g_appLaunch != launch) return std::move(r.out);
+    if (g_appLaunch != launch) return finish(r);
     if (!r.isError) {
         if (known) {
             lock_guard<mutex> lock(wc.mtx);
             wc.syncLaunch();
             if (wc.launch == launch) wc.noWindow.erase(name);  // works again
         }
-        return std::move(r.out);
+        return finish(r);
     }
-    if (args.is_object() && args.contains("window") && !injected) return std::move(r.out);
-    if (!args.is_object()) return std::move(r.out);
+    if (args.is_object() && args.contains("window") && !injected) return finish(r);
+    if (!args.is_object()) return finish(r);
     auto errIds = windowIdsFromError(r);
     const char window[] = "window";
     bool aboutWindow = !errIds.empty() ||
         search(r.text.begin(), r.text.end(), window, window + 6, [](unsigned char c, char lower) {
             return (c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c) == lower;
         }) != r.text.end();
-    if (!aboutWindow && !injected) return std::move(r.out);
+    if (!aboutWindow && !injected) return finish(r);
     vector<int64_t> ids;
     bool fromList = false, usable = false, cached = false;
     auto& at = appTools();
     {
         lock_guard<mutex> lock(at.mtx);
         at.syncLaunch();
-        if (at.launch != launch) return std::move(r.out);
+        if (at.launch != launch) return finish(r);
         usable = at.listWindows != 0 && (!at.tools || at.tools->listWindows);
-        if (usable && at.tools && !at.tools->windowTools.count(name)) return std::move(r.out);
+        if (usable && at.tools && !at.tools->windowTools.count(name)) return finish(r);
         cached = usable && at.windowsAt != chrono::steady_clock::time_point{} &&
                  chrono::steady_clock::now() - at.windowsAt < chrono::seconds(1);
         if (cached) ids = at.windows;
@@ -963,7 +969,7 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
     if (usable) {
         if (cached) fromList = true;
         else {
-            if (beforeRetry && !beforeRetry()) return std::move(r.out);
+            if (beforeRetry && !beforeRetry()) return finish(r);
             ToolReply windows = callToolOnce(cli, "tc_list_windows", Json::object());
             if (windows.answered) {
                 bool normal = windows.hasResult && !windows.isError;
@@ -983,10 +989,10 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
             }
         }
     }
-    if (g_appLaunch != launch) return std::move(r.out);
+    if (g_appLaunch != launch) return finish(r);
     if (!fromList) ids = std::move(errIds);
     if (injected) {
-        if (find(ids.begin(), ids.end(), remembered) != ids.end()) return std::move(r.out);
+        if (find(ids.begin(), ids.end(), remembered) != ids.end()) return finish(r);
         if (fromList || !ids.empty()) {
             {
                 lock_guard<mutex> lock(wc.mtx);
@@ -1001,7 +1007,7 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
             args.erase("window");
         }
     }
-    if (ids.empty()) return std::move(r.out);
+    if (ids.empty()) return finish(r);
 
     string list;
     for (int64_t v : ids) list += (list.empty() ? "" : ", ") + to_string(v);
@@ -1010,19 +1016,19 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
             logWarning("anchorbolt") << "multi-window app (windows " << list << "): " << name
                                      << " takes no window argument and cannot be used";
         }
-        return std::move(r.out);
+        return finish(r);
     }
 
     if (ids.size() == 1) {
-        if (!injected) return std::move(r.out);
-        if (beforeRetry && !beforeRetry()) return std::move(r.out);
+        if (!injected) return finish(r);
+        if (beforeRetry && !beforeRetry()) return finish(r);
         ToolReply retry = callToolOnce(cli, name, args);
-        return std::move(retry.out);
+        return finish(retry);
     }
     int64_t pick = ids.front();
     if (remembered != 0 && find(ids.begin(), ids.end(), remembered) != ids.end()) pick = remembered;
     args["window"] = pick;
-    if (beforeRetry && !beforeRetry()) return std::move(r.out);
+    if (beforeRetry && !beforeRetry()) return finish(r);
     ToolReply retry = callToolOnce(cli, name, args);
     if (retry.isError || !retry.hasResult) {
         // Only the compatibility fallback interprets another window-list
@@ -1031,7 +1037,7 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
         {
             lock_guard<mutex> lock(wc.mtx);
             wc.syncLaunch();
-            if (wc.launch != launch) return std::move(retry.out);
+            if (wc.launch != launch) return finish(retry);
             wc.tools.erase(name);
             if (noArg) wc.noWindow.insert(name);
         }
@@ -1040,13 +1046,13 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
                                      << (noArg ? " takes no window argument and cannot be used"
                                                : " failed with window " + to_string(pick));
         }
-        return std::move(retry.out);
+        return finish(retry);
     }
     bool changed;
     {
         lock_guard<mutex> lock(wc.mtx);
         wc.syncLaunch();
-        if (wc.launch != launch) return std::move(retry.out);
+        if (wc.launch != launch) return finish(retry);
         changed = wc.id != pick;
         wc.id = pick;
         wc.tools.insert(name);
@@ -1056,7 +1062,7 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
                                  << " needs a window; using window " << pick
                                  << (pick == ids.front() ? " (first listed)" : " (as before)");
     }
-    return std::move(retry.out);
+    return finish(retry);
 }
 
 // App tools that read pixels (screen, Fbos, status images) or write captures
@@ -4755,11 +4761,13 @@ private:
                         // setToolLevel(Control)), so the app's own MCP surface IS the
                         // control opt-in. The server side already restricts this to the
                         // operator role.
+                        bool toolError = false;
+                        string errorText;
                         if (opt.noScreenshots && isImageTool(tool)) {
                             // Refused by name before the app is asked: no pixels read.
                             reply["ok"] = false;
                             reply["error"] = kNoScreenshotsError;
-                        } else if (auto r = callTool(cli, tool, jsafe::object(m, "args"))) {
+                        } else if (auto r = callTool(cli, tool, jsafe::object(m, "args"), {}, &toolError, &errorText)) {
                             // Catch-all for tools not on the list (e.g. an app's own
                             // tool that returns an image block): withhold the image.
                             if (opt.noScreenshots && r->is_object() && r->contains("mimeType") &&
@@ -4769,10 +4777,13 @@ private:
                             } else {
                                 reply["ok"] = true;
                                 reply["result"] = *r;
+                                if (toolError) reply["isError"] = true;
                             }
                         } else {
                             reply["ok"] = false;
-                            reply["error"] = "tool call failed or app unresponsive";
+                            reply["error"] = toolError && !errorText.empty() ? errorText.substr(0, 2000)
+                                                                         : "tool call failed or app unresponsive";
+                            if (toolError) reply["isError"] = true;
                         }
                     }
                 }
