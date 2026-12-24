@@ -72,6 +72,10 @@ answers 404 too; the venue reads a 404 on any of these paths as exactly that
   `application/vnd.anchorbolt.frames`. Anything else is `415
   unsupported_media_type`.
 - **Replies** are always JSON (`application/json`) and always carry `proto`.
+- **Field types.** A receiver treats a field that holds another JSON type
+  than its table gives (a string for a bool, a fraction for an integer) as
+  missing: what the table says for a missing field applies, and nothing
+  else about the request or reply changes.
 - **Body size.** At most 16 MiB (16,777,216 bytes) per request; more is `413
   too_large`.
 - **Connections.** The server keeps a connection open (1 s keep-alive) only
@@ -388,11 +392,14 @@ A result: `{"id": "<command id>", "ok": true, "result": {...}}` or `{"id",
 "ok": false, "error": "<text>"}`. `result` is `{message}` for restart, update,
 rollback and reboot, the MCP `tools/list` result for `list_tools`, and the
 tool's raw result for `call` (for an image tool it holds the base64 JPEG).
-Live input (`reply: false`) gets no result. Tool calls and their results
-pass through the server in plaintext and are not written to its disk. A
-result whose JSON is over 8 MiB is sent as `{"id", "ok": false, "error":
-"result too large (<n> bytes)"}` instead; after a 413 the venue sends the
-results one per poll, and one refused alone is replaced the same way.
+A `call` result carries `isError: true` when the app's tool reported an
+error: with `ok: true` and the tool's content as `result`, or `ok: false`
+and the tool's text as `error`. Live input (`reply: false`) gets no result.
+Tool calls and their results pass through the server in plaintext and are
+not written to its disk. A result whose JSON is over 8 MiB is sent as
+`{"id", "ok": false, "error": "result too large (<n> bytes)"}` instead; after
+a 413 the venue sends the results one per poll, and one refused alone is
+replaced the same way.
 
 Reply `200`:
 
@@ -484,7 +491,8 @@ JPEG, at most 4 MiB):
 |---|---|---|---|
 | `crop` | `{x, y, w, h, sourceWidth, sourceHeight}` | image px | the crop's rect in the window's image and the window's size, integers 0–100000 (w, h, sourceWidth, sourceHeight > 0); a crop that says otherwise is dropped, the frame kept |
 
-A request without item 1 only acknowledges (and gets a reply). The frame's
+Items after the crop are ignored. A request without item 1 only
+acknowledges (and gets a reply). The frame's
 width and quality are the venue's own choice by its step; they are not sent
 as values.
 

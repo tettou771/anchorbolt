@@ -70,6 +70,9 @@ venue はこれらの path の 404 を、そのままその意味に読みます
 - **Content-Type。** JSON の body は `application/json`、枠の body は
   `application/vnd.anchorbolt.frames`。それ以外は `415 unsupported_media_type`。
 - **返事**はいつも JSON（`application/json`）で、いつも `proto` を持ちます。
+- **項目の型。** 受け手は、表の型と違う JSON の型が入った項目（bool の所に
+  文字列、整数の所に小数など）を、無いものとして扱います：表に書いた「無い時」の
+  扱いになり、request や返事のほかの所は変わりません。
 - **body の大きさ。** 1 request 16 MiB（16,777,216 byte）まで。超えると `413
   too_large`。
 - **接続。** server が接続を残す（keep-alive 1秒）のは `/api/v/<app>/live` と、
@@ -370,8 +373,10 @@ request（JSON）：
 結果：`{"id": "<command の id>", "ok": true, "result": {...}}` か `{"id", "ok":
 false, "error": "<文>"}`。`result` は restart、update、rollback、reboot では
 `{message}`、`list_tools` では MCP の `tools/list` の結果、`call` では tool の
-返事そのまま（画像の tool なら base64 の JPEG を含む）。live の入力
-（`reply: false`）には結果がありません。tool の呼び出しとその結果は平文で
+返事そのまま（画像の tool なら base64 の JPEG を含む）。app の tool が
+error を返した時、`call` の結果には `isError: true` が付きます。`ok: true`
+なら tool の内容が `result` に、`ok: false` なら tool の文が `error` に入ります。
+live の入力（`reply: false`）には結果がありません。tool の呼び出しとその結果は平文で
 server を通り、server の disk には書きません。JSON で 8 MiB を超える結果は、
 代わりに `{"id", "ok": false, "error": "result too large (<n> bytes)"}` として
 送ります。413 の後は結果を1回の poll に1つずつ送り、1つだけで断られた結果も
@@ -465,7 +470,7 @@ request：枠、`Content-Type: application/vnd.anchorbolt.frames`。
 |---|---|---|---|
 | `crop` | `{x, y, w, h, sourceWidth, sourceHeight}` | 画像の px | window の画像の中の crop の矩形と window の大きさ、0〜100000 の整数（w、h、sourceWidth、sourceHeight は > 0）。外れた crop は捨て、frame は残します |
 
-item 1 の無い request は ack だけです（返事は来ます）。frame の幅と quality は
+crop より後の item は無視します。item 1 の無い request は ack だけです（返事は来ます）。frame の幅と quality は
 venue が段で決める物で、値としては送りません。
 
 返事 `200`：control と同じ（`{proto, cmds, live, pollMs, want}`）なので、入力は
