@@ -184,13 +184,6 @@ status や message からは推測しません。
 - **名前。** app id、status image の名前、record の kind は
   `[A-Za-z0-9._-]{1,64}` で、`.` と `..` は除きます。
 
-**Version。** 開発中の protocol `0` には、下の保証はどれもありません：venue と
-server は AnchorBolt の version が同じ時だけ繋がります。最初の番号付きの protocol
-からは、version は major.minor.patch です。patch は相手が知る必要の無い変更です。
-minor は足すだけで（無ければ前の動きと同じ意味になる項目、値、kind、action）、
-足した物は対応している相手にだけ送ります。major は何かへの対応を切る時のためで、
-1 つの major の中では古い minor にずっと対応します。
-
 ---
 
 ## POST /api/v/pair

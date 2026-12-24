@@ -195,14 +195,6 @@ that does not know it yet.
 - **Names.** An app id, a status image name and a record kind follow
   `[A-Za-z0-9._-]{1,64}`, not `.` or `..`.
 
-**Versions.** The development protocol `0` has none of the guarantees below:
-a venue and a server talk only at the same AnchorBolt version. From the first
-numbered protocol on, its version is major.minor.patch. A patch changes
-nothing a peer has to know. A minor only adds (fields whose absence means the
-earlier behaviour, values, kinds, actions), and a side sends an addition only
-to a peer that supports it. A major is for dropping support of something;
-within one major every older minor stays supported.
-
 ---
 
 ## POST /api/v/pair
