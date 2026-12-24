@@ -1950,10 +1950,13 @@ stop it.
   app is never expected to run).
 - Operator and up set it from a dashboard session, scope-checked like a
   description: `POST /api/app/scheduled-hours {app, scheduledHours}`, with
-  `null` to clear it. 200 `ok`; 400 with a one-line reason (`unknown time
-  zone`, `mon to: invalid time "25:00" (HH:MM, 00:00 to 24:00)`, an unknown
+  `null` to clear it. 200 `ok`; 400 with a one-line reason (`unknown time zone`,
+  `this build cannot use named time zones (no time-zone database; scheduled hours are unavailable)`,
+  `mon to: invalid time "25:00" (HH:MM, 00:00 to 24:00)`, an unknown
   key, ...);
   403 for viewers and share links; 404 for an app out of scope or unknown.
+  Builds without a time-zone database (currently macOS builds with Apple
+  clang's libc++) cannot use scheduled hours.
   The server stores it with all seven days. Every change is an app event
   `hours`: `scheduled hours changed by <name>` / `scheduled hours cleared by
   <name>`.
