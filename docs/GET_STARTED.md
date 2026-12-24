@@ -269,6 +269,18 @@ Cloudflare tunnel. Everything — the dashboard, the venues' pushes and the
 interactive features (Restart / Update buttons, live view, remote control) —
 is plain HTTP on one port (54722), so one route is all it takes.
 
+Start `serve` with `--public-url` set to the https address people use:
+
+```bash
+anchorbolt-server serve --bind 127.0.0.1 --public-url https://ops.example.com
+```
+
+With an https `--public-url`, open the dashboard at that address. Opening it
+over plain http at a LAN address will not keep you logged in: the login cookie
+is `Secure` and uses the `__Host-` prefix. Servers already running with an https
+`--public-url` log everyone out of the dashboard once after upgrading to this
+version; AI clients and venues are not affected.
+
 **cloudflared ingress:**
 
 ```yaml
@@ -507,8 +519,8 @@ Type=simple
 User=anchorbolt
 Group=anchorbolt
 # root-owned binary; add your serve flags (--port, --require-auth, ...) here
-# behind a proxy, bind 127.0.0.1 and pass --public-url https://... (the login cookie is Secure only with an https --public-url)
-ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data /var/lib/anchorbolt --bind 127.0.0.1
+# behind a proxy, bind 127.0.0.1 and set --public-url to the https address
+ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data /var/lib/anchorbolt --bind 127.0.0.1 --public-url https://ops.example.com
 WorkingDirectory=/var/lib/anchorbolt
 # data: /var/lib/anchorbolt, owned by anchorbolt, mode 0700
 StateDirectory=anchorbolt
@@ -623,7 +635,7 @@ To host one serve per tenant on a single machine, use a template unit. Save as
 
 ```ini
 # One serve per tenant: %i is the tenant name (e.g. 1, 2, ...).
-# Port comes from /etc/anchorbolt/tenant-%i.env (AB_PORT=...).
+# Port and public URL come from /etc/anchorbolt/tenant-%i.env (AB_PORT=..., AB_PUBLIC_URL=https://...).
 [Unit]
 Description=AnchorBolt fleet server, tenant %i
 After=network-online.target
@@ -635,7 +647,7 @@ EnvironmentFile=/etc/anchorbolt/tenant-%i.env
 # one dynamic user per tenant; DynamicUser alone gives every instance the same uid
 DynamicUser=yes
 User=ab-t%i
-ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data %S/anchorbolt-%i --bind 127.0.0.1 --port ${AB_PORT} --require-auth --threads 4
+ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data %S/anchorbolt-%i --bind 127.0.0.1 --port ${AB_PORT} --public-url ${AB_PUBLIC_URL} --require-auth --threads 4
 WorkingDirectory=%S/anchorbolt-%i
 StateDirectory=anchorbolt-%i
 StateDirectoryMode=0700
@@ -680,11 +692,11 @@ TasksMax=64
 WantedBy=multi-user.target
 ```
 
-Each tenant gets a port in its own env file, then starts:
+Each tenant gets a port and its https public URL in its own env file, then starts:
 
 ```bash
 sudo mkdir -p /etc/anchorbolt
-echo 'AB_PORT=18101' | sudo tee /etc/anchorbolt/tenant-1.env
+printf '%s\n' 'AB_PORT=18101' 'AB_PUBLIC_URL=https://t1.example.com' | sudo tee /etc/anchorbolt/tenant-1.env
 sudo systemctl daemon-reload
 sudo systemctl enable --now anchorbolt-serve@1
 ```

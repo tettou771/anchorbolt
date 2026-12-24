@@ -1078,10 +1078,15 @@ data directory; when that is held for longer than 1.5 seconds, the change is
 refused and nothing is written.
 
 The cookies are `abtoken` (login session) and `abshare` (share link). With an
-`https` `--public-url`, they are `__Host-abtoken` / `__Host-abshare`, always
-`Secure`, and the plain names are not read. `Secure` follows `--public-url`
-only, never request headers. Cookie names match exactly; a name sent twice
-counts as no cookie. Every HTTP route is listed with who may call it in
+`https` `--public-url`, they are `__Host-abtoken` / `__Host-abshare`; plain names
+never authenticate and are read only to revoke old sessions on login/logout.
+Names follow `--public-url` only. `Secure` is set with an https `--public-url`,
+or, with no `--public-url`, when `X-Forwarded-Proto` says the request arrived as
+https. Cookie names match exactly; a name sent twice counts as no cookie, so a
+stray second cookie of the same name (for example one set for a parent domain)
+makes the browser count as signed out until it is removed. Parsing is capped
+at 64 KiB / 300 cookie pieces; exceeding either means no cookies. Every HTTP
+route is listed with who may call it in
 `server/src/HttpAuth.cpp`; `serve` refuses to start if a route is missing from that list.
 
 **Scope** narrows what an operator sees: an array of group names or `app:<id>`
