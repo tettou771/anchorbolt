@@ -10,6 +10,7 @@
 #include "Assertion.h"
 #include "HostCheck.h"
 #include "StoreLimits.h"
+#include "MessageLimit.h"
 #include "ScheduledHours.h"
 #include "Serve.h"
 #include "Token.h"
@@ -98,6 +99,11 @@ static void printHelp(bool verbose) {
         "  --notify-within <sec>  notify an event only if it happened at most this long\n"
         "                     ago; older ones (resent after a gap) are stored, and one\n"
         "                     summary per resend burst is sent instead (default 600)\n"
+        "  --messages-per-min <n>  alert and note events stored per app per minute;\n"
+        "                     over it they are accepted from the venue but not stored,\n"
+        "                     listed or notified, and when the minute ends one summary\n"
+        "                     event with the real counts is stored (and notified if it\n"
+        "                     includes alerts) (default 0 = no limit)\n"
         "  --bind <addr>      IPv4 address to listen on, for both the HTTP port and the\n"
         "                     command channel (default: all interfaces). E.g. 127.0.0.1\n"
         "                     behind a reverse proxy on the same machine.\n"
@@ -200,6 +206,8 @@ int main(int argc, char* argv[]) {
     if (cmd == "host-selftest") return hostcheck::cmdSelftest(rest);
     // Not in the help either: the scheduled hours rules (ScheduledHours.h).
     if (cmd == "hours-selftest") return hours::cmdSelftest(rest);
+    // Not in the help either: per-app venue message windows (MessageLimit.h).
+    if (cmd == "message-limit-selftest") return msglimit::cmdSelftest(rest);
     // Not in the help either: the server retention limits (StoreLimits.h).
     if (cmd == "limits-selftest") return limits::cmdSelftest(rest);
     // Not in the help: signed login assertions and their claim boundaries.
