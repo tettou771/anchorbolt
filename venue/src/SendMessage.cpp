@@ -190,6 +190,16 @@ Json message(int64_t at, const string& level, const string& text) {
     return Json{{"v", 1}, {"at", at}, {"level", level}, {"text", text}};
 }
 
+// The CLI only uses an inbox created by start; checking must never create it.
+int checkInbox(const fs::path& inbox, error_code& ec) {
+    const auto status = fs::status(inbox, ec);
+    if (status.type() == fs::file_type::not_found) return 6;
+    if (ec) return 1;
+    if (fs::is_directory(status)) return 0;
+    ec = make_error_code(errc::not_a_directory);
+    return 1;
+}
+
 void printMessageHelp() {
     cout <<
         "USAGE\n"
@@ -202,6 +212,7 @@ void printMessageHelp() {
         "to a fleet server, as an event there; an alert also goes to its notification\n"
         "destinations. Without a running start it waits until start runs. Invalid\n"
         "or expired times are replaced; alerts over 600 seconds old do not notify.\n"
+        "Not available for an app whose start runs with --no-disk.\n"
         "\n"
         "  --alert   an alert (counts on the dashboard's warning badge and is sent to\n"
         "            the notification destinations); default: a note (recorded and\n"
@@ -214,7 +225,8 @@ void printMessageHelp() {
         "Exit codes: 0 handed over (or queued, see stderr), 1 usage error,\n"
         "2 no paired app at <path>, 3 inbox full (too many unsent messages),\n"
         "4 text empty or too long after cleaning,\n"
-        "5 the running start has no fleet server.\n";
+        "5 the running start has no fleet server,\n"
+        "6 no inbox (start runs with --no-disk, or has not run yet).\n";
 }
 
 #ifdef _WIN32
@@ -360,8 +372,13 @@ int cmdSendMessage(const vector<string>& narrowArgs) {
         return failure(2, "no anchorbolt identity for " + msginbox::pathText(runPath) +
                        "; run 'anchorbolt start' there first ('anchorbolt where' lists them)");
     const fs::path inbox = identity.parent_path() / "inbox";
-    if (!msginbox::create(inbox, ec))
-        return failure(1, "cannot create inbox " + msginbox::pathText(inbox) + ": " + ec.message());
+    const int inboxStatus = checkInbox(inbox, ec);
+    if (inboxStatus == 6)
+        return failure(6, "no inbox for " + msginbox::pathText(runPath) +
+                       ": its 'anchorbolt start' runs with --no-disk (send-message is not available then), "
+                       "or has not run since send-message was added; run 'anchorbolt start' without --no-disk once");
+    if (inboxStatus)
+        return failure(1, "cannot inspect inbox " + msginbox::pathText(inbox) + ": " + ec.message());
     Json marker;
     if (ifstream in(inbox / ".supervisor"); in) marker = Json::parse(in, nullptr, false);
     bool fresh = supervisorFresh(jsafe::num(marker, "at"), unixMs());
@@ -480,8 +497,11 @@ int cmdMessageSelftest(const vector<string>&) {
     expect("temporary directory", created && !ec);
     if (created) {
         fs::path inbox = dir / "inbox";
+        expect("CLI refuses missing inbox with exit 6", checkInbox(inbox, ec) == 6);
+        expect("CLI missing inbox check writes nothing", !fs::exists(inbox) && fs::is_empty(dir));
         bool made = msginbox::create(inbox, ec);
         expect("inbox directory", made);
+        expect("CLI accepts existing inbox", checkInbox(inbox, ec) == 0 && !ec);
         Json sent = message(now, "alert", japanese + " \"quoted\" \\");
         bool written = made && fileutil::writeAtomic(inbox / name, sent.dump() + "\n");
         expect("atomic inbox write", written);

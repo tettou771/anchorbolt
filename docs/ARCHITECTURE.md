@@ -227,6 +227,9 @@ says whether that `start` sends to a fleet server. A fresh marker for a
 local-only `start` makes the command exit with code `5`; nothing is queued.
 Without a fresh marker, the file is queued and stderr says:
 `queued; it will be sent when 'anchorbolt start' is running for <path>`.
+With `--no-disk`, `start` neither creates nor reads the inbox, and `send-message`
+exits `6` when the inbox does not exist; files queued earlier stay until a
+`start` without `--no-disk` drains them.
 
 Text is cleaned to one line of UTF-8: CR, LF, TAB, U+0085, U+2028 and U+2029
 become spaces. Other controls, the Bidi_Control characters (U+061C, U+200E,
@@ -242,7 +245,8 @@ on Windows, they inherit filesystem permissions.
 Exit codes: `0` handed over or queued (stderr says when queued); `1` usage
 or I/O error; `2` no app or identity directory at the path; `3` inbox full;
 `4` text empty or too long; `5` the running `start` is local-only (no fleet
-server), with nothing queued. The inbox refuses new messages at 200 pending
+server), with nothing queued; `6` no inbox (`start` runs with `--no-disk`, or
+has not run yet). The inbox refuses new messages at 200 pending
 files or 1 MiB.
 
 The drain does not follow message symlinks. Entries with a message name

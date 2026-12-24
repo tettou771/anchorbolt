@@ -2,13 +2,13 @@
 # send-message smoke test (Linux): missing identities, live note/alert delivery,
 # badges and notifications, cleaned UTF-8 text through JSONL/API/MCP, stdin and
 # byte limits, message throttling and settlement, offline queue timestamps,
-# inbox capacity, and supervisor stop events outside the limit.
+# inbox capacity, supervisor stop events outside the limit, and --no-disk refusal.
 #
 #   scripts/dev/send-message-smoke.sh <path to anchorbolt binary>
 #
 # Needs python3, curl, jq, and server/bin/anchorbolt-server (or ANCHORBOLT_SERVER).
 # Everything lives under TMPDIR. Listeners bind 127.0.0.1; lib/ports.sh honors
-# SMOKE_PORT / SMOKE_MCP_PORT / SMOKE_HOOK_PORT and SMOKE_PORT_MIN/MAX.
+# SMOKE_PORT / SMOKE_MCP_PORT / SMOKE_HOOK_PORT / SMOKE_NODISK_PORT and SMOKE_PORT_MIN/MAX.
 # KEEP=1 preserves the temp directory and logs. Takes about two minutes.
 set -u
 set -o pipefail
@@ -32,7 +32,7 @@ done
 
 # shellcheck source=lib/ports.sh
 source "$SDIR/lib/ports.sh"
-pick_port PORT MCP_PORT HOOK_PORT
+pick_port PORT MCP_PORT HOOK_PORT NODISK_PORT
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-msgsmoke.XXXXXX") || exit 1
 T=$(cd "$T" && pwd)
@@ -42,7 +42,7 @@ mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$ANCHORBOLT_TEST_RD_ROOT"
 DATA=$T/data
 VLOG=$T/venue-logs
 URL=http://127.0.0.1:$PORT
-SERVE_PID= START_PID= HOOK_PID= INBOX=
+SERVE_PID= START_PID= HOOK_PID= NODISK_PID= INBOX= NODISK_DIR=
 FAILS=0
 RESULTS=()
 
@@ -74,21 +74,12 @@ elapsed() { [ "$SECONDS" -ge "$1" ]; }
 quiet_for() { await "$(($1 + 3))" elapsed "$((SECONDS + $1 + 1))"; }
 exited() { ! kill -0 "$1" 2>/dev/null; }
 
-cleanup() {
-    local pid app
-    for pid in "$START_PID" "$SERVE_PID" "$HOOK_PID"; do
-        [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null
-    done
-    for pid in "$START_PID" "$SERVE_PID" "$HOOK_PID"; do
-        if [ -n "$pid" ]; then
-            await 5 exited "$pid" || kill -KILL "$pid" 2>/dev/null
-            wait "$pid" 2>/dev/null || true
-        fi
-    done
+kill_app() {
+    local app
     # The app was launched by our supervisor. On a failed/hard stop, check
     # its command line before using its pidfile (never kill a recycled PID).
-    app=$(cat "$T/app.pid" 2>/dev/null) || app=
-    if [[ "$app" =~ ^[0-9]+$ ]] && python3 -I - "$app" "$T/app/smokeapp" <<'PY'
+    app=$(cat "$1" 2>/dev/null) || app=
+    if [[ "$app" =~ ^[0-9]+$ ]] && python3 -I - "$app" "$2" <<'PY'
 import pathlib, sys
 try:
     args = pathlib.Path('/proc', sys.argv[1], 'cmdline').read_bytes().split(b'\0')
@@ -99,6 +90,20 @@ PY
     then
         kill -KILL "$app" 2>/dev/null || true
     fi
+}
+cleanup() {
+    local pid
+    for pid in "$START_PID" "$NODISK_PID" "$SERVE_PID" "$HOOK_PID"; do
+        [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null
+    done
+    for pid in "$START_PID" "$NODISK_PID" "$SERVE_PID" "$HOOK_PID"; do
+        if [ -n "$pid" ]; then
+            await 5 exited "$pid" || kill -KILL "$pid" 2>/dev/null
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+    kill_app "$T/app.pid" "$T/app/smokeapp"
+    kill_app "$T/nodisk.pid" "$T/nodisk/smokeapp"
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
 trap cleanup EXIT
@@ -121,7 +126,8 @@ def logger():
         with open(logf, 'a') as f:
             f.write('line %d\n' % i)
         time.sleep(0.1)
-threading.Thread(target=logger, daemon=True).start()
+if logf:
+    threading.Thread(target=logger, daemon=True).start()
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def do_POST(self):
@@ -178,6 +184,12 @@ try:
             j = json.loads(p.read_text())
             if j.get('id') == 'smoke' and j.get('path') == str(root / 'app/smokeapp'):
                 matches.append(p.parent / 'inbox')
+        assert len(matches) == 1
+        print(matches[0])
+    elif mode == 'nodisk-identity':
+        # A local-only start creates the lock directory, but no token file.
+        matches = [p.parent for p in (root / 'xdg-state/anchorbolt').rglob('supervisor.lock')
+                   if p.read_text().strip() == args[0]]
         assert len(matches) == 1
         print(matches[0])
     elif mode == 'marker':
@@ -462,5 +474,27 @@ if await 15 regression_ready && ! notified 'hello note' && ! grep -Eq 'burst a[1
 else
     result FAIL '8. supervisor event regression or delayed unwanted notification'
 fi
+mkdir -p "$T/nodisk" || fatal '9. cannot create second app directory'
+cp "$T/app/smokeapp" "$T/nodisk/smokeapp" || fatal '9. cannot copy fake app'
+APP_PIDFILE="$T/nodisk.pid" "$BIN" start -p "$T/nodisk/smokeapp" \
+    --no-disk --no-server --watchdog-timeout 3 --port "$NODISK_PORT" > "$T/start-nodisk.log" 2>&1 &
+NODISK_PID=$!
+nodisk_ready() {
+    NODISK_DIR=$(probe nodisk-identity "$NODISK_PID" 2>/dev/null) &&
+        grep -Fq 'app launched (pid ' "$T/start-nodisk.log" && [ -s "$T/nodisk.pid" ]
+}
+await 20 nodisk_ready || fatal '9. no-disk supervisor did not launch app or create identity directory'
+"$BIN" send-message -p "$T/nodisk/smokeapp" "nodisk" > "$T/nodisk.out" 2> "$T/nodisk.err"; RC=$?
+if [ "$RC" -eq 6 ] && grep -Fq -- '--no-disk' "$T/nodisk.err" && [ ! -e "$NODISK_DIR/inbox" ]; then
+    result PASS '9. no-disk start: send-message exits 6, explains --no-disk, and creates no inbox'
+else
+    result FAIL "9. no-disk refusal or inbox side effects (exit $RC, expected 6)"
+fi
+kill -TERM "$NODISK_PID" 2>/dev/null || fatal '9. cannot stop no-disk supervisor'
+await 20 exited "$NODISK_PID" || fatal '9. no-disk supervisor did not stop'
+wait "$NODISK_PID"; RC=$?
+NODISK_PID=
+kill_app "$T/nodisk.pid" "$T/nodisk/smokeapp"
+[ "$RC" -eq 0 ] || fatal "9. no-disk supervisor exited $RC on SIGTERM"
 summary
 exit $?

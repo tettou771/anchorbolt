@@ -6127,10 +6127,10 @@ int choosePort(const StartOptions& opt) {
 // crashed supervisor never leaves a stale lock behind. Returns false only when
 // another live supervisor holds it; any other failure lets start go ahead.
 // `holder` gets the pid recorded by the supervisor that holds it (POSIX).
-bool lockSupervisor(const fs::path& lockFile, string& holder) {
+bool lockSupervisor(const fs::path& lockFile, string& holder, bool noDisk) {
     error_code ec;
     fs::create_directories(lockFile.parent_path(), ec);
-    if (!ec && !msginbox::create(lockFile.parent_path() / "inbox", ec))
+    if (!noDisk && !ec && !msginbox::create(lockFile.parent_path() / "inbox", ec))
         logWarning("anchorbolt") << "could not create send-message inbox: " << ec.message();
 #ifdef _WIN32
     // Not inheritable (no SECURITY_ATTRIBUTES), so the app never holds it.
@@ -6762,7 +6762,7 @@ int cmdStart(const vector<string>& args) {
     {
         string holder;
         fs::path lockFile = pairTokenFile(runPath).parent_path() / "supervisor.lock";
-        if (!lockSupervisor(lockFile, holder)) {
+        if (!lockSupervisor(lockFile, holder, opt.noDisk)) {
             cerr << "anchorbolt start: another anchorbolt start is already supervising "
                  << runPath.string() << (holder.empty() ? "" : " (pid " + holder + ")") << ".\n"
                  << "Stop that one first (Ctrl+C in its terminal; if autostart started it,\n"
@@ -7120,6 +7120,7 @@ int cmdStart(const vector<string>& args) {
     };
     auto lastInboxPoll = chrono::steady_clock::time_point{};
     auto pollInbox = [&]() {
+        if (opt.noDisk) return; // Leave even an existing inbox entirely untouched.
         auto now = chrono::steady_clock::now();
         if (now - lastInboxPoll < chrono::seconds(opt.pollSec())) return;
         lastInboxPoll = now;
