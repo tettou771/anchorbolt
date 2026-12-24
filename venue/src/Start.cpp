@@ -2285,9 +2285,11 @@ public:
     // goes with an empty body: the server refuses it, which settles it.
     vector<Rec> backlog(const records::RangeSet& done, size_t maxRecs) override {
         vector<pair<uint64_t, fs::path>> segs;
+        uint64_t next;   // a row at or past it was never handed out: damage
         {
             lock_guard<mutex> lock(mu_);
             for (auto& g : segs_) segs.push_back({g.first, dir_ / g.name});
+            next = nextSeq_;
         }
         BatchPacker pack(maxRecs);
         if (segs.empty()) return std::move(pack.out);
@@ -2323,7 +2325,7 @@ public:
                     Json j = Json::parse(carry.begin() + (ptrdiff_t)start,
                                          carry.begin() + (ptrdiff_t)nl, nullptr, false);
                     uint64_t seq = jsafe::u64(j, "seq");
-                    if (seq == 0 || seq > kMaxSeq || done.contains(seq)) continue;
+                    if (seq == 0 || seq >= next || done.contains(seq)) continue;
                     if (!cursorSet) {   // first record still owed: next scan starts here
                         cursorSet = true;
                         cursorFirst_ = segs[si].first;
@@ -2453,8 +2455,11 @@ private:
     static constexpr size_t  kReadChunk       = 256 * 1024;
     friend int ::cmdSpoolSelftest(const vector<string>&);
     static constexpr uint64_t kSeqBlock       = 1000;
-    // Far beyond real use; anything above this read from disk is damage.
+    // The hard limit for numbers this process hands out (2^61). A value read
+    // from disk above kPlausibleSeq (2^60) is damage, so nothing on disk can
+    // bring numbering near the limit: that takes ~1.15e18 more records.
     static constexpr uint64_t kMaxSeq         = uint64_t(1) << 61;
+    static constexpr uint64_t kPlausibleSeq   = uint64_t(1) << 60;
 
     struct Seg {
         uint64_t first = 0;
@@ -2646,7 +2651,7 @@ private:
             reverse(line.begin(), line.end());
             uint64_t s = jsafe::u64(Json::parse(line, nullptr, false), "seq");
             line.clear();
-            return s <= kMaxSeq ? s : 0;
+            return s <= kPlausibleSeq ? s : 0;
         };
         auto finish = [&](uint64_t s) -> optional<uint64_t> {
             if (s > 0 && s < g.first) return nullopt;
@@ -2692,9 +2697,9 @@ private:
             Json j = Json::parse(in, nullptr, false);
             id_ = jsafe::str(j, "id");
             acked = j.contains("acked") && j["acked"].is_number_unsigned() ? jsafe::u64(j, "acked") : 0;
-            if (acked > kMaxSeq) acked = 0;
+            if (acked > kPlausibleSeq) acked = 0;
             upgrade = !j.contains("reserved") || !j["reserved"].is_number_unsigned() ||
-                      jsafe::u64(j, "reserved") > kMaxSeq;
+                      jsafe::u64(j, "reserved") > kPlausibleSeq;
             reserved_ = upgrade ? 0 : j["reserved"].get<uint64_t>();
             written_ = reserved_;
         }
@@ -2713,7 +2718,7 @@ private:
                 try {
                     if (n.find_first_not_of("0123456789", 4) != n.size() - 6) continue;
                     uint64_t first = stoull(n.substr(4, n.size() - 10));
-                    if (first > 0 && first <= kMaxSeq) names[first] = n;
+                    if (first > 0 && first <= kPlausibleSeq) names[first] = n;
                 } catch (...) {}
             }
         }
@@ -2741,9 +2746,9 @@ private:
                 // a long time while numbering went on. If size is unknown,
                 // allow four full segments of headroom for numbering only.
                 uint64_t bytes = g.bytes >= 0 ? (uint64_t)g.bytes : kSegmentBytes * 4;
-                // Ignore bounds without room for the next reservation; keep the segment.
-                if (g.first + bytes < kMaxSeq - kSeqBlock)
-                    unreadableLast = max(unreadableLast, g.first + bytes);
+                // Capped at kPlausibleSeq (more is damage): numbering still
+                // starts past the segment's first seq, far below kMaxSeq.
+                unreadableLast = max(unreadableLast, min(g.first + bytes, kPlausibleSeq));
                 continue;
             }
             uint64_t last = *row;
@@ -2753,11 +2758,11 @@ private:
             // File mtime is the last intake time. A record's `at` can be
             // much older; after reopening, allow up to one more hour here.
         }
-        // The newest readable segment's first seq was handed out, unless it
-        // leaves no room for a reservation (a damaged name; the segment
-        // stays). An unreadable one counts through unreadableLast above.
+        // The newest readable segment's first seq was handed out (names past
+        // kPlausibleSeq were ignored). An unreadable one counts through
+        // unreadableLast above.
         uint64_t newestFirst = segs_.empty() || segs_.back().unreadable ? 1 : segs_.back().first;
-        uint64_t lower = max<uint64_t>(acked + 1, newestFirst < kMaxSeq - kSeqBlock ? newestFirst : 1);
+        uint64_t lower = max<uint64_t>(acked + 1, newestFirst);
         uint64_t strayFrom = lastRow == 0 ? lower : lastRow + 1;
         if (upgrade) reserved_ = min(kMaxSeq, max(lastRow + 1 + kSeqBlock, acked + 1));
         nextSeq_ = max({lastRow + 1, unreadableLast + 1, reserved_, lower});
@@ -8225,13 +8230,16 @@ int cmdSpoolSelftest(const vector<string>&) {
 #else
         bool canChmod = geteuid() != 0;
 #endif
-        for (const string& test : {"reserved", "acked", "row", "filename", "upgrade", "unreadable", "runtime"}) {
+        const uint64_t P = RecordSpool::kPlausibleSeq, M = RecordSpool::kMaxSeq;
+        for (const string& test : {"reserved", "acked", "row", "filename", "upgrade", "unreadable", "runtime"})
+        for (uint64_t v : {P + 1, M - 500, M}) {
+            if (test == "runtime" && v != M) continue;
             if (test == "unreadable" && !canChmod) {
                 ++skips;
                 cout << "SKIP j. unreadable segment near limit (requires POSIX non-root)" << endl;
                 continue;
             }
-            fs::path dir = root / ("limit-" + test);
+            fs::path dir = root / ("limit-" + test + "-" + to_string(v));
             {
                 RecordSpool spool(dir, 0, 0);
                 for (int i = 0; i < 4; ++i) add(spool);
@@ -8239,15 +8247,17 @@ int cmdSpoolSelftest(const vector<string>&) {
             }
             fs::path old = segments(dir).front(), image = dir / "spool" / "img-5.jpg";
             Json j = {{"id", "A"}, {"acked", 0}, {"reserved", 6}};
-            if (test == "reserved" || test == "acked") j[test] = RecordSpool::kMaxSeq + 500;
+            if (test == "reserved" || test == "acked") j[test] = v;
             if (test == "upgrade") j.erase("reserved");
             if (test == "row" || test == "upgrade")
-                fileutil::appendAll(old, Json{{"seq", RecordSpool::kMaxSeq + (test == "upgrade" ? 10 : 500)}}.dump() + "\n", false);
+                fileutil::appendAll(old, Json{{"seq", v}}.dump() + "\n", false);
             fs::path unreadable;
             if (test == "filename")
-                fileutil::writeAtomic(dir / "spool" / RecordSpool::segName(RecordSpool::kMaxSeq + 500), "");
+                fileutil::writeAtomic(dir / "spool" / RecordSpool::segName(v), "");
             if (test == "unreadable") {
-                unreadable = dir / "spool" / RecordSpool::segName(RecordSpool::kMaxSeq - 2000);
+                // A plausible name with a bound past P: numbering goes past
+                // its first, stays far from M, and segment order holds.
+                unreadable = dir / "spool" / RecordSpool::segName(P - 1000);
                 fileutil::writeAtomic(unreadable, string(1500, 'x'));
                 fs::permissions(unreadable, fs::perms::none);
             }
@@ -8274,14 +8284,16 @@ int cmdSpoolSelftest(const vector<string>&) {
                            to_string(RecordSpool::kMaxSeq) + "); new records are dropped, nothing stored is deleted; start a fresh log directory to reset") != string::npos);
             } else {
                 add(spool);
-                uint64_t expected = test == "reserved" || test == "upgrade" ? 1006 : 6;
+                uint64_t expected = test == "unreadable" ? P + 1 : test == "reserved" || test == "upgrade" ? 1006 : 6;
                 auto rows = spool.backlog(records::RangeSet{}, 10);
-                expect("j. damaged " + test + " continues real rows and never sends damaged seqs",
+                bool ordered = true;
+                for (size_t i = 1; i < spool.segs_.size(); ++i) ordered = ordered && spool.segs_[i - 1].first < spool.segs_[i].first;
+                expect("j. damaged " + test + " at " + to_string(v) + " continues real rows, is not exhausted, never sends damaged seqs",
                        spool.lastSeq() == expected && reserved(dir) == expected + 1000 && spool.savedAcked() == 0 &&
                        rows.size() == 6 && rows.front().seq == 1 && rows.back().seq == expected &&
-                       limitReports.size() == count);
+                       limitReports.size() == count && !spool.limitReached_ && ordered);
             }
-            expect("j. " + test + " keeps identity, every existing segment and its image",
+            expect("j. " + test + " at " + to_string(v) + " keeps identity, every existing segment and its image",
                    spool.id() == "A" && all_of(before.begin(), before.end(), [](const auto& p) { return fs::exists(p); }) &&
                    fs::exists(image) && fs::file_size(image) == jpg.size());
             if (!unreadable.empty()) fs::permissions(unreadable, fs::perms::owner_all);

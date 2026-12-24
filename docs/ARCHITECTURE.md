@@ -174,10 +174,11 @@ Damaged metadata is recovered in place. Unparseable `spool.json` or a
 missing id gives retained rows a new identity and continues numbering from
 them. A missing, non-unsigned, or too-large `reserved` keeps the
 identity but uses `lastRow + 1 + 1000`, never below a valid `acked + 1`.
-Invalid `acked` is zero. Values above the limit (`2^61`) read from disk
-are treated as damaged. If numbering ever reached the limit (not reachable
-in practice), new records would be dropped and reported; nothing stored
-is deleted.
+Invalid `acked` is zero. Any seq value above `2^60` read from disk is
+treated as damaged, so nothing on disk can bring numbering near the hard
+limit (`2^61`); only about 1.15e18 more records could. If numbering ever
+reached it, new records would be dropped and reported; nothing stored is
+deleted.
 
 **Live first.** Sending runs on its own thread. Before each request it
 looks for records of the last ten minutes the server does not hold yet and
