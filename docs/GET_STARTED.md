@@ -185,9 +185,30 @@ on the dashboard and sign in once: the “not a member” page shows your subjec
 (`sub`). Bind it to an existing operator on the server:
 
 ```bash
-anchorbolt-server token operator bind-oidc <name> \
-    --issuer https://accounts.google.com --subject <sub>
+anchorbolt-server token operator bind-oidc NAME \
+    --issuer 'https://accounts.google.com' --subject '<sub>'
 ```
+
+An existing different binding requires `--replace`; binding the identical pair
+again succeeds without ending sessions. Unbinding or replacing a binding ends
+all dashboard sessions for that operator and prints the count. To remove a
+person, run `anchorbolt-server token operator unbind-oidc NAME` (or
+`anchorbolt-server token operator revoke NAME` to remove the operator).
+An administrator should take the issuer and subject from the server log line
+(`[oidc] not a member: ...`), rather than from a screenshot someone sends.
+
+Trust covers the issuer host's certificate and the token endpoint host's
+certificate (one host with `--oidc-same-origin`); discovery is cached for one
+hour. With `--oidc-ca-file`, only that CA bundle is trusted. The 5 s connection
+and total timeouts start when the transfer starts; name resolution may take
+longer on some systems. Hosted-style deployments should always pass
+`--oidc-same-origin` and never `--oidc-ca-file`.
+
+Startup logs `[oidc] enabled: issuer=<issuer> same-origin=on|off ca=<system|file path>`.
+An unreadable `--oidc-ca-file` refuses startup with `cannot read --oidc-ca-file`;
+on POSIX, a CA file writable by group or others produces a warning. Secret
+files readable or writable by group or others also produce a warning.
+Keep unneeded TLS-related variables out of serve's environment.
 
 Sign in again to use that operator's role and scope. Google requires HTTPS
 redirect URIs for this setup; a plain-HTTP LAN server keeps using operator

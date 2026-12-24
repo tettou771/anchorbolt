@@ -321,11 +321,11 @@ OIDC を使うと、オペレータートークンを配る代わりに、既存
 | `--oidc-client-id <id>` | 登録済みの client id。表示可能な ASCII で1〜255 byte。 |
 | `--oidc-client-secret-file <path>` | client secret のファイル。前後の空白を除いて1〜1024 byte。代わりに環境変数 `ANCHORBOLT_OIDC_CLIENT_SECRET` も使えます。secret の値を直接渡すコマンドラインオプションはありません。 |
 | `--oidc-ca-file <pem>` | システムの trust store の代わりに使う CA bundle。証明書チェーンとホスト名の検証は有効なままです。 |
-| `--oidc-same-origin` | authorization endpoint と token endpoint の scheme、host、port も issuer と一致させます。Google のように別のホストを使う provider があるため、デフォルトは無効です。 |
+| `--oidc-same-origin` | authorization endpoint と token endpoint の scheme、host、port も issuer と一致させます。discovery に `S256` の対応が明記されていることも要求します。Google のように別のホストを使う provider があるため、デフォルトは無効です。 |
 
 issuer の上限は `serve` と `bind-oidc` のどちらも2048 byte です。
 
-OIDC のオプションも secret の環境変数もなければ、OIDC は無効です。有効にするには issuer と client id の両方、client secret、`https://` の `--public-url` が必要です。識別子の片方や secret がない、issuer が HTTP、public URL が HTTP または未指定、といった場合は終了ステータス1で起動を拒否します。localhost でも HTTPS の public URL が必要です。secret のファイルと環境変数を両方指定した場合も起動しません。POSIX ではファイルが group や others から読めると警告します。serve の実行ユーザーだけが読めるファイル（0600）にしてください。secret はログに残しません。
+OIDC のオプションも secret の環境変数もなければ、OIDC は無効です。有効にするには issuer と client id の両方、client secret、`https://` の `--public-url` が必要です。識別子の片方や secret がない、issuer が HTTP、public URL が HTTP または未指定、といった場合は終了ステータス1で起動を拒否します。localhost でも HTTPS の public URL が必要です。secret のファイルと環境変数を両方指定した場合も起動しません。POSIX では secret のファイルが group や others から読み書きのいずれかをできると警告します。serve の実行ユーザーだけが読めるファイル（0600）にしてください。secret はログに残しません。
 
 | ルート | 用途 |
 |---|---|
@@ -335,11 +335,17 @@ OIDC のオプションも secret の環境変数もなければ、OIDC は無�
 
 OIDC が無効なら、`/auth/oidc/*` の両ルートは404です。provider に登録する callback は `<public-url>/auth/oidc/callback` です（public URL の末尾の `/` は除きます）。ログイン開始時に32 byte の乱数を作り、それから state、nonce、PKCE S256 の verifier を導出します。`__Host-aboidc` に乱数と戻り先を入れ、`HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600` を付けます。Domain は付けません。戻り先はローカルなパスだけです。1〜512 byte の表示可能な ASCII で、先頭は `/`、2文字目は `/` 以外、空白とバックスラッシュは不可です。それ以外は `/` にします。
 
-authorization code はブラウザー経由で戻ります。callback では正確な名前の state cookie と state の一致を確かめてから、code と PKCE verifier を token endpoint に直接送ります。client 認証は `client_secret_basic`、discovery がそれを含まず対応する代替として `client_secret_post` を示す場合は後者を使います。使う ID token は token response のものだけで、callback URL 内の token は無視します。callback の重複パラメーターや、欠落・重複・不正な state cookie は拒否します。両ルートとも `Sec-Fetch-Dest` があって `document` 以外なら拒否します。レスポンスには `Cache-Control: no-store` と `Referrer-Policy: no-referrer` を付け、callback はどの結果でも state cookie を消します。
+authorization code はブラウザー経由で戻ります。callback では正確な名前の state cookie と state の一致を確かめてから、code と PKCE verifier を token endpoint に直接送ります。client 認証は `client_secret_basic`、discovery がそれを含まず対応する代替として `client_secret_post` を示す場合は後者を使います。使う ID token は token response のものだけで、callback URL 内の token は無視します。callback の重複パラメーターや、欠落・重複・不正な state cookie は拒否します。両ルートとも `Sec-Fetch-Dest` があって `document` 以外なら拒否します。レスポンスには `Cache-Control: no-store` と `Referrer-Policy: no-referrer` を付け、prefetch 以外の callback はどの結果でも state cookie を消します。両ルートは `Sec-Purpose` または `Purpose` に `prefetch` を含むリクエストを403で拒否し、state cookie を変更しません。ログイン開始時の state cookie は discovery に成功した302レスポンスだけで設定します。OIDC のページの CSP は `default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'` です。
 
 discovery の issuer は設定値と完全一致し、authorization endpoint と token endpoint は HTTPS URL でなければなりません。外向きのリクエストではリダイレクトを追わず、proxy も使いません。TLS はシステムの trust store または `--oidc-ca-file` で証明書チェーンとホスト名の両方を検証し、検証を切るスイッチはありません。起動時にバックグラウンドで discovery を取得し、成功は1時間キャッシュ、失敗後の再試行は最短10秒おきです。失敗しても serve は動き続けますが、サインインは通しません。discovery と token exchange を合わせた外向きリクエストは同時に4件までで、それを超えたサインインには503（`busy`）を返します。
 
+信頼するのは issuer のホストの証明書と token endpoint のホストの証明書です（`--oidc-same-origin` なら1ホスト）。discovery は1時間キャッシュします。`--oidc-ca-file` を指定すると、その CA bundle だけを信頼します。接続と全体の5秒のタイムアウトは転送開始時から数えます。システムによっては名前解決にそれ以上かかる場合があります。ホスティング型の構成では、常に `--oidc-same-origin` を指定し、`--oidc-ca-file` は指定しないでください。
+
+起動時に `[oidc] enabled: issuer=<issuer> same-origin=on|off ca=<system|file path>` を記録します。`--oidc-ca-file` を読めない場合は `cannot read --oidc-ca-file` で起動を拒否し、POSIX では group や others が書き込める場合に警告します。secret のファイルも group や others が読み書きのいずれかをできる場合に警告します。serve の環境には不要な TLS 関連の環境変数を残さないでください。
+
 callback と token endpoint のエラーは、標準の OAuth/OIDC エラーコードだけをログに残します。
+
+token endpoint の200レスポンスは、`Content-Type` が大文字小文字を区別せず `application/json` で始まる必要があります。
 
 ID token は3つの base64url 部分からなり、合計16 KiB 以下で、header と payload は重複メンバーのない JSON object である必要があります。header の `alg` は登録済みの JWS アルゴリズム名（大文字小文字を区別）で、`crit` は禁止です。claim は次を確かめます。
 
@@ -353,13 +359,15 @@ ID token は3つの base64url 部分からなり、合計16 KiB 以下で、head
 既存のオペレーターを、完全一致の `(issuer, subject)` ペアに結び付けます。
 
 ```bash
-anchorbolt-server token operator bind-oidc alice \
-    --issuer https://accounts.google.com --subject <sub> --data ./anchorbolt-data
+anchorbolt-server token operator bind-oidc NAME \
+    --issuer 'https://accounts.google.com' --subject '<sub>' --data ./anchorbolt-data
 ```
 
-`config/operators.json` の任意メンバー `oidc: {iss, sub}` に記録されます。同じペアを持てるオペレーターは1人だけで、同じオペレーターへの再設定は前のペアを置き換えます。`token operator unbind-oidc alice` で解除できます。`token renew` では保持し、オペレーターの再作成や revoke では削除します。`token list` と管理者用の operators JSON にも表示します。台帳を読めない場合はメンバーとして認めません。
+`config/operators.json` の任意メンバー `oidc: {iss, sub}` に記録されます。同じペアを持てるオペレーターは1人だけで、別のペアへの変更は `--replace` を付けた場合だけ行います。`token operator unbind-oidc alice` で解除できます。`token renew` では保持し、オペレーターの再作成や revoke では削除します。`token list` と管理者用の operators JSON にも表示します。台帳を読めない場合はメンバーとして認めません。
 
-未登録の identity には403のページ “This account is not a member of this server” を返し、エスケープした issuer、subject、管理者が使う登録コマンドを表示します。登録済みならオペレータートークンでのログインと同じ30日間の `__Host-abtoken=os-...` セッションを発行し、保存したローカルな戻り先へリダイレクトします。venue の通信や、その後のダッシュボードのリクエストが provider に依存することはありません。`scripts/dev/oidc-smoke.sh` がローカルの fake issuer とテスト用の private CA でこのフローと拒否ケースを確かめます。
+別のペアに変更するには `--replace` が必要です。同じペアの再設定は成功し、セッションは終了しません。紐付けの解除や置き換えでは、そのオペレーターのダッシュボードの全セッションを終了し、件数を表示します。人を外すときは `anchorbolt-server token operator unbind-oidc NAME`（オペレーター自体を削除するなら `anchorbolt-server token operator revoke NAME`）を実行してください。管理者は、送られてきたスクリーンショットではなく、サーバーログの行（`[oidc] not a member: ...`）から issuer と subject を取得してください。
+
+未登録の identity には403のページ “This account is not a member of this server” を返し、エスケープした issuer、subject、管理者が使う登録コマンドを表示します。登録済みならオペレータートークンでのログインと同じ30日間の `__Host-abtoken=os-...` セッションを発行し、保存したローカルな戻り先へリダイレクトします。`state/sessions.json` に `via: "oidc"`、`iss`、`sub` と、ID token にあれば `authTime` を保存します（記録のみ）。再サインイン時に提示された既存の `os-` セッションはサーバー側で終了します。venue の通信や、その後のダッシュボードのリクエストが provider に依存することはありません。`scripts/dev/oidc-smoke.sh` がローカルの fake issuer とテスト用の private CA でこのフローと拒否ケースを確かめます。
 
 ---
 

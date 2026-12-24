@@ -115,7 +115,8 @@ bool validateClaims(const Json& header, const Json& payload, const Config& confi
     if (payload.contains("auth_time") &&
         (!jwtclaims::integerClaim(payload, "auth_time", authTime) || authTime <= 0 ||
          (now <= INT64_MAX - 60 && authTime > now + 60))) return fail(reason, "bad auth_time");
-    out = {config.issuer, move(sub)};
+    out = {config.issuer, move(sub), nullopt};
+    if (payload.contains("auth_time")) out.authTime = authTime;
     reason.clear();
     return true;
 }
@@ -171,6 +172,11 @@ Result tokenResponse(const httpsfetch::Response& response, const Config& config,
             reason += " " + error;
         return refused(502, reason);
     }
+    string contentType = response.contentType;
+    transform(contentType.begin(), contentType.end(), contentType.begin(), [](unsigned char c) {
+        return c >= 'A' && c <= 'Z' ? char(c + ('a' - 'A')) : char(c);
+    });
+    if (contentType.rfind("application/json", 0) != 0) return refused(502, "bad token response");
     string idToken;
     Result result;
     if (!parseTokenResponse(response.body, idToken, reason) ||
@@ -222,8 +228,8 @@ bool validateOptions(Config& config, const optional<string>& secretFile, bool an
         secret.assign(bytes.data(), count);
 #ifndef _WIN32
         struct stat st{};
-        if (stat(secretFile->c_str(), &st) == 0 && (st.st_mode & (S_IRGRP | S_IROTH)))
-            warning = "--oidc-client-secret-file is readable by group or others";
+        if (stat(secretFile->c_str(), &st) == 0 && (st.st_mode & (S_IRGRP | S_IROTH | S_IWGRP | S_IWOTH)))
+            warning = "--oidc-client-secret-file is readable or writable by group or others";
 #endif
     } else {
         secret = secretEnv;
@@ -233,6 +239,20 @@ bool validateOptions(Config& config, const optional<string>& secretFile, bool an
     else secret = secret.substr(first, secret.find_last_not_of(" \t\r\n\f\v") - first + 1);
     if (secret.empty() || secret.size() > 1024)
         return fail(reason, "OIDC client secret must be 1..1024 bytes after trimming");
+    if (!config.caFile.empty()) {
+        ifstream file(config.caFile, ios::binary);
+        if (!file) return fail(reason, "cannot read --oidc-ca-file");
+        array<char, 4096> bytes{};
+        while (file.read(bytes.data(), bytes.size())) {}
+        if (file.bad() || !file.eof()) return fail(reason, "cannot read --oidc-ca-file");
+#ifndef _WIN32
+        struct stat st{};
+        if (stat(config.caFile.c_str(), &st) == 0 && (st.st_mode & (S_IWGRP | S_IWOTH))) {
+            if (!warning.empty()) warning += "\n";
+            warning += "--oidc-ca-file is writable by group or others";
+        }
+#endif
+    }
     config.clientSecret = move(secret);
     enabled = true;
     return true;
@@ -245,6 +265,14 @@ Derived derive(const array<uint8_t, 32>& r) {
     d.verifier = hmac(r, "anchorbolt oidc pkce");
     d.challenge = encode(digest(d.verifier));
     return d;
+}
+
+bool isPrefetch(const string& purpose) {
+    string lower = purpose;
+    transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+        return c >= 'A' && c <= 'Z' ? char(c + ('a' - 'A')) : char(c);
+    });
+    return lower.find("prefetch") != string::npos;
 }
 
 bool safeReturnPath(const string& path) {
@@ -290,7 +318,8 @@ bool validateDiscovery(const string& body, const Config& config, Discovery& out,
     }
     if (j.contains("response_types_supported") && !contains(j, "response_types_supported", "code"))
         return fail(reason, "discovery does not support code");
-    if (j.contains("code_challenge_methods_supported") && !contains(j, "code_challenge_methods_supported", "S256"))
+    if ((config.sameOrigin || j.contains("code_challenge_methods_supported")) &&
+        !contains(j, "code_challenge_methods_supported", "S256"))
         return fail(reason, "discovery does not support S256");
     if (j.contains("token_endpoint_auth_methods_supported")) {
         d.basicAuth = contains(j, "token_endpoint_auth_methods_supported", "client_secret_basic");
@@ -411,12 +440,8 @@ Result Client::beginLogin(const string& returnPath) {
     Discovery d;
     string reason;
     Result result;
+    if (!discovery(d, reason)) return discoveryFailure(reason);
     result.cookie = encodeCookie(r, returnPath);
-    if (!discovery(d, reason)) {
-        auto error = discoveryFailure(reason);
-        error.cookie = move(result.cookie);
-        return error;
-    }
     result.location = authorizationUrl(config_, d, derive(r));
     return result;
 }
@@ -496,6 +521,10 @@ int cmdSelftest(const vector<string>& args) {
         check("constant comparison", constantEqual(d.state, d.state) && !constantEqual(d.state, d.nonce) &&
                                      !constantEqual(d.state, "") && !constantEqual(d.state, d.state + "x"));
 
+        check("prefetch purpose", isPrefetch("prefetch") && isPrefetch("prefetch;prerender") && isPrefetch("PREFETCH"));
+        check("ordinary purpose", !isPrefetch("") && !isPrefetch("navigate"));
+        check("discovery failure has no state cookie", discoveryFailure("unavailable").cookie.empty());
+
         for (const string& path : {string("/"), string("/settings?x=1"), "/" + string(511, 'a')})
             check("safe path " + to_string(path.size()), safeReturnPath(path));
         for (const string& path : {string("//a"), string("/\\a"), string("https://a"), string("a"),
@@ -531,6 +560,12 @@ int cmdSelftest(const vector<string>& args) {
             bool ok = validateDiscovery(j.dump(), config, discoveryOut, reason);
             check(name, expected.empty() ? ok : !ok && reason == expected);
         };
+        config.sameOrigin = true;
+        auto noS256 = discoveryJson;
+        noS256.erase("code_challenge_methods_supported");
+        discoveryTest("same-origin requires explicit S256", noS256, "discovery does not support S256");
+        discoveryTest("same-origin supports S256", discoveryJson, "");
+        config.sameOrigin = false;
         discoveryTest("discovery valid", discoveryJson, "");
         check("default basic auth", discoveryOut.basicAuth && !discoveryOut.postAuth);
         for (const char* key : {"issuer", "authorization_endpoint", "token_endpoint"}) {
@@ -590,6 +625,7 @@ int cmdSelftest(const vector<string>& args) {
         };
         tokenTest("valid ID token", header, payload, "");
         check("claims returned", claims.iss == config.issuer && claims.sub == "user-1");
+        check("auth_time returned", claims.authTime == now);
         const vector<pair<string, string>> required = {{"iss", "iss mismatch"}, {"aud", "aud mismatch"},
             {"sub", "bad sub"}, {"exp", "token expired"}, {"iat", "iat out of range"}, {"nonce", "nonce mismatch"}};
         for (const auto& [key, expected] : required) {
@@ -641,6 +677,7 @@ int cmdSelftest(const vector<string>& args) {
             }
         }
         p = payload; p.erase("auth_time"); tokenTest("optional auth_time", header, p, "");
+        check("absent auth_time clears previous value", !claims.authTime);
         for (int64_t value : {int64_t(-1), int64_t(0), int64_t(1), now + 60, now + 61}) {
             p = payload; p["auth_time"] = value;
             tokenTest("auth_time " + to_string(value), header, p, value <= 0 || value > now + 60 ? "bad auth_time" : "");
@@ -678,6 +715,19 @@ int cmdSelftest(const vector<string>& args) {
         Clock clock = [&] { ++clockReads; return currentTime; };
         httpsfetch::Response response;
         response.ok = true; response.status = 200;
+        response.body = Json({{"id_token", goodToken}}).dump();
+        for (const string& type : {string(), string("text/html"), string("text/plain; application/json")}) {
+            response.contentType = type;
+            check("token response requires JSON content type", tokenResponse(response, config, d.nonce, clock).logReason ==
+                  "login refused: bad token response");
+        }
+        check("bad content type does not read clock", clockReads == 0);
+        for (const char* type : {"application/json", "Application/JSON; charset=utf-8"}) {
+            response.contentType = type;
+            check("JSON content type case and parameters", tokenResponse(response, config, d.nonce, clock).status == 302);
+        }
+        response.contentType = "application/json";
+        clockReads = 0;
         p = payload; p["exp"] = now - 59; p["iat"] = now - 100;
         response.body = Json({{"id_token", pack(header, p)}}).dump();
         check("token valid before exchange delay", tokenResponse(response, config, d.nonce, clock).status == 302);
@@ -791,11 +841,65 @@ int cmdSelftest(const vector<string>& args) {
             c = config; c.issuer += "/" + string(size - c.issuer.size() - 1, 'a');
             optionTest("issuer length " + to_string(size), c, true, "secret",
                        size > 2048 ? "--oidc-issuer must be an https URL of at most 2048 bytes" : "");
-            check("bind issuer length " + to_string(size), token::bindOperatorOidc(dataDir, "alice", c.issuer, "user-1") ==
+            check("bind issuer length " + to_string(size), token::bindOperatorOidc(dataDir, "alice", c.issuer, "user-1", true) ==
                   (size > 2048 ? Stored::Failed : Stored::Ok));
             if (size <= 2048)
                 check("resolve long issuer", bool(token::operatorByOidc(dataDir, c.issuer, "user-1")));
         }
+        for (const char* issuer : {"https://issuer.example?q=1", "https://issuer.example#f",
+                "https://user@issuer.example", "https://issuer.example:bad", "https://[1:::2]", "https://"})
+            check("bind rejects invalid issuer", token::bindOperatorOidc(dataDir, "alice", issuer, "user-1", true) == Stored::Failed);
+        check("bind original identity", token::bindOperatorOidc(dataDir, "alice", config.issuer, "user-1", true) == Stored::Ok);
+        string oldSession = token::mintSession(dataDir, "alice");
+        check("different binding requires replace", token::bindOperatorOidc(dataDir, "alice", config.issuer, "user-2") == Stored::Failed &&
+              bool(token::operatorByOidc(dataDir, config.issuer, "user-1")) && bool(token::verifyOperator(dataDir, oldSession)));
+        check("identical binding keeps sessions", token::bindOperatorOidc(dataDir, "alice", config.issuer, "user-1") == Stored::Ok &&
+              bool(token::verifyOperator(dataDir, oldSession)));
+        check("replacement ends sessions", token::bindOperatorOidc(dataDir, "alice", config.issuer, "user-2", true) == Stored::Ok &&
+              !token::verifyOperator(dataDir, oldSession));
+        check("create second operator", !token::mintOperator(dataDir, "bob", "viewer", {}).empty());
+        check("replace cannot take another operator pair", token::bindOperatorOidc(dataDir, "bob", config.issuer, "user-2", true) == Stored::Failed);
+        string bobSession = token::mintSession(dataDir, "bob");
+        token::OidcSession origin{config.issuer, "user-2", now};
+        string withTime = token::mintSession(dataDir, "alice", &origin);
+        origin.authTime.reset();
+        string withoutTime = token::mintSession(dataDir, "alice", &origin);
+        Json sessions;
+        { ifstream file(temp.path / "sessions.json"); file >> sessions; }
+        const auto& entry = sessions.at(sha::sha256Hex(withTime));
+        check("OIDC session metadata stored", entry.at("via") == "oidc" && entry.at("iss") == config.issuer &&
+              entry.at("sub") == "user-2" && entry.at("authTime") == now);
+        check("OIDC session omits absent authTime", !sessions.at(sha::sha256Hex(withoutTime)).contains("authTime"));
+        check("other sessions have no OIDC metadata", !sessions.at(sha::sha256Hex(bobSession)).contains("via"));
+        check("session revocation count and isolation", token::revokeSessionsOf(dataDir, "alice") == 2 &&
+              !token::verifyOperator(dataDir, withTime) && !token::verifyOperator(dataDir, withoutTime) &&
+              bool(token::verifyOperator(dataDir, bobSession)));
+        oldSession = token::mintSession(dataDir, "alice");
+        check("unbind ends sessions", token::unbindOperatorOidc(dataDir, "alice") == Stored::Ok &&
+              !token::verifyOperator(dataDir, oldSession));
+        oldSession = token::mintSession(dataDir, "alice");
+        check("unbound no-op keeps sessions", token::unbindOperatorOidc(dataDir, "alice") == Stored::Ok &&
+              bool(token::verifyOperator(dataDir, oldSession)));
+        check("no matching sessions returns zero", token::revokeSessionsOf(dataDir, "nobody") == 0);
+        c = config; c.caFile = (temp.path / "missing.pem").string();
+        optionTest("missing CA file refused", c, true, "secret", "cannot read --oidc-ca-file");
+        c.caFile = temp.path.string();
+        optionTest("unreadable CA file refused", c, true, "secret", "cannot read --oidc-ca-file");
+        auto caPath = temp.path / "ca.pem";
+        { ofstream file(caPath); file << "test CA readability"; }
+        c.caFile = caPath.string();
+        optionTest("readable CA file accepted", c, true, "secret", "");
+#ifndef _WIN32
+        chmod(caPath.c_str(), 0660);
+        check("writable CA warning", validateOptions(c, nullopt, true, "secret", enabled, reason, warning) &&
+              warning == "--oidc-ca-file is writable by group or others");
+        auto secretPath = temp.path / "secret";
+        { ofstream file(secretPath); file << "secret"; }
+        chmod(secretPath.c_str(), 0620);
+        c = config;
+        check("writable secret warning", validateOptions(c, secretPath.string(), true, nullptr, enabled, reason, warning) &&
+              warning == "--oidc-client-secret-file is readable or writable by group or others");
+#endif
         c = config; c.issuer = "http://issuer.example/" + string(2048, 'a');
         optionTest("long http issuer keeps scheme error", c, true, "secret", "--oidc-issuer must be an https URL");
         for (const char* host : {"::", "1::", "::1", "1:2:3:4:5:6:7:8", "::ffff:192.0.2.1", "1:2:3:4:5:6:192.0.2.1"}) {

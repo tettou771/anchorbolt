@@ -41,7 +41,11 @@ bool validateDiscovery(const std::string& body, const Config& config,
                        Discovery& out, std::string& reason);
 std::string authorizationUrl(const Config& config, const Discovery& discovery,
                              const Derived& derived);
-struct Claims { std::string iss, sub; };
+struct Claims {
+    std::string iss, sub;
+    std::optional<int64_t> authTime;
+};
+bool isPrefetch(const std::string& purpose);
 bool parseTokenResponse(const std::string& body, std::string& idToken, std::string& reason);
 // Only for an ID token received directly from the verified-TLS token endpoint.
 bool validateIdToken(const std::string& idToken, const Config& config,

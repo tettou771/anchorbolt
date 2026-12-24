@@ -2663,7 +2663,13 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
             if (a == "--oidc-issuer") opt.oidcConfig.issuer = *v;
             else if (a == "--oidc-client-id") opt.oidcConfig.clientId = *v;
             else if (a == "--oidc-client-secret-file") opt.oidcSecretFile = *v;
-            else opt.oidcConfig.caFile = *v;
+            else {
+                if (v->empty()) {
+                    cerr << "anchorbolt-server serve: cannot read --oidc-ca-file" << endl;
+                    return false;
+                }
+                opt.oidcConfig.caFile = *v;
+            }
         }
         else if (a == "--oidc-same-origin") {
             opt.oidcOption = true;
@@ -2739,12 +2745,17 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
         cerr << "anchorbolt-server serve: " << reason << endl;
         return false;
     }
-    if (!warning.empty()) logWarning("oidc") << warning;
+    istringstream warnings(warning);
+    for (string line; getline(warnings, line);) logWarning("oidc") << line;
     if (opt.publicUrlOption && !oauth::normalizePublicUrl(opt.publicUrl, &reason)) {
         cerr << "anchorbolt-server serve: --public-url " << reason << ", got '" << opt.publicUrl << "'" << endl;
         return false;
     }
     opt.oidcConfig.publicUrl = opt.publicUrl;
+    if (opt.oidcEnabled)
+        logNotice("oidc") << "enabled: issuer=" << opt.oidcConfig.issuer
+                          << " same-origin=" << (opt.oidcConfig.sameOrigin ? "on" : "off")
+                          << " ca=" << (opt.oidcConfig.caFile.empty() ? "system" : token::exactText(opt.oidcConfig.caFile));
     opt.retention = limits::resolve(opt.retention);
     return true;
 }
@@ -2773,7 +2784,7 @@ void oidcPage(httplib::Response& res, int status, const string& text) {
         }
     }
     res.status = status;
-    res.set_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'");
+    res.set_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
     res.set_content("<!doctype html><meta charset=\"utf-8\"><title>Sign in</title>"
                     "<pre style=\"white-space:pre-wrap\">" + escaped + "</pre>", "text/html; charset=utf-8");
 }
@@ -2784,7 +2795,19 @@ string oidcShellArg(const string& value) {
     return out + "'";
 }
 
+bool oidcPrefetch(const httplib::Request& req) {
+    for (const char* name : {"Sec-Purpose", "Purpose"})
+        for (size_t i = 0; i < req.get_header_value_count(name); ++i)
+            if (oidc::isPrefetch(req.get_header_value(name, "", i))) return true;
+    return false;
+}
+
 bool oidcDocument(const httplib::Request& req, httplib::Response& res) {
+    if (oidcPrefetch(req)) {
+        logWarning("oidc") << "login refused: prefetch request";
+        oidcPage(res, 403, "Sign-in needs a document request");
+        return false;
+    }
     if (!req.has_header("Sec-Fetch-Dest") || req.get_header_value("Sec-Fetch-Dest") == "document") return true;
     logWarning("oidc") << "login refused: not a document request";
     oidcPage(res, 403, "Sign-in needs a document request");
@@ -4014,8 +4037,8 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // Each refused name is logged once, for the first kMaxRefusedHosts names.
     svr.set_pre_routing_handler([dataDir, names = hostcheck::ownNames(hostcheck::machineName(), opt.publicUrl)](
                                     const httplib::Request& req, httplib::Response& res) {
-        // Even an early Host refusal expires callback state and stays private.
-        if (req.path == "/auth/oidc/callback") oidcHeaders(res, true);
+        // Even early Host refusals stay private; speculative loads keep state.
+        if (req.path == "/auth/oidc/callback") oidcHeaders(res, !oidcPrefetch(req));
         else if (req.path == "/auth/oidc/login") oidcHeaders(res, false);
         if (req.path.rfind(proto::kPrefix, 0) == 0) return httplib::Server::HandlerResponse::Unhandled;
         string host = req.get_header_value("Host");
@@ -4069,22 +4092,33 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             oidcPage(res, result.status, result.page);
             return;
         }
+        RegistryLock operatorLock(token::operatorsGate(), token::operatorsLockPath(dataDir.string()));
+        if (operatorLock.state() != Stored::Ok) {
+            logWarning("oidc") << "login refused: operator registry unavailable";
+            oidcPage(res, 503, "Sign-in failed, start again");
+            return;
+        }
         auto op = token::operatorByOidc(dataDir.string(), result.claims.iss, result.claims.sub);
         if (!op) {
             logWarning("oidc") << "not a member: iss=" << token::exactText(result.claims.iss)
                                << " sub=" << token::exactText(result.claims.sub);
             oidcPage(res, 403, "This account is not a member of this server\n\nIssuer: " + result.claims.iss +
                      "\nSubject: " + result.claims.sub +
-                     "\n\nanchorbolt-server token operator bind-oidc <name> --issuer " +
-                     oidcShellArg(result.claims.iss) + " --subject " + oidcShellArg(result.claims.sub));
+                     "\n\nanchorbolt-server token operator bind-oidc NAME --issuer " +
+                     oidcShellArg(result.claims.iss) + " --subject " + oidcShellArg(result.claims.sub) +
+                     "\n\nAn administrator should take the issuer and subject from the server log line "
+                     "([oidc] not a member: ...), rather than from a screenshot someone sends.");
             return;
         }
-        string session = token::mintSession(dataDir.string(), op->name);
+        token::OidcSession origin{result.claims.iss, result.claims.sub, result.claims.authTime};
+        string session = token::mintSession(dataDir.string(), op->name, &origin);
         if (session.empty()) {
             logWarning("oidc") << "login refused: could not mint session";
             oidcPage(res, 500, "Could not mint session");
             return;
         }
+        string oldSession = httpauth::cookieValue(req, g_cookieNames.session);
+        if (oldSession.rfind("os-", 0) == 0) token::revokeSession(dataDir.string(), oldSession);
         res.set_header("Set-Cookie", g_cookieNames.session + "=" + session + cookieFlags(req) + "; Max-Age=2592000");
         expirePlainCookies(req, res, dataDir);
         res.set_redirect(oidc::safeReturnPath(result.returnPath) ? result.returnPath : "/", 302);

@@ -20,14 +20,14 @@ for t in python3 curl jq openssl; do
 done
 DEV=$(cd "$(dirname "$0")" && pwd)
 source "$DEV/lib/ports.sh"
-pick_port PORT IPORT
+pick_port PORT IPORT TPORT PPORT
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-oidc.XXXXXX") || exit 2
 T=$(cd "$T" && pwd)
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home TMPDIR=$T/tmp
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$TMPDIR"
 # A caller's credentials must neither enable OIDC-off nor affect file tests.
-unset ANCHORBOLT_OIDC_CLIENT_SECRET SERVE_ERR
+unset ANCHORBOLT_OIDC_CLIENT_SECRET SERVE_ERR SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE
 DATA=$T/data
 URL=http://127.0.0.1:$PORT
 ISSUER=https://localhost:$IPORT
@@ -35,6 +35,10 @@ PUBLIC=https://ops.example.test
 REDIRECT=$PUBLIC/auth/oidc/callback
 SERVE_PID=
 ISSUER_PID=
+TOKEN_ISSUER_PID=
+SERVE_ENV=()
+SYSTEM_TRUST=0
+SAME_ORIGIN=0
 FAILS=0
 RESULTS=()
 touch "$T/serve.log"
@@ -59,7 +63,7 @@ stop_pid() {
 }
 stop_serve() { stop_pid "$SERVE_PID"; SERVE_PID=; }
 stop_issuer() { stop_pid "$ISSUER_PID"; ISSUER_PID=; }
-cleanup() { stop_serve; stop_issuer; rm -rf "$T"; }
+cleanup() { stop_serve; stop_issuer; stop_pid "$TOKEN_ISSUER_PID"; rm -rf "$T"; }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 finish() {
@@ -180,6 +184,7 @@ with_query() {  # callback URL from a code and state (captured, never printed)
 print(sys.argv[1] + "?" + u.urlencode({"code":sys.argv[2], "state":sys.argv[3]}))' \
         "$URL/auth/oidc/callback" "$1" "$2"
 }
+csp_ok() { [[ "$(header Content-Security-Policy)" == *"frame-ancestors 'none'"* ]]; }
 privacy_headers() {
     is "$(header Cache-Control)" no-store && is "$(header Referrer-Policy)" no-referrer
 }
@@ -223,7 +228,7 @@ prepare() {
 }
 callback() {
     mark_log
-    req -H "Cookie: __Host-aboidc=$STATE_COOKIE" "$@" "$CALLBACK"
+    req -H "Cookie: __Host-aboidc=$STATE_COOKIE${CALLBACK_SESSION:+; __Host-abtoken=$CALLBACK_SESSION}" "$@" "$CALLBACK"
 }
 callback_ok() {
     is "$CODE" 302 && is "$(header Location)" "$1" &&
@@ -237,9 +242,8 @@ happy() {
     callback
     check "$label: session, cleared state and safe return path" callback_ok "$return_path"
     check "$label: fresh signed-in log" await_log "$LOG_MARK" "[oidc] signed in 'alice'"
-    local session
-    session=$(cookie __Host-abtoken value)
-    req -H "Cookie: __Host-abtoken=$session" "$URL/api/me"
+    SESSION=$(cookie __Host-abtoken value)
+    req -H "Cookie: __Host-abtoken=$SESSION" "$URL/api/me"
     check "$label: api/me identifies alice as admin" me_ok
 }
 me_ok() { is "$CODE" 200 && jq -e '.name == "alice" and .role == "admin"' "$T/body" >/dev/null; }
@@ -261,6 +265,37 @@ claim_refusal() {
     callback
     check "$1" refusal_ok "${4:-502}" "[oidc] login refused: $3"
     mode '{}'
+}
+
+bind_alice() {
+    "$SBIN" token operator bind-oidc alice --issuer "$ISSUER" --subject "$1" --data "$DATA" "${@:2}" \
+        > "$T/bind.out" 2> "$T/bind.err"
+}
+unbind_count_ok() { is "$STATUS" 0 && grep -qF "unbound 'alice' (1 sessions ended)" "$T/unbind.out"; }
+current_binding_refused() { is "$STATUS" 1 && grep -qF user-1 "$T/bind.err" && grep -qF -- --replace "$T/bind.err"; }
+session_metadata() {
+    local hash
+    hash=$(printf '%s' "$SESSION" | openssl dgst -sha256 -r | cut -d ' ' -f 1) || return 1
+    jq -e --arg hash "$hash" --arg iss "$ISSUER" \
+        '.[$hash] | .via == "oidc" and .iss == $iss and .sub == "user-1" and (.authTime | type == "number")' \
+        "$DATA/state/sessions.json" >/dev/null
+}
+prefetch_refused() {
+    is "$CODE" 403 && cookie __Host-aboidc absent && cookie __Host-abtoken absent &&
+        await_log "$LOG_MARK" '[oidc] login refused: prefetch request'
+}
+start_token_issuer() {
+    local deadline=$((SECONDS + 10))
+    python3 -I "$DEV/oidc-fake-issuer.py" --port "$TPORT" \
+        --cert "$T/self.pem" --key "$T/self.key" --issuer "$ISSUER" \
+        --client-id ab-test --client-secret="$SECRET" --redirect-uri "$REDIRECT" \
+        --mode-file "$T/mode.json" > "$T/token.ready" 2> "$T/token.err" &
+    TOKEN_ISSUER_PID=$!
+    while kill -0 "$TOKEN_ISSUER_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+        grep -qx ready "$T/token.ready" && return 0
+        sleep 0.1
+    done
+    fatal "second fake issuer did not become ready"
 }
 
 make_certificates() {
@@ -321,10 +356,10 @@ start_issuer() {
 launch_serve() {  # raw options, SECRET_SOURCE=file/env/off/both
     mark_log; SERVE_MARK=$LOG_MARK
     if [ "$SECRET_SOURCE" = env ] || [ "$SECRET_SOURCE" = both ]; then
-        ANCHORBOLT_OIDC_CLIENT_SECRET=$SECRET "$SBIN" serve --data "$DATA" \
+        env "${SERVE_ENV[@]+${SERVE_ENV[@]}}" ANCHORBOLT_OIDC_CLIENT_SECRET="$SECRET" "$SBIN" serve --data "$DATA" \
             --bind 127.0.0.1 --port "$PORT" "$@" >> "$T/serve.log" 2>> "${SERVE_ERR:-$T/serve.log}" &
     else
-        "$SBIN" serve --data "$DATA" --bind 127.0.0.1 --port "$PORT" "$@" \
+        env "${SERVE_ENV[@]+${SERVE_ENV[@]}}" "$SBIN" serve --data "$DATA" --bind 127.0.0.1 --port "$PORT" "$@" \
             >> "$T/serve.log" 2>> "${SERVE_ERR:-$T/serve.log}" &
     fi
     SERVE_PID=$!
@@ -334,7 +369,9 @@ serve() {
     SECRET_SOURCE=${1:-file}
     local args=(--public-url "$PUBLIC") deadline=$((SECONDS + 10))
     if [ "$SECRET_SOURCE" != off ]; then
-        args+=(--oidc-issuer "$ISSUER" --oidc-client-id ab-test --oidc-ca-file "$T/ca.pem")
+        args+=(--oidc-issuer "$ISSUER" --oidc-client-id ab-test)
+        [ "$SYSTEM_TRUST" = 1 ] || args+=(--oidc-ca-file "$T/ca.pem")
+        [ "$SAME_ORIGIN" = 0 ] || args+=(--oidc-same-origin)
         [ "$SECRET_SOURCE" != file ] || args+=(--oidc-client-secret-file "$T/secret")
     fi
     launch_serve "${args[@]}"
@@ -352,7 +389,7 @@ discovery_refusal() {
     check "$label" discovery_refusal_ok "$reason"
 }
 discovery_refusal_ok() {
-    is "$CODE" 502 && cookie __Host-abtoken absent &&
+    is "$CODE" 502 && cookie __Host-abtoken absent && cookie __Host-aboidc absent &&
         await_log "$LOG_MARK" "[oidc] discovery failed: $1"
 }
 startup_refusal() {  # label, expected message, secret source, raw options
@@ -415,10 +452,53 @@ STATUS=0
     > "$T/bind.out" 2> "$T/bind.err" || STATUS=$?
 check "same issuer/subject cannot bind to bob" is "$STATUS" 1
 
+STATUS=0
+bind_alice user-2 || STATUS=$?
+check "different binding requires --replace and reports current subject" current_binding_refused
+check "explicit replacement succeeds" bind_alice user-2 --replace
+bind_alice user-1 --replace || fatal "restore original binding"
+
 start_issuer
 serve
 happy "file secret happy path"
 check "discovery success logged" await_log "$SERVE_MARK" '[oidc] discovery ok: issuer='
+check "OIDC startup configuration logged" await_log "$SERVE_MARK" "[oidc] enabled: issuer=$ISSUER same-origin=off ca=$T/ca.pem"
+check "OIDC session stores identity and authTime" session_metadata
+OLD_SESSION=$SESSION
+prepare
+CALLBACK_SESSION=$OLD_SESSION callback
+check "repeat sign-in issues a session" callback_ok /settings
+SESSION=$(cookie __Host-abtoken value)
+req -H "Cookie: __Host-abtoken=$OLD_SESSION" "$URL/api/me"
+check "repeat sign-in ends previous session" is "$CODE" 401
+STATUS=0
+"$SBIN" token operator unbind-oidc alice --data "$DATA" > "$T/unbind.out" 2> "$T/bind.err" || STATUS=$?
+check "unbind succeeds and reports session count" unbind_count_ok
+req -H "Cookie: __Host-abtoken=$SESSION" "$URL/api/me"
+check "unbind ends live session" is "$CODE" 401
+bind_alice user-1 || fatal "rebind after unbinding"
+prepare
+callback
+check "sign-in after rebind succeeds" callback_ok /settings
+SESSION=$(cookie __Host-abtoken value)
+check "identical rebind succeeds" bind_alice user-1
+req -H "Cookie: __Host-abtoken=$SESSION" "$URL/api/me"
+check "identical rebind keeps live session" me_ok
+check "replacement with live session succeeds" bind_alice user-2 --replace
+check "replacement reports session count" grep -qF '(1 sessions ended)' "$T/bind.out"
+req -H "Cookie: __Host-abtoken=$SESSION" "$URL/api/me"
+check "replacement ends live session" is "$CODE" 401
+bind_alice user-1 --replace || fatal "restore binding after session replacement"
+for purpose in Sec-Purpose Purpose; do
+    mark_log
+    req -H "$purpose: prefetch" "$URL/auth/oidc/login"
+    check "$purpose prefetch login refused" prefetch_refused
+    prepare
+    callback -H "$purpose: prefetch"
+    check "$purpose prefetch callback preserves state" prefetch_refused
+    callback
+    check "$purpose callback still works after prefetch" callback_ok /settings
+done
 req "$URL/api/login/options"
 check "login options advertise OIDC" options_on
 
@@ -432,6 +512,7 @@ prepare
 mark_log
 req "$CALLBACK"
 check "callback without state cookie" refusal_ok 400 '[oidc] login refused: no state cookie'
+check "callback refusal CSP prevents framing" csp_ok
 prepare
 CALLBACK=$(with_query "$AUTH_CODE" wrong-state)
 callback
@@ -460,6 +541,8 @@ check "callback before replay succeeds" callback_ok /settings
 callback
 check "replayed authorization code" refusal_ok 502 '[oidc] login refused: token endpoint answered HTTP 400'
 
+claim_refusal "non-JSON token response refused" '{"token_content_type":"text/html"}' 'bad token response'
+claim_refusal "missing token content type refused" '{"token_content_type":null}' 'bad token response'
 claim_refusal "wrong nonce" '{"nonce":"x"}' 'nonce mismatch'
 claim_refusal "wrong audience" '{"aud":"other"}' 'aud mismatch'
 claim_refusal "array audience refused" '{"aud":["ab-test"]}' 'aud mismatch'
@@ -471,11 +554,41 @@ prepare
 callback
 check "unknown identity refused" refusal_ok 403 '[oidc] not a member: iss='
 check "unknown identity sees not a member" grep -qF 'not a member' "$T/body"
+check "not-member command uses NAME placeholder" grep -qF 'bind-oidc NAME --issuer' "$T/body"
+check "not-member page directs administrators to server log" grep -qF '[oidc] not a member:' "$T/body"
 mode '{}'
 prepare
 callback -H 'Sec-Fetch-Dest: image'
 # The shared spec defines no log text for this guard.
 check "image destination refused with no session" image_refusal_ok
+
+SYSTEM_TRUST=1
+discovery_refusal "system trust refuses test CA" 'TLS verification failed:'
+SERVE_ENV=("SSL_CERT_FILE=$T/ca.pem" "CURL_CA_BUNDLE=$T/ca.pem")
+discovery_refusal "TLS environment ignored (acceptance means serve's environment can change trust)" 'TLS verification failed:'
+SERVE_ENV=()
+SYSTEM_TRUST=0
+start_token_issuer
+mode "{\"token_endpoint\":\"https://localhost:$TPORT/token\"}"
+serve
+prepare
+callback
+check "token endpoint bad certificate refused after valid discovery" refusal_ok 502 '[oidc] login refused: token request failed: TLS verification failed:'
+SAME_ORIGIN=1
+discovery_refusal "same-origin refuses other token origin" "token_endpoint is not on the issuer's origin"
+mode '{"omit_s256":true}'
+discovery_refusal "same-origin requires advertised S256" 'discovery does not support S256'
+mode '{}'
+serve
+happy "same-origin happy path"
+SAME_ORIGIN=0
+SERVE_ENV=("HTTPS_PROXY=http://127.0.0.1:$PPORT" "https_proxy=http://127.0.0.1:$PPORT"
+           "ALL_PROXY=http://127.0.0.1:$PPORT" "all_proxy=http://127.0.0.1:$PPORT"
+           "HTTP_PROXY=http://127.0.0.1:$PPORT" "http_proxy=http://127.0.0.1:$PPORT"
+           "NO_PROXY=" "no_proxy=")
+serve
+happy "proxy environment ignored"
+SERVE_ENV=()
 
 mode '{"discovery_issuer":"https://localhost:1"}'
 discovery_refusal "discovery issuer mismatch" 'discovery issuer mismatch'
@@ -501,6 +614,14 @@ prepare
 callback
 check "token endpoint redirect refused" refusal_ok 502 '[oidc] login refused: token request failed: redirect refused (HTTP 302)'
 mode '{}'
+
+startup_refusal "missing CA file refused at startup" 'cannot read --oidc-ca-file' file \
+    --public-url "$PUBLIC" --oidc-issuer "$ISSUER" --oidc-client-id ab-test \
+    --oidc-client-secret-file "$T/secret" --oidc-ca-file "$T/missing.pem"
+
+startup_refusal "empty CA file refused at startup" 'cannot read --oidc-ca-file' file \
+    --public-url "$PUBLIC" --oidc-issuer "$ISSUER" --oidc-client-id ab-test \
+    --oidc-client-secret-file "$T/secret" --oidc-ca-file ''
 
 startup_refusal "issuer without client id" '--oidc-issuer and --oidc-client-id go together' file \
     --public-url "$PUBLIC" --oidc-issuer "$ISSUER" --oidc-client-secret-file "$T/secret"

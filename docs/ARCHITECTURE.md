@@ -1122,7 +1122,7 @@ codes and share links keep working.
 | `--oidc-client-id <id>` | Registered client id, 1–255 printable ASCII bytes. |
 | `--oidc-client-secret-file <path>` | Client secret, trimmed of surrounding whitespace, 1–1024 bytes. `ANCHORBOLT_OIDC_CLIENT_SECRET` is the alternative; there is no secret-value command-line option. |
 | `--oidc-ca-file <pem>` | Use this CA bundle instead of the system trust store. Certificate chain and host name verification stay enabled. |
-| `--oidc-same-origin` | Also require authorization and token endpoints to have the issuer's scheme, host and port. Off by default; providers such as Google use different hosts. |
+| `--oidc-same-origin` | Also require authorization and token endpoints to have the issuer's scheme, host and port, and discovery to advertise `S256`. Off by default; providers such as Google use different hosts. |
 
 The issuer is limited to 2048 bytes in both `serve` and `bind-oidc`.
 
@@ -1131,7 +1131,7 @@ provide both issuer and client id, a client secret, and an `https://`
 `--public-url`. Missing either identifier, missing the secret, an HTTP issuer
 or an HTTP/missing public URL makes serve exit with status 1. Even localhost
 needs an HTTPS public URL. Giving both secret sources also refuses startup.
-On POSIX a secret file readable by group or others produces a warning; use a
+On POSIX a secret file readable or writable by group or others produces a warning; use a
 file readable only by the serve user (0600). Secrets are not logged.
 
 | Route | Purpose |
@@ -1157,7 +1157,11 @@ Only the ID token in the token response is used; tokens in the callback URL
 are ignored. Duplicate callback parameters and missing, duplicated or malformed
 state cookies are refused. Both routes refuse a `Sec-Fetch-Dest` other than
 `document`, if present. Responses use `Cache-Control: no-store` and
-`Referrer-Policy: no-referrer`; every callback response clears the state cookie.
+`Referrer-Policy: no-referrer`; callback responses clear the state cookie except
+for prefetch refusals. Both routes refuse requests whose `Sec-Purpose` or
+`Purpose` contains `prefetch` with 403, leaving the state cookie intact.
+Login sets the state cookie only on the 302 after successful discovery.
+OIDC pages use CSP `default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'`.
 Only standard OAuth/OIDC error codes from the callback or token endpoint are logged.
 
 Discovery must report the exact configured issuer and HTTPS authorization and
@@ -1168,6 +1172,22 @@ the background at startup, caches success for one hour, and retries failures
 at most once every ten seconds. A discovery failure leaves serve running but
 sign-in fails closed. At most four outbound discovery/token requests run at
 once; an additional sign-in gets 503 (`busy`).
+
+Trust covers the issuer host's certificate and the token endpoint host's
+certificate (one host with `--oidc-same-origin`); discovery is cached for one
+hour. With `--oidc-ca-file`, only that CA bundle is trusted. The 5 s connection
+and total timeouts start when the transfer starts; name resolution may take
+longer on some systems. Hosted-style deployments should always pass
+`--oidc-same-origin` and never `--oidc-ca-file`.
+
+Startup logs `[oidc] enabled: issuer=<issuer> same-origin=on|off ca=<system|file path>`.
+An unreadable `--oidc-ca-file` refuses startup with `cannot read --oidc-ca-file`;
+on POSIX, a CA file writable by group or others produces a warning. Secret
+files readable or writable by group or others also produce a warning.
+Keep unneeded TLS-related variables out of serve's environment.
+
+The token endpoint's 200 response must have a `Content-Type` starting with
+`application/json` (case-insensitive).
 
 The ID token must have three base64url parts, at most 16 KiB in total, and
 object header/payload without duplicate members. The header must name a registered
@@ -1190,20 +1210,32 @@ signature verification can be added before it later.
 Bind an existing operator to the exact `(issuer, subject)` pair:
 
 ```bash
-anchorbolt-server token operator bind-oidc alice \
-    --issuer https://accounts.google.com --subject <sub> --data ./anchorbolt-data
+anchorbolt-server token operator bind-oidc NAME \
+    --issuer 'https://accounts.google.com' --subject '<sub>' --data ./anchorbolt-data
 ```
 
 The optional `oidc: {iss, sub}` member lives in `config/operators.json`. A pair
-can belong to only one operator; rebinding replaces that operator's pair.
+can belong to only one operator; a different pair requires `--replace`.
 `token operator unbind-oidc alice` removes it. `token renew` keeps the binding;
 recreating or revoking the operator removes it. `token list` and the admin
 operators JSON show it. An unreadable registry grants no membership.
 
+An existing different binding requires `--replace`; binding the identical pair
+again succeeds without ending sessions. Unbinding or replacing a binding ends
+all dashboard sessions for that operator and prints the count. To remove a
+person, run `anchorbolt-server token operator unbind-oidc NAME` (or
+`anchorbolt-server token operator revoke NAME` to remove the operator).
+An administrator should take the issuer and subject from the server log line
+(`[oidc] not a member: ...`), rather than from a screenshot someone sends.
+
 An unbound identity gets a 403 page, “This account is not a member of this
 server”, showing its escaped issuer, subject and the admin binding command.
 A bound identity gets the same 30-day `__Host-abtoken=os-...` session as an
-operator-token login and a redirect to the saved local return path. OIDC adds
+operator-token login and a redirect to the saved local return path.
+`state/sessions.json` also records `via: "oidc"`, `iss`, `sub`, and `authTime`
+when the ID token supplies it; these fields are only retained, not used for
+access decisions. Signing in again ends the presented old `os-` session on
+the server. OIDC adds
 no provider dependency to venue traffic or subsequent dashboard requests.
 `scripts/dev/oidc-smoke.sh` exercises this flow and its refusal cases with a
 local fake issuer and private test CA.

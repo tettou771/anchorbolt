@@ -49,9 +49,8 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass  # BaseHTTPRequestHandler includes the query string by default.
 
-    def reply(self, status, body=None, location=None):
+    def reply(self, status, body=None, location=None, content_type="application/json"):
         route = urlsplit(self.path).path
-        content_type = "application/json"
         if status == 400 and route == "/authorize":
             # Invalid authorization requests stay here: never redirect an
             # unvalidated redirect_uri, and never echo request values.
@@ -60,7 +59,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             data = json.dumps(body if body is not None else {}).encode("utf-8")
         self.send_response(status)
-        self.send_header("Content-Type", content_type)
+        if content_type is not None:
+            self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         if location is not None:
@@ -96,7 +96,7 @@ class Handler(BaseHTTPRequestHandler):
             if mode.get("redirect_discovery"):
                 self.reply(302, location=options.issuer + "/elsewhere")
                 return
-            self.reply(200, {
+            discovery = {
                 "issuer": mode.get("discovery_issuer", options.issuer),
                 "authorization_endpoint": options.issuer + "/authorize",
                 "token_endpoint": mode.get("token_endpoint", options.issuer + "/token"),
@@ -107,7 +107,10 @@ class Handler(BaseHTTPRequestHandler):
                 "code_challenge_methods_supported": ["S256"],
                 "token_endpoint_auth_methods_supported": ["client_secret_basic"],
                 "scopes_supported": ["openid"],
-            })
+            }
+            if mode.get("omit_s256"):
+                discovery.pop("code_challenge_methods_supported")
+            self.reply(200, discovery)
         elif path == "/jwks":
             self.reply(200, {"keys": []})
         elif path == "/authorize":
@@ -224,7 +227,7 @@ class Handler(BaseHTTPRequestHandler):
             "token_type": "Bearer",
             "expires_in": 3600,
             "id_token": signing_input + "." + b64url(signature.digest()),
-        })
+        }, content_type=mode.get("token_content_type", "application/json"))
 
 
 def main():

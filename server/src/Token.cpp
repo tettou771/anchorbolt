@@ -1,5 +1,6 @@
 #include "Token.h"
 #include "FileStamp.h"
+#include "HttpsFetch.h"
 #include "OAuth.h"
 #include "Oidc.h"
 #include "RegistryLock.h"
@@ -27,6 +28,8 @@ using namespace tc;
 namespace fs = std::filesystem;
 
 namespace {
+
+RegistryLock::Gate sessionsGate;
 
 // Three outcomes when reading a registry file. Missing is a normal state (a
 // fresh data dir has none yet); Bad means the file is there but cannot be
@@ -248,20 +251,8 @@ token::Operator operatorFrom(const string& name, const Json& entry) {
 }
 
 bool validOidcIssuer(const string& iss) {
-    if (iss.size() > oidc::kMaxIssuerBytes || iss.rfind("https://", 0) != 0) return false;
-    for (unsigned char c : iss)
-        if (c <= 0x20 || c == 0x7f || c == '#' || c == '\\') return false;
-    size_t slash = iss.find('/', 8);
-    size_t at = iss.find('@', 8);
-    if (at != string::npos && (slash == string::npos || at < slash)) return false;
-    string authority = iss.substr(8, iss.find_first_of("/?", 8) - 8);
-    if (authority.empty()) return false;
-    if (authority[0] == '[') {
-        size_t close = authority.find(']');
-        return close != string::npos && close > 1 &&
-               (close + 1 == authority.size() || authority[close + 1] == ':');
-    }
-    return !authority.substr(0, authority.find(':')).empty();
+    return iss.size() <= oidc::kMaxIssuerBytes && httpsfetch::isHttpsUrl(iss) &&
+           iss.find_first_of("?#") == string::npos;
 }
 
 bool validOidcSubject(const string& sub) {
@@ -279,40 +270,66 @@ bool hasOidcPair(const Json& entry, const string& iss, const string& sub) {
 // Keep the CLI's refusal details and the previous binding under the same lock
 // as the change, so another writer cannot make the message describe a new state.
 Stored bindOperatorOidcImpl(const string& dataDir, const string& name,
-                            const string& iss, const string& sub, string* problem = nullptr) {
+                            const string& iss, const string& sub, bool replace = false,
+                            string* problem = nullptr, int* ended = nullptr) {
     if (!validOidcIssuer(iss)) {
-        if (problem) *problem = "bad issuer: --issuer must be an https URL (at most 2048 bytes, no userinfo, whitespace or fragment)";
+        if (problem) *problem = "bad issuer: --issuer must be an https URL (at most 2048 bytes, no userinfo, whitespace, query or fragment)";
         return Stored::Failed;
     }
     if (!validOidcSubject(sub)) {
         if (problem) *problem = "bad subject: --subject must be 1-255 printable ASCII bytes (no spaces)";
         return Stored::Failed;
     }
-    bool held = false;
+    bool refused = false;
     Stored r = changeOperators(dataDir, [&](Json& ops) {
         if (!ops.contains(name) || !ops[name].is_object()) return false;
         for (auto& [other, entry] : ops.items()) {
             if (other != name && hasOidcPair(entry, iss, sub)) {
-                held = true;
+                refused = true;
                 if (problem) *problem = "pair held by '" + token::exactText(other) + "'";
                 return false;
             }
+        }
+        if (hasOidcPair(ops[name], iss, sub)) return true;
+        if (ops[name].contains("oidc")) {
+            if (!replace) {
+                refused = true;
+                if (problem) *problem = "current binding: iss=" + token::exactText(jsafe::str(ops[name]["oidc"], "iss")) +
+                    " sub=" + token::exactText(jsafe::str(ops[name]["oidc"], "sub")) +
+                    "; add --replace or run unbind-oidc first";
+                return false;
+            }
+            int count = token::revokeSessionsOf(dataDir, name);
+            if (count < 0) {
+                refused = true;
+                if (problem) *problem = "cannot end operator sessions; binding unchanged";
+                return false;
+            }
+            if (ended) *ended = count;
         }
         if (jsafe::str(ops[name], "id").empty())
             ops[name]["id"] = secret::mint().substr(0, 16);
         ops[name]["oidc"] = {{"iss", iss}, {"sub", sub}};
         return true;
     });
-    return held ? Stored::Failed : r;
+    return refused ? Stored::Failed : r;
 }
 
-Stored unbindOperatorOidcImpl(const string& dataDir, const string& name, bool* had = nullptr) {
-    return changeOperators(dataDir, [&](Json& ops) {
+Stored unbindOperatorOidcImpl(const string& dataDir, const string& name, bool* had = nullptr,
+                              int* ended = nullptr) {
+    bool failed = false;
+    Stored r = changeOperators(dataDir, [&](Json& ops) {
         if (!ops.contains(name) || !ops[name].is_object()) return false;
         bool removed = ops[name].erase("oidc") > 0;
         if (had) *had = removed;
+        if (removed) {
+            int count = token::revokeSessionsOf(dataDir, name);
+            if (count < 0) { failed = true; return false; }
+            if (ended) *ended = count;
+        }
         return true;
     });
+    return failed ? Stored::Failed : r;
 }
 
 // To stderr with exit 1 on a bad call; to stdout with exit 0 for --help.
@@ -326,7 +343,9 @@ int usage(bool requested = false) {
         "           clients it connected over OAuth end; 'renew' changes the token only)\n"
         "       anchorbolt-server token operator revoke <name>    [--data <dir>]\n"
         "       anchorbolt-server token operator bind-oidc <name> --issuer <url> --subject <sub>\n"
-        "                                                        [--data <dir>]\n"
+        "                                                        [--replace] [--data <dir>]\n"
+        "           (a different binding needs --replace; replacing or unbinding\n"
+        "           ends the operator's dashboard sessions)\n"
         "       anchorbolt-server token operator unbind-oidc <name> [--data <dir>]\n"
         "       anchorbolt-server token renew <name>              [--data <dir>]\n"
         "       anchorbolt-server token oauth list               [--data <dir>]\n"
@@ -463,18 +482,25 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok) {
     if (sessions.contains(hash) && sessions[hash].is_object()) {
         int64_t now = (int64_t)time(nullptr);
         int64_t exp = jsafe::i64(sessions[hash], "expires");
-        bool live = true;
-        if (exp == 0) {
+        string name = jsafe::str(sessions[hash], "name");
+        bool member = ops.contains(name) && ops[name].is_object();
+        // The common case reads only: a live session of a live operator.
+        if (exp != 0 && now < exp && member) return operatorFrom(name, ops[name]);
+        // Writes go under the sessions lock, on a fresh copy of the file.
+        RegistryLock lock(sessionsGate, fs::path(dataDir) / "sessions.lock");
+        if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return nullopt; }
+        if (loadRegistryEx(sessionsPath(dataDir), sessions) == Reg::Bad ||
+            !sessions.contains(hash) || !sessions[hash].is_object()) return nullopt;
+        exp = jsafe::i64(sessions[hash], "expires");
+        name = jsafe::str(sessions[hash], "name");
+        member = ops.contains(name) && ops[name].is_object();
+        if (exp == 0 && member) {
             // A session from before expiry existed: its window starts now.
             sessions[hash]["expires"] = now + kSessionTtlSec;
-            saveRegistry(dataDir, sessionsPath(dataDir), sessions);
-        } else if (now >= exp) {
-            live = false;
-        }
-        string name = jsafe::str(sessions[hash], "name");
-        if (live && ops.contains(name) && ops[name].is_object()) {
+            if (!saveRegistry(dataDir, sessionsPath(dataDir), sessions)) return nullopt;
             return operatorFrom(name, ops[name]);
         }
+        if (exp != 0 && now < exp && member) return operatorFrom(name, ops[name]);
         sessions.erase(hash);
         saveRegistry(dataDir, sessionsPath(dataDir), sessions);
     }
@@ -757,8 +783,8 @@ Stored setOperatorScope(const string& dataDir, const string& name,
 }
 
 Stored bindOperatorOidc(const string& dataDir, const string& name,
-                        const string& iss, const string& sub) {
-    return bindOperatorOidcImpl(dataDir, name, iss, sub);
+                        const string& iss, const string& sub, bool replace) {
+    return bindOperatorOidcImpl(dataDir, name, iss, sub, replace);
 }
 
 Stored unbindOperatorOidc(const string& dataDir, const string& name) {
@@ -896,8 +922,11 @@ Json scheduledHours(const string& dataDir) {
 
 // --- sessions ---
 
-string mintSession(const string& dataDir, const string& name) {
-    Json sessions = loadRegistry(sessionsPath(dataDir));
+string mintSession(const string& dataDir, const string& name, const OidcSession* oidc) {
+    RegistryLock lock(sessionsGate, fs::path(dataDir) / "sessions.lock");
+    if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return ""; }
+    Json sessions;
+    if (loadRegistryEx(sessionsPath(dataDir), sessions) == Reg::Bad) return "";
     int64_t now = (int64_t)time(nullptr);
     // Drop expired sessions while the file is open anyway.
     for (auto it = sessions.begin(); it != sessions.end();) {
@@ -909,17 +938,41 @@ string mintSession(const string& dataDir, const string& name) {
     sessions[sha::sha256Hex(tok)] = {{"name", name},
                                      {"created", getTimestampString("%Y-%m-%dT%H:%M:%S")},
                                      {"expires", now + kSessionTtlSec}};
+    if (oidc) {
+        auto& entry = sessions[sha::sha256Hex(tok)];
+        entry["via"] = "oidc";
+        entry["iss"] = oidc->iss;
+        entry["sub"] = oidc->sub;
+        if (oidc->authTime) entry["authTime"] = *oidc->authTime;
+    }
     if (!saveRegistry(dataDir, sessionsPath(dataDir), sessions)) return "";
     return tok;
 }
 
 bool revokeSession(const string& dataDir, const string& tok) {
     if (tok.empty()) return false;
-    Json sessions = loadRegistry(sessionsPath(dataDir));
+    RegistryLock lock(sessionsGate, fs::path(dataDir) / "sessions.lock");
+    if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return false; }
+    Json sessions;
+    if (loadRegistryEx(sessionsPath(dataDir), sessions) == Reg::Bad) return false;
     string hash = sha::sha256Hex(tok);
     if (!sessions.contains(hash)) return false;
     sessions.erase(hash);
     return saveRegistry(dataDir, sessionsPath(dataDir), sessions);
+}
+
+int revokeSessionsOf(const string& dataDir, const string& name) {
+    RegistryLock lock(sessionsGate, fs::path(dataDir) / "sessions.lock");
+    if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return -1; }
+    Json sessions;
+    if (loadRegistryEx(sessionsPath(dataDir), sessions) == Reg::Bad) return -1;
+    int count = 0;
+    for (auto it = sessions.begin(); it != sessions.end();) {
+        if (jsafe::str(*it, "name") == name) { it = sessions.erase(it); ++count; }
+        else ++it;
+    }
+    if (count && !saveRegistry(dataDir, sessionsPath(dataDir), sessions)) return -1;
+    return count;
 }
 
 // --- 6-digit codes ---
@@ -996,6 +1049,7 @@ int cmdToken(const vector<string>& args) {
     string scopeArg;
     string issuer;
     string subject;
+    bool replace = false;
     vector<string> rest;
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--data" && i + 1 < args.size()) dataDir = args[++i];
@@ -1003,6 +1057,7 @@ int cmdToken(const vector<string>& args) {
         else if (args[i] == "--scope" && i + 1 < args.size()) scopeArg = args[++i];
         else if (args[i] == "--issuer" && i + 1 < args.size()) issuer = args[++i];
         else if (args[i] == "--subject" && i + 1 < args.size()) subject = args[++i];
+        else if (args[i] == "--replace") replace = true;
         else rest.push_back(args[i]);
     }
     if (rest.empty()) return usage();
@@ -1142,9 +1197,14 @@ int cmdToken(const vector<string>& args) {
     if (type == "operator") {
         if (verb == "bind-oidc") {
             string problem;
-            Stored how = bindOperatorOidcImpl(dataDir, id, issuer, subject, &problem);
+            int ended = 0;
+            Stored how = bindOperatorOidcImpl(dataDir, id, issuer, subject, replace, &problem, &ended);
             if (!problem.empty()) {
                 cerr << "anchorbolt-server token operator bind-oidc: " << problem << endl;
+                return 1;
+            }
+            if (how != Stored::Ok && ended > 0) {
+                cerr << "cannot save OIDC binding (" << ended << " sessions ended)" << endl;
                 return 1;
             }
             if (how == Stored::Busy || how == Stored::Failed) return operatorsNotSaved(dataDir, how);
@@ -1153,18 +1213,23 @@ int cmdToken(const vector<string>& args) {
                 return 1;
             }
             cout << "bound '" << token::exactText(id) << "' to " << token::exactText(issuer)
-                 << " " << token::exactText(subject) << endl;
+                 << " " << token::exactText(subject) << " (" << ended << " sessions ended)" << endl;
             return 0;
         }
         if (verb == "unbind-oidc") {
             bool had = false;
-            Stored how = unbindOperatorOidcImpl(dataDir, id, &had);
+            int ended = 0;
+            Stored how = unbindOperatorOidcImpl(dataDir, id, &had, &ended);
+            if (how != Stored::Ok && ended > 0) {
+                cerr << "cannot save OIDC binding (" << ended << " sessions ended)" << endl;
+                return 1;
+            }
             if (how == Stored::Busy || how == Stored::Failed) return operatorsNotSaved(dataDir, how);
             if (how != Stored::Ok) {
                 cerr << "no operator named '" << token::exactText(id) << "'" << endl;
                 return 1;
             }
-            if (had) cout << "unbound '" << token::exactText(id) << "'" << endl;
+            if (had) cout << "unbound '" << token::exactText(id) << "' (" << ended << " sessions ended)" << endl;
             else cout << "('" << token::exactText(id) << "' had no binding)" << endl;
             return 0;
         }
