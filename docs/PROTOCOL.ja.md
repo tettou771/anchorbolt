@@ -6,7 +6,9 @@
 > start`）と fleet server（`anchorbolt-server serve`）は、両方が**同じ
 > AnchorBolt の version** を動かしている時だけ繋がります。それ以外は
 > `version_mismatch` で断ります。wire はどの release でも変わり得ます。番号と
-> version を持つ protocol は後で決めます。
+> version を持つ protocol は後で決めます。古い build の venue が spool に残した
+> record は、upgrade の後もそのまま送られ、header の項目は今の body の形から
+> 作られます。
 
 このページは、`anchorbolt start`（venue の側）と `anchorbolt-server serve` の間を
 通る物の完全な reference です：venue が出す request の全部、枠（framing）、
@@ -55,7 +57,7 @@ venue はこれらの path の 404 を、そのままその意味に読みます
 ## どの request にも共通
 
 - **version。** どの request も `proto`（整数 `0`）と `version`（venue の
-  AnchorBolt の version、例 `"0.12.0"`）を持ちます：JSON の body なら一番上の
+  AnchorBolt の version、例 `"0.13.0"`）を持ちます：JSON の body なら一番上の
   階層、枠の body なら1つ目の item の header。server は `proto` が `0` で
   `version` が自分の version と完全に同じ時だけ受け取ります。pair と whoami
   も持ち、pair は code を見る前に確かめるので、別の version の venue が code を
@@ -113,8 +115,8 @@ venue の endpoint の error の返事は、どれもこの形です：
 
 ```json
 {"ok": false, "error": "version_mismatch",
- "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`) runs AnchorBolt 0.10.0 (protocol 0), this fleet server (`anchorbolt-server serve`) runs AnchorBolt 0.12.0 (protocol 0). Run the same AnchorBolt version on both sides.",
- "proto": 0, "version": "0.12.0"}
+ "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`) runs AnchorBolt 0.10.0 (protocol 0), this fleet server (`anchorbolt-server serve`) runs AnchorBolt 0.13.0 (protocol 0). Run the same AnchorBolt version on both sides.",
+ "proto": 0, "version": "0.13.0"}
 ```
 
 | 項目 | 型 | 中身 |
@@ -285,7 +287,7 @@ kind ごとの body：
 
 | kind | body | server |
 |---|---|---|
-| `heartbeat` | JSON の object：app の `tc_get_health` の返事をそのまま（`threadCpuSeconds` は除く）、そこに venue の項目：`cpuPercent` と `cpuThreadMaxPercent`（続く2回の返事から計算した CPU %。`cpuSeconds` を返す app だけ）、`machine {memTotalBytes, memAvailBytes}`（byte）、`caps {control, update, reboot, screenshots, mcp}`、`git`、`custom`（`tc_get_status` の返事、空でない時）。app が答えない間は `{pid}` か `{pid, responding: false, silentSec}` | `heartbeat-<日>.jsonl` に1行足し、一番新しい物を app の health にします。`responding` と `screenshots` は **header** から読み、body からは読みません |
+| `heartbeat` | JSON の object `{app, venue}`：`app` は app の `tc_get_health` の返事をそのまま（未知のキーも含め、`threadCpuSeconds` だけ除く）。`venue` は venue の項目：`cpuPercent` と `cpuThreadMaxPercent`（続く2回の返事から計算した CPU %。`cpuSeconds` を返す app だけ）、`machine {memTotalBytes, memAvailBytes}`（byte）、`caps {control, update, reboot, screenshots, mcp}`、`git`、`custom`（`tc_get_status` の返事、空でない時）。`venue.custom` は app 自身の status の返事をそのまま運び、`venue` のそれ以外の key はすべて supervisor が書く。app がまだ答えていない時や答えない間、それと返事が JSON の object でない時（答えたとみなし、問題は venue の log にだけ出す）は `app` が無く、`venue` に `pid`、一度答えた後の miss では `responding: false` と `silentSec` も入る。`machine`、`caps`、`git` はいつもどおり `venue` に入る。venue は `venue.responding`（無ければ true）と `venue.caps.screenshots` から header の項目を作る | `heartbeat-<日>.jsonl` に1行足し、一番新しい物を app の health にします。`responding` と `screenshots` は **header** から読み、body からは読みません |
 | `event` | JSON `{"text": "<文>"}` | `alert-<日>.jsonl` に1行足します。`note` は一覧に載せますが、通知も badge の加算もしません（他の種類は遅れて来た event の扱いあり）。上限を超えた `alert` / `note` は行も通知も作らずに済みにします（上限を参照）。`text` が空、または event の種類が不正なら断ります |
 | `thumb` | JPEG、1 byte〜4 MiB | `thumbs/<stamp>.jpg` に書きます。一番新しい物と byte まで同じで、それより新しい frame は、新しい file を作らずに確認します |
 | `image` | JPEG、1 byte〜4 MiB | `images/<name>/<stamp>.jpg` に書きます。名前は app ごとに32まで（同じ request の新しい名前も数える。serve は名前ごとに一番新しい JPEG を memory に持つので、app ごとに最大 32 × 4 MiB） |
@@ -538,7 +540,7 @@ post です（frame は送り直さず、次の frame が続く）。
 event log に1回だけこう書きます：
 
 ```
-[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.12.0, protocol 0). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
+[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.13.0, protocol 0). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
 ```
 
 （不一致なら status の後ろは server の `message`）。また通った最初の request で
@@ -596,4 +598,4 @@ alert が1件でも含まれれば `alert`、そうでなければ `note` です
 | log の行の時刻 | `HH:MM:SS` | 到着時の server の現地時刻 |
 | `uptime` | i64 秒 | venue のマシン、単調 |
 | `pollMs` | int ms | — |
-| `silentSec`（heartbeat） | 秒 | venue |
+| `venue.silentSec`（heartbeat） | 秒 | venue |

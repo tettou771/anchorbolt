@@ -3508,8 +3508,9 @@ private:
                 // which settles it.
                 if (!spool.blob(rec.seq, o.body)) o.body.clear();
             } else if (rec.kind == "heartbeat") {
-                h["responding"] = jsafe::boolean(data, "responding", true);
-                h["screenshots"] = jsafe::boolean(jsafe::object(data, "caps"), "screenshots", !noScreenshots);
+                const Json& venue = jsafe::object(data, "venue");
+                h["responding"] = jsafe::boolean(venue, "responding", true);
+                h["screenshots"] = jsafe::boolean(jsafe::object(venue, "caps"), "screenshots", !noScreenshots);
                 o.body = dumpSafe(data);
             } else if (rec.kind == "event") {
                 h["event"] = jsafe::str(data, "event", "alert");
@@ -7261,19 +7262,20 @@ int cmdStart(const vector<string>& args) {
         cpuusage::Reading cpuLast;    // CPU counters of the last health reply
         auto sendHeartbeat = [&](Json hb) {
             if (!push) return;
+            Json& venue = hb["venue"];
             MachineMem mm = machineMem();
-            hb["machine"] = {{"memTotalBytes", mm.totalBytes},
-                             {"memAvailBytes", mm.availBytes}};
+            venue["machine"] = {{"memTotalBytes", mm.totalBytes},
+                                {"memAvailBytes", mm.availBytes}};
             // Capabilities the dashboard uses to show only live controls:
             // control iff the app exposes input tools, update iff not denied.
             // screenshots=false: --no-screenshots (the dashboard hides live view
             // and thumbnails; the refusal itself is enforced on this side).
             // reboot: not denied and possible on this platform (autostart for
             // the app is checked when the command arrives).
-            hb["caps"] = {{"control", hasControlTools}, {"update", !opt.denyUpdate},
-                          {"reboot", canReboot},
-                          {"screenshots", !opt.noScreenshots}, {"mcp", mcpState}};
-            if (!appGit.empty()) hb["git"] = appGit;
+            venue["caps"] = {{"control", hasControlTools}, {"update", !opt.denyUpdate},
+                             {"reboot", canReboot},
+                             {"screenshots", !opt.noScreenshots}, {"mcp", mcpState}};
+            if (!appGit.empty()) venue["git"] = appGit;
             if (rdScanner)
                 if (auto rd = rdScanner->due()) push->remoteDesktop(rdesk::sanitize(*rd));
             push->heartbeat(std::move(hb));
@@ -7392,7 +7394,8 @@ int cmdStart(const vector<string>& args) {
             } else if (h) {
                 lastOkAt = chrono::steady_clock::now();
                 // CPU % against the previous reply; the raw thread list stays here.
-                cpuusage::apply(*h, cpuLast, (int64_t)proc.pid,
+                Json venue = Json::object();
+                cpuusage::apply(*h, venue, cpuLast, (int64_t)proc.pid,
                                 chrono::duration<double>(lastOkAt.time_since_epoch()).count());
                 g_appWinW = (int)std::clamp(jsafe::num(*h, "width", 0), 0.0, 100000.0);
                 g_appWinH = (int)std::clamp(jsafe::num(*h, "height", 0), 0.0, 100000.0);
@@ -7461,14 +7464,17 @@ int cmdStart(const vector<string>& args) {
                     }
                 }
                 if (push) {
-                    Json hb = h->is_object() ? *h : Json::object();
+                    // The reply goes under app only when it is a JSON object
+                    // (readHealth logged the problem otherwise).
+                    Json hb = {{"venue", std::move(venue)}};
+                    if (h->is_object()) hb["app"] = *h;
                     if (hasStatus) {
                         if (auto s = callTool(pollLink.cli(2), "tc_get_status")) {
                             appreply::Problems problems;
                             auto status = appreply::readStatus(*s, problems);
                             logReplyProblems(problems);
                             imageNames = std::move(status.images);
-                            if (status.hasContent) hb["custom"] = *s;
+                            if (status.hasContent) hb["venue"]["custom"] = *s;
                         }
                     }
                     sendHeartbeat(hb);
@@ -7518,13 +7524,13 @@ int cmdStart(const vector<string>& args) {
                 // A heartbeat every cycle no matter what: the server's "venue
                 // connected" is that something arrives, and "app healthy" is
                 // what the heartbeat says. Before the first healthy reply (or
-                // with no health endpoint at all) it carries just the pid; once
-                // the app has answered, a miss reports it as not responding.
+                // with no health endpoint at all) venue carries the pid, without
+                // app; after an answer, a miss reports it as not responding.
                 if (!healthy) {
-                    sendHeartbeat({{"pid", proc.pid}});
+                    sendHeartbeat({{"venue", {{"pid", proc.pid}}}});
                 } else {
                     int silentSec = (int)chrono::duration_cast<chrono::seconds>(now - lastOkAt).count();
-                    sendHeartbeat({{"pid", proc.pid}, {"responding", false}, {"silentSec", silentSec}});
+                    sendHeartbeat({{"venue", {{"pid", proc.pid}, {"responding", false}, {"silentSec", silentSec}}}});
                 }
             }
 

@@ -253,7 +253,7 @@ app_ready() {
     pid=$(cat "$T/app.pid" 2>/dev/null) || return 1
     [[ "$pid" =~ ^[0-9]+$ ]] || return 1
     api /api/apps | jq -e --argjson pid "$pid" \
-        '.[] | select(.id == "smoke") | .live == true and .health.fps == 60 and .health.pid == $pid' >/dev/null
+        '.[] | select(.id == "smoke") | .live == true and .health.app.fps == 60 and .health.app.pid == $pid' >/dev/null
 }
 start_venue() {
     rm -f "$T/app.pid"

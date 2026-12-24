@@ -180,7 +180,7 @@ async def records(sid, tok):
         bh = {"proto": 0, "version": ver, "spool": spool, "from": 1, "sentAt": now}
         body = frame([(bh, b""), ({"seq": seq, "at": now, "kind": "heartbeat", "responding": True,
                                    "screenshots": True},
-                                  json.dumps({"status": "ok", "fps": 60, "pid": 1}).encode())])
+                                  json.dumps({"app": {"status": "ok", "fps": 60, "pid": 1}}).encode())])
         await rec.req("heartbeat" if measuring() else "", "POST", "/api/v/%s/records" % sid, body, fh, measuring())
         if el() >= nthumb:
             nthumb = el() + 30
