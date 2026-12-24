@@ -8,7 +8,7 @@
 
 #include <TrussC.h>
 #include "HostCheck.h"
-#include "Limits.h"
+#include "StoreLimits.h"
 #include "ScheduledHours.h"
 #include "Serve.h"
 #include "Token.h"
@@ -199,7 +199,7 @@ int main(int argc, char* argv[]) {
     if (cmd == "host-selftest") return hostcheck::cmdSelftest(rest);
     // Not in the help either: the scheduled hours rules (ScheduledHours.h).
     if (cmd == "hours-selftest") return hours::cmdSelftest(rest);
-    // Not in the help either: the server retention limits (Limits.h).
+    // Not in the help either: the server retention limits (StoreLimits.h).
     if (cmd == "limits-selftest") return limits::cmdSelftest(rest);
     int rc = cli::rejectOtherBinary(true, cmd);
     if (rc >= 0) return rc;

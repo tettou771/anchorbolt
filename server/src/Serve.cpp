@@ -20,7 +20,7 @@
 #include "Serve.h"
 #include "DashboardFiles.h"
 #include "HostCheck.h"
-#include "Limits.h"
+#include "StoreLimits.h"
 #include "OAuth.h"
 #include "ScheduledHours.h"
 #include "Token.h"
