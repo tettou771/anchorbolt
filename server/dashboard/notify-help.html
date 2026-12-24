@@ -17,16 +17,19 @@ the Notify tab, hit <b>Test</b>, then <b>Save all</b>.</p>
 counted on the warning badge. Alerts from <code>anchorbolt send-message --alert</code>
 arrive as <code>send-message: &lt;text&gt;</code>.</p>
 <p><code>serve --messages-per-min &lt;n&gt;</code> (default 0 = no limit) limits
-venue alerts and notes together per app, including app alerts. Each 60 s
-window starts with its first message. Excess messages are acknowledged but
-not stored, listed or notified. When the window closes, one summary event
+every venue event of type <code>alert</code> or <code>note</code> together per
+app, whatever produced it: app alerts (<code>tc_get_alerts</code>),
+<code>send-message</code>, and the supervisor's own rare alerts (for example,
+<code>reboot failed: ...</code>). Each 60 s window starts with its first message.
+Excess messages are acknowledged but not stored, listed or notified. When the window closes, one summary event
 records the actual alert/note counts and receipt/creation time ranges:
 <code>&lt;n&gt; messages not shown (limit &lt;N&gt;/min): &lt;a&gt; alert, &lt;b&gt; note; received ..., made ...</code>.
 It is stored on the next records request after the window, the server's 10 s watcher
 pass, or a clean serve stop. A summary containing alerts is notified and
 counts on the badge; a note-only summary is just listed. Counts are kept in
-memory. Supervisor events, server-made events and venue-side sinks are not
-limited.</p>
+memory. Event types <code>restart</code>, <code>up</code>, <code>down</code>,
+<code>update</code>, <code>stop</code>, server-made events and venue-side sinks
+are not limited.</p>
 
 <h2>Slack</h2>
 <ol>

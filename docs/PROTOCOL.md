@@ -233,11 +233,14 @@ Request: framed, `Content-Type: application/vnd.anchorbolt.frames`.
 | `kind` | string | — | yes | see below; `[A-Za-z0-9._-]{1,64}` for kinds the server does not know |
 | `name` | string | — | `image` | the status image's name (app id rule) |
 | `event` | string | — | `event` | the event type: `restart`, `up`, `down`, `update`, `stop`, `alert`, `note` (missing or non-string = `alert`); string values must match `[A-Za-z0-9._-]{1,32}`, except `.` and `..`; otherwise refused as `invalid event type` |
-| `origin` | string | — | no | event source: `cli` for `send-message`, absent for other venue events; ignored by servers that do not know this field |
+| `origin` | string | — | no | optional event source: `cli` for `send-message`, absent for other venue events |
 | `responding` | bool | — | `heartbeat` | the app answers its health check (missing = true) |
 | `screenshots` | bool | — | `heartbeat` | images may leave this venue; false under `--no-screenshots` (missing = true) |
 
 The optional `origin` header does not change the event body or the protocol number (0).
+Venue and server must run the same AnchorBolt version; the version check
+refuses a mismatch. A server that does not know `note` or `origin` therefore
+does not exchange records with a venue that sends them.
 
 A record with `seq` 0 or `at` ≤ 0 is skipped without being settled.
 
@@ -529,12 +532,19 @@ this venue's version now`.
 | live | 30 fps at most; `maxWidth` 320–3840 |
 | venue request timeouts | records and log 10 s (exit drain 3 s); control 10 s, 30 s with results (exit 2 s); live 5 s (detail 30 s); pair and whoami 5 s |
 
+`--messages-per-min` counts every venue event of type `alert` or `note`,
+whatever produced it: app alerts (`tc_get_alerts`), `send-message`, and the
+supervisor's own rare alerts (for example, `reboot failed: ...`). A message
+whose row could not be written (for example, disk full, `507`) does not count
+against the limit, so its resend is not counted twice.
+
 Over-limit messages are counted, not stored, listed or notified. When the
 window closes (the next records request after it expires, the server's 10 s
 watcher pass, or
 a clean serve stop), any counts become one summary event with `origin: "server"`.
 It is an `alert` if any counted message was an alert, otherwise a `note`.
-Supervisor events and server-made events are not limited; counts stay in memory.
+Event types `restart`, `up`, `down`, `update`, `stop` and server-made events
+are not limited; counts stay in memory.
 
 ## Ids and times
 

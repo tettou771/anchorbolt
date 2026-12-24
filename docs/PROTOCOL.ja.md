@@ -224,11 +224,14 @@ request：枠、`Content-Type: application/vnd.anchorbolt.frames`。
 | `kind` | string | — | yes | 下を参照。server の知らない kind は `[A-Za-z0-9._-]{1,64}` |
 | `name` | string | — | `image` | status image の名前（app id と同じ決まり） |
 | `event` | string | — | `event` | event の種類：`restart`、`up`、`down`、`update`、`stop`、`alert`、`note`（無いか string でなければ `alert`）。string は `[A-Za-z0-9._-]{1,32}`（`.` と `..` は除く）に合わなければ `invalid event type` として断る |
-| `origin` | string | — | no | event の出所：`send-message` は `cli`、他の venue の event では省略。この項目を知らない server は無視する |
+| `origin` | string | — | no | event の出所（任意）：`send-message` は `cli`、他の venue の event では省略 |
 | `responding` | bool | — | `heartbeat` | app が health の確認に答えている（無ければ true） |
 | `screenshots` | bool | — | `heartbeat` | 画像をこの venue から出してよい。`--no-screenshots` なら false（無ければ true） |
 
 任意の header 項目 `origin` を足しても、event の body と protocol の番号（0）は変わりません。
+venue と server は同じ AnchorBolt の version が必要で、不一致は version の検査で
+断ります。そのため、`note` や `origin` を知らない server と、それを送る venue が
+record をやり取りすることはありません。
 
 `seq` が 0、または `at` が 0 以下の record は、済みにせずに飛ばします。
 
@@ -513,11 +516,17 @@ event log に1回だけこう書きます：
 | live | 毎秒30枚まで。`maxWidth` は 320〜3840 |
 | venue の request の timeout | records と log 10秒（終了時の吐き出し 3秒）。control 10秒、結果付きは30秒（終了時 2秒）。live 5秒（detail 30秒）。pair と whoami 5秒 |
 
+`--messages-per-min` は、出所に関係なく venue の `alert` / `note` をすべて数えます：
+app の alert（`tc_get_alerts`）、`send-message`、supervisor 自身のまれな alert
+（例：`reboot failed: ...`）も含みます。行を書けなかった message（disk が一杯で
+`507` になる場合など）は上限の件数に含めず、再送で二重に数えません。
+
 上限を超えた message は件数だけ数え、保存・一覧表示・通知はしません。窓が
 閉じると（期限後の次の records request、server の10秒ごとの watcher、または serve の
 正常終了時）、数えた分があれば `origin: "server"` のまとめの event を1件残します。
-alert が1件でも含まれれば `alert`、そうでなければ `note` です。supervisor の
-event と server が作る event は制限しません。件数は memory にだけ持ちます。
+alert が1件でも含まれれば `alert`、そうでなければ `note` です。event の型が
+`restart`、`up`、`down`、`update`、`stop` のものと、server が作る event は
+制限しません。件数は memory にだけ持ちます。
 
 ## id と時刻
 

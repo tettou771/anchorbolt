@@ -240,8 +240,12 @@ supervisor は回答が得られるまで `tools/list` を呼びます。失敗�
 health の周期で drain され、各エントリは通知シンク（Slack / Discord / ntfy /
 …）を発火します。文字通り誰かのスマホまで届き得ます。メッセージは自分の
 ログにも書いてください — supervisor が居なくてもローカルに残るべきものです。
-サーバーはアプリごとの1分間の alert/note イベント数を制限でき（`--messages-per-min`）、
-窓が閉じると上限を超えた分のまとめを1件保存します。
+サーバーは出所に関係なく venue の `alert` / `note` をすべて合わせて、アプリごとの
+1分間の件数を制限できます（`--messages-per-min`）。このアプリの alert
+（`tc_get_alerts`）、`send-message`、supervisor 自身のまれな alert
+（例：`reboot failed: ...`）も含みます。窓が閉じると上限を超えた分のまとめを
+1件保存します。イベントの型が `restart`、`up`、`down`、`update`、`stop` のものと、
+サーバーが作るイベントは制限しません。venue 側の通知先は独立して発火します。
 
 **入力系ツール — リモート操作へのオプトイン。** `tools/list` に
 `tc_mouse_move` か `tc_key_press` があれば、そのアプリはリモート操作に
