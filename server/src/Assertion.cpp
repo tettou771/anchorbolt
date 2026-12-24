@@ -1,4 +1,5 @@
 #include "Assertion.h"
+#include "JwtClaims.h"
 #include "common/JsonSafe.h"
 
 #include <algorithm>
@@ -21,42 +22,11 @@ string encode(string_view s) {
     return e2e::base64url(reinterpret_cast<const uint8_t*>(s.data()), s.size());
 }
 
-bool idCharacter(char ch) {
-    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
-           (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
-}
-
-bool identifier(string_view value, size_t minLength, size_t maxLength) {
-    return value.size() >= minLength && value.size() <= maxLength &&
-           all_of(value.begin(), value.end(), idCharacter);
-}
-
-bool stringClaim(const Json& j, const char* key) {
-    auto it = j.find(key);
-    return it != j.end() && it->is_string();
-}
-
-bool integerClaim(const Json& j, const char* key, int64_t& out) {
-    auto it = j.find(key);
-    if (it == j.end() || !it->is_number_integer()) return false;
-    // JsonSafe's i64 reader alone would narrow an out-of-range unsigned value.
-    if (it->is_number_unsigned() && jsafe::u64(j, key) > uint64_t(INT64_MAX))
-        return false;
-    out = jsafe::i64(j, key);
-    return true;
-}
-
-bool optionalString(const Json& j, const char* key, size_t cap, bool identifier, optional<string>& out) {
-    if (!j.contains(key)) return true;
-    if (!stringClaim(j, key)) return false;
-    string s = jsafe::str(j, key);
-    // Present but empty does not count as present.
-    if (s.empty() || s.size() > cap) return false;
-    for (unsigned char ch : s)
-        if (identifier ? !idCharacter(ch) : (ch < 0x20 || ch == 0x7f)) return false;
-    out = move(s);
-    return true;
-}
+using jwtclaims::idCharacter;
+using jwtclaims::identifier;
+using jwtclaims::stringClaim;
+using jwtclaims::integerClaim;
+using jwtclaims::optionalString;
 
 bool space(char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
@@ -129,7 +99,7 @@ Result verify(const Prepared& prepared, string_view token,
         if (header.empty() || payload.empty()) return {Reason::BadShape};
         if (header != prepared.header()) return {Reason::BadHeader};
         if (signature.size() != kSignatureLength) return {Reason::BadShape};
-        auto decodedSignature = e2e::base64urlDecode(string(signature));
+        auto decodedSignature = jwtclaims::decode(signature, kSignatureLength);
         if (!decodedSignature || decodedSignature->size() != 64) return {Reason::BadShape};
         e2e::Sig64 sig{};
         copy(decodedSignature->begin(), decodedSignature->end(), sig.begin());
@@ -139,27 +109,13 @@ Result verify(const Prepared& prepared, string_view token,
 
         if (!identifier(expectedNonce, kMinNonceLength, kMaxNonceLength))
             return {Reason::BadNonce};
-        auto decodedPayload = e2e::base64urlDecode(string(payload));
+        auto decodedPayload = jwtclaims::decode(payload, kMaxPayloadLength);
         if (!decodedPayload) return {Reason::BadShape};
         string raw(decodedPayload->begin(), decodedPayload->end());
-        // The JSON lexer treats a literal NUL as end-of-input. It cannot
-        // occur in JSON text (an escaped \u0000 inside a string is fine).
-        if (raw.find('\0') != string::npos) return {Reason::BadPayload};
-        // The payload cap bounds the total storage for decoded root keys.
-        set<string> seen;
-        bool duplicate = false;
-        // nlohmann 3.12.0 keeps the last duplicate value. Its callback sees
-        // decoded keys before that overwrite, at depth 1 for the root object.
-        auto callback = [&](int depth, Json::parse_event_t event, Json& value) {
-            if (depth == 1 && event == Json::parse_event_t::key) {
-                const string& key = value.get_ref<const string&>();
-                if (!seen.insert(key).second) duplicate = true;
-            }
-            return true;
-        };
-        Json j = Json::parse(raw, callback, false);
-        if (j.is_discarded() || !j.is_object()) return {Reason::BadPayload};
-        if (duplicate) return {Reason::DuplicateClaim};
+        Json j;
+        auto parsed = jwtclaims::parseObject(raw, kMaxPayloadLength, j, false);
+        if (parsed == jwtclaims::ObjectResult::BadObject) return {Reason::BadPayload};
+        if (parsed == jwtclaims::ObjectResult::Duplicate) return {Reason::DuplicateClaim};
         if (!stringClaim(j, "nonce")) return {Reason::BadNonce};
         const string nonce = jsafe::str(j, "nonce");
         if (!identifier(nonce, kMinNonceLength, kMaxNonceLength) || nonce != expectedNonce)

@@ -127,6 +127,9 @@ jobs:
           "$server" limits-selftest
           # The server's signed login assertions.
           "$server" assertion-selftest
+          # Outbound HTTPS policy and the OIDC relying party (no network).
+          "$server" fetch-selftest
+          "$server" oidc-selftest
           # The server's login cookie names and the tags of its HTTP routes.
           "$server" auth-selftest
           # Notification retries and queue overflow summaries (no network).

@@ -10,6 +10,8 @@
 #include "Assertion.h"
 #include "HostCheck.h"
 #include "HttpAuth.h"
+#include "HttpsFetch.h"
+#include "Oidc.h"
 #include "StoreLimits.h"
 #include "ScheduledHours.h"
 #include "Serve.h"
@@ -139,6 +141,14 @@ static void printHelp(bool verbose) {
         "                     the dashboard hides them. E.g. a shared hosting box:\n"
         "                     --allow-commands restart (no live)\n"
         "\n"
+        "  OpenID Connect sign-in (requires an https --public-url):\n"
+        "  --oidc-issuer <url>   https issuer identifier; paired with --oidc-client-id\n"
+        "  --oidc-client-id <id> registered client id (1..255 printable ASCII bytes)\n"
+        "  --oidc-client-secret-file <path>  secret file, trimmed (1..1024 bytes)\n"
+        "                     Or set ANCHORBOLT_OIDC_CLIENT_SECRET; never give both.\n"
+        "  --oidc-ca-file <pem>  use this CA bundle instead of system trust\n"
+        "  --oidc-same-origin    require both endpoints on the issuer's origin\n"
+        "\n"
         "  Fleet-wide notifications: <data>/sinks.json (edited on the dashboard's\n"
         "  Notify tab; same engine + presets as the venue-side 'sinks' config, plus\n"
         "  per-sink 'scope' [groups / app:<id>] and serve-only events approval /\n"
@@ -208,6 +218,9 @@ int main(int argc, char* argv[]) {
     if (cmd == "limits-selftest") return limits::cmdSelftest(rest);
     // Not in the help: signed login assertions and their claim boundaries.
     if (cmd == "assertion-selftest") return assertion::cmdSelftest(rest);
+    // Not in the help: HTTPS policy and OpenID Connect claim/flow checks.
+    if (cmd == "fetch-selftest") return httpsfetch::cmdSelftest(rest);
+    if (cmd == "oidc-selftest") return oidc::cmdSelftest(rest);
     // Not in the help: exact cookies, cookie attributes and HTTP route tags.
     if (cmd == "auth-selftest") return httpauth::cmdSelftest(rest);
     // Not in the help either: notification retries and queue overflow summaries.

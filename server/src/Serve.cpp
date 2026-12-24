@@ -23,6 +23,7 @@
 #include "HttpAuth.h"
 #include "StoreLimits.h"
 #include "OAuth.h"
+#include "Oidc.h"
 #include "ScheduledHours.h"
 #include "Token.h"
 #include "common/Control.h"
@@ -47,6 +48,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <mutex>
@@ -102,6 +104,10 @@ struct ServeOptions {
     string bindAddr;          // IPv4 address to listen on; empty = all interfaces
     bool   requireAuth = false; // never fall back to the open dashboard
     string publicUrl;         // --public-url: our own address (OAuth); empty = per request
+    oidc::Config oidcConfig;
+    optional<string> oidcSecretFile;
+    bool oidcOption = false, oidcEnabled = false;
+    bool publicUrlOption = false;
     optional<string> allowCommands;  // --allow-commands: command groups sent to
                                      // venues (unset = all of them)
     int    threads = kDefaultThreads;  // HTTP worker threads kept running
@@ -2635,12 +2641,21 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
         else if (a == "--require-auth")      { opt.requireAuth = true; }
         else if (a == "--public-url") {
             auto v = next("--public-url"); if (!v) return false;
-            string err;
             opt.publicUrl = *v;
-            if (!oauth::normalizePublicUrl(opt.publicUrl, &err)) {
-                cerr << "anchorbolt-server serve: --public-url " << err << ", got '" << *v << "'" << endl;
-                return false;
-            }
+            opt.publicUrlOption = true;
+        }
+        else if (a == "--oidc-issuer" || a == "--oidc-client-id" ||
+                 a == "--oidc-client-secret-file" || a == "--oidc-ca-file") {
+            auto v = next(a.c_str()); if (!v) return false;
+            opt.oidcOption = true;
+            if (a == "--oidc-issuer") opt.oidcConfig.issuer = *v;
+            else if (a == "--oidc-client-id") opt.oidcConfig.clientId = *v;
+            else if (a == "--oidc-client-secret-file") opt.oidcSecretFile = *v;
+            else opt.oidcConfig.caFile = *v;
+        }
+        else if (a == "--oidc-same-origin") {
+            opt.oidcOption = true;
+            opt.oidcConfig.sameOrigin = true;
         }
         else if (a == "--threads") {
             auto v = next("--threads"); if (!v) return false;
@@ -2705,11 +2720,64 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
             return false;
         }
     }
+    string reason, warning;
+    opt.oidcConfig.publicUrl = opt.publicUrl;
+    if (!oidc::validateOptions(opt.oidcConfig, opt.oidcSecretFile, opt.oidcOption,
+                               getenv("ANCHORBOLT_OIDC_CLIENT_SECRET"), opt.oidcEnabled, reason, warning)) {
+        cerr << "anchorbolt-server serve: " << reason << endl;
+        return false;
+    }
+    if (!warning.empty()) logWarning("oidc") << warning;
+    if (opt.publicUrlOption && !oauth::normalizePublicUrl(opt.publicUrl, &reason)) {
+        cerr << "anchorbolt-server serve: --public-url " << reason << ", got '" << opt.publicUrl << "'" << endl;
+        return false;
+    }
+    opt.oidcConfig.publicUrl = opt.publicUrl;
     opt.retention = limits::resolve(opt.retention);
     return true;
 }
 
 
+
+constexpr const char* kOidcCookieFlags = "; HttpOnly; Secure; SameSite=Lax; Path=/";
+
+void oidcHeaders(httplib::Response& res, bool callback) {
+    res.set_header("Cache-Control", "no-store");
+    res.set_header("Referrer-Policy", "no-referrer");
+    if (callback)
+        res.set_header("Set-Cookie", string("__Host-aboidc=") + kOidcCookieFlags + "; Max-Age=0");
+}
+
+void oidcPage(httplib::Response& res, int status, const string& text) {
+    string escaped;
+    for (char ch : text) {
+        switch (ch) {
+        case '&': escaped += "&amp;"; break;
+        case '<': escaped += "&lt;"; break;
+        case '>': escaped += "&gt;"; break;
+        case '"': escaped += "&quot;"; break;
+        case '\'': escaped += "&#39;"; break;
+        default: escaped += ch;
+        }
+    }
+    res.status = status;
+    res.set_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'");
+    res.set_content("<!doctype html><meta charset=\"utf-8\"><title>Sign in</title>"
+                    "<pre style=\"white-space:pre-wrap\">" + escaped + "</pre>", "text/html; charset=utf-8");
+}
+
+string oidcShellArg(const string& value) {
+    string out = "'";
+    for (char ch : value) out += ch == '\'' ? "'\\''" : string(1, ch);
+    return out + "'";
+}
+
+bool oidcDocument(const httplib::Request& req, httplib::Response& res) {
+    if (!req.has_header("Sec-Fetch-Dest") || req.get_header_value("Sec-Fetch-Dest") == "document") return true;
+    logWarning("oidc") << "login refused: not a document request";
+    oidcPage(res, 403, "Sign-in needs a document request");
+    return false;
+}
 
 // Same U+FFFD-replacing dump as the agent side: stored log text can carry
 // invalid UTF-8 (localized toolchains), and a search result must not crash
@@ -3682,7 +3750,8 @@ bool acceptsConnections(const string& host, int port) {
 } // namespace
 
 static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
-                        const ServeOptions& opt, const fs::path& dataDir) {
+                        const ServeOptions& opt, const fs::path& dataDir,
+                        shared_ptr<oidc::Client> oidcClient = {}) {
     // Agent authentication: every ingest and command-channel request must present a
     // valid token for its app id. Secure by default — an app reaches the fleet
     // only with a token minted here (via `token agent new` or a pairing code);
@@ -3860,6 +3929,9 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // Each refused name is logged once, for the first kMaxRefusedHosts names.
     svr.set_pre_routing_handler([dataDir, names = hostcheck::ownNames(hostcheck::machineName(), opt.publicUrl)](
                                     const httplib::Request& req, httplib::Response& res) {
+        // Even an early Host refusal expires callback state and stays private.
+        if (req.path == "/auth/oidc/callback") oidcHeaders(res, true);
+        else if (req.path == "/auth/oidc/login") oidcHeaders(res, false);
         if (req.path.rfind(proto::kPrefix, 0) == 0) return httplib::Server::HandlerResponse::Unhandled;
         string host = req.get_header_value("Host");
         if (hostcheck::allowed(host, names) || token::operatorsEnabled(dataDir.string()))
@@ -3884,8 +3956,57 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         return httplib::Server::HandlerResponse::Handled;
     });
 
-    // Login: token in, HttpOnly cookie out. The dashboard shows an overlay
-    // on any 401 and posts here.
+    // The login overlay keeps token/code login alongside optional OIDC.
+    routes.Get("/api/login/options", [oidcClient](const httplib::Request&, httplib::Response& res) {
+        res.set_content(Json({{"oidc", bool(oidcClient)}}).dump(), "application/json");
+    });
+    routes.Get("/auth/oidc/login", [oidcClient](const httplib::Request& req, httplib::Response& res) {
+        if (!oidcClient) { oidcPage(res, 404, "Not found"); return; }
+        if (!oidcDocument(req, res)) return;
+        string path = req.has_param("return") ? req.get_param_value("return") : "/";
+        auto result = oidcClient->beginLogin(path);
+        if (!result.cookie.empty())
+            res.set_header("Set-Cookie", "__Host-aboidc=" + result.cookie + kOidcCookieFlags + "; Max-Age=600");
+        if (result.status != 302) {
+            logWarning("oidc") << result.logReason;
+            oidcPage(res, result.status, result.page);
+            return;
+        }
+        res.set_redirect(result.location, 302);
+    });
+    routes.Get("/auth/oidc/callback", [oidcClient, dataDir](const httplib::Request& req, httplib::Response& res) {
+        if (!oidcClient) { oidcPage(res, 404, "Not found"); return; }
+        if (!oidcDocument(req, res)) return;
+        oidc::Parameters params(req.params.begin(), req.params.end());
+        auto result = oidcClient->finishLogin(httpauth::cookieValue(req, "__Host-aboidc"), params, time(nullptr));
+        if (result.status != 302) {
+            logWarning("oidc") << result.logReason;
+            oidcPage(res, result.status, result.page);
+            return;
+        }
+        auto op = token::operatorByOidc(dataDir.string(), result.claims.iss, result.claims.sub);
+        if (!op) {
+            logWarning("oidc") << "not a member: iss=" << token::exactText(result.claims.iss)
+                               << " sub=" << token::exactText(result.claims.sub);
+            oidcPage(res, 403, "This account is not a member of this server\n\nIssuer: " + result.claims.iss +
+                     "\nSubject: " + result.claims.sub +
+                     "\n\nanchorbolt-server token operator bind-oidc <name> --issuer " +
+                     oidcShellArg(result.claims.iss) + " --subject " + oidcShellArg(result.claims.sub));
+            return;
+        }
+        string session = token::mintSession(dataDir.string(), op->name);
+        if (session.empty()) {
+            logWarning("oidc") << "login refused: could not mint session";
+            oidcPage(res, 500, "Could not mint session");
+            return;
+        }
+        res.set_header("Set-Cookie", g_cookieNames.session + "=" + session + cookieFlags(req) + "; Max-Age=2592000");
+        expirePlainCookies(req, res, dataDir);
+        res.set_redirect(oidc::safeReturnPath(result.returnPath) ? result.returnPath : "/", 302);
+        logNotice("oidc") << "signed in '" << token::plainText(op->name) << "'";
+    });
+
+    // Login: token in, HttpOnly cookie out.
     routes.Post("/api/login", [dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireJson(req, res)) return;
         Json body;
@@ -5889,12 +6010,16 @@ int cmdServe(const vector<string>& args) {
     g_publicUrlSet = !opt.publicUrl.empty();
     httplib::Server svr;
     httpauth::RouteRecorder routes(svr);
-    mountRoutes(svr, routes, opt, dataDir);
+    shared_ptr<oidc::Client> oidcClient;
+    if (opt.oidcEnabled) oidcClient = make_shared<oidc::Client>(opt.oidcConfig);
+    mountRoutes(svr, routes, opt, dataDir, oidcClient);
     auto problems = httpauth::routeProblems(routes.seen());
     if (!problems.empty()) {
         for (const auto& problem : problems) cerr << problem << endl;
         return 1;
     }
+
+    if (oidcClient) oidcClient->startupProbe();
 
     signal(SIGINT, onSignal);
     signal(SIGTERM, onSignal);

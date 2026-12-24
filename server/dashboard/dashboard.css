@@ -97,9 +97,10 @@
   #loginTok { background: #1e2128; border: 1px solid #2a2e36; border-radius: 6px;
               color: #d4d7dd; padding: 9px 12px; font-size: 14px; outline: none; }
   #loginTok:focus { border-color: #3d4450; }
-  #loginBtn { background: #1c2a3a; color: #79b8ff; border: 1px solid #2c405a;
+  #loginBtn, #loginOidc { background: #1c2a3a; color: #79b8ff; border: 1px solid #2c405a;
               border-radius: 6px; font-size: 14px; padding: 8px; cursor: pointer; }
-  #loginBtn:hover { background: #223449; }
+  #loginOidc { text-align: center; text-decoration: none; }
+  #loginBtn:hover, #loginOidc:hover { background: #223449; }
   #loginErr { color: #ff8a80; font-size: 12px; text-align: center; min-height: 16px; }
 
   /* ---- detail view ---- */
