@@ -1,4 +1,5 @@
 #include "OAuth.h"
+#include "HttpAuth.h"
 #include "FileStamp.h"
 #include "RegistryLock.h"
 #include "Sha.h"
@@ -1480,7 +1481,7 @@ Stored revokeGrant(const string& dataDir, const string& id, const string& by, co
     return notes.empty() ? Stored::NotFound : Stored::Ok;
 }
 
-void mount(httplib::Server& svr, const Options& opt) {
+void mount(httpauth::RouteRecorder& routes, const Options& opt) {
     g_opt = opt;
 
     // Where OAuth is not offered (open mode, plain http) its endpoints do not
@@ -1488,15 +1489,15 @@ void mount(httplib::Server& svr, const Options& opt) {
     using Handler = function<void(const httplib::Request&, httplib::Response&, const string& base)>;
     using BodyHandler = function<void(const httplib::Request&, httplib::Response&,
                                       const httplib::ContentReader&, const string& base)>;
-    auto get = [&svr](const string& path, Handler h) {
-        svr.Get(path, [h](const httplib::Request& req, httplib::Response& res) {
+    auto get = [&routes](const string& path, Handler h) {
+        routes.Get(path, [h](const httplib::Request& req, httplib::Response& res) {
             string base = offeredBase(req);
             if (base.empty()) { res.status = 404; return; }
             h(req, res, base);
         });
     };
-    auto post = [&svr](const string& path, BodyHandler h) {
-        svr.Post(path, [h](const httplib::Request& req, httplib::Response& res,
+    auto post = [&routes](const string& path, BodyHandler h) {
+        routes.Post(path, [h](const httplib::Request& req, httplib::Response& res,
                            const httplib::ContentReader& reader) {
             string base = offeredBase(req);
             if (base.empty()) { res.status = 404; return; }
@@ -1533,7 +1534,7 @@ void mount(httplib::Server& svr, const Options& opt) {
     post("/oauth/revoke", [](auto& req, auto& res, auto& reader, auto&) { handleRevoke(req, res, reader); });
 
     // Settings, "AI clients": everyone sees and ends their own, an admin all.
-    svr.Get("/api/ai-clients", [](const httplib::Request& req, httplib::Response& res) {
+    routes.Get("/api/ai-clients", [](const httplib::Request& req, httplib::Response& res) {
         noStore(res);
         if (!token::operatorsEnabled(g_opt.dataDir)) {   // open mode: no login, no OAuth
             replyJson(res, Json{{"offered", false}, {"reason", "open"}, {"clients", Json::array()}});
@@ -1555,7 +1556,7 @@ void mount(httplib::Server& svr, const Options& opt) {
         if (base.empty()) reply["reason"] = "https";
         replyJson(res, reply);
     });
-    svr.Post("/api/ai-clients/revoke", [](const httplib::Request& req, httplib::Response& res,
+    routes.Post("/api/ai-clients/revoke", [](const httplib::Request& req, httplib::Response& res,
                                           const httplib::ContentReader& reader) {
         noStore(res);
         auto op = sessionOf(req);

@@ -20,6 +20,7 @@
 #include "Serve.h"
 #include "DashboardFiles.h"
 #include "HostCheck.h"
+#include "HttpAuth.h"
 #include "StoreLimits.h"
 #include "OAuth.h"
 #include "ScheduledHours.h"
@@ -282,6 +283,9 @@ int g_liveModeResetSec = 10 * 60;
 // --remote-desktop-links off: the dashboard gets no remote desktop IDs or
 // links (the venues' reports are still kept).
 bool g_rdLinks = true;
+// Login cookie names and public URL presence (set in cmdServe).
+httpauth::CookieNames g_cookieNames = httpauth::cookieNamesFor("");
+bool g_publicUrlSet = false;
 
 
 constexpr size_t kLogRingSize = 500;
@@ -2565,12 +2569,18 @@ void pruneData(const fs::path& dataDir, const limits::Retention& retention) {
 // App ids become directory names — restrict to a safe charset.
 bool validAppId(const string& id) { return proto::validId(id); }
 
-// Cookie attributes. Secure is added when the request reached us over HTTPS
-// (a reverse proxy says so with X-Forwarded-Proto); plain-http LAN use keeps
-// working without it.
 string cookieFlags(const httplib::Request& req) {
-    return string("; HttpOnly; SameSite=Lax; Path=/") +
-           (oauth::requestScheme(req) == "https" ? "; Secure" : "");
+    return httpauth::cookieAttributes(g_cookieNames, g_publicUrlSet, oauth::requestScheme(req) == "https");
+}
+
+// End sessions left by a version that used plain names on HTTPS. The plain
+// name is read only for revocation, never to authenticate in this mode.
+void expirePlainCookies(const httplib::Request& req, httplib::Response& res, const fs::path& dataDir) {
+    if (!g_cookieNames.secure) return;
+    string old = httpauth::cookieValue(req, "abtoken");
+    if (old.rfind("os-", 0) == 0) token::revokeSession(dataDir.string(), old);
+    for (const char* name : {"abtoken", "abshare"})
+        res.set_header("Set-Cookie", string(name) + "=" + cookieFlags(req) + "; Max-Age=0");
 }
 
 // State-changing endpoints that take a JSON body want it declared as such.
@@ -3677,48 +3687,8 @@ bool acceptsConnections(const string& host, int port) {
 
 } // namespace
 
-int cmdServe(const vector<string>& args) {
-    ServeOptions opt;
-    if (!parseArgs(args, opt)) return 1;
-    if (opt.allowCommands) {
-        string err;
-        if (!setAllowedCommands(*opt.allowCommands, err)) {
-            cerr << "anchorbolt-server serve: " << kAllowCommandsFlag << ": " << err
-                 << " (groups: restart, live, update, call, reboot; or none)" << endl;
-            return 1;
-        }
-    }
-    // A serve already on this port (a double start) would otherwise listen
-    // beside it on some systems and take half its requests unnoticed: stop
-    // here, before anything is bound or written. The default bind serves both
-    // stacks, so both loopbacks are tried.
-    {
-        vector<string> probes;
-        if (opt.bindAddr.empty()) probes = {"::1", "127.0.0.1"};
-        else if (opt.bindAddr == "0.0.0.0") probes = {"127.0.0.1"};
-        else probes = {opt.bindAddr};
-        for (auto& host : probes) {
-            if (!acceptsConnections(host, opt.port)) continue;
-            cerr << "anchorbolt-server serve: something is already listening on "
-                 << (host.find(':') != string::npos ? "[" + host + "]" : host) << ":" << opt.port
-                 << " (another serve?); not starting" << endl;
-            return 1;
-        }
-    }
-#ifndef _WIN32
-    umask(077);   // new data files (registries, logs, images) are owner-only
-#endif
-    token::setRequireAuth(opt.requireAuth);
-
-    fs::path dataDir = fs::absolute(opt.dataDir);
-    error_code ec;
-    fs::create_directories(dataDir, ec);
-    if (ec) {
-        cerr << "anchorbolt-server serve: cannot create data dir " << dataDir.string() << endl;
-        return 1;
-    }
-    g_agents.dataDir = dataDir;
-
+static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
+                        const ServeOptions& opt, const fs::path& dataDir) {
     // Agent authentication: every ingest and command-channel request must present a
     // valid token for its app id. Secure by default — an app reaches the fleet
     // only with a token minted here (via `token agent new` or a pairing code);
@@ -3736,23 +3706,14 @@ int cmdServe(const vector<string>& args) {
     // itself (HttpOnly — set by /api/login, sent automatically by <img> tags
     // too, which Authorization headers can't do); verification re-hashes per
     // request, so revoking an operator locks them out on their next poll.
-    auto cookieNamed = [](const httplib::Request& req, const char* name) -> string {
-        string c = req.get_header_value("Cookie");
-        string key = string(name) + "=";
-        size_t pos = c.find(key);
-        if (pos == string::npos) return "";
-        pos += key.size();
-        size_t end = c.find(';', pos);
-        return c.substr(pos, end == string::npos ? string::npos : end - pos);
-    };
     // Two cookies: abtoken is the real login (persistent), abshare is a share
     // session (browser-session cookie) that OVERLAYS it while present — so
     // opening a share link shows the shared view without forgetting who you
     // are; exiting the share (or closing the browser) restores the login.
-    auto cookieToken = [cookieNamed, dataDir](const httplib::Request& req) -> string {
-        string sh = cookieNamed(req, "abshare");
+    auto cookieToken = [dataDir](const httplib::Request& req) -> string {
+        string sh = httpauth::cookieValue(req, g_cookieNames.share);
         if (!sh.empty() && token::verifyOperator(dataDir.string(), sh)) return sh;
-        return cookieNamed(req, "abtoken");
+        return httpauth::cookieValue(req, g_cookieNames.session);
     };
     // Minimum-role gate: viewer=1 operator=2 admin=3. Open mode admits all.
     auto requireRole = [dataDir, cookieToken](const httplib::Request& req,
@@ -3797,7 +3758,6 @@ int cmdServe(const vector<string>& args) {
         return opSeesApp(currentOp(req), dataDir.string(), appId);
     };
 
-    httplib::Server svr;
     svr.set_payload_max_length(kMaxPayloadBytes);
     // Keep-alive: httplib serves a connection on one worker thread until it
     // has been idle this long, waking every 10 ms meanwhile. Venues and
@@ -3932,7 +3892,7 @@ int cmdServe(const vector<string>& args) {
 
     // Login: token in, HttpOnly cookie out. The dashboard shows an overlay
     // on any 401 and posts here.
-    svr.Post("/api/login", [dataDir](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/login", [dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireJson(req, res)) return;
         Json body;
         try {
@@ -3954,7 +3914,7 @@ int cmdServe(const vector<string>& args) {
         // carries the operator token itself, and a session can be ended
         // server-side (logout, expiry).
         if (tok.rfind("sh-", 0) == 0) {
-            res.set_header("Set-Cookie", "abshare=" + tok + cookieFlags(req));
+            res.set_header("Set-Cookie", g_cookieNames.share + "=" + tok + cookieFlags(req));
         } else {
             string cookieTok = tok;
             if (tok.rfind("op-", 0) == 0) {
@@ -3965,9 +3925,10 @@ int cmdServe(const vector<string>& args) {
                     return;
                 }
             }
-            res.set_header("Set-Cookie", "abtoken=" + cookieTok + cookieFlags(req) +
+            res.set_header("Set-Cookie", g_cookieNames.session + "=" + cookieTok + cookieFlags(req) +
                            "; Max-Age=2592000");
         }
+        expirePlainCookies(req, res, dataDir);
         res.set_content(Json({{"name", op->name}, {"role", op->role}}).dump(),
                         "application/json");
     });
@@ -3976,7 +3937,7 @@ int cmdServe(const vector<string>& args) {
     // THEMSELVES (another session, same identity — no admin needed, no op-
     // token ever travels through a chat). Share overlays can't: "share" is a
     // pseudo-identity with no operator record to log into.
-    svr.Post("/api/my/login-code", [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/my/login-code", [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res) {
         string d = dataDir.string();
         auto op = token::verifyOperator(d, cookieToken(req));
         if (!op) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
@@ -3986,21 +3947,21 @@ int cmdServe(const vector<string>& args) {
     });
 
     // Drop only the share overlay: back to whoever was logged in underneath.
-    svr.Post("/api/share/exit", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Set-Cookie", "abshare=" + cookieFlags(req) + "; Max-Age=0");
+    routes.Post("/api/share/exit", [](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Set-Cookie", g_cookieNames.share + "=" + cookieFlags(req) + "; Max-Age=0");
         res.set_content("ok", "text/plain");
     });
 
 
     // OAuth for /mcp: discovery, registration, consent, tokens.
-    oauth::mount(svr, {dataDir.string(), opt.publicUrl, opt.autoApprove,
-                       [cookieNamed](const httplib::Request& req) { return cookieNamed(req, "abtoken"); }});
+    oauth::mount(routes, {dataDir.string(), opt.publicUrl, opt.autoApprove,
+                       [](const httplib::Request& req) { return httpauth::cookieValue(req, g_cookieNames.session); }});
 
     // The fleet server is itself an MCP server. Auth: Bearer operator token
     // or an OAuth access token (Authorization header; the dashboard cookie
     // also works, for an access token it does not). Open mode admits everyone
     // at admin rank.
-    svr.Post("/mcp", [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/mcp", [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res) {
         int rank = 3;
         string d = dataDir.string();
         optional<token::Operator> op;  // nullopt = open mode / full visibility
@@ -4061,17 +4022,18 @@ int cmdServe(const vector<string>& args) {
         res.set_content(dumpSafeS(reply), "application/json");
     });
 
-    svr.Post("/api/logout", [dataDir, cookieNamed](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/logout", [dataDir](const httplib::Request& req, httplib::Response& res) {
         // End the session on the server too, not just in the browser.
-        string cur = cookieNamed(req, "abtoken");
+        string cur = httpauth::cookieValue(req, g_cookieNames.session);
         if (cur.rfind("os-", 0) == 0) token::revokeSession(dataDir.string(), cur);
-        res.set_header("Set-Cookie", "abtoken=" + cookieFlags(req) + "; Max-Age=0");
-        res.set_header("Set-Cookie", "abshare=" + cookieFlags(req) + "; Max-Age=0");
+        res.set_header("Set-Cookie", g_cookieNames.session + "=" + cookieFlags(req) + "; Max-Age=0");
+        res.set_header("Set-Cookie", g_cookieNames.share + "=" + cookieFlags(req) + "; Max-Age=0");
+        expirePlainCookies(req, res, dataDir);
         res.set_content("ok", "text/plain");
     });
 
     // Who am I? Drives the login overlay and role-based UI hiding.
-    svr.Get("/api/me", [dataDir, cookieToken, cookieNamed](const httplib::Request& req, httplib::Response& res) {
+    routes.Get("/api/me", [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res) {
         string d = dataDir.string();
         // commands: the command groups this server sends (--allow-commands);
         // the dashboard hides the controls of the others.
@@ -4091,10 +4053,10 @@ int cmdServe(const vector<string>& args) {
                    {"commands", allowedGroupsJson()}, {"liveIdleSec", g_liveIdleSec}};
         // Viewing through a share overlay? Say so, and whether a real login is
         // waiting underneath (drives the "shared view — exit" capsule).
-        string sh = cookieNamed(req, "abshare");
+        string sh = httpauth::cookieValue(req, g_cookieNames.share);
         if (!sh.empty() && token::verifyOperator(d, sh)) {
             me["share"] = true;
-            me["hasLogin"] = token::verifyOperator(d, cookieNamed(req, "abtoken")).has_value();
+            me["hasLogin"] = token::verifyOperator(d, httpauth::cookieValue(req, g_cookieNames.session)).has_value();
         }
         res.set_content(me.dump(), "application/json");
     });
@@ -4126,7 +4088,7 @@ int cmdServe(const vector<string>& args) {
     };
 
     // Assign an app to a group (empty group removes it).
-    svr.Post("/api/admin/group", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/admin/group", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
@@ -4138,7 +4100,7 @@ int cmdServe(const vector<string>& args) {
 
     // Hide an app from the wall (restorable — not a delete). Kept in the app
     // registry, so it stays hidden across restarts; flushed immediately.
-    svr.Post("/api/admin/app/hide", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/admin/app/hide", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
@@ -4155,7 +4117,7 @@ int cmdServe(const vector<string>& args) {
     // operator and up write them from a dashboard session. Every change is
     // an event: the app's event list, or for the serve-wide one the serve
     // log and state/tenant-events.jsonl.
-    svr.Post("/api/app/description", [dataDir, requireSession, appVisible, currentOp, parseBody](
+    routes.Post("/api/app/description", [dataDir, requireSession, appVisible, currentOp, parseBody](
                                           const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
         Json body;
@@ -4192,7 +4154,7 @@ int cmdServe(const vector<string>& args) {
     // (operator and up, dashboard session, app in scope), read by every role
     // on /api/apps. {"app", "scheduledHours": {tz, week} | null}; null clears
     // them (back to unset). Every change is an app event.
-    svr.Post("/api/app/scheduled-hours", [dataDir, requireSession, appVisible, currentOp, parseBody](
+    routes.Post("/api/app/scheduled-hours", [dataDir, requireSession, appVisible, currentOp, parseBody](
                                               const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
         Json body;
@@ -4238,7 +4200,7 @@ int cmdServe(const vector<string>& args) {
         res.set_content("ok", "text/plain");
     });
 
-    svr.Get("/api/tenant", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
+    routes.Get("/api/tenant", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         lock_guard<mutex> lock(g_tenantMutex);
         res.set_content(dumpSafeS(loadTenant(dataDir)), "application/json");
@@ -4246,7 +4208,7 @@ int cmdServe(const vector<string>& args) {
 
     // The serve-wide description belongs to everyone in this serve, so an
     // operator whose scope is narrowed to some apps cannot change it.
-    svr.Post("/api/tenant/description", [dataDir, requireSession, currentOp, parseBody](
+    routes.Post("/api/tenant/description", [dataDir, requireSession, currentOp, parseBody](
                                              const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
         auto op = currentOp(req);
@@ -4291,7 +4253,7 @@ int cmdServe(const vector<string>& args) {
     // A call's arguments only for whom /api/approvals/decide admits: an
     // operator+ dashboard session (the list is in their scope already), or
     // anyone in open mode. Viewers and share links get the entry without them.
-    svr.Get("/api/approvals", [dataDir, requireRole, currentOp, cookieToken](const httplib::Request& req, httplib::Response& res) {
+    routes.Get("/api/approvals", [dataDir, requireRole, currentOp, cookieToken](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         auto op = currentOp(req);
         string d = dataDir.string();
@@ -4310,7 +4272,7 @@ int cmdServe(const vector<string>& args) {
     });
 
     // Human decision from the dashboard: operator+ whose scope covers the app.
-    svr.Post("/api/approvals/decide", [dataDir, requireSession, currentOp, parseBody](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/approvals/decide", [dataDir, requireSession, currentOp, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
@@ -4343,7 +4305,7 @@ int cmdServe(const vector<string>& args) {
 
     // Notify sinks (settings "Notify" tab): the raw sinks.json array. Admin
     // only — webhook URLs are secrets, and admins are the ones who manage them.
-    svr.Get("/api/admin/sinks", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
+    routes.Get("/api/admin/sinks", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json arr = Json::array();
         ifstream in(sinksPath(dataDir));
@@ -4358,7 +4320,7 @@ int cmdServe(const vector<string>& args) {
     });
 
     // Replace the whole sink list and re-arm the notifier immediately.
-    svr.Post("/api/admin/sinks", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/admin/sinks", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
@@ -4392,7 +4354,7 @@ int cmdServe(const vector<string>& args) {
     // Fire a "test" event through ONE sink config (as posted, not as saved) so
     // a URL can be verified before committing it. Synchronous: waits for the
     // delivery attempt and reports whether it went out.
-    svr.Post("/api/admin/sinks/test", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/admin/sinks/test", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
@@ -4452,12 +4414,12 @@ int cmdServe(const vector<string>& args) {
         return false;
     };
 
-    svr.Get("/api/admin/operators", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
+    routes.Get("/api/admin/operators", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         res.set_content(dumpSafeS(token::listOperators(dataDir.string())), "application/json");
     });
 
-    svr.Post("/api/admin/operator/new", [operatorStored, dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/admin/operator/new", [operatorStored, dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
@@ -4476,11 +4438,11 @@ int cmdServe(const vector<string>& args) {
     // Share links: a viewer-scoped token delivered as a URL (?share=...). Admin
     // mints one with a scope + optional expiry; recipients get read-only access
     // to just those apps, no login. The token is shown once (it's in the URL).
-    svr.Get("/api/admin/shares", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
+    routes.Get("/api/admin/shares", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         res.set_content(dumpSafeS(token::listShares(dataDir.string())), "application/json");
     });
-    svr.Post("/api/admin/share/new", [dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/admin/share/new", [dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
@@ -4490,7 +4452,7 @@ int cmdServe(const vector<string>& args) {
         if (tok.empty()) { res.status = 500; res.set_content("could not mint share", "text/plain"); return; }
         res.set_content(dumpSafeS(Json({{"token", tok}})), "application/json");
     });
-    svr.Post("/api/admin/share/revoke", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/admin/share/revoke", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
@@ -4500,7 +4462,7 @@ int cmdServe(const vector<string>& args) {
         res.set_content("ok", "text/plain");
     });
 
-    svr.Post("/api/admin/operator/revoke", [operatorStored, dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/admin/operator/revoke", [operatorStored, dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
@@ -4508,7 +4470,7 @@ int cmdServe(const vector<string>& args) {
         res.set_content("ok", "text/plain");
     });
 
-    svr.Post("/api/admin/operator/scope", [operatorStored, dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/admin/operator/scope", [operatorStored, dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
@@ -4517,12 +4479,12 @@ int cmdServe(const vector<string>& args) {
         res.set_content("ok", "text/plain");
     });
 
-    svr.Get("/api/admin/agents", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
+    routes.Get("/api/admin/agents", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         res.set_content(dumpSafeS(token::listAgents(dataDir.string())), "application/json");
     });
 
-    svr.Post("/api/admin/agent/revoke", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/admin/agent/revoke", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
@@ -4542,7 +4504,7 @@ int cmdServe(const vector<string>& args) {
 
     // Mint a single-use pairing code for an app. Its supervisor redeems it
     // with `anchorbolt start --pair <code>` — no token ever gets copied by hand.
-    svr.Post("/api/admin/pair-code", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/admin/pair-code", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
@@ -4554,7 +4516,7 @@ int cmdServe(const vector<string>& args) {
 
     // Mint a single-use login code for an operator (dashboard sign-in without
     // pasting the op-... token).
-    svr.Post("/api/admin/login-code", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/admin/login-code", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
@@ -4572,7 +4534,7 @@ int cmdServe(const vector<string>& args) {
     // Operator login by code: redeem, mint a SESSION token (os-...), set the
     // same abtoken cookie. The session resolves back to the operator on every
     // request, so revoking the operator kills the session automatically.
-    svr.Post("/api/login/code", [dataDir, parseBody](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/login/code", [dataDir, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (codeGuardBlocked()) { res.status = 429; res.set_content("too many attempts, try later", "text/plain"); return; }
         Json body;
         if (!parseBody(req, res, body)) return;
@@ -4587,8 +4549,9 @@ int cmdServe(const vector<string>& args) {
         string sess = token::mintSession(dataDir.string(), name);
         if (sess.empty()) { res.status = 500; res.set_content("could not mint session", "text/plain"); return; }
         auto op = token::verifyOperator(dataDir.string(), sess);  // resolve role for the reply
-        res.set_header("Set-Cookie", "abtoken=" + sess + cookieFlags(req) +
+        res.set_header("Set-Cookie", g_cookieNames.session + "=" + sess + cookieFlags(req) +
                        "; Max-Age=2592000");
+        expirePlainCookies(req, res, dataDir);
         res.set_content(dumpSafeS(Json({{"name", name}, {"role", op ? op->role : "viewer"}})), "application/json");
     });
 
@@ -4596,7 +4559,7 @@ int cmdServe(const vector<string>& args) {
     // Dashboard -> agent command bridge. Blocks until the agent replies (or
     // 15s). Restart is handled by the supervisor itself; 'call' relays an MCP
     // tool call to the app (agent-side allowlist applies).
-    svr.Post(R"(/api/command/([^/]+))", [requireSession, appVisible, currentOp](const httplib::Request& req, httplib::Response& res) {
+    routes.Post(R"(/api/command/([^/]+))", [requireSession, appVisible, currentOp](const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
@@ -4627,18 +4590,18 @@ int cmdServe(const vector<string>& args) {
 
     // The dashboard, its CSS and JS: served without auth (the page shows its
     // own login overlay on a 401 from the API; the files hold no data).
-    svr.Get("/", [](const httplib::Request&, httplib::Response& res) {
+    routes.Get("/", [](const httplib::Request&, httplib::Response& res) {
         if (auto f = dashboardPage("index.html")) replyDashboardFile(res, *f);
         else res.status = 404;
     });
-    svr.Get(R"(/assets/[^/]+)", [](const httplib::Request& req, httplib::Response& res) {
+    routes.Get(R"(/assets/[^/]+)", [](const httplib::Request& req, httplib::Response& res) {
         if (auto f = dashboardAsset(req.path)) replyDashboardFile(res, *f);
         else res.status = 404;
     });
 
     // Webhook setup guide, linked from the settings Notify tab (opens in a new
     // tab). Static documentation, no secrets — served without auth.
-    svr.Get("/help/notify", [](const httplib::Request&, httplib::Response& res) {
+    routes.Get("/help/notify", [](const httplib::Request&, httplib::Response& res) {
         if (auto f = dashboardPage("notify-help.html")) replyDashboardFile(res, *f);
         else res.status = 404;
     });
@@ -4708,7 +4671,7 @@ int cmdServe(const vector<string>& args) {
     // both back. `anchorbolt start --pair` calls this before it does anything.
     // A request of another version is refused before the code is looked at,
     // so the code is not used up.
-    svr.Post("/api/v/pair", [dataDir, protoRefused, jsonRefused](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/v/pair", [dataDir, protoRefused, jsonRefused](const httplib::Request& req, httplib::Response& res) {
         if (codeGuardBlocked()) {
             venueError(res, 429, proto::kErrRateLimited, "too many attempts, try later");
             return;
@@ -4734,7 +4697,7 @@ int cmdServe(const vector<string>& args) {
     // Token -> id: an app started with only its agent token (no client-side
     // id) resolves its server-assigned id here once, then caches it. The token
     // is the credential; a bad one gets 401 unauthorized.
-    svr.Post("/api/v/whoami", [dataDir, protoRefused, jsonRefused](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/v/whoami", [dataDir, protoRefused, jsonRefused](const httplib::Request& req, httplib::Response& res) {
         if (!venueContentType(req, res, "application/json")) return;
         Json body;
         if (jsonRefused(req, res, body)) return;
@@ -4752,7 +4715,7 @@ int cmdServe(const vector<string>& args) {
     // Venue push: records (Records.h), framed (Frames.h). Item 0 is the batch
     // header; every later item is one record, JSON or JPEG or opaque bytes by
     // its kind. JSON records and images share one request.
-    svr.Post(R"(/api/v/([^/]+)/records)", [dataDir, venueRefused, protoRefused](const httplib::Request& req, httplib::Response& res) {
+    routes.Post(R"(/api/v/([^/]+)/records)", [dataDir, venueRefused, protoRefused](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         if (venueRefused(req, res, id, frames::kContentType)) return;
         vector<frames::Item> items;
@@ -4809,7 +4772,7 @@ int cmdServe(const vector<string>& args) {
         res.set_content(dumpSafeS(r.body), "application/json");
     });
 
-    svr.Get(R"(/api/image/([^/]+)/([^/]+))", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
+    routes.Get(R"(/api/image/([^/]+)/([^/]+))", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         string name = req.matches[2];
@@ -4840,7 +4803,7 @@ int cmdServe(const vector<string>& args) {
     // the error log_moved (409) with our "pos". A failed append is answered
     // 507 storage_full and nothing advances, so it is retried instead of
     // being acknowledged and lost.
-    svr.Post(R"(/api/v/([^/]+)/log)", [dataDir, venueRefused, protoRefused, jsonRefused](const httplib::Request& req, httplib::Response& res) {
+    routes.Post(R"(/api/v/([^/]+)/log)", [dataDir, venueRefused, protoRefused, jsonRefused](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         if (venueRefused(req, res, id, "application/json")) return;
         Json body;
@@ -4963,7 +4926,7 @@ int cmdServe(const vector<string>& args) {
     // Which days of stored logs exist for this app (newest first) — feeds the
     // detail panel's date picker so an operator can read past days, not just the
     // in-memory ring (which is only today's recent tail).
-    svr.Get(R"(/api/logdays/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
+    routes.Get(R"(/api/logdays/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
@@ -4978,7 +4941,7 @@ int cmdServe(const vector<string>& args) {
 
     // Bulk export as a ZIP: logs.txt (concatenated daily files, oldest first) +
     // every thumbnail and statusImage JPEG in the range. range = today|month|all.
-    svr.Get(R"(/api/logdownload/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
+    routes.Get(R"(/api/logdownload/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
@@ -5032,7 +4995,7 @@ int cmdServe(const vector<string>& args) {
         res.set_content(z.finish(), "application/zip");
     });
 
-    svr.Get(R"(/api/log/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
+    routes.Get(R"(/api/log/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
@@ -5082,7 +5045,7 @@ int cmdServe(const vector<string>& args) {
     });
 
     // Alerts newer than ?after=<seq> (0 = everything buffered).
-    svr.Get(R"(/api/alert/([^/]+))", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
+    routes.Get(R"(/api/alert/([^/]+))", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
@@ -5109,7 +5072,7 @@ int cmdServe(const vector<string>& args) {
     // Operator pressed Clear: acknowledged — the wall badge goes quiet and the
     // in-memory event list is dismissed (so it stays empty on reopen too). The
     // durable JSONL on disk is untouched — that's the audit trail.
-    svr.Post(R"(/api/alert/([^/]+)/clear)", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
+    routes.Post(R"(/api/alert/([^/]+)/clear)", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 2)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
@@ -5129,7 +5092,7 @@ int cmdServe(const vector<string>& args) {
     // arrives after the newest records, so the file tail is sorted by "at".
     // ?date=YYYY-MM-DD reads that whole day instead (compressed or not),
     // spread evenly over at most 1200 rows.
-    svr.Get(R"(/api/history/([^/]+))", [dataDir, requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
+    routes.Get(R"(/api/history/([^/]+))", [dataDir, requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
@@ -5174,7 +5137,7 @@ int cmdServe(const vector<string>& args) {
         res.set_content(body, "application/json");
     });
 
-    svr.Get("/api/apps", [requireRole, currentOp, dataDir](const httplib::Request& req, httplib::Response& res) {
+    routes.Get("/api/apps", [requireRole, currentOp, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         // Resolve the operator once, then hand each app its group and filter to
         // the in-scope set (open mode / unscoped operators see everything).
@@ -5257,7 +5220,7 @@ int cmdServe(const vector<string>& args) {
 
     // Timestamps (YYYYMMDD-HHMMSS) of the stored thumbnails for a day, ascending
     // — feeds the detail view's screenshot scrubber. Default date = today.
-    svr.Get(R"(/api/thumbtimes/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
+    routes.Get(R"(/api/thumbtimes/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
@@ -5278,7 +5241,7 @@ int cmdServe(const vector<string>& args) {
         res.set_content(Json({{"times", times}}).dump(), "application/json");
     });
 
-    svr.Get(R"(/api/thumb/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
+    routes.Get(R"(/api/thumb/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
@@ -5360,7 +5323,7 @@ int cmdServe(const vector<string>& args) {
             return req.get_param_value(k);
         };
     };
-    svr.Get(R"(/api/live/([^/]+))", [liveRefused, queryParam](const httplib::Request& req, httplib::Response& res) {
+    routes.Get(R"(/api/live/([^/]+))", [liveRefused, queryParam](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         if (liveRefused(req, res, id)) return;
         LiveView v = parseLiveView(queryParam(req), req.remote_addr);
@@ -5447,7 +5410,7 @@ int cmdServe(const vector<string>& args) {
     // no longer lets it watch (checked every kLiveStreamCheckSec), no frame came for
     // kLiveStreamIdleSec, after kLiveStreamMaxSec, or at shutdown; it looks
     // at least every 250 ms.
-    svr.Get(R"(/api/live/([^/]+)/stream)", [liveRefused, queryParam, cookieToken, dataDir](const httplib::Request& req,
+    routes.Get(R"(/api/live/([^/]+)/stream)", [liveRefused, queryParam, cookieToken, dataDir](const httplib::Request& req,
                                                                                          httplib::Response& res) {
         string id = req.matches[1];
         if (liveRefused(req, res, id)) return;
@@ -5588,7 +5551,7 @@ int cmdServe(const vector<string>& args) {
     // the last pick wins. The reply says the mode now:
     //   {"mode", "by" (operator, "" = the default), "atMs" (0 = the default),
     //    "watching" (false = this browser is idle past the limit), "idleSec"}
-    svr.Post(R"(/api/live/([^/]+)/view)", [liveRefused, currentOp](const httplib::Request& req,
+    routes.Post(R"(/api/live/([^/]+)/view)", [liveRefused, currentOp](const httplib::Request& req,
                                                                    httplib::Response& res) {
         string id = req.matches[1];
         if (liveRefused(req, res, id)) return;
@@ -5704,7 +5667,7 @@ int cmdServe(const vector<string>& args) {
     // Venue -> server: the command channel poll (Control.h). Carries the
     // acknowledgements and results of earlier commands; the reply carries the
     // commands for this run.
-    svr.Post(R"(/api/v/([^/]+)/control)", [venueReply, venueRefused, protoRefused, jsonRefused,
+    routes.Post(R"(/api/v/([^/]+)/control)", [venueReply, venueRefused, protoRefused, jsonRefused,
                                            liveFramesRecent](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         if (venueRefused(req, res, id, "application/json")) return;
@@ -5745,7 +5708,7 @@ int cmdServe(const vector<string>& args) {
     // the full-resolution crop {crop:{x,y,w,h,sourceWidth,sourceHeight}}
     // with its JPEG (kept with that frame only). The reply is the same as a
     // control poll's, so input lands with the next frame.
-    svr.Post(R"(/api/v/([^/]+)/live)", [venueReply, venueRefused, protoRefused](const httplib::Request& req, httplib::Response& res) {
+    routes.Post(R"(/api/v/([^/]+)/live)", [venueReply, venueRefused, protoRefused](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         if (venueRefused(req, res, id, frames::kContentType)) return;
         vector<frames::Item> items;
@@ -5848,7 +5811,7 @@ int cmdServe(const vector<string>& args) {
     // Dashboard -> venue: live-view input (mouse / key tool calls), queued and
     // answered at once — a drag sends ~20 of these a second, and waiting on
     // each would hold a server thread per event. Body {tool, args} or an array.
-    svr.Post(R"(/api/input/([^/]+))", [requireSession, appVisible](const httplib::Request& req, httplib::Response& res) {
+    routes.Post(R"(/api/input/([^/]+))", [requireSession, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
@@ -5877,6 +5840,67 @@ int cmdServe(const vector<string>& args) {
         res.status = r.value("ok", false) ? 202 : 409;
         res.set_content(r.dump(), "application/json");
     });
+}
+
+vector<pair<string, string>> serveRoutesForSelftest() {
+    httplib::Server svr;
+    httpauth::RouteRecorder routes(svr);
+    mountRoutes(svr, routes, ServeOptions{}, fs::path("auth-selftest-unused"));
+    return routes.seen();
+}
+
+int cmdServe(const vector<string>& args) {
+    ServeOptions opt;
+    if (!parseArgs(args, opt)) return 1;
+    if (opt.allowCommands) {
+        string err;
+        if (!setAllowedCommands(*opt.allowCommands, err)) {
+            cerr << "anchorbolt-server serve: " << kAllowCommandsFlag << ": " << err
+                 << " (groups: restart, live, update, call, reboot; or none)" << endl;
+            return 1;
+        }
+    }
+    // A serve already on this port (a double start) would otherwise listen
+    // beside it on some systems and take half its requests unnoticed: stop
+    // here, before anything is bound or written. The default bind serves both
+    // stacks, so both loopbacks are tried.
+    {
+        vector<string> probes;
+        if (opt.bindAddr.empty()) probes = {"::1", "127.0.0.1"};
+        else if (opt.bindAddr == "0.0.0.0") probes = {"127.0.0.1"};
+        else probes = {opt.bindAddr};
+        for (auto& host : probes) {
+            if (!acceptsConnections(host, opt.port)) continue;
+            cerr << "anchorbolt-server serve: something is already listening on "
+                 << (host.find(':') != string::npos ? "[" + host + "]" : host) << ":" << opt.port
+                 << " (another serve?); not starting" << endl;
+            return 1;
+        }
+    }
+#ifndef _WIN32
+    umask(077);   // new data files (registries, logs, images) are owner-only
+#endif
+    token::setRequireAuth(opt.requireAuth);
+
+    fs::path dataDir = fs::absolute(opt.dataDir);
+    error_code ec;
+    fs::create_directories(dataDir, ec);
+    if (ec) {
+        cerr << "anchorbolt-server serve: cannot create data dir " << dataDir.string() << endl;
+        return 1;
+    }
+    g_agents.dataDir = dataDir;
+
+    g_cookieNames = httpauth::cookieNamesFor(opt.publicUrl);
+    g_publicUrlSet = !opt.publicUrl.empty();
+    httplib::Server svr;
+    httpauth::RouteRecorder routes(svr);
+    mountRoutes(svr, routes, opt, dataDir);
+    auto problems = httpauth::routeProblems(routes.seen());
+    if (!problems.empty()) {
+        for (const auto& problem : problems) cerr << problem << endl;
+        return 1;
+    }
 
     signal(SIGINT, onSignal);
     signal(SIGTERM, onSignal);
