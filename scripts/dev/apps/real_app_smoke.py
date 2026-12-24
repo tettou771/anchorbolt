@@ -258,6 +258,17 @@ def live_row(row, pid):
             and row.get("offline") is False and row.get("ageSec", 99) <= 6)
 
 
+def silent_below_watchdog(row, pid):
+    # A tool that blocks the app's main thread also blocks its health reply:
+    # the venue reports the same PID as not responding, short of a restart.
+    venue = venue_part(row)
+    return (bool(pid) and not app_part(row) and venue.get("pid") == pid
+            and venue.get("responding") is False
+            and type(venue.get("silentSec")) in (int, float) and venue["silentSec"] < WATCHDOG
+            and row.get("live") is True and row.get("offline") is False
+            and row.get("ageSec", 99) <= 6)
+
+
 def is_error(reply):
     require(isinstance(reply, dict), "MCP reply is not an object; raw reply: " + reply_text(reply))
     result = reply.get("result")
@@ -627,6 +638,8 @@ class Smoke:
 
     def check_8(self):
         pid = self.pid()
+        cursor = self.alerts()["next"]
+        before = read_text(self.venue_log())
         start = time.monotonic()
         with Monitor(self) as monitor:
             reply = self.call("probe", "probe_slow", {"ms": 3000})
@@ -634,9 +647,14 @@ class Smoke:
         print(f"  slow tool including approval/relay: {elapsed:.3f}s")
         require(text_result(reply).get("sleptMs") == 3000 and 3 <= elapsed <= 20,
                 "slow result/timing wrong")
-        monitor.same_live_pid(pid)
-        self.wait_live(pid=pid)
-        require(self.pid() == pid, "slow tool caused restart")
+        # The sleep runs on the app's main thread, so a health poll during it
+        # may miss; that is fine while the silence stays below the watchdog.
+        monitor.same_live_pid(pid, allow_silent=True)
+        self.wait_live(pid=pid, seconds=3 * HEALTH_INTERVAL + HEALTH_READ_TIMEOUT)
+        require(self.pid() == pid and "app unresponsive" not in read_text(self.venue_log())[len(before):],
+                "slow tool caused restart")
+        require(not [row for row in self.alerts(after=cursor)["alerts"] if row.get("event") == "restart"],
+                "slow tool recorded a restart event")
 
     def check_9(self):
         old = self.pid()
@@ -927,9 +945,14 @@ class Monitor:
         path = self.smoke.tmp / f"polls-{self.app}-{time.monotonic_ns()}.json"
         path.write_text(json.dumps({"samples": self.samples, "errors": self.errors}, indent=2), encoding="utf-8")
 
-    def same_live_pid(self, pid):
+    def same_live_pid(self, pid, allow_silent=False):
         require(not self.errors and self.samples, f"state polling failed: {self.errors}")
-        gaps = [s["at"] for s in self.samples if s["pid"] != pid or not live_row(s["app"], pid)]
+        silent = [s["at"] for s in self.samples if allow_silent and s["pid"] == pid
+                  and silent_below_watchdog(s["app"], pid)]
+        if silent:
+            print(f"  not responding below the watchdog at: {silent}")
+        gaps = [s["at"] for s in self.samples if s["pid"] != pid
+                or not (live_row(s["app"], pid) or s["at"] in silent)]
         require(not gaps, f"liveness gaps (unhealthy reply, FPS <=0, stale/offline, or PID changed): {gaps}")
 
 
