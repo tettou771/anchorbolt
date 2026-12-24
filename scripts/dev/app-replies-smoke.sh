@@ -4,14 +4,16 @@
 #      health still feed the watchdog; each problem is logged once per run
 #   b. tools/list fails twice, then status and alerts start working; discovery
 #      stops after the third attempt
-#   c. multi-window tools work via tc_list_windows without error wording;
-#      health remembers its window and command-channel screenshots work
+#   c. multi-window tools work via tc_list_windows without IDs in the error;
+#      health remembers its window, command screenshots work, one choice warning
 #   d. older apps without tc_list_windows still use the error's window IDs
+#   e. closing the remembered window restores plain calls and periodic thumbnails;
+#      the app stays healthy without restarting, one window-gone warning
 #
 #   scripts/dev/app-replies-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); binds 127.0.0.1 only.
-# Needs python3, curl, jq. Takes about two minutes, at most about three.
+# Needs python3, curl, jq. Takes about two minutes, allow four with readiness waits.
 # SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
@@ -137,22 +139,29 @@ class H(http.server.BaseHTTPRequestHandler):
             else:
                 names = ["tc_get_health"]
                 if case == "b": names += ["tc_get_status", "tc_get_alerts"]
-                if case in ("c", "d"): names += ["tc_get_status", "tc_get_screenshot"]
-                if case == "c": names += ["tc_list_windows"]
+                if case in ("c", "d", "e"): names += ["tc_get_status", "tc_get_screenshot"]
+                if case in ("c", "e"): names += ["tc_list_windows"]
                 scoped = {"tc_get_health", "tc_get_status", "tc_get_screenshot"}
                 res = {"tools": [{"name": n, "inputSchema": {"type": "object", "properties":
-                        {"window": {"type": "integer"}} if case in ("c", "d") and n in scoped else {}}}
+                        {"window": {"type": "integer"}} if case in ("c", "d", "e") and n in scoped else {}}}
                         for n in names]}
         elif name == "tc_list_windows":
-            if case == "c":
-                res = text({"windows": [{"id": 3, "title": "main", "width": 640, "height": 480, "occluded": False},
-                                        {"id": 7, "title": "other", "width": 640, "height": 480, "occluded": False}]})
+            if case in ("c", "e"):
+                windows = [{"id": 3, "title": "main", "width": 640, "height": 480, "occluded": False},
+                           {"id": 7, "title": "other", "width": 640, "height": 480, "occluded": False}]
+                if case == "e" and mode == "one": windows = windows[1:]
+                res = text({"windows": windows})
             else:
                 res = {}
                 error = {"code": -32601, "message": "Tool not found"}
-        elif case in ("c", "d") and name in ("tc_get_health", "tc_get_status", "tc_get_screenshot") and args.get("window") not in ((3, 7) if case == "c" else (4, 9)):
-            res = text({"status": "error", "message": "pick one"}) if case == "c" else {
-                "content": [{"type": "text", "text": "Specify a window; available IDs: [4, 9]"}]}
+        elif case in ("c", "d", "e") and name in ("tc_get_health", "tc_get_status", "tc_get_screenshot") and args.get("window") not in (
+                (None, 7) if case == "e" and mode == "one" else (4, 9) if case == "d" else (3, 7)):
+            if case == "e" and mode == "one":
+                res = text({"status": "error", "message": "no Window 3"})
+            elif case in ("c", "e"):
+                res = text({"status": "error", "message": "Specify a window ID"})
+            else:
+                res = {"content": [{"type": "text", "text": "Specify a window; available IDs: [4, 9]"}]}
             res["isError"] = True
         elif name == "tc_get_health":
             health = {"pid": os.getpid(), "fps": 60, "width": 640, "height": 480, "toolLevel": "ReadOnly"}
@@ -179,8 +188,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 alert_sent = True
             res = text({"alerts": alerts})
         elif name == "tc_get_screenshot":
+            # Distinct bytes per call: the server stores no repeated thumbnail.
+            shot = b"\xff\xd8smoke-shot-" + str(time.time()).encode() + b"\xff\xd9"
             res = {"content": [{"type": "image", "mimeType": "image/jpeg",
-                                "data": base64.b64encode(b"\xff\xd8smoke-shot\xff\xd9").decode()},
+                                "data": base64.b64encode(shot).decode()},
                                {"type": "text", "text": json.dumps({"width": 64, "height": 48})}]}
         else:
             res = {}
@@ -203,12 +214,12 @@ export APP_SCRIPT=$T/app.py APP_MODE=$T/mode
 
 mode() { echo "$1" > "$T/mode.next"; mv "$T/mode.next" "$T/mode"; }
 start_case() {
-    CASE=$1
+    CASE=$1; shift
     mode good
     export APP_CASE=$CASE APP_PIDFILE=$T/$CASE.pid APP_PIDS=$T/$CASE.pids APP_REQUESTS=$T/$CASE.requests
     : > "$APP_REQUESTS"
     "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" --watchdog-timeout 3 \
-        --thumb-interval 0 --server "$URL" --token "$TOKEN" --log-dir "$T/logs-$CASE" \
+        --thumb-interval 0 --server "$URL" --token "$TOKEN" --log-dir "$T/logs-$CASE" "$@" \
         > "$T/start-$CASE.log" 2>&1 &
     START_PID=$!
 }
@@ -238,6 +249,15 @@ alert_arrived() {
 }
 custom_arrived() { healthy && state_is '.health.custom.values[0].label == "x"'; }
 discovery_ready() { custom_arrived && alert_arrived; }
+thumb_count() {
+    curl -s --max-time 2 "$URL/api/thumbtimes/smoke" | jq -er '.times | length'
+}
+thumb_arrived() { local n; n=$(thumb_count) && [ "$n" -ge 1 ]; }
+window_recovered() {
+    local n
+    [ "$(nreq '.tool == "tc_get_screenshot" and .mode == "one" and .arguments.window != 3')" -ge 1 ] &&
+        n=$(thumb_count) && [ "$n" -ge "$((THUMBS_BEFORE + 2))" ]
+}
 cmd() {
     curl -s --max-time 15 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/command/smoke"
 }
@@ -303,12 +323,31 @@ check "c. command screenshot contains image data" jq -e '.ok == true and (.resul
 sleep 10
 check "c. fewer than 10 window-list calls after 10 s" [ "$(nreq '.tool == "tc_list_windows"')" -lt 10 ]
 check "c. app stays healthy" healthy
+check "c. window choice logged exactly once" [ "$(grep -Fc 'needs a window; using window' "$T/start-c.log")" -eq 1 ]
 stop_start
 
 log "d. old app falls back to IDs in the error"
 start_case d
 check "d. healthy without tc_list_windows" settle 12 healthy
 check "d. fallback health uses window 4" window_seen 4
+stop_start
+
+log "e. remembered window closes, one window remains"
+start_case e --thumb-interval 1
+check "e. healthy with tc_list_windows" settle 12 healthy
+APP_PID=$(app_pid)
+check "e. health uses window 3" window_seen 3
+check "e. tc_list_windows called" [ "$(nreq '.tool == "tc_list_windows"')" -ge 1 ]
+check "e. thumbnail arrives" settle 12 thumb_arrived
+THUMBS_BEFORE=$(thumb_count)
+mode one
+check "e. screenshots recover and two thumbnails arrive within 15 s" settle 15 window_recovered
+OLD_WINDOW_REQUESTS=$(nreq '.mode == "one" and .arguments.window == 3')
+sleep 5
+check "e. no further window-3 calls for 5 s" [ "$(nreq '.mode == "one" and .arguments.window == 3')" -eq "$OLD_WINDOW_REQUESTS" ]
+check "e. app stays healthy" healthy
+check "e. same app pid" unchanged
+check "e. window gone logged exactly once" [ "$(grep -Fc 'window 3 is gone; choosing again' "$T/start-e.log")" -eq 1 ]
 stop_start
 
 echo
