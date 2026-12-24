@@ -23,6 +23,7 @@
 #include "common/Secret.h"
 #include "RemoteDesktop.h"
 #include "CpuUsage.h"
+#include "AppReply.h"
 
 #include <TrussC.h>
 #include <impl/httplib.h>   // localhost MCP calls only (plain http)
@@ -636,8 +637,8 @@ const array<signed char, 256>& b64Table() {
 // live frame. Long strings that are plain base64 (alphabet and '=' only, so
 // no escapes, no control characters, valid UTF-8) are cut out of the text,
 // replaced by a short marker, and put back into the tree after the parse.
-// The result is the same Json as Json::parse(body); throws like it. Keys
-// are never cut, and a reply with "\u0000" anywhere goes to Json::parse as is.
+// Depth is capped by appreply::parse, including the fast path. Keys are
+// never cut; a reply with "\u0000" anywhere goes to that parser as is.
 Json parseMcpReply(const string& body) {
     static constexpr size_t kMinCut = 1024;   // shorter strings: not worth it
     // "\u0000ab:<n>": a NUL first, so no real reply value looks like it.
@@ -646,7 +647,7 @@ Json parseMcpReply(const string& body) {
     const char* p = body.data();
     const size_t n = body.size();
     // A reply that has a NUL in some string could hold a marker itself.
-    if (body.find("\\u0000") != string::npos) return Json::parse(body);
+    if (body.find("\\u0000") != string::npos) return appreply::parse(body);
     vector<pair<size_t, size_t>> cuts;   // offset, length in body
     string rest;
     size_t from = 0, i = 0;
@@ -682,9 +683,9 @@ Json parseMcpReply(const string& body) {
         }
         i = end + 1;
     }
-    if (cuts.empty()) return Json::parse(body);
+    if (cuts.empty()) return appreply::parse(body);
     rest.append(p + from, n - from);
-    Json doc = Json::parse(rest);
+    Json doc = appreply::parse(rest);
     // Put the cut strings back. The marker parses to "\0ab:<n>".
     auto restore = [&](auto& self, Json& j) -> void {
         if (j.is_structured()) {
@@ -710,7 +711,9 @@ optional<Json> callRpc(httplib::Client& cli, const string& method) {
     auto res = postMcp(cli, req.dump());
     if (!res || res->status != 200) return nullopt;
     try {
-        return Json::parse(res->body).at("result");
+        Json doc = appreply::parse(res->body);
+        if (!doc.is_object() || !doc.contains("result")) return nullopt;
+        return std::move(doc["result"]);
     } catch (...) {
         return nullopt;
     }
@@ -726,6 +729,8 @@ optional<Json> callRpc(httplib::Client& cli, const string& method) {
 struct ToolReply {
     optional<Json> out;
     bool isError = false;
+    bool answered = false;   // HTTP 200 and a parsed JSON-RPC envelope
+    bool hasResult = false;
     string text;
 };
 
@@ -740,40 +745,45 @@ ToolReply callToolOnce(httplib::Client& cli, const string& name, const Json& arg
     try {
         // Taken apart in place: the image data moves into `out`, never copied.
         Json doc = parseMcpReply(res->body);
-        Json& result = doc.at("result");
-        reply.isError = result.value("isError", false);
-        Json& content = result.at("content");
+        reply.answered = !doc.is_discarded();
+        if (!doc.is_object() || !doc.contains("result")) return reply;
+        reply.hasResult = true;
+        Json& result = doc["result"];
+        reply.isError = jsafe::boolean(result, "isError");
+        if (!result.is_object() || !result.contains("content") || !result["content"].is_array()) return reply;
+        Json& content = result["content"];
         Json out = Json::object();
         bool haveImage = false, haveText = false;
         int images = 0;
         for (auto& block : content) {
-            string type = block.value("type", "");
+            if (!block.is_object()) continue;
+            string type = jsafe::str(block, "type");
+            if (type == "image" && (!block.contains("data") || !block["data"].is_string())) continue;
+            if (type == "text" && (!block.contains("text") || !block["text"].is_string())) continue;
             if (type == "image" && images == 1) {
                 // A second image (tc_get_screenshot with `crop`): it and the
                 // text after it go to out["crop"].
                 Json crop = Json::object();
                 crop["data"] = std::move(block.at("data"));
-                crop["mimeType"] = block.value("mimeType", "image/jpeg");
+                crop["mimeType"] = jsafe::str(block, "mimeType", "image/jpeg");
                 out["crop"] = std::move(crop);
                 ++images;
             } else if (type == "image" && images == 0) {
                 out["data"] = std::move(block.at("data"));
-                out["mimeType"] = block.value("mimeType", "image/jpeg");
+                out["mimeType"] = jsafe::str(block, "mimeType", "image/jpeg");
                 haveImage = true;
                 ++images;
             } else if (type == "text" && images == 2) {
-                Json t = Json::parse(block.at("text").get<string>(), nullptr, false);
+                Json t = appreply::parse(jsafe::str(block, "text"));
                 if (t.is_object() && out["crop"].size() == 2) out["crop"].update(t);
             } else if (type == "text" && !haveText) {
                 haveText = true;
-                reply.text = block.at("text").get<string>();
-                try {
-                    Json t = Json::parse(reply.text);
-                    if (t.is_object()) out.update(t);
-                    else if (!haveImage) { reply.out = t; return reply; }
-                } catch (...) {
+                reply.text = jsafe::str(block, "text");
+                Json t = appreply::parse(reply.text);
+                if (t.is_discarded()) {
                     if (!haveImage) return reply;
-                }
+                } else if (t.is_object()) out.update(t);
+                else if (!haveImage) { reply.out = std::move(t); return reply; }
             }
         }
         if (!haveImage && !haveText) return reply;
@@ -785,14 +795,18 @@ ToolReply callToolOnce(httplib::Client& cli, const string& name, const Json& arg
     }
 }
 
-// Multi-window apps: TrussC answers a window-scoped tool called without a
-// `window` argument with an MCP error that lists the open window IDs, either
+// Compatibility fallback when tc_list_windows is unavailable: older apps
+// list the open window IDs in their missing-window MCP error, either
 // as {"status":"error","windows":[...]} or as text ending in
 // "available IDs: [1, 2]". Collect those IDs (empty = some other error).
 vector<int64_t> windowIdsFromError(const ToolReply& r) {
     vector<int64_t> ids;
     if (r.out && r.out->is_object() && r.out->contains("windows") && (*r.out)["windows"].is_array()) {
-        for (auto& v : (*r.out)["windows"]) if (v.is_number_integer()) ids.push_back(v.get<int64_t>());
+        for (auto& v : (*r.out)["windows"]) {
+            if (!v.is_number_integer()) continue;
+            if (v.is_number_unsigned() && v.get<uint64_t>() > (uint64_t)numeric_limits<int64_t>::max()) continue;
+            ids.push_back(v.get<int64_t>());
+        }
         return ids;
     }
     size_t at = r.text.find("IDs: [");
@@ -800,11 +814,53 @@ vector<int64_t> windowIdsFromError(const ToolReply& r) {
     for (size_t i = at + 6; i < r.text.size() && r.text[i] != ']'; ++i) {
         if (!isdigit((unsigned char)r.text[i])) continue;
         int64_t v = 0;
-        while (i < r.text.size() && isdigit((unsigned char)r.text[i])) v = v * 10 + (r.text[i++] - '0');
-        ids.push_back(v);
+        bool overflow = false;
+        while (i < r.text.size() && isdigit((unsigned char)r.text[i])) {
+            int digit = r.text[i++] - '0';
+            if (v > (numeric_limits<int64_t>::max() - digit) / 10) overflow = true;
+            else if (!overflow) v = v * 10 + digit;
+        }
+        if (!overflow) ids.push_back(v);
         --i;
     }
     return ids;
+}
+
+// App discovery is shared by the poll, live view and command threads.
+struct AppTools {
+    mutex mtx;
+    uint64_t launch = 0;
+    optional<appreply::ToolSet> tools;
+    int listWindows = -1;
+    vector<int64_t> windows;
+    chrono::steady_clock::time_point windowsAt{};
+
+    void syncLaunch() {   // mtx held
+        uint64_t now = g_appLaunch;
+        if (launch == now) return;
+        launch = now;
+        tools.reset();
+        listWindows = -1;
+        windows.clear();
+        windowsAt = {};
+    }
+};
+AppTools& appTools() {
+    static AppTools c;
+    return c;
+}
+
+void logReplyProblems(const appreply::Problems& problems) {
+    static mutex mtx;
+    static uint64_t launch = 0;
+    static set<string> seen;
+    lock_guard<mutex> lock(mtx);
+    uint64_t now = g_appLaunch;
+    if (launch != now) { launch = now; seen.clear(); }
+    for (const auto& problem : problems) {
+        if (seen.insert(problem).second)
+            logWarning("anchorbolt") << "the app's reply is malformed, ignoring it: " << problem;
+    }
 }
 
 // The window we talk to in a multi-window app, shared by every MCP caller
@@ -812,10 +868,21 @@ vector<int64_t> windowIdsFromError(const ToolReply& r) {
 // single-window behavior: no `window` argument is ever added.
 struct WindowChoice {
     mutex mtx;
+    uint64_t launch = 0;
     int64_t id = 0;
     set<string> tools;       // tools that needed `window` and worked with it
     set<string> noWindow;    // tools that keep listing windows even with one (no `window` arg)
     map<string, chrono::steady_clock::time_point> lastWarn;
+
+    void syncLaunch() {   // mtx held
+        uint64_t now = g_appLaunch;
+        if (launch == now) return;
+        launch = now;
+        id = 0;
+        tools.clear();
+        noWindow.clear();
+        lastWarn.clear();
+    }
 };
 WindowChoice& windowChoice() {
     static WindowChoice c;
@@ -825,6 +892,7 @@ WindowChoice& windowChoice() {
 // True at most once per 10 s per tool: a failing call can run at live-view rate.
 bool windowWarnDue(WindowChoice& wc, const string& name) {
     lock_guard<mutex> lock(wc.mtx);
+    wc.syncLaunch();
     auto now = chrono::steady_clock::now();
     auto it = wc.lastWarn.find(name);
     if (it != wc.lastWarn.end() && now - it->second < chrono::seconds(10)) return false;
@@ -834,22 +902,24 @@ bool windowWarnDue(WindowChoice& wc, const string& name) {
 
 // JSON-RPC tools/call against the app's local MCP endpoint.
 // nullopt = transport failure or malformed reply (both count as a miss).
-// With more than one window open, a window-scoped tool answers an MCP error
-// listing the windows. Then pick one (the remembered one if still open, else
-// the first listed), retry with `window` set, and remember it: later calls to
-// that tool send `window` straight away. A caller's own `window` always wins.
-// Single-window apps never see an error, so nothing changes for them.
-// beforeRetry (optional) runs before that second call; false = no retry
-// (a live capture gives its slot back and takes one again in between).
+// Retry window-related errors using tc_list_windows (cached for 1 s), or
+// the error's IDs when unavailable. A missing remembered window is cleared;
+// with one window left, retry without `window`. Otherwise remember successful
+// choices and warn only on a change. A caller's own `window` always wins.
+// beforeRetry runs before every call after the first; false returns the first
+// reply (live capture must take a fresh slot).
 optional<Json> callTool(httplib::Client& cli, const string& name,
                         const Json& arguments = Json::object(),
                         const function<bool()>& beforeRetry = {}) {
     auto& wc = windowChoice();
     Json args = arguments;
     bool injected = false, known = false;
+    uint64_t launch;
     int64_t remembered = 0;
     {
         lock_guard<mutex> lock(wc.mtx);
+        wc.syncLaunch();
+        launch = wc.launch;
         remembered = wc.id;
         known = wc.noWindow.count(name) > 0;
         if (wc.id != 0 && wc.tools.count(name) && args.is_object() && !args.contains("window")) {
@@ -858,20 +928,83 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
         }
     }
     ToolReply r = callToolOnce(cli, name, args);
+    if (g_appLaunch != launch) return std::move(r.out);
     if (!r.isError) {
         if (known) {
             lock_guard<mutex> lock(wc.mtx);
-            wc.noWindow.erase(name);  // works again (e.g. the app restarted with one window)
+            wc.syncLaunch();
+            if (wc.launch == launch) wc.noWindow.erase(name);  // works again
         }
         return std::move(r.out);
     }
     if (args.is_object() && args.contains("window") && !injected) return std::move(r.out);
-    vector<int64_t> ids = windowIdsFromError(r);
-    if (ids.empty() || !args.is_object()) return std::move(r.out);
+    if (!args.is_object()) return std::move(r.out);
+    auto errIds = windowIdsFromError(r);
+    const char window[] = "window";
+    bool aboutWindow = !errIds.empty() ||
+        search(r.text.begin(), r.text.end(), window, window + 6, [](unsigned char c, char lower) {
+            return (c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c) == lower;
+        }) != r.text.end();
+    if (!aboutWindow && !injected) return std::move(r.out);
+    vector<int64_t> ids;
+    bool fromList = false, usable = false, cached = false;
+    auto& at = appTools();
+    {
+        lock_guard<mutex> lock(at.mtx);
+        at.syncLaunch();
+        if (at.launch != launch) return std::move(r.out);
+        usable = at.listWindows != 0 && (!at.tools || at.tools->listWindows);
+        if (usable && at.tools && !at.tools->windowTools.count(name)) return std::move(r.out);
+        cached = usable && at.windowsAt != chrono::steady_clock::time_point{} &&
+                 chrono::steady_clock::now() - at.windowsAt < chrono::seconds(1);
+        if (cached) ids = at.windows;
+    }
+    if (usable) {
+        if (cached) fromList = true;
+        else {
+            if (beforeRetry && !beforeRetry()) return std::move(r.out);
+            ToolReply windows = callToolOnce(cli, "tc_list_windows", Json::object());
+            if (windows.answered) {
+                bool normal = windows.hasResult && !windows.isError;
+                if (normal) {
+                    if (windows.out) ids = appreply::readWindowList(*windows.out);
+                    fromList = true;
+                }
+                lock_guard<mutex> lock(at.mtx);
+                at.syncLaunch();
+                if (at.launch == launch) {
+                    at.listWindows = normal ? 1 : 0;
+                    if (normal) {
+                        at.windows = ids;
+                        at.windowsAt = chrono::steady_clock::now();
+                    }
+                }
+            }
+        }
+    }
+    if (g_appLaunch != launch) return std::move(r.out);
+    if (!fromList) ids = std::move(errIds);
+    if (injected) {
+        if (find(ids.begin(), ids.end(), remembered) != ids.end()) return std::move(r.out);
+        if (fromList || !ids.empty()) {
+            {
+                lock_guard<mutex> lock(wc.mtx);
+                if (wc.launch == launch && wc.id == remembered) {
+                    wc.id = 0;
+                    wc.tools.clear();
+                    logWarning("anchorbolt") << "multi-window app: window " << remembered
+                                             << " is gone; choosing again";
+                }
+            }
+            remembered = 0;
+            args.erase("window");
+        }
+    }
+    if (ids.empty()) return std::move(r.out);
 
     string list;
     for (int64_t v : ids) list += (list.empty() ? "" : ", ") + to_string(v);
-    if (known) {
+    if (!fromList && known) {
         if (windowWarnDue(wc, name)) {
             logWarning("anchorbolt") << "multi-window app (windows " << list << "): " << name
                                      << " takes no window argument and cannot be used";
@@ -879,17 +1012,25 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
         return std::move(r.out);
     }
 
+    if (ids.size() == 1) {
+        if (!injected) return std::move(r.out);
+        if (beforeRetry && !beforeRetry()) return std::move(r.out);
+        ToolReply retry = callToolOnce(cli, name, args);
+        return std::move(retry.out);
+    }
     int64_t pick = ids.front();
     if (remembered != 0 && find(ids.begin(), ids.end(), remembered) != ids.end()) pick = remembered;
     args["window"] = pick;
     if (beforeRetry && !beforeRetry()) return std::move(r.out);
     ToolReply retry = callToolOnce(cli, name, args);
-    if (retry.isError) {
-        // Window-list error again: the tool has no `window` argument. Any
-        // other error (e.g. window hidden) is the tool's own business.
-        bool noArg = !windowIdsFromError(retry).empty();
+    if (retry.isError || !retry.hasResult) {
+        // Only the compatibility fallback interprets another window-list
+        // error as a tool that takes no `window` argument.
+        bool noArg = !fromList && !windowIdsFromError(retry).empty();
         {
             lock_guard<mutex> lock(wc.mtx);
+            wc.syncLaunch();
+            if (wc.launch != launch) return std::move(retry.out);
             wc.tools.erase(name);
             if (noArg) wc.noWindow.insert(name);
         }
@@ -900,14 +1041,20 @@ optional<Json> callTool(httplib::Client& cli, const string& name,
         }
         return std::move(retry.out);
     }
+    bool changed;
     {
         lock_guard<mutex> lock(wc.mtx);
+        wc.syncLaunch();
+        if (wc.launch != launch) return std::move(retry.out);
+        changed = wc.id != pick;
         wc.id = pick;
         wc.tools.insert(name);
     }
-    logWarning("anchorbolt") << "multi-window app (windows " << list << "): " << name
-                             << " needs a window; using window " << pick
-                             << (pick == ids.front() ? " (first listed)" : " (as before)");
+    if (changed) {
+        logWarning("anchorbolt") << "multi-window app (windows " << list << "): " << name
+                                 << " needs a window; using window " << pick
+                                 << (pick == ids.front() ? " (first listed)" : " (as before)");
+    }
     return std::move(retry.out);
 }
 
@@ -6936,7 +7083,9 @@ int cmdStart(const vector<string>& args) {
         bool childAlive = true;
         bool pidWarned = false;  // one-shot port-collision warning
         chrono::steady_clock::time_point lastThumb{};  // epoch -> push right away
-        bool statusChecked = false;   // tools/list probed for optional conventions
+        bool toolsKnown = false;     // optional conventions, once discovery succeeds
+        int toolsFailures = 0;
+        chrono::steady_clock::time_point toolsNextAt{};
         bool hasStatus = false;
         bool hasAlerts = false;
         bool hasControlTools = false; // app exposes input injection (=> control ok)
@@ -7046,10 +7195,14 @@ int cmdStart(const vector<string>& args) {
             const Json healthArgs = {{"threads", true}};
 #endif
             if (!skipped) h = callTool(pollLink.cli(2), "tc_get_health", healthArgs);
+            appreply::Health health;
             if (h) {
+                appreply::Problems problems;
+                health = appreply::readHealth(*h, problems);
+                logReplyProblems(problems);
                 // Confirm the reply is from OUR child — on a shared port a
                 // stale or foreign app could answer and mask a dead child.
-                int64_t hpid = h->value("pid", (int64_t)0);
+                int64_t hpid = health.pid;
                 if (hpid != 0 && hpid != (int64_t)proc.pid) {
                     if (!pidWarned) {
                         pidWarned = true;
@@ -7088,8 +7241,8 @@ int cmdStart(const vector<string>& args) {
                     healthy = true;
                     ++g_appUp;
                     logNotice("anchorbolt") << "app healthy (fps "
-                                       << (*h).value("fps", 0.0f) << ", "
-                                       << (*h).value("width", 0) << "x" << (*h).value("height", 0) << ")";
+                                       << (float)jsafe::num(*h, "fps", 0) << ", "
+                                       << g_appWinW.load() << "x" << g_appWinH.load() << ")";
                     eventLog("app healthy");
                     if (restarts > 0) {
                         fireEvent("up", "app healthy again (pid " +
@@ -7104,42 +7257,60 @@ int cmdStart(const vector<string>& args) {
                         fireEvent("update", vmsg);
                     }
                 }
-                // Probe tools/list once per app run: which of the optional
-                // conventions does this app speak? (status for push, alerts
-                // for the notification sinks — either consumer can be absent.)
-                if ((push || notifier) && !statusChecked) {
-                    statusChecked = true;
-                    if (auto r = callRpc(pollLink.cli(2), "tools/list")) {
-                        for (auto& t : r->value("tools", Json::array())) {
-                            string n = t.value("name", "");
-                            if (n == "tc_get_status") hasStatus = true;
-                            if (n == "tc_get_alerts") hasAlerts = true;
-                            // Input-injection tools => the app opted into control.
-                            if (n == "tc_mouse_move" || n == "tc_key_press") hasControlTools = true;
+                // Discover optional conventions; retry failures with back-off.
+                // Once known, there is no more discovery load during this run.
+                auto toolsNow = chrono::steady_clock::now();
+                if ((push || notifier) && !toolsKnown && toolsNow >= toolsNextAt) {
+                    optional<appreply::ToolSet> tools;
+                    appreply::Problems problems;
+                    if (auto r = callRpc(pollLink.cli(2), "tools/list"))
+                        tools = appreply::readToolsList(*r, problems);
+                    logReplyProblems(problems);
+                    if (tools) {
+                        toolsKnown = true;
+                        hasStatus = tools->status;
+                        hasAlerts = tools->alerts;
+                        hasControlTools = tools->control;
+                        auto& at = appTools();
+                        {
+                            lock_guard<mutex> lock(at.mtx);
+                            at.syncLaunch();
+                            at.tools = *tools;
+                            if (!tools->listWindows) at.listWindows = 0;
+                            else if (at.listWindows < 0) at.listWindows = 1;
                         }
+                        if (toolsFailures)
+                            logNotice("anchorbolt") << "tools/list answered after " << toolsFailures + 1 << " attempts";
+                    } else {
+                        ++toolsFailures;
+                        toolsNextAt = toolsNow + chrono::seconds(appreply::toolsListRetrySec(toolsFailures));
+                        if (toolsFailures == 1)
+                            logWarning("anchorbolt") << "tools/list did not answer; status, alerts and remote control stay off until it does (retrying with back-off)";
                     }
                 }
                 // New TrussC reports its grant directly; older apps expose tools.
-                mcpState = h->value("toolLevel", hasControlTools ? "Control" : "ReadOnly");
+                mcpState = health.toolLevel.empty() ? (hasControlTools ? "Control" : "ReadOnly") : health.toolLevel;
                 // App-raised operator alerts (mcp::alert) -> sinks. Drain on
                 // the health cadence; the tool clears what it returns.
                 if ((notifier || push) && hasAlerts) {
                     if (auto a = callTool(pollLink.cli(2), "tc_get_alerts")) {
-                        for (auto& al : a->value("alerts", Json::array())) {
-                            string text = al.value("text", "");
-                            if (!text.empty()) fireEvent("alert", text);
-                        }
+                        appreply::Problems problems;
+                        for (const auto& text : appreply::readAlerts(*a, problems)) fireEvent("alert", text);
+                        logReplyProblems(problems);
                     }
                 }
                 if (push) {
-                    Json hb = {{"app", *h}, {"venue", std::move(venue)}};
+                    // The reply goes under app only when it is a JSON object
+                    // (readHealth logged the problem otherwise).
+                    Json hb = {{"venue", std::move(venue)}};
+                    if (h->is_object()) hb["app"] = *h;
                     if (hasStatus) {
                         if (auto s = callTool(pollLink.cli(2), "tc_get_status")) {
-                            imageNames.clear();
-                            for (auto& n : s->value("images", Json::array()))
-                                imageNames.push_back(n.get<string>());
-                            if (!s->value("values", Json::array()).empty() || !imageNames.empty())
-                                hb["venue"]["custom"] = *s;
+                            appreply::Problems problems;
+                            auto status = appreply::readStatus(*s, problems);
+                            logReplyProblems(problems);
+                            imageNames = std::move(status.images);
+                            if (status.hasContent) hb["venue"]["custom"] = *s;
                         }
                     }
                     sendHeartbeat(hb);
