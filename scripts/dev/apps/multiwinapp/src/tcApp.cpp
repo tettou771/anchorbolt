@@ -20,11 +20,14 @@ void tcApp::openSecond() {
     settings.setTitle("multiwinapp second");
     second = createWindow(settings);
     if (!second) throw runtime_error("could not create second window");
+    second->setPos(560, 460);
     second->setApp<SecondApp>();
     closingSecond = false;
 }
 
 void tcApp::setup() {
+    // Apart from the other test app's windows: a fully covered window renders no frames.
+    setWindowPos(40, 460);
     mcp::setToolLevel(mcp::ToolLevel::Control);
     controls.setup();
     openSecond();

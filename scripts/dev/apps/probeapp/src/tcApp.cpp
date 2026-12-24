@@ -12,6 +12,8 @@ string tcApp::scene() const {
 }
 
 void tcApp::setup() {
+    // Apart from the other test app's windows: a fully covered window renders no frames.
+    setWindowPos(40, 60);
     mcp::setToolLevel(mcp::ToolLevel::Control);
     controls.setup();
     mcp::status("scene", [this] { return scene(); });
