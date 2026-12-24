@@ -14,7 +14,8 @@
 # Cache-Control: no-store on API replies. Also: a second serve on the same
 # port refuses to start. Last, the Host names serve answers without a login,
 # and that an operator turns that check off.
-# Notification sinks retry 429s, pace delivery, and collapse full queues into one summary.
+# Notification sinks (n., through the catcher on HOOK_PORT, which it stops and
+# restarts) retry 429s, pace delivery, and collapse full queues into one summary.
 #
 #   scripts/dev/records-smoke.sh <path to anchorbolt binary>
 #
