@@ -9,6 +9,8 @@
 
 #include "Token.h"
 
+namespace httpauth { class RouteRecorder; }
+
 namespace httplib {
 class Server;
 struct Request;
@@ -50,7 +52,7 @@ struct Options {
 };
 
 // Register the endpoints: /.well-known/oauth-*, /oauth/*, /api/ai-clients.
-void mount(httplib::Server& svr, const Options& opt);
+void mount(httpauth::RouteRecorder& routes, const Options& opt);
 
 // The WWW-Authenticate header of a 401 from /mcp. Points at the resource
 // metadata only when OAuth is offered on this address.

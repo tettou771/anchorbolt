@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <utility>
 #include <vector>
 
 // `anchorbolt-server serve` entry point — fleet server. Receives heartbeats and
@@ -14,3 +15,5 @@ int cmdApprovals(const std::vector<std::string>& args);
 
 // `anchorbolt-server relay-selftest` — tolerant command result readers.
 int cmdRelaySelftest(const std::vector<std::string>& args);
+// Register every HTTP route without listening, writing files or starting threads.
+std::vector<std::pair<std::string, std::string>> serveRoutesForSelftest();
