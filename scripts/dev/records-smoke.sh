@@ -398,25 +398,39 @@ sleep 5
 settle_and_check "d. start killed mid-send"
 
 log "d2. power loss: spool rows the server holds are cut, venue restarted"
-for _ in $(seq 60); do
-    verify wait >/dev/null && break
-    sleep 1
-done
 kill_venue_hard
-if ! python3 -I - "$VLOG/spool" "$T/d2-cut.json" <<'PY'
-import json, pathlib, sys
+if ! python3 -I - "$VLOG/spool" "$T/d2-cut.json" "$DATA/apps/smoke/recpos.json" <<'PY'
+import json, pathlib, sys, time
 path = sorted(pathlib.Path(sys.argv[1]).glob("rec-*.jsonl"))[-1]
 lines = path.read_bytes().splitlines(keepends=True)
-n = min(5, len(lines) - 1)
-if n < 1:
+rows = [json.loads(line) for line in lines]
+if len(rows) < 2:
     raise SystemExit("not enough spool rows to simulate power loss")
-cut = [json.loads(line) for line in lines[-n:]]
+# The venue is dead: its final row cannot move while the server finishes a send.
+deadline = time.monotonic() + 10
+have = []
+while True:
+    try:
+        have = json.loads(pathlib.Path(sys.argv[3]).read_text())["have"]
+    except (OSError, ValueError, KeyError):
+        have = []
+    if any(a <= rows[-1]["seq"] <= b for a, b in have) or time.monotonic() >= deadline:
+        break
+    time.sleep(0.2)
+n = 0
+for row in reversed(rows[1:]):
+    if n == 5 or not any(a <= row["seq"] <= b for a, b in have):
+        break
+    n += 1
+if n < 1:
+    raise SystemExit("no trailing spool row is held by the server after waiting 10 seconds")
+cut = rows[-n:]
 pathlib.Path(sys.argv[2]).write_text(json.dumps(cut))
 path.write_bytes(b"".join(lines[:-n]))
 print("  cut seqs %s from %s" % ([row["seq"] for row in cut], path.name))
 PY
 then
-    result FAIL "d2. cut delivered spool rows"
+    result FAIL "d2. cannot cut at least one trailing spool row confirmed in the server's have ranges"
 fi
 start_venue
 sleep 12
