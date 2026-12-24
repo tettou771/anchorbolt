@@ -1763,7 +1763,7 @@ async function pollEvents(id) {
 document.getElementById('dAckBtn').addEventListener('click', async () => {
   if (!detailId) return;
   try {
-    await fetch('/api/alert/' + encodeURIComponent(detailId) + '/clear', { method: 'POST' });
+    await fetch('/api/alert/' + encodeURIComponent(detailId) + '/clear', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
   } catch {}
   // Empty the visible list too — the server dropped it, so it won't stream back.
   document.getElementById('dEvents').replaceChildren();
