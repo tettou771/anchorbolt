@@ -1187,9 +1187,6 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
         string why;
         if (r.kind == "heartbeat") {
             if (!r.data.is_object()) why = "heartbeat without a health object";
-            // The remote desktop report is a record of its own
-            // (kind remote-desktop); it never reaches the heartbeat history.
-            else r.data.erase("remoteDesktop");
         } else if (r.kind == "event") {
             if (jsafe::str(r.data, "text").empty()) why = "event without text";
         } else if (r.kind == "remote-desktop") {
