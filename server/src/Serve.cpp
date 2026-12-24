@@ -271,6 +271,7 @@ atomic<int> g_liveStreams{0};
 // Notified (with g_appsMutex) when a live frame arrives; streams wait on it.
 condition_variable g_liveCv;
 int g_thumbFullHours = 24;                          // --thumb-full-hours
+int g_imageDays = 90;                               // resolved --keep-image-days
 int g_liveMaxWidth = control::kLiveDefaultMaxWidth;   // --live-max-width
 bool g_liveMaxWidthSet = false;                       // ...given explicitly
 // --live-idle-minutes in seconds (ANCHORBOLT_TEST_LIVE_IDLE_SEC replaces it:
@@ -1017,12 +1018,13 @@ string localStampMs(int64_t ms, const char* fmt) {
     time_t t = (time_t)(ms / 1000);
     tm local{};
 #ifdef _WIN32
-    localtime_s(&local, &t);
+    if (localtime_s(&local, &t) != 0) return "";
 #else
-    localtime_r(&t, &local);
+    if (!localtime_r(&t, &local)) return "";
 #endif
     char buf[40];
     size_t n = strftime(buf, sizeof(buf), fmt, &local);
+    if (n == 0) return "";
     return string(buf, n);
 }
 
@@ -2341,12 +2343,12 @@ string fmtTimePoint(chrono::system_clock::time_point t, const char* fmt) {
     time_t tt = chrono::system_clock::to_time_t(t);
     tm local{};
 #ifdef _WIN32
-    localtime_s(&local, &tt);
+    if (localtime_s(&local, &tt) != 0) return "";
 #else
-    localtime_r(&tt, &local);
+    if (!localtime_r(&tt, &local)) return "";
 #endif
     char buf[40];
-    strftime(buf, sizeof(buf), fmt, &local);
+    if (strftime(buf, sizeof(buf), fmt, &local) == 0) return "";
     return buf;
 }
 
@@ -2367,7 +2369,7 @@ int thinJpegs(const fs::path& dir, const string& hourlyBefore, const string& dro
         bool drop = false;
         if (!dropBefore.empty() && n < dropBefore) {
             drop = true;
-        } else if (n < hourlyBefore) {
+        } else if (n < hourlyBefore) {  // Empty hourlyBefore means no thinning.
             string hour = n.substr(0, 11);  // YYYYMMDD-HH
             if (hour == keptHour) drop = true;
             else keptHour = hour;
@@ -3216,8 +3218,8 @@ Json fleetToolsList() {
              {"entries", {{"type", "integer"}, {"description", "Max samples returned (default 60)"}}}},
         Json::array({"app"})));
     tools.push_back(tool("list_screenshots",
-        "Stored thumbnail timestamps for an app (names are YYYYMMDD-HHMMSS). Recent " +
-        to_string(g_thumbFullHours) + "h is complete; older thins to one per hour.",
+        "Stored thumbnail timestamps for an app (names are YYYYMMDD-HHMMSS). " +
+        limits::thumbWindowText(g_thumbFullHours, g_imageDays),
         Json{{"app", appArg["app"]},
              {"day", {{"type", "string"}, {"description", "Filter to one day, YYYYMMDD (default: all)"}}}},
         Json::array({"app"})));
@@ -5899,6 +5901,7 @@ int cmdServe(const vector<string>& args) {
     g_autoApprove = opt.autoApprove;
     g_notifyWithinSec = opt.notifyWithinSec;
     g_thumbFullHours = opt.retention.thumbFullHours;
+    g_imageDays = opt.retention.imageDays;
     g_liveMaxWidth = opt.liveMaxWidth;
     g_liveMaxWidthSet = opt.liveMaxWidthSet;
     g_liveIdleSec = opt.liveIdleMinutes * 60;

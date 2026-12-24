@@ -18,6 +18,7 @@ int daysForPrefix(const std::string& prefix, const Retention& r);
 std::string dropDate(std::chrono::system_clock::time_point now, int days);
 std::string dropStamp(std::chrono::system_clock::time_point now, int days);
 std::string hourlyBefore(std::chrono::system_clock::time_point now, int hours);
+std::string thumbWindowText(int thumbFullHours, int imageDays);
 bool parseCount(const std::string& text, int lo, int hi, int& out);
 
 int cmdSelftest(const std::vector<std::string>& args);
