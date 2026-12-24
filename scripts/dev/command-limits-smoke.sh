@@ -173,7 +173,7 @@ start_venue() {  # $1 = reboot hook, rest = extra args; the app is $VENUE_APP
     local pid; pid=$(app_pid)
     for _ in $(seq 100); do
         [ "$(curl -s --max-time 2 "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .live')" = true ] &&
-            [ "$(curl -s --max-time 2 "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .health.pid // empty')" = "$pid" ] &&
+            [ "$(curl -s --max-time 2 "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .health.app.pid // .health.venue.pid // empty')" = "$pid" ] &&
             return 0
         sleep 0.2
     done
@@ -282,7 +282,7 @@ check "/api/me lists every group by default" \
 
 log "2a. reboot with autostart set up"
 start_venue "$T/reboot-ok"
-REBOOT_CAP=$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .health.caps.reboot')
+REBOOT_CAP=$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .health.venue.caps.reboot')
 if [ "$(ab_os)" != linux ] && [ "$REBOOT_CAP" = false ]; then
     r=$(cmd '{"action":"reboot"}')
     check "unsupported reboot returns the autostart refusal" \
@@ -334,7 +334,7 @@ fi
 log "2c. --deny-reboot"
 start_venue "$T/reboot-ok" --deny-reboot
 check "caps.reboot false" \
-    sh -c "[ \"\$(curl -s '$URL/api/apps' | jq -r '.[] | select(.id == \"smoke\") | .health.caps.reboot')\" = false ]"
+    sh -c "[ \"\$(curl -s '$URL/api/apps' | jq -r '.[] | select(.id == \"smoke\") | .health.venue.caps.reboot')\" = false ]"
 r=$(cmd '{"action":"reboot"}')
 echo "  reboot -> $(jq -r '.error' <<<"$r")"
 check "--deny-reboot refuses" sh -c "jq -r .error <<'J' | grep -q '^blocked by supervisor: this app was started with --deny-reboot'

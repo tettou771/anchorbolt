@@ -239,7 +239,7 @@ wait_log "$A_LOG" "app healthy" || true
 TOK=$(env_token "$A")
 check "a. the app got a 64-hex TRUSSC_MCP_TOKEN" eval '[[ "$TOK" =~ ^[0-9a-f]{64}$ ]]'
 for _ in $(seq 100); do
-    [ "$(field .live)" = true ] && [ "$(field '.health.pid // empty')" = "$A" ] && break
+    [ "$(field .live)" = true ] && [ "$(field '.health.app.pid // .health.venue.pid // empty')" = "$A" ] && break
     sleep 0.2
 done
 R1=$(cmd '{"action":"call","tool":"tc_count"}')

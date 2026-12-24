@@ -218,7 +218,7 @@ def records_round(late_ms=None, make=True):
         for _ in range(2):
             s = st["next"]; st["next"] += 1
             kind = "event" if s % 7 == 0 else "heartbeat"
-            data = {"event": "alert", "text": "event %d" % s} if kind == "event" else {"fps": 60, "mark": s}
+            data = {"event": "alert", "text": "event %d" % s} if kind == "event" else {"app": {"fps": 60, "mark": s}}
             st["pending"].append({"seq": s, "at": late_ms or now, "kind": kind, "data": data})
     frm = st["pending"][0]["seq"] if st["pending"] else st["next"]
     r = post_records({"proto": 0, "version": VER, "spool": st["spool"], "from": frm,
@@ -502,7 +502,7 @@ if [ -n "$OLDBIN" ]; then
     NOWMS=$(ab_date now ms)
     python3 -I "$HERE/abwire.py" frames "$T/probe.frames" \
         '{"proto":0,"version":"'$AB_VER'","spool":"probe","from":1,"sentAt":'$NOWMS'}' \
-        '{"seq":1,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{}'
+        '{"seq":1,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{"app":{}}'
     R=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/v/v1/records" -H "Authorization: Bearer $(cat "$T/tokens/v1")" \
         -H 'Content-Type: application/vnd.anchorbolt.frames' --data-binary @"$T/probe.frames")
     echo "  older serve: HTTP $R"

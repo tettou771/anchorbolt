@@ -384,7 +384,7 @@ START_PID=$!; ab_track_pid "$START_PID"
 UP=
 for _ in $(seq 150); do
     a=$(app_pid)
-    [ -n "$a" ] && [ "$(field .live)" = true ] && [ "$(field '.health.pid // empty')" = "$a" ] && { UP=1; break; }
+    [ -n "$a" ] && [ "$(field .live)" = true ] && [ "$(field '.health.app.pid // .health.venue.pid // empty')" = "$a" ] && { UP=1; break; }
     sleep 0.2
 done
 [ -n "$UP" ] || { echo "venue never reachable; see $T/start.log" >&2; exit 1; }
@@ -482,7 +482,7 @@ python3 -I "$T/probe.py" "$MCP_PORT" 30 > "$T/probe3.json" &
 PROBE=$!; ab_track_pid "$PROBE"; BG_PIDS+=("$PROBE")
 NOTRESP=0
 for _ in $(seq 30); do
-    [ "$(field '.health.responding')" = false ] && NOTRESP=$((NOTRESP + 1))
+    [ "$(field '.health.venue.responding')" = false ] && NOTRESP=$((NOTRESP + 1))
     sleep 1
 done
 ab_wait_or_fail "$PROBE" 180; wait "$PROBE"

@@ -40,9 +40,9 @@ struct Percent {
 Percent update(Reading& last, const tc::Json& health, int64_t pid, double nowSec);
 
 // What the venue does with each health reply before it leaves: sets
-// cpuPercent / cpuThreadMaxPercent when they can be computed and drops the
-// raw per-thread list (threadCpuSeconds), which is only an input here.
-void apply(tc::Json& health, Reading& last, int64_t pid, double nowSec);
+// cpuPercent / cpuThreadMaxPercent in `venue` when computable and drops the
+// raw per-thread list (threadCpuSeconds) from `health`, only an input here.
+void apply(tc::Json& health, tc::Json& venue, Reading& last, int64_t pid, double nowSec);
 
 // `anchorbolt cpu-selftest` (not in the help): checks the arithmetic above
 // without an app. Exit 0 when every check passes.

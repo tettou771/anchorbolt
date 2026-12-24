@@ -315,7 +315,7 @@ start_venue() {  # $1 = binary (default this one); waits until the server sees i
     launch_venue "${1:-$BIN}"
     for _ in $(seq 150); do
         local a; a=$(app_pid)
-        [ -n "$a" ] && [ "$(field .live)" = true ] && [ "$(field '.health.pid // empty')" = "$a" ] && return 0
+        [ -n "$a" ] && [ "$(field .live)" = true ] && [ "$(field '.health.app.pid // .health.venue.pid // empty')" = "$a" ] && return 0
         sleep 0.2
     done
     echo "venue never reachable; see $T/start.log" >&2
