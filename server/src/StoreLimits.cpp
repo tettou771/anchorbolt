@@ -267,12 +267,29 @@ int cmdSelftest(const vector<string>& args) {
         {11, 1, 6, 30, "2026-10-31", "20261031-023000", 1, "20261101-013000"},
     };
 #ifndef _WIN32
-    SavedTimezone::set("EST5EDT");
-    for (const auto& test : dstCases) {
-        auto instant = utc(2026, test.month, test.day, test.hour, test.minute);
-        cutoff(instant, 1, test.date, test.stamp);
-        string got = hourlyBefore(instant, test.hours);
-        c.expect(got == test.hourly, "DST hourlyBefore " + to_string(test.hours), got);
+    // Explicit US DST rules make this independent of installed zone data.
+    const char* dstZone = "EST5EDT,M3.2.0,M11.1.0";
+    SavedTimezone::set(dstZone);
+    auto zoneMatches = [](int month, int day, int hour, bool dst) {
+        time_t tt = chrono::system_clock::to_time_t(utc(2026, month, day, 12, 0));
+        tm local{};
+        if (!localtime_r(&tt, &local)) return false;
+        return local.tm_year == 126 && local.tm_mon == month - 1 && local.tm_mday == day &&
+               local.tm_hour == hour && local.tm_min == 0 && local.tm_sec == 0 &&
+               (dst ? local.tm_isdst > 0 : local.tm_isdst == 0);
+    };
+    if (zoneMatches(7, 1, 8, true) && zoneMatches(1, 15, 7, false)) {
+        for (const auto& test : dstCases) {
+            auto instant = utc(2026, test.month, test.day, test.hour, test.minute);
+            cutoff(instant, 1, test.date, test.stamp);
+            string got = hourlyBefore(instant, test.hours);
+            c.expect(got == test.hourly, "DST hourlyBefore " + to_string(test.hours), got);
+        }
+    } else {
+        const int skipped = 3 * (sizeof(dstCases) / sizeof(dstCases[0]));
+        c.skipped += skipped;
+        cout << "limits-selftest: skipping " << skipped << " DST checks: TZ rules '"
+             << dstZone << "' did not take effect on this host" << endl;
     }
 #else
     c.skipped += 3 * (sizeof(dstCases) / sizeof(dstCases[0]));
