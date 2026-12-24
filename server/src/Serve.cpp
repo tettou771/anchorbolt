@@ -20,6 +20,7 @@
 #include "Serve.h"
 #include "DashboardFiles.h"
 #include "HostCheck.h"
+#include "StoreLimits.h"
 #include "OAuth.h"
 #include "ScheduledHours.h"
 #include "Token.h"
@@ -91,8 +92,7 @@ constexpr int kMaxThreads = 256;
 struct ServeOptions {
     int    port     = 54722;  // "truss" typed on the QWERTY number row
     string dataDir  = "anchorbolt-data";
-    int    keepDays = 90;     // server-side retention (0 = keep forever);
-                              // independent of any app's local --log-keep
+    limits::Retention retention;  // server-side; independent of app-side --log-keep
     bool   autoApprove = false;  // execute mutating /mcp calls directly (no queue)
     int    approvalTtlSec = 900; // pending approvals expire after this
     int    offlineAfterSec = 60;  // venue silence before offline (event + red dot)
@@ -270,6 +270,8 @@ constexpr int kLiveStreamCheckSec = 2;   // an open stream re-checks who may wat
 atomic<int> g_liveStreams{0};
 // Notified (with g_appsMutex) when a live frame arrives; streams wait on it.
 condition_variable g_liveCv;
+int g_thumbFullHours = 24;                          // --thumb-full-hours
+int g_imageDays = 90;                               // resolved --keep-image-days
 int g_liveMaxWidth = control::kLiveDefaultMaxWidth;   // --live-max-width
 bool g_liveMaxWidthSet = false;                       // ...given explicitly
 // --live-idle-minutes in seconds (ANCHORBOLT_TEST_LIVE_IDLE_SEC replaces it:
@@ -1016,12 +1018,13 @@ string localStampMs(int64_t ms, const char* fmt) {
     time_t t = (time_t)(ms / 1000);
     tm local{};
 #ifdef _WIN32
-    localtime_s(&local, &t);
+    if (localtime_s(&local, &t) != 0) return "";
 #else
-    localtime_r(&t, &local);
+    if (!localtime_r(&t, &local)) return "";
 #endif
     char buf[40];
     size_t n = strftime(buf, sizeof(buf), fmt, &local);
+    if (n == 0) return "";
     return string(buf, n);
 }
 
@@ -2340,18 +2343,18 @@ string fmtTimePoint(chrono::system_clock::time_point t, const char* fmt) {
     time_t tt = chrono::system_clock::to_time_t(t);
     tm local{};
 #ifdef _WIN32
-    localtime_s(&local, &tt);
+    if (localtime_s(&local, &tt) != 0) return "";
 #else
-    localtime_r(&tt, &local);
+    if (!localtime_r(&tt, &local)) return "";
 #endif
     char buf[40];
-    strftime(buf, sizeof(buf), fmt, &local);
+    if (strftime(buf, sizeof(buf), fmt, &local) == 0) return "";
     return buf;
 }
 
 // Thumbnail/statusImage thinning in one JPEG directory (names are
-// YYYYMMDD-HHMMSS.jpg): the last 24h stays complete, older shots thin to the
-// first per hour, and past keepDays they go entirely.
+// YYYYMMDD-HHMMSS.jpg): the configured full window stays complete, older shots
+// thin to the first per hour, and past the image cutoff they go entirely.
 int thinJpegs(const fs::path& dir, const string& hourlyBefore, const string& dropBefore) {
     error_code ec;
     vector<string> names;
@@ -2366,7 +2369,7 @@ int thinJpegs(const fs::path& dir, const string& hourlyBefore, const string& dro
         bool drop = false;
         if (!dropBefore.empty() && n < dropBefore) {
             drop = true;
-        } else if (n < hourlyBefore) {
+        } else if (n < hourlyBefore) {  // Empty hourlyBefore means no thinning.
             string hour = n.substr(0, 11);  // YYYYMMDD-HH
             if (hour == keptHour) drop = true;
             else keptHour = hour;
@@ -2463,13 +2466,25 @@ void packDailyFiles(const fs::path& appDir, const string& packBefore, lz4file::P
     retirePlainDays(appDir, plain, [&](const fs::path& p) { lz4file::packDay(p, st); });
 }
 
-void pruneData(const fs::path& dataDir, int keepDays) {
+bool retentionDaysDiffer(const limits::Retention& r) {
+    return r.logDays != r.keepDays || r.heartbeatDays != r.keepDays ||
+           r.eventDays != r.keepDays || r.imageDays != r.keepDays;
+}
+
+string retentionDaysText(const limits::Retention& r) {
+    auto days = [](int n) { return n == 0 ? string("forever") : to_string(n) + (n == 1 ? " day" : " days"); };
+    return "logs " + days(r.logDays) + ", heartbeats " + days(r.heartbeatDays) +
+           ", events " + days(r.eventDays) + ", images " + days(r.imageDays);
+}
+
+void pruneData(const fs::path& dataDir, const limits::Retention& retention) {
     auto now = chrono::system_clock::now();
-    string dropDate  = keepDays > 0
-        ? fmtTimePoint(now - chrono::hours(24) * keepDays, "%Y-%m-%d") : "";
-    string dropStamp = keepDays > 0
-        ? fmtTimePoint(now - chrono::hours(24) * keepDays, "%Y%m%d-%H%M%S") : "";
-    string hourlyBefore = fmtTimePoint(now - chrono::hours(24), "%Y%m%d-%H%M%S");
+    map<string, string> dropDates;
+    for (const string prefix : {"log-", "heartbeat-", "alert-"})
+        dropDates[prefix] = limits::dropDate(now, limits::daysForPrefix(prefix, retention));
+    bool dropDays = retention.logDays > 0 || retention.heartbeatDays > 0 || retention.eventDays > 0;
+    string dropStamp = limits::dropStamp(now, retention.imageDays);
+    string hourlyBefore = limits::hourlyBefore(now, retention.thumbFullHours);
     // A day file is compressed once all of it is past the plain window.
     string packBefore = fmtTimePoint(now - chrono::hours(kPlainHistoryHours), "%Y-%m-%d");
 
@@ -2480,7 +2495,7 @@ void pruneData(const fs::path& dataDir, int keepDays) {
     for (auto& appDir : fs::directory_iterator(contentRoot, ec)) {
         error_code e2;
         if (!appDir.is_directory(e2)) continue;  // legacy layout: skips *.json
-        if (!dropDate.empty()) {
+        if (dropDays) {
             // Daily JSONL (heartbeat-YYYY-MM-DD.jsonl / log-... / alert-...,
             // plain or .lz4): compare the date embedded in the name against
             // the cutoff.
@@ -2489,7 +2504,8 @@ void pruneData(const fs::path& dataDir, int keepDays) {
                 string n = e.path().filename().string();
                 size_t ps = dailyPrefixLen(n);
                 if (ps == 0) continue;
-                if (n.compare(ps, 10, dropDate) < 0) {
+                const string& dropDate = dropDates.at(n.substr(0, ps));
+                if (!dropDate.empty() && n.compare(ps, 10, dropDate) < 0) {
                     if (n.size() == ps + 16 && validAppId(appDir.path().filename().string())) {
                         plainDrops.push_back(e.path());   // plain: under the appender's lock
                         continue;
@@ -2506,7 +2522,7 @@ void pruneData(const fs::path& dataDir, int keepDays) {
         packDailyFiles(appDir.path(), packBefore, packed);
         removed += thinJpegs(appDir.path() / "thumbs", hourlyBefore, dropStamp);
         // Records of kinds this server does not know (other/<kind>/
-        // <stamp>-<seq>.bin): past keepDays they go, and only the newest
+        // <stamp>-<seq>.bin): past imageDays they go, and only the newest
         // kMaxOtherFilesPerKind of a kind stay.
         for (auto& k : fs::directory_iterator(appDir.path() / "other", e2)) {
             if (!k.is_directory(e2)) continue;
@@ -2540,7 +2556,8 @@ void pruneData(const fs::path& dataDir, int keepDays) {
     }
     if (removed > 0) {
         logNotice("anchorbolt") << "retention: removed " << removed << " stored file(s)"
-                                << (keepDays > 0 ? " (keep " + to_string(keepDays) + " days)" : "");
+                                << (retentionDaysDiffer(retention) ? " (" + retentionDaysText(retention) + ")"
+                                    : retention.keepDays > 0 ? " (keep " + to_string(retention.keepDays) + " days)" : "");
     }
     if (packed.files > 0) {
         logNotice("anchorbolt") << "retention: compressed " << packed.files
@@ -2589,7 +2606,25 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
                     " venues reach commands over the HTTP port)" << endl;
         }
         else if (a == "--data")              { auto v = next("--data"); if (!v) return false; opt.dataDir = *v; }
-        else if (a == "--keep-days")         { auto v = next("--keep-days"); if (!v) return false; opt.keepDays = stoi(*v); }
+        else if (a == "--keep-days" || a == "--keep-log-days" || a == "--keep-heartbeat-days" ||
+                 a == "--keep-event-days" || a == "--keep-image-days" || a == "--thumb-full-hours") {
+            auto v = next(a.c_str()); if (!v) return false;
+            bool hours = a == "--thumb-full-hours";
+            int n = 0;
+            if (!limits::parseCount(*v, 0, hours ? 8760 : 36500, n)) {
+                cerr << "anchorbolt-server serve: " << a << " needs a number of "
+                     << (hours ? "hours from 0 to 8760" : "days from 0 to 36500 (0 = keep forever)")
+                     << ", got '" << *v << "'" << endl;
+                return false;
+            }
+            auto& r = opt.retention;
+            if (a == "--keep-days") r.keepDays = n;
+            else if (a == "--keep-log-days") r.logDays = n;
+            else if (a == "--keep-heartbeat-days") r.heartbeatDays = n;
+            else if (a == "--keep-event-days") r.eventDays = n;
+            else if (a == "--keep-image-days") r.imageDays = n;
+            else r.thumbFullHours = n;
+        }
         else if (a == "--auto-approve")      { opt.autoApprove = true; }
         else if (a == "--approval-ttl")      { auto v = next("--approval-ttl"); if (!v) return false; opt.approvalTtlSec = stoi(*v); }
         else if (a == "--offline-after")     { auto v = next("--offline-after"); if (!v) return false; opt.offlineAfterSec = stoi(*v); }
@@ -2667,6 +2702,7 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
             return false;
         }
     }
+    opt.retention = limits::resolve(opt.retention);
     return true;
 }
 
@@ -3144,7 +3180,7 @@ string toolCommandGroup(const string& name) {
 }
 
 Json fleetToolsList() {
-    auto tool = [](const char* name, const char* desc, Json props, Json required) {
+    auto tool = [](const char* name, const string& desc, Json props, Json required) {
         string d = desc;
         string group = toolCommandGroup(name);
         if (!group.empty() && !groupAllowed(group))
@@ -3182,7 +3218,8 @@ Json fleetToolsList() {
              {"entries", {{"type", "integer"}, {"description", "Max samples returned (default 60)"}}}},
         Json::array({"app"})));
     tools.push_back(tool("list_screenshots",
-        "Stored thumbnail timestamps for an app (names are YYYYMMDD-HHMMSS). Recent 24h is complete; older thins to one per hour.",
+        "Stored thumbnail timestamps for an app (names are YYYYMMDD-HHMMSS). " +
+        limits::thumbWindowText(g_thumbFullHours, g_imageDays),
         Json{{"app", appArg["app"]},
              {"day", {{"type", "string"}, {"description", "Filter to one day, YYYYMMDD (default: all)"}}}},
         Json::array({"app"})));
@@ -5863,6 +5900,8 @@ int cmdServe(const vector<string>& args) {
     loadApprovals(dataDir);
     g_autoApprove = opt.autoApprove;
     g_notifyWithinSec = opt.notifyWithinSec;
+    g_thumbFullHours = opt.retention.thumbFullHours;
+    g_imageDays = opt.retention.imageDays;
     g_liveMaxWidth = opt.liveMaxWidth;
     g_liveMaxWidthSet = opt.liveMaxWidthSet;
     g_liveIdleSec = opt.liveIdleMinutes * 60;
@@ -5887,9 +5926,9 @@ int cmdServe(const vector<string>& args) {
 
     // Retention: prune stored data at startup and hourly after that
     // (sliced sleep so shutdown stays snappy).
-    thread pruner([keepDays = opt.keepDays, dataDir]() {
+    thread pruner([retention = opt.retention, dataDir]() {
         while (!g_stop) {
-            pruneData(dataDir, keepDays);
+            pruneData(dataDir, retention);
             for (int i = 0; i < 36000 && !g_stop; ++i) {
                 this_thread::sleep_for(chrono::milliseconds(100));
             }
@@ -6045,8 +6084,8 @@ int cmdServe(const vector<string>& args) {
     // the `anchorbolt-server approvals` CLI drops as one file per decision under
     // approval-decisions/ (single writer per file — no shared-file races with
     // our own approvals.json rewrites).
-    pruneApprovals(dataDir, opt.keepDays);
-    thread approvalSweeper([dataDir, keepDays = opt.keepDays]() {
+    pruneApprovals(dataDir, opt.retention.keepDays);
+    thread approvalSweeper([dataDir, keepDays = opt.retention.keepDays]() {
         fs::path decDir = decisionsDir(dataDir);
         while (!g_stop) {
             for (int i = 0; i < 20 && !g_stop; ++i)
@@ -6089,6 +6128,10 @@ int cmdServe(const vector<string>& args) {
     if (opt.liveMaxWidth != control::kLiveDefaultMaxWidth)
         logNotice("anchorbolt") << "live view frames at most " << opt.liveMaxWidth
                                 << " px wide (--live-max-width)";
+    if (retentionDaysDiffer(opt.retention) || opt.retention.thumbFullHours != 24)
+        logNotice("anchorbolt") << "retention: " << retentionDaysText(opt.retention)
+                                << ", thumbnails complete for " << opt.retention.thumbFullHours
+                                << " h (--keep-*-days, --thumb-full-hours)";
     if (g_liveIdleSec != 5 * 60)
         logNotice("anchorbolt") << "live view stops for a browser after " << g_liveIdleSec
                                 << " s without input (--live-idle-minutes)";
