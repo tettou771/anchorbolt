@@ -287,9 +287,15 @@ Request: framed, `Content-Type: application/vnd.anchorbolt.frames`.
 | `at` | i64 | venue Unix ms | yes, > 0 | when the venue made it |
 | `kind` | string | — | yes | see below; `[A-Za-z0-9._-]{1,64}` for kinds the server does not know |
 | `name` | string | — | `image` | the status image's name (app id rule) |
-| `event` | string | — | `event` | the event type: `restart`, `up`, `down`, `update`, `stop`, `alert` (missing = `alert`) |
+| `event` | string | — | `event` | the event type: `restart`, `up`, `down`, `update`, `stop`, `alert`, `note` (missing or non-string = `alert`); string values must match `[A-Za-z0-9._-]{1,32}`, except `.` and `..`; otherwise refused as `invalid event type` |
+| `origin` | string | — | no | optional event source: `cli` for `send-message`, absent for other venue events |
 | `responding` | bool | — | `heartbeat` | the app answers its health check (missing = true) |
 | `screenshots` | bool | — | `heartbeat` | images may leave this venue; false under `--no-screenshots` (missing = true) |
+
+The optional `origin` header does not change the event body or the protocol number (0).
+Venue and server must run the same AnchorBolt version; the version check
+refuses a mismatch. A server that does not know `note` or `origin` therefore
+does not exchange records with a venue that sends them.
 
 A record with `seq` 0 or `at` ≤ 0 is skipped without being settled.
 
@@ -298,15 +304,15 @@ Body by kind:
 | kind | body | the server |
 |---|---|---|
 | `heartbeat` | JSON object `{app, venue}`: `app` is the app's `tc_get_health` reply passed through (all fields, including unknown keys, except `threadCpuSeconds`); `venue` holds `cpuPercent` and `cpuThreadMaxPercent` (CPU % from two consecutive replies, only for apps that report `cpuSeconds`), `machine {memTotalBytes, memAvailBytes}` (bytes), `caps {control, update, reboot, screenshots, mcp}`, `git`, `custom` (the `tc_get_status` reply, when not empty). `venue.custom` carries the app's own status reply unchanged; every other key under `venue` is written by the supervisor. `app` is absent while the app has not answered yet or does not answer, and when its reply is not a JSON object (that counts as an answer; the problem goes to the venue log only); `venue` holds `pid`, and after a missed reply `responding: false` and `silentSec`, alongside `machine`, `caps` and `git` as usual. The venue fills the header from `venue.responding` (missing = true) and `venue.caps.screenshots` | appends a row to `heartbeat-<day>.jsonl`; the newest becomes the app's health. It reads `responding` and `screenshots` from the **header**, never from the body |
-| `event` | JSON `{"text": "<string>"}` | appends a row to `alert-<day>.jsonl` and notifies (see late events); an empty `text` is refused |
+| `event` | JSON `{"text": "<string>"}` | appends a row to `alert-<day>.jsonl`; `note` is listed but never notified or counted on the badge (see late events for other types). Over-limit `alert` / `note` events are settled without a row or notification (see Limits); an empty `text` or invalid event type is refused |
 | `thumb` | the JPEG, 1 byte to 4 MiB | writes `thumbs/<stamp>.jpg`; a frame byte-identical to the newest and newer than it is acknowledged without a new file |
 | `image` | the JPEG, 1 byte to 4 MiB | writes `images/<name>/<stamp>.jpg`; at most 32 names per app, counting the new names in the same request (serve keeps the newest JPEG of each name in memory, so at most 32 × 4 MiB per app) |
 | `remote-desktop` | JSON array: the report `[{tool, id?, alias?, version?, config?, server?, apiServer?}]` (≤ 8 entries) | checks it again (`rdesk::sanitize`) and keeps it in memory and the app registry only, never in history; dropped when `--remote-desktop-links off`; an ID change records a `remote-desktop` event without the IDs |
 | any other kind | any bytes, up to 4 MiB | stores it opaque as `other/<kind>/<stamp>-<seq>.bin` (at most 16 such kinds per app, counting the ones already in `other/` and the new ones in the same request; the newest 1000 files per kind; removed after `--keep-image-days` (defaults to `--keep-days`), and an emptied kind dir goes too), counts it, never notifies, and shows it to the dashboard as `unknown: {<kind>: {atMs, count}}` in `/api/apps` (`count`: files known for the kind; `atMs` 0 for kinds only found on disk; the dashboard ignores it) |
 
 A record the server will never take (an empty or oversized image, a 33rd
-image name, an event without text, a heartbeat body that is not an object, a
-kind name outside the rule) is logged on the server and **refused**: settled
+image name, an event without text or with an invalid type, a heartbeat body
+that is not an object, a kind name outside the rule) is logged on the server and **refused**: settled
 and listed in `refused`, so it does not block the ones behind it. A thumb or
 image whose JPEG is gone from the venue goes with an empty body and is
 refused this way.
@@ -327,7 +333,9 @@ The server deduplicates by (`spool`, `seq`): a resend is harmless, and a seq
 it holds is skipped. A new `spool` starts a new sequence. A record is
 **stored** once the server has done what the table above says for its kind
 (for most kinds: written it to disk), and **settled** without being stored when the server refuses
-it (listed in `refused`) or when its seq is below the batch header's `from`.
+it (listed in `refused`), when it is an `alert` / `note` event over
+`--messages-per-min` (not listed in `refused`; see Limits), or when its seq is
+below the batch header's `from`.
 `seq` and `ahead` cover both; nothing else is acknowledged.
 
 **Time.** The server stores a record at `arrival − max(0, sentAt − at)`,
@@ -509,8 +517,8 @@ update the version kept for the dashboard. Errors: the common ones, and
 
 "Slowly" = the request (or the same batch) is tried again in 60 s; the data
 stays where it is. The venue never drops data on an error: only a record the
-server names in `refused` is settled without being stored, and a log line
-only in the 413 case below.
+server names in `refused`, or a message over `--messages-per-min`, is settled
+without being stored, and a log line only in the 413 case below.
 
 **Records** (`ServerPush::reply`, `PushSender::sendBatch`):
 
@@ -573,6 +581,8 @@ this venue's version now`.
 | records per request | 500 (`413 too_large`) |
 | JSON records per request (venue) | 512 KiB of their spooled lines |
 | one records request (venue) | 8 MiB in all, the first record always fits |
+| event type | `[A-Za-z0-9._-]{1,32}`, except `.` and `..` (otherwise refused: `invalid event type`) |
+| venue `alert` / `note` events per app | `serve --messages-per-min <n>` (0–10000, default 0 = no limit); shared 60 s window from the first message; excess settled without rows, not listed in `refused` |
 | thumb / image / other-kind body | 4 MiB (refused) |
 | status image names per app | 32 (a new name past that is refused) |
 | other kinds per app | 16 (refused); 1000 files per kind kept |
@@ -584,6 +594,20 @@ this venue's version now`.
 | log batch (venue) | 500 lines, 256 KiB of file text |
 | live | 30 fps at most; `maxWidth` 320–3840 |
 | venue request timeouts | records and log 10 s (exit drain 3 s); control 10 s, 30 s with results (exit 2 s); live 5 s (detail 30 s); pair and whoami 5 s |
+
+`--messages-per-min` counts every venue event of type `alert` or `note`,
+whatever produced it: app alerts (`tc_get_alerts`), `send-message`, and the
+supervisor's own rare alerts (for example, `reboot failed: ...`). A message
+whose row could not be written (for example, disk full, `507`) does not count
+against the limit, so its resend is not counted twice.
+
+Over-limit messages are counted, not stored, listed or notified. When the
+window closes (the next records request after it expires, the server's 10 s
+watcher pass, or
+a clean serve stop), any counts become one summary event with `origin: "server"`.
+It is an `alert` if any counted message was an alert, otherwise a `note`.
+Event types `restart`, `up`, `down`, `update`, `stop` and server-made events
+are not limited; counts stay in memory.
 
 ## Ids and times
 

@@ -23,6 +23,8 @@
 #include "common/Secret.h"
 #include "RemoteDesktop.h"
 #include "CpuUsage.h"
+#include "common/MessageText.h"
+#include "SendMessage.h"
 #include "AppReply.h"
 
 #include <TrussC.h>
@@ -1711,7 +1713,8 @@ class RecordStore {
 public:
     virtual ~RecordStore() = default;
     // Any thread: a new record (JSON data, or a JPEG for thumb/image).
-    virtual void add(const string& kind, Json data) = 0;
+    // atMs preserves an event's original time; 0 uses the current time.
+    virtual void add(const string& kind, Json data, int64_t atMs = 0) = 0;
     virtual void addImage(const string& kind, const string& name,
                           const vector<unsigned char>& jpg) = 0;
     virtual string id() const = 0;
@@ -2181,11 +2184,11 @@ public:
 
     // --- any thread ---------------------------------------------------------
 
-    void add(const string& kind, Json data) override {
+    void add(const string& kind, Json data, int64_t atMs = 0) override {
         lock_guard<mutex> lock(mu_);
         Rec r;
         r.seq = nextSeq_++;
-        r.at = unixMs();
+        r.at = atMs == 0 ? unixMs() : atMs;
         r.kind = kind;
         r.line = dumpSafe(Json{{"seq", r.seq}, {"at", r.at}, {"kind", kind}, {"data", std::move(data)}});
         appendLocked(r, kind == "event", 0);
@@ -2245,7 +2248,9 @@ public:
     vector<Rec> live(const records::RangeSet& done, size_t maxRecs) override {
         lock_guard<mutex> lock(mu_);
         int64_t cutoff = unixMs() - kLiveWindowMs;
-        while (!recent_.empty() && recent_.front().at < cutoff) recent_.pop_front();
+        // A queued CLI event can be older than records before it.
+        recent_.erase(remove_if(recent_.begin(), recent_.end(),
+                                [&](const Rec& r) { return r.at < cutoff; }), recent_.end());
         BatchPacker pack(maxRecs);
         for (int images = 0; images < 2; ++images)
             for (auto& r : recent_) {
@@ -2346,8 +2351,14 @@ public:
         {
             lock_guard<mutex> lock(mu_);
             int64_t total = 0;
-            for (auto& g : segs_) total += g.bytes + g.blobBytes;
-            int64_t cutoff = keepDays_ > 0 ? unixMs() - (int64_t)keepDays_ * 86400000 : INT64_MIN;
+            const int64_t now = unixMs();
+            for (auto& g : segs_) {
+                total += g.bytes + g.blobBytes;
+                // Rebase future intake times after a backward clock jump.
+                g.firstAt = msgtime::clampStoredAt(g.firstAt, now);
+                g.lastAt = msgtime::clampStoredAt(g.lastAt, now);
+            }
+            int64_t cutoff = keepDays_ > 0 ? now - (int64_t)keepDays_ * 86400000 : INT64_MIN;
             uint64_t lostFirst = 0, lostLast = 0, lost = 0;
             int64_t lostFromAt = 0, lostToAt = 0;
             while (segs_.size() > 1 &&
@@ -2406,7 +2417,7 @@ private:
         uint64_t first = 0;
         string   name;
         int64_t  bytes = 0, blobBytes = 0;
-        int64_t  firstAt = 0, lastAt = 0;   // venue unix ms
+        int64_t  firstAt = 0, lastAt = 0;   // spool intake time, not the event's original time
         vector<uint64_t> blobs;
     };
 
@@ -2430,6 +2441,10 @@ private:
     // Start a new segment for a record made at `at` if the current one is
     // full or old. Caller holds mu_.
     void roll(uint64_t seq, int64_t at) {
+        if (!segs_.empty()) {
+            segs_.back().firstAt = msgtime::clampStoredAt(segs_.back().firstAt, at);
+            segs_.back().lastAt = msgtime::clampStoredAt(segs_.back().lastAt, at);
+        }
         if (!segs_.empty() && segs_.back().bytes < kSegmentBytes &&
             at - segs_.back().firstAt < kSegmentMs)
             return;
@@ -2442,14 +2457,17 @@ private:
 
     // Caller holds mu_. blob = bytes of the record's JPEG (0 = none).
     void appendLocked(const Rec& r, bool sync, int64_t blob) {
-        roll(r.seq, r.at);
+        // Retention and rotation start at intake: an old queued event must
+        // not age out a segment of current records or force an early roll.
+        const int64_t storedAt = unixMs();
+        roll(r.seq, storedAt);
         Seg& g = segs_.back();
         auto now = chrono::steady_clock::now();
         if (now - lastSync_ >= chrono::seconds(60)) sync = true;
         if (fileutil::appendAll(dir_ / g.name, r.line + "\n", sync)) {
             if (sync) lastSync_ = now;
             g.bytes += (int64_t)r.line.size() + 1;
-            g.lastAt = r.at;
+            g.lastAt = max(g.lastAt, storedAt);
             if (blob > 0) { g.blobBytes += blob; g.blobs.push_back(r.seq); }
             if (writeFailing_) {
                 writeFailing_ = false;
@@ -2529,10 +2547,8 @@ private:
                 g.bytes = (int64_t)keep;
                 data.resize(keep);
             }
-            if (i == segs_.size() - 1 && !data.empty()) {
-                size_t eol = data.find('\n');
-                g.firstAt = jsafe::i64(Json::parse(data.substr(0, eol), nullptr, false), "at", g.lastAt);
-            }
+            // File mtime is the last intake time. A record's `at` can be
+            // much older; after reopening, allow up to one more hour here.
             if (keep == 0) continue;
             size_t prev = data.rfind('\n', keep - 2);
             size_t ls = prev == string::npos ? 0 : prev + 1;
@@ -2864,13 +2880,13 @@ public:
 
     // --- RecordStore ----------------------------------------------------------
 
-    void add(const string& kind, Json data) override {
+    void add(const string& kind, Json data, int64_t atMs = 0) override {
         string report;
         {
             lock_guard<mutex> lock(mu_);
             MRec m;
             m.r.seq = nextSeq_++;
-            m.r.at = unixMs();
+            m.r.at = atMs == 0 ? unixMs() : atMs;
             m.r.kind = kind;
             m.r.line = dumpSafe(Json{{"seq", m.r.seq}, {"at", m.r.at}, {"kind", kind},
                                      {"data", std::move(data)}});
@@ -2914,13 +2930,11 @@ public:
     vector<SpoolRec> live(const records::RangeSet& done, size_t maxRecs) override {
         lock_guard<mutex> lock(mu_);
         int64_t cutoff = unixMs() - kLiveWindowMs;
-        size_t first = recs_.size();
-        while (first > 0 && recs_[first - 1].r.at >= cutoff) --first;
         BatchPacker pack(maxRecs);
         for (int images = 0; images < 2; ++images)
-            for (size_t i = first; i < recs_.size(); ++i) {
-                const SpoolRec& r = recs_[i].r;
-                if (done.contains(r.seq) || BatchPacker::isImage(r) != (images == 1)) continue;
+            for (const auto& m : recs_) {
+                const SpoolRec& r = m.r;
+                if (r.at < cutoff || done.contains(r.seq) || BatchPacker::isImage(r) != (images == 1)) continue;
                 if (!pack.take(r)) break;
             }
         return std::move(pack.out);
@@ -2962,9 +2976,11 @@ public:
             lock_guard<mutex> lock(mu_);
             acked_ = done.contiguous();
             done_ = done;
+            const int64_t now = unixMs();
+            for (auto& m : recs_) m.storedAt = msgtime::clampStoredAt(m.storedAt, now);
             if (keepDays_ > 0) {
-                int64_t cutoff = unixMs() - (int64_t)keepDays_ * 86400000;
-                while (!recs_.empty() && recs_.front().r.at < cutoff) dropRecLocked();
+                int64_t cutoff = now - (int64_t)keepDays_ * 86400000;
+                while (!recs_.empty() && recs_.front().storedAt < cutoff) dropRecLocked();
             }
             report = reportLocked(true);
         }
@@ -2989,6 +3005,7 @@ private:
     struct MRec {
         SpoolRec r;
         string jpg;
+        int64_t storedAt = 0; // retention/budget order is intake order, independent of r.at
         int64_t cost = 0;    // bytes it holds (capacities) + bookkeeping
     };
     // A block of one log: filled up to kChunkBytes (reserved up front, so
@@ -3031,6 +3048,9 @@ private:
     }
 
     void pushLocked(MRec m) {
+        // A future tail from a clock jump must not date new records in the future.
+        const int64_t now = unixMs();
+        m.storedAt = recs_.empty() ? now : max(now, msgtime::clampStoredAt(recs_.back().storedAt, now));
         m.cost = (int64_t)(m.r.line.capacity() + m.jpg.capacity()) + kRecOverhead;
         used_ += m.cost;
         recs_.push_back(std::move(m));
@@ -3083,7 +3103,7 @@ private:
     // Over the budget: drop the oldest piece of the three until under it.
     void enforceLocked() {
         while (budget_ > 0 && used_ > budget_) {
-            int64_t recAt = recs_.empty() ? INT64_MAX : recs_.front().r.at;
+            int64_t recAt = recs_.empty() ? INT64_MAX : recs_.front().storedAt;
             int64_t appAt = app_.chunks.empty() ? INT64_MAX : app_.chunks.front().at;
             int64_t supAt = sup_.chunks.empty() ? INT64_MAX : sup_.chunks.front().at;
             if (recAt == INT64_MAX && appAt == INT64_MAX && supAt == INT64_MAX) break;
@@ -3267,8 +3287,10 @@ public:
         core_->spool.addImage(name.empty() ? "thumb" : "image", name, jpg);
         core_->post([](Core& c) { c.recordsDue = true; });
     }
-    void alert(const string& event, const string& text) {
-        core_->spool.add("event", Json{{"event", event}, {"text", text}});
+    void alert(const string& event, const string& text, const string& origin = "", int64_t atMs = 0) {
+        Json data = {{"event", event}, {"text", text}};
+        if (!origin.empty()) data["origin"] = origin;
+        core_->spool.add("event", std::move(data), atMs);
         core_->post([](Core& c) { c.recordsDue = true; });
     }
     // The remote desktop report (RemoteDesktop.h), a record of its own.
@@ -3496,6 +3518,8 @@ private:
                 o.body = dumpSafe(data);
             } else if (rec.kind == "event") {
                 h["event"] = jsafe::str(data, "event", "alert");
+                string origin = jsafe::str(data, "origin");
+                if (!origin.empty()) h["origin"] = origin;
                 o.body = dumpSafe(Json{{"text", jsafe::str(data, "text")}});
             } else {   // remote-desktop
                 o.body = dumpSafe(data);
@@ -3832,6 +3856,78 @@ private:
     thread thread_;
     bool clean_ = true;
 };
+
+// Match the fleet server's default --notify-within: older alerts are recorded only.
+constexpr int64_t kMessageNotifyWithinMs = 600 * 1000;
+
+// The inbox is independent of app health and never uses the supervisor lock.
+void drainMessages(const fs::path& inbox, Notifier* notifier, PushSender* push, int keepDays) {
+    error_code ec;
+    if (!fs::is_directory(inbox, ec)) return;
+    const int64_t now = unixMs();
+#ifdef _WIN32
+    const auto pid = GetCurrentProcessId();
+#else
+    const auto pid = getpid();
+#endif
+    fileutil::writeAtomic(inbox / ".supervisor",
+                         Json{{"pid", pid}, {"at", now}, {"server", push != nullptr}}.dump() + "\n", false);
+    auto files = msginbox::take(inbox, now, eventLog);
+    for (const auto& file : files) {
+        string name = "<unreadable name>";
+        try {
+            name = msginbox::pathText(file.filename());
+            string why, raw;
+            msginbox::read(file, raw, why);
+            // Close before deleting (also on Windows); never deliver a file we
+            // could not remove, or it would be delivered on every subsequent poll.
+            if (!fs::remove(file, ec)) {
+                if (ec) eventLog("[send-message] cannot remove inbox file " + name + ": " + ec.message());
+                continue;
+            }
+            Json j;
+            string level, text;
+            if (why.empty()) {
+                j = Json::parse(raw, nullptr, false);
+                if (!j.is_object()) why = "not a JSON object";
+                else if (!j.contains("v") || !j["v"].is_number() || j["v"] != 1) why = "unsupported version";
+                else {
+                    level = jsafe::str(j, "level");
+                    if (level != "note" && level != "alert") why = "invalid level";
+                    else if (!j.contains("text") || !j["text"].is_string()) why = "text is not a string";
+                    else {
+                        text = msgtext::clean(j["text"].get<string>());
+                        if (text.empty()) why = "text is empty after cleaning";
+                        else if (!msgtext::withinLimit(text)) why = "text exceeds 1000 bytes after cleaning";
+                    }
+                }
+            }
+            if (!why.empty()) {
+                eventLog("[send-message] dropped inbox file " + name + ": " + why);
+                continue;
+            }
+            double suppliedAt = jsafe::num(j, "at");
+            const int64_t drainedAt = unixMs();
+            bool replaced = suppliedAt < 1 || suppliedAt > drainedAt + 300000.0 ||
+                            (keepDays > 0 && suppliedAt < drainedAt - (int64_t)keepDays * 86400000);
+            int64_t at = replaced ? drainedAt : (int64_t)suppliedAt;
+            string timeNote;
+            if (replaced) {
+                string was = j.contains("at") && j["at"].is_number() ?
+                             j["at"].dump() + " ms since epoch" : "missing or invalid";
+                timeNote = " (time replaced: was " + was + ")";
+            }
+            eventLog("[send-message] " + level + ": " + text + timeNote);
+            if (push) push->alert(level, text, "cli", at);
+            if (level == "alert" && notifier && at >= drainedAt - kMessageNotifyWithinMs)
+                notifier->notify("alert", "send-message: " + text);
+        } catch (const exception& e) {
+            eventLog("[send-message] failed inbox file " + name + ": " + e.what());
+        } catch (...) {
+            eventLog("[send-message] failed inbox file " + name + ": unknown exception");
+        }
+    }
+}
 
 fs::path resolveApp(fs::path input, vector<string>& tried);
 
@@ -6047,9 +6143,11 @@ int choosePort(const StartOptions& opt) {
 // crashed supervisor never leaves a stale lock behind. Returns false only when
 // another live supervisor holds it; any other failure lets start go ahead.
 // `holder` gets the pid recorded by the supervisor that holds it (POSIX).
-bool lockSupervisor(const fs::path& lockFile, string& holder) {
+bool lockSupervisor(const fs::path& lockFile, string& holder, bool noDisk) {
     error_code ec;
     fs::create_directories(lockFile.parent_path(), ec);
+    if (!noDisk && !ec && !msginbox::create(lockFile.parent_path() / "inbox", ec))
+        logWarning("anchorbolt") << "could not create send-message inbox: " << ec.message();
 #ifdef _WIN32
     // Not inheritable (no SECURITY_ATTRIBUTES), so the app never holds it.
     HANDLE h = CreateFileW(lockFile.wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
@@ -6679,12 +6777,13 @@ int cmdStart(const vector<string>& args) {
         return 1;
     }
 
+    const fs::path inbox = pairTokenFile(runPath).parent_path() / "inbox";
     // Before pairing: a second supervisor must stop here, not after it has
     // used up a one-time pairing code.
     {
         string holder;
         fs::path lockFile = pairTokenFile(runPath).parent_path() / "supervisor.lock";
-        if (!lockSupervisor(lockFile, holder)) {
+        if (!lockSupervisor(lockFile, holder, opt.noDisk)) {
             cerr << "anchorbolt start: another anchorbolt start is already supervising "
                  << runPath.string() << (holder.empty() ? "" : " (pid " + holder + ")") << ".\n"
                  << "Stop that one first (Ctrl+C in its terminal; if autostart started it,\n"
@@ -7040,7 +7139,32 @@ int cmdStart(const vector<string>& args) {
         eventLog(text);
         fireEvent("stop", text);
     };
+    auto lastInboxPoll = chrono::steady_clock::time_point{};
+    auto pollInbox = [&]() {
+        if (opt.noDisk) return; // Leave even an existing inbox entirely untouched.
+        auto now = chrono::steady_clock::now();
+        if (now - lastInboxPoll < chrono::seconds(opt.pollSec())) return;
+        lastInboxPoll = now;
+        try {
+            drainMessages(inbox, notifier.get(), push.get(), opt.spoolKeepDays);
+        } catch (const exception& e) {
+            eventLog(string("[send-message] inbox drain failed: ") + e.what());
+        } catch (...) {
+            eventLog("[send-message] inbox drain failed: unknown exception");
+        }
+    };
+    // Keep draining during restart/fork/reboot waits too. The same cadence
+    // gate serves these waits and the app's main poll loop.
+    auto waitWithInbox = [&](double sec) {
+        auto until = chrono::steady_clock::now() + chrono::duration<double>(sec);
+        while (!g_stop && chrono::steady_clock::now() < until) {
+            pollInbox();
+            sleepChecked(min(0.1, chrono::duration<double>(until - chrono::steady_clock::now()).count()));
+        }
+        if (!g_stop) pollInbox();
+    };
     while (!g_stop) {
+        pollInbox();
         // The app's log for this run (a daily file, or none with --no-disk).
         string logFile = g_store->appLogTarget();
         // Once per app run (it only changes through updates): the commit the
@@ -7084,7 +7208,7 @@ int cmdStart(const vector<string>& args) {
 #else
             logError("anchorbolt") << "fork failed; retrying in 5s";
             eventLog("fork failed; retrying in 5s");
-            sleepChecked(5);
+            waitWithInbox(5);
             continue;
 #endif
         }
@@ -7139,6 +7263,7 @@ int cmdStart(const vector<string>& args) {
         };
 
         while (!g_stop) {
+            pollInbox();
             // Process exit?
             string how;
             bool giveUp = false;
@@ -7158,7 +7283,7 @@ int cmdStart(const vector<string>& args) {
                 break;
             }
 
-            sleepChecked(opt.pollSec());
+            waitWithInbox(opt.pollSec());
             if (g_stop) break;
 
             // Day changed? Prune old logs once per day.
@@ -7465,7 +7590,7 @@ int cmdStart(const vector<string>& args) {
                 if (channel) channel->reply(cmdId, true, "reboot initiated: the app is stopped and the machine is going down");
                 // The system stops us (SIGTERM). If it never does, the reboot
                 // did not happen: bring the app back.
-                sleepChecked(kRebootWaitSec);
+                waitWithInbox(kRebootWaitSec);
                 if (g_stop) break;
                 fail = "the machine did not go down within " + to_string(kRebootWaitSec) + " s";
             } else if (channel) {
@@ -7501,7 +7626,7 @@ int cmdStart(const vector<string>& args) {
         ++restarts;
         logNotice("anchorbolt") << "restarting app (#" << restarts << ") in 2s";
         eventLog("restarting app (#" + to_string(restarts) + ")");
-        sleepChecked(2);
+        waitWithInbox(2);
         // Fire only if we are actually going to respawn — if g_stop arrived
         // during the pause (OS shutdown killed the app first), this was never
         // an incident and only the "stop" event goes out.

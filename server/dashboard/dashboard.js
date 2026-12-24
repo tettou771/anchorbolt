@@ -1733,6 +1733,12 @@ async function pollEvents(id) {
     tag.textContent = a.event;
     el.appendChild(t);
     el.appendChild(tag);
+    if (a.origin === 'cli') {
+      const origin = document.createElement('span');
+      origin.className = 'ev-origin';
+      origin.textContent = 'send-message';
+      el.appendChild(origin);
+    }
     el.appendChild(document.createTextNode(a.text));
     box.prepend(el);            // newest on top
   }

@@ -253,6 +253,12 @@ Drained on the health cadence; each entry fires the notification sinks
 (Slack / Discord / ntfy / …), so this can literally end up on someone's
 phone. Also write the message to your own log — it should survive locally
 even with no supervisor attached.
+A server may limit all venue `alert` / `note` events per app per minute
+(`--messages-per-min`), whatever produced them: these app alerts
+(`tc_get_alerts`), `send-message`, and the supervisor's own rare alerts
+(for example, `reboot failed: ...`). It stores one summary of the excess
+when the window closes. Event types `restart`, `up`, `down`, `update`, `stop`
+and server-made events are not limited. Venue-side sinks fire independently.
 
 **Input tools — the remote-control opt-in.** If `tools/list` contains
 `tc_mouse_move` or `tc_key_press`, the app has opted into remote control and
