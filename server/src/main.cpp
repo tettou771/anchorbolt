@@ -17,6 +17,7 @@
 #include "common/Cli.h"
 #include "common/DataDir.h"
 #include "common/E2E.h"
+#include "common/Sink.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -207,6 +208,8 @@ int main(int argc, char* argv[]) {
     if (cmd == "assertion-selftest") return assertion::cmdSelftest(rest);
     // Not in the help: exact cookies, cookie attributes and HTTP route tags.
     if (cmd == "auth-selftest") return httpauth::cmdSelftest(rest);
+    // Not in the help either: notification retries and queue overflow summaries.
+    if (cmd == "sink-selftest") return sink::cmdSelftest(rest);
     int rc = cli::rejectOtherBinary(true, cmd);
     if (rc >= 0) return rc;
 
