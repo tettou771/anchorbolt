@@ -51,7 +51,6 @@
 #include <sstream>
 #include <mutex>
 #include <optional>
-#include <random>
 #include <thread>
 #include <type_traits>
 
@@ -66,6 +65,7 @@
 #include "common/Sink.h"
 #include "common/JsonSafe.h"
 #include "common/FileUtil.h"
+#include "common/Secret.h"
 #include "Lz4File.h"
 #include "common/Records.h"
 #include "common/Proto.h"
@@ -77,6 +77,13 @@
 using namespace std;
 using namespace tc;
 namespace fs = std::filesystem;
+
+// Redemption draws the credential before consuming the code. These overloads
+// store that already drawn token; the ordinary callers mint inside Token.cpp.
+namespace token {
+string mintAgent(const string& dataDir, const string& appId, const string& tok);
+string mintSession(const string& dataDir, const string& name, const string& tok);
+}
 
 namespace {
 
@@ -2048,13 +2055,6 @@ struct AgentChannel {
     static constexpr size_t kMaxInputs = 64;
     static constexpr int kOrphanKeepSec = 600;
 
-    AgentChannel() {
-        static const char* hex = "0123456789abcdef";
-        mt19937_64 rng(random_device{}());
-        uint64_t v = rng();
-        for (int i = 0; i < 8; ++i) epoch += hex[(v >> (i * 4)) & 0xF];
-    }
-
     // Reachable: the venue polled recently (the dashboard's "live" field).
     bool live(const string& appId) {
         lock_guard<mutex> lock(mutex_);
@@ -3023,12 +3023,7 @@ Json mcpFromRelay(const Json& r, const string& failMsg) {
 // ---- approval queue mechanics ---------------------------------------------
 
 string newApprovalId() {
-    static mt19937_64 rng(random_device{}());
-    static const char* hex = "0123456789abcdef";
-    uniform_int_distribution<int> d(0, 15);
-    string id = "ap-";
-    for (int i = 0; i < 6; i++) id += hex[d(rng)];
-    return id;
+    return "ap-" + osrandom::hex(3);
 }
 
 // Run an approved entry's action over the agent relay. MCP-shaped result.
@@ -4081,7 +4076,12 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         } else {
             string cookieTok = tok;
             if (tok.rfind("op-", 0) == 0) {
-                cookieTok = token::mintSession(dataDir.string(), op->name);
+                try { cookieTok = token::mintSession(dataDir.string(), op->name); }
+                catch (const osrandom::Unavailable&) {
+                    res.status = 500;
+                    res.set_content("random source unavailable", "text/plain");
+                    return;
+                }
                 if (cookieTok.empty()) {
                     res.status = 500;
                     res.set_content("could not mint session", "text/plain");
@@ -4105,7 +4105,13 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         auto op = token::verifyOperator(d, cookieToken(req));
         if (!op) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
         if (op->name == "share") { res.status = 403; res.set_content("forbidden", "text/plain"); return; }
-        string code = token::mintCode(d, "login", op->name, 600);
+        string code;
+        try { code = token::mintCode(d, "login", op->name, 600); }
+        catch (const osrandom::Unavailable&) {
+            res.status = 500;
+            res.set_content("random source unavailable", "text/plain");
+            return;
+        }
         res.set_content(Json({{"code", code}, {"expiresSec", 600}}).dump(), "application/json");
     });
 
@@ -4175,8 +4181,13 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             // any argument check so it is not reported as a bad 'app'.
             if (!fleetToolKnown(name))
                 reply["error"] = {{"code", -32602}, {"message", "unknown tool '" + name + "' (see tools/list)"}};
-            else
-                reply["result"] = fleetToolCall(dataDir, name, args, rank, op);
+            else {
+                try { reply["result"] = fleetToolCall(dataDir, name, args, rank, op); }
+                catch (const osrandom::Unavailable&) {
+                    res.status = 500;
+                    reply["result"] = mcpError("random source unavailable");
+                }
+            }
         } else if (method == "ping") {
             reply["result"] = Json::object();
         } else {
@@ -4591,7 +4602,13 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (name.empty()) { res.status = 400; res.set_content("name required", "text/plain"); return; }
         size_t clients = oauth::grantsOf(dataDir.string(), name);   // replaced with the operator
         Stored how = Stored::Ok;
-        string tok = token::mintOperator(dataDir.string(), name, role, parseScope(body.value("scope", Json())), &how);
+        string tok;
+        try { tok = token::mintOperator(dataDir.string(), name, role, parseScope(body.value("scope", Json())), &how); }
+        catch (const osrandom::Unavailable&) {
+            res.status = 500;
+            res.set_content("random source unavailable", "text/plain");
+            return;
+        }
         if (how == Stored::NotFound) { res.status = 400; res.set_content("invalid role (viewer|operator|admin)", "text/plain"); return; }
         if (!operatorStored(res, how)) return;
         // The plaintext token is returned ONCE — the UI shows it and nowhere else.
@@ -4610,8 +4627,15 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         Json body;
         if (!parseBody(req, res, body)) return;
         int days = body.value("days", 0);   // 0 = never expires
-        string tok = token::mintShare(dataDir.string(), parseScope(body.value("scope", Json())),
-                                      days > 0 ? days * 86400 : 0);
+        string tok;
+        try {
+            tok = token::mintShare(dataDir.string(), parseScope(body.value("scope", Json())),
+                                   days > 0 ? days * 86400 : 0);
+        } catch (const osrandom::Unavailable&) {
+            res.status = 500;
+            res.set_content("random source unavailable", "text/plain");
+            return;
+        }
         if (tok.empty()) { res.status = 500; res.set_content("could not mint share", "text/plain"); return; }
         res.set_content(dumpSafeS(Json({{"token", tok}})), "application/json");
     });
@@ -4673,7 +4697,13 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!parseBody(req, res, body)) return;
         string app = body.value("app", "");
         if (!validAppId(app)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
-        string code = token::mintCode(dataDir.string(), "pair", app, 600);
+        string code;
+        try { code = token::mintCode(dataDir.string(), "pair", app, 600); }
+        catch (const osrandom::Unavailable&) {
+            res.status = 500;
+            res.set_content("random source unavailable", "text/plain");
+            return;
+        }
         res.set_content(dumpSafeS(Json({{"code", code}, {"app", app}, {"expiresSec", 600}})), "application/json");
     });
 
@@ -4688,7 +4718,13 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         bool exists = false;
         for (auto& e : token::listOperators(dataDir.string())) if (e.value("name", "") == name) exists = true;
         if (!exists) { res.status = 404; res.set_content("no such operator", "text/plain"); return; }
-        string code = token::mintCode(dataDir.string(), "login", name, 600);
+        string code;
+        try { code = token::mintCode(dataDir.string(), "login", name, 600); }
+        catch (const osrandom::Unavailable&) {
+            res.status = 500;
+            res.set_content("random source unavailable", "text/plain");
+            return;
+        }
         res.set_content(dumpSafeS(Json({{"code", code}, {"name", name}, {"expiresSec", 600}})), "application/json");
     });
 
@@ -4701,6 +4737,13 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (codeGuardBlocked()) { res.status = 429; res.set_content("too many attempts, try later", "text/plain"); return; }
         Json body;
         if (!parseBody(req, res, body)) return;
+        string credential;
+        try { credential = "os-" + secret::mint(); }
+        catch (const osrandom::Unavailable&) {
+            res.status = 500;
+            res.set_content("random source unavailable", "text/plain");
+            return;
+        }
         auto redeemed = token::redeemCode(dataDir.string(), jsafe::str(body, "code"));
         if (!redeemed || redeemed->first != "login") {
             codeGuardFail();
@@ -4709,7 +4752,7 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             return;
         }
         string name = redeemed->second;
-        string sess = token::mintSession(dataDir.string(), name);
+        string sess = token::mintSession(dataDir.string(), name, credential);
         if (sess.empty()) { res.status = 500; res.set_content("could not mint session", "text/plain"); return; }
         auto op = token::verifyOperator(dataDir.string(), sess);  // resolve role for the reply
         res.set_header("Set-Cookie", g_cookieNames.session + "=" + sess + cookieFlags(req) +
@@ -4843,6 +4886,12 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         Json body;
         if (jsonRefused(req, res, body)) return;
         if (protoRefused(req, res, "(pairing)", body)) return;
+        string credential;
+        try { credential = "tc-" + secret::mint(); }
+        catch (const osrandom::Unavailable&) {
+            venueError(res, 500, proto::kErrServerError, "random source unavailable");
+            return;
+        }
         auto redeemed = token::redeemCode(dataDir.string(), jsafe::str(body, "code"));
         if (!redeemed || redeemed->first != "pair") {
             codeGuardFail();
@@ -4850,7 +4899,7 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             return;
         }
         string app = redeemed->second;
-        string tok = token::mintAgent(dataDir.string(), app);
+        string tok = token::mintAgent(dataDir.string(), app, credential);
         if (tok.empty()) { venueError(res, 500, proto::kErrServerError, "could not mint token"); return; }
         logNotice("anchorbolt") << "paired app '" << app << "' via code";
         res.set_content(dumpSafeS(Json({{"ok", true}, {"proto", proto::kProto}, {"app", app}, {"token", tok}})),
@@ -6018,6 +6067,12 @@ vector<pair<string, string>> serveRoutesForSelftest() {
 int cmdServe(const vector<string>& args) {
     ServeOptions opt;
     if (!parseArgs(args, opt)) return 1;
+    try { g_agents.epoch = osrandom::hex(4); }
+    catch (const osrandom::Unavailable& e) {
+        cerr << "anchorbolt-server serve: cannot read the operating system's random source: "
+             << e.what() << "; not starting" << endl;
+        return 1;
+    }
     if (opt.allowCommands) {
         string err;
         if (!setAllowedCommands(*opt.allowCommands, err)) {

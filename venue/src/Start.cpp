@@ -53,7 +53,6 @@ static const char* const kAppMcpHost = "127.0.0.1";
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <random>
 #include <set>
 #include <thread>
 
@@ -1649,11 +1648,7 @@ private:
 
 // A random spool identity (16 hex digits).
 string randomId() {
-    static const char* hex = "0123456789abcdef";
-    random_device rd;
-    string s;
-    for (int i = 0; i < 16; ++i) s += hex[rd() % 16];
-    return s;
+    return osrandom::hex(8);
 }
 
 // Venue unix ms as local "YYYY-MM-DD HH:MM", for log lines.
@@ -2174,9 +2169,9 @@ class RecordSpool final : public RecordStore {
 public:
     using Rec = SpoolRec;
 
-    RecordSpool(const fs::path& logDir, int keepDays, int64_t maxBytes)
+    RecordSpool(const fs::path& logDir, int keepDays, int64_t maxBytes, const string& initialId)
         : dir_(logDir / "spool"), keepDays_(keepDays), maxBytes_(maxBytes) {
-        open();
+        open(initialId);
     }
 
     // --- any thread ---------------------------------------------------------
@@ -2482,7 +2477,7 @@ private:
     // Load the spool: identity, segments, the next sequence number. A torn
     // last line (killed mid-append) is cut off; images without a line are
     // removed.
-    void open() {
+    void open(const string& initialId) {
         error_code ec;
         fs::create_directories(dir_, ec);
         uint64_t acked = 0;
@@ -2492,7 +2487,7 @@ private:
             acked = jsafe::u64(j, "acked");
         }
         bool fresh = id_.empty();
-        if (fresh) id_ = randomId();
+        if (fresh) id_ = initialId;
         savedAcked_ = acked;
 
         map<uint64_t, string> names;
@@ -2584,9 +2579,9 @@ private:
 // The log files are the offline spool of the log channel.
 class DiskStore final : public VenueStore {
 public:
-    DiskStore(const fs::path& logDir, int spoolKeepDays, int64_t spoolMaxBytes)
+    DiskStore(const fs::path& logDir, int spoolKeepDays, int64_t spoolMaxBytes, const string& initialId)
         : dir_(logDir), cursorPath_(logDir / "push-cursor.json"),
-          spoolKeepDays_(spoolKeepDays), spoolMaxBytes_(spoolMaxBytes) {
+          spoolKeepDays_(spoolKeepDays), spoolMaxBytes_(spoolMaxBytes), initialId_(initialId) {
         fs::create_directories(dir_);
         appActive_ = dayFile("app-");
     }
@@ -2706,7 +2701,7 @@ public:
 
     RecordStore& records() override {
         lock_guard<mutex> lock(mu_);
-        if (!spool_) spool_ = make_unique<RecordSpool>(dir_, spoolKeepDays_, spoolMaxBytes_);
+        if (!spool_) spool_ = make_unique<RecordSpool>(dir_, spoolKeepDays_, spoolMaxBytes_, initialId_);
         return *spool_;
     }
 
@@ -2718,6 +2713,7 @@ private:
     const fs::path dir_, cursorPath_;
     const int spoolKeepDays_;
     const int64_t spoolMaxBytes_;
+    const string initialId_;
     mutex eventMu_;
     mutex mu_;                       // appActive_, spool_
     string appActive_;
@@ -2744,8 +2740,8 @@ mutex& stdoutMutex() {
 // event lines go to stdout and the app keeps its own console.
 class MemoryStore final : public VenueStore, public RecordStore {
 public:
-    MemoryStore(int64_t budgetBytes, int keepDays, bool retain)
-        : budget_(budgetBytes), keepDays_(keepDays), retain_(retain), boot_(randomId()) {
+    MemoryStore(int64_t budgetBytes, int keepDays, bool retain, const string& boot)
+        : budget_(budgetBytes), keepDays_(keepDays), retain_(retain), boot_(boot) {
         id_ = boot_;
         app_.name = "app-mem-" + boot_ + ".log";
         sup_.name = "anchorbolt-mem-" + boot_ + ".log";
@@ -3645,7 +3641,12 @@ private:
                              "; the spool was restored or reset?): starting a new spool identity";
                 logWarning("anchorbolt") << msg;
                 eventLog(msg);
-                spool.newId();
+                try { spool.newId(); }
+                catch (const osrandom::Unavailable& e) {
+                    logError("anchorbolt") << "spool identity unchanged: cannot read the operating system's random source: "
+                                          << e.what();
+                    return;
+                }
                 done.clear();
                 acked = 0;
                 ackedSnap = 0;
@@ -4275,7 +4276,7 @@ array<double, 4> rect(double fx, double fy, double winW, double winH, double dpi
 // if not (a request in flight cannot be aborted).
 class CommandChannel {
 public:
-    explicit CommandChannel(const StartOptions& opt) : core_(make_shared<Core>(opt)) {
+    CommandChannel(const StartOptions& opt, const string& run) : core_(make_shared<Core>(opt, run)) {
         Core::launch(core_);
     }
     ~CommandChannel() { shutdown(); }
@@ -4311,7 +4312,7 @@ private:
     }
 
     struct Core {
-        explicit Core(const StartOptions& o) : opt(o), run(randomId()) { machineUptimeSec(); }
+        Core(const StartOptions& o, const string& runId) : opt(o), run(runId) { machineUptimeSec(); }
 
         static void launch(const shared_ptr<Core>& c) {
             c->self = c;
@@ -6600,6 +6601,16 @@ int cmdStart(const vector<string>& args) {
         if (a == "--generate-config") { printConfigTemplate(); return 0; }
         if (a == "--") break;   // everything after -- is the app's own args
     }
+    // Draw startup identities on the main thread, before files or workers exist.
+    string initialSpoolId, runId;
+    try {
+        initialSpoolId = randomId();
+        runId = randomId();
+    } catch (const osrandom::Unavailable& e) {
+        cerr << "anchorbolt start: cannot read the operating system's random source: "
+             << e.what() << "; not starting" << endl;
+        return 1;
+    }
 #ifndef _WIN32
     // Files this supervisor creates (logs, state, tokens) are owner-only; the
     // supervised app keeps the umask it was started under (see spawnApp).
@@ -6815,11 +6826,11 @@ int cmdStart(const vector<string>& args) {
     // a detached sender thread may still log at exit.
     if (opt.noDisk) {
         g_store = new MemoryStore((int64_t)opt.spoolMaxMB * 1048576, opt.spoolKeepDays,
-                                  /*retain=*/!opt.serverUrl.empty());
+                                  /*retain=*/!opt.serverUrl.empty(), initialSpoolId);
     } else {
         fs::path logDir = opt.logDir.empty() ? platformLogDir(opt.appId)
                                              : fs::absolute(opt.logDir);
-        g_store = new DiskStore(logDir, opt.spoolKeepDays, (int64_t)opt.spoolMaxMB * 1048576);
+        g_store = new DiskStore(logDir, opt.spoolKeepDays, (int64_t)opt.spoolMaxMB * 1048576, initialSpoolId);
     }
 
     // Persist id + token + server URL when we have a fleet identity to save
@@ -6931,7 +6942,7 @@ int cmdStart(const vector<string>& args) {
         // Each source keeps a delivery cursor (see LogShipper): what the server
         // hasn't confirmed stays pending in the local files and ships later.
         push = make_unique<PushSender>(opt, *g_store);
-        channel.emplace(opt);
+        channel.emplace(opt, runId);
         logNotice("anchorbolt") << "pushing to fleet server " << opt.serverUrl
                                 << " as '" << opt.appId << "'"
                                 << (opt.denyUpdate ? " (remote update DENIED)" : "")
@@ -7039,6 +7050,7 @@ int cmdStart(const vector<string>& args) {
         eventLog(text);
         fireEvent("stop", text);
     };
+    int exitCode = 0;
     while (!g_stop) {
         // The app's log for this run (a daily file, or none with --no-disk).
         string logFile = g_store->appLogTarget();
@@ -7053,7 +7065,14 @@ int cmdStart(const vector<string>& args) {
         // start was given one; without the flag only a given one is used.
         // launchToken ("" = leave the environment alone) goes to the child.
         string launchToken;
-        if (opt.mcpToken && inheritedMcpToken.empty()) launchToken = secret::mint();
+        try {
+            if (opt.mcpToken && inheritedMcpToken.empty()) launchToken = secret::mint();
+        } catch (const osrandom::Unavailable& e) {
+            cerr << "anchorbolt start: cannot read the operating system's random source: "
+                 << e.what() << "; app not launched" << endl;
+            exitCode = 1;
+            break;
+        }
         setAppMcpToken(launchToken.empty() ? inheritedMcpToken : launchToken);
         if (opt.mcpToken && !opt.noDisk) {
             if (fileutil::writeOwnerOnly(mcpTokenFile, appMcpToken() + "\n")) {
@@ -7515,7 +7534,7 @@ int cmdStart(const vector<string>& args) {
     // Final flush so the shutdown events reach the server too (bounded: an
     // unreachable server must not hold up exit), then persist the cursor
     // unconditionally — the lazy 60s cadence doesn't apply to exit.
-    return finish(0);
+    return finish(exitCode);
 }
 
 fs::path startResolveApp(const fs::path& input, vector<string>& tried) {

@@ -19,7 +19,6 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
-#include <random>
 
 using namespace std;
 using namespace tc;
@@ -315,15 +314,18 @@ optional<string> resolveAgent(const string& dataDir, const string& tok) {
     return nullopt;
 }
 
-string mintAgent(const string& dataDir, const string& appId) {
+string mintAgent(const string& dataDir, const string& appId, const string& tok) {
     lock_guard<mutex> writeLock(g_appsWriteMutex);
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return "";
-    string tok = mintToken("tc-");
     apps[appId]["token"] = sha::sha256Hex(tok);
     if (!saveApps(dataDir, apps)) return "";
     return tok;
+}
+
+string mintAgent(const string& dataDir, const string& appId) {
+    return mintAgent(dataDir, appId, mintToken("tc-"));
 }
 
 bool revokeAgent(const string& dataDir, const string& appId) {
@@ -487,10 +489,11 @@ RegistryLock::Gate& operatorsGate() {
 fs::path operatorsLockPath(const string& dataDir) { return fs::path(dataDir) / "operators.lock"; }
 
 Stored ensureOperatorId(const string& dataDir, const string& name, string& id) {
+    string freshId = secret::mint().substr(0, 16);
     return changeOperators(dataDir, [&](Json& ops) {
         if (!ops.contains(name) || !ops[name].is_object()) return false;
         id = jsafe::str(ops[name], "id");
-        if (id.empty()) ops[name]["id"] = id = secret::mint().substr(0, 16);
+        if (id.empty()) ops[name]["id"] = id = freshId;
         return true;
     });
 }
@@ -625,8 +628,9 @@ string mintOperator(const string& dataDir, const string& name,
     if (how) *how = Stored::NotFound;
     if (!validRole(role)) return "";
     string tok = mintToken("op-");
+    string id = secret::mint().substr(0, 16);
     Stored r = changeOperators(dataDir, [&](Json& ops) {
-        Json entry = {{"id", secret::mint().substr(0, 16)},
+        Json entry = {{"id", id},
                       {"role", role},
                       {"hash", sha::sha256Hex(tok)},
                       {"created", getTimestampString("%Y-%m-%d")}};
@@ -799,7 +803,7 @@ Json scheduledHours(const string& dataDir) {
 
 // --- sessions ---
 
-string mintSession(const string& dataDir, const string& name) {
+string mintSession(const string& dataDir, const string& name, const string& tok) {
     Json sessions = loadRegistry(sessionsPath(dataDir));
     int64_t now = (int64_t)time(nullptr);
     // Drop expired sessions while the file is open anyway.
@@ -808,12 +812,15 @@ string mintSession(const string& dataDir, const string& name) {
         if (exp != 0 && now >= exp) it = sessions.erase(it);
         else ++it;
     }
-    string tok = mintToken("os-");
     sessions[sha::sha256Hex(tok)] = {{"name", name},
                                      {"created", getTimestampString("%Y-%m-%dT%H:%M:%S")},
                                      {"expires", now + kSessionTtlSec}};
     if (!saveRegistry(dataDir, sessionsPath(dataDir), sessions)) return "";
     return tok;
+}
+
+string mintSession(const string& dataDir, const string& name) {
+    return mintSession(dataDir, name, mintToken("os-"));
 }
 
 bool revokeSession(const string& dataDir, const string& tok) {
@@ -846,11 +853,10 @@ string mintCode(const string& dataDir, const string& kind,
     Json codes = loadRegistry(codesPath(dataDir));
     int64_t now = (int64_t)time(nullptr);
     pruneCodes(codes, now);
-    random_device rd;
     string code;
     do {
         char buf[8];
-        snprintf(buf, sizeof(buf), "%06u", (unsigned)(rd() % 1000000u));
+        snprintf(buf, sizeof(buf), "%06u", (unsigned)osrandom::uniform(1000000));
         code = buf;
     } while (codes.contains(code));
     codes[code] = {{"kind", kind}, {"subject", subject}, {"expires", now + ttlSec}};
