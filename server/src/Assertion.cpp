@@ -522,6 +522,47 @@ int cmdSelftest(const vector<string>&) {
         claim("auth_time max", "auth_time", "9223372036854775807", Reason::Ok);
         claim("auth_time min", "auth_time", "-9223372036854775808", Reason::Ok);
 
+        // From scripts/dev/assertion-vector.mjs (Node WebCrypto); regenerate together.
+        const string vectorPublicKey = "fMuVriH0OGLAEhotZhMEhcJG2_1-jABPsIa_AtKQN-I";
+        const string vectorKid = "vector-1", vectorIssuer = "https://issuer.example";
+        const string vectorAudience = "serve:tenant-vector";
+        const int64_t vectorNow = 1798000010;
+        const string vectorHuman =
+            "eyJhbGciOiJFZERTQSIsInR5cCI6ImFiLWh1bWFuK2p3dCIsImtpZCI6InZlY3Rvci0xIn0."
+            "eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwiYXVkIjoic2VydmU6dGVuYW50LXZlY3RvciIsInN1YiI6InVzZXItNDIiLCJyb2xlIjoiYWRtaW4iLCJpYXQiOjE3OTgwMDAwMDAsImV4cCI6MTc5ODAwMDA2MCwiZW1haWwiOiJwZXJzb25AZXhhbXBsZS50ZXN0IiwibmFtZSI6IlRlc3QgUGVyc29uIiwic2lkIjoic2Vzc18xIiwianRpIjoib25jZS0xIiwiYXV0aF90aW1lIjoxNzk3OTk5OTk1fQ."
+            "mwJOMVhqNlZ2z3zS5TQfCKxpFm38xwgFfPSvmRMSsbtBxe8BRzwzC6wtjnwyRU_e9BI2QtMpdcAJgW1SDRqMCQ";
+        const string vectorMachine =
+            "eyJhbGciOiJFZERTQSIsInR5cCI6ImFiLW1hY2hpbmUrand0Iiwia2lkIjoidmVjdG9yLTEifQ."
+            "eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwiYXVkIjoic2VydmU6dGVuYW50LXZlY3RvciIsInN1YiI6InVzZXItNDIiLCJyb2xlIjoidmlld2VyIiwiaWF0IjoxNzk4MDAwMDAwLCJleHAiOjE3OTgwMDAwNjB9."
+            "_5im2DQuCHMdecwnY8euTT4HOZ-ovKKO3cXvfWAivouMbZow7EXeL48E-4h3Rg8igiwPcMfP8lVPUpP0h6B0CQ";
+        auto vectorBytes = e2e::base64urlDecode(vectorPublicKey);
+        property("vector public key decoded", vectorBytes && vectorBytes->size() == 32);
+        if (!vectorBytes || vectorBytes->size() != 32) throw runtime_error("vector public key");
+        Config vectorConfig{vectorIssuer, vectorAudience, vectorKid, {}};
+        copy(vectorBytes->begin(), vectorBytes->end(), vectorConfig.publicKey.begin());
+        auto vectorPrepared = prepare(vectorConfig);
+        property("vector prepare", vectorPrepared.has_value());
+        if (!vectorPrepared) throw runtime_error("vector prepare");
+        auto vectorResult = verify(*vectorPrepared, Kind::Human, vectorHuman, vectorNow);
+        check("vector human", vectorResult.reason, Reason::Ok);
+        property("vector human claims", vectorResult.claims &&
+                 vectorResult.claims->iss == vectorIssuer && vectorResult.claims->aud == vectorAudience &&
+                 vectorResult.claims->sub == "user-42" && vectorResult.claims->role == Role::Admin &&
+                 vectorResult.claims->iat == 1798000000 && vectorResult.claims->exp == 1798000060 &&
+                 vectorResult.claims->email == "person@example.test" && vectorResult.claims->name == "Test Person" &&
+                 vectorResult.claims->sid == "sess_1" && vectorResult.claims->jti == "once-1" &&
+                 vectorResult.claims->auth_time == 1797999995);
+        vectorResult = verify(*vectorPrepared, Kind::Machine, vectorMachine, vectorNow);
+        check("vector machine", vectorResult.reason, Reason::Ok);
+        property("vector machine role", vectorResult.claims && vectorResult.claims->role == Role::Viewer);
+        auto vectorRefusal = [&](const string& name, Kind kind, const string& token, int64_t now, Reason want) {
+            auto r = verify(*vectorPrepared, kind, token, now);
+            check(name, r.claims ? Reason::InternalError : r.reason, want);
+        };
+        vectorRefusal("vector human as machine", Kind::Machine, vectorHuman, vectorNow, Reason::BadHeader);
+        vectorRefusal("vector machine as human", Kind::Human, vectorMachine, vectorNow, Reason::BadHeader);
+        vectorRefusal("vector human expired", Kind::Human, vectorHuman, 1798000060 + 31, Reason::Expired);
+
         struct TempDir {
             filesystem::path path;
             ~TempDir() { if (!path.empty()) { error_code ec; filesystem::remove_all(path, ec); } }
