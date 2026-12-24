@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <utility>
 #include <vector>
 
 // `anchorbolt-server serve` entry point — fleet server. Receives heartbeats and
@@ -11,3 +12,6 @@ int cmdServe(const std::vector<std::string>& args);
 // `anchorbolt-server approvals` — list / approve / deny queued mutating calls on the
 // server machine (same --data directory as the running serve).
 int cmdApprovals(const std::vector<std::string>& args);
+
+// Register every HTTP route without listening, writing files or starting threads.
+std::vector<std::pair<std::string, std::string>> serveRoutesForSelftest();
