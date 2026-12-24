@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -60,8 +61,10 @@ std::vector<SinkConfig> parseSinks(const tc::Json& arr,
 struct NotSent {
     int total = 0;
     std::map<std::string, int> perEvent;
+    std::string app;
+    bool mixedApps = false;
 
-    void add(const std::string& event, int n = 1);
+    void add(const std::string& event, int n = 1, const std::string& appId = "");
     void merge(const NotSent& other);
     bool empty() const { return total == 0; }
 };
@@ -74,6 +77,9 @@ struct SinkEvent {
 
 enum class SinkSendResult { Done, Retry, RateLimited };
 
+// Status code, or 0 for a network error. May be called concurrently at stop.
+using SinkTransport = std::function<int(const SinkConfig&, const std::string&, long timeoutSec)>;
+
 // Most serious first; picks the event type a summary goes out as.
 int eventRank(const std::string& ev);
 
@@ -84,6 +90,7 @@ int cmdSelftest(const std::vector<std::string>& args);
 class Notifier {
 public:
     Notifier(std::vector<SinkConfig> sinks, std::string appId);
+    Notifier(std::vector<SinkConfig> sinks, std::string appId, SinkTransport transport);
     ~Notifier();
 
     // Queue an event for every subscribed sink. Thread-safe, returns fast —
@@ -104,14 +111,17 @@ public:
     // Broader kuma scopes are rejected at load time (ambiguous semantics).
     void healthyTick(const std::string& app);
 
-    // Final bounded flush (so the "stop" event still gets out), then stop.
-    void flushAndStop();
+    // Drain idle sinks immediately, newest first, within a shared 3 s budget
+    // from entry. Busy sinks wait for the worker's request (up to 5 s) and use
+    // any budget left: total bound is max(3 s, that request's remaining time).
+    // Return undelivered counts (including overflow summaries).
+    NotSent flushAndStop();
 
 private:
     struct SinkState {
         SinkConfig cfg;
         std::deque<SinkEvent> queue;
-        bool sending = false;       // the queue head (possibly a summary) is being sent
+        bool sending = false;       // worker is sending the queue head or a heartbeat
         std::chrono::steady_clock::time_point nextAttempt{};
         std::chrono::steady_clock::time_point lastBeat{};
         std::chrono::steady_clock::time_point lastHealthyScoped{};  // per-app kuma (serve)
@@ -124,10 +134,11 @@ private:
     SinkSendResult attempt(SinkState& s);
     // Render normal events or full-queue summaries through the same template.
     // Worker sends at most once per second; 429 waits, other 4xx drop.
-    SinkSendResult send(SinkState& s, const SinkEvent& p);
+    SinkSendResult send(SinkState& s, const SinkEvent& p, long timeoutSec = 5);
     void beat(SinkState& s);
 
     std::string appId_;
+    SinkTransport transport_;
     std::vector<SinkState> sinks_;
     std::mutex mutex_;
     std::condition_variable cv_;
