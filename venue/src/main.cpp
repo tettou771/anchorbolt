@@ -12,6 +12,7 @@
 #include "Autostart.h"
 #include "Kiosk.h"
 #include "CpuUsage.h"
+#include "SendMessage.h"
 #include "AppReply.h"
 #include "common/Cli.h"
 #include "common/OsRandom.h"
@@ -36,7 +37,8 @@ static void printHelp(bool verbose) {
         "  anchorbolt " + kiosk + " [status|undo]" + string(kiosk.size() < 15 ? 16 - kiosk.size() : 1, ' ') +
         "set Ubuntu up for exhibition use (no popups,\n"
         "                                           no blanking/lock/suspend); undo restores\n"
-        "  anchorbolt where                         list what anchorbolt keeps on this machine\n";
+        "  anchorbolt where                         list what anchorbolt keeps on this machine\n"
+        "  anchorbolt send-message [--alert] <text>  record a note (or alert) for this app's start\n";
     if (!verbose) {
         cout <<
             "AnchorBolt - TrussC installation ops tool, venue side (command: anchorbolt)\n"
@@ -214,6 +216,7 @@ int main(int argc, char* argv[]) {
         if (cmd == "start") return cmdStart(rest);
         if (cmd == "deploy") return cmdDeploy(rest);
         if (cmd == "autostart") return cmdAutostart(rest);
+        if (cmd == "send-message") return cmdSendMessage(rest);
         if (cmd == kKioskCommand) return cmdKiosk(rest);
         if (cmd == "where") return cmdWhere(rest);
         // Not in the help: OS random source and temp-file collision checks.
@@ -223,6 +226,8 @@ int main(int argc, char* argv[]) {
         if (cmd == "e2e-selftest") return e2e::cmdSelftest(rest);
         // Not in the help: the CPU % arithmetic of the health poll.
         if (cmd == "cpu-selftest") return cpuusage::cmdSelftest(rest);
+        // Not in the help: message cleaning and the local inbox format.
+        if (cmd == "msg-selftest") return cmdMessageSelftest(rest);
         // Not in the help: reading odd MCP replies from the app.
         if (cmd == "appreply-selftest") return appreply::cmdSelftest(rest);
         int rc = cli::rejectOtherBinary(false, cmd);
