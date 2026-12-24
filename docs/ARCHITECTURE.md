@@ -115,7 +115,8 @@ the same way.
 
 **The venue spools first.** Each record gets a sequence number and the venue
 time it was made, and is written to the spool in the log directory
-(`spool/`) *before* it is sent; it is deleted once the server holds it. So a
+(`spool/`) *before* it is sent; it is deleted once the server has stored or
+settled it (see [records](PROTOCOL.md#post-apivapprecords)). So a
 dead server, a dropped network, an AnchorBolt restart or a reboot loses
 nothing — the records go out when the server is reachable again:
 
@@ -128,7 +129,7 @@ nothing — the records go out when the server is reachable again:
 ```
 
 Events are flushed to disk at once; other records at most a minute later
-(SD-card wear). A segment is deleted when the server holds every record in it.
+(SD-card wear). A segment is deleted when the server has stored or settled every record in it.
 The spool has a cap — **3 days or 500 MB, whichever is reached first**
 (`--spool-keep <days>`, `--spool-max-mb <MB>`, config
 `"spool": {"keepDays", "maxMB"}`; 0 = no limit for that one) — past which the

@@ -21,6 +21,7 @@ and live).
 - [Common to every request](#common-to-every-request)
 - [Framing](#framing)
 - [Errors](#errors)
+- [Compatibility rules](#compatibility-rules)
 - [pair](#post-apivpair)
 - [whoami](#post-apivwhoami)
 - [records](#post-apivapprecords)
@@ -146,6 +147,54 @@ with `storage_full` on records).
 The venue tells a version mismatch **only** by `error == "version_mismatch"`,
 never by a status or the message.
 
+## Compatibility rules
+
+Both sides follow these rules on every request and reply of this page. They
+are what lets a field, a value or a kind be added without breaking a peer
+that does not know it yet.
+
+- **Unknown fields are ignored.** A receiver reads the fields it knows by
+  name and ignores every other one: in a JSON body, in a batch header or an
+  item header, in a reply, in a command, in `want` and in `live`. An extra
+  field never makes it refuse a request or a reply.
+- **Unknown record kinds are kept, not acted on.** The server stores a record
+  of a kind it does not know as opaque bytes, with the default limits and
+  retention (see [records](#post-apivapprecords)), never notifies about it,
+  and the dashboard ignores it. Kinds go only from the venue to the server.
+- **Unknown event types are stored, not counted.** The server stores and
+  lists an event whose `event` it does not know like any other event. It
+  does not count it on the wall's incident badge (only `restart`, `down` and
+  `alert` count), and hands it to a notification sink only when that sink
+  takes all events or names that type.
+- **Unknown error codes never cost data.** The venue acts on an error reply
+  by its HTTP status ([below](#what-the-venue-does-on-each-reply)); the codes
+  it reads itself are `version_mismatch`, and `log_moved` with its `pos` on
+  the log endpoint. A code it does not know never makes it drop records, log
+  lines or command results: they stay and are sent again.
+- **Unknown actions are answered.** The venue answers a command whose
+  `action` it does not know with `{"id", "ok": false, "error": "unknown
+  action"}` (a command with `reply: false` gets no result, as always).
+- **Integers are JSON integers.** A field of type int, i64 or u64 is written
+  as a JSON integer, without a fraction or an exponent (`3000`, not `3000.0`
+  or `3e3`). A receiver treats an integer field that holds anything else as
+  missing, with what the field's table says for a missing one (a record
+  without a valid `seq` or `at` is skipped unsettled, a batch header without
+  a valid `sentAt` is `bad_request`). `proto` is the integer `0`.
+- **Measured values take any number.** The numbers in a heartbeat body (the
+  app's health and the venue's measurements) are written with the precision
+  the sender chooses; a receiver reads any JSON number there.
+- **Units are fixed.** Every field has one unit, given in its table and in
+  [Ids and times](#ids-and-times), and keeps it. A field added later ends its
+  name with its unit (`...Ms`, `...Sec`, `...Bytes`). Times are the venue's
+  Unix milliseconds.
+- **Text is UTF-8.** JSON bodies and frame headers are UTF-8 without a byte
+  order mark, and no object repeats a key. Text from the app, its log or the
+  machine that is not valid UTF-8 is sent with U+FFFD in place of the bad
+  bytes. A JSON body or frame header that does not parse is `400
+  bad_request`.
+- **Names.** An app id, a status image name and a record kind follow
+  `[A-Za-z0-9._-]{1,64}`, not `.` or `..`.
+
 ---
 
 ## POST /api/v/pair
@@ -208,7 +257,7 @@ fleet server".
 Everything the venue reports except logs and live frames is a **record**: a
 sequence number in the venue's spool, the venue time it was made, a kind and
 a body. The venue writes each record to its spool before sending it and
-deletes it once the server holds it (see
+deletes it once the server has stored or settled it (see
 [Record delivery](ARCHITECTURE.md#record-delivery--heartbeats-events-images)).
 One request carries any mix of kinds.
 
@@ -270,14 +319,18 @@ Reply (`200`, or `507` when something could not be written):
 | `proto` | int | 0 |
 | `spool` | string | the spool the server tracks (the venue ignores a reply for another one) |
 | `seq` | u64 | every seq up to this one is stored or settled |
-| `ahead` | `[[a, b], …]` | stored ranges past `seq` (inclusive) |
+| `ahead` | `[[a, b], …]` | stored or settled ranges past `seq` (inclusive) |
 | `refused` | `[seq, …]` | only when some were: refused and settled in this request |
 | `error`, `message`, `version` | | only with 507: `storage_full` |
 
 The server deduplicates by (`spool`, `seq`): a resend is harmless, and a seq
-it holds is skipped. A new `spool` starts a new sequence. Stored records are
-acknowledged only once they are on disk. Over-limit messages are acknowledged
-without rows and are not listed in `refused`.
+it holds is skipped. A new `spool` starts a new sequence. A record is
+**stored** once the server has done what the table above says for its kind
+(for most kinds: written it to disk), and **settled** without being stored when the server refuses
+it (listed in `refused`), when it is an `alert` / `note` event over
+`--messages-per-min` (not listed in `refused`; see Limits), or when its seq is
+below the batch header's `from`.
+`seq` and `ahead` cover both; nothing else is acknowledged.
 
 **Time.** The server stores a record at `arrival − max(0, sentAt − at)`,
 i.e. the elapsed time on the venue's clock applied to the server's clock;
