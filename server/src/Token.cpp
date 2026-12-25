@@ -1087,7 +1087,9 @@ optional<pair<string, string>> redeemCode(const string& dataDir, const string& c
 }
 
 int revokeLoginCodesOf(const string& dataDir, const string& name) {
-    Json codes = loadRegistry(codesPath(dataDir));
+    // An unreadable registry is a failure here, not "no codes".
+    Json codes;
+    if (loadRegistryEx(codesPath(dataDir), codes) == Reg::Bad) return -1;
     int64_t now = (int64_t)time(nullptr);
     bool changed = pruneCodes(codes, now);
     int count = 0;

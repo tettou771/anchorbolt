@@ -255,7 +255,8 @@ bool revokeSession(const std::string& dataDir, const std::string& tok);
 // End all sessions belonging to a name. Returns the count, or -1 on failure.
 int revokeSessionsOf(const std::string& dataDir, const std::string& name);
 
-// Cancel all login codes belonging to a name. Returns the count, or -1 on save failure.
+// Cancel all login codes belonging to a name. Returns the count, or -1 when the
+// code registry cannot be read or saved.
 int revokeLoginCodesOf(const std::string& dataDir, const std::string& name);
 
 // --- 6-digit codes (single-use, TTL) ---

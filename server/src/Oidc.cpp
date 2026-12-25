@@ -891,6 +891,17 @@ int cmdSelftest(const vector<string>& args) {
         check("replace binding with login codes", token::bindOperatorOidc(dataDir, "alice", config.issuer, "user-2", true) == Stored::Ok);
         check("replacement cancels operator login codes", !token::redeemCode(dataDir, aliceCode));
         check("replacement keeps other operator login codes", bool(token::redeemCode(dataDir, bobCode)));
+        {
+            // The code registry sits in state/ or at the top, by data layout.
+            token::mintCode(dataDir, "login", "alice", 600);
+            auto codesFile = temp.path / "state" / "codes.json";
+            if (!filesystem::exists(codesFile)) codesFile = temp.path / "codes.json";
+            bool present = filesystem::exists(codesFile);
+            if (present) { ofstream(codesFile, ios::trunc) << "not json"; }
+            check("unreadable code registry keeps the binding", present &&
+                  token::unbindOperatorOidc(dataDir, "alice") == Stored::Failed);
+            filesystem::remove(codesFile);
+        }
         c = config; c.caFile = (temp.path / "missing.pem").string();
         optionTest("missing CA file refused", c, true, "secret", "cannot read --oidc-ca-file");
         c.caFile = temp.path.string();
