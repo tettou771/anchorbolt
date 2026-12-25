@@ -483,6 +483,19 @@
       'off signed trailing body byte refused');
 
     const rotation = await E2E.signRotation(rot, t, t.signing);
+    for (const [name, original, verify, input, decode] of [
+      ['off', bytes, E2E.verifyOff, E2E.offSigInput, E2E.decodeOff],
+      ['rotation', rotation, E2E.verifyRotation, E2E.rotationSigInput, E2E.decodeRotation],
+    ]) {
+      const expected = decode(original);
+      for (const zero of [false, true]) {
+        const copy = original.slice(), pending = verify(copy, t, h);
+        if (zero) copy.fill(0); else copy[10] ^= 1;
+        const statement = await pending;
+        r.check(statement && equal(input(statement), input(expected)) && equal(statement.sig, expected.sig),
+          name + ' verifies the bytes at entry when the caller ' + (zero ? 'zeros' : 'changes') + ' them');
+      }
+    }
     r.check(!!await thrown(() => E2E.decodeRotation(bytes)), 'off bytes do not decode as rotation');
     r.check(!!await thrown(() => E2E.decodeOff(rotation)), 'rotation bytes do not decode as off');
     r.check(!await E2E.verifyRotation(bytes, t, h) && !await E2E.verifyOff(rotation, t, h), 'statement formats cannot be crossed');
@@ -517,19 +530,29 @@
     r.check(!!await thrown(() => E2E.encodeOff({ ...decoded, tenantId: badName })) &&
       !!await thrown(() => E2E.offSigInput({ ...o, tenantId: badName })), 'off invalid name cannot be written');
     const s = await E2E.userKey.fromText(t.text);
+    let key;
     try {
-      const key = await E2E.userKey.signingKey(s, t.tenantId), pub = await E2E.userKey.publicKeys(s, t.tenantId);
+      key = await E2E.userKey.signingKey(s, t.tenantId);
+      const pub = await E2E.userKey.publicKeys(s, t.tenantId);
       r.check(equal(key.sig, pub.sig), 'user signing public key matches userKey.publicKeys');
       r.check(!!await E2E.verifyRotation(await E2E.signRotation(rot, t, key), t, h), 'user signing key signs rotation');
       r.check(!!await E2E.verifyOff(await E2E.signOff(o, t, key), t, h), 'user signing key signs off');
       r.check(!!await thrown(() => E2E.sig.sign(key.sigKey, E2E.offSigInput(o))), 'user signing handle refuses even assembled bytes through sig.sign');
       r.check(!!await thrown(() => E2E.sig.sign(key.sigKey, utf8('arbitrary bytes'))), 'user signing handle refuses arbitrary bytes');
+      E2E.sig.release(key.sigKey);
+      for (const [name, f] of [
+        ['sig.sign', () => E2E.sig.sign(key.sigKey, utf8('arbitrary bytes'))],
+        ['signRotation', () => E2E.signRotation(rot, t, key)],
+        ['signOff', () => E2E.signOff(o, t, key)],
+      ]) r.check(/not a signature private key/.test(await thrown(f)), name + ' refuses a released signing handle');
       await r.fails(E2E.userKey.signingKey(s, ''), 'user signing key refuses empty tenant');
-    } finally { E2E.wipe(s); }
+    } finally { if (key) E2E.sig.release(key.sigKey); E2E.wipe(s); }
     // Number-valued holder fields and times work too; decoded i64s stay BigInt.
     const numeric = await sign({ generation: 2, timeMs: Number(o.timeMs), expiresMs: Number(o.expiresMs) });
     r.check(!!await E2E.verifyOff(numeric, t, { generation: 1, maxGenerationStep: 1, nowMs: Number(h.nowMs) }), 'off accepts number holder fields');
     r.check(!!await E2E.verifyRotation(rotation, t, { generation: 1, maxGenerationStep: 1 }), 'rotation accepts number holder fields');
+    E2E.sig.release(t.signing.sigKey);
+    E2E.sig.release(next.signing.sigKey);
     return done(r);
   }
 
@@ -896,7 +919,7 @@
         ['kem.decap', true, () => E2E.kem.decap(t.kemKey, enc)],
         ['userKey.seeds', true, userOperation(() => E2E.userKey.seeds(s, 't'))],
         ['userKey.publicKeys', false, userOperation(() => E2E.userKey.publicKeys(s, 't'))],
-        ['userKey.signingKey', false, userOperation(() => E2E.userKey.signingKey(s, 't'))],
+        ['userKey.signingKey', false, userOperation(async () => E2E.sig.release((await E2E.userKey.signingKey(s, 't')).sigKey))],
         ['signOff', false, () => E2E.signOff({ tenantId: 't', generation: 2n, timeMs: 1n, expiresMs: 1000n }, offTenant, offSigning)],
         ['userKey.decryptionKey', false, userOperation(() => E2E.userKey.decryptionKey(s, 't'))],
         ['userKey.publicKeys without getPublicKey', false,
@@ -904,7 +927,7 @@
         ['userKey.decryptionKey without getPublicKey', false,
           userOperation(() => withoutGetPublicKey(() => E2E.userKey.decryptionKey(s, 't')))],
         ['userKey.signingKey without getPublicKey', false,
-          userOperation(() => withoutGetPublicKey(() => E2E.userKey.signingKey(s, 't')))],
+          userOperation(() => withoutGetPublicKey(async () => E2E.sig.release((await E2E.userKey.signingKey(s, 't')).sigKey)))],
         ['userKey.toText', false, userOperation(() => E2E.userKey.toText(s))],
         ['userKey.fromText', false, userOperation(async () => E2E.wipe(await E2E.userKey.fromText(userText)))],
         ['userKey.fromText wrong check', false,
@@ -927,8 +950,8 @@
         // Native signOff uses its opaque key without making secret byte arrays.
         r.check(whole.ok && (whole.seen > 0 || name === 'signOff'), `${name} works (${whole.seen} secrets seen)`);
         if (!returnsSecret) r.check(whole.held.length === 0, `${name} wipes its arrays: left ${whole.held}`);
-        // An imported key keeps its expanded form; nothing else does.
-        if (!own && !name.startsWith('userKey.decryptionKey') && !name.startsWith('userKey.signingKey')) r.check(whole.jsKeys === 0, `${name} wipes the expanded keys`);
+        // An imported key keeps its expanded form; signing handles are released.
+        if (!own && !name.startsWith('userKey.decryptionKey')) r.check(whole.jsKeys === 0, `${name} wipes the expanded keys`);
         const left = [];
         for (let at = 0; at < total; at++) {
           const x = await clean(at);
@@ -938,6 +961,7 @@
         r.check(left.length === 0, `${name} wipes its arrays when WebCrypto fails: left ${left.join('; ')}`);
         r.notes.push(`${name}: ${total} WebCrypto calls, each made to fail once`);
       }
+      E2E.sig.release(offSigning.sigKey);
       E2E.wipe(s, k.seed, g.mldsaSeed, g.edSeed);
       ctx.wipe();
     } finally {
@@ -1500,9 +1524,10 @@
     const current = { tenantId: statements.tenantId, ...dec(statements, 'kem', 'sig') };
     const vectorHolder = (v) => ({ generation: BigInt(v.holderGeneration), maxGenerationStep: BigInt(v.maxGenerationStep),
       nowMs: BigInt(v.nowMs), seenKeys: (v.seenKeys || []).map(unb64u) });
+    let key;
     try {
       const pub = await E2E.userKey.publicKeys(secret, current.tenantId);
-      const key = await E2E.userKey.signingKey(secret, current.tenantId);
+      key = await E2E.userKey.signingKey(secret, current.tenantId);
       r.check(equal(pub.kem, current.kem) && equal(pub.sig, current.sig) && equal(key.sig, pub.sig),
         'statement vectors: user key derives both public keys');
       for (const kind of ['rotation', 'off']) {
@@ -1515,12 +1540,13 @@
         const verify = kind === 'off' ? E2E.verifyOff : E2E.verifyRotation;
         r.check(!!await verify(bytes, current, vectorHolder(statements)), 'statement vectors: ' + kind + ' verifies');
       }
+      E2E.sig.release(key.sigKey);
       for (const v of statements.cases) {
         const verify = v.kind === 'off' ? E2E.verifyOff : v.kind === 'rotation' ? E2E.verifyRotation : null;
         r.check(!!verify && !!await verify(unb64u(v.bytes), current, vectorHolder(v)) === v.accept,
           'statement vectors: ' + v.kind + ': ' + v.what);
       }
-    } finally { E2E.wipe(secret); }
+    } finally { if (key) E2E.sig.release(key.sigKey); E2E.wipe(secret); }
 
     for (const e of f.hpke) {
       const m = meta(e.meta), x = dec(e, 'eseed', 'pt', 'aad', 'key', 'baseNonce', 'exporterSecret', 'chunkKey', 'liveKey', 'enc', 'ct');

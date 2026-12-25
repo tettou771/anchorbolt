@@ -559,6 +559,13 @@
         throw err;
       }
     },
+    // Wipe the expanded key, if any, and forget the handle.
+    release(key) {
+      const k = sigKeys.get(key);
+      if (k) wipe(k.mldsa);
+      sigKeys.delete(key);
+      statementKeys.delete(key);
+    },
     // ctx is empty in every AnchorBolt format; the test vectors use it.
     async sign(key, msg, ctx = NO_CTX) {
       if (statementKeys.has(key)) throw new Error('E2E: this key signs statements only');
@@ -867,6 +874,7 @@
         return { ...pub, kemKey: await kem.importSeed(seeds.kem, pub.kem) };
       } finally { wipe(seeds.kem, seeds.mldsa, seeds.ed); }
     },
+    // The caller releases the handle with sig.release(sigKey) right after signing.
     async signingKey(s, tenantId) {
       const seeds = await userKey.seeds(s, tenantId);
       try {
@@ -1013,6 +1021,8 @@
   // The holder supplies generation, maxGenerationStep, seenKeys (default []),
   // and nowMs. Returns the statement or null; unsupported crypto still throws.
   async function verifyRotation(bytes, current, holder) {
+    if (!(bytes instanceof Uint8Array)) return null;
+    bytes = bytes.slice();
     let r;
     try { r = decodeRotation(bytes); } catch { return null; }
     const cur = BigInt(holder.generation);
@@ -1065,6 +1075,8 @@
     return encodeOff({ ...o, sig: await signWithKey(signingKey.sigKey, offSigInput(o)) });
   }
   async function verifyOff(bytes, current, holder) {
+    if (!(bytes instanceof Uint8Array)) return null;
+    bytes = bytes.slice();
     let o;
     try { o = decodeOff(bytes); } catch { return null; }
     const cur = BigInt(holder.generation);

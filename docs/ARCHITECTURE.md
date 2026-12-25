@@ -1522,7 +1522,8 @@ and does not protect `s`.
 
 The signing key is derived from the user key when signing a statement
 (`signingKeyFromUserKey`, `userKey.signingKey`) and wiped after use. In the
-browser, that handle signs only rotation and off statements assembled by
+browser, the caller releases the handle with `sig.release` right after signing.
+That handle signs only rotation and off statements assembled by
 `e2e.js`; it cannot sign caller-supplied bytes.
 
 **Rotation statement** — new tenant keys, signed by the current tenant signing
