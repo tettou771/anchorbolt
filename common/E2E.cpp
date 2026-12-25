@@ -139,7 +139,17 @@ struct Reader {
 Bytes hmacSha256Locked(const Bytes& key, const Bytes& msg) {
     // HMAC pads a short key with zeros, so an empty key is the same as Nh zero
     // bytes; PSA refuses zero-length keys, hence the substitution.
-    Bytes k = key.empty() ? Bytes(Nh, 0) : key;
+    Bytes k;
+    if (key.size() > 64) {
+        // HMAC hashes keys longer than its block size. Normalise here so
+        // PSA's key import size limit does not limit an HKDF salt or PRK.
+        k.resize(Nh);
+        size_t len = 0;
+        if (psa_hash_compute(PSA_ALG_SHA_256, key.data(), key.size(), k.data(), k.size(), &len) != PSA_SUCCESS || len != Nh) {
+            wipe(k);
+            return {};
+        }
+    } else k = key.empty() ? Bytes(Nh, 0) : key;
     psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
     psa_set_key_type(&attr, PSA_KEY_TYPE_HMAC);
     psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_SIGN_MESSAGE);
@@ -194,24 +204,6 @@ bool aesGcm(bool encrypt, const Bytes& key, const uint8_t* nonce, const Bytes& a
 }
 
 // --- HKDF (RFC 5869) and the RFC 9180 labeled variants ---
-
-Bytes hkdfExpand(const Bytes& prk, const Bytes& info, size_t L) {
-    if (L > 255 * Nh) return {};
-    Bytes out, t;
-    for (uint8_t i = 1; out.size() < L; i++) {
-        Bytes block = t;
-        put(block, info);
-        block.push_back(i);
-        wipe(t);
-        t = hmacSha256(prk, block);
-        wipe(block);
-        if (t.empty()) { wipe(out); return {}; }
-        put(out, t);
-    }
-    wipe(t);
-    out.resize(L);
-    return out;
-}
 
 Bytes labeledExtract(const Bytes& suite, const Bytes& salt, const char* label, const Bytes& ikm) {
     Bytes in = str("HPKE-v1");
@@ -348,6 +340,42 @@ bool sha256(const uint8_t* p, size_t n, Key32& out) {
         return false;
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// HKDF
+
+Bytes hkdfExtract(const Bytes& salt, const Bytes& ikm) {
+    return hmacSha256(salt, ikm);
+}
+
+Bytes hkdfExpand(const Bytes& prk, const Bytes& info, size_t L) {
+    if (prk.size() < Nh || L == 0 || L > 255 * Nh) return {};
+    Bytes out, t;
+    out.reserve(L);
+    for (uint8_t i = 1; out.size() < L; i++) {
+        Bytes block;
+        block.reserve(Nh + info.size() + 1);
+        put(block, t);
+        put(block, info);
+        block.push_back(i);
+        wipe(t);
+        t = hmacSha256(prk, block);
+        wipe(block);
+        if (t.empty()) { wipe(out); return {}; }
+        size_t n = L - out.size();
+        put(out, t.data(), n < Nh ? n : Nh);
+    }
+    wipe(t);
+    return out;
+}
+
+Bytes hkdf(const Bytes& ikm, const Bytes& salt, const Bytes& info, size_t L) {
+    if (L == 0 || L > 255 * Nh) return {};
+    Bytes prk = hkdfExtract(salt, ikm);
+    Bytes out = hkdfExpand(prk, info, L);
+    wipe(prk);
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -646,13 +674,30 @@ Bytes infoFor(Kind k) {
 Bytes buildAad(const Meta& m, const Bytes& kid) {
     if (!kindName(m.kind)) return {};
     Bytes a;
-    putU8(a, kVersion);
+    putU8(a, kAadVersion);
     if (!putName(a, m.tenantId) || !putName(a, m.appId)) return {};
     putU8(a, (uint8_t)m.kind);
     putBE(a, m.seq, 8);
     putBE(a, (uint64_t)m.timeMs, 8);
     if (!putStr16(a, kid)) return {};
     return a;
+}
+
+Bytes encodeKeys(const TenantPublic& t) {
+    Bytes out;
+    putKeys(out, t.kem, t.sig);
+    return out;
+}
+
+optional<TenantPublic> decodeKeys(const string& tenantId, const Bytes& keys) {
+    Bytes name;
+    if (tenantId.empty() || !putName(name, tenantId)) return nullopt;
+    Reader r(keys);
+    TenantPublic t;
+    t.tenantId = tenantId;
+    if (!readKeys(r, t.kem, t.sig) || !r.done() ||
+        !kemPublicValid(t.kem) || !sigPublicValid(t.sig)) return nullopt;
+    return t;
 }
 
 optional<Key32> tenantKeyHash(const TenantPublic& t) {
@@ -688,6 +733,120 @@ bool pairingCodeMatches(const TenantPublic& t, const string& code) {
            ctEqual((const uint8_t*)norm.data(), (const uint8_t*)want.data(), want.size());
 }
 
+// ---------------------------------------------------------------------------
+// user key
+
+optional<Secret32> userKeyGenerate() {
+    Secret32 s;
+    if (!randomBytes(s.data(), s.b.size())) return nullopt;
+    return s;
+}
+
+optional<UserKeySeeds> userKeySeeds(const Secret32& s, const string& tenantId) {
+    Bytes salt = str(kUserKeyTag);
+    if (tenantId.empty() || !putName(salt, tenantId)) return nullopt;
+    Bytes ikm(s.b.begin(), s.b.end());
+    UserKeySeeds seeds;
+    auto derive = [&](const char* info, Secret32& seed) {
+        Bytes out = hkdf(ikm, salt, str(info), 32);
+        bool ok = out.size() == seed.b.size();
+        if (ok) memcpy(seed.data(), out.data(), seed.b.size());
+        wipe(out);
+        return ok;
+    };
+    bool ok = derive("kem", seeds.kem) && derive("mldsa", seeds.mldsa) && derive("ed25519", seeds.ed);
+    wipe(ikm);
+    if (!ok) return nullopt;
+    return seeds;
+}
+
+optional<TenantSecret> userKeySecret(const Secret32& s, const string& tenantId) {
+    auto seeds = userKeySeeds(s, tenantId);
+    if (!seeds) return nullopt;
+    auto kem = kemFromSeed(seeds->kem);
+    auto sig = sigFromSeeds(seeds->mldsa, seeds->ed);
+    if (!kem || !sig) return nullopt;
+    return TenantSecret{TenantPublic{tenantId, kem->pk, sig->pk}, seeds->kem};
+}
+
+optional<TenantPublic> userKeyPublic(const Secret32& s, const string& tenantId) {
+    auto t = userKeySecret(s, tenantId);
+    if (!t) return nullopt;
+    return t->pub;
+}
+
+static bool userKeyCheck(const Secret32& s, Key32& check) {
+    Bytes in;
+    in.reserve(sizeof kUserKeyCheckTag - 1 + s.b.size());
+    put(in, kUserKeyCheckTag);
+    put(in, s.data(), s.b.size());
+    bool ok = sha256(in.data(), in.size(), check);
+    wipe(in);
+    return ok;
+}
+
+string userKeyText(const Secret32& s) {
+    Key32 check{};
+    if (!userKeyCheck(s, check)) return {};
+    Bytes raw;
+    raw.reserve(36);
+    put(raw, s.data(), s.b.size());
+    put(raw, check.data(), 4);
+    string encoded = base32(raw.data(), raw.size());
+    wipe(raw);
+    string out;
+    out.reserve(77);
+    out += kUserKeyTextPrefix;
+    for (size_t i = 0; i < encoded.size(); i++) {
+        if (i && i % 4 == 0) out += '-';
+        out += encoded[i];
+    }
+    wipe(&encoded[0], encoded.size());
+    return out;
+}
+
+// Strict base32 for the 36-byte user key and check, after the ABK1 prefix.
+static optional<Bytes> userKeyBase32(const string& norm) {
+    if (norm.size() != 4 + 58) return nullopt;
+    Bytes out;
+    out.reserve(36);
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 4; i < norm.size(); i++) {
+        char c = norm[i];
+        int v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= '2' && c <= '7' ? c - '2' + 26 : -1;
+        if (v < 0) { wipe(out); return nullopt; }
+        acc = (acc << 5) | (uint32_t)v;
+        bits += 5;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back((uint8_t)(acc >> bits));
+            acc &= (1u << bits) - 1;
+        }
+    }
+    if (acc != 0 || out.size() != 36) { wipe(out); return nullopt; }
+    return out;
+}
+
+optional<Secret32> userKeyFromText(const string& text) {
+    string norm;
+    norm.reserve(text.size());
+    for (char c : text) {
+        if (c == '-' || c == ' ') continue;
+        norm += c >= 'a' && c <= 'z' ? (char)(c - 'a' + 'A') : c;
+    }
+    auto raw = norm.compare(0, 4, "ABK1") == 0 ? userKeyBase32(norm) : nullopt;
+    if (!norm.empty()) wipe(&norm[0], norm.size());
+    if (!raw) return nullopt;
+    Secret32 s;
+    memcpy(s.data(), raw->data(), s.b.size());
+    Key32 check{};
+    bool ok = userKeyCheck(s, check) && ctEqual(check.data(), raw->data() + 32, 4);
+    wipe(*raw);
+    if (!ok) return nullopt;
+    return s;
+}
+
 const char* exportLabel(Export e) {
     switch (e) {
     case Export::ChunkKey: return "chunk-key";
@@ -702,7 +861,7 @@ const char* exportLabel(Export e) {
 
 Bytes recordAad(Kind kind, uint64_t counter, const Bytes& header) {
     Bytes a;
-    putU8(a, kVersion);
+    putU8(a, kRecordAadVersion);
     putU8(a, (uint8_t)kind);
     putBE(a, counter, 8);
     if (!putStr16(a, header)) return {};
@@ -838,7 +997,7 @@ Bytes signRotation(Rotation r, const TenantPublic& from, const TenantSigningKey&
 optional<Rotation> verifyRotation(const Bytes& stmt, const TenantPublic& current,
                                   uint64_t currentGeneration) {
     auto r = decodeRotation(stmt);
-    if (!r || r->ver != kVersion || r->sigId != kSigMldsa44Ed25519 ||
+    if (!r || r->ver != kRotationVersion || r->sigId != kSigMldsa44Ed25519 ||
         r->tenantId != current.tenantId || r->generation <= currentGeneration)
         return nullopt;
     // It must rotate from exactly the key held now, not from an earlier one
@@ -911,6 +1070,7 @@ optional<Bytes> base64urlDecode(const string& s) {
 string base32(const uint8_t* p, size_t n) {
     static const char a[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     string out;
+    out.reserve((n * 8 + 4) / 5);
     uint32_t acc = 0;
     int bits = 0;
     for (size_t i = 0; i < n; i++) {

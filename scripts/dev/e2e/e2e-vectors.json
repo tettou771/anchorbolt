@@ -202,5 +202,123 @@
   "pairingCode": "63LGTS2HFKBQLL2MX5DRNWNCPQTPL4BD",
   "sig": "GWyHvYDqMgWlzyRQSL-XCGaCD2oUQaF7TsJk-Sfja0oQeA0gyfjhaiBfegQOqE--d9ygnFJRdw68oxZOszYLD6Q6eaBc5WQGUNshgktfLdFJDu4BJNGuK2HgoLaJqAcYZe9CsGoACITLIWg4SEl_KjHFR6ebtWfbFOMaOjRV_eB2ARPKikxRen_NLCFqzHgFE7HNL_RG-ouHql0uIS2nj7uQweHhfQp3egKBFKo9QRsU_I-famBCf52hjvUObImVMIyI3j8zZ9bahXuYb-9EqWQ7B7A8e2xdI2WnJgfxIsdv7hsw0kXfCogWLy1es4-P_v6S8C5ko9XZMkY_XcNgu_dBkXY0ae0n8k3lagQFX9mTWGigodQEvrtSBOwNlTpZfHH94jh7eJSTVsUPu2OkbwTZ3ypNhsm1Rx7sci03LUaCIKGIzMnlB_DsCDqCUrE2WoXHNDcg_DnM2-YzxBm-YMfWAA9eKm26JAGgFPfFHGzaHDpTtKlXgkfOAQxTfAwS2lQ2YsbdcUi0jDSlNxhW5avXtlFjB7gSx400Es_xgxWfiXVeFtW3FSowI7BxY1Gic4GkVzSVDWNI2OaNAuqe_4yBa7Dc2ISEW604tPqZmGH9MyIeqiX2Orn6x55wfVN2Ik3aQzaMSBD3mf6FxzZ-nYudLEshuf-4LICCUPMlS2WzQBrKpteQp3dkawMIiWdJq1MDE314UbzLV6Gl1n8yBt-0kJJ2VM-uF9j7gRZo1Gk7Byht78nZn5JcWCHka46JQNOr82oYHWwMEZ3FBBzG5s8Fifpxd2__4L4jBrJJJVMxlpdGRGtiRkMb25Nn1UCqL_mT0pZU8qjC6zobH52IkbuhZdFAW1ytQzu5dOeYCS2sqdOwG53HnZQ-zEqrk-NFEV5P6x0jfC0FUfn8nJs-35kvtG9Be5jGqBPtC6vu8sq413jmeEi270q3teKZ88vxsE0IqOYbPOxg-4hH0MpUJ3ZQEhZbAg0bhK_iU7ky6KBYn_SKmt-FNWDSzk3ZqNu-ocU5vW-36yVTkp4b8jnHwd-Imv8SXiMNpoTLeVQ1UDXq0byJR8ZfNilrRqLLZpWWDFPyUACfQtgqr6ltVs7TdDTnRjYegPNwFVD-xhm9-mQZFDGtXiS02eflR-V10tVYdMQW667mISKw1NLkz5uK6W2ampvY51WSOXE8Y02rIDgZwqf0qVnzIrP7SeC73n8dX6Abrxe11yVUj6B8KZEoLrztOkrFbE2SV41SaAn9fCx3MNRdQOj4kA0JX05kRi5mHNrcPL6hNeC4nKfY1HNQGGY-LKhi8De-4zSC31XUtV0_-qBpxLVX53G2nIKpjF8cvG5_8e_XIN0r5aDTM_a6UC1MLUdS6JPnqIxoPu0Jou-VsGgpZvxlV9JSS6wIrxFUdUywh7SRIVVGlKZBkiPGdNSIIYD0PAwRVvpL0aWNob_TkSgrnlSYOUdP3p-oG2Q6AGBaHnwPL6W5OFrCWE6pL2aaoSU9fLMyDQobedQZ8F2TA-yN07-QHPWAi39t74741cMezUOZnLGHVYSjGrY6wd2ufOUoAaV26DSqvTKftOHA_EbGh0TVeIS9JYAdlwxAezuvIbhZcsUNulrGJhFiOA8cx1nOUcalZBxRQ_sl8BSGdmn4Jfit3u90PzxEz3WlKnG4sL68QudkbUG9XfpKZ-v0yKb4pdO5OSrohyzPEfr8LTDXCncaeicVMdYDLcN3UfODHwtwmrnfHg3Atqpv4wHkElr98Vd94AXKbXzSEULB7iI3CVMIJ-4woyWJo5SW",
   "tenantId": "tenant-vectors"
+ },
+ "userKey": {
+  "accepted": [
+   {
+    "s": "GPiPB6sT9UC9g7jw980rrWSYLoPA3NnV6xOXdSxvVGk",
+    "text": "abk1-dd4i-6b5l-cp2u-bpmd-xdyp-ptjl-vvsj-qlud-ydon-tvpl-colx-kldp-kruw-lu2r-rq"
+   },
+   {
+    "s": "GPiPB6sT9UC9g7jw980rrWSYLoPA3NnV6xOXdSxvVGk",
+    "text": "ABK1-DD4I-6B5L-CP2U-BPMD-XDYP-PTJL-VVSJ-QLUD-YDON-TVPL-COLX-KLDP-KRUW-LU2R-RQ"
+   },
+   {
+    "s": "GPiPB6sT9UC9g7jw980rrWSYLoPA3NnV6xOXdSxvVGk",
+    "text": "abk1DD4I6B5LCP2UBPMDXDYPPTJLVVSJQLUDYDONTVPLCOLXKLDPKRUWLU2RRQ"
+   },
+   {
+    "s": "GPiPB6sT9UC9g7jw980rrWSYLoPA3NnV6xOXdSxvVGk",
+    "text": "abk1 DD4I 6B5L CP2U BPMD XDYP PTJL VVSJ QLUD YDON TVPL COLX KLDP KRUW LU2R RQ"
+   }
+  ],
+  "derive": [
+   {
+    "ed25519Seed": "ulCBK-Yd28D92-X2qbm8s-VykS9SdGlULRtLLvCNBuc",
+    "kemSeed": "CuD1TaIcKN4blsE203KaH570dGewNoOAsx_sx6CZKYY",
+    "keyId": "xKAx2pH9U7qGAGRQmBMmfA",
+    "keysSha256": "89Sp_rDz1SQUl7FrAjhUC2jttFvcL3SE3qnc6RuFKxM",
+    "mldsaSeed": "SquW_BXiLhv1Cz2l-Azfbs5zHhJK7BxVSx0U_hyqEng",
+    "pairingCode": "YSQDDWUR7VJ3VBQAMRIJQEZGPT6BRPPR",
+    "s": "GPiPB6sT9UC9g7jw980rrWSYLoPA3NnV6xOXdSxvVGk",
+    "tenantId": "tenant-vectors",
+    "text": "abk1-DD4I-6B5L-CP2U-BPMD-XDYP-PTJL-VVSJ-QLUD-YDON-TVPL-COLX-KLDP-KRUW-LU2R-RQ"
+   },
+   {
+    "ed25519Seed": "GD9Peuhy33KrbXZLGY2MWIPC1tQikVlAmKkGWRmYqFE",
+    "kemSeed": "CtFN6FCc1Jr-jMqBcJIcpxhaH4HaHqLQ0l35LkrWquA",
+    "keyId": "WGyKVBLyJTIM8RUqWoLZNQ",
+    "keysSha256": "o-S7KR_ZvGP4RwYv6XMiIVc9Z69bJ8LUsGiqoS_Fyg4",
+    "mldsaSeed": "ciL509yVPPm59G11i2L2IXHWOQLY6MYR6Mzy1GyYjdk",
+    "pairingCode": "LBWIUVAS6ISTEDHRCUVFVAWZGVDWKWNN",
+    "s": "GPiPB6sT9UC9g7jw980rrWSYLoPA3NnV6xOXdSxvVGk",
+    "tenantId": "t-0123456789abcdefghijklmnopqrstuvwxyz-0123456789abcdefghijklmno",
+    "text": "abk1-DD4I-6B5L-CP2U-BPMD-XDYP-PTJL-VVSJ-QLUD-YDON-TVPL-COLX-KLDP-KRUW-LU2R-RQ"
+   },
+   {
+    "ed25519Seed": "fXADhhywomZ2brIhHDgjd85cOpIY0N3i_n9NBqcS-XU",
+    "kemSeed": "NLqtn7rPVq67M2lUKEtn01FffF_ncyeuQlj9Xi-AEl4",
+    "keyId": "LIxtonrxsYZwqFru3bof0w",
+    "keysSha256": "6qQ6bdGRumSIqyl6o5_iDwk01ePDIrJpb6Pzx3-gd8M",
+    "mldsaSeed": "5QKbqNITZZ7mZ1fQYoHbKySnVd5L8WLhu82292zeKU4",
+    "pairingCode": "FSGG3IT26GYYM4FILLXN3OQ72OT7EJWE",
+    "s": "ZdRQ4eEA-FzTvI4x9mwlhU86TqFHY-Hufuol4Z8YuYw",
+    "tenantId": "tenant-vectors",
+    "text": "abk1-MXKF-BYPB-AD4F-ZU54-RYY7-M3BF-QVHT-UTVB-I5R6-D3T6-5IS6-DHYY-XGGK-BZ6O-PA"
+   },
+   {
+    "ed25519Seed": "eXywiN9N3FnL2df7iHKfnuFeBObWtOSzcVWsSllIB-o",
+    "kemSeed": "LVt947LzlSigm4I8nHsAUNw95PCK2q3QwDcxJdPbjuk",
+    "keyId": "uwLy9DfL4xNSkgxBsrhN2Q",
+    "keysSha256": "FiiSAiV6VCh3OClIgKIDc-oJnM9CMhKntJPj6unF32g",
+    "mldsaSeed": "5N5lc2gM0SQdT-3mZ5O-CT8o4e1CPlMzlIy_0CoccwU",
+    "pairingCode": "XMBPF5BXZPRRGUUSBRA3FOCN3HRTGBQS",
+    "s": "ZdRQ4eEA-FzTvI4x9mwlhU86TqFHY-Hufuol4Z8YuYw",
+    "tenantId": "t-0123456789abcdefghijklmnopqrstuvwxyz-0123456789abcdefghijklmno",
+    "text": "abk1-MXKF-BYPB-AD4F-ZU54-RYY7-M3BF-QVHT-UTVB-I5R6-D3T6-5IS6-DHYY-XGGK-BZ6O-PA"
+   },
+   {
+    "ed25519Seed": "Q3tSEM8a-vkhpbtRYjPdnyltLzr4qt6Ql2KrT_7yz8s",
+    "kemSeed": "QJV0RCg0LFpUSkOZDbNS_-rukgG4rnHCxUs1OSKZAus",
+    "keyId": "3K-5LfMnSUORPdjO17nOHQ",
+    "keysSha256": "70x0n8O0xfGJiDcXz_jZGxDxI1c0kPIrqBE2P8rh5GQ",
+    "mldsaSeed": "Ki-pBdkWo1YogZjX0DaiDj2L8c7i0qRNopmxH3vEryU",
+    "pairingCode": "3SX3SLPTE5EUHEJ53DHNPOOODXSWH4K5",
+    "s": "CbICYQHRoLhKti-6lQN1q9y8ibe20vVPIZfjVAKbykk",
+    "tenantId": "tenant-vectors",
+    "text": "abk1-BGZA-EYIB-2GQL-QSVW-F65J-KA3V-VPOL-ZCNX-W3JP-KTZB-S7RV-IAU3-ZJE3-VOHQ-HY"
+   },
+   {
+    "ed25519Seed": "-31JPI1CQ0e4wLCTWTEvz4HYds63-gi0g9p7ErGvkk8",
+    "kemSeed": "-BSwpTSQr9AZacrZGCBn3zwQcEwMY1Tck5JiBd8mBz8",
+    "keyId": "nZzcVY_q0gaJFQ1-tjSJSQ",
+    "keysSha256": "tV_FW91VcZMQ1ydEapbiHt4bc-7ZKTaw3i8V7H0e9Wc",
+    "mldsaSeed": "klXOa15HRynZo9jTqFsQ4StavGze7uVG0JJ12Ko_xkw",
+    "pairingCode": "TWONYVMP5LJANCIVBV7LMNEJJF4BX4PP",
+    "s": "CbICYQHRoLhKti-6lQN1q9y8ibe20vVPIZfjVAKbykk",
+    "tenantId": "t-0123456789abcdefghijklmnopqrstuvwxyz-0123456789abcdefghijklmno",
+    "text": "abk1-BGZA-EYIB-2GQL-QSVW-F65J-KA3V-VPOL-ZCNX-W3JP-KTZB-S7RV-IAU3-ZJE3-VOHQ-HY"
+   }
+  ],
+  "refused": [
+   {
+    "text": "abk1-DD4I-6B5L-CP2U-BPMD-XDYP-PTJL-VVSJ-QLUD-YDON-TVPL-COLX-KLDP-KRUW-LU2R-AQ",
+    "what": "changed check character"
+   },
+   {
+    "text": "abk1-AD4I-6B5L-CP2U-BPMD-XDYP-PTJL-VVSJ-QLUD-YDON-TVPL-COLX-KLDP-KRUW-LU2R-RQ",
+    "what": "changed secret character"
+   },
+   {
+    "text": "abk2-DD4I-6B5L-CP2U-BPMD-XDYP-PTJL-VVSJ-QLUD-YDON-TVPL-COLX-KLDP-KRUW-LU2R-RQ",
+    "what": "abk2 prefix"
+   },
+   {
+    "text": "abk1-DD4I-6B5L-CP2U-BPMD-XDYP-PTJL-VVSJ-QLUD-YDON-TVPL-COLX-KLDP-KRUW-LU2R-R",
+    "what": "too short"
+   },
+   {
+    "text": "abk1-DD4I-6B5L-CP2U-BPMD-XDYP-PTJL-VVSJ-QLUD-YDON-TVPL-COLX-KLDP-KRUW-LU2R-RQA",
+    "what": "too long"
+   },
+   {
+    "text": "abk1-0D4I-6B5L-CP2U-BPMD-XDYP-PTJL-VVSJ-QLUD-YDON-TVPL-COLX-KLDP-KRUW-LU2R-RQ",
+    "what": "outside alphabet"
+   },
+   {
+    "text": "abk1-DD4I-6B5L-CP2U-BPMD-XDYP-PTJL-VVSJ-QLUD-YDON-TVPL-COLX-KLDP-KRUW-LU2R-RR",
+    "what": "non-zero padding bits"
+   }
+  ]
  }
 }

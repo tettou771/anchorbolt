@@ -96,9 +96,13 @@ optional<Json> readJson(const string& path) {
         return nullopt;
     }
 }
+void wipeText(string& s) { if (!s.empty()) wipe(&s[0], s.size()); }
+
 bool writeJson(const string& path, const Json& j) {
     ofstream out(path, ios::binary | ios::trunc);
-    out << j.dump(1) << "\n";
+    string text = j.dump(1);
+    out << text << "\n";
+    wipeText(text);
     return (bool)out;
 }
 
@@ -329,18 +333,274 @@ struct TenantKeys {
     TenantSecret sec;
     TenantSigningKey sign;
 };
+optional<TenantKeys> tenantKeysFromUserKey(const Secret32& s, const string& id) {
+    auto sec = userKeySecret(s, id);
+    auto seeds = userKeySeeds(s, id);
+    auto sig = seeds ? sigFromSeeds(seeds->mldsa, seeds->ed) : nullopt;
+    if (!sec || !sig) return nullopt;
+    return TenantKeys{*sec, TenantSigningKey{id, *sig}};
+}
+
 TenantKeys makeTenant(const string& id) {
-    TenantKeys t;
-    auto kem = kemGenerate();
-    auto sig = sigGenerate();
-    if (!kem || !sig) return t;
-    t.sec.pub.tenantId = id;
-    t.sec.pub.kem = kem->pk;
-    t.sec.pub.sig = sig->pk;
-    t.sec.kemSeed = kem->seed;
-    t.sign.tenantId = id;
-    t.sign.key = *sig;
-    return t;
+    auto s = userKeyGenerate();
+    auto t = s ? tenantKeysFromUserKey(*s, id) : nullopt;
+    return t.value_or(TenantKeys{});
+}
+
+void runHkdfTests(Results& r) {
+    // RFC 5869 Appendix A, SHA-256 test cases 1, 2 and 3.
+    struct V { const char *ikm, *salt, *info, *prk, *okm; };
+    const V vs[] = {
+        {"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+         "000102030405060708090a0b0c", "f0f1f2f3f4f5f6f7f8f9",
+         "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
+         "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"},
+        {"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+         "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f",
+         "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f"
+         "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+         "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecf"
+         "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+         "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244",
+         "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09"
+         "da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87"},
+        {"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "", "",
+         "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04",
+         "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"},
+    };
+    int i = 0;
+    for (auto& v : vs) {
+        string tag = "RFC 5869 #" + to_string(++i);
+        Bytes ikm = H(v.ikm), salt = H(v.salt), info = H(v.info), want = H(v.okm);
+        Bytes prk = hkdfExtract(salt, ikm), expectedPrk = H(v.prk);
+        Bytes expanded = hkdfExpand(prk, info, want.size()), combined = hkdf(ikm, salt, info, want.size());
+        r.check(prk == expectedPrk, tag + " Extract");
+        r.check(expanded == want, tag + " Expand");
+        r.check(combined == want, tag + " Extract then Expand");
+        wipe(ikm); wipe(prk); wipe(expectedPrk); wipe(want); wipe(expanded); wipe(combined);
+    }
+    Bytes prk(32, 0x42), shortPrk(31, 0x42);
+    auto empty = [&](Bytes out, const string& what) { r.check(out.empty(), what); wipe(out); };
+    empty(hkdfExpand(prk, {}, 0), "HKDF Expand refuses L = 0");
+    empty(hkdfExpand(prk, {}, 255 * 32 + 1), "HKDF Expand refuses L above limit");
+    empty(hkdfExpand(shortPrk, {}, 32), "HKDF Expand refuses a 31-byte PRK");
+    empty(hkdf(prk, {}, {}, 0), "HKDF refuses L = 0");
+    empty(hkdf(prk, {}, {}, 255 * 32 + 1), "HKDF refuses L above limit");
+    Bytes maxExpand = hkdfExpand(prk, {}, 255 * 32), maxHkdf = hkdf(prk, {}, {}, 255 * 32);
+    r.check(maxExpand.size() == 255 * 32, "HKDF Expand accepts maximum L");
+    r.check(maxHkdf.size() == 255 * 32, "HKDF accepts maximum L");
+    Bytes noSalt = hkdf(prk, {}, {}, 32), zeroSalt = hkdf(prk, Bytes(32, 0), {}, 32);
+    r.check(noSalt.size() == 32 && noSalt == zeroSalt, "HKDF empty salt equals 32 zero bytes");
+    Bytes longPrk(65536, 0x42);
+    Key32 hash{};
+    bool hashed = sha256(longPrk.data(), longPrk.size(), hash);
+    Bytes reduced(hash.begin(), hash.end());
+    Bytes longOut = hkdfExpand(longPrk, {}, 32), reducedOut = hkdfExpand(reduced, {}, 32);
+    r.check(hashed && longOut.size() == 32 && longOut == reducedOut, "HKDF accepts and normalises a long PRK");
+    wipe(longPrk); wipe(hash.data(), hash.size()); wipe(reduced); wipe(longOut); wipe(reducedOut);
+    wipe(prk); wipe(shortPrk); wipe(maxExpand); wipe(maxHkdf); wipe(noSalt); wipe(zeroSalt);
+}
+
+void runKeysTests(Results& r) {
+    TenantKeys t = makeTenant("tenant-keys");
+    Bytes keys = encodeKeys(t.sec.pub), layout{0x64, 0x7a};
+    layout.insert(layout.end(), t.sec.pub.kem.begin(), t.sec.pub.kem.end());
+    layout.push_back(0x00);
+    layout.push_back(0x27);
+    layout.insert(layout.end(), t.sec.pub.sig.begin(), t.sec.pub.sig.end());
+    r.check(keys.size() == 2564 && keys == layout, "keys: suite and public-key bytes in order");
+    auto back = decodeKeys(t.sec.pub.tenantId, keys);
+    r.check(back && back->tenantId == t.sec.pub.tenantId && back->kem == t.sec.pub.kem && back->sig == t.sec.pub.sig,
+            "keys: round trip");
+    auto refused = [&](const Bytes& bad, const string& what) {
+        r.check(!decodeKeys(t.sec.pub.tenantId, bad), "keys refuses " + what);
+    };
+    Bytes bad = keys;
+    bad.pop_back();
+    refused(bad, "one byte short");
+    bad = keys; bad.push_back(0);
+    refused(bad, "one byte long");
+    bad = keys; bad[0] ^= 1;
+    refused(bad, "another kem_id");
+    bad = keys; bad[2 + kKemPublicLen + 1] ^= 1;
+    refused(bad, "another sig_id");
+    bad = keys; bad[2] = 0x01; bad[3] = (uint8_t)((bad[3] & 0xf0) | 0x0d);
+    refused(bad, "ML-KEM coefficient 3329");
+    for (auto& p : lowOrderPoints()) {
+        bad = keys;
+        copy(p.begin(), p.end(), bad.begin() + 2 + kKemPublicLen - 32);
+        refused(bad, "a low-order X25519 half");
+    }
+    for (const char* h : kRefusedPoints) {
+        bad = keys;
+        Bytes point = H(h);
+        copy(point.begin(), point.end(), bad.end() - 32);
+        refused(bad, "an invalid Ed25519 half");
+    }
+    r.check(!decodeKeys("", keys), "keys refuses an empty tenant id");
+    r.check(!decodeKeys(string("\xc0\x80", 2), keys), "keys refuses invalid UTF-8");
+    r.check(!decodeKeys(string(65536, 'a'), keys), "keys refuses an oversized tenant id");
+}
+
+// These variants contain fixed test keys only.
+vector<pair<string, string>> userKeyAccepted(const string& text) {
+    string lower = text, upper = text, compact, spaces = text;
+    for (char& c : lower) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    for (char& c : upper) if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    compact.reserve(text.size());
+    for (char c : text) if (c != '-') compact += c;
+    replace(spaces.begin(), spaces.end(), '-', ' ');
+    vector<pair<string, string>> out;
+    out.emplace_back("lower case", std::move(lower));
+    out.emplace_back("upper case", std::move(upper));
+    out.emplace_back("no dashes", std::move(compact));
+    out.emplace_back("spaces", std::move(spaces));
+    return out;
+}
+
+vector<pair<string, string>> userKeyRefused(const string& text) {
+    vector<pair<string, string>> out;
+    auto add = [&](const string& what, auto change) {
+        string bad;
+        bad.reserve(text.size() + 1);
+        bad = text;
+        change(bad);
+        out.emplace_back(what, std::move(bad));
+    };
+    auto flip = [](char& c) { c = c == 'A' ? 'B' : 'A'; };
+    add("changed check character", [&](string& s) { flip(s[s.size() - 2]); });
+    add("changed secret character", [&](string& s) { flip(s[5]); });
+    add("abk2 prefix", [](string& s) { s[3] = '2'; });
+    add("too short", [](string& s) { wipe(&s.back(), 1); s.pop_back(); });
+    add("too long", [](string& s) { s.reserve(s.size() + 1); s += 'A'; });
+    add("outside alphabet", [](string& s) { s[5] = '0'; });
+    add("non-zero padding bits", [](string& s) {
+        const string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        s.back() = alphabet[alphabet.find(s.back()) | 1];
+    });
+    return out;
+}
+
+void runUserKeyTests(Results& r) {
+    Secret32 s;
+    for (size_t i = 0; i < s.b.size(); i++) s.b[i] = (uint8_t)i;
+    auto seeds = userKeySeeds(s, "tenant-a");
+    auto pub = userKeyPublic(s, "tenant-a");
+    auto sec = userKeySecret(s, "tenant-a");
+    r.check(seeds && pub && sec, "user key derives tenant keys");
+    if (!seeds || !pub || !sec) return;
+    Bytes ikm = B(s);
+    auto manual = [&](const string& id) {
+        Bytes salt = B("anchorbolt/user-key/v1");
+        salt.push_back((uint8_t)(id.size() >> 8));
+        salt.push_back((uint8_t)id.size());
+        salt.insert(salt.end(), id.begin(), id.end());
+        auto got = userKeySeeds(s, id);
+        Bytes kem = hkdf(ikm, salt, B("kem"), 32), ml = hkdf(ikm, salt, B("mldsa"), 32);
+        Bytes ed = hkdf(ikm, salt, B("ed25519"), 32);
+        r.check(got && kem.size() == 32 && ctEqual(kem.data(), got->kem.data(), 32), "user key hand-built kem salt: " + id);
+        r.check(got && ml.size() == 32 && ctEqual(ml.data(), got->mldsa.data(), 32), "user key hand-built mldsa salt: " + id);
+        r.check(got && ed.size() == 32 && ctEqual(ed.data(), got->ed.data(), 32), "user key hand-built ed25519 salt: " + id);
+        wipe(kem); wipe(ml); wipe(ed);
+    };
+    for (const string& id : {string("tenant-a"), string("a"), string("ab"), string("\xe8\xa8\x98\xe9\x8c\xb2")}) manual(id);
+    wipe(ikm);
+    auto kem = kemFromSeed(seeds->kem);
+    auto sig = sigFromSeeds(seeds->mldsa, seeds->ed);
+    r.check(kem && pub->kem == kem->pk, "user key KEM public key matches its seed");
+    r.check(sig && pub->sig == sig->pk, "user key signature public key matches its seeds");
+    r.check(sec->pub.tenantId == pub->tenantId && sec->pub.kem == pub->kem && sec->pub.sig == pub->sig &&
+            sec->kemSeed.b == seeds->kem.b, "user key secret retains only KEM seed and public keys");
+    KemEnc enc{};
+    Secret32 shared, back;
+    r.check(kemEncap(pub->kem, enc, shared) && kemDecap(sec->kemSeed, enc, back) && shared.b == back.b,
+            "user key secret decapsulates for its public key");
+    auto otherSeeds = userKeySeeds(s, "tenant-b");
+    auto otherPub = userKeyPublic(s, "tenant-b");
+    r.check(otherSeeds && otherSeeds->kem.b != seeds->kem.b, "tenant id separates KEM seeds");
+    r.check(otherSeeds && otherSeeds->mldsa.b != seeds->mldsa.b, "tenant id separates ML-DSA seeds");
+    r.check(otherSeeds && otherSeeds->ed.b != seeds->ed.b, "tenant id separates Ed25519 seeds");
+    r.check(otherPub && otherPub->kem != pub->kem && otherPub->sig != pub->sig, "tenant id separates public keys");
+    Secret32 another = s;
+    another.b[0] ^= 1;
+    auto anotherPub = userKeyPublic(another, "tenant-a");
+    r.check(anotherPub && anotherPub->kem != pub->kem && anotherPub->sig != pub->sig, "different user keys separate public keys");
+    r.check(seeds->kem.b != seeds->mldsa.b && seeds->kem.b != seeds->ed.b && seeds->mldsa.b != seeds->ed.b,
+            "user key seed purposes are separated");
+    auto a = userKeySeeds(s, "a"), ab = userKeySeeds(s, "ab");
+    r.check(a && ab && a->kem.b != ab->kem.b && a->mldsa.b != ab->mldsa.b && a->ed.b != ab->ed.b,
+            "user key length-prefixed names differ");
+    for (const string& id : {string(), string("\xc0\x80", 2), string(65536, 'a')}) {
+        string tag = "user key invalid tenant length " + to_string(id.size());
+        r.check(!userKeySeeds(s, id), tag + " seeds");
+        r.check(!userKeyPublic(s, id), tag + " public");
+        r.check(!userKeySecret(s, id), tag + " secret");
+    }
+    r.check((bool)userKeySeeds(s, string(65535, 'a')), "user key accepts maximum name length");
+    auto fresh = userKeyGenerate(), fresh2 = userKeyGenerate();
+    r.check(fresh && fresh2 && fresh->b != fresh2->b, "user key generator makes fresh secrets");
+
+    string text = userKeyText(s);
+    r.check(text.size() == 77 && text.compare(0, 5, "abk1-") == 0, "user key text length and prefix");
+    if (text.size() != 77) { wipeText(text); return; }
+    bool groups = true;
+    string compact;
+    compact.reserve(58);
+    for (size_t i = 5; i < text.size(); i++) {
+        if ((i - 5) % 5 == 4) groups = groups && text[i] == '-';
+        else { groups = groups && text[i] != '-'; compact += text[i]; }
+    }
+    r.check(groups && compact.size() == 58, "user key text groups of four and final two");
+    auto decoded = userKeyFromText(text);
+    r.check(decoded && decoded->b == s.b, "user key text round trip");
+    Bytes checkInput = B("anchorbolt/user-key/v1/check");
+    checkInput.reserve(checkInput.size() + 32);
+    checkInput.insert(checkInput.end(), s.b.begin(), s.b.end());
+    Key32 hash{};
+    bool hashed = sha256(checkInput.data(), checkInput.size(), hash);
+    wipe(checkInput);
+    Bytes checked;
+    checked.reserve(36);
+    checked.insert(checked.end(), s.b.begin(), s.b.end());
+    checked.insert(checked.end(), hash.begin(), hash.begin() + 4);
+    string expected = base32(checked.data(), checked.size());
+    r.check(hashed && compact == expected, "user key text has first four SHA-256 check bytes");
+    wipe(checked); wipeText(expected); wipeText(compact);
+    auto accepted = userKeyAccepted(text);
+    string extra;
+    extra.reserve(text.size() + 5);
+    extra += "--"; extra += text; extra += "---";
+    accepted.emplace_back("extra dashes", std::move(extra));
+    for (auto& [what, variant] : accepted) {
+        auto got = userKeyFromText(variant);
+        r.check(got && got->b == s.b, "user key text accepts " + what);
+        wipeText(variant);
+    }
+    auto refused = userKeyRefused(text);
+    refused.emplace_back("no prefix", text.substr(5));
+    for (char c : {'1', '8'}) {
+        string bad = text;
+        bad[5] = c;
+        refused.emplace_back(string("outside alphabet ") + c, std::move(bad));
+    }
+    refused.emplace_back("empty string", "");
+    for (auto& [what, variant] : refused) {
+        r.check(!userKeyFromText(variant), "user key text refuses " + what);
+        wipeText(variant);
+    }
+    wipeText(text);
+    // Without the alphabet check, -1 can decode like 31 here (all-one bytes).
+    Secret32 ones;
+    ones.b.fill(0xff);
+    string allOnes = userKeyText(ones);
+    r.check(allOnes.size() == 77, "user key all-one text encoded");
+    if (allOnes.size() == 77) {
+        for (char c : {'0', '1', '8'}) {
+            allOnes[5] = c;
+            r.check(!userKeyFromText(allOnes), string("user key alphabet check refuses ") + c);
+        }
+    }
+    wipeText(allOnes);
 }
 
 // The parts of a composite signature in the ways that must not verify: one
@@ -1127,6 +1387,81 @@ Secret32 fixedSecret(const string& label) {
     return S(shaOf(in));
 }
 
+bool makeUserKeyVectors(Json& out) {
+    out = Json{{"derive", Json::array()}, {"accepted", Json::array()}, {"refused", Json::array()}};
+    string longId = "t-0123456789abcdefghijklmnopqrstuvwxyz-0123456789abcdefghijklmnop";
+    longId.resize(64, 'a');
+    for (int i = 1; i <= 3; i++) {
+        Secret32 s = fixedSecret("user key " + to_string(i));
+        for (const string& id : {string("tenant-vectors"), longId}) {
+            auto seeds = userKeySeeds(s, id);
+            auto pub = userKeyPublic(s, id);
+            if (!seeds || !pub) return false;
+            out["derive"].push_back(Json{{"s", b64(s.b)}, {"tenantId", id}, {"text", userKeyText(s)},
+                                         {"kemSeed", b64(seeds->kem.b)}, {"mldsaSeed", b64(seeds->mldsa.b)},
+                                         {"ed25519Seed", b64(seeds->ed.b)}, {"keysSha256", b64(shaOf(encodeKeys(*pub)))},
+                                         {"keyId", b64(keyId(*pub))}, {"pairingCode", pairingCode(*pub)}});
+        }
+    }
+    Secret32 s = fixedSecret("user key 1");
+    string text = userKeyText(s);
+    if (text.size() != 77) { wipeText(text); return false; }
+    auto accepted = userKeyAccepted(text), refused = userKeyRefused(text);
+    for (auto& variant : accepted) {
+        out["accepted"].push_back(Json{{"text", variant.second}, {"s", b64(s.b)}});
+        wipeText(variant.second);
+    }
+    for (auto& [what, variant] : refused) {
+        out["refused"].push_back(Json{{"what", what}, {"text", variant}});
+        wipeText(variant);
+    }
+    wipeText(text);
+    return true;
+}
+
+void runUserKeyVectors(Results& r, const Json& file) {
+    const Json vectors = file.value("userKey", Json::object());
+    const Json derive = vectors.value("derive", Json::array());
+    r.check(derive.size() == 6, "user key vectors: six derivations");
+    for (auto& v : derive) {
+        Bytes raw = unb64(v.value("s", Json()));
+        Secret32 s;
+        bool valid = fill(s.b, raw);
+        wipe(raw);
+        string text = v.value("text", ""), id = v.value("tenantId", "");
+        auto decoded = userKeyFromText(text);
+        wipeText(text);
+        r.check(valid && decoded && decoded->b == s.b, "user key vectors: text decodes to s");
+        auto seeds = valid ? userKeySeeds(s, id) : nullopt;
+        auto pub = valid ? userKeyPublic(s, id) : nullopt;
+        auto matches = [](const Secret32& seed, const Json& encoded) {
+            Bytes expected = unb64(encoded);
+            bool ok = expected.size() == 32 && ctEqual(seed.data(), expected.data(), 32);
+            wipe(expected);
+            return ok;
+        };
+        r.check(seeds && matches(seeds->kem, v.value("kemSeed", Json())), "user key vectors: KEM seed");
+        r.check(seeds && matches(seeds->mldsa, v.value("mldsaSeed", Json())), "user key vectors: ML-DSA seed");
+        r.check(seeds && matches(seeds->ed, v.value("ed25519Seed", Json())), "user key vectors: Ed25519 seed");
+        r.check(pub && shaOf(encodeKeys(*pub)) == unb64(v.value("keysSha256", Json())), "user key vectors: keys hash");
+        r.check(pub && keyId(*pub) == unb64(v.value("keyId", Json())), "user key vectors: key id");
+        r.check(pub && pairingCode(*pub) == v.value("pairingCode", ""), "user key vectors: pairing code");
+    }
+    for (auto& v : vectors.value("accepted", Json::array())) {
+        string text = v.value("text", "");
+        auto s = userKeyFromText(text);
+        wipeText(text);
+        Bytes expected = unb64(v.value("s", Json()));
+        r.check(s && expected.size() == 32 && ctEqual(s->data(), expected.data(), 32), "user key vectors: accepted text");
+        wipe(expected);
+    }
+    for (auto& v : vectors.value("refused", Json::array())) {
+        string text = v.value("text", "");
+        r.check(!userKeyFromText(text), "user key vectors: refuses " + v.value("what", ""));
+        wipeText(text);
+    }
+}
+
 bool makeSuiteVectors(Json& out) {
     TenantKeys t;
     auto tk = kemFromSeed(fixedSecret("tenant kem"));
@@ -1186,7 +1521,7 @@ bool makeSuiteVectors(Json& out) {
                             {"header", b64(header)}, {"pt", b64(pt)}, {"ct", b64(*ct)}});
     }
     out["records"] = recs;
-    return true;
+    return makeUserKeyVectors(out["userKey"]);
 }
 
 void runSuiteVectors(Results& r, const Json& file) {
@@ -1199,7 +1534,8 @@ void runSuiteVectors(Results& r, const Json& file) {
         b.resize(b.size() > kSignatureLen ? b.size() - kSignatureLen : 0);
         return b;
     };
-    for (const char* k : {"suite", "tenant", "records", "hpke"}) r.check(own[k] == file.value(k, Json()), string("suite vectors: ") + k);
+    for (const char* k : {"suite", "tenant", "records", "hpke", "userKey"}) r.check(own[k] == file.value(k, Json()), string("suite vectors: ") + k);
+    runUserKeyVectors(r, file);
     Json a = own["rotation"], b = file.value("rotation", Json::object());
     r.check(!cut(a["bytes"]).empty() && cut(a["bytes"]) == cut(b["bytes"]), "suite vectors: rotation bytes");
     a.erase("bytes");
@@ -1307,13 +1643,30 @@ Json recordsJson(const Secret32& key, Kind kind, int n, const string& label) {
     return arr;
 }
 
-// Cross JSON: tenant.json is {tenantId, kem, sig, keyId, pairingCode}.
+// Cross-test JSON holds random user keys; wipe its owned strings on every exit.
+void wipeJson(Json& j) {
+    if (j.is_string()) wipeText(j.get_ref<string&>());
+    else if (j.is_object() || j.is_array()) for (auto& value : j) wipeJson(value);
+}
+struct JsonWiper {
+    Json* j;
+    ~JsonWiper() { if (j) wipeJson(*j); }
+};
+
+optional<Secret32> userKeyFromJson(const Json& j) {
+    auto it = j.find("userKey");
+    if (it == j.end() || !it->is_string()) return nullopt;
+    return userKeyFromText(it->get_ref<const string&>());
+}
+
+// Cross JSON: tenant.json is {tenantId, kem, sig, keyId, pairingCode, userKey}.
+// userKey is its abk1- text; both ends derive and check the public keys.
 // cross-seal writes {keyId, pairingCode, hpke, chunk, live, cppTenant,
 // rotationByCpp}; cppTenant has the same public fields as tenant.json.
 // hpke has 32 {meta, enc, ct, pt} entries (kinds 1..8, four plaintexts each).
 // chunk and live each have {meta, enc, ct, pt, records}, with four records
 // under the context's exported chunk-key or live-key. Bytes are base64url.
-// state.json is {cppTenant: {tenantId, kem, sig, kemSeed, mldsaSeed, ed25519Seed}}.
+// state.json is {cppTenant: {tenantId, kem, sig, userKey}} (no seeds).
 // cross-open reads {hpke, chunk, live, rotation} from the browser: the same
 // message/record fields, encrypted to cppTenant, and a rotation signed by
 // the browser's tenant. The scratch state contains only test keys.
@@ -1321,13 +1674,23 @@ int crossSeal(const vector<string>& a) {
     if (a.size() != 4) { cerr << "usage: e2e-selftest cross-seal <tenant.json> <out.json> <state.json>\n"; return 2; }
     Results r;
     auto tj = readJson(a[1]);
+    JsonWiper tenantWiper{tj ? &*tj : nullptr};
     auto tenant = tj ? tenantFromJson(*tj) : nullopt;
     r.check((bool)tenant, "tenant.json readable");
     if (!tenant) return r.report("cross-seal");
     r.check(b64(keyId(*tenant)) == tj->value("keyId", ""), "key_id matches the browser's");
     r.check(pairingCode(*tenant) == tj->value("pairingCode", ""), "pairing code matches the browser's");
 
-    TenantKeys cppTenant = makeTenant("cpp-tenant");
+    auto browserKey = userKeyFromJson(*tj);
+    auto browserPublic = browserKey ? userKeyPublic(*browserKey, tenant->tenantId) : nullopt;
+    bool browserMatches = browserPublic && browserPublic->kem == tenant->kem && browserPublic->sig == tenant->sig;
+    r.check(browserMatches, "the browser's user key derives the browser's tenant keys");
+    if (!browserMatches) return r.report("cross-seal");
+    auto cppKey = userKeyGenerate();
+    auto cppKeys = cppKey ? tenantKeysFromUserKey(*cppKey, "cpp-tenant") : nullopt;
+    r.check((bool)cppKeys, "C++ user key derives tenant keys");
+    if (!cppKeys) return r.report("cross-seal");
+    TenantKeys cppTenant = *cppKeys;
     auto message = [&](const Meta& m, const Bytes& pt, hpke::Context& ctx) -> optional<Json> {
         KemEnc enc{};
         if (!hpke::setupBaseS(tenant->kem, infoFor(m.kind), enc, ctx)) return nullopt;
@@ -1336,6 +1699,7 @@ int crossSeal(const vector<string>& a) {
         return Json{{"meta", metaJson(m)}, {"enc", b64(enc)}, {"ct", b64(*ct)}, {"pt", b64(pt)}};
     };
     Json out;
+    JsonWiper outWiper{&out};
     out["keyId"] = b64(keyId(*tenant));
     out["pairingCode"] = pairingCode(*tenant);
     Json messages = Json::array();
@@ -1380,16 +1744,17 @@ int crossSeal(const vector<string>& a) {
                                 {"sig", b64(cppTenant.sec.pub.sig)},
                                 {"keyId", b64(keyId(cppTenant.sec.pub))},
                                 {"pairingCode", pairingCode(cppTenant.sec.pub)}};
+        out["cppTenant"]["userKey"] = userKeyText(*cppKey);
+        r.check(!out["cppTenant"]["userKey"].get_ref<const string&>().empty(), "C++ user key text encoded");
         Bytes rotation = signRotation(rot, cppTenant.sec.pub, cppTenant.sign);
         r.check(!rotation.empty(), "C++ rotation signed");
         out["rotationByCpp"] = b64(rotation);
     }
     Json state{{"cppTenant", Json{{"tenantId", cppTenant.sec.pub.tenantId},
                                   {"kem", b64(cppTenant.sec.pub.kem)},
-                                  {"sig", b64(cppTenant.sec.pub.sig)},
-                                  {"kemSeed", b64(B(cppTenant.sec.kemSeed))},
-                                  {"mldsaSeed", b64(B(cppTenant.sign.key.mldsaSeed))},
-                                  {"ed25519Seed", b64(B(cppTenant.sign.key.edSeed))}}}};
+                                  {"sig", b64(cppTenant.sec.pub.sig)}}}};
+    JsonWiper stateWiper{&state};
+    state["cppTenant"]["userKey"] = out["cppTenant"]["userKey"];
     r.check(writeJson(a[2], out), "write out.json");
     r.check(writeJson(a[3], state), "write state.json");
     cout << "cross-seal: " << messages.size() << " hpke messages, 4 chunk records, 4 live records" << endl;
@@ -1402,6 +1767,7 @@ int crossOpen(const vector<string>& a) {
     auto sj = readJson(a[1]);
     auto tj = readJson(a[2]);
     auto jj = readJson(a[3]);
+    JsonWiper stateWiper{sj ? &*sj : nullptr}, tenantWiper{tj ? &*tj : nullptr};
     r.check(sj && tj && jj, "input files readable");
     if (!sj || !tj || !jj) return r.report("cross-open");
     auto jsTenant = tenantFromJson(*tj);
@@ -1411,17 +1777,12 @@ int crossOpen(const vector<string>& a) {
     {
         const Json& ct = (*sj)["cppTenant"];
         auto pub = tenantFromJson(ct);
-        Secret32 kemSeed, mldsaSeed, edSeed;
-        bool seeds = fill(kemSeed.b, unb64(ct.value("kemSeed", Json()))) &&
-                     fill(mldsaSeed.b, unb64(ct.value("mldsaSeed", Json()))) &&
-                     fill(edSeed.b, unb64(ct.value("ed25519Seed", Json())));
-        auto kem = seeds ? kemFromSeed(kemSeed) : nullopt;
-        auto sig = seeds ? sigFromSeeds(mldsaSeed, edSeed) : nullopt;
-        bool keys = pub && kem && sig && kem->pk == pub->kem && sig->pk == pub->sig;
-        r.check(keys, "cppTenant reloads");
-        if (!keys) return r.report("cross-open");
-        cppTenant.sec = TenantSecret{*pub, kemSeed};
-        cppTenant.sign = TenantSigningKey{pub->tenantId, *sig};
+        auto s = userKeyFromJson(ct);
+        auto keys = pub && s ? tenantKeysFromUserKey(*s, pub->tenantId) : nullopt;
+        bool matches = keys && keys->sec.pub.kem == pub->kem && keys->sec.pub.sig == pub->sig;
+        r.check(matches, "cppTenant user key reloads and matches public keys");
+        if (!matches) return r.report("cross-open");
+        cppTenant = *keys;
     }
     auto openMessage = [&](const Meta& m, const Bytes& encBytes, const Bytes& ct, hpke::Context& ctx) -> optional<Bytes> {
         KemEnc enc{};
@@ -1554,6 +1915,9 @@ int cmdSelftest(const vector<string>& args) {
     int before = r.checks;
     runEd25519Vectors(r);
     runEd25519EdgeTests(r);
+    runHkdfTests(r);
+    runKeysTests(r);
+    runUserKeyTests(r);
     runHybridTests(r);
     runLowOrderTests(r);
     runFormatTests(r);

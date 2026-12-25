@@ -1426,6 +1426,8 @@ key does not decode.
 | sig_id | 0x0027 | our own number: 39, the last arc of the algorithm's OID 1.3.6.1.5.5.7.6.39 |
 
 Integers are big-endian; `str16` is a u16 length followed by that many bytes.
+Each byte format has its own version number, counted on its own: changing
+one format never changes another's number.
 A number that does not fit its field is an error, never cut.
 `tenant_id` and `app_id` are well-formed UTF-8: no overlong forms, no
 surrogates, nothing above U+10FFFF. Any other name is refused on both sides,
@@ -1478,6 +1480,21 @@ into the `start --pair` command is base32 (RFC 4648, no padding) of its first
 spaces ignored. A venue accepts the tenant keys serve hands it only when they
 hash to that code.
 
+**User key.** One secret `s` of 32 random bytes supplies the tenant's keys.
+HKDF-SHA256 uses `s` as its input, salt
+`"anchorbolt/user-key/v1" | str16 tenant_id`, and infos `kem`, `mldsa` and
+`ed25519`, each with `L = 32`, to derive `kemSeed`, `mldsaSeed` and `edSeed`,
+respectively. The KEM key comes from `kemSeed`, the signature key from
+`mldsaSeed` and `edSeed`. The same `s` in two tenants gives unrelated keys.
+The text form is `abk1-` followed by base32 (RFC 4648, no padding) of the
+concatenation of `s` and the first 4 bytes of
+`SHA-256("anchorbolt/user-key/v1/check" | s)`:
+58 characters in groups of 4 joined by dashes (77 characters with the prefix
+and dashes). Readers ignore case, dashes and spaces, and refuse a wrong check,
+another prefix, another length, characters outside the alphabet or non-zero
+padding bits. The check only catches typing mistakes; it is not a password
+and does not protect `s`.
+
 **Rotation statement** — new tenant keys, signed by the current tenant signing
 key: `u8 ver | u16 sig_id | str16 tenant_id | 32 from_hash | u64 generation |
 keys | i64 time_ms | 2484 sig`, the signature over `"anchorbolt/rotate/v1" |
@@ -1506,12 +1523,17 @@ has no threading layer).
 halves are WebCrypto where the browser has them (`MLKEM768-X25519` and
 `ML-DSA-44`, each found out by using it; Chrome and Edge from 155) and
 `server/dashboard/noble-pqc.js` where it does not (Safari 27 and Firefox 162).
-Both make the same bytes. They differ in this:
+Deriving the public keys from `s` uses WebCrypto (`getPublicKey`) where the
+browser has the post-quantum algorithms and that method, and `noble-pqc.js`
+otherwise. Both give the same bytes, checked by the vectors. They differ in this:
 
 - With WebCrypto every private key is a non-extractable `CryptoKey`. With noble
   the ML-KEM or ML-DSA half is an expanded key in JS memory for as long as its
   handle lives; only the X25519 or Ed25519 half is non-extractable. The seed is
-  wiped as soon as it is expanded or imported.
+  wiped as soon as it is expanded or imported. The one exception is the
+  Ed25519 private key used to derive its public key on browsers without
+  `getPublicKey`: it is imported extractable and exported as JWK, whose `d`
+  string cannot be wiped.
 - noble has had no independent audit and does not promise constant time.
 - In both cases HPKE's shared secret passes through JS memory, as its key
   schedule needs it, and is wiped.
@@ -1571,8 +1593,10 @@ this binary as well: two PSA cores would define every `psa_*` twice.
 | `kat.json` | ML-KEM-768 and ML-DSA-44 (NIST ACVP, Wycheproof), X-Wing, the RFC 10073 composite; `make-kat.py` builds this and the previous file from pinned sources, listed in it (the Wycheproof part is Apache-2.0) |
 | `e2e-vectors.json` | our own, of the whole suite and every format, written by `e2e-selftest make-vectors`: no published vector has 0x647a with AES-256-GCM. A changed file means a changed format |
 
-Without a file it checks RFC 8032 Ed25519, the layouts, HPKE messages for
-kinds 1–8, exported keys and records. It checks that the tenant key hash and
+The `userKey` entries of `e2e-vectors.json` cover derivation and text accepted
+and refused. Without a file it checks the RFC 5869 HKDF vectors, RFC 8032
+Ed25519, the layouts, HPKE messages for kinds 1–8, exported keys and records.
+It checks that the tenant key hash and
 pairing code include each of the four public keys, that both ends export the
 same keys, and that `chunk-key` and `live-key` give different keys. Failure
 cases include changed HPKE encapsulations, ciphertexts, metadata and info,
@@ -1593,6 +1617,8 @@ HPKE sealing 1 KiB took 0.151 ms and opening it took 0.177 ms.
 binaries, then the same vector files in headless Chrome, then C++ → browser
 and browser → C++ for HPKE messages, exported keys, records and rotation
 statements; the browser part twice, with WebCrypto and with noble.
+The cross test also derives each side's tenant keys from the other side's
+user key.
 
 **Before activation** (stage 2 and later; nothing uses the core until these
 are done):

@@ -235,19 +235,18 @@
     return done(r, { fixedTenantHash: hex.to(kh) });
   }
 
-  // A tenant with opaque KEM and signing handles. The caller wipes the seeds.
+  // A tenant from one user key, with opaque KEM and signing handles.
   const tenantKeys = async (tenantId) => {
-    let k, g;
+    const s = E2E.userKey.generate();
+    let seeds;
     try {
-      k = await E2E.kem.generateRaw();
-      g = await E2E.sig.generateRaw();
-      const kemKey = await E2E.kem.importSeed(k.seed, k.publicKey);
-      const sigKey = await E2E.sig.importSeeds(g.mldsaSeed, g.edSeed, g.publicKey);
-      return { tenantId, kem: k.publicKey, sig: g.publicKey, kemKey,
-        signing: { tenantId, sig: g.publicKey, sigKey } };
+      const t = await E2E.userKey.decryptionKey(s, tenantId);
+      seeds = await E2E.userKey.seeds(s, tenantId);
+      const sigKey = await E2E.sig.importSeeds(seeds.mldsa, seeds.ed, t.sig);
+      return { ...t, text: await E2E.userKey.toText(s), signing: { tenantId, sig: t.sig, sigKey } };
     } finally {
-      if (k) E2E.wipe(k.seed);
-      if (g) E2E.wipe(g.mldsaSeed, g.edSeed);
+      E2E.wipe(s);
+      if (seeds) E2E.wipe(...Object.values(seeds));
     }
   };
 
@@ -412,7 +411,7 @@
       r.check(last.counter === MAX - 1n && !!await E2E.recordOpen(key, 'log', MAX - 1n, H0, last.ct), 'counter 2^64-2 is sealed and opens');
       await r.fails(end.seal(H0, zero), 'a record sealer stops after counter 2^64-2');
       await r.fails(E2E.recordSeal(key, 'log', MAX, H0, zero), 'a record with counter 2^64-1 is not sealed');
-      const aad = E2E.concat(Uint8Array.of(E2E.VERSION, E2E.KIND.log), H('ffffffffffffffff'), Uint8Array.of(0, H0.length), H0);
+      const aad = E2E.concat(Uint8Array.of(E2E.RECORD_AAD_VERSION, E2E.KIND.log), H('ffffffffffffffff'), Uint8Array.of(0, H0.length), H0);
       const atMax = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: H('00000000ffffffffffffffff'), additionalData: aad, tagLength: 128 }, key, zero));
       await r.fails(E2E.recordOpen(key, 'log', MAX, H0, atMax), '... nor opened');
     }
@@ -468,6 +467,157 @@
     return done(r);
   }
 
+  async function userKeyTests() {
+    const r = R(), { hkdf, userKey, wipe } = E2E;
+    const owned = [];
+    const keep = (b) => { owned.push(b); return b; };
+    const keepSeeds = (s) => { owned.push(...Object.values(s)); return s; };
+    try {
+      // RFC 5869 Appendix A, SHA-256 test cases 1, 2 and 3.
+      const range = (start, n) => Uint8Array.from({ length: n }, (_, i) => start + i);
+      const vectors = [
+        [new Uint8Array(22).fill(0x0b), range(0, 13), range(0xf0, 10),
+          '077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5',
+          '3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865'],
+        [range(0, 80), range(0x60, 80), range(0xb0, 80),
+          '06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244',
+          'b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09' +
+          'da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87'],
+        [new Uint8Array(22).fill(0x0b), H(''), H(''),
+          '19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04',
+          '8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8'],
+      ];
+      let i = 0;
+      for (const [ikm, salt, info, expectedPrk, expectedOkm] of vectors) {
+        keep(ikm);
+        const tag = 'RFC 5869 #' + (++i), prk = keep(await hkdf.extract(salt, ikm));
+        const want = keep(H(expectedOkm));
+        r.check(equal(prk, keep(H(expectedPrk))), tag + ' Extract');
+        r.check(equal(keep(await hkdf.expand(prk, info, want.length)), want), tag + ' Expand');
+        r.check(equal(keep(await hkdf.derive(ikm, salt, info, want.length)), want), tag + ' Extract then Expand');
+      }
+      const prk = keep(new Uint8Array(32).fill(0x42)), empty = H('');
+      for (const L of [0, 8161]) {
+        r.check(!!await thrown(() => hkdf.expand(prk, empty, L)), 'HKDF Expand throws for L = ' + L);
+        r.check(!!await thrown(() => hkdf.derive(prk, empty, empty, L)), 'HKDF throws for L = ' + L);
+      }
+      r.check(!!await thrown(() => hkdf.expand(prk.subarray(0, 31), empty, 32)), 'HKDF Expand throws for a 31-byte PRK');
+      r.check(keep(await hkdf.expand(prk, empty, 8160)).length === 8160, 'HKDF Expand accepts maximum L');
+      r.check(keep(await hkdf.derive(prk, empty, empty, 8160)).length === 8160, 'HKDF accepts maximum L');
+      r.check(equal(keep(await hkdf.extract(empty, prk)), keep(await hkdf.extract(new Uint8Array(32), prk))),
+        'HKDF Extract empty salt equals 32 zero bytes');
+      r.check(equal(keep(await hkdf.derive(prk, empty, empty, 32)), keep(await hkdf.derive(prk, new Uint8Array(32), empty, 32))),
+        'HKDF empty salt equals 32 zero bytes');
+      const longPrk = keep(new Uint8Array(65536).fill(0x42));
+      r.check(equal(keep(await hkdf.expand(longPrk, empty, 32)),
+        keep(await hkdf.expand(keep(await E2E.sha256(longPrk)), empty, 32))), 'HKDF accepts and normalizes a long PRK');
+
+      const s = keep(range(0, 32)), tenantId = 'tenant-a';
+      const seeds = keepSeeds(await userKey.seeds(s, tenantId));
+      const pub = await userKey.publicKeys(s, tenantId), sec = await userKey.decryptionKey(s, tenantId);
+      const encoded = E2E.encodeKeys(pub);
+      r.check(encoded.length === 2564 && equal(encoded, keys(pub.kem, pub.sig)), 'keys: suite and public-key bytes in order');
+      const back = await E2E.decodeKeys(tenantId, encoded);
+      r.check(back && back.tenantId === tenantId && equal(back.kem, pub.kem) && equal(back.sig, pub.sig), 'keys: round trip');
+      const badKeys = [
+        ['one byte short', encoded.slice(0, -1)], ['one byte long', E2E.concat(encoded, Uint8Array.of(0))],
+      ];
+      const changed = (what, f) => { const b = encoded.slice(); f(b); badKeys.push([what, b]); };
+      changed('another kem_id', (b) => { b[0] ^= 1; });
+      changed('another sig_id', (b) => { b[2 + 1216 + 1] ^= 1; });
+      changed('ML-KEM coefficient 3329', (b) => { b[2] = 1; b[3] = (b[3] & 0xf0) | 0x0d; });
+      for (const h of LOW_ORDER) for (const top of [false, true]) {
+        const point = H(h); if (top) point[31] ^= 0x80;
+        changed('a low-order X25519 half', (b) => b.set(point, 2 + 1184));
+      }
+      for (const h of REFUSED_POINTS) changed('an invalid Ed25519 half', (b) => b.set(H(h), b.length - 32));
+      for (const [what, bad] of badKeys) r.check(await E2E.decodeKeys(tenantId, bad) === null, 'keys returns null for ' + what);
+      for (const [what, id] of [['an empty tenant id', ''], ['an unpaired surrogate', '\ud800'], ['an oversized name', 'a'.repeat(65536)]]) {
+        r.check(await E2E.decodeKeys(id, encoded) === null, 'keys returns null for ' + what);
+        for (const name of ['seeds', 'publicKeys', 'decryptionKey'])
+          r.check(!!await thrown(() => userKey[name](s, id)), 'user key ' + name + ' throws for ' + what);
+      }
+      // A browser limitation must not look like a malformed key list.
+      const S = SubtleCrypto.prototype, importKey = S.importKey;
+      try {
+        S.importKey = async () => { throw new DOMException('unavailable', 'NotSupportedError'); };
+        r.check(!!await thrown(() => E2E.decodeKeys(tenantId, encoded)), 'keys throws when WebCrypto cannot check');
+      } finally { S.importKey = importKey; }
+
+      for (const id of [tenantId, 'a', 'ab', '記録']) {
+        const b = utf8(id), salt = E2E.concat(utf8(userKey.TAG), be(b.length, 2), b);
+        const got = keepSeeds(await userKey.seeds(s, id));
+        for (const [name, info] of [['kem', 'kem'], ['mldsa', 'mldsa'], ['ed', 'ed25519']])
+          r.check(equal(got[name], keep(await hkdf.derive(s, salt, utf8(info), 32))), 'user key hand-built ' + info + ' salt: ' + id);
+      }
+      const otherSeeds = keepSeeds(await userKey.seeds(s, 'tenant-b')), otherPub = await userKey.publicKeys(s, 'tenant-b');
+      const a = keepSeeds(await userKey.seeds(s, 'a')), ab = keepSeeds(await userKey.seeds(s, 'ab'));
+      for (const name of ['kem', 'mldsa', 'ed']) {
+        r.check(!equal(seeds[name], otherSeeds[name]), 'tenant id separates ' + name + ' seeds');
+        r.check(!equal(a[name], ab[name]), 'length-prefixed names separate ' + name + ' seeds');
+      }
+      r.check(!equal(pub.kem, otherPub.kem) && !equal(pub.sig, otherPub.sig), 'tenant id separates public keys');
+      r.check(!equal(seeds.kem, seeds.mldsa) && !equal(seeds.kem, seeds.ed) && !equal(seeds.mldsa, seeds.ed),
+        'user key seed purposes are separated');
+      r.check(sec.tenantId === tenantId && equal(sec.kem, pub.kem) && equal(sec.sig, pub.sig), 'decryption key has the same public keys');
+      const { enc, ss } = await E2E.kem.encap(sec.kem);
+      keep(ss);
+      r.check(equal(keep(await E2E.kem.decap(sec.kemKey, enc)), ss), 'user key decryption key decapsulates for its public key');
+      const another = keep(s.slice()); another[0] ^= 1;
+      const anotherPub = await userKey.publicKeys(another, tenantId);
+      r.check(!equal(pub.kem, anotherPub.kem) && !equal(pub.sig, anotherPub.sig), 'different user keys separate public keys');
+      keepSeeds(await userKey.seeds(s, 'a'.repeat(65535)));
+      r.check(true, 'user key accepts maximum name length');
+      const fresh = keep(userKey.generate()), fresh2 = keep(userKey.generate());
+      r.check(fresh.length === 32 && fresh2.length === 32 && !equal(fresh, fresh2), 'user key generator makes fresh secrets');
+      // Older engines use noble and Ed25519 JWK export to recover public keys.
+      const getPublicKey = S.getPublicKey;
+      try {
+        S.getPublicKey = undefined;
+        const fallback = await userKey.publicKeys(s, tenantId);
+        r.check(equal(pub.kem, fallback.kem) && equal(pub.sig, fallback.sig), 'user key public keys agree without getPublicKey');
+      } finally {
+        if (getPublicKey) S.getPublicKey = getPublicKey; else delete S.getPublicKey;
+      }
+
+      const text = await userKey.toText(s), compact = text.slice(5).replace(/-/g, '');
+      const s1 = keep(s.slice());
+      const pendingText = userKey.toText(s1), pendingSeeds = userKey.seeds(s1, 'tenant-a').then(keepSeeds);
+      wipe(s1);
+      const [copiedText, copiedSeeds] = await Promise.all([pendingText, pendingSeeds]);
+      r.check(copiedText === text, 'user key text survives caller wiping the input before await');
+      for (const name of ['kem', 'mldsa', 'ed'])
+        r.check(equal(copiedSeeds[name], seeds[name]), 'user key ' + name + ' seed survives caller wiping the input before await');
+      r.check(text.length === 77 && text.startsWith('abk1-'), 'user key text length and prefix');
+      r.check(/^abk1-(?:[A-Z2-7]{4}-){14}[A-Z2-7]{2}$/.test(text), 'user key text groups of four and final two');
+      const decoded = keep(await userKey.fromText(text));
+      r.check(decoded && equal(decoded, s), 'user key text round trip');
+      const checkInput = keep(E2E.concat(utf8(userKey.CHECK_TAG), s)), check = keep(await E2E.sha256(checkInput));
+      r.check(compact === E2E.base32(keep(E2E.concat(s, check.subarray(0, 4)))), 'user key text has first four SHA-256 check bytes');
+      for (const [what, variant] of [
+        ['lower case', text.toLowerCase()], ['upper case', text.toUpperCase()], ['no dashes', text.replace(/-/g, '')],
+        ['spaces', text.replace(/-/g, ' ')], ['extra dashes', '--' + text.split('').join('-') + '---'],
+      ]) {
+        const got = keep(await userKey.fromText(variant));
+        r.check(got && equal(got, s), 'user key text accepts ' + what);
+      }
+      const flip = (c) => c === 'A' ? 'B' : 'A', alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+      for (const [what, variant] of [
+        ['changed check character', text.slice(0, -2) + flip(text.at(-2)) + text.at(-1)],
+        ['changed secret character', text.slice(0, 5) + flip(text[5]) + text.slice(6)],
+        ['abk2 prefix', 'abk2-' + text.slice(5)], ['no prefix', text.slice(5)],
+        ['too short', text.slice(0, -1)], ['too long', text + 'A'],
+        ...['0', '1', '8'].map((c) => ['outside alphabet ' + c, text.slice(0, 5) + c + text.slice(6)]),
+        ['non-zero padding bits', text.slice(0, -1) + alphabet[alphabet.indexOf(text.at(-1)) | 1]], ['empty string', ''],
+        ['tab', text + '\t'], ['non-ASCII case folding', text.replace('k', '\u212a')],
+      ]) r.check(await userKey.fromText(variant) === null, 'user key text refuses ' + what);
+      const ones = keep(new Uint8Array(32).fill(255)), allOnes = await userKey.toText(ones);
+      for (const c of ['0', '1', '8'])
+        r.check(await userKey.fromText(allOnes.slice(0, 5) + c + allOnes.slice(6)) === null, 'user key all-one text refuses ' + c);
+    } finally { wipe(...owned); }
+    return done(r);
+  }
+
   // Runs on its own page, where run.mjs has put a Uint8Array that records
   // every array e2e.js makes (LEAK.all). After each operation, also one that
   // fails half way, none may still hold a raw secret that was given to or came
@@ -475,7 +625,7 @@
   async function leakTests() {
     const r = R();
     const S = SubtleCrypto.prototype, orig = {};
-    const names = ['importKey', 'deriveBits', 'encrypt', 'decrypt', 'sign', 'verify', 'digest', 'exportKey', 'generateKey', 'encapsulateBits', 'decapsulateBits'];
+    const names = ['importKey', 'deriveBits', 'encrypt', 'decrypt', 'sign', 'verify', 'digest', 'exportKey', 'generateKey', 'getPublicKey', 'encapsulateBits', 'decapsulateBits'];
     let secrets = [], calls = 0, failAt = -1;
     let hmacKeys = new WeakSet(), randoms = [], digested = new Set(), jsKeys = [];
     const add = (what, b) => {
@@ -491,9 +641,10 @@
         if (calls++ === failAt) throw new Error('injected');
         if (n === 'importKey' && (a[0] === 'pkcs8' || a[0] === 'raw-seed' || (a[0] === 'raw' && /AES|HMAC/.test(a[2].name || a[2])))) add(a[0] === 'raw' ? a[2].name || a[2] : a[0], bytes(a[1]));
         const out = await orig[n].apply(this, a);
-        // An HMAC under a secret key gives a secret; under zeros (the empty
-        // salt) a hash of public labels.
-        if (n === 'importKey' && a[0] === 'raw' && /HMAC/.test(a[2].name) && bytes(a[1]).some((x) => x)) hmacKeys.add(out);
+        // An HMAC gives a secret under a secret key or over a user key,
+        // including with the empty HKDF salt. HPKE's public labels do not.
+        if (n === 'importKey' && a[0] === 'raw' && /HMAC/.test(a[2].name) &&
+          (bytes(a[1]).some((x) => x) || secrets.some(([what]) => what === 'user key'))) hmacKeys.add(out);
         if (n === 'sign' && hmacKeys.has(a[1])) add('HMAC output', bytes(out));
         if (n === 'decrypt') add('plaintext', bytes(out));
         // times the base point is the public key, not a secret
@@ -537,6 +688,16 @@
       // What the caller gets back holds the secret when it succeeds; then only
       // the failures count.
       const { ctx } = await E2E.setupBaseS(t.kem, utf8('i'));
+      // The caller owns this fixed secret; run() watches only later copies.
+      const s = H('000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f');
+      const userText = await E2E.userKey.toText(s);
+      const userOperation = (f) => () => { add('user key', s); return f(); };
+      const withoutGetPublicKey = async (f) => {
+        const getPublicKey = S.getPublicKey;
+        try { S.getPublicKey = undefined; return await f(); } finally {
+          if (getPublicKey) S.getPublicKey = getPublicKey; else delete S.getPublicKey;
+        }
+      };
       for (const [name, returnsSecret, f] of [
         ['HPKE setup + seal + export', false, async () => {
           const { ctx } = await E2E.setupBaseS(t.kem, info);
@@ -561,6 +722,23 @@
         ['sig.importSeeds', false, (b) => E2E.sig.importSeeds(b[0], b[1], g.publicKey)],
         ['kem.encap', true, () => E2E.kem.encap(t.kem)],
         ['kem.decap', true, () => E2E.kem.decap(t.kemKey, enc)],
+        ['userKey.seeds', true, userOperation(() => E2E.userKey.seeds(s, 't'))],
+        ['userKey.publicKeys', false, userOperation(() => E2E.userKey.publicKeys(s, 't'))],
+        ['userKey.decryptionKey', false, userOperation(() => E2E.userKey.decryptionKey(s, 't'))],
+        ['userKey.publicKeys without getPublicKey', false,
+          userOperation(() => withoutGetPublicKey(() => E2E.userKey.publicKeys(s, 't')))],
+        ['userKey.decryptionKey without getPublicKey', false,
+          userOperation(() => withoutGetPublicKey(() => E2E.userKey.decryptionKey(s, 't')))],
+        ['userKey.toText', false, userOperation(() => E2E.userKey.toText(s))],
+        ['userKey.fromText', false, userOperation(async () => E2E.wipe(await E2E.userKey.fromText(userText)))],
+        ['userKey.fromText wrong check', false,
+          userOperation(() => E2E.userKey.fromText(userText.slice(0, -2) + (userText.at(-2) === 'A' ? 'B' : 'A') + userText.at(-1)))],
+        ['userKey.fromText bad padding', false,
+          userOperation(() => E2E.userKey.fromText(userText.slice(0, -1) + 'B'))],
+        ['userKey.fromText bad alphabet', false,
+          userOperation(() => E2E.userKey.fromText(userText.slice(0, -1) + '0'))],
+        ['hkdf.derive', false, userOperation(async () => E2E.wipe(await E2E.hkdf.derive(s, utf8('salt'), utf8('info'), 64)))],
+        ['hkdf.derive empty salt', false, userOperation(async () => E2E.wipe(await E2E.hkdf.derive(s, H(''), utf8('info'), 64)))],
       ]) {
         // The caller's own copies of the seeds, made before run() counts.
         const own = name === 'kem.importSeed' || name === 'sig.importSeeds';
@@ -573,7 +751,7 @@
         r.check(whole.ok && whole.seen > 0, `${name} works, and handles secrets (${whole.seen} seen)`);
         if (!returnsSecret) r.check(whole.held.length === 0, `${name} wipes its arrays: left ${whole.held}`);
         // An imported key keeps its expanded form; nothing else does.
-        if (!own) r.check(whole.jsKeys === 0, `${name} wipes the expanded keys`);
+        if (!own && !name.startsWith('userKey.decryptionKey')) r.check(whole.jsKeys === 0, `${name} wipes the expanded keys`);
         const left = [];
         for (let at = 0; at < total; at++) {
           const x = await clean(at);
@@ -583,6 +761,8 @@
         r.check(left.length === 0, `${name} wipes its arrays when WebCrypto fails: left ${left.join('; ')}`);
         r.notes.push(`${name}: ${total} WebCrypto calls, each made to fail once`);
       }
+      E2E.wipe(s, k.seed, g.mldsaSeed, g.edSeed);
+      ctx.wipe();
     } finally {
       for (const n of names) if (orig[n]) S[n] = orig[n];
       Crypto.prototype.getRandomValues = getRandomValues;
@@ -599,7 +779,7 @@
     const t = state.tenant = await tenantKeys('tenant-js-' + await mode());
     return {
       tenantId: t.tenantId, kem: b64u(t.kem), sig: b64u(t.sig),
-      keyId: b64u(await E2E.keyId(t)), pairingCode: await E2E.pairingCode(t),
+      keyId: b64u(await E2E.keyId(t)), pairingCode: await E2E.pairingCode(t), userKey: t.text,
     };
   }
 
@@ -771,6 +951,12 @@
   async function openCpp(out) {
     const r = R();
     const t = state.tenant;
+    const s = await E2E.userKey.fromText(out.cppTenant.userKey);
+    try {
+      const pub = s && await E2E.userKey.publicKeys(s, out.cppTenant.tenantId);
+      r.check(pub && b64u(pub.kem) === out.cppTenant.kem && b64u(pub.sig) === out.cppTenant.sig,
+        "C++'s user key derives C++'s tenant keys");
+    } finally { E2E.wipe(s); }
     r.check(out.keyId === b64u(await E2E.keyId(t)), 'C++ key_id matches');
     r.check(out.pairingCode === await E2E.pairingCode(t), 'C++ pairing code matches');
     let opened = 0, swept = 0;
@@ -982,6 +1168,30 @@
   // the signatures is computed again here and must be the same bytes.
   async function runSuiteVectors(f) {
     const r = R();
+    r.check(f.userKey.derive.length === 6, 'user key vectors: six derivations');
+    for (const v of f.userKey.derive) {
+      const s = unb64u(v.s), decoded = await E2E.userKey.fromText(v.text);
+      let seeds;
+      try {
+        r.check(decoded && equal(decoded, s), 'user key vectors: text decodes to s');
+        r.check(await E2E.userKey.toText(s) === v.text, 'user key vectors: s encodes to text');
+        seeds = await E2E.userKey.seeds(s, v.tenantId);
+        for (const [name, field] of [['kem', 'kemSeed'], ['mldsa', 'mldsaSeed'], ['ed', 'ed25519Seed']]) {
+          const expected = unb64u(v[field]);
+          try { r.check(equal(seeds[name], expected), 'user key vectors: ' + field); } finally { E2E.wipe(expected); }
+        }
+        const pub = await E2E.userKey.publicKeys(s, v.tenantId);
+        r.check(b64u(await E2E.sha256(E2E.encodeKeys(pub))) === v.keysSha256, 'user key vectors: keys hash');
+        r.check(b64u(await E2E.keyId(pub)) === v.keyId, 'user key vectors: key id');
+        r.check(await E2E.pairingCode(pub) === v.pairingCode, 'user key vectors: pairing code');
+      } finally { E2E.wipe(s, decoded); if (seeds) E2E.wipe(...Object.values(seeds)); }
+    }
+    for (const v of f.userKey.accepted) {
+      const s = await E2E.userKey.fromText(v.text), expected = unb64u(v.s);
+      try { r.check(s && equal(s, expected), 'user key vectors: accepted text'); } finally { E2E.wipe(s, expected); }
+    }
+    for (const v of f.userKey.refused)
+      r.check(await E2E.userKey.fromText(v.text) === null, 'user key vectors: refuses ' + v.what);
     const dec = (o, ...names) => Object.fromEntries(names.map((x) => [x, unb64u(o[x])]));
     const body = (b) => b.slice(0, -2484);
     r.check(f.suite.kem === E2E.KEM_ID && f.suite.kdf === 1 && f.suite.aead === E2E.AEAD_AES256GCM && f.suite.sig === E2E.SIG_ID, 'suite numbers');
@@ -1061,6 +1271,6 @@
 
   globalThis.T = {
     ua: () => navigator.userAgent, use, runVectors, runKat, runSuiteVectors, bench, makeTenant, importTests, nativeKemProbe, edDiffer, localTests,
-    statementTests, counterTests, leakTests, openCpp, sealForCpp,
+    statementTests, counterTests, userKeyTests, leakTests, openCpp, sealForCpp,
   };
 })();
