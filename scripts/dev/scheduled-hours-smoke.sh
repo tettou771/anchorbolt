@@ -33,6 +33,8 @@
 #         again; online after it (the flag is kept in the registry)
 #      c9 registry lost while serve was down and the venue gone: the app is
 #         rebuilt from its thumbnail; unset -> no offline, no online
+#      c10 rebuilt from a thumbnail of the current second, then restarted
+#          with its registry entry: no page, no online
 # "In" and "out" are built around the real clock, in an Etc/GMT zone where
 # it is about noon (far from a day change).
 #
@@ -40,7 +42,7 @@
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
 # free ports (SMOKE_PORT, SMOKE_MCP_PORT, SMOKE_HOOK_PORT=<n> pick them). Needs
-# python3, curl, jq. Takes about eight minutes.
+# python3, curl, jq. Takes about nine minutes.
 # Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
@@ -671,6 +673,40 @@ start_venue
 wait_app '.offline | not' "c9 app state"
 wait_quiet_return
 check "c9. venue back: no online either" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
+
+log "c10. rebuilt from a thumbnail of the current second, then restarted with its registry entry: no page, no online"
+C10_QUIET_ON_BEFORE=$(grep -c "$QUIET_ON_RE" "$T/serve.log")
+stop_serve
+kill_venue_hard
+: > "$T/notify.jsonl"
+rm -f "$DATA/state/apps-health.json"
+C10_FIRST_PASS_BEFORE=$(grep -c "$FIRST_PASS_RE" "$T/serve.log")
+# The first start makes the thumbnail second equal the load second most of
+# the time. The restart tests the flushed state whenever it happens within
+# --offline-after of the thumbnail; both must stay quiet.
+mkdir -p "$DATA/apps/smoke/thumbs"
+read -r C10_STAMP C10_UNIX < <(python3 -I -c 'import time; now = time.time(); time.sleep(int(now) + 1.02 - now); t = int(time.time()); print(time.strftime("%Y%m%d-%H%M%S", time.localtime(t)), t)')
+printf 'thumbnail\n' > "$DATA/apps/smoke/thumbs/$C10_STAMP.jpg"
+start_serve
+login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
+DEADLINE=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+    kill -0 "$SERVE_PID" 2>/dev/null || break
+    [ "$(grep -c "$FIRST_PASS_RE" "$T/serve.log")" -gt "$C10_FIRST_PASS_BEFORE" ] && break
+    sleep 0.5
+done
+[ "$(grep -c "$FIRST_PASS_RE" "$T/serve.log")" -gt "$C10_FIRST_PASS_BEFORE" ] || {
+    result FAIL "precondition: c10 first watcher pass missing within 30 s; see $T/serve.log"; exit 1;
+}
+check "c10. rebuilt from the current second: reported, offline" \
+    [ "$(app_json | jq -c '[.reported, .offline]')" = '[true,true]' ]
+restart_serve
+log "c10. restarted $(( $(date +%s) - C10_UNIX )) s after the thumbnail (the flushed-state case needs less than $OFFLINE_AFTER s)"
+sleep 21            # two more watcher passes
+check "c10. restarted with its registry entry: still offline" [ "$(app_json | jq -r .offline)" = true ]
+check "c10. no offline or online notification" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
+check "c10. no quiet online log since the scenario began" \
+    [ "$(grep -c "$QUIET_ON_RE" "$T/serve.log")" = "$C10_QUIET_ON_BEFORE" ]
 
 echo
 echo "notifications of the last scenario:"; sed 's/^/  /' "$T/notify.jsonl"
