@@ -549,6 +549,14 @@
         }],
         // Two rounds of HKDF: the first block goes into the second.
         ['a 64-byte export', false, async () => E2E.wipe(await ctx.export(utf8('x'), 64))],
+        ['kem.generateRaw', true, async () => {
+          const k = await E2E.kem.generateRaw();
+          E2E.wipe(k.seed);
+        }],
+        ['sig.generateRaw', true, async () => {
+          const g = await E2E.sig.generateRaw();
+          E2E.wipe(g.mldsaSeed, g.edSeed);
+        }],
         ['kem.importSeed', false, (b) => E2E.kem.importSeed(b[0], t.kem)],
         ['sig.importSeeds', false, (b) => E2E.sig.importSeeds(b[0], b[1], g.publicKey)],
         ['kem.encap', true, () => E2E.kem.encap(t.kem)],
@@ -619,7 +627,10 @@
     await r.fails(E2E.sig.sign(kemKey, utf8('x')), 'a KEM handle does not sign');
     const { enc } = await E2E.kem.encap(k.publicKey);
     await r.fails(E2E.kem.decap(sigKey, enc), 'a signature handle does not decrypt');
+    const otherKem = await E2E.kem.generateRaw();
+    await r.fails(E2E.kem.importSeed(k.seed, otherKem.publicKey), 'a KEM seed with another public key is refused');
     const other = await E2E.sig.generateRaw();
+    await r.fails(E2E.sig.importSeeds(other.mldsaSeed, g.edSeed, g.publicKey), 'a signing key with another ML-DSA half is refused');
     await r.fails(E2E.sig.importSeeds(g.mldsaSeed, other.edSeed, g.publicKey), 'a signing key with another Ed25519 half is refused');
     // A malformed ML-KEM key: at encapsulation and at import.
     for (const at of [0, 600, 1149]) {
@@ -629,7 +640,7 @@
       await r.fails(E2E.kem.importSeed(k.seed, bad), `... and at import (byte ${at})`);
     }
     await r.fails(E2E.kem.encap(k.publicKey.slice(1184)), 'an X25519-only public key is refused');
-    E2E.wipe(k.seed, g.mldsaSeed, g.edSeed, other.mldsaSeed, other.edSeed);
+    E2E.wipe(k.seed, g.mldsaSeed, g.edSeed, otherKem.seed, other.mldsaSeed, other.edSeed);
     return done(r);
   }
 

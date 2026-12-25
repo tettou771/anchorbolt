@@ -590,8 +590,16 @@ void runHpkeRecordTests(Results& r) {
             changed.appId = "app-2";
             r.check(!openMessage(changed, enc, *ct, t.sec), tag + " other app fails");
             changed = m;
+            changed.tenantId = "tenant-b";
+            r.check(!openMessage(changed, enc, *ct, t.sec), tag + " other tenant id fails");
+            changed = m;
+            changed.timeMs++;
+            r.check(!openMessage(changed, enc, *ct, t.sec), tag + " other time fails");
+            changed = m;
             changed.kind = k == 8 ? Kind::Log : (Kind)(k + 1);
             r.check(!openMessage(changed, enc, *ct, t.sec), tag + " other kind fails");
+            TenantSecret wrongSeed{t.sec.pub, other.sec.kemSeed};
+            r.check(!openMessage(m, enc, *ct, wrongSeed), tag + " wrong tenant private key fails");
             r.check(!openMessage(m, enc, *ct, other.sec), tag + " other tenant key fails");
             // Isolate the kind in info from the kind in AAD.
             hpke::Context wrongInfo;
