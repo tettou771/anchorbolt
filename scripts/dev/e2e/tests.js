@@ -210,17 +210,21 @@
     r.check(E2E.base32(utf8('foobar')) === 'MZXW6YTBOI', "base32 'foobar'");
     const aad = E2E.buildAad({ tenantId: 't1', appId: 'app', kind: 'thumb', seq: 0x0102030405060708n, timeMs: -2n },
       H('00112233445566778899aabbccddeeff'));
-    r.check(hex.to(aad) === '01' + '0002' + '7431' + '0003' + '617070' + '02' + '0102030405060708' +
+    r.check(hex.to(aad) === '02' + '0002' + '7431' + '0003' + '617070' + '02' + '0102030405060708' +
       'fffffffffffffffe' + '0010' + '00112233445566778899aabbccddeeff', 'AAD layout');
-    r.check(hex.to(E2E.recordAad('live', 5n, H('aabb'))) === '01' + '08' + '0000000000000005' + '0002' + 'aabb', 'record AAD layout');
-    r.check(equal(E2E.infoFor('live'), utf8('anchorbolt/e2e/v1/live')), 'info for live');
+    r.check(hex.to(E2E.recordAad('live', 5n, H('aabb'))) === '02' + '08' + '0000000000000005' + '0002' + 'aabb', 'record AAD layout');
+    r.check(equal(E2E.infoFor('live'), utf8('anchorbolt/e2e/v2/live')), 'info for live');
     // 9 is reserved: refused by name and by number.
-    for (const kind of [0, 9, 10, 'member-key', undefined]) {
+    for (const kind of [0, 9, 11, 'member-key', undefined]) {
       let threw = 0;
       for (const f of [() => E2E.infoFor(kind), () => E2E.recordAad(kind, 0n, H('')), () => E2E.buildAad({ tenantId: 't1', appId: 'app', kind, seq: 1n, timeMs: 1n }, H('00'))])
         try { f(); } catch { threw++; }
       r.check(threw === 3, `kind ${kind} is refused`);
     }
+    r.check(E2E.KIND.key === 10 && equal(E2E.infoFor(10), utf8('anchorbolt/e2e/v2/key')) &&
+      equal(E2E.infoFor('key'), E2E.infoFor(10)) && E2E.recordAad(10, 0n, H(''))[1] === 10 &&
+      equal(E2E.buildAad({ tenantId: 't', appId: 'a', kind: 10, seq: 0n, timeMs: 0n }, H('')),
+        E2E.buildAad({ tenantId: 't', appId: 'a', kind: 'key', seq: 0n, timeMs: 0n }, H(''))), 'kind key / 10 is valid');
     const tp = { tenantId: 'tenant', kem: Uint8Array.from({ length: 1216 }, (_, j) => j * 7), sig: Uint8Array.from({ length: 1344 }, (_, j) => j * 5 + 1) };
     const kh = await E2E.tenantKeyHash(tp);
     r.check(equal(kh, await E2E.sha256(E2E.concat(utf8('anchorbolt/tenant-key/v1'), Uint8Array.of(0, 6), utf8('tenant'), Uint8Array.of(0x64, 0x7a), tp.kem, Uint8Array.of(0, 0x27), tp.sig))), 'tenant key hash input layout');
@@ -255,9 +259,22 @@
     const raw = await ctx.export(utf8(label), 32);
     try { return await E2E.importRecordKey(raw); } finally { E2E.wipe(raw); }
   };
-  const openMessage = async (m, enc, ct, t) => {
-    const ctx = await E2E.setupBaseR(enc, t.kemKey, E2E.infoFor(m.kind));
-    try { return await ctx.open(E2E.buildAad(m, await E2E.keyId(t)), ct); } finally { ctx.wipe(); }
+  const header = (h) => ({ ...h, seq: BigInt(h.seq), atMs: BigInt(h.atMs), ek: unb64u(h.ek) });
+  const changedMeta = (m) => [
+    ['tenantId', m.tenantId + 'x'], ['appId', m.appId + 'x'],
+    ['kind', m.kind === 'log' || m.kind === E2E.KIND.log ? 'event' : 'log'],
+    ['seq', m.seq + 1n], ['timeMs', m.timeMs + 1n],
+  ];
+  const changedHeader = (h) => [
+    ...changedMeta({ ...h, timeMs: h.atMs }).filter(([k]) => k !== 'timeMs'),
+    ['atMs', h.atMs + 1n], ['ek', Uint8Array.from(h.ek, (v) => v ^ 1)],
+  ];
+  // Every prefix and length byte, and samples of both halves of enc and ct.
+  const envelopeOffsets = (b) => {
+    const offsets = new Set([...Array(25).keys(), 1145, 1146, 1147, 1148, 1113, 1144, b.length - 1]);
+    for (let i = 25; i < 1145; i += 97) offsets.add(i);
+    for (let i = 1149; i < b.length; i += 97) offsets.add(i);
+    return offsets;
   };
 
   // Bytes signed by hand, as only the holder of the tenant's signing key
@@ -685,6 +702,11 @@
       const ct = await sender.ctx.seal(aad, text);
       sender.ctx.wipe();
       const { enc } = await E2E.kem.encap(t.kem);
+      const envelope = (await E2E.sealEnvelope(t, m, text)).envelope;
+      const km = { ...m, kind: 'key' }, ek = H('0011223344556677');
+      const keyEnvelope = (await E2E.sealEnvelope(t, km, ek)).envelope;
+      // A null open is a failed operation too, including injected failures.
+      const opened = (x) => { if (!x) throw new Error('open failed'); return x; };
       // What the caller gets back holds the secret when it succeeds; then only
       // the failures count.
       const { ctx } = await E2E.setupBaseS(t.kem, utf8('i'));
@@ -707,6 +729,21 @@
           const ctx = await E2E.setupBaseR(sender.enc, t.kemKey, info);
           let pt;
           try { pt = await ctx.open(aad, ct); await recordKeyFrom(ctx, E2E.EXPORT.chunk); } finally { E2E.wipe(pt); ctx.wipe(); }
+        }],
+        ['sealEnvelope', false, () => E2E.sealEnvelope(t, m, text)],
+        ['sealEnvelope + export', true, () => E2E.sealEnvelope(t, m, text, { exportLabel: 'chunk-key' })],
+        ['openEnvelope', false, async () => {
+          const x = opened(await E2E.openEnvelope(t, m, envelope));
+          E2E.wipe(x.pt);
+        }],
+        ['openEnvelope + export', true, async () => {
+          const x = opened(await E2E.openEnvelope(t, m, envelope, { exportLabel: 'chunk-key' }));
+          E2E.wipe(x.pt);
+          return x.exported;
+        }],
+        ['openKeyRecord', false, async () => opened(await E2E.openKeyRecord(t, km, keyEnvelope, ek))],
+        ['openKeyRecord wrong ek', false, async () => {
+          if (await E2E.openKeyRecord(t, km, keyEnvelope, H('8899aabbccddeeff'))) throw new Error('wrong ek opened');
         }],
         // Two rounds of HKDF: the first block goes into the second.
         ['a 64-byte export', false, async () => E2E.wipe(await ctx.export(utf8('x'), 64))],
@@ -756,7 +793,7 @@
         for (let at = 0; at < total; at++) {
           const x = await clean(at);
           if (!x.ok && x.jsKeys) x.held.push('expanded key');
-          if (!x.ok && x.held.length) left.push(`call ${at}: ${x.held}`);
+          if ((!x.ok || !returnsSecret) && x.held.length) left.push(`call ${at}: ${x.held}`);
         }
         r.check(left.length === 0, `${name} wipes its arrays when WebCrypto fails: left ${left.join('; ')}`);
         r.notes.push(`${name}: ${total} WebCrypto calls, each made to fail once`);
@@ -855,44 +892,50 @@
   async function localTests() {
     const r = R();
     const t = state.tenant, other = await tenantKeys(t.tenantId);
-    const keyId = await E2E.keyId(t), text = utf8('door sensor 3 tripped');
+    const text = utf8('door sensor 3 tripped');
     for (const kind of Object.keys(E2E.KIND)) {
       const m = { tenantId: t.tenantId, appId: 'app-1', kind, seq: 42n, timeMs: 1766300000123n };
-      const aad = E2E.buildAad(m, keyId), { enc, ctx } = await E2E.setupBaseS(t.kem, E2E.infoFor(kind));
-      const back = await E2E.setupBaseR(enc, t.kemKey, E2E.infoFor(kind));
-      try {
-        const ct = await ctx.seal(aad, text);
-        r.check(equal(await back.open(aad, ct), text), `${kind}: local HPKE round trip`);
-        for (const at of [9, 1088 + 9]) {
-          const bad = enc.slice(); bad[at] ^= 1;
-          await r.fails(openMessage(m, bad, ct, t), `${kind}: changed enc byte ${at} fails`);
-        }
-        const bad = ct.slice(); bad[0] ^= 1;
-        await r.fails(openMessage(m, enc, bad, t), `${kind}: changed ct fails`);
-        for (const [k, v] of [['tenantId', 'tenant-b'], ['appId', 'app-2'], ['kind', kind === 'log' ? 'event' : 'log'], ['seq', 43n], ['timeMs', 1766300000124n]])
-          await r.fails(openMessage({ ...m, [k]: v }, enc, ct, t), `${kind}: changed AAD ${k} fails`);
-        // Keep the AAD and change only HPKE info.
-        const wrongInfo = await E2E.setupBaseR(enc, t.kemKey, E2E.infoFor(kind === 'log' ? 'event' : 'log'));
-        try { await r.fails(wrongInfo.open(aad, ct), `${kind}: another info does not open`); } finally { wrongInfo.wipe(); }
-        await r.fails(openMessage(m, enc, ct, { ...t, kemKey: other.kemKey }), `${kind}: wrong tenant private key fails`);
-        await r.fails(openMessage(m, enc, ct, other), `${kind}: another tenant key fails`);
-        const chunk = await ctx.export(utf8(E2E.EXPORT.chunk), 32), live = await ctx.export(utf8(E2E.EXPORT.live), 32);
-        const chunkBack = await back.export(utf8(E2E.EXPORT.chunk), 32), liveBack = await back.export(utf8(E2E.EXPORT.live), 32);
-        r.check(equal(chunk, chunkBack) && equal(live, liveBack) && !equal(chunk, live), `${kind}: exported keys match and labels differ`);
-        E2E.wipe(chunk, live, chunkBack, liveBack);
-        for (const label of [E2E.EXPORT.chunk, E2E.EXPORT.live]) {
-          const sk = await recordKeyFrom(ctx, label), rk = await recordKeyFrom(back, label);
-          const sealer = new E2E.RecordSealer(sk, kind), opener = new E2E.RecordOpener(rk, kind);
-          const header = utf8('record header'), changed = header.slice(); changed[0] ^= 1;
-          for (const pt of [H(''), text]) {
-            const { counter, ct } = await sealer.seal(header, pt);
-            await r.fails(E2E.recordOpen(rk, kind, counter, changed, ct), `${kind} ${label}: changed header fails`);
-            await r.fails(E2E.recordOpen(rk, kind, counter + 1n, header, ct), `${kind} ${label}: other counter fails`);
-            r.check(equal(await opener.open(counter, header, ct), pt), `${kind} ${label}: record opens`);
-            await r.fails(opener.open(counter, header, ct), `${kind} ${label}: replay refused`);
+      for (const pt of [H(''), text, randBig(100000)]) {
+        const sealed = await E2E.sealEnvelope(t, m, pt, { exportLabel: 'chunk-key' });
+        const opened = await E2E.openEnvelope(t, m, sealed.envelope, { exportLabel: 'chunk-key' });
+        const live = await E2E.openEnvelope(t, m, sealed.envelope, { exportLabel: 'live-key' });
+        try {
+          r.check(sealed.envelope.length === pt.length + 1165, `${kind}: envelope size ${pt.length}`);
+          r.check(opened && equal(opened.pt, pt), `${kind}: envelope round trip ${pt.length}`);
+          r.check(opened && live && equal(sealed.exported, opened.exported) && !equal(opened.exported, live.exported),
+            `${kind}: exported chunk-key matches and differs from live-key`);
+          if (pt !== text) continue;
+          for (const at of envelopeOffsets(sealed.envelope)) {
+            const bad = sealed.envelope.slice(); bad[at] ^= 1;
+            r.check(await E2E.openEnvelope(t, m, bad) === null, `${kind}: changed envelope byte ${at} fails`);
           }
+          for (const [k, v] of changedMeta(m))
+            r.check(await E2E.openEnvelope(t, { ...m, [k]: v }, sealed.envelope) === null, `${kind}: changed metadata ${k} fails`);
+          r.check(await E2E.openEnvelope({ ...t, kemKey: other.kemKey }, m, sealed.envelope) === null, `${kind}: wrong private key fails`);
+          r.check(await E2E.openEnvelope(other, m, sealed.envelope) === null, `${kind}: another tenant key fails`);
+        } finally {
+          E2E.wipe(sealed.exported);
+          if (opened) E2E.wipe(opened.pt, opened.exported);
+          if (live) E2E.wipe(live.pt, live.exported);
         }
-      } finally { ctx.wipe(); back.wipe(); }
+      }
+    }
+    {
+      // One data key across kinds; the sequence number is the counter.
+      const raw = rand(32), ek = rand(8);
+      let key;
+      try { key = await E2E.importRecordKey(raw); } finally { E2E.wipe(raw); }
+      const records = [];
+      for (const kind of Object.keys(E2E.KIND).filter((k) => k !== 'key')) {
+        const h = { tenantId: t.tenantId, appId: 'app-1', kind, seq: 9007199254740993n + BigInt(records.length), atMs: -2n, ek };
+        const pt = records.length % 2 ? text : H(''), ct = await E2E.sealEpochRecord(key, h, pt);
+        r.check(equal(ct, await E2E.recordSeal(key, kind, h.seq, E2E.recordHeader(h), pt)), `${kind}: epoch counter is seq`);
+        for (const [k, v] of changedHeader(h))
+          r.check(await E2E.openEpochRecord(key, { ...h, [k]: v }, ct) === null, `${kind}: changed header ${k} fails`);
+        records.push({ h, ct, pt });
+      }
+      for (const { h, ct, pt } of records.slice().reverse())
+        r.check(equal(await E2E.openEpochRecord(key, h, ct), pt), `${h.kind}: epoch record opens in reverse order`);
     }
     {
       // The Ed25519 half signs M', not the message.
@@ -921,6 +964,112 @@
       for (const [name, sg] of brokenSigs(b.slice(-2484), b2.slice(-2484)))
         r.check(!await f(E2E.concat(b.slice(0, -2484), sg)), `${what}: ${name} fails`);
     }
+    return done(r);
+  }
+
+  async function envelopeTests() {
+    const r = R(), t = state.tenant, other = await tenantKeys(t.tenantId);
+    const m = { tenantId: t.tenantId, appId: 'app-1', kind: 'key', seq: 9n, timeMs: 1766300000123n };
+    const ek = rand(8), sealed = await E2E.sealEnvelope(t, m, ek, { exportLabel: 'chunk-key' });
+    try {
+      const e = E2E.decodeEnvelope(sealed.envelope);
+      r.check(equal(E2E.encodeEnvelope(e), sealed.envelope), 'envelope encoding round trip');
+      r.check(e.keyId.length === 16 && e.enc.length === 1120 && e.ct.length === 24, 'envelope field sizes');
+      const bad = [];
+      for (const ver of [1, 3]) {
+        const b = sealed.envelope.slice(); b[0] = ver; bad.push(['version ' + ver, b]);
+      }
+      for (const [name, at] of [['KEM', 1], ['KDF', 3], ['AEAD', 5]]) {
+        const b = sealed.envelope.slice(); b[at + 1] ^= 1; bad.push([name + ' suite', b]);
+      }
+      for (const len of [15, 17])
+        bad.push(['key_id length ' + len, E2E.concat(sealed.envelope.slice(0, 7), str(new Uint8Array(len)), e.enc, be(e.ct.length, 4), e.ct)]);
+      for (const delta of [-1, 1]) {
+        const b = sealed.envelope.slice(); b.set(be(e.ct.length + delta, 4), 1145); bad.push(['ct_len ' + delta, b]);
+      }
+      bad.push(['trailing byte', E2E.concat(sealed.envelope, H('00'))]);
+      bad.push(['ct shorter than tag', E2E.encodeEnvelope({ ...e, ct: e.ct.slice(0, 15) })]);
+      for (let i = 0; i < sealed.envelope.length; i++) bad.push(['cut at ' + i, sealed.envelope.slice(0, i)]);
+      for (const [what, bytes] of bad) {
+        r.check(!!await thrown(() => E2E.decodeEnvelope(bytes)), 'decode refuses ' + what);
+        r.check(await E2E.openEnvelope(t, m, bytes) === null, 'open refuses ' + what);
+      }
+      for (const len of [15, 17])
+        r.check(!!await thrown(() => E2E.encodeEnvelope({ ...e, keyId: new Uint8Array(len) })), 'encode refuses key_id length ' + len);
+      await r.fails(E2E.sealEnvelope(t, { ...m, tenantId: 'another' }, ek), 'seal refuses another tenant');
+      for (const kind of [0, 9, 11, 'unknown']) {
+        await r.fails(E2E.sealEnvelope(t, { ...m, kind }, ek), 'seal refuses kind ' + kind);
+        r.check(await E2E.openEnvelope(t, { ...m, kind }, sealed.envelope) === null, 'open refuses kind ' + kind);
+      }
+
+      const wrong = await E2E.sealEnvelope(other, m, ek);
+      const changed = sealed.envelope.slice(); changed[9] ^= 1;
+      const S = SubtleCrypto.prototype, decap = S.decapsulateBits, lib = globalThis.E2E_PQC;
+      let calls = 0;
+      try {
+        if (decap) S.decapsulateBits = function (...a) { calls++; return decap.apply(this, a); };
+        globalThis.E2E_PQC = { ...lib, ml_kem768: { ...lib.ml_kem768,
+          decapsulate: (...a) => { calls++; return lib.ml_kem768.decapsulate(...a); } } };
+        for (const [what, bytes] of [['another key', wrong.envelope], ['changed key_id', changed]]) {
+          calls = 0;
+          r.check(await E2E.openEnvelope(t, m, bytes) === null && calls === 0, what + ' refused before decapsulation');
+        }
+        calls = 0;
+        r.check(await E2E.openEnvelope(t, { ...m, tenantId: t.tenantId + 'x' }, sealed.envelope) === null && calls === 0,
+          'wrong tenant metadata refused before decapsulation');
+        calls = 0;
+        const opened = await E2E.openEnvelope(t, m, sealed.envelope);
+        try { r.check(opened && equal(opened.pt, ek) && calls === 1, 'matching envelope decapsulates exactly once'); }
+        finally { if (opened) E2E.wipe(opened.pt); }
+        // Missing platform support must stay distinguishable from bad input.
+        const unsupported = () => { throw new DOMException('injected', 'NotSupportedError'); };
+        if (decap) S.decapsulateBits = unsupported;
+        globalThis.E2E_PQC = { ...lib, ml_kem768: { ...lib.ml_kem768, decapsulate: unsupported } };
+        for (const [name, f] of [
+          ['openEnvelope', () => E2E.openEnvelope(t, m, sealed.envelope)],
+          ['openKeyRecord', () => E2E.openKeyRecord(t, m, sealed.envelope, ek)],
+        ]) {
+          let nameOfError;
+          try { await f(); } catch (err) { nameOfError = err.name; }
+          r.check(nameOfError === 'NotSupportedError', name + ' propagates unsupported');
+        }
+      } finally {
+        if (decap) S.decapsulateBits = decap; else delete S.decapsulateBits;
+        globalThis.E2E_PQC = lib;
+      }
+
+      const key = await E2E.openKeyRecord(t, m, sealed.envelope, ek);
+      r.check(key instanceof CryptoKey && !key.extractable && key.algorithm.name === 'AES-GCM', 'key record imports a non-extractable AES-GCM key');
+      const h = { tenantId: t.tenantId, appId: m.appId, kind: 'log', seq: m.seq, atMs: m.timeMs, ek };
+      const pt = utf8('a record under the exported data key');
+      const ct = await E2E.sealEpochRecord(await E2E.importRecordKey(sealed.exported), h, pt);
+      r.check(key && equal(await E2E.openEpochRecord(key, h, ct), pt), 'key record opens a record under the exported key');
+      r.check(await E2E.openKeyRecord(t, m, sealed.envelope, Uint8Array.from(ek, (v) => v ^ 1)) === null, 'key record refuses another ek');
+      for (const len of [7, 9]) {
+        const short = await E2E.sealEnvelope(t, m, len === 7 ? ek.slice(0, 7) : E2E.concat(ek, H('a5')));
+        r.check(await E2E.openKeyRecord(t, m, short.envelope, ek) === null, 'key record refuses plaintext length ' + len);
+        r.check(await E2E.openKeyRecord(t, m, sealed.envelope, new Uint8Array(len)) === null, 'key record refuses ek length ' + len);
+      }
+      const nonKey = { ...m, kind: 'log' }, nonKeyEnvelope = await E2E.sealEnvelope(t, nonKey, ek);
+      r.check(await E2E.openKeyRecord(t, nonKey, nonKeyEnvelope.envelope, ek) === null, 'key record refuses a valid non-key envelope');
+      for (const [k, v] of changedMeta(m))
+        r.check(await E2E.openKeyRecord(t, { ...m, [k]: v }, sealed.envelope, ek) === null, 'key record refuses changed ' + k);
+
+      r.check(hex.to(E2E.recordHeader({ tenantId: 't1', appId: 'app', kind: 'thumb', seq: 0x0102030405060708n,
+        atMs: -2n, ek: H('0011223344556677') })) ===
+        '02' + '0002' + '7431' + '0003' + '617070' + '02' + '0102030405060708' + 'fffffffffffffffe' + '0011223344556677', 'record header layout');
+      const invalid = [
+        ...[0, 9, 10, 11, 'key', 'unknown'].map((kind) => ({ ...h, kind })),
+        ...[7, 9].map((len) => ({ ...h, ek: new Uint8Array(len) })),
+        ...['tenantId', 'appId'].flatMap((field) => ['\ud800', 'x'.repeat(65536)].map((name) => ({ ...h, [field]: name }))),
+      ];
+      for (const bad of invalid) {
+        r.check(!!await thrown(() => E2E.recordHeader(bad)), 'record header refuses invalid fields');
+        await r.fails(E2E.sealEpochRecord(key, bad, pt), 'epoch seal refuses invalid header');
+        r.check(await E2E.openEpochRecord(key, bad, ct) === null, 'epoch open refuses invalid header');
+      }
+      r.check(await E2E.openEpochRecord(key, h, ct.slice(0, -1)) === null, 'epoch open refuses a cut ciphertext');
+    } finally { E2E.wipe(sealed.exported); }
     return done(r);
   }
 
@@ -961,48 +1110,41 @@
     r.check(out.pairingCode === await E2E.pairingCode(t), 'C++ pairing code matches');
     let opened = 0, swept = 0;
     for (const e of out.hpke) {
-      const m = meta(e.meta), enc = unb64u(e.enc), ct = unb64u(e.ct), want = unb64u(e.pt);
-      const tag = `cpp HPKE seq ${e.meta.seq} kind ${e.meta.kind}`;
+      const m = meta(e.meta), envelope = unb64u(e.envelope), want = unb64u(e.pt);
+      const tag = `cpp envelope seq ${e.meta.seq} kind ${e.meta.kind}`;
+      const back = await E2E.openEnvelope(t, m, envelope);
       try {
-        const pt = await openMessage(m, enc, ct, t);
-        r.check(equal(pt, want), tag + ' plaintext');
-        opened++;
-      } catch (err) { r.check(false, tag + ' open: ' + err); }
-      if (ct.length < 1000 && swept < 4) {
-        for (const [name, bytes] of [['enc', enc], ['ct', ct]]) {
-          const positions = new Set([0, bytes.length - 1]);
-          for (let i = 0; i < bytes.length; i += 97) positions.add(i);
-          for (const i of positions) {
-            const x = bytes.slice(); x[i] ^= 1 << (i % 8);
-            await r.fails(openMessage(m, name === 'enc' ? x : enc, name === 'ct' ? x : ct, t), tag + ` changed ${name} byte ${i} fails`);
-          }
+        r.check(back && equal(back.pt, want), tag + ' plaintext');
+        if (back && equal(back.pt, want)) opened++;
+      } finally { if (back) E2E.wipe(back.pt); }
+      if (want.length < 1000 && swept < 4) {
+        for (const i of envelopeOffsets(envelope)) {
+          const x = envelope.slice(); x[i] ^= 1 << (i % 8);
+          r.check(await E2E.openEnvelope(t, m, x) === null, tag + ` changed byte ${i} fails`);
         }
         swept++;
       }
-      await r.fails(openMessage({ ...m, seq: m.seq + 1n }, enc, ct, t), tag + ' other seq fails');
-      await r.fails(openMessage({ ...m, appId: m.appId + 'x' }, enc, ct, t), tag + ' other app fails');
+      for (const [k, v] of changedMeta(m))
+        r.check(await E2E.openEnvelope(t, { ...m, [k]: v }, envelope) === null, tag + ' changed ' + k + ' fails');
     }
-    r.notes.push(`opened ${opened} C++ HPKE messages, changed bytes throughout ${swept} small ones`);
+    r.check(out.hpke.length === 32 && opened === 32, 'opened 32 C++ envelopes');
+    r.notes.push(`opened ${opened} C++ envelopes, changed bytes throughout ${swept} small ones`);
 
-    for (const [name, kind] of [['chunk', 'log'], ['live', 'live']]) {
-      const s = out[name], m = meta(s.meta);
-      // The exported keys match when the C++ records open below.
-      let key, ctx;
-      try {
-        ctx = await E2E.setupBaseR(unb64u(s.enc), t.kemKey, E2E.infoFor(m.kind));
-        r.check(equal(await ctx.open(E2E.buildAad(m, await E2E.keyId(t)), unb64u(s.ct)), unb64u(s.pt)), name + ' setup plaintext');
-        key = await recordKeyFrom(ctx, E2E.EXPORT[name]);
-      } catch (err) { r.check(false, name + ' setup open: ' + err); continue; } finally { if (ctx) ctx.wipe(); }
-      const op = new E2E.RecordOpener(key, kind);
-      for (const rec of s.records) {
-        const hdr = unb64u(rec.header), ct = unb64u(rec.ct), c = BigInt(rec.counter);
-        const h2 = hdr.slice(); h2[0] ^= 1;
-        await r.fails(E2E.recordOpen(key, kind, c, h2, ct), `${name} record ${c} with a changed header fails`);
-        await r.fails(E2E.recordOpen(key, kind, c + 1n, hdr, ct), `${name} record ${c} under another counter fails`);
-        try {
-          r.check(equal(await op.open(c, hdr, ct), unb64u(rec.pt)), `${name} record ${c} opens`);
-        } catch (err) { r.check(false, `${name} record ${c} open: ${err}`); }
-        await r.fails(op.open(c, hdr, ct), `${name} record ${c} replay refused`);
+    const chunk = out.chunk;
+    const key = await E2E.openKeyRecord(t, meta(chunk.meta), unb64u(chunk.envelope), unb64u(chunk.ek));
+    r.check(!!key, 'C++ chunk key record opens');
+    r.check(chunk.records.length === 4, 'C++ chunk has four epoch records');
+    if (key) {
+      for (const rec of chunk.records) {
+        const h = header(rec.header), ct = unb64u(rec.ct);
+        for (const [k, v] of changedHeader(h))
+          r.check(await E2E.openEpochRecord(key, { ...h, [k]: v }, ct) === null, `chunk record ${h.seq} changed ${k} fails`);
+        const pt = await E2E.openEpochRecord(key, h, ct);
+        try { r.check(pt && equal(pt, unb64u(rec.pt)), `chunk record ${h.seq} opens`); } finally { E2E.wipe(pt); }
+      }
+      for (const rec of chunk.records.slice().reverse()) {
+        const pt = await E2E.openEpochRecord(key, header(rec.header), unb64u(rec.ct));
+        try { r.check(pt && equal(pt, unb64u(rec.pt)), `chunk record ${rec.header.seq} opens in reverse order`); } finally { E2E.wipe(pt); }
       }
     }
 
@@ -1029,38 +1171,31 @@
     const r = R();
     const to = { tenantId: out.cppTenant.tenantId, kem: unb64u(out.cppTenant.kem), sig: unb64u(out.cppTenant.sig) };
     const hpke = [];
-    const kid = await E2E.keyId(to);
-    const message = async (m, pt, ctx) => ({ meta: m, enc: b64u(ctx.enc),
-      ct: b64u(await ctx.ctx.seal(E2E.buildAad(meta(m), kid), pt)), pt: b64u(pt) });
-    let seq = 0;
-    for (const kind of Object.keys(E2E.KIND)) {
-      for (const pt of [new Uint8Array(0), utf8('hello'), utf8('ブラウザから ✓'), randBig(100000)]) {
-        const m = { tenantId: to.tenantId, appId: 'js-' + kind, kind: E2E.KIND[kind], seq: seq++, timeMs: 1766300010000 + seq };
-        const setup = await E2E.setupBaseS(to.kem, E2E.infoFor(kind));
-        try { hpke.push(await message(m, pt, setup)); } finally { setup.ctx.wipe(); }
+    let seq = 0n;
+    for (const kind of Object.values(E2E.KIND)) {
+      const sizes = [H(''), utf8('hello'), randBig(100000)];
+      if (kind <= 5) sizes.push(utf8('ブラウザから ✓'));
+      for (const pt of sizes) {
+        const m = { tenantId: to.tenantId, appId: 'js-' + kind, kind, seq: String(seq++), timeMs: 1766300010000 + Number(seq) };
+        const { envelope } = await E2E.sealEnvelope(to, meta(m), pt);
+        hpke.push({ meta: m, envelope: b64u(envelope), pt: b64u(pt) });
       }
     }
-    const header = (i) => E2E.concat(H('03' + '0500' + '0000000002800168'), Uint8Array.of(i));
-    async function stream(kind, m, pt, label) {
-      const setup = await E2E.setupBaseS(to.kem, E2E.infoFor(kind));
-      try {
-        const msg = await message(m, pt, setup);
-        const s = new E2E.RecordSealer(await recordKeyFrom(setup.ctx, label), kind);
-        const records = [];
-        for (let i = 0; i < 4; i++) {
-          const pt = i === 2 ? randBig(70000) : utf8(`js ${kind} record ${i} / 記録`);
-          const { counter, ct } = await s.seal(header(i), pt);
-          records.push({ counter: Number(counter), header: b64u(header(i)), ct: b64u(ct), pt: b64u(pt) });
-        }
-        return { ...msg, records };
-      } finally { setup.ctx.wipe(); }
+    const m = { tenantId: to.tenantId, appId: 'js-1', kind: E2E.KIND.key, seq: '9007199254740993', timeMs: 1766300020000 };
+    const ek = rand(8), sealed = await E2E.sealEnvelope(to, meta(m), ek, { exportLabel: 'chunk-key' });
+    let key;
+    try { key = await E2E.importRecordKey(sealed.exported); } finally { E2E.wipe(sealed.exported); }
+    const records = [];
+    for (let i = 0; i < 4; i++) {
+      const h = { tenantId: m.tenantId, appId: m.appId, kind: i + 1, seq: String(BigInt(m.seq) + BigInt(i)), atMs: m.timeMs + i, ek: b64u(ek) };
+      const pt = i === 2 ? randBig(70000) : utf8(`js chunk record ${i} / 記録`);
+      const ct = await E2E.sealEpochRecord(key, header(h), pt);
+      records.push({ header: h, ct: b64u(ct), pt: b64u(pt) });
     }
-    const cm = { tenantId: to.tenantId, appId: 'js-1', kind: E2E.KIND.log, seq: 500, timeMs: 1766300020000 };
-    const chunk = await stream('log', cm, utf8('js chunk stream'), E2E.EXPORT.chunk);
-    const lm = { tenantId: to.tenantId, appId: 'js-1', kind: E2E.KIND.live, seq: 2, timeMs: 1766300030000 };
-    const live = await stream('live', lm, utf8('js live stream'), E2E.EXPORT.live);
-    r.check(hpke.length === 32, 'sealed 32 HPKE messages');
-    return done(r, { jsOut: { hpke, chunk, live, rotation: b64u(state.rotation) } });
+    const chunk = { meta: m, ek: b64u(ek), envelope: b64u(sealed.envelope), records };
+    r.check(hpke.length === 32, 'sealed 32 envelopes');
+    r.check(records.length === 4, 'sealed four epoch records');
+    return done(r, { jsOut: { hpke, chunk, rotation: b64u(state.rotation) } });
   }
 
   // kat.json: published vectors of the parts. ML-KEM-768 and ML-DSA-44 on
@@ -1230,6 +1365,43 @@
       r.check(equal(await back.open(aad, x.ct), x.pt), tag + 'published ciphertext opens');
       ctx.wipe(); back.wipe();
     }
+    const tenant = { ...tp, kemKey };
+    r.check(f.envelopes.length === 19, 'suite vectors: 19 envelopes');
+    for (const e of f.envelopes) {
+      const m = meta(e.meta), pt = unb64u(e.pt);
+      r.check(pt.every((v, i) => v === (i * 7 + 3) % 256), 'envelope vector plaintext pattern');
+      const sealed = await E2E.sealEnvelope(tp, m, pt, { eseed: unb64u(e.eseed), exportLabel: 'chunk-key' });
+      const opened = await E2E.openEnvelope(tenant, m, unb64u(e.envelope), { exportLabel: 'chunk-key' });
+      const chunkKey = unb64u(e.chunkKey);
+      try {
+        r.check(equal(sealed.envelope, unb64u(e.envelope)), 'envelope vector bytes');
+        r.check(equal(sealed.exported, chunkKey), 'envelope vector exported chunk-key');
+        r.check(opened && equal(opened.pt, pt) && equal(opened.exported, chunkKey), 'envelope vector opens and exports');
+      } finally {
+        E2E.wipe(sealed.exported, chunkKey);
+        if (opened) E2E.wipe(opened.pt, opened.exported);
+      }
+    }
+    const epochKeys = new Map();
+    r.check(f.keyRecords.length === 2, 'suite vectors: two key records');
+    for (const e of f.keyRecords) {
+      const ek = unb64u(e.ek), key = await E2E.openKeyRecord(tenant, meta(e.meta), unb64u(e.envelope), ek);
+      const raw = unb64u(e.dataKey);
+      let reference;
+      try { reference = await E2E.importRecordKey(raw); } finally { E2E.wipe(raw); }
+      const h = { tenantId: tp.tenantId, appId: e.meta.appId, kind: 'log', seq: 0n, atMs: 0n, ek };
+      r.check(key && equal(await E2E.sealEpochRecord(key, h, new Uint8Array(16)),
+        await E2E.sealEpochRecord(reference, h, new Uint8Array(16))), 'key record vector dataKey');
+      epochKeys.set(e.ek, key);
+    }
+    r.check(f.epochRecords.length === 8, 'suite vectors: eight epoch records');
+    for (const e of f.epochRecords) {
+      const h = header(e.header), key = epochKeys.get(e.header.ek), pt = unb64u(e.pt), ct = unb64u(e.ct);
+      r.check(equal(E2E.recordHeader(h), unb64u(e.headerBytes)), 'epoch vector header bytes');
+      r.check(key && equal(await E2E.sealEpochRecord(key, h, pt), ct), 'epoch vector ciphertext');
+      const opened = key && await E2E.openEpochRecord(key, h, ct);
+      try { r.check(opened && equal(opened, pt), 'epoch vector opens'); } finally { E2E.wipe(opened); }
+    }
     for (const c of f.records) {
       const x = dec(c, 'key', 'header', 'pt', 'ct'), key = await E2E.importRecordKey(x.key);
       r.check(equal(await E2E.recordSeal(key, c.kind, BigInt(c.counter), x.header, x.pt), x.ct), 'record ' + c.counter);
@@ -1271,6 +1443,6 @@
 
   globalThis.T = {
     ua: () => navigator.userAgent, use, runVectors, runKat, runSuiteVectors, bench, makeTenant, importTests, nativeKemProbe, edDiffer, localTests,
-    statementTests, counterTests, userKeyTests, leakTests, openCpp, sealForCpp,
+    statementTests, counterTests, userKeyTests, envelopeTests, leakTests, openCpp, sealForCpp,
   };
 })();

@@ -6,6 +6,9 @@
 //   HPKE (RFC 9180) Base mode: KEM 0x647a, MLKEM768-X25519
 //   (draft-ietf-hpke-pq-05; the same construction as X-Wing), HKDF-SHA256,
 //   AES-256-GCM. Composite signatures ML-DSA-44 + Ed25519 (RFC 10073).
+//   Envelopes are unsigned (format version 2). Opening checks the recipient's
+//   key id before decapsulation. Anyone with the public key can make an
+//   envelope: opened contents are untrusted input, not proof of a sender.
 //
 // Everything classical is WebCrypto. The post-quantum halves are WebCrypto
 // too where the browser has them; elsewhere they come from noble-pqc.js
@@ -37,7 +40,7 @@
     if (e instanceof Unsupported || (e && e.name === 'NotSupportedError')) throw e;
   };
 
-  const AAD_VERSION = 1, RECORD_AAD_VERSION = 1, ROTATION_VERSION = 1;
+  const AAD_VERSION = 2, RECORD_AAD_VERSION = 2, ENVELOPE_VERSION = 2, RECORD_HEADER_VERSION = 2, ROTATION_VERSION = 1;
   const KEM_ID = 0x647a, KDF_ID = 0x0001;
   // The last arc of the composite's OID, 1.3.6.1.5.5.7.6.39 (RFC 10073 6).
   const SIG_ID = 0x0027;
@@ -49,7 +52,7 @@
   const Nh = 32, Nn = 12, Nt = 16;
   const KEY_ID_LEN = 16, PAIRING_HASH_BYTES = 20;
 
-  const KIND = { log: 1, thumb: 2, screenshot: 3, heartbeat: 4, health: 5, event: 6, meta: 7, live: 8 };
+  const KIND = { log: 1, thumb: 2, screenshot: 3, heartbeat: 4, health: 5, event: 6, meta: 7, live: 8, key: 10 };
   // 9 is reserved (see Kind in common/E2E.h): refused, and never another kind.
   const KIND_NAME = Object.fromEntries(Object.entries(KIND).map(([k, v]) => [v, k]));
   const EXPORT = { none: '', chunk: 'chunk-key', live: 'live-key' };
@@ -669,12 +672,92 @@
     if (!KIND_NAME[k]) throw new Error('E2E: unknown kind ' + kind);
     return k;
   }
-  const infoFor = (kind) => utf8('anchorbolt/e2e/v1/' + KIND_NAME[kindByte(kind)]);
+  const infoFor = (kind) => utf8('anchorbolt/e2e/v2/' + KIND_NAME[kindByte(kind)]);
 
   // meta: {tenantId, appId, kind, seq (BigInt or number), timeMs (BigInt or number)}
   function buildAad(meta, keyId) {
     return concat(u8(AAD_VERSION), name16(meta.tenantId), name16(meta.appId), u8(kindByte(meta.kind)),
       beN(meta.seq, 8), i64(meta.timeMs), str16(keyId));
+  }
+
+  // --- unsigned envelopes and epoch records ---
+
+  function encodeEnvelope({ keyId, enc, ct }) {
+    need(keyId, KEY_ID_LEN, 'a key id');
+    need(enc, KEM_ENC, 'enc');
+    return concat(u8(ENVELOPE_VERSION), beN(KEM_ID, 2), beN(KDF_ID, 2), beN(AEAD_AES256GCM, 2),
+      str16(keyId), enc, beN(ct.length, 4), ct);
+  }
+  function decodeEnvelope(bytes) {
+    const r = new Reader(bytes);
+    if (Number(r.be(1)) !== ENVELOPE_VERSION || Number(r.be(2)) !== KEM_ID ||
+        Number(r.be(2)) !== KDF_ID || Number(r.be(2)) !== AEAD_AES256GCM)
+      throw new Error('E2E: unsupported envelope format or suite');
+    const keyId = r.str16();
+    need(keyId, KEY_ID_LEN, 'a key id');
+    const enc = r.bytes(KEM_ENC), len = Number(r.be(4));
+    if (len < Nt) throw new Error('E2E: ciphertext shorter than its tag');
+    const ct = r.bytes(len);
+    r.done();
+    return { keyId, enc, ct };
+  }
+  const envelopeExport = (ctx, label) => {
+    if (label === undefined || label === EXPORT.none) return undefined;
+    if (label !== EXPORT.chunk && label !== EXPORT.live) throw new Error('E2E: unknown export label');
+    return ctx.export(utf8(label), 32);
+  };
+  // The caller owns (and wipes) the returned exported secret.
+  async function sealEnvelope(to, meta, pt, { exportLabel, eseed } = {}) {
+    if (meta.tenantId !== to.tenantId) throw new Error('E2E: another tenant');
+    if (pt.length > 0xffffffff - Nt) throw new Error('E2E: plaintext too long');
+    const kid = await keyId(to), aad = buildAad(meta, kid), info = infoFor(meta.kind);
+    let ctx, exported;
+    try {
+      const setup = await setupBaseS(to.kem, info, eseed);
+      ctx = setup.ctx;
+      const ct = await ctx.seal(aad, pt);
+      exported = await envelopeExport(ctx, exportLabel);
+      return { envelope: encodeEnvelope({ keyId: kid, enc: setup.enc, ct }), exported };
+    } catch (err) { wipe(exported); throw err; } finally { if (ctx) ctx.wipe(); }
+  }
+  async function openEnvelope(me, meta, envelope, { exportLabel } = {}) {
+    let ctx, pt, exported;
+    try {
+      const e = decodeEnvelope(envelope);
+      if (!equal(e.keyId, await keyId(me))) return null;
+      if (meta.tenantId !== me.tenantId) return null;
+      const aad = buildAad(meta, e.keyId), info = infoFor(meta.kind);
+      ctx = await setupBaseR(e.enc, me.kemKey, info);
+      pt = await ctx.open(aad, e.ct);
+      exported = await envelopeExport(ctx, exportLabel);
+      return { pt, exported };
+    } catch (err) { wipe(pt, exported); raiseUnsupported(err); return null; } finally { if (ctx) ctx.wipe(); }
+  }
+  async function openKeyRecord(me, meta, envelope, ek) {
+    let opened;
+    try {
+      if (kindByte(meta.kind) !== KIND.key) return null;
+      need(ek, 8, 'an epoch id');
+      opened = await openEnvelope(me, meta, envelope, { exportLabel: EXPORT.chunk });
+      if (!opened || !equal(opened.pt, ek)) return null;
+      return await importRecordKey(opened.exported);
+    } catch (err) { raiseUnsupported(err); return null; } finally {
+      if (opened) wipe(opened.pt, opened.exported);
+    }
+  }
+  function recordHeader(h) {
+    const kind = kindByte(h.kind);
+    if (kind === KIND.key) throw new Error('E2E: key records are envelopes');
+    need(h.ek, 8, 'an epoch id');
+    return concat(u8(RECORD_HEADER_VERSION), name16(h.tenantId), name16(h.appId), u8(kind),
+      beN(h.seq, 8), i64(h.atMs), h.ek);
+  }
+  async function sealEpochRecord(key, h, pt) {
+    return recordSeal(key, h.kind, h.seq, recordHeader(h), pt);
+  }
+  async function openEpochRecord(key, h, ct) {
+    try { return await recordOpen(key, h.kind, h.seq, recordHeader(h), ct); }
+    catch (err) { raiseUnsupported(err); return null; }
   }
 
   // Both public keys, each behind its suite number. A key of another suite
@@ -925,7 +1008,8 @@
   }
 
   const api = {
-    AAD_VERSION, RECORD_AAD_VERSION, ROTATION_VERSION, KIND, KIND_NAME, EXPORT, KEM_ID, SIG_ID, AEAD_AES128GCM, AEAD_AES256GCM,
+    AAD_VERSION, RECORD_AAD_VERSION, ENVELOPE_VERSION, RECORD_HEADER_VERSION, ROTATION_VERSION,
+    KIND, KIND_NAME, EXPORT, KEM_ID, SIG_ID, AEAD_AES128GCM, AEAD_AES256GCM,
     // bytes and encodings
     concat, utf8, equal, wipe, b64u, unb64u, base32, hex, sha256,
     // keys
@@ -934,6 +1018,8 @@
     setupBaseS, setupBaseR, keySchedule,
     // formats
     infoFor, buildAad,
+    encodeEnvelope, decodeEnvelope, sealEnvelope, openEnvelope, openKeyRecord,
+    recordHeader, sealEpochRecord, openEpochRecord,
     tenantKeyHash, keyId, pairingCode,
     recordAad, recordNonce, recordSeal, recordOpen, importRecordKey, RecordSealer, RecordOpener,
     signRotation, verifyRotation, decodeRotation, rotationSigInput,

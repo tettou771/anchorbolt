@@ -46,8 +46,8 @@
 //   a replay.
 //
 // AAD (built by both ends from the plaintext record metadata, never sent
-// as such), used with HPKE info "anchorbolt/e2e/v1/" + kindName(kind):
-//   u8     ver          1
+// as such), used with HPKE info "anchorbolt/e2e/v2/" + kindName(kind):
+//   u8     ver          2
 //   str16  tenant_id
 //   str16  app_id
 //   u8     kind         Kind below
@@ -55,17 +55,33 @@
 //   i64    time_ms      Unix ms
 //   str16  key_id       the tenant key's id (16 bytes, see keyId)
 //
-// Envelope format version 1 was used by an earlier signed form. No future
-// envelope format reuses version 1.
+// Unsigned envelope (format version 2), HPKE Base mode, one seal at seq 0:
+//   u8 ver(2) | u16 kem_id | u16 kdf_id | u16 aead_id | str16 key_id
+//   | 1120 enc | u32 ct_len | ct (including the 16-byte GCM tag).
+// Size = plaintext + 1165. Opening checks key_id before decapsulation.
+// Envelope format version 1 was used by an earlier signed form and is refused.
+// Envelopes and records carry no signature: anyone with the tenant's public
+// key can make one. Opening proves only that it was made for this key and
+// this metadata, not who made it.
 //
 // Records under an exported key (log / heartbeat chunks, live frames): the
 // key is 32 bytes, exported from an HPKE context ("chunk-key" or "live-key").
 // Each record is AES-256-GCM with
 //   nonce = 4 zero bytes | u64 counter
-//   AAD   = u8 ver(1) | u8 kind | u64 counter | str16 header
-// where header is the record's plaintext header (for live: step, width,
-// crop, window size, as sent). A new connection uses a new HPKE context
-// and exports a new key: a counter never restarts under the same key.
+//   AAD   = u8 ver(2) | u8 kind | u64 counter | str16 header
+// where header is the record's plaintext header. A fresh HPKE context
+// exports a fresh key: a counter never restarts under the same key.
+//
+// A key record (kind 10) is an envelope whose plaintext is an 8-byte epoch
+// id (ek); its exported "chunk-key" is that epoch's data key. Opening checks
+// the plaintext against the expected ek. Kind 9 is reserved and refused.
+// Epoch record header (version 2):
+//   u8 ver(2) | str16 tenant_id | str16 app_id | u8 kind | u64 seq
+//   | i64 at_ms (sender's Unix ms) | 8 ek.
+// Epoch records use counter = seq across all kinds, excluding kind key.
+// EpochSealer takes caller-supplied seqs once per data key. A repeated or
+// decreasing seq starts a new epoch and returns its key record alongside
+// the first encrypted record. Excessive epoch changes fail it permanently.
 //
 // Tenant key hash (key_id and the pairing code):
 //   SHA-256("anchorbolt/tenant-key/v1" | str16 tenant_id | keys)
@@ -93,6 +109,8 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -113,8 +131,10 @@ using KemEnc = std::array<uint8_t, kKemEncLen>;
 using SigPublic = std::array<uint8_t, kSigPublicLen>;
 using Signature = std::array<uint8_t, kSignatureLen>;
 
-constexpr uint8_t kAadVersion = 1;          // the AAD of buildAad()
-constexpr uint8_t kRecordAadVersion = 1;    // the AAD of recordAad()
+constexpr uint8_t kAadVersion = 2;          // the AAD of buildAad()
+constexpr uint8_t kRecordAadVersion = 2;    // the AAD of recordAad()
+constexpr uint8_t kEnvelopeVersion = 2;     // the unsigned envelope
+constexpr uint8_t kRecordHeaderVersion = 2; // the record header of an epoch record
 constexpr uint8_t kRotationVersion = 1;     // the rotation statement
 constexpr uint16_t kKemMlkem768X25519 = 0x647a;
 constexpr uint16_t kSigMldsa44Ed25519 = 0x0027;
@@ -252,11 +272,12 @@ enum class Kind : uint8_t {
     Meta = 7,        // app name and descriptions
     Live = 8,        // live stream
     // 9 is reserved: never used by any format; refused everywhere.
+    Key = 10,        // an epoch's data key
 };
 // "log", "thumb", ... ; nullptr for a value outside the enum.
 const char* kindName(Kind k);
 std::optional<Kind> kindFromByte(uint8_t b);
-// "anchorbolt/e2e/v1/" + kindName(k)
+// "anchorbolt/e2e/v2/" + kindName(k)
 Bytes infoFor(Kind k);
 
 // The plaintext metadata a record travels with.
@@ -335,6 +356,77 @@ std::optional<Secret32> userKeyFromText(const std::string& text);
 enum class Export { None, ChunkKey, LiveKey };
 const char* exportLabel(Export e);   // "chunk-key" / "live-key"
 
+struct Envelope {
+    uint8_t ver = kEnvelopeVersion;
+    uint16_t kemId = kKemMlkem768X25519, kdfId = kKdfHkdfSha256, aeadId = kAeadAes256Gcm;
+    Bytes keyId;     // 16 bytes
+    KemEnc enc{};
+    Bytes ct;
+};
+// Empty when key_id is not 16 bytes or ct is over 2^32-1.
+Bytes encodeEnvelope(const Envelope& e);
+// Strict: version 2, the one suite, 16-byte key_id, ct >= 16, no trailing bytes.
+std::optional<Envelope> decodeEnvelope(const Bytes& b);
+// m.tenantId must match to.tenantId, and m.kind must be known. eseed is fixed
+// encapsulation randomness for vectors, as in kemEncap(). Empty on failure.
+// exp != None also exports exportLabel(exp); *exported is set only on success.
+Bytes sealEnvelope(const TenantPublic& to, const Meta& m, const Bytes& pt, Export exp = Export::None,
+                   Secret32* exported = nullptr, const Bytes* eseed = nullptr);
+// Decode and check the suite, then compare key_id in constant time before
+// any decapsulation, then check tenantId and open with the metadata as AAD.
+// nullopt on failure; *exported is set only on success.
+std::optional<Bytes> openEnvelope(const TenantSecret& me, const Meta& m, const Bytes& envelope,
+                                  Export exp = Export::None, Secret32* exported = nullptr);
+
+using EpochId = std::array<uint8_t, 8>;
+// Requires kind Key and an opened plaintext of exactly 8 bytes, equal to ek
+// in constant time. Returns the envelope's exported chunk-key.
+std::optional<Secret32> openKeyRecord(const TenantSecret& me, const Meta& m, const Bytes& envelope,
+                                     const EpochId& ek);
+
+struct RecordHeader {
+    std::string tenantId, appId;
+    Kind kind = Kind::Log;
+    uint64_t seq = 0;
+    int64_t atMs = 0;
+    EpochId ek{};
+};
+// Empty for a bad name, an unknown kind, or Kind::Key (key records are envelopes).
+Bytes recordHeader(const RecordHeader& h);
+// Stateless: counter = h.seq, kind = h.kind, header = recordHeader(h).
+// Any order, any number of times; seq UINT64_MAX is refused.
+std::optional<Bytes> sealEpochRecord(const Secret32& dataKey, const RecordHeader& h, const Bytes& pt);
+std::optional<Bytes> openEpochRecord(const Secret32& dataKey, const RecordHeader& h, const Bytes& ct);
+
+// One sequence (one spool), one data key across kinds. A seq is taken before
+// encryption, even if it then fails. First call, no key, or seq <= last starts
+// a random epoch, wiping the old key. More than maxEpochs within windowMs,
+// or RNG / HPKE setup failure, permanently fails the sealer. Invalid kinds
+// and unbuildable headers take no seq. Invalid constructor names, an
+// oversized record header, maxEpochs == 0 or windowMs <= 0 fail it.
+// Thread-safe: one lock around seal(). Not copyable.
+class EpochSealer {
+public:
+    struct KeyRecord { EpochId ek{}; Meta meta; Bytes envelope; };
+    struct Sealed { EpochId ek{}; Bytes ct; std::optional<KeyRecord> keyRecord; };
+    EpochSealer(const TenantPublic& pin, std::string appId, unsigned maxEpochs, int64_t windowMs,
+                std::function<int64_t()> nowMs = {});   // empty: steady clock in ms
+    std::optional<Sealed> seal(Kind kind, uint64_t seq, int64_t atMs, const Bytes& pt);
+    bool failed() const;
+private:
+    mutable std::mutex m_;
+    TenantPublic pin_;
+    std::string appId_;
+    unsigned maxEpochs_;
+    int64_t windowMs_;
+    std::function<int64_t()> nowMs_;
+    std::deque<int64_t> starts_;
+    Secret32 key_;
+    EpochId ek_{};
+    uint64_t last_ = 0;
+    bool haveKey_ = false, failed_ = false;
+};
+
 // --- records under an exported key ---
 
 Bytes recordAad(Kind kind, uint64_t counter, const Bytes& header);
@@ -347,6 +439,8 @@ std::optional<Bytes> recordOpen(const Secret32& key, Kind kind, uint64_t counter
 // Sender side: counters 0, 1, 2, ... never reused. seal() may be called from
 // several threads. A call that fails has used its counter up, so a receiver
 // may see a gap. Not copyable: a copy would use the same counters again.
+// Counters per kind from 0; not for the data key of an epoch (use EpochSealer:
+// one key across kinds needs counter = seq).
 class RecordSealer {
 public:
     RecordSealer(const Secret32& key, Kind kind) : key_(key), kind_(kind) {}
@@ -362,6 +456,8 @@ private:
 // Receiver side: each counter must be above the last one accepted (a replay
 // or a reordering is refused). Of several threads that open the same record,
 // one gets it. A record that does not authenticate changes nothing.
+// Counters per kind from 0; not for the data key of an epoch (use EpochSealer:
+// one key across kinds needs counter = seq).
 class RecordOpener {
 public:
     RecordOpener(const Secret32& key, Kind kind) : key_(key), kind_(kind) {}

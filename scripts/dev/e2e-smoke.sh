@@ -18,9 +18,10 @@
 #      Ed25519 points. Records sealed and opened by several threads.
 #   b. the SHA-256 of server/dashboard/noble-pqc.js
 #   c. headless Chrome with server/dashboard/e2e.js: the same files, HKDF,
-#      user key derivation from s and its abk1- text, then HPKE
-#      messages and records sealed and opened both ways between C++ and the
-#      browser, with a rotation statement signed on each side and verified
+#      user key derivation from s and its abk1- text, then unsigned envelopes
+#      (format version 2), key records and epoch records sealed and opened both
+#      ways between C++ and the browser, with the key_id-before-decapsulation
+#      check and a rotation statement signed on each side and verified
 #      on the other. Each side also derives the other side's tenant keys
 #      from its user key. Twice: with the browser's own ML-KEM / ML-DSA (skipped
 #      when it has none) and with noble-pqc.js.

@@ -135,6 +135,7 @@ try {
     report(`js ${mode} user key`, await ev('T.userKeyTests()'));
     fs.writeFileSync(w + '/tenant.json', JSON.stringify(await ev('T.makeTenant()')));
     report(`js ${mode} local`, await ev('T.localTests()'));
+    report(`js ${mode} envelopes`, await ev('T.envelopeTests()'));
     report(`js ${mode} statements`, await ev('T.statementTests()'));
     report(`js ${mode} counters`, await ev('T.counterTests()'));
 
