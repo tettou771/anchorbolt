@@ -81,7 +81,7 @@ bool optionalString(const Json& j, const char* key, size_t cap, bool identifier,
     if (s.empty() || s.size() > cap) return false;
     for (unsigned char ch : s)
         if (identifier ? !idCharacter(ch) : (ch < 0x20 || ch == 0x7f)) return false;
-    out = move(s);
+    out = std::move(s);
     return true;
 }
 

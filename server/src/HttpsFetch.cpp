@@ -426,15 +426,15 @@ struct Gate::State {
 };
 
 Gate::Gate(int max) : state_(make_shared<State>(max)) {}
-Gate::Slot::Slot(shared_ptr<State> state) : state_(move(state)) {}
+Gate::Slot::Slot(shared_ptr<State> state) : state_(std::move(state)) {}
 Gate::Slot::~Slot() {
     if (state_) state_->used.fetch_sub(1, memory_order_relaxed);
 }
-Gate::Slot::Slot(Slot&& other) noexcept : state_(move(other.state_)) {}
+Gate::Slot::Slot(Slot&& other) noexcept : state_(std::move(other.state_)) {}
 Gate::Slot& Gate::Slot::operator=(Slot&& other) noexcept {
     if (this != &other) {
         if (state_) state_->used.fetch_sub(1, memory_order_relaxed);
-        state_ = move(other.state_);
+        state_ = std::move(other.state_);
     }
     return *this;
 }
@@ -529,9 +529,9 @@ int cmdSelftest(const vector<string>& args) {
         first = Gate::Slot();
         third = gate.tryEnter();
         check(third && gate.inUse() == 2, "gate release and reacquire");
-        Gate::Slot moved(move(third));
+        Gate::Slot moved(std::move(third));
         check(moved && !third && gate.inUse() == 2, "gate move construction");
-        moved = move(second);
+        moved = std::move(second);
         check(moved && !second && gate.inUse() == 1, "gate move assignment releases slot");
     }
     check(gate.inUse() == 0, "gate scope release");

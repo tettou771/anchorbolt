@@ -115,7 +115,7 @@ bool validateClaims(const Json& header, const Json& payload, const Config& confi
     if (payload.contains("auth_time") &&
         (!jwtclaims::integerClaim(payload, "auth_time", authTime) || authTime <= 0 ||
          (now <= INT64_MAX - 60 && authTime > now + 60))) return fail(reason, "bad auth_time");
-    out = {config.issuer, move(sub), nullopt};
+    out = {config.issuer, std::move(sub), nullopt};
     if (payload.contains("auth_time")) out.authTime = authTime;
     reason.clear();
     return true;
@@ -253,7 +253,7 @@ bool validateOptions(Config& config, const optional<string>& secretFile, bool an
         }
 #endif
     }
-    config.clientSecret = move(secret);
+    config.clientSecret = std::move(secret);
     enabled = true;
     return true;
 }
@@ -294,7 +294,7 @@ bool decodeCookie(const string& cookie, array<uint8_t, 32>& r, string& path) {
     string local(decodedPath->begin(), decodedPath->end());
     if (!safeReturnPath(local)) return false;
     copy(random->begin(), random->end(), r.begin());
-    path = move(local);
+    path = std::move(local);
     return true;
 }
 
@@ -325,7 +325,7 @@ bool validateDiscovery(const string& body, const Config& config, Discovery& out,
         d.basicAuth = contains(j, "token_endpoint_auth_methods_supported", "client_secret_basic");
         d.postAuth = contains(j, "token_endpoint_auth_methods_supported", "client_secret_post");
     }
-    out = move(d);
+    out = std::move(d);
     reason.clear();
     return true;
 }
@@ -371,7 +371,7 @@ bool validateIdToken(const string& idToken, const Config& config, const string& 
     return validateClaims(header, payload, config, expectedNonce, now, out, reason);
 }
 
-Client::Client(Config config) : config_(move(config)) { policy_.caFile = config_.caFile; }
+Client::Client(Config config) : config_(std::move(config)) { policy_.caFile = config_.caFile; }
 Client::~Client() { if (probe_.joinable()) probe_.join(); }
 
 bool Client::discovery(Discovery& out, string& reason) {
@@ -404,7 +404,7 @@ bool Client::discovery(Discovery& out, string& reason) {
     fetching_ = false;
     now = chrono::steady_clock::now();
     if (ok) {
-        cachedDiscovery_ = move(fetched);
+        cachedDiscovery_ = std::move(fetched);
         cached_ = true;
         expires_ = now + chrono::hours(1);
         retry_ = {};
@@ -832,7 +832,7 @@ int cmdSelftest(const vector<string>& args) {
         auto stamp = chrono::steady_clock::now().time_since_epoch().count();
         for (int attempt = 0; attempt < 100; ++attempt) {
             auto dir = filesystem::temp_directory_path() / ("oidc-selftest-" + to_string(stamp) + '-' + to_string(attempt));
-            if (filesystem::create_directory(dir)) { temp.path = move(dir); break; }
+            if (filesystem::create_directory(dir)) { temp.path = std::move(dir); break; }
         }
         if (temp.path.empty()) throw runtime_error("temp directory");
         string dataDir = temp.path.string();
