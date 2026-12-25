@@ -82,7 +82,7 @@ using namespace std;
 using namespace tc;
 namespace fs = std::filesystem;
 
-namespace {
+namespace serveimpl {
 
 // HTTP worker threads: a fixed default sized for a small box instead of
 // httplib's hardware_concurrency()-based one. Under load the pool grows to
@@ -3885,7 +3885,9 @@ bool acceptsConnections(const string& host, int port) {
     return up;
 }
 
-} // namespace
+} // namespace serveimpl
+
+using namespace serveimpl;
 
 int cmdRelaySelftest(const vector<string>& args) {
     if (!args.empty()) {
