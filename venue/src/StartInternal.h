@@ -190,12 +190,38 @@ constexpr chrono::milliseconds kStopWaitEndSession{4000};
 // the app with it).
 constexpr int kSessionEndCloseMs = 2000;
 
-// Defined in Start.cpp.
+// Defined in Start.cpp (in this order there).
+extern atomic<bool> g_stop;
+extern atomic<int64_t> g_appFrameNs;
 extern atomic<bool> g_restartRequested;
 extern atomic<bool> g_updateRunning;
+extern atomic<bool> g_rebootRequested;
+extern atomic<bool> g_rebootPending;
+extern mutex g_rebootMutex;
+extern string g_rebootCmdId;
+extern string g_rebootBy;
 extern atomic<bool> g_updateVerify;
+extern atomic<uint64_t> g_appLaunch;
+extern atomic<int> g_appWinW, g_appWinH;
+extern atomic<int> g_appFps;
+extern atomic<uint64_t> g_appUp;
+extern atomic<int> g_stopReason;
+extern atomic<bool> g_sessionEnd;
+extern atomic<bool> g_sessionEndCancelled;
+extern atomic<int64_t> g_stopAskedNs;
+extern StopGate& g_stopGate;
+extern atomic<bool> g_rdWanted;
+extern mutex g_appMcpTokenMutex;
+extern string g_appMcpToken;
+extern atomic<bool> g_appMcp401Logged;
 extern atomic<bool> g_mismatchSaid;
 extern string g_updateFailedAt;
+extern atomic<int> g_outputReaders;
+#ifdef _WIN32
+extern atomic<bool> g_sessionWindowQuitting;
+#else
+extern mode_t g_inheritedUmask;
+#endif
 
 // StartUtil.cpp
 const array<signed char, 256>& b64Table();
