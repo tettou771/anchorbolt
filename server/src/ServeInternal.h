@@ -3,6 +3,7 @@
 // Types, constants and shared state of `anchorbolt-server serve`, for the
 // files that make up serve. The globals are defined in Serve.cpp.
 
+#include "DashboardFiles.h"
 #include "HttpAuth.h"
 #include "MessageLimit.h"
 #include "Oidc.h"
@@ -712,5 +713,53 @@ struct AgentChannel {
 };
 
 extern AgentChannel g_agents;
+
+// Defined in Serve.cpp, used by the routes.
+void markWatched(const string& id);
+shared_ptr<LogIngest> logIngestFor(const string& id);
+fs::path appContentDir(const fs::path& dataDir, const string& id);
+vector<fs::path> dailyFiles(const fs::path& dataDir, const string& app, const string& prefix);
+fs::path sinksPath(const fs::path& dataDir);
+int loadServeSinks(const fs::path& dataDir);
+void loadLogPos(const fs::path& appDir, const string& id, LogIngest& ing);
+void preloadAppLogs(const fs::path& dataDir, const string& id, AppState& st);
+int64_t nowUnixMs();
+string localStampMs(int64_t ms, const char* fmt);
+string dumpSafeRow(const Json& j);
+IngestReply ingestRecords(const fs::path& dataDir, const string& id, const string& spool,
+                          uint64_t from, int64_t sentAtMs, vector<InRecord>& recs);
+void flushAppRegistry(const fs::path& dataDir);
+Json allowedGroupsJson();
+string cleanDescription(const string& in, string& out);
+hours::State appHours(const string& id, const Json& all, chrono::system_clock::time_point now);
+fs::path tenantPath(const fs::path& dataDir);
+Json loadTenant(const fs::path& dataDir);
+Json dashboardCommandReply(const Json& r);
+void serveMessageSummary(const fs::path& dataDir, const string& id, const msglimit::Summary& sum);
+bool opSeesApp(const optional<token::Operator>& op, const string& dataDir,
+               const string& appId);
+string fmtTimePoint(chrono::system_clock::time_point t, const char* fmt);
+string dumpSafeS(const Json& j);
+Json mcpError(const string& msg);
+extern const char* const kNoScreenshotsMsg;
+bool sendsNoImages(const AppState& st);
+bool appSendsNoImages(const string& id);
+bool decideApproval(const fs::path& dataDir, const string& id, bool approve,
+                    const string& by, string* err);
+Json approvalJson(const string& id, const Approval& a);
+Json approvalJsonForDecider(const string& id, const Approval& a);
+Json fleetToolsList();
+bool fleetToolKnown(const string& name);
+string fleetInstructions();
+Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args,
+                   int rank, const optional<token::Operator>& op);
+const dashboard::File* dashboardPage(const string& name);
+const dashboard::File* dashboardAsset(const string& path);
+void replyDashboardFile(httplib::Response& res, const dashboard::File& f);
+
+// The routes (ServeRoutes.cpp).
+void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
+                 const ServeOptions& opt, const fs::path& dataDir,
+                 shared_ptr<oidc::Client> oidcClient = {});
 
 } // namespace serveimpl
