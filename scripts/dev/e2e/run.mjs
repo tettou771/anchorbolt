@@ -140,6 +140,7 @@ try {
     report(`js ${mode} envelopes`, await ev('T.envelopeTests()'));
     report(`js ${mode} statements`, await ev('T.statementTests()'));
     report(`js ${mode} off`, await ev('T.offTests()'));
+    report(`js ${mode} interfaces`, await ev('T.interfaceTests()'));
     report(`js ${mode} counters`, await ev('T.counterTests()'));
 
     // 3. C++ seals to the browser's tenant; the browser opens.

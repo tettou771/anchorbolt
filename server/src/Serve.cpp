@@ -63,6 +63,8 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <sys/select.h>
+#include <sys/resource.h>
+#include <limits.h>
 #include <sys/stat.h>
 #endif
 
@@ -84,6 +86,56 @@ using namespace tc;
 namespace fs = std::filesystem;
 
 namespace serveimpl {
+FileLimitPlan fileLimitPlan(int threads, uint64_t soft, uint64_t hard) {
+    size_t workers = (size_t)threads * kThreadGrowth + kMaxLiveStreams;
+    size_t queued = kQueuedPerWorker * workers;
+    uint64_t need = workers + queued + kFileMargin;
+    uint64_t ceiling = hard;
+#ifdef __APPLE__
+    // macOS rejects a soft limit above OPEN_MAX, even with an unlimited hard limit.
+    ceiling = min(ceiling, (uint64_t)OPEN_MAX);
+#endif
+    uint64_t next = max(soft, min(need, ceiling));
+    size_t available = next > workers + kFileMargin
+                     ? (size_t)min<uint64_t>(queued, next - workers - kFileMargin) : 0;
+    size_t used = max(kMinQueued, available);
+    return {next, used, used < queued, next < workers + used + kFileMargin};
+}
+
+static size_t configureFileLimit(int threads) {
+#ifdef _WIN32
+    // Windows sockets do not count against the CRT descriptor limit.
+    (void)threads;
+    return 0;
+#else
+    rlimit limit{};
+    if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
+        logWarning("anchorbolt") << "cannot read RLIMIT_NOFILE: " << strerror(errno)
+            << "; using the default HTTP queue; raise with ulimit -n / systemd LimitNOFILE=";
+        return 0;
+    }
+    auto value = [](rlim_t n) { return n == RLIM_INFINITY ? UINT64_MAX : (uint64_t)n; };
+    uint64_t old = value(limit.rlim_cur);
+    auto plan = fileLimitPlan(threads, old, value(limit.rlim_max));
+    string failure;
+    if (plan.soft > old) {
+        limit.rlim_cur = (rlim_t)plan.soft;
+        if (setrlimit(RLIMIT_NOFILE, &limit) != 0) {
+            failure = string("; setrlimit failed: ") + strerror(errno);
+            plan = fileLimitPlan(threads, old, old);
+        }
+    }
+    auto shown = [](uint64_t n) { return n == UINT64_MAX ? string("unlimited") : to_string(n); };
+    string message = "RLIMIT_NOFILE soft " + shown(old) + " -> " + shown(plan.soft) +
+        ", HTTP queue " + to_string(plan.queued) + (plan.shrunk ? " (shrunk)" : "") +
+        (plan.insufficient ? "; workers, minimum queue and file margin do not fit" : "") + failure +
+        "; raise with ulimit -n / systemd LimitNOFILE=";
+    if (plan.shrunk || plan.insufficient || !failure.empty()) logWarning("anchorbolt") << message;
+    else if (plan.soft > old) logNotice("anchorbolt") << message;  // quiet when nothing changed
+    return plan.queued;
+#endif
+}
+
 atomic<int> g_liveStreams{0};
 // Notified (with g_appsMutex) when a live frame arrives; streams wait on it.
 condition_variable g_liveCv;
@@ -462,6 +514,7 @@ int cmdServe(const vector<string>& args) {
     httpauth::RouteRecorder routes(svr);
     shared_ptr<oidc::Client> oidcClient;
     if (opt.oidcEnabled) oidcClient = make_shared<oidc::Client>(opt.oidcConfig);
+    opt.httpQueueSize = configureFileLimit(opt.threads);
     mountRoutes(svr, routes, opt, dataDir, oidcClient);
     auto problems = httpauth::routeProblems(routes.seen());
     if (!problems.empty()) {

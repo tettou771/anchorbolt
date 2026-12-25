@@ -49,7 +49,20 @@ using namespace tc;
 // take the workers other requests had; the extra threads exit once idle.
 constexpr int kDefaultThreads = 8;
 constexpr int kThreadGrowth = 4;
+constexpr int kMaxLiveStreams = 32;
+constexpr size_t kFileMargin = 128;  // Listener, logs, registries and concurrent record/file writes.
+constexpr size_t kMinQueued = 16;
+constexpr int kQueuedPerWorker = 2;  // Absorb short bursts without an unbounded socket backlog.
+constexpr size_t kMaxPayloadBytes = 16 * 1024 * 1024;
 constexpr int kMaxThreads = 256;
+
+struct FileLimitPlan {
+    uint64_t soft;
+    size_t queued;
+    bool shrunk, insufficient;
+};
+// UINT64_MAX represents an unlimited soft/hard descriptor limit.
+FileLimitPlan fileLimitPlan(int threads, uint64_t soft, uint64_t hard);
 
 struct ServeOptions {
     int    port     = 54722;  // "truss" typed on the QWERTY number row
@@ -70,6 +83,7 @@ struct ServeOptions {
     bool publicUrlOption = false;
     optional<string> allowCommands;  // --allow-commands: command groups sent to
                                      // venues (unset = all of them)
+    size_t httpQueueSize = 0;  // Resolved at startup from RLIMIT_NOFILE; zero uses the default.
     int    threads = kDefaultThreads;  // HTTP worker threads kept running
     int    liveMaxWidth = control::kLiveDefaultMaxWidth;  // live view frame width cap (px)
     bool   liveMaxWidthSet = false;  // ...given with --live-max-width (detail keeps it)
@@ -761,7 +775,8 @@ void replyDashboardFile(httplib::Response& res, const dashboard::File& f);
 // The routes (ServeRoutes.cpp).
 void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                  const ServeOptions& opt, const fs::path& dataDir,
-                 shared_ptr<oidc::Client> oidcClient = {});
+                 shared_ptr<oidc::Client> oidcClient = {},
+                 const atomic<bool>* precheck = nullptr);
 
 
 // Defined in ServeNotify.cpp.

@@ -180,7 +180,7 @@ check "replacement session works" is "$CODE" 200
 
 # Code login also ends an old plain-named session.
 req -H "Cookie: __Host-abtoken=$S3" -H 'Content-Type: application/json' \
-    -d '{}' "$URL/api/my/login-code"
+    -X POST "$URL/api/my/login-code"
 check "login code minted" is "$CODE" 200
 LOGIN_CODE=$(jq -r '.code // ""' "$T/body" 2>/dev/null)
 req -H "Cookie: abtoken=$S3" -H 'Content-Type: application/json' \

@@ -349,6 +349,7 @@ jobs:
           - real-app
           - records
           - remote-desktop
+          - request-limits
           - scheduled-hours
           - send-message
           - shutdown
@@ -417,7 +418,7 @@ jobs:
           server="$PWD/server/bin/anchorbolt-server"
           s=scripts/dev/${{ matrix.smoke }}-smoke.sh
           case ${{ matrix.smoke }} in
-            auth|dashboard|oauth|oidc) args=("$server") ;;
+            auth|dashboard|oauth|oidc|request-limits) args=("$server") ;;
             real-app)
               export PROBEAPP="$PWD/scripts/dev/apps/probeapp/bin/probeapp"
               export MULTIWINAPP="$PWD/scripts/dev/apps/multiwinapp/bin/multiwinapp"
@@ -487,7 +488,7 @@ jobs:
           path: outcome
       - name: All smokes passed
         env:
-          EXPECTED: 23
+          EXPECTED: 24
         run: |
           cat outcome/*.txt | sort
           n=$(cat outcome/*.txt | wc -l)
