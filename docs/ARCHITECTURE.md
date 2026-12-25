@@ -1185,11 +1185,14 @@ the command channel), e.g. `--bind 127.0.0.1` behind a reverse proxy. The token 
 so revoking an operator locks them out on their next poll, no session table to
 invalidate. `token renew` replaces the token of an operator and nothing else.
 `token operator new` with a name that exists (or the same on the settings page)
-replaces the operator: the old token ends, and so do the AI clients they had
-connected, so it is the one to use when a login has leaked. Every change of the
-file, by serve or by a command beside it, is made under `operators.lock` in the
-data directory; when that is held for longer than 1.5 seconds, the change is
-refused and nothing is written.
+replaces the operator: the old token, sessions, login codes and connected AI
+clients end, so it is the one to use when a login has leaked. Changes to `operators.json`, `sessions.json` and `codes.json`, by
+serve or a command beside it, use their locks in the data directory:
+`operators.lock`, `sessions.lock`, `codes.lock`, taken in that order. A binding
+change or removal and the end of that operator's sessions and login codes are
+one step. `shares.json` and the app roster use
+`shares.lock` and `apps.lock`, each held alone. When a lock is held for longer
+than 1.5 seconds, the change is refused and nothing is written.
 
 The cookies are `abtoken` (login session) and `abshare` (share link). With an
 `https` `--public-url`, they are `__Host-abtoken` / `__Host-abshare`; plain names

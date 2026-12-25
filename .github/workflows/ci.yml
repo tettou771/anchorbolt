@@ -150,6 +150,8 @@ jobs:
           "$server" relay-selftest
           # Login cookies, HTTP route tags, and operator/OAuth identifier repair.
           "$server" auth-selftest
+          # Token registry locking and single-use codes.
+          "$server" token-selftest
           # Notification retries and queue overflow summaries (no network).
           "$server" sink-selftest
           # The server CLI on a scratch data dir.
@@ -594,6 +596,8 @@ jobs:
           "$server" relay-selftest
           # Login cookies, HTTP route tags, and operator/OAuth identifier repair.
           "$server" auth-selftest
+          # Token registry locking and single-use codes.
+          "$server" token-selftest
           # Notification retries and queue overflow summaries (no network).
           "$server" sink-selftest
           # The server CLI on a scratch data dir.

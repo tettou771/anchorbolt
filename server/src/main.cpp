@@ -246,6 +246,8 @@ int main(int argc, char* argv[]) {
         if (cmd == "relay-selftest") return cmdRelaySelftest(rest);
         // Not in the help: exact cookies, cookie attributes and HTTP route tags.
         if (cmd == "auth-selftest") return httpauth::cmdSelftest(rest);
+        // Not in the help: token registry locking and single-use codes.
+        if (cmd == "token-selftest") return token::cmdSelftest(rest);
         // Not in the help either: notification retries and queue overflow summaries.
         if (cmd == "sink-selftest") return sink::cmdSelftest(rest);
         int rc = cli::rejectOtherBinary(true, cmd);
