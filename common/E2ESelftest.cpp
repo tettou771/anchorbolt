@@ -3,7 +3,6 @@
 //
 //   anchorbolt e2e-selftest [--vectors <file.json>]... [--bench]
 //   anchorbolt e2e-selftest make-vectors <e2e-vectors.json>
-//   anchorbolt e2e-selftest venue-key <file>
 //   anchorbolt e2e-selftest cross-seal <tenant.json> <out.json> <state.json>
 //   anchorbolt e2e-selftest cross-open <state.json> <tenant.json> <js-out.json>
 //
@@ -12,13 +11,9 @@
 // e2e-vectors.json (this suite as a whole, written by make-vectors). --bench
 // times the operations instead of testing.
 //
-// venue-key loads or creates a venue key file and prints its id, for several
-// processes to do at once.
-//
 // Exit 0 when every check passed, 1 otherwise, 2 on a usage error.
 
 #include "E2E.h"
-#include "FileUtil.h"
 #include "pqc/pqc.h"
 
 #include "monocypher-ed25519.h"
@@ -35,23 +30,8 @@
 #include <sstream>
 #include <thread>
 
-#ifndef _WIN32
-#include <sys/stat.h>
-#include <unistd.h>
-#else
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <process.h>
-#endif
-
 using namespace std;
 using tc::Json;
-namespace fs = std::filesystem;
 
 namespace e2e {
 
@@ -346,8 +326,8 @@ void runEd25519EdgeTests(Results& r) {
 }
 
 struct TenantKeys {
-    TenantSecret sec;         // every member
-    TenantSigningKey sign;    // admins
+    TenantSecret sec;
+    TenantSigningKey sign;
 };
 TenantKeys makeTenant(const string& id) {
     TenantKeys t;
@@ -361,25 +341,6 @@ TenantKeys makeTenant(const string& id) {
     t.sign.tenantId = id;
     t.sign.key = *sig;
     return t;
-}
-
-// What the admin's browser does when it approves a pairing: certify a venue
-// key for one app, then verify the certificate as every reader does.
-Bytes makeCert(const TenantKeys& t, const string& appId, const VenuePublic& v, uint64_t generation = 1) {
-    VenueCert c;
-    c.tenantId = t.sec.pub.tenantId;
-    c.appId = appId;
-    c.generation = generation;
-    c.venue = v;
-    return signVenueCert(c, t.sign);
-}
-const RememberedCert kNoCert = RememberedCert::none();
-optional<VerifiedVenue> certify(const TenantKeys& t, const string& appId, const VenuePublic& v) {
-    return verifyVenueCert(makeCert(t, appId, v), t.sec.pub, appId, kNoCert);
-}
-// What a reader remembers after a certificate for v at this generation.
-RememberedCert seen(uint64_t generation, const VenuePublic& v) {
-    return RememberedCert::of(generation, venueKeyId(v));
 }
 
 // The parts of a composite signature in the ways that must not verify: one
@@ -474,51 +435,6 @@ void runHybridTests(Results& r) {
     r.check(!sigVerify(sk->pk, msg, plain), "composite: a plain Ed25519 signature as its half fails");
 }
 
-// The two exported tenant secrets, which must not stand in for each other.
-void runTenantSecretTests(Results& r) {
-    static_assert(!is_convertible_v<TenantSigningKey, TenantSecret> &&
-                      !is_convertible_v<TenantSecret, TenantSigningKey>,
-                  "the decryption key and the signing key stay apart");
-    TenantKeys t = makeTenant("tenant-x"), other = makeTenant("tenant-x");
-    const TenantPublic& pub = t.sec.pub;
-    Bytes dec = exportTenantSecret(t.sec), sig = exportTenantSigningKey(t.sign);
-    r.check(dec.size() == 32 + 2 + 8 + 2 + 32 && sig.size() == 32 + 2 + 8 + 2 + 64, "exported tenant key sizes");
-    auto contains = [](const Bytes& b, const Secret32& k) {
-        return search(b.begin(), b.end(), k.b.begin(), k.b.end()) != b.end();
-    };
-    r.check(contains(dec, t.sec.kemSeed) && !contains(dec, t.sign.key.mldsaSeed) &&
-                !contains(dec, t.sign.key.edSeed),
-            "the exported decryption key holds no signing key");
-    auto d = importTenantSecret(dec, pub);
-    auto s = importTenantSigningKey(sig, pub);
-    r.check(d && d->kemSeed.b == t.sec.kemSeed.b && s && s->key.pk == pub.sig, "exported tenant keys import");
-    r.check(!importTenantSecret(sig, pub) && !importTenantSigningKey(dec, pub),
-            "neither exported form imports as the other");
-    r.check(!importTenantSecret(dec, other.sec.pub) && !importTenantSigningKey(sig, other.sec.pub),
-            "a tenant key that does not belong to the pinned public keys is refused");
-    TenantPublic renamed = pub;
-    renamed.tenantId = "tenant-y";
-    r.check(!importTenantSecret(dec, renamed) && !importTenantSigningKey(sig, renamed),
-            "a tenant key of another tenant id is refused");
-    int pass = 0;
-    for (size_t i = 0; i < dec.size(); i++) {
-        Bytes x = dec;
-        x[i] ^= 1;
-        if (importTenantSecret(x, pub)) pass++;
-        if (importTenantSecret(Bytes(dec.begin(), dec.begin() + i), pub)) pass++;
-    }
-    for (size_t i = 0; i < sig.size(); i++) {
-        Bytes x = sig;
-        x[i] ^= 1;
-        if (importTenantSigningKey(x, pub)) pass++;
-        if (importTenantSigningKey(Bytes(sig.begin(), sig.begin() + i), pub)) pass++;
-    }
-    dec.push_back(0);
-    sig.push_back(0);
-    if (importTenantSecret(dec, pub) || importTenantSigningKey(sig, pub)) pass++;
-    r.check(pass == 0, "a changed, cut or longer exported tenant key is refused");
-}
-
 void runFormatTests(Results& r) {
     // base64url (RFC 4648 section 10, re-alphabeted) and base32.
     const pair<const char*, const char*> b64v[] = {
@@ -548,6 +464,13 @@ void runFormatTests(Results& r) {
     r.check(!kindFromByte(0) && !kindFromByte(9) && !kindFromByte(10) && kindFromByte(8) == Kind::Live, "kind enum range (9 is reserved)");
     r.check(!kindName((Kind)9) && infoFor((Kind)9).empty() && buildAad(Meta{"t1", "app", (Kind)9, 1, 1}, H("00")).empty(),
             "kind 9 has no name, info or AAD");
+
+    Secret32 key = S(randomPayload(32));
+    r.check(!recordSeal(key, (Kind)9, 0, {}, B("x")) && !recordOpen(key, (Kind)9, 0, {}, Bytes(17)),
+            "records refuse kind 9");
+    RecordSealer reserved(key, (Kind)9);
+    Bytes ct;
+    r.check(!reserved.seal({}, B("x"), ct), "record sealer refuses kind 9");
 
     // AAD layout, byte for byte.
     Meta m{"t1", "app", Kind::Thumb, 0x0102030405060708ULL, -2};
@@ -597,9 +520,8 @@ void runFormatTests(Results& r) {
     TenantPublic tp2 = tp;
     tp2.tenantId = "tenanu";
     r.check(keyId(tp2) != keyId(tp), "key_id depends on the tenant id");
-    // Each of the four public keys is under key_id, pairing code and venue
-    // key id: swapping any one of them is noticed.
-    VenuePublic vp{tp.kem, tp.sig};
+    // Each of the four public keys is under key_id and the pairing code:
+    // swapping any one of them is noticed.
     const pair<const char*, size_t> parts[] = {{"ML-KEM", 0}, {"X25519", kKemPublicLen - 32},
                                                {"ML-DSA", kKemPublicLen},
                                                {"Ed25519", kKemPublicLen + kSigPublicLen - 32}};
@@ -608,8 +530,6 @@ void runFormatTests(Results& r) {
         (at < kKemPublicLen ? tp2.kem[at] : tp2.sig[at - kKemPublicLen]) ^= 1;
         r.check(keyId(tp2) != keyId(tp) && pairingCode(tp2) != pairingCode(tp),
                 string("key_id and pairing code depend on the ") + name + " key");
-        r.check(venueKeyId(VenuePublic{tp2.kem, tp2.sig}) != venueKeyId(vp),
-                string("venue key id depends on the ") + name + " key");
     }
     Key32 abc{};
     r.check(sha256(B("abc").data(), 3, abc) &&
@@ -639,232 +559,79 @@ void runLowOrderTests(Results& r) {
     }
 }
 
-void runEnvelopeTests(Results& r) {
+void runHpkeRecordTests(Results& r) {
     TenantKeys t = makeTenant("tenant-a");
     TenantKeys other = makeTenant("tenant-a");
-    auto venue = venueKeyGenerate();
-    auto venue2 = venueKeyGenerate();
-    r.check(venue && venue2, "venue keygen");
-    if (!venue || !venue2) return;
-    VenuePublic vp = venuePublic(*venue), vp2 = venuePublic(*venue2);
-    // Both venue keys certified for app-1, as when the app was re-paired.
-    auto cA = certify(t, "app-1", vp), cB = certify(t, "app-1", vp2);
-    r.check(cA && cB, "venue certs for app-1");
-    if (!cA || !cB) return;
-    const VerifiedVenue& vv = *cA;
-    const VerifiedVenue& vv2 = *cB;
-
-    // Kind 9 is reserved: an envelope that would be valid but for its kind.
-    {
-        Meta m{"tenant-a", "app-1", (Kind)9, 1, 1766300000000LL};
-        r.check(!seal(m, t.sec.pub, *venue, B("x")), "seal refuses kind 9");
-        Meta live = m;
-        live.kind = Kind::Live;
-        Envelope e;
-        e.keyId = keyId(t.sec.pub);
-        e.venueKeyId = venueKeyId(vp);
-        Bytes aad = buildAad(live, e.keyId);
-        aad[1 + 2 + 8 + 2 + 5] = 9;   // the kind byte
+    auto openMessage = [&](const Meta& m, const KemEnc& enc, const Bytes& ct, const TenantSecret& to) -> optional<Bytes> {
         hpke::Context ctx;
-        bool made = hpke::setupBaseS(t.sec.pub.kem, B("anchorbolt/e2e/v1/member-key"), e.enc, ctx);
-        auto ct = ctx.seal(aad, B("x"));
-        if (ct) e.ct = *ct;
-        made = made && ct && sigSign(venue->sig, envelopeSigInput(aad, e), e.sig);
-        r.check(made && !open(m, encodeEnvelope(e), t.sec, vv) && !verifyEnvelope(m, encodeEnvelope(e), vv),
-                "a signed envelope of kind 9 is refused");
-        Secret32 key = S(randomPayload(32));
-        r.check(!recordSeal(key, (Kind)9, 0, {}, B("x")) && !recordOpen(key, (Kind)9, 0, {}, Bytes(17)), "records refuse kind 9");
-    }
+        if (!hpke::setupBaseR(enc, to.kemSeed, infoFor(m.kind), ctx)) return nullopt;
+        return ctx.open(buildAad(m, keyId(to.pub)), ct);
+    };
 
     // Round trip for every kind and a few sizes.
     for (uint8_t k = 1; k <= 8; k++) {
         for (size_t n : {(size_t)0, (size_t)1, (size_t)1000, (size_t)100000}) {
             Meta m{"tenant-a", "app-1", (Kind)k, 7, 1766300000000LL};
             Bytes pt = randomPayload(n);
-            auto env = seal(m, t.sec.pub, *venue, pt);
-            string tag = string("envelope ") + kindName((Kind)k) + " " + to_string(n) + " B";
-            r.check((bool)env, tag + " seal");
-            if (!env) continue;
-            r.check(verifyEnvelope(m, *env, vv), tag + " verify (no key)");
-            auto out = open(m, *env, t.sec, vv);
+            KemEnc enc{};
+            hpke::Context ctx;
+            bool made = hpke::setupBaseS(t.sec.pub.kem, infoFor(m.kind), enc, ctx);
+            auto ct = made ? ctx.seal(buildAad(m, keyId(t.sec.pub)), pt) : nullopt;
+            string tag = string("HPKE ") + kindName((Kind)k) + " " + to_string(n) + " B";
+            r.check((bool)ct, tag + " seal");
+            if (!ct) continue;
+            auto out = openMessage(m, enc, *ct, t.sec);
             r.check(out && *out == pt, tag + " open");
-            r.check(env->size() == 1 + 8 + 2 + 16 + 1120 + 4 + n + 16 + 2 + 16 + 2484, tag + " size");
+            r.check(ct->size() == n + 16, tag + " size");
+            Meta changed = m;
+            changed.seq++;
+            r.check(!openMessage(changed, enc, *ct, t.sec), tag + " other seq fails");
+            changed = m;
+            changed.appId = "app-2";
+            r.check(!openMessage(changed, enc, *ct, t.sec), tag + " other app fails");
+            changed = m;
+            changed.kind = k == 8 ? Kind::Log : (Kind)(k + 1);
+            r.check(!openMessage(changed, enc, *ct, t.sec), tag + " other kind fails");
+            r.check(!openMessage(m, enc, *ct, other.sec), tag + " other tenant key fails");
+            // Isolate the kind in info from the kind in AAD.
+            hpke::Context wrongInfo;
+            bool ready = hpke::setupBaseR(enc, t.sec.kemSeed, infoFor(changed.kind), wrongInfo);
+            r.check(ready && !wrongInfo.open(buildAad(m, keyId(t.sec.pub)), *ct), tag + " other info fails");
+            for (size_t at : {(size_t)0, kKemEncLen - 32, kKemEncLen - 1}) {
+                KemEnc flipped = enc;
+                flipped[at] ^= 1;
+                r.check(!openMessage(m, flipped, *ct, t.sec), tag + " changed enc fails");
+            }
+            for (size_t at : {(size_t)0, ct->size() / 2, ct->size() - 1}) {
+                Bytes flipped = *ct;
+                flipped[at] ^= 1;
+                r.check(!openMessage(m, enc, flipped, t.sec), tag + " changed ct fails");
+            }
         }
-    }
-
-    // One small envelope for the tamper tests.
-    Meta m{"tenant-a", "app-1", Kind::Event, 42, 1766300000123LL};
-    Bytes pt = B("door sensor 3 tripped");
-    auto envOpt = seal(m, t.sec.pub, *venue, pt);
-    r.check((bool)envOpt, "tamper base seal");
-    if (!envOpt) return;
-    const Bytes env = *envOpt;
-
-    // Change every bit of the envelope, or one per byte inside enc and sig:
-    // each must fail both verify and open, and never reach the private key.
-    size_t encOff = 1 + 8 + 2 + 16, ctOff = encOff + kKemEncLen + 4, sigOff = env.size() - kSignatureLen;
-    int verifyPass = 0, openPass = 0, tried = 0;
-    uint64_t decaps = kemDecapCount();
-    for (size_t i = 0; i < env.size(); i++) {
-        bool long_ = (i >= encOff && i < encOff + kKemEncLen) || i >= sigOff;
-        for (int bit = 0; bit < 8; bit++) {
-            if (long_ && bit != (int)(i % 8)) continue;
-            Bytes e = env;
-            e[i] ^= (uint8_t)(1 << bit);
-            tried++;
-            if (verifyEnvelope(m, e, vv)) verifyPass++;
-            if (open(m, e, t.sec, vv)) openPass++;
-        }
-    }
-    r.check(kemDecapCount() == decaps, "a bad signature stops open() before the private key is used");
-    r.check(verifyPass == 0, "every 1-bit change of the envelope fails verify (" +
-                                 to_string(tried) + " tried, " + to_string(verifyPass) +
-                                 " passed)");
-    r.check(openPass == 0, "every 1-bit change of the envelope fails open (" +
-                               to_string(openPass) + " passed)");
-    // Regions by name, for the report.
-    auto flipAt = [&](size_t off) { Bytes e = env; e[off] ^= 1; return e; };
-    r.check(!open(m, flipAt(encOff + 3), t.sec, vv), "changed enc fails");
-    r.check(!open(m, flipAt(ctOff + 2), t.sec, vv), "changed ct fails");
-    r.check(!open(m, flipAt(env.size() - 1), t.sec, vv), "changed sig fails");
-    r.check(!open(m, flipAt(3), t.sec, vv), "changed suite fails");
-    Bytes longer = env;
-    longer.push_back(0);
-    r.check(!open(m, longer, t.sec, vv), "a trailing byte fails");
-    int cut = 0;
-    for (size_t n = 0; n < env.size(); n++)
-        if (open(m, Bytes(env.begin(), env.begin() + n), t.sec, vv)) cut++;
-    r.check(cut == 0, "an envelope cut at any length fails");
-
-    // AAD fields: the same bytes under different metadata.
-    auto metaFails = [&](Meta mm, const string& what) {
-        r.check(!verifyEnvelope(mm, env, vv) && !open(mm, env, t.sec, vv), "changed AAD " + what + " fails");
-    };
-    { Meta mm = m; mm.tenantId = "tenant-b"; metaFails(mm, "tenant_id"); }
-    { Meta mm = m; mm.appId = "app-2"; metaFails(mm, "app_id"); }
-    { Meta mm = m; mm.kind = Kind::Log; metaFails(mm, "kind"); }
-    { Meta mm = m; mm.seq = 43; metaFails(mm, "seq"); }
-    { Meta mm = m; mm.timeMs += 1; metaFails(mm, "time_ms"); }
-
-    // Wrong keys.
-    r.check(!open(m, env, other.sec, vv), "another tenant key fails (key_id differs)");
-    TenantSecret wrongSk = t.sec;
-    wrongSk.kemSeed = other.sec.kemSeed;
-    r.check(!open(m, env, wrongSk, vv), "the right key_id with a wrong private key fails");
-    r.check(!verifyEnvelope(m, env, vv2) && !open(m, env, t.sec, vv2), "another venue key fails");
-    // A certificate with one of the venue's four public keys swapped.
-    for (int part = 0; part < 4; part++) {
-        VenuePublic sw = vp;
-        if (part == 0) copy_n(vp2.kem.begin(), kKemPublicLen - 32, sw.kem.begin());
-        if (part == 1) copy_n(vp2.kem.end() - 32, 32, sw.kem.end() - 32);
-        if (part == 2) copy_n(vp2.sig.begin(), kSigPublicLen - 32, sw.sig.begin());
-        if (part == 3) copy_n(vp2.sig.end() - 32, 32, sw.sig.end() - 32);
-        auto c = certify(t, "app-1", sw);
-        const char* names[] = {"ML-KEM", "X25519", "ML-DSA", "Ed25519"};
-        r.check(c && !verifyEnvelope(m, env, *c) && !open(m, env, t.sec, *c),
-                string("a venue cert with another ") + names[part] + " key fails");
-    }
-
-    // Venue to app binding. Venue 2 is certified for app-2 only, venue 1 for
-    // app-1. Venue 2 signs an envelope that claims to be app-1's data.
-    {
-        auto c2 = certify(t, "app-2", vp2);
-        r.check((bool)c2, "venue 2 cert for app-2");
-        auto forged = seal(m, t.sec.pub, *venue2, pt);   // m.appId == "app-1"
-        r.check(forged && c2 && !verifyEnvelope(m, *forged, *c2) && !open(m, *forged, t.sec, *c2),
-                "app-2's cert refuses venue 2's envelope claiming app-1");
-        r.check(forged && !verifyEnvelope(m, *forged, *cA) && !open(m, *forged, t.sec, *cA),
-                "app-1's cert (venue 1) refuses venue 2's envelope claiming app-1");
-        Meta m2 = m;
-        m2.appId = "app-2";
-        auto own = seal(m2, t.sec.pub, *venue2, pt);
-        auto o = own && c2 ? open(m2, *own, t.sec, *c2) : nullopt;
-        r.check(o && *o == pt, "venue 2's own app-2 envelope opens with app-2's cert");
-        r.check(own && !open(m2, *own, t.sec, *cA) && !verifyEnvelope(m2, *own, *cA),
-                "app-1's cert refuses an app-2 envelope");
-        Meta wrongTenant = m;
-        wrongTenant.tenantId = "tenant-b";
-        r.check(!verifyEnvelope(wrongTenant, env, *cA), "a cert for tenant-a refuses tenant-b metadata");
-        // A certificate signed by another tenant key (same tenant id).
-        auto cOther = certify(other, "app-1", vp);
-        r.check(cOther && !open(m, env, t.sec, *cOther),
-                "a cert signed by another tenant key does not open this tenant's data");
-    }
-
-    // Changes the venue itself signs again: only what comes after the
-    // signature check can stop these.
-    {
-        auto base = decodeEnvelope(env);
-        r.check(base && encodeEnvelope(*base) == env, "envelope decode/encode round trip");
-        auto second = decodeEnvelope(*seal(m, t.sec.pub, *venue, pt));
-        r.check(second && second->enc != base->enc && second->ct != base->ct, "sealing twice gives another envelope");
-        auto resigned = [&](auto change) {
-            Envelope e = *base;
-            change(e);
-            Bytes in = envelopeSigInput(buildAad(m, e.keyId), e);
-            sigSign(venue->sig, in, e.sig);
-            return encodeEnvelope(e);
-        };
-        auto aeadStops = [&](const string& what, auto change) {
-            Bytes e = resigned(change);
-            r.check(verifyEnvelope(m, e, vv) && !open(m, e, t.sec, vv), "re-signed " + what + " verifies but does not open");
-        };
-        const size_t ml = kKemEncLen - 32;
-        aeadStops("changed ct", [&](Envelope& e) { e.ct[0] ^= 1; });
-        aeadStops("changed ML-KEM half of enc", [&](Envelope& e) { e.enc[9] ^= 1; });
-        aeadStops("changed X25519 half of enc", [&](Envelope& e) { e.enc[ml + 9] ^= 1; });
-        aeadStops("ML-KEM half of another envelope", [&](Envelope& e) { copy_n(second->enc.begin(), ml, e.enc.begin()); });
-        aeadStops("X25519 half of another envelope", [&](Envelope& e) { copy_n(second->enc.end() - 32, 32, e.enc.end() - 32); });
-        aeadStops("enc of another envelope", [&](Envelope& e) { e.enc = second->enc; });
-        aeadStops("low-order X25519 half", [&](Envelope& e) { fill_n(e.enc.end() - 32, 32, (uint8_t)0); });
-        auto suiteStops = [&](const string& what, auto change) {
-            Bytes e = resigned(change);
-            r.check(!verifyEnvelope(m, e, vv) && !open(m, e, t.sec, vv), "re-signed " + what + " is refused");
-        };
-        suiteStops("version 2", [](Envelope& e) { e.ver = 2; });
-        suiteStops("KEM 0x0020 (X25519 alone)", [](Envelope& e) { e.kem = 0x0020; });
-        suiteStops("KEM 0x0041 (another id)", [](Envelope& e) { e.kem = 0x0041; });
-        suiteStops("KDF 2", [](Envelope& e) { e.kdf = 2; });
-        suiteStops("AES-128", [](Envelope& e) { e.aead = kAeadAes128Gcm; });
-        suiteStops("signature suite 0", [](Envelope& e) { e.sigId = 0; });
-        r.check(open(m, resigned([](Envelope&) {}), t.sec, vv).has_value(), "re-signed unchanged envelope opens");
-
-        // One valid half of the signature is not enough.
-        for (auto& [name, sg] : brokenSigs(base->sig, second->sig)) {
-            Envelope e = *base;
-            e.sig = sg;
-            Bytes b = encodeEnvelope(e);
-            r.check(!verifyEnvelope(m, b, vv) && !open(m, b, t.sec, vv), "envelope: " + name + " fails");
-        }
-        // The layout before the hybrid suite: a 32-byte enc and a 64-byte
-        // Ed25519 signature.
-        Bytes old = Bytes{1, 0, 0x20, 0, 1, 0, 2, 0, 16};
-        Bytes kid = keyId(t.sec.pub), vkid = venueKeyId(vp);
-        old.insert(old.end(), kid.begin(), kid.end());
-        old.insert(old.end(), base->enc.end() - 32, base->enc.end());
-        old.insert(old.end(), {0, 0, 0, 37});
-        old.insert(old.end(), base->ct.begin(), base->ct.end());
-        old.insert(old.end(), {0, 16});
-        old.insert(old.end(), vkid.begin(), vkid.end());
-        Bytes in = B("anchorbolt/e2e/v1/envelope-sig"), aad = buildAad(m, kid);
-        in.insert(in.end(), {0, 0, 0, (uint8_t)aad.size()});
-        in.insert(in.end(), aad.begin(), aad.end());
-        in.insert(in.end(), old.begin(), old.end());
-        Sig64 ed = ed25519Sign(venue->sig.edSeed, in.data(), in.size());
-        old.insert(old.end(), ed.begin(), ed.end());
-        r.check(!verifyEnvelope(m, old, vv) && !open(m, old, t.sec, vv), "an X25519 + Ed25519 envelope is refused");
     }
 
     // Export + records (chunks).
     {
         Meta cm{"tenant-a", "app-1", Kind::Heartbeat, 3, 1766300000000LL};
-        Secret32 kS, kR, kLive;
-        auto ce = seal(cm, t.sec.pub, *venue, B("chunk header"), Export::ChunkKey, &kS);
+        KemEnc enc{};
+        hpke::Context sender, receiver;
+        bool made = hpke::setupBaseS(t.sec.pub.kem, infoFor(cm.kind), enc, sender) &&
+                    hpke::setupBaseR(enc, t.sec.kemSeed, infoFor(cm.kind), receiver);
+        r.check(made, "chunk HPKE contexts");
+        if (!made) return;
+        Bytes aad = buildAad(cm, keyId(t.sec.pub));
+        auto ce = sender.seal(aad, B("chunk header"));
         r.check((bool)ce, "chunk seal with export");
-        auto co = ce ? open(cm, *ce, t.sec, vv, Export::ChunkKey, &kR) : nullopt;
-        r.check(co && kS.b == kR.b, "chunk-key matches on both ends");
-        auto co2 = ce ? open(cm, *ce, t.sec, vv, Export::LiveKey, &kLive) : nullopt;
-        r.check(co2 && kLive.b != kS.b, "live-key differs from chunk-key");
+        auto co = ce ? receiver.open(aad, *ce) : nullopt;
+        r.check(co && *co == B("chunk header"), "chunk header opens");
+        Bytes chunkS = sender.exportSecret(B(exportLabel(Export::ChunkKey)), 32);
+        Bytes chunkR = receiver.exportSecret(B(exportLabel(Export::ChunkKey)), 32);
+        Bytes liveS = sender.exportSecret(B(exportLabel(Export::LiveKey)), 32);
+        Bytes liveR = receiver.exportSecret(B(exportLabel(Export::LiveKey)), 32);
+        r.check(chunkS.size() == 32 && chunkS == chunkR, "chunk-key matches on both ends");
+        r.check(liveS.size() == 32 && liveS == liveR, "live-key matches on both ends");
+        r.check(liveS != chunkS, "live-key differs from chunk-key");
+        Secret32 kS = S(chunkS), kR = S(chunkR), kLive = S(liveR);
         RecordSealer sealer(kS, Kind::Heartbeat);
         RecordOpener opener(kR, Kind::Heartbeat);
         vector<pair<uint64_t, Bytes>> sent;
@@ -894,101 +661,112 @@ void runEnvelopeTests(Results& r) {
         auto o5 = recordOpen(kS, Kind::Live, 5, B("hdr"), *c5);
         r.check(c5 && o5 && *o5 == B("frame") && c5->size() == 5 + 16, "record size = pt + 16");
     }
+}
 
-    // Live setup with the browser nonce.
+// Bytes signed by hand, as only the holder of the tenant's signing key could:
+// what the signing functions refuse to make, the verifying ones must refuse
+// too.
+Bytes signedBytes(const TenantKeys& t, const string& tag, Bytes body) {
+    Bytes in = B(tag);
+    in.insert(in.end(), body.begin(), body.end());
+    Signature sg{};
+    sigSign(t.sign.key, in, sg);
+    body.insert(body.end(), sg.begin(), sg.end());
+    return body;
+}
+void addBe(Bytes& b, uint64_t v, int n) {
+    while (n-- > 0) b.push_back((uint8_t)(v >> (8 * n)));
+}
+void addStr(Bytes& b, const string& s) {
+    addBe(b, s.size(), 2);
+    b.insert(b.end(), s.begin(), s.end());
+}
+void addKeys(Bytes& b, const KemPublic& k, const SigPublic& s) {
+    addBe(b, kKemMlkem768X25519, 2);
+    b.insert(b.end(), k.begin(), k.end());
+    addBe(b, kSigMldsa44Ed25519, 2);
+    b.insert(b.end(), s.begin(), s.end());
+}
+Bytes rawRotation(const TenantKeys& t, const string& tenantId, const Bytes& fromHash, const KemPublic& k, const SigPublic& s) {
+    Bytes b{1};
+    addBe(b, kSigMldsa44Ed25519, 2);
+    addStr(b, tenantId);
+    b.insert(b.end(), fromHash.begin(), fromHash.end());
+    addBe(b, 2, 8);
+    addKeys(b, k, s);
+    addBe(b, 1, 8);
+    return signedBytes(t, "anchorbolt/rotate/v1", b);
+}
+
+// Rotations: which names, which bytes, which keys.
+void runStatementTests(Results& r) {
+    TenantKeys t = makeTenant("tenant-a"), next = makeTenant("tenant-a");
+    const TenantPublic& tp = t.sec.pub;
+    auto h = tenantKeyHash(tp);
+    r.check((bool)h, "statement test keys");
+    if (!h) return;
+    const Bytes from(h->begin(), h->end());
+
+    // Statements made here byte by byte are what the core makes.
+    r.check((bool)verifyRotation(rawRotation(t, "tenant-a", from, next.sec.pub.kem, next.sec.pub.sig), tp, 1),
+            "statements built by hand verify");
+
+    // Names: well-formed UTF-8 or refused, when written and when read.
+    const pair<const char*, string> bad[] = {
+        {"a stray byte", string("a\xff" "b")}, {"a lone continuation byte", string("\x80")},
+        {"an overlong '/'", string("\xc0\xaf")}, {"an overlong 3-byte form", string("\xe0\x9f\xbf")},
+        {"an overlong 4-byte form", string("\xf0\x8f\xbf\xbf")}, {"a surrogate", string("\xed\xa0\x80")},
+        {"above U+10FFFF", string("\xf4\x90\x80\x80")}, {"a truncated character", string("a\xe3\x81")},
+        {"a cut 2-byte form", string("\xc3(")}, {"the lead byte F5", string("\xf5\x80\x80\x80")},
+        {"the lead byte F6", string("\xf6\x80\x80\x80")}, {"the lead byte F7", string("\xf7\xbf\xbf\xbf")},
+    };
+    for (auto& [what, name] : bad) {
+        const string tag = string("a name with ") + what;
+        TenantKeys x = t;
+        x.sec.pub.tenantId = x.sign.tenantId = name;
+        Rotation rot;
+        rot.tenantId = name;
+        rot.generation = 2;
+        rot.newKem = next.sec.pub.kem;
+        rot.newSig = next.sec.pub.sig;
+        r.check(!tenantKeyHash(x.sec.pub) && keyId(x.sec.pub).empty() && pairingCode(x.sec.pub).empty(), tag + ": no tenant key hash");
+        r.check(signRotation(rot, x.sec.pub, x.sign).empty(), tag + ": nothing is signed for the tenant");
+        r.check(!decodeRotation(rawRotation(x, name, from, rot.newKem, rot.newSig)),
+                tag + ": statements of the tenant are refused");
+        Meta m{"tenant-a", name, Kind::Log, 1, 1}, m2{name, "app-1", Kind::Log, 1, 1};
+        r.check(buildAad(m, keyId(tp)).empty() && buildAad(m2, keyId(x.sec.pub)).empty(), tag + ": no AAD is built");
+    }
+    // EF BB BF put into a signed statement, the length adjusted.
     {
-        Meta lm{"tenant-a", "app-1", Kind::Live, 1, 1766300000000LL};
-        Bytes nonce = randomPayload(32);
-        Secret32 kv;
-        auto le = liveSetupSeal(lm, t.sec.pub, *venue, nonce, kv);
-        r.check((bool)le, "live setup seal");
-        auto kb = le ? liveSetupOpen(lm, *le, t.sec, vv, nonce) : nullopt;
-        r.check(kb && kb->b == kv.b, "live setup open, same live-key");
-        Bytes otherNonce = nonce;
-        otherNonce[0] ^= 1;
-        r.check(le && !liveSetupOpen(lm, *le, t.sec, vv, otherNonce), "live setup with another nonce fails");
-        r.check(!liveSetupSeal(lm, t.sec.pub, *venue, randomPayload(8), kv), "live setup refuses a short nonce");
-        Meta notLive = lm;
-        notLive.kind = Kind::Thumb;
-        r.check(!liveSetupSeal(notLive, t.sec.pub, *venue, nonce, kv), "live setup refuses kind != live");
-        Secret32 ckey;
-        auto ce = seal(lm, t.sec.pub, *venue, B("x"), Export::LiveKey, &ckey);
-        r.check(ce && !liveSetupOpen(lm, *ce, t.sec, vv, nonce), "a live envelope without the nonce format fails");
+        auto insert = [](Bytes b, size_t len) {
+            b[len + 1] += 3;
+            const uint8_t bom[3] = {0xef, 0xbb, 0xbf};
+            b.insert(b.begin() + len + 2, bom, bom + 3);
+            return b;
+        };
+        const string bom = "\xef\xbb\xbf";
+        TenantPublic bt = tp;
+        bt.tenantId = bom + "tenant-a";
+        Bytes s = rawRotation(t, "tenant-a", from, next.sec.pub.kem, next.sec.pub.sig);
+        r.check(decodeRotation(insert(s, 3)) && !verifyRotation(insert(s, 3), tp, 1) && !verifyRotation(insert(s, 3), bt, 1),
+                "a rotation with EF BB BF put before the tenant id is refused");
     }
 
-    // Venue certificate.
+    // Keys no signature of which means anything.
     {
-        const TenantPublic& tp = t.sec.pub;
-        Bytes cert = makeCert(t, "app-7", vp, 3);
-        auto v = verifyVenueCert(cert, tp, "app-7", kNoCert);
-        r.check(v && v->appId() == "app-7" && v->generation() == 3 && v->venue().sig == vp.sig &&
-                    v->venue().kem == vp.kem && v->tenantKeyId() == keyId(tp),
-                "venue cert verifies");
-        r.check(cert.size() == 1 + 2 + 2 + 8 + 2 + 5 + 8 + 2564 + 2484, "venue cert size");
-        r.check(verifyVenueCert(cert, tp, "app-7", seen(2, vp2)) && verifyVenueCert(cert, tp, "app-7", seen(3, vp)),
-                "venue cert above the remembered generation, or the remembered one again, verifies");
-        r.check(!verifyVenueCert(cert, tp, "app-7", seen(4, vp)) && !verifyVenueCert(cert, tp, "app-7", seen(UINT64_MAX, vp)),
-                "venue cert below the remembered generation refused");
-        // Two certificates with one generation: whichever the reader accepted
-        // first stands, the other venue key is refused.
-        Bytes twin = makeCert(t, "app-7", vp2, 3);
-        auto tv = verifyVenueCert(twin, tp, "app-7", kNoCert);
-        r.check(v && tv && v->venueKeyId() == venueKeyId(vp) && tv->venueKeyId() == venueKeyId(vp2), "two certs of one generation");
-        r.check(v && tv && !verifyVenueCert(twin, tp, "app-7", v->remembered()) && !verifyVenueCert(cert, tp, "app-7", tv->remembered()),
-                "another venue key at the remembered generation refused");
-        r.check(v && verifyVenueCert(cert, tp, "app-7", v->remembered()) && verifyVenueCert(makeCert(t, "app-7", vp2, 4), tp, "app-7", v->remembered()),
-                "the same cert again, and another venue key one generation up, verify");
-        // A memory that was never written, or is damaged, allows nothing.
-        r.check(!verifyVenueCert(cert, tp, "app-7", seen(0, vp)), "a remembered generation 0 is refused");
-        r.check(!verifyVenueCert(cert, tp, "app-7", RememberedCert::of(1, {})) &&
-                    !verifyVenueCert(cert, tp, "app-7", RememberedCert::of(1, Bytes(15))) &&
-                    !verifyVenueCert(cert, tp, "app-7", RememberedCert::of(0, {})),
-                "a remembered certificate without its venue key id is refused");
-        r.check(makeCert(t, "app-7", vp, 0).empty(), "generation 0 is not signed");
-        {
-            // Generation 0, signed all the same: refused, whatever the minimum.
-            VenueCert c = *decodeVenueCert(cert);
-            c.generation = 0;
-            sigSign(t.sign.key, venueCertSigInput(c), c.sig);
-            r.check(!verifyVenueCert(encodeVenueCert(c), tp, "app-7", kNoCert) && !verifyVenueCert(encodeVenueCert(c), tp, "app-7", seen(0, vp)),
-                    "a signed generation 0 is refused");
-            // A venue key that cannot be used is not certified.
-            c.generation = 1;
-            fill_n(c.venue.kem.end() - 32, 32, (uint8_t)0);
-            sigSign(t.sign.key, venueCertSigInput(c), c.sig);
-            r.check(!verifyVenueCert(encodeVenueCert(c), tp, "app-7", kNoCert), "a cert for a low-order X25519 key is refused");
-            c.venue.kem = vp.kem;
-            c.venue.kem[0] = c.venue.kem[1] = 0xff;
-            sigSign(t.sign.key, venueCertSigInput(c), c.sig);
-            r.check(!verifyVenueCert(encodeVenueCert(c), tp, "app-7", kNoCert), "a cert for a malformed ML-KEM key is refused");
+        int rotations = 0, codes = 0;
+        r.check(pairingCodeMatches(tp, pairingCode(tp)), "the tenant's own pairing code matches");
+        for (const char* p : kRefusedPoints) {
+            const Bytes pt = H(p);
+            SigPublic bs = next.sec.pub.sig;
+            copy(pt.begin(), pt.end(), bs.end() - 32);
+            if (verifyRotation(rawRotation(t, "tenant-a", from, next.sec.pub.kem, bs), tp, 1)) rotations++;
+            TenantPublic bt = tp;
+            copy(pt.begin(), pt.end(), bt.sig.end() - 32);
+            if (pairingCodeMatches(bt, pairingCode(bt))) codes++;
         }
-        int pass = 0;
-        for (size_t i = 0; i < cert.size(); i++) {
-            Bytes e = cert;
-            e[i] ^= 0x04;
-            if (verifyVenueCert(e, tp, "app-7", kNoCert)) pass++;
-            if (verifyVenueCert(Bytes(cert.begin(), cert.begin() + i), tp, "app-7", kNoCert)) pass++;
-        }
-        Bytes longer = cert;
-        longer.push_back(0);
-        if (verifyVenueCert(longer, tp, "app-7", kNoCert)) pass++;
-        r.check(pass == 0, "a venue cert with any byte changed, cut or added fails");
-        auto c = decodeVenueCert(cert), c2 = decodeVenueCert(makeCert(t, "app-8", vp, 3));
-        for (auto& [name, sg] : brokenSigs(c->sig, c2->sig)) {
-            c->sig = sg;
-            r.check(!verifyVenueCert(encodeVenueCert(*c), tp, "app-7", kNoCert), "venue cert: " + name + " fails");
-        }
-        r.check(!verifyVenueCert(cert, other.sec.pub, "app-7", kNoCert), "venue cert under another tenant key fails");
-        TenantPublic renamed = tp;
-        renamed.tenantId = "tenant-b";
-        r.check(!verifyVenueCert(cert, renamed, "app-7", kNoCert), "venue cert for another tenant id fails");
-        r.check(!verifyVenueCert(makeCert(other, "app-7", vp), tp, "app-7", kNoCert), "venue cert signed by another key fails");
-        VenueCert foreign;
-        foreign.tenantId = "tenant-b";
-        foreign.appId = "app-7";
-        foreign.generation = 1;
-        foreign.venue = vp;
-        r.check(signVenueCert(foreign, t.sign).empty(), "a signing key signs only for its own tenant");
+        r.check(rotations == 0, "a rotation to a signing key with such an Ed25519 point is refused");
+        r.check(codes == 0, "a tenant key with such an Ed25519 point is not pinned");
     }
 
     // Rotation statement.
@@ -1037,8 +815,6 @@ void runEnvelopeTests(Results& r) {
         }
         fill_n(rot.newKem.end() - 32, 32, (uint8_t)0);
         r.check(!verifyRotation(signRotation(rot, t.sec.pub, t.sign), tp, 1), "rotation to a low-order X25519 key refused");
-        // Statements and certificates are not interchangeable.
-        r.check(!verifyVenueCert(st, tp, "app-7", kNoCert), "a rotation is not a venue cert");
     }
 
     // The decryption key replaced twice, K1 -> K2 -> K3, the signing key kept.
@@ -1068,185 +844,6 @@ void runEnvelopeTests(Results& r) {
                     !verifyRotation(s12, p3, 0) && !verifyRotation(s12, p3, 1),
                 "an old rotation is not replayed to the holder of a later key");
         r.check(!verifyRotation(s23, p1, 0) && !verifyRotation(s23, p3, 0), "a rotation from another key refused");
-
-        // Certificates across that rotation: the bytes stay valid, a
-        // VerifiedVenue of the old key does not.
-        Bytes cert = makeCert(t, "app-1", vp, 3);
-        TenantSecret sec3;
-        sec3.pub = p3;
-        sec3.kemSeed = k3->seed;
-        Meta m{"tenant-a", "app-1", Kind::Log, 1, 1766300000000LL};
-        auto oldView = verifyVenueCert(cert, p1, "app-1", kNoCert);
-        auto newView = oldView ? verifyVenueCert(cert, p3, "app-1", oldView->remembered()) : nullopt;
-        auto env = seal(m, p3, *venue, B("after the rotation"));
-        r.check(oldView && newView && env, "a cert verifies again after a decryption-key-only rotation");
-        if (oldView && newView && env) {
-            auto pt = open(m, *env, sec3, *newView);
-            r.check(pt && *pt == B("after the rotation"), "verified again under the new tenant key, it opens");
-            r.check(!open(m, *env, sec3, *oldView), "the cert object verified under the old tenant key is refused");
-        }
-
-        // The signing key replaced: every certificate is re-issued, and the
-        // generation goes on.
-        TenantKeys next = makeTenant("tenant-a");
-        if (oldView) {
-            const RememberedCert mem = oldView->remembered();
-            r.check(!verifyVenueCert(cert, next.sec.pub, "app-1", mem), "a cert of the replaced signing key is refused");
-            r.check(!verifyVenueCert(makeCert(next, "app-1", vp, 1), next.sec.pub, "app-1", mem), "a re-issue that restarts at generation 1 is refused");
-            r.check((bool)verifyVenueCert(makeCert(next, "app-1", vp, 4), next.sec.pub, "app-1", mem), "a re-issue that continues the generation verifies");
-        }
-    }
-}
-
-// Bytes signed by hand, as only the holder of the tenant's signing key could:
-// what the signing functions refuse to make, the verifying ones must refuse
-// too.
-Bytes signedBytes(const TenantKeys& t, const string& tag, Bytes body) {
-    Bytes in = B(tag);
-    in.insert(in.end(), body.begin(), body.end());
-    Signature sg{};
-    sigSign(t.sign.key, in, sg);
-    body.insert(body.end(), sg.begin(), sg.end());
-    return body;
-}
-void addBe(Bytes& b, uint64_t v, int n) {
-    while (n-- > 0) b.push_back((uint8_t)(v >> (8 * n)));
-}
-void addStr(Bytes& b, const string& s) {
-    addBe(b, s.size(), 2);
-    b.insert(b.end(), s.begin(), s.end());
-}
-void addKeys(Bytes& b, const KemPublic& k, const SigPublic& s) {
-    addBe(b, kKemMlkem768X25519, 2);
-    b.insert(b.end(), k.begin(), k.end());
-    addBe(b, kSigMldsa44Ed25519, 2);
-    b.insert(b.end(), s.begin(), s.end());
-}
-Bytes rawCert(const TenantKeys& t, const string& tenantId, const string& appId, const VenuePublic& v) {
-    Bytes b{1};
-    addBe(b, kSigMldsa44Ed25519, 2);
-    addStr(b, tenantId);
-    addStr(b, appId);
-    addBe(b, 1, 8);
-    addKeys(b, v.kem, v.sig);
-    return signedBytes(t, "anchorbolt/venue-cert/v1", b);
-}
-Bytes rawRotation(const TenantKeys& t, const string& tenantId, const Bytes& fromHash, const KemPublic& k, const SigPublic& s) {
-    Bytes b{1};
-    addBe(b, kSigMldsa44Ed25519, 2);
-    addStr(b, tenantId);
-    b.insert(b.end(), fromHash.begin(), fromHash.end());
-    addBe(b, 2, 8);
-    addKeys(b, k, s);
-    addBe(b, 1, 8);
-    return signedBytes(t, "anchorbolt/rotate/v1", b);
-}
-
-// Certificates and rotations: which app, which names, which bytes, which keys.
-void runStatementTests(Results& r) {
-    TenantKeys t = makeTenant("tenant-a"), next = makeTenant("tenant-a");
-    const TenantPublic& tp = t.sec.pub;
-    auto v1 = venueKeyGenerate(), v2 = venueKeyGenerate();
-    auto h = tenantKeyHash(tp);
-    r.check(v1 && v2 && h, "statement test keys");
-    if (!v1 || !v2 || !h) return;
-    const VenuePublic vp = venuePublic(*v1);
-    const Bytes from(h->begin(), h->end());
-
-    // The reader asks for app A's certificate for the first time; the server
-    // answers with B's old one.
-    {
-        Bytes certB = makeCert(t, "app-b", vp);
-        r.check(verifyVenueCert(certB, tp, "app-b", kNoCert) && !verifyVenueCert(certB, tp, "app-a", kNoCert) &&
-                    !verifyVenueCert(certB, tp, "", kNoCert) && !verifyVenueCert(certB, tp, "app-b2", kNoCert),
-                "another app's certificate is refused");
-    }
-
-    // Statements made here byte by byte are what the core makes.
-    r.check(verifyVenueCert(rawCert(t, "tenant-a", "app-1", vp), tp, "app-1", kNoCert) &&
-                verifyRotation(rawRotation(t, "tenant-a", from, next.sec.pub.kem, next.sec.pub.sig), tp, 1),
-            "statements built by hand verify");
-
-    // Names: well-formed UTF-8 or refused, when written and when read.
-    const pair<const char*, string> bad[] = {
-        {"a stray byte", string("a\xff" "b")}, {"a lone continuation byte", string("\x80")},
-        {"an overlong '/'", string("\xc0\xaf")}, {"an overlong 3-byte form", string("\xe0\x9f\xbf")},
-        {"an overlong 4-byte form", string("\xf0\x8f\xbf\xbf")}, {"a surrogate", string("\xed\xa0\x80")},
-        {"above U+10FFFF", string("\xf4\x90\x80\x80")}, {"a truncated character", string("a\xe3\x81")},
-        {"a cut 2-byte form", string("\xc3(")}, {"the lead byte F5", string("\xf5\x80\x80\x80")},
-        {"the lead byte F6", string("\xf6\x80\x80\x80")}, {"the lead byte F7", string("\xf7\xbf\xbf\xbf")},
-    };
-    for (auto& [what, name] : bad) {
-        const string tag = string("a name with ") + what;
-        r.check(makeCert(t, name, vp).empty(), tag + ": no certificate is signed");
-        r.check(!verifyVenueCert(rawCert(t, "tenant-a", name, vp), tp, name, kNoCert), tag + ": a signed certificate is refused");
-        TenantKeys x = t;
-        x.sec.pub.tenantId = x.sign.tenantId = name;
-        Rotation rot;
-        rot.tenantId = name;
-        rot.generation = 2;
-        rot.newKem = next.sec.pub.kem;
-        rot.newSig = next.sec.pub.sig;
-        r.check(!tenantKeyHash(x.sec.pub) && keyId(x.sec.pub).empty() && pairingCode(x.sec.pub).empty(), tag + ": no tenant key hash");
-        r.check(exportTenantSecret(x.sec).empty() && exportTenantSigningKey(x.sign).empty(), tag + ": no key export");
-        r.check(makeCert(x, "app-1", vp).empty() && signRotation(rot, x.sec.pub, x.sign).empty(), tag + ": nothing is signed for the tenant");
-        r.check(!verifyVenueCert(rawCert(x, name, "app-1", vp), x.sec.pub, "app-1", kNoCert) &&
-                    !decodeRotation(rawRotation(x, name, from, rot.newKem, rot.newSig)),
-                tag + ": statements of the tenant are refused");
-        Meta m{"tenant-a", name, Kind::Log, 1, 1}, m2{name, "app-1", Kind::Log, 1, 1};
-        r.check(!seal(m, tp, *v1, B("x")) && !seal(m2, x.sec.pub, *v1, B("x")), tag + ": nothing is sealed");
-    }
-    // Everything else is a name, and the bytes decide: U+FEFF in front counts.
-    int nameNo = 0;
-    for (const string& name : {string("\xef\xbb\xbf" "app-1"), string("\xe3\x81\x82\xf0\x9f\x94\xa9"), string("a\0b", 3), string(), string("\xf4\x8f\xbf\xbf\xed\x9f\xbf")}) {
-        Bytes c = makeCert(t, name, vp);
-        r.check(verifyVenueCert(c, tp, name, kNoCert) && (name == "app-1" || !verifyVenueCert(c, tp, "app-1", kNoCert)),
-                "a certificate for the name " + to_string(nameNo++) + " verifies, for that name only");
-    }
-    // EF BB BF put into a signed statement, the length adjusted.
-    {
-        auto insert = [](Bytes b, size_t len) {
-            b[len + 1] += 3;
-            const uint8_t bom[3] = {0xef, 0xbb, 0xbf};
-            b.insert(b.begin() + len + 2, bom, bom + 3);
-            return b;
-        };
-        const string bom = "\xef\xbb\xbf";
-        Bytes c = makeCert(t, "app-1", vp);
-        const size_t appAt = 3 + 2 + 8;
-        TenantPublic bt = tp;
-        bt.tenantId = bom + "tenant-a";
-        r.check(decodeVenueCert(insert(c, appAt)) && !verifyVenueCert(insert(c, appAt), tp, "app-1", kNoCert) &&
-                    !verifyVenueCert(insert(c, appAt), tp, bom + "app-1", kNoCert),
-                "a certificate with EF BB BF put before the app id is refused");
-        r.check(!verifyVenueCert(insert(c, 3), tp, "app-1", kNoCert) && !verifyVenueCert(insert(c, 3), bt, "app-1", kNoCert),
-                "a certificate with EF BB BF put before the tenant id is refused");
-        Bytes s = rawRotation(t, "tenant-a", from, next.sec.pub.kem, next.sec.pub.sig);
-        r.check(decodeRotation(insert(s, 3)) && !verifyRotation(insert(s, 3), tp, 1) && !verifyRotation(insert(s, 3), bt, 1),
-                "a rotation with EF BB BF put before the tenant id is refused");
-    }
-
-    // Keys no signature of which means anything.
-    {
-        int certs = 0, rotations = 0, pinned = 0, codes = 0;
-        const Bytes sec = exportTenantSecret(t.sec);
-        r.check((bool)importTenantSecret(sec, tp) && pairingCodeMatches(tp, pairingCode(tp)), "the tenant's own key imports");
-        for (const char* p : kRefusedPoints) {
-            const Bytes pt = H(p);
-            VenuePublic bv = vp;
-            copy(pt.begin(), pt.end(), bv.sig.end() - 32);
-            if (verifyVenueCert(rawCert(t, "tenant-a", "app-1", bv), tp, "app-1", kNoCert)) certs++;
-            SigPublic bs = next.sec.pub.sig;
-            copy(pt.begin(), pt.end(), bs.end() - 32);
-            if (verifyRotation(rawRotation(t, "tenant-a", from, next.sec.pub.kem, bs), tp, 1)) rotations++;
-            TenantPublic bt = tp;
-            copy(pt.begin(), pt.end(), bt.sig.end() - 32);
-            if (importTenantSecret(sec, bt)) pinned++;
-            if (pairingCodeMatches(bt, pairingCode(bt))) codes++;
-        }
-        r.check(certs == 0, "a certificate for a venue key with such an Ed25519 point is refused");
-        r.check(rotations == 0, "a rotation to a signing key with such an Ed25519 point is refused");
-        r.check(pinned == 0 && codes == 0, "a tenant key with such an Ed25519 point is not pinned");
     }
 
     // Rotations.
@@ -1286,31 +883,6 @@ void runStatementTests(Results& r) {
             if (verifyRotation(rawRotation(t, "tenant-a", f, rot.newKem, rot.newSig), tp, 1)) pass++;
         }
         r.check(pass == 0, "a signed rotation with any byte of from_hash changed is refused (" + to_string(pass) + " of 32 passed)");
-    }
-
-    // A signed envelope that names another tenant key: anyone can check it,
-    // the tenant does not open it.
-    {
-        Meta m{"tenant-a", "app-1", Kind::Log, 1, 1};
-        auto cert = certify(t, "app-1", vp);
-        auto e = seal(m, tp, *v1, B("x"));
-        auto d = e ? decodeEnvelope(*e) : nullopt;
-        r.check(cert && d, "envelope to re-sign");
-        if (!cert || !d) return;
-        auto resign = [&](uint8_t flip) {
-            Envelope x = *d;
-            x.keyId[15] ^= flip;
-            hpke::Context ctx;
-            hpke::setupBaseS(tp.kem, infoFor(m.kind), x.enc, ctx);
-            const Bytes aad = buildAad(m, x.keyId);
-            x.ct = ctx.seal(aad, B("x")).value_or(Bytes{});
-            sigSign(v1->sig, envelopeSigInput(aad, x), x.sig);
-            return encodeEnvelope(x);
-        };
-        const uint64_t before = kemDecapCount();
-        r.check(verifyEnvelope(m, resign(1), *cert) && !open(m, resign(1), t.sec, *cert) && kemDecapCount() == before,
-                "a signed envelope for another key_id verifies and does not open");
-        r.check((bool)open(m, resign(0), t.sec, *cert), "... and with the tenant's own key_id it opens");
     }
 
     // ML-DSA signing is hedged: two signatures of one message differ.
@@ -1427,171 +999,12 @@ void runCounterTests(Results& r) {
     }
 }
 
-void runVenueKeyFileTests(Results& r) {
-#ifdef _WIN32
-    string pid = to_string(_getpid());
-#else
-    string pid = to_string(getpid());
-#endif
-    error_code ec;
-    fs::path dir = fs::temp_directory_path(ec) / ("ab-e2e-selftest-" + pid);
-    fs::remove_all(dir, ec);
-    fs::path f = dir / "sub" / "venue-key.json";
-    string err;
-    auto a = loadOrCreateVenueKey(f, &err);
-    r.check((bool)a && fs::exists(f), "venue key created (" + err + ")");
-#ifndef _WIN32
-    struct stat st{};
-    r.check(::stat(f.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600, "venue key file is 0600");
-#endif
-    {
-        // Creating again changes nothing, and says so.
-        auto text = [&] {
-            ifstream in(f, ios::binary);
-            stringstream ss;
-            ss << in.rdbuf();
-            return ss.str();
-        };
-        string before = text();
-        r.check(fileutil::createOwnerOnly(f, "other") == fileutil::Create::Exists && !before.empty() && text() == before,
-                "an existing venue key file is not replaced");
-    }
-    // Several creators at once: one makes the key, all get it.
-    {
-        const int kThreads = 8;
-        int same = 0, whole = 0, alone = 0;
-        const int kRounds = 20;
-        for (int round = 0; round < kRounds; round++) {
-            fs::path d = dir / ("race" + to_string(round));
-            fs::create_directories(d, ec);
-            vector<optional<VenueKey>> got(kThreads);
-            atomic<int> ready{0};
-            vector<thread> ts;
-            for (int i = 0; i < kThreads; i++)
-                ts.emplace_back([&, i] {
-                    ready++;
-                    while (ready < kThreads) this_thread::yield();
-                    got[i] = loadOrCreateVenueKey(d / "venue-key.json", nullptr);
-                });
-            for (auto& th : ts) th.join();
-            auto kept = loadOrCreateVenueKey(d / "venue-key.json", nullptr);
-            if (kept) whole++;
-            if (kept && all_of(got.begin(), got.end(), [&](auto& g) { return g && g->sig.pk == kept->sig.pk && g->kem.pk == kept->kem.pk; })) same++;
-            if (distance(fs::directory_iterator(d, ec), fs::directory_iterator()) == 1) alone++;
-        }
-        r.check(whole == kRounds && same == kRounds,
-                "concurrent creators all get the venue key in the file (" + to_string(same) + "/" + to_string(kRounds) + ")");
-        r.check(alone == kRounds, "concurrent creators leave no other file");
-    }
-    // What a creator that died has left: gone at the next load, when it is old
-    // and has exactly the name of a temp file.
-    {
-#ifdef _WIN32
-        const string stale[] = {"venue-key.json.123.0.tmp", "venue-key.json.4294967295.17.tmp"}, fresh = "venue-key.json.124.0.tmp";
-        const string others[] = {"venue-key.json.tmp", "venue-key.json.12.tmp", "venue-key.json.1.2.3.tmp", "venue-key.json.a.0.tmp",
-                                 "venue-key.json.1.2.tmpx", "xvenue-key.json.1.2.tmp", "other.json.1.2.tmp", "venue-key.json.bak"};
-        const string folder = "venue-key.json.5.5.tmp";
-#else
-        const string stale[] = {"venue-key.json.tmp0", "venue-key.json.tmp12345678"}, fresh = "venue-key.json.tmp7";
-        const string others[] = {"venue-key.json.tmp", "venue-key.json.tmp123456789", "venue-key.json.tmp12a", "venue-key.json.tmp-1",
-                                 "venue-key.json.1.2.tmp", "xvenue-key.json.tmp1", "other.json.tmp1", "venue-key.json.bak"};
-        const string folder = "venue-key.json.tmp55";
-#endif
-        for (bool exists : {true, false}) {
-            const fs::path d = dir / (exists ? "stale-load" : "stale-create"), key = d / "venue-key.json";
-            fs::create_directories(d / folder, ec);
-            if (exists) loadOrCreateVenueKey(key, nullptr);
-            const auto old = fs::file_time_type::clock::now() - chrono::hours(2);
-            auto put = [&](const string& n, bool aged) {
-                ofstream(d / n) << "x";
-                if (aged) fs::last_write_time(d / n, old, ec);
-            };
-            for (auto& n : stale) put(n, true);
-            for (auto& n : others) put(n, true);
-            put(fresh, false);
-            fs::last_write_time(d / folder, old, ec);
-            if (!exists) {
-                fileutil::removeStaleTemps(key);
-                r.check(fs::exists(d / stale[0]), "without the key file no temp file is removed");
-            }
-            auto k = loadOrCreateVenueKey(key, &err);
-            const string tag = exists ? " (load)" : " (create)";
-            r.check(k && !fs::exists(d / stale[0]) && !fs::exists(d / stale[1]), "stale temp files of the venue key are removed" + tag);
-            r.check(fs::exists(d / fresh) && fs::exists(d / folder) && all_of(begin(others), end(others), [&](auto& n) { return fs::exists(d / n); }),
-                    "a new temp file and other files stay" + tag);
-        }
-    }
-#ifdef _WIN32
-    // Another process holds the file for a moment, as MoveFileEx or a scanner.
-    {
-        HANDLE h = CreateFileW(f.wstring().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        thread release([&] { Sleep(300); CloseHandle(h); });
-        r.check(h != INVALID_HANDLE_VALUE && loadOrCreateVenueKey(f, &err), "a venue key file that is in use is waited for (" + err + ")");
-        release.join();
-    }
-#endif
-    auto b = loadOrCreateVenueKey(f, &err);
-    r.check(a && b && a->kem.pk == b->kem.pk && a->sig.pk == b->sig.pk && a->kem.seed.b == b->kem.seed.b &&
-                a->sig.mldsaSeed.b == b->sig.mldsaSeed.b && a->sig.edSeed.b == b->sig.edSeed.b,
-            "venue key reloads unchanged");
-#ifndef _WIN32
-    ::chmod(f.c_str(), 0644);
-    err.clear();
-    r.check(!loadOrCreateVenueKey(f, &err) && err.find("chmod 600") != string::npos,
-            "group/other-readable venue key refused with a chmod hint");
-    ::chmod(f.c_str(), 0600);
-#endif
-    {
-        // One character of each public key and seed changed: the pairs no
-        // longer match. Then the classical format, and no JSON at all.
-        ifstream in(f, ios::binary);
-        stringstream ss;
-        ss << in.rdbuf();
-        const string good = ss.str();
-        in.close();
-        auto refused = [&](const string& body, const string& what) {
-            {
-                ofstream out(f, ios::binary | ios::trunc);
-                out << body;
-            }
-            err.clear();
-            r.check(!loadOrCreateVenueKey(f, &err) && err.find("damaged") != string::npos, what + " refused, not replaced");
-            ifstream back(f, ios::binary);
-            stringstream bs;
-            bs << back.rdbuf();
-            r.check(bs.str() == body, what + " left as it was");
-        };
-        for (const char* key : {"\"seed\":\"", "\"mldsaSeed\":\"", "\"ed25519Seed\":\"", "\"pk\":\""}) {
-            for (size_t p = good.find(key); p != string::npos; p = good.find(key, p + 1)) {
-                string body = good;
-                char& c = body[p + strlen(key)];
-                c = c == 'A' ? 'B' : 'A';
-                refused(body, string("venue key with a changed ") + key + "...");
-            }
-        }
-        refused(R"({"v":1,"x25519":{"sk":"AAAA","pk":"AAAA"},"ed25519":{"seed":"AAAA","pk":"AAAA"}})",
-                "a venue key file without the hybrid keys");
-        refused("{not json", "malformed venue key");
-    }
-    fs::remove_all(dir, ec);
-}
-
 optional<TenantPublic> tenantFromJson(const Json& j) {
     TenantPublic t;
     t.tenantId = j.value("tenantId", "");
     if (!fill(t.kem, unb64(j.value("kem", Json()))) || !fill(t.sig, unb64(j.value("sig", Json())))) return nullopt;
     return t;
 }
-VenuePublic venueFromJson(const Json& j) {
-    VenuePublic v;
-    fill(v.kem, unb64(j.value("kem", Json())));
-    fill(v.sig, unb64(j.value("sig", Json())));
-    return v;
-}
-Json venueJson(const VenuePublic& v) {
-    return Json{{"kem", b64(v.kem)}, {"sig", b64(v.sig)}, {"keyId", b64(venueKeyId(v))}};
-}
-
 // ---------------------------------------------------------------------------
 // published vectors of the parts (scripts/dev/e2e/kat.json, see make-kat.py)
 
@@ -1712,25 +1125,18 @@ bool makeSuiteVectors(Json& out) {
     auto ts = sigFromSeeds(fixedSecret("tenant ml-dsa"), fixedSecret("tenant ed25519"));
     auto nk = kemFromSeed(fixedSecret("next kem"));
     auto ns = sigFromSeeds(fixedSecret("next ml-dsa"), fixedSecret("next ed25519"));
-    auto vk = kemFromSeed(fixedSecret("venue kem"));
-    auto vs = sigFromSeeds(fixedSecret("venue ml-dsa"), fixedSecret("venue ed25519"));
-    if (!tk || !ts || !nk || !ns || !vk || !vs) return false;
+    if (!tk || !ts || !nk || !ns) return false;
     t.sec.pub = TenantPublic{"tenant-vectors", tk->pk, ts->pk};
     t.sec.kemSeed = tk->seed;
     t.sign = TenantSigningKey{"tenant-vectors", *ts};
-    VenueKey venue{*vk, *vs};
-    VenuePublic vp = venuePublic(venue);
 
     out["about"] = "Vectors of the whole AnchorBolt E2E suite, written by `anchorbolt e2e-selftest make-vectors`. "
                    "The keys are fixed test keys. Bytes are base64url.";
     out["suite"] = Json{{"kem", kKemMlkem768X25519}, {"kdf", kKdfHkdfSha256}, {"aead", kAeadAes256Gcm}, {"sig", kSigMldsa44Ed25519}};
     out["tenant"] = Json{{"tenantId", t.sec.pub.tenantId}, {"kem", b64(tk->pk)}, {"sig", b64(ts->pk)},
-                         {"decryptKey", b64(exportTenantSecret(t.sec))}, {"signingKey", b64(exportTenantSigningKey(t.sign))},
+                         {"kemSeed", b64(B(tk->seed))}, {"mldsaSeed", b64(B(ts->mldsaSeed))},
+                         {"ed25519Seed", b64(B(ts->edSeed))},
                          {"keyId", b64(keyId(t.sec.pub))}, {"pairingCode", pairingCode(t.sec.pub)}};
-    out["venue"] = venueJson(vp);
-    out["venue"]["mldsaSeed"] = b64(B(vs->mldsaSeed));
-    out["venue"]["ed25519Seed"] = b64(B(vs->edSeed));
-    out["cert"] = Json{{"appId", "app-vectors"}, {"generation", 3}, {"bytes", b64(makeCert(t, "app-vectors", vp, 3))}};
     Rotation rot;
     rot.tenantId = t.sec.pub.tenantId;
     rot.generation = 2;
@@ -1740,32 +1146,28 @@ bool makeSuiteVectors(Json& out) {
     out["rotation"] = Json{{"generation", 2}, {"timeMs", rot.timeMs}, {"newKem", b64(rot.newKem)}, {"newSig", b64(rot.newSig)},
                            {"bytes", b64(signRotation(rot, t.sec.pub, t.sign))}};
 
-    Json envs = Json::array();
+    Json messages = Json::array();
     uint64_t seq = 9007199254740993ULL;   // above 2^53
     for (uint8_t k = 1; k <= 8; k++) {
         Meta m{t.sec.pub.tenantId, "app-vectors", (Kind)k, seq++, 1766300000000LL + k};
         string text = k == 1 ? "" : string("vector ") + kindName((Kind)k) + " / \xe8\xa8\x98\xe9\x8c\xb2";
         Bytes eseed = B(fixedSecret("eseed ml-kem " + to_string(k))), x = B(fixedSecret("eseed x25519 " + to_string(k)));
         eseed.insert(eseed.end(), x.begin(), x.end());
-        Envelope e;
-        e.keyId = keyId(t.sec.pub);
-        e.venueKeyId = venueKeyId(vp);
-        Bytes aad = buildAad(m, e.keyId);
+        KemEnc enc{};
+        Bytes aad = buildAad(m, keyId(t.sec.pub));
         hpke::Context ctx;
-        if (!hpke::setupBaseS(t.sec.pub.kem, infoFor(m.kind), e.enc, ctx, &eseed)) return false;
+        if (!hpke::setupBaseS(t.sec.pub.kem, infoFor(m.kind), enc, ctx, &eseed)) return false;
         auto ct = ctx.seal(aad, B(text));
         if (!ct) return false;
-        e.ct = *ct;
-        if (!sigSign(venue.sig, envelopeSigInput(aad, e), e.sig)) return false;
-        envs.push_back(Json{{"meta", metaJson(m)}, {"eseed", b64(eseed)}, {"pt", b64(B(text))}, {"aad", b64(aad)},
+        messages.push_back(Json{{"meta", metaJson(m)}, {"eseed", b64(eseed)}, {"pt", b64(B(text))}, {"aad", b64(aad)},
                             {"key", b64(ctx.key)}, {"baseNonce", b64(ctx.baseNonce)}, {"exporterSecret", b64(ctx.exporterSecret)},
                             {"chunkKey", b64(ctx.exportSecret(B(exportLabel(Export::ChunkKey)), 32))},
                             {"liveKey", b64(ctx.exportSecret(B(exportLabel(Export::LiveKey)), 32))},
-                            {"env", b64(encodeEnvelope(e))}});
+                            {"enc", b64(enc)}, {"ct", b64(*ct)}});
         // The seq goes through JSON as text: above 2^53 a browser would round it.
-        envs.back()["meta"]["seq"] = to_string(m.seq);
+        messages.back()["meta"]["seq"] = to_string(m.seq);
     }
-    out["envelopes"] = envs;
+    out["hpke"] = messages;
     Json recs = Json::array();
     for (uint64_t c : {(uint64_t)0, (uint64_t)1, (uint64_t)9007199254740993ULL}) {
         Bytes header = B("header " + to_string(c)), pt = B("record " + to_string(c));
@@ -1781,7 +1183,7 @@ bool makeSuiteVectors(Json& out) {
 
 void runSuiteVectors(Results& r, const Json& file) {
     int before = r.checks;
-    // Recompute the whole file; only the signatures may differ.
+    // Recompute the whole file; only the rotation signature may differ.
     Json own;
     r.check(makeSuiteVectors(own), "suite vectors recomputed");
     auto cut = [](const Json& j) {
@@ -1789,39 +1191,42 @@ void runSuiteVectors(Results& r, const Json& file) {
         b.resize(b.size() > kSignatureLen ? b.size() - kSignatureLen : 0);
         return b;
     };
-    for (const char* k : {"suite", "tenant", "venue", "records"}) r.check(own[k] == file.value(k, Json()), string("suite vectors: ") + k);
-    for (const char* k : {"cert", "rotation"}) {
-        Json a = own[k], b = file.value(k, Json::object());
-        r.check(!cut(a["bytes"]).empty() && cut(a["bytes"]) == cut(b["bytes"]), string("suite vectors: ") + k + " bytes");
-        a.erase("bytes");
-        b.erase("bytes");
-        r.check(a == b, string("suite vectors: ") + k);
-    }
-    const Json fe = file.value("envelopes", Json::array());
-    r.check(fe.size() == 8 && own["envelopes"].size() == 8, "suite vectors: 8 envelopes");
-    for (size_t i = 0; i < fe.size() && i < own["envelopes"].size(); i++) {
-        Json a = own["envelopes"][i], b = fe[i];
-        r.check(!cut(a["env"]).empty() && cut(a["env"]) == cut(b["env"]), "suite vectors: envelope bytes " + to_string(i));
-        a.erase("env");
-        b.erase("env");
-        r.check(a == b, "suite vectors: envelope " + to_string(i) + " key, nonce, exports");
-    }
-    // The file's own signatures verify and its envelopes open.
-    auto t = tenantFromJson(file.value("tenant", Json::object()));
+    for (const char* k : {"suite", "tenant", "records", "hpke"}) r.check(own[k] == file.value(k, Json()), string("suite vectors: ") + k);
+    Json a = own["rotation"], b = file.value("rotation", Json::object());
+    r.check(!cut(a["bytes"]).empty() && cut(a["bytes"]) == cut(b["bytes"]), "suite vectors: rotation bytes");
+    a.erase("bytes");
+    b.erase("bytes");
+    r.check(a == b, "suite vectors: rotation");
+    const Json messages = file.value("hpke", Json::array());
+    r.check(messages.size() == 8 && own["hpke"].size() == 8, "suite vectors: 8 HPKE messages");
+    // The file's rotation verifies and its HPKE messages open.
+    const Json tj = file.value("tenant", Json::object());
+    auto t = tenantFromJson(tj);
     r.check((bool)t, "suite vectors: tenant");
     if (!t) return;
-    auto sec = importTenantSecret(unb64(file["tenant"]["decryptKey"]), *t);
-    auto cert = verifyVenueCert(unb64(file["cert"]["bytes"]), *t, file["cert"]["appId"], seen(3, venueFromJson(file["venue"])));
-    r.check(sec && importTenantSigningKey(unb64(file["tenant"]["signingKey"]), *t), "suite vectors: exported tenant keys import");
-    r.check((bool)cert && !verifyVenueCert(unb64(file["cert"]["bytes"]), *t, file["cert"]["appId"], seen(4, venueFromJson(file["venue"]))), "suite vectors: cert, generation 3");
+    Secret32 seed, mldsaSeed, edSeed;
+    bool seeds = fill(seed.b, unb64(tj.value("kemSeed", Json()))) &&
+                 fill(mldsaSeed.b, unb64(tj.value("mldsaSeed", Json()))) &&
+                 fill(edSeed.b, unb64(tj.value("ed25519Seed", Json())));
+    auto kem = seeds ? kemFromSeed(seed) : nullopt;
+    auto sig = seeds ? sigFromSeeds(mldsaSeed, edSeed) : nullopt;
+    bool keys = kem && sig && kem->pk == t->kem && sig->pk == t->sig;
+    r.check(keys, "suite vectors: tenant seeds match public keys");
     r.check(verifyRotation(unb64(file["rotation"]["bytes"]), *t, 1) && !verifyRotation(unb64(file["rotation"]["bytes"]), *t, 2),
             "suite vectors: rotation to generation 2");
-    if (!sec || !cert) return;
-    for (auto& e : fe) {
+    if (!keys) return;
+    for (auto& e : messages) {
         Json mj = e["meta"];
         mj["seq"] = strtoull(mj.value("seq", "0").c_str(), nullptr, 10);
-        auto pt = open(metaFrom(mj), unb64(e["env"]), *sec, *cert);
-        r.check(pt && *pt == unb64(e["pt"]), "suite vectors: envelope seq " + e["meta"].value("seq", "") + " opens");
+        Meta m = metaFrom(mj);
+        KemEnc enc{};
+        hpke::Context ctx;
+        bool ready = fill(enc, unb64(e["enc"])) && hpke::setupBaseR(enc, seed, infoFor(m.kind), ctx);
+        auto pt = ready ? ctx.open(buildAad(m, keyId(*t)), unb64(e["ct"])) : nullopt;
+        r.check(pt && *pt == unb64(e["pt"]), "suite vectors: HPKE seq " + e["meta"].value("seq", "") + " opens");
+        r.check(ready && ctx.exportSecret(B(exportLabel(Export::ChunkKey)), 32) == unb64(e["chunkKey"]) &&
+                    ctx.exportSecret(B(exportLabel(Export::LiveKey)), 32) == unb64(e["liveKey"]),
+                "suite vectors: HPKE exported keys");
     }
     cout << "suite vectors: " << (r.checks - before) << " checks" << endl;
 }
@@ -1829,10 +1234,6 @@ void runSuiteVectors(Results& r, const Json& file) {
 // Mean time of each operation, over about half a second each.
 int runBench() {
     TenantKeys t = makeTenant("tenant-bench");
-    auto venue = venueKeyGenerate();
-    if (!venue) return 1;
-    auto cert = certify(t, "app-1", venuePublic(*venue));
-    if (!cert) return 1;
     bool allOk = true;
     auto time = [&](const string& name, auto f) {
         using clock = chrono::steady_clock;
@@ -1857,14 +1258,24 @@ int runBench() {
     time("KEM encapsulate", [&] { return kemEncap(t.sec.pub.kem, enc, ss); });
     time("KEM decapsulate", [&] { return kemDecap(t.sec.kemSeed, enc, ss2); });
     time("signature keygen", [&] { return (bool)sigGenerate(); });
-    time("sign", [&] { return sigSign(venue->sig, msg, sig); });
-    time("verify", [&] { return sigVerify(venue->sig.pk, msg, sig); });
+    time("sign", [&] { return sigSign(t.sign.key, msg, sig); });
+    time("verify", [&] { return sigVerify(t.sec.pub.sig, msg, sig); });
     for (size_t n : {(size_t)1024, (size_t)262144}) {
         Meta m{"tenant-bench", "app-1", Kind::Log, 1, 1766300000000LL};
-        Bytes pt = randomPayload(n), env;
+        Bytes pt = randomPayload(n), ct;
         string of = " " + to_string(n / 1024) + " KiB";
-        time("seal" + of, [&] { auto e = seal(m, t.sec.pub, *venue, pt); if (e) env = *e; return (bool)e; });
-        time("open" + of, [&] { return (bool)open(m, env, t.sec, *cert); });
+        Bytes aad = buildAad(m, keyId(t.sec.pub)), info = infoFor(m.kind);
+        time("HPKE seal" + of, [&] {
+            hpke::Context ctx;
+            if (!hpke::setupBaseS(t.sec.pub.kem, info, enc, ctx)) return false;
+            auto c = ctx.seal(aad, pt);
+            if (c) ct = *c;
+            return (bool)c;
+        });
+        time("HPKE open" + of, [&] {
+            hpke::Context ctx;
+            return hpke::setupBaseR(enc, t.sec.kemSeed, info, ctx) && (bool)ctx.open(aad, ct);
+        });
     }
     return allOk ? 0 : 1;
 }
@@ -1888,6 +1299,16 @@ Json recordsJson(const Secret32& key, Kind kind, int n, const string& label) {
     return arr;
 }
 
+// Cross JSON: tenant.json is {tenantId, kem, sig, keyId, pairingCode}.
+// cross-seal writes {keyId, pairingCode, hpke, chunk, live, cppTenant,
+// rotationByCpp}; cppTenant has the same public fields as tenant.json.
+// hpke has 32 {meta, enc, ct, pt} entries (kinds 1..8, four plaintexts each).
+// chunk and live each have {meta, enc, ct, pt, records}, with four records
+// under the context's exported chunk-key or live-key. Bytes are base64url.
+// state.json is {cppTenant: {tenantId, kem, sig, kemSeed, mldsaSeed, ed25519Seed}}.
+// cross-open reads {hpke, chunk, live, rotation} from the browser: the same
+// message/record fields, encrypted to cppTenant, and a rotation signed by
+// the browser's tenant. The scratch state contains only test keys.
 int crossSeal(const vector<string>& a) {
     if (a.size() != 4) { cerr << "usage: e2e-selftest cross-seal <tenant.json> <out.json> <state.json>\n"; return 2; }
     Results r;
@@ -1897,62 +1318,47 @@ int crossSeal(const vector<string>& a) {
     if (!tenant) return r.report("cross-seal");
     r.check(b64(keyId(*tenant)) == tj->value("keyId", ""), "key_id matches the browser's");
     r.check(pairingCode(*tenant) == tj->value("pairingCode", ""), "pairing code matches the browser's");
-    Bytes browserNonce = unb64(tj->value("browserNonce", Json()));
 
-    auto venue = venueKeyGenerate();
     TenantKeys cppTenant = makeTenant("cpp-tenant");
-    r.check((bool)venue, "venue keygen");
-    if (!venue) return r.report("cross-seal");
-    VenuePublic vp = venuePublic(*venue);
-
+    auto message = [&](const Meta& m, const Bytes& pt, hpke::Context& ctx) -> optional<Json> {
+        KemEnc enc{};
+        if (!hpke::setupBaseS(tenant->kem, infoFor(m.kind), enc, ctx)) return nullopt;
+        auto ct = ctx.seal(buildAad(m, keyId(*tenant)), pt);
+        if (!ct) return nullopt;
+        return Json{{"meta", metaJson(m)}, {"enc", b64(enc)}, {"ct", b64(*ct)}, {"pt", b64(pt)}};
+    };
     Json out;
-    out["venue"] = venueJson(vp);
     out["keyId"] = b64(keyId(*tenant));
     out["pairingCode"] = pairingCode(*tenant);
-    Json envs = Json::array();
+    Json messages = Json::array();
     int seq = 0;
     for (uint8_t k = 1; k <= 8; k++) {
         for (string text : {string(""), string("hello"), string("日本語のログ行 ✓"), string("")}) {
             Meta m{tenant->tenantId, "app-" + to_string(k), (Kind)k, (uint64_t)seq++,
                    1766300000000LL + seq};
             Bytes pt = text.empty() && seq % 2 ? randomPayload(100000) : B(text);
-            auto env = seal(m, *tenant, *venue, pt);
-            r.check((bool)env, "seal kind " + to_string(k));
-            if (env) envs.push_back(Json{{"meta", metaJson(m)}, {"env", b64(*env)}, {"pt", b64(pt)}});
+            hpke::Context ctx;
+            auto e = message(m, pt, ctx);
+            r.check((bool)e, "seal kind " + to_string(k));
+            if (e) messages.push_back(*e);
         }
     }
-    out["envelopes"] = envs;
-    {
-        Meta m{tenant->tenantId, "app-1", Kind::Log, 1000, 1766300001000LL};
-        Secret32 key;
-        auto env = seal(m, *tenant, *venue, B("chunk stream 1"), Export::ChunkKey, &key);
-        r.check((bool)env, "chunk setup seal");
-        out["chunk"] = Json{{"meta", metaJson(m)}, {"env", b64(env.value_or(Bytes{}))},
-                            {"pt", b64(B("chunk stream 1"))},
-                            {"records", recordsJson(key, Kind::Log, 4, "chunk")}};
-    }
-    {
-        Meta m{tenant->tenantId, "app-1", Kind::Live, 1, 1766300002000LL};
-        Secret32 key;
-        auto env = liveSetupSeal(m, *tenant, *venue, browserNonce, key);
-        r.check((bool)env, "live setup seal");
-        out["live"] = Json{{"meta", metaJson(m)}, {"env", b64(env.value_or(Bytes{}))},
-                           {"records", recordsJson(key, Kind::Live, 4, "live")}};
-    }
-    // Venue binding: venue A signs an envelope claiming "app-b", an app the
-    // browser has certified only venue B for. The browser must refuse it.
-    {
-        auto venueB = venueKeyGenerate();
-        r.check((bool)venueB, "venue B keygen");
-        if (venueB) {
-            Meta m{tenant->tenantId, "app-b", Kind::Event, 9, 1766300002500LL};
-            auto env = seal(m, *tenant, *venue, B("not from app-b"));
-            out["venueB"] = venueJson(venuePublic(*venueB));
-            out["impostor"] = Json{{"meta", metaJson(m)}, {"env", b64(env.value_or(Bytes{}))}};
-        }
-    }
-    // C++ as the signer for the browser to verify: a venue cert and a
-    // rotation statement under cppTenant.
+    out["hpke"] = messages;
+    auto stream = [&](const char* name, const Meta& m, const Bytes& pt, Export exp) {
+        hpke::Context ctx;
+        auto e = message(m, pt, ctx);
+        r.check((bool)e, string(name) + " setup seal");
+        if (!e) return;
+        Bytes key = ctx.exportSecret(B(exportLabel(exp)), 32);
+        r.check(key.size() == 32, string(name) + " key export");
+        if (key.size() != 32) return;
+        (*e)["records"] = recordsJson(S(key), m.kind, 4, name);
+        r.check((*e)["records"].size() == 4, string(name) + " records sealed");
+        out[name] = *e;
+    };
+    stream("chunk", Meta{tenant->tenantId, "app-1", Kind::Log, 1000, 1766300001000LL}, B("chunk stream 1"), Export::ChunkKey);
+    stream("live", Meta{tenant->tenantId, "app-1", Kind::Live, 1, 1766300002000LL}, B("live stream 1"), Export::LiveKey);
+    // C++ signs a rotation statement under cppTenant for the browser.
     {
         TenantKeys next = makeTenant(cppTenant.sec.pub.tenantId);
         Rotation rot;
@@ -1966,23 +1372,19 @@ int crossSeal(const vector<string>& a) {
                                 {"sig", b64(cppTenant.sec.pub.sig)},
                                 {"keyId", b64(keyId(cppTenant.sec.pub))},
                                 {"pairingCode", pairingCode(cppTenant.sec.pub)}};
-        out["certByCpp"] = b64(makeCert(cppTenant, "app-cpp", vp, 4));
-        out["rotationByCpp"] = b64(signRotation(rot, cppTenant.sec.pub, cppTenant.sign));
+        Bytes rotation = signRotation(rot, cppTenant.sec.pub, cppTenant.sign);
+        r.check(!rotation.empty(), "C++ rotation signed");
+        out["rotationByCpp"] = b64(rotation);
     }
-    // A nonce for the browser's live setup (C++ plays the browser there).
-    Bytes cppNonce = randomPayload(24);
-    out["cppNonce"] = b64(cppNonce);
-
-    Json state{{"venue", venueJson(vp)},
-               {"cppTenant", Json{{"tenantId", cppTenant.sec.pub.tenantId},
+    Json state{{"cppTenant", Json{{"tenantId", cppTenant.sec.pub.tenantId},
                                   {"kem", b64(cppTenant.sec.pub.kem)},
                                   {"sig", b64(cppTenant.sec.pub.sig)},
-                                  {"decryptKey", b64(exportTenantSecret(cppTenant.sec))},
-                                  {"signingKey", b64(exportTenantSigningKey(cppTenant.sign))}}},
-               {"cppNonce", b64(cppNonce)}};
+                                  {"kemSeed", b64(B(cppTenant.sec.kemSeed))},
+                                  {"mldsaSeed", b64(B(cppTenant.sign.key.mldsaSeed))},
+                                  {"ed25519Seed", b64(B(cppTenant.sign.key.edSeed))}}}};
     r.check(writeJson(a[2], out), "write out.json");
     r.check(writeJson(a[3], state), "write state.json");
-    cout << "cross-seal: " << envs.size() << " envelopes, 4 chunk records, 4 live records" << endl;
+    cout << "cross-seal: " << messages.size() << " hpke messages, 4 chunk records, 4 live records" << endl;
     return r.report("cross-seal");
 }
 
@@ -1997,77 +1399,68 @@ int crossOpen(const vector<string>& a) {
     auto jsTenant = tenantFromJson(*tj);
     r.check((bool)jsTenant, "browser tenant public key");
 
-    VenuePublic venue = venueFromJson((*sj)["venue"]);
     TenantKeys cppTenant;
     {
         const Json& ct = (*sj)["cppTenant"];
         auto pub = tenantFromJson(ct);
-        auto sec = pub ? importTenantSecret(unb64(ct["decryptKey"]), *pub) : nullopt;
-        auto sign = pub ? importTenantSigningKey(unb64(ct["signingKey"]), *pub) : nullopt;
-        r.check(sec && sign, "cppTenant reloads");
-        if (!sec || !sign) return r.report("cross-open");
-        cppTenant.sec = *sec;
-        cppTenant.sign = *sign;
+        Secret32 kemSeed, mldsaSeed, edSeed;
+        bool seeds = fill(kemSeed.b, unb64(ct.value("kemSeed", Json()))) &&
+                     fill(mldsaSeed.b, unb64(ct.value("mldsaSeed", Json()))) &&
+                     fill(edSeed.b, unb64(ct.value("ed25519Seed", Json())));
+        auto kem = seeds ? kemFromSeed(kemSeed) : nullopt;
+        auto sig = seeds ? sigFromSeeds(mldsaSeed, edSeed) : nullopt;
+        bool keys = pub && kem && sig && kem->pk == pub->kem && sig->pk == pub->sig;
+        r.check(keys, "cppTenant reloads");
+        if (!keys) return r.report("cross-open");
+        cppTenant.sec = TenantSecret{*pub, kemSeed};
+        cppTenant.sign = TenantSigningKey{pub->tenantId, *sig};
     }
-    Bytes cppNonce = unb64((*sj)["cppNonce"]);
-
-    // The browser's own "venue" key signed these.
-    VenuePublic jsVenue = venueFromJson((*jj)["venue"]);
-    r.check(b64(venueKeyId(jsVenue)) == (*jj)["venue"].value("keyId", ""), "venue key id matches the browser's");
-    // C++ holds cppTenant here, so it certifies the browser's venue key for
-    // each app the browser sealed for (what the admin's browser does on pairing).
-    auto certFor = [&](const string& appId, const VenuePublic& v) {
-        return certify(cppTenant, appId, v);
+    auto openMessage = [&](const Meta& m, const Bytes& encBytes, const Bytes& ct, hpke::Context& ctx) -> optional<Bytes> {
+        KemEnc enc{};
+        if (!fill(enc, encBytes) || !hpke::setupBaseR(enc, cppTenant.sec.kemSeed, infoFor(m.kind), ctx)) return nullopt;
+        return ctx.open(buildAad(m, keyId(cppTenant.sec.pub)), ct);
     };
 
     int opened = 0;
-    for (auto& e : (*jj)["envelopes"]) {
+    for (auto& e : (*jj)["hpke"]) {
         Meta m = metaFrom(e["meta"]);
-        Bytes env = unb64(e["env"]), pt = unb64(e["pt"]);
-        string tag = "js envelope seq " + to_string(m.seq);
-        auto cv = certFor(m.appId, jsVenue);
-        r.check((bool)cv, tag + " cert");
-        if (!cv) continue;
-        const VerifiedVenue& jsVenueCert = *cv;
-        r.check(verifyEnvelope(m, env, jsVenueCert), tag + " verify");
-        auto o = open(m, env, cppTenant.sec, jsVenueCert);
+        Bytes enc = unb64(e["enc"]), ct = unb64(e["ct"]), pt = unb64(e["pt"]);
+        string tag = "js HPKE seq " + to_string(m.seq);
+        hpke::Context ctx;
+        auto o = openMessage(m, enc, ct, ctx);
         r.check(o && *o == pt, tag + " open");
         if (o && *o == pt) opened++;
-        if (!env.empty()) {
-            for (size_t off : {(size_t)3, (size_t)30, env.size() / 2, env.size() - 2490, env.size() - 70, env.size() - 1}) {
-                Bytes t = env;
-                t[off] ^= 0x01;
-                r.check(!open(m, t, cppTenant.sec, jsVenueCert), tag + " flipped byte " + to_string(off) + " fails");
+        // Sample the encapsulation and ciphertext separately, without the
+        // removed envelope header or signature offsets.
+        for (bool flipEnc : {true, false}) {
+            const Bytes& bytes = flipEnc ? enc : ct;
+            if (bytes.empty()) continue;
+            for (size_t off : {(size_t)3, (size_t)30, bytes.size() / 2, bytes.size() - 6, bytes.size() - 70, bytes.size() - 1}) {
+                if (off >= bytes.size()) continue;
+                Bytes changed = bytes;
+                changed[off] ^= 0x01;
+                hpke::Context altered;
+                r.check(!openMessage(m, flipEnc ? changed : enc, flipEnc ? ct : changed, altered),
+                        tag + (flipEnc ? " enc" : " ct") + " flipped byte " + to_string(off) + " fails");
             }
-            Meta mm = m;
-            mm.seq++;
-            r.check(!open(mm, env, cppTenant.sec, jsVenueCert), tag + " other seq fails");
-            auto ov = certFor(m.appId, venue);
-            r.check(ov && !open(m, env, cppTenant.sec, *ov), tag + " other venue key fails");
         }
+        Meta mm = m;
+        mm.seq++;
+        hpke::Context altered;
+        r.check(!openMessage(mm, enc, ct, altered), tag + " other seq fails");
     }
-    auto streams = [&](const char* name, Kind kind, bool live) {
+    auto streams = [&](const char* name, Kind kind, Export exp) {
         const Json& s = (*jj)[name];
         Meta m = metaFrom(s["meta"]);
-        Bytes env = unb64(s["env"]);
-        Secret32 key;
-        bool ok = false;
-        auto cv = certFor(m.appId, jsVenue);
-        r.check((bool)cv, string(name) + " cert");
-        if (!cv) return;
-        const VerifiedVenue& jsVenueCert = *cv;
-        if (live) {
-            auto k = liveSetupOpen(m, env, cppTenant.sec, jsVenueCert, cppNonce);
-            ok = (bool)k;
-            if (k) key = *k;
-            Bytes other = cppNonce;
-            other[1] ^= 1;
-            r.check(!liveSetupOpen(m, env, cppTenant.sec, jsVenueCert, other), string(name) + " setup with another nonce fails");
-        } else {
-            auto o = open(m, env, cppTenant.sec, jsVenueCert, Export::ChunkKey, &key);
-            ok = o && *o == unb64(s["pt"]);
-        }
+        hpke::Context ctx;
+        auto o = openMessage(m, unb64(s["enc"]), unb64(s["ct"]), ctx);
+        bool ok = m.kind == kind && o && *o == unb64(s["pt"]);
         r.check(ok, string(name) + " setup opens");
+        if (!ok) return;
+        Bytes exported = ctx.exportSecret(B(exportLabel(exp)), 32);
+        r.check(exported.size() == 32, string(name) + " key export");
+        if (exported.size() != 32) return;
+        Secret32 key = S(exported);
         RecordOpener op(key, kind);
         for (auto& rec : s["records"]) {
             uint64_t c = rec.value("counter", (uint64_t)0);
@@ -2080,47 +1473,16 @@ int crossOpen(const vector<string>& a) {
             r.check(pt && *pt == unb64(rec["pt"]), string(name) + " record " + to_string(c) + " opens");
         }
     };
-    streams("chunk", Kind::Log, false);
-    streams("live", Kind::Live, true);
+    streams("chunk", Kind::Log, Export::ChunkKey);
+    streams("live", Kind::Live, Export::LiveKey);
 
-    // Venue binding: the browser's venue A signed an envelope claiming
-    // "js-impostor", an app certified here for venue B only.
-    {
-        const Json& im = (*jj)["impostor"];
-        Meta m = metaFrom(im["meta"]);
-        Bytes env = unb64(im["env"]);
-        VenuePublic vb = venueFromJson((*jj)["venueB"]);
-        auto cB = certFor(m.appId, vb);
-        r.check(cB && !verifyEnvelope(m, env, *cB) && !open(m, env, cppTenant.sec, *cB),
-                "impostor: venue B's cert for js-impostor refuses venue A's envelope");
-        auto cA = certFor("js-1", jsVenue);
-        r.check(cA && !verifyEnvelope(m, env, *cA) && !open(m, env, cppTenant.sec, *cA),
-                "impostor: venue A's cert for js-1 refuses its envelope claiming js-impostor");
-    }
-
-    // The browser's tenant signed a venue cert for our venue and a rotation.
+    // The browser's tenant signed a rotation.
     if (jsTenant) {
-        auto c = verifyVenueCert(unb64((*jj)["cert"]), *jsTenant, "app-1", seen(5, venue));
-        r.check(c && c->venue().kem == venue.kem && c->venue().sig == venue.sig && c->appId() == "app-1" &&
-                    c->generation() == 5,
-                "browser-made venue cert verifies");
-        r.check(!verifyVenueCert(unb64((*jj)["cert"]), *jsTenant, "app-1", seen(6, venue)), "browser venue cert refused below generation 6");
-        r.check(!verifyVenueCert(unb64((*jj)["cert"]), *jsTenant, "app-1", seen(5, jsVenue)), "browser venue cert refused for another venue key at generation 5");
-        // The browser exported its tenant's two secrets.
-        auto sec = importTenantSecret(unb64((*jj)["decryptKey"]), *jsTenant);
-        auto sign = importTenantSigningKey(unb64((*jj)["signingKey"]), *jsTenant);
-        r.check(sec && sign, "the browser's exported tenant keys import");
-        r.check(!importTenantSecret(unb64((*jj)["signingKey"]), *jsTenant) &&
-                    !importTenantSigningKey(unb64((*jj)["decryptKey"]), *jsTenant),
-                "the browser's exported tenant keys do not import as each other");
-        Bytes cb = unb64((*jj)["cert"]);
-        if (!cb.empty()) { cb[cb.size() / 2] ^= 1; }
-        r.check(!verifyVenueCert(cb, *jsTenant, "app-1", kNoCert), "changed browser venue cert fails");
         auto rot = verifyRotation(unb64((*jj)["rotation"]), *jsTenant, 1);
         r.check(rot && rot->generation == 2, "browser-made rotation verifies (generation 2 over 1)");
         r.check(!verifyRotation(unb64((*jj)["rotation"]), *jsTenant, 2), "browser rotation refused at generation 2");
     }
-    cout << "cross-open: " << opened << " browser envelopes opened" << endl;
+    cout << "cross-open: " << opened << " browser hpke messages opened" << endl;
     return r.report("cross-open");
 }
 
@@ -2133,13 +1495,6 @@ int cmdSelftest(const vector<string>& args) {
     }
     if (!args.empty() && args[0] == "cross-seal") return crossSeal(args);
     if (!args.empty() && args[0] == "cross-open") return crossOpen(args);
-    if (args.size() == 2 && args[0] == "venue-key") {
-        string err;
-        auto v = loadOrCreateVenueKey(args[1], &err);
-        if (!v) { cerr << "e2e-selftest: " << err << endl; return 1; }
-        cout << hex(venueKeyId(venuePublic(*v))) << endl;
-        return 0;
-    }
     if (args.size() == 2 && args[0] == "make-vectors") {
         Json out;
         bool ok = makeSuiteVectors(out) && writeJson(args[1], out);
@@ -2187,11 +1542,9 @@ int cmdSelftest(const vector<string>& args) {
     runHybridTests(r);
     runLowOrderTests(r);
     runFormatTests(r);
-    runTenantSecretTests(r);
-    runEnvelopeTests(r);
+    runHpkeRecordTests(r);
     runStatementTests(r);
     runCounterTests(r);
-    runVenueKeyFileTests(r);
     cout << "other checks: " << (r.checks - before) << endl;
     return r.report("e2e-selftest");
 }

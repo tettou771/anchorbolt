@@ -1,8 +1,4 @@
 #include "E2E.h"
-#include "DataDir.h"
-#include "FileUtil.h"
-
-#include <TrussC.h>   // tc::Json
 
 #include <psa/crypto.h>
 #include <mbedtls/platform_util.h>   // mbedtls_platform_zeroize
@@ -11,16 +7,12 @@
 #include "pqc/pqc.h"
 
 #include <atomic>
+#include <cctype>
 #include <cstring>
 #include <mutex>
-
-#ifndef _WIN32
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
+#include <utility>
 
 using namespace std;
-namespace fs = std::filesystem;
 
 namespace e2e {
 
@@ -663,53 +655,6 @@ Bytes buildAad(const Meta& m, const Bytes& kid) {
     return a;
 }
 
-static bool encodeEnvelopeBody(const Envelope& e, Bytes& out) {
-    putU8(out, e.ver);
-    putBE(out, e.kem, 2);
-    putBE(out, e.kdf, 2);
-    putBE(out, e.aead, 2);
-    putBE(out, e.sigId, 2);
-    if (!putStr16(out, e.keyId)) return false;
-    put(out, e.enc.data(), e.enc.size());
-    if (e.ct.size() > 0xffffffffULL) return false;
-    putBE(out, e.ct.size(), 4);
-    put(out, e.ct);
-    return putStr16(out, e.venueKeyId);
-}
-
-Bytes encodeEnvelope(const Envelope& e) {
-    Bytes out;
-    if (!encodeEnvelopeBody(e, out)) return {};
-    put(out, e.sig.data(), e.sig.size());
-    return out;
-}
-
-optional<Envelope> decodeEnvelope(const Bytes& b) {
-    Reader r(b);
-    Envelope e;
-    e.ver = (uint8_t)r.be(1);
-    e.kem = (uint16_t)r.be(2);
-    e.kdf = (uint16_t)r.be(2);
-    e.aead = (uint16_t)r.be(2);
-    e.sigId = (uint16_t)r.be(2);
-    e.keyId = r.str16();
-    r.raw(e.enc.data(), e.enc.size());
-    size_t ctLen = (size_t)r.be(4);
-    e.ct = r.bytes(ctLen);
-    e.venueKeyId = r.str16();
-    r.raw(e.sig.data(), e.sig.size());
-    if (!r.done()) return nullopt;
-    return e;
-}
-
-Bytes envelopeSigInput(const Bytes& aad, const Envelope& e) {
-    Bytes m = str("anchorbolt/e2e/v1/envelope-sig");
-    putBE(m, aad.size(), 4);
-    put(m, aad);
-    if (!encodeEnvelopeBody(e, m)) return {};
-    return m;
-}
-
 optional<Key32> tenantKeyHash(const TenantPublic& t) {
     Bytes m = str("anchorbolt/tenant-key/v1");
     if (!putName(m, t.tenantId)) return nullopt;
@@ -743,205 +688,6 @@ bool pairingCodeMatches(const TenantPublic& t, const string& code) {
            ctEqual((const uint8_t*)norm.data(), (const uint8_t*)want.data(), want.size());
 }
 
-// --- the two exported tenant secrets ---
-
-static const char kDecryptKeyTag[] = "anchorbolt/tenant-decrypt-key/v1";
-static const char kSigningKeyTag[] = "anchorbolt/tenant-signing-key/v1";
-
-// tag | str16 tenant_id | u16 suite: what each form starts with.
-static bool secretHead(const char* tag, const string& tenantId, uint16_t suite, Bytes& out) {
-    put(out, tag);
-    if (!putName(out, tenantId)) return false;
-    putBE(out, suite, 2);
-    return true;
-}
-
-Bytes exportTenantSecret(const TenantSecret& s) {
-    Bytes out;
-    out.reserve(256 + s.pub.tenantId.size());   // no reallocation leaves a copy behind
-    if (!secretHead(kDecryptKeyTag, s.pub.tenantId, kKemMlkem768X25519, out)) return {};
-    put(out, s.kemSeed.data(), 32);
-    return out;
-}
-
-optional<TenantSecret> importTenantSecret(const Bytes& b, const TenantPublic& pinned) {
-    Bytes head;
-    if (!sigPublicValid(pinned.sig) ||
-        !secretHead(kDecryptKeyTag, pinned.tenantId, kKemMlkem768X25519, head) ||
-        b.size() != head.size() + 32 || !equal(head.begin(), head.end(), b.begin()))
-        return nullopt;
-    TenantSecret s;
-    s.pub = pinned;
-    memcpy(s.kemSeed.data(), b.data() + head.size(), 32);
-    auto kp = kemFromSeed(s.kemSeed);
-    if (!kp || kp->pk != pinned.kem) return nullopt;
-    return s;
-}
-
-Bytes exportTenantSigningKey(const TenantSigningKey& k) {
-    Bytes out;
-    out.reserve(256 + k.tenantId.size());
-    if (!secretHead(kSigningKeyTag, k.tenantId, kSigMldsa44Ed25519, out)) return {};
-    put(out, k.key.mldsaSeed.data(), 32);
-    put(out, k.key.edSeed.data(), 32);
-    return out;
-}
-
-optional<TenantSigningKey> importTenantSigningKey(const Bytes& b, const TenantPublic& pinned) {
-    Bytes head;
-    if (!secretHead(kSigningKeyTag, pinned.tenantId, kSigMldsa44Ed25519, head) ||
-        b.size() != head.size() + 64 || !equal(head.begin(), head.end(), b.begin()))
-        return nullopt;
-    Secret32 m, ed;
-    memcpy(m.data(), b.data() + head.size(), 32);
-    memcpy(ed.data(), b.data() + head.size() + 32, 32);
-    auto kp = sigFromSeeds(m, ed);
-    if (!kp || kp->pk != pinned.sig) return nullopt;
-    return TenantSigningKey{pinned.tenantId, *kp};
-}
-
-VenuePublic venuePublic(const VenueKey& v) { return VenuePublic{v.kem.pk, v.sig.pk}; }
-
-Bytes venueKeyId(const VenuePublic& v) {
-    Bytes m = str("anchorbolt/venue-key/v1");
-    putKeys(m, v.kem, v.sig);
-    Key32 h{};
-    if (!sha256(m.data(), m.size(), h)) return {};
-    return Bytes(h.begin(), h.begin() + kKeyIdLen);
-}
-
-optional<VenueKey> venueKeyGenerate() {
-    auto kem = kemGenerate();
-    auto sig = sigGenerate();
-    if (!kem || !sig) return nullopt;
-    return VenueKey{*kem, *sig};
-}
-
-// Wipe every string value of a parsed JSON tree in place.
-static void wipeStrings(tc::Json& j) {
-    if (j.is_string()) {
-        auto& s = j.get_ref<string&>();
-        wipe(s.data(), s.size());
-    } else if (j.is_structured()) {
-        for (auto& child : j) wipeStrings(child);
-    }
-}
-
-fs::path venueKeyPath() { return datadir::stateBase() / "venue-key.json"; }
-
-optional<VenueKey> loadOrCreateVenueKey(const fs::path& file, string* err) {
-    auto fail = [&](const string& m) -> optional<VenueKey> {
-        if (err) *err = m;
-        return nullopt;
-    };
-    error_code ec;
-    if (!fs::exists(file, ec)) {
-        if (ec) return fail("cannot check " + file.string() + ": " + ec.message());
-        auto v = venueKeyGenerate();
-        if (!v) return fail("no venue key made: the crypto library did not initialise "
-                            "(no OS random source?)");
-        const string kemId = to_string(kKemMlkem768X25519), sigId = to_string(kSigMldsa44Ed25519);
-        string body;
-        body.reserve(8192);   // no reallocation leaves a copy of the secrets behind
-        auto secret = [&](const Secret32& k) {
-            string b = base64url(k.data(), 32);
-            body += b;
-            wipe(&b[0], b.size());
-        };
-        body += "{\"v\":1,\"kem\":{\"id\":" + kemId + ",\"seed\":\"";
-        secret(v->kem.seed);
-        body += "\",\"pk\":\"" + base64url(v->kem.pk.data(), v->kem.pk.size()) +
-                "\"},\"sig\":{\"id\":" + sigId + ",\"mldsaSeed\":\"";
-        secret(v->sig.mldsaSeed);
-        body += "\",\"ed25519Seed\":\"";
-        secret(v->sig.edSeed);
-        body += "\",\"pk\":\"" + base64url(v->sig.pk.data(), v->sig.pk.size()) + "\"}}\n";
-        auto made = fileutil::createOwnerOnly(file, body);
-        wipe(&body[0], body.size());
-        if (made == fileutil::Create::Failed)
-            return fail("cannot write the venue key to " + file.string() +
-#ifdef _WIN32
-                        " (is the directory writable?)");
-#else
-                        " (is the directory writable, on a filesystem with hard links?)");
-#endif
-        if (made == fileutil::Create::Created) {
-            fileutil::removeStaleTemps(file);
-            return v;
-        }
-        // Another process was faster: drop this key and load that one.
-    }
-    // A run that died while creating the key has left its own in a temp file.
-    fileutil::removeStaleTemps(file);
-#ifndef _WIN32
-    struct stat st{};
-    if (::stat(file.c_str(), &st) != 0) return fail("cannot read " + file.string());
-    if (st.st_uid != ::geteuid())
-        return fail("venue key " + file.string() + " belongs to another user; run anchorbolt as "
-                    "its owner, or remove the file to make a new key (then pair again)");
-    if (st.st_mode & 077) {
-        char mode[8];
-        snprintf(mode, sizeof mode, "%03o", (unsigned)(st.st_mode & 0777));
-        return fail("venue key " + file.string() + " can be read by other users (mode " + mode +
-                    "); run: chmod 600 '" + file.string() + "'");
-    }
-#endif
-    const string bad = "venue key " + file.string() +
-                       " is damaged; remove it to make a new key (then pair this venue again)";
-    // Every copy of the text that this function makes is wiped: the file is
-    // read into one string of its size, and the parsed strings are wiped in
-    // place. What cannot be reached is the JSON parser's own token buffer,
-    // which it frees without wiping.
-    string body;
-    const auto got = fileutil::readSecretFile(file, 65536, body);
-    if (got != fileutil::ReadResult::Ok) {
-        if (!body.empty()) wipe(&body[0], body.size());
-        return fail(got == fileutil::ReadResult::TooLarge ? bad : "cannot read " + file.string());
-    }
-    VenueKey v;
-    bool ok = false;
-    tc::Json j;
-    try {
-        j = tc::Json::parse(body);
-        auto field = [&](const char* group, const char* name, uint8_t* out, size_t len) {
-            if (!j.contains(group) || !j[group].is_object() || !j[group].contains(name) ||
-                !j[group][name].is_string())
-                return false;
-            auto d = base64urlDecode(j[group][name].get_ref<const string&>());
-            bool good = d && d->size() == len;
-            if (good) memcpy(out, d->data(), len);
-            if (d) wipe(*d);
-            return good;
-        };
-        auto suite = [&](const char* group, uint16_t id) {
-            return j.contains(group) && j[group].is_object() && j[group].value("id", 0) == id;
-        };
-        KemPublic kpk{};
-        SigPublic spk{};
-        Secret32 kemSeed, mldsaSeed, edSeed;
-        if (j.value("v", 0) == 1 && suite("kem", kKemMlkem768X25519) &&
-            suite("sig", kSigMldsa44Ed25519) && field("kem", "seed", kemSeed.data(), 32) &&
-            field("kem", "pk", kpk.data(), kpk.size()) &&
-            field("sig", "mldsaSeed", mldsaSeed.data(), 32) &&
-            field("sig", "ed25519Seed", edSeed.data(), 32) &&
-            field("sig", "pk", spk.data(), spk.size())) {
-            auto kem = kemFromSeed(kemSeed);
-            auto sig = sigFromSeeds(mldsaSeed, edSeed);
-            if (kem && sig && kem->pk == kpk && sig->pk == spk) {
-                v.kem = *kem;
-                v.sig = *sig;
-                ok = true;
-            }
-        }
-    } catch (...) {
-        ok = false;
-    }
-    wipeStrings(j);
-    wipe(body.data(), body.size());
-    if (!ok) return fail(bad);
-    return v;
-}
-
 const char* exportLabel(Export e) {
     switch (e) {
     case Export::ChunkKey: return "chunk-key";
@@ -949,86 +695,6 @@ const char* exportLabel(Export e) {
     case Export::None: break;
     }
     return "";
-}
-
-static bool doExport(const hpke::Context& ctx, Export exp, Secret32* out) {
-    if (exp == Export::None) return true;
-    if (!out) return false;
-    Bytes k = ctx.exportSecret(str(exportLabel(exp)), 32);
-    if (k.size() != 32) return false;
-    memcpy(out->data(), k.data(), 32);
-    wipe(k);
-    return true;
-}
-
-optional<Bytes> seal(const Meta& m, const TenantPublic& to, const VenueKey& from, const Bytes& pt,
-                     Export exp, Secret32* exported) {
-    Envelope e;
-    e.keyId = keyId(to);
-    e.venueKeyId = venueKeyId(venuePublic(from));
-    if (e.keyId.size() != kKeyIdLen || e.venueKeyId.size() != kKeyIdLen) return nullopt;
-    Bytes aad = buildAad(m, e.keyId);
-    Bytes info = infoFor(m.kind);
-    if (aad.empty() || info.empty()) return nullopt;
-    hpke::Context ctx;
-    if (!hpke::setupBaseS(to.kem, info, e.enc, ctx)) return nullopt;
-    auto ct = ctx.seal(aad, pt);
-    if (!ct) return nullopt;
-    e.ct = std::move(*ct);
-    if (!doExport(ctx, exp, exported)) return nullopt;
-    Bytes sigIn = envelopeSigInput(aad, e);
-    if (sigIn.empty() || !sigSign(from.sig, sigIn, e.sig)) return nullopt;
-    Bytes out = encodeEnvelope(e);
-    if (out.empty()) return nullopt;
-    return out;
-}
-
-// Certificate binding + decode + suite + signature. Fills e and aad.
-static bool verifyInto(const Meta& m, const Bytes& envelope, const VerifiedVenue& cert,
-                       Envelope& e, Bytes& aad) {
-    // The certificate must speak for exactly this tenant and app.
-    if (m.tenantId != cert.tenantId() || m.appId != cert.appId()) return false;
-    const VenuePublic& from = cert.venue();
-    Bytes vkid = venueKeyId(from);
-    if (vkid.size() != kKeyIdLen) return false;
-    auto d = decodeEnvelope(envelope);
-    if (!d) return false;
-    e = std::move(*d);
-    // The one suite of the pinned keys, whatever the message says.
-    if (e.ver != kVersion || e.kem != kKemMlkem768X25519 || e.kdf != kKdfHkdfSha256 ||
-        e.aead != kAeadAes256Gcm || e.sigId != kSigMldsa44Ed25519 || e.keyId.size() != kKeyIdLen ||
-        e.venueKeyId.size() != kKeyIdLen || e.ct.size() < Nt)
-        return false;
-    if (!ctEqual(e.venueKeyId, vkid)) return false;
-    aad = buildAad(m, e.keyId);
-    if (aad.empty()) return false;
-    Bytes sigIn = envelopeSigInput(aad, e);
-    return !sigIn.empty() && sigVerify(from.sig, sigIn, e.sig);
-}
-
-bool verifyEnvelope(const Meta& m, const Bytes& envelope, const VerifiedVenue& from) {
-    Envelope e;
-    Bytes aad;
-    return verifyInto(m, envelope, from, e, aad);
-}
-
-optional<Bytes> open(const Meta& m, const Bytes& envelope, const TenantSecret& tenant,
-                     const VerifiedVenue& from, Export exp, Secret32* exported) {
-    Bytes kid = keyId(tenant.pub);
-    // The certificate must come from this tenant key.
-    if (kid.size() != kKeyIdLen || !ctEqual(from.tenantKeyId(), kid)) return nullopt;
-    Envelope e;
-    Bytes aad;
-    if (!verifyInto(m, envelope, from, e, aad)) return nullopt;
-    if (!ctEqual(e.keyId, kid)) return nullopt;
-    Bytes info = infoFor(m.kind);
-    if (info.empty()) return nullopt;
-    hpke::Context ctx;
-    if (!hpke::setupBaseR(e.enc, tenant.kemSeed, info, ctx)) return nullopt;
-    auto pt = ctx.open(aad, e.ct);
-    if (!pt) return nullopt;
-    if (!doExport(ctx, exp, exported)) { wipe(*pt); return nullopt; }
-    return pt;
 }
 
 // ---------------------------------------------------------------------------
@@ -1105,135 +771,17 @@ optional<Bytes> RecordOpener::open(uint64_t counter, const Bytes& header, const 
 }
 
 // ---------------------------------------------------------------------------
-// live setup
+// rotation statement
 
-optional<Bytes> liveSetupSeal(const Meta& m, const TenantPublic& to, const VenueKey& from,
-                              const Bytes& browserNonce, Secret32& liveKey) {
-    if (m.kind != Kind::Live || browserNonce.size() < kMinBrowserNonce ||
-        browserNonce.size() > kMaxBrowserNonce)
-        return nullopt;
-    Bytes pt;
-    putU8(pt, kVersion);
-    putU8(pt, (uint8_t)browserNonce.size());
-    put(pt, browserNonce);
-    return seal(m, to, from, pt, Export::LiveKey, &liveKey);
-}
-
-optional<Secret32> liveSetupOpen(const Meta& m, const Bytes& envelope, const TenantSecret& tenant,
-                                 const VerifiedVenue& from, const Bytes& browserNonce) {
-    if (m.kind != Kind::Live) return nullopt;
-    Secret32 key;
-    auto pt = open(m, envelope, tenant, from, Export::LiveKey, &key);
-    if (!pt) return nullopt;
-    bool ok = pt->size() >= 2 && (*pt)[0] == kVersion && (*pt)[1] == pt->size() - 2 &&
-              ctEqual(Bytes(pt->begin() + 2, pt->end()), browserNonce);
-    if (!ok) return nullopt;
-    return key;
-}
-
-// ---------------------------------------------------------------------------
-// venue certificate
-
-static const char kCertTag[] = "anchorbolt/venue-cert/v1";
 static const char kRotateTag[] = "anchorbolt/rotate/v1";
 
-static bool encodeVenueCertBody(const VenueCert& c, Bytes& out) {
-    putU8(out, c.ver);
-    putBE(out, c.sigId, 2);
-    if (!putName(out, c.tenantId) || !putName(out, c.appId)) return false;
-    putBE(out, c.generation, 8);
-    putKeys(out, c.venue.kem, c.venue.sig);
-    return true;
-}
-
-Bytes encodeVenueCert(const VenueCert& c) {
-    Bytes out;
-    if (!encodeVenueCertBody(c, out)) return {};
-    put(out, c.sig.data(), c.sig.size());
-    return out;
-}
-
-optional<VenueCert> decodeVenueCert(const Bytes& b) {
-    Reader r(b);
-    VenueCert c;
-    c.ver = (uint8_t)r.be(1);
-    c.sigId = (uint16_t)r.be(2);
-    c.tenantId = r.name();
-    c.appId = r.name();
-    c.generation = r.be(8);
-    bool suites = readKeys(r, c.venue.kem, c.venue.sig);
-    r.raw(c.sig.data(), c.sig.size());
-    if (!r.done() || !suites) return nullopt;
-    return c;
-}
-
-Bytes venueCertSigInput(const VenueCert& c) {
-    Bytes m = str(kCertTag);
-    if (!encodeVenueCertBody(c, m)) return {};
-    return m;
-}
-
-// What a certificate or rotation statement is signed over, from the bytes that
+// What a rotation statement is signed over, from the bytes that
 // arrived: the tag and everything before the signature.
 static Bytes receivedSigInput(const char* tag, const Bytes& b) {
     Bytes m = str(tag);
     put(m, b.data(), b.size() - kSignatureLen);   // the decoder has checked the length
     return m;
 }
-
-Bytes signVenueCert(VenueCert c, const TenantSigningKey& key) {
-    if (c.generation == 0 || c.tenantId != key.tenantId) return {};
-    Bytes in = venueCertSigInput(c);
-    if (in.empty() || !sigSign(key.key, in, c.sig)) return {};
-    return encodeVenueCert(c);
-}
-
-RememberedCert RememberedCert::none() {
-    RememberedCert r;
-    r.none_ = true;
-    return r;
-}
-
-RememberedCert RememberedCert::of(uint64_t generation, const Bytes& venueKeyId) {
-    RememberedCert r;
-    r.generation_ = generation;
-    r.venueKeyId_ = venueKeyId;
-    return r;
-}
-
-bool RememberedCert::allows(uint64_t generation, const Bytes& venueKeyId) const {
-    if (generation == 0) return false;
-    if (none_) return true;
-    // An uninitialised or damaged memory allows nothing.
-    if (generation_ == 0 || venueKeyId_.size() != kKeyIdLen) return false;
-    return generation > generation_ ||
-           (generation == generation_ && ctEqual(venueKeyId, venueKeyId_));
-}
-
-optional<VerifiedVenue> verifyVenueCert(const Bytes& cert, const TenantPublic& tenant,
-                                        const string& expectedAppId,
-                                        const RememberedCert& remembered) {
-    auto c = decodeVenueCert(cert);
-    if (!c || c->ver != kVersion || c->sigId != kSigMldsa44Ed25519 ||
-        c->tenantId != tenant.tenantId || c->appId != expectedAppId)
-        return nullopt;
-    Bytes kid = keyId(tenant), vkid = venueKeyId(c->venue);
-    if (kid.size() != kKeyIdLen || vkid.size() != kKeyIdLen) return nullopt;
-    if (!remembered.allows(c->generation, vkid)) return nullopt;
-    if (!sigVerify(tenant.sig, receivedSigInput(kCertTag, cert), c->sig)) return nullopt;
-    if (!kemPublicValid(c->venue.kem) || !sigPublicValid(c->venue.sig)) return nullopt;
-    VerifiedVenue v;
-    v.tenantId_ = c->tenantId;
-    v.appId_ = c->appId;
-    v.generation_ = c->generation;
-    v.venue_ = c->venue;
-    v.venueKeyId_ = vkid;
-    v.tenantKeyId_ = kid;
-    return v;
-}
-
-// ---------------------------------------------------------------------------
-// rotation statement
 
 static bool encodeRotationBody(const Rotation& r, Bytes& out) {
     putU8(out, r.ver);
