@@ -397,13 +397,23 @@ REMAIN=$((25 - (SECONDS - QUIET_START)))
 if [ "$REMAIN" -gt 0 ]; then await "$REMAIN" has_summary >/dev/null 2>&1 || true; fi
 no_summary && result PASS '5a. no summary before burst' || result FAIL '5a. unexpected pre-burst summary'
 
+# The burst must reach the server inside one message window (10 s here),
+# which opens at the server's receipt of its first message: the first five
+# are stored, the other seven counted into one summary. start drains the
+# inbox once per poll (1 s with --watchdog-timeout 3) and then ships the
+# records, so the last message reaches the server up to about 1 s after it
+# was written, plus the push latency. BURST_MAX_SEC leaves 1 s for the poll
+# and 2 s for that latency on a loaded host; a slower burst could spill
+# into a second window, so it is a precondition failure, not a result.
+BURST_WINDOW_SEC=10
+BURST_MAX_SEC=7
 BURST_OK=1
 BURST_START=$(python3 -I -c 'import time; print(time.monotonic())')
 for i in 1 2 3 4 5; do send "burst n$i" || BURST_OK=0; sleep 0.05; done
 for i in 1 2 3 4; do send --alert "burst a$i" || BURST_OK=0; sleep 0.05; done
 for i in 6 7 8; do send "burst n$i" || BURST_OK=0; sleep 0.05; done
 BURST_SEC=$(python3 -I -c 'import sys, time; print("%.3f" % (time.monotonic() - float(sys.argv[1])))' "$BURST_START")
-log "5b. burst took ${BURST_SEC}s (window 10 s)"
+log "5b. burst took ${BURST_SEC}s (at most ${BURST_MAX_SEC} s to fit the ${BURST_WINDOW_SEC} s window)"
 SUMMARY='7 messages not shown (limit 5/min): 4 alert, 3 note'
 burst_rows() {
     jq -e --arg summary "$SUMMARY" '
@@ -420,8 +430,8 @@ burst_ready() {
     api /api/alert/smoke | jq '.alerts' | burst_rows || return 1
     notified "$SUMMARY" && probe settled "$BURST_TARGET" 2>/dev/null
 }
-if ! python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= 5 else 1)' "$BURST_SEC"; then
-    result FAIL "5b: precondition: the burst took ${BURST_SEC}s (window 10 s)"
+if ! python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= float(sys.argv[2]) else 1)' "$BURST_SEC" "$BURST_MAX_SEC"; then
+    result FAIL "5b: precondition: the burst took ${BURST_SEC}s, over ${BURST_MAX_SEC} s (it must reach the server inside the ${BURST_WINDOW_SEC} s window)"
 elif ! BURST_TARGET=$(probe target); then
     result FAIL '5b: precondition: cannot read burst record target'
 elif [ "$BURST_OK" -eq 1 ] && await 45 burst_ready &&

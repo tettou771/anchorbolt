@@ -6,8 +6,8 @@
 # supervises it and streams live view to a local `anchorbolt-server serve` while a
 # browser stream watches at 30 fps and live input flows (moves at ~20/s, a
 # click a second). For 20 s, every 200 ms, start's connections to the app
-# are counted (ss), and a separate client asks the app for health every
-# 0.5 s. Checks:
+# are counted (ss; longer, up to 60 s, until there are 20 samples), and a
+# separate client asks the app for health every 0.5 s. Checks:
 #   a. start never holds more than 3 connections to the app, so one worker
 #      stays free for others, and does hold 2 or more at once (live captures
 #      overlap): counted both by ss samples of start's ESTABLISHED sockets and
@@ -22,7 +22,8 @@
 #      while the app's replies wait for a delayed ACK (~13 fps)
 #   c. the separate client is always answered within 1 s
 #   e. every click arrives (each by its x; the last ones sent get up to
-#      5 s, as the app sees them after start's next poll), none refused
+#      5 s, as the app sees them after start's next poll), none refused;
+#      more than 10 sent (it waits up to 60 s more for them)
 #   h. a slower capture (90 ms, so live would want 3 calls at once): still
 #      at most 3 connections, the separate client still answered within 1 s
 #   i. captures of 6.5 s each, so start's slots stay busy longer than the
@@ -268,14 +269,17 @@ print(json.dumps({"status": r.status, "n": n}))
 PY
 
 # The other client: health from the app every 0.5 s on a connection of its
-# own (closed after each call), for <secs>. Prints {n, fails, max_ms}.
+# own (closed after each call), for <secs>; with [min calls], on past <secs>
+# until it has made them (a loaded host may fit fewer in <secs>), up to
+# 3 x <secs>. Prints {n, fails, max_ms}.
 cat > "$T/probe.py" <<'PY'
 import http.client, json, sys, time
 port, secs = int(sys.argv[1]), float(sys.argv[2])
+need = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                    "params": {"name": "tc_get_health", "arguments": {}}})
-n, fails, worst, t_end = 0, 0, 0.0, time.time() + secs
-while time.time() < t_end:
+n, fails, worst, start = 0, 0, 0.0, time.time()
+while time.time() < start + secs or (n < need and time.time() < start + 3 * secs):
     t0 = time.time()
     try:
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=6)
@@ -335,12 +339,14 @@ PY
 # ESTABLISHED connections to the app (its own sockets, by pid) and TIME_WAIT
 # sockets on the app's port. One line per sample: "<established> <time_wait>".
 # The pid only shows for a socket older than ss's read of /proc, so short
-# connections may be missed (held.py has the app's exact count). Bounded by
-# time, not by count, so a slow socket tool cannot stretch the sections
-# after it; fewer than one sample a second fails.
+# connections may be missed (held.py has the app's exact count). It needs
+# one sample per second of <secs>: on a loaded host a sample can take well
+# over 200 ms, so it goes on past <secs> until it has them, up to 3 x <secs>
+# (so a stuck socket tool cannot stretch the sections after it much), and
+# fails only when that cap passes first.
 sample_conns() {  # $1 = secs, $2 = out file
-    local end=$((SECONDS + $1)) n=0 failed=0
-    while [ "$SECONDS" -lt "$end" ]; do
+    local soft=$((SECONDS + $1)) cap=$((SECONDS + 3 * $1)) need=$1 n=0 failed=0
+    while [ "$SECONDS" -lt "$soft" ] || { [ "$n" -lt "$need" ] && [ "$SECONDS" -lt "$cap" ]; }; do
         local est tw
         est=$(ab_tcp_count "$START_PID" "$MCP_PORT" established) || { est=9999; failed=1; }
         tw=unavailable
@@ -351,8 +357,11 @@ sample_conns() {  # $1 = secs, $2 = out file
         n=$((n + 1))
         sleep 0.2
     done > "$2"
-    echo "  socket samples: $n in $1 s"
-    [ "$n" -ge "$1" ] || return 1
+    if [ "$n" -lt "$need" ]; then
+        echo "  socket samples: only $n of $need by the cap of $((3 * $1)) s"
+        return 1
+    fi
+    echo "  socket samples: $n (needed $need, nominal $1 s, took $((SECONDS - soft + $1)) s)"
     return "$failed"
 }
 start_conns() { ab_tcp_count "$START_PID" "$MCP_PORT" established || echo 9999; }
@@ -425,10 +434,10 @@ ab_wait_until 90 grep -q 'quality [0-9]*, 30 fps): room' "$T/start.log" || {
 INPUT=$!; ab_track_pid "$INPUT"; BG_PIDS+=("$INPUT")
 input_arrived() { jq -e 'select(.tool == "tc_mouse_move")' "$T/calls.jsonl" >/dev/null 2>&1; }
 ab_wait_until 30 input_arrived || { result FAIL "precondition: live input never reached the app within 30 s; see $T/start.log"; exit 1; }
-python3 -I "$T/probe.py" "$MCP_PORT" 20 > "$T/probe.json" &
+python3 -I "$T/probe.py" "$MCP_PORT" 20 30 > "$T/probe.json" &
 PROBE=$!; ab_track_pid "$PROBE"; BG_PIDS+=("$PROBE")
 N0=$(start_new_conns other); S0=$(start_new_conns shots); T0=$(ab_date now seconds)
-check "a. socket samples available (at least 20 in 20 s)" sample_conns 20 "$T/samples.txt"
+check "a. socket samples available (at least 20, over 20 s or up to 60 s)" sample_conns 20 "$T/samples.txt"
 N1=$(start_new_conns other); S1=$(start_new_conns shots); T1=$(ab_date now seconds)
 ab_wait_or_fail "$PROBE" 180; wait "$PROBE"
 FPS=$(awk -v a="$T0" -v b="$T1" '$1 >= a && $1 <= b {n++} END {printf "%.1f", n / (b - a)}' "$T/frames.txt")
@@ -466,14 +475,20 @@ check "d. live kept 30 fps ($FPS at the stream)" python3 -c "import sys; sys.exi
 # its x, until 6 s have passed: by then the server has expired anything
 # undelivered (kInputExpireSec) and start drops input older than 3 s
 # (kInputStaleSec), so a click still missing is lost, not late. A click
-# the server refused (not 202) is lost too.
+# the server refused (not 202) is lost too. The check wants more than 10
+# clicks; the input loop sends one per 20 inputs, each a curl, so on a
+# loaded host 20 s may hold fewer: let it run until 11 are sent (up to 60 s
+# more; the loop goes on until after section i).
+clicks_sent_enough() { [ "$(ab_count 2>/dev/null < "$T/clicks.sent")" -gt 10 ]; }
+ab_wait_until 60 clicks_sent_enough ||
+    echo "  only $(ab_count 2>/dev/null < "$T/clicks.sent") clicks sent within 60 s more (11 needed)"
 cp "$T/clicks.sent" "$T/clicks.e" 2>/dev/null || : > "$T/clicks.e"
 SENT=$(ab_count < "$T/clicks.e")
 REFUSED=$(awk '$2 != 202 && $2 != "000"' "$T/clicks.e" | ab_count)
 NOT_SENT=$(awk '$2 == "000"' "$T/clicks.e" | ab_count)
 E_UNTIL=$(( $(ab_date now ms) + 6000 ))
 while MISSING=$(clicks_missing "$T/clicks.e"); [ "$MISSING" -gt 0 ] && [ "$(ab_date now ms)" -lt "$E_UNTIL" ]; do sleep 0.1; done
-check "e. every click arrived ($((SENT - MISSING)) of $SENT, $REFUSED refused, $NOT_SENT not sent)" \
+check "e. every click arrived ($((SENT - MISSING)) of $SENT sent, more than 10 needed; $REFUSED refused, $NOT_SENT not sent)" \
     eval '[ "$SENT" -gt 10 ] && [ "$MISSING" = 0 ] && [ "$REFUSED" = 0 ] && [ "$NOT_SENT" = 0 ]'
 
 log "a slow capture (90 ms: live would want 3 at once), 10 s"
@@ -482,7 +497,7 @@ sleep 2
 python3 -I "$T/probe.py" "$MCP_PORT" 10 > "$T/probe2.json" &
 PROBE=$!; ab_track_pid "$PROBE"; BG_PIDS+=("$PROBE")
 T2=$(ab_date now seconds)
-check "h. socket samples available (at least 10 in 10 s)" sample_conns 10 "$T/samples2.txt"
+check "h. socket samples available (at least 10, over 10 s or up to 30 s)" sample_conns 10 "$T/samples2.txt"
 T3=$(ab_date now seconds)
 ab_wait_or_fail "$PROBE" 180; wait "$PROBE"
 FPS2=$(awk -v a="$T2" -v b="$T3" '$1 >= a && $1 <= b {n++} END {printf "%.1f", n / (b - a)}' "$T/frames.txt")
