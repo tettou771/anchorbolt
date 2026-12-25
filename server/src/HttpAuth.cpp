@@ -456,7 +456,9 @@ string rawRequest(int port, const string& request, int seconds = 5) {
     auto ready = [&](bool writing) {
         auto left = chrono::duration_cast<chrono::microseconds>(deadline - chrono::steady_clock::now()).count();
         if (left <= 0) return false;
-        timeval wait{(long)(left / 1000000), (long)(left % 1000000)};
+        timeval wait{};
+        wait.tv_sec = static_cast<decltype(wait.tv_sec)>(left / 1000000);
+        wait.tv_usec = static_cast<decltype(wait.tv_usec)>(left % 1000000);
         fd_set fds;
         FD_ZERO(&fds);
         FD_SET(sock.fd, &fds);
