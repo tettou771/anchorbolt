@@ -111,9 +111,10 @@ bool operatorsEnabled(const std::string& dataDir);
 // Who is this token? Accepts operator tokens AND login-code session tokens
 // (resolved back to their operator, so revoking the operator kills sessions).
 // nullopt = invalid/revoked. An OAuth access token is never accepted here: it
-// is good on /mcp only (oauth::verifyAccess).
+// is good on /mcp only (oauth::verifyAccess). With *unreadable, nullopt means a
+// registry could not be read: return a server error, not "not signed in".
 std::optional<Operator> verifyOperator(const std::string& dataDir,
-                                       const std::string& tok);
+                                       const std::string& tok, bool* unreadable = nullptr);
 
 // The operator with this name as they are now. nullopt = none; *unknown is set
 // when the registry is missing or cannot be read.
@@ -122,8 +123,10 @@ std::optional<Operator> operatorNamed(const std::string& dataDir,
 
 // The operator bound to exactly this issuer + subject. nullopt for empty inputs,
 // no match, an ambiguous binding, or a missing/unreadable/corrupt registry.
+// *unreadable is true only when the registry could not be read.
 std::optional<Operator> operatorByOidc(const std::string& dataDir,
-                                      const std::string& iss, const std::string& sub);
+                                      const std::string& iss, const std::string& sub,
+                                      bool* unreadable = nullptr);
 
 // The operator's id in `id`, created now if they have none yet.
 Stored ensureOperatorId(const std::string& dataDir, const std::string& name, std::string& id);
@@ -173,14 +176,17 @@ bool inScope(const Operator& op, const std::string& appId,
 // working, sessions and login codes end, and any OpenID Connect binding is dropped.
 // With session, keep this browser signed in when requester is a live os- session
 // of name, or when creating the first operator. Other sessions still end.
-// *session is empty unless the whole change succeeds.
+// *session is empty unless the whole change succeeds. With denied, re-check the
+// requesting admin under the locks (except in open mode); refusal sets *denied
+// and NotFound without changing anything. Omit denied for unchecked CLI use.
 // Ends leftover sessions and login codes even if the name is absent; a later
 // operator of the same name never inherits them. Cleanup failure refuses the mint
 // (Failed), leaving the operator registry unchanged. Missing files are fine.
 std::string mintOperator(const std::string& dataDir, const std::string& name,
                          const std::string& role,
                          const std::vector<std::string>& scope, Stored* how = nullptr,
-                         const std::string& requester = "", std::string* session = nullptr);
+                         const std::string& requester = "", std::string* session = nullptr,
+                         bool* denied = nullptr);
 
 // Why the last refused change on this thread was refused, for a message;
 // empty when it was the lock or nothing.
@@ -209,10 +215,12 @@ Stored bindOperatorOidc(const std::string& dataDir, const std::string& name,
 
 // Remove a binding, end sessions and login codes, and change the id to end OAuth
 // AI clients. Ok also with no binding (the id is then kept).
-Stored unbindOperatorOidc(const std::string& dataDir, const std::string& name);
+// On success *tokenWorks says whether an operator token remains, read under the lock.
+Stored unbindOperatorOidc(const std::string& dataDir, const std::string& name, bool* tokenWorks = nullptr);
 
 // Operators as a JSON array [{name, role, scope, created, oidc?}] for admin UIs.
-tc::Json listOperators(const std::string& dataDir);
+// An unreadable registry returns an empty array with *unreadable = true.
+tc::Json listOperators(const std::string& dataDir, bool* unreadable = nullptr);
 
 // --- app groups ---
 

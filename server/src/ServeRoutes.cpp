@@ -72,6 +72,18 @@ namespace fs = std::filesystem;
 
 namespace serveimpl {
 
+static optional<token::Operator> verifyRequestOperator(const string& dataDir, const string& tok,
+                                                        httplib::Response& res) {
+    if (res.status == 500) return nullopt;
+    bool unreadable = false;
+    auto op = token::verifyOperator(dataDir, tok, &unreadable);
+    if (unreadable) {
+        res.status = 500;
+        res.set_content("the operator registry cannot be read", "text/plain");
+    }
+    return op;
+}
+
 constexpr int kLiveWantedSec = 5;
 constexpr size_t kMaxLiveViewers = 64;   // per app; more than this share the cap
 // A browser's mouse position lasts this long after its last poll that said
@@ -414,9 +426,10 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // session (browser-session cookie) that OVERLAYS it while present — so
     // opening a share link shows the shared view without forgetting who you
     // are; exiting the share (or closing the browser) restores the login.
-    auto cookieToken = [dataDir](const httplib::Request& req) -> string {
+    auto cookieToken = [dataDir](const httplib::Request& req, httplib::Response& res) -> string {
         string sh = httpauth::cookieValue(req, g_cookieNames.share);
-        if (!sh.empty() && token::verifyOperator(dataDir.string(), sh)) return sh;
+        if (!sh.empty() && verifyRequestOperator(dataDir.string(), sh, res)) return sh;
+        if (res.status == 500) return "";
         return httpauth::cookieValue(req, g_cookieNames.session);
     };
     // Minimum-role gate: viewer=1 operator=2 admin=3. Open mode admits all.
@@ -424,7 +437,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                                               httplib::Response& res, int minRank) {
         string d = dataDir.string();
         if (!token::operatorsEnabled(d)) return true;
-        auto op = token::verifyOperator(d, cookieToken(req));
+        auto op = verifyRequestOperator(d, cookieToken(req, res), res);
+        if (res.status == 500) return false;
         if (op && token::roleRank(op->role) >= minRank) return true;
         // 401 = not signed in (UI shows the login overlay); 403 = signed in
         // but this role can't do that (UI hides those controls anyway).
@@ -440,7 +454,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                                                               httplib::Response& res, int minRank) {
         if (!requireRole(req, res, minRank)) return false;
         if (!token::operatorsEnabled(dataDir.string())) return true;
-        if (cookieToken(req).rfind("os-", 0) != 0) {
+        string credential = cookieToken(req, res);
+        if (res.status == 500) return false;
+        if (credential.rfind("os-", 0) != 0) {
             res.status = 401;
             res.set_content("sign in again (dashboard session required)", "text/plain");
             return false;
@@ -450,16 +466,25 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
 
     // The operator behind this request (nullopt in open mode). Used for scope
     // filtering; role gating stays with requireRole above.
-    auto currentOp = [dataDir, cookieToken](const httplib::Request& req)
+    auto currentOp = [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res)
         -> optional<token::Operator> {
         if (!token::operatorsEnabled(dataDir.string())) return nullopt;  // open mode
-        return token::verifyOperator(dataDir.string(), cookieToken(req));
+        auto op = verifyRequestOperator(dataDir.string(), cookieToken(req, res), res);
+        if (!op && res.status != 500) {
+            res.status = 401;
+            res.set_content("unauthorized", "text/plain");
+        }
+        return op;
     };
     // Per-app visibility: every per-app endpoint 404s an out-of-scope app so
     // its existence never leaks to a narrowly-scoped operator. Open mode and
     // unscoped/admin operators see everything.
-    auto appVisible = [dataDir, currentOp](const httplib::Request& req, const string& appId) {
-        return opSeesApp(currentOp(req), dataDir.string(), appId);
+    auto appVisible = [dataDir, currentOp](const httplib::Request& req, httplib::Response& res, const string& appId) {
+        auto op = currentOp(req, res);
+        if (res.status >= 400) return false;
+        if (opSeesApp(op, dataDir.string(), appId)) return true;
+        res.status = 404;
+        return false;
     };
 
     svr.set_payload_max_length(kMaxPayloadBytes);
@@ -670,7 +695,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             return;
         }
         string tok = jsafe::str(body, "token");
-        auto op = token::verifyOperator(dataDir.string(), tok);
+        auto op = verifyRequestOperator(dataDir.string(), tok, res);
+        if (res.status == 500) return;
         if (!op) {
             res.status = 401;
             res.set_content("invalid token", "text/plain");
@@ -714,8 +740,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // pseudo-identity with no operator record to log into.
     routes.Post("/api/my/login-code", [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res) {
         string d = dataDir.string();
-        string credential = cookieToken(req);
-        auto op = token::verifyOperator(d, credential);
+        string credential = cookieToken(req, res);
+        auto op = verifyRequestOperator(d, credential, res);
+        if (res.status == 500) return;
         if (!op) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
         if (op->name == "share") { res.status = 403; res.set_content("forbidden", "text/plain"); return; }
         string code;
@@ -762,7 +789,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             if (tok.rfind("oa-", 0) == 0) {
                 op = oauth::verifyAccess(d, tok);
             } else {
-                op = token::verifyOperator(d, tok.empty() ? cookieToken(req) : tok);
+                op = verifyRequestOperator(d, tok.empty() ? cookieToken(req, res) : tok, res);
+                if (res.status == 500) return;
             }
             if (!op) {
                 oauth::challenge(req, res, !tok.empty());
@@ -837,7 +865,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                             "application/json");
             return;
         }
-        auto op = token::verifyOperator(d, cookieToken(req));
+        auto op = verifyRequestOperator(d, cookieToken(req, res), res);
+        if (res.status == 500) return;
         if (!op) {
             res.status = 401;
             res.set_content("unauthorized", "text/plain");
@@ -848,10 +877,11 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         // Viewing through a share overlay? Say so, and whether a real login is
         // waiting underneath (drives the "shared view — exit" capsule).
         string sh = httpauth::cookieValue(req, g_cookieNames.share);
-        if (!sh.empty() && token::verifyOperator(d, sh)) {
+        if (!sh.empty() && verifyRequestOperator(d, sh, res)) {
             me["share"] = true;
-            me["hasLogin"] = token::verifyOperator(d, httpauth::cookieValue(req, g_cookieNames.session)).has_value();
+            me["hasLogin"] = verifyRequestOperator(d, httpauth::cookieValue(req, g_cookieNames.session), res).has_value();
         }
+        if (res.status == 500) return;
         res.set_content(me.dump(), "application/json");
     });
 
@@ -918,11 +948,13 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     routes.Post("/api/app/description", [dataDir, requireSession, appVisible, currentOp, parseBody](
                                           const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
+        auto op = currentOp(req, res);
+        if (res.status >= 400) return;
         Json body;
         if (!parseBody(req, res, body)) return;
         string app = jsafe::str(body, "app");
         if (!validAppId(app)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
-        if (!appVisible(req, app)) { res.status = 404; return; }
+        if (!appVisible(req, res, app)) return;
         string text, err = cleanDescription(jsafe::str(body, "text"), text);
         if (!err.empty()) { res.status = 400; res.set_content(err, "text/plain"); return; }
         // Only an app this serve knows (it reported, or holds a token).
@@ -940,7 +972,6 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             res.set_content("could not save the description", "text/plain");
             return;
         }
-        auto op = currentOp(req);
         string by = op ? op->name : string("open dashboard");
         serveEvent(dataDir, app, "description",
                    text.empty() ? "description cleared by " + by
@@ -955,11 +986,13 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     routes.Post("/api/app/scheduled-hours", [dataDir, requireSession, appVisible, currentOp, parseBody](
                                               const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
+        auto op = currentOp(req, res);
+        if (res.status >= 400) return;
         Json body;
         if (!parseBody(req, res, body)) return;
         string app = jsafe::str(body, "app");
         if (!validAppId(app)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
-        if (!appVisible(req, app)) { res.status = 404; return; }
+        if (!appVisible(req, res, app)) return;
         if (!body.contains("scheduledHours")) {
             res.status = 400;
             res.set_content("scheduledHours is required (null clears it)", "text/plain");
@@ -990,7 +1023,6 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             lock_guard<mutex> lock(g_hoursProblemMutex);
             g_hoursProblemLogged.erase(app);
         }
-        auto op = currentOp(req);
         string by = op ? op->name : string("open dashboard");
         serveEvent(dataDir, app, "hours",
                    norm.is_null() ? "scheduled hours cleared by " + by
@@ -1009,7 +1041,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     routes.Post("/api/tenant/description", [dataDir, requireSession, currentOp, parseBody](
                                              const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
-        auto op = currentOp(req);
+        auto op = currentOp(req, res);
+        if (res.status >= 400) return;
         if (op && !op->scope.empty()) {
             res.status = 403;
             res.set_content("only an operator who sees every app can change this", "text/plain");
@@ -1053,10 +1086,12 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // anyone in open mode. Viewers and share links get the entry without them.
     routes.Get("/api/approvals", [dataDir, requireRole, currentOp, cookieToken](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
-        auto op = currentOp(req);
+        auto op = currentOp(req, res);
+        if (res.status >= 400) return;
         string d = dataDir.string();
         bool decider = !token::operatorsEnabled(d) ||
-                       (op && token::roleRank(op->role) >= 2 && cookieToken(req).rfind("os-", 0) == 0);
+                       (op && token::roleRank(op->role) >= 2 && cookieToken(req, res).rfind("os-", 0) == 0);
+        if (res.status == 500) return;
         int64_t now = time(nullptr);
         Json list = Json::array();
         lock_guard<mutex> lock(g_approvalsMutex);
@@ -1076,7 +1111,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!parseBody(req, res, body)) return;
         string id = jsafe::str(body, "id");
         bool approve = jsafe::boolean(body, "approve", false);
-        auto op = currentOp(req);
+        auto op = currentOp(req, res);
+        if (res.status >= 400) return;
         {
             lock_guard<mutex> lock(g_approvalsMutex);
             auto it = g_approvals.find(id);
@@ -1216,10 +1252,17 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
 
     routes.Get("/api/admin/operators", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
-        res.set_content(dumpSafeS(token::listOperators(dataDir.string())), "application/json");
+        bool unreadable = false;
+        Json ops = token::listOperators(dataDir.string(), &unreadable);
+        if (unreadable) {
+            res.status = 500;
+            res.set_content("the operator registry cannot be read", "text/plain");
+            return;
+        }
+        res.set_content(dumpSafeS(ops), "application/json");
     });
 
-    routes.Post("/api/admin/operator/new", [operatorStored, dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/admin/operator/new", [operatorStored, dataDir, requireRole, parseBody, parseScope, cookieToken](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
@@ -1229,13 +1272,17 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         size_t clients = oauth::grantsOf(dataDir.string(), name);   // replaced with the operator
         Stored how = Stored::Ok;
         string tok, session;
+        bool denied = false;
+        string requester = cookieToken(req, res);
+        if (res.status == 500) return;
         try { tok = token::mintOperator(dataDir.string(), name, role, parseScope(body.value("scope", Json())),
-                                        &how, httpauth::cookieValue(req, g_cookieNames.session), &session); }
+                                        &how, requester, &session, &denied); }
         catch (const osrandom::Unavailable&) {
             res.status = 500;
             res.set_content("random source unavailable", "text/plain");
             return;
         }
+        if (denied) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
         if (how == Stored::NotFound) { res.status = 400; res.set_content("invalid role (viewer|operator|admin)", "text/plain"); return; }
         if (!operatorStored(res, how)) return;
         // The plaintext token is returned ONCE — the UI shows it and nowhere else.
@@ -1358,7 +1405,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         bool denied = false;
         // The admin is checked again with the mint. A code is only for an
         // existing operator, so there is no open mode here: no credential, no code.
-        string admin = cookieToken(req);
+        string admin = cookieToken(req, res);
+        if (res.status == 500) return;
         if (admin.empty()) {
             res.status = 401; res.set_content("unauthorized", "text/plain"); return;
         }
@@ -1404,7 +1452,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                             how == Stored::Busy ? "busy, try again" : "could not mint session", "text/plain");
             return;
         }
-        auto op = token::verifyOperator(dataDir.string(), sess);  // resolve role for the reply
+        auto op = verifyRequestOperator(dataDir.string(), sess, res);  // resolve role for the reply
+        if (res.status == 500) return;
         res.set_header("Set-Cookie", g_cookieNames.session + "=" + sess + cookieFlags(req) +
                        "; Max-Age=2592000");
         expirePlainCookies(req, res, dataDir);
@@ -1419,7 +1468,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!requireSession(req, res, 2)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
-        if (!appVisible(req, id)) { res.status = 404; return; }
+        if (!appVisible(req, res, id)) return;
         if (!requireJson(req, res)) return;
         Json body = Json::parse(req.body, nullptr, false);
         if (!body.is_object()) {
@@ -1436,7 +1485,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         }
         if (action == "reboot") {
             // The venue names the requester in its event: ours, not the client's.
-            auto op = currentOp(req);
+            auto op = currentOp(req, res);
+            if (res.status >= 400) return;
             body["by"] = (op ? op->name : string("open")) + " (dashboard)";
         }
         markWatched(id);
@@ -1648,7 +1698,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         string id = req.matches[1];
         string name = req.matches[2];
         if (!validAppId(id) || !validAppId(name)) { res.status = 400; return; }
-        if (!appVisible(req, id)) { res.status = 404; return; }
+        if (!appVisible(req, res, id)) return;
         lock_guard<mutex> lock(g_appsMutex);
         auto it = g_apps.find(id);
         if (it == g_apps.end()) { res.status = 404; return; }
@@ -1801,7 +1851,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
-        if (!appVisible(req, id)) { res.status = 404; return; }
+        if (!appVisible(req, res, id)) return;
         Json dates = Json::array();
         for (auto& f : dailyFiles(dataDir, id, "log-")) {
             string n = f.filename().string();          // log-YYYY-MM-DD.jsonl
@@ -1816,7 +1866,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
-        if (!appVisible(req, id)) { res.status = 404; return; }
+        if (!appVisible(req, res, id)) return;
         string range = req.has_param("range") ? req.get_param_value("range") : "all";
         int maxDays = range == "today" ? 1 : range == "month" ? 31 : 1000000;
         auto now = chrono::system_clock::now();
@@ -1870,7 +1920,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
-        if (!appVisible(req, id)) { res.status = 404; return; }
+        if (!appVisible(req, res, id)) return;
         markWatched(id);   // the detail view polls this: its venue polls fast meanwhile
         // ?date=YYYY-MM-DD reads a whole day straight from disk (a static view);
         // no date = the live in-memory ring via the ?after= cursor.
@@ -1920,7 +1970,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
-        if (!appVisible(req, id)) { res.status = 404; return; }
+        if (!appVisible(req, res, id)) return;
         uint64_t after = 0;
         if (req.has_param("after")) {
             try { after = stoull(req.get_param_value("after")); } catch (...) {}
@@ -1948,7 +1998,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!requireRole(req, res, 2)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
-        if (!appVisible(req, id)) { res.status = 404; return; }
+        if (!appVisible(req, res, id)) return;
         lock_guard<mutex> lock(g_appsMutex);
         auto it = g_apps.find(id);
         if (it != g_apps.end()) {
@@ -1968,7 +2018,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
-        if (!appVisible(req, id)) { res.status = 404; return; }
+        if (!appVisible(req, res, id)) return;
         string date = getTimestampString("%Y-%m-%d");
         bool wholeDay = req.has_param("date");
         if (wholeDay) {
@@ -2013,7 +2063,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!requireRole(req, res, 1)) return;
         // Resolve the operator once, then hand each app its group and filter to
         // the in-scope set (open mode / unscoped operators see everything).
-        auto op = currentOp(req);
+        auto op = currentOp(req, res);
+        if (res.status >= 400) return;
         string d = dataDir.string();
         Json groups = token::loadGroups(d);
         Json descs = token::descriptions(d);
@@ -2096,7 +2147,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
-        if (!appVisible(req, id)) { res.status = 404; return; }
+        if (!appVisible(req, res, id)) return;
         string date = req.has_param("date") ? req.get_param_value("date")
                                             : fmtTimePoint(chrono::system_clock::now(), "%Y-%m-%d");
         string ymd;                                    // YYYYMMDD
@@ -2117,7 +2168,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
-        if (!appVisible(req, id)) { res.status = 404; return; }
+        if (!appVisible(req, res, id)) return;
         // ?ts=YYYYMMDD-HHMMSS serves a stored historical frame straight from disk
         // (validated to that exact shape so it can't escape the thumbs dir).
         if (req.has_param("ts")) {
@@ -2175,7 +2226,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                                                  const string& id) {
         if (!requireRole(req, res, kLiveMinRank)) return true;
         if (!validAppId(id)) { res.status = 400; return true; }
-        if (!appVisible(req, id)) { res.status = 404; return true; }
+        if (!appVisible(req, res, id)) return true;
         if (!commandAllowed("live_start")) {
             res.status = 403;
             res.set_content(commandRefusal("live"), "text/plain");
@@ -2325,7 +2376,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         // or session revoked, role lowered, the app out of its scope): the
         // same checks as at the open, every kLiveStreamCheckSec, outside the
         // lock (they read the token registry from disk).
-        auto stillAllowed = [d = dataDir.string(), tok = cookieToken(req), id]() {
+        string credential = cookieToken(req, res);
+        if (res.status == 500) return;
+        auto stillAllowed = [d = dataDir.string(), tok = std::move(credential), id]() {
             if (!token::operatorsEnabled(d)) return true;
             auto op = token::verifyOperator(d, tok);
             return op && token::roleRank(op->role) >= kLiveMinRank && opSeesApp(op, d, id);
@@ -2443,7 +2496,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         }
         string by;
         if (!mode.empty()) {
-            auto op = currentOp(req);   // read before the lock (the token registry is on disk)
+            auto op = currentOp(req, res);
+            if (res.status >= 400) return;
             by = op ? op->name : string("open");
         }
         Json reply;
@@ -2690,7 +2744,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!requireSession(req, res, 2)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
-        if (!appVisible(req, id)) { res.status = 404; return; }
+        if (!appVisible(req, res, id)) return;
         if (!requireJson(req, res)) return;
         Json body = Json::parse(req.body, nullptr, false);
         if (body.is_object()) body = Json::array({body});

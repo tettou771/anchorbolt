@@ -611,10 +611,16 @@ bool resourceOk(const string& resource, const string& base) {
 
 // The dashboard session behind a request. Only a real login counts: a share
 // link, and an operator token put into the cookie by hand, do not.
-optional<token::Operator> sessionOf(const httplib::Request& req) {
+optional<token::Operator> sessionOf(const httplib::Request& req, httplib::Response& res) {
     string tok = g_opt.loginCookie ? g_opt.loginCookie(req) : "";
-    if (tok.rfind("os-", 0) != 0) return nullopt;
-    return token::verifyOperator(g_opt.dataDir, tok);
+    if (tok.rfind("os-", 0) != 0) tok.clear();
+    bool unreadable = false;
+    auto op = token::verifyOperator(g_opt.dataDir, tok, &unreadable);
+    if (unreadable) {
+        res.status = 500;
+        res.set_content("the operator registry cannot be read", "text/plain");
+    }
+    return op;
 }
 
 // A state-changing request from a page of another site carries that site's
@@ -935,11 +941,13 @@ void handleAuthorize(const httplib::Request& req, httplib::Response& res, const 
         replyPage(res, 400, "<div class=\"name\">This link does not work</div>\n<p>" + htmlEscape(r.page) + "</p>\n");
         return;
     }
+    auto op = sessionOf(req, res);
+    if (res.status == 500) return;
     if (!r.error.empty()) {
         // Anyone can register a website's address, so without a login this
         // would send whoever opens the link there: a redirect in our name. An
         // address on the visitor's own computer is no such target.
-        if (!r.target.loopback && !sessionOf(req)) {
+        if (!r.target.loopback && !op) {
             replyPage(res, 400, "<div class=\"name\">This link does not work</div>\n<p>The app's request is not "
                                 "valid: " + htmlEscape(r.errorText) + ".</p>\n");
             return;
@@ -949,7 +957,7 @@ void handleAuthorize(const httplib::Request& req, httplib::Response& res, const 
         res.set_redirect(errorUrl(r, base));
         return;
     }
-    replyPage(res, 200, consentBody(r, sessionOf(req)));
+    replyPage(res, 200, consentBody(r, op));
 }
 
 // Allow or Deny. Everything is checked again: the page is only a form.
@@ -961,7 +969,8 @@ void handleConsent(const httplib::Request& req, httplib::Response& res, const ht
         return;
     }
     if (!sameOrigin(req, base)) { replyError(res, 403, "access_denied", "request from another site"); return; }
-    auto op = sessionOf(req);
+    auto op = sessionOf(req, res);
+    if (res.status == 500) return;
     if (!op) { replyError(res, 401, "login_required", "sign in first"); return; }
     string raw;
     if (!readBody(reader, res, raw)) return;
@@ -1606,7 +1615,8 @@ void mount(httpauth::RouteRecorder& routes, const Options& opt) {
             replyJson(res, Json{{"offered", false}, {"reason", "open"}, {"clients", Json::array()}});
             return;
         }
-        auto op = sessionOf(req);
+        auto op = sessionOf(req, res);
+        if (res.status == 500) return;
         if (!op) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
         Json all, mine = Json::array();
         if (!listGrants(g_opt.dataDir, all)) {
@@ -1625,7 +1635,8 @@ void mount(httpauth::RouteRecorder& routes, const Options& opt) {
     routes.Post("/api/ai-clients/revoke", [](const httplib::Request& req, httplib::Response& res,
                                           const httplib::ContentReader& reader) {
         noStore(res);
-        auto op = sessionOf(req);
+        auto op = sessionOf(req, res);
+        if (res.status == 500) return;
         if (!op) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
         if (!contentTypeIs(req, "application/json")) {
             res.status = 415;

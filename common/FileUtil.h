@@ -234,8 +234,8 @@ Create createOwnerOnly(const std::filesystem::path& target, const std::string& d
 // loses nothing: it gets Exists, as it would have.
 void removeStaleTemps(const std::filesystem::path& target);
 
-// The whole of a secret file, read into data (its final size at once, so no
-// reallocation leaves a copy behind; the caller wipes it). On Windows a file
+// A secret or registry file, read into data (its final size at once, so no
+// reallocation leaves a copy behind; callers wipe secrets). On Windows a file
 // that another process holds for a moment (the one that is just moving it into
 // place, a virus scanner) is waited for, 2 seconds at most.
 enum class ReadResult { Ok, TooLarge, Failed };

@@ -103,14 +103,44 @@ private:
     int left;
 };
 
-bool noCredentials(const TempDir& dir, const string& name) {
-    Json sessions = dir.read("sessions"), codes = dir.read("codes");
-    if (!sessions.is_object() || !codes.is_object()) return false;
-    for (auto& e : sessions) if (jsafe::str(e, "name") == name) return false;
+bool readCredentials(const TempDir& dir, const string& file, Json& out, string* why) {
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        error_code ec;
+        if (!fs::exists(dir.file(file), ec) && !ec) { out = Json::object(); return true; }
+        ifstream in(dir.file(file));
+        if (in) {
+            out = Json::parse(in, nullptr, false);
+            if (out.is_object()) return true;
+            if (why) *why = file + ".json is not an object";
+            return false;
+        }
+        if (attempt < 49) this_thread::sleep_for(chrono::milliseconds(10));
+    }
+    if (why) *why = file + ".json could not be opened after 50 tries";
+    return false;
+}
+
+bool noCredentials(const TempDir& dir, const string& name, string* why = nullptr) {
+    if (why) why->clear();
+    Json sessions, codes;
+    if (!readCredentials(dir, "sessions", sessions, why)) return false;
+    for (auto& e : sessions) if (jsafe::str(e, "name") == name) {
+        if (why) *why = "session of " + name + " remains";
+        return false;
+    }
+    if (!readCredentials(dir, "codes", codes, why)) return false;
     for (auto& e : codes)
-        if (jsafe::str(e, "kind") == "login" && jsafe::str(e, "subject") == name) return false;
+        if (jsafe::str(e, "kind") == "login" && jsafe::str(e, "subject") == name) {
+            if (why) *why = "login code of " + name + " remains";
+            return false;
+        }
     return true;
 }
+
+struct RequireAuth {
+    RequireAuth() { token::setRequireAuth(true); }
+    ~RequireAuth() { token::setRequireAuth(false); }
+};
 } // namespace
 
 namespace token {
@@ -159,14 +189,24 @@ int cmdSelftest(const vector<string>& args) {
             check("identical OIDC binding keeps id and OAuth grant",
                   bindOperatorOidc(d, "alice", origin.iss, origin.sub, true) == Stored::Ok &&
                   jsafe::str(dir.read("operators")["alice"], "id") == id && oauth::verifyAccess(d, tok).has_value());
-            Stored how = replace ? bindOperatorOidc(d, "alice", origin.iss, "other-sub", true) : unbindOperatorOidc(d, "alice");
+            bool tokenWorks = false;
+            Stored how = replace ? bindOperatorOidc(d, "alice", origin.iss, "other-sub", true) : unbindOperatorOidc(d, "alice", &tokenWorks);
             string after = jsafe::str(dir.read("operators")["alice"], "id");
             check(replace ? "OIDC replacement changes id and ends OAuth grant" : "OIDC unbind changes id and ends OAuth grant",
                   how == Stored::Ok && after != id && after.size() == 16 &&
                   after.find_first_not_of('0') != string::npos && !oauth::verifyAccess(d, tok));
-            if (!replace)
-                check("unbound operator keeps id on another unbind", unbindOperatorOidc(d, "alice") == Stored::Ok &&
+            if (!replace) {
+                check("unbind reports the operator token still works", tokenWorks);
+                tokenWorks = false;
+                check("unbound operator keeps id and reports its token on another unbind",
+                      unbindOperatorOidc(d, "alice", &tokenWorks) == Stored::Ok && tokenWorks &&
                       jsafe::str(dir.read("operators")["alice"], "id") == after);
+                Json ops = dir.read("operators");
+                ops["alice"].erase("hash");
+                dir.write("operators", ops.dump());
+                check("unbind reports no operator token when there is no hash",
+                      unbindOperatorOidc(d, "alice", &tokenWorks) == Stored::Ok && !tokenWorks);
+            }
         }
 #ifndef _WIN32
         if (::geteuid() == 0) {
@@ -239,6 +279,71 @@ int cmdSelftest(const vector<string>& args) {
             mintOperator(d, "alice", "admin", {}, &how, expired, &session);
             check("expired requester cannot preserve a session", how == Stored::Ok && session.empty() &&
                   noCredentials(dir, "alice"));
+        }
+        for (bool layout : {false, true}) {
+            TempDir dir(layout);
+            string d = dir.data(), session;
+            Stored how;
+            bool denied = true;
+            string t = mintOperator(d, "alice", "admin", {}, &how, "os-stale", &session, &denied);
+            auto op = verifyOperator(d, session);
+            check("first operator with stale cookie gets a dashboard session", !t.empty() && how == Stored::Ok &&
+                  !denied && session.rfind("os-", 0) == 0 && op && op->name == "alice");
+            for (const string requester : {"", "os-stale"}) {
+                t = mintOperator(d, "bob", "viewer", {}, &how, requester, &session);
+                check("non-first operator gets no anonymous session", !t.empty() && how == Stored::Ok && session.empty());
+            }
+            TempDir required(layout);
+            RequireAuth requireAuth;
+            t = mintOperator(required.data(), "alice", "admin", {}, &how, "", &session);
+            check("require-auth first operator gets no anonymous session", !t.empty() && how == Stored::Ok && session.empty());
+        }
+        for (bool revoke : {false, true}) {
+            TempDir dir(true);
+            string d = dir.data();
+            mintOperator(d, "alice", "admin", {});
+            mintOperator(d, "bob", "viewer", {});
+            string adminSession = mintSession(d, "alice"), session;
+            if (revoke) revokeOperator(d, "alice");
+            else {
+                Json ops = dir.read("operators");
+                ops["alice"]["role"] = "viewer";
+                dir.write("operators", ops.dump());
+            }
+            string before = dir.raw("operators");
+            bool denied = false;
+            Stored how;
+            string t = mintOperator(d, "dave", "viewer", {}, &how, adminSession, &session, &denied);
+            check(revoke ? "revoked admin cannot mint an operator" : "demoted admin cannot mint an operator",
+                  t.empty() && denied && how == Stored::NotFound && session.empty() && dir.raw("operators") == before);
+        }
+        {
+            TempDir dir(true);
+            string d = dir.data(), session;
+            string admin = mintOperator(d, "alice", "admin", {});
+            mintOperator(d, "bob", "viewer", {});
+            string s1 = mintSession(d, "alice"), viewer = mintSession(d, "bob");
+            Stored how;
+            bool denied = true;
+            string t = mintOperator(d, "dave", "viewer", {}, &how, s1, &session, &denied);
+            check("live admin session can mint an operator", !t.empty() && !denied && how == Stored::Ok);
+            denied = true;
+            t = mintOperator(d, "erin", "viewer", {}, &how, admin, &session, &denied);
+            check("live admin operator token can mint an operator", !t.empty() && !denied && how == Stored::Ok);
+            string before = dir.raw("operators");
+            t = mintOperator(d, "frank", "viewer", {}, &how, viewer, &session, &denied);
+            check("viewer session cannot mint an operator", t.empty() && denied && how == Stored::NotFound &&
+                  dir.raw("operators") == before);
+            t = mintOperator(d, "alice", "admin", {}, &how, s1, &session, &denied);
+            string s2 = session;
+            auto op = verifyOperator(d, s2);
+            check("admin self-replacement returns a fresh session", !t.empty() && !denied && how == Stored::Ok &&
+                  s2 != s1 && op && op->name == "alice");
+            before = dir.raw("operators");
+            t = mintOperator(d, "alice", "admin", {}, &how, s1, &session, &denied);
+            op = verifyOperator(d, s2);
+            check("repeated self-replacement with old session is denied", t.empty() && denied && how == Stored::NotFound &&
+                  session.empty() && op && op->name == "alice" && dir.raw("operators") == before);
         }
         for (int failAt : {1, 2, 3, 4}) {
             TempDir dir(true);
@@ -611,6 +716,91 @@ int cmdSelftest(const vector<string>& args) {
             for (auto& batch : minted) for (auto& h : batch) present = present && shares.contains(h);
             check("share mint and revoke cannot resurrect or lose shares", !old.empty() && errors == 0 && present && shares.size() == 80);
         }
+        // Registry reads during concurrent saves.
+        {
+            TempDir dir(true);
+            string d = dir.data(), alice = mintOperator(d, "alice", "admin", {});
+            string session = mintSession(d, "alice");
+            mintOperator(d, "bob", "viewer", {});
+            mintOperator(d, "carol", "viewer", {});
+            atomic<bool> stop{false};
+            atomic<int> reads{0}, writes{0}, refusals{0};
+            Start start(5);
+            vector<thread> workers;
+            workers.emplace_back([&] {
+                start.wait();
+                bool scoped = false;
+                try {
+                    while (!stop) {
+                        if (renewOperator(d, "carol").empty()) ++refusals;
+                        else ++writes;
+                        vector<string> scope = scoped ? vector<string>{"app:one"} : vector<string>{};
+                        scoped = !scoped;
+                        if (setOperatorScope(d, "bob", scope) != Stored::Ok) ++refusals;
+                        else ++writes;
+                    }
+                } catch (...) { ++refusals; }
+            });
+            workers.emplace_back([&] {
+                start.wait();
+                try {
+                    while (!stop) {
+                        string s = mintSession(d, "bob");
+                        if (s.empty()) ++refusals;
+                        else {
+                            ++writes;
+                            if (!revokeSession(d, s)) ++refusals;
+                            else ++writes;
+                        }
+                    }
+                } catch (...) { ++refusals; }
+            });
+            for (int i = 0; i < 2; ++i) workers.emplace_back([&] {
+                start.wait();
+                try {
+                    while (!stop) {
+                        bool unreadable = false, unknown = false;
+                        auto op = verifyOperator(d, alice, &unreadable);
+                        ++reads;
+                        if (unreadable || !op || op->name != "alice") ++refusals;
+                        op = verifyOperator(d, session, &unreadable);
+                        ++reads;
+                        if (unreadable || !op || op->name != "alice") ++refusals;
+                        op = operatorNamed(d, "alice", &unknown);
+                        ++reads;
+                        if (unknown || !op || op->name != "alice") ++refusals;
+                        Json ops = listOperators(d, &unreadable);
+                        ++reads;
+                        bool found = false;
+                        for (auto& e : ops) if (jsafe::str(e, "name") == "alice") found = true;
+                        if (unreadable || !found) ++refusals;
+                        bool enabled = operatorsEnabled(d);
+                        ++reads;
+                        if (!enabled) ++refusals;
+                    }
+                } catch (...) { ++refusals; }
+            });
+            start.wait();
+            this_thread::sleep_for(chrono::seconds(2));
+            stop = true;
+            for (auto& worker : workers) worker.join();
+            check("concurrent reads refuse nothing", refusals == 0 && reads > 0 && writes > 0);
+            cout << "concurrent reads: " << reads << " reads, " << writes << " writes, " << refusals << " refusals" << endl;
+            bool unreadable = false;
+            dir.write("sessions", "[]");
+            auto op = verifyOperator(d, session, &unreadable);
+            check("non-object sessions are unreadable, never empty", !op && unreadable);
+            dir.write("operators", "[]");
+            unreadable = false;
+            op = verifyOperator(d, alice, &unreadable);
+            check("non-object operators are unreadable, never empty", !op && unreadable);
+            unreadable = false;
+            Json ops = listOperators(d, &unreadable);
+            check("non-object operator list reports unreadable", ops.empty() && unreadable && operatorsEnabled(d));
+            unreadable = false;
+            op = operatorByOidc(d, origin.iss, origin.sub, &unreadable);
+            check("non-object OIDC operator registry reports unreadable", !op && unreadable);
+        }
         {
             TempDir dir(true);
             string d = dir.data();
@@ -714,6 +904,14 @@ int cmdSelftest(const vector<string>& args) {
             });
             int cycles = 0;
             bool absent = true;
+            string firstFailure;
+            auto credentialsGone = [&] {
+                string why;
+                if (!noCredentials(dir, "alice", &why)) {
+                    absent = false;
+                    if (firstFailure.empty()) firstFailure = std::move(why);
+                }
+            };
             start.wait();
             auto until = chrono::steady_clock::now() + kStressTime;
             while (chrono::steady_clock::now() < until) {
@@ -721,9 +919,9 @@ int cmdSelftest(const vector<string>& args) {
                 status(how);
                 if (how == Stored::Ok) {
                     ++cycles;
-                    absent = noCredentials(dir, "alice") && absent;
+                    credentialsGone();
                     this_thread::sleep_for(chrono::milliseconds(3));
-                    absent = noCredentials(dir, "alice") && absent;
+                    credentialsGone();
                     status(bindOperatorOidc(d, "alice", origin.iss, origin.sub));
                 } else if (how == Stored::NotFound) ++errors;
                 this_thread::sleep_for(chrono::milliseconds(3));
@@ -748,7 +946,9 @@ int cmdSelftest(const vector<string>& args) {
             check("stress registries parse as objects", dir.read("operators").is_object() &&
                   dir.read("sessions").is_object() && dir.read("codes").is_object());
             cout << "stress: " << cycles << " unbind cycles, " << minted << " worker mints, " << busy
-                 << " busy, " << bobSessions.size() << " bob sessions, " << bobCodes.size() << " bob codes" << endl;
+                 << " busy, " << errors << " errors, " << bobSessions.size() << " bob sessions, " << bobCodes.size() << " bob codes";
+            if (!firstFailure.empty()) cout << "; first failure: " << firstFailure;
+            cout << endl;
         }
     } catch (const exception&) { check("selftest completed without exception", false); }
     cout << "token-selftest: " << checks - fails << " passed, " << fails << " failed";

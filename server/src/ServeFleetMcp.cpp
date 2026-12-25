@@ -211,6 +211,7 @@ string fleetInstructions() {
 // filtering (nullopt = open mode / full visibility). Returns an MCP result.
 Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args,
                    int rank, const optional<token::Operator>& op) {
+    if (!op && token::operatorsEnabled(dataDir.string())) return mcpError("unauthorized");
     auto appArg = [&]() { return args.value("app", ""); };
 
     if (name == "list_apps") {

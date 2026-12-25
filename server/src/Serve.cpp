@@ -738,7 +738,11 @@ int cmdServe(const vector<string>& args) {
     if (!opt.remoteDesktopLinks)
         logNotice("anchorbolt") << "remote desktop IDs and links are not shown on the dashboard"
                                    " (--remote-desktop-links off)";
-    if (token::listOperators(dataDir.string()).empty()) {
+    bool operatorsUnreadable = false;
+    Json operators = token::listOperators(dataDir.string(), &operatorsUnreadable);
+    if (operatorsUnreadable) {
+        logError("anchorbolt") << "the operator registry cannot be read: dashboard access is refused";
+    } else if (operators.empty()) {
         if (opt.requireAuth)
             logNotice("anchorbolt") << "require-auth: no operators yet - the dashboard refuses "
                                        "everyone until one is created (anchorbolt-server token operator new)";

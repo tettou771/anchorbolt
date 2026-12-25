@@ -88,25 +88,23 @@ Reg loadRegistryEx(const fs::path& path, Json& out) {
     out = Json::object();
     error_code ec;
     if (!fs::exists(path, ec) && !ec) return Reg::Missing;   // an error is not "missing"
-    ifstream in(path);
-    if (!in) {
+    string data;
+    auto read = fileutil::readSecretFile(path, 64 * 1024 * 1024, data);
+    if (read == fileutil::ReadResult::TooLarge) {
+        logError("anchorbolt") << path.string() << " is too large";
+        return Reg::Bad;
+    }
+    if (read != fileutil::ReadResult::Ok) {
         logError("anchorbolt") << "cannot read " << path.string();
         return Reg::Bad;
     }
-    Json j = Json::parse(in, nullptr, false);
+    Json j = Json::parse(data, nullptr, false);
     if (!j.is_object()) {
         logError("anchorbolt") << path.string() << " is not a valid JSON object";
         return Reg::Bad;
     }
     out = std::move(j);
     return Reg::Ok;
-}
-
-// Lenient read for registries where an empty view is a safe fallback.
-Json loadRegistry(const fs::path& path) {
-    Json j;
-    loadRegistryEx(path, j);
-    return j;
 }
 
 // Atomic: a crash mid-write leaves the previous file intact.
@@ -424,14 +422,16 @@ Stored bindOperatorOidcImpl(const string& dataDir, const string& name,
 }
 
 Stored unbindOperatorOidcImpl(const string& dataDir, const string& name, bool* had = nullptr,
-                              int* ended = nullptr) {
+                              int* ended = nullptr, bool* tokenWorks = nullptr) {
     resetChange();
+    if (tokenWorks) *tokenWorks = false;
     string freshId;
     do { freshId = secret::mint().substr(0, 16); }
     while (freshId.find_first_not_of('0') == string::npos);
     bool failed = false;
     Stored r = changeOperators(dataDir, [&](Json& ops) {
         if (!ops.contains(name) || !ops[name].is_object()) return false;
+        if (tokenWorks) *tokenWorks = !jsafe::str(ops[name], "hash").empty();
         bool removed = ops[name].erase("oidc") > 0;
         if (had) *had = removed;
         if (removed) {
@@ -581,12 +581,17 @@ bool operatorsEnabled(const string& dataDir) {
     return !t.empty();
 }
 
-optional<Operator> verifyOperator(const string& dataDir, const string& tok) {
+optional<Operator> verifyOperator(const string& dataDir, const string& tok, bool* unreadable) {
+    if (unreadable) *unreadable = false;
+    auto bad = [&]() -> optional<Operator> {
+        if (unreadable) *unreadable = true;
+        return nullopt;
+    };
+    Json ops;
+    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return bad();
     if (tok.empty()) return nullopt;
     // An AI client's token is no login: it must never decide an approval.
     if (tok.rfind("oa-", 0) == 0 || tok.rfind("or-", 0) == 0) return nullopt;
-    Json ops;
-    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return nullopt;  // fail closed
     string hash = sha::sha256Hex(tok);
     // Direct operator token.
     for (auto& [name, entry] : ops.items()) {
@@ -597,7 +602,8 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok) {
     // Login-code session token: resolve the session hash back to a live
     // operator. A revoked operator leaves the session orphaned — treat it as
     // dead and prune it lazily so revocation stays instant here too.
-    Json sessions = loadRegistry(sessionsPath(dataDir));
+    Json sessions;
+    if (loadRegistryEx(sessionsPath(dataDir), sessions) == Reg::Bad) return bad();
     if (sessions.contains(hash) && sessions[hash].is_object()) {
         int64_t now = (int64_t)time(nullptr);
         int64_t exp = jsafe::i64(sessions[hash], "expires");
@@ -608,8 +614,8 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok) {
         // Writes go under the sessions lock, on a fresh copy of the file.
         RegistryLock lock(sessionsGate, fs::path(dataDir) / "sessions.lock");
         if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return nullopt; }
-        if (loadRegistryEx(sessionsPath(dataDir), sessions) == Reg::Bad ||
-            !sessions.contains(hash) || !sessions[hash].is_object()) return nullopt;
+        if (loadRegistryEx(sessionsPath(dataDir), sessions) == Reg::Bad) return bad();
+        if (!sessions.contains(hash) || !sessions[hash].is_object()) return nullopt;
         exp = jsafe::i64(sessions[hash], "expires");
         name = jsafe::str(sessions[hash], "name");
         member = ops.contains(name) && ops[name].is_object();
@@ -625,14 +631,15 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok) {
     }
     // Share link: a viewer-scoped token with an expiry, delivered as a URL. Not
     // a named human, so it lives in its own registry; expired ones are pruned.
-    Json shares = loadRegistry(sharesPath(dataDir));
+    Json shares;
+    if (loadRegistryEx(sharesPath(dataDir), shares) == Reg::Bad) return bad();
     if (shares.contains(hash) && shares[hash].is_object()) {
         int64_t exp = shares[hash].value("expires", (int64_t)0);
         if (exp == 0 || (int64_t)time(nullptr) < exp)
             return Operator{"share", "viewer", scopeVec(shares[hash]), "", ""};
         RegistryLock lock(sharesGate, fs::path(dataDir) / "shares.lock");
         if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return nullopt; }
-        if (loadRegistryEx(sharesPath(dataDir), shares) == Reg::Bad) return nullopt;
+        if (loadRegistryEx(sharesPath(dataDir), shares) == Reg::Bad) return bad();
         auto it = shares.find(hash);
         if (it != shares.end()) {
             exp = jsafe::i64(*it, "expires");
@@ -711,10 +718,14 @@ optional<Operator> operatorNamed(const string& dataDir, const string& name, bool
     return operatorFrom(name, *it);
 }
 
-optional<Operator> operatorByOidc(const string& dataDir, const string& iss, const string& sub) {
+optional<Operator> operatorByOidc(const string& dataDir, const string& iss, const string& sub, bool* unreadable) {
+    if (unreadable) *unreadable = false;
     if (iss.empty() || sub.empty()) return nullopt;
     Json ops;
-    if (loadRegistryEx(operatorsPath(dataDir), ops) != Reg::Ok) return nullopt;
+    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) {
+        if (unreadable) *unreadable = true;
+        return nullopt;
+    }
     optional<Operator> found;
     for (auto& [name, entry] : ops.items()) {
         if (!hasOidcPair(entry, iss, sub)) continue;
@@ -937,9 +948,10 @@ string storeSession(const string& dataDir, Json& sessions, const string& name,
 
 string mintOperator(const string& dataDir, const string& name,
                     const string& role, const vector<string>& scope, Stored* how,
-                    const string& requester, string* session) {
+                    const string& requester, string* session, bool* denied) {
     resetChange();
     if (session) session->clear();
+    if (denied) *denied = false;
     if (how) *how = Stored::NotFound;
     if (!validRole(role)) return "";
     string tok = mintToken("op-");
@@ -949,8 +961,20 @@ string mintOperator(const string& dataDir, const string& name,
     bool failed = false;
     Stored r = changeOperators(dataDir, [&](Json& ops) {
         Json sessions;
+        bool open = ops.empty() && !g_requireAuth;
+        if (denied && !open) {
+            if (loadForChange(sessionsPath(dataDir), sessions) == Reg::Bad) { failed = true; return false; }
+            bool admin = false;
+            for (auto& [who, entry] : ops.items()) {
+                if (jsafe::str(entry, "role") == "admin" && holdsCredential(ops, sessions, who, requester)) {
+                    admin = true;
+                    break;
+                }
+            }
+            if (!admin) { *denied = true; return false; }
+        }
         // Open mode only: a server that requires a login has no anonymous creator.
-        bool keepSession = session && ops.empty() && requester.empty() && !g_requireAuth;
+        bool keepSession = session && open;
         if (session && !keepSession && requester.rfind("os-", 0) == 0) {
             if (loadForChange(sessionsPath(dataDir), sessions) == Reg::Bad) { failed = true; return false; }
             keepSession = holdsCredential(ops, sessions, name, requester);
@@ -1024,12 +1048,17 @@ Stored bindOperatorOidc(const string& dataDir, const string& name,
     return bindOperatorOidcImpl(dataDir, name, iss, sub, replace);
 }
 
-Stored unbindOperatorOidc(const string& dataDir, const string& name) {
-    return unbindOperatorOidcImpl(dataDir, name);
+Stored unbindOperatorOidc(const string& dataDir, const string& name, bool* tokenWorks) {
+    return unbindOperatorOidcImpl(dataDir, name, nullptr, nullptr, tokenWorks);
 }
 
-Json listOperators(const string& dataDir) {
-    Json ops = loadRegistry(operatorsPath(dataDir));
+Json listOperators(const string& dataDir, bool* unreadable) {
+    if (unreadable) *unreadable = false;
+    Json ops;
+    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) {
+        if (unreadable) *unreadable = true;
+        return Json::array();
+    }
     Json out = Json::array();
     for (auto& [name, e] : ops.items()) {
         out.push_back({{"name", name},
@@ -1495,7 +1524,9 @@ int cmdToken(const vector<string>& args) {
     // token list — both classes in one view.
     if (rest[0] == "list") {
         Json agents = token::listAgents(dataDir);
-        Json ops = token::listOperators(dataDir);
+        bool unreadable = false;
+        Json ops = token::listOperators(dataDir, &unreadable);
+        if (unreadable) { cerr << "the operator registry cannot be read" << endl; return 1; }
         if (agents.empty() && ops.empty()) {
             cout << "no tokens registered (full open mode: agents push and the\n"
                     "dashboard opens without authentication)" << endl;
@@ -1607,10 +1638,10 @@ int cmdToken(const vector<string>& args) {
             return 0;
         }
         if (verb == "unbind-oidc") {
-            bool had = false;
+            bool had = false, tokenWorks = false;
             int ended = 0;
             size_t clients = oauth::grantsOf(dataDir, id);
-            Stored how = unbindOperatorOidcImpl(dataDir, id, &had, &ended);
+            Stored how = unbindOperatorOidcImpl(dataDir, id, &had, &ended, &tokenWorks);
             if (how == Stored::Busy || how == Stored::Failed) return operatorsNotSaved(dataDir, how);
             if (how != Stored::Ok) {
                 cerr << "no operator named '" << token::exactText(id) << "'" << endl;
@@ -1622,6 +1653,11 @@ int cmdToken(const vector<string>& args) {
                 cout << ")" << endl;
             }
             else cout << "('" << token::exactText(id) << "' had no binding)" << endl;
+            if (tokenWorks)
+                cout << "operator token of '" << token::exactText(id)
+                     << "' still works; 'anchorbolt-server token renew " << token::exactText(id)
+                     << "' replaces it, 'anchorbolt-server token operator revoke " << token::exactText(id)
+                     << "' removes the operator" << endl;
             return 0;
         }
         if (verb == "new") {
@@ -1630,7 +1666,9 @@ int cmdToken(const vector<string>& args) {
                 return 1;
             }
             vector<string> scope = parseScopeArg(scopeArg);
-            Json before = token::listOperators(dataDir);
+            bool unreadable = false;
+            Json before = token::listOperators(dataDir, &unreadable);
+            if (unreadable) { cerr << "the operator registry cannot be read" << endl; return 1; }
             bool replacing = false;
             for (auto& e : before) if (e.value("name", "") == id) replacing = true;
             // Asked before: replacing them takes these away.
@@ -1661,10 +1699,11 @@ int cmdToken(const vector<string>& args) {
                 cerr << "no operator named '" << id << "'" << endl;
                 return 1;
             }
-            cout << "revoked operator '" << id << "'"
-                 << (token::listOperators(dataDir).empty()
-                        ? " - no operators left, dashboard is back to open mode" : "")
-                 << endl;
+            cout << "revoked operator '" << id << "'" << endl;
+            bool unreadable = false;
+            Json remaining = token::listOperators(dataDir, &unreadable);
+            if (unreadable) { cerr << "the operator registry cannot be read" << endl; return 1; }
+            if (remaining.empty()) cout << "no operators left, dashboard is back to open mode" << endl;
             return 0;
         }
         return usage();
