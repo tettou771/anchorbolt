@@ -556,6 +556,9 @@ int cmdServe(const vector<string>& args) {
             return to_string(m / 60) + " h " + to_string(m % 60) + " min";
         };
         bool firstPass = true;
+        // Wait for serve start before running the first watcher pass.
+        while (!g_stop && g_serveStart.load() == numeric_limits<int64_t>::max())
+            this_thread::sleep_for(chrono::milliseconds(50));
         while (!g_stop) {
             enum Kind { Quiet, Offline, Online, Kuma };
             struct Ev { string id; Kind kind; string text; };   // Quiet: a log line
