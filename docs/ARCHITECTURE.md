@@ -1442,28 +1442,53 @@ metadata:
 
 | field | size |
 |---|---|
-| ver | u8 = 1 |
+| ver | u8 = 2 |
 | tenant_id | str16 |
 | app_id | str16 |
-| kind | u8: 1 log, 2 thumb, 3 screenshot, 4 heartbeat, 5 health, 6 event, 7 meta (app name, descriptions), 8 live (stream frames); 9 is reserved |
+| kind | u8: 1 log, 2 thumb, 3 screenshot, 4 heartbeat, 5 health, 6 event, 7 meta (app name, descriptions), 8 live (stream frames), 10 key; 9 is reserved and refused |
 | seq | u64 |
 | time_ms | i64, Unix ms |
 | key_id | str16 (16 bytes) |
 
-HPKE `info` is `"anchorbolt/e2e/v1/" + kind name` (`log`, `thumb`, ...,
-`live`). Kind 9 is reserved, has never been used by any format, and is refused
+HPKE `info` is `"anchorbolt/e2e/v2/" + kind name` (`log`, `thumb`, ...,
+`live`, `key`). Kind 9 is reserved, has never been used by any format, and is refused
 everywhere.
 
-Envelope format version 1 was used by an earlier signed form that has been
-removed; no future envelope format reuses version 1.
+**Envelope (format version 2).** The layout is
+`u8 ver(2) | u16 kem_id | u16 kdf_id | u16 aead_id | str16 key_id (16 bytes) | 1120 enc | u32 ct_len | ct`.
+One HPKE Base seal at counter 0 produces `ct`, including its 16-byte GCM tag;
+the envelope size is plaintext size + 1165 bytes. Decoding is strict: version
+2, the one suite, a 16-byte key_id, ciphertext of at least 16 bytes, exact
+lengths and no trailing bytes. Opening compares key_id with the recipient's
+key id before any decapsulation. Version 1 (an earlier signed form) is refused.
+Envelopes and records are not signed; anyone with the tenant's public key can
+make one. Opening shows they were made for this key and this metadata, not
+who made them. Opened contents are untrusted input.
+
+**Key records and epochs.** A key record is an envelope of kind `key`
+(`Kind::Key`, 10) whose plaintext is the 8-byte epoch id `ek`. Its exported
+`chunk-key` is the epoch's data key. `openKeyRecord` checks the plaintext
+against the `ek` in the record header. `RecordHeader` version 2 is
+`u8 2 | str16 tenant_id | str16 app_id | u8 kind | u64 seq | i64 at_ms | 8 ek`,
+where `at_ms` is the sender's Unix time in milliseconds. Each epoch record uses
+`recordSeal(dataKey, kind, counter = seq, header, pt)`, with record AAD `ver`
+2. The data key is shared across kinds; kind `key` uses envelopes instead.
+
+`EpochSealer` takes `seq` from the caller and encrypts each seq at most once
+per data key. On the first call or when a seq repeats or goes back, it starts
+a new epoch (new `ek`, key record and data key), wiping the old key. It counts
+a seq as used even when encryption fails. It stops permanently after more
+than `maxEpochs` epoch starts within `windowMs` (both constructor arguments),
+or a random-number or HPKE setup failure. It is not wired into the spool yet.
 
 **Chunks and live frames.** A 32-byte record key is exported from an HPKE
 context with the exporter context `chunk-key` for log or heartbeat chunks,
 or `live-key` for live frames. Each record is then AES-256-GCM under that key
 with nonce `4 zero bytes | u64 counter` and AAD
-`u8 ver | u8 kind | u64 counter | str16 header`, where `header` is the record's
+`u8 ver(2) | u8 kind | u64 counter | str16 header`, where `header` is the record's
 plaintext header (for live: step, width, crop, window size, as sent). The
-receiver accepts each counter only above the last one.
+`RecordSealer` / `RecordOpener` helpers use per-kind counters from 0 and are
+not for epoch data keys. The receiver accepts each counter only above the last one.
 A reconnect always uses a new HPKE context and exports a new key; a counter is
 never restarted under the same key. The sender takes a counter before it
 encrypts and never gives it back, so overlapping calls (threads, `Promise.all`)
@@ -1591,14 +1616,15 @@ this binary as well: two PSA cores would define every `psa_*` twice.
 | `hpke-base-vectors.json` | RFC 9180 key schedule, seal/open and exports (the cfrg file, HKDF-SHA256 with AES-128-GCM and AES-256-GCM) |
 | `hpke-pq-vectors.json` | KEM 0x647a from draft-ietf-hpke-pq |
 | `kat.json` | ML-KEM-768 and ML-DSA-44 (NIST ACVP, Wycheproof), X-Wing, the RFC 10073 composite; `make-kat.py` builds this and the previous file from pinned sources, listed in it (the Wycheproof part is Apache-2.0) |
-| `e2e-vectors.json` | our own, of the whole suite and every format, written by `e2e-selftest make-vectors`: no published vector has 0x647a with AES-256-GCM. A changed file means a changed format |
+| `e2e-vectors.json` | our own, of the whole suite and every format, including envelopes, key records and epoch records, written by `e2e-selftest make-vectors`: no published vector has 0x647a with AES-256-GCM. A changed file means a changed format |
 
 The `userKey` entries of `e2e-vectors.json` cover derivation and text accepted
 and refused. Without a file it checks the RFC 5869 HKDF vectors, RFC 8032
 Ed25519, the layouts, HPKE messages for kinds 1–8, exported keys and records.
 It checks that the tenant key hash and
 pairing code include each of the four public keys, that both ends export the
-same keys, and that `chunk-key` and `live-key` give different keys. Failure
+same keys, and that `chunk-key` and `live-key` give different keys. Tests count
+decapsulations to check that a differing key_id causes none. Failure
 cases include changed HPKE encapsulations, ciphertexts, metadata and info,
 wrong tenant keys, changed record headers and counters, repeated records,
 a signature with one valid half, the classical suite, low-order points,
@@ -1615,7 +1641,7 @@ unwiped (also with each WebCrypto call made to fail in turn), and run without
 HPKE sealing 1 KiB took 0.151 ms and opening it took 0.177 ms.
 `scripts/dev/e2e-smoke.sh <binary>` runs the selftests and vectors in both
 binaries, then the same vector files in headless Chrome, then C++ → browser
-and browser → C++ for HPKE messages, exported keys, records and rotation
+and browser → C++ for envelopes, a key record, epoch records and rotation
 statements; the browser part twice, with WebCrypto and with noble.
 The cross test also derives each side's tenant keys from the other side's
 user key.
