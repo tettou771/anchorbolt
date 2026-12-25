@@ -22,11 +22,6 @@
 // covers the arrays of this file only: copies inside WebCrypto, inside noble
 // or left by the garbage collector are out of reach. Integers that may exceed 2^53
 // (seq, counter, generation) are BigInt.
-//
-// Verify before decrypting: open() uses the private key only after both
-// halves of the venue's signature verified. noble makes no constant-time
-// promise, and this order keeps anyone but a certified venue from choosing
-// the ciphertexts it is timed on.
 (function (global) {
   'use strict';
   const subtle = crypto.subtle;
@@ -53,7 +48,6 @@
   const KEM_PK = MLKEM_PK + 32, KEM_ENC = MLKEM_CT + 32, SIG_PK = MLDSA_PK + 32, SIG_LEN = MLDSA_SIG + 64;
   const Nh = 32, Nn = 12, Nt = 16;
   const KEY_ID_LEN = 16, PAIRING_HASH_BYTES = 20;
-  const MIN_BROWSER_NONCE = 16, MAX_BROWSER_NONCE = 64;
 
   const KIND = { log: 1, thumb: 2, screenshot: 3, heartbeat: 4, health: 5, event: 6, meta: 7, live: 8 };
   // 9 is reserved (see Kind in common/E2E.h): refused, and never another kind.
@@ -661,27 +655,6 @@
       beN(meta.seq, 8), i64(meta.timeMs), str16(keyId));
   }
 
-  function encodeEnvelopeBody(e) {
-    return concat(u8(e.ver), beN(e.kem, 2), beN(e.kdf, 2), beN(e.aead, 2), beN(e.sigId, 2), str16(e.keyId), e.enc,
-      beN(e.ct.length, 4), e.ct, str16(e.venueKeyId));
-  }
-  const encodeEnvelope = (e) => concat(encodeEnvelopeBody(e), e.sig);
-  function decodeEnvelope(b) {
-    const r = new Reader(b);
-    const e = {};
-    e.ver = Number(r.be(1)); e.kem = Number(r.be(2)); e.kdf = Number(r.be(2)); e.aead = Number(r.be(2));
-    e.sigId = Number(r.be(2));
-    e.keyId = r.str16();
-    e.enc = r.bytes(KEM_ENC);
-    e.ct = r.bytes(Number(r.be(4)));
-    e.venueKeyId = r.str16();
-    e.sig = r.bytes(SIG_LEN);
-    r.done();
-    return e;
-  }
-  const envelopeSigInput = (aad, e) =>
-    concat(utf8('anchorbolt/e2e/v1/envelope-sig'), beN(aad.length, 4), aad, encodeEnvelopeBody(e));
-
   // Both public keys, each behind its suite number. A key of another suite
   // does not decode.
   const encodeKeys = (k, s) => {
@@ -701,139 +674,10 @@
     sha256(concat(utf8('anchorbolt/tenant-key/v1'), name16(t.tenantId), encodeKeys(t.kem, t.sig)));
   const keyId = async (t) => (await tenantKeyHash(t)).slice(0, KEY_ID_LEN);
   const pairingCode = async (t) => base32((await tenantKeyHash(t)).slice(0, PAIRING_HASH_BYTES));
-  // venue public: {kem, sig}
-  const venueKeyId = async (v) =>
-    (await sha256(concat(utf8('anchorbolt/venue-key/v1'), encodeKeys(v.kem, v.sig)))).slice(0, KEY_ID_LEN);
-
-  // --- the tenant's two secrets ---
-  //
-  // decryptKey goes to every member and device; signingKey signs venue
-  // certificates and rotation statements and is for admins only. They are two
-  // exported forms and two kinds of handle, and neither works as the other.
-
-  const DECRYPT_TAG = utf8('anchorbolt/tenant-decrypt-key/v1');
-  const SIGNING_TAG = utf8('anchorbolt/tenant-signing-key/v1');
-  // A new tenant key: {tenant (the public half), decryptKey, signingKey (the
-  // exported forms, bytes)}. The caller wraps the two, imports them with the
-  // functions below, and wipes them.
-  async function newTenant(tenantId) {
-    const id = name16(tenantId);
-    let k, s, decryptKey, signingKey;
-    try {
-      k = await kem.generateRaw();
-      s = await sig.generateRaw();
-      decryptKey = concat(DECRYPT_TAG, id, beN(KEM_ID, 2), k.seed);
-      signingKey = concat(SIGNING_TAG, id, beN(SIG_ID, 2), s.mldsaSeed, s.edSeed);
-    } finally {
-      if (k) wipe(k.seed);
-      if (s) wipe(s.mldsaSeed, s.edSeed);
-    }
-    return { tenant: { tenantId, kem: k.publicKey, sig: s.publicKey }, decryptKey, signingKey };
-  }
-  // The seed bytes after tag | tenant_id | suite, or a throw.
-  function secretBody(bytes, tag, suite, tenantId, n) {
-    const head = concat(tag, name16(tenantId), beN(suite, 2));
-    if (bytes.length !== head.length + n || !equal(bytes.subarray(0, head.length), head))
-      throw new Error('E2E: not this tenant\'s exported key');
-    return bytes.slice(head.length);
-  }
-  // pinned: the tenant public keys the caller already trusts. Both throw when
-  // the secret is not theirs. Returns what open() takes.
-  async function importDecryptKey(bytes, pinned) {
-    sig.checkPublic(pinned.sig);
-    const seed = secretBody(bytes, DECRYPT_TAG, KEM_ID, pinned.tenantId, 32);
-    try {
-      const kemKey = await kem.importSeed(seed, pinned.kem);
-      return Object.freeze({ tenantId: pinned.tenantId, kem: pinned.kem.slice(), sig: pinned.sig.slice(), kemKey });
-    } finally { wipe(seed); }
-  }
-  // Returns what signVenueCert() and signRotation() take.
-  async function importSigningKey(bytes, pinned) {
-    const seeds = secretBody(bytes, SIGNING_TAG, SIG_ID, pinned.tenantId, 64);
-    try {
-      const sigKey = await sig.importSeeds(seeds.subarray(0, 32), seeds.subarray(32), pinned.sig);
-      return Object.freeze({ tenantId: pinned.tenantId, sig: pinned.sig.slice(), sigKey });
-    } finally { wipe(seeds); }
-  }
 
   // Record key from a raw exported secret: AES-256-GCM, non-extractable.
   async function importRecordKey(raw) {
     return subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
-  }
-  async function exportFrom(ctx, label) {
-    if (!label) return {};
-    const raw = await ctx.export(utf8(label), 32);
-    return { recordKey: await importRecordKey(raw).finally(() => wipe(raw)) };
-  }
-
-  // Seal pt to the tenant, signed by a venue key {kem, sig (public),
-  // sigKey (handle)}. opts.export: EXPORT.chunk / EXPORT.live.
-  // Returns {envelope, recordKey?}.
-  async function seal(meta, tenant, venue, pt, opts = {}) {
-    const e = {
-      ver: VERSION, kem: KEM_ID, kdf: KDF_ID, aead: AEAD_AES256GCM, sigId: SIG_ID,
-      keyId: await keyId(tenant), venueKeyId: await venueKeyId(venue),
-    };
-    const aad = buildAad(meta, e.keyId);
-    const { enc, ctx } = await setupBaseS(tenant.kem, infoFor(meta.kind));
-    let ex;
-    try {
-      e.enc = enc;
-      e.ct = await ctx.seal(aad, pt);
-      ex = await exportFrom(ctx, opts.export);
-    } finally { ctx.wipe(); }
-    e.sig = await sig.sign(venue.sigKey, envelopeSigInput(aad, e));
-    return { envelope: encodeEnvelope(e), ...ex };
-  }
-
-  // Venue certificates that verifyVenueCert() accepted, mapped to private
-  // copies of their fields: open() and verifyEnvelope() take only these, so
-  // an unchecked venue key (or one changed after the check) never gets in.
-  const verifiedCerts = new WeakMap();
-  function certInfo(cert, meta) {
-    const c = verifiedCerts.get(cert);
-    if (!c) throw new Error('E2E: not a verified venue certificate');
-    // The certificate must speak for exactly this tenant and app.
-    if (meta.tenantId !== c.tenantId || meta.appId !== c.appId) throw new Error('E2E: certificate is for another app');
-    return c;
-  }
-
-  // Check the certificate binding, decode, check the suite and the venue
-  // signature. Returns {e, aad, c} or throws.
-  async function verifyInto(meta, envelope, cert) {
-    const c = certInfo(cert, meta);
-    const venue = c.venue;
-    const e = decodeEnvelope(envelope);
-    if (e.ver !== VERSION || e.kem !== KEM_ID || e.kdf !== KDF_ID || e.aead !== AEAD_AES256GCM || e.sigId !== SIG_ID ||
-        e.keyId.length !== KEY_ID_LEN || e.venueKeyId.length !== KEY_ID_LEN || e.ct.length < Nt)
-      throw new Error('E2E: unsupported envelope');
-    if (!equal(e.venueKeyId, await venueKeyId(venue))) throw new Error('E2E: other venue key');
-    const aad = buildAad(meta, e.keyId);
-    if (!await sig.verify(venue.sig, envelopeSigInput(aad, e), e.sig))
-      throw new Error('E2E: bad venue signature');
-    return { e, aad, c };
-  }
-  // cert: what verifyVenueCert() returned for meta.appId. What serve can do
-  // without any secret. Throws only when this browser cannot check it.
-  async function verifyEnvelope(meta, envelope, cert) {
-    try { await verifyInto(meta, envelope, cert); return true; } catch (err) { raiseUnsupported(err); return false; }
-  }
-
-  // tenant: what importDecryptKey() returned; cert: what
-  // verifyVenueCert() returned for meta.appId under this tenant key. Callers
-  // find the certificate by the app, never by the envelope's venue_key_id.
-  // Throws on any failure. Returns {pt, recordKey?}.
-  async function open(meta, envelope, tenant, cert, opts = {}) {
-    const kid = await keyId(tenant);
-    const { e, aad, c } = await verifyInto(meta, envelope, cert);
-    if (!equal(c.tenantKeyId, kid)) throw new Error('E2E: certificate from another tenant key');
-    if (!equal(e.keyId, kid)) throw new Error('E2E: other tenant key');
-    const ctx = await setupBaseR(e.enc, tenant.kemKey, infoFor(meta.kind));
-    let pt;
-    try {
-      pt = await ctx.open(aad, e.ct);
-      return { pt, ...await exportFrom(ctx, opts.export) };
-    } catch (err) { wipe(pt); throw err; } finally { ctx.wipe(); }
   }
 
   // --- records under an exported key ---
@@ -887,92 +731,11 @@
     }
   }
 
-  // --- live stream setup ---
+  // --- rotation statement ---
 
-  async function liveSetupSeal(meta, tenant, venue, browserNonce, opts = {}) {
-    if (kindByte(meta.kind) !== KIND.live) throw new Error('E2E: live setup needs kind live');
-    if (browserNonce.length < MIN_BROWSER_NONCE || browserNonce.length > MAX_BROWSER_NONCE)
-      throw new Error('E2E: bad browser nonce');
-    const pt = concat(u8(VERSION), u8(browserNonce.length), browserNonce);
-    return seal(meta, tenant, venue, pt, { ...opts, export: EXPORT.live });
-  }
-  // Returns {recordKey} or throws (also when the nonce differs).
-  async function liveSetupOpen(meta, envelope, tenant, cert, browserNonce) {
-    if (kindByte(meta.kind) !== KIND.live) throw new Error('E2E: live setup needs kind live');
-    const { pt, recordKey } = await open(meta, envelope, tenant, cert, { export: EXPORT.live });
-    if (pt.length < 2 || pt[0] !== VERSION || pt[1] !== pt.length - 2 || !equal(pt.slice(2), browserNonce))
-      throw new Error('E2E: live setup for another request');
-    return { recordKey };
-  }
-
-  // --- venue certificate ---
-
-  const CERT_TAG = utf8('anchorbolt/venue-cert/v1');
-  const encodeVenueCertBody = (c) => concat(u8(c.ver ?? VERSION), beN(c.sigId ?? SIG_ID, 2), name16(c.tenantId),
-    name16(c.appId), beN(c.generation, 8), encodeKeys(c.venue.kem, c.venue.sig));
-  const venueCertSigInput = (c) => concat(CERT_TAG, encodeVenueCertBody(c));
-  // What a certificate or rotation statement is signed over, from the bytes
+  // What a rotation statement is signed over, from the bytes
   // that arrived (the decoder has checked the length).
   const receivedSigInput = (tag, b) => concat(tag, b.subarray(0, b.length - SIG_LEN));
-  function decodeVenueCert(b) {
-    const r = new Reader(b);
-    const c = { ver: Number(r.be(1)), sigId: Number(r.be(2)) };
-    c.tenantId = td.decode(r.str16());
-    c.appId = td.decode(r.str16());
-    c.generation = r.be(8);
-    c.venue = readKeys(r);
-    c.sig = r.bytes(SIG_LEN);
-    r.done();
-    return c;
-  }
-  // One certificate per app: "this venue key may speak for this app".
-  // c: {tenantId, appId, generation (1, 2, ... per app), venue: {kem, sig}};
-  // signingKey: what importSigningKey() returned.
-  async function signVenueCert(c, signingKey) {
-    if (c.tenantId !== signingKey.tenantId) throw new Error('E2E: another tenant\'s signing key');
-    if (BigInt(c.generation) < 1n) throw new Error('E2E: a certificate generation starts at 1');
-    const s = await sig.sign(signingKey.sigKey, venueCertSigInput(c));
-    return concat(encodeVenueCertBody(c), s);
-  }
-  // expectedAppId: the app the caller asked a certificate for. Without it, a
-  // server could answer with another app's old certificate, and storing that
-  // would take the other app back to an old venue key.
-  // remembered: what the caller has kept for this app from the last
-  // certificate it accepted, {generation, venueKeyId} (the returned object has
-  // both), or NO_CERT_YET when it has never accepted one. A lower generation,
-  // or another venue key at the same one, is an old certificate played back.
-  // Anything else as `remembered` (missing, generation 0, no id) throws.
-  // Returns a frozen verified certificate {tenantId, appId, generation,
-  // venueKeyId, venue: {kem, sig}} for open() / verifyEnvelope(), or null.
-  // It works with this tenant key only: after a rotation, verify again.
-  const NO_CERT_YET = Symbol('no certificate accepted yet');
-  function rememberedCert(m) {
-    if (m === NO_CERT_YET) return null;
-    const generation = BigInt(m.generation);
-    if (generation < 1n) throw new Error('E2E: a remembered generation starts at 1');
-    need(m.venueKeyId, KEY_ID_LEN, 'a remembered venue key id');
-    return { generation, venueKeyId: m.venueKeyId.slice() };
-  }
-  async function verifyVenueCert(bytes, tenant, expectedAppId, remembered) {
-    if (typeof expectedAppId !== 'string') throw new Error('E2E: which app is the certificate for?');
-    const last = rememberedCert(remembered);
-    let c;
-    try { c = decodeVenueCert(bytes); } catch { return null; }
-    const signed = receivedSigInput(CERT_TAG, bytes);
-    if (c.ver !== VERSION || c.sigId !== SIG_ID || c.tenantId !== tenant.tenantId || c.appId !== expectedAppId) return null;
-    if (!await sig.verify(tenant.sig, signed, c.sig)) return null;
-    const id = await venueKeyId(c.venue);
-    if (c.generation < 1n) return null;
-    if (last && (c.generation < last.generation || (c.generation === last.generation && !equal(id, last.venueKeyId)))) return null;
-    if (!await usableKeys(c.venue.kem, c.venue.sig)) return null;
-    const tenantKeyId = await keyId(tenant);
-    const venue = () => Object.freeze({ kem: c.venue.kem.slice(), sig: c.venue.sig.slice() });
-    const view = Object.freeze({ tenantId: c.tenantId, appId: c.appId, generation: c.generation, venueKeyId: id, venue: venue() });
-    verifiedCerts.set(view, Object.freeze({ tenantId: c.tenantId, appId: c.appId, tenantKeyId, venue: venue() }));
-    return view;
-  }
-
-  // --- rotation statement ---
 
   const encodeRotationBody = (r) => {
     need(r.fromHash, 32, 'a tenant key hash');
@@ -1027,16 +790,13 @@
     // bytes and encodings
     concat, utf8, equal, wipe, b64u, unb64u, base32, hex, sha256,
     // keys
-    pqc, kem, sig, x25519, ed25519, newTenant, importDecryptKey, importSigningKey,
+    pqc, kem, sig, x25519, ed25519,
     // HPKE
     setupBaseS, setupBaseR, keySchedule,
     // formats
-    infoFor, buildAad, encodeEnvelope, decodeEnvelope, envelopeSigInput,
-    tenantKeyHash, keyId, pairingCode, venueKeyId,
-    seal, open, verifyEnvelope,
+    infoFor, buildAad,
+    tenantKeyHash, keyId, pairingCode,
     recordAad, recordNonce, recordSeal, recordOpen, importRecordKey, RecordSealer, RecordOpener,
-    liveSetupSeal, liveSetupOpen,
-    NO_CERT_YET, signVenueCert, verifyVenueCert, decodeVenueCert, venueCertSigInput,
     signRotation, verifyRotation, decodeRotation, rotationSigInput,
   };
   for (const v of Object.values(api)) {
