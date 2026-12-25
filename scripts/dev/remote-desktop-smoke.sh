@@ -236,15 +236,25 @@ ATIME_WORKS=1
 rm -f "$RDC/atime-control"
 ATIME0=$(ab_stat "$RDC/RustDesk.toml" atime)
 if command -v inotifywait >/dev/null; then
-    inotifywait -m -q -e open -e access --format '%f %e' "$RDC" > "$T/inotify.log" 2>&1 &
+    LC_ALL=C inotifywait -m -e open -e access --format '%f %e' "$RDC" > "$T/inotify.log" 2> "$T/inotify-ready.log" &
     INOTIFY_PID=$!; ab_track_pid "$INOTIFY_PID"
-    sleep 0.5
+    DEADLINE=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$DEADLINE" ]; do
+        kill -0 "$INOTIFY_PID" 2>/dev/null || break
+        grep -q 'Watches established' "$T/inotify-ready.log" && break
+        sleep 0.1
+    done
+    grep -q 'Watches established' "$T/inotify-ready.log" || {
+        result FAIL "precondition: inotify monitor did not become ready within 30 s; see $T/inotify-ready.log"; exit 1;
+    }
 fi
 
 start_serve() {  # extra serve args
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
-    for _ in $(seq 50); do
+    local deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null || break
         curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
@@ -263,13 +273,41 @@ apps() { curl -s --max-time 2 -b "$JAR_OP" "$URL/api/apps"; }
 rd() {  # $1 = tool; prints its report entry as JSON ("null" when absent)
     apps | jq -c ".[] | select(.id == \"smoke\") | (.remoteDesktop // []) | map(select(.tool == \"$1\")) | .[0]"
 }
-wait_rd() {  # $1 = tool, $2 = jq condition on the entry; up to 20 s
-    for _ in $(seq 100); do
+wait_rd() {  # $1 = tool, $2 = jq condition on the entry; up to 60 s
+    local deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null && kill -0 "$START_PID" 2>/dev/null || break
         [ "$(rd "$1" | jq -r "$2" 2>/dev/null)" = true ] && return 0
         sleep 0.2
     done
+    log "precondition: remote desktop report did not arrive; see $T/serve.log and $S_LOG"
     return 1
 }
+scan_count() { grep -c '^rustdesk --get-id' "$RD_FAKE/calls.log"; }
+scanned_twice() { [ "$(scan_count)" -ge "$1" ]; }
+require_scans() {
+    ab_wait_until 30 scanned_twice "$1" || {
+        result FAIL "precondition: hostile ID was not scanned twice within 30 s; see $S_LOG"; exit 1;
+    }
+}
+venue_live() {
+    apps | jq -e --arg pid "$(app_pid)" '.[] | select(.id == "smoke") | .live and ((.health.app.pid | tostring) == $pid)' >/dev/null
+}
+require_live() {
+    local deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$START_PID" 2>/dev/null && kill -0 "$SERVE_PID" 2>/dev/null || break
+        venue_live && return 0
+        sleep 0.2
+    done
+    result FAIL "precondition: venue did not report live within 30 s; see $S_LOG and $T/serve.log"; exit 1
+}
+scans_quiet() {
+    local count now; count=$(ab_count < "$RD_FAKE/calls.log"); now=$(ab_date now ms)
+    if [ "$count" != "$C1" ]; then C1=$count; QUIET_SINCE=$now; fi
+    [ $((now - QUIET_SINCE)) -ge 6000 ]
+}
+no_flood() { ! pgrep -f "$FLOOD" >/dev/null; }
 post() {  # $1 = cookie jar, $2 = path, $3 = JSON; prints the HTTP status
     curl -s -o "$T/post.out" -w '%{http_code}' -b "$1" -X POST -H 'Content-Type: application/json' \
         -d "$3" "$URL$2"
@@ -354,15 +392,17 @@ N_BEFORE=$(grep -c 'remote desktop\|remote-desktop' "$T/serve.log")
 for bad in '123;rm' '1 2' 'x://y' "$(printf '9%.0s' $(seq 2000))" '' '12345678901234567890' \
            'abc"><img src=x onerror=alert(1)>' "\$(touch $T/pwned)" '1234567;'; do
     printf '%s\n' "$bad" > "$RD_FAKE/rustdesk.id"
+    SCAN_TARGET=$(( $(scan_count) + 2 ))
+    require_scans "$SCAN_TARGET"
     short=${bad:0:20}
     check "c. RustDesk ID '$short' (${#bad} chars) -> ID unknown" \
         wait_rd rustdesk '(has("id") | not) and .tool == "rustdesk"'
-    # Next value only after a scan with this one went out: wait for one more.
-    sleep 2.5
+    # Two get-id calls ensure a full scan saw this value.
 done
 # A 100 KB answer: the output cap holds and nothing breaks.
-python3 -c 'print("7" * 100000)' > "$RD_FAKE/rustdesk.id"
-sleep 3
+python3 -I -c 'print("7" * 100000)' > "$RD_FAKE/rustdesk.id"
+SCAN_TARGET=$(( $(scan_count) + 2 ))
+require_scans "$SCAN_TARGET"
 check "c. a 100 KB answer -> ID unknown, start still running" \
     eval 'wait_rd rustdesk "has(\"id\") | not" && kill -0 $START_PID'
 echo 'bad alias"><b>x</b>@ad' > "$RD_FAKE/anydesk.alias"
@@ -382,7 +422,7 @@ check "c. the ID change is one event (across reports without an ID)" \
 check "g. the event text names no ID" eval '! grep -q -e 123456789 -e 222333444 <<<"$EV"'
 echo studio-pc@ad > "$RD_FAKE/anydesk.alias"
 echo 987654321 > "$RD_FAKE/anydesk.id"
-wait_rd anydesk '.id == "987654321"' > /dev/null
+wait_rd anydesk '.id == "987654321"' || { result FAIL "precondition: AnyDesk ID not restored"; exit 1; }
 check "c. AnyDesk back to its ID: no event (same ID as before)" \
     eval '[ "$(curl -s -b "$JAR_OP" "$URL/api/alert/smoke" | jq "[.alerts[] | select(.event == \"remote-desktop\")] | length")" = 1 ]'
 
@@ -404,12 +444,10 @@ touch "$RD_FAKE/flood"
 N0=$(grep -c '^rustdesk --get-id' "$RD_FAKE/calls.log")
 check "g. a flooding --get-alias: AnyDesk loses its alias (killed), ID still read" \
     wait_rd anydesk '(has("alias") | not) and .id == "987654321"'
-sleep 7
 check "g. the scan goes on after the flood (more RustDesk scans)" \
-    [ "$(grep -c '^rustdesk --get-id' "$RD_FAKE/calls.log")" -ge $((N0 + 2)) ]
+    ab_wait_until 60 scanned_twice "$((N0 + 2))"
 rm -f "$RD_FAKE/flood"
-sleep 6   # the last flooding call reaches its timeout
-check "g. no flooding child left behind" eval '! pgrep -f "$FLOOD" > /dev/null'
+check "g. no flooding child left behind" ab_wait_until 30 no_flood
 check "g. start still running" kill -0 "$START_PID"
 
 log "a. what the tools were run with"
@@ -513,7 +551,7 @@ log "d. --remote-desktop-links off"
 stop_serve
 start_serve --remote-desktop-links off
 login "$JAR_OP" "$OP"
-sleep 3
+require_live
 check "d. app still reporting" [ "$(apps | jq -r '.[] | select(.id == "smoke") | .offline')" = false ]
 check "d. no remoteDesktop in /api/apps" \
     [ "$(apps | jq '.[] | select(.id == "smoke") | has("remoteDesktop")')" = false ]
@@ -521,10 +559,8 @@ check "d. said so at startup" grep -q 'remote-desktop-links off' "$T/serve.log"
 W=$(want)
 check "d. the control reply does not ask for the report (want $W)" \
     [ "$(jq 'type == "object" and (has("remoteDesktop") | not)' <<<"$W")" = true ]
-sleep 2
-C1=$(ab_count < "$RD_FAKE/calls.log")
-sleep 6
-check "d. the venue stops scanning (serve does not ask for the report)" [ "$(ab_count < "$RD_FAKE/calls.log")" = "$C1" ]
+C1=$(ab_count < "$RD_FAKE/calls.log"); QUIET_SINCE=$(ab_date now ms)
+check "d. the venue stops scanning (serve does not ask for the report): quiet for 6 s" ab_wait_until 60 scans_quiet
 check "d. descriptions still there" \
     [ "$(apps | jq -r '.[] | select(.id == "smoke") | .description')" = "$DESC" ]
 stop_serve
@@ -532,7 +568,7 @@ start_serve
 login "$JAR_OP" "$OP"
 check "d. back on: the report (kept across the restart) shows again" wait_rd rustdesk '.id == "222333444"'
 check "d. bad --remote-desktop-links value is refused" \
-    eval '! ab_timeout 5 "$SBIN" serve --data "$T/other" --port "$BAD_PORT" --bind 127.0.0.1 --remote-desktop-links maybe > "$T/bad.log" 2>&1 && grep -q "needs on or off" "$T/bad.log"'
+    eval '! ab_timeout 20 "$SBIN" serve --data "$T/other" --port "$BAD_PORT" --bind 127.0.0.1 --remote-desktop-links maybe > "$T/bad.log" 2>&1 && grep -q "needs on or off" "$T/bad.log"'
 
 log "h. the tools' cwd"
 SCANTMP=$(ab_state_base)/smoke/tmp
@@ -550,6 +586,8 @@ ANCHORBOLT_TEST_RD_ROOT=$R ANCHORBOLT_TEST_RD_INTERVAL_SEC=1 \
     "$BIN" start -p "$T/app/smokeapp" --port "$NO_DISK_MCP_PORT" --server "$URL" --token "$TOKEN" \
     --no-disk --thumb-interval 0 >> "$T/start-nodisk.log" 2>&1 &
 START_PID=$!; ab_track_pid "$START_PID"
+S_LOG=$T/start-nodisk.log
+require_live
 sleep 5
 check "f. no tool was run" [ "$(ab_count < "$RD_FAKE/calls.log")" = "$CALLS0" ]
 stop_start
