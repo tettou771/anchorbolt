@@ -14,7 +14,8 @@
 # Cache-Control: no-store on API replies. Also: a second serve on the same
 # port refuses to start. Last, the Host names serve answers without a login,
 # and that an operator turns that check off.
-# d2. cuts already-delivered spool rows to simulate power loss, then restarts.
+# d2. cuts the last spool rows the server holds (and any it never got) to
+# simulate power loss, then restarts.
 # d3. a clean TERM restart skips no seq.
 # Notification sinks (n., through the catcher on HOOK_PORT, which it stops and
 # restarts) retry 429s, pace delivery, and collapse full queues into one summary.
@@ -274,10 +275,12 @@ for line in open(startlog, encoding="utf-8", errors="replace"):
 missing = [s for s in range(1, last + 1) if s not in rows and
            not any(a <= s <= b for a, b in skipped)]
 thumbs = len(glob.glob(os.path.join(app, "thumbs", "*.jpg")))
-# Thumbnails stored before d2 cut their rows: their seqs are skipped now.
+# Thumbnails the server stored before d2 cut their rows: their seqs are
+# skipped now. A cut thumbnail the server never got is not stored at all.
 cutfile = os.path.join(os.path.dirname(startlog), "d2-cut.json")
 if os.path.exists(cutfile):
-    thumbs -= sum(1 for r in json.load(open(cutfile)) if r.get("kind") == "thumb")
+    thumbs -= sum(1 for r in json.load(open(cutfile))
+                  if r.get("kind") == "thumb" and r.get("held", True))
 have = json.load(open(os.path.join(app, "recpos.json")))["have"] if os.path.exists(os.path.join(app, "recpos.json")) else []
 settled = len(have) == 1 and have[0][0] == 1 and have[0][1] >= last
 if mode == "wait":
@@ -424,37 +427,62 @@ settle_and_check "d. start killed mid-send"
 
 log "d2. power loss: spool rows the server holds are cut, venue restarted"
 kill_venue_hard
-if ! python3 -I - "$VLOG/spool" "$T/d2-cut.json" "$DATA/apps/smoke/recpos.json" <<'PY'
+# A row written just before the kill may never have been sent, and a dead
+# venue cannot send it. So the cut starts from what the server holds once its
+# position stops moving: every row past the server's end (never sent) plus the
+# last few rows it holds. Each cut row records whether the server held it.
+D2_CUT=0
+if python3 -I - "$VLOG/spool" "$T/d2-cut.json" "$DATA/apps/smoke/recpos.json" <<'PY'
 import json, pathlib, sys, time
 path = sorted(pathlib.Path(sys.argv[1]).glob("rec-*.jsonl"))[-1]
 lines = path.read_bytes().splitlines(keepends=True)
-rows = [json.loads(line) for line in lines]
+rows = []
+for line in lines:
+    try:
+        rows.append(json.loads(line))
+    except ValueError:
+        break                           # a torn last line: the cut drops it too
+torn = len(lines) - len(rows)
 if len(rows) < 2:
     raise SystemExit("not enough spool rows to simulate power loss")
-# The venue is dead: its final row cannot move while the server finishes a send.
-deadline = time.monotonic() + 10
-have = []
-while True:
+def read_have():
     try:
-        have = json.loads(pathlib.Path(sys.argv[3]).read_text())["have"]
+        return json.loads(pathlib.Path(sys.argv[3]).read_text())["have"]
     except (OSError, ValueError, KeyError):
-        have = []
-    if any(a <= rows[-1]["seq"] <= b for a, b in have) or time.monotonic() >= deadline:
-        break
+        return None
+# Wait for the server to finish what was in flight: its position unchanged
+# for 1.5 s (at most 10 s in all).
+deadline = time.monotonic() + 10
+have, stable_since = read_have(), time.monotonic()
+while time.monotonic() < deadline and time.monotonic() - stable_since < 1.5:
     time.sleep(0.2)
-n = 0
+    now = read_have()
+    if now != have:
+        have, stable_since = now, time.monotonic()
+have = have or []
+end = max((b for a, b in have), default=0)
+held = lambda seq: any(a <= seq <= b for a, b in have)
+n = beyond = inside = 0
 for row in reversed(rows[1:]):
-    if n == 5 or not any(a <= row["seq"] <= b for a, b in have):
+    if row["seq"] > end:
+        beyond += 1
+    elif held(row["seq"]) and inside < 5:
+        inside += 1
+    else:
         break
     n += 1
-if n < 1:
-    raise SystemExit("no trailing spool row is held by the server after waiting 10 seconds")
-cut = rows[-n:]
+if inside < 1:
+    raise SystemExit("no trailing spool row is held by the server (have %s, spool last seq %d)"
+                     % (have, rows[-1]["seq"]))
+cut = [dict(row, held=held(row["seq"])) for row in rows[len(rows) - n:]]
 pathlib.Path(sys.argv[2]).write_text(json.dumps(cut))
-path.write_bytes(b"".join(lines[:-n]))
-print("  cut seqs %s from %s" % ([row["seq"] for row in cut], path.name))
+path.write_bytes(b"".join(lines[:len(rows) - n]))
+print("  cut seqs %s from %s: server have end %d, %d rows held, %d beyond the end, %d torn"
+      % ([row["seq"] for row in cut], path.name, end, inside, beyond, torn))
 PY
 then
+    D2_CUT=1
+else
     result FAIL "d2. cannot cut at least one trailing spool row confirmed in the server's have ranges"
 fi
 start_venue
@@ -466,6 +494,10 @@ for check in heartbeat first position; do
         first) label="the first new seq is greater than every cut seq" ;;
         position) label="the server position is one range from 1 through the venue's last seq" ;;
     esac
+    if [ "$check" = first ] && [ "$D2_CUT" = 0 ]; then
+        result SKIP "d2. $label: nothing was cut"
+        continue
+    fi
     rc=1
     for _ in 1 2 3 4 5; do
         python3 -I - "$check" "$DATA" "$VLOG" "$T/d2-cut.json" <<'PY'
