@@ -14,7 +14,10 @@ capture() { "$@" | tr -d '\r'; }
 WINDOWS=0
 case "$(capture uname -s)" in MINGW*|MSYS*|CYGWIN*) WINDOWS=1 ;; esac
 
-SBIN=${1:-${ANCHORBOLT_SERVER:-$(cd "$(capture dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}}
+DEV=$(cd "$(capture dirname "$0")" && pwd)
+source "$DEV/lib/portable.sh"
+
+SBIN=${1:-${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$DEV/../.." && pwd)/server" anchorbolt-server)}}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or give the path" >&2
     exit 2
@@ -24,16 +27,18 @@ for t in python3 curl jq openssl; do
     command -v "$t" >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 openssl() { MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 command openssl "$@"; }
-DEV=$(cd "$(capture dirname "$0")" && pwd)
 source "$DEV/lib/ports.sh"
 pick_port PORT IPORT TPORT PPORT
 # ports.sh captures native Python output; normalize its returned values here.
 PORT=${PORT//$'\r'/} IPORT=${IPORT//$'\r'/} TPORT=${TPORT//$'\r'/} PPORT=${PPORT//$'\r'/}
 
 T=$(capture mktemp -d "${TMPDIR:-/tmp}/ab-oidc.XXXXXX") || exit 2
-T=$(cd "$T" && pwd)
+T=$(cd "$T" && pwd -P) || exit 2
 # OpenSSL receives literal arguments, so give it paths native tools can open.
 if [ "$WINDOWS" = 1 ]; then T=$(capture cygpath -m "$T") || exit 2; fi
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 PROFILE_ENV=()
 ISSUER_CURL=()
 if [ "$WINDOWS" = 1 ]; then
@@ -41,7 +46,7 @@ if [ "$WINDOWS" = 1 ]; then
     PROFILE_ENV=("LOCALAPPDATA=$T/localappdata" "APPDATA=$T/appdata")
     ISSUER_CURL=(--ssl-revoke-best-effort)
 fi
-server() { env "${PROFILE_ENV[@]+${PROFILE_ENV[@]}}" "$SBIN" "$@"; }
+server() { env ${PROFILE_ENV[@]+"${PROFILE_ENV[@]}"} "$SBIN" "$@"; }
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home TMPDIR=$T/tmp
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$TMPDIR"
 # A caller's credentials must neither enable OIDC-off nor affect file tests.
@@ -83,9 +88,21 @@ stop_pid() {
 }
 stop_serve() { stop_pid "$SERVE_PID"; SERVE_PID=; }
 stop_issuer() { stop_pid "$ISSUER_PID"; ISSUER_PID=; }
-cleanup() { stop_serve; stop_issuer; stop_pid "$TOKEN_ISSUER_PID"; rm -rf "$T"; }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+cleanup() {
+    stop_serve; stop_issuer; stop_pid "$TOKEN_ISSUER_PID"
+    if [ "$WINDOWS" = 0 ]; then
+        ab_cleanup_children || { echo "kept $T"; return 1; }
+    fi
+    if [ "${KEEP:-0}" = 1 ] || [ "$FAILS" -ne 0 ] || [ "${rc:-0}" -ne 0 ]; then
+        echo "kept $T"
+    else
+        rm -rf "$T"
+    fi
+}
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 finish() {
     echo "$((${#RESULTS[@]} - FAILS - SKIPS)) passed, $FAILS failed, $SKIPS skipped"
     if [ "$FAILS" -ne 0 ]; then
@@ -119,7 +136,7 @@ is() { [ "$1" = "$2" ]; }
 
 # Writes are atomic because the issuer reads this file on every request.
 mode() { printf '%s\n' "$1" > "$T/mode.next" && mv "$T/mode.next" "$T/mode.json"; }
-mark_log() { LOG_MARK=$(capture wc -c < "$T/serve.log"); }
+mark_log() { LOG_MARK=$(capture ab_stat "$T/serve.log" size); }
 log_since() {
     python3 -I - "$T/serve.log" "$1" "$2" <<'PY'
 import sys
@@ -234,7 +251,7 @@ start_login() {
     authorization_ok
 }
 authorize() {
-    req "${ISSUER_CURL[@]+${ISSUER_CURL[@]}}" --cacert "$T/ca.pem" "$AUTH_URL" || return 1
+    req ${ISSUER_CURL[@]+"${ISSUER_CURL[@]}"} --cacert "$T/ca.pem" "$AUTH_URL" || return 1
     is "$CODE" 302 || return 1
     local location
     location=$(capture header Location) || return 1
@@ -296,7 +313,7 @@ unbind_count_ok() { is "$STATUS" 0 && grep -qF "unbound 'alice' (1 sessions ende
 current_binding_refused() { is "$STATUS" 1 && grep -qF user-1 "$T/bind.err" && grep -qF -- --replace "$T/bind.err"; }
 session_metadata() {
     local hash
-    hash=$(printf '%s' "$SESSION" | openssl dgst -sha256 -r | cut -d ' ' -f 1 | tr -d '\r') || return 1
+    hash=$(printf '%s' "$SESSION" | capture python3 -I -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())') || return 1
     jq -e --arg hash "$hash" --arg iss "$ISSUER" \
         '.[$hash] | .via == "oidc" and .iss == $iss and .sub == "user-1" and (.authTime | type == "number")' \
         "$DATA/state/sessions.json" >/dev/null
@@ -312,6 +329,7 @@ start_token_issuer() {
         --client-id ab-test --client-secret="$SECRET" --redirect-uri "$REDIRECT" \
         --mode-file "$T/mode.json" > "$T/token.ready" 2> "$T/token.err" &
     TOKEN_ISSUER_PID=$!
+    if [ "$WINDOWS" = 0 ]; then ab_track_pid "$TOKEN_ISSUER_PID"; fi
     while kill -0 "$TOKEN_ISSUER_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
         tr -d '\r' < "$T/token.ready" | grep -qx ready && return 0
         sleep 0.1
@@ -334,12 +352,20 @@ subjectKeyIdentifier=hash
 EOF
     openssl req -new -x509 -newkey rsa:2048 -nodes -days 1 -sha256 \
         -config "$T/ca.cnf" -keyout "$T/ca.key" -out "$T/ca.pem" || return 1
+    cat > "$T/req.cnf" <<'EOF'
+[req]
+distinguished_name=dn
+prompt=no
+[dn]
+CN=localhost
+EOF
     local name san serial=1
     for name in localhost wrong; do
         if [ "$name" = localhost ]; then san='DNS:localhost,IP:127.0.0.1'; else san='DNS:wrong.invalid'; fi
+        # Both OpenSSL and LibreSSL read these section-less extensions by default.
         printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=%s\n' "$san" > "$T/$name.ext"
         openssl req -new -newkey rsa:2048 -nodes -sha256 -subj "/CN=$name" \
-            -keyout "$T/$name.key" -out "$T/$name.csr" || return 1
+            -config "$T/req.cnf" -keyout "$T/$name.key" -out "$T/$name.csr" || return 1
         openssl x509 -req -in "$T/$name.csr" -CA "$T/ca.pem" -CAkey "$T/ca.key" \
             -set_serial "$serial" -days 1 -sha256 -extfile "$T/$name.ext" -out "$T/$name.pem" || return 1
         serial=$((serial + 1))
@@ -368,6 +394,7 @@ start_issuer() {
         --client-id ab-test --client-secret="$SECRET" --redirect-uri "$REDIRECT" \
         --mode-file "$T/mode.json" --log "$T/issuer.log" > "$T/issuer.ready" 2> "$T/issuer.err" &
     ISSUER_PID=$!
+    if [ "$WINDOWS" = 0 ]; then ab_track_pid "$ISSUER_PID"; fi
     while kill -0 "$ISSUER_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
         tr -d '\r' < "$T/issuer.ready" | grep -qx ready && return 0
         sleep 0.1
@@ -376,17 +403,19 @@ start_issuer() {
 }
 launch_serve() {  # raw options, SECRET_SOURCE=file/env/off/both
     mark_log; SERVE_MARK=$LOG_MARK
-    local launch_env=("${SERVE_ENV[@]+${SERVE_ENV[@]}}")
+    local launch_env=(${SERVE_ENV[@]+"${SERVE_ENV[@]}"})
     if [ "$SECRET_SOURCE" = env ] || [ "$SECRET_SOURCE" = both ]; then
         launch_env+=("ANCHORBOLT_OIDC_CLIENT_SECRET=$SECRET")
     fi
     {
         # Open the combined log once; startup refusal tests need separate stderr.
         if [ -n "${SERVE_ERR:-}" ]; then exec 2>> "$SERVE_ERR"; fi
-        exec env "${PROFILE_ENV[@]+${PROFILE_ENV[@]}}" "${launch_env[@]+${launch_env[@]}}" \
+        exec env ${PROFILE_ENV[@]+"${PROFILE_ENV[@]}"} ${launch_env[@]+"${launch_env[@]}"} \
             "$SBIN" serve --data "$DATA" --bind 127.0.0.1 --port "$PORT" "$@"
     } >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!
+    # The background group execs in a direct child of the main shell.
+    if [ "$WINDOWS" = 0 ]; then ab_track_pid "$SERVE_PID"; fi
 }
 serve() {
     stop_serve
@@ -398,7 +427,7 @@ serve() {
         [ "$SAME_ORIGIN" = 0 ] || args+=(--oidc-same-origin)
         [ "$SECRET_SOURCE" != file ] || args+=(--oidc-client-secret-file "$T/secret")
     fi
-    launch_serve "${args[@]}"
+    launch_serve ${args[@]+"${args[@]}"}
     while kill -0 "$SERVE_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
         curl -q -s --noproxy '*' --max-time 1 -o /dev/null "$URL/api/login/options" && return 0
         sleep 0.1
