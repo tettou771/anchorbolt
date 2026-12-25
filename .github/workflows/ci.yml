@@ -143,6 +143,9 @@ jobs:
           "$server" limits-selftest
           # The server's signed login assertions.
           "$server" assertion-selftest
+          # Outbound HTTPS policy and the OIDC relying party (no network).
+          "$server" fetch-selftest
+          "$server" oidc-selftest
           # The server's tolerant venue command result readers.
           "$server" relay-selftest
           # Login cookies, HTTP route tags, and operator/OAuth identifier repair.
@@ -392,6 +395,9 @@ jobs:
           "$server" limits-selftest
           # The server's signed login assertions.
           "$server" assertion-selftest
+          # Outbound HTTPS policy and the OIDC relying party (no network).
+          "$server" fetch-selftest
+          "$server" oidc-selftest
           # The server's tolerant venue command result readers.
           "$server" relay-selftest
           # Login cookies, HTTP route tags, and operator/OAuth identifier repair.

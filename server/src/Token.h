@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -23,18 +24,20 @@
 //     operator's description and the scheduled hours (ScheduledHours.h).
 //     Mirrors the settings Apps tab.
 //
-//   config/operators.json  {name: {id, role, hash, created, scope?}}
+//   config/operators.json  {name: {id, role, hash, created, scope?, oidc?: {iss, sub}}}
 //     humans (and AIs) at the dashboard. Roles: viewer (read-only),
 //     operator (+ restart/update/tools/clear), admin (+ token management).
 //     Any registered => the dashboard requires login (cookie). Optional
 //     "scope" narrows what an operator sees (groups / app:<id>). "id" is
 //     random and stays through a renew: it tells an operator from a later
 //     one with the same name (missing in older files until it is needed).
+//     "oidc" binds an OpenID Connect issuer + subject to this operator.
 //
 //   config/shares.json     {sha256(share-tok): {scope?, expires, created}}
 //                          — read-only share links delivered as URLs
 //   state/sessions.json    {sha256(session-tok): {name, created, expires}}
-//                          — login-code sessions (resolve to a live operator)
+//                          — dashboard sessions (resolve to a live operator)
+//                            OIDC also stores via: "oidc", iss, sub, authTime?
 //   state/codes.json       {6-digit: {kind, subject, expires}}
 //                          — single-use pairing / login codes (10 min TTL)
 //   state/oauth.json       AI clients connected over OAuth (see OAuth.h)
@@ -52,6 +55,8 @@
 // CLI: anchorbolt-server token agent new|revoke <app-id>
 //      anchorbolt-server token operator new <name> --role viewer|operator|admin [--scope a,app:b]
 //      anchorbolt-server token operator revoke <name>
+//      anchorbolt-server token operator bind-oidc <name> --issuer <url> --subject <sub> [--replace]
+//      anchorbolt-server token operator unbind-oidc <name>
 //      anchorbolt-server token oauth list | revoke <id>
 //      anchorbolt-server token list
 int cmdToken(const std::vector<std::string>& args);
@@ -112,6 +117,11 @@ std::optional<Operator> verifyOperator(const std::string& dataDir,
 std::optional<Operator> operatorNamed(const std::string& dataDir,
                                       const std::string& name, bool* unknown = nullptr);
 
+// The operator bound to exactly this issuer + subject. nullopt for empty inputs,
+// no match, an ambiguous binding, or a missing/unreadable/corrupt registry.
+std::optional<Operator> operatorByOidc(const std::string& dataDir,
+                                      const std::string& iss, const std::string& sub);
+
 // The operator's id in `id`, created now if they have none yet.
 Stored ensureOperatorId(const std::string& dataDir, const std::string& name, std::string& id);
 
@@ -157,7 +167,7 @@ bool inScope(const Operator& op, const std::string& appId,
 // Mint (or replace) an operator. Returns the plaintext "op-..." token
 // (shown once). Empty on invalid role (*how is NotFound) or write failure.
 // Replacing makes a new operator: the AI clients the old one had connected stop
-// working.
+// working, and any OpenID Connect binding is dropped.
 std::string mintOperator(const std::string& dataDir, const std::string& name,
                          const std::string& role,
                          const std::vector<std::string>& scope, Stored* how = nullptr);
@@ -174,7 +184,17 @@ Stored revokeOperator(const std::string& dataDir, const std::string& name);
 Stored setOperatorScope(const std::string& dataDir, const std::string& name,
                         const std::vector<std::string>& scope);
 
-// Operators as a JSON array [{name, role, scope, created}] for admin UIs.
+// Bind an OpenID Connect identity, ensuring the operator has an id.
+// A different existing pair requires replace; replacement ends their sessions.
+// NotFound = no such operator; Failed also covers invalid inputs or a pair
+// already held by another operator. Neither refusal changes the registry.
+Stored bindOperatorOidc(const std::string& dataDir, const std::string& name,
+                        const std::string& iss, const std::string& sub, bool replace = false);
+
+// Remove a binding and end the operator's sessions. Ok also when the operator already had none.
+Stored unbindOperatorOidc(const std::string& dataDir, const std::string& name);
+
+// Operators as a JSON array [{name, role, scope, created, oidc?}] for admin UIs.
 tc::Json listOperators(const std::string& dataDir);
 
 // --- app groups ---
@@ -220,12 +240,24 @@ tc::Json scheduledHours(const std::string& dataDir);
 // Mint a login session for an operator. Returns the plaintext "os-..." token.
 // Sessions expire after 30 days (the cookie's lifetime); expired ones are
 // treated as invalid and pruned.
-std::string mintSession(const std::string& dataDir, const std::string& name);
+struct OidcSession {
+    std::string iss, sub;
+    std::optional<int64_t> authTime;
+};
+std::string mintSession(const std::string& dataDir, const std::string& name,
+                        const OidcSession* oidc = nullptr);
 // The caller supplies an already drawn token.
 std::string mintSession(const std::string& dataDir, const std::string& name, const std::string& tok);
 
 // End a session now (logout). False if it was not found.
 bool revokeSession(const std::string& dataDir, const std::string& tok);
+
+// End all sessions belonging to a name. Returns the count, or -1 on failure.
+int revokeSessionsOf(const std::string& dataDir, const std::string& name);
+
+// Cancel all login codes belonging to a name. Returns the count, or -1 when the
+// code registry cannot be read or saved.
+int revokeLoginCodesOf(const std::string& dataDir, const std::string& name);
 
 // --- 6-digit codes (single-use, TTL) ---
 

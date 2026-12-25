@@ -106,6 +106,32 @@ anchorbolt-server token operator new toru --role admin --data ./anchorbolt-data
 
 ![設定 — Operators タブ](images/settings-operators.png)
 
+### Google でサインインする（セルフホスト）
+
+**Google との接続はまだ未検証です。** Google Cloud Console で種類が **Web application** の OAuth client を作り、authorized redirect URI に `https://<your server>/auth/oidc/callback` を登録します。client secret は serve の実行ユーザーだけが読めるファイルに保存し（`chmod 600 <file>`）、serve を起動します。
+
+```bash
+anchorbolt-server serve --public-url https://<your server> \
+    --oidc-issuer https://accounts.google.com \
+    --oidc-client-id <id>.apps.googleusercontent.com \
+    --oidc-client-secret-file <file>
+```
+
+`--data` は既存のサーバーと同じディレクトリにしてください。ダッシュボードから OIDC のサインインを選んで一度ログインすると、“not a member” のページに自分の subject（`sub`）が表示されます。サーバー上で、既存のオペレーターと結び付けます。
+
+```bash
+anchorbolt-server token operator bind-oidc NAME \
+    --issuer 'https://accounts.google.com' --subject '<sub>'
+```
+
+別のペアに変更するには `--replace` が必要です。同じペアの再設定は成功し、セッションは終了しません。紐付けの解除や置き換えでは、そのオペレーターのダッシュボードの全セッションを終了し、件数を表示するとともに、そのオペレーターの未使用のログインコードも取り消します。人を外すときは `anchorbolt-server token operator unbind-oidc NAME`（オペレーター自体を削除するなら `anchorbolt-server token operator revoke NAME`）を実行してください。管理者は、送られてきたスクリーンショットではなく、サーバーログの行（`[oidc] not a member: ...`）から issuer と subject を取得してください。
+
+信頼するのは issuer のホストの証明書と token endpoint のホストの証明書です（`--oidc-same-origin` なら1ホスト）。discovery は1時間キャッシュします。`--oidc-ca-file` を指定すると、その CA bundle だけを信頼します。接続と全体の5秒のタイムアウトは転送開始時から数えます。システムによっては名前解決にそれ以上かかる場合があります。ホスティング型の構成では、常に `--oidc-same-origin` を指定し、`--oidc-ca-file` は指定しないでください。
+
+起動時に `[oidc] enabled: issuer=<issuer> same-origin=on|off ca=<system|file path>` を記録します。`--oidc-ca-file` を読めない場合は `cannot read --oidc-ca-file` で起動を拒否し、POSIX では group や others が書き込める場合に警告します。secret のファイルも group や others が読み書きのいずれかをできる場合に警告します。serve の環境には不要な TLS 関連の環境変数を残さないでください。
+
+もう一度サインインすると、そのオペレーターのロールとスコープで使えます。この構成では Google の redirect URI に HTTPS が必要なので、plain HTTP の LAN サーバーでは引き続きオペレータートークンを使ってください。ほかのサインイン方法もそのまま使えます。検証方針とオプションは [OpenID Connect でサインインする](ARCHITECTURE.ja.md#openid-connect-でサインインする)を参照してください。
+
 ---
 
 ## 4. アプリをグループ化し、クライアントの表示範囲を絞る

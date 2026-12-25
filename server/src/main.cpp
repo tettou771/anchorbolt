@@ -10,6 +10,8 @@
 #include "Assertion.h"
 #include "HostCheck.h"
 #include "HttpAuth.h"
+#include "HttpsFetch.h"
+#include "Oidc.h"
 #include "StoreLimits.h"
 #include "MessageLimit.h"
 #include "ScheduledHours.h"
@@ -63,6 +65,10 @@ static void printHelp(bool verbose) {
         "                                             (an existing name is replaced, and the AI\n"
         "                                             clients it connected are disconnected)\n"
         "  anchorbolt-server token operator revoke <name>\n"
+        "  anchorbolt-server token operator bind-oidc <name> --issuer <url> --subject <sub> [--replace] [--data <dir>]\n"
+        "  anchorbolt-server token operator unbind-oidc <name> [--data <dir>]\n"
+        "                                             (a different binding needs --replace;\n"
+        "                                             replacing or unbinding ends sessions)\n"
         "  anchorbolt-server token renew <name>       re-mint an operator's token, keeping its\n"
         "                                             role + scope + AI clients (recovery / rotation)\n"
         "  anchorbolt-server token oauth list|revoke <id>  AI clients connected from a browser\n"
@@ -143,6 +149,14 @@ static void printHelp(bool verbose) {
         "                     Default: all. Others are refused here with a message and\n"
         "                     the dashboard hides them. E.g. a shared hosting box:\n"
         "                     --allow-commands restart (no live)\n"
+        "\n"
+        "  OpenID Connect sign-in (requires an https --public-url):\n"
+        "  --oidc-issuer <url>   https issuer identifier; paired with --oidc-client-id\n"
+        "  --oidc-client-id <id> registered client id (1..255 printable ASCII bytes)\n"
+        "  --oidc-client-secret-file <path>  secret file, trimmed (1..1024 bytes)\n"
+        "                     Or set ANCHORBOLT_OIDC_CLIENT_SECRET; never give both.\n"
+        "  --oidc-ca-file <pem>  use this CA bundle instead of system trust\n"
+        "  --oidc-same-origin    require both endpoints on the issuer's origin and S256\n"
         "\n"
         "  Fleet-wide notifications: <data>/sinks.json (edited on the dashboard's\n"
         "  Notify tab; same engine + presets as the venue-side 'sinks' config, plus\n"
@@ -225,6 +239,9 @@ int main(int argc, char* argv[]) {
         if (cmd == "limits-selftest") return limits::cmdSelftest(rest);
         // Not in the help: signed login assertions and their claim boundaries.
         if (cmd == "assertion-selftest") return assertion::cmdSelftest(rest);
+        // Not in the help: HTTPS policy and OpenID Connect claim/flow checks.
+        if (cmd == "fetch-selftest") return httpsfetch::cmdSelftest(rest);
+        if (cmd == "oidc-selftest") return oidc::cmdSelftest(rest);
         // Not in the help: tolerant venue command result readers.
         if (cmd == "relay-selftest") return cmdRelaySelftest(rest);
         // Not in the help: exact cookies, cookie attributes and HTTP route tags.
