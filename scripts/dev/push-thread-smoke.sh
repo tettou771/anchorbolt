@@ -64,7 +64,7 @@ RESULTS=()
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 now() { ab_date now seconds; }
-since() { python3 -c "import sys; print('%.1f' % (float(sys.argv[2]) - float(sys.argv[1])))" "$1" "$(now)"; }
+since() { python3 -I -c "import sys; print('%.1f' % (float(sys.argv[2]) - float(sys.argv[1])))" "$1" "$(now)"; }
 result() {  # $1 = PASS/FAIL, $2 = text
     RESULTS+=("$1 $2"); log "$1 $2"
     [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
@@ -87,9 +87,9 @@ trap 'exit 129' HUP
 # by process exit, which is what this test times.
 cat > "$T/app/smokeapp" <<'EOF'
 #!/bin/sh
-run=$(python3 -I -c 'import time; print(time.time_ns() // 1000000)')-$$
-echo $$ > "$APP_PIDFILE"
 printf '%s %s\n' "$$" "$(LC_ALL=C ps -o lstart= -p $$)" >> "$AB_CHILDREN"
+echo $$ > "$APP_PIDFILE"
+run=$(python3 -I -c 'import time; print(time.time_ns() // 1000000)')-$$
 i=0
 while :; do
     i=$((i + 1))
@@ -103,11 +103,8 @@ export APP_PIDFILE=$T/app.pid
 start_serve() {
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
-    for _ in $(seq 50); do
-        curl -s --max-time 2 -o /dev/null "$URL/" && return 0
-        sleep 0.2
-    done
-    echo "serve did not come up; see $T/serve.log" >&2
+    ab_wait_until 30 curl -s --max-time 2 -o /dev/null "$URL/" && return 0
+    result FAIL "precondition: serve did not come up within 30 s; see $T/serve.log"
     exit 1
 }
 
@@ -117,23 +114,35 @@ start_venue() {  # extra args
     START_PID=$!; ab_track_pid "$START_PID"
 }
 
-wait_app() {  # wait for an app pid other than $1; prints it
-    for _ in $(seq 600); do
-        local a; a=$(app_pid)
-        if [ -n "$a" ] && [ "$a" != "${1:-}" ] && kill -0 "$a" 2>/dev/null; then
-            echo "$a"; return 0
-        fi
-        sleep 0.1
-    done
-    return 1
+app_ready() {
+    APP_READY_PID=$(app_pid)
+    case $APP_READY_PID in ""|*[!0-9]*) return 1 ;; esac
+    [ "$APP_READY_PID" != "${1:-}" ] && kill -0 "$APP_READY_PID" 2>/dev/null &&
+        grep -q "^$APP_READY_PID " "$AB_CHILDREN"
+}
+wait_app() {  # wait for a registered app pid other than $1; prints it
+    if ab_wait_until 60 app_ready "${1:-}"; then
+        echo "$APP_READY_PID"
+    else
+        echo "precondition: live registered app ${1:+after pid $1 }missing after 60 s" >&2
+        return 1
+    fi
+}
+app_logging() {
+    [ "$(app_pid)" = "$1" ] &&
+        grep -Eq "run=[0-9]+-$1 line [0-9]+" "$VLOG"/app-*.log
 }
 
 # Kill the app and time until the venue has a new one running. Prints seconds.
 time_restart() {
     local old t0; old=$(wait_app) || return 1
+    ab_wait_until 30 app_logging "$old" || {
+        echo "precondition: app pid $old produced no log line within 30 s" >&2
+        return 1
+    }
+    ab_kill_pid KILL "$old" || { echo "kill not sent (pid $old)" >&2; return 1; }
     t0=$(now)
-    ab_kill_pid KILL "$old"
-    wait_app "$old" >/dev/null || { echo timeout; return 1; }
+    wait_app "$old" >/dev/null || return 1
     since "$t0"
 }
 
@@ -144,8 +153,7 @@ restart_samples() {  # $1 = label; sets WORST
         s=$(time_restart) || s=timeout
         echo "  $1 restart #$i: ${s}s"
         [ "$s" = timeout ] && { WORST=999; continue; }
-        WORST=$(python3 -c "print(max(float('$WORST'), float('$s')))")
-        sleep 2
+        WORST=$(python3 -I -c "print(max(float('$WORST'), float('$s')))")
     done
 }
 
@@ -185,6 +193,31 @@ app_age() {  # seconds since the server last heard from the venue
     curl -s --max-time 5 "$URL/api/apps" |
         jq -r '.[] | select(.id == "smoke") | .ageSec | floor' 2>/dev/null
 }
+heartbeat_fresh() {
+    AGE=$(app_age)
+    [ -n "$AGE" ] && [ "$AGE" -le 5 ]
+}
+venue_live() {
+    curl -s --max-time 5 "$URL/api/apps" |
+        jq -e '.[] | select(.id == "smoke") | .live == true' >/dev/null
+}
+# Keep the original three-second stalled-I/O exposure, and require a stopped
+# server with records beyond its durable position before measuring anything.
+records_pending() {
+    [ "$SECONDS" -ge "$((FROZEN_AT + 3))" ] || return 1
+    case $(ps -o stat= -p "$SERVE_PID" 2>/dev/null) in *T*) ;; *) return 1 ;; esac
+    python3 -I - "$VLOG" "$DATA" <<'PY'
+import json, pathlib, sys
+try:
+    spool = pathlib.Path(sys.argv[1]) / "spool"
+    segments = sorted(spool.glob("rec-*.jsonl"))
+    rows = [json.loads(line) for line in segments[-1].read_text().splitlines()]
+    have = json.loads((pathlib.Path(sys.argv[2]) / "apps/smoke/recpos.json").read_text())["have"]
+    assert rows and any(not any(lo <= row["seq"] <= hi for lo, hi in have) for row in rows)
+except (OSError, ValueError, KeyError, IndexError, AssertionError):
+    sys.exit(1)
+PY
+}
 
 # ---------------------------------------------------------------------------
 log "temp dir $T, serve port $PORT, binary $BIN"
@@ -193,7 +226,9 @@ TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | 
 start_serve
 start_venue --server "$URL" --token "$TOKEN"
 wait_app >/dev/null || { echo "app never started; see $T/start.log" >&2; exit 1; }
-sleep 5
+ab_wait_until 30 heartbeat_fresh || { result FAIL "precondition: initial heartbeat not fresh within 30 s"; exit 1; }
+TARGET=$(verify count)
+ab_wait_until 60 verify wait "$TARGET" || { result FAIL "precondition: initial app logs not stored within 60 s"; exit 1; }
 
 log "1. restart time with a healthy server"
 restart_samples healthy
@@ -201,11 +236,12 @@ HEALTHY=$WORST
 
 log "2. restart time with the server frozen (SIGSTOP)"
 kill -STOP "$SERVE_PID"
-sleep 3            # let requests pile into their timeouts
+FROZEN_AT=$SECONDS
+ab_wait_until 30 records_pending || { result FAIL "precondition: frozen server has no pending records within 30 s"; exit 1; }
 restart_samples frozen
 FROZEN=$WORST
 echo "  worst restart: healthy ${HEALTHY}s, frozen ${FROZEN}s (limit ${MAX_RESTART_SEC}s)"
-if python3 -c "import sys; sys.exit(0 if float('$HEALTHY') <= $MAX_RESTART_SEC and float('$FROZEN') <= $MAX_RESTART_SEC else 1)"; then
+if python3 -I -c "import sys; sys.exit(0 if float('$HEALTHY') <= $MAX_RESTART_SEC and float('$FROZEN') <= $MAX_RESTART_SEC else 1)"; then
     result PASS "restart not delayed by a frozen server (healthy ${HEALTHY}s, frozen ${FROZEN}s)"
 else
     result FAIL "restart delayed (healthy ${HEALTHY}s, frozen ${FROZEN}s)"
@@ -213,31 +249,24 @@ fi
 
 log "3. resume the server: heartbeats and logs come back"
 kill -CONT "$SERVE_PID"
-sleep 12           # requests stuck in their 10 s timeout give up, then fresh ones go
-AGE=$(app_age)
-echo "  last heartbeat ${AGE:-?}s ago"
-if [ -n "$AGE" ] && [ "$AGE" -le 5 ]; then result PASS "heartbeat fresh after resume"
+if ab_wait_until 30 heartbeat_fresh; then result PASS "heartbeat fresh after resume"
 else result FAIL "heartbeat not fresh after resume (age ${AGE:-?})"; fi
+echo "  last heartbeat ${AGE:-?}s ago"
 # The command channel has its own thread: back as soon as the server is.
+ab_wait_until 20 venue_live || { result FAIL "precondition: venue not live within 20 s after resume"; exit 1; }
 t0=$(now)
 R=$(curl -s --max-time 30 -X POST -H 'Content-Type: application/json' \
     -d '{"action":"restart"}' "$URL/api/command/smoke")
 CMD_SEC=$(since "$t0")
 echo "  remote restart after resume: ${CMD_SEC}s: $R"
 if [ "$(jq -r .ok <<<"$R" 2>/dev/null)" = true ] &&
-   python3 -c "import sys; sys.exit(0 if float('$CMD_SEC') <= 5 else 1)"; then
+   python3 -I -c "import sys; sys.exit(0 if float('$CMD_SEC') <= 5 else 1)"; then
     result PASS "command answered after resume (${CMD_SEC}s)"
 else
     result FAIL "command after resume: ${CMD_SEC}s: $R"
 fi
 TARGET=$(verify count)
-rc=3
-for _ in $(seq 60); do
-    verify wait "$TARGET" >/dev/null; rc=$?
-    [ $rc -eq 0 ] && break
-    sleep 1
-done
-if [ $rc -eq 0 ] && OUT=$(verify check); then
+if ab_wait_until 60 verify wait "$TARGET" && OUT=$(verify check); then
     echo "$OUT"; result PASS "logs caught up after resume"
 else
     verify check; result FAIL "logs did not catch up within 60 s"
@@ -245,20 +274,16 @@ fi
 
 log "4. clean exit (SIGTERM) with the server frozen"
 kill -STOP "$SERVE_PID"
-sleep 3
+FROZEN_AT=$SECONDS
+ab_wait_until 30 records_pending || { result FAIL "precondition: frozen server has no pending records before stop within 30 s"; exit 1; }
 t0=$(now)
 kill -TERM "$START_PID"
-EXITED=
-for _ in $(seq 600); do
-    kill -0 "$START_PID" 2>/dev/null || { EXITED=1; break; }
-    sleep 0.1
-done
-if [ -n "$EXITED" ]; then
+if ab_wait_pid "$START_PID" 60; then
     ab_wait_or_fail "$START_PID" 20; wait "$START_PID"; RC=$?
     EXIT_SEC=$(since "$t0")
     START_PID=
     echo "  venue exited with $RC after ${EXIT_SEC}s"
-    if [ "$RC" -eq 0 ] && python3 -c "import sys; sys.exit(0 if float('$EXIT_SEC') <= $MAX_EXIT_SEC else 1)"; then
+    if [ "$RC" -eq 0 ] && python3 -I -c "import sys; sys.exit(0 if float('$EXIT_SEC') <= $MAX_EXIT_SEC else 1)"; then
         result PASS "clean exit with a frozen server (${EXIT_SEC}s)"
     else
         result FAIL "clean exit with a frozen server (rc $RC, ${EXIT_SEC}s)"

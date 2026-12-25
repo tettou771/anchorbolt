@@ -126,11 +126,16 @@ SERVE_START=$(pstart "$SERVE_PID")
 # exits), and it knows the operator token just minted into this data dir.
 ours() {
     kill -0 "$SERVE_PID" 2>/dev/null &&
-        [ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+        [ "$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
               -d "{\"token\":\"$(cat "$T/op-token")\"}" "$URL/api/login")" = 200 ]
 }
-for _ in $(seq 100); do ours && break; sleep 0.1; done
-ours || { echo "serve did not start, or another server answers on $PORT:" >&2; tail -5 "$T/serve.log" >&2; exit 1; }
+DEADLINE=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+    kill -0 "$SERVE_PID" 2>/dev/null || break
+    ours && break
+    sleep 0.1
+done
+ours || { echo "serve did not start within 30 s, or another server answers on $PORT; see $T/serve.log:" >&2; tail -5 "$T/serve.log" >&2; exit 1; }
 python3 -I "$HERE/dashboard/fake-venue.py" "$URL" "$APP" "$ATOKEN" "$VER" > "$T/venue.log" 2>&1 &
 VENUE_PID=$!; ab_track_pid "$VENUE_PID"
 VENUE_START=$(pstart "$VENUE_PID")
@@ -181,10 +186,17 @@ check "/assets/: 404" is "$CODE" 404
 # Not pages: the CSP that allows nothing, and nosniff. Signed in where needed.
 curl -s -c "$T/jar" -o /dev/null -H 'Content-Type: application/json' \
     -d "{\"token\":\"$(cat "$T/op-token")\"}" "$URL/api/login"
-for _ in $(seq 50); do
-    [ "$(curl -s -o /dev/null -w '%{http_code}' -b "$T/jar" "$URL/api/thumb/$APP")" = 200 ] && break
-    sleep 0.2
-done
+thumb_ready() { [ "$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' -b "$T/jar" "$URL/api/thumb/$APP")" = 200 ]; }
+wait_venues_ready() {  # condition, component description
+    local condition=$1 what=$2 deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null && kill -0 "$VENUE_PID" 2>/dev/null && kill -0 "$VENUE2_PID" 2>/dev/null || break
+        "$condition" && return 0
+        sleep 0.2
+    done
+    result FAIL "precondition: $what missing within 30 s; see $T/serve.log, $T/venue.log and $T/venue2.log"; exit 1
+}
+wait_venues_ready thumb_ready 'first thumbnail'
 not_page() {  # $1 = text, $2 = status, $3 = content type, rest = curl arguments
     local what=$1 code=$2 type=$3 csp=$NONE_CSP csp_name="the CSP that allows nothing"; shift 3
     case $type in image/jpeg) csp=$IMAGE_CSP csp_name="the image CSP" ;; esac
@@ -195,11 +207,12 @@ not_page() {  # $1 = text, $2 = status, $3 = content type, rest = curl arguments
 }
 not_page "JSON (/api/apps)" 200 application/json -b "$T/jar" "$URL/api/apps"
 # CPU % is in the health of the app that sends it, and only there.
-for _ in $(seq 50); do
-    curl -s -b "$T/jar" "$URL/api/apps" > "$T/apps.json"
-    grep -q "\"$APP2\"" "$T/apps.json" && grep -q cpuPercent "$T/apps.json" && break
-    sleep 0.2
-done
+heartbeats_ready() {
+    curl -s --max-time 2 -b "$T/jar" "$URL/api/apps" > "$T/apps.json"
+    jq -e --arg a "$APP" --arg b "$APP2" '[.[] | select((.id == $a or .id == $b) and .health.app != null)] | length == 2' "$T/apps.json" >/dev/null &&
+        grep -q cpuPercent "$T/apps.json"
+}
+wait_venues_ready heartbeats_ready 'both fake venues heartbeats'
 cpu_fields() {  # $1 = app id: the CPU fields its health has, as "total thread"
     python3 -I -c 'import json, sys
 h = next(a for a in json.load(open(sys.argv[1])) if a["id"] == sys.argv[2])["health"]["venue"]
@@ -211,7 +224,7 @@ check "/api/apps: no CPU fields for the app that sends none" is "$(cpu_fields "$
 for tool in odd_ok int_ok normal_ok; do
     want=false
     [ "$tool" = normal_ok ] && want=true
-    req -b "$T/jar" -H 'Content-Type: application/json' \
+    req --max-time 30 -b "$T/jar" -H 'Content-Type: application/json' \
         -d "{\"action\":\"call\",\"tool\":\"$tool\"}" "$URL/api/command/$APP"
     check "command $tool: HTTP 200" is "$CODE" 200
     check "command $tool: ok is boolean $want" python3 -I -c \
@@ -263,7 +276,12 @@ else
     LC_ALL=C CDP_PORT=$CDP_PORT CHROME_TMPDIR=$CHROME_TMPDIR TMPDIR=$T node "$HERE/dashboard/run.mjs" "$URL" "$APP" "$T/op-token" "$CHROME" \
             "$T/browser" "$APP2" > "$T/browser.out" 2>&1 &
     BROWSER_PID=$!; ab_track_pid "$BROWSER_PID"
-    ab_wait_or_fail "$BROWSER_PID" 300
+    if ! ab_wait_pid "$BROWSER_PID" 300; then
+        cat "$T/browser.out"
+        result FAIL "browser runner timed out after 300 s; see $T/browser.out"
+        exit 1
+    fi
+    ab_wait_or_fail "$BROWSER_PID" 1
     if wait "$BROWSER_PID"; then
         grep -vE '^PASS click ' "$T/browser.out"
     else

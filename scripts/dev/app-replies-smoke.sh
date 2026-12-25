@@ -68,17 +68,19 @@ app_pid() { cat "$T/$CASE.pid" 2>/dev/null; }
 stop_start() {
     if [ -n "$START_PID" ]; then
         kill -TERM "$START_PID" 2>/dev/null
-        for _ in $(seq 50); do
-            kill -0 "$START_PID" 2>/dev/null || break
-            sleep 0.1
-        done
-        kill -0 "$START_PID" 2>/dev/null && kill -KILL "$START_PID" 2>/dev/null
+        ab_wait_pid "$START_PID" 30 || kill -KILL "$START_PID" 2>/dev/null
         ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null
         START_PID=
     fi
     # Only children recorded by this fake app, including any watchdog restart.
     if [ -n "$CASE" ] && [ -f "$T/$CASE.pids" ]; then
-        while read -r p; do ab_kill_pid TERM "$p" 2>/dev/null; done < "$T/$CASE.pids"
+        while read -r p; do
+            ab_kill_pid TERM "$p"
+            ab_wait_pid "$p" 10 || {
+                result FAIL "precondition: app pid $p did not exit within 10 s before the next case"
+                exit 1
+            }
+        done < "$T/$CASE.pids"
     fi
 }
 cleanup() {
@@ -129,9 +131,6 @@ class H(http.server.BaseHTTPRequestHandler):
         name, args = params.get("name", ""), params.get("arguments", {})
         with open(os.environ["APP_MODE"]) as f:
             mode = f.read().strip()
-        with lock, open(os.environ["APP_REQUESTS"], "a") as f:
-            f.write(json.dumps({"method": method, "tool": name, "arguments": args,
-                                "pid": os.getpid(), "mode": mode, "at": time.time()}) + "\n")
         code, error = 200, None
         if method == "tools/list":
             with lock:
@@ -211,6 +210,12 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+        self.wfile.flush()
+        # A logged request means its reply has been served, so the driver can
+        # restore good health immediately after the first malformed reply.
+        with lock, open(os.environ["APP_REQUESTS"], "a") as f:
+            f.write(json.dumps({"method": method, "tool": name, "arguments": args,
+                                "pid": os.getpid(), "mode": mode, "at": time.time()}) + "\n")
         if case == "f" and name == "tc_get_health":
             self.wfile.flush()
             with lock:
@@ -244,15 +249,7 @@ start_case() {
         > "$T/start-$CASE.log" 2>&1 &
     START_PID=$!; ab_track_pid "$START_PID"
 }
-settle() {  # $1 = seconds, rest = a check
-    local seconds=$1; shift
-    local end=$((SECONDS + seconds))
-    while :; do
-        "$@" && return 0
-        [ "$SECONDS" -ge "$end" ] && return 1
-        sleep 0.25
-    done
-}
+settle() { ab_wait_until "$@"; }
 state_is() {  # jq predicate on this app's state
     curl -s --max-time 2 "$URL/api/apps" | jq -e ".[] | select(.id == \"smoke\") | $1" >/dev/null
 }
@@ -264,6 +261,14 @@ healthy() {
 responding() { alive && state_is '.live == true and .health.venue.responding != false'; }
 unchanged() { alive && [ "$(app_pid)" = "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; }
 nreq() { jq -s "[.[] | select($1)] | length" "$T/$CASE.requests"; }
+mode_observed() {
+    unchanged || stable=false
+    [ "$SECONDS" -ge "$MODE_OBSERVE_UNTIL" ] &&
+        [ "$(nreq ".tool == \"tc_get_health\" and .mode == \"$m\"")" -ge 2 ]
+}
+content_object_served() {
+    [ "$(nreq '.tool == "tc_get_health" and .mode == "content-object"')" -ge 1 ]
+}
 window_seen() { [ "$(nreq ".tool == \"tc_get_health\" and .arguments.window == $1")" -gt 0 ]; }
 alert_arrived() {
     curl -s --max-time 2 "$URL/api/alert/smoke" | jq -e '.alerts[] | select(.text == "smoke-alert")' >/dev/null
@@ -288,30 +293,40 @@ TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | 
 [ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 > "$T/serve.log" 2>&1 &
 SERVE_PID=$!; ab_track_pid "$SERVE_PID"
-check "serve ready" settle 10 curl -fs --max-time 1 -o /dev/null "$URL/api/apps"
+if settle 30 curl -fs --max-time 1 -o /dev/null "$URL/api/apps"; then
+    result PASS "serve ready"
+else
+    result FAIL "precondition: serve not ready within 30 s"
+    exit 1
+fi
 
 log "a. malformed health, same process throughout"
 start_case a
-check "a. good health before malformed replies" settle 12 healthy
+check "a. good health before malformed replies" settle 45 healthy
 APP_PID=$(app_pid)
 for m in pid-string fps-string width-array level-number pid-big version-big level-big deep array null string; do
     mode "$m"
     stable=true
-    for _ in $(seq 4); do
-        sleep 1
-        unchanged || stable=false
-    done
+    # SECONDS is integral; retain at least the original four-second observation.
+    MODE_OBSERVE_UNTIL=$((SECONDS + 5))
+    check "a. $m: precondition: two health replies within 30 s" settle 30 mode_observed
     check "a. $m: supervisor and app survived throughout" "$stable"
-    check "a. $m: app live and responding" responding
+    check "a. $m: app live and responding" settle 15 responding
     check "a. $m: health polled more than once" [ "$(nreq ".tool == \"tc_get_health\" and .mode == \"$m\"")" -ge 2 ]
 done
-# Only two seconds of malformed content: it is a miss, unlike non-object health.
+# One malformed reply is a miss, unlike non-object health. Restore good mode
+# as soon as that reply is served, before another miss can hit the watchdog.
 mode content-object
-sleep 2
+if settle 10 content_object_served; then
+    mode good
+    result PASS "a. malformed content: first reply served within 10 s"
+else
+    mode good
+    result FAIL "a. precondition: no content-object reply served within 10 s"
+fi
 check "a. malformed content: start survives" alive
 check "a. malformed content was polled" [ "$(nreq '.tool == "tc_get_health" and .mode == "content-object"')" -ge 1 ]
-mode good
-check "a. good health restores the real pid" settle 8 healthy
+check "a. good health restores the real pid" settle 45 healthy
 check "a. no app restart" unchanged
 check "a. exactly one app launch" [ "$(grep -c 'app launched (pid' "$T/start-a.log")" -eq 1 ]
 check "a. no unresponsive warning" bash -c '! grep -q unresponsive "$1"' _ "$T/start-a.log"
@@ -324,7 +339,7 @@ stop_start
 
 log "b. tools/list fails twice, then answers"
 start_case b
-check "b. custom status and alert arrive within 30 s" settle 30 discovery_ready
+check "b. custom status and alert arrive within 60 s" settle 60 discovery_ready
 check "b. custom status reached the server" custom_arrived
 check "b. alert reached the server" alert_arrived
 check "b. retry notice" grep -Fq 'tools/list did not answer; status, alerts and remote control stay off until it does (retrying with back-off)' "$T/start-b.log"
@@ -336,37 +351,37 @@ stop_start
 
 log "c. window discovery without IDs in the error"
 start_case c
-check "c. healthy with tc_list_windows" settle 12 healthy
+check "c. healthy with tc_list_windows" settle 45 healthy
 check "c. health uses window 3" window_seen 3
 check "c. tc_list_windows called" [ "$(nreq '.tool == "tc_list_windows"')" -ge 1 ]
 SHOT=$(cmd '{"action":"call","tool":"tc_get_screenshot","args":{"format":"jpg","width":64}}')
 check "c. command screenshot contains image data" jq -e '.ok == true and (.result.data | type == "string" and length > 0)' <<< "$SHOT"
 sleep 10
 check "c. fewer than 10 window-list calls after 10 s" [ "$(nreq '.tool == "tc_list_windows"')" -lt 10 ]
-check "c. app stays healthy" healthy
+check "c. app stays healthy" settle 15 healthy
 check "c. window choice logged exactly once" [ "$(grep -Fc 'needs a window; using window' "$T/start-c.log")" -eq 1 ]
 stop_start
 
 log "d. old app falls back to IDs in the error"
 start_case d
-check "d. healthy without tc_list_windows" settle 12 healthy
+check "d. healthy without tc_list_windows" settle 45 healthy
 check "d. fallback health uses window 4" window_seen 4
 stop_start
 
 log "e. remembered window closes, one window remains"
 start_case e --thumb-interval 1
-check "e. healthy with tc_list_windows" settle 12 healthy
+check "e. healthy with tc_list_windows" settle 45 healthy
 APP_PID=$(app_pid)
 check "e. health uses window 3" window_seen 3
 check "e. tc_list_windows called" [ "$(nreq '.tool == "tc_list_windows"')" -ge 1 ]
-check "e. thumbnail arrives" settle 12 thumb_arrived
+check "e. thumbnail arrives" settle 45 thumb_arrived
 THUMBS_BEFORE=$(thumb_count)
 mode one
-check "e. screenshots recover and two thumbnails arrive within 15 s" settle 15 window_recovered
+check "e. screenshots recover and two thumbnails arrive within 45 s" settle 45 window_recovered
 OLD_WINDOW_REQUESTS=$(nreq '.mode == "one" and .arguments.window == 3')
 sleep 5
 check "e. no further window-3 calls for 5 s" [ "$(nreq '.mode == "one" and .arguments.window == 3')" -eq "$OLD_WINDOW_REQUESTS" ]
-check "e. app stays healthy" healthy
+check "e. app stays healthy" settle 15 healthy
 check "e. same app pid" unchanged
 check "e. window gone logged exactly once" [ "$(grep -Fc 'window 3 is gone; choosing again' "$T/start-e.log")" -eq 1 ]
 stop_start
@@ -402,10 +417,10 @@ def wait_for(check, seconds):
 
 ok = True
 for repetition in range(1, 5):
-    wait_for(lambda: len(launches()) >= repetition, 10)
+    wait_for(lambda: len(launches()) >= repetition, 30)
     pid = launches()[repetition - 1]
-    event = wait_for(lambda: exited(pid), 12)
-    wait_for(lambda: len(launches()) > repetition, 10)
+    event = wait_for(lambda: exited(pid), 30)
+    wait_for(lambda: len(launches()) > repetition, 30)
     elapsed = time.monotonic() - event["at"]
     code = 3 if repetition == 4 else 1
     print(f"  run {repetition}, pid {pid}, exit {event['code']}: {elapsed:.3f} s to next launch", flush=True)

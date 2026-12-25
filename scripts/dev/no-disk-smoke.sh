@@ -173,7 +173,9 @@ start_serve() {
     HOME=$T/serve-home XDG_CONFIG_HOME=$T/serve-config XDG_STATE_HOME=$T/serve-state "$SBIN" serve --data "$DATA" --port "$PORT" \
         --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
-    for _ in $(seq 50); do
+    local deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null || break
         curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
@@ -340,13 +342,28 @@ settle() {  # $1 = check command...; retries for up to 30 s
 }
 settle_for() {  # $1 = seconds, rest = check command
     local n=$1; shift
-    for _ in $(seq "$n"); do
-        "$@" >/dev/null && return 0
-        sleep 1
+    ab_wait_until "$n" "$@"
+}
+
+
+# Startup preconditions also stop promptly if the venue died.
+wait_venue() {  # seconds, condition command...
+    local deadline=$((SECONDS + $1)); shift
+    while kill -0 "$START_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+        "$@" >/dev/null 2>&1 && return 0
+        sleep 0.2
     done
     return 1
 }
-
+identity_live() {
+    local ids=("$STATE_BASE"/smokeapp-*/anchorbolt.token.json)
+    [ -s "${ids[0]}" ] && curl -s --max-time 2 "$URL/api/apps" | jq -e '.[] | select(.id == "smoke" and .live == true)' >/dev/null
+}
+local_ready() { grep -q 'app healthy' "$T/start-local.log" && grep -q '^run [0-9]* line 3$' "$T/start-local.log"; }
+normal_ready() {
+    grep -q 'supervisor started' "$DATA"/apps/normal/log-*.jsonl 2>/dev/null &&
+        grep -q 'line 3' "$STATE_BASE"/normal/app-*.log 2>/dev/null
+}
 
 # ---------------------------------------------------------------------------
 log "temp dir $T, serve port $PORT"
@@ -357,9 +374,9 @@ OTOKEN=$("$SBIN" token agent new orphan --data "$DATA" | grep -o 'tc-[0-9a-f]*' 
 [ -n "$TOKEN" ] && [ -n "$TTOKEN" ] && [ -n "$NTOKEN" ] || { echo "token minting failed" >&2; exit 1; }
 start_serve
 
-log "a/b. --no-disk venue, 15 s"
+log "a/b. --no-disk venue, ready then 10 s"
 start_venue "$T/app" "$T/start.log" --server "$URL" --token "$TOKEN" --no-disk --thumb-interval 2
-sleep 5
+wait_venue 60 identity_live || { result FAIL "venue identity/live report never arrived; see $T/start.log"; exit 1; }
 SNAP1=$(venue_files) || { result FAIL "venue file inventory unavailable"; exit 1; }
 echo "smoke alert one" > "$T/alert"
 sleep 10
@@ -369,7 +386,7 @@ check "a. startup line states the mode" \
     grep -q "no-disk mode: logs and records are kept in memory only (up to 32 MB) and are lost on power-off" "$T/start.log"
 check "b. records arrive (heartbeats, event, thumbnails)" settle verify_records smoke
 check "b. app and supervisor log lines arrive" settle verify_logs smoke "supervisor started"
-check "b. the alert event arrived" sh -c "grep -q 'smoke alert one' '$DATA'/apps/smoke/alert-*.jsonl"
+check "b. the alert event arrived" settle sh -c "grep -q 'smoke alert one' '$DATA'/apps/smoke/alert-*.jsonl"
 THUMBS=$(ls "$DATA/apps/smoke/thumbs" 2>/dev/null | ab_count)
 check "b. thumbnails arrived ($THUMBS)" [ "$THUMBS" -gt 0 ]
 
@@ -388,7 +405,7 @@ OUT=$(settle verify_logs smoke "supervisor started"; verify_logs smoke "supervis
 echo "$OUT"
 [ $RC -eq 0 ] && result PASS "c. log lines made during the outage arrived exactly once" \
               || result FAIL "c. log lines after the outage"
-check "c. the outage alert arrived" sh -c "grep -q 'smoke alert during outage' '$DATA'/apps/smoke/alert-*.jsonl"
+check "c. the outage alert arrived" settle sh -c "grep -q 'smoke alert during outage' '$DATA'/apps/smoke/alert-*.jsonl"
 SNAP2=$(venue_files) || { result FAIL "venue file inventory unavailable"; exit 1; }
 if [ "$SNAP1" = "$SNAP2" ]; then
     result PASS "a. nothing written while running (file list, sizes and times unchanged)"
@@ -430,7 +447,7 @@ else
 fi
 # Reports go out at most once a minute: the records one may come second.
 check "d. dropped records reported" settle_for 75 grep -q "\[records\] memory buffer over its cap (3 days / 1 MB): dropped" "$T/start-tiny.log"
-check "d. dropped log lines reported" grep -q "\[log\] memory buffer over its cap (1 MB): dropped .* of the app log" "$T/start-tiny.log"
+check "d. dropped log lines reported" settle grep -q "\[log\] memory buffer over its cap (1 MB): dropped .* of the app log" "$T/start-tiny.log"
 grep -h "WARNING.*memory buffer over its cap" "$T/start-tiny.log" | head -3 | sed 's/^/  venue: /'
 check "d. the drop report reached the server's supervisor log" \
     settle sh -c "grep -q 'memory buffer over its cap' '$DATA'/apps/tiny/log-*.jsonl"
@@ -454,10 +471,10 @@ check "e. --no-disk --spool-max-mb 0 refused" sh -c "[ $RC -eq 1 ] && grep -q 'm
 $OUT
 X"
 
-log "f. --no-disk --no-server, 5 s"
+log "f. --no-disk --no-server"
 BEFORE=$(venue_files) || { result FAIL "venue file inventory unavailable"; exit 1; }
 start_venue "$T/app3" "$T/start-local.log" --no-disk --no-server --port "$LOCAL_MCP_PORT"
-sleep 5
+wait_venue 30 local_ready || { result FAIL "local app never became healthy/printed line 3; see $T/start-local.log"; exit 1; }
 stop_venue
 AFTER=$(venue_files) || { result FAIL "venue file inventory unavailable"; exit 1; }
 check "f. startup line: logs go to stdout only" grep -q "no-disk mode: nothing is written to disk and, without a fleet server, nothing is kept: logs go to stdout only" "$T/start-local.log"
@@ -469,9 +486,9 @@ NEW=$(comm -13 <(awk '{print $1}' <<<"$BEFORE") <(awk '{print $1}' <<<"$AFTER"))
 echo "  new files: ${NEW:-(none)}"
 check "f. only lock files written" only_allowed "$NEW"
 
-log "g. normal mode (no --no-disk), 8 s"
+log "g. normal mode (no --no-disk)"
 start_venue "$T/app4" "$T/start-normal.log" --server "$URL" --token "$NTOKEN" --thumb-interval 2 --port "$NORMAL_MCP_PORT"
-sleep 8
+wait_venue 30 normal_ready || { result FAIL "normal venue supervisor log/app line 3 never arrived; see $T/start-normal.log and $T/serve.log"; exit 1; }
 stop_venue
 ND=$(ls -d "$STATE_BASE"/normal 2>/dev/null)
 ls -R "$ND" 2>/dev/null | sed 's/^/  /' | head -20
@@ -493,7 +510,7 @@ EOF
 chmod +x "$T/app5/smokeapp"
 start_venue "$T/app5" "$T/start-orphan.log" --server "$URL" --token "$OTOKEN" --no-disk \
     --watchdog-timeout 0 --port "$ORPHAN_MCP_PORT"
-sleep 3
+wait_venue 30 test -s "$T/app.pid" || { result FAIL "orphan app pidfile never appeared; see $T/start-orphan.log"; exit 1; }
 A=$(app_pid)
 kill -9 "$START_PID"; ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
 sleep 3

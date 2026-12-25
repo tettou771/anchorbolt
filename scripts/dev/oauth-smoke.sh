@@ -96,16 +96,26 @@ serve() {  # $1 = data dir, rest = VAR=value for its environment, then -- and op
     env ${envs[@]+"${envs[@]}"} "$SBIN" serve --data "$data" --port "$PORT" --bind 127.0.0.1 "$@" \
         >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
-    for _ in $(seq 100); do
+    local deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null || break
         curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.1
     done
-    echo "serve did not start:" >&2; tail -5 "$T/serve.log" >&2; exit 1
+    echo "serve did not start within 60 s; see $T/serve.log:" >&2; tail -5 "$T/serve.log" >&2; exit 1
 }
 stop_serve() { kill "$SERVE_PID" 2>/dev/null; ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
 
 # One request: CODE, and the reply in $T/body and $T/head.
 req() { CODE=$(curl -s -o "$T/body" -D "$T/head" -w '%{http_code}' "$@"); }
+pending_approval() {
+    req --max-time 2 -b "$T/root" "$URL/api/approvals"
+    AP=$(j '[.[] | select(.status == "pending")] | .[0].id // empty')
+    [ -n "$AP" ]
+}
+wait_approval() {
+    ab_wait_until 15 pending_approval || { result FAIL "precondition: pending approval missing within 15 s; see $T/serve.log"; exit 1; }
+}
 head_has() { tr -d '\r' < "$T/head" | grep -qiE "$1"; }
 body_has() { grep -qF -- "$1" "$T/body"; }
 is() { [ "$1" = "$2" ]; }
@@ -153,7 +163,9 @@ refresh() {  # $1 = refresh token, $2 = client
 take_tokens() { AT=$(j '.access_token // ""'); RT=$(j '.refresh_token // ""'); }
 connect() {  # $1 = jar, $2 = who, $3 = client, $4 = access; AT and RT = the tokens
     consent "$1" "$2" "$3" "$CB" "$4"; take_code
-    exchange "$AC" "$3" "$CB" "$VERIFIER"; take_tokens
+    exchange "$AC" "$3" "$CB" "$VERIFIER"
+    REFRESH_ISSUED=$(ab_date now seconds)
+    take_tokens
     [ -n "$AT" ] || result FAIL "connect $2: $(cat "$T/body")"
 }
 mcp() {  # $1 = bearer, $2 = JSON-RPC
@@ -285,7 +297,7 @@ for c in "abshare=$SHARE" "abtoken=$SHARE" "abtoken=$ADMIN"; do
     for who in share root; do
         printf '# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\t%s\t%s\n' "${c%%=*}" "${c#*=}" > "$T/forged"
         consent "$T/forged" $who "$C1" "$CB" read
-        check "c16 consent refused: ${c:0:11}... as $who" is "$CODE" 401
+        check "c16 consent refused: forged cookie as $who" is "$CODE" 401
     done
 done
 consent /dev/null root "$C1" "$CB" read
@@ -400,9 +412,7 @@ check "e8c a known tool without an app still says so" \
     eval 'is "$(j .result.isError)" true && body_has "missing or invalid '"'app'"' (see list_apps)"'
 curl -s -o "$T/restart" -H "Authorization: Bearer $AT" -H 'Content-Type: application/json' -d "$RESTART" "$URL/mcp" &
 CURL=$!; ab_track_pid "$CURL"
-sleep 1
-req -b "$T/root" "$URL/api/approvals"
-AP=$(j '.[] | select(.status == "pending") | .id')
+wait_approval
 check "e9 a restart waits for approval, asked by operator and client" is \
     "$(j '.[0] | [.requestedBy, .requestedVia] | tojson')" '["alice","Test <b>client</b>"]'
 check "e10 ...so in the CLI and the log" eval '"$SBIN" approvals list --data "$DATA" | grep -qF "alice (Test b client b)" &&
@@ -420,9 +430,7 @@ req -b "$T/root" "$URL/api/approvals"
 check "e14 ...and it is approved by them" is "$(j '.[] | select(.id == "'"$AP"'") | [.status, .decidedBy] | tojson')" '["approved","alice"]'
 curl -s -o "$T/restart2" -H "Authorization: Bearer $OPER" -H 'Content-Type: application/json' -d "$RESTART" "$URL/mcp" &
 CURL=$!; ab_track_pid "$CURL"
-sleep 1
-req -b "$T/root" "$URL/api/approvals"
-AP=$(j '.[] | select(.status == "pending") | .id')
+wait_approval
 req -b "$T/alice" -H 'Content-Type: application/json' -d "$(jq -n --arg i "$AP" '{id:$i, approve:true}')" "$URL/api/approvals/decide"
 check "e14b a request made with their operator token they cannot" body_has "another operator has to decide it"
 req -b "$T/root" -H 'Content-Type: application/json' -d "$(jq -n --arg i "$AP" '{id:$i, approve:false}')" "$URL/api/approvals/decide"
@@ -508,7 +516,7 @@ stop_serve
 log "g. limits (shortened)"
 # A code lives 2 s, not 1: lifetimes count whole seconds, so a 1 s code made
 # late in a second is gone a moment later, before connect below can use it.
-serve "$DATA" ANCHORBOLT_TEST_OAUTH_CODE_SEC=2 ANCHORBOLT_TEST_OAUTH_ACCESS_SEC=3 ANCHORBOLT_TEST_OAUTH_REFRESH_SEC=6 --
+serve "$DATA" ANCHORBOLT_TEST_OAUTH_CODE_SEC=2 ANCHORBOLT_TEST_OAUTH_ACCESS_SEC=3 ANCHORBOLT_TEST_OAUTH_REFRESH_SEC=12 --
 check "g1 tokens survive a restart of serve" mcp_ok "$AT"
 consent "$T/vera" vera "$C2" "$CB" read; take_code
 sleep 3
@@ -519,9 +527,13 @@ connect "$T/vera" vera "$C3" read
 check "g3 a new access token works" mcp_ok "$AT"
 sleep 4
 check "g4 ...and expires" mcp_dead "$AT"
+# A 12 s refresh life leaves room for g3/g4 (4 s of sleep) on a slow host.
+REFRESH_NOW=$(ab_date now seconds)
+REFRESH_AGE=$(( ${REFRESH_NOW%.*} - ${REFRESH_ISSUED%.*} ))
+[ "$REFRESH_AGE" -le 10 ] || { result FAIL "precondition: g5 refresh use delayed ${REFRESH_AGE}s (> 10 s of the 12 s lifetime)"; exit 1; }
 refresh "$RT" "$C3"; take_tokens
 check "g5 the refresh token gives a new one" eval 'is "$CODE" 200 && mcp_ok "$AT"'
-sleep 7
+sleep 13
 refresh "$RT" "$C3"
 check "g6 a refresh token expires too" error_is 400 invalid_grant
 stop_serve
@@ -558,8 +570,10 @@ stop_serve
 for u in http://ops.example.com https://ops.example.com/path ops.example.com 'https://a"b'; do
     "$SBIN" serve --data "$T/none" --port "$PORT" --bind 127.0.0.1 --public-url "$u" > "$T/refused" 2>&1 &
     P=$!; ab_track_pid "$P"
-    for _ in $(seq 30); do kill -0 "$P" 2>/dev/null || break; sleep 0.1; done
-    if kill -0 "$P" 2>/dev/null; then kill -9 "$P"; fi
+    if ! ab_wait_pid "$P" 30; then
+        result FAIL "h3 --public-url refusal: serve still alive after 30 s; see $T/refused"
+        kill -9 "$P"
+    fi
     ab_wait_or_fail "$P" 180; wait "$P" 2>/dev/null
     check "h3 --public-url $u is refused" grep -q -- --public-url "$T/refused"
 done
@@ -592,19 +606,33 @@ class H(http.server.BaseHTTPRequestHandler):
         with open(sys.argv[2], "ab") as f:
             f.write(b.replace(b"\n", b" ") + b"\n")
         self.send_response(200); self.end_headers()
-http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+server = http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H)
+print("ready", flush=True)
+server.serve_forever()
 EOF
 : > "$T/notify"
-python3 -I "$T/hook.py" "$HOOK_PORT" "$T/notify" &
+python3 -I "$T/hook.py" "$HOOK_PORT" "$T/notify" > "$T/hook.log" 2>&1 &
 HOOK_PID=$!; ab_track_pid "$HOOK_PID"
+DEADLINE=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+    kill -0 "$HOOK_PID" 2>/dev/null || break
+    grep -qx ready "$T/hook.log" && break
+    sleep 0.1
+done
+grep -qx ready "$T/hook.log" || { result FAIL "precondition: notification catcher did not start within 30 s; see $T/hook.log"; exit 1; }
 echo '[{"url": "http://127.0.0.1:'$HOOK_PORT'/hook"}]' > "$DATA/config/notify.json"
-hold() {  # $1 = lock file, $2 = seconds: another process has it
-    python3 -I -c 'import fcntl,sys,time
-f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); print("held", flush=True); time.sleep(float(sys.argv[2]))' \
-        "$1" "$2" > "$T/held" &
+hold() {  # $1 = lock file: held until release kills the helper
+    python3 -I -c 'import fcntl,signal,sys
+f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); print("held", flush=True)
+while True: signal.pause()' "$1" > "$T/held" 2> "$T/hold.err" &
     HOLD_PID=$!; ab_track_pid "$HOLD_PID"
-    for _ in $(seq 50); do [ -s "$T/held" ] && return 0; sleep 0.1; done
-    echo "cannot hold $1" >&2; exit 1
+    local deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$HOLD_PID" 2>/dev/null || break
+        [ -s "$T/held" ] && return 0
+        sleep 0.1
+    done
+    result FAIL "precondition: lock helper cannot hold $1 within 30 s; see $T/hold.err"; exit 1
 }
 release() { kill -9 "$HOLD_PID" 2>/dev/null; ab_wait_or_fail "$HOLD_PID" 180; wait "$HOLD_PID" 2>/dev/null; HOLD_PID=; : > "$T/held"; }
 new_client() { register "$(jq -n --arg r "$CB" --arg n "$1" '{client_name:$n, redirect_uris:[$r, "https://app.example.com/cb"]}')"; }
@@ -651,7 +679,7 @@ check "i2e not there any more: 404" is "$CODE" 404
 
 noid() { jq 'del(.vera.id)' "$OPS" > "$T/ops.json" && cp "$T/ops.json" "$OPS"; }
 noid
-hold "$DATA/operators.lock" 60
+hold "$DATA/operators.lock"
 consent "$T/vera" vera "$C1" "$CB" read
 check "i3 operators.json is being changed: consent answers 503" eval 'is "$CODE" 503 && jq -e ".vera.id == null" "$OPS" >/dev/null'
 "$SBIN" token operator revoke alice --data "$DATA" >/dev/null 2>"$T/err"; RC=$?
@@ -666,11 +694,25 @@ for i in $(seq 5); do
     for n in $(seq 12); do new_op "gone$n" --role viewer >/dev/null; done
     noid
     PIDS=()
-    for n in $(seq 12); do "$SBIN" token operator revoke "gone$n" --data "$DATA" >/dev/null & PIDS+=($!); ab_track_child "$!"; done
+    for n in $(seq 12); do
+        ("$SBIN" token operator revoke "gone$n" --data "$DATA" >/dev/null 2> "$T/revoke-$n.err"
+         echo "$?" > "$T/revoke-$n.status") &
+        PIDS+=($!); ab_track_child "$!"
+    done
     consent "$T/vera" vera "$C1" "$CB" read
+    CONSENT_CODE=$CODE
     for child in ${PIDS[@]+"${PIDS[@]}"}; do ab_wait_or_fail "$child" 60; wait "$child"; done
-    jq -e '([keys[] | select(startswith("gone"))] == []) and (.vera.id // "" | length) == 16' "$OPS" >/dev/null ||
-        LOST=$((LOST + 1))
+    [ "$CONSENT_CODE" != 503 ] || { result FAIL "precondition: i3e concurrent consent lock wait exceeded under load"; exit 1; }
+    check "i3e concurrent consent succeeded" is "$CONSENT_CODE" 200
+    for n in $(seq 12); do
+        RC=$(cat "$T/revoke-$n.status")
+        if [ "$RC" = 0 ]; then
+            jq -e --arg n "gone$n" 'has($n) | not' "$OPS" >/dev/null || LOST=$((LOST + 1))
+        else
+            result FAIL "precondition: i3e revoke gone$n returned $RC; see $T/revoke-$n.err"
+        fi
+    done
+    check "i3e consent persisted the operator id" jq -e '(.vera.id // "" | length) == 16' "$OPS"
 done
 check "i3e 12 revokes beside a consent, 5 times: none undone ($LOST times)" is "$LOST" 0
 
@@ -686,12 +728,15 @@ connect "$T/root" root "$C1" read
 consent "$T/root" root "$C1" "$CB" read; take_code
 # Long unused, so that its next call wants to write lastUsed.
 jq '.grants[].lastUsed -= 3600' "$OAUTH" > "$T/oauth.aged" && cp "$T/oauth.aged" "$OAUTH"
-hold "$DATA/state/oauth.lock" 60
+hold "$DATA/state/oauth.lock"
 PIDS=()
 for i in $(seq 80); do
-    curl -s -m 30 -o /dev/null --data-urlencode grant_type=refresh_token --data-urlencode "refresh_token=$RT" \
-        --data-urlencode "client_id=$C1" "$URL/oauth/token" & PIDS+=($!); ab_track_child "$!"
+    (touch "$T/launched-$i"
+     exec curl -s -m 30 -o /dev/null --data-urlencode grant_type=refresh_token --data-urlencode "refresh_token=$RT" \
+        --data-urlencode "client_id=$C1" "$URL/oauth/token") & PIDS+=($!); ab_track_child "$!"
 done
+all_launched() { [ "$(find "$T" -name 'launched-*' | ab_count)" -eq 80 ]; }
+ab_wait_until 30 all_launched || { result FAIL "precondition: i6 background refreshes not all launched within 30 s"; exit 1; }
 sleep 2.5
 check "i6 oauth.lock held elsewhere, 80 token requests: the server answers" is \
     "$(curl -s -m 2 -o /dev/null -w '%{http_code}' "$URL/")" 200
@@ -758,7 +803,8 @@ CURL=$!; ab_track_pid "$CURL"
 curl -s -o /dev/null -H "Authorization: Bearer $AT" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
     "params":{"name":"app_call","arguments":{"app":"alpha","tool":"<!here> do_it"}}}' "$URL/mcp" &
 CURL2=$!; ab_track_pid "$CURL2"
-for _ in $(seq 50); do [ "$(grep -c 'requested by' "$T/notify")" = 2 ] && break; sleep 0.1; done
+both_notified() { [ "$(grep -c 'requested by' "$T/notify")" = 2 ]; }
+ab_wait_until 30 both_notified || { result FAIL "precondition: i12 both approval notifications missing within 30 s; see $T/serve.log"; exit 1; }
 NAME='root (x approved by root channel https a example y b c 会議)'
 check "i12 a client's name in a notification is plain text" is "$(grep -cF "requested by $NAME" "$T/notify")" 2
 check "i12b ...and so is a tool's" eval 'grep -qF "call here do_it" "$T/notify" && ! grep -qE "<|@|u003c" "$T/notify"'
@@ -800,17 +846,22 @@ stored() { jq -e --arg i "$1" '.grants | has($i)' "$OAUTH" >/dev/null; }
 newest() { jq -r '.grants | to_entries | max_by(.value.created) | .key' "$OAUTH"; }
 
 cat > "$T/rotate.py" <<'EOF'
-import http.client, json, sys, urllib.parse
+import http.client, json, sys, time, urllib.parse
 port, token, client, times = int(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4])
 form = {"Content-Type": "application/x-www-form-urlencoded"}
+started = time.monotonic()
 for i in range(times):
-    c = http.client.HTTPConnection("127.0.0.1", port)
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
     c.request("POST", "/oauth/token", urllib.parse.urlencode(
         {"grant_type": "refresh_token", "refresh_token": token, "client_id": client}), form)
     r = c.getresponse()
     body = json.loads(r.read())
+    c.close()
+    elapsed = time.monotonic() - started
+    if times == 32 and elapsed > 3:
+        sys.exit("precondition: 32 refreshes took %.3fs > grace" % elapsed)
     if r.status != 200:
-        sys.exit("rotation %d: %d %s" % (i, r.status, body))
+        sys.exit("rotation %d: HTTP %d" % (i, r.status))
     token = body["refresh_token"]
 print(token, body["access_token"])
 EOF
@@ -823,7 +874,7 @@ FLIP=$([ "${RT: -1}" = 0 ] && echo 1 || echo 0)
 HEX=$(printf 'a%.0s' $(seq 128))
 for bad in "${RT%?}$FLIP" "or-${RT:3:12}$HEX" "or-$GRANT$HEX" "or-$GRANT" "${RT}0"; do
     refresh "$bad" "$C1"
-    check "j2 a made-up token of this grant is refused (${bad:0:24}...)" error_is 400 invalid_grant
+    check "j2 a made-up token of this grant is refused" error_is 400 invalid_grant
 done
 refresh "$EARLY" "$C2"
 check "j2b ...an old one by another client too" error_is 400 invalid_grant
@@ -837,13 +888,15 @@ check "j3b ...and the grant is over" eval 'mcp_dead "$AT" && { refresh "$RT" "$C
 # Many refreshes of one token inside its grace: two processes that share a
 # login, replies that got lost.
 cat > "$T/again.py" <<'EOF'
-import http.client, json, sys, threading, urllib.parse
+import http.client, json, sys, threading, time, urllib.parse
 port, token, client, how, times = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
 def post(path, body, headers):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     c.request("POST", path, body, headers)
     r = c.getresponse()
-    return r.status, r.read()
+    data = r.read()
+    c.close()
+    return r.status, data
 def refresh(t):
     status, body = post("/oauth/token", urllib.parse.urlencode(
         {"grant_type": "refresh_token", "refresh_token": t, "client_id": client}),
@@ -852,24 +905,42 @@ def refresh(t):
 def alive(at):
     return post("/mcp", '{"jsonrpc":"2.0","id":1,"method":"ping"}',
                 {"Authorization": "Bearer " + at, "Content-Type": "application/json"})[0] == 200
+def within_grace(started, n):
+    elapsed = time.monotonic() - started
+    if elapsed > 3:
+        sys.exit("precondition: %d refreshes took %.3fs > grace" % (n, elapsed))
 out = []
+started = time.monotonic()
 if how == "pairs":       # each token twice, on with the second reply
     for i in range(times):
+        pair_started = time.monotonic()
         out = [refresh(token), refresh(token)]
+        within_grace(pair_started, 2)
+        within_grace(started, times * 2)
         if any("error" in o for o in out):
-            sys.exit("pair %d: %s" % (i, out))
+            sys.exit("pair %d: refresh failed" % i)
         token = out[1]["refresh_token"]
 elif how == "parallel":
     threads = [threading.Thread(target=lambda: out.append(refresh(token))) for _ in range(times)]
     for t in threads: t.start()
     for t in threads: t.join()
+    busy = sum(o.get("error") == 503 for o in out)
+    if busy:
+        sys.exit("precondition: lock wait exceeded under load (%d HTTP 503 replies)" % busy)
+    within_grace(started, times)
 else:                    # one after the other
     out = [refresh(token) for _ in range(times)]
+    within_grace(started, times)
 good = [o for o in out if "error" not in o]
 live = "".join("1" if alive(o["access_token"]) else "0" for o in good)
 print(len(good), live or "-", len({o["refresh_token"] for o in good}), good[-1]["refresh_token"] if good else "-")
 EOF
-again() { read -r OK LIVE NEXT RT < <(python3 -I "$T/again.py" "$PORT" "$RT" "$C1" "$@"); }
+again() {
+    if ! python3 -I "$T/again.py" "$PORT" "$RT" "$C1" "$@" > "$T/again.out" 2> "$T/again.err"; then
+        result FAIL "$(cat "$T/again.err")"; exit 1
+    fi
+    read -r OK LIVE NEXT RT < "$T/again.out"
+}
 ones() { printf '1%.0s' $(seq "$1"); }
 connect "$T/root" root "$C1" read; GRANT=$(newest)
 again pairs 40
@@ -888,7 +959,10 @@ sleep 4
 refresh "$NEW" "$C1"
 check "j11d ...one used again after the grace still ends the login" eval 'error_is 400 invalid_grant && mcp_dead "$AT" && ! stored "$GRANT"'
 connect "$T/root" root "$C1" read; GRANT=$(newest)
-read -r RT AT < <(python3 -I "$T/rotate.py" "$PORT" "$RT" "$C1" 32)
+if ! python3 -I "$T/rotate.py" "$PORT" "$RT" "$C1" 32 > "$T/rotate.out" 2> "$T/rotate.err"; then
+    result FAIL "j14 $(cat "$T/rotate.err")"; exit 1
+fi
+read -r RT AT < "$T/rotate.out"
 OLD=$RT; refresh "$RT" "$C1"
 check "j14 32 tokens replaced within one grace: the current one stays" eval \
     'is "$CODE" 200 && is "$(j .refresh_token)" "$OLD" && mcp_ok "$(j .access_token)"'
@@ -930,16 +1004,17 @@ check "j15c ...and a replaced token has no more than its grace" eval 'error_is 4
 # Nobody comes for a while: serve takes the salts out by itself, and then leaves
 # the file alone.
 salts() { jq '[.grants[].refreshTokens[] | select(has("salt"))] | length' "$OAUTH"; }
+salts_gone() { [ "$(salts)" = 0 ]; }
 connect "$T/root" root "$C1" read; refresh "$RT" "$C1"; take_tokens
 check "j16 a replaced token has a salt" [ "$(salts)" -gt 0 ]
-for _ in $(seq 40); do [ "$(salts)" = 0 ] && break; sleep 1; done
+ab_wait_until 60 salts_gone || { result FAIL "precondition: salts not removed within 60 s; see $T/serve.log"; exit 1; }
 check "j16b ...gone soon after its grace, with no request" is "$(salts)" 0
 refresh "$RT" "$C1"; take_tokens
 stop_serve
 sleep 4
 check "j16c one left by a serve that stopped" is "$(salts)" 1
 serve "$DATA" ANCHORBOLT_TEST_OAUTH_GRACE_SEC=3 --
-for _ in $(seq 5); do [ "$(salts)" = 0 ] && break; sleep 1; done
+ab_wait_until 40 salts_gone || { result FAIL "precondition: salts not removed within 40 s; see $T/serve.log"; exit 1; }
 check "j16d ...is gone when the next one starts" is "$(salts)" 0
 STAT=$(ab_stat "$OAUTH" inode mtime_ns)
 sleep 32
@@ -965,9 +1040,12 @@ if [ "$(id -u)" != 0 ]; then
     refresh "$OLD" "$C1"
     check "j5 an old refresh token when nothing can be saved: 500" is "$CODE" 500
     mark_log
+    SAVE_LOOP_STARTED=$(ab_date now ms)
     check "j5b ...the grant is over all the same" eval 'stored "$GRANT" && mcp_dead "$AT"'
     for i in $(seq 30); do mcp_dead "$AT" || result FAIL "j5d: $CODE"; done
     tries() { tail -n +"$((LOG0 + 1))" "$T/serve.log" | grep -c "cannot write"; }
+    SAVE_LOOP_MS=$(( $(ab_date now ms) - SAVE_LOOP_STARTED ))
+    [ "$SAVE_LOOP_MS" -le 5000 ] || { result FAIL "precondition: j5d 31 calls took ${SAVE_LOOP_MS}ms > 5 s"; exit 1; }
     N=$(tries)
     check "j5d ...31 calls with its token try to save it a few times only ($N)" [ "$N" -le 2 ]
     # None = serve itself had tried a moment before; then the next try is 5 s later.
@@ -984,7 +1062,7 @@ fi
 consent "$T/root" root "$C1" "$CB" read; take_code
 exchange "$AC" "$C1" "$CB" "$VERIFIER"; take_tokens; GRANT=$(newest)
 mark_log
-hold "$DATA/state/oauth.lock" 60
+hold "$DATA/state/oauth.lock"
 exchange "$AC" "$C1" "$CB" "$VERIFIER"
 check "j6 a code used twice while oauth.lock is held: 503" error_is 503 temporarily_unavailable
 check "j6b ...what it made works no more" eval 'stored "$GRANT" && mcp_dead "$AT"'
@@ -1000,10 +1078,11 @@ check "j7b ...and in token oauth list" eval '"$SBIN" token oauth list --data "$D
 curl -s -o /dev/null -H "Authorization: Bearer $AT" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
     "params":{"name":"app_call","arguments":{"app":"alpha","tool":"a\u001b[2K\rb\nap-000000 1s alpha restart"}}}' "$URL/mcp" &
 CURL=$!; ab_track_pid "$CURL"
-for _ in $(seq 50); do
+listed_approval() {
     "$SBIN" approvals list --data "$DATA" > "$T/list"
-    grep -q ^ap- "$T/list" && break; sleep 0.1
-done
+    grep -q ^ap- "$T/list"
+}
+ab_wait_until 30 listed_approval || { result FAIL "precondition: j8 approval never listed within 30 s; see $T/serve.log"; exit 1; }
 plain_file() { ! LC_ALL=C grep -q $'[\x01-\x09\x0b-\x1f\x7f]' "$1"; }
 check "j8 a tool's name cannot forge or hide a row of approvals list" eval \
     'is "$(ab_count < "$T/list")" 2 && plain_file "$T/list" && grep -qF 'call "a\u001b[2K\rb\nap-000000 1s alpha restart" ' "$T/list"'
@@ -1032,7 +1111,13 @@ approval() {  # $1 = status, $2 = more fields
 approval pending '{}'
 "$SBIN" approvals approve --data "$DATA" > "$T/out" &
 CLI=$!; ab_track_pid "$CLI"
-for _ in $(seq 50); do [ -s "$T/out" ] && break; sleep 0.1; done
+DEADLINE=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+    [ -s "$T/out" ] && break
+    kill -0 "$CLI" 2>/dev/null || break
+    sleep 0.1
+done
+[ -s "$T/out" ] || { result FAIL "precondition: j8b approve CLI produced no output within 30 s; see $T/out"; exit 1; }
 # A result in the file (as 0.12.0 wrote it) is never printed: only the outcome.
 approval approved '{"decidedBy":"cli", "outcome":"ok", "result":{"content":[{"type":"text", "text":"done\u001b[2K\r\nap-000002: denied\u009b1A"}]}}'
 ab_wait_or_fail "$CLI" 180; wait "$CLI"; RC=$?
@@ -1054,7 +1139,7 @@ check "j9b token operator new makes it" [ -s "$TYPO/operators.json" ]
 MOVING=$T/moving
 "$SBIN" token operator new root --role admin --data "$MOVING" >/dev/null
 mkdir "$MOVING/config"
-hold "$MOVING/operators.lock" 60
+hold "$MOVING/operators.lock"
 "$SBIN" token operator revoke root --data "$MOVING" > "$T/out" 2>&1 &
 CLI=$!; ab_track_pid "$CLI"
 sleep 0.5

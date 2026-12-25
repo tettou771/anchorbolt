@@ -226,6 +226,17 @@ sys.exit(1)
 PY
 }
 
+ab_wait_until() {  # SECONDS CMD...; run CMD until it succeeds or SECONDS of elapsed time pass.
+    local end=$((SECONDS + $1))
+    shift
+    while :; do
+        "$@" >/dev/null 2>&1 && return 0
+        [ "$SECONDS" -lt "$end" ] || return 1
+        sleep "${AB_WAIT_STEP:-0.2}" >/dev/null 2>&1 || return 1
+        [ "$SECONDS" -lt "$end" ] || return 1
+    done
+}
+
 ab_wait_http() {  # URL SECONDS; any HTTP status means the listener is ready.
     python3 -I - "$@" <<'PY'
 import subprocess, sys, time
@@ -248,14 +259,18 @@ PY
 }
 
 ab_timeout() (  # Allow at most ten seconds after TERM, including stubborn descendants.
+    # The caller's own --kill-after/-k wins; some timeout implementations
+    # (uutils coreutils) refuse the option twice.
+    k="-k 10"
+    case ${1:-} in --kill-after=*|-k|--kill-after) k= ;; esac
     if command -v timeout >/dev/null 2>&1; then
-        timeout -k 10 "$@"
+        timeout $k "$@"
         rc=$?
         # GNU timeout itself can be killed with the group during escalation.
         [ "$rc" = 137 ] && rc=124
         exit "$rc"
     elif command -v gtimeout >/dev/null 2>&1; then
-        gtimeout -k 10 "$@"
+        gtimeout $k "$@"
         rc=$?
         [ "$rc" = 137 ] && rc=124
         exit "$rc"
@@ -346,22 +361,46 @@ registry, sig = sys.argv[1:3]
 sig = int(sig) if sig.isdigit() else getattr(signal, "SIG" + sig.removeprefix("SIG"))
 with open(registry) as f:
     identities = {tuple(line.strip().split(None, 1)) for line in f}
+failed = False
+def exists(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
 for pid in sys.argv[3:]:
     if not pid.isdigit() or int(pid) <= 0:
         continue
-    try:
-        stamp = subprocess.check_output(["ps", "-o", "lstart=", "-p", pid],
-            env=dict(os.environ, LC_ALL="C"), stderr=subprocess.DEVNULL,
-            universal_newlines=True, timeout=2).strip()
-    except (OSError, subprocess.SubprocessError):
+    stamp = None
+    for attempt in range(2):
+        try:
+            stamp = subprocess.check_output(["ps", "-o", "lstart=", "-p", pid],
+                env=dict(os.environ, LC_ALL="C"), stderr=subprocess.DEVNULL,
+                universal_newlines=True, timeout=10).strip()
+            break
+        except subprocess.TimeoutExpired:
+            if attempt == 0:
+                continue
+        except (OSError, subprocess.SubprocessError):
+            pass
+        break
+    if not exists(pid):
         continue
-    if (pid, stamp) not in identities:
-        print("ab_kill_pid: not signalling %s: identity not registered" % pid, file=sys.stderr)
+    if not stamp or (pid, stamp) not in identities:
+        reason = "identity could not be checked" if not stamp else "identity not registered"
+        print("ab_kill_pid: not signalling %s: %s" % (pid, reason), file=sys.stderr)
+        failed = True
         continue
     try:
         os.kill(int(pid), sig)
     except ProcessLookupError:
         pass
+    except OSError as e:
+        print("ab_kill_pid: not signalling %s: %s" % (pid, e), file=sys.stderr)
+        failed = True
+sys.exit(1 if failed else 0)
 PY
 }
 
