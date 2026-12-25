@@ -83,12 +83,11 @@ constexpr size_t kMaxLiveViewers = 64;   // per app; more than this share the ca
 // the position fresh (a closed stream lets it lapse the same way).
 constexpr int kLiveFocusMs = 1000;
 // Live streams (GET /api/live/<id>/stream): each holds an HTTP worker for as
-// long as it is open, so the server takes at most this many at once (the
+// long as it is open, so the server takes at most kMaxLiveStreams at once (the
 // worker pool grows by as many, see new_task_queue); more get 503 and the
 // dashboard polls instead. A stream ends after kLiveStreamIdleSec without a
 // new frame and after kLiveStreamMaxSec in any case (the dashboard reopens
 // it), and as soon as its browser may no longer watch (kLiveStreamCheckSec).
-constexpr int kMaxLiveStreams = 32;
 constexpr int kLiveStreamIdleSec = 15;
 constexpr int kLiveStreamMaxSec = 600;
 // The least role that may watch live (viewer=1 operator=2 admin=3): live comes
@@ -393,10 +392,10 @@ bool keepLiveStream(AppState& st, const string& viewer, int openW, chrono::stead
 // false. Count overload refusals separately from normal shutdown.
 class HttpTaskQueue : public httplib::TaskQueue {
 public:
-    explicit HttpTaskQueue(size_t n)
+    HttpTaskQueue(size_t n, size_t queued)
         : maxWorkers_(is_constructible_v<httplib::ThreadPool, size_t, size_t, size_t, time_t>
                           ? n * kThreadGrowth + kMaxLiveStreams : n + kMaxLiveStreams),
-          maxQueued_(kQueuedPerWorker * maxWorkers_), pool_(makePool(n, maxWorkers_, maxQueued_)) {}
+          maxQueued_(queued ? queued : kQueuedPerWorker * maxWorkers_), pool_(makePool(n, maxWorkers_, maxQueued_)) {}
 
     bool enqueue(function<void()> job) override {
         if (pool_->enqueue(std::move(job))) return true;
@@ -445,7 +444,7 @@ private:
 
 void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                         const ServeOptions& opt, const fs::path& dataDir,
-                        shared_ptr<oidc::Client> oidcClient) {
+                        shared_ptr<oidc::Client> oidcClient, const atomic<bool>* precheck) {
     auto bodyRefusal = [](const httplib::Request& req, httplib::Response& res,
                           int status, const string& message) {
         if (req.path.rfind(proto::kPrefix, 0) == 0)
@@ -546,14 +545,20 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // flight is not limited, so downloads keep their speed.
     // (ANCHORBOLT_TEST_NO_NOTSENT_LOWAT=1 leaves it off: a test stand-in for
     // a platform without it, e.g. Windows; see scripts/dev/command-http-smoke.sh.)
-    svr.set_socket_options([lowat = !getenv("ANCHORBOLT_TEST_NO_NOTSENT_LOWAT")](auto sock) {
+    // (ANCHORBOLT_TEST_SNDBUF=<bytes> sets a small send buffer: a test stand-in
+    // for a client on a slow link, where the kernel holds little of a reply;
+    // see scripts/dev/request-limits-smoke.sh.)
+    const char* testSndbuf = getenv("ANCHORBOLT_TEST_SNDBUF");
+    svr.set_socket_options([lowat = !getenv("ANCHORBOLT_TEST_NO_NOTSENT_LOWAT"),
+                            sndbuf = testSndbuf ? atoi(testSndbuf) : 0](auto sock) {
         httplib::default_socket_options(sock);
 #ifdef TCP_NOTSENT_LOWAT
         if (lowat) httplib::set_socket_opt(sock, IPPROTO_TCP, TCP_NOTSENT_LOWAT, 64 * 1024);
 #endif
+        if (sndbuf > 0) httplib::set_socket_opt(sock, SOL_SOCKET, SO_SNDBUF, sndbuf);
     });
-    svr.new_task_queue = [n = (size_t)opt.threads]() -> httplib::TaskQueue* {
-        return new HttpTaskQueue(n);
+    svr.new_task_queue = [n = (size_t)opt.threads, queued = opt.httpQueueSize]() -> httplib::TaskQueue* {
+        return new HttpTaskQueue(n, queued);
     };
     // Which connections stay open: live frames, the dashboard's live poll and
     // its live-view input, and control polls in a fast phase (that handler
@@ -606,6 +611,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // cap, 415, 400 for a request it cannot parse, a 404 for an unknown
     // /api/v/ path, a 500 from an exception) gets the error shape here.
     svr.set_error_handler([](const httplib::Request& req, httplib::Response& res) {
+        // One common exit counts wrapper, precheck and httplib refusals exactly once.
+        httpauth::logBodyRefusal(req, res);
         if (req.path.rfind(proto::kPrefix, 0) != 0) {
             if (res.status == 413 && res.body.empty())
                 res.set_content("request body over the " + to_string(kMaxPayloadBytes) + " byte limit", "text/plain");
@@ -2913,7 +2920,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         res.set_content(r.dump(), "application/json");
     });
 
-    svr.set_pre_request_handler([gates = routes.gates(), bodyRefusal](const httplib::Request& req,
+    svr.set_pre_request_handler([gates = routes.gates(), bodyRefusal, precheck](const httplib::Request& req,
                                                                     httplib::Response& res) {
         using Reply = httplib::Server::HandlerResponse;
         const auto* route = httpauth::findRoute(req.method, req.matched_route);
@@ -2922,7 +2929,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             res.set_content("route not in table", "text/plain");
             return Reply::Handled;
         }
-        if (!g_bodyPrecheck) return Reply::Unhandled;
+        if (precheck && !precheck->load()) return Reply::Unhandled;
         if (route->caller == httpauth::Caller::Dashboard || route->caller == httpauth::Caller::Venue ||
             route->caller == httpauth::Caller::Mcp) {
             auto gate = gates.find({route->method, route->pattern});

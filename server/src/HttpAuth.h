@@ -1,6 +1,8 @@
 #pragma once
 
+#include <chrono>
 #include <functional>
+#include <mutex>
 #include <map>
 #include <string>
 #include <utility>
@@ -44,6 +46,24 @@ struct Route {
 const std::vector<Route>& routeTable();
 const char* callerName(Caller caller);
 const Route* findRoute(const std::string& method, const std::string& pattern);
+
+// Returns the pending count when a status may log, zero while throttled.
+class BodyRefusalThrottle {
+public:
+    using Clock = std::function<std::chrono::steady_clock::time_point()>;
+    explicit BodyRefusalThrottle(Clock now = [] { return std::chrono::steady_clock::now(); });
+    size_t record(int status);
+private:
+    struct Window {
+        bool logged = false;
+        size_t count = 0;
+        std::chrono::steady_clock::time_point last{};
+    };
+    Clock now_;
+    std::mutex mutex_;
+    std::map<int, Window> windows_;
+};
+void logBodyRefusal(const httplib::Request& req, const httplib::Response& res);
 
 using Gate = std::function<bool(const httplib::Request&, httplib::Response&)>;
 using Refusal = std::function<void(const httplib::Request&, httplib::Response&, int, const std::string&)>;
