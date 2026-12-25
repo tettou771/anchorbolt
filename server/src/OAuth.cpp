@@ -611,10 +611,16 @@ bool resourceOk(const string& resource, const string& base) {
 
 // The dashboard session behind a request. Only a real login counts: a share
 // link, and an operator token put into the cookie by hand, do not.
-optional<token::Operator> sessionOf(const httplib::Request& req) {
+optional<token::Operator> sessionOf(const httplib::Request& req, httplib::Response& res) {
     string tok = g_opt.loginCookie ? g_opt.loginCookie(req) : "";
-    if (tok.rfind("os-", 0) != 0) return nullopt;
-    return token::verifyOperator(g_opt.dataDir, tok);
+    if (tok.rfind("os-", 0) != 0) tok.clear();
+    bool unreadable = false;
+    auto op = token::verifyOperator(g_opt.dataDir, tok, &unreadable);
+    if (unreadable) {
+        res.status = 500;
+        res.set_content("the operator registry cannot be read", "text/plain");
+    }
+    return op;
 }
 
 // A state-changing request from a page of another site carries that site's
@@ -935,11 +941,13 @@ void handleAuthorize(const httplib::Request& req, httplib::Response& res, const 
         replyPage(res, 400, "<div class=\"name\">This link does not work</div>\n<p>" + htmlEscape(r.page) + "</p>\n");
         return;
     }
+    auto op = sessionOf(req, res);
+    if (res.status == 500) return;
     if (!r.error.empty()) {
         // Anyone can register a website's address, so without a login this
         // would send whoever opens the link there: a redirect in our name. An
         // address on the visitor's own computer is no such target.
-        if (!r.target.loopback && !sessionOf(req)) {
+        if (!r.target.loopback && !op) {
             replyPage(res, 400, "<div class=\"name\">This link does not work</div>\n<p>The app's request is not "
                                 "valid: " + htmlEscape(r.errorText) + ".</p>\n");
             return;
@@ -949,7 +957,7 @@ void handleAuthorize(const httplib::Request& req, httplib::Response& res, const 
         res.set_redirect(errorUrl(r, base));
         return;
     }
-    replyPage(res, 200, consentBody(r, sessionOf(req)));
+    replyPage(res, 200, consentBody(r, op));
 }
 
 // Allow or Deny. Everything is checked again: the page is only a form.
@@ -1365,7 +1373,8 @@ bool consentRefused(const httplib::Request& req, httplib::Response& res,
         return true;
     }
     if (!sameOrigin(req, base)) { replyError(res, 403, "access_denied", "request from another site"); return true; }
-    auto op = sessionOf(req);
+    auto op = sessionOf(req, res);
+    if (res.status == 500) return true;
     if (!op) { replyError(res, 401, "login_required", "sign in first"); return true; }
     if (who) *who = op;
     return false;
@@ -1376,7 +1385,8 @@ bool clientsRefused(const httplib::Request& req, httplib::Response& res,
     noStore(res);
     if (who) who->reset();
     if (!token::operatorsEnabled(g_opt.dataDir)) return false;  // open mode: no login, no OAuth
-    auto op = sessionOf(req);
+    auto op = sessionOf(req, res);
+    if (res.status == 500) return true;
     if (!op) { res.status = 401; res.set_content("unauthorized", "text/plain"); return true; }
     if (who) *who = op;
     return false;
@@ -1385,7 +1395,8 @@ bool clientsRefused(const httplib::Request& req, httplib::Response& res,
 bool revokeClientRefused(const httplib::Request& req, httplib::Response& res,
                          optional<token::Operator>* who) {
     noStore(res);
-    auto op = sessionOf(req);
+    auto op = sessionOf(req, res);
+    if (res.status == 500) return true;
     if (!op) { res.status = 401; res.set_content("unauthorized", "text/plain"); return true; }
     if (!contentTypeIs(req, "application/json")) {
         res.status = 415;
@@ -1489,10 +1500,11 @@ void challenge(const httplib::Request& req, httplib::Response& res, bool tokenPr
     res.set_header("WWW-Authenticate", v);
 }
 
-optional<token::Operator> verifyAccess(const string& dataDir, const string& tok) {
+optional<token::Operator> verifyAccess(const string& dataDir, const string& tok, bool* unreadable) {
+    if (unreadable) *unreadable = false;
     if (tok.rfind("oa-", 0) != 0) return nullopt;
     auto reg = registryView(dataDir);
-    if (!reg) return nullopt;   // fail closed
+    if (!reg) return nullopt;   // fail closed: every token is refused (401)
     string hash = sha::sha256Hex(tok);
     int64_t now = nowSec();
     for (auto& [id, g] : (*reg)["grants"].items()) {
@@ -1503,8 +1515,13 @@ optional<token::Operator> verifyAccess(const string& dataDir, const string& tok)
             return nullopt;
         }
         if (now >= jsafe::i64(tokens[hash], "expires")) return nullopt;
-        auto op = grantOwner(dataDir, g);
-        if (!op) return nullopt;
+        bool unknown = false;
+        auto op = grantOwner(dataDir, g, &unknown);
+        if (!op) {
+            // Missing is "no operators"; only a registry that cannot be read is an error.
+            if (unknown && unreadable) token::listOperators(dataDir, unreadable);
+            return nullopt;
+        }
         // What the operator may do now, capped at what they allowed here.
         // Admin rank is never handed on.
         int cap = jsafe::str(g, "access") == "operate" ? 2 : 1;

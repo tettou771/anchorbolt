@@ -385,9 +385,9 @@ anchorbolt-server token operator bind-oidc NAME \
     --issuer 'https://accounts.google.com' --subject '<sub>' --data ./anchorbolt-data
 ```
 
-`config/operators.json` の任意メンバー `oidc: {iss, sub}` に記録されます。同じペアを持てるオペレーターは1人だけで、別のペアへの変更は `--replace` を付けた場合だけ行います。`token operator unbind-oidc alice` で解除できます。`token renew` では保持し、オペレーターの再作成や revoke では削除します。`token list` と管理者用の operators JSON にも表示します。台帳を読めない場合はメンバーとして認めません。
+`config/operators.json` の任意メンバー `oidc: {iss, sub}` に記録されます。同じペアを持てるオペレーターは1人だけで、別のペアへの変更は `--replace` を付けた場合だけ行います。`token operator unbind-oidc alice` で紐付けを解除できます（オペレーターは残ります）。`token renew` では保持し、オペレーターの再作成や revoke では削除します。`token list` と管理者用の operators JSON にも表示します。台帳を読めない場合はメンバーとして認めません。
 
-別のペアに変更するには `--replace` が必要です。同じペアの再設定は成功し、セッションは終了しません。紐付けの解除や置き換えでは、そのオペレーターのダッシュボードの全セッションを終了し、件数を表示するとともに、そのオペレーターの未使用のログインコードも取り消します。人を外すときは `anchorbolt-server token operator unbind-oidc NAME`（オペレーター自体を削除するなら `anchorbolt-server token operator revoke NAME`）を実行してください。管理者は、送られてきたスクリーンショットではなく、サーバーログの行（`[oidc] not a member: ...`）から issuer と subject を取得してください。
+別のペアに変更するには `--replace` が必要です。同じペアの再設定は成功し、セッションは終了しません。紐付けの解除や置き換えでは、そのオペレーターのダッシュボードの全セッションを終了し、未使用のログインコードを取り消し、OAuth でつないだ AI クライアントも切断します（再接続が必要です）。セッションと AI クライアントの件数を表示します。紐付けの解除で外れるのはシングルサインオンだけで、そのオペレーターのオペレータートークンは使えるままです（コマンドがそう表示します。`anchorbolt-server token renew NAME` で取り替えられます）。人を外すときは `anchorbolt-server token operator revoke NAME` を実行してください。オペレータートークン、セッション、ログインコード、AI クライアントがまとめて終わります。管理者は、送られてきたスクリーンショットではなく、サーバーログの行（`[oidc] not a member: ...`）から issuer と subject を取得してください。
 
 未登録の identity には403のページ “This account is not a member of this server” を返し、エスケープした issuer、subject、管理者が使う登録コマンドを表示します。登録済みならオペレータートークンでのログインと同じ30日間の `__Host-abtoken=os-...` セッションを発行し、保存したローカルな戻り先へリダイレクトします。`state/sessions.json` に `via: "oidc"`、`iss`、`sub` と、ID token にあれば `authTime` を保存します（記録のみ）。再サインイン時に提示された既存の `os-` セッションはサーバー側で終了します。venue の通信や、その後のダッシュボードのリクエストが provider に依存することはありません。`scripts/dev/oidc-smoke.sh` がローカルの fake issuer とテスト用の private CA でこのフローと拒否ケースを確かめます。
 
@@ -550,7 +550,7 @@ claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
 - **終わった物**は、このファイルを次に書き換えるときか、`serve` が動いている間は30秒以内に、また `serve` の起動時に消します。終わった物がなければ、何も書きません。時計が戻されて先になりすぎた時刻は、今発行する token と同じ所まで縮めます。
 - **access token** は接続ごとに128個までです。それを超えると、最初に発行した物から消え、持っていた側は refresh します。
 - **access token は `/mcp` でしか使えません**：クッキーでも、ログインでも、ダッシュボードの API でも使えません。だから、AI クライアントが自分の呼び出しを承認することはできません。
-- **オペレーターに従います。** リクエストのたびに、オペレーターの今のロールとスコープを使い、許可した範囲を超えません。オペレーターを失効させると、その人の AI クライアントも使えなくなり、同じ名前で新しく作ったオペレーターには引き継がれません（`operators.json` の `id` はそのためにあります）。`token operator new` で置き換えたときも同じです。トークンの再発行（`token renew`）では、そのまま残ります。`operators.json` が読めない間は、OAuth のトークンをすべて拒否しますが、消すことはしません。ファイルがない間も同じですが、それは `serve --require-auth` のときだけです。付けていなければ、`operators.json` がない状態はオープンモードで、`/mcp` はトークンを見ずに全員を通します。起動時に、すべて 0 の `id` と、2 人のオペレーターで同じ `id` は作り直し、古い `id` に結びついていた AI クライアントの接続は削除します。
+- **オペレーターに従います。** リクエストのたびに、オペレーターの今のロールとスコープを使い、許可した範囲を超えません。オペレーターを失効させると、その人の AI クライアントも使えなくなり、同じ名前で新しく作ったオペレーターには引き継がれません（`operators.json` の `id` はそのためにあります）。`token operator new` で置き換えたときや、OIDC の紐付けを解除・置き換えたときも同じです。トークンの再発行（`token renew`）では、そのまま残ります。`operators.json` が読めない間は、OAuth のトークンをすべて拒否しますが、消すことはしません。ファイルがない間も同じですが、それは `serve --require-auth` のときだけです。付けていなければ、`operators.json` がない状態はオープンモードで、`/mcp` はトークンを見ずに全員を通します。起動時に、すべて 0 の `id` と、2 人のオペレーターで同じ `id` は作り直し、古い `id` に結びついていた AI クライアントの接続は削除します。
 - **オペレーターごとの上限。** まだ使っていない code は8個、つながっている AI クライアントは32個までです。超えると、いちばん古い code、いちばん長く使われていないクライアントから消えます。
 - **エラーをクライアントの redirect URI に返す**のは、それがループバックのときか、本人がサインインしているときだけです。それ以外ではページに表示します：ウェブサイトは誰でも登録できるので、このサーバーへのリンクがそこへ飛ばすことがあってはなりません。
 - **registry が使用中のとき。** `state/oauth.json` は `state/oauth.lock` を取って書き換えます。1.5秒以内に取れなければ `503` を返し、クライアントが後でやり直します。サーバーが知らないクライアントには、token endpoint が `invalid_client` を返し、クライアントは登録し直します。

@@ -882,8 +882,8 @@ int cmdSelftest(const vector<string>& args) {
               !token::verifyOperator(dataDir, withTime) && !token::verifyOperator(dataDir, withoutTime) &&
               bool(token::verifyOperator(dataDir, bobSession)));
         oldSession = token::mintSession(dataDir, "alice");
-        string aliceCode = token::mintCode(dataDir, "login", "alice", 600);
-        string bobCode = token::mintCode(dataDir, "login", "bob", 600);
+        string aliceCode = token::mintLoginCodeUnchecked(dataDir, "alice", 600);
+        string bobCode = token::mintLoginCodeUnchecked(dataDir, "bob", 600);
         check("unbind ends sessions", token::unbindOperatorOidc(dataDir, "alice") == Stored::Ok &&
               !token::verifyOperator(dataDir, oldSession));
         check("unbind cancels operator login codes", !token::redeemCode(dataDir, aliceCode));
@@ -893,14 +893,14 @@ int cmdSelftest(const vector<string>& args) {
               bool(token::verifyOperator(dataDir, oldSession)));
         check("no matching sessions returns zero", token::revokeSessionsOf(dataDir, "nobody") == 0);
         check("bind for login code replacement", token::bindOperatorOidc(dataDir, "alice", config.issuer, "user-1") == Stored::Ok);
-        aliceCode = token::mintCode(dataDir, "login", "alice", 600);
-        bobCode = token::mintCode(dataDir, "login", "bob", 600);
+        aliceCode = token::mintLoginCodeUnchecked(dataDir, "alice", 600);
+        bobCode = token::mintLoginCodeUnchecked(dataDir, "bob", 600);
         check("replace binding with login codes", token::bindOperatorOidc(dataDir, "alice", config.issuer, "user-2", true) == Stored::Ok);
         check("replacement cancels operator login codes", !token::redeemCode(dataDir, aliceCode));
         check("replacement keeps other operator login codes", bool(token::redeemCode(dataDir, bobCode)));
         {
             // The code registry sits in state/ or at the top, by data layout.
-            token::mintCode(dataDir, "login", "alice", 600);
+            token::mintLoginCodeUnchecked(dataDir, "alice", 600);
             auto codesFile = temp.path / "state" / "codes.json";
             if (!filesystem::exists(codesFile)) codesFile = temp.path / "codes.json";
             bool present = filesystem::exists(codesFile);

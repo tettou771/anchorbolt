@@ -137,10 +137,10 @@ Json loadTenant(const fs::path& dataDir) {
     return out;
 }
 
-// Scope gate for a resolved operator (nullopt = open mode / full access).
+// A missing operator sees apps only while the server is in open mode.
 bool opSeesApp(const optional<token::Operator>& op, const string& dataDir,
                const string& appId) {
-    if (!op) return true;
+    if (!op) return !token::operatorsEnabled(dataDir);
     return token::inScope(*op, appId, token::groupOf(dataDir, appId));
 }
 

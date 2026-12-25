@@ -248,6 +248,20 @@ try {
   }
   check('webhook guide opens in a new tab', guide,
         guide ? '' : JSON.stringify(lastTabs.map((t) => [t.type, t.url, t.title])) + ' at ' + at);
+  // Re-creating oneself must leave the one-time token visible across a refresh.
+  await click('.sTab[data-pane=pOps]');
+  await ev(`document.getElementById('sOpName').value = 'smoke';
+    document.getElementById('sOpRole').value = 'admin'`);
+  await click('#sOpAdd');
+  const tokenShown = `!document.getElementById('sOpToken').hidden &&
+    /op-[0-9a-f]{64}/.test(document.getElementById('sOpToken').textContent)`;
+  check('re-create own operator shows the new token', await until(tokenShown));
+  const tokenText = await ev(`document.getElementById('sOpToken').textContent`);
+  const newToken = tokenText.match(/op-[0-9a-f]{64}/)?.[0] || '';
+  await sleep(4500);
+  check('re-created admin stays signed in after refresh', await ev(`document.getElementById('login').hidden`));
+  check('one-time token remains visible after refresh', await ev(`(${tokenShown}) &&
+    document.getElementById('sOpToken').textContent === ${JSON.stringify(tokenText)}`));
   await click('#sClose');
   await click('#logoutBtn');
   check('logout shows the login again', await until(`!document.getElementById('login').hidden`));
@@ -258,7 +272,7 @@ try {
   await go(URL + '/help/notify');
   check('webhook guide styled', await until(`getComputedStyle(document.body).maxWidth === '720px'`));
   await ev(`fetch('/api/login', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({token: ${JSON.stringify(TOKEN)}})}).then(r => r.status)`);
+    body: JSON.stringify({token: ${JSON.stringify(newToken)}})}).then(r => r.status)`);
   await go(URL + '/api/thumb/' + APP);
   check('a thumbnail opened on its own shows', await until(`document.images.length === 1 && document.images[0].naturalWidth > 0`));
 

@@ -17,7 +17,7 @@
 #      time slider, status image, graph, CPU in the stats line and its
 #      graph right after fps; neither for the app without CPU fields, live
 #      view), approvals and every
-#      settings tab, the webhook guide in a new tab, logout; a thumbnail
+#      settings tab, own-name re-creation across refresh, the webhook guide, logout; a thumbnail
 #      opened on its own. Zero CSP or Trusted Types violations, console
 #      errors or exceptions throughout
 #   Part b is skipped (exit status unaffected) when no Chrome or no Node 22+
