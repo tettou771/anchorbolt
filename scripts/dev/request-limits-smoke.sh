@@ -10,7 +10,7 @@
 #   f. an unfinished request header is cut in 3-9 s
 #   g. an authenticated heartbeat frame is acknowledged
 #   h. Linux FD exhaustion: operator/token registries and acknowledged records survive
-#   i. slow dashboard script readers close in 25-45 s; normal downloads stay complete
+#   i. a slow reader of the dashboard script gets a partial reply that ends by 60 s; normal downloads stay complete
 #
 #   scripts/dev/request-limits-smoke.sh [path to anchorbolt-server binary]
 #
@@ -684,7 +684,11 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
     sock.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                   "Connection: close\r\n\r\n").encode())
     next_read = start
-    while time.monotonic() - start < 45:
+    # Read slowly for 36 s (past the 30 s reply deadline plus one write
+    # wait), then drain at full speed: a server that stopped the reply gives
+    # EOF with a partial body at once; one still writing would now deliver
+    # the whole script, which fails the check below.
+    while time.monotonic() - start < 36:
         time.sleep(max(0, next_read - time.monotonic()))
         # recv may return less than requested; consume exactly one 512-byte
         # budget per second, including when TCP splits it into small pieces.
@@ -699,6 +703,14 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         if eof:
             break
         next_read += 1
+    while not eof and time.monotonic() - start < 60:
+        try:
+            chunk = sock.recv(65536)
+        except socket.timeout:
+            continue
+        if not chunk:
+            eof = True
+        reply.extend(chunk)
     elapsed = time.monotonic() - start
 headers, separator, body = reply.partition(b"\r\n\r\n")
 assert separator and headers.startswith(b"HTTP/1.1 200 "), "missing 200 response"
@@ -711,8 +723,8 @@ normal_length = int(re.search(rb"(?im)^Content-Length: (\d+)\r?$", head.read_byt
 actual = output.stat().st_size
 print(f"  i. normal curl: body={actual}/{normal_length} bytes", flush=True)
 assert run.returncode == 0 and actual == normal_length == full_length, "normal download incomplete"
-assert eof and 25 <= elapsed <= 45 and len(body) < full_length, "slow reader did not end within 25-45 s with a partial reply"
+assert eof and 30 <= elapsed <= 60 and len(body) < full_length, "slow reader did not end within 60 s with a partial reply"
 PYTHON
 }
-check "i. slow public reply ends in 25-45 s; normal curl receives the complete script" slow_reader
+check "i. slow public reply ends by 60 s (partial); normal curl receives the complete script" slow_reader
 finish
