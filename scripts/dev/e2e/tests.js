@@ -549,11 +549,11 @@
         }],
         // Two rounds of HKDF: the first block goes into the second.
         ['a 64-byte export', false, async () => E2E.wipe(await ctx.export(utf8('x'), 64))],
-        ['kem.generateRaw', true, async () => {
+        ['kem.generateRaw', false, async () => {
           const k = await E2E.kem.generateRaw();
           E2E.wipe(k.seed);
         }],
-        ['sig.generateRaw', true, async () => {
+        ['sig.generateRaw', false, async () => {
           const g = await E2E.sig.generateRaw();
           E2E.wipe(g.mldsaSeed, g.edSeed);
         }],
