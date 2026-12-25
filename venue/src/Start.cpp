@@ -90,7 +90,7 @@ using namespace std;
 using namespace tc;
 namespace fs = std::filesystem;
 
-namespace {
+namespace startimpl {
 
 // --no-disk: the memory budget for logs and records when --spool-max-mb is not given.
 constexpr int kNoDiskDefaultMB = 32;
@@ -6140,7 +6140,7 @@ bool redeemPairCode(const string& serverUrl, const string& code,
     return true;
 }
 
-} // namespace
+} // namespace startimpl
 
 // Declared in SysUtil.h; deploy, autostart and kiosk use it too.
 bool sysutil::stdinIsTty() {
@@ -6161,7 +6161,7 @@ bool sysutil::stdinIsTty() {
 #endif
 }
 
-namespace {
+namespace startimpl {
 
 bool isPairCode(const string& code) {
     return code.size() == 6 &&
@@ -6863,7 +6863,9 @@ void closeProc(Proc&) {}
 
 #endif // platform layer
 
-} // namespace
+} // namespace startimpl
+
+using namespace startimpl;
 
 // A commented anchorbolt.json to start from: write it out, tweak the app path,
 // and run. The config parser allows // comments, so this round-trips as-is.
