@@ -1347,9 +1347,10 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         string code;
         Stored how;
         bool denied = false;
-        // The admin is checked again with the mint; with operators there is no mint without one.
+        // The admin is checked again with the mint. A code is only for an
+        // existing operator, so there is no open mode here: no credential, no code.
         string admin = cookieToken(req);
-        if (admin.empty() && token::operatorsEnabled(dataDir.string())) {
+        if (admin.empty()) {
             res.status = 401; res.set_content("unauthorized", "text/plain"); return;
         }
         try { code = token::mintCode(dataDir.string(), "login", name, 600, &how, "", admin, &denied); }
