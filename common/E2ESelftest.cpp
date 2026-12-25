@@ -1081,7 +1081,9 @@ void runKeyRecordTests(Results& r) {
     r.check(opened && opened->b == key.b, "key record exports data key");
     r.check(!openKeyRecord(t.sec, m, envelope, other), "key record refuses another ek");
     for (size_t n : {size_t(7), size_t(9)}) {
-        Bytes pt = B(ek); pt.resize(n, 0xa5);
+        Bytes pt = B(ek);
+        if (n < pt.size()) pt.pop_back();
+        else pt.push_back(0xa5);
         Bytes bad = sealEnvelope(t.sec.pub, m, pt);
         r.check(!openKeyRecord(t.sec, m, bad, ek), "key record refuses plaintext length " + to_string(n));
     }
