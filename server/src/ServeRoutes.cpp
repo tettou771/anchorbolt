@@ -1347,7 +1347,12 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         string code;
         Stored how;
         bool denied = false;
-        try { code = token::mintCode(dataDir.string(), "login", name, 600, &how, "", cookieToken(req), &denied); }
+        // The admin is checked again with the mint; with operators there is no mint without one.
+        string admin = cookieToken(req);
+        if (admin.empty() && token::operatorsEnabled(dataDir.string())) {
+            res.status = 401; res.set_content("unauthorized", "text/plain"); return;
+        }
+        try { code = token::mintCode(dataDir.string(), "login", name, 600, &how, "", admin, &denied); }
         catch (const osrandom::Unavailable&) {
             res.status = 500;
             res.set_content("random source unavailable", "text/plain");
