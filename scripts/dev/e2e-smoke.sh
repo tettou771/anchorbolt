@@ -21,8 +21,9 @@
 #      user key derivation from s and its abk1- text, then unsigned envelopes
 #      (format version 2), key records and epoch records sealed and opened both
 #      ways between C++ and the browser, with the key_id-before-decapsulation
-#      check and a rotation statement signed on each side and verified
-#      on the other. Each side also derives the other side's tenant keys
+#      check and rotation and off statements signed on each side and verified
+#      on the other, with statement signing keys from the user key.
+#      Each side also derives the other side's tenant keys
 #      from its user key. Twice: with the browser's own ML-KEM / ML-DSA (skipped
 #      when it has none) and with noble-pqc.js.
 #      Also the browser's own versions of what must fail, overlapping calls,
