@@ -20,7 +20,8 @@
 //   ML-DSA: mldsa-native.
 //
 // Every multi-byte integer below is big-endian. "str16" = u16 length + bytes.
-// tenant_id and app_id are valid UTF-8 (no overlong forms, no surrogates).
+// tenant_id is non-empty; tenant_id and app_id are valid UTF-8
+// (no overlong forms, no surrogates).
 // Any other name is refused when it is written and when it is read, here and
 // in the browser. The bytes are the name: they are compared as they are, with
 // no normalization, and a leading U+FEFF is part of the name.
@@ -149,6 +150,10 @@ constexpr uint16_t kAeadAes128Gcm = 0x0001;   // key schedule vectors only
 constexpr uint16_t kAeadAes256Gcm = 0x0002;
 constexpr size_t kKeyIdLen = 16;
 constexpr size_t kPairingHashBytes = 20;
+// A signer signs only generations below 2^32 (the browser core refuses the
+// rest), so a holder starting at 0 accepts every statement a correct signer
+// makes. A lower limit would keep a newly paired holder from following a long chain.
+constexpr uint64_t kMaxGenerationStep = 1ULL << 32;
 
 // 32 secret bytes, wiped when destroyed.
 struct Secret32 {
@@ -293,7 +298,7 @@ struct Meta {
     uint64_t seq = 0;
     int64_t timeMs = 0;
 };
-// Empty when a name is not valid UTF-8 or longer than 65535 bytes.
+// Empty when tenant_id is empty, or a name is not valid UTF-8 or exceeds 65535 bytes.
 Bytes buildAad(const Meta& m, const Bytes& keyId);
 
 // The tenant's public half, as venues hold it.
@@ -314,10 +319,20 @@ struct TenantSecret {
     TenantPublic pub;
     Secret32 kemSeed;
 };
-// The tenant's composite signing key.
-struct TenantSigningKey {
-    std::string tenantId;
-    SigPair key;
+struct Rotation;
+struct Off;
+
+// The tenant's public keys and composite signing key, from the same user key.
+class TenantSigningKey {
+public:
+    const TenantPublic& pub() const { return pub_; }
+private:
+    TenantSigningKey(const TenantPublic& pub, const SigPair& key) : pub_(pub), key_(key) {}
+    TenantPublic pub_;
+    SigPair key_;
+    friend std::optional<TenantSigningKey> signingKeyFromUserKey(const Secret32&, const std::string&);
+    friend Bytes signRotation(Rotation, const TenantSigningKey&);
+    friend Bytes signOff(Off, const TenantSigningKey&);
 };
 
 // These fail closed when hashing fails: nullopt / empty.
@@ -351,7 +366,7 @@ std::optional<UserKeySeeds> userKeySeeds(const Secret32& s, const std::string& t
 std::optional<TenantPublic> userKeyPublic(const Secret32& s, const std::string& tenantId);
 // The KEM seed with the public keys; the signature seeds are not kept.
 std::optional<TenantSecret> userKeySecret(const Secret32& s, const std::string& tenantId);
-// The tenant signing key derived from the user key (mldsaSeed, edSeed of userKeySeeds).
+// The full tenant public keys and signing key derived from the user key.
 // Make it only to sign, and let it go out of scope right after: SigPair's seeds wipe themselves.
 std::optional<TenantSigningKey> signingKeyFromUserKey(const Secret32& s, const std::string& tenantId);
 std::string userKeyText(const Secret32& s);                                 // empty on failure
@@ -400,11 +415,11 @@ struct RecordHeader {
     int64_t atMs = 0;
     EpochId ek{};
 };
-// Empty for a bad name, an unknown kind, or Kind::Key (key records are envelopes).
+// Empty for an empty tenant id, a bad name, an unknown kind, or Kind::Key.
 Bytes recordHeader(const RecordHeader& h);
 // Stateless: counter = h.seq, kind = h.kind, header = recordHeader(h).
-// Any order, any number of times; seq UINT64_MAX is refused.
-std::optional<Bytes> sealEpochRecord(const Secret32& dataKey, const RecordHeader& h, const Bytes& pt);
+// Records may be opened in any order, any number of times; seq UINT64_MAX is
+// refused. Sealing is not repeatable like this: use EpochSealer.
 std::optional<Bytes> openEpochRecord(const Secret32& dataKey, const RecordHeader& h, const Bytes& ct);
 
 // One sequence (one spool), one data key across kinds. A seq is taken before
@@ -439,9 +454,8 @@ private:
 // --- records under an exported key ---
 
 Bytes recordAad(Kind kind, uint64_t counter, const Bytes& header);
-// counter UINT64_MAX is refused. Empty / nullopt on failure.
-std::optional<Bytes> recordSeal(const Secret32& key, Kind kind, uint64_t counter,
-                                const Bytes& header, const Bytes& pt);
+// Opening is allowed in any order, any number of times.
+// counter UINT64_MAX is refused. nullopt on failure.
 std::optional<Bytes> recordOpen(const Secret32& key, Kind kind, uint64_t counter,
                                 const Bytes& header, const Bytes& ct);
 
@@ -495,10 +509,10 @@ struct Rotation {
 Bytes encodeRotation(const Rotation& r);
 std::optional<Rotation> decodeRotation(const Bytes& b);
 Bytes rotationSigInput(const Rotation& r);
-// from: the tenant keys being replaced; key: their signing key. Returns the
-// encoded statement, or empty when the two do not belong together, the
+// Sets ver, sigId and from_hash from the constants and key.pub(). Returns the
+// encoded statement, or empty when the tenant id differs from the key's,
 // generation is 0 or the new keys are the ones being replaced.
-Bytes signRotation(Rotation r, const TenantPublic& from, const TenantSigningKey& key);
+Bytes signRotation(Rotation r, const TenantSigningKey& key);
 
 // Off statement (2546 + tenant id length bytes, big-endian):
 //   u8 ver(1) | u16 sig_id | str16 tenant_id | 32 from_hash | u64 generation
@@ -520,14 +534,14 @@ std::optional<Off> decodeOff(const Bytes& b);
 Bytes offSigInput(const Off& o);
 // Returns the encoded statement, or empty when generation is 0, mode is not 0,
 // time_ms <= 0, expires_ms <= time_ms, expires_ms - time_ms > kOffMaxLifetimeMs,
-// or the three tenant ids / the signing key do not belong together (as signRotation).
-// Sets from_hash from `from`.
-Bytes signOff(Off o, const TenantPublic& from, const TenantSigningKey& key);
+// or the tenant id differs from the key's.
+// Sets ver, sigId and from_hash from the constants and key.pub().
+Bytes signOff(Off o, const TenantSigningKey& key);
 
 // What the holder of a pinned key knows when it checks a statement.
 struct Holder {
     uint64_t generation = 0;          // the generation it holds; 0 when it does not know one
-    uint64_t maxGenerationStep = 0;   // largest accepted statement generation - generation; 0 accepts none
+    uint64_t maxGenerationStep = kMaxGenerationStep; // largest accepted generation step; 0 accepts none
     std::vector<Key32> seenKeys;      // tenantKeyHash() of every key it held before (and the current one)
     int64_t nowMs = 0;                // its clock, Unix ms (off statements)
 };
