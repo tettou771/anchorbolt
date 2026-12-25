@@ -26,8 +26,10 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 
 using namespace std;
@@ -56,6 +58,8 @@ struct Results {
         return failures.empty() ? 0 : 1;
     }
 };
+
+constexpr array<uint8_t, 9> kKinds{1, 2, 3, 4, 5, 6, 7, 8, 10};
 
 Bytes H(const string& h) { return fromHex(h).value_or(Bytes{}); }
 Key32 K(const Bytes& b) {
@@ -96,24 +100,40 @@ optional<Json> readJson(const string& path) {
         return nullopt;
     }
 }
+void wipeText(string& s) { if (!s.empty()) wipe(&s[0], s.size()); }
+
 bool writeJson(const string& path, const Json& j) {
     ofstream out(path, ios::binary | ios::trunc);
-    out << j.dump(1) << "\n";
+    string text = j.dump(1);
+    out << text << "\n";
+    wipeText(text);
     return (bool)out;
 }
 
 Json metaJson(const Meta& m) {
     return Json{{"tenantId", m.tenantId}, {"appId", m.appId}, {"kind", (int)m.kind},
-                {"seq", m.seq}, {"timeMs", m.timeMs}};
+                {"seq", to_string(m.seq)}, {"timeMs", m.timeMs}};
 }
 Meta metaFrom(const Json& j) {
     Meta m;
     m.tenantId = j.value("tenantId", "");
     m.appId = j.value("appId", "");
     m.kind = (Kind)j.value("kind", 0);
-    m.seq = j.value("seq", (uint64_t)0);
+    m.seq = j.contains("seq") && j["seq"].is_string()
+                ? stoull(j["seq"].get<string>()) : j.value("seq", (uint64_t)0);
     m.timeMs = j.value("timeMs", (int64_t)0);
     return m;
+}
+
+Json headerJson(const RecordHeader& h) {
+    return Json{{"tenantId", h.tenantId}, {"appId", h.appId}, {"kind", (int)h.kind},
+                {"seq", to_string(h.seq)}, {"atMs", h.atMs}, {"ek", b64(h.ek)}};
+}
+RecordHeader headerFrom(const Json& j) {
+    Meta m = metaFrom(j);
+    RecordHeader h{m.tenantId, m.appId, m.kind, m.seq, j.value("atMs", (int64_t)0), {}};
+    if (!fill(h.ek, unb64(j.at("ek")))) throw runtime_error("invalid epoch id");
+    return h;
 }
 
 Bytes randomPayload(size_t n) {
@@ -329,18 +349,273 @@ struct TenantKeys {
     TenantSecret sec;
     TenantSigningKey sign;
 };
+optional<TenantKeys> tenantKeysFromUserKey(const Secret32& s, const string& id) {
+    auto sec = userKeySecret(s, id);
+    auto sign = signingKeyFromUserKey(s, id);
+    if (!sec || !sign) return nullopt;
+    return TenantKeys{*sec, *sign};
+}
+
 TenantKeys makeTenant(const string& id) {
-    TenantKeys t;
-    auto kem = kemGenerate();
-    auto sig = sigGenerate();
-    if (!kem || !sig) return t;
-    t.sec.pub.tenantId = id;
-    t.sec.pub.kem = kem->pk;
-    t.sec.pub.sig = sig->pk;
-    t.sec.kemSeed = kem->seed;
-    t.sign.tenantId = id;
-    t.sign.key = *sig;
-    return t;
+    auto s = userKeyGenerate();
+    auto t = s ? tenantKeysFromUserKey(*s, id) : nullopt;
+    return t.value_or(TenantKeys{});
+}
+
+void runHkdfTests(Results& r) {
+    // RFC 5869 Appendix A, SHA-256 test cases 1, 2 and 3.
+    struct V { const char *ikm, *salt, *info, *prk, *okm; };
+    const V vs[] = {
+        {"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+         "000102030405060708090a0b0c", "f0f1f2f3f4f5f6f7f8f9",
+         "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
+         "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"},
+        {"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+         "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f",
+         "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f"
+         "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+         "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecf"
+         "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+         "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244",
+         "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09"
+         "da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87"},
+        {"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "", "",
+         "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04",
+         "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"},
+    };
+    int i = 0;
+    for (auto& v : vs) {
+        string tag = "RFC 5869 #" + to_string(++i);
+        Bytes ikm = H(v.ikm), salt = H(v.salt), info = H(v.info), want = H(v.okm);
+        Bytes prk = hkdfExtract(salt, ikm), expectedPrk = H(v.prk);
+        Bytes expanded = hkdfExpand(prk, info, want.size()), combined = hkdf(ikm, salt, info, want.size());
+        r.check(prk == expectedPrk, tag + " Extract");
+        r.check(expanded == want, tag + " Expand");
+        r.check(combined == want, tag + " Extract then Expand");
+        wipe(ikm); wipe(prk); wipe(expectedPrk); wipe(want); wipe(expanded); wipe(combined);
+    }
+    Bytes prk(32, 0x42), shortPrk(31, 0x42);
+    auto empty = [&](Bytes out, const string& what) { r.check(out.empty(), what); wipe(out); };
+    empty(hkdfExpand(prk, {}, 0), "HKDF Expand refuses L = 0");
+    empty(hkdfExpand(prk, {}, 255 * 32 + 1), "HKDF Expand refuses L above limit");
+    empty(hkdfExpand(shortPrk, {}, 32), "HKDF Expand refuses a 31-byte PRK");
+    empty(hkdf(prk, {}, {}, 0), "HKDF refuses L = 0");
+    empty(hkdf(prk, {}, {}, 255 * 32 + 1), "HKDF refuses L above limit");
+    Bytes maxExpand = hkdfExpand(prk, {}, 255 * 32), maxHkdf = hkdf(prk, {}, {}, 255 * 32);
+    r.check(maxExpand.size() == 255 * 32, "HKDF Expand accepts maximum L");
+    r.check(maxHkdf.size() == 255 * 32, "HKDF accepts maximum L");
+    Bytes noSalt = hkdf(prk, {}, {}, 32), zeroSalt = hkdf(prk, Bytes(32, 0), {}, 32);
+    r.check(noSalt.size() == 32 && noSalt == zeroSalt, "HKDF empty salt equals 32 zero bytes");
+    Bytes longPrk(65536, 0x42);
+    Key32 hash{};
+    bool hashed = sha256(longPrk.data(), longPrk.size(), hash);
+    Bytes reduced(hash.begin(), hash.end());
+    Bytes longOut = hkdfExpand(longPrk, {}, 32), reducedOut = hkdfExpand(reduced, {}, 32);
+    r.check(hashed && longOut.size() == 32 && longOut == reducedOut, "HKDF accepts and normalises a long PRK");
+    wipe(longPrk); wipe(hash.data(), hash.size()); wipe(reduced); wipe(longOut); wipe(reducedOut);
+    wipe(prk); wipe(shortPrk); wipe(maxExpand); wipe(maxHkdf); wipe(noSalt); wipe(zeroSalt);
+}
+
+void runKeysTests(Results& r) {
+    TenantKeys t = makeTenant("tenant-keys");
+    Bytes keys = encodeKeys(t.sec.pub), layout{0x64, 0x7a};
+    layout.insert(layout.end(), t.sec.pub.kem.begin(), t.sec.pub.kem.end());
+    layout.push_back(0x00);
+    layout.push_back(0x27);
+    layout.insert(layout.end(), t.sec.pub.sig.begin(), t.sec.pub.sig.end());
+    r.check(keys.size() == 2564 && keys == layout, "keys: suite and public-key bytes in order");
+    auto back = decodeKeys(t.sec.pub.tenantId, keys);
+    r.check(back && back->tenantId == t.sec.pub.tenantId && back->kem == t.sec.pub.kem && back->sig == t.sec.pub.sig,
+            "keys: round trip");
+    auto refused = [&](const Bytes& bad, const string& what) {
+        r.check(!decodeKeys(t.sec.pub.tenantId, bad), "keys refuses " + what);
+    };
+    Bytes bad = keys;
+    bad.pop_back();
+    refused(bad, "one byte short");
+    bad = keys; bad.push_back(0);
+    refused(bad, "one byte long");
+    bad = keys; bad[0] ^= 1;
+    refused(bad, "another kem_id");
+    bad = keys; bad[2 + kKemPublicLen + 1] ^= 1;
+    refused(bad, "another sig_id");
+    bad = keys; bad[2] = 0x01; bad[3] = (uint8_t)((bad[3] & 0xf0) | 0x0d);
+    refused(bad, "ML-KEM coefficient 3329");
+    for (auto& p : lowOrderPoints()) {
+        bad = keys;
+        copy(p.begin(), p.end(), bad.begin() + 2 + kKemPublicLen - 32);
+        refused(bad, "a low-order X25519 half");
+    }
+    for (const char* h : kRefusedPoints) {
+        bad = keys;
+        Bytes point = H(h);
+        copy(point.begin(), point.end(), bad.end() - 32);
+        refused(bad, "an invalid Ed25519 half");
+    }
+    r.check(!decodeKeys("", keys), "keys refuses an empty tenant id");
+    r.check(!decodeKeys(string("\xc0\x80", 2), keys), "keys refuses invalid UTF-8");
+    r.check(!decodeKeys(string(65536, 'a'), keys), "keys refuses an oversized tenant id");
+}
+
+// These variants contain fixed test keys only.
+vector<pair<string, string>> userKeyAccepted(const string& text) {
+    string lower = text, upper = text, compact, spaces = text;
+    for (char& c : lower) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    for (char& c : upper) if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    compact.reserve(text.size());
+    for (char c : text) if (c != '-') compact += c;
+    replace(spaces.begin(), spaces.end(), '-', ' ');
+    vector<pair<string, string>> out;
+    out.emplace_back("lower case", std::move(lower));
+    out.emplace_back("upper case", std::move(upper));
+    out.emplace_back("no dashes", std::move(compact));
+    out.emplace_back("spaces", std::move(spaces));
+    return out;
+}
+
+vector<pair<string, string>> userKeyRefused(const string& text) {
+    vector<pair<string, string>> out;
+    auto add = [&](const string& what, auto change) {
+        string bad;
+        bad.reserve(text.size() + 1);
+        bad = text;
+        change(bad);
+        out.emplace_back(what, std::move(bad));
+    };
+    auto flip = [](char& c) { c = c == 'A' ? 'B' : 'A'; };
+    add("changed check character", [&](string& s) { flip(s[s.size() - 2]); });
+    add("changed secret character", [&](string& s) { flip(s[5]); });
+    add("abk2 prefix", [](string& s) { s[3] = '2'; });
+    add("too short", [](string& s) { wipe(&s.back(), 1); s.pop_back(); });
+    add("too long", [](string& s) { s.reserve(s.size() + 1); s += 'A'; });
+    add("outside alphabet", [](string& s) { s[5] = '0'; });
+    add("non-zero padding bits", [](string& s) {
+        const string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        s.back() = alphabet[alphabet.find(s.back()) | 1];
+    });
+    return out;
+}
+
+void runUserKeyTests(Results& r) {
+    Secret32 s;
+    for (size_t i = 0; i < s.b.size(); i++) s.b[i] = (uint8_t)i;
+    auto seeds = userKeySeeds(s, "tenant-a");
+    auto pub = userKeyPublic(s, "tenant-a");
+    auto sec = userKeySecret(s, "tenant-a");
+    r.check(seeds && pub && sec, "user key derives tenant keys");
+    if (!seeds || !pub || !sec) return;
+    Bytes ikm = B(s);
+    auto manual = [&](const string& id) {
+        Bytes salt = B("anchorbolt/user-key/v1");
+        salt.push_back((uint8_t)(id.size() >> 8));
+        salt.push_back((uint8_t)id.size());
+        salt.insert(salt.end(), id.begin(), id.end());
+        auto got = userKeySeeds(s, id);
+        Bytes kem = hkdf(ikm, salt, B("kem"), 32), ml = hkdf(ikm, salt, B("mldsa"), 32);
+        Bytes ed = hkdf(ikm, salt, B("ed25519"), 32);
+        r.check(got && kem.size() == 32 && ctEqual(kem.data(), got->kem.data(), 32), "user key hand-built kem salt: " + id);
+        r.check(got && ml.size() == 32 && ctEqual(ml.data(), got->mldsa.data(), 32), "user key hand-built mldsa salt: " + id);
+        r.check(got && ed.size() == 32 && ctEqual(ed.data(), got->ed.data(), 32), "user key hand-built ed25519 salt: " + id);
+        wipe(kem); wipe(ml); wipe(ed);
+    };
+    for (const string& id : {string("tenant-a"), string("a"), string("ab"), string("\xe8\xa8\x98\xe9\x8c\xb2")}) manual(id);
+    wipe(ikm);
+    auto kem = kemFromSeed(seeds->kem);
+    auto sig = sigFromSeeds(seeds->mldsa, seeds->ed);
+    r.check(kem && pub->kem == kem->pk, "user key KEM public key matches its seed");
+    r.check(sig && pub->sig == sig->pk, "user key signature public key matches its seeds");
+    r.check(sec->pub.tenantId == pub->tenantId && sec->pub.kem == pub->kem && sec->pub.sig == pub->sig &&
+            sec->kemSeed.b == seeds->kem.b, "user key secret retains only KEM seed and public keys");
+    KemEnc enc{};
+    Secret32 shared, back;
+    r.check(kemEncap(pub->kem, enc, shared) && kemDecap(sec->kemSeed, enc, back) && shared.b == back.b,
+            "user key secret decapsulates for its public key");
+    auto otherSeeds = userKeySeeds(s, "tenant-b");
+    auto otherPub = userKeyPublic(s, "tenant-b");
+    r.check(otherSeeds && otherSeeds->kem.b != seeds->kem.b, "tenant id separates KEM seeds");
+    r.check(otherSeeds && otherSeeds->mldsa.b != seeds->mldsa.b, "tenant id separates ML-DSA seeds");
+    r.check(otherSeeds && otherSeeds->ed.b != seeds->ed.b, "tenant id separates Ed25519 seeds");
+    r.check(otherPub && otherPub->kem != pub->kem && otherPub->sig != pub->sig, "tenant id separates public keys");
+    Secret32 another = s;
+    another.b[0] ^= 1;
+    auto anotherPub = userKeyPublic(another, "tenant-a");
+    r.check(anotherPub && anotherPub->kem != pub->kem && anotherPub->sig != pub->sig, "different user keys separate public keys");
+    r.check(seeds->kem.b != seeds->mldsa.b && seeds->kem.b != seeds->ed.b && seeds->mldsa.b != seeds->ed.b,
+            "user key seed purposes are separated");
+    auto a = userKeySeeds(s, "a"), ab = userKeySeeds(s, "ab");
+    r.check(a && ab && a->kem.b != ab->kem.b && a->mldsa.b != ab->mldsa.b && a->ed.b != ab->ed.b,
+            "user key length-prefixed names differ");
+    for (const string& id : {string(), string("\xc0\x80", 2), string(65536, 'a')}) {
+        string tag = "user key invalid tenant length " + to_string(id.size());
+        r.check(!userKeySeeds(s, id), tag + " seeds");
+        r.check(!userKeyPublic(s, id), tag + " public");
+        r.check(!userKeySecret(s, id), tag + " secret");
+    }
+    r.check((bool)userKeySeeds(s, string(65535, 'a')), "user key accepts maximum name length");
+    auto fresh = userKeyGenerate(), fresh2 = userKeyGenerate();
+    r.check(fresh && fresh2 && fresh->b != fresh2->b, "user key generator makes fresh secrets");
+
+    string text = userKeyText(s);
+    r.check(text.size() == 77 && text.compare(0, 5, "abk1-") == 0, "user key text length and prefix");
+    if (text.size() != 77) { wipeText(text); return; }
+    bool groups = true;
+    string compact;
+    compact.reserve(58);
+    for (size_t i = 5; i < text.size(); i++) {
+        if ((i - 5) % 5 == 4) groups = groups && text[i] == '-';
+        else { groups = groups && text[i] != '-'; compact += text[i]; }
+    }
+    r.check(groups && compact.size() == 58, "user key text groups of four and final two");
+    auto decoded = userKeyFromText(text);
+    r.check(decoded && decoded->b == s.b, "user key text round trip");
+    Bytes checkInput = B("anchorbolt/user-key/v1/check");
+    checkInput.reserve(checkInput.size() + 32);
+    checkInput.insert(checkInput.end(), s.b.begin(), s.b.end());
+    Key32 hash{};
+    bool hashed = sha256(checkInput.data(), checkInput.size(), hash);
+    wipe(checkInput);
+    Bytes checked;
+    checked.reserve(36);
+    checked.insert(checked.end(), s.b.begin(), s.b.end());
+    checked.insert(checked.end(), hash.begin(), hash.begin() + 4);
+    string expected = base32(checked.data(), checked.size());
+    r.check(hashed && compact == expected, "user key text has first four SHA-256 check bytes");
+    wipe(checked); wipeText(expected); wipeText(compact);
+    auto accepted = userKeyAccepted(text);
+    string extra;
+    extra.reserve(text.size() + 5);
+    extra += "--"; extra += text; extra += "---";
+    accepted.emplace_back("extra dashes", std::move(extra));
+    for (auto& [what, variant] : accepted) {
+        auto got = userKeyFromText(variant);
+        r.check(got && got->b == s.b, "user key text accepts " + what);
+        wipeText(variant);
+    }
+    auto refused = userKeyRefused(text);
+    refused.emplace_back("no prefix", text.substr(5));
+    for (char c : {'1', '8'}) {
+        string bad = text;
+        bad[5] = c;
+        refused.emplace_back(string("outside alphabet ") + c, std::move(bad));
+    }
+    refused.emplace_back("empty string", "");
+    for (auto& [what, variant] : refused) {
+        r.check(!userKeyFromText(variant), "user key text refuses " + what);
+        wipeText(variant);
+    }
+    wipeText(text);
+    // Without the alphabet check, -1 can decode like 31 here (all-one bytes).
+    Secret32 ones;
+    ones.b.fill(0xff);
+    string allOnes = userKeyText(ones);
+    r.check(allOnes.size() == 77, "user key all-one text encoded");
+    if (allOnes.size() == 77) {
+        for (char c : {'0', '1', '8'}) {
+            allOnes[5] = c;
+            r.check(!userKeyFromText(allOnes), string("user key alphabet check refuses ") + c);
+        }
+    }
+    wipeText(allOnes);
 }
 
 // The parts of a composite signature in the ways that must not verify: one
@@ -459,15 +734,20 @@ void runFormatTests(Results& r) {
             "ctEqual");
 
     // Kinds and info strings.
-    r.check(B("anchorbolt/e2e/v1/log") == infoFor(Kind::Log), "info for log");
-    r.check(B("anchorbolt/e2e/v1/live") == infoFor(Kind::Live), "info for live");
-    r.check(!kindFromByte(0) && !kindFromByte(9) && !kindFromByte(10) && kindFromByte(8) == Kind::Live, "kind enum range (9 is reserved)");
+    r.check(B("anchorbolt/e2e/v2/log") == infoFor(Kind::Log), "info for log");
+    r.check(B("anchorbolt/e2e/v2/live") == infoFor(Kind::Live), "info for live");
+    r.check(kindFromByte(10) == Kind::Key && B("anchorbolt/e2e/v2/key") == infoFor(Kind::Key), "key kind and info");
+    r.check(!kindFromByte(0) && !kindFromByte(9) && !kindFromByte(11) && kindFromByte(8) == Kind::Live, "kind enum range (9 is reserved)");
     r.check(!kindName((Kind)9) && infoFor((Kind)9).empty() && buildAad(Meta{"t1", "app", (Kind)9, 1, 1}, H("00")).empty(),
             "kind 9 has no name, info or AAD");
 
     Secret32 key = S(randomPayload(32));
     r.check(!recordSeal(key, (Kind)9, 0, {}, B("x")) && !recordOpen(key, (Kind)9, 0, {}, Bytes(17)),
             "records refuse kind 9");
+    auto keyCt = recordSeal(key, Kind::Key, 0, {}, B("x"));
+    r.check(keyCt && recordOpen(key, Kind::Key, 0, {}, *keyCt) == optional<Bytes>(B("x")),
+            "record primitive accepts kind key");
+    r.check(recordAad((Kind)9, 0, {}).empty(), "record AAD refuses reserved kind");
     RecordSealer reserved(key, (Kind)9);
     Bytes ct;
     r.check(!reserved.seal({}, B("x"), ct), "record sealer refuses kind 9");
@@ -475,13 +755,13 @@ void runFormatTests(Results& r) {
     // AAD layout, byte for byte.
     Meta m{"t1", "app", Kind::Thumb, 0x0102030405060708ULL, -2};
     Bytes kid = H("00112233445566778899aabbccddeeff");
-    Bytes want = H("01" "0002" "7431" "0003" "617070" "02" "0102030405060708"
+    Bytes want = H("02" "0002" "7431" "0003" "617070" "02" "0102030405060708"
                    "fffffffffffffffe" "0010" "00112233445566778899aabbccddeeff");
     r.check(buildAad(m, kid) == want, "AAD layout");
     Meta longId = m;
     longId.appId.assign(70000, 'a');
     r.check(buildAad(longId, kid).empty(), "AAD refuses a 70000-byte app id");
-    r.check(recordAad(Kind::Live, 5, H("aabb")) == H("01" "08" "0000000000000005" "0002" "aabb"),
+    r.check(recordAad(Kind::Live, 5, H("aabb")) == H("02" "08" "0000000000000005" "0002" "aabb"),
             "record AAD layout");
 
     // Pairing code and key id.
@@ -569,7 +849,7 @@ void runHpkeRecordTests(Results& r) {
     };
 
     // Round trip for every kind and a few sizes.
-    for (uint8_t k = 1; k <= 8; k++) {
+    for (uint8_t k : kKinds) {
         for (size_t n : {(size_t)0, (size_t)1, (size_t)1000, (size_t)100000}) {
             Meta m{"tenant-a", "app-1", (Kind)k, 7, 1766300000000LL};
             Bytes pt = randomPayload(n);
@@ -596,7 +876,7 @@ void runHpkeRecordTests(Results& r) {
             changed.timeMs++;
             r.check(!openMessage(changed, enc, *ct, t.sec), tag + " other time fails");
             changed = m;
-            changed.kind = k == 8 ? Kind::Log : (Kind)(k + 1);
+            changed.kind = k >= 8 ? Kind::Log : (Kind)(k + 1);
             r.check(!openMessage(changed, enc, *ct, t.sec), tag + " other kind fails");
             TenantSecret wrongSeed{t.sec.pub, other.sec.kemSeed};
             r.check(!openMessage(m, enc, *ct, wrongSeed), tag + " wrong tenant private key fails");
@@ -671,6 +951,361 @@ void runHpkeRecordTests(Results& r) {
     }
 }
 
+void runEnvelopeTests(Results& r) {
+    TenantKeys t = makeTenant("tenant-envelope"), other = makeTenant("tenant-envelope");
+    for (uint8_t kind : kKinds) {
+        for (size_t n : {size_t(0), size_t(1), size_t(1000), size_t(100000)}) {
+            Meta m{t.sec.pub.tenantId, "app", (Kind)kind, 7, -2};
+            Bytes pt(n, 0x5a);
+            Secret32 sent, received, live;
+            Bytes b = sealEnvelope(t.sec.pub, m, pt, Export::ChunkKey, &sent);
+            string tag = "envelope " + to_string(kind) + "/" + to_string(n);
+            r.check(b.size() == n + 1165, tag + " size");
+            auto out = openEnvelope(t.sec, m, b, Export::ChunkKey, &received);
+            r.check(out && *out == pt, tag + " opens");
+            r.check(out && sent.b == received.b, tag + " chunk-key matches");
+            auto livePt = openEnvelope(t.sec, m, b, Export::LiveKey, &live);
+            r.check(livePt && live.b != sent.b, tag + " live-key differs");
+            auto e = decodeEnvelope(b);
+            auto d = e ? decodeEnvelope(encodeEnvelope(*e)) : nullopt;
+            r.check(d && e && d->ver == e->ver && d->kemId == e->kemId && d->kdfId == e->kdfId &&
+                    d->aeadId == e->aeadId && d->keyId == e->keyId && d->enc == e->enc && d->ct == e->ct,
+                    tag + " encode/decode");
+        }
+    }
+    Meta m{t.sec.pub.tenantId, "app", Kind::Log, 1, 123};
+    Bytes eseed(64);
+    for (size_t i = 0; i < eseed.size(); i++) eseed[i] = (uint8_t)i;
+    Bytes b = sealEnvelope(t.sec.pub, m, B("hello"), Export::None, nullptr, &eseed);
+    auto e = decodeEnvelope(b);
+    r.check((bool)e, "fixed envelope decodes");
+    if (!e) return;
+    hpke::Context ctx;
+    KemEnc enc{};
+    bool ready = hpke::setupBaseS(t.sec.pub.kem, infoFor(m.kind), enc, ctx, &eseed);
+    auto ct = ready ? ctx.seal(buildAad(m, keyId(t.sec.pub)), B("hello")) : nullopt;
+    Bytes layout = H("02647a000100020010"), kid = keyId(t.sec.pub);
+    layout.insert(layout.end(), kid.begin(), kid.end());
+    layout.insert(layout.end(), enc.begin(), enc.end());
+    Bytes len = H("00000015");
+    layout.insert(layout.end(), len.begin(), len.end());
+    if (ct) layout.insert(layout.end(), ct->begin(), ct->end());
+    r.check(ct && b == layout, "envelope layout: version, suite, key_id, enc, ct_len, ct");
+    auto refused = [&](const Bytes& bad, const string& what) {
+        r.check(!decodeEnvelope(bad), "decode refuses " + what);
+        r.check(!openEnvelope(t.sec, m, bad), "open refuses " + what);
+    };
+    for (uint8_t ver : array<uint8_t, 2>{1, 3}) {
+        Bytes bad = b; bad[0] = ver;
+        refused(bad, "version " + to_string(ver));
+    }
+    for (size_t at : {size_t(2), size_t(4), size_t(6)}) {
+        Bytes bad = b; bad[at] ^= 1;
+        refused(bad, "suite field " + to_string(at));
+    }
+    for (size_t n : {size_t(15), size_t(17)}) {
+        Envelope bad = *e; bad.keyId.resize(n);
+        r.check(encodeEnvelope(bad).empty(), "encode refuses key_id length " + to_string(n));
+        Bytes wire = b;
+        wire[8] = (uint8_t)n;
+        if (n == 15) wire.erase(wire.begin() + 9);
+        else wire.insert(wire.begin() + 9, 0);
+        refused(wire, "key_id length " + to_string(n));
+    }
+    for (int delta : {-1, 1}) {
+        Bytes bad = b; bad[1148] = (uint8_t)(bad[1148] + delta);
+        refused(bad, "ct_len delta " + to_string(delta));
+    }
+    Bytes bad = b; bad.push_back(0); refused(bad, "trailing byte");
+    bad = b; bad.pop_back(); refused(bad, "cut ciphertext");
+    bad.assign(b.begin(), b.begin() + 100); refused(bad, "cut encapsulation");
+    Envelope shortCt = *e; shortCt.ct.resize(15); refused(encodeEnvelope(shortCt), "ct shorter than tag");
+    vector<size_t> offsets;
+    for (size_t i = 0; i < 25; i++) offsets.push_back(i);
+    for (size_t i = 1145; i < 1149; i++) offsets.push_back(i);
+    for (size_t i : {size_t(25), size_t(600), size_t(1113), size_t(1144), size_t(1149), b.size() - 1})
+        offsets.push_back(i);
+    for (size_t i : offsets) {
+        bad = b; bad[i] ^= 1;
+        r.check(!openEnvelope(t.sec, m, bad), "flipped envelope byte " + to_string(i));
+    }
+    vector<Meta> changed(5, m);
+    changed[0].tenantId += "x"; changed[1].appId += "x"; changed[2].kind = Kind::Thumb;
+    changed[3].seq++; changed[4].timeMs++;
+    for (size_t i = 0; i < changed.size(); i++)
+        r.check(!openEnvelope(t.sec, changed[i], b), "envelope changed metadata " + to_string(i));
+    r.check(sealEnvelope(t.sec.pub, changed[0], {}).empty(), "seal refuses another tenant id");
+    uint64_t tenantCount = kemDecapCount();
+    r.check(!openEnvelope(t.sec, changed[0], b) && kemDecapCount() == tenantCount,
+            "wrong tenant metadata refused before decapsulation");
+    r.check(!openEnvelope(other.sec, m, b), "another tenant key refused");
+    TenantSecret wrongSeed{t.sec.pub, other.sec.kemSeed};
+    r.check(!openEnvelope(wrongSeed, m, b), "matching key id but wrong private seed refused");
+    for (uint8_t k : array<uint8_t, 4>{0, 9, 11, 255}) {
+        Meta invalid = m; invalid.kind = (Kind)k;
+        r.check(sealEnvelope(t.sec.pub, invalid, {}).empty(), "seal refuses kind " + to_string(k));
+        r.check(!openEnvelope(t.sec, invalid, b), "open refuses kind " + to_string(k));
+    }
+    for (const string& name : {string(70000, 'a'), string("\xc0\x80", 2)}) {
+        Meta invalid = m; invalid.appId = name;
+        r.check(sealEnvelope(t.sec.pub, invalid, {}).empty(), "envelope refuses invalid app name on seal");
+        r.check(!openEnvelope(t.sec, invalid, b), "envelope refuses invalid app name on open");
+    }
+    Bytes otherEnvelope = sealEnvelope(other.sec.pub, m, B("hello"));
+    uint64_t count = kemDecapCount();
+    r.check(!openEnvelope(t.sec, m, otherEnvelope) && kemDecapCount() == count,
+            "another recipient envelope does not decapsulate");
+    Envelope swapped = *e; swapped.keyId = keyId(other.sec.pub);
+    r.check(!openEnvelope(t.sec, m, encodeEnvelope(swapped)) && kemDecapCount() == count,
+            "only key_id changed does not decapsulate");
+    r.check(openEnvelope(t.sec, m, b).has_value() && kemDecapCount() == count + 1,
+            "matching key_id decapsulates exactly once");
+    Secret32 untouched; untouched.b.fill(0xa5);
+    bad = b; bad.back() ^= 1;
+    r.check(!openEnvelope(t.sec, m, bad, Export::ChunkKey, &untouched) && untouched.b == S(Bytes(32, 0xa5)).b,
+            "failed open does not set exported key");
+    r.check(!openEnvelope(t.sec, m, b, (Export)99, &untouched) && untouched.b == S(Bytes(32, 0xa5)).b,
+            "failed export refuses opened plaintext and leaves output unchanged");
+    Bytes shortSeed(63);
+    r.check(sealEnvelope(t.sec.pub, m, {}, Export::ChunkKey, &untouched, &shortSeed).empty() &&
+            untouched.b == S(Bytes(32, 0xa5)).b, "failed setup leaves exported key unchanged");
+}
+
+void runKeyRecordTests(Results& r) {
+    TenantKeys t = makeTenant("tenant-key-record");
+    EpochId ek{0, 1, 2, 3, 4, 5, 6, 7}, other = ek; other[0] ^= 1;
+    Meta m{t.sec.pub.tenantId, "app", Kind::Key, 4, -2};
+    Secret32 key;
+    Bytes envelope = sealEnvelope(t.sec.pub, m, B(ek), Export::ChunkKey, &key);
+    auto opened = openKeyRecord(t.sec, m, envelope, ek);
+    r.check(opened && opened->b == key.b, "key record exports data key");
+    r.check(!openKeyRecord(t.sec, m, envelope, other), "key record refuses another ek");
+    for (size_t n : {size_t(7), size_t(9)}) {
+        Bytes pt = B(ek);
+        if (n < pt.size()) pt.pop_back();
+        else pt.push_back(0xa5);
+        Bytes bad = sealEnvelope(t.sec.pub, m, pt);
+        r.check(!openKeyRecord(t.sec, m, bad, ek), "key record refuses plaintext length " + to_string(n));
+    }
+    Meta changed = m; changed.kind = Kind::Log;
+    Bytes nonKey = sealEnvelope(t.sec.pub, changed, B(ek));
+    r.check(!openKeyRecord(t.sec, changed, nonKey, ek), "key record refuses authentic non-key envelope");
+    changed = m; changed.seq++;
+    r.check(!openKeyRecord(t.sec, changed, envelope, ek), "key record refuses changed metadata");
+    changed = m; changed.kind = (Kind)9;
+    r.check(!openKeyRecord(t.sec, changed, envelope, ek), "key record refuses reserved kind");
+    RecordHeader h{"t1", "app", Kind::Thumb, 0x0102030405060708ULL, -2, ek};
+    r.check(recordHeader(h) == H("02" "0002" "7431" "0003" "617070" "02" "0102030405060708"
+                                 "fffffffffffffffe" "0001020304050607"), "record header layout");
+    Bytes pt = B("epoch data");
+    auto ct = sealEpochRecord(key, h, pt);
+    r.check(ct && ct == recordSeal(key, h.kind, h.seq, recordHeader(h), pt), "epoch counter equals seq");
+    if (!ct) return;
+    vector<RecordHeader> altered(6, h);
+    altered[0].tenantId += "x"; altered[1].appId += "x"; altered[2].kind = Kind::Log;
+    altered[3].seq++; altered[4].atMs++; altered[5].ek = other;
+    for (size_t i = 0; i < altered.size(); i++)
+        r.check(!openEpochRecord(key, altered[i], *ct), "changed record header field " + to_string(i));
+    for (uint8_t k : array<uint8_t, 5>{0, 9, 10, 11, 255}) {
+        RecordHeader invalid = h; invalid.kind = (Kind)k;
+        r.check(recordHeader(invalid).empty(), "header refuses kind " + to_string(k));
+        r.check(!sealEpochRecord(key, invalid, pt), "epoch seal refuses kind " + to_string(k));
+        r.check(!openEpochRecord(key, invalid, *ct), "epoch open refuses kind " + to_string(k));
+    }
+    for (bool tenant : {true, false}) {
+        for (const string& name : {string(70000, 'a'), string("\xed\xa0\x80", 3)}) {
+            RecordHeader invalid = h;
+            (tenant ? invalid.tenantId : invalid.appId) = name;
+            r.check(recordHeader(invalid).empty(), "record header refuses invalid name");
+            r.check(!sealEpochRecord(key, invalid, pt) && !openEpochRecord(key, invalid, *ct),
+                    "epoch record refuses invalid name");
+        }
+    }
+    RecordHeader max = h; max.seq = UINT64_MAX;
+    r.check(!sealEpochRecord(key, max, pt), "epoch seal refuses UINT64_MAX");
+    r.check(!openEpochRecord(key, max, *ct), "epoch open refuses UINT64_MAX");
+    vector<pair<RecordHeader, Bytes>> records;
+    set<string> ciphertexts, bodies;
+    for (uint8_t k = 1; k <= 8; k++) {
+        h.kind = (Kind)k; h.seq = k;
+        auto c = sealEpochRecord(key, h, pt);
+        r.check(c.has_value(), "seal across kinds " + to_string(k));
+        if (!c) continue;
+        records.push_back({h, *c}); ciphertexts.insert(hex(*c));
+        bodies.insert(hex(c->data(), c->size() - 16));
+    }
+    r.check(ciphertexts.size() == 8 && bodies.size() == 8, "different seqs across kinds use distinct nonces");
+    for (auto it = records.rbegin(); it != records.rend(); ++it) {
+        auto p = openEpochRecord(key, it->first, it->second);
+        r.check(p && *p == pt, "read epoch records in reverse order");
+        auto again = openEpochRecord(key, it->first, it->second);
+        r.check(again && *again == pt, "stateless reader permits repeated reads");
+    }
+}
+
+void runEpochSealerTests(Results& r) {
+    TenantKeys t = makeTenant("tenant-epoch");
+    int64_t now = 1000;
+    auto clock = [&] { return now; };
+    EpochSealer s(t.sec.pub, "app", 100, 1000, clock);
+    Bytes pt = B("data");
+    auto first = s.seal(Kind::Log, 1, 100, pt);
+    r.check(first && first->keyRecord, "first record starts epoch");
+    if (!first || !first->keyRecord) return;
+    auto keyFor = [&](const EpochSealer::Sealed& rec) -> optional<Secret32> {
+        if (!rec.keyRecord) return nullopt;
+        const auto& kr = *rec.keyRecord;
+        return openKeyRecord(t.sec, kr.meta, kr.envelope, rec.ek);
+    };
+    auto key = keyFor(*first);
+    r.check(key.has_value(), "epoch key opens");
+    if (!key) return;
+    const auto& meta = first->keyRecord->meta;
+    r.check(meta.tenantId == t.sec.pub.tenantId && meta.appId == "app" && meta.kind == Kind::Key &&
+            meta.seq == 1 && meta.timeMs == 100 && first->keyRecord->ek == first->ek,
+            "key record bound to starting record metadata");
+    auto openRecord = [&](const EpochSealer::Sealed& rec, const Secret32& k, Kind kind, uint64_t seq, int64_t at) {
+        return openEpochRecord(k, RecordHeader{t.sec.pub.tenantId, "app", kind, seq, at, rec.ek}, rec.ct);
+    };
+    r.check(openRecord(*first, *key, Kind::Log, 1, 100) == optional<Bytes>(pt), "first epoch record opens");
+    for (uint64_t seq : {uint64_t(2), uint64_t(3)}) {
+        auto rec = s.seal(Kind::Event, seq, 101, pt);
+        r.check(rec && !rec->keyRecord && rec->ek == first->ek, "increasing seq stays in epoch");
+        r.check(rec && openRecord(*rec, *key, Kind::Event, seq, 101) == optional<Bytes>(pt),
+                "later first observed record opens by ek lookup");
+    }
+    EpochId previousEk = first->ek;
+    for (uint64_t seq : {uint64_t(3), uint64_t(2)}) {
+        auto rec = s.seal(Kind::Thumb, seq, 102, pt);
+        r.check(rec && rec->keyRecord && rec->ek != previousEk, "repeat or backwards seq starts epoch");
+        if (!rec) continue;
+        previousEk = rec->ek;
+        auto own = keyFor(*rec);
+        r.check(own && openRecord(*rec, *own, Kind::Thumb, seq, 102) == optional<Bytes>(pt), "new epoch opens");
+        r.check(!openRecord(*rec, *key, Kind::Thumb, seq, 102), "new epoch refuses old data key");
+        r.check(own && !openRecord(*first, *own, Kind::Log, 1, 100), "old epoch refuses new data key");
+    }
+    EpochSealer limit(t.sec.pub, "app", 3, 1000, clock);
+    for (int i = 0; i < 3; i++) r.check(limit.seal(Kind::Log, 1, 0, pt).has_value(), "epoch within budget");
+    r.check(!limit.seal(Kind::Log, 1, 0, pt) && limit.failed(), "fourth epoch permanently fails");
+    r.check(!limit.seal(Kind::Log, 2, 0, pt), "failed sealer refuses increasing seq");
+    now += 1001;
+    r.check(!limit.seal(Kind::Log, 3, 0, pt) && limit.failed(), "failure survives window expiry");
+    EpochSealer rolling(t.sec.pub, "app", 1, 1000, clock);
+    for (int i = 0; i < 5; i++) {
+        r.check(rolling.seal(Kind::Log, 1, 0, pt).has_value() && !rolling.failed(), "epochs outside window allowed");
+        now += 1001;
+    }
+    EpochSealer boundary(t.sec.pub, "app", 1, 1000, clock);
+    r.check(boundary.seal(Kind::Log, 1, 0, pt).has_value(), "window boundary first epoch");
+    now += 1000;
+    r.check(boundary.seal(Kind::Log, 1, 0, pt).has_value(), "window excludes epoch exactly windowMs old");
+    EpochSealer backClock(t.sec.pub, "app", 1, 1000, clock);
+    r.check(backClock.seal(Kind::Log, 1, 0, pt).has_value(), "backwards clock first epoch");
+    now--;
+    r.check(!backClock.seal(Kind::Log, 1, 0, pt) && backClock.failed(), "backwards clock retains budget");
+    EpochSealer invalid(t.sec.pub, string(70000, 'a'), 3, 1000, clock);
+    r.check(invalid.failed() && !invalid.seal(Kind::Log, 1, 0, pt), "long app id fails at construction");
+    EpochSealer invalidUtf8(t.sec.pub, string("\xc0\x80", 2), 3, 1000, clock);
+    r.check(invalidUtf8.failed(), "invalid UTF-8 app fails at construction");
+    EpochSealer combined(t.sec.pub, string(65535, 'a'), 3, 1000, clock);
+    r.check(combined.failed(), "header too large for record AAD fails at construction");
+    TenantPublic badPin = t.sec.pub; badPin.tenantId.assign(70000, 'a');
+    EpochSealer invalidTenant(badPin, "app", 3, 1000, clock);
+    r.check(invalidTenant.failed(), "bad tenant name fails at construction");
+    EpochSealer zeroBudget(t.sec.pub, "app", 0, 1000, clock), zeroWindow(t.sec.pub, "app", 3, 0, clock);
+    r.check(zeroBudget.failed() && zeroWindow.failed(), "invalid epoch limits fail at construction");
+    badPin = t.sec.pub; badPin.kem.fill(0);
+    EpochSealer badSetup(badPin, "app", 3, 1000, clock);
+    r.check(!badSetup.seal(Kind::Log, 1, 0, pt) && badSetup.failed(), "failed HPKE setup is permanent");
+    r.check(!badSetup.seal(Kind::Log, 2, 0, pt), "HPKE failure refuses later seal");
+    EpochSealer filters(t.sec.pub, "app", 1, 1000, clock);
+    for (uint8_t k : array<uint8_t, 5>{0, 9, 10, 11, 255})
+        r.check(!filters.seal((Kind)k, 1, 0, pt) && !filters.failed(), "invalid kind takes no first epoch");
+    auto f = filters.seal(Kind::Log, 2, 0, pt);
+    r.check(f && f->keyRecord, "valid first epoch after invalid kinds");
+    for (uint8_t k : array<uint8_t, 5>{0, 9, 10, 11, 255})
+        r.check(!filters.seal((Kind)k, 100, 0, pt) && !filters.failed(), "invalid kind takes no seq");
+    auto g = filters.seal(Kind::Log, 3, 0, pt);
+    r.check(g && f && g->ek == f->ek && !g->keyRecord, "invalid kinds did not advance state");
+    EpochSealer exhausted(t.sec.pub, "app", 10, 1000, clock);
+    auto previous = exhausted.seal(Kind::Log, 1, 0, pt);
+    r.check(previous.has_value(), "epoch before failed encryption");
+    r.check(!exhausted.seal(Kind::Log, UINT64_MAX, 0, pt) && !exhausted.failed(), "max seq encryption fails");
+    auto next = exhausted.seal(Kind::Log, 2, 0, pt);
+    r.check(next && next->keyRecord && previous && next->ek != previous->ek, "failed encryption used seq and forces new epoch");
+    EpochSealer firstFailure(t.sec.pub, "app", 10, 1000, clock);
+    r.check(!firstFailure.seal(Kind::Log, UINT64_MAX, 0, pt), "first encryption can fail");
+    next = firstFailure.seal(Kind::Log, 1, 0, pt);
+    r.check(next && next->keyRecord && keyFor(*next), "failure never strands a key record");
+    EpochSealer independent(t.sec.pub, "app", 3, 1000);
+    auto separate = independent.seal(Kind::Log, 1, 0, pt);
+    r.check(separate && separate->ek != first->ek, "two sealers have different epochs");
+
+    for (bool ordered : {true, false}) {
+        EpochSealer concurrent(t.sec.pub, "app", 200, 1000, clock);
+        mutex spool, results;
+        atomic<uint64_t> seq{0};
+        struct Record { uint64_t seq; Bytes pt; EpochSealer::Sealed sealed; };
+        vector<Record> records;
+        vector<thread> workers;
+        atomic<int> failures{0};
+        for (int i = 0; i < 4; i++) workers.emplace_back([&] {
+            for (int j = 0; j < 16; j++) {
+                unique_lock<mutex> outer(spool, defer_lock);
+                if (ordered) outer.lock();
+                uint64_t n = ++seq;
+                if (!ordered) this_thread::yield();
+                auto rec = concurrent.seal((Kind)(1 + n % 8), n, 123, pt);
+                if (!rec) { failures++; continue; }
+                lock_guard<mutex> lk(results);
+                records.push_back({n, pt, std::move(*rec)});
+            }
+        });
+        for (auto& worker : workers) worker.join();
+        if (!ordered) {
+            for (int round = 0; round < 16; round++) {
+                uint64_t n = ++seq;
+                array<Bytes, 2> pts{B("left " + to_string(n)), B("right " + to_string(n))};
+                array<optional<EpochSealer::Sealed>, 2> pair;
+                atomic<int> ready{0};
+                workers.clear();
+                for (int i = 0; i < 2; i++) workers.emplace_back([&, i] {
+                    ready++;
+                    while (ready != 2) this_thread::yield();
+                    pair[i] = concurrent.seal((Kind)(1 + n % 8), n, 123, pts[i]);
+                });
+                for (auto& worker : workers) worker.join();
+                r.check(pair[0] && pair[1] && pair[0]->ek != pair[1]->ek,
+                        "concurrent same seq uses different epochs");
+                for (int i = 0; i < 2; i++) {
+                    if (!pair[i]) { failures++; continue; }
+                    records.push_back({n, pts[i], std::move(*pair[i])});
+                }
+            }
+        }
+        r.check(failures == 0 && records.size() == (ordered ? 64 : 96), "concurrent seals complete");
+        map<EpochId, Secret32> keys;
+        set<pair<EpochId, uint64_t>> used;
+        bool allKeysOpened = true;
+        for (auto& rec : records) {
+            if (rec.sealed.keyRecord) {
+                auto k = keyFor(rec.sealed);
+                if (!k) allKeysOpened = false;
+                if (k) keys.emplace(rec.sealed.ek, *k);
+            }
+            r.check(used.emplace(rec.sealed.ek, rec.seq).second, "unique concurrent (ek, seq)");
+        }
+        r.check(allKeysOpened && !keys.empty(), "concurrent key records open");
+        r.check(!ordered || keys.size() == 1, "outer spool mutex gives one epoch");
+        for (auto& rec : records) {
+            auto it = keys.find(rec.sealed.ek);
+            r.check(it != keys.end() && openRecord(rec.sealed, it->second, (Kind)(1 + rec.seq % 8), rec.seq, 123) == optional<Bytes>(rec.pt),
+                    "concurrent record opens by ek");
+        }
+    }
+}
+
 // Bytes signed by hand, as only the holder of the tenant's signing key could:
 // what the signing functions refuse to make, the verifying ones must refuse
 // too.
@@ -706,6 +1341,296 @@ Bytes rawRotation(const TenantKeys& t, const string& tenantId, const Bytes& from
     return signedBytes(t, "anchorbolt/rotate/v1", b);
 }
 
+Holder holder(uint64_t gen) {
+    Holder h;
+    h.generation = gen;
+    h.maxGenerationStep = 1000;
+    return h;
+}
+
+Bytes rawOff(const TenantKeys& t, const Off& o, const char* tag = kOffTag) {
+    Bytes b{o.ver};
+    addBe(b, o.sigId, 2);
+    addStr(b, o.tenantId);
+    b.insert(b.end(), o.fromHash.begin(), o.fromHash.end());
+    addBe(b, o.generation, 8);
+    b.push_back(o.mode);
+    addBe(b, (uint64_t)o.timeMs, 8);
+    addBe(b, (uint64_t)o.expiresMs, 8);
+    return signedBytes(t, tag, b);
+}
+
+Bytes rawRotationFields(const TenantKeys& t, const Rotation& o, const char* tag = kRotateTag) {
+    Bytes b{o.ver};
+    addBe(b, o.sigId, 2);
+    addStr(b, o.tenantId);
+    b.insert(b.end(), o.fromHash.begin(), o.fromHash.end());
+    addBe(b, o.generation, 8);
+    addKeys(b, o.newKem, o.newSig);
+    addBe(b, (uint64_t)o.timeMs, 8);
+    return signedBytes(t, tag, b);
+}
+
+struct StatementCase {
+    string what, kind;
+    Bytes bytes;
+    Holder h;
+    bool accept = false;
+};
+
+vector<StatementCase> rotationCases(const TenantKeys& t, const TenantKeys& next, const Off& off,
+                                    const Rotation& rot) {
+    vector<StatementCase> cases;
+    Holder h = holder(1);
+    h.nowMs = off.timeMs + 1000;
+    Holder known;
+    auto add = [&](const string& what, const char* kind, const Bytes& bytes, const Holder& state, bool accept = false) {
+        cases.push_back(StatementCase{what, kind, bytes, state, accept});
+    };
+    add("off is not rotation", "rotation", rawOff(t, off), h);
+    add("rotation signed with off tag", "rotation", rawRotationFields(t, rot, kOffTag), h);
+    const Bytes rotation = rawRotationFields(t, rot);
+    add("fresh rotation", "rotation", rotation, h, true);
+    known = h; known.maxGenerationStep = rot.generation - h.generation;
+    add("rotation step exactly at limit", "rotation", rotation, known, true);
+    known.maxGenerationStep--;
+    add("rotation step too large", "rotation", rotation, known);
+    known = h; known.maxGenerationStep = 0;
+    add("rotation zero maximum step", "rotation", rotation, known);
+    known = h; known.generation = rot.generation;
+    add("rotation generation equal", "rotation", rotation, known);
+    known.generation++;
+    add("rotation generation below", "rotation", rotation, known);
+    known = h;
+    known.seenKeys = {*tenantKeyHash(t.sec.pub), *tenantKeyHash(next.sec.pub)};
+    add("rotation to seen keys", "rotation", rotation, known);
+    Rotation rr = rot;
+    rr.newSig = t.sec.pub.sig;
+    TenantPublic kemOnly{rot.tenantId, rr.newKem, rr.newSig};
+    known.seenKeys = {*tenantKeyHash(t.sec.pub), *tenantKeyHash(kemOnly)};
+    add("KEM-only rotation to seen keys", "rotation", rawRotationFields(t, rr), known);
+    add("old KEM half with different signature key", "rotation", rotation, known, true);
+    rr = rot; rr.newKem = t.sec.pub.kem; rr.newSig = t.sec.pub.sig;
+    add("rotation to current keys", "rotation", rawRotationFields(t, rr), h);
+    rr = rot; rr.tenantId += "-other";
+    add("rotation another tenant with matching from_hash", "rotation", rawRotationFields(t, rr), h);
+    rr = rot; rr.generation = 0;
+    known = h; known.generation = UINT64_MAX;
+    add("rotation generation must not wrap", "rotation", rawRotationFields(t, rr), known);
+    rr = rot; rr.ver = 2;
+    add("rotation version 2", "rotation", rawRotationFields(t, rr), h);
+    rr = rot; rr.sigId = 0x0028;
+    add("rotation another signature suite", "rotation", rawRotationFields(t, rr), h);
+    return cases;
+}
+
+// Shared by the tests and browser vectors, including independently signed
+// invalid fields: a refusal must not just be a broken signature.
+vector<StatementCase> statementCases(const TenantKeys& t, const TenantKeys& next, const Off& off,
+                                     const Rotation& rot, bool fullSweeps = true) {
+    vector<StatementCase> cases;
+    Holder h = holder(1);
+    h.nowMs = off.timeMs + 1000;
+    auto add = [&](const string& what, const char* kind, const Bytes& bytes, const Holder& known, bool accept = false) {
+        cases.push_back(StatementCase{what, kind, bytes, known, accept});
+    };
+    auto offCase = [&](const string& what, const Off& o, const Holder& known, bool accept = false) {
+        add(what, "off", rawOff(t, o), known, accept);
+    };
+    offCase("fresh", off, h, true);
+    Off o = off;
+    o.expiresMs = o.timeMs + kOffMaxLifetimeMs;
+    offCase("exactly 30 days", o, h, true);
+    Holder known = h;
+    known.nowMs = off.timeMs - kOffMaxAheadMs;
+    offCase("exactly 24 hours ahead", off, known, true);
+    known.nowMs--;
+    offCase("24 hours plus 1 ms ahead", off, known);
+    for (uint8_t mode : {uint8_t{1}, uint8_t{255}}) {
+        o = off; o.mode = mode;
+        offCase("mode " + to_string(mode), o, h);
+    }
+    known = h; known.nowMs = off.expiresMs;
+    offCase("now equals expiry", off, known);
+    known.nowMs++;
+    offCase("now past expiry", off, known);
+    o = off; o.expiresMs = o.timeMs + kOffMaxLifetimeMs + 1;
+    offCase("30 days plus 1 ms", o, h);
+    for (int64_t time : {int64_t{0}, int64_t{-1}, INT64_MIN}) {
+        o = off; o.timeMs = time; o.expiresMs = 1000;
+        known = h; known.nowMs = 1;
+        offCase("nonpositive time " + to_string(time), o, known);
+    }
+    o = off; o.expiresMs = o.timeMs;
+    known = h; known.nowMs = o.timeMs - 1;
+    offCase("expiry equals signing time", o, known);
+    o.expiresMs--;
+    known.nowMs--;
+    offCase("expiry before signing time", o, known);
+    o = off; o.timeMs = 1; o.expiresMs = INT64_MAX;
+    known = h; known.nowMs = 2;
+    offCase("lifetime to INT64_MAX", o, known);
+    o.timeMs = INT64_MAX - 1;
+    known.nowMs = INT64_MIN;
+    offCase("ahead across both i64 ends", o, known);
+    known = h; known.nowMs = INT64_MAX;
+    offCase("now INT64_MAX", off, known);
+    o = off; o.expiresMs = INT64_MIN;
+    offCase("expiry INT64_MIN", o, h);
+    // A negative holder clock is valid when the signing time is close enough.
+    o = off; o.timeMs = 1; o.expiresMs = 1000;
+    known = h; known.nowMs = 1 - kOffMaxAheadMs;
+    offCase("valid with negative holder clock", o, known, true);
+    known.nowMs--;
+    offCase("negative holder clock too far behind", o, known);
+    for (size_t i = 0; i < off.fromHash.size(); i++) {
+        if (!fullSweeps && i != 0 && i != off.fromHash.size() - 1) continue;
+        o = off; o.fromHash[i] ^= 1;
+        offCase("from_hash byte " + to_string(i), o, h);
+    }
+    known = h; known.generation = off.generation;
+    offCase("generation equal", off, known);
+    known.generation++;
+    offCase("generation below", off, known);
+    o = off; o.generation = h.generation + h.maxGenerationStep + 1;
+    offCase("generation step too large", o, h);
+    o.generation--;
+    offCase("generation step exactly at limit", o, h, true);
+    known = h; known.maxGenerationStep = 0;
+    offCase("zero maximum step", off, known);
+    o = off; o.generation = 0;
+    known = h; known.generation = UINT64_MAX;
+    offCase("generation must not wrap", o, known);
+    o = off; o.tenantId += "-other";
+    offCase("another tenant", o, h);
+    add("another signing key", "off", rawOff(next, off), h);
+    o = off; o.ver = 2;
+    offCase("version 2", o, h);
+    o = off; o.sigId = 0x0028;
+    offCase("another signature suite", o, h);
+    for (const string& name : {string("a\xff" "b"), string("\xc0\xaf"), string("\xed\xa0\x80")}) {
+        o = off; o.tenantId = name;
+        offCase("invalid UTF-8 " + hex(B(name)), o, h);
+    }
+    const Bytes good = rawOff(t, off);
+    auto decoded = decodeOff(good);
+    o = off; o.generation++;
+    auto other = decodeOff(rawOff(t, o));
+    if (decoded && other) {
+        for (const auto& [what, sig] : brokenSigs(decoded->sig, other->sig)) {
+            Off bad = *decoded; bad.sig = sig;
+            add("signature " + what, "off", encodeOff(bad), h);
+        }
+    }
+    // Runtime tests sweep every byte and strict prefix; the file samples fields
+    // and boundaries to keep the browser vectors small.
+    const size_t fromHash = 5 + off.tenantId.size();
+    const size_t generation = fromHash + off.fromHash.size();
+    const size_t mode = generation + 8;
+    const size_t timeMs = mode + 1;
+    const size_t expiresMs = timeMs + 8;
+    const set<size_t> changedBytes{0, 1, 3, 5, fromHash, generation - 1,
+                                   generation, mode, timeMs, expiresMs,
+                                   good.size() - kSignatureLen, good.size() - 1};
+    const set<size_t> cuts{0, 1, good.size() / 2, good.size() - 1};
+    for (size_t i = 0; i < good.size(); i++) {
+        if (fullSweeps || changedBytes.count(i)) {
+            Bytes bad = good; bad[i] ^= 0x20;
+            add("changed byte " + to_string(i), "off", bad, h);
+        }
+        if (fullSweeps || cuts.count(i))
+            add("cut at byte " + to_string(i), "off", Bytes(good.begin(), good.begin() + i), h);
+    }
+    Bytes extra(good.begin(), good.end() - kSignatureLen);
+    extra.push_back(0);
+    add("trailing body byte", "off", signedBytes(t, kOffTag, extra), h);
+    add("off signed with rotation tag", "off", rawOff(t, off, kRotateTag), h);
+    add("rotation is not off", "off", rawRotationFields(t, rot), h);
+    auto rotations = rotationCases(t, next, off, rot);
+    cases.insert(cases.end(), rotations.begin(), rotations.end());
+    return cases;
+}
+
+void runOffTests(Results& r) {
+    auto s = userKeyGenerate();
+    auto keys = s ? tenantKeysFromUserKey(*s, "tenant-off") : nullopt;
+    r.check((bool)keys, "off test user key");
+    if (!keys) return;
+    const TenantKeys& t = *keys;
+    const TenantPublic& pub = t.sec.pub;
+    TenantKeys next = makeTenant(pub.tenantId);
+    Off o;
+    o.tenantId = pub.tenantId;
+    o.generation = 2;
+    o.timeMs = 1766300003000LL;
+    o.expiresMs = o.timeMs + 60000;
+    o.fromHash = *tenantKeyHash(pub);
+    Rotation rot;
+    rot.tenantId = pub.tenantId;
+    rot.fromHash = o.fromHash;
+    rot.generation = 2;
+    rot.newKem = next.sec.pub.kem;
+    rot.newSig = next.sec.pub.sig;
+    rot.timeMs = o.timeMs;
+    const Bytes bytes = signOff(o, pub, t.sign);
+    auto decoded = decodeOff(bytes);
+    r.check(decoded && encodeOff(*decoded) == bytes, "off round trip");
+    r.check(bytes.size() == 2546 + o.tenantId.size(), "off size 2546 + n");
+    Bytes raw = rawOff(t, o);
+    r.check(decoded && raw.size() == bytes.size() &&
+                equal(raw.begin(), raw.end() - kSignatureLen, bytes.begin()), "off independent body matches encoder");
+    // Compare the independent body and the complete tagged signature input.
+    Bytes input = B(kOffTag);
+    input.insert(input.end(), raw.begin(), raw.end() - kSignatureLen);
+    r.check(decoded && offSigInput(*decoded) == input, "off layout byte by byte and tag");
+    for (const auto& c : statementCases(t, next, o, rot)) {
+        if (c.kind == "off") r.check((bool)verifyOff(c.bytes, pub, c.h) == c.accept, "off: " + c.what);
+    }
+    r.check(!decodeRotation(bytes), "off bytes do not decode as rotation");
+    r.check(!decodeOff(signRotation(rot, pub, t.sign)), "rotation bytes do not decode as off");
+    Bytes trailing = bytes; trailing.push_back(0);
+    r.check(!decodeOff(trailing), "off trailing byte refused");
+    Off x = o; x.fromHash.fill(0);
+    auto fromSet = decodeOff(signOff(x, pub, t.sign));
+    r.check(fromSet && fromSet->fromHash == o.fromHash, "signOff sets from_hash from current keys");
+    x = o; x.generation = 0;
+    r.check(signOff(x, pub, t.sign).empty(), "signOff refuses generation zero");
+    x = o; x.mode = 1;
+    r.check(signOff(x, pub, t.sign).empty(), "signOff refuses mode 1");
+    x = o; x.timeMs = 0; x.expiresMs = 1000;
+    r.check(signOff(x, pub, t.sign).empty(), "signOff refuses time zero");
+    x.timeMs = -1;
+    r.check(signOff(x, pub, t.sign).empty(), "signOff refuses negative time");
+    x = o; x.expiresMs = x.timeMs;
+    r.check(signOff(x, pub, t.sign).empty(), "signOff refuses equal expiry");
+    x.expiresMs--;
+    r.check(signOff(x, pub, t.sign).empty(), "signOff refuses earlier expiry");
+    x = o; x.expiresMs = x.timeMs + kOffMaxLifetimeMs + 1;
+    r.check(signOff(x, pub, t.sign).empty(), "signOff refuses long lifetime");
+    x.expiresMs--;
+    r.check(!signOff(x, pub, t.sign).empty(), "signOff accepts exactly 30 days");
+    x = o; x.tenantId += "-other";
+    r.check(signOff(x, pub, t.sign).empty(), "signOff refuses another statement tenant");
+    TenantPublic otherPub = pub; otherPub.tenantId = x.tenantId;
+    r.check(signOff(o, otherPub, t.sign).empty(), "signOff refuses another public key tenant");
+    TenantSigningKey otherSign = t.sign; otherSign.tenantId = x.tenantId;
+    r.check(signOff(o, pub, otherSign).empty(), "signOff refuses another signing key tenant");
+    r.check(signOff(x, otherPub, t.sign).empty(), "signOff requires public and signing key tenants to agree");
+    r.check(signOff(o, pub, next.sign).empty(), "signOff refuses another signing key");
+    x = o; x.tenantId = string("\xff");
+    otherPub.tenantId = otherSign.tenantId = x.tenantId;
+    r.check(signOff(x, otherPub, otherSign).empty() && encodeOff(x).empty() && offSigInput(x).empty(),
+            "off invalid name cannot be written");
+    r.check(!decodeOff(rawOff(t, x)), "off decoder refuses invalid UTF-8");
+    auto sign = signingKeyFromUserKey(*s, pub.tenantId);
+    auto derived = userKeyPublic(*s, pub.tenantId);
+    r.check(sign && derived && sign->key.pk == derived->sig, "user signing public key matches userKeyPublic");
+    Holder h = holder(1); h.nowMs = o.timeMs + 1000;
+    r.check(sign && verifyRotation(signRotation(rot, pub, *sign), pub, h), "user signing key signs rotation");
+    r.check(sign && verifyOff(signOff(o, pub, *sign), pub, h), "user signing key signs off");
+    r.check(!signingKeyFromUserKey(*s, ""), "user signing key refuses empty tenant");
+}
+
 // Rotations: which names, which bytes, which keys.
 void runStatementTests(Results& r) {
     TenantKeys t = makeTenant("tenant-a"), next = makeTenant("tenant-a");
@@ -715,8 +1640,24 @@ void runStatementTests(Results& r) {
     if (!h) return;
     const Bytes from(h->begin(), h->end());
 
+    Off off;
+    off.tenantId = tp.tenantId;
+    off.fromHash = *h;
+    off.generation = 2;
+    off.timeMs = 1766300003000LL;
+    off.expiresMs = off.timeMs + 60000;
+    Rotation rotation;
+    rotation.tenantId = tp.tenantId;
+    rotation.fromHash = *h;
+    rotation.generation = 2;
+    rotation.timeMs = off.timeMs;
+    rotation.newKem = next.sec.pub.kem;
+    rotation.newSig = next.sec.pub.sig;
+    for (const auto& c : rotationCases(t, next, off, rotation))
+        r.check((bool)verifyRotation(c.bytes, tp, c.h) == c.accept, "rotation: " + c.what);
+
     // Statements made here byte by byte are what the core makes.
-    r.check((bool)verifyRotation(rawRotation(t, "tenant-a", from, next.sec.pub.kem, next.sec.pub.sig), tp, 1),
+    r.check((bool)verifyRotation(rawRotation(t, "tenant-a", from, next.sec.pub.kem, next.sec.pub.sig), tp, holder(1)),
             "statements built by hand verify");
 
     // Names: well-formed UTF-8 or refused, when written and when read.
@@ -756,7 +1697,7 @@ void runStatementTests(Results& r) {
         TenantPublic bt = tp;
         bt.tenantId = bom + "tenant-a";
         Bytes s = rawRotation(t, "tenant-a", from, next.sec.pub.kem, next.sec.pub.sig);
-        r.check(decodeRotation(insert(s, 3)) && !verifyRotation(insert(s, 3), tp, 1) && !verifyRotation(insert(s, 3), bt, 1),
+        r.check(decodeRotation(insert(s, 3)) && !verifyRotation(insert(s, 3), tp, holder(1)) && !verifyRotation(insert(s, 3), bt, holder(1)),
                 "a rotation with EF BB BF put before the tenant id is refused");
     }
 
@@ -768,7 +1709,7 @@ void runStatementTests(Results& r) {
             const Bytes pt = H(p);
             SigPublic bs = next.sec.pub.sig;
             copy(pt.begin(), pt.end(), bs.end() - 32);
-            if (verifyRotation(rawRotation(t, "tenant-a", from, next.sec.pub.kem, bs), tp, 1)) rotations++;
+            if (verifyRotation(rawRotation(t, "tenant-a", from, next.sec.pub.kem, bs), tp, holder(1))) rotations++;
             TenantPublic bt = tp;
             copy(pt.begin(), pt.end(), bt.sig.end() - 32);
             if (pairingCodeMatches(bt, pairingCode(bt))) codes++;
@@ -788,30 +1729,30 @@ void runStatementTests(Results& r) {
         rot.timeMs = 1766300000000LL;
         Bytes st = signRotation(rot, t.sec.pub, t.sign);
         const TenantPublic& tp = t.sec.pub;
-        auto v = verifyRotation(st, tp, 1);
+        auto v = verifyRotation(st, tp, holder(1));
         r.check(v && v->generation == 2 && v->newKem == rot.newKem && v->newSig == rot.newSig, "rotation verifies");
-        r.check(!verifyRotation(st, tp, 2), "rotation at the current generation refused");
-        r.check(!verifyRotation(st, tp, 5), "rotation below the current generation refused");
+        r.check(!verifyRotation(st, tp, holder(2)), "rotation at the current generation refused");
+        r.check(!verifyRotation(st, tp, holder(5)), "rotation below the current generation refused");
         {
             // A key signs only for the tenant keys it belongs to. Signed by
             // hand all the same, the statement is refused.
             r.check(signRotation(rot, tp, next.sign).empty(), "the new key signs no rotation from the current one");
             Rotation x = *decodeRotation(st);
             sigSign(next.sign.key, rotationSigInput(x), x.sig);
-            r.check(!verifyRotation(encodeRotation(x), tp, 1), "rotation signed by the new key (not the current one) refused");
+            r.check(!verifyRotation(encodeRotation(x), tp, holder(1)), "rotation signed by the new key (not the current one) refused");
         }
         r.check(v && tenantKeyHash(tp) && v->fromHash == *tenantKeyHash(tp) &&
                     st.size() == 1 + 2 + 2 + 8 + 32 + 8 + 2564 + 8 + 2484,
                 "a rotation carries the full hash of the key it replaces");
         TenantPublic renamed = tp;
         renamed.tenantId = "tenant-b";
-        r.check(!verifyRotation(st, renamed, 1), "rotation for another tenant id refused");
+        r.check(!verifyRotation(st, renamed, holder(1)), "rotation for another tenant id refused");
         int pass = 0;
         for (size_t i = 0; i < st.size(); i++) {
             Bytes e = st;
             e[i] ^= 0x20;
-            if (verifyRotation(e, tp, 1)) pass++;
-            if (verifyRotation(Bytes(st.begin(), st.begin() + i), tp, 1)) pass++;
+            if (verifyRotation(e, tp, holder(1))) pass++;
+            if (verifyRotation(Bytes(st.begin(), st.begin() + i), tp, holder(1))) pass++;
         }
         r.check(pass == 0, "a rotation statement with any byte changed or cut fails");
         Rotation rot3 = rot;
@@ -819,10 +1760,10 @@ void runStatementTests(Results& r) {
         auto a = decodeRotation(st), b = decodeRotation(signRotation(rot3, t.sec.pub, t.sign));
         for (auto& [name, sg] : brokenSigs(a->sig, b->sig)) {
             a->sig = sg;
-            r.check(!verifyRotation(encodeRotation(*a), tp, 1), "rotation: " + name + " fails");
+            r.check(!verifyRotation(encodeRotation(*a), tp, holder(1)), "rotation: " + name + " fails");
         }
         fill_n(rot.newKem.end() - 32, 32, (uint8_t)0);
-        r.check(!verifyRotation(signRotation(rot, t.sec.pub, t.sign), tp, 1), "rotation to a low-order X25519 key refused");
+        r.check(!verifyRotation(signRotation(rot, t.sec.pub, t.sign), tp, holder(1)), "rotation to a low-order X25519 key refused");
     }
 
     // The decryption key replaced twice, K1 -> K2 -> K3, the signing key kept.
@@ -844,14 +1785,14 @@ void runStatementTests(Results& r) {
             return signRotation(x, from, t.sign);
         };
         Bytes s12 = step(p1, p2, 2), s23 = step(p2, p3, 3);
-        r.check(verifyRotation(s12, p1, 1) && verifyRotation(s12, p1, 0) && verifyRotation(s23, p2, 2) && verifyRotation(s23, p2, 0),
+        r.check(verifyRotation(s12, p1, holder(1)) && verifyRotation(s12, p1, holder(0)) && verifyRotation(s23, p2, holder(2)) && verifyRotation(s23, p2, holder(0)),
                 "decryption-key-only rotations verify in turn");
         // The replay: the K1 -> K2 statement shown to a holder of K3 that
         // does not know its generation. Its signature is good.
         r.check(sigVerify(p3.sig, rotationSigInput(*decodeRotation(s12)), decodeRotation(s12)->sig) &&
-                    !verifyRotation(s12, p3, 0) && !verifyRotation(s12, p3, 1),
+                    !verifyRotation(s12, p3, holder(0)) && !verifyRotation(s12, p3, holder(1)),
                 "an old rotation is not replayed to the holder of a later key");
-        r.check(!verifyRotation(s23, p1, 0) && !verifyRotation(s23, p3, 0), "a rotation from another key refused");
+        r.check(!verifyRotation(s23, p1, holder(0)) && !verifyRotation(s23, p3, holder(0)), "a rotation from another key refused");
     }
 
     // Rotations.
@@ -888,7 +1829,7 @@ void runStatementTests(Results& r) {
         for (size_t i = 0; i < 32; i++) {
             Bytes f = from;
             f[i] ^= 1;
-            if (verifyRotation(rawRotation(t, "tenant-a", f, rot.newKem, rot.newSig), tp, 1)) pass++;
+            if (verifyRotation(rawRotation(t, "tenant-a", f, rot.newKem, rot.newSig), tp, holder(1))) pass++;
         }
         r.check(pass == 0, "a signed rotation with any byte of from_hash changed is refused (" + to_string(pass) + " of 32 passed)");
     }
@@ -1127,6 +2068,176 @@ Secret32 fixedSecret(const string& label) {
     return S(shaOf(in));
 }
 
+bool makeUserKeyVectors(Json& out) {
+    out = Json{{"derive", Json::array()}, {"accepted", Json::array()}, {"refused", Json::array()}};
+    string longId = "t-0123456789abcdefghijklmnopqrstuvwxyz-0123456789abcdefghijklmnop";
+    longId.resize(64, 'a');
+    for (int i = 1; i <= 3; i++) {
+        Secret32 s = fixedSecret("user key " + to_string(i));
+        for (const string& id : {string("tenant-vectors"), longId}) {
+            auto seeds = userKeySeeds(s, id);
+            auto pub = userKeyPublic(s, id);
+            if (!seeds || !pub) return false;
+            out["derive"].push_back(Json{{"s", b64(s.b)}, {"tenantId", id}, {"text", userKeyText(s)},
+                                         {"kemSeed", b64(seeds->kem.b)}, {"mldsaSeed", b64(seeds->mldsa.b)},
+                                         {"ed25519Seed", b64(seeds->ed.b)}, {"keysSha256", b64(shaOf(encodeKeys(*pub)))},
+                                         {"keyId", b64(keyId(*pub))}, {"pairingCode", pairingCode(*pub)}});
+        }
+    }
+    Secret32 s = fixedSecret("user key 1");
+    string text = userKeyText(s);
+    if (text.size() != 77) { wipeText(text); return false; }
+    auto accepted = userKeyAccepted(text), refused = userKeyRefused(text);
+    for (auto& variant : accepted) {
+        out["accepted"].push_back(Json{{"text", variant.second}, {"s", b64(s.b)}});
+        wipeText(variant.second);
+    }
+    for (auto& [what, variant] : refused) {
+        out["refused"].push_back(Json{{"what", what}, {"text", variant}});
+        wipeText(variant);
+    }
+    wipeText(text);
+    return true;
+}
+
+void runUserKeyVectors(Results& r, const Json& file) {
+    const Json vectors = file.value("userKey", Json::object());
+    const Json derive = vectors.value("derive", Json::array());
+    r.check(derive.size() == 6, "user key vectors: six derivations");
+    for (auto& v : derive) {
+        Bytes raw = unb64(v.value("s", Json()));
+        Secret32 s;
+        bool valid = fill(s.b, raw);
+        wipe(raw);
+        string text = v.value("text", ""), id = v.value("tenantId", "");
+        auto decoded = userKeyFromText(text);
+        wipeText(text);
+        r.check(valid && decoded && decoded->b == s.b, "user key vectors: text decodes to s");
+        auto seeds = valid ? userKeySeeds(s, id) : nullopt;
+        auto pub = valid ? userKeyPublic(s, id) : nullopt;
+        auto matches = [](const Secret32& seed, const Json& encoded) {
+            Bytes expected = unb64(encoded);
+            bool ok = expected.size() == 32 && ctEqual(seed.data(), expected.data(), 32);
+            wipe(expected);
+            return ok;
+        };
+        r.check(seeds && matches(seeds->kem, v.value("kemSeed", Json())), "user key vectors: KEM seed");
+        r.check(seeds && matches(seeds->mldsa, v.value("mldsaSeed", Json())), "user key vectors: ML-DSA seed");
+        r.check(seeds && matches(seeds->ed, v.value("ed25519Seed", Json())), "user key vectors: Ed25519 seed");
+        r.check(pub && shaOf(encodeKeys(*pub)) == unb64(v.value("keysSha256", Json())), "user key vectors: keys hash");
+        r.check(pub && keyId(*pub) == unb64(v.value("keyId", Json())), "user key vectors: key id");
+        r.check(pub && pairingCode(*pub) == v.value("pairingCode", ""), "user key vectors: pairing code");
+    }
+    for (auto& v : vectors.value("accepted", Json::array())) {
+        string text = v.value("text", "");
+        auto s = userKeyFromText(text);
+        wipeText(text);
+        Bytes expected = unb64(v.value("s", Json()));
+        r.check(s && expected.size() == 32 && ctEqual(s->data(), expected.data(), 32), "user key vectors: accepted text");
+        wipe(expected);
+    }
+    for (auto& v : vectors.value("refused", Json::array())) {
+        string text = v.value("text", "");
+        r.check(!userKeyFromText(text), "user key vectors: refuses " + v.value("what", ""));
+        wipeText(text);
+    }
+}
+
+Bytes vectorEseed(const string& label) {
+    Bytes eseed = B(fixedSecret(label + " ml-kem")), x = B(fixedSecret(label + " x25519"));
+    eseed.insert(eseed.end(), x.begin(), x.end());
+    wipe(x);
+    return eseed;
+}
+
+bool makeStatementVectors(Json& out) {
+    const Secret32 s = fixedSecret("statement user key");
+    auto t = tenantKeysFromUserKey(s, "tenant-vectors");
+    auto next = tenantKeysFromUserKey(fixedSecret("statement next user key"), "tenant-vectors");
+    if (!t || !next) return false;
+    Off off;
+    off.tenantId = t->sec.pub.tenantId;
+    off.fromHash = *tenantKeyHash(t->sec.pub);
+    off.generation = 2;
+    off.timeMs = 1766300003000LL;
+    off.expiresMs = off.timeMs + 60000;
+    Rotation rot;
+    rot.tenantId = off.tenantId;
+    rot.fromHash = off.fromHash;
+    rot.generation = 2;
+    rot.timeMs = off.timeMs;
+    rot.newKem = next->sec.pub.kem;
+    rot.newSig = next->sec.pub.sig;
+    out = Json{{"s", b64(s.b)}, {"tenantId", off.tenantId}, {"sig", b64(t->sec.pub.sig)},
+               {"kem", b64(t->sec.pub.kem)}, {"nowMs", off.timeMs + 1000},
+               {"holderGeneration", 1}, {"maxGenerationStep", 1000},
+               {"rotation", Json{{"generation", rot.generation}, {"timeMs", rot.timeMs},
+                                 {"newKem", b64(rot.newKem)}, {"newSig", b64(rot.newSig)},
+                                 {"bytes", b64(signRotation(rot, t->sec.pub, t->sign))}}},
+               {"off", Json{{"generation", off.generation}, {"timeMs", off.timeMs},
+                            {"expiresMs", off.expiresMs}, {"bytes", b64(signOff(off, t->sec.pub, t->sign))}}},
+               {"cases", Json::array()}};
+    for (const auto& c : statementCases(*t, *next, off, rot, false)) {
+        Json v{{"what", c.what}, {"kind", c.kind}, {"bytes", b64(c.bytes)}, {"nowMs", c.h.nowMs},
+               {"holderGeneration", c.h.generation}, {"maxGenerationStep", c.h.maxGenerationStep}, {"accept", c.accept}};
+        if (c.kind == "rotation") {
+            v["seenKeys"] = Json::array();
+            for (const auto& hash : c.h.seenKeys) v["seenKeys"].push_back(b64(hash));
+        }
+        out["cases"].push_back(v);
+    }
+    return !unb64(out["off"]["bytes"]).empty() && !unb64(out["rotation"]["bytes"]).empty();
+}
+
+Holder vectorHolder(const Json& v) {
+    Holder h;
+    h.generation = v.value("holderGeneration", uint64_t{0});
+    h.maxGenerationStep = v.value("maxGenerationStep", uint64_t{0});
+    h.nowMs = v.value("nowMs", int64_t{0});
+    for (const auto& seen : v.value("seenKeys", Json::array())) {
+        Key32 hash{};
+        if (!fill(hash, unb64(seen))) throw runtime_error("invalid statement vector seenKeys hash");
+        h.seenKeys.push_back(hash);
+    }
+    return h;
+}
+
+void runStatementVectors(Results& r, const Json& own, const Json& file) {
+    Json a = own, b = file;
+    // Only signatures are random. Keep lengths too, including strict prefixes.
+    auto unsignedBytes = [](Json& v) {
+        Bytes bytes = unb64(v.at("bytes"));
+        const size_t size = bytes.size();
+        bytes.resize(size > kSignatureLen ? size - kSignatureLen : 0);
+        v["bytes"] = Json{{"size", size}, {"body", b64(bytes)}};
+    };
+    for (const char* kind : {"rotation", "off"}) {
+        unsignedBytes(a.at(kind));
+        unsignedBytes(b.at(kind));
+    }
+    for (auto& v : a.at("cases")) unsignedBytes(v);
+    for (auto& v : b.at("cases")) unsignedBytes(v);
+    r.check(a == b, "statement vectors: all fields and received bodies match");
+    auto pub = tenantFromJson(file);
+    Secret32 s;
+    const bool haveSecret = fill(s.b, unb64(file.at("s")));
+    auto derived = haveSecret ? userKeyPublic(s, file.value("tenantId", "")) : nullopt;
+    r.check(pub && derived && pub->sig == derived->sig && pub->kem == derived->kem,
+            "statement vectors: user key derives both public keys");
+    if (!pub) return;
+    const Holder h = vectorHolder(file);
+    r.check((bool)verifyRotation(unb64(file.at("rotation").at("bytes")), *pub, h), "statement vectors: rotation verifies");
+    r.check((bool)verifyOff(unb64(file.at("off").at("bytes")), *pub, h), "statement vectors: off verifies");
+    for (const auto& v : file.at("cases")) {
+        const Bytes bytes = unb64(v.at("bytes"));
+        const Holder known = vectorHolder(v);
+        const string kind = v.at("kind").get<string>();
+        const bool accepted = kind == "off" ? (bool)verifyOff(bytes, *pub, known) :
+                              kind == "rotation" && (bool)verifyRotation(bytes, *pub, known);
+        r.check(accepted == v.at("accept").get<bool>(), "statement vectors: " + kind + ": " + v.value("what", ""));
+    }
+}
+
 bool makeSuiteVectors(Json& out) {
     TenantKeys t;
     auto tk = kemFromSeed(fixedSecret("tenant kem"));
@@ -1139,7 +2250,10 @@ bool makeSuiteVectors(Json& out) {
     t.sign = TenantSigningKey{"tenant-vectors", *ts};
 
     out["about"] = "Vectors of the whole AnchorBolt E2E suite, written by `anchorbolt e2e-selftest make-vectors`. "
-                   "The keys are fixed test keys. Bytes are base64url.";
+                   "The keys are fixed test keys. Bytes are base64url; seq is decimal text. "
+                   "Envelope plaintext byte i is (i * 7 + 3) mod 256, including the 100000-byte log. "
+                   "Key record i uses eseed = SHA256('anchorbolt test vector: key record i ml-kem') | "
+                   "SHA256('anchorbolt test vector: key record i x25519'), with i = 0, 1.";
     out["suite"] = Json{{"kem", kKemMlkem768X25519}, {"kdf", kKdfHkdfSha256}, {"aead", kAeadAes256Gcm}, {"sig", kSigMldsa44Ed25519}};
     out["tenant"] = Json{{"tenantId", t.sec.pub.tenantId}, {"kem", b64(tk->pk)}, {"sig", b64(ts->pk)},
                          {"kemSeed", b64(B(tk->seed))}, {"mldsaSeed", b64(B(ts->mldsaSeed))},
@@ -1156,7 +2270,7 @@ bool makeSuiteVectors(Json& out) {
 
     Json messages = Json::array();
     uint64_t seq = 9007199254740993ULL;   // above 2^53
-    for (uint8_t k = 1; k <= 8; k++) {
+    for (uint8_t k : kKinds) {
         Meta m{t.sec.pub.tenantId, "app-vectors", (Kind)k, seq++, 1766300000000LL + k};
         string text = k == 1 ? "" : string("vector ") + kindName((Kind)k) + " / \xe8\xa8\x98\xe9\x8c\xb2";
         Bytes eseed = B(fixedSecret("eseed ml-kem " + to_string(k))), x = B(fixedSecret("eseed x25519 " + to_string(k)));
@@ -1186,12 +2300,50 @@ bool makeSuiteVectors(Json& out) {
                             {"header", b64(header)}, {"pt", b64(pt)}, {"ct", b64(*ct)}});
     }
     out["records"] = recs;
-    return true;
+    out["envelopes"] = Json::array();
+    for (uint8_t k : kKinds) {
+        for (size_t n : {size_t(0), size_t(5), size_t(100000)}) {
+            if (n == 100000 && k != 1) continue;
+            Meta m{t.sec.pub.tenantId, "app-vectors", (Kind)k, seq++, 1766300000000LL + k};
+            Bytes pt(n);
+            for (size_t i = 0; i < n; i++) pt[i] = (uint8_t)(i * 7 + 3);
+            Bytes eseed = vectorEseed("envelope " + to_string(k) + "/" + to_string(n));
+            Secret32 key;
+            Bytes envelope = sealEnvelope(t.sec.pub, m, pt, Export::ChunkKey, &key, &eseed);
+            if (envelope.empty()) return false;
+            out["envelopes"].push_back(Json{{"meta", metaJson(m)}, {"eseed", b64(eseed)},
+                                          {"pt", b64(pt)}, {"envelope", b64(envelope)}, {"chunkKey", b64(key.b)}});
+        }
+    }
+    out["keyRecords"] = Json::array();
+    out["epochRecords"] = Json::array();
+    for (int i = 0; i < 2; i++) {
+        EpochId ek{};
+        for (size_t j = 0; j < ek.size(); j++) ek[j] = (uint8_t)((size_t)i * 8 + j);
+        Meta m{t.sec.pub.tenantId, "app-vectors", Kind::Key, (uint64_t)(i + 1), 1766300000000LL + i};
+        Bytes eseed = vectorEseed("key record " + to_string(i));
+        Secret32 key;
+        Bytes envelope = sealEnvelope(t.sec.pub, m, B(ek), Export::ChunkKey, &key, &eseed);
+        if (envelope.empty()) return false;
+        out["keyRecords"].push_back(Json{{"meta", metaJson(m)}, {"ek", b64(ek)},
+                                       {"envelope", b64(envelope)}, {"dataKey", b64(key.b)}});
+        if (i != 0) continue;
+        for (uint8_t k = 1; k <= 8; k++) {
+            RecordHeader h{m.tenantId, m.appId, (Kind)k, k == 8 ? 9007199254740993ULL : (uint64_t)k,
+                           m.timeMs + k, ek};
+            Bytes pt = B("epoch record " + to_string(k));
+            auto ct = sealEpochRecord(key, h, pt);
+            if (!ct) return false;
+            out["epochRecords"].push_back(Json{{"header", headerJson(h)}, {"headerBytes", b64(recordHeader(h))},
+                                             {"pt", b64(pt)}, {"ct", b64(*ct)}});
+        }
+    }
+    return makeUserKeyVectors(out["userKey"]) && makeStatementVectors(out["statements"]);
 }
 
 void runSuiteVectors(Results& r, const Json& file) {
     int before = r.checks;
-    // Recompute the whole file; only the rotation signature may differ.
+    // Recompute the whole file; only statement signatures may differ.
     Json own;
     r.check(makeSuiteVectors(own), "suite vectors recomputed");
     auto cut = [](const Json& j) {
@@ -1199,14 +2351,16 @@ void runSuiteVectors(Results& r, const Json& file) {
         b.resize(b.size() > kSignatureLen ? b.size() - kSignatureLen : 0);
         return b;
     };
-    for (const char* k : {"suite", "tenant", "records", "hpke"}) r.check(own[k] == file.value(k, Json()), string("suite vectors: ") + k);
+    for (const char* k : {"suite", "tenant", "records", "hpke", "userKey", "envelopes", "keyRecords", "epochRecords"}) r.check(own[k] == file.value(k, Json()), string("suite vectors: ") + k);
+    runUserKeyVectors(r, file);
+    runStatementVectors(r, own.at("statements"), file.at("statements"));
     Json a = own["rotation"], b = file.value("rotation", Json::object());
     r.check(!cut(a["bytes"]).empty() && cut(a["bytes"]) == cut(b["bytes"]), "suite vectors: rotation bytes");
     a.erase("bytes");
     b.erase("bytes");
     r.check(a == b, "suite vectors: rotation");
     const Json messages = file.value("hpke", Json::array());
-    r.check(messages.size() == 8 && own["hpke"].size() == 8, "suite vectors: 8 HPKE messages");
+    r.check(messages.size() == 9 && own["hpke"].size() == 9, "suite vectors: 9 HPKE messages");
     // The file's rotation verifies and its HPKE messages open.
     const Json tj = file.value("tenant", Json::object());
     auto t = tenantFromJson(tj);
@@ -1220,7 +2374,7 @@ void runSuiteVectors(Results& r, const Json& file) {
     auto sig = seeds ? sigFromSeeds(mldsaSeed, edSeed) : nullopt;
     bool keys = kem && sig && kem->pk == t->kem && sig->pk == t->sig;
     r.check(keys, "suite vectors: tenant seeds match public keys");
-    r.check(verifyRotation(unb64(file["rotation"]["bytes"]), *t, 1) && !verifyRotation(unb64(file["rotation"]["bytes"]), *t, 2),
+    r.check(verifyRotation(unb64(file["rotation"]["bytes"]), *t, holder(1)) && !verifyRotation(unb64(file["rotation"]["bytes"]), *t, holder(2)),
             "suite vectors: rotation to generation 2");
     if (!keys) return;
     for (auto& e : messages) {
@@ -1235,6 +2389,31 @@ void runSuiteVectors(Results& r, const Json& file) {
         r.check(ready && ctx.exportSecret(B(exportLabel(Export::ChunkKey)), 32) == unb64(e["chunkKey"]) &&
                     ctx.exportSecret(B(exportLabel(Export::LiveKey)), 32) == unb64(e["liveKey"]),
                 "suite vectors: HPKE exported keys");
+    }
+    TenantSecret recipient{*t, seed};
+    r.check(file.at("envelopes").size() == 19, "suite vectors: 19 envelopes");
+    for (const auto& e : file.at("envelopes")) {
+        Secret32 key;
+        auto pt = openEnvelope(recipient, metaFrom(e.at("meta")), unb64(e.at("envelope")), Export::ChunkKey, &key);
+        r.check(pt && *pt == unb64(e.at("pt")), "suite vectors: envelope opens");
+        r.check(pt && B(key) == unb64(e.at("chunkKey")), "suite vectors: envelope chunk-key");
+    }
+    r.check(file.at("keyRecords").size() == 2, "suite vectors: two key records");
+    map<EpochId, Secret32> dataKeys;
+    for (const auto& e : file.at("keyRecords")) {
+        EpochId ek{};
+        bool valid = fill(ek, unb64(e.at("ek")));
+        auto key = valid ? openKeyRecord(recipient, metaFrom(e.at("meta")), unb64(e.at("envelope")), ek) : nullopt;
+        r.check(key && B(*key) == unb64(e.at("dataKey")), "suite vectors: key record opens");
+        if (key) dataKeys.emplace(ek, *key);
+    }
+    r.check(file.at("epochRecords").size() == 8, "suite vectors: eight epoch records");
+    for (const auto& e : file.at("epochRecords")) {
+        RecordHeader h = headerFrom(e.at("header"));
+        r.check(recordHeader(h) == unb64(e.at("headerBytes")), "suite vectors: record header bytes");
+        auto it = dataKeys.find(h.ek);
+        auto pt = it == dataKeys.end() ? nullopt : openEpochRecord(it->second, h, unb64(e.at("ct")));
+        r.check(pt && *pt == unb64(e.at("pt")), "suite vectors: epoch record opens");
     }
     cout << "suite vectors: " << (r.checks - before) << " checks" << endl;
 }
@@ -1291,108 +2470,140 @@ int runBench() {
 // ---------------------------------------------------------------------------
 // cross tests with the browser module (scripts/dev/e2e-smoke.sh)
 
-Json recordsJson(const Secret32& key, Kind kind, int n, const string& label) {
-    RecordSealer s(key, kind);
+Json recordsJson(const Secret32& key, const Meta& m, const EpochId& ek) {
     Json arr = Json::array();
-    for (int i = 0; i < n; i++) {
-        // A live-like header: step, width, crop (x, y, w, h).
-        Bytes header = H("02" "0780" "0010002001000100");
-        header.push_back((uint8_t)i);
-        Bytes pt = i == 2 ? randomPayload(70000) : B(label + " record " + to_string(i) + " / 記録");
-        Bytes ct;
-        auto c = s.seal(header, pt, ct);
-        if (!c) break;
-        arr.push_back(Json{{"counter", *c}, {"header", b64(header)}, {"ct", b64(ct)}, {"pt", b64(pt)}});
+    for (uint8_t i = 0; i < 4; i++) {
+        RecordHeader h{m.tenantId, m.appId, (Kind)(i + 1), m.seq + i, m.timeMs + i, ek};
+        Bytes pt = i == 2 ? randomPayload(70000) : B("chunk record " + to_string(i) + " / 記録");
+        auto ct = sealEpochRecord(key, h, pt);
+        if (!ct) break;
+        arr.push_back(Json{{"header", headerJson(h)}, {"ct", b64(*ct)}, {"pt", b64(pt)}});
     }
     return arr;
 }
 
-// Cross JSON: tenant.json is {tenantId, kem, sig, keyId, pairingCode}.
-// cross-seal writes {keyId, pairingCode, hpke, chunk, live, cppTenant,
-// rotationByCpp}; cppTenant has the same public fields as tenant.json.
-// hpke has 32 {meta, enc, ct, pt} entries (kinds 1..8, four plaintexts each).
-// chunk and live each have {meta, enc, ct, pt, records}, with four records
-// under the context's exported chunk-key or live-key. Bytes are base64url.
-// state.json is {cppTenant: {tenantId, kem, sig, kemSeed, mldsaSeed, ed25519Seed}}.
-// cross-open reads {hpke, chunk, live, rotation} from the browser: the same
-// message/record fields, encrypted to cppTenant, and a rotation signed by
-// the browser's tenant. The scratch state contains only test keys.
+// Cross-test JSON holds random user keys; wipe its owned strings on every exit.
+void wipeJson(Json& j) {
+    if (j.is_string()) wipeText(j.get_ref<string&>());
+    else if (j.is_object() || j.is_array()) for (auto& value : j) wipeJson(value);
+}
+struct JsonWiper {
+    Json* j;
+    ~JsonWiper() { if (j) wipeJson(*j); }
+};
+
+optional<Secret32> userKeyFromJson(const Json& j) {
+    auto it = j.find("userKey");
+    if (it == j.end() || !it->is_string()) return nullopt;
+    return userKeyFromText(it->get_ref<const string&>());
+}
+
+// Cross JSON: tenant.json is {tenantId, kem, sig, keyId, pairingCode, userKey}.
+// userKey is its abk1- text; both ends derive and check the public keys.
+// cross-seal writes {keyId, pairingCode, hpke, chunk, cppTenant, rotationByCpp,
+// offByCpp, statementsNowMs}. Both statements use the user-key signing key;
+// statementsNowMs is the holder clock for both. Off is generation 8 with a
+// 30-day lifetime beginning at 1766300003000.
+// cppTenant has the same fields as tenant.json. hpke has 32 {meta, envelope,
+// pt} entries: four sizes for kinds 1..5, three for kinds 6..8 and 10.
+// chunk is a key record {meta, ek, envelope, records}; its four epoch records
+// are {header, ct, pt}. Header is {tenantId, appId, kind, seq, atMs, ek}.
+// Bytes are base64url; all seqs are decimal strings (also above 2^53).
+// state.json is {cppTenant: {tenantId, kem, sig, userKey}} (no seeds).
+// cross-open reads {hpke, chunk, rotation, off, statementsNowMs} from the browser:
+// the same fields, encrypted to cppTenant, and statements signed with the
+// browser tenant's user-key signing key (rotation generation 2, off above 1).
+// The scratch state contains only test keys.
 int crossSeal(const vector<string>& a) {
     if (a.size() != 4) { cerr << "usage: e2e-selftest cross-seal <tenant.json> <out.json> <state.json>\n"; return 2; }
     Results r;
     auto tj = readJson(a[1]);
+    JsonWiper tenantWiper{tj ? &*tj : nullptr};
     auto tenant = tj ? tenantFromJson(*tj) : nullopt;
     r.check((bool)tenant, "tenant.json readable");
     if (!tenant) return r.report("cross-seal");
     r.check(b64(keyId(*tenant)) == tj->value("keyId", ""), "key_id matches the browser's");
     r.check(pairingCode(*tenant) == tj->value("pairingCode", ""), "pairing code matches the browser's");
 
-    TenantKeys cppTenant = makeTenant("cpp-tenant");
-    auto message = [&](const Meta& m, const Bytes& pt, hpke::Context& ctx) -> optional<Json> {
-        KemEnc enc{};
-        if (!hpke::setupBaseS(tenant->kem, infoFor(m.kind), enc, ctx)) return nullopt;
-        auto ct = ctx.seal(buildAad(m, keyId(*tenant)), pt);
-        if (!ct) return nullopt;
-        return Json{{"meta", metaJson(m)}, {"enc", b64(enc)}, {"ct", b64(*ct)}, {"pt", b64(pt)}};
-    };
+    auto browserKey = userKeyFromJson(*tj);
+    auto browserPublic = browserKey ? userKeyPublic(*browserKey, tenant->tenantId) : nullopt;
+    bool browserMatches = browserPublic && browserPublic->kem == tenant->kem && browserPublic->sig == tenant->sig;
+    r.check(browserMatches, "the browser's user key derives the browser's tenant keys");
+    if (!browserMatches) return r.report("cross-seal");
+    auto cppKey = userKeyGenerate();
+    auto cppKeys = cppKey ? userKeySecret(*cppKey, "cpp-tenant") : nullopt;
+    r.check((bool)cppKeys, "C++ user key derives tenant keys");
+    if (!cppKeys) return r.report("cross-seal");
+    TenantSecret cppTenant = *cppKeys;
     Json out;
+    JsonWiper outWiper{&out};
     out["keyId"] = b64(keyId(*tenant));
     out["pairingCode"] = pairingCode(*tenant);
     Json messages = Json::array();
-    int seq = 0;
-    for (uint8_t k = 1; k <= 8; k++) {
-        for (string text : {string(""), string("hello"), string("日本語のログ行 ✓"), string("")}) {
-            Meta m{tenant->tenantId, "app-" + to_string(k), (Kind)k, (uint64_t)seq++,
-                   1766300000000LL + seq};
-            Bytes pt = text.empty() && seq % 2 ? randomPayload(100000) : B(text);
-            hpke::Context ctx;
-            auto e = message(m, pt, ctx);
-            r.check((bool)e, "seal kind " + to_string(k));
-            if (e) messages.push_back(*e);
+    uint64_t seq = 0;
+    for (uint8_t k : kKinds) {
+        int sizes = k <= 5 ? 4 : 3;
+        for (int i = 0; i < sizes; i++) {
+            Meta m{tenant->tenantId, "app-" + to_string(k), (Kind)k, seq++, 1766300000000LL + (int64_t)seq};
+            Bytes pt = i == 0 ? Bytes{} : i == 1 ? B("hello") : i == 2 ? randomPayload(100000) : B("日本語のログ行 ✓");
+            Bytes envelope = sealEnvelope(*tenant, m, pt);
+            r.check(!envelope.empty(), "seal kind " + to_string(k));
+            if (!envelope.empty()) messages.push_back(Json{{"meta", metaJson(m)}, {"envelope", b64(envelope)}, {"pt", b64(pt)}});
         }
     }
     out["hpke"] = messages;
-    auto stream = [&](const char* name, const Meta& m, const Bytes& pt, Export exp) {
-        hpke::Context ctx;
-        auto e = message(m, pt, ctx);
-        r.check((bool)e, string(name) + " setup seal");
-        if (!e) return;
-        Bytes key = ctx.exportSecret(B(exportLabel(exp)), 32);
-        r.check(key.size() == 32, string(name) + " key export");
-        if (key.size() != 32) return;
-        (*e)["records"] = recordsJson(S(key), m.kind, 4, name);
-        r.check((*e)["records"].size() == 4, string(name) + " records sealed");
-        out[name] = *e;
-    };
-    stream("chunk", Meta{tenant->tenantId, "app-1", Kind::Log, 1000, 1766300001000LL}, B("chunk stream 1"), Export::ChunkKey);
-    stream("live", Meta{tenant->tenantId, "app-1", Kind::Live, 1, 1766300002000LL}, B("live stream 1"), Export::LiveKey);
-    // C++ signs a rotation statement under cppTenant for the browser.
+    EpochId ek{};
+    bool random = randomBytes(ek.data(), ek.size());
+    r.check(random, "chunk epoch id generated");
+    if (!random) return r.report("cross-seal");
+    Meta m{tenant->tenantId, "app-1", Kind::Key, 1000, 1766300001000LL};
+    Secret32 key;
+    Bytes envelope = sealEnvelope(*tenant, m, B(ek), Export::ChunkKey, &key);
+    r.check(!envelope.empty(), "chunk key envelope sealed");
+    if (envelope.empty()) return r.report("cross-seal");
+    out["chunk"] = Json{{"meta", metaJson(m)}, {"ek", b64(ek)}, {"envelope", b64(envelope)},
+                         {"records", recordsJson(key, m, ek)}};
+    r.check(out["chunk"]["records"].size() == 4, "chunk epoch records sealed");
+    // Derive the signing key only for these two statements; its seeds wipe on exit.
     {
-        TenantKeys next = makeTenant(cppTenant.sec.pub.tenantId);
+        auto signing = signingKeyFromUserKey(*cppKey, cppTenant.pub.tenantId);
+        r.check((bool)signing, "C++ user key derives signing key");
+        if (!signing) return r.report("cross-seal");
+        TenantKeys next = makeTenant(cppTenant.pub.tenantId);
         Rotation rot;
-        rot.tenantId = cppTenant.sec.pub.tenantId;
+        rot.tenantId = cppTenant.pub.tenantId;
         rot.generation = 7;
         rot.newKem = next.sec.pub.kem;
         rot.newSig = next.sec.pub.sig;
         rot.timeMs = 1766300003000LL;
-        out["cppTenant"] = Json{{"tenantId", cppTenant.sec.pub.tenantId},
-                                {"kem", b64(cppTenant.sec.pub.kem)},
-                                {"sig", b64(cppTenant.sec.pub.sig)},
-                                {"keyId", b64(keyId(cppTenant.sec.pub))},
-                                {"pairingCode", pairingCode(cppTenant.sec.pub)}};
-        Bytes rotation = signRotation(rot, cppTenant.sec.pub, cppTenant.sign);
+        out["cppTenant"] = Json{{"tenantId", cppTenant.pub.tenantId},
+                                {"kem", b64(cppTenant.pub.kem)},
+                                {"sig", b64(cppTenant.pub.sig)},
+                                {"keyId", b64(keyId(cppTenant.pub))},
+                                {"pairingCode", pairingCode(cppTenant.pub)}};
+        out["cppTenant"]["userKey"] = userKeyText(*cppKey);
+        r.check(!out["cppTenant"]["userKey"].get_ref<const string&>().empty(), "C++ user key text encoded");
+        Bytes rotation = signRotation(rot, cppTenant.pub, *signing);
         r.check(!rotation.empty(), "C++ rotation signed");
         out["rotationByCpp"] = b64(rotation);
+        Off off;
+        off.tenantId = cppTenant.pub.tenantId;
+        off.generation = 8;
+        off.timeMs = 1766300003000LL;
+        off.expiresMs = off.timeMs + kOffMaxLifetimeMs;
+        Bytes statement = signOff(off, cppTenant.pub, *signing);
+        r.check(!statement.empty(), "C++ off signed");
+        out["offByCpp"] = b64(statement);
+        out["statementsNowMs"] = off.timeMs + 1000;
     }
-    Json state{{"cppTenant", Json{{"tenantId", cppTenant.sec.pub.tenantId},
-                                  {"kem", b64(cppTenant.sec.pub.kem)},
-                                  {"sig", b64(cppTenant.sec.pub.sig)},
-                                  {"kemSeed", b64(B(cppTenant.sec.kemSeed))},
-                                  {"mldsaSeed", b64(B(cppTenant.sign.key.mldsaSeed))},
-                                  {"ed25519Seed", b64(B(cppTenant.sign.key.edSeed))}}}};
+    Json state{{"cppTenant", Json{{"tenantId", cppTenant.pub.tenantId},
+                                  {"kem", b64(cppTenant.pub.kem)},
+                                  {"sig", b64(cppTenant.pub.sig)}}}};
+    JsonWiper stateWiper{&state};
+    state["cppTenant"]["userKey"] = out["cppTenant"]["userKey"];
     r.check(writeJson(a[2], out), "write out.json");
     r.check(writeJson(a[3], state), "write state.json");
-    cout << "cross-seal: " << messages.size() << " hpke messages, 4 chunk records, 4 live records" << endl;
+    cout << "cross-seal: " << messages.size() << " hpke envelopes, 4 chunk epoch records" << endl;
     return r.report("cross-seal");
 }
 
@@ -1402,102 +2613,109 @@ int crossOpen(const vector<string>& a) {
     auto sj = readJson(a[1]);
     auto tj = readJson(a[2]);
     auto jj = readJson(a[3]);
+    JsonWiper stateWiper{sj ? &*sj : nullptr}, tenantWiper{tj ? &*tj : nullptr};
     r.check(sj && tj && jj, "input files readable");
     if (!sj || !tj || !jj) return r.report("cross-open");
     auto jsTenant = tenantFromJson(*tj);
     r.check((bool)jsTenant, "browser tenant public key");
 
-    TenantKeys cppTenant;
+    TenantSecret cppTenant;
     {
         const Json& ct = (*sj)["cppTenant"];
         auto pub = tenantFromJson(ct);
-        Secret32 kemSeed, mldsaSeed, edSeed;
-        bool seeds = fill(kemSeed.b, unb64(ct.value("kemSeed", Json()))) &&
-                     fill(mldsaSeed.b, unb64(ct.value("mldsaSeed", Json()))) &&
-                     fill(edSeed.b, unb64(ct.value("ed25519Seed", Json())));
-        auto kem = seeds ? kemFromSeed(kemSeed) : nullopt;
-        auto sig = seeds ? sigFromSeeds(mldsaSeed, edSeed) : nullopt;
-        bool keys = pub && kem && sig && kem->pk == pub->kem && sig->pk == pub->sig;
-        r.check(keys, "cppTenant reloads");
-        if (!keys) return r.report("cross-open");
-        cppTenant.sec = TenantSecret{*pub, kemSeed};
-        cppTenant.sign = TenantSigningKey{pub->tenantId, *sig};
+        auto s = userKeyFromJson(ct);
+        auto keys = pub && s ? userKeySecret(*s, pub->tenantId) : nullopt;
+        bool matches = keys && keys->pub.kem == pub->kem && keys->pub.sig == pub->sig;
+        r.check(matches, "cppTenant user key reloads and matches public keys");
+        if (!matches) return r.report("cross-open");
+        cppTenant = *keys;
     }
-    auto openMessage = [&](const Meta& m, const Bytes& encBytes, const Bytes& ct, hpke::Context& ctx) -> optional<Bytes> {
-        KemEnc enc{};
-        if (!fill(enc, encBytes) || !hpke::setupBaseR(enc, cppTenant.sec.kemSeed, infoFor(m.kind), ctx)) return nullopt;
-        return ctx.open(buildAad(m, keyId(cppTenant.sec.pub)), ct);
-    };
-
     int opened = 0;
+    r.check((*jj)["hpke"].size() == 32, "browser sends 32 envelopes");
     for (auto& e : (*jj)["hpke"]) {
         Meta m = metaFrom(e["meta"]);
-        Bytes enc = unb64(e["enc"]), ct = unb64(e["ct"]), pt = unb64(e["pt"]);
-        string tag = "js HPKE seq " + to_string(m.seq);
-        hpke::Context ctx;
-        auto o = openMessage(m, enc, ct, ctx);
+        Bytes envelope = unb64(e["envelope"]), pt = unb64(e["pt"]);
+        string tag = "js envelope seq " + to_string(m.seq);
+        auto o = openEnvelope(cppTenant, m, envelope);
         r.check(o && *o == pt, tag + " open");
         if (o && *o == pt) opened++;
-        // Sample the encapsulation and ciphertext separately, without the
-        // removed envelope header or signature offsets.
-        for (bool flipEnc : {true, false}) {
-            const Bytes& bytes = flipEnc ? enc : ct;
-            if (bytes.empty()) continue;
-            for (size_t off : {(size_t)3, (size_t)30, bytes.size() / 2, bytes.size() - 6, bytes.size() - 70, bytes.size() - 1}) {
-                if (off >= bytes.size()) continue;
-                Bytes changed = bytes;
-                changed[off] ^= 0x01;
-                hpke::Context altered;
-                r.check(!openMessage(m, flipEnc ? changed : enc, flipEnc ? ct : changed, altered),
-                        tag + (flipEnc ? " enc" : " ct") + " flipped byte " + to_string(off) + " fails");
-            }
+        vector<size_t> offsets;
+        for (size_t off = 0; off < 25; off++) offsets.push_back(off);
+        for (size_t off = 1145; off < 1149; off++) offsets.push_back(off);
+        for (size_t off : {size_t(25), size_t(600), size_t(1113), size_t(1144), size_t(1149),
+                          envelope.size() / 2, envelope.size() - 1}) offsets.push_back(off);
+        for (size_t off : offsets) {
+            if (off >= envelope.size()) continue;
+            Bytes changed = envelope;
+            changed[off] ^= 1;
+            r.check(!openEnvelope(cppTenant, m, changed), tag + " flipped byte " + to_string(off) + " fails");
         }
-        Meta mm = m;
-        mm.seq++;
-        hpke::Context altered;
-        r.check(!openMessage(mm, enc, ct, altered), tag + " other seq fails");
+        vector<Meta> altered(5, m);
+        altered[0].tenantId += "x"; altered[1].appId += "x"; altered[2].kind = m.kind == Kind::Log ? Kind::Thumb : Kind::Log;
+        altered[3].seq++; altered[4].timeMs++;
+        for (const auto& mm : altered)
+            r.check(!openEnvelope(cppTenant, mm, envelope), tag + " changed metadata fails");
+        auto decoded = decodeEnvelope(envelope);
+        r.check(decoded.has_value(), tag + " decodes");
+        if (decoded) {
+            decoded->keyId[0] ^= 1;
+            uint64_t count = kemDecapCount();
+            r.check(!openEnvelope(cppTenant, m, encodeEnvelope(*decoded)) && kemDecapCount() == count,
+                    tag + " another key_id refused without decapsulation");
+        }
     }
-    auto streams = [&](const char* name, Kind kind, Export exp) {
-        const Json& s = (*jj)[name];
-        Meta m = metaFrom(s["meta"]);
-        hpke::Context ctx;
-        auto o = openMessage(m, unb64(s["enc"]), unb64(s["ct"]), ctx);
-        bool ok = m.kind == kind && o && *o == unb64(s["pt"]);
-        r.check(ok, string(name) + " setup opens");
-        if (!ok) return;
-        Bytes exported = ctx.exportSecret(B(exportLabel(exp)), 32);
-        r.check(exported.size() == 32, string(name) + " key export");
-        if (exported.size() != 32) return;
-        Secret32 key = S(exported);
-        RecordOpener op(key, kind);
-        for (auto& rec : s["records"]) {
-            uint64_t c = rec.value("counter", (uint64_t)0);
-            Bytes hdr = unb64(rec["header"]), ct = unb64(rec["ct"]);
-            Bytes hdr2 = hdr;
-            if (!hdr2.empty()) hdr2[0] ^= 1;
-            r.check(!recordOpen(key, kind, c, hdr2, ct), string(name) + " record " + to_string(c) + " with a changed header fails");
-            r.check(!recordOpen(key, kind, c + 1, hdr, ct), string(name) + " record " + to_string(c) + " under another counter fails");
-            auto pt = op.open(c, hdr, ct);
-            r.check(pt && *pt == unb64(rec["pt"]), string(name) + " record " + to_string(c) + " opens");
-        }
-    };
-    streams("chunk", Kind::Log, Export::ChunkKey);
-    streams("live", Kind::Live, Export::LiveKey);
+    const Json& chunk = (*jj)["chunk"];
+    EpochId ek{};
+    bool validEk = fill(ek, unb64(chunk["ek"]));
+    auto key = validEk ? openKeyRecord(cppTenant, metaFrom(chunk["meta"]), unb64(chunk["envelope"]), ek) : nullopt;
+    r.check(key.has_value(), "chunk key record opens");
+    r.check(chunk["records"].size() == 4, "chunk has four records");
+    if (key) for (const auto& rec : chunk["records"]) {
+        RecordHeader h = headerFrom(rec["header"]);
+        Bytes ct = unb64(rec["ct"]);
+        vector<RecordHeader> altered(6, h);
+        altered[0].tenantId += "x"; altered[1].appId += "x"; altered[2].kind = h.kind == Kind::Log ? Kind::Thumb : Kind::Log;
+        altered[3].seq++; altered[4].atMs++; altered[5].ek[0] ^= 1;
+        for (const auto& changed : altered)
+            r.check(!openEpochRecord(*key, changed, ct), "chunk changed record header fails");
+        auto pt = openEpochRecord(*key, h, ct);
+        r.check(h.ek == ek && pt && *pt == unb64(rec["pt"]), "chunk epoch record opens");
+    }
 
     // The browser's tenant signed a rotation.
     bool rotationOk = false;
     if (jsTenant) {
-        auto rot = verifyRotation(unb64((*jj)["rotation"]), *jsTenant, 1);
+        auto rot = verifyRotation(unb64((*jj)["rotation"]), *jsTenant, holder(1));
         bool accepted = rot && rot->generation == 2;
-        bool refused = !verifyRotation(unb64((*jj)["rotation"]), *jsTenant, 2);
+        bool refused = !verifyRotation(unb64((*jj)["rotation"]), *jsTenant, holder(2));
         r.check(accepted, "browser-made rotation verifies (generation 2 over 1)");
         r.check(refused, "browser rotation refused at generation 2");
         rotationOk = accepted && refused;
+    }
+    bool offOk = false;
+    if (jsTenant) {
+        const Bytes statement = unb64((*jj)["off"]);
+        Holder h = holder(1);
+        h.nowMs = jj->value("statementsNowMs", int64_t{0});
+        auto off = verifyOff(statement, *jsTenant, h);
+        r.check((bool)off, "browser-made off verifies above holder generation 1");
+        if (off) {
+            Holder expired = h;
+            expired.nowMs = off->expiresMs < INT64_MAX ? off->expiresMs + 1 : INT64_MAX;
+            bool refusedExpired = !verifyOff(statement, *jsTenant, expired);
+            h.generation = off->generation;
+            bool refusedGeneration = !verifyOff(statement, *jsTenant, h);
+            r.check(refusedExpired, "browser off refused past expiry");
+            r.check(refusedGeneration, "browser off refused at its generation");
+            offOk = refusedExpired && refusedGeneration;
+        }
     }
     cout << "cross-open: " << opened << " browser hpke messages opened" << endl;
     // Shown in the smoke output: the browser signed, C++ verified.
     cout << "cross-open: browser-signed rotation " << (rotationOk ? "verified" : "NOT verified")
          << " by C++ (generation 2 over 1; refused at 2)" << endl;
+    cout << "cross-open: browser-signed off " << (offOk ? "verified" : "NOT verified")
+         << " by C++ (above generation 1; refused past expiry and at its generation)" << endl;
     return r.report("cross-open");
 }
 
@@ -1554,11 +2772,25 @@ int cmdSelftest(const vector<string>& args) {
     int before = r.checks;
     runEd25519Vectors(r);
     runEd25519EdgeTests(r);
+    runHkdfTests(r);
+    runKeysTests(r);
+    runUserKeyTests(r);
     runHybridTests(r);
     runLowOrderTests(r);
     runFormatTests(r);
     runHpkeRecordTests(r);
-    runStatementTests(r);
+    for (auto group : {pair<const char*, void (*)(Results&)>{"envelopes", runEnvelopeTests},
+                       {"key records", runKeyRecordTests}, {"epoch sealer", runEpochSealerTests}}) {
+        int start = r.checks;
+        group.second(r);
+        cout << group.first << ": " << r.checks - start << " checks" << endl;
+    }
+    for (auto group : {pair<const char*, void (*)(Results&)>{"rotation statements", runStatementTests},
+                       {"off statements", runOffTests}}) {
+        int start = r.checks;
+        group.second(r);
+        cout << group.first << ": " << r.checks - start << " checks" << endl;
+    }
     runCounterTests(r);
     cout << "other checks: " << (r.checks - before) << endl;
     return r.report("e2e-selftest");

@@ -210,17 +210,21 @@
     r.check(E2E.base32(utf8('foobar')) === 'MZXW6YTBOI', "base32 'foobar'");
     const aad = E2E.buildAad({ tenantId: 't1', appId: 'app', kind: 'thumb', seq: 0x0102030405060708n, timeMs: -2n },
       H('00112233445566778899aabbccddeeff'));
-    r.check(hex.to(aad) === '01' + '0002' + '7431' + '0003' + '617070' + '02' + '0102030405060708' +
+    r.check(hex.to(aad) === '02' + '0002' + '7431' + '0003' + '617070' + '02' + '0102030405060708' +
       'fffffffffffffffe' + '0010' + '00112233445566778899aabbccddeeff', 'AAD layout');
-    r.check(hex.to(E2E.recordAad('live', 5n, H('aabb'))) === '01' + '08' + '0000000000000005' + '0002' + 'aabb', 'record AAD layout');
-    r.check(equal(E2E.infoFor('live'), utf8('anchorbolt/e2e/v1/live')), 'info for live');
+    r.check(hex.to(E2E.recordAad('live', 5n, H('aabb'))) === '02' + '08' + '0000000000000005' + '0002' + 'aabb', 'record AAD layout');
+    r.check(equal(E2E.infoFor('live'), utf8('anchorbolt/e2e/v2/live')), 'info for live');
     // 9 is reserved: refused by name and by number.
-    for (const kind of [0, 9, 10, 'member-key', undefined]) {
+    for (const kind of [0, 9, 11, 'member-key', undefined]) {
       let threw = 0;
       for (const f of [() => E2E.infoFor(kind), () => E2E.recordAad(kind, 0n, H('')), () => E2E.buildAad({ tenantId: 't1', appId: 'app', kind, seq: 1n, timeMs: 1n }, H('00'))])
         try { f(); } catch { threw++; }
       r.check(threw === 3, `kind ${kind} is refused`);
     }
+    r.check(E2E.KIND.key === 10 && equal(E2E.infoFor(10), utf8('anchorbolt/e2e/v2/key')) &&
+      equal(E2E.infoFor('key'), E2E.infoFor(10)) && E2E.recordAad(10, 0n, H(''))[1] === 10 &&
+      equal(E2E.buildAad({ tenantId: 't', appId: 'a', kind: 10, seq: 0n, timeMs: 0n }, H('')),
+        E2E.buildAad({ tenantId: 't', appId: 'a', kind: 'key', seq: 0n, timeMs: 0n }, H(''))), 'kind key / 10 is valid');
     const tp = { tenantId: 'tenant', kem: Uint8Array.from({ length: 1216 }, (_, j) => j * 7), sig: Uint8Array.from({ length: 1344 }, (_, j) => j * 5 + 1) };
     const kh = await E2E.tenantKeyHash(tp);
     r.check(equal(kh, await E2E.sha256(E2E.concat(utf8('anchorbolt/tenant-key/v1'), Uint8Array.of(0, 6), utf8('tenant'), Uint8Array.of(0x64, 0x7a), tp.kem, Uint8Array.of(0, 0x27), tp.sig))), 'tenant key hash input layout');
@@ -235,19 +239,19 @@
     return done(r, { fixedTenantHash: hex.to(kh) });
   }
 
-  // A tenant with opaque KEM and signing handles. The caller wipes the seeds.
+  // A tenant from one user key, with opaque KEM and signing handles.
   const tenantKeys = async (tenantId) => {
-    let k, g;
+    const s = E2E.userKey.generate();
+    let seeds;
     try {
-      k = await E2E.kem.generateRaw();
-      g = await E2E.sig.generateRaw();
-      const kemKey = await E2E.kem.importSeed(k.seed, k.publicKey);
-      const sigKey = await E2E.sig.importSeeds(g.mldsaSeed, g.edSeed, g.publicKey);
-      return { tenantId, kem: k.publicKey, sig: g.publicKey, kemKey,
-        signing: { tenantId, sig: g.publicKey, sigKey } };
+      const t = await E2E.userKey.decryptionKey(s, tenantId);
+      const signing = await E2E.userKey.signingKey(s, tenantId);
+      seeds = await E2E.userKey.seeds(s, tenantId);
+      const sigKey = await E2E.sig.importSeeds(seeds.mldsa, seeds.ed, t.sig);
+      return { ...t, text: await E2E.userKey.toText(s), signing, rawSigning: { tenantId, sig: t.sig, sigKey } };
     } finally {
-      if (k) E2E.wipe(k.seed);
-      if (g) E2E.wipe(g.mldsaSeed, g.edSeed);
+      E2E.wipe(s);
+      if (seeds) E2E.wipe(...Object.values(seeds));
     }
   };
 
@@ -256,9 +260,22 @@
     const raw = await ctx.export(utf8(label), 32);
     try { return await E2E.importRecordKey(raw); } finally { E2E.wipe(raw); }
   };
-  const openMessage = async (m, enc, ct, t) => {
-    const ctx = await E2E.setupBaseR(enc, t.kemKey, E2E.infoFor(m.kind));
-    try { return await ctx.open(E2E.buildAad(m, await E2E.keyId(t)), ct); } finally { ctx.wipe(); }
+  const header = (h) => ({ ...h, seq: BigInt(h.seq), atMs: BigInt(h.atMs), ek: unb64u(h.ek) });
+  const changedMeta = (m) => [
+    ['tenantId', m.tenantId + 'x'], ['appId', m.appId + 'x'],
+    ['kind', m.kind === 'log' || m.kind === E2E.KIND.log ? 'event' : 'log'],
+    ['seq', m.seq + 1n], ['timeMs', m.timeMs + 1n],
+  ];
+  const changedHeader = (h) => [
+    ...changedMeta({ ...h, timeMs: h.atMs }).filter(([k]) => k !== 'timeMs'),
+    ['atMs', h.atMs + 1n], ['ek', Uint8Array.from(h.ek, (v) => v ^ 1)],
+  ];
+  // Every prefix and length byte, and samples of both halves of enc and ct.
+  const envelopeOffsets = (b) => {
+    const offsets = new Set([...Array(25).keys(), 1145, 1146, 1147, 1148, 1113, 1144, b.length - 1]);
+    for (let i = 25; i < 1145; i += 97) offsets.add(i);
+    for (let i = 1149; i < b.length; i += 97) offsets.add(i);
+    return offsets;
   };
 
   // Bytes signed by hand, as only the holder of the tenant's signing key
@@ -267,9 +284,17 @@
   const be = (v, n) => Uint8Array.from({ length: n }, (_, i) => Number(BigInt(v) >> BigInt(8 * (n - 1 - i)) & 255n));
   const str = (b) => E2E.concat(be(b.length, 2), b);
   const keys = (kem, sig) => E2E.concat(be(E2E.KEM_ID, 2), kem, be(E2E.SIG_ID, 2), sig);
-  const signedBytes = async (t, tag, body) => E2E.concat(body, await E2E.sig.sign(t.signing.sigKey, E2E.concat(utf8(tag), body)));
+  const signedBytes = async (t, tag, body) => E2E.concat(body, await E2E.sig.sign(t.rawSigning.sigKey, E2E.concat(utf8(tag), body)));
   const rawRotation = (t, tenantId, fromHash, kem, sig) => signedBytes(t, 'anchorbolt/rotate/v1',
     E2E.concat(be(1, 1), be(E2E.SIG_ID, 2), str(tenantId), fromHash, be(2, 8), keys(kem, sig), be(1, 8)));
+
+  const holder = (generation) => ({ generation, maxGenerationStep: 1000n, nowMs: 0n });
+  const rawOff = (t, o, tag = 'anchorbolt/e2e-off/v1') => signedBytes(t, tag,
+    E2E.concat(be(o.ver ?? 1, 1), be(o.sigId ?? E2E.SIG_ID, 2), str(typeof o.tenantId === 'string' ? utf8(o.tenantId) : o.tenantId),
+      o.fromHash, be(o.generation, 8), be(o.mode ?? 0, 1), be(o.timeMs, 8), be(o.expiresMs, 8)));
+  const rawRotationFields = (t, o, tag = 'anchorbolt/rotate/v1') => signedBytes(t, tag,
+    E2E.concat(be(o.ver ?? 1, 1), be(o.sigId ?? E2E.SIG_ID, 2), str(utf8(o.tenantId)), o.fromHash,
+      be(o.generation, 8), keys(o.newKem, o.newSig), be(o.timeMs, 8)));
 
   const withoutNoble = async (f) => {
     const lib = globalThis.E2E_PQC;
@@ -283,7 +308,7 @@
     const r = R();
     const t = await tenantKeys('tenant-a'), next = await tenantKeys('tenant-a');
     const id = utf8('tenant-a'), from = await E2E.tenantKeyHash(t);
-    const turn = (b, tenant = t) => E2E.verifyRotation(b, tenant, 1n);
+    const turn = (b, tenant = t) => E2E.verifyRotation(b, tenant, holder(1n));
 
     r.check(!!await turn(await rawRotation(t, id, from, next.kem, next.sig)), 'a rotation built by hand verifies');
 
@@ -384,6 +409,153 @@
     return done(r);
   }
 
+  // Off statements: independently signed fields, holder limits and strict bytes.
+  async function offTests() {
+    const r = R(), t = await tenantKeys('tenant-off'), next = await tenantKeys('tenant-off');
+    const fromHash = await E2E.tenantKeyHash(t);
+    const o = { tenantId: t.tenantId, fromHash, generation: 2n, mode: E2E.OFF_MODE_KEEP_KEY,
+      timeMs: 1766300003000n, expiresMs: 1766300063000n };
+    const h = { ...holder(1n), nowMs: o.timeMs + 1000n };
+    const rot = { tenantId: t.tenantId, fromHash, generation: 2n, newKem: next.kem, newSig: next.sig, timeMs: o.timeMs };
+    const bytes = await E2E.signOff(o, t, t.signing), decoded = E2E.decodeOff(bytes), raw = await rawOff(t, o);
+    r.check(equal(E2E.encodeOff(decoded), bytes), 'off round trip');
+    r.check(bytes.length === 2546 + utf8(o.tenantId).length, 'off size 2546 + n');
+    r.check(equal(raw.slice(0, -2484), bytes.slice(0, -2484)), 'off independent body matches encoder');
+    r.check(equal(E2E.offSigInput(decoded), E2E.concat(utf8('anchorbolt/e2e-off/v1'), raw.slice(0, -2484))),
+      'off layout byte by byte and tag');
+    r.check(E2E.OFF_VERSION === 1 && E2E.OFF_MODE_KEEP_KEY === 0 &&
+      E2E.OFF_MAX_LIFETIME_MS === 2592000000n && E2E.OFF_MAX_AHEAD_MS === 86400000n &&
+      equal(E2E.OFF_TAG, utf8('anchorbolt/e2e-off/v1')), 'off constants');
+    const check = async (what, change = {}, known = h, accept = false) =>
+      r.check(!!await E2E.verifyOff(await rawOff(t, { ...o, ...change }), t, known) === accept, 'off: ' + what);
+    await check('fresh', {}, h, true);
+    await check('exactly 30 days', { expiresMs: o.timeMs + E2E.OFF_MAX_LIFETIME_MS }, h, true);
+    await check('exactly 24 hours ahead', {}, { ...h, nowMs: o.timeMs - E2E.OFF_MAX_AHEAD_MS }, true);
+    await check('24 hours plus 1 ms ahead', {}, { ...h, nowMs: o.timeMs - E2E.OFF_MAX_AHEAD_MS - 1n });
+    for (const mode of [1, 255]) await check('mode ' + mode, { mode });
+    for (const nowMs of [o.expiresMs, o.expiresMs + 1n]) await check('expired at ' + nowMs, {}, { ...h, nowMs });
+    await check('30 days plus 1 ms', { expiresMs: o.timeMs + E2E.OFF_MAX_LIFETIME_MS + 1n });
+    const min = -(1n << 63n), max = (1n << 63n) - 1n;
+    for (const timeMs of [0n, -1n, min])
+      await check('nonpositive time ' + timeMs, { timeMs, expiresMs: 1000n }, { ...h, nowMs: 1n });
+    for (const expiresMs of [o.timeMs, o.timeMs - 1n])
+      await check('expiry at or before signing time', { expiresMs }, { ...h, nowMs: expiresMs - 1n });
+    await check('lifetime to INT64_MAX', { timeMs: 1n, expiresMs: max }, { ...h, nowMs: 2n });
+    await check('ahead across both i64 ends', { timeMs: max - 1n, expiresMs: max }, { ...h, nowMs: min });
+    await check('now INT64_MAX', {}, { ...h, nowMs: max });
+    await check('expiry INT64_MIN', { expiresMs: min });
+    await check('valid with negative holder clock', { timeMs: 1n, expiresMs: 1000n }, { ...h, nowMs: 1n - E2E.OFF_MAX_AHEAD_MS }, true);
+    await check('negative holder clock too far behind', { timeMs: 1n, expiresMs: 1000n }, { ...h, nowMs: -E2E.OFF_MAX_AHEAD_MS });
+    await check('valid at upper i64 end', { timeMs: max - 1n, expiresMs: max }, { ...h, nowMs: max - 1n }, true);
+    for (let i = 0; i < 32; i++) {
+      const hash = fromHash.slice(); hash[i] ^= 1;
+      await check('from_hash byte ' + i, { fromHash: hash });
+    }
+    for (const generation of [o.generation, o.generation + 1n]) await check('generation equal or below', {}, { ...h, generation });
+    await check('generation step too large', { generation: h.generation + h.maxGenerationStep + 1n });
+    await check('generation step exactly at limit', { generation: h.generation + h.maxGenerationStep }, h, true);
+    await check('zero maximum step', {}, { ...h, maxGenerationStep: 0n });
+    await check('generation must not wrap', { generation: 0n }, { ...h, generation: (1n << 64n) - 1n });
+    await check('another tenant', { tenantId: t.tenantId + '-other' });
+    r.check(!await E2E.verifyOff(await rawOff(next, o), t, h), 'off: another signing key');
+    r.check(!await E2E.verifyOff(bytes, next, h), 'off: another current key');
+    await check('version 2', { ver: 2 });
+    await check('another signature suite', { sigId: 0x0028 });
+    for (const name of ['61ff62', 'c0af', 'eda080']) {
+      const bad = await rawOff(t, { ...o, tenantId: H(name) });
+      r.check(!!await thrown(() => E2E.decodeOff(bad)), 'off decoder refuses invalid UTF-8 ' + name);
+      r.check(!await E2E.verifyOff(bad, t, h), 'off refuses invalid UTF-8 ' + name);
+    }
+    const other = E2E.decodeOff(await rawOff(t, { ...o, generation: 3n }));
+    for (const [what, sig] of brokenSigs(decoded.sig, other.sig))
+      r.check(!await E2E.verifyOff(E2E.encodeOff({ ...decoded, sig }), t, h), 'off signature: ' + what);
+    let changed = 0, cut = 0, added = 0;
+    for (let i = 0; i < bytes.length; i++) {
+      const bad = bytes.slice(); bad[i] ^= 0x20;
+      if (await E2E.verifyOff(bad, t, h)) changed++;
+      if (await E2E.verifyOff(bytes.slice(0, i), t, h)) cut++;
+      if (await E2E.verifyOff(E2E.concat(bytes.slice(0, i), H('00'), bytes.slice(i)), t, h)) added++;
+    }
+    r.check(changed === 0 && cut === 0 && added === 0, `off every byte changed/cut/added refused (${changed}/${cut}/${added} passed)`);
+    const trailing = E2E.concat(bytes, H('00'));
+    r.check(!!await thrown(() => E2E.decodeOff(trailing)) && !await E2E.verifyOff(trailing, t, h), 'off trailing byte refused');
+    r.check(!await E2E.verifyOff(await signedBytes(t, 'anchorbolt/e2e-off/v1', E2E.concat(raw.slice(0, -2484), H('00'))), t, h),
+      'off signed trailing body byte refused');
+
+    const rotation = await E2E.signRotation(rot, t, t.signing);
+    for (const [name, original, verify, input, decode] of [
+      ['off', bytes, E2E.verifyOff, E2E.offSigInput, E2E.decodeOff],
+      ['rotation', rotation, E2E.verifyRotation, E2E.rotationSigInput, E2E.decodeRotation],
+    ]) {
+      const expected = decode(original);
+      for (const zero of [false, true]) {
+        const copy = original.slice(), pending = verify(copy, t, h);
+        if (zero) copy.fill(0); else copy[10] ^= 1;
+        const statement = await pending;
+        r.check(statement && equal(input(statement), input(expected)) && equal(statement.sig, expected.sig),
+          name + ' verifies the bytes at entry when the caller ' + (zero ? 'zeros' : 'changes') + ' them');
+      }
+    }
+    r.check(!!await thrown(() => E2E.decodeRotation(bytes)), 'off bytes do not decode as rotation');
+    r.check(!!await thrown(() => E2E.decodeOff(rotation)), 'rotation bytes do not decode as off');
+    r.check(!await E2E.verifyRotation(bytes, t, h) && !await E2E.verifyOff(rotation, t, h), 'statement formats cannot be crossed');
+    r.check(!await E2E.verifyOff(await rawOff(t, o, 'anchorbolt/rotate/v1'), t, h), 'off signed with rotation tag refused');
+    r.check(!await E2E.verifyRotation(await rawRotationFields(t, rot, 'anchorbolt/e2e-off/v1'), t, h), 'rotation signed with off tag refused');
+    r.check(!!await E2E.verifyRotation(rotation, t, { ...h, maxGenerationStep: 1n }), 'rotation step exactly at limit');
+    r.check(!await E2E.verifyRotation(rotation, t, { ...h, maxGenerationStep: 0n }), 'rotation zero maximum step');
+    r.check(!await E2E.verifyRotation(await rawRotationFields(t, { ...rot, generation: 3n }), t, { ...h, maxGenerationStep: 1n }),
+      'rotation step too large');
+    const seenKeys = [fromHash, await E2E.tenantKeyHash(next)];
+    r.check(!await E2E.verifyRotation(rotation, t, { ...h, seenKeys }), 'rotation to seen keys refused');
+    const kemOnly = { ...next, sig: t.sig }, known = { ...h, seenKeys: [fromHash, await E2E.tenantKeyHash(kemOnly)] };
+    r.check(!await E2E.verifyRotation(await rawRotationFields(t, { ...rot, newSig: t.sig }), t, known), 'KEM-only rotation to seen keys refused');
+    r.check(!!await E2E.verifyRotation(rotation, t, known), 'old KEM half with different signature key accepted');
+    r.check(!await E2E.verifyRotation(await rawRotationFields(t, { ...rot, newKem: t.kem, newSig: t.sig }), t, h), 'rotation to current keys refused');
+
+    const sign = (change, from = t, key = t.signing) => E2E.signOff({ ...o, ...change }, from, key);
+    r.check(equal(E2E.decodeOff(await sign({ fromHash: new Uint8Array(32) })).fromHash, fromHash), 'signOff sets from_hash');
+    for (const change of [{ generation: 0n }, { generation: -1n }, { generation: 1n << 64n }, { mode: 1 }, { mode: 255 },
+      { timeMs: 0n, expiresMs: 1000n }, { timeMs: -1n }, { expiresMs: o.timeMs }, { expiresMs: o.timeMs - 1n },
+      { expiresMs: o.timeMs + E2E.OFF_MAX_LIFETIME_MS + 1n }, { timeMs: max, expiresMs: max + 1n },
+      { timeMs: min - 1n }, { tenantId: t.tenantId + '-other' }])
+      await r.fails(sign(change), 'signOff refuses ' + Object.keys(change).join('/'));
+    r.check(!!await sign({ expiresMs: o.timeMs + E2E.OFF_MAX_LIFETIME_MS }), 'signOff accepts exactly 30 days');
+    const renamed = { ...t, tenantId: t.tenantId + '-other' }, renamedKey = { ...t.signing, tenantId: renamed.tenantId };
+    await r.fails(sign({}, renamed), 'signOff refuses another public key tenant');
+    await r.fails(sign({}, t, renamedKey), 'signOff refuses another signing key tenant');
+    await r.fails(sign({ tenantId: renamed.tenantId }, renamed), 'signOff requires public and signing key tenants to agree');
+    await r.fails(sign({}, t, next.signing), 'signOff refuses another signing key');
+    const badName = '\ud800';
+    await r.fails(sign({ tenantId: badName }, { ...t, tenantId: badName }, { ...t.signing, tenantId: badName }), 'signOff refuses an unpaired surrogate');
+    r.check(!!await thrown(() => E2E.encodeOff({ ...decoded, tenantId: badName })) &&
+      !!await thrown(() => E2E.offSigInput({ ...o, tenantId: badName })), 'off invalid name cannot be written');
+    const s = await E2E.userKey.fromText(t.text);
+    let key;
+    try {
+      key = await E2E.userKey.signingKey(s, t.tenantId);
+      const pub = await E2E.userKey.publicKeys(s, t.tenantId);
+      r.check(equal(key.sig, pub.sig), 'user signing public key matches userKey.publicKeys');
+      r.check(!!await E2E.verifyRotation(await E2E.signRotation(rot, t, key), t, h), 'user signing key signs rotation');
+      r.check(!!await E2E.verifyOff(await E2E.signOff(o, t, key), t, h), 'user signing key signs off');
+      r.check(!!await thrown(() => E2E.sig.sign(key.sigKey, E2E.offSigInput(o))), 'user signing handle refuses even assembled bytes through sig.sign');
+      r.check(!!await thrown(() => E2E.sig.sign(key.sigKey, utf8('arbitrary bytes'))), 'user signing handle refuses arbitrary bytes');
+      E2E.sig.release(key.sigKey);
+      for (const [name, f] of [
+        ['sig.sign', () => E2E.sig.sign(key.sigKey, utf8('arbitrary bytes'))],
+        ['signRotation', () => E2E.signRotation(rot, t, key)],
+        ['signOff', () => E2E.signOff(o, t, key)],
+      ]) r.check(/not a signature private key/.test(await thrown(f)), name + ' refuses a released signing handle');
+      await r.fails(E2E.userKey.signingKey(s, ''), 'user signing key refuses empty tenant');
+    } finally { if (key) E2E.sig.release(key.sigKey); E2E.wipe(s); }
+    // Number-valued holder fields and times work too; decoded i64s stay BigInt.
+    const numeric = await sign({ generation: 2, timeMs: Number(o.timeMs), expiresMs: Number(o.expiresMs) });
+    r.check(!!await E2E.verifyOff(numeric, t, { generation: 1, maxGenerationStep: 1, nowMs: Number(h.nowMs) }), 'off accepts number holder fields');
+    r.check(!!await E2E.verifyRotation(rotation, t, { generation: 1, maxGenerationStep: 1 }), 'rotation accepts number holder fields');
+    E2E.sig.release(t.signing.sigKey);
+    E2E.sig.release(next.signing.sigKey);
+    return done(r);
+  }
+
   // Overlapping calls (Promise.all) and failures: a counter is used once.
   async function counterTests() {
     const r = R();
@@ -412,7 +584,7 @@
       r.check(last.counter === MAX - 1n && !!await E2E.recordOpen(key, 'log', MAX - 1n, H0, last.ct), 'counter 2^64-2 is sealed and opens');
       await r.fails(end.seal(H0, zero), 'a record sealer stops after counter 2^64-2');
       await r.fails(E2E.recordSeal(key, 'log', MAX, H0, zero), 'a record with counter 2^64-1 is not sealed');
-      const aad = E2E.concat(Uint8Array.of(E2E.VERSION, E2E.KIND.log), H('ffffffffffffffff'), Uint8Array.of(0, H0.length), H0);
+      const aad = E2E.concat(Uint8Array.of(E2E.RECORD_AAD_VERSION, E2E.KIND.log), H('ffffffffffffffff'), Uint8Array.of(0, H0.length), H0);
       const atMax = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: H('00000000ffffffffffffffff'), additionalData: aad, tagLength: 128 }, key, zero));
       await r.fails(E2E.recordOpen(key, 'log', MAX, H0, atMax), '... nor opened');
     }
@@ -468,6 +640,157 @@
     return done(r);
   }
 
+  async function userKeyTests() {
+    const r = R(), { hkdf, userKey, wipe } = E2E;
+    const owned = [];
+    const keep = (b) => { owned.push(b); return b; };
+    const keepSeeds = (s) => { owned.push(...Object.values(s)); return s; };
+    try {
+      // RFC 5869 Appendix A, SHA-256 test cases 1, 2 and 3.
+      const range = (start, n) => Uint8Array.from({ length: n }, (_, i) => start + i);
+      const vectors = [
+        [new Uint8Array(22).fill(0x0b), range(0, 13), range(0xf0, 10),
+          '077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5',
+          '3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865'],
+        [range(0, 80), range(0x60, 80), range(0xb0, 80),
+          '06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244',
+          'b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09' +
+          'da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87'],
+        [new Uint8Array(22).fill(0x0b), H(''), H(''),
+          '19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04',
+          '8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8'],
+      ];
+      let i = 0;
+      for (const [ikm, salt, info, expectedPrk, expectedOkm] of vectors) {
+        keep(ikm);
+        const tag = 'RFC 5869 #' + (++i), prk = keep(await hkdf.extract(salt, ikm));
+        const want = keep(H(expectedOkm));
+        r.check(equal(prk, keep(H(expectedPrk))), tag + ' Extract');
+        r.check(equal(keep(await hkdf.expand(prk, info, want.length)), want), tag + ' Expand');
+        r.check(equal(keep(await hkdf.derive(ikm, salt, info, want.length)), want), tag + ' Extract then Expand');
+      }
+      const prk = keep(new Uint8Array(32).fill(0x42)), empty = H('');
+      for (const L of [0, 8161]) {
+        r.check(!!await thrown(() => hkdf.expand(prk, empty, L)), 'HKDF Expand throws for L = ' + L);
+        r.check(!!await thrown(() => hkdf.derive(prk, empty, empty, L)), 'HKDF throws for L = ' + L);
+      }
+      r.check(!!await thrown(() => hkdf.expand(prk.subarray(0, 31), empty, 32)), 'HKDF Expand throws for a 31-byte PRK');
+      r.check(keep(await hkdf.expand(prk, empty, 8160)).length === 8160, 'HKDF Expand accepts maximum L');
+      r.check(keep(await hkdf.derive(prk, empty, empty, 8160)).length === 8160, 'HKDF accepts maximum L');
+      r.check(equal(keep(await hkdf.extract(empty, prk)), keep(await hkdf.extract(new Uint8Array(32), prk))),
+        'HKDF Extract empty salt equals 32 zero bytes');
+      r.check(equal(keep(await hkdf.derive(prk, empty, empty, 32)), keep(await hkdf.derive(prk, new Uint8Array(32), empty, 32))),
+        'HKDF empty salt equals 32 zero bytes');
+      const longPrk = keep(new Uint8Array(65536).fill(0x42));
+      r.check(equal(keep(await hkdf.expand(longPrk, empty, 32)),
+        keep(await hkdf.expand(keep(await E2E.sha256(longPrk)), empty, 32))), 'HKDF accepts and normalizes a long PRK');
+
+      const s = keep(range(0, 32)), tenantId = 'tenant-a';
+      const seeds = keepSeeds(await userKey.seeds(s, tenantId));
+      const pub = await userKey.publicKeys(s, tenantId), sec = await userKey.decryptionKey(s, tenantId);
+      const encoded = E2E.encodeKeys(pub);
+      r.check(encoded.length === 2564 && equal(encoded, keys(pub.kem, pub.sig)), 'keys: suite and public-key bytes in order');
+      const back = await E2E.decodeKeys(tenantId, encoded);
+      r.check(back && back.tenantId === tenantId && equal(back.kem, pub.kem) && equal(back.sig, pub.sig), 'keys: round trip');
+      const badKeys = [
+        ['one byte short', encoded.slice(0, -1)], ['one byte long', E2E.concat(encoded, Uint8Array.of(0))],
+      ];
+      const changed = (what, f) => { const b = encoded.slice(); f(b); badKeys.push([what, b]); };
+      changed('another kem_id', (b) => { b[0] ^= 1; });
+      changed('another sig_id', (b) => { b[2 + 1216 + 1] ^= 1; });
+      changed('ML-KEM coefficient 3329', (b) => { b[2] = 1; b[3] = (b[3] & 0xf0) | 0x0d; });
+      for (const h of LOW_ORDER) for (const top of [false, true]) {
+        const point = H(h); if (top) point[31] ^= 0x80;
+        changed('a low-order X25519 half', (b) => b.set(point, 2 + 1184));
+      }
+      for (const h of REFUSED_POINTS) changed('an invalid Ed25519 half', (b) => b.set(H(h), b.length - 32));
+      for (const [what, bad] of badKeys) r.check(await E2E.decodeKeys(tenantId, bad) === null, 'keys returns null for ' + what);
+      for (const [what, id] of [['an empty tenant id', ''], ['an unpaired surrogate', '\ud800'], ['an oversized name', 'a'.repeat(65536)]]) {
+        r.check(await E2E.decodeKeys(id, encoded) === null, 'keys returns null for ' + what);
+        for (const name of ['seeds', 'publicKeys', 'decryptionKey'])
+          r.check(!!await thrown(() => userKey[name](s, id)), 'user key ' + name + ' throws for ' + what);
+      }
+      // A browser limitation must not look like a malformed key list.
+      const S = SubtleCrypto.prototype, importKey = S.importKey;
+      try {
+        S.importKey = async () => { throw new DOMException('unavailable', 'NotSupportedError'); };
+        r.check(!!await thrown(() => E2E.decodeKeys(tenantId, encoded)), 'keys throws when WebCrypto cannot check');
+      } finally { S.importKey = importKey; }
+
+      for (const id of [tenantId, 'a', 'ab', '記録']) {
+        const b = utf8(id), salt = E2E.concat(utf8(userKey.TAG), be(b.length, 2), b);
+        const got = keepSeeds(await userKey.seeds(s, id));
+        for (const [name, info] of [['kem', 'kem'], ['mldsa', 'mldsa'], ['ed', 'ed25519']])
+          r.check(equal(got[name], keep(await hkdf.derive(s, salt, utf8(info), 32))), 'user key hand-built ' + info + ' salt: ' + id);
+      }
+      const otherSeeds = keepSeeds(await userKey.seeds(s, 'tenant-b')), otherPub = await userKey.publicKeys(s, 'tenant-b');
+      const a = keepSeeds(await userKey.seeds(s, 'a')), ab = keepSeeds(await userKey.seeds(s, 'ab'));
+      for (const name of ['kem', 'mldsa', 'ed']) {
+        r.check(!equal(seeds[name], otherSeeds[name]), 'tenant id separates ' + name + ' seeds');
+        r.check(!equal(a[name], ab[name]), 'length-prefixed names separate ' + name + ' seeds');
+      }
+      r.check(!equal(pub.kem, otherPub.kem) && !equal(pub.sig, otherPub.sig), 'tenant id separates public keys');
+      r.check(!equal(seeds.kem, seeds.mldsa) && !equal(seeds.kem, seeds.ed) && !equal(seeds.mldsa, seeds.ed),
+        'user key seed purposes are separated');
+      r.check(sec.tenantId === tenantId && equal(sec.kem, pub.kem) && equal(sec.sig, pub.sig), 'decryption key has the same public keys');
+      const { enc, ss } = await E2E.kem.encap(sec.kem);
+      keep(ss);
+      r.check(equal(keep(await E2E.kem.decap(sec.kemKey, enc)), ss), 'user key decryption key decapsulates for its public key');
+      const another = keep(s.slice()); another[0] ^= 1;
+      const anotherPub = await userKey.publicKeys(another, tenantId);
+      r.check(!equal(pub.kem, anotherPub.kem) && !equal(pub.sig, anotherPub.sig), 'different user keys separate public keys');
+      keepSeeds(await userKey.seeds(s, 'a'.repeat(65535)));
+      r.check(true, 'user key accepts maximum name length');
+      const fresh = keep(userKey.generate()), fresh2 = keep(userKey.generate());
+      r.check(fresh.length === 32 && fresh2.length === 32 && !equal(fresh, fresh2), 'user key generator makes fresh secrets');
+      // Older engines use noble and Ed25519 JWK export to recover public keys.
+      const getPublicKey = S.getPublicKey;
+      try {
+        S.getPublicKey = undefined;
+        const fallback = await userKey.publicKeys(s, tenantId);
+        r.check(equal(pub.kem, fallback.kem) && equal(pub.sig, fallback.sig), 'user key public keys agree without getPublicKey');
+      } finally {
+        if (getPublicKey) S.getPublicKey = getPublicKey; else delete S.getPublicKey;
+      }
+
+      const text = await userKey.toText(s), compact = text.slice(5).replace(/-/g, '');
+      const s1 = keep(s.slice());
+      const pendingText = userKey.toText(s1), pendingSeeds = userKey.seeds(s1, 'tenant-a').then(keepSeeds);
+      wipe(s1);
+      const [copiedText, copiedSeeds] = await Promise.all([pendingText, pendingSeeds]);
+      r.check(copiedText === text, 'user key text survives caller wiping the input before await');
+      for (const name of ['kem', 'mldsa', 'ed'])
+        r.check(equal(copiedSeeds[name], seeds[name]), 'user key ' + name + ' seed survives caller wiping the input before await');
+      r.check(text.length === 77 && text.startsWith('abk1-'), 'user key text length and prefix');
+      r.check(/^abk1-(?:[A-Z2-7]{4}-){14}[A-Z2-7]{2}$/.test(text), 'user key text groups of four and final two');
+      const decoded = keep(await userKey.fromText(text));
+      r.check(decoded && equal(decoded, s), 'user key text round trip');
+      const checkInput = keep(E2E.concat(utf8(userKey.CHECK_TAG), s)), check = keep(await E2E.sha256(checkInput));
+      r.check(compact === E2E.base32(keep(E2E.concat(s, check.subarray(0, 4)))), 'user key text has first four SHA-256 check bytes');
+      for (const [what, variant] of [
+        ['lower case', text.toLowerCase()], ['upper case', text.toUpperCase()], ['no dashes', text.replace(/-/g, '')],
+        ['spaces', text.replace(/-/g, ' ')], ['extra dashes', '--' + text.split('').join('-') + '---'],
+      ]) {
+        const got = keep(await userKey.fromText(variant));
+        r.check(got && equal(got, s), 'user key text accepts ' + what);
+      }
+      const flip = (c) => c === 'A' ? 'B' : 'A', alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+      for (const [what, variant] of [
+        ['changed check character', text.slice(0, -2) + flip(text.at(-2)) + text.at(-1)],
+        ['changed secret character', text.slice(0, 5) + flip(text[5]) + text.slice(6)],
+        ['abk2 prefix', 'abk2-' + text.slice(5)], ['no prefix', text.slice(5)],
+        ['too short', text.slice(0, -1)], ['too long', text + 'A'],
+        ...['0', '1', '8'].map((c) => ['outside alphabet ' + c, text.slice(0, 5) + c + text.slice(6)]),
+        ['non-zero padding bits', text.slice(0, -1) + alphabet[alphabet.indexOf(text.at(-1)) | 1]], ['empty string', ''],
+        ['tab', text + '\t'], ['non-ASCII case folding', text.replace('k', '\u212a')],
+      ]) r.check(await userKey.fromText(variant) === null, 'user key text refuses ' + what);
+      const ones = keep(new Uint8Array(32).fill(255)), allOnes = await userKey.toText(ones);
+      for (const c of ['0', '1', '8'])
+        r.check(await userKey.fromText(allOnes.slice(0, 5) + c + allOnes.slice(6)) === null, 'user key all-one text refuses ' + c);
+    } finally { wipe(...owned); }
+    return done(r);
+  }
+
   // Runs on its own page, where run.mjs has put a Uint8Array that records
   // every array e2e.js makes (LEAK.all). After each operation, also one that
   // fails half way, none may still hold a raw secret that was given to or came
@@ -475,7 +798,7 @@
   async function leakTests() {
     const r = R();
     const S = SubtleCrypto.prototype, orig = {};
-    const names = ['importKey', 'deriveBits', 'encrypt', 'decrypt', 'sign', 'verify', 'digest', 'exportKey', 'generateKey', 'encapsulateBits', 'decapsulateBits'];
+    const names = ['importKey', 'deriveBits', 'encrypt', 'decrypt', 'sign', 'verify', 'digest', 'exportKey', 'generateKey', 'getPublicKey', 'encapsulateBits', 'decapsulateBits'];
     let secrets = [], calls = 0, failAt = -1;
     let hmacKeys = new WeakSet(), randoms = [], digested = new Set(), jsKeys = [];
     const add = (what, b) => {
@@ -491,9 +814,10 @@
         if (calls++ === failAt) throw new Error('injected');
         if (n === 'importKey' && (a[0] === 'pkcs8' || a[0] === 'raw-seed' || (a[0] === 'raw' && /AES|HMAC/.test(a[2].name || a[2])))) add(a[0] === 'raw' ? a[2].name || a[2] : a[0], bytes(a[1]));
         const out = await orig[n].apply(this, a);
-        // An HMAC under a secret key gives a secret; under zeros (the empty
-        // salt) a hash of public labels.
-        if (n === 'importKey' && a[0] === 'raw' && /HMAC/.test(a[2].name) && bytes(a[1]).some((x) => x)) hmacKeys.add(out);
+        // An HMAC gives a secret under a secret key or over a user key,
+        // including with the empty HKDF salt. HPKE's public labels do not.
+        if (n === 'importKey' && a[0] === 'raw' && /HMAC/.test(a[2].name) &&
+          (bytes(a[1]).some((x) => x) || secrets.some(([what]) => what === 'user key'))) hmacKeys.add(out);
         if (n === 'sign' && hmacKeys.has(a[1])) add('HMAC output', bytes(out));
         if (n === 'decrypt') add('plaintext', bytes(out));
         // times the base point is the public key, not a secret
@@ -534,9 +858,26 @@
       const ct = await sender.ctx.seal(aad, text);
       sender.ctx.wipe();
       const { enc } = await E2E.kem.encap(t.kem);
+      const envelope = (await E2E.sealEnvelope(t, m, text)).envelope;
+      const km = { ...m, kind: 'key' }, ek = H('0011223344556677');
+      const keyEnvelope = (await E2E.sealEnvelope(t, km, ek)).envelope;
+      // A null open is a failed operation too, including injected failures.
+      const opened = (x) => { if (!x) throw new Error('open failed'); return x; };
       // What the caller gets back holds the secret when it succeeds; then only
       // the failures count.
       const { ctx } = await E2E.setupBaseS(t.kem, utf8('i'));
+      // The caller owns this fixed secret; run() watches only later copies.
+      const s = H('000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f');
+      const userText = await E2E.userKey.toText(s);
+      const offTenant = await E2E.userKey.publicKeys(s, 't');
+      const offSigning = await E2E.userKey.signingKey(s, 't');
+      const userOperation = (f) => () => { add('user key', s); return f(); };
+      const withoutGetPublicKey = async (f) => {
+        const getPublicKey = S.getPublicKey;
+        try { S.getPublicKey = undefined; return await f(); } finally {
+          if (getPublicKey) S.getPublicKey = getPublicKey; else delete S.getPublicKey;
+        }
+      };
       for (const [name, returnsSecret, f] of [
         ['HPKE setup + seal + export', false, async () => {
           const { ctx } = await E2E.setupBaseS(t.kem, info);
@@ -546,6 +887,21 @@
           const ctx = await E2E.setupBaseR(sender.enc, t.kemKey, info);
           let pt;
           try { pt = await ctx.open(aad, ct); await recordKeyFrom(ctx, E2E.EXPORT.chunk); } finally { E2E.wipe(pt); ctx.wipe(); }
+        }],
+        ['sealEnvelope', false, () => E2E.sealEnvelope(t, m, text)],
+        ['sealEnvelope + export', true, () => E2E.sealEnvelope(t, m, text, { exportLabel: 'chunk-key' })],
+        ['openEnvelope', false, async () => {
+          const x = opened(await E2E.openEnvelope(t, m, envelope));
+          E2E.wipe(x.pt);
+        }],
+        ['openEnvelope + export', true, async () => {
+          const x = opened(await E2E.openEnvelope(t, m, envelope, { exportLabel: 'chunk-key' }));
+          E2E.wipe(x.pt);
+          return x.exported;
+        }],
+        ['openKeyRecord', false, async () => opened(await E2E.openKeyRecord(t, km, keyEnvelope, ek))],
+        ['openKeyRecord wrong ek', false, async () => {
+          if (await E2E.openKeyRecord(t, km, keyEnvelope, H('8899aabbccddeeff'))) throw new Error('wrong ek opened');
         }],
         // Two rounds of HKDF: the first block goes into the second.
         ['a 64-byte export', false, async () => E2E.wipe(await ctx.export(utf8('x'), 64))],
@@ -561,6 +917,27 @@
         ['sig.importSeeds', false, (b) => E2E.sig.importSeeds(b[0], b[1], g.publicKey)],
         ['kem.encap', true, () => E2E.kem.encap(t.kem)],
         ['kem.decap', true, () => E2E.kem.decap(t.kemKey, enc)],
+        ['userKey.seeds', true, userOperation(() => E2E.userKey.seeds(s, 't'))],
+        ['userKey.publicKeys', false, userOperation(() => E2E.userKey.publicKeys(s, 't'))],
+        ['userKey.signingKey', false, userOperation(async () => E2E.sig.release((await E2E.userKey.signingKey(s, 't')).sigKey))],
+        ['signOff', false, () => E2E.signOff({ tenantId: 't', generation: 2n, timeMs: 1n, expiresMs: 1000n }, offTenant, offSigning)],
+        ['userKey.decryptionKey', false, userOperation(() => E2E.userKey.decryptionKey(s, 't'))],
+        ['userKey.publicKeys without getPublicKey', false,
+          userOperation(() => withoutGetPublicKey(() => E2E.userKey.publicKeys(s, 't')))],
+        ['userKey.decryptionKey without getPublicKey', false,
+          userOperation(() => withoutGetPublicKey(() => E2E.userKey.decryptionKey(s, 't')))],
+        ['userKey.signingKey without getPublicKey', false,
+          userOperation(() => withoutGetPublicKey(async () => E2E.sig.release((await E2E.userKey.signingKey(s, 't')).sigKey)))],
+        ['userKey.toText', false, userOperation(() => E2E.userKey.toText(s))],
+        ['userKey.fromText', false, userOperation(async () => E2E.wipe(await E2E.userKey.fromText(userText)))],
+        ['userKey.fromText wrong check', false,
+          userOperation(() => E2E.userKey.fromText(userText.slice(0, -2) + (userText.at(-2) === 'A' ? 'B' : 'A') + userText.at(-1)))],
+        ['userKey.fromText bad padding', false,
+          userOperation(() => E2E.userKey.fromText(userText.slice(0, -1) + 'B'))],
+        ['userKey.fromText bad alphabet', false,
+          userOperation(() => E2E.userKey.fromText(userText.slice(0, -1) + '0'))],
+        ['hkdf.derive', false, userOperation(async () => E2E.wipe(await E2E.hkdf.derive(s, utf8('salt'), utf8('info'), 64)))],
+        ['hkdf.derive empty salt', false, userOperation(async () => E2E.wipe(await E2E.hkdf.derive(s, H(''), utf8('info'), 64)))],
       ]) {
         // The caller's own copies of the seeds, made before run() counts.
         const own = name === 'kem.importSeed' || name === 'sig.importSeeds';
@@ -570,19 +947,23 @@
           try { return await run(() => f(copies), at); } finally { E2E.wipe(...copies); }
         };
         const whole = await clean(-1), total = calls;
-        r.check(whole.ok && whole.seen > 0, `${name} works, and handles secrets (${whole.seen} seen)`);
+        // Native signOff uses its opaque key without making secret byte arrays.
+        r.check(whole.ok && (whole.seen > 0 || name === 'signOff'), `${name} works (${whole.seen} secrets seen)`);
         if (!returnsSecret) r.check(whole.held.length === 0, `${name} wipes its arrays: left ${whole.held}`);
-        // An imported key keeps its expanded form; nothing else does.
-        if (!own) r.check(whole.jsKeys === 0, `${name} wipes the expanded keys`);
+        // An imported key keeps its expanded form; signing handles are released.
+        if (!own && !name.startsWith('userKey.decryptionKey')) r.check(whole.jsKeys === 0, `${name} wipes the expanded keys`);
         const left = [];
         for (let at = 0; at < total; at++) {
           const x = await clean(at);
           if (!x.ok && x.jsKeys) x.held.push('expanded key');
-          if (!x.ok && x.held.length) left.push(`call ${at}: ${x.held}`);
+          if ((!x.ok || !returnsSecret) && x.held.length) left.push(`call ${at}: ${x.held}`);
         }
         r.check(left.length === 0, `${name} wipes its arrays when WebCrypto fails: left ${left.join('; ')}`);
         r.notes.push(`${name}: ${total} WebCrypto calls, each made to fail once`);
       }
+      E2E.sig.release(offSigning.sigKey);
+      E2E.wipe(s, k.seed, g.mldsaSeed, g.edSeed);
+      ctx.wipe();
     } finally {
       for (const n of names) if (orig[n]) S[n] = orig[n];
       Crypto.prototype.getRandomValues = getRandomValues;
@@ -599,7 +980,7 @@
     const t = state.tenant = await tenantKeys('tenant-js-' + await mode());
     return {
       tenantId: t.tenantId, kem: b64u(t.kem), sig: b64u(t.sig),
-      keyId: b64u(await E2E.keyId(t)), pairingCode: await E2E.pairingCode(t),
+      keyId: b64u(await E2E.keyId(t)), pairingCode: await E2E.pairingCode(t), userKey: t.text,
     };
   }
 
@@ -675,44 +1056,50 @@
   async function localTests() {
     const r = R();
     const t = state.tenant, other = await tenantKeys(t.tenantId);
-    const keyId = await E2E.keyId(t), text = utf8('door sensor 3 tripped');
+    const text = utf8('door sensor 3 tripped');
     for (const kind of Object.keys(E2E.KIND)) {
       const m = { tenantId: t.tenantId, appId: 'app-1', kind, seq: 42n, timeMs: 1766300000123n };
-      const aad = E2E.buildAad(m, keyId), { enc, ctx } = await E2E.setupBaseS(t.kem, E2E.infoFor(kind));
-      const back = await E2E.setupBaseR(enc, t.kemKey, E2E.infoFor(kind));
-      try {
-        const ct = await ctx.seal(aad, text);
-        r.check(equal(await back.open(aad, ct), text), `${kind}: local HPKE round trip`);
-        for (const at of [9, 1088 + 9]) {
-          const bad = enc.slice(); bad[at] ^= 1;
-          await r.fails(openMessage(m, bad, ct, t), `${kind}: changed enc byte ${at} fails`);
-        }
-        const bad = ct.slice(); bad[0] ^= 1;
-        await r.fails(openMessage(m, enc, bad, t), `${kind}: changed ct fails`);
-        for (const [k, v] of [['tenantId', 'tenant-b'], ['appId', 'app-2'], ['kind', kind === 'log' ? 'event' : 'log'], ['seq', 43n], ['timeMs', 1766300000124n]])
-          await r.fails(openMessage({ ...m, [k]: v }, enc, ct, t), `${kind}: changed AAD ${k} fails`);
-        // Keep the AAD and change only HPKE info.
-        const wrongInfo = await E2E.setupBaseR(enc, t.kemKey, E2E.infoFor(kind === 'log' ? 'event' : 'log'));
-        try { await r.fails(wrongInfo.open(aad, ct), `${kind}: another info does not open`); } finally { wrongInfo.wipe(); }
-        await r.fails(openMessage(m, enc, ct, { ...t, kemKey: other.kemKey }), `${kind}: wrong tenant private key fails`);
-        await r.fails(openMessage(m, enc, ct, other), `${kind}: another tenant key fails`);
-        const chunk = await ctx.export(utf8(E2E.EXPORT.chunk), 32), live = await ctx.export(utf8(E2E.EXPORT.live), 32);
-        const chunkBack = await back.export(utf8(E2E.EXPORT.chunk), 32), liveBack = await back.export(utf8(E2E.EXPORT.live), 32);
-        r.check(equal(chunk, chunkBack) && equal(live, liveBack) && !equal(chunk, live), `${kind}: exported keys match and labels differ`);
-        E2E.wipe(chunk, live, chunkBack, liveBack);
-        for (const label of [E2E.EXPORT.chunk, E2E.EXPORT.live]) {
-          const sk = await recordKeyFrom(ctx, label), rk = await recordKeyFrom(back, label);
-          const sealer = new E2E.RecordSealer(sk, kind), opener = new E2E.RecordOpener(rk, kind);
-          const header = utf8('record header'), changed = header.slice(); changed[0] ^= 1;
-          for (const pt of [H(''), text]) {
-            const { counter, ct } = await sealer.seal(header, pt);
-            await r.fails(E2E.recordOpen(rk, kind, counter, changed, ct), `${kind} ${label}: changed header fails`);
-            await r.fails(E2E.recordOpen(rk, kind, counter + 1n, header, ct), `${kind} ${label}: other counter fails`);
-            r.check(equal(await opener.open(counter, header, ct), pt), `${kind} ${label}: record opens`);
-            await r.fails(opener.open(counter, header, ct), `${kind} ${label}: replay refused`);
+      for (const pt of [H(''), text, randBig(100000)]) {
+        const sealed = await E2E.sealEnvelope(t, m, pt, { exportLabel: 'chunk-key' });
+        const opened = await E2E.openEnvelope(t, m, sealed.envelope, { exportLabel: 'chunk-key' });
+        const live = await E2E.openEnvelope(t, m, sealed.envelope, { exportLabel: 'live-key' });
+        try {
+          r.check(sealed.envelope.length === pt.length + 1165, `${kind}: envelope size ${pt.length}`);
+          r.check(opened && equal(opened.pt, pt), `${kind}: envelope round trip ${pt.length}`);
+          r.check(opened && live && equal(sealed.exported, opened.exported) && !equal(opened.exported, live.exported),
+            `${kind}: exported chunk-key matches and differs from live-key`);
+          if (pt !== text) continue;
+          for (const at of envelopeOffsets(sealed.envelope)) {
+            const bad = sealed.envelope.slice(); bad[at] ^= 1;
+            r.check(await E2E.openEnvelope(t, m, bad) === null, `${kind}: changed envelope byte ${at} fails`);
           }
+          for (const [k, v] of changedMeta(m))
+            r.check(await E2E.openEnvelope(t, { ...m, [k]: v }, sealed.envelope) === null, `${kind}: changed metadata ${k} fails`);
+          r.check(await E2E.openEnvelope({ ...t, kemKey: other.kemKey }, m, sealed.envelope) === null, `${kind}: wrong private key fails`);
+          r.check(await E2E.openEnvelope(other, m, sealed.envelope) === null, `${kind}: another tenant key fails`);
+        } finally {
+          E2E.wipe(sealed.exported);
+          if (opened) E2E.wipe(opened.pt, opened.exported);
+          if (live) E2E.wipe(live.pt, live.exported);
         }
-      } finally { ctx.wipe(); back.wipe(); }
+      }
+    }
+    {
+      // One data key across kinds; the sequence number is the counter.
+      const raw = rand(32), ek = rand(8);
+      let key;
+      try { key = await E2E.importRecordKey(raw); } finally { E2E.wipe(raw); }
+      const records = [];
+      for (const kind of Object.keys(E2E.KIND).filter((k) => k !== 'key')) {
+        const h = { tenantId: t.tenantId, appId: 'app-1', kind, seq: 9007199254740993n + BigInt(records.length), atMs: -2n, ek };
+        const pt = records.length % 2 ? text : H(''), ct = await E2E.sealEpochRecord(key, h, pt);
+        r.check(equal(ct, await E2E.recordSeal(key, kind, h.seq, E2E.recordHeader(h), pt)), `${kind}: epoch counter is seq`);
+        for (const [k, v] of changedHeader(h))
+          r.check(await E2E.openEpochRecord(key, { ...h, [k]: v }, ct) === null, `${kind}: changed header ${k} fails`);
+        records.push({ h, ct, pt });
+      }
+      for (const { h, ct, pt } of records.slice().reverse())
+        r.check(equal(await E2E.openEpochRecord(key, h, ct), pt), `${h.kind}: epoch record opens in reverse order`);
     }
     {
       // The Ed25519 half signs M', not the message.
@@ -728,11 +1115,11 @@
     const r2 = await tenantKeys(t.tenantId);
     const rot = await E2E.signRotation({ tenantId: t.tenantId, generation: 2n, newKem: r2.kem, newSig: r2.sig, timeMs: 1n }, t, t.signing);
     const rot3 = await E2E.signRotation({ tenantId: t.tenantId, generation: 3n, newKem: r2.kem, newSig: r2.sig, timeMs: 1n }, t, t.signing);
-    r.check(!!await E2E.verifyRotation(rot, t, 1n) && !await E2E.verifyRotation(rot, t, 2n) && !await E2E.verifyRotation(rot, t, 5n), 'rotation generations');
-    r.check(!await E2E.verifyRotation(rot, other, 1n), 'a rotation under another tenant key fails');
+    r.check(!!await E2E.verifyRotation(rot, t, holder(1n)) && !await E2E.verifyRotation(rot, t, holder(2n)) && !await E2E.verifyRotation(rot, t, holder(5n)), 'rotation generations');
+    r.check(!await E2E.verifyRotation(rot, other, holder(1n)), 'a rotation under another tenant key fails');
     await rotationTests(r, t);
     const step = await mode() === 'native' ? 7 : 61;
-    for (const [what, b, b2, f] of [['rotation', rot, rot3, (x) => E2E.verifyRotation(x, t, 1n)]]) {
+    for (const [what, b, b2, f] of [['rotation', rot, rot3, (x) => E2E.verifyRotation(x, t, holder(1n))]]) {
       let pass = 0;
       for (let i = 0; i < b.length; i += i < 40 ? 1 : step) { const x = b.slice(); x[i] ^= 4; if (await f(x)) pass++; }
       for (let i = 0; i < b.length; i++) if (await f(b.slice(0, i))) pass++;
@@ -741,6 +1128,112 @@
       for (const [name, sg] of brokenSigs(b.slice(-2484), b2.slice(-2484)))
         r.check(!await f(E2E.concat(b.slice(0, -2484), sg)), `${what}: ${name} fails`);
     }
+    return done(r);
+  }
+
+  async function envelopeTests() {
+    const r = R(), t = state.tenant, other = await tenantKeys(t.tenantId);
+    const m = { tenantId: t.tenantId, appId: 'app-1', kind: 'key', seq: 9n, timeMs: 1766300000123n };
+    const ek = rand(8), sealed = await E2E.sealEnvelope(t, m, ek, { exportLabel: 'chunk-key' });
+    try {
+      const e = E2E.decodeEnvelope(sealed.envelope);
+      r.check(equal(E2E.encodeEnvelope(e), sealed.envelope), 'envelope encoding round trip');
+      r.check(e.keyId.length === 16 && e.enc.length === 1120 && e.ct.length === 24, 'envelope field sizes');
+      const bad = [];
+      for (const ver of [1, 3]) {
+        const b = sealed.envelope.slice(); b[0] = ver; bad.push(['version ' + ver, b]);
+      }
+      for (const [name, at] of [['KEM', 1], ['KDF', 3], ['AEAD', 5]]) {
+        const b = sealed.envelope.slice(); b[at + 1] ^= 1; bad.push([name + ' suite', b]);
+      }
+      for (const len of [15, 17])
+        bad.push(['key_id length ' + len, E2E.concat(sealed.envelope.slice(0, 7), str(new Uint8Array(len)), e.enc, be(e.ct.length, 4), e.ct)]);
+      for (const delta of [-1, 1]) {
+        const b = sealed.envelope.slice(); b.set(be(e.ct.length + delta, 4), 1145); bad.push(['ct_len ' + delta, b]);
+      }
+      bad.push(['trailing byte', E2E.concat(sealed.envelope, H('00'))]);
+      bad.push(['ct shorter than tag', E2E.encodeEnvelope({ ...e, ct: e.ct.slice(0, 15) })]);
+      for (let i = 0; i < sealed.envelope.length; i++) bad.push(['cut at ' + i, sealed.envelope.slice(0, i)]);
+      for (const [what, bytes] of bad) {
+        r.check(!!await thrown(() => E2E.decodeEnvelope(bytes)), 'decode refuses ' + what);
+        r.check(await E2E.openEnvelope(t, m, bytes) === null, 'open refuses ' + what);
+      }
+      for (const len of [15, 17])
+        r.check(!!await thrown(() => E2E.encodeEnvelope({ ...e, keyId: new Uint8Array(len) })), 'encode refuses key_id length ' + len);
+      await r.fails(E2E.sealEnvelope(t, { ...m, tenantId: 'another' }, ek), 'seal refuses another tenant');
+      for (const kind of [0, 9, 11, 'unknown']) {
+        await r.fails(E2E.sealEnvelope(t, { ...m, kind }, ek), 'seal refuses kind ' + kind);
+        r.check(await E2E.openEnvelope(t, { ...m, kind }, sealed.envelope) === null, 'open refuses kind ' + kind);
+      }
+
+      const wrong = await E2E.sealEnvelope(other, m, ek);
+      const changed = sealed.envelope.slice(); changed[9] ^= 1;
+      const S = SubtleCrypto.prototype, decap = S.decapsulateBits, lib = globalThis.E2E_PQC;
+      let calls = 0;
+      try {
+        if (decap) S.decapsulateBits = function (...a) { calls++; return decap.apply(this, a); };
+        globalThis.E2E_PQC = { ...lib, ml_kem768: { ...lib.ml_kem768,
+          decapsulate: (...a) => { calls++; return lib.ml_kem768.decapsulate(...a); } } };
+        for (const [what, bytes] of [['another key', wrong.envelope], ['changed key_id', changed]]) {
+          calls = 0;
+          r.check(await E2E.openEnvelope(t, m, bytes) === null && calls === 0, what + ' refused before decapsulation');
+        }
+        calls = 0;
+        r.check(await E2E.openEnvelope(t, { ...m, tenantId: t.tenantId + 'x' }, sealed.envelope) === null && calls === 0,
+          'wrong tenant metadata refused before decapsulation');
+        calls = 0;
+        const opened = await E2E.openEnvelope(t, m, sealed.envelope);
+        try { r.check(opened && equal(opened.pt, ek) && calls === 1, 'matching envelope decapsulates exactly once'); }
+        finally { if (opened) E2E.wipe(opened.pt); }
+        // Missing platform support must stay distinguishable from bad input.
+        const unsupported = () => { throw new DOMException('injected', 'NotSupportedError'); };
+        if (decap) S.decapsulateBits = unsupported;
+        globalThis.E2E_PQC = { ...lib, ml_kem768: { ...lib.ml_kem768, decapsulate: unsupported } };
+        for (const [name, f] of [
+          ['openEnvelope', () => E2E.openEnvelope(t, m, sealed.envelope)],
+          ['openKeyRecord', () => E2E.openKeyRecord(t, m, sealed.envelope, ek)],
+        ]) {
+          let nameOfError;
+          try { await f(); } catch (err) { nameOfError = err.name; }
+          r.check(nameOfError === 'NotSupportedError', name + ' propagates unsupported');
+        }
+      } finally {
+        if (decap) S.decapsulateBits = decap; else delete S.decapsulateBits;
+        globalThis.E2E_PQC = lib;
+      }
+
+      const key = await E2E.openKeyRecord(t, m, sealed.envelope, ek);
+      r.check(key instanceof CryptoKey && !key.extractable && key.algorithm.name === 'AES-GCM', 'key record imports a non-extractable AES-GCM key');
+      const h = { tenantId: t.tenantId, appId: m.appId, kind: 'log', seq: m.seq, atMs: m.timeMs, ek };
+      const pt = utf8('a record under the exported data key');
+      const ct = await E2E.sealEpochRecord(await E2E.importRecordKey(sealed.exported), h, pt);
+      r.check(key && equal(await E2E.openEpochRecord(key, h, ct), pt), 'key record opens a record under the exported key');
+      r.check(await E2E.openKeyRecord(t, m, sealed.envelope, Uint8Array.from(ek, (v) => v ^ 1)) === null, 'key record refuses another ek');
+      for (const len of [7, 9]) {
+        const short = await E2E.sealEnvelope(t, m, len === 7 ? ek.slice(0, 7) : E2E.concat(ek, H('a5')));
+        r.check(await E2E.openKeyRecord(t, m, short.envelope, ek) === null, 'key record refuses plaintext length ' + len);
+        r.check(await E2E.openKeyRecord(t, m, sealed.envelope, new Uint8Array(len)) === null, 'key record refuses ek length ' + len);
+      }
+      const nonKey = { ...m, kind: 'log' }, nonKeyEnvelope = await E2E.sealEnvelope(t, nonKey, ek);
+      r.check(await E2E.openKeyRecord(t, nonKey, nonKeyEnvelope.envelope, ek) === null, 'key record refuses a valid non-key envelope');
+      for (const [k, v] of changedMeta(m))
+        r.check(await E2E.openKeyRecord(t, { ...m, [k]: v }, sealed.envelope, ek) === null, 'key record refuses changed ' + k);
+
+      r.check(hex.to(E2E.recordHeader({ tenantId: 't1', appId: 'app', kind: 'thumb', seq: 0x0102030405060708n,
+        atMs: -2n, ek: H('0011223344556677') })) ===
+        '02' + '0002' + '7431' + '0003' + '617070' + '02' + '0102030405060708' + 'fffffffffffffffe' + '0011223344556677', 'record header layout');
+      const invalid = [
+        ...[0, 9, 10, 11, 'key', 'unknown'].map((kind) => ({ ...h, kind })),
+        ...[7, 9].map((len) => ({ ...h, ek: new Uint8Array(len) })),
+        ...['tenantId', 'appId'].flatMap((field) => ['\ud800', 'x'.repeat(65536)].map((name) => ({ ...h, [field]: name }))),
+      ];
+      for (const bad of invalid) {
+        r.check(!!await thrown(() => E2E.recordHeader(bad)), 'record header refuses invalid fields');
+        await r.fails(E2E.sealEpochRecord(key, bad, pt), 'epoch seal refuses invalid header');
+        r.check(await E2E.openEpochRecord(key, bad, ct) === null, 'epoch open refuses invalid header');
+      }
+      r.check(await E2E.openEpochRecord(key, h, ct.slice(0, -1)) === null, 'epoch open refuses a cut ciphertext');
+    } finally { E2E.wipe(sealed.exported); }
     return done(r);
   }
 
@@ -754,13 +1247,13 @@
     const d = E2E.decodeRotation(s12);
     r.check(equal(d.fromHash, await E2E.tenantKeyHash(t)) && s12.length === 1 + 2 + 2 + t.tenantId.length + 32 + 8 + 2564 + 8 + 2484,
       'a rotation carries the full hash of the key it replaces');
-    r.check(!!await E2E.verifyRotation(s12, t, 1n) && !!await E2E.verifyRotation(s12, t, 0n) && !!await E2E.verifyRotation(s23, p2, 2n) && !!await E2E.verifyRotation(s23, p2, 0n),
+    r.check(!!await E2E.verifyRotation(s12, t, holder(1n)) && !!await E2E.verifyRotation(s12, t, holder(0n)) && !!await E2E.verifyRotation(s23, p2, holder(2n)) && !!await E2E.verifyRotation(s23, p2, holder(0n)),
       'decryption-key-only rotations verify in turn');
     // The replay: the K1 -> K2 statement shown to a holder of K3 that does not
     // know its generation. Its signature is good.
-    r.check(await E2E.sig.verify(p3.sig, E2E.rotationSigInput(d), d.sig) && !await E2E.verifyRotation(s12, p3, 0n) && !await E2E.verifyRotation(s12, p3, 1n),
+    r.check(await E2E.sig.verify(p3.sig, E2E.rotationSigInput(d), d.sig) && !await E2E.verifyRotation(s12, p3, holder(0n)) && !await E2E.verifyRotation(s12, p3, holder(1n)),
       'an old rotation is not replayed to the holder of a later key');
-    r.check(!await E2E.verifyRotation(s23, t, 0n) && !await E2E.verifyRotation(s23, p3, 0n), 'a rotation from another key is refused');
+    r.check(!await E2E.verifyRotation(s23, t, holder(0n)) && !await E2E.verifyRotation(s23, p3, holder(0n)), 'a rotation from another key is refused');
     const nextSigning = n2.signing;
     await r.fails(E2E.signRotation({ tenantId: t.tenantId, generation: 2n, newKem: p2.kem, newSig: p2.sig, timeMs: 1n }, t, nextSigning),
       'the new key signs no rotation from the current one');
@@ -771,70 +1264,71 @@
   async function openCpp(out) {
     const r = R();
     const t = state.tenant;
+    const s = await E2E.userKey.fromText(out.cppTenant.userKey);
+    try {
+      const pub = s && await E2E.userKey.publicKeys(s, out.cppTenant.tenantId);
+      r.check(pub && b64u(pub.kem) === out.cppTenant.kem && b64u(pub.sig) === out.cppTenant.sig,
+        "C++'s user key derives C++'s tenant keys");
+    } finally { E2E.wipe(s); }
     r.check(out.keyId === b64u(await E2E.keyId(t)), 'C++ key_id matches');
     r.check(out.pairingCode === await E2E.pairingCode(t), 'C++ pairing code matches');
     let opened = 0, swept = 0;
     for (const e of out.hpke) {
-      const m = meta(e.meta), enc = unb64u(e.enc), ct = unb64u(e.ct), want = unb64u(e.pt);
-      const tag = `cpp HPKE seq ${e.meta.seq} kind ${e.meta.kind}`;
+      const m = meta(e.meta), envelope = unb64u(e.envelope), want = unb64u(e.pt);
+      const tag = `cpp envelope seq ${e.meta.seq} kind ${e.meta.kind}`;
+      const back = await E2E.openEnvelope(t, m, envelope);
       try {
-        const pt = await openMessage(m, enc, ct, t);
-        r.check(equal(pt, want), tag + ' plaintext');
-        opened++;
-      } catch (err) { r.check(false, tag + ' open: ' + err); }
-      if (ct.length < 1000 && swept < 4) {
-        for (const [name, bytes] of [['enc', enc], ['ct', ct]]) {
-          const positions = new Set([0, bytes.length - 1]);
-          for (let i = 0; i < bytes.length; i += 97) positions.add(i);
-          for (const i of positions) {
-            const x = bytes.slice(); x[i] ^= 1 << (i % 8);
-            await r.fails(openMessage(m, name === 'enc' ? x : enc, name === 'ct' ? x : ct, t), tag + ` changed ${name} byte ${i} fails`);
-          }
+        r.check(back && equal(back.pt, want), tag + ' plaintext');
+        if (back && equal(back.pt, want)) opened++;
+      } finally { if (back) E2E.wipe(back.pt); }
+      if (want.length < 1000 && swept < 4) {
+        for (const i of envelopeOffsets(envelope)) {
+          const x = envelope.slice(); x[i] ^= 1 << (i % 8);
+          r.check(await E2E.openEnvelope(t, m, x) === null, tag + ` changed byte ${i} fails`);
         }
         swept++;
       }
-      await r.fails(openMessage({ ...m, seq: m.seq + 1n }, enc, ct, t), tag + ' other seq fails');
-      await r.fails(openMessage({ ...m, appId: m.appId + 'x' }, enc, ct, t), tag + ' other app fails');
+      for (const [k, v] of changedMeta(m))
+        r.check(await E2E.openEnvelope(t, { ...m, [k]: v }, envelope) === null, tag + ' changed ' + k + ' fails');
     }
-    r.notes.push(`opened ${opened} C++ HPKE messages, changed bytes throughout ${swept} small ones`);
+    r.check(out.hpke.length === 32 && opened === 32, 'opened 32 C++ envelopes');
+    r.notes.push(`opened ${opened} C++ envelopes, changed bytes throughout ${swept} small ones`);
 
-    for (const [name, kind] of [['chunk', 'log'], ['live', 'live']]) {
-      const s = out[name], m = meta(s.meta);
-      // The exported keys match when the C++ records open below.
-      let key, ctx;
-      try {
-        ctx = await E2E.setupBaseR(unb64u(s.enc), t.kemKey, E2E.infoFor(m.kind));
-        r.check(equal(await ctx.open(E2E.buildAad(m, await E2E.keyId(t)), unb64u(s.ct)), unb64u(s.pt)), name + ' setup plaintext');
-        key = await recordKeyFrom(ctx, E2E.EXPORT[name]);
-      } catch (err) { r.check(false, name + ' setup open: ' + err); continue; } finally { if (ctx) ctx.wipe(); }
-      const op = new E2E.RecordOpener(key, kind);
-      for (const rec of s.records) {
-        const hdr = unb64u(rec.header), ct = unb64u(rec.ct), c = BigInt(rec.counter);
-        const h2 = hdr.slice(); h2[0] ^= 1;
-        await r.fails(E2E.recordOpen(key, kind, c, h2, ct), `${name} record ${c} with a changed header fails`);
-        await r.fails(E2E.recordOpen(key, kind, c + 1n, hdr, ct), `${name} record ${c} under another counter fails`);
-        try {
-          r.check(equal(await op.open(c, hdr, ct), unb64u(rec.pt)), `${name} record ${c} opens`);
-        } catch (err) { r.check(false, `${name} record ${c} open: ${err}`); }
-        await r.fails(op.open(c, hdr, ct), `${name} record ${c} replay refused`);
+    const chunk = out.chunk;
+    const key = await E2E.openKeyRecord(t, meta(chunk.meta), unb64u(chunk.envelope), unb64u(chunk.ek));
+    r.check(!!key, 'C++ chunk key record opens');
+    r.check(chunk.records.length === 4, 'C++ chunk has four epoch records');
+    if (key) {
+      for (const rec of chunk.records) {
+        const h = header(rec.header), ct = unb64u(rec.ct);
+        for (const [k, v] of changedHeader(h))
+          r.check(await E2E.openEpochRecord(key, { ...h, [k]: v }, ct) === null, `chunk record ${h.seq} changed ${k} fails`);
+        const pt = await E2E.openEpochRecord(key, h, ct);
+        try { r.check(pt && equal(pt, unb64u(rec.pt)), `chunk record ${h.seq} opens`); } finally { E2E.wipe(pt); }
+      }
+      for (const rec of chunk.records.slice().reverse()) {
+        const pt = await E2E.openEpochRecord(key, header(rec.header), unb64u(rec.ct));
+        try { r.check(pt && equal(pt, unb64u(rec.pt)), `chunk record ${rec.header.seq} opens in reverse order`); } finally { E2E.wipe(pt); }
       }
     }
 
-    // C++ signed a rotation statement under cppTenant.
+    // C++ signed both statements with cppTenant's user-key signing handle.
     const ct = { tenantId: out.cppTenant.tenantId, kem: unb64u(out.cppTenant.kem), sig: unb64u(out.cppTenant.sig) };
     r.check(out.cppTenant.keyId === b64u(await E2E.keyId(ct)), 'cppTenant key_id matches');
     r.check(out.cppTenant.pairingCode === await E2E.pairingCode(ct), 'cppTenant pairing code matches');
-    const rot = await E2E.verifyRotation(unb64u(out.rotationByCpp), ct, 6n);
+    const known = { ...holder(6n), nowMs: BigInt(out.statementsNowMs) };
+    const rot = await E2E.verifyRotation(unb64u(out.rotationByCpp), ct, known);
     r.check(rot && rot.generation === 7n, 'C++ rotation verifies over generation 6');
-    r.check(!await E2E.verifyRotation(unb64u(out.rotationByCpp), ct, 7n), 'C++ rotation refused at generation 7');
-
-    // The browser's tenant signs a rotation.
-    const next = await tenantKeys(t.tenantId);
-    const myRot = await E2E.signRotation({ tenantId: t.tenantId, generation: 2n,
-      newKem: next.kem, newSig: next.sig, timeMs: 1766300004000n }, t, t.signing);
-    r.check(!!await E2E.verifyRotation(myRot, t, 1n), 'own rotation verifies');
-    state.rotation = myRot;
-    return done(r);
+    r.check(!await E2E.verifyRotation(unb64u(out.rotationByCpp), ct, { ...known, generation: 7n }), 'C++ rotation refused at generation 7');
+    const bytes = unb64u(out.offByCpp), off = await E2E.verifyOff(bytes, ct, { ...known, generation: 7n });
+    r.check(off && off.generation === 8n && off.timeMs === 1766300003000n &&
+      off.expiresMs - off.timeMs === E2E.OFF_MAX_LIFETIME_MS, 'C++ off verifies over generation 7 with a 30-day lifetime');
+    if (off) {
+      r.check(!await E2E.verifyOff(bytes, ct, { ...known, nowMs: off.expiresMs + 1n }), 'C++ off refused past expiry');
+      r.check(!await E2E.verifyOff(bytes, ct, { ...known, generation: off.generation }), 'C++ off refused at its generation');
+    }
+    const failedBefore = r.failures.length;
+    return done(r, { statementsOk: !!rot && !!off && failedBefore === 0 });
   }
 
   // --- the browser seals, C++ opens ---
@@ -843,38 +1337,40 @@
     const r = R();
     const to = { tenantId: out.cppTenant.tenantId, kem: unb64u(out.cppTenant.kem), sig: unb64u(out.cppTenant.sig) };
     const hpke = [];
-    const kid = await E2E.keyId(to);
-    const message = async (m, pt, ctx) => ({ meta: m, enc: b64u(ctx.enc),
-      ct: b64u(await ctx.ctx.seal(E2E.buildAad(meta(m), kid), pt)), pt: b64u(pt) });
-    let seq = 0;
-    for (const kind of Object.keys(E2E.KIND)) {
-      for (const pt of [new Uint8Array(0), utf8('hello'), utf8('ブラウザから ✓'), randBig(100000)]) {
-        const m = { tenantId: to.tenantId, appId: 'js-' + kind, kind: E2E.KIND[kind], seq: seq++, timeMs: 1766300010000 + seq };
-        const setup = await E2E.setupBaseS(to.kem, E2E.infoFor(kind));
-        try { hpke.push(await message(m, pt, setup)); } finally { setup.ctx.wipe(); }
+    let seq = 0n;
+    for (const kind of Object.values(E2E.KIND)) {
+      const sizes = [H(''), utf8('hello'), randBig(100000)];
+      if (kind <= 5) sizes.push(utf8('ブラウザから ✓'));
+      for (const pt of sizes) {
+        const m = { tenantId: to.tenantId, appId: 'js-' + kind, kind, seq: String(seq++), timeMs: 1766300010000 + Number(seq) };
+        const { envelope } = await E2E.sealEnvelope(to, meta(m), pt);
+        hpke.push({ meta: m, envelope: b64u(envelope), pt: b64u(pt) });
       }
     }
-    const header = (i) => E2E.concat(H('03' + '0500' + '0000000002800168'), Uint8Array.of(i));
-    async function stream(kind, m, pt, label) {
-      const setup = await E2E.setupBaseS(to.kem, E2E.infoFor(kind));
-      try {
-        const msg = await message(m, pt, setup);
-        const s = new E2E.RecordSealer(await recordKeyFrom(setup.ctx, label), kind);
-        const records = [];
-        for (let i = 0; i < 4; i++) {
-          const pt = i === 2 ? randBig(70000) : utf8(`js ${kind} record ${i} / 記録`);
-          const { counter, ct } = await s.seal(header(i), pt);
-          records.push({ counter: Number(counter), header: b64u(header(i)), ct: b64u(ct), pt: b64u(pt) });
-        }
-        return { ...msg, records };
-      } finally { setup.ctx.wipe(); }
+    const m = { tenantId: to.tenantId, appId: 'js-1', kind: E2E.KIND.key, seq: '9007199254740993', timeMs: 1766300020000 };
+    const ek = rand(8), sealed = await E2E.sealEnvelope(to, meta(m), ek, { exportLabel: 'chunk-key' });
+    let key;
+    try { key = await E2E.importRecordKey(sealed.exported); } finally { E2E.wipe(sealed.exported); }
+    const records = [];
+    for (let i = 0; i < 4; i++) {
+      const h = { tenantId: m.tenantId, appId: m.appId, kind: i + 1, seq: String(BigInt(m.seq) + BigInt(i)), atMs: m.timeMs + i, ek: b64u(ek) };
+      const pt = i === 2 ? randBig(70000) : utf8(`js chunk record ${i} / 記録`);
+      const ct = await E2E.sealEpochRecord(key, header(h), pt);
+      records.push({ header: h, ct: b64u(ct), pt: b64u(pt) });
     }
-    const cm = { tenantId: to.tenantId, appId: 'js-1', kind: E2E.KIND.log, seq: 500, timeMs: 1766300020000 };
-    const chunk = await stream('log', cm, utf8('js chunk stream'), E2E.EXPORT.chunk);
-    const lm = { tenantId: to.tenantId, appId: 'js-1', kind: E2E.KIND.live, seq: 2, timeMs: 1766300030000 };
-    const live = await stream('live', lm, utf8('js live stream'), E2E.EXPORT.live);
-    r.check(hpke.length === 32, 'sealed 32 HPKE messages');
-    return done(r, { jsOut: { hpke, chunk, live, rotation: b64u(state.rotation) } });
+    const chunk = { meta: m, ek: b64u(ek), envelope: b64u(sealed.envelope), records };
+    r.check(hpke.length === 32, 'sealed 32 envelopes');
+    r.check(records.length === 4, 'sealed four epoch records');
+    // The browser's tenant signs both statements for C++ to verify.
+    const t = state.tenant, next = await tenantKeys(t.tenantId), timeMs = 1766300004000n;
+    const rotation = await E2E.signRotation({ tenantId: t.tenantId, generation: 2n,
+      newKem: next.kem, newSig: next.sig, timeMs }, t, t.signing);
+    const off = await E2E.signOff({ tenantId: t.tenantId, generation: 3n,
+      timeMs, expiresMs: timeMs + E2E.OFF_MAX_LIFETIME_MS }, t, t.signing);
+    const known = { ...holder(1n), nowMs: timeMs + 1000n };
+    r.check(!!await E2E.verifyRotation(rotation, t, known), 'own rotation verifies');
+    r.check(!!await E2E.verifyOff(off, t, known), 'own off verifies');
+    return done(r, { jsOut: { hpke, chunk, rotation: b64u(rotation), off: b64u(off), statementsNowMs: Number(known.nowMs) } });
   }
 
   // kat.json: published vectors of the parts. ML-KEM-768 and ML-DSA-44 on
@@ -982,6 +1478,30 @@
   // the signatures is computed again here and must be the same bytes.
   async function runSuiteVectors(f) {
     const r = R();
+    r.check(f.userKey.derive.length === 6, 'user key vectors: six derivations');
+    for (const v of f.userKey.derive) {
+      const s = unb64u(v.s), decoded = await E2E.userKey.fromText(v.text);
+      let seeds;
+      try {
+        r.check(decoded && equal(decoded, s), 'user key vectors: text decodes to s');
+        r.check(await E2E.userKey.toText(s) === v.text, 'user key vectors: s encodes to text');
+        seeds = await E2E.userKey.seeds(s, v.tenantId);
+        for (const [name, field] of [['kem', 'kemSeed'], ['mldsa', 'mldsaSeed'], ['ed', 'ed25519Seed']]) {
+          const expected = unb64u(v[field]);
+          try { r.check(equal(seeds[name], expected), 'user key vectors: ' + field); } finally { E2E.wipe(expected); }
+        }
+        const pub = await E2E.userKey.publicKeys(s, v.tenantId);
+        r.check(b64u(await E2E.sha256(E2E.encodeKeys(pub))) === v.keysSha256, 'user key vectors: keys hash');
+        r.check(b64u(await E2E.keyId(pub)) === v.keyId, 'user key vectors: key id');
+        r.check(await E2E.pairingCode(pub) === v.pairingCode, 'user key vectors: pairing code');
+      } finally { E2E.wipe(s, decoded); if (seeds) E2E.wipe(...Object.values(seeds)); }
+    }
+    for (const v of f.userKey.accepted) {
+      const s = await E2E.userKey.fromText(v.text), expected = unb64u(v.s);
+      try { r.check(s && equal(s, expected), 'user key vectors: accepted text'); } finally { E2E.wipe(s, expected); }
+    }
+    for (const v of f.userKey.refused)
+      r.check(await E2E.userKey.fromText(v.text) === null, 'user key vectors: refuses ' + v.what);
     const dec = (o, ...names) => Object.fromEntries(names.map((x) => [x, unb64u(o[x])]));
     const body = (b) => b.slice(0, -2484);
     r.check(f.suite.kem === E2E.KEM_ID && f.suite.kdf === 1 && f.suite.aead === E2E.AEAD_AES256GCM && f.suite.sig === E2E.SIG_ID, 'suite numbers');
@@ -996,9 +1516,37 @@
     const signing = { tenantId: tp.tenantId, sig: tp.sig, sigKey };
 
     const rotBytes = unb64u(f.rotation.bytes);
-    r.check(!!await E2E.verifyRotation(rotBytes, tp, 1n) && !await E2E.verifyRotation(rotBytes, tp, 2n), 'rotation verifies, once');
+    r.check(!!await E2E.verifyRotation(rotBytes, tp, holder(1n)) && !await E2E.verifyRotation(rotBytes, tp, holder(2n)), 'rotation verifies, once');
     r.check(equal(body(await E2E.signRotation({ tenantId: tp.tenantId, generation: BigInt(f.rotation.generation),
       ...dec(f.rotation, 'newKem', 'newSig'), timeMs: BigInt(f.rotation.timeMs) }, tp, signing)), body(rotBytes)), 'rotation bytes');
+
+    const statements = f.statements, secret = unb64u(statements.s);
+    const current = { tenantId: statements.tenantId, ...dec(statements, 'kem', 'sig') };
+    const vectorHolder = (v) => ({ generation: BigInt(v.holderGeneration), maxGenerationStep: BigInt(v.maxGenerationStep),
+      nowMs: BigInt(v.nowMs), seenKeys: (v.seenKeys || []).map(unb64u) });
+    let key;
+    try {
+      const pub = await E2E.userKey.publicKeys(secret, current.tenantId);
+      key = await E2E.userKey.signingKey(secret, current.tenantId);
+      r.check(equal(pub.kem, current.kem) && equal(pub.sig, current.sig) && equal(key.sig, pub.sig),
+        'statement vectors: user key derives both public keys');
+      for (const kind of ['rotation', 'off']) {
+        const v = statements[kind], bytes = unb64u(v.bytes);
+        const o = { tenantId: current.tenantId, generation: BigInt(v.generation), timeMs: BigInt(v.timeMs) };
+        const made = kind === 'rotation'
+          ? await E2E.signRotation({ ...o, ...dec(v, 'newKem', 'newSig') }, current, key)
+          : await E2E.signOff({ ...o, expiresMs: BigInt(v.expiresMs) }, current, key);
+        r.check(equal(body(made), body(bytes)), 'statement vectors: ' + kind + ' body');
+        const verify = kind === 'off' ? E2E.verifyOff : E2E.verifyRotation;
+        r.check(!!await verify(bytes, current, vectorHolder(statements)), 'statement vectors: ' + kind + ' verifies');
+      }
+      E2E.sig.release(key.sigKey);
+      for (const v of statements.cases) {
+        const verify = v.kind === 'off' ? E2E.verifyOff : v.kind === 'rotation' ? E2E.verifyRotation : null;
+        r.check(!!verify && !!await verify(unb64u(v.bytes), current, vectorHolder(v)) === v.accept,
+          'statement vectors: ' + v.kind + ': ' + v.what);
+      }
+    } finally { if (key) E2E.sig.release(key.sigKey); E2E.wipe(secret); }
 
     for (const e of f.hpke) {
       const m = meta(e.meta), x = dec(e, 'eseed', 'pt', 'aad', 'key', 'baseNonce', 'exporterSecret', 'chunkKey', 'liveKey', 'enc', 'ct');
@@ -1020,6 +1568,43 @@
       r.check(equal(await back.open(aad, x.ct), x.pt), tag + 'published ciphertext opens');
       ctx.wipe(); back.wipe();
     }
+    const tenant = { ...tp, kemKey };
+    r.check(f.envelopes.length === 19, 'suite vectors: 19 envelopes');
+    for (const e of f.envelopes) {
+      const m = meta(e.meta), pt = unb64u(e.pt);
+      r.check(pt.every((v, i) => v === (i * 7 + 3) % 256), 'envelope vector plaintext pattern');
+      const sealed = await E2E.sealEnvelope(tp, m, pt, { eseed: unb64u(e.eseed), exportLabel: 'chunk-key' });
+      const opened = await E2E.openEnvelope(tenant, m, unb64u(e.envelope), { exportLabel: 'chunk-key' });
+      const chunkKey = unb64u(e.chunkKey);
+      try {
+        r.check(equal(sealed.envelope, unb64u(e.envelope)), 'envelope vector bytes');
+        r.check(equal(sealed.exported, chunkKey), 'envelope vector exported chunk-key');
+        r.check(opened && equal(opened.pt, pt) && equal(opened.exported, chunkKey), 'envelope vector opens and exports');
+      } finally {
+        E2E.wipe(sealed.exported, chunkKey);
+        if (opened) E2E.wipe(opened.pt, opened.exported);
+      }
+    }
+    const epochKeys = new Map();
+    r.check(f.keyRecords.length === 2, 'suite vectors: two key records');
+    for (const e of f.keyRecords) {
+      const ek = unb64u(e.ek), key = await E2E.openKeyRecord(tenant, meta(e.meta), unb64u(e.envelope), ek);
+      const raw = unb64u(e.dataKey);
+      let reference;
+      try { reference = await E2E.importRecordKey(raw); } finally { E2E.wipe(raw); }
+      const h = { tenantId: tp.tenantId, appId: e.meta.appId, kind: 'log', seq: 0n, atMs: 0n, ek };
+      r.check(key && equal(await E2E.sealEpochRecord(key, h, new Uint8Array(16)),
+        await E2E.sealEpochRecord(reference, h, new Uint8Array(16))), 'key record vector dataKey');
+      epochKeys.set(e.ek, key);
+    }
+    r.check(f.epochRecords.length === 8, 'suite vectors: eight epoch records');
+    for (const e of f.epochRecords) {
+      const h = header(e.header), key = epochKeys.get(e.header.ek), pt = unb64u(e.pt), ct = unb64u(e.ct);
+      r.check(equal(E2E.recordHeader(h), unb64u(e.headerBytes)), 'epoch vector header bytes');
+      r.check(key && equal(await E2E.sealEpochRecord(key, h, pt), ct), 'epoch vector ciphertext');
+      const opened = key && await E2E.openEpochRecord(key, h, ct);
+      try { r.check(opened && equal(opened, pt), 'epoch vector opens'); } finally { E2E.wipe(opened); }
+    }
     for (const c of f.records) {
       const x = dec(c, 'key', 'header', 'pt', 'ct'), key = await E2E.importRecordKey(x.key);
       r.check(equal(await E2E.recordSeal(key, c.kind, BigInt(c.counter), x.header, x.pt), x.ct), 'record ' + c.counter);
@@ -1040,8 +1625,8 @@
       do { await f(); n++; } while (performance.now() - t0 < 250);
       out[name] = ((performance.now() - t0) / n).toFixed(2);
     };
-    const msg = rand(1000), sig = await E2E.sig.sign(t.signing.sigKey, msg);
-    await time('sign', () => E2E.sig.sign(t.signing.sigKey, msg));
+    const msg = rand(1000), sig = await E2E.sig.sign(t.rawSigning.sigKey, msg);
+    await time('sign', () => E2E.sig.sign(t.rawSigning.sigKey, msg));
     await time('verify', () => E2E.sig.verify(t.sig, msg, sig));
     for (const kib of [1, 256]) {
       const pt = randBig(kib * 1024), setup = await E2E.setupBaseS(t.kem, info);
@@ -1061,6 +1646,6 @@
 
   globalThis.T = {
     ua: () => navigator.userAgent, use, runVectors, runKat, runSuiteVectors, bench, makeTenant, importTests, nativeKemProbe, edDiffer, localTests,
-    statementTests, counterTests, leakTests, openCpp, sealForCpp,
+    statementTests, offTests, counterTests, userKeyTests, envelopeTests, leakTests, openCpp, sealForCpp,
   };
 })();

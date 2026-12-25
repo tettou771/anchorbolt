@@ -1426,6 +1426,8 @@ key does not decode.
 | sig_id | 0x0027 | our own number: 39, the last arc of the algorithm's OID 1.3.6.1.5.5.7.6.39 |
 
 Integers are big-endian; `str16` is a u16 length followed by that many bytes.
+Each byte format has its own version number, counted on its own: changing
+one format never changes another's number.
 A number that does not fit its field is an error, never cut.
 `tenant_id` and `app_id` are well-formed UTF-8: no overlong forms, no
 surrogates, nothing above U+10FFFF. Any other name is refused on both sides,
@@ -1440,28 +1442,53 @@ metadata:
 
 | field | size |
 |---|---|
-| ver | u8 = 1 |
+| ver | u8 = 2 |
 | tenant_id | str16 |
 | app_id | str16 |
-| kind | u8: 1 log, 2 thumb, 3 screenshot, 4 heartbeat, 5 health, 6 event, 7 meta (app name, descriptions), 8 live (stream frames); 9 is reserved |
+| kind | u8: 1 log, 2 thumb, 3 screenshot, 4 heartbeat, 5 health, 6 event, 7 meta (app name, descriptions), 8 live (stream frames), 10 key; 9 is reserved and refused |
 | seq | u64 |
 | time_ms | i64, Unix ms |
 | key_id | str16 (16 bytes) |
 
-HPKE `info` is `"anchorbolt/e2e/v1/" + kind name` (`log`, `thumb`, ...,
-`live`). Kind 9 is reserved, has never been used by any format, and is refused
+HPKE `info` is `"anchorbolt/e2e/v2/" + kind name` (`log`, `thumb`, ...,
+`live`, `key`). Kind 9 is reserved, has never been used by any format, and is refused
 everywhere.
 
-Envelope format version 1 was used by an earlier signed form that has been
-removed; no future envelope format reuses version 1.
+**Envelope (format version 2).** The layout is
+`u8 ver(2) | u16 kem_id | u16 kdf_id | u16 aead_id | str16 key_id (16 bytes) | 1120 enc | u32 ct_len | ct`.
+One HPKE Base seal at counter 0 produces `ct`, including its 16-byte GCM tag;
+the envelope size is plaintext size + 1165 bytes. Decoding is strict: version
+2, the one suite, a 16-byte key_id, ciphertext of at least 16 bytes, exact
+lengths and no trailing bytes. Opening compares key_id with the recipient's
+key id before any decapsulation. Version 1 (an earlier signed form) is refused.
+Envelopes and records are not signed; anyone with the tenant's public key can
+make one. Opening shows they were made for this key and this metadata, not
+who made them. Opened contents are untrusted input.
+
+**Key records and epochs.** A key record is an envelope of kind `key`
+(`Kind::Key`, 10) whose plaintext is the 8-byte epoch id `ek`. Its exported
+`chunk-key` is the epoch's data key. `openKeyRecord` checks the plaintext
+against the `ek` in the record header. `RecordHeader` version 2 is
+`u8 2 | str16 tenant_id | str16 app_id | u8 kind | u64 seq | i64 at_ms | 8 ek`,
+where `at_ms` is the sender's Unix time in milliseconds. Each epoch record uses
+`recordSeal(dataKey, kind, counter = seq, header, pt)`, with record AAD `ver`
+2. The data key is shared across kinds; kind `key` uses envelopes instead.
+
+`EpochSealer` takes `seq` from the caller and encrypts each seq at most once
+per data key. On the first call or when a seq repeats or goes back, it starts
+a new epoch (new `ek`, key record and data key), wiping the old key. It counts
+a seq as used even when encryption fails. It stops permanently after more
+than `maxEpochs` epoch starts within `windowMs` (both constructor arguments),
+or a random-number or HPKE setup failure. It is not wired into the spool yet.
 
 **Chunks and live frames.** A 32-byte record key is exported from an HPKE
 context with the exporter context `chunk-key` for log or heartbeat chunks,
 or `live-key` for live frames. Each record is then AES-256-GCM under that key
 with nonce `4 zero bytes | u64 counter` and AAD
-`u8 ver | u8 kind | u64 counter | str16 header`, where `header` is the record's
+`u8 ver(2) | u8 kind | u64 counter | str16 header`, where `header` is the record's
 plaintext header (for live: step, width, crop, window size, as sent). The
-receiver accepts each counter only above the last one.
+`RecordSealer` / `RecordOpener` helpers use per-kind counters from 0 and are
+not for epoch data keys. The receiver accepts each counter only above the last one.
 A reconnect always uses a new HPKE context and exports a new key; a counter is
 never restarted under the same key. The sender takes a counter before it
 encrypts and never gives it back, so overlapping calls (threads, `Promise.all`)
@@ -1478,13 +1505,36 @@ into the `start --pair` command is base32 (RFC 4648, no padding) of its first
 spaces ignored. A venue accepts the tenant keys serve hands it only when they
 hash to that code.
 
+**User key.** One secret `s` of 32 random bytes supplies the tenant's keys.
+HKDF-SHA256 uses `s` as its input, salt
+`"anchorbolt/user-key/v1" | str16 tenant_id`, and infos `kem`, `mldsa` and
+`ed25519`, each with `L = 32`, to derive `kemSeed`, `mldsaSeed` and `edSeed`,
+respectively. The KEM key comes from `kemSeed`, the signature key from
+`mldsaSeed` and `edSeed`. The same `s` in two tenants gives unrelated keys.
+The text form is `abk1-` followed by base32 (RFC 4648, no padding) of the
+concatenation of `s` and the first 4 bytes of
+`SHA-256("anchorbolt/user-key/v1/check" | s)`:
+58 characters in groups of 4 joined by dashes (77 characters with the prefix
+and dashes). Readers ignore case, dashes and spaces, and refuse a wrong check,
+another prefix, another length, characters outside the alphabet or non-zero
+padding bits. The check only catches typing mistakes; it is not a password
+and does not protect `s`.
+
+The signing key is derived from the user key when signing a statement
+(`signingKeyFromUserKey`, `userKey.signingKey`) and wiped after use. In the
+browser, the caller releases the handle with `sig.release` right after signing.
+That handle signs only rotation and off statements assembled by
+`e2e.js`; it cannot sign caller-supplied bytes.
+
 **Rotation statement** — new tenant keys, signed by the current tenant signing
 key: `u8 ver | u16 sig_id | str16 tenant_id | 32 from_hash | u64 generation |
 keys | i64 time_ms | 2484 sig`, the signature over `"anchorbolt/rotate/v1" |
 every byte before sig`. `from_hash` is the full tenant key hash of the keys it
 replaces. A venue or browser accepts it only for its tenant, only when it holds
 exactly the keys of `from_hash`, and only when the generation is above the one
-it holds. So the decryption key can be replaced on its own, with the signing
+it holds by at most `Holder.maxGenerationStep`. `verifyRotation` also refuses
+the current keys and any key hash in `Holder.seenKeys`. So the decryption key
+can be replaced on its own, with the signing
 key kept: an old statement K1 → K2 does not take a holder of K3 back to K2,
 even one that does not know its generation (0). This needs a rotation to always
 make new keys, never to return to earlier ones (`signRotation` refuses the very
@@ -1493,6 +1543,24 @@ keys being replaced, and generation 0; it cannot know older ones). It also needs
 signed, a holder of K1 accepts either, so serve can choose, and whoever moved to
 K2' cannot follow K2 → K3. Two admins who rotate at the same time can cause it;
 see *Before activation*.
+
+**Off statement** (`Off`, `signOff`, `verifyOff`) — signed by the current tenant
+signing key: `u8 ver(1) | u16 sig_id | str16 tenant_id | 32 from_hash |
+u64 generation | u8 mode(0) | i64 time_ms | i64 expires_ms | 2484 sig`,
+the signature over `"anchorbolt/e2e-off/v1" | every byte before sig`;
+2546 + n bytes, where n is the tenant id's UTF-8 byte length. Only mode 0 is
+supported: stop encrypting, keep the pinned key. The holder checks, in order:
+mode 0, `time_ms > 0`, `expires_ms > time_ms`, a lifetime of at most 30 days
+(exactly 30 days is accepted), `time_ms` at most 24 hours ahead of its clock,
+and `nowMs < expires_ms`. These checks have no arithmetic overflow anywhere
+in the i64 range. The tenant id, `from_hash` of the keys held now, and generation
+(including the step limit) must pass the same checks as a rotation.
+
+**What the holder knows** (`Holder`): `generation` (0 when unknown),
+`maxGenerationStep` (the largest generation increase it accepts, chosen by the
+caller; 0 accepts none), `seenKeys` (the full hashes of every key it has held,
+including the current keys; a rotation to any of them is refused), and `nowMs`
+(its clock in Unix milliseconds, for off statements).
 
 **Hygiene.** Secrets are wiped after use (`mbedtls_platform_zeroize`,
 `crypto_wipe`, and zero-fill in JS), also when an operation fails; ids, codes and tags are compared in
@@ -1506,12 +1574,17 @@ has no threading layer).
 halves are WebCrypto where the browser has them (`MLKEM768-X25519` and
 `ML-DSA-44`, each found out by using it; Chrome and Edge from 155) and
 `server/dashboard/noble-pqc.js` where it does not (Safari 27 and Firefox 162).
-Both make the same bytes. They differ in this:
+Deriving the public keys from `s` uses WebCrypto (`getPublicKey`) where the
+browser has the post-quantum algorithms and that method, and `noble-pqc.js`
+otherwise. Both give the same bytes, checked by the vectors. They differ in this:
 
 - With WebCrypto every private key is a non-extractable `CryptoKey`. With noble
   the ML-KEM or ML-DSA half is an expanded key in JS memory for as long as its
   handle lives; only the X25519 or Ed25519 half is non-extractable. The seed is
-  wiped as soon as it is expanded or imported.
+  wiped as soon as it is expanded or imported. The one exception is the
+  Ed25519 private key used to derive its public key on browsers without
+  `getPublicKey`: it is imported extractable and exported as JWK, whose `d`
+  string cannot be wiped.
 - noble has had no independent audit and does not promise constant time.
 - In both cases HPKE's shared secret passes through JS memory, as its key
   schedule needs it, and is wiped.
@@ -1569,12 +1642,17 @@ this binary as well: two PSA cores would define every `psa_*` twice.
 | `hpke-base-vectors.json` | RFC 9180 key schedule, seal/open and exports (the cfrg file, HKDF-SHA256 with AES-128-GCM and AES-256-GCM) |
 | `hpke-pq-vectors.json` | KEM 0x647a from draft-ietf-hpke-pq |
 | `kat.json` | ML-KEM-768 and ML-DSA-44 (NIST ACVP, Wycheproof), X-Wing, the RFC 10073 composite; `make-kat.py` builds this and the previous file from pinned sources, listed in it (the Wycheproof part is Apache-2.0) |
-| `e2e-vectors.json` | our own, of the whole suite and every format, written by `e2e-selftest make-vectors`: no published vector has 0x647a with AES-256-GCM. A changed file means a changed format |
+| `e2e-vectors.json` | our own, of the whole suite and every format, including envelopes, key records and epoch records, written by `e2e-selftest make-vectors`: no published vector has 0x647a with AES-256-GCM. A changed file means a changed format |
 
-Without a file it checks RFC 8032 Ed25519, the layouts, HPKE messages for
-kinds 1–8, exported keys and records. It checks that the tenant key hash and
+The `userKey` entries of `e2e-vectors.json` cover derivation and text accepted
+and refused. Its `statements` vectors are made in C++ and checked in the browser,
+covering rotation and off statement bodies, signatures and acceptance cases.
+Without a file it checks the RFC 5869 HKDF vectors, RFC 8032
+Ed25519, the layouts, HPKE messages for kinds 1–8, exported keys and records.
+It checks that the tenant key hash and
 pairing code include each of the four public keys, that both ends export the
-same keys, and that `chunk-key` and `live-key` give different keys. Failure
+same keys, and that `chunk-key` and `live-key` give different keys. Tests count
+decapsulations to check that a differing key_id causes none. Failure
 cases include changed HPKE encapsulations, ciphertexts, metadata and info,
 wrong tenant keys, changed record headers and counters, repeated records,
 a signature with one valid half, the classical suite, low-order points,
@@ -1582,7 +1660,10 @@ malformed keys, kind 9, small-order and non-canonical Ed25519 points, names
 that are not UTF-8, and a BOM inserted into a signed rotation statement.
 Rotation tests cover changed and cut statements, signatures by the wrong key,
 current or older generations, an old rotation replayed to the holder of a
-later key, and a `from_hash` with any one byte changed. The Ed25519 tests also
+later key, and a `from_hash` with any one byte changed. Off tests cover accepted
+and refused statements, mode and time checks (including the exact 30-day and
+24-hour limits and both i64 ends), tenant/key and generation checks, invalid
+signatures, and changed, cut or extended bytes. The Ed25519 tests also
 keep signatures that hold only with the cofactor (accepted in C++: the limit
 above). Several threads seal and open records at once. The browser tests
 cover the same areas, use overlapping calls, count what `e2e.js` leaves
@@ -1591,8 +1672,10 @@ unwiped (also with each WebCrypto call made to fail in turn), and run without
 HPKE sealing 1 KiB took 0.151 ms and opening it took 0.177 ms.
 `scripts/dev/e2e-smoke.sh <binary>` runs the selftests and vectors in both
 binaries, then the same vector files in headless Chrome, then C++ → browser
-and browser → C++ for HPKE messages, exported keys, records and rotation
-statements; the browser part twice, with WebCrypto and with noble.
+and browser → C++ for envelopes, a key record and epoch records; the browser
+part twice, with WebCrypto and with noble. The cross test signs a rotation and
+an off statement on each side and verifies them on the other. It also derives
+each side's tenant keys from the other side's user key.
 
 **Before activation** (stage 2 and later; nothing uses the core until these
 are done):
