@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# HTTP command channel smoke test (Linux): `anchorbolt start` supervises a tiny
+# HTTP command channel smoke test (Linux/macOS): `anchorbolt start` supervises a tiny
 # fake TrussC app (MCP tools that log what they were asked) and talks to a
 # local `anchorbolt-server serve` through a small proxy that can delay paths, add
 # round-trip time and drop chosen requests or replies. Checks:
@@ -92,8 +92,10 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
-# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+# server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
@@ -105,8 +107,11 @@ done
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT MCP_PORT PROXY_PORT WS_PORT DEAD_PORT
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-httpcmd.XXXXXX")
-T=$(cd "$T" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-httpcmd.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 # start looks for remote desktop tools under this (empty) root instead of the
 # real install paths and PATH (a test hook), so a RustDesk / AnyDesk /
@@ -126,12 +131,14 @@ START_PID=
 PROXY_PID=
 WATCH_PIDS=()
 FAILS=0
+SKIPS=0
 RESULTS=()
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 result() {  # $1 = PASS/FAIL, $2 = text
     RESULTS+=("$1 $2"); log "$1 $2"
     [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    [ "$1" = SKIP ] && SKIPS=$((SKIPS + 1))
     return 0
 }
 check() {  # $1 = text, rest = command; PASS when it succeeds
@@ -142,15 +149,14 @@ check() {  # $1 = text, rest = command; PASS when it succeeds
 app_pid() { cat "$T/app.pid" 2>/dev/null; }
 
 cleanup() {
-    for w in "${WATCH_PIDS[@]}"; do kill -9 "$w" 2>/dev/null; done
-    [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
-    local a; a=$(app_pid); [ -n "$a" ] && { kill -CONT "$a"; kill -9 "$a"; } 2>/dev/null
-    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
-    [ -n "$PROXY_PID" ] && kill -9 "$PROXY_PID" 2>/dev/null
+    ab_cleanup_children || return 1
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # The app: health, a fake JPEG screenshot, input tools and a counter tool
 # that log each call, a slow tool. With $T/crash present it exits at once.
@@ -180,12 +186,15 @@ if os.path.exists(os.environ["APP_CRASHFILE"]):
     sys.exit(1)
 port = int(os.environ["TRUSSC_MCP_PORT"])
 open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
+import subprocess
+with open(os.environ["AB_CHILDREN"], "a") as f:
+    f.write("%d %s\n" % (os.getpid(), subprocess.check_output(["ps", "-o", "lstart=", "-p", str(os.getpid())], env=dict(os.environ, LC_ALL="C")).decode().strip()))
 calls = os.environ["APP_CALLS"]
 t0 = time.time()
 shot = [0]
 TOOLS = ("tc_get_health", "tc_get_screenshot", "tc_mouse_move", "tc_mouse_press",
          "tc_mouse_release", "tc_mouse_click", "tc_key_press", "tc_key_release",
-         "tc_count", "tc_slow")
+         "tc_count", "tc_slow", "tc_get_fails", "tc_get_fails_text", "tc_fail")
 def mode():
     try:
         m = json.load(open(os.environ["APP_MODE"]))
@@ -216,6 +225,10 @@ class H(http.server.BaseHTTPRequestHandler):
         text = "{}"
         if m == "tools/list":
             res = {"tools": [schema(n, CROP) for n in TOOLS]}
+        elif name in ("tc_get_fails", "tc_get_fails_text", "tc_fail"):
+            text = ("broken on purpose (text)" if name == "tc_get_fails_text"
+                    else json.dumps({"reason": "broken on purpose"}))
+            res = {"content": [{"type": "text", "text": text}], "isError": True}
         elif name == "tc_get_health":
             res = {"content": [{"type": "text", "text": json.dumps(
                 {"pid": os.getpid(), "fps": 60, "width": round(SRC_W / DPI), "height": round(SRC_H / DPI),
@@ -421,8 +434,9 @@ http.server.ThreadingHTTPServer(("127.0.0.1", listen), H).serve_forever()
 EOF
 proxy() { jq -c . <<<"$1" > "$PCONF"; }
 proxy '{}'
-python3 -I "$T/proxy.py" "$PROXY_PORT" "$PORT" "$PCONF" "$T/wirecmds.jsonl" &
-PROXY_PID=$!
+python3 -I "$T/proxy.py" "$PROXY_PORT" "$PORT" "$PCONF" "$T/wirecmds.jsonl" > "$T/proxy.log" 2>&1 &
+PROXY_PID=$!; ab_track_pid "$PROXY_PID"
+ab_wait_http "$VURL/" 10 || { echo "proxy did not accept HTTP within 10s; see $T/proxy.log" >&2; exit 1; }
 
 cat > "$T/reboot-hook" <<EOF
 #!/bin/sh
@@ -437,17 +451,17 @@ printf '[Desktop Entry]\nType=Application\nX-AnchorBolt-App=%s\n' "$T/app/smokea
 start_serve() {  # $1 = binary, rest = extra args
     local b=$1; shift
     "$b" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
-    SERVE_PID=$!
+    SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     for _ in $(seq 50); do
-        curl -s -o /dev/null "$URL/" && return 0
+        curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
     echo "serve did not come up; see $T/serve.log" >&2
     exit 1
 }
-stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
+stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
 
-field() { curl -s "$URL/api/apps" | jq -r ".[] | select(.id == \"smoke\") | $1"; }
+field() { curl -s --max-time 2 "$URL/api/apps" | jq -r ".[] | select(.id == \"smoke\") | $1"; }
 
 # $1 = binary, rest = extra args. Env UPTIME sets the venue's uptime hook.
 launch_venue() {
@@ -456,7 +470,7 @@ launch_venue() {
     ANCHORBOLT_REBOOT_CMD=$T/reboot-hook ANCHORBOLT_UPTIME_SEC=${UPTIME:-} \
         "$b" start -p "$T/app/smokeapp" --watchdog-timeout 0 --port "$MCP_PORT" \
         --log-dir "$VLOG" --thumb-interval 0 --server "$VURL" --token "$TOKEN" "$@" >> "$T/start.log" 2>&1 &
-    START_PID=$!
+    START_PID=$!; ab_track_pid "$START_PID"
     echo "$START_PID" > "$T/start.pid"
 }
 start_venue() {  # waits until the server sees it (reachable, this run's health)
@@ -464,7 +478,7 @@ start_venue() {  # waits until the server sees it (reachable, this run's health)
     local pid
     pid=$(wait_app) || { echo "app never started; see $T/start.log" >&2; exit 1; }
     for _ in $(seq 100); do
-        [ "$(field .live)" = true ] && [ "$(field '.health.pid // empty')" = "$pid" ] && return 0
+        [ "$(field .live)" = true ] && [ "$(field '.health.app.pid // .health.venue.pid // empty')" = "$pid" ] && return 0
         sleep 0.2
     done
     echo "venue never reachable; see $T/start.log" >&2
@@ -472,8 +486,8 @@ start_venue() {  # waits until the server sees it (reachable, this run's health)
 }
 stop_venue() {
     [ -n "$START_PID" ] || return 0
-    local a; a=$(app_pid); [ -n "$a" ] && kill -CONT "$a" 2>/dev/null
-    kill -TERM "$START_PID" 2>/dev/null; wait "$START_PID" 2>/dev/null; START_PID=
+    local a; a=$(app_pid); [ -n "$a" ] && ab_kill_pid CONT "$a" 2>/dev/null
+    kill -TERM "$START_PID" 2>/dev/null; ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
 }
 wait_app() {  # wait for an app pid other than $1; prints it
     for _ in $(seq 300); do
@@ -491,7 +505,7 @@ cmd() {  # $1 = JSON body; prints the reply
 }
 timed() {  # $1 = JSON body; prints "<seconds> <reply>"
     local t0 t1 r
-    t0=$(date +%s.%N); r=$(cmd "$1"); t1=$(date +%s.%N)
+    t0=$(ab_date now seconds); r=$(cmd "$1"); t1=$(ab_date now seconds)
     echo "$(python3 -c "print('%.2f' % ($t1 - $t0))") $r"
 }
 le() { python3 -c "import sys; sys.exit(0 if float('${1:-99}') <= float('$2') else 1)"; }
@@ -541,6 +555,14 @@ check "the instructions carry the notice (plaintext, memory only, not on disk, a
     says 'pass through this AnchorBolt server in plaintext' \
          "held in memory only until delivered, and are not written to the server's disk" \
          'state/approvals.json' 'Use only with a server you trust.'
+for tool in tc_get_fails tc_get_fails_text; do
+    r=$(mcp tools/call "{\"name\":\"app_call\",\"arguments\":{\"app\":\"smoke\",\"tool\":\"$tool\"}}")
+    check "fleet MCP $tool keeps the tool error and text" \
+        jq -e '.result.isError == true and any(.result.content[]; .type == "text" and (.text | contains("broken on purpose")))' <<<"$r"
+done
+r=$(cmd '{"action":"call","tool":"tc_get_fails"}')
+check "tool console reports the app's tool error" \
+    jq -e '.ok == false and .isError == true and .result.reason == "broken on purpose"' <<<"$r"
 # Distinctive strings: an argument, and the app's result made from another
 # one (reversed, so it appears in the result only). Through the fleet MCP
 # (app_call of a tc_get_* tool runs directly) and the dashboard's tool console.
@@ -561,7 +583,7 @@ check "the app got both calls' args" \
 ARG3=argsecret-$RANDOM$RANDOM
 mcp tools/call "{\"name\":\"app_call\",\"arguments\":{\"app\":\"smoke\",\"tool\":\"tc_count\",\"args\":{\"note\":\"$ARG3\"}}}" \
     > "$T/queued.json" &
-QPID=$!
+QPID=$!; ab_track_pid "$QPID"
 AP=
 for _ in $(seq 50); do
     AP=$(curl -s "$URL/api/approvals" | jq -r '.[] | select(.status == "pending") | .id' | head -1)
@@ -570,7 +592,7 @@ for _ in $(seq 50); do
 done
 curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
     -d "{\"id\":\"$AP\",\"approve\":false}" "$URL/api/approvals/decide"
-wait $QPID
+ab_wait_or_fail $QPID 180; wait $QPID
 check "the queued call was denied ($AP)" grep -q 'denied by' "$T/queued.json"
 sleep 5   # the venue's log and records reach the server meanwhile
 for s in "$ARG1" "$ECHO1" "$RES1" "$ARG2" "$ECHO2" "$RES2"; do
@@ -583,6 +605,27 @@ hits=$(grep -rl -- "$ARG3" "$DATA" "$T/serve.log" 2>/dev/null)
 check "a queued call's args are nowhere under the data dir nor in serve's log" [ -z "$hits" ]
 check "...while its status line is in state/approvals.json" \
     [ "$(jq -r --arg i "$AP" '.[$i] | "\(.tool) \(.status)"' "$DATA/state/approvals.json")" = "tc_count denied" ]
+
+# Reuse the approval flow for a mutating tool that fails at the app.
+mcp tools/call '{"name":"app_call","arguments":{"app":"smoke","tool":"tc_fail"}}' \
+    > "$T/failed-call.json" &
+QPID=$!; ab_track_pid "$QPID"
+AP=
+for _ in $(seq 50); do
+    AP=$(curl -s "$URL/api/approvals" | jq -r '.[] | select(.status == "pending" and .tool == "tc_fail") | .id' | head -1)
+    [ -n "$AP" ] && break
+    sleep 0.2
+done
+curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
+    -d "{\"id\":\"$AP\",\"approve\":true}" "$URL/api/approvals/decide"
+ab_wait_or_fail $QPID 180; wait $QPID
+OUTCOME=
+for _ in $(seq 50); do
+    OUTCOME=$(curl -s "$URL/api/approvals" | jq -r --arg id "$AP" '.[] | select(.id == $id) | .outcome')
+    [ "$OUTCOME" = failed ] && break
+    sleep 0.2
+done
+check "an approved tool error records outcome failed ($AP)" [ "$OUTCOME" = failed ]
 
 log "i. live input"
 : > "$T/calls.jsonl"
@@ -612,10 +655,10 @@ check "/api/input takes input tools only (got $r)" [ "$r" = 400 ]
 log "j. input storm"
 seq 200 | xargs -P 50 -I{} curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
     -d '{"tool":"tc_mouse_move","args":{"x":{},"y":1}}' "$URL/api/input/smoke" &
-STORM=$!
+STORM=$!; ab_track_pid "$STORM"
 sleep 0.2
 TT=$(curl -s -o /dev/null -w '%{time_total}' "$URL/api/apps")
-wait $STORM
+ab_wait_or_fail $STORM 180; wait $STORM
 echo "  /api/apps during the storm: ${TT}s"
 check "/api/apps answers within 1 s during an input storm" le "$TT" 1.0
 
@@ -648,12 +691,12 @@ check "commands not held up by slow records (${S3}s, ${S4}s)" eval 'le $S3 3.5 &
 proxy '{}'
 
 log "h. live view"
-LIVE_T0=$(date +%s.%N)
+LIVE_T0=$(ab_date now seconds)
 FIRST=
 SEQ0=
 for i in $(seq 90); do
     s=$(curl -s -o /dev/null -D - "$URL/api/live/smoke" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-seq" {print $2}')
-    if [ -n "$s" ] && [ -z "$FIRST" ]; then FIRST=$(python3 -c "print('%.2f' % ($(date +%s.%N) - $LIVE_T0))"); SEQ0=$s; fi
+    if [ -n "$s" ] && [ -z "$FIRST" ]; then FIRST=$(python3 -c "print('%.2f' % ($(ab_date now seconds) - $LIVE_T0))"); SEQ0=$s; fi
     LAST=$s
     sleep 0.11
 done
@@ -670,7 +713,7 @@ check "stream stops within 8 s of the last poll (${STOPPED:-never} s)" [ "${STOP
 
 log "b. app hangs"
 APP=$(app_pid)
-kill -STOP "$APP"
+ab_kill_pid STOP "$APP"
 read -r S5 R5 <<<"$(timed '{"action":"call","tool":"tc_count"}')"
 echo "  call to the hung app: ${S5}s: $(jq -r '.error // .ok' <<<"$R5")"
 check "call to a hung app answers with the app timeout within 20 s" \
@@ -683,14 +726,14 @@ sleep 1
 read -r S6 R6 <<<"$(timed '{"action":"restart"}')"
 echo "  restart of the hung app behind 12 queued inputs: ${S6}s: $(jq -c . <<<"$R6")"
 check "restart of a hung app answered within 5 s, behind queued input" eval 'le $S6 5 && okr "$R6"'
-kill -CONT "$APP" 2>/dev/null
+ab_kill_pid CONT "$APP" 2>/dev/null
 NEW=$(wait_app "$APP") && result PASS "hung app restarted ($APP -> $NEW)" || result FAIL "hung app not restarted"
 stop_venue
 
 log "a. app down (crash loop)"
 start_venue
 touch "$T/crash"
-kill -9 "$(app_pid)"
+ab_kill_pid KILL "$(app_pid)"
 sleep 3
 read -r S7 R7 <<<"$(timed '{"action":"restart"}')"
 echo "  restart while the app is down: ${S7}s: $(jq -c . <<<"$R7")"
@@ -705,7 +748,7 @@ input() {  # $1 = key
         -d "{\"tool\":\"tc_key_press\",\"args\":{\"key\":$1}}" "$URL/api/input/smoke"
 }
 landed() { grep -q "\"key\": $1}" "$T/calls.jsonl" 2>/dev/null; }
-LOG0=$(wc -l < "$T/start.log")
+LOG0=$(ab_count < "$T/start.log")
 newlog() { tail -n +$((LOG0 + 1)) "$T/start.log"; }
 : > "$T/calls.jsonl"
 input 300
@@ -713,19 +756,19 @@ for _ in $(seq 30); do landed 300 && break; sleep 0.1; done
 check "input lands before the app goes down" landed 300
 touch "$T/crash"
 APP=$(app_pid)
-kill -9 "$APP"
+ab_kill_pid KILL "$APP"
 # Keep clicking while the app is down (it exits at once on each launch).
 for i in $(seq 20); do input $((400 + i)); sleep 0.2; done
 NFAIL=$(newlog | grep -c 'live input .* failed: .*dropping queued input')
 check "failure while the app is down logged once ($NFAIL)" [ "$NFAIL" = 1 ]
 rm -f "$T/crash"
 NEW=$(wait_app "$APP") || NEW=
-BACK_T0=$(date +%s.%N)
+BACK_T0=$(ab_date now seconds)
 REACHED=
 for i in $(seq 40); do
     input $((500 + i))
     if grep -q '"key": 5[0-9][0-9]}' "$T/calls.jsonl"; then
-        REACHED=$(python3 -c "print('%.2f' % ($(date +%s.%N) - $BACK_T0))"); break
+        REACHED=$(python3 -c "print('%.2f' % ($(ab_date now seconds) - $BACK_T0))"); break
     fi
     sleep 0.1
 done
@@ -738,10 +781,10 @@ check "\"live input works again\" logged" eval 'newlog | grep -q "live input wor
 # fast now), it is older than 3 s when its turn comes.
 : > "$T/calls.jsonl"
 cmd '{"action":"call","tool":"tc_slow","args":{"sec":7}}' > "$T/r.out" &
-SLOWPID=$!
+SLOWPID=$!; ab_track_pid "$SLOWPID"
 sleep 1.5
 input 600
-wait $SLOWPID
+ab_wait_or_fail $SLOWPID 180; wait $SLOWPID
 input 601
 for _ in $(seq 30); do landed 601 && break; sleep 0.1; done
 check "the slow call ran (got $(jq -c . "$T/r.out" 2>/dev/null))" grep -q tc_slow "$T/calls.jsonl"
@@ -754,13 +797,13 @@ start_venue
 : > "$T/calls.jsonl"
 proxy '{"hold_cmds": 4000}'
 cmd '{"action":"call","tool":"tc_count"}' > "$T/g.out" &
-CMDPID=$!
+CMDPID=$!; ab_track_pid "$CMDPID"
 sleep 2
-kill -9 "$START_PID"; wait "$START_PID" 2>/dev/null; START_PID=
-kill -9 "$(app_pid)" 2>/dev/null
+kill -9 "$START_PID"; ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
+ab_kill_pid KILL "$(app_pid)" 2>/dev/null
 proxy '{}'
 start_venue
-wait $CMDPID
+ab_wait_or_fail $CMDPID 180; wait $CMDPID
 R=$(cat "$T/g.out")
 echo "  answer: $(jq -c . <<<"$R")"
 check "caller told the venue restarted" eval 'jq -r .error <<<"$R" | grep -q "restarted before answering"'
@@ -769,22 +812,36 @@ check "the new run did not run it (calls: $(ncalls tc_count))" [ "$(ncalls tc_co
 stop_venue
 
 log "f. reboot whose answer is lost"
+start_venue
+REBOOT_CAP=$(field .health.venue.caps.reboot)
+if [ "$(ab_os)" != linux ] && [ "$REBOOT_CAP" = false ]; then
+    R=$(cmd '{"action":"reboot"}')
+    check "unsupported reboot returns the autostart refusal" \
+        [ "$(jq -r .error <<<"$R")" = "refused: autostart is not available on this platform, so nothing would start the app again after the reboot" ]
+    check "unsupported reboot runs no hook and leaves the app running" \
+        eval '[ ! -e "$MARK" ] && kill -0 "$(app_pid)"'
+fi
+stop_venue
+if [ "$(ab_os)" != linux ] && [ "$REBOOT_CAP" = false ]; then
+    result SKIP "f. lost reboot answer, rebooted and unchanged uptime: reboot not supported on this platform (caps.reboot false)"
+else
+    check "caps.reboot advertised" [ "$REBOOT_CAP" = true ]
 for case in rebooted same; do
     rm -f "$MARK"
     UPTIME=100000 start_venue
     proxy '{"drop_res": 10}'
     # Extra fields (and a "by" of the caller's) never reach the venue.
     cmd '{"action":"reboot","by":"mallory","extra":"x","tool":"tc_count"}' > "$T/f.out" &
-    CMDPID=$!
+    CMDPID=$!; ab_track_pid "$CMDPID"
     for _ in $(seq 200); do [ -e "$MARK" ] && break; sleep 0.1; done
     for _ in $(seq 100); do kill -0 "$START_PID" 2>/dev/null || break; sleep 0.1; done
-    wait "$START_PID" 2>/dev/null; START_PID=
+    ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
     proxy '{}'
     rm -f "$MARK"
     # A reboot: the machine has been up for less time than passed since the
     # hand-over. Not one: it has been up all along.
     if [ $case = rebooted ]; then sleep 3; UPTIME=0 start_venue; else UPTIME=100100 start_venue; fi
-    wait $CMDPID
+    ab_wait_or_fail $CMDPID 180; wait $CMDPID
     R=$(cat "$T/f.out")
     echo "  $case: $(jq -c . <<<"$R")"
     if [ $case = rebooted ]; then
@@ -796,6 +853,7 @@ for case in rebooted same; do
     check "reboot not run again by the new run ($case)" [ ! -e "$MARK" ]
     stop_venue
 done
+fi
 # The command schema: only the fields the action takes travel (the proxy
 # logs every command in the venue's replies).
 WIREBOOT=$(jq -c 'select(.action == "reboot")' "$T/wirecmds.jsonl" | tail -1)
@@ -804,10 +862,18 @@ echo "  on the wire: $WIRECALL"
 echo "  on the wire: $WIREBOOT"
 check "t. a call with extra fields reaches the venue as id/action/tool/args/reply only" \
     eval '[ "$(jq -c "keys" <<<"$WIRECALL")" = "[\"action\",\"args\",\"id\",\"reply\",\"tool\"]" ] && [ "$(jq -c .args <<<"$WIRECALL")" = "{\"note\":\"schema-check\"}" ]'
+if [ "$(ab_os)" != linux ] && [ "$REBOOT_CAP" = false ]; then
+    result SKIP "t. reboot wire schema: reboot not supported on this platform (caps.reboot false)"
+else
 check "t. a reboot with extra fields reaches the venue as id/action/by only, by set by serve" \
     eval '[ "$(jq -c "keys" <<<"$WIREBOOT")" = "[\"action\",\"by\",\"id\"]" ] && ! grep -q mallory <<<"$WIREBOOT"'
 
+fi
+
 log "f2. reboot whose caller stopped waiting (serve waits 4 s)"
+if [ "$(ab_os)" != linux ] && [ "$REBOOT_CAP" = false ]; then
+    result SKIP "f2. reboot outcome event after caller timeout: reboot not supported on this platform (caps.reboot false)"
+else
 stop_serve
 ANCHORBOLT_REBOOT_WAIT_SEC=4 start_serve "$SBIN"
 rm -f "$MARK"
@@ -818,7 +884,7 @@ echo "  answer: $(jq -c . <<<"$R")"
 check "caller told the outcome comes as an event" eval 'jq -r .error <<<"$R" | grep -q "recorded as an event"'
 for _ in $(seq 200); do [ -e "$MARK" ] && break; sleep 0.1; done
 for _ in $(seq 100); do kill -0 "$START_PID" 2>/dev/null || break; sleep 0.1; done
-wait "$START_PID" 2>/dev/null; START_PID=
+ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
 proxy '{}'
 rm -f "$MARK"
 sleep 3
@@ -837,6 +903,8 @@ stop_venue
 stop_serve
 start_serve "$SBIN"
 
+fi
+
 log "l. --no-screenshots"
 start_venue --no-screenshots
 check "live view refused by the server" \
@@ -853,11 +921,11 @@ for rtt in 0 80 150; do
     S0=; SN=
     for i in $(seq 140); do
         s=$(curl -s -o /dev/null -D - "$URL/api/live/smoke" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-seq" {print $2}')
-        [ $i = 50 ] && { S0=$s; T0=$(date +%s.%N); }
+        [ $i = 50 ] && { S0=$s; T0=$(ab_date now seconds); }
         SN=$s
         sleep 0.11
     done
-    T1=$(date +%s.%N)
+    T1=$(ab_date now seconds)
     F=$(python3 -c "print('%.1f' % ((${SN:-0} - ${S0:-0}) / ($T1 - $T0)))")
     echo "  rtt ${rtt} ms: ${F} frames/s stored at the server"
     FPS_OUT="$FPS_OUT rtt${rtt}=${F}"
@@ -875,19 +943,19 @@ log "n. adaptive live view"
 watch_live() {
     local q="v=$1"; [ -n "${2:-}" ] && q="$q&w=$2"
     ( while :; do curl -s -o /dev/null --max-time 5 "$URL/api/live/smoke?$q"; sleep 0.11; done ) >/dev/null 2>&1 &
-    WATCH=$!
+    WATCH=$!; ab_track_pid "$WATCH"
     WATCH_PIDS+=("$WATCH")
 }
-unwatch() { kill "$1" 2>/dev/null; wait "$1" 2>/dev/null; }
+unwatch() { kill "$1" 2>/dev/null; ab_wait_or_fail "$1" 10; wait "$1" 2>/dev/null; }
 # The newest frame's width at the server (from the fake JPEG's text).
 frame_w() { curl -s --max-time 5 "$URL/api/live/smoke" | grep -ao ' w[0-9]* q[0-9]* ' | head -1 | tr -dc '0-9 ' | awk '{print $1}'; }
 # Frames/s stored at the server over $1 seconds.
 server_fps() {
     local s0 s1 t0 t1
     s0=$(curl -s -o /dev/null -D - "$URL/api/live/smoke" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-seq" {print $2}')
-    t0=$(date +%s.%N); sleep "$1"
+    t0=$(ab_date now seconds); sleep "$1"
     s1=$(curl -s -o /dev/null -D - "$URL/api/live/smoke" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-seq" {print $2}')
-    t1=$(date +%s.%N)
+    t1=$(ab_date now seconds)
     python3 -c "print('%.1f' % ((${s1:-0} - ${s0:-0}) / ($t1 - $t0)))"
 }
 # Step changes are logged to start's output.
@@ -946,17 +1014,17 @@ wait_w 1600 15
 check "serve --live-max-width 1600: 1600 px frames (got $(frame_w))" [ "$(frame_w)" = 1600 ]
 check "serve logs the cap" grep -q 'live view frames at most 1600 px wide' "$T/serve.log"
 # A far server is no reason to step down: the round trip is not transfer.
-N0=$(steps | wc -l)
+N0=$(steps | ab_count)
 proxy '{"rtt": 150}'
 sleep 25
 proxy '{}'
-DOWNS=$(steps | tail -n +$((N0 + 1)) | sed -E 's/.*step ([0-9]) -> ([0-9]).*/\1 \2/' | awk '$2 > $1' | wc -l)
+DOWNS=$(steps | tail -n +$((N0 + 1)) | sed -E 's/.*step ([0-9]) -> ([0-9]).*/\1 \2/' | awk '$2 > $1' | ab_count)
 echo "  150 ms round trip for 25 s: $DOWNS steps down, now step $(cur_step)"
 check "150 ms round trip, no bandwidth limit: at most one step down ($DOWNS)" [ "$DOWNS" -le 1 ]
 unwatch "$W1"
 stop_venue
 stop_serve
-timeout 10 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --live-max-width 100 > "$T/badcap.out" 2>&1
+ab_timeout 10 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --live-max-width 100 > "$T/badcap.out" 2>&1
 BADRC=$?
 check "serve --live-max-width 100 refused (exit $BADRC: $(head -1 "$T/badcap.out"))" \
     eval '[ $BADRC != 0 ] && [ $BADRC != 124 ] && grep -q "live-max-width needs a width" "$T/badcap.out"'
@@ -969,7 +1037,7 @@ appmode() { echo "$1" > "$APP_MODE"; }
 # A new launch of the app (start checks its schema for crop once per launch).
 relaunch_app() {
     local a; a=$(app_pid)
-    kill -9 "$a" 2>/dev/null
+    ab_kill_pid KILL "$a" 2>/dev/null
     wait_app "$a" >/dev/null || { echo "app not relaunched" >&2; exit 1; }
     sleep 8   # health seen, live captures back
 }
@@ -977,11 +1045,17 @@ relaunch_app() {
 # $4 device px wide (fw; sent as is, none when absent). Sets WATCH.
 watch_hover() {
     local q="v=$1&fx=$2&fy=$3"; [ -n "${4:-}" ] && q="$q&fw=$4"
+    # hover_fw calls this from a command substitution. $$ still names the
+    # main shell in bash 3.2; exec makes Python's parent this actual shell.
+    local parent=$$
+    if [ "${BASH_SUBSHELL:-0}" -gt 0 ]; then
+        parent=$(exec python3 -I -c 'import os; print(os.getppid())')
+    fi
     ( while :; do curl -s -o /dev/null --max-time 5 "$URL/api/live/smoke?$q"; sleep 0.11; done ) >/dev/null 2>&1 &
-    WATCH=$!
+    WATCH=$!; ab_track_pid --parent "$parent" "$WATCH"
     WATCH_PIDS+=("$WATCH")
 }
-shots_mark() { wc -l < "$T/shots.jsonl" 2>/dev/null || echo 0; }
+shots_mark() { ab_count < "$T/shots.jsonl" 2>/dev/null || echo 0; }
 # Screenshot calls after line $1 of the app's log: "<calls> <calls with crop>".
 shots_since() { tail -n +$(($1 + 1)) "$T/shots.jsonl" | jq -rs '"\(length) \(map(select(.crop != null)) | length)"'; }
 # The last crop asked for: "x,y,w,h q<cropQuality>" (points).
@@ -1317,7 +1391,7 @@ check "the stream brings ~30 frames a second ($(jq .fps <<<"$S")/s)" le 26 "$(jq
 appmode '{}'
 # The crop rides in the record when this browser's mouse is over the frame (/view).
 ( for _ in $(seq 12); do view '{"v":"s2","w":1920,"fx":0.5,"fy":0.5}' >/dev/null; sleep 0.5; done ) &
-VP=$!; WATCH_PIDS+=("$VP")
+VP=$!; ab_track_pid "$VP"; WATCH_PIDS+=("$VP")
 sleep 1.5
 S=$(stream fmt "w=1920&v=s2" 3)
 check "a stream whose browser hovers (/view) gets the crop in each record, split cleanly ($(jq -c .keys <<<"$S"), bad $(jq .bad <<<"$S"))" \
@@ -1330,7 +1404,7 @@ check "/view takes JSON only ($(curl -s -o /dev/null -w '%{http_code}' -X POST -
 check "/view for an unknown app: 404" \
     [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$URL/api/live/nosuchapp/view")" = 404 ]
 ( for _ in $(seq 16); do view '{"v":"s3","w":640}' >/dev/null; sleep 0.5; done ) &
-VP=$!; WATCH_PIDS+=("$VP")
+VP=$!; ab_track_pid "$VP"; WATCH_PIDS+=("$VP")
 wait_w 640 6
 check "/view w=640 caps the frames (got $(frame_w))" [ "$(frame_w)" = 640 ]
 unwatch "$VP"
@@ -1397,11 +1471,11 @@ check "an admin watches: 200 on poll, stream and /view (got $C)" [ "$C" = "200 2
 OS=$(curl -s -D - -o /dev/null -X POST -H 'Content-Type: application/json' -d "{\"token\":\"$OT\"}" \
      "$URL/api/login" | tr -d '\r' | grep -io 'abtoken=os-[0-9a-zA-Z_-]*' | head -1)
 STREAM_COOKIE="$OS" python3 -I "$T/stream.py" "$PORT" life "w=640&v=s10" 30 > "$T/lower.json" 2>&1 &
-LP=$!; WATCH_PIDS+=("$LP")
+LP=$!; ab_track_pid "$LP"; WATCH_PIDS+=("$LP")
 sleep 6
-RT=$(date +%s.%N)
+RT=$(ab_date now seconds)
 "$SBIN" token operator new driver --role viewer --data "$DATA" > /dev/null   # same name: the session's role drops
-wait "$LP"
+ab_wait_or_fail "$LP" 180; wait "$LP"
 S=$(cat "$T/lower.json")
 EA=$(python3 -c "print('%.1f' % ($(jq .ended <<<"$S" 2>/dev/null || echo 0) - $RT))")
 echo "  stream of a session lowered to viewer: $S, ended ${EA}s after the change"
@@ -1412,11 +1486,11 @@ check "a session's stream ends within 4 s once its role is lowered to viewer (${
 # A stream is checked again while open: its operator token revoked, it ends.
 WT=$("$SBIN" token operator new watcher --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
 STREAM_COOKIE="abtoken=$WT" python3 -I "$T/stream.py" "$PORT" life "w=640&v=s8" 30 > "$T/life.json" 2>&1 &
-LP=$!; WATCH_PIDS+=("$LP")
+LP=$!; ab_track_pid "$LP"; WATCH_PIDS+=("$LP")
 sleep 6
-RT=$(date +%s.%N)
+RT=$(ab_date now seconds)
 "$SBIN" token operator revoke watcher --data "$DATA" > /dev/null
-wait "$LP"
+ab_wait_or_fail "$LP" 180; wait "$LP"
 S=$(cat "$T/life.json")
 EA=$(python3 -c "print('%.1f' % ($(jq .ended <<<"$S" 2>/dev/null || echo 0) - $RT))")
 echo "  stream of a revoked token: $S, ended ${EA}s after the revoke"
@@ -1442,11 +1516,11 @@ start_serve "$SBIN"
 # A stream open at shutdown does not hold serve up.
 start_venue
 ( python3 -I "$T/stream.py" "$PORT" fmt "w=640&v=s7" 30 >/dev/null 2>&1 ) &
-SP7=$!; WATCH_PIDS+=("$SP7")
+SP7=$!; ab_track_pid "$SP7"; WATCH_PIDS+=("$SP7")
 sleep 2
-T0=$(date +%s.%N)
+T0=$(ab_date now seconds)
 stop_serve
-SD=$(python3 -c "print('%.1f' % ($(date +%s.%N) - $T0))")
+SD=$(python3 -c "print('%.1f' % ($(ab_date now seconds) - $T0))")
 check "serve stops within 3 s with a stream open (${SD}s)" le "$SD" 3
 unwatch "$SP7"
 start_serve "$SBIN"
@@ -1458,7 +1532,7 @@ log "o. versions: proto 0 needs the same AnchorBolt version on both sides"
 VER=$("$SBIN" --version | awk '{print $2}')
 VRE=${VER//./\\.}
 MISMATCH='the fleet server does not take this venue'
-hb_count() { find "$DATA" -name 'heartbeat-*.jsonl' -path '*smoke*' -exec cat {} + 2>/dev/null | wc -l; }
+hb_count() { find "$DATA" -name 'heartbeat-*.jsonl' -path '*smoke*' -exec cat {} + 2>/dev/null | ab_count; }
 spooled() { cat "$VLOG"/spool/rec-*.jsonl 2>/dev/null | grep -c '"kind":"heartbeat"'; }
 mismatch_lines() { grep -c "$MISMATCH" "$T/start.log"; }
 not_reachable() {  # the server stops counting the venue reachable
@@ -1494,7 +1568,7 @@ stop_venue
 # is the old binary's sibling anchorbolt-server (split builds), else
 # `<old> serve` (one binary).
 NOAPI='HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server'
-for O in "${OLDS[@]}"; do
+for O in ${OLDS[@]+"${OLDS[@]}"}; do
     OV=$("$O" --version | awk '{print $2}')
     OS=$(dirname "$O")/anchorbolt-server
     [ -x "$OS" ] || OS=$O
@@ -1534,11 +1608,12 @@ for O in "${OLDS[@]}"; do
         eval '[ "$(hb_count)" -ge $((H0 + S1)) ]'
     stop_venue
 done
-[ ${#OLDS[@]} = 0 ] && log "o. older binaries skipped (none given)"
+[ ${#OLDS[@]} = 0 ] && result SKIP "o. older binary compatibility: no older binaries given"
 stop_serve
 
 echo
 echo "live frames/s at the server:$FPS_OUT"
 echo "summary:"
-for r in "${RESULTS[@]}"; do echo "  $r"; done
+for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $r"; done
+echo "$((${#RESULTS[@]} - FAILS - SKIPS)) passed, $FAILS failed, $SKIPS skipped"
 [ $FAILS -eq 0 ]

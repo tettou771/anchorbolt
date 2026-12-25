@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Keep-alive capacity smoke test (Linux): one `anchorbolt-server serve`, 60 emulated
+# Keep-alive capacity smoke test (Linux/macOS): one `anchorbolt-server serve`, 60 emulated
 # venues that keep their HTTP connections like `start` built with TrussC main
 # (tcxCurl): per venue a records/log client (heartbeat every 3 s, a log line
 # every 10 s), a thumbnail client (every 30 s) and a control client (poll
@@ -28,8 +28,10 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
-# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+# server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
@@ -41,8 +43,11 @@ done
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-keepalive.XXXXXX")
-T=$(cd "$T" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-keepalive.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 # start looks for remote desktop tools under this (empty) root instead of the
 # real install paths and PATH (a test hook), so a RustDesk / AnyDesk /
@@ -56,21 +61,26 @@ SLOTS=60
 
 SERVE_PID=
 FAILS=0
+SKIPS=0
 RESULTS=()
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
-result() {  # $1 = PASS/FAIL, $2 = text
+result() {  # $1 = PASS/FAIL/SKIP, $2 = text
     RESULTS+=("$1 $2"); log "$1 $2"
     [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    [ "$1" = SKIP ] && SKIPS=$((SKIPS + 1))
     return 0
 }
 
 cleanup() {
-    [ -n "$SERVE_PID" ] && { kill -9 "$SERVE_PID"; wait "$SERVE_PID"; } 2>/dev/null
+    ab_cleanup_children || return 1
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 : > "$T/slots.txt"
 for i in $(seq 0 $((SLOTS - 1))); do
@@ -81,19 +91,19 @@ for i in $(seq 0 $((SLOTS - 1))); do
 done
 
 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
-SERVE_PID=$!
+SERVE_PID=$!; ab_track_pid "$SERVE_PID"
 for _ in $(seq 50); do
-    curl -s -o /dev/null "$URL/" && break
+    curl -s --max-time 2 -o /dev/null "$URL/" && break
     sleep 0.2
 done
-curl -s -o /dev/null "$URL/" || { echo "serve did not come up; see $T/serve.log" >&2; exit 1; }
+curl -s --max-time 2 -o /dev/null "$URL/" || { echo "serve did not come up; see $T/serve.log" >&2; exit 1; }
 
 # The venues, the browser and the command. Timeline (seconds): 0-10 warmup,
 # 10-50 measured; live view on slot000 from 20 to 30, a command to slot001
 # at 20; 50-75 nothing special; at 75 the last control replies of slot000
 # and slot001 are looked at.
 cat > "$T/gen.py" <<'EOF'
-import asyncio, json, os, random, struct, sys, time, threading, urllib.request
+import asyncio, json, os, random, struct, subprocess, sys, time, threading, urllib.request
 port, serve_pid = int(sys.argv[1]), int(sys.argv[2])
 slots = [l.split() for l in open(sys.argv[3]) if l.strip()]
 ver = sys.argv[4]   # every venue request says proto 0 and this version
@@ -180,7 +190,7 @@ async def records(sid, tok):
         bh = {"proto": 0, "version": ver, "spool": spool, "from": 1, "sentAt": now}
         body = frame([(bh, b""), ({"seq": seq, "at": now, "kind": "heartbeat", "responding": True,
                                    "screenshots": True},
-                                  json.dumps({"status": "ok", "fps": 60, "pid": 1}).encode())])
+                                  json.dumps({"app": {"status": "ok", "fps": 60, "pid": 1}}).encode())])
         await rec.req("heartbeat" if measuring() else "", "POST", "/api/v/%s/records" % sid, body, fh, measuring())
         if el() >= nthumb:
             nthumb = el() + 30
@@ -258,10 +268,15 @@ def command(sid):
 async def sample_threads():
     while el() < 50:
         try:
-            for l in open("/proc/%d/status" % serve_pid):
-                if l.startswith("Threads:"):
-                    if measuring(): threads_max[0] = max(threads_max[0], int(l.split()[1]))
-        except OSError: pass
+            if sys.platform == "darwin":
+                out = subprocess.check_output(["ps", "-M", "-p", str(serve_pid)], stderr=subprocess.DEVNULL)
+                n = len(out.splitlines()) - 1
+                if measuring(): threads_max[0] = max(threads_max[0], n)
+            else:
+                for l in open("/proc/%d/status" % serve_pid):
+                    if l.startswith("Threads:"):
+                        if measuring(): threads_max[0] = max(threads_max[0], int(l.split()[1]))
+        except (OSError, subprocess.SubprocessError): pass
         await asyncio.sleep(1)
 
 async def main():
@@ -318,7 +333,10 @@ for n in ("heartbeat", "control", "log"):
     chk(v["n"] > 0 and v["err"] == 0 and v["p99_ms"] is not None and v["p99_ms"] < 500,
         "a. %s: no errors, p99 %s ms < 500" % (n, v["p99_ms"]))
 chk(g("thumb")["err"] == 0, "a. thumb: no errors")
-chk(0 < o["threads_max"] <= 24, "a. serve threads stay near the base pool (%d <= 24)" % o["threads_max"])
+if o["threads_max"] <= 0 and sys.platform != "linux":
+    print("SKIP a. serve threads stay near the base pool: thread count unavailable from ps")
+else:
+    chk(0 < o["threads_max"] <= 24, "a. serve threads stay near the base pool (%d <= 24)" % o["threads_max"])
 for n in ("heartbeat", "log", "thumb", "control"):
     v = g(n)
     chk(v["n"] > 0 and v["close"] == v["n"], "b. idle %s replies say close (%d of %d)" % (n, v["close"], v["n"]))
@@ -346,7 +364,7 @@ EOF
     fi
     while read -r verdict text; do
         case $verdict in
-            PASS|FAIL) result "$verdict" "$text" ;;
+            PASS|FAIL|SKIP) result "$verdict" "$text" ;;
             *) log "$verdict $text" ;;
         esac
     done < "$T/report.txt"
@@ -354,9 +372,9 @@ fi
 
 echo
 echo "== summary =="
-for r in "${RESULTS[@]}"; do echo "  $r"; done
+for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $r"; done
 if [ "$FAILS" -gt 0 ]; then
-    echo "$FAILS check(s) failed (KEEP=1 keeps $T)"
+    echo "$FAILS check(s) failed, $SKIPS skipped (KEEP=1 keeps $T)"
     exit 1
 fi
-echo "all ${#RESULTS[@]} checks passed"
+echo "$((${#RESULTS[@]} - SKIPS)) checks passed, $SKIPS skipped"

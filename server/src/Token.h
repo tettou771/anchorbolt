@@ -77,6 +77,8 @@ std::optional<std::string> resolveAgent(const std::string& dataDir,
 // Mint (or replace) an agent token for an app id. Returns the plaintext token
 // (shown once; only its hash is persisted). Empty on write failure.
 std::string mintAgent(const std::string& dataDir, const std::string& appId);
+// The caller supplies an already drawn token.
+std::string mintAgent(const std::string& dataDir, const std::string& appId, const std::string& tok);
 
 // Remove an agent token. False if none was registered for that id.
 bool revokeAgent(const std::string& dataDir, const std::string& appId);
@@ -122,6 +124,12 @@ std::optional<Operator> operatorByOidc(const std::string& dataDir,
 
 // The operator's id in `id`, created now if they have none yet.
 Stored ensureOperatorId(const std::string& dataDir, const std::string& name, std::string& id);
+
+struct OperatorIdChange {
+    std::string name, oldId;
+};
+// Draw replacements before locking; report only changes that were saved.
+Stored repairOperatorIds(const std::string& dataDir, std::vector<OperatorIdChange>& changed);
 
 // The lock every writer of operators.json holds (serve, and the CLI beside it).
 RegistryLock::Gate& operatorsGate();
@@ -238,6 +246,8 @@ struct OidcSession {
 };
 std::string mintSession(const std::string& dataDir, const std::string& name,
                         const OidcSession* oidc = nullptr);
+// The caller supplies an already drawn token.
+std::string mintSession(const std::string& dataDir, const std::string& name, const std::string& tok);
 
 // End a session now (logout). False if it was not found.
 bool revokeSession(const std::string& dataDir, const std::string& tok);

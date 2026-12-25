@@ -42,7 +42,8 @@ def post(path, body, ctype):
                                  headers={"Authorization": "Bearer " + TOKEN, "Content-Type": ctype})
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
-            r.read()
+            body = r.read()
+            return json.loads(body) if path == "/control" else None
     except Exception as e:  # the server may be stopping; keep going
         print("fake-venue: %s: %s" % (path, e), file=sys.stderr, flush=True)
 
@@ -55,20 +56,35 @@ seq = 0
 frame_no = 0
 next_records = 0.0
 next_control = 0.0
+acks = []
+results = []
 while True:
     now = time.time()
     if now >= next_control:
-        post("/control", json.dumps({"proto": 0, "version": VER, "run": RUN,
-                                     "uptime": int(now - START), "ack": []}).encode(), "application/json")
+        reply = post("/control", json.dumps({"proto": 0, "version": VER, "run": RUN,
+                                            "uptime": int(now - START), "ack": acks,
+                                            "results": results}).encode(), "application/json")
+        if reply is not None:
+            acks, results = [], []
+            for cmd in reply.get("cmds", []):
+                cid = cmd["id"]
+                acks.append(cid)
+                if cmd.get("action") == "call" and cmd.get("tool") == "odd_ok":
+                    result = {"id": cid, "ok": "no", "result": {"x": 1}}
+                elif cmd.get("action") == "call" and cmd.get("tool") == "int_ok":
+                    result = {"id": cid, "ok": 1}
+                else:
+                    result = {"id": cid, "ok": True, "result": {"done": True}}
+                results.append(result)
         next_control = now + 0.5
     if now >= next_records:
         # A heartbeat, a thumbnail and a status image: two thumbnails a
         # second apart give the detail view its time slider.
         items = []
-        health = {"fps": 60, "frameCount": seq}
+        health = {"app": {"fps": 60, "frameCount": seq}, "venue": {}}
         if CPU:   # a multi-threaded app: more than one core in all
-            health["cpuPercent"] = round(135 + 10 * math.sin(now / 5), 1)
-            health["cpuThreadMaxPercent"] = round(80 + 10 * math.sin(now / 3), 1)
+            health["venue"]["cpuPercent"] = round(135 + 10 * math.sin(now / 5), 1)
+            health["venue"]["cpuThreadMaxPercent"] = round(80 + 10 * math.sin(now / 3), 1)
         for kind, extra, body in (("heartbeat", {"responding": True, "screenshots": True},
                                    json.dumps(health).encode()),
                                   ("thumb", {}, JPEG),

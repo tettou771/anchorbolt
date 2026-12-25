@@ -157,7 +157,7 @@ Result verify(const Prepared& prepared, string_view token,
         if (!stringClaim(j, "jti")) return {Reason::BadJti};
         c.jti = jsafe::str(j, "jti");
         if (!identifier(c.jti, 1, kMaxJtiLength)) return {Reason::BadJti};
-        return {Reason::Ok, move(c)};
+        return {Reason::Ok, std::move(c)};
     } catch (...) {
         return {Reason::InternalError};
     }
@@ -553,7 +553,7 @@ int cmdSelftest(const vector<string>&) {
         auto stamp = chrono::steady_clock::now().time_since_epoch().count();
         for (int attempt = 0; attempt < 100; ++attempt) {
             auto path = filesystem::temp_directory_path() / ("assertion-selftest-" + to_string(stamp) + '-' + to_string(attempt));
-            if (filesystem::create_directory(path)) { temp.path = move(path); break; }
+            if (filesystem::create_directory(path)) { temp.path = std::move(path); break; }
         }
         if (temp.path.empty()) throw runtime_error("temp directory");
         e2e::Key32 key{};

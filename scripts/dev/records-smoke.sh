@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Record delivery smoke test (Linux): a venue (`anchorbolt start`) supervises
+# Record delivery smoke test (Linux/macOS): a venue (`anchorbolt start`) supervises
 # a tiny fake TrussC app (health, screenshots, alerts over MCP) and sends its
 # records (heartbeats, events, thumbnails) to a local fleet server
 # (`anchorbolt-server serve`), while the test kills, restores and blocks things.
@@ -14,6 +14,9 @@
 # Cache-Control: no-store on API replies. Also: a second serve on the same
 # port refuses to start. Last, the Host names serve answers without a login,
 # and that an operator turns that check off.
+# d2. cuts the last spool rows the server holds (and any it never got) to
+# simulate power loss, then restarts.
+# d3. a clean TERM restart skips no seq.
 # Notification sinks (n., through the catcher on HOOK_PORT, which it stops and
 # restarts) retry 429s, pace delivery, and collapse full queues into one summary.
 #
@@ -33,8 +36,10 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
-# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+# server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
@@ -52,8 +57,11 @@ FRAMES=application/vnd.anchorbolt.frames
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT MCP_PORT HOOK_PORT DEAD_PORT LIMIT_PORT SECOND_MCP_PORT
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-recsmoke.XXXXXX")
-T=$(cd "$T" && pwd)                   # the app and the venue need absolute paths
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-recsmoke.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 # start looks for remote desktop tools under this (empty) root instead of the
 # real install paths and PATH (a test hook), so a RustDesk / AnyDesk /
@@ -65,6 +73,9 @@ DATA=$T/data
 VLOG=$T/venue-logs
 URL=http://127.0.0.1:$PORT
 NOTIFY_WITHIN=20                      # serve --notify-within for this test
+LATE_QUIET_SEC=10                     # kLateQuietSec in server/src/Serve.cpp
+LATE_WATCHER_SEC=10                   # offlineWatcher: 100 sleeps of 100 ms there
+SINK_MARGIN_SEC=5
 
 SERVE_PID=
 SERVE2_PID=
@@ -73,30 +84,29 @@ HOOK_PID=
 STUB_PID=
 LIMIT_PID=
 FAILS=0
+SKIPS=0
 RESULTS=()
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
-result() {  # $1 = PASS/FAIL, $2 = text
+result() {  # $1 = PASS/FAIL/SKIP, $2 = text
     RESULTS+=("$1 $2"); log "$1 $2"
     [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    [ "$1" = SKIP ] && SKIPS=$((SKIPS + 1))
     return 0
 }
 
 app_pid() { cat "$T/app.pid" 2>/dev/null; }
 
 cleanup() {
-    [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
-    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
-    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
-    [ -n "$SERVE2_PID" ] && kill -9 "$SERVE2_PID" 2>/dev/null
-    [ -n "$HOOK_PID" ] && kill -9 "$HOOK_PID" 2>/dev/null
-    [ -n "$STUB_PID" ] && kill -9 "$STUB_PID" 2>/dev/null
-    [ -n "$LIMIT_PID" ] && kill -9 "$LIMIT_PID" 2>/dev/null
+    ab_cleanup_children || return 1
     chmod -R u+rwX "$T" 2>/dev/null
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # The app: answers tc_get_health (with its own wall clock as "now"),
 # tc_get_screenshot (a unique fake JPEG each time) and tc_get_alerts (the
@@ -108,6 +118,9 @@ port = int(os.environ["TRUSSC_MCP_PORT"])
 logf = os.environ["TRUSSC_LOG_FILE"]
 alertf = os.environ["APP_ALERTFILE"]
 open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
+import subprocess
+with open(os.environ["AB_CHILDREN"], "a") as f:
+    f.write("%d %s\n" % (os.getpid(), subprocess.check_output(["ps", "-o", "lstart=", "-p", str(os.getpid())], env=dict(os.environ, LC_ALL="C")).decode().strip()))
 t0 = time.time()
 shot = [0]
 def logger():
@@ -178,7 +191,7 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 EOF
 python3 -I "$T/hook.py" "$HOOK_PORT" "$T/notify.jsonl" &
-HOOK_PID=$!
+HOOK_PID=$!; ab_track_pid "$HOOK_PID"
 touch "$T/notify.jsonl"
 
 # Remote desktop links off: the venue then sends no remote-desktop records
@@ -186,9 +199,9 @@ touch "$T/notify.jsonl"
 start_serve() {
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --remote-desktop-links off \
         --notify-within "$NOTIFY_WITHIN" >> "$T/serve.log" 2>&1 &
-    SERVE_PID=$!
+    SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     for _ in $(seq 50); do
-        curl -s -o /dev/null "$URL/" && return 0
+        curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
     echo "serve did not come up; see $T/serve.log" >&2
@@ -197,7 +210,7 @@ start_serve() {
 
 stop_serve() {  # $1 = signal
     kill "-$1" "$SERVE_PID" 2>/dev/null
-    wait "$SERVE_PID" 2>/dev/null
+    ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null
     SERVE_PID=
 }
 
@@ -205,15 +218,15 @@ start_venue() {
     "$BIN" start -p "$T/app/smokeapp" --server "$URL" --token "$TOKEN" \
         --thumb-interval 2 --watchdog-timeout 3 --port "$MCP_PORT" \
         --log-dir "$VLOG" >> "$T/start.log" 2>&1 &
-    START_PID=$!
+    START_PID=$!; ab_track_pid "$START_PID"
 }
 
 kill_venue_hard() {
     kill -9 "$START_PID" 2>/dev/null
-    wait "$START_PID" 2>/dev/null
+    ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null
     START_PID=
     local a; a=$(app_pid)
-    [ -n "$a" ] && kill -9 "$a" 2>/dev/null
+    [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null
     rm -f "$T/app.pid"
 }
 
@@ -222,14 +235,15 @@ notified() {  # $1 = regex over the notify lines; prints the count
 }
 
 # Server side vs venue side. The venue's spool keeps the newest segment, so
-# its last seq is the number of records made; JSON rows on the server carry
+# its last seq is the newest record made; JSON rows on the server carry
 # their seq, image files do not, so: every seq up to the last one is either a
-# stored row (exactly once) or an image, and the images stored match the gap.
+# stored row (exactly once), an image, or one the venue skipped at a restart
+# (its start log says which), and the images stored match the gap.
 # Heartbeat times must match the app's own clock ("now" in its health).
 verify() {  # $1 = wait|check
-    python3 -I - "$1" "$DATA" "$VLOG" <<'PY'
-import glob, json, os, sys, time, datetime
-mode, data, vlog = sys.argv[1:4]
+    python3 -I - "$1" "$DATA" "$VLOG" "$T/start.log" <<'PY'
+import glob, json, os, re, sys, time, datetime
+mode, data, vlog, startlog = sys.argv[1:5]
 app = os.path.join(data, "apps", "smoke")
 rows, dups, skew = {}, [], []
 for f in sorted(glob.glob(os.path.join(app, "heartbeat-*.jsonl")) +
@@ -242,7 +256,7 @@ for f in sorted(glob.glob(os.path.join(app, "heartbeat-*.jsonl")) +
         if s in rows:
             dups.append(s)
         rows[s] = j
-        now = (j.get("health") or {}).get("now")
+        now = ((j.get("health") or {}).get("app") or {}).get("now")
         if now is not None:
             at = datetime.datetime.strptime(j["at"], "%Y-%m-%dT%H:%M:%S").timestamp()
             skew.append(at - now)
@@ -253,8 +267,20 @@ for ln in open(segs[-1]) if segs else []:
         last = max(last, json.loads(ln)["seq"])
     except Exception:
         pass
-missing = [s for s in range(1, last + 1) if s not in rows]
+skipped = []
+for line in open(startlog, encoding="utf-8", errors="replace"):
+    m = re.search(r"\[records\] spool continues at seq (\d+); seqs (\d+)\.\.(\d+) were reserved before the restart and are skipped", line)
+    if m:
+        skipped.append((int(m[2]), int(m[3])))
+missing = [s for s in range(1, last + 1) if s not in rows and
+           not any(a <= s <= b for a, b in skipped)]
 thumbs = len(glob.glob(os.path.join(app, "thumbs", "*.jpg")))
+# Thumbnails the server stored before d2 cut their rows: their seqs are
+# skipped now. A cut thumbnail the server never got is not stored at all.
+cutfile = os.path.join(os.path.dirname(startlog), "d2-cut.json")
+if os.path.exists(cutfile):
+    thumbs -= sum(1 for r in json.load(open(cutfile))
+                  if r.get("kind") == "thumb" and r.get("held", True))
 have = json.load(open(os.path.join(app, "recpos.json")))["have"] if os.path.exists(os.path.join(app, "recpos.json")) else []
 settled = len(have) == 1 and have[0][0] == 1 and have[0][1] >= last
 if mode == "wait":
@@ -315,12 +341,12 @@ start_serve
 log "0. a second serve on the same port is refused"
 "$SBIN" serve --data "$T/data-second" --port "$PORT" --bind 127.0.0.1 --remote-desktop-links off \
     > "$T/serve2.log" 2>&1 &
-SERVE2_PID=$!
+SERVE2_PID=$!; ab_track_pid "$SERVE2_PID"
 for _ in $(seq 50); do kill -0 "$SERVE2_PID" 2>/dev/null || break; sleep 0.1; done
 if kill -0 "$SERVE2_PID" 2>/dev/null; then
-    kill -9 "$SERVE2_PID"; wait "$SERVE2_PID" 2>/dev/null; RC2="still running after 5 s"
+    kill -9 "$SERVE2_PID"; ab_wait_or_fail "$SERVE2_PID" 20; wait "$SERVE2_PID" 2>/dev/null; RC2="still running after 5 s"
 else
-    wait "$SERVE2_PID"; RC2=$?
+    ab_wait_or_fail "$SERVE2_PID" 20; wait "$SERVE2_PID"; RC2=$?
 fi
 SERVE2_PID=
 grep -h 'already listening' "$T/serve2.log" | sed 's/^/  second serve: /'
@@ -352,7 +378,21 @@ sleep 5
 start_serve
 sleep 5
 settle_and_check "b. records resent after serve was down"
-sleep $((5 + 10))                       # the late summary goes out after 10 s quiet
+# Once the backlog has settled: kLateQuietSec + one offlineWatcher period
+# (server/src/Serve.cpp), plus a small allowance for sink delivery.
+OBSERVE_START=$(ab_date now ms)
+SUMMARY_DEADLINE=$(( $(date +%s) + LATE_QUIET_SEC + LATE_WATCHER_SEC + SINK_MARGIN_SEC ))
+while [ "$(notified 'arrived late')" -eq 0 ] && [ "$(date +%s)" -lt "$SUMMARY_DEADLINE" ]; do
+    sleep 0.2
+done
+# A duplicate can arrive on the next watcher pass. Keep at least the
+# original 15 s window, even when the first summary arrives immediately.
+OBSERVE_END=$((OBSERVE_START + 15000))
+if [ "$(notified 'arrived late')" -gt 0 ]; then
+    AFTER_SUMMARY=$(( $(ab_date now ms) + LATE_WATCHER_SEC * 1000 ))
+    [ "$OBSERVE_END" -ge "$AFTER_SUMMARY" ] || OBSERVE_END=$AFTER_SUMMARY
+fi
+while [ "$(ab_date now ms)" -lt "$OBSERVE_END" ]; do sleep 0.2; done
 echo "  notifications:"; sed 's/^/    /' "$T/notify.jsonl"
 OLD=$(notified '"msg":"smoke alert OLD"'); NEW=$(notified '"msg":"smoke alert NEW"')
 LATE=$(notified 'arrived late'); FLAP=$(notified '"event":"(offline|online)"')
@@ -385,6 +425,162 @@ start_venue
 sleep 5
 settle_and_check "d. start killed mid-send"
 
+log "d2. power loss: spool rows the server holds are cut, venue restarted"
+kill_venue_hard
+# A row written just before the kill may never have been sent, and a dead
+# venue cannot send it. So the cut starts from what the server holds once its
+# position stops moving: every row past the server's end (never sent) plus the
+# last few rows it holds. Each cut row records whether the server held it.
+D2_CUT=0
+if python3 -I - "$VLOG/spool" "$T/d2-cut.json" "$DATA/apps/smoke/recpos.json" <<'PY'
+import json, pathlib, sys, time
+path = sorted(pathlib.Path(sys.argv[1]).glob("rec-*.jsonl"))[-1]
+lines = path.read_bytes().splitlines(keepends=True)
+rows = []
+for line in lines:
+    try:
+        rows.append(json.loads(line))
+    except ValueError:
+        break                           # a torn last line: the cut drops it too
+torn = len(lines) - len(rows)
+if len(rows) < 2:
+    raise SystemExit("not enough spool rows to simulate power loss")
+def read_have():
+    try:
+        return json.loads(pathlib.Path(sys.argv[3]).read_text())["have"]
+    except (OSError, ValueError, KeyError):
+        return None
+# Wait for the server to finish what was in flight: its position unchanged
+# for 1.5 s (at most 10 s in all).
+deadline = time.monotonic() + 10
+have, stable_since = read_have(), time.monotonic()
+while time.monotonic() < deadline and time.monotonic() - stable_since < 1.5:
+    time.sleep(0.2)
+    now = read_have()
+    if now != have:
+        have, stable_since = now, time.monotonic()
+have = have or []
+end = max((b for a, b in have), default=0)
+held = lambda seq: any(a <= seq <= b for a, b in have)
+n = beyond = inside = 0
+for row in reversed(rows[1:]):
+    if row["seq"] > end:
+        beyond += 1
+    elif held(row["seq"]) and inside < 5:
+        inside += 1
+    else:
+        break
+    n += 1
+if inside < 1:
+    raise SystemExit("no trailing spool row is held by the server (have %s, spool last seq %d)"
+                     % (have, rows[-1]["seq"]))
+cut = [dict(row, held=held(row["seq"])) for row in rows[len(rows) - n:]]
+pathlib.Path(sys.argv[2]).write_text(json.dumps(cut))
+path.write_bytes(b"".join(lines[:len(rows) - n]))
+print("  cut seqs %s from %s: server have end %d, %d rows held, %d beyond the end, %d torn"
+      % ([row["seq"] for row in cut], path.name, end, inside, beyond, torn))
+PY
+then
+    D2_CUT=1
+else
+    result FAIL "d2. cannot cut at least one trailing spool row confirmed in the server's have ranges"
+fi
+start_venue
+sleep 12
+settle_and_check "d2. power loss: spool rows the server holds are cut, venue restarted"
+for check in heartbeat first position; do
+    case "$check" in
+        heartbeat) label="every new heartbeat has the same health now on the server" ;;
+        first) label="the first new seq is greater than every cut seq" ;;
+        position) label="the server position is one range from 1 through the venue's last seq" ;;
+    esac
+    if [ "$check" = first ] && [ "$D2_CUT" = 0 ]; then
+        result SKIP "d2. $label: nothing was cut"
+        continue
+    fi
+    rc=1
+    for _ in 1 2 3 4 5; do
+        python3 -I - "$check" "$DATA" "$VLOG" "$T/d2-cut.json" <<'PY'
+import json, pathlib, sys
+check, data, vlog, cutfile = sys.argv[1:5]
+app = pathlib.Path(data) / "apps" / "smoke"
+newest = sorted((pathlib.Path(vlog) / "spool").glob("rec-*.jsonl"))[-1]
+rows = [json.loads(line) for line in newest.read_bytes().splitlines()]
+if check == "heartbeat":
+    server = {}
+    for path in app.glob("heartbeat-*.jsonl"):
+        for line in path.read_bytes().splitlines():
+            row = json.loads(line)
+            server[row["seq"]] = row
+    heartbeats = [r for r in rows if r["kind"] == "heartbeat"]
+    ok = bool(heartbeats) and all(r["seq"] in server and
+        r["data"].get("now") == (server[r["seq"]].get("health") or {}).get("now")
+        for r in heartbeats)
+elif check == "first":
+    cut = json.loads(pathlib.Path(cutfile).read_text())
+    ok = bool(rows) and rows[0]["seq"] > max(r["seq"] for r in cut)
+else:
+    have = json.loads((app / "recpos.json").read_text())["have"]
+    ok = bool(rows) and len(have) == 1 and have[0][0] == 1 and have[0][1] >= rows[-1]["seq"]
+sys.exit(0 if ok else 1)
+PY
+        rc=$?
+        [ $rc -eq 0 ] && break
+        sleep 0.5
+    done
+    [ $rc -eq 0 ] && result PASS "d2. $label" || result FAIL "d2. $label"
+done
+
+log "d3. clean restart skips no seq"
+settle_and_check "d3. before clean stop"
+D3_START_LINES=$(wc -l < "$T/start.log")
+D3_SERVE_LINES=$(wc -l < "$T/serve.log")
+kill -TERM "$START_PID" 2>/dev/null
+wait "$START_PID" 2>/dev/null
+START_PID=
+D3_APP_PID=$(app_pid)
+[ -n "$D3_APP_PID" ] && kill -9 "$D3_APP_PID" 2>/dev/null
+rm -f "$T/app.pid"
+# The clean stop wrote the exact next seq as the bound.
+D3_STOP=$(python3 -I - "$VLOG/spool" <<'PY'
+import json, pathlib, sys
+d = pathlib.Path(sys.argv[1])
+newest = sorted(d.glob("rec-*.jsonl"))[-1]
+last = json.loads(newest.read_bytes().splitlines()[-1])["seq"]
+r = json.loads((d / "spool.json").read_text())["reserved"]
+print("ok" if r == last + 1 else "bad", r, newest.name, last)
+PY
+)
+read -r D3_CHECK D3_BOUND D3_SEGMENT D3_LAST <<< "$D3_STOP"
+[ "$D3_CHECK" = ok ] && result PASS "d3. clean stop set reserved to the next seq" \
+                     || result FAIL "d3. clean stop: reserved $D3_BOUND, last row $D3_LAST, segment $D3_SEGMENT"
+start_venue
+sleep 8
+settle_and_check "d3. clean restart skips no seq"
+D3_ROWS=$(python3 -I - "$VLOG/spool" "$D3_BOUND" "$D3_SEGMENT" <<'PY'
+import json, pathlib, sys
+d, bound, saved = pathlib.Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+paths = sorted(d.glob("rec-*.jsonl"))
+newest = paths[-1] if paths else None
+seqs = [json.loads(line)["seq"] for line in newest.read_bytes().splitlines()] if newest else []
+same = newest is not None and newest.name == saved
+found = bound in seqs
+print("saved bound %s, saved segment %s, newest %s, bound row found %s" %
+      (bound, saved, newest.name if newest else "none", found))
+sys.exit(0 if same and found else 1)
+PY
+)
+D3_ROWS_OK=$?
+if [ "$D3_ROWS_OK" -ne 0 ]; then
+    result FAIL "d3. clean restart: $D3_ROWS (saved stop: $D3_STOP)"
+elif tail -n +"$((D3_START_LINES + 1))" "$T/start.log" | grep -qF "[records] spool continues at seq"; then
+    result FAIL "d3. clean restart logged skipped seqs: $D3_ROWS"
+elif tail -n +"$((D3_SERVE_LINES + 1))" "$T/serve.log" | grep -qE "'smoke': records .* are not stored here and no longer on the venue"; then
+    result FAIL "d3. clean restart left records missing from both venue and server: $D3_ROWS"
+else
+    result PASS "d3. clean restart keeps $D3_SEGMENT, writes seq $D3_BOUND, and loses no records"
+fi
+
 log "e. restore serve's data dir from a copy taken 15 s earlier"
 stop_serve TERM
 rm -rf "$T/data-snap"; cp -a "$DATA" "$T/data-snap"
@@ -398,7 +594,7 @@ grep -h '\[records\] the fleet server holds' "$VLOG"/anchorbolt-*.log | tail -1 
 settle_and_check "e. data dir restored from an older copy"
 
 if [ "$(id -u)" = 0 ]; then
-    result SKIP "f. write failure (running as root, chmod does not block)"
+    result SKIP "f. write failure: running as root, chmod does not block"
 else
     log "f. app content dir unwritable for 10 s"
     CDIR=$DATA/apps/smoke
@@ -411,15 +607,15 @@ else
 fi
 
 log "g. venue clock 5 min ahead (simulated with curl)"
-NOWMS=$(($(date +%s%N) / 1000000))
+NOWMS=$(ab_date now ms)
 SENT=$((NOWMS + 300000))
 python3 -I "$WIRE" frames "$T/g.bin" '{"proto":0,"version":"'$VER'","spool":"skewtest","from":1,"sentAt":'$SENT'}' \
-    '{"seq":1,"at":'$((SENT - 120000))',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"fps":1}'
+    '{"seq":1,"at":'$((SENT - 120000))',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"app":{"fps":1}}'
 R=$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/records" -H "Authorization: Bearer $STOKEN" \
     -H "Content-Type: $FRAMES" --data-binary @"$T/g.bin")
 echo "  reply: $R"
 AT=$(jq -r .at "$DATA"/apps/skew/heartbeat-*.jsonl)
-GOT=$(date -d "${AT/T/ }" +%s)
+GOT=$(ab_date iso-epoch "$AT")
 DIFF=$(( (NOWMS / 1000 - 120) - GOT )); DIFF=${DIFF#-}
 SK=$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id=="skew") | .clockSkewSec')
 echo "  stored at $AT (expected about 2 min before now, off by ${DIFF}s); clockSkewSec $SK"
@@ -431,7 +627,7 @@ fi
 
 # The remaining venues get their own copy of the app (an identity is kept
 # per app binary) and run one at a time.
-kill -TERM "$START_PID"; wait "$START_PID" 2>/dev/null; START_PID=
+kill -TERM "$START_PID"; ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
 rm -f "$T/app.pid"
 mkdir -p "$T/app2" "$T/app3"
 cp "$T/app/smokeapp" "$T/app2/smokeapp"; cp "$T/app/smokeapp" "$T/app3/smokeapp"
@@ -443,7 +639,9 @@ python3 -I - "$CLOG/spool" <<'PY'
 import json, os, sys, time
 d = sys.argv[1]
 now = int(time.time() * 1000)
-json.dump({"id": "captest", "acked": 0}, open(os.path.join(d, "spool.json"), "w"))
+# "reserved" just past the last row: numbering goes on in the newest segment
+# (no seqs skipped), so that segment stays as the newest one.
+json.dump({"id": "captest", "acked": 0, "reserved": 301}, open(os.path.join(d, "spool.json"), "w"))
 def seg(first, n, at, blob):
     name = os.path.join(d, "rec-%016d.jsonl" % first)
     with open(name, "w") as f:
@@ -452,7 +650,7 @@ def seg(first, n, at, blob):
                 open(os.path.join(d, "img-%d.jpg" % s), "wb").write(b"\xff" * 200000)
                 f.write(json.dumps({"seq": s, "at": at, "kind": "thumb", "bytes": 200000}) + "\n")
             else:
-                f.write(json.dumps({"seq": s, "at": at, "kind": "heartbeat", "data": {"old": True}}) + "\n")
+                f.write(json.dumps({"seq": s, "at": at, "kind": "heartbeat", "data": {"app": {"old": True}}}) + "\n")
     os.utime(name, (at / 1000, at / 1000))
 seg(1, 100, now - 4 * 86400000, False)      # older than --spool-keep 3
 seg(101, 100, now - 3600000, True)          # 2 MB of images: over --spool-max-mb 1
@@ -462,10 +660,10 @@ PY
 "$BIN" start -p "$T/app2/smokeapp" --server "$URL" --token "$CTOKEN" \
     --no-screenshots --watchdog-timeout 0 --port "$SECOND_MCP_PORT" --log-dir "$CLOG" \
     --spool-max-mb 1 >> "$T/cap.log" 2>&1 &
-CAP_PID=$!
+CAP_PID=$!; ab_track_pid "$CAP_PID"
 sleep 4
-kill -TERM $CAP_PID; wait $CAP_PID 2>/dev/null
-a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
+kill -TERM $CAP_PID; ab_wait_or_fail $CAP_PID 20; wait $CAP_PID 2>/dev/null
+a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null; rm -f "$T/app.pid"
 LEFT=$(ls "$CLOG/spool" | tr '\n' ' ')
 echo "  left: $LEFT"
 grep -h 'spool over its cap' "$CLOG"/anchorbolt-*.log | sed 's/^/  venue: /'
@@ -485,7 +683,7 @@ expect() {  # $1 = description, $2 = got, $3 = regex
     if [[ "$2" =~ $3 ]]; then echo "  ok   $1: ${2:0:300}"; else echo "  FAIL $1: ${2:0:600} (want /$3/)"; FF=$((FF + 1)); fi
 }
 VRE=${VER//./\\.}
-NOWMS=$(($(date +%s%N) / 1000000))
+NOWMS=$(ab_date now ms)
 # $1 = body file; the reply body and the status
 post_frames() {
     curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/records" -H "Authorization: Bearer $STOKEN" \
@@ -497,7 +695,7 @@ post_json() {  # $1 = path under /api/v/, $2 = JSON body
 }
 # A records request whose batch header is $1 (one heartbeat after it).
 batch_with() {
-    python3 -I "$WIRE" frames "$T/i.bin" "$1" '{"seq":9,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{}'
+    python3 -I "$WIRE" frames "$T/i.bin" "$1" '{"seq":9,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{"app":{}}'
     post_frames "$T/i.bin"
 }
 # The error shape (Proto.h): ok false, the code, a message, proto 0 and the
@@ -547,6 +745,24 @@ batch_with '{"proto":3,"spool":"skewtest","from":1,"sentAt":'$NOWMS'}' > /dev/nu
 expect "the mismatch in the server log, once each" \
     "$(grep -c "'skew' sent /api/v/skew/[a-z]*: AnchorBolt version mismatch" "$T/serve.log")" '^4$'
 
+# Live keeps the frame and crop and ignores items after them.
+post_live() {
+    curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/live" -H "Authorization: Bearer $STOKEN" \
+        -H "Content-Type: $FRAMES" --data-binary @"$T/live.bin"
+}
+LIVEHDR='{"proto":0,"version":"'$VER'","run":"r1","uptime":1,"ack":[]}'
+printf '\xff\xd8live\xff\xd9' > "$T/live.jpg"
+python3 -I "$WIRE" frames "$T/live.bin" "$LIVEHDR" \
+    '{"frame":1,"at":'$NOWMS',"step":0}' "@$T/live.jpg" \
+    '{"crop":{"x":0,"y":0,"w":1,"h":1,"sourceWidth":1,"sourceHeight":1}}' "@$T/live.jpg" \
+    '{"extra":1}' 'text:ignored' '{"extra":2}' 'text:ignored too'
+expect "live with five items" "$(post_live)" ' 200$'
+python3 -I "$WIRE" frames "$T/live.bin" "$LIVEHDR" 'not JSON' "@$T/live.jpg"
+expect "live frame header not JSON" "$(err_shape "$(post_live)" bad_request 400)" '^400 malformed frames: '
+python3 -I "$WIRE" frames "$T/live.bin" "$LIVEHDR" \
+    '{"frame":2,"at":'$NOWMS',"step":"wrong"}' "@$T/live.jpg"
+expect "live with a string step" "$(post_live)" ' 200$'
+
 # Other errors, all in the same JSON shape.
 expect "unauthorized" "$(err_shape "$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/records" \
     -H "Authorization: Bearer tc-nope" -H "Content-Type: $FRAMES" --data-binary @"$T/i.bin")" unauthorized 401)" '^401 '
@@ -587,9 +803,9 @@ expect "recpos.json still valid JSON" \
 
 # Dedup by (spool, seq): seq 1 is held (g), 3 is new.
 python3 -I "$WIRE" frames "$T/i.bin" "$HDR" \
-    '{"seq":1,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{}' '{"seq":3,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{}'
+    '{"seq":1,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{"app":{}}' '{"seq":3,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{"app":{}}'
 expect "dedup by seq" "$(post_frames "$T/i.bin")" '^\{"ahead":\[\[3,3\]\],"ok":true,"proto":0,"seq":1,"spool":"skewtest"\} 200$'
-expect "rows for skew" "$(cat "$DATA"/apps/skew/heartbeat-*.jsonl | wc -l)" '^2$'
+expect "rows for skew" "$(cat "$DATA"/apps/skew/heartbeat-*.jsonl | ab_count)" '^2$'
 
 # JSON records and images mixed in one request: two heartbeats, an event, a
 # thumbnail and two named status images, one new spool.
@@ -597,16 +813,16 @@ printf '\xff\xd8mixed thumb\xff\xd9' > "$T/m-thumb.jpg"
 printf '\xff\xd8mixed cam one\xff\xd9' > "$T/m-cam1.jpg"
 printf '\xff\xd8mixed cam two\xff\xd9' > "$T/m-cam2.jpg"
 python3 -I "$WIRE" frames "$T/mix.bin" '{"proto":0,"version":"'$VER'","spool":"mixtest","from":1,"sentAt":'$NOWMS'}' \
-    '{"seq":1,"at":'$NOWMS',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"mark":"mix-hb-1"}' \
+    '{"seq":1,"at":'$NOWMS',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"app":{"mark":"mix-hb-1"}}' \
     '{"seq":2,"at":'$NOWMS',"kind":"thumb"}' "@$T/m-thumb.jpg" \
     '{"seq":3,"at":'$NOWMS',"kind":"event","event":"up"}' 'json:{"text":"mix event"}' \
     '{"seq":4,"at":'$NOWMS',"kind":"image","name":"cam1"}' "@$T/m-cam1.jpg" \
     '{"seq":5,"at":'$NOWMS',"kind":"image","name":"cam2"}' "@$T/m-cam2.jpg" \
-    '{"seq":6,"at":'$NOWMS',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"mark":"mix-hb-6"}'
+    '{"seq":6,"at":'$NOWMS',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"app":{"mark":"mix-hb-6"}}'
 expect "mixed request" "$(post_frames "$T/mix.bin")" '^\{"ahead":\[\],"ok":true,"proto":0,"seq":6,"spool":"mixtest"\} 200$'
 same() { cmp -s "$1" "$2" && echo same || echo differs; }
 expect "mixed: heartbeat rows 1 and 6" \
-    "$(jq -c 'select(.health.mark) | [.seq, .health.mark]' "$DATA"/apps/skew/heartbeat-*.jsonl | tr '\n' ' ')" \
+    "$(jq -c 'select(.health.app.mark) | [.seq, .health.app.mark]' "$DATA"/apps/skew/heartbeat-*.jsonl | tr '\n' ' ')" \
     '^\[1,"mix-hb-1"\] \[6,"mix-hb-6"\] $'
 expect "mixed: event row 3" "$(jq -c 'select(.text == "mix event") | [.seq, .event]' "$DATA"/apps/skew/alert-*.jsonl)" '^\[3,"up"\]$'
 expect "mixed: the thumbnail" "$(same "$T/m-thumb.jpg" "$(ls "$DATA"/apps/skew/thumbs/*.jpg | tail -1)")" '^same$'
@@ -617,19 +833,39 @@ expect "mixed: the dashboard has both images" \
 expect "mixed: GET /api/image serves cam2" \
     "$(curl -s "$URL/api/image/skew/cam2" -o "$T/got.jpg" -w '%{http_code}'; echo " $(same "$T/m-cam2.jpg" "$T/got.jpg")")" '^200 same$'
 
+# A heartbeat that carries a remote desktop report inside its body (a row an
+# older venue build spooled): the server drops it at the top level and under
+# venue, so it is in neither /api/apps nor the history. An app of its own:
+# a new spool would reset skew's.
+RTOKEN=$("$SBIN" token agent new rdstrip --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+RDMS=$(($(date +%s%N) / 1000000))
+python3 -I "$WIRE" frames "$T/rd.bin" '{"proto":0,"version":"'$VER'","spool":"rdstrip","from":1,"sentAt":'$RDMS'}' \
+    '{"seq":1,"at":'$RDMS',"kind":"heartbeat","responding":true,"screenshots":true}' \
+    'json:{"remoteDesktop":[{"tool":"x","id":"111222333"}],"app":{"mark":"rd-strip"},"venue":{"remoteDesktop":[{"tool":"x","id":"444555666"}]}}'
+expect "heartbeat with a remote desktop report" \
+    "$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/rdstrip/records" -H "Authorization: Bearer $RTOKEN" \
+        -H "Content-Type: $FRAMES" --data-binary @"$T/rd.bin")" '"ok":true.* 200$'
+expect "remote desktop report not in /api/apps health" \
+    "$(curl -s "$URL/api/apps" | jq -c '.[] | select(.id == "rdstrip") | .health | [.app.mark, has("remoteDesktop"), (.venue | has("remoteDesktop"))]')" \
+    '^\["rd-strip",false,false\]$'
+expect "remote desktop report not in the history" \
+    "$(echo "$(curl -s "$URL/api/history/rdstrip" | jq -c '[.[] | select(.health.app.mark == "rd-strip")] | length')" \
+            "$(curl -s "$URL/api/history/rdstrip" | grep -c -e 111222333 -e 444555666)")" \
+    '^1 0$'
+
 # Thumbnail timing in /api/apps (app "pace", by hand, sentAt = at so the
 # server's own arrival time counts): thumbAgeSec after the first thumbnail,
 # thumbEverySec once two arrived; a duplicate frame (not stored again)
 # resets the age all the same.
 PTOKEN=$("$SBIN" token agent new pace --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 post_thumb() {  # $1 = seq, $2 = JPEG file
-    local now=$(($(date +%s%N) / 1000000))
+    local now=$(ab_date now ms)
     python3 -I "$WIRE" frames "$T/p.bin" '{"proto":0,"version":"'$VER'","spool":"pacetest","from":1,"sentAt":'$now'}' \
         '{"seq":'$1',"at":'$now',"kind":"thumb"}' "@$2"
     curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/v/pace/records" -H "Authorization: Bearer $PTOKEN" \
         -H "Content-Type: $FRAMES" --data-binary @"$T/p.bin"
 }
-pace() { curl -s "$URL/api/apps" | jq -c '.[] | select(.id == "pace") | {thumbAgeSec, thumbEverySec, thumbSeq}'; }
+pace() { curl -s --max-time 2 "$URL/api/apps" | jq -c '.[] | select(.id == "pace") | {thumbAgeSec, thumbEverySec, thumbSeq}'; }
 printf '\xff\xd8pace one\xff\xd9' > "$T/p1.jpg"
 printf '\xff\xd8pace two\xff\xd9' > "$T/p2.jpg"
 expect "thumb timing: first thumbnail" "$(post_thumb 1 "$T/p1.jpg")" '^200$'
@@ -642,12 +878,12 @@ expect "thumb timing: the interval after two (about 1 s)" "$P" '"thumbEverySec":
 sleep 2
 P=$(pace)
 expect "thumb timing: the age grows (2 s or more)" "$P" '"thumbAgeSec":[2-9]\.[0-9]+'
-NTH=$(ls "$DATA"/apps/pace/thumbs | wc -l)
+NTH=$(ls "$DATA"/apps/pace/thumbs | ab_count)
 post_thumb 3 "$T/p2.jpg" > /dev/null
 P=$(pace)
 expect "thumb timing: a duplicate frame resets the age, the picture stays (seq 2)" "$P" \
     '^\{"thumbAgeSec":0(\.[0-9]+)?,"thumbEverySec":[12]\.[0-9]+,"thumbSeq":2\}$'
-expect "thumb timing: the duplicate is not stored again" "$(ls "$DATA"/apps/pace/thumbs | wc -l)" "^$NTH\$"
+expect "thumb timing: the duplicate is not stored again" "$(ls "$DATA"/apps/pace/thumbs | ab_count)" "^$NTH\$"
 expect "thumb timing: named images do not count" \
     "$(curl -s "$URL/api/apps" | jq -c '.[] | select(.id == "skew") | [has("thumbAgeSec"), has("thumbEverySec")]')" \
     '^\[true,false\]$'
@@ -673,20 +909,20 @@ python3 -I - "$T/i.bin" "$VER" "$NOWMS" "$(dirname "$WIRE")" <<'PY'
 import sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[4])
 from abwire import frame
 items = [({"proto": 0, "version": sys.argv[2], "spool": "mixtest", "from": 1, "sentAt": int(sys.argv[3])}, b"")]
-items += [({"seq": 100 + i, "at": int(sys.argv[3]), "kind": "heartbeat"}, b"{}") for i in range(501)]
+items += [({"seq": 100 + i, "at": int(sys.argv[3]), "kind": "heartbeat"}, b'{"app":{}}') for i in range(501)]
 open(sys.argv[1], "wb").write(frame(items))
 PY
 expect "501 records in one request" "$(err_shape "$(post_frames "$T/i.bin")" too_large 413)" '^413 '
 
 # A kind this server does not know: stored as an opaque file, shown to the
 # dashboard as unknown, never notified (even when it looks like an alert).
-N0=$(wc -l < "$T/notify.jsonl")
+N0=$(ab_count < "$T/notify.jsonl")
 printf 'opaque\x00future bytes' > "$T/future.bin"
 python3 -I "$WIRE" frames "$T/i.bin" '{"proto":0,"version":"'$VER'","spool":"mixtest","from":1,"sentAt":'$NOWMS'}' \
     '{"seq":8,"at":'$NOWMS',"kind":"future-kind","event":"alert"}' "@$T/future.bin" \
     '{"seq":9,"at":'$NOWMS',"kind":"future-kind","event":"alert"}' 'json:{"text":"unknown kind must not notify"}'
 expect "unknown kind accepted" "$(post_frames "$T/i.bin")" '"ok":true,"proto":0,"seq":9,.* 200$'
-expect "unknown kind: stored as files" "$(ls "$DATA"/apps/skew/other/future-kind/ | wc -l)" '^2$'
+expect "unknown kind: stored as files" "$(ls "$DATA"/apps/skew/other/future-kind/ | ab_count)" '^2$'
 expect "unknown kind: the bytes as sent" \
     "$(same "$T/future.bin" "$(ls "$DATA"/apps/skew/other/future-kind/*-8.bin)")" '^same$'
 expect "unknown kind: the dashboard sees it as unknown" \
@@ -695,7 +931,7 @@ expect "unknown kind: not in the event list" \
     "$(curl -s "$URL/api/alert/skew" | grep -c 'unknown kind must not notify')" '^0$'
 sleep 3
 expect "unknown kind: not notified" \
-    "$(( $(wc -l < "$T/notify.jsonl") - N0 )) $(grep -c 'must not notify' "$T/notify.jsonl")" '^0 0$'
+    "$(( $(ab_count < "$T/notify.jsonl") - N0 )) $(grep -c 'must not notify' "$T/notify.jsonl")" '^0 0$'
 expect "serve still up" "$(curl -s -o /dev/null -w '%{http_code}' "$URL/")" '^200$'
 
 # The per-app caps count what one request adds: 40 new image names when
@@ -734,16 +970,16 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 EOF
 python3 -I "$T/stub.py" "$DEAD_PORT" whoami &
-STUB_PID=$!
+STUB_PID=$!; ab_track_pid "$STUB_PID"
 sleep 1
 "$BIN" start -p "$T/app3/smokeapp" --server "http://127.0.0.1:$DEAD_PORT" --token "$CTOKEN" \
     --no-screenshots --watchdog-timeout 0 --port "$SECOND_MCP_PORT" --log-dir "$T/old-logs" \
     >> "$T/old.log" 2>&1 &
-OLD_PID=$!
+OLD_PID=$!; ab_track_pid "$OLD_PID"
 sleep 6
-kill -TERM $OLD_PID; wait $OLD_PID 2>/dev/null
-a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
-kill $STUB_PID; wait $STUB_PID 2>/dev/null; STUB_PID=
+kill -TERM $OLD_PID; ab_wait_or_fail $OLD_PID 20; wait $OLD_PID 2>/dev/null
+a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null; rm -f "$T/app.pid"
+kill $STUB_PID; ab_wait_or_fail $STUB_PID 20; wait $STUB_PID 2>/dev/null; STUB_PID=
 L=$(grep -c 'the fleet server does not take this venue' "$T/old.log")
 grep -h 'the fleet server does not take this venue' "$T/old.log" | head -1 | sed 's/^/  venue: /'
 expect "no /api/v: said once" "$L" '^1$'
@@ -755,14 +991,14 @@ expect "no /api/v: the records stay spooled (heartbeats in the spool, nothing co
     '^[1-9][0-9]* 0$'
 # Without whoami either: start cannot learn its id and says why.
 python3 -I "$T/stub.py" "$DEAD_PORT" none &
-STUB_PID=$!
+STUB_PID=$!; ab_track_pid "$STUB_PID"
 sleep 1
 mkdir -p "$T/app4"; cp "$T/app/smokeapp" "$T/app4/smokeapp"
-timeout 20 "$BIN" start -p "$T/app4/smokeapp" --server "http://127.0.0.1:$DEAD_PORT" --token "$CTOKEN" \
+ab_timeout 20 "$BIN" start -p "$T/app4/smokeapp" --server "http://127.0.0.1:$DEAD_PORT" --token "$CTOKEN" \
     --no-screenshots --watchdog-timeout 0 --port "$SECOND_MCP_PORT" --log-dir "$T/old-logs2" \
     > "$T/old2.log" 2>&1
 RC=$?
-kill $STUB_PID; wait $STUB_PID 2>/dev/null; STUB_PID=
+kill $STUB_PID; ab_wait_or_fail $STUB_PID 20; wait $STUB_PID 2>/dev/null; STUB_PID=
 expect "no /api/v: whoami fails clearly ($RC)" "$RC $(cat "$T/old2.log")" \
     '^1 .*whoami failed \(HTTP 404\): this server has no /api/v venue endpoints'
 [ $FF -eq 0 ] && result PASS "i. the venue wire by hand" || result FAIL "i. the venue wire by hand ($FF)"
@@ -806,16 +1042,16 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("127.0.0.1", listen), H).serve_forever()
 EOF
 python3 -I "$T/limit.py" "$LIMIT_PORT" "$PORT" "$T/limit" &
-LIMIT_PID=$!
+LIMIT_PID=$!; ab_track_pid "$LIMIT_PID"
 sleep 1
 mkdir -p "$T/app5"; cp "$T/app/smokeapp" "$T/app5/smokeapp"
 touch "$T/bigshot"
 BLOG=$T/big-logs
-big_rows() { cat "$DATA"/apps/big/heartbeat-*.jsonl 2>/dev/null | wc -l; }
+big_rows() { cat "$DATA"/apps/big/heartbeat-*.jsonl 2>/dev/null | ab_count; }
 "$BIN" start -p "$T/app5/smokeapp" --server "http://127.0.0.1:$LIMIT_PORT" --token "$BTOKEN" \
     --thumb-interval 2 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --log-dir "$BLOG" \
     >> "$T/big.log" 2>&1 &
-BIG_PID=$!
+BIG_PID=$!; ab_track_pid "$BIG_PID"
 sleep 12
 H1=$(big_rows)
 echo "smoke alert BIG" > "$T/alert"
@@ -825,29 +1061,29 @@ AGE=$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "big") | .ageSec | fl
 expect "heartbeats keep arriving ($H1 -> $H2 rows, last ${AGE}s ago)" \
     "$([ "$H1" -ge 5 ] && [ "$H2" -ge $((H1 + 5)) ] && [ "${AGE:-99}" -le 5 ] && echo yes)" '^yes$'
 expect "the event arrives" "$(cat "$DATA"/apps/big/alert-*.jsonl 2>/dev/null | grep -c 'smoke alert BIG')" '^1$'
-expect "no thumbnail got through" "$(ls "$DATA"/apps/big/thumbs 2>/dev/null | wc -l)" '^0$'
-BIGIMG=$(find "$BLOG/spool" -name 'img-*.jpg' -size +1024k | wc -l)
+expect "no thumbnail got through" "$(ls "$DATA"/apps/big/thumbs 2>/dev/null | ab_count)" '^0$'
+BIGIMG=$(find "$BLOG/spool" -name 'img-*.jpg' -size +1024k | ab_count)
 expect "the thumbnails stay in the spool (over 1 MiB each)" "$BIGIMG" '^[1-9][0-9]*$'
 grep -h 'on its own as too large' "$T/big.log" | head -1 | sed 's/^/  venue: /'
 SAID=$(grep -c 'on its own as too large (HTTP 413' "$T/big.log")
 expect "the venue says it, at most once per record ($SAID lines, $BIGIMG held)" \
     "$([ "$SAID" -ge 1 ] && [ "$SAID" -le "$BIGIMG" ] && echo yes)" '^yes$'
-kill -TERM $BIG_PID; wait $BIG_PID 2>/dev/null
-a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
+kill -TERM $BIG_PID; ab_wait_or_fail $BIG_PID 20; wait $BIG_PID 2>/dev/null
+a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null; rm -f "$T/app.pid"
 # Straight to serve (no limit): the held thumbnails arrive, none was
 # dropped (the spool keeps its newest segment and its images either way).
 rm -f "$T/bigshot"
 "$BIN" start -p "$T/app5/smokeapp" --server "$URL" --token "$BTOKEN" \
     --thumb-interval 0 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --log-dir "$BLOG" \
     >> "$T/big.log" 2>&1 &
-BIG_PID=$!
-big_thumbs() { find "$DATA"/apps/big/thumbs -name '*.jpg' -size +1024k 2>/dev/null | wc -l; }
+BIG_PID=$!; ab_track_pid "$BIG_PID"
+big_thumbs() { find "$DATA"/apps/big/thumbs -name '*.jpg' -size +1024k 2>/dev/null | ab_count; }
 for _ in $(seq 60); do [ "$(big_thumbs)" -ge "$BIGIMG" ] && break; sleep 1; done
 GOT=$(big_thumbs)
 expect "without the limit every held thumbnail arrives ($GOT stored, $BIGIMG were held)" \
     "$([ "$GOT" -ge "$BIGIMG" ] && echo yes)" '^yes$'
-kill -TERM $BIG_PID; wait $BIG_PID 2>/dev/null
-a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
+kill -TERM $BIG_PID; ab_wait_or_fail $BIG_PID 20; wait $BIG_PID 2>/dev/null
+a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null; rm -f "$T/app.pid"
 [ $FF -eq 0 ] && result PASS "j. one record too large for a proxy does not hold up the others" \
               || result FAIL "j. one record too large for a proxy does not hold up the others ($FF)"
 
@@ -872,26 +1108,26 @@ with open(name, "w") as f:
             open(os.path.join(d, "img-5.jpg"), "wb").write(b"\xff\xd8" + b"\0" * (1536 * 1024) + b"\xff\xd9")
             f.write(json.dumps({"seq": s, "at": at + s, "kind": "thumb", "bytes": 1536 * 1024 + 4}) + "\n")
         else:
-            f.write(json.dumps({"seq": s, "at": at + s, "kind": "heartbeat", "data": {"backlog": s}}) + "\n")
+            f.write(json.dumps({"seq": s, "at": at + s, "kind": "heartbeat", "data": {"app": {"backlog": s}}}) + "\n")
 os.utime(name, (at / 1000, at / 1000))
 PY
 mkdir -p "$T/app6"; cp "$T/app/smokeapp" "$T/app6/smokeapp"
 "$BIN" start -p "$T/app6/smokeapp" --server "http://127.0.0.1:$LIMIT_PORT" --token "$KTOKEN" \
     --thumb-interval 0 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --log-dir "$KLOG" \
     >> "$T/back.log" 2>&1 &
-K_PID=$!
-back_rows() { jq -r 'select(.health.backlog) | .seq' "$DATA"/apps/back/heartbeat-*.jsonl 2>/dev/null | sort -n | tr '\n' ' '; }
+K_PID=$!; ab_track_pid "$K_PID"
+back_rows() { jq -r 'select(.health.app.backlog) | .seq' "$DATA"/apps/back/heartbeat-*.jsonl 2>/dev/null | sort -n | tr '\n' ' '; }
 WANT="1 2 3 4 $(seq 6 40 | tr '\n' ' ')"
 for _ in $(seq 90); do [ "$(back_rows)" = "$WANT" ] && break; sleep 1; done
 expect "the records behind the big one reach the server (1-4, 6-40)" "$(back_rows)" "^${WANT}\$"
-expect "the big one is not on the server" "$(ls "$DATA"/apps/back/thumbs 2>/dev/null | wc -l)" '^0$'
+expect "the big one is not on the server" "$(ls "$DATA"/apps/back/thumbs 2>/dev/null | ab_count)" '^0$'
 expect "the big one is held, said once" \
     "$(grep -c 'server refused record 5 (thumb, .*on its own as too large (HTTP 413' "$T/back.log")" '^1$'
-expect "the big one stays in the spool" "$(find "$KLOG/spool" -name 'img-5.jpg' -size +1024k | wc -l)" '^1$'
+expect "the big one stays in the spool" "$(find "$KLOG/spool" -name 'img-5.jpg' -size +1024k | ab_count)" '^1$'
 expect "live heartbeats keep arriving" \
     "$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "back") | .ageSec | floor')" '^[0-5]$'
-kill -TERM $K_PID; wait $K_PID 2>/dev/null
-a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
+kill -TERM $K_PID; ab_wait_or_fail $K_PID 20; wait $K_PID 2>/dev/null
+a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null; rm -f "$T/app.pid"
 [ $FF -eq 0 ] && result PASS "k. a big record at the backlog's head is held, the backlog behind it goes on" \
               || result FAIL "k. a big record at the backlog's head is held, the backlog behind it goes on ($FF)"
 
@@ -908,8 +1144,8 @@ mkdir -p "$T/app7"; cp "$T/app/smokeapp" "$T/app7/smokeapp"
 "$BIN" start -p "$T/app7/smokeapp" --server "http://127.0.0.1:$LIMIT_PORT" --token "$LTOKEN" \
     --thumb-interval 2 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --log-dir "$T/lower-logs" \
     >> "$T/lower.log" 2>&1 &
-L_PID=$!
-low_thumbs() { find "$DATA"/apps/lower/thumbs -name '*.jpg' -size +1024k 2>/dev/null | wc -l; }
+L_PID=$!; ab_track_pid "$L_PID"
+low_thumbs() { find "$DATA"/apps/lower/thumbs -name '*.jpg' -size +1024k 2>/dev/null | ab_count; }
 for _ in $(seq 30); do [ "$(low_thumbs)" -ge 2 ] && break; sleep 1; done
 expect "under 8 MiB the big thumbnails arrive" "$(low_thumbs)" '^([2-9]|[1-9][0-9]+)$'
 echo $((1024 * 1024)) > "$T/limit"
@@ -920,10 +1156,10 @@ expect "after the wait a thumbnail is held" "$(grep -c 'on its own as too large 
 sleep 8
 AGE=$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "lower") | .ageSec | floor')
 expect "heartbeats keep arriving after that (last ${AGE}s ago)" "$AGE" '^[0-5]$'
-kill -TERM $L_PID; wait $L_PID 2>/dev/null
-a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null; rm -f "$T/app.pid"
+kill -TERM $L_PID; ab_wait_or_fail $L_PID 20; wait $L_PID 2>/dev/null
+a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null; rm -f "$T/app.pid"
 rm -f "$T/bigshot" "$T/limit"
-kill $LIMIT_PID; wait $LIMIT_PID 2>/dev/null; LIMIT_PID=
+kill $LIMIT_PID; ab_wait_or_fail $LIMIT_PID 20; wait $LIMIT_PID 2>/dev/null; LIMIT_PID=
 [ $FF -eq 0 ] && result PASS "l. a lowered proxy limit: the measure is taken again, the big record held" \
               || result FAIL "l. a lowered proxy limit: the measure is taken again, the big record held ($FF)"
 
@@ -949,7 +1185,7 @@ expect "the refusal is plain text with the common headers" \
 expect "the refusal names the ways in" "$R" 'IP address, localhost or this machine.s name.*--public-url <url>'
 desc() { st "$1" -X POST "$URL/api/app/description" -H 'Content-Type: application/json' \
     -d '{"app":"skew","text":"'"$2"'"}'; }
-skew_desc() { curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "skew") | .description'; }
+skew_desc() { curl -s --max-time 2 "$URL/api/apps" | jq -r '.[] | select(.id == "skew") | .description'; }
 expect "open, a description saved through 127.0.0.1" "$(desc "" "saved by address") $(skew_desc)" '^200 saved by address$'
 expect "open, the same save with Host 'other.example' is refused, nothing changes" \
     "$(desc other.example "saved by name") $(skew_desc)" '^421 saved by address$'
@@ -991,7 +1227,7 @@ log "n.1 two 429s keep all five events in order"
 echo 2 > "$T/hook-429"
 expect "rate-limit events accepted" "$(sink_events sinkburst "$SBTOKEN" 1 5 rl-)" '"seq":5.* 200$'
 for _ in $(seq 60); do
-    [ "$(jq -r 'select(.app == "sinkburst" and (.msg | test("^rl-[1-5]$"))) | .msg' "$T/notify.jsonl" | wc -l)" -ge 5 ] && break
+    [ "$(jq -r 'select(.app == "sinkburst" and (.msg | test("^rl-[1-5]$"))) | .msg' "$T/notify.jsonl" | ab_count)" -ge 5 ] && break
     sleep 1
 done
 expect "rl-1..rl-5 delivered exactly once, in order" \
@@ -1001,8 +1237,8 @@ expect "rate limit logged once" "$(grep -c "sink '127.0.0.1' rate-limited (429)"
 expect "rate limit recovery logged once" "$(grep -c "sink '127.0.0.1' no longer rate-limited" "$T/serve.log")" '^1$'
 
 log "n.2 two overflows collapse into one summary before the newest events"
-NLOG0=$(wc -l < "$T/serve.log")
-kill "$HOOK_PID"; wait "$HOOK_PID" 2>/dev/null; HOOK_PID=
+NLOG0=$(ab_count < "$T/serve.log")
+kill "$HOOK_PID"; ab_wait_or_fail "$HOOK_PID" 20; wait "$HOOK_PID" 2>/dev/null; HOOK_PID=
 # A collapses once, then leaves nine events behind its summary. B fills
 # that queue and collapses again, folding in the first summary, with four
 # newest events left. Other apps may also notify during this section.
@@ -1013,14 +1249,14 @@ expect "burst B accepted" "$(sink_events sinkburst "$SBTOKEN" "$((CAP + 16))" "$
 sleep 3
 expect "exactly two queue collapses logged in this section" \
     "$(tail -n +"$((NLOG0 + 1))" "$T/serve.log" | grep -c 'collapsed into one summary')" '^2$'
-N0=$(wc -l < "$T/notify.jsonl")
+N0=$(ab_count < "$T/notify.jsonl")
 python3 -I "$T/hook.py" "$HOOK_PORT" "$T/notify.jsonl" &
-HOOK_PID=$!
+HOOK_PID=$!; ab_track_pid "$HOOK_PID"
 LAST=$N0
 QUIET=0
 for _ in $(seq 60); do
     sleep 1
-    N=$(wc -l < "$T/notify.jsonl")
+    N=$(ab_count < "$T/notify.jsonl")
     if [ "$N" -eq "$LAST" ]; then QUIET=$((QUIET + 1)); else QUIET=0; fi
     LAST=$N
     # Do not mistake the initial retry backoff for a settled queue.
@@ -1066,5 +1302,6 @@ fi
 
 echo
 echo "summary:"
-for r in "${RESULTS[@]}"; do echo "  $r"; done
+for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $r"; done
+echo "$((${#RESULTS[@]} - FAILS - SKIPS)) passed, $FAILS failed, $SKIPS skipped"
 [ $FAILS -eq 0 ]

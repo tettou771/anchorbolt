@@ -1,7 +1,11 @@
 #include "HttpAuth.h"
+#include "OAuth.h"
 #include "Serve.h"
 
 #include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <set>
@@ -201,17 +205,17 @@ RouteRecorder::RouteRecorder(httplib::Server& svr) : svr_(svr) {}
 
 httplib::Server& RouteRecorder::Get(const string& pattern, httplib::Server::Handler h) {
     seen_.emplace_back("GET", pattern);
-    return svr_.Get(pattern, move(h));
+    return svr_.Get(pattern, std::move(h));
 }
 
 httplib::Server& RouteRecorder::Post(const string& pattern, httplib::Server::Handler h) {
     seen_.emplace_back("POST", pattern);
-    return svr_.Post(pattern, move(h));
+    return svr_.Post(pattern, std::move(h));
 }
 
 httplib::Server& RouteRecorder::Post(const string& pattern, httplib::Server::HandlerWithContentReader h) {
     seen_.emplace_back("POST", pattern);
-    return svr_.Post(pattern, move(h));
+    return svr_.Post(pattern, std::move(h));
 }
 
 const vector<pair<string, string>>& RouteRecorder::seen() const { return seen_; }
@@ -379,6 +383,102 @@ int cmdSelftest(const vector<string>& args) {
         unique.emplace(r.method, r.pattern);
     }
     check("table entries are unique", unique.size() == routeTable().size());
+
+    // Startup repair uses the real registry shapes and both registry writers.
+    try {
+        namespace fs = std::filesystem;
+        using tc::Json;
+        struct TempDir {
+            fs::path path;
+            ~TempDir() { if (!path.empty()) { error_code ec; fs::remove_all(path, ec); } }
+        } temp;
+        auto stamp = chrono::steady_clock::now().time_since_epoch().count();
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            auto path = fs::temp_directory_path() / ("auth-selftest-" + to_string(stamp) + '-' + to_string(attempt));
+            if (fs::create_directory(path)) { temp.path = path; break; }
+        }
+        if (temp.path.empty()) throw runtime_error("cannot create selftest directory");
+        fs::create_directory(temp.path / "config");
+        fs::create_directory(temp.path / "state");
+        const auto operatorsPath = temp.path / "config" / "operators.json";
+        const auto oauthPath = temp.path / "state" / "oauth.json";
+        auto write = [](const fs::path& path, const string& text) {
+            ofstream out(path, ios::binary);
+            out << text;
+            out.close();
+            if (!out) throw runtime_error("cannot write selftest registry");
+        };
+        auto read = [](const fs::path& path) {
+            ifstream in(path, ios::binary);
+            if (!in) throw runtime_error("cannot read selftest registry");
+            return string(istreambuf_iterator<char>(in), istreambuf_iterator<char>());
+        };
+        const string aliceId = "1234567890abcdef", sharedId = "abcdef1234567890";
+        const string zeros(16, '0');
+        Json operators = Json::object();
+        for (const string name : {"alice", "bob", "carol", "dave", "erin"})
+            operators[name] = {{"role", "operator"}, {"hash", "stored-hash"}, {"created", 1}};
+        operators["alice"]["id"] = aliceId;
+        operators["bob"]["id"] = zeros;
+        operators["carol"]["id"] = operators["dave"]["id"] = sharedId;
+        Json registry = {{"clients", Json::object()}, {"grants", Json::object()}};
+        auto grant = [&](const string& id, const string& name, const string& owner, const string& key) {
+            registry["clients"][id] = {{"name", name}, {"redirect_uris", Json::array({"https://example.com/cb"})},
+                                       {"created", 1}};
+            registry["grants"][id] = {{"client", id}, {"clientName", name}, {"redirectHost", "example.com"},
+                {"operator", name}, {"operatorId", owner}, {"access", "read"},
+                {"created", 1}, {"lastUsed", 1}, {"refreshKey", key},
+                {"accessTokens", {{"access-hash", {{"expires", 2}, {"n", 1}}}}},
+                {"refreshTokens", {{"refresh-hash", {{"expires", 2}}}}}};
+        };
+        const string aliceGrant(32, 'a'), bobGrant(32, 'b'), carolGrant(32, 'c');
+        grant(aliceGrant, "alice", aliceId, string(64, '1'));
+        grant(bobGrant, "bob", zeros, string(64, '2'));
+        grant(carolGrant, "carol", sharedId, string(64, '3'));
+        grant(string(32, '0'), "alice", aliceId, string(64, '4'));
+        grant(string(32, 'd'), "alice", aliceId, string(64, '0'));
+        write(operatorsPath, operators.dump(2) + "\n");
+        write(oauthPath, registry.dump(2) + "\n");
+        auto repaired = oauth::repairIdentifiers(temp.path.string());
+        check("identifier repair counts", repaired.status == Stored::Ok &&
+              repaired.operatorsRegenerated == 3 && repaired.grantsRemoved == 4);
+        string operatorsBytes = read(operatorsPath), oauthBytes = read(oauthPath);
+        Json after = Json::parse(operatorsBytes), grants = Json::parse(oauthBytes);
+        check("normal operator unchanged", after["alice"] == operators["alice"]);
+        set<string> ids{aliceId, sharedId, zeros};
+        check("operator without an id is left for later", after["erin"] == operators["erin"]);
+        for (const string name : {"bob", "carol", "dave"}) {
+            string id = after[name].value("id", "");
+            check("fresh identifier for " + name, id.size() == 16 &&
+                  id.find_first_not_of("0123456789abcdef") == string::npos && ids.insert(id).second);
+            Json expected = operators[name];
+            expected["id"] = id;
+            check("operator fields preserved for " + name, after[name] == expected);
+        }
+        check("only normal grant remains, unchanged", grants["grants"].size() == 1 &&
+              grants["grants"][aliceGrant] == registry["grants"][aliceGrant]);
+        check("grant removal updates client idle time", grants["clients"][bobGrant].contains("idleSince") &&
+              grants["clients"][carolGrant].contains("idleSince"));
+        auto again = oauth::repairIdentifiers(temp.path.string());
+        check("identifier repair is idempotent", again.status == Stored::Ok &&
+              again.operatorsRegenerated == 0 && again.grantsRemoved == 0 &&
+              read(operatorsPath) == operatorsBytes && read(oauthPath) == oauthBytes);
+
+        write(operatorsPath, "{broken operators\n");
+        write(oauthPath, "{broken oauth\n");
+        auto corrupt = oauth::repairIdentifiers(temp.path.string());
+        check("unreadable registries left intact", corrupt.status == Stored::Ok &&
+              corrupt.operatorsRegenerated == 0 && corrupt.grantsRemoved == 0 &&
+              read(operatorsPath) == "{broken operators\n" && read(oauthPath) == "{broken oauth\n");
+        fs::remove(operatorsPath);
+        fs::remove(oauthPath);
+        auto missingRegistries = oauth::repairIdentifiers(temp.path.string());
+        check("missing registries stay missing", missingRegistries.status == Stored::Ok &&
+              missingRegistries.operatorsRegenerated == 0 && missingRegistries.grantsRemoved == 0 &&
+              !fs::exists(operatorsPath) && !fs::exists(oauthPath));
+    } catch (const exception& e) {
+        check(string("identifier repair: ") + e.what(), false);
+    }
     cout << "auth-selftest: " << checks - fails << " passed, " << fails << " failed" << endl;
     return fails ? 1 : 0;
 }

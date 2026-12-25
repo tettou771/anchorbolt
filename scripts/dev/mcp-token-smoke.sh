@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# App MCP token smoke test (Linux): `anchorbolt start --mcp-token` supervises
+# App MCP token smoke test (Linux/macOS): `anchorbolt start --mcp-token` supervises
 # a tiny fake TrussC app that, like TrussC since #1991, requires
 # `Authorization: Bearer $TRUSSC_MCP_TOKEN` on POST /mcp when that variable is
 # set (401 otherwise). Checks:
@@ -31,8 +31,10 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
-# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+# server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
@@ -44,8 +46,11 @@ done
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT MCP_PORT
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-mcptoken.XXXXXX")
-T=$(cd "$T" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-mcptoken.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 # start looks for remote desktop tools under this (empty) root instead of the
 # real install paths and PATH (a test hook), so a RustDesk / AnyDesk /
@@ -54,6 +59,7 @@ export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
 mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 unset TRUSSC_MCP_TOKEN
+STATE_BASE=$(ab_state_base)
 DATA=$T/data
 VLOG=$T/venue-logs
 URL=http://127.0.0.1:$PORT
@@ -77,13 +83,14 @@ check() {  # $1 = text, rest = command; PASS when it succeeds
 app_pid() { cat "$T/app.pid" 2>/dev/null; }
 
 cleanup() {
-    [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
-    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
-    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
+    ab_cleanup_children || return 1
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # The app. Its token is TRUSSC_MCP_TOKEN, or APP_FORCE_TOKEN (a token set in
 # the app's code, which wins, as in TrussC). With a token, POST /mcp needs
@@ -100,6 +107,9 @@ pid = os.getpid()
 with open(os.environ["APP_ENV"], "a") as f:
     f.write(json.dumps({"pid": pid, "token": envtok}) + "\n")
 open(os.environ["APP_PIDFILE"], "w").write(str(pid))
+import subprocess
+with open(os.environ["AB_CHILDREN"], "a") as f:
+    f.write("%d %s\n" % (os.getpid(), subprocess.check_output(["ps", "-o", "lstart=", "-p", str(os.getpid())], env=dict(os.environ, LC_ALL="C")).decode().strip()))
 reqs = os.environ["APP_REQS"]
 lock = threading.Lock()
 t0 = time.time()
@@ -157,16 +167,16 @@ export APP_PIDFILE=$T/app.pid APP_REQS=$T/reqs.jsonl APP_ENV=$T/env.jsonl
 
 start_serve() {
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
-    SERVE_PID=$!
+    SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     for _ in $(seq 50); do
-        curl -s -o /dev/null "$URL/" && return 0
+        curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
     echo "serve did not come up; see $T/serve.log" >&2
     exit 1
 }
-stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
-field() { curl -s "$URL/api/apps" | jq -r ".[] | select(.id == \"smoke\") | $1"; }
+stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
+field() { curl -s --max-time 2 "$URL/api/apps" | jq -r ".[] | select(.id == \"smoke\") | $1"; }
 
 # $1 = log file, rest = extra start args. Clears the app's request and env logs.
 launch() {
@@ -175,7 +185,7 @@ launch() {
     : > "$T/reqs.jsonl"
     : > "$T/env.jsonl"
     "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" --watchdog-timeout 6 "$@" >> "$lf" 2>&1 &
-    START_PID=$!
+    START_PID=$!; ab_track_pid "$START_PID"
 }
 wait_app() {  # wait for an app pid other than $1; prints it
     for _ in $(seq 300); do
@@ -196,17 +206,17 @@ wait_log() {  # $1 = file, $2 = fixed string; up to 15 s
 }
 stop_start() {
     [ -n "$START_PID" ] || return 0
-    kill -TERM "$START_PID" 2>/dev/null; wait "$START_PID" 2>/dev/null; START_PID=
+    kill -TERM "$START_PID" 2>/dev/null; ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
     rm -f "$T/app.pid"
 }
 env_token() {  # $1 = app pid; prints its TRUSSC_MCP_TOKEN ("null" = none)
     jq -r "select(.pid == $1) | .token" "$T/env.jsonl" | tail -1
 }
 nreq() {  # jq filter over the request log; prints the count of matches
-    jq -c "select($1)" "$T/reqs.jsonl" 2>/dev/null | wc -l
+    jq -c "select($1)" "$T/reqs.jsonl" 2>/dev/null | ab_count
 }
-token_file() { ls "$XDG_STATE_HOME"/anchorbolt/smokeapp-*/mcp-token 2>/dev/null | head -1; }
-any_token_file() { ls "$XDG_STATE_HOME"/anchorbolt/smokeapp-*/mcp-token >/dev/null 2>&1; }
+token_file() { ls "$STATE_BASE"/smokeapp-*/mcp-token 2>/dev/null | head -1; }
+any_token_file() { ls "$STATE_BASE"/smokeapp-*/mcp-token >/dev/null 2>&1; }
 mcp_status() {  # $@ = extra curl args; prints the HTTP status of a tools/list
     curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' "$@" \
         -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' "http://127.0.0.1:$MCP_PORT/mcp"
@@ -229,7 +239,7 @@ wait_log "$A_LOG" "app healthy" || true
 TOK=$(env_token "$A")
 check "a. the app got a 64-hex TRUSSC_MCP_TOKEN" eval '[[ "$TOK" =~ ^[0-9a-f]{64}$ ]]'
 for _ in $(seq 100); do
-    [ "$(field .live)" = true ] && [ "$(field '.health.pid // empty')" = "$A" ] && break
+    [ "$(field .live)" = true ] && [ "$(field '.health.app.pid // .health.venue.pid // empty')" = "$A" ] && break
     sleep 0.2
 done
 R1=$(cmd '{"action":"call","tool":"tc_count"}')
@@ -257,9 +267,9 @@ check "a. the token from the file -> 200" \
 TF=$(token_file)
 check "a. token file next to the supervisor lock" [ -e "$(dirname "$TF")/supervisor.lock" ]
 check "a. token file holds the app's token" [ "$(cat "$TF")" = "$TOK" ]
-check "a. token file mode 600 (got $(stat -c %a "$TF"))" [ "$(stat -c %a "$TF")" = 600 ]
+check "a. token file mode 600 (got $(ab_stat "$TF" mode))" [ "$(ab_stat "$TF" mode)" = 600 ]
 check "a. start logs where the token file is" grep -qF "read it from $TF" "$A_LOG"
-kill -9 "$A"
+ab_kill_pid KILL "$A"
 B=$(wait_app "$A") || { echo "no restart; see $A_LOG" >&2; exit 1; }
 wait_log "$A_LOG" "app healthy again" || true
 TOK2=$(env_token "$B")
@@ -284,7 +294,7 @@ check "b. the app has no TRUSSC_MCP_TOKEN" [ "$(env_token "$A")" = null ]
 check "b. start sends no Authorization header" \
     eval '[ "$(nreq ".header")" = 0 ] && [ "$(nreq "true")" -ge 1 ]'
 check "b. no token file" eval '! any_token_file'
-check "b. no token notice" eval '! grep -q "TRUSSC_MCP_TOKEN\|mcp-token" "$B_LOG"'
+check "b. no token notice" eval '! grep -qF -e "mcp-token: the app'"'"'s MCP server requires a token;" -e "using the TRUSSC_MCP_TOKEN from start'"'"'s environment for the app'"'"'s MCP server (the app inherits it)" "$B_LOG"'
 check "b. no Authorization header -> 200 (no token)" [ "$(mcp_status)" = 200 ]
 stop_start
 
@@ -351,5 +361,5 @@ stop_start
 
 echo
 echo "summary:"
-for r in "${RESULTS[@]}"; do echo "  $r"; done
+for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $r"; done
 [ $FAILS -eq 0 ]

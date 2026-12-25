@@ -125,7 +125,7 @@ The repository holds two TrussC projects, built separately:
 
 | Project | Binary | Commands |
 |---|---|---|
-| `venue/` | `venue/bin/anchorbolt` | `start`, `deploy`, `autostart`, `kiosk`, `where` |
+| `venue/` | `venue/bin/anchorbolt` | `start`, `send-message`, `deploy`, `autostart`, `kiosk`, `where` |
 | `server/` | `server/bin/anchorbolt-server` | `serve`, `token`, `approvals`, `where` |
 
 ```bash

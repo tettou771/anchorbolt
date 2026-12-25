@@ -63,6 +63,9 @@ const char* kindName(Kind k);   // "unset" | "in" | "out"
 // {"unix", "day", "time", "today"} for the API and MCP.
 tc::Json momentJson(const Moment& m);
 
+// Whether this build supports named time zones.
+bool zonesAvailable();
+
 // Load the zone database now (serve start), so the first lookup does not
 // parse it while a caller holds a lock. Never throws.
 void preload();

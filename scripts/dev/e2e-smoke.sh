@@ -29,7 +29,7 @@
 #   is found. Set CHROME=<path> to pick a browser.
 #
 #   scripts/dev/e2e-smoke.sh <path to anchorbolt binary>
-#   (anchorbolt-server: server/bin/anchorbolt-server, or $ANCHORBOLT_SERVER)
+#   (anchorbolt-server: server/bin/anchorbolt-server or its .app bundle; $ANCHORBOLT_SERVER overrides)
 #
 # Works in a temp dir (honors TMPDIR). Chrome's own temp files go to
 # CHROME_TMPDIR (default: a new dir under /tmp; its socket paths must be
@@ -44,8 +44,10 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
-# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+# server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
@@ -58,25 +60,35 @@ for f in hpke-base-vectors hpke-pq-vectors kat e2e-vectors; do
     SELFTEST_ARGS+=(--vectors "$HERE/e2e/$f.json")
 done
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-e2e.XXXXXX")
-T=$(cd "$T" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-e2e.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
 CHROME_TMP_MADE=
 cleanup() {
     if [ -f "$T/browser/chrome.pid" ]; then
-        kill "$(cat "$T/browser/chrome.pid")" 2>/dev/null
+        ab_track_browser "$T/browser"
     fi
-    [ -n "$CHROME_TMP_MADE" ] && rm -rf "$CHROME_TMP_MADE"
+    ab_cleanup_children || return 1
+    if [ -n "$CHROME_TMP_MADE" ]; then rm -rf "$CHROME_TMP_MADE"; fi
+    return 0
 }
-trap cleanup EXIT
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 fail=0
+SKIPS=0
 
 # Both binaries carry the same E2E core.
 for B in "$BIN" "$SBIN"; do
     echo "== a. C++ selftest ($(basename "$B"))"
-    if TMPDIR=$T "$B" e2e-selftest "${SELFTEST_ARGS[@]}" > "$T/selftest.out" 2>&1; then
+    if TMPDIR=$T "$B" e2e-selftest ${SELFTEST_ARGS[@]+"${SELFTEST_ARGS[@]}"} > "$T/selftest.out" 2>&1; then
         tail -n 5 "$T/selftest.out"
     else
         cat "$T/selftest.out"
@@ -84,7 +96,7 @@ for B in "$BIN" "$SBIN"; do
         fail=1
     fi
     # The selftest must not have made a venue key in the real state dir.
-    if [ -e "$XDG_STATE_HOME/anchorbolt/venue-key.json" ]; then
+    if [ -e "$(ab_state_base)/venue-key.json" ]; then
         echo "FAIL: selftest ($(basename "$B")) wrote a venue key into the state dir"
         fail=1
     fi
@@ -103,12 +115,12 @@ for i in $(seq 20); do
     pids=()
     for n in 1 2 3 4 5 6 7 8; do
         "$BIN" e2e-selftest venue-key "$D/venue-key.json" > "$D/out.$n" 2>&1 &
-        pids+=($!)
+        pids+=($!); ab_track_child "$!"
     done
     ok=1
-    for p in "${pids[@]}"; do wait "$p" || ok=0; done
+    for p in ${pids[@]+"${pids[@]}"}; do ab_wait_or_fail "$p" 180; wait "$p" || ok=0; done
     "$BIN" e2e-selftest venue-key "$D/venue-key.json" > "$D/out.last" 2>&1 || ok=0
-    [ "$(cat "$D"/out.* | sort -u | wc -l)" -eq 1 ] || ok=0
+    [ "$(cat "$D"/out.* | sort -u | ab_count)" -eq 1 ] || ok=0
     # Only the key file is left, no temp file.
     [ "$(ls -A "$D" | grep -vc '^out\.')" -eq 1 ] || ok=0
     if [ $ok = 1 ]; then same=$((same + 1)); else cat "$D"/out.*; fi
@@ -118,7 +130,7 @@ echo "$same of 20 rounds: one key for all"
 
 echo "== b. the vendored bundle"
 if command -v sha256sum >/dev/null 2>&1; then SHA=(sha256sum); else SHA=(shasum -a 256); fi   # macOS
-if ! (cd "$HERE/../../server/dashboard" && "${SHA[@]}" -c noble-pqc.js.sha256); then
+if ! (cd "$HERE/../../server/dashboard" && ${SHA[@]+"${SHA[@]}"} -c noble-pqc.js.sha256); then
     echo "FAIL: server/dashboard/noble-pqc.js is not the file that was reviewed (scripts/dev/e2e/build-noble.sh)"
     fail=1
 fi
@@ -130,33 +142,48 @@ if [ -z "$CHROME" ]; then
         if command -v "$c" >/dev/null 2>&1; then CHROME=$(command -v "$c"); break; fi
     done
 fi
+if [ -z "$CHROME" ] && [ "$(ab_os)" = macos ]; then
+    for c in "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+             "/Applications/Chromium.app/Contents/MacOS/Chromium"; do
+        if [ -x "$c" ]; then CHROME=$c; break; fi
+    done
+fi
 NODE_OK=
 if command -v node >/dev/null 2>&1 &&
    node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' 2>/dev/null; then
     NODE_OK=1
 fi
 if [ -z "$CHROME" ] || [ -z "$NODE_OK" ]; then
-    echo "SKIP: browser part (needs Chrome/Chromium and Node 22+; chrome='${CHROME}')"
+    echo "SKIP browser part: needs Chrome/Chromium and Node 22+; chrome='${CHROME}'"
+    SKIPS=$((SKIPS + 1))
 else
     if [ -z "${CHROME_TMPDIR:-}" ]; then
         CHROME_TMPDIR=$(mktemp -d /tmp/ab-e2c.XXXXXX)
         CHROME_TMP_MADE=$CHROME_TMPDIR
     fi
     mkdir -p "$CHROME_TMPDIR" "$T/browser"
-    if CHROME_TMPDIR=$CHROME_TMPDIR TMPDIR=$T node "$HERE/e2e/run.mjs" "$BIN" "$CHROME" "$T/browser" "${VECTORS[@]}" \
-            > "$T/browser.out" 2>&1; then
-        grep -E "^(browser|js |cpp |cross|RESULT)" "$T/browser.out"
+    LC_ALL=C CHROME_TMPDIR=$CHROME_TMPDIR TMPDIR=$T node "$HERE/e2e/run.mjs" "$BIN" "$CHROME" "$T/browser" ${VECTORS[@]+"${VECTORS[@]}"} \
+            > "$T/browser.out" 2>&1 &
+    BROWSER_PID=$!; ab_track_pid "$BROWSER_PID"
+    ab_wait_or_fail "$BROWSER_PID" 300
+    if wait "$BROWSER_PID"; then
+        grep -E "^(browser|js |cpp |cross|RESULT)" "$T/browser.out" |
+            sed 's/^js SKIP: /SKIP native browser checks: /'
     else
         cat "$T/browser.out"
         echo "FAIL: browser part"
         fail=1
     fi
+    NATIVE_SKIPS=$(grep -c '^js SKIP:' "$T/browser.out")
+    SKIPS=$((SKIPS + NATIVE_SKIPS))
 fi
 
 if [ $fail = 0 ]; then
-    echo "e2e-smoke: PASS"
+    echo "e2e-smoke: PASS ($SKIPS skipped)"
+    cleanup || exit 1
+    trap - EXIT
     rm -rf "$T"
 else
-    echo "e2e-smoke: FAIL (work dir kept: $T)"
+    echo "e2e-smoke: FAIL ($SKIPS skipped; work dir kept: $T)"
 fi
 exit $fail

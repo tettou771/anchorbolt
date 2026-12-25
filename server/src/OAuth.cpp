@@ -414,9 +414,11 @@ bool condemned(const string& id) {
 // Load, change, save, under the lock that serve and the CLI share. `change`
 // returns true when there is something to write. Anything but Ok = nothing was
 // stored, and the caller hands out nothing. With `wait` false it gives up at
-// once when the lock is taken.
+// once when the lock is taken. Startup identifier repair skips housekeeping
+// so unrelated grants and clients stay as they were.
 template <class F>
-Stored update(const string& dataDir, F change, const string& keepClient = "", bool wait = true) {
+Stored update(const string& dataDir, F change, const string& keepClient = "", bool wait = true,
+              bool housekeeping = true) {
     error_code ec;
     fs::create_directories(fs::path(dataDir) / "state", ec);
     RegistryLock lock(g_gate, lockPath(dataDir), wait);
@@ -435,7 +437,7 @@ Stored update(const string& dataDir, F change, const string& keepClient = "", bo
     Notes notes;
     for (auto& [id, why] : ending) eraseGrant(reg, id, why, notes);
     bool changed = change(reg) || !notes.empty();
-    changed = prune(dataDir, reg, keepClient) || changed;
+    if (housekeeping) changed = prune(dataDir, reg, keepClient) || changed;
     if (changed && !fileutil::writeOwnerOnly(registryPath(dataDir), reg.dump(2) + "\n", true)) {
         logError("anchorbolt") << "cannot write " << registryPath(dataDir).string();
         return Stored::Failed;
@@ -989,6 +991,7 @@ void handleConsent(const httplib::Request& req, httplib::Response& res, const ht
         replyError(res, 403, "access_denied", "this access is not yours to give");
         return;
     }
+    string code = "ac-" + secret::mint();
     // An operator from before ids existed gets one now: the grant is tied to it.
     string opId = op->id;
     if (opId.empty()) {
@@ -997,7 +1000,6 @@ void handleConsent(const httplib::Request& req, httplib::Response& res, const ht
         if (how == Stored::NotFound) { replyError(res, 401, "login_required", "sign in first"); return; }
         if (how != Stored::Ok) { replyNotStored(res, how, "could not write the operator registry"); return; }
     }
-    string code = "ac-" + secret::mint();
     {
         lock_guard<mutex> lock(g_mutex);
         int64_t now = steadySec();
@@ -1117,7 +1119,7 @@ string currentRefresh(const string& grantId, Json& g, const string& tok) {
 // A new access token in grant `g`, and the reply of the token endpoint. It always
 // has the access of the grant: a narrower `scope` in a refresh is not honoured,
 // and the reply says which one was given (RFC 6749 section 5.1).
-Json issueTokens(Json& g, const string& refreshToken) {
+Json issueTokens(Json& g, const string& refreshToken, const string& at) {
     Json& tokens = g["accessTokens"];
     int64_t n = 1;   // the order of issue; the expiry times follow the clock
     for (auto& t : tokens) n = max(n, jsafe::i64(t, "n") + 1);
@@ -1127,7 +1129,6 @@ Json issueTokens(Json& g, const string& refreshToken) {
             if (jsafe::i64(*it, "n") < jsafe::i64(*first, "n")) first = it;
         tokens.erase(first);
     }
-    string at = "oa-" + secret::mint();
     tokens[sha::sha256Hex(at)] = {{"expires", nowSec() + accessTtl()}, {"n", n}};
     return Json{{"access_token", at}, {"token_type", "Bearer"}, {"expires_in", accessTtl()},
                 {"refresh_token", refreshToken}, {"scope", accessScope(jsafe::str(g, "access"))}};
@@ -1136,6 +1137,10 @@ Json issueTokens(Json& g, const string& refreshToken) {
 void exchangeCode(const Params& p, httplib::Response& res) {
     auto dead = [&] { replyError(res, 400, "invalid_grant", "the code is invalid, expired or already used"); };
     string hash = sha::sha256Hex(param(p, "code")), verifier = param(p, "code_verifier");
+    // No code is consumed until all of the credentials can be drawn.
+    string grantId = secret::mint().substr(0, kGrantIdLen);
+    string refreshKey = secret::mint(), refreshSecret = secret::mint();
+    string accessToken = "oa-" + secret::mint();
     Code c;
     bool again = false;
     {
@@ -1145,7 +1150,7 @@ void exchangeCode(const Params& p, httplib::Response& res) {
         again = it->second.used;
         if (again) it->second.reused = true;
         it->second.used = true;   // one try, right or wrong
-        if (it->second.grantId.empty()) it->second.grantId = secret::mint().substr(0, kGrantIdLen);
+        if (it->second.grantId.empty()) it->second.grantId = grantId;
         c = it->second;
     }
     Notes notes;
@@ -1183,7 +1188,7 @@ void exchangeCode(const Params& p, httplib::Response& res) {
         parseRedirectUri(c.redirectUri, target);
         Json g = {{"client", c.clientId}, {"clientName", name}, {"redirectHost", target.shown()},
                   {"operator", c.operatorName}, {"operatorId", c.operatorId}, {"access", c.access},
-                  {"created", now}, {"lastUsed", now}, {"refreshKey", secret::mint()},
+                  {"created", now}, {"lastUsed", now}, {"refreshKey", refreshKey},
                   {"accessTokens", Json::object()}, {"refreshTokens", Json::object()}};
         // The operator may have been revoked since they pressed Allow.
         if (!grantOwner(g_opt.dataDir, g, &unknown)) return false;
@@ -1193,9 +1198,9 @@ void exchangeCode(const Params& p, httplib::Response& res) {
         sort(own.begin(), own.end());
         for (size_t i = 0; i + kMaxGrants - 1 < own.size(); ++i)
             eraseGrant(reg, own[i].second, "too many AI clients of one operator, this one unused the longest", notes);
-        string rt = makeRefresh(c.grantId, jsafe::str(g, "refreshKey"), secret::mint());
+        string rt = makeRefresh(c.grantId, jsafe::str(g, "refreshKey"), refreshSecret);
         g["refreshTokens"][sha::sha256Hex(rt)] = {{"expires", now + refreshTtl()}};
-        reply = issueTokens(g, rt);
+        reply = issueTokens(g, rt, accessToken);
         reg["grants"][c.grantId] = g;
         return true;
     });
@@ -1230,6 +1235,7 @@ void exchangeRefresh(const Params& p, httplib::Response& res, const Json& known)
     // A token that is not ours, or not this client's, never gets to the lock.
     string id = refreshGrant(known, tok);
     if (id.empty() || jsafe::str(known["grants"][id], "client") != param(p, "client_id")) { dead(); return; }
+    string accessToken = "oa-" + secret::mint();
     // Someone is holding a copy, and nobody can tell which of the two is the
     // real client: the grant ends.
     const char* why = "an old refresh token was used again";
@@ -1254,7 +1260,7 @@ void exchangeRefresh(const Params& p, httplib::Response& res, const Json& known)
         string rt = currentRefresh(id, g, tok);
         if (rt.empty()) return false;
         g["lastUsed"] = now;
-        reply = issueTokens(g, rt);
+        reply = issueTokens(g, rt, accessToken);
         return true;
     });
     if (saved != Stored::Ok) { replyNotStored(res, saved, "could not store the tokens"); return; }
@@ -1349,6 +1355,60 @@ void handleRevoke(const httplib::Request& req, httplib::Response& res, const htt
 } // namespace
 
 namespace oauth {
+
+IdentifierRepair repairIdentifiers(const string& dataDir) {
+    IdentifierRepair result;
+    vector<token::OperatorIdChange> changed;
+    result.status = token::repairOperatorIds(dataDir, changed);
+    if (result.status != Stored::Ok) return result;
+    result.operatorsRegenerated = changed.size();
+    set<string> oldIds;
+    for (auto& op : changed)
+        if (!op.oldId.empty()) oldIds.insert(op.oldId);
+    {
+        lock_guard<mutex> memory(g_mutex);
+        for (auto it = g_codes.begin(); it != g_codes.end();) {
+            if (oldIds.count(it->second.operatorId)) it = g_codes.erase(it);
+            else ++it;
+        }
+    }
+    auto allZero = [](const string& id) {
+        return !id.empty() && id.find_first_not_of('0') == string::npos;
+    };
+    map<string, size_t> removedById;
+    size_t invalidRemoved = 0, removed = 0;
+    Notes notes;
+    Json before;
+    // A missing file loads as empty. Do not create it, or overwrite a file
+    // that cannot be read. Ordinary expiry/pruning belongs to tidy(), not here.
+    if (loadRegistry(dataDir, before) && !before["grants"].empty()) {
+        result.status = update(dataDir, [&](Json& reg) {
+            vector<string> ending;
+            for (auto& [id, grant] : reg["grants"].items()) {
+                string owner = jsafe::str(grant, "operatorId");
+                bool invalid = allZero(id) || allZero(jsafe::str(grant, "refreshKey"));
+                if (!invalid && !oldIds.count(owner)) continue;
+                ending.push_back(id);
+                if (oldIds.count(owner)) ++removedById[owner];
+                if (invalid) ++invalidRemoved;
+            }
+            for (auto& id : ending) eraseGrant(reg, id, "invalid identifier", notes);
+            removed = ending.size();
+            return !ending.empty();
+        }, "", true, false);
+    }
+    if (result.status == Stored::Ok) {
+        result.grantsRemoved = removed;
+        logNotes(notes);
+        for (size_t i = 0; i < invalidRemoved; ++i)
+            logNotice("anchorbolt") << "client grant removed: invalid identifier";
+    }
+    for (auto& op : changed)
+        logNotice("anchorbolt") << "operator '" << token::plainText(op.name)
+            << "': id regenerated; " << (result.status == Stored::Ok ? removedById[op.oldId] : 0)
+            << " client grant(s) removed";
+    return result;
+}
 
 string requestScheme(const httplib::Request& req) {
     string proto = req.get_header_value("X-Forwarded-Proto");
@@ -1493,7 +1553,10 @@ void mount(httpauth::RouteRecorder& routes, const Options& opt) {
         routes.Get(path, [h](const httplib::Request& req, httplib::Response& res) {
             string base = offeredBase(req);
             if (base.empty()) { res.status = 404; return; }
-            h(req, res, base);
+            try { h(req, res, base); }
+            catch (const osrandom::Unavailable&) {
+                replyError(res, 500, "server_error", "random source unavailable");
+            }
         });
     };
     auto post = [&routes](const string& path, BodyHandler h) {
@@ -1501,7 +1564,10 @@ void mount(httpauth::RouteRecorder& routes, const Options& opt) {
                            const httplib::ContentReader& reader) {
             string base = offeredBase(req);
             if (base.empty()) { res.status = 404; return; }
-            h(req, res, reader, base);
+            try { h(req, res, reader, base); }
+            catch (const osrandom::Unavailable&) {
+                replyError(res, 500, "server_error", "random source unavailable");
+            }
         });
     };
 

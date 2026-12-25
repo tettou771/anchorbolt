@@ -1,6 +1,6 @@
-# Build check on the platforms the author can't build locally, plus Linux smoke
-# tests. Two projects, two binaries: venue/ (anchorbolt), server/ (anchorbolt-server).
-# macOS is verified on the dev machine; Windows/Linux build here against
+# Build checks and selftests, plus Linux smoke tests. Two projects, two binaries:
+# venue/ (anchorbolt), server/ (anchorbolt-server).
+# macOS builds and runs selftests in CI; all platforms build against
 # TrussC main. CMakeLists.txt is gitignored (trusscli regenerates it), so the
 # job writes the same 4 lines for each project.
 name: ci
@@ -22,6 +22,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Random source check
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/dev/check-random-sources.sh
 
       - uses: actions/checkout@v4
         with:
@@ -89,6 +94,8 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then ext=.exe; fi
           venue="$PWD/venue/bin/anchorbolt$ext"
           server="$PWD/server/bin/anchorbolt-server$ext"
+          if [[ -x "$PWD/venue/bin/anchorbolt.app/Contents/MacOS/anchorbolt" ]]; then venue="$PWD/venue/bin/anchorbolt.app/Contents/MacOS/anchorbolt"; fi
+          if [[ -x "$PWD/server/bin/anchorbolt-server.app/Contents/MacOS/anchorbolt-server" ]]; then server="$PWD/server/bin/anchorbolt-server.app/Contents/MacOS/anchorbolt-server"; fi
           test -x "$venue"
           test -x "$server"
           work=$(mktemp -d "$PWD/venue/build-ci/both.XXXXXX")
@@ -115,12 +122,21 @@ jobs:
             "$b" e2e-selftest --vectors $v/hpke-base-vectors.json --vectors $v/hpke-pq-vectors.json \
               --vectors $v/kat.json --vectors $v/e2e-vectors.json | tail -n 1
           done
+          # OS random source and exclusive temp-file creation in both binaries.
+          "$server" random-selftest
+          "$venue" random-selftest
           # Which Host values serve answers without a login.
           "$server" host-selftest
           # The venue's CPU % arithmetic (health poll).
           "$venue" cpu-selftest
+          # send-message text cleaning and the inbox file format.
+          "$venue" msg-selftest
+          # The server's per-app message limit windows.
+          "$server" message-limit-selftest
           # The venue's reading of odd MCP replies from the app.
           "$venue" appreply-selftest
+          # The venue's durable record sequences and restart gaps.
+          "$venue" spool-selftest
           # The server's scheduled hours rules (time zones, DST days).
           "$server" hours-selftest
           # The server's retention cutoffs and option counts.
@@ -132,7 +148,7 @@ jobs:
           "$server" oidc-selftest
           # The server's tolerant venue command result readers.
           "$server" relay-selftest
-          # The server's login cookie names and the tags of its HTTP routes.
+          # Login cookies, HTTP route tags, and operator/OAuth identifier repair.
           "$server" auth-selftest
           # Notification retries and queue overflow summaries (no network).
           "$server" sink-selftest
@@ -284,3 +300,112 @@ jobs:
           test ! -e "$XDG_CONFIG_HOME/systemd/user" && test ! -e "$XDG_CONFIG_HOME/autostart"
           test ! -e "$XDG_STATE_HOME/anchorbolt/kiosk-record.json"
           echo 'deploy without a terminal: no autostart entry, no exhibition setup'
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: TrussC-org/TrussC
+          ref: main
+          path: trussc
+
+      - name: Generate CMakeLists
+        shell: bash
+        run: |
+          for p in venue server; do
+            cat > "$p/CMakeLists.txt" <<EOF
+          cmake_minimum_required(VERSION 3.20)
+          project($p)
+          include(\${TRUSSC_DIR}/cmake/trussc_app.cmake)
+          trussc_app()
+          EOF
+          done
+          cat venue/CMakeLists.txt server/CMakeLists.txt
+
+      - name: Configure
+        shell: bash
+        run: |
+          TC="$(cd trussc/core && pwd)"
+          cmake -S venue -B venue/build-ci -DTRUSSC_DIR="$TC" -DCMAKE_BUILD_TYPE=Release
+          cmake -S server -B server/build-ci -DTRUSSC_DIR="$TC" -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build venue (anchorbolt)
+        shell: bash
+        run: cmake --build venue/build-ci --config Release --parallel 4
+
+      - name: Build server (anchorbolt-server)
+        shell: bash
+        run: cmake --build server/build-ci --config Release --parallel 4
+
+      - name: Both binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          venue="$PWD/venue/bin/anchorbolt"
+          server="$PWD/server/bin/anchorbolt-server"
+          if [[ -x "$PWD/venue/bin/anchorbolt.app/Contents/MacOS/anchorbolt" ]]; then venue="$PWD/venue/bin/anchorbolt.app/Contents/MacOS/anchorbolt"; fi
+          if [[ -x "$PWD/server/bin/anchorbolt-server.app/Contents/MacOS/anchorbolt-server" ]]; then server="$PWD/server/bin/anchorbolt-server.app/Contents/MacOS/anchorbolt-server"; fi
+          test -x "$venue"
+          test -x "$server"
+          work=$(mktemp -d "$PWD/venue/build-ci/both.XXXXXX")
+          "$venue" --version
+          "$server" --version
+          "$server" --help > "$work/help.log"
+          grep -Fxq 'USAGE' "$work/help.log"
+          for c in serve token approvals; do
+            rc=0
+            "$venue" "$c" > "$work/out.log" 2>&1 || rc=$?
+            [[ $rc == 2 ]] && grep -Fq "anchorbolt-server $c" "$work/out.log" ||
+              { cat "$work/out.log"; exit 1; }
+          done
+          for c in start deploy autostart kiosk; do
+            rc=0
+            "$server" "$c" > "$work/out.log" 2>&1 || rc=$?
+            [[ $rc == 2 ]] && grep -Fq "run 'anchorbolt $c'" "$work/out.log" ||
+              { cat "$work/out.log"; exit 1; }
+          done
+          echo 'each binary refuses the other one'"'"'s commands with exit 2'
+          # Both carry the E2E core.
+          v=scripts/dev/e2e
+          for b in "$venue" "$server"; do
+            "$b" e2e-selftest --vectors $v/hpke-base-vectors.json --vectors $v/hpke-pq-vectors.json \
+              --vectors $v/kat.json --vectors $v/e2e-vectors.json | tail -n 1
+          done
+          # OS random source and exclusive temp-file creation in both binaries.
+          "$server" random-selftest
+          "$venue" random-selftest
+          # Which Host values serve answers without a login.
+          "$server" host-selftest
+          # The venue's CPU % arithmetic (health poll).
+          "$venue" cpu-selftest
+          # send-message text cleaning and the inbox file format.
+          "$venue" msg-selftest
+          # The server's per-app message limit windows.
+          "$server" message-limit-selftest
+          # The venue's reading of odd MCP replies from the app.
+          "$venue" appreply-selftest
+          # The venue's durable record sequences and restart gaps.
+          "$venue" spool-selftest
+          # The server's scheduled hours rules (time zones, DST days).
+          "$server" hours-selftest
+          # The server's retention cutoffs and option counts.
+          "$server" limits-selftest
+          # The server's signed login assertions.
+          "$server" assertion-selftest
+          # Outbound HTTPS policy and the OIDC relying party (no network).
+          "$server" fetch-selftest
+          "$server" oidc-selftest
+          # The server's tolerant venue command result readers.
+          "$server" relay-selftest
+          # Login cookies, HTTP route tags, and operator/OAuth identifier repair.
+          "$server" auth-selftest
+          # Notification retries and queue overflow summaries (no network).
+          "$server" sink-selftest
+          # The server CLI on a scratch data dir.
+          export HOME="$work/home" XDG_STATE_HOME="$work/state"
+          mkdir -p "$HOME"
+          "$server" token agent new ci --data "$work/data" | grep -q 'tc-'
+          "$server" token list --data "$work/data"

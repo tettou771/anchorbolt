@@ -124,7 +124,8 @@
       </div>
       <div class="sNote">Fleet-wide notifications, one place for every app.
         <b>events</b>: comma list of restart, up, down, update, stop, alert,
-        approval, offline, online, remote-desktop (an ID changed), description — blank = all. <b>scope</b>: groups /
+        approval, offline, online, remote-desktop (an ID changed), description — blank = all. Notes are never sent; send-message alerts use
+        <code>send-message: &lt;text&gt;</code>. <b>scope</b>: groups /
         <code>app:&lt;id&gt;</code> like operator scope — blank = every app.
         An app's own <code>sinks</code> config keeps working independently.</div>
       <div class="sReveal" id="sSinkOut" hidden></div>

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Live view modes and the idle stop (Linux): `anchorbolt start` supervises a
+# Live view modes and the idle stop (Linux/macOS): `anchorbolt start` supervises a
 # tiny fake TrussC app and streams through a small proxy that can limit the
 # venue's upload to a local `anchorbolt-server serve`. Checks:
 #   a. the mode: balanced when nobody picked one (/view reply, poll
@@ -52,8 +52,10 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
-# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+# server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
@@ -66,8 +68,11 @@ done
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT MCP_PORT PROXY_PORT
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-livemodes.XXXXXX")
-T=$(cd "$T" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-livemodes.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 # start looks for remote desktop tools under this (empty) root instead of the
 # real install paths and PATH (a test hook), so a RustDesk / AnyDesk /
@@ -85,12 +90,14 @@ START_PID=
 PROXY_PID=
 WATCH_PIDS=()
 FAILS=0
+SKIPS=0
 RESULTS=()
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
-result() {  # $1 = PASS/FAIL, $2 = text
+result() {  # $1 = PASS/FAIL/SKIP, $2 = text
     RESULTS+=("$1 $2"); log "$1 $2"
     [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    [ "$1" = SKIP ] && SKIPS=$((SKIPS + 1))
     return 0
 }
 check() {  # $1 = text, rest = command; PASS when it succeeds
@@ -101,15 +108,14 @@ check() {  # $1 = text, rest = command; PASS when it succeeds
 app_pid() { cat "$T/app.pid" 2>/dev/null; }
 
 cleanup() {
-    for w in "${WATCH_PIDS[@]}"; do kill -9 "$w" 2>/dev/null; done
-    [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
-    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
-    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
-    [ -n "$PROXY_PID" ] && kill -9 "$PROXY_PID" 2>/dev/null
+    ab_cleanup_children || return 1
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # The app: health and a fake JPEG screenshot whose size follows the asked
 # width (never wider than the window, like TrussC) and quality, about like a
@@ -129,6 +135,9 @@ cat > "$T/app/smokeapp" <<'EOF'
 import base64, http.server, json, queue, threading, os, time
 port = int(os.environ["TRUSSC_MCP_PORT"])
 open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
+import subprocess
+with open(os.environ["AB_CHILDREN"], "a") as f:
+    f.write("%d %s\n" % (os.getpid(), subprocess.check_output(["ps", "-o", "lstart=", "-p", str(os.getpid())], env=dict(os.environ, LC_ALL="C")).decode().strip()))
 t0 = time.time()
 shot = [0]
 TOOLS = ("tc_get_health", "tc_get_screenshot", "tc_mouse_click")
@@ -280,33 +289,33 @@ EOF
 proxy() { echo "$1" > "$PCONF"; }
 proxy '{}'
 python3 -I "$T/proxy.py" "$PROXY_PORT" "$PORT" "$PCONF" "$T/live.jsonl" &
-PROXY_PID=$!
+PROXY_PID=$!; ab_track_pid "$PROXY_PID"
 last_live() { tail -1 "$T/live.jsonl" 2>/dev/null; }
 
 start_serve() {  # $1 = binary, rest = extra args; env passes through
     local b=$1; shift
     "$b" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
-    SERVE_PID=$!
+    SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     for _ in $(seq 50); do
-        curl -s -o /dev/null "$URL/" && return 0
+        curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
     echo "serve did not come up; see $T/serve.log" >&2
     exit 1
 }
-stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
-field() { curl -s "$URL/api/apps" | jq -r ".[] | select(.id == \"smoke\") | $1"; }
+stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
+field() { curl -s --max-time 2 "$URL/api/apps" | jq -r ".[] | select(.id == \"smoke\") | $1"; }
 launch_venue() {  # $1 = binary
     rm -f "$T/app.pid"
     "$1" start -p "$T/app/smokeapp" --watchdog-timeout 0 --port "$MCP_PORT" \
         --log-dir "$VLOG" --thumb-interval 0 --server "$VURL" --token "$TOKEN" >> "$T/start.log" 2>&1 &
-    START_PID=$!
+    START_PID=$!; ab_track_pid "$START_PID"
 }
 start_venue() {  # $1 = binary (default this one); waits until the server sees it
     launch_venue "${1:-$BIN}"
     for _ in $(seq 150); do
         local a; a=$(app_pid)
-        [ -n "$a" ] && [ "$(field .live)" = true ] && [ "$(field '.health.pid // empty')" = "$a" ] && return 0
+        [ -n "$a" ] && [ "$(field .live)" = true ] && [ "$(field '.health.app.pid // .health.venue.pid // empty')" = "$a" ] && return 0
         sleep 0.2
     done
     echo "venue never reachable; see $T/start.log" >&2
@@ -314,7 +323,7 @@ start_venue() {  # $1 = binary (default this one); waits until the server sees i
 }
 stop_venue() {
     [ -n "$START_PID" ] || return 0
-    kill -TERM "$START_PID" 2>/dev/null; wait "$START_PID" 2>/dev/null; START_PID=
+    kill -TERM "$START_PID" 2>/dev/null; ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
 }
 le() { python3 -c "import sys; sys.exit(0 if float('${1:-99}') <= float('$2') else 1)"; }
 
@@ -325,16 +334,16 @@ watch_live() {
     local q="v=$1"; [ -n "${2:-}" ] && q="$q&$2"
     local ck=${WCOOKIE:-}
     ( while :; do curl -s -o /dev/null --max-time 5 ${ck:+-H "Cookie: abtoken=$ck"} "$URL/api/live/smoke?$q"; sleep 0.11; done ) >/dev/null 2>&1 &
-    WATCH=$!
+    WATCH=$!; ab_track_pid "$WATCH"
     WATCH_PIDS+=("$WATCH")
 }
-unwatch() { kill "$1" 2>/dev/null; wait "$1" 2>/dev/null; }
+unwatch() { kill "$1" 2>/dev/null; ab_wait_or_fail "$1" 10; wait "$1" 2>/dev/null; }
 frame_w() { curl -s --max-time 5 "$URL/api/live/smoke?v=probe" | grep -ao ' w[0-9]* q[0-9]* ' | head -1 | tr -dc '0-9 ' | awk '{print $1}'; }
 seq_now() { curl -s -o /dev/null -D - "$URL/api/live/smoke?v=probe" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-seq" {print $2}'; }
 server_fps() {  # frames/s stored at the server over $1 seconds
     local s0 s1 t0 t1
-    s0=$(seq_now); t0=$(date +%s.%N); sleep "$1"
-    s1=$(seq_now); t1=$(date +%s.%N)
+    s0=$(seq_now); t0=$(ab_date now seconds); sleep "$1"
+    s1=$(seq_now); t1=$(ab_date now seconds)
     python3 -c "print('%.1f' % ((${s1:-0} - ${s0:-0}) / ($t1 - $t0)))"
 }
 wait_w() {  # $1 = frame width, $2 = seconds
@@ -419,6 +428,7 @@ TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | 
 
 log "a. the mode: default, last pick wins, reset"
 ANCHORBOLT_TEST_LIVE_MODE_RESET_SEC=6 start_serve "$SBIN"
+ab_wait_http "$VURL/" 10 || { result FAIL "proxy did not start"; exit 1; }
 appmode '{}'
 start_venue
 R=$(view '{"v":"a0","idle":0}')
@@ -495,10 +505,10 @@ check "speed, an idle app at 2 fps (health): not under 10 captures a second ($R/
 # Someone drives the app (live input): the full 30 again.
 ( for _ in $(seq 24); do curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
       -d '{"tool":"tc_mouse_move","args":{"x":1,"y":1}}' "$URL/api/input/smoke"; sleep 0.25; done ) &
-IP=$!; WATCH_PIDS+=("$IP")
+IP=$!; ab_track_pid "$IP"; WATCH_PIDS+=("$IP")
 sleep 3
 R=$(cap_rate 2.5)
-wait "$IP"
+ab_wait_or_fail "$IP" 180; wait "$IP"
 check "speed, app at 2 fps but live input coming: ~30 captures a second ($R/s)" le 25 "$R"
 appmode '{}'
 sleep 3
@@ -509,7 +519,7 @@ F=$(server_fps 5)
 echo "  speed, 300 KB/s up: steps $(steps | tr '\n' ';'), now $(frame_w) px at $F frames/s"
 check "speed, tight upload: the width goes down (now $(frame_w) px)" eval '[ "$(frame_w)" -le 480 ]'
 check "speed, tight upload: every step keeps 30 fps ($(steps | awk '{print $4}' | sort -u | tr '\n' ' '))" \
-    eval '[ "$(steps | awk "\$4 != 30" | wc -l)" = 0 ]'
+    eval '[ "$(steps | awk "\$4 != 30" | ab_count)" = 0 ]'
 check "speed, tight upload: the frame rate holds ($F frames/s at the server)" le 24 "$F"
 proxy '{}'
 unwatch "$W"
@@ -607,7 +617,7 @@ stop_venue
 stop_serve
 
 log "h. the window size"
-win_hdr() { curl -s -o /dev/null -D - "$URL/api/live/smoke?v=probe" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-window" {print $2}'; }
+win_hdr() { curl -s --max-time 2 -o /dev/null -D - "$URL/api/live/smoke?v=probe" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-window" {print $2}'; }
 wait_win() {  # $1 = X-Live-Window value ("" = none), $2 = seconds
     for _ in $(seq $(($2 * 5))); do [ "$(win_hdr)" = "$1" ] && return 0; sleep 0.2; done
     return 1
@@ -648,11 +658,11 @@ start_venue
 set_mode balanced
 STOPS=$(grep -c 'live stream stopped' "$T/start.log")
 stream "w=960&v=e1&idle=0" 30 > "$T/e1.json" &
-SP1=$!; WATCH_PIDS+=("$SP1")
+SP1=$!; ab_track_pid "$SP1"; WATCH_PIDS+=("$SP1")
 sleep 4
-RT=$(date +%s.%N)
+RT=$(ab_date now seconds)
 R=$(view '{"v":"e1","w":960,"idle":30}')
-wait "$SP1"
+ab_wait_or_fail "$SP1" 180; wait "$SP1"
 EA=$(python3 -c "print('%.1f' % ($(jq .ended "$T/e1.json") - $RT))")
 check "/view says idle past the limit: not watching ($R), its stream closes within 1 s (${EA}s, $(jq .n "$T/e1.json") frames)" \
     eval '[ "$(jq .watching <<<"$R")" = false ] && le "$EA" 1 && [ "$(jq .n "$T/e1.json")" -gt 5 ]'
@@ -672,7 +682,7 @@ S=$(stream "w=960&v=e1&idle=0" 6)
 check "fresh input resumes: watching again ($(jq .watching <<<"$R")), the stream brings frames ($(jq -c . <<<"$S"))" \
     eval '[ "$(jq .watching <<<"$R")" = true ] && [ "$(jq .status <<<"$S")" = 200 ] && [ "$(jq .n <<<"$S")" -gt 5 ]'
 # No /view at all after the open: the last input ages past the limit on its own.
-RT=$(date +%s.%N)
+RT=$(ab_date now seconds)
 S=$(stream "w=960&v=e3&idle=2" 20)
 EA=$(python3 -c "print('%.1f' % ($(jq .ended <<<"$S") - $RT))")
 check "a stream whose browser says nothing more closes once its last input is past the limit (${EA}s, input 2 s old at the open, limit 6 s)" \
@@ -693,7 +703,7 @@ stop_serve
 
 log "f. --live-idle-minutes"
 for v in 0 61 abc; do
-    timeout 10 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --live-idle-minutes "$v" > "$T/bad.out" 2>&1
+    ab_timeout 10 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --live-idle-minutes "$v" > "$T/bad.out" 2>&1
     RC=$?
     check "--live-idle-minutes $v refused (exit $RC: $(head -1 "$T/bad.out"))" \
         eval '[ $RC != 0 ] && [ $RC != 124 ] && grep -q "live-idle-minutes needs a number of minutes from 1 to 60" "$T/bad.out"'
@@ -740,10 +750,11 @@ if [ -n "$PREV" ]; then
     stop_venue
     stop_serve
 else
-    log "g. skipped (no older binary given)"
+    result SKIP "g. older-version compatibility: no older binary given"
 fi
 
 echo
 echo "summary:"
-for r in "${RESULTS[@]}"; do echo "  $r"; done
+for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $r"; done
+echo "$((${#RESULTS[@]} - FAILS - SKIPS)) passed, $FAILS failed, $SKIPS skipped"
 [ $FAILS = 0 ]
