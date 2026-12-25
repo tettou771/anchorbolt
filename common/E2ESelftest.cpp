@@ -26,8 +26,10 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 
 using namespace std;
@@ -56,6 +58,8 @@ struct Results {
         return failures.empty() ? 0 : 1;
     }
 };
+
+constexpr array<uint8_t, 9> kKinds{1, 2, 3, 4, 5, 6, 7, 8, 10};
 
 Bytes H(const string& h) { return fromHex(h).value_or(Bytes{}); }
 Key32 K(const Bytes& b) {
@@ -108,16 +112,28 @@ bool writeJson(const string& path, const Json& j) {
 
 Json metaJson(const Meta& m) {
     return Json{{"tenantId", m.tenantId}, {"appId", m.appId}, {"kind", (int)m.kind},
-                {"seq", m.seq}, {"timeMs", m.timeMs}};
+                {"seq", to_string(m.seq)}, {"timeMs", m.timeMs}};
 }
 Meta metaFrom(const Json& j) {
     Meta m;
     m.tenantId = j.value("tenantId", "");
     m.appId = j.value("appId", "");
     m.kind = (Kind)j.value("kind", 0);
-    m.seq = j.value("seq", (uint64_t)0);
+    m.seq = j.contains("seq") && j["seq"].is_string()
+                ? stoull(j["seq"].get<string>()) : j.value("seq", (uint64_t)0);
     m.timeMs = j.value("timeMs", (int64_t)0);
     return m;
+}
+
+Json headerJson(const RecordHeader& h) {
+    return Json{{"tenantId", h.tenantId}, {"appId", h.appId}, {"kind", (int)h.kind},
+                {"seq", to_string(h.seq)}, {"atMs", h.atMs}, {"ek", b64(h.ek)}};
+}
+RecordHeader headerFrom(const Json& j) {
+    Meta m = metaFrom(j);
+    RecordHeader h{m.tenantId, m.appId, m.kind, m.seq, j.value("atMs", (int64_t)0), {}};
+    if (!fill(h.ek, unb64(j.at("ek")))) throw runtime_error("invalid epoch id");
+    return h;
 }
 
 Bytes randomPayload(size_t n) {
@@ -719,15 +735,20 @@ void runFormatTests(Results& r) {
             "ctEqual");
 
     // Kinds and info strings.
-    r.check(B("anchorbolt/e2e/v1/log") == infoFor(Kind::Log), "info for log");
-    r.check(B("anchorbolt/e2e/v1/live") == infoFor(Kind::Live), "info for live");
-    r.check(!kindFromByte(0) && !kindFromByte(9) && !kindFromByte(10) && kindFromByte(8) == Kind::Live, "kind enum range (9 is reserved)");
+    r.check(B("anchorbolt/e2e/v2/log") == infoFor(Kind::Log), "info for log");
+    r.check(B("anchorbolt/e2e/v2/live") == infoFor(Kind::Live), "info for live");
+    r.check(kindFromByte(10) == Kind::Key && B("anchorbolt/e2e/v2/key") == infoFor(Kind::Key), "key kind and info");
+    r.check(!kindFromByte(0) && !kindFromByte(9) && !kindFromByte(11) && kindFromByte(8) == Kind::Live, "kind enum range (9 is reserved)");
     r.check(!kindName((Kind)9) && infoFor((Kind)9).empty() && buildAad(Meta{"t1", "app", (Kind)9, 1, 1}, H("00")).empty(),
             "kind 9 has no name, info or AAD");
 
     Secret32 key = S(randomPayload(32));
     r.check(!recordSeal(key, (Kind)9, 0, {}, B("x")) && !recordOpen(key, (Kind)9, 0, {}, Bytes(17)),
             "records refuse kind 9");
+    auto keyCt = recordSeal(key, Kind::Key, 0, {}, B("x"));
+    r.check(keyCt && recordOpen(key, Kind::Key, 0, {}, *keyCt) == optional<Bytes>(B("x")),
+            "record primitive accepts kind key");
+    r.check(recordAad((Kind)9, 0, {}).empty(), "record AAD refuses reserved kind");
     RecordSealer reserved(key, (Kind)9);
     Bytes ct;
     r.check(!reserved.seal({}, B("x"), ct), "record sealer refuses kind 9");
@@ -735,13 +756,13 @@ void runFormatTests(Results& r) {
     // AAD layout, byte for byte.
     Meta m{"t1", "app", Kind::Thumb, 0x0102030405060708ULL, -2};
     Bytes kid = H("00112233445566778899aabbccddeeff");
-    Bytes want = H("01" "0002" "7431" "0003" "617070" "02" "0102030405060708"
+    Bytes want = H("02" "0002" "7431" "0003" "617070" "02" "0102030405060708"
                    "fffffffffffffffe" "0010" "00112233445566778899aabbccddeeff");
     r.check(buildAad(m, kid) == want, "AAD layout");
     Meta longId = m;
     longId.appId.assign(70000, 'a');
     r.check(buildAad(longId, kid).empty(), "AAD refuses a 70000-byte app id");
-    r.check(recordAad(Kind::Live, 5, H("aabb")) == H("01" "08" "0000000000000005" "0002" "aabb"),
+    r.check(recordAad(Kind::Live, 5, H("aabb")) == H("02" "08" "0000000000000005" "0002" "aabb"),
             "record AAD layout");
 
     // Pairing code and key id.
@@ -829,7 +850,7 @@ void runHpkeRecordTests(Results& r) {
     };
 
     // Round trip for every kind and a few sizes.
-    for (uint8_t k = 1; k <= 8; k++) {
+    for (uint8_t k : kKinds) {
         for (size_t n : {(size_t)0, (size_t)1, (size_t)1000, (size_t)100000}) {
             Meta m{"tenant-a", "app-1", (Kind)k, 7, 1766300000000LL};
             Bytes pt = randomPayload(n);
@@ -856,7 +877,7 @@ void runHpkeRecordTests(Results& r) {
             changed.timeMs++;
             r.check(!openMessage(changed, enc, *ct, t.sec), tag + " other time fails");
             changed = m;
-            changed.kind = k == 8 ? Kind::Log : (Kind)(k + 1);
+            changed.kind = k >= 8 ? Kind::Log : (Kind)(k + 1);
             r.check(!openMessage(changed, enc, *ct, t.sec), tag + " other kind fails");
             TenantSecret wrongSeed{t.sec.pub, other.sec.kemSeed};
             r.check(!openMessage(m, enc, *ct, wrongSeed), tag + " wrong tenant private key fails");
@@ -928,6 +949,336 @@ void runHpkeRecordTests(Results& r) {
         auto c5 = recordSeal(kS, Kind::Live, 5, B("hdr"), B("frame"));
         auto o5 = recordOpen(kS, Kind::Live, 5, B("hdr"), *c5);
         r.check(c5 && o5 && *o5 == B("frame") && c5->size() == 5 + 16, "record size = pt + 16");
+    }
+}
+
+void runEnvelopeTests(Results& r) {
+    TenantKeys t = makeTenant("tenant-envelope"), other = makeTenant("tenant-envelope");
+    for (uint8_t kind : kKinds) {
+        for (size_t n : {size_t(0), size_t(1), size_t(1000), size_t(100000)}) {
+            Meta m{t.sec.pub.tenantId, "app", (Kind)kind, 7, -2};
+            Bytes pt(n, 0x5a);
+            Secret32 sent, received, live;
+            Bytes b = sealEnvelope(t.sec.pub, m, pt, Export::ChunkKey, &sent);
+            string tag = "envelope " + to_string(kind) + "/" + to_string(n);
+            r.check(b.size() == n + 1165, tag + " size");
+            auto out = openEnvelope(t.sec, m, b, Export::ChunkKey, &received);
+            r.check(out && *out == pt, tag + " opens");
+            r.check(out && sent.b == received.b, tag + " chunk-key matches");
+            auto livePt = openEnvelope(t.sec, m, b, Export::LiveKey, &live);
+            r.check(livePt && live.b != sent.b, tag + " live-key differs");
+            auto e = decodeEnvelope(b);
+            auto d = e ? decodeEnvelope(encodeEnvelope(*e)) : nullopt;
+            r.check(d && e && d->ver == e->ver && d->kemId == e->kemId && d->kdfId == e->kdfId &&
+                    d->aeadId == e->aeadId && d->keyId == e->keyId && d->enc == e->enc && d->ct == e->ct,
+                    tag + " encode/decode");
+        }
+    }
+    Meta m{t.sec.pub.tenantId, "app", Kind::Log, 1, 123};
+    Bytes eseed(64);
+    for (size_t i = 0; i < eseed.size(); i++) eseed[i] = (uint8_t)i;
+    Bytes b = sealEnvelope(t.sec.pub, m, B("hello"), Export::None, nullptr, &eseed);
+    auto e = decodeEnvelope(b);
+    r.check((bool)e, "fixed envelope decodes");
+    if (!e) return;
+    hpke::Context ctx;
+    KemEnc enc{};
+    bool ready = hpke::setupBaseS(t.sec.pub.kem, infoFor(m.kind), enc, ctx, &eseed);
+    auto ct = ready ? ctx.seal(buildAad(m, keyId(t.sec.pub)), B("hello")) : nullopt;
+    Bytes layout = H("02647a000100020010"), kid = keyId(t.sec.pub);
+    layout.insert(layout.end(), kid.begin(), kid.end());
+    layout.insert(layout.end(), enc.begin(), enc.end());
+    Bytes len = H("00000015");
+    layout.insert(layout.end(), len.begin(), len.end());
+    if (ct) layout.insert(layout.end(), ct->begin(), ct->end());
+    r.check(ct && b == layout, "envelope layout: version, suite, key_id, enc, ct_len, ct");
+    auto refused = [&](const Bytes& bad, const string& what) {
+        r.check(!decodeEnvelope(bad), "decode refuses " + what);
+        r.check(!openEnvelope(t.sec, m, bad), "open refuses " + what);
+    };
+    for (uint8_t ver : array<uint8_t, 2>{1, 3}) {
+        Bytes bad = b; bad[0] = ver;
+        refused(bad, "version " + to_string(ver));
+    }
+    for (size_t at : {size_t(2), size_t(4), size_t(6)}) {
+        Bytes bad = b; bad[at] ^= 1;
+        refused(bad, "suite field " + to_string(at));
+    }
+    for (size_t n : {size_t(15), size_t(17)}) {
+        Envelope bad = *e; bad.keyId.resize(n);
+        r.check(encodeEnvelope(bad).empty(), "encode refuses key_id length " + to_string(n));
+        Bytes wire = b;
+        wire[8] = (uint8_t)n;
+        if (n == 15) wire.erase(wire.begin() + 9);
+        else wire.insert(wire.begin() + 9, 0);
+        refused(wire, "key_id length " + to_string(n));
+    }
+    for (int delta : {-1, 1}) {
+        Bytes bad = b; bad[1148] = (uint8_t)(bad[1148] + delta);
+        refused(bad, "ct_len delta " + to_string(delta));
+    }
+    Bytes bad = b; bad.push_back(0); refused(bad, "trailing byte");
+    bad = b; bad.pop_back(); refused(bad, "cut ciphertext");
+    bad.assign(b.begin(), b.begin() + 100); refused(bad, "cut encapsulation");
+    Envelope shortCt = *e; shortCt.ct.resize(15); refused(encodeEnvelope(shortCt), "ct shorter than tag");
+    vector<size_t> offsets;
+    for (size_t i = 0; i < 25; i++) offsets.push_back(i);
+    for (size_t i = 1145; i < 1149; i++) offsets.push_back(i);
+    for (size_t i : {size_t(25), size_t(600), size_t(1113), size_t(1144), size_t(1149), b.size() - 1})
+        offsets.push_back(i);
+    for (size_t i : offsets) {
+        bad = b; bad[i] ^= 1;
+        r.check(!openEnvelope(t.sec, m, bad), "flipped envelope byte " + to_string(i));
+    }
+    vector<Meta> changed(5, m);
+    changed[0].tenantId += "x"; changed[1].appId += "x"; changed[2].kind = Kind::Thumb;
+    changed[3].seq++; changed[4].timeMs++;
+    for (size_t i = 0; i < changed.size(); i++)
+        r.check(!openEnvelope(t.sec, changed[i], b), "envelope changed metadata " + to_string(i));
+    r.check(sealEnvelope(t.sec.pub, changed[0], {}).empty(), "seal refuses another tenant id");
+    uint64_t tenantCount = kemDecapCount();
+    r.check(!openEnvelope(t.sec, changed[0], b) && kemDecapCount() == tenantCount,
+            "wrong tenant metadata refused before decapsulation");
+    r.check(!openEnvelope(other.sec, m, b), "another tenant key refused");
+    TenantSecret wrongSeed{t.sec.pub, other.sec.kemSeed};
+    r.check(!openEnvelope(wrongSeed, m, b), "matching key id but wrong private seed refused");
+    for (uint8_t k : array<uint8_t, 4>{0, 9, 11, 255}) {
+        Meta invalid = m; invalid.kind = (Kind)k;
+        r.check(sealEnvelope(t.sec.pub, invalid, {}).empty(), "seal refuses kind " + to_string(k));
+        r.check(!openEnvelope(t.sec, invalid, b), "open refuses kind " + to_string(k));
+    }
+    for (const string& name : {string(70000, 'a'), string("\xc0\x80", 2)}) {
+        Meta invalid = m; invalid.appId = name;
+        r.check(sealEnvelope(t.sec.pub, invalid, {}).empty(), "envelope refuses invalid app name on seal");
+        r.check(!openEnvelope(t.sec, invalid, b), "envelope refuses invalid app name on open");
+    }
+    Bytes otherEnvelope = sealEnvelope(other.sec.pub, m, B("hello"));
+    uint64_t count = kemDecapCount();
+    r.check(!openEnvelope(t.sec, m, otherEnvelope) && kemDecapCount() == count,
+            "another recipient envelope does not decapsulate");
+    Envelope swapped = *e; swapped.keyId = keyId(other.sec.pub);
+    r.check(!openEnvelope(t.sec, m, encodeEnvelope(swapped)) && kemDecapCount() == count,
+            "only key_id changed does not decapsulate");
+    r.check(openEnvelope(t.sec, m, b).has_value() && kemDecapCount() == count + 1,
+            "matching key_id decapsulates exactly once");
+    Secret32 untouched; untouched.b.fill(0xa5);
+    bad = b; bad.back() ^= 1;
+    r.check(!openEnvelope(t.sec, m, bad, Export::ChunkKey, &untouched) && untouched.b == S(Bytes(32, 0xa5)).b,
+            "failed open does not set exported key");
+    r.check(!openEnvelope(t.sec, m, b, (Export)99, &untouched) && untouched.b == S(Bytes(32, 0xa5)).b,
+            "failed export refuses opened plaintext and leaves output unchanged");
+    Bytes shortSeed(63);
+    r.check(sealEnvelope(t.sec.pub, m, {}, Export::ChunkKey, &untouched, &shortSeed).empty() &&
+            untouched.b == S(Bytes(32, 0xa5)).b, "failed setup leaves exported key unchanged");
+}
+
+void runKeyRecordTests(Results& r) {
+    TenantKeys t = makeTenant("tenant-key-record");
+    EpochId ek{0, 1, 2, 3, 4, 5, 6, 7}, other = ek; other[0] ^= 1;
+    Meta m{t.sec.pub.tenantId, "app", Kind::Key, 4, -2};
+    Secret32 key;
+    Bytes envelope = sealEnvelope(t.sec.pub, m, B(ek), Export::ChunkKey, &key);
+    auto opened = openKeyRecord(t.sec, m, envelope, ek);
+    r.check(opened && opened->b == key.b, "key record exports data key");
+    r.check(!openKeyRecord(t.sec, m, envelope, other), "key record refuses another ek");
+    for (size_t n : {size_t(7), size_t(9)}) {
+        Bytes bad = sealEnvelope(t.sec.pub, m, Bytes(n));
+        r.check(!openKeyRecord(t.sec, m, bad, ek), "key record refuses plaintext length " + to_string(n));
+    }
+    Meta changed = m; changed.kind = Kind::Log;
+    Bytes nonKey = sealEnvelope(t.sec.pub, changed, B(ek));
+    r.check(!openKeyRecord(t.sec, changed, nonKey, ek), "key record refuses authentic non-key envelope");
+    changed = m; changed.seq++;
+    r.check(!openKeyRecord(t.sec, changed, envelope, ek), "key record refuses changed metadata");
+    changed = m; changed.kind = (Kind)9;
+    r.check(!openKeyRecord(t.sec, changed, envelope, ek), "key record refuses reserved kind");
+    RecordHeader h{"t1", "app", Kind::Thumb, 0x0102030405060708ULL, -2, ek};
+    r.check(recordHeader(h) == H("02" "0002" "7431" "0003" "617070" "02" "0102030405060708"
+                                 "fffffffffffffffe" "0001020304050607"), "record header layout");
+    Bytes pt = B("epoch data");
+    auto ct = sealEpochRecord(key, h, pt);
+    r.check(ct && ct == recordSeal(key, h.kind, h.seq, recordHeader(h), pt), "epoch counter equals seq");
+    if (!ct) return;
+    vector<RecordHeader> altered(6, h);
+    altered[0].tenantId += "x"; altered[1].appId += "x"; altered[2].kind = Kind::Log;
+    altered[3].seq++; altered[4].atMs++; altered[5].ek = other;
+    for (size_t i = 0; i < altered.size(); i++)
+        r.check(!openEpochRecord(key, altered[i], *ct), "changed record header field " + to_string(i));
+    for (uint8_t k : array<uint8_t, 5>{0, 9, 10, 11, 255}) {
+        RecordHeader invalid = h; invalid.kind = (Kind)k;
+        r.check(recordHeader(invalid).empty(), "header refuses kind " + to_string(k));
+        r.check(!sealEpochRecord(key, invalid, pt), "epoch seal refuses kind " + to_string(k));
+        r.check(!openEpochRecord(key, invalid, *ct), "epoch open refuses kind " + to_string(k));
+    }
+    for (bool tenant : {true, false}) {
+        for (const string& name : {string(70000, 'a'), string("\xed\xa0\x80", 3)}) {
+            RecordHeader invalid = h;
+            (tenant ? invalid.tenantId : invalid.appId) = name;
+            r.check(recordHeader(invalid).empty(), "record header refuses invalid name");
+            r.check(!sealEpochRecord(key, invalid, pt) && !openEpochRecord(key, invalid, *ct),
+                    "epoch record refuses invalid name");
+        }
+    }
+    RecordHeader max = h; max.seq = UINT64_MAX;
+    r.check(!sealEpochRecord(key, max, pt), "epoch seal refuses UINT64_MAX");
+    r.check(!openEpochRecord(key, max, *ct), "epoch open refuses UINT64_MAX");
+    vector<pair<RecordHeader, Bytes>> records;
+    set<string> ciphertexts, bodies;
+    for (uint8_t k = 1; k <= 8; k++) {
+        h.kind = (Kind)k; h.seq = k;
+        auto c = sealEpochRecord(key, h, pt);
+        r.check(c.has_value(), "seal across kinds " + to_string(k));
+        if (!c) continue;
+        records.push_back({h, *c}); ciphertexts.insert(hex(*c));
+        bodies.insert(hex(c->data(), c->size() - 16));
+    }
+    r.check(ciphertexts.size() == 8 && bodies.size() == 8, "different seqs across kinds use distinct nonces");
+    for (auto it = records.rbegin(); it != records.rend(); ++it) {
+        auto p = openEpochRecord(key, it->first, it->second);
+        r.check(p && *p == pt, "read epoch records in reverse order");
+        auto again = openEpochRecord(key, it->first, it->second);
+        r.check(again && *again == pt, "stateless reader permits repeated reads");
+    }
+}
+
+void runEpochSealerTests(Results& r) {
+    TenantKeys t = makeTenant("tenant-epoch");
+    int64_t now = 1000;
+    auto clock = [&] { return now; };
+    EpochSealer s(t.sec.pub, "app", 100, 1000, clock);
+    Bytes pt = B("data");
+    auto first = s.seal(Kind::Log, 1, 100, pt);
+    r.check(first && first->keyRecord, "first record starts epoch");
+    if (!first || !first->keyRecord) return;
+    auto keyFor = [&](const EpochSealer::Sealed& rec) -> optional<Secret32> {
+        if (!rec.keyRecord) return nullopt;
+        const auto& kr = *rec.keyRecord;
+        return openKeyRecord(t.sec, kr.meta, kr.envelope, rec.ek);
+    };
+    auto key = keyFor(*first);
+    r.check(key.has_value(), "epoch key opens");
+    if (!key) return;
+    const auto& meta = first->keyRecord->meta;
+    r.check(meta.tenantId == t.sec.pub.tenantId && meta.appId == "app" && meta.kind == Kind::Key &&
+            meta.seq == 1 && meta.timeMs == 100 && first->keyRecord->ek == first->ek,
+            "key record bound to starting record metadata");
+    auto openRecord = [&](const EpochSealer::Sealed& rec, const Secret32& k, Kind kind, uint64_t seq, int64_t at) {
+        return openEpochRecord(k, RecordHeader{t.sec.pub.tenantId, "app", kind, seq, at, rec.ek}, rec.ct);
+    };
+    r.check(openRecord(*first, *key, Kind::Log, 1, 100) == optional<Bytes>(pt), "first epoch record opens");
+    for (uint64_t seq : {uint64_t(2), uint64_t(3)}) {
+        auto rec = s.seal(Kind::Event, seq, 101, pt);
+        r.check(rec && !rec->keyRecord && rec->ek == first->ek, "increasing seq stays in epoch");
+        r.check(rec && openRecord(*rec, *key, Kind::Event, seq, 101) == optional<Bytes>(pt),
+                "later first observed record opens by ek lookup");
+    }
+    EpochId previousEk = first->ek;
+    for (uint64_t seq : {uint64_t(3), uint64_t(2)}) {
+        auto rec = s.seal(Kind::Thumb, seq, 102, pt);
+        r.check(rec && rec->keyRecord && rec->ek != previousEk, "repeat or backwards seq starts epoch");
+        if (!rec) continue;
+        previousEk = rec->ek;
+        auto own = keyFor(*rec);
+        r.check(own && openRecord(*rec, *own, Kind::Thumb, seq, 102) == optional<Bytes>(pt), "new epoch opens");
+        r.check(!openRecord(*rec, *key, Kind::Thumb, seq, 102), "new epoch refuses old data key");
+        r.check(own && !openRecord(*first, *own, Kind::Log, 1, 100), "old epoch refuses new data key");
+    }
+    EpochSealer limit(t.sec.pub, "app", 3, 1000, clock);
+    for (int i = 0; i < 3; i++) r.check(limit.seal(Kind::Log, 1, 0, pt).has_value(), "epoch within budget");
+    r.check(!limit.seal(Kind::Log, 1, 0, pt) && limit.failed(), "fourth epoch permanently fails");
+    r.check(!limit.seal(Kind::Log, 2, 0, pt), "failed sealer refuses increasing seq");
+    now += 1001;
+    r.check(!limit.seal(Kind::Log, 3, 0, pt) && limit.failed(), "failure survives window expiry");
+    EpochSealer rolling(t.sec.pub, "app", 1, 1000, clock);
+    for (int i = 0; i < 5; i++) {
+        r.check(rolling.seal(Kind::Log, 1, 0, pt).has_value() && !rolling.failed(), "epochs outside window allowed");
+        now += 1001;
+    }
+    EpochSealer boundary(t.sec.pub, "app", 1, 1000, clock);
+    r.check(boundary.seal(Kind::Log, 1, 0, pt).has_value(), "window boundary first epoch");
+    now += 1000;
+    r.check(boundary.seal(Kind::Log, 1, 0, pt).has_value(), "window excludes epoch exactly windowMs old");
+    EpochSealer backClock(t.sec.pub, "app", 1, 1000, clock);
+    r.check(backClock.seal(Kind::Log, 1, 0, pt).has_value(), "backwards clock first epoch");
+    now--;
+    r.check(!backClock.seal(Kind::Log, 1, 0, pt) && backClock.failed(), "backwards clock retains budget");
+    EpochSealer invalid(t.sec.pub, string(70000, 'a'), 3, 1000, clock);
+    r.check(invalid.failed() && !invalid.seal(Kind::Log, 1, 0, pt), "long app id fails at construction");
+    EpochSealer invalidUtf8(t.sec.pub, string("\xc0\x80", 2), 3, 1000, clock);
+    r.check(invalidUtf8.failed(), "invalid UTF-8 app fails at construction");
+    EpochSealer combined(t.sec.pub, string(65535, 'a'), 3, 1000, clock);
+    r.check(combined.failed(), "header too large for record AAD fails at construction");
+    TenantPublic badPin = t.sec.pub; badPin.tenantId.assign(70000, 'a');
+    EpochSealer invalidTenant(badPin, "app", 3, 1000, clock);
+    r.check(invalidTenant.failed(), "bad tenant name fails at construction");
+    EpochSealer zeroBudget(t.sec.pub, "app", 0, 1000, clock), zeroWindow(t.sec.pub, "app", 3, 0, clock);
+    r.check(zeroBudget.failed() && zeroWindow.failed(), "invalid epoch limits fail at construction");
+    badPin = t.sec.pub; badPin.kem.fill(0);
+    EpochSealer badSetup(badPin, "app", 3, 1000, clock);
+    r.check(!badSetup.seal(Kind::Log, 1, 0, pt) && badSetup.failed(), "failed HPKE setup is permanent");
+    r.check(!badSetup.seal(Kind::Log, 2, 0, pt), "HPKE failure refuses later seal");
+    EpochSealer filters(t.sec.pub, "app", 1, 1000, clock);
+    for (uint8_t k : array<uint8_t, 5>{0, 9, 10, 11, 255})
+        r.check(!filters.seal((Kind)k, 1, 0, pt) && !filters.failed(), "invalid kind takes no first epoch");
+    auto f = filters.seal(Kind::Log, 2, 0, pt);
+    r.check(f && f->keyRecord, "valid first epoch after invalid kinds");
+    for (uint8_t k : array<uint8_t, 5>{0, 9, 10, 11, 255})
+        r.check(!filters.seal((Kind)k, 100, 0, pt) && !filters.failed(), "invalid kind takes no seq");
+    auto g = filters.seal(Kind::Log, 3, 0, pt);
+    r.check(g && f && g->ek == f->ek && !g->keyRecord, "invalid kinds did not advance state");
+    EpochSealer exhausted(t.sec.pub, "app", 10, 1000, clock);
+    auto previous = exhausted.seal(Kind::Log, 1, 0, pt);
+    r.check(previous.has_value(), "epoch before failed encryption");
+    r.check(!exhausted.seal(Kind::Log, UINT64_MAX, 0, pt) && !exhausted.failed(), "max seq encryption fails");
+    auto next = exhausted.seal(Kind::Log, 2, 0, pt);
+    r.check(next && next->keyRecord && previous && next->ek != previous->ek, "failed encryption used seq and forces new epoch");
+    EpochSealer firstFailure(t.sec.pub, "app", 10, 1000, clock);
+    r.check(!firstFailure.seal(Kind::Log, UINT64_MAX, 0, pt), "first encryption can fail");
+    next = firstFailure.seal(Kind::Log, 1, 0, pt);
+    r.check(next && next->keyRecord && keyFor(*next), "failure never strands a key record");
+    EpochSealer independent(t.sec.pub, "app", 3, 1000);
+    auto separate = independent.seal(Kind::Log, 1, 0, pt);
+    r.check(separate && separate->ek != first->ek, "two sealers have different epochs");
+
+    for (bool ordered : {true, false}) {
+        EpochSealer concurrent(t.sec.pub, "app", 200, 1000, clock);
+        mutex spool, results;
+        atomic<uint64_t> seq{0};
+        vector<pair<uint64_t, EpochSealer::Sealed>> records;
+        vector<thread> workers;
+        atomic<int> failures{0};
+        for (int i = 0; i < 4; i++) workers.emplace_back([&] {
+            for (int j = 0; j < 16; j++) {
+                unique_lock<mutex> outer(spool, defer_lock);
+                if (ordered) outer.lock();
+                uint64_t n = ++seq;
+                if (!ordered) this_thread::yield();
+                auto rec = concurrent.seal((Kind)(1 + n % 8), n, 123, pt);
+                if (!rec) { failures++; continue; }
+                lock_guard<mutex> lk(results);
+                records.emplace_back(n, std::move(*rec));
+            }
+        });
+        for (auto& worker : workers) worker.join();
+        r.check(failures == 0 && records.size() == 64, "concurrent seals complete");
+        map<EpochId, Secret32> keys;
+        set<pair<EpochId, uint64_t>> used;
+        bool allKeysOpened = true;
+        for (auto& rec : records) {
+            if (rec.second.keyRecord) {
+                auto k = keyFor(rec.second);
+                if (!k) allKeysOpened = false;
+                if (k) keys.emplace(rec.second.ek, *k);
+            }
+            r.check(used.emplace(rec.second.ek, rec.first).second, "unique concurrent (ek, seq)");
+        }
+        r.check(allKeysOpened && !keys.empty(), "concurrent key records open");
+        r.check(!ordered || keys.size() == 1, "outer spool mutex gives one epoch");
+        for (auto& rec : records) {
+            auto it = keys.find(rec.second.ek);
+            r.check(it != keys.end() && openRecord(rec.second, it->second, (Kind)(1 + rec.first % 8), rec.first, 123) == optional<Bytes>(pt),
+                    "concurrent record opens by ek");
+        }
     }
 }
 
@@ -1462,6 +1813,13 @@ void runUserKeyVectors(Results& r, const Json& file) {
     }
 }
 
+Bytes vectorEseed(const string& label) {
+    Bytes eseed = B(fixedSecret(label + " ml-kem")), x = B(fixedSecret(label + " x25519"));
+    eseed.insert(eseed.end(), x.begin(), x.end());
+    wipe(x);
+    return eseed;
+}
+
 bool makeSuiteVectors(Json& out) {
     TenantKeys t;
     auto tk = kemFromSeed(fixedSecret("tenant kem"));
@@ -1474,7 +1832,10 @@ bool makeSuiteVectors(Json& out) {
     t.sign = TenantSigningKey{"tenant-vectors", *ts};
 
     out["about"] = "Vectors of the whole AnchorBolt E2E suite, written by `anchorbolt e2e-selftest make-vectors`. "
-                   "The keys are fixed test keys. Bytes are base64url.";
+                   "The keys are fixed test keys. Bytes are base64url; seq is decimal text. "
+                   "Envelope plaintext byte i is (i * 7 + 3) mod 256, including the 100000-byte log. "
+                   "Key record i uses eseed = SHA256('anchorbolt test vector: key record i ml-kem') | "
+                   "SHA256('anchorbolt test vector: key record i x25519'), with i = 0, 1.";
     out["suite"] = Json{{"kem", kKemMlkem768X25519}, {"kdf", kKdfHkdfSha256}, {"aead", kAeadAes256Gcm}, {"sig", kSigMldsa44Ed25519}};
     out["tenant"] = Json{{"tenantId", t.sec.pub.tenantId}, {"kem", b64(tk->pk)}, {"sig", b64(ts->pk)},
                          {"kemSeed", b64(B(tk->seed))}, {"mldsaSeed", b64(B(ts->mldsaSeed))},
@@ -1491,7 +1852,7 @@ bool makeSuiteVectors(Json& out) {
 
     Json messages = Json::array();
     uint64_t seq = 9007199254740993ULL;   // above 2^53
-    for (uint8_t k = 1; k <= 8; k++) {
+    for (uint8_t k : kKinds) {
         Meta m{t.sec.pub.tenantId, "app-vectors", (Kind)k, seq++, 1766300000000LL + k};
         string text = k == 1 ? "" : string("vector ") + kindName((Kind)k) + " / \xe8\xa8\x98\xe9\x8c\xb2";
         Bytes eseed = B(fixedSecret("eseed ml-kem " + to_string(k))), x = B(fixedSecret("eseed x25519 " + to_string(k)));
@@ -1521,6 +1882,44 @@ bool makeSuiteVectors(Json& out) {
                             {"header", b64(header)}, {"pt", b64(pt)}, {"ct", b64(*ct)}});
     }
     out["records"] = recs;
+    out["envelopes"] = Json::array();
+    for (uint8_t k : kKinds) {
+        for (size_t n : {size_t(0), size_t(5), size_t(100000)}) {
+            if (n == 100000 && k != 1) continue;
+            Meta m{t.sec.pub.tenantId, "app-vectors", (Kind)k, seq++, 1766300000000LL + k};
+            Bytes pt(n);
+            for (size_t i = 0; i < n; i++) pt[i] = (uint8_t)(i * 7 + 3);
+            Bytes eseed = vectorEseed("envelope " + to_string(k) + "/" + to_string(n));
+            Secret32 key;
+            Bytes envelope = sealEnvelope(t.sec.pub, m, pt, Export::ChunkKey, &key, &eseed);
+            if (envelope.empty()) return false;
+            out["envelopes"].push_back(Json{{"meta", metaJson(m)}, {"eseed", b64(eseed)},
+                                          {"pt", b64(pt)}, {"envelope", b64(envelope)}, {"chunkKey", b64(key.b)}});
+        }
+    }
+    out["keyRecords"] = Json::array();
+    out["epochRecords"] = Json::array();
+    for (int i = 0; i < 2; i++) {
+        EpochId ek{};
+        for (size_t j = 0; j < ek.size(); j++) ek[j] = (uint8_t)((size_t)i * 8 + j);
+        Meta m{t.sec.pub.tenantId, "app-vectors", Kind::Key, (uint64_t)(i + 1), 1766300000000LL + i};
+        Bytes eseed = vectorEseed("key record " + to_string(i));
+        Secret32 key;
+        Bytes envelope = sealEnvelope(t.sec.pub, m, B(ek), Export::ChunkKey, &key, &eseed);
+        if (envelope.empty()) return false;
+        out["keyRecords"].push_back(Json{{"meta", metaJson(m)}, {"ek", b64(ek)},
+                                       {"envelope", b64(envelope)}, {"dataKey", b64(key.b)}});
+        if (i != 0) continue;
+        for (uint8_t k = 1; k <= 8; k++) {
+            RecordHeader h{m.tenantId, m.appId, (Kind)k, k == 8 ? 9007199254740993ULL : (uint64_t)k,
+                           m.timeMs + k, ek};
+            Bytes pt = B("epoch record " + to_string(k));
+            auto ct = sealEpochRecord(key, h, pt);
+            if (!ct) return false;
+            out["epochRecords"].push_back(Json{{"header", headerJson(h)}, {"headerBytes", b64(recordHeader(h))},
+                                             {"pt", b64(pt)}, {"ct", b64(*ct)}});
+        }
+    }
     return makeUserKeyVectors(out["userKey"]);
 }
 
@@ -1534,7 +1933,7 @@ void runSuiteVectors(Results& r, const Json& file) {
         b.resize(b.size() > kSignatureLen ? b.size() - kSignatureLen : 0);
         return b;
     };
-    for (const char* k : {"suite", "tenant", "records", "hpke", "userKey"}) r.check(own[k] == file.value(k, Json()), string("suite vectors: ") + k);
+    for (const char* k : {"suite", "tenant", "records", "hpke", "userKey", "envelopes", "keyRecords", "epochRecords"}) r.check(own[k] == file.value(k, Json()), string("suite vectors: ") + k);
     runUserKeyVectors(r, file);
     Json a = own["rotation"], b = file.value("rotation", Json::object());
     r.check(!cut(a["bytes"]).empty() && cut(a["bytes"]) == cut(b["bytes"]), "suite vectors: rotation bytes");
@@ -1542,7 +1941,7 @@ void runSuiteVectors(Results& r, const Json& file) {
     b.erase("bytes");
     r.check(a == b, "suite vectors: rotation");
     const Json messages = file.value("hpke", Json::array());
-    r.check(messages.size() == 8 && own["hpke"].size() == 8, "suite vectors: 8 HPKE messages");
+    r.check(messages.size() == 9 && own["hpke"].size() == 9, "suite vectors: 9 HPKE messages");
     // The file's rotation verifies and its HPKE messages open.
     const Json tj = file.value("tenant", Json::object());
     auto t = tenantFromJson(tj);
@@ -1571,6 +1970,31 @@ void runSuiteVectors(Results& r, const Json& file) {
         r.check(ready && ctx.exportSecret(B(exportLabel(Export::ChunkKey)), 32) == unb64(e["chunkKey"]) &&
                     ctx.exportSecret(B(exportLabel(Export::LiveKey)), 32) == unb64(e["liveKey"]),
                 "suite vectors: HPKE exported keys");
+    }
+    TenantSecret recipient{*t, seed};
+    r.check(file.at("envelopes").size() == 19, "suite vectors: 19 envelopes");
+    for (const auto& e : file.at("envelopes")) {
+        Secret32 key;
+        auto pt = openEnvelope(recipient, metaFrom(e.at("meta")), unb64(e.at("envelope")), Export::ChunkKey, &key);
+        r.check(pt && *pt == unb64(e.at("pt")), "suite vectors: envelope opens");
+        r.check(pt && B(key) == unb64(e.at("chunkKey")), "suite vectors: envelope chunk-key");
+    }
+    r.check(file.at("keyRecords").size() == 2, "suite vectors: two key records");
+    map<EpochId, Secret32> dataKeys;
+    for (const auto& e : file.at("keyRecords")) {
+        EpochId ek{};
+        bool valid = fill(ek, unb64(e.at("ek")));
+        auto key = valid ? openKeyRecord(recipient, metaFrom(e.at("meta")), unb64(e.at("envelope")), ek) : nullopt;
+        r.check(key && B(*key) == unb64(e.at("dataKey")), "suite vectors: key record opens");
+        if (key) dataKeys.emplace(ek, *key);
+    }
+    r.check(file.at("epochRecords").size() == 8, "suite vectors: eight epoch records");
+    for (const auto& e : file.at("epochRecords")) {
+        RecordHeader h = headerFrom(e.at("header"));
+        r.check(recordHeader(h) == unb64(e.at("headerBytes")), "suite vectors: record header bytes");
+        auto it = dataKeys.find(h.ek);
+        auto pt = it == dataKeys.end() ? nullopt : openEpochRecord(it->second, h, unb64(e.at("ct")));
+        r.check(pt && *pt == unb64(e.at("pt")), "suite vectors: epoch record opens");
     }
     cout << "suite vectors: " << (r.checks - before) << " checks" << endl;
 }
@@ -1627,18 +2051,14 @@ int runBench() {
 // ---------------------------------------------------------------------------
 // cross tests with the browser module (scripts/dev/e2e-smoke.sh)
 
-Json recordsJson(const Secret32& key, Kind kind, int n, const string& label) {
-    RecordSealer s(key, kind);
+Json recordsJson(const Secret32& key, const Meta& m, const EpochId& ek) {
     Json arr = Json::array();
-    for (int i = 0; i < n; i++) {
-        // A live-like header: step, width, crop (x, y, w, h).
-        Bytes header = H("02" "0780" "0010002001000100");
-        header.push_back((uint8_t)i);
-        Bytes pt = i == 2 ? randomPayload(70000) : B(label + " record " + to_string(i) + " / 記録");
-        Bytes ct;
-        auto c = s.seal(header, pt, ct);
-        if (!c) break;
-        arr.push_back(Json{{"counter", *c}, {"header", b64(header)}, {"ct", b64(ct)}, {"pt", b64(pt)}});
+    for (uint8_t i = 0; i < 4; i++) {
+        RecordHeader h{m.tenantId, m.appId, (Kind)(i + 1), m.seq + i, m.timeMs + i, ek};
+        Bytes pt = i == 2 ? randomPayload(70000) : B("chunk record " + to_string(i) + " / 記録");
+        auto ct = sealEpochRecord(key, h, pt);
+        if (!ct) break;
+        arr.push_back(Json{{"header", headerJson(h)}, {"ct", b64(*ct)}, {"pt", b64(pt)}});
     }
     return arr;
 }
@@ -1661,15 +2081,16 @@ optional<Secret32> userKeyFromJson(const Json& j) {
 
 // Cross JSON: tenant.json is {tenantId, kem, sig, keyId, pairingCode, userKey}.
 // userKey is its abk1- text; both ends derive and check the public keys.
-// cross-seal writes {keyId, pairingCode, hpke, chunk, live, cppTenant,
-// rotationByCpp}; cppTenant has the same public fields as tenant.json.
-// hpke has 32 {meta, enc, ct, pt} entries (kinds 1..8, four plaintexts each).
-// chunk and live each have {meta, enc, ct, pt, records}, with four records
-// under the context's exported chunk-key or live-key. Bytes are base64url.
+// cross-seal writes {keyId, pairingCode, hpke, chunk, cppTenant, rotationByCpp}.
+// cppTenant has the same fields as tenant.json. hpke has 32 {meta, envelope,
+// pt} entries: four sizes for kinds 1..5, three for kinds 6..8 and 10.
+// chunk is a key record {meta, ek, envelope, records}; its four epoch records
+// are {header, ct, pt}. Header is {tenantId, appId, kind, seq, atMs, ek}.
+// Bytes are base64url; all seqs are decimal strings (also above 2^53).
 // state.json is {cppTenant: {tenantId, kem, sig, userKey}} (no seeds).
-// cross-open reads {hpke, chunk, live, rotation} from the browser: the same
-// message/record fields, encrypted to cppTenant, and a rotation signed by
-// the browser's tenant. The scratch state contains only test keys.
+// cross-open reads {hpke, chunk, rotation} from the browser: the same fields,
+// encrypted to cppTenant, and a rotation signed by the browser's tenant.
+// The scratch state contains only test keys.
 int crossSeal(const vector<string>& a) {
     if (a.size() != 4) { cerr << "usage: e2e-selftest cross-seal <tenant.json> <out.json> <state.json>\n"; return 2; }
     Results r;
@@ -1691,45 +2112,35 @@ int crossSeal(const vector<string>& a) {
     r.check((bool)cppKeys, "C++ user key derives tenant keys");
     if (!cppKeys) return r.report("cross-seal");
     TenantKeys cppTenant = *cppKeys;
-    auto message = [&](const Meta& m, const Bytes& pt, hpke::Context& ctx) -> optional<Json> {
-        KemEnc enc{};
-        if (!hpke::setupBaseS(tenant->kem, infoFor(m.kind), enc, ctx)) return nullopt;
-        auto ct = ctx.seal(buildAad(m, keyId(*tenant)), pt);
-        if (!ct) return nullopt;
-        return Json{{"meta", metaJson(m)}, {"enc", b64(enc)}, {"ct", b64(*ct)}, {"pt", b64(pt)}};
-    };
     Json out;
     JsonWiper outWiper{&out};
     out["keyId"] = b64(keyId(*tenant));
     out["pairingCode"] = pairingCode(*tenant);
     Json messages = Json::array();
-    int seq = 0;
-    for (uint8_t k = 1; k <= 8; k++) {
-        for (string text : {string(""), string("hello"), string("日本語のログ行 ✓"), string("")}) {
-            Meta m{tenant->tenantId, "app-" + to_string(k), (Kind)k, (uint64_t)seq++,
-                   1766300000000LL + seq};
-            Bytes pt = text.empty() && seq % 2 ? randomPayload(100000) : B(text);
-            hpke::Context ctx;
-            auto e = message(m, pt, ctx);
-            r.check((bool)e, "seal kind " + to_string(k));
-            if (e) messages.push_back(*e);
+    uint64_t seq = 0;
+    for (uint8_t k : kKinds) {
+        int sizes = k <= 5 ? 4 : 3;
+        for (int i = 0; i < sizes; i++) {
+            Meta m{tenant->tenantId, "app-" + to_string(k), (Kind)k, seq++, 1766300000000LL + (int64_t)seq};
+            Bytes pt = i == 0 ? Bytes{} : i == 1 ? B("hello") : i == 2 ? randomPayload(100000) : B("日本語のログ行 ✓");
+            Bytes envelope = sealEnvelope(*tenant, m, pt);
+            r.check(!envelope.empty(), "seal kind " + to_string(k));
+            if (!envelope.empty()) messages.push_back(Json{{"meta", metaJson(m)}, {"envelope", b64(envelope)}, {"pt", b64(pt)}});
         }
     }
     out["hpke"] = messages;
-    auto stream = [&](const char* name, const Meta& m, const Bytes& pt, Export exp) {
-        hpke::Context ctx;
-        auto e = message(m, pt, ctx);
-        r.check((bool)e, string(name) + " setup seal");
-        if (!e) return;
-        Bytes key = ctx.exportSecret(B(exportLabel(exp)), 32);
-        r.check(key.size() == 32, string(name) + " key export");
-        if (key.size() != 32) return;
-        (*e)["records"] = recordsJson(S(key), m.kind, 4, name);
-        r.check((*e)["records"].size() == 4, string(name) + " records sealed");
-        out[name] = *e;
-    };
-    stream("chunk", Meta{tenant->tenantId, "app-1", Kind::Log, 1000, 1766300001000LL}, B("chunk stream 1"), Export::ChunkKey);
-    stream("live", Meta{tenant->tenantId, "app-1", Kind::Live, 1, 1766300002000LL}, B("live stream 1"), Export::LiveKey);
+    EpochId ek{};
+    bool random = randomBytes(ek.data(), ek.size());
+    r.check(random, "chunk epoch id generated");
+    if (!random) return r.report("cross-seal");
+    Meta m{tenant->tenantId, "app-1", Kind::Key, 1000, 1766300001000LL};
+    Secret32 key;
+    Bytes envelope = sealEnvelope(*tenant, m, B(ek), Export::ChunkKey, &key);
+    r.check(!envelope.empty(), "chunk key envelope sealed");
+    if (envelope.empty()) return r.report("cross-seal");
+    out["chunk"] = Json{{"meta", metaJson(m)}, {"ek", b64(ek)}, {"envelope", b64(envelope)},
+                         {"records", recordsJson(key, m, ek)}};
+    r.check(out["chunk"]["records"].size() == 4, "chunk epoch records sealed");
     // C++ signs a rotation statement under cppTenant for the browser.
     {
         TenantKeys next = makeTenant(cppTenant.sec.pub.tenantId);
@@ -1757,7 +2168,7 @@ int crossSeal(const vector<string>& a) {
     state["cppTenant"]["userKey"] = out["cppTenant"]["userKey"];
     r.check(writeJson(a[2], out), "write out.json");
     r.check(writeJson(a[3], state), "write state.json");
-    cout << "cross-seal: " << messages.size() << " hpke messages, 4 chunk records, 4 live records" << endl;
+    cout << "cross-seal: " << messages.size() << " hpke envelopes, 4 chunk epoch records" << endl;
     return r.report("cross-seal");
 }
 
@@ -1784,66 +2195,57 @@ int crossOpen(const vector<string>& a) {
         if (!matches) return r.report("cross-open");
         cppTenant = *keys;
     }
-    auto openMessage = [&](const Meta& m, const Bytes& encBytes, const Bytes& ct, hpke::Context& ctx) -> optional<Bytes> {
-        KemEnc enc{};
-        if (!fill(enc, encBytes) || !hpke::setupBaseR(enc, cppTenant.sec.kemSeed, infoFor(m.kind), ctx)) return nullopt;
-        return ctx.open(buildAad(m, keyId(cppTenant.sec.pub)), ct);
-    };
-
     int opened = 0;
+    r.check((*jj)["hpke"].size() == 32, "browser sends 32 envelopes");
     for (auto& e : (*jj)["hpke"]) {
         Meta m = metaFrom(e["meta"]);
-        Bytes enc = unb64(e["enc"]), ct = unb64(e["ct"]), pt = unb64(e["pt"]);
-        string tag = "js HPKE seq " + to_string(m.seq);
-        hpke::Context ctx;
-        auto o = openMessage(m, enc, ct, ctx);
+        Bytes envelope = unb64(e["envelope"]), pt = unb64(e["pt"]);
+        string tag = "js envelope seq " + to_string(m.seq);
+        auto o = openEnvelope(cppTenant.sec, m, envelope);
         r.check(o && *o == pt, tag + " open");
         if (o && *o == pt) opened++;
-        // Sample the encapsulation and ciphertext separately, without the
-        // removed envelope header or signature offsets.
-        for (bool flipEnc : {true, false}) {
-            const Bytes& bytes = flipEnc ? enc : ct;
-            if (bytes.empty()) continue;
-            for (size_t off : {(size_t)3, (size_t)30, bytes.size() / 2, bytes.size() - 6, bytes.size() - 70, bytes.size() - 1}) {
-                if (off >= bytes.size()) continue;
-                Bytes changed = bytes;
-                changed[off] ^= 0x01;
-                hpke::Context altered;
-                r.check(!openMessage(m, flipEnc ? changed : enc, flipEnc ? ct : changed, altered),
-                        tag + (flipEnc ? " enc" : " ct") + " flipped byte " + to_string(off) + " fails");
-            }
+        vector<size_t> offsets;
+        for (size_t off = 0; off < 25; off++) offsets.push_back(off);
+        for (size_t off = 1145; off < 1149; off++) offsets.push_back(off);
+        for (size_t off : {size_t(25), size_t(600), size_t(1113), size_t(1144), size_t(1149),
+                          envelope.size() / 2, envelope.size() - 1}) offsets.push_back(off);
+        for (size_t off : offsets) {
+            if (off >= envelope.size()) continue;
+            Bytes changed = envelope;
+            changed[off] ^= 1;
+            r.check(!openEnvelope(cppTenant.sec, m, changed), tag + " flipped byte " + to_string(off) + " fails");
         }
-        Meta mm = m;
-        mm.seq++;
-        hpke::Context altered;
-        r.check(!openMessage(mm, enc, ct, altered), tag + " other seq fails");
+        vector<Meta> altered(5, m);
+        altered[0].tenantId += "x"; altered[1].appId += "x"; altered[2].kind = m.kind == Kind::Log ? Kind::Thumb : Kind::Log;
+        altered[3].seq++; altered[4].timeMs++;
+        for (const auto& mm : altered)
+            r.check(!openEnvelope(cppTenant.sec, mm, envelope), tag + " changed metadata fails");
+        auto decoded = decodeEnvelope(envelope);
+        r.check(decoded.has_value(), tag + " decodes");
+        if (decoded) {
+            decoded->keyId[0] ^= 1;
+            uint64_t count = kemDecapCount();
+            r.check(!openEnvelope(cppTenant.sec, m, encodeEnvelope(*decoded)) && kemDecapCount() == count,
+                    tag + " another key_id refused without decapsulation");
+        }
     }
-    auto streams = [&](const char* name, Kind kind, Export exp) {
-        const Json& s = (*jj)[name];
-        Meta m = metaFrom(s["meta"]);
-        hpke::Context ctx;
-        auto o = openMessage(m, unb64(s["enc"]), unb64(s["ct"]), ctx);
-        bool ok = m.kind == kind && o && *o == unb64(s["pt"]);
-        r.check(ok, string(name) + " setup opens");
-        if (!ok) return;
-        Bytes exported = ctx.exportSecret(B(exportLabel(exp)), 32);
-        r.check(exported.size() == 32, string(name) + " key export");
-        if (exported.size() != 32) return;
-        Secret32 key = S(exported);
-        RecordOpener op(key, kind);
-        for (auto& rec : s["records"]) {
-            uint64_t c = rec.value("counter", (uint64_t)0);
-            Bytes hdr = unb64(rec["header"]), ct = unb64(rec["ct"]);
-            Bytes hdr2 = hdr;
-            if (!hdr2.empty()) hdr2[0] ^= 1;
-            r.check(!recordOpen(key, kind, c, hdr2, ct), string(name) + " record " + to_string(c) + " with a changed header fails");
-            r.check(!recordOpen(key, kind, c + 1, hdr, ct), string(name) + " record " + to_string(c) + " under another counter fails");
-            auto pt = op.open(c, hdr, ct);
-            r.check(pt && *pt == unb64(rec["pt"]), string(name) + " record " + to_string(c) + " opens");
-        }
-    };
-    streams("chunk", Kind::Log, Export::ChunkKey);
-    streams("live", Kind::Live, Export::LiveKey);
+    const Json& chunk = (*jj)["chunk"];
+    EpochId ek{};
+    bool validEk = fill(ek, unb64(chunk["ek"]));
+    auto key = validEk ? openKeyRecord(cppTenant.sec, metaFrom(chunk["meta"]), unb64(chunk["envelope"]), ek) : nullopt;
+    r.check(key.has_value(), "chunk key record opens");
+    r.check(chunk["records"].size() == 4, "chunk has four records");
+    if (key) for (const auto& rec : chunk["records"]) {
+        RecordHeader h = headerFrom(rec["header"]);
+        Bytes ct = unb64(rec["ct"]);
+        vector<RecordHeader> altered(6, h);
+        altered[0].tenantId += "x"; altered[1].appId += "x"; altered[2].kind = h.kind == Kind::Log ? Kind::Thumb : Kind::Log;
+        altered[3].seq++; altered[4].atMs++; altered[5].ek[0] ^= 1;
+        for (const auto& changed : altered)
+            r.check(!openEpochRecord(*key, changed, ct), "chunk changed record header fails");
+        auto pt = openEpochRecord(*key, h, ct);
+        r.check(h.ek == ek && pt && *pt == unb64(rec["pt"]), "chunk epoch record opens");
+    }
 
     // The browser's tenant signed a rotation.
     bool rotationOk = false;
@@ -1922,6 +2324,12 @@ int cmdSelftest(const vector<string>& args) {
     runLowOrderTests(r);
     runFormatTests(r);
     runHpkeRecordTests(r);
+    for (auto group : {pair<const char*, void (*)(Results&)>{"envelopes", runEnvelopeTests},
+                       {"key records", runKeyRecordTests}, {"epoch sealer", runEpochSealerTests}}) {
+        int start = r.checks;
+        group.second(r);
+        cout << group.first << ": " << r.checks - start << " checks" << endl;
+    }
     runStatementTests(r);
     runCounterTests(r);
     cout << "other checks: " << (r.checks - before) << endl;

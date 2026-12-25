@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <utility>
@@ -654,6 +655,7 @@ const char* kindName(Kind k) {
     case Kind::Event: return "event";
     case Kind::Meta: return "meta";
     case Kind::Live: return "live";
+    case Kind::Key: return "key";
     }
     return nullptr;
 }
@@ -666,7 +668,7 @@ optional<Kind> kindFromByte(uint8_t b) {
 Bytes infoFor(Kind k) {
     const char* n = kindName(k);
     if (!n) return {};
-    Bytes b = str("anchorbolt/e2e/v1/");
+    Bytes b = str("anchorbolt/e2e/v2/");
     put(b, n);
     return b;
 }
@@ -857,9 +859,189 @@ const char* exportLabel(Export e) {
 }
 
 // ---------------------------------------------------------------------------
+// unsigned envelopes and epochs
+
+Bytes encodeEnvelope(const Envelope& e) {
+    if (e.keyId.size() != kKeyIdLen || e.ct.size() > UINT32_MAX) return {};
+    Bytes out;
+    putU8(out, e.ver);
+    putBE(out, e.kemId, 2);
+    putBE(out, e.kdfId, 2);
+    putBE(out, e.aeadId, 2);
+    putStr16(out, e.keyId);
+    put(out, e.enc.data(), e.enc.size());
+    putBE(out, e.ct.size(), 4);
+    put(out, e.ct);
+    return out;
+}
+
+optional<Envelope> decodeEnvelope(const Bytes& b) {
+    Reader r(b);
+    Envelope e;
+    e.ver = (uint8_t)r.be(1);
+    e.kemId = (uint16_t)r.be(2);
+    e.kdfId = (uint16_t)r.be(2);
+    e.aeadId = (uint16_t)r.be(2);
+    e.keyId = r.str16();
+    if (!r.ok || e.ver != kEnvelopeVersion || e.kemId != kKemMlkem768X25519 ||
+        e.kdfId != kKdfHkdfSha256 || e.aeadId != kAeadAes256Gcm || e.keyId.size() != kKeyIdLen)
+        return nullopt;
+    r.raw(e.enc.data(), e.enc.size());
+    size_t len = (size_t)r.be(4);
+    if (len < Nt) return nullopt;
+    e.ct = r.bytes(len);
+    if (!r.done()) return nullopt;
+    return e;
+}
+
+static bool envelopeExport(const hpke::Context& ctx, Export exp, Secret32& out) {
+    if (exp == Export::None) return true;
+    const char* label = exportLabel(exp);
+    if (!*label) return false;
+    Bytes key = ctx.exportSecret(str(label), out.b.size());
+    bool ok = key.size() == out.b.size();
+    if (ok) memcpy(out.data(), key.data(), out.b.size());
+    wipe(key);
+    return ok;
+}
+
+Bytes sealEnvelope(const TenantPublic& to, const Meta& m, const Bytes& pt, Export exp,
+                   Secret32* exported, const Bytes* eseed) {
+    if (m.tenantId != to.tenantId || pt.size() > UINT32_MAX - Nt) return {};
+    Envelope e;
+    e.keyId = keyId(to);
+    if (e.keyId.size() != kKeyIdLen) return {};
+    Bytes aad = buildAad(m, e.keyId), info = infoFor(m.kind);
+    if (aad.empty() || info.empty()) return {};
+    hpke::Context ctx;
+    if (!hpke::setupBaseS(to.kem, info, e.enc, ctx, eseed)) return {};
+    auto ct = ctx.seal(aad, pt);
+    if (!ct) return {};
+    e.ct = std::move(*ct);
+    Secret32 key;
+    if (!envelopeExport(ctx, exp, key)) return {};
+    Bytes out = encodeEnvelope(e);
+    if (out.empty()) return {};
+    if (exp != Export::None && exported) *exported = key;
+    return out;
+}
+
+optional<Bytes> openEnvelope(const TenantSecret& me, const Meta& m, const Bytes& envelope,
+                              Export exp, Secret32* exported) {
+    auto e = decodeEnvelope(envelope);
+    if (!e || !ctEqual(e->keyId, keyId(me.pub))) return nullopt;
+    if (m.tenantId != me.pub.tenantId) return nullopt;
+    Bytes aad = buildAad(m, e->keyId), info = infoFor(m.kind);
+    if (aad.empty() || info.empty()) return nullopt;
+    hpke::Context ctx;
+    if (!hpke::setupBaseR(e->enc, me.kemSeed, info, ctx)) return nullopt;
+    auto pt = ctx.open(aad, e->ct);
+    if (!pt) return nullopt;
+    Secret32 key;
+    if (!envelopeExport(ctx, exp, key)) { wipe(*pt); return nullopt; }
+    if (exp != Export::None && exported) *exported = key;
+    return pt;
+}
+
+optional<Secret32> openKeyRecord(const TenantSecret& me, const Meta& m, const Bytes& envelope,
+                                 const EpochId& ek) {
+    if (m.kind != Kind::Key) return nullopt;
+    Secret32 key;
+    auto pt = openEnvelope(me, m, envelope, Export::ChunkKey, &key);
+    if (!pt) return nullopt;
+    bool ok = pt->size() == ek.size() && ctEqual(pt->data(), ek.data(), ek.size());
+    wipe(*pt);
+    if (!ok) return nullopt;
+    return key;
+}
+
+Bytes recordHeader(const RecordHeader& h) {
+    if (h.kind == Kind::Key || !kindName(h.kind)) return {};
+    Bytes out;
+    putU8(out, kRecordHeaderVersion);
+    if (!putName(out, h.tenantId) || !putName(out, h.appId)) return {};
+    putU8(out, (uint8_t)h.kind);
+    putBE(out, h.seq, 8);
+    putBE(out, (uint64_t)h.atMs, 8);
+    put(out, h.ek.data(), h.ek.size());
+    return out;
+}
+
+optional<Bytes> sealEpochRecord(const Secret32& dataKey, const RecordHeader& h, const Bytes& pt) {
+    Bytes header = recordHeader(h);
+    if (header.empty()) return nullopt;
+    return recordSeal(dataKey, h.kind, h.seq, header, pt);
+}
+
+optional<Bytes> openEpochRecord(const Secret32& dataKey, const RecordHeader& h, const Bytes& ct) {
+    Bytes header = recordHeader(h);
+    if (header.empty()) return nullopt;
+    return recordOpen(dataKey, h.kind, h.seq, header, ct);
+}
+
+EpochSealer::EpochSealer(const TenantPublic& pin, string appId, unsigned maxEpochs, int64_t windowMs,
+                         function<int64_t()> nowMs)
+    : pin_(pin), appId_(std::move(appId)), maxEpochs_(maxEpochs), windowMs_(windowMs),
+      nowMs_(std::move(nowMs)) {
+    if (!nowMs_) nowMs_ = [] {
+        return chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    Bytes header = recordHeader(RecordHeader{pin_.tenantId, appId_, Kind::Log, 0, 0, {}});
+    failed_ = header.empty() || header.size() > UINT16_MAX || maxEpochs_ == 0 || windowMs_ <= 0;
+}
+
+bool EpochSealer::failed() const {
+    lock_guard<mutex> lk(m_);
+    return failed_;
+}
+
+optional<EpochSealer::Sealed> EpochSealer::seal(Kind kind, uint64_t seq, int64_t atMs, const Bytes& pt) {
+    lock_guard<mutex> lk(m_);
+    if (failed_) return nullopt;
+    RecordHeader h{pin_.tenantId, appId_, kind, seq, atMs, ek_};
+    Bytes header = recordHeader(h);
+    if (header.empty() || header.size() > UINT16_MAX) return nullopt;
+    Sealed out;
+    if (!haveKey_ || seq <= last_) {
+        wipe(key_.data(), key_.b.size());
+        haveKey_ = false;
+        int64_t now = nowMs_();
+        // Unsigned subtraction avoids overflow at the ends of the clock's
+        // range. A clock moving back conservatively keeps recent epochs.
+        while (!starts_.empty() && now >= starts_.front() &&
+               (uint64_t)now - (uint64_t)starts_.front() >= (uint64_t)windowMs_)
+            starts_.pop_front();
+        if (starts_.size() >= maxEpochs_) { failed_ = true; return nullopt; }
+        starts_.push_back(now);
+        if (!randomBytes(ek_.data(), ek_.size())) { failed_ = true; return nullopt; }
+        KeyRecord kr{ek_, Meta{pin_.tenantId, appId_, Kind::Key, seq, atMs}, {}};
+        Bytes epoch(ek_.begin(), ek_.end());
+        kr.envelope = sealEnvelope(pin_, kr.meta, epoch, Export::ChunkKey, &key_);
+        wipe(epoch);
+        if (kr.envelope.empty()) { failed_ = true; return nullopt; }
+        haveKey_ = true;
+        out.keyRecord = std::move(kr);
+    }
+    last_ = seq;   // taken even when encryption fails
+    h.ek = ek_;
+    auto ct = sealEpochRecord(key_, h, pt);
+    if (!ct) {
+        // A newly created key record was not returned; the next successful
+        // record must carry a usable key record of its own.
+        wipe(key_.data(), key_.b.size());
+        haveKey_ = false;
+        return nullopt;
+    }
+    out.ek = ek_;
+    out.ct = std::move(*ct);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // records
 
 Bytes recordAad(Kind kind, uint64_t counter, const Bytes& header) {
+    if (!kindName(kind)) return {};
     Bytes a;
     putU8(a, kRecordAadVersion);
     putU8(a, (uint8_t)kind);
