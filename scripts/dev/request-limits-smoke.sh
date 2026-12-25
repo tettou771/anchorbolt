@@ -325,6 +325,10 @@ async def main():
                         await asyncio.wait_for(writer.wait_closed(), 1)
                     except (OSError, asyncio.TimeoutError):
                         pass
+            # Refused at once: pace the reconnects so the load stays N
+            # clients, not a connection flood that depends on the runner.
+            if not stop.is_set():
+                await asyncio.sleep(0.2)
     async def apps():
         start = time.monotonic()
         writer, status = None, None
