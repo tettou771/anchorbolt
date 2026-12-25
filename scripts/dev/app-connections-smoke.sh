@@ -329,14 +329,16 @@ at = {k: v for k, v in at.items() if v > 0}
 print(max(at), " ".join("%d:%.2f" % (k, v / (b - a)) for k, v in sorted(at.items())))
 PY
 
-# Every 200 ms for <secs>: start's ESTABLISHED connections to the app
-# (its own sockets, by pid) and TIME_WAIT sockets on the app's port. One
-# line per sample: "<established> <time_wait>". The pid only shows for a
-# socket older than ss's read of /proc, so short connections may be missed
-# (held.py has the app's exact count).
+# Every 200 ms (plus the time a sample takes) for <secs> seconds: start's
+# ESTABLISHED connections to the app (its own sockets, by pid) and TIME_WAIT
+# sockets on the app's port. One line per sample: "<established> <time_wait>".
+# The pid only shows for a socket older than ss's read of /proc, so short
+# connections may be missed (held.py has the app's exact count). Bounded by
+# time, not by count, so a slow socket tool cannot stretch the sections
+# after it; fewer than one sample a second fails.
 sample_conns() {  # $1 = secs, $2 = out file
-    local n=$(($1 * 5)) failed=0
-    for _ in $(seq $n); do
+    local end=$((SECONDS + $1)) n=0 failed=0
+    while [ "$SECONDS" -lt "$end" ]; do
         local est tw
         est=$(ab_tcp_count "$START_PID" "$MCP_PORT" established) || { est=9999; failed=1; }
         tw=unavailable
@@ -344,8 +346,11 @@ sample_conns() {  # $1 = secs, $2 = out file
             tw=$(ab_tcp_count "$START_PID" "$MCP_PORT" time-wait) || return 1
         fi
         echo "$est $tw"
+        n=$((n + 1))
         sleep 0.2
     done > "$2"
+    echo "  socket samples: $n in $1 s"
+    [ "$n" -ge "$1" ] || return 1
     return "$failed"
 }
 start_conns() { ab_tcp_count "$START_PID" "$MCP_PORT" established || echo 9999; }
@@ -390,7 +395,9 @@ done
 [ -n "$UP" ] || { echo "venue never reachable; see $T/start.log" >&2; exit 1; }
 
 log "live at 30 fps with input flowing, 20 s"
-python3 -I "$T/stream.py" "$PORT" "w=1280&v=c1&idle=0" 120 "$T/frames.txt" > "$T/stream.json" &
+# The live client outlives every section that needs live (it is stopped
+# after section i); 600 s is far beyond them.
+python3 -I "$T/stream.py" "$PORT" "w=1280&v=c1&idle=0" 600 "$T/frames.txt" > "$T/stream.json" &
 STREAM=$!; ab_track_pid "$STREAM"; BG_PIDS+=("$STREAM")
 # The ladder starts at 10 fps and steps up every 10 s or so with room.
 for _ in $(seq 500); do grep -q 'quality [0-9]*, 30 fps): room' "$T/start.log" && break; sleep 0.1; done
@@ -408,7 +415,7 @@ sleep 1
 python3 -I "$T/probe.py" "$MCP_PORT" 20 > "$T/probe.json" &
 PROBE=$!; ab_track_pid "$PROBE"; BG_PIDS+=("$PROBE")
 N0=$(start_new_conns other); S0=$(start_new_conns shots); T0=$(ab_date now seconds)
-check "a. socket samples available" sample_conns 20 "$T/samples.txt"
+check "a. socket samples available (at least 20 in 20 s)" sample_conns 20 "$T/samples.txt"
 N1=$(start_new_conns other); S1=$(start_new_conns shots); T1=$(ab_date now seconds)
 ab_wait_or_fail "$PROBE" 180; wait "$PROBE"
 FPS=$(awk -v a="$T0" -v b="$T1" '$1 >= a && $1 <= b {n++} END {printf "%.1f", n / (b - a)}' "$T/frames.txt")
@@ -461,7 +468,7 @@ sleep 2
 python3 -I "$T/probe.py" "$MCP_PORT" 10 > "$T/probe2.json" &
 PROBE=$!; ab_track_pid "$PROBE"; BG_PIDS+=("$PROBE")
 T2=$(ab_date now seconds)
-check "h. socket samples available" sample_conns 10 "$T/samples2.txt"
+check "h. socket samples available (at least 10 in 10 s)" sample_conns 10 "$T/samples2.txt"
 T3=$(ab_date now seconds)
 ab_wait_or_fail "$PROBE" 180; wait "$PROBE"
 FPS2=$(awk -v a="$T2" -v b="$T3" '$1 >= a && $1 <= b {n++} END {printf "%.1f", n / (b - a)}' "$T/frames.txt")
@@ -474,6 +481,9 @@ check "h. still at most 3 connections (max $MAX2 sampled, $MAXAPP2 at the app) a
     eval '[ "$MAX2" -le 3 ] && [ "${MAXAPP2:-9}" -le 3 ] && [ "$(jq .fails "$T/probe2.json")" = 0 ] && [ "$(jq .max_ms "$T/probe2.json")" -lt 1000 ]'
 
 log "captures of 6.5 s (longer than the health poll's wait for a slot), 30 s"
+# Section i needs live captures in flight: without the live client there is
+# nothing for the health poll to wait behind, and no skip to count.
+kill -0 "$STREAM" 2>/dev/null || result FAIL "i. live client ended before section i"
 APP0=$(app_pid)
 MISS0=$(grep -c 'health poll miss' "$T/start.log")
 SKIP0=$(grep -c 'health poll skipped' "$T/start.log")
