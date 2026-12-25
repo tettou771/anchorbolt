@@ -1,3 +1,6 @@
+// Registry locks: operators -> sessions -> codes, covering their .json files.
+// shares.lock covers shares.json; apps.lock covers the roster, including legacy
+// tokens/groups. These leaves are held alone. All locks live in the data dir.
 #include "Token.h"
 #include "FileStamp.h"
 #include "HttpsFetch.h"
@@ -30,7 +33,27 @@ namespace fs = std::filesystem;
 
 namespace {
 
-RegistryLock::Gate sessionsGate;
+RegistryLock::Gate sessionsGate, codesGate, sharesGate, appsGate;
+
+// Acquire only the chosen registries, always in this order.
+class RegistryLocks {
+public:
+    RegistryLocks(const string& dataDir, bool ops, bool sessions, bool codes) {
+        if (ops) take(token::operatorsGate(), token::operatorsLockPath(dataDir));
+        if (sessions) take(sessionsGate, fs::path(dataDir) / "sessions.lock");
+        if (codes) take(codesGate, fs::path(dataDir) / "codes.lock");
+    }
+    Stored state() const { return result; }
+private:
+    void take(RegistryLock::Gate& gate, const fs::path& path) {
+        if (result != Stored::Ok) return;
+        locks.push_back(make_unique<RegistryLock>(gate, path));
+        result = locks.back()->state();
+        if (result != Stored::Ok) logError("anchorbolt") << locks.back()->problem();
+    }
+    vector<unique_ptr<RegistryLock>> locks;
+    Stored result = Stored::Ok;
+};
 
 // Three outcomes when reading a registry file. Missing is a normal state (a
 // fresh data dir has none yet); Bad means the file is there but cannot be
@@ -162,12 +185,6 @@ shared_ptr<const Json> appsView(const string& dataDir) {
     return c.apps;
 }
 
-// Every load-modify-save of the roster (mintAgent, revokeAgent, setGroup,
-// setHidden, setDescription) holds this, so two HTTP workers changing
-// different apps at once cannot lose one of the changes. (Another process,
-// e.g. `anchorbolt-server token` beside a running serve, is not covered.)
-mutex g_appsWriteMutex;
-
 bool saveApps(const string& dataDir, const Json& apps) {
     {
         lock_guard<mutex> lock(g_appsCacheMutex);
@@ -194,7 +211,7 @@ bool saveApps(const string& dataDir, const Json& apps) {
 // operator; nothing is written then. Only with `create` may there be no
 // operators.json, or no data dir, yet.
 template <class F>
-Stored changeOperators(const string& dataDir, F change, bool create = false) {
+Stored changeOperators(const string& dataDir, F change, bool create = false, bool cancel = false) {
     error_code ec;
     if (create) {
         fs::create_directories(dataDir, ec);
@@ -204,11 +221,8 @@ Stored changeOperators(const string& dataDir, F change, bool create = false) {
         // be moving operators.json just now; look again once we hold the lock.
         return Stored::NotFound;
     }
-    RegistryLock lock(token::operatorsGate(), token::operatorsLockPath(dataDir));
-    if (lock.state() != Stored::Ok) {
-        logError("anchorbolt") << lock.problem();
-        return lock.state();
-    }
+    RegistryLocks locks(dataDir, true, cancel, cancel);
+    if (locks.state() != Stored::Ok) return locks.state();
     Json ops;
     if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return Stored::Failed;
     if (!change(ops)) return Stored::NotFound;
@@ -268,6 +282,56 @@ bool hasOidcPair(const Json& entry, const string& iss, const string& sub) {
            jsafe::str(entry["oidc"], "sub") == sub;
 }
 
+// These helpers use state loaded while the caller holds the registry locks.
+int revokeSessionsLocked(Json& sessions, const string& name) {
+    int count = 0;
+    for (auto it = sessions.begin(); it != sessions.end();) {
+        if (jsafe::str(*it, "name") == name) { it = sessions.erase(it); ++count; }
+        else ++it;
+    }
+    return count;
+}
+
+int revokeLoginCodesLocked(Json& codes, const string& name) {
+    int count = 0;
+    for (auto it = codes.begin(); it != codes.end();) {
+        if (jsafe::str(*it, "kind") == "login" && jsafe::str(*it, "subject") == name) {
+            it = codes.erase(it);
+            ++count;
+        } else ++it;
+    }
+    return count;
+}
+
+bool endCredentialsLocked(const string& dataDir, const string& name, bool bestEffort = false,
+                           int* ended = nullptr) {
+    Json sessions, codes;
+    bool sessionsOk = loadRegistryEx(sessionsPath(dataDir), sessions) != Reg::Bad;
+    bool codesOk = loadRegistryEx(codesPath(dataDir), codes) != Reg::Bad;
+    if (!bestEffort && (!sessionsOk || !codesOk)) return false;
+    int count = sessionsOk ? revokeSessionsLocked(sessions, name) : 0;
+    if (count && !saveRegistry(dataDir, sessionsPath(dataDir), sessions)) sessionsOk = false;
+    if (ended && sessionsOk) *ended = count;
+    if (!sessionsOk) logError("anchorbolt") << "cannot end operator sessions";
+    if (!bestEffort && !sessionsOk) return false;
+    count = codesOk ? revokeLoginCodesLocked(codes, name) : 0;
+    if (count && !saveRegistry(dataDir, codesPath(dataDir), codes)) codesOk = false;
+    if (!codesOk) logError("anchorbolt") << "cannot end operator login codes";
+    return sessionsOk && codesOk;
+}
+
+bool holdsCredential(const Json& ops, const Json& sessions, const string& name, const string& tok) {
+    auto op = ops.find(name);
+    if (op == ops.end() || !op->is_object()) return false;
+    string hash = sha::sha256Hex(tok);
+    if (tok.rfind("op-", 0) == 0) return jsafe::str(*op, "hash") == hash;
+    if (tok.rfind("os-", 0) != 0) return false;
+    auto session = sessions.find(hash);
+    if (session == sessions.end() || !session->is_object() || jsafe::str(*session, "name") != name) return false;
+    int64_t exp = jsafe::i64(*session, "expires");
+    return exp == 0 || (int64_t)time(nullptr) < exp;
+}
+
 // Keep the CLI's refusal details and the previous binding under the same lock
 // as the change, so another writer cannot make the message describe a new state.
 Stored bindOperatorOidcImpl(const string& dataDir, const string& name,
@@ -300,24 +364,17 @@ Stored bindOperatorOidcImpl(const string& dataDir, const string& name,
                     "; add --replace or run unbind-oidc first";
                 return false;
             }
-            int count = token::revokeSessionsOf(dataDir, name);
-            if (count < 0) {
+            if (!endCredentialsLocked(dataDir, name, false, ended)) {
                 refused = true;
-                if (problem) *problem = "cannot end operator sessions; binding unchanged";
+                if (problem) *problem = "cannot end operator sessions or login codes; binding unchanged";
                 return false;
             }
-            if (token::revokeLoginCodesOf(dataDir, name) < 0) {
-                refused = true;
-                if (problem) *problem = "cannot end operator login codes; binding unchanged";
-                return false;
-            }
-            if (ended) *ended = count;
         }
         if (jsafe::str(ops[name], "id").empty())
             ops[name]["id"] = secret::mint().substr(0, 16);
         ops[name]["oidc"] = {{"iss", iss}, {"sub", sub}};
         return true;
-    });
+    }, false, true);
     return refused ? Stored::Failed : r;
 }
 
@@ -329,13 +386,10 @@ Stored unbindOperatorOidcImpl(const string& dataDir, const string& name, bool* h
         bool removed = ops[name].erase("oidc") > 0;
         if (had) *had = removed;
         if (removed) {
-            int count = token::revokeSessionsOf(dataDir, name);
-            if (count < 0) { failed = true; return false; }
-            if (token::revokeLoginCodesOf(dataDir, name) < 0) { failed = true; return false; }
-            if (ended) *ended = count;
+            if (!endCredentialsLocked(dataDir, name, false, ended)) { failed = true; return false; }
         }
         return true;
-    });
+    }, false, true);
     return failed ? Stored::Failed : r;
 }
 
@@ -346,13 +400,13 @@ int usage(bool requested = false) {
         "       anchorbolt-server token agent revoke <app-id>     [--data <dir>]\n"
         "       anchorbolt-server token operator new <name> --role viewer|operator|admin\n"
         "                                 [--scope <g1,app:id,...>] [--data <dir>]\n"
-        "           (an existing name is replaced: its old token, its role and the AI\n"
-        "           clients it connected over OAuth end; 'renew' changes the token only)\n"
+        "           (an existing name is replaced: its token, sessions, login codes\n"
+        "           and AI clients connected over OAuth end; 'renew' changes the token only)\n"
         "       anchorbolt-server token operator revoke <name>    [--data <dir>]\n"
         "       anchorbolt-server token operator bind-oidc <name> --issuer <url> --subject <sub>\n"
         "                                                        [--replace] [--data <dir>]\n"
         "           (a different binding needs --replace; replacing or unbinding\n"
-        "           ends the operator's dashboard sessions)\n"
+        "           ends the operator's dashboard sessions and login codes)\n"
         "       anchorbolt-server token operator unbind-oidc <name> [--data <dir>]\n"
         "       anchorbolt-server token renew <name>              [--data <dir>]\n"
         "       anchorbolt-server token oauth list               [--data <dir>]\n"
@@ -414,7 +468,10 @@ optional<string> resolveAgent(const string& dataDir, const string& tok) {
 }
 
 string mintAgent(const string& dataDir, const string& appId, const string& tok) {
-    lock_guard<mutex> writeLock(g_appsWriteMutex);
+    error_code ec;
+    fs::create_directories(dataDir, ec);   // the CLI may mint into a new --data dir
+    RegistryLock lock(appsGate, fs::path(dataDir) / "apps.lock");
+    if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return ""; }
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return "";
@@ -428,15 +485,15 @@ string mintAgent(const string& dataDir, const string& appId) {
 }
 
 bool revokeAgent(const string& dataDir, const string& appId) {
-    lock_guard<mutex> writeLock(g_appsWriteMutex);
+    RegistryLock lock(appsGate, fs::path(dataDir) / "apps.lock");
+    if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return false; }
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return false;
     if (!apps.contains(appId) || apps[appId].value("token", "").empty()) return false;
     apps[appId].erase("token");
     pruneAppEntry(apps, appId);   // keep the entry only if group/hidden remain
-    saveApps(dataDir, apps);
-    return true;
+    return saveApps(dataDir, apps);
 }
 
 Json listAgents(const string& dataDir) {
@@ -521,8 +578,17 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok) {
         int64_t exp = shares[hash].value("expires", (int64_t)0);
         if (exp == 0 || (int64_t)time(nullptr) < exp)
             return Operator{"share", "viewer", scopeVec(shares[hash]), "", ""};
-        shares.erase(hash);
-        saveRegistry(dataDir, sharesPath(dataDir), shares);
+        RegistryLock lock(sharesGate, fs::path(dataDir) / "shares.lock");
+        if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return nullopt; }
+        if (loadRegistryEx(sharesPath(dataDir), shares) == Reg::Bad) return nullopt;
+        auto it = shares.find(hash);
+        if (it != shares.end()) {
+            exp = jsafe::i64(*it, "expires");
+            if (exp != 0 && (int64_t)time(nullptr) >= exp) {
+                shares.erase(it);
+                saveRegistry(dataDir, sharesPath(dataDir), shares);
+            }
+        }
     }
     return nullopt;
 }
@@ -530,7 +596,10 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok) {
 // Mint a share link: a viewer-scoped token with an optional expiry (ttlSec=0 =
 // never expires). Returns the plaintext token (embedded in a URL, shown once).
 string mintShare(const string& dataDir, const vector<string>& scope, int ttlSec) {
-    Json shares = loadRegistry(sharesPath(dataDir));
+    RegistryLock lock(sharesGate, fs::path(dataDir) / "shares.lock");
+    if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return ""; }
+    Json shares;
+    if (loadRegistryEx(sharesPath(dataDir), shares) == Reg::Bad) return "";
     int64_t now = (int64_t)time(nullptr);
     string tok = mintToken("sh-");
     Json e = {{"expires", ttlSec > 0 ? now + ttlSec : 0},
@@ -544,7 +613,10 @@ string mintShare(const string& dataDir, const vector<string>& scope, int ttlSec)
 // Active shares for the settings UI (never the token — only a hash prefix to
 // revoke by). Prunes expired ones as a side effect.
 Json listShares(const string& dataDir) {
-    Json shares = loadRegistry(sharesPath(dataDir));
+    RegistryLock lock(sharesGate, fs::path(dataDir) / "shares.lock");
+    if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return Json::array(); }
+    Json shares;
+    if (loadRegistryEx(sharesPath(dataDir), shares) == Reg::Bad) return Json::array();
     int64_t now = (int64_t)time(nullptr);
     Json out = Json::array();
     bool changed = false;
@@ -563,12 +635,14 @@ Json listShares(const string& dataDir) {
 
 bool revokeShare(const string& dataDir, const string& hashPrefix) {
     if (hashPrefix.empty()) return false;   // an empty prefix would match the first share
-    Json shares = loadRegistry(sharesPath(dataDir));
+    RegistryLock lock(sharesGate, fs::path(dataDir) / "shares.lock");
+    if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return false; }
+    Json shares;
+    if (loadRegistryEx(sharesPath(dataDir), shares) == Reg::Bad) return false;
     for (auto it = shares.begin(); it != shares.end(); ++it) {
         if (it.key().rfind(hashPrefix, 0) == 0) {
             shares.erase(it);
-            saveRegistry(dataDir, sharesPath(dataDir), shares);
-            return true;
+            return saveRegistry(dataDir, sharesPath(dataDir), shares);
         }
     }
     return false;
@@ -787,7 +861,9 @@ string mintOperator(const string& dataDir, const string& name,
     if (!validRole(role)) return "";
     string tok = mintToken("op-");
     string id = secret::mint().substr(0, 16);
+    bool failed = false;
     Stored r = changeOperators(dataDir, [&](Json& ops) {
+        if (ops.contains(name) && !endCredentialsLocked(dataDir, name)) { failed = true; return false; }
         Json entry = {{"id", id},
                       {"role", role},
                       {"hash", sha::sha256Hex(tok)},
@@ -798,13 +874,19 @@ string mintOperator(const string& dataDir, const string& name,
             entry["scope"] = ops[name]["scope"];
         ops[name] = entry;
         return true;
-    }, true);
+    }, true, true);
+    if (failed) r = Stored::Failed;
     if (how) *how = r;
     return r == Stored::Ok ? tok : "";
 }
 
 Stored revokeOperator(const string& dataDir, const string& name) {
-    return changeOperators(dataDir, [&](Json& ops) { return ops.erase(name) > 0; });
+    return changeOperators(dataDir, [&](Json& ops) {
+        if (!ops.contains(name)) return false;
+        endCredentialsLocked(dataDir, name, true);
+        ops.erase(name);
+        return true;
+    }, false, true);
 }
 
 // Re-mint an existing operator's token, keeping its role + scope unchanged (so a
@@ -879,7 +961,8 @@ string groupOf(const string& dataDir, const string& appId) {
 }
 
 bool setGroup(const string& dataDir, const string& appId, const string& group) {
-    lock_guard<mutex> writeLock(g_appsWriteMutex);
+    RegistryLock lock(appsGate, fs::path(dataDir) / "apps.lock");
+    if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return false; }
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return false;
@@ -895,7 +978,8 @@ bool setGroup(const string& dataDir, const string& appId, const string& group) {
 // --- hidden flag (wall visibility; admin-set, so it lives in config) ---
 
 bool setHidden(const string& dataDir, const string& appId, bool hidden) {
-    lock_guard<mutex> writeLock(g_appsWriteMutex);
+    RegistryLock lock(appsGate, fs::path(dataDir) / "apps.lock");
+    if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return false; }
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return false;
@@ -920,7 +1004,8 @@ Json hiddenApps(const string& dataDir) {
 // --- description ---
 
 bool setDescription(const string& dataDir, const string& appId, const string& text) {
-    lock_guard<mutex> writeLock(g_appsWriteMutex);
+    RegistryLock lock(appsGate, fs::path(dataDir) / "apps.lock");
+    if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return false; }
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return false;
@@ -947,7 +1032,8 @@ Json descriptions(const string& dataDir) {
 // --- scheduled hours ---
 
 bool setScheduledHours(const string& dataDir, const string& appId, const Json& hours) {
-    lock_guard<mutex> writeLock(g_appsWriteMutex);
+    RegistryLock lock(appsGate, fs::path(dataDir) / "apps.lock");
+    if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return false; }
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return false;
@@ -974,64 +1060,94 @@ Json scheduledHours(const string& dataDir) {
 // --- sessions ---
 
 namespace {
-// Store a session for an already drawn token under the sessions lock.
-string storeSession(const string& dataDir, const string& name, const string& tok, const OidcSession* oidc) {
-    RegistryLock lock(sessionsGate, fs::path(dataDir) / "sessions.lock");
-    if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return ""; }
-    Json sessions;
-    if (loadRegistryEx(sessionsPath(dataDir), sessions) == Reg::Bad) return "";
+// The caller holds the sessions lock and has checked the operator.
+string storeSession(const string& dataDir, Json& sessions, const string& name,
+                    const string& tok, const OidcSession* oidc, Stored* how) {
     int64_t now = (int64_t)time(nullptr);
-    // Drop expired sessions while the file is open anyway.
     for (auto it = sessions.begin(); it != sessions.end();) {
         int64_t exp = jsafe::i64(*it, "expires");
         if (exp != 0 && now >= exp) it = sessions.erase(it);
         else ++it;
     }
-    sessions[sha::sha256Hex(tok)] = {{"name", name},
-                                     {"created", getTimestampString("%Y-%m-%dT%H:%M:%S")},
-                                     {"expires", now + kSessionTtlSec}};
+    auto& entry = sessions[sha::sha256Hex(tok)];
+    entry = {{"name", name}, {"created", getTimestampString("%Y-%m-%dT%H:%M:%S")},
+             {"expires", now + kSessionTtlSec}};
     if (oidc) {
-        auto& entry = sessions[sha::sha256Hex(tok)];
         entry["via"] = "oidc";
         entry["iss"] = oidc->iss;
         entry["sub"] = oidc->sub;
         if (oidc->authTime) entry["authTime"] = *oidc->authTime;
     }
-    if (!saveRegistry(dataDir, sessionsPath(dataDir), sessions)) return "";
+    bool saved = saveRegistry(dataDir, sessionsPath(dataDir), sessions);
+    if (how) *how = saved ? Stored::Ok : Stored::Failed;
+    return saved ? tok : "";
+}
+
+template <class F>
+string checkedSession(const string& dataDir, const OidcSession* oidc, Operator* who,
+                      Stored* how, F select) {
+    RegistryLocks locks(dataDir, true, true, false);
+    if (how) *how = locks.state();
+    if (locks.state() != Stored::Ok) return "";
+    if (how) *how = Stored::Failed;
+    Json ops, sessions;
+    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad ||
+        loadRegistryEx(sessionsPath(dataDir), sessions) == Reg::Bad) return "";
+    auto op = select(ops, sessions);
+    if (!op) { if (how) *how = Stored::NotFound; return ""; }
+    string tok = storeSession(dataDir, sessions, op->name, mintToken("os-"), oidc, how);
+    if (!tok.empty() && who) *who = *op;
     return tok;
 }
 } // namespace
 
-string mintSession(const string& dataDir, const string& name, const OidcSession* oidc) {
-    return storeSession(dataDir, name, mintToken("os-"), oidc);
+string mintSession(const string& dataDir, const string& name, const OidcSession* oidc, Stored* how) {
+    return checkedSession(dataDir, oidc, nullptr, how, [&](const Json& ops, const Json&) -> optional<Operator> {
+        auto it = ops.find(name);
+        if (it == ops.end() || !it->is_object() ||
+            (oidc && !hasOidcPair(*it, oidc->iss, oidc->sub))) return nullopt;
+        return operatorFrom(name, *it);
+    });
 }
 
-string mintSession(const string& dataDir, const string& name, const string& tok) {
-    return storeSession(dataDir, name, tok, nullptr);
+string sessionForCredential(const string& dataDir, const string& credential, Operator* who, Stored* how) {
+    return checkedSession(dataDir, nullptr, who, how, [&](const Json& ops, const Json& sessions) -> optional<Operator> {
+        if (credential.rfind("op-", 0) != 0) return nullopt;
+        for (auto& [name, entry] : ops.items())
+            if (holdsCredential(ops, sessions, name, credential)) return operatorFrom(name, entry);
+        return nullopt;
+    });
+}
+
+string mintOidcSession(const string& dataDir, const OidcSession& oidc, Operator* who, Stored* how) {
+    return checkedSession(dataDir, &oidc, who, how, [&](const Json& ops, const Json&) -> optional<Operator> {
+        if (oidc.iss.empty() || oidc.sub.empty()) return nullopt;
+        optional<Operator> found;
+        for (auto& [name, entry] : ops.items()) {
+            if (!hasOidcPair(entry, oidc.iss, oidc.sub)) continue;
+            if (found) return nullopt;
+            found = operatorFrom(name, entry);
+        }
+        return found;
+    });
 }
 
 bool revokeSession(const string& dataDir, const string& tok) {
     if (tok.empty()) return false;
-    RegistryLock lock(sessionsGate, fs::path(dataDir) / "sessions.lock");
-    if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return false; }
+    RegistryLocks locks(dataDir, false, true, false);
+    if (locks.state() != Stored::Ok) return false;
     Json sessions;
     if (loadRegistryEx(sessionsPath(dataDir), sessions) == Reg::Bad) return false;
-    string hash = sha::sha256Hex(tok);
-    if (!sessions.contains(hash)) return false;
-    sessions.erase(hash);
+    if (!sessions.erase(sha::sha256Hex(tok))) return false;
     return saveRegistry(dataDir, sessionsPath(dataDir), sessions);
 }
 
 int revokeSessionsOf(const string& dataDir, const string& name) {
-    RegistryLock lock(sessionsGate, fs::path(dataDir) / "sessions.lock");
-    if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return -1; }
+    RegistryLocks locks(dataDir, false, true, false);
+    if (locks.state() != Stored::Ok) return -1;
     Json sessions;
     if (loadRegistryEx(sessionsPath(dataDir), sessions) == Reg::Bad) return -1;
-    int count = 0;
-    for (auto it = sessions.begin(); it != sessions.end();) {
-        if (jsafe::str(*it, "name") == name) { it = sessions.erase(it); ++count; }
-        else ++it;
-    }
+    int count = revokeSessionsLocked(sessions, name);
     if (count && !saveRegistry(dataDir, sessionsPath(dataDir), sessions)) return -1;
     return count;
 }
@@ -1042,19 +1158,32 @@ int revokeSessionsOf(const string& dataDir, const string& name) {
 static bool pruneCodes(Json& codes, int64_t now) {
     bool changed = false;
     for (auto it = codes.begin(); it != codes.end();) {
-        if (!it->is_object() || it->value("expires", (int64_t)0) < now) {
+        if (!it->is_object() || jsafe::i64(*it, "expires") < now) {
             it = codes.erase(it);
             changed = true;
-        } else {
-            ++it;
-        }
+        } else ++it;
     }
     return changed;
 }
 
 string mintCode(const string& dataDir, const string& kind,
-                const string& subject, int ttlSec) {
-    Json codes = loadRegistry(codesPath(dataDir));
+                const string& subject, int ttlSec, Stored* how, const string& credential) {
+    bool login = kind == "login";
+    RegistryLocks locks(dataDir, login, login, true);
+    if (how) *how = locks.state();
+    if (locks.state() != Stored::Ok) return "";
+    if (how) *how = Stored::Failed;
+    Json ops, sessions, codes;
+    if (login) {
+        if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad ||
+            loadRegistryEx(sessionsPath(dataDir), sessions) == Reg::Bad) return "";
+        if (!ops.contains(subject) || !ops[subject].is_object() ||
+            (!credential.empty() && !holdsCredential(ops, sessions, subject, credential))) {
+            if (how) *how = Stored::NotFound;
+            return "";
+        }
+    }
+    if (loadRegistryEx(codesPath(dataDir), codes) == Reg::Bad) return "";
     int64_t now = (int64_t)time(nullptr);
     pruneCodes(codes, now);
     string code;
@@ -1064,45 +1193,72 @@ string mintCode(const string& dataDir, const string& kind,
         code = buf;
     } while (codes.contains(code));
     codes[code] = {{"kind", kind}, {"subject", subject}, {"expires", now + ttlSec}};
-    saveRegistry(dataDir, codesPath(dataDir), codes);
+    if (!saveRegistry(dataDir, codesPath(dataDir), codes)) return "";
+    if (how) *how = Stored::Ok;
     return code;
 }
 
-optional<pair<string, string>> redeemCode(const string& dataDir, const string& code) {
-    Json codes = loadRegistry(codesPath(dataDir));
+static optional<pair<string, string>> consumeCode(Json& codes, const string& code, bool& changed) {
     int64_t now = (int64_t)time(nullptr);
+    changed = pruneCodes(codes, now);
     optional<pair<string, string>> result;
-    bool changed = pruneCodes(codes, now);
     auto it = codes.find(code);
     if (it != codes.end()) {
-        // Single-use: consume regardless of validity so a leaked code dies.
-        if (it->is_object() && it->value("expires", (int64_t)0) >= now) {
-            result = make_pair(it->value("kind", ""), it->value("subject", ""));
-        }
+        // Single-use: consume regardless of kind.
+        result = make_pair(jsafe::str(*it, "kind"), jsafe::str(*it, "subject"));
         codes.erase(it);
         changed = true;
     }
-    if (changed) saveRegistry(dataDir, codesPath(dataDir), codes);
     return result;
 }
 
+optional<pair<string, string>> redeemCode(const string& dataDir, const string& code, Stored* how) {
+    RegistryLocks locks(dataDir, false, false, true);
+    if (how) *how = locks.state();
+    if (locks.state() != Stored::Ok) return nullopt;
+    if (how) *how = Stored::Failed;
+    Json codes;
+    if (loadRegistryEx(codesPath(dataDir), codes) == Reg::Bad) return nullopt;
+    bool changed;
+    auto result = consumeCode(codes, code, changed);
+    if (changed && !saveRegistry(dataDir, codesPath(dataDir), codes)) return nullopt;
+    if (how) *how = result ? Stored::Ok : Stored::NotFound;
+    return result;
+}
+
+string loginWithCode(const string& dataDir, const string& code, const string& sessionToken,
+                     string& name, Stored* how) {
+    name.clear();
+    RegistryLocks locks(dataDir, true, true, true);
+    if (how) *how = locks.state();
+    if (locks.state() != Stored::Ok) return "";
+    if (how) *how = Stored::Failed;
+    Json ops, sessions, codes;
+    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad ||
+        loadRegistryEx(sessionsPath(dataDir), sessions) == Reg::Bad ||
+        loadRegistryEx(codesPath(dataDir), codes) == Reg::Bad) return "";
+    bool changed;
+    auto result = consumeCode(codes, code, changed);
+    // A code must be gone before its session can be saved.
+    if (changed && !saveRegistry(dataDir, codesPath(dataDir), codes)) return "";
+    if (!result || result->first != "login" || !ops.contains(result->second) ||
+        !ops[result->second].is_object()) {
+        if (how) *how = Stored::NotFound;
+        return "";
+    }
+    string tok = storeSession(dataDir, sessions, result->second, sessionToken, nullptr, how);
+    if (!tok.empty()) name = result->second;
+    return tok;
+}
+
 int revokeLoginCodesOf(const string& dataDir, const string& name) {
-    // An unreadable registry is a failure here, not "no codes".
+    RegistryLocks locks(dataDir, false, false, true);
+    if (locks.state() != Stored::Ok) return -1;
     Json codes;
     if (loadRegistryEx(codesPath(dataDir), codes) == Reg::Bad) return -1;
-    int64_t now = (int64_t)time(nullptr);
-    bool changed = pruneCodes(codes, now);
-    int count = 0;
-    for (auto it = codes.begin(); it != codes.end();) {
-        if (jsafe::str(*it, "kind") == "login" && jsafe::str(*it, "subject") == name) {
-            it = codes.erase(it);
-            ++count;
-            changed = true;
-        } else {
-            ++it;
-        }
-    }
-    if (changed && !saveRegistry(dataDir, codesPath(dataDir), codes)) return -1;
+    bool changed = pruneCodes(codes, (int64_t)time(nullptr));
+    int count = revokeLoginCodesLocked(codes, name);
+    if ((changed || count) && !saveRegistry(dataDir, codesPath(dataDir), codes)) return -1;
     return count;
 }
 
@@ -1111,10 +1267,9 @@ int revokeLoginCodesOf(const string& dataDir, const string& name) {
 namespace {
 
 // The CLI's error for a change of operators.json that was not saved.
-int operatorsNotSaved(const string& dataDir, Stored how) {
+int operatorsNotSaved(const string&, Stored how) {
     if (how == Stored::Busy)
-        cerr << "anchorbolt-server token: " << token::operatorsLockPath(dataDir).string()
-             << " is held by another command - nothing was changed, try again" << endl;
+        cerr << "anchorbolt-server token: a registry lock is held by another command - nothing was changed, try again" << endl;
     else
         cerr << "anchorbolt-server token: cannot write operator registry - nothing was changed" << endl;
     return 1;
@@ -1257,7 +1412,7 @@ int cmdToken(const vector<string>& args) {
             for (auto& a : before) if (a.value("id", "") == id) replacing = true;
             string tok = token::mintAgent(dataDir, id);
             if (tok.empty()) {
-                cerr << "anchorbolt-server token: cannot write agent registry" << endl;
+                cerr << "anchorbolt-server token: cannot lock or write app roster" << endl;
                 return 1;
             }
             cout << (replacing ? "replaced agent token for '" : "new agent token for '")
@@ -1269,7 +1424,7 @@ int cmdToken(const vector<string>& args) {
         }
         if (verb == "revoke") {
             if (!token::revokeAgent(dataDir, id)) {
-                cerr << "no agent token registered for '" << id << "'" << endl;
+                cerr << "no agent token registered for '" << id << "', or cannot lock or write app roster" << endl;
                 return 1;
             }
             cout << "revoked agent '" << id << "'"

@@ -625,14 +625,17 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             oidcPage(res, result.status, result.page);
             return;
         }
-        RegistryLock operatorLock(token::operatorsGate(), token::operatorsLockPath(dataDir.string()));
-        if (operatorLock.state() != Stored::Ok) {
-            logWarning("oidc") << "login refused: operator registry unavailable";
-            oidcPage(res, 503, "Sign-in failed, start again");
+        token::OidcSession origin{result.claims.iss, result.claims.sub, result.claims.authTime};
+        token::Operator op;
+        Stored how;
+        string session;
+        try { session = token::mintOidcSession(dataDir.string(), origin, &op, &how); }
+        catch (const osrandom::Unavailable&) {
+            logWarning("oidc") << "login refused: random source unavailable";
+            oidcPage(res, 500, "Could not mint session");
             return;
         }
-        auto op = token::operatorByOidc(dataDir.string(), result.claims.iss, result.claims.sub);
-        if (!op) {
+        if (how == Stored::NotFound) {
             logWarning("oidc") << "not a member: iss=" << token::exactText(result.claims.iss)
                                << " sub=" << token::exactText(result.claims.sub);
             oidcPage(res, 403, "This account is not a member of this server\n\nIssuer: " + result.claims.iss +
@@ -643,17 +646,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                      "([oidc] not a member: ...), rather than from a screenshot someone sends.");
             return;
         }
-        token::OidcSession origin{result.claims.iss, result.claims.sub, result.claims.authTime};
-        string session;
-        try { session = token::mintSession(dataDir.string(), op->name, &origin); }
-        catch (const osrandom::Unavailable&) {
-            logWarning("oidc") << "login refused: random source unavailable";
-            oidcPage(res, 500, "Could not mint session");
-            return;
-        }
         if (session.empty()) {
-            logWarning("oidc") << "login refused: could not mint session";
-            oidcPage(res, 500, "Could not mint session");
+            logWarning("oidc") << "login refused: operator registry unavailable";
+            oidcPage(res, 503, "Sign-in failed, start again");
             return;
         }
         string oldSession = httpauth::cookieValue(req, g_cookieNames.session);
@@ -661,7 +656,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         res.set_header("Set-Cookie", g_cookieNames.session + "=" + session + cookieFlags(req) + "; Max-Age=2592000");
         expirePlainCookies(req, res, dataDir);
         res.set_redirect(oidc::safeReturnPath(result.returnPath) ? result.returnPath : "/", 302);
-        logNotice("oidc") << "signed in '" << token::plainText(op->name) << "'";
+        logNotice("oidc") << "signed in '" << token::plainText(op.name) << "'";
     });
 
     // Login: token in, HttpOnly cookie out.
@@ -691,15 +686,17 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         } else {
             string cookieTok = tok;
             if (tok.rfind("op-", 0) == 0) {
-                try { cookieTok = token::mintSession(dataDir.string(), op->name); }
+                Stored how;
+                try { cookieTok = token::sessionForCredential(dataDir.string(), tok, &*op, &how); }
                 catch (const osrandom::Unavailable&) {
                     res.status = 500;
                     res.set_content("random source unavailable", "text/plain");
                     return;
                 }
                 if (cookieTok.empty()) {
-                    res.status = 500;
-                    res.set_content("could not mint session", "text/plain");
+                    res.status = how == Stored::NotFound ? 401 : how == Stored::Busy ? 503 : 500;
+                    res.set_content(how == Stored::NotFound ? "invalid token" :
+                                    how == Stored::Busy ? "busy, try again" : "could not mint session", "text/plain");
                     return;
                 }
             }
@@ -717,14 +714,22 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // pseudo-identity with no operator record to log into.
     routes.Post("/api/my/login-code", [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res) {
         string d = dataDir.string();
-        auto op = token::verifyOperator(d, cookieToken(req));
+        string credential = cookieToken(req);
+        auto op = token::verifyOperator(d, credential);
         if (!op) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
         if (op->name == "share") { res.status = 403; res.set_content("forbidden", "text/plain"); return; }
         string code;
-        try { code = token::mintCode(d, "login", op->name, 600); }
+        Stored how;
+        try { code = token::mintCode(d, "login", op->name, 600, &how, credential); }
         catch (const osrandom::Unavailable&) {
             res.status = 500;
             res.set_content("random source unavailable", "text/plain");
+            return;
+        }
+        if (code.empty()) {
+            res.status = how == Stored::NotFound ? 401 : how == Stored::Busy ? 503 : 500;
+            res.set_content(how == Stored::NotFound ? "unauthorized" :
+                            how == Stored::Busy ? "busy, try again" : "could not mint code", "text/plain");
             return;
         }
         res.set_content(Json({{"code", code}, {"expiresSec", 600}}).dump(), "application/json");
@@ -1313,10 +1318,16 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         string app = body.value("app", "");
         if (!validAppId(app)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
         string code;
-        try { code = token::mintCode(dataDir.string(), "pair", app, 600); }
+        Stored how;
+        try { code = token::mintCode(dataDir.string(), "pair", app, 600, &how); }
         catch (const osrandom::Unavailable&) {
             res.status = 500;
             res.set_content("random source unavailable", "text/plain");
+            return;
+        }
+        if (code.empty()) {
+            res.status = how == Stored::Busy ? 503 : 500;
+            res.set_content(how == Stored::Busy ? "busy, try again" : "could not mint code", "text/plain");
             return;
         }
         res.set_content(dumpSafeS(Json({{"code", code}, {"app", app}, {"expiresSec", 600}})), "application/json");
@@ -1329,15 +1340,18 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         Json body;
         if (!parseBody(req, res, body)) return;
         string name = body.value("name", "");
-        // Only mint for an operator that actually exists.
-        bool exists = false;
-        for (auto& e : token::listOperators(dataDir.string())) if (e.value("name", "") == name) exists = true;
-        if (!exists) { res.status = 404; res.set_content("no such operator", "text/plain"); return; }
         string code;
-        try { code = token::mintCode(dataDir.string(), "login", name, 600); }
+        Stored how;
+        try { code = token::mintCode(dataDir.string(), "login", name, 600, &how); }
         catch (const osrandom::Unavailable&) {
             res.status = 500;
             res.set_content("random source unavailable", "text/plain");
+            return;
+        }
+        if (code.empty()) {
+            res.status = how == Stored::NotFound ? 404 : how == Stored::Busy ? 503 : 500;
+            res.set_content(how == Stored::NotFound ? "no such operator" :
+                            how == Stored::Busy ? "busy, try again" : "could not mint code", "text/plain");
             return;
         }
         res.set_content(dumpSafeS(Json({{"code", code}, {"name", name}, {"expiresSec", 600}})), "application/json");
@@ -1359,16 +1373,16 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             res.set_content("random source unavailable", "text/plain");
             return;
         }
-        auto redeemed = token::redeemCode(dataDir.string(), jsafe::str(body, "code"));
-        if (!redeemed || redeemed->first != "login") {
-            codeGuardFail();
-            res.status = 401;
-            res.set_content("invalid or expired code", "text/plain");
+        Stored how;
+        string name;
+        string sess = token::loginWithCode(dataDir.string(), jsafe::str(body, "code"), credential, name, &how);
+        if (sess.empty()) {
+            if (how == Stored::NotFound) codeGuardFail();
+            res.status = how == Stored::NotFound ? 401 : how == Stored::Busy ? 503 : 500;
+            res.set_content(how == Stored::NotFound ? "invalid or expired code" :
+                            how == Stored::Busy ? "busy, try again" : "could not mint session", "text/plain");
             return;
         }
-        string name = redeemed->second;
-        string sess = token::mintSession(dataDir.string(), name, credential);
-        if (sess.empty()) { res.status = 500; res.set_content("could not mint session", "text/plain"); return; }
         auto op = token::verifyOperator(dataDir.string(), sess);  // resolve role for the reply
         res.set_header("Set-Cookie", g_cookieNames.session + "=" + sess + cookieFlags(req) +
                        "; Max-Age=2592000");
@@ -1507,7 +1521,13 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             venueError(res, 500, proto::kErrServerError, "random source unavailable");
             return;
         }
-        auto redeemed = token::redeemCode(dataDir.string(), jsafe::str(body, "code"));
+        Stored how;
+        auto redeemed = token::redeemCode(dataDir.string(), jsafe::str(body, "code"), &how);
+        if (how == Stored::Busy || how == Stored::Failed) {
+            venueError(res, 500, proto::kErrServerError,
+                       how == Stored::Busy ? "busy, try again" : "could not redeem code");
+            return;
+        }
         if (!redeemed || redeemed->first != "pair") {
             codeGuardFail();
             venueError(res, 401, proto::kErrUnauthorized, "invalid or expired code");
