@@ -403,7 +403,7 @@ extern mutex g_codeGuardMutex;
 extern int g_codeFails;
 extern chrono::steady_clock::time_point g_codeWindowStart;
 
-// Called by AgentChannel; defined in Serve.cpp.
+// Called by AgentChannel; defined in Serve.cpp and its parts.
 void setApprovalResult(Approval& a, Json result);
 void flushApprovals(const fs::path& dataDir);
 string commandGroupOf(const string& action);
@@ -763,7 +763,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                  shared_ptr<oidc::Client> oidcClient = {});
 
 
-// Defined in Serve.cpp.
+// Defined in ServeNotify.cpp.
 void serveNotify(const fs::path& dataDir, const string& app,
                  const string& event, const string& msg);
 
@@ -791,4 +791,19 @@ void loadKnownAgents(const fs::path& dataDir);
 bool retentionDaysDiffer(const limits::Retention& r);
 string retentionDaysText(const limits::Retention& r);
 void pruneData(const fs::path& dataDir, const limits::Retention& retention);
+
+// Defined in Serve.cpp.
+Json mcpJson(const Json& j);
+Json mcpFromRelay(const Json& r, const string& failMsg);
+
+// Defined in ServeApprovals.cpp.
+void loadApprovals(const fs::path& dataDir);
+void pruneApprovals(const fs::path& dataDir, int keepDays);
+Json enqueueApproval(const fs::path& dataDir, Approval a);
+
+// Defined in ServeAgentChannel.cpp.
+extern const vector<CommandGroup> kCommandGroups;
+bool setAllowedCommands(const string& list, string& err);
+bool groupAllowed(const string& group);
+string allowedGroupsText();
 } // namespace serveimpl
