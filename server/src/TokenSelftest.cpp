@@ -26,7 +26,7 @@ struct TempDir {
         auto stamp = chrono::steady_clock::now().time_since_epoch().count();
         for (int attempt = 0; attempt < 100; ++attempt) {
             auto dir = fs::temp_directory_path() / ("token-selftest-" + to_string(stamp) + '-' + to_string(attempt));
-            if (fs::create_directory(dir)) { path = move(dir); break; }
+            if (fs::create_directory(dir)) { path = std::move(dir); break; }
         }
         if (path.empty()) throw runtime_error("temp directory");
         if (layout) { fs::create_directory(path / "config"); fs::create_directory(path / "state"); }
