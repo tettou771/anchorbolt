@@ -777,6 +777,13 @@ optional<TenantPublic> userKeyPublic(const Secret32& s, const string& tenantId) 
     return t->pub;
 }
 
+optional<TenantSigningKey> signingKeyFromUserKey(const Secret32& s, const string& tenantId) {
+    auto seeds = userKeySeeds(s, tenantId);
+    auto sig = seeds ? sigFromSeeds(seeds->mldsa, seeds->ed) : nullopt;
+    if (!sig) return nullopt;
+    return TenantSigningKey{tenantId, *sig};
+}
+
 static bool userKeyCheck(const Secret32& s, Key32& check) {
     Bytes in;
     in.reserve(sizeof kUserKeyCheckTag - 1 + s.b.size());
@@ -1112,11 +1119,9 @@ optional<Bytes> RecordOpener::open(uint64_t counter, const Bytes& header, const 
 }
 
 // ---------------------------------------------------------------------------
-// rotation statement
+// rotation and off statements
 
-static const char kRotateTag[] = "anchorbolt/rotate/v1";
-
-// What a rotation statement is signed over, from the bytes that
+// What a statement is signed over, from the bytes that
 // arrived: the tag and everything before the signature.
 static Bytes receivedSigInput(const char* tag, const Bytes& b) {
     Bytes m = str(tag);
@@ -1177,18 +1182,96 @@ Bytes signRotation(Rotation r, const TenantPublic& from, const TenantSigningKey&
 }
 
 optional<Rotation> verifyRotation(const Bytes& stmt, const TenantPublic& current,
-                                  uint64_t currentGeneration) {
+                                  const Holder& h) {
     auto r = decodeRotation(stmt);
     if (!r || r->ver != kRotationVersion || r->sigId != kSigMldsa44Ed25519 ||
-        r->tenantId != current.tenantId || r->generation <= currentGeneration)
+        r->tenantId != current.tenantId || r->generation <= h.generation ||
+        r->generation - h.generation > h.maxGenerationStep)
         return nullopt;
     // It must rotate from exactly the key held now, not from an earlier one
     // with the same signing key.
-    auto h = tenantKeyHash(current);
-    if (!h || !ctEqual(r->fromHash.data(), h->data(), h->size())) return nullopt;
+    auto hash = tenantKeyHash(current);
+    if (!hash || !ctEqual(r->fromHash.data(), hash->data(), hash->size())) return nullopt;
     if (!sigVerify(current.sig, receivedSigInput(kRotateTag, stmt), r->sig)) return nullopt;
     if (!kemPublicValid(r->newKem) || !sigPublicValid(r->newSig)) return nullopt;
+    if (r->newKem == current.kem && r->newSig == current.sig) return nullopt;
+    auto next = tenantKeyHash(TenantPublic{r->tenantId, r->newKem, r->newSig});
+    if (!next) return nullopt;
+    for (const auto& seen : h.seenKeys)
+        if (ctEqual(next->data(), seen.data(), seen.size())) return nullopt;
     return r;
+}
+
+static bool encodeOffBody(const Off& o, Bytes& out) {
+    putU8(out, o.ver);
+    putBE(out, o.sigId, 2);
+    if (!putName(out, o.tenantId)) return false;
+    put(out, o.fromHash.data(), o.fromHash.size());
+    putBE(out, o.generation, 8);
+    putU8(out, o.mode);
+    putBE(out, (uint64_t)o.timeMs, 8);
+    putBE(out, (uint64_t)o.expiresMs, 8);
+    return true;
+}
+
+Bytes encodeOff(const Off& o) {
+    Bytes out;
+    if (!encodeOffBody(o, out)) return {};
+    put(out, o.sig.data(), o.sig.size());
+    return out;
+}
+
+optional<Off> decodeOff(const Bytes& b) {
+    Reader rd(b);
+    Off o;
+    o.ver = (uint8_t)rd.be(1);
+    o.sigId = (uint16_t)rd.be(2);
+    o.tenantId = rd.name();
+    rd.raw(o.fromHash.data(), o.fromHash.size());
+    o.generation = rd.be(8);
+    o.mode = (uint8_t)rd.be(1);
+    o.timeMs = (int64_t)rd.be(8);
+    o.expiresMs = (int64_t)rd.be(8);
+    rd.raw(o.sig.data(), o.sig.size());
+    if (!rd.done()) return nullopt;
+    return o;
+}
+
+Bytes offSigInput(const Off& o) {
+    Bytes m = str(kOffTag);
+    if (!encodeOffBody(o, m)) return {};
+    return m;
+}
+
+static bool offLifetimeValid(const Off& o) {
+    return o.mode == kOffModeKeepKey && o.timeMs > 0 && o.expiresMs > o.timeMs &&
+           (uint64_t)o.expiresMs - (uint64_t)o.timeMs <= (uint64_t)kOffMaxLifetimeMs;
+}
+
+Bytes signOff(Off o, const TenantPublic& from, const TenantSigningKey& key) {
+    if (o.generation == 0 || !offLifetimeValid(o) || o.tenantId != from.tenantId ||
+        from.tenantId != key.tenantId || from.sig != key.key.pk) return {};
+    auto hash = tenantKeyHash(from);
+    if (!hash) return {};
+    o.fromHash = *hash;
+    Bytes in = offSigInput(o);
+    if (in.empty() || !sigSign(key.key, in, o.sig)) return {};
+    return encodeOff(o);
+}
+
+optional<Off> verifyOff(const Bytes& stmt, const TenantPublic& current, const Holder& h) {
+    auto o = decodeOff(stmt);
+    if (!o || o->ver != kOffVersion || o->sigId != kSigMldsa44Ed25519 ||
+        o->tenantId != current.tenantId || o->generation <= h.generation ||
+        o->generation - h.generation > h.maxGenerationStep) return nullopt;
+    auto hash = tenantKeyHash(current);
+    if (!hash || !ctEqual(o->fromHash.data(), hash->data(), hash->size())) return nullopt;
+    if (!offLifetimeValid(*o)) return nullopt;
+    if (o->timeMs > h.nowMs && (uint64_t)o->timeMs - (uint64_t)h.nowMs > (uint64_t)kOffMaxAheadMs)
+        return nullopt;
+    if (h.nowMs >= o->expiresMs) return nullopt;
+    if (!sigVerify(current.sig, receivedSigInput(kOffTag, stmt), o->sig)) return nullopt;
+    return o;
 }
 
 // ---------------------------------------------------------------------------

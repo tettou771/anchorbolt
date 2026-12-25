@@ -1520,13 +1520,21 @@ another prefix, another length, characters outside the alphabet or non-zero
 padding bits. The check only catches typing mistakes; it is not a password
 and does not protect `s`.
 
+The signing key is derived from the user key when signing a statement
+(`signingKeyFromUserKey`, `userKey.signingKey`) and wiped after use. In the
+browser, the caller releases the handle with `sig.release` right after signing.
+That handle signs only rotation and off statements assembled by
+`e2e.js`; it cannot sign caller-supplied bytes.
+
 **Rotation statement** — new tenant keys, signed by the current tenant signing
 key: `u8 ver | u16 sig_id | str16 tenant_id | 32 from_hash | u64 generation |
 keys | i64 time_ms | 2484 sig`, the signature over `"anchorbolt/rotate/v1" |
 every byte before sig`. `from_hash` is the full tenant key hash of the keys it
 replaces. A venue or browser accepts it only for its tenant, only when it holds
 exactly the keys of `from_hash`, and only when the generation is above the one
-it holds. So the decryption key can be replaced on its own, with the signing
+it holds by at most `Holder.maxGenerationStep`. `verifyRotation` also refuses
+the current keys and any key hash in `Holder.seenKeys`. So the decryption key
+can be replaced on its own, with the signing
 key kept: an old statement K1 → K2 does not take a holder of K3 back to K2,
 even one that does not know its generation (0). This needs a rotation to always
 make new keys, never to return to earlier ones (`signRotation` refuses the very
@@ -1535,6 +1543,24 @@ keys being replaced, and generation 0; it cannot know older ones). It also needs
 signed, a holder of K1 accepts either, so serve can choose, and whoever moved to
 K2' cannot follow K2 → K3. Two admins who rotate at the same time can cause it;
 see *Before activation*.
+
+**Off statement** (`Off`, `signOff`, `verifyOff`) — signed by the current tenant
+signing key: `u8 ver(1) | u16 sig_id | str16 tenant_id | 32 from_hash |
+u64 generation | u8 mode(0) | i64 time_ms | i64 expires_ms | 2484 sig`,
+the signature over `"anchorbolt/e2e-off/v1" | every byte before sig`;
+2546 + n bytes, where n is the tenant id's UTF-8 byte length. Only mode 0 is
+supported: stop encrypting, keep the pinned key. The holder checks, in order:
+mode 0, `time_ms > 0`, `expires_ms > time_ms`, a lifetime of at most 30 days
+(exactly 30 days is accepted), `time_ms` at most 24 hours ahead of its clock,
+and `nowMs < expires_ms`. These checks have no arithmetic overflow anywhere
+in the i64 range. The tenant id, `from_hash` of the keys held now, and generation
+(including the step limit) must pass the same checks as a rotation.
+
+**What the holder knows** (`Holder`): `generation` (0 when unknown),
+`maxGenerationStep` (the largest generation increase it accepts, chosen by the
+caller; 0 accepts none), `seenKeys` (the full hashes of every key it has held,
+including the current keys; a rotation to any of them is refused), and `nowMs`
+(its clock in Unix milliseconds, for off statements).
 
 **Hygiene.** Secrets are wiped after use (`mbedtls_platform_zeroize`,
 `crypto_wipe`, and zero-fill in JS), also when an operation fails; ids, codes and tags are compared in
@@ -1619,7 +1645,9 @@ this binary as well: two PSA cores would define every `psa_*` twice.
 | `e2e-vectors.json` | our own, of the whole suite and every format, including envelopes, key records and epoch records, written by `e2e-selftest make-vectors`: no published vector has 0x647a with AES-256-GCM. A changed file means a changed format |
 
 The `userKey` entries of `e2e-vectors.json` cover derivation and text accepted
-and refused. Without a file it checks the RFC 5869 HKDF vectors, RFC 8032
+and refused. Its `statements` vectors are made in C++ and checked in the browser,
+covering rotation and off statement bodies, signatures and acceptance cases.
+Without a file it checks the RFC 5869 HKDF vectors, RFC 8032
 Ed25519, the layouts, HPKE messages for kinds 1–8, exported keys and records.
 It checks that the tenant key hash and
 pairing code include each of the four public keys, that both ends export the
@@ -1632,7 +1660,10 @@ malformed keys, kind 9, small-order and non-canonical Ed25519 points, names
 that are not UTF-8, and a BOM inserted into a signed rotation statement.
 Rotation tests cover changed and cut statements, signatures by the wrong key,
 current or older generations, an old rotation replayed to the holder of a
-later key, and a `from_hash` with any one byte changed. The Ed25519 tests also
+later key, and a `from_hash` with any one byte changed. Off tests cover accepted
+and refused statements, mode and time checks (including the exact 30-day and
+24-hour limits and both i64 ends), tenant/key and generation checks, invalid
+signatures, and changed, cut or extended bytes. The Ed25519 tests also
 keep signatures that hold only with the cofactor (accepted in C++: the limit
 above). Several threads seal and open records at once. The browser tests
 cover the same areas, use overlapping calls, count what `e2e.js` leaves
@@ -1641,10 +1672,10 @@ unwiped (also with each WebCrypto call made to fail in turn), and run without
 HPKE sealing 1 KiB took 0.151 ms and opening it took 0.177 ms.
 `scripts/dev/e2e-smoke.sh <binary>` runs the selftests and vectors in both
 binaries, then the same vector files in headless Chrome, then C++ → browser
-and browser → C++ for envelopes, a key record, epoch records and rotation
-statements; the browser part twice, with WebCrypto and with noble.
-The cross test also derives each side's tenant keys from the other side's
-user key.
+and browser → C++ for envelopes, a key record and epoch records; the browser
+part twice, with WebCrypto and with noble. The cross test signs a rotation and
+an off statement on each side and verifies them on the other. It also derives
+each side's tenant keys from the other side's user key.
 
 **Before activation** (stage 2 and later; nothing uses the core until these
 are done):

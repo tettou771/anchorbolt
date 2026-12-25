@@ -106,7 +106,9 @@ try {
 
   // An array is HPKE vectors; the two other files say what they are.
   const files = VECTORS.map((f) => {
-    const text = fs.readFileSync(f, 'utf8'), j = JSON.parse(text);
+    // Preserve the holder's i64/u64 endpoints before JS rounds JSON numbers.
+    const text = fs.readFileSync(f, 'utf8').replace(/("(?:nowMs|holderGeneration|maxGenerationStep)"\s*:\s*)(-?\d+)/g, '$1"$2"');
+    const j = JSON.parse(text);
     return { name: path.basename(f), text, run: Array.isArray(j) ? 'runVectors' : j.kat ? 'runKat' : 'runSuiteVectors' };
   });
   // Signatures that hold only with the cofactor: C++ accepts them, and this is
@@ -137,14 +139,18 @@ try {
     report(`js ${mode} local`, await ev('T.localTests()'));
     report(`js ${mode} envelopes`, await ev('T.envelopeTests()'));
     report(`js ${mode} statements`, await ev('T.statementTests()'));
+    report(`js ${mode} off`, await ev('T.offTests()'));
     report(`js ${mode} counters`, await ev('T.counterTests()'));
 
     // 3. C++ seals to the browser's tenant; the browser opens.
     runCpp(['cross-seal', w + '/tenant.json', w + '/cpp-out.json', w + '/cpp-state.json']);
     const cppOut = fs.readFileSync(w + '/cpp-out.json', 'utf8');
-    report(`cpp -> js ${mode}`, await ev(`T.openCpp(${cppOut})`));
+    const fromCpp = await ev(`T.openCpp(${cppOut})`);
+    report(`cpp -> js ${mode}`, fromCpp);
+    // Shown in the smoke output: C++ signed, the browser verified.
+    console.log(`cpp -> js ${mode}: C++-signed rotation and off ${fromCpp.statementsOk ? 'verified' : 'NOT verified'} by the browser`);
 
-    // 4. The browser seals (and signs a rotation); C++ opens.
+    // 4. The browser seals and signs rotation/off statements; C++ opens and verifies.
     const js = await ev(`T.sealForCpp(${cppOut})`);
     report(`js ${mode} seal`, js);
     fs.writeFileSync(w + '/js-out.json', JSON.stringify(js.jsOut));

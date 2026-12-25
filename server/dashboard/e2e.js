@@ -40,7 +40,7 @@
     if (e instanceof Unsupported || (e && e.name === 'NotSupportedError')) throw e;
   };
 
-  const AAD_VERSION = 2, RECORD_AAD_VERSION = 2, ENVELOPE_VERSION = 2, RECORD_HEADER_VERSION = 2, ROTATION_VERSION = 1;
+  const AAD_VERSION = 2, RECORD_AAD_VERSION = 2, ENVELOPE_VERSION = 2, RECORD_HEADER_VERSION = 2, ROTATION_VERSION = 1, OFF_VERSION = 1;
   const KEM_ID = 0x647a, KDF_ID = 0x0001;
   // The last arc of the composite's OID, 1.3.6.1.5.5.7.6.39 (RFC 10073 6).
   const SIG_ID = 0x0027;
@@ -50,6 +50,7 @@
   const MLKEM_PK = 1184, MLKEM_CT = 1088, MLDSA_PK = 1312, MLDSA_SIG = 2420;
   const KEM_PK = MLKEM_PK + 32, KEM_ENC = MLKEM_CT + 32, SIG_PK = MLDSA_PK + 32, SIG_LEN = MLDSA_SIG + 64;
   const Nh = 32, Nn = 12, Nt = 16;
+  const OFF_MODE_KEEP_KEY = 0, OFF_MAX_LIFETIME_MS = 2592000000n, OFF_MAX_AHEAD_MS = 86400000n;
   const KEY_ID_LEN = 16, PAIRING_HASH_BYTES = 20;
 
   const KIND = { log: 1, thumb: 2, screenshot: 3, heartbeat: 4, health: 5, event: 6, meta: 7, live: 8, key: 10 };
@@ -486,7 +487,24 @@
   }
   // handle -> {native: CryptoKey} or {mldsa: Uint8Array(2560)}, and {ed: CryptoKey}
   const sigKeys = new WeakMap();
+  // A user-key signing handle only signs statements this file assembles from their parts.
+  const statementKeys = new WeakSet();
   const NO_CTX = new Uint8Array(0);
+  async function signWithKey(key, msg, ctx = NO_CTX) {
+    const k = sigKeys.get(key);
+    if (!k) throw new Error('E2E: not a signature private key');
+    const m = await compositeMessage(msg, ctx);
+    let sM;
+    if (k.native) {
+      sM = new Uint8Array(await subtle.sign(NATIVE_SIG, k.native, m));
+    } else {
+      const rnd = random(32);   // hedged signing
+      try {
+        sM = nobleLib().ml_dsa44.sign(m, k.mldsa, { context: COMPOSITE_LABEL, extraEntropy: rnd });
+      } finally { wipe(rnd); }
+    }
+    return concat(sM, await ed25519.sign(k.ed, m));
+  }
   const sig = {
     // Throws unless pk is a public key to trust signatures of: its Ed25519
     // half has y below p and is no point of small order. The ML-DSA half has
@@ -541,21 +559,17 @@
         throw err;
       }
     },
+    // Wipe the expanded key, if any, and forget the handle.
+    release(key) {
+      const k = sigKeys.get(key);
+      if (k) wipe(k.mldsa);
+      sigKeys.delete(key);
+      statementKeys.delete(key);
+    },
     // ctx is empty in every AnchorBolt format; the test vectors use it.
     async sign(key, msg, ctx = NO_CTX) {
-      const k = sigKeys.get(key);
-      if (!k) throw new Error('E2E: not a signature private key');
-      const m = await compositeMessage(msg, ctx);
-      let sM;
-      if (k.native) {
-        sM = new Uint8Array(await subtle.sign(NATIVE_SIG, k.native, m));
-      } else {
-        const rnd = random(32);   // hedged signing
-        try {
-          sM = nobleLib().ml_dsa44.sign(m, k.mldsa, { context: COMPOSITE_LABEL, extraEntropy: rnd });
-        } finally { wipe(rnd); }
-      }
-      return concat(sM, await ed25519.sign(k.ed, m));
+      if (statementKeys.has(key)) throw new Error('E2E: this key signs statements only');
+      return signWithKey(key, msg, ctx);
     },
     // Both halves must verify.
     async verify(pk, msg, s, ctx = NO_CTX) {
@@ -790,7 +804,7 @@
   // --- user key ---
 
   async function publicFromSeeds(seeds, tenantId) {
-    let pkK, pkM;
+    let pkK;
     if (await native('kem') && typeof subtle.getPublicKey === 'function') {
       const key = await subtle.importKey('raw-seed', seeds.kem, NATIVE_KEM, false, ['decapsulateBits']);
       const pub = await subtle.getPublicKey(key, ['encapsulateBits']);
@@ -799,6 +813,10 @@
       const expanded = await kem.expand(seeds.kem);
       try { pkK = expanded.publicKey; } finally { wipe(expanded.mlkem); }
     }
+    return { tenantId, kem: pkK, sig: await signaturePublicFromSeeds(seeds) };
+  }
+  async function signaturePublicFromSeeds(seeds) {
+    let pkM;
     if (await native('sig') && typeof subtle.getPublicKey === 'function') {
       const key = await subtle.importKey('raw-seed', seeds.mldsa, { name: 'ML-DSA-44' }, false, ['sign']);
       const pub = await subtle.getPublicKey(key, ['verify']);
@@ -820,7 +838,7 @@
       delete jwk.d;
       pkEd = unb64u(jwk.x);
     }
-    return { tenantId, kem: pkK, sig: concat(pkM, pkEd) };
+    return concat(pkM, pkEd);
   }
   async function userKeyCheck(s) {
     const input = concat(utf8(userKey.CHECK_TAG), s);
@@ -854,6 +872,16 @@
       try {
         const pub = await publicFromSeeds(seeds, tenantId);
         return { ...pub, kemKey: await kem.importSeed(seeds.kem, pub.kem) };
+      } finally { wipe(seeds.kem, seeds.mldsa, seeds.ed); }
+    },
+    // The caller releases the handle with sig.release(sigKey) right after signing.
+    async signingKey(s, tenantId) {
+      const seeds = await userKey.seeds(s, tenantId);
+      try {
+        const publicKey = await signaturePublicFromSeeds(seeds);
+        const sigKey = await sig.importSeeds(seeds.mldsa, seeds.ed, publicKey);
+        statementKeys.add(sigKey);
+        return { tenantId, sig: publicKey, sigKey };
       } finally { wipe(seeds.kem, seeds.mldsa, seeds.ed); }
     },
     // JS strings cannot be wiped, including the text and its normalized form.
@@ -987,28 +1015,86 @@
     if (r.tenantId !== from.tenantId || from.tenantId !== signingKey.tenantId || !equal(from.sig, signingKey.sig))
       throw new Error('E2E: another tenant\'s signing key');
     r = { ...r, fromHash: await tenantKeyHash(from) };
-    const s = await sig.sign(signingKey.sigKey, rotationSigInput(r));
+    const s = await signWithKey(signingKey.sigKey, rotationSigInput(r));
     return concat(encodeRotationBody(r), s);
   }
-  // Accept only a statement for this tenant that rotates from exactly
-  // `current` (not from an earlier key with the same signing key), is signed
-  // by its signing key, has a generation above currentGeneration (0 for a
-  // holder that does not know it) and usable new keys. Returns it, or
-  // null.
-  async function verifyRotation(bytes, current, currentGeneration) {
-    const cur = BigInt(currentGeneration);
+  // The holder supplies generation, maxGenerationStep, seenKeys (default []),
+  // and nowMs. Returns the statement or null; unsupported crypto still throws.
+  async function verifyRotation(bytes, current, holder) {
+    if (!(bytes instanceof Uint8Array)) return null;
+    bytes = bytes.slice();
     let r;
     try { r = decodeRotation(bytes); } catch { return null; }
-    const signed = receivedSigInput(ROTATE_TAG, bytes);
-    if (r.ver !== ROTATION_VERSION || r.sigId !== SIG_ID || r.tenantId !== current.tenantId || r.generation <= cur) return null;
+    const cur = BigInt(holder.generation);
+    if (r.ver !== ROTATION_VERSION || r.sigId !== SIG_ID || r.tenantId !== current.tenantId ||
+        r.generation <= cur || r.generation - cur > BigInt(holder.maxGenerationStep)) return null;
     if (!equal(r.fromHash, await tenantKeyHash(current))) return null;
-    if (!await sig.verify(current.sig, signed, r.sig)) return null;
+    if (!await sig.verify(current.sig, receivedSigInput(ROTATE_TAG, bytes), r.sig)) return null;
     if (!await usableKeys(r.newKem, r.newSig)) return null;
+    if (equal(r.newKem, current.kem) && equal(r.newSig, current.sig)) return null;
+    const next = await tenantKeyHash({ tenantId: r.tenantId, kem: r.newKem, sig: r.newSig });
+    for (const seen of holder.seenKeys || []) if (equal(next, seen)) return null;
     return r;
+  }
+
+  // --- off statement ---
+
+  const OFF_TAG = utf8('anchorbolt/e2e-off/v1');
+  const encodeOffBody = (o) => {
+    need(o.fromHash, 32, 'a tenant key hash');
+    return concat(u8(o.ver ?? OFF_VERSION), beN(o.sigId ?? SIG_ID, 2), name16(o.tenantId), o.fromHash,
+      beN(o.generation, 8), u8(o.mode ?? OFF_MODE_KEEP_KEY), i64(o.timeMs), i64(o.expiresMs));
+  };
+  const encodeOff = (o) => {
+    need(o.sig, SIG_LEN, 'a signature');
+    return concat(encodeOffBody(o), o.sig);
+  };
+  const offSigInput = (o) => concat(OFF_TAG, encodeOffBody(o));
+  function decodeOff(b) {
+    const rd = new Reader(b);
+    const o = { ver: Number(rd.be(1)), sigId: Number(rd.be(2)) };
+    o.tenantId = td.decode(rd.str16());
+    o.fromHash = rd.bytes(32);
+    o.generation = rd.be(8);
+    o.mode = Number(rd.be(1));
+    o.timeMs = BigInt.asIntN(64, rd.be(8));
+    o.expiresMs = BigInt.asIntN(64, rd.be(8));
+    o.sig = rd.bytes(SIG_LEN);
+    rd.done();
+    return o;
+  }
+  const offLifetimeValid = (o) => BigInt(o.mode ?? OFF_MODE_KEEP_KEY) === BigInt(OFF_MODE_KEEP_KEY) &&
+    BigInt(o.timeMs) > 0n && BigInt(o.expiresMs) > BigInt(o.timeMs) &&
+    BigInt(o.expiresMs) - BigInt(o.timeMs) <= OFF_MAX_LIFETIME_MS;
+
+  async function signOff(o, from, signingKey) {
+    if (BigInt(o.generation) < 1n || !offLifetimeValid(o)) throw new Error('E2E: invalid off generation or lifetime');
+    if (o.tenantId !== from.tenantId || from.tenantId !== signingKey.tenantId || !equal(from.sig, signingKey.sig))
+      throw new Error('E2E: another tenant\'s signing key');
+    o = { ...o, fromHash: await tenantKeyHash(from) };
+    return encodeOff({ ...o, sig: await signWithKey(signingKey.sigKey, offSigInput(o)) });
+  }
+  async function verifyOff(bytes, current, holder) {
+    if (!(bytes instanceof Uint8Array)) return null;
+    bytes = bytes.slice();
+    let o;
+    try { o = decodeOff(bytes); } catch { return null; }
+    const cur = BigInt(holder.generation);
+    if (o.ver !== OFF_VERSION || o.sigId !== SIG_ID || o.tenantId !== current.tenantId ||
+        o.generation <= cur || o.generation - cur > BigInt(holder.maxGenerationStep)) return null;
+    if (!equal(o.fromHash, await tenantKeyHash(current))) return null;
+    if (!offLifetimeValid(o)) return null;
+    const now = BigInt(holder.nowMs);
+    // BigInt keeps both differences exact, even across the two i64 ends.
+    if (o.timeMs > now && o.timeMs - now > OFF_MAX_AHEAD_MS) return null;
+    if (now >= o.expiresMs) return null;
+    if (!await sig.verify(current.sig, receivedSigInput(OFF_TAG, bytes), o.sig)) return null;
+    return o;
   }
 
   const api = {
     AAD_VERSION, RECORD_AAD_VERSION, ENVELOPE_VERSION, RECORD_HEADER_VERSION, ROTATION_VERSION,
+    OFF_VERSION, OFF_TAG: OFF_TAG.slice(), OFF_MODE_KEEP_KEY, OFF_MAX_LIFETIME_MS, OFF_MAX_AHEAD_MS,
     KIND, KIND_NAME, EXPORT, KEM_ID, SIG_ID, AEAD_AES128GCM, AEAD_AES256GCM,
     // bytes and encodings
     concat, utf8, equal, wipe, b64u, unb64u, base32, hex, sha256,
@@ -1023,9 +1109,10 @@
     tenantKeyHash, keyId, pairingCode,
     recordAad, recordNonce, recordSeal, recordOpen, importRecordKey, RecordSealer, RecordOpener,
     signRotation, verifyRotation, decodeRotation, rotationSigInput,
+    encodeOff, decodeOff, offSigInput, signOff, verifyOff,
   };
   for (const v of Object.values(api)) {
-    if (v && typeof v === 'object') Object.freeze(v);
+    if (v && typeof v === 'object' && !ArrayBuffer.isView(v)) Object.freeze(v);
   }
   global.E2E = Object.freeze(api);
 })(globalThis);

@@ -136,6 +136,12 @@ constexpr uint8_t kRecordAadVersion = 2;    // the AAD of recordAad()
 constexpr uint8_t kEnvelopeVersion = 2;     // the unsigned envelope
 constexpr uint8_t kRecordHeaderVersion = 2; // the record header of an epoch record
 constexpr uint8_t kRotationVersion = 1;     // the rotation statement
+constexpr uint8_t kOffVersion = 1;          // the off statement
+constexpr char kOffTag[] = "anchorbolt/e2e-off/v1";
+constexpr char kRotateTag[] = "anchorbolt/rotate/v1";
+constexpr uint8_t kOffModeKeepKey = 0;       // stop encrypting, keep the pinned key
+constexpr int64_t kOffMaxLifetimeMs = 30LL * 24 * 60 * 60 * 1000;
+constexpr int64_t kOffMaxAheadMs = 24LL * 60 * 60 * 1000;
 constexpr uint16_t kKemMlkem768X25519 = 0x647a;
 constexpr uint16_t kSigMldsa44Ed25519 = 0x0027;
 constexpr uint16_t kKdfHkdfSha256 = 0x0001;
@@ -345,6 +351,9 @@ std::optional<UserKeySeeds> userKeySeeds(const Secret32& s, const std::string& t
 std::optional<TenantPublic> userKeyPublic(const Secret32& s, const std::string& tenantId);
 // The KEM seed with the public keys; the signature seeds are not kept.
 std::optional<TenantSecret> userKeySecret(const Secret32& s, const std::string& tenantId);
+// The tenant signing key derived from the user key (mldsaSeed, edSeed of userKeySeeds).
+// Make it only to sign, and let it go out of scope right after: SigPair's seeds wipe themselves.
+std::optional<TenantSigningKey> signingKeyFromUserKey(const Secret32& s, const std::string& tenantId);
 std::string userKeyText(const Secret32& s);                                 // empty on failure
 // Ignores upper/lower case and every '-' and ' '. Refuses another prefix (also
 // "abk2"), another length, a character outside the alphabet, non-zero bits in
@@ -490,12 +499,54 @@ Bytes rotationSigInput(const Rotation& r);
 // encoded statement, or empty when the two do not belong together, the
 // generation is 0 or the new keys are the ones being replaced.
 Bytes signRotation(Rotation r, const TenantPublic& from, const TenantSigningKey& key);
-// Accept only a statement for this tenant that rotates from exactly
-// `current`, is signed by its signing key, has a generation above
-// currentGeneration (0 for a holder that does not know it) and new keys that
-// pass kemPublicValid() and sigPublicValid().
-std::optional<Rotation> verifyRotation(const Bytes& stmt, const TenantPublic& current,
-                                       uint64_t currentGeneration);
+
+// Off statement (2546 + tenant id length bytes, big-endian):
+//   u8 ver(1) | u16 sig_id | str16 tenant_id | 32 from_hash | u64 generation
+//   | u8 mode(0) | i64 time_ms | i64 expires_ms | sig
+// The signature covers kOffTag and every byte before sig.
+struct Off {
+    uint8_t ver = kOffVersion;
+    uint16_t sigId = kSigMldsa44Ed25519;
+    std::string tenantId;
+    Key32 fromHash{};
+    uint64_t generation = 0;
+    uint8_t mode = kOffModeKeepKey;
+    int64_t timeMs = 0, expiresMs = 0;
+    Signature sig{};
+};
+Bytes encodeOff(const Off& o);
+// Strict: exact length, valid name, no trailing bytes.
+std::optional<Off> decodeOff(const Bytes& b);
+Bytes offSigInput(const Off& o);
+// Returns the encoded statement, or empty when generation is 0, mode is not 0,
+// time_ms <= 0, expires_ms <= time_ms, expires_ms - time_ms > kOffMaxLifetimeMs,
+// or the three tenant ids / the signing key do not belong together (as signRotation).
+// Sets from_hash from `from`.
+Bytes signOff(Off o, const TenantPublic& from, const TenantSigningKey& key);
+
+// What the holder of a pinned key knows when it checks a statement.
+struct Holder {
+    uint64_t generation = 0;          // the generation it holds; 0 when it does not know one
+    uint64_t maxGenerationStep = 0;   // largest accepted statement generation - generation; 0 accepts none
+    std::vector<Key32> seenKeys;      // tenantKeyHash() of every key it held before (and the current one)
+    int64_t nowMs = 0;                // its clock, Unix ms (off statements)
+};
+// Both verifiers require strict decoding, the format's version, sig_id 0x0027,
+// tenant_id == current.tenantId, generation > h.generation and
+// generation - h.generation <= h.maxGenerationStep, without overflow.
+// from_hash must equal tenantKeyHash(current), compared in constant time.
+// The signature must verify under current.sig over the tag and the received
+// bytes before the signature, never re-encoded bytes.
+// Rotation also requires new keys that pass kemPublicValid() / sigPublicValid(),
+// differ from the current keys, and whose full tenantKeyHash() is absent from
+// h.seenKeys (constant-time comparisons): a key appears at most once in a chain.
+std::optional<Rotation> verifyRotation(const Bytes& stmt, const TenantPublic& current, const Holder& h);
+// Off additionally requires, in order: mode == 0; time_ms > 0;
+// expires_ms > time_ms, then unsigned expires_ms - time_ms <= kOffMaxLifetimeMs
+// (exactly 30 days is accepted); when time_ms > h.nowMs, unsigned time_ms - h.nowMs
+// <= kOffMaxAheadMs (at most 24 hours ahead); and h.nowMs < expires_ms.
+// All arithmetic is overflow-free for int64_t inputs anywhere in their range.
+std::optional<Off> verifyOff(const Bytes& stmt, const TenantPublic& current, const Holder& h);
 
 // --- encodings ---
 
