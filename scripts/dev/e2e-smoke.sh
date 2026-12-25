@@ -10,19 +10,17 @@
 #                                X-Wing, the RFC 10073 composite
 #        e2e-vectors.json        our own, of the suite as a whole
 #      and RFC 8032 Ed25519, the low-order X25519 points, the layouts, and
-#      what must fail: changed and cut envelopes, one valid half of a
-#      signature, a swapped public key, an old certificate generation or
-#      another venue key at the same one, a rotation from an earlier key,
-#      the classical suite, wrong keys, another app's certificate, names that
-#      are not UTF-8, small-order and non-canonical Ed25519 points, a venue
-#      key file others can read. Records sealed and opened by several threads.
-#      Then several processes create one venue key file at once: all must
-#      print the same key id
+#      what must fail: changed HPKE messages and records, one valid half of a
+#      signature, a swapped public key, an old rotation generation or a
+#      rotation from an earlier key, the classical suite, wrong keys, changed
+#      metadata, names that are not UTF-8, small-order and non-canonical
+#      Ed25519 points. Records sealed and opened by several threads.
 #   b. the SHA-256 of server/dashboard/noble-pqc.js
-#   c. headless Chrome with server/dashboard/e2e.js: the same files, then C++
-#      seals and the browser opens, and the browser seals (and signs a venue
-#      cert and a rotation) and C++ opens. Twice: with the browser's own
-#      ML-KEM / ML-DSA (skipped when it has none) and with noble-pqc.js.
+#   c. headless Chrome with server/dashboard/e2e.js: the same files, then HPKE
+#      messages and records sealed and opened both ways between C++ and the
+#      browser, with a rotation statement signed on each side and verified
+#      on the other. Twice: with the browser's own ML-KEM / ML-DSA (skipped
+#      when it has none) and with noble-pqc.js.
 #      Also the browser's own versions of what must fail, overlapping calls,
 #      and what e2e.js leaves unwiped
 #   Part c is skipped (exit status unaffected) when no Chrome or no Node 22+
@@ -95,38 +93,12 @@ for B in "$BIN" "$SBIN"; do
         echo "FAIL: e2e-selftest ($(basename "$B"))"
         fail=1
     fi
-    # The selftest must not have made a venue key in the real state dir.
-    if [ -e "$(ab_state_base)/venue-key.json" ]; then
-        echo "FAIL: selftest ($(basename "$B")) wrote a venue key into the state dir"
-        fail=1
-    fi
     # e2e-selftest stays out of the help.
     if "$B" --help --verbose 2>&1 | grep -q e2e-selftest; then
         echo "FAIL: e2e-selftest is listed in the help of $(basename "$B")"
         fail=1
     fi
 done
-
-echo "== a. concurrent venue key creation (8 processes, 20 rounds)"
-same=0
-for i in $(seq 20); do
-    D=$T/race/$i
-    mkdir -p "$D"
-    pids=()
-    for n in 1 2 3 4 5 6 7 8; do
-        "$BIN" e2e-selftest venue-key "$D/venue-key.json" > "$D/out.$n" 2>&1 &
-        pids+=($!); ab_track_child "$!"
-    done
-    ok=1
-    for p in ${pids[@]+"${pids[@]}"}; do ab_wait_or_fail "$p" 180; wait "$p" || ok=0; done
-    "$BIN" e2e-selftest venue-key "$D/venue-key.json" > "$D/out.last" 2>&1 || ok=0
-    [ "$(cat "$D"/out.* | sort -u | ab_count)" -eq 1 ] || ok=0
-    # Only the key file is left, no temp file.
-    [ "$(ls -A "$D" | grep -vc '^out\.')" -eq 1 ] || ok=0
-    if [ $ok = 1 ]; then same=$((same + 1)); else cat "$D"/out.*; fi
-done
-echo "$same of 20 rounds: one key for all"
-[ $same = 20 ] || { echo "FAIL: concurrent venue key creation"; fail=1; }
 
 echo "== b. the vendored bundle"
 if command -v sha256sum >/dev/null 2>&1; then SHA=(sha256sum); else SHA=(shasum -a 256); fi   # macOS
