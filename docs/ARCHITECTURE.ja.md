@@ -408,7 +408,7 @@ KEM の公開鍵は ML-KEM-768（1184 byte）と X25519（32）、署名の公�
 
 suite は 1 つだけで、交渉はしません。署名と hash の対象には必ず suite の番号が入り、受け手は、固定した鍵の suite だけを受け取ります。message に書かれた番号では選びません。X25519 だけ、Ed25519 だけの鍵は decode できません。番号は kem_id `0x647a`、kdf_id `0x0001`、aead_id `0x0002`（どれも HPKE の registry）、sig_id `0x0027`（AnchorBolt だけの番号。OID 1.3.6.1.5.5.7.6.39 の最後の 39）。
 
-整数は big-endian。`str16` は u16 の長さとその byte 列です。欄に収まらない数は、切り詰めずに error にします。`tenant_id` と `app_id` は正しい UTF-8 だけです（overlong、surrogate、U+10FFFF より上は無し）。それ以外の名前は、書く時も読む時も、両側で断ります。名前は byte 列で比べ、正規化はしません。先頭の U+FEFF（BOM）も名前の一部です。rotation statement の署名は、届いた byte 列そのものに対して確かめます。`keys` は公開鍵の組で、`u16 kem_id | 1216 KEM の pk | u16 sig_id | 1344 署名の pk`（2564 byte）です。
+整数は big-endian。`str16` は u16 の長さとその byte 列です。byte format（AAD、record AAD、rotation statement）はそれぞれ専用の version 番号を持ち、format 間で共有も再利用もしません。欄に収まらない数は、切り詰めずに error にします。`tenant_id` と `app_id` は正しい UTF-8 だけです（overlong、surrogate、U+10FFFF より上は無し）。それ以外の名前は、書く時も読む時も、両側で断ります。名前は byte 列で比べ、正規化はしません。先頭の U+FEFF（BOM）も名前の一部です。rotation statement の署名は、届いた byte 列そのものに対して確かめます。`keys` は公開鍵の組で、`u16 kem_id | 1216 KEM の pk | u16 sig_id | 1344 署名の pk`（2564 byte）です。
 
 **AAD**（送らず、両側が平文の metadata から作り直す）：`u8 ver(1) | str16 tenant_id | str16 app_id | u8 kind | u64 seq | i64 time_ms | str16 key_id`。kind は 1 log、2 thumb、3 screenshot、4 heartbeat、5 health、6 event、7 meta（app の名前、Description）、8 live（stream の frame）。9 は予約で、どの format でも使ったことがなく、どこでも断ります。HPKE の `info` は `"anchorbolt/e2e/v1/" + kind の名前`。
 
@@ -418,11 +418,13 @@ envelope format の version 1 は、削除済みの以前の署名付きの形�
 
 **tenant の鍵の hash**：`SHA-256("anchorbolt/tenant-key/v1" | str16 tenant_id | keys)`。4 つの公開鍵の全部にかかります。`key_id` は頭の 16 byte。pairing の command に入れる code は、頭の 20 byte の base32（RFC 4648、padding 無し）で 32 文字、160 bit。
 
+**User key**：32 byte の乱数からなる秘密 `s` 1 つから tenant の鍵を作ります。HKDF-SHA256 の入力を `s`、salt を `"anchorbolt/user-key/v1" | str16 tenant_id` とし、info `kem`、`mldsa`、`ed25519`（各 `L = 32`）から順に `kemSeed`、`mldsaSeed`、`edSeed` を導きます。KEM の鍵は `kemSeed`、署名の鍵は残り 2 つの seed から作ります。salt に tenant id が入るので、同じ `s` でも tenant が違えば無関係な鍵になります。文字列は、`s` に `SHA-256("anchorbolt/user-key/v1/check" | s)` の頭の 4 byte を続けた物の base32（RFC 4648、padding 無し）に `abk1-` を付けます。58 文字を 4 文字ずつ `-` で区切り、prefix と `-` を含めて 77 文字です。読み手は大文字・小文字を区別せず、`-` と空白を無視し、check の不一致、別の prefix、違う長さ、alphabet 外の文字、0 でない padding bit を断ります。check は入力ミスの検出だけで、password ではなく、`s` を保護しません。
+
 **rotation statement**（tenant の新しい鍵。今の tenant の署名の鍵で署名）：`u8 ver | u16 sig_id | str16 tenant_id | 32 from_hash | u64 generation | keys | i64 time_ms | 2484 sig`。署名は `"anchorbolt/rotate/v1" | sig より前の全 byte` にかけます。`from_hash` は、置き換えられる側の tenant の鍵の hash（32 byte 全部）です。venue と browser は、自分の tenant の物で、`from_hash` の鍵をちょうど今持っていて、今の generation より大きい時だけ受け取ります。だから、署名の鍵をそのままにして復号の鍵だけを替えられます。K3 を持つ受け手に古い K1 → K2 の statement を見せても、受け手が自分の generation を知らない時（0）でさえ、K2 には戻りません。そのために、rotation では必ず新しい鍵を作り、前の鍵には戻しません（`signRotation` は、置き換える鍵と同じ鍵と、generation 0 を断る。もっと前の鍵かどうかは分からない）。また、**1 つの鍵から出す rotation statement は 1 つだけ**にする必要があります。K1 → K2 と K1 → K2' の両方があると、K1 を持つ受け手はどちらも受け取るので、serve が選べてしまい、K2' に進んだ受け手は K2 → K3 をたどれません。2 人の admin が同時に rotation すると起きます（下の「有効にする前にやる事」）。
 
 **後始末**：秘密は使い終わったら消し（`mbedtls_platform_zeroize`、`crypto_wipe`、JS では 0 で埋める。操作が失敗した時も）、ID や code は定数時間で比べます。鍵と、encapsulate と署名ごとの乱数は、`psa_generate_random`（OS の entropy）で作ります。PSA Crypto の初期化に失敗したら、どの操作も失敗します（鍵を作らず、暗号化も復号もしない）。
 
-**browser では**、従来の暗号の側はいつも WebCrypto です。post-quantum の側は、browser にあれば WebCrypto（`MLKEM768-X25519` と `ML-DSA-44`。実際に使ってみて判定する。Chrome と Edge は 155 以降）、無ければ `server/dashboard/noble-pqc.js`（Safari 27、Firefox 162）を使います。作る byte は同じですが、次の違いがあります：
+**browser では**、従来の暗号の側はいつも WebCrypto です。post-quantum の側は、browser にあれば WebCrypto（`MLKEM768-X25519` と `ML-DSA-44`。実際に使ってみて判定する。Chrome と Edge は 155 以降）、無ければ `server/dashboard/noble-pqc.js`（Safari 27、Firefox 162）を使います。`s` からの公開鍵の導出も、post-quantum のアルゴリズムと `getPublicKey` があれば WebCrypto、無ければ `noble-pqc.js` を使い、同じ byte になることを vector で確かめます。次の違いがあります：
 
 - WebCrypto では、秘密鍵は全部 non-extractable の `CryptoKey` です。noble では、ML-KEM と ML-DSA の側の展開した鍵が、handle がある間ずっと JS の memory に残ります。non-extractable なのは X25519 と Ed25519 の側だけです。seed は、展開か import をしたらすぐ消します。
 - noble は第三者の監査を受けておらず、処理時間が一定である保証もありません。
@@ -446,11 +448,11 @@ mlkem-native と mldsa-native は、upstream の C の source をそのまま、
 
 Linux では、process に system の `libmbedcrypto.so`（Mbed TLS 2.28、ffmpeg と librist 経由）と `libsodium` も読み込まれ、同じ `psa_*`、`crypto_*` の名前を持っています。暗号の library は `-fvisibility=hidden` で build し、binary は `--exclude-libs,ALL` で link するので、そういう symbol は 1 つも export されません。TrussC の `tcxTls`（Mbed TLS の全部）を同じ binary に入れないでください。PSA の core が 2 つになり、`psa_*` が二重に定義されます。
 
-**試験**：`anchorbolt e2e-selftest`（help には出さない）に、`scripts/dev/e2e/` の file を `--vectors` で渡します。公式の vector は RFC 9180、KEM 0x647a（draft-ietf-hpke-pq）、ML-KEM-768 と ML-DSA-44（ACVP、Wycheproof）、X-Wing、RFC 10073。suite 全体の物は公式に無いので、自前の `e2e-vectors.json` を C++ と browser の両方で確かめます。
+**試験**：`anchorbolt e2e-selftest`（help には出さない）に、`scripts/dev/e2e/` の file を `--vectors` で渡します。公式の vector は RFC 9180、KEM 0x647a（draft-ietf-hpke-pq）、ML-KEM-768 と ML-DSA-44（ACVP、Wycheproof）、X-Wing、RFC 10073。suite 全体の物は公式に無いので、自前の `e2e-vectors.json` を C++ と browser の両方で確かめます。`userKey` の項目は導出と、受け取る文字列・断る文字列を含みます。file 無しの試験では RFC 5869 の HKDF vector も確かめます。
 
 file を渡さない時は、RFC 8032 の Ed25519、byte の配置、kind 1〜8 の HPKE message、Export した鍵と record を確かめます。tenant の鍵の hash と pairing code に 4 つの公開鍵が全部入ること、両側が同じ鍵を Export すること、`chunk-key` と `live-key` で違う鍵になることも確かめます。失敗する場合の試験には、HPKE の enc、暗号文、metadata、info の変更、違う tenant の鍵、record の header と counter の変更、同じ record の再送、片側だけが正しい署名、従来の暗号だけの suite、low-order の点、形の正しくない鍵、kind 9、small-order と non-canonical の Ed25519 の点、UTF-8 でない名前、署名済みの rotation statement に差し込んだ BOM があります。rotation では、変更した statement と途中で切った statement、違う鍵での署名、今以下の generation、後の鍵を持つ受け手に見せた古い rotation、`from_hash` の各 byte の変更を確かめます。cofactor 付きの式でだけ通る Ed25519 の署名も残しています（C++ は受け取る。上の制限）。thread で同時に record を暗号化、復号する試験もあります。browser でも同じ範囲を確かめ、`Promise.all` で呼び出しを重ねる試験、`e2e.js` が消し残した配列を数える試験（WebCrypto の呼び出しを 1 つずつ失敗させる場合も）、`noble-pqc.js` が無い時の試験をします。
 
-`e2e-selftest --bench` は、操作ごとの時間を出します。手元で実行した時は、1 KiB の HPKE の暗号化が 0.151 ms、復号が 0.177 ms でした。`scripts/dev/e2e-smoke.sh <binary>` は、selftest と vector を両方の binary で動かし、同じ vector を headless Chrome でも動かします。その後、HPKE message、Export した鍵、record、rotation statement を C++ → browser と browser → C++ の両方向で確かめます。browser の部分は WebCrypto と noble で 1 回ずつ動かします。
+`e2e-selftest --bench` は、操作ごとの時間を出します。手元で実行した時は、1 KiB の HPKE の暗号化が 0.151 ms、復号が 0.177 ms でした。`scripts/dev/e2e-smoke.sh <binary>` は、selftest と vector を両方の binary で動かし、同じ vector を headless Chrome でも動かします。その後、HPKE message、Export した鍵、record、rotation statement を C++ → browser と browser → C++ の両方向で確かめます。この cross test では、互いに相手の user key から相手の tenant の鍵も導きます。browser の部分は WebCrypto と noble で 1 回ずつ動かします。
 
 **有効にする前にやる事**（段 2 以降。これが済むまで、この土台は使いません）：
 
