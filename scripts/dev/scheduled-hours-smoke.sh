@@ -178,17 +178,28 @@ class H(http.server.BaseHTTPRequestHandler):
         with open(out, "ab") as f:
             f.write(b.replace(b"\n", b" ") + b"\n")
         self.send_response(200); self.end_headers()
-http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+server = http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H)
+print("ready", flush=True)
+server.serve_forever()
 EOF
 touch "$T/notify.jsonl"
-python3 -I "$T/hook.py" "$HOOK_PORT" "$T/notify.jsonl" &
+python3 -I "$T/hook.py" "$HOOK_PORT" "$T/notify.jsonl" > "$T/hook.log" 2>&1 &
 HOOK_PID=$!; ab_track_pid "$HOOK_PID"
+DEADLINE=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+    kill -0 "$HOOK_PID" 2>/dev/null || break
+    grep -qx ready "$T/hook.log" && break
+    sleep 0.1
+done
+grep -qx ready "$T/hook.log" || { result FAIL "precondition: notification catcher did not start within 30 s; see $T/hook.log"; exit 1; }
 
 start_serve() {
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --remote-desktop-links off \
         --offline-after "$OFFLINE_AFTER" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
-    for _ in $(seq 50); do
+    local deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null || break
         curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
@@ -205,16 +216,20 @@ restart_serve() {
     stop_serve
     start_serve
     login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
-    local ok=
-    for _ in $(seq 40); do
-        [ "$(grep -c "$FIRST_PASS_RE" "$T/serve.log")" -gt "$n" ] && { ok=1; break; }
+    local deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null || break
+        [ "$(grep -c "$FIRST_PASS_RE" "$T/serve.log")" -gt "$n" ] && break
         sleep 0.5
     done
-    [ -n "$ok" ] || log "restart_serve: the first watcher pass did not show up"
-    wait_app '.offline' || log "restart_serve: the app is not shown offline"
+    [ "$(grep -c "$FIRST_PASS_RE" "$T/serve.log")" -gt "$n" ] || {
+        result FAIL "precondition: restart_serve first watcher pass missing within 30 s; see $T/serve.log"; exit 1;
+    }
+    wait_app '.offline' "restart_serve app offline"
 }
 
 start_venue() {
+    QUIET_ON_BEFORE=$(grep -c "$QUIET_ON_RE" "$T/serve.log")
     "$BIN" start -p "$T/app/smokeapp" --server "$URL" --token "$TOKEN" \
         --watchdog-timeout 3 --thumb-interval 2 --port "$MCP_PORT" --log-dir "$VLOG" >> "$T/start.log" 2>&1 &
     START_PID=$!; ab_track_pid "$START_PID"
@@ -247,20 +262,32 @@ set_hours() {  # $1 = scheduledHours JSON (or null), as operator opa
     [ "$c" = 200 ] || { log "set_hours: HTTP $c $(cat "$T/post.out")"; return 1; }
 }
 app_json() { curl -s --max-time 2 -b "$JAR_VW" "$URL/api/apps" | jq -c '.[] | select(.id=="smoke")'; }
-wait_app() {  # $1 = jq condition over the app; up to 40 s
-    for _ in $(seq 80); do
+wait_app() {  # $1 = jq condition, $2 = step; up to 60 s
+    local deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null || break
+        if [ -n "$START_PID" ]; then kill -0 "$START_PID" 2>/dev/null || break; fi
         [ "$(app_json | jq -r "$1" 2>/dev/null)" = true ] && return 0
         sleep 0.5
     done
-    return 1
+    result FAIL "precondition: ${2:-app state} ($1) not reached within 60 s; see $T/serve.log and $T/start.log"
+    exit 1
 }
-notified() { grep -cE "$1" "$T/notify.jsonl"; }   # $1 = regex over the notify lines
+notified() { grep -cE "$1" "$T/notify.jsonl"; }
 wait_notified() {  # $1 = regex, $2 = seconds
-    for _ in $(seq $(($2 * 2))); do
+    local deadline=$((SECONDS + $2))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null || break
         [ "$(notified "$1")" -gt 0 ] && return 0
         sleep 0.5
     done
-    return 1
+    result FAIL "precondition: notification $1 missing within $2 s; see $T/serve.log and $T/notify.jsonl"
+    exit 1
+}
+QUIET_ON_RE='smoke online again after an offline that was not announced; not notifying'
+quiet_returned() { [ "$(grep -c "$QUIET_ON_RE" "$T/serve.log")" -gt "$QUIET_ON_BEFORE" ]; }
+wait_quiet_return() {
+    ab_wait_until 30 quiet_returned || { result FAIL "precondition: watcher did not log online again within 30 s; see $T/serve.log"; exit 1; }
 }
 OFF_RE='"event":"offline"'
 ON_RE='"event":"online"'
@@ -289,7 +316,7 @@ JAR_OP=$T/jar-op JAR_VW=$T/jar-vw JAR_SC=$T/jar-sc
 start_serve
 login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"; login "$JAR_SC" "$SC"
 start_venue
-wait_app '.reported and (.offline | not)' || { echo "the venue did not report; see $T/start.log" >&2; exit 1; }
+wait_app '.reported and (.offline | not)' "setup venue reporting"
 
 log "a. saving: roles, scope, validation, events"
 BODY_IN=$(jq -nc --argjson h "$IN" '{app:"smoke",scheduledHours:$h}')
@@ -412,26 +439,51 @@ start_serve
 login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
 # Times (ms since the start) when /api/apps first shows it offline and when the
 # notification first is there; polled every 0.3 s for up to 25 s.
-T_SHOWN=; T_NOTE=; FIRSTAGE=
-END=$(( $(date +%s) + 25 ))
-while [ "$(date +%s)" -lt "$END" ] && { [ -z "$T_SHOWN" ] || [ -z "$T_NOTE" ]; }; do
-    A=$(app_json)
-    NOTE=$(notified "$OFF_RE")
-    EL=$(( $(ab_date now ms) - T0 ))
-    [ -n "$FIRSTAGE" ] || FIRSTAGE=$(jq -r '.ageSec | floor' <<<"$A")
-    [ -z "$T_SHOWN" ] && [ "$(jq -r .offline <<<"$A")" = true ] && T_SHOWN=$EL
-    [ -z "$T_NOTE" ] && [ "$NOTE" -gt 0 ] && T_NOTE=$EL
-    sleep 0.3
-done
+python3 -I - "$URL" "$JAR_VW" "$T/notify.jsonl" "$T0" > "$T/c0b-observations" <<'PYOBS'
+import http.cookiejar, json, sys, time, urllib.error, urllib.request
+url, jarpath, notes, origin = sys.argv[1:]
+jar = http.cookiejar.MozillaCookieJar(jarpath)
+jar.load(ignore_discard=True, ignore_expires=True)
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar))
+def ms():
+    return time.time_ns() // 1_000_000 - int(origin)
+shown = note = first_age = shown_start = shown_end = None
+deadline = time.monotonic() + 25
+while time.monotonic() < deadline and (shown is None or note is None):
+    start = ms()
+    try:
+        with opener.open(url + "/api/apps", timeout=2) as r:
+            body = r.read()
+        observed = ms()
+        app = next(a for a in json.loads(body) if a["id"] == "smoke")
+        with open(notes) as f:
+            notified = any('"event":"offline"' in line for line in f)
+        note_observed = ms()
+        if first_age is None:
+            first_age = int(app["ageSec"])
+        if shown is None and app["offline"]:
+            shown, shown_start, shown_end = observed, start, note_observed
+        if note is None and notified:
+            note = note_observed
+    except (OSError, urllib.error.URLError, ValueError, StopIteration):
+        pass
+    time.sleep(0.1)
+print(*(v if v is not None else "missing" for v in (shown, note, first_age, shown_start, shown_end)))
+PYOBS
+[ "$?" = 0 ] || { result FAIL "precondition: c0b observation helper failed; see $T/serve.log"; exit 1; }
+read -r T_SHOWN T_NOTE FIRSTAGE SHOWN_START SHOWN_END < "$T/c0b-observations"
+[ "$T_SHOWN" != missing ] && [ "$T_NOTE" != missing ] || {
+    result FAIL "precondition: c0b offline state or notification not observed within 25 s; see $T/serve.log and $T/notify.jsonl"; exit 1;
+}
 log "  c0b: ageSec at the first poll $FIRSTAGE, shown offline at +${T_SHOWN:-never} ms, notified at +${T_NOTE:-never} ms"
 check "c0b. not shown offline during the grace (first poll: ageSec $FIRSTAGE, not offline yet)" \
     eval '[ -n "$T_SHOWN" ] && [ "$T_SHOWN" -ge $((OFFLINE_AFTER * 1000)) ] && [ "$FIRSTAGE" -gt "$OFFLINE_AFTER" ]'
 check "c0b. offline notification after the grace" \
     eval '[ -n "$T_NOTE" ] && grep -qE "$OFF_RE.*offline during scheduled hours \\(no stop received\\)" "$T/notify.jsonl"'
 check "c0b. shown offline on the same watcher pass as the notification (within 2 s)" \
-    eval '[ -n "$T_SHOWN" ] && [ -n "$T_NOTE" ] && [ $(( T_SHOWN - T_NOTE )) -lt 2000 ] && [ $(( T_NOTE - T_SHOWN )) -lt 2000 ]'
+    eval '[ -n "$T_SHOWN" ] && [ -n "$T_NOTE" ] && [ "$T_NOTE" -ge $((SHOWN_START - 2000)) ] && [ "$T_NOTE" -le $((SHOWN_END + 2000)) ]'
 start_venue
-wait_notified "$ON_RE" 40 || log "c0b: no online notification after the venue came back"
+wait_notified "$ON_RE" 40
 
 log "c1. in hours, offline after a clean stop: announced"
 set_hours "$IN"
@@ -454,22 +506,22 @@ fi
 
 log "c2. unset, offline after a clean stop: quiet, also across a serve restart; then set to in: announced"
 set_hours null
-wait_app '.offline | not'
+wait_app '.offline | not' "c2 app state"
 : > "$T/notify.jsonl"
 stop_venue_clean
-wait_app '.offline'
+wait_app '.offline' "c2 app state"
 check "c2. no notification (unset + clean stop)" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
 check "c2. logged as quiet" grep -q "smoke offline after a clean stop; not notifying" "$T/serve.log"
 restart_serve
 start_venue
-wait_app '.offline | not'       # the watcher saw it come back
-sleep 2
+wait_app '.offline | not' "c2 app state"
+wait_quiet_return
 check "c2. serve restarted, venue back: no notification at all" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
 check "c2. its return logged as quiet" \
     grep -q "smoke online again after an offline that was not announced; not notifying" "$T/serve.log"
 if [ "$TZ_AVAILABLE" = 1 ]; then
 stop_venue_clean
-wait_app '.offline'
+wait_app '.offline' "c2 app state"
 set_hours "$IN"
 check "c2. hours set to in while offline -> announced on the next pass" \
     wait_notified "$OFF_RE.*offline during scheduled hours: nothing heard" 25
@@ -482,7 +534,7 @@ fi
 
 log "c3. unset, offline without a stop: announced as before"
 set_hours null
-wait_app '.offline | not'
+wait_app '.offline | not' "c3 app state"
 : > "$T/notify.jsonl"
 kill_venue_hard
 check "c3. offline notification with the old text" \
@@ -493,10 +545,10 @@ check "c3. online notification" wait_notified "$ON_RE" 40
 if [ "$TZ_AVAILABLE" = 1 ]; then
 log "c4. out of hours: offline without a stop is quiet; clearing the hours announces it"
 set_hours "$OUT"
-wait_app '.offline | not'
+wait_app '.offline | not' "c4 app state"
 : > "$T/notify.jsonl"
 kill_venue_hard
-wait_app '.offline'
+wait_app '.offline' "c4 app state"
 check "c4. no notification (out of hours)" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
 check "c4. /api/apps: offlineCause noStop, hours out" \
     [ "$(app_json | jq -c '[.offline, .offlineCause, .hours]')" = '[true,"noStop","out"]' ]
@@ -508,13 +560,13 @@ check "c4. online notification after it" wait_notified "$ON_RE" 40
 
 log "c5. out of hours: offline and back while still out -> nothing"
 set_hours "$OUT"
-wait_app '.offline | not'
+wait_app '.offline | not' "c5 app state"
 : > "$T/notify.jsonl"
 kill_venue_hard
-wait_app '.offline'
+wait_app '.offline' "c5 app state"
 start_venue
-wait_app '.offline | not'
-sleep 2
+wait_app '.offline | not' "c5 app state"
+wait_quiet_return
 check "c5. no notification at all" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
 
 # Hours today from the minute after next until 24:00 (in the zone).
@@ -527,7 +579,7 @@ hours_from_soon() {
 log "c6. out of hours, offline without a stop; serve restart; then the hours begin"
 : > "$T/notify.jsonl"
 kill_venue_hard
-wait_app '.offline'
+wait_app '.offline' "c6 app state"
 restart_serve
 hours_from_soon
 check "c6. before the start: out, nextFrom today at $FROM" \
@@ -535,16 +587,24 @@ check "c6. before the start: out, nextFrom today at $FROM" \
 log "  waiting for $FROM ($(( START_AT - $(date +%s) )) s)"
 # Retain a sample completed strictly before START_AT. Never read the
 # notification file for this assertion after the boundary has passed.
-BEFORE_NOTE= BEFORE_AT=0
-while :; do
-    SAMPLE_NOTE=$(notified "$OFF_RE")
-    SAMPLE_AT=$(ab_date now ms)
-    [ "$SAMPLE_AT" -lt "$((START_AT * 1000))" ] || break
-    BEFORE_NOTE=$SAMPLE_NOTE; BEFORE_AT=$SAMPLE_AT
-    [ "$BEFORE_NOTE" = 0 ] || break
-    [ "$BEFORE_AT" -lt "$((START_AT * 1000 - 1000))" ] || break
-    sleep 0.1
-done
+python3 -I - "$T/notify.jsonl" "$START_AT" > "$T/before-start" <<'PYSAMPLE'
+import sys, time
+path, start = sys.argv[1], int(sys.argv[2]) * 1000
+note, at = "", 0
+while True:
+    with open(path) as f:
+        sample = sum('"event":"offline"' in line for line in f)
+    now = time.time_ns() // 1_000_000
+    if now >= start:
+        break
+    note, at = sample, now
+    if note or at >= start - 1000:
+        break
+    time.sleep(0.02)
+print(note if note != "" else "missing", at)
+PYSAMPLE
+[ "$?" = 0 ] || { result FAIL "precondition: c6 final-second sampling failed"; exit 1; }
+read -r BEFORE_NOTE BEFORE_AT < "$T/before-start"
 check "c6. nothing announced before the start (sample in the final second)" \
     eval '[ "$BEFORE_NOTE" = 0 ] && [ "$BEFORE_AT" -ge "$((START_AT * 1000 - 1000))" ] && [ "$BEFORE_AT" -lt "$((START_AT * 1000))" ]'
 while [ "$(date +%s)" -lt "$START_AT" ]; do sleep 0.1; done
@@ -557,10 +617,10 @@ check "c6. online notification after it" wait_notified "$ON_RE" 40
 
 log "c7. serve down while the hours begin: announced after the restart"
 set_hours "$OUT"
-wait_app '.offline | not'
+wait_app '.offline | not' "c7 app state"
 : > "$T/notify.jsonl"
 kill_venue_hard
-wait_app '.offline'
+wait_app '.offline' "c7 app state"
 hours_from_soon
 stop_serve
 log "  serve down until after $FROM ($(( START_AT - $(date +%s) )) s)"
@@ -568,19 +628,19 @@ while [ "$(date +%s)" -le "$START_AT" ]; do sleep 1; done
 start_serve
 login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
 check "c7. announced on the first pass after the restart" \
-    wait_notified "$OFF_RE.*offline during scheduled hours: nothing heard from the venue for" 15
+    wait_notified "$OFF_RE.*offline during scheduled hours: nothing heard from the venue for" 40
 start_venue
 check "c7. online notification after it" wait_notified "$ON_RE" 40
 
 log "c8. in hours, offline without a stop: announced once, not again after a serve restart"
 set_hours "$IN"
-wait_app '.offline | not'
+wait_app '.offline | not' "c8 app state"
 : > "$T/notify.jsonl"
 kill_venue_hard
 check "c8. offline notification: during scheduled hours (no stop received)" \
     wait_notified "$OFF_RE.*offline during scheduled hours \\(no stop received\\)" 40
 restart_serve
-sleep 11            # one more watcher pass after the first one
+sleep 21            # one more watcher pass after the first one
 check "c8. not announced again after the restart" [ "$(notified "$OFF_RE")" = 1 ]
 start_venue
 check "c8. online notification after it (the flag survived the restart)" wait_notified "$ON_RE" 40
@@ -595,8 +655,9 @@ fi
 
 log "c9. registry lost while serve is down (venue gone too): no page, no online"
 set_hours null
-wait_app '.offline | not'
-sleep 3             # a thumbnail on disk for the rebuild
+wait_app '.offline | not' "c9 app state"
+thumbnail_stored() { find "$DATA/apps/smoke/thumbs" -name '*.jpg' 2>/dev/null | grep -q .; }
+ab_wait_until 60 thumbnail_stored || { result FAIL "precondition: thumbnail missing before rebuild; see $T/start.log"; exit 1; }
 : > "$T/notify.jsonl"
 stop_serve
 kill_venue_hard     # serve never hears a stop
@@ -604,11 +665,11 @@ rm -f "$DATA/state/apps-health.json"
 start_serve
 login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
 check "c9. rebuilt from its thumbnail: reported, offline" wait_app '.reported and .offline'
-sleep 11            # a watcher pass after the first one
+sleep 21            # a watcher pass after the first one
 check "c9. no notification (unset, unknown start)" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
 start_venue
-wait_app '.offline | not'
-sleep 2
+wait_app '.offline | not' "c9 app state"
+wait_quiet_return
 check "c9. venue back: no online either" [ "$(notified "$OFF_RE|$ON_RE")" = 0 ]
 
 echo

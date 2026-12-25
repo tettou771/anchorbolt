@@ -247,10 +247,12 @@ export APP_HELD=$T/held.jsonl
 cat > "$T/stream.py" <<'PY'
 import http.client, json, struct, sys, time
 port, query, secs, out = int(sys.argv[1]), sys.argv[2], float(sys.argv[3]), sys.argv[4]
-c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
 c.request("GET", "/api/live/smoke/stream?" + query)
 r = c.getresponse()
 n, t0 = 0, time.time()
+with open(out + ".opened", "w") as stamp:
+    stamp.write("%.9f\n" % t0)
 with open(out, "w") as f:
     try:
         while r.status == 200 and time.time() - t0 < secs:
@@ -361,7 +363,7 @@ start_new_conns() {
 }
 
 input() {  # $1 = JSON body for /api/input/smoke; prints the HTTP status
-    curl -s -o /dev/null -w '%{http_code}' --max-time 2 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/input/smoke"
+    curl -s -o /dev/null -w '%{http_code}' --max-time 10 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/input/smoke"
 }
 # Clicks in $1 (lines "<x> <status>") that have not reached the app.
 clicks_missing() {
@@ -379,7 +381,14 @@ TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | 
 [ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
 SERVE_PID=$!; ab_track_pid "$SERVE_PID"
-for _ in $(seq 50); do curl -s --max-time 2 -o /dev/null "$URL/" && break; sleep 0.2; done
+READY=
+DEADLINE=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+    kill -0 "$SERVE_PID" 2>/dev/null || break
+    curl -s --max-time 2 -o /dev/null "$URL/" && { READY=1; break; }
+    sleep 0.2
+done
+[ -n "$READY" ] || { result FAIL "serve did not come up within 30 s; see $T/serve.log"; exit 1; }
 # The default watchdog (10 s: a health poll every 3 s). A health poll waits
 # 1 s for a slot instead of 5 (a test hook), so section i's slow captures
 # make it skip.
@@ -387,7 +396,9 @@ ANCHORBOLT_TEST_HEALTH_SLOT_WAIT_MS=1000 "$BIN" start -p "$T/app/smokeapp" --por
     --server "$URL" --token "$TOKEN" >> "$T/start.log" 2>&1 &
 START_PID=$!; ab_track_pid "$START_PID"
 UP=
-for _ in $(seq 150); do
+DEADLINE=$((SECONDS + 60))
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+    kill -0 "$SERVE_PID" 2>/dev/null && kill -0 "$START_PID" 2>/dev/null || break
     a=$(app_pid)
     [ -n "$a" ] && [ "$(field .live)" = true ] && [ "$(field '.health.app.pid // .health.venue.pid // empty')" = "$a" ] && { UP=1; break; }
     sleep 0.2
@@ -400,8 +411,9 @@ log "live at 30 fps with input flowing, 20 s"
 python3 -I "$T/stream.py" "$PORT" "w=1280&v=c1&idle=0" 600 "$T/frames.txt" > "$T/stream.json" &
 STREAM=$!; ab_track_pid "$STREAM"; BG_PIDS+=("$STREAM")
 # The ladder starts at 10 fps and steps up every 10 s or so with room.
-for _ in $(seq 500); do grep -q 'quality [0-9]*, 30 fps): room' "$T/start.log" && break; sleep 0.1; done
-grep -q 'quality [0-9]*, 30 fps): room' "$T/start.log" || echo "  (the ladder never said 30 fps)"
+ab_wait_until 90 grep -q 'quality [0-9]*, 30 fps): room' "$T/start.log" || {
+    result FAIL "precondition: live ladder never reached 30 fps within 90 s"; exit 1;
+}
 # Input like a hand on the mouse: a move every 50 ms, a click every second.
 ( i=0; while :; do
     i=$((i + 1))
@@ -411,7 +423,8 @@ grep -q 'quality [0-9]*, 30 fps): room' "$T/start.log" || echo "  (the ladder ne
     sleep 0.05
   done ) >/dev/null 2>&1 &
 INPUT=$!; ab_track_pid "$INPUT"; BG_PIDS+=("$INPUT")
-sleep 1
+input_arrived() { jq -e 'select(.tool == "tc_mouse_move")' "$T/calls.jsonl" >/dev/null 2>&1; }
+ab_wait_until 30 input_arrived || { result FAIL "precondition: live input never reached the app within 30 s; see $T/start.log"; exit 1; }
 python3 -I "$T/probe.py" "$MCP_PORT" 20 > "$T/probe.json" &
 PROBE=$!; ab_track_pid "$PROBE"; BG_PIDS+=("$PROBE")
 N0=$(start_new_conns other); S0=$(start_new_conns shots); T0=$(ab_date now seconds)
@@ -450,17 +463,18 @@ check "d. live kept 30 fps ($FPS at the stream)" python3 -c "import sys; sys.exi
 # The server answers a click once it is queued; start fetches it on its
 # next poll, so the app sees it a little later (up to ~0.5 s here, more on
 # a busy host). Take the clicks sent so far and wait for each of them, by
-# its x, until 5 s have passed: by then the server has expired anything
+# its x, until 6 s have passed: by then the server has expired anything
 # undelivered (kInputExpireSec) and start drops input older than 3 s
 # (kInputStaleSec), so a click still missing is lost, not late. A click
 # the server refused (not 202) is lost too.
 cp "$T/clicks.sent" "$T/clicks.e" 2>/dev/null || : > "$T/clicks.e"
 SENT=$(ab_count < "$T/clicks.e")
-REFUSED=$(awk '$2 != 202' "$T/clicks.e" | ab_count)
-E_UNTIL=$((SECONDS + 5))
-while MISSING=$(clicks_missing "$T/clicks.e"); [ "$MISSING" -gt 0 ] && [ $SECONDS -lt $E_UNTIL ]; do sleep 0.1; done
-check "e. every click arrived ($((SENT - MISSING)) of $SENT, $REFUSED refused)" \
-    eval '[ "$SENT" -gt 10 ] && [ "$MISSING" = 0 ] && [ "$REFUSED" = 0 ]'
+REFUSED=$(awk '$2 != 202 && $2 != "000"' "$T/clicks.e" | ab_count)
+NOT_SENT=$(awk '$2 == "000"' "$T/clicks.e" | ab_count)
+E_UNTIL=$(( $(ab_date now ms) + 6000 ))
+while MISSING=$(clicks_missing "$T/clicks.e"); [ "$MISSING" -gt 0 ] && [ "$(ab_date now ms)" -lt "$E_UNTIL" ]; do sleep 0.1; done
+check "e. every click arrived ($((SENT - MISSING)) of $SENT, $REFUSED refused, $NOT_SENT not sent)" \
+    eval '[ "$SENT" -gt 10 ] && [ "$MISSING" = 0 ] && [ "$REFUSED" = 0 ] && [ "$NOT_SENT" = 0 ]'
 
 log "a slow capture (90 ms: live would want 3 at once), 10 s"
 echo 90 > "$T/appdelay"
@@ -483,7 +497,8 @@ check "h. still at most 3 connections (max $MAX2 sampled, $MAXAPP2 at the app) a
 log "captures of 6.5 s (longer than the health poll's wait for a slot), 30 s"
 # Section i needs live captures in flight: without the live client there is
 # nothing for the health poll to wait behind, and no skip to count.
-kill -0 "$STREAM" 2>/dev/null || result FAIL "i. live client ended before section i"
+kill -0 "$STREAM" 2>/dev/null || { result FAIL "precondition: live client ended before section i"; exit 1; }
+I_FRAMES=$(ab_count < "$T/frames.txt")
 APP0=$(app_pid)
 MISS0=$(grep -c 'health poll miss' "$T/start.log")
 SKIP0=$(grep -c 'health poll skipped' "$T/start.log")
@@ -491,11 +506,15 @@ echo 6500 > "$T/appdelay"
 python3 -I "$T/probe.py" "$MCP_PORT" 30 > "$T/probe3.json" &
 PROBE=$!; ab_track_pid "$PROBE"; BG_PIDS+=("$PROBE")
 NOTRESP=0
-for _ in $(seq 30); do
+I_END=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$I_END" ]; do
     [ "$(field '.health.venue.responding')" = false ] && NOTRESP=$((NOTRESP + 1))
     sleep 1
 done
 ab_wait_or_fail "$PROBE" 180; wait "$PROBE"
+if ! kill -0 "$STREAM" 2>/dev/null || [ "$(ab_count < "$T/frames.txt")" -le "$I_FRAMES" ]; then
+    result FAIL "live ended during section i"; exit 1
+fi
 echo 40 > "$T/appdelay"
 MISS=$(( $(grep -c 'health poll miss' "$T/start.log") - MISS0 ))
 SKIP=$(( $(grep -c 'health poll skipped' "$T/start.log") - SKIP0 ))
@@ -510,14 +529,18 @@ kill "$STREAM" 2>/dev/null; ab_wait_or_fail "$STREAM" 180; wait "$STREAM" 2>/dev
 
 log "live stops"
 LEFT=99
-for _ in $(seq 100); do grep -q 'live stream stopped' "$T/start.log" && break; sleep 0.1; done
-for _ in $(seq 30); do LEFT=$(start_conns); [ "$LEFT" -le 1 ] && break; sleep 0.1; done
+ab_wait_until 30 grep -q 'live stream stopped' "$T/start.log" || {
+    result FAIL "precondition: live stream did not stop within 30 s; see $T/start.log"; exit 1;
+}
+connections_idle() { LEFT=$(start_conns); [ "$LEFT" -le 1 ]; }
+ab_wait_until 30 connections_idle || { result FAIL "precondition: live connections did not drain within 30 s; see $T/start.log"; exit 1; }
 check "f. after live stopped start keeps at most a health poll's connection (left: $LEFT)" [ "$LEFT" -le 1 ]
 
 log "live again"
 STOPS0=$(grep -c 'live stream stopped' "$T/start.log")
-R0=$(ab_date now seconds)
 python3 -I "$T/stream.py" "$PORT" "w=1280&v=c2&idle=0" 8 "$T/frames2.txt" > /dev/null
+[ -s "$T/frames2.txt.opened" ] || { result FAIL "precondition: second stream never connected"; exit 1; }
+R0=$(cat "$T/frames2.txt.opened")
 GAPS=$(awk -v r="$R0" 'NR == 1 {first = $1 - r} NR > 1 && $1 - p > m {m = $1 - p} {p = $1}
     END {printf "%.2f %.2f %d", first, m, NR}' "$T/frames2.txt")
 read -r FIRST GAP NF <<<"$GAPS"
@@ -530,12 +553,9 @@ log "tool calls without live"
 # the stream reader left), each capture on a connection of its own: with a
 # health poll that is 2. Wait for it to stop, so only a held connection or a
 # health poll can be counted here.
-for _ in $(seq 150); do
-    [ "$(grep -c 'live stream stopped' "$T/start.log")" -gt "$STOPS0" ] && break
-    sleep 0.1
-done
-[ "$(grep -c 'live stream stopped' "$T/start.log")" -gt "$STOPS0" ] || echo "  (live never stopped)"
-sleep 2
+live_stopped_again() { [ "$(grep -c 'live stream stopped' "$T/start.log")" -gt "$STOPS0" ]; }
+ab_wait_until 30 live_stopped_again || { result FAIL "precondition: live stream did not stop again within 30 s; see $T/start.log"; exit 1; }
+ab_wait_until 30 connections_idle || { result FAIL "precondition: live connections did not drain before tool calls; see $T/start.log"; exit 1; }
 # A health poll's connection lasts a few ms: it may show in one sample of a
 # gap, never in all 5. A connection start holds shows in every one (HELD).
 OK=0; IDLE_MAX=0; HELD=0

@@ -150,7 +150,9 @@ autostart_off() { rm -f "$XDG_CONFIG_HOME/autostart/anchorbolt-smokeapp-test.des
 start_serve() {  # extra args
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
-    for _ in $(seq 50); do
+    local deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null || break
         curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
@@ -171,7 +173,9 @@ start_venue() {  # $1 = reboot hook, rest = extra args; the app is $VENUE_APP
     # The command channel is up once the server lists the agent as live, and
     # the health shown is this run's (its heartbeat carries the new app pid).
     local pid; pid=$(app_pid)
-    for _ in $(seq 100); do
+    local deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$START_PID" 2>/dev/null || break
         [ "$(curl -s --max-time 2 "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .live')" = true ] &&
             [ "$(curl -s --max-time 2 "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .health.app.pid // .health.venue.pid // empty')" = "$pid" ] &&
             return 0
@@ -186,7 +190,9 @@ stop_venue() {
 }
 
 wait_app() {  # wait for an app pid other than $1; prints it
-    for _ in $(seq 300); do
+    local deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$START_PID" 2>/dev/null || break
         local a; a=$(app_pid)
         if [ -n "$a" ] && [ "$a" != "${1:-}" ] && kill -0 "$a" 2>/dev/null; then
             echo "$a"; return 0
@@ -258,6 +264,7 @@ J"
 check "live view refused by the server" \
     sh -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' '$URL/api/live/smoke')\" = 403 ]"
 old=$(app_pid)
+FIRST_RESTART_AT=$SECONDS
 r=$(cmd '{"action":"restart"}')
 echo "  restart -> $(jq -c . <<<"$r")"
 if [ "$(jq -r .ok <<<"$r")" = true ] && new=$(wait_app "$old"); then
@@ -265,6 +272,9 @@ if [ "$(jq -r .ok <<<"$r")" = true ] && new=$(wait_app "$old"); then
 else
     result FAIL "restart did not work: $r"
 fi
+[ $((SECONDS - FIRST_RESTART_AT)) -lt 55 ] || {
+    result FAIL "precondition: second restart reached after $((SECONDS - FIRST_RESTART_AT)) s of the 60 s refusal window"; exit 1;
+}
 r=$(cmd '{"action":"restart"}')
 echo "  second restart -> $(jq -r '.error' <<<"$r")"
 check "second remote restart within 60 s refused by the venue" \
@@ -301,20 +311,23 @@ check "reboot accepted" sh -c "jq -e '.ok == true' >/dev/null <<'J'
 $r
 J"
 check "reboot hook ran (marker file)" [ -e "$MARK" ]
-for _ in $(seq 100); do kill -0 "$START_PID" 2>/dev/null || break; sleep 0.1; done
-check "venue stopped by the (simulated) shutdown" sh -c "! kill -0 $START_PID 2>/dev/null"
+check "venue stopped by the (simulated) shutdown" ab_wait_pid "$START_PID" 30
 ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
 check "app stopped before the reboot" sh -c "! kill -0 $APP 2>/dev/null"
 check "venue logged who asked (the server's name, not the client's)" \
     sh -c "cat '$VLOG'/anchorbolt-*.log | grep -q 'remote reboot requested by open (dashboard); terminating app'"
-EV=
-for _ in $(seq 50); do
+reboot_received() {
     EV=$(find "$DATA" -name "alert-*.jsonl" -path "*smoke*" -exec cat {} + 2>/dev/null | grep 'reboot requested by')
-    [ -n "$EV" ] && break
-    sleep 0.2
-done
-echo "  server event: $EV"
-check "reboot event reached the server" [ -n "$EV" ]
+    [ -n "$EV" ]
+}
+if ab_wait_until 30 reboot_received; then
+    echo "  server event: $EV"
+    result PASS "reboot event reached the server"
+elif grep -q 'reboot requested by' "$VLOG"/spool/rec-*.jsonl 2>/dev/null; then
+    result FAIL "reboot event still in the venue spool; see $T/start.log and $T/serve.log"
+else
+    result FAIL "reboot event did not reach the server within 30 s; see $T/start.log and $T/serve.log"
+fi
 rm -f "$MARK"
 
 log "2b. reboot command fails"
@@ -389,7 +402,13 @@ seed_approvals "$DATA"
 status_lines() { jq -cS '."ap-den23h", ."ap-ran89d", ."ap-ranedge" | del(.args, .result, .outcome)' "$DATA/state/approvals.json"; }
 BEFORE=$(status_lines)
 start_serve
-for _ in $(seq 50); do grep -q 'retention: removed 7 decided approval' "$T/serve.log" && break; sleep 0.1; done
+DEADLINE=$((SECONDS + 60))
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+    kill -0 "$SERVE_PID" 2>/dev/null || break
+    grep -q 'retention: removed 7 decided approval' "$T/serve.log" && break
+    sleep 0.1
+done
+grep -q 'retention: removed 7 decided approval' "$T/serve.log" || { result FAIL "precondition: approval retention did not finish within 60 s; see $T/serve.log"; exit 1; }
 echo "  left: $(ids)"
 # A pending entry is expired at load (its arguments are not on disk); this
 # one's window ended long ago, so it goes with the other expired ones.
@@ -428,7 +447,13 @@ log "3b. approval retention with --keep-days 0"
 DATA=$T/data-approvals-keep
 seed_approvals "$DATA"
 start_serve --keep-days 0
-for _ in $(seq 50); do grep -q 'retention: removed 5 decided approval' "$T/serve.log" && break; sleep 0.1; done
+DEADLINE=$((SECONDS + 60))
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+    kill -0 "$SERVE_PID" 2>/dev/null || break
+    grep -q 'retention: removed 5 decided approval' "$T/serve.log" && break
+    sleep 0.1
+done
+grep -q 'retention: removed 5 decided approval' "$T/serve.log" || { result FAIL "precondition: approval retention did not finish within 60 s; see $T/serve.log"; exit 1; }
 echo "  left: $(ids)"
 check "--keep-days 0 keeps approved entries; denied / expired still go after 24 h" \
     [ "$(ids)" = "ap-den23h ap-ran100d ap-ran89d ap-ranedge ap-ranlegacy" ]
@@ -476,8 +501,10 @@ TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | 
 start_serve
 VENUE_APP=$T/app/mcpapp start_venue "$T/reboot-ok"
 pending_id() {  # the newest pending approval
-    for _ in $(seq 50); do
-        local id; id=$(curl -s "$URL/api/approvals" | jq -r '[.[] | select(.status == "pending")] | sort_by(.ageSec) | .[0].id // empty')
+    local deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null || break
+        local id; id=$(curl -s --max-time 2 "$URL/api/approvals" | jq -r '[.[] | select(.status == "pending")] | sort_by(.ageSec) | .[0].id // empty')
         [ -n "$id" ] && { echo "$id"; return 0; }
         sleep 0.2
     done
@@ -489,9 +516,17 @@ queue_call() {  # $1 = marker; the caller's answer goes to $T/q-$1.json
 }
 M=mk$RANDOM$RANDOM
 rev_of() { rev <<<"$1-echo"; }
-# a. approved with the CLI: it runs
+# a. approved with the CLI: it runs. Wake the fast control poll first.
+WARM=$(cmd '{"action":"call","tool":"tc_get_health"}')
+[ "$(jq -r .ok <<<"$WARM")" = true ] || { result FAIL "precondition: harmless command did not wake control polling"; exit 1; }
+APPROVAL_QUEUED=$(ab_date now ms)
 queue_call "${M}a"; QA=$!; ab_track_pid "$QA"
-IDA=$(pending_id)
+IDA=$(pending_id) || { result FAIL "precondition: IDA pending approval missing within 30 s; see $T/serve.log"; exit 1; }
+APPROVAL_MS=$(( $(ab_date now ms) - APPROVAL_QUEUED ))
+APPROVAL_ELAPSED=$(printf '%d.%03d' "$((APPROVAL_MS / 1000))" "$((APPROVAL_MS % 1000))")
+[ "$APPROVAL_MS" -le 15000 ] || {
+    result FAIL "precondition: approval took ${APPROVAL_ELAPSED}s of the ~20 s window"; exit 1;
+}
 out=$("$SBIN" approvals approve "$IDA" --data "$DATA" 2>&1)
 echo "  approvals approve $IDA -> $(tail -1 <<<"$out")"
 check "the CLI says the approved call ran" [ "$(tail -1 <<<"$out")" = "approved - the call ran" ]
@@ -503,7 +538,7 @@ ok=0; [ "${r%%:*}" = false ] && grep -qF "said-$(rev_of "${M}a")" <<<"$r" && ok=
 check "get_approval gives the result while serve holds it" [ $ok = 1 ]
 # b. denied on the dashboard; the decide reply shows the arguments
 queue_call "${M}b"; QB=$!; ab_track_pid "$QB"
-IDB=$(pending_id)
+IDB=$(pending_id) || { result FAIL "precondition: IDB pending approval missing within 30 s; see $T/serve.log"; exit 1; }
 r=$(curl -s -X POST -H 'Content-Type: application/json' \
     -d "{\"id\":\"$IDB\",\"approve\":false}" "$URL/api/approvals/decide")
 ab_wait_or_fail "$QB" 180; wait "$QB"
@@ -512,9 +547,9 @@ check "the decide reply shows the call's arguments" \
     [ "$(jq -r '.approval.args.note' <<<"$r")" = "${M}b-arg" ]
 # c. left pending (the caller gets a ticket after ~20 s)
 queue_call "${M}c"; QC=$!; ab_track_pid "$QC"
-IDC=$(pending_id)
+IDC=$(pending_id) || { result FAIL "precondition: IDC pending approval missing within 30 s; see $T/serve.log"; exit 1; }
 check "/api/approvals shows a pending call's arguments (open mode: anyone may decide)" \
-    [ "$(curl -s "$URL/api/approvals" | jq -r --arg c "$IDC" '.[] | select(.id == $c) | .args.note')" = "${M}c-arg" ]
+    [ "$(curl -s --max-time 2 "$URL/api/approvals" | jq -r --arg c "$IDC" '.[] | select(.id == $c) | .args.note')" = "${M}c-arg" ]
 r=$(mcp_call get_approval "{\"id\":\"$IDC\"}" | jq -r '.result.content[0].text | fromjson | [.status, has("args"), has("argsBytes")] | join(" ")')
 check "get_approval (MCP) has no arguments (got $r)" [ "$r" = "pending false false" ]
 ab_wait_or_fail "$QC" 180; wait "$QC"
@@ -528,12 +563,15 @@ BIG=$(head -c 20000 /dev/zero | tr '\0' x)
 mcp_call app_call "{\"app\":\"smoke\",\"tool\":\"tc_set\",\"args\":{\"note\":\"${M}d-$BIG\"}}" > "$T/q-${M}d.json" &
 QD=$!; ab_track_pid "$QD"
 IDD=
-for _ in $(seq 50); do
-    IDD=$(curl -s "$URL/api/approvals" | jq -r --arg c "$IDC" '[.[] | select(.status == "pending" and .id != $c)] | .[0].id // empty')
+DEADLINE=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+    kill -0 "$SERVE_PID" 2>/dev/null || break
+    IDD=$(curl -s --max-time 2 "$URL/api/approvals" | jq -r --arg c "$IDC" '[.[] | select(.status == "pending" and .id != $c)] | .[0].id // empty')
     [ -n "$IDD" ] && break
     sleep 0.2
 done
-r=$(curl -s "$URL/api/approvals" | jq -c --arg d "$IDD" '.[] | select(.id == $d) | [has("args"), .argsBytes > 16384]')
+[ -n "$IDD" ] || { result FAIL "precondition: IDD pending approval missing within 30 s; see $T/serve.log"; exit 1; }
+r=$(curl -s --max-time 2 "$URL/api/approvals" | jq -c --arg d "$IDD" '.[] | select(.id == $d) | [has("args"), .argsBytes > 16384]')
 check "an oversized call shows argsBytes instead of args (got $r)" [ "$r" = "[false,true]" ]
 r=$(curl -s -X POST -H 'Content-Type: application/json' \
     -d "{\"id\":\"$IDD\",\"approve\":false}" "$URL/api/approvals/decide" | jq -c '.approval | [has("args"), .argsBytes > 16384]')
@@ -558,12 +596,15 @@ curl -s --max-time 60 -X POST -H 'Content-Type: application/json' -H "Authorizat
     "$URL/mcp" > "$T/q-${M}e.json" &
 QE=$!; ab_track_pid "$QE"
 IDE=
-for _ in $(seq 50); do
-    IDE=$(curl -s -H "Cookie: $OPR_S" "$URL/api/approvals" |
+DEADLINE=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+    kill -0 "$SERVE_PID" 2>/dev/null || break
+    IDE=$(curl -s --max-time 2 -H "Cookie: $OPR_S" "$URL/api/approvals" |
           jq -r --arg c "$IDC" '[.[] | select(.status == "pending" and .id != $c)] | .[0].id // empty')
     [ -n "$IDE" ] && break
     sleep 0.2
 done
+[ -n "$IDE" ] || { result FAIL "precondition: IDE pending approval missing within 30 s; see $T/serve.log"; exit 1; }
 seen() {  # $1 = Cookie header; prints "<listed> <args note or ->"
     curl -s -H "Cookie: $1" "$URL/api/approvals" |
         jq -r --arg e "$IDE" '[.[] | select(.id == $e)] | "\(length) \(.[0].args.note // "-")"'
@@ -605,7 +646,7 @@ r=$(mcp_call get_approval "{\"id\":\"$IDA\"}" | jq -r '.result.content[0].text |
 echo "  get_approval $IDA -> $r"
 check "get_approval: the approved one ran, result no longer held" [ "$r" = "approved ok" ]
 check "/api/approvals says the same" \
-    [ "$(curl -s "$URL/api/approvals" | jq -r --arg a "$IDA" --arg c "$IDC" \
+    [ "$(curl -s --max-time 2 "$URL/api/approvals" | jq -r --arg a "$IDA" --arg c "$IDC" \
          '[(.[] | select(.id == $a) | .outcome), (.[] | select(.id == $c) | .status + " by " + .decidedBy)] | join(", ")')" \
       = "ok, expired by server restart" ]
 "$SBIN" approvals list --data "$DATA" | sed 's/^/  | /'

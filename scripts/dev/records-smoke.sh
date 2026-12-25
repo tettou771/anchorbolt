@@ -200,9 +200,13 @@ start_serve() {
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --remote-desktop-links off \
         --notify-within "$NOTIFY_WITHIN" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
-    for _ in $(seq 50); do
-        curl -s --max-time 2 -o /dev/null "$URL/" && return 0
-        sleep 0.2
+    local end=$((SECONDS + 60))
+    while kill -0 "$SERVE_PID" 2>/dev/null && [ "$SECONDS" -lt "$end" ]; do
+        if curl -s --max-time 2 -o /dev/null "$URL/"; then
+            kill -0 "$SERVE_PID" 2>/dev/null && return 0
+            break
+        fi
+        sleep "${AB_WAIT_STEP:-0.2}"
     done
     echo "serve did not come up; see $T/serve.log" >&2
     exit 1
@@ -244,12 +248,31 @@ verify() {  # $1 = wait|check
     python3 -I - "$1" "$DATA" "$VLOG" "$T/start.log" <<'PY'
 import glob, json, os, re, sys, time, datetime
 mode, data, vlog, startlog = sys.argv[1:5]
+# Restart queueing can add seconds to honest arrivals; 10 s still catches
+# backlog stamped at arrival instead of creation (at least 20 s off in b).
+heartbeat_tolerance = 10
 app = os.path.join(data, "apps", "smoke")
+def spool_last():
+    segs = sorted(glob.glob(os.path.join(vlog, "spool", "rec-*.jsonl")))
+    last = 0
+    for ln in open(segs[-1]) if segs else []:
+        try:
+            last = max(last, json.loads(ln)["seq"])
+        except ValueError:
+            if ln.endswith("\n"):
+                raise
+    return last
+last = spool_last()
 rows, dups, skew = {}, [], []
 for f in sorted(glob.glob(os.path.join(app, "heartbeat-*.jsonl")) +
                 glob.glob(os.path.join(app, "alert-*.jsonl"))):
     for ln in open(f, encoding="utf-8", errors="replace"):
-        j = json.loads(ln)
+        try:
+            j = json.loads(ln)
+        except ValueError:
+            if not ln.endswith("\n"):
+                continue                # final line caught mid-append
+            raise
         s = j.get("seq")
         if s is None:
             continue
@@ -259,14 +282,7 @@ for f in sorted(glob.glob(os.path.join(app, "heartbeat-*.jsonl")) +
         now = ((j.get("health") or {}).get("app") or {}).get("now")
         if now is not None:
             at = datetime.datetime.strptime(j["at"], "%Y-%m-%dT%H:%M:%S").timestamp()
-            skew.append(at - now)
-segs = sorted(glob.glob(os.path.join(vlog, "spool", "rec-*.jsonl")))
-last = 0
-for ln in open(segs[-1]) if segs else []:
-    try:
-        last = max(last, json.loads(ln)["seq"])
-    except Exception:
-        pass
+            skew.append((s, at - now))
 skipped = []
 for line in open(startlog, encoding="utf-8", errors="replace"):
     m = re.search(r"\[records\] spool continues at seq (\d+); seqs (\d+)\.\.(\d+) were reserved before the restart and are skipped", line)
@@ -282,44 +298,57 @@ if os.path.exists(cutfile):
     thumbs -= sum(1 for r in json.load(open(cutfile))
                   if r.get("kind") == "thumb" and r.get("held", True))
 have = json.load(open(os.path.join(app, "recpos.json")))["have"] if os.path.exists(os.path.join(app, "recpos.json")) else []
+last_after = spool_last()
+if last != last_after:
+    print("  inconsistent snapshot: venue last seq moved from %d to %d" % (last, last_after))
+    sys.exit(3 if mode == "wait" else 4)
 settled = len(have) == 1 and have[0][0] == 1 and have[0][1] >= last
 if mode == "wait":
     sys.exit(0 if settled and len(missing) == thumbs else 3)
-ok = True
+ok, permanent = True, False
 if dups:
-    print("  duplicated rows: %d (e.g. seq %s)" % (len(dups), dups[:5])); ok = False
+    print("  duplicated rows: %d (e.g. seq %s)" % (len(dups), dups[:5])); ok = False; permanent = True
 if len(missing) != thumbs:
     print("  %d seqs without a row but %d thumbnails stored (first missing %s)" %
           (len(missing), thumbs, missing[:5])); ok = False
 if not settled:
     print("  server position %s does not cover the venue's last seq %d" % (have, last)); ok = False
-worst = max((abs(x) for x in skew), default=0)
-if worst > 3:
-    bad = sum(1 for x in skew if abs(x) > 3)
-    print("  %d of %d heartbeats stored more than 3 s off the app's clock (worst %.1f s)" %
-          (bad, len(skew), worst)); ok = False
+worst = max((abs(offset) for _, offset in skew), default=0)
+bad = [(seq, offset) for seq, offset in skew if abs(offset) > heartbeat_tolerance]
+if bad:
+    print("  %d of %d heartbeats stored more than %d s off the app's clock "
+          "(worst %.1f s; first offending seq %d, offset %+.1f s)" %
+          (len(bad), len(skew), heartbeat_tolerance, worst, bad[0][0], bad[0][1]))
+    ok = False; permanent = True
 print("  %d records: %d rows exactly once, %d thumbnails; heartbeat time within %.1f s of the venue clock"
       % (last, len(rows), thumbs, worst))
-sys.exit(0 if ok else 1)
+sys.exit(0 if ok else 1 if permanent else 4)
 PY
 }
 
 settle_and_check() {  # $1 = scenario name
-    local rc=3
-    for _ in $(seq 60); do
-        verify wait >/dev/null; rc=$?
-        [ $rc -eq 0 ] && break
-        sleep 1
+    local rc=3 out end
+    if ! ab_wait_until 90 verify wait; then
+        out=$(verify check 2>&1)
+        result FAIL "$1: delivery did not settle within 90 s"
+        echo "$out"
+        return
+    fi
+    # Retry inconsistent snapshots and delivery gaps, never duplicates or
+    # bad heartbeat times. Command runtime counts toward the deadline too.
+    end=$((SECONDS + 60))
+    while :; do
+        out=$(verify check 2>&1); rc=$?
+        [ $rc -eq 4 ] && [ "$SECONDS" -lt "$end" ] || break
+        sleep "${AB_WAIT_STEP:-0.2}"
     done
-    # Records keep coming while we look: a record made a moment ago may not
-    # be stored yet, so a check that fails is repeated a few times.
-    local out i
-    for i in 1 2 3 4 5; do
-        out=$(verify check); rc=$?
-        [ $rc -eq 0 ] && break
-        sleep 0.5
-    done
-    [ $rc -eq 0 ] && result PASS "$1" || result FAIL "$1"
+    if [ $rc -eq 0 ]; then
+        result PASS "$1"
+    elif [ $rc -eq 4 ]; then
+        result FAIL "$1: no consistent, settled snapshot within 60 s"
+    else
+        result FAIL "$1"
+    fi
     echo "$out"
 }
 
@@ -342,9 +371,8 @@ log "0. a second serve on the same port is refused"
 "$SBIN" serve --data "$T/data-second" --port "$PORT" --bind 127.0.0.1 --remote-desktop-links off \
     > "$T/serve2.log" 2>&1 &
 SERVE2_PID=$!; ab_track_pid "$SERVE2_PID"
-for _ in $(seq 50); do kill -0 "$SERVE2_PID" 2>/dev/null || break; sleep 0.1; done
-if kill -0 "$SERVE2_PID" 2>/dev/null; then
-    kill -9 "$SERVE2_PID"; ab_wait_or_fail "$SERVE2_PID" 20; wait "$SERVE2_PID" 2>/dev/null; RC2="still running after 5 s"
+if ! ab_wait_pid "$SERVE2_PID" 30; then
+    kill -9 "$SERVE2_PID"; ab_wait_or_fail "$SERVE2_PID" 20; wait "$SERVE2_PID" 2>/dev/null; RC2="still running after 30 s"
 else
     ab_wait_or_fail "$SERVE2_PID" 20; wait "$SERVE2_PID"; RC2=$?
 fi
@@ -451,14 +479,16 @@ def read_have():
     except (OSError, ValueError, KeyError):
         return None
 # Wait for the server to finish what was in flight: its position unchanged
-# for 1.5 s (at most 10 s in all).
-deadline = time.monotonic() + 10
+# for 1.5 s (at most 30 s in all).
+deadline = time.monotonic() + 30
 have, stable_since = read_have(), time.monotonic()
 while time.monotonic() < deadline and time.monotonic() - stable_since < 1.5:
     time.sleep(0.2)
     now = read_have()
     if now != have:
         have, stable_since = now, time.monotonic()
+if time.monotonic() - stable_since < 1.5:
+    raise SystemExit("server position kept moving")
 have = have or []
 end = max((b for a, b in have), default=0)
 held = lambda seq: any(a <= seq <= b for a, b in have)
@@ -488,30 +518,37 @@ fi
 start_venue
 sleep 12
 settle_and_check "d2. power loss: spool rows the server holds are cut, venue restarted"
-for check in heartbeat first position; do
-    case "$check" in
-        heartbeat) label="every new heartbeat has the same health now on the server" ;;
-        first) label="the first new seq is greater than every cut seq" ;;
-        position) label="the server position is one range from 1 through the venue's last seq" ;;
-    esac
-    if [ "$check" = first ] && [ "$D2_CUT" = 0 ]; then
-        result SKIP "d2. $label: nothing was cut"
-        continue
-    fi
-    rc=1
-    for _ in 1 2 3 4 5; do
-        python3 -I - "$check" "$DATA" "$VLOG" "$T/d2-cut.json" <<'PY'
+d2_check() {  # bound|wait|heartbeat|first|position [last seq]
+    python3 -I - "$1" "$DATA" "$VLOG" "$T/d2-cut.json" "${2:-0}" <<'PY'
 import json, pathlib, sys
 check, data, vlog, cutfile = sys.argv[1:5]
+bound = int(sys.argv[5])
 app = pathlib.Path(data) / "apps" / "smoke"
+def read_rows(path):
+    rows = []
+    for line in path.read_bytes().splitlines(keepends=True):
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            if line.endswith(b"\n"):
+                raise
+    return rows
+if check == "wait":
+    path = app / "recpos.json"
+    have = json.loads(path.read_text())["have"] if path.exists() else []
+    sys.exit(0 if any(a <= bound <= b for a, b in have) else 1)
 newest = sorted((pathlib.Path(vlog) / "spool").glob("rec-*.jsonl"))[-1]
-rows = [json.loads(line) for line in newest.read_bytes().splitlines()]
+rows = read_rows(newest)
+if check == "bound":
+    print(max(r["seq"] for r in rows))
+    sys.exit(0)
+rows = [r for r in rows if r["seq"] <= bound]
 if check == "heartbeat":
     server = {}
     for path in app.glob("heartbeat-*.jsonl"):
-        for line in path.read_bytes().splitlines():
-            row = json.loads(line)
-            server[row["seq"]] = row
+        for row in read_rows(path):
+            if row["seq"] <= bound:
+                server[row["seq"]] = row
     heartbeats = [r for r in rows if r["kind"] == "heartbeat"]
     ok = bool(heartbeats) and all(r["seq"] in server and
         r["data"].get("now") == (server[r["seq"]].get("health") or {}).get("now")
@@ -521,14 +558,25 @@ elif check == "first":
     ok = bool(rows) and rows[0]["seq"] > max(r["seq"] for r in cut)
 else:
     have = json.loads((app / "recpos.json").read_text())["have"]
-    ok = bool(rows) and len(have) == 1 and have[0][0] == 1 and have[0][1] >= rows[-1]["seq"]
+    ok = bool(rows) and len(have) == 1 and have[0][0] == 1 and have[0][1] >= bound
 sys.exit(0 if ok else 1)
 PY
-        rc=$?
-        [ $rc -eq 0 ] && break
-        sleep 0.5
-    done
-    [ $rc -eq 0 ] && result PASS "d2. $label" || result FAIL "d2. $label"
+}
+D2_BOUND=$(d2_check bound)
+if ! ab_wait_until 60 d2_check wait "$D2_BOUND"; then
+    result FAIL "d2. server position did not cover seq $D2_BOUND within 60 s"
+fi
+for check in heartbeat first position; do
+    case "$check" in
+        heartbeat) label="every new heartbeat through seq $D2_BOUND has the same health now on the server" ;;
+        first) label="the first new seq is greater than every cut seq" ;;
+        position) label="the server position is one range from 1 through seq $D2_BOUND" ;;
+    esac
+    if [ "$check" = first ] && [ "$D2_CUT" = 0 ]; then
+        result SKIP "d2. $label: nothing was cut"
+        continue
+    fi
+    d2_check "$check" "$D2_BOUND" && result PASS "d2. $label" || result FAIL "d2. $label"
 done
 
 log "d3. clean restart skips no seq"
@@ -536,6 +584,7 @@ settle_and_check "d3. before clean stop"
 D3_START_LINES=$(wc -l < "$T/start.log")
 D3_SERVE_LINES=$(wc -l < "$T/serve.log")
 kill -TERM "$START_PID" 2>/dev/null
+ab_wait_or_fail "$START_PID" 30
 wait "$START_PID" 2>/dev/null
 START_PID=
 D3_APP_PID=$(app_pid)
@@ -661,7 +710,8 @@ PY
     --no-screenshots --watchdog-timeout 0 --port "$SECOND_MCP_PORT" --log-dir "$CLOG" \
     --spool-max-mb 1 >> "$T/cap.log" 2>&1 &
 CAP_PID=$!; ab_track_pid "$CAP_PID"
-sleep 4
+ab_wait_until 30 test -f "$DATA/apps/capapp/recpos.json" \
+    || result FAIL "h. capapp server position never appeared within 30 s"
 kill -TERM $CAP_PID; ab_wait_or_fail $CAP_PID 20; wait $CAP_PID 2>/dev/null
 a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null; rm -f "$T/app.pid"
 LEFT=$(ls "$CLOG/spool" | tr '\n' ' ')
@@ -838,7 +888,7 @@ expect "mixed: GET /api/image serves cam2" \
 # venue, so it is in neither /api/apps nor the history. An app of its own:
 # a new spool would reset skew's.
 RTOKEN=$("$SBIN" token agent new rdstrip --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
-RDMS=$(($(date +%s%N) / 1000000))
+RDMS=$(ab_date now ms)
 python3 -I "$WIRE" frames "$T/rd.bin" '{"proto":0,"version":"'$VER'","spool":"rdstrip","from":1,"sentAt":'$RDMS'}' \
     '{"seq":1,"at":'$RDMS',"kind":"heartbeat","responding":true,"screenshots":true}' \
     'json:{"remoteDesktop":[{"tool":"x","id":"111222333"}],"app":{"mark":"rd-strip"},"venue":{"remoteDesktop":[{"tool":"x","id":"444555666"}]}}'
@@ -858,31 +908,78 @@ expect "remote desktop report not in the history" \
 # thumbEverySec once two arrived; a duplicate frame (not stored again)
 # resets the age all the same.
 PTOKEN=$("$SBIN" token agent new pace --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
-post_thumb() {  # $1 = seq, $2 = JPEG file
+P_BEFORE=(); P_AFTER=()
+post_thumb() {  # $1 = seq, $2 = JPEG file; retain stamps in the calling shell.
     local now=$(ab_date now ms)
     python3 -I "$WIRE" frames "$T/p.bin" '{"proto":0,"version":"'$VER'","spool":"pacetest","from":1,"sentAt":'$now'}' \
         '{"seq":'$1',"at":'$now',"kind":"thumb"}' "@$2"
-    curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/v/pace/records" -H "Authorization: Bearer $PTOKEN" \
-        -H "Content-Type: $FRAMES" --data-binary @"$T/p.bin"
+    P_BEFORE[$1]=$(ab_date now ms)
+    P_STATUS=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/v/pace/records" -H "Authorization: Bearer $PTOKEN" \
+        -H "Content-Type: $FRAMES" --data-binary @"$T/p.bin")
+    P_AFTER[$1]=$(ab_date now ms)
 }
-pace() { curl -s --max-time 2 "$URL/api/apps" | jq -c '.[] | select(.id == "pace") | {thumbAgeSec, thumbEverySec, thumbSeq}'; }
+pace() {
+    P_READ=$(ab_date now ms)
+    P=$(curl -s --max-time 2 "$URL/api/apps" | jq -c '.[] | select(.id == "pace") | {thumbAgeSec, thumbEverySec, thumbSeq}')
+}
+thumb_timing() {  # mode, label; bracket arrivals by the client post stamps.
+    local measured
+    measured=$(python3 -I - "$1" "$P" "$P_READ" \
+        "${P_BEFORE[1]}" "${P_AFTER[1]}" "${P_BEFORE[2]:-0}" "${P_AFTER[2]:-0}" \
+        "${P_BEFORE[3]:-0}" "${P_AFTER[3]:-0}" <<'PY'
+import json, statistics, sys
+mode = sys.argv[1]
+try:
+    row = json.loads(sys.argv[2])
+    read, b1, a1, b2, a2, b3, a3 = [int(x) / 1000 for x in sys.argv[3:]]
+    age, interval = row["thumbAgeSec"], row["thumbEverySec"]
+    if mode == "grows":
+        ok = age is not None and age >= 2
+        detail = "age %s s, expected >= 2 s" % age
+    else:
+        before = {"first": b1, "interval": b2, "median": b3}[mode]
+        age_max = read - before + 0.5
+        ok = age is not None and 0 <= age <= age_max
+        detail = "age %s s, allowed 0..%.3f s" % (age, age_max)
+        if mode == "first":
+            ok = ok and interval is None and row["thumbSeq"] == 1
+            detail += "; interval %s, expected none; seq %s, expected 1" % (interval, row["thumbSeq"])
+        else:
+            lows, highs = [b2 - a1], [a2 - b1]
+            if mode == "median":
+                lows.append(b3 - a2); highs.append(a3 - b2)
+                ok = ok and row["thumbSeq"] == 2
+                detail += "; seq %s, expected 2" % row["thumbSeq"]
+            low = statistics.median(lows) - 0.5
+            high = statistics.median(highs) + 0.5
+            ok = ok and interval is not None and low <= interval <= high
+            detail += "; gaps %s s; %s %s s, allowed %.3f..%.3f s" % (
+                ", ".join("%.3f..%.3f" % pair for pair in zip(lows, highs)),
+                mode, interval, low, high)
+    print("yes" if ok else "no", detail)
+except (ValueError, KeyError, TypeError) as e:
+    print("no invalid thumbnail timing:", e)
+PY
+)
+    expect "$2 (${measured#* })" "${measured%% *}: $P" '^yes:'
+}
 printf '\xff\xd8pace one\xff\xd9' > "$T/p1.jpg"
 printf '\xff\xd8pace two\xff\xd9' > "$T/p2.jpg"
-expect "thumb timing: first thumbnail" "$(post_thumb 1 "$T/p1.jpg")" '^200$'
-P=$(pace)
-expect "thumb timing: age after one thumbnail, no interval yet" "$P" '^\{"thumbAgeSec":0(\.[0-9]+)?,"thumbEverySec":null,"thumbSeq":1\}$'
+post_thumb 1 "$T/p1.jpg"
+expect "thumb timing: first thumbnail" "$P_STATUS" '^200$'
+pace
+thumb_timing first "thumb timing: age after one thumbnail, no interval yet"
 sleep 1
-post_thumb 2 "$T/p2.jpg" > /dev/null
-P=$(pace)
-expect "thumb timing: the interval after two (about 1 s)" "$P" '"thumbEverySec":1\.[0-9]+'
+post_thumb 2 "$T/p2.jpg"
+pace
+thumb_timing interval "thumb timing: the interval after two"
 sleep 2
-P=$(pace)
-expect "thumb timing: the age grows (2 s or more)" "$P" '"thumbAgeSec":[2-9]\.[0-9]+'
+pace
+thumb_timing grows "thumb timing: the age grows"
 NTH=$(ls "$DATA"/apps/pace/thumbs | ab_count)
-post_thumb 3 "$T/p2.jpg" > /dev/null
-P=$(pace)
-expect "thumb timing: a duplicate frame resets the age, the picture stays (seq 2)" "$P" \
-    '^\{"thumbAgeSec":0(\.[0-9]+)?,"thumbEverySec":[12]\.[0-9]+,"thumbSeq":2\}$'
+post_thumb 3 "$T/p2.jpg"
+pace
+thumb_timing median "thumb timing: a duplicate frame resets the age, the picture stays (seq 2)"
 expect "thumb timing: the duplicate is not stored again" "$(ls "$DATA"/apps/pace/thumbs | ab_count)" "^$NTH\$"
 expect "thumb timing: named images do not count" \
     "$(curl -s "$URL/api/apps" | jq -c '.[] | select(.id == "skew") | [has("thumbAgeSec"), has("thumbEverySec")]')" \
@@ -976,7 +1073,12 @@ sleep 1
     --no-screenshots --watchdog-timeout 0 --port "$SECOND_MCP_PORT" --log-dir "$T/old-logs" \
     >> "$T/old.log" 2>&1 &
 OLD_PID=$!; ab_track_pid "$OLD_PID"
-sleep 6
+old_spooled() {  # the refusal is logged and a heartbeat is spooled
+    grep -q 'the fleet server does not take this venue' "$T/old.log" &&
+        cat "$T"/old-logs/spool/rec-*.jsonl 2>/dev/null | grep -q '"kind":"heartbeat"'
+}
+ab_wait_until 30 old_spooled \
+    || result FAIL "i. no /api/v: no refusal logged and heartbeat spooled within 30 s"
 kill -TERM $OLD_PID; ab_wait_or_fail $OLD_PID 20; wait $OLD_PID 2>/dev/null
 a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null; rm -f "$T/app.pid"
 kill $STUB_PID; ab_wait_or_fail $STUB_PID 20; wait $STUB_PID 2>/dev/null; STUB_PID=
@@ -1048,24 +1150,38 @@ mkdir -p "$T/app5"; cp "$T/app/smokeapp" "$T/app5/smokeapp"
 touch "$T/bigshot"
 BLOG=$T/big-logs
 big_rows() { cat "$DATA"/apps/big/heartbeat-*.jsonl 2>/dev/null | ab_count; }
+big_rows_at_least() { BIG_ROWS=$(big_rows); [ "$BIG_ROWS" -ge "$1" ]; }
+app_fresh() {  # app id; keep the successful age sample for the assertion.
+    AGE=$(curl -s --max-time 2 "$URL/api/apps" | jq -r --arg id "$1" '.[] | select(.id == $id) | .ageSec | floor')
+    [[ "$AGE" =~ ^[0-5]$ ]]
+}
+big_alert_arrived() {
+    BIG_ALERTS=$(cat "$DATA"/apps/big/alert-*.jsonl 2>/dev/null | grep -c 'smoke alert BIG')
+    [ "$BIG_ALERTS" -ge 1 ]
+}
 "$BIN" start -p "$T/app5/smokeapp" --server "http://127.0.0.1:$LIMIT_PORT" --token "$BTOKEN" \
     --thumb-interval 2 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --log-dir "$BLOG" \
     >> "$T/big.log" 2>&1 &
 BIG_PID=$!; ab_track_pid "$BIG_PID"
-sleep 12
-H1=$(big_rows)
+ab_wait_until 90 big_rows_at_least 5 \
+    || result FAIL "j. fewer than 5 heartbeats arrived within 90 s ($BIG_ROWS rows)"
+H1=$BIG_ROWS
 echo "smoke alert BIG" > "$T/alert"
-sleep 12
-H2=$(big_rows)
-AGE=$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "big") | .ageSec | floor')
+ab_wait_until 90 big_rows_at_least "$((H1 + 5))" \
+    || result FAIL "j. five more heartbeats did not arrive within 90 s ($H1 -> $BIG_ROWS rows)"
+H2=$BIG_ROWS
+ab_wait_until 30 app_fresh big \
+    || result FAIL "j. no heartbeat age sample <= 5 s within 30 s (last ${AGE:-missing})"
 expect "heartbeats keep arriving ($H1 -> $H2 rows, last ${AGE}s ago)" \
     "$([ "$H1" -ge 5 ] && [ "$H2" -ge $((H1 + 5)) ] && [ "${AGE:-99}" -le 5 ] && echo yes)" '^yes$'
-expect "the event arrives" "$(cat "$DATA"/apps/big/alert-*.jsonl 2>/dev/null | grep -c 'smoke alert BIG')" '^1$'
+ab_wait_until 30 big_alert_arrived \
+    || result FAIL "j. the BIG alert never arrived within 30 s"
+expect "the event arrives" "$BIG_ALERTS" '^1$'
 expect "no thumbnail got through" "$(ls "$DATA"/apps/big/thumbs 2>/dev/null | ab_count)" '^0$'
+SAID=$(grep -c 'on its own as too large (HTTP 413' "$T/big.log")
 BIGIMG=$(find "$BLOG/spool" -name 'img-*.jpg' -size +1024k | ab_count)
 expect "the thumbnails stay in the spool (over 1 MiB each)" "$BIGIMG" '^[1-9][0-9]*$'
 grep -h 'on its own as too large' "$T/big.log" | head -1 | sed 's/^/  venue: /'
-SAID=$(grep -c 'on its own as too large (HTTP 413' "$T/big.log")
 expect "the venue says it, at most once per record ($SAID lines, $BIGIMG held)" \
     "$([ "$SAID" -ge 1 ] && [ "$SAID" -le "$BIGIMG" ] && echo yes)" '^yes$'
 kill -TERM $BIG_PID; ab_wait_or_fail $BIG_PID 20; wait $BIG_PID 2>/dev/null
@@ -1118,14 +1234,17 @@ mkdir -p "$T/app6"; cp "$T/app/smokeapp" "$T/app6/smokeapp"
 K_PID=$!; ab_track_pid "$K_PID"
 back_rows() { jq -r 'select(.health.app.backlog) | .seq' "$DATA"/apps/back/heartbeat-*.jsonl 2>/dev/null | sort -n | tr '\n' ' '; }
 WANT="1 2 3 4 $(seq 6 40 | tr '\n' ' ')"
-for _ in $(seq 90); do [ "$(back_rows)" = "$WANT" ] && break; sleep 1; done
-expect "the records behind the big one reach the server (1-4, 6-40)" "$(back_rows)" "^${WANT}\$"
+back_delivered() { BACK_ROWS=$(back_rows); [ "$BACK_ROWS" = "$WANT" ]; }
+ab_wait_until 180 back_delivered \
+    || result FAIL "k. backlog seqs 1-4, 6-40 did not arrive within 180 s"
+expect "the records behind the big one reach the server (1-4, 6-40)" "$BACK_ROWS" "^${WANT}\$"
 expect "the big one is not on the server" "$(ls "$DATA"/apps/back/thumbs 2>/dev/null | ab_count)" '^0$'
 expect "the big one is held, said once" \
     "$(grep -c 'server refused record 5 (thumb, .*on its own as too large (HTTP 413' "$T/back.log")" '^1$'
 expect "the big one stays in the spool" "$(find "$KLOG/spool" -name 'img-5.jpg' -size +1024k | ab_count)" '^1$'
-expect "live heartbeats keep arriving" \
-    "$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "back") | .ageSec | floor')" '^[0-5]$'
+ab_wait_until 30 app_fresh back \
+    || result FAIL "k. no live heartbeat age sample <= 5 s within 30 s (last ${AGE:-missing})"
+expect "live heartbeats keep arriving" "$AGE" '^[0-5]$'
 kill -TERM $K_PID; ab_wait_or_fail $K_PID 20; wait $K_PID 2>/dev/null
 a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null; rm -f "$T/app.pid"
 [ $FF -eq 0 ] && result PASS "k. a big record at the backlog's head is held, the backlog behind it goes on" \
@@ -1146,15 +1265,18 @@ mkdir -p "$T/app7"; cp "$T/app/smokeapp" "$T/app7/smokeapp"
     >> "$T/lower.log" 2>&1 &
 L_PID=$!; ab_track_pid "$L_PID"
 low_thumbs() { find "$DATA"/apps/lower/thumbs -name '*.jpg' -size +1024k 2>/dev/null | ab_count; }
-for _ in $(seq 30); do [ "$(low_thumbs)" -ge 2 ] && break; sleep 1; done
-expect "under 8 MiB the big thumbnails arrive" "$(low_thumbs)" '^([2-9]|[1-9][0-9]+)$'
+low_thumbs_arrived() { LOW_THUMBS=$(low_thumbs); [ "$LOW_THUMBS" -ge 2 ]; }
+ab_wait_until 90 low_thumbs_arrived \
+    || result FAIL "l. fewer than two big thumbnails arrived under 8 MiB within 90 s"
+expect "under 8 MiB the big thumbnails arrive" "$LOW_THUMBS" '^([2-9]|[1-9][0-9]+)$'
 echo $((1024 * 1024)) > "$T/limit"
-for _ in $(seq 100); do grep -q 'on its own as too large (HTTP 413' "$T/lower.log" && break; sleep 1; done
+ab_wait_until 240 grep -q 'on its own as too large (HTTP 413' "$T/lower.log" \
+    || result FAIL "l. the venue never held the big thumbnail within 240 s"
 grep -h 'though it took none or ones at least this big' "$T/lower.log" | head -1 | sed 's/^/  venue: /'
 grep -h 'on its own as too large' "$T/lower.log" | head -1 | sed 's/^/  venue: /'
 expect "after the wait a thumbnail is held" "$(grep -c 'on its own as too large (HTTP 413' "$T/lower.log")" '^[1-9][0-9]*$'
-sleep 8
-AGE=$(curl -s "$URL/api/apps" | jq -r '.[] | select(.id == "lower") | .ageSec | floor')
+ab_wait_until 60 app_fresh lower \
+    || result FAIL "l. no heartbeat age sample <= 5 s within 60 s (last ${AGE:-missing})"
 expect "heartbeats keep arriving after that (last ${AGE}s ago)" "$AGE" '^[0-5]$'
 kill -TERM $L_PID; ab_wait_or_fail $L_PID 20; wait $L_PID 2>/dev/null
 a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null; rm -f "$T/app.pid"

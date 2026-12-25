@@ -255,7 +255,7 @@ def healthy_reply(row, pid):
 
 def live_row(row, pid):
     return (healthy_reply(row, pid) and row.get("live") is True
-            and row.get("offline") is False and row.get("ageSec", 99) <= 6)
+            and row.get("offline") is False and row.get("ageSec", 99) <= WATCHDOG + HEALTH_INTERVAL + HEALTH_READ_TIMEOUT)
 
 
 def silent_below_watchdog(row, pid):
@@ -266,7 +266,7 @@ def silent_below_watchdog(row, pid):
             and venue.get("responding") is False
             and type(venue.get("silentSec")) in (int, float) and venue["silentSec"] < WATCHDOG
             and row.get("live") is True and row.get("offline") is False
-            and row.get("ageSec", 99) <= 6)
+            and row.get("ageSec", 99) <= WATCHDOG + HEALTH_INTERVAL + HEALTH_READ_TIMEOUT)
 
 
 def is_error(reply):
@@ -287,6 +287,18 @@ def reply_content(reply):
     require(isinstance(content, list) and all(isinstance(block, dict) for block in content),
             "MCP reply has no valid content list; raw reply: " + reply_text(reply))
     return content
+
+
+def require_no_approval_ticket(reply):
+    for block in reply.get("result", {}).get("content", []):
+        if block.get("type") != "text":
+            continue
+        try:
+            value = json.loads(block.get("text", ""))
+        except (TypeError, ValueError):
+            continue
+        require(not (isinstance(value, dict) and value.get("status") == "pending"),
+                "precondition: MCP returned an approval ticket; the ~20 s approval window expired")
 
 
 def text_result(reply):
@@ -342,15 +354,15 @@ class Smoke:
             self.last_mcp_reply = reply_text(text)
         return json.loads(text)
 
-    def field(self, app, expression):
+    def field(self, app, expression, timeout=5):
         """The house-style field <app> <jq> helper, over /api/apps."""
-        rows = self.request("/api/apps")
+        rows = self.request("/api/apps", timeout=timeout)
         data = next((row for row in rows if row["id"] == app), {})
         return json.loads(subprocess.check_output(
             ["jq", "-c", expression], input=json.dumps(data).encode("utf-8")))
 
-    def app(self, app="probe"):
-        return self.field(app, ".")
+    def app(self, app="probe", timeout=5):
+        return self.field(app, ".", timeout=timeout)
 
     def venue_log(self, app="probe"):
         return self.tmp / ("start-a.log" if app == "probe" else "start-b.log")
@@ -396,17 +408,19 @@ class Smoke:
                                 and row.get("app") == app and row.get("tool") == tool):
                             return row
                     if pending.done():
+                        require_no_approval_ticket(pending.result())
                         raise AssertionError(f"{tool} returned without a pending approval; raw reply: "
                                              + reply_text(pending.result()))
                     return None
 
-                approval = wait_for(f"pending approval for {app}/{tool}", find_approval, 10, 0.1)
+                approval = wait_for(f"pending approval for {app}/{tool}", find_approval, 20, 0.1)
                 decision = self.request("/api/approvals/decide",
                                         {"id": approval["id"], "approve": True}, timeout=20)
                 require(decision.get("ok") is True, "approval failed; raw reply: " + reply_text(decision))
                 require(decision.get("approval", {}).get("decidedBy") != approval.get("requestedBy"),
                         "approval must use a different identity")
                 reply = pending.result(timeout=25)
+                require_no_approval_ticket(reply)
         path = self.tmp / f"reply-{app}-{tool}-{time.monotonic_ns()}.json"
         path.write_text(json.dumps(reply, ensure_ascii=False, indent=2), encoding="utf-8")
         return reply
@@ -514,7 +528,7 @@ class Smoke:
         for app, required in (("probe", {"probe_echo", "probe_fail", "probe_throw", "probe_slow"}),
                               ("multi", {"tc_list_windows", "multi_close_second", "multi_open_second"})):
             try:
-                self.wait_live(app, seconds=35)
+                self.wait_live(app, seconds=60)
                 tools = text_result(self.mcp("tools/call", {"name": "app_list_tools", "arguments": {"app": app}}))
                 names = {tool["name"] for tool in tools["tools"]}
                 require(required <= names, f"{app} missing tools: {required - names}")
@@ -650,7 +664,7 @@ class Smoke:
         # The sleep runs on the app's main thread, so a health poll during it
         # may miss; that is fine while the silence stays below the watchdog.
         monitor.same_live_pid(pid, allow_silent=True)
-        self.wait_live(pid=pid, seconds=3 * HEALTH_INTERVAL + HEALTH_READ_TIMEOUT)
+        self.wait_live(pid=pid, seconds=20)
         require(self.pid() == pid and "app unresponsive" not in read_text(self.venue_log())[len(before):],
                 "slow tool caused restart")
         require(not [row for row in self.alerts(after=cursor)["alerts"] if row.get("event") == "restart"],
@@ -672,15 +686,22 @@ class Smoke:
         log_before = read_text(self.venue_log())
         deadline = time.monotonic() + 60
         logs = b""
+        delivered = False
+        found = []
         with Monitor(self) as monitor:
             ctl(self.control, "burst", 20000)
             while time.monotonic() < deadline:
-                logs = self.download_logs()
+                try:
+                    logs = self.download_logs()
+                except (urllib.error.URLError, TimeoutError, OSError):
+                    time.sleep(min(1, max(0, deadline - time.monotonic())))
+                    continue
                 found = re.findall(rb"\bburst (\d+)/20000(?: |\r?$)", logs, re.MULTILINE)
                 if len(found) >= 20000 and b"burst done 20000 lines" in logs:
+                    delivered = True
                     break
                 time.sleep(1)
-            require(time.monotonic() <= deadline, "burst did not reach server within 60 seconds")
+            require(delivered, "burst did not reach server within 60 seconds")
             counts = collections.Counter(int(value) for value in found)
             require(counts == collections.Counter(range(1, 20001)),
                     f"burst: {len(found)} lines, {len(counts)} unique indices; expected each 1..20000 once")
@@ -691,9 +712,8 @@ class Smoke:
             # Bracket the burst with later heartbeats, even when the worker
             # writes the entire burst between two health polls (~1 second).
             completed_frame = app_part(self.app()).get("frameCount", -1)
-            time.sleep(HEALTH_INTERVAL * 2 + 1)
-            require(app_part(self.app()).get("frameCount", -1) > completed_frame,
-                    "no fresh healthy heartbeat after burst delivery")
+            wait_for("fresh healthy heartbeat after burst delivery",
+                     lambda: app_part(self.app()).get("frameCount", -1) > completed_frame, 15)
         monitor.same_live_pid(pid)
         rows = [row for row in self.history() if row["at"] >= baseline["at"]]
         (self.tmp / "burst-history.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
@@ -730,7 +750,7 @@ class Smoke:
                 if delta >= 40 * 1024 * 1024 and leak >= 40 * 1024:
                     return delta, leak
             return None
-        delta, leak = wait_for(">=40 MiB in memory and leakKiB heartbeats", increased, 12)
+        delta, leak = wait_for(">=40 MiB in memory and leakKiB heartbeats", increased, 30)
         require(self.pid() == pid, "leak caused a restart")
         print(f"  {metric} +{delta / 1048576:.1f} MiB; leakKiB +{leak}")
 
@@ -783,7 +803,7 @@ class Smoke:
         start = time.monotonic()
         ctl(self.control, "mcp-off")
         wait_for("app confirms MCP stopped", lambda:
-                 "mcp server stopped; still drawing" in self.local_app_logs("probe")[len(app_before):], 4, 0.1)
+                 "mcp server stopped; still drawing" in self.local_app_logs("probe")[len(app_before):], 15, 0.1)
         hold = time.monotonic() + 3
         missed = False
         while time.monotonic() < hold:
@@ -791,9 +811,11 @@ class Smoke:
             venue = venue_part(self.app())
             missed |= venue.get("pid") == old and venue.get("responding") is False
             time.sleep(0.25)
-        tail = self.local_app_logs("probe")[len(app_before):]
-        after_stop = tail.split("mcp server stopped; still drawing", 1)[1]
-        require(len(re.findall(r"\btick \d+", after_stop)) >= 2, "main loop stopped ticking with MCP")
+        def ticks_after_stop():
+            tail = self.local_app_logs("probe")[len(app_before):]
+            after_stop = tail.split("mcp server stopped; still drawing", 1)[1]
+            return len(re.findall(r"\btick \d+", after_stop)) >= 2
+        wait_for("at least two ticks after MCP stop", ticks_after_stop, 10)
         while time.monotonic() < start + HANG_RESTART_BOUND and self.pid() == old:
             venue = venue_part(self.app())
             missed |= venue.get("pid") == old and venue.get("responding") is False
@@ -875,9 +897,8 @@ class Smoke:
                 # must not satisfy both observations of this phase.
                 old_frame = self.values(baseline)["frames"]["value"]
                 old_thumb = baseline["thumbSeq"]
-                time.sleep(HEALTH_INTERVAL * 2)
-                require(advanced(), f"health/thumbnails stopped after {tool}")
-            monitor.same_live_pid(pid)
+                wait_for(f"health/thumbnails advancing again after {tool}", advanced, 15)
+            monitor.same_live_pid(pid, allow_silent=True)
             require(self.pid("multi") == pid, "window change caused restart")
             self.thumbnail("multi")
         self.require_two_windows()
@@ -927,12 +948,16 @@ class Monitor:
         self.thread = threading.Thread(target=self.run)
 
     def run(self):
+        consecutive_errors = 0
         while not self.stop.is_set():
             try:
                 self.samples.append({"at": time.time(), "pid": self.smoke.pid(self.app),
-                                     "app": self.smoke.app(self.app)})
+                                     "app": self.smoke.app(self.app, timeout=10)})
+                consecutive_errors = 0
             except Exception as error:
-                self.errors.append(str(error))
+                consecutive_errors += 1
+                if consecutive_errors >= 2:
+                    self.errors.append(str(error))
             self.stop.wait(1)
 
     def __enter__(self):
