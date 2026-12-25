@@ -1335,7 +1335,8 @@ operators JSON show it. An unreadable registry grants no membership.
 
 An existing different binding requires `--replace`; binding the identical pair
 again succeeds without ending sessions. Unbinding or replacing a binding ends
-all dashboard sessions for that operator and prints the count. To remove a
+all dashboard sessions for that operator and prints the count, and also cancels
+that operator's outstanding login codes. To remove a
 person, run `anchorbolt-server token operator unbind-oidc NAME` (or
 `anchorbolt-server token operator revoke NAME` to remove the operator).
 An administrator should take the issuer and subject from the server log line

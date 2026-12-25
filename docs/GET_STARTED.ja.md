@@ -124,7 +124,7 @@ anchorbolt-server token operator bind-oidc NAME \
     --issuer 'https://accounts.google.com' --subject '<sub>'
 ```
 
-別のペアに変更するには `--replace` が必要です。同じペアの再設定は成功し、セッションは終了しません。紐付けの解除や置き換えでは、そのオペレーターのダッシュボードの全セッションを終了し、件数を表示します。人を外すときは `anchorbolt-server token operator unbind-oidc NAME`（オペレーター自体を削除するなら `anchorbolt-server token operator revoke NAME`）を実行してください。管理者は、送られてきたスクリーンショットではなく、サーバーログの行（`[oidc] not a member: ...`）から issuer と subject を取得してください。
+別のペアに変更するには `--replace` が必要です。同じペアの再設定は成功し、セッションは終了しません。紐付けの解除や置き換えでは、そのオペレーターのダッシュボードの全セッションを終了し、件数を表示するとともに、そのオペレーターの未使用のログインコードも取り消します。人を外すときは `anchorbolt-server token operator unbind-oidc NAME`（オペレーター自体を削除するなら `anchorbolt-server token operator revoke NAME`）を実行してください。管理者は、送られてきたスクリーンショットではなく、サーバーログの行（`[oidc] not a member: ...`）から issuer と subject を取得してください。
 
 信頼するのは issuer のホストの証明書と token endpoint のホストの証明書です（`--oidc-same-origin` なら1ホスト）。discovery は1時間キャッシュします。`--oidc-ca-file` を指定すると、その CA bundle だけを信頼します。接続と全体の5秒のタイムアウトは転送開始時から数えます。システムによっては名前解決にそれ以上かかる場合があります。ホスティング型の構成では、常に `--oidc-same-origin` を指定し、`--oidc-ca-file` は指定しないでください。
 

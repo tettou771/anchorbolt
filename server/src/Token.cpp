@@ -306,6 +306,11 @@ Stored bindOperatorOidcImpl(const string& dataDir, const string& name,
                 if (problem) *problem = "cannot end operator sessions; binding unchanged";
                 return false;
             }
+            if (token::revokeLoginCodesOf(dataDir, name) < 0) {
+                refused = true;
+                if (problem) *problem = "cannot end operator login codes; binding unchanged";
+                return false;
+            }
             if (ended) *ended = count;
         }
         if (jsafe::str(ops[name], "id").empty())
@@ -326,6 +331,7 @@ Stored unbindOperatorOidcImpl(const string& dataDir, const string& name, bool* h
         if (removed) {
             int count = token::revokeSessionsOf(dataDir, name);
             if (count < 0) { failed = true; return false; }
+            if (token::revokeLoginCodesOf(dataDir, name) < 0) { failed = true; return false; }
             if (ended) *ended = count;
         }
         return true;
@@ -1078,6 +1084,24 @@ optional<pair<string, string>> redeemCode(const string& dataDir, const string& c
     }
     if (changed) saveRegistry(dataDir, codesPath(dataDir), codes);
     return result;
+}
+
+int revokeLoginCodesOf(const string& dataDir, const string& name) {
+    Json codes = loadRegistry(codesPath(dataDir));
+    int64_t now = (int64_t)time(nullptr);
+    bool changed = pruneCodes(codes, now);
+    int count = 0;
+    for (auto it = codes.begin(); it != codes.end();) {
+        if (jsafe::str(*it, "kind") == "login" && jsafe::str(*it, "subject") == name) {
+            it = codes.erase(it);
+            ++count;
+            changed = true;
+        } else {
+            ++it;
+        }
+    }
+    if (changed && !saveRegistry(dataDir, codesPath(dataDir), codes)) return -1;
+    return count;
 }
 
 } // namespace token
