@@ -339,7 +339,9 @@ connection limit below serve's worker pool.
 
 `--threads` sizes that pool: serve keeps that many threads and grows to
 4 × `--threads` + 32 under load (the default 8 gives 64); raise it for many
-venues or open dashboards per server.
+venues or open dashboards per server. serve raises its open-file limit to fit
+the pool and its queue where the system allows; with a large `--threads`
+under systemd, also give the unit a matching `LimitNOFILE=`.
 
 Start `serve` with `--public-url` set to the https address people use:
 

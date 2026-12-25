@@ -10,12 +10,13 @@
 #   f. an unfinished request header is cut in 3-9 s
 #   g. an authenticated heartbeat frame is acknowledged
 #   h. Linux FD exhaustion: operator/token registries and acknowledged records survive
+#   i. a slow reader of the dashboard script gets a partial reply that ends by 60 s; normal downloads stay complete
 #
 #   scripts/dev/request-limits-smoke.sh [path to anchorbolt-server binary]
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
 # free ports. Needs python3, curl, jq. Never prints token values.
-# SMOKE_PORT / SMOKE_FD_PORT override ports; SMOKE_PORT_MIN / SMOKE_PORT_MAX
+# SMOKE_PORT / SMOKE_FD_PORT / SMOKE_SLOW_PORT override ports; SMOKE_PORT_MIN / SMOKE_PORT_MAX
 # set the range (lib/ports.sh).
 set +x
 set -u
@@ -32,7 +33,7 @@ for t in python3 curl jq; do
     command -v "$t" >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
-pick_port PORT FD_PORT
+pick_port PORT FD_PORT SLOW_PORT
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-request-limits.XXXXXX") || exit 2
 T=$(cd "$T" && pwd -P) || exit 2
@@ -281,7 +282,8 @@ check "c. logout with {} -> 400" immediate POST /api/logout 2 '{}' 400 2
 check "c. GET me with a chunk -> 400" immediate GET /api/me chunked hello 400 2
 check "c2. login with a small chunk -> 411 within 2 s" immediate POST /api/login chunked '{}' 411 2
 check "d. login with 20000 declared, no upload -> 413 within 2 s" immediate POST /api/login 20000 '' 413 2
-check "d. authenticated live view with a 20000-byte chunk -> 413" immediate POST /api/live/smk/view chunked oversized 413 5
+check "c2. authenticated live view with a chunk -> 411 within 2 s" immediate POST /api/live/smk/view chunked '{}' 411 2
+check "d. authenticated live view with 20000 declared -> 413" immediate POST /api/live/smk/view 20000 '' 413 2
 check "d. valid login still returns 200 and sets session cookie" login "$URL" "$OP" "$T/cookies" "$T/cookie"
 req -b "$T/cookies" "$URL/api/apps"
 check "d. signed-in apps returns 200" test "$CODE" = 200
@@ -389,8 +391,7 @@ fi
 
 if [ ! -d /proc/self/fd ]; then
     result SKIP "h. needs /proc (Linux)"
-    finish
-fi
+else
 
 # h. Only this second server inherits the low limit; CLI and clients do not.
 FD_DATA=$T/fd-data
@@ -400,7 +401,9 @@ FD_TOKEN=$("$SBIN" token agent new fdapp --data "$FD_DATA" 2> "$T/fd-agent.err" 
 if [ -z "$FD_OP" ] || [ -z "$FD_TOKEN" ]; then result FAIL "h. CLI credentials missing"; finish; fi
 printf '%s' "$FD_TOKEN" > "$T/fd-agent.token"
 (
-    ulimit -n 32 || exit 1
+    # Fix both limits so serve cannot raise the soft limit for this exhaustion probe.
+    ulimit -Sn 32 || exit 1
+    ulimit -Hn 32 || exit 1
     exec "$SBIN" serve --data "$FD_DATA" --port "$FD_PORT" --bind 127.0.0.1 --threads 1
 ) > "$T/fd-serve.log" 2>&1 &
 FD_PID=$!; ab_track_pid "$FD_PID"
@@ -654,4 +657,74 @@ check "h. serve is still running and answers signed-in apps" fd_apps
 kill "$FD_PID" 2>/dev/null
 ab_wait_or_fail "$FD_PID" 20; wait "$FD_PID" 2>/dev/null
 FD_PID=
+fi
+
+# i. A third server models a small kernel send queue on Linux and macOS.
+SLOW_URL=http://127.0.0.1:$SLOW_PORT
+ANCHORBOLT_TEST_SNDBUF=4096 "$SBIN" serve --data "$T/slow-data" --port "$SLOW_PORT" \
+    --bind 127.0.0.1 --threads 2 > "$T/slow-serve.log" 2>&1 &
+SLOW_PID=$!; ab_track_pid "$SLOW_PID"
+if ! ab_wait_until 30 ready "$SLOW_PID" "$SLOW_URL"; then
+    result FAIL "i. serve did not start within 30 s"
+    finish
+fi
+slow_reader() {
+    python3 -I - "$SLOW_PORT" "$T" <<'PYTHON'
+import pathlib, re, socket, subprocess, sys, time
+port, scratch = int(sys.argv[1]), pathlib.Path(sys.argv[2])
+base = f"http://127.0.0.1:{port}"
+page = subprocess.check_output(["curl", "-fsS", "--max-time", "5", base + "/"], timeout=6)
+path = re.search(rb"/assets/dashboard\.[0-9a-f]+\.js", page).group().decode()
+reply, eof = bytearray(), False
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+    sock.settimeout(2)
+    sock.connect(("127.0.0.1", port))
+    start = time.monotonic()
+    sock.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                  "Connection: close\r\n\r\n").encode())
+    next_read = start
+    # Read slowly for 36 s (past the 30 s reply deadline plus one write
+    # wait), then drain at full speed: a server that stopped the reply gives
+    # EOF with a partial body at once; one still writing would now deliver
+    # the whole script, which fails the check below.
+    while time.monotonic() - start < 36:
+        time.sleep(max(0, next_read - time.monotonic()))
+        # recv may return less than requested; consume exactly one 512-byte
+        # budget per second, including when TCP splits it into small pieces.
+        budget = 512
+        while budget:
+            chunk = sock.recv(budget)
+            if not chunk:
+                eof = True
+                break
+            reply.extend(chunk)
+            budget -= len(chunk)
+        if eof:
+            break
+        next_read += 1
+    while not eof and time.monotonic() - start < 60:
+        try:
+            chunk = sock.recv(65536)
+        except socket.timeout:
+            continue
+        if not chunk:
+            eof = True
+        reply.extend(chunk)
+    elapsed = time.monotonic() - start
+headers, separator, body = reply.partition(b"\r\n\r\n")
+assert separator and headers.startswith(b"HTTP/1.1 200 "), "missing 200 response"
+full_length = int(re.search(rb"(?im)^Content-Length: (\d+)\r?$", headers).group(1))
+print(f"  i. slow reader: EOF={eof}, elapsed={elapsed:.3f}s, body={len(body)}/{full_length} bytes, wire={len(reply)} bytes", flush=True)
+# A normal curl on this same small-buffer serve must still get every byte.
+head, output = scratch / "i-head", scratch / "i-script"
+run = subprocess.run(["curl", "-fsS", "--max-time", "10", "-D", str(head), "-o", str(output), base + path], timeout=11)
+normal_length = int(re.search(rb"(?im)^Content-Length: (\d+)\r?$", head.read_bytes()).group(1))
+actual = output.stat().st_size
+print(f"  i. normal curl: body={actual}/{normal_length} bytes", flush=True)
+assert run.returncode == 0 and actual == normal_length == full_length, "normal download incomplete"
+assert eof and 30 <= elapsed <= 60 and len(body) < full_length, "slow reader did not end within 60 s with a partial reply"
+PYTHON
+}
+check "i. slow public reply ends by 60 s (partial); normal curl receives the complete script" slow_reader
 finish

@@ -129,7 +129,7 @@ namespace {
 // Timed routes require Content-Length: httplib reads chunk framing and trailers
 // without calling the receiver, so a chunked body cannot enforce this deadline.
 constexpr size_t kSmallBody = 16 * 1024;      // Credentials, OAuth forms and live view preferences.
-constexpr int kBodySeconds = 10;             // Bound unauthenticated body reads and OAuth forms.
+constexpr int kBodySeconds = 10;             // Bound pre-sign-in, dashboard and OAuth form body reads.
 constexpr size_t kDashboardBody = 64 * 1024;  // Settings, descriptions, schedules and identity scopes.
 constexpr size_t kToolBody = 1024 * 1024;     // MCP and dashboard tool arguments may be large.
 constexpr size_t kInputBody = 256 * 1024;     // Up to 64 input calls in one request.
@@ -164,30 +164,30 @@ const vector<Route>& routeTable() {
         {"POST", "/oauth/consent", Caller::Dashboard, 1, true, "session checked before reading body", kSmallBody, kBodySeconds},
         {"GET", "/api/ai-clients", Caller::Dashboard, 1, true, "own clients; open mode returns offered=false", 0, 0},
         {"POST", "/api/ai-clients/revoke", Caller::Dashboard, 1, true, "own grant, or any grant for admin", kSmallBody, kBodySeconds},
-        {"POST", "/api/my/login-code", Caller::Dashboard, 1, false, "requires an operator identity; no shares or open mode", kSmallBody, 0},
-        {"POST", "/api/admin/group", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
-        {"POST", "/api/admin/app/hide", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
-        {"POST", "/api/app/description", Caller::Dashboard, 2, true, "", kDashboardBody, 0},
-        {"POST", "/api/app/scheduled-hours", Caller::Dashboard, 2, true, "", kDashboardBody, 0},
+        {"POST", "/api/my/login-code", Caller::Dashboard, 1, false, "requires an operator identity; no shares or open mode", 0, 0},
+        {"POST", "/api/admin/group", Caller::Dashboard, 3, false, "", kDashboardBody, kBodySeconds},
+        {"POST", "/api/admin/app/hide", Caller::Dashboard, 3, false, "", kDashboardBody, kBodySeconds},
+        {"POST", "/api/app/description", Caller::Dashboard, 2, true, "", kDashboardBody, kBodySeconds},
+        {"POST", "/api/app/scheduled-hours", Caller::Dashboard, 2, true, "", kDashboardBody, kBodySeconds},
         {"GET", "/api/tenant", Caller::Dashboard, 1, false, "", 0, 0},
-        {"POST", "/api/tenant/description", Caller::Dashboard, 2, true, "", kDashboardBody, 0},
+        {"POST", "/api/tenant/description", Caller::Dashboard, 2, true, "", kDashboardBody, kBodySeconds},
         {"GET", "/api/approvals", Caller::Dashboard, 1, false, "listing; deciding has a separate session gate", 0, 0},
-        {"POST", "/api/approvals/decide", Caller::Dashboard, 2, true, "", kDashboardBody, 0},
+        {"POST", "/api/approvals/decide", Caller::Dashboard, 2, true, "", kDashboardBody, kBodySeconds},
         {"GET", "/api/admin/sinks", Caller::Dashboard, 3, false, "", 0, 0},
-        {"POST", "/api/admin/sinks", Caller::Dashboard, 3, false, "", kSinkBody, 0},
-        {"POST", "/api/admin/sinks/test", Caller::Dashboard, 3, false, "", kSinkBody, 0},
+        {"POST", "/api/admin/sinks", Caller::Dashboard, 3, false, "", kSinkBody, kBodySeconds},
+        {"POST", "/api/admin/sinks/test", Caller::Dashboard, 3, false, "", kSinkBody, kBodySeconds},
         {"GET", "/api/admin/operators", Caller::Dashboard, 3, false, "", 0, 0},
-        {"POST", "/api/admin/operator/new", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
+        {"POST", "/api/admin/operator/new", Caller::Dashboard, 3, false, "", kDashboardBody, kBodySeconds},
         {"GET", "/api/admin/shares", Caller::Dashboard, 3, false, "", 0, 0},
-        {"POST", "/api/admin/share/new", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
-        {"POST", "/api/admin/share/revoke", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
-        {"POST", "/api/admin/operator/revoke", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
-        {"POST", "/api/admin/operator/scope", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
+        {"POST", "/api/admin/share/new", Caller::Dashboard, 3, false, "", kDashboardBody, kBodySeconds},
+        {"POST", "/api/admin/share/revoke", Caller::Dashboard, 3, false, "", kDashboardBody, kBodySeconds},
+        {"POST", "/api/admin/operator/revoke", Caller::Dashboard, 3, false, "", kDashboardBody, kBodySeconds},
+        {"POST", "/api/admin/operator/scope", Caller::Dashboard, 3, false, "", kDashboardBody, kBodySeconds},
         {"GET", "/api/admin/agents", Caller::Dashboard, 3, false, "", 0, 0},
-        {"POST", "/api/admin/agent/revoke", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
-        {"POST", "/api/admin/pair-code", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
-        {"POST", "/api/admin/login-code", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
-        {"POST", R"(/api/command/([^/]+))", Caller::Dashboard, 2, true, "", kToolBody, 0},
+        {"POST", "/api/admin/agent/revoke", Caller::Dashboard, 3, false, "", kDashboardBody, kBodySeconds},
+        {"POST", "/api/admin/pair-code", Caller::Dashboard, 3, false, "", kDashboardBody, kBodySeconds},
+        {"POST", "/api/admin/login-code", Caller::Dashboard, 3, false, "", kDashboardBody, kBodySeconds},
+        {"POST", R"(/api/command/([^/]+))", Caller::Dashboard, 2, true, "", kToolBody, kBodySeconds},
         {"GET", R"(/api/image/([^/]+)/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
         {"GET", R"(/api/logdays/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
         {"GET", R"(/api/logdownload/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
@@ -200,8 +200,8 @@ const vector<Route>& routeTable() {
         {"GET", R"(/api/thumb/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
         {"GET", R"(/api/live/([^/]+))", Caller::Dashboard, 2, false, "liveRefused checks kLiveMinRank", 0, 0},
         {"GET", R"(/api/live/([^/]+)/stream)", Caller::Dashboard, 2, false, "liveRefused checks kLiveMinRank", 0, 0},
-        {"POST", R"(/api/live/([^/]+)/view)", Caller::Dashboard, 2, false, "liveRefused checks kLiveMinRank", kSmallBody, 0},
-        {"POST", R"(/api/input/([^/]+))", Caller::Dashboard, 2, true, "", kInputBody, 0},
+        {"POST", R"(/api/live/([^/]+)/view)", Caller::Dashboard, 2, false, "liveRefused checks kLiveMinRank", kSmallBody, kBodySeconds},
+        {"POST", R"(/api/input/([^/]+))", Caller::Dashboard, 2, true, "", kInputBody, kBodySeconds},
         {"POST", R"(/api/v/([^/]+)/records)", Caller::Venue, 0, false, "", kVenueBody, 0},
         {"POST", R"(/api/v/([^/]+)/log)", Caller::Venue, 0, false, "", kLogBody, 0},
         {"POST", R"(/api/v/([^/]+)/control)", Caller::Venue, 0, false, "", kVenueBody, 0},
@@ -226,6 +226,43 @@ const Route* findRoute(const string& method, const string& pattern) {
     for (const auto& r : routeTable())
         if ((method == "HEAD" ? "GET" : method) == r.method && pattern == r.pattern) return &r;
     return nullptr;
+}
+
+BodyRefusalThrottle::BodyRefusalThrottle(Clock now) : now_(std::move(now)) {}
+
+size_t BodyRefusalThrottle::record(int status) {
+    lock_guard<mutex> lock(mutex_);
+    auto now = now_();
+    auto& w = windows_[status];
+    ++w.count;
+    if (w.logged && now - w.last < chrono::minutes(1)) return 0;
+    size_t count = w.count;
+    w.count = 0;
+    w.last = now;
+    w.logged = true;
+    return count;
+}
+
+void logBodyRefusal(const httplib::Request& req, const httplib::Response& res) {
+    const char* reason = nullptr;
+    switch (res.status) {
+    case 400:
+        if (res.body.find("this endpoint takes no request body") != string::npos)
+            reason = "endpoint takes no request body";
+        break;
+    case 408: reason = "request body timeout"; break;
+    case 411: reason = "body without Content-Length"; break;
+    case 413: reason = "request body too large"; break;
+    }
+    if (!reason) return;
+    static BodyRefusalThrottle throttle;
+    size_t count = throttle.record(res.status);
+    if (!count) return;
+    const auto* route = findRoute(req.method, req.matched_route);
+    // Only table patterns enter logs, never a path, query or credential from the client.
+    string last = route ? string(route->method) + " " + route->pattern : "an unmatched route";
+    tc::logWarning("anchorbolt") << "refused " << count << " request(s) in the last minute with "
+        << res.status << " (" << reason << "), last on " << last;
 }
 
 namespace {
@@ -667,7 +704,8 @@ int cmdSelftest(const vector<string>& args) {
             check(string("body policy ") + r.method + " " + r.pattern,
                   (string(r.method) != "GET" || r.maxBody == 0) &&
                   r.maxBody <= serveimpl::kMaxPayloadBytes && r.bodySec >= 0 &&
-                  (!(r.caller == Caller::PreAuth || r.caller == Caller::Public) || !r.maxBody || r.bodySec > 0));
+                  (!(r.caller == Caller::PreAuth || r.caller == Caller::Public ||
+                     (r.caller == Caller::Dashboard && string(r.method) == "POST")) || !r.maxBody || r.bodySec > 0));
             if (!r.maxBody) ++noBody;
             else if (r.bodySec) ++timed;
             else ++sized;
@@ -681,6 +719,48 @@ int cmdSelftest(const vector<string>& args) {
                   r.hasGate == needsGate && (r.first == "GET" ? r.kind == HandlerKind::Get :
                       r.kind == HandlerKind::WrappedPost || r.kind == HandlerKind::ContentReaderPost));
         }
+    }
+
+    {
+        chrono::steady_clock::time_point now{};
+        BodyRefusalThrottle throttle([&] { return now; });
+        check("body refusal first logs", throttle.record(411) == 1);
+        now += chrono::seconds(30);
+        check("body refusal within minute counts", throttle.record(411) == 0);
+        check("body refusal statuses independent", throttle.record(413) == 1);
+        now += chrono::seconds(30);
+        check("body refusal next minute logs pending count", throttle.record(411) == 2);
+        check("body refusal resets pending count", throttle.record(411) == 0);
+        now += chrono::minutes(1);
+        check("body refusal next window count", throttle.record(411) == 2);
+    }
+    {
+        using namespace serveimpl;
+        const uint64_t workers = 2 * kThreadGrowth + kMaxLiveStreams;
+        const size_t queued = kQueuedPerWorker * workers;
+        const uint64_t need = workers + queued + kFileMargin;
+        auto enough = fileLimitPlan(2, need, need);
+        check("file limit enough already", enough.soft == need && enough.queued == queued &&
+              !enough.shrunk && !enough.insufficient);
+        auto raised = fileLimitPlan(2, 64, need);
+        check("file limit raise fixes it", raised.soft == need && raised.queued == queued &&
+              !raised.shrunk && !raised.insufficient);
+        auto shrunk = fileLimitPlan(2, 64, need - 20);
+        check("file limit hard cap shrinks queue", shrunk.soft == need - 20 &&
+              shrunk.queued == queued - 20 && shrunk.shrunk && !shrunk.insufficient);
+        auto floor = fileLimitPlan(2, 16, 32);
+        check("file limit workers do not fit: floor and warning", floor.soft == 32 &&
+              floor.queued == kMinQueued && floor.shrunk && floor.insufficient);
+        auto unlimited = fileLimitPlan(2, UINT64_MAX, UINT64_MAX);
+        check("file limit RLIM_INFINITY", unlimited.soft == UINT64_MAX && unlimited.queued == queued &&
+              !unlimited.shrunk && !unlimited.insufficient);
+        auto unlimitedHard = fileLimitPlan(2, 64, UINT64_MAX);
+        check("file limit unlimited hard raises only to need", unlimitedHard.soft == need &&
+              unlimitedHard.queued == queued && !unlimitedHard.shrunk && !unlimitedHard.insufficient);
+        auto failedRaise = fileLimitPlan(2, need - 20, need - 20);
+        check("file limit failed raise uses actual soft", failedRaise.soft == need - 20 &&
+              failedRaise.queued == queued - 20 && failedRaise.shrunk && !failedRaise.insufficient);
+        cout << "File limits: 7 arithmetic cases (auth-selftest)" << endl;
     }
 
     // Fake chunks and a clock advanced by the reader exercise both POST
@@ -795,7 +875,8 @@ int cmdSelftest(const vector<string>& args) {
             RouteRecorder routes(svr);
             serveimpl::ServeOptions opt;
             opt.threads = 2;
-            serveimpl::mountRoutes(svr, routes, opt, temp.path);
+            atomic<bool> precheck{true};
+            serveimpl::mountRoutes(svr, routes, opt, temp.path, {}, &precheck);
             int port = svr.bind_to_any_port("127.0.0.1");
             if (port < 0) throw runtime_error("cannot listen on 127.0.0.1");
             struct Running {
@@ -804,7 +885,6 @@ int cmdSelftest(const vector<string>& args) {
                 ~Running() {
                     server.stop();
                     if (worker.joinable()) worker.join();
-                    serveimpl::g_bodyPrecheck = true;
                 }
             } running{svr, thread([&] { svr.listen_after_bind(); })};
             svr.wait_until_ready();
@@ -855,7 +935,7 @@ int cmdSelftest(const vector<string>& args) {
                     if (openMode && request.path == "/api/admin/share/new") request.body = R"({"days":"invalid"})";
                     if (openMode && request.path == "/api/tenant/description") request.body = R"({"text":"\u0001"})";
                     request.body.resize(4096, ' ');
-                    serveimpl::g_bodyPrecheck = false;
+                    precheck = false;
                     auto after = client.send(request);
                     bool credentialRefusal = after && (after->status == 401 || after->status == 403);
                     // Credential refusals must arrive without the promised 4096
@@ -867,7 +947,7 @@ int cmdSelftest(const vector<string>& args) {
                         request.body.clear();
                         after = client.send(request);
                     }
-                    serveimpl::g_bodyPrecheck = true;
+                    precheck = true;
                     optional<httplib::Response> before;
                     if (credentialRefusal) {
                         string headers = request.method + " " + request.path + " HTTP/1.1\r\nHost: 127.0.0.1:" +
@@ -887,6 +967,27 @@ int cmdSelftest(const vector<string>& args) {
                     if (!same) cerr << "  precheck=" << (before ? to_string(before->status) + " " + before->body : "no reply")
                                     << "; handler=" << (after ? to_string(after->status) + " " + after->body : "no reply") << endl;
                 }
+            }
+            const dashboard::File* script = nullptr;
+            for (size_t i = 0; i < dashboard::kFileCount; ++i)
+                if (string(dashboard::kFiles[i].name) == "dashboard.js") script = &dashboard::kFiles[i];
+            check("dashboard script embedded " + label, script != nullptr);
+            if (script) {
+                string content(reinterpret_cast<const char*>(script->data), script->size);
+                auto full = client.Get(script->path);
+                auto head = client.Head(script->path);
+                auto range = client.Get(script->path, httplib::Headers{{"Range", "bytes=11-42"}});
+                auto multi = client.Get(script->path, httplib::Headers{{"Range", "bytes=11-42,51-82"}});
+                check("dashboard provider full body " + label, full && full->status == 200 &&
+                      full->body == content && full->get_header_value_u64("Content-Length") == script->size);
+                check("dashboard provider HEAD " + label, head && head->status == 200 &&
+                      head->body.empty() && head->get_header_value_u64("Content-Length") == script->size);
+                check("dashboard provider Range " + label, range && range->status == 206 &&
+                      range->body == content.substr(11, 32) &&
+                      range->get_header_value("Content-Range") == "bytes 11-42/" + to_string(script->size));
+                check("dashboard provider multiple ranges " + label, multi && multi->status == 206 &&
+                      multi->body.find(content.substr(11, 32)) != string::npos &&
+                      multi->body.find(content.substr(51, 32)) != string::npos);
             }
             string host = "Host: 127.0.0.1:" + to_string(port) + "\r\nConnection: close\r\n";
             auto get = client.Get("/api/login/options");
@@ -910,8 +1011,8 @@ int cmdSelftest(const vector<string>& args) {
             reply = rawRequest(port, liveView +
                                "Transfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n4001\r\n" +
                                string(kSmallBody + 1, 'x') + "\r\n0\r\n\r\n");
-            check("chunked authenticated route limit " + label, reply.rfind("HTTP/1.1 413 ", 0) == 0 &&
-                  reply.find("request body over the 16384 byte limit") != string::npos);
+            check("chunked signed-in dashboard body refused " + label, reply.rfind("HTTP/1.1 411 ", 0) == 0 &&
+                  reply.find("this endpoint needs a Content-Length body") != string::npos);
             reply = rawRequest(port, "POST /api/login HTTP/1.1\r\n" + host +
                                "Content-Type: application/json\r\nContent-Length: 20000\r\n\r\n");
             check("login length refused without reading " + label, reply.rfind("HTTP/1.1 413 ", 0) == 0 &&
@@ -919,8 +1020,8 @@ int cmdSelftest(const vector<string>& args) {
             reply = rawRequest(port, liveView +
                                "Transfer-Encoding: chunked\r\nContent-Type: multipart/form-data; boundary=test\r\n\r\n4001\r\n" +
                                string(kSmallBody + 1, 'x') + "\r\n0\r\n\r\n");
-            check("multipart cannot bypass raw body limit " + label, reply.rfind("HTTP/1.1 413 ", 0) == 0 &&
-                  reply.find("request body over the 16384 byte limit") != string::npos);
+            check("multipart cannot bypass timed body policy " + label, reply.rfind("HTTP/1.1 411 ", 0) == 0 &&
+                  reply.find("this endpoint needs a Content-Length body") != string::npos);
             reply = rawRequest(port, "POST /api/login HTTP/1.1\r\n" + host +
                                "Content-Type: multipart/form-data; boundary=test\r\nContent-Length: 10\r\n\r\n--test--\r\n");
             check("raw read restores handler content type " + label, reply.rfind("HTTP/1.1 415 ", 0) == 0 &&
@@ -970,7 +1071,6 @@ int cmdSelftest(const vector<string>& args) {
             check("unauthorized body refused without 100 Continue " + label,
                   reply.rfind("HTTP/1.1 401 ", 0) == 0 && reply.find("100 Continue") == string::npos);
         } catch (const exception& e) {
-            serveimpl::g_bodyPrecheck = true;
             check(string("gate agreement: ") + e.what(), false);
         }
     }
