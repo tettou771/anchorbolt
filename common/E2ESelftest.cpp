@@ -1477,12 +1477,19 @@ int crossOpen(const vector<string>& a) {
     streams("live", Kind::Live, Export::LiveKey);
 
     // The browser's tenant signed a rotation.
+    bool rotationOk = false;
     if (jsTenant) {
         auto rot = verifyRotation(unb64((*jj)["rotation"]), *jsTenant, 1);
-        r.check(rot && rot->generation == 2, "browser-made rotation verifies (generation 2 over 1)");
-        r.check(!verifyRotation(unb64((*jj)["rotation"]), *jsTenant, 2), "browser rotation refused at generation 2");
+        bool accepted = rot && rot->generation == 2;
+        bool refused = !verifyRotation(unb64((*jj)["rotation"]), *jsTenant, 2);
+        r.check(accepted, "browser-made rotation verifies (generation 2 over 1)");
+        r.check(refused, "browser rotation refused at generation 2");
+        rotationOk = accepted && refused;
     }
     cout << "cross-open: " << opened << " browser hpke messages opened" << endl;
+    // Shown in the smoke output: the browser signed, C++ verified.
+    cout << "cross-open: browser-signed rotation " << (rotationOk ? "verified" : "NOT verified")
+         << " by C++ (generation 2 over 1; refused at 2)" << endl;
     return r.report("cross-open");
 }
 
