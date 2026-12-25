@@ -1909,6 +1909,8 @@ async function refresh() {
     if (r.status === 401) { showLogin(); return; }
     apps = await r.json();
   } catch { return; }
+  // Signed in again (a poll that raced a session change saw 401 first).
+  document.getElementById('login').hidden = true;
   lastApps = apps;
 
   const grid = document.getElementById('grid');
@@ -2525,6 +2527,7 @@ byId('sOpAdd').addEventListener('click', async () => {
     const j = await r.json();
     stReveal('sOpToken', 'token for ' + j.name + ' (shown ONCE — copy it now):\n' + j.token +
       (j.disconnected ? '\nAI clients disconnected: ' + j.disconnected : ''));
+    if (j.signedIn) byId('login').hidden = true;   // this browser holds the new session
     byId('sOpName').value = ''; byId('sOpScope').value = '';
     loadSettingsOps();
   } else {

@@ -71,6 +71,7 @@ private:
         result = locks.back()->state();
         if (result == Stored::Ok) return;
         g_lockNotHad = path;
+        if (result == Stored::Failed) g_registryProblem = locks.back()->problem();
         logError("anchorbolt") << locks.back()->problem();
     }
     vector<unique_ptr<RegistryLock>> locks;
@@ -948,7 +949,8 @@ string mintOperator(const string& dataDir, const string& name,
     bool failed = false;
     Stored r = changeOperators(dataDir, [&](Json& ops) {
         Json sessions;
-        bool keepSession = session && ops.empty();
+        // Open mode only: a server that requires a login has no anonymous creator.
+        bool keepSession = session && ops.empty() && requester.empty() && !g_requireAuth;
         if (session && !keepSession && requester.rfind("os-", 0) == 0) {
             if (loadForChange(sessionsPath(dataDir), sessions) == Reg::Bad) { failed = true; return false; }
             keepSession = holdsCredential(ops, sessions, name, requester);
