@@ -9,17 +9,22 @@
 #        kat.json                ML-KEM-768 and ML-DSA-44 (ACVP, Wycheproof),
 #                                X-Wing, the RFC 10073 composite
 #        e2e-vectors.json        our own, of the suite as a whole
-#      and RFC 8032 Ed25519, the low-order X25519 points, the layouts, and
+#      and RFC 5869 HKDF, user key derivation from s and its abk1- text,
+#      RFC 8032 Ed25519, the low-order X25519 points, the layouts, and
 #      what must fail: changed HPKE messages and records, one valid half of a
 #      signature, a swapped public key, an old rotation generation or a
 #      rotation from an earlier key, the classical suite, wrong keys, changed
 #      metadata, names that are not UTF-8, small-order and non-canonical
 #      Ed25519 points. Records sealed and opened by several threads.
 #   b. the SHA-256 of server/dashboard/noble-pqc.js
-#   c. headless Chrome with server/dashboard/e2e.js: the same files, then HPKE
-#      messages and records sealed and opened both ways between C++ and the
-#      browser, with a rotation statement signed on each side and verified
-#      on the other. Twice: with the browser's own ML-KEM / ML-DSA (skipped
+#   c. headless Chrome with server/dashboard/e2e.js: the same files, HKDF,
+#      user key derivation from s and its abk1- text, then unsigned envelopes
+#      (format version 2), key records and epoch records sealed and opened both
+#      ways between C++ and the browser, with the key_id-before-decapsulation
+#      check and rotation and off statements signed on each side and verified
+#      on the other, with statement signing keys from the user key.
+#      Each side also derives the other side's tenant keys
+#      from its user key. Twice: with the browser's own ML-KEM / ML-DSA (skipped
 #      when it has none) and with noble-pqc.js.
 #      Also the browser's own versions of what must fail, overlapping calls,
 #      and what e2e.js leaves unwiped
