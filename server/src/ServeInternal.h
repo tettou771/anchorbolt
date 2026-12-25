@@ -792,7 +792,7 @@ bool retentionDaysDiffer(const limits::Retention& r);
 string retentionDaysText(const limits::Retention& r);
 void pruneData(const fs::path& dataDir, const limits::Retention& retention);
 
-// Defined in Serve.cpp.
+// Defined in ServeResults.cpp.
 Json mcpJson(const Json& j);
 Json mcpFromRelay(const Json& r, const string& failMsg);
 
@@ -806,4 +806,11 @@ extern const vector<CommandGroup> kCommandGroups;
 bool setAllowedCommands(const string& list, string& err);
 bool groupAllowed(const string& group);
 string allowedGroupsText();
+
+// Defined in ServeResults.cpp.
+Json mcpText(const string& s);
+Json mcpImage(const vector<unsigned char>& jpg, const Json& meta);
+
+// Defined in ServeMetadata.cpp.
+int64_t steadySec(chrono::steady_clock::time_point t);
 } // namespace serveimpl
