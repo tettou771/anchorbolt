@@ -1015,6 +1015,9 @@
           r.check(await E2E.openEnvelope(t, m, bytes) === null && calls === 0, what + ' refused before decapsulation');
         }
         calls = 0;
+        r.check(await E2E.openEnvelope(t, { ...m, tenantId: t.tenantId + 'x' }, sealed.envelope) === null && calls === 0,
+          'wrong tenant metadata refused before decapsulation');
+        calls = 0;
         const opened = await E2E.openEnvelope(t, m, sealed.envelope);
         try { r.check(opened && equal(opened.pt, ek) && calls === 1, 'matching envelope decapsulates exactly once'); }
         finally { if (opened) E2E.wipe(opened.pt); }
@@ -1043,7 +1046,7 @@
       r.check(key && equal(await E2E.openEpochRecord(key, h, ct), pt), 'key record opens a record under the exported key');
       r.check(await E2E.openKeyRecord(t, m, sealed.envelope, Uint8Array.from(ek, (v) => v ^ 1)) === null, 'key record refuses another ek');
       for (const len of [7, 9]) {
-        const short = await E2E.sealEnvelope(t, m, new Uint8Array(len));
+        const short = await E2E.sealEnvelope(t, m, len === 7 ? ek.slice(0, 7) : E2E.concat(ek, H('a5')));
         r.check(await E2E.openKeyRecord(t, m, short.envelope, ek) === null, 'key record refuses plaintext length ' + len);
         r.check(await E2E.openKeyRecord(t, m, sealed.envelope, new Uint8Array(len)) === null, 'key record refuses ek length ' + len);
       }

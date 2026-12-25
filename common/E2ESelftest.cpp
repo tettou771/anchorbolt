@@ -1082,7 +1082,8 @@ void runKeyRecordTests(Results& r) {
     r.check(opened && opened->b == key.b, "key record exports data key");
     r.check(!openKeyRecord(t.sec, m, envelope, other), "key record refuses another ek");
     for (size_t n : {size_t(7), size_t(9)}) {
-        Bytes bad = sealEnvelope(t.sec.pub, m, Bytes(n));
+        Bytes pt = B(ek); pt.resize(n, 0xa5);
+        Bytes bad = sealEnvelope(t.sec.pub, m, pt);
         r.check(!openKeyRecord(t.sec, m, bad, ek), "key record refuses plaintext length " + to_string(n));
     }
     Meta changed = m; changed.kind = Kind::Log;
@@ -1244,7 +1245,8 @@ void runEpochSealerTests(Results& r) {
         EpochSealer concurrent(t.sec.pub, "app", 200, 1000, clock);
         mutex spool, results;
         atomic<uint64_t> seq{0};
-        vector<pair<uint64_t, EpochSealer::Sealed>> records;
+        struct Record { uint64_t seq; Bytes pt; EpochSealer::Sealed sealed; };
+        vector<Record> records;
         vector<thread> workers;
         atomic<int> failures{0};
         for (int i = 0; i < 4; i++) workers.emplace_back([&] {
@@ -1256,27 +1258,48 @@ void runEpochSealerTests(Results& r) {
                 auto rec = concurrent.seal((Kind)(1 + n % 8), n, 123, pt);
                 if (!rec) { failures++; continue; }
                 lock_guard<mutex> lk(results);
-                records.emplace_back(n, std::move(*rec));
+                records.push_back({n, pt, std::move(*rec)});
             }
         });
         for (auto& worker : workers) worker.join();
-        r.check(failures == 0 && records.size() == 64, "concurrent seals complete");
+        if (!ordered) {
+            for (int round = 0; round < 16; round++) {
+                uint64_t n = ++seq;
+                array<Bytes, 2> pts{B("left " + to_string(n)), B("right " + to_string(n))};
+                array<optional<EpochSealer::Sealed>, 2> pair;
+                atomic<int> ready{0};
+                workers.clear();
+                for (int i = 0; i < 2; i++) workers.emplace_back([&, i] {
+                    ready++;
+                    while (ready != 2) this_thread::yield();
+                    pair[i] = concurrent.seal((Kind)(1 + n % 8), n, 123, pts[i]);
+                });
+                for (auto& worker : workers) worker.join();
+                r.check(pair[0] && pair[1] && pair[0]->ek != pair[1]->ek,
+                        "concurrent same seq uses different epochs");
+                for (int i = 0; i < 2; i++) {
+                    if (!pair[i]) { failures++; continue; }
+                    records.push_back({n, pts[i], std::move(*pair[i])});
+                }
+            }
+        }
+        r.check(failures == 0 && records.size() == (ordered ? 64 : 96), "concurrent seals complete");
         map<EpochId, Secret32> keys;
         set<pair<EpochId, uint64_t>> used;
         bool allKeysOpened = true;
         for (auto& rec : records) {
-            if (rec.second.keyRecord) {
-                auto k = keyFor(rec.second);
+            if (rec.sealed.keyRecord) {
+                auto k = keyFor(rec.sealed);
                 if (!k) allKeysOpened = false;
-                if (k) keys.emplace(rec.second.ek, *k);
+                if (k) keys.emplace(rec.sealed.ek, *k);
             }
-            r.check(used.emplace(rec.second.ek, rec.first).second, "unique concurrent (ek, seq)");
+            r.check(used.emplace(rec.sealed.ek, rec.seq).second, "unique concurrent (ek, seq)");
         }
         r.check(allKeysOpened && !keys.empty(), "concurrent key records open");
         r.check(!ordered || keys.size() == 1, "outer spool mutex gives one epoch");
         for (auto& rec : records) {
-            auto it = keys.find(rec.second.ek);
-            r.check(it != keys.end() && openRecord(rec.second, it->second, (Kind)(1 + rec.first % 8), rec.first, 123) == optional<Bytes>(pt),
+            auto it = keys.find(rec.sealed.ek);
+            r.check(it != keys.end() && openRecord(rec.sealed, it->second, (Kind)(1 + rec.seq % 8), rec.seq, 123) == optional<Bytes>(rec.pt),
                     "concurrent record opens by ek");
         }
     }
