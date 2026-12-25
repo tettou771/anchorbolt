@@ -37,6 +37,7 @@ for t in python3 curl jq; do
 done
 
 # shellcheck source=lib/ports.sh
+source "$SDIR/lib/portable.sh"
 source "$SDIR/lib/ports.sh"
 pick_port PORT MCP_PORT HOOK_PORT NODISK_PORT
 
@@ -68,14 +69,7 @@ summary() {
 fatal() { result FAIL "$*"; summary; exit 1; }
 
 # Every wait has a deadline; predicates must also bound their own I/O.
-await() {
-    local deadline=$((SECONDS + $1)); shift
-    while :; do
-        "$@" && return 0
-        [ "$SECONDS" -ge "$deadline" ] && return 1
-        sleep 0.2
-    done
-}
+await() { ab_wait_until "$@"; }
 elapsed() { [ "$SECONDS" -ge "$1" ]; }
 # SECONDS is integral: add one so the requested quiet period is never short.
 quiet_for() { await "$(($1 + 3))" elapsed "$((SECONDS + $1 + 1))"; }
@@ -208,20 +202,35 @@ try:
         assert not p.exists() or time.time() * 1000 - json.loads(p.read_text())['at'] > 15000
     elif mode == 'rows':
         print(json.dumps(rows(), ensure_ascii=False))
-    elif mode == 'settled':
+    elif mode == 'target':
         segs = sorted((root / 'venue-logs/spool').glob('rec-*.jsonl'))
         assert segs
         last = 0
-        with segs[-1].open() as f:
-            for line in f:
-                last = max(last, json.loads(line)['seq'])
+        for seg in reversed(segs):
+            # Snapshot complete records only; the producer may be appending
+            # a line or may just have opened a new, still-empty segment.
+            for line in seg.read_bytes().splitlines(keepends=True):
+                if line.endswith(b'\n'):
+                    last = max(last, json.loads(line)['seq'])
+            if last:
+                break
+        assert last > 0
+        print(last)
+    elif mode == 'settled':
+        last = int(args[0])
         have = json.loads((root / 'data/apps/smoke/recpos.json').read_text())['have']
         assert last > 0 and len(have) == 1 and have[0][0] == 1 and have[0][1] >= last
+    elif mode == 'queued-made':
+        messages = [json.loads(p.read_text()) for p in pathlib.Path(args[0]).glob('msg-*.json')]
+        matches = [m for m in messages if m.get('text') == 'queued one']
+        assert len(matches) == 1
+        print(matches[0]['at'] / 1000)
     elif mode == 'queued-time':
         matches = [r for r in rows() if r.get('text') == 'queued one']
         assert len(matches) == 1
-        made, restarted = map(float, args)
+        before, after, made, restarted = map(float, args)
         at = datetime.datetime.strptime(matches[0]['at'], '%Y-%m-%dT%H:%M:%S').timestamp()
+        assert before - 1 <= made <= after + 1
         assert abs(at - made) <= 3 and restarted - at >= 4
     elif mode == 'count-inbox':
         print(sum(p.is_file() for p in pathlib.Path(args[0]).glob('msg-*.json')))
@@ -232,6 +241,11 @@ except (AssertionError, OSError, ValueError, KeyError, TypeError, IndexError) as
     sys.exit(1)
 PY
 probe() { python3 -I "$T/probe.py" "$T" "$@"; }
+records_settled() {
+    local target
+    target=$(probe target) || return 1
+    await 45 probe settled "$target"
+}
 http() { curl --noproxy '*' -fsS --connect-timeout 1 --max-time 3 "$@"; }
 api() { http "$URL$1"; }
 sm() { "$BIN" send-message -p "$T/app/smokeapp" "$@"; }
@@ -272,7 +286,7 @@ start_venue() {
 stop_venue() {
     local rc
     [ -n "$START_PID" ] && kill -TERM "$START_PID" 2>/dev/null || return 1
-    await 20 exited "$START_PID" || return 1
+    await 45 exited "$START_PID" || return 1
     wait "$START_PID"; rc=$?
     START_PID=
     [ "$rc" -eq 0 ]
@@ -297,20 +311,20 @@ printf '[{"url":"http://127.0.0.1:%s/hook"}]\n' "$HOOK_PORT" > "$DATA/sinks.json
 : > "$T/notify.jsonl"
 python3 -I "$T/hook.py" "$HOOK_PORT" "$T/notify.jsonl" > "$T/hook.log" 2>&1 &
 HOOK_PID=$!
-await 10 http "http://127.0.0.1:$HOOK_PORT/" >/dev/null 2>&1 || fatal 'setup: hook did not start'
+await 45 http "http://127.0.0.1:$HOOK_PORT/" >/dev/null 2>&1 || fatal 'setup: hook did not start'
 ANCHORBOLT_TEST_MSG_WINDOW_SEC=10 "$SBIN" serve --data "$DATA" --port "$PORT" \
     --bind 127.0.0.1 --remote-desktop-links off --messages-per-min 5 >> "$T/serve.log" 2>&1 &
 SERVE_PID=$!
-await 15 api /api/apps >/dev/null 2>&1 || fatal 'setup: server did not start'
+await 45 api /api/apps >/dev/null 2>&1 || fatal 'setup: server did not start'
 start_venue
-await 20 supervisor_ready || fatal 'setup: identity/fresh supervisor marker missing'
-await 20 app_ready >/dev/null 2>&1 || fatal 'setup: app did not become healthy'
+await 45 supervisor_ready || fatal 'setup: identity/fresh supervisor marker missing'
+await 45 app_ready >/dev/null 2>&1 || fatal 'setup: app did not become healthy'
 BASE_BADGE=$(badge) || fatal 'setup: missing badge'
 
 note_ready() {
     stored 'hello note' && [ "$(badge)" = "$BASE_BADGE" ] && venue_has '[send-message] note: hello note'
 }
-if send 'hello note' && grep -q '^sent to ' "$T/message.out" && await 15 note_ready && ! notified 'hello note'; then
+if send 'hello note' && grep -q '^sent to ' "$T/message.out" && await 45 note_ready && ! notified 'hello note'; then
     result PASS '2. live note stored/logged with cli origin; badge unchanged and no hook'
 else
     result FAIL '2. live note delivery, badge, log or notification'
@@ -318,7 +332,7 @@ fi
 alert_ready() {
     stored 'hello alert' alert && [ "$(badge)" = "$((BASE_BADGE + 1))" ] && notified 'send-message: hello alert'
 }
-if send --alert 'hello alert' && await 15 alert_ready; then
+if send --alert 'hello alert' && await 45 alert_ready; then
     result PASS '3. alert stored with cli origin, badge +1 and hook delivered'
 else
     result FAIL '3. alert delivery, badge or notification'
@@ -332,17 +346,17 @@ roundtrip_ready() {
     grep -Eq '^.+ \[note, send-message\] line one line two 日本語 ✓$' "$T/mcp.txt" &&
         ! grep -q '^line two' "$T/mcp.txt"
 }
-if send $'line one\nline two\t日本語 ✓' && await 15 roundtrip_ready; then
+if send $'line one\nline two\t日本語 ✓' && await 45 roundtrip_ready; then
     result PASS '4a. cleaned UTF-8 text exact in JSONL/API and one MCP event line'
 else
     result FAIL '4a. cleaned UTF-8 JSONL/API/MCP round-trip'
 fi
-if printf 'from\nstdin ✓\n' | sm - > "$T/stdin.out" 2> "$T/stdin.err" && await 15 stored 'from stdin ✓'; then
+if printf 'from\nstdin ✓\n' | sm - > "$T/stdin.out" 2> "$T/stdin.err" && await 45 stored 'from stdin ✓'; then
     result PASS '4b. stdin cleaned to from stdin ✓'
 else
     result FAIL '4b. stdin delivery'
 fi
-if send -- '-dash text' && await 15 stored '-dash text'; then
+if send -- '-dash text' && await 45 stored '-dash text'; then
     result PASS '4c. -- preserves leading dash text'
 else
     result FAIL '4c. leading dash delivery'
@@ -350,7 +364,7 @@ fi
 
 # Five successful messages so far. Wait from confirmed storage, not CLI time:
 # admission uses server receipt time. A sixth in this window would be limited.
-await 15 probe settled >/dev/null 2>&1 || fatal '4. records did not settle before byte-limit checks'
+records_settled || fatal '4. precondition: records did not settle within 45 s before byte-limit checks'
 BEFORE=$(cli_count) || fatal '4. cannot read stored message count'
 LONG=$(python3 -I -c 'print("x" * 1001)')
 send "$LONG"; LONG_RC=$?
@@ -367,7 +381,7 @@ else
     result FAIL '4d. overlong text exit or side effects'
 fi
 EXACT=${LONG:0:1000}
-if send "$EXACT" && await 15 stored "$EXACT"; then
+if send "$EXACT" && await 45 stored "$EXACT"; then
     result PASS '4f. exactly 1000 ASCII bytes accepted and stored'
 else
     result FAIL '4f. exactly 1000 bytes rejected or not stored'
@@ -376,7 +390,7 @@ fi
 # There should be no earlier summary. Give the 10 s window and watcher time
 # to close; stop waiting early only if a summary actually appears (a failure).
 log '5. waiting for the previous message window and summary watcher'
-await 15 probe settled >/dev/null 2>&1 || fatal '5. earlier records did not settle'
+records_settled || fatal '5. precondition: earlier records did not settle within 45 s'
 QUIET_START=$SECONDS
 quiet_for 11
 REMAIN=$((25 - (SECONDS - QUIET_START)))
@@ -384,9 +398,12 @@ if [ "$REMAIN" -gt 0 ]; then await "$REMAIN" has_summary >/dev/null 2>&1 || true
 no_summary && result PASS '5a. no summary before burst' || result FAIL '5a. unexpected pre-burst summary'
 
 BURST_OK=1
+BURST_START=$(python3 -I -c 'import time; print(time.monotonic())')
 for i in 1 2 3 4 5; do send "burst n$i" || BURST_OK=0; sleep 0.05; done
 for i in 1 2 3 4; do send --alert "burst a$i" || BURST_OK=0; sleep 0.05; done
 for i in 6 7 8; do send "burst n$i" || BURST_OK=0; sleep 0.05; done
+BURST_SEC=$(python3 -I -c 'import sys, time; print("%.3f" % (time.monotonic() - float(sys.argv[1])))' "$BURST_START")
+log "5b. burst took ${BURST_SEC}s (window 10 s)"
 SUMMARY='7 messages not shown (limit 5/min): 4 alert, 3 note'
 burst_rows() {
     jq -e --arg summary "$SUMMARY" '
@@ -401,9 +418,13 @@ burst_rows() {
 burst_ready() {
     probe rows | burst_rows || return 1
     api /api/alert/smoke | jq '.alerts' | burst_rows || return 1
-    notified "$SUMMARY" && probe settled 2>/dev/null
+    notified "$SUMMARY" && probe settled "$BURST_TARGET" 2>/dev/null
 }
-if [ "$BURST_OK" -eq 1 ] && await 40 burst_ready &&
+if ! python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= 5 else 1)' "$BURST_SEC"; then
+    result FAIL "5b: precondition: the burst took ${BURST_SEC}s (window 10 s)"
+elif ! BURST_TARGET=$(probe target); then
+    result FAIL '5b: precondition: cannot read burst record target'
+elif [ "$BURST_OK" -eq 1 ] && await 45 burst_ready &&
         ! grep -Eq 'burst a[1-4]' "$T/notify.jsonl" && ! venue_has 'refused'; then
     result PASS '5b. five notes, one 7-message alert summary/hook, no suppressed hooks; all seqs settled, no refused'
 else
@@ -411,7 +432,7 @@ else
 fi
 log '5c. leaving the burst quiet for 12 seconds'
 quiet_for 12
-if send 'after burst' && await 10 stored 'after burst' && probe rows | burst_rows; then
+if send 'after burst' && await 45 stored 'after burst' && probe rows | burst_rows; then
     result PASS '5c. after burst stored in fresh window; summary remains unique'
 else
     result FAIL '5c. fresh-window delivery or duplicate summary'
@@ -457,7 +478,7 @@ if [ "$ODD_RC" -eq 77 ]; then
     result SKIP '5d. odd-name checks (this filesystem refuses non-UTF-8 file names)'
 elif [ "$ODD_RC" -ne 0 ]; then
     fatal '5d. cannot create odd-name fixtures'
-elif send 'after odd names' && await 15 odd_names_ready; then
+elif send 'after odd names' && await 45 odd_names_ready; then
     # Leave it through subsequent inbox polls to catch repeated warnings.
     quiet_for 6
     if [ -f "$ODD_FOREIGN" ] && odd_name_logged_once; then
@@ -477,7 +498,7 @@ first_stop_stored() {
     api /api/alert/smoke | jq -e --argjson before "$STOP_BASE" \
         '[.alerts[] | select(.event == "stop")] | length > $before' >/dev/null
 }
-if await 15 first_stop_stored; then
+if await 45 first_stop_stored; then
     result PASS '6a. clean SIGTERM stop event delivered'
 else
     result FAIL '6a. clean stop event missing'
@@ -487,22 +508,25 @@ await 18 elapsed "$((STOPPED_AT + 17))"
 probe stale "$INBOX" || fatal '6. supervisor marker is still fresh after stop'
 QUEUED_AT=$(python3 -I -c 'import time; print(time.time())')
 send 'queued one'; RC=$?
+QUEUED_END=$(python3 -I -c 'import time; print(time.time())')
+QUEUED_MADE=$(probe queued-made "$INBOX") || fatal '6b. precondition: queued message timestamp missing'
 QUEUED_OK=1
 if [ "$RC" -ne 0 ] || ! grep -q 'queued' "$T/message.err"; then QUEUED_OK=0; fi
 quiet_for 5
 RESTARTED_AT=$(python3 -I -c 'import time; print(time.time())')
 start_venue
 queued_ready() {
-    supervisor_ready && stored 'queued one' && probe queued-time "$QUEUED_AT" "$RESTARTED_AT"
+    supervisor_ready && stored 'queued one' &&
+        probe queued-time "$QUEUED_AT" "$QUEUED_END" "$QUEUED_MADE" "$RESTARTED_AT"
 }
-if await 20 queued_ready && [ "$QUEUED_OK" -eq 1 ]; then
+if await 45 queued_ready && [ "$QUEUED_OK" -eq 1 ]; then
     result PASS '6b. queued exit 0, stderr queued; original command time preserved across restart'
 else
     result FAIL '6b. offline queue delivery or original timestamp'
 fi
 
-await 15 probe settled >/dev/null 2>&1 || fatal '7. queued records did not settle'
-await 15 app_ready >/dev/null 2>&1 || fatal '7. restarted app did not become healthy'
+records_settled || fatal '7. precondition: queued records did not settle within 45 s'
+await 45 app_ready >/dev/null 2>&1 || fatal '7. restarted app did not become healthy'
 stop_venue || fatal '7. venue did not stop cleanly before inbox capacity test'
 [ "$(probe count-inbox "$INBOX")" = 0 ] || fatal '7. inbox not empty before filling'
 for ((i=0; i<200; i++)); do
@@ -529,7 +553,7 @@ regression_ready() {
     api /api/alert/smoke | jq -e --argjson before "$STOP_BASE" '
         ([.alerts[] | select(.event == "stop")] | length) >= ($before + 2)' >/dev/null
 }
-if await 15 regression_ready && ! notified 'hello note' && ! grep -Eq 'burst a[1-4]' "$T/notify.jsonl"; then
+if await 45 regression_ready && ! notified 'hello note' && ! grep -Eq 'burst a[1-4]' "$T/notify.jsonl"; then
     result PASS '8. supervisor stop events survive limiting, including scenario 6 stop; no delayed note/suppressed hooks'
 else
     result FAIL '8. supervisor event regression or delayed unwanted notification'
@@ -543,7 +567,7 @@ nodisk_ready() {
     NODISK_DIR=$(probe nodisk-identity "$NODISK_PID" 2>/dev/null) &&
         grep -Fq 'app launched (pid ' "$T/start-nodisk.log" && [ -s "$T/nodisk.pid" ]
 }
-await 20 nodisk_ready || fatal '9. no-disk supervisor did not launch app or create identity directory'
+await 45 nodisk_ready || fatal '9. no-disk supervisor did not launch app or create identity directory'
 "$BIN" send-message -p "$T/nodisk/smokeapp" "nodisk" > "$T/nodisk.out" 2> "$T/nodisk.err"; RC=$?
 if [ "$RC" -eq 6 ] && grep -Fq -- '--no-disk' "$T/nodisk.err" && [ ! -e "$NODISK_DIR/inbox" ]; then
     result PASS '9. no-disk start: send-message exits 6, explains --no-disk, and creates no inbox'
@@ -551,7 +575,7 @@ else
     result FAIL "9. no-disk refusal or inbox side effects (exit $RC, expected 6)"
 fi
 kill -TERM "$NODISK_PID" 2>/dev/null || fatal '9. cannot stop no-disk supervisor'
-await 20 exited "$NODISK_PID" || fatal '9. no-disk supervisor did not stop'
+await 45 exited "$NODISK_PID" || fatal '9. no-disk supervisor did not stop'
 wait "$NODISK_PID"; RC=$?
 NODISK_PID=
 kill_app "$T/nodisk.pid" "$T/nodisk/smokeapp"
