@@ -652,6 +652,10 @@
         mutable.seenKeys.push(nextHash);
         r.check(!!await pending, name + ': holder values are captured at entry');
       }
+      for (const field of ['ver', 'sigId', 'mode'])
+        r.check(!!await thrown(() => E2E.offSigInput({ ...off, fromHash, [field]: null })), 'offSigInput: null ' + field + ' is not a default');
+      for (const field of ['ver', 'sigId'])
+        r.check(!!await thrown(() => E2E.rotationSigInput({ ...rot, fromHash, [field]: null })), 'rotationSigInput: null ' + field + ' is not a default');
       const rotation = await E2E.signRotation(rot, t.signing);
       for (const change of ['hash', 'array']) {
         const seenKeys = [nextHash.slice()], pending = E2E.verifyRotation(rotation, t, { ...known, seenKeys });

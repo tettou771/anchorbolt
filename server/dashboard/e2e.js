@@ -1018,7 +1018,7 @@
 
   const encodeRotationBody = (r) => {
     need(r.fromHash, 32, 'a tenant key hash');
-    return concat(u8(r.ver ?? ROTATION_VERSION), beN(r.sigId ?? SIG_ID, 2), tenant16(r.tenantId), r.fromHash,
+    return concat(u8(r.ver === undefined ? ROTATION_VERSION : r.ver), beN(r.sigId === undefined ? SIG_ID : r.sigId, 2), tenant16(r.tenantId), r.fromHash,
       beN(r.generation, 8), putKeys(r.newKem, r.newSig), i64(r.timeMs));
   };
   const ROTATE_TAG = utf8('anchorbolt/rotate/v1');
@@ -1089,8 +1089,8 @@
   const OFF_TAG = utf8('anchorbolt/e2e-off/v1');
   const encodeOffBody = (o) => {
     need(o.fromHash, 32, 'a tenant key hash');
-    return concat(u8(o.ver ?? OFF_VERSION), beN(o.sigId ?? SIG_ID, 2), tenant16(o.tenantId), o.fromHash,
-      beN(o.generation, 8), u8(o.mode ?? OFF_MODE_KEEP_KEY), i64(o.timeMs), i64(o.expiresMs));
+    return concat(u8(o.ver === undefined ? OFF_VERSION : o.ver), beN(o.sigId === undefined ? SIG_ID : o.sigId, 2), tenant16(o.tenantId), o.fromHash,
+      beN(o.generation, 8), u8(o.mode === undefined ? OFF_MODE_KEEP_KEY : o.mode), i64(o.timeMs), i64(o.expiresMs));
   };
   const encodeOff = (o) => {
     need(o.sig, SIG_LEN, 'a signature');
