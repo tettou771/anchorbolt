@@ -114,7 +114,9 @@ trap 'exit 129' HUP
 start_serve() {  # [binary]
     "${1:-$SBIN}" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
-    for _ in $(seq 50); do
+    local deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null || break
         curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
@@ -159,7 +161,7 @@ def frame(items):   # [(header dict, body bytes)] -> a framed body (docs/PROTOCO
     return out
 
 
-def post_records(head, recs):
+def post_records(head, recs, timeout=60):
     """The batch header and spooled records {seq, at, kind, data} as one
     framed records request."""
     items = [(head, b"")]
@@ -171,13 +173,13 @@ def post_records(head, recs):
         else:
             b = r["data"]
         items.append((h, json.dumps(b).encode()))
-    return post("/api/v/%s/records" % app, frame(items), "application/vnd.anchorbolt.frames")
+    return post("/api/v/%s/records" % app, frame(items), "application/vnd.anchorbolt.frames", timeout=timeout)
 
 
-def post(path, body, ctype="application/json"):
+def post(path, body, ctype="application/json", timeout=60):
     """(status, json) or None when the server is unreachable."""
     try:
-        c = http.client.HTTPConnection(host, port, timeout=10)
+        c = http.client.HTTPConnection(host, port, timeout=timeout)
         c.request("POST", path, body if isinstance(body, bytes) else json.dumps(body),
                   {"Authorization": "Bearer " + token, "Content-Type": ctype})
         r = c.getresponse()
@@ -266,16 +268,24 @@ def spool_tag(sp):   # as the server tags record rows ("sp")
     return "%08x" % h
 
 
+def retry_transport(call):
+    deadline = time.monotonic() + 60
+    while True:
+        reply = call(max(0.001, deadline - time.monotonic()))
+        if reply is not None or time.monotonic() >= deadline:
+            return reply
+
+
 def probe(bad):
     """What the server reports now against what the venue made."""
     made = st["next"] - 1
-    r = post_records({"proto": 0, "version": VER, "spool": st["spool"], "from": 1,
-                      "sentAt": int(time.time() * 1000)}, [])
+    r = retry_transport(lambda timeout: post_records({"proto": 0, "version": VER, "spool": st["spool"], "from": 1,
+                      "sentAt": int(time.time() * 1000)}, [], timeout=timeout))
     if r is None or r[0] != 200 or r[1].get("seq") != made or r[1].get("ahead"):
         bad.append("server reports records %s, stored up to %d" % (r and r[1], made))
     # A batch that claims a wrong prev gets the server's position back (409).
-    r = post("/api/v/%s/log" % app, {"proto": 0, "version": VER, "src": "app", "file": st["file"], "end": 0,
-                                     "lines": [], "prev": {"file": "probe", "end": 1}})
+    r = retry_transport(lambda timeout: post("/api/v/%s/log" % app, {"proto": 0, "version": VER, "src": "app", "file": st["file"], "end": 0,
+                                     "lines": [], "prev": {"file": "probe", "end": 1}}, timeout=timeout))
     want_pos = {"file": st["file"], "end": off(st["lines"])} if st["lines"] else None
     if r is None or r[0] != 409 or r[1].get("error") != "log_moved" or r[1].get("pos") != want_pos:
         bad.append("server reports log position %s, stored %s" % (r and r[1], want_pos))
@@ -300,7 +310,7 @@ if cmd == "run":
     if len(sys.argv) > 7:
         late_ms = int(time.mktime(time.strptime(sys.argv[7] + " 12:00:00", "%Y-%m-%d %H:%M:%S")) * 1000)
     end = time.time() + secs
-    while time.time() < end:
+    while time.time() < end or os.path.exists(statef + ".keep-running"):
         records_round(late_ms)
         if late_ms is None:
             logs_round()
@@ -439,9 +449,38 @@ if [ -d "$DATA/config" ]; then AD=$DATA/apps; else AD=$DATA; fi
 
 log "1. kill -9 mid-ingest"
 start_serve
+snapshot_next() {
+    for a in $APPS; do
+        jq -r '.next' "$T/state-$a.json" 2>/dev/null > "$T/previous-$a" || echo 1 > "$T/previous-$a"
+    done
+}
+venues_advanced() {
+    local a p n
+    for p in "${VENUE_PIDS[@]}"; do kill -0 "$p" 2>/dev/null || return 1; done
+    for a in $APPS; do
+        n=$(jq -r '.next' "$T/state-$a.json" 2>/dev/null)
+        [ -n "$n" ] && [ "$n" -gt "$(cat "$T/previous-$a")" ] || return 1
+    done
+}
+wait_ingesting() {
+    local deadline=$((SECONDS + 30)) p
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        for p in "${VENUE_PIDS[@]}"; do
+            kill -0 "$p" 2>/dev/null || { result FAIL "precondition: fake venue exited before mid-ingest kill; see $T/venue.log"; exit 1; }
+        done
+        venues_advanced && return 0
+        sleep 0.1
+    done
+    result FAIL "precondition: every venue must advance next before mid-ingest kill within 30 s; see $T/venue.log"; exit 1
+}
+for a in $APPS; do touch "$T/state-$a.json.keep-running"; done
+snapshot_next
 run_venues 6
-sleep 2; kill_serve; sleep 0.3; start_serve
-sleep 2; kill_serve; sleep 0.3; start_serve
+wait_ingesting; kill_serve
+start_serve
+snapshot_next
+wait_ingesting; kill_serve; start_serve
+for a in $APPS; do rm "$T/state-$a.json.keep-running"; done
 check "venues delivered everything after two kills" wait_venues
 check_all "after kill -9: positions match the rows, every record and line stored once"
 
@@ -466,7 +505,14 @@ log "3. a backlog into a compressed day, then lost position writes"
 OLD=$(ab_date days-ago 3)
 run_venues 1 "$OLD"; wait_venues
 kill_serve; start_serve          # the startup retention pass packs $OLD
-for _ in $(seq 50); do ls "$AD"/v1/heartbeat-"$OLD".jsonl.lz4 >/dev/null 2>&1 && break; sleep 0.1; done
+compressed() { [ -e "$AD/v1/heartbeat-$OLD.jsonl.lz4" ] && [ ! -e "$AD/v1/heartbeat-$OLD.jsonl" ]; }
+DEADLINE=$((SECONDS + 60))
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+    kill -0 "$SERVE_PID" 2>/dev/null || break
+    compressed && break
+    sleep 0.1
+done
+compressed || { result FAIL "precondition: retention did not finish compressing the old day within 60 s; see $T/serve.log"; exit 1; }
 check "old day compressed" sh -c "test -e '$AD/v1/heartbeat-$OLD.jsonl.lz4' -a ! -e '$AD/v1/heartbeat-$OLD.jsonl'"
 for a in $APPS; do cp "$AD/$a/recpos.json" "$T/old-recpos-$a.json"; done
 run_venues 1 "$OLD"; wait_venues

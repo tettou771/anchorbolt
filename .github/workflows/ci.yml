@@ -157,6 +157,18 @@ jobs:
           "$server" token agent new ci --data "$work/data" | grep -q 'tc-'
           "$server" token list --data "$work/data"
 
+      # The smoke jobs below run these two binaries.
+      - name: Upload Linux binaries
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-binaries
+          path: |
+            venue/bin/anchorbolt
+            server/bin/anchorbolt-server
+          retention-days: 3
+          if-no-files-found: error
+
       # The end of the Windows session is a stop: the test sends the
       # supervisor's hidden window what Windows sends at shutdown.
       - name: Windows session-end smoke
@@ -300,6 +312,186 @@ jobs:
           test ! -e "$XDG_CONFIG_HOME/systemd/user" && test ! -e "$XDG_CONFIG_HOME/autostart"
           test ! -e "$XDG_STATE_HOME/anchorbolt/kiosk-record.json"
           echo 'deploy without a terminal: no autostart entry, no exhibition setup'
+
+  # Every scripts/dev/*-smoke.sh on Linux, one per job, against the binaries
+  # the Linux build uploaded. A failed job names its smoke; its logs are
+  # uploaded. Non-blocking for now: `continue-on-error` keeps a failed smoke
+  # from failing the workflow, and `smoke result` reports the outcome. To make
+  # the smokes required, remove both `continue-on-error` lines.
+  smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        smoke:
+          - app-connections
+          - app-replies
+          - auth
+          - command-http
+          - command-limits
+          - dashboard
+          - e2e
+          - history-compression
+          - ingest-recovery
+          - keepalive
+          - live-modes
+          - log-resend
+          - mcp-token
+          - no-disk
+          - oauth
+          - oidc
+          - push-thread
+          - real-app
+          - records
+          - remote-desktop
+          - scheduled-hours
+          - send-message
+          - shutdown
+    name: smoke (${{ matrix.smoke }})
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-binaries
+
+      # The binaries link GTK, GStreamer and FFmpeg: the build's packages.
+      # liblz4 (records compression), inotify-tools (remote-desktop),
+      # Xvfb and Mesa (real-app).
+      - name: Dependencies
+        run: |
+          chmod +x venue/bin/anchorbolt server/bin/anchorbolt-server
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev libx11-dev libxrandr-dev \
+            libxinerama-dev libxcursor-dev libxi-dev libasound2-dev libgtk-3-dev \
+            libcurl4-openssl-dev libfontconfig-dev libjpeg-turbo8-dev \
+            libavcodec-dev libavformat-dev libswscale-dev libavutil-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            jq curl liblz4-1 inotify-tools iproute2 procps tzdata
+          if [[ ${{ matrix.smoke }} == real-app ]]; then
+            sudo apt-get install -y build-essential cmake pkg-config xvfb \
+              libgl1-mesa-dri mesa-utils
+          fi
+          venue/bin/anchorbolt --version
+          server/bin/anchorbolt-server --version
+
+      # The browser smokes need Node 22 (WebSocket, fetch) and the runner's Chrome.
+      - uses: actions/setup-node@v4
+        if: matrix.smoke == 'dashboard' || matrix.smoke == 'e2e'
+        with:
+          node-version: 22
+
+      # real-app runs real TrussC apps: build them like venue/ and server/.
+      - uses: actions/checkout@v4
+        if: matrix.smoke == 'real-app'
+        with:
+          repository: TrussC-org/TrussC
+          ref: main
+          path: trussc
+      - name: Build the real-app test apps
+        if: matrix.smoke == 'real-app'
+        run: |
+          TC="$(cd trussc/core && pwd)"
+          for p in probeapp multiwinapp; do
+            d=scripts/dev/apps/$p
+            printf '%s\n' 'cmake_minimum_required(VERSION 3.20)' "project($p)" \
+              'include(${TRUSSC_DIR}/cmake/trussc_app.cmake)' 'trussc_app()' > "$d/CMakeLists.txt"
+            cmake -S "$d" -B "$d/build-ci" -DTRUSSC_DIR="$TC" -DCMAKE_BUILD_TYPE=Release
+            cmake --build "$d/build-ci" --parallel 4
+            test -x "$d/bin/$p"
+          done
+
+      - name: Run ${{ matrix.smoke }}-smoke.sh
+        id: run
+        run: |
+          set -o pipefail
+          export SMOKE_PORT_MIN=20000 SMOKE_PORT_MAX=29999 KEEP=1
+          export TMPDIR="$RUNNER_TEMP/smoke"
+          mkdir -p "$TMPDIR"
+          venue="$PWD/venue/bin/anchorbolt"
+          server="$PWD/server/bin/anchorbolt-server"
+          s=scripts/dev/${{ matrix.smoke }}-smoke.sh
+          case ${{ matrix.smoke }} in
+            auth|dashboard|oauth|oidc) args=("$server") ;;
+            real-app)
+              export PROBEAPP="$PWD/scripts/dev/apps/probeapp/bin/probeapp"
+              export MULTIWINAPP="$PWD/scripts/dev/apps/multiwinapp/bin/multiwinapp"
+              export REAL_APP_DISPLAY=xvfb LIBGL_ALWAYS_SOFTWARE=1
+              args=("$venue") ;;
+            *) args=("$venue") ;;
+          esac
+          start=$SECONDS
+          rc=0
+          bash "$s" "${args[@]}" 2>&1 | tee "$TMPDIR/smoke-output.txt" || rc=$?
+          secs=$((SECONDS - start))
+          echo "${{ matrix.smoke }}-smoke: exit $rc after $secs s"
+          # Skipped checks are listed in the job summary: a skip is not coverage.
+          grep -aoE '\bSKIP\b:? .*' "$TMPDIR/smoke-output.txt" | sed -E 's/^SKIP:? +//' |
+            sort -u > "$TMPDIR/skips.txt" || true
+          skips=$(wc -l < "$TMPDIR/skips.txt")
+          {
+            echo "### ${{ matrix.smoke }}-smoke: exit $rc, $secs s, $skips skipped"
+            sed 's/^/- SKIP /' "$TMPDIR/skips.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ $skips == 0 ]] || echo "::notice title=${{ matrix.smoke }}-smoke::$skips check(s) skipped (see the job summary)"
+          # A smoke that skipped as a whole did not test anything.
+          if [[ $rc == 0 ]] && grep -Eq '^SKIP: ' "$TMPDIR/smoke-output.txt"; then
+            echo "::error::${{ matrix.smoke }}-smoke skipped as a whole"; rc=1
+          fi
+          exit "$rc"
+
+      # `continue-on-error` makes the matrix report success to later jobs,
+      # so each job records its own outcome for `smoke result`.
+      - name: Record the outcome
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/outcome"
+          echo "${{ matrix.smoke }} ${{ steps.run.outcome }}" > "$RUNNER_TEMP/outcome/${{ matrix.smoke }}.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-outcome-${{ matrix.smoke }}
+          path: ${{ runner.temp }}/outcome/${{ matrix.smoke }}.txt
+          retention-days: 3
+
+      # Logs only: data dirs (token stores, cookie jars) stay on the runner.
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-logs-${{ matrix.smoke }}
+          path: |
+            ${{ runner.temp }}/smoke/**/*.log
+            ${{ runner.temp }}/smoke/**/*.out
+            ${{ runner.temp }}/smoke/**/*.err
+            ${{ runner.temp }}/smoke/smoke-output.txt
+          retention-days: 7
+          if-no-files-found: ignore
+
+  smoke-result:
+    name: smoke result
+    needs: smoke
+    if: always()
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: smoke-outcome-*
+          merge-multiple: true
+          path: outcome
+      - name: All smokes passed
+        env:
+          EXPECTED: 23
+        run: |
+          cat outcome/*.txt | sort
+          n=$(cat outcome/*.txt | wc -l)
+          bad=$(grep -vc ' success$' outcome/*.txt | awk -F: '{s += $2} END {print s + 0}')
+          echo "$n of $EXPECTED smokes reported, $bad not successful"
+          [[ $n == "$EXPECTED" && $bad == 0 ]]
 
   macos:
     runs-on: macos-latest
