@@ -2,12 +2,14 @@
 # Request body limits smoke test over real HTTP. Checks:
 #   a. missing/wrong credentials refused within 2 s, without 100 Continue
 #   b. pre-sign-in trickles cut in 8-17 s; venue 408 has the JSON error shape
+#   b2. a first-byte stall gets 408 in 4-17 s
 #   c. body-less routes reject Content-Length and chunked bodies (400)
+#   c2. timed routes reject chunked bodies (411) within 2 s
 #   d. login's 16 KiB limit (413), then a working login and session cookie
 #   e. 80 anonymous tricklers: ten signed-in requests, each within 1 s
 #   f. an unfinished request header is cut in 3-9 s
 #   g. an authenticated heartbeat frame is acknowledged
-#   h. Linux FD exhaustion: operator registry and acknowledged records survive
+#   h. Linux FD exhaustion: operator/token registries and acknowledged records survive
 #
 #   scripts/dev/request-limits-smoke.sh [path to anchorbolt-server binary]
 #
@@ -94,18 +96,19 @@ PY
 
 # A single slow sender. Read readiness wins over the next trickle; a failed
 # send is NOT proof of a refusal (drain the socket and inspect the response).
-trickle() {  # auth|body|header, path, method, content-type, token file or -, Expect or -
+trickle() {  # auth|body|first|header, path, method, content-type, token file or -, Expect or -
     python3 -I - "$PORT" "$VER" "$@" <<'PY'
 import io, http.client, json, pathlib, select, socket, sys, time
 port, version, mode, path, method, content_type, token_file, expect = sys.argv[1:]
-limit = {"auth": 2, "body": 17, "header": 9}[mode]
+limit = {"auth": 2, "body": 17, "first": 17, "header": 9}[mode]
 interval = 0.2 if mode == "auth" else 0.5
 headers = f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
 if mode == "header":
     headers += "X-Slow: "
 else:
     headers += f"Content-Type: {content_type}\r\nConnection: close\r\n"
-    headers += f"Content-Length: {1000 if mode == 'body' else 1000000}\r\n"
+    length = 100 if mode == "first" else 1000 if mode == "body" else 1000000
+    headers += f"Content-Length: {length}\r\n"
     if token_file != "-":
         headers += "Authorization: Bearer " + pathlib.Path(token_file).read_text().strip() + "\r\n"
     if expect != "-":
@@ -116,6 +119,8 @@ with socket.create_connection(("127.0.0.1", int(port)), timeout=2) as sock:
     start = time.monotonic()
     sock.sendall(headers.encode())
     end, next_byte = start + limit, start + interval
+    if mode == "first":
+        next_byte = end + 1  # never send a body byte
     while time.monotonic() < end:
         now = time.monotonic()
         readable, _, _ = select.select([sock], [], [], max(0, min(end, next_byte) - now))
@@ -154,15 +159,16 @@ with socket.create_connection(("127.0.0.1", int(port)), timeout=2) as sock:
             data += chunk
 print(f"  {method} {path}: {elapsed:.3f}s, {status if status is not None else 'closed' if closed else 'deadline'}", flush=True)
 ok = ((status == 401 and elapsed <= 2) if mode == "auth" else
-      (8 <= elapsed <= 17 and (status == 408 or (closed and not data))) if mode == "body" else
+      (8 <= elapsed <= 17 and status == 408) if mode == "body" else
+      (4 <= elapsed <= 17 and status == 408) if mode == "first" else
       (3 <= elapsed <= 9 and ((closed and not data) or (status is not None and 400 <= status < 500))))
-if ok and mode == "body" and path.startswith("/api/v/") and status == 408:
+if mode == "body" and path.startswith("/api/v/"):
     class BufferedSocket:
         def makefile(self, *args): return io.BytesIO(data)
     response = http.client.HTTPResponse(BufferedSocket())
     response.begin()
     body = json.loads(response.read())
-    ok = (response.getheader("Content-Type", "").startswith("application/json")
+    ok = (ok and response.getheader("Content-Type", "").startswith("application/json")
           and body.get("ok") is False and body.get("error") == "bad_request"
           and body.get("proto") == 0 and body.get("version") == version
           and isinstance(body.get("message"), str) and bool(body["message"]))
@@ -261,6 +267,7 @@ cat "$T/login-time.out"
 ab_wait_or_fail "$PAIR_PID" 22
 check "b. pair body cut in 8-17 s with venue JSON on 408" wait "$PAIR_PID"
 cat "$T/pair-time.out"
+check "b2. login first-byte stall -> 408 in 4-17 s" trickle first /api/login POST application/json - -
 
 if login "$URL" "$OP" "$T/cookies" "$T/cookie"; then
     result PASS "session established for body-less route checks"
@@ -272,8 +279,9 @@ check "c. GET me with hello -> 400" immediate GET /api/me 5 hello 400 2
 check "c. GET / with 16 MB declared, no upload -> 400 within 2 s" immediate GET / 16000000 '' 400 2
 check "c. logout with {} -> 400" immediate POST /api/logout 2 '{}' 400 2
 check "c. GET me with a chunk -> 400" immediate GET /api/me chunked hello 400 2
+check "c2. login with a small chunk -> 411 within 2 s" immediate POST /api/login chunked '{}' 411 2
 check "d. login with 20000 declared, no upload -> 413 within 2 s" immediate POST /api/login 20000 '' 413 2
-check "d. login with a 20000-byte chunk -> 413" immediate POST /api/login chunked oversized 413 5
+check "d. authenticated live view with a 20000-byte chunk -> 413" immediate POST /api/live/smk/view chunked oversized 413 5
 check "d. valid login still returns 200 and sets session cookie" login "$URL" "$OP" "$T/cookies" "$T/cookie"
 req -b "$T/cookies" "$URL/api/apps"
 check "d. signed-in apps returns 200" test "$CODE" = 200
@@ -394,6 +402,14 @@ printf '%s' "$FD_TOKEN" > "$T/fd-agent.token"
 FD_PID=$!; ab_track_pid "$FD_PID"
 if ! ab_wait_until 30 ready "$FD_PID" "$FD_URL"; then result FAIL "h. serve did not start within 30 s"; finish; fi
 if ! login "$FD_URL" "$FD_OP" "$T/fd-cookies" "$T/fd-cookie"; then result FAIL "h. login failed"; finish; fi
+req -b "$T/fd-cookies" -H 'Content-Type: application/json' \
+    -d '{"app":"fdpair"}' "$FD_URL/api/admin/pair-code"
+if [ "$CODE" != 200 ] || ! jq -e '.code | type == "string" and length > 0' "$T/body" >/dev/null; then
+    result FAIL "h. could not mint pairing code before exhaustion"
+    finish
+fi
+jq --arg version "$VER" '{code, proto:0, version:$version}' "$T/body" > "$T/h-pair-request.json"
+result PASS "h. pairing code minted for fdpair before exhaustion"
 batch "$T/h-first.bin" fdtest 1 3 && batch "$T/h-next.bin" fdtest 4 6 && batch "$T/h-all.bin" fdtest 1 6 \
     || { result FAIL "h. could not build frames"; finish; }
 records "$FD_URL" fdapp "$FD_TOKEN" "$T/h-first.bin"
@@ -494,7 +510,7 @@ if ! ab_wait_until 32 holders_ready || [ ! -f "$T/holders.ready" ] || [ -f "$T/h
 fi
 cat "$T/holders.out"
 
-exhaust_request() {  # operator|records; save raw response, print one redacted line
+exhaust_request() {  # operator|records|pair; save raw response, print one redacted line
     python3 -I - "$FD_URL" "$T" "$1" "$FD_PID" <<'PY'
 import json, pathlib, re, subprocess, sys, time
 url, scratch, kind = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]
@@ -504,10 +520,13 @@ args = ["curl", "-s", "--max-time", "10", "-o", str(output) + ".body", "-w", "%{
 if kind == "operator":
     args += ["-b", str(scratch / "fd-cookies"), "-H", "Content-Type: application/json",
              "-d", '{"name":"fdtest","role":"viewer"}', url + "/api/admin/operator/new"]
-else:
+elif kind == "records":
     args += ["-H", "Authorization: Bearer " + (scratch / "fd-agent.token").read_text(),
              "-H", "Content-Type: application/vnd.anchorbolt.frames",
              "--data-binary", "@" + str(scratch / "h-next.bin"), url + "/api/v/fdapp/records"]
+else:
+    args += ["-H", "Content-Type: application/json",
+             "--data-binary", "@" + str(scratch / "h-pair-request.json"), url + "/api/v/pair"]
 start, status, rc = time.monotonic(), "000", "client failed"
 try:
     run = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=11)
@@ -521,12 +540,15 @@ body = body_file.read_text(errors="replace") if body_file.exists() else ""
 # A successful operator creation returns its new secret. Even partial JSON
 # must be safe to print; token prefixes are redacted before formatting.
 body = re.sub(r"\b(?:op|tc|os|sh)-[0-9a-f]+", "[redacted]", body)
+code = json.loads((scratch / "h-pair-request.json").read_text())["code"]
+body = body.replace(code, "[redacted]")
 print(f"  h. exhausted {kind}: status={status} curl={rc} fd={count}/32 elapsed={elapsed:.3f}s body={json.dumps(body)}", flush=True)
-sys.exit(0 if isinstance(rc, int) and count == 31 else 1)
+sys.exit(0 if rc == 0 and status != "000" and count == 31 else 1)
 PY
 }
 check "h. operator exhaustion probe completed" exhaust_request operator
 check "h. records exhaustion probe completed" exhaust_request records
+check "h. pairing exhaustion probe completed" exhaust_request pair
 : > "$T/holders.stop"
 ab_wait_or_fail "$HOLD_PID" 5
 check "h. all holders stayed open until release and stopped" wait "$HOLD_PID"
@@ -557,6 +579,31 @@ print(f"  h. registry {outcome}; SHA-256 {hashlib.sha256(data).hexdigest()}")
 PY
 }
 check "h. operator registry is intact, with no leftover temp file" registry_intact
+
+# Token.cpp stores agent tokens in config/apps.json in the current layout.
+# Inspect it read-only before any recovery request could hide a failed write.
+token_registry_intact() {
+    python3 -I - "$FD_DATA/config/apps.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+data = json.loads(path.read_bytes())
+assert isinstance(data, dict) and data, "token registry empty or not an object"
+assert isinstance(data.get("fdapp"), dict) and data["fdapp"].get("token"), "fdapp token missing"
+assert not list(path.parent.glob("apps.json.tmp*")), "token temp file left behind"
+print("  h. token registry is nonempty JSON, fdapp token present, no leftover temp file")
+PY
+}
+check "h. token registry is intact, with no leftover temp file" token_registry_intact
+if [ "$(cat "$T/h-pair.status")" = 200 ]; then
+    FD_PAIR_TOKEN=$(jq -er 'select(.ok == true and .app == "fdpair") | .token | select(type == "string" and startswith("tc-"))' \
+        "$T/h-pair.body" 2>/dev/null) || FD_PAIR_TOKEN=
+    if [ -n "$FD_PAIR_TOKEN" ] && batch "$T/h-pair.bin" fdpair 1 1; then
+        records "$FD_URL" fdpair "$FD_PAIR_TOKEN" "$T/h-pair.bin"
+        check "h. redeemed fdpair token works after recovery, ack fdpair/1" ack fdpair 1
+    else
+        result FAIL "h. successful pairing did not return a usable fdpair token"
+    fi
+fi
 
 # Check acknowledged rows BEFORE retrying as well: a resend must not hide
 # data loss behind a successful final count. Then demand exactly 1..6 once.

@@ -39,7 +39,7 @@ struct Route {
     bool sessionOnly;     // Dashboard: requires an os- session, not an operator token.
     const char* note;
     size_t maxBody;        // Bytes; zero means this endpoint takes no body.
-    int bodySec;           // Total read seconds; zero means no total limit.
+    int bodySec;           // Content-Length read seconds (+ per-read timeout); zero means untimed.
 };
 const std::vector<Route>& routeTable();
 const char* callerName(Caller caller);

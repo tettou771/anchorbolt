@@ -12,7 +12,9 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <set>
+#include <sstream>
 #include <thread>
 
 using namespace std;
@@ -124,6 +126,8 @@ string cookieAttributes(const CookieNames& names, bool publicUrlSet, bool reques
 }
 
 namespace {
+// Timed routes require Content-Length: httplib reads chunk framing and trailers
+// without calling the receiver, so a chunked body cannot enforce this deadline.
 constexpr size_t kSmallBody = 16 * 1024;      // Credentials, OAuth forms and live view preferences.
 constexpr int kBodySeconds = 10;             // Bound unauthenticated body reads and OAuth forms.
 constexpr size_t kDashboardBody = 64 * 1024;  // Settings, descriptions, schedules and identity scopes.
@@ -228,7 +232,8 @@ namespace {
 using BodyClock = function<chrono::steady_clock::time_point()>;
 
 // Both POST forms use this reader. Its clock starts on the first read, not
-// while the handler checks headers. A stalled recv still has httplib's timeout.
+// while the handler checks headers. A stalled recv has httplib's 5 s timeout,
+// so a timed body takes at most bodySec + that per-read timeout.
 class BoundedBody {
 public:
     BoundedBody(const Route& route, const httplib::ContentReader& reader,
@@ -267,7 +272,7 @@ private:
     }
     bool finish(bool ok) {
         if (!withinTime()) return false;
-        if (!ok) status = 400;
+        if (!ok) status = route_.bodySec > 0 ? 408 : 400;
         return ok;
     }
     const Route& route_;
@@ -429,7 +434,7 @@ vector<string> routeProblems(const vector<Registration>& seen) {
 namespace {
 // Raw HTTP probes send headers without the promised body, so an early reply
 // proves that neither a read nor 100 Continue was needed. No httplib internals.
-string rawRequest(int port, const string& request) {
+string rawRequest(int port, const string& request, int seconds = 5) {
     struct Socket {
         socket_t fd = socket(AF_INET, SOCK_STREAM, 0);
         ~Socket() {
@@ -447,7 +452,7 @@ string rawRequest(int port, const string& request) {
     address.sin_port = htons((uint16_t)port);
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(sock.fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) return "";
-    auto deadline = chrono::steady_clock::now() + chrono::seconds(5);
+    auto deadline = chrono::steady_clock::now() + chrono::seconds(seconds);
     auto ready = [&](bool writing) {
         auto left = chrono::duration_cast<chrono::microseconds>(deadline - chrono::steady_clock::now()).count();
         if (left <= 0) return false;
@@ -478,6 +483,27 @@ string rawRequest(int port, const string& request) {
     }
     return reply;
 }
+
+optional<httplib::Response> rawResponse(const string& raw) {
+    auto end = raw.find("\r\n\r\n");
+    if (end == string::npos) return nullopt;
+    istringstream headers(raw.substr(0, end + 2));
+    httplib::Response res;
+    string line, version;
+    getline(headers, line);
+    istringstream status(line);
+    if (!(status >> version >> res.status) || version != "HTTP/1.1") return nullopt;
+    while (getline(headers, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        auto colon = line.find(':');
+        if (colon == string::npos) return nullopt;
+        res.set_header(line.substr(0, colon), trim(line.substr(colon + 1)));
+    }
+    res.body = raw.substr(end + 4);
+    if (!res.has_header("Content-Length") || res.get_header_value_u64("Content-Length") != res.body.size())
+        return nullopt;
+    return res;
+}
 } // namespace
 
 int cmdSelftest(const vector<string>& args) {
@@ -487,7 +513,7 @@ int cmdSelftest(const vector<string>& args) {
                  << r.minRole << '\t' << (r.sessionOnly ? 1 : 0) << '\n';
         return 0;
     }
-    int checks = 0, fails = 0, skipped = 0;
+    int checks = 0, fails = 0;
     auto check = [&](const string& what, bool ok) {
         ++checks;
         if (!ok) ++fails;
@@ -663,6 +689,7 @@ int cmdSelftest(const vector<string>& args) {
         vector<int> seconds;
         bool readOk;
         int status;
+        int bodySec = 10;
     };
     for (const auto& c : vector<BodyCase>{
             {"exact limit", {"1234"}, {0}, true, 200},
@@ -670,16 +697,20 @@ int cmdSelftest(const vector<string>& args) {
             {"limit plus one in many chunks", {"12", "34", "5"}, {0, 1, 2}, true, 413},
             {"deadline between chunks", {"12", "34"}, {0, 11}, true, 408},
             {"deadline at boundary", {"12", "34"}, {0, 10}, true, 408},
-            {"read error", {"12"}, {0}, false, 400},
+            {"timed mid-body read error", {"12"}, {0}, false, 408},
+            {"timed first-byte read error", {}, {}, false, 408},
+            {"untimed mid-body read error", {"12"}, {0}, false, 400, 0},
+            {"untimed first-byte read error", {}, {}, false, 400, 0},
             {"empty body", {}, {}, true, 200}}) {
         for (bool streaming : {false, true}) {
-            Route route{"POST", "/api/login", Caller::PreAuth, 0, false, "test", 4, 10};
+            Route route{"POST", "/api/login", Caller::PreAuth, 0, false, "test", 4, c.bodySec};
             chrono::steady_clock::time_point now{};
             httplib::ContentReader fake([&](httplib::ContentReceiver receive) {
                 for (size_t i = 0; i < c.chunks.size(); ++i) {
                     now = chrono::steady_clock::time_point{} + chrono::seconds(c.seconds[i]);
                     if (!receive(c.chunks[i].data(), c.chunks[i].size())) return false;
                 }
+                if (!c.readOk) now += chrono::seconds(5);
                 return c.readOk;
             }, {});
             httplib::Request request;
@@ -764,11 +795,7 @@ int cmdSelftest(const vector<string>& args) {
             opt.threads = 2;
             serveimpl::mountRoutes(svr, routes, opt, temp.path);
             int port = svr.bind_to_any_port("127.0.0.1");
-            if (port < 0) {
-                cout << "SKIP gate agreement: cannot listen on 127.0.0.1" << endl;
-                ++skipped;
-                continue;
-            }
+            if (port < 0) throw runtime_error("cannot listen on 127.0.0.1");
             struct Running {
                 httplib::Server& server;
                 thread worker;
@@ -779,11 +806,7 @@ int cmdSelftest(const vector<string>& args) {
                 }
             } running{svr, thread([&] { svr.listen_after_bind(); })};
             svr.wait_until_ready();
-            if (!svr.is_running()) {
-                cout << "SKIP gate agreement: cannot listen on 127.0.0.1" << endl;
-                ++skipped;
-                continue;
-            }
+            if (!svr.is_running()) throw runtime_error("cannot listen on 127.0.0.1");
             httplib::Client client("127.0.0.1", port);
             client.set_connection_timeout(5);
             client.set_read_timeout(5);
@@ -819,21 +842,42 @@ int cmdSelftest(const vector<string>& args) {
                     if (framed) type = frames::kContentType;
                     if (cred.wrongType) type = "text/plain";
                     request.set_header("Content-Type", type);
-                    if (request.method == "POST" && route.maxBody) {
-                        if (framed) frames::append(request.body, tc::Json{{"proto", proto::kProto},
-                                                                   {"version", kAnchorboltVersion}}.dump());
-                        else request.body = "{}";
-                        // In open mode these otherwise valid defaults would
-                        // create a share or clear a tenant description. Fail
-                        // input validation after the gate, before any write.
-                        if (openMode && request.path == "/api/admin/share/new") request.body = R"({"days":"invalid"})";
-                        if (openMode && request.path == "/api/tenant/description") request.body = R"({"text":"\u0001"})";
-                    }
-                    serveimpl::g_bodyPrecheck = true;
-                    auto before = client.send(request);
+                    if (framed) {
+                        string header = tc::Json{{"proto", proto::kProto}, {"version", kAnchorboltVersion}}.dump();
+                        header.resize(4096 - 8, ' ');
+                        frames::append(request.body, header);
+                    } else request.body = "{}";
+                    // In open mode these otherwise valid defaults would
+                    // create a share or clear a tenant description. Fail
+                    // input validation after the gate, before any write.
+                    if (openMode && request.path == "/api/admin/share/new") request.body = R"({"days":"invalid"})";
+                    if (openMode && request.path == "/api/tenant/description") request.body = R"({"text":"\u0001"})";
+                    request.body.resize(4096, ' ');
                     serveimpl::g_bodyPrecheck = false;
                     auto after = client.send(request);
+                    bool credentialRefusal = after && (after->status == 401 || after->status == 403);
+                    // Credential refusals must arrive without the promised 4096
+                    // bytes in 3 s. An admitting gate would wait for the body (or
+                    // hit the no-body policy), so cannot pass by handler agreement.
+                    // Other cases send full bodies in both runs; bodyless routes
+                    // use an empty body once their credential check has admitted it.
+                    if (!credentialRefusal && !route.maxBody) {
+                        request.body.clear();
+                        after = client.send(request);
+                    }
                     serveimpl::g_bodyPrecheck = true;
+                    optional<httplib::Response> before;
+                    if (credentialRefusal) {
+                        string headers = request.method + " " + request.path + " HTTP/1.1\r\nHost: 127.0.0.1:" +
+                                         to_string(port) + "\r\nContent-Length: 4096\r\n";
+                        for (const auto& h : request.headers) headers += h.first + ": " + h.second + "\r\n";
+                        auto start = chrono::steady_clock::now();
+                        before = rawResponse(rawRequest(port, headers + "\r\n", 3));
+                        if (chrono::steady_clock::now() - start > chrono::seconds(3)) before.reset();
+                    } else {
+                        auto response = client.send(request);
+                        if (response) before = *response;
+                    }
                     bool same = before && after && before->status == after->status &&
                                 before->get_header_value("WWW-Authenticate") == after->get_header_value("WWW-Authenticate") &&
                                 (before->status < 400 || before->status >= 500 || before->body == after->body);
@@ -856,15 +900,21 @@ int cmdSelftest(const vector<string>& args) {
             check("HEAD body refused before handler " + label,
                   reply.rfind("HTTP/1.1 400 ", 0) == 0 && probeCalls == calls);
             reply = rawRequest(port, "POST /api/login HTTP/1.1\r\n" + host +
+                               "Transfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n2\r\n{}\r\n0\r\n\r\n");
+            check("chunked timed body refused " + label, reply.rfind("HTTP/1.1 411 ", 0) == 0 &&
+                  reply.find("this endpoint needs a Content-Length body") != string::npos);
+            string liveView = "POST /api/live/gate-a/view HTTP/1.1\r\n" + host +
+                              "Cookie: abtoken=" + adminSession + "\r\n";
+            reply = rawRequest(port, liveView +
                                "Transfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n4001\r\n" +
                                string(kSmallBody + 1, 'x') + "\r\n0\r\n\r\n");
-            check("chunked PreAuth limit " + label, reply.rfind("HTTP/1.1 413 ", 0) == 0 &&
+            check("chunked authenticated route limit " + label, reply.rfind("HTTP/1.1 413 ", 0) == 0 &&
                   reply.find("request body over the 16384 byte limit") != string::npos);
             reply = rawRequest(port, "POST /api/login HTTP/1.1\r\n" + host +
                                "Content-Type: application/json\r\nContent-Length: 20000\r\n\r\n");
             check("login length refused without reading " + label, reply.rfind("HTTP/1.1 413 ", 0) == 0 &&
                   reply.find("request body over the 16384 byte limit") != string::npos);
-            reply = rawRequest(port, "POST /api/login HTTP/1.1\r\n" + host +
+            reply = rawRequest(port, liveView +
                                "Transfer-Encoding: chunked\r\nContent-Type: multipart/form-data; boundary=test\r\n\r\n4001\r\n" +
                                string(kSmallBody + 1, 'x') + "\r\n0\r\n\r\n");
             check("multipart cannot bypass raw body limit " + label, reply.rfind("HTTP/1.1 413 ", 0) == 0 &&
@@ -879,6 +929,38 @@ int cmdSelftest(const vector<string>& args) {
             check("venue route limit keeps JSON error " + label, reply.rfind("HTTP/1.1 413 ", 0) == 0 &&
                   reply.find("request body over the " + to_string(kLiveBody) + " byte limit") != string::npos &&
                   reply.find("\"error\":\"too_large\"") != string::npos);
+            auto oauthError = [&](const string& wire, int status, const string& message) {
+                auto response = rawResponse(rawRequest(port, wire, 7));
+                auto body = response ? tc::Json::parse(response->body, nullptr, false) : tc::Json();
+                return response && response->status == status &&
+                       response->get_header_value("Content-Type") == "application/json" &&
+                       response->get_header_value("Cache-Control") == "no-store" &&
+                       response->get_header_value("Pragma") == "no-cache" &&
+                       body == tc::Json{{"error", "invalid_request"}, {"error_description", message}};
+            };
+            check("OAuth bodyless refusal shape " + label,
+                  oauthError("GET /oauth/authorize HTTP/1.1\r\n" + host + "Content-Length: 5\r\n\r\n", 400,
+                             "this endpoint takes no request body"));
+            string oauthPost = "POST /oauth/token HTTP/1.1\r\n" + host +
+                               "Content-Type: application/x-www-form-urlencoded\r\n";
+            check("OAuth chunked refusal shape " + label,
+                  oauthError(oauthPost + "Transfer-Encoding: chunked\r\n\r\n", 411,
+                             "this endpoint needs a Content-Length body"));
+            check("OAuth oversized refusal shape " + label,
+                  oauthError(oauthPost + "Content-Length: 20000\r\n\r\n", 413,
+                             "request body over the 16384 byte limit"));
+            if (!openMode) {
+                check("OAuth reader timeout shape",
+                      oauthError(oauthPost + "Content-Length: 100\r\n\r\n", 408,
+                                 "request body not received within 10 s"));
+                reply = rawRequest(port, "POST /api/ai-clients/revoke HTTP/1.1\r\n" + host +
+                                   "Cookie: abtoken=" + adminSession + "\r\nContent-Type: application/json\r\n"
+                                   "Content-Length: 20000\r\n\r\n");
+                auto response = rawResponse(reply);
+                check("AI client revoke body refusal stays plain text", response && response->status == 413 &&
+                      response->get_header_value("Content-Type") == "text/plain" &&
+                      response->body == "request body over the 16384 byte limit");
+            }
             // Venue authentication remains required in open dashboard mode.
             string path = openMode ? "/api/v/gate-a/control" : "/api/command/gate-a";
             reply = rawRequest(port, "POST " + path + " HTTP/1.1\r\n" + host +
@@ -986,7 +1068,7 @@ int cmdSelftest(const vector<string>& args) {
     } catch (const exception& e) {
         check(string("identifier repair: ") + e.what(), false);
     }
-    cout << "auth-selftest: " << checks - fails << " passed, " << fails << " failed, " << skipped << " skipped" << endl;
+    cout << "auth-selftest: " << checks - fails << " passed, " << fails << " failed" << endl;
     return fails ? 1 : 0;
 }
 

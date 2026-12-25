@@ -450,6 +450,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                           int status, const string& message) {
         if (req.path.rfind(proto::kPrefix, 0) == 0)
             venueError(res, status, status == 413 ? proto::kErrTooLarge : proto::kErrBadRequest, message);
+        else if (req.path.rfind("/oauth/", 0) == 0) oauth::bodyError(res, status, message);
         else { res.status = status; res.set_content(message, "text/plain"); }
     };
     routes.setRefusal(bodyRefusal);
@@ -1482,11 +1483,16 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
 
     // Mint a single-use login code for an operator (dashboard sign-in without
     // pasting the op-... token).
-    routes.gate("POST", "/api/admin/login-code", [requireRole](auto& req, auto& res) {
-        return !requireRole(req, res, 3);
-    });
-    routes.Post("/api/admin/login-code", [dataDir, requireRole, parseBody, cookieToken](const httplib::Request& req, httplib::Response& res) {
-        if (!requireRole(req, res, 3)) return;
+    auto adminLoginCodeRefused = [dataDir, requireRole, cookieToken](auto& req, auto& res) {
+        if (!requireRole(req, res, 3)) return true;
+        // Minting a login code needs an admin identity even in open mode.
+        auto op = token::verifyOperator(dataDir.string(), cookieToken(req));
+        if (op && token::roleRank(op->role) >= 3) return false;
+        res.status = 401; res.set_content("unauthorized", "text/plain"); return true;
+    };
+    routes.gate("POST", "/api/admin/login-code", adminLoginCodeRefused);
+    routes.Post("/api/admin/login-code", [dataDir, adminLoginCodeRefused, parseBody, cookieToken](const httplib::Request& req, httplib::Response& res) {
+        if (adminLoginCodeRefused(req, res)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
         string name = body.value("name", "");
@@ -1496,9 +1502,6 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         // The admin is checked again with the mint. A code is only for an
         // existing operator, so there is no open mode here: no credential, no code.
         string admin = cookieToken(req);
-        if (admin.empty()) {
-            res.status = 401; res.set_content("unauthorized", "text/plain"); return;
-        }
         try { code = token::mintCode(dataDir.string(), "login", name, 600, &how, "", admin, &denied); }
         catch (const osrandom::Unavailable&) {
             res.status = 500;
@@ -2941,6 +2944,10 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                 auto first = value.find_first_not_of(" \t"), last = value.find_last_not_of(" \t");
                 if (first != string::npos && value.substr(first, last - first + 1) == "chunked") chunked = true;
             }
+        }
+        if (route->bodySec > 0 && chunked) {
+            bodyRefusal(req, res, 411, "this endpoint needs a Content-Length body");
+            return Reply::Handled;
         }
         if (!route->maxBody && (length || chunked)) {
             bodyRefusal(req, res, 400, "this endpoint takes no request body");

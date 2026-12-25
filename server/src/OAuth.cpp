@@ -1350,6 +1350,11 @@ void handleRevoke(const httplib::Request& req, httplib::Response& res, const htt
 
 namespace oauth {
 
+void bodyError(httplib::Response& res, int status, const string& message) {
+    noStore(res);
+    replyError(res, status, "invalid_request", message);
+}
+
 bool consentRefused(const httplib::Request& req, httplib::Response& res,
                     optional<token::Operator>* who) {
     string base = offeredBase(req);
