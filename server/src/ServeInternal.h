@@ -3,6 +3,7 @@
 // Types, constants and shared state of `anchorbolt-server serve`, for the
 // files that make up serve. The globals are defined in Serve.cpp.
 
+#include "DashboardFiles.h"
 #include "HttpAuth.h"
 #include "MessageLimit.h"
 #include "Oidc.h"
@@ -125,7 +126,8 @@ struct AppState {
     // Restored as online after a restart: its silence counts from serve
     // start (g_serveStart) until it reports (hours::Restored::grace).
     bool     graceFromStart = false;
-    bool     offlineUntilReport = false;            // rebuilt from a thumbnail (hours::Restored)
+    // Restored offline; cleared by the first record that advances the alive time.
+    bool     offlineUntilReport = false;
     hours::Kind hoursSeen = hours::Kind::Unset;     // scheduled hours at the watcher's last pass
     int64_t  lastStopUnix = 0;                      // last clean 'stop' event; persisted
     vector<unsigned char> thumb;                    // newest JPEG (by record time)
@@ -402,7 +404,7 @@ extern mutex g_codeGuardMutex;
 extern int g_codeFails;
 extern chrono::steady_clock::time_point g_codeWindowStart;
 
-// Called by AgentChannel; defined in Serve.cpp.
+// Called by AgentChannel; defined in Serve.cpp and its parts.
 void setApprovalResult(Approval& a, Json result);
 void flushApprovals(const fs::path& dataDir);
 string commandGroupOf(const string& action);
@@ -713,4 +715,103 @@ struct AgentChannel {
 
 extern AgentChannel g_agents;
 
+// Used by the routes; defined in Serve.cpp and its parts.
+void markWatched(const string& id);
+shared_ptr<LogIngest> logIngestFor(const string& id);
+fs::path appContentDir(const fs::path& dataDir, const string& id);
+vector<fs::path> dailyFiles(const fs::path& dataDir, const string& app, const string& prefix);
+fs::path sinksPath(const fs::path& dataDir);
+int loadServeSinks(const fs::path& dataDir);
+void loadLogPos(const fs::path& appDir, const string& id, LogIngest& ing);
+void preloadAppLogs(const fs::path& dataDir, const string& id, AppState& st);
+int64_t nowUnixMs();
+string localStampMs(int64_t ms, const char* fmt);
+string dumpSafeRow(const Json& j);
+IngestReply ingestRecords(const fs::path& dataDir, const string& id, const string& spool,
+                          uint64_t from, int64_t sentAtMs, vector<InRecord>& recs);
+void flushAppRegistry(const fs::path& dataDir);
+Json allowedGroupsJson();
+string cleanDescription(const string& in, string& out);
+hours::State appHours(const string& id, const Json& all, chrono::system_clock::time_point now);
+fs::path tenantPath(const fs::path& dataDir);
+Json loadTenant(const fs::path& dataDir);
+Json dashboardCommandReply(const Json& r);
+void serveMessageSummary(const fs::path& dataDir, const string& id, const msglimit::Summary& sum);
+bool opSeesApp(const optional<token::Operator>& op, const string& dataDir,
+               const string& appId);
+string fmtTimePoint(chrono::system_clock::time_point t, const char* fmt);
+string dumpSafeS(const Json& j);
+Json mcpError(const string& msg);
+extern const char* const kNoScreenshotsMsg;
+bool sendsNoImages(const AppState& st);
+bool appSendsNoImages(const string& id);
+bool decideApproval(const fs::path& dataDir, const string& id, bool approve,
+                    const string& by, string* err);
+Json approvalJson(const string& id, const Approval& a);
+Json approvalJsonForDecider(const string& id, const Approval& a);
+Json fleetToolsList();
+bool fleetToolKnown(const string& name);
+string fleetInstructions();
+Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args,
+                   int rank, const optional<token::Operator>& op);
+const dashboard::File* dashboardPage(const string& name);
+const dashboard::File* dashboardAsset(const string& path);
+void replyDashboardFile(httplib::Response& res, const dashboard::File& f);
+
+// The routes (ServeRoutes.cpp).
+void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
+                 const ServeOptions& opt, const fs::path& dataDir,
+                 shared_ptr<oidc::Client> oidcClient = {});
+
+
+// Defined in ServeNotify.cpp.
+void serveNotify(const fs::path& dataDir, const string& app,
+                 const string& event, const string& msg);
+
+// Defined in ServeStorage.cpp.
+bool newLayout(const fs::path& dataDir);
+fs::path approvalsPath(const fs::path& dataDir);
+fs::path decisionsDir(const fs::path& dataDir);
+shared_ptr<RecIngest> recIngestFor(const string& id);
+string spoolTag(const string& spool);
+void loadRecPos(const fs::path& appDir, const string& id, RecIngest& ing);
+bool saveRecPos(const fs::path& appDir, RecIngest& ing, PosSync sync);
+string withUtcOffset(const string& stamp);
+void migrateDataDir(const fs::path& dataDir);
+
+// Defined in ServeRecordIngest.cpp.
+int64_t messageSteadyMs(chrono::steady_clock::time_point now);
+pair<string, string> takeLateSummary(AppState& st, chrono::steady_clock::time_point now);
+
+// Defined in ServeRegistry.cpp.
+fs::path appsRegistryPath(const fs::path& dataDir);
+void loadAppRegistry(const fs::path& dataDir, int offlineAfterSec);
+void loadKnownAgents(const fs::path& dataDir);
+
+// Defined in ServeRetention.cpp.
+bool retentionDaysDiffer(const limits::Retention& r);
+string retentionDaysText(const limits::Retention& r);
+void pruneData(const fs::path& dataDir, const limits::Retention& retention);
+
+// Defined in ServeResults.cpp.
+Json mcpJson(const Json& j);
+Json mcpFromRelay(const Json& r, const string& failMsg);
+
+// Defined in ServeApprovals.cpp.
+void loadApprovals(const fs::path& dataDir);
+void pruneApprovals(const fs::path& dataDir, int keepDays);
+Json enqueueApproval(const fs::path& dataDir, Approval a);
+
+// Defined in ServeAgentChannel.cpp.
+extern const vector<CommandGroup> kCommandGroups;
+bool setAllowedCommands(const string& list, string& err);
+bool groupAllowed(const string& group);
+string allowedGroupsText();
+
+// Defined in ServeResults.cpp.
+Json mcpText(const string& s);
+Json mcpImage(const vector<unsigned char>& jpg, const Json& meta);
+
+// Defined in ServeMetadata.cpp.
+int64_t steadySec(chrono::steady_clock::time_point t);
 } // namespace serveimpl

@@ -114,8 +114,8 @@ struct Restored {
     // reports within --offline-after of the start sends nothing, and one that
     // does not is a new offline then.
     bool grace = false;
-    // Rebuilt from a thumbnail: offline until its first report after serve
-    // start, however young the thumbnail (watchSilence).
+    // Restored offline: offline until a report arrives after serve start.
+    // Serve clears this flag when it ingests one (watchSilence).
     bool untilReport = false;
 };
 Restored restore(const RestoreIn& in);
@@ -123,7 +123,8 @@ Restored restore(const RestoreIn& in);
 // The watcher's offline test, in seconds on one clock: silent longer than
 // offlineAfter, counted from serve start instead of the last record while
 // in the grace (until it reports); with untilReport, offline until it
-// reports after serve start. real: the text gives the real silence, not
+// reports after serve start (serve clears the flag when it ingests one).
+// real: the text gives the real silence, not
 // offlineAfter (it began before serve started).
 struct Silence { bool offline = false; bool real = false; };
 Silence watchSilence(int64_t now, int64_t lastSeen, int64_t serveStart, bool grace, int offlineAfter,
