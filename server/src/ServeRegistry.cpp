@@ -187,6 +187,7 @@ void loadAppRegistry(const fs::path& dataDir, int offlineAfterSec) {
             st.offlineAnnounced = r.announced;
             st.offlineOutside = r.outside;
             st.graceFromStart = r.grace;
+            st.offlineUntilReport = r.untilReport;
         }
         st.hidden = hidden;
         st.health = e.value("health", Json::object());

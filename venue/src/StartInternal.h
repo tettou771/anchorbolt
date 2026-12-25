@@ -223,6 +223,9 @@ extern atomic<bool> g_sessionWindowQuitting;
 extern mode_t g_inheritedUmask;
 #endif
 
+// Start.cpp: functions the other files call back into.
+void requestStop(StopReason why);
+
 // StartUtil.cpp
 const array<signed char, 256>& b64Table();
 
