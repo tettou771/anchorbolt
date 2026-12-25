@@ -35,6 +35,9 @@ namespace {
 
 RegistryLock::Gate sessionsGate, codesGate, sharesGate, appsGate;
 
+// The lock file this thread last could not take, for the CLI's message.
+thread_local fs::path g_lockNotHad;
+
 // Acquire only the chosen registries, always in this order.
 class RegistryLocks {
 public:
@@ -49,7 +52,9 @@ private:
         if (result != Stored::Ok) return;
         locks.push_back(make_unique<RegistryLock>(gate, path));
         result = locks.back()->state();
-        if (result != Stored::Ok) logError("anchorbolt") << locks.back()->problem();
+        if (result == Stored::Ok) return;
+        g_lockNotHad = path;
+        logError("anchorbolt") << locks.back()->problem();
     }
     vector<unique_ptr<RegistryLock>> locks;
     Stored result = Stored::Ok;
@@ -1267,9 +1272,11 @@ int revokeLoginCodesOf(const string& dataDir, const string& name) {
 namespace {
 
 // The CLI's error for a change of operators.json that was not saved.
-int operatorsNotSaved(const string&, Stored how) {
+int operatorsNotSaved(const string& dataDir, Stored how) {
     if (how == Stored::Busy)
-        cerr << "anchorbolt-server token: a registry lock is held by another command - nothing was changed, try again" << endl;
+        cerr << "anchorbolt-server token: "
+             << (g_lockNotHad.empty() ? token::operatorsLockPath(dataDir) : g_lockNotHad).string()
+             << " is held by another command - nothing was changed, try again" << endl;
     else
         cerr << "anchorbolt-server token: cannot write operator registry - nothing was changed" << endl;
     return 1;
