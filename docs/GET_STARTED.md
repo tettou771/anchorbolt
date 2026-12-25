@@ -165,6 +165,11 @@ anchorbolt-server token operator new toru --role admin --data ./anchorbolt-data
 From now on the dashboard asks for a login. Paste that `op-...` token (or a
 6-digit login code — see step 8) and you're in.
 
+On the internet, put serve behind a reverse proxy or a tunnel and start it with
+`--bind 127.0.0.1` (step 7). serve answers each connection on one thread of a
+bounded worker pool (`--threads`); a proxy in front holds slow and idle
+clients for it, buffers request bodies, and can limit connections per address.
+
 ![The login screen](images/login.png)
 
 Roles: **viewer** (read-only), **operator** (+ restart / update / control), and
@@ -326,7 +331,15 @@ per service.
 To reach apps from anywhere, put `serve` behind a reverse proxy or a
 Cloudflare tunnel. Everything — the dashboard, the venues' pushes and the
 interactive features (Restart / Update buttons, live view, remote control) —
-is plain HTTP on one port (54722), so one route is all it takes.
+is plain HTTP on one port (54722), so one route is all it takes. This is also
+the recommended way to expose serve to the internet at all: the proxy holds
+slow clients, so serve's worker threads only see complete requests. Let the
+proxy buffer request bodies (nginx does by default) and keep any per-address
+connection limit below serve's worker pool.
+
+`--threads` sizes that pool: serve keeps that many threads and grows to
+4 × `--threads` + 32 under load (the default 8 gives 64); raise it for many
+venues or open dashboards per server.
 
 Start `serve` with `--public-url` set to the https address people use:
 
@@ -745,7 +758,7 @@ SystemCallErrorNumber=EPERM
 # Resources: one tenant must not take the whole host
 MemoryHigh=96M
 MemoryMax=128M
-TasksMax=64
+TasksMax=96
 
 [Install]
 WantedBy=multi-user.target
@@ -770,8 +783,9 @@ sudo systemctl enable --now anchorbolt-serve@1
 - **`MemoryHigh`/`MemoryMax` and `TasksMax`.** One tenant must not take the
   whole host. An idle serve uses well under 10 MB, but live view grows it by
   25–35 MB that isn't handed back; 128 MB leaves room for that. With
-  `--threads 4` serve runs about 10 threads, so `TasksMax=64` is generous.
-  Tune both to your host.
+  `--threads 4` serve runs about 10 threads when idle, and its worker pool
+  grows to 4 × 4 + 32 = 48 under load, so `TasksMax=96` leaves room for the
+  pool and serve's other threads. Tune both to your host.
 
 **Token commands.** Run `token` as the tenant's own dynamic user, in a
 transient unit:
@@ -797,19 +811,24 @@ ps -o user=,uid= -p $(systemctl show -p MainPID --value anchorbolt-serve@1)   # 
 sudo ls -l /var/lib/private                  # one anchorbolt-<n> per tenant, drwx------
 # tenant 2's user can't reach tenant 1's data → Permission denied
 sudo systemd-run --pipe --wait -p DynamicUser=yes -p User=ab-t2 ls /var/lib/private/anchorbolt-1
-systemctl show -p MemoryMax -p TasksMax anchorbolt-serve@1   # → 134217728, 64
+systemctl show -p MemoryMax -p TasksMax anchorbolt-serve@1   # → 134217728, 96
 ```
 
-**Bind 127.0.0.1, put a non-buffering reverse proxy in front.** Every
-instance listens on loopback only; the proxy terminates TLS and routes each
-tenant's hostname to its port. That proxy must **not buffer responses**:
+**Bind 127.0.0.1, put a reverse proxy that does not buffer responses in
+front.** Every instance listens on loopback only; the proxy terminates TLS and
+routes each tenant's hostname to its port. That proxy must **not buffer
+responses**:
 live view and other streams are long responses, and a buffering proxy reads
 them as fast as serve sends while a slow client drains them slowly. The
 backlog piles up in the proxy's memory until it runs out — and then one
 tenant's slow viewer is a DoS for every tenant. (serve already drops frames
 for a slow reader, but only when it can see the reader; a buffering proxy
 hides it.) serve sends `X-Accel-Buffering: no` on its streams, which nginx
-honors; for nginx, say it explicitly anyway and add limits:
+honors; for nginx, say it explicitly anyway and add limits. Requests are the
+other way round: let the proxy buffer request bodies (nginx's default), so a
+request reaches serve only once it has fully arrived, and keep the
+per-address connection limit below the instance's worker pool (48 for
+`--threads 4`):
 
 ```nginx
 limit_conn_zone $binary_remote_addr zone=ab_perip:10m;
@@ -825,10 +844,12 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;   # overwrites any client-sent value; keep that with any other proxy
         proxy_buffering off;            # pass each live frame on at once
-        proxy_request_buffering off;
+        # request bodies stay buffered (the default): serve gets each request whole
         client_max_body_size 16m;       # serve accepts up to 16 MB; the 1m default 413s live frames and screenshots
+        client_header_timeout 10s;
+        client_body_timeout 10s;        # between two reads of a request body
         proxy_read_timeout 1h;          # live streams stay open
-        limit_conn ab_perip 64;         # per client address (venues behind one NAT share it)
+        limit_conn ab_perip 32;         # per client address, below serve's 48 workers (venues behind one NAT share it)
     }
 }
 ```
