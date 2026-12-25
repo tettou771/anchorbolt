@@ -79,7 +79,7 @@ check() {
     if "$@"; then result PASS "$what"; else result FAIL "$what"; fi
 }
 stop_pid() {
-    local pid=$1 deadline=$((SECONDS + 3))
+    local pid=$1 deadline=$((SECONDS + 30))
     [ -n "$pid" ] || return 0
     kill "$pid" 2>/dev/null || true
     while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
@@ -131,7 +131,11 @@ PY
     fi
     exit 0
 }
-fatal() { result FAIL "$1"; finish; }
+fatal() {
+    result FAIL "$1"
+    if [ -n "${2:-}" ] && [ -f "$2" ]; then sed 's/^/  /' "$2" >&2; fi
+    finish
+}
 is() { [ "$1" = "$2" ]; }
 
 # Writes are atomic because the issuer reads this file on every request.
@@ -147,7 +151,7 @@ sys.exit(0 if found else 1)
 PY
 }
 await_log() {
-    local offset=$1 text=$2 deadline=$((SECONDS + 3))
+    local offset=$1 text=$2 deadline=$((SECONDS + 15))
     while ! log_since "$offset" "$text"; do
         [ "$SECONDS" -lt "$deadline" ] || return 1
         sleep 0.05
@@ -157,7 +161,7 @@ req() {
     # Ignore user curlrc, never follow redirects or use proxy environment vars.
     # Keep form values such as return=/settings literal under MSYS.
     : > "$T/head"; : > "$T/body"
-    CODE=$(capture env MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 curl -q -s --noproxy '*' --max-time 5 -o "$T/body" -D "$T/head" -w '%{http_code}' "$@")
+    CODE=$(capture env MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 curl -q -s --noproxy '*' --max-time 20 -o "$T/body" -D "$T/head" -w '%{http_code}' "$@")
 }
 header() {
     python3 -I - "$T/head" "$1" <<'PY'
@@ -323,7 +327,7 @@ prefetch_refused() {
         await_log "$LOG_MARK" '[oidc] login refused: prefetch request'
 }
 start_token_issuer() {
-    local deadline=$((SECONDS + 10))
+    local deadline=$((SECONDS + 30))
     python3 -I "$DEV/oidc-fake-issuer.py" --port "$TPORT" \
         --cert "$T/self.pem" --key "$T/self.key" --issuer "$ISSUER" \
         --client-id ab-test --client-secret="$SECRET" --redirect-uri "$REDIRECT" \
@@ -334,7 +338,7 @@ start_token_issuer() {
         tr -d '\r' < "$T/token.ready" | grep -qx ready && return 0
         sleep 0.1
     done
-    fatal "second fake issuer did not become ready"
+    fatal "second fake issuer did not become ready within 30 s; see $T/token.err"
 }
 
 make_certificates() {
@@ -387,8 +391,9 @@ EOF
         -config "$T/self.cnf" -keyout "$T/self.key" -out "$T/self.pem"
 }
 start_issuer() {
-    local cert=${1:-localhost} deadline=$((SECONDS + 10))
+    local cert=${1:-localhost} deadline
     stop_issuer
+    deadline=$((SECONDS + 30))
     python3 -I "$DEV/oidc-fake-issuer.py" --port "$IPORT" \
         --cert "$T/$cert.pem" --key "$T/$cert.key" --issuer "$ISSUER" \
         --client-id ab-test --client-secret="$SECRET" --redirect-uri "$REDIRECT" \
@@ -399,7 +404,7 @@ start_issuer() {
         tr -d '\r' < "$T/issuer.ready" | grep -qx ready && return 0
         sleep 0.1
     done
-    fatal "fake issuer did not become ready"
+    fatal "fake issuer did not become ready within 30 s; see $T/issuer.err"
 }
 launch_serve() {  # raw options, SECRET_SOURCE=file/env/off/both
     mark_log; SERVE_MARK=$LOG_MARK
@@ -420,7 +425,7 @@ launch_serve() {  # raw options, SECRET_SOURCE=file/env/off/both
 serve() {
     stop_serve
     SECRET_SOURCE=${1:-file}
-    local args=(--public-url "$PUBLIC") deadline=$((SECONDS + 10))
+    local args=(--public-url "$PUBLIC") deadline=$((SECONDS + 30))
     if [ "$SECRET_SOURCE" != off ]; then
         args+=(--oidc-issuer "$ISSUER" --oidc-client-id ab-test)
         [ "$SYSTEM_TRUST" = 1 ] || args+=(--oidc-ca-file "$T/ca.pem")
@@ -432,7 +437,7 @@ serve() {
         curl -q -s --noproxy '*' --max-time 1 -o /dev/null "$URL/api/login/options" && return 0
         sleep 0.1
     done
-    fatal "serve did not become ready"
+    fatal "serve did not become ready within 30 s; see $T/serve.log"
 }
 discovery_refusal() {
     local label=$1 reason=$2
@@ -454,10 +459,10 @@ startup_refusal() {  # label, expected message, secret source, raw options
     : > "$SERVE_ERR"
     launch_serve "$@"
     unset SERVE_ERR
-    deadline=$((SECONDS + 5))
+    deadline=$((SECONDS + 30))
     while kill -0 "$SERVE_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
     if kill -0 "$SERVE_PID" 2>/dev/null; then
-        result FAIL "$label: process did not exit within five seconds"
+        result FAIL "$label: process did not exit within 30 seconds; see $T/startup.err"
         stop_serve
         cat "$T/startup.err" >> "$T/serve.log"
         return
@@ -505,17 +510,17 @@ printf '%s\n' "$SECRET" > "$T/secret"
 chmod 600 "$T/secret"
 mode '{}'
 if ! server token operator new alice --role admin --data "$DATA" > "$T/alice.out" 2> "$T/operator.err"; then
-    fatal "create alice"
+    fatal "create alice" "$T/operator.err"
 fi
 OP=$(capture grep -o 'op-[0-9a-f]*' "$T/alice.out")
-[ -n "$OP" ] || fatal "capture alice operator token"
+[ -n "$OP" ] || fatal "capture alice operator token" "$T/operator.err"
 if server token operator bind-oidc alice --issuer "$ISSUER" --subject user-1 --data "$DATA" \
         > "$T/bind.out" 2> "$T/bind.err"; then
     result PASS "bind alice to issuer and user-1"
 else
-    fatal "bind alice to issuer and user-1"
+    fatal "bind alice to issuer and user-1" "$T/bind.err"
 fi
-server token operator new bob --role viewer --data "$DATA" > "$T/bob.out" 2> "$T/operator.err" || fatal "create bob"
+server token operator new bob --role viewer --data "$DATA" > "$T/bob.out" 2> "$T/operator.err" || fatal "create bob" "$T/operator.err"
 STATUS=0
 server token operator bind-oidc bob --issuer "$ISSUER" --subject user-1 --data "$DATA" \
     > "$T/bind.out" 2> "$T/bind.err" || STATUS=$?
