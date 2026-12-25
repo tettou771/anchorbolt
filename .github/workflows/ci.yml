@@ -415,7 +415,7 @@ jobs:
           server="$PWD/server/bin/anchorbolt-server"
           s=scripts/dev/${{ matrix.smoke }}-smoke.sh
           case ${{ matrix.smoke }} in
-            auth|dashboard|oauth) args=("$server") ;;
+            auth|dashboard|oauth|oidc) args=("$server") ;;
             real-app)
               export PROBEAPP="$PWD/scripts/dev/apps/probeapp/bin/probeapp"
               export MULTIWINAPP="$PWD/scripts/dev/apps/multiwinapp/bin/multiwinapp"
@@ -426,7 +426,17 @@ jobs:
           start=$SECONDS
           rc=0
           bash "$s" "${args[@]}" 2>&1 | tee "$TMPDIR/smoke-output.txt" || rc=$?
-          echo "${{ matrix.smoke }}-smoke: exit $rc after $((SECONDS - start)) s"
+          secs=$((SECONDS - start))
+          echo "${{ matrix.smoke }}-smoke: exit $rc after $secs s"
+          # Skipped checks are listed in the job summary: a skip is not coverage.
+          grep -aoE '\bSKIP\b:? .*' "$TMPDIR/smoke-output.txt" | sed -E 's/^SKIP:? +//' |
+            sort -u > "$TMPDIR/skips.txt" || true
+          skips=$(wc -l < "$TMPDIR/skips.txt")
+          {
+            echo "### ${{ matrix.smoke }}-smoke: exit $rc, $secs s, $skips skipped"
+            sed 's/^/- SKIP /' "$TMPDIR/skips.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ $skips == 0 ]] || echo "::notice title=${{ matrix.smoke }}-smoke::$skips check(s) skipped (see the job summary)"
           # A smoke that skipped as a whole did not test anything.
           if [[ $rc == 0 ]] && grep -Eq '^SKIP: ' "$TMPDIR/smoke-output.txt"; then
             echo "::error::${{ matrix.smoke }}-smoke skipped as a whole"; rc=1
