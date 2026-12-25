@@ -4271,7 +4271,13 @@ static void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             return;
         }
         token::OidcSession origin{result.claims.iss, result.claims.sub, result.claims.authTime};
-        string session = token::mintSession(dataDir.string(), op->name, &origin);
+        string session;
+        try { session = token::mintSession(dataDir.string(), op->name, &origin); }
+        catch (const osrandom::Unavailable&) {
+            logWarning("oidc") << "login refused: random source unavailable";
+            oidcPage(res, 500, "Could not mint session");
+            return;
+        }
         if (session.empty()) {
             logWarning("oidc") << "login refused: could not mint session";
             oidcPage(res, 500, "Could not mint session");
