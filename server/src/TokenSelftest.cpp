@@ -728,6 +728,18 @@ int cmdSelftest(const vector<string>& args) {
             for (auto& batch : minted) for (auto& h : batch) present = present && shares.contains(h);
             check("share mint and revoke cannot resurrect or lose shares", !old.empty() && errors == 0 && present && shares.size() == 80);
         }
+        {
+            TempDir dir(true);
+            string d = dir.data();
+            mintOperator(d, "alice", "admin", {});
+            string s = mintSession(d, "alice"), ops = dir.raw("operators");
+            error_code ec;
+            fs::remove(dir.file("operators"), ec);
+            bool kept = !verifyOperator(d, s) && dir.read("sessions").contains(sha::sha256Hex(s));
+            dir.write("operators", ops);
+            auto op = verifyOperator(d, s);
+            check("a missing operators.json prunes no live session", kept && op && op->name == "alice");
+        }
         // Registry reads during concurrent saves.
         {
             TempDir dir(true);

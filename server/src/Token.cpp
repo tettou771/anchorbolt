@@ -607,7 +607,8 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok, bool
         return nullopt;
     };
     Json ops;
-    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) return bad();
+    Reg opsRead = loadRegistryEx(operatorsPath(dataDir), ops);
+    if (opsRead == Reg::Bad) return bad();
     if (tok.empty()) return nullopt;
     // An AI client's token is no login: it must never decide an approval.
     if (tok.rfind("oa-", 0) == 0 || tok.rfind("or-", 0) == 0) return nullopt;
@@ -645,8 +646,13 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok, bool
             return operatorFrom(name, ops[name]);
         }
         if (exp != 0 && now < exp && member) return operatorFrom(name, ops[name]);
-        sessions.erase(hash);
-        saveRegistry(dataDir, sessionsPath(dataDir), sessions);
+        // An orphan is pruned only on an operators.json that was read: one
+        // that looked missing (on Windows, also for a moment during a
+        // replace) proves nothing about this session.
+        if (opsRead == Reg::Ok || (exp != 0 && now >= exp)) {
+            sessions.erase(hash);
+            saveRegistry(dataDir, sessionsPath(dataDir), sessions);
+        }
     }
     // Share link: a viewer-scoped token with an expiry, delivered as a URL. Not
     // a named human, so it lives in its own registry; expired ones are pruned.
