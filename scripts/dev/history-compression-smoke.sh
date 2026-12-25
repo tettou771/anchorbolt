@@ -492,6 +492,12 @@ reject_count() {  # option, bad value
         --bind 127.0.0.1 "$1" "$2" \
         > "$T/invalid.out" 2> "$T/invalid.err"
     rc=$?
+    # 124: still running after 30 s; 125-127: timeout itself failed or the
+    # binary could not run. None of these says what serve thinks of $1.
+    case $rc in
+        124) echo "reject $1 $2: serve was still running after 30 s" >&2 ;;
+        125|126|127) echo "reject $1 $2: serve did not run (timeout exit $rc)" >&2 ;;
+    esac
     [ "$rc" -eq 1 ] && [ ! -s "$T/invalid.out" ] && \
         [ "$(ab_count < "$T/invalid.err")" -eq 1 ] && \
         grep -Fq -- "anchorbolt-server serve: $1 needs a number of " "$T/invalid.err" && return 0
