@@ -33,18 +33,6 @@
   }
   const mode = async () => (await E2E.pqc.which()).kem;
 
-  // Positions to change in an envelope: all bytes of the short fields and ct,
-  // every step-th of enc and sig, which are long.
-  function positions(env, step) {
-    const enc = 1 + 8 + 2 + 16, ct = enc + 1120, sig = env.length - 2484;
-    const out = [];
-    for (let i = 0; i < env.length; i++) {
-      if (((i >= enc && i < ct) || i >= sig) && i % step !== 0 && i !== env.length - 1 && i !== ct - 1) continue;
-      out.push(i);
-    }
-    return out;
-  }
-
   // A composite signature with one half changed, zeroed, or taken from a
   // valid signature of another message.
   function brokenSigs(good, other) {
@@ -237,33 +225,40 @@
     const kh = await E2E.tenantKeyHash(tp);
     r.check(equal(kh, await E2E.sha256(E2E.concat(utf8('anchorbolt/tenant-key/v1'), Uint8Array.of(0, 6), utf8('tenant'), Uint8Array.of(0x64, 0x7a), tp.kem, Uint8Array.of(0, 0x27), tp.sig))), 'tenant key hash input layout');
     r.check((await E2E.pairingCode(tp)).length === 32, 'pairing code is 32 characters');
-    // Each of the four public keys is under both ids and the pairing code.
+    // Each of the four public keys is under the key id and the pairing code.
     for (const [name, f, at] of [['ML-KEM', 'kem', 0], ['X25519', 'kem', 1184], ['ML-DSA', 'sig', 0], ['Ed25519', 'sig', 1312]]) {
       const x = { ...tp, [f]: tp[f].slice() };
       x[f][at] ^= 1;
-      r.check(!equal(await E2E.keyId(x), await E2E.keyId(tp)) && await E2E.pairingCode(x) !== await E2E.pairingCode(tp) &&
-        !equal(await E2E.venueKeyId(x), await E2E.venueKeyId(tp)), `the ids depend on the ${name} key`);
+      r.check(!equal(await E2E.keyId(x), await E2E.keyId(tp)) && await E2E.pairingCode(x) !== await E2E.pairingCode(tp), `the key id and pairing code depend on the ${name} key`);
     }
     r.notes.push('fixed tenant key hash: ' + hex.to(kh));
     return done(r, { fixedTenantHash: hex.to(kh) });
   }
 
-  // What the admin's browser does when it approves a pairing: certify a venue
-  // key for one app, then verify it as every reader does.
-  const NONE = E2E.NO_CERT_YET;
-  const makeCert = (t, appId, venue, generation = 1n) => E2E.signVenueCert(
-    { tenantId: t.tenantId, appId, generation, venue: { kem: venue.kem, sig: venue.sig } }, t.signing);
-  const certify = async (t, appId, venue) => E2E.verifyVenueCert(await makeCert(t, appId, venue), t, appId, NONE);
-  // What a reader remembers after a certificate for venue at this generation.
-  const seen = async (generation, venue) => ({ generation, venueKeyId: await E2E.venueKeyId(venue) });
-  const newVenue = async () => {
-    const k = await E2E.kem.generateRaw(), g = await E2E.sig.generateRaw();
-    return { kem: k.publicKey, sig: g.publicKey, sigKey: await E2E.sig.importSeeds(g.mldsaSeed, g.edSeed, g.publicKey) };
+  // A tenant with opaque KEM and signing handles. The caller wipes the seeds.
+  const tenantKeys = async (tenantId) => {
+    let k, g;
+    try {
+      k = await E2E.kem.generateRaw();
+      g = await E2E.sig.generateRaw();
+      const kemKey = await E2E.kem.importSeed(k.seed, k.publicKey);
+      const sigKey = await E2E.sig.importSeeds(g.mldsaSeed, g.edSeed, g.publicKey);
+      return { tenantId, kem: k.publicKey, sig: g.publicKey, kemKey,
+        signing: { tenantId, sig: g.publicKey, sigKey } };
+    } finally {
+      if (k) E2E.wipe(k.seed);
+      if (g) E2E.wipe(g.mldsaSeed, g.edSeed);
+    }
   };
-  // A tenant with both secrets as handles: what open() takes, plus `signing`.
-  const newTenant = async (id) => {
-    const n = await E2E.newTenant(id);
-    return { ...await E2E.importDecryptKey(n.decryptKey, n.tenant), signing: await E2E.importSigningKey(n.signingKey, n.tenant), raw: n };
+
+  // Export a record key and discard the raw secret after import.
+  const recordKeyFrom = async (ctx, label) => {
+    const raw = await ctx.export(utf8(label), 32);
+    try { return await E2E.importRecordKey(raw); } finally { E2E.wipe(raw); }
+  };
+  const openMessage = async (m, enc, ct, t) => {
+    const ctx = await E2E.setupBaseR(enc, t.kemKey, E2E.infoFor(m.kind));
+    try { return await ctx.open(E2E.buildAad(m, await E2E.keyId(t)), ct); } finally { ctx.wipe(); }
   };
 
   // Bytes signed by hand, as only the holder of the tenant's signing key
@@ -273,8 +268,6 @@
   const str = (b) => E2E.concat(be(b.length, 2), b);
   const keys = (kem, sig) => E2E.concat(be(E2E.KEM_ID, 2), kem, be(E2E.SIG_ID, 2), sig);
   const signedBytes = async (t, tag, body) => E2E.concat(body, await E2E.sig.sign(t.signing.sigKey, E2E.concat(utf8(tag), body)));
-  const rawCert = (t, tenantId, appId, venue) => signedBytes(t, 'anchorbolt/venue-cert/v1',
-    E2E.concat(be(1, 1), be(E2E.SIG_ID, 2), str(tenantId), str(appId), be(1, 8), keys(venue.kem, venue.sig)));
   const rawRotation = (t, tenantId, fromHash, kem, sig) => signedBytes(t, 'anchorbolt/rotate/v1',
     E2E.concat(be(1, 1), be(E2E.SIG_ID, 2), str(tenantId), fromHash, be(2, 8), keys(kem, sig), be(1, 8)));
 
@@ -285,72 +278,48 @@
   };
   const thrown = async (f) => { try { await f(); return ''; } catch (e) { return String(e.message || e); } };
 
-  // Certificates and rotations: which app, which names, which bytes, which keys.
+  // Rotations: which names, which bytes, which keys.
   async function statementTests() {
     const r = R();
-    const t = await newTenant('tenant-a'), next = await newTenant('tenant-a'), venue = await newVenue();
+    const t = await tenantKeys('tenant-a'), next = await tenantKeys('tenant-a');
     const id = utf8('tenant-a'), from = await E2E.tenantKeyHash(t);
-    const read = (b, app, tenant = t) => E2E.verifyVenueCert(b, tenant, app, NONE);
     const turn = (b, tenant = t) => E2E.verifyRotation(b, tenant, 1n);
 
-    // The reader asks for app A's certificate for the first time; the server
-    // answers with B's old one.
-    const certB = await makeCert(t, 'app-b', venue);
-    r.check(!!await read(certB, 'app-b') && !await read(certB, 'app-a') && !await read(certB, '') && !await read(certB, 'app-b2'),
-      "another app's certificate is refused");
-    for (const app of [undefined, null, 7])
-      r.check(/which app/.test(await thrown(() => read(certB, app))), `a certificate asked for without an app (${app}) is an error`);
-
-    r.check(!!await read(await rawCert(t, id, utf8('app-1'), venue), 'app-1') && !!await turn(await rawRotation(t, id, from, next.kem, next.sig)),
-      'statements built by hand verify');
+    r.check(!!await turn(await rawRotation(t, id, from, next.kem, next.sig)), 'a rotation built by hand verifies');
 
     // Names: well-formed UTF-8 or refused. A JS string can only fail by an
     // unpaired surrogate.
     for (const h of ['61ff62', '80', 'c0af', 'e09fbf', 'f08fbfbf', 'eda080', 'f4908080', '61e381', 'c328', 'f5808080', 'f6808080', 'f7bfbfbf']) {
-      const b = await rawCert(t, id, H(h), venue), rt = await rawRotation(t, H(h), from, next.kem, next.sig);
+      const rt = await rawRotation(t, H(h), from, next.kem, next.sig);
       const as = new TextDecoder().decode(H(h));
-      r.check(!await read(b, as) && !await turn(rt, { ...t, tenantId: as }), `signed statements with the name ${h} are refused`);
-      r.check(await thrown(() => E2E.decodeVenueCert(b)) && await thrown(() => E2E.decodeRotation(rt)), `... and do not decode`);
+      r.check(!await turn(rt, { ...t, tenantId: as }), `signed statements with the name ${h} are refused`);
+      r.check(await thrown(() => E2E.decodeRotation(rt)), `... and do not decode`);
     }
     for (const name of [7, undefined, new Uint8Array(2), new String('a')])
       r.check(/must be a string/.test(await thrown(() => E2E.tenantKeyHash({ ...t, tenantId: name }))), `a name that is no string (${typeof name}) is refused as such`);
     for (const name of ['a\ud800', '\udc00b', 7, undefined, new Uint8Array(2)]) {
       const tag = `the name ${typeof name === 'string' ? JSON.stringify(name) : typeof name}`;
       const x = { ...t, tenantId: name };
-      await r.fails(makeCert(t, name, venue), tag + ': no certificate is signed');
       await r.fails(E2E.tenantKeyHash(x), tag + ': no tenant key hash');
-      await r.fails(E2E.newTenant(name), tag + ': no tenant');
-      await r.fails(E2E.seal({ tenantId: 'tenant-a', appId: name, kind: 'log', seq: 1n, timeMs: 1n }, t, venue, H('00')), tag + ': nothing is sealed');
-    }
-    // Everything else is a name, and the bytes decide: U+FEFF in front counts.
-    for (const name of ['\ufeffapp-1', '\u3042\u{1f529}', 'a\0b', '', '\u{10ffff}\ud7ff']) {
-      const c = await makeCert(t, name, venue);
-      r.check(!!await read(c, name) && !await read(c, 'app-1') && equal(c.slice(0, -2484), (await rawCert(t, id, utf8(name), venue)).slice(0, -2484)),
-        `a certificate for the name ${JSON.stringify(name)} verifies, for that name only`);
+      r.check(!!await thrown(() => E2E.buildAad({ tenantId: 'tenant-a', appId: name, kind: 'log', seq: 1n, timeMs: 1n }, H('00'))), tag + ': no AAD');
     }
     // EF BB BF put into a signed statement, the length adjusted.
     {
       const insert = (b, len) => { const x = E2E.concat(b.slice(0, len + 2), H('efbbbf'), b.slice(len + 2)); x[len + 1] += 3; return x; };
-      const c = await makeCert(t, 'app-1', venue), appAt = 3 + 2 + 8, bt = { ...t, tenantId: '\ufefftenant-a' };
-      r.check(!await read(insert(c, appAt), 'app-1') && !await read(insert(c, appAt), '\ufeffapp-1'), 'a certificate with EF BB BF put before the app id is refused');
-      r.check(!await read(insert(c, 3), 'app-1') && !await read(insert(c, 3), 'app-1', bt), 'a certificate with EF BB BF put before the tenant id is refused');
+      const bt = { ...t, tenantId: '\ufefftenant-a' };
       const s = await rawRotation(t, id, from, next.kem, next.sig);
       r.check(!await turn(insert(s, 3)) && !await turn(insert(s, 3), bt), 'a rotation with EF BB BF put before the tenant id is refused');
-      r.check(E2E.decodeVenueCert(insert(c, appAt)).appId === '\ufeffapp-1' && E2E.decodeRotation(insert(s, 3)).tenantId === '\ufefftenant-a', '... and decodes with it');
+      r.check(E2E.decodeRotation(insert(s, 3)).tenantId === '\ufefftenant-a', '... and decodes with it');
     }
 
     // Keys no signature of which means anything.
     {
-      let certs = 0, rotations = 0, pinned = 0;
+      let rotations = 0;
       for (const h of REFUSED_POINTS) {
         const bad = (k) => { const x = k.slice(); x.set(H(h), 1312); return x; };
-        if (await read(await rawCert(t, id, utf8('app-1'), { kem: venue.kem, sig: bad(venue.sig) }), 'app-1')) certs++;
         if (await turn(await rawRotation(t, id, from, next.kem, bad(next.sig)))) rotations++;
-        try { await E2E.importDecryptKey(t.raw.decryptKey, { ...t.raw.tenant, sig: bad(t.sig) }); pinned++; } catch {}
       }
-      r.check(certs === 0, 'a certificate for a venue key with such an Ed25519 point is refused');
       r.check(rotations === 0, 'a rotation to a signing key with such an Ed25519 point is refused');
-      r.check(pinned === 0, 'a tenant key with such an Ed25519 point is not pinned');
     }
 
     // Rotations.
@@ -383,7 +352,6 @@
 
     // Numbers that do not fit are errors, not other numbers.
     for (const g of [(1n << 64n) + 1n, 1n << 64n, -1n]) {
-      await r.fails(makeCert(t, 'app-1', venue, g), `generation ${g} is not signed (certificate)`);
       await r.fails(E2E.signRotation({ tenantId: 'tenant-a', generation: g, newKem: next.kem, newSig: next.sig, timeMs: 1n }, t, t.signing), `generation ${g} is not signed (rotation)`);
     }
     const m = { tenantId: 'tenant-a', appId: 'app-1', kind: 'log', seq: 1n, timeMs: 1n };
@@ -392,39 +360,16 @@
     r.check(hex.to(E2E.buildAad({ ...m, timeMs: -1n }, H('00'))).includes('ffffffffffffffff') && !!E2E.buildAad({ ...m, seq: (1n << 64n) - 1n }, H('00')),
       'the largest seq and a negative time still encode');
 
-    // A signed envelope that names another tenant key: anyone can check it,
-    // the tenant does not open it.
-    const cert = await certify(t, 'app-1', venue);
-    {
-      const d = E2E.decodeEnvelope((await E2E.seal(m, t, venue, utf8('x'))).envelope);
-      const resign = async (flip) => {
-        const e = { ...d, keyId: d.keyId.slice() };
-        e.keyId[15] ^= flip;
-        const aad = E2E.buildAad(m, e.keyId), s = await E2E.setupBaseS(t.kem, E2E.infoFor('log'));
-        e.enc = s.enc; e.ct = await s.ctx.seal(aad, utf8('x'));
-        e.sig = await E2E.sig.sign(venue.sigKey, E2E.envelopeSigInput(aad, e));
-        return E2E.encodeEnvelope(e);
-      };
-      const e = await resign(1);
-      const uses = await countKeyUses(() => r.fails(E2E.open(m, e, t, cert), 'a signed envelope for another key_id does not open'));
-      r.check(await E2E.verifyEnvelope(m, e, cert) && uses === 0, '... it verifies, and the private key is not used');
-      r.check(!!await E2E.open(m, await resign(0), t, cert), "... and with the tenant's own key_id it opens");
-    }
-
     // Without noble-pqc.js on a browser that needs it, nothing is "a bad
     // signature": the caller must learn that it could not check.
     if (await mode() === 'js') {
-      const { envelope } = await E2E.seal(m, t, venue, utf8('x'));
-      const c = await makeCert(t, 'app-1', venue), rot = await rawRotation(t, id, from, next.kem, next.sig);
-      for (const [name, f] of [['verifyEnvelope', () => E2E.verifyEnvelope(m, envelope, cert)], ['open', () => E2E.open(m, envelope, t, cert)],
-        ['verifyVenueCert', () => read(c, 'app-1')], ['verifyRotation', () => turn(rot)]])
-        r.check(/noble-pqc/.test(await withoutNoble(() => thrown(f))), `${name} without noble-pqc.js is an error`);
-      r.check(await E2E.verifyEnvelope(m, envelope, cert), '... and with it, it verifies');
+      const rot = await rawRotation(t, id, from, next.kem, next.sig);
+      r.check(/noble-pqc/.test(await withoutNoble(() => thrown(() => turn(rot)))), 'verifyRotation without noble-pqc.js is an error');
+      r.check(!!await turn(rot), '... and with it, it verifies');
     }
     // The same on a browser whose WebCrypto lacks one of the curves.
     {
-      const { envelope } = await E2E.seal(m, t, venue, utf8('x'));
-      const c = await makeCert(t, 'app-1', venue), rot = await rawRotation(t, id, from, next.kem, next.sig);
+      const rot = await rawRotation(t, id, from, next.kem, next.sig);
       const S = SubtleCrypto.prototype, { importKey } = S;
       const without = async (curve, f) => {
         S.importKey = function (...a) {
@@ -432,9 +377,7 @@
         };
         try { return await thrown(f); } finally { S.importKey = importKey; }
       };
-      for (const [curve, name, f] of [['Ed25519', 'verifyEnvelope', () => E2E.verifyEnvelope(m, envelope, cert)],
-        ['Ed25519', 'verifyVenueCert', () => read(c, 'app-1')], ['Ed25519', 'verifyRotation', () => turn(rot)],
-        ['X25519', 'verifyVenueCert', () => read(c, 'app-1')], ['X25519', 'verifyRotation', () => turn(rot)]])
+      for (const [curve, name, f] of [['Ed25519', 'verifyRotation', () => turn(rot)], ['X25519', 'verifyRotation', () => turn(rot)]])
         r.check((await without(curve, f)).includes('no ' + curve), `${name} without ${curve} in WebCrypto is an error`);
     }
     await edgeTests(r);
@@ -581,34 +524,50 @@
       return { ok, seen: secrets.length, held: [...held], jsKeys: jsKeys.filter((b) => b.some((x) => x)).length };
     };
     try {
-      const n = await E2E.newTenant('t'), v = await E2E.sig.generateRaw(), k = await E2E.kem.generateRaw();
-      const signing = await E2E.importSigningKey(n.signingKey, n.tenant), t = { ...await E2E.importDecryptKey(n.decryptKey, n.tenant), signing };
-      const venue = { kem: k.publicKey, sig: v.publicKey, sigKey: await E2E.sig.importSeeds(v.mldsaSeed, v.edSeed, v.publicKey) };
-      const cert = await certify(t, 'a', venue), m = { tenantId: 't', appId: 'a', kind: 'heartbeat', seq: 1n, timeMs: 1n };
+      const k = await E2E.kem.generateRaw(), g = await E2E.sig.generateRaw();
+      const t = { tenantId: 't', kem: k.publicKey, sig: g.publicKey,
+        kemKey: await E2E.kem.importSeed(k.seed, k.publicKey) };
+      const m = { tenantId: 't', appId: 'a', kind: 'heartbeat', seq: 1n, timeMs: 1n };
       const text = utf8('a plaintext of more than 16 bytes');
-      const { envelope } = await E2E.seal(m, t, venue, text, { export: E2E.EXPORT.chunk });
+      const aad = E2E.buildAad(m, await E2E.keyId(t)), info = E2E.infoFor(m.kind);
+      const sender = await E2E.setupBaseS(t.kem, info);
+      const ct = await sender.ctx.seal(aad, text);
+      sender.ctx.wipe();
       const { enc } = await E2E.kem.encap(t.kem);
       // What the caller gets back holds the secret when it succeeds; then only
       // the failures count.
       const { ctx } = await E2E.setupBaseS(t.kem, utf8('i'));
       for (const [name, returnsSecret, f] of [
-        ['seal', false, () => E2E.seal(m, t, venue, text, { export: E2E.EXPORT.chunk })],
-        ['open', false, async () => E2E.wipe((await E2E.open(m, envelope, t, cert, { export: E2E.EXPORT.chunk })).pt)],
+        ['HPKE setup + seal + export', false, async () => {
+          const { ctx } = await E2E.setupBaseS(t.kem, info);
+          try { await ctx.seal(aad, text); await recordKeyFrom(ctx, E2E.EXPORT.chunk); } finally { ctx.wipe(); }
+        }],
+        ['HPKE setup + open + export', false, async () => {
+          const ctx = await E2E.setupBaseR(sender.enc, t.kemKey, info);
+          let pt;
+          try { pt = await ctx.open(aad, ct); await recordKeyFrom(ctx, E2E.EXPORT.chunk); } finally { E2E.wipe(pt); ctx.wipe(); }
+        }],
         // Two rounds of HKDF: the first block goes into the second.
         ['a 64-byte export', false, async () => E2E.wipe(await ctx.export(utf8('x'), 64))],
-        ['importDecryptKey', false, (b) => E2E.importDecryptKey(b, n.tenant)],
-        ['importSigningKey', false, (b) => E2E.importSigningKey(b, n.tenant)],
-        ['newTenant', false, async () => { const x = await E2E.newTenant('t'); E2E.wipe(x.decryptKey, x.signingKey); }],
+        ['kem.generateRaw', false, async () => {
+          const k = await E2E.kem.generateRaw();
+          E2E.wipe(k.seed);
+        }],
+        ['sig.generateRaw', false, async () => {
+          const g = await E2E.sig.generateRaw();
+          E2E.wipe(g.mldsaSeed, g.edSeed);
+        }],
+        ['kem.importSeed', false, (b) => E2E.kem.importSeed(b[0], t.kem)],
+        ['sig.importSeeds', false, (b) => E2E.sig.importSeeds(b[0], b[1], g.publicKey)],
         ['kem.encap', true, () => E2E.kem.encap(t.kem)],
         ['kem.decap', true, () => E2E.kem.decap(t.kemKey, enc)],
       ]) {
-        // importXKey: the caller's own copy of the seed, made before run()
-        // starts to count.
-        const own = name.startsWith('import');
+        // The caller's own copies of the seeds, made before run() counts.
+        const own = name === 'kem.importSeed' || name === 'sig.importSeeds';
         const clean = async (at) => {
           if (!own) return run(f, at);
-          const key = name === 'importDecryptKey' ? n.decryptKey : n.signingKey, copy = key.slice();
-          return run(() => f(copy), at);
+          const copies = (name === 'kem.importSeed' ? [k.seed] : [g.mldsaSeed, g.edSeed]).map((b) => b.slice());
+          try { return await run(() => f(copies), at); } finally { E2E.wipe(...copies); }
         };
         const whole = await clean(-1), total = calls;
         r.check(whole.ok && whole.seen > 0, `${name} works, and handles secrets (${whole.seen} seen)`);
@@ -637,12 +596,10 @@
   const state = {};
 
   async function makeTenant() {
-    const t = state.tenant = await newTenant('tenant-js-' + await mode());
-    state.browserNonce = rand(32);
+    const t = state.tenant = await tenantKeys('tenant-js-' + await mode());
     return {
       tenantId: t.tenantId, kem: b64u(t.kem), sig: b64u(t.sig),
       keyId: b64u(await E2E.keyId(t)), pairingCode: await E2E.pairingCode(t),
-      browserNonce: b64u(state.browserNonce),
     };
   }
 
@@ -656,51 +613,34 @@
       if (format === 'pkcs8' || format === 'raw-seed') seen.push([alg.name || alg, extractable]);
       return orig.call(this, format, data, alg, extractable, usages);
     };
-    let t, n;
+    const k = await E2E.kem.generateRaw(), g = await E2E.sig.generateRaw();
+    let kemKey, sigKey;
     try {
-      n = await E2E.newTenant('tenant-x');
       seen.length = 0;
-      const dec = await E2E.importDecryptKey(n.decryptKey, n.tenant);
-      t = { ...dec, signing: await E2E.importSigningKey(n.signingKey, n.tenant) };
+      kemKey = await E2E.kem.importSeed(k.seed, k.publicKey);
+      sigKey = await E2E.sig.importSeeds(g.mldsaSeed, g.edSeed, g.publicKey);
     } finally { S.importKey = orig; }
     r.check(seen.length === (await mode() === 'native' ? 3 : 2) && seen.every(([, x]) => x === false),
       'private keys are imported non-extractable: ' + JSON.stringify(seen));
-    r.check(JSON.stringify(Object.keys(t.kemKey)) === '["type"]' && JSON.stringify(Object.keys(t.signing.sigKey)) === '["type"]',
+    r.check(JSON.stringify(Object.keys(kemKey)) === '["type"]' && JSON.stringify(Object.keys(sigKey)) === '["type"]',
       'key handles show nothing');
-    r.check(n.decryptKey.length === 32 + 2 + 8 + 2 + 32 && n.signingKey.length === 32 + 2 + 8 + 2 + 64, 'exported key sizes');
-    // The two exported forms, and the two handles, do not stand in for each other.
-    await r.fails(E2E.importDecryptKey(n.signingKey, n.tenant), 'the signing key does not import as the decryption key');
-    await r.fails(E2E.importSigningKey(n.decryptKey, n.tenant), 'the decryption key does not import as the signing key');
-    await r.fails(E2E.sig.sign(t.kemKey, utf8('x')), 'a KEM handle does not sign');
-    const { enc } = await E2E.kem.encap(t.kem);
-    await r.fails(E2E.kem.decap(t.signing.sigKey, enc), 'a signature handle does not decrypt');
-    await r.fails(makeCert({ ...t, signing: t }, 'a', t), 'the decryption key signs no certificate');
-    // Not the pinned key's.
-    const o = await E2E.newTenant('tenant-x');
-    await r.fails(E2E.importDecryptKey(n.decryptKey, o.tenant), 'a decryption key of other public keys is refused');
-    await r.fails(E2E.importSigningKey(n.signingKey, o.tenant), 'a signing key of other public keys is refused');
-    const mixed = n.signingKey.slice();
-    mixed.set(o.signingKey.subarray(-32), mixed.length - 32);
-    await r.fails(E2E.importSigningKey(mixed, n.tenant), 'a signing key with another Ed25519 half is refused');
-    await r.fails(E2E.importDecryptKey(n.decryptKey, { ...n.tenant, tenantId: 'tenant-y' }), 'a key of another tenant id is refused');
-    for (const [name, b, f] of [['decryption', n.decryptKey, E2E.importDecryptKey], ['signing', n.signingKey, E2E.importSigningKey]]) {
-      let pass = 0;
-      for (let i = 0; i < b.length; i++) {
-        const x = b.slice(); x[i] ^= 1;
-        try { await f(x, n.tenant); pass++; } catch {}
-        try { await f(b.slice(0, i), n.tenant); pass++; } catch {}
-      }
-      try { await f(E2E.concat(b, new Uint8Array(1)), n.tenant); pass++; } catch {}
-      r.check(pass === 0, `a changed, cut or longer ${name} key is refused`);
-    }
+    await r.fails(E2E.sig.sign(kemKey, utf8('x')), 'a KEM handle does not sign');
+    const { enc } = await E2E.kem.encap(k.publicKey);
+    await r.fails(E2E.kem.decap(sigKey, enc), 'a signature handle does not decrypt');
+    const otherKem = await E2E.kem.generateRaw();
+    await r.fails(E2E.kem.importSeed(k.seed, otherKem.publicKey), 'a KEM seed with another public key is refused');
+    const other = await E2E.sig.generateRaw();
+    await r.fails(E2E.sig.importSeeds(other.mldsaSeed, g.edSeed, g.publicKey), 'a signing key with another ML-DSA half is refused');
+    await r.fails(E2E.sig.importSeeds(g.mldsaSeed, other.edSeed, g.publicKey), 'a signing key with another Ed25519 half is refused');
     // A malformed ML-KEM key: at encapsulation and at import.
     for (const at of [0, 600, 1149]) {
-      const bad = n.tenant.kem.slice();
+      const bad = k.publicKey.slice();
       bad[at] = 0xff; bad[at + 1] |= 0x0f;
       await r.fails(E2E.kem.encap(bad), `malformed ML-KEM public key refused by encap (byte ${at})`);
-      await r.fails(E2E.importDecryptKey(n.decryptKey, { ...n.tenant, kem: bad }), `... and at import (byte ${at})`);
+      await r.fails(E2E.kem.importSeed(k.seed, bad), `... and at import (byte ${at})`);
     }
-    await r.fails(E2E.kem.encap(n.tenant.kem.slice(0, 32)), 'an X25519-only public key is refused');
+    await r.fails(E2E.kem.encap(k.publicKey.slice(1184)), 'an X25519-only public key is refused');
+    E2E.wipe(k.seed, g.mldsaSeed, g.edSeed, otherKem.seed, other.mldsaSeed, other.edSeed);
     return done(r);
   }
 
@@ -731,99 +671,48 @@
     return out;
   }
 
-  // How often f used a private decryption key: every path goes through
-  // deriveBits (X25519) or decapsulateBits.
-  async function countKeyUses(f) {
-    const S = SubtleCrypto.prototype, { deriveBits, decapsulateBits } = S;
-    let n = 0;
-    S.deriveBits = function (...a) { n++; return deriveBits.apply(this, a); };
-    if (decapsulateBits) S.decapsulateBits = function (...a) { n++; return decapsulateBits.apply(this, a); };
-    try { await f(); } finally {
-      S.deriveBits = deriveBits;
-      if (decapsulateBits) S.decapsulateBits = decapsulateBits;
-    }
-    return n;
-  }
-
   // Local round trip and tamper tests on the browser alone.
   async function localTests() {
     const r = R();
-    const t = state.tenant;
-    const venue = await newVenue();
-    const cert = await certify(t, 'app-1', venue);
-    r.check(!!cert && Object.isFrozen(cert), 'venue cert for app-1 (frozen)');
-    const m = { tenantId: t.tenantId, appId: 'app-1', kind: 'event', seq: 42n, timeMs: 1766300000123n };
-    const { envelope } = await E2E.seal(m, t, venue, utf8('door sensor 3 tripped'));
-    const { pt } = await E2E.open(m, envelope, t, cert);
-    r.check(new TextDecoder().decode(pt) === 'door sensor 3 tripped', 'local envelope round trip');
-    // The noble half is slower: there every 16th byte of enc and sig.
-    const pos = positions(envelope, await mode() === 'native' ? 1 : 16);
-    let verifyPass = 0, openPass = 0;
-    const uses = await countKeyUses(async () => {
-      for (const i of pos) {
-        const e = envelope.slice();
-        e[i] ^= 1 << (i % 8);
-        if (await E2E.verifyEnvelope(m, e, cert)) verifyPass++;
-        try { await E2E.open(m, e, t, cert); openPass++; } catch {}
-      }
-    });
-    r.check(uses === 0, 'a bad signature stops open() before the private key is used');
-    r.check(await countKeyUses(() => E2E.open(m, envelope, t, cert)) > 0, '... and a good one does not (the counter works)');
-    let cut = 0;
-    for (let n = 0; n < envelope.length; n++) if (await E2E.verifyEnvelope(m, envelope.slice(0, n), cert)) cut++;
-    if (await E2E.verifyEnvelope(m, E2E.concat(envelope, new Uint8Array(1)), cert)) cut++;
-    r.check(cut === 0, 'an envelope cut at any length, or longer, fails');
-    r.check(verifyPass === 0 && openPass === 0, `every changed byte of the envelope fails (${pos.length} tried)`);
-    for (const [k, v] of [['tenantId', 'tenant-b'], ['appId', 'app-2'], ['kind', 'log'], ['seq', 43n], ['timeMs', 1766300000124n]])
-      await r.fails(E2E.open({ ...m, [k]: v }, envelope, t, cert), 'changed AAD ' + k + ' fails');
-    const other = await newTenant(t.tenantId);
-    await r.fails(E2E.open(m, envelope, { ...t, kemKey: other.kemKey }, cert), 'wrong tenant private key fails');
-    await r.fails(E2E.open(m, envelope, other, await certify(other, 'app-1', venue)), 'another tenant key fails');
-    // A certificate with one of the venue's four public keys swapped.
-    const venue2 = await newVenue();
-    for (const [name, f, from, to] of [['ML-KEM', 'kem', 0, 1184], ['X25519', 'kem', 1184, 1216], ['ML-DSA', 'sig', 0, 1312], ['Ed25519', 'sig', 1312, 1344]]) {
-      const sw = { ...venue, [f]: venue[f].slice() };
-      sw[f].set(venue2[f].subarray(from, to), from);
-      const c = await certify(t, 'app-1', sw);
-      r.check(!!c, `cert with another ${name} key verifies`);
-      await r.fails(E2E.open(m, envelope, t, c), `cert with another ${name} key fails to open`);
-    }
-
-    // Changes the venue itself signs again: only what comes after the
-    // signature check can stop these.
-    const second = E2E.decodeEnvelope((await E2E.seal(m, t, venue, utf8('door sensor 3 tripped'))).envelope);
-    const base = E2E.decodeEnvelope(envelope);
-    const aad = E2E.buildAad(m, base.keyId);
-    const resigned = async (change) => {
-      const e = { ...base, enc: base.enc.slice(), ct: base.ct.slice() };
-      change(e);
-      e.sig = await E2E.sig.sign(venue.sigKey, E2E.envelopeSigInput(aad, e));
-      return E2E.encodeEnvelope(e);
-    };
-    for (const [name, change] of [
-      ['changed ct', (e) => { e.ct[0] ^= 1; }],
-      ['changed ML-KEM half of enc', (e) => { e.enc[9] ^= 1; }],
-      ['changed X25519 half of enc', (e) => { e.enc[1088 + 9] ^= 1; }],
-      ['ML-KEM half of another envelope', (e) => e.enc.set(second.enc.subarray(0, 1088))],
-      ['X25519 half of another envelope', (e) => e.enc.set(second.enc.subarray(1088), 1088)],
-      ['enc of another envelope', (e) => { e.enc = second.enc; }],
-      ['low-order X25519 half', (e) => e.enc.fill(0, 1088)],
-    ]) {
-      const e = await resigned(change);
-      r.check(await E2E.verifyEnvelope(m, e, cert), `re-signed ${name} verifies`);
-      await r.fails(E2E.open(m, e, t, cert), `re-signed ${name} does not open`);
-    }
-    for (const [name, change] of [['version 2', { ver: 2 }], ['KEM 0x0020 (X25519 alone)', { kem: 0x20 }], ['KEM 0x0041', { kem: 0x41 }],
-      ['KDF 2', { kdf: 2 }], ['AES-128', { aead: 1 }], ['signature suite 0', { sigId: 0 }]]) {
-      const e = await resigned((x) => Object.assign(x, change));
-      r.check(!await E2E.verifyEnvelope(m, e, cert), `re-signed ${name} is refused`);
-      await r.fails(E2E.open(m, e, t, cert), `re-signed ${name} does not open`);
-    }
-    r.check(!!await E2E.open(m, await resigned(() => {}), t, cert), 're-signed unchanged envelope opens');
-    for (const [name, sg] of brokenSigs(base.sig, second.sig)) {
-      const e = E2E.encodeEnvelope({ ...base, sig: sg });
-      r.check(!await E2E.verifyEnvelope(m, e, cert), `envelope: ${name} fails`);
-      await r.fails(E2E.open(m, e, t, cert), `envelope: ${name} does not open`);
+    const t = state.tenant, other = await tenantKeys(t.tenantId);
+    const keyId = await E2E.keyId(t), text = utf8('door sensor 3 tripped');
+    for (const kind of Object.keys(E2E.KIND)) {
+      const m = { tenantId: t.tenantId, appId: 'app-1', kind, seq: 42n, timeMs: 1766300000123n };
+      const aad = E2E.buildAad(m, keyId), { enc, ctx } = await E2E.setupBaseS(t.kem, E2E.infoFor(kind));
+      const back = await E2E.setupBaseR(enc, t.kemKey, E2E.infoFor(kind));
+      try {
+        const ct = await ctx.seal(aad, text);
+        r.check(equal(await back.open(aad, ct), text), `${kind}: local HPKE round trip`);
+        for (const at of [9, 1088 + 9]) {
+          const bad = enc.slice(); bad[at] ^= 1;
+          await r.fails(openMessage(m, bad, ct, t), `${kind}: changed enc byte ${at} fails`);
+        }
+        const bad = ct.slice(); bad[0] ^= 1;
+        await r.fails(openMessage(m, enc, bad, t), `${kind}: changed ct fails`);
+        for (const [k, v] of [['tenantId', 'tenant-b'], ['appId', 'app-2'], ['kind', kind === 'log' ? 'event' : 'log'], ['seq', 43n], ['timeMs', 1766300000124n]])
+          await r.fails(openMessage({ ...m, [k]: v }, enc, ct, t), `${kind}: changed AAD ${k} fails`);
+        // Keep the AAD and change only HPKE info.
+        const wrongInfo = await E2E.setupBaseR(enc, t.kemKey, E2E.infoFor(kind === 'log' ? 'event' : 'log'));
+        try { await r.fails(wrongInfo.open(aad, ct), `${kind}: another info does not open`); } finally { wrongInfo.wipe(); }
+        await r.fails(openMessage(m, enc, ct, { ...t, kemKey: other.kemKey }), `${kind}: wrong tenant private key fails`);
+        await r.fails(openMessage(m, enc, ct, other), `${kind}: another tenant key fails`);
+        const chunk = await ctx.export(utf8(E2E.EXPORT.chunk), 32), live = await ctx.export(utf8(E2E.EXPORT.live), 32);
+        const chunkBack = await back.export(utf8(E2E.EXPORT.chunk), 32), liveBack = await back.export(utf8(E2E.EXPORT.live), 32);
+        r.check(equal(chunk, chunkBack) && equal(live, liveBack) && !equal(chunk, live), `${kind}: exported keys match and labels differ`);
+        E2E.wipe(chunk, live, chunkBack, liveBack);
+        for (const label of [E2E.EXPORT.chunk, E2E.EXPORT.live]) {
+          const sk = await recordKeyFrom(ctx, label), rk = await recordKeyFrom(back, label);
+          const sealer = new E2E.RecordSealer(sk, kind), opener = new E2E.RecordOpener(rk, kind);
+          const header = utf8('record header'), changed = header.slice(); changed[0] ^= 1;
+          for (const pt of [H(''), text]) {
+            const { counter, ct } = await sealer.seal(header, pt);
+            await r.fails(E2E.recordOpen(rk, kind, counter, changed, ct), `${kind} ${label}: changed header fails`);
+            await r.fails(E2E.recordOpen(rk, kind, counter + 1n, header, ct), `${kind} ${label}: other counter fails`);
+            r.check(equal(await opener.open(counter, header, ct), pt), `${kind} ${label}: record opens`);
+            await r.fails(opener.open(counter, header, ct), `${kind} ${label}: replay refused`);
+          }
+        }
+      } finally { ctx.wipe(); back.wipe(); }
     }
     {
       // The Ed25519 half signs M', not the message.
@@ -834,82 +723,16 @@
       r.check(!await E2E.sig.verify(g.publicKey, msg, sg), 'composite: a plain Ed25519 signature as its half fails');
     }
 
-    // The core takes only verified certificates.
-    const forgedView = { tenantId: cert.tenantId, appId: cert.appId, venue: { kem: venue.kem, sig: venue.sig } };
-    await r.fails(E2E.open(m, envelope, t, forgedView), 'a hand-made cert object is refused');
-    r.check(!await E2E.verifyEnvelope(m, envelope, forgedView), 'verifyEnvelope refuses a hand-made cert object');
-    let threw = false;
-    try { cert.appId = 'app-2'; } catch { threw = true; }
-    r.check(cert.appId === 'app-1', 'a verified cert cannot be changed' + (threw ? '' : ' (silently ignored)'));
     r.check(Object.isFrozen(E2E) && Object.isFrozen(E2E.ed25519) && Object.isFrozen(E2E.KIND), 'E2E is frozen');
 
-    // Venue to app binding: venue B is certified for app-2 only; it signs an
-    // envelope that claims to be app-1's.
-    const venueB = await newVenue();
-    const certB = await certify(t, 'app-2', venueB);
-    const forged = (await E2E.seal(m, t, venueB, utf8('not app-1'))).envelope;
-    await r.fails(E2E.open(m, forged, t, certB), "app-2's cert refuses venue B's envelope claiming app-1");
-    r.check(!await E2E.verifyEnvelope(m, forged, certB), "verifyEnvelope: app-2's cert refuses it too");
-    await r.fails(E2E.open(m, forged, t, cert), "app-1's cert (venue A) refuses venue B's envelope claiming app-1");
-    const m2 = { ...m, appId: 'app-2' };
-    const own = (await E2E.seal(m2, t, venueB, utf8('app-2 data'))).envelope;
-    r.check(new TextDecoder().decode((await E2E.open(m2, own, t, certB)).pt) === 'app-2 data', "venue B's own app-2 envelope opens");
-    await r.fails(E2E.open(m2, own, t, cert), "app-1's cert refuses an app-2 envelope");
-
-    // A certificate signed by another tenant key with the same tenant id.
-    const certOther = await certify(other, 'app-1', venue);
-    await r.fails(E2E.open(m, envelope, t, certOther), 'a cert signed by another tenant key fails');
-
-    // Names in certificates must be valid UTF-8 (fatal decoding).
-    const body = E2E.concat(Uint8Array.of(1, 0, 0x27, 0, t.tenantId.length), utf8(t.tenantId), Uint8Array.of(0, 2, 0xff, 0xfe),
-      Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 1), Uint8Array.of(0x64, 0x7a), venue.kem, Uint8Array.of(0, 0x27), venue.sig);
-    const bodySig = await E2E.sig.sign(t.signing.sigKey, E2E.concat(utf8('anchorbolt/venue-cert/v1'), body));
-    r.check(await E2E.verifyVenueCert(E2E.concat(body, bodySig), t, '\ufffd\ufffd', NONE) === null, 'a cert with an invalid UTF-8 app id is refused');
-
-    // Certificates: generation, app, every byte, one half of the signature.
-    const c3 = await makeCert(t, 'app-7', venue, 3n);
-    const v3 = await E2E.verifyVenueCert(c3, t, 'app-7', NONE);
-    r.check(v3 && v3.generation === 3n && c3.length === 1 + 2 + 2 + t.tenantId.length + 2 + 5 + 8 + 2564 + 2484, 'venue cert, generation 3');
-    r.check(!!await E2E.verifyVenueCert(c3, t, 'app-7', await seen(2n, venueB)) && !!await E2E.verifyVenueCert(c3, t, 'app-7', await seen(3n, venue)),
-      'a cert above the remembered generation, or the remembered one again, verifies');
-    r.check(!await E2E.verifyVenueCert(c3, t, 'app-7', await seen(4n, venue)), 'a cert below the remembered generation is refused');
-    // Two certificates with one generation: whichever the reader accepted
-    // first stands, the other venue key is refused. A verified certificate is
-    // itself what to remember.
-    const twin = await makeCert(t, 'app-7', venueB, 3n), vt = await E2E.verifyVenueCert(twin, t, 'app-7', NONE);
-    r.check(!!vt && !await E2E.verifyVenueCert(twin, t, 'app-7', v3) && !await E2E.verifyVenueCert(c3, t, 'app-7', vt), 'another venue key at the remembered generation is refused');
-    r.check(!!await E2E.verifyVenueCert(c3, t, 'app-7', v3) && !!await E2E.verifyVenueCert(await makeCert(t, 'app-7', venueB, 4n), t, 'app-7', v3),
-      'the same cert again, and another venue key one generation up, verify');
-    // It cannot be left out, and a value that looks uninitialised is an error.
-    await r.fails(E2E.verifyVenueCert(c3, t, 'app-7'), 'verifyVenueCert without a remembered certificate is an error');
-    const vid = await E2E.venueKeyId(venue);
-    for (const [name, m] of [['null', null], ['a bare number', 1n], ['no generation', { venueKeyId: vid }], ['generation 0', { generation: 0n, venueKeyId: vid }],
-      ['no venue key id', { generation: 1n }], ['a short venue key id', { generation: 1n, venueKeyId: vid.slice(1) }], ['nothing', {}]])
-      await r.fails(E2E.verifyVenueCert(c3, t, 'app-7', m), `a remembered certificate with ${name} is an error`);
-    await r.fails(makeCert(t, 'app-7', venue, 0n), 'generation 0 is not signed');
-    await r.fails(E2E.signVenueCert({ tenantId: 'tenant-b', appId: 'a', generation: 1n, venue }, t.signing), 'a signing key signs only for its own tenant');
-    r.check(!await E2E.verifyVenueCert(c3, other, 'app-7', NONE), 'a cert under another tenant key fails');
-    const reCert = async (change) => {
-      const c = E2E.decodeVenueCert(c3);
-      change(c);
-      const input = E2E.venueCertSigInput(c);
-      return E2E.concat(input.slice('anchorbolt/venue-cert/v1'.length), await E2E.sig.sign(t.signing.sigKey, input));
-    };
-    r.check(!!await E2E.verifyVenueCert(await reCert(() => {}), t, 'app-7', NONE), 're-signed unchanged cert verifies');
-    r.check(!await E2E.verifyVenueCert(await reCert((c) => { c.generation = 0n; }), t, 'app-7', NONE), 'a signed generation 0 is refused');
-    r.check(!await E2E.verifyVenueCert(await reCert((c) => c.venue.kem.fill(0, 1184)), t, 'app-7', NONE), 'a cert for a low-order X25519 key is refused');
-    r.check(!await E2E.verifyVenueCert(await reCert((c) => c.venue.kem.fill(255, 0, 3)), t, 'app-7', NONE), 'a cert for a malformed ML-KEM key is refused');
-    r.check(!await E2E.verifyVenueCert(await reCert((c) => { c.sigId = 0; }), t, 'app-7', NONE), 'a cert of another signature suite is refused');
-    const r2 = await E2E.newTenant(t.tenantId);
-    const rot = await E2E.signRotation({ tenantId: t.tenantId, generation: 2n, newKem: r2.tenant.kem, newSig: r2.tenant.sig, timeMs: 1n }, t, t.signing);
-    const rot3 = await E2E.signRotation({ tenantId: t.tenantId, generation: 3n, newKem: r2.tenant.kem, newSig: r2.tenant.sig, timeMs: 1n }, t, t.signing);
+    const r2 = await tenantKeys(t.tenantId);
+    const rot = await E2E.signRotation({ tenantId: t.tenantId, generation: 2n, newKem: r2.kem, newSig: r2.sig, timeMs: 1n }, t, t.signing);
+    const rot3 = await E2E.signRotation({ tenantId: t.tenantId, generation: 3n, newKem: r2.kem, newSig: r2.sig, timeMs: 1n }, t, t.signing);
     r.check(!!await E2E.verifyRotation(rot, t, 1n) && !await E2E.verifyRotation(rot, t, 2n) && !await E2E.verifyRotation(rot, t, 5n), 'rotation generations');
     r.check(!await E2E.verifyRotation(rot, other, 1n), 'a rotation under another tenant key fails');
-    r.check(!await E2E.verifyVenueCert(rot, t, 'app-7', NONE), 'a rotation is not a venue cert');
-    await rotationTests(r, t, venue);
+    await rotationTests(r, t);
     const step = await mode() === 'native' ? 7 : 61;
-    const c8 = await makeCert(t, 'app-8', venue, 3n);
-    for (const [what, b, b2, f] of [['venue cert', c3, c8, (x) => E2E.verifyVenueCert(x, t, 'app-7', NONE)], ['rotation', rot, rot3, (x) => E2E.verifyRotation(x, t, 1n)]]) {
+    for (const [what, b, b2, f] of [['rotation', rot, rot3, (x) => E2E.verifyRotation(x, t, 1n)]]) {
       let pass = 0;
       for (let i = 0; i < b.length; i += i < 40 ? 1 : step) { const x = b.slice(); x[i] ^= 4; if (await f(x)) pass++; }
       for (let i = 0; i < b.length; i++) if (await f(b.slice(0, i))) pass++;
@@ -922,10 +745,10 @@
   }
 
   // The decryption key replaced twice, K1 -> K2 -> K3, the signing key kept;
-  // then the signing key. t is K1, venue the app's venue.
-  async function rotationTests(r, t, venue) {
-    const n2 = await E2E.newTenant(t.tenantId), n3 = await E2E.newTenant(t.tenantId);
-    const p2 = { ...n2.tenant, sig: t.sig }, p3 = { ...n3.tenant, sig: t.sig };
+  // then check that the new signing key cannot sign for the current one.
+  async function rotationTests(r, t) {
+    const n2 = await tenantKeys(t.tenantId), n3 = await tenantKeys(t.tenantId);
+    const p2 = { ...n2, sig: t.sig }, p3 = { ...n3, sig: t.sig };
     const step = (from, to, generation) => E2E.signRotation({ tenantId: t.tenantId, generation, newKem: to.kem, newSig: to.sig, timeMs: 1n }, from, t.signing);
     const s12 = await step(t, p2, 2n), s23 = await step(p2, p3, 3n);
     const d = E2E.decodeRotation(s12);
@@ -938,27 +761,9 @@
     r.check(await E2E.sig.verify(p3.sig, E2E.rotationSigInput(d), d.sig) && !await E2E.verifyRotation(s12, p3, 0n) && !await E2E.verifyRotation(s12, p3, 1n),
       'an old rotation is not replayed to the holder of a later key');
     r.check(!await E2E.verifyRotation(s23, t, 0n) && !await E2E.verifyRotation(s23, p3, 0n), 'a rotation from another key is refused');
-    const nextSigning = await E2E.importSigningKey(n2.signingKey, n2.tenant);
+    const nextSigning = n2.signing;
     await r.fails(E2E.signRotation({ tenantId: t.tenantId, generation: 2n, newKem: p2.kem, newSig: p2.sig, timeMs: 1n }, t, nextSigning),
       'the new key signs no rotation from the current one');
-
-    // Certificates across that rotation: the bytes stay valid, the object
-    // verified under the old key does not.
-    const cert = await makeCert(t, 'app-1', venue, 3n);
-    const t3 = await E2E.importDecryptKey(n3.decryptKey, p3);
-    const oldView = await E2E.verifyVenueCert(cert, t, 'app-1', NONE), newView = await E2E.verifyVenueCert(cert, p3, 'app-1', oldView);
-    r.check(!!newView, 'a cert verifies again after a decryption-key-only rotation');
-    const m = { tenantId: t.tenantId, appId: 'app-1', kind: 'log', seq: 1n, timeMs: 1n };
-    const { envelope } = await E2E.seal(m, p3, venue, utf8('after the rotation'));
-    r.check(equal((await E2E.open(m, envelope, t3, newView)).pt, utf8('after the rotation')), 'verified again under the new tenant key, it opens');
-    await r.fails(E2E.open(m, envelope, t3, oldView), 'the cert object verified under the old tenant key is refused');
-
-    // The signing key replaced: every certificate is re-issued, and the
-    // generation goes on.
-    const next = { ...n2.tenant, signing: nextSigning };
-    r.check(!await E2E.verifyVenueCert(cert, next, 'app-1', oldView), 'a cert of the replaced signing key is refused');
-    r.check(!await E2E.verifyVenueCert(await makeCert(next, 'app-1', venue, 1n), next, 'app-1', oldView), 'a re-issue that restarts at generation 1 is refused');
-    r.check(!!await E2E.verifyVenueCert(await makeCert(next, 'app-1', venue, 4n), next, 'app-1', oldView), 'a re-issue that continues the generation verifies');
   }
 
   // --- C++ sealed, the browser opens ---
@@ -968,54 +773,40 @@
     const t = state.tenant;
     r.check(out.keyId === b64u(await E2E.keyId(t)), 'C++ key_id matches');
     r.check(out.pairingCode === await E2E.pairingCode(t), 'C++ pairing code matches');
-    const venue = { kem: unb64u(out.venue.kem), sig: unb64u(out.venue.sig) };
-    r.check(out.venue.keyId === b64u(await E2E.venueKeyId(venue)), 'C++ venue key id matches');
-    const certs = new Map();
-    const certFor = async (app) => {
-      if (!certs.has(app)) certs.set(app, await certify(t, app, venue));
-      return certs.get(app);
-    };
     let opened = 0, swept = 0;
-    for (const e of out.envelopes) {
-      const m = meta(e.meta), env = unb64u(e.env), want = unb64u(e.pt);
-      const tag = `cpp envelope seq ${e.meta.seq} kind ${e.meta.kind}`;
-      const cert = await certFor(m.appId);
-      r.check(await E2E.verifyEnvelope(m, env, cert), tag + ' verify');
+    for (const e of out.hpke) {
+      const m = meta(e.meta), enc = unb64u(e.enc), ct = unb64u(e.ct), want = unb64u(e.pt);
+      const tag = `cpp HPKE seq ${e.meta.seq} kind ${e.meta.kind}`;
       try {
-        const { pt } = await E2E.open(m, env, t, cert);
+        const pt = await openMessage(m, enc, ct, t);
         r.check(equal(pt, want), tag + ' plaintext');
         opened++;
       } catch (err) { r.check(false, tag + ' open: ' + err); }
-      if (env.length < 3800 && swept < 4) {
-        for (const i of positions(env, 97)) {
-          const x = env.slice(); x[i] ^= 1 << (i % 8);
-          let ok = false;
-          try { await E2E.open(m, x, t, cert); ok = true; } catch {}
-          r.check(!ok, tag + ' changed byte ' + i + ' fails');
+      if (ct.length < 1000 && swept < 4) {
+        for (const [name, bytes] of [['enc', enc], ['ct', ct]]) {
+          const positions = new Set([0, bytes.length - 1]);
+          for (let i = 0; i < bytes.length; i += 97) positions.add(i);
+          for (const i of positions) {
+            const x = bytes.slice(); x[i] ^= 1 << (i % 8);
+            await r.fails(openMessage(m, name === 'enc' ? x : enc, name === 'ct' ? x : ct, t), tag + ` changed ${name} byte ${i} fails`);
+          }
         }
         swept++;
       }
-      await r.fails(E2E.open({ ...m, seq: m.seq + 1n }, env, t, cert), tag + ' other seq fails');
-      await r.fails(E2E.open({ ...m, appId: m.appId + 'x' }, env, t, cert), tag + ' other app fails');
+      await r.fails(openMessage({ ...m, seq: m.seq + 1n }, enc, ct, t), tag + ' other seq fails');
+      await r.fails(openMessage({ ...m, appId: m.appId + 'x' }, enc, ct, t), tag + ' other app fails');
     }
-    r.notes.push(`opened ${opened} C++ envelopes, changed bytes throughout ${swept} small ones`);
+    r.notes.push(`opened ${opened} C++ HPKE messages, changed bytes throughout ${swept} small ones`);
 
     for (const [name, kind] of [['chunk', 'log'], ['live', 'live']]) {
-      const s = out[name], m = meta(s.meta), env = unb64u(s.env);
+      const s = out[name], m = meta(s.meta);
       // The exported keys match when the C++ records open below.
-      const cert = await certFor(m.appId);
-      let key;
+      let key, ctx;
       try {
-        if (name === 'live') {
-          ({ recordKey: key } = await E2E.liveSetupOpen(m, env, t, cert, state.browserNonce));
-          const wrong = state.browserNonce.slice(); wrong[0] ^= 1;
-          await r.fails(E2E.liveSetupOpen(m, env, t, cert, wrong), 'live setup with another nonce fails');
-        } else {
-          const o = await E2E.open(m, env, t, cert, { export: E2E.EXPORT.chunk });
-          key = o.recordKey;
-          r.check(equal(o.pt, unb64u(s.pt)), 'chunk setup plaintext');
-        }
-      } catch (err) { r.check(false, name + ' setup open: ' + err); continue; }
+        ctx = await E2E.setupBaseR(unb64u(s.enc), t.kemKey, E2E.infoFor(m.kind));
+        r.check(equal(await ctx.open(E2E.buildAad(m, await E2E.keyId(t)), unb64u(s.ct)), unb64u(s.pt)), name + ' setup plaintext');
+        key = await recordKeyFrom(ctx, E2E.EXPORT[name]);
+      } catch (err) { r.check(false, name + ' setup open: ' + err); continue; } finally { if (ctx) ctx.wipe(); }
       const op = new E2E.RecordOpener(key, kind);
       for (const rec of s.records) {
         const hdr = unb64u(rec.header), ct = unb64u(rec.ct), c = BigInt(rec.counter);
@@ -1029,40 +820,20 @@
       }
     }
 
-    // Venue binding: C++ venue A signed an envelope claiming "app-b", which
-    // this browser certifies for venue B only.
-    {
-      const m = meta(out.impostor.meta), env = unb64u(out.impostor.env);
-      const venueB = { kem: unb64u(out.venueB.kem), sig: unb64u(out.venueB.sig) };
-      const certB = await certify(t, m.appId, venueB);
-      await r.fails(E2E.open(m, env, t, certB), "impostor: venue B's cert for app-b refuses venue A's envelope");
-      r.check(!await E2E.verifyEnvelope(m, env, certB), "impostor: verifyEnvelope refuses it too");
-      await r.fails(E2E.open(m, env, t, await certFor('app-1')), "impostor: venue A's cert for app-1 refuses its app-b envelope");
-    }
-
-    // C++ signed a venue cert and a rotation statement under cppTenant.
+    // C++ signed a rotation statement under cppTenant.
     const ct = { tenantId: out.cppTenant.tenantId, kem: unb64u(out.cppTenant.kem), sig: unb64u(out.cppTenant.sig) };
     r.check(out.cppTenant.keyId === b64u(await E2E.keyId(ct)), 'cppTenant key_id matches');
     r.check(out.cppTenant.pairingCode === await E2E.pairingCode(ct), 'cppTenant pairing code matches');
-    const cert = await E2E.verifyVenueCert(unb64u(out.certByCpp), ct, 'app-cpp', await seen(4n, venue));
-    r.check(cert && cert.appId === 'app-cpp' && cert.generation === 4n && equal(cert.venue.kem, venue.kem) && equal(cert.venue.sig, venue.sig), 'C++ venue cert verifies');
-    r.check(!await E2E.verifyVenueCert(unb64u(out.certByCpp), ct, 'app-cpp', await seen(5n, venue)), 'C++ venue cert refused below generation 5');
-    r.check(!await E2E.verifyVenueCert(unb64u(out.certByCpp), ct, 'app-cpp', await seen(4n, t)), 'C++ venue cert refused for another venue key at generation 4');
-    const certX = unb64u(out.certByCpp); certX[10] ^= 1;
-    r.check(!await E2E.verifyVenueCert(certX, ct, 'app-cpp', NONE), 'changed C++ venue cert fails');
-    r.check(!await E2E.verifyVenueCert(unb64u(out.certByCpp), { ...ct, tenantId: 'other' }, 'app-cpp', NONE), 'C++ venue cert for another tenant id fails');
     const rot = await E2E.verifyRotation(unb64u(out.rotationByCpp), ct, 6n);
     r.check(rot && rot.generation === 7n, 'C++ rotation verifies over generation 6');
     r.check(!await E2E.verifyRotation(unb64u(out.rotationByCpp), ct, 7n), 'C++ rotation refused at generation 7');
 
-    // The browser's tenant signs a venue cert for the C++ venue, and a rotation.
-    const myCert = await makeCert(t, 'app-1', venue, 5n);
-    const next = await E2E.newTenant(t.tenantId);
+    // The browser's tenant signs a rotation.
+    const next = await tenantKeys(t.tenantId);
     const myRot = await E2E.signRotation({ tenantId: t.tenantId, generation: 2n,
-      newKem: next.tenant.kem, newSig: next.tenant.sig, timeMs: 1766300004000n }, t, t.signing);
-    r.check(!!await E2E.verifyVenueCert(myCert, t, 'app-1', await seen(5n, venue)), 'own venue cert verifies');
+      newKem: next.kem, newSig: next.sig, timeMs: 1766300004000n }, t, t.signing);
     r.check(!!await E2E.verifyRotation(myRot, t, 1n), 'own rotation verifies');
-    state.cert = myCert; state.rotation = myRot;
+    state.rotation = myRot;
     return done(r);
   }
 
@@ -1071,48 +842,39 @@
   async function sealForCpp(out) {
     const r = R();
     const to = { tenantId: out.cppTenant.tenantId, kem: unb64u(out.cppTenant.kem), sig: unb64u(out.cppTenant.sig) };
-    const venue = await newVenue();
-    const envelopes = [];
+    const hpke = [];
+    const kid = await E2E.keyId(to);
+    const message = async (m, pt, ctx) => ({ meta: m, enc: b64u(ctx.enc),
+      ct: b64u(await ctx.ctx.seal(E2E.buildAad(meta(m), kid), pt)), pt: b64u(pt) });
     let seq = 0;
     for (const kind of Object.keys(E2E.KIND)) {
       for (const pt of [new Uint8Array(0), utf8('hello'), utf8('ブラウザから ✓'), randBig(100000)]) {
         const m = { tenantId: to.tenantId, appId: 'js-' + kind, kind: E2E.KIND[kind], seq: seq++, timeMs: 1766300010000 + seq };
-        const { envelope } = await E2E.seal(meta(m), to, venue, pt);
-        envelopes.push({ meta: m, env: b64u(envelope), pt: b64u(pt) });
+        const setup = await E2E.setupBaseS(to.kem, E2E.infoFor(kind));
+        try { hpke.push(await message(m, pt, setup)); } finally { setup.ctx.wipe(); }
       }
     }
     const header = (i) => E2E.concat(H('03' + '0500' + '0000000002800168'), Uint8Array.of(i));
-    async function stream(kind, m, setup) {
-      const { envelope, recordKey } = await setup();
-      const s = new E2E.RecordSealer(recordKey, kind);
-      const records = [];
-      for (let i = 0; i < 4; i++) {
-        const pt = i === 2 ? randBig(70000) : utf8(`js ${kind} record ${i} / 記録`);
-        const { counter, ct } = await s.seal(header(i), pt);
-        records.push({ counter: Number(counter), header: b64u(header(i)), ct: b64u(ct), pt: b64u(pt) });
-      }
-      return { meta: m, env: b64u(envelope), records };
+    async function stream(kind, m, pt, label) {
+      const setup = await E2E.setupBaseS(to.kem, E2E.infoFor(kind));
+      try {
+        const msg = await message(m, pt, setup);
+        const s = new E2E.RecordSealer(await recordKeyFrom(setup.ctx, label), kind);
+        const records = [];
+        for (let i = 0; i < 4; i++) {
+          const pt = i === 2 ? randBig(70000) : utf8(`js ${kind} record ${i} / 記録`);
+          const { counter, ct } = await s.seal(header(i), pt);
+          records.push({ counter: Number(counter), header: b64u(header(i)), ct: b64u(ct), pt: b64u(pt) });
+        }
+        return { ...msg, records };
+      } finally { setup.ctx.wipe(); }
     }
     const cm = { tenantId: to.tenantId, appId: 'js-1', kind: E2E.KIND.log, seq: 500, timeMs: 1766300020000 };
-    const chunk = await stream('log', cm, () => E2E.seal(meta(cm), to, venue, utf8('js chunk stream'), { export: E2E.EXPORT.chunk }));
-    chunk.pt = b64u(utf8('js chunk stream'));
+    const chunk = await stream('log', cm, utf8('js chunk stream'), E2E.EXPORT.chunk);
     const lm = { tenantId: to.tenantId, appId: 'js-1', kind: E2E.KIND.live, seq: 2, timeMs: 1766300030000 };
-    const live = await stream('live', lm, () => E2E.liveSetupSeal(meta(lm), to, venue, unb64u(out.cppNonce)));
-    r.check(envelopes.length === 32, 'sealed 32 envelopes');
-    // Venue binding: this venue (A) signs an envelope claiming "js-impostor",
-    // which C++ certifies for venue B only.
-    const venueB = await newVenue();
-    const im = { tenantId: to.tenantId, appId: 'js-impostor', kind: E2E.KIND.event, seq: 900, timeMs: 1766300040000 };
-    const impostor = { meta: im, env: b64u((await E2E.seal(meta(im), to, venue, utf8('not js-impostor'))).envelope) };
-    return done(r, {
-      jsOut: {
-        venue: { kem: b64u(venue.kem), sig: b64u(venue.sig), keyId: b64u(await E2E.venueKeyId(venue)) },
-        envelopes, chunk, live, cert: b64u(state.cert), rotation: b64u(state.rotation),
-        impostor, venueB: { kem: b64u(venueB.kem), sig: b64u(venueB.sig) },
-        // The tenant's two secrets as the browser exports them.
-        decryptKey: b64u(state.tenant.raw.decryptKey), signingKey: b64u(state.tenant.raw.signingKey),
-      },
-    });
+    const live = await stream('live', lm, utf8('js live stream'), E2E.EXPORT.live);
+    r.check(hpke.length === 32, 'sealed 32 HPKE messages');
+    return done(r, { jsOut: { hpke, chunk, live, rotation: b64u(state.rotation) } });
   }
 
   // kat.json: published vectors of the parts. ML-KEM-768 and ML-DSA-44 on
@@ -1225,31 +987,26 @@
     r.check(f.suite.kem === E2E.KEM_ID && f.suite.kdf === 1 && f.suite.aead === E2E.AEAD_AES256GCM && f.suite.sig === E2E.SIG_ID, 'suite numbers');
     const tp = { tenantId: f.tenant.tenantId, ...dec(f.tenant, 'kem', 'sig') };
     r.check(b64u(await E2E.keyId(tp)) === f.tenant.keyId && await E2E.pairingCode(tp) === f.tenant.pairingCode, 'tenant key id, pairing code');
-    const t = await E2E.importDecryptKey(unb64u(f.tenant.decryptKey), tp);
-    const signing = await E2E.importSigningKey(unb64u(f.tenant.signingKey), tp);
-    const v = dec(f.venue, 'kem', 'sig', 'mldsaSeed', 'ed25519Seed');
-    const vid = await E2E.venueKeyId(v);
-    r.check(b64u(vid) === f.venue.keyId, 'venue key id');
-    const sigKey = await E2E.sig.importSeeds(v.mldsaSeed, v.ed25519Seed, v.sig);
+    const seeds = dec(f.tenant, 'kemSeed', 'mldsaSeed', 'ed25519Seed');
+    let kemKey, sigKey;
+    try {
+      kemKey = await E2E.kem.importSeed(seeds.kemSeed, tp.kem);
+      sigKey = await E2E.sig.importSeeds(seeds.mldsaSeed, seeds.ed25519Seed, tp.sig);
+    } finally { E2E.wipe(...Object.values(seeds)); }
+    const signing = { tenantId: tp.tenantId, sig: tp.sig, sigKey };
 
-    const certBytes = unb64u(f.cert.bytes);
-    const cert = await E2E.verifyVenueCert(certBytes, tp, f.cert.appId, await seen(3n, v));
-    r.check(!!cert && cert.appId === f.cert.appId && cert.generation === BigInt(f.cert.generation), 'cert verifies');
-    r.check(!await E2E.verifyVenueCert(certBytes, tp, f.cert.appId, await seen(4n, v)), 'cert below the remembered generation is refused');
-    r.check(equal(body(await E2E.signVenueCert({ tenantId: tp.tenantId, appId: f.cert.appId, generation: BigInt(f.cert.generation), venue: v }, signing)),
-      body(certBytes)), 'cert bytes');
     const rotBytes = unb64u(f.rotation.bytes);
     r.check(!!await E2E.verifyRotation(rotBytes, tp, 1n) && !await E2E.verifyRotation(rotBytes, tp, 2n), 'rotation verifies, once');
     r.check(equal(body(await E2E.signRotation({ tenantId: tp.tenantId, generation: BigInt(f.rotation.generation),
       ...dec(f.rotation, 'newKem', 'newSig'), timeMs: BigInt(f.rotation.timeMs) }, tp, signing)), body(rotBytes)), 'rotation bytes');
 
-    for (const e of f.envelopes) {
-      const m = meta(e.meta), x = dec(e, 'eseed', 'pt', 'aad', 'key', 'baseNonce', 'exporterSecret', 'chunkKey', 'liveKey', 'env');
-      const tag = `envelope kind ${e.meta.kind}: `;
+    for (const e of f.hpke) {
+      const m = meta(e.meta), x = dec(e, 'eseed', 'pt', 'aad', 'key', 'baseNonce', 'exporterSecret', 'chunkKey', 'liveKey', 'enc', 'ct');
+      const tag = `HPKE kind ${e.meta.kind}: `;
       const keyId = await E2E.keyId(tp), aad = E2E.buildAad(m, keyId);
       r.check(equal(aad, x.aad), tag + 'AAD');
       const { enc, ctx } = await E2E.setupBaseS(tp.kem, E2E.infoFor(m.kind), x.eseed);
-      const back = await E2E.setupBaseR(enc, t.kemKey, E2E.infoFor(m.kind));
+      const back = await E2E.setupBaseR(x.enc, kemKey, E2E.infoFor(m.kind));
       for (const [name, c] of [['sender', ctx], ['receiver', back]]) {
         r.check(equal(c.baseNonce, x.baseNonce) && equal(c.exporterSecret, x.exporterSecret), tag + name + ' nonce, exporter secret');
         r.check(equal(await c.export(utf8('chunk-key'), 32), x.chunkKey) && equal(await c.export(utf8('live-key'), 32), x.liveKey), tag + name + ' exported keys');
@@ -1258,12 +1015,10 @@
       const ct = await ctx.seal(aad, x.pt);
       const ref = await crypto.subtle.importKey('raw', x.key, 'AES-GCM', false, ['decrypt']);
       r.check(equal(new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: x.baseNonce, additionalData: aad }, ref, ct)), x.pt), tag + 'key');
-      const env = { ver: 1, kem: E2E.KEM_ID, kdf: 1, aead: E2E.AEAD_AES256GCM, sigId: E2E.SIG_ID, keyId, enc, ct, venueKeyId: vid };
-      env.sig = await E2E.sig.sign(sigKey, E2E.envelopeSigInput(aad, env));
-      const own = E2E.encodeEnvelope(env);
-      r.check(equal(body(own), body(x.env)), tag + 'bytes');
-      for (const [name, b] of [['the published one', x.env], ['our own', own]])
-        r.check(equal((await E2E.open(m, b, t, cert)).pt, x.pt), tag + name + ' opens');
+      r.check(equal(enc, x.enc), tag + 'enc');
+      r.check(equal(ct, x.ct), tag + 'ct');
+      r.check(equal(await back.open(aad, x.ct), x.pt), tag + 'published ciphertext opens');
+      ctx.wipe(); back.wipe();
     }
     for (const c of f.records) {
       const x = dec(c, 'key', 'header', 'pt', 'ct'), key = await E2E.importRecordKey(x.key);
@@ -1275,8 +1030,9 @@
 
   // Mean milliseconds per operation, for the docs; no check.
   async function bench() {
-    const t = await newTenant('tenant-bench'), venue = await newVenue(), cert = await certify(t, 'app-1', venue);
+    const t = await tenantKeys('tenant-bench');
     const m = { tenantId: t.tenantId, appId: 'app-1', kind: 'log', seq: 1n, timeMs: 1766300000000n };
+    const aad = E2E.buildAad(m, await E2E.keyId(t)), info = E2E.infoFor(m.kind);
     const out = {};
     const time = async (name, f) => {
       await f();   // warm up
@@ -1284,13 +1040,21 @@
       do { await f(); n++; } while (performance.now() - t0 < 250);
       out[name] = ((performance.now() - t0) / n).toFixed(2);
     };
-    const msg = rand(1000), sig = await E2E.sig.sign(venue.sigKey, msg);
-    await time('sign', () => E2E.sig.sign(venue.sigKey, msg));
-    await time('verify', () => E2E.sig.verify(venue.sig, msg, sig));
+    const msg = rand(1000), sig = await E2E.sig.sign(t.signing.sigKey, msg);
+    await time('sign', () => E2E.sig.sign(t.signing.sigKey, msg));
+    await time('verify', () => E2E.sig.verify(t.sig, msg, sig));
     for (const kib of [1, 256]) {
-      const pt = randBig(kib * 1024), { envelope } = await E2E.seal(m, t, venue, pt);
-      await time(`seal ${kib} KiB`, () => E2E.seal(m, t, venue, pt));
-      await time(`open ${kib} KiB`, () => E2E.open(m, envelope, t, cert));
+      const pt = randBig(kib * 1024), setup = await E2E.setupBaseS(t.kem, info);
+      const ct = await setup.ctx.seal(aad, pt);
+      setup.ctx.wipe();
+      await time(`seal ${kib} KiB`, async () => {
+        const { ctx } = await E2E.setupBaseS(t.kem, info);
+        try { return await ctx.seal(aad, pt); } finally { ctx.wipe(); }
+      });
+      await time(`open ${kib} KiB`, async () => {
+        const ctx = await E2E.setupBaseR(setup.enc, t.kemKey, info);
+        try { return await ctx.open(aad, ct); } finally { ctx.wipe(); }
+      });
     }
     return Object.entries(out).map(([k, v]) => `${k} ${v} ms`).join(', ');
   }

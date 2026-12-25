@@ -142,7 +142,7 @@ try {
     const cppOut = fs.readFileSync(w + '/cpp-out.json', 'utf8');
     report(`cpp -> js ${mode}`, await ev(`T.openCpp(${cppOut})`));
 
-    // 4. The browser seals (and signs a venue cert and a rotation); C++ opens.
+    // 4. The browser seals (and signs a rotation); C++ opens.
     const js = await ev(`T.sealForCpp(${cppOut})`);
     report(`js ${mode} seal`, js);
     fs.writeFileSync(w + '/js-out.json', JSON.stringify(js.jsOut));
