@@ -200,13 +200,15 @@ Stored setOperatorScope(const std::string& dataDir, const std::string& name,
                         const std::vector<std::string>& scope);
 
 // Bind an OpenID Connect identity, ensuring the operator has an id.
-// A different existing pair requires replace; replacement ends sessions and login codes.
+// A different existing pair requires replace; replacement ends sessions, login
+// codes and OAuth AI clients by changing the id. First or identical binding keeps it.
 // NotFound = no such operator; Failed also covers invalid inputs or a pair
 // already held by another operator. Neither refusal changes the registry.
 Stored bindOperatorOidc(const std::string& dataDir, const std::string& name,
                         const std::string& iss, const std::string& sub, bool replace = false);
 
-// Remove a binding and end sessions and login codes. Ok also with no binding.
+// Remove a binding, end sessions and login codes, and change the id to end OAuth
+// AI clients. Ok also with no binding (the id is then kept).
 Stored unbindOperatorOidc(const std::string& dataDir, const std::string& name);
 
 // Operators as a JSON array [{name, role, scope, created, oidc?}] for admin UIs.

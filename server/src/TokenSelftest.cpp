@@ -1,4 +1,5 @@
 #include "Token.h"
+#include "OAuth.h"
 #include "Sha.h"
 #include "common/JsonSafe.h"
 #include "common/FileUtil.h"
@@ -14,6 +15,10 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 using namespace std;
 using namespace tc;
@@ -28,7 +33,7 @@ struct TempDir {
         auto stamp = chrono::steady_clock::now().time_since_epoch().count();
         for (int attempt = 0; attempt < 100; ++attempt) {
             auto dir = fs::temp_directory_path() / ("token-selftest-" + to_string(stamp) + '-' + to_string(attempt));
-            if (fs::create_directory(dir)) { path = move(dir); break; }
+            if (fs::create_directory(dir)) { path = std::move(dir); break; }
         }
         if (path.empty()) throw runtime_error("temp directory");
         if (layout) { fs::create_directory(path / "config"); fs::create_directory(path / "state"); }
@@ -37,7 +42,7 @@ struct TempDir {
     string data() const { return path.string(); }
     fs::path file(const string& name) const {
         if (!fs::exists(path / "config")) return path / (name + ".json");
-        return path / (name == "sessions" || name == "codes" ? "state" : "config") / (name + ".json");
+        return path / (name == "sessions" || name == "codes" || name == "oauth" ? "state" : "config") / (name + ".json");
     }
     Json read(const string& name) const {
         if (!fs::exists(file(name))) return Json::object();
@@ -69,6 +74,20 @@ struct CaptureError {
     ~CaptureError() { cerr.rdbuf(old); }
 };
 
+#ifndef _WIN32
+struct ReadOnlyDir {
+    fs::path path;
+    mode_t mode;
+    explicit ReadOnlyDir(const fs::path& p) : path(p) {
+        struct stat st;
+        if (::stat(path.c_str(), &st) != 0) throw runtime_error("directory mode");
+        mode = st.st_mode & 07777;
+        if (::chmod(path.c_str(), 0555) != 0) throw runtime_error("read-only directory");
+    }
+    ~ReadOnlyDir() { ::chmod(path.c_str(), mode); }
+};
+#endif
+
 // A one-shot C++17 start barrier.
 class Start {
 public:
@@ -97,7 +116,7 @@ bool noCredentials(const TempDir& dir, const string& name) {
 namespace token {
 int cmdSelftest(const vector<string>& args) {
     (void)args;
-    int checks = 0, fails = 0;
+    int checks = 0, fails = 0, skips = 0;
     auto check = [&](const string& what, bool ok) {
         ++checks;
         if (!ok) ++fails;
@@ -105,6 +124,85 @@ int cmdSelftest(const vector<string>& args) {
     };
     const OidcSession origin{"https://issuer.example", "alice-sub", 123};
     try {
+        {
+            TempDir dir;
+            RegistryLock::Gate a, b;
+            auto path = dir.path / "test.lock";
+            {
+                RegistryLock held(a, path);
+                check("file lock held through gate A", held.state() == Stored::Ok);
+                RegistryLock contended(b, path, false);
+                check("file lock refuses independent gate B", contended.state() == Stored::Busy);
+            }
+            RegistryLock released(b, path);
+            check("file lock available after gate A releases", released.state() == Stored::Ok);
+        }
+        for (bool replace : {false, true}) {
+            TempDir dir(true);
+            string d = dir.data();
+            mintOperator(d, "alice", "admin", {});
+            string id = jsafe::str(dir.read("operators")["alice"], "id");
+            check("first OIDC binding keeps operator id", bindOperatorOidc(d, "alice", origin.iss, origin.sub) == Stored::Ok &&
+                  jsafe::str(dir.read("operators")["alice"], "id") == id);
+            string tok = "oa-" + secret::mint(), client = secret::mint().substr(0, 32);
+            int64_t now = (int64_t)time(nullptr);
+            Json registry = {{"clients", Json::object()}, {"grants", Json::object()}};
+            registry["clients"][client] = {{"name", "alice"},
+                {"redirect_uris", Json::array({"https://example.com/cb"})}, {"created", now}};
+            registry["grants"][client] = {{"client", client}, {"clientName", "alice"}, {"redirectHost", "example.com"},
+                {"operator", "alice"}, {"operatorId", id}, {"access", "read"},
+                {"created", now}, {"lastUsed", now}, {"refreshKey", secret::mint()},
+                {"accessTokens", {{sha::sha256Hex(tok), {{"expires", now + 600}, {"n", 1}}}}},
+                {"refreshTokens", {{"refresh-hash", {{"expires", now + 600}}}}}};
+            dir.write("oauth", registry.dump());
+            check("OAuth grant authenticates while bound", oauth::verifyAccess(d, tok).has_value());
+            check("identical OIDC binding keeps id and OAuth grant",
+                  bindOperatorOidc(d, "alice", origin.iss, origin.sub, true) == Stored::Ok &&
+                  jsafe::str(dir.read("operators")["alice"], "id") == id && oauth::verifyAccess(d, tok).has_value());
+            Stored how = replace ? bindOperatorOidc(d, "alice", origin.iss, "other-sub", true) : unbindOperatorOidc(d, "alice");
+            string after = jsafe::str(dir.read("operators")["alice"], "id");
+            check(replace ? "OIDC replacement changes id and ends OAuth grant" : "OIDC unbind changes id and ends OAuth grant",
+                  how == Stored::Ok && after != id && after.size() == 16 &&
+                  after.find_first_not_of('0') != string::npos && !oauth::verifyAccess(d, tok));
+            if (!replace)
+                check("unbound operator keeps id on another unbind", unbindOperatorOidc(d, "alice") == Stored::Ok &&
+                      jsafe::str(dir.read("operators")["alice"], "id") == after);
+        }
+#ifndef _WIN32
+        if (::geteuid() == 0) {
+            ++skips;
+            cout << "SKIP directory permission failures (root ignores permissions)" << endl;
+        } else {
+            TempDir dir(true);
+            string d = dir.data(), t = mintOperator(d, "alice", "admin", {});
+            bindOperatorOidc(d, "alice", origin.iss, origin.sub);
+            string s = sessionForCredential(d, t), code = mintLoginCodeUnchecked(d, "alice", 600);
+            {
+                ReadOnlyDir readOnly(dir.path / "config");
+                Stored how = unbindOperatorOidc(d, "alice");
+                check("read-only config fails unbind after ending credentials", how == Stored::Failed &&
+                      lastRegistryProblem() == dir.file("operators").string() + " cannot be written" &&
+                      !s.empty() && !code.empty() && noCredentials(dir, "alice") &&
+                      !verifyOperator(d, s) && operatorByOidc(d, origin.iss, origin.sub).has_value());
+            }
+            s = sessionForCredential(d, t);
+            {
+                ReadOnlyDir readOnly(dir.path / "state");
+                check("read-only state still permits operator removal", revokeOperator(d, "alice") == Stored::Ok &&
+                      !operatorNamed(d, "alice") && !s.empty() && dir.read("sessions").contains(sha::sha256Hex(s)));
+                Stored how;
+                check("read-only cleanup refuses name reuse", mintOperator(d, "alice", "admin", {}, &how).empty() &&
+                      how == Stored::Failed && lastRegistryProblem() == dir.file("sessions").string() + " cannot be written" &&
+                      !operatorNamed(d, "alice"));
+            }
+            Stored how;
+            check("writable cleanup permits name reuse without reviving session", !mintOperator(d, "alice", "admin", {}, &how).empty() &&
+                  how == Stored::Ok && !verifyOperator(d, s) && !dir.read("sessions").contains(sha::sha256Hex(s)));
+        }
+#else
+        ++skips;
+        cout << "SKIP directory permission failures (POSIX only)" << endl;
+#endif
         for (bool layout : {false, true}) {
             TempDir dir(layout);
             string d = dir.data(), session = "old output";
@@ -519,6 +617,16 @@ int cmdSelftest(const vector<string>& args) {
             mintOperator(d, "alice", "admin", {});
             bindOperatorOidc(d, "alice", origin.iss, origin.sub);
             string bob = mintOperator(d, "bob", "viewer", {});
+            string carol = mintOperator(d, "carol", "viewer", {});
+            vector<string> legacy;
+            Json oldSessions = dir.read("sessions");
+            for (int i = 0; i < 20; ++i) {
+                string s = "os-" + secret::mint();
+                legacy.push_back(s);
+                oldSessions[sha::sha256Hex(s)] = {{"name", "bob"},
+                    {"created", getTimestampString("%Y-%m-%dT%H:%M:%S")}, {"expires", 0}};
+            }
+            dir.write("sessions", oldSessions.dump());
             atomic<bool> stop{false};
             atomic<int> busy{0}, errors{0}, minted{0};
             vector<string> bobSessions, bobCodes;
@@ -527,7 +635,9 @@ int cmdSelftest(const vector<string>& args) {
                 else if (how == Stored::Failed) ++errors;
             };
             vector<thread> workers;
+            Start start(8);
             for (int i = 0; i < 4; ++i) workers.emplace_back([&] {
+                start.wait();
                 string older;
                 int iteration = 0;
                 try {
@@ -552,6 +662,7 @@ int cmdSelftest(const vector<string>& args) {
                 } catch (...) { ++errors; }
             });
             workers.emplace_back([&] {
+                start.wait();
                 try {
                     while (!stop) {
                         Stored how;
@@ -567,8 +678,43 @@ int cmdSelftest(const vector<string>& args) {
                     }
                 } catch (...) { ++errors; }
             });
+            workers.emplace_back([&] {
+                start.wait();
+                try {
+                    while (!stop) {
+                        Stored how;
+                        string s = sessionForCredential(d, bob, nullptr, &how);
+                        status(how);
+                        if (s.empty() || !revokeSession(d, s)) ++errors;
+                        s = sessionForCredential(d, carol, nullptr, &how);
+                        status(how);
+                        string c = mintOwnLoginCode(d, "carol", 600, carol, &how);
+                        status(how);
+                        if (s.empty() || c.empty()) ++errors;
+                        if (revokeSessionsOf(d, "carol") != 1) ++errors;
+                        if (revokeLoginCodesOf(d, "carol") != 1) ++errors;
+                        c = mintPairCode(d, "app", 600, &how);
+                        status(how);
+                        auto pair = redeemCode(d, c, &how);
+                        status(how);
+                        if (c.empty() || !pair || pair->first != "pair" || pair->second != "app") ++errors;
+                        this_thread::sleep_for(chrono::milliseconds(3));
+                    }
+                } catch (...) { ++errors; }
+            });
+            workers.emplace_back([&] {
+                start.wait();
+                try {
+                    for (auto& s : legacy) {
+                        auto op = verifyOperator(d, s);
+                        if (!op || op->name != "bob") ++errors;
+                        this_thread::sleep_for(chrono::milliseconds(3));
+                    }
+                } catch (...) { ++errors; }
+            });
             int cycles = 0;
             bool absent = true;
+            start.wait();
             auto until = chrono::steady_clock::now() + kStressTime;
             while (chrono::steady_clock::now() < until) {
                 Stored how = unbindOperatorOidc(d, "alice");
@@ -585,7 +731,14 @@ int cmdSelftest(const vector<string>& args) {
             stop = true;
             for (auto& t : workers) t.join();
             check("stress unbind leaves no old credentials", absent && errors == 0 && cycles > 0 && minted > 0);
+            check("stress has no Busy results", busy == 0);
             Json sessions = dir.read("sessions"), codes = dir.read("codes");
+            bool extended = true;
+            for (auto& s : legacy) {
+                auto op = verifyOperator(d, s);
+                extended = extended && jsafe::i64(sessions[sha::sha256Hex(s)], "expires") > 0 && op && op->name == "bob";
+            }
+            check("stress extends every legacy bob session", extended);
             bool bobKept = !bobSessions.empty() && !bobCodes.empty() && sessions.is_object() && codes.is_object();
             for (auto& s : bobSessions) bobKept = bobKept && sessions.contains(sha::sha256Hex(s)) && verifyOperator(d, s).has_value();
             for (auto& c : bobCodes) bobKept = bobKept && codes.contains(c);
@@ -598,7 +751,9 @@ int cmdSelftest(const vector<string>& args) {
                  << " busy, " << bobSessions.size() << " bob sessions, " << bobCodes.size() << " bob codes" << endl;
         }
     } catch (const exception&) { check("selftest completed without exception", false); }
-    cout << "token-selftest: " << checks - fails << " passed, " << fails << " failed" << endl;
+    cout << "token-selftest: " << checks - fails << " passed, " << fails << " failed";
+    if (skips) cout << ", " << skips << " skipped";
+    cout << endl;
     return fails ? 1 : 0;
 }
 } // namespace token

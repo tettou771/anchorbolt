@@ -199,8 +199,9 @@ anchorbolt-server token operator bind-oidc NAME \
 
 An existing different binding requires `--replace`; binding the identical pair
 again succeeds without ending sessions. Unbinding or replacing a binding ends
-all dashboard sessions for that operator and prints the count, and also cancels
-that operator's outstanding login codes. To remove a
+all dashboard sessions for that operator, cancels outstanding login codes, and
+disconnects the AI clients they connected over OAuth (connect them again to use
+them). The command prints the session and AI client counts. To remove a
 person, run `anchorbolt-server token operator unbind-oidc NAME` (or
 `anchorbolt-server token operator revoke NAME` to remove the operator).
 An administrator should take the issuer and subject from the server log line
@@ -447,7 +448,8 @@ operator token or a login code, choose **Read only** or **Read and operate**, an
 press **Allow**. Any MCP client that supports OAuth connects the same way from the
 URL alone. The dashboard's settings, **AI clients** tab, lists what you connected
 and revokes it. Creating your operator again under the same name
-(`token operator new`) disconnects them too; `token renew` keeps them.
+(`token operator new`), or unbinding or replacing your OIDC binding, disconnects
+them too; `token renew` keeps them.
 
 This needs `https` (or `http` on localhost) and at least one operator. For a
 server reached over plain `http` on a LAN, and for scripts, put an operator token

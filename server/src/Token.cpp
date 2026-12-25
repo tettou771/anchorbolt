@@ -354,7 +354,7 @@ bool endCredentialsLocked(const string& dataDir, const string& name, bool bestEf
     count = codesOk ? revokeLoginCodesLocked(codes, name) : 0;
     if (count && !saveForChange(dataDir, codesPath(dataDir), codes)) codesOk = false;
     if (codesOk) g_codesEnded += count;
-    if (remaining && sessionsOk) *remaining = move(sessions);
+    if (remaining && sessionsOk) *remaining = std::move(sessions);
     if (!codesOk) logError("anchorbolt") << "cannot end operator login codes";
     return sessionsOk && codesOk;
 }
@@ -375,7 +375,7 @@ bool holdsCredential(const Json& ops, const Json& sessions, const string& name, 
 // as the change, so another writer cannot make the message describe a new state.
 Stored bindOperatorOidcImpl(const string& dataDir, const string& name,
                             const string& iss, const string& sub, bool replace = false,
-                            string* problem = nullptr, int* ended = nullptr) {
+                            string* problem = nullptr, int* ended = nullptr, bool* replaced = nullptr) {
     resetChange();
     if (!validOidcIssuer(iss)) {
         if (problem) *problem = "bad issuer: --issuer must be an https URL (at most 2048 bytes, no userinfo, whitespace, query or fragment)";
@@ -385,7 +385,9 @@ Stored bindOperatorOidcImpl(const string& dataDir, const string& name,
         if (problem) *problem = "bad subject: --subject must be 1-255 printable ASCII bytes (no spaces)";
         return Stored::Failed;
     }
-    string freshId = secret::mint().substr(0, 16);
+    string freshId;
+    do { freshId = secret::mint().substr(0, 16); }
+    while (freshId.find_first_not_of('0') == string::npos);
     bool refused = false;
     Stored r = changeOperators(dataDir, [&](Json& ops) {
         if (!ops.contains(name) || !ops[name].is_object()) return false;
@@ -409,6 +411,8 @@ Stored bindOperatorOidcImpl(const string& dataDir, const string& name,
                 refused = true;
                 return false;
             }
+            ops[name]["id"] = freshId;
+            if (replaced) *replaced = true;
         }
         if (jsafe::str(ops[name], "id").empty())
             ops[name]["id"] = freshId;
@@ -421,6 +425,9 @@ Stored bindOperatorOidcImpl(const string& dataDir, const string& name,
 Stored unbindOperatorOidcImpl(const string& dataDir, const string& name, bool* had = nullptr,
                               int* ended = nullptr) {
     resetChange();
+    string freshId;
+    do { freshId = secret::mint().substr(0, 16); }
+    while (freshId.find_first_not_of('0') == string::npos);
     bool failed = false;
     Stored r = changeOperators(dataDir, [&](Json& ops) {
         if (!ops.contains(name) || !ops[name].is_object()) return false;
@@ -428,6 +435,7 @@ Stored unbindOperatorOidcImpl(const string& dataDir, const string& name, bool* h
         if (had) *had = removed;
         if (removed) {
             if (!endCredentialsLocked(dataDir, name, false, ended)) { failed = true; return false; }
+            ops[name]["id"] = freshId;
         }
         return true;
     }, false, true);
@@ -447,7 +455,7 @@ int usage(bool requested = false) {
         "       anchorbolt-server token operator bind-oidc <name> --issuer <url> --subject <sub>\n"
         "                                                        [--replace] [--data <dir>]\n"
         "           (a different binding needs --replace; replacing or unbinding\n"
-        "           ends the operator's dashboard sessions and login codes)\n"
+        "           ends the operator's dashboard sessions, login codes and AI clients)\n"
         "       anchorbolt-server token operator unbind-oidc <name> [--data <dir>]\n"
         "       anchorbolt-server token renew <name>              [--data <dir>]\n"
         "       anchorbolt-server token oauth list               [--data <dir>]\n"
@@ -1577,7 +1585,9 @@ int cmdToken(const vector<string>& args) {
         if (verb == "bind-oidc") {
             string problem;
             int ended = 0;
-            Stored how = bindOperatorOidcImpl(dataDir, id, issuer, subject, replace, &problem, &ended);
+            bool replaced = false;
+            size_t clients = oauth::grantsOf(dataDir, id);
+            Stored how = bindOperatorOidcImpl(dataDir, id, issuer, subject, replace, &problem, &ended, &replaced);
             if (!problem.empty()) {
                 cerr << "anchorbolt-server token operator bind-oidc: " << problem << endl;
                 return 1;
@@ -1588,19 +1598,27 @@ int cmdToken(const vector<string>& args) {
                 return 1;
             }
             cout << "bound '" << token::exactText(id) << "' to " << token::exactText(issuer)
-                 << " " << token::exactText(subject) << " (" << ended << " sessions ended)" << endl;
+                 << " " << token::exactText(subject) << " (" << ended << " sessions ended";
+            if (replaced && clients)
+                cout << ", " << clients << " AI client" << (clients == 1 ? "" : "s") << " disconnected";
+            cout << ")" << endl;
             return 0;
         }
         if (verb == "unbind-oidc") {
             bool had = false;
             int ended = 0;
+            size_t clients = oauth::grantsOf(dataDir, id);
             Stored how = unbindOperatorOidcImpl(dataDir, id, &had, &ended);
             if (how == Stored::Busy || how == Stored::Failed) return operatorsNotSaved(dataDir, how);
             if (how != Stored::Ok) {
                 cerr << "no operator named '" << token::exactText(id) << "'" << endl;
                 return 1;
             }
-            if (had) cout << "unbound '" << token::exactText(id) << "' (" << ended << " sessions ended)" << endl;
+            if (had) {
+                cout << "unbound '" << token::exactText(id) << "' (" << ended << " sessions ended";
+                if (clients) cout << ", " << clients << " AI client" << (clients == 1 ? "" : "s") << " disconnected";
+                cout << ")" << endl;
+            }
             else cout << "('" << token::exactText(id) << "' had no binding)" << endl;
             return 0;
         }

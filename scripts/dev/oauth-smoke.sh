@@ -15,7 +15,7 @@
 #      /api/login, not for approvals; role and scope follow the operator; an
 #      unknown tool is answered as one
 #   f. seeing and ending access: /api/ai-clients, the CLI, a revoked operator,
-#      a new one with the same name, an unreadable oauth.json
+#      a new one with the same name, OIDC unbind/replace, an unreadable oauth.json
 #   g/h. limits (shortened), --public-url, --auto-approve, open mode
 #   i. an unknown client registers again; what cannot be saved is not called
 #      done; one lock for operators.json; no redirect to a website without a
@@ -497,6 +497,27 @@ connect "$T/zoe" zoe "$C1" read
 new_op zoe --role operator >/dev/null
 check "f15b ...nor right after, with the grant still stored" eval \
     'grep -q "\"zoe\"" "$OAUTH" && mcp_dead "$AT" && { refresh "$RT" "$C1"; error_is 400 invalid_grant; }'
+
+for CHANGE in unbind replace; do
+    NEWOP=$(new_op oidc-test --role operator)
+    "$SBIN" token operator bind-oidc oidc-test --issuer https://issuer.example --subject s1 --data "$DATA" > "$T/out"
+    check "f15c $CHANGE: bind operator" is $? 0
+    login "$NEWOP" "$T/oidc-test"
+    connect "$T/oidc-test" oidc-test "$C1" read
+    check "f15d $CHANGE: connected client works" mcp_ok "$AT"
+    consent "$T/oidc-test" oidc-test "$C2" "$CB" read; take_code; PENDING=$AC
+    check "f15e $CHANGE: second client has a pending code" test -n "$PENDING"
+    if [ "$CHANGE" = unbind ]; then
+        "$SBIN" token operator unbind-oidc oidc-test --data "$DATA" > "$T/out"
+    else
+        "$SBIN" token operator bind-oidc oidc-test --issuer https://issuer.example --subject s2 --replace --data "$DATA" > "$T/out"
+    fi
+    check "f15f $CHANGE succeeds" is $? 0
+    check "f15g $CHANGE reports the disconnected client" grep -q '1 AI client disconnected' "$T/out"
+    check "f15h $CHANGE ends the access token" mcp_dead "$AT"
+    exchange "$PENDING" "$C2" "$CB" "$VERIFIER"
+    check "f15i $CHANGE ends the pending code" error_is 400 invalid_grant
+done
 
 connect "$T/vera" vera "$C2" read
 cp "$OAUTH" "$T/oauth.good"
