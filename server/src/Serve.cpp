@@ -85,6 +85,7 @@ namespace fs = std::filesystem;
 
 namespace serveimpl {
 atomic<int> g_liveStreams{0};
+atomic<bool> g_bodyPrecheck{true};
 // Notified (with g_appsMutex) when a live frame arrives; streams wait on it.
 condition_variable g_liveCv;
 int g_thumbFullHours = 24;                          // --thumb-full-hours

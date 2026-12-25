@@ -955,14 +955,8 @@ void handleAuthorize(const httplib::Request& req, httplib::Response& res, const 
 // Allow or Deny. Everything is checked again: the page is only a form.
 void handleConsent(const httplib::Request& req, httplib::Response& res, const httplib::ContentReader& reader,
                    const string& base) {
-    noStore(res);
-    if (!contentTypeIs(req, "application/json")) {
-        replyError(res, 415, "invalid_request", "Content-Type: application/json required");
-        return;
-    }
-    if (!sameOrigin(req, base)) { replyError(res, 403, "access_denied", "request from another site"); return; }
-    auto op = sessionOf(req);
-    if (!op) { replyError(res, 401, "login_required", "sign in first"); return; }
+    optional<token::Operator> op;
+    if (oauth::consentRefused(req, res, &op)) return;
     string raw;
     if (!readBody(reader, res, raw)) return;
     Json body = Json::parse(raw, nullptr, false);
@@ -1356,6 +1350,52 @@ void handleRevoke(const httplib::Request& req, httplib::Response& res, const htt
 
 namespace oauth {
 
+void bodyError(httplib::Response& res, int status, const string& message) {
+    noStore(res);
+    replyError(res, status, "invalid_request", message);
+}
+
+bool consentRefused(const httplib::Request& req, httplib::Response& res,
+                    optional<token::Operator>* who) {
+    string base = offeredBase(req);
+    if (base.empty()) { res.status = 404; return true; }
+    noStore(res);
+    if (!contentTypeIs(req, "application/json")) {
+        replyError(res, 415, "invalid_request", "Content-Type: application/json required");
+        return true;
+    }
+    if (!sameOrigin(req, base)) { replyError(res, 403, "access_denied", "request from another site"); return true; }
+    auto op = sessionOf(req);
+    if (!op) { replyError(res, 401, "login_required", "sign in first"); return true; }
+    if (who) *who = op;
+    return false;
+}
+
+bool clientsRefused(const httplib::Request& req, httplib::Response& res,
+                    optional<token::Operator>* who) {
+    noStore(res);
+    if (who) who->reset();
+    if (!token::operatorsEnabled(g_opt.dataDir)) return false;  // open mode: no login, no OAuth
+    auto op = sessionOf(req);
+    if (!op) { res.status = 401; res.set_content("unauthorized", "text/plain"); return true; }
+    if (who) *who = op;
+    return false;
+}
+
+bool revokeClientRefused(const httplib::Request& req, httplib::Response& res,
+                         optional<token::Operator>* who) {
+    noStore(res);
+    auto op = sessionOf(req);
+    if (!op) { res.status = 401; res.set_content("unauthorized", "text/plain"); return true; }
+    if (!contentTypeIs(req, "application/json")) {
+        res.status = 415;
+        res.set_content("Content-Type: application/json required", "text/plain");
+        return true;
+    }
+    if (who) *who = op;
+    return false;
+}
+
 IdentifierRepair repairIdentifiers(const string& dataDir) {
     IdentifierRepair result;
     vector<token::OperatorIdChange> changed;
@@ -1543,6 +1583,9 @@ Stored revokeGrant(const string& dataDir, const string& id, const string& by, co
 
 void mount(httpauth::RouteRecorder& routes, const Options& opt) {
     g_opt = opt;
+    routes.gate("POST", "/oauth/consent", [](auto& req, auto& res) { return consentRefused(req, res); });
+    routes.gate("GET", "/api/ai-clients", [](auto& req, auto& res) { return clientsRefused(req, res); });
+    routes.gate("POST", "/api/ai-clients/revoke", [](auto& req, auto& res) { return revokeClientRefused(req, res); });
 
     // Where OAuth is not offered (open mode, plain http) its endpoints do not
     // exist. `base` is our own address for the request.
@@ -1601,13 +1644,12 @@ void mount(httpauth::RouteRecorder& routes, const Options& opt) {
 
     // Settings, "AI clients": everyone sees and ends their own, an admin all.
     routes.Get("/api/ai-clients", [](const httplib::Request& req, httplib::Response& res) {
-        noStore(res);
-        if (!token::operatorsEnabled(g_opt.dataDir)) {   // open mode: no login, no OAuth
+        optional<token::Operator> op;
+        if (clientsRefused(req, res, &op)) return;
+        if (!op) {
             replyJson(res, Json{{"offered", false}, {"reason", "open"}, {"clients", Json::array()}});
             return;
         }
-        auto op = sessionOf(req);
-        if (!op) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
         Json all, mine = Json::array();
         if (!listGrants(g_opt.dataDir, all)) {
             res.status = 500;
@@ -1624,14 +1666,8 @@ void mount(httpauth::RouteRecorder& routes, const Options& opt) {
     });
     routes.Post("/api/ai-clients/revoke", [](const httplib::Request& req, httplib::Response& res,
                                           const httplib::ContentReader& reader) {
-        noStore(res);
-        auto op = sessionOf(req);
-        if (!op) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
-        if (!contentTypeIs(req, "application/json")) {
-            res.status = 415;
-            res.set_content("Content-Type: application/json required", "text/plain");
-            return;
-        }
+        optional<token::Operator> op;
+        if (revokeClientRefused(req, res, &op)) return;
         string raw;
         if (!readBody(reader, res, raw)) return;
         string id = jsafe::str(Json::parse(raw, nullptr, false), "id");

@@ -54,6 +54,18 @@ struct Options {
 // Register the endpoints: /.well-known/oauth-*, /oauth/*, /api/ai-clients.
 void mount(httpauth::RouteRecorder& routes, const Options& opt);
 
+// Body refusals use the OAuth invalid_request shape and no-store headers.
+void bodyError(httplib::Response& res, int status, const std::string& message);
+
+// The same pre-body checks used by the handlers and the HTTP route gates.
+// True means refused; successful calls can also return the checked identity.
+bool consentRefused(const httplib::Request& req, httplib::Response& res,
+                    std::optional<token::Operator>* who = nullptr);
+bool clientsRefused(const httplib::Request& req, httplib::Response& res,
+                    std::optional<token::Operator>* who = nullptr);
+bool revokeClientRefused(const httplib::Request& req, httplib::Response& res,
+                         std::optional<token::Operator>* who = nullptr);
+
 // The WWW-Authenticate header of a 401 from /mcp. Points at the resource
 // metadata only when OAuth is offered on this address.
 void challenge(const httplib::Request& req, httplib::Response& res, bool tokenPresented);
