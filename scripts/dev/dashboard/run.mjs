@@ -46,23 +46,39 @@ const check = (what, ok, more = '') => {
 // and the browser's own error log lines. Expected: 401s from the API before
 // the login (the page asks, then shows its login), and /favicon.ico (none).
 const problems = [];
+const tabs = async () => (await fetch(`http://127.0.0.1:${port}/json/list`,
+  { signal: AbortSignal.timeout(2000) })).json();
+let chromeError;
+chrome.on('error', (error) => { chromeError = error; });
 const expected = (t) => /status of 401/.test(t) || /favicon\.ico/.test(t);
 
 let exitCode = 1;
 try {
   let target;
-  for (let i = 0; i < 150 && !target; i++) {
-    try { target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page'); } catch {}
+  const chromeDeadline = performance.now() + 60000;
+  while (!target && performance.now() < chromeDeadline) {
+    if (chromeError || chrome.exitCode !== null || chrome.signalCode !== null) break;
+    try { target = (await tabs()).find((t) => t.type === 'page'); } catch {}
     if (!target) await sleep(100);
   }
   if (!target) throw new Error('Chrome did not start (see ' + WORK + '/chrome.out)');
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   let id = 0;
   const pending = new Map();
+  let socketFailure;
+  let rejectOpen;
+  const failSocket = (reason) => {
+    socketFailure = new Error('CDP websocket ' + reason);
+    rejectOpen?.(socketFailure);
+    for (const { reject } of pending.values()) reject(socketFailure);
+    pending.clear();
+  };
+  ws.onclose = () => failSocket('closed');
+  ws.onerror = () => failSocket('error');
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
-    if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); return; }
-    if (m.method === 'Page.javascriptDialogOpening') send('Page.handleJavaScriptDialog', { accept: false });
+    if (m.id && pending.has(m.id)) { pending.get(m.id).resolve(m); return; }
+    if (m.method === 'Page.javascriptDialogOpening') send('Page.handleJavaScriptDialog', { accept: false }).catch((e) => problems.push(e.message));
     if (m.method === 'Runtime.bindingCalled' && m.params.name === 'abViolation') problems.push('violation: ' + m.params.payload);
     if (m.method === 'Runtime.consoleAPICalled' && m.params.type === 'error')
       problems.push('console.error: ' + JSON.stringify(m.params.args.map((a) => a.value ?? a.description)).slice(0, 300));
@@ -73,24 +89,45 @@ try {
       if (!expected(t)) problems.push('log: ' + t.slice(0, 300));
     }
   };
-  await new Promise((r) => (ws.onopen = r));
-  const send = (method, params = {}) => new Promise((res) => {
-    const i = ++id; pending.set(i, res); ws.send(JSON.stringify({ id: i, method, params }));
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('CDP websocket open timed out after 30 s')), 30000);
+    rejectOpen = (error) => { clearTimeout(timer); reject(error); };
+    ws.onopen = () => { clearTimeout(timer); rejectOpen = null; resolve(); };
+  });
+  const send = (method, params = {}) => new Promise((resolve, reject) => {
+    if (socketFailure) { reject(socketFailure); return; }
+    const i = ++id;
+    const finish = (callback, value) => { clearTimeout(timer); pending.delete(i); callback(value); };
+    const timer = setTimeout(() => finish(reject, new Error(`CDP ${method} timed out after 30 s`)), 30000);
+    pending.set(i, { resolve: (value) => finish(resolve, value), reject: (error) => finish(reject, error) });
+    try { ws.send(JSON.stringify({ id: i, method, params })); }
+    catch (error) { finish(reject, new Error(`CDP ${method}: ${error.message}`)); }
   });
   const ev = async (expr) => {
     const m = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
     if (m.error || m.result.exceptionDetails) throw new Error('eval: ' + JSON.stringify(m.error || m.result.exceptionDetails).slice(0, 800));
     return m.result.result.value;
   };
-  const until = async (expr, ms = 8000) => {
-    for (let i = 0; i < ms / 100; i++) { try { if (await ev(expr)) return true; } catch {} await sleep(100); }
+  const until = async (expr, ms = 20000) => {
+    const deadline = performance.now() + ms;
+    while (performance.now() < deadline) {
+      try { if (await ev(expr)) return true; }
+      catch (error) { if (socketFailure || /^CDP /.test(error.message)) throw error; }
+      await sleep(100);
+    }
     return false;
   };
-  const go = async (url) => { await send('Page.navigate', { url }); await sleep(800); };
-  const click = async (sel, ms = 700) => {
+  const go = async (url) => {
+    await send('Page.navigate', { url });
+    if (!await until(`location.href === ${JSON.stringify(url)} && document.readyState === 'complete'`))
+      throw new Error('precondition: page did not load within 20 s: ' + url);
+  };
+  const click = async (sel) => {
+    const available = await until(`(() => { const e = document.querySelector(${JSON.stringify(sel)});
+      return !!e && !e.disabled && e.getClientRects().length > 0; })()`);
+    if (!available) throw new Error('precondition: click target did not render within 20 s: ' + sel);
     const found = await ev(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (e) e.click(); return !!e; })()`);
     check('click ' + sel, found);
-    await sleep(ms);
   };
   await send('Page.enable'); await send('Runtime.enable'); await send('Log.enable');
   // Every document reports its violations through a binding (CDP's, not the
@@ -109,7 +146,9 @@ try {
   // (Trusted Types), and reported once.
   const before = problems.length;
   const refused = await ev(`(() => { try { document.createElement('div').innerHTML = '<b>x</b>'; return false; } catch (e) { return e instanceof TypeError; } })()`);
-  await sleep(300);
+  const reportDeadline = performance.now() + 5000;
+  while (!problems.slice(before).some((p) => /^violation: require-trusted-types-for /.test(p)) &&
+         performance.now() < reportDeadline) await sleep(50);
   check('Trusted Types refuse an HTML string, and the smoke sees the report',
         refused && problems.slice(before).some((p) => /^violation: require-trusted-types-for /.test(p)),
         problems.slice(before).join(' | '));
@@ -117,7 +156,7 @@ try {
 
   // 2. Login through the page itself.
   await ev(`document.getElementById('loginTok').value = ${JSON.stringify(TOKEN)}`);
-  await click('#loginBtn', 1500);
+  await click('#loginBtn');
   check('login with an operator token', await until(`document.getElementById('login').hidden &&
     !document.getElementById('gearBtn').hidden`));
   check('the app is on the wall', await until(`!!document.getElementById('app-${APP}')`));
@@ -125,7 +164,7 @@ try {
     return i && !i.hidden && i.complete && i.naturalWidth > 0; })()`));
 
   // 3. The detail view.
-  await click(`#app-${APP}`, 2500);
+  await click(`#app-${APP}`);
   check('detail open', await until(`!document.getElementById('detail').hidden`));
   check('status image loads', await until(`(() => { const i = document.querySelector('#dImages figure img');
     return i && i.complete && i.naturalWidth > 0; })()`));
@@ -139,64 +178,78 @@ try {
   check('CPU graph has its tooltip', await ev(`/one busy core/.test(document.querySelector('#dGraphs .graph:nth-child(2)').title)`));
   check('wall card shows no CPU', await ev(`!/CPU/.test(document.querySelector('#app-${APP}').textContent)`));
   check('time slider shown', await until(`!document.getElementById('dScrubWrap').hidden`, 10000));
-  await click('#dScrubPlay', 1200);
-  await click('#dScrubPlay', 300);
+  await click('#dScrubPlay');
+  await click('#dScrubPlay');
   check('play / pause glyphs', await ev(`document.getElementById('dScrubPlay').textContent === '\\u25B6'`));
-  await click('#dLogErr', 300); await click('#dLogErr', 300);
+  await click('#dLogErr'); await click('#dLogErr');
   check('Live button shown', await until(`!document.getElementById('dLiveBtn').hidden &&
     !document.getElementById('dBtns').hidden`, 10000));
   // The live view: fetch() of /api/live/<id>/stream (one chunked response,
   // frames as records), each frame shown through a blob: URL.
-  await click('#dLiveBtn', 500);
+  await click('#dLiveBtn');
   check('live frames arrive and show (stream over fetch, blob: images)', await until(`(() => {
     const i = document.getElementById('dLiveImg');
     return !document.getElementById('dLiveWrap').hidden && i.complete && i.naturalWidth > 0 && i.src.startsWith('blob:'); })()`, 15000));
-  await ev(`document.querySelector('#dLiveModes [data-mode=detail]')?.click()`); await sleep(800);
-  await click('#dLiveExpand', 500);
+  await click('#dLiveModes [data-mode=detail]');
+  check('detail live mode selected', await until(`document.querySelector('#dLiveModes [data-mode=detail]').classList.contains('on')`));
+  await click('#dLiveExpand');
   await ev(`setLiveExpanded(false)`);
-  await click('#dLiveClose', 500);
-  await click('#dClose', 500);
+  await click('#dLiveClose');
+  await click('#dClose');
 
   // An app whose health has no CPU fields: no CPU in the stats line, no graph.
   if (APP2) {
     check('second app on the wall', await until(`!!document.getElementById('app-${APP2}')`));
-    await click(`#app-${APP2}`, 2500);
-    check('no-CPU app: stats line without CPU', await until(`/fps/.test(document.getElementById('dStats').textContent)`) &&
-          !(await ev(`/CPU/.test(document.getElementById('dStats').textContent)`)),
+    await click(`#app-${APP2}`);
+    check('no-CPU app: stats line without CPU', await until(`detailId === ${JSON.stringify(APP2)} && /fps/.test(document.getElementById('dStats').textContent) &&
+          !/CPU/.test(document.getElementById('dStats').textContent)`),
           await ev(`document.getElementById('dStats').textContent`));
-    check('no-CPU app: no CPU graph', await until(`(${labels})[0] === 'fps'`) && !(await ev(`(${labels}).includes('CPU (%)')`)),
+    check('no-CPU app: no CPU graph', await until(`(${labels})[0] === 'fps' && !(${labels}).includes('CPU (%)')`),
           await ev(`(${labels}).join('|')`));
-    await click('#dClose', 500);
+    await click('#dClose');
   }
 
   // 4. Approvals and the settings tabs (each pane loads its list).
   await ev(`document.getElementById('apprBtn').hidden = false`);   // shown only while some wait
-  await click('#apprBtn', 800); await click('#apprBtn', 300);
-  await click('#gearBtn', 1200);
+  await click('#apprBtn'); await click('#apprBtn');
+  await click('#gearBtn');
   check('settings open', await until(`!document.getElementById('settings').hidden`));
   for (const p of ['pOps', 'pNotify', 'pAi', 'pApps']) {
-    await click(`.sTab[data-pane=${p}]`, 900);
+    await click(`.sTab[data-pane=${p}]`);
     check(`settings tab ${p}`, await ev(`!document.getElementById('${p}').hidden`));
   }
-  await click('.sTab[data-pane=pNotify]', 900);
-  await click('#sSinkAdd', 500);
+  await click('.sTab[data-pane=pNotify]');
+  if (!await until(`!!document.querySelector('#sSinks tr')`))
+    throw new Error('precondition: settings notification list did not render within 20 s');
+  await click('#sSinkAdd');
+  if (!await until(`!!document.querySelector('#sSinks input') && !document.getElementById('sSinkSave').hidden`))
+    throw new Error('precondition: new notification row did not render within 20 s');
   // The webhook guide opens in a new tab (target=_blank, rel=noopener; the
   // dashboard has Cross-Origin-Opener-Policy: same-origin).
   // A real click (CDP input): a script's click() would meet the popup blocker.
-  const at = await ev(`(() => { const r = document.querySelector('#pNotify .sHelpLink').getBoundingClientRect();
-    return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
-  for (const type of ['mousePressed', 'mouseReleased'])
-    await send('Input.dispatchMouseEvent', { type, x: at[0], y: at[1], button: 'left', clickCount: 1 });
-  let guide = false;
-  for (let i = 0; i < 50 && !guide; i++) {
-    const tabs = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-    guide = tabs.some((t) => t.type === 'page' && t.url === URL + '/help/notify' && /webhook setup/.test(t.title));
+  let at;
+  const clickGuide = async () => {
+    at = await ev(`(() => { const r = document.querySelector('#pNotify .sHelpLink').getBoundingClientRect();
+      return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
+    for (const type of ['mousePressed', 'mouseReleased'])
+      await send('Input.dispatchMouseEvent', { type, x: at[0], y: at[1], button: 'left', clickCount: 1 });
+  };
+  await clickGuide();
+  let guide = false, retried = false, lastTabs = [];
+  const guideStart = performance.now(), guideDeadline = guideStart + 20000;
+  while (!guide && performance.now() < guideDeadline) {
+    try { lastTabs = await tabs(); } catch {}
+    guide = lastTabs.some((t) => t.type === 'page' && t.url === URL + '/help/notify' && /webhook setup/.test(t.title));
+    if (!guide && !retried && performance.now() - guideStart >= 10000 &&
+        !lastTabs.some((t) => t.type === 'page' && t.id !== target.id)) {
+      await clickGuide(); retried = true;
+    }
     if (!guide) await sleep(100);
   }
   check('webhook guide opens in a new tab', guide,
-        guide ? '' : JSON.stringify((await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).map((t) => [t.type, t.url, t.title])) + ' at ' + at);
-  await click('#sClose', 300);
-  await click('#logoutBtn', 1500);
+        guide ? '' : JSON.stringify(lastTabs.map((t) => [t.type, t.url, t.title])) + ' at ' + at);
+  await click('#sClose');
+  await click('#logoutBtn');
   check('logout shows the login again', await until(`!document.getElementById('login').hidden`));
 
   // 5. The guide and an image on their own, under their CSPs: the guide

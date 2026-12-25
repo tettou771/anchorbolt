@@ -288,7 +288,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", listen), H).serve_forever()
 EOF
 proxy() { echo "$1" > "$PCONF"; }
 proxy '{}'
-python3 -I "$T/proxy.py" "$PROXY_PORT" "$PORT" "$PCONF" "$T/live.jsonl" &
+python3 -I "$T/proxy.py" "$PROXY_PORT" "$PORT" "$PCONF" "$T/live.jsonl" > "$T/proxy.log" 2>&1 &
 PROXY_PID=$!; ab_track_pid "$PROXY_PID"
 last_live() { tail -1 "$T/live.jsonl" 2>/dev/null; }
 
@@ -296,7 +296,9 @@ start_serve() {  # $1 = binary, rest = extra args; env passes through
     local b=$1; shift
     "$b" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
-    for _ in $(seq 50); do
+    local deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null || break
         curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
@@ -313,12 +315,14 @@ launch_venue() {  # $1 = binary
 }
 start_venue() {  # $1 = binary (default this one); waits until the server sees it
     launch_venue "${1:-$BIN}"
-    for _ in $(seq 150); do
+    local deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$START_PID" 2>/dev/null && kill -0 "$SERVE_PID" 2>/dev/null && kill -0 "$PROXY_PID" 2>/dev/null || break
         local a; a=$(app_pid)
         [ -n "$a" ] && [ "$(field .live)" = true ] && [ "$(field '.health.app.pid // .health.venue.pid // empty')" = "$a" ] && return 0
         sleep 0.2
     done
-    echo "venue never reachable; see $T/start.log" >&2
+    echo "venue never reachable within 60 s; see $T/start.log, $T/serve.log and $T/proxy.log" >&2
     exit 1
 }
 stop_venue() {
@@ -339,17 +343,29 @@ watch_live() {
 }
 unwatch() { kill "$1" 2>/dev/null; ab_wait_or_fail "$1" 10; wait "$1" 2>/dev/null; }
 frame_w() { curl -s --max-time 5 "$URL/api/live/smoke?v=probe" | grep -ao ' w[0-9]* q[0-9]* ' | head -1 | tr -dc '0-9 ' | awk '{print $1}'; }
-seq_now() { curl -s -o /dev/null -D - "$URL/api/live/smoke?v=probe" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-seq" {print $2}'; }
+seq_now() { curl -s --max-time 5 -o /dev/null -D - "$URL/api/live/smoke?v=probe" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-seq" {print $2}'; }
 server_fps() {  # frames/s stored at the server over $1 seconds
     local s0 s1 t0 t1
     s0=$(seq_now); t0=$(ab_date now seconds); sleep "$1"
     s1=$(seq_now); t1=$(ab_date now seconds)
     python3 -c "print('%.1f' % ((${s1:-0} - ${s0:-0}) / ($t1 - $t0)))"
 }
-wait_w() {  # $1 = frame width, $2 = seconds
-    for _ in $(seq $(($2 * 5))); do [ "$(frame_w)" = "$1" ] && return 0; sleep 0.2; done
-    return 1
+await_condition() {  # seconds, precondition description, command...
+    local seconds=$1 what=$2 deadline; shift 2
+    deadline=$((SECONDS + seconds))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null && kill -0 "$PROXY_PID" 2>/dev/null || break
+        if [ -n "$START_PID" ]; then kill -0 "$START_PID" 2>/dev/null || break; fi
+        "$@" && return 0
+        sleep 0.2
+    done
+    result FAIL "precondition: $what within $seconds s; see $T/start.log, $T/serve.log and $T/proxy.log"
+    exit 1
 }
+frame_is() { [ "$(frame_w)" = "$1" ]; }
+wait_w() { await_condition "$2" "ladder never reached $1 px" frame_is "$1"; }
+live_field_is() { [ "$(last_live | jq -r "$1")" = "$2" ]; }
+health_fps_is() { [ "$(field "(.health.app.fps // 0) == $1")" = true ]; }  # 20 and 20.0 alike
 cap_rate() {  # captures/s the app made in the last $1 s; with $2 = most: the most at once
     python3 -I - "$T/shots.jsonl" "$1" "${2:-}" <<'PY'
 import json, sys, time
@@ -384,16 +400,13 @@ steps() {
     grep 'live view: step' "$T/start.log" | tail -n +$((STEP_BASE + 1)) |
         sed -E 's/.*step ([0-9]+) -> ([0-9]+) \((.*, )?(<= )?([0-9]+) px( native)?, quality [0-9]+, ([0-9]+) fps\).*/\1 \2 \5 \7/'
 }
-wait_steps() {  # $1 = awk condition on the last step line, $2 = seconds
-    for _ in $(seq $(($2 * 5))); do
-        local l; l=$(steps | tail -1)
-        [ -n "$l" ] && awk "{ exit !($1) }" <<<"$l" && return 0
-        sleep 0.2
-    done
-    return 1
+step_is() {
+    local l; l=$(steps | tail -1)
+    [ -n "$l" ] && awk "{ exit !($1) }" <<<"$l"
 }
+wait_steps() { await_condition "$2" "ladder never reached $1" step_is "$1"; }
 view() {  # $1 = JSON body for POST /api/live/smoke/view; $2 = cookie; prints the reply body
-    curl -s -X POST -H 'Content-Type: application/json' ${2:+-H "Cookie: abtoken=$2"} -d "$1" "$URL/api/live/smoke/view"
+    curl -s --max-time 30 -X POST -H 'Content-Type: application/json' ${2:+-H "Cookie: abtoken=$2"} -d "$1" "$URL/api/live/smoke/view"
 }
 view_code() {
     curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/live/smoke/view"
@@ -404,10 +417,11 @@ set_mode() { view "{\"v\":\"setter\",\"idle\":0,\"mode\":\"$1\"}" > /dev/null; }
 cat > "$T/stream.py" <<'PY'
 import http.client, json, struct, sys, time
 port, query, secs = int(sys.argv[1]), sys.argv[2], float(sys.argv[3])
-c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
 c.request("GET", "/api/live/smoke/stream?" + query)
 r = c.getresponse()
 n, t0, win = 0, time.time(), None
+progress = sys.argv[4] if len(sys.argv) > 4 else None
 try:
     while r.status == 200 and time.time() - t0 < secs:
         k = struct.unpack(">I", r.read(4))[0]
@@ -415,9 +429,12 @@ try:
         r.read(h["frame"] + (h["crop"]["bytes"] if "crop" in h else 0))
         win = h.get("window")
         n += 1
+        if progress:
+            with open(progress, "w") as f:
+                f.write(str(n))
 except Exception:
     pass
-print(json.dumps({"status": r.status, "n": n, "ended": round(time.time(), 2), "window": win}))
+print(json.dumps({"status": r.status, "n": n, "opened": t0, "ended": time.time(), "window": win}))
 PY
 stream() { python3 -I "$T/stream.py" "$PORT" "$@"; }
 
@@ -428,14 +445,14 @@ TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | 
 
 log "a. the mode: default, last pick wins, reset"
 ANCHORBOLT_TEST_LIVE_MODE_RESET_SEC=6 start_serve "$SBIN"
-ab_wait_http "$VURL/" 10 || { result FAIL "proxy did not start"; exit 1; }
+await_condition 30 'proxy did not start' curl -s --max-time 2 -o /dev/null "$VURL/"
 appmode '{}'
 start_venue
 R=$(view '{"v":"a0","idle":0}')
 check "nobody picked a mode: /view says balanced, by nobody ($R)" \
     eval '[ "$(jq -r "[.mode, .by, .atMs, .watching] | join(\" \")" <<<"$R")" = "balanced  0 true" ]'
 watch_live a1 "idle=0"; W=$WATCH
-for _ in $(seq 50); do [ "$(last_live | jq -r '.mode // empty')" = balanced ] && break; sleep 0.2; done
+await_condition 30 'venue never received balanced mode' live_field_is '.mode // empty' balanced
 check "the venue is told live.mode balanced, maxWidthSet false ($(last_live))" \
     eval '[ "$(last_live | jq -r "[.mode, .maxWidthSet] | join(\" \")")" = "balanced false" ]'
 H=$(curl -s -o /dev/null -D - "$URL/api/live/smoke?v=a2&idle=0" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-mode" {print $2}')
@@ -459,7 +476,7 @@ check "a mode that does not exist is refused (400)" \
          -d '{"v":"alice","mode":"turbo"}' "$URL/api/live/smoke/view")" = 400 ]
 check "...and so is one with no login (401)" \
     [ "$(view_code '{"v":"x","mode":"speed"}')" = 401 ]
-for _ in $(seq 50); do [ "$(last_live | jq -r .mode)" = detail ] && break; sleep 0.2; done
+await_condition 30 'venue never received detail mode' live_field_is .mode detail
 check "the venue is told live.mode detail ($(last_live | jq -c .))" [ "$(last_live | jq -r .mode)" = detail ]
 check "serve logs the pick" grep -q 'live view of smoke: mode detail (by bob)' "$T/serve.log"
 "$SBIN" token operator revoke alice --data "$DATA" > /dev/null
@@ -489,29 +506,38 @@ start_venue
 set_mode speed
 watch_live b1 "idle=0"; W=$WATCH
 step_mark
-wait_w 1280 50
+wait_w 1280 90
 check "speed with room: 1280 px frames of a 2560 px window (got $(frame_w))" [ "$(frame_w)" = 1280 ]
 R=$(cap_rate 4)
 check "speed, app at 60 fps: ~30 captures a second ($R/s)" eval 'le 26 "$R" && le "$R" 32'
 in_flight speed
 appmode '{"fps": 20}'
-sleep 6
+await_condition 15 'health never reported 20 fps' health_fps_is 20
+sleep 1
+sleep 4  # collect a full four-second capture sample after the health transition
 R=$(cap_rate 4)
 check "speed, app at 20 fps (health): ~20 captures a second ($R/s)" eval 'le 17 "$R" && le "$R" 22'
 appmode '{"fps": 2}'
-sleep 6
+await_condition 15 'health never reported 2 fps' health_fps_is 2
+sleep 1
+sleep 4  # collect a full four-second capture sample after the health transition
 R=$(cap_rate 4)
 check "speed, an idle app at 2 fps (health): not under 10 captures a second ($R/s)" eval 'le 8.5 "$R" && le "$R" 12.5'
 # Someone drives the app (live input): the full 30 again.
-( for _ in $(seq 24); do curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
-      -d '{"tool":"tc_mouse_move","args":{"x":1,"y":1}}' "$URL/api/input/smoke"; sleep 0.25; done ) &
+( while :; do
+    code=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+      -d '{"tool":"tc_mouse_move","args":{"x":1,"y":1}}' "$URL/api/input/smoke")
+    [ "$code" != 202 ] || touch "$T/input-started"
+    sleep 0.25
+  done ) &
 IP=$!; ab_track_pid "$IP"; WATCH_PIDS+=("$IP")
-sleep 3
+await_condition 30 'live input was never queued' test -e "$T/input-started"
+sleep 3  # sample 2.5 s with input flowing, including one control poll to deliver it
 R=$(cap_rate 2.5)
-ab_wait_or_fail "$IP" 180; wait "$IP"
+unwatch "$IP"
 check "speed, app at 2 fps but live input coming: ~30 captures a second ($R/s)" le 25 "$R"
 appmode '{}'
-sleep 3
+await_condition 15 'health never restored 60 fps' health_fps_is 60
 proxy '{"up_bps": 300000}'
 wait_steps '$3 <= 480' 70
 sleep 6
@@ -531,9 +557,9 @@ start_venue
 set_mode balanced
 watch_live c1 "idle=0"; W=$WATCH
 step_mark
-wait_w 1920 10
+wait_w 1920 30
 check "balanced with room: 1920 px frames (got $(frame_w))" [ "$(frame_w)" = 1920 ]
-wait_steps '$2 == 0' 50
+wait_steps '$2 == 0' 90
 sleep 4
 R=$(cap_rate 4)
 check "balanced at the top step: ~30 captures a second ($R/s)" le 26 "$R"
@@ -561,13 +587,13 @@ log "d. detail"
 start_venue
 set_mode detail
 watch_live d1 "idle=0"; W=$WATCH
-wait_w 2560 15
+wait_w 2560 30
 check "detail: the window's own 2560 px, past serve's default 1920 cap (got $(frame_w))" [ "$(frame_w)" = 2560 ]
 check "detail: the venue is told maxWidthSet false, serverMaxWidth 1920 ($(last_live | jq -c .))" \
     eval '[ "$(last_live | jq -r "[.maxWidth, .maxWidthSet, .serverMaxWidth] | join(\" \")")" = "1920 false 1920" ]'
 watch_live d2 "idle=0&w=1200"; W2=$WATCH
-for _ in $(seq 50); do [ "$(last_live | jq -r .maxWidth)" = 1200 ] && break; sleep 0.2; done
-sleep 2
+await_condition 30 'venue never received maxWidth 1200' live_field_is .maxWidth 1200
+wait_w 2560 30
 check "detail: a browser at w=1200 still gets the full 2560 px (got $(frame_w), told $(last_live | jq -c '[.maxWidth, .serverMaxWidth]'))" \
     eval '[ "$(frame_w)" = 2560 ] && [ "$(last_live | jq -r .maxWidth)" = 1200 ]'
 unwatch "$W2"
@@ -591,11 +617,13 @@ start_serve "$SBIN" --live-max-width 1600
 start_venue
 watch_live d3 "idle=0"; W=$WATCH
 set_mode detail
-wait_w 1600 15
+wait_w 1600 30
 check "--live-max-width 1600 set explicitly: detail keeps it (got $(frame_w))" [ "$(frame_w)" = 1600 ]
 check "...the venue is told maxWidthSet true" [ "$(last_live | jq -r .maxWidthSet)" = true ]
 set_mode balanced
-sleep 8
+await_condition 30 'venue never received capped balanced mode' live_field_is .mode balanced
+frame_at_most() { local w; w=$(frame_w); [ -n "$w" ] && [ "$w" -le "$1" ]; }
+await_condition 30 'balanced frame did not respect width cap 1600' frame_at_most 1600
 check "...and balanced is capped by it too (got $(frame_w))" eval '[ "$(frame_w)" -le 1600 ]'
 unwatch "$W"
 stop_venue
@@ -604,10 +632,10 @@ start_serve "$SBIN" --live-max-width 2560
 start_venue
 watch_live d4 "idle=0"; W=$WATCH
 set_mode detail
-wait_w 2560 15
+wait_w 2560 30
 check "--live-max-width 2560: detail 2560 (got $(frame_w))" [ "$(frame_w)" = 2560 ]
 set_mode balanced
-wait_w 1920 15
+wait_w 1920 30
 check "--live-max-width 2560: balanced stays within 1920 (got $(frame_w))" [ "$(frame_w)" = 1920 ]
 set_mode speed
 wait_w 1280 30
@@ -617,33 +645,35 @@ stop_venue
 stop_serve
 
 log "h. the window size"
-win_hdr() { curl -s --max-time 2 -o /dev/null -D - "$URL/api/live/smoke?v=probe" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-window" {print $2}'; }
-wait_win() {  # $1 = X-Live-Window value ("" = none), $2 = seconds
-    for _ in $(seq $(($2 * 5))); do [ "$(win_hdr)" = "$1" ] && return 0; sleep 0.2; done
-    return 1
+win_hdr() {
+    local headers
+    headers=$(curl -sf --max-time 2 -o /dev/null -D - "$URL/api/live/smoke?v=probe") || return 1
+    tr -d '\r' <<<"$headers" | awk -F': ' 'tolower($1) == "x-live-window" {print $2}'
 }
+window_is() { local header; header=$(win_hdr) || return 1; [ "$header" = "$1" ]; }
+wait_win() { await_condition "$2" "window metadata never became '$1'" window_is "$1"; }
 appmode '{}'
 start_serve "$SBIN"
 start_venue
 watch_live h1 "idle=0"; W=$WATCH
-wait_w 1920 15
+wait_w 1920 30
 ML=$(grep -c 'live view: mode' "$T/start.log")
 set_mode detail
-wait_w 2560 15
+wait_w 2560 30
 check "detail: the window's own 2560 px (got $(frame_w))" [ "$(frame_w)" = 2560 ]
 check "...and the log says the native width ($(grep 'live view: mode' "$T/start.log" | tail -1 | sed 's/.*live view/live view/'))" \
     eval 'grep "live view: mode" "$T/start.log" | tail -n +$((ML + 1)) | grep -q "detail, step 0 (2560 px native, "'
-wait_win "1280,720,2" 10
+wait_win "1280,720,2" 30
 check "poll: X-Live-Window from health, points (got $(win_hdr))" [ "$(win_hdr)" = "1280,720,2" ]
 stream "w=1920&v=h2&idle=0" 3 > "$T/h2.json"
 check "stream: the record header's window ($(jq -c .window "$T/h2.json"))" \
     jq -e '.window == {"width": 1280, "height": 720, "dpiScale": 2}' "$T/h2.json" > /dev/null
 appmode '{"src": [1924, 1082], "dpi": 1.25, "srcmeta": true, "nosize": true}'
-wait_win "1539,866,1.25" 15
+wait_win "1539,866,1.25" 30
 check "no size in health: from the capture's own px / dpiScale, 1924 px at 1.25 -> 1539 pt (got $(win_hdr))" \
     [ "$(win_hdr)" = "1539,866,1.25" ]
 appmode '{"src": [1924, 1082], "dpi": 1.25, "nosize": true}'
-wait_win "" 15
+wait_win "" 30
 check "neither says: no X-Live-Window (got '$(win_hdr)')" [ -z "$(win_hdr)" ]
 appmode '{}'
 unwatch "$W"
@@ -657,16 +687,42 @@ check "/api/me says the idle limit ($(curl -s "$URL/api/me" | jq -c .liveIdleSec
 start_venue
 set_mode balanced
 STOPS=$(grep -c 'live stream stopped' "$T/start.log")
-stream "w=960&v=e1&idle=0" 30 > "$T/e1.json" &
+stream "w=960&v=e1&idle=0" 60 "$T/e1.progress" > "$T/e1.json" &
 SP1=$!; ab_track_pid "$SP1"; WATCH_PIDS+=("$SP1")
-sleep 4
-RT=$(ab_date now seconds)
-R=$(view '{"v":"e1","w":960,"idle":30}')
+stream_has_frames() { [ "$(cat "$T/e1.progress" 2>/dev/null)" -gt 5 ] 2>/dev/null; }
+DEADLINE=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+    kill -0 "$SP1" 2>/dev/null || break
+    stream_has_frames && break
+    sleep 0.1
+done
+stream_has_frames || { result FAIL "precondition: idle-test stream did not deliver frames within 30 s; see $T/e1.json and $T/start.log"; exit 1; }
+python3 -I - "$PORT" > "$T/e1-view.json" <<'PYVIEW'
+import http.client, json, sys, time
+c = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=30)
+sent = time.time()
+c.request("POST", "/api/live/smoke/view", '{"v":"e1","w":960,"idle":30}',
+          {"Content-Type": "application/json"})
+r = c.getresponse()
+body = r.read()
+received = time.time()
+print(json.dumps({"reply": json.loads(body), "sent": sent, "received": received}))
+PYVIEW
+[ "$?" = 0 ] || { result FAIL "precondition: idle view request failed"; exit 1; }
+R=$(jq -c .reply "$T/e1-view.json")
+RT=$(jq .received "$T/e1-view.json")
 ab_wait_or_fail "$SP1" 180; wait "$SP1"
+python3 -I - "$T/e1.json" "$T/e1-view.json" <<'PYORDER'
+import json, sys
+stream, view = (json.load(open(p)) for p in sys.argv[1:])
+sys.exit(0 if stream["ended"] >= view["sent"] else 1)
+PYORDER
+[ "$?" = 0 ] || { result FAIL "precondition: stream ended before the idle view request"; exit 1; }
 EA=$(python3 -c "print('%.1f' % ($(jq .ended "$T/e1.json") - $RT))")
 check "/view says idle past the limit: not watching ($R), its stream closes within 1 s (${EA}s, $(jq .n "$T/e1.json") frames)" \
     eval '[ "$(jq .watching <<<"$R")" = false ] && le "$EA" 1 && [ "$(jq .n "$T/e1.json")" -gt 5 ]'
-for _ in $(seq 100); do [ "$(grep -c 'live stream stopped' "$T/start.log")" -gt "$STOPS" ] && break; sleep 0.1; done
+stream_stopped() { [ "$(grep -c 'live stream stopped' "$T/start.log")" -gt "$STOPS" ]; }
+await_condition 30 'venue did not stop its live stream' stream_stopped
 check "...and the venue stops (nobody else watching)" [ "$(grep -c 'live stream stopped' "$T/start.log")" -gt "$STOPS" ]
 C=$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/live/smoke/stream?v=e1&idle=30")
 check "an idle browser's stream is refused (409, got $C)" [ "$C" = 409 ]
@@ -678,13 +734,12 @@ check "an idle poll is refused (409, got $C) and starts nothing" \
     eval '[ "$C" = 409 ] && [ "$(grep -c "live stream started" "$T/start.log")" = "$STOPS" ]'
 unwatch "$W"
 R=$(view '{"v":"e1","w":960,"idle":0}')
-S=$(stream "w=960&v=e1&idle=0" 6)
+S=$(stream "w=960&v=e1&idle=0" 20)
 check "fresh input resumes: watching again ($(jq .watching <<<"$R")), the stream brings frames ($(jq -c . <<<"$S"))" \
     eval '[ "$(jq .watching <<<"$R")" = true ] && [ "$(jq .status <<<"$S")" = 200 ] && [ "$(jq .n <<<"$S")" -gt 5 ]'
 # No /view at all after the open: the last input ages past the limit on its own.
-RT=$(ab_date now seconds)
 S=$(stream "w=960&v=e3&idle=2" 20)
-EA=$(python3 -c "print('%.1f' % ($(jq .ended <<<"$S") - $RT))")
+EA=$(python3 -I -c "print('%.1f' % ($(jq .ended <<<"$S") - $(jq .opened <<<"$S")))")
 check "a stream whose browser says nothing more closes once its last input is past the limit (${EA}s, input 2 s old at the open, limit 6 s)" \
     eval 'le 3 "$EA" && le "$EA" 5.5'
 # An older dashboard never says idle: it counts as before.
@@ -729,7 +784,9 @@ if [ -n "$PREV" ]; then
     start_serve "$PREVS"
     launch_venue "$BIN"
     watch_live g1 "idle=0"; W=$WATCH
-    sleep 12
+    mismatch_seen() { [ "$(grep -c "$MISMATCH" "$T/start.log")" -gt "$L0" ]; }
+    await_condition 30 'venue mismatch diagnostic never appeared' mismatch_seen
+    sleep 60  # one full refused-control retry interval before checking it was said only once
     grep "$MISMATCH" "$T/start.log" | tail -1 | sed 's/^/  venue: /'
     check "this venue vs an older serve: no /api/v (404) said once ($(( $(grep -c "$MISMATCH" "$T/start.log") - L0 )))" \
         eval '[ $(( $(grep -c "$MISMATCH" "$T/start.log") - L0 )) = 1 ] && grep "$MISMATCH" "$T/start.log" | tail -1 | grep -qF "$NOAPI"'

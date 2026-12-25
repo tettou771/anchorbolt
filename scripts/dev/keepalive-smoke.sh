@@ -92,11 +92,14 @@ done
 
 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
 SERVE_PID=$!; ab_track_pid "$SERVE_PID"
-for _ in $(seq 50); do
-    curl -s --max-time 2 -o /dev/null "$URL/" && break
+ready=0
+deadline=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$deadline" ]; do
+    kill -0 "$SERVE_PID" 2>/dev/null || break
+    curl -s --max-time 2 -o /dev/null "$URL/" && { ready=1; break; }
     sleep 0.2
 done
-curl -s --max-time 2 -o /dev/null "$URL/" || { echo "serve did not come up; see $T/serve.log" >&2; exit 1; }
+[ "$ready" = 1 ] || { echo "serve did not come up; see $T/serve.log" >&2; exit 1; }
 
 # The venues, the browser and the command. Timeline (seconds): 0-10 warmup,
 # 10-50 measured; live view on slot000 from 20 to 30, a command to slot001

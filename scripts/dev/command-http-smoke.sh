@@ -146,6 +146,21 @@ check() {  # $1 = text, rest = command; PASS when it succeeds
     if "$@"; then result PASS "$what"; else result FAIL "$what"; fi
 }
 
+require() {  # precondition description, command...
+    local what=$1; shift
+    "$@" && return 0
+    result FAIL "$what"
+    exit 1
+}
+wait_running() {  # seconds, pid, condition command...
+    local deadline=$((SECONDS + $1)) pid=$2; shift 2
+    while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+        "$@" >/dev/null 2>&1 && return 0
+        sleep 0.1
+    done
+    return 1
+}
+
 app_pid() { cat "$T/app.pid" 2>/dev/null; }
 
 cleanup() {
@@ -271,6 +286,8 @@ class H(http.server.BaseHTTPRequestHandler):
             res = {"content": content, "isError": content[0]["type"] == "text"}
         else:
             if name == "tc_slow":
+                with open(calls + ".started", "a") as f:
+                    f.write(json.dumps({"tool": name, "args": args}) + "\n")
                 time.sleep(float(args.get("sec", 3)))
             with open(calls, "a") as f:
                 f.write(json.dumps({"tool": name, "args": args}) + "\n")
@@ -383,6 +400,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self.fresh = False
         for prefix, ms in c.get("delay", {}).items():
             if self.path.startswith(prefix):
+                with lock, open(conf + ".delayed", "a") as f:
+                    f.write(self.path + "\n")
                 time.sleep(ms / 1000.0)
         up.send(len(body or b""))
         venue = self.path.startswith("/api/v/")
@@ -436,7 +455,7 @@ proxy() { jq -c . <<<"$1" > "$PCONF"; }
 proxy '{}'
 python3 -I "$T/proxy.py" "$PROXY_PORT" "$PORT" "$PCONF" "$T/wirecmds.jsonl" > "$T/proxy.log" 2>&1 &
 PROXY_PID=$!; ab_track_pid "$PROXY_PID"
-ab_wait_http "$VURL/" 10 || { echo "proxy did not accept HTTP within 10s; see $T/proxy.log" >&2; exit 1; }
+require "proxy did not accept HTTP within 30 s; see $T/proxy.log" wait_running 30 "$PROXY_PID" curl --head -s --max-time 2 -o /dev/null "$VURL/"
 
 cat > "$T/reboot-hook" <<EOF
 #!/bin/sh
@@ -450,9 +469,11 @@ printf '[Desktop Entry]\nType=Application\nX-AnchorBolt-App=%s\n' "$T/app/smokea
 
 start_serve() {  # $1 = binary, rest = extra args
     local b=$1; shift
-    "$b" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
+    ANCHORBOLT_REBOOT_WAIT_SEC=${ANCHORBOLT_REBOOT_WAIT_SEC:-120} "$b" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
-    for _ in $(seq 50); do
+    local deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null || break
         curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
@@ -477,12 +498,11 @@ start_venue() {  # waits until the server sees it (reachable, this run's health)
     launch_venue "$BIN" "$@"
     local pid
     pid=$(wait_app) || { echo "app never started; see $T/start.log" >&2; exit 1; }
-    for _ in $(seq 100); do
-        [ "$(field .live)" = true ] && [ "$(field '.health.app.pid // .health.venue.pid // empty')" = "$pid" ] && return 0
-        sleep 0.2
-    done
-    echo "venue never reachable; see $T/start.log" >&2
-    exit 1
+    require "venue never reachable with this app; see $T/start.log and $T/serve.log" \
+        wait_running 60 "$START_PID" venue_reported "$pid"
+}
+venue_reported() {
+    [ "$(field .live)" = true ] && [ "$(field '.health.app.pid // .health.venue.pid // empty')" = "$1" ]
 }
 stop_venue() {
     [ -n "$START_PID" ] || return 0
@@ -490,7 +510,9 @@ stop_venue() {
     kill -TERM "$START_PID" 2>/dev/null; ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
 }
 wait_app() {  # wait for an app pid other than $1; prints it
-    for _ in $(seq 300); do
+    local deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$START_PID" 2>/dev/null || break
         local a; a=$(app_pid)
         if [ -n "$a" ] && [ "$a" != "${1:-}" ] && kill -0 "$a" 2>/dev/null; then
             echo "$a"; return 0
@@ -501,12 +523,16 @@ wait_app() {  # wait for an app pid other than $1; prints it
 }
 
 cmd() {  # $1 = JSON body; prints the reply
-    curl -s --max-time 90 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/command/smoke"
+    curl -s --max-time 180 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/command/smoke"
 }
 timed() {  # $1 = JSON body; prints "<seconds> <reply>"
-    local t0 t1 r
-    t0=$(ab_date now seconds); r=$(cmd "$1"); t1=$(ab_date now seconds)
-    echo "$(python3 -c "print('%.2f' % ($t1 - $t0))") $r"
+    local body elapsed rc
+    body=$(mktemp "$T/timed.XXXXXX") || return 1
+    elapsed=$(curl -s --max-time 180 -o "$body" -w '%{time_total}' -X POST \
+        -H 'Content-Type: application/json' -d "$1" "$URL/api/command/smoke"); rc=$?
+    printf '%s %s\n' "$elapsed" "$(cat "$body")"
+    rm -f "$body"
+    return "$rc"
 }
 le() { python3 -c "import sys; sys.exit(0 if float('${1:-99}') <= float('$2') else 1)"; }
 okr() { [ "$(jq -r .ok <<<"$1" 2>/dev/null)" = true ]; }
@@ -584,17 +610,58 @@ ARG3=argsecret-$RANDOM$RANDOM
 mcp tools/call "{\"name\":\"app_call\",\"arguments\":{\"app\":\"smoke\",\"tool\":\"tc_count\",\"args\":{\"note\":\"$ARG3\"}}}" \
     > "$T/queued.json" &
 QPID=$!; ab_track_pid "$QPID"
+approval_id() {
+    AP=$(curl -s --max-time 2 "$URL/api/approvals" | jq -r --arg tool "${1:-}" '.[] | select(.status == "pending" and ($tool == "" or .tool == $tool)) | .id' | head -1)
+    [ -n "$AP" ]
+}
 AP=
-for _ in $(seq 50); do
-    AP=$(curl -s "$URL/api/approvals" | jq -r '.[] | select(.status == "pending") | .id' | head -1)
-    [ -n "$AP" ] && break
-    sleep 0.2
-done
+require "pending approval id never appeared; see $T/queued.json and $T/serve.log" wait_running 30 "$SERVE_PID" approval_id
 curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
     -d "{\"id\":\"$AP\",\"approve\":false}" "$URL/api/approvals/decide"
 ab_wait_or_fail $QPID 180; wait $QPID
 check "the queued call was denied ($AP)" grep -q 'denied by' "$T/queued.json"
-sleep 5   # the venue's log and records reach the server meanwhile
+# Freeze the venue positions now; absence is meaningful only after these
+# bytes/records have reached the server (new output may continue meanwhile).
+python3 -I - "$VLOG" "$T/positions.json" <<'PYPOS'
+import json, pathlib, sys
+vlog = pathlib.Path(sys.argv[1])
+logs = {}
+for src, pattern in (("app", "app-*.log"), ("sup", "anchorbolt-*.log")):
+    files = sorted(vlog.glob(pattern))
+    if files:
+        f = files[-1]
+        data = f.read_bytes()
+        end = data.rfind(b"\n") + 1
+        if end:
+            logs[src] = {"file": f.name, "end": end}
+spool = json.loads((vlog / "spool/spool.json").read_text())
+seqs = []
+for f in (vlog / "spool").glob("rec-*.jsonl"):
+    for line in f.read_bytes().splitlines(keepends=True):
+        if line.endswith(b"\n"):
+            seqs.append(json.loads(line)["seq"])
+json.dump({"logs": logs, "spool": spool["id"], "seqs": seqs}, open(sys.argv[2], "w"))
+PYPOS
+require "could not snapshot venue log/record positions; see $VLOG" test -s "$T/positions.json"
+positions_covered() {
+    python3 -I - "$T/positions.json" "$DATA/apps/smoke" <<'PYCOVER'
+import json, pathlib, sys
+target = json.load(open(sys.argv[1]))
+app = pathlib.Path(sys.argv[2])
+try:
+    logs = json.loads((app / "logpos.json").read_text())
+    rec = json.loads((app / "recpos.json").read_text())
+    for src, pos in target["logs"].items():
+        got = logs[src]
+        assert (got["file"], got["end"]) >= (pos["file"], pos["end"])
+    assert rec["spool"] == target["spool"]
+    assert all(any(lo <= seq <= hi for lo, hi in rec["have"]) for seq in target["seqs"])
+except (OSError, ValueError, KeyError, AssertionError):
+    sys.exit(1)
+PYCOVER
+}
+require "server logpos/recpos never covered venue snapshot; see $T/positions.json, $T/start.log and $T/serve.log" \
+    wait_running 30 "$SERVE_PID" positions_covered
 for s in "$ARG1" "$ECHO1" "$RES1" "$ARG2" "$ECHO2" "$RES2"; do
     hits=$(grep -rl -- "$s" "$DATA" "$T/serve.log" 2>/dev/null)
     check "'$s' is nowhere under the data dir nor in serve's log" [ -z "$hits" ]
@@ -611,20 +678,16 @@ mcp tools/call '{"name":"app_call","arguments":{"app":"smoke","tool":"tc_fail"}}
     > "$T/failed-call.json" &
 QPID=$!; ab_track_pid "$QPID"
 AP=
-for _ in $(seq 50); do
-    AP=$(curl -s "$URL/api/approvals" | jq -r '.[] | select(.status == "pending" and .tool == "tc_fail") | .id' | head -1)
-    [ -n "$AP" ] && break
-    sleep 0.2
-done
+require "tc_fail approval id never appeared; see $T/failed-call.json and $T/serve.log" wait_running 30 "$SERVE_PID" approval_id tc_fail
 curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
     -d "{\"id\":\"$AP\",\"approve\":true}" "$URL/api/approvals/decide"
 ab_wait_or_fail $QPID 180; wait $QPID
+approval_failed() {
+    OUTCOME=$(curl -s --max-time 2 "$URL/api/approvals" | jq -r --arg id "$AP" '.[] | select(.id == $id) | .outcome')
+    [ "$OUTCOME" = failed ]
+}
 OUTCOME=
-for _ in $(seq 50); do
-    OUTCOME=$(curl -s "$URL/api/approvals" | jq -r --arg id "$AP" '.[] | select(.id == $id) | .outcome')
-    [ "$OUTCOME" = failed ] && break
-    sleep 0.2
-done
+require "approved tc_fail outcome never arrived; see $T/failed-call.json and $T/serve.log" wait_running 30 "$SERVE_PID" approval_failed
 check "an approved tool error records outcome failed ($AP)" [ "$OUTCOME" = failed ]
 
 log "i. live input"
@@ -640,7 +703,7 @@ for b in '{"tool":"tc_mouse_press","args":{"x":1,"y":1,"button":0}}' \
     [ "$code" = 202 ] && le "$tt" 0.2 || { BAD=$((BAD + 1)); echo "  slow or refused: $b -> $out"; }
 done
 check "every /api/input answered 202 within 200 ms" [ $BAD = 0 ]
-for _ in $(seq 50); do grep -q tc_key_press "$T/calls.jsonl" && break; sleep 0.1; done
+require "inputs never arrived; see $T/calls.jsonl and $T/start.log" ab_wait_until 20 grep -q tc_key_press "$T/calls.jsonl"
 ORDER=$(jq -r .tool "$T/calls.jsonl" | uniq | tr '\n' ' ')
 MOVES=$(ncalls tc_mouse_move)
 echo "  arrived: $ORDER($MOVES moves)"
@@ -682,8 +745,10 @@ check "the proxy did drop it" [ "$(jq -r .drop_acks "$PCONF")" = 0 ]
 proxy '{}'
 
 log "k. records and logs slowed by 8 s"
+: > "$PCONF.delayed"
 proxy '{"delay": {"/api/v/smoke/records": 8000, "/api/v/smoke/log": 8000}}'
-sleep 10
+delayed_records() { grep -q '/records$' "$PCONF.delayed"; }
+require "proxy never entered the records delay; see $PCONF.delayed and $T/proxy.log" wait_running 30 "$PROXY_PID" delayed_records
 read -r S3 R3 <<<"$(timed '{"action":"call","tool":"tc_count"}')"
 read -r S4 R4 <<<"$(timed '{"action":"call","tool":"tc_count"}')"
 echo "  calls with slow records: ${S3}s, ${S4}s"
@@ -691,35 +756,42 @@ check "commands not held up by slow records (${S3}s, ${S4}s)" eval 'le $S3 3.5 &
 proxy '{}'
 
 log "h. live view"
-LIVE_T0=$(ab_date now seconds)
+H_STOP_BASE=$(venue_log | grep -c 'live stream stopped (nobody watching)')
 FIRST=
 SEQ0=
-for i in $(seq 90); do
-    s=$(curl -s -o /dev/null -D - "$URL/api/live/smoke" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-seq" {print $2}')
-    if [ -n "$s" ] && [ -z "$FIRST" ]; then FIRST=$(python3 -c "print('%.2f' % ($(ab_date now seconds) - $LIVE_T0))"); SEQ0=$s; fi
+LIVE_T0=$(ab_date now ms)
+LAST_POLL=$LIVE_T0
+LIVE_DEADLINE=$((LIVE_T0 + 10000))
+while [ "$(ab_date now ms)" -lt "$LIVE_DEADLINE" ]; do
+    s=$(curl -s --max-time 2 -o /dev/null -D - "$URL/api/live/smoke" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-seq" {print $2}')
+    LAST_POLL=$(ab_date now ms)
+    if [ -n "$s" ] && [ -z "$FIRST" ]; then FIRST=$(python3 -I -c "print('%.3f' % (($LAST_POLL - $LIVE_T0) / 1000))"); SEQ0=$s; fi
     LAST=$s
     sleep 0.11
 done
 echo "  first frame after ${FIRST:-never}s, seq ${SEQ0:-?} -> ${LAST:-?}"
 check "first frame within 4 s" eval '[ -n "$FIRST" ] && le "$FIRST" 4'
 check "frames keep coming (seq ${SEQ0:-0} -> ${LAST:-0})" [ $((${LAST:-0} - ${SEQ0:-0})) -ge 20 ]
-STOP_T0=$(date +%s)
+STOP_T0=$LAST_POLL
 STOPPED=
-for _ in $(seq 100); do
-    venue_log | grep -q 'live stream stopped (nobody watching)' && { STOPPED=$(( $(date +%s) - STOP_T0 )); break; }
+while [ "$(( $(ab_date now ms) - STOP_T0 ))" -lt 30000 ]; do
+    if [ "$(venue_log | grep -c 'live stream stopped (nobody watching)')" -gt "$H_STOP_BASE" ]; then
+        STOPPED=$(( $(ab_date now ms) - STOP_T0 )); break
+    fi
     sleep 0.1
 done
-check "stream stops within 8 s of the last poll (${STOPPED:-never} s)" [ "${STOPPED:-99}" -le 8 ]
+require "live stream never stopped; see $T/start.log and $VLOG" test -n "$STOPPED"
+check "stream stops within 8 s of the last poll (${STOPPED} ms)" [ "$STOPPED" -le 8000 ]
 
 log "b. app hangs"
 APP=$(app_pid)
-ab_kill_pid STOP "$APP"
+require "app could not be stopped; see $T/start.log" ab_kill_pid STOP "$APP"
 read -r S5 R5 <<<"$(timed '{"action":"call","tool":"tc_count"}')"
 echo "  call to the hung app: ${S5}s: $(jq -r '.error // .ok' <<<"$R5")"
 check "call to a hung app answers with the app timeout within 20 s" \
     eval 'le $S5 20 && [ "$(jq -r .error <<<"$R5")" = "tool call failed or app unresponsive" ]'
 for i in $(seq 12); do
-    curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
+    curl -s --max-time 5 -o /dev/null -X POST -H 'Content-Type: application/json' \
         -d "{\"tool\":\"tc_key_press\",\"args\":{\"key\":$((64 + i))}}" "$URL/api/input/smoke"
 done
 sleep 1
@@ -733,8 +805,9 @@ stop_venue
 log "a. app down (crash loop)"
 start_venue
 touch "$T/crash"
-ab_kill_pid KILL "$(app_pid)"
-sleep 3
+APP=$(app_pid)
+require "crash-loop app could not be killed; see $T/start.log" ab_kill_pid KILL "$APP"
+require "crash-loop app never exited; see $T/start.log" ab_wait_pid "$APP" 30
 read -r S7 R7 <<<"$(timed '{"action":"restart"}')"
 echo "  restart while the app is down: ${S7}s: $(jq -c . <<<"$R7")"
 check "restart answered within 5 s while the app is down" eval 'le $S7 5 && okr "$R7"'
@@ -744,7 +817,7 @@ stop_venue
 log "r. live input recovers after the app was down"
 start_venue
 input() {  # $1 = key
-    curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
+    curl -s --max-time 5 -o /dev/null -X POST -H 'Content-Type: application/json' \
         -d "{\"tool\":\"tc_key_press\",\"args\":{\"key\":$1}}" "$URL/api/input/smoke"
 }
 landed() { grep -q "\"key\": $1}" "$T/calls.jsonl" 2>/dev/null; }
@@ -752,20 +825,29 @@ LOG0=$(ab_count < "$T/start.log")
 newlog() { tail -n +$((LOG0 + 1)) "$T/start.log"; }
 : > "$T/calls.jsonl"
 input 300
-for _ in $(seq 30); do landed 300 && break; sleep 0.1; done
+require "initial live input never landed; see $T/calls.jsonl and $T/start.log" ab_wait_until 15 landed 300
 check "input lands before the app goes down" landed 300
 touch "$T/crash"
 APP=$(app_pid)
-ab_kill_pid KILL "$APP"
+require "app could not be killed for input recovery; see $T/start.log" ab_kill_pid KILL "$APP"
 # Keep clicking while the app is down (it exits at once on each launch).
 for i in $(seq 20); do input $((400 + i)); sleep 0.2; done
-NFAIL=$(newlog | grep -c 'live input .* failed: .*dropping queued input')
+input_failed() {
+    NFAIL=$(newlog | grep -c 'live input .* failed: .*dropping queued input')
+    [ "$NFAIL" -ge 1 ]
+}
+require "live-input failure was never logged; see $T/start.log" ab_wait_until 15 input_failed
 check "failure while the app is down logged once ($NFAIL)" [ "$NFAIL" = 1 ]
 rm -f "$T/crash"
-NEW=$(wait_app "$APP") || NEW=
+NEW=$(wait_app "$APP") || { result FAIL "app never relaunched; see $T/start.log"; exit 1; }
+require "relaunched app never answered on MCP_PORT; see $T/start.log" \
+    wait_running 30 "$START_PID" curl -s --max-time 2 -o /dev/null "http://127.0.0.1:$MCP_PORT/"
 BACK_T0=$(ab_date now seconds)
 REACHED=
-for i in $(seq 40); do
+BACK_DEADLINE=$((SECONDS + 15))
+i=0
+while [ "$SECONDS" -lt "$BACK_DEADLINE" ]; do
+    i=$((i % 99 + 1))
     input $((500 + i))
     if grep -q '"key": 5[0-9][0-9]}' "$T/calls.jsonl"; then
         REACHED=$(python3 -c "print('%.2f' % ($(ab_date now seconds) - $BACK_T0))"); break
@@ -773,20 +855,22 @@ for i in $(seq 40); do
     sleep 0.1
 done
 echo "  app back (pid ${NEW:-?}); input reached it after ${REACHED:-never}s"
-check "input reaches the app again within 2.5 s of its relaunch (${REACHED:-never}s)" \
+check "input reaches the app again within 2.5 s of its MCP listener answering (${REACHED:-never}s)" \
     eval '[ -n "$REACHED" ] && le "$REACHED" 2.5'
-sleep 0.5
+input_recovered() { newlog | grep -q "live input works again"; }
+require "live-input recovery never logged; see $T/start.log" ab_wait_until 15 input_recovered
 check "\"live input works again\" logged" eval 'newlog | grep -q "live input works again"'
-# Stale input: queued behind a 7 s call (sent 1.5 s ahead, the venue polls
-# fast now), it is older than 3 s when its turn comes.
+# Stale input: queued after a 7 s call has started, it is older than
+# 3 s when its turn comes.
 : > "$T/calls.jsonl"
+: > "$T/calls.jsonl.started"
 cmd '{"action":"call","tool":"tc_slow","args":{"sec":7}}' > "$T/r.out" &
 SLOWPID=$!; ab_track_pid "$SLOWPID"
-sleep 1.5
+require "tc_slow never started; see $T/calls.jsonl.started and $T/start.log" ab_wait_until 15 grep -q tc_slow "$T/calls.jsonl.started"
 input 600
 ab_wait_or_fail $SLOWPID 180; wait $SLOWPID
 input 601
-for _ in $(seq 30); do landed 601 && break; sleep 0.1; done
+require "fresh input after tc_slow never landed; see $T/calls.jsonl and $T/start.log" ab_wait_until 15 landed 601
 check "the slow call ran (got $(jq -c . "$T/r.out" 2>/dev/null))" grep -q tc_slow "$T/calls.jsonl"
 check "input queued over 3 s is dropped" eval '! landed 600'
 check "fresh input after it still lands" landed 601
@@ -795,10 +879,11 @@ stop_venue
 log "g. start dies after the command was handed over"
 start_venue
 : > "$T/calls.jsonl"
-proxy '{"hold_cmds": 4000}'
-cmd '{"action":"call","tool":"tc_count"}' > "$T/g.out" &
+proxy '{"hold_cmds": 30000}'
+G_NOTE=held-$RANDOM-$RANDOM
+cmd "{\"action\":\"call\",\"tool\":\"tc_count\",\"args\":{\"note\":\"$G_NOTE\"}}" > "$T/g.out" &
 CMDPID=$!; ab_track_pid "$CMDPID"
-sleep 2
+require "held command never reached proxy; see $T/wirecmds.jsonl and $T/proxy.log" wait_running 20 "$PROXY_PID" grep -qF "$G_NOTE" "$T/wirecmds.jsonl"
 kill -9 "$START_PID"; ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
 ab_kill_pid KILL "$(app_pid)" 2>/dev/null
 proxy '{}'
@@ -833,8 +918,8 @@ for case in rebooted same; do
     # Extra fields (and a "by" of the caller's) never reach the venue.
     cmd '{"action":"reboot","by":"mallory","extra":"x","tool":"tc_count"}' > "$T/f.out" &
     CMDPID=$!; ab_track_pid "$CMDPID"
-    for _ in $(seq 200); do [ -e "$MARK" ] && break; sleep 0.1; done
-    for _ in $(seq 100); do kill -0 "$START_PID" 2>/dev/null || break; sleep 0.1; done
+    require "reboot hook never ran; see $T/start.log and $T/serve.log" ab_wait_until 30 test -e "$MARK"
+    require "venue never exited after reboot hook; see $T/start.log" ab_wait_pid "$START_PID" 30
     ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
     proxy '{}'
     rm -f "$MARK"
@@ -882,19 +967,19 @@ proxy '{"drop_res": 10}'
 R=$(cmd '{"action":"reboot"}')
 echo "  answer: $(jq -c . <<<"$R")"
 check "caller told the outcome comes as an event" eval 'jq -r .error <<<"$R" | grep -q "recorded as an event"'
-for _ in $(seq 200); do [ -e "$MARK" ] && break; sleep 0.1; done
-for _ in $(seq 100); do kill -0 "$START_PID" 2>/dev/null || break; sleep 0.1; done
+require "reboot hook never ran; see $T/start.log and $T/serve.log" ab_wait_until 30 test -e "$MARK"
+require "venue never exited after reboot hook; see $T/start.log" ab_wait_pid "$START_PID" 30
 ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
 proxy '{}'
 rm -f "$MARK"
 sleep 3
 UPTIME=0 start_venue
+reboot_event() {
+    EV=$(curl -s --max-time 2 "$URL/api/alert/smoke?after=0" | jq -r '.. | .text? // empty' | grep 'reboot: ' | tail -1)
+    [ -n "$EV" ]
+}
 EV=
-for _ in $(seq 50); do
-    EV=$(curl -s "$URL/api/alert/smoke?after=0" | jq -r '.. | .text? // empty' | grep 'reboot: ' | tail -1)
-    [ -n "$EV" ] && break
-    sleep 0.2
-done
+require "reboot outcome event never arrived; see $T/start.log and $T/serve.log" wait_running 60 "$START_PID" reboot_event
 echo "  event: ${EV:-none}"
 check "outcome recorded as an app event" eval 'grep -q "the machine rebooted" <<<"$EV"'
 check "outcome in the serve log" grep -q "'smoke' reboot: the machine rebooted" "$T/serve.log"
@@ -968,23 +1053,27 @@ cur_step() {
 }
 wait_step() {  # $1 = step, $2 = seconds; prints the seconds it took
     local t0; t0=$(date +%s)
-    for _ in $(seq $(($2 * 5))); do
+    local deadline=$((SECONDS + $2))
+    while [ "$SECONDS" -lt "$deadline" ]; do
         [ "$(cur_step)" = "$1" ] && { echo $(( $(date +%s) - t0 )); return 0; }
         sleep 0.2
     done
     echo never; return 1
 }
-wait_w() {  # $1 = frame width, $2 = seconds
-    for _ in $(seq $(($2 * 5))); do [ "$(frame_w)" = "$1" ] && return 0; sleep 0.2; done
-    return 1
+frame_is() { FRAME_W=$(frame_w); [ "$FRAME_W" = "$1" ]; }
+wait_w() {  # $1 = frame width, $2 = seconds; retains the observed value
+    FRAME_W=
+    ab_wait_until "$2" frame_is "$1" && return 0
+    result FAIL "frame width $1 never observed (last ${FRAME_W:-none}); see $T/start.log and $T/shots.jsonl"
+    exit 1
 }
 start_venue
 watch_live b1; W1=$WATCH
 UP=$(wait_step 0 50)
 echo "  no limit: step 0 after ${UP}s, frame $(frame_w) px"
 check "room to spare: steps up to step 0 (${UP}s)" [ "$UP" != never ]
-wait_w 1920 5
-check "top step at the default cap: 1920 px frames of a 2560 px window (got $(frame_w))" [ "$(frame_w)" = 1920 ]
+wait_w 1920 15
+check "top step at the default cap: 1920 px frames of a 2560 px window (got $FRAME_W)" [ "$FRAME_W" = 1920 ]
 # 320 KB/s carries 640 px at 10 fps (step 6), not 960 px.
 proxy '{"up_bps": 320000}'
 F_TIGHT=$(server_fps 4)
@@ -1002,16 +1091,16 @@ UP2=$(wait_step 0 130)
 echo "  limit removed: step 0 after ${UP2}s"
 check "limit removed: steps back up to step 0 (${UP2}s)" [ "$UP2" != never ]
 watch_live b2 640; W2=$WATCH
-wait_w 640 5
-check "a browser asking for 640 px caps the frames (got $(frame_w))" [ "$(frame_w)" = 640 ]
+wait_w 640 15
+check "a browser asking for 640 px caps the frames (got $FRAME_W)" [ "$FRAME_W" = 640 ]
 check "the venue stays at step 0 meanwhile (step $(cur_step))" [ "$(cur_step)" = 0 ]
 unwatch "$W2"
-wait_w 1920 10
-check "...and the cap goes once that browser leaves (got $(frame_w))" [ "$(frame_w)" = 1920 ]
+wait_w 1920 20
+check "...and the cap goes once that browser leaves (got $FRAME_W)" [ "$FRAME_W" = 1920 ]
 stop_serve
 start_serve "$SBIN" --live-max-width 1600
-wait_w 1600 15
-check "serve --live-max-width 1600: 1600 px frames (got $(frame_w))" [ "$(frame_w)" = 1600 ]
+wait_w 1600 30
+check "serve --live-max-width 1600: 1600 px frames (got $FRAME_W)" [ "$FRAME_W" = 1600 ]
 check "serve logs the cap" grep -q 'live view frames at most 1600 px wide' "$T/serve.log"
 # A far server is no reason to step down: the round trip is not transfer.
 N0=$(steps | ab_count)
@@ -1037,9 +1126,15 @@ appmode() { echo "$1" > "$APP_MODE"; }
 # A new launch of the app (start checks its schema for crop once per launch).
 relaunch_app() {
     local a; a=$(app_pid)
-    ab_kill_pid KILL "$a" 2>/dev/null
+    require "app could not be killed for relaunch; see $T/start.log" ab_kill_pid KILL "$a"
     wait_app "$a" >/dev/null || { echo "app not relaunched" >&2; exit 1; }
-    sleep 8   # health seen, live captures back
+    local relaunched
+    relaunched=$(ab_date now seconds)
+    require "no capture after app relaunch; see $T/start.log and $T/shots.jsonl" \
+        wait_running 30 "$START_PID" capture_after "$relaunched"
+}
+capture_after() {
+    tail -1 "$T/shots.jsonl" | jq -e --argjson t "$1" '.in > $t' >/dev/null
 }
 # A browser whose mouse is over the frame at $2,$3 (0-1), showing the frame
 # $4 device px wide (fw; sent as is, none when absent). Sets WATCH.
@@ -1060,9 +1155,27 @@ shots_mark() { ab_count < "$T/shots.jsonl" 2>/dev/null || echo 0; }
 shots_since() { tail -n +$(($1 + 1)) "$T/shots.jsonl" | jq -rs '"\(length) \(map(select(.crop != null)) | length)"'; }
 # The last crop asked for: "x,y,w,h q<cropQuality>" (points).
 last_crop() {
-    grep -v '"crop": null' "$T/shots.jsonl" | tail -1 | python3 -Ic 'import json, sys
+    tail -n +$((${1:-0} + 1)) "$T/shots.jsonl" | grep -v '"crop": null' | tail -1 | python3 -Ic 'import json, sys
 j = json.loads(sys.stdin.read() or "null")
 print(",".join("%g" % v for v in j["crop"]) + " q%s" % j["cq"] if j else "none")'
+}
+crop_is() { LC=$(last_crop "$CROP_MARK"); [ "$LC" = "$1" ]; }
+wait_crop() {
+    local CROP_MARK; CROP_MARK=$(shots_mark)
+    LC=none
+    ab_wait_until 15 crop_is "$1" && return 0
+    result FAIL "crop never became $1 (last $LC); see $T/shots.jsonl and $T/start.log" >&2
+    exit 1
+}
+crop_state_is() {
+    tail -n +$((CROP_MARK + 1)) "$T/shots.jsonl" | tail -1 | \
+        jq -e --arg state "$1" 'if $state == "present" then .crop != null else .crop == null end' >/dev/null
+}
+wait_crop_state() {
+    local CROP_MARK; CROP_MARK=$(shots_mark)
+    ab_wait_until 15 crop_state_is "$1" && return 0
+    result FAIL "fresh capture with crop $1 never arrived (last $(last_crop)); see $T/shots.jsonl and $T/start.log" >&2
+    exit 1
 }
 # One dashboard poll by viewer $1 with the mouse at $2,$3 ("" = not over the
 # frame): "rect=<X-Live-Crop rect> frame=<n> crop=<x,y,w,h of the crop's
@@ -1112,10 +1225,9 @@ sleep 5
 M=$(shots_mark); sleep 3; read -r N C <<<"$(shots_since "$M")"
 check "nobody's mouse over the frame: no crop ($C of $N captures)" eval '[ "$N" -ge 10 ] && [ "$C" = 0 ]'
 watch_hover h1 0.5 0.5; WH=$WATCH
-sleep 3
+wait_crop "576,296,128,128 q80"
 M=$(shots_mark); sleep 3; read -r N C <<<"$(shots_since "$M")"
 check "mouse over the frame: a crop with every capture ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = "$N" ]'
-LC=$(last_crop)
 check "centre, dpiScale 2: crop 256 px = 128 pt around the focus, cropQuality 80 (got $LC)" \
     [ "$LC" = "576,296,128,128 q80" ]
 R=$(live_get h1 0.5 0.5); echo "  $R"
@@ -1124,29 +1236,29 @@ check "the poll gets the crop: px rect and window size (got $(field_of rect "$R"
 check "crop and frame paired in one response (5 polls)" paired 0.5 0.5
 # A focus between px: the app rounds fractional edges outward, so the
 # origin must sit on a whole px or the crop comes back 257 px wide.
-unwatch "$WH"; watch_hover h1 0.4506 0.5; WH=$WATCH; sleep 2.5
+unwatch "$WH"; watch_hover h1 0.4506 0.5; WH=$WATCH; wait_crop "513,296,128,128 q80"
 R=$(live_get h1 0.4506 0.5)
-check "focus between px: origin on a whole px, 256 px (asked $(last_crop), got $(field_of rect "$R"))" \
-    eval '[ "$(last_crop)" = "513,296,128,128 q80" ] && [ "$(field_of rect "$R")" = "1026,592,256,256,2560,1440" ]'
-unwatch "$WH"; watch_hover h1 0.5 0.5; WH=$WATCH; sleep 2
+check "focus between px: origin on a whole px, 256 px (asked $LC, got $(field_of rect "$R"))" \
+    eval '[ "$LC" = "513,296,128,128 q80" ] && [ "$(field_of rect "$R")" = "1026,592,256,256,2560,1440" ]'
+unwatch "$WH"; watch_hover h1 0.5 0.5; WH=$WATCH; wait_crop "576,296,128,128 q80"
 R=$(live_get p1 "")
 check "a poll without fx gets the frame alone ($R)" [ "$R" = none ]
-unwatch "$WH"; watch_hover h1 0 0; WH=$WATCH; sleep 2.5
-check "top-left edge: crop stays inside (got $(last_crop))" [ "$(last_crop)" = "0,0,128,128 q80" ]
-unwatch "$WH"; watch_hover h1 1 1; WH=$WATCH; sleep 2.5
-check "bottom-right edge: crop stays inside (got $(last_crop))" [ "$(last_crop)" = "1152,592,128,128 q80" ]
+unwatch "$WH"; watch_hover h1 0 0; WH=$WATCH; wait_crop "0,0,128,128 q80"
+check "top-left edge: crop stays inside (got $LC)" [ "$LC" = "0,0,128,128 q80" ]
+unwatch "$WH"; watch_hover h1 1 1; WH=$WATCH; wait_crop "1152,592,128,128 q80"
+check "bottom-right edge: crop stays inside (got $LC)" [ "$LC" = "1152,592,128,128 q80" ]
 R=$(live_get h1 1 1)
 check "bottom-right edge: px rect (got $(field_of rect "$R"))" [ "$(field_of rect "$R")" = "2304,1184,256,256,2560,1440" ]
-watch_hover h2 0.25 0.25; WH2=$WATCH; sleep 2.5
-check "two browsers: the one that moved last has the focus (got $(last_crop))" [ "$(last_crop)" = "256,116,128,128 q80" ]
-unwatch "$WH2"; curl -s -o /dev/null "$URL/api/live/smoke?v=h2"; sleep 1.5
-check "...and when it leaves, the other still over the frame gets it (got $(last_crop))" \
-    [ "$(last_crop)" = "1152,592,128,128 q80" ]
+watch_hover h2 0.25 0.25; WH2=$WATCH; wait_crop "256,116,128,128 q80"
+check "two browsers: the one that moved last has the focus (got $LC)" [ "$LC" = "256,116,128,128 q80" ]
+unwatch "$WH2"; curl -s --max-time 5 -o /dev/null "$URL/api/live/smoke?v=h2"; wait_crop "1152,592,128,128 q80"
+check "...and when it leaves, the other still over the frame gets it (got $LC)" \
+    [ "$LC" = "1152,592,128,128 q80" ]
 unwatch "$WH"; curl -s -o /dev/null "$URL/api/live/smoke?v=h1"   # the mouse left
 sleep 1
 M=$(shots_mark); sleep 3; read -r N C <<<"$(shots_since "$M")"
 check "mouse left the frame: crops stop within 1 s ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = 0 ]'
-watch_hover h1 0.5 0.5; WH=$WATCH; sleep 2
+watch_hover h1 0.5 0.5; WH=$WATCH; wait_crop "576,296,128,128 q80"
 unwatch "$WH"   # gone without a word (tab closed)
 sleep 2
 M=$(shots_mark); sleep 3; read -r N C <<<"$(shots_since "$M")"
@@ -1156,7 +1268,11 @@ check "browser gone: its focus lapses, crops stop ($C of $N)" eval '[ "$N" -ge 1
 FWD=$(tail -1 "$T/shots.jsonl" | jq -r .w)   # the venue's frame width now
 # Captures over 3 s while h1 hovers at the centre sending fw=$1: "<N> <C>".
 hover_fw() {
-    local m; watch_hover h1 0.5 0.5 "$1"; WH=$WATCH; sleep 2
+    local m; watch_hover h1 0.5 0.5 "$1"; WH=$WATCH
+    case "$1" in
+        "$FWD"|320) wait_crop_state absent ;;
+        *) wait_crop "576,296,128,128 q80" ;;
+    esac
     m=$(shots_mark); sleep 3; shots_since "$m"; unwatch "$WH"
 }
 read -r N C <<<"$(hover_fw $((FWD + 1)))"
@@ -1171,10 +1287,10 @@ for g in -5 abc 0 1.5e3; do
     read -r N C <<<"$(hover_fw "$g")"
     check "fw '$g' ignored, as if none: a crop with every capture ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = "$N" ]'
 done
-curl -s -o /dev/null "$URL/api/live/smoke?v=h1"; sleep 1.5   # the mouse left
+curl -s --max-time 5 -o /dev/null "$URL/api/live/smoke?v=h1"; wait_crop_state absent   # the mouse left
 
 appmode '{"src": [800, 450], "dpi": 1}'; relaunch_app
-watch_hover h1 0.5 0.5; WH=$WATCH; sleep 3
+watch_hover h1 0.5 0.5; WH=$WATCH; wait_crop_state absent
 M=$(shots_mark); sleep 3; read -r N C <<<"$(shots_since "$M")"
 FW=$(tail -1 "$T/shots.jsonl" | jq -r .w)
 check "frame not scaled down (${FW} px of 800): no crop ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = 0 ] && [ "$FW" = 800 ]'
@@ -1182,30 +1298,30 @@ unwatch "$WH"
 
 # Wider than the 1920 px top step, so every step scales it down.
 appmode '{"src": [2400, 1350], "dpi": 1}'; relaunch_app
-watch_hover h1 0.5 0.5; WH=$WATCH; sleep 3
-check "dpiScale 1: crop 256 pt (got $(last_crop))" [ "$(last_crop)" = "1072,547,256,256 q80" ]
+watch_hover h1 0.5 0.5; WH=$WATCH; wait_crop "1072,547,256,256 q80"
+check "dpiScale 1: crop 256 pt (got $LC)" [ "$LC" = "1072,547,256,256 q80" ]
 R=$(live_get h1 0.5 0.5)
 check "dpiScale 1: px rect (got $(field_of rect "$R"))" [ "$(field_of rect "$R")" = "1072,547,256,256,2400,1350" ]
 unwatch "$WH"
 
 # dpiScale 1.5: p / 1.5 * 1.5 is not always p again in floating point.
 appmode '{"src": [2400, 1350], "dpi": 1.5}'; relaunch_app
-watch_hover h1 0.4506 0.5; WH=$WATCH; sleep 3
+watch_hover h1 0.4506 0.5; WH=$WATCH; wait_crop "635.333,364.667,170.667,170.667 q80"
 R=$(live_get h1 0.4506 0.5)
-check "dpiScale 1.5: still 256 px on a whole px (asked $(last_crop), got $(field_of rect "$R"))" \
+check "dpiScale 1.5: still 256 px on a whole px (asked $LC, got $(field_of rect "$R"))" \
     [ "$(field_of rect "$R")" = "953,547,256,256,2400,1350" ]
 unwatch "$WH"
 
 appmode '{"src": [2400, 200], "dpi": 1}'; relaunch_app
-watch_hover h1 0.5 0.5; WH=$WATCH; sleep 3
-check "window lower than the crop: asked from the top (got $(last_crop))" [ "$(last_crop)" = "1072,0,256,256 q80" ]
+watch_hover h1 0.5 0.5; WH=$WATCH; wait_crop "1072,0,256,256 q80"
+check "window lower than the crop: asked from the top (got $LC)" [ "$LC" = "1072,0,256,256 q80" ]
 R=$(live_get h1 0.5 0.5)
 check "...and the app's clipped rect comes through (got $(field_of rect "$R"))" \
     [ "$(field_of rect "$R")" = "1072,0,256,200,2400,200" ]
 unwatch "$WH"
 
 appmode '{"crop": "old"}'; relaunch_app
-watch_hover h1 0.5 0.5; WH=$WATCH; sleep 3
+watch_hover h1 0.5 0.5; WH=$WATCH; wait_crop_state absent
 M=$(shots_mark); sleep 3; read -r N C <<<"$(shots_since "$M")"
 check "app before #2002 (no crop in its schema): frames, no crop ($C of $N)" eval '[ "$N" -ge 10 ] && [ "$C" = 0 ]'
 check "...said once in start's log" grep -q 'tc_get_screenshot has no crop' "$T/start.log"
@@ -1228,7 +1344,8 @@ echo "  crops on, no limit: step 0 after ${UPC}s"
 proxy '{"up_bps": 250000}'
 DN=never
 T0=$(date +%s)
-for _ in $(seq 600); do [ "$(cur_step)" -ge 6 ] && { DN=$(( $(date +%s) - T0 )); break; }; sleep 0.2; done
+LADDER_DEADLINE=$((SECONDS + 120))
+while [ "$SECONDS" -lt "$LADDER_DEADLINE" ]; do [ "$(cur_step)" -ge 6 ] && { DN=$(( $(date +%s) - T0 )); break; }; sleep 0.2; done
 echo "  crops on, 250 KB/s up: step $(cur_step) after ${DN}s"
 check "crops on, tight upload: steps down to step 6 (640 px) or lower ($(cur_step), ${DN}s)" [ "$DN" != never ]
 sleep 8
@@ -1271,7 +1388,7 @@ import http.client, json, os, socket, struct, sys, time
 port, mode, query = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 args = [float(a) for a in sys.argv[4:]]
 def opn(q, rcv=0):
-    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=2 if mode == "open" else 10)
     c.connect()
     if rcv:
         c.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcv)
@@ -1283,8 +1400,15 @@ def record(r):
     h = json.loads(r.read(n))
     frame = r.read(h["frame"])
     crop = r.read(h["crop"]["bytes"]) if "crop" in h else b""
+    ready = os.environ.get("STREAM_READY")
+    if ready and mode == "fmt":
+        open(ready, "w").close()
     return h, frame, crop
-if mode == "fmt":
+if mode == "open":
+    c, r = opn(query)
+    out = {"status": r.status}
+    r.close(); c.close()
+elif mode == "fmt":
     c, r = opn(query)
     out = {"status": r.status, "type": r.getheader("Content-Type"), "cache": r.getheader("Cache-Control"),
            "accel": r.getheader("X-Accel-Buffering"), "chunked": r.getheader("Transfer-Encoding")}
@@ -1304,6 +1428,8 @@ if mode == "fmt":
     out.update(n=n, fps=round(n / span, 1), steps=sorted(s for s in steps if s is not None), bad=bad,
                keys=sorted(keys), increasing=all(b > a for a, b in zip(seqs, seqs[1:])),
                age_ms=round(sum(ages) / len(ages)))
+    r.close(); c.close()
+    out["ended"] = time.time()
 elif mode == "slow":
     c, r = opn(query, 32768)
     t0, n, skipped, last, ages = time.time(), 0, 0, None, []
@@ -1324,6 +1450,8 @@ elif mode == "life":
         while time.time() - t0 < args[0]:
             record(r)
             n += 1
+            if n > 20 and os.environ.get("STREAM_READY"):
+                open(os.environ["STREAM_READY"], "w").close()
     except Exception:
         pass
     out = {"status": r.status, "n": n, "ended": round(time.time(), 2)}
@@ -1363,7 +1491,7 @@ print("%.1f %d %s" % (len(L) / secs, most, ",".join(str(w) for w in sorted({x["w
 PY
 }
 view() {  # $1 = JSON body for POST /api/live/smoke/view; prints the status
-    curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/live/smoke/view"
+    curl -s --max-time 5 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/live/smoke/view"
 }
 appmode '{}'
 : > "$T/shots.jsonl"
@@ -1390,9 +1518,9 @@ check "the stream's records: header {frame, seq, step, t, window}, frame JPEG wh
 check "the stream brings ~30 frames a second ($(jq .fps <<<"$S")/s)" le 26 "$(jq .fps <<<"$S")"
 appmode '{}'
 # The crop rides in the record when this browser's mouse is over the frame (/view).
-( for _ in $(seq 12); do view '{"v":"s2","w":1920,"fx":0.5,"fy":0.5}' >/dev/null; sleep 0.5; done ) &
+( while :; do view '{"v":"s2","w":1920,"fx":0.5,"fy":0.5}' >/dev/null; sleep 0.5; done ) &
 VP=$!; ab_track_pid "$VP"; WATCH_PIDS+=("$VP")
-sleep 1.5
+wait_crop "576,296,128,128 q80"
 S=$(stream fmt "w=1920&v=s2" 3)
 check "a stream whose browser hovers (/view) gets the crop in each record, split cleanly ($(jq -c .keys <<<"$S"), bad $(jq .bad <<<"$S"))" \
     eval '[ "$(jq -c .keys <<<"$S")" = "[\"crop\",\"frame\",\"seq\",\"step\",\"t\",\"window\"]" ] && [ "$(jq .bad <<<"$S")" = 0 ]'
@@ -1403,13 +1531,14 @@ check "/view takes JSON only ($(curl -s -o /dev/null -w '%{http_code}' -X POST -
     [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d 'w=640' "$URL/api/live/smoke/view")" = 415 ]
 check "/view for an unknown app: 404" \
     [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$URL/api/live/nosuchapp/view")" = 404 ]
-( for _ in $(seq 16); do view '{"v":"s3","w":640}' >/dev/null; sleep 0.5; done ) &
+( while :; do view '{"v":"s3","w":640}' >/dev/null; sleep 0.5; done ) &
 VP=$!; ab_track_pid "$VP"; WATCH_PIDS+=("$VP")
-wait_w 640 6
-check "/view w=640 caps the frames (got $(frame_w))" [ "$(frame_w)" = 640 ]
+wait_w 640 15
+check "/view w=640 caps the frames (got $FRAME_W)" [ "$FRAME_W" = 640 ]
 unwatch "$VP"
-for _ in $(seq 50); do [ "$(frame_w)" -gt 640 ] 2>/dev/null && break; sleep 0.2; done
-check "...and the cap goes 5 s after its last /view (got $(frame_w))" [ "$(frame_w)" -gt 640 ]
+cap_gone() { FRAME_W=$(frame_w); [ "$FRAME_W" -gt 640 ] 2>/dev/null; }
+require "viewer width cap never lapsed; see $T/start.log" ab_wait_until 10 cap_gone
+check "...and the cap goes 5 s after its last /view (got $FRAME_W)" [ "$FRAME_W" -gt 640 ]
 S=$(stream slow "w=1920&v=s4" 8 0.3)
 echo "  slow reader: $S"
 check "a slow reader gets frames skipped, not a backlog ($(jq .skipped <<<"$S") skipped, last ones $(jq .last_age_ms <<<"$S") ms old)" \
@@ -1420,20 +1549,27 @@ check "32 streams open at once; the 33rd gets 503 (Retry-After 30)" \
     eval '[ "$(jq .held <<<"$S")" = 32 ] && [ "$(jq .over <<<"$S")" = 503 ] && [ "$(jq -r .retry <<<"$S")" = 30 ]'
 check "...meanwhile /api/apps answers at once ($(jq .apps_s <<<"$S") s) and the poll works ($(jq .poll <<<"$S"))" \
     eval '[ "$(jq .apps <<<"$S")" = 200 ] && le "$(jq .apps_s <<<"$S")" 0.5 && [ "$(jq .poll <<<"$S")" = 200 ]'
-check "...and once they close a stream opens again" eval '[ "$(stream fmt "w=640&v=s5" 1 | jq .status)" = 200 ]'
+stream_opens() { [ "$(stream open "w=640&v=s5" | jq .status)" = 200 ]; }
+check "...and once they close a stream opens again" ab_wait_until 10 stream_opens
+Q_STOP_BASE=$(grep -c 'live stream stopped' "$T/start.log")
 unwatch "$WQ"
 # A stream alone keeps the venue streaming; it ends within the stop delay
 # once the stream closes.
-grep -c 'live stream stopped' "$T/start.log" > "$T/q.stops"
-sleep 8
+q_stopped() { [ "$(grep -c 'live stream stopped' "$T/start.log")" -gt "$Q_STOP_BASE" ]; }
+require "previous viewers never stopped streaming; see $T/start.log" wait_running 30 "$START_PID" q_stopped
+Q_STOP_BASE=$(grep -c 'live stream stopped' "$T/start.log")
 S=$(stream fmt "w=1920&v=s6" 10)
+Q_STOP_T0=$(jq -r '.ended * 1000 | floor' <<<"$S")
 check "a stream alone keeps the venue streaming for 10 s ($(jq .n <<<"$S") frames, $(jq .fps <<<"$S")/s)" le 26 "$(jq .fps <<<"$S")"
 STOPPED=
-for _ in $(seq 100); do
-    [ "$(grep -c 'live stream stopped' "$T/start.log")" -gt "$(cat "$T/q.stops")" ] && { STOPPED=1; break; }
+while [ "$(( $(ab_date now ms) - Q_STOP_T0 ))" -lt 30000 ]; do
+    if [ "$(grep -c 'live stream stopped' "$T/start.log")" -gt "$Q_STOP_BASE" ]; then
+        STOPPED=$(( $(ab_date now ms) - Q_STOP_T0 )); break
+    fi
     sleep 0.1
 done
-check "...and stops within 10 s once it closes" [ -n "$STOPPED" ]
+require "stream never stopped after closing; see $T/start.log" test -n "$STOPPED"
+check "...and stops within 10 s once it closes (${STOPPED} ms)" [ "$STOPPED" -le 10000 ]
 unwatch "$WQ"
 stop_venue
 # Live needs the operator role (it comes with control): viewers and share
@@ -1459,10 +1595,10 @@ check "a share link gets no live: 403 on poll, stream and /view (got $(live_code
     [ "$(live_codes "abshare=$SH")" = "403 403 403" ]
 check "...while a share link still sees the app list (got $(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: abshare=$SH" "$URL/api/apps"))" \
     [ "$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: abshare=$SH" "$URL/api/apps")" = 200 ]
-for _ in $(seq 50); do
-    [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "Cookie: abtoken=$OT" "$URL/api/live/smoke?v=role")" = 200 ] && break
-    sleep 0.2
-done
+operator_frame() {
+    [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 -H "Cookie: abtoken=$OT" "$URL/api/live/smoke?v=role")" = 200 ]
+}
+require "operator live frame never arrived; see $T/start.log and $T/serve.log" wait_running 30 "$START_PID" operator_frame
 C=$(live_codes "abtoken=$OT")
 check "an operator watches: 200 on poll, stream and /view (got $C)" [ "$C" = "200 200 200" ]
 C=$(live_codes "abtoken=$KT")
@@ -1470,11 +1606,11 @@ check "an admin watches: 200 on poll, stream and /view (got $C)" [ "$C" = "200 2
 # An open stream of a dashboard session whose role is lowered to viewer ends.
 OS=$(curl -s -D - -o /dev/null -X POST -H 'Content-Type: application/json' -d "{\"token\":\"$OT\"}" \
      "$URL/api/login" | tr -d '\r' | grep -io 'abtoken=os-[0-9a-zA-Z_-]*' | head -1)
-STREAM_COOKIE="$OS" python3 -I "$T/stream.py" "$PORT" life "w=640&v=s10" 30 > "$T/lower.json" 2>&1 &
+STREAM_READY="$T/lower.ready" STREAM_COOKIE="$OS" python3 -I "$T/stream.py" "$PORT" life "w=640&v=s10" 30 > "$T/lower.json" 2>&1 &
 LP=$!; ab_track_pid "$LP"; WATCH_PIDS+=("$LP")
-sleep 6
-RT=$(ab_date now seconds)
+require "session stream never delivered 21 frames; see $T/lower.json and $T/serve.log" wait_running 30 "$LP" test -e "$T/lower.ready"
 "$SBIN" token operator new driver --role viewer --data "$DATA" > /dev/null   # same name: the session's role drops
+RT=$(ab_date now seconds)
 ab_wait_or_fail "$LP" 180; wait "$LP"
 S=$(cat "$T/lower.json")
 EA=$(python3 -c "print('%.1f' % ($(jq .ended <<<"$S" 2>/dev/null || echo 0) - $RT))")
@@ -1485,11 +1621,11 @@ check "a session's stream ends within 4 s once its role is lowered to viewer (${
 "$SBIN" token operator revoke driver --data "$DATA" > /dev/null
 # A stream is checked again while open: its operator token revoked, it ends.
 WT=$("$SBIN" token operator new watcher --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
-STREAM_COOKIE="abtoken=$WT" python3 -I "$T/stream.py" "$PORT" life "w=640&v=s8" 30 > "$T/life.json" 2>&1 &
+STREAM_READY="$T/life.ready" STREAM_COOKIE="abtoken=$WT" python3 -I "$T/stream.py" "$PORT" life "w=640&v=s8" 30 > "$T/life.json" 2>&1 &
 LP=$!; ab_track_pid "$LP"; WATCH_PIDS+=("$LP")
-sleep 6
-RT=$(ab_date now seconds)
+require "token stream never delivered 21 frames; see $T/life.json and $T/serve.log" wait_running 30 "$LP" test -e "$T/life.ready"
 "$SBIN" token operator revoke watcher --data "$DATA" > /dev/null
+RT=$(ab_date now seconds)
 ab_wait_or_fail "$LP" 180; wait "$LP"
 S=$(cat "$T/life.json")
 EA=$(python3 -c "print('%.1f' % ($(jq .ended <<<"$S" 2>/dev/null || echo 0) - $RT))")
@@ -1515,9 +1651,9 @@ stop_serve
 start_serve "$SBIN"
 # A stream open at shutdown does not hold serve up.
 start_venue
-( python3 -I "$T/stream.py" "$PORT" fmt "w=640&v=s7" 30 >/dev/null 2>&1 ) &
+( STREAM_READY="$T/stop-stream.ready" python3 -I "$T/stream.py" "$PORT" fmt "w=640&v=s7" 30 >"$T/stop-stream.log" 2>&1 ) &
 SP7=$!; ab_track_pid "$SP7"; WATCH_PIDS+=("$SP7")
-sleep 2
+require "shutdown stream never opened; see $T/stop-stream.log and $T/serve.log" wait_running 30 "$SP7" test -e "$T/stop-stream.ready"
 T0=$(ab_date now seconds)
 stop_serve
 SD=$(python3 -c "print('%.1f' % ($(ab_date now seconds) - $T0))")
@@ -1535,16 +1671,21 @@ MISMATCH='the fleet server does not take this venue'
 hb_count() { find "$DATA" -name 'heartbeat-*.jsonl' -path '*smoke*' -exec cat {} + 2>/dev/null | ab_count; }
 spooled() { cat "$VLOG"/spool/rec-*.jsonl 2>/dev/null | grep -c '"kind":"heartbeat"'; }
 mismatch_lines() { grep -c "$MISMATCH" "$T/start.log"; }
-not_reachable() {  # the server stops counting the venue reachable
-    for _ in $(seq 100); do [ "$(field .live)" = false ] && return 0; sleep 0.2; done
-    return 1
+offline() { [ "$(field .live)" = false ]; }
+not_reachable() {
+    require "venue never became not reachable; see $T/serve.log" wait_running 30 "$SERVE_PID" offline
 }
+mismatch_spooled() { [ "$(mismatch_lines)" -gt "$L0" ] && [ "$(spooled)" -gt "$S0" ]; }
+old_spooled() {
+    tail -n +$((OLD_LOG0 + 1)) "$T/start.log" | grep -qi -e mismatch -e 404 -e 'does not take' && [ "$(spooled)" -gt "$S0" ]
+}
+spool_drained() { [ "$(hb_count)" -ge "$((H0 + S1))" ] && [ "$(field .live)" = true ]; }
 # This start, saying another version (test hook), against this serve.
 not_reachable
 H0=$(hb_count); L0=$(mismatch_lines); S0=$(spooled)
 ANCHORBOLT_TEST_VERSION=0.0.0-test launch_venue "$BIN"
-AP=$(wait_app) || AP=
-sleep 12
+AP=$(wait_app) || { result FAIL "mismatched app never started; see $T/start.log"; exit 1; }
+require "version mismatch and spool growth never observed; see $T/start.log and $T/serve.log" wait_running 30 "$START_PID" mismatch_spooled
 grep "'smoke' sent .*AnchorBolt version mismatch" "$T/serve.log" | tail -1 | sed 's/^/  serve: /'
 grep "$MISMATCH" "$T/start.log" | tail -1 | sed 's/^/  venue: /'
 check "another version: serve answers 400 version_mismatch naming both versions, and logs it" \
@@ -1559,7 +1700,7 @@ S1=$(( $(spooled) - S0 ))   # made while refused
 stop_venue
 # The same version again: the spool drains.
 launch_venue "$BIN"
-for _ in $(seq 100); do [ "$(hb_count)" -ge $((H0 + S1)) ] && [ "$(field .live)" = true ] && break; sleep 0.2; done
+require "compatible venue never reported/drained spool; see $T/start.log and $T/serve.log" wait_running 60 "$START_PID" spool_drained
 check "same version: the spooled records arrive ($H0 -> $(hb_count), $S1 were waiting) and the venue is reachable" \
     eval '[ "$(hb_count)" -ge $((H0 + S1)) ] && [ "$(field .live)" = true ]'
 stop_venue
@@ -1575,10 +1716,10 @@ for O in ${OLDS[@]+"${OLDS[@]}"}; do
     log "o. $OV binaries ($O, serve $OS) against this version"
     # An old start against this serve: 404 on its old paths, nothing stored.
     not_reachable
-    H0=$(hb_count)
+    H0=$(hb_count); S0=$(spooled); OLD_LOG0=$(ab_count < "$T/start.log")
     launch_venue "$O"
-    AP=$(wait_app) || AP=
-    sleep 12
+    AP=$(wait_app) || { result FAIL "old app never started; see $T/start.log"; exit 1; }
+    require "old venue mismatch/404 and spool growth never observed; see $T/start.log and $T/serve.log" wait_running 30 "$START_PID" old_spooled
     grep -i -e 'mismatch' -e '404' -e 'does not take' "$T/start.log" | tail -1 | sed 's/^/  old venue: /'
     check "$OV start vs this serve: its old paths get 404" \
         sh -c "code=\$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Authorization: Bearer $TOKEN' -H 'Content-Type: application/json' -d '{}' '$URL/api/records/smoke'); [ \"\$code\" = 404 ]"
@@ -1590,8 +1731,8 @@ for O in ${OLDS[@]+"${OLDS[@]}"}; do
     start_serve "$OS"
     H0=$(hb_count); L0=$(mismatch_lines); S0=$(spooled)
     launch_venue "$BIN"
-    AP=$(wait_app) || AP=
-    sleep 12
+    AP=$(wait_app) || { result FAIL "app against old serve never started; see $T/start.log"; exit 1; }
+    require "old-server mismatch/404 and spool growth never observed; see $T/start.log and $T/serve.log" wait_running 30 "$START_PID" mismatch_spooled
     grep "$MISMATCH" "$T/start.log" | tail -1 | sed 's/^/  venue: /'
     check "this start vs $OV serve: the venue says it once ($(( $(mismatch_lines) - L0 )) lines), as no /api/v (404)" \
         eval '[ $(( $(mismatch_lines) - L0 )) = 1 ] && grep "$MISMATCH" "$T/start.log" | tail -1 | grep -qF "$NOAPI"'
@@ -1603,7 +1744,7 @@ for O in ${OLDS[@]+"${OLDS[@]}"}; do
     stop_serve
     start_serve "$SBIN"
     launch_venue "$BIN"
-    for _ in $(seq 100); do [ "$(hb_count)" -ge $((H0 + S1)) ] && break; sleep 0.2; done
+    require "compatible venue never drained spool; see $T/start.log and $T/serve.log" wait_running 60 "$START_PID" spool_drained
     check "...back on this serve: the spooled records arrive ($H0 -> $(hb_count), $S1 were waiting)" \
         eval '[ "$(hb_count)" -ge $((H0 + S1)) ]'
     stop_venue

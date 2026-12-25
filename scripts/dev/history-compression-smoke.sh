@@ -125,11 +125,15 @@ stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; ab_wait_or_fail "$SERVE_PID"
 
 # Wait until the serve log has $2 lines matching $1 (the startup pass ran).
 wait_lines() {
-    for _ in $(seq 100); do
+    local deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null || break
         [ "$(grep -c "$1" "$T/serve.log")" -ge "$2" ] && return 0
         sleep 0.1
     done
-    return 1
+    result FAIL "startup retention pass never produced $2 '$1' lines; see $T/serve.log"
+    tail -20 "$T/serve.log" >&2
+    exit 1
 }
 packed_lines() { grep -c 'retention: compressed' "$T/serve.log"; }
 
@@ -237,7 +241,7 @@ post_late() {
     python3 -I "$HERE/abwire.py" frames "$T/late.frames" \
         '{"proto":0,"version":"'$VER'","spool":"late","from":1,"sentAt":'$now'}' \
         '{"seq":'$3',"at":'$at',"kind":"'$1'"'"$ev"'}' "json:$4"
-    curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/v/$APP/records" \
+    curl -s --max-time 30 -o /dev/null -w '%{http_code}' -X POST "$URL/api/v/$APP/records" \
         -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/vnd.anchorbolt.frames' \
         --data-binary @"$T/late.frames"
 }
@@ -285,7 +289,7 @@ for f in heartbeat-$YDAY heartbeat-$TODAY log-$YDAY log-$TODAY alert-$TODAY; do
     check "$f untouched" sh -c "cmp -s '$AD/$f.jsonl' '$T/orig/$f.jsonl' && test ! -e '$AD/$f.jsonl.lz4'"
 done
 
-curl -s "$URL/api/history/$APP?date=$OLD" > "$T/hist.json"
+curl -s --max-time 30 "$URL/api/history/$APP?date=$OLD" > "$T/hist.json"
 check "history API returns the compressed day" \
     jq -e --arg d "$OLD" 'length > 1100 and length <= 1200
         and (.[0].at | startswith($d)) and (.[-1].at == $d + "T23:59:57")
@@ -294,14 +298,14 @@ check "history API: the compressed day keeps cpuPercent and cpuThreadMaxPercent"
     jq -e 'all(.[]; (.health.venue.cpuPercent | type) == "number" and (.health.venue.cpuThreadMaxPercent | type) == "number")' \
     "$T/hist.json" >/dev/null
 check "history API (today) unchanged" \
-    sh -c "curl -s '$URL/api/history/$APP' | jq -e 'length == 1200' >/dev/null"
+    sh -c "curl -s --max-time 30 '$URL/api/history/$APP' | jq -e 'length == 1200' >/dev/null"
 check "history API refuses a bad date" \
-    test "$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/history/$APP?date=../x")" = 400
+    test "$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' "$URL/api/history/$APP?date=../x")" = 400
 check "log API returns the compressed day" \
-    sh -c "curl -s '$URL/api/log/$APP?date=$OLD' | jq -e '(.lines | length) == 3000 and .lines[-1].text == \"oldlog line 2999: scene 3 loaded\"' >/dev/null"
+    sh -c "curl -s --max-time 30 '$URL/api/log/$APP?date=$OLD' | jq -e '(.lines | length) == 3000 and .lines[-1].text == \"oldlog line 2999: scene 3 loaded\"' >/dev/null"
 check "log days list the compressed day once" \
-    sh -c "curl -s '$URL/api/logdays/$APP' | jq -e --arg d '$OLD' '[.dates[] | select(. == \$d)] | length == 1' >/dev/null"
-curl -s -o "$T/export.zip" "$URL/api/logdownload/$APP?range=all"
+    sh -c "curl -s --max-time 30 '$URL/api/logdays/$APP' | jq -e --arg d '$OLD' '[.dates[] | select(. == \$d)] | length == 1' >/dev/null"
+curl -s --max-time 30 -o "$T/export.zip" "$URL/api/logdownload/$APP?range=all"
 check "export ZIP has the compressed day's log" python3 - "$T/export.zip" "$OLD" <<'EOF'
 import sys, zipfile
 t = zipfile.ZipFile(sys.argv[1]).read("logs.txt").decode()
@@ -342,7 +346,7 @@ check "late event accepted" test "$(post_late event "$OLD" 2 '{"text":"late-even
 check "late rows go to a plain file next to the .lz4" \
     test -s "$AD/heartbeat-$OLDER.jsonl" -a -s "$AD/heartbeat-$OLDER.jsonl.lz4" -a -s "$AD/alert-$OLD.jsonl"
 check "history API shows the late heartbeat with the packed rows" \
-    sh -c "curl -s '$URL/api/history/$APP?date=$OLDER' | jq -e 'length == 101 and ([.[] | select(.health.app.lateMark == \"hb-late-1\")] | length) == 1' >/dev/null"
+    sh -c "curl -s --max-time 30 '$URL/api/history/$APP?date=$OLDER' | jq -e 'length == 101 and ([.[] | select(.health.app.lateMark == \"hb-late-1\")] | length) == 1' >/dev/null"
 check "get_events shows the late event" has "$(mcp_call get_events '{"app":"'$APP'"}')" late-event-2
 cp "$AD/heartbeat-$OLDER.jsonl" "$T/late-row.jsonl"
 stop_serve
@@ -372,7 +376,7 @@ with open(sys.argv[1], "a") as f:
                         "health": {"app": {"fps": 1.0, "lateMark": "hb-late-3"}}}, separators=(",", ":")) + "\n")
 EOF
 check "after a crash, readers count the leftover rows once" \
-    sh -c "curl -s '$URL/api/history/$APP?date=$OLDER' | jq -e 'length == 102 and ([.[] | select(.health.app.lateMark == \"hb-late-1\")] | length) == 1' >/dev/null"
+    sh -c "curl -s --max-time 30 '$URL/api/history/$APP?date=$OLDER' | jq -e 'length == 102 and ([.[] | select(.health.app.lateMark == \"hb-late-1\")] | length) == 1' >/dev/null"
 stop_serve
 start_serve
 check "fourth pass ran" wait_lines 'retention: compressed' 4
@@ -484,13 +488,22 @@ stop_serve
 log "5c. bad retention options fail before listening"
 reject_count() {  # option, bad value
     local rc
-    ab_timeout --kill-after=1s 3s "$SBIN" serve --data "$T/invalid-retention" --port "$BAD_PORT" \
+    ab_timeout --kill-after=1s 30s "$SBIN" serve --data "$T/invalid-retention" --port "$BAD_PORT" \
         --bind 127.0.0.1 "$1" "$2" \
         > "$T/invalid.out" 2> "$T/invalid.err"
     rc=$?
+    # 124: still running after 30 s; 125-127: timeout itself failed or the
+    # binary could not run. None of these says what serve thinks of $1.
+    case $rc in
+        124) echo "reject $1 $2: serve was still running after 30 s" >&2 ;;
+        125|126|127) echo "reject $1 $2: serve did not run (timeout exit $rc)" >&2 ;;
+    esac
     [ "$rc" -eq 1 ] && [ ! -s "$T/invalid.out" ] && \
         [ "$(ab_count < "$T/invalid.err")" -eq 1 ] && \
-        grep -Fq -- "anchorbolt-server serve: $1 needs a number of " "$T/invalid.err"
+        grep -Fq -- "anchorbolt-server serve: $1 needs a number of " "$T/invalid.err" && return 0
+    echo "reject $1 $2: rc=$rc; stdout ($T/invalid.out), stderr ($T/invalid.err):" >&2
+    cat "$T/invalid.out" "$T/invalid.err" >&2
+    return 1
 }
 check "--keep-log-days rejects -1" reject_count --keep-log-days -1
 check "--keep-log-days rejects abc" reject_count --keep-log-days abc

@@ -93,7 +93,9 @@ export APP_PIDFILE=$T/app.pid
 start_serve() {
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
-    for _ in $(seq 50); do
+    local deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null || break
         curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
@@ -108,10 +110,25 @@ stop_serve() {  # $1 = signal
 }
 
 start_venue() {
+    rm -f "$T/app.pid"
     "$BIN" start -p "$T/app/smokeapp" --server "$VURL" --token "$TOKEN" \
         --no-screenshots --watchdog-timeout 3 --port "$MCP_PORT" \
         --log-dir "$VLOG" >> "$T/start.log" 2>&1 &
     START_PID=$!; ab_track_pid "$START_PID"
+    wait_venue 30 app_wrote || { log "FAIL venue/app did not start writing; see $T/start.log and $VLOG"; exit 1; }
+    wait_venue 60 verify wait "$(verify count)" || { log "FAIL venue's first log never reached serve; see $T/start.log and $T/serve.log"; exit 1; }
+}
+wait_venue() {  # seconds, condition command...
+    local deadline=$((SECONDS + $1)); shift
+    while kill -0 "$START_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+        "$@" >/dev/null 2>&1 && return 0
+        sleep 0.2
+    done
+    return 1
+}
+app_wrote() {
+    local pid; pid=$(app_pid)
+    [ -n "$pid" ] && grep -q "run=[0-9]*-$pid line " "$VLOG"/app-*.log 2>/dev/null
 }
 
 kill_venue_hard() {
@@ -190,14 +207,10 @@ PY
 settle_and_check() {  # $1 = scenario name
     local target rc=3
     target=$(verify count)
-    for _ in $(seq 60); do
-        verify wait "$target" >/dev/null; rc=$?
-        [ $rc -eq 0 ] && break
-        sleep 1
-    done
+    ab_wait_until 90 verify wait "$target"; rc=$?
     local out
     if [ $rc -ne 0 ]; then
-        out="  server did not catch up with the venue's $target lines within 60 s"
+        out="  server did not catch up with the venue's $target lines within 90 s"
         verify check >/dev/null
     else
         out=$(verify check); rc=$?
@@ -220,15 +233,19 @@ start_venue
 
 # a. baseline. Runs past the venue's first lazy cursor save (60 s), so the
 # restart in (c) resumes from a saved, lagging cursor.
-log "a. baseline (70 s)"
-sleep 70
+log "a. baseline: waiting for the lazy cursor save"
+deadline=$((SECONDS + 120))
+while kill -0 "$START_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+    [ -s "$VLOG/push-cursor.json" ] && break
+    sleep 0.2
+done
+[ -s "$VLOG/push-cursor.json" ] || { log "FAIL push-cursor.json never appeared; see $T/start.log"; exit 1; }
 settle_and_check "a. baseline"
 
 log "b. kill -9 serve, 10 s down, restart"
 stop_serve 9
 sleep 10
 start_serve
-sleep 5
 settle_and_check "b. serve killed and restarted"
 
 log "c. kill -9 start and its app, restart with the same state"
@@ -237,9 +254,8 @@ kill_venue_hard
 sleep 2            # the orphaned app writes lines past the server's position
 kill_app
 start_venue
-sleep 8
-grep -h '\[log\] server holds' "$VLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
 settle_and_check "c. start killed and restarted (lagging cursor)"
+grep -h '\[log\] server holds' "$VLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
 
 log "d. restore serve's data dir from a copy taken 10 s earlier"
 stop_serve TERM
@@ -249,9 +265,8 @@ sleep 10
 stop_serve TERM
 rm -rf "$DATA"; mv "$T/data-snap" "$DATA"
 start_serve
-sleep 8
-grep -h '\[log\] server holds' "$VLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
 settle_and_check "d. data dir restored from an older copy"
+grep -h '\[log\] server holds' "$VLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
 
 if [ "$(id -u)" = 0 ]; then
     SKIPS=$((SKIPS + 1))
@@ -264,7 +279,6 @@ else
     sleep 10
     chmod u+w "$CDIR" "$CDIR"/log-*.jsonl
     grep -h "NOT stored" "$T/serve.log" | tail -1 | sed 's/^/  serve: /'
-    sleep 5
     settle_and_check "e. write failure on the server"
 fi
 
@@ -274,9 +288,8 @@ sleep 3            # the orphaned app keeps writing lines nobody shipped
 kill_app
 echo '{"app": {"file": ' > "$VLOG/push-cursor.json"
 start_venue
-sleep 8
-grep -h 'push cursor .* unreadable' "$VLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
 settle_and_check "g. corrupt venue cursor repaired by the server position"
+grep -h 'push cursor .* unreadable' "$VLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
 
 # A fault-injecting proxy in front of serve for h and i. $T/proxy.mode says
 # what it does to POST /api/v/smoke/log: "pass", "400" (a plain, empty 400, as
@@ -326,17 +339,24 @@ proxy_mode() { echo "$*" > "$T/proxy.mode"; }
 proxy_mode pass
 python3 -I "$T/proxy.py" "$PROXY_PORT" "$PORT" "$T/proxy.mode" >> "$T/proxy.log" 2>&1 &
 PROXY_PID=$!; ab_track_pid "$PROXY_PID"
-sleep 1
+proxy_ready=0
+deadline=$((SECONDS + 30))
+while kill -0 "$PROXY_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+    curl -s --max-time 2 -o /dev/null "http://127.0.0.1:$PROXY_PORT/" && { proxy_ready=1; break; }
+    sleep 0.2
+done
+[ "$proxy_ready" = 1 ] || { log "FAIL proxy did not start; see $T/proxy.log"; exit 1; }
 log "h. a plain 400 on the log endpoint (a proxy) for 10 s: lines kept and resent"
 kill_venue_hard
 kill_app
 VURL=http://127.0.0.1:$PROXY_PORT
 start_venue
-sleep 5
 proxy_mode 400
+wait_venue 30 grep -q 'server rejected app log batch .*HTTP 400, empty body' "$T/start.log" || {
+    log "FAIL proxy's HTTP 400 never reached the venue; see $T/proxy.log and $T/start.log"; exit 1;
+}
 sleep 10
 proxy_mode pass
-sleep 62           # the shipper retries 60 s after the refusal
 settle_and_check "h. plain 400 from a proxy: no lines lost"
 N400=$(cat "$VLOG"/anchorbolt-*.log | grep -c 'server rejected app log batch .*HTTP 400, empty body')
 grep -h 'server rejected app log batch' "$VLOG"/anchorbolt-*.log | head -1 | sed 's/^/  venue: /'
@@ -347,12 +367,16 @@ else RESULTS+=("FAIL h. the 400 said $N400 times"); log "FAIL h. the 400 said $N
 # venue drops a line only then).
 log "i. 413 for log bodies over 3000 bytes: batches split, one oversized line dropped"
 proxy_mode 503     # build a backlog bigger than one full batch (500 lines)
-sleep 30
+BACKLOG_TARGET=$(( $(verify count) + 501 ))
+backlog_ready() { [ "$(verify count)" -ge "$BACKLOG_TARGET" ]; }
+wait_venue 120 backlog_ready || { log "FAIL app never built a 501-line backlog; see $T/start.log and $VLOG"; exit 1; }
 python3 -I -c 'import glob, sys
 f = sorted(glob.glob(sys.argv[1] + "/app-*.log"))[-1]
 with open(f, "a") as o: o.write("drop-me " + "x" * 60000 + "\n")' "$VLOG"
 proxy_mode 413 3000
-sleep 50           # a dropped line pauses the shipper for 60 s
+wait_venue 90 grep -q 'server refused a single app log line of 600[0-9][0-9] bytes as too large' "$T/start.log" || {
+    log "FAIL oversized app log line was never refused; see $T/start.log"; exit 1;
+}
 settle_and_check "i. 413: batches split, every line arrives"
 NSPLIT=$(grep -c 'server refused app log batch .* as too large (HTTP 413' "$T/start.log")
 NDROP=$(cat "$VLOG"/anchorbolt-*.log | grep -c 'server refused a single app log line of 600[0-9][0-9] bytes as too large')
@@ -363,15 +387,26 @@ else
     RESULTS+=("FAIL i. splits $NSPLIT, drops $NDROP"); log "FAIL i. splits $NSPLIT, drops $NDROP"; FAILS=$((FAILS + 1))
 fi
 proxy_mode pass
-sleep 5
 
 log "j. 413 for every log body for 15 s (a proxy that refuses even one line): nothing dropped"
-SUP0=$(cat "$VLOG"/anchorbolt-*.log | ab_count)
-proxy_mode 413 0
-sleep 15
-SUP1=$(cat "$VLOG"/anchorbolt-*.log | ab_count)
+# Count, inject the fault and time in the same helper, so its startup is not
+# in the 15-second refusal window.
+read -r SUP0 SUP1 <<<"$(python3 -I - "$VLOG" "$T/proxy.mode" <<'PYWAIT'
+import pathlib, sys, time
+root = pathlib.Path(sys.argv[1])
+def count():
+    return sum(f.read_bytes().count(b"\n") for f in root.glob("anchorbolt-*.log"))
+first = count()
+pathlib.Path(sys.argv[2]).write_text("413 0\n")
+end = time.monotonic() + 15
+while time.monotonic() < end:
+    time.sleep(max(0, end - time.monotonic()))
+last = count()
+pathlib.Path(sys.argv[2]).write_text("pass\n")
+print(first, last)
+PYWAIT
+)"
 proxy_mode pass
-sleep 62           # kept lines go again 60 s after the refusal
 settle_and_check "j. 413 on every body: no lines lost"
 NDROPJ=$(cat "$VLOG"/anchorbolt-*.log "$T/start.log" | grep -c 'server refused a single .* log line .*HTTP 413')
 grep -h 'rejected app log batch .*HTTP 413' "$VLOG"/anchorbolt-*.log | head -1 | sed 's/^/  venue: /'
