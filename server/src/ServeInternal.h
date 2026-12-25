@@ -714,7 +714,7 @@ struct AgentChannel {
 
 extern AgentChannel g_agents;
 
-// Defined in Serve.cpp, used by the routes.
+// Used by the routes; defined in Serve.cpp and its parts.
 void markWatched(const string& id);
 shared_ptr<LogIngest> logIngestFor(const string& id);
 fs::path appContentDir(const fs::path& dataDir, const string& id);
@@ -762,4 +762,33 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                  const ServeOptions& opt, const fs::path& dataDir,
                  shared_ptr<oidc::Client> oidcClient = {});
 
+
+// Defined in Serve.cpp.
+void serveNotify(const fs::path& dataDir, const string& app,
+                 const string& event, const string& msg);
+
+// Defined in ServeStorage.cpp.
+bool newLayout(const fs::path& dataDir);
+fs::path approvalsPath(const fs::path& dataDir);
+fs::path decisionsDir(const fs::path& dataDir);
+shared_ptr<RecIngest> recIngestFor(const string& id);
+string spoolTag(const string& spool);
+void loadRecPos(const fs::path& appDir, const string& id, RecIngest& ing);
+bool saveRecPos(const fs::path& appDir, RecIngest& ing, PosSync sync);
+string withUtcOffset(const string& stamp);
+void migrateDataDir(const fs::path& dataDir);
+
+// Defined in ServeRecordIngest.cpp.
+int64_t messageSteadyMs(chrono::steady_clock::time_point now);
+pair<string, string> takeLateSummary(AppState& st, chrono::steady_clock::time_point now);
+
+// Defined in ServeRegistry.cpp.
+fs::path appsRegistryPath(const fs::path& dataDir);
+void loadAppRegistry(const fs::path& dataDir, int offlineAfterSec);
+void loadKnownAgents(const fs::path& dataDir);
+
+// Defined in ServeRetention.cpp.
+bool retentionDaysDiffer(const limits::Retention& r);
+string retentionDaysText(const limits::Retention& r);
+void pruneData(const fs::path& dataDir, const limits::Retention& retention);
 } // namespace serveimpl
