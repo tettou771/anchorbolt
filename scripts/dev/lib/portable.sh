@@ -259,14 +259,18 @@ PY
 }
 
 ab_timeout() (  # Allow at most ten seconds after TERM, including stubborn descendants.
+    # The caller's own --kill-after/-k wins; some timeout implementations
+    # (uutils coreutils) refuse the option twice.
+    k="-k 10"
+    case ${1:-} in --kill-after=*|-k|--kill-after) k= ;; esac
     if command -v timeout >/dev/null 2>&1; then
-        timeout -k 10 "$@"
+        timeout $k "$@"
         rc=$?
         # GNU timeout itself can be killed with the group during escalation.
         [ "$rc" = 137 ] && rc=124
         exit "$rc"
     elif command -v gtimeout >/dev/null 2>&1; then
-        gtimeout -k 10 "$@"
+        gtimeout $k "$@"
         rc=$?
         [ "$rc" = 137 ] && rc=124
         exit "$rc"
