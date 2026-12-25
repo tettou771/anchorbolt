@@ -720,7 +720,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (op->name == "share") { res.status = 403; res.set_content("forbidden", "text/plain"); return; }
         string code;
         Stored how;
-        try { code = token::mintCode(d, "login", op->name, 600, &how, credential); }
+        try { code = token::mintOwnLoginCode(d, op->name, 600, credential, &how); }
         catch (const osrandom::Unavailable&) {
             res.status = 500;
             res.set_content("random source unavailable", "text/plain");
@@ -1206,9 +1206,11 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     auto operatorStored = [](httplib::Response& res, Stored how) {
         if (how == Stored::Ok) return true;
         res.status = how == Stored::NotFound ? 404 : how == Stored::Busy ? 503 : 500;
+        string problem = token::lastRegistryProblem();
         res.set_content(how == Stored::NotFound ? "no such operator"
                         : how == Stored::Busy   ? "nothing was changed: the registry is busy, try again"
-                                                : "nothing was changed: could not write the operator registry", "text/plain");
+                        : problem.empty()       ? "could not write the operator registry"
+                                                : problem, "text/plain");
         return false;
     };
 
@@ -1226,8 +1228,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (name.empty()) { res.status = 400; res.set_content("name required", "text/plain"); return; }
         size_t clients = oauth::grantsOf(dataDir.string(), name);   // replaced with the operator
         Stored how = Stored::Ok;
-        string tok;
-        try { tok = token::mintOperator(dataDir.string(), name, role, parseScope(body.value("scope", Json())), &how); }
+        string tok, session;
+        try { tok = token::mintOperator(dataDir.string(), name, role, parseScope(body.value("scope", Json())),
+                                        &how, httpauth::cookieValue(req, g_cookieNames.session), &session); }
         catch (const osrandom::Unavailable&) {
             res.status = 500;
             res.set_content("random source unavailable", "text/plain");
@@ -1236,7 +1239,13 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (how == Stored::NotFound) { res.status = 400; res.set_content("invalid role (viewer|operator|admin)", "text/plain"); return; }
         if (!operatorStored(res, how)) return;
         // The plaintext token is returned ONCE — the UI shows it and nowhere else.
-        res.set_content(dumpSafeS(Json({{"name", name}, {"token", tok}, {"disconnected", clients}})), "application/json");
+        Json reply = {{"name", name}, {"token", tok}, {"disconnected", clients}};
+        if (!session.empty()) {
+            res.set_header("Set-Cookie", g_cookieNames.session + "=" + session + cookieFlags(req) + "; Max-Age=2592000");
+            expirePlainCookies(req, res, dataDir);
+            reply["signedIn"] = true;
+        }
+        res.set_content(dumpSafeS(reply), "application/json");
     });
 
     // Share links: a viewer-scoped token delivered as a URL (?share=...). Admin
@@ -1323,7 +1332,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!validAppId(app)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
         string code;
         Stored how;
-        try { code = token::mintCode(dataDir.string(), "pair", app, 600, &how); }
+        try { code = token::mintPairCode(dataDir.string(), app, 600, &how); }
         catch (const osrandom::Unavailable&) {
             res.status = 500;
             res.set_content("random source unavailable", "text/plain");
@@ -1353,7 +1362,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (admin.empty()) {
             res.status = 401; res.set_content("unauthorized", "text/plain"); return;
         }
-        try { code = token::mintCode(dataDir.string(), "login", name, 600, &how, "", admin, &denied); }
+        try { code = token::mintLoginCodeAsAdmin(dataDir.string(), name, 600, admin, &how, &denied); }
         catch (const osrandom::Unavailable&) {
             res.status = 500;
             res.set_content("random source unavailable", "text/plain");

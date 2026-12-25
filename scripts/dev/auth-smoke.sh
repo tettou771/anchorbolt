@@ -5,6 +5,7 @@
 #   b. every Dashboard route in auth-selftest --routes rejects an anonymous
 #      request (the route list is never copied into this script)
 #   c. no public URL: plain names, with Secure only for forwarded https
+#   d. own-name replacement and open-mode bootstrap keep the browser signed in
 #
 #   scripts/dev/auth-smoke.sh [path to anchorbolt-server binary]
 #
@@ -90,6 +91,7 @@ serve() {
 # cookies are sent explicitly, including Secure cookies over loopback HTTP.
 req() { CODE=$(curl -s --max-time 5 -o "$T/body" -D "$T/head" -w '%{http_code}' "$@"); }
 is() { [ "$1" = "$2" ]; }
+body_is() { jq -e "$1" "$T/body" >/dev/null 2>&1; }
 cookie() {  # $1 = exact name, $2 = value / secure / plain / expired
     python3 -I - "$T/head" "$1" "$2" <<'PY'
 import sys
@@ -223,5 +225,38 @@ apps -H "Cookie: abtoken=$SESSION"
 check "plain session works with the current name" is "$CODE" 200
 apps -H "Cookie: __Host-abtoken=$SESSION"
 check "__Host- name cannot authenticate without public URL" is "$CODE" 401
+
+log "C: re-create the signed-in admin"
+login -c "$T/admin.jar"
+login -c "$T/other.jar"
+req -b "$T/admin.jar" -c "$T/admin.jar" -H 'Content-Type: application/json' \
+    -d '{"name":"smoke","role":"admin"}' "$URL/api/admin/operator/new"
+check "re-create own operator returns 200" is "$CODE" 200
+check "re-create returns a token and signedIn" body_is '.signedIn == true and (.token | startswith("op-"))'
+NEW_OP=$(jq -r '.token // ""' "$T/body" 2>/dev/null)
+check "re-create sets a session cookie" cookie abtoken plain
+req -b "$T/admin.jar" "$URL/api/me"
+check "requesting admin stays signed in" is "$CODE" 200
+check "requesting admin keeps its name and role" body_is '.name == "smoke" and .role == "admin"'
+req -b "$T/other.jar" "$URL/api/me"
+check "other session of the same admin ended" is "$CODE" 401
+req -H 'Content-Type: application/json' -d "$LOGIN_BODY" "$URL/api/login"
+check "old operator token no longer logs in" is "$CODE" 401
+LOGIN_BODY=$(jq -nc --arg token "$NEW_OP" '{token:$token}')
+login -c "$T/new.jar"
+stop_serve
+
+log "D: first operator in open mode"
+DATA=$T/open-data
+serve
+req -c "$T/bootstrap.jar" -H 'Content-Type: application/json' \
+    -d '{"name":"first","role":"admin"}' "$URL/api/admin/operator/new"
+check "open mode creates the first operator" is "$CODE" 200
+check "first operator gets a session cookie" cookie abtoken plain
+check "bootstrap reply says signed in" body_is '.signedIn == true and (.token | startswith("op-"))'
+req -b "$T/bootstrap.jar" "$URL/api/me"
+check "first operator is signed in" is "$CODE" 200
+check "first operator has the chosen name and role" body_is '.name == "first" and .role == "admin"'
+stop_serve
 
 finish

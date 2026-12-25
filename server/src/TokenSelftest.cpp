@@ -1,6 +1,7 @@
 #include "Token.h"
 #include "Sha.h"
 #include "common/JsonSafe.h"
+#include "common/FileUtil.h"
 #include "common/Secret.h"
 
 #include <atomic>
@@ -11,6 +12,7 @@
 #include <iostream>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <thread>
 
 using namespace std;
@@ -47,6 +49,24 @@ struct TempDir {
         return string(istreambuf_iterator<char>(in), istreambuf_iterator<char>());
     }
     void write(const string& name, const string& text) const { ofstream(file(name)) << text; }
+};
+
+// Fail one atomic write without relying on directory permissions (also under root).
+struct FailWrite {
+    int calls = 0;
+    explicit FailWrite(int nth) {
+        fileutil::detail::tempNameForTest = [this, nth]() -> uint32_t {
+            if (++calls == nth) throw runtime_error("test write failure");
+            return (uint32_t)calls;
+        };
+    }
+    ~FailWrite() { fileutil::detail::tempNameForTest = {}; }
+};
+
+struct CaptureError {
+    ostringstream text;
+    streambuf* old = cerr.rdbuf(text.rdbuf());
+    ~CaptureError() { cerr.rdbuf(old); }
 };
 
 // A one-shot C++17 start barrier.
@@ -87,36 +107,151 @@ int cmdSelftest(const vector<string>& args) {
     try {
         for (bool layout : {false, true}) {
             TempDir dir(layout);
+            string d = dir.data(), session = "old output";
+            Stored how;
+            string t = mintOperator(d, "alice", "admin", {}, &how, "", &session);
+            auto op = verifyOperator(d, session);
+            check("first operator gets a dashboard session", !t.empty() && how == Stored::Ok &&
+                  session.rfind("os-", 0) == 0 && op && op->name == "alice");
+            string first = session, second = sessionForCredential(d, t);
+            string code = mintLoginCodeUnchecked(d, "alice", 600);
+            string replacement = mintOperator(d, "alice", "admin", {}, &how, first, &session);
+            op = verifyOperator(d, session);
+            Json sessions = dir.read("sessions");
+            check("own replacement keeps only a fresh session", !replacement.empty() && how == Stored::Ok &&
+                  op && op->name == "alice" && session != first && sessions.size() == 1 &&
+                  !verifyOperator(d, first) && !verifyOperator(d, second) && !verifyOperator(d, t) &&
+                  !dir.read("codes").contains(code));
+            const Json& e = sessions[sha::sha256Hex(session)];
+            int64_t ttl = jsafe::i64(e, "expires") - (int64_t)time(nullptr);
+            check("replacement session has normal fields and lifetime", !jsafe::str(e, "created").empty() &&
+                  ttl > 2591990 && ttl <= 2592000 && e.size() == 3);
+            string alice = session, other = "old output";
+            mintOperator(d, "bob", "admin", {}, &how, alice, &other);
+            check("creating another operator leaves requester's session alone", how == Stored::Ok &&
+                  other.empty() && verifyOperator(d, alice).has_value());
+            mintOperator(d, "alice", "admin", {}, &how, replacement, &session);
+            check("operator token cannot preserve a session", how == Stored::Ok && session.empty() &&
+                  !verifyOperator(d, alice));
+            session = mintSession(d, "alice");
+            sessions = dir.read("sessions");
+            sessions[sha::sha256Hex(session)]["expires"] = 1;
+            dir.write("sessions", sessions.dump());
+            string expired = session;
+            mintOperator(d, "alice", "admin", {}, &how, expired, &session);
+            check("expired requester cannot preserve a session", how == Stored::Ok && session.empty() &&
+                  noCredentials(dir, "alice"));
+        }
+        for (int failAt : {1, 2, 3, 4}) {
+            TempDir dir(true);
+            string d = dir.data(), t = mintOperator(d, "alice", "admin", {});
+            string requester = sessionForCredential(d, t), session = "old output";
+            mintLoginCodeUnchecked(d, "alice", 600);
+            string before = dir.raw("operators"), replacement;
+            Stored how;
+            {
+                FailWrite fail(failAt);   // end sessions, end codes, store session, save operator
+                replacement = mintOperator(d, "alice", "admin", {}, &how, requester, &session);
+            }
+            string file = failAt == 2 ? "codes" : failAt == 4 ? "operators" : "sessions";
+            check("failed replacement write " + to_string(failAt) + " refuses mint and names file",
+                  replacement.empty() && session.empty() && how == Stored::Failed &&
+                  dir.raw("operators") == before && lastRegistryProblem() == dir.file(file).string() + " cannot be written");
+            renewOperator(d, "missing", &how);
+            check("next refused call clears registry problem", how == Stored::NotFound && lastRegistryProblem().empty());
+        }
+        for (const string verb : {"unbind-oidc", "bind-oidc", "new", "revoke"}) {
+            TempDir dir(true);
+            string d = dir.data(), t = mintOperator(d, "alice", "admin", {});
+            bindOperatorOidc(d, "alice", origin.iss, origin.sub);
+            sessionForCredential(d, t);
+            sessionForCredential(d, t);
+            mintLoginCodeUnchecked(d, "alice", 600);
+            string before = dir.raw("operators"), message;
+            vector<string> args = {"operator", verb, "alice", "--data", d};
+            if (verb == "new") args.insert(args.end(), {"--role", "admin"});
+            if (verb == "bind-oidc") args.insert(args.end(), {"--issuer", origin.iss, "--subject", "other", "--replace"});
+            int rc;
+            {
+                CaptureError capture;
+                FailWrite fail(3);
+                rc = cmdToken(args);
+                message = capture.text.str();
+            }
+            check(verb + " reports credentials ended before failed operator save", rc == 1 &&
+                  dir.raw("operators") == before && noCredentials(dir, "alice") &&
+                  message.find(dir.file("operators").string() + " cannot be written") != string::npos &&
+                  message.find("2 sessions and 1 login code of 'alice' had already been ended") != string::npos &&
+                  message.find("nothing was changed") == string::npos);
+        }
+        for (const string file : {"sessions", "codes"}) {
+            TempDir dir(true);
+            string d = dir.data(), t = mintOperator(d, "alice", "admin", {});
+            bindOperatorOidc(d, "alice", origin.iss, origin.sub);
+            sessionForCredential(d, t);
+            sessionForCredential(d, t);
+            mintLoginCodeUnchecked(d, "alice", 600);
+            string message;
+            int rc;
+            {
+                CaptureError capture;
+                FailWrite fail(file == "sessions" ? 1 : 2);
+                rc = cmdToken({"operator", "unbind-oidc", "alice", "--data", d});
+                message = capture.text.str();
+            }
+            check(file + " write refusal reports the actual partial step", rc == 1 &&
+                  message.find(dir.file(file).string() + " cannot be written") != string::npos &&
+                  message.find(file == "sessions" ? "nothing was changed" :
+                      "2 sessions and 0 login codes of 'alice' had already been ended") != string::npos);
+            dir.write(file, "not json");
+            {
+                CaptureError capture;
+                rc = cmdToken({"operator", "unbind-oidc", "alice", "--data", d});
+                message = capture.text.str();
+            }
+            check(file + " read refusal names the state file and explains removal", rc == 1 &&
+                  lastRegistryProblem() == dir.file(file).string() + " cannot be read" &&
+                  message.find(lastRegistryProblem() + " - nothing was changed") != string::npos &&
+                  message.find(dir.file(file).string() + " holds only ") != string::npos &&
+                  message.find(file == "sessions" ? "signs people out" : "cancels codes") != string::npos);
+        }
+        for (bool layout : {false, true}) {
+            TempDir dir(layout);
             string d = dir.data(), r = mintOperator(d, "root", "admin", {});
             mintOperator(d, "alice", "operator", {});
             Stored how;
-            string code = mintCode(d, "login", "alice", 600, &how, "", r);
+            bool emptyDenied = false;
+            check("empty own credential cannot mint", mintOwnLoginCode(d, "alice", 600, "", &how).empty() &&
+                  how == Stored::NotFound && dir.read("codes").empty());
+            check("empty admin credential cannot mint", mintLoginCodeAsAdmin(d, "alice", 600, "", &how, &emptyDenied).empty() &&
+                  emptyDenied && how == Stored::NotFound && dir.read("codes").empty());
+            string code = mintLoginCodeAsAdmin(d, "alice", 600, r, &how);
             check("admin credential can mint another operator's code", !r.empty() && !code.empty() &&
                   how == Stored::Ok && dir.read("codes").contains(code));
             check("consume admin-minted code and remove admin", redeemCode(d, code).has_value() &&
                   revokeOperator(d, "root") == Stored::Ok && dir.read("codes").empty());
             string before = dir.raw("codes");
             bool denied = false;
-            check("removed admin cannot mint a code", mintCode(d, "login", "alice", 600, &how, "", r, &denied).empty() &&
+            check("removed admin cannot mint a code", mintLoginCodeAsAdmin(d, "alice", 600, r, &how, &denied).empty() &&
                   denied && how == Stored::NotFound && dir.raw("codes") == before);
             string viewer = mintOperator(d, "viewer", "viewer", {});
             denied = false;
             check("viewer cannot mint an admin login code", !viewer.empty() &&
-                  mintCode(d, "login", "alice", 600, &how, "", viewer, &denied).empty() &&
+                  mintLoginCodeAsAdmin(d, "alice", 600, viewer, &how, &denied).empty() &&
                   denied && how == Stored::NotFound && dir.raw("codes") == before);
             r = mintOperator(d, "root", "admin", {});
             string s = sessionForCredential(d, r);
-            code = mintCode(d, "login", "alice", 600, &how, "", s, &denied);
+            code = mintLoginCodeAsAdmin(d, "alice", 600, s, &how, &denied);
             check("live admin session can mint another operator's code", !s.empty() && !code.empty() &&
                   !denied && how == Stored::Ok && dir.read("codes").contains(code));
             Json sessions = dir.read("sessions");
             sessions[sha::sha256Hex(s)]["expires"] = 1;
             dir.write("sessions", sessions.dump());
             before = dir.raw("codes");
-            check("expired admin session cannot mint a code", mintCode(d, "login", "alice", 600, &how, "", s, &denied).empty() &&
+            check("expired admin session cannot mint a code", mintLoginCodeAsAdmin(d, "alice", 600, s, &how, &denied).empty() &&
                   denied && how == Stored::NotFound && dir.raw("codes") == before);
-            code = mintCode(d, "pair", "app", 600, &how, "", viewer, &denied);
-            check("pair code ignores admin credential", !code.empty() && !denied && how == Stored::Ok);
+            code = mintPairCode(d, "app", 600, &how);
+            check("pair code needs no credential", !code.empty() && how == Stored::Ok);
         }
         for (bool layout : {false, true}) {
             TempDir dir(layout);
@@ -153,7 +288,7 @@ int cmdSelftest(const vector<string>& args) {
             string s = mintOidcSession(d, origin, nullptr, &how);
             check("request authenticated before unbind", how == Stored::Ok && verifyOperator(d, s).has_value());
             check("unbind alice", unbindOperatorOidc(d, "alice") == Stored::Ok);
-            check("pending code mint refused after unbind", mintCode(d, "login", "alice", 600, &how, s).empty() &&
+            check("pending code mint refused after unbind", mintOwnLoginCode(d, "alice", 600, s, &how).empty() &&
                   how == Stored::NotFound);
             check("session is not an operator credential", sessionForCredential(d, s, nullptr, &how).empty() &&
                   how == Stored::NotFound);
@@ -163,10 +298,10 @@ int cmdSelftest(const vector<string>& args) {
         {
             TempDir dir(true);
             string d = dir.data(), t = mintOperator(d, "alice", "admin", {});
-            string s = sessionForCredential(d, t), code = mintCode(d, "login", "alice", 600);
+            string s = sessionForCredential(d, t), code = mintLoginCodeUnchecked(d, "alice", 600);
             check("remove alice with credentials", !s.empty() && !code.empty() && revokeOperator(d, "alice") == Stored::Ok);
             Stored how;
-            check("pending code mint refused after removal", mintCode(d, "login", "alice", 600, &how, t).empty() &&
+            check("pending code mint refused after removal", mintOwnLoginCode(d, "alice", 600, t, &how).empty() &&
                   how == Stored::NotFound);
             check("removed token cannot mint a session", sessionForCredential(d, t, nullptr, &how).empty() &&
                   how == Stored::NotFound && noCredentials(dir, "alice"));
@@ -177,7 +312,7 @@ int cmdSelftest(const vector<string>& args) {
             TempDir dir;
             string d = dir.data(), t = mintOperator(d, "alice", "admin", {});
             bindOperatorOidc(d, "alice", origin.iss, origin.sub);
-            string s = sessionForCredential(d, t), code = mintCode(d, "login", "alice", 600);
+            string s = sessionForCredential(d, t), code = mintLoginCodeUnchecked(d, "alice", 600);
             check("new name preserves another operator's credentials", !mintOperator(d, "bob", "viewer", {}).empty() &&
                   verifyOperator(d, s).has_value() && dir.read("codes").contains(code));
             string replacement = mintOperator(d, "alice", "admin", {});
@@ -189,7 +324,7 @@ int cmdSelftest(const vector<string>& args) {
             TempDir dir;
             string d = dir.data();
             mintOperator(d, "alice", "admin", {});
-            string code = mintCode(d, "login", "alice", 600);
+            string code = mintLoginCodeUnchecked(d, "alice", 600);
             check("remove code owner", !code.empty() && revokeOperator(d, "alice") == Stored::Ok);
             Stored how;
             string name;
@@ -211,7 +346,7 @@ int cmdSelftest(const vector<string>& args) {
                     try {
                         for (int j = 0; j < 20; ++j) {
                             Stored how;
-                            string c = mintCode(d, "login", same || i % 2 == 0 ? "alice" : "bob", 600, &how);
+                            string c = mintLoginCodeUnchecked(d, same || i % 2 == 0 ? "alice" : "bob", 600, &how);
                             if (c.empty() || how != Stored::Ok) ++errors;
                             minted[i].push_back(c);
                         }
@@ -246,8 +381,8 @@ int cmdSelftest(const vector<string>& args) {
             string s = mintOidcSession(d, origin);
             dir.write("codes", "not json");
             Stored how;
-            check("bad codes refuse pair mint", mintCode(d, "pair", "app", 600, &how).empty() && how == Stored::Failed);
-            check("bad codes refuse login mint", mintCode(d, "login", "alice", 600, &how).empty() && how == Stored::Failed);
+            check("bad codes refuse pair mint", mintPairCode(d, "app", 600, &how).empty() && how == Stored::Failed);
+            check("bad codes refuse login mint", mintLoginCodeUnchecked(d, "alice", 600, &how).empty() && how == Stored::Failed);
             check("bad codes refuse redeem", !redeemCode(d, "000000", &how) && how == Stored::Failed);
             string name;
             check("bad codes refuse login", loginWithCode(d, "000000", "os-" + secret::mint(), name, &how).empty() &&
@@ -269,25 +404,25 @@ int cmdSelftest(const vector<string>& args) {
             sessions[hash]["expires"] = 0;
             dir.write("sessions", sessions.dump());
             Stored how;
-            check("legacy session with zero expiry can mint", !mintCode(d, "login", "alice", 600, &how, s).empty() &&
+            check("legacy session with zero expiry can mint", !mintOwnLoginCode(d, "alice", 600, s, &how).empty() &&
                   how == Stored::Ok);
-            check("session cannot mint for another name", mintCode(d, "login", "bob", 600, &how, s).empty() &&
+            check("session cannot mint for another name", mintOwnLoginCode(d, "bob", 600, s, &how).empty() &&
                   how == Stored::NotFound);
             sessions[hash]["expires"] = 1;
             dir.write("sessions", sessions.dump());
-            check("expired session cannot mint", mintCode(d, "login", "alice", 600, &how, s).empty() &&
+            check("expired session cannot mint", mintOwnLoginCode(d, "alice", 600, s, &how).empty() &&
                   how == Stored::NotFound);
             string share = mintShare(d, {}, 600);
             bool refused = true;
             for (const string& credential : {share, string("oa-test"), string("or-test"), string("other")}) {
-                bool denied = mintCode(d, "login", "alice", 600, &how, credential).empty() && how == Stored::NotFound;
+                bool denied = mintOwnLoginCode(d, "alice", 600, credential, &how).empty() && how == Stored::NotFound;
                 refused = refused && denied;
             }
             check("share and OAuth tokens are not mint credentials", refused);
-            string code = mintCode(d, "pair", "app", 600), name;
+            string code = mintPairCode(d, "app", 600), name;
             check("login consumes a pair code without a session", loginWithCode(d, code, "os-" + secret::mint(), name, &how).empty() &&
                   how == Stored::NotFound && !redeemCode(d, code));
-            code = mintCode(d, "login", "alice", -1);
+            code = mintLoginCodeUnchecked(d, "alice", -1);
             check("expired code is consumed without a session", loginWithCode(d, code, "os-" + secret::mint(), name, &how).empty() &&
                   how == Stored::NotFound && !dir.read("codes").contains(code));
             OidcSession wrong{origin.iss, "wrong-sub", {}};
@@ -302,7 +437,7 @@ int cmdSelftest(const vector<string>& args) {
         {
             TempDir dir;
             string d = dir.data(), t = mintOperator(d, "alice", "admin", {});
-            string s = sessionForCredential(d, t), code = mintCode(d, "login", "alice", 600);
+            string s = sessionForCredential(d, t), code = mintLoginCodeUnchecked(d, "alice", 600);
             string ops = dir.raw("operators"), sessions = dir.raw("sessions"), codes = dir.raw("codes");
             fs::remove(dir.path / "codes.lock");
             fs::create_directory(dir.path / "codes.lock");
@@ -320,7 +455,7 @@ int cmdSelftest(const vector<string>& args) {
             TempDir dir(login);
             string d = dir.data();
             mintOperator(d, "alice", "admin", {});
-            string code = mintCode(d, login ? "login" : "pair", login ? "alice" : "app", 600);
+            string code = login ? mintLoginCodeUnchecked(d, "alice", 600) : mintPairCode(d, "app", 600);
             Start start(16);
             atomic<int> wins{0}, errors{0};
             vector<thread> threads;
@@ -402,7 +537,7 @@ int cmdSelftest(const vector<string>& args) {
                         status(how);
                         if (!s.empty()) {
                             ++minted;
-                            string c = mintCode(d, "login", "alice", 600, &how, s);
+                            string c = mintOwnLoginCode(d, "alice", 600, s, &how);
                             status(how);
                             if (!c.empty()) {
                                 string name;
@@ -424,7 +559,7 @@ int cmdSelftest(const vector<string>& args) {
                         status(how);
                         if (how == Stored::NotFound) ++errors;
                         if (!s.empty()) bobSessions.push_back(s);
-                        string c = mintCode(d, "login", "bob", 600, &how, bob);
+                        string c = mintOwnLoginCode(d, "bob", 600, bob, &how);
                         status(how);
                         if (how == Stored::NotFound) ++errors;
                         if (!c.empty()) bobCodes.push_back(c);
