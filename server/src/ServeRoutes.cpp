@@ -95,7 +95,6 @@ constexpr int kLiveStreamMaxSec = 600;
 // with control, so it is for operators and up, not viewers or share links.
 constexpr int kLiveMinRank = 2;
 constexpr int kLiveStreamCheckSec = 2;   // an open stream re-checks who may watch
-constexpr size_t kMaxPayloadBytes = 16 * 1024 * 1024;
 constexpr int  kCodeFailLimit  = 10;
 constexpr auto kCodeFailWindow = chrono::minutes(10);
 
@@ -390,9 +389,70 @@ bool keepLiveStream(AppState& st, const string& viewer, int openW, chrono::stead
     return true;
 }
 
+// httplib closes a connection without an HTTP reply when enqueue returns
+// false. Count overload refusals separately from normal shutdown.
+class HttpTaskQueue : public httplib::TaskQueue {
+public:
+    explicit HttpTaskQueue(size_t n)
+        : maxWorkers_(is_constructible_v<httplib::ThreadPool, size_t, size_t, size_t, time_t>
+                          ? n * kThreadGrowth + kMaxLiveStreams : n + kMaxLiveStreams),
+          maxQueued_(kQueuedPerWorker * maxWorkers_), pool_(makePool(n, maxWorkers_, maxQueued_)) {}
+
+    bool enqueue(function<void()> job) override {
+        if (pool_->enqueue(std::move(job))) return true;
+        lock_guard<mutex> lock(mutex_);
+        if (!stopping_) {
+            ++refused_;
+            warn();
+        }
+        return false;
+    }
+    void shutdown() override {
+        { lock_guard<mutex> lock(mutex_); stopping_ = true; }
+        pool_->shutdown();
+    }
+    void on_idle() override {
+        pool_->on_idle();
+        lock_guard<mutex> lock(mutex_);
+        if (!stopping_) warn();
+    }
+
+private:
+    template<class Pool = httplib::ThreadPool>
+    static unique_ptr<httplib::TaskQueue> makePool(size_t n, size_t workers, size_t queued) {
+        // Older httplib takes (fixed workers, queued), without pool growth.
+        if constexpr (is_constructible_v<Pool, size_t, size_t, size_t, time_t>)
+            return make_unique<Pool>(n, workers, queued);
+        else
+            return make_unique<Pool>(workers, queued);
+    }
+    void warn() {
+        auto now = chrono::steady_clock::now();
+        if (!refused_ || now - lastWarning_ < chrono::minutes(1)) return;
+        logWarning("anchorbolt") << "HTTP worker queue full: closed " << refused_
+            << " connection(s) without an answer in the last minute (" << maxWorkers_
+            << " workers, " << maxQueued_ << " queued; see --threads)";
+        refused_ = 0;
+        lastWarning_ = now;
+    }
+    size_t maxWorkers_, maxQueued_;
+    unique_ptr<httplib::TaskQueue> pool_;
+    mutex mutex_;
+    bool stopping_ = false;
+    size_t refused_ = 0;
+    chrono::steady_clock::time_point lastWarning_ = chrono::steady_clock::now() - chrono::minutes(1);
+};
+
 void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                         const ServeOptions& opt, const fs::path& dataDir,
                         shared_ptr<oidc::Client> oidcClient) {
+    auto bodyRefusal = [](const httplib::Request& req, httplib::Response& res,
+                          int status, const string& message) {
+        if (req.path.rfind(proto::kPrefix, 0) == 0)
+            venueError(res, status, status == 413 ? proto::kErrTooLarge : proto::kErrBadRequest, message);
+        else { res.status = status; res.set_content(message, "text/plain"); }
+    };
+    routes.setRefusal(bodyRefusal);
     // Agent authentication: every ingest and command-channel request must present a
     // valid token for its app id. Secure by default — an app reaches the fleet
     // only with a token minted here (via `token agent new` or a pairing code);
@@ -492,13 +552,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
 #endif
     });
     svr.new_task_queue = [n = (size_t)opt.threads]() -> httplib::TaskQueue* {
-        // ThreadPool(base, max, ...) in the httplib bundled with TrussC; an
-        // older httplib's ThreadPool(n, max_queued) would take the second
-        // argument as a queue limit, so it gets a fixed pool instead.
-        if constexpr (is_constructible_v<httplib::ThreadPool, size_t, size_t, size_t, time_t>)
-            return new httplib::ThreadPool(n, n * kThreadGrowth + kMaxLiveStreams);
-        else
-            return new httplib::ThreadPool(n + kMaxLiveStreams);
+        return new HttpTaskQueue(n);
     };
     // Which connections stay open: live frames, the dashboard's live poll and
     // its live-view input, and control polls in a fast phase (that handler
@@ -551,7 +605,11 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // cap, 415, 400 for a request it cannot parse, a 404 for an unknown
     // /api/v/ path, a 500 from an exception) gets the error shape here.
     svr.set_error_handler([](const httplib::Request& req, httplib::Response& res) {
-        if (req.path.rfind(proto::kPrefix, 0) != 0) return httplib::Server::HandlerResponse::Unhandled;
+        if (req.path.rfind(proto::kPrefix, 0) != 0) {
+            if (res.status == 413 && res.body.empty())
+                res.set_content("request body over the " + to_string(kMaxPayloadBytes) + " byte limit", "text/plain");
+            return httplib::Server::HandlerResponse::Unhandled;
+        }
         if (res.get_header_value("Content-Type") == "application/json" && !res.body.empty())
             return httplib::Server::HandlerResponse::Unhandled;
         string msg = res.status == 413 ? "request body over the " + to_string(kMaxPayloadBytes) + " byte limit"
@@ -712,12 +770,22 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // THEMSELVES (another session, same identity — no admin needed, no op-
     // token ever travels through a chat). Share overlays can't: "share" is a
     // pseudo-identity with no operator record to log into.
-    routes.Post("/api/my/login-code", [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res) {
+    auto loginCodeRefused = [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res,
+                                                  optional<token::Operator>& op) {
+        op = token::verifyOperator(dataDir.string(), cookieToken(req));
+        if (!op) { res.status = 401; res.set_content("unauthorized", "text/plain"); return true; }
+        if (op->name == "share") { res.status = 403; res.set_content("forbidden", "text/plain"); return true; }
+        return false;
+    };
+    routes.gate("POST", "/api/my/login-code", [loginCodeRefused](auto& req, auto& res) {
+        optional<token::Operator> op;
+        return loginCodeRefused(req, res, op);
+    });
+    routes.Post("/api/my/login-code", [dataDir, cookieToken, loginCodeRefused](const httplib::Request& req, httplib::Response& res) {
         string d = dataDir.string();
         string credential = cookieToken(req);
-        auto op = token::verifyOperator(d, credential);
-        if (!op) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
-        if (op->name == "share") { res.status = 403; res.set_content("forbidden", "text/plain"); return; }
+        optional<token::Operator> op;
+        if (loginCodeRefused(req, res, op)) return;
         string code;
         Stored how;
         try { code = token::mintCode(d, "login", op->name, 600, &how, credential); }
@@ -750,10 +818,11 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // or an OAuth access token (Authorization header; the dashboard cookie
     // also works, for an access token it does not). Open mode admits everyone
     // at admin rank.
-    routes.Post("/mcp", [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res) {
-        int rank = 3;
+    auto mcpRefused = [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res,
+                                            int& rank, optional<token::Operator>& op) {
+        rank = 3;
         string d = dataDir.string();
-        optional<token::Operator> op;  // nullopt = open mode / full visibility
+        op.reset();  // nullopt = open mode / full visibility
         if (token::operatorsEnabled(d)) {
             string tok;
             string h = req.get_header_value("Authorization");
@@ -768,10 +837,21 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                 oauth::challenge(req, res, !tok.empty());
                 res.status = 401;
                 res.set_content("unauthorized (Bearer operator token required)", "text/plain");
-                return;
+                return true;
             }
             rank = token::roleRank(op->role);
         }
+        return false;
+    };
+    routes.gate("POST", "/mcp", [mcpRefused](auto& req, auto& res) {
+        int rank;
+        optional<token::Operator> op;
+        return mcpRefused(req, res, rank, op);
+    });
+    routes.Post("/mcp", [dataDir, mcpRefused](const httplib::Request& req, httplib::Response& res) {
+        int rank;
+        optional<token::Operator> op;
+        if (mcpRefused(req, res, rank, op)) return;
         if (!requireJson(req, res)) return;
         Json rpc = Json::parse(req.body, nullptr, false);
         if (!rpc.is_object()) {
@@ -882,6 +962,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     };
 
     // Assign an app to a group (empty group removes it).
+    routes.gate("POST", "/api/admin/group", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 3);
+    });
     routes.Post("/api/admin/group", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
@@ -896,6 +979,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
 
     // Hide an app from the wall (restorable — not a delete). Kept in the app
     // registry, so it stays hidden across restarts; flushed immediately.
+    routes.gate("POST", "/api/admin/app/hide", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 3);
+    });
     routes.Post("/api/admin/app/hide", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
@@ -915,6 +1001,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // operator and up write them from a dashboard session. Every change is
     // an event: the app's event list, or for the serve-wide one the serve
     // log and state/tenant-events.jsonl.
+    routes.gate("POST", "/api/app/description", [requireSession](auto& req, auto& res) {
+        return !requireSession(req, res, 2);
+    });
     routes.Post("/api/app/description", [dataDir, requireSession, appVisible, currentOp, parseBody](
                                           const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
@@ -952,6 +1041,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // (operator and up, dashboard session, app in scope), read by every role
     // on /api/apps. {"app", "scheduledHours": {tz, week} | null}; null clears
     // them (back to unset). Every change is an app event.
+    routes.gate("POST", "/api/app/scheduled-hours", [requireSession](auto& req, auto& res) {
+        return !requireSession(req, res, 2);
+    });
     routes.Post("/api/app/scheduled-hours", [dataDir, requireSession, appVisible, currentOp, parseBody](
                                               const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
@@ -998,6 +1090,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         res.set_content("ok", "text/plain");
     });
 
+    routes.gate("GET", "/api/tenant", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 1);
+    });
     routes.Get("/api/tenant", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         lock_guard<mutex> lock(g_tenantMutex);
@@ -1006,6 +1101,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
 
     // The serve-wide description belongs to everyone in this serve, so an
     // operator whose scope is narrowed to some apps cannot change it.
+    routes.gate("POST", "/api/tenant/description", [requireSession](auto& req, auto& res) {
+        return !requireSession(req, res, 2);
+    });
     routes.Post("/api/tenant/description", [dataDir, requireSession, currentOp, parseBody](
                                              const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
@@ -1051,6 +1149,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // A call's arguments only for whom /api/approvals/decide admits: an
     // operator+ dashboard session (the list is in their scope already), or
     // anyone in open mode. Viewers and share links get the entry without them.
+    routes.gate("GET", "/api/approvals", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 1);
+    });
     routes.Get("/api/approvals", [dataDir, requireRole, currentOp, cookieToken](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         auto op = currentOp(req);
@@ -1070,6 +1171,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     });
 
     // Human decision from the dashboard: operator+ whose scope covers the app.
+    routes.gate("POST", "/api/approvals/decide", [requireSession](auto& req, auto& res) {
+        return !requireSession(req, res, 2);
+    });
     routes.Post("/api/approvals/decide", [dataDir, requireSession, currentOp, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
         Json body;
@@ -1103,6 +1207,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
 
     // Notify sinks (settings "Notify" tab): the raw sinks.json array. Admin
     // only — webhook URLs are secrets, and admins are the ones who manage them.
+    routes.gate("GET", "/api/admin/sinks", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 3);
+    });
     routes.Get("/api/admin/sinks", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json arr = Json::array();
@@ -1118,6 +1225,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     });
 
     // Replace the whole sink list and re-arm the notifier immediately.
+    routes.gate("POST", "/api/admin/sinks", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 3);
+    });
     routes.Post("/api/admin/sinks", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
@@ -1152,6 +1262,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // Fire a "test" event through ONE sink config (as posted, not as saved) so
     // a URL can be verified before committing it. Synchronous: waits for the
     // delivery attempt and reports whether it went out.
+    routes.gate("POST", "/api/admin/sinks/test", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 3);
+    });
     routes.Post("/api/admin/sinks/test", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
@@ -1212,11 +1325,17 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         return false;
     };
 
+    routes.gate("GET", "/api/admin/operators", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 3);
+    });
     routes.Get("/api/admin/operators", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         res.set_content(dumpSafeS(token::listOperators(dataDir.string())), "application/json");
     });
 
+    routes.gate("POST", "/api/admin/operator/new", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 3);
+    });
     routes.Post("/api/admin/operator/new", [operatorStored, dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
@@ -1242,9 +1361,15 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // Share links: a viewer-scoped token delivered as a URL (?share=...). Admin
     // mints one with a scope + optional expiry; recipients get read-only access
     // to just those apps, no login. The token is shown once (it's in the URL).
+    routes.gate("GET", "/api/admin/shares", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 3);
+    });
     routes.Get("/api/admin/shares", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         res.set_content(dumpSafeS(token::listShares(dataDir.string())), "application/json");
+    });
+    routes.gate("POST", "/api/admin/share/new", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 3);
     });
     routes.Post("/api/admin/share/new", [dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
@@ -1263,6 +1388,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (tok.empty()) { res.status = 500; res.set_content("could not mint share", "text/plain"); return; }
         res.set_content(dumpSafeS(Json({{"token", tok}})), "application/json");
     });
+    routes.gate("POST", "/api/admin/share/revoke", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 3);
+    });
     routes.Post("/api/admin/share/revoke", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
@@ -1273,6 +1401,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         res.set_content("ok", "text/plain");
     });
 
+    routes.gate("POST", "/api/admin/operator/revoke", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 3);
+    });
     routes.Post("/api/admin/operator/revoke", [operatorStored, dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
@@ -1281,6 +1412,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         res.set_content("ok", "text/plain");
     });
 
+    routes.gate("POST", "/api/admin/operator/scope", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 3);
+    });
     routes.Post("/api/admin/operator/scope", [operatorStored, dataDir, requireRole, parseBody, parseScope](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
@@ -1290,11 +1424,17 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         res.set_content("ok", "text/plain");
     });
 
+    routes.gate("GET", "/api/admin/agents", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 3);
+    });
     routes.Get("/api/admin/agents", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         res.set_content(dumpSafeS(token::listAgents(dataDir.string())), "application/json");
     });
 
+    routes.gate("POST", "/api/admin/agent/revoke", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 3);
+    });
     routes.Post("/api/admin/agent/revoke", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
@@ -1315,6 +1455,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
 
     // Mint a single-use pairing code for an app. Its supervisor redeems it
     // with `anchorbolt start --pair <code>` — no token ever gets copied by hand.
+    routes.gate("POST", "/api/admin/pair-code", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 3);
+    });
     routes.Post("/api/admin/pair-code", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
@@ -1339,6 +1482,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
 
     // Mint a single-use login code for an operator (dashboard sign-in without
     // pasting the op-... token).
+    routes.gate("POST", "/api/admin/login-code", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 3);
+    });
     routes.Post("/api/admin/login-code", [dataDir, requireRole, parseBody, cookieToken](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
@@ -1406,6 +1552,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // Dashboard -> agent command bridge. Blocks until the agent replies (or
     // 15s). Restart is handled by the supervisor itself; 'call' relays an MCP
     // tool call to the app (agent-side allowlist applies).
+    routes.gate("POST", R"(/api/command/([^/]+))", [requireSession](auto& req, auto& res) {
+        return !requireSession(req, res, 2);
+    });
     routes.Post(R"(/api/command/([^/]+))", [requireSession, appVisible, currentOp](const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
         string id = req.matches[1];
@@ -1574,6 +1723,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // Venue push: records (Records.h), framed (Frames.h). Item 0 is the batch
     // header; every later item is one record, JSON or JPEG or opaque bytes by
     // its kind. JSON records and images share one request.
+    routes.gate("POST", R"(/api/v/([^/]+)/records)", [venueRefused](auto& req, auto& res) {
+        return venueRefused(req, res, req.matches[1], frames::kContentType);
+    });
     routes.Post(R"(/api/v/([^/]+)/records)", [dataDir, venueRefused, protoRefused](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         if (venueRefused(req, res, id, frames::kContentType)) return;
@@ -1634,6 +1786,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         res.set_content(dumpSafeS(r.body), "application/json");
     });
 
+    routes.gate("GET", R"(/api/image/([^/]+)/([^/]+))", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 1);
+    });
     routes.Get(R"(/api/image/([^/]+)/([^/]+))", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
@@ -1665,6 +1820,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // the error log_moved (409) with our "pos". A failed append is answered
     // 507 storage_full and nothing advances, so it is retried instead of
     // being acknowledged and lost.
+    routes.gate("POST", R"(/api/v/([^/]+)/log)", [venueRefused](auto& req, auto& res) {
+        return venueRefused(req, res, req.matches[1], "application/json");
+    });
     routes.Post(R"(/api/v/([^/]+)/log)", [dataDir, venueRefused, protoRefused, jsonRefused](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         if (venueRefused(req, res, id, "application/json")) return;
@@ -1788,6 +1946,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // Which days of stored logs exist for this app (newest first) — feeds the
     // detail panel's date picker so an operator can read past days, not just the
     // in-memory ring (which is only today's recent tail).
+    routes.gate("GET", R"(/api/logdays/([^/]+))", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 1);
+    });
     routes.Get(R"(/api/logdays/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
@@ -1803,6 +1964,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
 
     // Bulk export as a ZIP: logs.txt (concatenated daily files, oldest first) +
     // every thumbnail and statusImage JPEG in the range. range = today|month|all.
+    routes.gate("GET", R"(/api/logdownload/([^/]+))", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 1);
+    });
     routes.Get(R"(/api/logdownload/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
@@ -1857,6 +2021,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         res.set_content(z.finish(), "application/zip");
     });
 
+    routes.gate("GET", R"(/api/log/([^/]+))", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 1);
+    });
     routes.Get(R"(/api/log/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
@@ -1907,6 +2074,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     });
 
     // Alerts newer than ?after=<seq> (0 = everything buffered).
+    routes.gate("GET", R"(/api/alert/([^/]+))", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 1);
+    });
     routes.Get(R"(/api/alert/([^/]+))", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
@@ -1935,6 +2105,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // Operator pressed Clear: acknowledged — the wall badge goes quiet and the
     // in-memory event list is dismissed (so it stays empty on reopen too). The
     // durable JSONL on disk is untouched — that's the audit trail.
+    routes.gate("POST", R"(/api/alert/([^/]+)/clear)", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 2);
+    });
     routes.Post(R"(/api/alert/([^/]+)/clear)", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 2)) return;
         string id = req.matches[1];
@@ -1955,6 +2128,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // arrives after the newest records, so the file tail is sorted by "at".
     // ?date=YYYY-MM-DD reads that whole day instead (compressed or not),
     // spread evenly over at most 1200 rows.
+    routes.gate("GET", R"(/api/history/([^/]+))", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 1);
+    });
     routes.Get(R"(/api/history/([^/]+))", [dataDir, requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
@@ -2000,6 +2176,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         res.set_content(body, "application/json");
     });
 
+    routes.gate("GET", "/api/apps", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 1);
+    });
     routes.Get("/api/apps", [requireRole, currentOp, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         // Resolve the operator once, then hand each app its group and filter to
@@ -2083,6 +2262,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
 
     // Timestamps (YYYYMMDD-HHMMSS) of the stored thumbnails for a day, ascending
     // — feeds the detail view's screenshot scrubber. Default date = today.
+    routes.gate("GET", R"(/api/thumbtimes/([^/]+))", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 1);
+    });
     routes.Get(R"(/api/thumbtimes/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
@@ -2104,6 +2286,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         res.set_content(Json({{"times", times}}).dump(), "application/json");
     });
 
+    routes.gate("GET", R"(/api/thumb/([^/]+))", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 1);
+    });
     routes.Get(R"(/api/thumb/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
@@ -2186,6 +2371,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             return req.get_param_value(k);
         };
     };
+    routes.gate("GET", R"(/api/live/([^/]+))", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, kLiveMinRank);
+    });
     routes.Get(R"(/api/live/([^/]+))", [liveRefused, queryParam](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         if (liveRefused(req, res, id)) return;
@@ -2273,6 +2461,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // no longer lets it watch (checked every kLiveStreamCheckSec), no frame came for
     // kLiveStreamIdleSec, after kLiveStreamMaxSec, or at shutdown; it looks
     // at least every 250 ms.
+    routes.gate("GET", R"(/api/live/([^/]+)/stream)", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, kLiveMinRank);
+    });
     routes.Get(R"(/api/live/([^/]+)/stream)", [liveRefused, queryParam, cookieToken, dataDir](const httplib::Request& req,
                                                                                          httplib::Response& res) {
         string id = req.matches[1];
@@ -2414,6 +2605,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // the last pick wins. The reply says the mode now:
     //   {"mode", "by" (operator, "" = the default), "atMs" (0 = the default),
     //    "watching" (false = this browser is idle past the limit), "idleSec"}
+    routes.gate("POST", R"(/api/live/([^/]+)/view)", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, kLiveMinRank);
+    });
     routes.Post(R"(/api/live/([^/]+)/view)", [liveRefused, currentOp](const httplib::Request& req,
                                                                    httplib::Response& res) {
         string id = req.matches[1];
@@ -2530,6 +2724,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // Venue -> server: the command channel poll (Control.h). Carries the
     // acknowledgements and results of earlier commands; the reply carries the
     // commands for this run.
+    routes.gate("POST", R"(/api/v/([^/]+)/control)", [venueRefused](auto& req, auto& res) {
+        return venueRefused(req, res, req.matches[1], "application/json");
+    });
     routes.Post(R"(/api/v/([^/]+)/control)", [venueReply, venueRefused, protoRefused, jsonRefused,
                                            liveFramesRecent](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
@@ -2572,6 +2769,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // with its JPEG (kept with that frame only). Items past the crop are
     // ignored. The reply is the same as a control poll's, so input lands
     // with the next frame.
+    routes.gate("POST", R"(/api/v/([^/]+)/live)", [venueRefused](auto& req, auto& res) {
+        return venueRefused(req, res, req.matches[1], frames::kContentType);
+    });
     routes.Post(R"(/api/v/([^/]+)/live)", [venueReply, venueRefused, protoRefused](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         if (venueRefused(req, res, id, frames::kContentType)) return;
@@ -2677,6 +2877,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // Dashboard -> venue: live-view input (mouse / key tool calls), queued and
     // answered at once — a drag sends ~20 of these a second, and waiting on
     // each would hold a server thread per event. Body {tool, args} or an array.
+    routes.gate("POST", R"(/api/input/([^/]+))", [requireSession](auto& req, auto& res) {
+        return !requireSession(req, res, 2);
+    });
     routes.Post(R"(/api/input/([^/]+))", [requireSession, appVisible](const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
         string id = req.matches[1];
@@ -2706,6 +2909,49 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         res.status = jsafe::boolean(r, "ok") ? 202 : 409;
         res.set_content(r.dump(), "application/json");
     });
+
+    svr.set_pre_request_handler([gates = routes.gates(), bodyRefusal](const httplib::Request& req,
+                                                                    httplib::Response& res) {
+        using Reply = httplib::Server::HandlerResponse;
+        const auto* route = httpauth::findRoute(req.method, req.matched_route);
+        if (!route) {
+            res.status = 500;
+            res.set_content("route not in table", "text/plain");
+            return Reply::Handled;
+        }
+        if (!g_bodyPrecheck) return Reply::Unhandled;
+        if (route->caller == httpauth::Caller::Dashboard || route->caller == httpauth::Caller::Venue ||
+            route->caller == httpauth::Caller::Mcp) {
+            auto gate = gates.find({route->method, route->pattern});
+            if (gate == gates.end()) {
+                res.status = 500;
+                res.set_content("route has no gate", "text/plain");
+                return Reply::Handled;
+            }
+            if (gate->second(req, res)) return Reply::Handled;
+        }
+        uint64_t length = req.get_header_value_u64("Content-Length");
+        bool chunked = false;
+        auto headers = req.headers.equal_range("Transfer-Encoding");
+        for (auto it = headers.first; it != headers.second; ++it) {
+            istringstream tokens(it->second);
+            string value;
+            while (getline(tokens, value, ',')) {
+                for (char& c : value) c = (char)tolower((unsigned char)c);
+                auto first = value.find_first_not_of(" \t"), last = value.find_last_not_of(" \t");
+                if (first != string::npos && value.substr(first, last - first + 1) == "chunked") chunked = true;
+            }
+        }
+        if (!route->maxBody && (length || chunked)) {
+            bodyRefusal(req, res, 400, "this endpoint takes no request body");
+            return Reply::Handled;
+        }
+        if (length > route->maxBody) {
+            bodyRefusal(req, res, 413, "request body over the " + to_string(route->maxBody) + " byte limit");
+            return Reply::Handled;
+        }
+        return Reply::Unhandled;
+    });
 }
 
 } // namespace serveimpl
@@ -2716,5 +2962,7 @@ vector<pair<string, string>> serveRoutesForSelftest() {
     httplib::Server svr;
     httpauth::RouteRecorder routes(svr);
     mountRoutes(svr, routes, ServeOptions{}, fs::path("auth-selftest-unused"));
-    return routes.seen();
+    vector<pair<string, string>> seen;
+    for (const auto& route : routes.seen()) seen.emplace_back(route.first, route.second);
+    return seen;
 }

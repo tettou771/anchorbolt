@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,9 +38,21 @@ struct Route {
     int minRole;          // Dashboard: viewer=1, operator=2, admin=3; otherwise 0.
     bool sessionOnly;     // Dashboard: requires an os- session, not an operator token.
     const char* note;
+    size_t maxBody;        // Bytes; zero means this endpoint takes no body.
+    int bodySec;           // Total read seconds; zero means no total limit.
 };
 const std::vector<Route>& routeTable();
 const char* callerName(Caller caller);
+const Route* findRoute(const std::string& method, const std::string& pattern);
+
+using Gate = std::function<bool(const httplib::Request&, httplib::Response&)>;
+using Refusal = std::function<void(const httplib::Request&, httplib::Response&, int, const std::string&)>;
+enum class HandlerKind { Get, WrappedPost, ContentReaderPost };
+struct Registration {
+    std::string first, second;  // Method and pattern, like the original route list.
+    HandlerKind kind;
+    bool hasGate = false;
+};
 
 class RouteRecorder {
 public:
@@ -46,14 +60,20 @@ public:
     httplib::Server& Get(const std::string& pattern, httplib::Server::Handler h);
     httplib::Server& Post(const std::string& pattern, httplib::Server::Handler h);
     httplib::Server& Post(const std::string& pattern, httplib::Server::HandlerWithContentReader h);
-    const std::vector<std::pair<std::string, std::string>>& seen() const;
+    void setRefusal(Refusal refusal);
+    void gate(const std::string& method, const std::string& pattern, Gate check);
+    const std::map<std::pair<std::string, std::string>, Gate>& gates() const;
+    const std::vector<Registration>& seen() const;
 
 private:
     httplib::Server& svr_;
-    std::vector<std::pair<std::string, std::string>> seen_;
+    Refusal refusal_;
+    std::map<std::pair<std::string, std::string>, Gate> gates_;
+    std::vector<Registration> seen_;
 };
 
 std::vector<std::string> routeProblems(const std::vector<std::pair<std::string, std::string>>& seen);
+std::vector<std::string> routeProblems(const std::vector<Registration>& seen);
 int cmdSelftest(const std::vector<std::string>& args);
 
 } // namespace httpauth

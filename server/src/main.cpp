@@ -132,6 +132,8 @@ static void printHelp(bool verbose) {
         "                     Under load the pool grows to 4x this; the extra threads\n"
         "                     exit when idle. Raise it for a server with many open\n"
         "                     dashboards or many venues per box.\n"
+        "                     Connections beyond the workers wait in a queue twice\n"
+        "                     that size; past it they are closed without a reply.\n"
         "  --live-max-width <px>  widest live view frame, 320-3840 (default 1920).\n"
         "                     Below it each venue steps width and JPEG quality down\n"
         "                     and up by its upload speed, and each browser by its\n"

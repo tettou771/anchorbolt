@@ -49,6 +49,9 @@ using namespace tc;
 // take the workers other requests had; the extra threads exit once idle.
 constexpr int kDefaultThreads = 8;
 constexpr int kThreadGrowth = 4;
+constexpr int kQueuedPerWorker = 2;  // Absorb short bursts without an unbounded socket backlog.
+constexpr size_t kMaxPayloadBytes = 16 * 1024 * 1024;
+extern atomic<bool> g_bodyPrecheck;  // Selftest only: compare gates with the handler's own checks.
 constexpr int kMaxThreads = 256;
 
 struct ServeOptions {

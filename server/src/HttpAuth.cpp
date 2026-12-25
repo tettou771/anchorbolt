@@ -1,6 +1,10 @@
 #include "HttpAuth.h"
 #include "OAuth.h"
 #include "Serve.h"
+#include "ServeInternal.h"
+#include "common/Frames.h"
+#include "common/Proto.h"
+#include "common/Version.h"
 
 #include <algorithm>
 #include <chrono>
@@ -9,6 +13,7 @@
 #include <iostream>
 #include <map>
 #include <set>
+#include <thread>
 
 using namespace std;
 
@@ -118,74 +123,86 @@ string cookieAttributes(const CookieNames& names, bool publicUrlSet, bool reques
            (cookieSecure(names, publicUrlSet, requestSaysHttps) ? "; Secure" : "");
 }
 
+namespace {
+constexpr size_t kSmallBody = 16 * 1024;      // Credentials, OAuth forms and live view preferences.
+constexpr int kBodySeconds = 10;             // Bound unauthenticated body reads and OAuth forms.
+constexpr size_t kDashboardBody = 64 * 1024;  // Settings, descriptions, schedules and identity scopes.
+constexpr size_t kToolBody = 1024 * 1024;     // MCP and dashboard tool arguments may be large.
+constexpr size_t kInputBody = 256 * 1024;     // Up to 64 input calls in one request.
+constexpr size_t kLiveBody = 10 * 1024 * 1024; // Two 4 MiB images plus frame headers.
+constexpr size_t kVenueBody = serveimpl::kMaxPayloadBytes; // Records plus framing and multiple large results.
+constexpr size_t kLogBody = 2 * 1024 * 1024;  // Hard 256 KiB log slabs, up to 6x JSON escaping plus metadata.
+constexpr size_t kSinkBody = serveimpl::kMaxPayloadBytes;  // Whole saved sink lists and unbounded templates.
+} // namespace
+
 const vector<Route>& routeTable() {
     static const vector<Route> table = {
-        {"GET", "/", Caller::Public, 0, false, "dashboard shell"},
-        {"GET", R"(/assets/[^/]+)", Caller::Public, 0, false, "static assets"},
-        {"GET", "/help/notify", Caller::Public, 0, false, "static guide"},
-        {"GET", R"(/\.well-known/oauth-protected-resource)", Caller::Public, 0, false, "discovery"},
-        {"GET", R"(/\.well-known/oauth-protected-resource/mcp)", Caller::Public, 0, false, "discovery"},
-        {"GET", R"(/\.well-known/oauth-authorization-server)", Caller::Public, 0, false, "discovery"},
-        {"GET", "/api/login/options", Caller::Public, 0, false, "available dashboard sign-in methods"},
-        {"GET", "/auth/oidc/login", Caller::PreAuth, 0, false, "sets state cookie, redirects to issuer"},
-        {"GET", "/auth/oidc/callback", Caller::PreAuth, 0, false, "state-changing GET: checks state, exchanges code, signs in"},
-        {"POST", "/api/login", Caller::PreAuth, 0, false, "takes a token, sets cookies"},
-        {"POST", "/api/login/code", Caller::PreAuth, 0, false, "redeems a code, sets cookies"},
-        {"POST", "/api/logout", Caller::PreAuth, 0, false, "ends session, clears cookies"},
-        {"GET", "/api/me", Caller::PreAuth, 0, false, "open-mode or caller-specific identity"},
-        {"POST", "/api/share/exit", Caller::PreAuth, 0, false, "clears share cookie"},
-        {"POST", "/api/v/pair", Caller::PreAuth, 0, false, "redeems a pairing code"},
-        {"POST", "/api/v/whoami", Caller::PreAuth, 0, false, "parses JSON before venue token check"},
-        {"POST", "/oauth/register", Caller::PreAuth, 0, false, "registers a client"},
-        {"GET", "/oauth/authorize", Caller::PreAuth, 0, false, "validates input before session check"},
-        {"POST", "/oauth/token", Caller::PreAuth, 0, false, "takes a code or refresh token"},
-        {"POST", "/oauth/revoke", Caller::PreAuth, 0, false, "takes a token to revoke"},
-        {"POST", "/oauth/consent", Caller::Dashboard, 1, true, "session checked before reading body"},
-        {"GET", "/api/ai-clients", Caller::Dashboard, 1, true, "own clients; open mode returns offered=false"},
-        {"POST", "/api/ai-clients/revoke", Caller::Dashboard, 1, true, "own grant, or any grant for admin"},
-        {"POST", "/api/my/login-code", Caller::Dashboard, 1, false, "requires an operator identity; no shares or open mode"},
-        {"POST", "/api/admin/group", Caller::Dashboard, 3, false, ""},
-        {"POST", "/api/admin/app/hide", Caller::Dashboard, 3, false, ""},
-        {"POST", "/api/app/description", Caller::Dashboard, 2, true, ""},
-        {"POST", "/api/app/scheduled-hours", Caller::Dashboard, 2, true, ""},
-        {"GET", "/api/tenant", Caller::Dashboard, 1, false, ""},
-        {"POST", "/api/tenant/description", Caller::Dashboard, 2, true, ""},
-        {"GET", "/api/approvals", Caller::Dashboard, 1, false, "listing; deciding has a separate session gate"},
-        {"POST", "/api/approvals/decide", Caller::Dashboard, 2, true, ""},
-        {"GET", "/api/admin/sinks", Caller::Dashboard, 3, false, ""},
-        {"POST", "/api/admin/sinks", Caller::Dashboard, 3, false, ""},
-        {"POST", "/api/admin/sinks/test", Caller::Dashboard, 3, false, ""},
-        {"GET", "/api/admin/operators", Caller::Dashboard, 3, false, ""},
-        {"POST", "/api/admin/operator/new", Caller::Dashboard, 3, false, ""},
-        {"GET", "/api/admin/shares", Caller::Dashboard, 3, false, ""},
-        {"POST", "/api/admin/share/new", Caller::Dashboard, 3, false, ""},
-        {"POST", "/api/admin/share/revoke", Caller::Dashboard, 3, false, ""},
-        {"POST", "/api/admin/operator/revoke", Caller::Dashboard, 3, false, ""},
-        {"POST", "/api/admin/operator/scope", Caller::Dashboard, 3, false, ""},
-        {"GET", "/api/admin/agents", Caller::Dashboard, 3, false, ""},
-        {"POST", "/api/admin/agent/revoke", Caller::Dashboard, 3, false, ""},
-        {"POST", "/api/admin/pair-code", Caller::Dashboard, 3, false, ""},
-        {"POST", "/api/admin/login-code", Caller::Dashboard, 3, false, ""},
-        {"POST", R"(/api/command/([^/]+))", Caller::Dashboard, 2, true, ""},
-        {"GET", R"(/api/image/([^/]+)/([^/]+))", Caller::Dashboard, 1, false, ""},
-        {"GET", R"(/api/logdays/([^/]+))", Caller::Dashboard, 1, false, ""},
-        {"GET", R"(/api/logdownload/([^/]+))", Caller::Dashboard, 1, false, ""},
-        {"GET", R"(/api/log/([^/]+))", Caller::Dashboard, 1, false, ""},
-        {"GET", R"(/api/alert/([^/]+))", Caller::Dashboard, 1, false, ""},
-        {"POST", R"(/api/alert/([^/]+)/clear)", Caller::Dashboard, 2, false, ""},
-        {"GET", R"(/api/history/([^/]+))", Caller::Dashboard, 1, false, ""},
-        {"GET", "/api/apps", Caller::Dashboard, 1, false, ""},
-        {"GET", R"(/api/thumbtimes/([^/]+))", Caller::Dashboard, 1, false, ""},
-        {"GET", R"(/api/thumb/([^/]+))", Caller::Dashboard, 1, false, ""},
-        {"GET", R"(/api/live/([^/]+))", Caller::Dashboard, 2, false, "liveRefused checks kLiveMinRank"},
-        {"GET", R"(/api/live/([^/]+)/stream)", Caller::Dashboard, 2, false, "liveRefused checks kLiveMinRank"},
-        {"POST", R"(/api/live/([^/]+)/view)", Caller::Dashboard, 2, false, "liveRefused checks kLiveMinRank"},
-        {"POST", R"(/api/input/([^/]+))", Caller::Dashboard, 2, true, ""},
-        {"POST", R"(/api/v/([^/]+)/records)", Caller::Venue, 0, false, ""},
-        {"POST", R"(/api/v/([^/]+)/log)", Caller::Venue, 0, false, ""},
-        {"POST", R"(/api/v/([^/]+)/control)", Caller::Venue, 0, false, ""},
-        {"POST", R"(/api/v/([^/]+)/live)", Caller::Venue, 0, false, ""},
-        {"POST", "/mcp", Caller::Mcp, 0, false, "open mode admits everyone"},
+        {"GET", "/", Caller::Public, 0, false, "dashboard shell", 0, 0},
+        {"GET", R"(/assets/[^/]+)", Caller::Public, 0, false, "static assets", 0, 0},
+        {"GET", "/help/notify", Caller::Public, 0, false, "static guide", 0, 0},
+        {"GET", R"(/\.well-known/oauth-protected-resource)", Caller::Public, 0, false, "discovery", 0, 0},
+        {"GET", R"(/\.well-known/oauth-protected-resource/mcp)", Caller::Public, 0, false, "discovery", 0, 0},
+        {"GET", R"(/\.well-known/oauth-authorization-server)", Caller::Public, 0, false, "discovery", 0, 0},
+        {"GET", "/api/login/options", Caller::Public, 0, false, "available dashboard sign-in methods", 0, 0},
+        {"GET", "/auth/oidc/login", Caller::PreAuth, 0, false, "sets state cookie, redirects to issuer", 0, 0},
+        {"GET", "/auth/oidc/callback", Caller::PreAuth, 0, false, "state-changing GET: checks state, exchanges code, signs in", 0, 0},
+        {"POST", "/api/login", Caller::PreAuth, 0, false, "takes a token, sets cookies", kSmallBody, kBodySeconds},
+        {"POST", "/api/login/code", Caller::PreAuth, 0, false, "redeems a code, sets cookies", kSmallBody, kBodySeconds},
+        {"POST", "/api/logout", Caller::PreAuth, 0, false, "ends session, clears cookies", 0, 0},
+        {"GET", "/api/me", Caller::PreAuth, 0, false, "open-mode or caller-specific identity", 0, 0},
+        {"POST", "/api/share/exit", Caller::PreAuth, 0, false, "clears share cookie", 0, 0},
+        {"POST", "/api/v/pair", Caller::PreAuth, 0, false, "redeems a pairing code", kSmallBody, kBodySeconds},
+        {"POST", "/api/v/whoami", Caller::PreAuth, 0, false, "parses JSON before venue token check", kSmallBody, kBodySeconds},
+        {"POST", "/oauth/register", Caller::PreAuth, 0, false, "registers a client", kSmallBody, kBodySeconds},
+        {"GET", "/oauth/authorize", Caller::PreAuth, 0, false, "validates input before session check", 0, 0},
+        {"POST", "/oauth/token", Caller::PreAuth, 0, false, "takes a code or refresh token", kSmallBody, kBodySeconds},
+        {"POST", "/oauth/revoke", Caller::PreAuth, 0, false, "takes a token to revoke", kSmallBody, kBodySeconds},
+        {"POST", "/oauth/consent", Caller::Dashboard, 1, true, "session checked before reading body", kSmallBody, kBodySeconds},
+        {"GET", "/api/ai-clients", Caller::Dashboard, 1, true, "own clients; open mode returns offered=false", 0, 0},
+        {"POST", "/api/ai-clients/revoke", Caller::Dashboard, 1, true, "own grant, or any grant for admin", kSmallBody, kBodySeconds},
+        {"POST", "/api/my/login-code", Caller::Dashboard, 1, false, "requires an operator identity; no shares or open mode", kSmallBody, 0},
+        {"POST", "/api/admin/group", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
+        {"POST", "/api/admin/app/hide", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
+        {"POST", "/api/app/description", Caller::Dashboard, 2, true, "", kDashboardBody, 0},
+        {"POST", "/api/app/scheduled-hours", Caller::Dashboard, 2, true, "", kDashboardBody, 0},
+        {"GET", "/api/tenant", Caller::Dashboard, 1, false, "", 0, 0},
+        {"POST", "/api/tenant/description", Caller::Dashboard, 2, true, "", kDashboardBody, 0},
+        {"GET", "/api/approvals", Caller::Dashboard, 1, false, "listing; deciding has a separate session gate", 0, 0},
+        {"POST", "/api/approvals/decide", Caller::Dashboard, 2, true, "", kDashboardBody, 0},
+        {"GET", "/api/admin/sinks", Caller::Dashboard, 3, false, "", 0, 0},
+        {"POST", "/api/admin/sinks", Caller::Dashboard, 3, false, "", kSinkBody, 0},
+        {"POST", "/api/admin/sinks/test", Caller::Dashboard, 3, false, "", kSinkBody, 0},
+        {"GET", "/api/admin/operators", Caller::Dashboard, 3, false, "", 0, 0},
+        {"POST", "/api/admin/operator/new", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
+        {"GET", "/api/admin/shares", Caller::Dashboard, 3, false, "", 0, 0},
+        {"POST", "/api/admin/share/new", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
+        {"POST", "/api/admin/share/revoke", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
+        {"POST", "/api/admin/operator/revoke", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
+        {"POST", "/api/admin/operator/scope", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
+        {"GET", "/api/admin/agents", Caller::Dashboard, 3, false, "", 0, 0},
+        {"POST", "/api/admin/agent/revoke", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
+        {"POST", "/api/admin/pair-code", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
+        {"POST", "/api/admin/login-code", Caller::Dashboard, 3, false, "", kDashboardBody, 0},
+        {"POST", R"(/api/command/([^/]+))", Caller::Dashboard, 2, true, "", kToolBody, 0},
+        {"GET", R"(/api/image/([^/]+)/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
+        {"GET", R"(/api/logdays/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
+        {"GET", R"(/api/logdownload/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
+        {"GET", R"(/api/log/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
+        {"GET", R"(/api/alert/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
+        {"POST", R"(/api/alert/([^/]+)/clear)", Caller::Dashboard, 2, false, "", 0, 0},
+        {"GET", R"(/api/history/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
+        {"GET", "/api/apps", Caller::Dashboard, 1, false, "", 0, 0},
+        {"GET", R"(/api/thumbtimes/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
+        {"GET", R"(/api/thumb/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
+        {"GET", R"(/api/live/([^/]+))", Caller::Dashboard, 2, false, "liveRefused checks kLiveMinRank", 0, 0},
+        {"GET", R"(/api/live/([^/]+)/stream)", Caller::Dashboard, 2, false, "liveRefused checks kLiveMinRank", 0, 0},
+        {"POST", R"(/api/live/([^/]+)/view)", Caller::Dashboard, 2, false, "liveRefused checks kLiveMinRank", kSmallBody, 0},
+        {"POST", R"(/api/input/([^/]+))", Caller::Dashboard, 2, true, "", kInputBody, 0},
+        {"POST", R"(/api/v/([^/]+)/records)", Caller::Venue, 0, false, "", kVenueBody, 0},
+        {"POST", R"(/api/v/([^/]+)/log)", Caller::Venue, 0, false, "", kLogBody, 0},
+        {"POST", R"(/api/v/([^/]+)/control)", Caller::Venue, 0, false, "", kVenueBody, 0},
+        {"POST", R"(/api/v/([^/]+)/live)", Caller::Venue, 0, false, "", kLiveBody, 0},
+        {"POST", "/mcp", Caller::Mcp, 0, false, "open mode admits everyone", kToolBody, 0},
     };
     return table;
 }
@@ -201,24 +218,182 @@ const char* callerName(Caller caller) {
     return "unknown";
 }
 
-RouteRecorder::RouteRecorder(httplib::Server& svr) : svr_(svr) {}
+const Route* findRoute(const string& method, const string& pattern) {
+    for (const auto& r : routeTable())
+        if ((method == "HEAD" ? "GET" : method) == r.method && pattern == r.pattern) return &r;
+    return nullptr;
+}
+
+namespace {
+using BodyClock = function<chrono::steady_clock::time_point()>;
+
+// Both POST forms use this reader. Its clock starts on the first read, not
+// while the handler checks headers. A stalled recv still has httplib's timeout.
+class BoundedBody {
+public:
+    BoundedBody(const Route& route, const httplib::ContentReader& reader,
+                BodyClock now = [] { return chrono::steady_clock::now(); })
+        : route_(route), reader_(reader), now_(std::move(now)) {}
+
+    httplib::ContentReader reader() {
+        return httplib::ContentReader(
+            [this](httplib::ContentReceiver receive) {
+                start();
+                return finish(reader_(receiver(std::move(receive))));
+            },
+            [this](httplib::FormDataHeader header, httplib::ContentReceiver receive) {
+                start();
+                return finish(reader_(std::move(header), receiver(std::move(receive))));
+            });
+    }
+    int status = 0;
+
+private:
+    void start() {
+        if (!started_) { started_ = true; start_ = now_(); }
+    }
+    bool withinTime() {
+        if (!status && route_.bodySec > 0 && now_() - start_ >= chrono::seconds(route_.bodySec))
+            status = 408;
+        return !status;
+    }
+    httplib::ContentReceiver receiver(httplib::ContentReceiver receive) {
+        return [this, receive](const char* data, size_t n) {
+            if (!withinTime()) return false;
+            if (n > route_.maxBody - bytes_) { status = 413; return false; }
+            bytes_ += n;
+            return receive(data, n);
+        };
+    }
+    bool finish(bool ok) {
+        if (!withinTime()) return false;
+        if (!ok) status = 400;
+        return ok;
+    }
+    const Route& route_;
+    const httplib::ContentReader& reader_;
+    BodyClock now_;
+    chrono::steady_clock::time_point start_{};
+    bool started_ = false;
+    size_t bytes_ = 0;
+};
+
+void plainRefusal(const httplib::Request&, httplib::Response& res, int status, const string& message) {
+    res.status = status;
+    res.set_content(message, "text/plain");
+}
+
+void bodyRefusal(const Refusal& refusal, const Route& route, const httplib::Request& req,
+                 httplib::Response& res, int status) {
+    string message = status == 413 ? "request body over the " + to_string(route.maxBody) + " byte limit"
+                   : status == 408 ? "request body not received within " + to_string(route.bodySec) + " s"
+                   : "could not read the request body (" + to_string(route.maxBody) + " byte limit)";
+    // Replace any body, provider or content headers the handler set before
+    // noticing that the read failed; retain unrelated response headers.
+    res.set_content_provider(0, "text/plain", httplib::ContentProvider{});
+    res.headers.erase("Content-Length");
+    res.headers.erase("Content-Encoding");
+    res.headers.erase("Transfer-Encoding");
+    refusal(req, res, status, message);
+}
+
+// A raw ContentReader otherwise silently switches to multipart parsing on
+// Content-Type, bypassing the raw receiver. Count the entire wire body here;
+// restore the original headers before the handler checks its content type.
+class RawBodyHeaders {
+public:
+    explicit RawBodyHeaders(const httplib::Request& req) {
+        if (!req.is_multipart_form_data()) return;
+        // httplib owns a mutable Request; only its handler view is const.
+        auto& headers = const_cast<httplib::Request&>(req).headers;
+        auto range = headers.equal_range("Content-Type");
+        for (auto it = range.first; it != range.second; ++it) saved_.emplace_back(&it->second, it->second);
+        for (auto& item : saved_) *item.first = "application/octet-stream";
+    }
+    ~RawBodyHeaders() {
+        for (auto& item : saved_) item.first->swap(item.second);
+    }
+private:
+    vector<pair<string*, string>> saved_;
+};
+
+httplib::Server::HandlerWithContentReader bufferedPost(const Route& route, httplib::Server::Handler h,
+                                                       Refusal refusal, BodyClock now = [] {
+                                                           return chrono::steady_clock::now();
+                                                       }) {
+    return [route, h, refusal, now](const httplib::Request& req, httplib::Response& res,
+                                   const httplib::ContentReader& reader) {
+        // httplib owns a mutable Request; its handler API exposes it as const.
+        string& body = const_cast<httplib::Request&>(req).body;
+        body.clear();
+        if (route.maxBody) {
+            BoundedBody bounded(route, reader, now);
+            bool ok;
+            {
+                RawBodyHeaders raw(req);
+                ok = bounded.reader()([&body](const char* data, size_t n) {
+                    body.append(data, n);
+                    return true;
+                });
+            }
+            if (!ok) { bodyRefusal(refusal, route, req, res, bounded.status); return; }
+        }
+        h(req, res);
+    };
+}
+
+httplib::Server::HandlerWithContentReader streamingPost(const Route& route,
+        httplib::Server::HandlerWithContentReader h, Refusal refusal,
+        BodyClock now = [] { return chrono::steady_clock::now(); }) {
+    return [route, h, refusal, now](const httplib::Request& req, httplib::Response& res,
+                                   const httplib::ContentReader& reader) {
+        httplib::ContentReader rawReader([&](httplib::ContentReceiver receive) {
+            RawBodyHeaders raw(req);
+            return reader(std::move(receive));
+        }, [&](httplib::FormDataHeader, httplib::ContentReceiver) {
+            // No route accepts decoded multipart forms; their callbacks omit
+            // framing bytes, so they cannot enforce this wire-body policy.
+            return false;
+        });
+        BoundedBody bounded(route, rawReader, now);
+        h(req, res, bounded.reader());
+        if (bounded.status) bodyRefusal(refusal, route, req, res, bounded.status);
+    };
+}
+} // namespace
+
+RouteRecorder::RouteRecorder(httplib::Server& svr) : svr_(svr), refusal_(plainRefusal) {}
+
+void RouteRecorder::setRefusal(Refusal refusal) { refusal_ = std::move(refusal); }
+
+void RouteRecorder::gate(const string& method, const string& pattern, Gate check) {
+    if (!gates_.emplace(make_pair(method, pattern), std::move(check)).second)
+        throw logic_error("duplicate route gate: " + method + " " + pattern);
+    for (auto& r : seen_) if (r.first == method && r.second == pattern) r.hasGate = true;
+}
+
+const map<pair<string, string>, Gate>& RouteRecorder::gates() const { return gates_; }
 
 httplib::Server& RouteRecorder::Get(const string& pattern, httplib::Server::Handler h) {
-    seen_.emplace_back("GET", pattern);
+    seen_.push_back({"GET", pattern, HandlerKind::Get, gates_.count({"GET", pattern}) != 0});
     return svr_.Get(pattern, std::move(h));
 }
 
 httplib::Server& RouteRecorder::Post(const string& pattern, httplib::Server::Handler h) {
-    seen_.emplace_back("POST", pattern);
-    return svr_.Post(pattern, std::move(h));
+    const auto* route = findRoute("POST", pattern);
+    if (!route) throw logic_error("route not in table: POST " + pattern);
+    seen_.push_back({"POST", pattern, HandlerKind::WrappedPost, gates_.count({"POST", pattern}) != 0});
+    return svr_.Post(pattern, bufferedPost(*route, std::move(h), refusal_));
 }
 
 httplib::Server& RouteRecorder::Post(const string& pattern, httplib::Server::HandlerWithContentReader h) {
-    seen_.emplace_back("POST", pattern);
-    return svr_.Post(pattern, std::move(h));
+    const auto* route = findRoute("POST", pattern);
+    if (!route) throw logic_error("route not in table: POST " + pattern);
+    seen_.push_back({"POST", pattern, HandlerKind::ContentReaderPost, gates_.count({"POST", pattern}) != 0});
+    return svr_.Post(pattern, streamingPost(*route, std::move(h), refusal_));
 }
 
-const vector<pair<string, string>>& RouteRecorder::seen() const { return seen_; }
+const vector<Registration>& RouteRecorder::seen() const { return seen_; }
 
 vector<string> routeProblems(const vector<pair<string, string>>& seen) {
     set<pair<string, string>> tagged, registered;
@@ -235,6 +410,76 @@ vector<string> routeProblems(const vector<pair<string, string>>& seen) {
     return problems;
 }
 
+vector<string> routeProblems(const vector<Registration>& seen) {
+    vector<pair<string, string>> names;
+    for (const auto& r : seen) names.emplace_back(r.first, r.second);
+    auto problems = routeProblems(names);
+    for (const auto& r : seen) {
+        const auto* route = findRoute(r.first, r.second);
+        if (!route) continue;
+        bool needsGate = route->caller == Caller::Dashboard || route->caller == Caller::Venue ||
+                         route->caller == Caller::Mcp;
+        if (r.hasGate != needsGate) problems.push_back("wrong gate policy: " + r.first + " " + r.second);
+        if ((r.first == "GET") != (r.kind == HandlerKind::Get))
+            problems.push_back("wrong handler kind: " + r.first + " " + r.second);
+    }
+    return problems;
+}
+
+namespace {
+// Raw HTTP probes send headers without the promised body, so an early reply
+// proves that neither a read nor 100 Continue was needed. No httplib internals.
+string rawRequest(int port, const string& request) {
+    struct Socket {
+        socket_t fd = socket(AF_INET, SOCK_STREAM, 0);
+        ~Socket() {
+            if (fd == INVALID_SOCKET) return;
+#ifdef _WIN32
+            closesocket(fd);
+#else
+            close(fd);
+#endif
+        }
+    } sock;
+    if (sock.fd == INVALID_SOCKET) return "";
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons((uint16_t)port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(sock.fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) return "";
+    auto deadline = chrono::steady_clock::now() + chrono::seconds(5);
+    auto ready = [&](bool writing) {
+        auto left = chrono::duration_cast<chrono::microseconds>(deadline - chrono::steady_clock::now()).count();
+        if (left <= 0) return false;
+        timeval wait{(long)(left / 1000000), (long)(left % 1000000)};
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(sock.fd, &fds);
+        return select((int)sock.fd + 1, writing ? nullptr : &fds, writing ? &fds : nullptr, nullptr, &wait) > 0;
+    };
+    size_t sent = 0;
+    while (sent < request.size() && ready(true)) {
+        int flags = 0;
+#ifdef MSG_NOSIGNAL
+        flags = MSG_NOSIGNAL;
+#endif
+        auto n = send(sock.fd, request.data() + sent, (int)(request.size() - sent), flags);
+        if (n <= 0) return "";
+        sent += (size_t)n;
+    }
+    if (sent != request.size()) return "";
+    string reply;
+    char data[4096];
+    while (ready(false)) {
+        auto n = recv(sock.fd, data, sizeof(data), 0);
+        if (n <= 0) break;
+        reply.append(data, (size_t)n);
+        if (reply.size() > 64 * 1024) break;
+    }
+    return reply;
+}
+} // namespace
+
 int cmdSelftest(const vector<string>& args) {
     if (args == vector<string>{"--routes"}) {
         for (const auto& r : routeTable())
@@ -242,7 +487,7 @@ int cmdSelftest(const vector<string>& args) {
                  << r.minRole << '\t' << (r.sessionOnly ? 1 : 0) << '\n';
         return 0;
     }
-    int checks = 0, fails = 0;
+    int checks = 0, fails = 0, skipped = 0;
     auto check = [&](const string& what, bool ok) {
         ++checks;
         if (!ok) ++fails;
@@ -384,6 +629,268 @@ int cmdSelftest(const vector<string>& args) {
     }
     check("table entries are unique", unique.size() == routeTable().size());
 
+    {
+        httplib::Server svr;
+        RouteRecorder routes(svr);
+        serveimpl::mountRoutes(svr, routes, serveimpl::ServeOptions{}, fs::path("auth-selftest-unused"));
+        check("mounted handler kinds and gates match table", routeProblems(routes.seen()).empty());
+        size_t noBody = 0, sized = 0, timed = 0;
+        for (const auto& r : routeTable()) {
+            check(string("body policy ") + r.method + " " + r.pattern,
+                  (string(r.method) != "GET" || r.maxBody == 0) &&
+                  r.maxBody <= serveimpl::kMaxPayloadBytes && r.bodySec >= 0 &&
+                  (!(r.caller == Caller::PreAuth || r.caller == Caller::Public) || !r.maxBody || r.bodySec > 0));
+            if (!r.maxBody) ++noBody;
+            else if (r.bodySec) ++timed;
+            else ++sized;
+        }
+        cout << "Body policies: " << noBody << " no body, " << sized << " sized, " << timed << " sized+timed" << endl;
+        for (const auto& r : routes.seen()) {
+            const auto* entry = findRoute(r.first, r.second);
+            bool needsGate = entry && (entry->caller == Caller::Dashboard || entry->caller == Caller::Venue ||
+                                       entry->caller == Caller::Mcp);
+            check("gate and handler " + r.first + " " + r.second,
+                  r.hasGate == needsGate && (r.first == "GET" ? r.kind == HandlerKind::Get :
+                      r.kind == HandlerKind::WrappedPost || r.kind == HandlerKind::ContentReaderPost));
+        }
+    }
+
+    // Fake chunks and a clock advanced by the reader exercise both POST
+    // adapters, including a handler that overwrites an aborted read's reply.
+    struct BodyCase {
+        const char* name;
+        vector<string> chunks;
+        vector<int> seconds;
+        bool readOk;
+        int status;
+    };
+    for (const auto& c : vector<BodyCase>{
+            {"exact limit", {"1234"}, {0}, true, 200},
+            {"limit plus one in one chunk", {"12345"}, {0}, true, 413},
+            {"limit plus one in many chunks", {"12", "34", "5"}, {0, 1, 2}, true, 413},
+            {"deadline between chunks", {"12", "34"}, {0, 11}, true, 408},
+            {"deadline at boundary", {"12", "34"}, {0, 10}, true, 408},
+            {"read error", {"12"}, {0}, false, 400},
+            {"empty body", {}, {}, true, 200}}) {
+        for (bool streaming : {false, true}) {
+            Route route{"POST", "/api/login", Caller::PreAuth, 0, false, "test", 4, 10};
+            chrono::steady_clock::time_point now{};
+            httplib::ContentReader fake([&](httplib::ContentReceiver receive) {
+                for (size_t i = 0; i < c.chunks.size(); ++i) {
+                    now = chrono::steady_clock::time_point{} + chrono::seconds(c.seconds[i]);
+                    if (!receive(c.chunks[i].data(), c.chunks[i].size())) return false;
+                }
+                return c.readOk;
+            }, {});
+            httplib::Request request;
+            httplib::Response response;
+            bool called = false;
+            string received;
+            if (streaming) {
+                auto handler = streamingPost(route, [&](auto&, auto& res, const auto& reader) {
+                    bool ok = reader([&](const char* data, size_t n) { received.append(data, n); return true; });
+                    called = ok;
+                    res.status = ok ? 200 : 400;  // Like OAuth readBody's read-error branch.
+                    res.set_content("handler content", "application/json");
+                }, plainRefusal, [&] { return now; });
+                handler(request, response, fake);
+            } else {
+                auto handler = bufferedPost(route, [&](auto& req, auto& res) {
+                    called = true;
+                    received = req.body;
+                    res.status = 200;
+                }, plainRefusal, [&] { return now; });
+                handler(request, response, fake);
+            }
+            check(string(streaming ? "content reader " : "buffered reader ") + c.name,
+                  response.status == c.status && called == (c.status == 200) &&
+                  (c.status != 200 || received == (c.chunks.empty() ? "" : "1234")) &&
+                  (c.status == 200 || response.get_header_value("Content-Type") == "text/plain") &&
+                  (c.status != 413 || response.body == "request body over the 4 byte limit") &&
+                  (c.status != 408 || response.body == "request body not received within 10 s"));
+        }
+    }
+
+    {
+        Route route{"POST", "/api/logout", Caller::PreAuth, 0, false, "test", 0, 0};
+        bool read = false, called = false;
+        httplib::ContentReader fake([&](auto) { read = true; return false; }, {});
+        httplib::Request request;
+        request.body = "old body";
+        httplib::Response response;
+        bufferedPost(route, [&](auto& req, auto&) { called = req.body.empty(); }, plainRefusal)(request, response, fake);
+        check("bodyless POST calls handler with empty body without reading", called && !read);
+    }
+
+    // Exercise the mounted routes on loopback, in both registry modes. Only
+    // a viewer session and a share are sent; the admin enables closed mode.
+    for (bool openMode : {false, true}) {
+        try {
+            struct TempDir {
+                fs::path path;
+                ~TempDir() { if (!path.empty()) { error_code ec; fs::remove_all(path, ec); } }
+            } temp;
+            auto stamp = chrono::steady_clock::now().time_since_epoch().count();
+            for (int attempt = 0; attempt < 100; ++attempt) {
+                auto path = fs::temp_directory_path() / ("auth-gates-" + to_string(stamp) + '-' + to_string(attempt));
+                if (fs::create_directory(path)) { temp.path = path; break; }
+            }
+            if (temp.path.empty()) throw runtime_error("cannot create gate test directory");
+            fs::create_directory(temp.path / "config");
+            fs::create_directory(temp.path / "state");
+            fs::create_directory(temp.path / "apps");
+            string dir = temp.path.string();
+            string viewer, adminSession;
+            if (!openMode) {
+                if (token::mintOperator(dir, "admin", "admin", {}).empty() ||
+                    token::mintOperator(dir, "viewer", "viewer", {}).empty())
+                    throw runtime_error("cannot mint test operators");
+                adminSession = token::mintSession(dir, "admin");
+                viewer = token::mintSession(dir, "viewer");
+                if (adminSession.rfind("os-", 0) != 0 || viewer.rfind("os-", 0) != 0)
+                    throw runtime_error("cannot mint test sessions");
+            } else viewer = "os-expired-viewer";
+            string share = token::mintShare(dir, {"app:gate-a"}, 600);
+            string agent = token::mintAgent(dir, "gate-a");
+            if (share.empty() || agent.empty()) throw runtime_error("cannot mint test share or agent");
+
+            httplib::Server svr;
+            atomic<int> probeCalls{0};
+            // Instrument a public GET before mounting; the real pre-request
+            // hook still runs against this route's table entry.
+            svr.Get("/api/login/options", [&](auto&, auto& res) { ++probeCalls; res.set_content("probe", "text/plain"); });
+            RouteRecorder routes(svr);
+            serveimpl::ServeOptions opt;
+            opt.threads = 2;
+            serveimpl::mountRoutes(svr, routes, opt, temp.path);
+            int port = svr.bind_to_any_port("127.0.0.1");
+            if (port < 0) {
+                cout << "SKIP gate agreement: cannot listen on 127.0.0.1" << endl;
+                ++skipped;
+                continue;
+            }
+            struct Running {
+                httplib::Server& server;
+                thread worker;
+                ~Running() {
+                    server.stop();
+                    if (worker.joinable()) worker.join();
+                    serveimpl::g_bodyPrecheck = true;
+                }
+            } running{svr, thread([&] { svr.listen_after_bind(); })};
+            svr.wait_until_ready();
+            if (!svr.is_running()) {
+                cout << "SKIP gate agreement: cannot listen on 127.0.0.1" << endl;
+                ++skipped;
+                continue;
+            }
+            httplib::Client client("127.0.0.1", port);
+            client.set_connection_timeout(5);
+            client.set_read_timeout(5);
+            client.set_write_timeout(5);
+            client.set_max_timeout(chrono::seconds(5));
+            string label = openMode ? "open" : "closed";
+            struct CredentialCase { const char* name; string cookie, bearer, app; bool wrongType = false; };
+            vector<CredentialCase> credentials = {
+                {"none", "", "", "gate-a"},
+                {"garbage cookie", "abtoken=garbage", "", "gate-a"},
+                {"garbage bearer", "", "garbage", "gate-a"},
+                {"viewer session", "abtoken=" + viewer, "", "gate-a"},
+                {"share", "abshare=" + share, "", "gate-a"},
+                {"share over viewer", "abshare=" + share + "; abtoken=" + viewer, "", "gate-a"},
+                {"agent wrong app", "", agent, "gate-b"},
+                {"agent wrong content type", "", agent, "gate-a", true},
+            };
+            for (const auto& route : routeTable()) {
+                if (route.caller != Caller::Dashboard && route.caller != Caller::Venue && route.caller != Caller::Mcp)
+                    continue;
+                for (const auto& cred : credentials) {
+                    httplib::Request request;
+                    request.method = route.method;
+                    request.path = route.pattern;
+                    for (size_t at; (at = request.path.find("([^/]+)")) != string::npos;)
+                        request.path.replace(at, 7, cred.app);
+                    request.set_header("Connection", "close");
+                    if (!cred.cookie.empty()) request.set_header("Cookie", cred.cookie);
+                    if (!cred.bearer.empty()) request.set_header("Authorization", "Bearer " + cred.bearer);
+                    string type = "application/json";
+                    bool framed = route.caller == Caller::Venue &&
+                                  (request.path.find("/records") != string::npos || request.path.find("/live") != string::npos);
+                    if (framed) type = frames::kContentType;
+                    if (cred.wrongType) type = "text/plain";
+                    request.set_header("Content-Type", type);
+                    if (request.method == "POST" && route.maxBody) {
+                        if (framed) frames::append(request.body, tc::Json{{"proto", proto::kProto},
+                                                                   {"version", kAnchorboltVersion}}.dump());
+                        else request.body = "{}";
+                        // In open mode these otherwise valid defaults would
+                        // create a share or clear a tenant description. Fail
+                        // input validation after the gate, before any write.
+                        if (openMode && request.path == "/api/admin/share/new") request.body = R"({"days":"invalid"})";
+                        if (openMode && request.path == "/api/tenant/description") request.body = R"({"text":"\u0001"})";
+                    }
+                    serveimpl::g_bodyPrecheck = true;
+                    auto before = client.send(request);
+                    serveimpl::g_bodyPrecheck = false;
+                    auto after = client.send(request);
+                    serveimpl::g_bodyPrecheck = true;
+                    bool same = before && after && before->status == after->status &&
+                                before->get_header_value("WWW-Authenticate") == after->get_header_value("WWW-Authenticate") &&
+                                (before->status < 400 || before->status >= 500 || before->body == after->body);
+                    check("gate agreement " + label + " " + route.method + " " + route.pattern + " / " + cred.name, same);
+                    if (!same) cerr << "  precheck=" << (before ? to_string(before->status) + " " + before->body : "no reply")
+                                    << "; handler=" << (after ? to_string(after->status) + " " + after->body : "no reply") << endl;
+                }
+            }
+            string host = "Host: 127.0.0.1:" + to_string(port) + "\r\nConnection: close\r\n";
+            auto get = client.Get("/api/login/options");
+            int calls = probeCalls;
+            check("GET probe handler runs " + label, get && get->status == 200 && calls == 1);
+            auto reply = rawRequest(port, "GET /api/login/options HTTP/1.1\r\n" + host +
+                                   "Content-Length: 5\r\n\r\nhello");
+            check("GET body refused before handler " + label,
+                  reply.rfind("HTTP/1.1 400 ", 0) == 0 && probeCalls == calls &&
+                  reply.find("this endpoint takes no request body") != string::npos);
+            reply = rawRequest(port, "HEAD /api/login/options HTTP/1.1\r\n" + host +
+                               "Content-Length: 5\r\n\r\n");
+            check("HEAD body refused before handler " + label,
+                  reply.rfind("HTTP/1.1 400 ", 0) == 0 && probeCalls == calls);
+            reply = rawRequest(port, "POST /api/login HTTP/1.1\r\n" + host +
+                               "Transfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n4001\r\n" +
+                               string(kSmallBody + 1, 'x') + "\r\n0\r\n\r\n");
+            check("chunked PreAuth limit " + label, reply.rfind("HTTP/1.1 413 ", 0) == 0 &&
+                  reply.find("request body over the 16384 byte limit") != string::npos);
+            reply = rawRequest(port, "POST /api/login HTTP/1.1\r\n" + host +
+                               "Content-Type: application/json\r\nContent-Length: 20000\r\n\r\n");
+            check("login length refused without reading " + label, reply.rfind("HTTP/1.1 413 ", 0) == 0 &&
+                  reply.find("request body over the 16384 byte limit") != string::npos);
+            reply = rawRequest(port, "POST /api/login HTTP/1.1\r\n" + host +
+                               "Transfer-Encoding: chunked\r\nContent-Type: multipart/form-data; boundary=test\r\n\r\n4001\r\n" +
+                               string(kSmallBody + 1, 'x') + "\r\n0\r\n\r\n");
+            check("multipart cannot bypass raw body limit " + label, reply.rfind("HTTP/1.1 413 ", 0) == 0 &&
+                  reply.find("request body over the 16384 byte limit") != string::npos);
+            reply = rawRequest(port, "POST /api/login HTTP/1.1\r\n" + host +
+                               "Content-Type: multipart/form-data; boundary=test\r\nContent-Length: 10\r\n\r\n--test--\r\n");
+            check("raw read restores handler content type " + label, reply.rfind("HTTP/1.1 415 ", 0) == 0 &&
+                  reply.find("Content-Type: application/json required") != string::npos);
+            reply = rawRequest(port, "POST /api/v/gate-a/live HTTP/1.1\r\n" + host +
+                               "Authorization: Bearer " + agent + "\r\nContent-Type: " + frames::kContentType +
+                               "\r\nContent-Length: " + to_string(kLiveBody + 1) + "\r\n\r\n");
+            check("venue route limit keeps JSON error " + label, reply.rfind("HTTP/1.1 413 ", 0) == 0 &&
+                  reply.find("request body over the " + to_string(kLiveBody) + " byte limit") != string::npos &&
+                  reply.find("\"error\":\"too_large\"") != string::npos);
+            // Venue authentication remains required in open dashboard mode.
+            string path = openMode ? "/api/v/gate-a/control" : "/api/command/gate-a";
+            reply = rawRequest(port, "POST " + path + " HTTP/1.1\r\n" + host +
+                               "Content-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 1000000\r\n\r\n");
+            check("unauthorized body refused without 100 Continue " + label,
+                  reply.rfind("HTTP/1.1 401 ", 0) == 0 && reply.find("100 Continue") == string::npos);
+        } catch (const exception& e) {
+            serveimpl::g_bodyPrecheck = true;
+            check(string("gate agreement: ") + e.what(), false);
+        }
+    }
+
     // Startup repair uses the real registry shapes and both registry writers.
     try {
         namespace fs = std::filesystem;
@@ -479,7 +986,7 @@ int cmdSelftest(const vector<string>& args) {
     } catch (const exception& e) {
         check(string("identifier repair: ") + e.what(), false);
     }
-    cout << "auth-selftest: " << checks - fails << " passed, " << fails << " failed" << endl;
+    cout << "auth-selftest: " << checks - fails << " passed, " << fails << " failed, " << skipped << " skipped" << endl;
     return fails ? 1 : 0;
 }
 
