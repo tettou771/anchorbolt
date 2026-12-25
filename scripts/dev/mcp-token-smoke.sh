@@ -168,7 +168,9 @@ export APP_PIDFILE=$T/app.pid APP_REQS=$T/reqs.jsonl APP_ENV=$T/env.jsonl
 start_serve() {
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
-    for _ in $(seq 50); do
+    local deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$SERVE_PID" 2>/dev/null || break
         curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
@@ -181,14 +183,17 @@ field() { curl -s --max-time 2 "$URL/api/apps" | jq -r ".[] | select(.id == \"sm
 # $1 = log file, rest = extra start args. Clears the app's request and env logs.
 launch() {
     local lf=$1; shift
+    START_LOG=$lf
     rm -f "$T/app.pid"
     : > "$T/reqs.jsonl"
     : > "$T/env.jsonl"
-    "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" --watchdog-timeout 6 "$@" >> "$lf" 2>&1 &
+    "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" --watchdog-timeout 30 "$@" >> "$lf" 2>&1 &
     START_PID=$!; ab_track_pid "$START_PID"
 }
 wait_app() {  # wait for an app pid other than $1; prints it
-    for _ in $(seq 300); do
+    local deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$START_PID" 2>/dev/null || break
         local a; a=$(app_pid)
         if [ -n "$a" ] && [ "$a" != "${1:-}" ] && kill -0 "$a" 2>/dev/null; then
             echo "$a"; return 0
@@ -197,12 +202,24 @@ wait_app() {  # wait for an app pid other than $1; prints it
     done
     return 1
 }
-wait_log() {  # $1 = file, $2 = fixed string; up to 15 s
-    for _ in $(seq 150); do
-        grep -qF -- "$2" "$1" 2>/dev/null && return 0
-        sleep 0.1
+wait_venue() {  # seconds, condition command...
+    local deadline=$((SECONDS + $1)); shift
+    while kill -0 "$START_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+        "$@" >/dev/null 2>&1 && return 0
+        sleep 0.2
     done
     return 1
+}
+wait_log() {  # $1 = file, $2 = fixed string; up to 30 s
+    wait_venue 30 grep -qF -- "$2" "$1" || {
+        result FAIL "venue never logged '$2'; see $1"; exit 1;
+    }
+}
+req_at_least() { [ "$(nreq "$1")" -ge "$2" ]; }
+wait_requests() {
+    wait_venue 15 req_at_least "$1" "$2" || {
+        result FAIL "app requests never reached $2 for $1; see $START_LOG and $T/reqs.jsonl"; exit 1;
+    }
 }
 stop_start() {
     [ -n "$START_PID" ] || return 0
@@ -218,7 +235,7 @@ nreq() {  # jq filter over the request log; prints the count of matches
 token_file() { ls "$STATE_BASE"/smokeapp-*/mcp-token 2>/dev/null | head -1; }
 any_token_file() { ls "$STATE_BASE"/smokeapp-*/mcp-token >/dev/null 2>&1; }
 mcp_status() {  # $@ = extra curl args; prints the HTTP status of a tools/list
-    curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' "$@" \
+    curl -s --max-time 30 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' "$@" \
         -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' "http://127.0.0.1:$MCP_PORT/mcp"
 }
 cmd() {  # $1 = JSON body; prints the reply
@@ -235,27 +252,25 @@ log "a. --mcp-token with a fleet server"
 A_LOG=$T/start-a.log
 launch "$A_LOG" --mcp-token --server "$URL" --token "$TOKEN" --log-dir "$VLOG" --thumb-interval 1
 A=$(wait_app) || { echo "app never started; see $A_LOG" >&2; exit 1; }
-wait_log "$A_LOG" "app healthy" || true
+wait_log "$A_LOG" "app healthy"
 TOK=$(env_token "$A")
 check "a. the app got a 64-hex TRUSSC_MCP_TOKEN" eval '[[ "$TOK" =~ ^[0-9a-f]{64}$ ]]'
-for _ in $(seq 100); do
-    [ "$(field .live)" = true ] && [ "$(field '.health.app.pid // .health.venue.pid // empty')" = "$A" ] && break
-    sleep 0.2
-done
+reported() { [ "$(field .live)" = true ] && [ "$(field '.health.app.pid // .health.venue.pid // empty')" = "$A" ]; }
+wait_venue 60 reported || { result FAIL "server never saw this venue/app; see $A_LOG and $T/serve.log"; exit 1; }
 R1=$(cmd '{"action":"call","tool":"tc_count"}')
 R2=$(cmd '{"action":"list_tools"}')
 check "a. relayed call answered" [ "$(jq -r .ok <<<"$R1")" = true ]
 check "a. relayed list_tools answered" [ "$(jq -r '.result.tools | length' <<<"$R2" 2>/dev/null)" = 6 ]
 SEQ=
-for _ in $(seq 40); do
-    s=$(curl -s -o /dev/null -D - "$URL/api/live/smoke" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-seq" {print $2}')
-    [ -n "$s" ] && SEQ=$s
-    sleep 0.15
-done
+live_frame() {
+    SEQ=$(curl -s --max-time 2 -o /dev/null -D - "$URL/api/live/smoke" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-live-seq" {print $2}')
+    [ -n "$SEQ" ]
+}
+wait_venue 30 live_frame || { result FAIL "live frames never arrived; see $A_LOG and $T/serve.log"; exit 1; }
 check "a. live view delivers frames (seq ${SEQ:-none})" [ -n "$SEQ" ]
-sleep 3   # a thumbnail and status image round
 for what in 'tools/list' tc_get_health tc_get_status tc_get_status_image tc_get_alerts tc_get_screenshot tc_count; do
     if [ "$what" = tools/list ]; then f='.method == "tools/list"'; else f=".tool == \"$what\""; fi
+    wait_requests "$f and .auth" 1
     check "a. $what reached the app with the right Bearer" [ "$(nreq "$f and .auth")" -ge 1 ]
 done
 check "a. no request from start without the right Bearer ($(nreq '.auth | not') rejected)" \
@@ -269,13 +284,15 @@ check "a. token file next to the supervisor lock" [ -e "$(dirname "$TF")/supervi
 check "a. token file holds the app's token" [ "$(cat "$TF")" = "$TOK" ]
 check "a. token file mode 600 (got $(ab_stat "$TF" mode))" [ "$(ab_stat "$TF" mode)" = 600 ]
 check "a. start logs where the token file is" grep -qF "read it from $TF" "$A_LOG"
-ab_kill_pid KILL "$A"
+ab_kill_pid KILL "$A" || { result FAIL "app could not be killed for token restart; see $A_LOG"; exit 1; }
 B=$(wait_app "$A") || { echo "no restart; see $A_LOG" >&2; exit 1; }
-wait_log "$A_LOG" "app healthy again" || true
+# The restarted app's first healthy poll: a second "app healthy" line.
+healthy_twice() { [ "$(grep -cF -- '] app healthy (' "$A_LOG")" -ge 2 ]; }
+wait_venue 30 healthy_twice || { result FAIL "restarted app never logged healthy; see $A_LOG"; exit 1; }
 TOK2=$(env_token "$B")
 check "a. a restart gets a new token" eval '[[ "$TOK2" =~ ^[0-9a-f]{64}$ ]] && [ "$TOK2" != "$TOK" ]'
 check "a. the token file follows it" [ "$(cat "$(token_file)")" = "$TOK2" ]
-sleep 2
+wait_requests ".pid == $B and .tool == \"tc_get_health\" and .auth" 1
 check "a. after the restart start still gets through ($(nreq ".pid == $B and (.auth | not)") rejected)" \
     eval '[ "$(nreq ".pid == $B and .tool == \"tc_get_health\" and .auth")" -ge 1 ] && [ "$(nreq ".pid == $B and (.auth | not)")" = 0 ]'
 stop_start
@@ -343,7 +360,7 @@ E_LOG=$T/start-e.log
 APP_FORCE_TOKEN=set-in-code launch "$E_LOG" --no-server
 A=$(wait_app) || { echo "app never started; see $E_LOG" >&2; exit 1; }
 wait_log "$E_LOG" "answered 401"
-sleep 3
+wait_requests '.status == 401' 2
 check "e. one clear 401 line" \
     [ "$(grep -c "the app's MCP server answered 401: it requires a token start does not have" "$E_LOG")" = 1 ]
 check "e. requests were refused" [ "$(nreq '.status == 401')" -ge 2 ]
@@ -354,7 +371,7 @@ E2_LOG=$T/start-e2.log
 APP_FORCE_TOKEN=set-in-code launch "$E2_LOG" --no-server --mcp-token
 A=$(wait_app) || { echo "app never started; see $E2_LOG" >&2; exit 1; }
 wait_log "$E2_LOG" "answered 401"
-sleep 3
+wait_requests '.status == 401' 2
 check "e. one 401 line naming a rejected token" \
     [ "$(grep -c "answered 401: it does not accept start's token" "$E2_LOG")" = 1 ]
 stop_start
