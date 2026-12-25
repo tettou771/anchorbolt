@@ -1,10 +1,10 @@
 #pragma once
 
 // End-to-end encryption core (stage 1: formats and primitives, not yet used
-// by start or serve). Venues seal records to the tenant's public key; only
-// browsers and devices that hold the tenant's private key can open them.
-// serve stores and relays ciphertext. docs/ARCHITECTURE.md, "E2E encryption
-// (core, not yet active)", has the same formats in prose.
+// by start or serve). HPKE encrypts to the tenant's public key; only holders
+// of the tenant's private key can open the ciphertext.
+// docs/ARCHITECTURE.md, "E2E encryption (core, not yet active)", has the same
+// formats in prose.
 //
 // Everything is hybrid: a key exchange of X25519 AND ML-KEM-768, a signature
 // of Ed25519 AND ML-DSA-44. Breaking one half of either gains nothing.
@@ -43,8 +43,8 @@
 //   against a quantum attacker): never use its bytes as an id or to detect
 //   a replay.
 //
-// AAD (bound into every envelope; built by both ends from the plaintext
-// record metadata, never sent as such):
+// AAD (built by both ends from the plaintext record metadata, never sent
+// as such), used with HPKE info "anchorbolt/e2e/v1/" + kindName(kind):
 //   u8     ver          1
 //   str16  tenant_id
 //   str16  app_id
@@ -53,71 +53,22 @@
 //   i64    time_ms      Unix ms
 //   str16  key_id       the tenant key's id (16 bytes, see keyId)
 //
-// Envelope:
-//   u8     ver          1
-//   u16    kem_id       0x647a
-//   u16    kdf_id       0x0001 HKDF-SHA256
-//   u16    aead_id      0x0002 AES-256-GCM
-//   u16    sig_id       0x0027
-//   str16  key_id       tenant key id, also in the AAD
-//   1120   enc          HPKE encapsulated key: ML-KEM-768 ct (1088) | X25519 (32)
-//   u32    ct_len       >= 16
-//   ct_len ct           HPKE ciphertext (AES-GCM tag included)
-//   str16  venue_key_id the sealing venue's key id (16 bytes, see venueKeyId)
-//   2484   sig          by the venue over
-//                       "anchorbolt/e2e/v1/envelope-sig" | u32 len(AAD) | AAD
-//                       | every envelope byte before sig
-//   Nothing may follow sig. HPKE info = "anchorbolt/e2e/v1/" + kindName(kind).
+// Envelope format version 1 was used by an earlier signed form. No future
+// envelope format reuses version 1.
 //
 // Records under an exported key (log / heartbeat chunks, live frames): the
-// envelope's HPKE context exports a 32-byte key ("chunk-key" or "live-key"),
-// then each record is AES-256-GCM with
+// key is 32 bytes, exported from an HPKE context ("chunk-key" or "live-key").
+// Each record is AES-256-GCM with
 //   nonce = 4 zero bytes | u64 counter
 //   AAD   = u8 ver(1) | u8 kind | u64 counter | str16 header
 // where header is the record's plaintext header (for live: step, width,
-// crop, window size, as sent). A new connection always seals a new envelope
-// and so exports a new key: a counter never restarts under the same key.
+// crop, window size, as sent). A new connection uses a new HPKE context
+// and exports a new key: a counter never restarts under the same key.
 //
 // Tenant key hash (key_id and the pairing code):
 //   SHA-256("anchorbolt/tenant-key/v1" | str16 tenant_id | keys)
 //   key_id = its first 16 bytes; pairing code = base32 (RFC 4648, no
 //   padding) of its first 20 bytes, 32 characters, 160 bits.
-//
-// Venue key id: first 16 bytes of
-//   SHA-256("anchorbolt/venue-key/v1" | keys)
-//
-// The tenant has two secrets, in two types and two exported forms:
-//   TenantSecret      decrypts; every member and device gets it.
-//     "anchorbolt/tenant-decrypt-key/v1" | str16 tenant_id | u16 kem_id
-//     | 32 KEM seed
-//   TenantSigningKey  signs venue certificates and rotation statements;
-//                     admins only.
-//     "anchorbolt/tenant-signing-key/v1" | str16 tenant_id | u16 sig_id
-//     | 32 ML-DSA seed | 32 Ed25519 seed
-//
-// Venue certificate (made in an admin's browser with the tenant's signing key
-// when it approves the pairing of one app):
-//   u8 ver(1) | u16 sig_id | str16 tenant_id | str16 app_id | u64 generation
-//   | keys (the venue's) | sig
-//   sig over "anchorbolt/venue-cert/v1" | every byte before sig.
-// One certificate per app: it says "this venue key may speak for this app".
-// A machine that supervises several apps keeps one venue key and holds one
-// certificate per app. Opening or verifying an envelope needs a certificate
-// that verified (VerifiedVenue) for the envelope's tenant AND app_id, so a
-// venue can never pass its data off as another app's. Callers find the
-// certificate by the app (app -> its certificate), never by the envelope's
-// venue_key_id. The generation starts at 1 and grows each time the app gets
-// another certificate. The verifier remembers, per app, the highest
-// generation it has accepted and that certificate's venue key id
-// (RememberedCert): a lower generation, or another key at the same one, is
-// refused, so an old certificate cannot be played back.
-// A certificate stays valid while the tenant's signing key is unchanged. When
-// only the decryption key is replaced, nothing is re-issued, but the same
-// bytes must be verified again under the new tenant public key: open()
-// refuses a VerifiedVenue made under the old one. When the signing key is
-// replaced every certificate is re-issued, and each app's generation
-// continues from its last value. It never restarts at 1, or readers that
-// remember the earlier one refuse the new certificate.
 //
 // Rotation statement (new tenant keys, signed by the current signing key):
 //   u8 ver(1) | u16 sig_id | str16 tenant_id | 32 from_hash | u64 generation
@@ -128,18 +79,12 @@
 //   the decryption key can be replaced on its own: a statement of an earlier
 //   step, signed by the same signing key, takes nobody back.
 //
-// Live stream setup: an envelope of kind Live whose plaintext is
-//   u8 ver(1) | u8 len | browser nonce (16-64 bytes)
-// The browser checks that the nonce is the one it sent for this stream, then
-// uses the exported "live-key" for the frames.
-//
 // Threads: every call is safe from any thread (PSA calls are serialized
 // internally). If PSA fails to initialise, every operation fails: no key is
 // made and nothing is sealed or opened.
 
 #include <array>
 #include <cstdint>
-#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -168,7 +113,6 @@ constexpr uint16_t kAeadAes128Gcm = 0x0001;   // key schedule vectors only
 constexpr uint16_t kAeadAes256Gcm = 0x0002;
 constexpr size_t kKeyIdLen = 16;
 constexpr size_t kPairingHashBytes = 20;
-constexpr size_t kMinBrowserNonce = 16, kMaxBrowserNonce = 64;
 
 // 32 secret bytes, wiped when destroyed.
 struct Secret32 {
@@ -212,8 +156,7 @@ bool kemPublicValid(const KemPublic& pk);
 // ML-KEM key. A changed ML-KEM half gives another secret, not an error.
 bool kemEncap(const KemPublic& pk, KemEnc& enc, Secret32& ss, const Bytes* eseed = nullptr);
 bool kemDecap(const Secret32& seed, const KemEnc& enc, Secret32& ss);
-// How many kemDecap() calls there were. For the selftest: a bad signature
-// must stop open() before the private key is used.
+// How many kemDecap() calls there were; for the selftest.
 uint64_t kemDecapCount();
 
 // The check of a signature public key that came from outside. The Ed25519 half
@@ -288,10 +231,8 @@ enum class Kind : uint8_t {
     Health = 5,      // health replies
     Event = 6,       // event bodies (alerts included)
     Meta = 7,        // app name and descriptions
-    Live = 8,        // live stream setup
-    // 9 is reserved (the tenant decryption key wrapped for a member or
-    // device): it needs a format of its own, as an Envelope is always signed
-    // by a venue. Refused everywhere until then; never use it for another kind.
+    Live = 8,        // live stream
+    // 9 is reserved: never used by any format; refused everywhere.
 };
 // "log", "thumb", ... ; nullptr for a value outside the enum.
 const char* kindName(Kind k);
@@ -309,48 +250,22 @@ struct Meta {
 // Empty when a name is not valid UTF-8 or longer than 65535 bytes.
 Bytes buildAad(const Meta& m, const Bytes& keyId);
 
-struct Envelope {
-    uint8_t ver = kVersion;
-    uint16_t kem = kKemMlkem768X25519, kdf = kKdfHkdfSha256, aead = kAeadAes256Gcm;
-    uint16_t sigId = kSigMldsa44Ed25519;
-    Bytes keyId;
-    KemEnc enc{};
-    Bytes ct;
-    Bytes venueKeyId;
-    Signature sig{};
-};
-Bytes encodeEnvelope(const Envelope& e);
-// Strict: exact lengths, nothing trailing. Any ver/suite is decoded; open()
-// and verifyEnvelope() refuse what they do not support.
-std::optional<Envelope> decodeEnvelope(const Bytes& b);
-// The bytes the venue signs: tag | u32 len(aad) | aad | envelope before sig.
-Bytes envelopeSigInput(const Bytes& aad, const Envelope& e);
-
 // The tenant's public half, as venues hold it.
 struct TenantPublic {
     std::string tenantId;
     KemPublic kem{};
     SigPublic sig{};
 };
-// What every member holds: it decrypts, and that is all it can do.
+// The KEM seed with the tenant's public keys.
 struct TenantSecret {
     TenantPublic pub;
     Secret32 kemSeed;
 };
-// What only admins hold. A separate type with no conversion to or from
-// TenantSecret, and nothing takes both, so that sharing the one can never
-// carry the other along.
+// The tenant's composite signing key.
 struct TenantSigningKey {
     std::string tenantId;
     SigPair key;
 };
-// The exported forms (see the top). Importing needs the tenant public keys
-// the caller already trusts and fails when the secret is not theirs. Each
-// refuses the other's form. Empty / nullopt on failure; the caller wipes.
-Bytes exportTenantSecret(const TenantSecret& s);
-std::optional<TenantSecret> importTenantSecret(const Bytes& b, const TenantPublic& pinned);
-Bytes exportTenantSigningKey(const TenantSigningKey& k);
-std::optional<TenantSigningKey> importTenantSigningKey(const Bytes& b, const TenantPublic& pinned);
 
 // These fail closed when hashing fails: nullopt / empty.
 std::optional<Key32> tenantKeyHash(const TenantPublic& t);
@@ -360,95 +275,9 @@ std::string pairingCode(const TenantPublic& t);    // 32 base32 characters, empt
 // False when hashing fails, and for a tenant key that sigPublicValid() refuses.
 bool pairingCodeMatches(const TenantPublic& t, const std::string& code);
 
-// The venue's keys: a KEM key (for data sent to the venue later, e.g. live
-// input) and a signature key (signs every envelope).
-struct VenueKey {
-    KemPair kem;
-    SigPair sig;
-};
-struct VenuePublic {
-    KemPublic kem{};
-    SigPublic sig{};
-};
-VenuePublic venuePublic(const VenueKey& v);
-Bytes venueKeyId(const VenuePublic& v);   // 16 bytes, empty on failure
-
-class VerifiedVenue;
-
-// What a reader has to remember of one app's certificate between runs: the
-// highest generation it accepted and the venue key id at that generation.
-// verifyVenueCert() cannot be called without one. There is no default: a
-// reader that has never accepted a certificate for the app says none().
-class RememberedCert {
-public:
-    static RememberedCert none();
-    // From storage. Generation 0 or an id that is not 16 bytes (never
-    // written, damaged) makes a memory under which every certificate is
-    // refused.
-    static RememberedCert of(uint64_t generation, const Bytes& venueKeyId);
-    // A higher generation, or the same one with the same venue key.
-    bool allows(uint64_t generation, const Bytes& venueKeyId) const;
-private:
-    RememberedCert() = default;
-    bool none_ = false;
-    uint64_t generation_ = 0;
-    Bytes venueKeyId_;
-};
-
-// A venue certificate that verified under a tenant key. Only
-// verifyVenueCert() makes one, so open() and verifyEnvelope() cannot be
-// handed an unchecked venue key.
-class VerifiedVenue {
-public:
-    const std::string& tenantId() const { return tenantId_; }
-    const std::string& appId() const { return appId_; }
-    uint64_t generation() const { return generation_; }
-    const VenuePublic& venue() const { return venue_; }
-    const Bytes& venueKeyId() const { return venueKeyId_; }
-    // What to store and pass for this app's next certificate.
-    RememberedCert remembered() const { return RememberedCert::of(generation_, venueKeyId_); }
-    const Bytes& tenantKeyId() const { return tenantKeyId_; }   // the key that signed it
-private:
-    VerifiedVenue() = default;
-    std::string tenantId_, appId_;
-    uint64_t generation_ = 0;
-    VenuePublic venue_;
-    Bytes venueKeyId_, tenantKeyId_;
-    friend std::optional<VerifiedVenue> verifyVenueCert(const Bytes& cert,
-                                                        const TenantPublic& tenant,
-                                                        const std::string& expectedAppId,
-                                                        const RememberedCert& remembered);
-};
-std::optional<VenueKey> venueKeyGenerate();
-
-// Where start keeps the venue key: <state base>/venue-key.json.
-std::filesystem::path venueKeyPath();
-// Load the venue key from `file`, or create it (owner-only) when the file
-// does not exist. A file that exists but is unreadable, malformed, does not
-// match its own public keys, or (POSIX) can be read by other users is an
-// error, never silently replaced: err says what to do. When several processes
-// create it at once, all of them return the key of the one that was first.
-std::optional<VenueKey> loadOrCreateVenueKey(const std::filesystem::path& file, std::string* err);
-
-// What a sealed envelope may also hand back: a key exported from its HPKE
-// context for the records that follow.
+// A key exported from an HPKE context for the records that follow.
 enum class Export { None, ChunkKey, LiveKey };
 const char* exportLabel(Export e);   // "chunk-key" / "live-key"
-
-// Seal `pt` to the tenant and sign it with the venue key. With exp != None,
-// *exported receives the 32-byte record key. Empty on failure.
-std::optional<Bytes> seal(const Meta& m, const TenantPublic& to, const VenueKey& from,
-                          const Bytes& pt, Export exp = Export::None,
-                          Secret32* exported = nullptr);
-// Verify the venue signature (both halves) and the suite without any secret
-// (what serve can do). The AAD is rebuilt from m and the envelope's key_id. `from` must
-// be the certificate of m.appId under m.tenantId; anything else fails.
-bool verifyEnvelope(const Meta& m, const Bytes& envelope, const VerifiedVenue& from);
-// Verify as above, check that the certificate was signed by this tenant key
-// and that key_id is this tenant key's, then open. Empty on any failure.
-std::optional<Bytes> open(const Meta& m, const Bytes& envelope, const TenantSecret& tenant,
-                          const VerifiedVenue& from, Export exp = Export::None,
-                          Secret32* exported = nullptr);
 
 // --- records under an exported key ---
 
@@ -488,45 +317,6 @@ private:
     bool any_ = false;
     uint64_t last_ = 0;
 };
-
-// --- live stream setup ---
-
-// m.kind must be Kind::Live. *liveKey receives the frame key.
-std::optional<Bytes> liveSetupSeal(const Meta& m, const TenantPublic& to, const VenueKey& from,
-                                   const Bytes& browserNonce, Secret32& liveKey);
-std::optional<Secret32> liveSetupOpen(const Meta& m, const Bytes& envelope,
-                                      const TenantSecret& tenant, const VerifiedVenue& from,
-                                      const Bytes& browserNonce);
-
-// --- venue certificate ---
-
-struct VenueCert {
-    uint8_t ver = kVersion;
-    uint16_t sigId = kSigMldsa44Ed25519;
-    std::string tenantId, appId;
-    uint64_t generation = 0;   // 1, 2, ... per app; 0 is refused on both sides
-    VenuePublic venue;
-    Signature sig{};
-};
-Bytes encodeVenueCert(const VenueCert& c);
-// Refuses a venue key of any other suite than the one above.
-std::optional<VenueCert> decodeVenueCert(const Bytes& b);
-Bytes venueCertSigInput(const VenueCert& c);
-// Sign with the tenant's signing key; returns the encoded certificate. Empty
-// when the key is another tenant's, the generation is 0 or a name is not
-// valid UTF-8.
-Bytes signVenueCert(VenueCert c, const TenantSigningKey& key);
-// expectedAppId: the app the caller asked a certificate for. Without it, a
-// server could answer with another app's old certificate, and storing that
-// would take the other app back to an old venue key.
-// Decode, then check version, suite, tenant id, app id, that `remembered`
-// (what the caller has kept for this app) allows its generation and venue key, the
-// tenant signature (over the bytes as they arrived), and that the venue's
-// keys pass kemPublicValid() and sigPublicValid(). Generation 0 is always
-// refused.
-std::optional<VerifiedVenue> verifyVenueCert(const Bytes& cert, const TenantPublic& tenant,
-                                             const std::string& expectedAppId,
-                                             const RememberedCert& remembered);
 
 // --- rotation statement ---
 

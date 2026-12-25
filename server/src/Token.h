@@ -46,7 +46,10 @@
 // operator registry = open dashboard (bootstrap path), unless
 // `serve --require-auth`; a registry that is present but corrupt denies
 // everything instead. All registry writes are atomic (temp file + rename), and
-// those of operators.json are made under operators.lock.
+// operators, sessions and codes use operators.lock -> sessions.lock -> codes.lock
+// in the data dir. Binding changes, removal and replacement end sessions and
+// login codes under those locks. shares.lock and apps.lock cover shares and the
+// app roster, each held alone.
 // Verification checks the file per request: revocation is instant, no
 // sessions to invalidate. (The app roster is parsed once and reused while a
 // stat of the file shows it unchanged; any rewrite, by serve or the CLI,
@@ -167,7 +170,10 @@ bool inScope(const Operator& op, const std::string& appId,
 // Mint (or replace) an operator. Returns the plaintext "op-..." token
 // (shown once). Empty on invalid role (*how is NotFound) or write failure.
 // Replacing makes a new operator: the AI clients the old one had connected stop
-// working, and any OpenID Connect binding is dropped.
+// working, sessions and login codes end, and any OpenID Connect binding is dropped.
+// Ends leftover sessions and login codes even if the name is absent; a later
+// operator of the same name never inherits them. Cleanup failure refuses the mint
+// (Failed), leaving the operator registry unchanged. Missing files are fine.
 std::string mintOperator(const std::string& dataDir, const std::string& name,
                          const std::string& role,
                          const std::vector<std::string>& scope, Stored* how = nullptr);
@@ -176,8 +182,9 @@ std::string mintOperator(const std::string& dataDir, const std::string& name,
 // risk of changing the role). Returns the new token, or empty if not found.
 std::string renewOperator(const std::string& dataDir, const std::string& name, Stored* how = nullptr);
 
-// Remove an operator (and, implicitly, all their sessions — verifyOperator
-// resolves sessions through operators.json, so an absent operator is dead).
+// Remove an operator and end their sessions and login codes. Cleanup failure
+// does not block removal: credentials of an absent operator cannot authenticate.
+// mintOperator ends any leftovers so a later operator of the same name never inherits them.
 Stored revokeOperator(const std::string& dataDir, const std::string& name);
 
 // Replace an operator's scope.
@@ -185,13 +192,13 @@ Stored setOperatorScope(const std::string& dataDir, const std::string& name,
                         const std::vector<std::string>& scope);
 
 // Bind an OpenID Connect identity, ensuring the operator has an id.
-// A different existing pair requires replace; replacement ends their sessions.
+// A different existing pair requires replace; replacement ends sessions and login codes.
 // NotFound = no such operator; Failed also covers invalid inputs or a pair
 // already held by another operator. Neither refusal changes the registry.
 Stored bindOperatorOidc(const std::string& dataDir, const std::string& name,
                         const std::string& iss, const std::string& sub, bool replace = false);
 
-// Remove a binding and end the operator's sessions. Ok also when the operator already had none.
+// Remove a binding and end sessions and login codes. Ok also with no binding.
 Stored unbindOperatorOidc(const std::string& dataDir, const std::string& name);
 
 // Operators as a JSON array [{name, role, scope, created, oidc?}] for admin UIs.
@@ -244,10 +251,20 @@ struct OidcSession {
     std::string iss, sub;
     std::optional<int64_t> authTime;
 };
+// Holds operators -> sessions. Empty + NotFound if the operator is gone or its
+// binding differs from oidc; Busy/Failed on lock or registry failure.
 std::string mintSession(const std::string& dataDir, const std::string& name,
-                        const OidcSession* oidc = nullptr);
-// The caller supplies an already drawn token.
-std::string mintSession(const std::string& dataDir, const std::string& name, const std::string& tok);
+                        const OidcSession* oidc = nullptr, Stored* how = nullptr);
+
+// Exchange a current op- credential for a session under operators -> sessions.
+// Empty + NotFound if invalid; Busy/Failed on lock or registry failure.
+std::string sessionForCredential(const std::string& dataDir, const std::string& credential,
+                                  Operator* who = nullptr, Stored* how = nullptr);
+
+// Mint for the unique operator bound to iss + sub under operators -> sessions.
+// Empty + NotFound if none or ambiguous; Busy/Failed on lock or registry failure.
+std::string mintOidcSession(const std::string& dataDir, const OidcSession& oidc,
+                            Operator* who = nullptr, Stored* how = nullptr);
 
 // End a session now (logout). False if it was not found.
 bool revokeSession(const std::string& dataDir, const std::string& tok);
@@ -262,14 +279,30 @@ int revokeLoginCodesOf(const std::string& dataDir, const std::string& name);
 // --- 6-digit codes (single-use, TTL) ---
 
 // Mint a 6-digit code. kind = "pair" | "login", subject = app-id | operator.
-// Returns the code; collisions with live codes are avoided.
+// Returns a code unique among live codes; empty + Busy/Failed on lock or registry failure.
+// Login holds operators -> sessions -> codes and returns NotFound if subject
+// is gone or a nonempty op-/os- credential no longer holds. A nonempty
+// adminCredential must hold for a stored admin under those same locks, else
+// empty + NotFound with *denied = true (false otherwise). Pair holds codes and
+// ignores both credentials.
+// Random-source exceptions propagate before any write.
 std::string mintCode(const std::string& dataDir, const std::string& kind,
-                     const std::string& subject, int ttlSec);
+                     const std::string& subject, int ttlSec, Stored* how = nullptr,
+                     const std::string& credential = "",
+                     const std::string& adminCredential = "", bool* denied = nullptr);
 
 // Redeem (and consume) a code. Returns {kind, subject} on success; nullopt if
-// unknown or expired. Expired/matched entries are erased either way.
+// unknown or expired (NotFound). Holds codes; expired/matched entries are erased
+// either way. Busy/Failed consumes nothing; Ok means redeemed.
 std::optional<std::pair<std::string, std::string>> redeemCode(
-    const std::string& dataDir, const std::string& code);
+    const std::string& dataDir, const std::string& code, Stored* how = nullptr);
+
+// Consume any kind of code under operators -> sessions -> codes; a live login
+// code for an existing operator stores the caller's already drawn os- token.
+// Saves codes before sessions. Returns sessionToken and sets name on success;
+// empty + NotFound for invalid codes or a missing operator, Busy/Failed otherwise.
+std::string loginWithCode(const std::string& dataDir, const std::string& code,
+                           const std::string& sessionToken, std::string& name, Stored* how = nullptr);
 
 // --- share links (viewer-scoped tokens delivered as a URL) ---
 
@@ -283,5 +316,8 @@ tc::Json listShares(const std::string& dataDir);
 
 // Revoke a share by its hash prefix (from listShares). False if none matched.
 bool revokeShare(const std::string& dataDir, const std::string& hashPrefix);
+
+// Registry locking and single-use code checks, in scratch data directories.
+int cmdSelftest(const std::vector<std::string>& args);
 
 } // namespace token
