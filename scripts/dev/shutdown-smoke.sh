@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shutdown smoke test (Linux): how a venue (`anchorbolt start`) that is being
+# Shutdown smoke test (Linux/macOS): how a venue (`anchorbolt start`) that is being
 # stopped tells the fleet server (`anchorbolt-server serve`). A tiny app (a
 # shell loop) is supervised by each venue; the venue talks to the server
 # through a small TCP proxy, so the test can make the server unreachable
@@ -38,7 +38,9 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
@@ -50,7 +52,11 @@ done
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port SPORT PPORT MCP
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-shutdownsmoke.XXXXXX")
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-shutdownsmoke.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 # start looks for remote desktop tools under this (empty) root instead of the
 # real install paths (a test hook), so none installed here is ever run.
@@ -65,14 +71,18 @@ SERVE_PID= PROXY_PID= VPID=
 # Every process this test started: pid -> its start time. A signal goes only
 # to a pid recorded here that still has that start time and runs something
 # under $T (a recycled pid is never hit).
-declare -A OWN
+OWN_PIDS=()
+OWN_STARTS=()
 FAILS=0
+SKIPS=0
 RESULTS=()
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 result() {  # $1 = PASS/FAIL, $2 = text
     RESULTS+=("$1 $2"); log "$1 $2"
     [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    [ "$1" = SKIP ] && SKIPS=$((SKIPS + 1))
+    return 0
 }
 check() {  # $1 = text, rest = test command
     local what=$1; shift
@@ -80,38 +90,54 @@ check() {  # $1 = text, rest = test command
 }
 
 started() { ps -o lstart= -p "$1" 2>/dev/null; }
-own() {  # record pids this test started
+own() {  # record only PIDs launched by this smoke
     local p
-    for p in "$@"; do [ -n "$p" ] && OWN[$p]=$(started "$p"); done
+    for p in "$@"; do
+        [ -n "$p" ] || continue
+        OWN_PIDS+=("$p"); OWN_STARTS+=("$(started "$p")")
+        # Direct children are registered at launch; the fake app registers
+        # itself. APID is a venue child, not a child of this shell.
+    done
 }
 ours() {
-    [ -n "$1" ] && [ -n "${OWN[$1]:-}" ] && [ "$(started "$1")" = "${OWN[$1]}" ] &&
+    local i=0 found=0
+    [ -n "$1" ] || return 1
+    while [ "$i" -lt "${#OWN_PIDS[@]}" ]; do
+        if [ "${OWN_PIDS[$i]}" = "$1" ] && [ -n "${OWN_STARTS[$i]}" ] &&
+            [ "$(started "$1")" = "${OWN_STARTS[$i]}" ]; then found=1; break; fi
+        i=$((i + 1))
+    done
+    [ "$found" = 1 ] || return 1
+    if [ "$(ab_os)" = macos ]; then
+        ps -o command= -p "$1" 2>/dev/null | grep -qF "$T"
+    else
         tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -qF "$T"
+    fi
 }
 sig() {  # $1 = signal, rest = pids: only those still ours
     local s=$1 p; shift
     local to=()
     for p in "$@"; do ours "$p" && to+=("$p"); done
-    [ ${#to[@]} -gt 0 ] && kill "-$s" "${to[@]}" 2>/dev/null
+    [ ${#to[@]} -gt 0 ] && kill "-$s" ${to[@]+"${to[@]}"} 2>/dev/null
     return 0
 }
 
 cleanup() {
-    local p
-    sig CONT "$PROXY_PID"
-    for p in "${!OWN[@]}"; do sig KILL "$p"; done
-    wait 2>/dev/null
-    if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "${T:?}"; fi
+    ab_cleanup_children || return 1
+    if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # --- the server, the proxy, the app -----------------------------------------
 
 "$SBIN" serve --data "$DATA" --port "$SPORT" --bind 127.0.0.1 > "$T/serve.log" 2>&1 &
-SERVE_PID=$!; own "$SERVE_PID"
-for _ in $(seq 50); do curl -s -o /dev/null "$SURL/" && break; sleep 0.2; done
-curl -s -o /dev/null "$SURL/" || { echo "serve did not come up; see $T/serve.log" >&2; exit 1; }
+SERVE_PID=$!; ab_track_pid "$SERVE_PID"; own "$SERVE_PID"
+for _ in $(seq 50); do curl -s --max-time 2 -o /dev/null "$SURL/" && break; sleep 0.2; done
+curl -s --max-time 2 -o /dev/null "$SURL/" || { echo "serve did not come up; see $T/serve.log" >&2; exit 1; }
 
 cat > "$T/proxy.py" <<'EOF'
 import socket, sys, threading
@@ -136,11 +162,11 @@ while True:
 EOF
 start_proxy() {
     python3 -I "$T/proxy.py" "$PPORT" "$SPORT" &
-    PROXY_PID=$!; own "$PROXY_PID"
+    PROXY_PID=$!; ab_track_pid "$PROXY_PID"; own "$PROXY_PID"
     for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/$PPORT) 2>/dev/null && return 0; sleep 0.1; done
     echo "proxy did not come up" >&2; exit 1
 }
-stop_proxy() { sig KILL "$PROXY_PID"; wait "$PROXY_PID" 2>/dev/null; PROXY_PID=; }
+stop_proxy() { sig KILL "$PROXY_PID"; ab_wait_or_fail "$PROXY_PID" 20; wait "$PROXY_PID" 2>/dev/null; PROXY_PID=; }
 start_proxy
 
 # The app: writes its pid, and on SIGTERM the time (ms) it got it, then
@@ -149,10 +175,11 @@ mkdir -p "$T/apps"
 cat > "$T/app.sh" <<'EOF'
 #!/bin/sh
 echo $$ > "$APP_DIR/pid"
+printf '%s %s\n' "$$" "$(LC_ALL=C ps -o lstart= -p $$)" >> "$AB_CHILDREN"
 if [ "${APP_IGNORE_TERM:-0}" = 1 ]; then
-    trap 'date +%s%3N > "$APP_DIR/term"' TERM
+    trap 'python3 -I -c "import time; print(time.time_ns() // 1000000)" > "$APP_DIR/term"' TERM
 else
-    trap 'date +%s%3N > "$APP_DIR/term"; sleep "${APP_TERM_DELAY:-0}"; exit 143' TERM
+    trap 'python3 -I -c "import time; print(time.time_ns() // 1000000)" > "$APP_DIR/term"; sleep "${APP_TERM_DELAY:-0}"; exit 143' TERM
 fi
 while :; do sleep 0.2; done
 EOF
@@ -170,45 +197,47 @@ chmod +x "$T/fakebin/systemctl"
 
 # --- helpers ------------------------------------------------------------------
 
-declare -A TOK
-start_venue() {  # $1 = id; env for the venue in VENV (e.g. "PATH=..")
-    local id=$1 d=$T/apps/$1
-    if [ -z "${TOK[$id]:-}" ]; then
+# Tokens are kept in per-scenario files (bash 3.2 has no associative arrays).
+VENV=()
+start_venue() {  # $1 = id; environment assignments in the VENV array
+    local id=$1 d=$T/apps/$1 token
+    if [ ! -s "$d/token" ]; then
         mkdir -p "$d"
         cp "$T/app.sh" "$d/app"
-        TOK[$id]=$("$SBIN" token agent new "$id" --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+        token=$("$SBIN" token agent new "$id" --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+        printf '%s\n' "$token" > "$d/token"
     fi
     rm -f "$d/pid" "$d/term"
-    env APP_DIR="$d" ${VENV:-} "$BIN" start -p "$d/app" --server "$URL" --token "${TOK[$id]}" \
+    env APP_DIR="$d" ${VENV[@]+"${VENV[@]}"} "$BIN" start -p "$d/app" --server "$URL" --token "$(cat "$d/token")" \
         --no-screenshots --watchdog-timeout 3 --port "$MCP" --log-dir "$d/vlog" \
         >> "$d/venue.out" 2>&1 &
-    VPID=$!; own "$VPID"
+    VPID=$!; ab_track_pid "$VPID"; own "$VPID"
     for _ in $(seq 100); do [ -s "$d/pid" ] && break; sleep 0.1; done
     APID=$(cat "$d/pid" 2>/dev/null); own "$APID"
     # Running and reported: a heartbeat reached the server.
     for _ in $(seq 100); do
-        [ "$(curl -s "$SURL/api/apps" | jq -r --arg id "$id" '.[] | select(.id == $id) | .reported')" = true ] && return 0
+        [ "$(curl -s --max-time 2 "$SURL/api/apps" | jq -r --arg id "$id" '.[] | select(.id == $id) | .reported')" = true ] && return 0
         sleep 0.1
     done
     echo "venue $id did not report" >&2
 }
 gone_within() {  # $1 = pid, $2 = seconds; sets TOOK
-    local t0; t0=$(date +%s%N)
+    local t0; t0=$(ab_date now ms)
     while kill -0 "$1" 2>/dev/null; do
-        if [ $(( ($(date +%s%N) - t0) / 1000000 )) -gt $(( $2 * 1000 )) ]; then
+        if [ $(( $(ab_date now ms) - t0 )) -gt $(( $2 * 1000 )) ]; then
             # Out of the way of the next scenario (it uses the same MCP port).
             TOOK=timeout
-            sig KILL "$1" "${APID:-}"; wait "$1" 2>/dev/null
+            sig KILL "$1" "${APID:-}"; ab_wait_or_fail "$1" 5; wait "$1" 2>/dev/null
             return 1
         fi
         sleep 0.05
     done
-    TOOK=$(( ($(date +%s%N) - t0) / 1000000 ))ms
+    TOOK=$(( $(ab_date now ms) - t0 ))ms
     wait "$1" 2>/dev/null
     return 0
 }
 events() {  # $1 = id: "event|text" per stored event, in arrival order
-    curl -s "$SURL/api/alert/$1" | jq -r '.alerts[] | "\(.event)|\(.text)"'
+    curl -s --max-time 2 "$SURL/api/alert/$1" | jq -r '.alerts[] | "\(.event)|\(.text)"'
 }
 wait_events() {  # $1 = id, $2 = grep pattern, $3 = seconds
     for _ in $(seq $(( $3 * 10 ))); do events "$1" | grep -q -- "$2" && return 0; sleep 0.1; done
@@ -265,7 +294,9 @@ check "app first: restart, then stop" \
 log "=== the app dies while the system shuts down"
 if [ -d /run/systemd/system ]; then
     echo running > "$T/system-state"
-    VENV="PATH=$T/fakebin:$PATH" start_venue shutdown
+    VENV=("PATH=$T/fakebin:$PATH")
+    start_venue shutdown
+    VENV=()
     echo stopping > "$T/system-state"
     sig TERM "$APID"
     if gone_within "$VPID" 10; then rc=0; else rc=timeout; fi
@@ -321,9 +352,9 @@ check "SIGKILL: no stop" test "$(count killed '^stop|')" = 0
 
 echo
 log "summary:"
-for r in "${RESULTS[@]}"; do echo "  $r"; done
+for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $r"; done
 if [ "$FAILS" -gt 0 ]; then
-    log "$FAILS check(s) FAILED (run with KEEP=1 to keep the scratch dir)"
+    log "$FAILS check(s) FAILED, $SKIPS skipped (run with KEEP=1 to keep the scratch dir)"
     exit 1
 fi
-log "all checks passed"
+log "$((${#RESULTS[@]} - SKIPS)) passed, $SKIPS skipped"

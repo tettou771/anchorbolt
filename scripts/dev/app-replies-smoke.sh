@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Odd app MCP replies (Linux). Checks:
+# Odd app MCP replies (Linux/macOS). Checks:
 #   a. wrong health types, huge strings/integers, deep text and non-object
 #      health still feed the watchdog; each problem is logged once per run
 #   b. tools/list fails twice, then status and alerts start working; discovery
@@ -9,6 +9,8 @@
 #   d. older apps without tc_list_windows still use the error's window IDs
 #   e. closing the remembered window restores plain calls and periodic thumbnails;
 #      the app stays healthy without restarting, one window-gone warning
+#   f. exits just after health relaunch within 2.8 s with the default watchdog;
+#      exit code 3 is still reported exactly once
 #
 #   scripts/dev/app-replies-smoke.sh <path to anchorbolt binary>
 #
@@ -23,7 +25,9 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
@@ -34,8 +38,11 @@ done
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT MCP_PORT
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-replies.XXXXXX")
-T=$(cd "$T" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-replies.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$ANCHORBOLT_TEST_RD_ROOT" "$T/app"
@@ -66,29 +73,23 @@ stop_start() {
             sleep 0.1
         done
         kill -0 "$START_PID" 2>/dev/null && kill -KILL "$START_PID" 2>/dev/null
-        wait "$START_PID" 2>/dev/null
+        ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null
         START_PID=
     fi
     # Only children recorded by this fake app, including any watchdog restart.
     if [ -n "$CASE" ] && [ -f "$T/$CASE.pids" ]; then
-        while read -r p; do kill -TERM "$p" 2>/dev/null; done < "$T/$CASE.pids"
+        while read -r p; do ab_kill_pid TERM "$p" 2>/dev/null; done < "$T/$CASE.pids"
     fi
 }
 cleanup() {
-    stop_start
-    if [ -n "$SERVE_PID" ]; then
-        kill -TERM "$SERVE_PID" 2>/dev/null
-        for _ in $(seq 30); do
-            kill -0 "$SERVE_PID" 2>/dev/null || break
-            sleep 0.1
-        done
-        kill -0 "$SERVE_PID" 2>/dev/null && kill -KILL "$SERVE_PID" 2>/dev/null
-        wait "$SERVE_PID" 2>/dev/null
-    fi
+    ab_cleanup_children || return 1
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 cat > "$T/app/smokeapp" <<'APP'
 #!/bin/sh
@@ -101,11 +102,17 @@ import base64, http.server, json, os, threading, time
 case = os.environ["APP_CASE"]
 lock = threading.Lock()
 list_calls = 0
+health_calls = 0
 alert_sent = False
 with open(os.environ["APP_PIDFILE"], "w") as f:
     f.write(str(os.getpid()))
+import subprocess
+with open(os.environ["AB_CHILDREN"], "a") as f:
+    f.write("%d %s\n" % (os.getpid(), subprocess.check_output(["ps", "-o", "lstart=", "-p", str(os.getpid())], env=dict(os.environ, LC_ALL="C")).decode().strip()))
 with open(os.environ["APP_PIDS"], "a") as f:
     f.write(str(os.getpid()) + "\n")
+with open(os.environ["APP_PIDS"]) as f:
+    run = len(f.readlines())
 
 def text(value):
     return {"content": [{"type": "text", "text": json.dumps(value)}]}
@@ -115,7 +122,7 @@ class H(http.server.BaseHTTPRequestHandler):
     timeout = 3
     def log_message(self, *args): pass
     def do_POST(self):
-        global list_calls, alert_sent
+        global list_calls, health_calls, alert_sent
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         method = req.get("method")
         params = req.get("params", {})
@@ -204,6 +211,18 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+        if case == "f" and name == "tc_get_health":
+            self.wfile.flush()
+            with lock:
+                health_calls += 1
+                exiting = health_calls == 2 and run <= 4
+            if exiting:
+                # The second reply leaves discovery out of the measured interval.
+                time.sleep(0.2)
+                code = 3 if run == 4 else 1
+                with open(os.environ["APP_PIDFILE"] + ".exit-" + str(os.getpid()), "w") as f:
+                    json.dump({"at": time.monotonic(), "code": code}, f)
+                os._exit(code)
 
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
@@ -215,13 +234,15 @@ export APP_SCRIPT=$T/app.py APP_MODE=$T/mode
 mode() { echo "$1" > "$T/mode.next"; mv "$T/mode.next" "$T/mode"; }
 start_case() {
     CASE=$1; shift
+    local watchdog=()
+    [ "$CASE" != f ] && watchdog=(--watchdog-timeout 3)
     mode good
     export APP_CASE=$CASE APP_PIDFILE=$T/$CASE.pid APP_PIDS=$T/$CASE.pids APP_REQUESTS=$T/$CASE.requests
     : > "$APP_REQUESTS"
-    "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" --watchdog-timeout 3 \
+    "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" "${watchdog[@]}" \
         --thumb-interval 0 --server "$URL" --token "$TOKEN" --log-dir "$T/logs-$CASE" "$@" \
         > "$T/start-$CASE.log" 2>&1 &
-    START_PID=$!
+    START_PID=$!; ab_track_pid "$START_PID"
 }
 settle() {  # $1 = seconds, rest = a check
     local seconds=$1; shift
@@ -238,16 +259,16 @@ state_is() {  # jq predicate on this app's state
 alive() { [ -n "$START_PID" ] && kill -0 "$START_PID" 2>/dev/null; }
 healthy() {
     local p; p=$(app_pid)
-    [ -n "$p" ] && alive && state_is ".live == true and .health.responding != false and .health.pid == $p"
+    [ -n "$p" ] && alive && state_is ".live == true and .health.venue.responding != false and .health.app.pid == $p"
 }
-responding() { alive && state_is '.live == true and .health.responding != false'; }
+responding() { alive && state_is '.live == true and .health.venue.responding != false'; }
 unchanged() { alive && [ "$(app_pid)" = "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; }
 nreq() { jq -s "[.[] | select($1)] | length" "$T/$CASE.requests"; }
 window_seen() { [ "$(nreq ".tool == \"tc_get_health\" and .arguments.window == $1")" -gt 0 ]; }
 alert_arrived() {
     curl -s --max-time 2 "$URL/api/alert/smoke" | jq -e '.alerts[] | select(.text == "smoke-alert")' >/dev/null
 }
-custom_arrived() { healthy && state_is '.health.custom.values[0].label == "x"'; }
+custom_arrived() { healthy && state_is '.health.venue.custom.values[0].label == "x"'; }
 discovery_ready() { custom_arrived && alert_arrived; }
 thumb_count() {
     curl -s --max-time 2 "$URL/api/thumbtimes/smoke" | jq -er '.times | length'
@@ -266,7 +287,7 @@ log "temp dir $T, serve port $PORT, app MCP port $MCP_PORT, binary $BIN"
 TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 > "$T/serve.log" 2>&1 &
-SERVE_PID=$!
+SERVE_PID=$!; ab_track_pid "$SERVE_PID"
 check "serve ready" settle 10 curl -fs --max-time 1 -o /dev/null "$URL/api/apps"
 
 log "a. malformed health, same process throughout"
@@ -350,7 +371,56 @@ check "e. same app pid" unchanged
 check "e. window gone logged exactly once" [ "$(grep -Fc 'window 3 is gone; choosing again' "$T/start-e.log")" -eq 1 ]
 stop_start
 
+log "f. exit during the default 3 s poll sleep (three runs, then exit code 3)"
+start_case f
+# Old code sleeps almost 3 s after the reply, then makes a failed health poll
+# before noticing the exit: ~2.8 s left asleep + the 2 s restart pause > 2.8 s.
+if python3 -I - "$T/start-f.log" "$T/f.pid" <<'PY'
+import json, pathlib, re, sys, time
+
+log, pidfile = pathlib.Path(sys.argv[1]), sys.argv[2]
+def launches():
+    try:
+        return re.findall(r"app launched \(pid (\d+)\)", log.read_text())
+    except FileNotFoundError:
+        return []
+
+def exited(pid):
+    try:
+        return json.loads(pathlib.Path(pidfile + ".exit-" + pid).read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+def wait_for(check, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        value = check()
+        if value:
+            return value
+        time.sleep(0.01)
+    raise SystemExit("timed out waiting for the fake app's exit/relaunch")
+
+ok = True
+for repetition in range(1, 5):
+    wait_for(lambda: len(launches()) >= repetition, 10)
+    pid = launches()[repetition - 1]
+    event = wait_for(lambda: exited(pid), 12)
+    wait_for(lambda: len(launches()) > repetition, 10)
+    elapsed = time.monotonic() - event["at"]
+    code = 3 if repetition == 4 else 1
+    print(f"  run {repetition}, pid {pid}, exit {event['code']}: {elapsed:.3f} s to next launch", flush=True)
+    ok = ok and elapsed <= 2.8 and event["code"] == code
+sys.exit(0 if ok else 1)
+PY
+then result PASS "f. every exit relaunched within 2.8 s"
+else result FAIL "f. every exit relaunched within 2.8 s"
+fi
+check "f. exit code 3 reported exactly once" [ "$(grep -Fc 'app exited (code 3)' "$T/start-f.log")" -eq 1 ]
+check "f. exactly four exit reports" [ "$(grep -Fc 'app exited (code ' "$T/start-f.log")" -eq 4 ]
+check "f. no health poll miss for an exited app" bash -c '! grep -q "health poll miss" "$1"' _ "$T/start-f.log"
+stop_start
+
 echo
 echo "summary:"
-for r in "${RESULTS[@]}"; do echo "  $r"; done
+for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $r"; done
 [ "$FAILS" -eq 0 ]

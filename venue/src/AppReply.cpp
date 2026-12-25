@@ -5,6 +5,11 @@
 #include <chrono>
 #include <iostream>
 #include <limits>
+#include <thread>
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <pthread.h>
+#endif
 
 using namespace std;
 using tc::Json;
@@ -231,12 +236,103 @@ int toolsListRetrySec(int failures) {
 
 // ---- selftest ----
 
+namespace {
+#if defined(__linux__) || defined(__APPLE__)
+template<class F>
+bool onSmallStack(F& run) {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return false;
+    int error = pthread_attr_setstacksize(&attr, 512 * 1024);
+    pthread_t worker;
+    if (!error) error = pthread_create(&worker, &attr, [](void* arg) -> void* {
+        (*static_cast<F*>(arg))();
+        return nullptr;
+    }, &run);
+    pthread_attr_destroy(&attr);
+    if (error) return false;
+    // Do not let the callable go out of scope while the worker might use it.
+    if (pthread_join(worker, nullptr) != 0) terminate();
+    return true;
+}
+#endif
+
+bool depthRoundTrip(int depth, const string& shape) {
+    string text = R"({"ok":true,"values":)";
+    string close;
+    for (int i = 1; i < depth; ++i) {
+        bool object = shape == "objects" || (shape == "mixed" && i % 2 == 0);
+        text += object ? R"({"children":)" : "[";
+        close += object ? '}' : ']';
+    }
+    text += "\"leaf\"";
+    text.append(close.rbegin(), close.rend());
+    text += '}';
+
+    uint64_t drops = depthDrops();
+    Json parsed = parse(text);
+    Json copy = parsed;                         // health/status copies in Start.cpp
+    string dumped = copy.dump(-1, ' ', false, Json::error_handler_t::replace);
+    bool kept = depth <= kMaxDepth;
+    if (dumped != (kept ? text : R"({"ok":true})") ||
+        !copy.is_object() || !copy.value("ok", false) || copy.contains("values") != kept ||
+        depthDrops() != drops + (kept ? 0 : 1)) return false;
+
+    Json out = Json::object();
+    out.update(copy);                           // tools/call text block merge
+    Json heartbeat = {{"custom", out}};
+    if (heartbeat.dump() != "{\"custom\":" + dumped + "}") return false;
+    Problems problems;
+    if (readStatus(out, problems).hasContent != kept || !problems.empty()) return false;
+
+    // Match parseMcpReply's recursive string-restoration walk.
+    int deepest = 0, leaves = 0;
+    auto walk = [&](auto& self, Json& j, int level) -> void {
+        if (j.is_structured()) {
+            if (level > deepest) deepest = level;
+            for (auto& v : j) self(self, v, level + 1);
+        } else if (j.is_string()) {
+            if (j.get_ref<const string&>() == "leaf") ++leaves;
+        }
+    };
+    walk(walk, out, 1);
+    return deepest == (kept ? depth : 1) && leaves == (kept ? 1 : 0);
+}
+}  // namespace
+
 int cmdSelftest(const vector<string>&) {
     int checks = 0, fails = 0, skipped = 0;
     auto expect = [&](const string& what, bool ok) {
         ++checks;
         if (!ok) { ++fails; cerr << "FAIL " << what << endl; }
     };
+    for (const string& shape : {"arrays", "objects", "mixed"}) {
+        for (int depth : {kMaxDepth, kMaxDepth + 1}) {
+            for (bool small : {false, true}) {
+#if !defined(__linux__) && !defined(__APPLE__)
+                if (small) { ++skipped; continue; }
+#endif
+                string what = "depth " + to_string(depth) + " on a " +
+                              (small ? "512 KiB" : "platform-default") + " thread (" + shape + ")";
+                cout << "appreply-selftest: " << what << endl;
+                bool ok = false;
+                auto run = [&] {
+                    try { ok = depthRoundTrip(depth, shape); }
+                    catch (const exception& e) { cerr << what << ": " << e.what() << endl; }
+                    catch (...) { cerr << what << ": unexpected exception" << endl; }
+                };
+                try {
+                    if (!small) {
+                        thread worker(run);
+                        worker.join();
+                    }
+#if defined(__linux__) || defined(__APPLE__)
+                    else if (!onSmallStack(run)) ok = false;
+#endif
+                } catch (const exception& e) { cerr << what << ": " << e.what() << endl; }
+                expect(what, ok);
+            }
+        }
+    }
     Problems p;
     Json h = {{"pid", 123}, {"fps", 59.5}, {"width", 1280}, {"height", 720},
               {"cpuSeconds", 2.5}, {"toolLevel", "ReadOnly"}};

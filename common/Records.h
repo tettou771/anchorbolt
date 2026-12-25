@@ -12,7 +12,9 @@
 //     item 0: {"proto":0, "version", "spool", "from", "sentAt"}, no body
 //     item n: {"seq", "at", "kind", "name"?, "event"?, "responding"?,
 //              "screenshots"?} + the record's body:
-//       heartbeat       the health JSON
+//       heartbeat       JSON {"app", "venue"}: the app's health reply (minus
+//                       threadCpuSeconds) and the venue's own fields; no
+//                       "app" while the app does not answer
 //       event           JSON {"text"}; the event type is the header's "event"
 //       thumb / image   the JPEG ("name": the status image's name)
 //       remote-desktop  the remote desktop report JSON (array)

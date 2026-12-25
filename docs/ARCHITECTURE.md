@@ -108,7 +108,7 @@ machine.
 ## Record delivery — heartbeats, events, images
 
 Everything the venue reports except logs is a **record**: a heartbeat (the
-health JSON, every poll cycle), an event (`restart` / `up` / `down` /
+`{app, venue}` health JSON, every poll cycle), an event (`restart` / `up` / `down` /
 `update` / `stop` from the supervisor, `alert` from the app, `note` / `alert`
 from `send-message`), a thumbnail, or a status image. All of them are handled
 the same way.
@@ -122,20 +122,64 @@ nothing — the records go out when the server is reachable again:
 
 ```
 <log dir>/spool/
-├── spool.json                  # {"id": <random>, "acked": <seq>} — identity + confirmed position
+├── spool.json                  # {"id": <random>, "acked": <seq>, "reserved": <seq>} — identity + confirmed position + reservation
 ├── rec-0000000000000001.jsonl  # one record per line: {"seq","at","kind","data"}
 ├── rec-0000000000001207.jsonl  #   a new segment every 1 MiB or hour
 └── img-1210.jpg                # the JPEG of a thumb / image record
 ```
 
-Events are flushed to disk at once; other records at most a minute later
-(SD-card wear). A segment is deleted when the server has stored or settled every record in it.
+On Linux/macOS, events are fsynced at once; other records at most a minute
+later (SD-card wear). On Windows, events are handed to the OS at once but
+are not forced to disk. A segment is deleted when the server has stored or
+settled every record in it.
 The spool has a cap — **3 days or 500 MB, whichever is reached first**
 (`--spool-keep <days>`, `--spool-max-mb <MB>`, config
 `"spool": {"keepDays", "maxMB"}`; 0 = no limit for that one) — past which the
 oldest segments are dropped even unsent, with a line in the supervisor log.
 Heartbeats are not thinned: three days of a 3 s heartbeat is about 86,000
 records, sent in batches of up to 500.
+
+Seqs use blocks of 1000. Before each block is used, its bound (`reserved`,
+or R) is persisted in `spool.json`: file and directory fsync on Linux/macOS;
+`FlushFileBuffers` and write-through replacement on Windows. A new segment's
+directory entry is synced after its first append, retrying until it works.
+Within an identity, R only drops on a clean stop: after the sender finishes
+and all segments and the directory are synced, it becomes the next seq.
+A clean restart continues in the same segment (unless full or old), without
+skipping or logging a skip. A crash or power loss resumes at R, beyond the
+surviving rows, avoiding numbers the server may already hold.
+
+A killed or crashed `start` leaves appended rows in the OS cache. Power
+loss on Linux/macOS can lose about the last minute of unsent non-event
+records; events are fsynced. Windows appends only reach the OS. Records
+already on the server stay there. Failed reservation writes do not stop
+numbering or sending, but a crash or power loss may then reuse numbers
+the server holds. Failure is reported once per episode, retries at most
+once every 10 seconds, and recovery is logged.
+Directory-sync failure and recovery are reported separately: rows are
+written, but may not survive power loss until the directory sync works.
+Skipped seqs leave no lasting hole: the next record starts a new segment;
+once the server holds the old segment's rows, it is deleted and `from`
+moves past the gap. An unreadable
+segment (including a last seq below its filename's first seq) keeps its
+images and holds back the server's position. It is retried about once a
+minute; if it stays unreadable, the cap eventually drops it, reported as
+an unreadable segment with rows unknown. Numbering past it uses
+`first + file size`: size bounds row count, not the seq range. This is a
+strict bound unless appends to that segment failed for a long time while
+numbering continued; the exception matters only when that failure, an
+unreadable segment and missing/damaged `reserved` coincide.
+
+Damaged metadata is recovered in place. Unparseable `spool.json` or a
+missing id gives retained rows a new identity and continues numbering from
+them. A missing, non-unsigned, or too-large `reserved` keeps the
+identity but uses `lastRow + 1 + 1000`, never below a valid `acked + 1`.
+Invalid `acked` is zero. Any seq value above `2^59` read from disk (or a
+segment name not in the writer's own form) is treated as damaged, and rows
+above `2^60` are never sent, so nothing on disk can bring numbering near
+the hard limit (`2^61`). If numbering ever
+reached it, new records would be dropped and reported; nothing stored is
+deleted.
 
 **Live first.** Sending runs on its own thread. Before each request it
 looks for records of the last ten minutes the server does not hold yet and
@@ -158,7 +202,7 @@ and grows toward its cap.
 **The wire.** Records of every kind go together to `POST
 /api/v/<id>/records`, framed: a batch header (`spool`, `from` = the oldest
 record the venue still has, `sentAt`), then one item per record, a small
-header (`seq`, `at`, `kind`, …) and its body — the health JSON, the event's
+header (`seq`, `at`, `kind`, …) and its body — the `{app, venue}` health JSON, the event's
 text, or the raw JPEG (no base64). A request takes up to 500 records and 8
 MiB. Every reply is `{"ok", "proto": 0, "spool", "seq", "ahead"}`: the server
 holds every record up to `seq`, plus the ranges in `ahead`. The fields, the
@@ -204,7 +248,8 @@ newest record time.
 connected* = records keep arriving (the supervisor sends a heartbeat every
 poll cycle no matter what). *App healthy* = what the heartbeat says and the
 watchdog events: while the app does not answer its health check, the
-heartbeat says `"responding": false` with `silentSec`, the dashboard shows
+heartbeat has `pid`, `responding: false` and `silentSec` under `venue`,
+with no `app` object and header `responding: false`; the dashboard shows
 "app not responding", and the watchdog restarts it after `--watchdog-timeout`
 as before. So a hung app is not `offline`; only a venue that went silent is.
 
@@ -511,14 +556,14 @@ severity-colored searchable log panel.
 
 **CPU %.** The health poll asks `tc_get_health` with `threads: true`, and
 `start` turns the CPU time in two consecutive replies (`cpuSeconds` for the
-process, `threadCpuSeconds` per thread) into two health values:
+process, `threadCpuSeconds` per thread) into two values under heartbeat `venue`:
 `cpuPercent`, the whole process (100 = one busy core, so a multi-threaded app
 can read 300), and `cpuThreadMaxPercent`, the busiest thread among those in
 both replies (at most 100). The time between replies comes from the venue's
 monotonic clock; the first reply of a run, and one after the counter went
 backwards or the pid changed, gives nothing. No extra poll, and the raw
 per-thread list never leaves the venue machine (`cpuSeconds` itself is
-forwarded like the rest of the reply). The detail view shows `CPU 135 %` after
+forwarded under `app` like the rest of the reply). The detail view shows `CPU 135 %` after
 the fps and a **CPU (%)** graph under the fps one: the process as the line, the
 busiest thread as a faint line, a guide at 100. On Windows `start` does not
 ask for `threads`, so there is no `cpuThreadMaxPercent` and no faint line:
@@ -750,7 +795,7 @@ Two conveniences: if `git pull` brings nothing new, the default pipeline stops
 there and doesn't touch the app (pressing Update "just in case" is free); and a
 failed attempt remembers the commit it failed at, so a retry on the same commit
 runs fully instead of being skipped. The agent reports the project's git commit
-on every heartbeat, so the wall shows which app runs which version.
+under `venue.git` on every heartbeat, so the wall shows which app runs which version.
 
 It is remote code execution by definition, so it is gated on the operator role
 server-side; an app that must never be updated remotely opts out with
@@ -780,7 +825,7 @@ confirm it, then runs the reboot command — `systemctl reboot` on Linux,
 for that user), the reply carries its output, an `alert` event records it, and
 the app is started again. If the command succeeds but the system has not
 stopped the supervisor 120 s later, the same happens. The heartbeat's
-`caps.reboot` says whether the venue may reboot (not denied, platform
+`venue.caps.reboot` says whether the venue may reboot (not denied, platform
 supported); the dashboard shows the button only then and only when the server
 sends `reboot`.
 
@@ -1080,7 +1125,7 @@ thumbnails or status images, never streams live, and refuses relayed calls to
 `tc_get_screenshot`, `tc_save_screenshot`, `tc_get_status_image`,
 `tc_get_stencil`, `tc_analyze_image` and `tc_start_recording` before they reach
 the app; a relayed reply from any other tool that carries an image is withheld
-too. The agent advertises the mode as `caps.screenshots: false`, so the
+too. The agent advertises the mode as `venue.caps.screenshots: false`, so the
 dashboard drops the Live / Screenshot buttons and the card says "sends no
 images", and the fleet `get_screenshot` / `list_screenshots` answer with an
 error. The refusal itself lives in the agent; the server side is only a
@@ -1098,7 +1143,7 @@ Control requires the operator role (server side) and an app that opted into
 input injection with `mcp::setToolLevel(mcp::ToolLevel::Control)` — that is the whole gate,
 no venue-side flag. A mutating tool exists only if the app registered it, so the
 app's own MCP surface *is* the control opt-in; the agent advertises this
-(`caps.control`) so the dashboard shows the control toggle only when it applies.
+(`venue.caps.control`) so the dashboard shows the control toggle only when it applies.
 
 ---
 
@@ -1596,8 +1641,9 @@ cannot reach it either way. By default it takes requests from any process on
 the same machine.
 
 `start --mcp-token` (config `"mcpToken": true`, off by default) gives the app
-a random `TRUSSC_MCP_TOKEN` (32 bytes from the OS CSPRNG, as hex) on each
-launch. TrussC apps built with this variable's support (TrussC #1991 and
+a random `TRUSSC_MCP_TOKEN` (32 bytes directly from the OS CSPRNG via
+`osrandom`, as hex) on each launch. If the source is unavailable, `start`
+stops without launching the app. TrussC apps built with this variable's support (TrussC #1991 and
 later) then require `Authorization: Bearer <token>` on every `POST /mcp`, and
 `start` sends it on every request it makes. The token is never logged.
 
@@ -1755,6 +1801,8 @@ code they already have. The pieces, in `server/src/OAuth.{h,cpp}`:
   holds while it is missing, but only with `serve --require-auth`: without that,
   a missing `operators.json` is open mode, where `/mcp` lets everyone in and
   looks at no token.
+  At start, operator ids that are all zero or shared by two operators are
+  regenerated, and the AI-client grants tied to the old id are removed.
 - **Limits per operator.** 8 codes not used yet and 32 connected AI clients; the
   oldest code, or the client unused for the longest, makes room for a new one.
 - **An error goes back to the client's redirect URI** only when that is on
@@ -1859,7 +1907,7 @@ void tcApp::setup() {
 }
 ```
 
-`status` values ride every heartbeat; `statusImage` streams are fetched on the
+`status` values ride every heartbeat under `venue.custom`; `statusImage` streams are fetched on the
 thumbnail interval; `alert` is drained from the standard `tc_get_alerts` tool
 and fanned out to the notification webhooks and the dashboard event list. It is
 deliberately named **alert**, not notify — raise it for events a human should
@@ -2029,10 +2077,13 @@ stop it.
   app is never expected to run).
 - Operator and up set it from a dashboard session, scope-checked like a
   description: `POST /api/app/scheduled-hours {app, scheduledHours}`, with
-  `null` to clear it. 200 `ok`; 400 with a one-line reason (`unknown time
-  zone`, `mon to: invalid time "25:00" (HH:MM, 00:00 to 24:00)`, an unknown
+  `null` to clear it. 200 `ok`; 400 with a one-line reason (`unknown time zone`,
+  `this build cannot use named time zones (no time-zone database; scheduled hours are unavailable)`,
+  `mon to: invalid time "25:00" (HH:MM, 00:00 to 24:00)`, an unknown
   key, ...);
   403 for viewers and share links; 404 for an app out of scope or unknown.
+  Builds without a time-zone database (currently macOS builds with Apple
+  clang's libc++) cannot use scheduled hours.
   The server stores it with all seven days. Every change is an app event
   `hours`: `scheduled hours changed by <name>` / `scheduled hours cleared by
   <name>`.

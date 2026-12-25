@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# No-disk smoke test (Linux): `anchorbolt start --no-disk` supervises a tiny
+# No-disk smoke test (Linux/macOS): `anchorbolt start --no-disk` supervises a tiny
 # fake TrussC app (health, screenshots, alerts over MCP; its log goes to
 # stdout, since in this mode it gets no TRUSSC_LOG_FILE) and sends to a local
 # fleet server (`anchorbolt-server serve`). Checks:
@@ -32,8 +32,10 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
-# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+# server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
@@ -45,8 +47,11 @@ done
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT MCP_PORT TINY_MCP_PORT LOCAL_MCP_PORT NORMAL_MCP_PORT ORPHAN_MCP_PORT
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-nodisk.XXXXXX")
-T=$(cd "$T" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-nodisk.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 # The venue's whole world: state, config, home, its cwd and its temp dir
 # (where the port lock files go). Everything start writes lands in one of these.
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
@@ -59,18 +64,22 @@ VCWD=$T/vcwd
 VTMP=$T/vtmp
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$VCWD" "$VTMP" \
          "$T/app" "$T/app2" "$T/app3" "$T/app4" "$T/app5"
+STATE_BASE=$(ab_state_base)
+STATE_REL=${STATE_BASE#"$T/"}
 DATA=$T/data
 URL=http://127.0.0.1:$PORT
 
 SERVE_PID=
 START_PID=
 FAILS=0
+SKIPS=0
 RESULTS=()
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
-result() {  # $1 = PASS/FAIL, $2 = text
+result() {  # $1 = PASS/FAIL/SKIP, $2 = text
     RESULTS+=("$1 $2"); log "$1 $2"
     [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    [ "$1" = SKIP ] && SKIPS=$((SKIPS + 1))
     return 0
 }
 check() {  # $1 = text, rest = command; PASS when it succeeds
@@ -81,13 +90,14 @@ check() {  # $1 = text, rest = command; PASS when it succeeds
 app_pid() { cat "$T/app.pid" 2>/dev/null; }
 
 cleanup() {
-    [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
-    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
-    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
+    ab_cleanup_children || return 1
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # The app: answers tc_get_health, tc_get_screenshot (a unique fake JPEG,
 # padded to APP_SHOT_BYTES) and tc_get_alerts (the text of $T/alert, once),
@@ -103,6 +113,9 @@ alertf = os.environ["APP_ALERTFILE"]
 spam = int(os.environ.get("APP_SPAM", "0"))
 shotpad = int(os.environ.get("APP_SHOT_BYTES", "0"))
 open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
+import subprocess
+with open(os.environ["AB_CHILDREN"], "a") as f:
+    f.write("%d %s\n" % (os.getpid(), subprocess.check_output(["ps", "-o", "lstart=", "-p", str(os.getpid())], env=dict(os.environ, LC_ALL="C")).decode().strip()))
 t0 = time.time()
 shot = [0]
 def logger():
@@ -157,11 +170,11 @@ export APP_PIDFILE=$T/app.pid APP_ALERTFILE=$T/alert
 
 start_serve() {
     # Its own state dir: serve's pointer file must not count as a venue write.
-    XDG_STATE_HOME=$T/serve-state "$SBIN" serve --data "$DATA" --port "$PORT" \
+    HOME=$T/serve-home XDG_CONFIG_HOME=$T/serve-config XDG_STATE_HOME=$T/serve-state "$SBIN" serve --data "$DATA" --port "$PORT" \
         --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
-    SERVE_PID=$!
+    SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     for _ in $(seq 50); do
-        curl -s -o /dev/null "$URL/" && return 0
+        curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
     echo "serve did not come up; see $T/serve.log" >&2
@@ -170,7 +183,7 @@ start_serve() {
 
 stop_serve() {
     kill -TERM "$SERVE_PID" 2>/dev/null
-    wait "$SERVE_PID" 2>/dev/null
+    ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null
     SERVE_PID=
 }
 
@@ -178,21 +191,21 @@ start_venue() {  # $1 = app dir, $2 = output file, rest = start options
     local dir=$1 out=$2; shift 2
     (cd "$VCWD" && TMPDIR=$VTMP exec "$BIN" start -p "$dir/smokeapp" --watchdog-timeout 3 \
         --port "$MCP_PORT" "$@" >> "$out" 2>&1) &
-    START_PID=$!
+    START_PID=$!; ab_track_pid "$START_PID"
 }
 
 stop_venue() {
     kill -TERM "$START_PID" 2>/dev/null
-    wait "$START_PID" 2>/dev/null
+    ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null
     START_PID=
     local a; a=$(app_pid)
-    [ -n "$a" ] && kill -9 "$a" 2>/dev/null
+    [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null
     rm -f "$T/app.pid"
 }
 
 # Every file the venue could have written: path, size, mtime.
 venue_files() {
-    (cd "$T" && find xdg-state xdg-config home vcwd vtmp -type f -printf '%p %s %T@\n' | sort)
+    (cd "$T" && ab_files xdg-state xdg-config home vcwd vtmp)
 }
 
 # Files allowed with --no-disk: the per-port and per-app lock files and the
@@ -200,7 +213,7 @@ venue_files() {
 only_allowed() {
     local bad
     bad=$(awk '{print $1}' <<<"$1" | grep -vE \
-        '^(vtmp/anchorbolt-port-[0-9]+\.lock|xdg-state/anchorbolt/smokeapp-[0-9a-f]{16}/(supervisor\.lock|anchorbolt\.token\.json))$')
+        "^(vtmp/anchorbolt-port-[0-9]+\.lock|$STATE_REL/smokeapp-[0-9a-f]{16}/(supervisor\.lock|anchorbolt\.token\.json))$")
     if [ -n "$bad" ]; then
         echo "  not allowed:"; sed 's/^/    /' <<<"$bad"
         return 1
@@ -334,7 +347,6 @@ settle_for() {  # $1 = seconds, rest = check command
     return 1
 }
 
-rss_kb() { awk '/^VmRSS/ {print $2}' "/proc/$1/status" 2>/dev/null || echo 0; }
 
 # ---------------------------------------------------------------------------
 log "temp dir $T, serve port $PORT"
@@ -348,7 +360,7 @@ start_serve
 log "a/b. --no-disk venue, 15 s"
 start_venue "$T/app" "$T/start.log" --server "$URL" --token "$TOKEN" --no-disk --thumb-interval 2
 sleep 5
-SNAP1=$(venue_files)
+SNAP1=$(venue_files) || { result FAIL "venue file inventory unavailable"; exit 1; }
 echo "smoke alert one" > "$T/alert"
 sleep 10
 echo "  venue files:"; sed 's/^/    /' <<<"$SNAP1"
@@ -358,7 +370,7 @@ check "a. startup line states the mode" \
 check "b. records arrive (heartbeats, event, thumbnails)" settle verify_records smoke
 check "b. app and supervisor log lines arrive" settle verify_logs smoke "supervisor started"
 check "b. the alert event arrived" sh -c "grep -q 'smoke alert one' '$DATA'/apps/smoke/alert-*.jsonl"
-THUMBS=$(ls "$DATA/apps/smoke/thumbs" 2>/dev/null | wc -l)
+THUMBS=$(ls "$DATA/apps/smoke/thumbs" 2>/dev/null | ab_count)
 check "b. thumbnails arrived ($THUMBS)" [ "$THUMBS" -gt 0 ]
 
 log "c. serve down 20 s, then back"
@@ -377,7 +389,7 @@ echo "$OUT"
 [ $RC -eq 0 ] && result PASS "c. log lines made during the outage arrived exactly once" \
               || result FAIL "c. log lines after the outage"
 check "c. the outage alert arrived" sh -c "grep -q 'smoke alert during outage' '$DATA'/apps/smoke/alert-*.jsonl"
-SNAP2=$(venue_files)
+SNAP2=$(venue_files) || { result FAIL "venue file inventory unavailable"; exit 1; }
 if [ "$SNAP1" = "$SNAP2" ]; then
     result PASS "a. nothing written while running (file list, sizes and times unchanged)"
 else
@@ -385,7 +397,7 @@ else
     diff <(echo "$SNAP1") <(echo "$SNAP2") | sed 's/^/    /'
 fi
 stop_venue
-SNAP3=$(venue_files)
+SNAP3=$(venue_files) || { result FAIL "venue file inventory unavailable"; exit 1; }
 check "a. nothing written at exit either" [ "$SNAP1" = "$SNAP3" ]
 
 log "d. 1 MB budget, chatty app (~300 KB/s of log, 200 KB thumbnails), serve down 30 s"
@@ -393,18 +405,29 @@ APP_SPAM=150 APP_SHOT_BYTES=200000 start_venue "$T/app2" "$T/start-tiny.log" \
     --server "$URL" --token "$TTOKEN" --no-disk --spool-max-mb 1 --thumb-interval 1 --port "$TINY_MCP_PORT"
 sleep 6
 SPID=$START_PID
-BASE=$(rss_kb "$SPID")
+RSS_FIRST_OK=1 RSS_ERROR=
+BASE=$(ab_rss_kb "$SPID") || { RSS_FIRST_OK=0; RSS_ERROR="first RSS sample unavailable for PID $SPID"; }
 stop_serve
-MAX=$BASE
-for _ in $(seq 30); do
+MAX=${BASE:-0}
+for rss_sample in $(seq 30); do
     sleep 1
-    r=$(rss_kb "$SPID"); [ "${r:-0}" -gt "$MAX" ] && MAX=$r
+    if r=$(ab_rss_kb "$SPID"); then
+        [ "$r" -gt "$MAX" ] && MAX=$r
+    else
+        RSS_ERROR=${RSS_ERROR:-"RSS sample $rss_sample unavailable for PID $SPID during the outage"}
+    fi
 done
 start_serve
 sleep 8
-echo "  start RSS: ${BASE} kB before the outage, at most ${MAX} kB during it"
-check "d. memory stays bounded (RSS grew by $(( (MAX - BASE) / 1024 )) MB, limit 24)" \
-    [ $((MAX - BASE)) -lt $((24 * 1024)) ]
+echo "  start RSS: ${BASE:-unavailable} kB before the outage, maximum observed ${MAX} kB"
+if [ -z "$RSS_ERROR" ]; then
+    check "d. memory stays bounded (RSS grew by $(( (MAX - BASE) / 1024 )) MB, limit 24)" \
+        [ $((MAX - BASE)) -lt $((24 * 1024)) ]
+elif [ "$(ab_os)" != linux ] && [ "$RSS_FIRST_OK" = 0 ]; then
+    result SKIP "d. memory stays bounded: $RSS_ERROR"
+else
+    result FAIL "d. memory stays bounded: $RSS_ERROR (maximum observed ${MAX} kB)"
+fi
 # Reports go out at most once a minute: the records one may come second.
 check "d. dropped records reported" settle_for 75 grep -q "\[records\] memory buffer over its cap (3 days / 1 MB): dropped" "$T/start-tiny.log"
 check "d. dropped log lines reported" grep -q "\[log\] memory buffer over its cap (1 MB): dropped .* of the app log" "$T/start-tiny.log"
@@ -432,11 +455,11 @@ $OUT
 X"
 
 log "f. --no-disk --no-server, 5 s"
-BEFORE=$(venue_files)
+BEFORE=$(venue_files) || { result FAIL "venue file inventory unavailable"; exit 1; }
 start_venue "$T/app3" "$T/start-local.log" --no-disk --no-server --port "$LOCAL_MCP_PORT"
 sleep 5
 stop_venue
-AFTER=$(venue_files)
+AFTER=$(venue_files) || { result FAIL "venue file inventory unavailable"; exit 1; }
 check "f. startup line: logs go to stdout only" grep -q "no-disk mode: nothing is written to disk and, without a fleet server, nothing is kept: logs go to stdout only" "$T/start-local.log"
 check "f. app log on stdout" grep -q "^run [0-9]* line 3$" "$T/start-local.log"
 check "f. supervisor events on stdout" grep -q "\[event\] app healthy" "$T/start-local.log"
@@ -450,7 +473,7 @@ log "g. normal mode (no --no-disk), 8 s"
 start_venue "$T/app4" "$T/start-normal.log" --server "$URL" --token "$NTOKEN" --thumb-interval 2 --port "$NORMAL_MCP_PORT"
 sleep 8
 stop_venue
-ND=$(ls -d "$XDG_STATE_HOME"/anchorbolt/normal 2>/dev/null)
+ND=$(ls -d "$STATE_BASE"/normal 2>/dev/null)
 ls -R "$ND" 2>/dev/null | sed 's/^/  /' | head -20
 check "g. app and supervisor log files" sh -c "ls '$ND'/app-*.log '$ND'/anchorbolt-*.log >/dev/null 2>&1 && grep -q 'line 3' '$ND'/app-*.log"
 check "g. push cursor saved" [ -s "$ND/push-cursor.json" ]
@@ -463,6 +486,7 @@ log "h. kill -9 start: the app keeps running"
 cat > "$T/app5/smokeapp" <<'EOF'
 #!/bin/sh
 echo $$ > "$APP_PIDFILE"
+printf '%s %s\n' "$$" "$(LC_ALL=C ps -o lstart= -p $$)" >> "$AB_CHILDREN"
 i=0
 while :; do i=$((i + 1)); echo "run $$ line $i"; sleep 0.1; done
 EOF
@@ -471,14 +495,15 @@ start_venue "$T/app5" "$T/start-orphan.log" --server "$URL" --token "$OTOKEN" --
     --watchdog-timeout 0 --port "$ORPHAN_MCP_PORT"
 sleep 3
 A=$(app_pid)
-kill -9 "$START_PID"; wait "$START_PID" 2>/dev/null; START_PID=
+kill -9 "$START_PID"; ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
 sleep 3
 check "h. app $A still running 3 s after start was killed" sh -c "[ -n '$A' ] && kill -0 '$A' 2>/dev/null"
-[ -n "$A" ] && kill -9 "$A" 2>/dev/null
+[ -n "$A" ] && ab_kill_pid KILL "$A" 2>/dev/null
 rm -f "$T/app.pid"
 
 stop_serve
 echo
 echo "summary:"
-for r in "${RESULTS[@]}"; do echo "  $r"; done
+for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $r"; done
+echo "$((${#RESULTS[@]} - FAILS - SKIPS)) passed, $FAILS failed, $SKIPS skipped"
 [ $FAILS -eq 0 ]

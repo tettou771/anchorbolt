@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Push thread smoke test (Linux): the supervision loop must not wait on the
+# Push thread smoke test (Linux/macOS): the supervision loop must not wait on the
 # fleet server. A venue (`anchorbolt start`) supervises a tiny app that
 # writes numbered lines and pushes to a local `anchorbolt-server serve`. The test
 # kills the app and times how long the venue takes to restart it, first with
@@ -23,8 +23,10 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
-# server/bin/anchorbolt-server, or the one $ANCHORBOLT_SERVER names.
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$(dirname "$0")/../.." && pwd)/server/bin/anchorbolt-server}
+# server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
@@ -36,7 +38,11 @@ done
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT MCP_PORT
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/ab-pushsmoke.XXXXXX")
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-pushsmoke.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P) || exit 2
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
 export XDG_STATE_HOME=$T/xdg-state XDG_CONFIG_HOME=$T/xdg-config HOME=$T/home
 # start looks for remote desktop tools under this (empty) root instead of the
 # real install paths and PATH (a test hook), so a RustDesk / AnyDesk /
@@ -57,7 +63,7 @@ FAILS=0
 RESULTS=()
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
-now() { date +%s.%N; }
+now() { ab_date now seconds; }
 since() { python3 -c "import sys; print('%.1f' % (float(sys.argv[2]) - float(sys.argv[1])))" "$1" "$(now)"; }
 result() {  # $1 = PASS/FAIL, $2 = text
     RESULTS+=("$1 $2"); log "$1 $2"
@@ -67,22 +73,23 @@ result() {  # $1 = PASS/FAIL, $2 = text
 app_pid() { cat "$T/app.pid" 2>/dev/null; }
 
 cleanup() {
-    [ -n "$SERVE_PID" ] && kill -CONT "$SERVE_PID" 2>/dev/null
-    [ -n "$START_PID" ] && kill -9 "$START_PID" 2>/dev/null
-    local a; a=$(app_pid); [ -n "$a" ] && kill -9 "$a" 2>/dev/null
-    [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null
+    ab_cleanup_children || return 1
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # The app: one numbered line every 50 ms into $TRUSSC_LOG_FILE (start sets
 # it), tagged with a per-run id. No health endpoint: the venue supervises it
 # by process exit, which is what this test times.
 cat > "$T/app/smokeapp" <<'EOF'
 #!/bin/sh
-run=$(date +%s%N | cut -c1-13)-$$
+run=$(python3 -I -c 'import time; print(time.time_ns() // 1000000)')-$$
 echo $$ > "$APP_PIDFILE"
+printf '%s %s\n' "$$" "$(LC_ALL=C ps -o lstart= -p $$)" >> "$AB_CHILDREN"
 i=0
 while :; do
     i=$((i + 1))
@@ -95,9 +102,9 @@ export APP_PIDFILE=$T/app.pid
 
 start_serve() {
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
-    SERVE_PID=$!
+    SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     for _ in $(seq 50); do
-        curl -s -o /dev/null "$URL/" && return 0
+        curl -s --max-time 2 -o /dev/null "$URL/" && return 0
         sleep 0.2
     done
     echo "serve did not come up; see $T/serve.log" >&2
@@ -107,7 +114,7 @@ start_serve() {
 start_venue() {  # extra args
     "$BIN" start -p "$T/app/smokeapp" --no-screenshots --watchdog-timeout 3 \
         --port "$MCP_PORT" --log-dir "$VLOG" "$@" >> "$T/start.log" 2>&1 &
-    START_PID=$!
+    START_PID=$!; ab_track_pid "$START_PID"
 }
 
 wait_app() {  # wait for an app pid other than $1; prints it
@@ -125,7 +132,7 @@ wait_app() {  # wait for an app pid other than $1; prints it
 time_restart() {
     local old t0; old=$(wait_app) || return 1
     t0=$(now)
-    kill -9 "$old"
+    ab_kill_pid KILL "$old"
     wait_app "$old" >/dev/null || { echo timeout; return 1; }
     since "$t0"
 }
@@ -247,7 +254,7 @@ for _ in $(seq 600); do
     sleep 0.1
 done
 if [ -n "$EXITED" ]; then
-    wait "$START_PID"; RC=$?
+    ab_wait_or_fail "$START_PID" 20; wait "$START_PID"; RC=$?
     EXIT_SEC=$(since "$t0")
     START_PID=
     echo "  venue exited with $RC after ${EXIT_SEC}s"
@@ -260,7 +267,7 @@ else
     result FAIL "venue did not exit within 60 s of SIGTERM"
 fi
 kill -CONT "$SERVE_PID"
-a=$(app_pid); [ -n "$a" ] && kill -0 "$a" 2>/dev/null && { result FAIL "app left running after exit"; kill -9 "$a"; }
+a=$(app_pid); [ -n "$a" ] && kill -0 "$a" 2>/dev/null && { result FAIL "app left running after exit"; ab_kill_pid KILL "$a"; }
 rm -f "$T/app.pid"
 
 log "5. --no-server still supervises"
@@ -269,7 +276,7 @@ if wait_app >/dev/null; then
     s=$(time_restart) || s=timeout
     echo "  no-server restart: ${s}s"
     t0=$(now)
-    kill -TERM "$START_PID"; wait "$START_PID"; RC=$?
+    kill -TERM "$START_PID"; ab_wait_or_fail "$START_PID" 20; wait "$START_PID"; RC=$?
     START_PID=
     echo "  venue exited with $RC after $(since "$t0")s"
     if [ "$s" != timeout ] && [ "$RC" -eq 0 ]; then result PASS "--no-server restart and exit"
@@ -280,5 +287,5 @@ fi
 
 echo
 echo "summary:"
-for r in "${RESULTS[@]}"; do echo "  $r"; done
+for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $r"; done
 [ $FAILS -eq 0 ]

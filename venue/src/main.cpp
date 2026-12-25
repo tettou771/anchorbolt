@@ -15,6 +15,7 @@
 #include "SendMessage.h"
 #include "AppReply.h"
 #include "common/Cli.h"
+#include "common/OsRandom.h"
 #include "common/E2E.h"
 
 #include <algorithm>
@@ -203,26 +204,42 @@ int main(int argc, char* argv[]) {
                          [](const string& a) { return a == "--verbose"; }));
         return 0;
     }
-    vector<string> rest(args.begin() + 1, args.end());
-    if (cmd == "start") return cmdStart(rest);
-    if (cmd == "deploy") return cmdDeploy(rest);
-    if (cmd == "autostart") return cmdAutostart(rest);
-    if (cmd == "send-message") return cmdSendMessage(rest);
-    if (cmd == kKioskCommand) return cmdKiosk(rest);
-    if (cmd == "where") return cmdWhere(rest);
-    // Not in the help: the E2E core's known-answer and negative tests
-    // (scripts/dev/e2e-smoke.sh).
-    if (cmd == "e2e-selftest") return e2e::cmdSelftest(rest);
-    // Not in the help: the CPU % arithmetic of the health poll.
-    if (cmd == "cpu-selftest") return cpuusage::cmdSelftest(rest);
-    // Not in the help: message cleaning and the local inbox format.
-    if (cmd == "msg-selftest") return cmdMessageSelftest(rest);
-    // Not in the help: reading odd MCP replies from the app.
-    if (cmd == "appreply-selftest") return appreply::cmdSelftest(rest);
-    int rc = cli::rejectOtherBinary(false, cmd);
-    if (rc >= 0) return rc;
+    if (cmd.size() < 9 || cmd.compare(cmd.size() - 9, 9, "-selftest") != 0) {
+        string why;
+        if (!osrandom::selfCheck(why)) {
+            cerr << "anchorbolt: cannot read the operating system's random source: " << why << endl;
+            return 1;
+        }
+    }
+    try {
+        vector<string> rest(args.begin() + 1, args.end());
+        if (cmd == "start") return cmdStart(rest);
+        if (cmd == "deploy") return cmdDeploy(rest);
+        if (cmd == "autostart") return cmdAutostart(rest);
+        if (cmd == "send-message") return cmdSendMessage(rest);
+        if (cmd == kKioskCommand) return cmdKiosk(rest);
+        if (cmd == "where") return cmdWhere(rest);
+        // Not in the help: OS random source and temp-file collision checks.
+        if (cmd == "random-selftest") return osrandom::cmdSelftest(rest);
+        // Not in the help: the E2E core's known-answer and negative tests
+        // (scripts/dev/e2e-smoke.sh).
+        if (cmd == "e2e-selftest") return e2e::cmdSelftest(rest);
+        // Not in the help: the CPU % arithmetic of the health poll.
+        if (cmd == "cpu-selftest") return cpuusage::cmdSelftest(rest);
+        // Not in the help: message cleaning and the local inbox format.
+        if (cmd == "msg-selftest") return cmdMessageSelftest(rest);
+        // Not in the help: reading odd MCP replies from the app.
+        if (cmd == "appreply-selftest") return appreply::cmdSelftest(rest);
+        // Not in the help: durable record sequences and restart gaps.
+        if (cmd == "spool-selftest") return cmdSpoolSelftest(rest);
+        int rc = cli::rejectOtherBinary(false, cmd);
+        if (rc >= 0) return rc;
 
-    cerr << "anchorbolt: unknown command '" << cmd << "'\n" << endl;
-    printHelp(false);
-    return 1;
+        cerr << "anchorbolt: unknown command '" << cmd << "'\n" << endl;
+        printHelp(false);
+        return 1;
+    } catch (const osrandom::Unavailable& e) {
+        cerr << "anchorbolt: cannot read the operating system's random source: " << e.what() << endl;
+        return 1;
+    }
 }
