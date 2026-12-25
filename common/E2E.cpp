@@ -1,4 +1,5 @@
 #include "E2E.h"
+#include "E2ETest.h"
 
 #include <psa/crypto.h>
 #include <mbedtls/platform_util.h>   // mbedtls_platform_zeroize
@@ -93,10 +94,10 @@ bool validUtf8(const uint8_t* p, size_t n) {
     }
     return true;
 }
-// A name (tenant_id, app_id): str16, and only when it is valid UTF-8.
-bool putName(Bytes& out, const string& s) {
+// A UTF-8 name as str16. Only app_id may be empty.
+bool putName(Bytes& out, const string& s, bool allowEmpty = false) {
     const uint8_t* p = (const uint8_t*)s.data();
-    return validUtf8(p, s.size()) && putStr16(out, p, s.size());
+    return (allowEmpty || !s.empty()) && validUtf8(p, s.size()) && putStr16(out, p, s.size());
 }
 
 // Bounds-checked reader for the strict decoders.
@@ -129,7 +130,7 @@ struct Reader {
     Bytes str16() { size_t n = (size_t)be(2); return bytes(n); }
     string name() {
         Bytes n = str16();
-        if (!validUtf8(n.data(), n.size())) ok = false;
+        if (n.empty() || !validUtf8(n.data(), n.size())) ok = false;
         return string(n.begin(), n.end());
     }
     bool done() const { return ok && pos == b.size(); }
@@ -677,7 +678,7 @@ Bytes buildAad(const Meta& m, const Bytes& kid) {
     if (!kindName(m.kind)) return {};
     Bytes a;
     putU8(a, kAadVersion);
-    if (!putName(a, m.tenantId) || !putName(a, m.appId)) return {};
+    if (!putName(a, m.tenantId) || !putName(a, m.appId, true)) return {};
     putU8(a, (uint8_t)m.kind);
     putBE(a, m.seq, 8);
     putBE(a, (uint64_t)m.timeMs, 8);
@@ -693,7 +694,7 @@ Bytes encodeKeys(const TenantPublic& t) {
 
 optional<TenantPublic> decodeKeys(const string& tenantId, const Bytes& keys) {
     Bytes name;
-    if (tenantId.empty() || !putName(name, tenantId)) return nullopt;
+    if (!putName(name, tenantId)) return nullopt;
     Reader r(keys);
     TenantPublic t;
     t.tenantId = tenantId;
@@ -746,7 +747,7 @@ optional<Secret32> userKeyGenerate() {
 
 optional<UserKeySeeds> userKeySeeds(const Secret32& s, const string& tenantId) {
     Bytes salt = str(kUserKeyTag);
-    if (tenantId.empty() || !putName(salt, tenantId)) return nullopt;
+    if (!putName(salt, tenantId)) return nullopt;
     Bytes ikm(s.b.begin(), s.b.end());
     UserKeySeeds seeds;
     auto derive = [&](const char* info, Secret32& seed) {
@@ -780,8 +781,9 @@ optional<TenantPublic> userKeyPublic(const Secret32& s, const string& tenantId) 
 optional<TenantSigningKey> signingKeyFromUserKey(const Secret32& s, const string& tenantId) {
     auto seeds = userKeySeeds(s, tenantId);
     auto sig = seeds ? sigFromSeeds(seeds->mldsa, seeds->ed) : nullopt;
-    if (!sig) return nullopt;
-    return TenantSigningKey{tenantId, *sig};
+    auto kem = seeds ? kemFromSeed(seeds->kem) : nullopt;
+    if (!kem || !sig) return nullopt;
+    return TenantSigningKey{TenantPublic{tenantId, kem->pk, sig->pk}, *sig};
 }
 
 static bool userKeyCheck(const Secret32& s, Key32& check) {
@@ -966,7 +968,7 @@ Bytes recordHeader(const RecordHeader& h) {
     if (h.kind == Kind::Key || !kindName(h.kind)) return {};
     Bytes out;
     putU8(out, kRecordHeaderVersion);
-    if (!putName(out, h.tenantId) || !putName(out, h.appId)) return {};
+    if (!putName(out, h.tenantId) || !putName(out, h.appId, true)) return {};
     putU8(out, (uint8_t)h.kind);
     putBE(out, h.seq, 8);
     putBE(out, (uint64_t)h.atMs, 8);
@@ -1168,16 +1170,19 @@ Bytes rotationSigInput(const Rotation& r) {
     return m;
 }
 
-Bytes signRotation(Rotation r, const TenantPublic& from, const TenantSigningKey& key) {
+Bytes signRotation(Rotation r, const TenantSigningKey& key) {
+    const TenantPublic& from = key.pub();
     // Every holder refuses generation 0, so it is never signed.
-    if (r.generation == 0 || r.tenantId != from.tenantId || from.tenantId != key.tenantId || from.sig != key.key.pk)
+    if (r.generation == 0 || r.tenantId != from.tenantId)
         return {};
     if (r.newKem == from.kem && r.newSig == from.sig) return {};   // replaces nothing
     auto h = tenantKeyHash(from);
     if (!h) return {};
+    r.ver = kRotationVersion;
+    r.sigId = kSigMldsa44Ed25519;
     r.fromHash = *h;
     Bytes in = rotationSigInput(r);
-    if (in.empty() || !sigSign(key.key, in, r.sig)) return {};
+    if (in.empty() || !sigSign(key.key_, in, r.sig)) return {};
     return encodeRotation(r);
 }
 
@@ -1248,14 +1253,16 @@ static bool offLifetimeValid(const Off& o) {
            (uint64_t)o.expiresMs - (uint64_t)o.timeMs <= (uint64_t)kOffMaxLifetimeMs;
 }
 
-Bytes signOff(Off o, const TenantPublic& from, const TenantSigningKey& key) {
-    if (o.generation == 0 || !offLifetimeValid(o) || o.tenantId != from.tenantId ||
-        from.tenantId != key.tenantId || from.sig != key.key.pk) return {};
+Bytes signOff(Off o, const TenantSigningKey& key) {
+    const TenantPublic& from = key.pub();
+    if (o.generation == 0 || !offLifetimeValid(o) || o.tenantId != from.tenantId) return {};
     auto hash = tenantKeyHash(from);
     if (!hash) return {};
+    o.ver = kOffVersion;
+    o.sigId = kSigMldsa44Ed25519;
     o.fromHash = *hash;
     Bytes in = offSigInput(o);
-    if (in.empty() || !sigSign(key.key, in, o.sig)) return {};
+    if (in.empty() || !sigSign(key.key_, in, o.sig)) return {};
     return encodeOff(o);
 }
 

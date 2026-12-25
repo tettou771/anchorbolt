@@ -14,6 +14,7 @@
 // Exit 0 when every check passed, 1 otherwise, 2 on a usage error.
 
 #include "E2E.h"
+#include "E2ETest.h"
 #include "pqc/pqc.h"
 
 #include "monocypher-ed25519.h"
@@ -31,6 +32,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 
 using namespace std;
 using tc::Json;
@@ -347,19 +349,23 @@ void runEd25519EdgeTests(Results& r) {
 
 struct TenantKeys {
     TenantSecret sec;
-    TenantSigningKey sign;
+    SigPair sign;
+    optional<TenantSigningKey> userSign;
 };
 optional<TenantKeys> tenantKeysFromUserKey(const Secret32& s, const string& id) {
     auto sec = userKeySecret(s, id);
     auto sign = signingKeyFromUserKey(s, id);
-    if (!sec || !sign) return nullopt;
-    return TenantKeys{*sec, *sign};
+    auto seeds = userKeySeeds(s, id);
+    auto raw = seeds ? sigFromSeeds(seeds->mldsa, seeds->ed) : nullopt;
+    if (!sec || !sign || !raw) return nullopt;
+    return TenantKeys{*sec, *raw, *sign};
 }
 
 TenantKeys makeTenant(const string& id) {
     auto s = userKeyGenerate();
     auto t = s ? tenantKeysFromUserKey(*s, id) : nullopt;
-    return t.value_or(TenantKeys{});
+    if (!t) throw runtime_error("could not make test tenant");
+    return *t;
 }
 
 void runHkdfTests(Results& r) {
@@ -1309,11 +1315,11 @@ void runEpochSealerTests(Results& r) {
 // Bytes signed by hand, as only the holder of the tenant's signing key could:
 // what the signing functions refuse to make, the verifying ones must refuse
 // too.
-Bytes signedBytes(const TenantKeys& t, const string& tag, Bytes body) {
+Bytes signedBytes(const SigPair& key, const string& tag, Bytes body) {
     Bytes in = B(tag);
     in.insert(in.end(), body.begin(), body.end());
     Signature sg{};
-    sigSign(t.sign.key, in, sg);
+    sigSign(key, in, sg);
     body.insert(body.end(), sg.begin(), sg.end());
     return body;
 }
@@ -1338,7 +1344,7 @@ Bytes rawRotation(const TenantKeys& t, const string& tenantId, const Bytes& from
     addBe(b, 2, 8);
     addKeys(b, k, s);
     addBe(b, 1, 8);
-    return signedBytes(t, "anchorbolt/rotate/v1", b);
+    return signedBytes(t.sign, "anchorbolt/rotate/v1", b);
 }
 
 Holder holder(uint64_t gen) {
@@ -1348,7 +1354,7 @@ Holder holder(uint64_t gen) {
     return h;
 }
 
-Bytes rawOff(const TenantKeys& t, const Off& o, const char* tag = kOffTag) {
+Bytes rawOff(const SigPair& key, const Off& o, const char* tag = kOffTag) {
     Bytes b{o.ver};
     addBe(b, o.sigId, 2);
     addStr(b, o.tenantId);
@@ -1357,10 +1363,10 @@ Bytes rawOff(const TenantKeys& t, const Off& o, const char* tag = kOffTag) {
     b.push_back(o.mode);
     addBe(b, (uint64_t)o.timeMs, 8);
     addBe(b, (uint64_t)o.expiresMs, 8);
-    return signedBytes(t, tag, b);
+    return signedBytes(key, tag, b);
 }
 
-Bytes rawRotationFields(const TenantKeys& t, const Rotation& o, const char* tag = kRotateTag) {
+Bytes rawRotationFields(const SigPair& key, const Rotation& o, const char* tag = kRotateTag) {
     Bytes b{o.ver};
     addBe(b, o.sigId, 2);
     addStr(b, o.tenantId);
@@ -1368,7 +1374,26 @@ Bytes rawRotationFields(const TenantKeys& t, const Rotation& o, const char* tag 
     addBe(b, o.generation, 8);
     addKeys(b, o.newKem, o.newSig);
     addBe(b, (uint64_t)o.timeMs, 8);
-    return signedBytes(t, tag, b);
+    return signedBytes(key, tag, b);
+}
+
+Key32 rawTenantKeyHash(const TenantPublic& pub) {
+    Bytes b = B("anchorbolt/tenant-key/v1");
+    addStr(b, pub.tenantId);
+    addKeys(b, pub.kem, pub.sig);
+    Key32 hash{};
+    sha256(b.data(), b.size(), hash);
+    return hash;
+}
+
+Bytes rawRotationFrom(const SigPair& key, const TenantPublic& from, Rotation rot) {
+    rot.fromHash = rawTenantKeyHash(from);
+    return rawRotationFields(key, rot);
+}
+
+Bytes rawOffFrom(const SigPair& key, const TenantPublic& from, Off off) {
+    off.fromHash = rawTenantKeyHash(from);
+    return rawOff(key, off);
 }
 
 struct StatementCase {
@@ -1387,9 +1412,9 @@ vector<StatementCase> rotationCases(const TenantKeys& t, const TenantKeys& next,
     auto add = [&](const string& what, const char* kind, const Bytes& bytes, const Holder& state, bool accept = false) {
         cases.push_back(StatementCase{what, kind, bytes, state, accept});
     };
-    add("off is not rotation", "rotation", rawOff(t, off), h);
-    add("rotation signed with off tag", "rotation", rawRotationFields(t, rot, kOffTag), h);
-    const Bytes rotation = rawRotationFields(t, rot);
+    add("off is not rotation", "rotation", rawOff(t.sign, off), h);
+    add("rotation signed with off tag", "rotation", rawRotationFields(t.sign, rot, kOffTag), h);
+    const Bytes rotation = rawRotationFields(t.sign, rot);
     add("fresh rotation", "rotation", rotation, h, true);
     known = h; known.maxGenerationStep = rot.generation - h.generation;
     add("rotation step exactly at limit", "rotation", rotation, known, true);
@@ -1408,19 +1433,19 @@ vector<StatementCase> rotationCases(const TenantKeys& t, const TenantKeys& next,
     rr.newSig = t.sec.pub.sig;
     TenantPublic kemOnly{rot.tenantId, rr.newKem, rr.newSig};
     known.seenKeys = {*tenantKeyHash(t.sec.pub), *tenantKeyHash(kemOnly)};
-    add("KEM-only rotation to seen keys", "rotation", rawRotationFields(t, rr), known);
+    add("KEM-only rotation to seen keys", "rotation", rawRotationFields(t.sign, rr), known);
     add("old KEM half with different signature key", "rotation", rotation, known, true);
     rr = rot; rr.newKem = t.sec.pub.kem; rr.newSig = t.sec.pub.sig;
-    add("rotation to current keys", "rotation", rawRotationFields(t, rr), h);
+    add("rotation to current keys", "rotation", rawRotationFields(t.sign, rr), h);
     rr = rot; rr.tenantId += "-other";
-    add("rotation another tenant with matching from_hash", "rotation", rawRotationFields(t, rr), h);
+    add("rotation another tenant with matching from_hash", "rotation", rawRotationFields(t.sign, rr), h);
     rr = rot; rr.generation = 0;
     known = h; known.generation = UINT64_MAX;
-    add("rotation generation must not wrap", "rotation", rawRotationFields(t, rr), known);
+    add("rotation generation must not wrap", "rotation", rawRotationFields(t.sign, rr), known);
     rr = rot; rr.ver = 2;
-    add("rotation version 2", "rotation", rawRotationFields(t, rr), h);
+    add("rotation version 2", "rotation", rawRotationFields(t.sign, rr), h);
     rr = rot; rr.sigId = 0x0028;
-    add("rotation another signature suite", "rotation", rawRotationFields(t, rr), h);
+    add("rotation another signature suite", "rotation", rawRotationFields(t.sign, rr), h);
     return cases;
 }
 
@@ -1435,7 +1460,7 @@ vector<StatementCase> statementCases(const TenantKeys& t, const TenantKeys& next
         cases.push_back(StatementCase{what, kind, bytes, known, accept});
     };
     auto offCase = [&](const string& what, const Off& o, const Holder& known, bool accept = false) {
-        add(what, "off", rawOff(t, o), known, accept);
+        add(what, "off", rawOff(t.sign, o), known, accept);
     };
     offCase("fresh", off, h, true);
     Off o = off;
@@ -1503,7 +1528,7 @@ vector<StatementCase> statementCases(const TenantKeys& t, const TenantKeys& next
     offCase("generation must not wrap", o, known);
     o = off; o.tenantId += "-other";
     offCase("another tenant", o, h);
-    add("another signing key", "off", rawOff(next, off), h);
+    add("another signing key", "off", rawOff(next.sign, off), h);
     o = off; o.ver = 2;
     offCase("version 2", o, h);
     o = off; o.sigId = 0x0028;
@@ -1512,10 +1537,10 @@ vector<StatementCase> statementCases(const TenantKeys& t, const TenantKeys& next
         o = off; o.tenantId = name;
         offCase("invalid UTF-8 " + hex(B(name)), o, h);
     }
-    const Bytes good = rawOff(t, off);
+    const Bytes good = rawOff(t.sign, off);
     auto decoded = decodeOff(good);
     o = off; o.generation++;
-    auto other = decodeOff(rawOff(t, o));
+    auto other = decodeOff(rawOff(t.sign, o));
     if (decoded && other) {
         for (const auto& [what, sig] : brokenSigs(decoded->sig, other->sig)) {
             Off bad = *decoded; bad.sig = sig;
@@ -1543,9 +1568,9 @@ vector<StatementCase> statementCases(const TenantKeys& t, const TenantKeys& next
     }
     Bytes extra(good.begin(), good.end() - kSignatureLen);
     extra.push_back(0);
-    add("trailing body byte", "off", signedBytes(t, kOffTag, extra), h);
-    add("off signed with rotation tag", "off", rawOff(t, off, kRotateTag), h);
-    add("rotation is not off", "off", rawRotationFields(t, rot), h);
+    add("trailing body byte", "off", signedBytes(t.sign, kOffTag, extra), h);
+    add("off signed with rotation tag", "off", rawOff(t.sign, off, kRotateTag), h);
+    add("rotation is not off", "off", rawRotationFields(t.sign, rot), h);
     auto rotations = rotationCases(t, next, off, rot);
     cases.insert(cases.end(), rotations.begin(), rotations.end());
     return cases;
@@ -1572,11 +1597,11 @@ void runOffTests(Results& r) {
     rot.newKem = next.sec.pub.kem;
     rot.newSig = next.sec.pub.sig;
     rot.timeMs = o.timeMs;
-    const Bytes bytes = signOff(o, pub, t.sign);
+    const Bytes bytes = signOff(o, *t.userSign);
     auto decoded = decodeOff(bytes);
     r.check(decoded && encodeOff(*decoded) == bytes, "off round trip");
     r.check(bytes.size() == 2546 + o.tenantId.size(), "off size 2546 + n");
-    Bytes raw = rawOff(t, o);
+    Bytes raw = rawOff(t.sign, o);
     r.check(decoded && raw.size() == bytes.size() &&
                 equal(raw.begin(), raw.end() - kSignatureLen, bytes.begin()), "off independent body matches encoder");
     // Compare the independent body and the complete tagged signature input.
@@ -1587,48 +1612,189 @@ void runOffTests(Results& r) {
         if (c.kind == "off") r.check((bool)verifyOff(c.bytes, pub, c.h) == c.accept, "off: " + c.what);
     }
     r.check(!decodeRotation(bytes), "off bytes do not decode as rotation");
-    r.check(!decodeOff(signRotation(rot, pub, t.sign)), "rotation bytes do not decode as off");
+    r.check(!decodeOff(signRotation(rot, *t.userSign)), "rotation bytes do not decode as off");
     Bytes trailing = bytes; trailing.push_back(0);
     r.check(!decodeOff(trailing), "off trailing byte refused");
     Off x = o; x.fromHash.fill(0);
-    auto fromSet = decodeOff(signOff(x, pub, t.sign));
+    auto fromSet = decodeOff(signOff(x, *t.userSign));
     r.check(fromSet && fromSet->fromHash == o.fromHash, "signOff sets from_hash from current keys");
     x = o; x.generation = 0;
-    r.check(signOff(x, pub, t.sign).empty(), "signOff refuses generation zero");
+    r.check(signOff(x, *t.userSign).empty(), "signOff refuses generation zero");
     x = o; x.mode = 1;
-    r.check(signOff(x, pub, t.sign).empty(), "signOff refuses mode 1");
+    r.check(signOff(x, *t.userSign).empty(), "signOff refuses mode 1");
     x = o; x.timeMs = 0; x.expiresMs = 1000;
-    r.check(signOff(x, pub, t.sign).empty(), "signOff refuses time zero");
+    r.check(signOff(x, *t.userSign).empty(), "signOff refuses time zero");
     x.timeMs = -1;
-    r.check(signOff(x, pub, t.sign).empty(), "signOff refuses negative time");
+    r.check(signOff(x, *t.userSign).empty(), "signOff refuses negative time");
     x = o; x.expiresMs = x.timeMs;
-    r.check(signOff(x, pub, t.sign).empty(), "signOff refuses equal expiry");
+    r.check(signOff(x, *t.userSign).empty(), "signOff refuses equal expiry");
     x.expiresMs--;
-    r.check(signOff(x, pub, t.sign).empty(), "signOff refuses earlier expiry");
+    r.check(signOff(x, *t.userSign).empty(), "signOff refuses earlier expiry");
     x = o; x.expiresMs = x.timeMs + kOffMaxLifetimeMs + 1;
-    r.check(signOff(x, pub, t.sign).empty(), "signOff refuses long lifetime");
+    r.check(signOff(x, *t.userSign).empty(), "signOff refuses long lifetime");
     x.expiresMs--;
-    r.check(!signOff(x, pub, t.sign).empty(), "signOff accepts exactly 30 days");
+    r.check(!signOff(x, *t.userSign).empty(), "signOff accepts exactly 30 days");
     x = o; x.tenantId += "-other";
-    r.check(signOff(x, pub, t.sign).empty(), "signOff refuses another statement tenant");
-    TenantPublic otherPub = pub; otherPub.tenantId = x.tenantId;
-    r.check(signOff(o, otherPub, t.sign).empty(), "signOff refuses another public key tenant");
-    TenantSigningKey otherSign = t.sign; otherSign.tenantId = x.tenantId;
-    r.check(signOff(o, pub, otherSign).empty(), "signOff refuses another signing key tenant");
-    r.check(signOff(x, otherPub, t.sign).empty(), "signOff requires public and signing key tenants to agree");
-    r.check(signOff(o, pub, next.sign).empty(), "signOff refuses another signing key");
+    r.check(signOff(x, *t.userSign).empty(), "signOff refuses another statement tenant");
+    auto otherSign = signingKeyFromUserKey(*s, x.tenantId);
+    r.check(otherSign && signOff(o, *otherSign).empty(), "signOff refuses another signing key tenant");
     x = o; x.tenantId = string("\xff");
-    otherPub.tenantId = otherSign.tenantId = x.tenantId;
-    r.check(signOff(x, otherPub, otherSign).empty() && encodeOff(x).empty() && offSigInput(x).empty(),
-            "off invalid name cannot be written");
-    r.check(!decodeOff(rawOff(t, x)), "off decoder refuses invalid UTF-8");
+    r.check(!signingKeyFromUserKey(*s, x.tenantId) && signOff(x, *t.userSign).empty() &&
+                encodeOff(x).empty() && offSigInput(x).empty(), "off invalid name cannot be written");
+    r.check(!decodeOff(rawOff(t.sign, x)), "off decoder refuses invalid UTF-8");
     auto sign = signingKeyFromUserKey(*s, pub.tenantId);
     auto derived = userKeyPublic(*s, pub.tenantId);
-    r.check(sign && derived && sign->key.pk == derived->sig, "user signing public key matches userKeyPublic");
+    r.check(sign && derived && sign->pub().tenantId == derived->tenantId &&
+                sign->pub().kem == derived->kem && sign->pub().sig == derived->sig, "user signing public key matches userKeyPublic");
     Holder h = holder(1); h.nowMs = o.timeMs + 1000;
-    r.check(sign && verifyRotation(signRotation(rot, pub, *sign), pub, h), "user signing key signs rotation");
-    r.check(sign && verifyOff(signOff(o, pub, *sign), pub, h), "user signing key signs off");
+    r.check(sign && verifyRotation(signRotation(rot, *sign), pub, h), "user signing key signs rotation");
+    r.check(sign && verifyOff(signOff(o, *sign), pub, h), "user signing key signs off");
     r.check(!signingKeyFromUserKey(*s, ""), "user signing key refuses empty tenant");
+}
+
+static_assert(!is_default_constructible_v<TenantSigningKey>);
+static_assert(!is_aggregate_v<TenantSigningKey>);
+static_assert(!is_constructible_v<TenantSigningKey, TenantPublic, SigPair>);
+static_assert(is_same_v<decltype(declval<TenantSigningKey&>().pub()), const TenantPublic&>);
+
+void runSigningInterfaceTests(Results& r) {
+    Secret32 s; s.b.fill(0x42);
+    auto t = tenantKeysFromUserKey(s, "tenant-interface");
+    auto pub = userKeyPublic(s, "tenant-interface");
+    r.check(t && pub, "signing interface test keys");
+    if (!t || !pub) return;
+    TenantKeys next = makeTenant(pub->tenantId);
+    const TenantSigningKey& key = *t->userSign;
+    auto hash = tenantKeyHash(*pub);
+    r.check(key.pub().tenantId == pub->tenantId && key.pub().kem == pub->kem && key.pub().sig == pub->sig,
+            "signing key carries the full userKeyPublic");
+    Off off;
+    off.tenantId = pub->tenantId;
+    off.generation = 2;
+    off.timeMs = 1766300003000LL;
+    off.expiresMs = off.timeMs + 60000;
+    Rotation rot;
+    rot.tenantId = pub->tenantId;
+    rot.generation = 2;
+    rot.newKem = next.sec.pub.kem;
+    rot.newSig = next.sec.pub.sig;
+    rot.timeMs = off.timeMs;
+    const Bytes offDefault = signOff(off, key), rotDefault = signRotation(rot, key);
+    off.fromHash.fill(0xa5);
+    rot.fromHash.fill(0xa5);
+    auto o = decodeOff(signOff(off, key));
+    auto rr = decodeRotation(signRotation(rot, key));
+    r.check(hash && o && o->fromHash == *hash, "signOff replaces caller from_hash with userKeyPublic hash");
+    r.check(hash && rr && rr->fromHash == *hash, "signRotation replaces caller from_hash with userKeyPublic hash");
+    off.ver = rot.ver = 0xff;
+    off.sigId = rot.sigId = 0xffff;
+    const Bytes offConstants = signOff(off, key), rotConstants = signRotation(rot, key);
+    auto sameBody = [](const Bytes& a, const Bytes& b) {
+        return a.size() >= kSignatureLen && a.size() == b.size() &&
+               equal(a.begin(), a.end() - kSignatureLen, b.begin());
+    };
+    Holder h; h.nowMs = off.timeMs + 1000;
+    r.check(sameBody(offDefault, offConstants) && verifyOff(offConstants, *pub, h),
+            "signOff writes constants: default body and valid signature");
+    r.check(sameBody(rotDefault, rotConstants) && verifyRotation(rotConstants, *pub, h),
+            "signRotation writes constants: default body and valid signature");
+}
+
+void runGenerationStepTests(Results& r) {
+    TenantKeys t = makeTenant("tenant-generation"), next = makeTenant("tenant-generation");
+    r.check(Holder{}.maxGenerationStep == kMaxGenerationStep && kMaxGenerationStep == (1ULL << 32),
+            "holder default generation step is 2^32");
+    Off off;
+    off.tenantId = t.sec.pub.tenantId;
+    off.timeMs = 1766300003000LL;
+    off.expiresMs = off.timeMs + 60000;
+    Rotation rot;
+    rot.tenantId = t.sec.pub.tenantId;
+    rot.newKem = next.sec.pub.kem;
+    rot.newSig = next.sec.pub.sig;
+    rot.timeMs = off.timeMs;
+    for (uint64_t generation : {uint64_t{0}, uint64_t{5}}) {
+        Holder h; h.generation = generation; h.nowMs = off.timeMs + 1000;
+        for (uint64_t step : {kMaxGenerationStep - 1, kMaxGenerationStep, kMaxGenerationStep + 1, UINT64_MAX - generation}) {
+            off.generation = rot.generation = generation + step;
+            const string tag = " generation " + to_string(off.generation) + " from " + to_string(generation);
+            const Bytes o = rawOffFrom(t.sign, t.sec.pub, off), rr = rawRotationFrom(t.sign, t.sec.pub, rot);
+            r.check((bool)verifyOff(o, t.sec.pub, h) == (step <= kMaxGenerationStep), "off default step" + tag);
+            r.check((bool)verifyRotation(rr, t.sec.pub, h) == (step <= kMaxGenerationStep), "rotation default step" + tag);
+            Holder none = h; none.maxGenerationStep = 0;
+            r.check(!verifyOff(o, t.sec.pub, none) && !verifyRotation(rr, t.sec.pub, none), "zero step refuses" + tag);
+        }
+    }
+}
+
+void runEmptyTenantTests(Results& r) {
+    const Secret32 s;
+    auto keys = tenantKeysFromUserKey(s, "tenant-nonempty");
+    r.check((bool)keys, "empty tenant test keys");
+    if (!keys) return;
+    const TenantKeys& t = *keys;
+    TenantKeys next = makeTenant(t.sec.pub.tenantId);
+    TenantSecret empty = t.sec; empty.pub.tenantId.clear();
+    const Key32 hash = rawTenantKeyHash(empty.pub);
+    const Bytes kid(hash.begin(), hash.begin() + kKeyIdLen);
+    Meta m{"", "", Kind::Log, 1, 1766300003000LL};
+    RecordHeader header{"", "", Kind::Log, 1, m.timeMs, {}};
+    r.check(buildAad(m, kid).empty(), "empty tenant: buildAad");
+    r.check(recordHeader(header).empty(), "empty tenant: recordHeader");
+    r.check(!tenantKeyHash(empty.pub), "empty tenant: tenantKeyHash");
+    r.check(keyId(empty.pub).empty(), "empty tenant: keyId");
+    r.check(pairingCode(empty.pub).empty(), "empty tenant: pairingCode");
+    r.check(!pairingCodeMatches(empty.pub, base32(hash.data(), kPairingHashBytes)), "empty tenant: pairingCodeMatches");
+    r.check(!decodeKeys("", encodeKeys(t.sec.pub)), "empty tenant: decodeKeys");
+    r.check(!userKeySeeds(s, ""), "empty tenant: userKeySeeds");
+    r.check(!userKeyPublic(s, ""), "empty tenant: userKeyPublic");
+    r.check(!userKeySecret(s, ""), "empty tenant: userKeySecret");
+    r.check(!signingKeyFromUserKey(s, ""), "empty tenant: signingKeyFromUserKey");
+    EpochSealer sealer(empty.pub, "", 4, 1000);
+    r.check(sealer.failed() && !sealer.seal(Kind::Log, 1, m.timeMs, B("x")), "empty tenant: EpochSealer fails at construction");
+    Off off;
+    off.generation = 2;
+    off.timeMs = m.timeMs;
+    off.expiresMs = off.timeMs + 60000;
+    Rotation rot;
+    rot.generation = 2;
+    rot.newKem = next.sec.pub.kem;
+    rot.newSig = next.sec.pub.sig;
+    rot.timeMs = off.timeMs;
+    const Bytes o = rawOffFrom(t.sign, empty.pub, off), rr = rawRotationFrom(t.sign, empty.pub, rot);
+    r.check(encodeOff(off).empty(), "empty tenant: encodeOff");
+    r.check(offSigInput(off).empty(), "empty tenant: offSigInput");
+    r.check(!decodeOff(o), "empty tenant: decodeOff");
+    r.check(signOff(off, *t.userSign).empty(), "empty tenant: signOff");
+    r.check(encodeRotation(rot).empty(), "empty tenant: encodeRotation");
+    r.check(rotationSigInput(rot).empty(), "empty tenant: rotationSigInput");
+    r.check(!decodeRotation(rr), "empty tenant: decodeRotation");
+    r.check(signRotation(rot, *t.userSign).empty(), "empty tenant: signRotation");
+    Holder h; h.nowMs = off.timeMs + 1000;
+    r.check(!verifyOff(o, empty.pub, h), "empty tenant: verifyOff");
+    r.check(!verifyRotation(rr, empty.pub, h), "empty tenant: verifyRotation");
+    r.check(sealEnvelope(empty.pub, m, B("x")).empty(), "empty tenant: sealEnvelope");
+    // A correctly encrypted envelope with an empty tenant id, built by hand.
+    Bytes aad{kAadVersion};
+    addStr(aad, ""); addStr(aad, "");
+    aad.push_back((uint8_t)m.kind);
+    addBe(aad, m.seq, 8); addBe(aad, (uint64_t)m.timeMs, 8);
+    addBe(aad, kid.size(), 2); aad.insert(aad.end(), kid.begin(), kid.end());
+    Envelope e; e.keyId = kid;
+    hpke::Context ctx;
+    bool setup = hpke::setupBaseS(empty.pub.kem, infoFor(m.kind), e.enc, ctx);
+    auto ct = setup ? ctx.seal(aad, B("x")) : nullopt;
+    r.check((bool)ct, "empty tenant: raw envelope fixture");
+    if (ct) {
+        e.ct = *ct;
+        r.check(!openEnvelope(empty, m, encodeEnvelope(e)), "empty tenant: openEnvelope");
+    }
+    m.tenantId = header.tenantId = t.sec.pub.tenantId;
+    r.check(!buildAad(m, keyId(t.sec.pub)).empty() && !recordHeader(header).empty(), "empty app remains valid in AAD and headers");
+    Bytes envelope = sealEnvelope(t.sec.pub, m, B("x"));
+    r.check(openEnvelope(t.sec, m, envelope) == optional<Bytes>(B("x")), "empty app envelope round trip");
+    EpochSealer app(t.sec.pub, "", 4, 1000);
+    r.check(!app.failed() && app.seal(Kind::Log, 1, m.timeMs, B("x")), "empty app EpochSealer remains valid");
 }
 
 // Rotations: which names, which bytes, which keys.
@@ -1672,14 +1838,14 @@ void runStatementTests(Results& r) {
     for (auto& [what, name] : bad) {
         const string tag = string("a name with ") + what;
         TenantKeys x = t;
-        x.sec.pub.tenantId = x.sign.tenantId = name;
+        x.sec.pub.tenantId = name;
         Rotation rot;
         rot.tenantId = name;
         rot.generation = 2;
         rot.newKem = next.sec.pub.kem;
         rot.newSig = next.sec.pub.sig;
         r.check(!tenantKeyHash(x.sec.pub) && keyId(x.sec.pub).empty() && pairingCode(x.sec.pub).empty(), tag + ": no tenant key hash");
-        r.check(signRotation(rot, x.sec.pub, x.sign).empty(), tag + ": nothing is signed for the tenant");
+        r.check(signRotation(rot, *x.userSign).empty(), tag + ": nothing is signed for the tenant");
         r.check(!decodeRotation(rawRotation(x, name, from, rot.newKem, rot.newSig)),
                 tag + ": statements of the tenant are refused");
         Meta m{"tenant-a", name, Kind::Log, 1, 1}, m2{name, "app-1", Kind::Log, 1, 1};
@@ -1727,18 +1893,16 @@ void runStatementTests(Results& r) {
         rot.newKem = next.sec.pub.kem;
         rot.newSig = next.sec.pub.sig;
         rot.timeMs = 1766300000000LL;
-        Bytes st = signRotation(rot, t.sec.pub, t.sign);
+        Bytes st = signRotation(rot, *t.userSign);
         const TenantPublic& tp = t.sec.pub;
         auto v = verifyRotation(st, tp, holder(1));
         r.check(v && v->generation == 2 && v->newKem == rot.newKem && v->newSig == rot.newSig, "rotation verifies");
         r.check(!verifyRotation(st, tp, holder(2)), "rotation at the current generation refused");
         r.check(!verifyRotation(st, tp, holder(5)), "rotation below the current generation refused");
         {
-            // A key signs only for the tenant keys it belongs to. Signed by
-            // hand all the same, the statement is refused.
-            r.check(signRotation(rot, tp, next.sign).empty(), "the new key signs no rotation from the current one");
+            // A signature made by the replacement key does not authorize rotation.
             Rotation x = *decodeRotation(st);
-            sigSign(next.sign.key, rotationSigInput(x), x.sig);
+            sigSign(next.sign, rotationSigInput(x), x.sig);
             r.check(!verifyRotation(encodeRotation(x), tp, holder(1)), "rotation signed by the new key (not the current one) refused");
         }
         r.check(v && tenantKeyHash(tp) && v->fromHash == *tenantKeyHash(tp) &&
@@ -1757,13 +1921,13 @@ void runStatementTests(Results& r) {
         r.check(pass == 0, "a rotation statement with any byte changed or cut fails");
         Rotation rot3 = rot;
         rot3.generation = 3;
-        auto a = decodeRotation(st), b = decodeRotation(signRotation(rot3, t.sec.pub, t.sign));
+        auto a = decodeRotation(st), b = decodeRotation(signRotation(rot3, *t.userSign));
         for (auto& [name, sg] : brokenSigs(a->sig, b->sig)) {
             a->sig = sg;
             r.check(!verifyRotation(encodeRotation(*a), tp, holder(1)), "rotation: " + name + " fails");
         }
         fill_n(rot.newKem.end() - 32, 32, (uint8_t)0);
-        r.check(!verifyRotation(signRotation(rot, t.sec.pub, t.sign), tp, holder(1)), "rotation to a low-order X25519 key refused");
+        r.check(!verifyRotation(signRotation(rot, *t.userSign), tp, holder(1)), "rotation to a low-order X25519 key refused");
     }
 
     // The decryption key replaced twice, K1 -> K2 -> K3, the signing key kept.
@@ -1782,7 +1946,7 @@ void runStatementTests(Results& r) {
             x.newKem = to.kem;
             x.newSig = to.sig;
             x.timeMs = 1766300000000LL;
-            return signRotation(x, from, t.sign);
+            return rawRotationFrom(t.sign, from, x);
         };
         Bytes s12 = step(p1, p2, 2), s23 = step(p2, p3, 3);
         r.check(verifyRotation(s12, p1, holder(1)) && verifyRotation(s12, p1, holder(0)) && verifyRotation(s23, p2, holder(2)) && verifyRotation(s23, p2, holder(0)),
@@ -1802,28 +1966,24 @@ void runStatementTests(Results& r) {
         rot.generation = 2;
         rot.newKem = next.sec.pub.kem;
         rot.newSig = next.sec.pub.sig;
-        r.check(!signRotation(rot, tp, t.sign).empty(), "a rotation is signed");
+        r.check(!signRotation(rot, *t.userSign).empty(), "a rotation is signed");
         Rotation x = rot;
         x.generation = 0;
-        r.check(signRotation(x, tp, t.sign).empty(), "a rotation with generation 0 is not signed");
+        r.check(signRotation(x, *t.userSign).empty(), "a rotation with generation 0 is not signed");
         x = rot;
         x.newKem = tp.kem;
         x.newSig = tp.sig;
-        r.check(signRotation(x, tp, t.sign).empty(), "a rotation to the same keys is not signed");
+        r.check(signRotation(x, *t.userSign).empty(), "a rotation to the same keys is not signed");
         x.newKem = rot.newKem;
         Rotation y = rot;
         y.newKem = tp.kem;
-        r.check(!signRotation(x, tp, t.sign).empty() && !signRotation(y, tp, t.sign).empty(), "a rotation of one of the two keys is signed");
-        // Three tenant ids: the statement's, the replaced key's, the signing key's.
+        r.check(!signRotation(x, *t.userSign).empty() && !signRotation(y, *t.userSign).empty(), "a rotation of one of the two keys is signed");
+        // The statement and signing key must belong to the same tenant.
         x = rot;
         x.tenantId = "tenant-b";
-        TenantPublic otherId = tp;
-        otherId.tenantId = "tenant-b";
-        TenantSigningKey otherKey = t.sign;
-        otherKey.tenantId = "tenant-b";
-        r.check(signRotation(x, tp, t.sign).empty() && signRotation(rot, otherId, t.sign).empty() && signRotation(rot, tp, otherKey).empty() &&
-                    signRotation(x, otherId, t.sign).empty(),
-                "a rotation is signed only when all three tenant ids agree");
+        TenantKeys other = makeTenant("tenant-b");
+        r.check(signRotation(x, *t.userSign).empty() && signRotation(rot, *other.userSign).empty(),
+                "a rotation is signed only when the statement and key tenant ids agree");
         // Every byte of from_hash counts.
         int pass = 0;
         for (size_t i = 0; i < 32; i++) {
@@ -1838,7 +1998,7 @@ void runStatementTests(Results& r) {
     {
         Signature a{}, b{};
         const Bytes m = B("one message");
-        const bool made = sigSign(t.sign.key, m, a) && sigSign(t.sign.key, m, b);
+        const bool made = sigSign(t.sign, m, a) && sigSign(t.sign, m, b);
         r.check(made && sigVerify(tp.sig, m, a) && sigVerify(tp.sig, m, b) && !equal(a.begin(), a.end() - 64, b.begin()),
                 "ML-DSA signing is hedged");
     }
@@ -2173,9 +2333,9 @@ bool makeStatementVectors(Json& out) {
                {"holderGeneration", 1}, {"maxGenerationStep", 1000},
                {"rotation", Json{{"generation", rot.generation}, {"timeMs", rot.timeMs},
                                  {"newKem", b64(rot.newKem)}, {"newSig", b64(rot.newSig)},
-                                 {"bytes", b64(signRotation(rot, t->sec.pub, t->sign))}}},
+                                 {"bytes", b64(signRotation(rot, *t->userSign))}}},
                {"off", Json{{"generation", off.generation}, {"timeMs", off.timeMs},
-                            {"expiresMs", off.expiresMs}, {"bytes", b64(signOff(off, t->sec.pub, t->sign))}}},
+                            {"expiresMs", off.expiresMs}, {"bytes", b64(signOff(off, *t->userSign))}}},
                {"cases", Json::array()}};
     for (const auto& c : statementCases(*t, *next, off, rot, false)) {
         Json v{{"what", c.what}, {"kind", c.kind}, {"bytes", b64(c.bytes)}, {"nowMs", c.h.nowMs},
@@ -2247,7 +2407,7 @@ bool makeSuiteVectors(Json& out) {
     if (!tk || !ts || !nk || !ns) return false;
     t.sec.pub = TenantPublic{"tenant-vectors", tk->pk, ts->pk};
     t.sec.kemSeed = tk->seed;
-    t.sign = TenantSigningKey{"tenant-vectors", *ts};
+    t.sign = *ts;
 
     out["about"] = "Vectors of the whole AnchorBolt E2E suite, written by `anchorbolt e2e-selftest make-vectors`. "
                    "The keys are fixed test keys. Bytes are base64url; seq is decimal text. "
@@ -2266,7 +2426,7 @@ bool makeSuiteVectors(Json& out) {
     rot.newSig = ns->pk;
     rot.timeMs = 1766300000000LL;
     out["rotation"] = Json{{"generation", 2}, {"timeMs", rot.timeMs}, {"newKem", b64(rot.newKem)}, {"newSig", b64(rot.newSig)},
-                           {"bytes", b64(signRotation(rot, t.sec.pub, t.sign))}};
+                           {"bytes", b64(rawRotationFrom(t.sign, t.sec.pub, rot))}};
 
     Json messages = Json::array();
     uint64_t seq = 9007199254740993ULL;   // above 2^53
@@ -2445,7 +2605,7 @@ int runBench() {
     time("KEM encapsulate", [&] { return kemEncap(t.sec.pub.kem, enc, ss); });
     time("KEM decapsulate", [&] { return kemDecap(t.sec.kemSeed, enc, ss2); });
     time("signature keygen", [&] { return (bool)sigGenerate(); });
-    time("sign", [&] { return sigSign(t.sign.key, msg, sig); });
+    time("sign", [&] { return sigSign(t.sign, msg, sig); });
     time("verify", [&] { return sigVerify(t.sec.pub.sig, msg, sig); });
     for (size_t n : {(size_t)1024, (size_t)262144}) {
         Meta m{"tenant-bench", "app-1", Kind::Log, 1, 1766300000000LL};
@@ -2583,7 +2743,7 @@ int crossSeal(const vector<string>& a) {
                                 {"pairingCode", pairingCode(cppTenant.pub)}};
         out["cppTenant"]["userKey"] = userKeyText(*cppKey);
         r.check(!out["cppTenant"]["userKey"].get_ref<const string&>().empty(), "C++ user key text encoded");
-        Bytes rotation = signRotation(rot, cppTenant.pub, *signing);
+        Bytes rotation = signRotation(rot, *signing);
         r.check(!rotation.empty(), "C++ rotation signed");
         out["rotationByCpp"] = b64(rotation);
         Off off;
@@ -2591,7 +2751,7 @@ int crossSeal(const vector<string>& a) {
         off.generation = 8;
         off.timeMs = 1766300003000LL;
         off.expiresMs = off.timeMs + kOffMaxLifetimeMs;
-        Bytes statement = signOff(off, cppTenant.pub, *signing);
+        Bytes statement = signOff(off, *signing);
         r.check(!statement.empty(), "C++ off signed");
         out["offByCpp"] = b64(statement);
         out["statementsNowMs"] = off.timeMs + 1000;
@@ -2779,6 +2939,9 @@ int cmdSelftest(const vector<string>& args) {
     runLowOrderTests(r);
     runFormatTests(r);
     runHpkeRecordTests(r);
+    runSigningInterfaceTests(r);
+    runGenerationStepTests(r);
+    runEmptyTenantTests(r);
     for (auto group : {pair<const char*, void (*)(Results&)>{"envelopes", runEnvelopeTests},
                        {"key records", runKeyRecordTests}, {"epoch sealer", runEpochSealerTests}}) {
         int start = r.checks;

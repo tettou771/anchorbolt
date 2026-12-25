@@ -1429,6 +1429,7 @@ Integers are big-endian; `str16` is a u16 length followed by that many bytes.
 Each byte format has its own version number, counted on its own: changing
 one format never changes another's number.
 A number that does not fit its field is an error, never cut.
+Tenant ids are non-empty; app ids may be empty.
 `tenant_id` and `app_id` are well-formed UTF-8: no overlong forms, no
 surrogates, nothing above U+10FFFF. Any other name is refused on both sides,
 when it is written and when it is read. The bytes are the name: they are
@@ -1468,7 +1469,8 @@ who made them. Opened contents are untrusted input.
 **Key records and epochs.** A key record is an envelope of kind `key`
 (`Kind::Key`, 10) whose plaintext is the 8-byte epoch id `ek`. Its exported
 `chunk-key` is the epoch's data key. `openKeyRecord` checks the plaintext
-against the `ek` in the record header. `RecordHeader` version 2 is
+against the `ek` in the record header and returns a decrypt-only key in the
+browser. `RecordHeader` version 2 is
 `u8 2 | str16 tenant_id | str16 app_id | u8 kind | u64 seq | i64 at_ms | 8 ek`,
 where `at_ms` is the sender's Unix time in milliseconds. Each epoch record uses
 `recordSeal(dataKey, kind, counter = seq, header, pt)`, with record AAD `ver`
@@ -1480,6 +1482,8 @@ a new epoch (new `ek`, key record and data key), wiping the old key. It counts
 a seq as used even when encryption fails. It stops permanently after more
 than `maxEpochs` epoch starts within `windowMs` (both constructor arguments),
 or a random-number or HPKE setup failure. It is not wired into the spool yet.
+In C++, stateless sealing is declared in `common/E2ETest.h` for the selftest;
+product code seals through `EpochSealer` / `RecordSealer`.
 
 **Chunks and live frames.** A 32-byte record key is exported from an HPKE
 context with the exporter context `chunk-key` for log or heartbeat chunks,
@@ -1524,7 +1528,11 @@ The signing key is derived from the user key when signing a statement
 (`signingKeyFromUserKey`, `userKey.signingKey`) and wiped after use. In the
 browser, the caller releases the handle with `sig.release` right after signing.
 That handle signs only rotation and off statements assembled by
-`e2e.js`; it cannot sign caller-supplied bytes.
+`e2e.js`; it cannot sign caller-supplied bytes. `from_hash` is
+computed from the public keys derived together with the signing key, never from
+keys the caller passes. The restriction is a guard against mistakes, not a
+security boundary: code holding `s` can derive the seeds and make a general
+signing key.
 
 **Rotation statement** — new tenant keys, signed by the current tenant signing
 key: `u8 ver | u16 sig_id | str16 tenant_id | 32 from_hash | u64 generation |
@@ -1557,10 +1565,14 @@ in the i64 range. The tenant id, `from_hash` of the keys held now, and generatio
 (including the step limit) must pass the same checks as a rotation.
 
 **What the holder knows** (`Holder`): `generation` (0 when unknown),
-`maxGenerationStep` (the largest generation increase it accepts, chosen by the
-caller; 0 accepts none), `seenKeys` (the full hashes of every key it has held,
-including the current keys; a rotation to any of them is refused), and `nowMs`
-(its clock in Unix milliseconds, for off statements).
+`maxGenerationStep` (the largest generation increase it accepts; default 2^32,
+`kMaxGenerationStep` / `MAX_GENERATION_STEP`; 0 accepts none), `seenKeys` (the
+full hashes of every key it has held, including the current keys; a rotation
+to any of them is refused; undefined in JS means no history), and `nowMs`
+(its clock in Unix milliseconds, needed only for off statements). The browser
+signs only generations 1 through 2^32 − 1. Holder misuse throws in JS: integer
+fields must be BigInts or safe integer Numbers, generation and step must be
+nonnegative, and supplied `seenKeys` must be an Array of 32-byte Uint8Arrays.
 
 **Hygiene.** Secrets are wiped after use (`mbedtls_platform_zeroize`,
 `crypto_wipe`, and zero-fill in JS), also when an operation fails; ids, codes and tags are compared in
