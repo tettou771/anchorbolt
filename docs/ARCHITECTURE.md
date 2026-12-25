@@ -1332,17 +1332,20 @@ anchorbolt-server token operator bind-oidc NAME \
 
 The optional `oidc: {iss, sub}` member lives in `config/operators.json`. A pair
 can belong to only one operator; a different pair requires `--replace`.
-`token operator unbind-oidc alice` removes it. `token renew` keeps the binding;
-recreating or revoking the operator removes it. `token list` and the admin
-operators JSON show it. An unreadable registry grants no membership.
+`token operator unbind-oidc alice` removes the binding (not the operator).
+`token renew` keeps the binding; recreating or revoking the operator removes
+it. `token list` and the admin operators JSON show it. An unreadable registry
+grants no membership.
 
 An existing different binding requires `--replace`; binding the identical pair
 again succeeds without ending sessions. Unbinding or replacing a binding ends
 all dashboard sessions for that operator, cancels outstanding login codes, and
 disconnects the AI clients they connected over OAuth (connect them again to use
-them). The command prints the session and AI client counts. To remove a
-person, run `anchorbolt-server token operator unbind-oidc NAME` (or
-`anchorbolt-server token operator revoke NAME` to remove the operator).
+them). The command prints the session and AI client counts. Unbinding removes
+only single sign-on: the operator's own operator token keeps working, and the
+command says so (`anchorbolt-server token renew NAME` replaces it). To remove a
+person, run `anchorbolt-server token operator revoke NAME`: it ends their
+operator token, sessions, login codes and AI clients together.
 An administrator should take the issuer and subject from the server log line
 (`[oidc] not a member: ...`), rather than from a screenshot someone sends.
 

@@ -385,9 +385,9 @@ anchorbolt-server token operator bind-oidc NAME \
     --issuer 'https://accounts.google.com' --subject '<sub>' --data ./anchorbolt-data
 ```
 
-`config/operators.json` の任意メンバー `oidc: {iss, sub}` に記録されます。同じペアを持てるオペレーターは1人だけで、別のペアへの変更は `--replace` を付けた場合だけ行います。`token operator unbind-oidc alice` で解除できます。`token renew` では保持し、オペレーターの再作成や revoke では削除します。`token list` と管理者用の operators JSON にも表示します。台帳を読めない場合はメンバーとして認めません。
+`config/operators.json` の任意メンバー `oidc: {iss, sub}` に記録されます。同じペアを持てるオペレーターは1人だけで、別のペアへの変更は `--replace` を付けた場合だけ行います。`token operator unbind-oidc alice` で紐付けを解除できます（オペレーターは残ります）。`token renew` では保持し、オペレーターの再作成や revoke では削除します。`token list` と管理者用の operators JSON にも表示します。台帳を読めない場合はメンバーとして認めません。
 
-別のペアに変更するには `--replace` が必要です。同じペアの再設定は成功し、セッションは終了しません。紐付けの解除や置き換えでは、そのオペレーターのダッシュボードの全セッションを終了し、未使用のログインコードを取り消し、OAuth でつないだ AI クライアントも切断します（再接続が必要です）。セッションと AI クライアントの件数を表示します。人を外すときは `anchorbolt-server token operator unbind-oidc NAME`（オペレーター自体を削除するなら `anchorbolt-server token operator revoke NAME`）を実行してください。管理者は、送られてきたスクリーンショットではなく、サーバーログの行（`[oidc] not a member: ...`）から issuer と subject を取得してください。
+別のペアに変更するには `--replace` が必要です。同じペアの再設定は成功し、セッションは終了しません。紐付けの解除や置き換えでは、そのオペレーターのダッシュボードの全セッションを終了し、未使用のログインコードを取り消し、OAuth でつないだ AI クライアントも切断します（再接続が必要です）。セッションと AI クライアントの件数を表示します。紐付けの解除で外れるのはシングルサインオンだけで、そのオペレーターのオペレータートークンは使えるままです（コマンドがそう表示します。`anchorbolt-server token renew NAME` で取り替えられます）。人を外すときは `anchorbolt-server token operator revoke NAME` を実行してください。オペレータートークン、セッション、ログインコード、AI クライアントがまとめて終わります。管理者は、送られてきたスクリーンショットではなく、サーバーログの行（`[oidc] not a member: ...`）から issuer と subject を取得してください。
 
 未登録の identity には403のページ “This account is not a member of this server” を返し、エスケープした issuer、subject、管理者が使う登録コマンドを表示します。登録済みならオペレータートークンでのログインと同じ30日間の `__Host-abtoken=os-...` セッションを発行し、保存したローカルな戻り先へリダイレクトします。`state/sessions.json` に `via: "oidc"`、`iss`、`sub` と、ID token にあれば `authTime` を保存します（記録のみ）。再サインイン時に提示された既存の `os-` セッションはサーバー側で終了します。venue の通信や、その後のダッシュボードのリクエストが provider に依存することはありません。`scripts/dev/oidc-smoke.sh` がローカルの fake issuer とテスト用の private CA でこのフローと拒否ケースを確かめます。
 

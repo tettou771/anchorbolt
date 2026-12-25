@@ -201,9 +201,11 @@ An existing different binding requires `--replace`; binding the identical pair
 again succeeds without ending sessions. Unbinding or replacing a binding ends
 all dashboard sessions for that operator, cancels outstanding login codes, and
 disconnects the AI clients they connected over OAuth (connect them again to use
-them). The command prints the session and AI client counts. To remove a
-person, run `anchorbolt-server token operator unbind-oidc NAME` (or
-`anchorbolt-server token operator revoke NAME` to remove the operator).
+them). The command prints the session and AI client counts. Unbinding removes
+only single sign-on: the operator's own operator token keeps working, and the
+command says so (`anchorbolt-server token renew NAME` replaces it). To remove a
+person, run `anchorbolt-server token operator revoke NAME`: it ends their
+operator token, sessions, login codes and AI clients together.
 An administrator should take the issuer and subject from the server log line
 (`[oidc] not a member: ...`), rather than from a screenshot someone sends.
 
