@@ -90,6 +90,14 @@ Reg loadRegistryEx(const fs::path& path, Json& out) {
     if (!fs::exists(path, ec) && !ec) return Reg::Missing;   // an error is not "missing"
     string data;
     auto read = fileutil::readSecretFile(path, 64 * 1024 * 1024, data);
+#ifdef _WIN32
+    // Busy opens are retried inside; a replace can also make the file look
+    // absent for a moment, so a failed read is tried again a few times.
+    for (int i = 0; i < 5 && read == fileutil::ReadResult::Failed; ++i) {
+        this_thread::sleep_for(chrono::milliseconds(10));
+        read = fileutil::readSecretFile(path, 64 * 1024 * 1024, data);
+    }
+#endif
     if (read == fileutil::ReadResult::TooLarge) {
         logError("anchorbolt") << path.string() << " is too large";
         return Reg::Bad;
@@ -577,6 +585,17 @@ bool operatorsEnabled(const string& dataDir) {
     if (g_requireAuth) return true;
     Json t;
     Reg st = loadRegistryEx(operatorsPath(dataDir), t);
+#ifdef _WIN32
+    // A replace can make the file look absent for a moment; writers hold the
+    // operators lock meanwhile, so "missing" is confirmed under it. Busy means
+    // a writer is at work: not open mode. A lock that cannot be made at all
+    // leaves the answer as read.
+    if (st == Reg::Missing) {
+        RegistryLock lock(operatorsGate(), operatorsLockPath(dataDir));
+        if (lock.state() == Stored::Busy) return true;
+        if (lock.state() == Stored::Ok) st = loadRegistryEx(operatorsPath(dataDir), t);
+    }
+#endif
     if (st == Reg::Bad) return true;
     return !t.empty();
 }

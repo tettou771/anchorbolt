@@ -1458,10 +1458,11 @@ void challenge(const httplib::Request& req, httplib::Response& res, bool tokenPr
     res.set_header("WWW-Authenticate", v);
 }
 
-optional<token::Operator> verifyAccess(const string& dataDir, const string& tok) {
+optional<token::Operator> verifyAccess(const string& dataDir, const string& tok, bool* unreadable) {
+    if (unreadable) *unreadable = false;
     if (tok.rfind("oa-", 0) != 0) return nullopt;
     auto reg = registryView(dataDir);
-    if (!reg) return nullopt;   // fail closed
+    if (!reg) return nullopt;   // fail closed: every token is refused (401)
     string hash = sha::sha256Hex(tok);
     int64_t now = nowSec();
     for (auto& [id, g] : (*reg)["grants"].items()) {
@@ -1472,8 +1473,13 @@ optional<token::Operator> verifyAccess(const string& dataDir, const string& tok)
             return nullopt;
         }
         if (now >= jsafe::i64(tokens[hash], "expires")) return nullopt;
-        auto op = grantOwner(dataDir, g);
-        if (!op) return nullopt;
+        bool unknown = false;
+        auto op = grantOwner(dataDir, g, &unknown);
+        if (!op) {
+            // Missing is "no operators"; only a registry that cannot be read is an error.
+            if (unknown && unreadable) token::listOperators(dataDir, unreadable);
+            return nullopt;
+        }
         // What the operator may do now, capped at what they allowed here.
         // Admin rank is never handed on.
         int cap = jsafe::str(g, "access") == "operate" ? 2 : 1;

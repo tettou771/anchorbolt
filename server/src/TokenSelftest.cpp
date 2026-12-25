@@ -107,9 +107,11 @@ bool readCredentials(const TempDir& dir, const string& file, Json& out, string* 
     for (int attempt = 0; attempt < 50; ++attempt) {
         error_code ec;
         if (!fs::exists(dir.file(file), ec) && !ec) { out = Json::object(); return true; }
-        ifstream in(dir.file(file));
-        if (in) {
-            out = Json::parse(in, nullptr, false);
+        // Read whole and closed before parsing, so the reader never holds the
+        // file while a writer replaces it.
+        string data;
+        if (fileutil::readSecretFile(dir.file(file), 64 * 1024 * 1024, data) == fileutil::ReadResult::Ok) {
+            out = Json::parse(data, nullptr, false);
             if (out.is_object()) return true;
             if (why) *why = file + ".json is not an object";
             return false;
@@ -186,6 +188,16 @@ int cmdSelftest(const vector<string>& args) {
                 {"refreshTokens", {{"refresh-hash", {{"expires", now + 600}}}}}};
             dir.write("oauth", registry.dump());
             check("OAuth grant authenticates while bound", oauth::verifyAccess(d, tok).has_value());
+            if (!replace) {
+                string good = dir.raw("operators");
+                bool unreadable = false;
+                dir.write("operators", "[]");
+                check("OAuth grant with unreadable operators reports unreadable",
+                      !oauth::verifyAccess(d, tok, &unreadable) && unreadable);
+                dir.write("operators", good);
+                check("OAuth grant works again with readable operators",
+                      oauth::verifyAccess(d, tok, &unreadable).has_value() && !unreadable);
+            }
             check("identical OIDC binding keeps id and OAuth grant",
                   bindOperatorOidc(d, "alice", origin.iss, origin.sub, true) == Stored::Ok &&
                   jsafe::str(dir.read("operators")["alice"], "id") == id && oauth::verifyAccess(d, tok).has_value());

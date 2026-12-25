@@ -60,8 +60,10 @@ void challenge(const httplib::Request& req, httplib::Response& res, bool tokenPr
 
 // Who is behind this access token: the operator as they are now, the role
 // capped at what the grant allows, `via` set to the client's name. nullopt =
-// invalid, expired or revoked.
-std::optional<token::Operator> verifyAccess(const std::string& dataDir, const std::string& tok);
+// invalid, expired or revoked (also while state/oauth.json cannot be read);
+// with *unreadable, operators.json could not be read (a server error).
+std::optional<token::Operator> verifyAccess(const std::string& dataDir, const std::string& tok,
+                                            bool* unreadable = nullptr);
 
 // Take what is over out of the registry, such as replaced tokens past their grace.
 // serve calls it when it starts and every half minute, always from the same

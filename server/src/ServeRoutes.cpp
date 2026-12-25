@@ -787,7 +787,13 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             if (h.rfind("Bearer ", 0) == 0) tok = h.substr(7);
             // An access token counts in this header only, never from a cookie.
             if (tok.rfind("oa-", 0) == 0) {
-                op = oauth::verifyAccess(d, tok);
+                bool unreadable = false;
+                op = oauth::verifyAccess(d, tok, &unreadable);
+                if (unreadable) {
+                    res.status = 500;
+                    res.set_content("the operator registry cannot be read", "text/plain");
+                    return;
+                }
             } else {
                 op = verifyRequestOperator(d, tok.empty() ? cookieToken(req, res) : tok, res);
                 if (res.status == 500) return;
@@ -2337,6 +2343,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                                                                                          httplib::Response& res) {
         string id = req.matches[1];
         if (liveRefused(req, res, id)) return;
+        // Resolved before a stream slot is taken, so an error here holds none.
+        string credential = cookieToken(req, res);
+        if (res.status == 500) return;
         LiveView v = parseLiveView(queryParam(req), req.remote_addr);
         if (g_liveStreams.fetch_add(1) >= kMaxLiveStreams) {
             --g_liveStreams;
@@ -2376,8 +2385,6 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         // or session revoked, role lowered, the app out of its scope): the
         // same checks as at the open, every kLiveStreamCheckSec, outside the
         // lock (they read the token registry from disk).
-        string credential = cookieToken(req, res);
-        if (res.status == 500) return;
         auto stillAllowed = [d = dataDir.string(), tok = std::move(credential), id]() {
             if (!token::operatorsEnabled(d)) return true;
             auto op = token::verifyOperator(d, tok);
