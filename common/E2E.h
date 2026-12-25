@@ -38,6 +38,8 @@
 //   u16    sig_id       0x0027
 //   1344   signature pk ML-DSA-44 (1312) | Ed25519 (32)
 //
+// encodeKeys() writes this layout; decodeKeys() reads it strictly.
+//
 // "sig", a composite signature (2484 bytes): ML-DSA-44 (2420) | Ed25519 (64).
 //   It is not unique per message (RFC 10073 claims no strong unforgeability
 //   against a quantum attacker): never use its bytes as an id or to detect
@@ -69,6 +71,12 @@
 //   SHA-256("anchorbolt/tenant-key/v1" | str16 tenant_id | keys)
 //   key_id = its first 16 bytes; pairing code = base32 (RFC 4648, no
 //   padding) of its first 20 bytes, 32 characters, 160 bits.
+//
+// The user key is one random 32-byte secret. Public HKDF-SHA256 derives
+// the KEM and signature seeds, with the tenant id in the salt. Its abk1-
+// text form is grouped base32 of the secret and a four-byte SHA-256 check.
+// Each byte format has its own version number; a number is never shared or
+// reused across formats.
 //
 // Rotation statement (new tenant keys, signed by the current signing key):
 //   u8 ver(1) | u16 sig_id | str16 tenant_id | 32 from_hash | u64 generation
@@ -105,7 +113,9 @@ using KemEnc = std::array<uint8_t, kKemEncLen>;
 using SigPublic = std::array<uint8_t, kSigPublicLen>;
 using Signature = std::array<uint8_t, kSignatureLen>;
 
-constexpr uint8_t kVersion = 1;
+constexpr uint8_t kAadVersion = 1;          // the AAD of buildAad()
+constexpr uint8_t kRecordAadVersion = 1;    // the AAD of recordAad()
+constexpr uint8_t kRotationVersion = 1;     // the rotation statement
 constexpr uint16_t kKemMlkem768X25519 = 0x647a;
 constexpr uint16_t kSigMldsa44Ed25519 = 0x0027;
 constexpr uint16_t kKdfHkdfSha256 = 0x0001;
@@ -139,6 +149,15 @@ bool init();
 
 // OS-seeded CSPRNG (psa_generate_random). False when PSA is unusable.
 bool randomBytes(uint8_t* out, size_t n);
+
+// --- HKDF ---
+
+// HKDF-SHA256 (RFC 5869). Each returns empty on failure: a PRK shorter than
+// 32 bytes, L of 0 or above 255 * 32, or an unusable PSA. The results are
+// secrets: the caller wipes them.
+Bytes hkdfExtract(const Bytes& salt, const Bytes& ikm);            // the PRK, 32 bytes
+Bytes hkdfExpand(const Bytes& prk, const Bytes& info, size_t L);
+Bytes hkdf(const Bytes& ikm, const Bytes& salt, const Bytes& info, size_t L);   // Extract, then Expand
 
 // --- keys ---
 
@@ -256,6 +275,13 @@ struct TenantPublic {
     KemPublic kem{};
     SigPublic sig{};
 };
+// "keys" (2564 bytes) of a tenant's public keys, the layout above.
+Bytes encodeKeys(const TenantPublic& t);
+// Strict: exactly 2564 bytes with the two suite numbers, a KEM key that passes
+// kemPublicValid() and a signature key that passes sigPublicValid(), and a
+// tenant id that is a valid, non-empty name. nullopt otherwise.
+std::optional<TenantPublic> decodeKeys(const std::string& tenantId, const Bytes& keys);
+
 // The KEM seed with the tenant's public keys.
 struct TenantSecret {
     TenantPublic pub;
@@ -274,6 +300,36 @@ std::string pairingCode(const TenantPublic& t);    // 32 base32 characters, empt
 // Case-insensitive; ignores '-' and spaces; constant-time on the hash bytes.
 // False when hashing fails, and for a tenant key that sigPublicValid() refuses.
 bool pairingCodeMatches(const TenantPublic& t, const std::string& code);
+
+// --- user key ---
+
+// The user key: one secret s, 32 random bytes, from which all of a tenant's
+// keys come. With salt = "anchorbolt/user-key/v1" | str16 tenant_id:
+//   kemSeed   = HKDF-SHA256(ikm = s, salt, info = "kem",     L = 32)
+//   mldsaSeed = HKDF-SHA256(ikm = s, salt, info = "mldsa",   L = 32)
+//   edSeed    = HKDF-SHA256(ikm = s, salt, info = "ed25519", L = 32)
+// The KEM key is kemFromSeed(kemSeed), the signature key
+// sigFromSeeds(mldsaSeed, edSeed). The tenant id is in the salt, so one s gives
+// unrelated keys in two tenants. The tenant id must be a valid, non-empty name.
+// Text form (what a person keeps):
+//   "abk1-" + base32(s | first 4 bytes of SHA-256("anchorbolt/user-key/v1/check" | s)),
+//   RFC 4648 alphabet, no padding, 58 characters in groups of 4 joined by '-'.
+constexpr char kUserKeyTag[] = "anchorbolt/user-key/v1";
+constexpr char kUserKeyCheckTag[] = "anchorbolt/user-key/v1/check";
+constexpr char kUserKeyTextPrefix[] = "abk1-";
+
+struct UserKeySeeds { Secret32 kem, mldsa, ed; };
+std::optional<Secret32> userKeyGenerate();                                  // a new random s
+std::optional<UserKeySeeds> userKeySeeds(const Secret32& s, const std::string& tenantId);
+std::optional<TenantPublic> userKeyPublic(const Secret32& s, const std::string& tenantId);
+// The KEM seed with the public keys; the signature seeds are not kept.
+std::optional<TenantSecret> userKeySecret(const Secret32& s, const std::string& tenantId);
+std::string userKeyText(const Secret32& s);                                 // empty on failure
+// Ignores upper/lower case and every '-' and ' '. Refuses another prefix (also
+// "abk2"), another length, a character outside the alphabet, non-zero bits in
+// the last character's padding, and a check that does not match (compared in
+// constant time). nullopt when refused.
+std::optional<Secret32> userKeyFromText(const std::string& text);
 
 // A key exported from an HPKE context for the records that follow.
 enum class Export { None, ChunkKey, LiveKey };
@@ -321,7 +377,7 @@ private:
 // --- rotation statement ---
 
 struct Rotation {
-    uint8_t ver = kVersion;
+    uint8_t ver = kRotationVersion;
     uint16_t sigId = kSigMldsa44Ed25519;
     std::string tenantId;
     Key32 fromHash{};   // tenantKeyHash() of the key it replaces; signRotation() sets it
