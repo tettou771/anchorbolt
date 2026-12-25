@@ -171,6 +171,9 @@ bool inScope(const Operator& op, const std::string& appId,
 // (shown once). Empty on invalid role (*how is NotFound) or write failure.
 // Replacing makes a new operator: the AI clients the old one had connected stop
 // working, sessions and login codes end, and any OpenID Connect binding is dropped.
+// Ends leftover sessions and login codes even if the name is absent; a later
+// operator of the same name never inherits them. Cleanup failure refuses the mint
+// (Failed), leaving the operator registry unchanged. Missing files are fine.
 std::string mintOperator(const std::string& dataDir, const std::string& name,
                          const std::string& role,
                          const std::vector<std::string>& scope, Stored* how = nullptr);
@@ -181,6 +184,7 @@ std::string renewOperator(const std::string& dataDir, const std::string& name, S
 
 // Remove an operator and end their sessions and login codes. Cleanup failure
 // does not block removal: credentials of an absent operator cannot authenticate.
+// mintOperator ends any leftovers so a later operator of the same name never inherits them.
 Stored revokeOperator(const std::string& dataDir, const std::string& name);
 
 // Replace an operator's scope.
@@ -277,11 +281,15 @@ int revokeLoginCodesOf(const std::string& dataDir, const std::string& name);
 // Mint a 6-digit code. kind = "pair" | "login", subject = app-id | operator.
 // Returns a code unique among live codes; empty + Busy/Failed on lock or registry failure.
 // Login holds operators -> sessions -> codes and returns NotFound if subject
-// is gone or a nonempty op-/os- credential no longer holds. Pair holds codes.
+// is gone or a nonempty op-/os- credential no longer holds. A nonempty
+// adminCredential must hold for a stored admin under those same locks, else
+// empty + NotFound with *denied = true (false otherwise). Pair holds codes and
+// ignores both credentials.
 // Random-source exceptions propagate before any write.
 std::string mintCode(const std::string& dataDir, const std::string& kind,
                      const std::string& subject, int ttlSec, Stored* how = nullptr,
-                     const std::string& credential = "");
+                     const std::string& credential = "",
+                     const std::string& adminCredential = "", bool* denied = nullptr);
 
 // Redeem (and consume) a code. Returns {kind, subject} on success; nullopt if
 // unknown or expired (NotFound). Holds codes; expired/matched entries are erased

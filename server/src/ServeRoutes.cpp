@@ -888,7 +888,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!parseBody(req, res, body)) return;
         string app = body.value("app", "");
         if (!validAppId(app)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
-        token::setGroup(dataDir.string(), app, body.value("group", ""));
+        if (!token::setGroup(dataDir.string(), app, body.value("group", ""))) {
+            res.status = 500; res.set_content("could not save", "text/plain"); return;
+        }
         res.set_content("ok", "text/plain");
     });
 
@@ -902,7 +904,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!validAppId(app)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
         bool hidden = body.value("hidden", true);
         // hidden is admin-set -> persisted in the config roster, mirrored here.
-        token::setHidden(dataDir.string(), app, hidden);
+        if (!token::setHidden(dataDir.string(), app, hidden)) {
+            res.status = 500; res.set_content("could not save", "text/plain"); return;
+        }
         { lock_guard<mutex> lock(g_appsMutex); g_apps[app].hidden = hidden; }
         res.set_content("ok", "text/plain");
     });
@@ -1335,19 +1339,21 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
 
     // Mint a single-use login code for an operator (dashboard sign-in without
     // pasting the op-... token).
-    routes.Post("/api/admin/login-code", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/admin/login-code", [dataDir, requireRole, parseBody, cookieToken](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
         string name = body.value("name", "");
         string code;
         Stored how;
-        try { code = token::mintCode(dataDir.string(), "login", name, 600, &how); }
+        bool denied = false;
+        try { code = token::mintCode(dataDir.string(), "login", name, 600, &how, "", cookieToken(req), &denied); }
         catch (const osrandom::Unavailable&) {
             res.status = 500;
             res.set_content("random source unavailable", "text/plain");
             return;
         }
+        if (denied) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
         if (code.empty()) {
             res.status = how == Stored::NotFound ? 404 : how == Stored::Busy ? 503 : 500;
             res.set_content(how == Stored::NotFound ? "no such operator" :

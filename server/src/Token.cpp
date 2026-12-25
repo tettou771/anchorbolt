@@ -350,6 +350,7 @@ Stored bindOperatorOidcImpl(const string& dataDir, const string& name,
         if (problem) *problem = "bad subject: --subject must be 1-255 printable ASCII bytes (no spaces)";
         return Stored::Failed;
     }
+    string freshId = secret::mint().substr(0, 16);
     bool refused = false;
     Stored r = changeOperators(dataDir, [&](Json& ops) {
         if (!ops.contains(name) || !ops[name].is_object()) return false;
@@ -376,7 +377,7 @@ Stored bindOperatorOidcImpl(const string& dataDir, const string& name,
             }
         }
         if (jsafe::str(ops[name], "id").empty())
-            ops[name]["id"] = secret::mint().substr(0, 16);
+            ops[name]["id"] = freshId;
         ops[name]["oidc"] = {{"iss", iss}, {"sub", sub}};
         return true;
     }, false, true);
@@ -868,7 +869,7 @@ string mintOperator(const string& dataDir, const string& name,
     string id = secret::mint().substr(0, 16);
     bool failed = false;
     Stored r = changeOperators(dataDir, [&](Json& ops) {
-        if (ops.contains(name) && !endCredentialsLocked(dataDir, name)) { failed = true; return false; }
+        if (!endCredentialsLocked(dataDir, name)) { failed = true; return false; }
         Json entry = {{"id", id},
                       {"role", role},
                       {"hash", sha::sha256Hex(tok)},
@@ -1172,7 +1173,9 @@ static bool pruneCodes(Json& codes, int64_t now) {
 }
 
 string mintCode(const string& dataDir, const string& kind,
-                const string& subject, int ttlSec, Stored* how, const string& credential) {
+                const string& subject, int ttlSec, Stored* how, const string& credential,
+                const string& adminCredential, bool* denied) {
+    if (denied) *denied = false;
     bool login = kind == "login";
     RegistryLocks locks(dataDir, login, login, true);
     if (how) *how = locks.state();
@@ -1182,6 +1185,20 @@ string mintCode(const string& dataDir, const string& kind,
     if (login) {
         if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad ||
             loadRegistryEx(sessionsPath(dataDir), sessions) == Reg::Bad) return "";
+        if (!adminCredential.empty()) {
+            bool admin = false;
+            for (auto& [name, entry] : ops.items()) {
+                if (jsafe::str(entry, "role") == "admin" && holdsCredential(ops, sessions, name, adminCredential)) {
+                    admin = true;
+                    break;
+                }
+            }
+            if (!admin) {
+                if (denied) *denied = true;
+                if (how) *how = Stored::NotFound;
+                return "";
+            }
+        }
         if (!ops.contains(subject) || !ops[subject].is_object() ||
             (!credential.empty() && !holdsCredential(ops, sessions, subject, credential))) {
             if (how) *how = Stored::NotFound;

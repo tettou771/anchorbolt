@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <ctime>
 #include <fstream>
 #include <iostream>
 #include <mutex>
@@ -84,6 +85,65 @@ int cmdSelftest(const vector<string>& args) {
     };
     const OidcSession origin{"https://issuer.example", "alice-sub", 123};
     try {
+        for (bool layout : {false, true}) {
+            TempDir dir(layout);
+            string d = dir.data(), r = mintOperator(d, "root", "admin", {});
+            mintOperator(d, "alice", "operator", {});
+            Stored how;
+            string code = mintCode(d, "login", "alice", 600, &how, "", r);
+            check("admin credential can mint another operator's code", !r.empty() && !code.empty() &&
+                  how == Stored::Ok && dir.read("codes").contains(code));
+            check("consume admin-minted code and remove admin", redeemCode(d, code).has_value() &&
+                  revokeOperator(d, "root") == Stored::Ok && dir.read("codes").empty());
+            string before = dir.raw("codes");
+            bool denied = false;
+            check("removed admin cannot mint a code", mintCode(d, "login", "alice", 600, &how, "", r, &denied).empty() &&
+                  denied && how == Stored::NotFound && dir.raw("codes") == before);
+            string viewer = mintOperator(d, "viewer", "viewer", {});
+            denied = false;
+            check("viewer cannot mint an admin login code", !viewer.empty() &&
+                  mintCode(d, "login", "alice", 600, &how, "", viewer, &denied).empty() &&
+                  denied && how == Stored::NotFound && dir.raw("codes") == before);
+            r = mintOperator(d, "root", "admin", {});
+            string s = sessionForCredential(d, r);
+            code = mintCode(d, "login", "alice", 600, &how, "", s, &denied);
+            check("live admin session can mint another operator's code", !s.empty() && !code.empty() &&
+                  !denied && how == Stored::Ok && dir.read("codes").contains(code));
+            Json sessions = dir.read("sessions");
+            sessions[sha::sha256Hex(s)]["expires"] = 1;
+            dir.write("sessions", sessions.dump());
+            before = dir.raw("codes");
+            check("expired admin session cannot mint a code", mintCode(d, "login", "alice", 600, &how, "", s, &denied).empty() &&
+                  denied && how == Stored::NotFound && dir.raw("codes") == before);
+            code = mintCode(d, "pair", "app", 600, &how, "", viewer, &denied);
+            check("pair code ignores admin credential", !code.empty() && !denied && how == Stored::Ok);
+        }
+        for (bool layout : {false, true}) {
+            TempDir dir(layout);
+            string d = dir.data(), tok = "os-" + secret::mint(), code = "123456";
+            int64_t expires = (int64_t)time(nullptr) + 600;
+            Json sessions = {{sha::sha256Hex(tok), {{"name", "ghost"},
+                {"created", getTimestampString("%Y-%m-%dT%H:%M:%S")}, {"expires", expires}}}};
+            Json codes = {{code, {{"kind", "login"}, {"subject", "ghost"}, {"expires", expires}}}};
+            dir.write("sessions", sessions.dump());
+            dir.write("codes", codes.dump());
+            Stored how;
+            check("leftover credentials have no operator", !operatorNamed(d, "ghost") &&
+                  dir.read("sessions").contains(sha::sha256Hex(tok)) && dir.read("codes").contains(code));
+            dir.write("codes", "not json");
+            check("bad leftover codes refuse name reuse", mintOperator(d, "ghost", "viewer", {}, &how).empty() &&
+                  how == Stored::Failed && !operatorNamed(d, "ghost") &&
+                  dir.raw("sessions") == sessions.dump() && dir.raw("codes") == "not json");
+            dir.write("codes", codes.dump());
+            dir.write("sessions", "not json");
+            check("bad leftover sessions refuse name reuse", mintOperator(d, "ghost", "viewer", {}, &how).empty() &&
+                  how == Stored::Failed && !operatorNamed(d, "ghost") &&
+                  dir.raw("sessions") == "not json" && dir.raw("codes") == codes.dump());
+            dir.write("sessions", sessions.dump());
+            check("name reuse ends leftover sessions and login codes", !mintOperator(d, "ghost", "viewer", {}, &how).empty() &&
+                  how == Stored::Ok && !verifyOperator(d, tok) && !dir.read("codes").contains(code) &&
+                  noCredentials(dir, "ghost"));
+        }
         {
             TempDir dir;
             string d = dir.data();
