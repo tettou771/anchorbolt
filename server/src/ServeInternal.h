@@ -126,7 +126,8 @@ struct AppState {
     // Restored as online after a restart: its silence counts from serve
     // start (g_serveStart) until it reports (hours::Restored::grace).
     bool     graceFromStart = false;
-    bool     offlineUntilReport = false;            // rebuilt from a thumbnail (hours::Restored)
+    // Restored offline; cleared by the first record that advances the alive time.
+    bool     offlineUntilReport = false;
     hours::Kind hoursSeen = hours::Kind::Unset;     // scheduled hours at the watcher's last pass
     int64_t  lastStopUnix = 0;                      // last clean 'stop' event; persisted
     vector<unsigned char> thumb;                    // newest JPEG (by record time)

@@ -404,6 +404,7 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
                 st.aliveMs = d.t;
                 st.lastSeenUnix = d.t / 1000;
                 st.lastSeen = steadyNow - chrono::milliseconds(arrival - d.t);
+                st.offlineUntilReport = false;   // a report: a restored offline may end now
             }
             const unsigned char* b = (const unsigned char*)r.bytes;
             if (r.kind == "heartbeat") {
