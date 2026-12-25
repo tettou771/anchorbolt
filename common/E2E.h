@@ -75,8 +75,8 @@
 // The user key is one random 32-byte secret. Public HKDF-SHA256 derives
 // the KEM and signature seeds, with the tenant id in the salt. Its abk1-
 // text form is grouped base32 of the secret and a four-byte SHA-256 check.
-// Each byte format has its own version number; a number is never shared or
-// reused across formats.
+// Each byte format has its own version number, counted on its own: changing
+// one format never changes another's number.
 //
 // Rotation statement (new tenant keys, signed by the current signing key):
 //   u8 ver(1) | u16 sig_id | str16 tenant_id | 32 from_hash | u64 generation

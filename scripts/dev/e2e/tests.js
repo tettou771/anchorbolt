@@ -581,6 +581,13 @@
       }
 
       const text = await userKey.toText(s), compact = text.slice(5).replace(/-/g, '');
+      const s1 = keep(s.slice());
+      const pendingText = userKey.toText(s1), pendingSeeds = userKey.seeds(s1, 'tenant-a').then(keepSeeds);
+      wipe(s1);
+      const [copiedText, copiedSeeds] = await Promise.all([pendingText, pendingSeeds]);
+      r.check(copiedText === text, 'user key text survives caller wiping the input before await');
+      for (const name of ['kem', 'mldsa', 'ed'])
+        r.check(equal(copiedSeeds[name], seeds[name]), 'user key ' + name + ' seed survives caller wiping the input before await');
       r.check(text.length === 77 && text.startsWith('abk1-'), 'user key text length and prefix');
       r.check(/^abk1-(?:[A-Z2-7]{4}-){14}[A-Z2-7]{2}$/.test(text), 'user key text groups of four and final two');
       const decoded = keep(await userKey.fromText(text));

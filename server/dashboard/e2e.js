@@ -726,12 +726,14 @@
     }
     let pkEd;
     const getPublic = typeof subtle.getPublicKey === 'function';
+    // This is the one private key made extractable, only on browsers without
+    // getPublicKey, to recover the public key through JWK export.
     const ed = await ed25519.importPrivate(seeds.ed, !getPublic);
     if (getPublic) {
       pkEd = await ed25519.exportPublic(await subtle.getPublicKey(ed, ['verify']));
     } else {
       const jwk = await subtle.exportKey('jwk', ed);
-      // JWK strings cannot be wiped; drop the private field immediately.
+      // The JWK's d string cannot be wiped; drop the private field immediately.
       delete jwk.d;
       pkEd = unb64u(jwk.x);
     }
@@ -751,13 +753,14 @@
       need(s, 32, 'a user key');
       if (tenantId === '') throw new Error('E2E: empty tenant id');
       const salt = concat(utf8(userKey.TAG), name16(tenantId));
+      const input = new Uint8Array(s);
       let kem, mldsa, ed;
       try {
-        kem = await hkdf.derive(s, salt, utf8('kem'), 32);
-        mldsa = await hkdf.derive(s, salt, utf8('mldsa'), 32);
-        ed = await hkdf.derive(s, salt, utf8('ed25519'), 32);
+        kem = await hkdf.derive(input, salt, utf8('kem'), 32);
+        mldsa = await hkdf.derive(input, salt, utf8('mldsa'), 32);
+        ed = await hkdf.derive(input, salt, utf8('ed25519'), 32);
         return { kem, mldsa, ed };
-      } catch (err) { wipe(kem, mldsa, ed); throw err; } finally { wipe(salt); }
+      } catch (err) { wipe(kem, mldsa, ed); throw err; } finally { wipe(input, salt); }
     },
     async publicKeys(s, tenantId) {
       const seeds = await userKey.seeds(s, tenantId);
@@ -773,12 +776,13 @@
     // JS strings cannot be wiped, including the text and its normalized form.
     async toText(s) {
       need(s, 32, 'a user key');
+      const input = new Uint8Array(s);
       let check, raw;
       try {
-        check = await userKeyCheck(s);
-        raw = concat(s, check.subarray(0, 4));
+        check = await userKeyCheck(input);
+        raw = concat(input, check.subarray(0, 4));
         return userKey.TEXT_PREFIX + base32(raw).match(/.{1,4}/g).join('-');
-      } finally { wipe(check, raw); }
+      } finally { wipe(input, check, raw); }
     },
     async fromText(text) {
       if (typeof text !== 'string') throw new Error('E2E: user key text must be a string');

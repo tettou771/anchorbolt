@@ -1426,8 +1426,8 @@ key does not decode.
 | sig_id | 0x0027 | our own number: 39, the last arc of the algorithm's OID 1.3.6.1.5.5.7.6.39 |
 
 Integers are big-endian; `str16` is a u16 length followed by that many bytes.
-Each byte format (AAD, record AAD, rotation statement) has its own version
-number, never shared or reused across formats.
+Each byte format has its own version number, counted on its own: changing
+one format never changes another's number.
 A number that does not fit its field is an error, never cut.
 `tenant_id` and `app_id` are well-formed UTF-8: no overlong forms, no
 surrogates, nothing above U+10FFFF. Any other name is refused on both sides,
@@ -1530,7 +1530,10 @@ otherwise. Both give the same bytes, checked by the vectors. They differ in this
 - With WebCrypto every private key is a non-extractable `CryptoKey`. With noble
   the ML-KEM or ML-DSA half is an expanded key in JS memory for as long as its
   handle lives; only the X25519 or Ed25519 half is non-extractable. The seed is
-  wiped as soon as it is expanded or imported.
+  wiped as soon as it is expanded or imported. The one exception is the
+  Ed25519 private key used to derive its public key on browsers without
+  `getPublicKey`: it is imported extractable and exported as JWK, whose `d`
+  string cannot be wiped.
 - noble has had no independent audit and does not promise constant time.
 - In both cases HPKE's shared secret passes through JS memory, as its key
   schedule needs it, and is wiped.

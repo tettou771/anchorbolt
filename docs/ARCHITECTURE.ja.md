@@ -408,7 +408,7 @@ KEM の公開鍵は ML-KEM-768（1184 byte）と X25519（32）、署名の公�
 
 suite は 1 つだけで、交渉はしません。署名と hash の対象には必ず suite の番号が入り、受け手は、固定した鍵の suite だけを受け取ります。message に書かれた番号では選びません。X25519 だけ、Ed25519 だけの鍵は decode できません。番号は kem_id `0x647a`、kdf_id `0x0001`、aead_id `0x0002`（どれも HPKE の registry）、sig_id `0x0027`（AnchorBolt だけの番号。OID 1.3.6.1.5.5.7.6.39 の最後の 39）。
 
-整数は big-endian。`str16` は u16 の長さとその byte 列です。byte format（AAD、record AAD、rotation statement）はそれぞれ専用の version 番号を持ち、format 間で共有も再利用もしません。欄に収まらない数は、切り詰めずに error にします。`tenant_id` と `app_id` は正しい UTF-8 だけです（overlong、surrogate、U+10FFFF より上は無し）。それ以外の名前は、書く時も読む時も、両側で断ります。名前は byte 列で比べ、正規化はしません。先頭の U+FEFF（BOM）も名前の一部です。rotation statement の署名は、届いた byte 列そのものに対して確かめます。`keys` は公開鍵の組で、`u16 kem_id | 1216 KEM の pk | u16 sig_id | 1344 署名の pk`（2564 byte）です。
+整数は big-endian。`str16` は u16 の長さとその byte 列です。byte format はそれぞれ独立に数える version 番号を持ち、1 つの format を変えても、ほかの format の番号は変わりません。欄に収まらない数は、切り詰めずに error にします。`tenant_id` と `app_id` は正しい UTF-8 だけです（overlong、surrogate、U+10FFFF より上は無し）。それ以外の名前は、書く時も読む時も、両側で断ります。名前は byte 列で比べ、正規化はしません。先頭の U+FEFF（BOM）も名前の一部です。rotation statement の署名は、届いた byte 列そのものに対して確かめます。`keys` は公開鍵の組で、`u16 kem_id | 1216 KEM の pk | u16 sig_id | 1344 署名の pk`（2564 byte）です。
 
 **AAD**（送らず、両側が平文の metadata から作り直す）：`u8 ver(1) | str16 tenant_id | str16 app_id | u8 kind | u64 seq | i64 time_ms | str16 key_id`。kind は 1 log、2 thumb、3 screenshot、4 heartbeat、5 health、6 event、7 meta（app の名前、Description）、8 live（stream の frame）。9 は予約で、どの format でも使ったことがなく、どこでも断ります。HPKE の `info` は `"anchorbolt/e2e/v1/" + kind の名前`。
 
@@ -426,7 +426,7 @@ envelope format の version 1 は、削除済みの以前の署名付きの形�
 
 **browser では**、従来の暗号の側はいつも WebCrypto です。post-quantum の側は、browser にあれば WebCrypto（`MLKEM768-X25519` と `ML-DSA-44`。実際に使ってみて判定する。Chrome と Edge は 155 以降）、無ければ `server/dashboard/noble-pqc.js`（Safari 27、Firefox 162）を使います。`s` からの公開鍵の導出も、post-quantum のアルゴリズムと `getPublicKey` があれば WebCrypto、無ければ `noble-pqc.js` を使い、同じ byte になることを vector で確かめます。次の違いがあります：
 
-- WebCrypto では、秘密鍵は全部 non-extractable の `CryptoKey` です。noble では、ML-KEM と ML-DSA の側の展開した鍵が、handle がある間ずっと JS の memory に残ります。non-extractable なのは X25519 と Ed25519 の側だけです。seed は、展開か import をしたらすぐ消します。
+- WebCrypto では、秘密鍵は全部 non-extractable の `CryptoKey` です。noble では、ML-KEM と ML-DSA の側の展開した鍵が、handle がある間ずっと JS の memory に残ります。non-extractable なのは X25519 と Ed25519 の側だけです。seed は、展開か import をしたらすぐ消します。唯一の例外は、`getPublicKey` の無い browser で公開鍵を導くための Ed25519 の秘密鍵で、extractable として import して JWK に export しますが、その `d` の文字列は消せません。
 - noble は第三者の監査を受けておらず、処理時間が一定である保証もありません。
 - どちらでも、HPKE の shared secret は key schedule のために JS の memory を通り、その後で消します。
 - `e2e.js` は、自分で作った配列を、失敗した時も含めて消します。消せない物：WebCrypto と noble の中の写し（noble は途中の値を自分の配列に残す事がある）、JS の engine が memory を動かした時に残る写し、BigInt と文字列。呼び出し側に渡す物（復号した平文）は、呼び出し側が消します。
