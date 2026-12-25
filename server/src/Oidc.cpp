@@ -6,6 +6,7 @@
 
 #include <impl/httplib.h>
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -210,6 +211,10 @@ bool validateOptions(Config& config, const optional<string>& secretFile, bool an
         return fail(reason, "OIDC needs an https --public-url");
     string secret;
     if (secretFile) {
+        // Some C++ libraries open a directory as an empty stream.
+        error_code ec;
+        if (!filesystem::is_regular_file(*secretFile, ec))
+            return fail(reason, "cannot read --oidc-client-secret-file");
         ifstream file(*secretFile, ios::binary);
         if (!file) return fail(reason, "cannot read --oidc-client-secret-file");
         array<char, 4096> bytes{};
@@ -240,6 +245,8 @@ bool validateOptions(Config& config, const optional<string>& secretFile, bool an
     if (secret.empty() || secret.size() > 1024)
         return fail(reason, "OIDC client secret must be 1..1024 bytes after trimming");
     if (!config.caFile.empty()) {
+        error_code ec;
+        if (!filesystem::is_regular_file(config.caFile, ec)) return fail(reason, "cannot read --oidc-ca-file");
         ifstream file(config.caFile, ios::binary);
         if (!file) return fail(reason, "cannot read --oidc-ca-file");
         array<char, 4096> bytes{};
@@ -906,6 +913,9 @@ int cmdSelftest(const vector<string>& args) {
         optionTest("missing CA file refused", c, true, "secret", "cannot read --oidc-ca-file");
         c.caFile = temp.path.string();
         optionTest("unreadable CA file refused", c, true, "secret", "cannot read --oidc-ca-file");
+        c = config;
+        check("directory as secret file refused", !validateOptions(c, temp.path.string(), true, nullptr, enabled, reason, warning) &&
+              reason == "cannot read --oidc-client-secret-file");
         auto caPath = temp.path / "ca.pem";
         { ofstream file(caPath); file << "test CA readability"; }
         c.caFile = caPath.string();
