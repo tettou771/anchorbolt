@@ -405,6 +405,7 @@ jobs:
           done
 
       - name: Run ${{ matrix.smoke }}-smoke.sh
+        id: run
         run: |
           set -o pipefail
           export SMOKE_PORT_MIN=20000 SMOKE_PORT_MAX=29999 KEEP=1
@@ -432,6 +433,20 @@ jobs:
           fi
           exit "$rc"
 
+      # `continue-on-error` makes the matrix report success to later jobs,
+      # so each job records its own outcome for `smoke result`.
+      - name: Record the outcome
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/outcome"
+          echo "${{ matrix.smoke }} ${{ steps.run.outcome }}" > "$RUNNER_TEMP/outcome/${{ matrix.smoke }}.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-outcome-${{ matrix.smoke }}
+          path: ${{ runner.temp }}/outcome/${{ matrix.smoke }}.txt
+          retention-days: 3
+
       # Logs only: data dirs (token stores, cookie jars) stay on the runner.
       - name: Upload logs
         if: failure()
@@ -441,6 +456,7 @@ jobs:
           path: |
             ${{ runner.temp }}/smoke/**/*.log
             ${{ runner.temp }}/smoke/**/*.out
+            ${{ runner.temp }}/smoke/**/*.err
             ${{ runner.temp }}/smoke/smoke-output.txt
           retention-days: 7
           if-no-files-found: ignore
@@ -452,12 +468,20 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: smoke-outcome-*
+          merge-multiple: true
+          path: outcome
       - name: All smokes passed
         env:
-          RESULT: ${{ needs.smoke.result }}
+          EXPECTED: 23
         run: |
-          echo "smoke matrix: $RESULT"
-          [[ $RESULT == success ]]
+          cat outcome/*.txt | sort
+          n=$(cat outcome/*.txt | wc -l)
+          bad=$(grep -vc ' success$' outcome/*.txt | awk -F: '{s += $2} END {print s + 0}')
+          echo "$n of $EXPECTED smokes reported, $bad not successful"
+          [[ $n == "$EXPECTED" && $bad == 0 ]]
 
   macos:
     runs-on: macos-latest
