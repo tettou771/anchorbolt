@@ -583,7 +583,7 @@ event log に1回だけこう書きます：
 | 1 request の JSON の record（venue） | spool の行で 512 KiB |
 | 1つの records の request（venue） | 全部で 8 MiB。1件目は必ず入る |
 | event の種類 | `[A-Za-z0-9._-]{1,32}`（`.` と `..` は除く）。合わなければ `invalid event type` として断る |
-| app ごとの venue の `alert` / `note` | `serve --messages-per-min <n>`（0〜10000、デフォルト 0 = 上限なし）。最初の message から60秒の窓を共有。超えた分は行を作らずに済みにし、`refused` にも載せない |
+| app ごとの venue の `alert` / `note` | `serve --messages-per-min <n>`（0〜10000、デフォルト1000、0 = 上限なし）。最初の message から60秒の窓を共有。超えた分は行を作らずに済みにし、`refused` にも載せない |
 | thumb、image、それ以外の kind の body | 4 MiB（断る） |
 | app ごとの status image の名前 | 32（それを超える新しい名前は断る） |
 | app ごとの知らない kind | 16（断る）。kind ごとに file は1000個まで残す |

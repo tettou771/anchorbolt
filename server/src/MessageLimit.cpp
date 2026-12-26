@@ -1,4 +1,5 @@
 #include "MessageLimit.h"
+#include "ServeInternal.h"
 
 #include <algorithm>
 #include <iostream>
@@ -86,6 +87,19 @@ int cmdSelftest(const vector<string>& args) {
     }
     Check c;
     constexpr int64_t window = 60000, start = 1000;
+    {
+        serveimpl::ServeOptions opt;
+        c.expect(opt.messagesPerMin == 1000, "default option is 1000 messages per app per minute");
+        State st;
+        bool all = true;
+        for (int i = 1; i <= 1000; ++i)
+            all = admit(st, "event", i % 2 ? "alert" : "note", opt.messagesPerMin,
+                        window, start + i, i, i) && all;
+        c.expect(all && st.admitted == 1000 && st.counted.empty(), "default admits messages through 1000");
+        c.expect(!admit(st, "event", "alert", opt.messagesPerMin, window, start + 1001, 1001, 1001) &&
+                 st.admitted == 1000 && st.counted.alerts == 1 && st.counted.notes == 0,
+                 "default counts message 1001");
+    }
     auto message = [&](State& st, const string& ev, int64_t now, int64_t received = 0,
                        int64_t made = 0, int limit = 2) {
         return admit(st, "event", ev, limit, window, now, received, made);

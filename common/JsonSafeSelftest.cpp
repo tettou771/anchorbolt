@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <thread>
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <pthread.h>
@@ -210,24 +211,32 @@ int cmdSelftest(const vector<string>& args) {
     for (const Json value : {Json(), Json(true), Json(42), Json(1.25), Json("a\"b")})
         expect("shown scalar", shown(value) == value.dump());
     expect("shown UTF-8", shown(Json(string(1, char(0xff)))) == "\"\xef\xbf\xbd\"");
-    for (int shape = 0; shape < 3; ++shape) {
-#if defined(__linux__) || defined(__APPLE__)
-        bool ok = false;
-        auto run = [&] {
-            try {
-                string text = nested(kMaxStoredNesting, shape);
-                Json value = parse(text, kMaxStoredNesting);
-                string compact = value.dump(), pretty = value.dump(2);
-                Json copy = value;
-                ok = compact == text && !pretty.empty() && copy == value &&
-                     parseOrThrow(pretty, kMaxStoredNesting) == value;
-            } catch (...) { ok = false; }
-        };
-        bool ran = onSmallStack(run);
-        expect("512 KiB stack " + to_string(shape), ran && ok);
-#else
-        ++skips;
+    for (int depth : {kMaxStoredNesting, 2 * kMaxStoredNesting}) {
+        for (int shape = 0; shape < 3; ++shape) {
+#if !defined(__OPTIMIZE__) && !(defined(_MSC_VER) && !defined(_DEBUG))
+            if (depth > kMaxStoredNesting) { ++skips; continue; }
 #endif
+            bool ok = false;
+            auto run = [&] {
+                try {
+                    string text = nested(depth, shape);
+                    Json value = parse(text, depth);
+                    string compact = value.dump(), pretty = value.dump(2);
+                    Json copy = value;
+                    ok = compact == text && !pretty.empty() && copy == value &&
+                         parseOrThrow(pretty, depth) == value;
+                } catch (...) { ok = false; }
+            };
+            string label = to_string(depth) + "/" + to_string(shape);
+#if defined(__linux__) || defined(__APPLE__)
+            bool ran = onSmallStack(run);
+            expect("512 KiB stack " + label, ran && ok);
+#else
+            thread worker(run);
+            worker.join();
+            expect("thread " + label, ok);
+#endif
+        }
     }
     if (skips) cout << "json-selftest: " << skips << " checks skipped" << endl;
     if (fails) {

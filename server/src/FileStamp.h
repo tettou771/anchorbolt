@@ -8,7 +8,9 @@
 
 // What a stat says about a registry file. Every write replaces the file
 // (temp + rename: a new inode, new times), whether serve or a CLI command on
-// the same machine made it, so a changed stamp means changed content.
+// the same machine made it, so new content means a changed stamp. On Linux and
+// macOS a change of permissions or owner changes it too (ctime); on Windows
+// only the size and the last write time count.
 struct FileStamp {
     bool exists = false;
     std::uintmax_t ino = 0, size = 0;

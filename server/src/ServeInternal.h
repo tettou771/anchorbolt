@@ -55,6 +55,7 @@ constexpr size_t kMinQueued = 16;
 constexpr int kQueuedPerWorker = 2;  // Absorb short bursts without an unbounded socket backlog.
 constexpr size_t kMaxPayloadBytes = 16 * 1024 * 1024;
 constexpr int kMaxThreads = 256;
+constexpr int kDefaultMessagesPerMin = 1000;
 
 struct FileLimitPlan {
     uint64_t soft;
@@ -73,7 +74,7 @@ struct ServeOptions {
     int    offlineAfterSec = 60;  // venue silence before offline (event + red dot)
     int    notifyWithinSec = 600; // events older than this when they arrive are
                                   // stored only (one summary per resend burst)
-    int    messagesPerMin = 0;   // venue alert/note storage cap; 0 = no limit
+    int    messagesPerMin = kDefaultMessagesPerMin;  // venue alert/note storage cap; 0 = no limit
     string bindAddr;          // IPv4 address to listen on; empty = all interfaces
     bool   requireAuth = false; // never fall back to the open dashboard
     string publicUrl;         // --public-url: our own address (OAuth); empty = per request

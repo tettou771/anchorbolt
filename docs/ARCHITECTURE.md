@@ -636,7 +636,9 @@ the file; a missing file is normal on first start. If the roster becomes
 unreadable while running, `serve` keeps using the roster already in memory.
 While the file cannot be read, changes to it, including revoking a token, do
 not take effect, and after two minutes `serve` refuses venue requests (500)
-until it can read the file.
+until it can read the file. `serve` reads the file again when it was changed:
+on Linux and macOS that includes a change of permissions or owner; on Windows
+only a new size or modification time counts.
 
 At installation scale (a few MB/day/app) a file scan answers "the errors around
 2am last night" at ripgrep speed, and append-only files are crash-proof,
@@ -2325,7 +2327,7 @@ Alerts with `origin: "cli"` are notified as `send-message: <text>` on both
 the venue and the server. The venue applies the 600 s age rule above; the
 server applies its own age and message limits.
 
-`serve --messages-per-min <n>` (default 0 = no limit, maximum 10000) limits
+`serve --messages-per-min <n>` (default 1000, 0 = no limit, maximum 10000) limits
 every venue `alert` and `note` event together per app, whatever produced it:
 app alerts (`tc_get_alerts`), `send-message`, and the supervisor's own rare
 alerts (for example, `reboot failed: ...`). The 60 s window starts with the

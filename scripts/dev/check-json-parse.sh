@@ -12,7 +12,7 @@ import sys
 
 # Preserve offsets and line numbers while ignoring comments and string literals.
 literals = re.compile(r'//[^\n]*|/\*.*?\*/|R"([^ ()\\\t\r\n]{0,16})\(.*?\)\1"|"(?:\\.|[^"\\])*"|(?<![\w\'])(?:u8|[uUL])?\'(?:\\.|[^\'\\\n])*\'', re.S)
-parsers = re.compile(r'\b(?:Json|json)\s*::\s*parse\s*\(|\b(?:sax_parse|loadJson|parseJson)\s*\(|(?:\.|->)\s*json\s*\(')
+parsers = re.compile(r'\b(?:Json|json)\s*::\s*parse\s*\(|\b(?:sax_parse|loadJson|parseJson|from_cbor|from_msgpack|from_bson|from_ubjson|from_bjdata)\s*\(|(?:\.|->)\s*json\s*\(')
 
 
 def reported_lines(text):
@@ -34,6 +34,8 @@ for sample in (
     'json::sax_parse(body, handler);', 'Json j; input >> j;',
     'auto j = tc::Json(); input >> j;',
     'auto j = tc::parseJson(body);',
+    'Json::from_cbor(body);', 'tc::Json::from_msgpack (body);',
+    'nlohmann::json::from_bson(body);', 'json::from_ubjson(body);', 'Json::from_bjdata(body);',
     'struct State { Json member; }; input >> object.member;',
     'struct State { Json member; }; input >> object->member;',
 ):
@@ -42,6 +44,9 @@ for sample in (
     "auto n = 1'024; char c = '\\n';", "char c = '\\''; char d = L'x';",
     '// Json::parse(body);', '/* loadJson(path); */',
     'auto s = "response.json()";', 'auto s = R"tag(Json::parse(body))tag";',
+    '// Json::from_cbor(body);', '/* tc::Json::from_msgpack(body); */',
+    'auto s = "nlohmann::json::from_bson(body)";', 'auto s = R"tag(Json::from_ubjson(body))tag";',
+    'my_from_cbor(body);', 'from_cbor_size(body);',
     'auto j = jsafe::parse(body);', 'int n; input >> n;',
     'struct State { int member; }; input >> object.member;',
     'struct State { int member; }; input >> object->member;',

@@ -16,7 +16,7 @@ the Notify tab, hit <b>Test</b>, then <b>Save all</b>.</p>
 <p>Notes are stored and listed, but never sent to notification destinations or
 counted on the warning badge. Alerts from <code>anchorbolt send-message --alert</code>
 arrive as <code>send-message: &lt;text&gt;</code>.</p>
-<p><code>serve --messages-per-min &lt;n&gt;</code> (default 0 = no limit) limits
+<p><code>serve --messages-per-min &lt;n&gt;</code> (default 1000; 0 = no limit) limits
 every venue event of type <code>alert</code> or <code>note</code> together per
 app, whatever produced it: app alerts (<code>tc_get_alerts</code>),
 <code>send-message</code>, and the supervisor's own rare alerts (for example,

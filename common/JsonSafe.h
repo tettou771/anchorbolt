@@ -23,6 +23,7 @@ namespace jsafe {
 // (scripts/dev/check-json-parse.sh). Each limit leaves room for the envelope
 // around what the one before it accepts, so a message that was taken can
 // always be passed on, stored and read back.
+// Sized for optimised builds on a 512 KiB stack; an unoptimised build may not reach kMaxStoredNesting there.
 constexpr int kMaxNesting = 64;          // requests, replies and files with fields of our own
 constexpr int kMaxAppNesting = 528;      // between venue and server: an app's reply, a command's arguments
 constexpr int kMaxStoredNesting = 544;   // our own files that hold one of those
