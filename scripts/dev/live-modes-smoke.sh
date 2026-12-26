@@ -31,11 +31,9 @@
 #      -> 1539 pt), and not at all when neither says
 #   g. (with an older anchorbolt binary as the second argument: one binary
 #      with start and serve, or a split build's venue binary with
-#      anchorbolt-server next to it) an older build has no /api/v: this
-#      venue against the older serve gets 404, says once that the server has
-#      no /api/v and streams nothing, the app still supervised; the older
-#      venue against this serve gets 404 on its old paths and streams
-#      nothing
+#      anchorbolt-server next to it): probe /api/v/whoami to distinguish
+#      a server without /api/v (404) from development protocol 0 (400).
+#      Both directions refuse, stream nothing and keep supervising the app
 #
 #   scripts/dev/live-modes-smoke.sh <path to anchorbolt binary> [<older anchorbolt binary>]
 #
@@ -54,6 +52,7 @@ BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
 # server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
 source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+source "$(cd "$(dirname "$0")" && pwd)/lib/proto.sh"
 
 SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
@@ -782,13 +781,17 @@ if [ -n "$PREV" ]; then
     NOAPI='HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server'
     L0=$(grep -c "$MISMATCH" "$T/start.log")
     start_serve "$PREVS"
+    OLD_KIND=$(ab_old_proto_kind "$URL" "$TOKEN" "$T/old-probe.json") || exit 1
+    if [ "$OLD_KIND" = development ]; then
+        NOAPI='Upgrade AnchorBolt on the fleet server.'
+    fi
     launch_venue "$BIN"
     watch_live g1 "idle=0"; W=$WATCH
     mismatch_seen() { [ "$(grep -c "$MISMATCH" "$T/start.log")" -gt "$L0" ]; }
     await_condition 30 'venue mismatch diagnostic never appeared' mismatch_seen
     sleep 60  # one full refused-control retry interval before checking it was said only once
     grep "$MISMATCH" "$T/start.log" | tail -1 | sed 's/^/  venue: /'
-    check "this venue vs an older serve: no /api/v (404) said once ($(( $(grep -c "$MISMATCH" "$T/start.log") - L0 )))" \
+    check "this venue vs an older serve ($OLD_KIND): refusal said once ($(( $(grep -c "$MISMATCH" "$T/start.log") - L0 )))" \
         eval '[ $(( $(grep -c "$MISMATCH" "$T/start.log") - L0 )) = 1 ] && grep "$MISMATCH" "$T/start.log" | tail -1 | grep -qF "$NOAPI"'
     check "...no live frames (got '$(frame_w)'), the app still supervised" \
         eval '[ -z "$(frame_w)" ] && [ -n "$(app_pid)" ] && kill -0 "$(app_pid)" 2>/dev/null'
@@ -796,11 +799,17 @@ if [ -n "$PREV" ]; then
     stop_venue
     stop_serve
     start_serve "$SBIN"
+    OLD_LOG0=$(ab_count < "$T/start.log")
     launch_venue "$PREV"
     watch_live g2 "idle=0"; W=$WATCH
     sleep 12
-    check "an older venue vs this serve: its old paths get 404" \
-        eval '[ "$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d "{}" "$URL/api/control/smoke")" = 404 ]'
+    if [ "$OLD_KIND" = no-api ]; then
+        check "an older venue vs this serve: its old paths get 404" \
+            eval '[ "$(curl -s --max-time 5 -o /dev/null -w "%{http_code}" -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d "{}" "$URL/api/control/smoke")" = 404 ]'
+    else
+        old_mismatch() { tail -n +"$((OLD_LOG0 + 1))" "$T/start.log" | grep -qF 'Upgrade AnchorBolt on the venue.'; }
+        check "development-protocol venue receives this server's mismatch message" ab_wait_until 30 old_mismatch
+    fi
     check "...no live frames (got '$(frame_w)'), not reachable for commands" \
         eval '[ -z "$(frame_w)" ] && [ "$(field .live)" = false ]'
     unwatch "$W"

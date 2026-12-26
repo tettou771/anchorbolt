@@ -54,17 +54,6 @@
 #      off, standing in for a platform without it, e.g. Windows) queues
 #      records for a slow reader; the dashboard detects that by the records'
 #      age and reopens the stream (checked in the browser, not here)
-#   o. versions: proto 0 means both sides run the same AnchorBolt version.
-#      A venue that says another version (ANCHORBOLT_TEST_VERSION, a test
-#      hook) gets a 400 version_mismatch naming both versions: it says so
-#      once, keeps supervising the app and keeps its records spooled;
-#      started again at this version, the spool drains. With older binaries
-#      as the second and third arguments (a single 0.9.0 binary with start
-#      and serve, or a split build whose venue binary has anchorbolt-server
-#      next to it): they have no /api/v, so an old start against this serve
-#      gets 404 and nothing of it is stored; this start against an old serve
-#      gets 404, says once that the server has no /api/v and keeps its
-#      records spooled, which arrive once it is back on this serve
 #   t. the command schema: a call and a reboot sent with extra fields reach
 #      the venue with only the fields of their action (seen at the proxy)
 #   s. fleet MCP: initialize carries instructions with the notice on where
@@ -75,7 +64,7 @@
 # Then it measures the live frame rate through the proxy at 0, 80 and 150 ms
 # round-trip time (printed, not judged).
 #
-#   scripts/dev/command-http-smoke.sh <path to anchorbolt binary> [<older binary> [<another older binary>]]
+#   scripts/dev/command-http-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
 # free ports. The machine is never rebooted (ANCHORBOLT_REBOOT_CMD is a
@@ -84,10 +73,8 @@
 set -u
 
 BIN=${1:-}
-OLDS=()
-for b in "${@:2}"; do OLDS+=("$(cd "$(dirname "$b")" && pwd)/$(basename "$b")"); done
 if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
-    echo "usage: $0 <path to anchorbolt binary> [<older binary> ...]" >&2
+    echo "usage: $0 <path to anchorbolt binary>" >&2
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
@@ -1664,92 +1651,6 @@ stop_venue
 rm -f "$APP_MODE"
 proxy '{}'
 
-log "o. versions: proto 0 needs the same AnchorBolt version on both sides"
-VER=$("$SBIN" --version | awk '{print $2}')
-VRE=${VER//./\\.}
-MISMATCH='the fleet server does not take this venue'
-hb_count() { find "$DATA" -name 'heartbeat-*.jsonl' -path '*smoke*' -exec cat {} + 2>/dev/null | ab_count; }
-spooled() { cat "$VLOG"/spool/rec-*.jsonl 2>/dev/null | grep -c '"kind":"heartbeat"'; }
-mismatch_lines() { grep -c "$MISMATCH" "$T/start.log"; }
-offline() { [ "$(field .live)" = false ]; }
-not_reachable() {
-    require "venue never became not reachable; see $T/serve.log" wait_running 30 "$SERVE_PID" offline
-}
-mismatch_spooled() { [ "$(mismatch_lines)" -gt "$L0" ] && [ "$(spooled)" -gt "$S0" ]; }
-old_spooled() {
-    tail -n +$((OLD_LOG0 + 1)) "$T/start.log" | grep -qi -e mismatch -e 404 -e 'does not take' && [ "$(spooled)" -gt "$S0" ]
-}
-spool_drained() { [ "$(hb_count)" -ge "$((H0 + S1))" ] && [ "$(field .live)" = true ]; }
-# This start, saying another version (test hook), against this serve.
-not_reachable
-H0=$(hb_count); L0=$(mismatch_lines); S0=$(spooled)
-ANCHORBOLT_TEST_VERSION=0.0.0-test launch_venue "$BIN"
-AP=$(wait_app) || { result FAIL "mismatched app never started; see $T/start.log"; exit 1; }
-require "version mismatch and spool growth never observed; see $T/start.log and $T/serve.log" wait_running 30 "$START_PID" mismatch_spooled
-grep "'smoke' sent .*AnchorBolt version mismatch" "$T/serve.log" | tail -1 | sed 's/^/  serve: /'
-grep "$MISMATCH" "$T/start.log" | tail -1 | sed 's/^/  venue: /'
-check "another version: serve answers 400 version_mismatch naming both versions, and logs it" \
-    grep -q "'smoke' sent /api/v/smoke/[a-z]*: AnchorBolt version mismatch: this venue (\`anchorbolt start\`) runs AnchorBolt 0\\.0\\.0-test (protocol 0), this fleet server (\`anchorbolt-server serve\`) runs AnchorBolt $VRE (protocol 0)\\. Run the same AnchorBolt version on both sides\\." "$T/serve.log"
-check "another version: the venue says it once ($(( $(mismatch_lines) - L0 )) lines), with the 400 and both versions" \
-    eval '[ $(( $(mismatch_lines) - L0 )) = 1 ] && grep "$MISMATCH" "$T/start.log" | tail -1 | grep -q "HTTP 400): AnchorBolt version mismatch: .*0\.0\.0-test.*runs AnchorBolt $VRE"'
-check "another version: the app is still supervised (pid ${AP:-none})" eval '[ -n "$AP" ] && kill -0 "$AP" 2>/dev/null'
-check "another version: nothing stored ($H0 -> $(hb_count)), the records wait in the spool ($S0 -> $(spooled) heartbeats)" \
-    eval '[ "$(hb_count)" = "$H0" ] && [ "$(spooled)" -gt "$S0" ]'
-check "another version: not reachable for commands" [ "$(field .live)" = false ]
-S1=$(( $(spooled) - S0 ))   # made while refused
-stop_venue
-# The same version again: the spool drains.
-launch_venue "$BIN"
-require "compatible venue never reported/drained spool; see $T/start.log and $T/serve.log" wait_running 60 "$START_PID" spool_drained
-check "same version: the spooled records arrive ($H0 -> $(hb_count), $S1 were waiting) and the venue is reachable" \
-    eval '[ "$(hb_count)" -ge $((H0 + S1)) ] && [ "$(field .live)" = true ]'
-stop_venue
-
-# An older build has no /api/v: each side gets 404 from the other. Its serve
-# is the old binary's sibling anchorbolt-server (split builds), else
-# `<old> serve` (one binary).
-NOAPI='HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server'
-for O in ${OLDS[@]+"${OLDS[@]}"}; do
-    OV=$("$O" --version | awk '{print $2}')
-    OS=$(dirname "$O")/anchorbolt-server
-    [ -x "$OS" ] || OS=$O
-    log "o. $OV binaries ($O, serve $OS) against this version"
-    # An old start against this serve: 404 on its old paths, nothing stored.
-    not_reachable
-    H0=$(hb_count); S0=$(spooled); OLD_LOG0=$(ab_count < "$T/start.log")
-    launch_venue "$O"
-    AP=$(wait_app) || { result FAIL "old app never started; see $T/start.log"; exit 1; }
-    require "old venue mismatch/404 and spool growth never observed; see $T/start.log and $T/serve.log" wait_running 30 "$START_PID" old_spooled
-    grep -i -e 'mismatch' -e '404' -e 'does not take' "$T/start.log" | tail -1 | sed 's/^/  old venue: /'
-    check "$OV start vs this serve: its old paths get 404" \
-        sh -c "code=\$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Authorization: Bearer $TOKEN' -H 'Content-Type: application/json' -d '{}' '$URL/api/records/smoke'); [ \"\$code\" = 404 ]"
-    check "$OV start vs this serve: nothing stored ($H0 -> $(hb_count)), not reachable" \
-        eval '[ "$(hb_count)" = "$H0" ] && [ "$(field .live)" = false ]'
-    stop_venue
-    # This start against an old serve: 404, said once, records spooled.
-    stop_serve
-    start_serve "$OS"
-    H0=$(hb_count); L0=$(mismatch_lines); S0=$(spooled)
-    launch_venue "$BIN"
-    AP=$(wait_app) || { result FAIL "app against old serve never started; see $T/start.log"; exit 1; }
-    require "old-server mismatch/404 and spool growth never observed; see $T/start.log and $T/serve.log" wait_running 30 "$START_PID" mismatch_spooled
-    grep "$MISMATCH" "$T/start.log" | tail -1 | sed 's/^/  venue: /'
-    check "this start vs $OV serve: the venue says it once ($(( $(mismatch_lines) - L0 )) lines), as no /api/v (404)" \
-        eval '[ $(( $(mismatch_lines) - L0 )) = 1 ] && grep "$MISMATCH" "$T/start.log" | tail -1 | grep -qF "$NOAPI"'
-    check "this start vs $OV serve: the app is still supervised (pid ${AP:-none})" eval '[ -n "$AP" ] && kill -0 "$AP" 2>/dev/null'
-    check "this start vs $OV serve: nothing stored ($H0 -> $(hb_count)), records spooled ($S0 -> $(spooled) heartbeats)" \
-        eval '[ "$(hb_count)" = "$H0" ] && [ "$(spooled)" -gt "$S0" ]'
-    S1=$(( $(spooled) - S0 ))   # made while refused
-    stop_venue
-    stop_serve
-    start_serve "$SBIN"
-    launch_venue "$BIN"
-    require "compatible venue never drained spool; see $T/start.log and $T/serve.log" wait_running 60 "$START_PID" spool_drained
-    check "...back on this serve: the spooled records arrive ($H0 -> $(hb_count), $S1 were waiting)" \
-        eval '[ "$(hb_count)" -ge $((H0 + S1)) ]'
-    stop_venue
-done
-[ ${#OLDS[@]} = 0 ] && result SKIP "o. older binary compatibility: no older binaries given"
 stop_serve
 
 echo

@@ -17,10 +17,11 @@ import urllib.request
 
 sys.dont_write_bytecode = True   # no __pycache__ in the repository
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from abwire import frame  # noqa: E402
+from abwire import frame, proto_fields  # noqa: E402
 
 URL, APP, TOKEN, VER = sys.argv[1:5]
 CPU = "--no-cpu" not in sys.argv[5:]
+PROTO = proto_fields()
 FRAMES = "application/vnd.anchorbolt.frames"
 # A 64x36 JPEG, one colour.
 JPEG = base64.b64decode(
@@ -61,7 +62,7 @@ results = []
 while True:
     now = time.time()
     if now >= next_control:
-        reply = post("/control", json.dumps({"proto": 0, "version": VER, "run": RUN,
+        reply = post("/control", json.dumps({**PROTO, "version": VER, "run": RUN,
                                             "uptime": int(now - START), "ack": acks,
                                             "results": results}).encode(), "application/json")
         if reply is not None:
@@ -91,11 +92,11 @@ while True:
                                   ("image", {"name": "cam"}, JPEG)):
             seq += 1
             items.append((dict({"seq": seq, "at": ms(), "kind": kind}, **extra), body))
-        header = {"proto": 0, "version": VER, "spool": RUN, "from": seq - len(items) + 1, "sentAt": ms()}
+        header = {**PROTO, "version": VER, "spool": RUN, "from": seq - len(items) + 1, "sentAt": ms()}
         post("/records", frame([(header, b"")] + items), FRAMES)
         next_records = now + 1.5
     frame_no += 1
-    post("/live", frame([({"proto": 0, "version": VER, "run": RUN, "uptime": int(now - START), "ack": []}, b""),
+    post("/live", frame([({**PROTO, "version": VER, "run": RUN, "uptime": int(now - START), "ack": []}, b""),
                          ({"frame": frame_no, "at": ms(), "step": 0,
                            "window": {"width": 64, "height": 36, "dpiScale": 1}}, JPEG)]), FRAMES)
     time.sleep(0.15)

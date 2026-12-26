@@ -12,8 +12,23 @@
 #
 # Post OUT with curl --data-binary @OUT -H 'Content-Type: application/vnd.anchorbolt.frames'.
 # Python callers can import frame() instead.
+import json
+import os
+import pathlib
+import subprocess
 import struct
 import sys
+
+
+def proto_fields():
+    """Use proto.sh's exported request fields (also works as a standalone helper)."""
+    value = os.environ.get("AB_PROTO_JSON")
+    if value is None:
+        helper = pathlib.Path(__file__).resolve().parent / "lib/proto.sh"
+        value = subprocess.check_output(
+            ["bash", "-c", 'source "$1"; printf "%s" "$AB_PROTO_JSON"', "proto", str(helper)],
+            universal_newlines=True)
+    return json.loads("{" + value + "}")
 
 
 def frame(items):

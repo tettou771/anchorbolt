@@ -39,6 +39,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)   # abwire.py
 # The fleet server is its own project and binary: this repository's
 # server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
 source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+source "$(cd "$(dirname "$0")" && pwd)/lib/proto.sh"
 
 SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
@@ -55,7 +56,7 @@ if [ "$(ab_os)" = linux ] && [ -z "$LZ4_LIB" ]; then
 fi
 
 
-VER=$("$SBIN" --version | awk '{print $2}')   # requests say proto 0 and this version
+VER=$("$SBIN" --version | awk '{print $2}')   # requests carry the checkout protocol range and this version
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
 pick_port PORT BAD_PORT
 
@@ -239,7 +240,7 @@ post_late() {
     local at=$(( $(ab_date local-epoch "$2" 12:00:00) * 1000 ))
     local ev=""; [ -n "${5:-}" ] && ev=',"event":"'$5'"'
     python3 -I "$HERE/abwire.py" frames "$T/late.frames" \
-        '{"proto":0,"version":"'$VER'","spool":"late","from":1,"sentAt":'$now'}' \
+        '{'"$AB_PROTO_JSON"',"version":"'$VER'","spool":"late","from":1,"sentAt":'$now'}' \
         '{"seq":'$3',"at":'$at',"kind":"'$1'"'"$ev"'}' "json:$4"
     curl -s --max-time 30 -o /dev/null -w '%{http_code}' -X POST "$URL/api/v/$APP/records" \
         -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/vnd.anchorbolt.frames' \

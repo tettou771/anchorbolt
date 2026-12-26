@@ -33,6 +33,7 @@
 set -u
 
 source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+source "$(cd "$(dirname "$0")" && pwd)/lib/proto.sh"
 
 SBIN=${1:-${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}}
 if [ ! -x "$SBIN" ]; then
@@ -239,7 +240,7 @@ check "an unknown path: 404 with the CSP that allows nothing and nosniff" \
     is "$CODE|$(hval content-security-policy)|$(hval x-content-type-options)" "404|$NONE_CSP|nosniff"
 not_page "a venue endpoint (/api/v/<app>/control)" 200 application/json \
     -H "Authorization: Bearer $ATOKEN" -H 'Content-Type: application/json' \
-    -d "{\"proto\":0,\"version\":\"$VER\",\"run\":\"curl\",\"ack\":[]}" "$URL/api/v/$APP/control"
+    -d "{$AB_PROTO_JSON,\"version\":\"$VER\",\"run\":\"curl\",\"ack\":[]}" "$URL/api/v/$APP/control"
 # OAuth's pages keep their own policy (a nonce). Offered on http only for
 # localhost, so asked as localhost.
 req -H "Host: localhost:$PORT" "$URL/oauth/authorize"
