@@ -23,6 +23,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: JSON parse check
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/dev/check-json-parse.sh
+
       - name: Random source check
         if: runner.os == 'Linux'
         shell: bash
@@ -125,6 +130,8 @@ jobs:
           # OS random source and exclusive temp-file creation in both binaries.
           "$server" random-selftest
           "$venue" random-selftest
+          "$server" json-selftest
+          "$venue" json-selftest
           # Which Host values serve answers without a login.
           "$server" host-selftest
           # The venue's CPU % arithmetic (health poll).
@@ -572,6 +579,8 @@ jobs:
           # OS random source and exclusive temp-file creation in both binaries.
           "$server" random-selftest
           "$venue" random-selftest
+          "$server" json-selftest
+          "$venue" json-selftest
           # Which Host values serve answers without a login.
           "$server" host-selftest
           # The venue's CPU % arithmetic (health poll).
