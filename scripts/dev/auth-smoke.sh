@@ -6,6 +6,7 @@
 #      request (the route list is never copied into this script)
 #   c. no public URL: plain names, with Secure only for forwarded https
 #   d. own-name replacement and open-mode bootstrap keep the browser signed in
+#   e. removing config/ or the data directory keeps sign-in required
 #
 #   scripts/dev/auth-smoke.sh [path to anchorbolt-server binary]
 #
@@ -225,6 +226,58 @@ apps -H "Cookie: abtoken=$SESSION"
 check "plain session works with the current name" is "$CODE" 200
 apps -H "Cookie: __Host-abtoken=$SESSION"
 check "__Host- name cannot authenticate without public URL" is "$CODE" 401
+
+log "B: registry disappears while signed in"
+OLD_SESSION=$SESSION
+registry_error() { [ "$CODE" = 500 ] || [ "$CODE" = 503 ]; }
+for missing in config data; do
+    if [ "$missing" = config ]; then gone=$DATA/config; else gone=$DATA; fi
+    saved=$T/saved-$missing
+    mv "$gone" "$saved" || { result FAIL "move $missing away"; finish; }
+    for credential in anonymous session; do
+        header='Cookie:'
+        if [ "$credential" = session ]; then header="Cookie: abtoken=$OLD_SESSION"; fi
+        for path in /api/apps /api/me; do
+            req -H "$header" "$URL$path"
+            check "missing $missing: $credential GET $path returns a registry error" registry_error
+        done
+        req -H "$header" -H 'Content-Type: application/json' \
+            -d '{"text":"registry disappearance probe"}' "$URL/api/tenant/description"
+        check "missing $missing: $credential change returns a registry error" registry_error
+        req -H "$header" -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' "$URL/mcp"
+        check "missing $missing: $credential MCP returns a registry error" registry_error
+    done
+    # A health flush may have recreated the path. Rename exactly, never into
+    # that directory, and retry if another flush races the restoration.
+    if python3 -I - "$saved" "$gone" <<'PY'
+import errno, os, sys
+saved, gone = sys.argv[1:]
+for attempt in range(20):
+    if os.path.lexists(gone):
+        os.rename(gone, saved + ".recreated-" + str(attempt))
+    try:
+        os.rename(saved, gone)
+        break
+    except OSError as e:
+        if e.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+            raise
+else:
+    raise RuntimeError("could not restore registry directory")
+PY
+    then result PASS "restored $missing"
+    else result FAIL "restore $missing"; finish
+    fi
+    login
+    apps -H "Cookie: abtoken=$SESSION"
+    check "restored $missing: new session works" is "$CODE" 200
+    apps -H "Cookie: abtoken=$OLD_SESSION"
+    check "restored $missing: old session works" is "$CODE" 200
+    req -H "Cookie: abtoken=$OLD_SESSION" "$URL/api/me"
+    check "restored $missing: old session identity works" is "$CODE" 200
+    apps
+    check "restored $missing: anonymous request needs sign-in" is "$CODE" 401
+done
 
 log "C: re-create the signed-in admin"
 login -c "$T/admin.jar"

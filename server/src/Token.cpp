@@ -156,6 +156,34 @@ bool saveForChange(const string& dataDir, const fs::path& path, const Json& j) {
 fs::path operatorsPath(const string& dataDir) {
     return fs::path(dataDir) / "config" / "operators.json";
 }
+
+mutex g_operatorsMutex;
+map<fs::path, bool> g_operatorsSeen;
+
+fs::path operatorsKey(const string& dataDir) {
+    // Do not resolve links: the key survives a move.
+    return fs::absolute(operatorsPath(dataDir)).lexically_normal().parent_path().parent_path();
+}
+
+Reg loadOperators(const string& dataDir, Json& out, bool forChange = false) {
+    auto path = operatorsPath(dataDir);
+    auto key = operatorsKey(dataDir);
+    Reg r = loadRegistryEx(path, out);
+    bool gone = false;
+    {
+        lock_guard<mutex> lock(g_operatorsMutex);
+        auto& seen = g_operatorsSeen[key];
+        if (r == Reg::Bad || (r == Reg::Ok && !out.empty())) seen = true;
+        else if (r == Reg::Missing && seen) { r = Reg::Bad; gone = true; }
+    }
+    if (gone) {
+        if (auto count = registryLogThrottle().record(path.string()))
+            logError("anchorbolt") << path.string() << " is gone; sign-in stays required" << LogThrottle::countNote(count);
+    }
+    if (forChange && r == Reg::Bad) registryProblem(path, " cannot be read");
+    return r;
+}
+
 fs::path sharesPath(const string& dataDir) {
     return fs::path(dataDir) / "config" / "shares.json";
 }
@@ -288,14 +316,24 @@ Stored changeOperators(const string& dataDir, F change, bool create = false, boo
                !fs::exists(token::operatorsLockPath(dataDir), ec) && !ec) {
         // A wrong --data: leave nothing in it. With a lock file there, serve may
         // be creating the operator just now; look again once we hold the lock.
-        return Stored::NotFound;
+        Json ops;
+        Reg r = loadOperators(dataDir, ops, true);
+        if (r == Reg::Missing) return Stored::NotFound;
+        if (r == Reg::Bad) return Stored::Failed;
     }
     RegistryLocks locks(dataDir, true, cancel, cancel);
     if (locks.state() != Stored::Ok) return locks.state();
     Json ops;
-    if (loadForChange(operatorsPath(dataDir), ops) == Reg::Bad) return Stored::Failed;
+    if (loadOperators(dataDir, ops, true) == Reg::Bad) return Stored::Failed;
     if (!change(ops)) return Stored::NotFound;
-    if (saveForChange(dataDir, operatorsPath(dataDir), ops)) return Stored::Ok;
+    if (saveForChange(dataDir, operatorsPath(dataDir), ops)) {
+        if (!ops.empty()) {
+            auto key = operatorsKey(dataDir);
+            lock_guard<mutex> lock(g_operatorsMutex);
+            g_operatorsSeen[key] = true;
+        }
+        return Stored::Ok;
+    }
     logError("anchorbolt") << "cannot write " << operatorsPath(dataDir).string();
     return Stored::Failed;
 }
@@ -769,11 +807,11 @@ void setRequireAuth(bool on) { g_requireAuth = on; }
 // True means "the dashboard needs a login". Open mode (false) is only the
 // bootstrap state of a data dir with no operators.json (or an empty one), and
 // never when --require-auth is on. A registry that exists but cannot be read
-// counts as enabled: nobody can log in, so nothing is exposed.
+// counts as enabled, as does one that disappears after operators were seen.
 bool operatorsEnabled(const string& dataDir) {
     if (g_requireAuth) return true;
     Json t;
-    Reg st = loadRegistryEx(operatorsPath(dataDir), t);
+    Reg st = loadOperators(dataDir, t);
 #ifdef _WIN32
     // A replace can make the file look absent for a moment; writers hold the
     // operators lock meanwhile, so "missing" is confirmed under it. Busy means
@@ -782,7 +820,7 @@ bool operatorsEnabled(const string& dataDir) {
     if (st == Reg::Missing) {
         RegistryLock lock(operatorsGate(), operatorsLockPath(dataDir));
         if (lock.state() == Stored::Busy) return true;
-        if (lock.state() == Stored::Ok) st = loadRegistryEx(operatorsPath(dataDir), t);
+        if (lock.state() == Stored::Ok) st = loadOperators(dataDir, t);
     }
 #endif
     if (st == Reg::Bad) return true;
@@ -796,7 +834,7 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok, bool
         return nullopt;
     };
     Json ops;
-    Reg opsRead = loadRegistryEx(operatorsPath(dataDir), ops);
+    Reg opsRead = loadOperators(dataDir, ops);
     if (opsRead == Reg::Bad) return bad();
     if (tok.empty()) return nullopt;
     // An AI client's token is no login: it must never decide an approval.
@@ -938,7 +976,7 @@ bool revokeShare(const string& dataDir, const string& hashPrefix, Stored* how) {
 optional<Operator> operatorNamed(const string& dataDir, const string& name, bool* unknown, bool* unreadable) {
     if (unreadable) *unreadable = false;
     Json ops;
-    Reg read = loadRegistryEx(operatorsPath(dataDir), ops);
+    Reg read = loadOperators(dataDir, ops);
     if (read != Reg::Ok) {
         if (unknown) *unknown = true;
         if (unreadable) *unreadable = read == Reg::Bad;
@@ -953,7 +991,7 @@ optional<Operator> operatorByOidc(const string& dataDir, const string& iss, cons
     if (unreadable) *unreadable = false;
     if (iss.empty() || sub.empty()) return nullopt;
     Json ops;
-    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) {
+    if (loadOperators(dataDir, ops) == Reg::Bad) {
         if (unreadable) *unreadable = true;
         return nullopt;
     }
@@ -992,7 +1030,7 @@ Stored repairOperatorIds(const string& dataDir, vector<OperatorIdChange>& change
     // overwriting another writer's work. No attempt writes a partial batch.
     for (int attempt = 0; attempt < 3; ++attempt) {
         Json before;
-        if (loadForChange(operatorsPath(dataDir), before) != Reg::Ok) return Stored::Ok;
+        if (loadOperators(dataDir, before, true) != Reg::Ok) return Stored::Ok;
         map<string, size_t> counts;
         for (auto& op : before)
             if (op.is_object()) ++counts[jsafe::str(op, "id")];
@@ -1285,7 +1323,7 @@ Stored unbindOperatorOidc(const string& dataDir, const string& name, bool* token
 Json listOperators(const string& dataDir, bool* unreadable) {
     if (unreadable) *unreadable = false;
     Json ops;
-    if (loadRegistryEx(operatorsPath(dataDir), ops) == Reg::Bad) {
+    if (loadOperators(dataDir, ops) == Reg::Bad) {
         if (unreadable) *unreadable = true;
         return Json::array();
     }
@@ -1441,7 +1479,7 @@ string checkedSession(const string& dataDir, const OidcSession* oidc, Operator* 
     if (locks.state() != Stored::Ok) return "";
     if (how) *how = Stored::Failed;
     Json ops, sessions;
-    if (loadForChange(operatorsPath(dataDir), ops) == Reg::Bad ||
+    if (loadOperators(dataDir, ops, true) == Reg::Bad ||
         loadForChange(sessionsPath(dataDir), sessions) == Reg::Bad) return "";
     auto op = select(ops, sessions);
     if (!op) { if (how) *how = Stored::NotFound; return ""; }
@@ -1537,7 +1575,7 @@ string mintCode(const string& dataDir, CodeFor mode, const string& subject,
     if (how) *how = Stored::Failed;
     Json ops, sessions, codes;
     if (login) {
-        if (loadForChange(operatorsPath(dataDir), ops) == Reg::Bad ||
+        if (loadOperators(dataDir, ops, true) == Reg::Bad ||
             loadForChange(sessionsPath(dataDir), sessions) == Reg::Bad) return "";
         if (mode == CodeFor::Admin) {
             bool admin = false;
@@ -1632,7 +1670,7 @@ string loginWithCode(const string& dataDir, const string& code, const string& se
     if (locks.state() != Stored::Ok) return "";
     if (how) *how = Stored::Failed;
     Json ops, sessions, codes;
-    if (loadForChange(operatorsPath(dataDir), ops) == Reg::Bad ||
+    if (loadOperators(dataDir, ops, true) == Reg::Bad ||
         loadForChange(sessionsPath(dataDir), sessions) == Reg::Bad ||
         loadForChange(codesPath(dataDir), codes) == Reg::Bad) return "";
     bool changed;

@@ -42,10 +42,10 @@
 //                          — single-use pairing / login codes (10 min TTL)
 //   state/oauth.json       AI clients connected over OAuth (see OAuth.h)
 //
-// Tokens are shown once; only SHA-256 hashes are stored. A missing or empty
-// operator registry = open dashboard (bootstrap path), unless
-// `serve --require-auth`; a registry that is present but corrupt denies
-// everything instead. All registry writes are atomic (temp file + rename), and
+// Tokens are shown once; only SHA-256 hashes are stored. A missing operator
+// registry opens the dashboard only until operators have been seen; a readable
+// empty registry opens it again, unless `serve --require-auth`. An unreadable
+// registry denies access. All registry writes are atomic (temp file + rename), and
 // operators, sessions and codes use operators.lock -> sessions.lock -> codes.lock
 // in the data dir. Binding changes, removal and replacement end sessions and
 // login codes under those locks. shares.lock and apps.lock cover shares and the
@@ -123,8 +123,8 @@ struct Operator {
 void setRequireAuth(bool on);
 
 // True when the dashboard requires login: any operator is registered, or
-// require-auth is on, or operators.json exists but cannot be read (fail
-// closed). False only for a data dir with no operators.json / an empty one.
+// require-auth is on, or operators.json cannot be read or disappears after
+// operators were seen. A readable empty registry allows open mode again.
 bool operatorsEnabled(const std::string& dataDir);
 
 // Who is this token? Accepts operator tokens AND login-code session tokens
@@ -136,8 +136,8 @@ std::optional<Operator> verifyOperator(const std::string& dataDir,
                                        const std::string& tok, bool* unreadable = nullptr);
 
 // The operator with this name as they are now. nullopt = none; *unknown is set
-// when the registry is missing or cannot be read. *unreadable is true only
-// when it is present but cannot be read.
+// when the registry is missing or cannot be read. *unreadable also includes
+// a missing registry after operators were seen in this process.
 std::optional<Operator> operatorNamed(const std::string& dataDir,
                                       const std::string& name, bool* unknown = nullptr,
                                       bool* unreadable = nullptr);

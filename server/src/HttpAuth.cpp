@@ -1236,6 +1236,34 @@ int cmdSelftest(const vector<string>& args) {
               again.operatorsRegenerated == 0 && again.grantsRemoved == 0 &&
               read(operatorsPath) == operatorsBytes && read(oauthPath) == oauthBytes);
 
+        // Exercise the mounted gates directly, without a listener.
+        httplib::Server svr;
+        RouteRecorder routes(svr);
+        serveimpl::mountRoutes(svr, routes, serveimpl::ServeOptions{}, temp.path);
+        string session = token::mintSession(temp.path.string(), "alice");
+        check("session before registry removal", !session.empty() && token::operatorsEnabled(temp.path.string()));
+        for (bool directory : {false, true}) {
+            fs::path path = directory ? temp.path / "config" : operatorsPath;
+            fs::path saved = temp.path / "registry-away";
+            fs::rename(path, saved);
+            for (bool signedIn : {false, true}) {
+                for (const auto& route : vector<pair<string, string>>{
+                        {"GET", "/api/apps"}, {"POST", "/api/tenant/description"}, {"POST", "/mcp"}}) {
+                    httplib::Request request;
+                    request.method = route.first;
+                    request.path = route.second;
+                    if (signedIn) request.set_header("Cookie", "abtoken=" + session);
+                    httplib::Response response;
+                    check("missing registry gate " + route.second + (signedIn ? " signed in" : " anonymous"),
+                          routes.gates().at(route)(request, response) && response.status == 500 &&
+                          response.body == "the operator registry cannot be read");
+                }
+            }
+            fs::rename(saved, path);
+            check("old session recovers after registry restoration",
+                  token::verifyOperator(temp.path.string(), session).has_value());
+        }
+
         write(operatorsPath, "{broken operators\n");
         write(oauthPath, "{broken oauth\n");
         auto corrupt = oauth::repairIdentifiers(temp.path.string());
