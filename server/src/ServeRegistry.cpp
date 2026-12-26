@@ -131,14 +131,24 @@ void flushAppRegistry(const fs::path& dataDir) {
 int64_t parseStampName(const string& n);  // below
 
 void loadAppRegistry(const fs::path& dataDir, int offlineAfterSec) {
-    ifstream in(appsRegistryPath(dataDir));
-    if (!in) return;
+    fs::path path = appsRegistryPath(dataDir);
+    error_code ec;
+    if (!fs::exists(path, ec) && !ec) return;
+    string data;
     Json reg;
-    try { reg = jsafe::parseOrThrow(in, jsafe::kMaxStoredNesting); } catch (...) { return; }
-    if (!reg.is_object()) return;
+    if (fileutil::readSecretFile(path, 64 * 1024 * 1024, data) == fileutil::ReadResult::Ok)
+        reg = jsafe::parse(data, jsafe::kMaxStoredNesting);
+    if (!reg.is_object()) {
+        fs::path aside = path.string() + ".unreadable";
+        fs::remove(aside, ec);
+        fs::rename(path, aside, ec);
+        logWarning("anchorbolt") << "cannot read " << path.string() << "; "
+                                 << (ec ? "it could not be moved aside: " + ec.message() : "moved to " + aside.string())
+                                 << " (offline cards start without their last health)";
+        return;
+    }
     auto nowSteady = chrono::steady_clock::now();
     int64_t nowUnix = (int64_t)time(nullptr);
-    error_code ec;
     // When it was last flushed (for a registry from an older serve, which
     // has no offline flags), as unix seconds.
     int64_t fileTimeUnix = nowUnix;

@@ -220,7 +220,8 @@ shared_ptr<const Json> appsView(const string& dataDir, bool* unreadable = nullpt
     lock_guard<mutex> lock(g_appsCacheMutex);
     AppsCache& c = g_appsCache;
     bool same = c.apps && c.dataDir == dataDir && c.layoutNew == nl;
-    if (same && c.a == a && c.b == b) return c.apps;
+    // Blank stamps after a save force another read, even if stat now fails.
+    if (same && (!nl || c.a.exists) && c.a == a && c.b == b) return c.apps;
     bool bad = false;
     auto fresh = make_shared<const Json>(loadApps(dataDir, &bad));
     if (bad) {
@@ -236,14 +237,24 @@ shared_ptr<const Json> appsView(const string& dataDir, bool* unreadable = nullpt
 }
 
 bool saveApps(const string& dataDir, const Json& apps) {
+    if (newLayout(dataDir)) {
+        lock_guard<mutex> lock(g_appsCacheMutex);
+        error_code ec;
+        fs::create_directories(fs::path(dataDir) / "config", ec);
+        bool ok = saveRegistry(dataDir, fs::path(dataDir) / "config" / "apps.json", apps);
+        if (ok) {
+            g_appsCache.dataDir = dataDir;
+            g_appsCache.layoutNew = true;
+            g_appsCache.apps = make_shared<const Json>(apps);
+        }
+        // Read again next time; if that fails, keep the last successful roster.
+        g_appsCache.a = {};
+        g_appsCache.b = {};
+        return ok;
+    }
     {
         lock_guard<mutex> lock(g_appsCacheMutex);
         g_appsCache.apps.reset();   // belt and braces: the stamp changes too
-    }
-    if (newLayout(dataDir)) {
-        error_code ec;
-        fs::create_directories(fs::path(dataDir) / "config", ec);
-        return saveRegistry(dataDir, fs::path(dataDir) / "config" / "apps.json", apps);
     }
     Json tokens = Json::object(), groups = Json::object();
     for (auto& [id, e] : apps.items()) {
@@ -584,8 +595,8 @@ bool revokeAgent(const string& dataDir, const string& appId, Stored* how) {
     return true;
 }
 
-Json listAgents(const string& dataDir) {
-    auto view = appsView(dataDir);
+Json listAgents(const string& dataDir, bool* unreadable) {
+    auto view = appsView(dataDir, unreadable);
     const Json& apps = *view;
     Json out = Json::array();
     for (auto& [app, e] : apps.items()) {

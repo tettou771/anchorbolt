@@ -504,32 +504,35 @@ int64_t parseStampName(const string& n) {
 // keyed on the config/ dir existing. Runs ONLY here in serve — the CLI reads
 // whichever layout is present but never migrates, so it can't race an old
 // serve still writing the flat files.
-void migrateDataDir(const fs::path& dataDir) {
-    if (newLayout(dataDir)) return;
+// Returns the unreadable registry's path without changing the layout.
+fs::path migrateDataDir(const fs::path& dataDir) {
+    if (newLayout(dataDir)) return {};
     error_code ec;
-    if (!fs::exists(dataDir)) return;   // fresh dir: created lazily in new layout
+    if (!fs::exists(dataDir)) return {};   // fresh dir: created lazily in new layout
     // An operator command run in this moment writes before the move or after it.
     RegistryLock lock(token::operatorsGate(), token::operatorsLockPath(dataDir.string()));
     if (lock.state() != Stored::Ok)
         logWarning("anchorbolt") << "cannot lock operators.lock; the data dir is migrated without it";
-    fs::create_directories(dataDir / "state", ec);
-    fs::create_directories(dataDir / "apps", ec);
+    // Validate all three before creating directories or moving any files.
+    Json tokens = Json::object(), groups = Json::object(), reg = Json::object();
+    for (auto [name, out] : {pair{"tokens.json", &tokens}, pair{"groups.json", &groups},
+                             pair{"apps.json", &reg}}) {
+        fs::path path = dataDir / name;
+        if (!fs::exists(path, ec) && !ec) continue;
+        string data;
+        if (fileutil::readSecretFile(path, 64 * 1024 * 1024, data) != fileutil::ReadResult::Ok)
+            return path;
+        // apps.json also holds each app's last health.
+        *out = jsafe::parse(data, out == &reg ? jsafe::kMaxStoredNesting : jsafe::kMaxNesting);
+        if (!out->is_object()) return path;
+    }
 
     // Merge tokens.json + groups.json + apps.json(hidden) -> config/apps.json,
     // and strip hidden out of the health cache on its way to state/.
     Json apps = Json::object();
-    auto load = [&](const char* name) -> Json {
-        ifstream in(dataDir / name);
-        if (!in) return Json::object();
-        try { Json j = jsafe::parseOrThrow(in, jsafe::kMaxStoredNesting); return j.is_object() ? j : Json::object(); }
-        catch (...) { return Json::object(); }
-    };
-    Json tokens = load("tokens.json");
     for (auto& [id, h] : tokens.items()) if (h.is_string()) apps[id]["token"] = h;
-    Json groups = load("groups.json");
     for (auto& [id, g] : groups.items())
         if (g.is_string() && !g.get<string>().empty()) apps[id]["group"] = g;
-    Json reg = load("apps.json");
     Json health = Json::object();
     for (auto& [id, e] : reg.items()) {
         if (!e.is_object()) continue;
@@ -539,6 +542,8 @@ void migrateDataDir(const fs::path& dataDir) {
     }
     // Everything below config/ marks the layout as migrated — write it LAST-ish
     // but before moves that depend on the gate; order here: create config now.
+    fs::create_directories(dataDir / "state", ec);
+    fs::create_directories(dataDir / "apps", ec);
     fs::create_directories(dataDir / "config", ec);
     { ofstream out(dataDir / "config" / "apps.json"); out << apps.dump(2) << "\n"; }
     { ofstream out(dataDir / "state" / "apps-health.json"); out << health.dump() << "\n"; }
@@ -568,6 +573,7 @@ void migrateDataDir(const fs::path& dataDir) {
     }
     logNotice("anchorbolt") << "data dir migrated to config/ + state/ + apps/ ("
                             << moved << " app dir(s) moved)";
+    return {};
 }
 
 // --- server-side retention ----------------------------------------------------

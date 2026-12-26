@@ -89,7 +89,8 @@ std::string mintAgent(const std::string& dataDir, const std::string& appId, cons
 bool revokeAgent(const std::string& dataDir, const std::string& appId, Stored* how = nullptr);
 
 // Agents as a JSON array [{id, hashPrefix}] for admin UIs.
-tc::Json listAgents(const std::string& dataDir);
+// *unreadable is true when the roster could not be read, even with a cached roster.
+tc::Json listAgents(const std::string& dataDir, bool* unreadable = nullptr);
 
 // --- operator tokens ---
 

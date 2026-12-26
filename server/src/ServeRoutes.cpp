@@ -1520,7 +1520,14 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     });
     routes.Get("/api/admin/agents", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
-        res.set_content(dumpSafeS(token::listAgents(dataDir.string())), "application/json");
+        bool unreadable = false;
+        Json agents = token::listAgents(dataDir.string(), &unreadable);
+        if (unreadable && agents.empty()) {
+            res.status = 500;
+            res.set_content("the app registry cannot be read", "text/plain");
+            return;
+        }
+        res.set_content(dumpSafeS(agents), "application/json");
     });
 
     routes.gate("POST", "/api/admin/agent/revoke", [requireRole](auto& req, auto& res) {

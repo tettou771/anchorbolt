@@ -627,6 +627,11 @@ A data directory from an older release (flat files at the top level) is
 migrated to this layout automatically the first time the new `serve` starts —
 no manual steps.
 
+If `config/apps.json` (or a roster file being migrated from the old layout)
+exists but cannot be read as a JSON object, `serve` does not start and names
+the file; a missing file is normal on first start. If the roster becomes
+unreadable while running, `serve` keeps using the roster already in memory.
+
 At installation scale (a few MB/day/app) a file scan answers "the errors around
 2am last night" at ripgrep speed, and append-only files are crash-proof,
 migration-free, and readable with `less` when everything else is broken.

@@ -497,7 +497,17 @@ int cmdServe(const vector<string>& args) {
     }
     g_agents.dataDir = dataDir;
 
-    migrateDataDir(dataDir);            // legacy flat layout -> config/state/apps
+    fs::path unreadableRegistry = migrateDataDir(dataDir);   // legacy flat layout -> config/state/apps
+    if (unreadableRegistry.empty()) {
+        bool unreadable = false;
+        token::listAgents(dataDir.string(), &unreadable);   // also seed the roster cache
+        if (unreadable) unreadableRegistry = dataDir / "config" / "apps.json";
+    }
+    if (!unreadableRegistry.empty()) {
+        cerr << "anchorbolt-server serve: cannot read " << unreadableRegistry.string()
+             << "; not starting" << endl;
+        return 1;
+    }
     if (oauth::repairIdentifiers(dataDir.string()).status != Stored::Ok) {
         cerr << "anchorbolt-server serve: cannot save identifier repairs; not starting" << endl;
         return 1;

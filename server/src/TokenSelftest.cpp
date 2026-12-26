@@ -2,6 +2,7 @@
 #include "OAuth.h"
 #include "LogThrottle.h"
 #include "Sha.h"
+#include "ServeInternal.h"
 #include "common/JsonSafe.h"
 #include "common/FileUtil.h"
 #include "common/Secret.h"
@@ -198,8 +199,94 @@ int cmdSelftest(const vector<string>& args) {
             check("unreadable roster without cache refuses verify", !verify(dir.data(), "app", "tc-test", &unreadable) && unreadable);
             check("unreadable roster without cache refuses lookup", !resolveAgent(dir.data(), "tc-test", &unreadable) && unreadable);
             check("unreadable roster without cache reports unknown group", groupOf(dir.data(), "app", &unreadable).empty() && unreadable);
+            check("unreadable agent list without cache reports failure", listAgents(dir.data(), &unreadable).empty() && unreadable);
             fs::remove(dir.file("apps"));
+            check("missing agent list has no read error", listAgents(dir.data(), &unreadable).empty() && !unreadable);
             check("missing roster has no group or read error", groupOf(dir.data(), "app", &unreadable).empty() && !unreadable);
+        }
+        {
+            TempDir dir(true);
+            string d = dir.data(), first = mintAgent(d, "first"), other = mintAgent(d, "other");
+            string saved = dir.raw("apps");
+            dir.write("apps", "garbage");   // no intervening read after mint
+            check("mint keeps the saved roster on read failure", !first.empty() && !other.empty() &&
+                  verify(d, "first", first) && verify(d, "other", other));
+            bool unreadable = false;
+            check("unreadable agent list returns cache and reports failure",
+                  listAgents(d, &unreadable).size() == 2 && unreadable);
+            dir.write("apps", saved);
+            check("revoke saves the roster", revokeAgent(d, "first"));
+            saved = dir.raw("apps");
+            dir.write("apps", "garbage");   // no intervening read after revoke
+            check("revoke never falls back to the old token", !verify(d, "first", first) &&
+                  !resolveAgent(d, first) && verify(d, "other", other));
+            Json agents = listAgents(d, &unreadable);
+            check("cached agent list reflects revoke and reports failure",
+                  unreadable && agents.size() == 1 && agents[0].value("id", "") == "other");
+            dir.write("apps", saved);
+            {
+                FailWrite fail(1);
+                check("failed revoke reports failure", !revokeAgent(d, "other"));
+            }
+            dir.write("apps", "garbage");
+            check("failed save keeps the previous roster", verify(d, "other", other) && !verify(d, "first", first));
+            dir.write("apps", saved);
+            check("repaired agent list clears read error", listAgents(d, &unreadable).size() == 1 && !unreadable);
+        }
+        for (const string name : {"tokens", "groups", "apps"}) {
+            for (const string bad : {"garbage", "[]", "directory"}) {
+                TempDir dir;
+                dir.write("tokens", "{\"app\":\"hash\"}");
+                dir.write("groups", "{\"app\":\"east\"}");
+                dir.write("apps", "{\"app\":{\"hidden\":true}}");
+                if (bad == "directory") {
+                    fs::remove(dir.file(name));
+                    fs::create_directory(dir.file(name));
+                } else dir.write(name, bad);
+                map<string, string> before;
+                for (const string file : {"tokens", "groups", "apps"})
+                    if (file != name || bad != "directory") before[file] = dir.raw(file);
+                check("migration reports " + name + " " + bad,
+                      serveimpl::migrateDataDir(dir.path) == dir.file(name));
+                bool unchanged = !fs::exists(dir.path / "config") && !fs::exists(dir.path / "state") &&
+                                 !fs::exists(dir.path / "apps");
+                for (auto& [file, bytes] : before) unchanged = unchanged && dir.raw(file) == bytes;
+                if (bad == "directory") unchanged = unchanged && fs::is_directory(dir.file(name));
+                check("failed migration leaves files untouched", unchanged);
+            }
+        }
+        {
+            TempDir dir;
+            dir.write("tokens", "{\"app\":\"hash\"}");
+            dir.write("groups", "{\"app\":\"east\"}");
+            dir.write("apps", "{\"app\":{\"hidden\":true,\"lastSeen\":123,\"health\":{\"fps\":60}}}");
+            check("valid flat layout migrates", serveimpl::migrateDataDir(dir.path).empty());
+            check("migration merges roster", dir.read("apps") == Json({{"app", {{"token", "hash"}, {"group", "east"}, {"hidden", true}}}}));
+            ifstream in(dir.path / "state" / "apps-health.json");
+            Json health = Json::parse(in);
+            check("migration keeps health", health["app"]["lastSeen"] == 123 && health["app"]["health"]["fps"] == 60);
+            check("migration removes flat originals", !fs::exists(dir.path / "tokens.json") &&
+                  !fs::exists(dir.path / "groups.json") && !fs::exists(dir.path / "apps.json"));
+        }
+        {
+            TempDir dir;
+            check("empty data dir migrates", serveimpl::migrateDataDir(dir.path).empty());
+            bool unreadable = true;
+            check("empty migrated roster is readable", listAgents(dir.data(), &unreadable).empty() && !unreadable);
+        }
+        for (const string bad : {"garbage\n", "[]\n"}) {
+            TempDir dir(true);
+            fs::path health = dir.path / "state" / "apps-health.json";
+            fs::path aside = health.string() + ".unreadable";
+            serveimpl::loadAppRegistry(dir.path, 30);
+            check("missing health stays missing", !fs::exists(health) && !fs::exists(aside));
+            { ofstream out(health); out << bad; }
+            { ofstream out(aside); out << "older unreadable health"; }
+            serveimpl::loadAppRegistry(dir.path, 30);
+            ifstream in(aside);
+            string bytes(istreambuf_iterator<char>(in), {});
+            check("bad health replaces the unreadable copy with its exact bytes",
+                  !fs::exists(health) && bytes == bad);
         }
         {
             TempDir dir(true);
