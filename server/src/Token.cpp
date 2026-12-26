@@ -3,6 +3,7 @@
 // tokens/groups. These leaves are held alone. All locks live in the data dir.
 #include "Token.h"
 #include "FileStamp.h"
+#include "LogThrottle.h"
 #include "HttpsFetch.h"
 #include "OAuth.h"
 #include "Oidc.h"
@@ -99,16 +100,19 @@ Reg loadRegistryEx(const fs::path& path, Json& out) {
     }
 #endif
     if (read == fileutil::ReadResult::TooLarge) {
-        logError("anchorbolt") << path.string() << " is too large";
+        if (auto count = registryLogThrottle().record(path.string()))
+            logError("anchorbolt") << path.string() << " is too large" << LogThrottle::countNote(count);
         return Reg::Bad;
     }
     if (read != fileutil::ReadResult::Ok) {
-        logError("anchorbolt") << "cannot read " << path.string();
+        if (auto count = registryLogThrottle().record(path.string()))
+            logError("anchorbolt") << "cannot read " << path.string() << LogThrottle::countNote(count);
         return Reg::Bad;
     }
     Json j = Json::parse(data, nullptr, false);
     if (!j.is_object()) {
-        logError("anchorbolt") << path.string() << " is not a valid JSON object";
+        if (auto count = registryLogThrottle().record(path.string()))
+            logError("anchorbolt") << path.string() << " is not a valid JSON object" << LogThrottle::countNote(count);
         return Reg::Bad;
     }
     out = std::move(j);
@@ -207,7 +211,8 @@ struct AppsCache {
 mutex g_appsCacheMutex;
 AppsCache g_appsCache;
 
-shared_ptr<const Json> appsView(const string& dataDir) {
+shared_ptr<const Json> appsView(const string& dataDir, bool* unreadable = nullptr) {
+    if (unreadable) *unreadable = false;
     bool nl = newLayout(dataDir);
     fs::path d(dataDir);
     FileStamp a = stampOf(nl ? d / "config" / "apps.json" : d / "tokens.json");
@@ -218,7 +223,10 @@ shared_ptr<const Json> appsView(const string& dataDir) {
     if (same && c.a == a && c.b == b) return c.apps;
     bool bad = false;
     auto fresh = make_shared<const Json>(loadApps(dataDir, &bad));
-    if (bad) return same ? c.apps : fresh;
+    if (bad) {
+        if (unreadable) *unreadable = true;
+        return same ? c.apps : fresh;
+    }
     c.dataDir = dataDir;
     c.layoutNew = nl;
     c.a = a;
@@ -508,22 +516,30 @@ constexpr int64_t kSessionTtlSec = 30 * 24 * 3600;
 
 // --- agent tokens ---
 
-bool verify(const string& dataDir, const string& appId, const string& tok) {
-    auto view = appsView(dataDir);
+bool verify(const string& dataDir, const string& appId, const string& tok, bool* unreadable) {
+    if (unreadable) *unreadable = false;
+    bool bad = false;
+    auto view = appsView(dataDir, &bad);
     const Json& apps = *view;
     auto it = apps.find(appId);
-    if (it == apps.end() || !it->is_object()) return false;
-    string h = it->value("token", "");
-    return !h.empty() && h == sha::sha256Hex(tok);
+    if (it != apps.end() && it->is_object()) {
+        string h = it->value("token", "");
+        if (!h.empty() && h == sha::sha256Hex(tok)) return true;
+    }
+    if (unreadable) *unreadable = bad;
+    return false;
 }
 
-optional<string> resolveAgent(const string& dataDir, const string& tok) {
+optional<string> resolveAgent(const string& dataDir, const string& tok, bool* unreadable) {
+    if (unreadable) *unreadable = false;
     if (tok.empty()) return nullopt;
-    auto view = appsView(dataDir);
+    bool bad = false;
+    auto view = appsView(dataDir, &bad);
     const Json& apps = *view;
     string hash = sha::sha256Hex(tok);
     for (auto& [app, e] : apps.items())
         if (e.is_object() && e.value("token", "") == hash) return app;
+    if (unreadable) *unreadable = bad;
     return nullopt;
 }
 
@@ -544,16 +560,28 @@ string mintAgent(const string& dataDir, const string& appId) {
     return mintAgent(dataDir, appId, mintToken("tc-"));
 }
 
-bool revokeAgent(const string& dataDir, const string& appId) {
+bool revokeAgent(const string& dataDir, const string& appId, Stored* how) {
+    resetChange();
     RegistryLock lock(appsGate, fs::path(dataDir) / "apps.lock");
-    if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return false; }
+    if (how) *how = lock.state();
+    if (lock.state() != Stored::Ok) {
+        g_registryProblem = lock.problem();
+        logError("anchorbolt") << lock.problem();
+        return false;
+    }
+    if (how) *how = Stored::Failed;
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
-    if (bad) return false;
-    if (!apps.contains(appId) || apps[appId].value("token", "").empty()) return false;
+    if (bad) { g_registryProblem = "the app registry cannot be read"; return false; }
+    if (!apps.contains(appId) || apps[appId].value("token", "").empty()) {
+        if (how) *how = Stored::NotFound;
+        return false;
+    }
     apps[appId].erase("token");
     pruneAppEntry(apps, appId);   // keep the entry only if group/hidden remain
-    return saveApps(dataDir, apps);
+    if (!saveApps(dataDir, apps)) { g_registryProblem = "the app registry cannot be written"; return false; }
+    if (how) *how = Stored::Ok;
+    return true;
 }
 
 Json listAgents(const string& dataDir) {
@@ -633,7 +661,10 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok, bool
         if (exp != 0 && now < exp && member) return operatorFrom(name, ops[name]);
         // Writes go under the sessions lock, on a fresh copy of the file.
         RegistryLock lock(sessionsGate, fs::path(dataDir) / "sessions.lock");
-        if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return nullopt; }
+        if (lock.state() != Stored::Ok) {
+            logError("anchorbolt") << lock.problem();
+            return exp == 0 && member ? bad() : nullopt;
+        }
         if (loadRegistryEx(sessionsPath(dataDir), sessions) == Reg::Bad) return bad();
         if (!sessions.contains(hash) || !sessions[hash].is_object()) return nullopt;
         exp = jsafe::i64(sessions[hash], "expires");
@@ -642,7 +673,7 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok, bool
         if (exp == 0 && member) {
             // A session from before expiry existed: its window starts now.
             sessions[hash]["expires"] = now + kSessionTtlSec;
-            if (!saveRegistry(dataDir, sessionsPath(dataDir), sessions)) return nullopt;
+            if (!saveRegistry(dataDir, sessionsPath(dataDir), sessions)) return bad();
             return operatorFrom(name, ops[name]);
         }
         if (exp != 0 && now < exp && member) return operatorFrom(name, ops[name]);
@@ -717,25 +748,39 @@ Json listShares(const string& dataDir) {
     return out;
 }
 
-bool revokeShare(const string& dataDir, const string& hashPrefix) {
+bool revokeShare(const string& dataDir, const string& hashPrefix, Stored* how) {
+    resetChange();
+    if (how) *how = Stored::NotFound;
     if (hashPrefix.empty()) return false;   // an empty prefix would match the first share
     RegistryLock lock(sharesGate, fs::path(dataDir) / "shares.lock");
-    if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return false; }
+    if (how) *how = lock.state();
+    if (lock.state() != Stored::Ok) {
+        g_registryProblem = lock.problem();
+        logError("anchorbolt") << lock.problem();
+        return false;
+    }
+    if (how) *how = Stored::Failed;
     Json shares;
-    if (loadRegistryEx(sharesPath(dataDir), shares) == Reg::Bad) return false;
+    if (loadForChange(sharesPath(dataDir), shares) == Reg::Bad) return false;
     for (auto it = shares.begin(); it != shares.end(); ++it) {
         if (it.key().rfind(hashPrefix, 0) == 0) {
             shares.erase(it);
-            return saveRegistry(dataDir, sharesPath(dataDir), shares);
+            if (!saveForChange(dataDir, sharesPath(dataDir), shares)) return false;
+            if (how) *how = Stored::Ok;
+            return true;
         }
     }
+    if (how) *how = Stored::NotFound;
     return false;
 }
 
-optional<Operator> operatorNamed(const string& dataDir, const string& name, bool* unknown) {
+optional<Operator> operatorNamed(const string& dataDir, const string& name, bool* unknown, bool* unreadable) {
+    if (unreadable) *unreadable = false;
     Json ops;
-    if (loadRegistryEx(operatorsPath(dataDir), ops) != Reg::Ok) {
+    Reg read = loadRegistryEx(operatorsPath(dataDir), ops);
+    if (read != Reg::Ok) {
         if (unknown) *unknown = true;
+        if (unreadable) *unreadable = read == Reg::Bad;
         return nullopt;
     }
     auto it = ops.find(name);
@@ -1111,10 +1156,13 @@ Json loadGroups(const string& dataDir) {
     return out;
 }
 
-string groupOf(const string& dataDir, const string& appId) {
-    auto view = appsView(dataDir);
+string groupOf(const string& dataDir, const string& appId, bool* unreadable) {
+    if (unreadable) *unreadable = false;
+    bool bad = false;
+    auto view = appsView(dataDir, &bad);
     auto it = view->find(appId);
     if (it != view->end() && it->is_object()) return it->value("group", "");
+    if (unreadable) *unreadable = bad;
     return "";
 }
 
@@ -1626,8 +1674,10 @@ int cmdToken(const vector<string>& args) {
             return 0;
         }
         if (verb == "revoke") {
-            if (!token::revokeAgent(dataDir, id)) {
-                cerr << "no agent token registered for '" << id << "', or cannot lock or write app roster" << endl;
+            Stored how;
+            if (!token::revokeAgent(dataDir, id, &how)) {
+                if (how == Stored::NotFound) cerr << "no agent token registered for '" << id << "'" << endl;
+                else cerr << "anchorbolt-server token: " << token::lastRegistryProblem() << endl;
                 return 1;
             }
             cout << "revoked agent '" << id << "'"

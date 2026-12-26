@@ -69,13 +69,15 @@ namespace token {
 // --- agent tokens ---
 
 // Validate a presented agent token for an app id against the stored hash.
+// On a miss, *unreadable means the roster could not be read; a cached match
+// still succeeds. The same applies to resolveAgent.
 bool verify(const std::string& dataDir, const std::string& appId,
-            const std::string& tok);
+            const std::string& tok, bool* unreadable = nullptr);
 
 // Reverse lookup: the app id this raw token authenticates, if any. Lets a
 // app learn its server-assigned id from the token alone (no client id).
 std::optional<std::string> resolveAgent(const std::string& dataDir,
-                                        const std::string& tok);
+                                        const std::string& tok, bool* unreadable = nullptr);
 
 // Mint (or replace) an agent token for an app id. Returns the plaintext token
 // (shown once; only its hash is persisted). Empty on write failure.
@@ -83,8 +85,8 @@ std::string mintAgent(const std::string& dataDir, const std::string& appId);
 // The caller supplies an already drawn token.
 std::string mintAgent(const std::string& dataDir, const std::string& appId, const std::string& tok);
 
-// Remove an agent token. False if none was registered for that id.
-bool revokeAgent(const std::string& dataDir, const std::string& appId);
+// Remove an agent token. False if absent or the registry could not be changed.
+bool revokeAgent(const std::string& dataDir, const std::string& appId, Stored* how = nullptr);
 
 // Agents as a JSON array [{id, hashPrefix}] for admin UIs.
 tc::Json listAgents(const std::string& dataDir);
@@ -112,14 +114,16 @@ bool operatorsEnabled(const std::string& dataDir);
 // (resolved back to their operator, so revoking the operator kills sessions).
 // nullopt = invalid/revoked. An OAuth access token is never accepted here: it
 // is good on /mcp only (oauth::verifyAccess). With *unreadable, nullopt means a
-// registry could not be read: return a server error, not "not signed in".
+// registry could not be read or updated: return a server error, not "not signed in".
 std::optional<Operator> verifyOperator(const std::string& dataDir,
                                        const std::string& tok, bool* unreadable = nullptr);
 
 // The operator with this name as they are now. nullopt = none; *unknown is set
-// when the registry is missing or cannot be read.
+// when the registry is missing or cannot be read. *unreadable is true only
+// when it is present but cannot be read.
 std::optional<Operator> operatorNamed(const std::string& dataDir,
-                                      const std::string& name, bool* unknown = nullptr);
+                                      const std::string& name, bool* unknown = nullptr,
+                                      bool* unreadable = nullptr);
 
 // The operator bound to exactly this issuer + subject. nullopt for empty inputs,
 // no match, an ambiguous binding, or a missing/unreadable/corrupt registry.
@@ -227,8 +231,9 @@ tc::Json listOperators(const std::string& dataDir, bool* unreadable = nullptr);
 // The whole groups map {app-id: group}. Apps absent from it are "ungrouped".
 tc::Json loadGroups(const std::string& dataDir);
 
-// The group of one app ("" when ungrouped).
-std::string groupOf(const std::string& dataDir, const std::string& appId);
+// The group of one app ("" when ungrouped). *unreadable is true only when the
+// roster could not be read and the roster in use has no entry for this app.
+std::string groupOf(const std::string& dataDir, const std::string& appId, bool* unreadable = nullptr);
 
 // Assign (empty group = remove). Persists the roster (config/apps.json).
 bool setGroup(const std::string& dataDir, const std::string& appId,
@@ -340,8 +345,8 @@ std::string mintShare(const std::string& dataDir,
 // Active shares (hash prefix + scope + expiry), pruning expired ones.
 tc::Json listShares(const std::string& dataDir);
 
-// Revoke a share by its hash prefix (from listShares). False if none matched.
-bool revokeShare(const std::string& dataDir, const std::string& hashPrefix);
+// Revoke a share by its hash prefix. False if absent or the registry could not be changed.
+bool revokeShare(const std::string& dataDir, const std::string& hashPrefix, Stored* how = nullptr);
 
 // Registry locking and single-use code checks, in scratch data directories.
 int cmdSelftest(const std::vector<std::string>& args);

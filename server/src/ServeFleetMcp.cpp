@@ -253,8 +253,9 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         if (it == g_approvals.end()) return mcpError("unknown approval id '" + id + "'");
         const Approval& a = it->second;
         // Same visibility as the approvals list: out-of-scope apps look unknown.
-        if (!opSeesApp(op, dataDir.string(), a.app))
-            return mcpError("unknown approval id '" + id + "'");
+        bool unreadable = false;
+        if (!opSeesApp(op, dataDir.string(), a.app, &unreadable))
+            return mcpError(unreadable ? "the app registry cannot be read" : "unknown approval id '" + id + "'");
         if (a.status == "approved" && !a.result.is_null()) return a.result;
         if (a.status == "denied") return mcpError("denied by " + a.decidedBy);
         if (a.status == "expired" && a.decidedBy == "server restart")
@@ -280,8 +281,9 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
     string app = appArg();
     if (!validAppId(app)) return mcpError("missing or invalid 'app' (see list_apps)");
     // Out-of-scope apps 404-equivalent: don't leak that the app exists.
-    if (!opSeesApp(op, dataDir.string(), app))
-        return mcpError("unknown app '" + app + "' (see list_apps)");
+    bool unreadable = false;
+    if (!opSeesApp(op, dataDir.string(), app, &unreadable))
+        return mcpError(unreadable ? "the app registry cannot be read" : "unknown app '" + app + "' (see list_apps)");
     // Said before any approval is queued; command() refuses it regardless.
     if (string g = toolCommandGroup(name); !g.empty() && !groupAllowed(g))
         return mcpError(commandRefusal(g));

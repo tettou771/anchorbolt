@@ -138,10 +138,13 @@ Json loadTenant(const fs::path& dataDir) {
 }
 
 // A missing operator sees apps only while the server is in open mode.
+// *unreadable: not seen because the app's group could not be read.
 bool opSeesApp(const optional<token::Operator>& op, const string& dataDir,
-               const string& appId) {
+               const string& appId, bool* unreadable) {
+    if (unreadable) *unreadable = false;
     if (!op) return !token::operatorsEnabled(dataDir);
-    return token::inScope(*op, appId, token::groupOf(dataDir, appId));
+    if (token::inScope(*op, appId, "")) return true;
+    return token::inScope(*op, appId, token::groupOf(dataDir, appId, unreadable));
 }
 
 } // namespace serveimpl

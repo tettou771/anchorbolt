@@ -752,7 +752,7 @@ Json loadTenant(const fs::path& dataDir);
 Json dashboardCommandReply(const Json& r);
 void serveMessageSummary(const fs::path& dataDir, const string& id, const msglimit::Summary& sum);
 bool opSeesApp(const optional<token::Operator>& op, const string& dataDir,
-               const string& appId);
+               const string& appId, bool* unreadable = nullptr);
 string fmtTimePoint(chrono::system_clock::time_point t, const char* fmt);
 string dumpSafeS(const Json& j);
 Json mcpError(const string& msg);

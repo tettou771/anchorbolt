@@ -72,8 +72,9 @@ void challenge(const httplib::Request& req, httplib::Response& res, bool tokenPr
 
 // Who is behind this access token: the operator as they are now, the role
 // capped at what the grant allows, `via` set to the client's name. nullopt =
-// invalid, expired or revoked (also while state/oauth.json cannot be read);
-// with *unreadable, operators.json could not be read (a server error).
+// invalid, expired or revoked. With *unreadable, operators.json or
+// state/oauth.json could not be read (a server error). A missing file is
+// not unreadable: there is no owner or grant.
 std::optional<token::Operator> verifyAccess(const std::string& dataDir, const std::string& tok,
                                             bool* unreadable = nullptr);
 
