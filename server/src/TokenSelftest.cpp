@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <condition_variable>
 #include <ctime>
 #include <fstream>
@@ -71,6 +72,20 @@ struct FailWrite {
     ~FailWrite() { fileutil::detail::tempNameForTest = {}; }
 };
 
+struct DirectorySync {
+    int error = EIO, calls = 0;
+    function<bool(const fs::path&)> previous = std::move(fileutil::detail::directorySyncForTest);
+    explicit DirectorySync(const fs::path& directory = {}) {
+        fileutil::detail::directorySyncForTest = [this, directory](const fs::path& p) {
+            if (!directory.empty() && p != directory) return true;
+            ++calls;
+            errno = error;
+            return error == 0;
+        };
+    }
+    ~DirectorySync() { fileutil::detail::directorySyncForTest = std::move(previous); }
+};
+
 struct RosterClock {
     chrono::steady_clock::time_point now{};
     RosterClock() { token::setRosterClockForTest([this] { return now; }); }
@@ -96,10 +111,31 @@ struct SaveSpy {
 
 // Exercise the mounted route without a listener or a socket.
 struct CodeRoute : httplib::Server {
-    explicit CodeRoute(const fs::path& dataDir) {
+    httpauth::CookieNames oldNames = serveimpl::g_cookieNames;
+    bool oldPublic = serveimpl::g_publicUrlSet;
+    explicit CodeRoute(const fs::path& dataDir, bool secure = false) {
+        serveimpl::g_cookieNames = httpauth::cookieNamesFor(secure ? "https://localhost" : "");
+        serveimpl::g_publicUrlSet = secure;
         httpauth::RouteRecorder routes(*this);
         serveimpl::ServeOptions opt;
+        if (secure) opt.publicUrl = "https://localhost";
         serveimpl::mountRoutes(*this, routes, opt, dataDir);
+    }
+    ~CodeRoute() {
+        serveimpl::g_cookieNames = oldNames;
+        serveimpl::g_publicUrlSet = oldPublic;
+    }
+    string request(const string& path, const string& cookie = "", const string& body = "{}",
+                   const string& type = "application/json", const string& method = "POST") {
+        string request = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n"
+                         "Cookie: " + cookie + "\r\nContent-Type: " + type + "\r\nContent-Length: " + to_string(body.size()) +
+                         "\r\nConnection: close\r\n\r\n" + body;
+        httplib::detail::BufferStream stream;
+        stream.write(request.data(), request.size());
+        bool closed = false;
+        if (!process_request(stream, "127.0.0.1", 12345, "127.0.0.1", 80, true, closed, {}))
+            throw runtime_error("registry route request");
+        return stream.get_buffer().substr(request.size());
     }
     string login(const string& code) {
         string body = Json({{"code", code}}).dump();
@@ -203,11 +239,562 @@ int cmdSelftest(const vector<string>& args) {
     };
     const OidcSession origin{"https://issuer.example", "alice-sub", 123};
     try {
+        auto statusIs = [](const string& reply, int status) {
+            return reply.rfind("HTTP/1.1 " + to_string(status) + " ", 0) == 0;
+        };
+        auto noCookie = [](const string& reply) { return reply.find("Set-Cookie:") == string::npos; };
+        for (const string kind : {"logout", "share", "agent", "operator", "oauth", "disconnect"}) {
+            for (const string fault : {"lock", "write", "unreadable", "read-only", "directory sync"}) {
+#ifdef _WIN32
+                if (fault == "read-only" || fault == "directory sync") {
+                    ++skips;
+                    cout << "SKIP " << kind << " " << fault << " (POSIX only)" << endl;
+                    continue;
+                }
+#else
+                if (fault == "read-only" && ::geteuid() == 0) {
+                    ++skips;
+                    cout << "SKIP " << kind << " read-only (root ignores permissions)" << endl;
+                    continue;
+                }
+#endif
+                TempDir dir;
+                string d = dir.data();
+                mintOperator(d, "admin", "admin", {});
+                mintOperator(d, "target", "viewer", {});
+                string admin = mintSession(d, "admin"), session = mintSession(d, "target");
+                string share = mintShare(d, {}, 600), agent = mintAgent(d, "app");
+                auto owner = operatorNamed(d, "target");
+                string access = "oa-" + secret::mint(), grant = secret::mint();
+                int64_t now = (int64_t)time(nullptr);
+                Json g = {{"operator", "target"}, {"operatorId", owner->id}, {"client", "client"},
+                          {"clientName", "test"}, {"access", "read"}, {"created", now}, {"lastUsed", now},
+                          {"accessTokens", {{sha::sha256Hex(access), {{"expires", now + 600}}}}},
+                          {"refreshTokens", {{"test", {{"expires", now + 600}}}}}};
+                dir.write("oauth", Json({{"clients", {{"client", {{"created", now}}}}},
+                                         {"grants", {{grant, g}}}}).dump());
+                CodeRoute route(dir.path);
+                string path = kind == "logout" ? "/api/logout" : kind == "oauth" ? "/oauth/revoke" :
+                              kind == "disconnect" ? "/api/ai-clients/revoke" : "/api/admin/" + kind + "/revoke";
+                string cookie = "abtoken=" + (kind == "logout" ? session : admin);
+                if (kind == "logout") cookie += "; abshare=" + share;
+                string body = kind == "logout" ? "" : kind == "oauth" ? "token=" + access :
+                              Json({{kind == "operator" ? "name" : "id", kind == "operator" ? "target" :
+                                    kind == "agent" ? "app" : kind == "share" ? sha::sha256Hex(share).substr(0, 12) : grant}}).dump();
+                string file = kind == "logout" ? "sessions" : kind == "share" ? "shares" :
+                              kind == "agent" ? "apps" : kind == "operator" ? "operators" : "oauth";
+                fs::path lockFile = kind == "oauth" || kind == "disconnect" ? dir.path / "state" / "oauth.lock" :
+                                    dir.path / (file + ".lock");
+                auto revoke = [&] { return route.request(path, cookie, body,
+                    kind == "oauth" ? "application/x-www-form-urlencoded" : "application/json"); };
+                auto works = [&] {
+                    if (kind == "logout" || kind == "operator")
+                        return statusIs(route.request("/api/me", "abtoken=" + session, "", "application/json", "GET"), 200);
+                    if (kind == "share")
+                        return statusIs(route.request("/api/me", "abshare=" + share, "", "application/json", "GET"), 200);
+                    if (kind == "agent") return verify(d, "app", agent);
+                    return oauth::verifyAccess(d, access).has_value();
+                };
+                {
+                    RegistryLock::Gate gate;
+                    RegistryLock ready(gate, lockFile);
+                    check(kind + " lock file exists before fault", ready.state() == Stored::Ok);
+                }
+                string label = kind + " " + fault;
+                check(label + " starts live", works());
+                string reply;
+                if (fault == "lock") {
+                    RegistryLock::Gate gate;
+                    RegistryLock held(gate, lockFile);
+                    check(label + " held with independent gate", held.state() == Stored::Ok);
+                    reply = revoke();
+                    check(label + " remains live", works());
+                } else if (fault == "write") {
+                    FailWrite fail(kind == "operator" ? 2 : 1);
+                    reply = revoke();
+                    if (kind == "agent") check("agent write failure keeps the registry reason", !lastRegistrySyncFailed() &&
+                        lastRegistryProblem() == "the app registry cannot be written" &&
+                        reply.find("the app registry cannot be written") != string::npos && reply.find(dir.path.string()) == string::npos);
+                    check(label + " registry unchanged", kind == "operator" ? operatorNamed(d, "target").has_value() : works());
+                } else if (fault == "unreadable") {
+                    fs::path saved = dir.file(file).string() + ".saved";
+                    fs::rename(dir.file(file), saved);
+                    fs::create_directory(dir.file(file));
+                    reply = revoke();
+                    check(label + " does not replace unreadable file", fs::is_directory(dir.file(file)));
+                    fs::remove(dir.file(file));
+                    fs::rename(saved, dir.file(file));
+                    check(label + " remains live after restoring file", works());
+#ifndef _WIN32
+                } else if (fault == "read-only") {
+                    ReadOnlyDir readOnly(dir.file(file).parent_path());
+                    reply = revoke();
+                    check(label + " registry unchanged", kind == "operator" ? operatorNamed(d, "target").has_value() : works());
+                } else if (fault == "directory sync") {
+                    DirectorySync sync(dir.file(file).parent_path());
+                    CaptureError log;
+                    reply = revoke();
+                    string reason = kind == "logout" ? "signed out, but the disk did not confirm it: try again" :
+                                    kind == "oauth" || kind == "disconnect"
+                                        ? "the connection was ended but the disk did not confirm it, try again"
+                                        : "the change was made but the disk did not confirm it, try again";
+                    check(label + " reports visible change without confirmation", statusIs(reply, kind == "oauth" ? 503 : 500) &&
+                          reply.find(reason) != string::npos && noCookie(reply) && !works());
+                    if (kind == "oauth") check(label + " describes the error", jsafe::str(jsafe::parse(
+                        reply.substr(reply.find("\r\n\r\n") + 4)), "error_description") == reason);
+                    string again = revoke();
+                    check(label + " absent entry cannot bypass sync", statusIs(again, kind == "oauth" ? 503 : 500) && noCookie(again));
+                    check(label + " logs filename once", log.text.str().find(dir.file(file).string()) != string::npos &&
+                          log.text.str().find(dir.file(file).string()) == log.text.str().rfind(dir.file(file).string()));
+#endif
+                }
+                check(label + " failure leaves cookies", statusIs(reply, fault == "lock" || kind == "oauth" ? 503 : 500) && noCookie(reply));
+                if (kind == "oauth") check(label + " retry header", reply.find("Retry-After: 5") != string::npos);
+                if (kind == "logout" || kind == "oauth" || kind == "disconnect")
+                    check(label + " response has no path", reply.find(dir.path.string()) == string::npos);
+                string retried = revoke();
+                check(label + " retry has usual result", statusIs(retried,
+                    fault == "directory sync" && kind != "logout" && kind != "oauth" ? 404 : 200));
+                if (kind == "logout") check(label + " retry clears both cookies",
+                    retried.find("Set-Cookie: abtoken=;") != string::npos && retried.find("Set-Cookie: abshare=;") != string::npos);
+                check(label + " retry ends access", !works());
+#ifndef _WIN32
+                if (kind == "oauth" && fault == "directory sync") {
+                    dir.write("oauth", Json({{"clients", {{"client", {{"created", now}}}}},
+                                             {"grants", {{grant, g}}}}).dump());
+                    CaptureError message;
+                    DirectorySync sync;
+                    check("OAuth command reports unconfirmed connection end", oauth::cmdOauth(d, {"revoke", grant}) == 1 &&
+                          message.text.str().find("the connection was ended but the disk did not confirm it, try again") != string::npos &&
+                          message.text.str().find("cannot write") == string::npos);
+                    RegistryLock::Gate gate;
+                    RegistryLock held(gate, lockFile);
+                    check("OAuth update clears the previous sync failure before taking its lock", held.state() == Stored::Ok &&
+                          oauth::revokeGrant(d, grant, "test") == Stored::Busy && !lastRegistrySyncFailed());
+                }
+#endif
+            }
+        }
+        {
+            TempDir dir;
+            string d = dir.data();
+            mintOperator(d, "alice", "viewer", {});
+            mintOperator(d, "bob", "viewer", {});
+            auto owner = operatorNamed(d, "alice"), other = operatorNamed(d, "bob");
+            int64_t now = (int64_t)time(nullptr);
+            Json grant = {{"operator", "alice"}, {"operatorId", owner->id}, {"client", "client"},
+                          {"created", now}, {"lastUsed", now}, {"accessTokens", Json::object()},
+                          {"refreshTokens", {{"test", {{"expires", now + 600}}}}}};
+            dir.write("oauth", Json({{"clients", {{"client", {{"created", now}}}}},
+                                     {"grants", {{"grant", grant}}}}).dump());
+            string before = dir.raw("oauth");
+            check("another operator's grant is not found", oauth::revokeGrant(d, "grant", "bob", &*other) == Stored::NotFound &&
+                  dir.raw("oauth") == before);
+#ifndef _WIN32
+            string session = mintSession(d, "alice");
+            DirectorySync sync(dir.path / "state");
+            Stored how;
+            check("session removal leaves an OAuth directory flush owed", !revokeSession(d, session, &how) &&
+                  how == Stored::Failed && lastRegistrySyncFailed() && registryDirectorySyncOwed(dir.file("oauth")));
+            check("another operator's grant stays not found when the owed flush fails",
+                  oauth::revokeGrant(d, "grant", "bob", &*other) == Stored::NotFound && sync.calls == 2 &&
+                  lastRegistrySyncFailed() && dir.raw("oauth") == before);
+            CodeRoute route(dir.path);
+            string reply = route.request("/api/ai-clients/revoke", "abtoken=" + mintSession(d, "bob"), "{\"id\":\"grant\"}");
+            check("another operator's grant does not report an ended connection", statusIs(reply, 404) &&
+                  reply.find("the connection was ended") == string::npos && sync.calls == 3 && dir.raw("oauth") == before);
+            sync.error = 0;
+            check("another operator's grant stays unchanged after the owed flush succeeds",
+                  oauth::revokeGrant(d, "grant", "bob", &*other) == Stored::NotFound &&
+                  !registryDirectorySyncOwed(dir.file("oauth")) && dir.raw("oauth") == before);
+#else
+            ++skips;
+            cout << "SKIP another operator's grant with an owed directory flush (POSIX only)" << endl;
+#endif
+        }
+        {
+            TempDir dir;
+            string admin = mintOperator(dir.data(), "admin", "admin", {});
+            mintShare(dir.data(), {}, 600);
+            CodeRoute route(dir.path);
+            auto list = [&] { return route.request("/api/admin/shares", "abtoken=" + admin, "", "application/json", "GET"); };
+            {
+                RegistryLock::Gate gate;
+                RegistryLock held(gate, dir.path / "shares.lock");
+                string reply = list();
+                check("share list reports a held lock", held.state() == Stored::Ok && statusIs(reply, 503) &&
+                      reply.find("the share registry is busy, try again") != string::npos);
+            }
+            fs::rename(dir.file("shares"), dir.path / "shares.saved");
+            fs::create_directory(dir.file("shares"));
+            string reply = list();
+            check("share list reports an unreadable registry", statusIs(reply, 500) &&
+                  reply.find("the share registry cannot be read") != string::npos);
+            fs::remove(dir.file("shares"));
+            fs::rename(dir.path / "shares.saved", dir.file("shares"));
+            check("share list recovers", statusIs(list(), 200));
+        }
+        for (const string fault : {"busy", "unreadable", "write", "directory sync"}) {
+            TempDir dir;
+            string d = dir.data(), admin = mintOperator(d, "admin", "admin", {});
+            mintOperator(d, "target", "viewer", {});
+            mintSession(d, "target");
+            CodeRoute route(dir.path);
+            auto revoke = [&] { return route.request("/api/admin/operator/revoke", "abtoken=" + admin,
+                                                      R"({"name":"target"})"); };
+            string reply;
+            if (fault == "busy") {
+                RegistryLock::Gate gate;
+                RegistryLock held(gate, dir.path / "sessions.lock");
+                check("operator sessions lock held", held.state() == Stored::Ok);
+                reply = revoke();
+            } else if (fault == "unreadable") {
+                dir.write("sessions", "not json");
+                reply = revoke();
+            } else if (fault == "write") {
+                FailWrite fail(1);
+                reply = revoke();
+            } else {
+                DirectorySync sync(dir.path / "state");
+                reply = revoke();
+            }
+            check("operator removal with " + fault + " sessions", statusIs(reply, fault == "busy" ? 503 : 200) &&
+                  operatorNamed(d, "target").has_value() == (fault == "busy"));
+        }
+#ifndef _WIN32
+        {
+            TempDir dir;
+            string d = dir.data(), old = mintOperator(d, "alice", "admin", {});
+            string agent = mintAgent(d, "app"), session = mintSession(d, "alice");
+            mintLoginCodeUnchecked(d, "alice", 600);
+            DirectorySync sync(dir.path / "config");
+            Stored how;
+            string next = mintAgent(d, "app");
+            check("agent replacement returns the visible token after failed sync", !next.empty() &&
+                  verify(d, "app", next) && !verify(d, "app", agent));
+            next = mintOperator(d, "alice", "admin", {}, &how);
+            check("operator replacement returns the visible token after failed sync", !next.empty() && how == Stored::Ok &&
+                  verifyOperator(d, next).has_value() && !verifyOperator(d, old) && !verifyOperator(d, session) && noCredentials(dir, "alice"));
+            old = next;
+            next = renewOperator(d, "alice", &how);
+            check("operator renewal returns the visible token after failed sync", !next.empty() && how == Stored::Ok &&
+                  verifyOperator(d, next).has_value() && !verifyOperator(d, old));
+            Json ops = dir.read("operators");
+            ops["alice"].erase("id");
+            dir.write("operators", ops.dump());
+            string id;
+            check("operator id addition survives failed sync", ensureOperatorId(d, "alice", id) == Stored::Ok &&
+                  !id.empty() && dir.read("operators")["alice"]["id"] == id);
+        }
+        for (const string kind : {"scope", "unbind"}) {
+            TempDir dir;
+            mintOperator(dir.data(), "alice", "admin", {});
+            bindOperatorOidc(dir.data(), "alice", origin.iss, origin.sub);
+            auto change = [&] { return kind == "scope" ? setOperatorScope(dir.data(), "alice", {"app:test"})
+                                                       : unbindOperatorOidc(dir.data(), "alice"); };
+            DirectorySync sync(dir.path / "config");
+            check(kind + " reports a visible change with failed sync", change() == Stored::Failed);
+            string before = dir.raw("operators");
+            check(kind + " unchanged retry still confirms sync", change() == Stored::Failed &&
+                  dir.raw("operators") == before && lastRegistrySyncFailed());
+            sync.error = 0;
+            check(kind + " unchanged retry succeeds after sync", change() == Stored::Ok &&
+                  !registryDirectorySyncOwed(dir.file("operators")));
+        }
+        for (int failAt : {2, 3}) {
+            TempDir dir;
+            string d = dir.data();
+            mintOperator(d, "alice", "admin", {});
+            mintSession(d, "alice");
+            mintSession(d, "alice");
+            if (failAt == 3) mintLoginCodeUnchecked(d, "alice", 600);
+            CaptureError message;
+            DirectorySync sync(dir.path / "state");
+            FailWrite fail(failAt);
+            check("command counts visible removals before a later failed write " + to_string(failAt),
+                  cmdToken({"operator", "revoke", "alice", "--data", d}) == 1 &&
+                  message.text.str().find(string("2 sessions and ") + (failAt == 3 ? "1 login code" : "0 login codes") +
+                      " of 'alice' had already been ended") != string::npos &&
+                  message.text.str().find("nothing was changed") == string::npos);
+        }
+        {
+            TempDir dir;
+            string d = dir.data(), admin = mintOperator(d, "admin", "admin", {});
+            mintAgent(d, "sync-test");
+            {
+                lock_guard<mutex> lock(serveimpl::g_appsMutex);
+                serveimpl::g_apps["sync-test"].lastSeenUnix = (int64_t)time(nullptr);
+            }
+            serveimpl::flushAppRegistry(dir.path);
+            CodeRoute route(dir.path);
+            DirectorySync sync(dir.path / "config");
+            string reply = route.request("/api/admin/agent/revoke", "abtoken=" + admin, R"({"id":"sync-test"})");
+            {
+                lock_guard<mutex> lock(serveimpl::g_appsMutex);
+                check("agent removal finishes memory cleanup before reporting failed sync", statusIs(reply, 500) &&
+                      serveimpl::g_apps.count("sync-test") == 0);
+                serveimpl::g_apps.erase("sync-test");
+            }
+            ifstream in(serveimpl::appsRegistryPath(dir.path));
+            Json apps = jsafe::parse(in);
+            check("agent removal persists cleanup after failed sync", apps.is_object() && !apps.contains("sync-test"));
+            sync.error = 0;
+            check("agent removal retry is already gone", statusIs(route.request("/api/admin/agent/revoke",
+                  "abtoken=" + admin, R"({"id":"sync-test"})"), 404));
+        }
+        {
+            TempDir dir;
+            string d = dir.data();
+            mintOperator(d, "alice", "admin", {});
+            string session = mintSession(d, "alice"), code = mintLoginCodeUnchecked(d, "alice", 600);
+            string before = dir.raw("operators");
+            DirectorySync sync(dir.path / "state");
+            Stored how;
+            check("replacement refuses unconfirmed session removal before changing the operator",
+                  mintOperator(d, "alice", "admin", {}, &how).empty() && how == Stored::Failed &&
+                  dir.raw("operators") == before && !verifyOperator(d, session));
+            check("replacement refuses unconfirmed code removal before changing the operator",
+                  mintOperator(d, "alice", "admin", {}, &how).empty() && how == Stored::Failed &&
+                  dir.raw("operators") == before && !codeMayBeLive(d, code));
+            sync.error = 0;
+            check("replacement retries the owed credential flush", !mintOperator(d, "alice", "admin", {}, &how).empty() && how == Stored::Ok);
+        }
+        {
+            TempDir dir;
+            string code = mintPairCode(dir.data(), "app", 600);
+            DirectorySync sync;
+            Stored how;
+            auto result = redeemCode(dir.data(), code, &how);
+            check("pairing code use survives failed directory sync", result && result->first == "pair" &&
+                  result->second == "app" && how == Stored::Ok && !codeMayBeLive(dir.data(), code));
+            check("used pairing code needs no owed flush", !redeemCode(dir.data(), code, &how) &&
+                  how == Stored::NotFound && sync.calls == 1);
+        }
+        for (bool alreadyOwed : {false, true}) {
+            TempDir dir;
+            CaptureError log;
+            DirectorySync sync;
+            if (alreadyOwed) mintShare(dir.data(), {}, 600);
+            auto before = registryDirectorySyncOwed(dir.file("apps"));
+            fileutil::detail::directorySyncForTest = [&](const fs::path&) {
+                DirectorySync failed;
+                check("nested rename succeeds with a failed flush", !mintShare(dir.data(), {}, 600).empty());
+                check("nested flush records a newer generation", registryDirectorySyncOwed(dir.file("apps")) > before &&
+                      lastRegistrySyncFailed());
+                return true;
+            };
+            check("earlier successful flush leaves newer failure owed", !mintAgent(dir.data(), "app").empty() &&
+                  registryDirectorySyncOwed(dir.file("shares")) > before);
+            {
+                DirectorySync retry;
+                retry.error = 0;
+                Stored how;
+                check("later flush clears the owed generation and failure flag", !revokeShare(dir.data(), "absent", &how) &&
+                      how == Stored::NotFound && !registryDirectorySyncOwed(dir.file("shares")) && !lastRegistrySyncFailed());
+            }
+        }
+        for (int error : {EINVAL, ENOTSUP, EOPNOTSUPP}) {
+            TempDir dir;
+            mintOperator(dir.data(), "alice", "admin", {});
+            string session = mintSession(dir.data(), "alice");
+            CodeRoute route(dir.path);
+            DirectorySync sync;
+            sync.error = error;
+            Stored how;
+            check("unsupported directory sync ends session", revokeSession(dir.data(), session, &how) && how == Stored::Ok &&
+                  !registryDirectorySyncOwed(dir.file("sessions")));
+            check("unsupported directory sync registers client", statusIs(route.request("/oauth/register", "",
+                  R"({"client_name":"test","redirect_uris":["http://localhost/callback"]})"), 201) &&
+                  !registryDirectorySyncOwed(dir.file("oauth")));
+            sync.error = EIO;
+            check("real directory failure is owed", !mintShare(dir.data(), {}, 600).empty() && registryDirectorySyncOwed(dir.file("shares")));
+            sync.error = error;
+            check("unsupported retry owes nothing", !revokeShare(dir.data(), "absent", &how) && how == Stored::NotFound &&
+                  !registryDirectorySyncOwed(dir.file("shares")));
+        }
+        {
+            TempDir dir;
+            string d = dir.data();
+            mintOperator(d, "alice", "admin", {});
+            string code = mintLoginCodeUnchecked(d, "alice", 600);
+            int previousFailures = serveimpl::g_codeFails;
+            auto previousWindow = serveimpl::g_codeWindowStart;
+            CodeRoute route(dir.path);
+            DirectorySync sync;
+            string first = route.login(code), again = route.login(code);
+            check("login code use survives failed directory sync", statusIs(first, 200) && !noCookie(first) &&
+                  statusIs(again, 401) && noCookie(again) && !codeMayBeLive(d, code) && sync.calls == 1);
+            sync.error = 0;
+            check("consumed code retry is unauthorized", statusIs(route.login(code), 401) && !dir.read("codes").contains(code));
+            serveimpl::g_codeFails = previousFailures;
+            serveimpl::g_codeWindowStart = previousWindow;
+        }
+#else
+        skips += 14;
+        cout << "SKIP directory sync failures, unsupported sync and consumed code retries (POSIX only)" << endl;
+#endif
+        {
+            TempDir dir;
+            string d = dir.data();
+            mintOperator(d, "alice", "admin", {});
+            string session = mintSession(d, "alice");
+            CodeRoute route(dir.path);
+            auto body = [](const string& reply) { return jsafe::parse(reply.substr(reply.find("\r\n\r\n") + 4)); };
+            DirectorySync sync;
+            string registered = route.request("/oauth/register", "",
+                R"({"client_name":"test","redirect_uris":["http://localhost/callback"]})");
+            string client = jsafe::str(body(registered), "client_id");
+            string consent = route.request("/oauth/consent", "abtoken=" + session, Json({
+                {"client_id", client}, {"redirect_uri", "http://localhost/callback"}, {"response_type", "code"},
+                {"code_challenge_method", "S256"}, {"code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
+                {"scope", "fleet:read"}, {"as", "alice"}, {"decision", "allow"}, {"access", "read"}}).dump());
+            string redirect = jsafe::str(body(consent), "redirect"), code;
+            auto at = redirect.find("code=");
+            if (at != string::npos) code = redirect.substr(at + 5, redirect.find('&', at) - at - 5);
+            string form = "grant_type=authorization_code&client_id=" + client + "&redirect_uri=http://localhost/callback&code=" + code +
+                          "&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+            auto exchange = [&](const string& data) { return route.request("/oauth/token", "", data, "application/x-www-form-urlencoded"); };
+            string first = exchange(form), refresh = jsafe::str(body(first), "refresh_token");
+            string next = exchange("grant_type=refresh_token&client_id=" + client + "&refresh_token=" + refresh);
+            check("code and refresh exchanges survive current and owed flush failure", statusIs(registered, 201) &&
+                  statusIs(consent, 200) && statusIs(first, 200) && statusIs(next, 200) &&
+                  !refresh.empty() && !jsafe::str(body(next), "access_token").empty());
+#ifndef _WIN32
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                string reply = exchange(form);
+                check("used OAuth code must confirm connection end", statusIs(reply, 500) &&
+                      jsafe::str(body(reply), "error_description") ==
+                          "the connection was ended but the disk did not confirm it, try again" &&
+                      reply.find(dir.path.string()) == string::npos);
+            }
+#endif
+            sync.error = 0;
+            check("used OAuth code retry is invalid grant", statusIs(exchange(form), 400));
+            RegistryLock::Gate gate;
+            RegistryLock held(gate, dir.path / "state" / "oauth.lock");
+            check("unknown OAuth revoke needs no lock when nothing owed", held.state() == Stored::Ok &&
+                  statusIs(route.request("/oauth/revoke", "", "token=unknown", "application/x-www-form-urlencoded"), 200));
+        }
+        for (bool expired : {false, true}) {
+            TempDir dir;
+            mintOperator(dir.data(), "alice", "admin", {});
+            string session = mintSession(dir.data(), "alice");
+            if (expired) {
+                Json sessions = dir.read("sessions");
+                sessions[sha::sha256Hex(session)]["expires"] = 1;
+                dir.write("sessions", sessions.dump());
+            } else revokeSession(dir.data(), session);
+            CodeRoute route(dir.path, true);
+            string reply = route.request("/api/logout", "__Host-abtoken=" + session, "");
+            check(expired ? "expired logout succeeds and clears cookies" : "already removed logout succeeds and clears cookies",
+                  statusIs(reply, 200) && reply.find("__Host-abtoken=;") != string::npos &&
+                  reply.find("__Host-abshare=;") != string::npos && reply.find("abtoken=;") != string::npos);
+        }
+        for (int failAt : {1, 2}) {
+            TempDir dir;
+            string d = dir.data();
+            mintOperator(d, "alice", "admin", {});
+            string current = mintSession(d, "alice"), plain = mintSession(d, "alice");
+            CodeRoute route(dir.path, true);
+            string cookie = "__Host-abtoken=" + current + "; abtoken=" + plain;
+            {
+                FailWrite fail(failAt);
+                string reply = route.request("/api/logout", cookie, "");
+                check("logout fails if either cookie session save fails " + to_string(failAt), statusIs(reply, 500) && noCookie(reply));
+            }
+            check("logout attempted both cookie sessions " + to_string(failAt),
+                  verifyOperator(d, current).has_value() == (failAt == 1) && verifyOperator(d, plain).has_value() == (failAt == 2));
+            string reply = route.request("/api/logout", cookie, "");
+            check("both cookie sessions retry succeeds " + to_string(failAt), statusIs(reply, 200) && !noCookie(reply) &&
+                  !verifyOperator(d, current) && !verifyOperator(d, plain));
+        }
+#ifndef _WIN32
+        for (int failAt : {1, 2}) {
+            TempDir dir;
+            string d = dir.data();
+            mintOperator(d, "alice", "admin", {});
+            string current = mintSession(d, "alice"), plain = mintSession(d, "alice");
+            CodeRoute route(dir.path, true);
+            string cookie = "__Host-abtoken=" + current + "; abtoken=" + plain;
+            {
+                DirectorySync sync(dir.path / "state");
+                FailWrite fail(failAt);
+                string reply = route.request("/api/logout", cookie, "");
+                check("logout write failure takes precedence over a failed flush " + to_string(failAt),
+                      statusIs(reply, 500) && noCookie(reply) && fail.calls == 2 && sync.calls == 1 &&
+                      reply.find("could not end the session, try again") != string::npos && reply.find("signed out") == string::npos);
+            }
+            check("mixed logout failures leave only the unwritten session " + to_string(failAt),
+                  verifyOperator(d, current).has_value() == (failAt == 1) && verifyOperator(d, plain).has_value() == (failAt == 2));
+            string reply = route.request("/api/logout", cookie, "");
+            check("mixed logout failures retry succeeds " + to_string(failAt), statusIs(reply, 200) && !noCookie(reply) &&
+                  !verifyOperator(d, current) && !verifyOperator(d, plain));
+        }
+#else
+        ++skips;
+        cout << "SKIP two-cookie logout with write and directory sync failures (POSIX only)" << endl;
+#endif
+        {
+            TempDir dir;
+            string d = dir.data(), op = mintOperator(d, "alice", "admin", {}), plain = mintSession(d, "alice");
+            CodeRoute route(dir.path, true);
+            {
+                RegistryLock::Gate gate;
+                RegistryLock held(gate, dir.path / "sessions.lock");
+                string reply = route.request("/api/logout", "abtoken=" + plain, "");
+                check("plain session lock fails logout without cookies", held.state() == Stored::Ok && statusIs(reply, 503) && noCookie(reply));
+            }
+            {
+                CaptureError log;
+                FailWrite fail(2); // store new sign-in, then remove the legacy session
+                string reply = route.request("/api/login", "abtoken=" + plain, Json({{"token", op}}).dump());
+                check("sign-in survives legacy session cleanup failure", statusIs(reply, 200) &&
+                      reply.find("__Host-abtoken=os-") != string::npos && reply.find("Set-Cookie: abtoken=;") == string::npos &&
+                      verifyOperator(d, plain).has_value() && log.text.str().find("old session could not be ended") != string::npos);
+            }
+            check("legacy session cleanup retries", statusIs(route.request("/api/login", "abtoken=" + plain,
+                  Json({{"token", op}}).dump()), 200) && !verifyOperator(d, plain));
+        }
+        for (const string registry : {"operators", "apps", "shares", "oauth", "sessions", "codes"}) {
+            TempDir dir;
+            string d = dir.data();
+            mintOperator(d, "alice", "admin", {});
+            CodeRoute route(dir.path);
+            CaptureError log;
+            DirectorySync sync;
+            int n = 0;
+            auto add = [&] {
+                string id = "new-" + to_string(++n);
+                if (registry == "sessions" || registry == "codes") {
+                    Json entries = dir.read(registry);
+                    entries["expired"] = {{"expires", 1}};
+                    dir.write(registry, entries.dump());
+                    return registry == "sessions" ? !mintSession(d, "alice").empty() : !mintPairCode(d, id, 600).empty();
+                }
+                return registry == "operators" ? !mintOperator(d, id, "viewer", {}).empty() :
+                       registry == "apps" ? !mintAgent(d, id).empty() :
+                       registry == "shares" ? !mintShare(d, {}, 600).empty() :
+                       statusIs(route.request("/oauth/register", "", Json({{"client_name", id},
+                           {"redirect_uris", Json::array({"http://localhost/callback"})}}).dump()), 201);
+            };
+            check(registry + " additions survive current and owed flush failure", add() && add());
+#ifndef _WIN32
+            check(registry + " one flush per save, logged", sync.calls == 2 &&
+                  log.text.str().find(dir.file(registry).string()) != string::npos);
+#else
+            check(registry + " Windows directory sync remains a no-op", sync.calls == 0);
+#endif
+            sync.error = 0;
+            check(registry + " later save clears owed flush", add() && !registryDirectorySyncOwed(dir.file(registry)));
+        }
         {
             constexpr auto durable = Durability::Durable, added = Durability::NotDurable;
             const SaveSpy::Save sessionsAdded{"state/sessions.json", added}, sessionsEnded{"state/sessions.json", durable},
                                 codesAdded{"state/codes.json", added}, codesEnded{"state/codes.json", durable},
-                                operatorsSaved{"config/operators.json", durable};
+                                operatorsSaved{"config/operators.json", Durability::DurableEnd},
+                                operatorsMinted{"config/operators.json", durable},
+                                sessionsRevoked{"state/sessions.json", Durability::DurableEnd},
+                                codesRevoked{"state/codes.json", Durability::DurableEnd};
             struct Case {
                 string name;
                 function<bool(const TempDir&, const string&, const string&, const string&)> run;
@@ -255,37 +842,37 @@ int cmdSelftest(const vector<string>& args) {
                 }, {}, {codesEnded}},
                 {"logout", [](auto& dir, auto&, auto& session, auto&) {
                     return revokeSession(dir.data(), session);
-                }, {sessionsEnded}, {sessionsEnded}},
+                }, {sessionsRevoked}, {sessionsRevoked}},
                 {"end operator sessions", [](auto& dir, auto&, auto&, auto&) {
                     return revokeSessionsOf(dir.data(), "alice") > 0;
-                }, {sessionsEnded}, {sessionsEnded}},
+                }, {sessionsRevoked}, {sessionsRevoked}},
                 {"end operator login codes", [](auto& dir, auto&, auto&, auto&) {
                     return revokeLoginCodesOf(dir.data(), "alice") > 0;
-                }, {codesEnded}, {codesEnded}},
+                }, {codesRevoked}, {codesRevoked}},
                 {"operator replaced", [](auto& dir, auto&, auto&, auto&) {
                     return !mintOperator(dir.data(), "alice", "admin", {}).empty();
-                }, {sessionsEnded, codesEnded, operatorsSaved}, {sessionsEnded, codesEnded, operatorsSaved}},
+                }, {sessionsRevoked, codesRevoked, operatorsMinted}, {sessionsRevoked, codesRevoked, operatorsMinted}},
                 {"operator replaced keeping own session", [](auto& dir, auto&, auto& session, auto&) {
                     string next;
                     return !mintOperator(dir.data(), "alice", "admin", {}, nullptr, session, &next).empty() &&
                            !next.empty() && !verifyOperator(dir.data(), session) && verifyOperator(dir.data(), next).has_value();
-                }, {sessionsEnded, codesEnded, sessionsAdded, operatorsSaved},
-                   {sessionsEnded, codesEnded, sessionsAdded, operatorsSaved}},
+                }, {sessionsRevoked, codesRevoked, sessionsAdded, operatorsMinted},
+                   {sessionsRevoked, codesRevoked, sessionsAdded, operatorsMinted}},
                 {"operator renewed", [](auto& dir, auto&, auto&, auto&) {
                     return !renewOperator(dir.data(), "alice").empty();
-                }, {operatorsSaved}, {operatorsSaved}},
+                }, {operatorsMinted}, {operatorsMinted}},
                 {"operator revoked", [](auto& dir, auto&, auto&, auto&) {
                     return revokeOperator(dir.data(), "alice") == Stored::Ok;
-                }, {sessionsEnded, codesEnded, operatorsSaved}, {sessionsEnded, codesEnded, operatorsSaved}},
+                }, {sessionsRevoked, codesRevoked, operatorsSaved}, {sessionsRevoked, codesRevoked, operatorsSaved}},
                 {"operator first bound", [&](auto& dir, auto&, auto&, auto&) {
                     return bindOperatorOidc(dir.data(), "bob", origin.iss, "bob-sub") == Stored::Ok;
                 }, {operatorsSaved}, {operatorsSaved}},
                 {"operator binding replaced", [&](auto& dir, auto&, auto&, auto&) {
                     return bindOperatorOidc(dir.data(), "alice", origin.iss, "replacement", true) == Stored::Ok;
-                }, {sessionsEnded, codesEnded, operatorsSaved}, {sessionsEnded, codesEnded, operatorsSaved}},
+                }, {sessionsRevoked, codesRevoked, operatorsSaved}, {sessionsRevoked, codesRevoked, operatorsSaved}},
                 {"operator unbound", [](auto& dir, auto&, auto&, auto&) {
                     return unbindOperatorOidc(dir.data(), "alice") == Stored::Ok;
-                }, {sessionsEnded, codesEnded, operatorsSaved}, {sessionsEnded, codesEnded, operatorsSaved}},
+                }, {sessionsRevoked, codesRevoked, operatorsSaved}, {sessionsRevoked, codesRevoked, operatorsSaved}},
                 {"expired session lookup", [](auto& dir, auto&, auto&, auto&) {
                     return !verifyOperator(dir.data(), "os-expired");
                 }, {}, {sessionsEnded}},
@@ -337,7 +924,7 @@ int cmdSelftest(const vector<string>& args) {
                     for (size_t i = 0; i < spy.saves.size(); ++i) {
                         const auto& [path, durability] = spy.saves[i];
                         if (path != "state/sessions.json" && path != "state/codes.json") {
-                            check("other registry save is durable: " + label, durability == durable);
+                            check("other registry save is durable: " + label, durability != added);
                             continue;
                         }
                         Json& before = path == "state/sessions.json" ? sessions : codes;
@@ -359,7 +946,7 @@ int cmdSelftest(const vector<string>& args) {
                 bool denied = false;
                 string op = mintOperator(dir.data(), "first", "admin", {}, nullptr, "", &session, &denied);
                 check("save order: open-mode operator with own session", !op.empty() && !session.empty() && !denied &&
-                      spy.saves == vector<SaveSpy::Save>{sessionsAdded, operatorsSaved});
+                      spy.saves == vector<SaveSpy::Save>{sessionsAdded, {"config/operators.json", durable}});
             }
             {
                 TempDir dir;
@@ -369,7 +956,7 @@ int cmdSelftest(const vector<string>& args) {
                 bool ok = !op.empty() && !agent.empty() && !share.empty() &&
                           setGroup(dir.data(), "app", "wall") && revokeAgent(dir.data(), "app") &&
                           revokeShare(dir.data(), sha::sha256Hex(share));
-                for (const auto& save : spy.saves) ok = ok && save.second == durable;
+                for (const auto& save : spy.saves) ok = ok && save.second != added;
                 check("other registries only save durably", ok && spy.saves.size() == 6);
             }
         }
@@ -391,7 +978,7 @@ int cmdSelftest(const vector<string>& args) {
                 check("another sign-in after replacement", !mintSession(d, "bob").empty());
                 for (size_t i = 0; i < spy.saves.size(); ++i) {
                     if (spy.saves[i].first != "state/sessions.json") continue;
-                    if (spy.saves[i].second == Durability::Durable) possible.clear();
+                    if (spy.saves[i].second != Durability::NotDurable) possible.clear();
                     possible.push_back(spy.bytes[i]);
                 }
             }
@@ -437,7 +1024,7 @@ int cmdSelftest(const vector<string>& args) {
                     if (!endLast) check("two additions after durable end", add() && add());
                     for (size_t i = 0; i < spy.saves.size(); ++i) {
                         if (spy.saves[i].first != "state/" + file + ".json") continue;
-                        if (spy.saves[i].second == Durability::Durable) possible.clear();
+                        if (spy.saves[i].second != Durability::NotDurable) possible.clear();
                         possible.push_back(spy.bytes[i]);
                     }
                 }

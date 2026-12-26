@@ -28,6 +28,7 @@ namespace fileutil {
 namespace detail {
 // Test-only override for deterministic temp-name collisions, on this thread.
 inline thread_local std::function<std::uint32_t()> tempNameForTest;
+inline thread_local std::function<bool(const std::filesystem::path&)> directorySyncForTest;
 }
 
 // Rename a finished temp file over the target. On Windows a file that someone
@@ -198,10 +199,13 @@ inline bool syncPath(const std::filesystem::path& p, bool dir = false) {
     (void)p; (void)dir;
     return true;
 #else
+    if (dir && detail::directorySyncForTest) return detail::directorySyncForTest(p);
     int fd = ::open(p.c_str(), dir ? (O_RDONLY | O_DIRECTORY) : O_RDONLY);
     if (fd < 0) return false;
     bool ok = ::fsync(fd) == 0;
-    if (::close(fd) != 0) ok = false;
+    int error = errno;
+    if (::close(fd) != 0 && ok) return false;
+    if (!ok) errno = error;
     return ok;
 #endif
 }
@@ -214,10 +218,11 @@ bool writeDurable(const std::filesystem::path& target, const std::string& data);
 // rename), owner-only from creation on: POSIX mode 0600 (writeAtomic),
 // Windows a protected DACL that grants only the owner (the Windows equivalent
 // of 0600; nothing is inherited from the directory). Creates the parent
-// directory. After a power loss the new file is still there (the directory is
-// flushed too, on POSIX). dirOwner as for writeAtomic. Defined in FileUtil.cpp (it needs <windows.h>).
+// directory. Flushes contents and attempts the directory flush on POSIX;
+// directorySynced reports the latter without changing the file-write result.
+// dirOwner as for writeAtomic. Defined in FileUtil.cpp (it needs <windows.h>).
 bool writeOwnerOnly(const std::filesystem::path& target, const std::string& data,
-                    bool dirOwner = false);
+                    bool dirOwner = false, bool* directorySynced = nullptr);
 
 // Like writeOwnerOnly, but only when target does not exist yet, decided by
 // the filesystem in one step: of several processes that create the same file

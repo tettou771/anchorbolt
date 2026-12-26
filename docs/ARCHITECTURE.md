@@ -622,6 +622,14 @@ anchorbolt-data/
   A new sign-in or code is not flushed to disk before the answer; a save that
   removes one is. A `sessions.json` or `codes.json` that holds no JSON object
   when serve starts is moved aside (`.unreadable`), and people sign in again.
+  So after a power cut the newest sign-ins and codes can be missing: sign in
+  again, or make a new code. On a file system mounted so that a file that was
+  not flushed can show older blocks (ext4 with `data=writeback`), these two
+  files can hold older content after a power cut; keep the data directory on
+  one with ext4's default, `data=ordered`, or an equivalent.
+  Flushing a removal includes its directory. When that fails, the removal is
+  answered as failed although it is already in effect, and a retry flushes
+  again. A file system that cannot flush directories is taken as it is.
 - **`apps/<id>/`** is the big per-client content. When a job ends, delete that
   one directory. Heartbeat and event rows carry the record's `seq`; their
   `at`, the daily file they are in and the JPEG names use the record's
@@ -2129,7 +2137,8 @@ no approval. Whoever has an operator token can do what that operator can.
 Dashboard commands and approval decisions need a signed-in session (`os-...`);
 logging in with an operator token exchanges it for one, so the cookie never
 carries the token itself. Sessions last 30 days (the cookie's lifetime) and
-`/api/logout` ends the session on the server.
+`/api/logout` ends the session on the server. If removal fails, it returns 503
+when busy or 500 on a storage failure and leaves all cookies for a retry.
 
 > **Open-mode caution:** with no operators registered, `/mcp` grants everyone
 > admin — which means remote restart to anyone with the URL. Register an

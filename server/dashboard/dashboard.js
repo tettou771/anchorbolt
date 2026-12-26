@@ -44,15 +44,17 @@ document.getElementById('addDevice').addEventListener('click', async () => {
   }
 });
 
-// POST without a body for a button; on failure the button says so for 3 s.
-async function postFrom(btn, path, failed) {
+// POST for a button; on failure the button says so for 3 s.
+async function postFrom(btn, path, failed, body, goneOk = false) {
   try {
-    if ((await fetch(path, { method: 'POST' })).ok) return true;
+    const r = await (body === undefined ? fetch(path, { method: 'POST' }) : stPost(path, body));
+    if (r.ok || (goneOk && r.status === 404)) return true;
   } catch {}
   if (btn.textContent !== failed) {
-    const label = btn.textContent;
+    const label = btn.textContent, classes = btn.className;
+    btn.classList.replace('sXBtn', 'sBtn');
     btn.textContent = failed;
-    setTimeout(() => { btn.textContent = label; }, 3000);
+    setTimeout(() => { btn.textContent = label; btn.className = classes; }, 3000);
   }
   return false;
 }
@@ -2530,8 +2532,7 @@ async function loadSettingsApps() {
       rv.className = 'sXBtn'; rv.title = 'Revoke this token';
       rv.addEventListener('click', async () => {
         if (!confirm('Revoke the token for "' + a.id + '"? It stops authenticating on its next push.')) return;
-        await stPost('/api/admin/agent/revoke', { id: a.id });
-        loadSettingsApps();
+        if (await postFrom(rv, '/api/admin/agent/revoke', 'revoke failed', { id: a.id }, true)) loadSettingsApps();
       });
       tdX.append(rv);
     }
@@ -2609,8 +2610,14 @@ function fmtShareExpiry(exp) {
 }
 async function loadSettingsShares() {
   const tb = byId('sShares');
-  let shares = [];
-  try { shares = await (await fetch('/api/admin/shares')).json(); } catch {}
+  let shares;
+  try {
+    const r = await fetch('/api/admin/shares');
+    if (!r.ok) throw new Error();
+    shares = await r.json();
+  } catch {
+    tb.replaceChildren(stMsg(4, 'could not load the share links')); return;
+  }
   if (!shares.length) { tb.replaceChildren(stMsg(4, 'no share links yet')); return; }
   tb.replaceChildren(...shares.map(s => {
     const tr = document.createElement('tr');
@@ -2618,8 +2625,7 @@ async function loadSettingsShares() {
     rv.className = 'sXBtn'; rv.title = 'Revoke this share link';
     rv.addEventListener('click', async () => {
       if (!confirm('Revoke this share link? It stops working immediately.')) return;
-      await stPost('/api/admin/share/revoke', { id: s.id });
-      loadSettingsShares();
+      if (await postFrom(rv, '/api/admin/share/revoke', 'revoke failed', { id: s.id }, true)) loadSettingsShares();
     });
     const tdX = document.createElement('td'); tdX.className = 'acts'; tdX.append(rv);
     tr.append(stCell((s.scope || []).join(', ') || 'all'),
