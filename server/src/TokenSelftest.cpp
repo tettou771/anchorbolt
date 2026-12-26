@@ -570,7 +570,13 @@ int cmdSelftest(const vector<string>& args) {
                       serveimpl::checkServeDataDir(dir.path / "missing") == 0 && tree(dir).empty());
                 ofstream(dir.path / "config") << "not a directory";
                 check("unlistable config reports its path", dataDirProblem(dir.data()) == "cannot read " + dir.data() + "/config");
-                check("unlistable root reports its path", dataDirProblem((dir.path / "config").string()) == "cannot read " + dir.data() + "/config");
+                string file = (dir.path / "config").string();
+                check("a data directory that is a file is refused", dataDirProblem(file) == "cannot read " + file &&
+                      serveimpl::checkServeDataDir(file) == 1);
+                if (link("missing", dir.path / "nowhere")) {
+                    file = (dir.path / "nowhere").string();
+                    check("a data directory link that leads nowhere is refused", dataDirProblem(file) == "cannot read " + file);
+                }
             }
             {
                 TempDir dir(false);

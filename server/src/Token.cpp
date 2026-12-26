@@ -558,9 +558,19 @@ string dataDirProblem(const string& dataDir) {
     try {
         fs::path root = dataDir, config = root / "config";
         error_code ec;
+        // Absent, a directory or a link to one, or something else: asked here,
+        // since what listing something else reports depends on the system.
+        enum class Place { Absent, Directory, Other };
+        auto placeOf = [&](const fs::path& path) {
+            auto type = fs::symlink_status(path, ec).type();
+            if (type == fs::file_type::not_found && (!ec || ec == errc::no_such_file_or_directory)) return Place::Absent;
+            return !ec && fs::is_directory(path, ec) ? Place::Directory : Place::Other;
+        };
+        auto place = placeOf(root);
+        if (place == Place::Absent) return {};
+        if (place == Place::Other) return "cannot read " + reading;
         // Listing also detects a directory that allows lookup but not reading.
         fs::directory_iterator top(root, ec);
-        if (ec == errc::no_such_file_or_directory) return {};
         if (ec) return "cannot read " + reading;
         string names;
         for (const char* name : {"tokens.json", "groups.json", "apps.json", "operators.json",
@@ -577,11 +587,11 @@ string dataDirProblem(const string& dataDir) {
             return dataDir + " has registry files of the layout before AnchorBolt 0.8.1 at its top level: " + names +
                 migrationHelp;
         reading = dataDir + "/config";
-        auto status = fs::symlink_status(config, ec);
-        if (status.type() == fs::file_type::not_found && (!ec || ec == errc::no_such_file_or_directory)) return {};
-        if (ec || !fs::is_directory(config, ec)) return "cannot read " + reading;
+        place = placeOf(config);
+        if (place == Place::Absent) return {};
+        if (place == Place::Other) return "cannot read " + reading;
         reading += "/migrating";
-        status = fs::symlink_status(config / "migrating", ec);
+        auto status = fs::symlink_status(config / "migrating", ec);
         if (ec && ec != errc::no_such_file_or_directory) return "cannot read " + reading;
         if (fs::exists(status))
             return dataDir + " has a migration of the layout before AnchorBolt 0.8.1 that did not finish: config/migrating" +
@@ -594,7 +604,6 @@ string dataDirProblem(const string& dataDir) {
         }
         reading = dataDir + "/config";
         fs::directory_iterator it(config, ec), end;
-        if (ec == errc::no_such_file_or_directory) return {};
         if (ec) return "cannot read " + reading;
         vector<string> found;
         for (; it != end; it.increment(ec)) {
