@@ -23,8 +23,10 @@ struct AutostartEntry {
     std::filesystem::path workDir;
     std::filesystem::path file;
     std::string changed;
+    std::filesystem::path program;
 };
 std::vector<AutostartEntry> autostartEntries();
+std::string autostartProgramChange(const AutostartEntry& entry);
 
 // The app paths (as given to `autostart on -p`) of every autostart entry
 // anchorbolt has written for this user. Empty where autostart is unsupported.

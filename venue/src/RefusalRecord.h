@@ -40,7 +40,7 @@ std::string refusalText(const std::string& text);
 RefusalSettings refusalSettings(const StartOptions& opt);
 tc::Json refusalConfig(const RefusalSettings& settings);
 RecordRead readRefusalRecord(const std::filesystem::path& file);
-bool writeRefusalRecord(const std::filesystem::path& file, const RefusalRecord& record);
+bool writeRefusalRecord(const std::filesystem::path& file, const RefusalRecord& record, bool durable = false);
 bool supervisorLive(const std::filesystem::path& lock, int64_t pid);
 std::vector<LiveStart> liveStarts(const std::filesystem::path& base, const std::filesystem::path& own,
                                 const StartLive& live = supervisorLive);
@@ -50,7 +50,8 @@ void beginRefusalRecord(const StartOptions& opt, PushSender* push);
 std::string otherStartRebootRefusal(const StartOptions& opt);
 std::string beginRefusalUpdate(const StartOptions& opt);
 void endRefusalUpdate();
-void setRefusalRebooting(bool on);
+std::string setRefusalRebooting(bool on);
+void retryRefusalRecord();
 void acceptRefusalReboot();
 std::string acceptedRebootRefusal();
 void printRefusalPlan(std::ostream& out, const std::filesystem::path& app,

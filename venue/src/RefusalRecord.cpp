@@ -12,6 +12,7 @@ mutex recordMutex;
 fs::path recordFile;
 RefusalRecord currentRecord;
 bool rebootAccepted = false;
+bool recordDirty = false, durablePending = false;
 
 bool on(const RefusalSettings& s, const string& key) {
     auto i = s.find(key);
@@ -39,6 +40,8 @@ vector<fs::path> stateFolders(const fs::path& base) {
     return folders;
 }
 int64_t lockPid(const fs::path& folder) {
+    error_code ec;
+    if (!fs::is_regular_file(folder / "supervisor.lock", ec)) return 0;
     ifstream in(folder / "supervisor.lock");
     char buf[32] = {};
     in.getline(buf, sizeof(buf));
@@ -49,17 +52,17 @@ int64_t lockPid(const fs::path& folder) {
         return n == strlen(buf) && pid > 0 && pid <= numeric_limits<int>::max() ? pid : 0;
     } catch (...) { return 0; }
 }
-vector<pair<fs::path, RecordRead>> previousRecords(const fs::path& own, const fs::path& app, const StartLive& live) {
-    vector<pair<fs::path, RecordRead>> records;
+struct PreviousRecord { fs::path file; RecordRead read; bool live; };
+vector<PreviousRecord> previousRecords(const fs::path& own, const fs::path& app, const StartLive& live) {
+    vector<PreviousRecord> records;
     auto folders = stateFolders(own.parent_path());
     if (find(folders.begin(), folders.end(), own) == folders.end()) folders.push_back(own);
     for (const auto& folder : folders) {
         auto file = folder / "refusals.json";
         auto read = readRefusalRecord(file);
         if (!read.exists) continue;
-        if (folder != own && (read.record.app.empty() || !sameApp(read.record.app, app) ||
-                             live(folder / "supervisor.lock", lockPid(folder)))) continue;
-        records.push_back({file, std::move(read)});
+        if (folder != own && (read.record.app.empty() || !sameApp(read.record.app, app))) continue;
+        records.push_back({file, std::move(read), live(folder / "supervisor.lock", lockPid(folder))});
     }
     return records;
 }
@@ -79,9 +82,13 @@ void join(string& out, const string& text, const string& sep = ", ") {
     out += text;
 }
 Json readConfig(const fs::path& file, string& error, bool& exists) {
-    ifstream in(file);
-    exists = bool(in);
     error_code ec;
+    exists = fs::exists(file, ec);
+    if (ec || (exists && !fs::is_regular_file(file, ec))) {
+        error = "cannot open file";
+        return Json::object();
+    }
+    ifstream in(file);
     if (!in) {
         if (fs::exists(file, ec) || ec) error = "cannot open file";
         return Json::object();
@@ -92,11 +99,34 @@ Json readConfig(const fs::path& file, string& error, bool& exists) {
         return j;
     } catch (...) { error = "parse error"; return Json::object(); }
 }
-bool saveCurrent() {
+bool saveCurrent(bool durable = false) {
     currentRecord.written = time(nullptr);
-    return !recordFile.empty() && writeRefusalRecord(recordFile, currentRecord);
+    durablePending = durablePending || durable;
+    recordDirty = recordFile.empty() || !writeRefusalRecord(recordFile, currentRecord, durablePending);
+    if (!recordDirty) durablePending = false;
+    return !recordDirty;
 }
-string othersReboot(const vector<LiveStart>& starts, const vector<AutostartEntry>& entries) {
+string writeFailure() {
+    string text = "cannot write the record of this start's refusals " + refusalText(recordFile.string()) +
+                  "; free some space or fix its permissions";
+    logWarning("anchorbolt") << text;
+    eventLog(text);
+    return text;
+}
+bool anyRefusals(const RefusalSettings& own, const vector<LiveStart>& starts) {
+    if (!own.empty()) return true;
+    for (const auto& s : starts)
+        if (s.read.usable() && s.read.record.pid == s.pid && !s.read.record.settings.empty()) return true;
+    return false;
+}
+vector<LiveStart> otherStarts() {
+    if (recordFile.empty()) return {};
+    auto own = recordFile.parent_path();
+    return liveStarts(own.parent_path(), own);
+}
+string othersReboot(const vector<LiveStart>& starts, const vector<AutostartEntry>& entries,
+                    const RefusalSettings& own = {}) {
+    bool any = anyRefusals(own, starts);
     string text;
     for (const auto& s : starts) {
         const auto& r = s.read.record;
@@ -104,8 +134,7 @@ string othersReboot(const vector<LiveStart>& starts, const vector<AutostartEntry
         if (!s.read.usable() || r.pid != s.pid)
             why = "the start that runs in " + refusalText(s.folder.string()) +
                   " has no current record of its refusals (it is starting, or runs an older AnchorBolt); restart it to allow reboots";
-        // Without a refusal there, an update cannot take one away.
-        else if (r.updating && !r.settings.empty())
+        else if (r.updating && any)
             why = "an update of " + refusalText(r.app) + " is running; wait for it to finish";
         else {
             auto missing = autostartMissingOptions(r.settings, r.app, entries);
@@ -116,7 +145,8 @@ string othersReboot(const vector<LiveStart>& starts, const vector<AutostartEntry
     }
     return text;
 }
-string othersUpdating(const vector<LiveStart>& starts) {
+string othersUpdating(const vector<LiveStart>& starts, const RefusalSettings& own = {}) {
+    if (!anyRefusals(own, starts)) return "";
     for (const auto& s : starts)
         if (s.read.usable() && s.read.record.pid == s.pid && s.read.record.rebooting)
             return "a reboot asked for " + refusalText(s.read.record.app) + " is in progress; try again after it";
@@ -172,6 +202,7 @@ RecordRead readRefusalRecord(const fs::path& file) {
     out.exists = fs::exists(file, ec);
     if (ec) { out.exists = true; out.error = "cannot inspect file"; return out; }
     if (!out.exists) return out;
+    if (!fs::is_regular_file(file, ec)) { out.error = "cannot open file"; return out; }
     ifstream in(file, ios::binary);
     if (!in) { out.error = "cannot open file"; return out; }
     string data(65537, '\0');
@@ -199,6 +230,8 @@ RecordRead readRefusalRecord(const fs::path& file) {
     r.config = j["config"].get<string>();
     r.pid = j["pid"].get<int64_t>();
     r.written = j["written"].get<int64_t>();
+    for (auto it = j["settings"].begin(); it != j["settings"].end(); ++it)
+        if (find(begin(keys), end(keys), it.key()) == end(keys)) return bad("settings." + it.key());
     for (const char* key : keys) {
         if (!j["settings"].contains(key)) continue;
         const auto& s = j["settings"][key];
@@ -212,7 +245,7 @@ RecordRead readRefusalRecord(const fs::path& file) {
     return out;
 }
 
-bool writeRefusalRecord(const fs::path& file, const RefusalRecord& r) {
+bool writeRefusalRecord(const fs::path& file, const RefusalRecord& r, bool durable) {
     try {
         Json settings = Json::object();
         for (const auto& [key, s] : r.settings)
@@ -221,7 +254,8 @@ bool writeRefusalRecord(const fs::path& file, const RefusalRecord& r) {
                   {"settings", settings}, {"config", r.config}};
         if (r.updating) j["updating"] = true;
         if (r.rebooting) j["rebooting"] = true;
-        return fileutil::writeAtomic(file, j.dump() + "\n");
+        return durable ? fileutil::writeDurable(file, j.dump() + "\n")
+                       : fileutil::writeAtomic(file, j.dump() + "\n");
     } catch (const exception&) { return false; }
 }
 
@@ -278,7 +312,7 @@ void beginRefusalRecord(const StartOptions& opt, PushSender* push) {
         if (autostartEntryCoversApp(e.app, opt.runPath)) { config = e.workDir / "anchorbolt.json"; break; }
     RefusalSettings previous;
     vector<fs::path> remove;
-    for (const auto& [file, read] : previousRecords(own, opt.runPath, supervisorLive)) {
+    for (const auto& [file, read, live] : previousRecords(own, opt.runPath, supervisorLive)) {
         if (!read.usable()) {
             string text = "the record of the last start's refusals " + refusalText(file.string()) +
                           " cannot be read (" + read.error + "); it is replaced";
@@ -290,7 +324,7 @@ void beginRefusalRecord(const StartOptions& opt, PushSender* push) {
                 previous[key].config |= s.config;
             }
         }
-        if (file.parent_path() != own) remove.push_back(file);
+        if (file.parent_path() != own && !live) remove.push_back(file);
     }
     auto settings = refusalSettings(opt);
     string text = lostRefusals(previous, settings, config);
@@ -308,54 +342,79 @@ void beginRefusalRecord(const StartOptions& opt, PushSender* push) {
 #endif
     currentRecord = {fs::absolute(opt.runPath).string(), opt.configPath, pid, time(nullptr), std::move(settings)};
     rebootAccepted = false;
-    if (!saveCurrent()) {
-        // The app still runs. The last record stays, so the next start compares
-        // with it again; other starts find no current one and refuse a reboot.
+    recordDirty = durablePending = false;
+    if (!saveCurrent(true)) {
+        // The app still runs and retries the write. Other starts refuse a
+        // reboot until they can read a current record.
         string failed = "cannot write the record of this start's refusals " + refusalText(recordFile.string());
         logWarning("anchorbolt") << failed;
         eventLog(failed);
         return;
     }
-    for (const auto& file : remove) { error_code ec; fs::remove(file, ec); }
+    for (const auto& file : remove) {
+        if (supervisorLive(file.parent_path() / "supervisor.lock", lockPid(file.parent_path()))) continue;
+        error_code ec;
+        fs::remove(file, ec);
+    }
 }
 
 string otherStartRebootRefusal(const StartOptions& opt) {
     if (opt.runPath.empty()) return "";
     auto own = pairTokenFile(opt.runPath).parent_path();
-    return othersReboot(liveStarts(own.parent_path(), own), autostartEntries());
+    return othersReboot(liveStarts(own.parent_path(), own), autostartEntries(), refusalSettings(opt));
 }
 string acceptedRebootRefusal() {
     lock_guard<mutex> lock(recordMutex);
-    return rebootAccepted ? "a reboot was accepted and may still happen; restart anchorbolt start to allow updates" : "";
+    return rebootAccepted && anyRefusals(currentRecord.settings, otherStarts()) ?
+        "a reboot was accepted and may still happen; restart anchorbolt start to allow updates" : "";
+}
+static string beginUpdate(const function<vector<LiveStart>()>& scan) {
+    bool any = anyRefusals(currentRecord.settings, scan());
+    if (any && rebootAccepted) return "a reboot was accepted and may still happen; restart anchorbolt start to allow updates";
+    if (any && (currentRecord.rebooting || g_rebootPending)) return "a reboot is in progress; try again after it";
+    currentRecord.updating = true;
+    string why;
+    if (!saveCurrent()) {
+        string failed = writeFailure();
+        if (any) why = failed;
+    }
+    if (why.empty()) why = othersUpdating(scan(), currentRecord.settings);
+    if (!why.empty()) {
+        currentRecord.updating = false;
+        saveCurrent();
+    }
+    return why;
 }
 string beginRefusalUpdate(const StartOptions& opt) {
-    {
-        lock_guard<mutex> lock(recordMutex);
-        if (rebootAccepted) return "a reboot was accepted and may still happen; restart anchorbolt start to allow updates";
-        if (currentRecord.rebooting || g_rebootPending) return "a reboot is in progress; try again after it";
-        currentRecord.updating = true;
-        if (!saveCurrent()) eventLog("cannot note the update in the record of this start's refusals");
-        if (currentRecord.settings.empty()) return "";   // nothing an update could take away
-    }
-    auto own = pairTokenFile(opt.runPath).parent_path();
-    string why = othersUpdating(liveStarts(own.parent_path(), own));
-    if (!why.empty()) endRefusalUpdate();
-    return why;
+    lock_guard<mutex> lock(recordMutex);
+    (void)opt;
+    return beginUpdate(otherStarts);
 }
 void endRefusalUpdate() {
     lock_guard<mutex> lock(recordMutex);
     currentRecord.updating = false;
-    if (!saveCurrent()) eventLog("cannot clear updating in the record of this start's refusals");
+    if (!saveCurrent()) writeFailure();
 }
-void setRefusalRebooting(bool on) {
-    lock_guard<mutex> lock(recordMutex);
+static string setRebooting(bool on, const vector<LiveStart>& starts) {
     currentRecord.rebooting = on || rebootAccepted;
-    if (!saveCurrent()) eventLog("cannot note the reboot in the record of this start's refusals");
+    if (saveCurrent()) return "";
+    string failed = writeFailure();
+    if (!on || !anyRefusals(currentRecord.settings, starts)) return "";
+    currentRecord.rebooting = rebootAccepted;
+    saveCurrent();
+    return "blocked by supervisor: " + failed;
+}
+string setRefusalRebooting(bool on) {
+    lock_guard<mutex> lock(recordMutex);
+    return setRebooting(on, otherStarts());
 }
 void acceptRefusalReboot() {
     lock_guard<mutex> lock(recordMutex);
-    // Only for a start with refusals: an update could take their keys away.
-    rebootAccepted = !currentRecord.settings.empty();
+    rebootAccepted = true;
+}
+void retryRefusalRecord() {
+    lock_guard<mutex> lock(recordMutex);
+    if (recordDirty) saveCurrent();   // the failure was logged when it happened
 }
 
 static void printRefusalPlanAt(ostream& out, const fs::path& app, const fs::path& config,
@@ -437,7 +496,7 @@ void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
         expect("UTF-8 byte boundary", refusalText(string(511, 'x') + "é") == string(511, 'x'));
         expect("printable record text", refusalText(string("a\n\r\t\033\177b") + string(600, 'x')) == "ab" + string(510, 'x'));
         RefusalRecord r{app.string(), config.string(), 123, 456, strong, true, true};
-        expect("record write", writeRefusalRecord(file, r));
+        expect("durable record write", writeRefusalRecord(file, r, true));
         auto read = readRefusalRecord(file);
         expect("record round trip", read.usable() && read.record.app == r.app && read.record.config == r.config &&
             read.record.pid == 123 && read.record.written == 456 && read.record.updating && read.record.rebooting &&
@@ -448,6 +507,7 @@ void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
 #endif
         ifstream in(file);
         Json original = jsafe::parse(in);
+        in.close();
         for (const string field : {"format", "app", "pid", "written", "settings", "config", "updating", "rebooting"}) {
             Json j = original;
             j[field] = Json::array();
@@ -464,9 +524,12 @@ void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
         j["settings"]["denyCall"] = true;
         write(file, j.dump());
         expect("wrong setting object", !readRefusalRecord(file).usable());
-        j = original; j["future"] = Json::array(); j["settings"]["future"] = 7;
+        j = original; j["future"] = Json::array();
         write(file, j.dump());
         expect("unknown record fields ignored", readRefusalRecord(file).usable());
+        j["settings"]["future"] = {{"commandLine", true}, {"config", false}};
+        write(file, j.dump());
+        expect("unknown setting unusable", !readRefusalRecord(file).usable());
         write(file, string(65537, ' '));
         expect("large record", readRefusalRecord(file).error == "larger than 64 KiB");
         write(file, "{broken");
@@ -481,7 +544,9 @@ void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
         writeRefusalRecord(file, r);
         expect("not live ignored for reboot", liveStarts(base, own, dead).empty());
         expect("same-app dead record compared", previousRecords(own, app, dead).size() == 1);
-        expect("same-app live record not consumed", previousRecords(own, app, live).empty());
+        auto previous = previousRecords(own, app, live);
+        expect("same-app live record compared and retained", previous.size() == 1 && previous[0].live &&
+            !lostRefusals(previous[0].read.record.settings, {}, config).empty() && fs::exists(file));
         if (!ec) expect("symlink record compared", previousRecords(own, temp.path / "alias", dead).size() == 1);
         vector<AutostartEntry> entries{{app.string(), temp.path, temp.path / "entry.desktop", ""}};
         auto checkReboot = [&] { return othersReboot(liveStarts(base, own, live), entries); };
@@ -496,7 +561,13 @@ void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
         expect("other updating", checkReboot() == "an update of " + app.string() + " is running; wait for it to finish");
         r.settings.clear(); writeRefusalRecord(file, r);
         expect("other updating without refusals", checkReboot().empty());
-        r.settings = call; r.updating = false; r.rebooting = true; writeRefusalRecord(file, r);
+        expect("own refusals block other update without refusals",
+            othersReboot(liveStarts(base, own, live), entries, call).find("an update of ") == 0);
+        r.updating = false; r.rebooting = true; writeRefusalRecord(file, r);
+        expect("no refusals permit update during other reboot", othersUpdating(liveStarts(base, own, live)).empty());
+        expect("own refusals block other reboot without refusals",
+            othersUpdating(liveStarts(base, own, live), call).find("a reboot asked for ") == 0);
+        r.settings = call; writeRefusalRecord(file, r);
         expect("other rebooting", othersUpdating(liveStarts(base, own, live)) ==
             "a reboot asked for " + app.string() + " is in progress; try again after it");
         expect("dead reboot ignored", othersUpdating(liveStarts(base, own, dead)).empty());
@@ -508,6 +579,30 @@ void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
         write(file, "{}");
         expect("unusable live record", checkReboot().find("has no current record") != string::npos);
         r.pid = 123; r.rebooting = false; writeRefusalRecord(file, r);
+        for (bool fifo : {false, true}) {
+#ifdef _WIN32
+            if (fifo) continue;
+#endif
+            for (const auto& nonregular : {file, config, folder / "supervisor.lock"}) {
+                fs::remove(nonregular);
+#ifndef _WIN32
+                if (fifo) expect("create FIFO", ::mkfifo(nonregular.c_str(), 0600) == 0);
+                else
+#endif
+                    fs::create_directory(nonregular);
+            }
+            expect("nonregular record unreadable", !readRefusalRecord(file).usable());
+            expect("nonregular lock unreadable", lockPid(folder) == 0 && liveStarts(base, own, live).empty());
+            string error;
+            bool exists;
+            readConfig(config, error, exists);
+            expect("nonregular plan config unreadable", !error.empty());
+            auto missing = autostartMissingOptions(call, app.string(), entries);
+            expect("nonregular entry config unreadable", missing.size() == 1 && missing[0].invalidReason == "cannot open file");
+            for (const auto& nonregular : {file, config, folder / "supervisor.lock"}) fs::remove(nonregular);
+        }
+        writeRefusalRecord(file, r);
+        write(folder / "supervisor.lock", "123\n");
         auto plan = [&](const StartLive& testLive) {
             ostringstream out;
             printRefusalPlanAt(out, app, config, base, testLive);
@@ -530,8 +625,11 @@ void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
             struct Restore {
                 fs::path file = recordFile;
                 RefusalRecord record = currentRecord;
-                bool accepted = rebootAccepted;
-                ~Restore() { recordFile = file; currentRecord = record; rebootAccepted = accepted; }
+                bool accepted = rebootAccepted, dirty = recordDirty, durable = durablePending;
+                ~Restore() {
+                    recordFile = file; currentRecord = record; rebootAccepted = accepted;
+                    recordDirty = dirty; durablePending = durable;
+                }
             } restore;
             recordFile = file; currentRecord = r; rebootAccepted = false;
             setRefusalRebooting(true);
@@ -551,11 +649,67 @@ void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
             setRefusalRebooting(true);
             acceptRefusalReboot();
             setRefusalRebooting(false);
-            expect("accepted reboot without refusals ends", acceptedRebootRefusal().empty() &&
-                !readRefusalRecord(file).record.rebooting && beginRefusalUpdate(opt).empty());
+            expect("accepted reboot without refusals stays recorded but permits updates", acceptedRebootRefusal().empty() &&
+                readRefusalRecord(file).record.rebooting && beginRefusalUpdate(opt).empty());
             expect("update flag written", readRefusalRecord(file).record.updating);
             endRefusalUpdate();
             expect("update end clears flag", !readRefusalRecord(file).record.updating);
+            vector<LiveStart> peers{{own, 123, {r, true, ""}}};
+            auto scan = [&] { return peers; };
+            expect("peer refusals block own accepted reboot", beginUpdate(scan).find("a reboot was accepted") == 0);
+#ifdef __linux__
+            auto peer = r;
+            peer.pid = getpid();
+            write(own / "supervisor.lock", to_string(peer.pid) + "\n");
+            ifstream heldLock(own / "supervisor.lock");
+            writeRefusalRecord(own / "refusals.json", peer);
+            expect("accepted reboot checks live peer refusals", acceptedRebootRefusal().find("a reboot was accepted") == 0);
+            heldLock.close();
+            expect("accepted reboot ignores stopped peer", acceptedRebootRefusal().empty());
+            fs::remove(own / "refusals.json");
+            fs::remove(own / "supervisor.lock");
+#endif
+            rebootAccepted = false; currentRecord.rebooting = false;
+            peers[0].read.record.rebooting = true;
+            expect("peer refusals block update of app without refusals", beginUpdate(scan).find("a reboot asked for ") == 0);
+            expect("refused update clears flag", !readRefusalRecord(file).record.updating);
+            peers[0].read.record.settings.clear();
+            expect("neither app refuses", beginUpdate(scan).empty());
+            endRefusalUpdate();
+            peers[0].read.record.pid = 124;
+            peers[0].read.record.settings = call;
+            expect("stale peer settings ignored", !anyRefusals({}, peers));
+            peers[0].read.record.pid = 123;
+            peers[0].read.error = "parse error";
+            expect("unusable peer settings ignored", !anyRefusals({}, peers));
+            peers[0].read.error.clear();
+            fs::rename(folder, base / "held");
+            string failed = "cannot write the record of this start's refusals " + file.string() +
+                            "; free some space or fix its permissions";
+            expect("peer refusals block failed update write", beginUpdate(scan) == failed && !currentRecord.updating);
+            expect("peer refusals block failed reboot write", setRebooting(true, peers) == "blocked by supervisor: " + failed &&
+                !currentRecord.rebooting);
+            peers.clear();
+            currentRecord.settings = call;
+            expect("own refusals block failed update write", beginUpdate(scan) == failed);
+            expect("own refusals block failed reboot write", setRebooting(true, peers) == "blocked by supervisor: " + failed);
+            currentRecord.settings.clear();
+            expect("no refusals allow failed update write", beginUpdate(scan).empty() && currentRecord.updating);
+            expect("no refusals allow failed reboot write", setRebooting(true, peers).empty() && currentRecord.rebooting);
+            endRefusalUpdate();
+            setRefusalRebooting(false);
+            expect("failed clears pending", recordDirty);
+            StartOptions check;
+            cachedAutostartMissingOptions(check, true);
+            expect("clear retry failure stays pending", recordDirty);
+            fs::rename(base / "held", folder);
+            cachedAutostartMissingOptions(check);
+            expect("clear waits for next check", recordDirty);
+            check.refusalCache->checked -= chrono::seconds(10);
+            cachedAutostartMissingOptions(check);
+            auto cleared = readRefusalRecord(file);
+            expect("ten second check retries clears", !recordDirty && cleared.usable() &&
+                !cleared.record.updating && !cleared.record.rebooting);
         }
 #ifdef __linux__
         fs::path dir = temp.path / "app % $ space ' quote\" slash\\dir";
@@ -567,7 +721,17 @@ void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
             string content = autostartContent(binary, "/moved folder/anchorbolt", unit);
             string key = unit ? "ExecStart=" : "Exec=", pathKey = unit ? "WorkingDirectory=" : "Path=";
             write(entry, content);
-            expect("entry as written", readAutostartEntry(entry, unit).changed.empty());
+            auto parsed = readAutostartEntry(entry, unit);
+            expect("other entry keeps filename check", parsed.changed.empty());
+            expect("own entry checks program", autostartProgramChange(parsed) == "it runs another program: /moved folder/anchorbolt");
+            fs::path self = fs::read_symlink("/proc/self/exe");
+            write(entry, autostartContent(binary, self, unit));
+            expect("own entry running program", autostartProgramChange(readAutostartEntry(entry, unit)).empty());
+            fs::path aliasDir = temp.path / (unit ? "unit-program" : "desktop-program");
+            fs::create_directory(aliasDir);
+            fs::create_symlink(self, aliasDir / self.filename());
+            write(entry, autostartContent(binary, aliasDir / self.filename(), unit));
+            expect("own entry canonical program", autostartProgramChange(readAutostartEntry(entry, unit)).empty());
             for (const string option : {" --extra", " --config x.json"}) {
                 string changed = content;
                 changed.insert(changed.find('\n', changed.find(key)), option);
@@ -579,7 +743,8 @@ void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
             write(entry, changed);
             expect("entry wrapper", readAutostartEntry(entry, unit).changed == "the command line differs");
             write(entry, content + key + "/fixture/anchorbolt start -p x\n");
-            expect("two exec lines", readAutostartEntry(entry, unit).changed == "the command line differs");
+            expect("two exec lines", readAutostartEntry(entry, unit).changed ==
+                (unit ? "it runs other commands too" : "the command line differs"));
             changed = content;
             size_t at = changed.find(pathKey), end = changed.find('\n', at);
             changed.replace(at, end - at, pathKey + "/another/folder");
@@ -589,6 +754,11 @@ void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
             expect("two directory lines", readAutostartEntry(entry, unit).changed == "the working directory differs");
             write(entry, content);
             if (unit) {
+                for (const string command : {"ExecStartPre", "ExecStartPost", "ExecStop", "ExecStopPost", "ExecReload", "ExecCondition", "ExecUnknown"}) {
+                    write(entry, content + "  " + command + "=/bin/true\n");
+                    expect("other unit command " + command, readAutostartEntry(entry, unit).changed == "it runs other commands too");
+                }
+                write(entry, content);
                 fs::create_directory(entry.string() + ".d");
                 write(fs::path(entry.string() + ".d") / "extra.conf", "[Service]\n");
                 expect("entry drop-in", readAutostartEntry(entry, unit).changed == "it has drop-in files");
@@ -597,6 +767,8 @@ void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
         auto entry = readAutostartEntry(temp.path / "entry.service", true);
         auto missing = autostartMissingOptions(call, binary.string(), {entry});
         expect("changed entry refuses", autostartRebootRefusal(missing).find("was changed by hand") != string::npos);
+        expect("drop-in fix removes files", autostartRebootRefusal(missing).find("remove the files in " + entry.file.string() + ".d") != string::npos &&
+            autostartRebootRefusal(missing).find("autostart on") == string::npos);
         expect("changed entry without refusals", autostartMissingOptions({}, binary.string(), {entry}).empty());
 #endif
     } catch (const exception& e) { expect(string("refusal record fixture: ") + e.what(), false); }

@@ -47,7 +47,8 @@ string rebootRefusal(const StartOptions& opt, string& reason) {
 string runReboot(const StartOptions& opt) {
     string cmd = rebootCommand();
     string out;
-    setRefusalRebooting(true);
+    string failed = setRefusalRebooting(true);
+    if (!failed.empty()) return failed;
     string missing = autostartRebootRefusal(cachedAutostartMissingOptions(opt, true));
     string other = cachedOtherStartRebootRefusal(opt);
     if (!missing.empty() || !other.empty()) {
@@ -469,7 +470,12 @@ struct CommandChannel::Core {
                     g_rebootCmdId = id;
                     g_rebootBy = by.empty() ? "an operator" : by;
                 }
-                setRefusalRebooting(true);
+                string failed = setRefusalRebooting(true);
+                if (!failed.empty()) {
+                    reply["ok"] = false; reply["error"] = failed;
+                    logRefusal("reboot", failed);
+                    return reply;
+                }
                 g_rebootPending = true;
                 g_rebootRequested = true;
                 // Answered by the supervision loop once the reboot command ran.

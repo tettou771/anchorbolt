@@ -66,6 +66,11 @@ string optionKeys(const vector<MissingOption>& options) {
 string changedEntryText(const AutostartMissing& entry, bool reboot) {
     string path = refusalText(entry.app), file = refusalText(entry.file.string());
     string text = "the autostart entry " + file + " was changed by hand (" + entry.changed + "), so ";
+    if (entry.changed == "it has drop-in files")
+        return text + (reboot ? "a reboot could start " +
+            (entry.subject.empty() ? string("this app") : refusalText(entry.subject)) + " without its refusals; " :
+            "what it refuses after a reboot is unknown; ") + "remove the files in " + file + ".d" +
+            (reboot ? " to allow reboots" : "");
     if (reboot)
         return text + "a reboot could start " + (entry.subject.empty() ? string("this app") : refusalText(entry.subject)) +
             " without its refusals; run anchorbolt autostart on -p " + path + " to allow reboots";
@@ -151,10 +156,16 @@ vector<AutostartMissing> autostartMissingOptions(const RefusalSettings& settings
         Json config;
         string invalidReason;
         try {
-            ifstream in(path);
-            if (in) {
-                config = jsafe::parseOrThrow(in, jsafe::kMaxNesting, true);
-                invalidReason = refusalConfigError(config);
+            error_code ec;
+            if (!fs::is_regular_file(path, ec)) {
+                if (fs::exists(path, ec) || ec) invalidReason = "cannot open file";
+            } else {
+                ifstream in(path);
+                if (!in) invalidReason = "cannot open file";
+                else {
+                    config = jsafe::parseOrThrow(in, jsafe::kMaxNesting, true);
+                    invalidReason = refusalConfigError(config);
+                }
             }
         } catch (const exception&) { invalidReason = "parse error"; }
         auto options = missingRefusalOptions(settings, config);
@@ -166,7 +177,15 @@ vector<AutostartMissing> autostartMissingOptions(const RefusalSettings& settings
 
 vector<AutostartMissing> autostartMissingOptions(const StartOptions& opt) {
     if (opt.runPath.empty()) return {};
-    auto missing = autostartMissingOptions(refusalSettings(opt), opt.runPath, autostartEntries());
+    auto entries = autostartEntries();
+    for (auto& entry : entries) {
+        if (!autostartEntryCoversApp(entry.app, opt.runPath) || entry.program.empty()) continue;
+        if (entry.changed.empty() || entry.changed == "the command line differs") {
+            string changed = autostartProgramChange(entry);
+            if (!changed.empty()) entry.changed = std::move(changed);
+        }
+    }
+    auto missing = autostartMissingOptions(refusalSettings(opt), opt.runPath, entries);
     return missing;
 }
 
@@ -175,6 +194,7 @@ vector<AutostartMissing> cachedAutostartMissingOptions(const StartOptions& opt, 
     lock_guard<mutex> lock(cache.mutex);
     auto now = chrono::steady_clock::now();
     if (force || cache.checked == chrono::steady_clock::time_point{} || now - cache.checked >= chrono::seconds(10)) {
+        retryRefusalRecord();
         cache.missing = autostartMissingOptions(opt);
         cache.otherReboot = otherStartRebootRefusal(opt);
         cache.checked = now;
@@ -450,10 +470,10 @@ int cmdDenySelftest(const vector<string>&) {
         fs::create_directory(appDir);
         fs::path binary = appDir / "app";
         write(binary, "fixture");
-        write(units / "anchorbolt-unit.service", autostartContent(binary, "/fixture/anchorbolt", true));
-        write(desktops / "anchorbolt-desktop.desktop", autostartContent(binary, "/fixture/anchorbolt", false));
-        write(units / "anchorbolt-fallback.service", autostartContent(binary, "/fixture/anchorbolt", true));
-        write(desktops / "anchorbolt-dir.desktop", autostartContent(appDir, "/fixture/anchorbolt", false));
+        write(units / "anchorbolt-unit.service", autostartContent(binary, fs::read_symlink("/proc/self/exe"), true));
+        write(desktops / "anchorbolt-desktop.desktop", autostartContent(binary, fs::read_symlink("/proc/self/exe"), false));
+        write(units / "anchorbolt-fallback.service", autostartContent(binary, fs::read_symlink("/proc/self/exe"), true));
+        write(desktops / "anchorbolt-dir.desktop", autostartContent(appDir, fs::read_symlink("/proc/self/exe"), false));
         write(units / "anchorbolt-unit.service.bak", "X-AnchorBolt-App=" + binary.string() + "\n");
         write(desktops / "anchorbolt-desktop.desktop.bak", "X-AnchorBolt-App=" + binary.string() + "\n");
         write(units / "anchorbolt-wrong.desktop", "X-AnchorBolt-App=" + binary.string() + "\n");
@@ -465,7 +485,7 @@ int cmdDenySelftest(const vector<string>&) {
         fs::path project = temp.path / "project";
         fs::create_directories(project / "bin");
         write(project / "bin/project", "fixture");
-        write(desktops / "anchorbolt-project.desktop", autostartContent(project, "/fixture/anchorbolt", false));
+        write(desktops / "anchorbolt-project.desktop", autostartContent(project, fs::read_symlink("/proc/self/exe"), false));
         StartOptions projectCall;
         parseArgs({"--deny-call"}, projectCall);
         projectCall.runPath = (project / "bin/project").string();
@@ -501,6 +521,21 @@ int cmdDenySelftest(const vector<string>&) {
         }
         write(entryConfig, "{\"denyCall\":true}");
         expect("entry config reread", cachedAutostartMissingOptions(call, true).empty());
+        fs::path desktop = desktops / "anchorbolt-desktop.desktop";
+        write(desktop, autostartContent(binary, "/another/anchorbolt", false));
+        auto changed = autostartMissingOptions(call);
+        expect("own program mismatch refuses even with config key", changed.size() == 1 &&
+            changed[0].changed == "it runs another program: /another/anchorbolt");
+        expect("other app program only checks filename", autostartMissingOptions(refusalSettings(call), call.runPath, autostartEntries()).empty());
+        write(desktop, autostartContent(binary, fs::read_symlink("/proc/self/exe"), false));
+        fs::path unit = units / "anchorbolt-unit.service", drop = unit.string() + ".d";
+        fs::create_directory(drop);
+        write(drop / "override.conf", "[Service]\n");
+        changed = autostartMissingOptions(call);
+        string warningFix = autostartWarning(changed);
+        expect("drop-in warning asks to remove files", warningFix.find("remove the files in " + drop.string()) != string::npos &&
+            warningFix.find("autostart on") == string::npos);
+        fs::remove_all(drop);
         expect("entry config restores caps", commandCaps(call, true, true, "Control")["reboot"] == true);
         fs::remove(entryConfig);
         expect("cached config held", commandCaps(call, true, true, "Control")["reboot"] == true);
