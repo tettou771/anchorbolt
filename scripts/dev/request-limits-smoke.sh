@@ -12,7 +12,7 @@
 #   g. an authenticated heartbeat frame is acknowledged
 #   h. Linux FD exhaustion: operator/apps/MCP return 5xx, records/pair never 401;
 #      registry read logs are throttled, registries and acknowledged records survive
-#   i. a slow reader of the dashboard script gets a partial reply that ends by 60 s; normal downloads stay complete
+#   i. a slow dashboard script reply ends by 60 s (except macOS); normal curl gets the complete script
 #   j. deeply nested JSON is answered as malformed
 #
 #   scripts/dev/request-limits-smoke.sh [path to anchorbolt-server binary]
@@ -955,13 +955,25 @@ if ! ab_wait_until 30 ready "$SLOW_PID" "$SLOW_URL"; then
     result FAIL "i. serve did not start within 30 s"
     finish
 fi
-slow_reader() {
-    python3 -I - "$SLOW_PORT" "$T" <<'PYTHON'
+public_reply() {
+    python3 -I - "$SLOW_PORT" "$T" "$1" <<'PYTHON'
 import pathlib, re, socket, subprocess, sys, time
 port, scratch = int(sys.argv[1]), pathlib.Path(sys.argv[2])
 base = f"http://127.0.0.1:{port}"
 page = subprocess.check_output(["curl", "-fsS", "--max-time", "5", base + "/"], timeout=6)
 path = re.search(rb"/assets/dashboard\.[0-9a-f]+\.js", page).group().decode()
+if sys.argv[3] == "normal":
+    # A normal curl on this same small-buffer serve must get every byte.
+    head, output = scratch / "i-head", scratch / "i-script"
+    run = subprocess.run(["curl", "-fsS", "--max-time", "10", "-D", str(head), "-o", str(output), base + path], timeout=11)
+    normal_length = int(re.search(rb"(?im)^Content-Length: (\d+)\r?$", head.read_bytes()).group(1))
+    actual = output.stat().st_size
+    print(f"  i. normal curl: body={actual}/{normal_length} bytes", flush=True)
+    assert run.returncode == 0 and actual == normal_length, "normal download incomplete"
+    slow_length = scratch / "i-slow-length"
+    if slow_length.exists():
+        assert actual == int(slow_length.read_text()), "slow and normal reply lengths differ"
+    sys.exit(0)
 reply, eof = bytearray(), False
 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
@@ -1002,18 +1014,17 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
 headers, separator, body = reply.partition(b"\r\n\r\n")
 assert separator and headers.startswith(b"HTTP/1.1 200 "), "missing 200 response"
 full_length = int(re.search(rb"(?im)^Content-Length: (\d+)\r?$", headers).group(1))
+(scratch / "i-slow-length").write_text(str(full_length))
 print(f"  i. slow reader: EOF={eof}, elapsed={elapsed:.3f}s, body={len(body)}/{full_length} bytes, wire={len(reply)} bytes", flush=True)
-# A normal curl on this same small-buffer serve must still get every byte.
-head, output = scratch / "i-head", scratch / "i-script"
-run = subprocess.run(["curl", "-fsS", "--max-time", "10", "-D", str(head), "-o", str(output), base + path], timeout=11)
-normal_length = int(re.search(rb"(?im)^Content-Length: (\d+)\r?$", head.read_bytes()).group(1))
-actual = output.stat().st_size
-print(f"  i. normal curl: body={actual}/{normal_length} bytes", flush=True)
-assert run.returncode == 0 and actual == normal_length == full_length, "normal download incomplete"
 assert eof and 30 <= elapsed <= 60 and len(body) < full_length, "slow reader did not end within 60 s with a partial reply"
 PYTHON
 }
-check "i. slow public reply ends by 60 s (partial); normal curl receives the complete script" slow_reader
+if [ "$(ab_os)" = macos ]; then
+    result SKIP "i. slow public reply ends by 60 s (partial): the whole script (~115 KB) fits the macOS receive buffer; serve has nothing left to stop"
+else
+    check "i. slow public reply ends by 60 s (partial)" public_reply slow
+fi
+check "i. normal curl receives the complete script" public_reply normal
 # j. JSON from outside is limited in nesting depth; deeper input is treated as malformed.
 DEPTH_HELPER=$(cd "$(dirname "$0")" && pwd)/json-depth-smoke.py
 check "j. deeply nested JSON is answered as malformed" \
