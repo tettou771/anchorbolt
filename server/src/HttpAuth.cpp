@@ -765,6 +765,25 @@ int cmdSelftest(const vector<string>& args) {
               failedRaise.queued == queued - 20 && failedRaise.shrunk && !failedRaise.insufficient);
         cout << "File limits: 7 arithmetic cases (auth-selftest)" << endl;
     }
+    {
+        using namespace serveimpl;
+        struct BacklogCase { int threads; size_t queued; int expected; };
+        for (const auto& c : vector<BacklogCase>{{1, 0, 128}, {2, 0, 128}, {8, 0, 192},
+                                               {256, 0, 3168}, {8, 80, 144}, {8, 16, 128}}) {
+            check("listen backlog pool and queue", listenBacklog(c.threads, c.queued) == c.expected);
+        }
+        struct TextCase { optional<int> cap; const char* name; const char* expected; };
+        for (const auto& c : vector<TextCase>{
+                {nullopt, "", "listen backlog 192"},
+                {4096, "net.core.somaxconn", "listen backlog 192"},
+                {192, "net.core.somaxconn", "listen backlog 192"},
+                {128, "net.core.somaxconn", "listen backlog 192 (net.core.somaxconn allows 128)"},
+                {128, "kern.ipc.somaxconn", "listen backlog 192 (kern.ipc.somaxconn allows 128)"}}) {
+            check("listen backlog cap text", listenBacklogText(192, c.cap, c.name) == c.expected);
+        }
+        cout << "Listen backlog: 6 arithmetic and 5 text cases (auth-selftest)" << endl;
+    }
+    serveimpl::serveListenerSelftest(check);
 
     // Fake chunks and a clock advanced by the reader exercise both POST
     // adapters, including a handler that overwrites an aborted read's reply.

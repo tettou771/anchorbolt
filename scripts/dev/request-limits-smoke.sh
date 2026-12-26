@@ -14,6 +14,7 @@
 #      registry read logs are throttled, registries and acknowledged records survive
 #   i. a slow dashboard script reply ends by 60 s (except macOS); normal curl gets the complete script
 #   j. deeply nested JSON is answered as malformed
+#   k. Linux listener Send-Q fits the pool burst, subject to somaxconn
 #
 #   scripts/dev/request-limits-smoke.sh [path to anchorbolt-server binary]
 #
@@ -92,6 +93,36 @@ finish() {
     exit 1
 }
 ready() { kill -0 "$1" 2>/dev/null && [ "$(curl -s --max-time 1 -o /dev/null -w '%{http_code}' "$2/")" = 200 ]; }
+listen_backlog() {  # port, requested minimum
+    local port=$1 minimum=$2 cap listeners
+    if [ "$(uname -s)" != Linux ]; then
+        result SKIP "k. listen backlog: effective Send-Q check needs Linux ss"
+        return
+    fi
+    if ! command -v ss >/dev/null; then
+        result SKIP "k. listen backlog: ss is missing"
+        return
+    fi
+    if ! read -r cap < /proc/sys/net/core/somaxconn || [[ ! $cap =~ ^[0-9]+$ ]]; then
+        result SKIP "k. listen backlog: cannot read net.core.somaxconn"
+        return
+    fi
+    [ "$cap" -ge "$minimum" ] || minimum=$cap
+    # Without socket diagnostics (some containers) ss fails, or shows 0.
+    if ! listeners=$(ss -Hltn "src 127.0.0.1:$port") ||
+        [ "$(awk '{print $3}' <<< "$listeners")" = 0 ]; then
+        result SKIP "k. listen backlog: ss cannot read it here"
+        return
+    fi
+    if awk -v minimum="$minimum" '
+        NF < 3 || $3 !~ /^[0-9]+$/ || $3 < minimum { bad = 1 }
+        END { exit (NR == 0 || bad) }
+    ' <<< "$listeners"; then
+        result PASS "k. port $port listener Send-Q at least $minimum"
+    else
+        result FAIL "k. port $port listener missing or Send-Q below $minimum"
+    fi
+}
 req() { CODE=$(curl -s --max-time 5 -o "$T/body" -D "$T/head" -w '%{http_code}' "$@"); }
 login() {  # URL, operator token, cookie jar, raw Cookie header file
     req -c "$3" -H 'Content-Type: application/json' \
@@ -485,6 +516,7 @@ printf '%s' "$TOKEN" > "$T/agent.token"
 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --threads 2 > "$T/serve.log" 2>&1 &
 SERVE_PID=$!; ab_track_pid "$SERVE_PID"
 if ! ab_wait_until 30 ready "$SERVE_PID" "$URL"; then result FAIL "serve did not start within 30 s"; finish; fi
+listen_backlog "$PORT" 128
 
 check "a. anonymous records, no 100 Continue, within 2 s" trickle auth /api/v/smk/records POST "$FRAMES" - expect
 check "a. anonymous control within 2 s" trickle auth /api/v/smk/control POST application/json - -
@@ -523,6 +555,7 @@ OPEN_URL=http://127.0.0.1:$OPEN_PORT
 "$SBIN" serve --data "$T/c3-data" --port "$OPEN_PORT" --bind 127.0.0.1 --threads 2 > "$T/c3-serve.log" 2>&1 &
 OPEN_PID=$!; ab_track_pid "$OPEN_PID"
 if ! ab_wait_until 30 ready "$OPEN_PID" "$OPEN_URL"; then result FAIL "c3. open serve did not start within 30 s"; finish; fi
+listen_backlog "$OPEN_PORT" 128
 for mode in closed open; do
     if [ "$mode" = closed ]; then
         C3_PORT=$PORT C3_PID=$SERVE_PID C3_COOKIE=$T/cookie
@@ -676,6 +709,7 @@ if [ -z "$FD_OP" ] || [ -z "$FD_TOKEN" ]; then result FAIL "h. CLI credentials m
 ) > "$T/fd-serve.log" 2>&1 &
 FD_PID=$!; ab_track_pid "$FD_PID"
 if ! ab_wait_until 30 ready "$FD_PID" "$FD_URL"; then result FAIL "h. serve did not start within 30 s"; finish; fi
+listen_backlog "$FD_PORT" 128
 if ! login "$FD_URL" "$FD_OP" "$T/fd-cookies" "$T/fd-cookie"; then result FAIL "h. login failed"; finish; fi
 req -b "$T/fd-cookies" -H 'Content-Type: application/json' \
     -d '{"app":"fdpair"}' "$FD_URL/api/admin/pair-code"
@@ -975,6 +1009,7 @@ if ! ab_wait_until 30 ready "$SLOW_PID" "$SLOW_URL"; then
     result FAIL "i. serve did not start within 30 s"
     finish
 fi
+listen_backlog "$SLOW_PORT" 128
 public_reply() {
     python3 -I - "$SLOW_PORT" "$T" "$1" <<'PYTHON'
 import pathlib, re, socket, subprocess, sys, time
@@ -1056,6 +1091,7 @@ check "j. server stopped" wait "$SERVE_PID"
     > "$T/depth-restart.log" 2>&1 &
 SERVE_PID=$!; ab_track_pid "$SERVE_PID"
 if ab_wait_until 30 ready "$SERVE_PID" "$URL"; then
+    listen_backlog "$PORT" 128
     check "j. session after restart" login "$URL" "$OP" "$T/cookies" "$T/cookie"
     check "j. app health unchanged after restart" \
         python3 -I "$DEPTH_HELPER" "$PORT" "$SERVE_PID" "$T" "$VER" restored
@@ -1067,6 +1103,7 @@ OPEN_URL=http://127.0.0.1:$OPEN_PORT
     > "$T/open-serve.log" 2>&1 &
 OPEN_PID=$!; ab_track_pid "$OPEN_PID"
 if ab_wait_until 30 ready "$OPEN_PID" "$OPEN_URL"; then
+    listen_backlog "$OPEN_PORT" 128
     check "j. open MCP deeply nested JSON is answered as malformed" \
         python3 -I "$DEPTH_HELPER" "$OPEN_PORT" "$OPEN_PID" "$T" "$VER" open
 else

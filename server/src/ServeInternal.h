@@ -65,6 +65,9 @@ struct FileLimitPlan {
 };
 // UINT64_MAX represents an unlimited soft/hard descriptor limit.
 FileLimitPlan fileLimitPlan(int threads, uint64_t soft, uint64_t hard);
+int listenBacklog(int threads, size_t queued);
+string listenBacklogText(int requested, optional<int> cap, const string& name);
+void serveListenerSelftest(const function<void(const string&, bool)>& check);
 
 extern proto::Range g_protoRange;  // Set before HTTP workers start.
 

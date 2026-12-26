@@ -19,6 +19,7 @@
 
 #include "Serve.h"
 #include "ServeInternal.h"
+#include "ServeListener.h"
 #include "DashboardFiles.h"
 #include "HostCheck.h"
 #include "HttpAuth.h"
@@ -68,6 +69,9 @@
 #include <limits.h>
 #include <sys/stat.h>
 #endif
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 #include "common/DataDir.h"
 #include "common/Sink.h"
@@ -88,6 +92,38 @@ namespace fs = std::filesystem;
 
 namespace serveimpl {
 proto::Range g_protoRange = proto::processRange();
+int listenBacklog(int threads, size_t queued) {
+    size_t workers = (size_t)threads * kThreadGrowth + kMaxLiveStreams;
+    size_t queue = queued ? queued : kQueuedPerWorker * workers;
+    // Connections wait in the kernel until accepted; fit what the pool can
+    // take in one burst. Pending connections use none of serve's descriptors.
+    return (int)max<size_t>(128, workers + queue);
+}
+
+string listenBacklogText(int requested, optional<int> cap, const string& name) {
+    string text = "listen backlog " + to_string(requested);
+    if (cap && *cap < requested)
+        text += " (" + name + " allows " + to_string(*cap) + ")";
+    return text;
+}
+
+static string configuredBacklogText(int requested) {
+    optional<int> cap;
+    string name;
+#ifdef __linux__
+    name = "net.core.somaxconn";
+    ifstream file("/proc/sys/net/core/somaxconn");
+    int value;
+    if (file >> value && value >= 0) cap = value;
+#elif defined(__APPLE__)
+    name = "kern.ipc.somaxconn";
+    int value;
+    size_t size = sizeof(value);
+    if (sysctlbyname(name.c_str(), &value, &size, nullptr, 0) == 0 && value >= 0) cap = value;
+#endif
+    return listenBacklogText(requested, cap, name);
+}
+
 FileLimitPlan fileLimitPlan(int threads, uint64_t soft, uint64_t hard) {
     size_t workers = (size_t)threads * kThreadGrowth + kMaxLiveStreams;
     size_t queued = kQueuedPerWorker * workers;
@@ -555,11 +591,12 @@ int cmdServe(const vector<string>& args) {
 
     g_cookieNames = httpauth::cookieNamesFor(opt.publicUrl);
     g_publicUrlSet = !opt.publicUrl.empty();
-    httplib::Server svr;
+    ServeListener svr;
     httpauth::RouteRecorder routes(svr);
     shared_ptr<oidc::Client> oidcClient;
     if (opt.oidcEnabled) oidcClient = make_shared<oidc::Client>(opt.oidcConfig);
     opt.httpQueueSize = configureFileLimit(opt.threads);
+    int backlog = listenBacklog(opt.threads, opt.httpQueueSize);
     mountRoutes(svr, routes, opt, dataDir, oidcClient);
     auto problems = httpauth::routeProblems(routes.seen());
     if (!problems.empty()) {
@@ -820,7 +857,8 @@ int cmdServe(const vector<string>& args) {
     logNotice("anchorbolt") << "fleet server on http://"
                             << (opt.bindAddr.empty() ? "localhost" : opt.bindAddr) << ":" << opt.port
                             << " (data " << dataDir.string() << ", " << opt.threads
-                            << " HTTP worker threads" << (opt.requireAuth ? ", auth required" : "") << ")";
+                            << " HTTP worker threads, " << configuredBacklogText(backlog)
+                            << (opt.requireAuth ? ", auth required" : "") << ")";
     if (proto::processRange().min < opt.protoRange.min)
         logNotice("anchorbolt") << "venues older than protocol " << proto::to_string(opt.protoRange.min)
                                 << " are refused (--proto-min)";
@@ -860,16 +898,12 @@ int cmdServe(const vector<string>& args) {
     // systems without IPv6.
     // Venues can reach serve from here on: the restart grace starts now.
     g_serveStart = steadySec(chrono::steady_clock::now());
-    bool ok;
-    if (!opt.bindAddr.empty()) {
-        ok = svr.listen(opt.bindAddr, opt.port);
-    } else {
-        ok = svr.listen("::", opt.port);
-        if (!ok && !g_stop) {
-            logNotice("anchorbolt") << "IPv6 listen unavailable; falling back to IPv4";
-            ok = svr.listen("0.0.0.0", opt.port);
-        }
-    }
+    vector<ListenAddress> addresses = opt.bindAddr.empty()
+        ? vector<ListenAddress>{{"::", AF_UNSPEC}, {"0.0.0.0", AF_UNSPEC}}
+        : vector<ListenAddress>{{opt.bindAddr, AF_UNSPEC}};
+    bool ok = svr.listenInOrder(addresses, opt.port, backlog, g_stop, [] {
+        logNotice("anchorbolt") << "IPv6 listen unavailable; falling back to IPv4";
+    });
     bool stoppedBySignal = g_stop.load();
     g_stop = true;
     stopWatcher.join();
