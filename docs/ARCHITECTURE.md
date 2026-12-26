@@ -894,8 +894,10 @@ limit a poll is answered at once and the venue polls at its interval. A held
 poll looks once a second whether its connection is still there, and `serve`
 answers all of them first when it stops. The open-file limit is raised to fit
 the workers and the queue; where the system does not allow it, fewer polls are
-held before the queue gets shorter, and the startup log says so. A limit on
-threads (systemd `TasksMax=`) has to leave room for the whole pool. Replies are sent with `TCP_NODELAY`, so a reply in two
+held before the queue gets shorter. A task limit on Linux (systemd `TasksMax=`,
+a container's pids limit) lowers the number too, so that the pool and 16 other
+threads fit in it. The startup log says when fewer are held than asked for.
+Replies are sent with `TCP_NODELAY`, so a reply in two
 parts (headers, then a thumbnail) does not wait for the client's delayed ACK,
 and with `TCP_NOTSENT_LOWAT` 64 KB (Linux, macOS), so a write waits while more
 than that is still unsent instead of the kernel taking megabytes ahead: a slow

@@ -534,7 +534,7 @@ sudo systemctl enable --now anchorbolt-serve@1
 
 - **`DynamicUser=yes` に `User=ab-t%i` を添える。** `DynamicUser=yes` だけだとユーザー名がテンプレート名から決まり、全インスタンスが同じ uid で動きます——同じ uid のプロセス同士はシグナルを送り合えます。テナントごとにユーザーを分ければ互いに手が届きません。
 - **インスタンスごとの `StateDirectory`。** 各テナントのデータは `/var/lib/private/anchorbolt-<n>`（0700、`/var/lib/anchorbolt-<n>` のリンク経由）に置かれ、他のテナントからは届きません。
-- **`MemoryHigh`／`MemoryMax` と `TasksMax`。** 1つのテナントがホスト全体を食い潰してはいけないからです。アイドルの serve は 10 MB を大きく下回りますが、ライブビューで 25〜35 MB 増え、それは返ってきません。128 MB ならその分の余裕があります。`--threads 4` の serve のスレッドは idle なら 10 本ほどですが、負荷がかかるとワーカーのプールが 4 × 4 + 32 = 48 本まで増え、待たせている control の poll（`--max-held-polls 32`）が1本ずつ足されて 80 本になります。`TasksMax=96` でプールと serve の他のスレッドの分を残します。venue が32台を超えるテナントもそのまま動きます（残りは3秒ごとに poll します）。もっと待たせるなら、`--max-held-polls` と `TasksMax` を同じ数だけ上げてください。どれもホストに合わせて調整してください。
+- **`MemoryHigh`／`MemoryMax` と `TasksMax`。** 1つのテナントがホスト全体を食い潰してはいけないからです。アイドルの serve は 10 MB を大きく下回りますが、ライブビューで 25〜35 MB 増え、それは返ってきません。128 MB ならその分の余裕があります。`--threads 4` の serve のスレッドは idle なら 10 本ほどですが、負荷がかかるとワーカーのプールが 4 × 4 + 32 = 48 本まで増え、待たせている control の poll（`--max-held-polls 32`）が1本ずつ足されて 80 本になります。`TasksMax=96` でプールと serve の他のスレッドの分を残します。venue が32台を超えるテナントもそのまま動きます（残りは3秒ごとに poll します）。もっと待たせるなら、`--max-held-polls` と `TasksMax` を同じ数だけ上げてください（serve が待たせるのは `TasksMax` に収まる数までです）。どれもホストに合わせて調整してください。
 
 **トークンのコマンド：** `token` は、そのテナント自身の dynamic user として、transient unit で実行します：
 

@@ -833,7 +833,7 @@ sudo systemctl enable --now anchorbolt-serve@1
   (`--max-held-polls 32`): 80, so `TasksMax=96` leaves room for the pool and
   serve's other threads. A tenant with more than 32 venues still works (the
   others poll every 3 s); to hold more, raise `--max-held-polls` and `TasksMax`
-  by the same number. Tune them to your host.
+  by the same number (serve holds only as many as fit in `TasksMax`). Tune them to your host.
 
 **Token commands.** Run `token` as the tenant's own dynamic user, in a
 transient unit:

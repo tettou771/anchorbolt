@@ -54,6 +54,7 @@ constexpr int kThreadGrowth = 4;
 constexpr int kMaxLiveStreams = 32;
 constexpr int kDefaultMaxHeldPolls = 256;
 constexpr int kMaxHeldPollsLimit = 2048;
+constexpr int kOtherThreads = 16;  // Listener, watchers, registrar, notifier and the like.
 inline size_t baseWorkerCount(int threads) { return (size_t)threads * kThreadGrowth + kMaxLiveStreams; }
 int maxControlWaitSec(int offlineAfterSec);
 extern int g_maxWaitSec;
@@ -75,6 +76,8 @@ FileLimitPlan fileLimitPlan(int threads, int held, uint64_t soft, uint64_t hard)
 int listenBacklog(int threads, size_t queued, int held);
 string listenBacklogText(int requested, optional<int> cap, const string& name);
 void serveListenerSelftest(const function<void(const string&, bool)>& check);
+int heldForTasks(int threads, int held, uint64_t taskLimit);
+uint64_t cgroupTaskLimit(const string& procSelfCgroup, const fs::path& root);
 
 extern proto::Range g_protoRange;  // Set before HTTP workers start.
 
@@ -99,7 +102,7 @@ struct ServeOptions {
     optional<string> allowCommands;  // --allow-commands: command groups sent to
                                      // venues (unset = all of them)
     size_t httpQueueSize = 0;  // Resolved at startup from RLIMIT_NOFILE; zero uses the default.
-    int    maxHeldPolls = kDefaultMaxHeldPolls;  // --max-held-polls; lowered at startup when files do not allow it
+    int    maxHeldPolls = kDefaultMaxHeldPolls;  // --max-held-polls; lowered at startup for file and task limits
     int    threads = kDefaultThreads;  // HTTP worker threads kept running
     int    liveMaxWidth = control::kLiveDefaultMaxWidth;  // live view frame width cap (px)
     bool   liveMaxWidthSet = false;  // ...given with --live-max-width (detail keeps it)

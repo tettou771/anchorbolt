@@ -42,6 +42,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <limits>
 #include <chrono>
 #include <cmath>
@@ -131,6 +132,58 @@ int maxControlWaitSec(int offlineAfterSec) {
     return min(control::kMaxWaitSec, (offlineAfterSec - 5) / 2);
 }
 int g_maxWaitSec = control::kMaxWaitSec;
+
+int heldForTasks(int threads, int held, uint64_t taskLimit) {
+    if (taskLimit == UINT64_MAX) return held;
+    uint64_t base = baseWorkerCount(threads) + kOtherThreads;
+    return taskLimit > base ? (int)min<uint64_t>(held, taskLimit - base) : 0;
+}
+
+uint64_t cgroupTaskLimit(const string& procSelfCgroup, const fs::path& root) {
+#ifdef __linux__
+    istringstream groups(procSelfCgroup);
+    string line;
+    while (getline(groups, line)) {
+        if (line.rfind("0::", 0) != 0) continue;
+        fs::path group(line.substr(3)), relative;
+        if (!group.is_absolute()) return UINT64_MAX;
+        for (const auto& part : group.relative_path()) {
+            if (part == "..") return UINT64_MAX;
+            if (part != "." && !part.empty()) relative /= part;
+        }
+        uint64_t limit = UINT64_MAX;
+        for (;;) {
+            ifstream in(root / relative / "pids.max");
+            string value, extra;
+            if ((in >> value) && !(in >> extra) && in.eof() && !in.bad()) {
+                uint64_t n = 0;
+                auto parsed = from_chars(value.data(), value.data() + value.size(), n);
+                if (parsed.ec == errc{} && parsed.ptr == value.data() + value.size())
+                    limit = min(limit, n);
+            }
+            if (relative.empty()) break;
+            relative = relative.parent_path();
+        }
+        return limit;
+    }
+#else
+    (void)procSelfCgroup;
+    (void)root;
+#endif
+    return UINT64_MAX;
+}
+
+static uint64_t processTaskLimit() {
+#ifdef __linux__
+    ifstream in("/proc/self/cgroup");
+    if (!in) return UINT64_MAX;
+    ostringstream contents;
+    contents << in.rdbuf();
+    return cgroupTaskLimit(contents.str(), "/sys/fs/cgroup");
+#else
+    return UINT64_MAX;
+#endif
+}
 
 FileLimitPlan fileLimitPlan(int threads, int held, uint64_t soft, uint64_t hard) {
     size_t workers = baseWorkerCount(threads);
@@ -622,6 +675,13 @@ int cmdServe(const vector<string>& args) {
     auto filePlan = configureFileLimit(opt.threads, opt.maxHeldPolls);
     opt.httpQueueSize = filePlan.queued;
     opt.maxHeldPolls = filePlan.held;
+    uint64_t taskLimit = processTaskLimit();
+    int held = heldForTasks(opt.threads, opt.maxHeldPolls, taskLimit);
+    if (held < opt.maxHeldPolls) {
+        logWarning("anchorbolt") << "this process may run " << taskLimit << " tasks: held control polls "
+            << held << " (asked for " << opt.maxHeldPolls << "); raise systemd TasksMax= to hold more";
+        opt.maxHeldPolls = held;
+    }
     g_agents.maxHeld = opt.maxHeldPolls;
     g_maxWaitSec = maxControlWaitSec(opt.offlineAfterSec);
     if (opt.maxHeldPolls > 0 && g_maxWaitSec < control::kMaxWaitSec) {

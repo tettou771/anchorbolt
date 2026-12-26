@@ -795,6 +795,75 @@ int cmdSelftest(const vector<string>& args) {
         cout << "Listen backlog: 9 arithmetic and 5 text cases (auth-selftest)" << endl;
     }
     serveimpl::serveListenerSelftest(check);
+    {
+        using namespace serveimpl;
+        check("task limit shrinks held polls", heldForTasks(4, 256, 96) == 32);
+        check("task limit exactly fits", heldForTasks(4, 32, 96) == 32);
+        check("task limit below base", heldForTasks(4, 256, 48) == 0);
+        check("task limit enough", heldForTasks(4, 256, 500) == 256);
+        check("task limit at base", heldForTasks(4, 256, 64) == 0);
+        check("task limit zero", heldForTasks(4, 256, 0) == 0);
+        check("task limit unlimited", heldForTasks(4, 256, UINT64_MAX) == 256);
+        check("task limit holding disabled", heldForTasks(4, 0, 96) == 0);
+        cout << "Task limits: 8 arithmetic cases (auth-selftest)" << endl;
+    }
+#ifdef __linux__
+    try {
+        using namespace serveimpl;
+        struct TempDir {
+            fs::path path;
+            ~TempDir() { if (!path.empty()) { error_code ec; fs::remove_all(path, ec); } }
+        } temp;
+        auto stamp = chrono::steady_clock::now().time_since_epoch().count();
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            auto path = fs::temp_directory_path() / ("auth-cgroup-" + to_string(stamp) + '-' + to_string(attempt));
+            if (fs::create_directory(path)) { temp.path = path; break; }
+        }
+        if (temp.path.empty()) throw runtime_error("cannot create cgroup test directory");
+        auto parent = temp.path / "parent";
+        auto child = parent / "child";
+        fs::create_directories(child);
+        auto write = [](const fs::path& dir, const string& value) {
+            ofstream out(dir / "pids.max");
+            out << value << '\n';
+            out.close();
+            if (!out) throw runtime_error("cannot write cgroup test limit");
+        };
+        const string group = "0::/parent/child\n";
+        write(temp.path, "200");
+        write(parent, "96");
+        write(child, "160");
+        check("cgroup parent is smallest", cgroupTaskLimit(group, temp.path) == 96);
+        write(child, "64");
+        check("cgroup child is smallest", cgroupTaskLimit(group, temp.path) == 64);
+        write(temp.path, "32");
+        check("cgroup root is smallest", cgroupTaskLimit(group, temp.path) == 32);
+        check("cgroup process at root", cgroupTaskLimit("0::/\n", temp.path) == 32);
+        check("cgroup no unified line", cgroupTaskLimit("1:pids:/parent/child\n", temp.path) == UINT64_MAX);
+        check("cgroup empty membership", cgroupTaskLimit("", temp.path) == UINT64_MAX);
+        check("cgroup parent traversal ignored",
+              cgroupTaskLimit("0::/parent/../parent/child\n", temp.path) == UINT64_MAX);
+        check("cgroup leading parent traversal ignored",
+              cgroupTaskLimit("0::/../parent/child\n", temp.path) == UINT64_MAX);
+        for (const auto& dir : {temp.path, parent, child}) write(dir, "max");
+        check("cgroup unlimited everywhere", cgroupTaskLimit(group, temp.path) == UINT64_MAX);
+        for (const string value : {"garbage", "96junk", "96 extra", "-1", "+96", "18446744073709551616", ""}) {
+            write(child, value);
+            check("cgroup invalid limit " + value, cgroupTaskLimit(group, temp.path) == UINT64_MAX);
+        }
+        write(parent, "96");
+        write(child, "garbage");
+        check("cgroup invalid child keeps parent limit", cgroupTaskLimit(group, temp.path) == 96);
+        for (const auto& dir : {temp.path, parent, child}) fs::remove(dir / "pids.max");
+        check("cgroup missing limits", cgroupTaskLimit(group, temp.path) == UINT64_MAX);
+        write(parent, "96");
+        check("cgroup missing child keeps parent limit", cgroupTaskLimit(group, temp.path) == 96);
+        check("cgroup skips legacy line",
+              cgroupTaskLimit("1:pids:/elsewhere\n" + group, temp.path) == 96);
+    } catch (const exception& e) {
+        check(string("cgroup limits: ") + e.what(), false);
+    }
+#endif
 
     // Fake chunks and a clock advanced by the reader exercise both POST
     // adapters, including a handler that overwrites an aborted read's reply.
