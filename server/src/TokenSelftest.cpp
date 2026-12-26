@@ -248,7 +248,7 @@ int cmdSelftest(const vector<string>& args) {
                 for (const string file : {"tokens", "groups", "apps"})
                     if (file != name || bad != "directory") before[file] = dir.raw(file);
                 check("migration reports " + name + " " + bad,
-                      serveimpl::migrateDataDir(dir.path) == dir.file(name));
+                      serveimpl::migrateDataDir(dir.path) == "cannot read " + dir.file(name).string());
                 bool unchanged = !fs::exists(dir.path / "config") && !fs::exists(dir.path / "state") &&
                                  !fs::exists(dir.path / "apps");
                 for (auto& [file, bytes] : before) unchanged = unchanged && dir.raw(file) == bytes;
@@ -257,17 +257,96 @@ int cmdSelftest(const vector<string>& args) {
             }
         }
         {
+            const map<string, string> flat = {
+                {"tokens", "{\"app\":\"hash\"}"},
+                {"groups", "{\"app\":\"east\"}"},
+                {"apps", "{\"app\":{\"hidden\":true,\"lastSeen\":123,\"health\":{\"fps\":60}}}"},
+                {"operators", " {\"alice\":{\"role\":\"admin\"}}\r\n"},
+                {"shares", "{\"share\":{}}\n\n"},
+                {"sinks", " [1, 2]\n"},
+                {"sessions", "{\"session\":{}}\r\n"},
+                {"codes", " {\"code\":{}} "},
+                {"approvals", "garbage preserved without parsing\n"}
+            };
+            const map<string, string> destinations = {
+                {"operators", "config/operators.json"}, {"shares", "config/shares.json"},
+                {"sinks", "config/notify.json"}, {"sessions", "state/sessions.json"},
+                {"codes", "state/codes.json"}, {"approvals", "state/approvals.json"}
+            };
+            auto bytes = [](const fs::path& path) {
+                ifstream in(path, ios::binary);
+                return string(istreambuf_iterator<char>(in), {});
+            };
+            auto seed = [&](const TempDir& dir) {
+                for (auto& [name, data] : flat)
+                    ofstream(dir.path / (name + ".json"), ios::binary) << data;
+                fs::create_directory(dir.path / "app");
+                ofstream(dir.path / "app" / "log.txt", ios::binary) << "app log\n";
+                fs::create_directory(dir.path / "approval-decisions");
+                ofstream(dir.path / "approval-decisions" / "decision.txt", ios::binary) << "decision\n";
+                fs::create_directory(dir.path / "config.new");
+                ofstream(dir.path / "config.new" / "stale") << "interrupted attempt";
+            };
+            auto migrated = [&](const TempDir& dir) {
+                check("migration merges roster", dir.read("apps") == Json({{"app", {{"token", "hash"}, {"group", "east"}, {"hidden", true}}}}));
+                Json health = jsafe::parse(bytes(dir.path / "state" / "apps-health.json"));
+                check("migration keeps health", health == Json({{"app", {{"lastSeen", 123}, {"health", {{"fps", 60}}}}}}));
+                bool exact = true, gone = true;
+                for (auto& [name, to] : destinations)
+                    exact = exact && bytes(dir.path / to) == flat.at(name);
+                for (auto& [name, data] : flat)
+                    gone = gone && !fs::exists(dir.path / (name + ".json"));
+                check("migration copies every small file byte-identically", exact);
+                check("migration removes flat originals", gone);
+                check("migration moves per-app content", !fs::exists(dir.path / "app") &&
+                      bytes(dir.path / "apps" / "app" / "log.txt") == "app log\n");
+                check("migration moves approval decisions", !fs::exists(dir.path / "approval-decisions") &&
+                      bytes(dir.path / "state" / "approval-decisions" / "decision.txt") == "decision\n");
+                check("migration replaces leftover config.new", !fs::exists(dir.path / "config.new") &&
+                      !fs::exists(dir.path / "config" / "stale") && !fs::exists(dir.path / "apps" / "config.new"));
+            };
+            bool succeeded = false;
+            for (int failAt = 1; failAt <= 16; ++failAt) {
+                TempDir dir;
+                seed(dir);
+                string problem;
+                {
+                    FailWrite fail(failAt);
+                    problem = serveimpl::migrateDataDir(dir.path);
+                }
+                if (problem.empty()) {
+                    succeeded = true;
+                    check("migration exercised every write failure", failAt == 9);
+                    migrated(dir);
+                    break;
+                }
+                check("migration reports write failure " + to_string(failAt),
+                      problem.find("cannot write " + dir.data()) == 0);
+                bool unchanged = !fs::exists(dir.path / "config") && !fs::exists(dir.path / "config.new") &&
+                                 !fs::exists(dir.path / "state") && !fs::exists(dir.path / "apps");
+                for (auto& [name, data] : flat)
+                    unchanged = unchanged && bytes(dir.path / (name + ".json")) == data;
+                check("failed write leaves every original byte-identical", unchanged &&
+                      bytes(dir.path / "app" / "log.txt") == "app log\n" &&
+                      bytes(dir.path / "approval-decisions" / "decision.txt") == "decision\n");
+                check("migration retries after a failed write", serveimpl::migrateDataDir(dir.path).empty());
+                migrated(dir);
+            }
+            check("migration succeeds after all injected failures", succeeded);
             TempDir dir;
-            dir.write("tokens", "{\"app\":\"hash\"}");
-            dir.write("groups", "{\"app\":\"east\"}");
-            dir.write("apps", "{\"app\":{\"hidden\":true,\"lastSeen\":123,\"health\":{\"fps\":60}}}");
-            check("valid flat layout migrates", serveimpl::migrateDataDir(dir.path).empty());
-            check("migration merges roster", dir.read("apps") == Json({{"app", {{"token", "hash"}, {"group", "east"}, {"hidden", true}}}}));
-            ifstream in(dir.path / "state" / "apps-health.json");
-            Json health = Json::parse(in);
-            check("migration keeps health", health["app"]["lastSeen"] == 123 && health["app"]["health"]["fps"] == 60);
-            check("migration removes flat originals", !fs::exists(dir.path / "tokens.json") &&
-                  !fs::exists(dir.path / "groups.json") && !fs::exists(dir.path / "apps.json"));
+            seed(dir);
+            fs::remove(dir.file("operators"));
+            fs::create_directory(dir.file("operators"));
+            check("migration reports unreadable operators",
+                  serveimpl::migrateDataDir(dir.path) == "cannot read " + dir.file("operators").string());
+            bool unchanged = !fs::exists(dir.path / "config") && !fs::exists(dir.path / "state") &&
+                             !fs::exists(dir.path / "apps") && fs::is_directory(dir.file("operators"));
+            for (auto& [name, data] : flat)
+                if (name != "operators") unchanged = unchanged && bytes(dir.path / (name + ".json")) == data;
+            check("unreadable operators leaves everything untouched", unchanged &&
+                  bytes(dir.path / "config.new" / "stale") == "interrupted attempt" &&
+                  bytes(dir.path / "app" / "log.txt") == "app log\n" &&
+                  bytes(dir.path / "approval-decisions" / "decision.txt") == "decision\n");
         }
         {
             TempDir dir;
@@ -288,6 +367,40 @@ int cmdSelftest(const vector<string>& args) {
             string bytes(istreambuf_iterator<char>(in), {});
             check("bad health replaces the unreadable copy with its exact bytes",
                   !fs::exists(health) && bytes == bad);
+        }
+        for (const string bad : {"garbage\n", "[]\n", "directory"}) {
+            TempDir dir(true);
+            fs::path approvals = dir.path / "state" / "approvals.json";
+            fs::path aside = approvals.string() + ".unreadable";
+            serveimpl::loadApprovals(dir.path);
+            check("missing approvals stay missing", !fs::exists(approvals) && !fs::exists(aside));
+            if (bad == "directory") fs::create_directory(approvals);
+            else { ofstream out(approvals); out << bad; }
+            { ofstream out(aside); out << "older unreadable approvals"; }
+            serveimpl::loadApprovals(dir.path);
+            if (bad == "directory") {
+                check("unreadable approvals directory moves aside",
+                      !fs::exists(approvals) && fs::is_directory(aside));
+            } else {
+                ifstream in(aside);
+                string bytes(istreambuf_iterator<char>(in), {});
+                check("bad approvals replace the unreadable copy with exact bytes",
+                      !fs::exists(approvals) && bytes == bad);
+            }
+        }
+        {
+            TempDir dir(true);
+            fs::path approvals = dir.path / "state" / "approvals.json";
+            Json all = {{"approved", {{"app", "app"}, {"action", "reboot"},
+                                     {"status", "approved"}, {"outcome", "ok"}}}};
+            { ofstream out(approvals); out << all.dump(); }
+            serveimpl::loadApprovals(dir.path);
+            auto it = serveimpl::g_approvals.find("approved");
+            check("valid approvals still load", it != serveimpl::g_approvals.end() &&
+                  it->second.app == "app" && it->second.action == "reboot" &&
+                  it->second.status == "approved" && it->second.outcome == "ok" &&
+                  fs::exists(approvals) && !fs::exists(approvals.string() + ".unreadable"));
+            serveimpl::g_approvals.clear();
         }
         {
             TempDir dir(true);

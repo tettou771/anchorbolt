@@ -792,7 +792,7 @@ string spoolTag(const string& spool);
 void loadRecPos(const fs::path& appDir, const string& id, RecIngest& ing);
 bool saveRecPos(const fs::path& appDir, RecIngest& ing, PosSync sync);
 string withUtcOffset(const string& stamp);
-fs::path migrateDataDir(const fs::path& dataDir);
+string migrateDataDir(const fs::path& dataDir);
 
 // Defined in ServeRecordIngest.cpp.
 int64_t messageSteadyMs(chrono::steady_clock::time_point now);
