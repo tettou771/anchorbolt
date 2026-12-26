@@ -208,8 +208,9 @@ int rosterLimitSec() {
 
 // The parsed roster, kept between requests: agent auth reads it on every
 // ingest request, and parsing it each time costs O(apps) per request. Reused
-// while the registry files' stamps are unchanged; any write (serve's own or
-// `anchorbolt-server token ...` beside it) changes them. A read racing a write may
+// while the registry files' stamps are unchanged (FileStamp.h); any write
+// (serve's own or `anchorbolt-server token ...` beside it) changes them, and on
+// Linux and macOS so does a change of permissions or owner. A read racing a write may
 // cache the new content under the old stamp; the next call just reloads. A
 // read that fails (unreadable, not valid JSON) is never cached: the previous
 // roster stays available for display, and briefly for access checks. With

@@ -636,7 +636,9 @@ the file; a missing file is normal on first start. If the roster becomes
 unreadable while running, `serve` keeps using the roster already in memory.
 While the file cannot be read, changes to it, including revoking a token, do
 not take effect, and after two minutes `serve` refuses venue requests (500)
-until it can read the file.
+until it can read the file. `serve` reads the file again when it was changed:
+on Linux and macOS that includes a change of permissions or owner; on Windows
+only a new size or modification time counts.
 
 At installation scale (a few MB/day/app) a file scan answers "the errors around
 2am last night" at ripgrep speed, and append-only files are crash-proof,
