@@ -634,7 +634,10 @@ migration-free, and readable with `less` when everything else is broken.
 **Ingest limits** (per app, from venues): thumbnails and status images over
 4 MiB are refused, an app may hold at most 32 named status images, and each
 endpoint has its own limit on the request body (413; the venue endpoints' are
-in [PROTOCOL.md](PROTOCOL.md#limits)). A refused record is logged; refused
+in [PROTOCOL.md](PROTOCOL.md#limits)). The dashboard's POST endpoints that take
+no body (log out, leave a share link, login code, clear events) refuse a
+`Content-Length` above 0 (400); an empty or chunked body there is treated as no
+body and is not read. A refused record is logged; refused
 request bodies are logged at most once a minute per status, with a count. JSON
 endpoints (`/mcp`, the dashboard API, and the venues' log and control requests)
 require `Content-Type: application/json`; `anchorbolt start` already sends it.

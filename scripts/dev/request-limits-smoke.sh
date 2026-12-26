@@ -350,6 +350,7 @@ async def hold(expected):
             _, lived = await probe(path, expected[path], framing[index % 3], peers=peers, quiet=True)
             counts[index] += 1
             lives.append(lived)
+            await asyncio.sleep(0.05)  # a load of clients, not a flood that uses up local ports
     async def sample():
         next_sample = time.monotonic()
         while time.monotonic() < end:
