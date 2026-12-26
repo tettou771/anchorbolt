@@ -101,7 +101,7 @@ minor は整数として比べるので、`"0.10"` は `"0.9"` より新しい�
 |---|---|---|---|
 | `0`（整数） | 0.12.0 | `/api/v/` の endpoint。server は自分と同じ AnchorBolt の version の venue だけを受け取る | `0` |
 | `"0.15"` | 0.15.0 | `proto` が文字列に。どの request と返事にも `protoMin` と `protoMax`。AnchorBolt の version が同じでなくてもよい | `"0.15"` |
-| `"0.16"` | 0.16.0 | venue が断る command を heartbeat が言う：header の `refuses`、body の `caps.call` と `caps.restart` | `"0.16"` |
+| `"0.16"` | 0.16.0 | venue が断る command を heartbeat が言う：header の `refuses`、body の `caps.call` と `caps.restart`。渡す物が出るまで control の返事を待たせられる：request の `waitSec`、返事の `waitSec` と `superseded` | `"0.16"` |
 
 この表の違う番号を話す venue と server は、どちら向きにも繋がりません：
 server は `version_mismatch` を返し、venue は古い側が upgrade されるまで data を
@@ -145,8 +145,9 @@ server は `version_mismatch` を返し、venue は古い側が upgrade され�
   （`408 bad_request`）。app ごとの endpoint は chunked の body も受け取り、この
   時間の上限はありません。server が最後まで読めなかった body は
   `400 bad_request` です。
-- **接続。** server が接続を残す（keep-alive 1秒）のは `/api/v/<app>/live` と、
-  速い段階の control の poll だけです。それ以外の返事は `Connection: close`。
+- **接続。** server が接続を残す（keep-alive 1秒）のは `/api/v/<app>/live`、
+  速い段階の control の poll、待たせた control の poll の後だけです。それ以外の
+  返事は `Connection: close`。
 
 app ごとの endpoint での確かめる順：app id（`400 bad_request`）、token
 （`401 unauthorized`、app の registry が読めない時は `500 server_error`）、
@@ -455,7 +456,8 @@ request（JSON）：
 | `uptime` | i64 | 秒 | no（−1） | venue のマシンの起動からの時間（単調）、−1 = 不明。reboot したかの判断に使います |
 | `ack` | string[] | — | no | 受け取った command の id（server は256まで読む） |
 | `results` | object[] | — | no | 終わった command（server は64まで読む）、下 |
-| `closing` | bool | — | no | 終わる前の最後の poll：新しい物は渡さない |
+| `closing` | bool | — | no | 終わる前の最後の poll：新しい物は渡さず、返事も待たせない |
+| `waitSec` | int | 秒 | no（0） | 渡す物が無ければ、この秒数まで返事を待たせてよい。0 以下 = すぐ返す |
 
 結果：`{"id": "<command の id>", "ok": true, "result": {...}}` か `{"id", "ok":
 false, "error": "<文>"}`。`result` は restart、update、rollback、reboot では
@@ -478,6 +480,8 @@ server を通り、server の disk には書きません。JSON で 8 MiB を超
 | `live` | object か `null` | — | `null` = stream しない。object = stream する、下 |
 | `pollMs` | int | ms | operator がその app の詳細ビューを開いている間 500、それ以外 3000。venue は 500〜3000 に収めます |
 | `want` | object | — | server が venue に頼む他の事。`{}` = 何も無し |
+| `waitSec` | int | 秒 | request が待ちを頼んだ時だけ：この request に与えた待ち、25 まで。0 = 待たせなかった |
+| `superseded` | string | — | 待たせていた poll を、同じ app の後の control request が返させた時だけ：`run` = 同じ run の request、`other` = 別の run の request（2つの `start` が1つの app id を使っている） |
 
 `want`：
 
@@ -516,13 +520,53 @@ venue は自分で止めます。
 入れ直します。別の run には渡しません。新しい run が来たら、server が呼び出し
 側に答えます（`the venue's anchorbolt restarted before answering`、reboot なら
 `uptime` による判定）。venue は id で重複を捨てます（最後の1024件を覚えて
-いる）。最後の poll から10秒は繋がっている扱いで、繋がっていない venue への
-command はすぐに失敗します。呼び出し側は結果を20秒（reboot は45秒）待ちます。
+いる）。[届く状態](#待たせた-poll)でない venue への command はすぐに失敗します。
+呼び出し側は結果を20秒（reboot は45秒）待ちます。
 
 keep-alive：poll が速い段階（返事に `live` の object か command がある、`pollMs`
 が 3000 未満、request に ack か結果がある、30秒以内に command を渡した、2秒
-以内にこの app から live の frame が来た）の間は接続を残し、それ以外は
-`Connection: close` で返します。
+以内にこの app から live の frame が来た）の間と、待たせた poll の後
+（`superseded` を除く）は接続を残し、それ以外は `Connection: close` で返します。
+
+### 待たせた poll
+
+`waitSec` が 0 より大きい control request は long poll です。ack と結果は、どの
+request とも同じく届いた時に片付けます。その時点で venue に渡す command か `live`
+の object があれば、すぐ返します（`waitSec: 0`）。無ければ、与えた秒数まで返事を
+待たせます：request が頼んだ秒数、上限は25秒。`--offline-after` が55秒より短い時は
+（`--offline-after` − 5）/ 2 まで下げ、その間に request が2本は着くようにします。
+次のどれかが起きるとすぐ返します：
+
+- この app への command か live の入力が入った
+- browser が app の live か詳細ビューを見始めた
+- 同じ app の後の control request が着いた（run は問わない）：待たせていた方は
+  `superseded` 付き、command 無しで返り、後の方が代わりに待ちます。待たせる poll は
+  app ごとに1本です
+- server が止まる、または app の token が dashboard で取り消し・差し替えになった
+- 与えた秒数が尽きた
+
+返事の中身は、その時に着いた request が受け取る物と同じです。返す前に agent token
+をもう一度確かめます：通らなくなった token には `401 unauthorized` を返し、command は
+渡しません（app の registry が読めない時は、どの request とも同じ決まりで
+`500 server_error`）。
+
+待ちを頼んだ request への `waitSec: 0` は、待たせなかったという意味です：渡す物が
+あった、`closing` だった、body が 64 KiB を超えていた、または server が持てる本数
+（`serve --max-held-polls <n>`、既定 256、0 = 持たない）に達していた。venue は上の
+間隔で続けます。
+
+**次の request を送るのは venue です。** 返事の外から届く物はありません。待たせた
+poll の返事を受けたら、venue は次の control request を送ります。`superseded: "other"`
+の時以外はすぐに送ります。request の timeout は、頼んだ秒数より長くしてください。間に
+proxy がある時は、その返事待ちの timeout も同じです。
+
+**届く状態。** server が venue を届く相手と見て command を積むのは、app の poll を
+待たせている間と、最後の control request・live の frame・待たせた poll の終わりから
+10秒の間です。どちらなのかは `/api/apps` の `control` に出ます：`held`、`polling`、
+`gone`（`live` は前の2つで true）。接続が閉じられた poll は1秒ほどで終わります。
+venue が居なくなっても proxy が接続を開けたままにする時は、待ちが尽きるまで `held` の
+ままです。app が offline かどうかはこれでは決めません：一番新しい record の時刻
+（`--offline-after`）で決め、待たせている poll では決めません。
 
 ## POST /api/v/&lt;app&gt;/live
 
@@ -651,6 +695,7 @@ event log に1回だけこう書きます：
 | live の frame、crop | それぞれ 4 MiB（`413 too_large`） |
 | 1 request の control の ack、結果 | 256、64（それ以上は無視） |
 | 1つの返事の command | 32 |
+| 待たせる control の poll | app ごとに1本、全体で `serve --max-held-polls <n>`（0〜2048、既定 256、0 = 持たない）。1本は25秒まで。request の body は 64 KiB まで（超えたらすぐ返す、`waitSec: 0`） |
 | pairing の code | 6桁、600秒、1回限り。10分に10回の失敗で引き換えを止める |
 | log の batch（venue） | 500行、file の文で 256 KiB |
 | live | 毎秒30枚まで。`maxWidth` は 320〜3840 |
