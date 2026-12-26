@@ -46,15 +46,16 @@ using namespace tc;
 // HTTP worker threads: a fixed default sized for a small box instead of
 // httplib's hardware_concurrency()-based one. Under load the pool grows to
 // kThreadGrowth times this (a dashboard command waits up to 20 s on a worker,
-// a keep-alive connection holds one for up to 1 s idle), plus one per live
-// stream and held control poll. The queue budget includes live stream
-// workers but excludes held control polls. Extra threads exit once idle.
+// a keep-alive connection holds one for up to 1 s idle), plus live stream
+// workers. A connection holding a control poll adds one worker, through its
+// keep-alive wait. The queue budget excludes these held-poll workers.
+// Extra threads exit once idle.
 constexpr int kDefaultThreads = 8;
 constexpr int kThreadGrowth = 4;
 constexpr int kMaxLiveStreams = 32;
 constexpr int kDefaultMaxHeldPolls = 256;
 constexpr int kMaxHeldPollsLimit = 2048;
-constexpr int kOtherThreads = 16;  // Listener, watchers, registrar, notifier and the like.
+constexpr int kOtherThreads = 12;  // Listener, watchers, registrar, notifier and the like.
 inline size_t baseWorkerCount(int threads) { return (size_t)threads * kThreadGrowth + kMaxLiveStreams; }
 int maxControlWaitSec(int offlineAfterSec);
 extern int g_maxWaitSec;
@@ -76,8 +77,8 @@ FileLimitPlan fileLimitPlan(int threads, int held, uint64_t soft, uint64_t hard)
 int listenBacklog(int threads, size_t queued, int held);
 string listenBacklogText(int requested, optional<int> cap, const string& name);
 void serveListenerSelftest(const function<void(const string&, bool)>& check);
-int heldForTasks(int threads, int held, uint64_t taskLimit);
-uint64_t cgroupTaskLimit(const string& procSelfCgroup, const fs::path& root);
+int heldForTasks(int threads, int held, uint64_t tasksLeft);
+uint64_t cgroupTasksLeft(const string& procSelfCgroup, const fs::path& root);
 
 extern proto::Range g_protoRange;  // Set before HTTP workers start.
 
@@ -694,7 +695,8 @@ struct AgentChannel {
     // sent); agent = its AnchorBolt version (the control request's
     // "version"; "" = not sent); closing = the venue's last request before it
     // exits (nothing is handed to it). ticket: set for a control request, which
-    // ends the app's held poll and may be held itself (hold); live frames have none.
+    // ends the app's held poll and may be held itself (hold). A live frame
+    // from another run also supersedes the newest ticket.
     Json poll(const string& appId, const string& run, int64_t uptimeSec, const string& agent,
               const vector<string>& acks, const Json& results, bool closing, Ticket* ticket = nullptr) {
         Answers answers;
@@ -703,15 +705,15 @@ struct AgentChannel {
         {
             lock_guard<mutex> lock(mutex_);
             auto& a = apps[appId];
-            if (ticket) {
+            if (ticket || (!run.empty() && a.arrival > 0 && run != a.arrivalRun)) {
                 ++a.arrival;
                 a.arrivalRun = run;
                 if (a.held) {
                     releaseSlot(a);
                     a.cv.notify_all();
                 }
-                *ticket = {a.arrival, a.wakeGen, run};
             }
+            if (ticket) *ticket = {a.arrival, a.wakeGen, run};
             cmds = collect(appId, a, run, uptimeSec, agent, acks, results, closing, answers, late);
         }
         finish(answers, late);

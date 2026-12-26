@@ -4,10 +4,10 @@
 
 #include "ServeInternal.h"
 #include "Serve.h"
+#include "HttpTaskQueue.h"
 
 #include <climits>
 #include <iostream>
-#include <random>
 #include <stdexcept>
 #include <thread>
 
@@ -24,6 +24,108 @@ using HoldResult = AgentChannel::HoldResult;
 struct FinishThreads {
     function<void()> finish;
     ~FinishThreads() { finish(); }
+};
+
+// A fixed, repeatable sequence of small numbers to vary the stress cases.
+struct Sequence {
+    uint32_t state;
+    uint32_t below(uint32_t bound) {
+        state = state * 1664525u + 1013904223u;
+        return (state >> 16) % bound;
+    }
+};
+
+struct ObservedPool : httplib::TaskQueue {
+    unique_ptr<httplib::TaskQueue> pool;
+    function<void()> admitted;
+    ObservedPool(size_t base, size_t held, function<void()> observe)
+        : pool(makeHttpPool(base, base + held)), admitted(std::move(observe)) {}
+    bool enqueue(function<void()> job) override {
+        admitted();
+        return pool->enqueue(std::move(job));
+    }
+    void shutdown() override { pool->shutdown(); }
+};
+
+struct ObservedQueue : HttpTaskQueue {
+    using HttpTaskQueue::HttpTaskQueue;
+    // Called by the pool at admission, under the queue's lock.
+    bool withinRoom() const { return running_ <= baseWorkers_ + min(credits_, maxHeld_); }
+};
+
+struct QueueTest {
+    mutex mutex_;
+    condition_variable changed;
+    set<int> started, ended;
+    map<int, int> actions, completed;
+    bool release = false, shut = false;
+    atomic<bool> stopping{false}, valid{true};
+    atomic<int> admitted{0};
+    unique_ptr<ObservedQueue> queue;
+
+    QueueTest(size_t base = 2, size_t held = 1, size_t queued = 2) {
+        auto pool = make_unique<ObservedPool>(base, held, [this] {
+            if (!stopping && !queue->withinRoom()) valid = false;
+            ++admitted;
+        });
+        queue = make_unique<ObservedQueue>(base, held, queued, std::move(pool), [this] {
+            stopping = true;
+            lock_guard<mutex> lock(mutex_);
+            release = true;
+            changed.notify_all();
+        });
+    }
+    ~QueueTest() { shutdown(); }
+    void shutdown() {
+        if (shut) return;
+        queue->shutdown();
+        shut = true;
+    }
+    template<class F> void await(F condition) {
+        unique_lock<mutex> lock(mutex_);
+        if (!changed.wait_for(lock, chrono::seconds(5), condition))
+            throw runtime_error("queue condition not reached within 5 s");
+    }
+    bool add(int id) {
+        return queue->enqueue([this, id] {
+            unique_lock<mutex> lock(mutex_);
+            started.insert(id);
+            changed.notify_all();
+            while (!release) {
+                changed.wait(lock, [&] { return release || actions[id] != 0; });
+                if (release) break;
+                int action = actions[id];
+                actions[id] = 0;
+                lock.unlock();
+                if (action == 1) {
+                    HttpTaskQueue::takeCredit();
+                    HttpTaskQueue::takeCredit();
+                } else if (action == 2) {
+                    HttpTaskQueue::returnCredit();
+                    HttpTaskQueue::returnCredit();
+                }
+                lock.lock();
+                completed[id] = action;
+                changed.notify_all();
+                if (action == 3) break;
+            }
+            ended.insert(id);
+            changed.notify_all();
+        });
+    }
+    void act(int id, int action) {
+        {
+            lock_guard<mutex> lock(mutex_);
+            actions[id] = action;
+            completed[id] = 0;
+            changed.notify_all();
+        }
+        await([&] { return completed[id] == action; });
+    }
+    bool pending(int id) {
+        unique_lock<mutex> lock(mutex_);
+        return !changed.wait_for(lock, chrono::milliseconds(20), [&] { return started.count(id); });
+    }
 };
 
 struct ChannelTest {
@@ -334,6 +436,55 @@ int cmdControlSelftest(const vector<string>& args) {
         f.channel.wake("a");
         expect(f.get(held).end == End::Woken, "live frame leaves holder wakeable");
     });
+    for (bool woken : {false, true}) {
+        test(woken ? "live frame after wake" : "live frame supersedes hold", [&](ChannelTest& f) {
+            auto ticket = f.poll("a", "A");
+            mutex gateMutex;
+            condition_variable gate;
+            bool entered = false, release = false;
+            FinishThreads finish{[&] {
+                { lock_guard<mutex> lock(gateMutex); release = true; gate.notify_all(); }
+                f.join();
+            }};
+            auto held = f.hold(ticket, "a", 25, [&] {
+                if (woken) return false;
+                unique_lock<mutex> lock(gateMutex);
+                entered = true;
+                gate.notify_all();
+                return !gate.wait_for(lock, chrono::seconds(5), [&] { return release; });
+            });
+            if (woken) f.held();
+            else {
+                unique_lock<mutex> lock(gateMutex);
+                if (!gate.wait_for(lock, chrono::seconds(5), [&] { return entered; }))
+                    throw runtime_error("live frame gate did not start");
+            }
+            auto caller = f.start([&] { return f.channel.command("a", {{"action", "restart"}}, 5); });
+            f.queued();
+            if (woken) expect(f.get(held).end == End::Woken, "old poll woken before live frame");
+            auto cmds = f.channel.poll("a", "B", -1, "", {}, Json::array(), false);
+            expect(cmds.size() == 1 && f.count() == 0, "other run live frame takes command and frees slot");
+            {
+                lock_guard<mutex> lock(gateMutex);
+                release = true;
+                gate.notify_all();
+            }
+            if (!woken) {
+                auto end = f.get(held);
+                expect(end.end == End::Superseded && end.superseded == "other",
+                       "other run live frame supersedes holder");
+            }
+            string superseded;
+            expect(!f.channel.take("a", ticket, -1, &superseded) && superseded == "other",
+                   "old take rejected after other run live frame");
+            expect(caller.wait_for(chrono::milliseconds(0)) != future_status::ready,
+                   "old take does not settle live frame command");
+            expect(f.channel.poll("a", "B", -1, "", {}, Json::array(), false) == cmds,
+                   "command remains with live frame run");
+            f.handled(cmds, "a", "B");
+            expect(jsafe::boolean(f.get(caller), "ok"), "live frame run result reaches caller");
+        });
+    }
     test("contact", [&](ChannelTest& f) {
         expect(f.channel.contact("a") == Contact::Gone && !f.channel.live("a"), "unknown app gone");
         auto t = f.poll();
@@ -387,6 +538,8 @@ int cmdControlSelftest(const vector<string>& args) {
             atomic<int> serial{0};
             mutex seenMutex;
             set<int> sent, seen;
+            map<int, string> runs;
+            atomic<bool> oneRun{true};
             auto deadline = chrono::steady_clock::now() + chrono::milliseconds(500);
             vector<future<bool>> pollers, callers;
             auto observeCount = [&] {
@@ -398,14 +551,14 @@ int cmdControlSelftest(const vector<string>& args) {
             FinishThreads finish{[&] { done = true; f.join(); }};
             for (int i = 0; i < 16; ++i) {
                 pollers.push_back(f.start([&, i] {
-                    mt19937 random(1234 + i);
+                    Sequence pick{1234u + i};
                     while (!done) {
-                        string app = to_string(random() % appCount);
-                        string run = "r" + to_string(random() % 3);
+                        string app = to_string(pick.below(appCount));
+                        string run = "r" + to_string(pick.below(3));
                         Ticket ticket;
                         Json cmds = f.channel.poll(app, run, -1, "", {}, Json::array(), false, &ticket);
                         if (cmds.empty()) {
-                            if (random() % 3 == 0) f.channel.wake(app);
+                            if (pick.below(3) == 0) f.channel.wake(app);
                             auto end = f.channel.hold(app, ticket, 25, [&] { observeCount(); return done.load(); });
                             if (end.end == End::Woken || end.end == End::Expired) {
                                 auto taken = f.channel.take(app, ticket, -1);
@@ -416,8 +569,12 @@ int cmdControlSelftest(const vector<string>& args) {
                         while (!cmds.empty()) {
                             {
                                 lock_guard<mutex> lock(seenMutex);
-                                for (const auto& cmd : cmds)
-                                    seen.insert((int)jsafe::i64(jsafe::object(cmd, "args"), "serial", -1));
+                                for (const auto& cmd : cmds) {
+                                    int number = (int)jsafe::i64(jsafe::object(cmd, "args"), "serial", -1);
+                                    seen.insert(number);
+                                    auto [it, inserted] = runs.emplace(number, run);
+                                    if (!inserted && it->second != run) oneRun = false;
+                                }
                             }
                             cmds = f.handled(cmds, app, run);
                         }
@@ -428,11 +585,11 @@ int cmdControlSelftest(const vector<string>& args) {
             }
             for (int i = 0; i < 4; ++i) {
                 callers.push_back(f.start([&, i] {
-                    mt19937 random(5678 + i);
+                    Sequence pick{5678u + i};
                     do {
                         int number = serial++;
                         { lock_guard<mutex> lock(seenMutex); sent.insert(number); }
-                        string app = to_string(random() % appCount);
+                        string app = to_string(pick.below(appCount));
                         auto reply = f.channel.command(app, {{"action", "call"}, {"tool", "test"},
                                                               {"args", {{"serial", number}}}}, 4);
                         string error = jsafe::str(reply, "error");
@@ -447,8 +604,89 @@ int cmdControlSelftest(const vector<string>& args) {
             f.channel.stopHolding();
             for (auto& poller : pollers) expect(f.get(poller), "stress poller finished");
             expect(valid && f.count() == 0, "stress held count bounded and consistent");
+            expect(oneRun, "stress each command handed to only one run");
             expect(!sent.empty() && sent == seen, "stress every command handed over at least once");
         });
+    }
+    HttpTaskQueue::takeCredit();
+    HttpTaskQueue::returnCredit();
+    try {
+        QueueTest q;
+        expect(q.add(0) && q.add(1), "queue accepts base jobs");
+        q.await([&] { return q.started.size() == 2; });
+        expect(q.add(2) && q.pending(2), "base plus one waits");
+        q.act(0, 1);
+        q.await([&] { return q.started.count(2); });
+        expect(q.add(3) && q.add(4), "queue accepts waiting jobs");
+        q.act(1, 1);
+        expect(q.pending(3) && q.pending(4), "credits above held add no room");
+        expect(!q.add(5), "queue bound refuses");
+        q.act(0, 2);
+        q.act(1, 2);
+        expect(q.pending(3), "returning credits starts no jobs");
+        q.act(2, 3);
+        expect(q.pending(3), "ending at base leaves waiting job queued");
+        q.act(0, 3);
+        q.await([&] { return q.started.count(3); });
+        expect(q.pending(4), "ending one job starts only the next");
+        q.act(1, 1);
+        q.await([&] { return q.started.count(4); });
+        expect(q.add(5) && q.pending(5), "job waits before shutdown");
+        q.shutdown();
+        expect(q.stopping && q.ended.size() == 6 && q.admitted == 6 && q.valid,
+               "shutdown releases holders, runs waiting jobs and joins");
+        expect(!q.add(6), "shutdown refuses new jobs");
+    } catch (const exception& e) {
+        expect(false, string("worker queue: ") + e.what());
+    }
+    try {
+        QueueTest q(1, 2, 2);
+        expect(q.add(0), "queue accepts credit owner");
+        q.await([&] { return q.started.count(0); });
+        expect(q.add(1) && q.add(2), "queue accepts credit waiters");
+        q.act(0, 1);
+        q.await([&] { return q.started.count(1); });
+        expect(q.pending(2), "taking credit twice adds only one worker");
+        q.act(0, 3);
+        expect(q.pending(2), "job exit returns its credit before draining");
+        q.act(1, 3);
+        q.await([&] { return q.started.count(2); });
+        q.shutdown();
+        expect(q.valid && q.ended.size() == 3, "credit cleanup preserves base limit");
+    } catch (const exception& e) {
+        expect(false, string("worker credit cleanup: ") + e.what());
+    }
+    try {
+        QueueTest q(3, 2, 2000);
+        atomic<int> ran{0};
+        atomic<bool> accepted{true};
+        vector<thread> producers;
+        FinishThreads finish{[&] {
+            for (auto& t : producers) if (t.joinable()) t.join();
+            q.shutdown();
+        }};
+        for (int i = 0; i < 6; ++i) {
+            producers.emplace_back([&, i] {
+                for (int n = 0; n < 200; ++n) {
+                    if (!q.queue->enqueue([&, n, i] {
+                        if ((n + i) % 3) HttpTaskQueue::takeCredit();
+                        this_thread::yield();
+                        if ((n + i) % 2) HttpTaskQueue::returnCredit();
+                        {
+                            lock_guard<mutex> lock(q.mutex_);
+                            ++ran;
+                            q.changed.notify_all();
+                        }
+                    })) accepted = false;
+                }
+            });
+        }
+        for (auto& t : producers) t.join();
+        q.await([&] { return ran == 1200; });
+        q.shutdown();
+        expect(accepted && q.valid && q.admitted == 1200, "concurrent queue admissions stay within room; all jobs run");
+    } catch (const exception& e) {
+        expect(false, string("worker queue stress: ") + e.what());
     }
     if (fails) {
         cerr << "control-selftest: " << fails << " of " << checks << " checks failed" << endl;

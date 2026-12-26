@@ -133,13 +133,13 @@ int maxControlWaitSec(int offlineAfterSec) {
 }
 int g_maxWaitSec = control::kMaxWaitSec;
 
-int heldForTasks(int threads, int held, uint64_t taskLimit) {
-    if (taskLimit == UINT64_MAX) return held;
+int heldForTasks(int threads, int held, uint64_t tasksLeft) {
+    if (tasksLeft == UINT64_MAX) return held;
     uint64_t base = baseWorkerCount(threads) + kOtherThreads;
-    return taskLimit > base ? (int)min<uint64_t>(held, taskLimit - base) : 0;
+    return tasksLeft > base ? (int)min<uint64_t>(held, tasksLeft - base) : 0;
 }
 
-uint64_t cgroupTaskLimit(const string& procSelfCgroup, const fs::path& root) {
+uint64_t cgroupTasksLeft(const string& procSelfCgroup, const fs::path& root) {
 #ifdef __linux__
     istringstream groups(procSelfCgroup);
     string line;
@@ -151,20 +151,25 @@ uint64_t cgroupTaskLimit(const string& procSelfCgroup, const fs::path& root) {
             if (part == "..") return UINT64_MAX;
             if (part != "." && !part.empty()) relative /= part;
         }
-        uint64_t limit = UINT64_MAX;
+        uint64_t left = UINT64_MAX;
         for (;;) {
-            ifstream in(root / relative / "pids.max");
-            string value, extra;
-            if ((in >> value) && !(in >> extra) && in.eof() && !in.bad()) {
+            auto readCount = [&](const char* name) -> optional<uint64_t> {
+                ifstream in(root / relative / name);
+                string value, extra;
+                if (!(in >> value) || (in >> extra) || !in.eof() || in.bad()) return nullopt;
                 uint64_t n = 0;
                 auto parsed = from_chars(value.data(), value.data() + value.size(), n);
-                if (parsed.ec == errc{} && parsed.ptr == value.data() + value.size())
-                    limit = min(limit, n);
+                if (parsed.ec != errc{} || parsed.ptr != value.data() + value.size()) return nullopt;
+                return n;
+            };
+            if (auto maximum = readCount("pids.max")) {
+                uint64_t current = readCount("pids.current").value_or(0);
+                left = min(left, current < *maximum ? *maximum - current : 0);
             }
             if (relative.empty()) break;
             relative = relative.parent_path();
         }
-        return limit;
+        return left;
     }
 #else
     (void)procSelfCgroup;
@@ -173,13 +178,13 @@ uint64_t cgroupTaskLimit(const string& procSelfCgroup, const fs::path& root) {
     return UINT64_MAX;
 }
 
-static uint64_t processTaskLimit() {
+static uint64_t processTasksLeft() {
 #ifdef __linux__
     ifstream in("/proc/self/cgroup");
     if (!in) return UINT64_MAX;
     ostringstream contents;
     contents << in.rdbuf();
-    return cgroupTaskLimit(contents.str(), "/sys/fs/cgroup");
+    return cgroupTasksLeft(contents.str(), "/sys/fs/cgroup");
 #else
     return UINT64_MAX;
 #endif
@@ -675,10 +680,10 @@ int cmdServe(const vector<string>& args) {
     auto filePlan = configureFileLimit(opt.threads, opt.maxHeldPolls);
     opt.httpQueueSize = filePlan.queued;
     opt.maxHeldPolls = filePlan.held;
-    uint64_t taskLimit = processTaskLimit();
-    int held = heldForTasks(opt.threads, opt.maxHeldPolls, taskLimit);
+    uint64_t tasksLeft = processTasksLeft();
+    int held = heldForTasks(opt.threads, opt.maxHeldPolls, tasksLeft);
     if (held < opt.maxHeldPolls) {
-        logWarning("anchorbolt") << "this process may run " << taskLimit << " tasks: held control polls "
+        logWarning("anchorbolt") << "this process may start " << tasksLeft << " more tasks: held control polls "
             << held << " (asked for " << opt.maxHeldPolls << "); raise systemd TasksMax= to hold more";
         opt.maxHeldPolls = held;
     }

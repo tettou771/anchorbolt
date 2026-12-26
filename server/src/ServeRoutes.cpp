@@ -3,6 +3,7 @@
 // =============================================================================
 
 #include "ServeInternal.h"
+#include "HttpTaskQueue.h"
 #include "ServeListener.h"
 #include "ServeZipWriter.h"
 
@@ -86,8 +87,19 @@ static optional<token::Operator> verifyRequestOperator(const string& dataDir, co
     return op;
 }
 
-// A held poll keeps its request body in memory; a larger one is answered at once.
-constexpr size_t kMaxHeldBodyBytes = 64 * 1024;
+// A held poll retains the body and headers until it replies.
+constexpr size_t kMaxHeldRequestBytes = 64 * 1024;
+static bool smallHeldRequest(const httplib::Request& req) {
+    size_t bytes = req.body.size();
+    if (bytes > kMaxHeldRequestBytes) return false;
+    for (const auto& [name, value] : req.headers) {
+        for (size_t n : {name.size(), value.size()}) {
+            if (n > kMaxHeldRequestBytes - bytes) return false;
+            bytes += n;
+        }
+    }
+    return true;
+}
 // The reply has something for the venue now: commands, or live is wanted.
 bool handsOver(const Json& reply) {
     return !jsafe::array(reply, "cmds").empty() ||
@@ -440,61 +452,6 @@ bool keepLiveStream(const string& id, AppState& st, const string& viewer, int op
     return true;
 }
 
-// httplib closes a connection without an HTTP reply when enqueue returns
-// false. Count overload refusals separately from normal shutdown.
-class HttpTaskQueue : public httplib::TaskQueue {
-public:
-    HttpTaskQueue(int n, size_t queued, int held)
-        : maxWorkers_((is_constructible_v<httplib::ThreadPool, size_t, size_t, size_t, time_t>
-                           ? baseWorkerCount(n) : (size_t)n + kMaxLiveStreams) + held),
-          maxQueued_(queued ? queued : kQueuedPerWorker * baseWorkerCount(n)),
-          pool_(makePool(n, maxWorkers_, maxQueued_)) {}
-
-    bool enqueue(function<void()> job) override {
-        if (pool_->enqueue(std::move(job))) return true;
-        lock_guard<mutex> lock(mutex_);
-        if (!stopping_) {
-            ++refused_;
-            warn();
-        }
-        return false;
-    }
-    void shutdown() override {
-        { lock_guard<mutex> lock(mutex_); stopping_ = true; }
-        pool_->shutdown();
-    }
-    void on_idle() override {
-        pool_->on_idle();
-        lock_guard<mutex> lock(mutex_);
-        if (!stopping_) warn();
-    }
-
-private:
-    template<class Pool = httplib::ThreadPool>
-    static unique_ptr<httplib::TaskQueue> makePool(size_t n, size_t workers, size_t queued) {
-        // Older httplib takes (fixed workers, queued), without pool growth.
-        if constexpr (is_constructible_v<Pool, size_t, size_t, size_t, time_t>)
-            return make_unique<Pool>(n, workers, queued);
-        else
-            return make_unique<Pool>(workers, queued);
-    }
-    void warn() {
-        auto now = chrono::steady_clock::now();
-        if (!refused_ || now - lastWarning_ < chrono::minutes(1)) return;
-        logWarning("anchorbolt") << "HTTP worker queue full: closed " << refused_
-            << " connection(s) without an answer in the last minute (" << maxWorkers_
-            << " workers, " << maxQueued_ << " queued; see --threads)";
-        refused_ = 0;
-        lastWarning_ = now;
-    }
-    size_t maxWorkers_, maxQueued_;
-    unique_ptr<httplib::TaskQueue> pool_;
-    mutex mutex_;
-    bool stopping_ = false;
-    size_t refused_ = 0;
-    chrono::steady_clock::time_point lastWarning_ = chrono::steady_clock::now() - chrono::minutes(1);
-};
-
 httplib::SocketOptions serveSocketOptions() {
     // Live streams: a slow browser should get fewer frames, not older ones.
     // The kernel would otherwise take megabytes of records (seconds of
@@ -717,6 +674,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // Each refused name is logged once, for the first kMaxRefusedHosts names.
     svr.set_pre_routing_handler([dataDir, names = hostcheck::ownNames(hostcheck::machineName(), opt.publicUrl)](
                                     const httplib::Request& req, httplib::Response& res) {
+        HttpTaskQueue::returnCredit();   // a new request on a connection that held a poll
         // Even early Host refusals stay private; speculative loads keep state.
         if (req.path == "/auth/oidc/callback") oidcHeaders(res, !oidcPrefetch(req));
         else if (req.path == "/auth/oidc/login") oidcHeaders(res, false);
@@ -2991,21 +2949,20 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         }   // what the request parsed to is freed before the wait
         // Nothing to hand over: hold the reply, then answer with what is there.
         AgentChannel::HoldResult held;
-        if (asked > 0 && !handsOver(reply) && !closing && req.body.size() <= kMaxHeldBodyBytes) {
+        if (asked > 0 && !handsOver(reply) && !closing && smallHeldRequest(req)) {
+            HttpTaskQueue::takeCredit();
             held = g_agents.hold(id, ticket, asked, [&req] { return req.is_connection_closed(); });
-            if (held.end == AgentChannel::End::Closed) {
-                res.status = 200;
-                res.set_header("Connection", "close");
-                res.set_content("", "application/json");
-                return;
-            }
+            if (held.end == AgentChannel::End::NotHeld) HttpTaskQueue::returnCredit();
             // The token may have been revoked or replaced during the wait.
             if (venueRefused(req, res, id, "application/json")) return;
             Json cmds = Json::array();
             if (held.end == AgentChannel::End::Woken || held.end == AgentChannel::End::Expired) {
                 auto taken = g_agents.take(id, ticket, uptime, &held.superseded);
-                if (taken) cmds = std::move(*taken);
-                else held.end = AgentChannel::End::Superseded;
+                if (taken) {
+                    // Once more: revoked while the commands were collected.
+                    if (venueRefused(req, res, id, "application/json")) return;
+                    cmds = std::move(*taken);
+                } else held.end = AgentChannel::End::Superseded;
             }
             if (held.end != AgentChannel::End::NotHeld)
                 reply = venueReply(res, id, std::move(cmds));
@@ -3014,7 +2971,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!held.superseded.empty()) reply["superseded"] = held.superseded;
         // The next poll follows a held one at once; a superseded one has its successor already.
         if (held.end == AgentChannel::End::Woken || held.end == AgentChannel::End::Expired) fast = true;
-        if (held.end == AgentChannel::End::Superseded || held.end == AgentChannel::End::Stopped) fast = false;
+        if (held.end == AgentChannel::End::Superseded || held.end == AgentChannel::End::Stopped ||
+            held.end == AgentChannel::End::Closed) fast = false;
         if (!fast) res.set_header("Connection", "close");
         res.set_content(dumpSafeS(reply), "application/json");
     });
