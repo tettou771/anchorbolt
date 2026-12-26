@@ -106,8 +106,8 @@ const char* kDashboardCsp =
     "connect-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
     "form-action 'self'; require-trusted-types-for 'script'";
 
-// Even a slow mobile link can fetch the dashboard script in 30 s. A slow
-// reader holds a worker for at most this deadline plus one 5 s write wait.
+// Even a slow mobile link can fetch the dashboard script in 30 s. The reply
+// ends at about this deadline, complete or not.
 constexpr int kPublicReplySec = 30;
 // Keep writes small: sink.write retries partial sends internally, without
 // returning to our deadline check until the whole chunk has been written.
@@ -136,12 +136,13 @@ void replyDashboardFile(httplib::Response& res, const dashboard::File& f) {
         res.set_header("Referrer-Policy", "no-referrer");
         res.set_header("X-Frame-Options", "DENY");
     }
+    res.status = httplib::StatusCode::OK_200;
+    res.set_header("Accept-Ranges", "none");
     auto deadline = chrono::steady_clock::now() + chrono::seconds(kPublicReplySec);
     res.set_content_provider(f.size, type,
         [data = f.data, deadline](size_t offset, size_t length, httplib::DataSink& sink) {
             if (chrono::steady_clock::now() >= deadline) return false;
-            // httplib skips the provider for HEAD and supplies the requested
-            // offset/length for each Range, including multipart ranges.
+            // httplib skips the provider for HEAD; offset/length walk the whole file.
             return sink.write(reinterpret_cast<const char*>(data) + offset, min(length, kPublicReplyChunk)) &&
                    chrono::steady_clock::now() < deadline;
         });
