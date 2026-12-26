@@ -509,7 +509,7 @@ jobs:
           path: outcome
       - name: All smokes passed
         env:
-          EXPECTED: 25
+          EXPECTED: 26
         run: |
           cat outcome/*.txt | sort
           n=$(cat outcome/*.txt | wc -l)
