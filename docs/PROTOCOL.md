@@ -375,6 +375,7 @@ Request: framed, `Content-Type: application/vnd.anchorbolt.frames`.
 | `origin` | string | — | no | optional event source: `cli` for `send-message`, absent for other venue events |
 | `responding` | bool | — | `heartbeat` | the app answers its health check (missing = true) |
 | `screenshots` | bool | — | `heartbeat` | images may leave this venue; false under `--no-screenshots` (missing = true) |
+| `refuses` | string[] | — | no (`heartbeat`) | the command groups this venue was started to refuse: `restart`, `update` (update and rollback), `call`, `reboot`; missing = none, unknown names are ignored |
 
 The optional `origin` header does not change the event body.
 
@@ -384,7 +385,7 @@ Body by kind:
 
 | kind | body | the server |
 |---|---|---|
-| `heartbeat` | JSON object `{app, venue}`: `app` is the app's `tc_get_health` reply passed through (all fields, including unknown keys, except `threadCpuSeconds`); `venue` holds `cpuPercent` and `cpuThreadMaxPercent` (CPU % from two consecutive replies, only for apps that report `cpuSeconds`), `machine {memTotalBytes, memAvailBytes}` (bytes), `caps {control, update, reboot, screenshots, mcp}`, `git`, `custom` (the `tc_get_status` reply, when not empty). `venue.custom` carries the app's own status reply unchanged; every other key under `venue` is written by the supervisor. `app` is absent while the app has not answered yet or does not answer, and when its reply is not a JSON object (that counts as an answer; the problem goes to the venue log only); `venue` holds `pid`, and after a missed reply `responding: false` and `silentSec`, alongside `machine`, `caps` and `git` as usual. The venue fills the header from `venue.responding` (missing = true) and `venue.caps.screenshots` | appends a row to `heartbeat-<day>.jsonl`; the newest becomes the app's health. It reads `responding` and `screenshots` from the **header**, never from the body |
+| `heartbeat` | JSON object `{app, venue}`: `app` is the app's `tc_get_health` reply passed through (all fields, including unknown keys, except `threadCpuSeconds`); `venue` holds `cpuPercent` and `cpuThreadMaxPercent` (CPU % from two consecutive replies, only for apps that report `cpuSeconds`), `machine {memTotalBytes, memAvailBytes}` (bytes), `caps {control, update, reboot, call, restart, screenshots, mcp}` (`call` and `restart` false = refused by this venue, missing = true), `git`, `custom` (the `tc_get_status` reply, when not empty). `venue.custom` carries the app's own status reply unchanged; every other key under `venue` is written by the supervisor. `app` is absent while the app has not answered yet or does not answer, and when its reply is not a JSON object (that counts as an answer; the problem goes to the venue log only); `venue` holds `pid`, and after a missed reply `responding: false` and `silentSec`, alongside `machine`, `caps` and `git` as usual. The venue fills the header from `venue.responding` (missing = true) and `venue.caps.screenshots`, and `refuses` from its own start options | appends a row to `heartbeat-<day>.jsonl`; the newest becomes the app's health. It reads `responding`, `screenshots` and `refuses` from the **header**, never from the body |
 | `event` | JSON `{"text": "<string>"}` | appends a row to `alert-<day>.jsonl`; `note` is listed but never notified or counted on the badge (see late events for other types). Over-limit `alert` / `note` events are settled without a row or notification (see Limits); an empty `text` or invalid event type is refused |
 | `thumb` | the JPEG, 1 byte to 4 MiB | writes `thumbs/<stamp>.jpg`; a frame byte-identical to the newest and newer than it is acknowledged without a new file |
 | `image` | the JPEG, 1 byte to 4 MiB | writes `images/<name>/<stamp>.jpg`; at most 32 names per app, counting the new names in the same request (serve keeps the newest JPEG of each name in memory, so at most 32 × 4 MiB per app) |
@@ -528,12 +529,12 @@ these fields only, never from the caller's request as it came:
 
 | action | other fields | what the venue does |
 |---|---|---|
-| `restart` | — | restarts the app; at most one per 60 s |
+| `restart` | — | restarts the app; at most one per 60 s (refused under `--deny-restart`) |
 | `reboot` | `by` (string: who asked; the venue cuts it to 120 chars) | stops the app and reboots the machine, or refuses with the reason; answered by the supervision loop |
 | `update` | — | runs the update pipeline (refused under `--deny-update` or while one runs) |
-| `rollback` | — | restores `<binary>.prev` |
+| `rollback` | — | restores `<binary>.prev` (refused under `--deny-update`) |
 | `list_tools` | — | MCP `tools/list` against the app |
-| `call` | `tool` (string), `args` (object), `reply` (bool, optional) | calls the app's MCP tool; `reply: false` = live input: no result, dropped if older than 3 s at the venue, expires on the server after 5 s, at most 64 queued, `tc_mouse_move` coalesced |
+| `call` | `tool` (string), `args` (object), `reply` (bool, optional) | calls the app's MCP tool (refused under `--deny-call`, live input too); `reply: false` = live input: no result, dropped if older than 3 s at the venue, expires on the server after 5 s, at most 64 queued, `tc_mouse_move` coalesced |
 
 Delivery: a command handed to a run is resent in every reply to that run
 until it is acknowledged or answered. It is never handed to another run; a

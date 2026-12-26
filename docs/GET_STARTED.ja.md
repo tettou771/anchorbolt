@@ -240,7 +240,7 @@ live の bar の **Speed / Balanced / Detail** で、回線が遅い時に何を
 
 > live の serve の flag：`serve --live-max-width <px>`（320〜3840、既定1920）は frame の幅の上限。Detail はここで指定した幅だけを守ります。`serve --live-idle-minutes <n>`（1〜60、既定5）は止まるまでの時間。
 
-リモートコントロールに必要なのは、operator ロール（サーバー側）と、アプリが `mcp::setToolLevel(mcp::ToolLevel::Control)` でオプトインしていること——これがゲートのすべてで、`start` 側のフラグは不要です。control トグルはアプリが入力ツールを出しているときだけ現れます。監視だけなら HTTP のルートだけで足ります。
+リモートコントロールに必要なのは、operator ロール（サーバー側）と、アプリが `mcp::setToolLevel(mcp::ToolLevel::Control)` でオプトインしていること——`start` 側のフラグは不要です（断るのは下の `--deny-call`）。control トグルはアプリが入力ツールを出しているときだけ現れます。監視だけなら HTTP のルートだけで足ります。
 
 > リモートアップデートはデフォルトで operator に許可されています——詳細ビューの **Update** ボタンが、アプリを動かしたまま venue のマシン上で `git pull` ＋リビルドを実行し、成功したときだけ切り替えます。絶対に遠隔更新されたくないアプリは `--deny-update` でオプトアウトします。
 >
@@ -249,6 +249,18 @@ live の bar の **Speed / Balanced / Detail** で、回線が遅い時に何を
 > venue 側はリモートの **Restart** を60秒に1回までしか受け付けません。ダブルクリックしてもアプリの再起動は1回です。クラッシュやハングによる自前の再起動は制限されません。
 >
 > サーバーから送るコマンドを絞ることもできます：`serve --allow-commands restart` なら再起動だけを送り、ライブビューは出しません（共用ホスティング上のサーバーなど）。グループは `restart`、`live`、`update`（アップデートとロールバック）、`call`（アプリ自身のツール。ツールコンソールとリモートコントロールを含む）、`reboot` で、デフォルトはすべてです。ダッシュボードはそれ以外を表示せず、それ以外のコマンドは venue に届く前にサーバーが断ります。
+>
+> **venue が断る物。** サーバーが何を送っても、venue のマシンの側でコマンドを断れます。`anchorbolt start` にオプションを足すか、`anchorbolt.json` にキーを書きます：
+>
+> | オプション | 設定ファイル | 断る物 |
+> |---|---|---|
+> | `--deny-call` | `"denyCall": true` | アプリのツールの呼び出しすべて：ツールコンソール、Screenshot ボタン、ライブビューのマウスとキー、AI の `app_call` |
+> | `--deny-restart` | `"denyRestart": true` | リモートの Restart（クラッシュやハングの後の自前の再起動は続く） |
+> | `--deny-update` | `"denyUpdate": true` | Update と Roll back |
+> | `--deny-reboot` | `"denyReboot": true` | Reboot machine |
+> | `--monitor-only` | `"monitorOnly": true` | 上の4つ全部 |
+>
+> ヘルス、ログ、グラフ、サムネイル、ライブの画像はそのまま動きます（画像は `--no-screenshots`、ステップ2）。ダッシュボードは venue が断る操作のボタンを出しません。`start` は、何を断るかと、それを決めているオプションやキーをログに書きます。
 >
 > ツールコンソールの呼び出しとその結果は平文のままサーバーを通り、サーバーのディスクには書かれません（9 章の「ツール呼び出しの行き先」を参照）。
 

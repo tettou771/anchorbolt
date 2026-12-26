@@ -755,6 +755,32 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   server on a shared hosting box, or one that mostly monitors. Tool console
   calls and their results pass through the server in plaintext and are not
   written to its disk (see "Where tool calls go" under Fleet MCP).
+- **Which commands a venue refuses.** `anchorbolt start` has its own options
+  (config keys in brackets). They are set on the venue machine and hold whatever
+  server the venue talks to and whoever asks; without them the venue takes
+  every command:
+
+  | command | `serve --allow-commands` group | `start` option that refuses it |
+  |---|---|---|
+  | Restart, `restart_app` | `restart` | `--deny-restart` (`denyRestart`) |
+  | tool console, Screenshot button, mouse and keys of the live view, `app_call` | `call` | `--deny-call` (`denyCall`) |
+  | the app's tool list, `app_list_tools` | `call` | none: it only names the tools |
+  | Update, Roll back | `update` | `--deny-update` (`denyUpdate`) |
+  | Reboot machine, `reboot_machine` | `reboot` | `--deny-reboot` (`denyReboot`) |
+  | live view (the picture) | `live` | `--no-screenshots` (`noScreenshots`), with every other image |
+
+  `--monitor-only` (`monitorOnly`) is `--deny-call --deny-restart --deny-update
+  --deny-reboot` in one; the venue still sends health, logs, events and images.
+  A refused command is answered `blocked by supervisor: this app was started
+  with --deny-...` (or `--monitor-only`), and the supervisor log has a line for it (one per group
+  every 10 minutes at most). An update, a rollback and a reboot stop or restart
+  the app too, so `--deny-restart` alone does not keep it running through
+  those; the supervisor's own restarts (exit, hang) are never affected.
+  The heartbeat says what is refused, so the dashboard leaves those controls
+  out (the Screenshot button then downloads the newest stored thumbnail), the
+  fleet MCP tools `app_call`, `restart_app` and `reboot_machine` answer
+  `refused by the venue` without queueing an approval, and an approval already
+  waiting ends as denied by the venue.
 - **Remote restart interval.** A venue takes a remote `restart` at most once
   per 60 s; a second one inside the window is refused with how long ago the
   last one was requested. The supervisor's own restarts (exit, hang) are not
@@ -822,7 +848,7 @@ under `venue.git` on every heartbeat, so the wall shows which app runs which ver
 
 It is remote code execution by definition, so it is gated on the operator role
 server-side; an app that must never be updated remotely opts out with
-`--deny-update`.
+`--deny-update` (or `--monitor-only`).
 
 ---
 
@@ -832,7 +858,7 @@ server-side; an app that must never be updated remotely opts out with
 fleet MCP tool `reboot_machine` (operators, through the approval queue) send
 `reboot` to the venue. The venue refuses, with the reason in the reply, when:
 
-- it was started with `--deny-reboot` (config `denyReboot`);
+- it was started with `--deny-reboot` (config `denyReboot`) or `--monitor-only`;
 - the platform has no reboot it can run (macOS: rebooting needs administrator
   rights);
 - autostart is not available on the platform (Windows for now), or no
@@ -1163,8 +1189,9 @@ see "Frame size follows the connection"), not the downscaled frame; with
 neither known, nothing is sent.
 
 Control requires the operator role (server side) and an app that opted into
-input injection with `mcp::setToolLevel(mcp::ToolLevel::Control)` — that is the whole gate,
-no venue-side flag. A mutating tool exists only if the app registered it, so the
+input injection with `mcp::setToolLevel(mcp::ToolLevel::Control)` — no
+venue-side flag is needed. A venue started with `--deny-call` refuses it whatever the app
+registered. A mutating tool exists only if the app registered it, so the
 app's own MCP surface *is* the control opt-in; the agent advertises this
 (`venue.caps.control`) so the dashboard shows the control toggle only when it applies.
 
