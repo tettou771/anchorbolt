@@ -131,7 +131,8 @@ Json fleetToolsList() {
         Json::array({"app"})));
     tools.push_back(tool("restart_app",
         "Restart the app via its supervisor (operator role). The venue takes at most one remote restart "
-        "per 60 s. Mutating: queues for human approval - "
+        "per 60 s. An app started with --deny-restart or --monitor-only refuses it. "
+        "Mutating: queues for human approval - "
         "the call waits ~20s for a decision, then returns a pending ticket to poll with get_approval.",
         Json{{"app", appArg["app"]}}, Json::array({"app"})));
     tools.push_back(tool("reboot_machine",
@@ -150,7 +151,7 @@ Json fleetToolsList() {
         "List the app's OWN MCP tools via the live agent passthrough (tc_* standard tools plus any custom ones the app registered).",
         Json{{"app", appArg["app"]}}, Json::array({"app"})));
     tools.push_back(tool("app_call",
-        "Call one of the app's own MCP tools through the agent passthrough. Read-only tc_get_* tools relay instantly; anything else needs the operator role AND queues for human approval (waits ~20s, then returns a ticket for get_approval). Image results come back as images.",
+        "Call one of the app's own MCP tools through the agent passthrough. Read-only tc_get_* tools relay instantly; anything else needs the operator role AND queues for human approval (waits ~20s, then returns a ticket for get_approval). Image results come back as images. An app started with --deny-call or --monitor-only refuses every tool call.",
         Json{{"app", appArg["app"]},
              {"tool", {{"type", "string"}, {"description", "Tool name from app_list_tools"}}},
              {"args", {{"type", "object"}, {"description", "Tool arguments (optional)"}}}},
@@ -287,6 +288,10 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
     // Said before any approval is queued; command() refuses it regardless.
     if (string g = toolCommandGroup(name); !g.empty() && !groupAllowed(g))
         return mcpError(commandRefusal(g));
+    if (name == "restart_app" || name == "reboot_machine" || name == "app_call") {
+        string refusal = venueRefuses(app, toolCommandGroup(name));
+        if (!refusal.empty()) return mcpError(refusal);
+    }
 
     if (name == "search_logs" || name == "tail_logs") {
         bool tailMode = (name == "tail_logs");

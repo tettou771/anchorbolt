@@ -232,6 +232,33 @@ Json execApproval(const string& id, const Approval& a) {
     return mcpFromRelay(r, "tool call failed");
 }
 
+// Caller holds g_approvalsMutex; the venue check happened outside it.
+void denyApprovalByVenue(const string& id, Approval& a) {
+    a.status = "denied";
+    a.decidedBy = "the venue (started with --deny-" + a.action + " or --monitor-only)";
+    logNotice("anchorbolt") << "approval " << id << " denied by " << a.decidedBy;
+}
+
+void refuseApprovals(const fs::path& dataDir) {
+    struct Pending { string id, app, action; };
+    vector<Pending> pending;
+    {
+        lock_guard<mutex> lock(g_approvalsMutex);
+        for (const auto& [id, a] : g_approvals)
+            if (a.status == "pending") pending.push_back({id, a.app, a.action});
+    }
+    for (const auto& p : pending) {
+        if (venueRefuses(p.app, p.action).empty()) continue;
+        lock_guard<mutex> lock(g_approvalsMutex);
+        auto it = g_approvals.find(p.id);
+        if (it == g_approvals.end()) continue;
+        auto& a = it->second;
+        if (a.status != "pending" || a.app != p.app || a.action != p.action) continue;
+        denyApprovalByVenue(p.id, a);
+        flushApprovals(dataDir);
+    }
+}
+
 // Apply a human decision (dashboard or CLI). On approve, executes the action
 // and stores its result on the entry; the execution runs outside the lock —
 // the agent relay can take seconds — with status already "approved", so
@@ -239,30 +266,46 @@ Json execApproval(const string& id, const Approval& a) {
 bool decideApproval(const fs::path& dataDir, const string& id, bool approve,
                     const string& by, string* err) {
     Approval copy;
-    {
-        lock_guard<mutex> lock(g_approvalsMutex);
-        auto it = g_approvals.find(id);
-        if (it == g_approvals.end()) { *err = "unknown approval id"; return false; }
-        auto& a = it->second;
-        if (a.status != "pending") { *err = "already " + a.status; return false; }
-        // An operator token can also sign in to the dashboard, so its requests
-        // need someone else. An AI client's token (OAuth, requestedVia) works
-        // on /mcp only and can never decide, so the operator who connected it may.
-        if (by == a.requestedBy && a.requestedVia.empty()) {
-            *err = "this was requested with your own operator token, so another operator has to decide it "
-                   "(an AI client connected by signing in, without a token, can be approved by you)";
-            return false;
+    string refusal;
+    for (int pass = 0; ; ++pass) {
+        {
+            lock_guard<mutex> lock(g_approvalsMutex);
+            auto it = g_approvals.find(id);
+            if (it == g_approvals.end()) { *err = "unknown approval id"; return false; }
+            auto& a = it->second;
+            if (a.status != "pending") { *err = "already " + a.status; return false; }
+            // An operator token can also sign in to the dashboard, so its requests
+            // need someone else. An AI client's token (OAuth, requestedVia) works
+            // on /mcp only and can never decide, so the operator who connected it may.
+            if (by == a.requestedBy && a.requestedVia.empty()) {
+                *err = "this was requested with your own operator token, so another operator has to decide it "
+                       "(an AI client connected by signing in, without a token, can be approved by you)";
+                return false;
+            }
+            if (time(nullptr) > a.expires) {
+                a.status = "expired";
+                flushApprovals(dataDir);
+                *err = "expired";
+                return false;
+            }
+            if (approve && pass == 0) {
+                copy = a;
+            } else {
+                if (!refusal.empty()) {
+                    denyApprovalByVenue(id, a);
+                    flushApprovals(dataDir);
+                    *err = refusal;
+                    return false;
+                }
+                a.status = approve ? "approved" : "denied";
+                a.decidedBy = by;
+                if (!approve) { flushApprovals(dataDir); return true; }
+                copy = a;
+                break;
+            }
         }
-        if (time(nullptr) > a.expires) {
-            a.status = "expired";
-            flushApprovals(dataDir);
-            *err = "expired";
-            return false;
-        }
-        a.status = approve ? "approved" : "denied";
-        a.decidedBy = by;
-        if (!approve) { flushApprovals(dataDir); return true; }
-        copy = a;
+        // No app lock while holding the approval lock. Recheck the entry on return.
+        refusal = venueRefuses(copy.app, copy.action);
     }
     logNotice("anchorbolt") << "approval " << id << " approved by " << by
                             << " -> executing " << copy.action << " on " << copy.app;

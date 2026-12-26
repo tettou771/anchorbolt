@@ -413,6 +413,7 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
                     st.healthMs = d.t;
                     st.responding = r.responding;
                     st.screenshots = r.screenshots;
+                    st.refuses = r.refuses;
                 }
             } else if (r.kind == "remote-desktop") {
                 if (g_rdLinks && d.t >= st.remoteDesktopMs) {

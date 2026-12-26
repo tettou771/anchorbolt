@@ -1899,6 +1899,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                 in.data = bodyJson();
                 in.responding = jsafe::boolean(it.header, "responding", true);
                 in.screenshots = jsafe::boolean(it.header, "screenshots", true);
+                in.refuses = parseRefusedGroups(jsafe::array(it.header, "refuses"));
             } else if (in.kind == "event") {
                 Json b = bodyJson();
                 in.data = {{"event", jsafe::str(it.header, "event", "alert")}, {"text", jsafe::str(b, "text")}};
