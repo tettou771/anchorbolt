@@ -2596,6 +2596,7 @@ byId('sOpAdd').addEventListener('click', async () => {
   if (r.ok) {
     const j = await r.json();
     stReveal('sOpToken', 'token for ' + j.name + ' (shown ONCE — copy it now):\n' + j.token +
+      (j.warning ? '\n\nwarning: ' + j.warning : '') +
       (j.disconnected ? '\nAI clients disconnected: ' + j.disconnected : ''));
     if (j.signedIn) byId('login').hidden = true;   // this browser holds the new session
     byId('sOpName').value = ''; byId('sOpScope').value = '';

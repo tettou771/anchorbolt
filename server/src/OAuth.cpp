@@ -428,7 +428,8 @@ bool condemned(const string& id) {
 // so unrelated grants and clients stay as they were.
 template <class F>
 Stored update(const string& dataDir, F change, const string& keepClient = "", bool wait = true,
-              bool housekeeping = true, token::Durability durability = token::Durability::Durable) {
+              bool housekeeping = true, token::Durability durability = token::Durability::Durable,
+              token::NoChange noChange = token::NoChange::CheckOwed) {
     token::resetRegistrySyncFailure();
     if (!token::createRegistryDir(fs::path(dataDir) / "state")) return Stored::Failed;
     RegistryLock lock(g_gate, lockPath(dataDir), wait);
@@ -439,6 +440,10 @@ Stored update(const string& dataDir, F change, const string& keepClient = "", bo
     }
     Json reg;
     if (!loadRegistry(dataDir, reg)) return Stored::Failed;
+    bool credentialEnd = durability == token::Durability::DurableEnd && noChange == token::NoChange::CheckOwed;
+    bool changed = credentialEnd && change(reg);
+    if (credentialEnd && !changed)
+        return token::syncRegistryDirectory(registryPath(dataDir), noChange) ? Stored::Ok : Stored::Failed;
     map<string, string> ending;
     {
         lock_guard<mutex> memory(g_mutex);
@@ -446,7 +451,7 @@ Stored update(const string& dataDir, F change, const string& keepClient = "", bo
     }
     Notes notes;
     for (auto& [id, why] : ending) eraseGrant(reg, id, why, notes);
-    bool changed = change(reg) || !notes.empty();
+    changed = (credentialEnd ? changed : change(reg)) || !notes.empty();
     if (housekeeping) changed = prune(dataDir, reg, keepClient) || changed;
     auto path = registryPath(dataDir);
     bool flushed = true;
@@ -458,7 +463,7 @@ Stored update(const string& dataDir, F change, const string& keepClient = "", bo
             return Stored::Failed;
         }
         flushed = token::syncRegistryDirectory(path, owed, synced);
-    } else if (durability == token::Durability::DurableEnd) flushed = token::syncRegistryDirectory(path);
+    } else if (durability == token::Durability::DurableEnd) flushed = token::syncRegistryDirectory(path, noChange);
     if (changed) {
         lock_guard<mutex> view(g_viewMutex);
         g_view.reg = nullptr;   // belt and braces: the stamp changes too
@@ -1178,11 +1183,18 @@ void exchangeCode(const Params& p, httplib::Response& res) {
         // Someone else has seen this code: what it made is no longer trusted.
         // (A first use that has not ended sees `reused`, or is waited for here.)
         auto reg = registryView(g_opt.dataDir);
-        if (c.done && reg && !(*reg)["grants"].contains(c.grantId) &&
-            !token::registryDirectorySyncOwed(registryPath(g_opt.dataDir))) { dead(); return; }
+        if (c.done && reg && !(*reg)["grants"].contains(c.grantId)) {
+            if (token::registryDirectorySyncOwed(registryPath(g_opt.dataDir)))
+                replyNotStored(res, Stored::Failed, "the connection was ended but the disk did not confirm it, try again");
+            else dead();
+            return;
+        }
         condemn(c.grantId, "its authorization code was used twice");
-        Stored saved = update(g_opt.dataDir, [](Json&) { return false; }, "", true, true, token::Durability::DurableEnd);
-        if (saved == Stored::Ok) dead();
+        Stored saved = update(g_opt.dataDir, [&](Json& reg) {
+            eraseGrant(reg, c.grantId, "its authorization code was used twice", notes);
+            return !notes.empty();
+        }, "", true, false, token::Durability::DurableEnd, token::NoChange::CheckOwed);
+        if (saved == Stored::Ok) { logNotes(notes); dead(); }
         else replyNotStored(res, saved, token::lastRegistrySyncFailed()
             ? "the connection was ended but the disk did not confirm it, try again"
             : "could not end the connection this code made");
@@ -1361,8 +1373,12 @@ void handleRevoke(const httplib::Request& req, httplib::Response& res, const htt
     string id = refreshGrant(*known, tok);
     for (auto& [gid, g] : (*known)["grants"].items())
         if (jsafe::object(g, "accessTokens").contains(hash)) id = gid;
-    if (id.empty() && !token::registryDirectorySyncOwed(registryPath(g_opt.dataDir))) {
-        replyJson(res, Json::object()); return;
+    if (id.empty()) {
+        if (token::registryDirectorySyncOwed(registryPath(g_opt.dataDir))) {
+            res.set_header("Retry-After", "5");
+            replyError(res, 503, "server_error", "the connection was ended but the disk did not confirm it, try again");
+        } else replyJson(res, Json::object());
+        return;
     }
     if (!id.empty() && !clientId.empty() && clientId != jsafe::str((*known)["grants"][id], "client")) {
         replyError(res, 400, "invalid_client", "the token belongs to another client");
@@ -1372,7 +1388,7 @@ void handleRevoke(const httplib::Request& req, httplib::Response& res, const htt
     Stored saved = update(g_opt.dataDir, [&](Json& reg) {
         eraseGrant(reg, id, "revoked by the client", notes);
         return !notes.empty();
-    }, "", true, true, token::Durability::DurableEnd);
+    }, "", true, false, token::Durability::DurableEnd, token::NoChange::CheckOwed);
     if (saved != Stored::Ok) {
         res.set_header("Retry-After", "5");
         replyError(res, 503, "server_error", token::lastRegistrySyncFailed()
@@ -1621,7 +1637,7 @@ Stored revokeGrant(const string& dataDir, const string& id, const string& by, co
         if (owner && (owner->id.empty() || owner->id != jsafe::str(*it, "operatorId"))) { otherOwner = true; return false; }
         eraseGrant(reg, id, "revoked by " + by, notes);
         return true;
-    }, "", true, true, token::Durability::DurableEnd);
+    }, "", true, true, token::Durability::DurableEnd, token::NoChange::Flush);
     if (otherOwner) return Stored::NotFound;
     if (saved != Stored::Ok) return saved;
     logNotes(notes);
@@ -1775,6 +1791,10 @@ int cmdOauth(const string& dataDir, const vector<string>& args) {
         for (auto& g : grants)
             if (g.value("id", "").rfind(args[1], 0) == 0) hits.push_back(g.value("id", ""));
         if (hits.size() != 1) {
+            if (hits.empty() && (!token::syncRegistryDirectory(fs::path(dataDir) / "config" / "operators.json") || !token::syncRegistryDirectory(registryPath(dataDir)))) {
+                cerr << "the disk did not confirm the last change, try again" << endl;
+                return 1;
+            }
             cerr << (hits.empty() ? "no AI client with id '" : "more than one AI client with id '")
                  << args[1] << "' (see: anchorbolt-server token oauth list)" << endl;
             return 1;

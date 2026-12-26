@@ -415,6 +415,24 @@ with open(sys.argv[1], 'a') as lock:
   }
   check('webhook guide opens in a new tab', guide,
         guide ? '' : JSON.stringify(lastTabs.map((t) => [t.type, t.url, t.title])) + ' at ' + at);
+  const tokenWarning = 'the new token is valid, but the disk did not confirm the change: replace it again later, or check the disk';
+  await click('.sTab[data-pane=pOps]');
+  for (const warning of [tokenWarning, '']) {
+    await ev(`(() => { const real = window.fetch;
+      window.fetch = (input, init) => {
+        if (input !== '/api/admin/operator/new') return real.call(window, input, init);
+        window.fetch = real;
+        const reply = {name: 'preview', token: 'op-preview'};
+        if (${JSON.stringify(warning)}) reply.warning = ${JSON.stringify(warning)};
+        return Promise.resolve(new Response(JSON.stringify(reply), {status: 200}));
+      };
+      document.getElementById('sOpName').value = 'preview'; })()`);
+    await click('#sOpAdd');
+    check(warning ? 'new token shows disk warning' : 'new token omits absent disk warning',
+      await until(`(() => { const e = document.getElementById('sOpToken');
+        return !e.hidden && e.textContent.includes('op-preview') &&
+          e.textContent.includes(${JSON.stringify(tokenWarning)}) === ${!!warning}; })()`));
+  }
   // Re-creating oneself must leave the one-time token visible across a refresh.
   await click('.sTab[data-pane=pOps]');
   await ev(`document.getElementById('sOpName').value = 'smoke';

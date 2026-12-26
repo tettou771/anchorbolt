@@ -634,8 +634,10 @@ anchorbolt-data/
   files can hold older content after a power cut; keep the data directory on
   one with ext4's default, `data=ordered`, or an equivalent.
   Flushing a removal includes its directory. When that fails, the removal is
-  answered as failed although it is already in effect, and a retry flushes
-  again. A file system that cannot flush directories is taken as it is.
+  answered as failed although it is already in effect; serve tries the flush
+  again about every 10 seconds and at startup. A new token is given out with
+  a warning if its directory flush fails. A file system that cannot flush
+  directories is taken as it is.
 - **`apps/<id>/`** is the big per-client content. When a job ends, delete that
   one directory. Heartbeat and event rows carry the record's `seq`; their
   `at`, the daily file they are in and the JPEG names use the record's

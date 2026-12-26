@@ -15,6 +15,7 @@
 #include <ctime>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -43,7 +44,7 @@ struct TempDir {
         if (path.empty()) throw runtime_error("temp directory");
         if (layout) { fs::create_directory(path / "config"); fs::create_directory(path / "state"); }
     }
-    ~TempDir() { error_code ec; fs::remove_all(path, ec); }
+    ~TempDir() { error_code ec; fs::remove_all(path, ec); token::forgetDirectorySyncsForTest(); }
     string data() const { return path.string(); }
     fs::path file(const string& name) const {
         return path / (name == "sessions" || name == "codes" || name == "oauth" ? "state" : "config") / (name + ".json");
@@ -151,6 +152,12 @@ struct CodeRoute : httplib::Server {
     }
 };
 
+struct CaptureOutput {
+    ostringstream text;
+    streambuf* old = cout.rdbuf(text.rdbuf());
+    ~CaptureOutput() { cout.rdbuf(old); }
+};
+
 struct CaptureError {
     ostringstream text;
     streambuf* old = cerr.rdbuf(text.rdbuf());
@@ -243,6 +250,307 @@ int cmdSelftest(const vector<string>& args) {
             return reply.rfind("HTTP/1.1 " + to_string(status) + " ", 0) == 0;
         };
         auto noCookie = [](const string& reply) { return reply.find("Set-Cookie:") == string::npos; };
+        auto replyBody = [](const string& reply) { return jsafe::parse(reply.substr(reply.find("\r\n\r\n") + 4)); };
+#ifndef _WIN32
+        for (const string kind : {"share", "agent", "operator", "disconnect", "agent command", "operator command",
+                                  "oauth command", "unbind command", "session", "sessions", "codes"}) {
+            TempDir dir;
+            string d = dir.data();
+            mintOperator(d, "admin", "admin", {});
+            string admin = mintSession(d, "admin");
+            mintOperator(d, "target", "viewer", {});
+            bindOperatorOidc(d, "target", origin.iss, origin.sub);
+            string session = mintSession(d, "target"), share = mintShare(d, {}, 600);
+            mintLoginCodeUnchecked(d, "target", 600);
+            mintAgent(d, "app");
+            auto owner = operatorNamed(d, "target");
+            int64_t now = (int64_t)time(nullptr);
+            Json grant = {{"operator", "target"}, {"operatorId", owner->id}, {"client", "client"},
+                          {"created", now}, {"lastUsed", now}, {"accessTokens", Json::object()},
+                          {"refreshTokens", {{"test", {{"expires", now + 600}}}}}};
+            dir.write("oauth", Json({{"clients", {{"client", {{"created", now}}}}},
+                                     {"grants", {{"grant", grant}}}}).dump());
+            CodeRoute route(dir.path);
+            bool state = kind == "disconnect" || kind == "oauth command" || kind == "session" ||
+                         kind == "sessions" || kind == "codes";
+            DirectorySync sync(dir.path / (state ? "state" : "config"));
+            auto end = [&]() {
+                if (kind == "session") {
+                    Stored how;
+                    revokeSession(d, session, NoChange::Flush, &how);
+                    return how == Stored::Failed ? 500 : how == Stored::NotFound ? 404 : 200;
+                }
+                if (kind == "sessions" || kind == "codes") {
+                    int n = kind == "sessions" ? revokeSessionsOf(d, "target") : revokeLoginCodesOf(d, "target");
+                    return n < 0 ? 500 : n == 0 ? 404 : 200;
+                }
+                if (kind.find("command") != string::npos) {
+                    vector<string> args = kind == "agent command" ? vector<string>{"agent", "revoke", "app"} :
+                        kind == "oauth command" ? vector<string>{"oauth", "revoke", "grant"} :
+                        vector<string>{"operator", kind == "unbind command" ? "unbind-oidc" : "revoke", "target"};
+                    args.insert(args.end(), {"--data", d});
+                    CaptureError err;
+                    CaptureOutput out;
+                    int code = cmdToken(args);
+                    if (err.text.str().find("disk did not confirm") != string::npos) return code == 1 ? 500 : 0;
+                    return (code == 1 && (err.text.str().find("no ") != string::npos)) ||
+                           (kind == "unbind command" && code == 0) ? 404 : 200;
+                }
+                string path = kind == "disconnect" ? "/api/ai-clients/revoke" : "/api/admin/" + kind + "/revoke";
+                string body = Json({{kind == "operator" ? "name" : "id", kind == "operator" ? "target" :
+                    kind == "agent" ? "app" : kind == "share" ? sha::sha256Hex(share) : "grant"}}).dump();
+                string reply = route.request(path, "abtoken=" + admin, body);
+                istringstream response(reply);
+                string protocol;
+                int status = 0;
+                response >> protocol >> status;
+                return status;
+            };
+            check(kind + " removal has an unconfirmed flush", end() == 500);
+            forgetDirectorySyncsForTest();
+            DirectorySync retry;
+            check(kind + " absent after restart flushes once and fails", end() == 500 && retry.calls == 1);
+            retry.error = 0;
+            retry.calls = 0;
+            check(kind + " absent after confirmation flushes its directories", end() == 404 &&
+                  retry.calls == (kind == "oauth command" ? 2 : 1));
+        }
+        {
+            TempDir dir;
+            string d = dir.data();
+            mintOperator(d, "alice", "admin", {});
+            bindOperatorOidc(d, "alice", origin.iss, origin.sub);
+            mintSession(d, "alice");
+            mintSession(d, "alice");
+            string before = dir.raw("operators"), message;
+            check("unbind retry starts with a binding, two sessions and no codes", dir.read("operators")["alice"].contains("oidc") &&
+                  dir.read("sessions").size() == 2 && dir.read("codes").empty());
+            auto unbind = [&] {
+                CaptureError err;
+                CaptureOutput out;
+                int rc = cmdToken({"operator", "unbind-oidc", "alice", "--data", d});
+                message = err.text.str();
+                return rc;
+            };
+            DirectorySync sync(dir.path / "state");
+            check("unbind removes sessions but keeps the binding after a failed flush", unbind() == 1 &&
+                  sync.calls == 1 && dir.read("sessions").empty() && dir.raw("operators") == before &&
+                  registryDirectorySyncOwed(dir.file("sessions")) && message.find("disk did not confirm") != string::npos);
+            forgetDirectorySyncsForTest();
+            check("unbind retry without marks still refuses a failed state flush", unbind() == 1 &&
+                  sync.calls == 2 && dir.raw("operators") == before && message.find("disk did not confirm") != string::npos);
+            sync.error = 0;
+            check("unbind retry succeeds after the state flush is confirmed", unbind() == 0 &&
+                  sync.calls == 3 && !dir.read("operators")["alice"].contains("oidc") &&
+                  !registryDirectorySyncOwed(dir.file("sessions")));
+        }
+        for (const string owner : {"removed", "replaced"}) {
+            for (const string directory : {"config", "state"}) {
+                TempDir dir;
+                string d = dir.data();
+                mintOperator(d, "alice", "admin", {});
+                auto op = operatorNamed(d, "alice");
+                int64_t now = (int64_t)time(nullptr);
+                Json grant = {{"operator", "alice"}, {"operatorId", op->id}, {"client", "client"},
+                              {"created", now}, {"lastUsed", now}, {"accessTokens", Json::object()},
+                              {"refreshTokens", {{"test", {{"expires", now + 600}}}}}};
+                dir.write("oauth", Json({{"clients", {{"client", {{"created", now}}}}},
+                                         {"grants", {{"grant", grant}}}}).dump());
+                Json grants;
+                check("OAuth grant is listed before its owner is " + owner, oauth::listGrants(d, grants) && grants.size() == 1);
+                Json ops = dir.read("operators");
+                if (owner == "removed") ops.erase("alice");
+                else ops["alice"]["id"] = "replacement";
+                dir.write("operators", ops.dump());
+                forgetDirectorySyncsForTest();
+                check("OAuth grant is omitted after its owner is " + owner, oauth::listGrants(d, grants) && grants.empty());
+                DirectorySync sync(dir.path / directory);
+                string message;
+                auto revoke = [&] {
+                    CaptureError err;
+                    CaptureOutput out;
+                    int rc = cmdToken({"oauth", "revoke", "grant", "--data", d});
+                    message = err.text.str();
+                    return rc;
+                };
+                check("OAuth no match with " + owner + " owner reports a failed " + directory + " flush",
+                      revoke() == 1 && sync.calls == 1 &&
+                      message.find("the disk did not confirm the last change, try again") != string::npos &&
+                      message.find("no AI client") == string::npos);
+                sync.error = 0;
+                check("OAuth no match with " + owner + " owner answers after confirming " + directory,
+                      revoke() == 1 && sync.calls == 2 && message.find("no AI client with id 'grant'") != string::npos &&
+                      message.find("disk did not confirm") == string::npos);
+            }
+        }
+        for (bool marked : {false, true}) {
+            TempDir dir;
+            string d = dir.data();
+            mintOperator(d, "admin", "admin", {});
+            CodeRoute route(dir.path, true);
+            DirectorySync sync(dir.path / "state");
+            if (marked) syncRegistryDirectoriesAtStartup(d);
+            DirectorySync requests;
+            for (const string cookie : {"__Host-abtoken=os-unknown", "abtoken=os-unknown"}) {
+                string reply = route.request("/api/logout", cookie, "");
+                check("unknown logout only checks the mark: " + cookie, statusIs(reply, marked ? 500 : 200) &&
+                      (marked ? noCookie(reply) : !noCookie(reply)) && requests.calls == 0);
+            }
+            string reply = route.request("/oauth/revoke", "", "token=unknown", "application/x-www-form-urlencoded");
+            check("unknown OAuth revoke only checks the mark", statusIs(reply, marked ? 503 : 200) && requests.calls == 0);
+            check("cookie-free logout never flushes", statusIs(route.request("/api/logout", "", ""), 200) && requests.calls == 0);
+            RegistryLock::Gate gate;
+            RegistryLock held(gate, dir.path / "sessions.lock");
+            check("cookie-free logout needs no session lock", held.state() == Stored::Ok &&
+                  statusIs(route.request("/api/logout", "", ""), 200) && requests.calls == 0);
+        }
+        {
+            TempDir dir;
+            DirectorySync sync;
+            syncRegistryDirectoriesAtStartup(dir.data());
+            check("startup flushes both directories and marks failures", sync.calls == 2 &&
+                  registryDirectorySyncOwed(dir.file("operators")) && registryDirectorySyncOwed(dir.file("sessions")));
+            atomic<bool> stop{true};
+            retryOwedDirectoryFlushes(stop);
+            check("stopped watcher does not flush", sync.calls == 2);
+            stop = false;
+            vector<unique_ptr<RegistryLock::Gate>> gates;
+            vector<unique_ptr<RegistryLock>> locks;
+            for (const string file : {"operators.lock", "sessions.lock", "codes.lock", "apps.lock", "shares.lock", "state/oauth.lock"}) {
+                gates.push_back(make_unique<RegistryLock::Gate>());
+                locks.push_back(make_unique<RegistryLock>(*gates.back(), dir.path / file));
+                check("watcher test holds " + file, locks.back()->state() == Stored::Ok);
+            }
+            retryOwedDirectoryFlushes(stop);
+            check("failed watcher keeps both marks without registry locks", sync.calls == 4 &&
+                  registryDirectorySyncOwed(dir.file("operators")) && registryDirectorySyncOwed(dir.file("sessions")));
+            sync.error = 0;
+            string log;
+            {
+                CaptureError err;
+                CaptureOutput out;
+                retryOwedDirectoryFlushes(stop);
+                retryOwedDirectoryFlushes(stop);
+                log = err.text.str() + out.text.str();
+            }
+            bool once = true;
+            for (const string name : {"config", "state"}) {
+                string line = (dir.path / name).string() + ": the disk confirmed the earlier change";
+                once = once && log.find(line) != string::npos && log.find(line) == log.rfind(line);
+            }
+            check("successful watcher clears marks and logs each once", sync.calls == 6 && once &&
+                  !registryDirectorySyncOwed(dir.file("operators")) && !registryDirectorySyncOwed(dir.file("sessions")));
+            sync.error = EIO;
+            syncRegistryDirectoriesAtStartup(dir.data());
+            int before = sync.calls;
+            fileutil::detail::directorySyncForTest = [&](const fs::path&) {
+                ++sync.calls;
+                stop = true;
+                return true;
+            };
+            retryOwedDirectoryFlushes(stop);
+            check("watcher observes stop between directories", sync.calls == before + 1 &&
+                  !registryDirectorySyncOwed(dir.file("operators")) && registryDirectorySyncOwed(dir.file("sessions")));
+        }
+        {
+            TempDir dir(false);
+            DirectorySync sync;
+            syncRegistryDirectoriesAtStartup(dir.data());
+            check("startup does not create or mark missing directories", sync.calls == 0 &&
+                  !fs::exists(dir.path / "config") && !fs::exists(dir.path / "state") &&
+                  !registryDirectorySyncOwed(dir.file("operators")) && !registryDirectorySyncOwed(dir.file("sessions")));
+        }
+        {
+            TempDir dir;
+            DirectorySync sync;
+            Stored how;
+            check("missing operator registry still confirms revoke and unbind", revokeOperator(dir.data(), "absent") == Stored::Failed &&
+                  unbindOperatorOidc(dir.data(), "absent") == Stored::Failed && sync.calls == 2);
+            forgetDirectorySyncsForTest();
+            dir.write("codes", R"({"expired":{"kind":"login","subject":"other","expires":1}})");
+            sync.calls = 0;
+            check("ending absent codes also confirms incidental pruning", revokeLoginCodesOf(dir.data(), "absent") == -1 &&
+                  sync.calls == 1 && !dir.read("codes").contains("expired"));
+            sync.error = 0;
+            string log;
+            {
+                CaptureError err;
+                CaptureOutput out;
+                revokeSession(dir.data(), "os-absent", NoChange::Flush, &how);
+                syncRegistryDirectory(dir.file("sessions"));
+                log = err.text.str() + out.text.str();
+            }
+            string line = (dir.path / "state").string() + ": the disk confirmed the earlier change";
+            check("an ending operation logs the confirmation only once", how == Stored::NotFound &&
+                  log.find(line) != string::npos && log.find(line) == log.rfind(line));
+        }
+        {
+            TempDir dir;
+            DirectorySync sync;
+            mintShare(dir.data(), {}, 600);
+            auto before = registryDirectorySyncOwed(dir.file("shares"));
+            bool nested = false;
+            sync.calls = 0;
+            fileutil::detail::directorySyncForTest = [&](const fs::path&) {
+                ++sync.calls;
+                if (nested) { errno = EIO; return false; }
+                nested = true;
+                mintShare(dir.data(), {}, 600);
+                nested = false;
+                return true;
+            };
+            retryOwedDirectoryFlushes(atomic<bool>{false});
+            check("watcher cannot clear a failed save made during its flush", sync.calls == 2 &&
+                  registryDirectorySyncOwed(dir.file("shares")) > before);
+        }
+#else
+        skips += 22;
+        cout << "SKIP restart, anonymous endings, startup and watcher directory flushes (POSIX only)" << endl;
+#endif
+        for (int error : {0, EIO}) {
+            TempDir dir;
+            string d = dir.data();
+            mintOperator(d, "admin", "admin", {});
+            string admin = mintSession(d, "admin");
+            CodeRoute route(dir.path, true);
+            DirectorySync sync(dir.path / "config");
+            sync.error = error;
+            string reply = route.request("/api/admin/operator/new", "__Host-abtoken=" + admin + "; abtoken=os-unknown",
+                                         R"({"name":"admin","role":"admin"})");
+            Json body = replyBody(reply);
+#ifdef _WIN32
+            if (error) { ++skips; cout << "SKIP new token directory flush warning (POSIX only)" << endl; }
+            bool warning = false;
+#else
+            bool warning = error != 0;
+#endif
+            check("new operator warning matches its save and token works", statusIs(reply, 200) &&
+                  (warning ? jsafe::str(body, "warning") == newTokenWarning : !body.contains("warning")) &&
+                  verifyOperator(d, jsafe::str(body, "token")).has_value());
+            for (const vector<string> command : {vector<string>{"operator", "new", "target", "--role", "viewer"},
+                                                vector<string>{"agent", "new", "app"}, vector<string>{"renew", "target"}}) {
+                vector<string> args = command;
+                args.insert(args.end(), {"--data", d});
+                string out, err;
+                int code;
+                {
+                    CaptureError errors;
+                    CaptureOutput output;
+                    code = cmdToken(args);
+                    err = errors.text.str(); out = output.text.str();
+                }
+                string line = string("warning: ") + newTokenWarning + '\n';
+                auto at = out.find("\n\n  ");
+                string tok = at == string::npos ? "" : out.substr(at + 4, out.find('\n', at + 4) - at - 4);
+                check(command[0] + " command warning and usable stdout token", code == 0 && !tok.empty() &&
+                      (warning ? err.find(line) != string::npos && err.find(line) == err.rfind(line)
+                               : err.find(line) == string::npos) && out.find(newTokenWarning) == string::npos &&
+                      (command[0] == "agent" ? verify(d, "app", tok) : verifyOperator(d, tok).has_value()));
+            }
+#ifdef _WIN32
+            check("Windows warning hook is never called", sync.calls == 0);
+#endif
+        }
         for (const string kind : {"logout", "share", "agent", "operator", "oauth", "disconnect"}) {
             for (const string fault : {"lock", "write", "unreadable", "read-only", "directory sync"}) {
 #ifdef _WIN32
@@ -352,6 +660,7 @@ int cmdSelftest(const vector<string>& args) {
                 if (kind == "oauth") check(label + " retry header", reply.find("Retry-After: 5") != string::npos);
                 if (kind == "logout" || kind == "oauth" || kind == "disconnect")
                     check(label + " response has no path", reply.find(dir.path.string()) == string::npos);
+                if (fault == "directory sync") retryOwedDirectoryFlushes(atomic<bool>{false});
                 string retried = revoke();
                 check(label + " retry has usual result", statusIs(retried,
                     fault == "directory sync" && kind != "logout" && kind != "oauth" ? 404 : 200));
@@ -394,7 +703,7 @@ int cmdSelftest(const vector<string>& args) {
             string session = mintSession(d, "alice");
             DirectorySync sync(dir.path / "state");
             Stored how;
-            check("session removal leaves an OAuth directory flush owed", !revokeSession(d, session, &how) &&
+            check("session removal leaves an OAuth directory flush owed", !revokeSession(d, session, NoChange::CheckOwed, &how) &&
                   how == Stored::Failed && lastRegistrySyncFailed() && registryDirectorySyncOwed(dir.file("oauth")));
             check("another operator's grant stays not found when the owed flush fails",
                   oauth::revokeGrant(d, "grant", "bob", &*other) == Stored::NotFound && sync.calls == 2 &&
@@ -604,7 +913,7 @@ int cmdSelftest(const vector<string>& args) {
             DirectorySync sync;
             sync.error = error;
             Stored how;
-            check("unsupported directory sync ends session", revokeSession(dir.data(), session, &how) && how == Stored::Ok &&
+            check("unsupported directory sync ends session", revokeSession(dir.data(), session, NoChange::CheckOwed, &how) && how == Stored::Ok &&
                   !registryDirectorySyncOwed(dir.file("sessions")));
             check("unsupported directory sync registers client", statusIs(route.request("/oauth/register", "",
                   R"({"client_name":"test","redirect_uris":["http://localhost/callback"]})"), 201) &&
@@ -664,15 +973,21 @@ int cmdSelftest(const vector<string>& args) {
                   !refresh.empty() && !jsafe::str(body(next), "access_token").empty());
 #ifndef _WIN32
             for (int attempt = 0; attempt < 2; ++attempt) {
+                int before = sync.calls;
                 string reply = exchange(form);
                 check("used OAuth code must confirm connection end", statusIs(reply, 500) &&
                       jsafe::str(body(reply), "error_description") ==
                           "the connection was ended but the disk did not confirm it, try again" &&
-                      reply.find(dir.path.string()) == string::npos);
+                      reply.find(dir.path.string()) == string::npos && sync.calls - before == (attempt == 0 ? 1 : 0));
             }
+#else
+            ++skips;
+            cout << "SKIP used OAuth code with an owed flush (POSIX only)" << endl;
 #endif
             sync.error = 0;
-            check("used OAuth code retry is invalid grant", statusIs(exchange(form), 400));
+            retryOwedDirectoryFlushes(atomic<bool>{false});
+            int before = sync.calls;
+            check("used OAuth code retry is invalid grant without a flush", statusIs(exchange(form), 400) && sync.calls == before);
             RegistryLock::Gate gate;
             RegistryLock held(gate, dir.path / "state" / "oauth.lock");
             check("unknown OAuth revoke needs no lock when nothing owed", held.state() == Stored::Ok &&
@@ -686,7 +1001,7 @@ int cmdSelftest(const vector<string>& args) {
                 Json sessions = dir.read("sessions");
                 sessions[sha::sha256Hex(session)]["expires"] = 1;
                 dir.write("sessions", sessions.dump());
-            } else revokeSession(dir.data(), session);
+            } else revokeSession(dir.data(), session, NoChange::CheckOwed);
             CodeRoute route(dir.path, true);
             string reply = route.request("/api/logout", "__Host-abtoken=" + session, "");
             check(expired ? "expired logout succeeds and clears cookies" : "already removed logout succeeds and clears cookies",
@@ -729,6 +1044,7 @@ int cmdSelftest(const vector<string>& args) {
             }
             check("mixed logout failures leave only the unwritten session " + to_string(failAt),
                   verifyOperator(d, current).has_value() == (failAt == 1) && verifyOperator(d, plain).has_value() == (failAt == 2));
+            retryOwedDirectoryFlushes(atomic<bool>{false});
             string reply = route.request("/api/logout", cookie, "");
             check("mixed logout failures retry succeeds " + to_string(failAt), statusIs(reply, 200) && !noCookie(reply) &&
                   !verifyOperator(d, current) && !verifyOperator(d, plain));
@@ -764,7 +1080,7 @@ int cmdSelftest(const vector<string>& args) {
             mintOperator(d, "alice", "admin", {});
             CodeRoute route(dir.path);
             CaptureError log;
-            DirectorySync sync;
+            DirectorySync sync(dir.file(registry).parent_path());
             int n = 0;
             auto add = [&] {
                 string id = "new-" + to_string(++n);
@@ -844,7 +1160,7 @@ int cmdSelftest(const vector<string>& args) {
                     return loginWithCode(dir.data(), "unknown", "os-unused", name, &how).empty() && how == Stored::NotFound;
                 }, {}, {codesEnded}},
                 {"logout", [](auto& dir, auto&, auto& session, auto&) {
-                    return revokeSession(dir.data(), session);
+                    return revokeSession(dir.data(), session, NoChange::CheckOwed);
                 }, {sessionsRevoked}, {sessionsRevoked}},
                 {"end operator sessions", [](auto& dir, auto&, auto&, auto&) {
                     return revokeSessionsOf(dir.data(), "alice") > 0;
@@ -1023,7 +1339,7 @@ int cmdSelftest(const vector<string>& args) {
                     if (codes) {
                         string name;
                         check("code used before cut", !loginWithCode(d, ended, "os-from-code", name).empty());
-                    } else check("logout before cut", revokeSession(d, ended));
+                    } else check("logout before cut", revokeSession(d, ended, NoChange::CheckOwed));
                     if (!endLast) check("two additions after durable end", add() && add());
                     for (size_t i = 0; i < spy.saves.size(); ++i) {
                         if (spy.saves[i].first != "state/" + file + ".json") continue;
@@ -2841,7 +3157,7 @@ int cmdSelftest(const vector<string>& args) {
                         if (s.empty()) ++refusals;
                         else {
                             ++writes;
-                            if (!revokeSession(d, s)) ++refusals;
+                            if (!revokeSession(d, s, NoChange::CheckOwed)) ++refusals;
                             else ++writes;
                         }
                     }
@@ -2967,7 +3283,7 @@ int cmdSelftest(const vector<string>& args) {
                         Stored how;
                         string s = sessionForCredential(d, bob, nullptr, &how);
                         status(how);
-                        if (s.empty() || !revokeSession(d, s)) ++errors;
+                        if (s.empty() || !revokeSession(d, s, NoChange::CheckOwed)) ++errors;
                         s = sessionForCredential(d, carol, nullptr, &how);
                         status(how);
                         string c = mintOwnLoginCode(d, "carol", 600, carol, &how);
