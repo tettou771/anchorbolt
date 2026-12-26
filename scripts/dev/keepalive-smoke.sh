@@ -5,7 +5,8 @@
 # every 10 s), a thumbnail client (every 30 s) and a control client (poll
 # every 3 s, 0.5 s while live or after a command). Checks:
 #   a. serve keeps up: no errors or timeouts, heartbeat / control / log p99
-#      under 500 ms, worker threads stay near the base pool
+#      under 500 ms; median open connections need no more than the base pool,
+#      threads stay within the maximum, and extra workers end after the load
 #   b. idle venue traffic is told to close: records, logs, thumbnails and
 #      idle control polls answer Connection: close; so does the dashboard's
 #      3 s refresh (/api/apps)
@@ -17,7 +18,7 @@
 #   scripts/dev/keepalive-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); serve binds 127.0.0.1 on a
-# free port. Needs python3, curl. Takes about a minute and a half.
+# free port. Needs python3, curl. Runs 75 s of load, then up to 20 s to settle.
 # Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
@@ -58,6 +59,14 @@ mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
 DATA=$T/data
 URL=http://127.0.0.1:$PORT
 SLOTS=60
+BASE_WORKERS=8
+OTHER_THREADS=6
+# Maximum: 4 * 8 + 32 = 64 workers, plus 6 other threads = 70.
+MAX_WORKERS=$((4 * BASE_WORKERS + 32))
+MAX_THREADS=$((MAX_WORKERS + OTHER_THREADS))
+# After load: 8 + 6 + 2 = 16; spare threads allow a reply or a platform thread.
+SPARE_THREADS=2
+IDLE_THREADS=$((BASE_WORKERS + OTHER_THREADS + SPARE_THREADS))
 
 SERVE_PID=
 FAILS=0
@@ -116,6 +125,9 @@ JPEG = b"\xff\xd8" + os.urandom(20000) + b"\xff\xd9"
 stats = {}        # kind -> {"lat": [], "err": 0, "new": 0, "reused": 0, "close": 0, "n": 0}
 last_close = {}   # control lane id -> whether its last reply said close
 threads_max = [0]
+clients = []
+open_connections = []
+refused = {}      # status -> replies >= 400, in any phase (browser-wait apart)
 
 FT = "application/vnd.anchorbolt.frames"
 def frame(items):   # [(header dict, body bytes)] -> a framed body (docs/PROTOCOL.md)
@@ -131,7 +143,9 @@ def st(k): return stats.setdefault(k, {"lat": [], "err": 0, "new": 0, "reused": 
 
 class Client:
     """One kept-alive connection, like a tcxCurl HttpClient."""
-    def __init__(self): self.r = self.w = None
+    def __init__(self):
+        self.r = self.w = None
+        clients.append(self)
     def drop(self):
         if self.w: self.w.close()
         self.r = self.w = None
@@ -159,9 +173,11 @@ class Client:
                 n = int(rh.get("content-length", "0"))
                 rb = await asyncio.wait_for(self.r.readexactly(n), 10) if n else b""
                 close = rh.get("connection", "").lower() == "close"
+                if status >= 400 and kind != "browser-wait": refused[status] = refused.get(status, 0) + 1
                 if count:
                     s = st(kind)
                     s["n"] += 1
+                    if status >= 400 and kind != "browser-wait": s["err"] += 1
                     s["reused" if reused else "new"] += 1
                     s["close"] += close
                     s["lat"].append(time.perf_counter() - t)
@@ -282,6 +298,13 @@ async def sample_threads():
         except (OSError, subprocess.SubprocessError): pass
         await asyncio.sleep(1)
 
+async def sample_connections():
+    while el() < 50:
+        if measuring():
+            open_connections.append(sum(c.w is not None and not c.r.at_eof() and not c.w.is_closing()
+                                        for c in clients))
+        await asyncio.sleep(0.25)
+
 async def main():
     tasks = []
     for i, (sid, tok) in enumerate(slots):
@@ -289,6 +312,7 @@ async def main():
         kind = {0: "control-live", 1: "control-cmd"}.get(i, "control")
         tasks.append(asyncio.create_task(control(sid, tok, kind)))
     tasks.append(asyncio.create_task(sample_threads()))
+    tasks.append(asyncio.create_task(sample_connections()))
     await asyncio.sleep(20 - el())
     tasks.append(asyncio.create_task(browser(slots[0][0])))
     threading.Thread(target=command, args=(slots[1][0],), daemon=True).start()
@@ -298,7 +322,8 @@ async def main():
     await asyncio.sleep(38 - el())
     snap = {k: dict(stats[k], lat=list(stats[k]["lat"])) for k in ("control-live", "control-cmd") if k in stats}
     await asyncio.sleep(75 - el())
-    out = {"threads_max": threads_max[0], "last_close": {s: last_close.get(s) for s in (slots[0][0], slots[1][0])},
+    out = {"threads_max": threads_max[0], "open_connections": open_connections, "refused": refused,
+           "last_close": {s: last_close.get(s) for s in (slots[0][0], slots[1][0])},
            "command_reply": stats.get("command-reply"), "kinds": {}}
     for k, s in stats.items():
         if not isinstance(s, dict): continue
@@ -315,20 +340,40 @@ async def main():
 asyncio.run(main())
 EOF
 
-log "running $SLOTS keep-alive venues for 75 s"
+log "running $SLOTS keep-alive venues for 75 s, then up to 20 s for extra workers to end"
 python3 -I "$T/gen.py" "$PORT" "$SERVE_PID" "$T/slots.txt" "$("$SBIN" --version | awk '{print $2}')" > "$T/out.json" 2> "$T/gen.err"
+# The generator has exited; poll the process only, without HTTP traffic.
+serve_pool_idle() {
+    # Stop polling if the count is unavailable; report SKIP below.
+    SERVE_THREADS=$(ab_threads "$SERVE_PID") || { SERVE_THREADS=; return 0; }
+    [ "$SERVE_THREADS" -le "$IDLE_THREADS" ]
+}
+settled=0
+ab_wait_until 20 serve_pool_idle && settled=1
+if [ -z "$SERVE_THREADS" ]; then
+    result SKIP "a. extra workers end after the load: thread count unavailable from /proc or ps"
+elif [ "$settled" = 1 ]; then
+    result PASS "a. extra workers end after the load ($SERVE_THREADS threads <= $IDLE_THREADS)"
+else
+    result FAIL "a. extra workers end after the load ($SERVE_THREADS threads > $IDLE_THREADS after 20 s)"
+fi
 if ! [ -s "$T/out.json" ]; then
     cat "$T/gen.err" >&2
     result FAIL "load generator ran"
 else
-    python3 -I - "$T/out.json" > "$T/report.txt" <<'EOF'
-import json, sys
+    python3 -I - "$T/out.json" "$BASE_WORKERS" "$MAX_THREADS" > "$T/report.txt" <<'EOF'
+import json, statistics, sys
 o = json.load(open(sys.argv[1]))
+base_workers, max_threads = map(int, sys.argv[2:])
 k = o["kinds"]
 for name, v in sorted(k.items()):
     print("info %-13s n=%-5d err=%d new=%d reused=%d close=%d p50=%s p99=%s ms" % (
         name, v["n"], v["err"], v["new"], v["reused"], v["close"], v["p50_ms"], v["p99_ms"]))
-print("info serve threads (max while measured): %d" % o["threads_max"])
+connections = o["open_connections"]
+median = statistics.median(connections) if connections else None
+median_text = "%g" % median if median is not None else "unavailable"
+print("info while measured: serve threads max=%d, open connections median=%s max=%s (%d samples)" % (
+    o["threads_max"], median_text, max(connections) if connections else "unavailable", len(connections)))
 def chk(ok, what): print(("PASS " if ok else "FAIL ") + what)
 g = lambda n: k.get(n, {"n": 0, "err": 1, "new": 0, "reused": 0, "close": 0, "p99_ms": None})
 for n in ("heartbeat", "control", "log"):
@@ -336,10 +381,15 @@ for n in ("heartbeat", "control", "log"):
     chk(v["n"] > 0 and v["err"] == 0 and v["p99_ms"] is not None and v["p99_ms"] < 500,
         "a. %s: no errors, p99 %s ms < 500" % (n, v["p99_ms"]))
 chk(g("thumb")["err"] == 0, "a. thumb: no errors")
+chk(not o["refused"], "a. no request got an error status in the whole run (%s)" % (o["refused"] or "none"))
+chk(len(connections) >= 100 and median is not None and median <= base_workers,
+    "a. the venues' connections need no more than the base pool (median %s open at once <= %d workers; %d samples >= 100)" % (
+        median_text, base_workers, len(connections)))
 if o["threads_max"] <= 0 and sys.platform != "linux":
-    print("SKIP a. serve threads stay near the base pool: thread count unavailable from ps")
+    print("SKIP a. serve threads stay within the maximum: thread count unavailable from ps")
 else:
-    chk(0 < o["threads_max"] <= 24, "a. serve threads stay near the base pool (%d <= 24)" % o["threads_max"])
+    chk(0 < o["threads_max"] <= max_threads,
+        "a. serve threads stay within the maximum (%d <= %d)" % (o["threads_max"], max_threads))
 for n in ("heartbeat", "log", "thumb", "control"):
     v = g(n)
     chk(v["n"] > 0 and v["close"] == v["n"], "b. idle %s replies say close (%d of %d)" % (n, v["close"], v["n"]))
