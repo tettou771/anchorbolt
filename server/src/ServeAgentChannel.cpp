@@ -74,7 +74,8 @@ namespace serveimpl {
 // Wait on this request's worker until there is something for the venue. The
 // ticket is from the request's poll(): what happened since then counts.
 AgentChannel::HoldResult AgentChannel::hold(const string& appId, const Ticket& ticket,
-                                           int seconds, function<bool()> closed) {
+                                           int seconds, function<bool()> closed,
+                                           function<void()> onHeld) {
     unique_lock<mutex> lock(mutex_);
     if (stopping || maxHeld <= 0 || seconds <= 0) return {};
     if (heldPolls >= maxHeld) {
@@ -106,6 +107,12 @@ AgentChannel::HoldResult AgentChannel::hold(const string& appId, const Ticket& t
             a.held = true;
             ++heldPolls;
             registered = true;
+            if (onHeld) {
+                lock.unlock();
+                onHeld();
+                lock.lock();
+                continue;
+            }
         }
         auto interval = min<chrono::steady_clock::duration>(heldCheck, deadline - now);
         a.cv.wait_for(lock, interval);
@@ -119,27 +126,38 @@ AgentChannel::HoldResult AgentChannel::hold(const string& appId, const Ticket& t
     return result;
 }
 
-// Commands for a held poll; nullopt if superseded or no longer allowed.
+// The commands for a poll that was held. nullopt: a later request of the app
+// has arrived, and what is queued is its to take.
 optional<Json> AgentChannel::take(const string& appId, const Ticket& ticket, int64_t uptimeSec,
-                                  const function<bool()>& allowed, string* superseded) {
+                                  string* superseded) {
     Answers answers;
     vector<Late> late;
     Json cmds;
     {
         lock_guard<mutex> lock(mutex_);
-        if (superseded) superseded->clear();
         auto& a = apps.at(appId);
         if (a.arrival != ticket.arrival) {
             if (superseded) *superseded = a.arrivalRun == ticket.run ? "run" : "other";
             return nullopt;
         }
-        // Check under the lock so commands queued after revocation cannot be collected
-        // for this token. allowed must not take mutex_ or g_appsMutex.
-        if (!allowed()) return nullopt;
-        cmds = collect(appId, a, ticket.run, uptimeSec, "", {}, Json::array(), false, answers, late);
+        cmds = collect(appId, a, ticket.run, uptimeSec, "", {}, Json::array(), false, answers, late,
+                       ticket.arrival);
     }
     finish(answers, late);
     return cmds;
+}
+
+// The commands take() just marked as handed over did not go out: they wait
+// for the next request again, unless a later one has come meanwhile.
+void AgentChannel::giveBack(const string& appId, const Ticket& ticket) {
+    lock_guard<mutex> lock(mutex_);
+    auto& a = apps.at(appId);
+    if (a.arrival != ticket.arrival) return;
+    for (auto& e : a.outbox)
+        if (e.takenBy == ticket.arrival && !e.acked) {
+            e.run.clear();
+            e.takenBy = 0;
+        }
 }
 
 void AgentChannel::wake(const string& appId) {

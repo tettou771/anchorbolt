@@ -2949,22 +2949,23 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         // Nothing to hand over: hold the reply, then answer with what is there.
         AgentChannel::HoldResult held;
         if (asked > 0 && !handsOver(reply) && !closing && smallHeldRequest(req)) {
-            HttpTaskQueue::takeCredit();
-            held = g_agents.hold(id, ticket, asked, [&req] { return req.is_connection_closed(); });
-            if (held.end == AgentChannel::End::NotHeld) HttpTaskQueue::returnCredit();
+            held = g_agents.hold(id, ticket, asked, [&req] { return req.is_connection_closed(); },
+                                 [] { HttpTaskQueue::takeCredit(); });
             // The token may have been revoked or replaced during the wait.
+            if (venueRefused(req, res, id, "application/json")) return;
             Json cmds = Json::array();
             if (held.end == AgentChannel::End::Woken || held.end == AgentChannel::End::Expired) {
-                bool refused = false;
-                auto taken = g_agents.take(id, ticket, uptime, [&] {
-                    refused = venueRefused(req, res, id, "application/json");
-                    return !refused;
-                }, &held.superseded);
-                if (refused) return;
-                if (taken) cmds = std::move(*taken);
-                else held.end = AgentChannel::End::Superseded;   // by a request that came just now
+                auto taken = g_agents.take(id, ticket, uptime, &held.superseded);
+                if (!taken) held.end = AgentChannel::End::Superseded;   // by a request that came just now
+                else if (!taken->empty()) {
+                    // Once more for what was queued since the check above.
+                    if (venueRefused(req, res, id, "application/json")) {
+                        g_agents.giveBack(id, ticket);
+                        return;
+                    }
+                    cmds = std::move(*taken);
+                }
             }
-            if (cmds.empty() && venueRefused(req, res, id, "application/json")) return;
             if (held.end != AgentChannel::End::NotHeld) {
                 reply = venueReply(res, id, std::move(cmds));
                 fast = false;   // the worker was added for this poll only (HttpTaskQueue)

@@ -57,7 +57,8 @@ public:
         lock_guard<mutex> lock(mutex_);
         if (!stopping_) warn();
     }
-    // A held poll keeps its credit until the connection's job ends.
+    // The running job holds a poll now: it does not count against the base
+    // workers any more, until it ends with its connection.
     static void takeCredit() {
         if (!current_ || current_->credit) return;
         auto& q = current_->queue;
@@ -65,13 +66,6 @@ public:
         current_->credit = true;
         ++q.credits_;
         q.drain();
-    }
-    static void returnCredit() {
-        if (!current_ || !current_->credit) return;
-        auto& q = current_->queue;
-        lock_guard<mutex> lock(q.mutex_);
-        current_->credit = false;
-        --q.credits_;
     }
 
 protected:

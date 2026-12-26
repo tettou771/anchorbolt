@@ -73,6 +73,9 @@
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 #include "common/DataDir.h"
 #include "common/Sink.h"
@@ -614,6 +617,11 @@ using namespace serveimpl;
 int cmdServe(const vector<string>& args) {
     ServeOptions opt;
     if (!parseArgs(args, opt)) return 1;
+#ifdef __GLIBC__
+    // glibc otherwise gives each of up to 8 x cores threads a heap of its own,
+    // and each keeps what the largest reply built there needed.
+    mallopt(M_ARENA_MAX, 8);
+#endif
     if (string err = proto::testRangeError(); !err.empty()) {
         cerr << "anchorbolt-server serve: " << err << endl;
         return 1;

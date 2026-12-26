@@ -461,6 +461,7 @@ struct AgentChannel {
         string action;
         string run;                            // the run it was handed to ("" = not yet)
         chrono::steady_clock::time_point handedAt{};   // when (our clock)
+        uint64_t takenBy = 0;                  // the held request take() marked it for (its arrival)
         bool acked = false;
         chrono::steady_clock::time_point expires;
         shared_ptr<promise<Json>> prom;        // null: fire-and-forget input, or nobody waits any more
@@ -506,9 +507,11 @@ struct AgentChannel {
     struct Ticket { uint64_t arrival = 0, wakeGen = 0; string run; };
     enum class End { NotHeld, Woken, Superseded, Expired, Closed, Stopped };
     struct HoldResult { int waitSec = 0; End end = End::NotHeld; string superseded; };
-    HoldResult hold(const string& appId, const Ticket& ticket, int seconds, function<bool()> closed);
+    HoldResult hold(const string& appId, const Ticket& ticket, int seconds, function<bool()> closed,
+                    function<void()> onHeld = {});   // onHeld: once, when it is held; no lock taken
     optional<Json> take(const string& appId, const Ticket& ticket, int64_t uptimeSec,
-                        const function<bool()>& allowed, string* superseded = nullptr);
+                        string* superseded = nullptr);
+    void giveBack(const string& appId, const Ticket& ticket);
     void wake(const string& appId);
     void stopHolding();
 
@@ -730,7 +733,7 @@ private:
     }
     Json collect(const string& appId, AppCtl& a, const string& run, int64_t uptimeSec,
                  const string& agent, const vector<string>& acks, const Json& results,
-                 bool closing, Answers& answers, vector<Late>& late) {
+                 bool closing, Answers& answers, vector<Late>& late, uint64_t takenBy = 0) {
         Json cmds = Json::array();
         auto now = clock();
         a.lastPoll = now;
@@ -789,6 +792,7 @@ private:
             if (e.run.empty()) {
                 e.run = run;
                 e.handedAt = now;
+                e.takenBy = takenBy;
             }
             cmds.push_back(e.cmd);
         }

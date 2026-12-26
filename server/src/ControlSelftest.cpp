@@ -100,9 +100,6 @@ struct QueueTest {
                 if (action == 1) {
                     HttpTaskQueue::takeCredit();
                     HttpTaskQueue::takeCredit();
-                } else if (action == 2) {
-                    HttpTaskQueue::returnCredit();
-                    HttpTaskQueue::returnCredit();
                 }
                 lock.lock();
                 completed[id] = action;
@@ -203,7 +200,7 @@ struct ChannelTest {
         return channel.input(app, {{"tc_key_down", Json{{"key", "a"}}}});
     }
     Json take(const Ticket& t, const string& app = "a") {
-        auto cmds = channel.take(app, t, -1, [] { return true; });
+        auto cmds = channel.take(app, t, -1);
         if (!cmds) throw runtime_error("unexpected supersession");
         return std::move(*cmds);
     }
@@ -358,42 +355,68 @@ int cmdControlSelftest(const vector<string>& args) {
         auto cmds = f.take(newer);
         expect(cmds.size() == 1, "command handed to newer run");
         string superseded;
-        expect(!f.channel.take("a", old, -1, [] { return true; }, &superseded) && superseded == "other",
+        expect(!f.channel.take("a", old, -1, &superseded) && superseded == "other",
                "older take rejected under lock");
         expect(command.wait_for(chrono::milliseconds(0)) != future_status::ready && f.take(newer) == cmds,
                "old take neither settles nor consumes newer run's command");
         f.handled(cmds, "a", "new");
         expect(jsafe::boolean(f.get(command), "ok"), "newer run answers its command");
         auto sameRun = f.poll("a", "new");
-        expect(!f.channel.take("a", newer, -1, [] { return true; }, &superseded) && superseded == "run",
+        expect(!f.channel.take("a", newer, -1, &superseded) && superseded == "run",
                "stale take same run classification");
         expect(f.take(sameRun).empty(), "no command left after handling");
     });
-    test("refused take", [&](ChannelTest& f) {
+    test("give back", [&](ChannelTest& f) {
         auto ticket = f.poll();
         auto command = f.start([&] { return f.channel.command("a", {{"action", "restart"}}, 5); });
         f.queued();
         expect(f.channel.hold("a", ticket, 2, {}).end == End::Woken, "queued command wakes old poll");
-        string superseded = "other";
-        int calls = 0;
-        auto allowed = [&] { ++calls; return false; };
-        expect(!f.channel.take("a", ticket, -1, allowed, &superseded) && superseded.empty() && calls == 1,
-               "refused take returns no commands or supersession");
+        expect(f.take(ticket).size() == 1, "command taken");
+        f.channel.giveBack("a", ticket);
         {
             lock_guard<mutex> lock(f.channel.mutex_);
             const auto& box = f.channel.apps.at("a").outbox;
-            expect(box.size() == 1 && box.front().run.empty() &&
-                   box.front().handedAt == chrono::steady_clock::time_point{} && !box.front().acked,
-                   "refused take leaves command unmarked");
+            expect(box.size() == 1 && box.front().run.empty() && !box.front().acked, "command given back waits again");
         }
-        expect(command.wait_for(chrono::milliseconds(0)) != future_status::ready,
-               "refused take leaves caller waiting");
         auto cmds = f.channel.poll("a", "new", -1, "", {}, Json::array(), false);
-        expect(cmds.size() == 1, "newer run receives refused command");
-        expect(!f.channel.take("a", ticket, -1, allowed, &superseded) && superseded == "other" && calls == 1,
-               "supersession is checked before credentials");
+        expect(cmds.size() == 1 && command.wait_for(chrono::milliseconds(0)) != future_status::ready,
+               "newer run receives a command given back");
+        f.channel.giveBack("a", ticket);
+        {
+            lock_guard<mutex> lock(f.channel.mutex_);
+            expect(f.channel.apps.at("a").outbox.front().run == "new", "an older request gives back nothing of a newer one");
+        }
         f.handled(cmds, "a", "new");
-        expect(jsafe::boolean(f.get(command), "ok"), "newer run answers refused command");
+        expect(jsafe::boolean(f.get(command), "ok"), "newer run answers it");
+    });
+    test("resent is not given back", [&](ChannelTest& f) {
+        auto ticket = f.poll();
+        auto command = f.start([&] { return f.channel.command("a", {{"action", "restart"}}, 5); });
+        f.queued();
+        auto cmds = f.channel.poll("a", "r", -1, "", {}, Json::array(), false);   // handed over by a live frame
+        expect(cmds.size() == 1 && f.take(ticket) == cmds, "take resends what the run already has");
+        f.channel.giveBack("a", ticket);
+        {
+            lock_guard<mutex> lock(f.channel.mutex_);
+            expect(f.channel.apps.at("a").outbox.front().run == "r", "a resent command stays with its run");
+        }
+        f.handled(cmds);
+        expect(jsafe::boolean(f.get(command), "ok"), "its run answers it");
+    });
+    test("held callback", [&](ChannelTest& f) {
+        f.channel.maxHeld = 1;
+        atomic<int> calls{0};
+        auto a = f.poll(), b = f.poll("b");
+        auto held = f.start([&] { return f.channel.hold("a", a, 25, {}, [&] {
+            lock_guard<mutex> lock(f.channel.mutex_);   // called without the channel lock
+            ++calls;
+        }); });
+        auto until = chrono::steady_clock::now() + chrono::seconds(5);
+        while (calls == 0 && chrono::steady_clock::now() < until) this_thread::yield();
+        expect(calls == 1 && f.count() == 1, "called once the poll is held");
+        expect(f.channel.hold("b", b, 25, {}, [&] { ++calls; }).end == End::NotHeld && calls == 1, "not called when refused");
+        f.channel.wake("a");
+        expect(f.get(held).end == End::Woken && calls == 1, "called once");
     });
     test("limit and reuse", [&](ChannelTest& f) {
         f.channel.maxHeld = 1;
@@ -503,7 +526,7 @@ int cmdControlSelftest(const vector<string>& args) {
                        "other run live frame supersedes holder");
             }
             string superseded;
-            expect(!f.channel.take("a", ticket, -1, [] { return true; }, &superseded) && superseded == "other",
+            expect(!f.channel.take("a", ticket, -1, &superseded) && superseded == "other",
                    "old take rejected after other run live frame");
             expect(caller.wait_for(chrono::milliseconds(0)) != future_status::ready,
                    "old take does not settle live frame command");
@@ -589,7 +612,7 @@ int cmdControlSelftest(const vector<string>& args) {
                             if (pick.below(3) == 0) f.channel.wake(app);
                             auto end = f.channel.hold(app, ticket, 25, [&] { observeCount(); return done.load(); });
                             if (end.end == End::Woken || end.end == End::Expired) {
-                                auto taken = f.channel.take(app, ticket, -1, [] { return true; });
+                                auto taken = f.channel.take(app, ticket, -1);
                                 if (taken) cmds = std::move(*taken);
                             }
                         }
@@ -636,8 +659,7 @@ int cmdControlSelftest(const vector<string>& args) {
             expect(!sent.empty() && sent == seen, "stress every command handed over at least once");
         });
     }
-    HttpTaskQueue::takeCredit();
-    HttpTaskQueue::returnCredit();
+    HttpTaskQueue::takeCredit();   // outside a job: nothing happens
     try {
         QueueTest q;
         expect(q.add(0) && q.add(1), "queue accepts base jobs");
@@ -649,15 +671,12 @@ int cmdControlSelftest(const vector<string>& args) {
         q.act(1, 1);
         expect(q.pending(3) && q.pending(4), "credits above held add no room");
         expect(!q.add(5), "queue bound refuses");
-        q.act(0, 2);
-        q.act(1, 2);
-        expect(q.pending(3), "returning credits starts no jobs");
-        q.act(2, 3);
-        expect(q.pending(3), "ending at base leaves waiting job queued");
         q.act(0, 3);
         q.await([&] { return q.started.count(3); });
         expect(q.pending(4), "ending one job starts only the next");
-        q.act(1, 1);
+        q.act(1, 3);
+        expect(q.pending(4), "a job ending with its credit starts nothing beyond the base");
+        q.act(2, 3);
         q.await([&] { return q.started.count(4); });
         expect(q.add(5) && q.pending(5), "job waits before shutdown");
         q.shutdown();
@@ -699,7 +718,6 @@ int cmdControlSelftest(const vector<string>& args) {
                     if (!q.queue->enqueue([&, n, i] {
                         if ((n + i) % 3) HttpTaskQueue::takeCredit();
                         this_thread::yield();
-                        if ((n + i) % 2) HttpTaskQueue::returnCredit();
                         {
                             lock_guard<mutex> lock(q.mutex_);
                             ++ran;
