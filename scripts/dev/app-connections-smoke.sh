@@ -428,7 +428,8 @@ ab_wait_until 90 grep -q 'quality [0-9]*, 30 fps): room' "$T/start.log" || {
     i=$((i + 1))
     input "{\"tool\":\"tc_mouse_move\",\"args\":{\"x\":$((i % 1000)),\"y\":10}}"
     # A click: its x (unique) and the server's HTTP status (202 = queued).
-    [ $((i % 20)) = 0 ] && echo "$i $(input "{\"tool\":\"tc_mouse_click\",\"args\":{\"x\":$i,\"y\":20,\"button\":0}}")" >> "$T/clicks.sent"
+    CLICK="{\"tool\":\"tc_mouse_click\",\"args\":{\"x\":$i,\"y\":20,\"button\":0}}"
+    [ $((i % 20)) = 0 ] && echo "$i $(input "$CLICK")" >> "$T/clicks.sent"
     sleep 0.05
   done ) >/dev/null 2>&1 &
 INPUT=$!; ab_track_pid "$INPUT"; BG_PIDS+=("$INPUT")

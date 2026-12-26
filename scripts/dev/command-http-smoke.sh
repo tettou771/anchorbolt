@@ -1530,7 +1530,8 @@ check "a stream whose browser hovers (/view) gets the crop in each record, split
     eval '[ "$(jq -c .keys <<<"$S")" = "[\"crop\",\"frame\",\"seq\",\"step\",\"t\",\"window\"]" ] && [ "$(jq .bad <<<"$S")" = 0 ]'
 check "/view sets the focus: the venue crops there (got $(last_crop))" [ "$(last_crop)" = "576,296,128,128 q80" ]
 unwatch "$VP"
-check "/view without fx/fy: the mouse left, crops stop" eval '[ "$(view "{\"v\":\"s2\",\"w\":1920}")" = 200 ] && sleep 1.5 && M=$(shots_mark) && sleep 2 && [ "$(shots_since "$M" | cut -d" " -f2)" = 0 ]'
+NOFOCUS='{"v":"s2","w":1920}'
+check "/view without fx/fy: the mouse left, crops stop" eval '[ "$(view "$NOFOCUS")" = 200 ] && sleep 1.5 && M=$(shots_mark) && sleep 2 && [ "$(shots_since "$M" | cut -d" " -f2)" = 0 ]'
 check "/view takes JSON only ($(curl -s -o /dev/null -w '%{http_code}' -X POST -d 'w=640' "$URL/api/live/smoke/view"))" \
     [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d 'w=640' "$URL/api/live/smoke/view")" = 415 ]
 check "/view for an unknown app: 404" \
