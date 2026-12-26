@@ -57,6 +57,7 @@ public:
         lock_guard<mutex> lock(mutex_);
         if (!stopping_) warn();
     }
+    // A held poll keeps its credit until the connection's job ends.
     static void takeCredit() {
         if (!current_ || current_->credit) return;
         auto& q = current_->queue;

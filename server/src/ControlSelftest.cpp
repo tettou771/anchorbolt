@@ -203,7 +203,7 @@ struct ChannelTest {
         return channel.input(app, {{"tc_key_down", Json{{"key", "a"}}}});
     }
     Json take(const Ticket& t, const string& app = "a") {
-        auto cmds = channel.take(app, t, -1);
+        auto cmds = channel.take(app, t, -1, [] { return true; });
         if (!cmds) throw runtime_error("unexpected supersession");
         return std::move(*cmds);
     }
@@ -358,14 +358,42 @@ int cmdControlSelftest(const vector<string>& args) {
         auto cmds = f.take(newer);
         expect(cmds.size() == 1, "command handed to newer run");
         string superseded;
-        expect(!f.channel.take("a", old, -1, &superseded) && superseded == "other", "older take rejected under lock");
+        expect(!f.channel.take("a", old, -1, [] { return true; }, &superseded) && superseded == "other",
+               "older take rejected under lock");
         expect(command.wait_for(chrono::milliseconds(0)) != future_status::ready && f.take(newer) == cmds,
                "old take neither settles nor consumes newer run's command");
         f.handled(cmds, "a", "new");
         expect(jsafe::boolean(f.get(command), "ok"), "newer run answers its command");
         auto sameRun = f.poll("a", "new");
-        expect(!f.channel.take("a", newer, -1, &superseded) && superseded == "run", "stale take same run classification");
+        expect(!f.channel.take("a", newer, -1, [] { return true; }, &superseded) && superseded == "run",
+               "stale take same run classification");
         expect(f.take(sameRun).empty(), "no command left after handling");
+    });
+    test("refused take", [&](ChannelTest& f) {
+        auto ticket = f.poll();
+        auto command = f.start([&] { return f.channel.command("a", {{"action", "restart"}}, 5); });
+        f.queued();
+        expect(f.channel.hold("a", ticket, 2, {}).end == End::Woken, "queued command wakes old poll");
+        string superseded = "other";
+        int calls = 0;
+        auto allowed = [&] { ++calls; return false; };
+        expect(!f.channel.take("a", ticket, -1, allowed, &superseded) && superseded.empty() && calls == 1,
+               "refused take returns no commands or supersession");
+        {
+            lock_guard<mutex> lock(f.channel.mutex_);
+            const auto& box = f.channel.apps.at("a").outbox;
+            expect(box.size() == 1 && box.front().run.empty() &&
+                   box.front().handedAt == chrono::steady_clock::time_point{} && !box.front().acked,
+                   "refused take leaves command unmarked");
+        }
+        expect(command.wait_for(chrono::milliseconds(0)) != future_status::ready,
+               "refused take leaves caller waiting");
+        auto cmds = f.channel.poll("a", "new", -1, "", {}, Json::array(), false);
+        expect(cmds.size() == 1, "newer run receives refused command");
+        expect(!f.channel.take("a", ticket, -1, allowed, &superseded) && superseded == "other" && calls == 1,
+               "supersession is checked before credentials");
+        f.handled(cmds, "a", "new");
+        expect(jsafe::boolean(f.get(command), "ok"), "newer run answers refused command");
     });
     test("limit and reuse", [&](ChannelTest& f) {
         f.channel.maxHeld = 1;
@@ -475,7 +503,7 @@ int cmdControlSelftest(const vector<string>& args) {
                        "other run live frame supersedes holder");
             }
             string superseded;
-            expect(!f.channel.take("a", ticket, -1, &superseded) && superseded == "other",
+            expect(!f.channel.take("a", ticket, -1, [] { return true; }, &superseded) && superseded == "other",
                    "old take rejected after other run live frame");
             expect(caller.wait_for(chrono::milliseconds(0)) != future_status::ready,
                    "old take does not settle live frame command");
@@ -561,7 +589,7 @@ int cmdControlSelftest(const vector<string>& args) {
                             if (pick.below(3) == 0) f.channel.wake(app);
                             auto end = f.channel.hold(app, ticket, 25, [&] { observeCount(); return done.load(); });
                             if (end.end == End::Woken || end.end == End::Expired) {
-                                auto taken = f.channel.take(app, ticket, -1);
+                                auto taken = f.channel.take(app, ticket, -1, [] { return true; });
                                 if (taken) cmds = std::move(*taken);
                             }
                         }

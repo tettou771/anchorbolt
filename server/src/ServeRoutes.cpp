@@ -599,8 +599,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         return new HttpTaskQueue(n, queued, held);
     };
     // Which connections stay open: live frames, the dashboard's live poll and
-    // its live-view input, and control polls in a fast phase (that handler
-    // decides). Every other reply says Connection: close. httplib already
+    // its live-view input, and control polls in a fast phase that were not held
+    // (that handler decides). Every other reply says Connection: close. httplib already
     // closes after an error reply. Also the headers every reply carries, and
     // Cache-Control: no-store on /api/ and /mcp.
     svr.set_post_routing_handler([](const httplib::Request& req, httplib::Response& res) {
@@ -674,7 +674,6 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // Each refused name is logged once, for the first kMaxRefusedHosts names.
     svr.set_pre_routing_handler([dataDir, names = hostcheck::ownNames(hostcheck::machineName(), opt.publicUrl)](
                                     const httplib::Request& req, httplib::Response& res) {
-        HttpTaskQueue::returnCredit();   // a new request on a connection that held a poll
         // Even early Host refusals stay private; speculative loads keep state.
         if (req.path == "/auth/oidc/callback") oidcHeaders(res, !oidcPrefetch(req));
         else if (req.path == "/auth/oidc/login") oidcHeaders(res, false);
@@ -1729,7 +1728,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             if (res.status >= 400) return;
             body["by"] = (op ? op->name : string("open")) + " (dashboard)";
         }
-        markWatched(id);
+        markWatched(id, false);   // the command releases a held poll itself
         Json reply = dashboardCommandReply(g_agents.command(id, body));
         res.set_content(dumpSafeS(reply), "application/json");
     });
@@ -2954,25 +2953,25 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             held = g_agents.hold(id, ticket, asked, [&req] { return req.is_connection_closed(); });
             if (held.end == AgentChannel::End::NotHeld) HttpTaskQueue::returnCredit();
             // The token may have been revoked or replaced during the wait.
-            if (venueRefused(req, res, id, "application/json")) return;
             Json cmds = Json::array();
             if (held.end == AgentChannel::End::Woken || held.end == AgentChannel::End::Expired) {
-                auto taken = g_agents.take(id, ticket, uptime, &held.superseded);
-                if (taken) {
-                    // Once more: revoked while the commands were collected.
-                    if (venueRefused(req, res, id, "application/json")) return;
-                    cmds = std::move(*taken);
-                } else held.end = AgentChannel::End::Superseded;
+                bool refused = false;
+                auto taken = g_agents.take(id, ticket, uptime, [&] {
+                    refused = venueRefused(req, res, id, "application/json");
+                    return !refused;
+                }, &held.superseded);
+                if (refused) return;
+                if (taken) cmds = std::move(*taken);
+                else held.end = AgentChannel::End::Superseded;   // by a request that came just now
             }
-            if (held.end != AgentChannel::End::NotHeld)
+            if (cmds.empty() && venueRefused(req, res, id, "application/json")) return;
+            if (held.end != AgentChannel::End::NotHeld) {
                 reply = venueReply(res, id, std::move(cmds));
+                fast = false;   // the worker was added for this poll only (HttpTaskQueue)
+            }
         }
         if (requestedWait) reply["waitSec"] = held.waitSec;
         if (!held.superseded.empty()) reply["superseded"] = held.superseded;
-        // The next poll follows a held one at once; a superseded one has its successor already.
-        if (held.end == AgentChannel::End::Woken || held.end == AgentChannel::End::Expired) fast = true;
-        if (held.end == AgentChannel::End::Superseded || held.end == AgentChannel::End::Stopped ||
-            held.end == AgentChannel::End::Closed) fast = false;
         if (!fast) res.set_header("Connection", "close");
         res.set_content(dumpSafeS(reply), "application/json");
     });
@@ -3119,7 +3118,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             }
             calls.emplace_back(tool, jsafe::object(c, "args"));
         }
-        markWatched(id);
+        markWatched(id, false);   // the input releases a held poll itself
         Json r = g_agents.input(id, calls);
         res.status = jsafe::boolean(r, "ok") ? 202 : 409;
         res.set_content(r.dump(), "application/json");

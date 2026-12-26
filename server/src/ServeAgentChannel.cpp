@@ -119,20 +119,23 @@ AgentChannel::HoldResult AgentChannel::hold(const string& appId, const Ticket& t
     return result;
 }
 
-// The commands for a poll that was held. nullopt: a later request of the app
-// has arrived, and what is queued is its to take.
+// Commands for a held poll; nullopt if superseded or no longer allowed.
 optional<Json> AgentChannel::take(const string& appId, const Ticket& ticket, int64_t uptimeSec,
-                                  string* superseded) {
+                                  const function<bool()>& allowed, string* superseded) {
     Answers answers;
     vector<Late> late;
     Json cmds;
     {
         lock_guard<mutex> lock(mutex_);
+        if (superseded) superseded->clear();
         auto& a = apps.at(appId);
         if (a.arrival != ticket.arrival) {
             if (superseded) *superseded = a.arrivalRun == ticket.run ? "run" : "other";
             return nullopt;
         }
+        // Check under the lock so commands queued after revocation cannot be collected
+        // for this token. allowed must not take mutex_ or g_appsMutex.
+        if (!allowed()) return nullopt;
         cmds = collect(appId, a, ticket.run, uptimeSec, "", {}, Json::array(), false, answers, late);
     }
     finish(answers, late);

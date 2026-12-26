@@ -46,10 +46,11 @@ using namespace tc;
 // HTTP worker threads: a fixed default sized for a small box instead of
 // httplib's hardware_concurrency()-based one. Under load the pool grows to
 // kThreadGrowth times this (a dashboard command waits up to 20 s on a worker,
-// a keep-alive connection holds one for up to 1 s idle), plus live stream
-// workers. A connection holding a control poll adds one worker, through its
-// keep-alive wait. The queue budget excludes these held-poll workers.
-// Extra threads exit once idle.
+// a keep-alive connection holds one for up to 1 s idle), plus one per live
+// stream (kMaxLiveStreams, each holds a worker while open), so streams never
+// take the workers other requests had. A held control poll adds one more
+// until its connection closes with the reply (HttpTaskQueue.h); the queue
+// does not grow with these. The extra threads exit once idle.
 constexpr int kDefaultThreads = 8;
 constexpr int kThreadGrowth = 4;
 constexpr int kMaxLiveStreams = 32;
@@ -507,7 +508,7 @@ struct AgentChannel {
     struct HoldResult { int waitSec = 0; End end = End::NotHeld; string superseded; };
     HoldResult hold(const string& appId, const Ticket& ticket, int seconds, function<bool()> closed);
     optional<Json> take(const string& appId, const Ticket& ticket, int64_t uptimeSec,
-                        string* superseded = nullptr);
+                        const function<bool()>& allowed, string* superseded = nullptr);
     void wake(const string& appId);
     void stopHolding();
 
@@ -821,7 +822,7 @@ extern AgentChannel g_agents;
 
 // Used by the routes; defined in Serve.cpp and its parts.
 bool moveAhead(chrono::steady_clock::time_point& until, chrono::steady_clock::time_point now, int seconds);
-void markWatched(const string& id);
+void markWatched(const string& id, bool wake = true);
 shared_ptr<LogIngest> logIngestFor(const string& id);
 fs::path appContentDir(const fs::path& dataDir, const string& id);
 vector<fs::path> dailyFiles(const fs::path& dataDir, const string& app, const string& prefix);
