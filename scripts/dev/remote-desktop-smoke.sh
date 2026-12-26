@@ -271,6 +271,9 @@ stop_start() {
 
 JAR_OP=$T/op.cookies JAR_VW=$T/viewer.cookies JAR_SC=$T/scoped.cookies
 apps() { curl -s --max-time 2 -b "$JAR_OP" "$URL/api/apps"; }
+rd_events() {
+    curl -s --max-time 2 -b "$JAR_OP" "$URL/api/alert/smoke" | jq '[.alerts[] | select(.event == "remote-desktop")] | length'
+}
 rd() {  # $1 = tool; prints its report entry as JSON ("null" when absent)
     apps | jq -c ".[] | select(.id == \"smoke\") | (.remoteDesktop // []) | map(select(.tool == \"$1\")) | .[0]"
 }
@@ -369,6 +372,8 @@ if [ "$(ab_os)" = macos ]; then
     check "a. AnyDesk PATH fallback after removing the app bundle" wait_rd anydesk '.id == "998877665" and .version == "7.0.2" and .alias == "studio-pc@ad"'
     echo 987654321 > "$RD_FAKE/anydesk.id"
     check "a. AnyDesk PATH ID restored" wait_rd anydesk '.id == "987654321"'
+    two_events() { [ "$(rd_events)" = 2 ]; }
+    check "a. AnyDesk ID change and restore: two events" ab_wait_until 10 two_events
 fi
 E=$(rd teamviewer)
 TV_SOURCE="'info' (colour codes stripped)"
@@ -389,6 +394,7 @@ check "a. the records reply does not ask (stored, no remoteDesktop: $RR)" \
     eval '[ "$(jq -r ".ok" <<<"$RR")" = true ] && [ "$(jq "has(\"remoteDesktop\")" <<<"$RR")" = false ]'
 
 log "c. hostile IDs"
+RD_EVENTS=$(rd_events)
 N_BEFORE=$(grep -c 'remote desktop\|remote-desktop' "$T/serve.log")
 for bad in '123;rm' '1 2' 'x://y' "$(printf '9%.0s' $(seq 2000))" '' '12345678901234567890' \
            'abc"><img src=x onerror=alert(1)>' "\$(touch $T/pwned)" '1234567;'; do
@@ -424,8 +430,9 @@ check "g. the event text names no ID" eval '! grep -q -e 123456789 -e 222333444 
 echo studio-pc@ad > "$RD_FAKE/anydesk.alias"
 echo 987654321 > "$RD_FAKE/anydesk.id"
 wait_rd anydesk '.id == "987654321"' || { result FAIL "precondition: AnyDesk ID not restored"; exit 1; }
+# Only the RustDesk change above is an event of this section.
 check "c. AnyDesk back to its ID: no event (same ID as before)" \
-    eval '[ "$(curl -s -b "$JAR_OP" "$URL/api/alert/smoke" | jq "[.alerts[] | select(.event == \"remote-desktop\")] | length")" = 1 ]'
+    eval '[ -n "$RD_EVENTS" ] && [ "$(rd_events)" = "$((RD_EVENTS + 1))" ]'
 
 log "g. IDs stay in the panel"
 HIST=$(curl -s -b "$JAR_OP" "$URL/api/history/smoke")
