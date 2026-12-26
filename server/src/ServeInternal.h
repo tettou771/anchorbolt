@@ -793,6 +793,8 @@ private:
                 e.run = run;
                 e.handedAt = now;
                 e.takenBy = takenBy;
+            } else {
+                e.takenBy = 0;   // a resend: this run has it, or gets it now
             }
             cmds.push_back(e.cmd);
         }

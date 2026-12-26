@@ -400,8 +400,22 @@ int cmdControlSelftest(const vector<string>& args) {
             lock_guard<mutex> lock(f.channel.mutex_);
             expect(f.channel.apps.at("a").outbox.front().run == "r", "a resent command stays with its run");
         }
+        auto second = f.start([&] { return f.channel.command("a", {{"action", "update"}}, 5); });
+        {
+            unique_lock<mutex> lock(f.channel.mutex_);
+            auto& app = f.channel.apps.at("a");
+            if (!app.cv.wait_for(lock, chrono::seconds(5), [&] { return app.outbox.size() == 2; }))
+                throw runtime_error("second command not queued within 5 s");
+        }
+        expect(f.take(ticket).size() == 2, "second command taken");
+        cmds = f.channel.poll("a", "r", -1, "", {}, Json::array(), false);   // and sent with a live frame
+        f.channel.giveBack("a", ticket);
+        {
+            lock_guard<mutex> lock(f.channel.mutex_);
+            expect(f.channel.apps.at("a").outbox.back().run == "r", "a command sent after take() stays with its run");
+        }
         f.handled(cmds);
-        expect(jsafe::boolean(f.get(command), "ok"), "its run answers it");
+        expect(jsafe::boolean(f.get(command), "ok") && jsafe::boolean(f.get(second), "ok"), "its run answers both");
     });
     test("held callback", [&](ChannelTest& f) {
         f.channel.maxHeld = 1;
