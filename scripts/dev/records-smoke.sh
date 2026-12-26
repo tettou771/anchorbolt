@@ -1435,7 +1435,8 @@ expect "registry admin login" \
 o_get() { curl -s --max-time 5 -b "$T/o.cookies" "$@"; }
 o_health() { o_get "$URL/api/apps" | jq -cS '.[] | select(.id == "smoke") | .health'; }
 o_ready() { o_health | jq -e '.app.now > 0 and .app.fps == 60'; }
-o_seq() { jq -s '[.[].seq] | max // 0' "$DATA"/apps/smoke/heartbeat-*.jsonl; }
+# Line by line: serve may be appending a row right now.
+o_seq() { cat "$DATA"/apps/smoke/heartbeat-*.jsonl | jq -nR '[inputs | fromjson? | .seq] | max // 0'; }
 o_delivered() { [ "$(o_seq)" -gt "$O_SEQ" ] && o_ready; }
 o_refuse() {  # data dir, unreadable path; bound startup to five seconds
     local rc

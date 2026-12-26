@@ -238,18 +238,20 @@ shared_ptr<const Json> appsView(const string& dataDir, bool* unreadable = nullpt
 
 bool saveApps(const string& dataDir, const Json& apps) {
     if (newLayout(dataDir)) {
-        lock_guard<mutex> lock(g_appsCacheMutex);
         error_code ec;
         fs::create_directories(fs::path(dataDir) / "config", ec);
         bool ok = saveRegistry(dataDir, fs::path(dataDir) / "config" / "apps.json", apps);
+        // The roster just saved is what a later failed read falls back to; the
+        // blank stamps make the next call read the file. After a failed save
+        // nothing is kept: the cached roster may be older than the file.
+        lock_guard<mutex> lock(g_appsCacheMutex);
+        AppsCache& c = g_appsCache;
+        c = AppsCache{};
         if (ok) {
-            g_appsCache.dataDir = dataDir;
-            g_appsCache.layoutNew = true;
-            g_appsCache.apps = make_shared<const Json>(apps);
+            c.dataDir = dataDir;
+            c.layoutNew = true;
+            c.apps = make_shared<const Json>(apps);
         }
-        // Read again next time; if that fails, keep the last successful roster.
-        g_appsCache.a = {};
-        g_appsCache.b = {};
         return ok;
     }
     {

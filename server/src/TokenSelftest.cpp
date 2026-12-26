@@ -229,7 +229,8 @@ int cmdSelftest(const vector<string>& args) {
                 check("failed revoke reports failure", !revokeAgent(d, "other"));
             }
             dir.write("apps", "garbage");
-            check("failed save keeps the previous roster", verify(d, "other", other) && !verify(d, "first", first));
+            check("failed save leaves no roster to fall back to", !verify(d, "other", other, &unreadable) && unreadable &&
+                  !verify(d, "first", first));
             dir.write("apps", saved);
             check("repaired agent list clears read error", listAgents(d, &unreadable).size() == 1 && !unreadable);
         }

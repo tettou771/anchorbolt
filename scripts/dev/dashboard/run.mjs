@@ -236,6 +236,15 @@ try {
     await click(`.sTab[data-pane=${p}]`);
     check(`settings tab ${p}`, await ev(`!document.getElementById('${p}').hidden`));
   }
+  // A failed request is not an empty list.
+  await ev(`(async () => { const real = window.fetch;
+    window.fetch = (input, init) => /^\\/api\\/admin\\/(agents|operators)$/.test(input)
+      ? Promise.resolve(new Response('', {status: 500})) : real.call(window, input, init);
+    try { await loadSettingsApps(); await loadSettingsOps(); } finally { window.fetch = real; } })()`);
+  check('settings say when the apps or operators cannot be loaded',
+    await ev(`document.getElementById('sApps').textContent === 'could not load the apps' &&
+      document.getElementById('sOps').textContent === 'could not load the operators'`));
+  await ev(`Promise.all([loadSettingsApps(), loadSettingsOps()]).then(() => 0)`);
   await click('.sTab[data-pane=pNotify]');
   if (!await until(`!!document.querySelector('#sSinks tr')`))
     throw new Error('precondition: settings notification list did not render within 20 s');
