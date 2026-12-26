@@ -7,6 +7,7 @@
 #   c. no public URL: plain names, with Secure only for forwarded https
 #   d. own-name replacement and open-mode bootstrap keep the browser signed in
 #   e. removing config/ or the data directory keeps sign-in required
+#   f. an empty sessions file at startup is moved aside and sign-in recovers
 #
 #   scripts/dev/auth-smoke.sh [path to anchorbolt-server binary]
 #
@@ -278,6 +279,21 @@ PY
     apps
     check "restored $missing: anonymous request needs sign-in" is "$CODE" 401
 done
+
+log "B: sessions damaged by a power cut"
+OLD_SESSION=$SESSION
+stop_serve
+: > "$DATA/state/sessions.json"
+serve
+apps -H "Cookie: abtoken=$OLD_SESSION"
+check "empty sessions at startup: old session gets 401" is "$CODE" 401
+check "empty sessions moved aside" test -f "$DATA/state/sessions.json.unreadable"
+check "moved sessions file is empty" test ! -s "$DATA/state/sessions.json.unreadable"
+check "startup log names damaged sessions and moved file" grep -Fq \
+    "$DATA/state/sessions.json is not a valid JSON object; moved to $DATA/state/sessions.json.unreadable (everyone signs in again)" "$T/serve.log"
+login
+apps -H "Cookie: abtoken=$SESSION"
+check "new session works after startup recovery" is "$CODE" 200
 
 log "C: re-create the signed-in admin"
 login -c "$T/admin.jar"

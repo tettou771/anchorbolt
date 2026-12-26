@@ -75,6 +75,19 @@ std::string dataDirProblem(const std::string& dataDir);
 // entry synced; run by root, it gets the data dir's owner.
 bool createRegistryDir(const std::filesystem::path& path);
 
+// A non-durable save never removes a session or code, even an expired one.
+// A later end writes nothing if the entry is already gone, so its removal
+// must be on disk by then, whatever the clock says after a restart.
+// Only sessions and codes may use NotDurable.
+enum class Durability { Durable, NotDurable };
+
+// Selftest hook: observe successful saves on this thread, while still locked.
+void setRegistrySaveForTest(std::function<void(const std::filesystem::path&, Durability)> hook);
+
+// At serve startup only, move readable but invalid session/code JSON aside.
+// Unreadable files and files whose locks cannot be taken stay in place.
+void recoverCredentialsAtStartup(const std::string& dataDir);
+
 // Selftest hook: replace the steady clock before using the roster, without concurrent readers.
 void setRosterClockForTest(std::function<std::chrono::steady_clock::time_point()> clock);
 // Parse the test limit: positive seconds capped at 120; missing or invalid means 120.
@@ -357,6 +370,10 @@ std::optional<std::pair<std::string, std::string>> redeemCode(
 // empty + NotFound for invalid codes or a missing operator, Busy/Failed otherwise.
 std::string loginWithCode(const std::string& dataDir, const std::string& code,
                            const std::string& sessionToken, std::string& name, Stored* how = nullptr);
+
+// Lock-free rejection for the login route; true also on read failure (and a
+// missing file on Windows). A possible match must still be checked under locks.
+bool codeMayBeLive(const std::string& dataDir, const std::string& code);
 
 // --- share links (viewer-scoped tokens delivered as a URL) ---
 

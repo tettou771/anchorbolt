@@ -38,6 +38,8 @@ namespace fs = std::filesystem;
 namespace {
 
 function<chrono::steady_clock::time_point()> g_rosterClockForTest;
+thread_local function<void(const fs::path&, token::Durability)> g_registrySaveForTest;
+using token::Durability;
 
 RegistryLock::Gate sessionsGate, codesGate, sharesGate, appsGate;
 
@@ -132,11 +134,14 @@ Reg loadRegistryEx(const fs::path& path, Json& out) {
     return Reg::Ok;
 }
 
-// Atomic: a crash mid-write leaves the previous file intact.
-bool saveRegistry(const string& dataDir, const fs::path& path, const Json& j) {
+// Temp file + rename; additions may return before the contents reach disk.
+bool saveRegistry(const string& dataDir, const fs::path& path, const Json& j,
+                  Durability durability = Durability::Durable) {
     if (!token::createRegistryDir(path.parent_path())) return false;
-    if (!fileutil::writeAtomic(path, j.dump(2) + "\n", true, true)) return false;
-    fileutil::syncPath(path.parent_path(), true);   // see writeOwnerOnly
+    bool sync = durability == Durability::Durable;
+    if (!fileutil::writeAtomic(path, j.dump(2) + "\n", sync, true)) return false;
+    if (sync) fileutil::syncPath(path.parent_path(), true);   // see writeOwnerOnly
+    if (g_registrySaveForTest) g_registrySaveForTest(path, durability);
     return true;
 }
 
@@ -147,8 +152,9 @@ Reg loadForChange(const fs::path& path, Json& out) {
     return r;
 }
 
-bool saveForChange(const string& dataDir, const fs::path& path, const Json& j) {
-    if (saveRegistry(dataDir, path, j)) return true;
+bool saveForChange(const string& dataDir, const fs::path& path, const Json& j,
+                   Durability durability = Durability::Durable) {
+    if (saveRegistry(dataDir, path, j, durability)) return true;
     registryProblem(path, " cannot be written");
     return false;
 }
@@ -565,6 +571,37 @@ vector<string> parseScopeArg(const string& csv) {
 } // namespace
 
 namespace token {
+
+void setRegistrySaveForTest(function<void(const fs::path&, Durability)> hook) {
+    g_registrySaveForTest = std::move(hook);
+}
+
+void recoverCredentialsAtStartup(const string& dataDir) {
+    RegistryLocks locks(dataDir, false, true, true);
+    if (locks.state() != Stored::Ok) return;
+    for (const auto& path : {sessionsPath(dataDir), codesPath(dataDir)}) {
+        if (registryMissing(path)) continue;
+        error_code ec;
+        string data;
+        if (!fs::is_regular_file(path, ec) || ec ||
+            fileutil::readSecretFile(path, 64 * 1024 * 1024, data) != fileutil::ReadResult::Ok) {
+            logError("anchorbolt") << "cannot read " << path.string() << "; left in place";
+            continue;
+        }
+        if (jsafe::parse(data).is_object()) continue;
+        fs::path aside = path.string() + ".unreadable";
+        if (!fileutil::replaceFile(path, aside)) {
+            logWarning("anchorbolt") << "cannot move " << path.string() << " to " << aside.string()
+                                     << "; left in place";
+            continue;
+        }
+        fileutil::syncPath(path.parent_path(), true);
+        logWarning("anchorbolt") << path.string() << " is not a valid JSON object; moved to "
+                                 << aside.string() << " ("
+                                 << (path == sessionsPath(dataDir) ? "everyone signs in again" : "codes have to be made again")
+                                 << ")";
+    }
+}
 
 bool createRegistryDir(const fs::path& path) {
     error_code ec;
@@ -1189,16 +1226,27 @@ bool inScope(const Operator& op, const string& appId, const string& group) {
 }
 
 namespace {
+bool pruneSessions(Json& sessions, int64_t now) {
+    bool changed = false;
+    for (auto it = sessions.begin(); it != sessions.end();) {
+        int64_t exp = jsafe::i64(*it, "expires");
+        if (exp != 0 && now >= exp) {
+            it = sessions.erase(it);
+            changed = true;
+        } else ++it;
+    }
+    return changed;
+}
+
 // The caller holds the sessions lock and has checked the operator.
 string storeSession(const string& dataDir, Json& sessions, const string& name,
                     const string& tok, const OidcSession* oidc, Stored* how) {
     int64_t now = (int64_t)time(nullptr);
-    for (auto it = sessions.begin(); it != sessions.end();) {
-        int64_t exp = jsafe::i64(*it, "expires");
-        if (exp != 0 && now >= exp) it = sessions.erase(it);
-        else ++it;
-    }
-    auto& entry = sessions[sha::sha256Hex(tok)];
+    bool pruned = pruneSessions(sessions, now);
+    string hash = sha::sha256Hex(tok);
+    // A caller-supplied token that replaces a live session also ends one.
+    Durability durability = pruned || sessions.contains(hash) ? Durability::Durable : Durability::NotDurable;
+    auto& entry = sessions[hash];
     entry = {{"name", name}, {"created", getTimestampString("%Y-%m-%dT%H:%M:%S")},
              {"expires", now + kSessionTtlSec}};
     if (oidc) {
@@ -1207,7 +1255,7 @@ string storeSession(const string& dataDir, Json& sessions, const string& name,
         entry["sub"] = oidc->sub;
         if (oidc->authTime) entry["authTime"] = *oidc->authTime;
     }
-    bool saved = saveForChange(dataDir, sessionsPath(dataDir), sessions);
+    bool saved = saveForChange(dataDir, sessionsPath(dataDir), sessions, durability);
     if (how) *how = saved ? Stored::Ok : Stored::Failed;
     return saved ? tok : "";
 }
@@ -1599,7 +1647,7 @@ string mintCode(const string& dataDir, CodeFor mode, const string& subject,
     }
     if (loadForChange(codesPath(dataDir), codes) == Reg::Bad) return "";
     int64_t now = (int64_t)time(nullptr);
-    pruneCodes(codes, now);
+    bool pruned = pruneCodes(codes, now);
     string code;
     do {
         char buf[8];
@@ -1607,7 +1655,8 @@ string mintCode(const string& dataDir, CodeFor mode, const string& subject,
         code = buf;
     } while (codes.contains(code));
     codes[code] = {{"kind", login ? "login" : "pair"}, {"subject", subject}, {"expires", now + ttlSec}};
-    if (!saveForChange(dataDir, codesPath(dataDir), codes)) return "";
+    if (!saveForChange(dataDir, codesPath(dataDir), codes,
+                       pruned ? Durability::Durable : Durability::NotDurable)) return "";
     if (how) *how = Stored::Ok;
     return code;
 }
@@ -1659,6 +1708,17 @@ optional<pair<string, string>> redeemCode(const string& dataDir, const string& c
     if (changed && !saveForChange(dataDir, codesPath(dataDir), codes)) return nullopt;
     if (how) *how = result ? Stored::Ok : Stored::NotFound;
     return result;
+}
+
+bool codeMayBeLive(const string& dataDir, const string& code) {
+    Json codes;
+    Reg read = loadRegistryEx(codesPath(dataDir), codes);
+    if (read == Reg::Bad) return true;
+#ifdef _WIN32
+    if (read == Reg::Missing) return true;
+#endif
+    auto it = codes.find(code);
+    return it != codes.end() && it->is_object() && jsafe::i64(*it, "expires") >= (int64_t)time(nullptr);
 }
 
 string loginWithCode(const string& dataDir, const string& code, const string& sessionToken,

@@ -18,6 +18,7 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <tuple>
 #ifndef _WIN32
 #include <sys/stat.h>
 #include <unistd.h>
@@ -75,6 +76,43 @@ struct RosterClock {
     RosterClock() { token::setRosterClockForTest([this] { return now; }); }
     ~RosterClock() { token::setRosterClockForTest({}); }
     void advance(int seconds) { now += chrono::seconds(seconds); }
+};
+
+struct SaveSpy {
+    using Save = pair<string, token::Durability>;
+    vector<Save> saves;
+    vector<string> bytes;
+    SaveSpy() {
+        token::setRegistrySaveForTest([this](const fs::path& path, token::Durability durability) {
+            saves.emplace_back(path.parent_path().filename().string() + "/" + path.filename().string(), durability);
+            string data;
+            if (fileutil::readSecretFile(path, 64 * 1024 * 1024, data) != fileutil::ReadResult::Ok)
+                throw runtime_error("cannot read saved registry");
+            bytes.push_back(std::move(data));
+        });
+    }
+    ~SaveSpy() { token::setRegistrySaveForTest({}); }
+};
+
+// Exercise the mounted route without a listener or a socket.
+struct CodeRoute : httplib::Server {
+    explicit CodeRoute(const fs::path& dataDir) {
+        httpauth::RouteRecorder routes(*this);
+        serveimpl::ServeOptions opt;
+        serveimpl::mountRoutes(*this, routes, opt, dataDir);
+    }
+    string login(const string& code) {
+        string body = Json({{"code", code}}).dump();
+        string request = "POST /api/login/code HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: " + to_string(body.size()) +
+                         "\r\nConnection: close\r\n\r\n" + body;
+        httplib::detail::BufferStream stream;
+        stream.write(request.data(), request.size());
+        bool closed = false;
+        if (!process_request(stream, "127.0.0.1", 12345, "127.0.0.1", 80, true, closed, {}))
+            throw runtime_error("code route request");
+        return stream.get_buffer().substr(request.size());
+    }
 };
 
 struct CaptureError {
@@ -165,6 +203,427 @@ int cmdSelftest(const vector<string>& args) {
     };
     const OidcSession origin{"https://issuer.example", "alice-sub", 123};
     try {
+        {
+            constexpr auto durable = Durability::Durable, added = Durability::NotDurable;
+            const SaveSpy::Save sessionsAdded{"state/sessions.json", added}, sessionsEnded{"state/sessions.json", durable},
+                                codesAdded{"state/codes.json", added}, codesEnded{"state/codes.json", durable},
+                                operatorsSaved{"config/operators.json", durable};
+            struct Case {
+                string name;
+                function<bool(const TempDir&, const string&, const string&, const string&)> run;
+                vector<SaveSpy::Save> saves;
+                vector<SaveSpy::Save> savesWithExpired;
+            };
+            const vector<Case> cases = {
+                {"operator token sign-in", [](auto& dir, auto& op, auto&, auto&) {
+                    return !sessionForCredential(dir.data(), op).empty();
+                }, {sessionsAdded}, {sessionsEnded}},
+                {"named session", [](auto& dir, auto&, auto&, auto&) {
+                    return !mintSession(dir.data(), "alice").empty();
+                }, {sessionsAdded}, {sessionsEnded}},
+                {"login code sign-in", [](auto& dir, auto&, auto&, auto& code) {
+                    string name;
+                    return !loginWithCode(dir.data(), code, "os-new-session", name).empty() && name == "alice";
+                }, {codesEnded, sessionsAdded}, {codesEnded, sessionsEnded}},
+                {"OIDC sign-in", [&](auto& dir, auto&, auto&, auto&) {
+                    return !mintOidcSession(dir.data(), origin).empty();
+                }, {sessionsAdded}, {sessionsEnded}},
+                {"own login code", [](auto& dir, auto&, auto& session, auto&) {
+                    return !mintOwnLoginCode(dir.data(), "alice", 600, session).empty();
+                }, {codesAdded}, {codesEnded}},
+                {"admin login code", [](auto& dir, auto& op, auto&, auto&) {
+                    return !mintLoginCodeAsAdmin(dir.data(), "bob", 600, op).empty();
+                }, {codesAdded}, {codesEnded}},
+                {"unchecked login code", [](auto& dir, auto&, auto&, auto&) {
+                    return !mintLoginCodeUnchecked(dir.data(), "alice", 600).empty();
+                }, {codesAdded}, {codesEnded}},
+                {"pairing code", [](auto& dir, auto&, auto&, auto&) {
+                    return !mintPairCode(dir.data(), "app", 600).empty();
+                }, {codesAdded}, {codesEnded}},
+                {"redeem pairing code", [](auto& dir, auto&, auto&, auto&) {
+                    auto result = redeemCode(dir.data(), "pair");
+                    return result && result->first == "pair";
+                }, {codesEnded}, {codesEnded}},
+                {"unknown redeem", [](auto& dir, auto&, auto&, auto&) {
+                    Stored how;
+                    return !redeemCode(dir.data(), "unknown", &how) && how == Stored::NotFound;
+                }, {}, {codesEnded}},
+                {"unknown login", [](auto& dir, auto&, auto&, auto&) {
+                    Stored how;
+                    string name;
+                    return loginWithCode(dir.data(), "unknown", "os-unused", name, &how).empty() && how == Stored::NotFound;
+                }, {}, {codesEnded}},
+                {"logout", [](auto& dir, auto&, auto& session, auto&) {
+                    return revokeSession(dir.data(), session);
+                }, {sessionsEnded}, {sessionsEnded}},
+                {"end operator sessions", [](auto& dir, auto&, auto&, auto&) {
+                    return revokeSessionsOf(dir.data(), "alice") > 0;
+                }, {sessionsEnded}, {sessionsEnded}},
+                {"end operator login codes", [](auto& dir, auto&, auto&, auto&) {
+                    return revokeLoginCodesOf(dir.data(), "alice") > 0;
+                }, {codesEnded}, {codesEnded}},
+                {"operator replaced", [](auto& dir, auto&, auto&, auto&) {
+                    return !mintOperator(dir.data(), "alice", "admin", {}).empty();
+                }, {sessionsEnded, codesEnded, operatorsSaved}, {sessionsEnded, codesEnded, operatorsSaved}},
+                {"operator replaced keeping own session", [](auto& dir, auto&, auto& session, auto&) {
+                    string next;
+                    return !mintOperator(dir.data(), "alice", "admin", {}, nullptr, session, &next).empty() &&
+                           !next.empty() && !verifyOperator(dir.data(), session) && verifyOperator(dir.data(), next).has_value();
+                }, {sessionsEnded, codesEnded, sessionsAdded, operatorsSaved},
+                   {sessionsEnded, codesEnded, sessionsAdded, operatorsSaved}},
+                {"operator renewed", [](auto& dir, auto&, auto&, auto&) {
+                    return !renewOperator(dir.data(), "alice").empty();
+                }, {operatorsSaved}, {operatorsSaved}},
+                {"operator revoked", [](auto& dir, auto&, auto&, auto&) {
+                    return revokeOperator(dir.data(), "alice") == Stored::Ok;
+                }, {sessionsEnded, codesEnded, operatorsSaved}, {sessionsEnded, codesEnded, operatorsSaved}},
+                {"operator first bound", [&](auto& dir, auto&, auto&, auto&) {
+                    return bindOperatorOidc(dir.data(), "bob", origin.iss, "bob-sub") == Stored::Ok;
+                }, {operatorsSaved}, {operatorsSaved}},
+                {"operator binding replaced", [&](auto& dir, auto&, auto&, auto&) {
+                    return bindOperatorOidc(dir.data(), "alice", origin.iss, "replacement", true) == Stored::Ok;
+                }, {sessionsEnded, codesEnded, operatorsSaved}, {sessionsEnded, codesEnded, operatorsSaved}},
+                {"operator unbound", [](auto& dir, auto&, auto&, auto&) {
+                    return unbindOperatorOidc(dir.data(), "alice") == Stored::Ok;
+                }, {sessionsEnded, codesEnded, operatorsSaved}, {sessionsEnded, codesEnded, operatorsSaved}},
+                {"expired session lookup", [](auto& dir, auto&, auto&, auto&) {
+                    return !verifyOperator(dir.data(), "os-expired");
+                }, {}, {sessionsEnded}},
+                {"missing operator session lookup", [](auto& dir, auto&, auto&, auto&) {
+                    return !verifyOperator(dir.data(), "os-orphan");
+                }, {sessionsEnded}, {sessionsEnded}},
+                {"expired missing operator session lookup", [](auto& dir, auto&, auto&, auto&) {
+                    return !verifyOperator(dir.data(), "os-expired-orphan");
+                }, {}, {sessionsEnded}},
+                {"legacy session gets expiry", [](auto& dir, auto&, auto&, auto&) {
+                    return verifyOperator(dir.data(), "os-legacy").has_value();
+                }, {sessionsEnded}, {sessionsEnded}},
+                {"caller token replaces live session", [](auto& dir, auto&, auto&, auto& code) {
+                    string name;
+                    return !loginWithCode(dir.data(), code, "os-bob", name).empty() && name == "alice";
+                }, {codesEnded, sessionsEnded}, {codesEnded, sessionsEnded}},
+                {"caller token replaces expired session", [](auto& dir, auto&, auto&, auto& code) {
+                    string name;
+                    return !loginWithCode(dir.data(), code, "os-expired", name).empty() && name == "alice";
+                }, {codesEnded, sessionsAdded}, {codesEnded, sessionsEnded}},
+            };
+            for (const auto& test : cases) {
+                for (bool expired : {false, true}) {
+                    TempDir dir;
+                    string d = dir.data(), op = mintOperator(d, "alice", "admin", {});
+                    mintOperator(d, "bob", "viewer", {});
+                    bindOperatorOidc(d, "alice", origin.iss, origin.sub);
+                    string session = mintSession(d, "alice"), code = mintLoginCodeUnchecked(d, "alice", 600);
+                    Json sessions = dir.read("sessions"), codes = dir.read("codes");
+                    int64_t future = (int64_t)time(nullptr) + 600;
+                    for (const auto& [tok, name, expires] : vector<tuple<string, string, int64_t>>{
+                             {"os-orphan", "gone", future},
+                             {"os-legacy", "alice", 0}, {"os-bob", "bob", future}})
+                        sessions[sha::sha256Hex(tok)] = {{"name", name}, {"expires", expires}};
+                    if (expired) {
+                        bool orphan = test.name == "expired missing operator session lookup";
+                        sessions[sha::sha256Hex(orphan ? "os-expired-orphan" : "os-expired")] =
+                            {{"name", orphan ? "gone" : "alice"}, {"expires", 1}};
+                        codes["expired"] = {{"kind", "login"}, {"subject", "alice"}, {"expires", 1}};
+                    }
+                    codes["pair"] = {{"kind", "pair"}, {"subject", "app"}, {"expires", future}};
+                    codes["bob"] = {{"kind", "login"}, {"subject", "bob"}, {"expires", future}};
+                    dir.write("sessions", sessions.dump());
+                    dir.write("codes", codes.dump());
+                    SaveSpy spy;
+                    bool ok = test.run(dir, op, session, code);
+                    string label = test.name + (expired ? " with expired entries" : " without expired entries");
+                    check("save order: " + label, ok && spy.saves == (expired ? test.savesWithExpired : test.saves));
+                    for (size_t i = 0; i < spy.saves.size(); ++i) {
+                        const auto& [path, durability] = spy.saves[i];
+                        if (path != "state/sessions.json" && path != "state/codes.json") {
+                            check("other registry save is durable: " + label, durability == durable);
+                            continue;
+                        }
+                        Json& before = path == "state/sessions.json" ? sessions : codes;
+                        Json after = jsafe::parse(spy.bytes[i]);
+                        if (durability == added) {
+                            bool kept = true;
+                            for (auto& [key, value] : before.items())
+                                kept = kept && after.contains(key) && after[key] == value;
+                            check("non-durable save keeps all entries: " + label, kept);
+                        }
+                        before = std::move(after);
+                    }
+                }
+            }
+            {
+                TempDir dir;
+                SaveSpy spy;
+                string session;
+                bool denied = false;
+                string op = mintOperator(dir.data(), "first", "admin", {}, nullptr, "", &session, &denied);
+                check("save order: open-mode operator with own session", !op.empty() && !session.empty() && !denied &&
+                      spy.saves == vector<SaveSpy::Save>{sessionsAdded, operatorsSaved});
+            }
+            {
+                TempDir dir;
+                SaveSpy spy;
+                string op = mintOperator(dir.data(), "alice", "admin", {});
+                string agent = mintAgent(dir.data(), "app"), share = mintShare(dir.data(), {}, 600);
+                bool ok = !op.empty() && !agent.empty() && !share.empty() &&
+                          setGroup(dir.data(), "app", "wall") && revokeAgent(dir.data(), "app") &&
+                          revokeShare(dir.data(), sha::sha256Hex(share));
+                for (const auto& save : spy.saves) ok = ok && save.second == durable;
+                check("other registries only save durably", ok && spy.saves.size() == 6);
+            }
+        }
+        {
+            TempDir dir;
+            string d = dir.data(), expired = sha::sha256Hex("os-expired");
+            mintOperator(d, "alice", "admin", {});
+            mintOperator(d, "bob", "viewer", {});
+            dir.write("sessions", Json({{expired, {{"name", "alice"}, {"expires", 1}}}}).dump());
+            vector<string> possible{dir.raw("sessions")};
+            {
+                SaveSpy spy;
+                check("another sign-in prunes expired session", !mintSession(d, "bob").empty() &&
+                      !dir.read("sessions").contains(expired));
+                string before = dir.raw("sessions");
+                check("replacement after pruning has no session to end", !mintOperator(d, "alice", "admin", {}).empty() &&
+                      dir.raw("sessions") == before && spy.saves == vector<SaveSpy::Save>{
+                          {"state/sessions.json", Durability::Durable}, {"config/operators.json", Durability::Durable}});
+                check("another sign-in after replacement", !mintSession(d, "bob").empty());
+                for (size_t i = 0; i < spy.saves.size(); ++i) {
+                    if (spy.saves[i].first != "state/sessions.json") continue;
+                    if (spy.saves[i].second == Durability::Durable) possible.clear();
+                    possible.push_back(spy.bytes[i]);
+                }
+            }
+            check("pruning cut snapshots include durable removal and later addition", possible.size() == 2);
+            for (const auto& bytes : possible) {
+                dir.write("sessions", bytes);
+                recoverCredentialsAtStartup(d);
+                check("power cut after pruning and replacement never restores expired session",
+                      !dir.read("sessions").contains(expired));
+            }
+        }
+        for (bool codes : {false, true}) {
+            for (bool endLast : {false, true}) {
+                TempDir dir;
+                string d = dir.data(), file = codes ? "codes" : "sessions";
+                mintOperator(d, "alice", "admin", {});
+                mintOperator(d, "bob", "viewer", {});
+                string ended;
+                vector<string> possible;
+                size_t laterAdds = 0;
+                {
+                    SaveSpy spy;
+                    ended = codes ? mintLoginCodeUnchecked(d, "alice", 600) : mintSession(d, "alice");
+                    auto add = [&] {
+                        string next;
+                        do {
+                            next = codes ? mintLoginCodeUnchecked(d, "bob", 600) : mintSession(d, "bob");
+                            if (next.empty()) return false;
+                            if (codes && next == ended) {
+                                // End the reused number before trying another code.
+                                if (!redeemCode(d, next)) return false;
+                                laterAdds = 0;
+                            }
+                        } while (codes && next == ended);
+                        ++laterAdds;
+                        return true;
+                    };
+                    if (endLast) check("add before durable end", add());
+                    if (codes) {
+                        string name;
+                        check("code used before cut", !loginWithCode(d, ended, "os-from-code", name).empty());
+                    } else check("logout before cut", revokeSession(d, ended));
+                    if (!endLast) check("two additions after durable end", add() && add());
+                    for (size_t i = 0; i < spy.saves.size(); ++i) {
+                        if (spy.saves[i].first != "state/" + file + ".json") continue;
+                        if (spy.saves[i].second == Durability::Durable) possible.clear();
+                        possible.push_back(spy.bytes[i]);
+                    }
+                }
+                check("power-cut snapshots include last durable state and later saves",
+                      possible.size() == (endLast ? 1u : 1 + laterAdds));
+                vector<string> damaged = possible;
+                for (const auto& bytes : possible) {
+                    damaged.push_back("");
+                    damaged.push_back(bytes.substr(0, bytes.size() / 2));
+                }
+                for (const auto& bytes : damaged) {
+                    dir.write(file, bytes);
+                    recoverCredentialsAtStartup(d);
+                    bool refused;
+                    if (codes) {
+                        string name;
+                        Stored how;
+                        refused = loginWithCode(d, ended, "os-after-cut", name, &how).empty() && how == Stored::NotFound;
+                    } else {
+                        bool unreadable = false;
+                        refused = !verifyOperator(d, ended, &unreadable) && !unreadable;
+                    }
+                    check(file + " power cut " + (endLast ? "after end" : "after later adds") + " does not restore ended credential", refused);
+                }
+            }
+        }
+        for (const string bytes : {"garbage", "", "[]", "{\"cut\":"}) {
+            TempDir dir;
+            string d = dir.data(), op = mintOperator(d, "alice", "admin", {});
+            string session = mintSession(d, "alice"), other = mintSession(d, "alice");
+            for (const string file : {"sessions", "codes"}) {
+                dir.write(file, bytes);
+                ofstream(dir.file(file).string() + ".unreadable") << "older damaged file";
+            }
+            bool unreadable = false;
+            check("damaged sessions stay an error while running", !verifyOperator(d, session, &unreadable) && unreadable &&
+                  fs::exists(dir.file("sessions")));
+            string message;
+            {
+                CaptureError log;
+                recoverCredentialsAtStartup(d);
+                message = log.text.str();
+            }
+            for (const string file : {"sessions", "codes"}) {
+                string aside = dir.file(file).string() + ".unreadable", saved;
+                check(file + " invalid JSON moved over old unreadable file",
+                      !fs::exists(dir.file(file)) &&
+                      fileutil::readSecretFile(aside, 1024, saved) == fileutil::ReadResult::Ok && saved == bytes);
+                check(file + " recovery warning names both paths and consequence",
+                      message.find(dir.file(file).string()) != string::npos && message.find(aside) != string::npos &&
+                      message.find(file == "sessions" ? "everyone signs in again" : "codes have to be made again") != string::npos);
+            }
+            check("recovered sessions require sign-in and operator tokens work", verifyOperator(d, op).has_value() &&
+                  !verifyOperator(d, session, &unreadable) && !unreadable && !verifyOperator(d, other) && !verifyOperator(d, ""));
+            check("sign-in works after startup recovery", !sessionForCredential(d, op).empty());
+        }
+        {
+            TempDir dir(false);
+            recoverCredentialsAtStartup(dir.data());
+            check("startup recovery tolerates absent config and state", !fs::exists(dir.path / "config") &&
+                  !fs::exists(dir.path / "state"));
+        }
+        {
+            TempDir dir;
+            string d = dir.data();
+            recoverCredentialsAtStartup(d);
+            check("startup recovery leaves missing files missing", !fs::exists(dir.file("sessions")) &&
+                  !fs::exists(dir.file("codes")));
+            const string good = "{ \"kept\": {} }\n";
+            for (const string file : {"sessions", "codes"}) dir.write(file, good);
+            auto sessionsTime = fs::last_write_time(dir.file("sessions")), codesTime = fs::last_write_time(dir.file("codes"));
+            recoverCredentialsAtStartup(d);
+            check("startup recovery leaves good files untouched", dir.raw("sessions") == good && dir.raw("codes") == good &&
+                  fs::last_write_time(dir.file("sessions")) == sessionsTime && fs::last_write_time(dir.file("codes")) == codesTime &&
+                  !fs::exists(dir.file("sessions").string() + ".unreadable") && !fs::exists(dir.file("codes").string() + ".unreadable"));
+            for (const string file : {"operators", "apps", "shares", "oauth"}) dir.write(file, "garbage");
+            recoverCredentialsAtStartup(d);
+            for (const string file : {"operators", "apps", "shares", "oauth"})
+                check("startup recovery never touches " + file, dir.raw(file) == "garbage" &&
+                      !fs::exists(dir.file(file).string() + ".unreadable"));
+        }
+        for (const string file : {"sessions", "codes"}) {
+            TempDir dir;
+            string d = dir.data();
+            auto path = dir.file(file);
+            fs::create_directory(path);
+            recoverCredentialsAtStartup(d);
+            check(file + " directory is not moved", fs::is_directory(path) && !fs::exists(path.string() + ".unreadable"));
+            fs::remove(path);
+            dir.write(file, "garbage");
+            fs::resize_file(path, 64 * 1024 * 1024 + 1);
+            recoverCredentialsAtStartup(d);
+            check(file + " oversized file is not moved", fs::file_size(path) == 64 * 1024 * 1024 + 1 &&
+                  !fs::exists(path.string() + ".unreadable"));
+            fs::remove(path);
+#ifndef _WIN32
+            if (::geteuid() == 0) {
+                ++skips;
+                cout << "SKIP " << file << " unreadable permissions as root" << endl;
+            } else {
+                dir.write(file, "garbage");
+                if (::chmod(path.c_str(), 0000) != 0) throw runtime_error("unreadable registry mode");
+                recoverCredentialsAtStartup(d);
+                bool left = fs::is_regular_file(path) && !fs::exists(path.string() + ".unreadable");
+                if (::chmod(path.c_str(), 0600) != 0) throw runtime_error("restore registry mode");
+                check(file + " unreadable file is not moved", left && dir.raw(file) == "garbage");
+                fs::remove(path);
+            }
+            if (::mkfifo(path.c_str(), 0600) != 0) throw runtime_error("registry FIFO");
+            recoverCredentialsAtStartup(d);
+            check(file + " FIFO is not opened or moved", fs::is_fifo(path) &&
+                  !fs::exists(path.string() + ".unreadable"));
+            fs::remove(path);
+            fs::create_symlink(dir.path / "missing-target", path);
+            recoverCredentialsAtStartup(d);
+            check(file + " broken link is not moved", fs::is_symlink(path) && !fs::exists(path.string() + ".unreadable"));
+            fs::remove(path);
+            fs::path target = dir.path / "damaged-target";
+            ofstream(target) << "garbage";
+            fs::create_symlink(target, path);
+            recoverCredentialsAtStartup(d);
+            check(file + " link to readable damaged file is moved", !fs::exists(fs::symlink_status(path)) &&
+                  fs::is_symlink(path.string() + ".unreadable") && fs::is_regular_file(target));
+#endif
+        }
+        for (const string lockFile : {"sessions.lock", "codes.lock"}) {
+            TempDir dir;
+            dir.write("sessions", "garbage");
+            dir.write("codes", "garbage");
+            RegistryLock::Gate gate;
+            string message;
+            {
+                RegistryLock held(gate, dir.path / lockFile);
+                check("hold startup " + lockFile, held.state() == Stored::Ok);
+                CaptureError log;
+                recoverCredentialsAtStartup(dir.data());
+                message = log.text.str();
+            }
+            check("startup leaves files and logs unavailable " + lockFile,
+                  dir.raw("sessions") == "garbage" && dir.raw("codes") == "garbage" &&
+                  message.find(lockFile) != string::npos);
+            recoverCredentialsAtStartup(dir.data());
+            check("startup recovery works once lock is released", !fs::exists(dir.file("sessions")) && !fs::exists(dir.file("codes")));
+        }
+        {
+            TempDir dir;
+            string d = dir.data();
+            CodeRoute route(dir.path);
+            auto noLocks = [&] {
+                return !fs::exists(dir.path / "operators.lock") && !fs::exists(dir.path / "sessions.lock") &&
+                       !fs::exists(dir.path / "codes.lock");
+            };
+            int failures = serveimpl::g_codeFails;
+            int previousFailures = failures;
+            auto previousWindow = serveimpl::g_codeWindowStart;
+            auto refused = [&](const string& code) {
+                return route.login(code).rfind("HTTP/1.1 401 ", 0) == 0;
+            };
+#ifndef _WIN32
+            check("missing codes reject without lock files", refused("unknown") && noLocks());
+            check("missing codes count as failed attempt", serveimpl::g_codeFails == ++failures);
+#else
+            check("missing codes on Windows need locked check", codeMayBeLive(d, "unknown") && noLocks());
+#endif
+            dir.write("codes", "{\"expired\": {\"kind\": \"login\", \"expires\": 1}}");
+            string before = dir.raw("codes");
+            check("unknown code rejects without lock files", refused("unknown") && noLocks() && dir.raw("codes") == before);
+            check("unknown code counts as failed attempt", serveimpl::g_codeFails == ++failures);
+            RegistryLock::Gate gate;
+            {
+                RegistryLock held(gate, dir.path / "sessions.lock");
+                check("hold sessions lock for code route", held.state() == Stored::Ok);
+                check("unknown code does not wait for sessions lock", refused("unknown") &&
+                      !fs::exists(dir.path / "operators.lock") && !fs::exists(dir.path / "codes.lock"));
+                check("expired code does not wait for sessions lock", refused("expired") && dir.raw("codes") == before);
+            }
+            mintOperator(d, "alice", "admin", {});
+            string code = mintLoginCodeUnchecked(d, "alice", 600);
+            check("valid code still signs in through route", route.login(code).rfind("HTTP/1.1 200 ", 0) == 0 &&
+                  !dir.read("sessions").empty() && !dir.read("codes").contains(code));
+            dir.write("codes", "garbage");
+            check("unreadable codes still take normal error path", codeMayBeLive(d, "unknown") &&
+                  route.login("unknown").rfind("HTTP/1.1 500 ", 0) == 0 && dir.raw("codes") == "garbage");
+            serveimpl::g_codeFails = previousFailures;
+            serveimpl::g_codeWindowStart = previousWindow;
+        }
         {
             TempDir dir(false);
             check("unseen missing operators revoke creates nothing",

@@ -1651,6 +1651,12 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (codeGuardBlocked()) { res.status = 429; res.set_content("too many attempts, try later", "text/plain"); return; }
         Json body;
         if (!parseBody(req, res, body)) return;
+        if (!token::codeMayBeLive(dataDir.string(), jsafe::str(body, "code"))) {
+            codeGuardFail();
+            res.status = 401;
+            res.set_content("invalid or expired code", "text/plain");
+            return;
+        }
         string credential;
         try { credential = "os-" + secret::mint(); }
         catch (const osrandom::Unavailable&) {

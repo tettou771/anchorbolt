@@ -583,6 +583,7 @@ int cmdServe(const vector<string>& args) {
         return 1;
     }
     g_agents.dataDir = dataDir;
+    token::recoverCredentialsAtStartup(dataDir.string());
     if (oauth::repairIdentifiers(dataDir.string()).status != Stored::Ok) {
         cerr << "anchorbolt-server serve: cannot save identifier repairs; not starting" << endl;
         return 1;

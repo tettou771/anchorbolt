@@ -618,6 +618,9 @@ anchorbolt-data/
   server and registers again when you sign in. If its sign-in page says that the
   server does not know the app, sign out in the client first (Claude Code:
   `claude mcp logout <name>`).
+  A new sign-in or code is not flushed to disk before the answer; a save that
+  removes one is. A `sessions.json` or `codes.json` that holds no JSON object
+  when serve starts is moved aside (`.unreadable`), and people sign in again.
 - **`apps/<id>/`** is the big per-client content. When a job ends, delete that
   one directory. Heartbeat and event rows carry the record's `seq`; their
   `at`, the daily file they are in and the JPEG names use the record's
