@@ -9,6 +9,7 @@
 #   d. older apps without tc_list_windows still use the error's window IDs
 #   e. closing the remembered window restores plain calls and periodic thumbnails;
 #      the app stays healthy without restarting, one window-gone warning
+#   JSON from outside is limited in nesting depth; deeper input is treated as malformed.
 #   f. exits just after health relaunch within 2.8 s with the default watchdog;
 #      exit code 3 is still reported exactly once
 #
@@ -205,6 +206,10 @@ class H(http.server.BaseHTTPRequestHandler):
         doc = {"jsonrpc": "2.0", "id": req.get("id")}
         doc["error" if error else "result"] = error if error else res
         body = json.dumps(doc).encode()
+        if mode in ("deep-envelope-array", "deep-envelope-object"):
+            opening, closing = (b"[", b"]") if mode.endswith("array") else (b'{"x":', b"}")
+            body = body[:-1] + b',"deep":' + opening * 100000 + b'0' + closing * 100000 + b'}'
+
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -304,7 +309,7 @@ log "a. malformed health, same process throughout"
 start_case a
 check "a. good health before malformed replies" settle 45 healthy
 APP_PID=$(app_pid)
-for m in pid-string fps-string width-array level-number pid-big version-big level-big deep array null string; do
+for m in pid-string fps-string width-array level-number pid-big version-big level-big deep deep-envelope-array deep-envelope-object array null string; do
     mode "$m"
     stable=true
     # SECONDS is integral; retain at least the original four-second observation.

@@ -438,6 +438,14 @@ class H(http.server.BaseHTTPRequestHandler):
                 if take("drop_cmds"):
                     return self.fail()
                 time.sleep(settings().get("hold_cmds", 0) / 1000.0)
+        if control and r.status == 200:
+            if take("deep_reply"):
+                data = data[:-1] + b',"deep":' + b'[' * 100000 + b'0' + b']' * 100000 + b'}'
+                with open(conf + ".deep", "a") as f:
+                    f.write("deep\n")
+            elif c.get("observe_deep"):
+                with open(conf + ".deep", "a") as f:
+                    f.write("next\n")
         down.send(len(data))
         time.sleep(rtt * 0.5)
         self.send_response(r.status)
@@ -782,6 +790,15 @@ while [ "$(( $(ab_date now ms) - STOP_T0 ))" -lt 30000 ]; do
 done
 require "live stream never stopped; see $T/start.log and $VLOG" test -n "$STOPPED"
 check "stream stops within 8 s of the last poll (${STOPPED} ms)" [ "$STOPPED" -le 8000 ]
+
+# JSON from outside is limited in nesting depth; deeper input is treated as malformed.
+proxy '{"deep_reply": 1, "observe_deep": true}'
+check "deep control reply is malformed" wait_running 30 "$START_PID" \
+    grep -q 'fleet server rejected a poll (HTTP 200)' "$T/start.log"
+check "deep control reply: next poll" wait_running 75 "$START_PID" \
+    grep -q '^next$' "$PCONF.deep"
+check "deep control reply: same start" kill -0 "$START_PID"
+proxy '{}'
 
 log "b. app hangs"
 APP=$(app_pid)

@@ -12,12 +12,13 @@
 #   h. Linux FD exhaustion: operator/apps/MCP return 5xx, records/pair never 401;
 #      registry read logs are throttled, registries and acknowledged records survive
 #   i. a slow reader of the dashboard script gets a partial reply that ends by 60 s; normal downloads stay complete
+#   j. deeply nested JSON is answered as malformed
 #
 #   scripts/dev/request-limits-smoke.sh [path to anchorbolt-server binary]
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
 # free ports. Needs python3, curl, jq. Never prints token values.
-# SMOKE_PORT / SMOKE_FD_PORT / SMOKE_SLOW_PORT override ports; SMOKE_PORT_MIN / SMOKE_PORT_MAX
+# SMOKE_PORT / SMOKE_FD_PORT / SMOKE_SLOW_PORT / SMOKE_OPEN_PORT override ports; SMOKE_PORT_MIN / SMOKE_PORT_MAX
 # set the range (lib/ports.sh).
 set +x
 set -u
@@ -34,7 +35,7 @@ for t in python3 curl jq; do
     command -v "$t" >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
-pick_port PORT FD_PORT SLOW_PORT
+pick_port PORT FD_PORT SLOW_PORT OPEN_PORT
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-request-limits.XXXXXX") || exit 2
 T=$(cd "$T" && pwd -P) || exit 2
@@ -248,6 +249,7 @@ check "admin operator token captured" test -n "$OP"
 check "smk agent token captured" test -n "$TOKEN"
 [ -n "$OP" ] && [ -n "$TOKEN" ] || finish
 printf '%s' "$TOKEN" > "$T/agent.token"
+(umask 077; printf '%s' "$OP" > "$T/operator.token")
 "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --threads 2 > "$T/serve.log" 2>&1 &
 SERVE_PID=$!; ab_track_pid "$SERVE_PID"
 if ! ab_wait_until 30 ready "$SERVE_PID" "$URL"; then result FAIL "serve did not start within 30 s"; finish; fi
@@ -753,4 +755,19 @@ assert eof and 30 <= elapsed <= 60 and len(body) < full_length, "slow reader did
 PYTHON
 }
 check "i. slow public reply ends by 60 s (partial); normal curl receives the complete script" slow_reader
+# j. JSON from outside is limited in nesting depth; deeper input is treated as malformed.
+DEPTH_HELPER=$(cd "$(dirname "$0")" && pwd)/json-depth-smoke.py
+check "j. deeply nested JSON is answered as malformed" \
+    python3 -I "$DEPTH_HELPER" "$PORT" "$SERVE_PID" "$T" "$VER" authenticated
+OPEN_URL=http://127.0.0.1:$OPEN_PORT
+"$SBIN" serve --data "$T/open-data" --port "$OPEN_PORT" --bind 127.0.0.1 --threads 2 \
+    > "$T/open-serve.log" 2>&1 &
+OPEN_PID=$!; ab_track_pid "$OPEN_PID"
+if ab_wait_until 30 ready "$OPEN_PID" "$OPEN_URL"; then
+    check "j. open MCP deeply nested JSON is answered as malformed" \
+        python3 -I "$DEPTH_HELPER" "$OPEN_PORT" "$OPEN_PID" "$T" "$VER" open
+else
+    result FAIL "j. open serve did not start within 30 s"
+fi
+
 finish
