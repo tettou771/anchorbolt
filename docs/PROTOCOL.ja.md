@@ -481,7 +481,7 @@ server を通り、server の disk には書きません。JSON で 8 MiB を超
 | `pollMs` | int | ms | operator がその app の詳細ビューを開いている間 500、それ以外 3000。venue は 500〜3000 に収めます |
 | `want` | object | — | server が venue に頼む他の事。`{}` = 何も無し |
 | `waitSec` | int | 秒 | request が待ちを頼んだ時だけ：この request に与えた待ち、25 まで。0 = 待たせなかった |
-| `superseded` | string | — | 待たせていた poll を、同じ app の後の control request が返させた時だけ：`run` = 同じ run の request、`other` = 別の run の request（2つの `start` が1つの app id を使っている） |
+| `superseded` | string | — | 待たせていた poll を、同じ app の後の request が返させた時だけ：`run` = 同じ run の request、`other` = 別の run の request（2つの `start` が1つの app id を使っている） |
 
 `want`：
 
@@ -525,8 +525,8 @@ venue は自分で止めます。
 
 keep-alive：poll が速い段階（返事に `live` の object か command がある、`pollMs`
 が 3000 未満、request に ack か結果がある、30秒以内に command を渡した、2秒
-以内にこの app から live の frame が来た）の間と、待たせた poll の後
-（`superseded` を除く）は接続を残し、それ以外は `Connection: close` で返します。
+以内にこの app から live の frame が来た）の間と、待たせた poll が
+言う事が出たか待ちが尽きて終わった時は接続を残し、それ以外は `Connection: close` で返します。
 
 ### 待たせた poll
 
@@ -539,8 +539,9 @@ request とも同じく届いた時に片付けます。その時点で venue �
 
 - この app への command か live の入力が入った
 - browser が app の live か詳細ビューを見始めた
-- 同じ app の後の control request が着いた（run は問わない）：待たせていた方は
-  `superseded` 付き、command 無しで返り、後の方が代わりに待ちます。待たせる poll は
+- 同じ app の後の control request（run は問わない）か、別の run の live の frame が
+  着いた：待たせていた方は
+  `superseded` 付き、command 無しで返り、後の control request が代わりに待ちます。待たせる poll は
   app ごとに1本です
 - server が止まる、または app の token が dashboard で取り消し・差し替えになった
 - 与えた秒数が尽きた
@@ -551,7 +552,7 @@ request とも同じく届いた時に片付けます。その時点で venue �
 `500 server_error`）。
 
 待ちを頼んだ request への `waitSec: 0` は、待たせなかったという意味です：渡す物が
-あった、`closing` だった、body が 64 KiB を超えていた、または server が持てる本数
+あった、`closing` だった、request（header と body）が 64 KiB を超えていた、または server が持てる本数
 （`serve --max-held-polls <n>`、既定 256、0 = 持たない）に達していた。venue は上の
 間隔で続けます。
 
@@ -563,7 +564,7 @@ proxy がある時は、その返事待ちの timeout も同じです。
 **届く状態。** server が venue を届く相手と見て command を積むのは、app の poll を
 待たせている間と、最後の control request・live の frame・待たせた poll の終わりから
 10秒の間です。どちらなのかは `/api/apps` の `control` に出ます：`held`、`polling`、
-`gone`（`live` は前の2つで true）。接続が閉じられた poll は1秒ほどで終わります。
+`gone`（`live` は前の2つで true）。接続が閉じられた poll は1秒ほどで、command を渡さずに終わります。
 venue が居なくなっても proxy が接続を開けたままにする時は、待ちが尽きるまで `held` の
 ままです。app が offline かどうかはこれでは決めません：一番新しい record の時刻
 （`--offline-after`）で決め、待たせている poll では決めません。
@@ -695,7 +696,7 @@ event log に1回だけこう書きます：
 | live の frame、crop | それぞれ 4 MiB（`413 too_large`） |
 | 1 request の control の ack、結果 | 256、64（それ以上は無視） |
 | 1つの返事の command | 32 |
-| 待たせる control の poll | app ごとに1本、全体で `serve --max-held-polls <n>`（0〜2048、既定 256、0 = 持たない）。1本は25秒まで。request の body は 64 KiB まで（超えたらすぐ返す、`waitSec: 0`） |
+| 待たせる control の poll | app ごとに1本、全体で `serve --max-held-polls <n>`（0〜2048、既定 256、0 = 持たない）。1本は25秒まで。request（header と body）は 64 KiB まで（超えたらすぐ返す、`waitSec: 0`） |
 | pairing の code | 6桁、600秒、1回限り。10分に10回の失敗で引き換えを止める |
 | log の batch（venue） | 500行、file の文で 256 KiB |
 | live | 毎秒30枚まで。`maxWidth` は 320〜3840 |

@@ -506,7 +506,7 @@ Reply `200`:
 | `pollMs` | int | ms | 500 while an operator has the app's detail view open, else 3000; the venue clamps it to 500–3000 |
 | `want` | object | — | what else the server asks of the venue; `{}` = nothing |
 | `waitSec` | int | s | only when the request asked to wait: the wait this request was given, at most 25; 0 = it was not held |
-| `superseded` | string | — | only on a held poll that a later control request of the same app released: `run` = that request is from the same run, `other` = from another run (two `start` processes use one app id) |
+| `superseded` | string | — | only on a held poll that a later request of the same app released: `run` = that request is from the same run, `other` = from another run (two `start` processes use one app id) |
 
 `want`:
 
@@ -552,8 +552,8 @@ result (45 s for reboot).
 Keep-alive: the server keeps the connection while the poll is in a fast
 phase (a `live` object or commands in the reply, `pollMs` < 3000, acks or
 results in the request, a command handed over within 30 s, or live frames
-from this app within the last 2 s) and after a held poll that was not
-superseded; otherwise it answers `Connection: close`.
+from this app within the last 2 s) and after a held poll that ended because
+there was something to say or its wait was over; otherwise it answers `Connection: close`.
 
 ### Held polls
 
@@ -566,9 +566,10 @@ so that at least two requests arrive within it). The reply goes out as soon as
 
 - a command or live input for this app is queued;
 - a browser starts watching the app's live view or its detail view;
-- a later control request of the same app arrives, from any run: the held one
-  is answered with `superseded` and no commands, and the later one takes its
-  place. An app has at most one held poll;
+- a later control request of the same app arrives, from any run, or a live
+  frame of another run: the held one is answered with `superseded` and no
+  commands, and a later control request takes its place. An app has at most one
+  held poll;
 - the server stops, or the app's token is revoked or replaced on the dashboard;
 - the granted wait is over.
 
@@ -578,8 +579,8 @@ unauthorized` and no commands (`500 server_error` when the app registry cannot
 be read, by the same rule as for any request).
 
 `waitSec: 0` in the reply of a request that asked for more says that it was not
-held: something was handed over, the request was `closing` or its body over 64
-KiB, or the server holds as many polls as it takes (`serve --max-held-polls
+held: something was handed over, the request was `closing` or over 64 KiB
+(headers and body), or the server holds as many polls as it takes (`serve --max-held-polls
 <n>`, default 256; 0 = none). The venue then goes on at the interval above.
 
 **The next request is the venue's to send.** Nothing is pushed outside a reply:
@@ -592,7 +593,7 @@ in between.
 it, while a poll of the app is held and for 10 s after its last control request
 or live frame, or the end of a held poll. `/api/apps` says which in `control`: `held`,
 `polling` or `gone` (`live` is true for the first two). A connection that is
-closed ends the held poll within about a second; when a proxy keeps it open
+closed ends the held poll within about a second (without commands); when a proxy keeps it open
 although the venue is gone, `held` lasts until the wait is over. Whether an app
 is offline does not depend on it: that is judged by the time of its newest
 record (`--offline-after`), never by a held poll.
@@ -730,7 +731,7 @@ venue's protocol now`.
 | live frame, crop | 4 MiB each (`413 too_large`) |
 | control acks / results per request | 256 / 64 (more are ignored) |
 | commands per reply | 32 |
-| held control polls | one per app, `serve --max-held-polls <n>` in all (0–2048, default 256, 0 = none held); each at most 25 s; request body at most 64 KiB (otherwise answered at once, `waitSec: 0`) |
+| held control polls | one per app, `serve --max-held-polls <n>` in all (0–2048, default 256, 0 = none held); each at most 25 s; request (headers and body) at most 64 KiB (otherwise answered at once, `waitSec: 0`) |
 | pairing code | 6 digits, 600 s, single use; 10 failures in 10 min lock redemption |
 | log batch (venue) | 500 lines, 256 KiB of file text |
 | live | 30 fps at most; `maxWidth` 320–3840 |
