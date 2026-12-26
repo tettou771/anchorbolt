@@ -591,7 +591,10 @@ async function renderDetail() {
   const liveOk = !noImg && cmdOk('live') && myRole !== 'viewer';
   document.getElementById('dLiveBtn').hidden = !liveOk;
   if (!liveOk && liveOn) stopLiveView();
-  if (liveOn && (caps.call === false) !== liveCallsRefused) updateLiveControl(caps);
+  // The refusal can come or go while live is open (the venue was restarted);
+  // once it is gone, control returns when the app lists its input tools again.
+  if (liveOn && ((caps.call === false) !== liveCallsRefused || (liveControlBack && caps.control)))
+    updateLiveControl(caps);
   document.getElementById('dMcpHint').hidden = !(app.live && caps.mcp === 'closed');
   const canOperate = myRole !== 'viewer';   // null (open mode) / operator / admin
   document.getElementById('dBtns').hidden = !app.live || !canOperate;
@@ -605,8 +608,13 @@ async function renderDetail() {
   if (!canReboot) document.getElementById('dRebootAsk').hidden = true;
   document.getElementById('dConsole').style.display =
     (myRole === 'viewer' || caps.call === false || !cmdOk('call')) ? 'none' : '';
-  if (caps.call === false)
+  if (caps.call === false) {
+    toolsRefused = true;
     document.getElementById('dTool').replaceChildren(new Option('the venue refuses tool calls', ''));
+  } else if (toolsRefused && app.live) {
+    toolsRefused = false;
+    if (canOperate) loadTools(app.id);   // calls are taken again: list them
+  }
   const h = (app.health || {}).app || {};
   const extra = [];
   if (v.git) extra.push('@' + v.git);
@@ -837,9 +845,11 @@ function venueCallsRefused(id) {
   return ((((app || {}).health || {}).venue || {}).caps || {}).call === false;
 }
 
+let toolsRefused = false;   // the tool list shown is the venue's refusal
 async function loadTools(id) {
   const sel = document.getElementById('dTool');
-  if (venueCallsRefused(id)) {
+  toolsRefused = venueCallsRefused(id);
+  if (toolsRefused) {
     sel.replaceChildren(new Option('the venue refuses tool calls', ''));
     return;
   }
@@ -903,6 +913,7 @@ document.getElementById('dRun').addEventListener('click', async () => {
 
 let liveOn = false;
 let liveCallsRefused = false;
+let liveControlBack = false;   // the refusal ended, control not offered again yet
 let liveTimer = null;
 
 document.getElementById('dLiveBtn').addEventListener('click', () => {
@@ -918,6 +929,7 @@ function startLiveView() {
   document.getElementById('dLiveStatus').textContent = 'waiting for stream...';
   liveShownWin = null;
   const ctlApp = lastApps.find(a => a.id === detailId);
+  liveCallsRefused = false;
   updateLiveControl((((ctlApp || {}).health || {}).venue || {}).caps || {});
   document.getElementById('dCtl').checked = false;
   document.getElementById('dLiveStage').classList.remove('ctl');
@@ -1389,6 +1401,7 @@ function sendLiveView() {
 // Control needs input tools, operator access and permission to call at the venue.
 // Missing caps.call preserves the behavior of older venues.
 function updateLiveControl(caps) {
+  liveControlBack = liveCallsRefused && caps.call !== false && !caps.control;
   liveCallsRefused = caps.call === false;
   const canControl = myRole !== 'viewer' && cmdOk('call') && caps.call !== false && !!caps.control;
   document.getElementById('dCtlToggle').hidden = !canControl;

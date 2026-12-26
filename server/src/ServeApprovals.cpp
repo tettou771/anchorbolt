@@ -382,6 +382,9 @@ Json enqueueApproval(const fs::path& dataDir, Approval a) {
     }
     lock_guard<mutex> lock(g_approvalsMutex);
     auto it = g_approvals.find(id);
+    // Decided just now: the answer, not a ticket.
+    if (it != g_approvals.end() && it->second.status == "denied")
+        return mcpError("denied by " + it->second.decidedBy);
     Json ticket = (it != g_approvals.end()) ? approvalJson(id, it->second)
                                             : Json{{"id", id}, {"status", "pending"}};
     ticket["note"] = "awaiting human approval (dashboard or `anchorbolt-server approvals`); "
