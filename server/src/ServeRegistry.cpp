@@ -89,6 +89,29 @@ fs::path appsRegistryPath(const fs::path& dataDir) {
     return dataDir / "state" / "apps-health.json";
 }
 
+vector<string> parseRefusedGroups(const Json& value) {
+    vector<string> groups;
+    if (!value.is_array()) return groups;
+    for (const auto& v : value) if (!v.is_string()) return groups;
+    // Only known groups, once each, so the stored list stays bounded.
+    for (const auto& group : kCommandGroups)
+        if (find(value.begin(), value.end(), group.name) != value.end())
+            groups.push_back(group.name);
+    return groups;
+}
+
+string venueRefuses(const string& appId, const string& group) {
+    lock_guard<mutex> lock(g_appsMutex);
+    auto it = g_apps.find(appId);
+    if (it == g_apps.end()) return "";
+    const auto& refuses = it->second.refuses;
+    if (find(refuses.begin(), refuses.end(), group) == refuses.end()) return "";
+    if (group == "reboot")
+        return "refused by the venue: this app was started with --deny-reboot or --monitor-only, or a reboot would start it"
+               " without one of the settings it runs with (see the venue's log)";
+    return "refused by the venue: this app was started with --deny-" + group + " or --monitor-only";
+}
+
 void flushAppRegistry(const fs::path& dataDir) {
     // Several threads flush (the timer, the offline watcher, revoke): one
     // writer at a time, so two snapshots never interleave in the file.
@@ -104,6 +127,7 @@ void flushAppRegistry(const fs::path& dataDir) {
                        {"lastStop", st.lastStopUnix},
                        {"offline", st.watchOffline}, {"announced", st.offlineAnnounced},
                        {"outside", st.offlineOutside}};
+            if (!st.refuses.empty()) reg[id]["refuses"] = st.refuses;
             if (!st.remoteDesktop.empty() || !st.rdLastIds.empty())
                 reg[id]["remoteDesktop"] = {{"at", st.remoteDesktopMs}, {"tools", st.remoteDesktop},
                                             {"lastIds", st.rdLastIds}};
@@ -208,9 +232,10 @@ void loadAppRegistry(const fs::path& dataDir, int offlineAfterSec) {
         st.hidden = hidden;
         st.health = e.value("health", Json::object());
         st.healthMs = st.aliveMs;
-        // The heartbeat header fields; missing means true.
+        // The heartbeat header fields; missing means true / no refused groups.
         st.responding = jsafe::boolean(e, "responding", true);
         st.screenshots = jsafe::boolean(e, "screenshots", true);
+        st.refuses = parseRefusedGroups(jsafe::array(e, "refuses"));
         if (auto rd = e.find("remoteDesktop"); rd != e.end() && rd->is_object()) {
             // Tolerant like the rest: a wrong type reads as nothing.
             st.remoteDesktop = rdesk::sanitize(rd->contains("tools") ? (*rd)["tools"] : Json());

@@ -1899,6 +1899,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                 in.data = bodyJson();
                 in.responding = jsafe::boolean(it.header, "responding", true);
                 in.screenshots = jsafe::boolean(it.header, "screenshots", true);
+                in.refuses = parseRefusedGroups(jsafe::array(it.header, "refuses"));
             } else if (in.kind == "event") {
                 Json b = bodyJson();
                 in.data = {{"event", jsafe::str(it.header, "event", "alert")}, {"text", jsafe::str(b, "text")}};
@@ -2362,6 +2363,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                             {"health", st.health},
                             // venue clock minus ours, only when it is off by 30 s or more
                             {"clockSkewSec", abs(st.clockSkewSec) >= 30 ? st.clockSkewSec : 0}});
+            if (!st.refuses.empty()) list.back()["refuses"] = st.refuses;
             // Thumbnail timing, for telling a late frame from a slow interval:
             // age of the newest thumbnail (record times are on our clock,
             // ingest corrects the venue's; a duplicate frame counts), and the

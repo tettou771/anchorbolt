@@ -1,5 +1,6 @@
 // anchorbolt start: the push sender (records and logs to the fleet server).
 #include "common/JsonSafe.h"
+#include "RemoteRefusal.h"
 #include "FleetPush.h"
 
 using namespace std;
@@ -541,7 +542,7 @@ private:
 
 struct PushSender::Core {
     Core(const StartOptions& opt, VenueStore& st)
-        : store(st), noScreenshots(opt.noScreenshots), spool(st.records()),
+        : store(st), options(opt), noScreenshots(opt.noScreenshots), spool(st.records()),
           push(opt.serverUrl, opt.appId, opt.token),
           appShip("app", "app-"), supShip("sup", "anchorbolt-") {
         // Resume from the persisted cursor; first contact anchors both tails
@@ -699,6 +700,8 @@ struct PushSender::Core {
             if (!spool.blob(rec.seq, o.body)) o.body.clear();
         } else if (rec.kind == "heartbeat") {
             const Json& venue = jsafe::object(data, "venue");
+            Json refuses = refusedGroups(options);
+            if (!refuses.empty()) h["refuses"] = refuses;
             h["responding"] = jsafe::boolean(venue, "responding", true);
             h["screenshots"] = jsafe::boolean(jsafe::object(venue, "caps"), "screenshots", !noScreenshots);
             o.body = dumpSafe(data);
@@ -986,6 +989,7 @@ struct PushSender::Core {
     static constexpr int kSlowRetrySec = 60;
 
     VenueStore& store;
+    const StartOptions options;  // refusal settings and shared autostart cache
     const bool noScreenshots;      // --no-screenshots (a heartbeat without caps says so)
 
     // --- guarded by mu (loop <-> sender) ---

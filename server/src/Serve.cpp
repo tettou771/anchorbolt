@@ -775,8 +775,8 @@ int cmdServe(const vector<string>& args) {
         }
     });
 
-    // Approval sweeper: expire overdue pending entries, age decided ones out
-    // (pruneApprovals; also once right here, before the first request), and pick up decisions
+    // Approval sweeper: deny commands refused at the venue, expire pending entries,
+    // age decided ones out (pruneApprovals; also before the first request), and pick up decisions
     // the `anchorbolt-server approvals` CLI drops as one file per decision under
     // approval-decisions/ (single writer per file — no shared-file races with
     // our own approvals.json rewrites).
@@ -786,6 +786,7 @@ int cmdServe(const vector<string>& args) {
         while (!g_stop) {
             for (int i = 0; i < 20 && !g_stop; ++i)
                 this_thread::sleep_for(chrono::milliseconds(100));
+            refuseApprovals(dataDir);
             error_code ec;
             for (auto& e : fs::directory_iterator(decDir, ec)) {
                 if (e.path().extension() != ".json") continue;

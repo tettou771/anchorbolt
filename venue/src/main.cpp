@@ -7,6 +7,7 @@
 // =============================================================================
 
 #include <TrussC.h>
+#include "RemoteRefusal.h"
 #include "Start.h"
 #include "Deploy.h"
 #include "Autostart.h"
@@ -81,6 +82,7 @@ static void printHelp(bool verbose) {
         "  --generate-config  print a commented config template to stdout and exit\n"
         "  --config <file>    JSON config, comments allowed (auto-loads ./anchorbolt.json).\n"
         "                     Keys: app, args, cwd, port, denyUpdate, denyReboot,\n"
+        "                     denyCall, denyRestart, monitorOnly,\n"
         "                     noScreenshots, noDisk, update, grace, watchdogTimeout,\n"
         "                     log{dir,keepDays}, spool{keepDays,maxMB},\n"
         "                     thumb{interval,width,quality}, tokenFile,\n"
@@ -153,6 +155,19 @@ static void printHelp(bool verbose) {
         "                     shutdown /r /t 0 (refused until autostart exists there);\n"
         "                     macOS: not supported. Remote restarts are taken at most\n"
         "                     once per 60 s.\n"
+        "  --deny-call        refuse every app tool call from the fleet server: the dashboard\n"
+        "                     tool console and Screenshot button, live-view mouse and keys,\n"
+        "                     and the fleet MCP's app_call. The app's tool list, health, logs,\n"
+        "                     thumbnails and live view keep working (images: --no-screenshots).\n"
+        "  --deny-restart     refuse remote restart; supervisor restarts after exit or hang\n"
+        "                     are not affected. Update, rollback and reboot also restart the\n"
+        "                     app and have their own options.\n"
+        "  --monitor-only     --deny-call --deny-restart --deny-update --deny-reboot in one;\n"
+        "                     the venue still sends health, logs and images.\n"
+        "                     Autostart reads anchorbolt.json in the folder given to -p\n"
+        "                     (for a binary: the folder it is in), whatever --config this start used.\n"
+        "                     A remote reboot is refused while one of these in effect, or\n"
+        "                     --no-screenshots, is missing there.\n"
         "  --thumb-interval <sec>  automatic screenshot push interval (default 30;\n"
         "                     0 = never push on a timer). The dashboard can still ask\n"
         "                     for a look (live view, Screenshot). Reading the screen can\n"
@@ -234,6 +249,8 @@ int main(int argc, char* argv[]) {
         if (cmd == "cpu-selftest") return cpuusage::cmdSelftest(rest);
         // Not in the help: message cleaning and the local inbox format.
         if (cmd == "msg-selftest") return cmdMessageSelftest(rest);
+        // Not in the help: local refusals of fleet commands.
+        if (cmd == "deny-selftest") return startimpl::cmdDenySelftest(rest);
         // Not in the help: reading odd MCP replies from the app.
         if (cmd == "appreply-selftest") return appreply::cmdSelftest(rest);
         // Not in the help: durable record sequences and restart gaps.

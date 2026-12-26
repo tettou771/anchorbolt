@@ -24,6 +24,7 @@
 
 #include <TrussC.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -340,6 +341,8 @@ void printPlan(const Target& t, const Plan& p, bool forceDesktop) {
              << "  starts   when this user logs in to the desktop (the desktop runs it).\n"
              << "           Nothing is started now.\n";
     }
+    cout << "  settings come from " << (t.workDir / "anchorbolt.json").string()
+         << " only; options given to start on the command line are not part of the entry.\n";
     string user;
     int autologin = kioskAutologinState(user);
     if (autologin == 1)
@@ -490,18 +493,53 @@ int autostartOn(const string& appPath, bool showPlan) {
 #endif
 }
 
-vector<string> autostartApps() {
-    vector<string> out;
+vector<AutostartEntry> autostartEntries() {
+    vector<AutostartEntry> out;
 #ifdef __linux__
     error_code ec;
     for (const fs::path& dir : {unitDir(), desktopDir()}) {
         for (auto& e : fs::directory_iterator(dir, ec)) {
             if (e.path().filename().string().rfind("anchorbolt-", 0) != 0) continue;
-            string app = appOf(e.path());
-            if (!app.empty()) out.push_back(app);
+            bool unit = dir == unitDir(), found = false;
+            if (e.path().extension() != (unit ? ".service" : ".desktop") || !e.is_regular_file(ec)) continue;
+            AutostartEntry entry{appOf(e.path()), {}, e.path()};
+            if (entry.app.empty()) continue;
+            string prefix = unit ? "WorkingDirectory=" : "Path=";
+            ifstream in(e.path());
+            string line;
+            while (getline(in, line)) {
+                if (line.rfind(prefix, 0) != 0) continue;
+                string value = line.substr(prefix.size()), decoded;
+                for (size_t i = 0; i < value.size(); ++i) {
+                    char c = value[i];
+                    if (unit && c == '%' && i + 1 < value.size() && value[i + 1] == '%') ++i;
+                    else if (!unit && c == '\\' && i + 1 < value.size()) {
+                        c = value[++i];
+                        if (c == 's') c = ' ';
+                        else if (c == 'n') c = '\n';
+                        else if (c == 't') c = '\t';
+                        else if (c == 'r') c = '\r';
+                    }
+                    decoded += c;
+                }
+                entry.workDir = decoded;
+                found = true;
+            }
+            if (!found) {
+                fs::path app(entry.app);
+                entry.workDir = fs::is_directory(app, ec) ? app : app.parent_path();
+            }
+            out.push_back(std::move(entry));
         }
     }
+    sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.file < b.file; });
 #endif
+    return out;
+}
+
+vector<string> autostartApps() {
+    vector<string> out;
+    for (const auto& entry : autostartEntries()) out.push_back(entry.app);
     return out;
 }
 

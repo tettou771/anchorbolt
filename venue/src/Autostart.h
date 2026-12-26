@@ -18,6 +18,13 @@ bool autostartSupported();
 // -p; empty = current directory).
 bool autostartRegistered(const std::string& appPath);
 
+struct AutostartEntry {
+    std::string app;
+    std::filesystem::path workDir;
+    std::filesystem::path file;
+};
+std::vector<AutostartEntry> autostartEntries();
+
 // The app paths (as given to `autostart on -p`) of every autostart entry
 // anchorbolt has written for this user. Empty where autostart is unsupported.
 std::vector<std::string> autostartApps();

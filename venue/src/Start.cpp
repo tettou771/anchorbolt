@@ -14,6 +14,7 @@
 #include "common/Sink.h"
 #include "common/DataDir.h"
 #include "common/JsonSafe.h"
+#include "RemoteRefusal.h"
 #include "common/FileUtil.h"
 #include "common/Records.h"
 #include "common/Proto.h"
@@ -599,6 +600,8 @@ int cmdStart(const vector<string>& args) {
                                 << " as '" << opt.appId << "'"
                                 << (opt.denyUpdate ? " (remote update DENIED)" : "")
                                 << (opt.denyReboot ? " (remote reboot DENIED)" : "");
+        string note = refusalNote(opt);
+        if (!note.empty()) logNotice("anchorbolt") << "commands refused here: " << note;
     } else if (opt.noServer) {
         logNotice("anchorbolt") << "local-only (--no-server): no fleet server; nothing is sent off this machine";
     } else {
@@ -671,6 +674,7 @@ int cmdStart(const vector<string>& args) {
                                 << " (owner-only, rewritten on each launch)";
     }
 
+    warnAutostartOptions(opt);
     const bool canReboot = !opt.denyReboot && !rebootCommand().empty() && autostartSupported();
     // Remote desktop report: scanned only when there is a server to tell,
     // and not with --no-disk (the tools write logs of their own, e.g.

@@ -571,28 +571,36 @@ async function renderDetail() {
   // The action buttons ride the command channel, so they only make sense when
   // the venue polls it and the operator can act. Update/Rollback show
   // only if the app allows update (it advertises this), Reboot only if the
-  // venue allows it; Restart is there for an operator. All of them only if
+  // venue allows it; Restart unless the venue refuses it. All of them only if
   // this server sends that command. Viewers get no action row.
   const v = (app.health || {}).venue || {};
   const caps = v.caps || {};
   // caps.screenshots === false: the venue runs --no-screenshots and refuses
   // every image request, so offer none (missing = not said yet = allowed).
   const noImg = caps.screenshots === false;
+  const refused = [['restart', 'restart'], ['call', 'tool calls'], ['update', 'update']]
+    .filter(([key]) => caps[key] === false).map(([, label]) => label);
+  if ((app.refuses || []).includes('reboot')) refused.push('reboot');
   document.getElementById('dMcp').textContent = (caps.mcp
     ? 'MCP: ' + caps.mcp + ' · control: ' + (caps.control ? 'yes' : 'no') : '')
-    + (noImg ? (caps.mcp ? ' · ' : '') + 'images: off (--no-screenshots at the venue)' : '');
+    + (noImg ? (caps.mcp ? ' · ' : '') + 'images: off (--no-screenshots at the venue)' : '')
+    + (refused.length ? ' · refused at the venue: ' + refused.join(', ') : '');
   document.getElementById('dPanel').classList.toggle('noimg', noImg);
   document.getElementById('dShot').hidden = noImg;
-  // Live comes with control: operators and up only (the server refuses
-  // viewers and share links too). myRole null = open mode.
+  // Live images remain available when tool calls are refused. Operators and
+  // up only (the server refuses viewers and share links too). null = open mode.
   const liveOk = !noImg && cmdOk('live') && myRole !== 'viewer';
   document.getElementById('dLiveBtn').hidden = !liveOk;
   if (!liveOk && liveOn) stopLiveView();
+  // The refusal can come or go while live is open (the venue was restarted);
+  // once it is gone, control returns when the app lists its input tools again.
+  if (liveOn && ((caps.call === false) !== liveCallsRefused || (liveControlBack && caps.control)))
+    updateLiveControl(caps);
   document.getElementById('dMcpHint').hidden = !(app.live && caps.mcp === 'closed');
   const canOperate = myRole !== 'viewer';   // null (open mode) / operator / admin
   document.getElementById('dBtns').hidden = !app.live || !canOperate;
   // Commands this server does not send (--allow-commands) get no control.
-  document.getElementById('dRestart').hidden = !cmdOk('restart');
+  document.getElementById('dRestart').hidden = caps.restart === false || !cmdOk('restart');
   document.getElementById('dUpdate').hidden = !caps.update || !cmdOk('update');
   document.getElementById('dRollback').hidden = !caps.update || !cmdOk('update');
   // caps.reboot: the venue allows it and can reboot (missing = not said).
@@ -600,7 +608,14 @@ async function renderDetail() {
   document.getElementById('dReboot').hidden = !canReboot;
   if (!canReboot) document.getElementById('dRebootAsk').hidden = true;
   document.getElementById('dConsole').style.display =
-    (myRole === 'viewer' || !cmdOk('call')) ? 'none' : '';
+    (myRole === 'viewer' || caps.call === false || !cmdOk('call')) ? 'none' : '';
+  if (caps.call === false) {
+    toolsRefused = true;
+    document.getElementById('dTool').replaceChildren(new Option('the venue refuses tool calls', ''));
+  } else if (toolsRefused && app.live) {
+    toolsRefused = false;
+    if (canOperate) loadTools(app.id);   // calls are taken again: list them
+  }
   const h = (app.health || {}).app || {};
   const extra = [];
   if (v.git) extra.push('@' + v.git);
@@ -798,8 +813,8 @@ function fileStamp() {
 }
 
 // Instant screenshot -> download. The button lives in the live-gated row, so it
-// relays tc_get_screenshot for a fresh full-res PNG; on any relay failure it
-// falls back to the last thumbnail on the server, so a click always yields a file.
+// relays tc_get_screenshot for a fresh full-res PNG. Refused calls or a relay
+// failure use the last thumbnail on the server.
 document.getElementById('dShot').addEventListener('click', async () => {
   if (!detailId) return;
   const id = detailId;
@@ -808,7 +823,7 @@ document.getElementById('dShot').addEventListener('click', async () => {
   btn.disabled = true;
   btn.textContent = 'Grabbing...';
   try {
-    if (app && app.live && cmdOk('call')) {
+    if (app && app.live && cmdOk('call') && !venueCallsRefused(id)) {
       const r = await sendCommand(id, { action: 'call', tool: 'tc_get_screenshot', args: { format: 'png' } });
       if (r.ok === true && r.result && r.result.data && r.result.mimeType &&
           typeof r.result.data === 'string' && typeof r.result.mimeType === 'string') {
@@ -826,8 +841,19 @@ document.getElementById('dShot').addEventListener('click', async () => {
   }
 });
 
+function venueCallsRefused(id) {
+  const app = lastApps.find(a => a.id === id);
+  return ((((app || {}).health || {}).venue || {}).caps || {}).call === false;
+}
+
+let toolsRefused = false;   // the tool list shown is the venue's refusal
 async function loadTools(id) {
   const sel = document.getElementById('dTool');
+  toolsRefused = venueCallsRefused(id);
+  if (toolsRefused) {
+    sel.replaceChildren(new Option('the venue refuses tool calls', ''));
+    return;
+  }
   if (!cmdOk('call')) {
     sel.replaceChildren(new Option('tool calls are not available on this server', ''));
     return;
@@ -835,6 +861,10 @@ async function loadTools(id) {
   sel.replaceChildren(new Option('loading tools...', ''));
   const r = await sendCommand(id, { action: 'list_tools' });
   if (detailId !== id) return;
+  if (venueCallsRefused(id)) {
+    sel.replaceChildren(new Option('the venue refuses tool calls', ''));
+    return;
+  }
   const tools = (r.ok === true && r.result && r.result.tools) ? r.result.tools : [];
   sel.replaceChildren(...(tools.length
     ? tools.map(t => {
@@ -883,6 +913,8 @@ document.getElementById('dRun').addEventListener('click', async () => {
 // ---- live view + remote control ----
 
 let liveOn = false;
+let liveCallsRefused = false;
+let liveControlBack = false;   // the refusal ended, control not offered again yet
 let liveTimer = null;
 
 document.getElementById('dLiveBtn').addEventListener('click', () => {
@@ -897,12 +929,9 @@ function startLiveView() {
   document.getElementById('dLiveWrap').hidden = false;
   document.getElementById('dLiveStatus').textContent = 'waiting for stream...';
   liveShownWin = null;
-  // Control needs the operator role AND an app that exposes input tools (the
-  // app advertises caps.control). myRole===null is open mode (allowed).
   const ctlApp = lastApps.find(a => a.id === detailId);
-  const canControl = myRole !== 'viewer' && cmdOk('call') &&
-                     !!((((ctlApp && ctlApp.health) || {}).venue || {}).caps || {}).control;
-  document.getElementById('dCtlToggle').hidden = !canControl;
+  liveCallsRefused = false;
+  updateLiveControl((((ctlApp || {}).health || {}).venue || {}).caps || {});
   document.getElementById('dCtl').checked = false;
   document.getElementById('dLiveStage').classList.remove('ctl');
   liveSlow = liveFast = 0;
@@ -1368,6 +1397,20 @@ function sendLiveView() {
   // key: it changes every second by itself.
   v.idle = Math.round(liveIdleNow());
   postLiveView(id, v).finally(() => { sent.busy = false; });
+}
+
+// Control needs input tools, operator access and permission to call at the venue.
+// Missing caps.call preserves the behavior of older venues.
+function updateLiveControl(caps) {
+  liveControlBack = liveCallsRefused && caps.call !== false && !caps.control;
+  liveCallsRefused = caps.call === false;
+  const canControl = myRole !== 'viewer' && cmdOk('call') && caps.call !== false && !!caps.control;
+  document.getElementById('dCtlToggle').hidden = !canControl;
+  const ctl = document.getElementById('dCtl');
+  if (!canControl && ctl.checked) {
+    ctl.checked = false;
+    ctl.dispatchEvent(new Event('change'));
+  }
 }
 
 function ctlOn() { return document.getElementById('dCtl').checked; }

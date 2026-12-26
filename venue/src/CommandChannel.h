@@ -70,6 +70,6 @@ private:
 
 // CommandChannel.cpp
 string rebootCommand();
-string runReboot();
+string runReboot(const StartOptions& opt);
 
 } // namespace startimpl

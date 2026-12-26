@@ -118,10 +118,12 @@ struct AppState {
     Json     health;                                // newest heartbeat payload (by record time)
     int64_t  healthMs = 0;                          // its record time (unix ms)
     // The newest heartbeat's plaintext header fields (the server reads these,
-    // never the health body): the app answers its health check, and the
-    // venue sends images (false = --no-screenshots). Persisted with health.
+    // never the health body): whether the app answers its health check, whether
+    // the venue sends images (false = --no-screenshots), and refused command groups.
+    // Persisted with health.
     bool     responding = true;
     bool     screenshots = true;
+    vector<string> refuses;                         // command groups refused at the venue
     // Records of kinds this server does not know: kind -> (newest record
     // time in unix ms, count this session). Shown to the dashboard as
     // "unknown" (it ignores them).
@@ -360,6 +362,7 @@ struct InRecord {
     size_t   size = 0;
     bool     responding = true;      // heartbeat header: the app answers its health check
     bool     screenshots = true;     // heartbeat header: images leave the venue
+    vector<string> refuses;          // heartbeat header: refused command groups
 };
 
 bool validAppId(const string& id);   // also the rule for image names and record kinds
@@ -823,8 +826,13 @@ Json mcpFromRelay(const Json& r, const string& failMsg);
 
 // Defined in ServeApprovals.cpp.
 void loadApprovals(const fs::path& dataDir);
+void refuseApprovals(const fs::path& dataDir);
 void pruneApprovals(const fs::path& dataDir, int keepDays);
 Json enqueueApproval(const fs::path& dataDir, Approval a);
+
+// Defined in ServeRegistry.cpp.
+vector<string> parseRefusedGroups(const Json& value);
+string venueRefuses(const string& appId, const string& group);
 
 // Defined in ServeAgentChannel.cpp.
 extern const vector<CommandGroup> kCommandGroups;

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Start.h"
+#include "RemoteRefusal.h"
 #include "SysUtil.h"
 #include "common/Sink.h"
 #include "common/DataDir.h"
@@ -84,7 +85,14 @@ namespace startimpl {
 using namespace std;
 using namespace tc;
 
+struct OptionSource {
+    bool commandLine = false;
+    bool config = false;
+};
+
 struct StartOptions {
+    map<string, OptionSource> refusalSources;
+    shared_ptr<AutostartRefusalCache> refusalCache = make_shared<AutostartRefusalCache>();
     string runPath;              // app binary (positional, required)
     vector<string> appArgs;      // passed to the app verbatim (after --)
     string cwd;                  // working dir (default: the binary's directory)
@@ -118,10 +126,10 @@ struct StartOptions {
     int    thumbWidth = 512;
     int    thumbQuality = 75;
     bool   denyUpdate = false;   // opt out of remote update/rollback for this app
-                                 // (default: allowed for operators). Control needs
-                                 // no flag — a tool exists only if the app
-                                 // registered it (setToolLevel(Control)).
     bool   denyReboot = false;   // opt out of the remote machine reboot
+    bool   denyCall = false;     // refuse fleet calls of the app's tools
+    bool   denyRestart = false;  // refuse fleet restarts of the app
+    bool   monitorOnly = false;  // refuse all four command groups
     bool   mcpToken = false;     // --mcp-token: a random TRUSSC_MCP_TOKEN per app
                                  // launch; every request to the app's MCP
                                  // server carries it as a Bearer token

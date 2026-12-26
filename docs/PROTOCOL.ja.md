@@ -2,7 +2,7 @@
 
 [English](PROTOCOL.md) ・ [← Architecture](ARCHITECTURE.ja.md)
 
-> **これは protocol `"0.15"` です。** venue（`anchorbolt start`）と fleet
+> **これは protocol `"0.16"` です。** venue（`anchorbolt start`）と fleet
 > server（`anchorbolt-server serve`）は、話せる protocol の番号の範囲を互いに
 > 知らせ、両方が話せる番号で話します。AnchorBolt の version は違ってもかまいません。
 > そういう番号が無ければ、server は venue を `version_mismatch` で断ります。番号が `0.x`
@@ -58,7 +58,7 @@ venue はこれらの path の 404 を、そのままその意味に読みます
 
 ## protocol の番号
 
-protocol の番号は、`"0.15"` のような文字列 `"<major>.<minor>"` です：10進の数字
+protocol の番号は、`"0.16"` のような文字列 `"<major>.<minor>"` です：10進の数字
 （それぞれ5桁まで）と点が1つ。符号、空白、先頭の余分な 0 は付けません。major と
 minor は整数として比べるので、`"0.10"` は `"0.9"` より新しい番号です。
 
@@ -101,8 +101,9 @@ minor は整数として比べるので、`"0.10"` は `"0.9"` より新しい�
 |---|---|---|---|
 | `0`（整数） | 0.12.0 | `/api/v/` の endpoint。server は自分と同じ AnchorBolt の version の venue だけを受け取る | `0` |
 | `"0.15"` | 0.15.0 | `proto` が文字列に。どの request と返事にも `protoMin` と `protoMax`。AnchorBolt の version が同じでなくてもよい | `"0.15"` |
+| `"0.16"` | 0.16.0 | venue が断る command を heartbeat が言う：header の `refuses`、body の `caps.call` と `caps.restart` | `"0.16"` |
 
-整数の `0` を言う相手と `"0.15"` 以降を言う相手は、どちら向きにも繋がりません：
+この表の違う番号を話す venue と server は、どちら向きにも繋がりません：
 server は `version_mismatch` を返し、venue は古い側が upgrade されるまで data を
 持ち続けます。
 
@@ -111,7 +112,7 @@ server は `version_mismatch` を返し、venue は古い側が upgrade され�
 - **JSON の入れ子。** 外部からの JSON は64段まで（control body と JSON record body は528段）。それより深い入力は不正な JSON（`400 bad_request`）として扱います。
 - **protocol と version。** どの request も `proto`、`protoMin`、`protoMax`
   （[protocol の番号](#protocol-の番号)）と `version`（venue の AnchorBolt の
-  version、例 `"0.15.0"`）を持ちます：JSON の body なら一番上の階層、枠の body
+  version、例 `"0.16.0"`）を持ちます：JSON の body なら一番上の階層、枠の body
   なら1つ目の item の header。server は `proto` が自分の範囲の中にある時だけ受け取り
   ます。pair は code を見る前に確かめるので、server が受け取らない venue が code を
   使い切る事はありません。
@@ -184,7 +185,7 @@ venue の endpoint の error の返事は、どれもこの形です：
 
 ```json
 {"ok": false, "error": "version_mismatch",
- "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`, AnchorBolt 0.17.0) speaks protocol 0.16, this fleet server (`anchorbolt-server serve`, AnchorBolt 0.15.0) speaks protocol 0.15. Upgrade AnchorBolt on the fleet server.",
+ "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`, AnchorBolt 0.16.0) speaks protocol 0.16, this fleet server (`anchorbolt-server serve`, AnchorBolt 0.15.0) speaks protocol 0.15. Upgrade AnchorBolt on the fleet server.",
  "proto": "0.15", "protoMin": "0.15", "protoMax": "0.15", "version": "0.15.0"}
 ```
 
@@ -312,8 +313,8 @@ request：`Authorization: Bearer <agent token>`、JSON：
 | `proto`、`protoMin`、`protoMax` | string | yes | [protocol の番号](#protocol-の番号) を参照 |
 | `version` | string | no | venue の version |
 
-返事 `200`：`{"ok": true, "proto": "0.15", "protoMin": "0.15",
-"protoMax": "0.15", "app": "<id>"}`。
+返事 `200`：`{"ok": true, "proto": "0.16", "protoMin": "0.16",
+"protoMax": "0.16", "app": "<id>"}`。
 
 error：`version_mismatch`（token より先に確かめる）、`unauthorized`（知らない
 token か取り消された token）、`bad_request`、`too_large`、
@@ -354,6 +355,7 @@ request：枠、`Content-Type: application/vnd.anchorbolt.frames`。
 | `origin` | string | — | no | event の出所（任意）：`send-message` は `cli`、他の venue の event では省略 |
 | `responding` | bool | — | `heartbeat` | app が health の確認に答えている（無ければ true） |
 | `screenshots` | bool | — | `heartbeat` | 画像をこの venue から出してよい。`--no-screenshots` なら false（無ければ true） |
+| `refuses` | string[] | — | no（`heartbeat`） | この venue が起動の option によって断る command のグループ（`reboot` は、reboot するとその option か `--no-screenshots` が無くなる間も）：`restart`、`update`（update と rollback）、`call`、`reboot`。無ければ断る物は無い。知らない名前は無視 |
 
 任意の header 項目 `origin` を足しても、event の body は変わりません。
 
@@ -363,7 +365,7 @@ kind ごとの body：
 
 | kind | body | server |
 |---|---|---|
-| `heartbeat` | JSON の object `{app, venue}`：`app` は app の `tc_get_health` の返事をそのまま（未知のキーも含め、`threadCpuSeconds` だけ除く）。`venue` は venue の項目：`cpuPercent` と `cpuThreadMaxPercent`（続く2回の返事から計算した CPU %。`cpuSeconds` を返す app だけ）、`machine {memTotalBytes, memAvailBytes}`（byte）、`caps {control, update, reboot, screenshots, mcp}`、`git`、`custom`（`tc_get_status` の返事、空でない時）。`venue.custom` は app 自身の status の返事をそのまま運び、`venue` のそれ以外の key はすべて supervisor が書く。app がまだ答えていない時や答えない間、それと返事が JSON の object でない時（答えたとみなし、問題は venue の log にだけ出す）は `app` が無く、`venue` に `pid`、一度答えた後の miss では `responding: false` と `silentSec` も入る。`machine`、`caps`、`git` はいつもどおり `venue` に入る。venue は `venue.responding`（無ければ true）と `venue.caps.screenshots` から header の項目を作る | `heartbeat-<日>.jsonl` に1行足し、一番新しい物を app の health にします。`responding` と `screenshots` は **header** から読み、body からは読みません |
+| `heartbeat` | JSON の object `{app, venue}`：`app` は app の `tc_get_health` の返事をそのまま（未知のキーも含め、`threadCpuSeconds` だけ除く）。`venue` は venue の項目：`cpuPercent` と `cpuThreadMaxPercent`（続く2回の返事から計算した CPU %。`cpuSeconds` を返す app だけ）、`machine {memTotalBytes, memAvailBytes}`（byte）、`caps {control, update, reboot, call, restart, screenshots, mcp}`（`call` と `restart` の false = この venue が断る。無ければ true）、`git`、`custom`（`tc_get_status` の返事、空でない時）。`venue.custom` は app 自身の status の返事をそのまま運び、`venue` のそれ以外の key はすべて supervisor が書く。app がまだ答えていない時や答えない間、それと返事が JSON の object でない時（答えたとみなし、問題は venue の log にだけ出す）は `app` が無く、`venue` に `pid`、一度答えた後の miss では `responding: false` と `silentSec` も入る。`machine`、`caps`、`git` はいつもどおり `venue` に入る。venue は `venue.responding`（無ければ true）と `venue.caps.screenshots` から、`refuses` は自分の起動の option と autostart の entry から、header の項目を作る | `heartbeat-<日>.jsonl` に1行足し、一番新しい物を app の health にします。`responding`、`screenshots`、`refuses` は **header** から読み、body からは読みません |
 | `event` | JSON `{"text": "<文>"}` | `alert-<日>.jsonl` に1行足します。`note` は一覧に載せますが、通知も badge の加算もしません（他の種類は遅れて来た event の扱いあり）。上限を超えた `alert` / `note` は行も通知も作らずに済みにします（上限を参照）。`text` が空、または event の種類が不正なら断ります |
 | `thumb` | JPEG、1 byte〜4 MiB | `thumbs/<stamp>.jpg` に書きます。一番新しい物と byte まで同じで、それより新しい frame は、新しい file を作らずに確認します |
 | `image` | JPEG、1 byte〜4 MiB | `images/<name>/<stamp>.jpg` に書きます。名前は app ごとに32まで（同じ request の新しい名前も数える。serve は名前ごとに一番新しい JPEG を memory に持つので、app ごとに最大 32 × 4 MiB） |
@@ -503,12 +505,12 @@ venue は自分で止めます。
 
 | action | 他の項目 | venue がする事 |
 |---|---|---|
-| `restart` | — | app を再起動。60秒に1回まで |
+| `restart` | — | app を再起動。60秒に1回まで（`--deny-restart` なら断る） |
 | `reboot` | `by`（string：頼んだ人。venue は120文字で切る） | app を止めてマシンを reboot、またはできない理由で断る。監視の loop が答える |
 | `update` | — | update の pipeline を動かす（`--deny-update` や実行中は断る） |
-| `rollback` | — | `<binary>.prev` に戻す |
+| `rollback` | — | `<binary>.prev` に戻す（`--deny-update` なら断る） |
 | `list_tools` | — | app に MCP の `tools/list` |
-| `call` | `tool`（string）、`args`（object）、`reply`（bool、無くてもよい） | app の MCP tool を呼ぶ。`reply: false` = live の入力：結果無し、venue で3秒より古ければ捨てる、server で5秒で期限切れ、64件まで、`tc_mouse_move` はまとめる |
+| `call` | `tool`（string）、`args`（object）、`reply`（bool、無くてもよい） | app の MCP tool を呼ぶ（`--deny-call` なら live の入力も断る）。`reply: false` = live の入力：結果無し、venue で3秒より古ければ捨てる、server で5秒で期限切れ、64件まで、`tc_mouse_move` はまとめる |
 
 渡し方：run に渡した command は、ack か答えが来るまでその run への返事に毎回
 入れ直します。別の run には渡しません。新しい run が来たら、server が呼び出し
@@ -619,7 +621,7 @@ post です（frame は送り直さず、次の frame が続く）。
 event log に1回だけこう書きます：
 
 ```
-[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.15.0, protocol 0.15). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
+[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.16.0, protocol 0.16). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
 ```
 
 （不一致なら status の後ろは server の `message`。返事が整数の `0` を言う、範囲を

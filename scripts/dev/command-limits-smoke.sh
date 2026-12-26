@@ -33,6 +33,12 @@
 #      operator's dashboard session in scope), never to a viewer, a share
 #      link, an operator out of scope nor in an MCP reply; over 16 KB only
 #      their size (argsBytes). MCP replies say Cache-Control: no-store.
+#   5. Venue refusals: --deny-call keeps monitoring, thumbnails, live pictures
+#      and tool lists; --deny-restart still lets the supervisor recover a dead
+#      child; --monitor-only refuses every remote mutation, including through
+#      config. MCP refusals take at most 3 s without queueing approvals. Pending
+#      approvals are denied when the venue starts refusing; removing the options
+#      restores commands after the first heartbeat. Adds about 1–2 minutes.
 #
 # The machine is never rebooted: the venue's reboot command is replaced
 # through ANCHORBOLT_REBOOT_CMD (a test hook). Autostart is "set up" by
@@ -43,7 +49,7 @@
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
 # free ports (SMOKE_PORT=<n> picks serve's, SMOKE_MCP_PORT=<n> the app's). Needs
-# python3, curl, jq. Takes about one minute.
+# python3, curl, jq. Takes about 2–3 minutes.
 # Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
@@ -108,6 +114,7 @@ app_pid() { cat "$T/app.pid" 2>/dev/null; }
 
 cleanup() {
     ab_cleanup_children || return 1
+    rm -f "$T/app/anchorbolt.json"
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
 
@@ -142,7 +149,7 @@ chmod +x "$T/reboot-ok" "$T/reboot-fail"
 
 autostart_on() {
     mkdir -p "$XDG_CONFIG_HOME/autostart"
-    printf '[Desktop Entry]\nType=Application\nX-AnchorBolt-App=%s\n' "$T/app/smokeapp" \
+    printf '[Desktop Entry]\nType=Application\nX-AnchorBolt-App=%s\n' "${VENUE_APP:-$T/app/smokeapp}" \
         > "$XDG_CONFIG_HOME/autostart/anchorbolt-smokeapp-test.desktop"
 }
 autostart_off() { rm -f "$XDG_CONFIG_HOME/autostart/anchorbolt-smokeapp-test.desktop"; }
@@ -164,9 +171,14 @@ stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; ab_wait_or_fail "$SERVE_PID"
 start_venue() {  # $1 = reboot hook, rest = extra args; the app is $VENUE_APP
     local hook=$1; shift
     rm -f "$T/app.pid"
-    ANCHORBOLT_REBOOT_CMD=$hook "$BIN" start -p "${VENUE_APP:-$T/app/smokeapp}" --no-screenshots \
-        --watchdog-timeout 3 --port "$MCP_PORT" --log-dir "$VLOG" \
-        --server "$URL" --token "$TOKEN" "$@" >> "$T/start.log" 2>&1 &
+    # Existing sections keep images off; section 5 opts in explicitly.
+    [ "${VENUE_SCREENSHOTS:-0}" = 1 ] || set -- --no-screenshots "$@"
+    (
+        if [ -n "${VENUE_START_DIR:-}" ]; then cd "$VENUE_START_DIR" || exit 1; fi
+        ANCHORBOLT_REBOOT_CMD=$hook exec "$BIN" start -p "${VENUE_APP:-$T/app/smokeapp}" \
+            --watchdog-timeout 3 --port "$MCP_PORT" --log-dir "$VLOG" \
+            --server "$URL" --token "$TOKEN" "$@"
+    ) >> "$T/start.log" 2>&1 &
     START_PID=$!; ab_track_pid "$START_PID"
     echo "$START_PID" > "$T/start.pid"
     wait_app >/dev/null || { echo "app never started; see $T/start.log" >&2; exit 1; }
@@ -206,7 +218,7 @@ cmd() {  # $1 = JSON body; prints the reply
     curl -s --max-time 60 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/command/smoke"
 }
 mcp_call() {  # $1 = tool, $2 = arguments JSON
-    curl -s --max-time 60 -X POST -H 'Content-Type: application/json' \
+    curl -s --max-time "${MCP_TIMEOUT:-60}" -X POST -H 'Content-Type: application/json' \
         -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" \
         "$URL/mcp"
 }
@@ -285,6 +297,9 @@ stop_venue
 stop_serve
 
 log "2. default server"
+# These venues run with --no-screenshots: the entry's config has it too, or a
+# reboot would be refused (section 5g).
+printf '%s\n' '{"noScreenshots":true}' > "$T/app/anchorbolt.json"
 start_serve
 r=$(curl -s "$URL/api/me" | jq -c .commands)
 check "/api/me lists every group by default" \
@@ -370,6 +385,7 @@ check "no reboot hook run" [ ! -e "$MARK" ]
 check "app still running" sh -c "kill -0 $(app_pid) 2>/dev/null"
 stop_venue
 stop_serve
+rm -f "$T/app/anchorbolt.json"
 
 log "3. approval retention"
 # Seeded before serve starts, removed or kept by the startup pass. Age counts
@@ -464,26 +480,45 @@ check "the removal is logged" \
 stop_serve
 
 log "4. approval content stays off the disk"
-# An app that speaks MCP: health, and tc_set, whose result is made from its
-# "echo" argument (reversed), so that text appears in the result only.
+# An app that speaks MCP: health, images and input tools for section 5, and
+# tc_set, whose result is made from its "echo" argument (reversed), so that
+# text appears in the result only. Record tool names, never their arguments.
 cat > "$T/app/mcpapp" <<'EOF'
 #!/usr/bin/env -S python3 -I
-import http.server, json, os
+import http.server, json, os, time
 open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
 import subprocess
 with open(os.environ["AB_CHILDREN"], "a") as f:
     f.write("%d %s\n" % (os.getpid(), subprocess.check_output(["ps", "-o", "lstart=", "-p", str(os.getpid())], env=dict(os.environ, LC_ALL="C")).decode().strip()))
+JPEG = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABALDA4MChAODQ4SERATGCgaGBYWGDEjJR0oOjM9PDkzODdASFxOQERXRTc4UG1RV19iZ2hnPk1x"
+    "eXBkeFxlZ2P/2wBDARESEhgVGC8aGi9jQjhCY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2P/wAAR"
+    "CAAkAEADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEG"
+    "E1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWG"
+    "h4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEB"
+    "AQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYk"
+    "NOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0"
+    "tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwCnRRRXsnkhRRRQAUUUUAFFFFABRRRQAUUU"
+    "UAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAf/2Q==")
+BOOT = time.monotonic()
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         p = req.get("params", {})
         name, args = p.get("name"), p.get("arguments", {})
+        if req.get("method") == "tools/call":
+            with open(os.environ["APP_CALLS"], "a") as f:
+                f.write(str(name) + "\n")
         if req.get("method") == "tools/list":
             res = {"tools": [{"name": n, "inputSchema": {"type": "object", "properties": {}}}
-                             for n in ("tc_get_health", "tc_set")]}
+                             for n in ("tc_get_health", "tc_set", "tc_get_screenshot", "tc_mouse_move", "tc_mouse_press")]}
         elif name == "tc_get_health":
-            res = {"content": [{"type": "text", "text": json.dumps({"pid": os.getpid(), "fps": 60, "toolLevel": "Control"})}]}
+            res = {"content": [{"type": "text", "text": json.dumps({"pid": os.getpid(), "fps": 60, "toolLevel": "Control",
+                                                                 "width": 64, "height": 36, "uptimeSec": time.monotonic() - BOOT})}]}
+        elif name == "tc_get_screenshot":
+            res = {"content": [{"type": "image", "mimeType": "image/jpeg", "data": JPEG},
+                               {"type": "text", "text": json.dumps({"width": 64, "height": 36, "dpiScale": 1})}]}
         else:
             said = "said-" + str(args.get("echo", ""))[::-1]
             res = {"content": [{"type": "text", "text": json.dumps({"said": said})}]}
@@ -496,6 +531,8 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["TRUSSC_MCP_PORT"])), H).serve_forever()
 EOF
 chmod +x "$T/app/mcpapp"
+export APP_CALLS=$T/app-calls
+: > "$APP_CALLS"
 DATA=$T/data-content
 TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 start_serve
@@ -655,6 +692,379 @@ check "approvals list says how each ended" \
            \"$SBIN\" approvals list --data '$DATA' | grep '^$IDC ' | grep -q 'expired by server restart'"
 hits=$(grep -rl -e "$M" -e "said-$(rev_of "${M}a")" "$DATA" "$T/serve.log" 2>/dev/null)
 check "still nothing of the content on disk after the restart" [ -z "$hits" ]
+stop_serve
+
+log "5. venue command refusals"
+DATA=$T/data-refusals
+VLOG=$T/venue-refusals
+VENUE_APP=$T/app/mcpapp
+VENUE_SCREENSHOTS=1
+: > "$APP_CALLS"
+TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+[ -n "$TOKEN" ] || { result FAIL "precondition: refusal token minting failed"; exit 1; }
+autostart_on
+start_serve
+
+app_state() { curl -sf --max-time 2 "$URL/api/apps" | jq -e '.[] | select(.id == "smoke")'; }
+caps_match() { app_state | jq -e ".health.venue.caps | $1" >/dev/null; }
+approvals() { curl -sf --max-time 2 "$URL/api/approvals"; }
+no_pending() { approvals | jq -e '[.[] | select(.status == "pending")] | length == 0' >/dev/null; }
+no_mutating_calls() { [ -f "$APP_CALLS" ] && ! grep -Eq '^(tc_set|tc_mouse_.*)$' "$APP_CALLS"; }
+http_refusal() {  # action, tool, option: the venue's exact direct-command reply
+    local body reply
+    body=$(jq -nc --arg a "$1" --arg t "$2" '{action:$a, tool:$t}')
+    reply=$(cmd "$body")
+    jq -e --arg flag "$3" '.ok == false and
+        .error == ("blocked by supervisor: this app was started with " + $flag)' <<<"$reply" >/dev/null
+}
+quick_refusal() {  # MCP tool, arguments; include request overhead in the 3 s bound
+    local before after started elapsed reply rc
+    before=$(approvals | jq -er 'length') || return 1
+    started=$(ab_date now ms)
+    reply=$(MCP_TIMEOUT=3 mcp_call "$1" "$2"); rc=$?
+    elapsed=$(( $(ab_date now ms) - started ))
+    after=$(approvals | jq -er 'length') || return 1
+    [ "$rc" = 0 ] && [ "$elapsed" -le 3000 ] && [ "$before" = "$after" ] &&
+        jq -e '.result.isError == true and
+            (.result.content[0].text | startswith("refused by the venue"))' <<<"$reply" >/dev/null &&
+        no_pending
+}
+heartbeat_after() {  # uptime from the current app, and its pid
+    app_state | jq -e --argjson t "$1" --argjson pid "$2" \
+        '.live and .health.app.pid == $pid and .health.app.uptimeSec > $t' >/dev/null
+}
+heartbeats_continue() {
+    local tick pid
+    tick=$(app_state | jq -er '.health.app.uptimeSec') || return 1
+    pid=$(app_pid)
+    ab_wait_until 15 heartbeat_after "$tick" "$pid"
+}
+image_ready() {  # path, output filename; require a JPEG, not an HTTP error body
+    [ "$(curl -s --max-time 3 -o "$T/$2" -w '%{http_code}' "$URL$1")" = 200 ] &&
+        python3 -I -c 'import sys; b=open(sys.argv[1], "rb").read(); sys.exit(not (b.startswith(b"\xff\xd8") and b.endswith(b"\xff\xd9")))' "$T/$2"
+}
+call_works() {
+    cmd '{"action":"call","tool":"tc_set","args":{"echo":"allowed"}}' |
+        jq -e '.ok == true and .result.said == "said-dewolla"' >/dev/null
+}
+reboot_cap_restored() {  # platform support was measured before any reboot refusal
+    if [ "$BASE_REBOOT_CAP" = false ] && [ "$(ab_os)" != linux ]; then
+        result SKIP "$1: caps.reboot true (reboot/autostart unavailable on this platform)"
+    else
+        check "$1: caps.reboot true" caps_match '.reboot == true'
+    fi
+}
+
+log "5a. --deny-call: monitoring and remote restart remain available"
+start_venue "$T/reboot-ok" --deny-call --thumb-interval 1
+BASE_REBOOT_CAP=$REBOOT_CAP
+check "deny-call caps: call/control false; restart/update/screenshots true" caps_match \
+    '.call == false and .control == false and .restart == true and .update == true and .screenshots == true'
+check "start output names --deny-call" grep -Fq \
+    'commands refused here: call (--deny-call)' "$T/start.log"
+check "deny-call: caps.reboot false until persisted in entry config" caps_match '.reboot == false'
+for tool in tc_set tc_get_health tc_get_screenshot; do
+    check "deny-call: HTTP $tool refused" http_refusal call "$tool" --deny-call
+done
+code=$(curl -s --max-time 3 -o "$T/input.json" -w '%{http_code}' -H 'Content-Type: application/json' \
+    -d '{"tool":"tc_mouse_press","args":{"x":1,"y":1,"button":0}}' "$URL/api/input/smoke")
+check "deny-call: live input accepted for delivery (202)" [ "$code" = 202 ]
+r=$(cmd '{"action":"list_tools"}')
+check "deny-call: HTTP list_tools works" jq -e \
+    '.ok == true and ([.result.tools[].name] | index("tc_set") != null and index("tc_mouse_press") != null)' <<<"$r"
+check "deny-call: a thumbnail arrives" ab_wait_until 20 image_ready /api/thumb/smoke deny-thumb.jpg
+code=$(curl -s --max-time 3 -o "$T/view.json" -w '%{http_code}' -H 'Content-Type: application/json' \
+    -d '{"v":"deny-smoke","w":64,"mode":"speed","idle":0}' "$URL/api/live/smoke/view")
+check "deny-call: live /view accepted" [ "$code" = 200 ]
+check "deny-call: a live JPEG arrives" ab_wait_until 20 image_ready '/api/live/smoke?v=deny-smoke&idle=0' deny-live.jpg
+check "deny-call: heartbeats continue" heartbeats_continue
+for tool in tc_set tc_get_health; do
+    check "deny-call: MCP $tool refused within 3 s, no approval" quick_refusal app_call \
+        "{\"app\":\"smoke\",\"tool\":\"$tool\"}"
+done
+r=$(mcp_call app_list_tools '{"app":"smoke"}')
+check "deny-call: MCP app_list_tools works" jq -e '.result.isError != true and
+    (.result.content[0].text | fromjson | [.tools[].name] | index("tc_set") != null)' <<<"$r"
+mcp_call restart_app '{"app":"smoke"}' > "$T/deny-call-restart.json" &
+QR=$!; ab_track_pid "$QR"
+IDR=$(pending_id) || { result FAIL "precondition: deny-call restart approval missing"; exit 1; }
+check "deny-call: restart_app still queues an approval" \
+    jq -e --arg id "$IDR" '.[] | select(.id == $id) | .status == "pending" and .action == "restart"' <<<"$(approvals)"
+r=$(curl -s --max-time 5 -H 'Content-Type: application/json' \
+    -d "{\"id\":\"$IDR\",\"approve\":false}" "$URL/api/approvals/decide")
+check "deny-call: restart approval denied" jq -e '.approval.status == "denied"' <<<"$r"
+ab_wait_or_fail "$QR" 30; wait "$QR"
+check "deny-call: no pending approvals" no_pending
+# Several command round trips and a later heartbeat give queued input time to
+# drain; check once more after stopping, so a delayed call cannot escape notice.
+check "deny-call: app saw no tc_set or mouse calls" no_mutating_calls
+check "deny-call: exactly one refusal log line after repeated refusals" \
+    [ "$(venue_log | grep -c "refused 'call' from the fleet server (--deny-call)$")" = 1 ]
+old=$(app_pid)
+r=$(cmd '{"action":"restart"}')
+check "deny-call: remote restart accepted" jq -e '.ok == true' <<<"$r"
+check "deny-call: remote restart changes app pid" wait_app "$old"
+stop_venue
+check "deny-call: stopped app never received mutation/input" no_mutating_calls
+
+log "5b. --deny-restart: only remote restart is refused"
+start_venue "$T/reboot-ok" --deny-restart --thumb-interval 1
+check "deny-restart caps: restart false, call true" caps_match '.restart == false and .call == true'
+check "start output names --deny-restart" grep -Fq \
+    'commands refused here: restart (--deny-restart)' "$T/start.log"
+old=$(app_pid)
+check "deny-restart: HTTP restart refused" http_refusal restart '' --deny-restart
+check "deny-restart: MCP restart refused within 3 s, no approval" quick_refusal restart_app '{"app":"smoke"}'
+check "deny-restart: app pid unchanged" [ "$(app_pid)" = "$old" ]
+check "deny-restart: call works" call_works
+# This PID belongs to the app just started and recorded in AB_CHILDREN.
+check "deny-restart: kill the smoke's own app" ab_kill_pid KILL "$old"
+check "deny-restart: supervisor recovers with a new app pid" wait_app "$old"
+stop_venue
+
+log "5c. --monitor-only: all remote mutations refused, monitoring continues"
+: > "$APP_CALLS"
+start_venue "$T/reboot-ok" --monitor-only --thumb-interval 1
+check "monitor-only: all four command caps false" caps_match \
+    '.call == false and .restart == false and .update == false and .reboot == false'
+check "start output names the refusal options" grep -Fq \
+    'commands refused here: call (--monitor-only), restart (--monitor-only), update (--monitor-only), reboot (--monitor-only)' "$T/start.log"
+old=$(app_pid)
+LOG_CURSOR=$(curl -sf --max-time 2 "$URL/api/log/smoke" | jq -er '.next') || {
+    result FAIL "precondition: could not read the server log cursor"; exit 1;
+}
+for action in call restart update rollback reboot; do
+    check "monitor-only: HTTP $action refused" http_refusal "$action" tc_set --monitor-only
+done
+check "monitor-only: no reboot marker" [ ! -e "$MARK" ]
+check "monitor-only: heartbeats continue" heartbeats_continue
+monitor_log_arrived() {
+    curl -sf --max-time 2 "$URL/api/log/smoke?after=$LOG_CURSOR" |
+        jq -e '.lines | any(.text | contains("from the fleet server (--monitor-only)"))' >/dev/null
+}
+check "monitor-only: a supervisor log written after start reaches the server" ab_wait_until 20 monitor_log_arrived
+check "monitor-only: MCP app_call refused within 3 s, no approval" quick_refusal app_call '{"app":"smoke","tool":"tc_set"}'
+for tool in restart_app reboot_machine; do
+    check "monitor-only: MCP $tool refused within 3 s, no approval" quick_refusal "$tool" '{"app":"smoke"}'
+done
+check "monitor-only: app pid unchanged" [ "$(app_pid)" = "$old" ]
+stop_venue
+check "monitor-only: app saw no mutating calls" no_mutating_calls
+
+log "5d. configuration refusals"
+printf '%s\n' '{"monitorOnly":true,"denyCall":false}' > "$T/monitor.json"
+start_venue "$T/reboot-ok" --config "$T/monitor.json" --thumb-interval 1
+check "config monitorOnly wins over denyCall:false: all four caps false" caps_match \
+    '.call == false and .restart == false and .update == false and .reboot == false'
+stop_venue
+printf '%s\n' '{"denyCall":true}' > "$T/deny-call.json"
+start_venue "$T/reboot-ok" --config "$T/deny-call.json" --thumb-interval 1
+check "config denyCall only: call false, restart/update true" caps_match \
+    '.call == false and .restart == true and .update == true'
+check "elsewhere config denyCall: caps.reboot false" caps_match '.reboot == false'
+stop_venue
+
+log "5e. pending approvals denied when the venue starts refusing"
+: > "$APP_CALLS"
+start_venue "$T/reboot-ok" --thumb-interval 1
+reboot_cap_restored "before queueing"
+check "before queueing: all commands enabled again" caps_match '.call == true and .restart == true and .update == true'
+mcp_call restart_app '{"app":"smoke"}' > "$T/waiting-restart.json" &
+QR=$!; ab_track_pid "$QR"
+mcp_call app_call '{"app":"smoke","tool":"tc_set"}' > "$T/waiting-call.json" &
+QC=$!; ab_track_pid "$QC"
+both_pending() {
+    approvals > "$T/waiting.json" && jq -e \
+        '[.[] | select(.status == "pending") | .action] | sort == ["call","restart"]' "$T/waiting.json" >/dev/null
+}
+ab_wait_until 15 both_pending || { result FAIL "precondition: both pending approvals missing"; exit 1; }
+IDR=$(jq -r '.[] | select(.status == "pending" and .action == "restart") | .id' "$T/waiting.json")
+IDC=$(jq -r '.[] | select(.status == "pending" and .action == "call") | .id' "$T/waiting.json")
+stop_venue
+start_venue "$T/reboot-ok" --monitor-only --thumb-interval 1
+both_denied() {
+    approvals | jq -e --arg r "$IDR" --arg c "$IDC" \
+        '[.[] | select(.id == $r or .id == $c)] | length == 2 and all(.status == "denied")' >/dev/null
+}
+check "both pending approvals become denied" ab_wait_until 15 both_denied
+ab_wait_or_fail "$QR" 30; wait "$QR"
+ab_wait_or_fail "$QC" 30; wait "$QC"
+denied_reply() {  # caller's file, approval id, action; ticket fallback only
+    local reply expected
+    reply=$(cat "$1")
+    if jq -e --arg id "$2" '.result.isError != true and
+        (.result.content[0].text | fromjson | .id == $id and .status == "pending")' <<<"$reply" >/dev/null 2>&1; then
+        reply=$(mcp_call get_approval "{\"id\":\"$2\"}")
+    fi
+    expected="denied by the venue (started with --deny-$3 or --monitor-only)"
+    jq -e --arg text "$expected" '.result.isError == true and .result.content[0].text == $text' <<<"$reply" >/dev/null
+}
+check "waiting restart caller (or its ticket) gets the venue denial" denied_reply "$T/waiting-restart.json" "$IDR" restart
+check "waiting call caller (or its ticket) gets the venue denial" denied_reply "$T/waiting-call.json" "$IDC" call
+check "no approvals remain pending" no_pending
+code=$(curl -s --max-time 5 -o "$T/already-denied.txt" -w '%{http_code}' -H 'Content-Type: application/json' \
+    -d "{\"id\":\"$IDC\",\"approve\":true}" "$URL/api/approvals/decide")
+check "approving a venue-denied ticket returns 409" [ "$code" = 409 ]
+check "the decision says already denied" [ "$(cat "$T/already-denied.txt")" = 'already denied' ]
+stop_venue
+check "pending tc_set never reached the app" no_mutating_calls
+
+log "5f. removing the options restores commands after the first heartbeat"
+start_venue "$T/reboot-ok" --thumb-interval 1
+check "restored caps: call/control/restart/update/screenshots true" caps_match \
+    '.call == true and .control == true and .restart == true and .update == true and .screenshots == true'
+reboot_cap_restored "options removed"
+check "restored HTTP call works" call_works
+r=$(mcp_call app_call '{"app":"smoke","tool":"tc_get_health"}')
+check "restored read-only MCP call works" jq -e --argjson pid "$(app_pid)" \
+    '.result.isError != true and (.result.content[0].text | fromjson | .pid == $pid)' <<<"$r"
+check "restored read-only call needs no approval" no_pending
+stop_venue
+log "wrong-type config is rejected before launching the app"
+ENTRY_CONFIG=$T/app/anchorbolt.json
+printf '%s\n' '{"denyCall":"yes"}' > "$ENTRY_CONFIG"
+rm -f "$T/app.pid"
+(cd "$T/app" && "$BIN" start -p "$VENUE_APP" --no-server --port "$MCP_PORT" --log-dir "$VLOG") \
+    > "$T/bad-config.log" 2>&1
+rc=$?
+check "wrong config type exits 1" [ "$rc" = 1 ]
+check "wrong config type names file and key" grep -Fq \
+    "anchorbolt start: $ENTRY_CONFIG: \"denyCall\" must be true or false (got a string)" "$T/bad-config.log"
+check "wrong config type starts no app" [ ! -e "$T/app.pid" ]
+check "wrong config type does not terminate" \
+    sh -c '! grep -Fq "terminate called" "$1"' sh "$T/bad-config.log"
+rm -f "$ENTRY_CONFIG"
+
+log "5g. autostart preserves refusal options across a reboot"
+if [ "$(ab_os)" != linux ] && [ "$REBOOT_CAP" = false ]; then
+    result SKIP "5g. reboot/autostart not supported on this platform"
+else
+    autostart_off
+    "$BIN" autostart on --desktop-file -p "$VENUE_APP" > "$T/autostart.log" 2>&1 || {
+        result FAIL "could not write desktop entry"; exit 1;
+    }
+    entry_files=("$XDG_CONFIG_HOME"/autostart/anchorbolt-*.desktop)
+    [ "${#entry_files[@]}" = 1 ] && [ -f "${entry_files[0]}" ] || {
+        result FAIL "expected one desktop entry"; exit 1;
+    }
+    ENTRY_FILE=${entry_files[0]}
+    read_entry_launch() {
+        python3 - "$ENTRY_FILE" > "$T/entry-launch" <<'PYENTRY'
+import re, shlex, sys
+values = dict(line.rstrip('\n').split('=', 1) for line in open(sys.argv[1]) if '=' in line)
+def decode(value):
+    escapes = {'s': ' ', 'n': '\n', 't': '\t', 'r': '\r', '\\': '\\'}
+    return re.sub(r'\\([sntr\\])', lambda m: escapes[m[1]], value)
+args = shlex.split(decode(values['Exec']))
+print(decode(values['Path']))
+print(args[args.index('-p') + 1].replace('%%', '%'))
+PYENTRY
+        [ "$?" = 0 ] || { result FAIL "could not read desktop launch paths"; exit 1; }
+        { IFS= read -r ENTRY_DIR; IFS= read -r ENTRY_APP; } < "$T/entry-launch"
+    }
+    start_entry_venue() {
+        read_entry_launch
+        VENUE_START_DIR=$ENTRY_DIR VENUE_APP=$ENTRY_APP start_venue "$T/reboot-ok"
+    }
+    read_entry_launch
+    ENTRY_CONFIG=$ENTRY_DIR/anchorbolt.json
+    rm -f "$ENTRY_CONFIG" "$MARK"
+    : > "$T/start.log"
+    start_venue "$T/reboot-ok" --deny-call
+    old=$(app_pid)
+    expected="blocked by supervisor: a reboot would start this app without --deny-call; write \"denyCall\": true in $ENTRY_CONFIG to allow reboots"
+    warning="the autostart entry $ENTRY_FILE starts this app without --deny-call: after a reboot it is not refused any more; write \"denyCall\": true in $ENTRY_CONFIG"
+    for attempt in 1 2; do
+        r=$(cmd '{"action":"reboot"}')
+        check "reboot losing deny-call: exact refusal" jq -e --arg text "$expected" \
+            '.ok == false and .error == $text' <<<"$r"
+    done
+    check "refused reboot: no marker" [ ! -e "$MARK" ]
+    check "refused reboot: same app pid" [ "$(app_pid)" = "$old" ]
+    reboot_refused() { app_state | jq -e '.refuses | index("reboot") != null' >/dev/null; }
+    check "api/apps reports reboot refusal" ab_wait_until 20 reboot_refused
+    check "reboot_machine refused immediately without approval" quick_refusal reboot_machine '{"app":"smoke"}'
+    check "first later heartbeat" heartbeats_continue
+    check "second later heartbeat" heartbeats_continue
+    check "third later heartbeat" heartbeats_continue
+    check "autostart warning occurs exactly once" [ "$(grep -Fc "$warning" "$T/start.log")" = 1 ]
+    check "dropped refusal uses the throttled reboot log" \
+        [ "$(venue_log | grep -Fc "refused 'reboot' from the fleet server (a reboot would start this app without --deny-call)")" = 1 ]
+    printf '%s\n' '{"denyCall":true}' > "$ENTRY_CONFIG"
+    check "persisted config restores reboot within 20 s" ab_wait_until 20 caps_match '.reboot == true'
+    printf '%s\n' '{}' > "$ENTRY_CONFIG"
+    r=$(cmd '{"action":"reboot"}')
+    check "key removed during start: immediate exact reboot refusal" jq -e --arg text "$expected" \
+        '.ok == false and .error == $text' <<<"$r"
+    check "key removed: no marker" [ ! -e "$MARK" ]
+    check "key removed: same app pid" [ "$(app_pid)" = "$old" ]
+    printf '%s\n' '{"denyCall":true}' > "$ENTRY_CONFIG"
+    r=$(cmd '{"action":"reboot"}')
+    check "persisted config permits reboot" jq -e '.ok == true' <<<"$r"
+    check "reboot marker written" [ -e "$MARK" ]
+    check "reboot stops venue" ab_wait_pid "$START_PID" 30
+    ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
+
+    : > "$T/start.log"
+    start_entry_venue
+    check "entry-style launch still refuses call" http_refusal call tc_set --deny-call
+    check "entry-style launch allows reboot" caps_match '.reboot == true'
+    check "entry-style launch sends later heartbeat" heartbeats_continue
+    check "entry-style launch has no autostart warning" \
+        sh -c '! grep -Fq "starts this app without" "$1"' sh "$T/start.log"
+    stop_venue
+    rm -f "$ENTRY_CONFIG" "$MARK"
+
+    : > "$T/start.log"
+    start_venue "$T/reboot-ok" --no-screenshots
+    check "no-screenshots: caps.reboot false" caps_match '.reboot == false'
+    check "no-screenshots warns that images would be sent" grep -Fq \
+        'starts this app without --no-screenshots: after a reboot images would be sent' "$T/start.log"
+    old=$(app_pid)
+    r=$(cmd '{"action":"reboot"}')
+    expected="blocked by supervisor: a reboot would start this app without --no-screenshots; write \"noScreenshots\": true in $ENTRY_CONFIG to allow reboots"
+    check "reboot losing no-screenshots: exact refusal" jq -e --arg text "$expected" \
+        '.ok == false and .error == $text' <<<"$r"
+    check "no-screenshots refusal: no marker, same app pid" eval '[ ! -e "$MARK" ] && [ "$(app_pid)" = "$old" ]'
+    check "no-screenshots: api/apps reports reboot refusal" ab_wait_until 20 reboot_refused
+    check "no-screenshots: reboot_machine refused immediately without approval" quick_refusal reboot_machine '{"app":"smoke"}'
+    printf '%s\n' '{"noScreenshots":true}' > "$ENTRY_CONFIG"
+    r=$(cmd '{"action":"reboot"}')
+    check "no-screenshots persisted: reboot accepted" jq -e '.ok == true' <<<"$r"
+    check "no-screenshots reboot marker written" [ -e "$MARK" ]
+    check "no-screenshots reboot stops venue" ab_wait_pid "$START_PID" 30
+    ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
+    rm -f "$MARK"
+
+    : > "$T/start.log"
+    : > "$APP_CALLS"
+    start_entry_venue
+    check "entry-style launch after no-screenshots reboot: caps.screenshots false" caps_match '.screenshots == false'
+    check "entry-style launch: heartbeats go on" heartbeats_continue
+    # The first thumbnail would be taken right after the launch.
+    stop_venue
+    check "entry-style launch: the app was asked for health, never for an image" \
+        eval 'grep -q "^tc_get_health$" "$APP_CALLS" && ! grep -q "^tc_get_screenshot$" "$APP_CALLS"'
+    rm -f "$ENTRY_CONFIG"
+
+    "$BIN" autostart off -p "$VENUE_APP" >> "$T/autostart.log" 2>&1 || {
+        result FAIL "could not remove desktop entry"; exit 1;
+    }
+    : > "$T/start.log"
+    start_venue "$T/reboot-ok" --deny-call
+    check "no entry: no warning yet" \
+        sh -c '! grep -Fq "starts this app without" "$1"' sh "$T/start.log"
+    "$BIN" autostart on --desktop-file -p "$VENUE_APP" >> "$T/autostart.log" 2>&1 || {
+        result FAIL "could not write desktop entry during start"; exit 1;
+    }
+    check "entry added during start warns within 20 s" ab_wait_until 20 grep -Fq "$warning" "$T/start.log"
+    check "entry added during start sets reboot refusal" ab_wait_until 20 reboot_refused
+    stop_venue
+    "$BIN" autostart off -p "$VENUE_APP" >> "$T/autostart.log" 2>&1 || {
+        result FAIL "could not remove desktop entry"; exit 1;
+    }
+    rm -f "$ENTRY_CONFIG"
+fi
 stop_serve
 
 echo

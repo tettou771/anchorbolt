@@ -401,8 +401,8 @@ bandwidth.
 > `serve --live-idle-minutes <n>` (1–60, default 5) sets the idle stop.
 
 Remote control needs the operator role (server side) and an app that opted in
-with `mcp::setToolLevel(mcp::ToolLevel::Control)` — that's the whole gate, no venue-side
-flag. The control toggle only appears when the app exposes input tools.
+with `mcp::setToolLevel(mcp::ToolLevel::Control)`; no venue-side flag is needed
+(`--deny-call` refuses it, below). The control toggle only appears when the app exposes input tools.
 Monitoring alone needs only the HTTP route.
 
 > Remote update is allowed for operators by default — the detail view's
@@ -426,6 +426,27 @@ Monitoring alone needs only the HTTP route.
 > (the app's own tools, including the tool console and remote control) and
 > `reboot`; the default is all of them. The dashboard hides the rest, and
 > anything else is refused by the server before it reaches a venue.
+>
+> **What the venue refuses.** The venue machine can refuse commands itself,
+> whatever the server sends. Add the option to `anchorbolt start`, or the key to
+> `anchorbolt.json`:
+>
+> | option | config | refuses |
+> |---|---|---|
+> | `--deny-call` | `"denyCall": true` | every call of the app's tools: tool console, Screenshot button, mouse and keys of the live view, AI `app_call` |
+> | `--deny-restart` | `"denyRestart": true` | the remote Restart (its own restarts after a crash or a hang go on) |
+> | `--deny-update` | `"denyUpdate": true` | Update and Roll back |
+> | `--deny-reboot` | `"denyReboot": true` | Reboot machine |
+> | `--monitor-only` | `"monitorOnly": true` | all four |
+>
+> A venue started by autostart takes these settings, and `--no-screenshots`, only
+> from `anchorbolt.json` in the folder given to `autostart on -p` (for a binary: the
+> folder it is in), so write them there. While autostart is on and a setting in
+> effect is missing there, `start` logs a warning and refuses a remote reboot.
+>
+> Health, logs, graphs, thumbnails and the live picture keep working (images are
+> `--no-screenshots`, step 2). The dashboard shows no button for what the venue
+> refuses, and `start` logs what it refuses and which option or key sets it.
 >
 > Tool console calls and their results pass through the server in plaintext
 > and are not written to its disk (see "Where tool calls go" in section 9).
