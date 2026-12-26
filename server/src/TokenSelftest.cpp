@@ -576,6 +576,21 @@ int cmdSelftest(const vector<string>& args) {
                       error.str().find("the app registry cannot be read") != string::npos &&
                       error.str().find("the operator registry cannot be read") != string::npos);
             }
+            {
+                TempDir dir(true);
+                string d = dir.data();
+                check("register agent and operator for AI client list", !mintAgent(d, "app").empty() &&
+                      !mintOperator(d, "alice", "admin", {}).empty());
+                fs::create_directories(dir.path / "state");
+                { ofstream out(dir.path / "state" / "oauth.json"); out << "not json"; }
+                int rc = command({"list", "--data", d});
+                check("token list refuses an unreadable AI client registry", rc == 1 && output.str().empty() &&
+                      error.str().find("the registry of AI clients cannot be read") != string::npos);
+                fs::remove(dir.path / "state" / "oauth.json");
+                rc = command({"list", "--data", d});
+                check("token list accepts a missing AI client registry", rc == 0 && error.str().empty() &&
+                      output.str().find("  alice  admin") != string::npos);
+            }
             TempDir dir(true);
             string d = dir.data();
             int rc = command({"list", "--data", d});
