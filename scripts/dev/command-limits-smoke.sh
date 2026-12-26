@@ -39,10 +39,12 @@
 #      config. MCP refusals take at most 3 s without queueing approvals. Pending
 #      approvals are denied when the venue starts refusing; removing the options
 #      restores commands after the first heartbeat. Adds about 1–2 minutes.
+#   6. Refusal records, lost settings, other live apps, edited entries,
+#      updates that change config, and accepted reboots that do not stop start.
 #
 # The machine is never rebooted: the venue's reboot command is replaced
 # through ANCHORBOLT_REBOOT_CMD (a test hook). Autostart is "set up" by
-# writing an entry into a temp XDG_CONFIG_HOME, which is all the venue checks;
+# running autostart on --desktop-file with a temp XDG_CONFIG_HOME;
 # nothing is registered with systemd.
 #
 #   scripts/dev/command-limits-smoke.sh <path to anchorbolt binary>
@@ -73,7 +75,7 @@ for t in python3 curl jq; do
 done
 
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
-pick_port PORT MCP_PORT
+pick_port PORT MCP_PORT OTHER_MCP_PORT
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-cmdsmoke.XXXXXX") || exit 2
 T=$(cd "$T" && pwd -P) || exit 2
@@ -136,9 +138,12 @@ export APP_PIDFILE=$T/app.pid
 # Reboot hooks. "ok": leave the marker, then stop the venue like a system
 # shutdown does (SIGTERM). "fail": refuse like a user without permission.
 cat > "$T/reboot-ok" <<EOF
-#!/bin/sh
+#!/usr/bin/env bash
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+pid=\$(cat "$T/start.pid")
+ab_kill_pid 0 "\$pid" || exit 1
 touch "$MARK"
-kill -TERM \$(cat "$T/start.pid")
+ab_kill_pid TERM "\$pid"
 EOF
 cat > "$T/reboot-fail" <<'EOF'
 #!/bin/sh
@@ -148,11 +153,11 @@ EOF
 chmod +x "$T/reboot-ok" "$T/reboot-fail"
 
 autostart_on() {
-    mkdir -p "$XDG_CONFIG_HOME/autostart"
-    printf '[Desktop Entry]\nType=Application\nX-AnchorBolt-App=%s\n' "${VENUE_APP:-$T/app/smokeapp}" \
-        > "$XDG_CONFIG_HOME/autostart/anchorbolt-smokeapp-test.desktop"
+    [ "$(ab_os)" = linux ] || return 0
+    rm -f "$XDG_CONFIG_HOME"/autostart/anchorbolt-*.desktop
+    "$BIN" autostart on --desktop-file -p "${VENUE_APP:-$T/app/smokeapp}" >> "$T/autostart.log" 2>&1
 }
-autostart_off() { rm -f "$XDG_CONFIG_HOME/autostart/anchorbolt-smokeapp-test.desktop"; }
+autostart_off() { rm -f "$XDG_CONFIG_HOME"/autostart/anchorbolt-*.desktop; }
 
 start_serve() {  # extra args
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
@@ -1065,6 +1070,198 @@ PYENTRY
     }
     rm -f "$ENTRY_CONFIG"
 fi
+stop_serve
+
+log "6. refusal records and other live apps"
+DATA=$T/data-refusal-records
+VLOG=$T/venue-records
+TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+[ -n "$TOKEN" ] || { result FAIL "record token minting failed"; exit 1; }
+TOKEN_B=$("$SBIN" token agent new smoke-b --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+[ -n "$TOKEN_B" ] || { result FAIL "second app token minting failed"; exit 1; }
+VENUE_APP=$T/app/mcpapp
+VENUE_START_DIR=$T/app
+ENTRY_CONFIG=$T/app/anchorbolt.json
+rm -f "$ENTRY_CONFIG"
+autostart_on
+start_serve
+LOSS='this start refuses less than the last one: call is not refused any more (was set by --deny-call)'
+loss_notes() {
+    curl -sf --max-time 2 "$URL/api/alert/smoke" |
+        jq --arg text "$LOSS" '[.alerts[] | select(.event == "note" and (.text | startswith($text)))] | length'
+}
+notes_equal() { [ "$(loss_notes)" = "$1" ]; }
+start_venue "$T/reboot-ok" --deny-call
+stop_venue
+BASE_NOTES=$(loss_notes)
+: > "$T/start.log"
+start_venue "$T/reboot-ok"
+check "6a. losing call is said once" [ "$(grep -Fc "$LOSS" "$T/start.log")" = 1 ]
+check "6a. one note reaches the server" ab_wait_until 20 notes_equal "$((BASE_NOTES + 1))"
+stop_venue
+: > "$T/start.log"
+start_venue "$T/reboot-ok"
+check "6a. third start says no loss" [ "$(grep -Fc "$LOSS" "$T/start.log")" = 0 ]
+stop_venue
+: > "$T/start.log"
+start_venue "$T/reboot-ok" --deny-call
+check "6a. stronger start says no loss" [ "$(grep -Fc "$LOSS" "$T/start.log")" = 0 ]
+check "6a. still only one note" notes_equal "$((BASE_NOTES + 1))"
+
+old=$(app_pid)
+check "6b. kill the recorded start" ab_kill_pid KILL "$START_PID"
+ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
+# A child can outlive SIGKILL of its parent; only the recorded child is stopped.
+ab_kill_pid TERM "$old" 2>/dev/null || true
+ab_wait_or_fail "$old" 20
+: > "$T/start.log"
+start_venue "$T/reboot-ok"
+check "6b. loss after SIGKILL is said once" [ "$(grep -Fc "$LOSS" "$T/start.log")" = 1 ]
+check "6b. loss after SIGKILL is a note" ab_wait_until 20 notes_equal "$((BASE_NOTES + 2))"
+stop_venue
+
+if [ "$(ab_os)" != linux ] && [ "$REBOOT_CAP" = false ]; then
+    result SKIP "6c/d/f/g. reboot/autostart not supported on this platform"
+else
+    mkdir -p "$T/app-b"
+    cp "$VENUE_APP" "$T/app-b/mcpapp"
+    "$BIN" autostart on --desktop-file -p "$T/app-b/mcpapp" >> "$T/autostart.log" 2>&1 || exit 1
+    cat > "$T/reboot-b" <<HOOK
+#!/usr/bin/env bash
+source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+pid=\$(cat "$T/start-b.pid")
+ab_kill_pid 0 "\$pid" || exit 1
+touch "$T/reboot-b-marker"
+ab_kill_pid TERM "\$pid"
+HOOK
+    chmod +x "$T/reboot-b"
+    b_state() { curl -sf --max-time 2 "$URL/api/apps" | jq -e '.[] | select(.id == "smoke-b")'; }
+    b_ready() {
+        [ -s "$T/b-app.pid" ] || return 1
+        b_state | jq -e --argjson pid "$(cat "$T/b-app.pid")" \
+            '.live == true and .health.app.pid == $pid' >/dev/null
+    }
+    b_caps() { b_state | jq -e ".health.venue.caps.reboot == $1" >/dev/null; }
+    b_cmd() { curl -s --max-time 60 -H 'Content-Type: application/json' -d '{"action":"reboot"}' "$URL/api/command/smoke-b"; }
+    start_b() {
+        rm -f "$T/b-app.pid" "$T/reboot-b-marker"
+        (cd "$T/app-b" && APP_PIDFILE=$T/b-app.pid APP_CALLS=$T/b-calls \
+            ANCHORBOLT_REBOOT_CMD=$T/reboot-b exec "$BIN" start -p "$T/app-b/mcpapp" \
+            --server "$URL" --token "$TOKEN_B" --port "$OTHER_MCP_PORT" --watchdog-timeout 3 \
+            --log-dir "$T/b-logs") >> "$T/start-b.log" 2>&1 &
+        B_PID=$!; ab_track_pid "$B_PID"
+        echo "$B_PID" > "$T/start-b.pid"
+        ab_wait_until 30 b_ready || { result FAIL "second app did not connect"; exit 1; }
+    }
+    finish_b() { ab_wait_or_fail "$B_PID" 30; wait "$B_PID" 2>/dev/null; }
+    start_venue "$T/reboot-ok" --deny-call
+    start_b
+    r=$(b_cmd)
+    expected="blocked by supervisor: a reboot would start $VENUE_APP without --deny-call; write \"denyCall\": true in $ENTRY_CONFIG to allow reboots"
+    check "6c. B refuses reboot naming A and its config" jq -e --arg text "$expected" '.ok == false and .error == $text' <<<"$r"
+    check "6c. no marker" [ ! -e "$T/reboot-b-marker" ]
+    check "6c. B caps.reboot false within 20 s" ab_wait_until 20 b_caps false
+    printf '%s\n' '{"denyCall":true}' > "$ENTRY_CONFIG"
+    r=$(b_cmd)
+    check "6c. A key permits B reboot" jq -e '.ok == true' <<<"$r"
+    check "6c. B marker written" [ -e "$T/reboot-b-marker" ]
+    finish_b
+    check "6c. reboot hook left A running" kill -0 "$START_PID"
+    rm -f "$ENTRY_CONFIG"
+    start_b
+    check "6c. removed key blocks B again" ab_wait_until 20 b_caps false
+    stop_venue
+    r=$(b_cmd)
+    check "6c. stopped A no longer blocks B" jq -e '.ok == true' <<<"$r"
+    check "6c. stopped A permits marker" [ -e "$T/reboot-b-marker" ]
+    finish_b
+
+    printf '%s\n' '{"noScreenshots":true}' > "$ENTRY_CONFIG"
+    start_venue "$T/reboot-ok" --deny-call
+    "$BIN" autostart on --desktop-file -p "$VENUE_APP" > "$T/record-plan.log" 2>&1
+    check "6g. plan prints config refusal keys" grep -Fq 'refusal settings in it now: noScreenshots' "$T/record-plan.log"
+    check "6g. plan prints running missing refusal" grep -Fq \
+        'the start running now refuses call (--deny-call), which that file lacks' "$T/record-plan.log"
+    stop_venue
+
+    printf '%s\n' '{"denyCall":true}' > "$ENTRY_CONFIG"
+    ENTRY_FILE=$(grep -Fl "X-AnchorBolt-App=$VENUE_APP" "$XDG_CONFIG_HOME"/autostart/anchorbolt-*.desktop)
+    sed '/^Exec=/s/$/ --config x.json/' "$ENTRY_FILE" > "$T/changed-entry"
+    cp "$T/changed-entry" "$ENTRY_FILE"
+    : > "$T/start.log"
+    rm -f "$MARK"
+    start_venue "$T/reboot-ok"
+    check "6d. hand-edited entry warns" grep -Fq 'was changed by hand (the command line differs)' "$T/start.log"
+    r=$(cmd '{"action":"reboot"}')
+    check "6d. hand-edited entry blocks reboot" jq -e \
+        '.ok == false and (.error | contains("was changed by hand (the command line differs)"))' <<<"$r"
+    check "6d. edited entry runs no marker" [ ! -e "$MARK" ]
+    "$BIN" autostart on --desktop-file -p "$VENUE_APP" >> "$T/autostart.log" 2>&1
+    r=$(cmd '{"action":"reboot"}')
+    check "6d. rewriting entry permits reboot" jq -e '.ok == true' <<<"$r"
+    check "6d. repaired entry runs marker" [ -e "$MARK" ]
+    ab_wait_or_fail "$START_PID" 30; wait "$START_PID" 2>/dev/null; START_PID=
+
+    # With a refusal in effect; without one, updates are taken again (below).
+    printf '%s\n' '{"noScreenshots":true}' > "$ENTRY_CONFIG"
+    cat > "$T/reboot-delayed" <<HOOK
+#!/bin/sh
+if [ -e "$T/reboot-delayed-fails" ]; then exit 1; fi
+exit 0
+HOOK
+    chmod +x "$T/reboot-delayed"
+    : > "$T/start.log"
+    ANCHORBOLT_TEST_REBOOT_WAIT_SEC=2 start_venue "$T/reboot-delayed"
+    old=$(app_pid)
+    r=$(cmd '{"action":"reboot"}')
+    check "6f. inert reboot command accepted" jq -e '.ok == true' <<<"$r"
+    check "6f. app comes back after shortened wait" wait_app "$old"
+    accepted='a reboot was accepted and may still happen; restart anchorbolt start to allow updates'
+    for action in update rollback; do
+        r=$(cmd "{\"action\":\"$action\"}")
+        check "6f. $action stays refused" jq -e --arg text "$accepted" '.ok == false and .error == $text' <<<"$r"
+    done
+    touch "$T/reboot-delayed-fails"
+    r=$(cmd '{"action":"reboot"}')
+    check "6f. later reboot fails outright" jq -e '.ok == false and (.error | contains("failed"))' <<<"$r"
+    r=$(cmd '{"action":"update"}')
+    check "6f. failure does not clear accepted reboot" jq -e --arg text "$accepted" '.ok == false and .error == $text' <<<"$r"
+    stop_venue
+    rm -f "$ENTRY_CONFIG" "$T/reboot-delayed-fails"
+    ANCHORBOLT_TEST_REBOOT_WAIT_SEC=2 start_venue "$T/reboot-delayed"
+    old=$(app_pid)
+    r=$(cmd '{"action":"reboot"}')
+    check "6f. no refusal: app comes back after the reboot command" wait_app "$old"
+    r=$(cmd '{"action":"rollback"}')
+    check "6f. no refusal: rollback is taken again" jq -e '.error == "no previous binary kept (no update has run here)"' <<<"$r"
+    stop_venue
+fi
+
+log "6e. an update drops a config key and ends start"
+mkdir -p "$T/update-project/bin"
+cp "$T/app/mcpapp" "$T/update-project/bin/mcpapp"
+cat > "$T/update-project/drop-key" <<'HOOK'
+#!/bin/sh
+printf '%s\n' '{}' > anchorbolt.json
+printf '#!/bin/sh\nexit 127\n' > bin/mcpapp
+chmod +x bin/mcpapp
+HOOK
+chmod +x "$T/update-project/drop-key"
+jq -n --arg step "$T/update-project/drop-key" '{denyCall:true, update:[$step]}' > "$T/update-project/anchorbolt.json"
+VENUE_APP=$T/update-project/bin/mcpapp
+VENUE_START_DIR=$T/update-project
+: > "$T/start.log"
+start_venue "$T/reboot-ok"
+r=$(cmd '{"action":"update"}')
+check "6e. update starts" jq -e '.ok == true' <<<"$r"
+check "6e. exit 127 ends start" ab_wait_pid "$START_PID" 40
+ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
+cp "$T/app/mcpapp" "$VENUE_APP"
+: > "$T/start.log"
+start_venue "$T/reboot-ok"
+check "6e. new start reports the lost config refusal" grep -Fq \
+    'call is not refused any more (was set by config "denyCall": true)' "$T/start.log"
+stop_venue
 stop_serve
 
 echo
