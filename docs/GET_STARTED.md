@@ -584,6 +584,8 @@ can change the service's code, and that includes the service user and your
 login user. To update, run the same `install` line with
 the new build, then `sudo systemctl restart anchorbolt`.
 
+> **Security:** if you ran `anchorbolt-server` older than 0.13.0 built with GCC on an AMD "Zen 5" CPU, read [GHSA-882q-cv7c-4xmw](https://github.com/tettou771/anchorbolt/security/advisories/GHSA-882q-cv7c-4xmw) and regenerate your tokens.
+
 **The unit.** Save as `/etc/systemd/system/anchorbolt.service`:
 
 ```ini
