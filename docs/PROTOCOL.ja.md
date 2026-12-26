@@ -75,14 +75,29 @@ venue はこれらの path の 404 を、そのままその意味に読みます
 - **項目の型。** 受け手は、表の型と違う JSON の型が入った項目（bool の所に
   文字列、整数の所に小数など）を、無いものとして扱います：表に書いた「無い時」の
   扱いになり、request や返事のほかの所は変わりません。
-- **body の大きさ。** 1 request 16 MiB（16,777,216 byte）まで。超えると `413
-  too_large`。
+- **body の大きさ。** 上限は endpoint ごとに違います。超えると `413 too_large`
+  で、`Content-Length` で超えると分かる時は body を読む前に返します：
+
+  | endpoint | body の上限 |
+  |---|---|
+  | `/api/v/pair`、`/api/v/whoami` | 16 KiB（16,384 byte） |
+  | `/api/v/<app>/log` | 2 MiB（2,097,152 byte） |
+  | `/api/v/<app>/live` | 10 MiB（10,485,760 byte） |
+  | `/api/v/<app>/records`、`/api/v/<app>/control` | 16 MiB（16,777,216 byte） |
+
+- **body の送り方と時間。** pair と whoami は `Content-Length` 付きの body だけを
+  受け取り（chunked は `411 bad_request`）、body は10秒以内に届く必要があります
+  （`408 bad_request`）。app ごとの endpoint は chunked の body も受け取り、この
+  時間の上限はありません。server が最後まで読めなかった body は
+  `400 bad_request` です。
 - **接続。** server が接続を残す（keep-alive 1秒）のは `/api/v/<app>/live` と、
   速い段階の control の poll だけです。それ以外の返事は `Connection: close`。
 
 app ごとの endpoint での確かめる順：app id（`400 bad_request`）、token
-（`401 unauthorized`）、Content-Type（`415`）、body の形（`400 bad_request`）、
-version（`400 version_mismatch`）、その後で endpoint ごとの項目。
+（`401 unauthorized`、app の registry が読めない時は `500 server_error`）、
+Content-Type（`415`）、body の大きさ（`413`）、body の形（`400 bad_request`）、
+version（`400 version_mismatch`）、その後で endpoint ごとの項目。最初の3つは
+body を読む前に答えます。
 
 ## 枠（framing）
 
@@ -134,15 +149,21 @@ venue の endpoint の error の返事は、どれもこの形です：
 |---|---|---|
 | `version_mismatch` | 400 | `proto` が 0 でない、`version` が server と違う（どちらかが無い時も） |
 | `unauthorized` | 401 | token が無い、違う、別の app の物。pair：無効か期限切れの code |
-| `bad_request` | 400 | 不正な app id、JSON の object でない body、壊れた枠、要る項目（`spool`、`sentAt`、`run`）が無い |
+| `bad_request` | 400 | 不正な app id、JSON の object でない body、壊れた枠、要る項目（`spool`、`sentAt`、`run`）が無い、最後まで読めなかった body |
+| `bad_request` | 408 | pair、whoami：body が10秒以内に届かなかった |
+| `bad_request` | 411 | pair、whoami：chunked の body（`Content-Length` 無し） |
 | `unsupported_media_type` | 415 | Content-Type が違う |
-| `too_large` | 413 | 16 MiB を超える body（httplib 自身の 413 もこの形）、1 request に 500 を超える record、4 MiB を超える live の frame か crop |
+| `too_large` | 413 | endpoint の上限を超える body（[どの request にも共通](#どの-request-にも共通)を参照）、1 request に 500 を超える record、4 MiB を超える live の frame か crop |
 | `storage_full` | 507 | server が書けなかった（disk が一杯、権限）。失敗した物は確認しません |
 | `unknown_log_source` | 400 | `src` が `app` でも `sup` でもない log の batch |
 | `log_moved` | 409 | server の位置の続きでない log の batch。`pos` が server の位置 |
 | `rate_limited` | 429 | pair：10分に10回 code を間違えると、その間は code の引き換えを全部止めます |
 | `not_found` | 404 | `/api/v/` の下の、無い path |
-| `server_error` | 500 | それ以外の server の失敗（token を作れなかった等） |
+| `server_error` | 500 | app の registry が読めず token を確かめられない（server が前に読んだ registry にある token は使えます）。pair：code の registry が使用中か、読み書きできない。それ以外の server の失敗（token を作れなかった等） |
+
+5xx は server の側の問題で、token や data が悪いという意味ではありません。venue は
+手元の物を残して後でもう一度試します（[下](#返事ごとに-venue-がする事)）。pair と
+whoami は venue が自分では試し直しません。起動し直すか、code をもう一度入れます。
 
 venue は version の不一致を **`error == "version_mismatch"` だけ**で判断します。
 status や message からは推測しません。
@@ -216,8 +237,8 @@ request（JSON）：
 
 error：`version_mismatch`（code は使われない）、`unauthorized`（無効、期限切れ、
 pairing 用でない code。制限の回数に数えます）、`rate_limited`、`bad_request`、
-`unsupported_media_type`、`server_error`。引き換えると、期限切れでも code は
-消えます。pair し直すと app の token が替わり、古い token は使えなくなります。
+`too_large`、`unsupported_media_type`、`server_error`、上の 408 と 411。
+引き換えると、期限切れでも code は消えます。pair し直すと app の token が替わり、古い token は使えなくなります。
 
 venue は id と token を保存して続けます。error なら `pairing failed (HTTP
 <status>): <理由>` を出して終わる（`start --pair`）か、もう一度聞きます（問い
@@ -238,7 +259,8 @@ request：`Authorization: Bearer <agent token>`、JSON：
 返事 `200`：`{"ok": true, "proto": 0, "app": "<id>"}`。
 
 error：`version_mismatch`（token より先に確かめる）、`unauthorized`（知らない
-token か取り消された token）、`bad_request`、`unsupported_media_type`。venue は
+token か取り消された token）、`bad_request`、`too_large`、
+`unsupported_media_type`、`server_error`（app の registry が読めない）、上の 408 と 411。venue は
 `could not resolve the app id for this token: whoami failed (HTTP <status>):
 <理由>` を出して 1 で終わります。404 の理由は「this server has no /api/v venue
 endpoints: it runs an older AnchorBolt, or --server is not a fleet server」です。
@@ -550,7 +572,10 @@ event log に1回だけこう書きます：
 
 | 何 | 値 |
 |---|---|
-| request の body | 16 MiB（`413 too_large`） |
+| request の body：pair、whoami | 16 KiB（`413 too_large`）、`Content-Length` 付き（`411`）、10秒以内（`408`） |
+| request の body：log | 2 MiB（`413 too_large`） |
+| request の body：live | 10 MiB（`413 too_large`） |
+| request の body：records、control | 16 MiB（`413 too_large`） |
 | 枠の header | 64 KiB |
 | 1 request の record | 500（`413 too_large`） |
 | 1 request の JSON の record（venue） | spool の行で 512 KiB |
