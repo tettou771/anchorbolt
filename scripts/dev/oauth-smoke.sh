@@ -1160,6 +1160,7 @@ check "j9b token operator new makes it" [ -s "$TYPO/operators.json" ]
 MOVING=$T/moving
 "$SBIN" token operator new root --role admin --data "$MOVING" >/dev/null
 mkdir "$MOVING/config"
+touch "$MOVING/config/migrating"
 hold "$MOVING/operators.lock"
 "$SBIN" token operator revoke root --data "$MOVING" > "$T/out" 2>&1 &
 CLI=$!; ab_track_pid "$CLI"

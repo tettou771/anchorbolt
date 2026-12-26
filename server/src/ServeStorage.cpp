@@ -508,7 +508,7 @@ int64_t parseStampName(const string& n) {
 // config/ last. A failed read or write leaves the originals for another try.
 // config/migrating stays until the originals are gone and the app dirs are
 // moved, so a start after a crash in between finishes that part.
-// Returns "" on success, or "cannot read <path>" / "cannot write <path>".
+// Returns "" on success, or a layout, read or write problem.
 string migrateDataDir(const fs::path& dataDir) {
     // Not a valid app id: no app's directory has this name.
     const fs::path staging = dataDir / "config~new", marker = "migrating";
@@ -519,8 +519,7 @@ string migrateDataDir(const fs::path& dataDir) {
     };
     auto finish = [&]() -> string {
         error_code ec;
-        for (auto name : {"tokens.json", "groups.json", "apps.json", "operators.json", "shares.json",
-                          "sinks.json", "sessions.json", "codes.json", "approvals.json"}) {
+        for (auto [name, copyTo] : token::kLegacyRegistries) {
             fs::remove(dataDir / name, ec);
             if (ec) return "cannot write " + (dataDir / name).string();
         }
@@ -545,10 +544,12 @@ string migrateDataDir(const fs::path& dataDir) {
         return {};
     };
     error_code ec;
-    if (newLayout(dataDir)) {
+    bool hasConfig = fs::exists(dataDir / "config", ec);
+    if (ec) return "cannot read " + (dataDir / "config").string();
+    if (hasConfig) {
         bool unfinished = fs::exists(dataDir / "config" / marker, ec);
         if (ec) return "cannot read " + (dataDir / "config" / marker).string();
-        return unfinished ? finish() : string();
+        return unfinished ? finish() : token::mixedLayoutProblem(dataDir.string());
     }
     if (!fs::exists(dataDir)) return {};   // fresh dir: created lazily in new layout
     // An operator command run in this moment writes before the move or after it.
@@ -569,18 +570,17 @@ string migrateDataDir(const fs::path& dataDir) {
         if (!out->is_object()) return "cannot read " + path.string();
     }
     vector<pair<fs::path, string>> copies;
-    for (auto [from, to] : {pair{"sessions.json", "state/sessions.json"},
-                            pair{"codes.json", "state/codes.json"},
-                            pair{"approvals.json", "state/approvals.json"},
-                            pair{"operators.json", "config~new/operators.json"},
-                            pair{"shares.json", "config~new/shares.json"},
-                            pair{"sinks.json", "config~new/notify.json"}}) {
+    for (auto [from, to] : token::kLegacyRegistries) {
+        if (!to) continue;
         fs::path path = dataDir / from;
         if (!fs::exists(path, ec) && !ec) continue;
         string data;
         if (fileutil::readSecretFile(path, 64 * 1024 * 1024, data) != fileutil::ReadResult::Ok)
             return "cannot read " + path.string();
-        copies.emplace_back(dataDir / to, std::move(data));
+        fs::path destination = to;
+        if (destination.parent_path() == "config") destination = staging / destination.filename();
+        else destination = dataDir / destination;
+        copies.emplace_back(destination, std::move(data));
     }
 
     // Merge tokens.json + groups.json + apps.json(hidden) -> config/apps.json,

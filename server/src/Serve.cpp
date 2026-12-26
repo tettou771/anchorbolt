@@ -504,8 +504,10 @@ int cmdServe(const vector<string>& args) {
         if (unreadable) problem = "cannot read " + (dataDir / "config" / "apps.json").string();
     }
     if (!problem.empty()) {
-        cerr << "anchorbolt-server serve: " << problem
-             << "; not starting" << endl;
+        size_t newline = problem.find('\n');
+        cerr << "anchorbolt-server serve: " << problem.substr(0, newline) << "; not starting";
+        if (newline != string::npos) cerr << problem.substr(newline);
+        cerr << endl;
         return 1;
     }
     if (oauth::repairIdentifiers(dataDir.string()).status != Stored::Ok) {
