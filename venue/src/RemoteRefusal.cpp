@@ -17,36 +17,200 @@ string commandRefusal(const StartOptions& opt, const string& action) {
            (opt.monitorOnly ? string("--monitor-only") : "--deny-" + group);
 }
 
-Json refusedGroups(const StartOptions& opt) {
+namespace {
+
+struct RefusalOption {
+    const char* flag;
+    const char* key;
+    bool StartOptions::*value;
+};
+const RefusalOption refusalOptions[] = {
+    {"--deny-call", "denyCall", &StartOptions::denyCall},
+    {"--deny-restart", "denyRestart", &StartOptions::denyRestart},
+    {"--deny-update", "denyUpdate", &StartOptions::denyUpdate},
+    {"--deny-reboot", "denyReboot", &StartOptions::denyReboot},
+    {"--monitor-only", "monitorOnly", &StartOptions::monitorOnly},
+    {"--no-screenshots", "noScreenshots", &StartOptions::noScreenshots}
+};
+
+bool validRefusalConfig(const Json& config) {
+    if (!config.is_object()) return false;
+    for (const auto& option : refusalOptions)
+        if (config.contains(option.key) && !config[option.key].is_boolean()) return false;
+    return true;
+}
+
+string optionFlags(const vector<MissingOption>& options) {
+    string text;
+    for (const auto& option : options) {
+        if (!text.empty()) text += ", ";
+        text += option.flag;
+    }
+    return text;
+}
+
+string optionKeys(const vector<MissingOption>& options) {
+    string text;
+    for (const auto& option : options) {
+        if (!text.empty()) text += ", ";
+        text += "\"" + option.key + "\": true";
+    }
+    return text;
+}
+
+string autostartWarning(const vector<AutostartMissing>& missing) {
+    string text;
+    for (const auto& entry : missing) {
+        vector<MissingOption> refusals;
+        bool images = false;
+        for (const auto& option : entry.options) {
+            if (option.key == "noScreenshots") images = true;
+            else refusals.push_back(option);
+        }
+        if (!text.empty()) text += "; ";
+        text += "the autostart entry " + entry.file.string() + " starts this app without " +
+                optionFlags(entry.options) + ": after a reboot ";
+        if (!refusals.empty()) text += refusals.size() == 1 ? "it is not refused any more" : "they are not refused any more";
+        if (images) text += (refusals.empty() ? string() : "; ") + "images would be sent";
+        text += "; write " + optionKeys(entry.options) + " in " + entry.config.string();
+    }
+    return text;
+}
+
+} // namespace
+
+vector<MissingOption> missingRefusalOptions(const StartOptions& opt, const Json& config) {
+    bool valid = validRefusalConfig(config);
+    auto on = [&](const char* key) { return valid && config.value(key, false); };
+    vector<MissingOption> missing;
+    bool groupMissing = false;
+    for (int i = 0; i < 4; ++i) {
+        const auto& option = refusalOptions[i];
+        if (!(opt.*(option.value) || opt.monitorOnly) || on(option.key) || on("monitorOnly")) continue;
+        groupMissing = true;
+        if (!opt.monitorOnly) missing.push_back({option.flag, option.key});
+    }
+    if (opt.monitorOnly && groupMissing) missing.push_back({"--monitor-only", "monitorOnly"});
+    if (opt.noScreenshots && !on("noScreenshots")) missing.push_back({"--no-screenshots", "noScreenshots"});
+    return missing;
+}
+
+bool autostartEntryCoversApp(const string& app, const string& runPath) {
+    error_code ec;
+    fs::path self = fs::weakly_canonical(runPath, ec);
+    if (ec) return false;
+    vector<string> tried;
+    fs::path p = resolveApp(app, tried);
+    if (p.empty()) return false;
+    fs::path resolved = fs::weakly_canonical(p, ec);
+    return !ec && resolved == self;
+}
+
+bool autostartCoversApp(const string& runPath) {
+    for (const auto& entry : autostartEntries())
+        if (autostartEntryCoversApp(entry.app, runPath)) return true;
+    return false;
+}
+
+vector<AutostartMissing> autostartMissingOptions(const StartOptions& opt) {
+    vector<AutostartMissing> missing;
+    if (opt.runPath.empty()) return missing;
+    for (const auto& entry : autostartEntries()) {
+        if (!autostartEntryCoversApp(entry.app, opt.runPath)) continue;
+        fs::path path = entry.workDir / "anchorbolt.json";
+        Json config;
+        try {
+            ifstream in(path);
+            if (in) config = jsafe::parseOrThrow(in, jsafe::kMaxNesting, true);
+        } catch (const exception&) {}
+        auto options = missingRefusalOptions(opt, config);
+        if (!options.empty()) missing.push_back({entry.file, path, std::move(options)});
+    }
+    return missing;
+}
+
+vector<AutostartMissing> cachedAutostartMissingOptions(const StartOptions& opt) {
+    auto& cache = *opt.refusalCache;
+    lock_guard<mutex> lock(cache.mutex);
+    auto now = chrono::steady_clock::now();
+    if (cache.checked == chrono::steady_clock::time_point{} || now - cache.checked >= chrono::seconds(10)) {
+        cache.missing = autostartMissingOptions(opt);
+        cache.checked = now;
+        string warning = autostartWarning(cache.missing);
+        if (!warning.empty() && warning != cache.warning) {
+            logWarning("anchorbolt") << warning;
+            eventLog(warning);
+        }
+        cache.warning = std::move(warning);
+    }
+    return cache.missing;
+}
+
+string autostartRebootRefusal(const vector<AutostartMissing>& missing) {
+    string text;
+    for (const auto& entry : missing) {
+        vector<MissingOption> options;
+        for (const auto& option : entry.options)
+            if (option.key != "noScreenshots") options.push_back(option);
+        if (options.empty()) continue;
+        if (!text.empty()) text += "; ";
+        text += "a reboot would start this app without " + optionFlags(options) +
+                "; write " + optionKeys(options) + " in " + entry.config.string() + " to allow reboots";
+    }
+    return text;
+}
+
+void warnAutostartOptions(const StartOptions& opt) {
+    if (autostartSupported()) { cachedAutostartMissingOptions(opt); return; }
+    vector<MissingOption> options;
+    for (const auto& option : refusalOptions) {
+        auto it = opt.refusalSources.find(option.key);
+        if (it != opt.refusalSources.end() && it->second.commandLine && !it->second.config)
+            options.push_back({option.flag, option.key});
+    }
+    if (options.empty()) return;
+    string message = "anchorbolt writes no autostart entry on this OS, so whatever starts it after a reboot"
+                     " has to give " + optionFlags(options) + " too, or write " + optionKeys(options) + " in " +
+                     (opt.configPath.empty() ? string("anchorbolt.json in the folder start runs in") : opt.configPath);
+    logWarning("anchorbolt") << message;
+    eventLog(message);
+}
+
+Json refusedGroups(const StartOptions& opt, bool rebootBlocked) {
+    rebootBlocked = rebootBlocked || !autostartRebootRefusal(cachedAutostartMissingOptions(opt)).empty();
     Json groups = Json::array();
     for (const char* group : {"restart", "update", "call", "reboot"})
-        if (!commandRefusal(opt, group).empty()) groups.push_back(group);
+        if (!commandRefusal(opt, group).empty() || (string(group) == "reboot" && rebootBlocked)) groups.push_back(group);
     return groups;
 }
 
 Json commandCaps(const StartOptions& opt, bool hasControlTools, bool canReboot,
-                 const string& mcpState) {
+                 const string& mcpState, bool rebootBlocked) {
+    rebootBlocked = rebootBlocked || !autostartRebootRefusal(cachedAutostartMissingOptions(opt)).empty();
     bool call = commandRefusal(opt, "call").empty();
     return {{"control", hasControlTools && call},
             {"update", commandRefusal(opt, "update").empty()},
-            {"reboot", canReboot && commandRefusal(opt, "reboot").empty()},
+            {"reboot", canReboot && !rebootBlocked && commandRefusal(opt, "reboot").empty()},
             {"screenshots", !opt.noScreenshots}, {"mcp", mcpState},
             {"call", call}, {"restart", commandRefusal(opt, "restart").empty()}};
 }
 
 string refusalNote(const StartOptions& opt) {
     string note;
-    if (opt.monitorOnly) {
-        note = "call, restart, update, reboot (--monitor-only; config \"monitorOnly\": true)";
-    } else {
-        const pair<const char*, const char*> groups[] = {
-            {"call", "denyCall"}, {"restart", "denyRestart"},
-            {"update", "denyUpdate"}, {"reboot", "denyReboot"}};
-        for (auto [group, key] : groups) {
-            if (commandRefusal(opt, group).empty()) continue;
-            if (!note.empty()) note += ", ";
-            note += string(group) + " (--deny-" + group + "; config \"" + key + "\": true)";
+    for (int i = 0; i < 4; ++i) {
+        string group = string(refusalOptions[i].flag).substr(7);
+        if (commandRefusal(opt, group).empty()) continue;
+        string sources;
+        for (int j : {i, 4}) {
+            const auto& option = refusalOptions[j];
+            auto it = opt.refusalSources.find(option.key);
+            if (it == opt.refusalSources.end()) continue;
+            auto add = [&](const string& source) { if (!sources.empty()) sources += "; "; sources += source; };
+            if (it->second.commandLine) add(option.flag);
+            if (it->second.config) add(string("config \"") + option.key + "\": true");
         }
+        if (!note.empty()) note += ", ";
+        note += group + " (" + sources + ")";
     }
     if (!note.empty()) note += "; config file: " + (opt.configPath.empty() ? string("none") : opt.configPath);
     return note;
@@ -58,8 +222,11 @@ int cmdDenySelftest(const vector<string>&) {
         ++checks;
         if (!ok) { ++fails; cerr << "FAIL " << what << endl; }
     };
-    const vector<string> groups = {"restart", "update", "call", "reboot"};
-    const vector<string> keys = {"denyRestart", "denyUpdate", "denyCall", "denyReboot"};
+    auto items = [](const vector<MissingOption>& options) {
+        Json out = Json::array();
+        for (const auto& option : options) out.push_back({option.flag, option.key});
+        return out;
+    };
     auto check = [&](const StartOptions& opt, const Json& refused, const string& label) {
         expect(label + " groups", refusedGroups(opt) == refused);
         for (const string action : {"call", "restart", "update", "rollback", "reboot", "list_tools", "unknown"}) {
@@ -69,50 +236,27 @@ int cmdDenySelftest(const vector<string>&) {
                 (opt.monitorOnly ? string("--monitor-only") : "--deny-" + group) : "";
             expect(label + " " + action, commandRefusal(opt, action) == expected);
         }
-        for (bool control : {false, true}) for (bool reboot : {false, true}) {
-            Json expected = {{"control", control}, {"update", true}, {"reboot", reboot},
+        for (bool control : {false, true}) for (bool reboot : {false, true}) for (bool dropped : {false, true}) {
+            Json expected = {{"control", control}, {"update", true}, {"reboot", reboot && !dropped},
                              {"screenshots", !opt.noScreenshots}, {"mcp", "Control"},
                              {"call", true}, {"restart", true}};
             for (auto& group : refused) expected[group.get<string>()] = false;
             if (expected["call"] == false) expected["control"] = false;
-            expect(label + " caps", commandCaps(opt, control, reboot, "Control") == expected);
+            expect(label + " caps", commandCaps(opt, control, reboot, "Control", dropped) == expected);
+            Json groups = refused;
+            if (dropped && find(groups.begin(), groups.end(), "reboot") == groups.end()) groups.push_back("reboot");
+            expect(label + " reboot groups", refusedGroups(opt, dropped) == groups);
         }
     };
     StartOptions defaults;
     expect("empty args", parseArgs({}, defaults));
     check(defaults, Json::array(), "defaults");
     expect("default note", refusalNote(defaults).empty());
-    for (size_t i = 0; i < groups.size(); ++i) {
-        StartOptions opt;
-        expect("parse " + groups[i], parseArgs({"--deny-" + groups[i]}, opt));
-        check(opt, Json::array({groups[i]}), groups[i]);
-        expect("note " + groups[i], refusalNote(opt) == groups[i] + " (--deny-" + groups[i] +
-               "; config \"" + keys[i] + "\": true); config file: none");
-    }
     StartOptions appArgs;
     expect("app args parse", parseArgs({"--", "--deny-call"}, appArgs));
     check(appArgs, Json::array(), "app args");
     expect("app args preserved", appArgs.appArgs == vector<string>{"--deny-call"});
-    const Json all = groups;
-    auto checkMonitor = [&](const StartOptions& opt, const string& label) {
-        check(opt, all, label);
-        expect(label + " expansion", opt.monitorOnly && opt.denyCall && opt.denyRestart && opt.denyUpdate && opt.denyReboot);
-        expect(label + " note", refusalNote(opt) ==
-               "call, restart, update, reboot (--monitor-only; config \"monitorOnly\": true); config file: " +
-               (opt.configPath.empty() ? string("none") : opt.configPath));
-    };
-    for (const vector<string>& args : {vector<string>{"--monitor-only"},
-                                       vector<string>{"--monitor-only", "--", "app", "--deny-call"}}) {
-        StartOptions opt;
-        expect("monitor parse", parseArgs(args, opt));
-        checkMonitor(opt, "monitor flag");
-        if (args.size() > 1) expect("monitor app args", opt.appArgs == vector<string>({"app", "--deny-call"}));
-    }
-    StartOptions images;
-    images.noScreenshots = true;
-    check(images, Json::array(), "no screenshots");
 
-    // Each invocation owns its config directory, including cleanup on failure.
     struct TempDir {
         fs::path path;
         ~TempDir() { if (!path.empty()) { error_code ec; fs::remove_all(path, ec); } }
@@ -124,36 +268,148 @@ int cmdDenySelftest(const vector<string>&) {
         }
         if (temp.path.empty()) throw runtime_error("cannot create temp directory");
         fs::path config = temp.path / "anchorbolt.json";
+        auto write = [&](const fs::path& path, const string& content) {
+            ofstream out(path);
+            out << content;
+            if (!out) throw runtime_error("cannot write fixture");
+        };
         auto load = [&](const Json& json, StartOptions& opt) {
-            { ofstream out(config); out << json.dump(); if (!out) throw runtime_error("cannot write config"); }
+            write(config, json.dump());
             return loadConfig(config, opt);
         };
-        for (size_t i = 0; i < groups.size(); ++i) {
-            StartOptions opt;
-            expect("config " + keys[i], load(Json{{keys[i], true}}, opt) && parseArgs({}, opt));
-            check(opt, Json::array({groups[i]}), "config " + keys[i]);
-            expect("config path note", refusalNote(opt) == groups[i] + " (--deny-" + groups[i] +
-                   "; config \"" + keys[i] + "\": true); config file: " + fs::absolute(config).string());
+        for (int i = 0; i < 6; ++i) {
+            const auto& option = refusalOptions[i];
+            string key = option.key, flag = option.flag;
+            for (int source = 1; source <= 3; ++source) {
+                bool fromFlag = source & 1, fromConfig = source & 2;
+                StartOptions opt;
+                if (fromConfig) expect(key + " load", load({{key, true}}, opt));
+                expect(key + " parse", parseArgs(fromFlag ? vector<string>{flag} : vector<string>{}, opt));
+                auto provenance = opt.refusalSources.at(key);
+                expect(key + " sources", provenance.commandLine == fromFlag && provenance.config == fromConfig);
+                Json groups = Json::array();
+                if (i < 4) groups.push_back(flag.substr(7));
+                else if (i == 4) groups = {"restart", "update", "call", "reboot"};
+                check(opt, groups, key);
+                string sourceText = fromFlag ? flag : "";
+                if (fromConfig) sourceText += (fromFlag ? "; " : "") + string("config \"") + key + "\": true";
+                string note;
+                for (const string group : {"call", "restart", "update", "reboot"}) {
+                    if (find(groups.begin(), groups.end(), group) == groups.end()) continue;
+                    if (!note.empty()) note += ", ";
+                    note += group + " (" + sourceText + ")";
+                }
+                if (!note.empty()) note += "; config file: " + (fromConfig ? fs::absolute(config).string() : "none");
+                expect(key + " note", refusalNote(opt) == note);
+                if (i == 4) expect("monitor expansion", opt.denyCall && opt.denyRestart && opt.denyUpdate && opt.denyReboot);
+                Json entry = fromConfig ? Json{{key, true}} : Json::object();
+                expect(key + " missing", items(missingRefusalOptions(opt, entry)) ==
+                    (fromConfig ? Json::array() : Json::array({Json::array({flag, key})})));
+            }
+            StartOptions off;
+            expect(key + " false", load({{key, false}}, off) && parseArgs({}, off) &&
+                   !off.refusalSources[key].config && !(off.*(option.value)));
+            for (const Json& wrong : {Json("yes"), Json(1), Json(), Json::array()}) {
+                StartOptions opt;
+                ostringstream errors;
+                auto* old = cerr.rdbuf(errors.rdbuf());
+                bool ok = load({{key, wrong}}, opt);
+                cerr.rdbuf(old);
+                string message = errors.str();
+                expect(key + " wrong type", !ok && message.find(config.string()) != string::npos &&
+                       message.find("\"" + key + "\" must be true or false") != string::npos &&
+                       message.find(wrong.type_name()) != string::npos);
+            }
         }
+        StartOptions array;
+        ostringstream errors;
+        auto* old = cerr.rdbuf(errors.rdbuf());
+        bool loadedArray = load(Json::array(), array);
+        cerr.rdbuf(old);
+        expect("top level array", !loadedArray && errors.str().find(config.string()) != string::npos &&
+               errors.str().find("must be an object (got array)") != string::npos);
         StartOptions combined;
-        expect("config and flags", load({{"denyCall", false}, {"denyRestart", true}}, combined) &&
+        expect("combined config", load({{"denyCall", false}, {"denyRestart", true}}, combined) &&
                parseArgs({"--deny-call", "--deny-update"}, combined));
-        check(combined, Json::array({"restart", "update", "call"}), "combined");
         expect("combined note", refusalNote(combined) ==
-               "call (--deny-call; config \"denyCall\": true), restart (--deny-restart; config \"denyRestart\": true), "
-               "update (--deny-update; config \"denyUpdate\": true); config file: " + fs::absolute(config).string());
-        for (bool inConfig : {false, true}) {
-            StartOptions opt;
-            expect("monitor config load", load({{"monitorOnly", inConfig}, {"denyCall", false},
-                   {"denyRestart", false}, {"denyUpdate", false}, {"denyReboot", false}}, opt));
-            expect("monitor config parse", parseArgs(inConfig ? vector<string>{} : vector<string>{"--monitor-only"}, opt));
-            checkMonitor(opt, "monitor config and flags");
+               "call (--deny-call), restart (config \"denyRestart\": true), update (--deny-update); config file: " +
+               fs::absolute(config).string());
+        StartOptions monitor, call, images;
+        parseArgs({"--monitor-only"}, monitor);
+        parseArgs({"--deny-call"}, call);
+        parseArgs({"--no-screenshots"}, images);
+        expect("partial monitor config", items(missingRefusalOptions(monitor, {{"denyCall", true}})) ==
+               Json::array({Json::array({"--monitor-only", "monitorOnly"})}));
+        expect("entry monitor covers call", missingRefusalOptions(call, {{"monitorOnly", true}}).empty());
+        expect("all groups cover monitor", missingRefusalOptions(monitor, {{"denyCall", true}, {"denyRestart", true},
+               {"denyUpdate", true}, {"denyReboot", true}}).empty());
+        expect("no screenshots permits reboot", autostartRebootRefusal({{{}, config, missingRefusalOptions(images, Json())}}).empty());
+        for (const Json& broken : {Json(), Json::array(), Json{{"denyCall", true}, {"noScreenshots", "yes"}}})
+            expect("broken entry covers nothing", items(missingRefusalOptions(call, broken)) ==
+                   Json::array({Json::array({"--deny-call", "denyCall"})}));
+        StartOptions elsewhere;
+        expect("elsewhere config", load({{"denyCall", true}}, elsewhere) && parseArgs({}, elsewhere));
+        expect("elsewhere is not entry config", !missingRefusalOptions(elsewhere, Json::object()).empty());
+        expect("reboot text", autostartRebootRefusal({{{}, config, missingRefusalOptions(call, Json())}}) ==
+               "a reboot would start this app without --deny-call; write \"denyCall\": true in " + config.string() + " to allow reboots");
+#ifdef __linux__
+        struct ConfigHome {
+            optional<string> previous;
+            ConfigHome(const fs::path& path) {
+                if (const char* value = getenv("XDG_CONFIG_HOME")) previous = value;
+                setenv("XDG_CONFIG_HOME", path.c_str(), 1);
+            }
+            ~ConfigHome() {
+                if (previous) setenv("XDG_CONFIG_HOME", previous->c_str(), 1);
+                else unsetenv("XDG_CONFIG_HOME");
+            }
+        } home(temp.path / "xdg");
+        fs::path units = temp.path / "xdg/systemd/user", desktops = temp.path / "xdg/autostart";
+        fs::create_directories(units);
+        fs::create_directories(desktops);
+        fs::path appDir = temp.path / "app % space\\dir";
+        fs::create_directory(appDir);
+        fs::path binary = appDir / "app";
+        write(binary, "fixture");
+        string plain = appDir.string(), unit, desktop;
+        for (char c : plain) {
+            unit += c == '%' ? "%%" : string(1, c);
+            desktop += c == '\\' ? "\\\\" : c == ' ' ? "\\s" : string(1, c);
         }
-        StartOptions off;
-        expect("false config", load({{"denyCall", false}, {"denyRestart", false}, {"denyUpdate", false},
-               {"denyReboot", false}, {"monitorOnly", false}}, off) && parseArgs({}, off));
-        check(off, Json::array(), "false config");
-        expect("false config note", refusalNote(off).empty());
+        write(units / "anchorbolt-unit.service", "X-AnchorBolt-App=" + binary.string() + "\nWorkingDirectory=" + unit + "\n");
+        write(desktops / "anchorbolt-desktop.desktop", "X-AnchorBolt-App=" + binary.string() + "\nPath=" + desktop + "\n");
+        write(units / "anchorbolt-fallback.service", "X-AnchorBolt-App=" + binary.string() + "\n");
+        write(desktops / "anchorbolt-dir.desktop", "X-AnchorBolt-App=" + appDir.string() + "\n");
+        auto entries = autostartEntries();
+        expect("entry count", entries.size() == 4 && autostartApps().size() == 4);
+        for (const auto& entry : entries)
+            expect("entry working directory " + entry.file.filename().string(), entry.workDir == appDir);
+        call.runPath = binary.string();
+        expect("entry matches app", autostartCoversApp(call.runPath));
+        expect("missing entry config", autostartMissingOptions(call).size() == 3);
+        fs::path entryConfig = appDir / "anchorbolt.json";
+        write(entryConfig, "{broken");
+        expect("unparseable entry config", autostartMissingOptions(call).size() == 3);
+        write(entryConfig, "{\"denyCall\":true,\"monitorOnly\":null}");
+        expect("wrong entry config", autostartMissingOptions(call).size() == 3);
+        write(entryConfig, "{\"denyCall\":true}");
+        expect("entry config reread", autostartMissingOptions(call).empty());
+        expect("entry config restores caps", commandCaps(call, true, true, "Control")["reboot"] == true);
+        fs::remove(entryConfig);
+        expect("cached config held", commandCaps(call, true, true, "Control")["reboot"] == true);
+        call.refusalCache->checked -= chrono::seconds(10);
+        expect("cached config refreshed", commandCaps(call, true, true, "Control")["reboot"] == false);
+        expect("cached reboot group", refusedGroups(call) == Json::array({"call", "reboot"}));
+        string warning = call.refusalCache->warning;
+        expect("cached warning unchanged", !cachedAutostartMissingOptions(call).empty() && call.refusalCache->warning == warning);
+        write(entryConfig, "{\"denyCall\":true}");
+        expect("fresh reboot bypasses cache", autostartRebootRefusal(autostartMissingOptions(call)).empty());
+        call.refusalCache->checked -= chrono::seconds(10);
+        expect("cached reboot restored", commandCaps(call, true, true, "Control")["reboot"] == true &&
+               refusedGroups(call) == Json::array({"call"}));
+#else
+        cout << "SKIP autostart entry parsing (Linux only)" << endl;
+#endif
     } catch (const exception& e) {
         expect(string("config fixture: ") + e.what(), false);
     }

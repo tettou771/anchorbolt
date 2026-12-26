@@ -674,6 +674,7 @@ int cmdStart(const vector<string>& args) {
                                 << " (owner-only, rewritten on each launch)";
     }
 
+    warnAutostartOptions(opt);
     const bool canReboot = !opt.denyReboot && !rebootCommand().empty() && autostartSupported();
     // Remote desktop report: scanned only when there is a server to tell,
     // and not with --no-disk (the tools write logs of their own, e.g.

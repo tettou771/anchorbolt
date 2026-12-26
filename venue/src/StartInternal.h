@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Start.h"
+#include "RemoteRefusal.h"
 #include "SysUtil.h"
 #include "common/Sink.h"
 #include "common/DataDir.h"
@@ -84,7 +85,14 @@ namespace startimpl {
 using namespace std;
 using namespace tc;
 
+struct OptionSource {
+    bool commandLine = false;
+    bool config = false;
+};
+
 struct StartOptions {
+    map<string, OptionSource> refusalSources;
+    shared_ptr<AutostartRefusalCache> refusalCache = make_shared<AutostartRefusalCache>();
     string runPath;              // app binary (positional, required)
     vector<string> appArgs;      // passed to the app verbatim (after --)
     string cwd;                  // working dir (default: the binary's directory)

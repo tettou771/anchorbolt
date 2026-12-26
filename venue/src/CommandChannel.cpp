@@ -24,20 +24,6 @@ string rebootCommand() {
 #endif
 }
 
-// True when one of this user's autostart entries starts the app we supervise
-// (its -p path, a binary or a project dir, resolves to our binary).
-bool autostartCoversApp(const string& runPath) {
-    error_code ec;
-    fs::path self = fs::weakly_canonical(runPath, ec);
-    for (const string& a : autostartApps()) {
-        vector<string> tried;
-        fs::path p = resolveApp(a, tried);
-        error_code e2;
-        if (!p.empty() && fs::weakly_canonical(p, e2) == self) return true;
-    }
-    return false;
-}
-
 // Why a remote reboot is refused here ("" = it may go ahead). The app has to
 // come back on its own after the reboot, so autostart must be set up for it.
 string rebootRefusal(const StartOptions& opt) {
@@ -45,6 +31,8 @@ string rebootRefusal(const StartOptions& opt) {
     if (!autostartSupported())
         return "refused: autostart is not available on this platform, so nothing would start"
                " the app again after the reboot";
+    string missing = autostartRebootRefusal(autostartMissingOptions(opt));
+    if (!missing.empty()) return "blocked by supervisor: " + missing;
     if (!autostartCoversApp(opt.runPath))
         return "refused: autostart is not set up for this app, so it would not come back after"
                " the reboot (on the venue machine: anchorbolt autostart on -p " + opt.runPath + ")";
@@ -400,9 +388,15 @@ struct CommandChannel::Core {
         Json reply = {{"id", id}};
 
         string refusal = commandRefusal(opt, action);
+        string rebootWhy;
+        if (refusal.empty() && action == "reboot") {
+            rebootWhy = rebootRefusal(opt);
+            if (rebootWhy.rfind("blocked by supervisor: ", 0) == 0) refusal = rebootWhy;
+        }
         if (!refusal.empty()) {
             const string group = action == "rollback" ? "update" : action;
-            const string flag = opt.monitorOnly ? "--monitor-only" : "--deny-" + group;
+            const string reason = rebootWhy.empty() ? (opt.monitorOnly ? "--monitor-only" : "--deny-" + group)
+                : rebootWhy.substr(23, rebootWhy.find(';') - 23);
             {
                 lock_guard<mutex> lock(mu);
                 auto now = chrono::steady_clock::now();
@@ -410,7 +404,7 @@ struct CommandChannel::Core {
                 ++state.second;
                 if (state.first == chrono::steady_clock::time_point{} ||
                     now - state.first >= chrono::minutes(10)) {
-                    string line = "refused '" + group + "' from the fleet server (" + flag + ")";
+                    string line = "refused '" + group + "' from the fleet server (" + reason + ")";
                     if (state.first != chrono::steady_clock::time_point{})
                         line += ", " + to_string(state.second) + " more since the last line";
                     eventLog(line);
@@ -441,7 +435,7 @@ struct CommandChannel::Core {
                 reply["result"] = {{"message", "restart initiated"}};
             }
         } else if (action == "reboot") {
-            string why = rebootRefusal(opt);
+            string why = rebootWhy;
             if (!why.empty()) {
                 reply["ok"] = false;
                 reply["error"] = why;

@@ -50,12 +50,12 @@ bool parseArgs(const vector<string>& args, StartOptions& opt) {
             cerr << "anchorbolt start: " << a << " is ignored (0.10.0 has no WebSocket;"
                     " commands go over HTTP to the --server URL)" << endl;
         }
-        else if (a == "--deny-update")   { opt.denyUpdate = true; }
-        else if (a == "--deny-reboot")   { opt.denyReboot = true; }
-        else if (a == "--deny-call")     { opt.denyCall = true; }
-        else if (a == "--deny-restart")  { opt.denyRestart = true; }
-        else if (a == "--monitor-only")  { opt.monitorOnly = true; }
-        else if (a == "--no-screenshots") { opt.noScreenshots = true; }
+        else if (a == "--deny-update")   { opt.denyUpdate = true; opt.refusalSources["denyUpdate"].commandLine = true; }
+        else if (a == "--deny-reboot")   { opt.denyReboot = true; opt.refusalSources["denyReboot"].commandLine = true; }
+        else if (a == "--deny-call")     { opt.denyCall = true; opt.refusalSources["denyCall"].commandLine = true; }
+        else if (a == "--deny-restart")  { opt.denyRestart = true; opt.refusalSources["denyRestart"].commandLine = true; }
+        else if (a == "--monitor-only")  { opt.monitorOnly = true; opt.refusalSources["monitorOnly"].commandLine = true; }
+        else if (a == "--no-screenshots") { opt.noScreenshots = true; opt.refusalSources["noScreenshots"].commandLine = true; }
         else if (a == "--mcp-token")     { opt.mcpToken = true; }
         else if (a == "--thumb-interval") { auto v = next("--thumb-interval"); if (!v) return false; opt.thumbIntervalSec = stoi(*v); }
         else if (a == "--thumb-width")    { auto v = next("--thumb-width");    if (!v) return false; opt.thumbWidth = stoi(*v); }
@@ -167,6 +167,21 @@ bool loadConfig(const fs::path& path, StartOptions& opt) {
         cerr << "anchorbolt start: config parse error in " << path.string()
              << ": " << e.what() << endl;
         return false;
+    }
+    const string configName = fs::absolute(path).string();
+    if (!c.is_object()) {
+        cerr << "anchorbolt start: " << configName << ": config must be an object (got "
+             << c.type_name() << ")" << endl;
+        return false;
+    }
+    for (const char* key : {"denyCall", "denyRestart", "denyUpdate", "denyReboot", "monitorOnly", "noScreenshots"}) {
+        if (!c.contains(key)) continue;
+        if (!c[key].is_boolean()) {
+            cerr << "anchorbolt start: " << configName << ": \"" << key
+                 << "\" must be true or false (got a " << c[key].type_name() << ")" << endl;
+            return false;
+        }
+        opt.refusalSources[key].config = c[key].get<bool>();
     }
     if (c.contains("token")) {
         cerr << "anchorbolt start: config contains a 'token' key - refusing to read it.\n"
@@ -487,6 +502,8 @@ void printConfigTemplate() {
         "  // Or point at a gitignored file that holds a pre-minted token:\n"
         "  // \"tokenFile\": \"anchorbolt.token\",\n"
         "\n"
+        "  // Autostart reads only its working folder's anchorbolt.json; put lasting options there.\n"
+        "  // A remote reboot is refused while it would drop a refusal set only on the command line.\n"
         "  // Remote control works unless denyCall is true, and only if the app\n"
         "  // registered control tools (mcp::setToolLevel(mcp::ToolLevel::Control)). Remote update\n"
         "  // (git pull + rebuild) is allowed by default for operators; set denyUpdate\n"
