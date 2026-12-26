@@ -114,6 +114,7 @@ app_pid() { cat "$T/app.pid" 2>/dev/null; }
 
 cleanup() {
     ab_cleanup_children || return 1
+    rm -f "$T/app/anchorbolt.json"
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
 
@@ -172,9 +173,12 @@ start_venue() {  # $1 = reboot hook, rest = extra args; the app is $VENUE_APP
     rm -f "$T/app.pid"
     # Existing sections keep images off; section 5 opts in explicitly.
     [ "${VENUE_SCREENSHOTS:-0}" = 1 ] || set -- --no-screenshots "$@"
-    ANCHORBOLT_REBOOT_CMD=$hook "$BIN" start -p "${VENUE_APP:-$T/app/smokeapp}" \
-        --watchdog-timeout 3 --port "$MCP_PORT" --log-dir "$VLOG" \
-        --server "$URL" --token "$TOKEN" "$@" >> "$T/start.log" 2>&1 &
+    (
+        if [ -n "${VENUE_START_DIR:-}" ]; then cd "$VENUE_START_DIR" || exit 1; fi
+        ANCHORBOLT_REBOOT_CMD=$hook exec "$BIN" start -p "${VENUE_APP:-$T/app/smokeapp}" \
+            --watchdog-timeout 3 --port "$MCP_PORT" --log-dir "$VLOG" \
+            --server "$URL" --token "$TOKEN" "$@"
+    ) >> "$T/start.log" 2>&1 &
     START_PID=$!; ab_track_pid "$START_PID"
     echo "$START_PID" > "$T/start.pid"
     wait_app >/dev/null || { echo "app never started; see $T/start.log" >&2; exit 1; }
@@ -749,12 +753,12 @@ reboot_cap_restored() {  # platform support was measured before any reboot refus
 
 log "5a. --deny-call: monitoring and remote restart remain available"
 start_venue "$T/reboot-ok" --deny-call --thumb-interval 1
-BASE_REBOOT_CAP=$(app_state | jq -r '.health.venue.caps.reboot')
+BASE_REBOOT_CAP=$REBOOT_CAP
 check "deny-call caps: call/control false; restart/update/screenshots true" caps_match \
     '.call == false and .control == false and .restart == true and .update == true and .screenshots == true'
 check "start output names --deny-call" grep -Fq \
-    'commands refused here: call (--deny-call; config "denyCall": true)' "$T/start.log"
-reboot_cap_restored "deny-call"
+    'commands refused here: call (--deny-call)' "$T/start.log"
+check "deny-call: caps.reboot false until persisted in entry config" caps_match '.reboot == false'
 for tool in tc_set tc_get_health tc_get_screenshot; do
     check "deny-call: HTTP $tool refused" http_refusal call "$tool" --deny-call
 done
@@ -803,7 +807,7 @@ log "5b. --deny-restart: only remote restart is refused"
 start_venue "$T/reboot-ok" --deny-restart --thumb-interval 1
 check "deny-restart caps: restart false, call true" caps_match '.restart == false and .call == true'
 check "start output names --deny-restart" grep -Fq \
-    'commands refused here: restart (--deny-restart; config "denyRestart": true)' "$T/start.log"
+    'commands refused here: restart (--deny-restart)' "$T/start.log"
 old=$(app_pid)
 check "deny-restart: HTTP restart refused" http_refusal restart '' --deny-restart
 check "deny-restart: MCP restart refused within 3 s, no approval" quick_refusal restart_app '{"app":"smoke"}'
@@ -820,7 +824,7 @@ start_venue "$T/reboot-ok" --monitor-only --thumb-interval 1
 check "monitor-only: all four command caps false" caps_match \
     '.call == false and .restart == false and .update == false and .reboot == false'
 check "start output names the refusal options" grep -Fq \
-    'commands refused here: call, restart, update, reboot (--monitor-only; config "monitorOnly": true)' "$T/start.log"
+    'commands refused here: call (--monitor-only), restart (--monitor-only), update (--monitor-only), reboot (--monitor-only)' "$T/start.log"
 old=$(app_pid)
 LOG_CURSOR=$(curl -sf --max-time 2 "$URL/api/log/smoke" | jq -er '.next') || {
     result FAIL "precondition: could not read the server log cursor"; exit 1;
@@ -853,12 +857,13 @@ printf '%s\n' '{"denyCall":true}' > "$T/deny-call.json"
 start_venue "$T/reboot-ok" --config "$T/deny-call.json" --thumb-interval 1
 check "config denyCall only: call false, restart/update true" caps_match \
     '.call == false and .restart == true and .update == true'
-reboot_cap_restored "config denyCall only"
+check "elsewhere config denyCall: caps.reboot false" caps_match '.reboot == false'
 stop_venue
 
 log "5e. pending approvals denied when the venue starts refusing"
 : > "$APP_CALLS"
 start_venue "$T/reboot-ok" --thumb-interval 1
+reboot_cap_restored "before queueing"
 check "before queueing: all commands enabled again" caps_match '.call == true and .restart == true and .update == true'
 mcp_call restart_app '{"app":"smoke"}' > "$T/waiting-restart.json" &
 QR=$!; ab_track_pid "$QR"
@@ -911,6 +916,88 @@ check "restored read-only MCP call works" jq -e --argjson pid "$(app_pid)" \
     '.result.isError != true and (.result.content[0].text | fromjson | .pid == $pid)' <<<"$r"
 check "restored read-only call needs no approval" no_pending
 stop_venue
+log "5g. autostart preserves refusal options across a reboot"
+if [ "$(ab_os)" != linux ] && [ "$REBOOT_CAP" = false ]; then
+    result SKIP "5g. reboot/autostart not supported on this platform"
+else
+    ENTRY_CONFIG=$T/app/anchorbolt.json
+    ENTRY_FILE=$XDG_CONFIG_HOME/autostart/anchorbolt-smokeapp-test.desktop
+    rm -f "$ENTRY_CONFIG" "$MARK"
+    : > "$T/start.log"
+    start_venue "$T/reboot-ok" --deny-call
+    old=$(app_pid)
+    expected="blocked by supervisor: a reboot would start this app without --deny-call; write \"denyCall\": true in $ENTRY_CONFIG to allow reboots"
+    warning="the autostart entry $ENTRY_FILE starts this app without --deny-call: after a reboot it is not refused any more; write \"denyCall\": true in $ENTRY_CONFIG"
+    for attempt in 1 2; do
+        r=$(cmd '{"action":"reboot"}')
+        check "reboot losing deny-call: exact refusal" jq -e --arg text "$expected" \
+            '.ok == false and .error == $text' <<<"$r"
+    done
+    check "refused reboot: no marker" [ ! -e "$MARK" ]
+    check "refused reboot: same app pid" [ "$(app_pid)" = "$old" ]
+    reboot_refused() { app_state | jq -e '.refuses | index("reboot") != null' >/dev/null; }
+    check "api/apps reports reboot refusal" ab_wait_until 20 reboot_refused
+    check "reboot_machine refused immediately without approval" quick_refusal reboot_machine '{"app":"smoke"}'
+    check "first later heartbeat" heartbeats_continue
+    check "second later heartbeat" heartbeats_continue
+    check "third later heartbeat" heartbeats_continue
+    check "autostart warning occurs exactly once" [ "$(grep -Fc "$warning" "$T/start.log")" = 1 ]
+    check "dropped refusal uses the throttled reboot log" \
+        [ "$(venue_log | grep -Fc "refused 'reboot' from the fleet server (a reboot would start this app without --deny-call)")" = 1 ]
+    printf '%s\n' '{"denyCall":true}' > "$ENTRY_CONFIG"
+    check "persisted config restores reboot within 20 s" ab_wait_until 20 caps_match '.reboot == true'
+    r=$(cmd '{"action":"reboot"}')
+    check "persisted config permits reboot" jq -e '.ok == true' <<<"$r"
+    check "reboot marker written" [ -e "$MARK" ]
+    check "reboot stops venue" ab_wait_pid "$START_PID" 30
+    ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
+
+    : > "$T/start.log"
+    VENUE_START_DIR=$T/app
+    start_venue "$T/reboot-ok"
+    check "entry-style launch still refuses call" http_refusal call tc_set --deny-call
+    check "entry-style launch allows reboot" caps_match '.reboot == true'
+    check "entry-style launch sends later heartbeat" heartbeats_continue
+    check "entry-style launch has no autostart warning" \
+        sh -c '! grep -Fq "starts this app without" "$1"' sh "$T/start.log"
+    stop_venue
+    printf '%s\n' '{"denyCall":"yes"}' > "$ENTRY_CONFIG"
+    rm -f "$T/app.pid"
+    (cd "$T/app" && "$BIN" start -p "$VENUE_APP" --no-server --port "$MCP_PORT" --log-dir "$VLOG") \
+        > "$T/bad-config.log" 2>&1
+    rc=$?
+    check "wrong config type exits 1" [ "$rc" = 1 ]
+    check "wrong config type names file and key" grep -Fq \
+        "anchorbolt start: $ENTRY_CONFIG: \"denyCall\" must be true or false (got a string)" "$T/bad-config.log"
+    check "wrong config type starts no app" [ ! -e "$T/app.pid" ]
+    check "wrong config type does not terminate" \
+        sh -c '! grep -Fq "terminate called" "$1"' sh "$T/bad-config.log"
+    rm -f "$ENTRY_CONFIG" "$MARK"
+    VENUE_START_DIR=
+
+    : > "$T/start.log"
+    start_venue "$T/reboot-ok" --no-screenshots
+    check "no-screenshots only permits reboot" caps_match '.reboot == true'
+    check "no-screenshots warns that images would be sent" grep -Fq \
+        'starts this app without --no-screenshots: after a reboot images would be sent' "$T/start.log"
+    r=$(cmd '{"action":"reboot"}')
+    check "no-screenshots reboot accepted" jq -e '.ok == true' <<<"$r"
+    check "no-screenshots reboot marker written" [ -e "$MARK" ]
+    check "no-screenshots reboot stops venue" ab_wait_pid "$START_PID" 30
+    ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
+    rm -f "$MARK"
+
+    autostart_off
+    : > "$T/start.log"
+    start_venue "$T/reboot-ok" --deny-call
+    check "no entry: no warning yet" \
+        sh -c '! grep -Fq "starts this app without" "$1"' sh "$T/start.log"
+    autostart_on
+    check "entry added during start warns within 20 s" ab_wait_until 20 grep -Fq "$warning" "$T/start.log"
+    check "entry added during start sets reboot refusal" ab_wait_until 20 reboot_refused
+    stop_venue
+    rm -f "$ENTRY_CONFIG"
+fi
 stop_serve
 
 echo

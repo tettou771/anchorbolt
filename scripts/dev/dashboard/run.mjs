@@ -256,7 +256,7 @@ try {
     check('refusing app: tool console not displayed', await ev(`
       getComputedStyle(document.getElementById('dConsole')).display === 'none'`));
     check('refusing app: MCP line names the refusals', await ev(`
-      document.getElementById('dMcp').textContent.includes('refused at the venue: restart, tool calls, update')`));
+      document.getElementById('dMcp').textContent.includes('refused at the venue: restart, tool calls, update, reboot')`));
     // Capture the download target so Chrome need not save a file or open its
     // download UI; fetch that same URL to check the stored thumbnail exists.
     await ev(`window.refusalDownload = triggerDownload;
