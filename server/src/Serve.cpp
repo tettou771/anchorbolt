@@ -28,6 +28,7 @@
 #include "Oidc.h"
 #include "ScheduledHours.h"
 #include "Token.h"
+#include "common/Cli.h"
 #include "common/Control.h"
 #include "common/MessageText.h"
 
@@ -769,6 +770,8 @@ int cmdServe(const vector<string>& args) {
         }
     });
 
+    auto switches = cli::testSwitches();
+    if (!switches.empty()) logWarning("anchorbolt") << cli::testSwitchWarning(switches);
     logNotice("anchorbolt") << "fleet server on http://"
                             << (opt.bindAddr.empty() ? "localhost" : opt.bindAddr) << ":" << opt.port
                             << " (data " << dataDir.string() << ", " << opt.threads
