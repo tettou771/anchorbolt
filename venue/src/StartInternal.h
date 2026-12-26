@@ -4,6 +4,7 @@
 
 #include "Start.h"
 #include "RemoteRefusal.h"
+#include "RefusalRecord.h"
 #include "SysUtil.h"
 #include "common/Sink.h"
 #include "common/DataDir.h"
@@ -84,11 +85,6 @@ namespace startimpl {
 
 using namespace std;
 using namespace tc;
-
-struct OptionSource {
-    bool commandLine = false;
-    bool config = false;
-};
 
 struct StartOptions {
     map<string, OptionSource> refusalSources;
@@ -327,7 +323,7 @@ constexpr int kRebootWaitSec = 120;     // reboot accepted but we are still runn
 // StartUpdate.cpp
 string gitHash(const string& projectDir);
 string deriveProjectDir(const fs::path& runPath, const string& cwd);
-void startUpdateJob(const StartOptions& opt);
+string startUpdateJob(const StartOptions& opt);
 
 // StartConfig.cpp
 bool parseArgs(const vector<string>& args, StartOptions& opt);

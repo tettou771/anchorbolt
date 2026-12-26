@@ -17,6 +17,7 @@
 
 #include "common/JsonSafe.h"
 #include "Autostart.h"
+#include "RefusalRecord.h"
 #include "Start.h"
 #include "SysUtil.h"
 #include "common/FileUtil.h"
@@ -179,7 +180,7 @@ constexpr int kRestartStepsMinSystemd = 254;
 
 bool restartBackoff() { return systemdVersion() >= kRestartStepsMinSystemd; }
 
-string unitContent(const Target& t, const fs::path& self) {
+string unitContent(const Target& t, const fs::path& self, bool backoff) {
     ostringstream o;
     o << "# Written by 'anchorbolt autostart on'; 'anchorbolt autostart off' removes it.\n"
          "[Unit]\n"
@@ -198,7 +199,7 @@ string unitContent(const Target& t, const fs::path& self) {
         o << "Environment=" << unitQuote(string("PATH=") + path) << "\n";
     o << "ExecStart=" << unitQuote(self.string()) << " start -p " << unitQuote(t.path.string()) << "\n"
          "Restart=on-failure\n";
-    if (restartBackoff()) {
+    if (backoff) {
         o << "# After a failed start: wait " << kRestartFirstSec << " s, growing to " << kRestartMaxSec
           << " s over " << kRestartSteps << " restarts,\n"
              "# then every " << kRestartMaxSec << " s; never gives up. The count starts over at each login.\n"
@@ -294,7 +295,7 @@ bool makePlan(const Target& t, bool forceDesktop, Plan& p) {
     if (p.self.empty()) { cerr << "anchorbolt autostart: cannot tell where this anchorbolt binary is" << endl; return false; }
     p.systemd = !forceDesktop && systemdUserAvailable();
     p.file = p.systemd ? unitFile(t) : desktopFile(t);
-    p.content = p.systemd ? unitContent(t, p.self) : desktopContent(t, p.self);
+    p.content = p.systemd ? unitContent(t, p.self, restartBackoff()) : desktopContent(t, p.self);
     return true;
 }
 
@@ -343,6 +344,7 @@ void printPlan(const Target& t, const Plan& p, bool forceDesktop) {
     }
     cout << "  settings come from " << (t.workDir / "anchorbolt.json").string()
          << " only; options given to start on the command line are not part of the entry.\n";
+    startimpl::printRefusalPlan(cout, p.runPath, t.workDir / "anchorbolt.json");
     string user;
     int autologin = kioskAutologinState(user);
     if (autologin == 1)
@@ -493,6 +495,121 @@ int autostartOn(const string& appPath, bool showPlan) {
 #endif
 }
 
+
+namespace {
+
+string desktopUnescape(const string& value, bool& ok) {
+    string out;
+    for (size_t i = 0; i < value.size(); ++i) {
+        char c = value[i];
+        if (c == '\\') {
+            if (++i == value.size()) { ok = false; break; }
+            c = value[i];
+            if (c == 's') c = ' ';
+            else if (c == 'n') c = '\n';
+            else if (c == 't') c = '\t';
+            else if (c == 'r') c = '\r';
+            else if (c != '\\') ok = false;
+        }
+        out += c;
+    }
+    return out;
+}
+
+vector<string> execWords(string value, bool unit, bool& ok) {
+    if (!unit) value = desktopUnescape(value, ok);
+    vector<string> words;
+    string word;
+    char quote = 0;
+    bool started = false;
+    for (size_t i = 0; i < value.size(); ++i) {
+        char c = value[i];
+        if (c == '\\') {
+            if (++i == value.size()) { ok = false; break; }
+            word += value[i]; started = true;
+        } else if (c == '"' || (unit && c == '\'')) {
+            if (!quote) quote = c;
+            else if (quote == c) quote = 0;
+            else word += c;
+            started = true;
+        } else if (c == '%' || (unit && c == '$')) {
+            if (i + 1 == value.size() || value[i + 1] != c) { ok = false; break; }
+            ++i; word += c; started = true;
+        } else if (!quote && (c == ' ' || c == '\t')) {
+            if (started) { words.push_back(word); word.clear(); started = false; }
+        } else { word += c; started = true; }
+    }
+    if (quote) ok = false;
+    if (started) words.push_back(word);
+    return words;
+}
+
+} // namespace
+
+string autostartContent(const fs::path& app, const fs::path& program, bool unit) {
+#ifdef __linux__
+    Target t;
+    string error;
+    if (!resolveTarget(app.string(), t, error)) return "";
+    return unit ? unitContent(t, program, false) : desktopContent(t, program);
+#else
+    (void)app; (void)program; (void)unit;
+    return "";
+#endif
+}
+
+AutostartEntry readAutostartEntry(const fs::path& file, bool unit) {
+    AutostartEntry entry;
+    entry.file = file;
+#ifdef __linux__
+    entry.app = appOf(file);
+    if (entry.app.empty()) return entry;
+    Target target;
+    string error;
+    if (!resolveTarget(entry.app, target, error)) { entry.changed = "the app path differs"; return entry; }
+    entry.workDir = target.workDir;
+    string exec, dir, line;
+    int execCount = 0, dirCount = 0;
+    ifstream in(file);
+    const string execKey = unit ? "ExecStart=" : "Exec=", dirKey = unit ? "WorkingDirectory=" : "Path=";
+    while (getline(in, line)) {
+        line = trimWs(line);
+        if (line.rfind(execKey, 0) == 0) { exec = line.substr(execKey.size()); ++execCount; }
+        if (line.rfind(dirKey, 0) == 0) { dir = line.substr(dirKey.size()); ++dirCount; }
+    }
+    bool ok = true;
+    auto words = execWords(exec, unit, ok);
+    if (execCount != 1 || !ok || words.size() != 4 || (fs::path(words[0]).filename() != "anchorbolt" &&
+                                            fs::path(words[0]).filename() != selfPath().filename()) ||
+        words[1] != "start" || words[2] != "-p" || words[3] != entry.app ||
+        (unit && string("-@:+!").find(words[0][0]) != string::npos))
+        entry.changed = "the command line differs";
+    string decoded;
+    if (unit) {
+        for (size_t i = 0; i < dir.size(); ++i) {
+            char c = dir[i];
+            if (c == '%') {
+                if (i + 1 == dir.size() || dir[++i] != '%') ok = false;
+            }
+            decoded += c;
+        }
+    } else decoded = desktopUnescape(dir, ok);
+    if (entry.changed.empty() && (dirCount != 1 || !ok || decoded != target.workDir.string()))
+        entry.changed = "the working directory differs";
+    if (unit) {
+        error_code ec;
+        fs::directory_iterator it(file.string() + ".d", ec), end;
+        while (!ec && it != end) {
+            if (it->path().extension() == ".conf") { entry.changed = "it has drop-in files"; break; }
+            it.increment(ec);
+        }
+    }
+#else
+    (void)unit;
+#endif
+    return entry;
+}
+
 vector<AutostartEntry> autostartEntries() {
     vector<AutostartEntry> out;
 #ifdef __linux__
@@ -500,35 +617,10 @@ vector<AutostartEntry> autostartEntries() {
     for (const fs::path& dir : {unitDir(), desktopDir()}) {
         for (auto& e : fs::directory_iterator(dir, ec)) {
             if (e.path().filename().string().rfind("anchorbolt-", 0) != 0) continue;
-            bool unit = dir == unitDir(), found = false;
+            bool unit = dir == unitDir();
             if (e.path().extension() != (unit ? ".service" : ".desktop") || !e.is_regular_file(ec)) continue;
-            AutostartEntry entry{appOf(e.path()), {}, e.path()};
+            auto entry = readAutostartEntry(e.path(), unit);
             if (entry.app.empty()) continue;
-            string prefix = unit ? "WorkingDirectory=" : "Path=";
-            ifstream in(e.path());
-            string line;
-            while (getline(in, line)) {
-                if (line.rfind(prefix, 0) != 0) continue;
-                string value = line.substr(prefix.size()), decoded;
-                for (size_t i = 0; i < value.size(); ++i) {
-                    char c = value[i];
-                    if (unit && c == '%' && i + 1 < value.size() && value[i + 1] == '%') ++i;
-                    else if (!unit && c == '\\' && i + 1 < value.size()) {
-                        c = value[++i];
-                        if (c == 's') c = ' ';
-                        else if (c == 'n') c = '\n';
-                        else if (c == 't') c = '\t';
-                        else if (c == 'r') c = '\r';
-                    }
-                    decoded += c;
-                }
-                entry.workDir = decoded;
-                found = true;
-            }
-            if (!found) {
-                fs::path app(entry.app);
-                entry.workDir = fs::is_directory(app, ec) ? app : app.parent_path();
-            }
             out.push_back(std::move(entry));
         }
     }

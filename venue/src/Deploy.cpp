@@ -8,6 +8,7 @@
 #include "common/DataDir.h"
 #include "SysUtil.h"
 #include "Autostart.h"
+#include "RefusalRecord.h"
 #include "Kiosk.h"
 
 #include <TrussC.h>
@@ -521,6 +522,7 @@ int cmdWhere(const vector<string>& args) {
     cout << "anchorbolt state directory:\n  " << base.string() << "\n";
     if (!fs::exists(base, ec)) {
         cout << "  (does not exist: anchorbolt has written nothing there for this user)\n";
+        startimpl::refusalRecordsForWhere(cout, base);
         // Autostart entries live outside the state dir, so they can exist anyway.
         autostartListForWhere(cout);
         cout << flush;
@@ -558,6 +560,8 @@ int cmdWhere(const vector<string>& args) {
             if (!path.empty())   cout << "      install: " << path << "\n";
         }
     }
+
+    startimpl::refusalRecordsForWhere(cout, base);
 
     cout << "\nLogs:\n";
     if (logDirs.empty()) cout << "  (none)\n";

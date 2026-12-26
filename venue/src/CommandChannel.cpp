@@ -33,6 +33,8 @@ string rebootRefusal(const StartOptions& opt, string& reason) {
                " the app again after the reboot";
     string missing = autostartRebootRefusal(cachedAutostartMissingOptions(opt, true), &reason);
     if (!missing.empty()) return "blocked by supervisor: " + missing;
+    string other = cachedOtherStartRebootRefusal(opt);
+    if (!other.empty()) { reason = other; return "blocked by supervisor: " + other; }
     if (!autostartCoversApp(opt.runPath))
         return "refused: autostart is not set up for this app, so it would not come back after"
                " the reboot (on the venue machine: anchorbolt autostart on -p " + opt.runPath + ")";
@@ -45,9 +47,15 @@ string rebootRefusal(const StartOptions& opt, string& reason) {
 string runReboot(const StartOptions& opt) {
     string cmd = rebootCommand();
     string out;
+    setRefusalRebooting(true);
     string missing = autostartRebootRefusal(cachedAutostartMissingOptions(opt, true));
-    if (!missing.empty()) return "blocked by supervisor: " + missing;
-    if (sysutil::runCapture(cmd, out)) return "";
+    string other = cachedOtherStartRebootRefusal(opt);
+    if (!missing.empty() || !other.empty()) {
+        setRefusalRebooting(false);
+        return "blocked by supervisor: " + (missing.empty() ? other : missing);
+    }
+    if (sysutil::runCapture(cmd, out)) { acceptRefusalReboot(); return ""; }
+    setRefusalRebooting(false);
     out = sysutil::trimWs(out);
     return "'" + cmd + "' failed" + (out.empty() ? string() : ": " + out);
 }
@@ -381,6 +389,21 @@ struct CommandChannel::Core {
         if (app) runnerLink.close();
     }
 
+    void logRefusal(const string& group, const string& reason) {
+        lock_guard<mutex> lock(mu);
+        auto now = chrono::steady_clock::now();
+        auto& state = refusalLogs[group];
+        ++state.second;
+        if (state.first == chrono::steady_clock::time_point{} ||
+            now - state.first >= chrono::minutes(10)) {
+            string line = "refused '" + group + "' from the fleet server (" + reason + ")";
+            if (state.first != chrono::steady_clock::time_point{})
+                line += ", " + to_string(state.second) + " more since the last line";
+            eventLog(line);
+            state = {now, 0};
+        }
+    }
+
     // Run one command. The reply to post ({id, ok, result|error}), or null
     // when none goes out from here (reboot: the loop answers; input).
     Json execute(const Json& m) {
@@ -399,27 +422,19 @@ struct CommandChannel::Core {
             const string group = action == "rollback" ? "update" : action;
             const string reason = rebootWhy.empty() ? (opt.monitorOnly ? "--monitor-only" : "--deny-" + group)
                 : rebootReason;
-            {
-                lock_guard<mutex> lock(mu);
-                auto now = chrono::steady_clock::now();
-                auto& state = refusalLogs[group];
-                ++state.second;
-                if (state.first == chrono::steady_clock::time_point{} ||
-                    now - state.first >= chrono::minutes(10)) {
-                    string line = "refused '" + group + "' from the fleet server (" + reason + ")";
-                    if (state.first != chrono::steady_clock::time_point{})
-                        line += ", " + to_string(state.second) + " more since the last line";
-                    eventLog(line);
-                    state = {now, 0};
-                }
-            }
+            logRefusal(group, reason);
             if (!wantsReply) return Json();
             reply["ok"] = false;
             reply["error"] = refusal;
             return reply;
         }
 
-        if ((action == "update" || action == "rollback") && g_rebootPending) {
+        string accepted = acceptedRebootRefusal();
+        if ((action == "update" || action == "rollback") && !accepted.empty()) {
+            reply["ok"] = false;
+            reply["error"] = accepted;
+            logRefusal("update", accepted);
+        } else if ((action == "update" || action == "rollback") && g_rebootPending) {
             reply["ok"] = false;
             reply["error"] = "a reboot is in progress; try again after it";
         } else if (action == "restart") {
@@ -454,6 +469,7 @@ struct CommandChannel::Core {
                     g_rebootCmdId = id;
                     g_rebootBy = by.empty() ? "an operator" : by;
                 }
+                setRefusalRebooting(true);
                 g_rebootPending = true;
                 g_rebootRequested = true;
                 // Answered by the supervision loop once the reboot command ran.
@@ -464,7 +480,13 @@ struct CommandChannel::Core {
                 reply["ok"] = false;
                 reply["error"] = "an update is already running";
             } else {
-                startUpdateJob(opt);
+                string why = startUpdateJob(opt);
+                if (!why.empty()) {
+                    reply["ok"] = false;
+                    reply["error"] = why;
+                    logRefusal("update", why);
+                    return reply;
+                }
                 reply["ok"] = true;
                 reply["result"] = {{"message",
                     "update started - progress streams into the log; the app restarts only if the build succeeds"}};
@@ -475,10 +497,19 @@ struct CommandChannel::Core {
             if (g_updateRunning) {
                 reply["ok"] = false;
                 reply["error"] = "an update is running; wait for it to finish";
-            } else if (!fs::exists(prev, ec)) {
-                reply["ok"] = false;
-                reply["error"] = "no previous binary kept (no update has run here)";
             } else {
+                string why = beginRefusalUpdate(opt);
+                if (!why.empty()) {
+                    reply["ok"] = false; reply["error"] = why;
+                    logRefusal("update", why);
+                    return reply;
+                }
+                struct Finish { ~Finish() { endRefusalUpdate(); } } finish;
+                if (!fs::exists(prev, ec)) {
+                    reply["ok"] = false;
+                    reply["error"] = "no previous binary kept (no update has run here)";
+                    return reply;
+                }
 #ifdef _WIN32
                 // The running exe is write-locked but renameable: swap by
                 // moving it aside instead of copying over it.
@@ -1204,6 +1235,8 @@ void CommandChannel::reply(const string& id, bool ok, const string& text) {
     else r["error"] = text;
     core_->addResult(std::move(r));
 }
+
+void CommandChannel::refusal(const string& group, const string& reason) { core_->logRefusal(group, reason); }
 
 void CommandChannel::stop() { core_->stop(); }
 

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <TrussC.h>
+#include "RefusalRecord.h"
+#include "Autostart.h"
 #include <string>
 #include <chrono>
 #include <filesystem>
@@ -18,14 +20,20 @@ struct AutostartMissing {
     std::filesystem::path file, config;
     std::vector<MissingOption> options;
     std::string invalidReason;
+    std::string changed, app, subject;
 };
 struct AutostartRefusalCache {
     std::mutex mutex;
     std::chrono::steady_clock::time_point checked{};
     std::vector<AutostartMissing> missing;
-    std::string warning;
+    std::string warning, otherReboot;
 };
 
+std::string refusalConfigError(const tc::Json& config);
+std::vector<MissingOption> missingRefusalOptions(const RefusalSettings& settings, const tc::Json& config);
+std::vector<AutostartMissing> autostartMissingOptions(const RefusalSettings& settings, const std::string& app,
+    const std::vector<AutostartEntry>& entries);
+std::string cachedOtherStartRebootRefusal(const StartOptions& opt);
 std::vector<MissingOption> missingRefusalOptions(const StartOptions& opt, const tc::Json& config);
 bool autostartEntryCoversApp(const std::string& app, const std::string& runPath);
 bool autostartCoversApp(const std::string& runPath);

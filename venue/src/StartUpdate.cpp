@@ -67,9 +67,8 @@ string deriveProjectDir(const fs::path& runPath, const string& cwd) {
 // Runs detached: pipeline output streams into the supervisor event log line
 // by line (prefixed "[update]"), which the log push forwards live — the
 // dashboard's log panel doubles as the build console.
-void startUpdateJob(const StartOptions& opt) {
-    if (g_updateRunning.exchange(true)) return;
-    thread([opt]() {
+string startUpdateJob(const StartOptions& opt) {
+    auto pipeline = [opt]() {
 #ifdef _WIN32
         _putenv_s("GIT_TERMINAL_PROMPT", "0");  // never hang on a credential prompt
 #else
@@ -147,7 +146,6 @@ void startUpdateJob(const StartOptions& opt) {
                     eventLog("[update] already up to date (" + gitAfter +
                                      "); nothing to do, app keeps running");
                     restoreIfMissing();
-                    g_updateRunning = false;
                     return;
                 }
             }
@@ -172,8 +170,24 @@ void startUpdateJob(const StartOptions& opt) {
             g_updateFailedAt = gitHash(opt.projectDir);
             restoreIfMissing();
         }
+    };
+    if (g_updateRunning.exchange(true)) return "an update is already running";
+    string why = beginRefusalUpdate(opt);
+    if (!why.empty()) { g_updateRunning = false; return why; }
+    try {
+        thread([pipeline = std::move(pipeline)]() {
+            struct Finish {
+                ~Finish() { endRefusalUpdate(); g_updateRunning = false; }
+            } finish;
+            try { pipeline(); }
+            catch (const exception& e) { eventLog(string("[update] failed: ") + e.what()); }
+        }).detach();
+    } catch (...) {
+        endRefusalUpdate();
         g_updateRunning = false;
-    }).detach();
+        throw;
+    }
+    return "";
 }
 
 } // namespace startimpl

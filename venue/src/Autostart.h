@@ -22,6 +22,7 @@ struct AutostartEntry {
     std::string app;
     std::filesystem::path workDir;
     std::filesystem::path file;
+    std::string changed;
 };
 std::vector<AutostartEntry> autostartEntries();
 
@@ -40,3 +41,6 @@ int autostartOn(const std::string& appPath, bool showPlan = true);
 
 // Print every autostart entry anchorbolt has written (for `anchorbolt where`).
 void autostartListForWhere(std::ostream& out);
+
+AutostartEntry readAutostartEntry(const std::filesystem::path& file, bool unit);
+std::string autostartContent(const std::filesystem::path& app, const std::filesystem::path& program, bool unit);
