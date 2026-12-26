@@ -209,16 +209,23 @@ bool oidcDocument(const httplib::Request& req, httplib::Response& res) {
 
 
 // --- venue endpoint replies (/api/v/, Proto.h, docs/PROTOCOL.md) ----------------
-// Every reply there is JSON with "proto"; an error is {ok:false, error,
-// message, proto, version}, plus any fields in `extra`.
+// All venue replies carry the server's range and the number chosen for this
+// request. Early errors use protoMax because no request range was read.
+Json venueFields(const httplib::Response& res, Json body) {
+    auto number = res.user_data.get<proto::Number>("proto");
+    body.update(proto::fields(g_protoRange, number ? *number : g_protoRange.max));
+    return body;
+}
+
+// Errors also carry the server's AnchorBolt version and any fields in extra.
 void venueError(httplib::Response& res, int status, const string& code, const string& message,
                 const Json& extra = Json()) {
     Json j = {{"ok", false}, {"error", code}, {"message", message},
-              {"proto", proto::kProto}, {"version", kAnchorboltVersion}};
+              {"version", kAnchorboltVersion}};
     if (extra.is_object())
         for (auto& [k, v] : extra.items()) j[k] = v;
     res.status = status;
-    res.set_content(dumpSafeS(j), "application/json");
+    res.set_content(dumpSafeS(venueFields(res, std::move(j))), "application/json");
 }
 
 // The error code for a status that came without our JSON (httplib's own 413
@@ -458,6 +465,7 @@ private:
 void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                         const ServeOptions& opt, const fs::path& dataDir,
                         shared_ptr<oidc::Client> oidcClient, const atomic<bool>* precheck) {
+    g_protoRange = opt.protoRange;
     auto bodyRefusal = [](const httplib::Request& req, httplib::Response& res,
                           int status, const string& message) {
         if (req.path.rfind(proto::kPrefix, 0) == 0)
@@ -1720,37 +1728,39 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     });
 
     // ---- venue endpoints (/api/v/, docs/PROTOCOL.md) ----------------------------
-    // Every venue request says proto 0 and its AnchorBolt version (Proto.h):
-    // a JSON body in "proto" / "version", a framed body (Frames.h) in its
-    // first item's header. Anything else (another version, another protocol,
-    // or a request that says neither) is refused with 400 version_mismatch
-    // and a message that names both versions; the server log says it once
-    // per app and venue version. True = refused (the reply is set).
+    // Requests name their wire number and supported range, in the JSON body
+    // or the first framed header. The request number must be in both ranges;
+    // accepted replies choose the upper overlap. Refusals get 400 version_mismatch,
+    // logged once per app and what it said. The version is only for the dashboard.
     auto protoRefused = [](const httplib::Request& req, httplib::Response& res, const string& id,
-                           const Json& said) {
-        string p, v;
-        if (said.is_object() && said.contains("proto")) p = jsafe::shown(said["proto"]);
-        v = jsafe::str(said, "version");
-        if (p == to_string(proto::kProto) && v == kAnchorboltVersion) return false;
-        if (p.size() > 32) p = p.substr(0, 32);
-        if (v.size() > 32) v = v.substr(0, 32);
+                           const Json& said, bool preAuth = false) {
+        auto decision = proto::checkRequest(said, g_protoRange, proto::processRange());
+        res.user_data.set("proto", decision.replyProto);
+        if (decision.number) return false;
         static mutex warnedMu;
-        static set<string> warned;   // "<app> <version> <proto>"
-        static bool full = false;    // the cap was reached: said once, then silent
-        constexpr size_t kMaxWarned = 4096;
+        struct Reports { set<string> seen; bool full = false; };
+        static Reports apps, bootstrap;   // app + version + protocol fields
+        auto& warned = preAuth ? bootstrap : apps;
+        const size_t limit = preAuth ? 256 : 4096;
         bool first = false, nowFull = false;
+        auto version = said.find("version");
+        string versionKey = version != said.end() && version->is_string()
+                                ? proto::versionField(said) : proto::fieldText(said, "version");
+        string key = Json::array({id, versionKey, proto::fieldText(said, "proto"),
+                                  proto::fieldText(said, "protoMin"), proto::fieldText(said, "protoMax")}).dump(
+                                      -1, ' ', false, Json::error_handler_t::replace);
         {
             lock_guard<mutex> lock(warnedMu);
-            string key = id + " " + v + " " + p;
-            if (warned.size() < kMaxWarned) first = warned.insert(key).second;
-            else if (!full && !warned.count(key)) nowFull = full = true;
+            if (warned.seen.size() < limit) first = warned.seen.insert(key).second;
+            else if (!warned.full && !warned.seen.count(key)) nowFull = warned.full = true;
         }
-        string text = proto::mismatchText(p, v);
+        const string& text = decision.message;
         if (first)
             logWarning("anchorbolt") << "'" << id << "' sent " << req.path << ": " << text;
         if (nowFull)
-            logWarning("anchorbolt") << "version mismatches from " << kMaxWarned
-                                     << " app / version pairs logged; further ones are answered 400 "
+            logWarning("anchorbolt") << "version mismatches from " << limit
+                                     << (preAuth ? " pairing / whoami" : " app")
+                                     << " / protocol reports logged; further ones are answered 400 "
                                         "but not logged until serve restarts";
         venueError(res, 400, proto::kErrVersionMismatch, text);
         return true;
@@ -1785,7 +1795,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
 
     // Venue pairing: redeem the code, mint an agent token for its app, hand
     // both back. `anchorbolt start --pair` calls this before it does anything.
-    // A request of another version is refused before the code is looked at,
+    // An incompatible protocol is refused before the code is looked at,
     // so the code is not used up.
     routes.Post("/api/v/pair", [dataDir, protoRefused, jsonRefused](const httplib::Request& req, httplib::Response& res) {
         if (codeGuardBlocked()) {
@@ -1795,7 +1805,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!venueContentType(req, res, "application/json")) return;
         Json body;
         if (jsonRefused(req, res, body)) return;
-        if (protoRefused(req, res, "(pairing)", body)) return;
+        if (protoRefused(req, res, "(pairing)", body, true)) return;
         string credential;
         try { credential = "tc-" + secret::mint(); }
         catch (const osrandom::Unavailable&) {
@@ -1818,7 +1828,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         string tok = token::mintAgent(dataDir.string(), app, credential);
         if (tok.empty()) { venueError(res, 500, proto::kErrServerError, "could not mint token"); return; }
         logNotice("anchorbolt") << "paired app '" << app << "' via code";
-        res.set_content(dumpSafeS(Json({{"ok", true}, {"proto", proto::kProto}, {"app", app}, {"token", tok}})),
+        res.set_content(dumpSafeS(venueFields(res, {{"ok", true}, {"app", app}, {"token", tok}})),
                         "application/json");
     });
 
@@ -1829,7 +1839,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!venueContentType(req, res, "application/json")) return;
         Json body;
         if (jsonRefused(req, res, body)) return;
-        if (protoRefused(req, res, "(whoami)", body)) return;
+        if (protoRefused(req, res, "(whoami)", body, true)) return;
         string h = req.get_header_value("Authorization");
         const string prefix = "Bearer ";
         bool unreadable = false;
@@ -1841,7 +1851,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             else venueError(res, 401, proto::kErrUnauthorized, "invalid token");
             return;
         }
-        res.set_content(dumpSafeS(Json({{"ok", true}, {"proto", proto::kProto}, {"app", *id}})),
+        res.set_content(dumpSafeS(venueFields(res, {{"ok", true}, {"app", *id}})),
                         "application/json");
     });
 
@@ -1908,7 +1918,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         for (auto& t : r.rdEvents) serveEvent(dataDir, id, "remote-desktop", t);
         if (r.messageSummary) serveMessageSummary(dataDir, id, *r.messageSummary);
         res.status = r.status;
-        res.set_content(dumpSafeS(r.body), "application/json");
+        res.set_content(dumpSafeS(venueFields(res, std::move(r.body))), "application/json");
     });
 
     routes.gate("GET", R"(/api/image/([^/]+)/([^/]+))", [requireRole](auto& req, auto& res) {
@@ -1931,7 +1941,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // Venue push: forwarded log lines (app log + supervisor events). Arrives
     // even while the app itself is down — the supervisor keeps reporting.
     // A batch claims a byte range of one local daily file, ending at "end":
-    // {proto, version, src, file, end, lines, prev, reset?}. The venue
+    // {proto, protoMin, protoMax, version, src, file, end, lines, prev, reset?}. The venue
     // freezes an unconfirmed batch and resends it verbatim (at-least-once).
     //
     // Batches are chained: "prev" is the position the agent
@@ -1941,7 +1951,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // and the agent resumes from there (rewinding when we lost data, e.g. a
     // data dir restored from an older copy). A batch ending exactly at our
     // position is the resend of one whose reply got lost: confirmed, not
-    // appended. Replies are JSON {ok, proto, pos}; a different position is
+    // appended. Replies are JSON {ok, proto, protoMin, protoMax, pos}; a different position is
     // the error log_moved (409) with our "pos". A failed append is answered
     // 507 storage_full and nothing advances, so it is retried instead of
     // being acknowledged and lost.
@@ -1972,7 +1982,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             return p ? Json{{"file", p->first}, {"end", p->second}} : Json();
         };
         auto reply = [&](const pair<string, int64_t>* p) {
-            res.set_content(dumpSafeS(Json{{"ok", true}, {"proto", proto::kProto}, {"pos", posJson(p)}}),
+            res.set_content(dumpSafeS(venueFields(res, {{"ok", true}, {"pos", posJson(p)}})),
                             "application/json");
         };
 
@@ -2808,7 +2818,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // detail, which is held to neither serve's default cap nor the browsers'
     // w. want.remoteDesktop: send the remote desktop report (only while the
     // dashboard shows the links).
-    auto venueReply = [](const string& id, Json cmds) {
+    auto venueReply = [](const httplib::Response& res, const string& id, Json cmds) {
         bool live = false, watched = false;
         int maxWidth = g_liveMaxWidth;
         string mode = "balanced";
@@ -2834,7 +2844,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         }
         Json want = Json::object();
         if (g_rdLinks) want["remoteDesktop"] = true;
-        Json r = {{"proto", proto::kProto}, {"cmds", std::move(cmds)}, {"live", nullptr},
+        Json r = {{"cmds", std::move(cmds)}, {"live", nullptr},
                   {"pollMs", watched ? control::kFastPollMs : control::kIdlePollMs}, {"want", want}};
         if (live) {
             r["live"] = {{"maxWidth", maxWidth}, {"mode", mode}, {"maxWidthSet", g_liveMaxWidthSet},
@@ -2846,7 +2856,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                 if (fw > 0) r["live"]["focus"]["w"] = fw;
             }
         }
-        return r;
+        return venueFields(res, std::move(r));
     };
 
     // Live frames arrived from this app within the last 2 s (the control
@@ -2885,10 +2895,10 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             if (v.is_object() && results.size() < 64) results.push_back(v);
         }
         int64_t uptime = body.contains("uptime") ? jsafe::i64(body, "uptime", -1) : -1;
-        // The version passed the check above; kept for the dashboard.
-        Json cmds = g_agents.poll(id, run, uptime, jsafe::str(body, "version"), acks, results,
+        // The reported AnchorBolt version is kept for the dashboard.
+        Json cmds = g_agents.poll(id, run, uptime, proto::versionField(body), acks, results,
                                   jsafe::boolean(body, "closing"));
-        Json reply = venueReply(id, std::move(cmds));
+        Json reply = venueReply(res, id, std::move(cmds));
         // Keep the connection only while the venue polls fast (Control.h:
         // after a command, while live, when the reply asks); an idle 3 s poll
         // would hold a worker for the whole keep-alive timeout for nothing.
@@ -2900,7 +2910,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     });
 
     // Venue -> server: one live frame, framed (Frames.h): the batch header
-    // {proto, version, run, uptime, ack}, the frame {frame, at, step,
+    // {proto, protoMin, protoMax, version, run, uptime, ack}, the frame {frame, at, step,
     // window?} with its JPEG, and while a browser's mouse is over the frame
     // the full-resolution crop {crop:{x,y,w,h,sourceWidth,sourceHeight}}
     // with its JPEG (kept with that frame only). Items past the crop are
@@ -3008,7 +3018,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             }
         }
         Json cmds = g_agents.poll(id, run, uptime, "", acks, Json::array(), false);
-        res.set_content(dumpSafeS(venueReply(id, std::move(cmds))), "application/json");
+        res.set_content(dumpSafeS(venueReply(res, id, std::move(cmds))), "application/json");
     });
 
     // Dashboard -> venue: live-view input (mouse / key tool calls), queued and

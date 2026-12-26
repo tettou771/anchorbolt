@@ -1,14 +1,14 @@
 #pragma once
 // The command channel between `anchorbolt start` (venue) and
 // `anchorbolt-server serve`, over plain HTTP (docs/PROTOCOL.md). Every
-// request carries the protocol number and the venue's version (Proto.h).
+// request carries the protocol number, range and venue's version (Proto.h).
 //
 // The venue polls POST /api/v/<app>/control (JSON; every 3 s, every 0.5 s
 // while busy) and, while a browser watches, POSTs live frames to
-// /api/v/<app>/live (framed, Frames.h: a batch header {proto, version, run,
-// uptime, ack}, then the frame {frame, at, step, window?} + JPEG and maybe
-// the crop {crop:{x,y,w,h,sourceWidth,sourceHeight}} + JPEG). The reply of
-// either is {proto, cmds, live, pollMs, want}: the commands for this venue,
+// /api/v/<app>/live (framed, Frames.h: a batch header {proto, protoMin,
+// protoMax, version, run, uptime, ack}, then the frame {frame, at, step,
+// window?} + JPEG and maybe the crop {crop:{x,y,w,h,sourceWidth,sourceHeight}} + JPEG). The reply of
+// either is {proto, protoMin, protoMax, cmds, live, pollMs, want}: commands,
 // whether to stream, how soon to poll, and what else the server wants (e.g.
 // want.remoteDesktop). The venue acknowledges commands in its next request
 // and posts results on the control endpoint.
