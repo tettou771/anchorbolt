@@ -95,8 +95,24 @@ finish() {
 ready() { kill -0 "$1" 2>/dev/null && [ "$(curl -s --max-time 1 -o /dev/null -w '%{http_code}' "$2/")" = 200 ]; }
 listen_backlog() {  # port, requested minimum
     local port=$1 minimum=$2 cap listeners
+    if [ "$(uname -s)" = Darwin ]; then
+        # netstat -L prints qlen/incqlen/maxqlen for each listener. Under some
+        # parents (seen: Homebrew python) it prints nothing and still exits 0.
+        if ! cap=$(sysctl -n kern.ipc.somaxconn) || ! listeners=$(netstat -anL -p tcp) || [ -z "$listeners" ]; then
+            result SKIP "k. listen backlog: netstat or sysctl shows nothing here"
+            return
+        fi
+        [ "$cap" -ge "$minimum" ] || minimum=$cap
+        listeners=$(awk -v a="127.0.0.1.$port" '$2 == a {split($1, q, "/"); print q[3]}' <<< "$listeners")
+        if [[ $listeners =~ ^[0-9]+$ ]] && [ "$listeners" -ge "$minimum" ]; then
+            result PASS "k. port $port listener queue limit $listeners, at least $minimum"
+        else
+            result FAIL "k. port $port listener missing or queue limit below $minimum (got '$listeners')"
+        fi
+        return
+    fi
     if [ "$(uname -s)" != Linux ]; then
-        result SKIP "k. listen backlog: effective Send-Q check needs Linux ss"
+        result SKIP "k. listen backlog: effective Send-Q check needs Linux ss or macOS netstat"
         return
     fi
     if ! command -v ss >/dev/null; then
