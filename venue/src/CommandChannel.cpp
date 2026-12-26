@@ -171,9 +171,8 @@ struct CommandChannel::Core {
                 sent.swap(results);
             }
             bareNext = false;
-            Json body = {{"proto", proto::kProto}, {"version", proto::venueVersion()},
-                         {"run", run}, {"uptime", machineUptimeSec()},
-                         {"ack", acks}, {"results", sent}};
+            Json body = venueRequest({{"run", run}, {"uptime", machineUptimeSec()},
+                                      {"ack", acks}, {"results", sent}});
             if (last) body["closing"] = true;
             long timeout = last ? max<long>(1, (long)chrono::duration_cast<chrono::seconds>(
                                                deadline - chrono::steady_clock::now()).count())
@@ -186,8 +185,7 @@ struct CommandChannel::Core {
             Json j = Json::parse(res.body, nullptr, false);
             lock.lock();
             int st = res.statusCode;
-            bool ok = st == 200 && j.is_object() && j.contains("proto") &&
-                      jsafe::i64(j, "proto", -1) == proto::kProto;
+            bool ok = st == 200 && noteProtocol(j);
             auto now = chrono::steady_clock::now();
             // A small request: the live ladder's round trip floor.
             if (ok) ladder.roundTrip(chrono::duration<double, milli>(now - sentAt).count());
@@ -1064,9 +1062,8 @@ struct CommandChannel::Core {
             ++uploading;
             lock.unlock();
             string body;
-            frames::append(body, dumpSafe(Json{{"proto", proto::kProto}, {"version", proto::venueVersion()},
-                                               {"run", run}, {"uptime", machineUptimeSec()},
-                                               {"ack", acks}}));
+            frames::append(body, dumpSafe(venueRequest({{"run", run}, {"uptime", machineUptimeSec()},
+                                                       {"ack", acks}})));
             Json fh = {{"frame", no}, {"at", at}, {"step", step}};
             if (!window.is_null()) fh["window"] = window;
             frames::append(body, dumpSafe(fh), jpg);
@@ -1079,8 +1076,7 @@ struct CommandChannel::Core {
             Json j = Json::parse(res.body, nullptr, false);
             lock.lock();
             --uploading;
-            bool ok = res.statusCode == 200 && j.is_object() && j.contains("proto") &&
-                      jsafe::i64(j, "proto", -1) == proto::kProto;
+            bool ok = res.statusCode == 200 && noteProtocol(j);
             if (!ok) {
                 string why = venueRefusal(res.statusCode, j);
                 if (!why.empty()) noteVersionMismatch("live frames", res.statusCode, why);

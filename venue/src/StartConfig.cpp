@@ -316,14 +316,14 @@ string bootstrapError(const string& what, const string& serverUrl, const tcx::cu
 
 // Ask the fleet server which id this agent token authenticates (POST
 // /api/v/whoami). Lets an app run with just its token and no client-side id.
-// On failure, err says why (a bad token, another version, no /api/v).
+// On failure, err says why (a bad token, incompatible protocols, no /api/v).
 optional<string> resolveIdFromServer(const string& serverUrl, const string& token, string& err) {
     tcx::curl::HttpClient cli;
     cli.setBaseUrl(serverUrl);
     cli.setTimeout(5);
     cli.setBearerToken(token);
     auto res = cli.request("POST", string(proto::kPrefix) + "whoami",
-                           dumpSafe(Json{{"proto", proto::kProto}, {"version", proto::venueVersion()}}),
+                           dumpSafe(venueRequest()),
                            "application/json");
     if (res.statusCode != 200) {
         err = bootstrapError("whoami", serverUrl, res);
@@ -338,6 +338,7 @@ optional<string> resolveIdFromServer(const string& serverUrl, const string& toke
         err = "whoami reply has an invalid app id ([A-Za-z0-9._-]{1,64} expected): is --server a fleet server?";
         return nullopt;
     }
+    noteProtocol(j);
     return id;
 }
 
@@ -349,8 +350,7 @@ bool redeemPairCode(const string& serverUrl, const string& code,
     cli.setBaseUrl(serverUrl);
     cli.setTimeout(5);
     auto res = cli.request("POST", string(proto::kPrefix) + "pair",
-                           dumpSafe(Json{{"proto", proto::kProto}, {"version", proto::venueVersion()},
-                                         {"code", code}}),
+                           dumpSafe(venueRequest({{"code", code}})),
                            "application/json");
     if (res.statusCode != 200) {
         err = bootstrapError("pairing", serverUrl, res);
@@ -372,6 +372,8 @@ bool redeemPairCode(const string& serverUrl, const string& code,
         opt.token.clear();
         return false;
     }
+    // Taken whatever the reply's protocol fields say: the code is used up.
+    noteProtocol(pr);
     return true;
 }
 

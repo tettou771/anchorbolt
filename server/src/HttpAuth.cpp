@@ -925,7 +925,9 @@ int cmdSelftest(const vector<string>& args) {
                     if (cred.wrongType) type = "text/plain";
                     request.set_header("Content-Type", type);
                     if (framed) {
-                        string header = tc::Json{{"proto", proto::kProto}, {"version", kAnchorboltVersion}}.dump();
+                        tc::Json batch = proto::fields(proto::processRange(), proto::processRange().min);
+                        batch["version"] = kAnchorboltVersion;
+                        string header = batch.dump();
                         header.resize(4096 - 8, ' ');
                         frames::append(request.body, header);
                     } else request.body = "{}";

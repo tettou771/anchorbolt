@@ -484,7 +484,7 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
 
     IngestReply out;
     out.status = failed ? 507 : 200;
-    out.body = {{"ok", !failed}, {"proto", proto::kProto}, {"spool", ing->spool},
+    out.body = {{"ok", !failed}, {"spool", ing->spool},
                 {"seq", ing->have.contiguous()}, {"ahead", ing->have.aheadJson()}};
     if (!refused.empty()) out.body["refused"] = refused;
     if (failed) {   // the error shape (Proto.h) plus what did get stored

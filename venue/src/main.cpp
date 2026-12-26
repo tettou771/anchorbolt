@@ -15,6 +15,7 @@
 #include "SendMessage.h"
 #include "AppReply.h"
 #include "common/Cli.h"
+#include "common/Proto.h"
 #include "common/OsRandom.h"
 #include "common/E2E.h"
 
@@ -219,6 +220,8 @@ int main(int argc, char* argv[]) {
         if (cmd == "send-message") return cmdSendMessage(rest);
         if (cmd == kKioskCommand) return cmdKiosk(rest);
         if (cmd == "where") return cmdWhere(rest);
+        // Not in the help: protocol ranges and upgrade advice.
+        if (cmd == "proto-selftest") return proto::cmdSelftest(rest);
         // Not in the help: OS random source and temp-file collision checks.
         if (cmd == "random-selftest") return osrandom::cmdSelftest(rest);
         // Not in the help: the E2E core's known-answer and negative tests
