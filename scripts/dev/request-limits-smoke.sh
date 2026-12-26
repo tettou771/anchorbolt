@@ -451,7 +451,8 @@ headers = ("POST /api/v/fdapp/records HTTP/1.1\r\nHost: 127.0.0.1\r\n"
            "Content-Length: 1000000\r\nConnection: close\r\n\r\n").encode()
 holders, next_byte = [], {}
 def count_limit():
-    count = len(list(pathlib.Path(f"/proc/{pid}/fd").iterdir()))
+    # The limit is on descriptor numbers: one inherited above it takes no slot.
+    count = sum(int(f.name) < 32 for f in pathlib.Path(f"/proc/{pid}/fd").iterdir())
     lines = pathlib.Path(f"/proc/{pid}/limits").read_text().splitlines()
     limit = int(next(line for line in lines if line.startswith("Max open files")).split()[3])
     if limit != 32:
@@ -529,7 +530,7 @@ url, scratch, kind = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]
 output = scratch / ("h-" + kind)
 deadline = time.monotonic() + 5
 while True:
-    count = len(list(pathlib.Path(f"/proc/{int(sys.argv[4])}/fd").iterdir()))
+    count = sum(int(f.name) < 32 for f in pathlib.Path(f"/proc/{int(sys.argv[4])}/fd").iterdir())
     if count == 31 or time.monotonic() >= deadline: break
     time.sleep(0.05)
 args = ["curl", "-s", "--max-time", "10", "-o", str(output) + ".body", "-w", "%{http_code}"]
