@@ -342,6 +342,8 @@ sudo install -D -m 755 -o root -g root server/bin/anchorbolt-server \
 
 `ExecStart` は、このように root が所有するコピー（`/opt` か `/usr/local`）を指してください。`server/bin/anchorbolt-server` のようなビルド出力や作業ツリーを指してはいけません。`ExecStart` のファイルに書き込める人は、サービスのコードを書き換えられます。そこにはサービスユーザー自身も、あなたのログインユーザーも含まれます。更新するときは、新しいビルドで同じ `install` の行を実行し、`sudo systemctl restart anchorbolt` してください。
 
+> **Security:** GCC でビルドした 0.13.0 より古い version の `anchorbolt-server` を AMD の「Zen 5」CPU で動かしたことがある場合は、[GHSA-882q-cv7c-4xmw](https://github.com/tettou771/anchorbolt/security/advisories/GHSA-882q-cv7c-4xmw) を読んで、token を作り直してください。
+
 **ユニット：** `/etc/systemd/system/anchorbolt.service` として保存します：
 
 ```ini
