@@ -580,6 +580,7 @@ async function renderDetail() {
   const noImg = caps.screenshots === false;
   const refused = [['restart', 'restart'], ['call', 'tool calls'], ['update', 'update']]
     .filter(([key]) => caps[key] === false).map(([, label]) => label);
+  if ((app.refuses || []).includes('reboot')) refused.push('reboot');
   document.getElementById('dMcp').textContent = (caps.mcp
     ? 'MCP: ' + caps.mcp + ' · control: ' + (caps.control ? 'yes' : 'no') : '')
     + (noImg ? (caps.mcp ? ' · ' : '') + 'images: off (--no-screenshots at the venue)' : '')

@@ -106,6 +106,9 @@ string venueRefuses(const string& appId, const string& group) {
     if (it == g_apps.end()) return "";
     const auto& refuses = it->second.refuses;
     if (find(refuses.begin(), refuses.end(), group) == refuses.end()) return "";
+    if (group == "reboot")
+        return "refused by the venue: this app was started with --deny-reboot or --monitor-only, or a reboot would start it"
+               " without one of its other refusal options (see the venue's log)";
     return "refused by the venue: this app was started with --deny-" + group + " or --monitor-only";
 }
 

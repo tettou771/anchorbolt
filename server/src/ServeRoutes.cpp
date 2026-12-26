@@ -2363,6 +2363,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                             {"health", st.health},
                             // venue clock minus ours, only when it is off by 30 s or more
                             {"clockSkewSec", abs(st.clockSkewSec) >= 30 ? st.clockSkewSec : 0}});
+            if (!st.refuses.empty()) list.back()["refuses"] = st.refuses;
             // Thumbnail timing, for telling a late frame from a slow interval:
             // age of the newest thumbnail (record times are on our clock,
             // ingest corrects the venue's; a duplicate frame counts), and the
