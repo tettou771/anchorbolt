@@ -60,7 +60,16 @@ FRAMES=application/vnd.anchorbolt.frames
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 result() {  # $1 = PASS/FAIL/SKIP, $2 = text
     RESULTS+=("$1 $2"); log "$1 $2"
-    [ "$1" = FAIL ] && FAILS=$((FAILS + 1))
+    if [ "$1" = FAIL ]; then
+        FAILS=$((FAILS + 1))
+        # The log written last.
+        local serve_log
+        serve_log=$(ls -t "$T"/*serve.log 2>/dev/null | head -n 1)
+        if [ -s "$serve_log" ]; then
+            echo "  last lines of ${serve_log##*/}:"
+            tail -n 15 "$serve_log" | sed 's/^/  | /'
+        fi
+    fi
     [ "$1" = SKIP ] && SKIPS=$((SKIPS + 1))
     return 0
 }
@@ -253,9 +262,12 @@ async def dispose(writer):
     except (OSError, asyncio.TimeoutError):
         pass
 
-async def normal(path, credential="", method="GET", body=b""):
+async def normal(path, credential="", method="GET", body=b"", limit=2):
+    start, phase = time.monotonic(), "connect"
     async def exchange():
+        nonlocal phase
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        phase = f"reply (connected after {time.monotonic() - start:.3f}s)"
         try:
             writer.write(headers(path, credential, method,
                          f"Content-Length: {len(body)}\r\nContent-Type: application/json\r\nConnection: close\r\n") + body)
@@ -263,10 +275,15 @@ async def normal(path, credential="", method="GET", body=b""):
             return await response(reader)
         finally:
             await dispose(writer)
-    return await asyncio.wait_for(exchange(), 2)
+    try:
+        return await asyncio.wait_for(exchange(), limit)
+    except (OSError, EOFError, asyncio.TimeoutError) as error:
+        raise AssertionError(f"{method} {path}: {type(error).__name__} after "
+                             f"{time.monotonic() - start:.3f}s, waiting for {phase}") from error
 
 def session(reply):
-    assert reply[0] == 200, "login failed"
+    # An error's body says why; a 200 is never printed.
+    assert reply[0] == 200, f"login failed: status {reply[0]}, {reply[2][:120]!r}"
     jar = http.cookies.SimpleCookie()
     for key, value in reply[1]:
         if key == "set-cookie": jar.load(value)
@@ -277,7 +294,10 @@ def session(reply):
 async def credential(path):
     # Keep logout probes independent of the session used by /api/apps.
     if cookie and path == "/api/logout":
-        return session(await normal("/api/login", method="POST", body=json.dumps({"token": token}).encode()))
+        start = time.monotonic()
+        reply = await normal("/api/login", method="POST", body=json.dumps({"token": token}).encode())
+        if reply[0] != 200: print(f"  c3 login: status {reply[0]} after {time.monotonic() - start:.3f}s", flush=True)
+        return session(reply)
     return cookie
 
 def validate(reply, expected, path):
@@ -365,7 +385,7 @@ async def hold(expected):
     async def apps():
         while time.monotonic() < end:
             start = time.monotonic()
-            reply = await asyncio.wait_for(normal("/api/apps", cookie), 1)
+            reply = await normal("/api/apps", cookie, limit=1)
             elapsed = time.monotonic() - start
             print(f"  hold GET /api/apps: status={reply[0]}, {elapsed:.3f}s", flush=True)
             assert reply[0] == 200 and elapsed < 1, "apps stalled under load"
