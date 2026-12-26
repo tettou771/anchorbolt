@@ -200,18 +200,9 @@ Json loadApps(const string& dataDir, bool* bad = nullptr) {
 
 constexpr int kRosterMaxUnreadableSec = 120;
 
-// ANCHORBOLT_TEST_ROSTER_LIMIT_SEC replaces the two minutes: a TEST HOOK ONLY.
+// ANCHORBOLT_TEST_ROSTER_LIMIT_SEC can only shorten the two minutes; invalid values are ignored.
 int rosterLimitSec() {
-    static const int limit = [] {
-        const char* v = getenv("ANCHORBOLT_TEST_ROSTER_LIMIT_SEC");
-        int n = 0;
-        if (v) {
-            auto end = v + strlen(v);
-            auto parsed = from_chars(v, end, n);
-            if (parsed.ec == errc{} && parsed.ptr == end && n > 0) return n;
-        }
-        return kRosterMaxUnreadableSec;
-    }();
+    static const int limit = token::parseRosterLimitSec(getenv("ANCHORBOLT_TEST_ROSTER_LIMIT_SEC"));
     return limit;
 }
 
@@ -643,6 +634,17 @@ string mixedLayoutProblem(const string& dataDir) {
 
 void setRosterClockForTest(function<chrono::steady_clock::time_point()> clock) {
     g_rosterClockForTest = std::move(clock);
+}
+
+int parseRosterLimitSec(const char* value) {
+    if (value) {
+        int n = 0;
+        auto end = value + strlen(value);
+        auto parsed = from_chars(value, end, n);
+        if (parsed.ec == errc{} && parsed.ptr == end && n > 0)
+            return min(n, kRosterMaxUnreadableSec);
+    }
+    return kRosterMaxUnreadableSec;
 }
 
 string lastRegistryProblem() { return g_registryProblem; }

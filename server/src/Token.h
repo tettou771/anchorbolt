@@ -85,6 +85,8 @@ std::string mixedLayoutProblem(const std::string& dataDir);
 
 // Selftest hook: replace the steady clock before using the roster, without concurrent readers.
 void setRosterClockForTest(std::function<std::chrono::steady_clock::time_point()> clock);
+// Parse the test limit: positive seconds capped at 120; missing or invalid means 120.
+int parseRosterLimitSec(const char* value);
 
 // --- agent tokens ---
 

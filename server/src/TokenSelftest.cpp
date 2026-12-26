@@ -166,6 +166,17 @@ int cmdSelftest(const vector<string>& args) {
     const OidcSession origin{"https://issuer.example", "alice-sub", 123};
     try {
         {
+            struct Row { const char* value; int want; };
+            const Row rows[] = {
+                {nullptr, 120}, {"", 120}, {"8", 8}, {"119", 119}, {"120", 120},
+                {"121", 120}, {"999999", 120}, {"99999999999999999999", 120},
+                {"0", 120}, {"-5", 120}, {"8s", 120}, {" 8", 120}, {"abc", 120},
+            };
+            for (const auto& row : rows)
+                check("roster limit " + (row.value ? "'" + string(row.value) + "'" : "null"),
+                      parseRosterLimitSec(row.value) == row.want);
+        }
+        {
             auto now = chrono::steady_clock::time_point{};
             LogThrottle throttle([&] { return now; });
             check("registry log first failure logs", throttle.record("operators.json") == 1);
