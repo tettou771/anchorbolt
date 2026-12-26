@@ -610,7 +610,7 @@ this venue's version now`.
 | JSON records per request (venue) | 512 KiB of their spooled lines |
 | one records request (venue) | 8 MiB in all, the first record always fits |
 | event type | `[A-Za-z0-9._-]{1,32}`, except `.` and `..` (otherwise refused: `invalid event type`) |
-| venue `alert` / `note` events per app | `serve --messages-per-min <n>` (0–10000, default 0 = no limit); shared 60 s window from the first message; excess settled without rows, not listed in `refused` |
+| venue `alert` / `note` events per app | `serve --messages-per-min <n>` (0–10000, default 1000, 0 = no limit); shared 60 s window from the first message; excess settled without rows, not listed in `refused` |
 | thumb / image / other-kind body | 4 MiB (refused) |
 | status image names per app | 32 (a new name past that is refused) |
 | other kinds per app | 16 (refused); 1000 files per kind kept |

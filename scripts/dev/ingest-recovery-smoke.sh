@@ -112,7 +112,11 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 start_serve() {  # [binary]
-    "${1:-$SBIN}" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
+    local binary=${1:-$SBIN}
+    set --
+    # The unpaced alert stream tests recovery; older servers have no message cap.
+    [ "$binary" = "$SBIN" ] && set -- --messages-per-min 0
+    "$binary" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     local deadline=$((SECONDS + 30))
     while [ "$SECONDS" -lt "$deadline" ]; do

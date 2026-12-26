@@ -113,7 +113,7 @@ static void printHelp(bool verbose) {
         "                     over it they are accepted from the venue but not stored,\n"
         "                     listed or notified, and when the minute ends one summary\n"
         "                     event with the real counts is stored (and notified if it\n"
-        "                     includes alerts) (default 0 = no limit)\n"
+        "                     includes alerts) (default 1000; 0 = no limit)\n"
         "  --bind <addr>      IPv4 address to listen on, for both the HTTP port and the\n"
         "                     command channel (default: all interfaces). E.g. 127.0.0.1\n"
         "                     behind a reverse proxy on the same machine.\n"

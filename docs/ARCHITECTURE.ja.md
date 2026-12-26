@@ -687,7 +687,7 @@ Alerts if the app is offline during these hours. AnchorBolt does not start or st
 
 note は通知先に送りません。遅れて届いたイベントのまとめにも含めません。`origin: "cli"` の alert は、venue とサーバーの両方で `send-message: <text>` として通知します。venue は上記の600秒の条件を適用し、サーバーは自身の時刻とメッセージ数の制限を適用します。
 
-`serve --messages-per-min <n>`（デフォルト 0 = 上限なし、最大10000）は、出所に関係なく venue の `alert` と `note` をすべて合わせてアプリごとに制限します：アプリの alert（`tc_get_alerts`）、`send-message`、スーパーバイザー自身のまれな alert（例：`reboot failed: ...`）も含みます。窓は最初のメッセージから60秒で、単発のメッセージはすぐ受け付けます。行を書けなかったメッセージ（ディスクフルで `507` になる場合など）は上限の件数に含めず、再送で二重に数えません。超えた分は `refused` に載せずに受信確認しますが、保存・一覧表示・通知はせず、件数と時刻の範囲だけを持ちます。窓が閉じるとき——期限後の次の records リクエスト、サーバーの10秒ごとの watcher、または serve の正常終了時——超えた分があれば、`origin: "server"` と実際の合計を持つイベントを1件だけ保存します：`<n> messages not shown (limit <N>/min): <a> alert, <b> note; received ..., made ...`。範囲は受信時刻と補正後の作成時刻です。数えた中に alert が1件でもあれば、まとめは `alert` として通知し、バッジにも加算します。そうでなければ `note` です。件数はメモリにだけ持ちます。イベントの型が `restart`、`up`、`down`、`update`、`stop` のもの、サーバーが作るイベント、venue 側の通知先は制限の対象外です。
+`serve --messages-per-min <n>`（デフォルト1000、0 = 上限なし、最大10000）は、出所に関係なく venue の `alert` と `note` をすべて合わせてアプリごとに制限します：アプリの alert（`tc_get_alerts`）、`send-message`、スーパーバイザー自身のまれな alert（例：`reboot failed: ...`）も含みます。窓は最初のメッセージから60秒で、単発のメッセージはすぐ受け付けます。行を書けなかったメッセージ（ディスクフルで `507` になる場合など）は上限の件数に含めず、再送で二重に数えません。超えた分は `refused` に載せずに受信確認しますが、保存・一覧表示・通知はせず、件数と時刻の範囲だけを持ちます。窓が閉じるとき——期限後の次の records リクエスト、サーバーの10秒ごとの watcher、または serve の正常終了時——超えた分があれば、`origin: "server"` と実際の合計を持つイベントを1件だけ保存します：`<n> messages not shown (limit <N>/min): <a> alert, <b> note; received ..., made ...`。範囲は受信時刻と補正後の作成時刻です。数えた中に alert が1件でもあれば、まとめは `alert` として通知し、バッジにも加算します。そうでなければ `note` です。件数はメモリにだけ持ちます。イベントの型が `restart`、`up`、`down`、`update`、`stop` のもの、サーバーが作るイベント、venue 側の通知先は制限の対象外です。
 
 ### 実際に何が、いつ通知されるのか
 

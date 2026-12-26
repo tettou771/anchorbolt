@@ -242,8 +242,8 @@ health の周期で drain され、各エントリは通知シンク（Slack / D
 …）を発火します。文字通り誰かのスマホまで届き得ます。メッセージは自分の
 ログにも書いてください — supervisor が居なくてもローカルに残るべきものです。
 サーバーは出所に関係なく venue の `alert` / `note` をすべて合わせて、アプリごとの
-1分間の件数を制限できます（`--messages-per-min`）。このアプリの alert
-（`tc_get_alerts`）、`send-message`、supervisor 自身のまれな alert
+1分間の件数を制限します（`--messages-per-min`、デフォルト1000、0 = 上限なし）。
+このアプリの alert（`tc_get_alerts`）、`send-message`、supervisor 自身のまれな alert
 （例：`reboot failed: ...`）も含みます。窓が閉じると上限を超えた分のまとめを
 1件保存します。イベントの型が `restart`、`up`、`down`、`update`、`stop` のものと、
 サーバーが作るイベントは制限しません。venue 側の通知先は独立して発火します。

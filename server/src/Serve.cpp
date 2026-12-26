@@ -193,7 +193,7 @@ mutex g_serveNotifierMutex;
 // with what was stored, and the venue sends the rest again.
 
 int g_notifyWithinSec = 600;
-int g_messagesPerMin = 0;
+int g_messagesPerMin = kDefaultMessagesPerMin;
 // ANCHORBOLT_TEST_MSG_WINDOW_SEC replaces the minute: a TEST HOOK ONLY.
 int64_t g_messageWindowMs = 60000;
 map<string, shared_ptr<RecIngest>> g_recIngest;

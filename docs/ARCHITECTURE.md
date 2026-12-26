@@ -2327,7 +2327,7 @@ Alerts with `origin: "cli"` are notified as `send-message: <text>` on both
 the venue and the server. The venue applies the 600 s age rule above; the
 server applies its own age and message limits.
 
-`serve --messages-per-min <n>` (default 0 = no limit, maximum 10000) limits
+`serve --messages-per-min <n>` (default 1000, 0 = no limit, maximum 10000) limits
 every venue `alert` and `note` event together per app, whatever produced it:
 app alerts (`tc_get_alerts`), `send-message`, and the supervisor's own rare
 alerts (for example, `reboot failed: ...`). The 60 s window starts with the
