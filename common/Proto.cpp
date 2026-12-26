@@ -88,8 +88,8 @@ optional<Number> replyNumber(const Json& reply, Range own) {
     return n;
 }
 
-static string asciiText(string_view text) {
-    string result(text.substr(0, 32));
+static string asciiText(string_view text, size_t limit = 32) {
+    string result(text.substr(0, limit));
     for (char& c : result)
         if ((unsigned char)c < 0x20 || (unsigned char)c > 0x7e) c = '?';
     return result;
@@ -118,12 +118,6 @@ string versionField(const Json& j) {
     auto it = j.find("version");
     if (it == j.end() || !it->is_string()) return "";
     return asciiText(it->get_ref<const string&>());
-}
-static string logText(string text, size_t limit) {
-    text.resize(min(text.size(), limit));
-    for (char& c : text)   // one log line, whatever the peer sent
-        if ((unsigned char)c < 0x20 || c == 0x7f) c = '?';
-    return text;
 }
 static string versionText(const Json& j) {
     string v = versionField(j);
@@ -170,7 +164,7 @@ Decision checkRequest(const Json& request, Range server, Range build) {
 
 string venueMismatch(const Json& reply, Range venue) {
     if (!reply.is_object() || !reply.contains("proto") || !reply["proto"].is_number_integer()) {
-        string message = logText(jsafe::str(reply, "message"), 1000);
+        string message = asciiText(jsafe::str(reply, "message"), 1000);
         return message.empty() ? "AnchorBolt version mismatch" : message;
     }
     return "AnchorBolt version mismatch: this fleet server (`anchorbolt-server serve`, " + versionText(reply) +

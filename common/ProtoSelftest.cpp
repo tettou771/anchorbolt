@@ -309,7 +309,9 @@ int cmdSelftest(const vector<string>&) {
     j["message"] = "before" + controls + "after";
     expect("sanitize server message", venueMismatch(j, own) == "before" + string(33, '?') + "after");
     j["message"] = "UTF-8: 日本語";
-    expect("server message keeps UTF-8", venueMismatch(j, own) == "UTF-8: 日本語");
+    expect("server message non-ASCII", venueMismatch(j, own) == "UTF-8: " + string(9, '?'));
+    j["message"] = " ~\x7f\x80\x9b\xff ~";
+    expect("server message printable ASCII bounds", venueMismatch(j, own) == " ~???? ~");
     expect("malformed server range", !readRange(Json{{"protoMin", "0.15"}, {"protoMax", 0}}));
     expect("reversed server range", !readRange(Json{{"protoMin", "0.16"}, {"protoMax", "0.14"}}));
     expect("valid server range", readRange(fields(own, own.max)).has_value());

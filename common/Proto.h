@@ -76,7 +76,8 @@ Decision checkRequest(const tc::Json& request, Range server, Range build);
 std::string fieldText(const tc::Json& j, const char* key);
 // A string version only, at most 32 bytes of printable ASCII.
 std::string versionField(const tc::Json& j);
-// Text for a version_mismatch reply, bounded and safe for a single log line.
+// Text for a version_mismatch reply; at most 1000 printable ASCII bytes of the
+// server's message, on a single log line.
 std::string venueMismatch(const tc::Json& reply, Range venue);
 int cmdSelftest(const std::vector<std::string>& args);
 
