@@ -96,6 +96,38 @@ Json parse(const string& text) noexcept {
     }
 }
 
+// Older apps send replies over 16 KB as headers, then body, without TCP_NODELAY.
+// On a reused connection Nagle holds the body for the headers' delayed ACK:
+// 40 ms on Linux (measured: 30 -> 13 fps), up to 200 ms on Windows.
+// A new connection ACKs at once, so older apps get one connection per capture.
+// git describe's release tag, optional distance/hash, and optional dirty mark.
+bool keepsCaptureConnections(const string& version) noexcept {
+    size_t i = 0;
+    auto number = [&](uint64_t& n) {
+        size_t start = i;
+        n = 0;
+        while (i < version.size() && version[i] >= '0' && version[i] <= '9') {
+            unsigned digit = version[i++] - '0';
+            if (n > (numeric_limits<uint64_t>::max() - digit) / 10) return false;
+            n = n * 10 + digit;
+        }
+        return i > start && (i - start == 1 || version[start] != '0');
+    };
+    auto take = [&](char c) { return i < version.size() && version[i++] == c; };
+    uint64_t major, minor, patch, distance;
+    if (!take('v') || !number(major) || !take('.') || !number(minor) ||
+        !take('.') || !number(patch)) return false;
+    if (i < version.size() && version.compare(i, 6, "-dirty") != 0) {
+        if (!take('-') || !number(distance) || !take('-') || !take('g')) return false;
+        size_t start = i;
+        while (i < version.size() && ((version[i] >= '0' && version[i] <= '9') ||
+               (version[i] >= 'a' && version[i] <= 'f') || (version[i] >= 'A' && version[i] <= 'F'))) ++i;
+        if (i == start) return false;
+    }
+    if (version.compare(i, 6, "-dirty") == 0) i += 6;
+    return i == version.size() && (major > 0 || minor > 9 || (minor == 9 && patch >= 2));
+}
+
 Health readHealth(const Json& h, Problems& problems) {
     Health out;
     if (!h.is_object()) {
@@ -109,6 +141,11 @@ Health readHealth(const Json& h, Problems& problems) {
                  jsafe::u64(h, "pid") > 4294967295ULL)
             problems.push_back("health: \"pid\" is out of range");
         else out.pid = (int64_t)jsafe::u64(h, "pid");
+    }
+    auto version = h.find("version");
+    if (version != h.end() && version->is_string()) {
+        const auto& v = version->get_ref<const string&>();
+        if (!v.empty() && v.size() <= 64) out.version = v;
     }
     auto level = h.find("toolLevel");
     if (level != h.end()) {
@@ -322,7 +359,35 @@ int cmdSelftest(const vector<string>&) {
             }
         }
     }
+    const vector<pair<string, bool>> versions = {
+        {"v0.9.0", false}, {"v0.9.1", false}, {"v0.9.2", true}, {"v0.9.3", true},
+        {"v0.9.10", true}, {"v0.10.0", true}, {"v1.0.0", true}, {"v10.0.0", true},
+        {"v0.9.2-dirty", true}, {"v0.9.1-327-g50985a1e5", false},
+        {"v0.9.2-3-gabcdef0-dirty", true}, {"v0.9.2-3-gabcdef0", true},
+        {"v0.9.1-dirty", false}, {"v0.9.2-0-gABCDEF0", true},
+        {"", false}, {"unknown", false}, {"50985a1e5", false},
+        {"v0.10.0-rc1", false}, {" v0.9.2", false}, {"v0.9.2 ", false},
+        {"v0.9.2\n", false}, {"v0. 9.2", false}, {"0.9.2", false},
+        {"v0.9", false}, {"v0.9.", false}, {"v0.9.02", false}, {"v00.9.2", false}, {"v0.09.2", false}, {"v.9.2", false}, {"v0..2", false},
+        {"v-1.9.2", false}, {"v0.+9.2", false}, {"v0.9.2.1", false},
+        {"v0.9.2-3", false}, {"v0.9.2-3-g", false}, {"v0.9.2-3-gxyz", false},
+        {"v0.9.2--gabc", false}, {"v0.9.2-3-abc", false},
+        {"v0.9.2-dirty-3-gabc", false}, {"v0.9.2-dirty-dirty", false},
+        {"v0.9.2-3-gabc-dirty-extra", false}, {string("v0.9.2\0", 7), false},
+        {"v18446744073709551615.0.0", true},
+        {"v18446744073709551616.0.0", false}, {"v0.18446744073709551616.2", false},
+        {"v0.9.18446744073709551616", false}, {"v0.9.2-18446744073709551616-gabc", false}
+    };
+    for (const auto& v : versions)
+        expect("capture connections: " + v.first, keepsCaptureConnections(v.first) == v.second);
     Problems p;
+    expect("version absent", readHealth(Json::object(), p).version.empty() && p.empty());
+    for (const Json& v : vector<Json>{nullptr, true, 1, 1.5, Json::array(), Json::object(), "", string(65, 'a'), string(1024 * 1024, 'a')}) {
+        expect("bad version quiet", readHealth({{"version", v}}, p).version.empty() && p.empty());
+    }
+    for (const string& v : vector<string>{"v0.9.2", "unknown", "a", string(64, 'a'), string("v0\0\n", 4)}) {
+        expect("version preserved", readHealth({{"version", v}}, p).version == v && p.empty());
+    }
     Json h = {{"pid", 123}, {"fps", 59.5}, {"width", 1280}, {"height", 720},
               {"cpuSeconds", 2.5}, {"toolLevel", "ReadOnly"}};
     auto health = readHealth(h, p);

@@ -7,23 +7,12 @@ namespace startimpl {
 extern const char* const kAppMcpHost;   // defined in AppMcp.cpp
 
 // At most this many connections from start to the app's MCP server at once.
-// TrussC serves MCP on 4 worker threads (tcMcpLimits.h `workers`), and
-// cpp-httplib keeps each keep-alive connection on its worker, idle ones too
-// (up to its 5 s keep-alive timeout): with all 4 taken, every new connection
-// waits (TrussC #2019). 3 leaves one worker for everyone else: an AI's tool
-// call, a person's MCP client.
+// Older TrussC MCP servers have 4 workers, v0.9.2 has 8. A kept
+// connection holds a worker even while idle; 3 leaves room for other clients.
 constexpr int kMaxAppConnections = 3;
 
-// Live captures keep their connection between calls only when this is true.
-// TrussC's MCP server (cpp-httplib without TCP_NODELAY) sends a reply over
-// 16 KB as two sends, headers then body. On a kept connection Nagle holds a
-// body shorter than one TCP segment (a 960 px frame, ~50 KB of base64 on
-// loopback) until start ACKs the headers, and start's delayed ACK waits for
-// it: 40 ms a frame on Linux (measured: 30 -> 13 fps), up to 200 ms on
-// Windows. A new connection ACKs at once (quick ACK at its start), so each
-// capture opens its own until TrussC's MCP server sets TCP_NODELAY. The
-// command runner's replies (input) are small: one send, no such wait.
-constexpr bool kCaptureKeepAlive = false;
+// False until this app launch's health reply identifies TrussC v0.9.2 or later.
+bool captureKeepsConnections();
 
 // Cancels a wait for a slot (stop, live stopped). Must not take a lock
 // that is held while calling into the budget (Core::mu): atomics only.
@@ -101,6 +90,18 @@ private:
 };
 extern AppConnBudget g_appConns;   // defined in Start.cpp
 
+// Capture clients may retry a failed reused connection; all their calls are read-only.
+struct AppClient : httplib::Client {
+    AppClient(int port, bool retry) : httplib::Client(kAppMcpHost, port), retry(retry) {
+        set_socket_options([this](socket_t) { freshSocket = true; });
+    }
+    httplib::Result post(const httplib::Headers& headers, const string& body);
+
+    bool retry;
+    bool freshSocket = false;
+    int readSec = 0;
+};
+
 // One keep-alive connection to the app's MCP server and its slot in
 // g_appConns. Requests on it reuse the connection until close() (or the
 // app's keep-alive timeout, after which the next request reconnects). The
@@ -121,7 +122,7 @@ public:
             return false;
         held_ = true;
         if (!cli_) {
-            cli_ = make_unique<httplib::Client>(kAppMcpHost, port_);
+            cli_ = make_unique<AppClient>(port_, capture_);
             cli_->set_keep_alive(true);   // httplib's default sends Connection: close per request
             // httplib writes a request's headers and body in two sends. On a
             // reused connection Nagle holds the body until the app ACKs the
@@ -142,7 +143,8 @@ public:
     }
     bool isOpen() const { return held_; }
     // Only while open. The read timeout is per caller: set it before a call.
-    httplib::Client& cli(int readSec) {
+    AppClient& cli(int readSec) {
+        cli_->readSec = readSec;
         cli_->set_read_timeout(readSec, 0);
         return *cli_;
     }
@@ -151,8 +153,11 @@ private:
     int port_;
     bool capture_;
     bool held_ = false;
-    unique_ptr<httplib::Client> cli_;
+    unique_ptr<AppClient> cli_;
 };
+
+// Called only by the supervision loop, after a healthy reply.
+void noteAppVersion(const string& version);
 
 // App discovery is shared by the poll, live view and command threads.
 struct AppTools {
@@ -178,10 +183,10 @@ struct AppTools {
 void setAppMcpToken(const string& tok);
 string appMcpToken();
 chrono::milliseconds healthSlotWait();
-optional<Json> callRpc(httplib::Client& cli, const string& method);
+optional<Json> callRpc(AppClient& cli, const string& method);
 AppTools& appTools();
 void logReplyProblems(const appreply::Problems& problems);
-optional<Json> callTool(httplib::Client& cli, const string& name,
+optional<Json> callTool(AppClient& cli, const string& name,
                         const Json& arguments = Json::object(),
                         const function<bool()>& beforeRetry = {},
                         bool* toolError = nullptr, string* errorText = nullptr);

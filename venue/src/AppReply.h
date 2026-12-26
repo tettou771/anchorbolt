@@ -24,8 +24,10 @@ uint64_t depthDrops() noexcept;
 struct Health {
     int64_t pid = 0;
     std::string toolLevel;
+    std::string version;
 };
 Health readHealth(const tc::Json& h, Problems& problems);
+bool keepsCaptureConnections(const std::string& version) noexcept;
 
 struct ToolSet {
     bool status = false, alerts = false, control = false, listWindows = false;
