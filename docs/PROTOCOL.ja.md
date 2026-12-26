@@ -2,11 +2,12 @@
 
 [English](PROTOCOL.md) ・ [← Architecture](ARCHITECTURE.ja.md)
 
-> **これは開発中の protocol、`"proto": 0` です。** venue（`anchorbolt
-> start`）と fleet server（`anchorbolt-server serve`）は、両方が**同じ
-> AnchorBolt の version** を動かしている時だけ繋がります。それ以外は
-> `version_mismatch` で断ります。wire はどの release でも変わり得ます。番号と
-> version を持つ protocol は後で決めます。古い build の venue が spool に残した
+> **これは protocol `"0.15"` です。** venue（`anchorbolt start`）と fleet
+> server（`anchorbolt-server serve`）は、話せる protocol の番号の範囲を互いに
+> 知らせ、範囲が重なれば繋がります。AnchorBolt の version は違ってもかまいません。
+> 重ならなければ、server は venue を `version_mismatch` で断ります。番号が `0.x`
+> の間は wire がまだ変わり得ます。変わるたびに番号が上がります
+> （[protocol の番号](#protocol-の番号)）。古い build の venue が spool に残した
 > record は、upgrade の後もそのまま送られ、header の項目は今の body の形から
 > 作られます。
 
@@ -19,6 +20,7 @@
 live）。
 
 - [Endpoint](#endpoint)
+- [protocol の番号](#protocol-の番号)
 - [どの request にも共通](#どの-request-にも共通)
 - [枠（framing）](#枠framing)
 - [Error](#error)
@@ -54,13 +56,56 @@ server（古い AnchorBolt、または fleet server ではない URL）も 404 �
 venue はこれらの path の 404 を、そのままその意味に読みます
 （[下](#返事ごとに-venue-がする事)）。
 
+## protocol の番号
+
+protocol の番号は、`"0.15"` のような文字列 `"<major>.<minor>"` です：10進の数字
+（それぞれ5桁まで）と点が1つ。符号、空白、先頭の余分な 0 は付けません。major と
+minor は整数として比べるので、`"0.10"` は `"0.9"` より新しい番号です。
+
+どの request も、error を含むどの返事も、番号を3つ持ちます：
+
+| 項目 | request では | 返事では |
+|---|---|---|
+| `proto` | この request を書いた番号。venue 自身の範囲の中 | 両者が話す番号。request の範囲を読まなかった時と重ならない時は server の `protoMax` |
+| `protoMin`、`protoMax` | この venue が話せる一番古い番号と一番新しい番号 | server の同じ物 |
+
+- **受け付け。** server が request を受け取るのは、3つとも正しい番号で、
+  `protoMin` ≤ `proto` ≤ `protoMax` で、venue の範囲と自分の範囲が重なる時です。
+  それ以外は `400 version_mismatch`。request の AnchorBolt の `version` は
+  dashboard と log のためだけの物で、どんな値でも、無くても受け取ります（`start` はいつも自分の
+  version を送ります）。
+- **どの番号で話すか。** 両方の範囲に入る一番新しい番号、つまり2つの
+  `protoMax` の低い方です。venue は、返事で番号を知るまで `proto` を自分の
+  `protoMin` で書き、知った後はその番号で書きます。後の返事が別の番号を言えば
+  （server が入れ替わった）、それに合わせます。`version_mismatch` の後は
+  `protoMin` に戻ります。
+- **server の下限。** `serve --proto-min <0.n>` は、それより古い protocol しか
+  話せない venue を断ります。server の `protoMin` が上がり、返事の `protoMin` も
+  その値になります。値は server が話せる範囲の中でなければなりません。
+- **番号の付け方。** その wire を最初に話す AnchorBolt の version の
+  `0.<minor>` です。wire を変えない version は、最後に変えた version の番号の
+  ままです。そのため protocol の番号は AnchorBolt の version より小さい事が
+  あります。
+- **番号が `0.x` の間は、** wire を変えるたびに `protoMin` と `protoMax` を一緒に
+  上げます。1つの build が話す番号は1つで、venue と server はその番号が同じ時に
+  繋がります。
+
+| protocol | 最初の AnchorBolt の version | 変わった事 | 話せる番号 |
+|---|---|---|---|
+| `0`（整数） | 0.12.0 | `/api/v/` の endpoint。server は自分と同じ AnchorBolt の version の venue だけを受け取る | `0` |
+| `"0.15"` | 0.15.0 | `proto` が文字列に。どの request と返事にも `protoMin` と `protoMax`。AnchorBolt の version が同じでなくてもよい | `"0.15"` |
+
+整数の `0` を言う相手と `"0.15"` 以降を言う相手は、どちら向きにも繋がりません：
+server は `version_mismatch` を返し、venue は古い側が upgrade されるまで data を
+持ち続けます。
+
 ## どの request にも共通
 
-- **version。** どの request も `proto`（整数 `0`）と `version`（venue の
-  AnchorBolt の version、例 `"0.13.0"`）を持ちます：JSON の body なら一番上の
-  階層、枠の body なら1つ目の item の header。server は `proto` が `0` で
-  `version` が自分の version と完全に同じ時だけ受け取ります。pair と whoami
-  も持ち、pair は code を見る前に確かめるので、別の version の venue が code を
+- **protocol と version。** どの request も `proto`、`protoMin`、`protoMax`
+  （[protocol の番号](#protocol-の番号)）と `version`（venue の AnchorBolt の
+  version、例 `"0.15.0"`）を持ちます：JSON の body なら一番上の階層、枠の body
+  なら1つ目の item の header。server は protocol の範囲が重なる時だけ受け取り
+  ます。pair は code を見る前に確かめるので、server が受け取らない venue が code を
   使い切る事はありません。
 - **認証。** `Authorization: Bearer <agent token>`。path の app id に発行した
   agent token（`anchorbolt-server token agent new <app>` か pairing の code）
@@ -71,7 +116,8 @@ venue はこれらの path の 404 を、そのままその意味に読みます
   `[A-Za-z0-9._-]{1,64}`、`.` と `..` は不可。directory の名前になります。
 - **Content-Type。** JSON の body は `application/json`、枠の body は
   `application/vnd.anchorbolt.frames`。それ以外は `415 unsupported_media_type`。
-- **返事**はいつも JSON（`application/json`）で、いつも `proto` を持ちます。
+- **返事**はいつも JSON（`application/json`）で、いつも `proto`、
+  `protoMin`、`protoMax` を持ちます。
 - **項目の型。** 受け手は、表の型と違う JSON の型が入った項目（bool の所に
   文字列、整数の所に小数など）を、無いものとして扱います：表に書いた「無い時」の
   扱いになり、request や返事のほかの所は変わりません。
@@ -96,7 +142,7 @@ venue はこれらの path の 404 を、そのままその意味に読みます
 app ごとの endpoint での確かめる順：app id（`400 bad_request`）、token
 （`401 unauthorized`、app の registry が読めない時は `500 server_error`）、
 Content-Type（`415`）、body の大きさ（`413`）、body の形（`400 bad_request`）、
-version（`400 version_mismatch`）、その後で endpoint ごとの項目。最初の3つは
+protocol（`400 version_mismatch`）、その後で endpoint ごとの項目。最初の3つは
 body を読む前に答えます。
 
 ## 枠（framing）
@@ -130,8 +176,8 @@ venue の endpoint の error の返事は、どれもこの形です：
 
 ```json
 {"ok": false, "error": "version_mismatch",
- "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`) runs AnchorBolt 0.10.0 (protocol 0), this fleet server (`anchorbolt-server serve`) runs AnchorBolt 0.13.0 (protocol 0). Run the same AnchorBolt version on both sides.",
- "proto": 0, "version": "0.13.0"}
+ "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`, AnchorBolt 0.17.0) speaks protocol 0.16, this fleet server (`anchorbolt-server serve`, AnchorBolt 0.15.0) speaks protocol 0.15. Upgrade AnchorBolt on the fleet server.",
+ "proto": "0.15", "protoMin": "0.15", "protoMax": "0.15", "version": "0.15.0"}
 ```
 
 | 項目 | 型 | 中身 |
@@ -139,7 +185,7 @@ venue の endpoint の error の返事は、どれもこの形です：
 | `ok` | bool | いつも `false` |
 | `error` | string | 下の code。program はこれで判断します |
 | `message` | string | 人向け。どの release でも変わり得ます |
-| `proto` | int | server の protocol（0） |
+| `proto`、`protoMin`、`protoMax` | string | [protocol の番号](#protocol-の番号) を参照 |
 | `version` | string | server の AnchorBolt の version |
 
 項目が増える error もあります（`log_moved` に `pos`、records の
@@ -147,7 +193,7 @@ venue の endpoint の error の返事は、どれもこの形です：
 
 | code | status | いつ |
 |---|---|---|
-| `version_mismatch` | 400 | `proto` が 0 でない、`version` が server と違う（どちらかが無い時も） |
+| `version_mismatch` | 400 | venue と server の protocol の範囲が重ならない、または `proto`、`protoMin`、`protoMax` のどれかが無いか正しくない。`message` に両方の範囲と、どちらを upgrade するかを書きます |
 | `unauthorized` | 401 | token が無い、違う、別の app の物。pair：無効か期限切れの code |
 | `bad_request` | 400 | 不正な app id、JSON の object でない body、壊れた枠、要る項目（`spool`、`sentAt`、`run`）が無い、最後まで読めなかった body |
 | `bad_request` | 408 | pair、whoami：body が10秒以内に届かなかった |
@@ -196,7 +242,9 @@ status や message からは推測しません。
   JSON の整数で書きます（`3000`。`3000.0` や `3e3` ではない）。受け手は、整数の
   項目にそれ以外が入っていれば、その項目が無いものとして、表に書いた「無い時」の
   扱いをします（正しい `seq` か `at` の無い record は済みにせず飛ばし、正しい
-  `sentAt` の無い batch header は `bad_request`）。`proto` は整数の `0` です。
+  `sentAt` の無い batch header は `bad_request`）。
+- **protocol の番号は文字列です。** JSON の数では書きません
+  （[上](#protocol-の番号)）。
 - **計測の値はどんな数でも読みます。** heartbeat の body の数（app の health と
   venue の計測）は、送り手が桁を決めて書きます。受け手はそこでどんな JSON の数も
   読みます。
@@ -222,8 +270,8 @@ request（JSON）：
 
 | 項目 | 型 | 必須 | 中身 |
 |---|---|---|---|
-| `proto` | int | yes | 0 |
-| `version` | string | yes | venue の AnchorBolt の version |
+| `proto`、`protoMin`、`protoMax` | string | yes | [protocol の番号](#protocol-の番号) を参照 |
+| `version` | string | no | venue の AnchorBolt の version |
 | `code` | string | yes | 6桁の code。1回限り、600秒有効 |
 
 返事 `200`：
@@ -231,7 +279,7 @@ request（JSON）：
 | 項目 | 型 | 中身 |
 |---|---|---|
 | `ok` | bool | true |
-| `proto` | int | 0 |
+| `proto`、`protoMin`、`protoMax` | string | [protocol の番号](#protocol-の番号) を参照 |
 | `app` | string | app id |
 | `token` | string | agent token、`tc-` + 16進64桁。見せるのはこの1回だけ |
 
@@ -253,10 +301,11 @@ request：`Authorization: Bearer <agent token>`、JSON：
 
 | 項目 | 型 | 必須 | 中身 |
 |---|---|---|---|
-| `proto` | int | yes | 0 |
-| `version` | string | yes | venue の version |
+| `proto`、`protoMin`、`protoMax` | string | yes | [protocol の番号](#protocol-の番号) を参照 |
+| `version` | string | no | venue の version |
 
-返事 `200`：`{"ok": true, "proto": 0, "app": "<id>"}`。
+返事 `200`：`{"ok": true, "proto": "0.15", "protoMin": "0.15",
+"protoMax": "0.15", "app": "<id>"}`。
 
 error：`version_mismatch`（token より先に確かめる）、`unauthorized`（知らない
 token か取り消された token）、`bad_request`、`too_large`、
@@ -279,8 +328,8 @@ request：枠、`Content-Type: application/vnd.anchorbolt.frames`。
 
 | 項目 | 型 | 単位 | 必須 | 中身 |
 |---|---|---|---|---|
-| `proto` | int | — | yes | 0 |
-| `version` | string | — | yes | venue の version |
+| `proto`、`protoMin`、`protoMax` | string | — | yes | [protocol の番号](#protocol-の番号) を参照 |
+| `version` | string | — | no | venue の version |
 | `spool` | string | — | yes、1〜64文字 | spool の id：16進16桁の乱数。spool を作り直すと替わる |
 | `from` | u64 | seq | no（0） | venue にまだ残っている一番古い seq。server はそれより前の seq を全部済みとします |
 | `sentAt` | i64 | venue の Unix ms | yes、> 0 | この request を送った時刻 |
@@ -298,10 +347,7 @@ request：枠、`Content-Type: application/vnd.anchorbolt.frames`。
 | `responding` | bool | — | `heartbeat` | app が health の確認に答えている（無ければ true） |
 | `screenshots` | bool | — | `heartbeat` | 画像をこの venue から出してよい。`--no-screenshots` なら false（無ければ true） |
 
-任意の header 項目 `origin` を足しても、event の body と protocol の番号（0）は変わりません。
-venue と server は同じ AnchorBolt の version が必要で、不一致は version の検査で
-断ります。そのため、`note` や `origin` を知らない server と、それを送る venue が
-record をやり取りすることはありません。
+任意の header 項目 `origin` を足しても、event の body は変わりません。
 
 `seq` が 0、または `at` が 0 以下の record は、済みにせずに飛ばします。
 
@@ -327,7 +373,7 @@ text の無い event や種類が不正な event、object でない heartbeat �
 | 項目 | 型 | 中身 |
 |---|---|---|
 | `ok` | bool | 書けなかった物があれば false |
-| `proto` | int | 0 |
+| `proto`、`protoMin`、`protoMax` | string | [protocol の番号](#protocol-の番号) を参照 |
 | `spool` | string | server が追っている spool（venue は別の spool の返事を無視します） |
 | `seq` | u64 | この seq までは全部、保存したか済み |
 | `ahead` | `[[a, b], …]` | `seq` より先の、保存したか済みの範囲（両端を含む） |
@@ -356,8 +402,8 @@ request（JSON）：
 
 | 項目 | 型 | 単位 | 必須 | 中身 |
 |---|---|---|---|---|
-| `proto` | int | — | yes | 0 |
-| `version` | string | — | yes | venue の version |
+| `proto`、`protoMin`、`protoMax` | string | — | yes | [protocol の番号](#protocol-の番号) を参照 |
+| `version` | string | — | no | venue の version |
 | `src` | string | — | no（`app`） | `app`（app の `TRUSSC_LOG_FILE`）か `sup`（supervisor の log） |
 | `file` | string | — | yes | venue の日ごとの file の名前、例 `app-2026-12-22.log`。`--no-disk` では `app-mem-<id>.log` |
 | `end` | i64 | byte の位置 | yes | batch は `file` のここで終わる |
@@ -376,7 +422,7 @@ server が batch を足すのは、`src` の位置をまだ持っていない時
 | 項目 | 型 | 中身 |
 |---|---|---|
 | `ok` | bool | true |
-| `proto` | int | 0 |
+| `proto`、`protoMin`、`protoMax` | string | [protocol の番号](#protocol-の番号) を参照 |
 | `pos` | `{file, end}` か `null` | `src` の、今の server の位置 |
 
 error：`log_moved`（409、`pos` 付き：venue は cursor をそこへ動かします）、
@@ -393,8 +439,8 @@ request（JSON）：
 
 | 項目 | 型 | 単位 | 必須 | 中身 |
 |---|---|---|---|---|
-| `proto` | int | — | yes | 0 |
-| `version` | string | — | yes | venue の version。server は dashboard 向けに持ちます（`/api/apps` の `agent`） |
+| `proto`、`protoMin`、`protoMax` | string | — | yes | [protocol の番号](#protocol-の番号) を参照 |
+| `version` | string | — | no | venue の version。server は dashboard 向けに持ちます（`/api/apps` の `agent`） |
 | `run` | string | — | yes、1〜64文字 | この `start` の process：16進16桁の乱数、起動ごとに新しい |
 | `uptime` | i64 | 秒 | no（−1） | venue のマシンの起動からの時間（単調）、−1 = 不明。reboot したかの判断に使います |
 | `ack` | string[] | — | no | 受け取った command の id（server は256まで読む） |
@@ -417,7 +463,7 @@ server を通り、server の disk には書きません。JSON で 8 MiB を超
 
 | 項目 | 型 | 単位 | 中身 |
 |---|---|---|---|
-| `proto` | int | — | 0 |
+| `proto`、`protoMin`、`protoMax` | string | — | [protocol の番号](#protocol-の番号) を参照 |
 | `cmds` | object[] | — | この run への command、32まで |
 | `live` | object か `null` | — | `null` = stream しない。object = stream する、下 |
 | `pollMs` | int | ms | operator がその app の詳細ビューを開いている間 500、それ以外 3000。venue は 500〜3000 に収めます |
@@ -480,8 +526,8 @@ request：枠、`Content-Type: application/vnd.anchorbolt.frames`。
 
 | 項目 | 型 | 単位 | 必須 | 中身 |
 |---|---|---|---|---|
-| `proto` | int | — | yes | 0 |
-| `version` | string | — | yes | venue の version |
+| `proto`、`protoMin`、`protoMax` | string | — | yes | [protocol の番号](#protocol-の番号) を参照 |
+| `version` | string | — | no | venue の version |
 | `run` | string | — | yes、1〜64 | control と同じ |
 | `uptime` | i64 | 秒 | no | control と同じ |
 | `ack` | string[] | — | no | control と同じ（256まで） |
@@ -504,7 +550,7 @@ request：枠、`Content-Type: application/vnd.anchorbolt.frames`。
 crop より後の item は無視します。item 1 の無い request は ack だけです（返事は来ます）。frame の幅と quality は
 venue が段で決める物で、値としては送りません。
 
-返事 `200`：control と同じ（`{proto, cmds, live, pollMs, want}`）なので、入力は
+返事 `200`：control と同じ（`{proto, protoMin, protoMax, cmds, live, pollMs, want}`）なので、入力は
 次の frame と一緒に届きます。live の request には `results` が無く、dashboard
 向けの version も更新しません。error：共通の物と、4 MiB を超える frame か
 crop の `too_large`。
@@ -518,11 +564,14 @@ data はその場に残ります。venue は error で data を捨てません�
 するのは server が `refused` で名指しした record と `--messages-per-min` を
 超えた message、log の行は下の 413 の場合だけです。
 
+返事の「正しい `proto`」とは、`proto`、`protoMin`、`protoMax` が正しい番号で、
+`protoMin` ≤ `proto` ≤ `protoMax` で、`proto` が venue 自身の範囲に入る事です。
+
 **records**（`ServerPush::reply`、`PushSender::sendBatch`）：
 
 | 返事 | 分類 | venue |
 |---|---|---|
-| 200、`proto` 0 と `spool` あり | stored | `seq` と `ahead` を正として spool を片付け、`refused` を log に書く。`seq` が自分の最後の seq より先なら新しい spool の id を始める |
+| 200、正しい `proto` と `spool` あり | stored | `seq` と `ahead` を正として spool を片付け、`refused` を log に書く。`seq` が自分の最後の seq より先なら新しい spool の id を始める |
 | 507、`spool` あり | partial | 通った分は同じ。残りは次の周期 |
 | `version_mismatch`、または 404 | mismatch | 1回だけ言う（log と event log）。ゆっくり。record は spool に残る |
 | 401、403 | refused | 「check the agent token」を1回。ゆっくり |
@@ -534,7 +583,7 @@ data はその場に残ります。venue は error で data を捨てません�
 
 | 返事 | 分類 | venue |
 |---|---|---|
-| 200、`ok` と `proto` 0 | accepted | cursor を進める |
+| 200、`ok` と正しい `proto` | accepted | cursor を進める |
 | `log_moved`（409）、`pos` あり | moved | cursor を `pos` へ動かす（前にも後ろにも）。その場所が手元に無ければ、それより古くない一番古い file から reset として送り直す |
 | `version_mismatch`、または 404 | mismatch | 1回だけ言う。ゆっくり。batch は残す |
 | 401、403 | refused | 1回だけ言う。ゆっくり |
@@ -546,14 +595,14 @@ data はその場に残ります。venue は error で data を捨てません�
 
 | 返事 | venue |
 |---|---|
-| 200、`proto` 0 | 送った ack を消し、`cmds`、`live`、`want`、`pollMs` を取る |
+| 200、正しい `proto` | 送った ack を消し、`cmds`、`live`、`want`、`pollMs` を取る |
 | `version_mismatch`、または 404 | 1回だけ言う。次の poll は60秒後。結果は残してまた送る |
 | 401、403 | 1回だけ言う。60秒 |
 | 413 | ここから結果を1回の poll に1つずつ送る（出し切るまで）。1つだけで断られた結果は、その poll が、この process から server が受け取ったどの poll よりも大きい時（何か1つは受け取っている事）だけ `result too large` の error にし、そうでなければ残して、受け取った大きさを忘れ、次の poll は結果無しで送って測り直す（その結果がまた1つだけで断られたら error にする）。60秒 |
 | 400、415、この形でない 200 | 違う返事ごとに1回 log に書く。60秒 |
 | それ以外、返事無し | 「unreachable」を1回。普段の間隔 |
 
-**live**（`CommandChannel::uploadLoop`）：200 で `proto` 0 → 送った ack を消し、
+**live**（`CommandChannel::uploadLoop`）：200 で正しい `proto` → 送った ack を消し、
 control と同じく返事を取る。`version_mismatch` か 404 → 1回だけ言う（他と同じ
 1つの知らせ）。401/403 → 1回だけ言う。失敗はどれも段の上げ下げにとって失敗した
 post です（frame は送り直さず、次の frame が続く）。
@@ -562,11 +611,13 @@ post です（frame は送り直さず、次の frame が続く）。
 event log に1回だけこう書きます：
 
 ```
-[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.13.0, protocol 0). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
+[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.15.0, protocol 0.15). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
 ```
 
-（不一致なら status の後ろは server の `message`）。また通った最初の request で
-`[server] the fleet server takes this venue's version now` と書きます。
+（不一致なら status の後ろは server の `message`。返事が整数の `0` を言う、範囲を
+持つ前の server なら venue 自身の文で、upgrade するのは fleet server の側だと
+書きます）。また通った最初の request で
+`[server] the fleet server takes this venue's protocol now` と書きます。
 
 ## 上限
 

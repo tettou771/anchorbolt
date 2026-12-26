@@ -55,13 +55,15 @@ core). The state directory and every on-disk format are shared and unchanged.
 Hot-reload builds of either project are not supported: the `common/` sources
 are added to the app target only.
 
-Both ends of the wire live in one codebase. **During development the wire
-carries `proto: 0`, and `start` and `serve` must run the same AnchorBolt
-version**: every venue request (all under `/api/v/`) says proto 0 and the
-venue's version, and `serve` answers anything else with the error
-`version_mismatch`, whose message names both versions (`start` logs it
-once, keeps supervising the app and keeps records and logs queued). A
-numbered, versioned protocol will come later. Every endpoint, field, reply
+Both ends of the wire live in one codebase. **`start` and `serve` connect when
+the protocol numbers they speak overlap; their AnchorBolt versions may
+differ.** Every venue request (all under `/api/v/`) and every reply carries the
+range of its side (`protoMin`, `protoMax`), and `serve` answers a venue without
+an overlap with the error `version_mismatch`, whose message names both ranges
+and says which side to upgrade (`start` logs it once, keeps supervising the app
+and keeps records and logs queued). The number changes only when the wire does
+([Protocol numbers](PROTOCOL.md#protocol-numbers)); `serve --proto-min <0.n>`
+refuses venues that speak only older ones. Every endpoint, field, reply
 and error of the wire is in [Venue ⇄ server protocol](PROTOCOL.md); this
 page says how the two sides use it.
 
@@ -204,7 +206,7 @@ and grows toward its cap.
 record the venue still has, `sentAt`), then one item per record, a small
 header (`seq`, `at`, `kind`, …) and its body — the `{app, venue}` health JSON, the event's
 text, or the raw JPEG (no base64). A request takes up to 500 records and 8
-MiB. Every reply is `{"ok", "proto": 0, "spool", "seq", "ahead"}`: the server
+MiB. Every reply is `{"ok", "proto", "protoMin", "protoMax", "spool", "seq", "ahead"}`: the server
 holds every record up to `seq`, plus the ranges in `ahead`. The fields, the
 framing and the limits are in [the protocol](PROTOCOL.md#post-apivapprecords).
 
@@ -407,7 +409,7 @@ otherwise (nothing taken yet, or a request at least as big went through) it
 keeps the line and retries once a minute. Network errors and other `5xx` retry as before.
 
 **The wire.** Each batch is `POST /api/v/<id>/log`, JSON, and is answered
-`{"ok": true, "proto": 0, "pos": {...}}`; the 409 is the error `log_moved`
+`{"ok": true, "pos": {...}}` with the protocol fields; the 409 is the error `log_moved`
 with `pos`. See [the protocol](PROTOCOL.md#post-apivapplog).
 
 The cursor is flushed lazily (every ~60s + on exit, atomic tmp-then-rename;
@@ -689,7 +691,7 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   a hung app never delays a command, and the poll goes on through the restart
   pause.
 - **Commands ride the reply.** The reply carries the commands queued for this
-  venue (`{"proto": 0, "cmds": [{id, action, ...}], "live", "pollMs", "want"}`;
+  venue (`{"cmds": [{id, action, ...}], "live", "pollMs", "want"}` and the protocol fields;
   `want` holds what else the server asks of the venue, such as the remote
   desktop report). The server builds each command from the fields its action
   takes (see [the protocol](PROTOCOL.md#post-apivappcontrol)), never from the
@@ -770,8 +772,9 @@ than that is still unsent instead of the kernel taking megabytes ahead: a slow
 live stream gets fewer frames instead of old ones (data in flight is not
 limited, so downloads keep their speed).
 
-**Versions.** The control poll and the live frames carry proto 0 and the
-venue's version like every request (the frames in their batch header).
+**Versions.** The control poll and the live frames carry the venue's protocol
+range and AnchorBolt version like every request (the frames in their batch
+header).
 Before 0.10.0 the commands ran over a WebSocket hub
 on a second port; that is gone. The old options (`start --ws-url`,
 `--ws-port`, config `wsUrl` / `wsPort`, `serve --ws-port`) are accepted with
