@@ -59,7 +59,7 @@ answers 404 too; the venue reads a 404 on any of these paths as exactly that
 
 - **JSON nesting.** JSON from outside is limited to 64 levels (control bodies and JSON record bodies: 528); deeper input is malformed (`400 bad_request`).
 - **Version.** Every request carries `proto` (the integer `0`) and
-  `version` (the venue's AnchorBolt version, e.g. `"0.13.0"`): JSON bodies at
+  `version` (the venue's AnchorBolt version, e.g. `"0.14.0"`): JSON bodies at
   the top level, framed bodies in the first item's header. The server takes a
   request only when `proto` is `0` and `version` is exactly its own version.
   Pair and whoami carry them too, and pair is checked before the code is
@@ -136,8 +136,8 @@ Every error reply on a venue endpoint has this shape:
 
 ```json
 {"ok": false, "error": "version_mismatch",
- "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`) runs AnchorBolt 0.10.0 (protocol 0), this fleet server (`anchorbolt-server serve`) runs AnchorBolt 0.13.0 (protocol 0). Run the same AnchorBolt version on both sides.",
- "proto": 0, "version": "0.13.0"}
+ "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`) runs AnchorBolt 0.10.0 (protocol 0), this fleet server (`anchorbolt-server serve`) runs AnchorBolt 0.14.0 (protocol 0). Run the same AnchorBolt version on both sides.",
+ "proto": 0, "version": "0.14.0"}
 ```
 
 | field | type | meaning |
@@ -589,7 +589,7 @@ follows).
 says it once, in its log and its event log:
 
 ```
-[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.13.0, protocol 0). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
+[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.14.0, protocol 0). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
 ```
 
 (for a mismatch the text after the status is the server's `message`). The
