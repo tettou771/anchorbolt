@@ -119,10 +119,8 @@ void flushApprovals(const fs::path& dataDir) {
 // args and result in it; they are read for the outcome only, and the file is
 // rewritten without them at once.
 void loadApprovals(const fs::path& dataDir) {
-    ifstream in(approvalsPath(dataDir));
-    if (!in) return;
-    Json all;
-    try { all = jsafe::parseOrThrow(in, jsafe::kMaxStoredNesting); } catch (...) { return; }
+    Json all = loadStoredObject(approvalsPath(dataDir), jsafe::kMaxStoredNesting,
+                                 "earlier approvals are not listed");
     if (!all.is_object()) return;
     int64_t now = time(nullptr);
     int dropped = 0, scrubbed = 0;
