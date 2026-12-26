@@ -286,6 +286,8 @@ string localStamp(const char* fmt);
 // --no-disk. Called from the loop, sender, command channel and update threads.
 void storeEventLine(const string& msg);   // defined with the stores
 void eventLog(const string& msg);
+Json venueRequest(Json body = Json::object());
+bool noteProtocol(const Json& reply);
 string venueRefusal(int status, const Json& reply);
 string replyError(const Json& reply, const string& body);
 void noteVersionMismatch(const string& channel, int status, const string& why);

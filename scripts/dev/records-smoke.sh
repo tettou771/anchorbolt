@@ -7,7 +7,7 @@
 # record the venue made is stored exactly once, with the time it was made,
 # and that notifications behave (no offline/online flapping from a resend,
 # old events summarized instead of sent one by one). Then the wire itself
-# (docs/PROTOCOL.md) by hand: proto 0 at this version only, JSON errors,
+# (docs/PROTOCOL.md) by hand: overlapping protocol ranges, JSON errors,
 # malformed frames, JSON records and images mixed in one request, a record
 # kind the server does not know, and a venue against a server without /api/v;
 # thumbnail timing in /api/apps (thumbAgeSec, thumbEverySec) and
@@ -38,6 +38,8 @@ BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
 # server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
 source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+source "$(cd "$(dirname "$0")" && pwd)/lib/proto.sh"
+PROTO_REPLY='"proto":"'"${AB_PROTO_MAX//./\\.}"'","protoMax":"'"${AB_PROTO_MAX//./\\.}"'","protoMin":"'"${AB_PROTO_MIN//./\\.}"'"'
 
 SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
@@ -48,7 +50,7 @@ for t in python3 curl jq; do
     command -v $t >/dev/null || { echo "needs $t" >&2; exit 2; }
 done
 
-# Every request says proto 0 and the AnchorBolt version (common/Proto.h).
+# Every request carries the checkout protocol range and AnchorBolt version (common/Proto.h).
 VER=$("$SBIN" --version | awk '{print $2}')
 # Framed request bodies (records, live) are built with this.
 WIRE=$(cd "$(dirname "$0")" && pwd)/abwire.py
@@ -658,7 +660,7 @@ fi
 log "g. venue clock 5 min ahead (simulated with curl)"
 NOWMS=$(ab_date now ms)
 SENT=$((NOWMS + 300000))
-python3 -I "$WIRE" frames "$T/g.bin" '{"proto":0,"version":"'$VER'","spool":"skewtest","from":1,"sentAt":'$SENT'}' \
+python3 -I "$WIRE" frames "$T/g.bin" '{'"$AB_PROTO_JSON"',"version":"'$VER'","spool":"skewtest","from":1,"sentAt":'$SENT'}' \
     '{"seq":1,"at":'$((SENT - 120000))',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"app":{"fps":1}}'
 R=$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/records" -H "Authorization: Bearer $STOKEN" \
     -H "Content-Type: $FRAMES" --data-binary @"$T/g.bin")
@@ -732,7 +734,6 @@ FF=0
 expect() {  # $1 = description, $2 = got, $3 = regex
     if [[ "$2" =~ $3 ]]; then echo "  ok   $1: ${2:0:300}"; else echo "  FAIL $1: ${2:0:600} (want /$3/)"; FF=$((FF + 1)); fi
 }
-VRE=${VER//./\\.}
 NOWMS=$(ab_date now ms)
 # $1 = body file; the reply body and the status
 post_frames() {
@@ -748,13 +749,13 @@ batch_with() {
     python3 -I "$WIRE" frames "$T/i.bin" "$1" '{"seq":9,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{"app":{}}'
     post_frames "$T/i.bin"
 }
-# The error shape (Proto.h): ok false, the code, a message, proto 0 and the
-# server's version. $1 = reply (body + status), $2 = code, $3 = status.
+# The error shape (Proto.h): ok false, code, message, three protocol fields
+# and the server's version. $1 = reply (body + status), $2 = code, $3 = status.
 err_shape() {
     local body=${1% *} st=${1##* }
-    [ "$st" = "$3" ] && jq -e --arg c "$2" --arg v "$VER" \
-        '.ok == false and .error == $c and .proto == 0 and .version == $v and (.message | type == "string" and length > 0)
-         and (keys == ["error", "message", "ok", "proto", "version"] or has("pos") or has("spool"))' <<<"$body" >/dev/null &&
+    [ "$st" = "$3" ] && jq -e --arg c "$2" --arg v "$VER" --arg p "$AB_PROTO_MAX" --arg lo "$AB_PROTO_MIN" --arg hi "$AB_PROTO_MAX" \
+        '.ok == false and .error == $c and .proto == $p and .protoMin == $lo and .protoMax == $hi and .version == $v and (.message | type == "string" and length > 0)
+         and (keys == ["error", "message", "ok", "proto", "protoMax", "protoMin", "version"] or has("pos") or has("spool"))' <<<"$body" >/dev/null &&
         echo "$st $(jq -r .message <<<"$body")"
 }
 
@@ -762,45 +763,24 @@ err_shape() {
 for p in /api/records/skew /api/thumb/skew /api/image/skew/cam /api/log/skew /api/control/skew \
          /api/liveframe/skew /api/pair /api/whoami /api/heartbeat /api/alert/skew; do
     expect "old venue path $p" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL$p" \
-        -H "Authorization: Bearer $STOKEN" -H 'Content-Type: application/json' -d '{"proto":0,"version":"'$VER'"}')" '^404$'
+        -H "Authorization: Bearer $STOKEN" -H 'Content-Type: application/json' -d '{'"$AB_PROTO_JSON"',"version":"'$VER'"}')" '^404$'
 done
 
-# Versions: anything but proto 0 at this version is version_mismatch, the
-# message naming both sides; every venue endpoint, pair and whoami included.
-expect "records proto 3 (0.9 / 0.10)" "$(err_shape "$(batch_with '{"proto":3,"spool":"skewtest","from":1,"sentAt":'$NOWMS'}')" version_mismatch 400)" \
-    "^400 AnchorBolt version mismatch: .*protocol 3.*runs AnchorBolt $VRE \\(protocol 0\\)\\. Run the same AnchorBolt version on both sides\\.$"
-expect "records without proto" "$(err_shape "$(batch_with '{"spool":"skewtest","from":1,"sentAt":'$NOWMS'}')" version_mismatch 400)" \
-    "^400 AnchorBolt version mismatch: .*unknown AnchorBolt version \\(protocol not given\\)"
-expect "records proto 0, another version" "$(err_shape "$(batch_with '{"proto":0,"version":"0.10.0","spool":"skewtest","from":1,"sentAt":'$NOWMS'}')" version_mismatch 400)" \
-    "^400 AnchorBolt version mismatch: this venue .* runs AnchorBolt 0\\.10\\.0 \\(protocol 0\\), .* runs AnchorBolt $VRE "
-expect "records proto 0 without a version" "$(err_shape "$(batch_with '{"proto":0,"spool":"skewtest","from":1,"sentAt":'$NOWMS'}')" version_mismatch 400)" \
-    "^400 .*unknown AnchorBolt version \\(protocol 0\\)"
-expect "log, another version" "$(err_shape "$(post_json skew/log '{"proto":0,"version":"0.10.0","src":"app","file":"app-x.log","end":1,"lines":["x"],"prev":null}')" version_mismatch 400)" \
-    "^400 AnchorBolt version mismatch: .*0\\.10\\.0"
-expect "control, another version" "$(err_shape "$(post_json skew/control '{"proto":0,"version":"0.10.0","run":"r1"}')" version_mismatch 400)" \
-    "^400 AnchorBolt version mismatch: .*0\\.10\\.0"
-python3 -I "$WIRE" frames "$T/live.bin" '{"proto":0,"version":"0.10.0","run":"r1","uptime":1,"ack":[]}' \
-    '{"frame":1,"at":'$NOWMS',"step":0}' 'text:jpg'
-expect "live, another version" "$(err_shape "$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/live" \
-    -H "Authorization: Bearer $STOKEN" -H "Content-Type: $FRAMES" --data-binary @"$T/live.bin")" version_mismatch 400)" \
-    "^400 AnchorBolt version mismatch: .*0\\.10\\.0"
-expect "whoami without proto" "$(err_shape "$(post_json whoami '{}')" version_mismatch 400)" "^400 AnchorBolt version mismatch: "
-expect "pair, another version (the code is not looked at)" \
-    "$(err_shape "$(post_json pair '{"proto":0,"version":"0.10.0","code":"123456"}')" version_mismatch 400)" "^400 AnchorBolt version mismatch: "
-expect "whoami at this version" "$(post_json whoami '{"proto":0,"version":"'$VER'"}')" '^\{"app":"skew","ok":true,"proto":0\} 200$'
-# The server log says it once per app, venue version and protocol: four for
-# skew here (proto 3 / not given / 0.10.0 / proto 0 without a version); the
-# log, control and live requests of 0.10.0 and a repeat add none.
-batch_with '{"proto":3,"spool":"skewtest","from":1,"sentAt":'$NOWMS'}' > /dev/null
-expect "the mismatch in the server log, once each" \
-    "$(grep -c "'skew' sent /api/v/skew/[a-z]*: AnchorBolt version mismatch" "$T/serve.log")" '^4$'
+# Versions: range validation and version independence on all six endpoints.
+# A separate identity leaves the record/log fixtures below untouched.
+PTOKEN=$("$SBIN" token agent new protoranges --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+if python3 -I "$(dirname "$0")/proto-wire-check.py" "$URL" protoranges "$PTOKEN" "$VER" "$T/serve.log"; then
+    expect "protocol ranges on every endpoint" yes '^yes$'
+else
+    expect "protocol ranges on every endpoint" no '^yes$'
+fi
 
 # Live keeps the frame and crop and ignores items after them.
 post_live() {
     curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/live" -H "Authorization: Bearer $STOKEN" \
         -H "Content-Type: $FRAMES" --data-binary @"$T/live.bin"
 }
-LIVEHDR='{"proto":0,"version":"'$VER'","run":"r1","uptime":1,"ack":[]}'
+LIVEHDR='{'"$AB_PROTO_JSON"',"version":"'$VER'","run":"r1","uptime":1,"ack":[]}'
 printf '\xff\xd8live\xff\xd9' > "$T/live.jpg"
 python3 -I "$WIRE" frames "$T/live.bin" "$LIVEHDR" \
     '{"frame":1,"at":'$NOWMS',"step":0}' "@$T/live.jpg" \
@@ -814,14 +794,16 @@ python3 -I "$WIRE" frames "$T/live.bin" "$LIVEHDR" \
 expect "live with a string step" "$(post_live)" ' 200$'
 
 # Other errors, all in the same JSON shape.
+# Prepare a readable framed body even though authorization rejects it first.
+python3 -I "$WIRE" frames "$T/i.bin" '{'"$AB_PROTO_JSON"',"version":"'$VER'","spool":"skewtest","from":1,"sentAt":'$NOWMS'}'
 expect "unauthorized" "$(err_shape "$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/records" \
     -H "Authorization: Bearer tc-nope" -H "Content-Type: $FRAMES" --data-binary @"$T/i.bin")" unauthorized 401)" '^401 '
 expect "records as JSON: wrong content type" "$(err_shape "$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/records" \
     -H "Authorization: Bearer $STOKEN" -H 'Content-Type: application/json' -d '{}')" unsupported_media_type 415)" "^415 .*$FRAMES"
 expect "control as text: wrong content type" "$(err_shape "$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/skew/control" \
     -H "Authorization: Bearer $STOKEN" -H 'Content-Type: text/plain' -d '{}')" unsupported_media_type 415)" "^415 "
-expect "control without a run" "$(err_shape "$(post_json skew/control '{"proto":0,"version":"'$VER'"}')" bad_request 400)" '^400 .*run id'
-expect "log: unknown source" "$(err_shape "$(post_json skew/log '{"proto":0,"version":"'$VER'","src":"gpu","file":"app-x.log","end":1,"lines":["x"],"prev":null}')" unknown_log_source 400)" '^400 '
+expect "control without a run" "$(err_shape "$(post_json skew/control '{'"$AB_PROTO_JSON"',"version":"'$VER'"}')" bad_request 400)" '^400 .*run id'
+expect "log: unknown source" "$(err_shape "$(post_json skew/log '{'"$AB_PROTO_JSON"',"version":"'$VER'","src":"gpu","file":"app-x.log","end":1,"lines":["x"],"prev":null}')" unknown_log_source 400)" '^400 '
 expect "an unknown venue path" "$(err_shape "$(post_json skew/nothing '{}')" not_found 404)" '^404 '
 head -c $((16 * 1024 * 1024 + 10)) /dev/zero > "$T/big.bin"
 expect "a body over the 16 MiB cap (httplib's 413, our shape)" "$(err_shape "$(post_frames "$T/big.bin")" too_large 413)" '^413 '
@@ -833,7 +815,7 @@ malformed() {  # $1 = description, rest = abwire raw pieces
     python3 -I "$WIRE" raw "$T/bad.bin" "$@"
     expect "malformed: $d" "$(err_shape "$(post_frames "$T/bad.bin")" bad_request 400)" '^400 malformed frames: '
 }
-HDR='{"proto":0,"version":"'$VER'","spool":"skewtest","from":1,"sentAt":'$NOWMS'}'
+HDR='{'"$AB_PROTO_JSON"',"version":"'$VER'","spool":"skewtest","from":1,"sentAt":'$NOWMS'}'
 malformed "empty body"
 malformed "two bytes" hex:0001
 malformed "header length past the end" u32:500 "text:$HDR"
@@ -846,7 +828,7 @@ expect "serve still up after the malformed frames" "$(curl -s -o /dev/null -w '%
 # A batch header that is not UTF-8 is not a JSON object either.
 python3 -I "$WIRE" raw "$T/bad.bin" u32:11 hex:7b227370223a22fffe227d u32:0
 expect "batch header not UTF-8" "$(err_shape "$(post_frames "$T/bad.bin")" bad_request 400)" '^400 '
-expect "the batch header needs spool and sentAt" "$(err_shape "$(batch_with '{"proto":0,"version":"'$VER'","from":1}')" bad_request 400)" '^400 '
+expect "the batch header needs spool and sentAt" "$(err_shape "$(batch_with '{'"$AB_PROTO_JSON"',"version":"'$VER'","from":1}')" bad_request 400)" '^400 '
 expect "recpos.json still valid JSON" \
     "$(python3 -I -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8")); print("ok")' \
         "$DATA/apps/skew/recpos.json" 2>&1)" '^ok$'
@@ -854,7 +836,7 @@ expect "recpos.json still valid JSON" \
 # Dedup by (spool, seq): seq 1 is held (g), 3 is new.
 python3 -I "$WIRE" frames "$T/i.bin" "$HDR" \
     '{"seq":1,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{"app":{}}' '{"seq":3,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{"app":{}}'
-expect "dedup by seq" "$(post_frames "$T/i.bin")" '^\{"ahead":\[\[3,3\]\],"ok":true,"proto":0,"seq":1,"spool":"skewtest"\} 200$'
+expect "dedup by seq" "$(post_frames "$T/i.bin")" '^\{"ahead":\[\[3,3\]\],"ok":true,'"$PROTO_REPLY"',"seq":1,"spool":"skewtest"\} 200$'
 expect "rows for skew" "$(cat "$DATA"/apps/skew/heartbeat-*.jsonl | ab_count)" '^2$'
 
 # JSON records and images mixed in one request: two heartbeats, an event, a
@@ -862,14 +844,14 @@ expect "rows for skew" "$(cat "$DATA"/apps/skew/heartbeat-*.jsonl | ab_count)" '
 printf '\xff\xd8mixed thumb\xff\xd9' > "$T/m-thumb.jpg"
 printf '\xff\xd8mixed cam one\xff\xd9' > "$T/m-cam1.jpg"
 printf '\xff\xd8mixed cam two\xff\xd9' > "$T/m-cam2.jpg"
-python3 -I "$WIRE" frames "$T/mix.bin" '{"proto":0,"version":"'$VER'","spool":"mixtest","from":1,"sentAt":'$NOWMS'}' \
+python3 -I "$WIRE" frames "$T/mix.bin" '{'"$AB_PROTO_JSON"',"version":"'$VER'","spool":"mixtest","from":1,"sentAt":'$NOWMS'}' \
     '{"seq":1,"at":'$NOWMS',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"app":{"mark":"mix-hb-1"}}' \
     '{"seq":2,"at":'$NOWMS',"kind":"thumb"}' "@$T/m-thumb.jpg" \
     '{"seq":3,"at":'$NOWMS',"kind":"event","event":"up"}' 'json:{"text":"mix event"}' \
     '{"seq":4,"at":'$NOWMS',"kind":"image","name":"cam1"}' "@$T/m-cam1.jpg" \
     '{"seq":5,"at":'$NOWMS',"kind":"image","name":"cam2"}' "@$T/m-cam2.jpg" \
     '{"seq":6,"at":'$NOWMS',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"app":{"mark":"mix-hb-6"}}'
-expect "mixed request" "$(post_frames "$T/mix.bin")" '^\{"ahead":\[\],"ok":true,"proto":0,"seq":6,"spool":"mixtest"\} 200$'
+expect "mixed request" "$(post_frames "$T/mix.bin")" '^\{"ahead":\[\],"ok":true,'"$PROTO_REPLY"',"seq":6,"spool":"mixtest"\} 200$'
 same() { cmp -s "$1" "$2" && echo same || echo differs; }
 expect "mixed: heartbeat rows 1 and 6" \
     "$(jq -c 'select(.health.app.mark) | [.seq, .health.app.mark]' "$DATA"/apps/skew/heartbeat-*.jsonl | tr '\n' ' ')" \
@@ -889,7 +871,7 @@ expect "mixed: GET /api/image serves cam2" \
 # a new spool would reset skew's.
 RTOKEN=$("$SBIN" token agent new rdstrip --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 RDMS=$(ab_date now ms)
-python3 -I "$WIRE" frames "$T/rd.bin" '{"proto":0,"version":"'$VER'","spool":"rdstrip","from":1,"sentAt":'$RDMS'}' \
+python3 -I "$WIRE" frames "$T/rd.bin" '{'"$AB_PROTO_JSON"',"version":"'$VER'","spool":"rdstrip","from":1,"sentAt":'$RDMS'}' \
     '{"seq":1,"at":'$RDMS',"kind":"heartbeat","responding":true,"screenshots":true}' \
     'json:{"remoteDesktop":[{"tool":"x","id":"111222333"}],"app":{"mark":"rd-strip"},"venue":{"remoteDesktop":[{"tool":"x","id":"444555666"}]}}'
 expect "heartbeat with a remote desktop report" \
@@ -911,7 +893,7 @@ PTOKEN=$("$SBIN" token agent new pace --data "$DATA" | grep -o 'tc-[0-9a-f]*' | 
 P_BEFORE=(); P_AFTER=()
 post_thumb() {  # $1 = seq, $2 = JPEG file; retain stamps in the calling shell.
     local now=$(ab_date now ms)
-    python3 -I "$WIRE" frames "$T/p.bin" '{"proto":0,"version":"'$VER'","spool":"pacetest","from":1,"sentAt":'$now'}' \
+    python3 -I "$WIRE" frames "$T/p.bin" '{'"$AB_PROTO_JSON"',"version":"'$VER'","spool":"pacetest","from":1,"sentAt":'$now'}' \
         '{"seq":'$1',"at":'$now',"kind":"thumb"}' "@$2"
     P_BEFORE[$1]=$(ab_date now ms)
     P_STATUS=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/v/pace/records" -H "Authorization: Bearer $PTOKEN" \
@@ -998,14 +980,14 @@ expect "Cache-Control on the dashboard page (unchanged)" "$(cc "$URL/")" '^no-ca
 # Limits: an image over 4 MiB is refused by seq (settled); more than 500
 # records in one request is too_large.
 head -c $((4 * 1024 * 1024 + 1)) /dev/zero > "$T/huge.jpg"
-python3 -I "$WIRE" frames "$T/i.bin" '{"proto":0,"version":"'$VER'","spool":"mixtest","from":1,"sentAt":'$NOWMS'}' \
+python3 -I "$WIRE" frames "$T/i.bin" '{'"$AB_PROTO_JSON"',"version":"'$VER'","spool":"mixtest","from":1,"sentAt":'$NOWMS'}' \
     '{"seq":7,"at":'$NOWMS',"kind":"thumb"}' "@$T/huge.jpg"
 expect "an image over 4 MiB is refused" "$(post_frames "$T/i.bin")" '"refused":\[7\].*"seq":7.* 200$'
 rm -f "$T/huge.jpg"
 python3 -I - "$T/i.bin" "$VER" "$NOWMS" "$(dirname "$WIRE")" <<'PY'
 import sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[4])
-from abwire import frame
-items = [({"proto": 0, "version": sys.argv[2], "spool": "mixtest", "from": 1, "sentAt": int(sys.argv[3])}, b"")]
+from abwire import frame, proto_fields
+items = [({**proto_fields(), "version": sys.argv[2], "spool": "mixtest", "from": 1, "sentAt": int(sys.argv[3])}, b"")]
 items += [({"seq": 100 + i, "at": int(sys.argv[3]), "kind": "heartbeat"}, b'{"app":{}}') for i in range(501)]
 open(sys.argv[1], "wb").write(frame(items))
 PY
@@ -1015,10 +997,10 @@ expect "501 records in one request" "$(err_shape "$(post_frames "$T/i.bin")" too
 # dashboard as unknown, never notified (even when it looks like an alert).
 N0=$(ab_count < "$T/notify.jsonl")
 printf 'opaque\x00future bytes' > "$T/future.bin"
-python3 -I "$WIRE" frames "$T/i.bin" '{"proto":0,"version":"'$VER'","spool":"mixtest","from":1,"sentAt":'$NOWMS'}' \
+python3 -I "$WIRE" frames "$T/i.bin" '{'"$AB_PROTO_JSON"',"version":"'$VER'","spool":"mixtest","from":1,"sentAt":'$NOWMS'}' \
     '{"seq":8,"at":'$NOWMS',"kind":"future-kind","event":"alert"}' "@$T/future.bin" \
     '{"seq":9,"at":'$NOWMS',"kind":"future-kind","event":"alert"}' 'json:{"text":"unknown kind must not notify"}'
-expect "unknown kind accepted" "$(post_frames "$T/i.bin")" '"ok":true,"proto":0,"seq":9,.* 200$'
+expect "unknown kind accepted" "$(post_frames "$T/i.bin")" '"ok":true,'"$PROTO_REPLY"',"seq":9,.* 200$'
 expect "unknown kind: stored as files" "$(ls "$DATA"/apps/skew/other/future-kind/ | ab_count)" '^2$'
 expect "unknown kind: the bytes as sent" \
     "$(same "$T/future.bin" "$(ls "$DATA"/apps/skew/other/future-kind/*-8.bin)")" '^same$'
@@ -1035,9 +1017,9 @@ expect "serve still up" "$(curl -s -o /dev/null -w '%{http_code}' "$URL/")" '^20
 # the app has 2 (cap 32), 20 new unknown kinds when it has 1 (cap 16).
 python3 -I - "$T/i.bin" "$VER" "$NOWMS" "$(dirname "$WIRE")" <<'PY'
 import sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[4])
-from abwire import frame
+from abwire import frame, proto_fields
 now = int(sys.argv[3])
-items = [({"proto": 0, "version": sys.argv[2], "spool": "mixtest", "from": 1, "sentAt": now}, b"")]
+items = [({**proto_fields(), "version": sys.argv[2], "spool": "mixtest", "from": 1, "sentAt": now}, b"")]
 items += [({"seq": 20 + i, "at": now, "kind": "image", "name": "n%02d" % i}, b"\xff\xd8img %d\xff\xd9" % i) for i in range(40)]
 items += [({"seq": 60 + i, "at": now, "kind": "k%02d" % i}, b"x") for i in range(20)]
 open(sys.argv[1], "wb").write(frame(items))
@@ -1052,14 +1034,16 @@ expect "caps within one request: 32 image names, 16 unknown kinds" \
 # that answers 404 to everything except whoami (so start gets its id). The
 # venue says it once, in those words, and keeps its records spooled.
 cat > "$T/stub.py" <<'EOF'
-import http.server, json, sys
+import http.server, json, os, sys
 whoami = sys.argv[2] == "whoami"
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if whoami and self.path == "/api/v/whoami":
-            b = json.dumps({"ok": True, "proto": 0, "app": "capapp"}).encode()
+            b = json.dumps({"ok": True, "proto": os.environ['AB_PROTO'],
+                            "protoMin": os.environ['AB_PROTO_MIN'],
+                            "protoMax": os.environ['AB_PROTO_MAX'], "app": "capapp"}).encode()
             self.send_response(200); self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(b))); self.end_headers()
             self.wfile.write(b); return
@@ -1316,7 +1300,7 @@ expect "a refused name is logged once" \
 expect "venue whoami with another Host is answered" \
     "$(curl -s -w ' %{http_code}' -X POST "$URL/api/v/whoami" -H 'Host: other.example' \
         -H "Authorization: Bearer $STOKEN" -H 'Content-Type: application/json' \
-        -d '{"proto":0,"version":"'$VER'"}')" '"ok":true.* 200$'
+        -d '{'"$AB_PROTO_JSON"',"version":"'$VER'"}')" '"ok":true.* 200$'
 "$SBIN" token operator new hostcheck --role viewer --data "$DATA" > /dev/null
 expect "with an operator, another Host gets the login's 401 (/ is the page: 200)" \
     "$(st other.example "$URL/") $(st other.example "$URL/api/apps") $(mcp other.example)" '^200 401 401$'
@@ -1333,9 +1317,9 @@ sink_events() {
     python3 -I - "$T/n.bin" "$VER" "$(dirname "$WIRE")" "$1" "$3" "$4" "$5" <<'PY'
 import json, sys, time
 sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[3])
-from abwire import frame
+from abwire import frame, proto_fields
 now = time.time_ns() // 1000000
-items = [({"proto": 0, "version": sys.argv[2], "spool": sys.argv[4] + "test", "from": 1, "sentAt": now}, b"")]
+items = [({**proto_fields(), "version": sys.argv[2], "spool": sys.argv[4] + "test", "from": 1, "sentAt": now}, b"")]
 for i in range(int(sys.argv[6])):
     items.append(({"seq": int(sys.argv[5]) + i, "at": now, "kind": "event", "event": "alert"},
                   json.dumps({"event": "alert", "text": sys.argv[7] + str(i + 1)}).encode()))

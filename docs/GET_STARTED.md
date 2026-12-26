@@ -83,12 +83,13 @@ The id comes from the token — there is no `--id`. In a terminal you can even
 drop `--token`: the first run prompts for a token or a 6-digit pairing code
 (see step 8) and remembers it, so the next run just needs `--server`.
 
-Run the same AnchorBolt version on both sides. During development the wire
-carries proto 0 and the two connect only when their versions match: a
-`start` that reaches a `serve` of another version says so once in its log
-(it keeps supervising the app and keeps its records), and `serve` answers it
-with a 400 naming both versions. A numbered, versioned protocol will come
-later.
+The two sides do not need the same AnchorBolt version, only a protocol number
+they both speak ([how the numbers work](PROTOCOL.md#protocol-numbers)). While
+the protocol is `0.x`, a version that changes it does not connect to an older
+one: a `start` that reaches such a `serve` says so once in its log (it keeps
+supervising the app and keeps its records), `serve` logs the same, and both say
+which side to upgrade. `serve --proto-min <0.n>` refuses venues that speak only
+older protocols than that.
 
 Open **http://localhost:54722/** — your app appears on the wall with a live
 thumbnail, pushing a heartbeat, a thumbnail every 30s, and its logs. Click a

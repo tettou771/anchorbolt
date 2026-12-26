@@ -88,14 +88,43 @@ string localStamp(const char* fmt) {
 }
 void eventLog(const string& msg) { storeEventLine(msg); }
 
+// Shared by bootstrap, records/log, control and live threads.
+static mutex protocolMutex;
+static optional<proto::Number> negotiatedProtocol;
+
+Json venueRequest(Json body) {
+    lock_guard<mutex> lock(protocolMutex);
+    const auto& range = proto::processRange();
+    body.update(proto::fields(range, negotiatedProtocol.value_or(range.min)));
+    body["version"] = kAnchorboltVersion;
+    return body;
+}
+
+bool noteProtocol(const Json& reply) {
+    auto number = proto::replyNumber(reply, proto::processRange());
+    if (!number) return false;
+    lock_guard<mutex> lock(protocolMutex);
+    if (negotiatedProtocol != number) {
+        negotiatedProtocol = number;
+        auto server = proto::readRange(reply);
+        logNotice("anchorbolt") << "fleet server protocol: " << proto::to_string(*number)
+                               << " (this venue " << proto::to_string(proto::processRange())
+                               << ", server " << proto::to_string(*server) << ")";
+    }
+    return true;
+}
+
 // Why the fleet server does not take this venue at all, from a reply on a
 // venue endpoint (Proto.h): a version mismatch (only by its error code), or
 // a 404, which means the server has no /api/v (an older AnchorBolt, or not a
 // fleet server). "" = neither.
 string venueRefusal(int status, const Json& reply) {
     if (jsafe::str(reply, "error") == proto::kErrVersionMismatch) {
-        string m = jsafe::str(reply, "message");
-        return m.empty() ? string("AnchorBolt version mismatch") : m;
+        {
+            lock_guard<mutex> lock(protocolMutex);
+            negotiatedProtocol.reset();
+        }
+        return proto::venueMismatch(reply, proto::processRange());
     }
     if (status == 404) return proto::kNoVenueApi;
     return "";
@@ -116,8 +145,8 @@ void noteVersionMismatch(const string& channel, int status, const string& why) {
     if (g_mismatchSaid.exchange(true)) return;
     // A version_mismatch message names both versions already.
     string own = why == proto::kNoVenueApi
-                     ? " (this venue runs AnchorBolt " + proto::venueVersion() + ", protocol " +
-                           to_string(proto::kProto) + ")."
+                     ? string(" (this venue runs AnchorBolt ") + kAnchorboltVersion + ", protocol " +
+                           proto::to_string(proto::processRange()) + ")."
                      : (!why.empty() && why.back() == '.' ? "" : ".");
     string msg = "[server] the fleet server does not take this venue (" + channel + ", HTTP " +
                  to_string(status) + "): " + why + own + " Records and logs stay queued here and are "
@@ -128,7 +157,7 @@ void noteVersionMismatch(const string& channel, int status, const string& why) {
 
 void noteServerTakesUs() {
     if (!g_mismatchSaid.exchange(false)) return;
-    string msg = "[server] the fleet server takes this venue's version now";
+    string msg = "[server] the fleet server takes this venue's protocol now";
     logNotice("anchorbolt") << msg;
     eventLog(msg);
 }

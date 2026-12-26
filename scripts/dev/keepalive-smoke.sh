@@ -31,6 +31,7 @@ BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
 # server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
 source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+source "$(cd "$(dirname "$0")" && pwd)/lib/proto.sh"
 
 SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
@@ -118,7 +119,8 @@ cat > "$T/gen.py" <<'EOF'
 import asyncio, json, os, random, struct, subprocess, sys, time, threading, urllib.request
 port, serve_pid = int(sys.argv[1]), int(sys.argv[2])
 slots = [l.split() for l in open(sys.argv[3]) if l.strip()]
-ver = sys.argv[4]   # every venue request says proto 0 and this version
+ver = sys.argv[4]   # every venue request carries the checkout protocol range and this version
+PROTO = json.loads("{" + os.environ["AB_PROTO_JSON"] + "}")
 H = "127.0.0.1"
 T0 = time.monotonic()
 JPEG = b"\xff\xd8" + os.urandom(20000) + b"\xff\xd9"
@@ -207,7 +209,7 @@ async def records(sid, tok):
         c = time.monotonic()
         seq += 1
         now = int(time.time() * 1000)
-        bh = {"proto": 0, "version": ver, "spool": spool, "from": 1, "sentAt": now}
+        bh = {**PROTO, "version": ver, "spool": spool, "from": 1, "sentAt": now}
         body = frame([(bh, b""), ({"seq": seq, "at": now, "kind": "heartbeat", "responding": True,
                                    "screenshots": True},
                                   json.dumps({"app": {"status": "ok", "fps": 60, "pid": 1}}).encode())])
@@ -222,7 +224,7 @@ async def records(sid, tok):
             nlog = el() + 10
             line = "[%s] [NOTICE] [scene] tick" % time.strftime("%H:%M:%S")
             end = logend + len(line) + 1
-            b = {"src": "app", "file": lf, "end": end, "lines": [line], "proto": 0,
+            b = {"src": "app", "file": lf, "end": end, "lines": [line], **PROTO,
                  "version": ver, "prev": prev}
             s, _, _ = await rec.req("log", "POST", "/api/v/%s/log" % sid, json.dumps(b).encode(), jh, measuring())
             if s == 200: logend, prev = end, {"file": lf, "end": end}
@@ -240,14 +242,14 @@ async def control(sid, tok, kind):
             t = time.monotonic()
             no += 1
             fh = {"Authorization": "Bearer " + tok, "Content-Type": FT}
-            body = frame([({"proto": 0, "version": ver, "run": run, "uptime": 1000, "ack": []}, b""),
+            body = frame([({**PROTO, "version": ver, "run": run, "uptime": 1000, "ack": []}, b""),
                           ({"frame": no, "at": int(time.time() * 1000), "step": 0}, JPEG)])
             await frames.req("liveframe", "POST", "/api/v/%s/live" % sid, body, fh)
             await asyncio.sleep(max(0.0, 0.1 - (time.monotonic() - t)))
     await asyncio.sleep(random.uniform(0, 3))
     while True:
         t = time.monotonic()
-        body = json.dumps({"proto": 0, "version": ver, "run": run, "uptime": 1000, "ack": acks,
+        body = json.dumps({**PROTO, "version": ver, "run": run, "uptime": 1000, "ack": acks,
                            "results": results}).encode()
         k = kind if kind != "control" or measuring() else ""
         status, rb, close = await ctl.req(k, "POST", "/api/v/%s/control" % sid, body, hd, bool(k))

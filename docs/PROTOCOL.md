@@ -2,13 +2,14 @@
 
 [日本語](PROTOCOL.ja.md) ・ [← Architecture](ARCHITECTURE.md)
 
-> **This is the development protocol: `"proto": 0`.** A venue (`anchorbolt
-> start`) and a fleet server (`anchorbolt-server serve`) talk only when both
-> run **the same AnchorBolt version**; anything else is refused with
-> `version_mismatch`. The wire may change in any release. A numbered,
-> versioned protocol comes later. Records an older venue build left in its
-> spool are sent as they are after an upgrade, with their header fields
-> computed from the current body layout.
+> **This is protocol `"0.15"`.** A venue (`anchorbolt start`) and a fleet
+> server (`anchorbolt-server serve`) say which protocol numbers they speak and
+> talk when their ranges overlap; their AnchorBolt versions may differ.
+> Without an overlap the server refuses the venue with `version_mismatch`.
+> While the number is `0.x` the wire may still change; every change raises the
+> number (see [Protocol numbers](#protocol-numbers)). Records an older venue
+> build left in its spool are sent as they are after an upgrade, with their
+> header fields computed from the current body layout.
 
 This page is the complete reference of what goes between `anchorbolt start`
 (the venue side) and `anchorbolt-server serve`: every request the venue
@@ -20,6 +21,7 @@ constants: `common/Proto.h` (proto, error codes), `common/Frames.h`
 and live).
 
 - [Endpoints](#endpoints)
+- [Protocol numbers](#protocol-numbers)
 - [Common to every request](#common-to-every-request)
 - [Framing](#framing)
 - [Errors](#errors)
@@ -55,14 +57,57 @@ Any other path under `/api/v/` is a `404 not_found`. A server without
 answers 404 too; the venue reads a 404 on any of these paths as exactly that
 (see [below](#what-the-venue-does-on-each-reply)).
 
+## Protocol numbers
+
+A protocol number is a string `"<major>.<minor>"`, such as `"0.15"`: decimal
+digits (at most 5 in each part), one dot, no sign, no space, no leading zero.
+Major and minor are compared as integers, so `"0.10"` is newer than `"0.9"`.
+
+Every request and every reply, errors included, carries three of them:
+
+| field | in a request | in a reply |
+|---|---|---|
+| `proto` | the number this request is written in, within the venue's own range | the number the two speak; the server's `protoMax` when the request's range was not read or does not overlap |
+| `protoMin`, `protoMax` | the oldest and the newest number this venue speaks | the same for the server |
+
+- **Acceptance.** The server takes a request when all three are valid numbers,
+  `protoMin` ≤ `proto` ≤ `protoMax`, and the venue's range and its own
+  overlap. Anything else is `400 version_mismatch`. The AnchorBolt `version` in
+  the request is for the dashboard and the logs only: any value, or none, is
+  accepted (`start` always sends its own).
+- **Which number they speak.** The highest one in both ranges, i.e. the lower
+  of the two `protoMax`. The venue writes `proto` as its own `protoMin` until
+  a reply has told it the number, then as that number. It follows a later reply
+  that says another one (the server was replaced), and goes back to `protoMin`
+  after a `version_mismatch`.
+- **A server's minimum.** `serve --proto-min <0.n>` refuses venues that speak
+  only older protocols: it raises the server's `protoMin`, also in its replies.
+  The value must lie within the range the server speaks.
+- **How the number is chosen.** It is the `0.<minor>` of the AnchorBolt version
+  that first speaks that wire. A version that does not change the wire keeps
+  the number of the last one that did, so the protocol number can be lower than
+  the AnchorBolt version.
+- **While the number is `0.x`,** every wire change raises `protoMin` and
+  `protoMax` together: a build speaks one number, and a venue and a server
+  connect when that number is the same.
+
+| protocol | first AnchorBolt version | change | speaks |
+|---|---|---|---|
+| `0` (the integer) | 0.12.0 | the `/api/v/` endpoints; taken only from a venue of the server's own AnchorBolt version | `0` |
+| `"0.15"` | 0.15.0 | `proto` is a string; `protoMin` and `protoMax` in every request and reply; the AnchorBolt version no longer has to match | `"0.15"` |
+
+A peer that says the integer `0` does not connect to one that says `"0.15"` or
+newer, in either direction: the server answers `version_mismatch`, and the
+venue keeps its data until the older side is upgraded.
+
 ## Common to every request
 
-- **Version.** Every request carries `proto` (the integer `0`) and
-  `version` (the venue's AnchorBolt version, e.g. `"0.13.0"`): JSON bodies at
-  the top level, framed bodies in the first item's header. The server takes a
-  request only when `proto` is `0` and `version` is exactly its own version.
-  Pair and whoami carry them too, and pair is checked before the code is
-  looked at, so a code is not used up by a venue of another version.
+- **Protocol and version.** Every request carries `proto`, `protoMin`,
+  `protoMax` (see [Protocol numbers](#protocol-numbers)) and `version` (the
+  venue's AnchorBolt version, e.g. `"0.15.0"`): JSON bodies at the top level,
+  framed bodies in the first item's header. The server takes a request only
+  when the two protocol ranges overlap. Pair is checked before the code is
+  looked at, so a code is not used up by a venue the server does not take.
 - **Auth.** `Authorization: Bearer <agent token>`, an agent token minted for
   the app id in the path (`anchorbolt-server token agent new <app>` or a
   pairing code). The server compares its SHA-256 with `config/apps.json`.
@@ -73,7 +118,8 @@ answers 404 too; the venue reads a 404 on any of these paths as exactly that
 - **Content-Type.** JSON bodies: `application/json`. Framed bodies:
   `application/vnd.anchorbolt.frames`. Anything else is `415
   unsupported_media_type`.
-- **Replies** are always JSON (`application/json`) and always carry `proto`.
+- **Replies** are always JSON (`application/json`) and always carry
+  `proto`, `protoMin` and `protoMax`.
 - **Field types.** A receiver treats a field that holds another JSON type
   than its table gives (a string for a bool, a fraction for an integer) as
   missing: what the table says for a missing field applies, and nothing
@@ -100,7 +146,7 @@ answers 404 too; the venue reads a 404 on any of these paths as exactly that
 The order of the checks on a per-app endpoint: app id (`400 bad_request`),
 token (`401 unauthorized`, or `500 server_error` when the app registry cannot
 be read), Content-Type (`415`), body size (`413`), body syntax (`400
-bad_request`), version (`400 version_mismatch`), then the endpoint's own
+bad_request`), protocol (`400 version_mismatch`), then the endpoint's own
 fields. The first three are answered before the body is read.
 
 ## Framing
@@ -135,8 +181,8 @@ Every error reply on a venue endpoint has this shape:
 
 ```json
 {"ok": false, "error": "version_mismatch",
- "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`) runs AnchorBolt 0.10.0 (protocol 0), this fleet server (`anchorbolt-server serve`) runs AnchorBolt 0.13.0 (protocol 0). Run the same AnchorBolt version on both sides.",
- "proto": 0, "version": "0.13.0"}
+ "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`, AnchorBolt 0.17.0) speaks protocol 0.16, this fleet server (`anchorbolt-server serve`, AnchorBolt 0.15.0) speaks protocol 0.15. Upgrade AnchorBolt on the fleet server.",
+ "proto": "0.15", "protoMin": "0.15", "protoMax": "0.15", "version": "0.15.0"}
 ```
 
 | field | type | meaning |
@@ -144,7 +190,7 @@ Every error reply on a venue endpoint has this shape:
 | `ok` | bool | always `false` |
 | `error` | string | the code below; programs act on this |
 | `message` | string | for people; may change in any release |
-| `proto` | int | the server's protocol (0) |
+| `proto`, `protoMin`, `protoMax` | string | see [Protocol numbers](#protocol-numbers) |
 | `version` | string | the server's AnchorBolt version |
 
 Some errors carry more fields (`pos` with `log_moved`; `spool`, `seq`, `ahead`
@@ -152,7 +198,7 @@ with `storage_full` on records).
 
 | code | status | when |
 |---|---|---|
-| `version_mismatch` | 400 | `proto` is not 0, or `version` is not the server's (or either is missing) |
+| `version_mismatch` | 400 | the venue's protocol range and the server's do not overlap, or `proto`, `protoMin` or `protoMax` is missing or not valid; `message` has both ranges and says which side to upgrade |
 | `unauthorized` | 401 | no token, a wrong one, or one of another app; pair: an invalid or expired code |
 | `bad_request` | 400 | an invalid app id, a body that is not a JSON object, malformed frames, a missing required field (`spool`, `sentAt`, `run`), a body that could not be read to its end |
 | `bad_request` | 408 | pair, whoami: the body did not arrive within 10 s |
@@ -206,7 +252,9 @@ that does not know it yet.
   or `3e3`). A receiver treats an integer field that holds anything else as
   missing, with what the field's table says for a missing one (a record
   without a valid `seq` or `at` is skipped unsettled, a batch header without
-  a valid `sentAt` is `bad_request`). `proto` is the integer `0`.
+  a valid `sentAt` is `bad_request`).
+- **Protocol numbers are strings**, never JSON numbers
+  ([above](#protocol-numbers)).
 - **Measured values take any number.** The numbers in a heartbeat body (the
   app's health and the venue's measurements) are written with the precision
   the sender chooses; a receiver reads any JSON number there.
@@ -234,8 +282,8 @@ Request (JSON):
 
 | field | type | req | meaning |
 |---|---|---|---|
-| `proto` | int | yes | 0 |
-| `version` | string | yes | the venue's AnchorBolt version |
+| `proto`, `protoMin`, `protoMax` | string | yes | see [Protocol numbers](#protocol-numbers) |
+| `version` | string | no | the venue's AnchorBolt version |
 | `code` | string | yes | the 6-digit code, single use, valid 600 s |
 
 Reply `200`:
@@ -243,7 +291,7 @@ Reply `200`:
 | field | type | meaning |
 |---|---|---|
 | `ok` | bool | true |
-| `proto` | int | 0 |
+| `proto`, `protoMin`, `protoMax` | string | see [Protocol numbers](#protocol-numbers) |
 | `app` | string | the app id |
 | `token` | string | the agent token, `tc-` + 64 hex digits; shown once |
 
@@ -267,10 +315,11 @@ Request: `Authorization: Bearer <agent token>`, JSON:
 
 | field | type | req | meaning |
 |---|---|---|---|
-| `proto` | int | yes | 0 |
-| `version` | string | yes | the venue's version |
+| `proto`, `protoMin`, `protoMax` | string | yes | see [Protocol numbers](#protocol-numbers) |
+| `version` | string | no | the venue's version |
 
-Reply `200`: `{"ok": true, "proto": 0, "app": "<id>"}`.
+Reply `200`: `{"ok": true, "proto": "0.15", "protoMin": "0.15",
+"protoMax": "0.15", "app": "<id>"}`.
 
 Errors: `version_mismatch` (checked before the token), `unauthorized` (an
 unknown or revoked token), `bad_request`, `too_large`,
@@ -296,8 +345,8 @@ Request: framed, `Content-Type: application/vnd.anchorbolt.frames`.
 
 | field | type | unit | req | meaning |
 |---|---|---|---|---|
-| `proto` | int | — | yes | 0 |
-| `version` | string | — | yes | the venue's version |
+| `proto`, `protoMin`, `protoMax` | string | — | yes | see [Protocol numbers](#protocol-numbers) |
+| `version` | string | — | no | the venue's version |
 | `spool` | string | — | yes, 1–64 chars | the spool's identity: 16 random hex digits, new when the spool is reset |
 | `from` | u64 | seq | no (0) | the oldest seq the venue still has; the server counts every seq below it as settled |
 | `sentAt` | i64 | venue Unix ms | yes, > 0 | when this request was sent |
@@ -315,10 +364,7 @@ Request: framed, `Content-Type: application/vnd.anchorbolt.frames`.
 | `responding` | bool | — | `heartbeat` | the app answers its health check (missing = true) |
 | `screenshots` | bool | — | `heartbeat` | images may leave this venue; false under `--no-screenshots` (missing = true) |
 
-The optional `origin` header does not change the event body or the protocol number (0).
-Venue and server must run the same AnchorBolt version; the version check
-refuses a mismatch. A server that does not know `note` or `origin` therefore
-does not exchange records with a venue that sends them.
+The optional `origin` header does not change the event body.
 
 A record with `seq` 0 or `at` ≤ 0 is skipped without being settled.
 
@@ -345,7 +391,7 @@ Reply (`200`, or `507` when something could not be written):
 | field | type | meaning |
 |---|---|---|
 | `ok` | bool | false when a write failed |
-| `proto` | int | 0 |
+| `proto`, `protoMin`, `protoMax` | string | see [Protocol numbers](#protocol-numbers) |
 | `spool` | string | the spool the server tracks (the venue ignores a reply for another one) |
 | `seq` | u64 | every seq up to this one is stored or settled |
 | `ahead` | `[[a, b], …]` | stored or settled ranges past `seq` (inclusive) |
@@ -376,8 +422,8 @@ Request (JSON):
 
 | field | type | unit | req | meaning |
 |---|---|---|---|---|
-| `proto` | int | — | yes | 0 |
-| `version` | string | — | yes | the venue's version |
+| `proto`, `protoMin`, `protoMax` | string | — | yes | see [Protocol numbers](#protocol-numbers) |
+| `version` | string | — | no | the venue's version |
 | `src` | string | — | no (`app`) | `app` (the app's `TRUSSC_LOG_FILE`) or `sup` (the supervisor's log) |
 | `file` | string | — | yes | the venue's daily file name, e.g. `app-2026-12-22.log`; in `--no-disk` `app-mem-<id>.log` |
 | `end` | i64 | byte offset | yes | the batch ends here in `file` |
@@ -396,7 +442,7 @@ Reply `200`:
 | field | type | meaning |
 |---|---|---|
 | `ok` | bool | true |
-| `proto` | int | 0 |
+| `proto`, `protoMin`, `protoMax` | string | see [Protocol numbers](#protocol-numbers) |
 | `pos` | `{file, end}` or `null` | the server's position for `src` now |
 
 Errors: `log_moved` (409, with `pos`: the venue moves its cursor there),
@@ -413,8 +459,8 @@ Request (JSON):
 
 | field | type | unit | req | meaning |
 |---|---|---|---|---|
-| `proto` | int | — | yes | 0 |
-| `version` | string | — | yes | the venue's version; the server keeps it for the dashboard (`agent` in `/api/apps`) |
+| `proto`, `protoMin`, `protoMax` | string | — | yes | see [Protocol numbers](#protocol-numbers) |
+| `version` | string | — | no | the venue's version; the server keeps it for the dashboard (`agent` in `/api/apps`) |
 | `run` | string | — | yes, 1–64 chars | this `start` process: 16 random hex digits, new on every start |
 | `uptime` | i64 | s | no (−1) | the venue machine's uptime (monotonic), −1 = unknown; used to tell whether a reboot happened |
 | `ack` | string[] | — | no | ids of commands received (the server reads up to 256) |
@@ -438,7 +484,7 @@ Reply `200`:
 
 | field | type | unit | meaning |
 |---|---|---|---|
-| `proto` | int | — | 0 |
+| `proto`, `protoMin`, `protoMax` | string | — | see [Protocol numbers](#protocol-numbers) |
 | `cmds` | object[] | — | commands for this run, at most 32 |
 | `live` | object or `null` | — | `null` = do not stream; an object = stream, below |
 | `pollMs` | int | ms | 500 while an operator has the app's detail view open, else 3000; the venue clamps it to 500–3000 |
@@ -502,8 +548,8 @@ Request: framed, `Content-Type: application/vnd.anchorbolt.frames`.
 
 | field | type | unit | req | meaning |
 |---|---|---|---|---|
-| `proto` | int | — | yes | 0 |
-| `version` | string | — | yes | the venue's version |
+| `proto`, `protoMin`, `protoMax` | string | — | yes | see [Protocol numbers](#protocol-numbers) |
+| `version` | string | — | no | the venue's version |
 | `run` | string | — | yes, 1–64 | same as control |
 | `uptime` | i64 | s | no | same as control |
 | `ack` | string[] | — | no | same as control (up to 256) |
@@ -529,7 +575,7 @@ acknowledges (and gets a reply). The frame's
 width and quality are the venue's own choice by its step; they are not sent
 as values.
 
-Reply `200`: the same as control's (`{proto, cmds, live, pollMs, want}`), so
+Reply `200`: the same as control's (`{proto, protoMin, protoMax, cmds, live, pollMs, want}`), so
 input lands with the next frame. Live requests have no `results` and do not
 update the version kept for the dashboard. Errors: the common ones, and
 `too_large` for a frame or crop over 4 MiB.
@@ -543,11 +589,15 @@ stays where it is. The venue never drops data on an error: only a record the
 server names in `refused`, or a message over `--messages-per-min`, is settled
 without being stored, and a log line only in the 413 case below.
 
+A "valid `proto`" in a reply: `proto`, `protoMin` and `protoMax` are valid
+numbers, `protoMin` ≤ `proto` ≤ `protoMax`, and `proto` is within the venue's
+own range.
+
 **Records** (`ServerPush::reply`, `PushSender::sendBatch`):
 
 | reply | class | venue |
 |---|---|---|
-| 200 with `proto` 0 and `spool` | stored | takes `seq` / `ahead` as the truth, settles the spool, logs `refused`; if `seq` is past its own last seq it starts a new spool id |
+| 200 with a valid `proto` and `spool` | stored | takes `seq` / `ahead` as the truth, settles the spool, logs `refused`; if `seq` is past its own last seq it starts a new spool id |
 | 507 with `spool` | partial | the same for what got through; the rest goes next cycle |
 | `version_mismatch`, or 404 | mismatch | says it once (log and event log) and retries slowly; records stay spooled |
 | 401, 403 | refused | says once "check the agent token"; slowly |
@@ -559,7 +609,7 @@ without being stored, and a log line only in the 413 case below.
 
 | reply | class | venue |
 |---|---|---|
-| 200 with `ok` and `proto` 0 | accepted | advances its cursor |
+| 200 with `ok` and a valid `proto` | accepted | advances its cursor |
 | `log_moved` (409) with `pos` | moved | moves its cursor to `pos` (back or forward); if that spot is gone locally, resends from the oldest file not older than it, as a reset |
 | `version_mismatch`, or 404 | mismatch | says it once; slowly; the batch is kept |
 | 401, 403 | refused | says once; slowly |
@@ -571,14 +621,14 @@ without being stored, and a log line only in the 413 case below.
 
 | reply | venue |
 |---|---|
-| 200 with `proto` 0 | clears the acks it sent, takes `cmds`, `live`, `want`, `pollMs` |
+| 200 with a valid `proto` | clears the acks it sent, takes `cmds`, `live`, `want`, `pollMs` |
 | `version_mismatch`, or 404 | says it once; next poll in 60 s; results are kept and sent again |
 | 401, 403 | says once; 60 s |
 | 413 | the results go one per poll from now on (until they are out); a result refused alone becomes the `result too large` error when its poll is bigger than every poll the server took from this process (and it took one), else it is kept, the measure is forgotten and the next poll goes without results to take it again (so the next 413 of that result alone turns it into the error); 60 s |
 | 400, 415, a 200 that is not this shape | logs once per distinct reply; 60 s |
 | anything else, no answer | "unreachable" once; the normal interval |
 
-**Live** (`CommandChannel::uploadLoop`): 200 with `proto` 0 → clears the
+**Live** (`CommandChannel::uploadLoop`): 200 with a valid `proto` → clears the
 acks it sent and takes the reply like control's; `version_mismatch` or 404 →
 said once (same note as the others); 401/403 → said once; any failure counts
 as a failed post for the ladder (the frame is not resent: the next one
@@ -588,12 +638,14 @@ follows).
 says it once, in its log and its event log:
 
 ```
-[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.13.0, protocol 0). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
+[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.15.0, protocol 0.15). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
 ```
 
-(for a mismatch the text after the status is the server's `message`). The
-first request that goes through again says `[server] the fleet server takes
-this venue's version now`.
+(for a mismatch the text after the status is the server's `message`; for a
+server from before protocol ranges, whose reply says the integer `0`, it is
+the venue's own: that the fleet server is the side to upgrade). The first
+request that goes through again says `[server] the fleet server takes this
+venue's protocol now`.
 
 ## Limits
 

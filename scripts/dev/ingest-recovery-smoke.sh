@@ -4,7 +4,7 @@
 # The server fsyncs the rows of a request but not its position files
 # (recpos.json / logpos.json); after a crash it reads back the rows past the
 # position it finds. Simulated venues (a small Python client sending records
-# and chained log batches with proto 0 and this AnchorBolt version, resending
+# and chained log batches with the checkout protocol range and this AnchorBolt version, resending
 # what is not acknowledged) keep sending while the test:
 #   1. kills serve -9 mid-ingest, twice, and restarts it;
 #   2. with serve killed, puts back an older position file, empties one and
@@ -46,6 +46,7 @@ BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
 # server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
 source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+source "$(cd "$(dirname "$0")" && pwd)/lib/proto.sh"
 
 SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
@@ -139,7 +140,8 @@ cat > "$T/venue.py" <<'EOF'
 import ctypes, glob, http.client, json, os, struct, sys, time
 
 url, token, app, statef, cmd = sys.argv[1:6]
-VER = os.environ["AB_VER"]   # every request says proto 0 and this version
+VER = os.environ["AB_VER"]   # every request carries the checkout protocol range and this version
+PROTO = json.loads("{" + os.environ["AB_PROTO_JSON"] + "}")
 host, port = url.split("//")[1].split(":")
 port = int(port)
 st = {"spool": "sp-" + app + "-" + os.urandom(4).hex(), "next": 1, "pending": [],
@@ -223,7 +225,7 @@ def records_round(late_ms=None, make=True):
             data = {"event": "alert", "text": "event %d" % s} if kind == "event" else {"app": {"fps": 60, "mark": s}}
             st["pending"].append({"seq": s, "at": late_ms or now, "kind": kind, "data": data})
     frm = st["pending"][0]["seq"] if st["pending"] else st["next"]
-    r = post_records({"proto": 0, "version": VER, "spool": st["spool"], "from": frm,
+    r = post_records({**PROTO, "version": VER, "spool": st["spool"], "from": frm,
                       "sentAt": int(time.time() * 1000)}, st["pending"][:20])
     if r is None or r[0] not in (200, 507):
         return False
@@ -240,7 +242,7 @@ def logs_round(add=True):
         if n == 0:
             return True
         lines = [line_text(k) for k in range(k0, k0 + n)]
-        st["batch"] = {"proto": 0, "version": VER, "src": "app", "file": st["file"],
+        st["batch"] = {**PROTO, "version": VER, "src": "app", "file": st["file"],
                        "end": off(k0 + n), "lines": lines, "prev": st["pos"], "k1": k0 + n}
     b = dict(st["batch"]); k1 = b.pop("k1")
     b.pop("start", None)   # a batch saved by an earlier build of this script
@@ -279,12 +281,12 @@ def retry_transport(call):
 def probe(bad):
     """What the server reports now against what the venue made."""
     made = st["next"] - 1
-    r = retry_transport(lambda timeout: post_records({"proto": 0, "version": VER, "spool": st["spool"], "from": 1,
+    r = retry_transport(lambda timeout: post_records({**PROTO, "version": VER, "spool": st["spool"], "from": 1,
                       "sentAt": int(time.time() * 1000)}, [], timeout=timeout))
     if r is None or r[0] != 200 or r[1].get("seq") != made or r[1].get("ahead"):
         bad.append("server reports records %s, stored up to %d" % (r and r[1], made))
     # A batch that claims a wrong prev gets the server's position back (409).
-    r = retry_transport(lambda timeout: post("/api/v/%s/log" % app, {"proto": 0, "version": VER, "src": "app", "file": st["file"], "end": 0,
+    r = retry_transport(lambda timeout: post("/api/v/%s/log" % app, {**PROTO, "version": VER, "src": "app", "file": st["file"], "end": 0,
                                      "lines": [], "prev": {"file": "probe", "end": 1}}, timeout=timeout))
     want_pos = {"file": st["file"], "end": off(st["lines"])} if st["lines"] else None
     if r is None or r[0] != 409 or r[1].get("error") != "log_moved" or r[1].get("pos") != want_pos:
@@ -543,16 +545,25 @@ check "...this serve writes generations again" grep -q '"gen"' "$AD/v1/recpos.js
 
 if [ -n "$OLDBIN" ]; then
     log "4b. an older serve ($("$OLDBIN" --version | awk '{print $2}')) on the same data dir, then this one again"
-    kill_serve; start_serve "$OLDBIN"
+    OLDSERVE=$(dirname "$OLDBIN")/anchorbolt-server
+    [ -x "$OLDSERVE" ] || OLDSERVE=$OLDBIN
+    kill_serve; start_serve "$OLDSERVE"
+    OLD_KIND=$(ab_old_proto_kind "$URL" "$(cat "$T/tokens/v1")" "$T/old-probe.json") || exit 1
     ROWS0=$(cat "$AD"/v1/heartbeat-*.jsonl "$AD"/v1/log-*.jsonl 2>/dev/null | ab_count)
     NOWMS=$(ab_date now ms)
     python3 -I "$HERE/abwire.py" frames "$T/probe.frames" \
-        '{"proto":0,"version":"'$AB_VER'","spool":"probe","from":1,"sentAt":'$NOWMS'}' \
+        '{'"$AB_PROTO_JSON"',"version":"'$AB_VER'","spool":"probe","from":1,"sentAt":'$NOWMS'}' \
         '{"seq":1,"at":'$NOWMS',"kind":"heartbeat"}' 'json:{"app":{}}'
-    R=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/v/v1/records" -H "Authorization: Bearer $(cat "$T/tokens/v1")" \
+    R=$(curl -s --max-time 5 -o "$T/old-records.json" -w '%{http_code}' -X POST "$URL/api/v/v1/records" -H "Authorization: Bearer $(cat "$T/tokens/v1")" \
         -H 'Content-Type: application/vnd.anchorbolt.frames' --data-binary @"$T/probe.frames")
     echo "  older serve: HTTP $R"
-    check "the older serve has no /api/v: this version's records get 404" test "$R" = 404
+    if [ "$OLD_KIND" = no-api ]; then
+        check "the older serve has no /api/v: records get 404" test "$R" = 404
+    else
+        check "the older serve speaks development protocol 0: records get 400" test "$R" = 400
+        check "the refusal is version_mismatch, development protocol 0" \
+            jq -e '.error == "version_mismatch" and .proto == 0' "$T/old-records.json"
+    fi
     check "...and stores nothing" test "$(cat "$AD"/v1/heartbeat-*.jsonl "$AD"/v1/log-*.jsonl 2>/dev/null | ab_count)" = "$ROWS0"
     kill_serve; start_serve
     check_all "after a downgrade and back: positions match the rows"

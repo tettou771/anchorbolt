@@ -122,6 +122,9 @@ jobs:
             "$b" e2e-selftest --vectors $v/hpke-base-vectors.json --vectors $v/hpke-pq-vectors.json \
               --vectors $v/kat.json --vectors $v/e2e-vectors.json | tail -n 1
           done
+          # Protocol range negotiation and upgrade advice in both binaries.
+          "$server" proto-selftest
+          "$venue" proto-selftest
           # OS random source and exclusive temp-file creation in both binaries.
           "$server" random-selftest
           "$venue" random-selftest
@@ -345,6 +348,7 @@ jobs:
           - no-disk
           - oauth
           - oidc
+          - proto-range
           - push-thread
           - real-app
           - records
@@ -488,7 +492,7 @@ jobs:
           path: outcome
       - name: All smokes passed
         env:
-          EXPECTED: 24
+          EXPECTED: 25
         run: |
           cat outcome/*.txt | sort
           n=$(cat outcome/*.txt | wc -l)
@@ -569,6 +573,9 @@ jobs:
             "$b" e2e-selftest --vectors $v/hpke-base-vectors.json --vectors $v/hpke-pq-vectors.json \
               --vectors $v/kat.json --vectors $v/e2e-vectors.json | tail -n 1
           done
+          # Protocol range negotiation and upgrade advice in both binaries.
+          "$server" proto-selftest
+          "$venue" proto-selftest
           # OS random source and exclusive temp-file creation in both binaries.
           "$server" random-selftest
           "$venue" random-selftest

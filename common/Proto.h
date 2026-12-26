@@ -1,28 +1,74 @@
 #pragma once
 
-// The one protocol number between `anchorbolt start` (venue) and
-// `anchorbolt-server serve`, for every venue -> server request under
-// /api/v/: pair, whoami, records, log, control and live. The full wire is in
-// docs/PROTOCOL.md.
+// Protocol ranges between `anchorbolt start` (venue) and
+// `anchorbolt-server serve`, on every /api/v/ request: pair, whoami,
+// records, log, control and live. Both sides speak the upper end of their
+// ranges' overlap; without an overlap the server returns version_mismatch.
+// The number is the 0.<minor> of the AnchorBolt version that first speaks
+// that wire. A version that does not change the wire keeps the number.
+// Today every wire change raises both kProtoMin and kProtoMax.
 //
-// 0 = development: the wire is not frozen yet, so a venue and a server talk
-// only when both run the same AnchorBolt version (Version.h). Every request
-// says proto 0 and the venue's version: JSON bodies in "proto" and
-// "version", framed bodies (Frames.h) in the first item's header. Every
-// reply is JSON and carries "proto". An error is
-//   {"ok": false, "error": "<code>", "message": "<text for people>",
-//    "proto": 0, "version": "<server version>"}
-// and the venue tells a version mismatch only by error == "version_mismatch".
-// A numbered, versioned protocol comes later.
+// Requests carry string fields proto, protoMin, protoMax and version in
+// JSON bodies, or the first item's header of framed bodies (Frames.h).
+// Until a reply chooses a number, the venue writes requests in protoMin.
+// Every reply is JSON with proto, protoMin and protoMax; before negotiation
+// or without an overlap, proto is the server's protoMax. Errors also carry
+// ok:false, error, message and version. Only error == "version_mismatch"
+// identifies a mismatch; AnchorBolt versions do not decide compatibility.
 
 #include "common/Version.h"
 
-#include <cstdlib>
+#include <TrussC.h>  // tc::Json
+#include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace proto {
 
-constexpr int kProto = 0;
+inline constexpr const char* kProtoMin = "0.15";
+inline constexpr const char* kProtoMax = "0.15";
+
+struct Number {
+    int major = 0, minor = 0;
+    bool operator==(const Number& other) const;
+    bool operator!=(const Number& other) const { return !(*this == other); }
+    bool operator<(const Number& other) const;
+    bool operator<=(const Number& other) const { return !(other < *this); }
+};
+std::optional<Number> parse(std::string_view text);
+std::string to_string(Number number);
+std::optional<Number> readNumber(const tc::Json& j, const char* key);
+
+struct Range {
+    Number min, max;
+    bool valid() const { return min <= max; }
+    bool contains(Number number) const { return min <= number && number <= max; }
+};
+std::optional<Range> overlap(Range a, Range b);
+std::string to_string(Range range);
+std::optional<Range> readRange(const tc::Json& j);
+std::optional<Range> parseRange(std::string_view text);
+std::optional<Range> withMin(Range range, std::string_view text);
+// ANCHORBOLT_TEST_PROTO_RANGE is a TEST HOOK ONLY; read once per process.
+const Range& processRange();
+
+tc::Json fields(Range range, Number number);
+std::optional<Number> replyNumber(const tc::Json& reply, Range own);
+
+enum class Refusal { None, Development, Invalid, TooOld, TooNew };
+struct Decision {
+    std::optional<Number> number;
+    Refusal reason = Refusal::None;
+    std::string message;
+    Number replyProto;  // Overlap upper end, or server max when no range overlaps.
+};
+// build is the server's range before --proto-min (after the test hook).
+Decision checkRequest(const tc::Json& request, Range server, Range build);
+std::string fieldText(const tc::Json& j, const char* key);
+// Text for a version_mismatch reply, bounded and safe for a single log line.
+std::string venueMismatch(const tc::Json& reply, Range venue);
+int cmdSelftest(const std::vector<std::string>& args);
 
 // Every venue request path starts with this.
 inline const char* const kPrefix = "/api/v/";
@@ -39,24 +85,6 @@ inline const char* const kErrRateLimited     = "rate_limited";
 inline const char* const kErrServerError     = "server_error";
 inline const char* const kErrNotFound        = "not_found";
 inline const char* const kErrLogMoved        = "log_moved";
-
-// The version this venue reports. ANCHORBOLT_TEST_VERSION replaces it: a TEST
-// HOOK ONLY (the smokes use it to play a venue of another version); ignored
-// unless set.
-inline std::string venueVersion() {
-    const char* v = std::getenv("ANCHORBOLT_TEST_VERSION");
-    return v && *v ? std::string(v) : std::string(kAnchorboltVersion);
-}
-
-// The "message" of a version_mismatch error. venueProto / venueVer: what the
-// request said, "" = nothing.
-inline std::string mismatchText(const std::string& venueProto, const std::string& venueVer) {
-    return std::string("AnchorBolt version mismatch: this venue (`anchorbolt start`) runs ") +
-           (venueVer.empty() ? std::string("an unknown AnchorBolt version") : "AnchorBolt " + venueVer) +
-           " (protocol " + (venueProto.empty() ? std::string("not given") : venueProto) +
-           "), this fleet server (`anchorbolt-server serve`) runs AnchorBolt " + kAnchorboltVersion +
-           " (protocol " + std::to_string(kProto) + "). Run the same AnchorBolt version on both sides.";
-}
 
 // An app id (also a status image name and a record kind): it becomes a
 // directory name on both sides. [A-Za-z0-9._-]{1,64}, not "." or "..".

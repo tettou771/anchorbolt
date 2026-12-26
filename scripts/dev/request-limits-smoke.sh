@@ -23,6 +23,7 @@ set +x
 set -u
 
 source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+source "$(cd "$(dirname "$0")" && pwd)/lib/proto.sh"
 
 SBIN=${1:-${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}}
 if [ ! -x "$SBIN" ]; then
@@ -100,7 +101,7 @@ PY
 # send is NOT proof of a refusal (drain the socket and inspect the response).
 trickle() {  # auth|body|first|header, path, method, content-type, token file or -, Expect or -
     python3 -I - "$PORT" "$VER" "$@" <<'PY'
-import io, http.client, json, pathlib, select, socket, sys, time
+import io, http.client, json, os, pathlib, select, socket, sys, time
 port, version, mode, path, method, content_type, token_file, expect = sys.argv[1:]
 limit = {"auth": 2, "body": 17, "first": 17, "header": 9}[mode]
 interval = 0.2 if mode == "auth" else 0.5
@@ -172,7 +173,8 @@ if mode == "body" and path.startswith("/api/v/"):
     body = json.loads(response.read())
     ok = (ok and response.getheader("Content-Type", "").startswith("application/json")
           and body.get("ok") is False and body.get("error") == "bad_request"
-          and body.get("proto") == 0 and body.get("version") == version
+          and all(body.get(k) == os.environ[v] for k, v in
+                  (("proto", "AB_PROTO_MAX"), ("protoMin", "AB_PROTO_MIN"), ("protoMax", "AB_PROTO_MAX"))) and body.get("version") == version
           and isinstance(body.get("message"), str) and bool(body["message"]))
 sys.exit(0 if ok else 1)
 PY
@@ -223,10 +225,10 @@ batch() {  # output file, spool, first seq, last seq
 import json, pathlib, sys, time
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(pathlib.Path(sys.argv[1]).parent))
-from abwire import frame
+from abwire import frame, proto_fields
 version, output, spool, first, last = sys.argv[2:]
 now = time.time_ns() // 1000000
-items = [({"proto": 0, "version": version, "spool": spool, "from": 1, "sentAt": now}, b"")]
+items = [({**proto_fields(), "version": version, "spool": spool, "from": 1, "sentAt": now}, b"")]
 for seq in range(int(first), int(last) + 1):
     items.append(({"seq": seq, "at": now, "kind": "heartbeat"},
                   json.dumps({"app": {"mark": f"limits-{seq}"}}).encode()))
@@ -238,8 +240,8 @@ records() {  # URL, app, token, frames file
         --data-binary "@$4" "$1/api/v/$2/records"
 }
 ack() {  # spool, contiguous seq
-    [ "$CODE" = 200 ] && jq -e --arg spool "$1" --argjson seq "$2" \
-        '.ok == true and .proto == 0 and .spool == $spool and .seq == $seq and .ahead == []' "$T/body" >/dev/null
+    [ "$CODE" = 200 ] && jq -e --arg spool "$1" --argjson seq "$2" --arg p "$AB_PROTO_MAX" --arg lo "$AB_PROTO_MIN" --arg hi "$AB_PROTO_MAX" \
+        '.ok == true and .proto == $p and .protoMin == $lo and .protoMax == $hi and .spool == $spool and .seq == $seq and .ahead == []' "$T/body" >/dev/null
 }
 
 OP=$("$SBIN" token operator new smoke --role admin --data "$DATA" 2> "$T/operator.err" | grep -o 'op-[0-9a-f]*' | head -1)
@@ -420,7 +422,7 @@ if [ "$CODE" != 200 ] || ! jq -e '.code | type == "string" and length > 0' "$T/b
     result FAIL "h. could not mint pairing code before exhaustion"
     finish
 fi
-jq --arg version "$VER" '{code, proto:0, version:$version}' "$T/body" > "$T/h-pair-request.json"
+jq --arg version "$VER" --argjson protocol "{$AB_PROTO_JSON}" '{code, version:$version} + $protocol' "$T/body" > "$T/h-pair-request.json"
 result PASS "h. pairing code minted for fdpair before exhaustion"
 batch "$T/h-first.bin" fdtest 1 3 && batch "$T/h-next.bin" fdtest 4 6 && batch "$T/h-all.bin" fdtest 1 6 \
     || { result FAIL "h. could not build frames"; finish; }

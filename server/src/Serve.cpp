@@ -87,6 +87,7 @@ using namespace tc;
 namespace fs = std::filesystem;
 
 namespace serveimpl {
+proto::Range g_protoRange = proto::processRange();
 FileLimitPlan fileLimitPlan(int threads, uint64_t soft, uint64_t hard) {
     size_t workers = (size_t)threads * kThreadGrowth + kMaxLiveStreams;
     size_t queued = kQueuedPerWorker * workers;
@@ -305,6 +306,16 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
         else if (a == "--oidc-same-origin") {
             opt.oidcOption = true;
             opt.oidcConfig.sameOrigin = true;
+        }
+        else if (a == "--proto-min") {
+            auto v = next("--proto-min"); if (!v) return false;
+            auto range = proto::withMin(proto::processRange(), *v);
+            if (!range) {
+                cerr << "anchorbolt-server serve: --proto-min needs a protocol in this server's range "
+                     << proto::to_string(proto::processRange()) << ", got '" << *v << "'" << endl;
+                return false;
+            }
+            opt.protoRange = *range;
         }
         else if (a == "--threads") {
             auto v = next("--threads"); if (!v) return false;
@@ -776,6 +787,9 @@ int cmdServe(const vector<string>& args) {
                             << (opt.bindAddr.empty() ? "localhost" : opt.bindAddr) << ":" << opt.port
                             << " (data " << dataDir.string() << ", " << opt.threads
                             << " HTTP worker threads" << (opt.requireAuth ? ", auth required" : "") << ")";
+    if (proto::processRange().min < opt.protoRange.min)
+        logNotice("anchorbolt") << "venues older than protocol " << proto::to_string(opt.protoRange.min)
+                                << " are refused (--proto-min)";
     if (!hours::zonesAvailable())
         logNotice("anchorbolt") << "scheduled hours: unavailable in this build (no time-zone database; named time zones cannot be used)";
     if (g_allowedGroups.size() < kCommandGroups.size())

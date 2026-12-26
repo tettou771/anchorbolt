@@ -103,8 +103,7 @@ public:
     // item per record. JSON records and images go together.
     RecReply records(const string& spool, uint64_t from, const vector<OutRec>& recs) {
         string body;
-        frames::append(body, dumpSafe(Json{{"proto", proto::kProto}, {"version", proto::venueVersion()},
-                                           {"spool", spool}, {"from", from}, {"sentAt", unixMs()}}));
+        frames::append(body, dumpSafe(venueRequest({{"spool", spool}, {"from", from}, {"sentAt", unixMs()}})));
         for (auto& r : recs) frames::append(body, r.header, r.body);
         RecReply rr = reply(cli_.request("POST", string(proto::kPrefix) + appId_ + "/records", body,
                                          frames::kContentType),
@@ -117,9 +116,8 @@ public:
     // prev: the server position this batch continues from (nullopt = none
     // known); reset: ask the server to accept it regardless (see LogShipper).
     LogReply logs(const string& src, const LogBatch& b, const optional<LogPos>& prev, bool reset) {
-        Json body = {{"proto", proto::kProto}, {"version", proto::venueVersion()},
-                     {"src", src}, {"file", b.file}, {"end", b.end}, {"lines", b.lines},
-                     {"prev", prev ? Json{{"file", prev->first}, {"end", prev->second}} : Json()}};
+        Json body = venueRequest({{"src", src}, {"file", b.file}, {"end", b.end}, {"lines", b.lines},
+                                  {"prev", prev ? Json{{"file", prev->first}, {"end", prev->second}} : Json()}});
         if (reset) body["reset"] = true;
         const string data = dumpSafe(body);
         auto res = cli_.request("POST", string(proto::kPrefix) + appId_ + "/log", data, "application/json");
@@ -130,15 +128,14 @@ public:
         // come from a proxy in front of a dead server.
         report(r.status >= 200 && r.status < 500,
                r.status >= 500 ? "log: HTTP " + to_string(r.status) : string("log"));
-        // The reply is JSON (Proto.h): {ok, proto, pos} or an error.
+        // The reply is JSON (Proto.h): {ok, proto, protoMin, protoMax, pos} or an error.
         Json j = Json::parse(res.body, nullptr, false);
         const Json& pj = jsafe::object(j, "pos");
         if (!jsafe::str(pj, "file").empty())
             r.pos = LogPos{jsafe::str(pj, "file"), jsafe::i64(pj, "end")};
         r.code = jsafe::str(j, "error");
         string why = venueRefusal(r.status, j);
-        if (r.status == 200 && jsafe::boolean(j, "ok") && j.contains("proto") &&
-            jsafe::i64(j, "proto", -1) == proto::kProto)  r.kind = LogReply::Accepted;
+        if (r.status == 200 && jsafe::boolean(j, "ok") && noteProtocol(j))  r.kind = LogReply::Accepted;
         else if (!why.empty())                           r.kind = LogReply::Mismatch;
         else if (r.code == proto::kErrLogMoved && r.pos) r.kind = LogReply::Moved;
         else if (r.status == 401 || r.status == 403)     r.kind = LogReply::Refused;
@@ -158,9 +155,8 @@ private:
         report(r.status >= 200 && r.status < 500,
                r.status >= 500 ? string(what) + ": HTTP " + to_string(r.status) : string(what));
         Json j = Json::parse(res.body, nullptr, false);
-        if ((r.status == 200 || r.status == 507) && j.contains("proto") &&
-            jsafe::i64(j, "proto", -1) == proto::kProto &&
-            !jsafe::str(j, "spool").empty()) {
+        if ((r.status == 200 || r.status == 507) && !jsafe::str(j, "spool").empty() &&
+            noteProtocol(j)) {
             r.spool = jsafe::str(j, "spool");
             r.seq = jsafe::u64(j, "seq");
             r.ahead = records::RangeSet::fromJson(j.contains("ahead") ? j["ahead"] : Json());

@@ -13,6 +13,7 @@
 #include "common/Control.h"
 #include "common/JsonSafe.h"
 #include "common/Records.h"
+#include "common/Proto.h"
 #include "common/Sink.h"
 
 #include <TrussC.h>
@@ -64,7 +65,10 @@ struct FileLimitPlan {
 // UINT64_MAX represents an unlimited soft/hard descriptor limit.
 FileLimitPlan fileLimitPlan(int threads, uint64_t soft, uint64_t hard);
 
+extern proto::Range g_protoRange;  // Set before HTTP workers start.
+
 struct ServeOptions {
+    proto::Range protoRange = proto::processRange();
     int    port     = 54722;  // "truss" typed on the QWERTY number row
     string dataDir  = "anchorbolt-data";
     limits::Retention retention;  // server-side; independent of app-side --log-keep

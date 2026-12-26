@@ -18,6 +18,7 @@
 #include "Serve.h"
 #include "Token.h"
 #include "common/Cli.h"
+#include "common/Proto.h"
 #include "common/OsRandom.h"
 #include "common/DataDir.h"
 #include "common/E2E.h"
@@ -128,6 +129,8 @@ static void printHelp(bool verbose) {
         "                     state). An\n"
         "                     operators.json that exists but cannot be read always\n"
         "                     denies access.\n"
+        "  --proto-min <0.n>  Refuse venues older than this protocol.\n"
+        "                     Must be within this build's protocol range.\n"
         "  --threads <n>      HTTP worker threads kept running (default 8, any machine).\n"
         "                     Under load the pool grows to 4x this; the extra threads\n"
         "                     exit when idle. Raise it for a server with many open\n"
@@ -228,6 +231,8 @@ int main(int argc, char* argv[]) {
         if (cmd == "token") return cmdToken(rest);
         if (cmd == "approvals") return cmdApprovals(rest);
         if (cmd == "where") return cmdServerWhere(rest);
+        // Not in the help: protocol ranges and upgrade advice.
+        if (cmd == "proto-selftest") return proto::cmdSelftest(rest);
         // Not in the help: OS random source and temp-file collision checks.
         if (cmd == "random-selftest") return osrandom::cmdSelftest(rest);
         // Not in the help: the E2E core's known-answer and negative tests
