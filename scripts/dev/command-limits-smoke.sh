@@ -916,12 +916,54 @@ check "restored read-only MCP call works" jq -e --argjson pid "$(app_pid)" \
     '.result.isError != true and (.result.content[0].text | fromjson | .pid == $pid)' <<<"$r"
 check "restored read-only call needs no approval" no_pending
 stop_venue
+log "wrong-type config is rejected before launching the app"
+ENTRY_CONFIG=$T/app/anchorbolt.json
+printf '%s\n' '{"denyCall":"yes"}' > "$ENTRY_CONFIG"
+rm -f "$T/app.pid"
+(cd "$T/app" && "$BIN" start -p "$VENUE_APP" --no-server --port "$MCP_PORT" --log-dir "$VLOG") \
+    > "$T/bad-config.log" 2>&1
+rc=$?
+check "wrong config type exits 1" [ "$rc" = 1 ]
+check "wrong config type names file and key" grep -Fq \
+    "anchorbolt start: $ENTRY_CONFIG: \"denyCall\" must be true or false (got a string)" "$T/bad-config.log"
+check "wrong config type starts no app" [ ! -e "$T/app.pid" ]
+check "wrong config type does not terminate" \
+    sh -c '! grep -Fq "terminate called" "$1"' sh "$T/bad-config.log"
+rm -f "$ENTRY_CONFIG"
+
 log "5g. autostart preserves refusal options across a reboot"
 if [ "$(ab_os)" != linux ] && [ "$REBOOT_CAP" = false ]; then
     result SKIP "5g. reboot/autostart not supported on this platform"
 else
-    ENTRY_CONFIG=$T/app/anchorbolt.json
-    ENTRY_FILE=$XDG_CONFIG_HOME/autostart/anchorbolt-smokeapp-test.desktop
+    autostart_off
+    "$BIN" autostart on --desktop-file -p "$VENUE_APP" > "$T/autostart.log" 2>&1 || {
+        result FAIL "could not write desktop entry"; exit 1;
+    }
+    entry_files=("$XDG_CONFIG_HOME"/autostart/anchorbolt-*.desktop)
+    [ "${#entry_files[@]}" = 1 ] && [ -f "${entry_files[0]}" ] || {
+        result FAIL "expected one desktop entry"; exit 1;
+    }
+    ENTRY_FILE=${entry_files[0]}
+    read_entry_launch() {
+        python3 - "$ENTRY_FILE" > "$T/entry-launch" <<'PYENTRY'
+import re, shlex, sys
+values = dict(line.rstrip('\n').split('=', 1) for line in open(sys.argv[1]) if '=' in line)
+def decode(value):
+    escapes = {'s': ' ', 'n': '\n', 't': '\t', 'r': '\r', '\\': '\\'}
+    return re.sub(r'\\([sntr\\])', lambda m: escapes[m[1]], value)
+args = shlex.split(decode(values['Exec']))
+print(decode(values['Path']))
+print(args[args.index('-p') + 1].replace('%%', '%'))
+PYENTRY
+        [ "$?" = 0 ] || { result FAIL "could not read desktop launch paths"; exit 1; }
+        { IFS= read -r ENTRY_DIR; IFS= read -r ENTRY_APP; } < "$T/entry-launch"
+    }
+    start_entry_venue() {
+        read_entry_launch
+        VENUE_START_DIR=$ENTRY_DIR VENUE_APP=$ENTRY_APP start_venue "$T/reboot-ok"
+    }
+    read_entry_launch
+    ENTRY_CONFIG=$ENTRY_DIR/anchorbolt.json
     rm -f "$ENTRY_CONFIG" "$MARK"
     : > "$T/start.log"
     start_venue "$T/reboot-ok" --deny-call
@@ -946,6 +988,13 @@ else
         [ "$(venue_log | grep -Fc "refused 'reboot' from the fleet server (a reboot would start this app without --deny-call)")" = 1 ]
     printf '%s\n' '{"denyCall":true}' > "$ENTRY_CONFIG"
     check "persisted config restores reboot within 20 s" ab_wait_until 20 caps_match '.reboot == true'
+    printf '%s\n' '{}' > "$ENTRY_CONFIG"
+    r=$(cmd '{"action":"reboot"}')
+    check "key removed during start: immediate exact reboot refusal" jq -e --arg text "$expected" \
+        '.ok == false and .error == $text' <<<"$r"
+    check "key removed: no marker" [ ! -e "$MARK" ]
+    check "key removed: same app pid" [ "$(app_pid)" = "$old" ]
+    printf '%s\n' '{"denyCall":true}' > "$ENTRY_CONFIG"
     r=$(cmd '{"action":"reboot"}')
     check "persisted config permits reboot" jq -e '.ok == true' <<<"$r"
     check "reboot marker written" [ -e "$MARK" ]
@@ -953,27 +1002,14 @@ else
     ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
 
     : > "$T/start.log"
-    VENUE_START_DIR=$T/app
-    start_venue "$T/reboot-ok"
+    start_entry_venue
     check "entry-style launch still refuses call" http_refusal call tc_set --deny-call
     check "entry-style launch allows reboot" caps_match '.reboot == true'
     check "entry-style launch sends later heartbeat" heartbeats_continue
     check "entry-style launch has no autostart warning" \
         sh -c '! grep -Fq "starts this app without" "$1"' sh "$T/start.log"
     stop_venue
-    printf '%s\n' '{"denyCall":"yes"}' > "$ENTRY_CONFIG"
-    rm -f "$T/app.pid"
-    (cd "$T/app" && "$BIN" start -p "$VENUE_APP" --no-server --port "$MCP_PORT" --log-dir "$VLOG") \
-        > "$T/bad-config.log" 2>&1
-    rc=$?
-    check "wrong config type exits 1" [ "$rc" = 1 ]
-    check "wrong config type names file and key" grep -Fq \
-        "anchorbolt start: $ENTRY_CONFIG: \"denyCall\" must be true or false (got a string)" "$T/bad-config.log"
-    check "wrong config type starts no app" [ ! -e "$T/app.pid" ]
-    check "wrong config type does not terminate" \
-        sh -c '! grep -Fq "terminate called" "$1"' sh "$T/bad-config.log"
     rm -f "$ENTRY_CONFIG" "$MARK"
-    VENUE_START_DIR=
 
     : > "$T/start.log"
     start_venue "$T/reboot-ok" --no-screenshots
@@ -987,15 +1023,27 @@ else
     ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
     rm -f "$MARK"
 
-    autostart_off
+    : > "$T/start.log"
+    start_entry_venue
+    check "entry-style launch after no-screenshots reboot sends images" caps_match '.screenshots == true'
+    stop_venue
+
+    "$BIN" autostart off -p "$VENUE_APP" >> "$T/autostart.log" 2>&1 || {
+        result FAIL "could not remove desktop entry"; exit 1;
+    }
     : > "$T/start.log"
     start_venue "$T/reboot-ok" --deny-call
     check "no entry: no warning yet" \
         sh -c '! grep -Fq "starts this app without" "$1"' sh "$T/start.log"
-    autostart_on
+    "$BIN" autostart on --desktop-file -p "$VENUE_APP" >> "$T/autostart.log" 2>&1 || {
+        result FAIL "could not write desktop entry during start"; exit 1;
+    }
     check "entry added during start warns within 20 s" ab_wait_until 20 grep -Fq "$warning" "$T/start.log"
     check "entry added during start sets reboot refusal" ab_wait_until 20 reboot_refused
     stop_venue
+    "$BIN" autostart off -p "$VENUE_APP" >> "$T/autostart.log" 2>&1 || {
+        result FAIL "could not remove desktop entry"; exit 1;
+    }
     rm -f "$ENTRY_CONFIG"
 fi
 stop_serve
