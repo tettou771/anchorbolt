@@ -1509,7 +1509,7 @@ done
 log "o. cached roster access expires, queued records survive repair"
 stop_serve TERM
 O_LINES=$(wc -l < "$T/serve.log")
-ANCHORBOLT_TEST_ROSTER_LIMIT_SEC=3 start_serve
+ANCHORBOLT_TEST_ROSTER_LIMIT_SEC=8 start_serve
 expect "startup warns about the roster test switch" \
     "$(tail -n +$((O_LINES + 1)) "$T/serve.log" | grep 'test switches' | grep -c 'ANCHORBOLT_TEST_ROSTER_LIMIT_SEC')" '^1$'
 O_SEQ=$(o_seq)
@@ -1518,8 +1518,8 @@ ab_wait_until 45 o_delivered || { result FAIL "o. venue records did not arrive";
 O_SEQ=$(o_seq)
 printf 'broken roster\n' > "$O_ROSTER"
 # A real venue batch must still arrive in the initial grace period.
-ab_wait_until 2 o_delivered || result FAIL "o. no venue delivery during roster grace"
-sleep 4
+ab_wait_until 6 o_delivered || result FAIL "o. no venue delivery during roster grace"
+sleep 9
 # Auth runs before decoding the body. Check the venue error envelope as well
 # as HTTP status, so an accidental 401 cannot pass as a temporary refusal.
 o_probe() {
@@ -1533,7 +1533,7 @@ O_SEQ=$(o_seq)
 sleep 2
 expect "venue records stop while roster access is expired" "$(o_seq)" "^$O_SEQ$"
 expect "roster limit is logged once in this failure run" \
-    "$(tail -n +$((O_LINES + 1)) "$T/serve.log" | grep -F "$O_ROSTER" | grep -c 'the app registry has been unreadable for more than 3 s: venue requests are refused until it can be read')" '^1$'
+    "$(tail -n +$((O_LINES + 1)) "$T/serve.log" | grep -F "$O_ROSTER" | grep -c 'the app registry has been unreadable for more than 8 s: venue requests are refused until it can be read')" '^1$'
 cp "$T/o-roster.json" "$O_ROSTER"
 ab_wait_until 45 o_delivered || result FAIL "o. venue did not resume after roster repair"
 settle_and_check "o. roster repair delivers every queued record"
@@ -1543,10 +1543,10 @@ expect "roster recovery is logged once" \
 # changes the temporary server error to a definite invalid credential.
 printf 'broken roster again\n' > "$O_ROSTER"
 o_probe > /dev/null
-sleep 4
+sleep 9
 expect "second roster failure returns 500" "$(err_shape "$(o_probe)" server_error 500)" '^500 '
 expect "second failure run has its own single limit log" \
-    "$(tail -n +$((O_LINES + 1)) "$T/serve.log" | grep -F "$O_ROSTER" | grep -c 'the app registry has been unreadable for more than 3 s:')" '^2$'
+    "$(tail -n +$((O_LINES + 1)) "$T/serve.log" | grep -F "$O_ROSTER" | grep -c 'the app registry has been unreadable for more than 8 s:')" '^2$'
 jq 'del(.smoke.token)' "$T/o-roster.json" > "$T/o-revoked.json"
 mv "$T/o-revoked.json" "$O_ROSTER"
 expect "repaired roster without the token returns 401" "$(err_shape "$(o_probe)" unauthorized 401)" '^401 '

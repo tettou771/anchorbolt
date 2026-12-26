@@ -1243,6 +1243,12 @@ string groupOf(const string& dataDir, const string& appId, bool* unreadable) {
     return "";
 }
 
+bool groupsUsable(const string& dataDir) {
+    bool expired = false;
+    appsView(dataDir, nullptr, &expired);
+    return !expired;
+}
+
 bool setGroup(const string& dataDir, const string& appId, const string& group) {
     RegistryLock lock(appsGate, fs::path(dataDir) / "apps.lock");
     if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return false; }

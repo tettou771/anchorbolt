@@ -259,6 +259,10 @@ int cmdSelftest(const vector<string>& args) {
             check("first read failure starts the roster clock", verify(d, "first", first, &unreadable) && !unreadable);
             clock.advance(119);
             check("cached token verifies just under the limit", verify(d, "first", first, &unreadable) && !unreadable);
+            const optional<Operator> east = Operator{"east", "viewer", {"east"}, "", ""},
+                                     byApp = Operator{"byApp", "viewer", {"app:first"}, "", ""};
+            check("cached group admits its operator just under the limit",
+                  serveimpl::opSeesApp(east, d, "first") && groupsUsable(d));
             clock.advance(1);
             check("at the limit cached token refuses with unreadable", !verify(d, "first", first, &unreadable) && unreadable &&
                   !verify(d, "first", first));
@@ -266,6 +270,9 @@ int cmdSelftest(const vector<string>& args) {
                   !resolveAgent(d, first));
             check("expired agent list refuses with unreadable", listAgents(d, &unreadable).empty() && unreadable && listAgents(d).empty());
             check("expired scoped group refuses with unreadable", groupOf(d, "first", &unreadable).empty() && unreadable);
+            check("expired group admits nobody, with or without the flag", !serveimpl::opSeesApp(east, d, "first") &&
+                  !serveimpl::opSeesApp(east, d, "first", &unreadable) && unreadable && !groupsUsable(d) &&
+                  serveimpl::opSeesApp(byApp, d, "first", &unreadable) && !unreadable);
             clock.advance(1);
             check("past the limit access still refuses", !verify(d, "first", first, &unreadable) && unreadable);
             check("expired roster still describes apps", groupOf(d, "first") == "east" &&
@@ -356,8 +363,8 @@ int cmdSelftest(const vector<string>& args) {
                 ofstream(dir.path / "app" / "log.txt", ios::binary) << "app log\n";
                 fs::create_directory(dir.path / "approval-decisions");
                 ofstream(dir.path / "approval-decisions" / "decision.txt", ios::binary) << "decision\n";
-                fs::create_directory(dir.path / "config.new");
-                ofstream(dir.path / "config.new" / "stale") << "interrupted attempt";
+                fs::create_directory(dir.path / "config~new");
+                ofstream(dir.path / "config~new" / "stale") << "interrupted attempt";
             };
             auto migrated = [&](const TempDir& dir) {
                 check("migration merges roster", dir.read("apps") == Json({{"app", {{"token", "hash"}, {"group", "east"}, {"hidden", true}}}}));
@@ -374,8 +381,8 @@ int cmdSelftest(const vector<string>& args) {
                       bytes(dir.path / "apps" / "app" / "log.txt") == "app log\n");
                 check("migration moves approval decisions", !fs::exists(dir.path / "approval-decisions") &&
                       bytes(dir.path / "state" / "approval-decisions" / "decision.txt") == "decision\n");
-                check("migration replaces leftover config.new", !fs::exists(dir.path / "config.new") &&
-                      !fs::exists(dir.path / "config" / "stale") && !fs::exists(dir.path / "apps" / "config.new"));
+                check("migration replaces leftover config~new", !fs::exists(dir.path / "config~new") &&
+                      !fs::exists(dir.path / "config" / "stale") && !fs::exists(dir.path / "apps" / "config~new"));
             };
             bool succeeded = false;
             for (int failAt = 1; failAt <= 16; ++failAt) {
@@ -388,13 +395,13 @@ int cmdSelftest(const vector<string>& args) {
                 }
                 if (problem.empty()) {
                     succeeded = true;
-                    check("migration exercised every write failure", failAt == 9);
+                    check("migration exercised every write failure", failAt == 10);
                     migrated(dir);
                     break;
                 }
                 check("migration reports write failure " + to_string(failAt),
                       problem.find("cannot write " + dir.data()) == 0);
-                bool unchanged = !fs::exists(dir.path / "config") && !fs::exists(dir.path / "config.new") &&
+                bool unchanged = !fs::exists(dir.path / "config") && !fs::exists(dir.path / "config~new") &&
                                  !fs::exists(dir.path / "state") && !fs::exists(dir.path / "apps");
                 for (auto& [name, data] : flat)
                     unchanged = unchanged && bytes(dir.path / (name + ".json")) == data;
@@ -405,6 +412,26 @@ int cmdSelftest(const vector<string>& args) {
                 migrated(dir);
             }
             check("migration succeeds after all injected failures", succeeded);
+            {
+                // A stop after config/ was published: the next start finishes the rest.
+                TempDir dir;
+                seed(dir);
+                fs::create_directory(dir.path / "config.new");   // a valid app id
+                ofstream(dir.path / "config.new" / "log.txt") << "an app";
+                fs::create_directories(dir.path / "apps" / "app");
+                ofstream(dir.path / "apps" / "app" / "in-the-way") << "x";
+                check("migration stops at an app dir it cannot move", serveimpl::migrateDataDir(dir.path) ==
+                      "cannot write " + (dir.path / "apps" / "app").string());
+                check("stopped migration keeps the app dir and its marker", bytes(dir.path / "app" / "log.txt") == "app log\n" &&
+                      fs::exists(dir.path / "config" / "migrating") &&
+                      bytes(dir.path / "config" / "operators.json") == flat.at("operators"));
+                fs::remove_all(dir.path / "apps" / "app");
+                check("the next start finishes the migration", serveimpl::migrateDataDir(dir.path).empty() &&
+                      !fs::exists(dir.path / "config" / "migrating"));
+                migrated(dir);
+                check("an app named config.new is moved like any other",
+                      bytes(dir.path / "apps" / "config.new" / "log.txt") == "an app");
+            }
             TempDir dir;
             seed(dir);
             fs::remove(dir.file("operators"));
@@ -416,7 +443,7 @@ int cmdSelftest(const vector<string>& args) {
             for (auto& [name, data] : flat)
                 if (name != "operators") unchanged = unchanged && bytes(dir.path / (name + ".json")) == data;
             check("unreadable operators leaves everything untouched", unchanged &&
-                  bytes(dir.path / "config.new" / "stale") == "interrupted attempt" &&
+                  bytes(dir.path / "config~new" / "stale") == "interrupted attempt" &&
                   bytes(dir.path / "app" / "log.txt") == "app log\n" &&
                   bytes(dir.path / "approval-decisions" / "decision.txt") == "decision\n");
         }

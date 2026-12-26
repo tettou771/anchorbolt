@@ -245,6 +245,10 @@ tc::Json loadGroups(const std::string& dataDir);
 // group remains available for display even after that limit.
 std::string groupOf(const std::string& dataDir, const std::string& appId, bool* unreadable = nullptr);
 
+// False once the roster could not be read for 120 seconds: the groups known to
+// serve no longer decide what an operator may see.
+bool groupsUsable(const std::string& dataDir);
+
 // Assign (empty group = remove). Persists the roster (config/apps.json).
 bool setGroup(const std::string& dataDir, const std::string& appId,
               const std::string& group);

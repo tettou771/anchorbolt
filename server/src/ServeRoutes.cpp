@@ -2311,6 +2311,13 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         auto op = currentOp(req, res);
         if (res.status >= 400) return;
         string d = dataDir.string();
+        bool byGroup = op && any_of(op->scope.begin(), op->scope.end(),
+                                    [](const string& s) { return s.rfind("app:", 0) != 0; });
+        if (byGroup && !token::groupsUsable(d)) {
+            res.status = 500;
+            res.set_content("the app registry cannot be read", "text/plain");
+            return;
+        }
         Json groups = token::loadGroups(d);
         Json descs = token::descriptions(d);
         Json schedules = token::scheduledHours(d);
