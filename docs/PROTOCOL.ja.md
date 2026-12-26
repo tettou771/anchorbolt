@@ -58,7 +58,7 @@ venue はこれらの path の 404 を、そのままその意味に読みます
 
 - **JSON の入れ子。** 外部からの JSON は64段まで（control body と JSON record body は528段）。それより深い入力は不正な JSON（`400 bad_request`）として扱います。
 - **version。** どの request も `proto`（整数 `0`）と `version`（venue の
-  AnchorBolt の version、例 `"0.13.0"`）を持ちます：JSON の body なら一番上の
+  AnchorBolt の version、例 `"0.14.0"`）を持ちます：JSON の body なら一番上の
   階層、枠の body なら1つ目の item の header。server は `proto` が `0` で
   `version` が自分の version と完全に同じ時だけ受け取ります。pair と whoami
   も持ち、pair は code を見る前に確かめるので、別の version の venue が code を
@@ -131,8 +131,8 @@ venue の endpoint の error の返事は、どれもこの形です：
 
 ```json
 {"ok": false, "error": "version_mismatch",
- "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`) runs AnchorBolt 0.10.0 (protocol 0), this fleet server (`anchorbolt-server serve`) runs AnchorBolt 0.13.0 (protocol 0). Run the same AnchorBolt version on both sides.",
- "proto": 0, "version": "0.13.0"}
+ "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`) runs AnchorBolt 0.10.0 (protocol 0), this fleet server (`anchorbolt-server serve`) runs AnchorBolt 0.14.0 (protocol 0). Run the same AnchorBolt version on both sides.",
+ "proto": 0, "version": "0.14.0"}
 ```
 
 | 項目 | 型 | 中身 |
@@ -563,7 +563,7 @@ post です（frame は送り直さず、次の frame が続く）。
 event log に1回だけこう書きます：
 
 ```
-[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.13.0, protocol 0). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
+[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.14.0, protocol 0). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
 ```
 
 （不一致なら status の後ろは server の `message`）。また通った最初の request で
