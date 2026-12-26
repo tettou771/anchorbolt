@@ -168,7 +168,7 @@ int  g_approvalTtlSec = 900;
 
 // ---- serve-side notify (sinks) --------------------------------------------
 // Same engine as the app-side `sinks` config, configured fleet-wide in ONE
-// place: <dataDir>/sinks.json (settings "Notify" tab edits it). Each sink can
+// place: <dataDir>/config/notify.json (settings "Notify" tab edits it). Each sink can
 // scope to groups / "app:<id>" — an app:<id>-only sink behaves like the same
 // sink configured on that app. Events: everything apps push (restart/up/
 // down/update/stop/alert) plus serve-only approval / offline / online.
@@ -456,6 +456,23 @@ bool acceptsConnections(const string& host, int port) {
     return up;
 }
 
+int checkServeDataDir(const fs::path& dataDir) {
+    string problem = token::dataDirProblem(dataDir.string());
+    if (problem.empty()) {
+        bool unreadable = false;
+        token::listAgents(dataDir.string(), &unreadable);   // also seed the roster cache
+        if (unreadable) problem = "cannot read " + (dataDir / "config" / "apps.json").string();
+    }
+    if (!problem.empty()) {
+        size_t newline = problem.find('\n');
+        cerr << "anchorbolt-server serve: " << problem.substr(0, newline) << "; not starting";
+        if (newline != string::npos) cerr << problem.substr(newline);
+        cerr << endl;
+        return 1;
+    }
+    return 0;
+}
+
 } // namespace serveimpl
 
 using namespace serveimpl;
@@ -481,6 +498,9 @@ int cmdServe(const vector<string>& args) {
             return 1;
         }
     }
+    fs::path dataDir = fs::absolute(opt.dataDir);
+    if (checkServeDataDir(dataDir) != 0) return 1;
+
     // A serve already on this port (a double start) would otherwise listen
     // beside it on some systems and take half its requests unnoticed: stop
     // here, before anything is bound or written. The default bind serves both
@@ -503,7 +523,6 @@ int cmdServe(const vector<string>& args) {
 #endif
     token::setRequireAuth(opt.requireAuth);
 
-    fs::path dataDir = fs::absolute(opt.dataDir);
     error_code ec;
     fs::create_directories(dataDir, ec);
     if (ec) {
@@ -511,29 +530,21 @@ int cmdServe(const vector<string>& args) {
         return 1;
     }
     g_agents.dataDir = dataDir;
-
-    string problem = migrateDataDir(dataDir);   // legacy flat layout -> config/state/apps
-    if (problem.empty()) {
-        bool unreadable = false;
-        token::listAgents(dataDir.string(), &unreadable);   // also seed the roster cache
-        if (unreadable) problem = "cannot read " + (dataDir / "config" / "apps.json").string();
-    }
-    if (!problem.empty()) {
-        size_t newline = problem.find('\n');
-        cerr << "anchorbolt-server serve: " << problem.substr(0, newline) << "; not starting";
-        if (newline != string::npos) cerr << problem.substr(newline);
-        cerr << endl;
-        return 1;
-    }
     if (oauth::repairIdentifiers(dataDir.string()).status != Stored::Ok) {
         cerr << "anchorbolt-server serve: cannot save identifier repairs; not starting" << endl;
         return 1;
     }
     {
-        error_code ec;                  // fresh dir: start in the new layout
-        fs::create_directories(dataDir / "config", ec);
-        fs::create_directories(dataDir / "state", ec);
-        fs::create_directories(dataDir / "apps", ec);
+        // Look again once config/ is there: a 0.15.0 operator command that ran
+        // since the first look wrote the flat layout. It holds this lock.
+        RegistryLock lock(token::operatorsGate(), token::operatorsLockPath(dataDir.string()));
+        for (const char* name : {"config", "state", "apps"}) {
+            if (!token::createRegistryDir(dataDir / name)) {
+                cerr << "anchorbolt-server serve: cannot create " << (dataDir / name).string() << "; not starting" << endl;
+                return 1;
+            }
+        }
+        if (checkServeDataDir(dataDir) != 0) return 1;
     }
 
     g_cookieNames = httpauth::cookieNamesFor(opt.publicUrl);
@@ -588,7 +599,7 @@ int cmdServe(const vector<string>& args) {
     // consumers only trust it if the directory still exists.
     datadir::writeServePointer(dataDir, opt.port);
     if (int n = loadServeSinks(dataDir))
-        logNotice("anchorbolt") << "notify: " << n << " sink(s) armed (sinks.json)";
+        logNotice("anchorbolt") << "notify: " << n << " sink(s) armed (config/notify.json)";
 
     // svr.listen() blocks; a watcher thread turns the signal flag into stop().
     thread stopWatcher([&svr]() {

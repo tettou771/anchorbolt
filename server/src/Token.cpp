@@ -1,6 +1,6 @@
 // Registry locks: operators -> sessions -> codes, covering their .json files.
-// shares.lock covers shares.json; apps.lock covers the roster, including legacy
-// tokens/groups. These leaves are held alone. All locks live in the data dir.
+// shares.lock covers shares.json; apps.lock covers the roster.
+// These leaves are held alone. All locks live in the data dir.
 #include "Token.h"
 #include "FileStamp.h"
 #include "LogThrottle.h"
@@ -17,6 +17,7 @@
 
 #include <TrussC.h>
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <cstdlib>
@@ -125,8 +126,7 @@ Reg loadRegistryEx(const fs::path& path, Json& out) {
 
 // Atomic: a crash mid-write leaves the previous file intact.
 bool saveRegistry(const string& dataDir, const fs::path& path, const Json& j) {
-    error_code ec;
-    fs::create_directories(dataDir, ec);
+    if (!token::createRegistryDir(path.parent_path())) return false;
     if (!fileutil::writeAtomic(path, j.dump(2) + "\n", true, true)) return false;
     fileutil::syncPath(path.parent_path(), true);   // see writeOwnerOnly
     return true;
@@ -145,57 +145,26 @@ bool saveForChange(const string& dataDir, const fs::path& path, const Json& j) {
     return false;
 }
 
-// Layout (v0.8.1): config/ holds what a human set up (kept on cleanup),
-// state/ holds what the machine regenerates (safe to wipe). A data dir
-// without config/ is the legacy flat layout — serve migrates it at startup;
-// these helpers just address whichever layout is present, so the CLI works
-// against an un-migrated dir too (it never migrates by itself: an old serve
-// could still be running against the flat files).
-bool newLayout(const string& dataDir) {
-    return fs::exists(fs::path(dataDir) / "config");
-}
-
 fs::path operatorsPath(const string& dataDir) {
-    return newLayout(dataDir) ? fs::path(dataDir) / "config" / "operators.json"
-                              : fs::path(dataDir) / "operators.json";
+    return fs::path(dataDir) / "config" / "operators.json";
 }
 fs::path sharesPath(const string& dataDir) {
-    return newLayout(dataDir) ? fs::path(dataDir) / "config" / "shares.json"
-                              : fs::path(dataDir) / "shares.json";
+    return fs::path(dataDir) / "config" / "shares.json";
 }
 fs::path sessionsPath(const string& dataDir) {
-    return newLayout(dataDir) ? fs::path(dataDir) / "state" / "sessions.json"
-                              : fs::path(dataDir) / "sessions.json";
+    return fs::path(dataDir) / "state" / "sessions.json";
 }
 fs::path codesPath(const string& dataDir) {
-    return newLayout(dataDir) ? fs::path(dataDir) / "state" / "codes.json"
-                              : fs::path(dataDir) / "codes.json";
+    return fs::path(dataDir) / "state" / "codes.json";
 }
 
-// The merged per-app registry, config/apps.json: {id: {token: <sha256>,
-// group: "...", hidden: bool}} — one file mirroring the settings Apps tab.
-// On a legacy dir the same view is assembled from tokens.json + groups.json,
-// and writes are split back into them (so a new CLI beside an old serve stays
-// coherent until the serve migrates).
-// *bad is set when a registry file exists but cannot be read; writers refuse
-// to save over it (that would silently drop whatever it held).
+// *bad is set when the roster exists but cannot be read; writers refuse to
+// save over it (that would silently drop whatever it held).
 Json loadApps(const string& dataDir, bool* bad = nullptr) {
-    if (newLayout(dataDir)) {
-        Json a;
-        if (loadRegistryEx(fs::path(dataDir) / "config" / "apps.json", a) == Reg::Bad && bad)
-            *bad = true;
-        return a;
-    }
-    Json out = Json::object();
-    Json tokens;
-    if (loadRegistryEx(fs::path(dataDir) / "tokens.json", tokens) == Reg::Bad && bad) *bad = true;
-    for (auto& [id, h] : tokens.items())
-        if (h.is_string()) out[id]["token"] = h;
-    Json groups;
-    if (loadRegistryEx(fs::path(dataDir) / "groups.json", groups) == Reg::Bad && bad) *bad = true;
-    for (auto& [id, g] : groups.items())
-        if (g.is_string() && !g.get<string>().empty()) out[id]["group"] = g;
-    return out;
+    Json a;
+    if (loadRegistryEx(fs::path(dataDir) / "config" / "apps.json", a) == Reg::Bad && bad)
+        *bad = true;
+    return a;
 }
 
 constexpr int kRosterMaxUnreadableSec = 120;
@@ -208,8 +177,8 @@ int rosterLimitSec() {
 
 // The parsed roster, kept between requests: agent auth reads it on every
 // ingest request, and parsing it each time costs O(apps) per request. Reused
-// while the registry files' stamps are unchanged (FileStamp.h); any write
-// (serve's own or `anchorbolt-server token ...` beside it) changes them, and on
+// while the registry's stamp is unchanged (FileStamp.h); any write
+// (serve's own or `anchorbolt-server token ...` beside it) changes it, and on
 // Linux and macOS so does a change of permissions or owner. A read racing a write may
 // cache the new content under the old stamp; the next call just reloads. A
 // read that fails (unreadable, not valid JSON) is never cached: the previous
@@ -217,8 +186,7 @@ int rosterLimitSec() {
 // none, this call denies and the next one reads again.
 struct AppsCache {
     string dataDir;
-    bool layoutNew = false;
-    FileStamp a, b;                     // apps.json, or tokens.json + groups.json
+    FileStamp stamp;
     shared_ptr<const Json> apps;
     optional<chrono::steady_clock::time_point> unreadableSince;
     bool limitLogged = false;
@@ -226,24 +194,22 @@ struct AppsCache {
 mutex g_appsCacheMutex;
 AppsCache g_appsCache;
 
-void rosterReadable(const string& dataDir, bool nl) {
+void rosterReadable(const string& dataDir) {
     logNotice("anchorbolt") << "the app registry can be read again: "
-                           << (fs::path(dataDir) / (nl ? "config/apps.json" : "tokens.json + groups.json")).string();
+                           << (fs::path(dataDir) / "config" / "apps.json").string();
 }
 
 shared_ptr<const Json> appsView(const string& dataDir, bool* unreadable = nullptr, bool* expired = nullptr) {
     if (unreadable) *unreadable = false;
     if (expired) *expired = false;
-    bool nl = newLayout(dataDir);
     fs::path d(dataDir);
-    FileStamp a = stampOf(nl ? d / "config" / "apps.json" : d / "tokens.json");
-    FileStamp b = nl ? FileStamp{} : stampOf(d / "groups.json");
+    FileStamp stamp = stampOf(d / "config" / "apps.json");
     unique_lock<mutex> lock(g_appsCacheMutex);
     AppsCache& c = g_appsCache;
-    bool same = c.apps && c.dataDir == dataDir && c.layoutNew == nl;
+    bool same = c.apps && c.dataDir == dataDir;
     bool recovered = same && c.limitLogged;
-    // Blank stamps after a save force another read, even if stat now fails.
-    bool unchanged = same && (c.a.exists || (!nl && c.b.exists)) && c.a == a && c.b == b;
+    // A blank stamp after a save forces another read, even if stat now fails.
+    bool unchanged = same && c.stamp.exists && c.stamp == stamp;
     bool bad = false;
     auto fresh = unchanged ? c.apps : make_shared<const Json>(loadApps(dataDir, &bad));
     if (bad) {
@@ -262,18 +228,16 @@ shared_ptr<const Json> appsView(const string& dataDir, bool* unreadable = nullpt
         if (report)
             logError("anchorbolt") << "the app registry has been unreadable for more than " << rosterLimitSec()
                 << " s: venue requests are refused until it can be read: "
-                << (d / (nl ? "config/apps.json" : "tokens.json + groups.json")).string();
+                << (d / "config" / "apps.json").string();
         return view;
     }
     c.dataDir = dataDir;
-    c.layoutNew = nl;
-    c.a = a;
-    c.b = b;
+    c.stamp = stamp;
     c.apps = fresh;
     c.unreadableSince.reset();
     c.limitLogged = false;
     lock.unlock();
-    if (recovered) rosterReadable(dataDir, nl);
+    if (recovered) rosterReadable(dataDir);
     return fresh;
 }
 
@@ -286,38 +250,20 @@ shared_ptr<const Json> appsAccessView(const string& dataDir, bool* unreadable) {
 }
 
 bool saveApps(const string& dataDir, const Json& apps) {
-    bool nl = newLayout(dataDir), ok;
-    if (nl) {
-        error_code ec;
-        fs::create_directories(fs::path(dataDir) / "config", ec);
-        ok = saveRegistry(dataDir, fs::path(dataDir) / "config" / "apps.json", apps);
-    } else {
-        Json tokens = Json::object(), groups = Json::object();
-        for (auto& [id, e] : apps.items()) {
-            if (!e.is_object()) continue;
-            if (e.contains("token")) tokens[id] = e["token"];
-            string g = jsafe::str(e, "group");
-            if (!g.empty()) groups[id] = g;
-        }
-        ok = saveRegistry(dataDir, fs::path(dataDir) / "tokens.json", tokens) &&
-             saveRegistry(dataDir, fs::path(dataDir) / "groups.json", groups);
-    }
+    bool ok = saveRegistry(dataDir, fs::path(dataDir) / "config" / "apps.json", apps);
     // The roster just saved is what a later failed read falls back to; the
-    // blank stamps make the next call read the file. After a failed save
+    // blank stamp makes the next call read the file. After a failed save
     // nothing is kept: the cached roster may be older than the file.
     unique_lock<mutex> lock(g_appsCacheMutex);
     AppsCache& c = g_appsCache;
-    bool recovered = ok && c.dataDir == dataDir && c.layoutNew == nl && c.limitLogged;
+    bool recovered = ok && c.dataDir == dataDir && c.limitLogged;
     c = AppsCache{};
-    // Legacy writes split the roster; reload that view instead of caching
-    // fields that the old layout cannot persist.
-    if (ok && nl) {
+    if (ok) {
         c.dataDir = dataDir;
-        c.layoutNew = nl;
         c.apps = make_shared<const Json>(apps);
     }
     lock.unlock();
-    if (recovered) rosterReadable(dataDir, nl);
+    if (recovered) rosterReadable(dataDir);
     return ok;
 }
 
@@ -333,7 +279,7 @@ Stored changeOperators(const string& dataDir, F change, bool create = false, boo
     } else if (!fs::exists(operatorsPath(dataDir), ec) && !ec &&
                !fs::exists(token::operatorsLockPath(dataDir), ec) && !ec) {
         // A wrong --data: leave nothing in it. With a lock file there, serve may
-        // be moving operators.json just now; look again once we hold the lock.
+        // be creating the operator just now; look again once we hold the lock.
         return Stored::NotFound;
     }
     RegistryLocks locks(dataDir, true, cancel, cancel);
@@ -574,63 +520,104 @@ vector<string> parseScopeArg(const string& csv) {
 
 namespace token {
 
-string mixedLayoutProblem(const string& dataDir) {
-    fs::path root = dataDir, config = root / "config", marker = config / "migrating";
+bool createRegistryDir(const fs::path& path) {
     error_code ec;
-    // Read config, then the marker, then flat files: migration publishes config
-    // with the marker inside, removes flat files, then removes the marker;
-    // check both again in case migration took config back after a failed sync.
-    // This order keeps a command beside a running migration from reporting a mix.
-    bool present = fs::exists(config, ec);
-    if (ec) return "cannot read " + config.string();
-    if (!present) return {};
-    present = fs::exists(marker, ec);
-    if (ec) return "cannot read " + marker.string();
-    if (present) return {};
-    string names;
-    vector<LegacyRegistry> files;
-    for (auto [name, copyTo] : kLegacyRegistries) {
-        fs::path path = root / name;
-        auto status = fs::status(path, ec);
-        if (ec == errc::no_such_file_or_directory) ec.clear();
-        if (ec) return "cannot read " + path.string();
-        if (!fs::is_regular_file(status)) continue;
-        if (!names.empty()) names += ", ";
-        names += name;
-        files.push_back({name, copyTo});
+    if (fs::is_directory(path, ec)) return true;
+    if (ec && ec != errc::no_such_file_or_directory) return false;
+    fs::create_directories(path.parent_path(), ec);   // the data dir itself, by the umask
+    if (ec) return false;
+#ifdef _WIN32
+    bool created = fs::create_directory(path, ec);
+    if (ec) return false;
+#else
+    bool created = ::mkdir(path.c_str(), 0700) == 0;
+    if (!created && (errno != EEXIST || !fs::is_directory(path, ec))) return false;
+    if (created && ::geteuid() == 0) {
+        struct stat st;
+        if (::stat(path.parent_path().c_str(), &st) != 0 || ::chown(path.c_str(), st.st_uid, st.st_gid) != 0)
+            return false;
     }
-    if (names.empty()) return {};
-    present = fs::exists(config, ec);
-    if (ec) return "cannot read " + config.string();
-    if (!present) return {};
-    present = fs::exists(marker, ec);
-    if (ec) return "cannot read " + marker.string();
-    if (present) return {};
-    string problem = dataDir + " has both config/ and files of the older flat layout: " + names +
-                     "\nNothing was changed. Stop serve, keep a copy of the whole directory, then:";
-    bool empty = fs::is_empty(config, ec);
-    if (ec) return "cannot read " + config.string();
-    if (empty) return problem + "\n  - remove config/ and start serve; it migrates everything";
-    problem += "\n  - config/ holds your current registries: move the files above out of the directory"
-               "\n  - config/ is the folder of an app named \"config\" (it holds log-*.jsonl or heartbeat-*.jsonl):"
-               " create apps/ if it is missing, move config/ to apps/config, and start serve; it migrates the rest"
-               "\n  - an older release stopped halfway through its migration (config/apps.json is there,"
-               " app folders are still at the top level): ";
-    // That migration removed tokens.json first, after writing the merged files.
-    if (string(files[0].name) == "tokens.json")
-        return problem + "move config/ out of the directory and start serve; it migrates everything";
-    problem += "move the app folders to apps/; then the files:";
-    for (auto [name, copyTo] : files) {
-        present = copyTo && fs::exists(root / copyTo, ec);
-        if (ec) return "cannot read " + (root / copyTo).string();
-        problem += "\n    " + string(name) + (copyTo && !present ? " -> " + string(copyTo) : ": move it out of the directory");
+#endif
+    if (created) fileutil::syncPath(path.parent_path(), true);
+    return true;
+}
+
+string dataDirProblem(const string& dataDir) {
+    string reading = dataDir;
+    try {
+        fs::path root = dataDir, config = root / "config";
+        error_code ec;
+        // Listing also detects a directory that allows lookup but not reading.
+        fs::directory_iterator top(root, ec);
+        if (ec == errc::no_such_file_or_directory) return {};
+        if (ec) return "cannot read " + reading;
+        string names;
+        for (const char* name : {"tokens.json", "groups.json", "apps.json", "operators.json",
+                                 "shares.json", "sinks.json", "sessions.json", "codes.json", "approvals.json"}) {
+            reading = dataDir + "/" + name;
+            auto status = fs::symlink_status(root / name, ec);
+            if (ec == errc::no_such_file_or_directory) continue;
+            if (ec) return "cannot read " + reading;
+            if (!fs::exists(status) || fs::is_directory(status)) continue;
+            if (!names.empty()) names += ", ";
+            names += name;
+        }
+        if (!names.empty())
+            return dataDir + " has registry files of the layout before AnchorBolt 0.8.1 at its top level: " + names +
+                "\nThis layout was last migrated by AnchorBolt 0.15.0: start anchorbolt-server 0.15.0 once on this directory"
+                " (it migrates it or says what to do first), then use this version. Nothing was changed.";
+        reading = dataDir + "/config";
+        fs::directory_iterator it(config, ec), end;
+        if (ec == errc::no_such_file_or_directory) return {};
+        if (ec) return "cannot read " + reading;
+        vector<string> found;
+        for (; it != end; it.increment(ec)) {
+            if (ec) return "cannot read " + reading;
+            reading = dataDir + "/config";
+            string name;
+            try {
+                name = it->path().filename().string();
+            } catch (const system_error&) {
+                continue;   // Windows: outside the code page, so no name of ours
+            }
+            reading += "/" + name;
+            auto status = it->status(ec);
+            if (ec == errc::no_such_file_or_directory) { reading = dataDir + "/config"; continue; }
+            if (ec) return "cannot read " + reading;
+            bool app = false;
+            if (fs::is_directory(status))
+                app = name == "thumbs" || name == "images" || name == "other";
+            else {
+                app = name == "recpos.json" || name == "logpos.json" ||
+                      name == "recpos.checkpoint.json" || name == "logpos.checkpoint.json";
+                for (const string prefix : {"log-", "heartbeat-", "alert-"}) {
+                    if (name.rfind(prefix, 0) != 0) continue;
+                    string tail = name.substr(prefix.size());
+                    if (tail.size() != 16 && tail.size() != 20) continue;
+                    if (tail.substr(10) != ".jsonl" && tail.substr(10) != ".jsonl.lz4") continue;
+                    bool date = true;
+                    for (size_t i = 0; i < 10; ++i)
+                        date = date && ((i == 4 || i == 7) ? tail[i] == '-' : tail[i] >= '0' && tail[i] <= '9');
+                    app = app || date;
+                }
+            }
+            if (app) found.push_back(name);
+            reading = dataDir + "/config";
+        }
+        if (ec) return "cannot read " + reading;
+        if (found.empty()) return {};
+        sort(found.begin(), found.end());
+        for (size_t i = 0; i < min(size_t(10), found.size()); ++i) {
+            if (!names.empty()) names += ", ";
+            names += found[i];
+        }
+        if (found.size() > 10) names += ", and " + to_string(found.size() - 10) + " more";
+        return dataDir + "/config holds files of an app's folder: " + names +
+            "\nconfig/ is for the registry files (apps.json, operators.json, ...); an app's files belong in apps/<id>/."
+            " Move these to the folder of their app. Nothing was changed.";
+    } catch (...) {
+        return "cannot read " + reading;
     }
-    fs::path decisions = root / "approval-decisions";
-    present = fs::is_directory(decisions, ec);
-    if (ec == errc::no_such_file_or_directory) ec.clear();
-    if (ec) return "cannot read " + decisions.string();
-    if (present) problem += "\n    approval-decisions/ -> state/approval-decisions/";
-    return problem;
 }
 
 void setRosterClockForTest(function<chrono::steady_clock::time_point()> clock) {
@@ -949,8 +936,7 @@ RegistryLock::Gate& operatorsGate() {
     return gate;
 }
 
-// In the data dir itself, so it is the same file before and after serve moves
-// operators.json into config/.
+// In the data dir itself: there before config/ is, and where 0.15.0 has it.
 fs::path operatorsLockPath(const string& dataDir) { return fs::path(dataDir) / "operators.lock"; }
 
 Stored ensureOperatorId(const string& dataDir, const string& name, string& id) {
@@ -1700,7 +1686,7 @@ int cmdToken(const vector<string>& args) {
         if (dataDir.empty()) { cerr << err << endl; return 1; }
     }
 
-    string problem = token::mixedLayoutProblem(dataDir);
+    string problem = token::dataDirProblem(dataDir);
     if (!problem.empty()) {
         cerr << "anchorbolt-server token: " << problem << endl;
         return 1;

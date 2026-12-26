@@ -1,4 +1,5 @@
 #include "Token.h"
+#include "Serve.h"
 #include "OAuth.h"
 #include "LogThrottle.h"
 #include "Sha.h"
@@ -31,7 +32,7 @@ constexpr auto kStressTime = chrono::seconds(3);
 
 struct TempDir {
     fs::path path;
-    explicit TempDir(bool layout = false) {
+    explicit TempDir(bool layout = true) {
         auto stamp = chrono::steady_clock::now().time_since_epoch().count();
         for (int attempt = 0; attempt < 100; ++attempt) {
             auto dir = fs::temp_directory_path() / ("token-selftest-" + to_string(stamp) + '-' + to_string(attempt));
@@ -43,7 +44,6 @@ struct TempDir {
     ~TempDir() { error_code ec; fs::remove_all(path, ec); }
     string data() const { return path.string(); }
     fs::path file(const string& name) const {
-        if (!fs::exists(path / "config")) return path / (name + ".json");
         return path / (name == "sessions" || name == "codes" || name == "oauth" ? "state" : "config") / (name + ".json");
     }
     Json read(const string& name) const {
@@ -345,376 +345,158 @@ int cmdSelftest(const vector<string>& args) {
             };
             const vector<string> names = {"tokens.json", "groups.json", "apps.json", "operators.json",
                                           "shares.json", "sinks.json", "sessions.json", "codes.json", "approvals.json"};
-            const map<string, string> copies = {
-                {"operators.json", "config/operators.json"}, {"shares.json", "config/shares.json"},
-                {"sinks.json", "config/notify.json"}, {"sessions.json", "state/sessions.json"},
-                {"codes.json", "state/codes.json"}, {"approvals.json", "state/approvals.json"}
-            };
-            for (auto& name : names) {
-                TempDir dir(true);
-                ofstream(dir.path / name, ios::binary) << "{}\n";
+            auto refuses = [&](TempDir& dir) {
+                string problem = dataDirProblem(dir.data());
                 auto before = tree(dir);
-                string problem = mixedLayoutProblem(dir.data());
-                check("mixed layout names " + name, !problem.empty() && problem.find(name) != string::npos);
-                check("migration returns the same mixed layout problem for " + name,
-                      serveimpl::migrateDataDir(dir.path) == problem);
-                check("mixed layout leaves the tree unchanged for " + name, tree(dir) == before);
-            }
-#ifndef _WIN32
-            for (const string name : {"config", "config/migrating", "tokens.json", "config/operators.json"}) {
-                TempDir dir;
-                if (name != "config") fs::create_directory(dir.path / "config");
-                ofstream(dir.path / "operators.json", ios::binary) << "{}\n";
-                fs::path path = dir.path / name;
-                fs::create_symlink(path.filename(), path);   // a lookup error, also under root
-                auto before = tree(dir);
-                string problem = "cannot read " + path.string();
-                check("layout lookup error names " + name, mixedLayoutProblem(dir.data()) == problem &&
-                      serveimpl::migrateDataDir(dir.path) == problem && tree(dir) == before);
-            }
-            {
-                TempDir dir;
-                fs::create_symlink("tokens.json", dir.path / "tokens.json");
-                check("old layout check does not look at flat files", mixedLayoutProblem(dir.data()).empty());
-                fs::create_directory(dir.path / "config");
-                ofstream(dir.path / "config" / "migrating", ios::binary);
-                auto before = tree(dir);
-                check("migration marker check does not look at flat files", mixedLayoutProblem(dir.data()).empty() && tree(dir) == before);
-            }
-#endif
-            {
-                TempDir dir(true);
-                ofstream(dir.path / "config" / "apps.json", ios::binary) << "{}\n";
-                for (auto& name : names) ofstream(dir.path / name, ios::binary) << "{}\n";
-                string problem = mixedLayoutProblem(dir.data());
-                string first = problem.substr(0, problem.find('\n'));
-                for (auto& name : names)
-                    check("mixed layout lists " + name, first.find(name) != string::npos);
-                const string redo = "app folders are still at the top level): move config/ out of the directory"
-                                    " and start serve; it migrates everything";
-                check("half migration with tokens.json starts over", problem.size() > redo.size() &&
-                      problem.compare(problem.size() - redo.size(), redo.size(), redo) == 0);
-                fs::remove(dir.path / "tokens.json");
-                auto before = tree(dir);
-                problem = mixedLayoutProblem(dir.data());
-                for (auto& [name, to] : copies) {
-                    string hint = "\n    " + name + " -> " + to;
-                    size_t at = problem.find(hint);
-                    check("half migration lists one destination for " + name,
-                          at != string::npos && problem.find(hint, at + 1) == string::npos);
-                }
-                for (const string name : {"groups.json", "apps.json"})
-                    check("half migration moves merged file out: " + name,
-                          problem.find("\n    " + name + ": move it out of the directory") != string::npos);
-                size_t current = problem.find("\n  - config/ holds your current registries:");
-                size_t app = problem.find("\n  - config/ is the folder of an app named \"config\"");
-                size_t halfway = problem.find("\n  - an older release stopped halfway through its migration");
-                check("mixed layout choices are ordered", current < app && app < halfway && halfway != string::npos);
-                check("current registries choice only moves files out", current != string::npos &&
-                      problem.substr(current, app - current) ==
-                      "\n  - config/ holds your current registries: move the files above out of the directory");
-                check("absent approval decisions have no instruction", problem.find("approval-decisions/") == string::npos);
-                for (auto args : vector<vector<string>>{{"list"}, {"agent", "new", "other"},
-                         {"operator", "revoke", "alice"}, {"oauth", "list"}}) {
-                    string verb = args[0];
+                vector<pair<string, vector<string>>> commands = {
+                    {"serve", {}}, {"token", {"list"}}, {"token", {"agent", "new", "other"}},
+                    {"approvals", {"list"}}, {"approvals", {"deny", "ap-test"}}
+                };
+                for (auto [command, args] : commands) {
                     args.insert(args.end(), {"--data", dir.data()});
                     int rc;
                     string message;
                     {
                         CaptureError err;
-                        rc = cmdToken(args);
+                        rc = command == "serve" ? serveimpl::checkServeDataDir(dir.path) :
+                             command == "token" ? cmdToken(args) : cmdApprovals(args);
                         message = err.text.str();
                     }
-                    check("token " + verb + " refuses the mixed layout", rc == 1 && message.find(problem) != string::npos);
-                    check("token " + verb + " leaves the tree unchanged", tree(dir) == before);
+                    check(command + " refuses before any write", rc == 1 && tree(dir) == before &&
+                          message.find(problem.substr(0, problem.find('\n'))) != string::npos);
+                    if (command == "serve") check("serve reports not starting", message.find("; not starting") != string::npos);
                 }
-                for (auto& [name, to] : copies) ofstream(dir.path / to, ios::binary) << "{}\n";
-                ofstream(dir.path / "approval-decisions", ios::binary) << "not a directory\n";
-                before = tree(dir);
-                problem = mixedLayoutProblem(dir.data());
-                for (auto& [name, to] : copies)
-                    check("half migration moves file with existing destination out: " + name,
-                          problem.find("\n    " + name + ": move it out of the directory") != string::npos &&
-                          problem.find(name + " -> " + to) == string::npos);
-                check("approval decisions file has no instruction", problem.find("approval-decisions/") == string::npos);
-                check("mixed layout with a copy is unchanged", serveimpl::migrateDataDir(dir.path) == problem && tree(dir) == before);
-            }
-            {
-                TempDir dir(true);
-                for (auto& name : names) ofstream(dir.path / name, ios::binary) << "{}\n";
-                ofstream(dir.path / "tokens.json", ios::binary) << "{\"app\":\"hash\"}\n";
-                ofstream(dir.path / "groups.json", ios::binary) << "{\"app\":\"wall\"}\n";
-                ofstream(dir.path / "apps.json", ios::binary) << "{\"app\":{\"hidden\":true,\"lastSeen\":123,\"health\":{\"fps\":60}}}\n";
-                fs::create_directory(dir.path / "app");
-                ofstream(dir.path / "app" / "log-2026-01-01.jsonl", ios::binary) << "app log\n";
-                fs::create_directory(dir.path / "approval-decisions");
-                ofstream(dir.path / "approval-decisions" / "decision.json", ios::binary) << "{\"approved\":true}\n";
-                auto before = tree(dir);
-                string problem = mixedLayoutProblem(dir.data());
-                size_t newline = problem.find('\n');
-                check("empty config only instructs removal and restart", newline != string::npos &&
-                      problem.substr(newline) ==
-                      "\nNothing was changed. Stop serve, keep a copy of the whole directory, then:"
-                      "\n  - remove config/ and start serve; it migrates everything");
-                check("empty config refusal leaves the tree unchanged",
-                      serveimpl::migrateDataDir(dir.path) == problem && tree(dir) == before);
-                fs::remove(dir.path / "config");
-                check("removing empty config allows migration", mixedLayoutProblem(dir.data()).empty() &&
-                      serveimpl::migrateDataDir(dir.path).empty() && mixedLayoutProblem(dir.data()).empty());
-                for (auto& name : names)
-                    check("empty config recovery removes flat " + name, !fs::exists(dir.path / name));
-                for (auto& [name, to] : copies)
-                    check("empty config recovery keeps " + to, bytes(dir.path / to) == before.at(name));
-                check("empty config recovery merges the roster", dir.read("apps") ==
-                      Json({{"app", {{"token", "hash"}, {"group", "wall"}, {"hidden", true}}}}));
-                check("empty config recovery keeps health", jsafe::parse(bytes(dir.path / "state" / "apps-health.json")) ==
-                      Json({{"app", {{"lastSeen", 123}, {"health", {{"fps", 60}}}}}}));
-                check("empty config recovery moves app content and approval decisions",
-                      bytes(dir.path / "apps" / "app" / "log-2026-01-01.jsonl") == before.at("app/log-2026-01-01.jsonl") &&
-                      bytes(dir.path / "state" / "approval-decisions" / "decision.json") == before.at("approval-decisions/decision.json") &&
-                      !fs::exists(dir.path / "app") && !fs::exists(dir.path / "approval-decisions"));
-            }
-            {
-                // Stopped before the first removal: config/ is made again from the originals.
-                TempDir dir(true);
-                fs::create_directory(dir.path / "apps");
-                ofstream(dir.path / "config" / "apps.json", ios::binary);
-                ofstream(dir.path / "tokens.json", ios::binary) << "{\"app\":\"hash\"}\n";
-                ofstream(dir.path / "operators.json", ios::binary) << "{\"alice\":{\"role\":\"admin\"}}\n";
-                check("an unfinished roster beside its originals is refused", !mixedLayoutProblem(dir.data()).empty());
-                TempDir out;
-                fs::rename(dir.path / "config", out.path / "config");
-                check("moving config/ out migrates the originals", serveimpl::migrateDataDir(dir.path).empty() &&
-                      dir.read("apps") == Json({{"app", {{"token", "hash"}}}}) &&
-                      dir.raw("operators") == "{\"alice\":{\"role\":\"admin\"}}\n" && mixedLayoutProblem(dir.data()).empty());
-            }
-            {
-                TempDir dir(true);
-                fs::create_directory(dir.path / "apps");
-                ofstream(dir.path / "config" / "apps.json", ios::binary) << "{\"app\":{\"token\":\"hash\",\"group\":\"wall\"}}\n";
-                ofstream(dir.path / "operators.json", ios::binary) << "{\"alice\":{\"role\":\"admin\"}}\n";
-                ofstream(dir.path / "shares.json", ios::binary) << "{\"share\":{\"scope\":\"app:app\"}}\n";
-                fs::create_directory(dir.path / "app");
-                ofstream(dir.path / "app" / "heartbeat-2026-01-01.jsonl", ios::binary) << "app heartbeat\n";
-                fs::create_directory(dir.path / "approval-decisions");
-                ofstream(dir.path / "approval-decisions" / "decision.json", ios::binary) << "{\"approved\":true}\n";
-                auto before = tree(dir);
-                string problem = mixedLayoutProblem(dir.data());
-                size_t halfway = problem.find("\n  - an older release");
-                check("half migration lists the remaining moves", halfway != string::npos && problem.substr(halfway) ==
-                      "\n  - an older release stopped halfway through its migration (config/apps.json is there,"
-                      " app folders are still at the top level): move the app folders to apps/; then the files:"
-                      "\n    operators.json -> config/operators.json"
-                      "\n    shares.json -> config/shares.json"
-                      "\n    approval-decisions/ -> state/approval-decisions/");
-                check("half migration refusal leaves the tree unchanged",
-                      serveimpl::migrateDataDir(dir.path) == problem && tree(dir) == before);
-                fs::rename(dir.path / "app", dir.path / "apps" / "app");
-                fs::rename(dir.path / "operators.json", dir.path / "config" / "operators.json");
-                fs::rename(dir.path / "shares.json", dir.path / "config" / "shares.json");
-                fs::rename(dir.path / "approval-decisions", dir.path / "state" / "approval-decisions");
-                map<string, string> expected = {
-                    {"config/", ""}, {"config/apps.json", before.at("config/apps.json")},
-                    {"config/operators.json", before.at("operators.json")}, {"config/shares.json", before.at("shares.json")},
-                    {"apps/", ""}, {"apps/app/", ""},
-                    {"apps/app/heartbeat-2026-01-01.jsonl", before.at("app/heartbeat-2026-01-01.jsonl")},
-                    {"state/", ""}, {"state/approval-decisions/", ""},
-                    {"state/approval-decisions/decision.json", before.at("approval-decisions/decision.json")}
-                };
-                check("following half migration instructions leaves all content at its new place",
-                      mixedLayoutProblem(dir.data()).empty() && serveimpl::migrateDataDir(dir.path).empty() && tree(dir) == expected);
-            }
-            {
-                TempDir dir;
-                ofstream(dir.path / "tokens.json", ios::binary) << "{\"config\":\"hash\"}";
-                ofstream(dir.path / "operators.json", ios::binary) << "{\"alice\":{\"role\":\"admin\"}}";
-                string operators = dir.raw("operators");
-                fs::create_directory(dir.path / "config");
-                ofstream(dir.path / "config" / "log-2026-01-01.jsonl", ios::binary) << "app log\n";
-                auto before = tree(dir);
-                string problem = mixedLayoutProblem(dir.data());
-                check("an app named config with flat registries is refused", !problem.empty() &&
-                      serveimpl::migrateDataDir(dir.path) == problem && tree(dir) == before);
-                fs::create_directory(dir.path / "apps");
-                fs::rename(dir.path / "config", dir.path / "apps" / "config");
-                check("moving the config app allows migration", mixedLayoutProblem(dir.data()).empty() &&
-                      serveimpl::migrateDataDir(dir.path).empty() && mixedLayoutProblem(dir.data()).empty());
-                check("migration keeps the config app and its registries",
-                      bytes(dir.path / "apps" / "config" / "log-2026-01-01.jsonl") == "app log\n" &&
-                      dir.raw("operators") == operators && dir.read("apps")["config"]["token"] == "hash" &&
-                      !fs::exists(dir.path / "tokens.json") && !fs::exists(dir.path / "operators.json"));
-            }
-            {
-                TempDir dir;
-                auto before = tree(dir);
-                check("empty layout has no problem and stays empty", mixedLayoutProblem(dir.data()).empty() && tree(dir) == before);
-                ofstream(dir.path / "tokens.json", ios::binary) << "{\"app\":\"hash\"}";
-                before = tree(dir);
-                check("old layout has no problem and is unchanged by the check", mixedLayoutProblem(dir.data()).empty() && tree(dir) == before);
-                check("old layout migrates", serveimpl::migrateDataDir(dir.path).empty() &&
-                      dir.read("apps")["app"]["token"] == "hash" && !fs::exists(dir.path / "tokens.json"));
-                ofstream(dir.path / "operators.lock", ios::binary) << "lock\n";
-                ofstream(dir.path / "notes.json", ios::binary) << "notes\n";
-                // A directory with a registry name is not a flat registry file.
-                for (auto& name : names) fs::create_directory(dir.path / name);
-                before = tree(dir);
-                check("new layout ignores other files and registry-named directories",
-                      mixedLayoutProblem(dir.data()).empty() && serveimpl::migrateDataDir(dir.path).empty() && tree(dir) == before);
-            }
-            {
-                TempDir dir(true);
-                fs::create_directory(dir.path / "apps");
-                for (auto& name : names) ofstream(dir.path / name, ios::binary) << "{}\n";
-                for (auto& [name, to] : copies) ofstream(dir.path / to, ios::binary) << "{}\n";
-                ofstream(dir.path / "config" / "apps.json", ios::binary) << "{}\n";
-                ofstream(dir.path / "config" / "migrating", ios::binary);
-                auto before = tree(dir);
-                check("migration marker allows flat files without changing them", mixedLayoutProblem(dir.data()).empty() && tree(dir) == before);
-                check("migration marker finishes migration", serveimpl::migrateDataDir(dir.path).empty() &&
-                      !fs::exists(dir.path / "config" / "migrating") && mixedLayoutProblem(dir.data()).empty());
-                for (auto& name : names) check("finished migration removes " + name, !fs::exists(dir.path / name));
-                for (auto& [name, to] : copies) check("finished migration keeps " + to, bytes(dir.path / to) == "{}\n");
-            }
-        }
-        for (const string name : {"tokens", "groups", "apps"}) {
-            for (const string bad : {"garbage", "[]", "directory"}) {
-                TempDir dir;
-                dir.write("tokens", "{\"app\":\"hash\"}");
-                dir.write("groups", "{\"app\":\"east\"}");
-                dir.write("apps", "{\"app\":{\"hidden\":true}}");
-                if (bad == "directory") {
-                    fs::remove(dir.file(name));
-                    fs::create_directory(dir.file(name));
-                } else dir.write(name, bad);
-                map<string, string> before;
-                for (const string file : {"tokens", "groups", "apps"})
-                    if (file != name || bad != "directory") before[file] = dir.raw(file);
-                check("migration reports " + name + " " + bad,
-                      serveimpl::migrateDataDir(dir.path) == "cannot read " + dir.file(name).string());
-                bool unchanged = !fs::exists(dir.path / "config") && !fs::exists(dir.path / "state") &&
-                                 !fs::exists(dir.path / "apps");
-                for (auto& [file, bytes] : before) unchanged = unchanged && dir.raw(file) == bytes;
-                if (bad == "directory") unchanged = unchanged && fs::is_directory(dir.file(name));
-                check("failed migration leaves files untouched", unchanged);
-            }
-        }
-        {
-            const map<string, string> flat = {
-                {"tokens", "{\"app\":\"hash\"}"},
-                {"groups", "{\"app\":\"east\"}"},
-                {"apps", "{\"app\":{\"hidden\":true,\"lastSeen\":123,\"health\":{\"fps\":60}}}"},
-                {"operators", " {\"alice\":{\"role\":\"admin\"}}\r\n"},
-                {"shares", "{\"share\":{}}\n\n"},
-                {"sinks", " [1, 2]\n"},
-                {"sessions", "{\"session\":{}}\r\n"},
-                {"codes", " {\"code\":{}} "},
-                {"approvals", "garbage preserved without parsing\n"}
             };
-            const map<string, string> destinations = {
-                {"operators", "config/operators.json"}, {"shares", "config/shares.json"},
-                {"sinks", "config/notify.json"}, {"sessions", "state/sessions.json"},
-                {"codes", "state/codes.json"}, {"approvals", "state/approvals.json"}
-            };
-            auto bytes = [](const fs::path& path) {
-                ifstream in(path, ios::binary);
-                return string(istreambuf_iterator<char>(in), {});
-            };
-            auto seed = [&](const TempDir& dir) {
-                for (auto& [name, data] : flat)
-                    ofstream(dir.path / (name + ".json"), ios::binary) << data;
-                fs::create_directory(dir.path / "app");
-                ofstream(dir.path / "app" / "log.txt", ios::binary) << "app log\n";
-                fs::create_directory(dir.path / "approval-decisions");
-                ofstream(dir.path / "approval-decisions" / "decision.txt", ios::binary) << "decision\n";
-                fs::create_directory(dir.path / "config~new");
-                ofstream(dir.path / "config~new" / "stale") << "interrupted attempt";
-            };
-            auto migrated = [&](const TempDir& dir) {
-                check("migration merges roster", dir.read("apps") == Json({{"app", {{"token", "hash"}, {"group", "east"}, {"hidden", true}}}}));
-                Json health = jsafe::parse(bytes(dir.path / "state" / "apps-health.json"));
-                check("migration keeps health", health == Json({{"app", {{"lastSeen", 123}, {"health", {{"fps", 60}}}}}}));
-                bool exact = true, gone = true;
-                for (auto& [name, to] : destinations)
-                    exact = exact && bytes(dir.path / to) == flat.at(name);
-                for (auto& [name, data] : flat)
-                    gone = gone && !fs::exists(dir.path / (name + ".json"));
-                check("migration copies every small file byte-identically", exact);
-                check("migration removes flat originals", gone);
-                check("migration moves per-app content", !fs::exists(dir.path / "app") &&
-                      bytes(dir.path / "apps" / "app" / "log.txt") == "app log\n");
-                check("migration moves approval decisions", !fs::exists(dir.path / "approval-decisions") &&
-                      bytes(dir.path / "state" / "approval-decisions" / "decision.txt") == "decision\n");
-                check("migration replaces leftover config~new", !fs::exists(dir.path / "config~new") &&
-                      !fs::exists(dir.path / "config" / "stale") && !fs::exists(dir.path / "apps" / "config~new"));
-            };
-            bool succeeded = false;
-            for (int failAt = 1; failAt <= 16; ++failAt) {
-                TempDir dir;
-                seed(dir);
-                string problem;
-                {
-                    FailWrite fail(failAt);
-                    problem = serveimpl::migrateDataDir(dir.path);
+            for (bool config : {false, true}) {
+                for (auto& name : names) {
+                    TempDir dir(config);
+                    ofstream(dir.path / name, ios::binary) << "{}\n";
+                    auto before = tree(dir);
+                    string expected = dir.data() + " has registry files of the layout before AnchorBolt 0.8.1 at its top level: " + name +
+                        "\nThis layout was last migrated by AnchorBolt 0.15.0: start anchorbolt-server 0.15.0 once on this directory"
+                        " (it migrates it or says what to do first), then use this version. Nothing was changed.";
+                    check("flat registry refused: " + name, dataDirProblem(dir.data()) == expected && tree(dir) == before);
+                    refuses(dir);
+                    fs::remove(dir.path / name);
+                    fs::create_directory(dir.path / name);
+                    check("registry-named directory is fine: " + name, dataDirProblem(dir.data()).empty());
                 }
-                if (problem.empty()) {
-                    succeeded = true;
-                    check("migration exercised every write failure", failAt == 10);
-                    migrated(dir);
-                    break;
-                }
-                check("migration reports write failure " + to_string(failAt),
-                      problem.find("cannot write " + dir.data()) == 0);
-                bool unchanged = !fs::exists(dir.path / "config") && !fs::exists(dir.path / "config~new") &&
-                                 !fs::exists(dir.path / "state") && !fs::exists(dir.path / "apps");
-                for (auto& [name, data] : flat)
-                    unchanged = unchanged && bytes(dir.path / (name + ".json")) == data;
-                check("failed write leaves every original byte-identical", unchanged &&
-                      bytes(dir.path / "app" / "log.txt") == "app log\n" &&
-                      bytes(dir.path / "approval-decisions" / "decision.txt") == "decision\n");
-                check("migration retries after a failed write", serveimpl::migrateDataDir(dir.path).empty());
-                migrated(dir);
             }
-            check("migration succeeds after all injected failures", succeeded);
             {
-                // A stop after config/ was published: the next start finishes the rest.
                 TempDir dir;
-                seed(dir);
-                fs::create_directory(dir.path / "config.new");   // a valid app id
-                ofstream(dir.path / "config.new" / "log.txt") << "an app";
-                fs::create_directories(dir.path / "apps" / "app");
-                ofstream(dir.path / "apps" / "app" / "in-the-way") << "x";
-                check("migration stops at an app dir it cannot move", serveimpl::migrateDataDir(dir.path) ==
-                      "cannot write " + (dir.path / "apps" / "app").string());
-                check("stopped migration keeps the app dir and its marker", bytes(dir.path / "app" / "log.txt") == "app log\n" &&
-                      fs::exists(dir.path / "config" / "migrating") &&
-                      bytes(dir.path / "config" / "operators.json") == flat.at("operators"));
-                fs::remove_all(dir.path / "apps" / "app");
-                check("the next start finishes the migration", serveimpl::migrateDataDir(dir.path).empty() &&
-                      !fs::exists(dir.path / "config" / "migrating"));
-                migrated(dir);
-                check("an app named config.new is moved like any other",
-                      bytes(dir.path / "apps" / "config.new" / "log.txt") == "an app");
+                string listed;
+                for (auto& name : names) {
+                    ofstream(dir.path / name) << "{}";
+                    if (!listed.empty()) listed += ", ";
+                    listed += name;
+                }
+                check("flat registry message lists every name", dataDirProblem(dir.data()).find("at its top level: " + listed + "\n") != string::npos);
             }
-            TempDir dir;
-            seed(dir);
-            fs::remove(dir.file("operators"));
-            fs::create_directory(dir.file("operators"));
-            check("migration reports unreadable operators",
-                  serveimpl::migrateDataDir(dir.path) == "cannot read " + dir.file("operators").string());
-            bool unchanged = !fs::exists(dir.path / "config") && !fs::exists(dir.path / "state") &&
-                             !fs::exists(dir.path / "apps") && fs::is_directory(dir.file("operators"));
-            for (auto& [name, data] : flat)
-                if (name != "operators") unchanged = unchanged && bytes(dir.path / (name + ".json")) == data;
-            check("unreadable operators leaves everything untouched", unchanged &&
-                  bytes(dir.path / "config~new" / "stale") == "interrupted attempt" &&
-                  bytes(dir.path / "app" / "log.txt") == "app log\n" &&
-                  bytes(dir.path / "approval-decisions" / "decision.txt") == "decision\n");
-        }
-        {
-            TempDir dir;
-            check("empty data dir migrates", serveimpl::migrateDataDir(dir.path).empty());
-            bool unreadable = true;
-            check("empty migrated roster is readable", listAgents(dir.data(), &unreadable).empty() && !unreadable);
+            {
+                TempDir probe(false);
+                error_code ec;
+                fs::create_symlink("missing", probe.path / "link", ec);
+                if (ec) { ++skips; cout << "SKIP layout symbolic links: " << ec.message() << endl; }
+                else {
+                    for (bool config : {false, true}) {
+                        for (auto& name : names) {
+                            TempDir dir(config);
+                            fs::create_symlink("missing", dir.path / name);
+                            check("broken registry link refused: " + name, dataDirProblem(dir.data()).find(name) != string::npos);
+                            refuses(dir);
+                        }
+                    }
+                    TempDir dir;
+                    fs::create_directory_symlink("config", dir.path / "tokens.json", ec);
+                    if (ec) { ++skips; cout << "SKIP layout directory symbolic link: " << ec.message() << endl; }
+                    else check("registry link to a directory counts", dataDirProblem(dir.data()).find("at its top level: tokens.json") != string::npos);
+                }
+            }
+            vector<string> appFiles = {"recpos.json", "logpos.json", "recpos.checkpoint.json", "logpos.checkpoint.json"};
+            for (const string prefix : {"log-", "heartbeat-", "alert-"})
+                for (const string suffix : {".jsonl", ".jsonl.lz4"})
+                    appFiles.push_back(prefix + "2026-12-27" + suffix);
+            for (auto& name : appFiles) {
+                TempDir dir;
+                ofstream(dir.path / "config" / name) << "app data\n";
+                string expected = dir.data() + "/config holds files of an app's folder: " + name +
+                    "\nconfig/ is for the registry files (apps.json, operators.json, ...); an app's files belong in apps/<id>/."
+                    " Move these to the folder of their app. Nothing was changed.";
+                check("app file in config refused: " + name, dataDirProblem(dir.data()) == expected);
+                refuses(dir);
+            }
+            for (const string name : {"thumbs", "images", "other"}) {
+                TempDir dir;
+                fs::create_directory(dir.path / "config" / name);
+                check("app directory in config refused: " + name, dataDirProblem(dir.data()).find(name) != string::npos);
+                refuses(dir);
+            }
+            {
+                TempDir dir;
+                for (auto& name : appFiles) ofstream(dir.path / "config" / name) << "app data";
+                fs::create_directory(dir.path / "config" / "thumbs");
+                fs::create_directory(dir.path / "config" / "images");
+                check("app names limited to ten", dataDirProblem(dir.data()).find(", and 2 more\n") != string::npos);
+                ofstream(dir.path / "tokens.json") << "{}";
+                check("flat registry takes precedence over app files", dataDirProblem(dir.data()).find("at its top level: tokens.json") != string::npos);
+            }
+            {
+                TempDir dir;
+                for (const string name : {"log-notes.txt", "webhook-url", "log-2026-1-01.jsonl", "log-YYYY-MM-DD.jsonl",
+                                          "heartbeat-2026-12-27.jsonl.tmp", "alert-2026-12-27.jsonl.lz4.tmp"})
+                    ofstream(dir.path / "config" / name) << "kept";
+                for (const string name : {"apps", "operators", "shares", "notify"}) dir.write(name, "{}");
+                auto before = tree(dir);
+                check("clean current layout and similar names are fine", dataDirProblem(dir.data()).empty() &&
+                      serveimpl::checkServeDataDir(dir.path) == 0 && tree(dir) == before);
+            }
+            {
+                TempDir dir(false);
+                check("empty directory is fine", dataDirProblem(dir.data()).empty() &&
+                      serveimpl::checkServeDataDir(dir.path) == 0 && tree(dir).empty());
+                check("missing directory is fine", dataDirProblem((dir.path / "missing").string()).empty() &&
+                      serveimpl::checkServeDataDir(dir.path / "missing") == 0 && tree(dir).empty());
+                ofstream(dir.path / "config") << "not a directory";
+                check("unlistable config reports its path", dataDirProblem(dir.data()) == "cannot read " + dir.data() + "/config");
+                check("unlistable root reports its path", dataDirProblem((dir.path / "config").string()) == "cannot read " + dir.data() + "/config");
+            }
+#ifndef _WIN32
+            {
+                TempDir dir(false);
+                fs::create_symlink("config", dir.path / "config");
+                check("config lookup error reports its path", dataDirProblem(dir.data()) == "cannot read " + dir.data() + "/config");
+            }
+#endif
+            {
+                TempDir dir(false);
+                string op = mintOperator(dir.data(), "alice", "admin", {});
+                check("session save creates state", !op.empty() && !sessionForCredential(dir.data(), op).empty() &&
+                      fs::is_regular_file(dir.file("sessions")) && dataDirProblem(dir.data()).empty());
+                check("code save uses state", !mintLoginCodeUnchecked(dir.data(), "alice", 600).empty() &&
+                      fs::is_regular_file(dir.file("codes")) && !fs::exists(dir.path / "codes.json"));
+#ifndef _WIN32
+                struct stat st;
+                check("state is owner-only", ::stat((dir.path / "state").c_str(), &st) == 0 && (st.st_mode & 0777) == 0700);
+#endif
+            }
+            for (const string type : {"agent", "operator"}) {
+                for (bool missing : {false, true}) {
+                    TempDir dir(false);
+                    if (missing) fs::remove(dir.path);
+                    vector<string> args = {type, "new", "first", "--data", dir.data()};
+                    if (type == "operator") args.insert(args.end(), {"--role", "admin"});
+                    check(type + " new writes current layout", cmdToken(args) == 0 &&
+                          fs::is_regular_file(dir.file(type == "agent" ? "apps" : "operators")) && dataDirProblem(dir.data()).empty());
+                    bool flat = false;
+                    for (auto& name : names) flat = flat || fs::exists(dir.path / name);
+                    check(type + " new leaves no flat registries", !flat);
+                    check(type + " lock stays at the top level", fs::is_regular_file(dir.path / (type == "agent" ? "apps.lock" : "operators.lock")));
+#ifndef _WIN32
+                    struct stat st;
+                    check(type + " config is owner-only", ::stat((dir.path / "config").c_str(), &st) == 0 && (st.st_mode & 0777) == 0700);
+#endif
+                }
+            }
         }
         for (const string bad : {"garbage\n", "[]\n"}) {
             TempDir dir(true);
@@ -1039,8 +821,8 @@ int cmdSelftest(const vector<string>& args) {
         ++skips;
         cout << "SKIP directory permission failures (POSIX only)" << endl;
 #endif
-        for (bool layout : {false, true}) {
-            TempDir dir(layout);
+        {
+            TempDir dir;
             string d = dir.data(), session = "old output";
             Stored how;
             string t = mintOperator(d, "alice", "admin", {}, &how, "", &session);
@@ -1076,8 +858,8 @@ int cmdSelftest(const vector<string>& args) {
             check("expired requester cannot preserve a session", how == Stored::Ok && session.empty() &&
                   noCredentials(dir, "alice"));
         }
-        for (bool layout : {false, true}) {
-            TempDir dir(layout);
+        {
+            TempDir dir;
             string d = dir.data(), session;
             Stored how;
             bool denied = true;
@@ -1089,7 +871,7 @@ int cmdSelftest(const vector<string>& args) {
                 t = mintOperator(d, "bob", "viewer", {}, &how, requester, &session);
                 check("non-first operator gets no anonymous session", !t.empty() && how == Stored::Ok && session.empty());
             }
-            TempDir required(layout);
+            TempDir required;
             RequireAuth requireAuth;
             t = mintOperator(required.data(), "alice", "admin", {}, &how, "", &session);
             check("require-auth first operator gets no anonymous session", !t.empty() && how == Stored::Ok && session.empty());
@@ -1214,8 +996,8 @@ int cmdSelftest(const vector<string>& args) {
                   message.find(dir.file(file).string() + " holds only ") != string::npos &&
                   message.find(file == "sessions" ? "signs people out" : "cancels codes") != string::npos);
         }
-        for (bool layout : {false, true}) {
-            TempDir dir(layout);
+        {
+            TempDir dir;
             string d = dir.data(), r = mintOperator(d, "root", "admin", {});
             mintOperator(d, "alice", "operator", {});
             Stored how;
@@ -1252,8 +1034,8 @@ int cmdSelftest(const vector<string>& args) {
             code = mintPairCode(d, "app", 600, &how);
             check("pair code needs no credential", !code.empty() && how == Stored::Ok);
         }
-        for (bool layout : {false, true}) {
-            TempDir dir(layout);
+        {
+            TempDir dir;
             string d = dir.data(), tok = "os-" + secret::mint(), code = "123456";
             int64_t expires = (int64_t)time(nullptr) + 600;
             Json sessions = {{sha::sha256Hex(tok), {{"name", "ghost"},
@@ -1331,7 +1113,7 @@ int cmdSelftest(const vector<string>& args) {
                   how == Stored::NotFound && name.empty() && dir.read("sessions").empty());
         }
         for (int n : {2, 8}) {
-            TempDir dir(n == 8);
+            TempDir dir;
             string d = dir.data();
             mintOperator(d, "alice", "admin", {});
             mintOperator(d, "bob", "viewer", {});
@@ -1448,10 +1230,10 @@ int cmdSelftest(const vector<string>& args) {
                   verifyOperator(d, s).has_value());
             fs::create_directory(dir.path / "apps.lock");
             check("failed roster lock refuses writes", mintAgent(d, "app").empty() && !setGroup(d, "app", "wall") &&
-                  !fs::exists(dir.path / "tokens.json"));
+                  !fs::exists(dir.file("apps")));
         }
         for (bool login : {false, true}) {
-            TempDir dir(login);
+            TempDir dir;
             string d = dir.data();
             mintOperator(d, "alice", "admin", {});
             string code = login ? mintLoginCodeUnchecked(d, "alice", 600) : mintPairCode(d, "app", 600);

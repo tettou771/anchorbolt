@@ -1201,8 +1201,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             }
             Json t = {{"description", text}, {"editedBy", by}, {"editedAt", at}};
             error_code ec;
-            fs::create_directories(tenantPath(dataDir).parent_path(), ec);
-            if (!fileutil::writeAtomic(tenantPath(dataDir), t.dump(2) + "\n")) {
+            if (!token::createRegistryDir(tenantPath(dataDir).parent_path()) ||
+                !fileutil::writeAtomic(tenantPath(dataDir), t.dump(2) + "\n")) {
                 res.status = 500;
                 res.set_content("could not save the description", "text/plain");
                 return;
@@ -1287,7 +1287,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         res.set_content(dumpSafeS(out), "application/json");
     });
 
-    // Notify sinks (settings "Notify" tab): the raw sinks.json array. Admin
+    // Notify sinks (settings "Notify" tab): the raw config/notify.json array. Admin
     // only — webhook URLs are secrets, and admins are the ones who manage them.
     routes.gate("GET", "/api/admin/sinks", [requireRole](auto& req, auto& res) {
         return !requireRole(req, res, 3);
@@ -1331,9 +1331,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             if (!why.empty()) { res.status = 400; res.set_content("invalid sink: " + why, "text/plain"); return; }
         }
         {
-            error_code ec;
-            fs::create_directories(sinksPath(dataDir).parent_path(), ec);
-            if (!fileutil::writeAtomic(sinksPath(dataDir), body.dump(2) + "\n")) {
+            if (!token::createRegistryDir(sinksPath(dataDir).parent_path()) ||
+                !fileutil::writeAtomic(sinksPath(dataDir), body.dump(2) + "\n")) {
                 res.status = 500; res.set_content("could not save", "text/plain"); return;
             }
         }

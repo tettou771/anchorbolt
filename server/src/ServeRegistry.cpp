@@ -86,8 +86,7 @@ void markWatched(const string& id) {
 // roster instead. Written on a timer / at shutdown, never per heartbeat (and
 // by the offline watcher when an app's announced flag changes).
 fs::path appsRegistryPath(const fs::path& dataDir) {
-    return newLayout(dataDir) ? dataDir / "state" / "apps-health.json"
-                              : dataDir / "apps.json";
+    return dataDir / "state" / "apps-health.json";
 }
 
 void flushAppRegistry(const fs::path& dataDir) {
@@ -110,13 +109,12 @@ void flushAppRegistry(const fs::path& dataDir) {
                                             {"lastIds", st.rdLastIds}};
         }
     }
-    error_code ec;
-    fs::create_directories(appsRegistryPath(dataDir).parent_path(), ec);
     // Temp file + rename: a crash mid-write leaves the old registry, never a
     // torn one (it is written often: the watcher flushes flag changes).
     // A failure is logged when it starts and when it ends, not every flush.
     static bool lastOk = true;
-    bool ok = fileutil::writeAtomic(appsRegistryPath(dataDir), reg.dump() + "\n", false);
+    bool ok = token::createRegistryDir(appsRegistryPath(dataDir).parent_path()) &&
+              fileutil::writeAtomic(appsRegistryPath(dataDir), reg.dump() + "\n", false);
     if (!ok && lastOk)
         logWarning("anchorbolt") << "could not write " << appsRegistryPath(dataDir).string()
                                  << " (offline cards and notify state may not survive a restart)";

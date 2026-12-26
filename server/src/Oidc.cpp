@@ -873,7 +873,7 @@ int cmdSelftest(const vector<string>& args) {
         origin.authTime.reset();
         string withoutTime = token::mintSession(dataDir, "alice", &origin);
         Json sessions;
-        { ifstream file(temp.path / "sessions.json"); sessions = jsafe::parseOrThrow(file); }
+        { ifstream file(temp.path / "state" / "sessions.json"); sessions = jsafe::parseOrThrow(file); }
         const auto& entry = sessions.at(sha::sha256Hex(withTime));
         check("OIDC session metadata stored", entry.at("via") == "oidc" && entry.at("iss") == config.issuer &&
               entry.at("sub") == "user-2" && entry.at("authTime") == now);
@@ -900,10 +900,8 @@ int cmdSelftest(const vector<string>& args) {
         check("replacement cancels operator login codes", !token::redeemCode(dataDir, aliceCode));
         check("replacement keeps other operator login codes", bool(token::redeemCode(dataDir, bobCode)));
         {
-            // The code registry sits in state/ or at the top, by data layout.
             token::mintLoginCodeUnchecked(dataDir, "alice", 600);
             auto codesFile = temp.path / "state" / "codes.json";
-            if (!filesystem::exists(codesFile)) codesFile = temp.path / "codes.json";
             bool present = filesystem::exists(codesFile);
             if (present) { ofstream(codesFile, ios::trunc) << "not json"; }
             check("unreadable code registry keeps the binding", present &&

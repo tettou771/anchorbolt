@@ -318,7 +318,7 @@ send x; RC=$?
 
 TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] || fatal 'setup: token minting failed'
-printf '[{"url":"http://127.0.0.1:%s/hook"}]\n' "$HOOK_PORT" > "$DATA/sinks.json"
+printf '[{"url":"http://127.0.0.1:%s/hook"}]\n' "$HOOK_PORT" > "$DATA/config/notify.json"
 : > "$T/notify.jsonl"
 python3 -I "$T/hook.py" "$HOOK_PORT" "$T/notify.jsonl" > "$T/hook.log" 2>&1 &
 HOOK_PID=$!

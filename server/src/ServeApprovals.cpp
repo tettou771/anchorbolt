@@ -108,7 +108,8 @@ void flushApprovals(const fs::path& dataDir) {
         if (!a.outcome.empty()) e["outcome"] = a.outcome;
         all[id] = e;
     }
-    if (!fileutil::writeAtomic(approvalsPath(dataDir), all.dump(2) + "\n"))
+    if (!token::createRegistryDir(approvalsPath(dataDir).parent_path()) ||
+        !fileutil::writeAtomic(approvalsPath(dataDir), all.dump(2) + "\n"))
         logWarning("anchorbolt") << "cannot write " << approvalsPath(dataDir).string();
 }
 

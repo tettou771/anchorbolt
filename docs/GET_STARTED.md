@@ -585,6 +585,11 @@ can change the service's code, and that includes the service user and your
 login user. To update, run the same `install` line with
 the new build, then `sudo systemctl restart anchorbolt`.
 
+Data directories with the registry files at the top level (from before
+AnchorBolt 0.8.1, or written only by `token` commands up to 0.15.0) must be
+started once with `anchorbolt-server` 0.15.0 before using this version;
+0.15.0 is the last release that migrates them.
+
 > **Security:** if you ran `anchorbolt-server` older than 0.13.0 built with GCC on an AMD "Zen 5" CPU, read [GHSA-882q-cv7c-4xmw](https://github.com/tettou771/anchorbolt/security/advisories/GHSA-882q-cv7c-4xmw) and regenerate your tokens.
 
 **The unit.** Save as `/etc/systemd/system/anchorbolt.service`:

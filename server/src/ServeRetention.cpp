@@ -199,10 +199,10 @@ void pruneData(const fs::path& dataDir, const limits::Retention& retention) {
     error_code ec;
     int removed = 0;
     lz4file::PackStats packed;
-    fs::path contentRoot = newLayout(dataDir) ? dataDir / "apps" : dataDir;
+    fs::path contentRoot = dataDir / "apps";
     for (auto& appDir : fs::directory_iterator(contentRoot, ec)) {
         error_code e2;
-        if (!appDir.is_directory(e2)) continue;  // legacy layout: skips *.json
+        if (!appDir.is_directory(e2)) continue;
         if (dropDays) {
             // Daily JSONL (heartbeat-YYYY-MM-DD.jsonl / log-... / alert-...,
             // plain or .lz4): compare the date embedded in the name against

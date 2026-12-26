@@ -788,8 +788,10 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
 void serveNotify(const fs::path& dataDir, const string& app,
                  const string& event, const string& msg);
 
+// Startup registry checks and their CLI error, without listening or writing.
+int checkServeDataDir(const fs::path& dataDir);
+
 // Defined in ServeStorage.cpp.
-bool newLayout(const fs::path& dataDir);
 fs::path approvalsPath(const fs::path& dataDir);
 fs::path decisionsDir(const fs::path& dataDir);
 shared_ptr<RecIngest> recIngestFor(const string& id);
@@ -797,7 +799,6 @@ string spoolTag(const string& spool);
 void loadRecPos(const fs::path& appDir, const string& id, RecIngest& ing);
 bool saveRecPos(const fs::path& appDir, RecIngest& ing, PosSync sync);
 string withUtcOffset(const string& stamp);
-string migrateDataDir(const fs::path& dataDir);
 
 // Defined in ServeRecordIngest.cpp.
 int64_t messageSteadyMs(chrono::steady_clock::time_point now);

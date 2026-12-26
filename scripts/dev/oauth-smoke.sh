@@ -187,8 +187,8 @@ VIEW=$(new_op vera --role viewer)
 "$SBIN" token agent new alpha --data "$DATA" >/dev/null
 "$SBIN" token agent new beta --data "$DATA" >/dev/null
 # alice is from before operators had an id.
-jq 'del(.alice.id)' "$(ls "$DATA"/config/operators.json "$DATA"/operators.json 2>/dev/null | head -1)" > "$T/ops.json"
-cp "$T/ops.json" "$(ls "$DATA"/config/operators.json "$DATA"/operators.json 2>/dev/null | head -1)"
+jq 'del(.alice.id)' "$DATA/config/operators.json" > "$T/ops.json"
+cp "$T/ops.json" "$DATA/config/operators.json"
 
 log "a. discovery"
 serve "$DATA" ANCHORBOLT_TEST_OAUTH_GRACE_SEC=3 --
@@ -1154,22 +1154,7 @@ for cmd in "token renew root" "token operator revoke root" "token oauth revoke $
         'is "$RC" 1 && grep -qE "no (operator named|AI client with id)" "$T/err" && [ ! -e "$TYPO" ]'
 done
 "$SBIN" token operator new root --role admin --data "$TYPO" >/dev/null
-check "j9b token operator new makes it" [ -s "$TYPO/operators.json" ]
-
-# serve moves operators.json into config/ while it holds the lock.
-MOVING=$T/moving
-"$SBIN" token operator new root --role admin --data "$MOVING" >/dev/null
-mkdir "$MOVING/config"
-touch "$MOVING/config/migrating"
-hold "$MOVING/operators.lock"
-"$SBIN" token operator revoke root --data "$MOVING" > "$T/out" 2>&1 &
-CLI=$!; ab_track_pid "$CLI"
-sleep 0.5
-mv "$MOVING/operators.json" "$MOVING/config/operators.json"
-release
-ab_wait_or_fail "$CLI" 180; wait "$CLI"; RC=$?
-check "j9c a revoke while the data dir is migrated finds the operator" eval \
-    'is "$RC" 0 && jq -e "has(\"root\") | not" "$MOVING/config/operators.json" >/dev/null'
+check "j9b token operator new makes it" [ -s "$TYPO/config/operators.json" ]
 
 if [ "$(id -u)" != 0 ]; then
     chmod 400 "$DATA/operators.lock"

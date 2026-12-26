@@ -423,8 +423,7 @@ bool condemned(const string& id) {
 template <class F>
 Stored update(const string& dataDir, F change, const string& keepClient = "", bool wait = true,
               bool housekeeping = true) {
-    error_code ec;
-    fs::create_directories(fs::path(dataDir) / "state", ec);
+    if (!token::createRegistryDir(fs::path(dataDir) / "state")) return Stored::Failed;
     RegistryLock lock(g_gate, lockPath(dataDir), wait);
     if (lock.state() != Stored::Ok) {
         if (wait || lock.state() != Stored::Busy)

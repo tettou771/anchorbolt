@@ -625,16 +625,14 @@ anchorbolt-data/
   newest records, rows within a file are in arrival order, not time order.
   Files written by earlier versions (no `seq`) read the same.
 
-A data directory from an older release (flat files at the top level) is
-migrated to this layout automatically the first time the new `serve` starts —
-no manual steps.
-If `config/` exists without `config/migrating` and registry files of the older
-layout are also at the top level, `serve` does not start and token commands
-stop; both name the files and explain what to do.
+Data directories with the registry files at the top level (from before
+AnchorBolt 0.8.1, or written only by `token` commands up to 0.15.0) must be
+started once with `anchorbolt-server` 0.15.0 before using this version. It is
+the last release that migrates them. This version refuses flat registry
+files and app files in `config/` without changing the directory.
 
-If `config/apps.json` (or a roster file being migrated from the old layout)
-exists but cannot be read as a JSON object, `serve` does not start and names
-the file; a missing file is normal on first start. If the roster becomes
+If `config/apps.json` exists but cannot be read as a JSON object, `serve`
+does not start and names the file; a missing file is normal on first start. If the roster becomes
 unreadable while running, `serve` keeps using the roster already in memory.
 While the file cannot be read, changes to it, including revoking a token, do
 not take effect, and after two minutes `serve` refuses venue requests (500)
