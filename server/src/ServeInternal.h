@@ -480,6 +480,7 @@ struct AgentChannel {
         string arrivalRun;                     // the newest one's run
         uint64_t wakeGen = 0;                  // bumped when there is something for the venue
         bool held = false;                     // the newest one is being held
+        int slots = 0;                         // held, or answered with its connection still closing
         deque<Entry> outbox;
         string run;                            // the run that polled last
         string agent;                          // its anchorbolt version
@@ -498,7 +499,7 @@ struct AgentChannel {
     uint64_t nextSeq = 1;
     // May be taken while g_appsMutex is held, never the other way round.
     mutex mutex_;
-    int heldPolls = 0;                         // apps with held set
+    int heldPolls = 0;                         // slots in use, all apps (AppCtl::slots)
     int maxHeld = 0;                           // --max-held-polls, as the file limit allows
     bool stopping = false;
     function<chrono::steady_clock::time_point()> clock = chrono::steady_clock::now;
@@ -508,13 +509,17 @@ struct AgentChannel {
     enum class End { NotHeld, Woken, Superseded, Expired, Closed, Stopped };
     struct HoldResult { int waitSec = 0; End end = End::NotHeld; string superseded; };
     HoldResult hold(const string& appId, const Ticket& ticket, int seconds, function<bool()> closed,
-                    function<void()> onHeld = {});   // onHeld: once, when it is held; no lock taken
+                    function<bool()> onHeld = {});
+    // onHeld is called once when the poll is held, without the lock. True: the
+    // slot stays in use after hold() until the caller reports connectionEnded().
+    void connectionEnded(const string& appId);
     optional<Json> take(const string& appId, const Ticket& ticket, int64_t uptimeSec,
                         string* superseded = nullptr);
     void giveBack(const string& appId, const Ticket& ticket);
     void wake(const string& appId);
     void stopHolding();
 
+    static constexpr int kMaxSlotsPerApp = 2;  // one poll held and one connection closing
     static constexpr int kInputExpireSec = 5;
     static constexpr size_t kMaxInputs = 64;
     static constexpr int kOrphanKeepSec = 600;
@@ -712,8 +717,8 @@ struct AgentChannel {
             if (ticket || (!run.empty() && a.arrival > 0 && run != a.arrivalRun)) {
                 ++a.arrival;
                 a.arrivalRun = run;
-                if (a.held) {
-                    releaseSlot(a);
+                if (a.held) {   // its slot is free once its connection has ended
+                    a.held = false;
                     a.cv.notify_all();
                 }
             }
@@ -728,7 +733,7 @@ private:
     optional<chrono::steady_clock::time_point> limitWarnedAt_;   // once an hour at most
     using Answers = vector<pair<shared_ptr<promise<Json>>, Json>>;
     void releaseSlot(AppCtl& a) {
-        a.held = false;
+        --a.slots;
         --heldPolls;
     }
     Json collect(const string& appId, AppCtl& a, const string& run, int64_t uptimeSec,

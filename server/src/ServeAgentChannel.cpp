@@ -75,9 +75,11 @@ namespace serveimpl {
 // ticket is from the request's poll(): what happened since then counts.
 AgentChannel::HoldResult AgentChannel::hold(const string& appId, const Ticket& ticket,
                                            int seconds, function<bool()> closed,
-                                           function<void()> onHeld) {
+                                           function<bool()> onHeld) {
     unique_lock<mutex> lock(mutex_);
     if (stopping || maxHeld <= 0 || seconds <= 0) return {};
+    auto& a = apps.at(appId);
+    if (a.slots >= kMaxSlotsPerApp) return {};   // its earlier connections are still closing
     if (heldPolls >= maxHeld) {
         auto now = clock();
         bool warn = !limitWarnedAt_ || now - *limitWarnedAt_ >= chrono::hours(1);
@@ -88,10 +90,9 @@ AgentChannel::HoldResult AgentChannel::hold(const string& appId, const Ticket& t
             << ", the limit (--max-held-polls); further ones are answered at once";
         return {};
     }
-    auto& a = apps.at(appId);
     HoldResult result{min(seconds, control::kMaxWaitSec), End::Expired, ""};
     auto deadline = clock() + chrono::seconds(result.waitSec);
-    bool registered = false, peerClosed = false;
+    bool registered = false, peerClosed = false, slotKept = false;
     for (;;) {
         if (stopping) { result.end = End::Stopped; break; }
         if (a.arrival != ticket.arrival) {
@@ -105,11 +106,19 @@ AgentChannel::HoldResult AgentChannel::hold(const string& appId, const Ticket& t
         if (now >= deadline) break;
         if (!registered) {
             a.held = true;
+            ++a.slots;
             ++heldPolls;
             registered = true;
             if (onHeld) {
                 lock.unlock();
-                onHeld();
+                try {
+                    slotKept = onHeld();
+                } catch (...) {   // nobody will report the end
+                    lock.lock();
+                    if (a.arrival == ticket.arrival) a.held = false;
+                    releaseSlot(a);
+                    throw;
+                }
                 lock.lock();
                 continue;
             }
@@ -121,9 +130,16 @@ AgentChannel::HoldResult AgentChannel::hold(const string& appId, const Ticket& t
         peerClosed = closed && closed();
         lock.lock();
     }
-    if (registered && a.arrival == ticket.arrival && a.held) releaseSlot(a);
+    if (registered && a.arrival == ticket.arrival) a.held = false;
+    if (registered && !slotKept) releaseSlot(a);
     a.lastPoll = clock();
     return result;
+}
+
+// The connection of a poll that was held is done: its slot is free.
+void AgentChannel::connectionEnded(const string& appId) {
+    lock_guard<mutex> lock(mutex_);
+    releaseSlot(apps.at(appId));
 }
 
 // The commands for a poll that was held. nullopt: a later request of the app

@@ -991,6 +991,72 @@ def load(server):
                (max(samples), bound, final[0], baseline))
 
 
+def closing(server):
+    # All 32 slots in use. One app then sends a control request on a fresh
+    # connection every 30 ms and leaves each socket open after its reply, with
+    # 40 of the 48 ordinary workers busy: the closing connections count against
+    # --max-held-polls and leave the rest of the ordinary workers alone.
+    venues, polls = many_held(server, 31, 'closing')
+    x, record_venue = server.venue('closing-x'), server.venue('closing-records')
+    polls.append(x.held(x.start()))
+    busy, sent = [], []
+    stop = threading.Event()
+
+    def flood():
+        end = time.monotonic() + 5
+        while not stop.is_set() and not CANCEL.is_set() and time.monotonic() < end:
+            sock = socket.create_connection((HOST, server.port), timeout=5)
+            sent.append(sock)
+            body = json.dumps(x.body(25)).encode()
+            sock.sendall(('POST /api/v/%s/control HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\n'
+                          'Content-Type: application/json\r\nContent-Length: %d\r\n\r\n'
+                          % (x.app, HOST, x.token, len(body))).encode() + body)
+            stop.wait(0.03)
+    try:
+        for _ in range(40):
+            sock = socket.create_connection((HOST, server.port), timeout=2)
+            busy.append(sock)
+            sock.sendall(('GET /api/apps HTTP/1.1\r\nHost: %s\r\n' % HOST).encode())
+        flooder = Task(flood)
+        until(lambda: len(sent) >= 20, 3, 'control requests on fresh connections were not sent')
+        apps_latency, records_latency = [], []
+        end = time.monotonic() + 1.5
+        while time.monotonic() < end:
+            apps = server.request('/api/apps')
+            state = {a['id']: a for a in apps.ok()}
+            require(all(state.get(v.app, {}).get('control') == 'held' for v in venues),
+                    'another app lost its held poll')
+            apps_latency.append(apps.elapsed)
+            records_latency.append(record_venue.records().elapsed)
+        stop.set()
+        flooder.get(3)
+        x.poll().ok()   # releases whichever of them is still held
+        for label, values in (('GET /api/apps', apps_latency), ('records POST', records_latency)):
+            p99 = sorted(values)[math.ceil(0.99 * len(values)) - 1]
+            report('info', 'l. %s: n=%d, p99 %.2f ms' % (label, len(values), p99 * 1000))
+            require(p99 < 0.5, label + ' p99 reached 500 ms')
+        kinds = {'superseded': 0, 'not held': 0, 'other': 0}
+        for sock in sent:
+            sock.settimeout(PROMPT)
+            response = http.client.HTTPResponse(sock)
+            response.begin()
+            body = json.loads(response.read())
+            require(response.status == 200 and body.get('cmds') == [], 'unexpected reply on a fresh connection')
+            kind = 'superseded' if body.get('superseded') == 'run' else 'not held' if body.get('waitSec') == 0 else 'other'
+            kinds[kind] += 1
+        report('info', 'l. %d requests: %d held and superseded, %d answered at once' %
+               (len(sent), kinds['superseded'], kinds['not held']))
+        require(kinds['other'] == 0 and kinds['superseded'] > 0 and kinds['not held'] > 0,
+                'requests of one app were not split into held and answered at once')
+        report('PASS', 'l. closing connections count as held polls: 31 other polls stay held, ordinary requests p99 < 500 ms')
+    finally:
+        stop.set()
+        for sock in busy + sent:
+            sock.close()
+        for poll in polls:
+            poll.client.close()
+
+
 def run_section(label, fn):
     report('info', 'checking ' + label)
     try:
@@ -1027,6 +1093,7 @@ def main():
         ('c offline-after wait cap', lambda: short_cap(servers['short'])),
         ('j shutdown', lambda: shutdown(servers['stop'], int(count))),
         ('k concurrent traffic and threads', lambda: load(servers['load'])),
+        ('l connections closing after held polls', lambda: closing(servers['closing'])),
     ]
     jobs = [Task(lambda label=label, fn=fn: run_section(label, fn)) for label, fn in sections]
     for job in jobs:

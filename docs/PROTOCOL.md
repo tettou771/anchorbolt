@@ -581,8 +581,10 @@ be read, by the same rule as for any request).
 `waitSec: 0` in the reply of a request that asked for more says that it was not
 held: something was handed over, the request was `closing` or over 64 KiB
 (headers and body), or the server holds as many polls as it takes (`serve
---max-held-polls <n>`, default 256; 0 = none). The venue then goes on at the
-interval above.
+--max-held-polls <n>`, default 256; 0 = none). An answered poll counts until its
+connection is closed, so the venue closes it at once; an app whose last two held
+polls still count is not held either. The venue then goes on at the interval
+above.
 
 **The next request is the venue's to send.** Nothing is pushed outside a reply:
 after every reply to a held poll the venue sends its next control request, at

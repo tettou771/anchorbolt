@@ -12,6 +12,8 @@
 #   j. SIGTERM completes 50 held replies and exits within 3 s
 #   k. apps/records latency (10-50 rounds, 10 s) under 100 held polls and 30 unfinished login bodies;
 #      60 ordinary connections, thread bound and recovery after polls end
+#   l. one app's requests on fresh connections that stay open after the reply,
+#      with every slot in use (--threads 4 --max-held-polls 32)
 #
 #   scripts/dev/long-poll-smoke.sh [path to anchorbolt-server]
 #
@@ -20,7 +22,7 @@
 # never printed. Independent sections run concurrently, with an 89 s overall
 # budget including timeout escalation and child cleanup. SMOKE_HELD raises the shutdown count (50-2048).
 # SMOKE_{PORT,CAP_PORT,ZERO_PORT,SHORT_PORT,ROSTER_PORT,PEER_PORT,STOP_PORT,
-# LOAD_PORT,RELAY_PORT} and SMOKE_PORT_MIN/MAX follow lib/ports.sh.
+# LOAD_PORT,CLOSING_PORT,RELAY_PORT} and SMOKE_PORT_MIN/MAX follow lib/ports.sh.
 set +x
 set -u
 umask 077
@@ -42,7 +44,7 @@ print(int(s))
 PY
 ) || exit 2
 source "$HERE/lib/ports.sh"
-pick_port PORT CAP_PORT ZERO_PORT SHORT_PORT ROSTER_PORT PEER_PORT STOP_PORT LOAD_PORT RELAY_PORT
+pick_port PORT CAP_PORT ZERO_PORT SHORT_PORT ROSTER_PORT PEER_PORT STOP_PORT LOAD_PORT CLOSING_PORT RELAY_PORT
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-long-poll.XXXXXX") || exit 2
 T=$(cd "$T" && pwd -P) || exit 2
 export AB_CHILDREN=$T/children.pids
@@ -89,7 +91,8 @@ start_serve short "$SHORT_PORT" --offline-after 15 &&
 start_serve roster "$ROSTER_PORT" &&
 start_serve peer "$PEER_PORT" --max-held-polls 1 &&
 start_serve stop "$STOP_PORT" --max-held-polls "$HELD" &&
-start_serve load "$LOAD_PORT" --max-held-polls 100 --threads 2 || {
+start_serve load "$LOAD_PORT" --max-held-polls 100 --threads 2 &&
+start_serve closing "$CLOSING_PORT" --max-held-polls 32 --threads 4 || {
     result FAIL 'server setup'; exit 1;
 }
 log 'running held-poll sections concurrently (overall deadline 89 s)'

@@ -98,8 +98,8 @@ struct QueueTest {
                 actions[id] = 0;
                 lock.unlock();
                 if (action == 1) {
-                    HttpTaskQueue::takeCredit();
-                    HttpTaskQueue::takeCredit();
+                    HttpTaskQueue::takeCredit({});
+                    HttpTaskQueue::takeCredit({});
                 }
                 lock.lock();
                 completed[id] = action;
@@ -185,6 +185,14 @@ struct ChannelTest {
     }
     void held(const string& app = "a") {
         await([&] { return channel.contact(app) == Contact::Held; });
+    }
+    // For a hold without the connection check, which signals nothing.
+    void waitHeld(const string& app = "a") {
+        auto until = chrono::steady_clock::now() + chrono::seconds(5);
+        while (channel.contact(app) != Contact::Held) {
+            if (chrono::steady_clock::now() > until) throw runtime_error("poll not held within 5 s");
+            this_thread::yield();
+        }
     }
     void queued(const string& app = "a") {
         unique_lock<mutex> lock(channel.mutex_);
@@ -300,7 +308,7 @@ int cmdControlSelftest(const vector<string>& args) {
     });
     for (const string nextRun : {"r", "other"}) {
         test("superseded " + nextRun, [&](ChannelTest& f) {
-            f.channel.maxHeld = 1;
+            f.channel.maxHeld = 2;
             auto old = f.poll();
             mutex gateMutex;
             condition_variable gate;
@@ -309,7 +317,7 @@ int cmdControlSelftest(const vector<string>& args) {
                 { lock_guard<mutex> lock(gateMutex); release = true; gate.notify_all(); }
                 f.join();
             }};
-            // Keep the old worker outside the channel lock while the new one takes its slot.
+            // Keep the old worker outside the channel lock while the new one is held.
             auto first = f.hold(old, "a", 25, [&] {
                 unique_lock<mutex> lock(gateMutex);
                 entered = true;
@@ -325,10 +333,10 @@ int cmdControlSelftest(const vector<string>& args) {
                 }
             }
             auto newer = f.poll("a", nextRun);
-            expect(f.count() == 0, "new control request gives up old slot immediately");
+            expect(f.count() == 1, "the old poll's slot stays in use until it is done");
             auto second = f.hold(newer);
             f.held();
-            expect(f.count() == 1, "new request holds with maxHeld 1");
+            expect(f.count() == 2, "new request holds beside the ending one");
             {
                 lock_guard<mutex> lock(gateMutex);
                 release = true;
@@ -337,7 +345,7 @@ int cmdControlSelftest(const vector<string>& args) {
             auto end = f.get(first);
             expect(end.end == End::Superseded && end.waitSec == 25 &&
                    end.superseded == (nextRun == "r" ? "run" : "other"), "superseded run classification");
-            expect(f.count() == 1, "old worker cannot release new slot");
+            expect(f.count() == 1, "old worker frees only its own slot");
             f.channel.wake("a");
             expect(f.get(second).end == End::Woken, "new holder still wakes");
             auto stale = f.channel.hold("a", old, 3, {});
@@ -424,13 +432,53 @@ int cmdControlSelftest(const vector<string>& args) {
         auto held = f.start([&] { return f.channel.hold("a", a, 25, {}, [&] {
             lock_guard<mutex> lock(f.channel.mutex_);   // called without the channel lock
             ++calls;
+            return true;
         }); });
         auto until = chrono::steady_clock::now() + chrono::seconds(5);
         while (calls == 0 && chrono::steady_clock::now() < until) this_thread::yield();
         expect(calls == 1 && f.count() == 1, "called once the poll is held");
-        expect(f.channel.hold("b", b, 25, {}, [&] { ++calls; }).end == End::NotHeld && calls == 1, "not called when refused");
+        expect(f.channel.hold("b", b, 25, {}, [&] { ++calls; return true; }).end == End::NotHeld && calls == 1, "not called when refused");
         f.channel.wake("a");
         expect(f.get(held).end == End::Woken && calls == 1, "called once");
+        expect(f.count() == 1 && f.channel.contact("a") == Contact::Polling, "the slot stays in use while the connection closes");
+        expect(f.channel.hold("b", b, 25, {}).end == End::NotHeld, "a closing connection counts against the limit");
+        f.channel.connectionEnded("a");
+        expect(f.count() == 0, "the slot is free when the connection has ended");
+        bool thrown = false;
+        try { f.channel.hold("b", b, 25, {}, []() -> bool { throw runtime_error("no worker"); }); }
+        catch (const runtime_error&) { thrown = true; }
+        expect(thrown && f.count() == 0 && f.channel.contact("b") == Contact::Polling, "a failed callback leaves no slot in use");
+    });
+    test("slots per app", [&](ChannelTest& f) {
+        auto keep = [] { return true; };
+        vector<future<HoldResult>> holds;
+        auto start = [&](const Ticket& t) {
+            holds.push_back(f.start([&f, t, keep] { return f.channel.hold("a", t, 25, {}, keep); }));
+        };
+        start(f.poll());
+        f.waitHeld();
+        auto second = f.poll();
+        expect(f.get(holds[0]).end == End::Superseded, "first released");
+        start(second);
+        f.waitHeld();
+        expect(f.count() == 2, "one held beside one closing");
+        auto third = f.poll();
+        expect(f.get(holds[1]).end == End::Superseded, "second released by the third request");
+        auto refused = f.channel.hold("a", third, 25, {}, keep);
+        expect(refused.end == End::NotHeld && refused.waitSec == 0 && f.count() == 2,
+               "a third request is not held while two connections close");
+        auto other = f.poll("b");
+        auto b = f.hold(other, "b");
+        f.held("b");
+        f.channel.connectionEnded("a");
+        start(f.poll());
+        f.waitHeld();
+        expect(f.count() == 3, "held again once one has ended");
+        f.channel.wake("a");
+        f.channel.wake("b");
+        expect(f.get(holds[2]).end == End::Woken && f.get(b).end == End::Woken, "released");
+        f.channel.connectionEnded("a");
+        f.channel.connectionEnded("a");
     });
     test("limit and reuse", [&](ChannelTest& f) {
         f.channel.maxHeld = 1;
@@ -528,7 +576,7 @@ int cmdControlSelftest(const vector<string>& args) {
             f.queued();
             if (woken) expect(f.get(held).end == End::Woken, "old poll woken before live frame");
             auto cmds = f.channel.poll("a", "B", -1, "", {}, Json::array(), false);
-            expect(cmds.size() == 1 && f.count() == 0, "other run live frame takes command and frees slot");
+            expect(cmds.size() == 1 && f.channel.contact("a") == Contact::Polling, "other run live frame takes command and ends the hold");
             {
                 lock_guard<mutex> lock(gateMutex);
                 release = true;
@@ -610,7 +658,10 @@ int cmdControlSelftest(const vector<string>& args) {
             auto observeCount = [&] {
                 lock_guard<mutex> lock(f.channel.mutex_);
                 int count = 0;
-                for (const auto& [id, app] : f.channel.apps) if (app.held) ++count;
+                for (const auto& [id, app] : f.channel.apps) {
+                    count += app.slots;
+                    if (app.slots < (app.held ? 1 : 0) || app.slots > AgentChannel::kMaxSlotsPerApp) valid = false;
+                }
                 if (count != f.channel.heldPolls || count < 0 || count > f.channel.maxHeld) valid = false;
             };
             FinishThreads finish{[&] { done = true; f.join(); }};
@@ -673,7 +724,7 @@ int cmdControlSelftest(const vector<string>& args) {
             expect(!sent.empty() && sent == seen, "stress every command handed over at least once");
         });
     }
-    HttpTaskQueue::takeCredit();   // outside a job: nothing happens
+    expect(!HttpTaskQueue::takeCredit({}), "no credit outside a job");   // outside a job: nothing happens
     try {
         QueueTest q;
         expect(q.add(0) && q.add(1), "queue accepts base jobs");
@@ -717,6 +768,60 @@ int cmdControlSelftest(const vector<string>& args) {
     } catch (const exception& e) {
         expect(false, string("worker credit cleanup: ") + e.what());
     }
+    // The channel and the queue together: polls of a few apps supersede each
+    // other and their connections take a moment to close.
+    try {
+        AgentChannel channel;
+        channel.maxHeld = 4;
+        channel.heldCheck = chrono::milliseconds(1);
+        channel.epoch = "test";
+        struct SlotQueue : HttpTaskQueue {
+            using HttpTaskQueue::HttpTaskQueue;
+            size_t credits() const { return credits_; }
+        };
+        SlotQueue* queue = nullptr;
+        atomic<bool> valid{true};
+        atomic<int> ran{0}, held{0};
+        auto pool = make_unique<ObservedPool>(3, 4, [&] { if (queue && queue->credits() > 4) valid = false; });
+        SlotQueue q(3, 4, 4000, std::move(pool), [&] { channel.stopHolding(); });
+        queue = &q;
+        auto observe = [&] {
+            lock_guard<mutex> lock(channel.mutex_);
+            int count = 0;
+            for (const auto& [id, a] : channel.apps) {
+                count += a.slots;
+                if (a.slots > AgentChannel::kMaxSlotsPerApp) valid = false;
+            }
+            if (count != channel.heldPolls || count > channel.maxHeld) valid = false;
+        };
+        for (int n = 0; n < 400; ++n) {
+            bool accepted = q.enqueue([&, n] {
+                string app = to_string(n % 5);
+                Ticket ticket;
+                channel.poll(app, "r" + to_string(n % 7), -1, "", {}, Json::array(), false, &ticket);
+                auto end = channel.hold(app, ticket, 25, {}, [&, app] {
+                    return HttpTaskQueue::takeCredit([&, app] { channel.connectionEnded(app); });
+                });
+                if (end.end != End::NotHeld) ++held;
+                observe();
+                this_thread::sleep_for(chrono::microseconds(200));   // the connection closes
+                observe();
+                ++ran;
+            });
+            if (!accepted) valid = false;
+        }
+        auto until = chrono::steady_clock::now() + chrono::seconds(20);
+        // Holders left at the end have no successor.
+        while (ran < 400 && chrono::steady_clock::now() < until) {
+            for (int i = 0; i < 5; ++i) channel.wake(to_string(i));
+            this_thread::sleep_for(chrono::milliseconds(1));
+        }
+        q.shutdown();
+        expect(ran == 400 && valid && held > 0, "credits and slots stay within the limit while connections close");
+        expect(channel.heldPolls == 0 && q.credits() == 0, "no slot or credit left");
+    } catch (const exception& e) {
+        expect(false, string("slots and credits: ") + e.what());
+    }
     try {
         QueueTest q(3, 2, 2000);
         atomic<int> ran{0};
@@ -730,7 +835,7 @@ int cmdControlSelftest(const vector<string>& args) {
             producers.emplace_back([&, i] {
                 for (int n = 0; n < 200; ++n) {
                     if (!q.queue->enqueue([&, n, i] {
-                        if ((n + i) % 3) HttpTaskQueue::takeCredit();
+                        if ((n + i) % 3) HttpTaskQueue::takeCredit({});
                         this_thread::yield();
                         {
                             lock_guard<mutex> lock(q.mutex_);

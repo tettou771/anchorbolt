@@ -58,14 +58,17 @@ public:
         if (!stopping_) warn();
     }
     // The running job holds a poll now: it does not count against the base
-    // workers any more, until it ends with its connection.
-    static void takeCredit() {
-        if (!current_ || current_->credit) return;
+    // workers any more, until it ends with its connection; onEnd is called
+    // then. False (and onEnd not kept) outside a job or when it has one already.
+    static bool takeCredit(function<void()> onEnd) {
+        if (!current_ || current_->credit) return false;
         auto& q = current_->queue;
         lock_guard<mutex> lock(q.mutex_);
         current_->credit = true;
         ++q.credits_;
         q.drain();
+        current_->onEnd = std::move(onEnd);
+        return true;
     }
 
 protected:
@@ -75,13 +78,17 @@ private:
     struct Job {
         HttpTaskQueue& queue;
         bool credit = false;
+        function<void()> onEnd;
         explicit Job(HttpTaskQueue& q) : queue(q) { current_ = this; }
         ~Job() {
             current_ = nullptr;
-            lock_guard<mutex> lock(queue.mutex_);
-            if (credit) --queue.credits_;
-            --queue.running_;
-            queue.drain();
+            {
+                lock_guard<mutex> lock(queue.mutex_);
+                if (credit) --queue.credits_;
+                --queue.running_;
+                queue.drain();
+            }
+            if (onEnd) onEnd();   // after the credit: never more credits than slots
         }
     };
     inline static thread_local Job* current_ = nullptr;

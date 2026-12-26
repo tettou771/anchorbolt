@@ -552,8 +552,9 @@ request とも同じく届いた時に片付けます。その時点で venue �
 
 待ちを頼んだ request への `waitSec: 0` は、待たせなかったという意味です：渡す物が
 あった、`closing` だった、request（header と body）が 64 KiB を超えていた、または server が持てる本数
-（`serve --max-held-polls <n>`、既定 256、0 = 持たない）に達していた。venue は上の
-間隔で続けます。
+（`serve --max-held-polls <n>`、既定 256、0 = 持たない）に達していた。返事を済ませた
+poll も接続が閉じるまで数えるので、venue はすぐに閉じます。前の2本がまだ数えられて
+いる app も待たせません。venue は上の間隔で続けます。
 
 **次の request を送るのは venue です。** 返事の外から届く物はありません。待たせた
 poll の返事を受けたら、venue は次の control request を送ります。`superseded: "other"`

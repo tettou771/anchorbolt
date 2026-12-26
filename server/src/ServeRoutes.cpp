@@ -2950,7 +2950,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         AgentChannel::HoldResult held;
         if (asked > 0 && !handsOver(reply) && !closing && smallHeldRequest(req)) {
             held = g_agents.hold(id, ticket, asked, [&req] { return req.is_connection_closed(); },
-                                 [] { HttpTaskQueue::takeCredit(); });
+                                 [id] { return HttpTaskQueue::takeCredit([id] { g_agents.connectionEnded(id); }); });
             // The token may have been revoked or replaced during the wait.
             if (venueRefused(req, res, id, "application/json")) return;
             Json cmds = Json::array();
