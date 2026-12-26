@@ -419,12 +419,12 @@ int cmdSendMessage(const vector<string>& narrowArgs) try {
     if (inboxStatus)
         return failure(1, "cannot inspect inbox " + msginbox::pathText(inbox) + ": " + ec.message());
     Json marker;
-    if (ifstream in(inbox / ".supervisor"); in) marker = Json::parse(in, nullptr, false);
+    if (ifstream in(inbox / ".supervisor"); in) marker = jsafe::parse(in);
     bool fresh = supervisorFresh(jsafe::num(marker, "at"), unixMs());
     string app;
     if (fresh) {
         Json id;
-        if (ifstream in(identity); in) id = Json::parse(in, nullptr, false);
+        if (ifstream in(identity); in) id = jsafe::parse(in);
         app = jsafe::str(id, "id");
         if (app.empty()) app = msginbox::pathText(runPath.filename());
         if (!jsafe::boolean(marker, "server", true))
@@ -610,7 +610,7 @@ int cmdMessageSelftest(const vector<string>&) {
         bool written = made && fileutil::writeAtomic(inbox / name, sent.dump() + "\n");
         expect("atomic inbox write", written);
         Json read;
-        if (ifstream in(inbox / name); in) read = Json::parse(in, nullptr, false);
+        if (ifstream in(inbox / name); in) read = jsafe::parse(in);
         expect("inbox JSON round trip", written && read == sent);
         string raw, why;
         expect("bounded message read", msginbox::read(inbox / name, raw, why) && raw == sent.dump() + "\n");

@@ -134,7 +134,7 @@ void loadAppRegistry(const fs::path& dataDir, int offlineAfterSec) {
     ifstream in(appsRegistryPath(dataDir));
     if (!in) return;
     Json reg;
-    try { reg = Json::parse(in); } catch (...) { return; }
+    try { reg = jsafe::parseOrThrow(in, jsafe::kMaxStoredNesting); } catch (...) { return; }
     if (!reg.is_object()) return;
     auto nowSteady = chrono::steady_clock::now();
     int64_t nowUnix = (int64_t)time(nullptr);

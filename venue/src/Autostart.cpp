@@ -15,6 +15,7 @@
 // pairing code), and two supervisors for one app must not run side by side.
 // =============================================================================
 
+#include "common/JsonSafe.h"
 #include "Autostart.h"
 #include "Start.h"
 #include "SysUtil.h"
@@ -258,7 +259,7 @@ void removeUnit(const Target& t) {
 void printIdentityNote(const fs::path& runPath, const Target& t) {
     fs::path idFile = startIdentityFile(runPath);
     ifstream in(idFile);
-    Json j = Json::parse(in, nullptr, false);
+    Json j = jsafe::parse(in);
     string server = j.is_object() ? j.value("server", "") : "";
     string cd = "  cd " + quoteArg(t.workDir.string()) + " && anchorbolt start";
     if (!server.empty()) {

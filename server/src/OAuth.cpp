@@ -239,7 +239,7 @@ bool loadRegistry(const string& dataDir, Json& out) {
         in.open(path);
     }
 #endif
-    Json j = in ? Json::parse(in, nullptr, false) : Json();
+    Json j = in ? jsafe::parse(in) : Json();
     auto isMap = [&](const char* key) {
         auto it = j.find(key);
         if (it == j.end() || !it->is_object()) return false;
@@ -888,7 +888,7 @@ void handleRegister(const httplib::Request& req, httplib::Response& res, const h
     }
     string raw;
     if (!readBody(reader, res, raw)) return;
-    Json body = Json::parse(raw, nullptr, false);
+    Json body = jsafe::parse(raw);
     if (!body.is_object()) { replyError(res, 400, "invalid_client_metadata", "invalid JSON"); return; }
     if (body.contains("client_name") && !body["client_name"].is_string()) {
         replyError(res, 400, "invalid_client_metadata", "client_name must be a string");
@@ -971,7 +971,7 @@ void handleConsent(const httplib::Request& req, httplib::Response& res, const ht
     if (oauth::consentRefused(req, res, &op)) return;
     string raw;
     if (!readBody(reader, res, raw)) return;
-    Json body = Json::parse(raw, nullptr, false);
+    Json body = jsafe::parse(raw);
     if (!body.is_object()) { replyError(res, 400, "invalid_request", "invalid JSON"); return; }
     Params p;
     for (auto& [k, v] : body.items()) if (v.is_string()) p[k] = v.get<string>();
@@ -1689,7 +1689,7 @@ void mount(httpauth::RouteRecorder& routes, const Options& opt) {
         if (revokeClientRefused(req, res, &op)) return;
         string raw;
         if (!readBody(reader, res, raw)) return;
-        string id = jsafe::str(Json::parse(raw, nullptr, false), "id");
+        string id = jsafe::str(jsafe::parse(raw), "id");
         switch (revokeGrant(g_opt.dataDir, id, op->name, op->role == "admin" ? nullptr : &*op)) {
         case Stored::Ok: break;
         case Stored::NotFound:

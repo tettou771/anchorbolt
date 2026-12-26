@@ -3,6 +3,7 @@
 #include "Sha.h"
 #include "Token.h"
 #include "common/E2E.h"
+#include "common/JsonSafe.h"
 
 #include <impl/httplib.h>
 #include <algorithm>
@@ -872,7 +873,7 @@ int cmdSelftest(const vector<string>& args) {
         origin.authTime.reset();
         string withoutTime = token::mintSession(dataDir, "alice", &origin);
         Json sessions;
-        { ifstream file(temp.path / "sessions.json"); file >> sessions; }
+        { ifstream file(temp.path / "sessions.json"); sessions = jsafe::parseOrThrow(file); }
         const auto& entry = sessions.at(sha::sha256Hex(withTime));
         check("OIDC session metadata stored", entry.at("via") == "oidc" && entry.at("iss") == config.issuer &&
               entry.at("sub") == "user-2" && entry.at("authTime") == now);

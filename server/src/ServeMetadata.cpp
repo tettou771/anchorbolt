@@ -128,7 +128,7 @@ fs::path tenantPath(const fs::path& dataDir) { return dataDir / "config" / "tena
 
 Json loadTenant(const fs::path& dataDir) {
     ifstream in(tenantPath(dataDir));
-    Json j = Json::parse(in, nullptr, false);
+    Json j = jsafe::parse(in);
     if (!j.is_object()) j = Json::object();
     Json out = Json::object();
     out["description"] = jsafe::str(j, "description");

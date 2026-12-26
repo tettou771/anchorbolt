@@ -305,7 +305,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
             string line;
             while (getline(in, line)) {
                 Json j;
-                try { j = Json::parse(line); } catch (...) { continue; }
+                try { j = jsafe::parseOrThrow(line, jsafe::kMaxStoredNesting); } catch (...) { continue; }
                 string text = j.value("text", "");
                 if (!query.empty()) {
                     string lower = text;
@@ -334,7 +334,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
             string line;
             while (getline(in, line)) {
                 Json j;
-                try { j = Json::parse(line); } catch (...) { continue; }
+                try { j = jsafe::parseOrThrow(line, jsafe::kMaxStoredNesting); } catch (...) { continue; }
                 string origin = jsafe::str(j, "origin");
                 string tag = jsafe::str(j, "event", "alert");
                 if (!origin.empty()) tag += ", " + (origin == "cli" ? "send-message" : origin);
@@ -359,7 +359,7 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         istringstream in(lz4file::readDay(files[0]));
         string line;
         while (getline(in, line)) {
-            try { all.push_back(Json::parse(line)); } catch (...) {}
+            try { all.push_back(jsafe::parseOrThrow(line, jsafe::kMaxStoredNesting)); } catch (...) {}
         }
         if (all.empty()) return mcpText("no heartbeats recorded");
         Json out = Json::array();

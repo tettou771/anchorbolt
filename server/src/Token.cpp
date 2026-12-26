@@ -109,7 +109,7 @@ Reg loadRegistryEx(const fs::path& path, Json& out) {
             logError("anchorbolt") << "cannot read " << path.string() << LogThrottle::countNote(count);
         return Reg::Bad;
     }
-    Json j = Json::parse(data, nullptr, false);
+    Json j = jsafe::parse(data);
     if (!j.is_object()) {
         if (auto count = registryLogThrottle().record(path.string()))
             logError("anchorbolt") << path.string() << " is not a valid JSON object" << LogThrottle::countNote(count);

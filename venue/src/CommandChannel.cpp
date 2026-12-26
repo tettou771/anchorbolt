@@ -1,4 +1,5 @@
 // anchorbolt start: the venue's end of the command channel.
+#include "common/JsonSafe.h"
 #include "CommandChannel.h"
 #include "AppMcp.h"
 #include "LivePolicy.h"
@@ -183,7 +184,7 @@ struct CommandChannel::Core {
             auto sentAt = chrono::steady_clock::now();
             const string data = dumpSafe(body);
             auto res = cli.request("POST", path, data, "application/json");
-            Json j = Json::parse(res.body, nullptr, false);
+            Json j = jsafe::parse(res.body, jsafe::kMaxAppNesting);
             lock.lock();
             int st = res.statusCode;
             bool ok = st == 200 && j.is_object() && j.contains("proto") &&
@@ -1076,7 +1077,7 @@ struct CommandChannel::Core {
             auto sentAt = chrono::steady_clock::now();
             auto res = cli.request("POST", path, body, frames::kContentType);
             double ms = chrono::duration<double, milli>(chrono::steady_clock::now() - sentAt).count();
-            Json j = Json::parse(res.body, nullptr, false);
+            Json j = jsafe::parse(res.body, jsafe::kMaxAppNesting);
             lock.lock();
             --uploading;
             bool ok = res.statusCode == 200 && j.is_object() && j.contains("proto") &&

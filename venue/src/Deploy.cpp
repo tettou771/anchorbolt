@@ -3,6 +3,7 @@
 // where anchorbolt keeps its files there.
 // =============================================================================
 
+#include "common/JsonSafe.h"
 #include "Deploy.h"
 #include "common/DataDir.h"
 #include "SysUtil.h"
@@ -549,7 +550,7 @@ int cmdWhere(const vector<string>& args) {
         fs::path f = d / "anchorbolt.token.json";
         cout << "  " << f.string() << "\n";
         ifstream in(f);
-        Json j = Json::parse(in, nullptr, false);
+        Json j = jsafe::parse(in);
         if (j.is_object()) {
             string id = j.value("id", ""), server = j.value("server", ""), path = j.value("path", "");
             if (!id.empty())     cout << "      app id:  " << id << "\n";

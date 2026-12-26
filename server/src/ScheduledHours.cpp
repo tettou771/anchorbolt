@@ -1,3 +1,4 @@
+#include "common/JsonSafe.h"
 #include "ScheduledHours.h"
 
 #include <cstdio>
@@ -65,9 +66,9 @@ string formatTime(int minutes) {
     return buf;
 }
 
-// A value as the reason quotes it: the string itself, else its JSON.
+// A value as the reason quotes it.
 string quoted(const Json& v) {
-    return v.is_string() ? "\"" + v.get<string>() + "\"" : v.dump();
+    return v.is_string() ? "\"" + v.get<string>() + "\"" : jsafe::shown(v);
 }
 
 #if AB_HAVE_TZDB

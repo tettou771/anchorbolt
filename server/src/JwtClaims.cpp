@@ -28,7 +28,7 @@ ObjectResult parseObject(string_view text, size_t cap, Json& out, bool allObject
         }
         return true;
     };
-    out = Json::parse(text.begin(), text.end(), callback, false);
+    out = jsafe::parse(text, jsafe::kMaxNesting, callback);
     if (out.is_discarded() || !out.is_object()) return ObjectResult::BadObject;
     return duplicate ? ObjectResult::Duplicate : ObjectResult::Ok;
 }
