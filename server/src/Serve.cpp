@@ -92,12 +92,12 @@ namespace fs = std::filesystem;
 
 namespace serveimpl {
 proto::Range g_protoRange = proto::processRange();
-int listenBacklog(int threads, size_t queued) {
-    size_t workers = (size_t)threads * kThreadGrowth + kMaxLiveStreams;
+int listenBacklog(int threads, size_t queued, int held) {
+    size_t workers = baseWorkerCount(threads);
     size_t queue = queued ? queued : kQueuedPerWorker * workers;
     // Connections wait in the kernel until accepted; fit what the pool can
     // take in one burst. Pending connections use none of serve's descriptors.
-    return (int)max<size_t>(128, workers + queue);
+    return (int)max<size_t>(128, workers + held + queue);
 }
 
 string listenBacklogText(int requested, optional<int> cap, const string& name) {
@@ -124,53 +124,64 @@ static string configuredBacklogText(int requested) {
     return listenBacklogText(requested, cap, name);
 }
 
-FileLimitPlan fileLimitPlan(int threads, uint64_t soft, uint64_t hard) {
-    size_t workers = (size_t)threads * kThreadGrowth + kMaxLiveStreams;
+// At least two requests of a venue whose polls are held arrive within
+// --offline-after, with 5 s to spare.
+int maxControlWaitSec(int offlineAfterSec) {
+    if (offlineAfterSec <= 5) return 0;
+    return min(control::kMaxWaitSec, (offlineAfterSec - 5) / 2);
+}
+int g_maxWaitSec = control::kMaxWaitSec;
+
+FileLimitPlan fileLimitPlan(int threads, int held, uint64_t soft, uint64_t hard) {
+    size_t workers = baseWorkerCount(threads);
     size_t queued = kQueuedPerWorker * workers;
-    uint64_t need = workers + queued + kFileMargin;
+    uint64_t base = workers + queued + kFileMargin;
+    uint64_t need = base + held;
     uint64_t ceiling = hard;
 #ifdef __APPLE__
     // macOS rejects a soft limit above OPEN_MAX, even with an unlimited hard limit.
     ceiling = min(ceiling, (uint64_t)OPEN_MAX);
 #endif
     uint64_t next = max(soft, min(need, ceiling));
-    size_t available = next > workers + kFileMargin
-                     ? (size_t)min<uint64_t>(queued, next - workers - kFileMargin) : 0;
+    int keepHeld = next > base ? (int)min<uint64_t>(held, next - base) : 0;
+    size_t available = next > workers + kFileMargin + keepHeld
+                     ? (size_t)min<uint64_t>(queued, next - workers - kFileMargin - keepHeld) : 0;
     size_t used = max(kMinQueued, available);
-    return {next, used, used < queued, next < workers + used + kFileMargin};
+    return {next, used, keepHeld, used < queued, next < workers + used + kFileMargin + keepHeld};
 }
 
-static size_t configureFileLimit(int threads) {
+static FileLimitPlan configureFileLimit(int threads, int held) {
 #ifdef _WIN32
     // Windows sockets do not count against the CRT descriptor limit.
     (void)threads;
-    return 0;
+    return {0, 0, held, false, false};
 #else
     rlimit limit{};
     if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
         logWarning("anchorbolt") << "cannot read RLIMIT_NOFILE: " << strerror(errno)
             << "; using the default HTTP queue; raise with ulimit -n / systemd LimitNOFILE=";
-        return 0;
+        return {0, 0, held, false, false};
     }
     auto value = [](rlim_t n) { return n == RLIM_INFINITY ? UINT64_MAX : (uint64_t)n; };
     uint64_t old = value(limit.rlim_cur);
-    auto plan = fileLimitPlan(threads, old, value(limit.rlim_max));
+    auto plan = fileLimitPlan(threads, held, old, value(limit.rlim_max));
     string failure;
     if (plan.soft > old) {
         limit.rlim_cur = (rlim_t)plan.soft;
         if (setrlimit(RLIMIT_NOFILE, &limit) != 0) {
             failure = string("; setrlimit failed: ") + strerror(errno);
-            plan = fileLimitPlan(threads, old, old);
+            plan = fileLimitPlan(threads, held, old, old);
         }
     }
     auto shown = [](uint64_t n) { return n == UINT64_MAX ? string("unlimited") : to_string(n); };
     string message = "RLIMIT_NOFILE soft " + shown(old) + " -> " + shown(plan.soft) +
         ", HTTP queue " + to_string(plan.queued) + (plan.shrunk ? " (shrunk)" : "") +
+        ", held control polls " + to_string(plan.held) + (plan.held < held ? " (shrunk)" : "") +
         (plan.insufficient ? "; workers, minimum queue and file margin do not fit" : "") + failure +
         "; raise with ulimit -n / systemd LimitNOFILE=";
-    if (plan.shrunk || plan.insufficient || !failure.empty()) logWarning("anchorbolt") << message;
+    if (plan.shrunk || plan.held < held || plan.insufficient || !failure.empty()) logWarning("anchorbolt") << message;
     else if (plan.soft > old) logNotice("anchorbolt") << message;  // quiet when nothing changed
-    return plan.queued;
+    return plan;
 #endif
 }
 
@@ -364,6 +375,18 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
                 return false;
             }
             opt.threads = n;
+        }
+        else if (a == "--max-held-polls") {
+            auto v = next("--max-held-polls"); if (!v) return false;
+            int n = -1;
+            size_t used = 0;
+            try { n = stoi(*v, &used); } catch (...) {}
+            if (used != v->size() || n < 0 || n > kMaxHeldPollsLimit) {
+                cerr << "anchorbolt-server serve: --max-held-polls needs a number from 0 to " << kMaxHeldPollsLimit
+                     << ", got '" << *v << "'" << endl;
+                return false;
+            }
+            opt.maxHeldPolls = n;
         }
         else if (a == kAllowCommandsFlag)    { auto v = next(kAllowCommandsFlag); if (!v) return false; opt.allowCommands = *v; }
         else if (a == "--live-max-width") {
@@ -596,8 +619,17 @@ int cmdServe(const vector<string>& args) {
     httpauth::RouteRecorder routes(svr);
     shared_ptr<oidc::Client> oidcClient;
     if (opt.oidcEnabled) oidcClient = make_shared<oidc::Client>(opt.oidcConfig);
-    opt.httpQueueSize = configureFileLimit(opt.threads);
-    int backlog = listenBacklog(opt.threads, opt.httpQueueSize);
+    auto filePlan = configureFileLimit(opt.threads, opt.maxHeldPolls);
+    opt.httpQueueSize = filePlan.queued;
+    opt.maxHeldPolls = filePlan.held;
+    g_agents.maxHeld = opt.maxHeldPolls;
+    g_maxWaitSec = maxControlWaitSec(opt.offlineAfterSec);
+    if (opt.maxHeldPolls > 0 && g_maxWaitSec < control::kMaxWaitSec) {
+        logNotice("anchorbolt") << "control polls are "
+            << (g_maxWaitSec ? "held at most " + to_string(g_maxWaitSec) + " s" : "not held")
+            << " (--offline-after " << opt.offlineAfterSec << ")";
+    }
+    int backlog = listenBacklog(opt.threads, opt.httpQueueSize, opt.maxHeldPolls);
     mountRoutes(svr, routes, opt, dataDir, oidcClient);
     auto problems = httpauth::routeProblems(routes.seen());
     if (!problems.empty()) {
@@ -648,6 +680,7 @@ int cmdServe(const vector<string>& args) {
     // svr.listen() blocks; a watcher thread turns the signal flag into stop().
     thread stopWatcher([&svr]() {
         while (!g_stop) this_thread::sleep_for(chrono::milliseconds(100));
+        g_agents.stopHolding();
         svr.stop();
     });
 
@@ -860,7 +893,9 @@ int cmdServe(const vector<string>& args) {
     logNotice("anchorbolt") << "fleet server on http://"
                             << (opt.bindAddr.empty() ? "localhost" : opt.bindAddr) << ":" << opt.port
                             << " (data " << dataDir.string() << ", " << opt.threads
-                            << " HTTP worker threads, " << configuredBacklogText(backlog)
+                            << " HTTP worker threads"
+                            << (opt.maxHeldPolls > 0 ? ", up to " + to_string(opt.maxHeldPolls) + " held control polls" : "")
+                            << ", " << configuredBacklogText(backlog)
                             << (opt.requireAuth ? ", auth required" : "") << ")";
     if (proto::processRange().min < opt.protoRange.min)
         logNotice("anchorbolt") << "venues older than protocol " << proto::to_string(opt.protoRange.min)

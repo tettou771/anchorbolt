@@ -12,6 +12,10 @@
 // whether to stream, how soon to poll, and what else the server wants (e.g.
 // want.remoteDesktop). The venue acknowledges commands in its next request
 // and posts results on the control endpoint.
+// A control request can ask for waitSec seconds when there is nothing to
+// hand over. Its reply includes the granted waitSec (0 if not held). A held
+// poll displaced by a later control request also gets superseded: "run"
+// for the same run, "other" for another run. Live replies are unchanged.
 //
 // Command ids are "<serve epoch>-<n>": unique across serve restarts, so the
 // venue can drop a repeat by id alone. Every request names the `start` run
@@ -38,6 +42,8 @@ constexpr int kIdlePollMs = 3000;   // venue: control poll when nothing is going
 constexpr int kFastPollMs = 500;    // venue: after a command, while live, when serve asks
 constexpr int kFastForSec = 30;     // venue: fast poll lasts this long after a command
 constexpr int kReachableSec = 10;   // serve: a venue polled within this is reachable
+constexpr int kMaxWaitSec = 25;  // serve: the longest a control poll is held
+constexpr int kHeldCheckMs = 1000; // serve: a held poll looks at its connection this often
 constexpr int kMaxCmdsPerReply = 32;
 
 }  // namespace control

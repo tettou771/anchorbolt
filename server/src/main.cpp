@@ -140,6 +140,10 @@ static void printHelp(bool verbose) {
         "                     that size (smaller if the open-file limit requires it);\n"
         "                     past it they are closed without a reply. POSIX raises the\n"
         "                     soft file limit when possible; see ulimit -n / LimitNOFILE=.\n"
+        "  --max-held-polls <n>  control polls held open at once (0-2048, default 256).\n"
+        "                     One HTTP worker each on top of the pool above; further\n"
+        "                     venues are answered at once and poll every 3 s.\n"
+        "                     0 = hold none.\n"
         "  --live-max-width <px>  widest live view frame, 320-3840 (default 1920).\n"
         "                     Below it each venue steps width and JPEG quality down\n"
         "                     and up by its upload speed, and each browser by its\n"
@@ -254,7 +258,8 @@ int main(int argc, char* argv[]) {
         // Not in the help: HTTPS policy and OpenID Connect claim/flow checks.
         if (cmd == "fetch-selftest") return httpsfetch::cmdSelftest(rest);
         if (cmd == "oidc-selftest") return oidc::cmdSelftest(rest);
-        // Not in the help: tolerant venue command result readers.
+        // Not in the help: held control polls and tolerant command result readers.
+        if (cmd == "control-selftest") return cmdControlSelftest(rest);
         if (cmd == "relay-selftest") return cmdRelaySelftest(rest);
         // Not in the help: exact cookies, cookie attributes and HTTP route tags.
         if (cmd == "auth-selftest") return httpauth::cmdSelftest(rest);

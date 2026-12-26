@@ -165,6 +165,8 @@ jobs:
           "$server" oidc-selftest
           # The server's tolerant venue command result readers.
           "$server" relay-selftest
+          # Held control polls: wake, supersession, limit and stop.
+          "$server" control-selftest
           # Login cookies, HTTP route tags, and operator/OAuth identifier repair.
           "$server" auth-selftest
           # Token registry locking and single-use codes.
@@ -358,6 +360,7 @@ jobs:
           - keepalive
           - live-modes
           - log-resend
+          - long-poll
           - mcp-token
           - no-disk
           - oauth
@@ -436,7 +439,7 @@ jobs:
           server="$PWD/server/bin/anchorbolt-server"
           s=scripts/dev/${{ matrix.smoke }}-smoke.sh
           case ${{ matrix.smoke }} in
-            auth|dashboard|oauth|oidc|request-limits) args=("$server") ;;
+            auth|dashboard|long-poll|oauth|oidc|request-limits) args=("$server") ;;
             real-app)
               export PROBEAPP="$PWD/scripts/dev/apps/probeapp/bin/probeapp"
               export MULTIWINAPP="$PWD/scripts/dev/apps/multiwinapp/bin/multiwinapp"

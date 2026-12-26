@@ -739,38 +739,49 @@ int cmdSelftest(const vector<string>& args) {
     }
     {
         using namespace serveimpl;
-        const uint64_t workers = 2 * kThreadGrowth + kMaxLiveStreams;
+        const uint64_t workers = baseWorkerCount(2);
         const size_t queued = kQueuedPerWorker * workers;
-        const uint64_t need = workers + queued + kFileMargin;
-        auto enough = fileLimitPlan(2, need, need);
+        const int held = 32;
+        const uint64_t base = workers + queued + kFileMargin;
+        const uint64_t need = base + held;
+        auto enough = fileLimitPlan(2, held, need, need);
         check("file limit enough already", enough.soft == need && enough.queued == queued &&
-              !enough.shrunk && !enough.insufficient);
-        auto raised = fileLimitPlan(2, 64, need);
+              enough.held == held && !enough.shrunk && !enough.insufficient);
+        auto raised = fileLimitPlan(2, held, 64, need);
         check("file limit raise fixes it", raised.soft == need && raised.queued == queued &&
-              !raised.shrunk && !raised.insufficient);
-        auto shrunk = fileLimitPlan(2, 64, need - 20);
-        check("file limit hard cap shrinks queue", shrunk.soft == need - 20 &&
-              shrunk.queued == queued - 20 && shrunk.shrunk && !shrunk.insufficient);
-        auto floor = fileLimitPlan(2, 16, 32);
-        check("file limit workers do not fit: floor and warning", floor.soft == 32 &&
+              raised.held == held && !raised.shrunk && !raised.insufficient);
+        auto heldShrunk = fileLimitPlan(2, held, 64, need - 20);
+        check("file limit shrinks held alone", heldShrunk.soft == need - 20 && heldShrunk.queued == queued &&
+              heldShrunk.held == held - 20 && !heldShrunk.shrunk && !heldShrunk.insufficient);
+        auto shrunk = fileLimitPlan(2, held, 64, base - 20);
+        check("file limit held zero then queue shrinks", shrunk.soft == base - 20 &&
+              shrunk.held == 0 && shrunk.queued == queued - 20 && shrunk.shrunk && !shrunk.insufficient);
+        auto floor = fileLimitPlan(2, held, 16, 32);
+        check("file limit workers do not fit: floor and warning", floor.soft == 32 && floor.held == 0 &&
               floor.queued == kMinQueued && floor.shrunk && floor.insufficient);
-        auto unlimited = fileLimitPlan(2, UINT64_MAX, UINT64_MAX);
+        auto unlimited = fileLimitPlan(2, held, UINT64_MAX, UINT64_MAX);
         check("file limit RLIM_INFINITY", unlimited.soft == UINT64_MAX && unlimited.queued == queued &&
-              !unlimited.shrunk && !unlimited.insufficient);
-        auto unlimitedHard = fileLimitPlan(2, 64, UINT64_MAX);
+              unlimited.held == held && !unlimited.shrunk && !unlimited.insufficient);
+        auto unlimitedHard = fileLimitPlan(2, held, 64, UINT64_MAX);
         check("file limit unlimited hard raises only to need", unlimitedHard.soft == need &&
-              unlimitedHard.queued == queued && !unlimitedHard.shrunk && !unlimitedHard.insufficient);
-        auto failedRaise = fileLimitPlan(2, need - 20, need - 20);
-        check("file limit failed raise uses actual soft", failedRaise.soft == need - 20 &&
-              failedRaise.queued == queued - 20 && failedRaise.shrunk && !failedRaise.insufficient);
-        cout << "File limits: 7 arithmetic cases (auth-selftest)" << endl;
+              unlimitedHard.held == held && unlimitedHard.queued == queued &&
+              !unlimitedHard.shrunk && !unlimitedHard.insufficient);
+        auto failedRaise = fileLimitPlan(2, held, base - 20, base - 20);
+        check("file limit failed raise uses actual soft", failedRaise.soft == base - 20 &&
+              failedRaise.held == 0 && failedRaise.queued == queued - 20 &&
+              failedRaise.shrunk && !failedRaise.insufficient);
+        auto noHeld = fileLimitPlan(2, 0, base, base);
+        check("file limit holding disabled", noHeld.held == 0 && noHeld.queued == queued &&
+              noHeld.soft == base && !noHeld.shrunk && !noHeld.insufficient);
+        cout << "File limits: 9 arithmetic cases (auth-selftest)" << endl;
     }
     {
         using namespace serveimpl;
-        struct BacklogCase { int threads; size_t queued; int expected; };
-        for (const auto& c : vector<BacklogCase>{{1, 0, 128}, {2, 0, 128}, {8, 0, 192},
-                                               {256, 0, 3168}, {8, 80, 144}, {8, 16, 128}}) {
-            check("listen backlog pool and queue", listenBacklog(c.threads, c.queued) == c.expected);
+        struct BacklogCase { int threads; size_t queued; int held, expected; };
+        for (const auto& c : vector<BacklogCase>{{1, 0, 0, 128}, {2, 0, 0, 128}, {8, 0, 0, 192}, {256, 0, 0, 3168},
+                                               {8, 80, 0, 144}, {8, 16, 0, 128}, {8, 0, 256, 448}, {4, 0, 32, 176},
+                                               {1, 16, 8, 128}}) {
+            check("listen backlog pool, held polls and queue", listenBacklog(c.threads, c.queued, c.held) == c.expected);
         }
         struct TextCase { optional<int> cap; const char* name; const char* expected; };
         for (const auto& c : vector<TextCase>{
@@ -781,7 +792,7 @@ int cmdSelftest(const vector<string>& args) {
                 {128, "kern.ipc.somaxconn", "listen backlog 192 (kern.ipc.somaxconn allows 128)"}}) {
             check("listen backlog cap text", listenBacklogText(192, c.cap, c.name) == c.expected);
         }
-        cout << "Listen backlog: 6 arithmetic and 5 text cases (auth-selftest)" << endl;
+        cout << "Listen backlog: 9 arithmetic and 5 text cases (auth-selftest)" << endl;
     }
     serveimpl::serveListenerSelftest(check);
 
