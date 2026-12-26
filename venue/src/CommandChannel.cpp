@@ -495,7 +495,7 @@ struct CommandChannel::Core {
                 reply["error"] = "no free connection to the app (start's " +
                                  to_string(kMaxAppConnections) + " are busy)";
             } else {
-                httplib::Client& cli = runnerLink.cli(wantsReply ? 10 : kInputTimeoutSec);
+                AppClient& cli = runnerLink.cli(wantsReply ? 10 : kInputTimeoutSec);
                 if (action == "list_tools") {
                     if (auto r = callRpc(cli, "tools/list")) {
                         reply["ok"] = true;
@@ -597,7 +597,7 @@ struct CommandChannel::Core {
     // calls overlap: up to ceil(latency x fps) of them (latency: the
     // slowest of the last kLatencyWindow), at most kMaxCaptures, each on
     // its own capture thread and connection (never the supervision
-    // loop's; kept for the whole stream with kCaptureKeepAlive). The
+    // loop's; reused when this app's version supports it). The
     // calls also stay within the app connections the health poll and the
     // runner leave (kMaxAppConnections): when one of them needs a slot, a
     // capture gives its connection back after its call. A reply that comes back
@@ -658,7 +658,7 @@ struct CommandChannel::Core {
     // thread) and the frame will be scaled down. True when added. Called
     // without mu.
     // checked (optional): set when this call asked tools/list.
-    bool addCrop(httplib::Client& cli, Json& args, int width, int cropQuality, bool* checked = nullptr) {
+    bool addCrop(AppClient& cli, Json& args, int width, int cropQuality, bool* checked = nullptr) {
         uint64_t launch = g_appLaunch;
         bool check = false;
         {
@@ -874,14 +874,14 @@ struct CommandChannel::Core {
 
     // One capture thread (index i) of a live run: takes a ticket, asks
     // the app, and hands the frame to the upload slots unless a later one
-    // went first. With kCaptureKeepAlive, a ticket goes to an idle thread
-    // with an open connection first (the lowest such), so the calls two
-    // at a time use the same two connections the whole stream (without
-    // it, each call opens and closes its own). A
-    // connection is given back (closed) when the health poll or the
+    // went first. When this app supports reuse, a ticket goes to an idle
+    // thread with an open connection first (the lowest such). Otherwise
+    // each call opens and closes its own. A connection is given back
+    // (closed) when the health poll or the
     // runner waits for one, or after kCaptureIdle without a ticket (live
-    // slowed down); the next ticket opens it again.
-    static constexpr chrono::seconds kCaptureIdle{1};
+    // slowed down), before the app's 1 s loopback idle timeout.
+    // The next ticket opens it again.
+    static constexpr chrono::milliseconds kCaptureIdle{500};
     void captureLoop(Captures& caps, uint64_t gen, int i) {
         AppLink link(opt.port, true);
         auto usedAt = chrono::steady_clock::now();
@@ -901,8 +901,8 @@ struct CommandChannel::Core {
             --caps.held;
         };
         // Between two calls of one capture (tools/list, then the shot; a
-        // multi-window retry): the slot goes back and is taken again, so
-        // none is held past one call and its read timeout.
+        // multi-window retry): the slot goes back and is taken again.
+        // A transport retry stays inside the same slot.
         auto reslot = [&] {
             closeSlot(false);
             return openSlot(chrono::seconds(2));
@@ -951,12 +951,12 @@ struct CommandChannel::Core {
             auto sentAt = chrono::steady_clock::now();
             Json args = {{"format", "jpg"}, {"width", t.width}, {"quality", t.quality}};
             if (linked) {
-                httplib::Client& cli = link.cli(7);
+                AppClient& cli = link.cli(7);
                 cropAsked = addCrop(cli, args, t.width, t.cropQuality, &checked);
                 if (checked) linked = reslot();
             }
             if (linked) {
-                httplib::Client& cli = link.cli(7);
+                AppClient& cli = link.cli(7);
                 sentAt = chrono::steady_clock::now();
                 if (auto r = callTool(cli, "tc_get_screenshot", args, reslot)) {
                     shot = livecrop::parse(*r);
@@ -973,7 +973,7 @@ struct CommandChannel::Core {
             caps.cv.notify_all();   // a ticket waiting for this thread
             if (link.isOpen()) {
                 bool yielded = g_appConns.claimYield();
-                if (yielded || !kCaptureKeepAlive) giveBack(yielded);
+                if (yielded || !captureKeepsConnections()) giveBack(yielded);
             }
             // No slot in time: the ticket is skipped, not a failed capture
             // (in a backoff, the next one still waits for retryAt).

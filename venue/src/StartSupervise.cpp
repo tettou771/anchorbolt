@@ -482,6 +482,7 @@ struct AppRun {
     }
 
     void healthyReply(AppLink& pollLink, Json& h, const appreply::Health& health) {
+        noteAppVersion(health.version);
         lastOkAt = chrono::steady_clock::now();
         // CPU % against the previous reply; the raw thread list stays here.
         Json venue = Json::object();

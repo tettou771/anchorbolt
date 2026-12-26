@@ -629,7 +629,7 @@ Windows では、古い AnchorBolt が作ったクローンで、`git status` �
 
 **アプリのビルド対象を固定する。** 次の2つのファイルをアプリと一緒にコミットしておけば、どのマシンでも同じものがビルドされます：
 
-- `.trussc-version` — TrussC のバージョンを書いた1行、例：`v0.9.1`
+- `.trussc-version` — TrussC のバージョンを書いた1行、例：`v0.9.2`
 - `addons.make` — 1行に1アドオン。別リポジトリのアドオンは `owner/name@ref` と書きます
 
 ```

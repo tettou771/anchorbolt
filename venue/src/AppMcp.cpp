@@ -10,6 +10,68 @@ namespace startimpl {
 // resolve to ::1 first on Windows and then never reaches it.
 const char* const kAppMcpHost = "127.0.0.1";
 
+namespace {
+atomic<uint64_t> captureKeepLaunch{0};
+} // namespace
+
+bool captureKeepsConnections() {
+    uint64_t launch = g_appLaunch;
+    return launch != 0 && captureKeepLaunch == launch;
+}
+
+void noteAppVersion(const string& version) {
+    static uint64_t notedLaunch = 0;
+    static optional<bool> last;
+    uint64_t launch = g_appLaunch;
+    if (notedLaunch == launch) return;
+    notedLaunch = launch;
+    bool keep = appreply::keepsCaptureConnections(version);
+    captureKeepLaunch = keep ? launch : 0;
+    if (!last || *last != keep) {
+        string safe = version.substr(0, 64);
+        for (char& ch : safe) {
+            unsigned char b = ch;
+            if (b < 32 || b > 126) ch = '?';
+        }
+        logNotice("anchorbolt") << "live captures "
+            << (keep ? "reuse their connections" : "open one connection per call")
+            << " (" << (safe.empty() ? "unknown version" : safe) << ")";
+    }
+    last = keep;
+}
+
+httplib::Result AppClient::post(const httplib::Headers& headers, const string& body) {
+    if (!retry) return Post("/mcp", headers, body, "application/json");
+
+    httplib::Request req;
+    req.method = "POST";
+    req.path = "/mcp";
+    req.headers = headers;
+    req.set_header("Content-Type", "application/json");
+    req.body = body;
+    auto res = make_unique<httplib::Response>();
+    httplib::Error error;
+    bool reused = is_socket_open();
+    freshSocket = false;
+    uint64_t launch = g_appLaunch;
+    auto sentAt = chrono::steady_clock::now();
+    bool ok = send(req, *res, error);
+    // Plain HTTP has no httplib send retry. Its pre-send stale-socket check
+    // may reconnect: socket_options marks that as a first request, too.
+    // Read also means timeout in httplib; elapsed time excludes that case
+    // conservatively. A parsed HTTP status excludes even a truncated answer.
+    bool connectionError = error == httplib::Error::Read || error == httplib::Error::Write ||
+                           error == httplib::Error::ConnectionClosed;
+    if (!ok && reused && !freshSocket && res->status == -1 && connectionError &&
+        chrono::steady_clock::now() - sentAt < chrono::seconds(readSec) &&
+        g_appLaunch == launch && !g_stop) {
+        stop();   // retain the slot through the one retry
+        res = make_unique<httplib::Response>();
+        ok = send(req, *res, error);
+    }
+    return httplib::Result(ok ? std::move(res) : nullptr, error, std::move(req.headers));
+}
+
 void setAppMcpToken(const string& tok) {
     lock_guard<mutex> lock(g_appMcpTokenMutex);
     g_appMcpToken = tok;
@@ -24,11 +86,11 @@ string appMcpToken() {
 // POST /mcp with the app MCP token, if any. A 401 means the app wants a
 // token start does not have (or not this one); say so once per launch,
 // since the caller only sees a failed request (a missed health poll).
-httplib::Result postMcp(httplib::Client& cli, const string& body) {
+httplib::Result postMcp(AppClient& cli, const string& body) {
     string tok = appMcpToken();
     httplib::Headers headers;
     if (!tok.empty()) headers.emplace("Authorization", "Bearer " + tok);
-    auto res = cli.Post("/mcp", headers, body, "application/json");
+    auto res = cli.post(headers, body);
     if (res && res->status == 401 && !g_appMcp401Logged.exchange(true)) {
         if (tok.empty()) {
             logError("anchorbolt") << "the app's MCP server answered 401: it requires a token"
@@ -43,8 +105,8 @@ httplib::Result postMcp(httplib::Client& cli, const string& body) {
 }
 
 // How long a health poll waits for a slot before it is skipped. A capture
-// gives one back within its call (at most a 7 s read), and the poll falls
-// in step with the captures' ends, so in practice it never waits this long.
+// gives one back after its call (7 s read timeout, plus a possible transport
+// retry), and the poll usually falls in step with the captures' ends.
 // ANCHORBOLT_TEST_HEALTH_SLOT_WAIT_MS replaces it: a TEST HOOK ONLY (the
 // smoke makes slow captures outlast it).
 chrono::milliseconds healthSlotWait() {
@@ -128,7 +190,7 @@ Json parseMcpReply(const string& body) {
 }
 
 // Raw JSON-RPC call, returns the "result" object (used for tools/list).
-optional<Json> callRpc(httplib::Client& cli, const string& method) {
+optional<Json> callRpc(AppClient& cli, const string& method) {
     Json req = {{"jsonrpc", "2.0"},
                 {"id", 1},
                 {"method", method},
@@ -159,7 +221,7 @@ struct ToolReply {
     string text;
 };
 
-ToolReply callToolOnce(httplib::Client& cli, const string& name, const Json& arguments) {
+ToolReply callToolOnce(AppClient& cli, const string& name, const Json& arguments) {
     ToolReply reply;
     Json req = {{"jsonrpc", "2.0"},
                 {"id", 1},
@@ -313,7 +375,7 @@ bool windowWarnDue(WindowChoice& wc, const string& name) {
 // choices and warn only on a change. A caller's own `window` always wins.
 // beforeRetry runs before every call after the first; false returns the first
 // reply (live capture must take a fresh slot).
-optional<Json> callTool(httplib::Client& cli, const string& name,
+optional<Json> callTool(AppClient& cli, const string& name,
                         const Json& arguments,
                         const function<bool()>& beforeRetry,
                         bool* toolError, string* errorText) {

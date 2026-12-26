@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # start's connections to the app's MCP server (Linux/macOS). The fake app serves
-# MCP like TrussC: 4 worker threads (tcMcpLimits.h `workers`), each holding
-# its connection while keep-alive lasts (cpp-httplib, 5 s idle), so a 5th
+# MCP like TrussC v0.9.1: 4 worker threads, each holding its connection
+# while keep-alive lasts (5 s idle), so a 5th
 # connection waits until a worker is free (TrussC #2019). `anchorbolt start`
 # supervises it and streams live view to a local `anchorbolt-server serve` while a
 # browser stream watches at 30 fps and live input flows (moves at ~20/s, a
@@ -15,15 +15,21 @@
 #      40 ms capture connections on a busy host (see held.py)
 #   b. the health poll and live input reuse their connections: their new
 #      ones (the app counts them by User-Agent and first tool) come at under
-#      1 a second. Live captures open one per call while TrussC's MCP server
-#      lacks TCP_NODELAY (kCaptureKeepAlive in venue/src/Start.cpp): their rate
-#      and TIME_WAIT growth are printed, not judged
+#      1 a second. Live captures open one per call, since the app reports
+#      TrussC v0.9.1; their rate and TIME_WAIT growth are printed
 #   d. live view keeps 30 fps: also catches captures kept on a connection
 #      while the app's replies wait for a delayed ACK (~13 fps)
 #   c. the separate client is always answered within 1 s
 #   e. every click arrives (each by its x; the last ones sent get up to
 #      5 s, as the app sees them after start's next poll), none refused;
 #      more than 10 sent (it waits up to 60 s more for them)
+#   k. restart as v0.9.2 (TCP_NODELAY, 1 s idle, 100 requests, 8 workers):
+#      at 30 fps, at least 100 captures and at most one new connection per
+#      20 calls, at most 3 held, health and the separate client answered.
+#      Drop 5 kept capture calls without an answer: each is resent on a new
+#      connection, frames continue, no screenshot failure notice. Restart
+#      as v0.9.1: one connection per capture again, with a change notice.
+#      This section adds about 40 s (under 90 s including bounded waits).
 #   h. a slower capture (90 ms, so live would want 3 calls at once): still
 #      at most 3 connections, the separate client still answered within 1 s
 #   i. captures of 6.5 s each, so start's slots stay busy longer than the
@@ -40,7 +46,7 @@
 #   scripts/dev/app-connections-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# free ports. Needs python3, curl, jq, and ss (Linux) or lsof (macOS). Takes about three minutes.
+# free ports. Needs python3, curl, jq, and ss (Linux) or lsof (macOS). Takes about four minutes.
 # Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
@@ -112,10 +118,13 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-# The app: MCP on a pool of 4 workers like TrussC. A worker serves one
+# The app: MCP on a pool of 4 workers like TrussC v0.9.1. A worker serves one
 # connection until it closes or sits idle for 5 s (keep-alive); connections
 # beyond 4 wait in the accept queue. Like cpp-httplib (no TCP_NODELAY), a
 # reply under 16 KB goes out in one send, a larger one as headers, then body.
+# APP_VERSION_FILE (or APP_VERSION) selects the reported version at launch;
+# v0.9.2 uses 8 workers, TCP_NODELAY, 1 s idle and 100 requests per connection.
+# APP_DROP enables five unanswered kept captures, with matching retries logged.
 # Tools: health, a fake JPEG screenshot of ~38 KB (a 960 px frame's size: its
 # reply is two sends) that takes 40 ms (two calls overlap at 30 fps, like a
 # real GPU's capture), input tools that log each call. $APP_DELAY (a file,
@@ -127,8 +136,13 @@ trap 'exit 129' HUP
 cat > "$T/app/smokeapp" <<'EOF'
 #!/usr/bin/env -S python3 -I
 import base64, http.server, itertools, json, os, queue, socket, threading, time
-WORKERS = 4       # TrussC tcMcpLimits.h: workers = 4
-KEEPALIVE = 5     # cpp-httplib's keep-alive timeout, s
+try:
+    VERSION = open(os.environ["APP_VERSION_FILE"]).read().strip()
+except (KeyError, OSError):
+    VERSION = os.environ.get("APP_VERSION", "v0.9.1")
+MODERN = VERSION == "v0.9.2"
+WORKERS = 8 if MODERN else 4
+KEEPALIVE = 1 if MODERN else 5
 port = int(os.environ["TRUSSC_MCP_PORT"])
 open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
 import subprocess
@@ -139,6 +153,8 @@ lock = threading.Lock()
 ids = itertools.count()
 TOOLS = ("tc_get_health", "tc_get_screenshot", "tc_mouse_move", "tc_mouse_click", "tc_count")
 socks = {}       # start's open connections by id (under lock)
+pending = None   # one injected drop at a time: (body, connection id)
+dropped = 0
 def append(path, rec):
     with lock, open(path, "a") as f:
         f.write(json.dumps(rec) + "\n")
@@ -161,6 +177,9 @@ class H(http.server.BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         self.first = True
+        self.requests = 0
+        if MODERN:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     def finish(self):
         super().finish()
         t = time.time()   # before it leaves socks: a later open finds it there or opens after t
@@ -169,13 +188,18 @@ class H(http.server.BaseHTTPRequestHandler):
         if not self.first:
             append(held, {"id": self.id, "close": t})
     def do_POST(self):
-        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        global pending, dropped
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        req = json.loads(raw)
+        first = self.first
+        self.requests += 1
+        ua = self.headers.get("User-Agent", "")
         m, p = req.get("method"), req.get("params", {})
         name, args = p.get("name"), p.get("arguments", {})
         if self.first:
             self.first = False
-            self.id = next(ids)
-            ua = self.headers.get("User-Agent", "")
+            self.id = "%d:%d" % (os.getpid(), next(ids))
+            self.capture = name == "tc_get_screenshot" and ua.startswith("cpp-httplib")
             append(conns, {"t": time.time(), "ua": ua, "tool": name or m})
             # start closes a connection before it opens another, but the
             # worker that served it may not have read the FIN yet: one whose
@@ -190,11 +214,28 @@ class H(http.server.BaseHTTPRequestHandler):
             append(held, {"id": self.id, "ua": ua, "open": now})
             for j in ended:
                 append(held, {"id": j, "close": now})
+        drop, retry = False, None
+        if self.capture and name == "tc_get_screenshot" and MODERN:
+            with lock:
+                if first and pending and raw == pending[0]:
+                    retry = pending[1]
+                    pending = None
+                elif not first and pending is None and dropped < 5 and os.path.exists(os.environ["APP_DROP"]):
+                    dropped += 1
+                    pending = (raw, self.id)
+                    drop = True
+        append(calls, {"tool": name or m, "args": args, "t": time.time(), "ua": ua,
+                       "pid": os.getpid(), "conn": self.id, "first": first,
+                       "capture": self.capture, "drop": drop, "retry": retry,
+                       "request": raw.decode() if self.capture else ""})
+        if drop:
+            self.close_connection = True
+            return
         if m == "tools/list":
             res = {"tools": [{"name": n, "inputSchema": {"type": "object", "properties": {}}} for n in TOOLS]}
         elif name == "tc_get_health":
             res = {"content": [{"type": "text", "text": json.dumps(
-                {"pid": os.getpid(), "fps": 60, "width": 1280, "height": 720, "toolLevel": "Control"})}]}
+                {"pid": os.getpid(), "fps": 60, "width": 1280, "height": 720, "toolLevel": "Control", "version": VERSION})}]}
         elif name == "tc_get_screenshot":
             try:
                 time.sleep(float(open(os.environ["APP_DELAY"]).read()) / 1000)
@@ -205,13 +246,15 @@ class H(http.server.BaseHTTPRequestHandler):
             res = {"content": [{"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(jpg).decode()},
                                {"type": "text", "text": json.dumps({"width": w, "height": w * 9 // 16, "dpiScale": 1})}]}
         else:
-            append(calls, {"tool": name, "args": args, "t": time.time()})
             res = {"content": [{"type": "text", "text": json.dumps({"done": name})}]}
         body = json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": res}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        # Like cpp-httplib (no TCP_NODELAY): a body under 16 KB leaves with
+        if MODERN and self.requests >= 100:
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        # Like cpp-httplib (no TCP_NODELAY before v0.9.2): a body under 16 KB leaves with
         # the headers in one send, a larger one in a send of its own.
         if len(body) < 16384:
             self._headers_buffer.append(b"\r\n")
@@ -237,11 +280,13 @@ class Pool(http.server.HTTPServer):
             except Exception:
                 pass
             self.shutdown_request(req)
+append(held, {"launch": os.getpid(), "t": time.time()})
 Pool(("127.0.0.1", port), H).serve_forever()
 EOF
 chmod +x "$T/app/smokeapp"
 export APP_PIDFILE=$T/app.pid APP_CALLS=$T/calls.jsonl APP_CONNS=$T/conns.jsonl APP_DELAY=$T/appdelay
-export APP_HELD=$T/held.jsonl
+export APP_HELD=$T/held.jsonl APP_VERSION_FILE=$T/appversion APP_DROP=$T/drop-captures
+echo v0.9.1 > "$APP_VERSION_FILE"
 
 # The stream reader (GET /api/live/smoke/stream): reads records for <secs>,
 # writing each one's arrival time to <file>; prints {status, n}.
@@ -314,7 +359,10 @@ path, a, b = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
 opened, closed = {}, {}
 for line in open(path):
     r = json.loads(line)
-    if "open" in r:
+    if "launch" in r:
+        for i in opened:
+            closed[i] = min(r["t"], closed.get(i, r["t"]))
+    elif "open" in r:
         if r["ua"].startswith("cpp-httplib"):
             opened[r["id"]] = r["open"]
     else:   # an id may have two closes (FIN seen, worker done): the earlier
@@ -414,6 +462,8 @@ while [ "$SECONDS" -lt "$DEADLINE" ]; do
 done
 [ -n "$UP" ] || { echo "venue never reachable; see $T/start.log" >&2; exit 1; }
 
+jq_ok() { jq -e "$@" > /dev/null; }
+
 log "live at 30 fps with input flowing, 20 s"
 # The live client outlives every section that needs live (it is stopped
 # after section i); 600 s is far beyond them.
@@ -459,12 +509,16 @@ fi
 echo "  ESTABLISHED samples (count:samples): $HIST"
 echo "  start's connections as the app saw them (count:share of the window): $HELDAT"
 echo "  start's new connections in $(python3 -c "print('%.1f' % ($T1 - $T0))") s: $((N1 - N0)) for health and" \
-     "input ($RATE/s), $((S1 - S0)) for live captures ($SRATE/s, one per call: see kCaptureKeepAlive);" \
+     "input ($RATE/s), $((S1 - S0)) for live captures ($SRATE/s, one per call with v0.9.1);" \
      "TIME_WAIT on the app port $TW0 -> $TW1 (less the probe's $NP: $TWR/s)"
 echo "  probe: $(cat "$T/probe.json"), stream: $FPS fps"
 check "a. start held at most 3 connections to the app (max $MAXEST sampled, $MAXAPP at the app)" \
     eval '[ "$MAXEST" -le 3 ] && [ "${MAXAPP:-9}" -le 3 ]'
 check "a. ...and used them (max ${MAXAPP:-0} at the app >= 2)" [ "${MAXAPP:-0}" -ge 2 ]
+check "b. v0.9.1 captures each open a connection" \
+    jq_ok -s --argjson a "$T0" --argjson b "$T1" \
+    '[.[] | select(.capture and .tool == "tc_get_screenshot" and .t >= $a and .t < $b)] |
+     length >= 100 and all(.first)' "$APP_CALLS"
 check "b. health and input reuse their connections: new ones under 1 a second ($RATE/s)" \
     python3 -c "import sys; sys.exit(0 if $RATE < 1 else 1)"
 check "c. the other client always answered within 1 s ($(jq -c . "$T/probe.json"))" \
@@ -491,6 +545,112 @@ E_UNTIL=$(( $(ab_date now ms) + 6000 ))
 while MISSING=$(clicks_missing "$T/clicks.e"); [ "$MISSING" -gt 0 ] && [ "$(ab_date now ms)" -lt "$E_UNTIL" ]; do sleep 0.1; done
 check "e. every click arrived ($((SENT - MISSING)) of $SENT sent, more than 10 needed; $REFUSED refused, $NOT_SENT not sent)" \
     eval '[ "$SENT" -gt 10 ] && [ "$MISSING" = 0 ] && [ "$REFUSED" = 0 ] && [ "$NOT_SENT" = 0 ]'
+
+log "v0.9.2: kept live captures, then dropped connections, then v0.9.1 again"
+# Keep the existing 30 fps viewer and input. Launch changes are recognized
+# by pid and health version, not by a line from an earlier launch.
+version_ready() {
+    [ "$(app_pid)" != "$PREV_APP" ] &&
+    [ "$(field '.health.app.version')" = "$WANT_VERSION" ] &&
+    [ "$(field '.health.app.pid')" = "$(app_pid)" ]
+}
+PREV_APP=$(app_pid); WANT_VERSION=v0.9.2
+echo "$WANT_VERSION" > "$APP_VERSION_FILE"
+# Exit the fake app: start supervises the next launch, without the remote
+# restart command's 60 s rate limit stretching this section.
+kill -TERM "$PREV_APP"
+ab_wait_until 15 version_ready || { result FAIL "k. v0.9.2 did not become healthy"; exit 1; }
+check "k. reuse notice names v0.9.2" grep -q 'live captures reuse their connections (v0.9.2)' "$T/start.log"
+KREADY=$(ab_date now seconds)
+steady_new() {
+    python3 -I - "$T/frames.txt" "$KREADY" <<'PY'
+import sys, time
+now = time.time()
+frames = [float(s) for s in open(sys.argv[1]) if now - 3 <= float(s) <= now]
+sys.exit(0 if now - float(sys.argv[2]) >= 3 and len(frames) >= 72 else 1)
+PY
+}
+ab_wait_until 20 steady_new || { result FAIL "k. new app did not resume 30 fps"; exit 1; }
+K0=$(ab_date now seconds)
+python3 -I "$T/probe.py" "$MCP_PORT" 6 10 > "$T/probe-new.json" &
+PROBE=$!; ab_track_pid "$PROBE"; BG_PIDS+=("$PROBE")
+check "k. new-app socket samples available" sample_conns 6 "$T/samples-new.txt"
+K1=$(ab_date now seconds)
+ab_wait_or_fail "$PROBE" 60; wait "$PROBE"
+read -r KMAX KHELD <<<"$(python3 -I "$T/held.py" "$APP_HELD" "$K0" "$K1")"
+KSOCK=$(awk 'BEGIN{m=0} $1>m{m=$1} END{print m}' "$T/samples-new.txt")
+check "k. at most 3 connections with reuse (sampled $KSOCK, app $KMAX; $KHELD)" \
+    eval '[ "$KSOCK" -le 3 ] && [ "$KMAX" -le 3 ]'
+check "k. separate client answered with reuse ($(cat "$T/probe-new.json"))" \
+    jq_ok '.n >= 10 and .fails == 0 and .max_ms < 1000' "$T/probe-new.json"
+check "k. captures reuse at 30 fps, and health keeps arriving" python3 -I - "$APP_CALLS" "$T/frames.txt" "$K0" "$K1" <<'PY'
+import json, sys
+path, frames, a, b = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
+rows = [json.loads(s) for s in open(path)]
+rows = [r for r in rows if a <= r["t"] < b and r["ua"].startswith("cpp-httplib")]
+shots = [r for r in rows if r["tool"] == "tc_get_screenshot" and r["capture"]]
+connections = sum(r["first"] for r in shots)
+health = sum(r["tool"] == "tc_get_health" for r in rows)
+f = [float(s) for s in open(frames) if a <= float(s) < b]
+fps = len(f) / (b - a)
+gap = max(y - x for x, y in zip([a] + f, f + [b]))
+print("  v0.9.2: %d capture calls, %d new capture connections, %d health calls, %.1f fps, %.2f s max gap" %
+      (len(shots), connections, health, fps, gap))
+assert len(shots) >= 100 and connections * 20 <= len(shots)
+# A poll every 3 s and a little: one at least in the ~6 s here.
+assert health >= 1 and fps >= 24 and gap < 1
+PY
+KFAIL=$(grep -c 'screenshot failures' "$T/start.log")
+KD0=$(ab_date now seconds)
+: > "$APP_DROP"
+sleep 5
+rm -f "$APP_DROP"
+KD1=$(ab_date now seconds)
+check "k. each dropped call resent once on a new connection; frames continue" \
+    python3 -I - "$APP_CALLS" "$T/frames.txt" "$KD0" "$KD1" <<'PY'
+import json, sys
+path, frames, a, b = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
+rows = [json.loads(s) for s in open(path)]
+rows = [r for r in rows if a <= r["t"] < b]
+drops = [r for r in rows if r["drop"]]
+retries = [r for r in rows if r["retry"] is not None]
+f = [float(s) for s in open(frames) if a <= float(s) < b]
+gap = max(y - x for x, y in zip([a] + f, f + [b]))
+late = sorted(r["t"] - d["t"] for d in drops for r in retries if r["retry"] == d["conn"])
+print("  dropped %d, resent %d after %s ms; %d frames, %.2f s max gap" %
+      (len(drops), len(retries), " ".join("%.1f" % (x * 1000) for x in late), len(f), gap))
+assert len(drops) == len(retries) == 5
+# At once: the next capture, a frame interval (33 ms) later, sends the same body.
+assert late[2] < 0.020
+for d in drops:
+    matches = [r for r in retries if r["retry"] == d["conn"]]
+    assert len(matches) == 1
+    r = matches[0]
+    assert r["first"] and r["conn"] != d["conn"] and r["request"] == d["request"]
+    assert 0 <= r["t"] - d["t"] < 1
+assert len(f) >= 100 and gap < 1
+PY
+check "k. no screenshot failures after injected disconnects" \
+    [ "$(grep -c 'screenshot failures' "$T/start.log")" = "$KFAIL" ]
+PREV_APP=$(app_pid); WANT_VERSION=v0.9.1
+KNOTICE=$(grep -c 'live captures open one connection per call (v0.9.1)' "$T/start.log")
+echo "$WANT_VERSION" > "$APP_VERSION_FILE"
+kill -TERM "$PREV_APP"
+ab_wait_until 15 version_ready || { result FAIL "k. v0.9.1 did not become healthy again"; exit 1; }
+KO0=$(ab_date now seconds)
+sleep 5
+KO1=$(ab_date now seconds)
+check "k. downgrade notice once" \
+    [ "$(grep -c 'live captures open one connection per call (v0.9.1)' "$T/start.log")" -eq "$((KNOTICE + 1))" ]
+check "k. v0.9.1 opens one connection per capture again" python3 -I - "$APP_CALLS" "$KO0" "$KO1" <<'PY'
+import json, sys
+path, a, b = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
+shots = [json.loads(s) for s in open(path)]
+shots = [r for r in shots if a <= r["t"] < b and r["capture"] and r["tool"] == "tc_get_screenshot"]
+connections = sum(r["first"] for r in shots)
+print("  v0.9.1 again: %d capture calls, %d new capture connections" % (len(shots), connections))
+assert len(shots) >= 20 and connections == len(shots)
+PY
 
 log "a slow capture (90 ms: live would want 3 at once), 10 s"
 echo 90 > "$T/appdelay"

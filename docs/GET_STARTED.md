@@ -990,7 +990,7 @@ Both commands also work on their own, at any time.
 **Pin what the app builds against.** Commit these two files with the app so
 every machine builds the same thing:
 
-- `.trussc-version` — one line naming the TrussC version, e.g. `v0.9.1`
+- `.trussc-version` — one line naming the TrussC version, e.g. `v0.9.2`
 - `addons.make` — one addon per line; an addon from another repository is
   written `owner/name@ref`
 
