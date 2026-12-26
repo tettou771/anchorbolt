@@ -90,10 +90,18 @@ private:
 // access treat that as "deny", never as "empty".
 enum class Reg { Missing, Ok, Bad };
 
+bool registryMissing(const fs::path& path) {
+    error_code ec;
+    auto status = fs::symlink_status(path, ec);
+    if (status.type() != fs::file_type::not_found || (ec && ec != errc::no_such_file_or_directory)) return false;
+    // Nor is it missing when config/ or state/ is a link that leads nowhere.
+    fs::path dir = path.parent_path();
+    return !fs::is_symlink(fs::symlink_status(dir, ec)) || fs::is_directory(dir, ec);
+}
+
 Reg loadRegistryEx(const fs::path& path, Json& out) {
     out = Json::object();
-    error_code ec;
-    if (!fs::exists(path, ec) && !ec) return Reg::Missing;   // an error is not "missing"
+    if (registryMissing(path)) return Reg::Missing;   // an error or broken link is not "missing"
     string data;
     auto read = fileutil::readSecretFile(path, 64 * 1024 * 1024, data);
 #ifdef _WIN32
@@ -276,7 +284,7 @@ Stored changeOperators(const string& dataDir, F change, bool create = false, boo
     error_code ec;
     if (create) {
         fs::create_directories(dataDir, ec);
-    } else if (!fs::exists(operatorsPath(dataDir), ec) && !ec &&
+    } else if (registryMissing(operatorsPath(dataDir)) &&
                !fs::exists(token::operatorsLockPath(dataDir), ec) && !ec) {
         // A wrong --data: leave nothing in it. With a lock file there, serve may
         // be creating the operator just now; look again once we hold the lock.
@@ -543,6 +551,9 @@ bool createRegistryDir(const fs::path& path) {
 }
 
 string dataDirProblem(const string& dataDir) {
+    static constexpr const char* migrationHelp =
+        "\nThis layout was last migrated by AnchorBolt 0.15.0: start anchorbolt-server 0.15.0 once on this directory"
+        " (it migrates it or says what to do first), then use this version. Nothing was changed.";
     string reading = dataDir;
     try {
         fs::path root = dataDir, config = root / "config";
@@ -564,8 +575,23 @@ string dataDirProblem(const string& dataDir) {
         }
         if (!names.empty())
             return dataDir + " has registry files of the layout before AnchorBolt 0.8.1 at its top level: " + names +
-                "\nThis layout was last migrated by AnchorBolt 0.15.0: start anchorbolt-server 0.15.0 once on this directory"
-                " (it migrates it or says what to do first), then use this version. Nothing was changed.";
+                migrationHelp;
+        reading = dataDir + "/config";
+        auto status = fs::symlink_status(config, ec);
+        if (status.type() == fs::file_type::not_found && (!ec || ec == errc::no_such_file_or_directory)) return {};
+        if (ec || !fs::is_directory(config, ec)) return "cannot read " + reading;
+        reading += "/migrating";
+        status = fs::symlink_status(config / "migrating", ec);
+        if (ec && ec != errc::no_such_file_or_directory) return "cannot read " + reading;
+        if (fs::exists(status))
+            return dataDir + " has a migration of the layout before AnchorBolt 0.8.1 that did not finish: config/migrating" +
+                migrationHelp;
+        for (const char* name : {"apps.json", "operators.json", "shares.json", "notify.json", "tenant.json"}) {
+            reading = dataDir + "/config/" + name;
+            status = fs::symlink_status(config / name, ec);
+            if (status.type() == fs::file_type::not_found && (!ec || ec == errc::no_such_file_or_directory)) continue;
+            if (ec || !fs::is_regular_file(config / name, ec)) return "cannot read " + reading;
+        }
         reading = dataDir + "/config";
         fs::directory_iterator it(config, ec), end;
         if (ec == errc::no_such_file_or_directory) return {};

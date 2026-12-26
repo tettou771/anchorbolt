@@ -790,6 +790,8 @@ void serveNotify(const fs::path& dataDir, const string& app,
 
 // Startup registry checks and their CLI error, without listening or writing.
 int checkServeDataDir(const fs::path& dataDir);
+// Create config/, state/ and apps/ under operators.lock, then check again.
+int prepareServeDataDir(const fs::path& dataDir);
 
 // Defined in ServeStorage.cpp.
 fs::path approvalsPath(const fs::path& dataDir);

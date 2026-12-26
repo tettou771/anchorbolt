@@ -339,7 +339,8 @@ int cmdSelftest(const vector<string>& args) {
                     string name = e.path().lexically_relative(dir.path).generic_string();
                     if (e.is_symlink()) out[name + "@"] = fs::read_symlink(e.path()).generic_string();
                     else if (e.is_directory()) out[name + "/"] = "";
-                    else out[name] = bytes(e.path());
+                    else if (e.is_regular_file()) out[name] = bytes(e.path());
+                    else out[name + "#"] = to_string((int)e.symlink_status().type());
                 }
                 return out;
             };
@@ -367,6 +368,117 @@ int cmdSelftest(const vector<string>& args) {
                     if (command == "serve") check("serve reports not starting", message.find("; not starting") != string::npos);
                 }
             };
+            auto link = [&](const fs::path& target, const fs::path& path) {
+                error_code ec;
+                fs::create_symlink(target, path, ec);
+                if (!ec) return true;
+                ++skips;
+                cout << "SKIP symbolic link " << path.filename().string() << ": " << ec.message() << endl;
+                return false;
+            };
+            for (const string kind : {"file", "directory", "broken link", "loop"}) {
+                for (bool flat : {false, true}) {
+                    TempDir dir;
+                    auto marker = dir.path / "config" / "migrating";
+                    if (kind == "file") ofstream(marker) << "";
+                    else if (kind == "directory") fs::create_directory(marker);
+                    else if (!link(kind == "loop" ? "migrating" : "missing", marker)) continue;
+                    ofstream(dir.path / "config" / "log-2026-12-27.jsonl") << "app data";
+                    fs::create_directory(dir.file("operators"));
+                    if (flat) ofstream(dir.path / "operators.json") << "{}";
+                    string expected = dir.data() + (flat ?
+                        " has registry files of the layout before AnchorBolt 0.8.1 at its top level: operators.json" :
+                        " has a migration of the layout before AnchorBolt 0.8.1 that did not finish: config/migrating");
+                    expected += "\nThis layout was last migrated by AnchorBolt 0.15.0: start anchorbolt-server 0.15.0 once on this directory"
+                                " (it migrates it or says what to do first), then use this version. Nothing was changed.";
+                    check("migration marker " + kind + (flat ? " with flat registry" : " without flat registry"),
+                          dataDirProblem(dir.data()) == expected);
+                    refuses(dir);
+                }
+            }
+            for (const string name : {"apps", "operators", "shares", "notify", "tenant"}) {
+                for (const string kind : {"broken link", "directory", "FIFO", "loop", "good link", "absent"}) {
+                    TempDir dir;
+                    auto path = dir.file(name);
+                    if (kind == "directory") fs::create_directory(path);
+                    else if (kind == "FIFO") {
+#ifndef _WIN32
+                        check("create registry FIFO", ::mkfifo(path.c_str(), 0600) == 0);
+#else
+                        ++skips;
+                        cout << "SKIP registry FIFO (POSIX only)" << endl;
+                        continue;
+#endif
+                    } else if (kind != "absent") {
+                        string target = kind == "loop" ? path.filename().string() : "target";
+                        if (kind == "good link") ofstream(path.parent_path() / target) << "{}";
+                        if (!link(target, path)) continue;
+                    }
+                    bool accepted = kind == "absent" || kind == "good link";
+                    string shown = dir.data() + "/config/" + path.filename().string();
+                    check(name + " " + kind, dataDirProblem(dir.data()) ==
+                          (accepted ? "" : "cannot read " + shown));
+                    if (accepted) {
+                        auto before = tree(dir);
+                        check("serve accepts " + name + " " + kind,
+                              serveimpl::checkServeDataDir(dir.path) == 0 && tree(dir) == before);
+                    } else {
+                        ofstream(dir.path / "config" / "log-2026-12-27.jsonl") << "app data";
+                        check("invalid registry precedes app content", dataDirProblem(dir.data()) == "cannot read " + shown);
+                        refuses(dir);
+                    }
+                }
+            }
+            for (const string kind : {"file", "broken link", "loop"}) {
+                TempDir dir(false);
+                if (kind == "file") ofstream(dir.path / "config") << "not a directory";
+                else if (!link(kind == "loop" ? "config" : "missing", dir.path / "config")) continue;
+                check("config " + kind, dataDirProblem(dir.data()) == "cannot read " + dir.data() + "/config");
+                refuses(dir);
+            }
+            {
+                TempDir dir;
+                string op = mintOperator(dir.data(), "alice", "admin", {});
+                check("operator registry reads before replacement", !op.empty() && operatorsEnabled(dir.data()) &&
+                      verifyOperator(dir.data(), op).has_value());
+                fs::remove(dir.file("operators"));
+                if (link("missing", dir.file("operators"))) {
+                    bool unreadable = false;
+                    check("broken operator registry keeps login required", operatorsEnabled(dir.data()));
+                    check("broken operator registry refuses the operator as unreadable",
+                          !verifyOperator(dir.data(), op, &unreadable) && unreadable);
+                    fs::remove(operatorsLockPath(dir.data()));
+                    auto before = tree(dir);
+                    check("operator change does not mistake a broken link for absence",
+                          revokeOperator(dir.data(), "alice") == Stored::Failed &&
+                          lastRegistryProblem().find("cannot be read") != string::npos);
+                    fs::remove(operatorsLockPath(dir.data()));
+                    check("failed operator change preserves the registry", tree(dir) == before);
+                }
+            }
+            {
+                TempDir dir, target;
+                string op = mintOperator(target.data(), "alice", "admin", {});
+                fs::remove_all(dir.path / "config");
+                if (link((target.path / "config").string(), dir.path / "config")) {
+                    check("operators are read through a linked config", verifyOperator(dir.data(), op).has_value());
+                    fs::rename(target.path / "config", target.path / "away");
+                    check("a config link that leads nowhere keeps login required", operatorsEnabled(dir.data()) &&
+                          !verifyOperator(dir.data(), op));
+                }
+            }
+            {
+                TempDir dir;
+                bool unreadable = true;
+                check("missing OAuth registry has no read error",
+                      !oauth::verifyAccess(dir.data(), "oa-test", &unreadable) && !unreadable);
+                if (link("missing", dir.file("oauth"))) {
+                    check("broken OAuth registry after a missing read is unreadable",
+                          !oauth::verifyAccess(dir.data(), "oa-test", &unreadable) && unreadable);
+                    Json grants;
+                    check("broken OAuth registry cannot be listed", !oauth::listGrants(dir.data(), grants));
+                }
+            }
             for (bool config : {false, true}) {
                 for (auto& name : names) {
                     TempDir dir(config);
@@ -460,13 +572,6 @@ int cmdSelftest(const vector<string>& args) {
                 check("unlistable config reports its path", dataDirProblem(dir.data()) == "cannot read " + dir.data() + "/config");
                 check("unlistable root reports its path", dataDirProblem((dir.path / "config").string()) == "cannot read " + dir.data() + "/config");
             }
-#ifndef _WIN32
-            {
-                TempDir dir(false);
-                fs::create_symlink("config", dir.path / "config");
-                check("config lookup error reports its path", dataDirProblem(dir.data()) == "cannot read " + dir.data() + "/config");
-            }
-#endif
             {
                 TempDir dir(false);
                 string op = mintOperator(dir.data(), "alice", "admin", {});
@@ -497,6 +602,114 @@ int cmdSelftest(const vector<string>& args) {
 #endif
                 }
             }
+        }
+        {
+            auto began = chrono::steady_clock::now();
+            auto together = [](auto first, auto second, int order = 0) {
+                Start start(2);
+                mutex gate;
+                condition_variable done;
+                bool finished = false;
+                auto run = [&](auto call, bool wait) {
+                    start.wait();
+                    if (wait) {
+                        unique_lock<mutex> lock(gate);
+                        done.wait(lock, [&] { return finished; });
+                    }
+                    call();
+                    {
+                        lock_guard<mutex> lock(gate);
+                        finished = true;
+                    }
+                    done.notify_one();
+                };
+                thread a([&] { run(first, order < 0); });
+                thread b([&] { run(second, order > 0); });
+                a.join();
+                b.join();
+            };
+            auto directories = [](const TempDir& dir) {
+                return fs::is_directory(dir.path / "config") && fs::is_directory(dir.path / "state") &&
+                       fs::is_directory(dir.path / "apps");
+            };
+            // A slow disk can keep the lock longer than a caller waits: again then.
+            auto prepare = [](const TempDir& dir) {
+                int rc = 1;
+                for (int i = 0; i < 20 && rc && dataDirProblem(dir.data()).empty(); ++i)
+                    rc = serveimpl::prepareServeDataDir(dir.path);
+                return rc;
+            };
+            {
+                TempDir dir(false);
+                CaptureError err;
+                RegistryLock lock(operatorsGate(), operatorsLockPath(dir.data()));
+                int result = serveimpl::prepareServeDataDir(dir.path);
+                check("a held operators.lock stops the start before anything is created", lock.state() == Stored::Ok &&
+                      result == 1 && !fs::exists(dir.path / "config") &&
+                      err.text.str().find("timed out waiting for") != string::npos);
+            }
+            constexpr int rounds = 24;
+            for (int i = 0; i < rounds; ++i) {
+                TempDir dir(false);
+                int a = -1, b = -1;
+                {
+                    CaptureError err;
+                    together([&] { a = prepare(dir); }, [&] { b = prepare(dir); });
+                }
+                check("two directory preparations " + to_string(i), a == 0 && b == 0 &&
+                      directories(dir) && dataDirProblem(dir.data()).empty());
+            }
+            for (int i = 0; i < rounds; ++i) {
+                TempDir dir(false);
+                int result = -1;
+                string op;
+                {
+                    CaptureError err;
+                    together([&] { result = prepare(dir); }, [&] {
+                        for (int j = 0; j < 20 && op.empty(); ++j) op = mintOperator(dir.data(), "alice", "admin", {});
+                    });
+                }
+                check("directory preparation beside operator creation " + to_string(i), result == 0 &&
+                      !op.empty() && directories(dir) && dir.read("operators").contains("alice") &&
+                      verifyOperator(dir.data(), op).has_value() && dataDirProblem(dir.data()).empty() &&
+                      !fs::exists(dir.path / "operators.json"));
+            }
+            int refused = 0, prepared = 0;
+            const Json ops = {{"alice", {{"role", "admin"}, {"hash", "kept"}}}};
+            for (int i = 0; i < rounds + 2; ++i) {
+                TempDir dir(false);
+                int result = -1;
+                bool written = false;
+                // The last two rounds force each order after the same start barrier.
+                int order = i == rounds ? -1 : i == rounds + 1 ? 1 : 0;
+                {
+                    CaptureError err;
+                    together([&] { result = prepare(dir); }, [&] {
+                        for (int j = 0; j < 20 && !written; ++j) {
+                            RegistryLock lock(operatorsGate(), operatorsLockPath(dir.data()));
+                            if (lock.state() != Stored::Ok) continue;
+                            auto path = fs::exists(dir.path / "config") ? dir.file("operators") : dir.path / "operators.json";
+                            ofstream out(path);
+                            out << ops.dump() << '\n';
+                            out.close();
+                            written = !out.fail();
+                        }
+                    }, order);
+                }
+                bool flat = fs::is_regular_file(dir.path / "operators.json");
+                if (result == 1) ++refused;
+                if (result == 0) ++prepared;
+                bool valid = result == 1 ? flat &&
+                    dataDirProblem(dir.data()).find("at its top level: operators.json") != string::npos &&
+                    !fs::exists(dir.file("operators")) : result == 0 && !flat &&
+                    directories(dir) && dir.read("operators") == ops && dataDirProblem(dir.data()).empty();
+                check("directory preparation beside 0.15.0 writer " + to_string(i), written && valid);
+                if (order) check("ordered 0.15.0 writer outcome", result == (order < 0 ? 1 : 0));
+            }
+            check("both 0.15.0 writer outcomes covered", refused > 0 && prepared > 0 && refused + prepared == rounds + 2);
+            cout << "directory preparation: " << refused << " refused, " << prepared << " prepared; "
+                 << chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - began).count()
+                 << " ms for all rounds" << endl;
         }
         for (const string bad : {"garbage\n", "[]\n"}) {
             TempDir dir(true);

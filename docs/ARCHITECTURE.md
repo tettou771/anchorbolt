@@ -630,6 +630,9 @@ AnchorBolt 0.8.1, or written only by `token` commands up to 0.15.0) must be
 started once with `anchorbolt-server` 0.15.0 before using this version. It is
 the last release that migrates them. This version refuses flat registry
 files and app files in `config/` without changing the directory.
+It also refuses one whose migration did not finish (`config/migrating` is
+there), and a registry in `config/` that is not a file or a link to one (a
+broken link, a directory); a missing registry is normal.
 
 If `config/apps.json` exists but cannot be read as a JSON object, `serve`
 does not start and names the file; a missing file is normal on first start. If the roster becomes

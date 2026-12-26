@@ -229,7 +229,8 @@ bool loadRegistry(const string& dataDir, Json& out) {
     out = Json{{"clients", Json::object()}, {"grants", Json::object()}};
     fs::path path = registryPath(dataDir);
     error_code ec;
-    if (!fs::exists(path, ec) && !ec) return true;
+    auto status = fs::symlink_status(path, ec);
+    if (status.type() == fs::file_type::not_found && (!ec || ec == errc::no_such_file_or_directory)) return true;
     ifstream in(path);
 #ifdef _WIN32
     // It cannot be opened in the moment it is replaced.
@@ -265,7 +266,7 @@ struct { string dataDir; FileStamp stamp; shared_ptr<const Json> reg; } g_view; 
 shared_ptr<const Json> registryView(const string& dataDir) {
     lock_guard<mutex> lock(g_viewMutex);
     FileStamp stamp = stampOf(registryPath(dataDir));
-    if (g_view.reg && g_view.dataDir == dataDir && g_view.stamp == stamp) return g_view.reg;
+    if (g_view.reg && g_view.dataDir == dataDir && g_view.stamp.exists && g_view.stamp == stamp) return g_view.reg;
     g_view.reg = nullptr;
     Json reg;
     if (!loadRegistry(dataDir, reg)) return nullptr;

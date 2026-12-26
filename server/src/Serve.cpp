@@ -473,6 +473,23 @@ int checkServeDataDir(const fs::path& dataDir) {
     return 0;
 }
 
+int prepareServeDataDir(const fs::path& dataDir) {
+    // Look again once config/ is there: a 0.15.0 operator command that ran
+    // since the first look wrote the flat layout. It holds this lock.
+    RegistryLock lock(token::operatorsGate(), token::operatorsLockPath(dataDir.string()));
+    if (lock.state() == Stored::Busy) {   // that command may still write
+        cerr << "anchorbolt-server serve: " << lock.problem() << "; not starting" << endl;
+        return 1;
+    }
+    for (const char* name : {"config", "state", "apps"}) {
+        if (!token::createRegistryDir(dataDir / name)) {
+            cerr << "anchorbolt-server serve: cannot create " << (dataDir / name).string() << "; not starting" << endl;
+            return 1;
+        }
+    }
+    return checkServeDataDir(dataDir);
+}
+
 } // namespace serveimpl
 
 using namespace serveimpl;
@@ -534,18 +551,7 @@ int cmdServe(const vector<string>& args) {
         cerr << "anchorbolt-server serve: cannot save identifier repairs; not starting" << endl;
         return 1;
     }
-    {
-        // Look again once config/ is there: a 0.15.0 operator command that ran
-        // since the first look wrote the flat layout. It holds this lock.
-        RegistryLock lock(token::operatorsGate(), token::operatorsLockPath(dataDir.string()));
-        for (const char* name : {"config", "state", "apps"}) {
-            if (!token::createRegistryDir(dataDir / name)) {
-                cerr << "anchorbolt-server serve: cannot create " << (dataDir / name).string() << "; not starting" << endl;
-                return 1;
-            }
-        }
-        if (checkServeDataDir(dataDir) != 0) return 1;
-    }
+    if (prepareServeDataDir(dataDir) != 0) return 1;
 
     g_cookieNames = httpauth::cookieNamesFor(opt.publicUrl);
     g_publicUrlSet = !opt.publicUrl.empty();

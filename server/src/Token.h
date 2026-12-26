@@ -67,7 +67,8 @@ int cmdToken(const std::vector<std::string>& args);
 namespace token {
 
 // Why this data dir cannot be used ("" = it can): registry files of the flat
-// layout before 0.8.1 at its top level, or an app's files in config/.
+// layout before 0.8.1 at its top level, an unfinished migration, invalid
+// registry file types, or an app's files in config/.
 // Changes nothing.
 std::string dataDirProblem(const std::string& dataDir);
 // Create config/, state/ or apps/ of a data dir when missing: owner-only, its

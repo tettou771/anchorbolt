@@ -21,7 +21,8 @@
 # restarts) retry 429s, pace delivery, and collapse full queues into one summary.
 # o. unreadable rosters keep live health, bound cached access, refuse startup without
 # changing health, and recover after repair; bad health is set aside. Flat
-# registries and app files in config/ refuse serve and commands unchanged.
+# registries, unfinished migrations and app files in config/ refuse serve and
+# commands unchanged.
 # An optional 0.15.0 binary exercises the upgrade through its migration.
 #
 #   scripts/dev/records-smoke.sh <path to anchorbolt binary>
@@ -1577,10 +1578,20 @@ PYCOMMAND
     expect "$* leaves the tree unchanged" \
         "$(diff -r "$dir-before" "$dir" >/dev/null; echo $?)" '^0$'
 }
-for O_CASE in flat mixed config-app; do
+for O_CASE in flat mixed config-app marker; do
     DATA=$T/o-$O_CASE
     mkdir -p "$DATA"
-    if [ "$O_CASE" = config-app ]; then
+    if [ "$O_CASE" = marker ]; then
+        "$SBIN" token operator new migrationadmin --role admin --data "$DATA" > "$T/o-marker-operator.out"
+        expect "operator created for unfinished migration" "$?" '^0$'
+        O_MARKER_OPERATOR=$(grep -o 'op-[0-9a-f]*' "$T/o-marker-operator.out" | head -1)
+        expect "unfinished migration has an operator token" "$(test -n "$O_MARKER_OPERATOR"; echo $?)" '^0$'
+        mkdir -p "$DATA/state" "$DATA/apps"
+        touch "$DATA/config/migrating"
+        mkdir "$DATA/unfinished"
+        printf '{"at":"%s","src":"app","text":"kept through migration"}\n' "$(date +%Y-%m-%dT%H:%M:%S)" > "$DATA/unfinished/$O_LOG"
+        O_PROBLEM='has a migration of the layout before AnchorBolt 0.8.1 that did not finish: config/migrating'
+    elif [ "$O_CASE" = config-app ]; then
         mkdir "$DATA/config"
         printf 'app log\n' > "$DATA/config/$O_LOG"
         O_PROBLEM="holds files of an app's folder"
@@ -1601,6 +1612,15 @@ for O_CASE in flat mixed config-app; do
     o_command_refuse "$DATA" "$O_PROBLEM" approvals list
     o_command_refuse "$DATA" "$O_PROBLEM" approvals deny ap-test
 done
+
+DATA=$T/o-broken-operator
+mkdir -p "$DATA/config"
+if ln -s missing "$DATA/config/operators.json"; then
+    o_refuse "$DATA" "cannot read $DATA/config/operators.json"
+    expect "broken operator link remains unchanged" "$(readlink "$DATA/config/operators.json")" '^missing$'
+else
+    result SKIP "o. broken operator registry (symbolic links unavailable)"
+fi
 
 if [ -n "${ANCHORBOLT_SERVER_0_15_0:-}" ]; then
     DATA=$T/o-upgrade
@@ -1640,6 +1660,22 @@ PYSHARE
         "$(cmp -s "$DATA-before/upgraded/$O_LOG" "$DATA/apps/upgraded/$O_LOG"; echo $?)" '^0$'
     expect "upgraded directory retains its shares" \
         "$(cmp -s "$DATA-before/shares.json" "$DATA/config/shares.json"; echo $?)" '^0$'
+    stop_serve TERM
+
+    DATA=$T/o-marker
+    SBIN=$ANCHORBOLT_SERVER_0_15_0
+    start_serve
+    stop_serve TERM
+    SBIN=$O_SBIN
+    expect "0.15.0 removes the unfinished migration marker" "$(test ! -e "$DATA/config/migrating"; echo $?)" '^0$'
+    expect "0.15.0 moves the remaining app folder" \
+        "$(test ! -e "$DATA/unfinished" && cmp -s "$DATA-before/unfinished/$O_LOG" "$DATA/apps/unfinished/$O_LOG"; echo $?)" '^0$'
+    start_serve
+    expect "finished migration requires login" \
+        "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "$URL/api/apps")" '^401$'
+    expect "original operator token logs in after finishing migration" \
+        "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' \
+            -H 'Content-Type: application/json' -d '{"token":"'"$O_MARKER_OPERATOR"'"}' "$URL/api/login")" '^200$'
     stop_serve TERM
 else
     result SKIP "o. upgrade through 0.15.0 (set ANCHORBOLT_SERVER_0_15_0 to its server binary)"
