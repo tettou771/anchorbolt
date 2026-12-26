@@ -472,7 +472,8 @@ vector<string> routeProblems(const vector<Registration>& seen) {
 namespace {
 // Raw HTTP probes send headers without the promised body, so an early reply
 // proves that neither a read nor 100 Continue was needed. No httplib internals.
-string rawRequest(int port, const string& request, int seconds = 5) {
+string rawRequest(int port, const string& request, int seconds = 5, bool* eof = nullptr) {
+    if (eof) *eof = false;
     struct Socket {
         socket_t fd = socket(AF_INET, SOCK_STREAM, 0);
         ~Socket() {
@@ -517,6 +518,7 @@ string rawRequest(int port, const string& request, int seconds = 5) {
     char data[4096];
     while (ready(false)) {
         auto n = recv(sock.fd, data, sizeof(data), 0);
+        if (n == 0 && eof) *eof = true;
         if (n <= 0) break;
         reply.append(data, (size_t)n);
         if (reply.size() > 64 * 1024) break;
@@ -836,8 +838,8 @@ int cmdSelftest(const vector<string>& args) {
         check("bodyless POST calls handler with empty body without reading", called && !read);
     }
 
-    // Exercise the mounted routes on loopback, in both registry modes. Only
-    // a viewer session and a share are sent; the admin enables closed mode.
+    // Exercise the mounted routes on loopback in both registry modes, with
+    // viewer, admin, share and agent credentials against the real gates.
     for (bool openMode : {false, true}) {
         try {
             struct TempDir {
@@ -1076,6 +1078,58 @@ int cmdSelftest(const vector<string>& args) {
                                "Content-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 1000000\r\n\r\n");
             check("unauthorized body refused without 100 Continue " + label,
                   reply.rfind("HTTP/1.1 401 ", 0) == 0 && reply.find("100 Continue") == string::npos);
+
+            for (const auto& route : routeTable()) {
+                if (string(route.method) != "POST" || route.maxBody) continue;
+                string path = route.pattern;
+                for (size_t at; (at = path.find("([^/]+)")) != string::npos;)
+                    path.replace(at, 7, "gate-a");
+                string name = "bodyless POST " + label + " " + path;
+                auto headers = [&](bool credential = true) {
+                    string h = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + to_string(port) + "\r\n";
+                    if (!openMode && credential) {
+                        // Logout must not invalidate the next probe's credential.
+                        string session = path == "/api/logout" ? token::mintSession(dir, "admin") : adminSession;
+                        if (session.rfind("os-", 0) != 0) throw runtime_error("cannot mint bodyless test session");
+                        h += "Cookie: abtoken=" + session + "\r\n";
+                    }
+                    return h;
+                };
+                auto hasCode = [&](const httplib::Response& res) {
+                    if (path != "/api/my/login-code" || openMode) return true;
+                    auto body = jsafe::parse(res.body);
+                    return body.is_object() && body.contains("code") && body["code"].is_string() &&
+                           !body["code"].get<string>().empty();
+                };
+                auto reference = rawResponse(rawRequest(port, headers() + "Connection: close\r\nContent-Length: 0\r\n\r\n"));
+                check(name + " reference", reference && reference->status != 400 && reference->status != 408 &&
+                      reference->status != 411 && reference->status != 500 && hasCode(*reference));
+                struct ChunkCase { const char* name; string bytes; };
+                for (const auto& c : vector<ChunkCase>{{"empty", "0\r\n\r\n"},
+                        {"hello", "5\r\nhello\r\n0\r\n\r\n"}, {"silence", ""},
+                        {"unfinished extension", "0;ext"}, {"unfinished trailer", "0\r\nX-T: a"},
+                        {"pipelined GET", "0\r\n\r\nGET /api/login/options HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"}}) {
+                    bool eof = false;
+                    string wire = headers() + "Transfer-Encoding: chunked\r\n\r\n" + c.bytes;
+                    int before = probeCalls;
+                    auto start = chrono::steady_clock::now();
+                    auto raw = rawRequest(port, wire, 2, &eof);
+                    auto elapsed = chrono::steady_clock::now() - start;
+                    auto response = rawResponse(raw);
+                    check(name + " " + c.name, reference && response && response->status == reference->status &&
+                          hasCode(*response) && response->get_header_value("Connection") == "close" &&
+                          eof && elapsed < chrono::seconds(2) && raw.find("HTTP/1.1", 1) == string::npos &&
+                          probeCalls == before);
+                }
+                auto length = rawResponse(rawRequest(port, headers() + "Connection: close\r\nContent-Length: 5\r\n\r\nhello"));
+                // The gate answers first: a login code is refused (401) in open mode.
+                check(name + " Content-Length refused", reference && length &&
+                      length->status == (reference->status == 401 ? 401 : 400));
+                if (!openMode && route.caller == Caller::Dashboard) {
+                    auto anonymous = rawResponse(rawRequest(port, headers(false) + "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 2));
+                    check(name + " anonymous refused", anonymous && anonymous->status == 401);
+                }
+            }
         } catch (const exception& e) {
             check(string("gate agreement: ") + e.what(), false);
         }

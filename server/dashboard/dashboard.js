@@ -50,8 +50,15 @@ document.getElementById('shareBadge').addEventListener('click', async () => {
 });
 
 document.getElementById('logoutBtn').addEventListener('click', async () => {
-  await fetch('/api/logout', { method: 'POST' });
-  location.reload();
+  const btn = document.getElementById('logoutBtn');
+  try {
+    const r = await fetch('/api/logout', { method: 'POST' });
+    if (!r.ok) throw new Error('logout failed');
+    location.reload();
+  } catch {
+    btn.textContent = 'logout failed';
+    setTimeout(() => { btn.textContent = 'logout'; }, 3000);
+  }
 });
 
 // The server enforces roles regardless; this only hides what a viewer

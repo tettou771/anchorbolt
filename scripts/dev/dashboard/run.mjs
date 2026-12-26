@@ -263,6 +263,20 @@ try {
   check('one-time token remains visible after refresh', await ev(`(${tokenShown}) &&
     document.getElementById('sOpToken').textContent === ${JSON.stringify(tokenText)}`));
   await click('#sClose');
+  await ev(`window.logoutFetch = window.fetch;
+    window.fetch = function(input, init) {
+      if (input === '/api/logout') {
+        window.fetch = window.logoutFetch;
+        return Promise.resolve(new Response('', {status: 500}));
+      }
+      return window.logoutFetch.call(this, input, init);
+    }`);
+  await click('#logoutBtn');
+  check('failed logout shows its error', await until(`document.getElementById('logoutBtn').textContent === 'logout failed'`));
+  check('failed logout stays signed in', await ev(`document.getElementById('login').hidden &&
+    !document.getElementById('logoutBtn').hidden && !!window.logoutFetch`));
+  await ev(`window.fetch = window.logoutFetch; delete window.logoutFetch`);
+  check('logout button resets after failure', await until(`document.getElementById('logoutBtn').textContent === 'logout'`));
   await click('#logoutBtn');
   check('logout shows the login again', await until(`!document.getElementById('login').hidden`));
 
