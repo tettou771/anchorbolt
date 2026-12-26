@@ -346,6 +346,8 @@ connection limit below serve's worker pool.
 venues or open dashboards per server. serve raises its open-file limit to fit
 the pool and its queue where the system allows; with a large `--threads`
 under systemd, also give the unit a matching `LimitNOFILE=`.
+The listen backlog follows the pool (192 by default), subject to the kernel's
+own limit.
 
 Start `serve` with `--public-url` set to the https address people use:
 

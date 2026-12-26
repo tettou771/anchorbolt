@@ -3,6 +3,7 @@
 // =============================================================================
 
 #include "ServeInternal.h"
+#include "ServeListener.h"
 #include "ServeZipWriter.h"
 
 #include "Serve.h"
@@ -462,6 +463,29 @@ private:
     chrono::steady_clock::time_point lastWarning_ = chrono::steady_clock::now() - chrono::minutes(1);
 };
 
+httplib::SocketOptions serveSocketOptions() {
+    // Live streams: a slow browser should get fewer frames, not older ones.
+    // The kernel would otherwise take megabytes of records (seconds of
+    // frames) for it before a write blocks; with this a write waits until
+    // less than 64 KB is still unsent, and the stream then picks the newest
+    // frame. Set on the listener; accepted connections inherit it. Data in
+    // flight is not limited, so downloads keep their speed.
+    // (ANCHORBOLT_TEST_NO_NOTSENT_LOWAT=1 leaves it off: a test stand-in for
+    // a platform without it, e.g. Windows; see scripts/dev/command-http-smoke.sh.)
+    // (ANCHORBOLT_TEST_SNDBUF=<bytes> sets a small send buffer: a test stand-in
+    // for a client on a slow link, where the kernel holds little of a reply;
+    // see scripts/dev/request-limits-smoke.sh.)
+    const char* testSndbuf = getenv("ANCHORBOLT_TEST_SNDBUF");
+    return [lowat = !getenv("ANCHORBOLT_TEST_NO_NOTSENT_LOWAT"),
+            sndbuf = testSndbuf ? atoi(testSndbuf) : 0](auto sock) {
+        httplib::default_socket_options(sock);
+#ifdef TCP_NOTSENT_LOWAT
+        if (lowat) httplib::set_socket_opt(sock, IPPROTO_TCP, TCP_NOTSENT_LOWAT, 64 * 1024);
+#endif
+        if (sndbuf > 0) httplib::set_socket_opt(sock, SOL_SOCKET, SO_SNDBUF, sndbuf);
+    };
+}
+
 void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                         const ServeOptions& opt, const fs::path& dataDir,
                         shared_ptr<oidc::Client> oidcClient, const atomic<bool>* precheck) {
@@ -581,26 +605,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // (headers, then a body such as a thumbnail) waits for the client's
     // delayed ACK, ~40 ms on Linux.
     svr.set_tcp_nodelay(true);
-    // Live streams: a slow browser should get fewer frames, not older ones.
-    // The kernel would otherwise take megabytes of records (seconds of
-    // frames) for it before a write blocks; with this a write waits until
-    // less than 64 KB is still unsent, and the stream then picks the newest
-    // frame. Set on the listener; accepted connections inherit it. Data in
-    // flight is not limited, so downloads keep their speed.
-    // (ANCHORBOLT_TEST_NO_NOTSENT_LOWAT=1 leaves it off: a test stand-in for
-    // a platform without it, e.g. Windows; see scripts/dev/command-http-smoke.sh.)
-    // (ANCHORBOLT_TEST_SNDBUF=<bytes> sets a small send buffer: a test stand-in
-    // for a client on a slow link, where the kernel holds little of a reply;
-    // see scripts/dev/request-limits-smoke.sh.)
-    const char* testSndbuf = getenv("ANCHORBOLT_TEST_SNDBUF");
-    svr.set_socket_options([lowat = !getenv("ANCHORBOLT_TEST_NO_NOTSENT_LOWAT"),
-                            sndbuf = testSndbuf ? atoi(testSndbuf) : 0](auto sock) {
-        httplib::default_socket_options(sock);
-#ifdef TCP_NOTSENT_LOWAT
-        if (lowat) httplib::set_socket_opt(sock, IPPROTO_TCP, TCP_NOTSENT_LOWAT, 64 * 1024);
-#endif
-        if (sndbuf > 0) httplib::set_socket_opt(sock, SOL_SOCKET, SO_SNDBUF, sndbuf);
-    });
+    svr.set_socket_options(serveSocketOptions());
     svr.new_task_queue = [n = (size_t)opt.threads, queued = opt.httpQueueSize]() -> httplib::TaskQueue* {
         return new HttpTaskQueue(n, queued);
     };

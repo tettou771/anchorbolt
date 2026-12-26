@@ -838,6 +838,8 @@ and with `TCP_NOTSENT_LOWAT` 64 KB (Linux, macOS), so a write waits while more
 than that is still unsent instead of the kernel taking megabytes ahead: a slow
 live stream gets fewer frames instead of old ones (data in flight is not
 limited, so downloads keep their speed).
+The listen backlog follows the pool (192 by default), subject to the kernel's
+own limit.
 
 **Versions.** The control poll and the live frames carry the venue's protocol
 range and AnchorBolt version like every request (the frames in their batch
