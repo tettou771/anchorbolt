@@ -73,11 +73,10 @@ namespace serveimpl {
 
 
 fs::path sinksPath(const fs::path& dataDir) {
-    return newLayout(dataDir) ? dataDir / "config" / "notify.json"
-                              : dataDir / "sinks.json";
+    return dataDir / "config" / "notify.json";
 }
 
-// (Re)build the notifier from sinks.json. Returns how many sinks are armed.
+// (Re)build the notifier from config/notify.json. Returns how many sinks are armed.
 int loadServeSinks(const fs::path& dataDir) {
     Json arr = Json::array();
     {
@@ -88,7 +87,7 @@ int loadServeSinks(const fs::path& dataDir) {
                 if (j.is_array()) arr = j;
                 else if (j.is_object() && j["sinks"].is_array()) arr = j["sinks"];
             } catch (...) {
-                logWarning("anchorbolt") << "sinks.json is not valid JSON; notify disabled";
+                logWarning("anchorbolt") << "config/notify.json is not valid JSON; notify disabled";
             }
         }
     }

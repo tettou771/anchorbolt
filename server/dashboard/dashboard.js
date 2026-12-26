@@ -2264,7 +2264,7 @@ async function openSettings() {
   loadSettingsSinks();
 }
 
-// ---- Notify tab: fleet-wide webhook sinks (sinks.json) --------------------
+// ---- Notify tab: fleet-wide webhook sinks (config/notify.json) --------------------
 // Rows are edited in place; Save all posts the whole array and re-arms the
 // notifier. Test fires the ROW AS EDITED (not as saved) so a URL can be
 // verified before committing.

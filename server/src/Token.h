@@ -14,9 +14,7 @@
 #include "RegistryLock.h"
 
 // Token management. Registries live under the data dir's config/ (human-set,
-// kept on cleanup) and state/ (machine-made, safe to wipe); a dir without
-// config/ is the legacy flat layout, which every helper here still reads and
-// writes until serve migrates it at startup.
+// kept on cleanup) and state/ (machine-made, safe to wipe).
 //
 //   config/apps.json       {app-id: {token: hash, group?, hidden?, description?,
 //                                     scheduledHours?}}
@@ -68,20 +66,14 @@ int cmdToken(const std::vector<std::string>& args);
 
 namespace token {
 
-// Flat registries removed by migration; copyTo is null for merged files.
-struct LegacyRegistry {
-    const char* name;
-    const char* copyTo;
-};
-inline constexpr LegacyRegistry kLegacyRegistries[] = {
-    {"tokens.json", nullptr}, {"groups.json", nullptr}, {"apps.json", nullptr},
-    {"operators.json", "config/operators.json"}, {"shares.json", "config/shares.json"},
-    {"sinks.json", "config/notify.json"}, {"sessions.json", "state/sessions.json"},
-    {"codes.json", "state/codes.json"}, {"approvals.json", "state/approvals.json"}
-};
-
-// Read-only layout check, before any registry access. Empty when fine.
-std::string mixedLayoutProblem(const std::string& dataDir);
+// Why this data dir cannot be used ("" = it can): registry files of the flat
+// layout before 0.8.1 at its top level, an unfinished migration, invalid
+// registry file types, or an app's files in config/.
+// Changes nothing.
+std::string dataDirProblem(const std::string& dataDir);
+// Create config/, state/ or apps/ of a data dir when missing: owner-only, its
+// entry synced; run by root, it gets the data dir's owner.
+bool createRegistryDir(const std::filesystem::path& path);
 
 // Selftest hook: replace the steady clock before using the roster, without concurrent readers.
 void setRosterClockForTest(std::function<std::chrono::steady_clock::time_point()> clock);

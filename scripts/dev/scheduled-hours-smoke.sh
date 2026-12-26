@@ -313,7 +313,7 @@ OP=$("$SBIN" token operator new opa --role operator --data "$DATA" | grep -o 'op
 VW=$("$SBIN" token operator new vw --role viewer --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
 SC=$("$SBIN" token operator new narrow --role operator --scope app:other --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
 [ -n "$TOKEN" ] && [ -n "$OP" ] && [ -n "$VW" ] && [ -n "$SC" ] || { echo "token minting failed" >&2; exit 1; }
-echo '[{"url": "http://127.0.0.1:'$HOOK_PORT'/hook"}]' > "$DATA/sinks.json"
+echo '[{"url": "http://127.0.0.1:'$HOOK_PORT'/hook"}]' > "$DATA/config/notify.json"
 JAR_OP=$T/jar-op JAR_VW=$T/jar-vw JAR_SC=$T/jar-sc
 start_serve
 login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"; login "$JAR_SC" "$SC"

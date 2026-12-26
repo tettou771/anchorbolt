@@ -20,10 +20,10 @@
 # Notification sinks (n., through the catcher on HOOK_PORT, which it stops and
 # restarts) retry 429s, pace delivery, and collapse full queues into one summary.
 # o. unreadable rosters keep live health, bound cached access, refuse startup without
-# changing health, and recover after repair; bad health is set aside, bad flat
-# registries are left untouched, and an empty data dir still starts; mixed
-# layouts stop serve and token commands unchanged, a migration marker allows
-# recovery, and moving an app named config to apps/config allows migration.
+# changing health, and recover after repair; bad health is set aside. Flat
+# registries, unfinished migrations and app files in config/ refuse serve and
+# commands unchanged.
+# An optional 0.15.0 binary exercises the upgrade through its migration.
 #
 #   scripts/dev/records-smoke.sh <path to anchorbolt binary>
 #
@@ -367,8 +367,8 @@ CTOKEN=$("$SBIN" token agent new capapp --data "$DATA" | grep -o 'tc-[0-9a-f]*' 
 SBTOKEN=$("$SBIN" token agent new sinkburst --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] && [ -n "$STOKEN" ] && [ -n "$CTOKEN" ] && [ -n "$SBTOKEN" ] \
     || { echo "token minting failed" >&2; exit 1; }
-# Fleet-wide notifications (serve moves this to config/notify.json).
-echo '[{"url": "http://127.0.0.1:'$HOOK_PORT'/hook"}]' > "$DATA/sinks.json"
+# Fleet-wide notifications.
+echo '[{"url": "http://127.0.0.1:'$HOOK_PORT'/hook"}]' > "$DATA/config/notify.json"
 start_serve
 
 # A second serve on the same port must refuse to start, not listen beside the
@@ -1557,79 +1557,129 @@ expect "bad health has one warning naming the file" \
 stop_serve TERM
 cp "$T/o-health-saved.json" "$O_HEALTH"
 
-mkdir -p "$T/o-flat/smoke"
-printf 'broken tokens\n' > "$T/o-flat/tokens.json"
-printf '{"smoke":"east"}\n' > "$T/o-flat/groups.json"
-printf '{"smoke":{"lastSeen":123,"health":{"fps":60}}}\n' > "$T/o-flat/apps.json"
-printf '{}\n' > "$T/o-flat/operators.json"
-printf 'kept\n' > "$T/o-flat/smoke/record"
-cp -R "$T/o-flat" "$T/o-flat-before"
-o_refuse "$T/o-flat" "$T/o-flat/tokens.json"
-expect "bad flat layout is entirely unchanged (except operators.lock)" \
-    "$(diff -r -x operators.lock "$T/o-flat-before" "$T/o-flat" >/dev/null; echo $?)" '^0$'
-
 O_DATA=$DATA
 O_LOG=log-$(date +%Y-%m-%d).jsonl
-o_token_refuse() {  # data dir, token subcommand and arguments
-    local dir=$1 rc name
-    shift
-    "$SBIN" token "$@" --data "$dir" > "$T/o-token.out" 2> "$T/o-token.err"; rc=$?
-    expect "token $* refuses the mixed layout" "$rc" '^1$'
-    for name in tokens.json groups.json operators.json; do
-        expect "token $* names $name" "$(grep -Fc "$name" "$T/o-token.err")" '^[1-9][0-9]*$'
-    done
-    expect "token $* leaves the mixed layout unchanged" \
+o_command_refuse() {  # data dir, expected text, command and arguments
+    local dir=$1 message=$2 rc
+    shift 2
+    rc=$(python3 -I - "$SBIN" "$dir" "$T/o-command.err" "$@" <<'PYCOMMAND'
+import subprocess, sys
+with open(sys.argv[3], "wb") as err:
+    try:
+        p = subprocess.run([sys.argv[1], *sys.argv[4:], "--data", sys.argv[2]],
+                           stdout=subprocess.DEVNULL, stderr=err, timeout=5)
+        print(p.returncode)
+    except subprocess.TimeoutExpired:
+        print("timeout")
+PYCOMMAND
+)
+    expect "$* refuses within five seconds" "$rc" '^1$'
+    expect "$* explains the layout problem" "$(grep -Fc "$message" "$T/o-command.err")" '^1$'
+    expect "$* leaves the tree unchanged" \
         "$(diff -r "$dir-before" "$dir" >/dev/null; echo $?)" '^0$'
 }
-for O_CASE in marker config-app; do
-    DATA=$T/o-mixed-$O_CASE
-    "$SBIN" token agent new mixedagent --data "$DATA" > "$T/o-agent.out"
-    expect "flat agent created for $O_CASE" "$?" '^0$'
-    "$SBIN" token operator new mixedoperator --role admin --data "$DATA" > "$T/o-operator.out"
-    expect "flat operator created for $O_CASE" "$?" '^0$'
-    mkdir "$DATA/config"
-    if [ "$O_CASE" = config-app ]; then
+for O_CASE in flat mixed config-app marker; do
+    DATA=$T/o-$O_CASE
+    mkdir -p "$DATA"
+    if [ "$O_CASE" = marker ]; then
+        "$SBIN" token operator new migrationadmin --role admin --data "$DATA" > "$T/o-marker-operator.out"
+        expect "operator created for unfinished migration" "$?" '^0$'
+        O_MARKER_OPERATOR=$(grep -o 'op-[0-9a-f]*' "$T/o-marker-operator.out" | head -1)
+        expect "unfinished migration has an operator token" "$(test -n "$O_MARKER_OPERATOR"; echo $?)" '^0$'
+        mkdir -p "$DATA/state" "$DATA/apps"
+        touch "$DATA/config/migrating"
+        mkdir "$DATA/unfinished"
+        printf '{"at":"%s","src":"app","text":"kept through migration"}\n' "$(date +%Y-%m-%dT%H:%M:%S)" > "$DATA/unfinished/$O_LOG"
+        O_PROBLEM='has a migration of the layout before AnchorBolt 0.8.1 that did not finish: config/migrating'
+    elif [ "$O_CASE" = config-app ]; then
+        mkdir "$DATA/config"
         printf 'app log\n' > "$DATA/config/$O_LOG"
+        O_PROBLEM="holds files of an app's folder"
+    else
+        [ "$O_CASE" = mixed ] && mkdir "$DATA/config"
+        printf '{"smoke":"hash"}\n' > "$DATA/tokens.json"
+        printf '{"smoke":"east"}\n' > "$DATA/groups.json"
+        printf '{}\n' > "$DATA/operators.json"
+        O_PROBLEM='has registry files of the layout before AnchorBolt 0.8.1'
     fi
     cp -R "$DATA" "$DATA-before"
-    o_refuse "$DATA" 'older flat layout'
-    for O_NAME in tokens.json groups.json operators.json; do
-        expect "mixed startup names $O_NAME" "$(grep -Fc "$O_NAME" "$T/o-start.err")" '^[1-9][0-9]*$'
-    done
-    expect "mixed startup leaves every file and directory unchanged" \
+    o_refuse "$DATA" "$O_PROBLEM"
+    expect "$O_CASE startup leaves every file and directory unchanged" \
         "$(diff -r "$DATA-before" "$DATA" >/dev/null; echo $?)" '^0$'
-    o_token_refuse "$DATA" list
-    o_token_refuse "$DATA" agent new otheragent
-    o_token_refuse "$DATA" operator revoke mixedoperator
-    o_token_refuse "$DATA" oauth list
-    if [ "$O_CASE" = marker ]; then
-        # Published config has complete copies before migration removes the originals.
-        mkdir "$DATA/state" "$DATA/apps"
-        cp "$DATA/operators.json" "$DATA/config/operators.json"
-        jq -s '.[1] as $groups | (.[0] | with_entries(.value = {token: .value})) |
-            reduce ($groups | to_entries[]) as $g (.; .[$g.key].group = $g.value)' \
-            "$DATA/tokens.json" "$DATA/groups.json" > "$DATA/config/apps.json"
-        touch "$DATA/config/migrating"
-    else
-        mkdir "$DATA/apps"
-        mv "$DATA/config" "$DATA/apps/config"
-    fi
+    o_command_refuse "$DATA" "$O_PROBLEM" token list
+    o_command_refuse "$DATA" "$O_PROBLEM" token agent new otheragent
+    o_command_refuse "$DATA" "$O_PROBLEM" token operator revoke somebody
+    o_command_refuse "$DATA" "$O_PROBLEM" approvals list
+    o_command_refuse "$DATA" "$O_PROBLEM" approvals deny ap-test
+done
+
+DATA=$T/o-broken-operator
+mkdir -p "$DATA/config"
+if ln -s missing "$DATA/config/operators.json"; then
+    o_refuse "$DATA" "cannot read $DATA/config/operators.json"
+    expect "broken operator link remains unchanged" "$(readlink "$DATA/config/operators.json")" '^missing$'
+else
+    result SKIP "o. broken operator registry (symbolic links unavailable)"
+fi
+
+if [ -n "${ANCHORBOLT_SERVER_0_15_0:-}" ]; then
+    DATA=$T/o-upgrade
+    "$ANCHORBOLT_SERVER_0_15_0" token agent new upgraded --data "$DATA" > "$T/o-old-agent.out"
+    expect "0.15.0 creates a flat agent" "$?" '^0$'
+    "$ANCHORBOLT_SERVER_0_15_0" token operator new upgradeadmin --role admin --data "$DATA" > "$T/o-old-operator.out"
+    expect "0.15.0 creates a flat operator" "$?" '^0$'
+    O_OPERATOR=$(grep -o 'op-[0-9a-f]*' "$T/o-old-operator.out" | head -1)
+    expect "0.15.0 provides an operator token" "$(test -n "$O_OPERATOR"; echo $?)" '^0$'
+    printf '{"upgraded":"east"}\n' > "$DATA/groups.json"
+    python3 -I - "$DATA/shares.json" <<'PYSHARE'
+import hashlib, json, sys, time
+with open(sys.argv[1], "w") as f:
+    json.dump({hashlib.sha256(b"sh-upgrade-smoke").hexdigest():
+               {"scope": ["east"], "created": time.strftime("%Y-%m-%d"), "expires": int(time.time()) + 3600}}, f)
+PYSHARE
+    mkdir "$DATA/upgraded"
+    printf '{"at":"%s","src":"app","text":"kept through upgrade"}\n' "$(date +%Y-%m-%dT%H:%M:%S)" > "$DATA/upgraded/$O_LOG"
+    cp -R "$DATA" "$DATA-before"
+    o_refuse "$DATA" 'has registry files of the layout before AnchorBolt 0.8.1'
+    expect "new serve leaves the 0.15.0 flat directory unchanged" \
+        "$(diff -r "$DATA-before" "$DATA" >/dev/null; echo $?)" '^0$'
+    O_SBIN=$SBIN
+    SBIN=$ANCHORBOLT_SERVER_0_15_0
     start_serve
     stop_serve TERM
-    for O_NAME in tokens.json groups.json operators.json config/migrating; do
-        expect "$O_CASE migration removes $O_NAME" "$(test ! -e "$DATA/$O_NAME"; echo $?)" '^0$'
-    done
-    expect "$O_CASE migration keeps the operator registry" \
-        "$(cmp -s "$DATA-before/operators.json" "$DATA/config/operators.json"; echo $?)" '^0$'
-    O_LIST=$("$SBIN" token list --data "$DATA")
-    expect "$O_CASE token list succeeds after migration" "$?" '^0$'
-    expect "$O_CASE token list shows the operator" "$O_LIST" 'mixedoperator'
-    expect "$O_CASE token list shows the agent" "$O_LIST" 'mixedagent'
-    if [ "$O_CASE" = config-app ]; then
-        expect "config app keeps its daily log" \
-            "$(cmp -s "$DATA-before/config/$O_LOG" "$DATA/apps/config/$O_LOG"; echo $?)" '^0$'
-    fi
-done
+    SBIN=$O_SBIN
+    start_serve
+    expect "upgraded directory requires login" \
+        "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "$URL/api/apps")" '^401$'
+    expect "original operator token logs in after upgrade" \
+        "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -c "$T/o-upgrade.cookies" \
+            -H 'Content-Type: application/json' -d '{"token":"'"$O_OPERATOR"'"}' "$URL/api/login")" '^200$'
+    expect "upgraded app retains its group" \
+        "$(curl -s --max-time 5 -b "$T/o-upgrade.cookies" "$URL/api/apps" | jq -r '.[] | select(.id == "upgraded") | .group')" '^east$'
+    expect "upgraded app retains its day file" \
+        "$(cmp -s "$DATA-before/upgraded/$O_LOG" "$DATA/apps/upgraded/$O_LOG"; echo $?)" '^0$'
+    expect "upgraded directory retains its shares" \
+        "$(cmp -s "$DATA-before/shares.json" "$DATA/config/shares.json"; echo $?)" '^0$'
+    stop_serve TERM
+
+    DATA=$T/o-marker
+    SBIN=$ANCHORBOLT_SERVER_0_15_0
+    start_serve
+    stop_serve TERM
+    SBIN=$O_SBIN
+    expect "0.15.0 removes the unfinished migration marker" "$(test ! -e "$DATA/config/migrating"; echo $?)" '^0$'
+    expect "0.15.0 moves the remaining app folder" \
+        "$(test ! -e "$DATA/unfinished" && cmp -s "$DATA-before/unfinished/$O_LOG" "$DATA/apps/unfinished/$O_LOG"; echo $?)" '^0$'
+    start_serve
+    expect "finished migration requires login" \
+        "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "$URL/api/apps")" '^401$'
+    expect "original operator token logs in after finishing migration" \
+        "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' \
+            -H 'Content-Type: application/json' -d '{"token":"'"$O_MARKER_OPERATOR"'"}' "$URL/api/login")" '^200$'
+    stop_serve TERM
+else
+    result SKIP "o. upgrade through 0.15.0 (set ANCHORBOLT_SERVER_0_15_0 to its server binary)"
+fi
 DATA=$T/o-empty
 mkdir "$DATA"
 start_serve

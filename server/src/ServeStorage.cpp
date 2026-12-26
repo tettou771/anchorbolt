@@ -79,16 +79,8 @@ shared_ptr<LogIngest> logIngestFor(const string& id) {
     return p;
 }
 
-// ---- data-dir layout (v0.8.1) ---------------------------------------------
-// config/ = human-set (kept on cleanup), state/ = machine-made (safe to wipe),
-// apps/<id>/ = per-app content (logs/screenshots; delete per client). A dir
-// without config/ is the legacy flat layout: serve migrates it at startup
-// (migrateDataDir); these helpers keep addressing the legacy spots until then
-// so the `approvals` CLI works against an un-migrated dir too.
-bool newLayout(const fs::path& dataDir) { return fs::exists(dataDir / "config"); }
-
 fs::path appContentDir(const fs::path& dataDir, const string& id) {
-    return newLayout(dataDir) ? dataDir / "apps" / id : dataDir / id;
+    return dataDir / "apps" / id;
 }
 
 // Newest-first list of an app's daily JSONL days with the given prefix, as
@@ -109,13 +101,11 @@ vector<fs::path> dailyFiles(const fs::path& dataDir, const string& app, const st
 }
 
 fs::path approvalsPath(const fs::path& dataDir) {
-    return newLayout(dataDir) ? dataDir / "state" / "approvals.json"
-                              : dataDir / "approvals.json";
+    return dataDir / "state" / "approvals.json";
 }
 
 fs::path decisionsDir(const fs::path& dataDir) {
-    return newLayout(dataDir) ? dataDir / "state" / "approval-decisions"
-                              : dataDir / "approval-decisions";
+    return dataDir / "state" / "approval-decisions";
 }
 const vector<string> kRecDayPrefixes = {"heartbeat-", "alert-"};
 const vector<string> kLogDayPrefixes = {"log-"};
@@ -498,139 +488,6 @@ int64_t parseStampName(const string& n) {
         t.tm_isdst = -1;
         return (int64_t)mktime(&t);
     } catch (...) { return 0; }
-}
-
-// One-shot layout migration to config/ + state/ + apps/ (v0.8.1). Idempotent:
-// keyed on the config/ dir existing. Runs ONLY here in serve — the CLI reads
-// whichever layout is present but never migrates, so it can't race an old
-// serve still writing the flat files.
-// Read everything first, then stage and sync the new files before publishing
-// config/ last. A failed read or write leaves the originals for another try.
-// config/migrating stays until the originals are gone and the app dirs are
-// moved, so a start after a crash in between finishes that part.
-// Returns "" on success, or a layout, read or write problem.
-string migrateDataDir(const fs::path& dataDir) {
-    // Not a valid app id: no app's directory has this name.
-    const fs::path staging = dataDir / "config~new", marker = "migrating";
-    // A filesystem that cannot sync a directory at all is no write failure.
-    auto synced = [](const fs::path& dir) {
-        errno = 0;
-        return fileutil::syncPath(dir, true) || errno == EINVAL || errno == ENOTSUP;
-    };
-    auto finish = [&]() -> string {
-        error_code ec;
-        for (auto [name, copyTo] : token::kLegacyRegistries) {
-            fs::remove(dataDir / name, ec);
-            if (ec) return "cannot write " + (dataDir / name).string();
-        }
-        // Every remaining root directory is per-app content -> apps/<id>/.
-        vector<string> dirs;
-        for (auto& e : fs::directory_iterator(dataDir, ec)) {
-            string n = e.path().filename().string();
-            if (e.is_directory() && n != "config" && n != "state" && n != "apps") dirs.push_back(n);
-        }
-        if (ec) return "cannot read " + dataDir.string();   // the marker stays for the next start
-        for (auto& n : dirs) {
-            fs::path to = dataDir / (n == "approval-decisions" ? "state" : "apps") / n;
-            fs::rename(dataDir / n, to, ec);
-            if (ec) return "cannot write " + to.string();
-        }
-        for (auto dir : {dataDir / "state", dataDir / "apps", dataDir})
-            if (!synced(dir)) return "cannot write " + dir.string();
-        fs::remove(dataDir / "config" / marker, ec);
-        if (ec) return "cannot write " + (dataDir / "config" / marker).string();
-        logNotice("anchorbolt") << "data dir migrated to config/ + state/ + apps/ ("
-                                << dirs.size() << " dir(s) moved)";
-        return {};
-    };
-    error_code ec;
-    bool hasConfig = fs::exists(dataDir / "config", ec);
-    if (ec) return "cannot read " + (dataDir / "config").string();
-    if (hasConfig) {
-        bool unfinished = fs::exists(dataDir / "config" / marker, ec);
-        if (ec) return "cannot read " + (dataDir / "config" / marker).string();
-        return unfinished ? finish() : token::mixedLayoutProblem(dataDir.string());
-    }
-    if (!fs::exists(dataDir)) return {};   // fresh dir: created lazily in new layout
-    // An operator command run in this moment writes before the move or after it.
-    RegistryLock lock(token::operatorsGate(), token::operatorsLockPath(dataDir.string()));
-    if (lock.state() != Stored::Ok)
-        logWarning("anchorbolt") << "cannot lock operators.lock; the data dir is migrated without it";
-    // Validate the registries before creating directories or moving any files.
-    Json tokens = Json::object(), groups = Json::object(), reg = Json::object();
-    for (auto [name, out] : {pair{"tokens.json", &tokens}, pair{"groups.json", &groups},
-                             pair{"apps.json", &reg}}) {
-        fs::path path = dataDir / name;
-        if (!fs::exists(path, ec) && !ec) continue;
-        string data;
-        if (fileutil::readSecretFile(path, 64 * 1024 * 1024, data) != fileutil::ReadResult::Ok)
-            return "cannot read " + path.string();
-        // apps.json also holds each app's last health.
-        *out = jsafe::parse(data, out == &reg ? jsafe::kMaxStoredNesting : jsafe::kMaxNesting);
-        if (!out->is_object()) return "cannot read " + path.string();
-    }
-    vector<pair<fs::path, string>> copies;
-    for (auto [from, to] : token::kLegacyRegistries) {
-        if (!to) continue;
-        fs::path path = dataDir / from;
-        if (!fs::exists(path, ec) && !ec) continue;
-        string data;
-        if (fileutil::readSecretFile(path, 64 * 1024 * 1024, data) != fileutil::ReadResult::Ok)
-            return "cannot read " + path.string();
-        fs::path destination = to;
-        if (destination.parent_path() == "config") destination = staging / destination.filename();
-        else destination = dataDir / destination;
-        copies.emplace_back(destination, std::move(data));
-    }
-
-    // Merge tokens.json + groups.json + apps.json(hidden) -> config/apps.json,
-    // and strip hidden out of the health cache on its way to state/.
-    Json apps = Json::object();
-    for (auto& [id, h] : tokens.items()) if (h.is_string()) apps[id]["token"] = h;
-    for (auto& [id, g] : groups.items())
-        if (g.is_string() && !g.get<string>().empty()) apps[id]["group"] = g;
-    Json health = Json::object();
-    for (auto& [id, e] : reg.items()) {
-        if (!e.is_object()) continue;
-        if (e.value("hidden", false)) apps[id]["hidden"] = true;
-        if (e.value("lastSeen", (int64_t)0) != 0)
-            health[id] = {{"lastSeen", e["lastSeen"]}, {"health", e.value("health", Json::object())}};
-    }
-    copies.emplace_back(dataDir / "state" / "apps-health.json", health.dump() + "\n");
-    copies.emplace_back(staging / "apps.json", apps.dump(2) + "\n");
-    copies.emplace_back(staging / marker, "");
-    vector<fs::path> createdFiles, createdDirs;
-    auto failed = [&](const fs::path& path) {
-        error_code ignored;
-        fs::remove_all(staging, ignored);
-        for (auto& file : createdFiles) fs::remove(file, ignored);
-        for (auto it = createdDirs.rbegin(); it != createdDirs.rend(); ++it)
-            fs::remove(*it, ignored);   // only if empty
-        return "cannot write " + path.string();
-    };
-    fs::remove_all(staging, ec);   // an interrupted attempt is rebuilt from the originals
-    if (ec) return failed(staging);
-    for (auto dir : {dataDir / "state", dataDir / "apps", staging}) {
-        bool created = fs::create_directory(dir, ec);
-        if (ec) return failed(dir);
-        if (created && dir != staging) createdDirs.push_back(dir);
-    }
-    for (auto& [path, data] : copies) {
-        bool existed = fs::exists(path, ec);
-        if (ec || !fileutil::writeAtomic(path, data, true, true)) return failed(path);
-        if (!existed && path.parent_path() != staging) createdFiles.push_back(path);
-    }
-    for (auto dir : {dataDir / "state", dataDir / "apps", staging})
-        if (!synced(dir)) return failed(dir);
-    fs::rename(staging, dataDir / "config", ec);
-    if (ec) return failed(dataDir / "config");
-    if (!synced(dataDir)) {
-        // One rename takes config/ back; if that fails too, a later start goes on from the marker.
-        fs::rename(dataDir / "config", staging, ec);
-        if (!ec) return failed(dataDir);
-        return "cannot write " + dataDir.string();
-    }
-    return finish();
 }
 
 // --- server-side retention ----------------------------------------------------

@@ -166,7 +166,7 @@ static void printHelp(bool verbose) {
         "  --oidc-ca-file <pem>  use this CA bundle instead of system trust\n"
         "  --oidc-same-origin    require both endpoints on the issuer's origin and S256\n"
         "\n"
-        "  Fleet-wide notifications: <data>/sinks.json (edited on the dashboard's\n"
+        "  Fleet-wide notifications: <data>/config/notify.json (edited on the dashboard's\n"
         "  Notify tab; same engine + presets as the venue-side 'sinks' config, plus\n"
         "  per-sink 'scope' [groups / app:<id>] and serve-only events approval /\n"
         "  offline / online).\n";

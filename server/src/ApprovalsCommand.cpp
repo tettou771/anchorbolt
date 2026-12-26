@@ -98,6 +98,11 @@ int cmdApprovals(const std::vector<std::string>& args) {
         dataDir = datadir::resolveDataDir(dataDir, &err);
         if (dataDir.empty()) { cerr << err << endl; return 1; }
     }
+    string problem = token::dataDirProblem(dataDir);
+    if (!problem.empty()) {
+        cerr << "anchorbolt-server approvals: " << problem << endl;
+        return 1;
+    }
     if (!fs::exists(dataDir)) {
         // A missing dir would silently read as "no pending approvals"; say so.
         cerr << "data directory not found: " << dataDir << endl;
