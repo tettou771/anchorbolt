@@ -351,6 +351,10 @@ int cmdStart(const vector<string>& args) {
     // Env token sits between config (tokenFile) and the --token flag.
     if (const char* envTok = getenv("ANCHORBOLT_TOKEN")) opt.token = envTok;
     if (!parseArgs(args, opt)) return 1;
+    if (string err = proto::testRangeError(); !err.empty()) {
+        cerr << "anchorbolt start: " << err << endl;
+        return 1;
+    }
     const bool pairArg = opt.pairCodeSet;  // now that flags are parsed
     if (opt.noDisk) {
         if (!opt.logDir.empty() || opt.logKeepSet) {

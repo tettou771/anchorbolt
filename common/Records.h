@@ -1,7 +1,7 @@
 #pragma once
 
 // Records: the wire shape shared by `start` (venue spool) and `serve`
-// (ingest); the protocol number and errors are in Proto.h, the framing in
+// (ingest); protocol ranges and errors are in Proto.h, the framing in
 // Frames.h, the whole wire in docs/PROTOCOL.md. Every heartbeat, event,
 // thumbnail, status image and remote desktop report is a record with a
 // sequence number and the venue time it was made; the venue spools it on
@@ -9,7 +9,8 @@
 // it.
 //
 //   POST /api/v/<app>/records   Content-Type: application/vnd.anchorbolt.frames
-//     item 0: {"proto":0, "version", "spool", "from", "sentAt"}, no body
+//     item 0: {"proto", "protoMin", "protoMax", "version", "spool", "from",
+//              "sentAt"}, no body
 //     item n: {"seq", "at", "kind", "name"?, "event"?, "responding"?,
 //              "screenshots"?} + the record's body:
 //       heartbeat       JSON {"app", "venue"}: the app's health reply (minus
@@ -21,8 +22,9 @@
 //       anything else   stored as opaque bytes, never notified
 //
 // Reply (200, or 507 when the server could not store everything):
-//   {"ok", "proto":0, "spool", "seq":<every seq up to this is stored or
-//    settled>, "ahead":[[a,b],...] (stored or settled ranges past seq),
+//   {"ok", "proto", "protoMin", "protoMax", "spool",
+//    "seq":<every seq up to this is stored or settled>,
+//    "ahead":[[a,b],...] (stored or settled ranges past seq),
 //    "refused":[seq...]}
 // Settled without being stored: a refused record, or a seq below "from".
 // The server deduplicates by (spool, seq), so a resend is harmless.

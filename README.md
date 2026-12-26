@@ -61,10 +61,9 @@ and notification parts work for any program you can launch.
 AnchorBolt builds two binaries from one repository (two TrussC projects). On the **venue machine**
 you run `anchorbolt`, the supervisor; on **your server** you run
 `anchorbolt-server`, the fleet dashboard. Both ends of the protocol live in the
-same codebase. During development the wire carries proto 0, and the two
-connect only when they run the same AnchorBolt version; a numbered, versioned
-protocol will come later. Each binary refuses the other's commands and names
-the right one.
+same codebase, and the two connect when they speak a common
+[protocol number](docs/PROTOCOL.md#protocol-numbers); their AnchorBolt versions
+may differ. Each binary refuses the other's commands and names the right one.
 
 ```bash
 # on the venue machine — supervise the app, phone home
