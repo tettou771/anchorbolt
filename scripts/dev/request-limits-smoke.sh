@@ -460,6 +460,24 @@ def count_limit():
     if limit != 32:
         raise RuntimeError("server did not inherit soft limit 32")
     return count, limit
+def settled():
+    # serve also opens files for a moment (its watchers every 2 s; glibc reads
+    # the CPU count once while the worker pool grows): the smallest of a few
+    # samples counts only the descriptors that stay.
+    samples = []
+    for _ in range(5):
+        samples.append(count_limit())
+        time.sleep(0.004)
+    return min(samples)
+def is_accepted(sock):
+    # The server's end of this very connection has an inode only once accept()
+    # returned it. (Any new descriptor would do for a count, also one of those above.)
+    peer = sock.getsockname()[1]
+    for line in pathlib.Path("/proc/net/tcp").read_text().splitlines()[1:]:
+        row = line.split()
+        if int(row[1].split(":")[1], 16) == port and int(row[2].split(":")[1], 16) == peer:
+            return row[9] != "0"
+    return False
 def pump(deadline):
     now = time.monotonic()
     for sock in holders:
@@ -476,7 +494,7 @@ try:
     while True:
         if time.monotonic() >= deadline:
             raise RuntimeError("FD target not reached within 30 s")
-        count, limit = count_limit()
+        count, limit = settled()
         if count == limit - 1:
             break
         if count >= limit:
@@ -485,7 +503,7 @@ try:
             sock = holders.pop()
             del next_byte[sock]
             sock.close()
-            while count_limit()[0] >= limit and time.monotonic() < deadline:
+            while settled()[0] >= limit and time.monotonic() < deadline:
                 pump(deadline)
             continue
         if opened >= 30:
@@ -497,9 +515,9 @@ try:
         next_byte[sock] = time.monotonic() + 1
         # Do not mistake completion of the TCP handshake for accept().
         accepted = min(deadline, time.monotonic() + 2)
-        while count_limit()[0] <= count and time.monotonic() < accepted:
+        while not is_accepted(sock) and time.monotonic() < accepted:
             pump(accepted)
-        if count_limit()[0] <= count:
+        if not is_accepted(sock):
             raise RuntimeError("holder was not accepted within 2 s")
     print(f"  h. {len(holders)} holders, fd={count}/{limit}, reached in {time.monotonic() - start:.3f}s", flush=True)
     (scratch / "holders.ready").touch()
