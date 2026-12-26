@@ -3,8 +3,9 @@
 // clicking through the wall, an app's detail view (thumbnail, time slider,
 // status image, live view), the approvals panel and every settings tab
 // causes no CSP or Trusted Types violation and no script error.
-// The app sends CPU %; the optional second app (no CPU fields) shows none.
-//   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir> [app id without CPU]
+// The app sends CPU % with no caps; the optional second app (no CPU fields)
+// refuses commands but keeps images. Its detail view must send no tool commands.
+//   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir> [refusing app id without CPU]
 // Env: CHROME_TMPDIR (a short dir; Chrome's sockets live there), CDP_PORT
 // (Chrome's debugging port, supplied by dashboard-smoke.sh via lib/ports.sh).
 // SMOKE_PORT_MIN / SMOKE_PORT_MAX set the automatic range in that script.
@@ -180,6 +181,9 @@ try {
   // 3. The detail view.
   await click(`#app-${APP}`);
   check('detail open', await until(`!document.getElementById('detail').hidden`));
+  check('missing caps: Restart and tool console shown', await until(`
+    !document.getElementById('dBtns').hidden && !document.getElementById('dRestart').hidden &&
+    document.getElementById('dConsole').getClientRects().length > 0`));
   check('status image loads', await until(`(() => { const i = document.querySelector('#dImages figure img');
     return i && i.complete && i.naturalWidth > 0; })()`));
   check('a graph is drawn', await until(`!!document.querySelector('#dGraphs .graph canvas')`));
@@ -215,16 +219,83 @@ try {
   await failsVisibly('#shareBadge', '/api/share/exit', 'leaving failed');
   await click('#dClose');
 
-  // An app whose health has no CPU fields: no CPU in the stats line, no graph.
+  // No CPU fields, and explicit refusals. Watch fetches before opening the
+  // detail, including its initial loadTools, the screenshot and the live view.
   if (APP2) {
     check('second app on the wall', await until(`!!document.getElementById('app-${APP2}')`));
+    await ev(`(() => {
+      window.refusalFetch = window.fetch;
+      window.refusalCommands = [];
+      window.refusalRefreshes = 0;
+      window.fetch = async (input, init) => {
+        if (input === ${JSON.stringify('/api/command/' + APP2)}) {
+          try { window.refusalCommands.push(JSON.parse(init.body).action); }
+          catch { window.refusalCommands.push('unparseable'); }
+        }
+        const response = await window.refusalFetch.call(window, input, init);
+        if (input !== '/api/apps') return response;
+        window.refusalRefreshes++;
+        if (!window.refusalLift) return response;
+        const apps = await response.json();   // as if the venue came back without the option
+        const app = apps.find(a => a.id === ${JSON.stringify(APP2)});
+        Object.assign(app.health.venue.caps, {call: true, control: window.refusalLift === 'control'});
+        return new Response(JSON.stringify(apps), {status: response.status, headers: response.headers});
+      };
+    })()`);
     await click(`#app-${APP2}`);
     check('no-CPU app: stats line without CPU', await until(`detailId === ${JSON.stringify(APP2)} && /fps/.test(document.getElementById('dStats').textContent) &&
           !/CPU/.test(document.getElementById('dStats').textContent)`),
           await ev(`document.getElementById('dStats').textContent`));
     check('no-CPU app: no CPU graph', await until(`(${labels})[0] === 'fps' && !(${labels}).includes('CPU (%)')`),
           await ev(`(${labels}).join('|')`));
+    check('refusing app: Live and Screenshot shown', await until(`
+      !document.getElementById('dBtns').hidden && !document.getElementById('dLiveBtn').hidden &&
+      !document.getElementById('dShot').hidden`));
+    check('refusing app: Restart, Update, Rollback and Reboot hidden', await ev(`
+      ['dRestart', 'dUpdate', 'dRollback', 'dReboot'].every(id => document.getElementById(id).hidden)`));
+    check('refusing app: tool console not displayed', await ev(`
+      getComputedStyle(document.getElementById('dConsole')).display === 'none'`));
+    check('refusing app: MCP line names the refusals', await ev(`
+      document.getElementById('dMcp').textContent.includes('refused at the venue: restart, tool calls, update')`));
+    // Capture the download target so Chrome need not save a file or open its
+    // download UI; fetch that same URL to check the stored thumbnail exists.
+    await ev(`window.refusalDownload = triggerDownload;
+      window.refusalShot = null;
+      triggerDownload = (href, filename) => { window.refusalShot = {href, filename}; }`);
+    await click('#dShot');
+    check('refusing app: Screenshot uses the stored thumbnail', await until(`
+      window.refusalShot && window.refusalShot.href.startsWith(${JSON.stringify('/api/thumb/' + APP2 + '?dl=')})`));
+    check('refusing app: screenshot thumbnail is available', await ev(`(async () => {
+      if (!window.refusalShot) return false;
+      const response = await fetch(window.refusalShot.href);
+      return response.ok && (response.headers.get('Content-Type') || '').startsWith('image/jpeg') &&
+        (await response.blob()).size > 0;
+    })()`));
+    await ev(`triggerDownload = window.refusalDownload; delete window.refusalDownload`);
+    await click('#dLiveBtn');
+    check('refusing app: live picture still loads', await until(`(() => {
+      const i = document.getElementById('dLiveImg');
+      return !document.getElementById('dLiveWrap').hidden && i.complete && i.naturalWidth > 0 && i.src.startsWith('blob:');
+    })()`, 15000));
+    check('refusing app: control toggle hidden even with control:true', await ev(`
+      document.getElementById('dCtlToggle').hidden && !document.getElementById('dCtl').checked`));
+    const refreshes = await ev('window.refusalRefreshes');
+    check('refusing app: dashboard refreshes while live is open', await until(`window.refusalRefreshes > ${refreshes}`));
+    check('refusing app: control toggle stays hidden after refresh', await ev(`document.getElementById('dCtlToggle').hidden`));
+    check('refusing app: no list_tools or call command sent', await ev(`
+      window.refusalCommands.length === 0`), await ev('window.refusalCommands.join(", ")'));
+    // The refusal ends while the detail view and live are open: tools are
+    // listed first, control comes back once the app's input tools are known.
+    await ev(`window.refusalLift = 'call'`);
+    check('refusal lifted: tool console shown and its tools asked for', await until(`
+      document.getElementById('dConsole').getClientRects().length > 0 && window.refusalCommands.includes('list_tools')`));
+    check('refusal lifted: no control toggle before the input tools are known', await ev(`document.getElementById('dCtlToggle').hidden`));
+    await ev(`window.refusalLift = 'control'`);
+    check('refusal lifted: control toggle shown', await until(`!document.getElementById('dCtlToggle').hidden`));
+    check('refusal lifted: the tools were asked for once', await ev(`window.refusalCommands.join() === 'list_tools'`), await ev('window.refusalCommands.join()'));
+    await click('#dLiveClose');
     await click('#dClose');
+    await ev(`window.fetch = window.refusalFetch; delete window.refusalFetch`);
   }
 
   // 4. Approvals and the settings tabs (each pane loads its list).

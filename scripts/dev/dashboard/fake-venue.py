@@ -4,9 +4,10 @@
 # thumbnails and a status image, and streams live frames all the time (the
 # server keeps the newest; a dashboard that watches gets them). Its health
 # has CPU % (cpuPercent, cpuThreadMaxPercent) unless --no-cpu is given, like
-# an app built with a TrussC that reports no CPU time. Runs until killed.
+# an app built with a TrussC that reports no CPU time. --monitor-only advertises
+# refused commands while keeping images available. Runs until killed.
 #
-#   fake-venue.py <server url> <app id> <agent token> <AnchorBolt version> [--no-cpu]
+#   fake-venue.py <server url> <app id> <agent token> <AnchorBolt version> [--no-cpu] [--monitor-only]
 import base64
 import json
 import math
@@ -21,6 +22,7 @@ from abwire import frame, proto_fields  # noqa: E402
 
 URL, APP, TOKEN, VER = sys.argv[1:5]
 CPU = "--no-cpu" not in sys.argv[5:]
+MONITOR_ONLY = "--monitor-only" in sys.argv[5:]
 PROTO = proto_fields()
 FRAMES = "application/vnd.anchorbolt.frames"
 # A 64x36 JPEG, one colour.
@@ -83,11 +85,18 @@ while True:
         # second apart give the detail view its time slider.
         items = []
         health = {"app": {"fps": 60, "frameCount": seq}, "venue": {}}
+        heartbeat = {"responding": True, "screenshots": True}
+        if MONITOR_ONLY:
+            # Keep control true to check that call:false hides input even if a
+            # venue still advertises the presence of its mouse/keyboard tools.
+            health["venue"]["caps"] = {"control": True, "call": False, "restart": False,
+                                       "update": False, "reboot": False,
+                                       "screenshots": True, "mcp": "Control"}
+            heartbeat["refuses"] = ["restart", "update", "call", "reboot"]
         if CPU:   # a multi-threaded app: more than one core in all
             health["venue"]["cpuPercent"] = round(135 + 10 * math.sin(now / 5), 1)
             health["venue"]["cpuThreadMaxPercent"] = round(80 + 10 * math.sin(now / 3), 1)
-        for kind, extra, body in (("heartbeat", {"responding": True, "screenshots": True},
-                                   json.dumps(health).encode()),
+        for kind, extra, body in (("heartbeat", heartbeat, json.dumps(health).encode()),
                                   ("thumb", {}, JPEG),
                                   ("image", {"name": "cam"}, JPEG)):
             seq += 1

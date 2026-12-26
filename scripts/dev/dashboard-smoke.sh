@@ -2,7 +2,7 @@
 # Dashboard smoke test: the page, its files and its headers. A stand-in
 # venue (dashboard/fake-venue.py) gives the server one app with heartbeats
 # (with CPU %), thumbnails, a status image and live frames; a second one an
-# app whose health has no CPU fields. Checks:
+# app whose health has no CPU fields and refuses all four command groups. Checks:
 #   a. headers: the dashboard (/) and the webhook guide (/help/notify) with
 #      their Content-Security-Policy, X-Content-Type-Options,
 #      Referrer-Policy, X-Frame-Options, Cross-Origin-Opener-Policy and
@@ -16,7 +16,9 @@
 #      an operator token, then the wall, the app's detail view (thumbnail,
 #      time slider, status image, graph, CPU in the stats line and its
 #      graph right after fps; neither for the app without CPU fields, live
-#      view), approvals and every
+#      view), refused command controls hidden while Live/Screenshot stay usable,
+#      no tool list or call sent to the refusing app, missing caps still allowed,
+#      approvals and every
 #      settings tab, own-name re-creation across refresh, the webhook guide, logout; a thumbnail
 #      opened on its own. Zero CSP or Trusted Types violations, console
 #      errors or exceptions throughout
@@ -60,7 +62,7 @@ mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
 DATA=$T/data
 URL=http://127.0.0.1:$PORT
 APP=smoke-app
-APP2=smoke-nocpu   # health without cpuPercent / cpuThreadMaxPercent
+APP2=smoke-nocpu   # no CPU fields; all four command groups refused
 
 SERVE_PID=
 VENUE_PID=
@@ -140,7 +142,7 @@ ours || { echo "serve did not start within 30 s, or another server answers on $P
 python3 -I "$HERE/dashboard/fake-venue.py" "$URL" "$APP" "$ATOKEN" "$VER" > "$T/venue.log" 2>&1 &
 VENUE_PID=$!; ab_track_pid "$VENUE_PID"
 VENUE_START=$(pstart "$VENUE_PID")
-python3 -I "$HERE/dashboard/fake-venue.py" "$URL" "$APP2" "$ATOKEN2" "$VER" --no-cpu > "$T/venue2.log" 2>&1 &
+python3 -I "$HERE/dashboard/fake-venue.py" "$URL" "$APP2" "$ATOKEN2" "$VER" --no-cpu --monitor-only > "$T/venue2.log" 2>&1 &
 VENUE2_PID=$!; ab_track_pid "$VENUE2_PID"
 VENUE2_START=$(pstart "$VENUE2_PID")
 
