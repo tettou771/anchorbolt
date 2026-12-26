@@ -18,6 +18,8 @@
 #include <TrussC.h>
 
 #include <atomic>
+#include <charconv>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -33,6 +35,8 @@ using namespace tc;
 namespace fs = std::filesystem;
 
 namespace {
+
+function<chrono::steady_clock::time_point()> g_rosterClockForTest;
 
 RegistryLock::Gate sessionsGate, codesGate, sharesGate, appsGate;
 
@@ -194,79 +198,135 @@ Json loadApps(const string& dataDir, bool* bad = nullptr) {
     return out;
 }
 
+constexpr int kRosterMaxUnreadableSec = 120;
+
+// ANCHORBOLT_TEST_ROSTER_LIMIT_SEC replaces the two minutes: a TEST HOOK ONLY.
+int rosterLimitSec() {
+    static const int limit = [] {
+        const char* v = getenv("ANCHORBOLT_TEST_ROSTER_LIMIT_SEC");
+        int n = 0;
+        if (v) {
+            auto end = v + strlen(v);
+            auto parsed = from_chars(v, end, n);
+            if (parsed.ec == errc{} && parsed.ptr == end && n > 0) return n;
+        }
+        return kRosterMaxUnreadableSec;
+    }();
+    return limit;
+}
+
 // The parsed roster, kept between requests: agent auth reads it on every
 // ingest request, and parsing it each time costs O(apps) per request. Reused
 // while the registry files' stamps are unchanged; any write (serve's own or
 // `anchorbolt-server token ...` beside it) changes them. A read racing a write may
 // cache the new content under the old stamp; the next call just reloads. A
 // read that fails (unreadable, not valid JSON) is never cached: the previous
-// roster stays in use, or, with none, this call denies and the next one reads
-// again.
+// roster stays available for display, and briefly for access checks. With
+// none, this call denies and the next one reads again.
 struct AppsCache {
     string dataDir;
     bool layoutNew = false;
     FileStamp a, b;                     // apps.json, or tokens.json + groups.json
     shared_ptr<const Json> apps;
+    optional<chrono::steady_clock::time_point> unreadableSince;
+    bool limitLogged = false;
 };
 mutex g_appsCacheMutex;
 AppsCache g_appsCache;
 
-shared_ptr<const Json> appsView(const string& dataDir, bool* unreadable = nullptr) {
+void rosterReadable(const string& dataDir, bool nl) {
+    logNotice("anchorbolt") << "the app registry can be read again: "
+                           << (fs::path(dataDir) / (nl ? "config/apps.json" : "tokens.json + groups.json")).string();
+}
+
+shared_ptr<const Json> appsView(const string& dataDir, bool* unreadable = nullptr, bool* expired = nullptr) {
     if (unreadable) *unreadable = false;
+    if (expired) *expired = false;
     bool nl = newLayout(dataDir);
     fs::path d(dataDir);
     FileStamp a = stampOf(nl ? d / "config" / "apps.json" : d / "tokens.json");
     FileStamp b = nl ? FileStamp{} : stampOf(d / "groups.json");
-    lock_guard<mutex> lock(g_appsCacheMutex);
+    unique_lock<mutex> lock(g_appsCacheMutex);
     AppsCache& c = g_appsCache;
     bool same = c.apps && c.dataDir == dataDir && c.layoutNew == nl;
+    bool recovered = same && c.limitLogged;
     // Blank stamps after a save force another read, even if stat now fails.
-    if (same && (!nl || c.a.exists) && c.a == a && c.b == b) return c.apps;
+    bool unchanged = same && (c.a.exists || (!nl && c.b.exists)) && c.a == a && c.b == b;
     bool bad = false;
-    auto fresh = make_shared<const Json>(loadApps(dataDir, &bad));
+    auto fresh = unchanged ? c.apps : make_shared<const Json>(loadApps(dataDir, &bad));
     if (bad) {
         if (unreadable) *unreadable = true;
-        return same ? c.apps : fresh;
+        bool passed = false, report = false;
+        if (same) {
+            auto now = g_rosterClockForTest ? g_rosterClockForTest() : chrono::steady_clock::now();
+            if (!c.unreadableSince) c.unreadableSince = now;
+            passed = now - *c.unreadableSince >= chrono::seconds(rosterLimitSec());
+            report = passed && !c.limitLogged;
+            if (report) c.limitLogged = true;
+        }
+        if (expired) *expired = passed;
+        auto view = same ? c.apps : fresh;
+        lock.unlock();
+        if (report)
+            logError("anchorbolt") << "the app registry has been unreadable for more than " << rosterLimitSec()
+                << " s: venue requests are refused until it can be read: "
+                << (d / (nl ? "config/apps.json" : "tokens.json + groups.json")).string();
+        return view;
     }
     c.dataDir = dataDir;
     c.layoutNew = nl;
     c.a = a;
     c.b = b;
     c.apps = fresh;
-    return c.apps;
+    c.unreadableSince.reset();
+    c.limitLogged = false;
+    lock.unlock();
+    if (recovered) rosterReadable(dataDir, nl);
+    return fresh;
+}
+
+// Access decisions share one cutoff; descriptive views keep the last roster.
+shared_ptr<const Json> appsAccessView(const string& dataDir, bool* unreadable) {
+    bool expired = false;
+    auto view = appsView(dataDir, unreadable, &expired);
+    static const auto empty = make_shared<const Json>(Json::object());
+    return expired ? empty : view;
 }
 
 bool saveApps(const string& dataDir, const Json& apps) {
-    if (newLayout(dataDir)) {
+    bool nl = newLayout(dataDir), ok;
+    if (nl) {
         error_code ec;
         fs::create_directories(fs::path(dataDir) / "config", ec);
-        bool ok = saveRegistry(dataDir, fs::path(dataDir) / "config" / "apps.json", apps);
-        // The roster just saved is what a later failed read falls back to; the
-        // blank stamps make the next call read the file. After a failed save
-        // nothing is kept: the cached roster may be older than the file.
-        lock_guard<mutex> lock(g_appsCacheMutex);
-        AppsCache& c = g_appsCache;
-        c = AppsCache{};
-        if (ok) {
-            c.dataDir = dataDir;
-            c.layoutNew = true;
-            c.apps = make_shared<const Json>(apps);
+        ok = saveRegistry(dataDir, fs::path(dataDir) / "config" / "apps.json", apps);
+    } else {
+        Json tokens = Json::object(), groups = Json::object();
+        for (auto& [id, e] : apps.items()) {
+            if (!e.is_object()) continue;
+            if (e.contains("token")) tokens[id] = e["token"];
+            string g = jsafe::str(e, "group");
+            if (!g.empty()) groups[id] = g;
         }
-        return ok;
+        ok = saveRegistry(dataDir, fs::path(dataDir) / "tokens.json", tokens) &&
+             saveRegistry(dataDir, fs::path(dataDir) / "groups.json", groups);
     }
-    {
-        lock_guard<mutex> lock(g_appsCacheMutex);
-        g_appsCache.apps.reset();   // belt and braces: the stamp changes too
+    // The roster just saved is what a later failed read falls back to; the
+    // blank stamps make the next call read the file. After a failed save
+    // nothing is kept: the cached roster may be older than the file.
+    unique_lock<mutex> lock(g_appsCacheMutex);
+    AppsCache& c = g_appsCache;
+    bool recovered = ok && c.dataDir == dataDir && c.layoutNew == nl && c.limitLogged;
+    c = AppsCache{};
+    // Legacy writes split the roster; reload that view instead of caching
+    // fields that the old layout cannot persist.
+    if (ok && nl) {
+        c.dataDir = dataDir;
+        c.layoutNew = nl;
+        c.apps = make_shared<const Json>(apps);
     }
-    Json tokens = Json::object(), groups = Json::object();
-    for (auto& [id, e] : apps.items()) {
-        if (!e.is_object()) continue;
-        if (e.contains("token")) tokens[id] = e["token"];
-        string g = e.value("group", "");
-        if (!g.empty()) groups[id] = g;
-    }
-    return saveRegistry(dataDir, fs::path(dataDir) / "tokens.json", tokens) &&
-           saveRegistry(dataDir, fs::path(dataDir) / "groups.json", groups);
+    lock.unlock();
+    if (recovered) rosterReadable(dataDir, nl);
+    return ok;
 }
 
 // Load, change, save operators.json, under the lock that every writer of it
@@ -522,6 +582,10 @@ vector<string> parseScopeArg(const string& csv) {
 
 namespace token {
 
+void setRosterClockForTest(function<chrono::steady_clock::time_point()> clock) {
+    g_rosterClockForTest = std::move(clock);
+}
+
 string lastRegistryProblem() { return g_registryProblem; }
 
 // A session lasts as long as its cookie (Max-Age 30 days).
@@ -532,7 +596,7 @@ constexpr int64_t kSessionTtlSec = 30 * 24 * 3600;
 bool verify(const string& dataDir, const string& appId, const string& tok, bool* unreadable) {
     if (unreadable) *unreadable = false;
     bool bad = false;
-    auto view = appsView(dataDir, &bad);
+    auto view = appsAccessView(dataDir, &bad);
     const Json& apps = *view;
     auto it = apps.find(appId);
     if (it != apps.end() && it->is_object()) {
@@ -547,7 +611,7 @@ optional<string> resolveAgent(const string& dataDir, const string& tok, bool* un
     if (unreadable) *unreadable = false;
     if (tok.empty()) return nullopt;
     bool bad = false;
-    auto view = appsView(dataDir, &bad);
+    auto view = appsAccessView(dataDir, &bad);
     const Json& apps = *view;
     string hash = sha::sha256Hex(tok);
     for (auto& [app, e] : apps.items())
@@ -598,7 +662,7 @@ bool revokeAgent(const string& dataDir, const string& appId, Stored* how) {
 }
 
 Json listAgents(const string& dataDir, bool* unreadable) {
-    auto view = appsView(dataDir, unreadable);
+    auto view = appsAccessView(dataDir, unreadable);
     const Json& apps = *view;
     Json out = Json::array();
     for (auto& [app, e] : apps.items()) {
@@ -1172,7 +1236,7 @@ Json loadGroups(const string& dataDir) {
 string groupOf(const string& dataDir, const string& appId, bool* unreadable) {
     if (unreadable) *unreadable = false;
     bool bad = false;
-    auto view = appsView(dataDir, &bad);
+    auto view = unreadable ? appsAccessView(dataDir, &bad) : appsView(dataDir);
     auto it = view->find(appId);
     if (it != view->end() && it->is_object()) return it->value("group", "");
     if (unreadable) *unreadable = bad;

@@ -19,7 +19,7 @@
 # d3. a clean TERM restart skips no seq.
 # Notification sinks (n., through the catcher on HOOK_PORT, which it stops and
 # restarts) retry 429s, pace delivery, and collapse full queues into one summary.
-# o. unreadable rosters keep live health and delivery, refuse startup without
+# o. unreadable rosters keep live health, bound cached access, refuse startup without
 # changing health, and recover after repair; bad health is set aside, bad flat
 # registries are left untouched, and an empty data dir still starts.
 #
@@ -1506,7 +1506,58 @@ for O_MODE in garbage permissions; do
         "$(jq -r --slurpfile got "$T/o-health-repaired.json" '.smoke.health == $got[0]' "$T/o-health-saved.json")" '^true$'
 done
 
+log "o. cached roster access expires, queued records survive repair"
 stop_serve TERM
+O_LINES=$(wc -l < "$T/serve.log")
+ANCHORBOLT_TEST_ROSTER_LIMIT_SEC=3 start_serve
+expect "startup warns about the roster test switch" \
+    "$(tail -n +$((O_LINES + 1)) "$T/serve.log" | grep 'test switches' | grep -c 'ANCHORBOLT_TEST_ROSTER_LIMIT_SEC')" '^1$'
+O_SEQ=$(o_seq)
+start_venue
+ab_wait_until 45 o_delivered || { result FAIL "o. venue records did not arrive"; exit 1; }
+O_SEQ=$(o_seq)
+printf 'broken roster\n' > "$O_ROSTER"
+# A real venue batch must still arrive in the initial grace period.
+ab_wait_until 2 o_delivered || result FAIL "o. no venue delivery during roster grace"
+sleep 4
+# Auth runs before decoding the body. Check the venue error envelope as well
+# as HTTP status, so an accidental 401 cannot pass as a temporary refusal.
+o_probe() {
+    curl -s --max-time 5 -w ' %{http_code}' -X POST "$URL/api/v/smoke/records" \
+        -H "Authorization: Bearer $TOKEN" -H "Content-Type: $FRAMES" -d ''
+}
+expect "expired roster returns 500 server_error, not 401" "$(err_shape "$(o_probe)" server_error 500)" '^500 '
+expect "expired admin agents returns 500" \
+    "$(o_get -o /dev/null -w '%{http_code}' "$URL/api/admin/agents")" '^500$'
+O_SEQ=$(o_seq)
+sleep 2
+expect "venue records stop while roster access is expired" "$(o_seq)" "^$O_SEQ$"
+expect "roster limit is logged once in this failure run" \
+    "$(tail -n +$((O_LINES + 1)) "$T/serve.log" | grep -F "$O_ROSTER" | grep -c 'the app registry has been unreadable for more than 3 s: venue requests are refused until it can be read')" '^1$'
+cp "$T/o-roster.json" "$O_ROSTER"
+ab_wait_until 45 o_delivered || result FAIL "o. venue did not resume after roster repair"
+settle_and_check "o. roster repair delivers every queued record"
+expect "roster recovery is logged once" \
+    "$(tail -n +$((O_LINES + 1)) "$T/serve.log" | grep -F "$O_ROSTER" | grep -c 'the app registry can be read again')" '^1$'
+# Another failure run must expire independently; a readable revocation then
+# changes the temporary server error to a definite invalid credential.
+printf 'broken roster again\n' > "$O_ROSTER"
+o_probe > /dev/null
+sleep 4
+expect "second roster failure returns 500" "$(err_shape "$(o_probe)" server_error 500)" '^500 '
+expect "second failure run has its own single limit log" \
+    "$(tail -n +$((O_LINES + 1)) "$T/serve.log" | grep -F "$O_ROSTER" | grep -c 'the app registry has been unreadable for more than 3 s:')" '^2$'
+jq 'del(.smoke.token)' "$T/o-roster.json" > "$T/o-revoked.json"
+mv "$T/o-revoked.json" "$O_ROSTER"
+expect "repaired roster without the token returns 401" "$(err_shape "$(o_probe)" unauthorized 401)" '^401 '
+O_SEQ=$(o_seq)
+cp "$T/o-roster.json" "$O_ROSTER"
+# A venue that saw the brief 401 retries credentials after 60 seconds.
+ab_wait_until 90 o_delivered || result FAIL "o. venue did not resume after token restore"
+settle_and_check "o. token restore delivers every queued record"
+kill_venue_hard
+
+stop_serve TERM                      # later scenarios use the normal limit
 cp "$O_HEALTH" "$T/o-health-saved.json"
 printf 'broken health\n' > "$O_HEALTH"
 cp "$O_HEALTH" "$T/o-health-bad"

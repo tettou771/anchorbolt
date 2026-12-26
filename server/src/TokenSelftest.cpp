@@ -49,7 +49,7 @@ struct TempDir {
     Json read(const string& name) const {
         if (!fs::exists(file(name))) return Json::object();
         ifstream in(file(name));
-        return Json::parse(in, nullptr, false);
+        return jsafe::parse(in);
     }
     string raw(const string& name) const {
         ifstream in(file(name));
@@ -68,6 +68,13 @@ struct FailWrite {
         };
     }
     ~FailWrite() { fileutil::detail::tempNameForTest = {}; }
+};
+
+struct RosterClock {
+    chrono::steady_clock::time_point now{};
+    RosterClock() { token::setRosterClockForTest([this] { return now; }); }
+    ~RosterClock() { token::setRosterClockForTest({}); }
+    void advance(int seconds) { now += chrono::seconds(seconds); }
 };
 
 struct CaptureError {
@@ -233,6 +240,71 @@ int cmdSelftest(const vector<string>& args) {
                   !verify(d, "first", first));
             dir.write("apps", saved);
             check("repaired agent list clears read error", listAgents(d, &unreadable).size() == 1 && !unreadable);
+        }
+        {
+            RosterClock clock;
+            TempDir dir(true);
+            string d = dir.data(), first = mintAgent(d, "first"), other = mintAgent(d, "other");
+            Json apps = dir.read("apps");
+            apps["first"]["group"] = "east";
+            apps["first"]["description"] = "first app";
+            apps["first"]["hidden"] = true;
+            apps["first"]["scheduledHours"] = {{"zone", "Asia/Tokyo"}};
+            string saved = apps.dump();
+            dir.write("apps", saved);
+            bool unreadable = false;
+            check("roster clock starts with a readable cache", verify(d, "first", first, &unreadable) && !unreadable);
+            clock.advance(500);   // time with a readable roster does not count
+            dir.write("apps", "garbage");
+            check("first read failure starts the roster clock", verify(d, "first", first, &unreadable) && !unreadable);
+            clock.advance(119);
+            check("cached token verifies just under the limit", verify(d, "first", first, &unreadable) && !unreadable);
+            clock.advance(1);
+            check("at the limit cached token refuses with unreadable", !verify(d, "first", first, &unreadable) && unreadable &&
+                  !verify(d, "first", first));
+            check("expired reverse lookup refuses with unreadable", !resolveAgent(d, first, &unreadable) && unreadable &&
+                  !resolveAgent(d, first));
+            check("expired agent list refuses with unreadable", listAgents(d, &unreadable).empty() && unreadable && listAgents(d).empty());
+            check("expired scoped group refuses with unreadable", groupOf(d, "first", &unreadable).empty() && unreadable);
+            clock.advance(1);
+            check("past the limit access still refuses", !verify(d, "first", first, &unreadable) && unreadable);
+            check("expired roster still describes apps", groupOf(d, "first") == "east" &&
+                  jsafe::str(descriptions(d), "first") == "first app" &&
+                  scheduledHours(d) == Json{{"first", apps["first"]["scheduledHours"]}} &&
+                  jsafe::str(loadGroups(d), "first") == "east" && hiddenApps(d) == Json::array({"first"}));
+            apps["first"].erase("token");
+            dir.write("apps", apps.dump());
+            check("repaired roster refuses the revoked token without read error", !verify(d, "first", first, &unreadable) && !unreadable &&
+                  !resolveAgent(d, first, &unreadable) && !unreadable);
+            check("repaired roster accepts another token", verify(d, "other", other, &unreadable) && !unreadable);
+            dir.write("apps", "garbage");
+            check("failure after expiry and repair starts a new run", verify(d, "other", other));
+            clock.advance(119);
+            check("new failure run has its own full grace", verify(d, "other", other));
+            dir.write("apps", saved);
+            check("brief repair is read", verify(d, "first", first));
+            dir.write("apps", "garbage");
+            check("failure after brief repair starts again", verify(d, "first", first));
+            clock.advance(119);
+            check("brief repair resets the failure clock", verify(d, "first", first));
+            clock.advance(1);
+            check("new run also expires at the limit", !verify(d, "first", first, &unreadable) && unreadable);
+            dir.write("apps", saved);
+            check("save repairs an expired roster", setGroup(d, "first", "west"));
+            saved = dir.raw("apps");
+            clock.advance(500);   // the next failure, not the save, starts the clock
+            dir.write("apps", "garbage");
+            check("first failure after save starts a fresh clock", verify(d, "first", first) && groupOf(d, "first") == "west");
+            clock.advance(119);
+            check("saved roster keeps its full grace", verify(d, "first", first));
+            dir.write("apps", saved);
+            check("save resets a short failure run too", setGroup(d, "first", "north"));
+            dir.write("apps", "garbage");
+            check("failure immediately after save starts again", verify(d, "first", first));
+            clock.advance(119);
+            check("second saved roster has its full grace", verify(d, "first", first));
+            clock.advance(1);
+            check("saved roster eventually expires", !verify(d, "first", first, &unreadable) && unreadable);
         }
         for (const string name : {"tokens", "groups", "apps"}) {
             for (const string bad : {"garbage", "[]", "directory"}) {

@@ -1,6 +1,8 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -66,11 +68,15 @@ int cmdToken(const std::vector<std::string>& args);
 
 namespace token {
 
+// Selftest hook: replace the steady clock before using the roster, without concurrent readers.
+void setRosterClockForTest(std::function<std::chrono::steady_clock::time_point()> clock);
+
 // --- agent tokens ---
 
 // Validate a presented agent token for an app id against the stored hash.
 // On a miss, *unreadable means the roster could not be read; a cached match
-// still succeeds. The same applies to resolveAgent.
+// still succeeds for up to 120 seconds of continuous read failure. The same
+// applies to resolveAgent.
 bool verify(const std::string& dataDir, const std::string& appId,
             const std::string& tok, bool* unreadable = nullptr);
 
@@ -90,6 +96,7 @@ bool revokeAgent(const std::string& dataDir, const std::string& appId, Stored* h
 
 // Agents as a JSON array [{id, hashPrefix}] for admin UIs.
 // *unreadable is true when the roster could not be read, even with a cached roster.
+// After 120 seconds of continuous failure the list is empty.
 tc::Json listAgents(const std::string& dataDir, bool* unreadable = nullptr);
 
 // --- operator tokens ---
@@ -233,7 +240,9 @@ tc::Json listOperators(const std::string& dataDir, bool* unreadable = nullptr);
 tc::Json loadGroups(const std::string& dataDir);
 
 // The group of one app ("" when ungrouped). *unreadable is true only when the
-// roster could not be read and the roster in use has no entry for this app.
+// roster could not be read and the roster in use has no entry for this app, or
+// continuous read failure reached 120 seconds. Without the argument, the cached
+// group remains available for display even after that limit.
 std::string groupOf(const std::string& dataDir, const std::string& appId, bool* unreadable = nullptr);
 
 // Assign (empty group = remove). Persists the roster (config/apps.json).

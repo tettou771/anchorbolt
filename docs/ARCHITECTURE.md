@@ -631,6 +631,9 @@ If `config/apps.json` (or a roster file being migrated from the old layout)
 exists but cannot be read as a JSON object, `serve` does not start and names
 the file; a missing file is normal on first start. If the roster becomes
 unreadable while running, `serve` keeps using the roster already in memory.
+While the file cannot be read, changes to it, including revoking a token, do
+not take effect, and after two minutes `serve` refuses venue requests (500)
+until it can read the file.
 
 At installation scale (a few MB/day/app) a file scan answers "the errors around
 2am last night" at ripgrep speed, and append-only files are crash-proof,

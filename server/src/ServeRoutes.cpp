@@ -1229,7 +1229,13 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         Json list = Json::array();
         lock_guard<mutex> lock(g_approvalsMutex);
         for (auto& [id, a] : g_approvals) {
-            if (op && !token::inScope(*op, a.app, token::groupOf(d, a.app))) continue;
+            bool unreadable = false;
+            if (op && !opSeesApp(op, d, a.app, &unreadable)) {
+                if (!unreadable) continue;
+                res.status = 500;
+                res.set_content("the app registry cannot be read", "text/plain");
+                return;
+            }
             // decided entries linger 10 min for context, then drop off the list
             if (a.status != "pending" && now - a.created > 600) continue;
             list.push_back(decider ? approvalJsonForDecider(id, a) : approvalJson(id, a));
