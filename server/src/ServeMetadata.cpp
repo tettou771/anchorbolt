@@ -141,7 +141,10 @@ Json loadTenant(const fs::path& dataDir) {
 // *unreadable: not seen because the app's group could not be read.
 bool opSeesApp(const optional<token::Operator>& op, const string& dataDir,
                const string& appId, bool* unreadable) {
-    if (unreadable) *unreadable = false;
+    // Always with the flag: groupOf() then answers for access, not for display.
+    bool bad = false;
+    if (!unreadable) unreadable = &bad;
+    *unreadable = false;
     if (!op) return !token::operatorsEnabled(dataDir);
     if (token::inScope(*op, appId, "")) return true;
     return token::inScope(*op, appId, token::groupOf(dataDir, appId, unreadable));

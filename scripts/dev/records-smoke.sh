@@ -19,6 +19,9 @@
 # d3. a clean TERM restart skips no seq.
 # Notification sinks (n., through the catcher on HOOK_PORT, which it stops and
 # restarts) retry 429s, pace delivery, and collapse full queues into one summary.
+# o. unreadable rosters keep live health, bound cached access, refuse startup without
+# changing health, and recover after repair; bad health is set aside, bad flat
+# registries are left untouched, and an empty data dir still starts.
 #
 #   scripts/dev/records-smoke.sh <path to anchorbolt binary>
 #
@@ -1421,6 +1424,175 @@ expect "overflow summary counts and delivery order" "$R" '^ok$'
 [ $FF -eq 0 ] && result PASS "n. notification retries, pacing and queue collapse" \
               || result FAIL "n. notification retries, pacing and queue collapse ($FF)"
 fi
+
+log "o. unreadable registries: live cache, startup refusal, repair and first start"
+FF=0
+# Earlier sections may have enabled operator auth. Use a real admin session.
+O_OP=$("$SBIN" token operator new registrycheck --role admin --data "$DATA" | grep -o 'op-[0-9a-f]*' | head -1)
+expect "registry admin login" \
+    "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -c "$T/o.cookies" \
+        -H 'Content-Type: application/json' -d '{"token":"'"$O_OP"'"}' "$URL/api/login")" '^200$'
+o_get() { curl -s --max-time 5 -b "$T/o.cookies" "$@"; }
+o_health() { o_get "$URL/api/apps" | jq -cS '.[] | select(.id == "smoke") | .health'; }
+o_ready() { o_health | jq -e '.app.now > 0 and .app.fps == 60'; }
+# Line by line: serve may be appending a row right now.
+o_seq() { cat "$DATA"/apps/smoke/heartbeat-*.jsonl | jq -nR '[inputs | fromjson? | .seq] | max // 0'; }
+o_delivered() { [ "$(o_seq)" -gt "$O_SEQ" ] && o_ready; }
+o_refuse() {  # data dir, unreadable path; bound startup to five seconds
+    local rc
+    rc=$(python3 -I - "$SBIN" "$1" "$PORT" "$T/o-start.err" <<'PY'
+import subprocess, sys
+with open(sys.argv[4], "wb") as err:
+    try:
+        p = subprocess.run([sys.argv[1], "serve", "--data", sys.argv[2], "--port", sys.argv[3],
+                            "--bind", "127.0.0.1", "--remote-desktop-links", "off"],
+                           stdout=subprocess.DEVNULL, stderr=err, timeout=5)
+        print(p.returncode)
+    except subprocess.TimeoutExpired:
+        print("timeout")
+PY
+)
+    expect "unreadable startup exits 1 within five seconds" "$rc" '^1$'
+    expect "startup names $2 and says not starting" \
+        "$(grep -F "$2" "$T/o-start.err" | grep -c 'not starting')" '^1$'
+}
+O_ROSTER=$DATA/config/apps.json
+O_HEALTH=$DATA/state/apps-health.json
+cp "$O_ROSTER" "$T/o-roster.json"
+for O_MODE in garbage permissions; do
+    if [ "$O_MODE" = permissions ] && [ "$(id -u)" = 0 ]; then
+        result SKIP "o. chmod 000 roster (root ignores permissions)"
+        continue
+    fi
+    log "o. $O_MODE roster"
+    start_venue
+    ab_wait_until 45 o_ready || { result FAIL "o. venue health did not arrive"; exit 1; }
+    # Ensure the initial health is on disk, even if the timer has not fired.
+    stop_serve TERM
+    start_serve
+    o_health > "$T/o-health-before.json"
+    cp "$O_HEALTH" "$T/o-state-before.json"
+    expect "health exists in the API before $O_MODE" \
+        "$(jq -r '.app.fps' "$T/o-health-before.json")" '^60$'
+    expect "health exists on disk before $O_MODE" \
+        "$(jq -r '.smoke.health.app.fps' "$T/o-state-before.json")" '^60$'
+    O_LINES=$(wc -l < "$T/serve.log")
+    if [ "$O_MODE" = garbage ]; then printf 'broken roster\n' > "$O_ROSTER"; else chmod 000 "$O_ROSTER"; fi
+    expect "apps API stays available" \
+        "$(o_get -o "$T/o-apps.json" -w '%{http_code}' "$URL/api/apps")" '^200$'
+    expect "app keeps its health" \
+        "$(jq -r '.[] | select(.id == "smoke") | .health.app.fps' "$T/o-apps.json")" '^60$'
+    expect "admin agents answers from memory" \
+        "$(o_get -o "$T/o-agents.json" -w '%{http_code}' "$URL/api/admin/agents")" '^200$'
+    expect "admin agents still lists the app" "$(jq '[.[] | select(.id == "smoke")] | length' "$T/o-agents.json")" '^1$'
+    O_SEQ=$(o_seq)
+    ab_wait_until 30 o_delivered || result FAIL "o. venue records stopped with $O_MODE roster"
+    # Stop the venue so the repaired server must restore health before any report.
+    kill_venue_hard
+    stop_serve TERM                    # final flush, instead of waiting 31 seconds
+    expect "flushed health still has the app" "$(jq -r '.smoke.health.app.fps' "$O_HEALTH")" '^60$'
+    expect "last flushed health is at least the initial health" \
+        "$(jq -r --slurpfile before "$T/o-health-before.json" '.smoke.health.app.now >= $before[0].app.now' "$O_HEALTH")" '^true$'
+    expect "unreadable roster is logged only a few times" \
+        "$(tail -n +$((O_LINES + 1)) "$T/serve.log" | grep -Fc "$O_ROSTER")" '^[1-4]$'
+    cp "$O_HEALTH" "$T/o-health-saved.json"
+    o_refuse "$DATA" "$O_ROSTER"
+    expect "refused startup leaves health byte-identical" "$(cmp -s "$O_HEALTH" "$T/o-health-saved.json"; echo $?)" '^0$'
+    chmod 600 "$O_ROSTER"
+    cp "$T/o-roster.json" "$O_ROSTER"
+    start_serve
+    o_health > "$T/o-health-repaired.json"
+    expect "repair restores last health before the venue reports" \
+        "$(jq -r --slurpfile got "$T/o-health-repaired.json" '.smoke.health == $got[0]' "$T/o-health-saved.json")" '^true$'
+done
+
+log "o. cached roster access expires, queued records survive repair"
+stop_serve TERM
+O_LINES=$(wc -l < "$T/serve.log")
+ANCHORBOLT_TEST_ROSTER_LIMIT_SEC=8 start_serve
+expect "startup warns about the roster test switch" \
+    "$(tail -n +$((O_LINES + 1)) "$T/serve.log" | grep 'test switches' | grep -c 'ANCHORBOLT_TEST_ROSTER_LIMIT_SEC')" '^1$'
+O_SEQ=$(o_seq)
+start_venue
+ab_wait_until 45 o_delivered || { result FAIL "o. venue records did not arrive"; exit 1; }
+O_SEQ=$(o_seq)
+printf 'broken roster\n' > "$O_ROSTER"
+# A real venue batch must still arrive in the initial grace period.
+ab_wait_until 6 o_delivered || result FAIL "o. no venue delivery during roster grace"
+sleep 9
+# Auth runs before decoding the body. Check the venue error envelope as well
+# as HTTP status, so an accidental 401 cannot pass as a temporary refusal.
+o_probe() {
+    curl -s --max-time 5 -w ' %{http_code}' -X POST "$URL/api/v/smoke/records" \
+        -H "Authorization: Bearer $TOKEN" -H "Content-Type: $FRAMES" -d ''
+}
+expect "expired roster returns 500 server_error, not 401" "$(err_shape "$(o_probe)" server_error 500)" '^500 '
+expect "expired admin agents returns 500" \
+    "$(o_get -o /dev/null -w '%{http_code}' "$URL/api/admin/agents")" '^500$'
+O_SEQ=$(o_seq)
+sleep 2
+expect "venue records stop while roster access is expired" "$(o_seq)" "^$O_SEQ$"
+expect "roster limit is logged once in this failure run" \
+    "$(tail -n +$((O_LINES + 1)) "$T/serve.log" | grep -F "$O_ROSTER" | grep -c 'the app registry has been unreadable for more than 8 s: venue requests are refused until it can be read')" '^1$'
+cp "$T/o-roster.json" "$O_ROSTER"
+ab_wait_until 45 o_delivered || result FAIL "o. venue did not resume after roster repair"
+settle_and_check "o. roster repair delivers every queued record"
+expect "roster recovery is logged once" \
+    "$(tail -n +$((O_LINES + 1)) "$T/serve.log" | grep -F "$O_ROSTER" | grep -c 'the app registry can be read again')" '^1$'
+# Another failure run must expire independently; a readable revocation then
+# changes the temporary server error to a definite invalid credential.
+printf 'broken roster again\n' > "$O_ROSTER"
+o_probe > /dev/null
+sleep 9
+expect "second roster failure returns 500" "$(err_shape "$(o_probe)" server_error 500)" '^500 '
+expect "second failure run has its own single limit log" \
+    "$(tail -n +$((O_LINES + 1)) "$T/serve.log" | grep -F "$O_ROSTER" | grep -c 'the app registry has been unreadable for more than 8 s:')" '^2$'
+jq 'del(.smoke.token)' "$T/o-roster.json" > "$T/o-revoked.json"
+mv "$T/o-revoked.json" "$O_ROSTER"
+expect "repaired roster without the token returns 401" "$(err_shape "$(o_probe)" unauthorized 401)" '^401 '
+O_SEQ=$(o_seq)
+cp "$T/o-roster.json" "$O_ROSTER"
+# A venue that saw the brief 401 retries credentials after 60 seconds.
+ab_wait_until 90 o_delivered || result FAIL "o. venue did not resume after token restore"
+settle_and_check "o. token restore delivers every queued record"
+kill_venue_hard
+
+stop_serve TERM                      # later scenarios use the normal limit
+cp "$O_HEALTH" "$T/o-health-saved.json"
+printf 'broken health\n' > "$O_HEALTH"
+cp "$O_HEALTH" "$T/o-health-bad"
+printf 'older unreadable health\n' > "$O_HEALTH.unreadable"
+O_LINES=$(wc -l < "$T/serve.log")
+start_serve
+expect "bad health is renamed, replacing the older copy" \
+    "$(cmp -s "$O_HEALTH.unreadable" "$T/o-health-bad"; echo $?)" '^0$'
+expect "bad health has one warning naming the file" \
+    "$(tail -n +$((O_LINES + 1)) "$T/serve.log" | grep -Fc "cannot read $O_HEALTH")" '^1$'
+stop_serve TERM
+cp "$T/o-health-saved.json" "$O_HEALTH"
+
+mkdir -p "$T/o-flat/smoke"
+printf 'broken tokens\n' > "$T/o-flat/tokens.json"
+printf '{"smoke":"east"}\n' > "$T/o-flat/groups.json"
+printf '{"smoke":{"lastSeen":123,"health":{"fps":60}}}\n' > "$T/o-flat/apps.json"
+printf '{}\n' > "$T/o-flat/operators.json"
+printf 'kept\n' > "$T/o-flat/smoke/record"
+cp -R "$T/o-flat" "$T/o-flat-before"
+o_refuse "$T/o-flat" "$T/o-flat/tokens.json"
+expect "bad flat layout is entirely unchanged (except operators.lock)" \
+    "$(diff -r -x operators.lock "$T/o-flat-before" "$T/o-flat" >/dev/null; echo $?)" '^0$'
+
+O_DATA=$DATA
+DATA=$T/o-empty
+mkdir "$DATA"
+start_serve
+expect "empty data dir starts with an empty app list" "$(curl -s --max-time 5 "$URL/api/apps")" '^\[\]$'
+stop_serve TERM
+DATA=$O_DATA
+start_serve
+"$SBIN" token operator revoke registrycheck --data "$DATA" > /dev/null
+[ $FF -eq 0 ] && result PASS "o. unreadable registries and recovery" \
+              || result FAIL "o. unreadable registries and recovery ($FF)"
 
 echo
 echo "summary:"

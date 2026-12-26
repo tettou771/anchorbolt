@@ -1229,7 +1229,13 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         Json list = Json::array();
         lock_guard<mutex> lock(g_approvalsMutex);
         for (auto& [id, a] : g_approvals) {
-            if (op && !token::inScope(*op, a.app, token::groupOf(d, a.app))) continue;
+            bool unreadable = false;
+            if (op && !opSeesApp(op, d, a.app, &unreadable)) {
+                if (!unreadable) continue;
+                res.status = 500;
+                res.set_content("the app registry cannot be read", "text/plain");
+                return;
+            }
             // decided entries linger 10 min for context, then drop off the list
             if (a.status != "pending" && now - a.created > 600) continue;
             list.push_back(decider ? approvalJsonForDecider(id, a) : approvalJson(id, a));
@@ -1520,7 +1526,14 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     });
     routes.Get("/api/admin/agents", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
-        res.set_content(dumpSafeS(token::listAgents(dataDir.string())), "application/json");
+        bool unreadable = false;
+        Json agents = token::listAgents(dataDir.string(), &unreadable);
+        if (unreadable && agents.empty()) {
+            res.status = 500;
+            res.set_content("the app registry cannot be read", "text/plain");
+            return;
+        }
+        res.set_content(dumpSafeS(agents), "application/json");
     });
 
     routes.gate("POST", "/api/admin/agent/revoke", [requireRole](auto& req, auto& res) {
@@ -2298,6 +2311,13 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         auto op = currentOp(req, res);
         if (res.status >= 400) return;
         string d = dataDir.string();
+        bool byGroup = op && any_of(op->scope.begin(), op->scope.end(),
+                                    [](const string& s) { return s.rfind("app:", 0) != 0; });
+        if (byGroup && !token::groupsUsable(d)) {
+            res.status = 500;
+            res.set_content("the app registry cannot be read", "text/plain");
+            return;
+        }
         Json groups = token::loadGroups(d);
         Json descs = token::descriptions(d);
         Json schedules = token::scheduledHours(d);

@@ -2434,9 +2434,17 @@ byId('sSinkSave').addEventListener('click', () => saveSinks());
 // together instead of in two mismatched sections.
 async function loadSettingsApps() {
   const tb = byId('sApps');
-  let apps = [], agents = [];
-  try { apps = await (await fetch('/api/apps')).json(); } catch {}
-  try { agents = await (await fetch('/api/admin/agents')).json(); } catch {}
+  let apps, agents;
+  try {
+    const a = await fetch('/api/apps');
+    if (!a.ok) throw new Error();
+    apps = await a.json();
+    const g = await fetch('/api/admin/agents');
+    if (!g.ok) throw new Error();
+    agents = await g.json();
+  } catch {
+    tb.replaceChildren(stMsg(4, 'could not load the apps')); return;
+  }
   const byIdMap = new Map();
   for (const a of apps) byIdMap.set(a.id, { id: a.id, group: a.group || '', hash: null, hidden: !!a.hidden });
   for (const g of agents) {
@@ -2492,8 +2500,14 @@ async function loadSettingsApps() {
 
 async function loadSettingsOps() {
   const tb = byId('sOps');
-  let ops = [];
-  try { ops = await (await fetch('/api/admin/operators')).json(); } catch {}
+  let ops;
+  try {
+    const r = await fetch('/api/admin/operators');
+    if (!r.ok) throw new Error();
+    ops = await r.json();
+  } catch {
+    tb.replaceChildren(stMsg(5, 'could not load the operators')); return;
+  }
   if (!ops.length) { tb.replaceChildren(stMsg(5, 'open mode — no operators registered')); return; }
   tb.replaceChildren(...ops.map(o => {
     const tr = document.createElement('tr');
