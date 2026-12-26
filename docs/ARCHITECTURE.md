@@ -889,8 +889,8 @@ An open live stream holds one for as long as it is open; there are at most 32
 (see live view), and the pool's extra 32 keep them from taking the workers
 everything else had. A held control poll holds a worker too: the pool gets one
 more while a connection holds a poll (it closes with the reply, so requests of
-any other kind never use these), up to `--max-held-polls` (default 256, so at most 4 × 8 + 32
-+ 256 = 320 workers; 0 holds none). There is one held poll per app; past the
+any other kind never use these), up to `--max-held-polls` (default 256, so at
+most 4 × 8 + 32 + 256 = 320 workers; 0 holds none). There is one held poll per app; past the
 limit a poll is answered at once and the venue polls at its interval. A held
 poll looks once a second whether its connection is still there, and `serve`
 releases all of them first when it stops. The open-file limit is raised to fit
@@ -899,8 +899,7 @@ held before the queue gets shorter. A task limit on Linux (systemd `TasksMax=`,
 a container's pids limit) lowers the number too: at start serve holds only as
 many as the tasks still free leave room for beside the pool and its other
 threads. The startup log says when fewer are held than asked for.
-Replies are sent with `TCP_NODELAY`, so a reply in two
-parts (headers, then a thumbnail) does not wait for the client's delayed ACK,
+Replies are sent with `TCP_NODELAY`, so a reply in two parts (headers, then a thumbnail) does not wait for the client's delayed ACK,
 and with `TCP_NOTSENT_LOWAT` 64 KB (Linux, macOS), so a write waits while more
 than that is still unsent instead of the kernel taking megabytes ahead: a slow
 live stream gets fewer frames instead of old ones (data in flight is not

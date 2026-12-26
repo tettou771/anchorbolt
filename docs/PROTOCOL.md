@@ -580,8 +580,9 @@ be read, by the same rule as for any request).
 
 `waitSec: 0` in the reply of a request that asked for more says that it was not
 held: something was handed over, the request was `closing` or over 64 KiB
-(headers and body), or the server holds as many polls as it takes (`serve --max-held-polls
-<n>`, default 256; 0 = none). The venue then goes on at the interval above.
+(headers and body), or the server holds as many polls as it takes (`serve
+--max-held-polls <n>`, default 256; 0 = none). The venue then goes on at the
+interval above.
 
 **The next request is the venue's to send.** Nothing is pushed outside a reply:
 after every reply to a held poll the venue sends its next control request, at
@@ -591,10 +592,10 @@ in between.
 
 **Reachable.** The server takes a venue as reachable, and queues commands for
 it, while a poll of the app is held and for 10 s after its last control request
-or live frame, or the end of a held poll. `/api/apps` says which in `control`: `held`,
-`polling` or `gone` (`live` is true for the first two). A connection that is
-closed ends the held poll within about a second (without commands); when a proxy keeps it open
-although the venue is gone, `held` lasts until the wait is over. Whether an app
+or live frame, or the end of a held poll. `/api/apps` says which in `control`:
+`held`, `polling` or `gone` (`live` is true for the first two). A connection
+that is closed ends the held poll within about a second (without commands);
+when a proxy keeps it open although the venue is gone, `held` lasts until the wait is over. Whether an app
 is offline does not depend on it: that is judged by the time of its newest
 record (`--offline-after`), never by a held poll.
 
