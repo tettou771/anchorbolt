@@ -597,6 +597,7 @@ anchorbolt-data/
 │   ├── sessions.json  codes.json  approvals.json  apps-health.json
 │   ├── oauth.json           #   connected AI clients (token hashes)
 │   └── approval-decisions/
+├── *.lock                   # operators, sessions, codes, shares, apps: empty, they stay
 └── apps/<id>/               # per-app content — delete per client
     ├── heartbeat-*.jsonl  log-*.jsonl  alert-*.jsonl   # older days: *.jsonl.lz4
     ├── recpos.json  logpos.json   # what the server holds (records / logs)
@@ -631,10 +632,12 @@ At installation scale (a few MB/day/app) a file scan answers "the errors around
 migration-free, and readable with `less` when everything else is broken.
 
 **Ingest limits** (per app, from venues): thumbnails and status images over
-4 MiB are refused (413), an app may hold at most 32 named status images (429),
-and HTTP bodies over 16 MiB are refused. Each refusal is logged. JSON endpoints
-(`/mcp`, the dashboard API, and the agents' record and log pushes) require
-`Content-Type: application/json`; `anchorbolt start` already sends it.
+4 MiB are refused, an app may hold at most 32 named status images, and each
+endpoint has its own limit on the request body (413; the venue endpoints' are
+in [PROTOCOL.md](PROTOCOL.md#limits)). A refused record is logged; refused
+request bodies are logged at most once a minute per status, with a count. JSON
+endpoints (`/mcp`, the dashboard API, and the venues' log and control requests)
+require `Content-Type: application/json`; `anchorbolt start` already sends it.
 
 **Retention** is serve-wide, not per app. `--keep-days` (default 90) is the
 fallback for `--keep-log-days` (log JSONL), `--keep-heartbeat-days` (heartbeat

@@ -78,16 +78,30 @@ answers 404 too; the venue reads a 404 on any of these paths as exactly that
   than its table gives (a string for a bool, a fraction for an integer) as
   missing: what the table says for a missing field applies, and nothing
   else about the request or reply changes.
-- **Body size.** At most 16 MiB (16,777,216 bytes) per request; more is `413
-  too_large`.
+- **Body size.** Each endpoint has its own limit; a larger body is `413
+  too_large`, before any of it is read when `Content-Length` already says so:
+
+  | endpoint | body limit |
+  |---|---|
+  | `/api/v/pair`, `/api/v/whoami` | 16 KiB (16,384 bytes) |
+  | `/api/v/<app>/log` | 2 MiB (2,097,152 bytes) |
+  | `/api/v/<app>/live` | 10 MiB (10,485,760 bytes) |
+  | `/api/v/<app>/records`, `/api/v/<app>/control` | 16 MiB (16,777,216 bytes) |
+
+- **Body framing and time.** Pair and whoami take a body with a
+  `Content-Length` only (a chunked one is `411 bad_request`), and it has to
+  arrive within 10 s (`408 bad_request`). The per-app endpoints also take
+  chunked bodies and have no such time limit; a body the server cannot read to
+  its end is `400 bad_request`.
 - **Connections.** The server keeps a connection open (1 s keep-alive) only
   for `/api/v/<app>/live` and for control polls in a fast phase; every other
   reply says `Connection: close`.
 
 The order of the checks on a per-app endpoint: app id (`400 bad_request`),
-token (`401 unauthorized`), Content-Type (`415`), body syntax (`400
+token (`401 unauthorized`, or `500 server_error` when the app registry cannot
+be read), Content-Type (`415`), body size (`413`), body syntax (`400
 bad_request`), version (`400 version_mismatch`), then the endpoint's own
-fields.
+fields. The first three are answered before the body is read.
 
 ## Framing
 
@@ -140,15 +154,22 @@ with `storage_full` on records).
 |---|---|---|
 | `version_mismatch` | 400 | `proto` is not 0, or `version` is not the server's (or either is missing) |
 | `unauthorized` | 401 | no token, a wrong one, or one of another app; pair: an invalid or expired code |
-| `bad_request` | 400 | an invalid app id, a body that is not a JSON object, malformed frames, a missing required field (`spool`, `sentAt`, `run`) |
+| `bad_request` | 400 | an invalid app id, a body that is not a JSON object, malformed frames, a missing required field (`spool`, `sentAt`, `run`), a body that could not be read to its end |
+| `bad_request` | 408 | pair, whoami: the body did not arrive within 10 s |
+| `bad_request` | 411 | pair, whoami: a chunked body (no `Content-Length`) |
 | `unsupported_media_type` | 415 | the wrong Content-Type |
-| `too_large` | 413 | a body over 16 MiB (httplib's own 413, in this shape), more than 500 records in one request, a live frame or crop over 4 MiB |
+| `too_large` | 413 | a body over the endpoint's limit (see [Common to every request](#common-to-every-request)), more than 500 records in one request, a live frame or crop over 4 MiB |
 | `storage_full` | 507 | the server could not write (disk full, permissions); nothing that failed is acknowledged |
 | `unknown_log_source` | 400 | a log batch whose `src` is not `app` or `sup` |
 | `log_moved` | 409 | a log batch that does not continue the server's position; `pos` says where it is |
 | `rate_limited` | 429 | pair: 10 failed codes within 10 minutes lock all code redemption until the window passes |
 | `not_found` | 404 | a path under `/api/v/` that does not exist |
-| `server_error` | 500 | anything else that went wrong on the server (e.g. a token could not be minted) |
+| `server_error` | 500 | the app registry cannot be read, so the token could not be checked (a token in the registry the server read before keeps working); pair: the code registry is busy or cannot be read or written; anything else that went wrong on the server (e.g. a token could not be minted) |
+
+A 5xx is a problem on the server's side and says nothing about the token or the
+data: the venue keeps what it has and tries again later
+([below](#what-the-venue-does-on-each-reply)). Pair and whoami are not retried
+by the venue; start it again, or enter the code again.
 
 The venue tells a version mismatch **only** by `error == "version_mismatch"`,
 never by a status or the message.
@@ -228,9 +249,9 @@ Reply `200`:
 
 Errors: `version_mismatch` (the code is not used), `unauthorized` (an
 invalid, expired or non-pairing code; counts toward the guard), `rate_limited`,
-`bad_request`, `unsupported_media_type`, `server_error`. Redeeming consumes the
-code even when it has expired. Pairing again replaces the app's token: the
-old one stops working.
+`bad_request`, `too_large`, `unsupported_media_type`, `server_error`, and the
+408 and 411 above. Redeeming consumes the code even when it has expired.
+Pairing again replaces the app's token: the old one stops working.
 
 The venue saves the id and token and goes on; on any error it prints
 `pairing failed (HTTP <status>): <why>` and exits (`start --pair`)
@@ -252,7 +273,9 @@ Request: `Authorization: Bearer <agent token>`, JSON:
 Reply `200`: `{"ok": true, "proto": 0, "app": "<id>"}`.
 
 Errors: `version_mismatch` (checked before the token), `unauthorized` (an
-unknown or revoked token), `bad_request`, `unsupported_media_type`. The venue
+unknown or revoked token), `bad_request`, `too_large`,
+`unsupported_media_type`, `server_error` (the app registry cannot be read), and
+the 408 and 411 above. The venue
 prints `could not resolve the app id for this token: whoami failed (HTTP
 <status>): <why>` and exits 1; for a 404 the why is "this server has no
 /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a
@@ -576,7 +599,10 @@ this venue's version now`.
 
 | what | value |
 |---|---|
-| request body | 16 MiB (`413 too_large`) |
+| request body: pair, whoami | 16 KiB (`413 too_large`), with a `Content-Length` (`411`), within 10 s (`408`) |
+| request body: log | 2 MiB (`413 too_large`) |
+| request body: live | 10 MiB (`413 too_large`) |
+| request body: records, control | 16 MiB (`413 too_large`) |
 | frame header | 64 KiB |
 | records per request | 500 (`413 too_large`) |
 | JSON records per request (venue) | 512 KiB of their spooled lines |

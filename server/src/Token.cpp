@@ -1601,7 +1601,7 @@ int cmdToken(const vector<string>& args) {
         Json ops = token::listOperators(dataDir, &unreadable);
         if (unreadable) { cerr << "the operator registry cannot be read" << endl; return 1; }
         if (agents.empty() && ops.empty()) {
-            cout << "no tokens registered (full open mode: agents push and the\n"
+            cout << "no tokens registered (venues cannot connect without one; the\n"
                     "dashboard opens without authentication)" << endl;
             return 0;
         }
@@ -1612,7 +1612,7 @@ int cmdToken(const vector<string>& args) {
                      << "  sha256:" << a.value("hashPrefix", "") << "..." << endl;
             }
         } else {
-            cout << "agents: none (ingest is open)" << endl;
+            cout << "agents: none (a venue needs an agent token to connect)" << endl;
         }
         if (!ops.empty()) {
             cout << "operators (dashboard login):" << endl;
@@ -1682,7 +1682,7 @@ int cmdToken(const vector<string>& args) {
             }
             cout << "revoked agent '" << id << "'"
                  << (token::listAgents(dataDir).empty()
-                        ? " - no agent tokens left, ingest is back to open mode" : "")
+                        ? " - no agent tokens left, venues need a new one to connect" : "")
                  << endl;
             return 0;
         }
