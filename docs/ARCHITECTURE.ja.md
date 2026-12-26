@@ -251,7 +251,7 @@ anchorbolt-data/
   | Reboot machine、`reboot_machine` | `reboot` | `--deny-reboot`（`denyReboot`） |
   | ライブビュー（画像） | `live` | `--no-screenshots`（`noScreenshots`）。ほかの画像もすべて |
 
-  `--monitor-only`（`monitorOnly`）は `--deny-call --deny-restart --deny-update --deny-reboot` をまとめた物です。ヘルス、ログ、イベント、画像は送り続けます。断ったコマンドには `blocked by supervisor: this app was started with --deny-...`（または `--monitor-only`）と答え、スーパーバイザーのログに1行残します（グループごとに10分に1行まで）。アップデート、ロールバック、リブートもアプリを止めたり再起動したりするので、それも避けたいときは `--deny-restart` だけでは足りません。スーパーバイザー自身の再起動（終了、ハング）には影響しません。何を断るかはハートビートで伝わります。ダッシュボードはその操作を表示せず（Screenshot ボタンは保存済みの最新のサムネイルをダウンロードします）、フリート MCP ツールの `app_call`、`restart_app`、`reboot_machine` は承認キューに入れずに `refused by the venue` と答え、すでに待っている承認は venue による denied で終わります。
+  `--monitor-only`（`monitorOnly`）は `--deny-call --deny-restart --deny-update --deny-reboot` をまとめた物です。ヘルス、ログ、イベント、画像は送り続けます。断ったコマンドには `blocked by supervisor: this app was started with --deny-...`（または `--monitor-only`）と答え、スーパーバイザーのログに1行残します（グループごとに10分に1行まで）。アップデート、ロールバック、リブートもアプリを止めたり再起動したりするので、それも避けたいときは `--deny-restart` だけでは足りません。スーパーバイザー自身の再起動（終了、ハング）には影響しません（`--deny-call` 無しで呼ばれたツールがアプリを終了させた場合も同じです）。監視はいつもどおり続きます：`start` 自身がアプリにヘルス、ステータス、画像（ライブビューを含む）を尋ね、サーバーがリンクを求めていればリモートデスクトップのツールを探します。何を断るかはハートビートで伝わります。ダッシュボードはその操作を表示せず（Screenshot ボタンは保存済みの最新のサムネイルをダウンロードします）、フリート MCP ツールの `app_call`、`restart_app`、`reboot_machine` は承認キューに入れずに `refused by the venue` と答え、すでに待っている承認は venue による denied で終わります（ちょうど同じ時に承認された物は venue 自身が断り、それが結果になります）。
 - **リモート再起動の間隔。** venue 側はリモートの `restart` を60秒に1回までしか受け付けません。その間の2回目は、前回が何秒前に要求されたかを添えて断られます。スーパーバイザー自身の再起動（終了、ハング）は数えません。
 
 届くまでの時間は poll 1回ぶんです：何もしていない venue なら最大3秒（＋往復）、忙しいときや見られているときは最大0.5秒。

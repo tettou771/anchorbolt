@@ -775,12 +775,16 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   with --deny-...` (or `--monitor-only`), and the supervisor log has a line for it (one per group
   every 10 minutes at most). An update, a rollback and a reboot stop or restart
   the app too, so `--deny-restart` alone does not keep it running through
-  those; the supervisor's own restarts (exit, hang) are never affected.
+  those; the supervisor's own restarts (exit, hang) are never affected, also
+  when a tool called without `--deny-call` made the app exit. Monitoring goes on as
+  usual: `start` itself asks the app for its health, status and images (the live
+  view included), and looks for remote desktop tools when the server wants the links.
   The heartbeat says what is refused, so the dashboard leaves those controls
   out (the Screenshot button then downloads the newest stored thumbnail), the
   fleet MCP tools `app_call`, `restart_app` and `reboot_machine` answer
   `refused by the venue` without queueing an approval, and an approval already
-  waiting ends as denied by the venue.
+  waiting ends as denied by the venue (one approved in the same moment runs into
+  the venue's own refusal, and that is its result).
 - **Remote restart interval.** A venue takes a remote `restart` at most once
   per 60 s; a second one inside the window is refused with how long ago the
   last one was requested. The supervisor's own restarts (exit, hang) are not
