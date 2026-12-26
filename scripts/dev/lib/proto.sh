@@ -28,9 +28,9 @@ AB_PROTO_JSON='"proto":"'"$AB_PROTO_MIN"'","protoMin":"'"$AB_PROTO_MIN"'","proto
 export AB_PROTO_MIN AB_PROTO_MAX AB_PROTO AB_PROTO_JSON
 unset _ab_proto_header _ab_proto_values
 
-# Classify a pre-range serve by its wire, not its release string. The body
+# Classify an older serve by its wire, not its release string. The body
 # file is retained for diagnostics. Any unexpected response fails the smoke.
-ab_old_proto_kind() {  # URL TOKEN BODY_FILE -> no-api|development
+ab_old_proto_kind() {  # URL TOKEN BODY_FILE -> no-api|development|range
     local status
     status=$(curl -sS --max-time 5 -o "$3" -w '%{http_code}' \
         -H "Authorization: Bearer $2" -H 'Content-Type: application/json' \
@@ -39,6 +39,8 @@ ab_old_proto_kind() {  # URL TOKEN BODY_FILE -> no-api|development
         echo no-api
     elif [ "$status" = 400 ] && jq -e '.error == "version_mismatch" and .proto == 0' "$3" >/dev/null; then
         echo development
+    elif [ "$status" = 400 ] && jq -e '.error == "version_mismatch" and (.proto | type == "string")' "$3" >/dev/null; then
+        echo range
     else
         echo "unexpected older serve response: HTTP $status (see $3)" >&2
         return 1

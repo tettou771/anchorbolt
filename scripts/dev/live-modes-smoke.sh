@@ -32,7 +32,7 @@
 #   g. (with an older anchorbolt binary as the second argument: one binary
 #      with start and serve, or a split build's venue binary with
 #      anchorbolt-server next to it): probe /api/v/whoami to distinguish
-#      a server without /api/v (404) from development protocol 0 (400).
+#      a server without /api/v (404), development protocol 0 or older ranges (400).
 #      Both directions refuse, stream nothing and keep supervising the app
 #
 #   scripts/dev/live-modes-smoke.sh <path to anchorbolt binary> [<older anchorbolt binary>]
@@ -782,7 +782,7 @@ if [ -n "$PREV" ]; then
     L0=$(grep -c "$MISMATCH" "$T/start.log")
     start_serve "$PREVS"
     OLD_KIND=$(ab_old_proto_kind "$URL" "$TOKEN" "$T/old-probe.json") || exit 1
-    if [ "$OLD_KIND" = development ]; then
+    if [ "$OLD_KIND" != no-api ]; then
         NOAPI='Upgrade AnchorBolt on the fleet server.'
     fi
     launch_venue "$BIN"
@@ -808,7 +808,7 @@ if [ -n "$PREV" ]; then
             eval '[ "$(curl -s --max-time 5 -o /dev/null -w "%{http_code}" -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d "{}" "$URL/api/control/smoke")" = 404 ]'
     else
         old_mismatch() { tail -n +"$((OLD_LOG0 + 1))" "$T/start.log" | grep -qF 'Upgrade AnchorBolt on the venue.'; }
-        check "development-protocol venue receives this server's mismatch message" ab_wait_until 30 old_mismatch
+        check "older venue ($OLD_KIND) receives this server's mismatch message" ab_wait_until 30 old_mismatch
     fi
     check "...no live frames (got '$(frame_w)'), not reachable for commands" \
         eval '[ -z "$(frame_w)" ] && [ "$(field .live)" = false ]'
