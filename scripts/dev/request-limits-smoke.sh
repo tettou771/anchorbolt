@@ -759,6 +759,19 @@ check "i. slow public reply ends by 60 s (partial); normal curl receives the com
 DEPTH_HELPER=$(cd "$(dirname "$0")" && pwd)/json-depth-smoke.py
 check "j. deeply nested JSON is answered as malformed" \
     python3 -I "$DEPTH_HELPER" "$PORT" "$SERVE_PID" "$T" "$VER" authenticated
+kill -TERM "$SERVE_PID"
+ab_wait_or_fail "$SERVE_PID" 20
+check "j. server stopped" wait "$SERVE_PID"
+"$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --threads 2 \
+    > "$T/depth-restart.log" 2>&1 &
+SERVE_PID=$!; ab_track_pid "$SERVE_PID"
+if ab_wait_until 30 ready "$SERVE_PID" "$URL"; then
+    check "j. session after restart" login "$URL" "$OP" "$T/cookies" "$T/cookie"
+    check "j. app health unchanged after restart" \
+        python3 -I "$DEPTH_HELPER" "$PORT" "$SERVE_PID" "$T" "$VER" restored
+else
+    result FAIL "j. serve did not restart within 30 s"
+fi
 OPEN_URL=http://127.0.0.1:$OPEN_PORT
 "$SBIN" serve --data "$T/open-data" --port "$OPEN_PORT" --bind 127.0.0.1 --threads 2 \
     > "$T/open-serve.log" 2>&1 &

@@ -7,7 +7,9 @@ import pathlib
 import struct
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
+sys.setrecursionlimit(10000)
 port, pid = map(int, sys.argv[1:3])
 scratch, version, mode = pathlib.Path(sys.argv[3]), sys.argv[4], sys.argv[5]
 checks = 0
@@ -49,6 +51,28 @@ def nested(shape, budget):
     depth = min(100000, (budget - 1) // (len(opening) + len(closing)))
     assert depth > 544
     return opening * depth + b"0" + closing * depth
+
+
+def value_at_depth(shape, depth):
+    value = 0
+    for _ in range(depth):
+        value = [value] if shape == "array" else {"x": value}
+    return value
+
+
+def depth(value):
+    if isinstance(value, dict):
+        return 1 + max(map(depth, value.values()), default=0)
+    if isinstance(value, list):
+        return 1 + max(map(depth, value), default=0)
+    return 0
+
+
+def apps_health(expected):
+    reply = request("/api/apps", headers=cookie)
+    assert reply[0] == 200, "GET /api/apps"
+    app = next(app for app in json.loads(reply[2]) if app["id"] == "smk")
+    assert app["health"] == expected, "stored app health unchanged"
 
 
 def malformed(path, headers, prefix=b'', suffix=b'', cap=16 * 1024 * 1024,
@@ -94,13 +118,19 @@ def mcp(headers):
 
 
 operator = {} if mode == "open" else {"Authorization": "Bearer " + (scratch / "operator.token").read_text()}
-mcp(operator)
 if mode == "open":
+    mcp(operator)
     print(f"  j. open mode: all {checks} checks passed")
     sys.exit(0)
 
 agent = {"Authorization": "Bearer " + (scratch / "agent.token").read_text()}
 cookie = {"Cookie": (scratch / "cookie").read_text()}
+if mode == "restored":
+    apps_health(json.loads((scratch / "depth-health.json").read_text()))
+    alive()
+    print("  j. stored app health unchanged after restart", flush=True)
+    sys.exit(0)
+mcp(operator)
 proto = b'"proto":0,"version":' + json.dumps(version).encode()
 for path, headers in (("/api/v/pair", {}), ("/api/v/whoami", {}), ("/api/v/whoami", agent)):
     for prefix in (b'{"proto":', b'{' + proto + b',"unknown":'):
@@ -121,13 +151,15 @@ malformed("/api/v/smk/records", agent, b'{"proto":', b'}', cap=65536,
 serial = 0
 
 
-def heartbeat(body):
+def heartbeat(body, neighbour=None):
     global serial
     serial += 1
     now = time.time_ns() // 1000000
     header = {"proto": 0, "version": version, "spool": f"depth-{serial}", "from": 1, "sentAt": now}
-    record = {"seq": 1, "at": now, "kind": "heartbeat"}
-    return frame(json.dumps(header).encode()) + frame(json.dumps(record).encode(), body)
+    bodies = [body] if neighbour is None else [json.dumps(neighbour).encode(), body]
+    return frame(json.dumps(header).encode()) + b''.join(
+        frame(json.dumps({"seq": seq, "at": now, "kind": "heartbeat"}).encode(), data)
+        for seq, data in enumerate(bodies, 1))
 
 
 malformed("/api/v/smk/records", agent, b'{"app":', b'}', wrap=heartbeat,
@@ -146,11 +178,76 @@ for path, prefix, suffix, cap in (
     malformed(path, cookie, prefix, suffix, cap=cap, optional=path == "/api/approvals/decide")
 malformed("/oauth/register", {}, b'{"client_name":', b'}', cap=16384)
 malformed("/oauth/token", {}, b'unknown=', cap=16384, content_type="application/x-www-form-urlencoded")
-for shape in ("array", "object"):
-    value = b'[' * 500 + b'0' + b']' * 500 if shape == "array" else b'{"x":' * 500 + b'0' + b'}' * 500
-    body = b'{' + proto + b',"run":"depth","results":[{"id":"legitimate","ok":true,"result":' + value + b'}]}'
-    reply = request("/api/v/smk/control", body, agent)
-    assert reply[0] == 200, "accepted app content"
+
+def poll(run, **fields):
+    body = {"proto": 0, "version": version, "run": run, **fields}
+    reply = request("/api/v/smk/control", json.dumps(body).encode(), agent)
+    assert reply[0] == 200, "control poll"
+    return json.loads(reply[2])
+
+
+def stored_heartbeat(body, accepted):
+    global checks
+    neighbour = {"app": {"mark": f"depth-neighbour-{serial + 1}"}}
+    reply = request("/api/v/smk/records", heartbeat(body, neighbour), agent,
+                    "application/vnd.anchorbolt.frames")
+    assert reply[0] == 200, "heartbeat batch"
+    ack = json.loads(reply[2])
+    assert ack["ok"] and ack["spool"] == f"depth-{serial}" and ack["seq"] == 2 and ack["ahead"] == [], "heartbeat ack"
+    assert ack.get("refused", []) == ([] if accepted else [2]), "heartbeat acceptance"
+    history = request("/api/history/smk", headers=cookie)
+    assert history[0] == 200, "heartbeat history"
+    rows = json.loads(history[2])
+    assert any(row["seq"] == 1 and row["health"] == neighbour for row in rows), "neighbour stored"
+    if accepted:
+        health = json.loads(body)
+        assert any(row["seq"] == 2 and row["health"] == health for row in rows), "heartbeat stored unchanged"
+        apps_health(health)
+        (scratch / "depth-health.json").write_text(json.dumps(health))
+    else:
+        apps_health(neighbour)
     alive()
     checks += 1
+    return decoded(reply)
+
+
+for shape in ("array", "object"):
+    run = f"depth-{shape}-{time.time_ns()}"
+    assert poll(run)["cmds"] == [], "new control run"
+    args = {"nested": value_at_depth(shape, 62)}
+    body = {"action": "call", "tool": "example", "args": args}
+    assert depth(body) == 64, "command body depth"
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        pending = worker.submit(request, "/api/command/smk", json.dumps(body).encode(), cookie)
+        end = time.monotonic() + 5
+        commands = []
+        while time.monotonic() < end:
+            commands = poll(run)["cmds"]
+            if commands or pending.done():
+                break
+            time.sleep(0.02)
+        assert len(commands) == 1, "pending command delivered"
+        command = commands[0]
+        assert command["action"] == "call" and command["tool"] == "example" and command["args"] == args, "command arguments unchanged"
+        value = value_at_depth(shape, 512)
+        assert depth(value) == 512, "command result depth"
+        assert poll(run, ack=[command["id"]], results=[{"id": command["id"], "ok": True, "result": value}])["cmds"] == [], "command answered"
+        reply = pending.result(timeout=5)
+        assert reply[0] == 200 and json.loads(reply[2]) == {"ok": True, "result": value}, "command reply unchanged"
+    assert poll(run)["cmds"] == [], "next control poll"
+    body["args"] = {"nested": value_at_depth(shape, 63)}
+    assert depth(body) == 65, "command body depth"
+    assert request("/api/command/smk", json.dumps(body).encode(), cookie)[0] == 400, "command depth limit"
+    alive()
+    checks += 1
+    print(f"  j. {shape}: command arguments and 512-level result delivered unchanged; body limit 64", flush=True)
+
+    baseline = stored_heartbeat(b"{", False)
+    health = {"app": {"custom": value_at_depth(shape, 527)}}
+    assert depth(health) == 529, "heartbeat body depth"
+    assert stored_heartbeat(json.dumps(health).encode(), False) == baseline, "heartbeat matches malformed baseline"
+    health["app"]["custom"] = value_at_depth(shape, 526)
+    assert depth(health) == 528, "heartbeat body depth"
+    stored_heartbeat(json.dumps(health).encode(), True)
+    print(f"  j. {shape}: heartbeat body limit 528; app health unchanged and neighbouring records stored", flush=True)
 print(f"  j. all {checks} checks passed", flush=True)
