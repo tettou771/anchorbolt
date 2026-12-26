@@ -626,6 +626,9 @@ anchorbolt-data/
 A data directory from an older release (flat files at the top level) is
 migrated to this layout automatically the first time the new `serve` starts —
 no manual steps.
+If `config/` exists without `config/migrating` and registry files of the older
+layout are also at the top level, `serve` does not start and token commands
+stop; both name the files and explain what to do.
 
 If `config/apps.json` (or a roster file being migrated from the old layout)
 exists but cannot be read as a JSON object, `serve` does not start and names

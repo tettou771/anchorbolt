@@ -21,7 +21,9 @@
 # restarts) retry 429s, pace delivery, and collapse full queues into one summary.
 # o. unreadable rosters keep live health, bound cached access, refuse startup without
 # changing health, and recover after repair; bad health is set aside, bad flat
-# registries are left untouched, and an empty data dir still starts.
+# registries are left untouched, and an empty data dir still starts; mixed
+# layouts stop serve and token commands unchanged, a migration marker allows
+# recovery, and moving an app named config to apps/config allows migration.
 #
 #   scripts/dev/records-smoke.sh <path to anchorbolt binary>
 #
@@ -1438,7 +1440,7 @@ o_ready() { o_health | jq -e '.app.now > 0 and .app.fps == 60'; }
 # Line by line: serve may be appending a row right now.
 o_seq() { cat "$DATA"/apps/smoke/heartbeat-*.jsonl | jq -nR '[inputs | fromjson? | .seq] | max // 0'; }
 o_delivered() { [ "$(o_seq)" -gt "$O_SEQ" ] && o_ready; }
-o_refuse() {  # data dir, unreadable path; bound startup to five seconds
+o_refuse() {  # data dir, expected text on the first error line; bound startup to five seconds
     local rc
     rc=$(python3 -I - "$SBIN" "$1" "$PORT" "$T/o-start.err" <<'PY'
 import subprocess, sys
@@ -1452,7 +1454,7 @@ with open(sys.argv[4], "wb") as err:
         print("timeout")
 PY
 )
-    expect "unreadable startup exits 1 within five seconds" "$rc" '^1$'
+    expect "refused startup exits 1 within five seconds" "$rc" '^1$'
     expect "startup names $2 and says not starting" \
         "$(grep -F "$2" "$T/o-start.err" | grep -c 'not starting')" '^1$'
 }
@@ -1583,6 +1585,67 @@ expect "bad flat layout is entirely unchanged (except operators.lock)" \
     "$(diff -r -x operators.lock "$T/o-flat-before" "$T/o-flat" >/dev/null; echo $?)" '^0$'
 
 O_DATA=$DATA
+O_LOG=log-$(date +%Y-%m-%d).jsonl
+o_token_refuse() {  # data dir, token subcommand and arguments
+    local dir=$1 rc name
+    shift
+    "$SBIN" token "$@" --data "$dir" > "$T/o-token.out" 2> "$T/o-token.err"; rc=$?
+    expect "token $* refuses the mixed layout" "$rc" '^1$'
+    for name in tokens.json groups.json operators.json; do
+        expect "token $* names $name" "$(grep -Fc "$name" "$T/o-token.err")" '^[1-9][0-9]*$'
+    done
+    expect "token $* leaves the mixed layout unchanged" \
+        "$(diff -r "$dir-before" "$dir" >/dev/null; echo $?)" '^0$'
+}
+for O_CASE in marker config-app; do
+    DATA=$T/o-mixed-$O_CASE
+    "$SBIN" token agent new mixedagent --data "$DATA" > "$T/o-agent.out"
+    expect "flat agent created for $O_CASE" "$?" '^0$'
+    "$SBIN" token operator new mixedoperator --role admin --data "$DATA" > "$T/o-operator.out"
+    expect "flat operator created for $O_CASE" "$?" '^0$'
+    mkdir "$DATA/config"
+    if [ "$O_CASE" = config-app ]; then
+        printf 'app log\n' > "$DATA/config/$O_LOG"
+    fi
+    cp -R "$DATA" "$DATA-before"
+    o_refuse "$DATA" 'older flat layout'
+    for O_NAME in tokens.json groups.json operators.json; do
+        expect "mixed startup names $O_NAME" "$(grep -Fc "$O_NAME" "$T/o-start.err")" '^[1-9][0-9]*$'
+    done
+    expect "mixed startup leaves every file and directory unchanged" \
+        "$(diff -r "$DATA-before" "$DATA" >/dev/null; echo $?)" '^0$'
+    o_token_refuse "$DATA" list
+    o_token_refuse "$DATA" agent new otheragent
+    o_token_refuse "$DATA" operator revoke mixedoperator
+    o_token_refuse "$DATA" oauth list
+    if [ "$O_CASE" = marker ]; then
+        # Published config has complete copies before migration removes the originals.
+        mkdir "$DATA/state" "$DATA/apps"
+        cp "$DATA/operators.json" "$DATA/config/operators.json"
+        jq -s '.[1] as $groups | (.[0] | with_entries(.value = {token: .value})) |
+            reduce ($groups | to_entries[]) as $g (.; .[$g.key].group = $g.value)' \
+            "$DATA/tokens.json" "$DATA/groups.json" > "$DATA/config/apps.json"
+        touch "$DATA/config/migrating"
+    else
+        mkdir "$DATA/apps"
+        mv "$DATA/config" "$DATA/apps/config"
+    fi
+    start_serve
+    stop_serve TERM
+    for O_NAME in tokens.json groups.json operators.json config/migrating; do
+        expect "$O_CASE migration removes $O_NAME" "$(test ! -e "$DATA/$O_NAME"; echo $?)" '^0$'
+    done
+    expect "$O_CASE migration keeps the operator registry" \
+        "$(cmp -s "$DATA-before/operators.json" "$DATA/config/operators.json"; echo $?)" '^0$'
+    O_LIST=$("$SBIN" token list --data "$DATA")
+    expect "$O_CASE token list succeeds after migration" "$?" '^0$'
+    expect "$O_CASE token list shows the operator" "$O_LIST" 'mixedoperator'
+    expect "$O_CASE token list shows the agent" "$O_LIST" 'mixedagent'
+    if [ "$O_CASE" = config-app ]; then
+        expect "config app keeps its daily log" \
+            "$(cmp -s "$DATA-before/config/$O_LOG" "$DATA/apps/config/$O_LOG"; echo $?)" '^0$'
+    fi
+done
 DATA=$T/o-empty
 mkdir "$DATA"
 start_serve

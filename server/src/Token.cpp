@@ -582,6 +582,65 @@ vector<string> parseScopeArg(const string& csv) {
 
 namespace token {
 
+string mixedLayoutProblem(const string& dataDir) {
+    fs::path root = dataDir, config = root / "config", marker = config / "migrating";
+    error_code ec;
+    // Read config, then the marker, then flat files: migration publishes config
+    // with the marker inside, removes flat files, then removes the marker;
+    // check both again in case migration took config back after a failed sync.
+    // This order keeps a command beside a running migration from reporting a mix.
+    bool present = fs::exists(config, ec);
+    if (ec) return "cannot read " + config.string();
+    if (!present) return {};
+    present = fs::exists(marker, ec);
+    if (ec) return "cannot read " + marker.string();
+    if (present) return {};
+    string names;
+    vector<LegacyRegistry> files;
+    for (auto [name, copyTo] : kLegacyRegistries) {
+        fs::path path = root / name;
+        auto status = fs::status(path, ec);
+        if (ec == errc::no_such_file_or_directory) ec.clear();
+        if (ec) return "cannot read " + path.string();
+        if (!fs::is_regular_file(status)) continue;
+        if (!names.empty()) names += ", ";
+        names += name;
+        files.push_back({name, copyTo});
+    }
+    if (names.empty()) return {};
+    present = fs::exists(config, ec);
+    if (ec) return "cannot read " + config.string();
+    if (!present) return {};
+    present = fs::exists(marker, ec);
+    if (ec) return "cannot read " + marker.string();
+    if (present) return {};
+    string problem = dataDir + " has both config/ and files of the older flat layout: " + names +
+                     "\nNothing was changed. Stop serve, keep a copy of the whole directory, then:";
+    bool empty = fs::is_empty(config, ec);
+    if (ec) return "cannot read " + config.string();
+    if (empty) return problem + "\n  - remove config/ and start serve; it migrates everything";
+    problem += "\n  - config/ holds your current registries: move the files above out of the directory"
+               "\n  - config/ is the folder of an app named \"config\" (it holds log-*.jsonl or heartbeat-*.jsonl):"
+               " create apps/ if it is missing, move config/ to apps/config, and start serve; it migrates the rest"
+               "\n  - an older release stopped halfway through its migration (config/apps.json is there,"
+               " app folders are still at the top level): ";
+    // That migration removed tokens.json first, after writing the merged files.
+    if (string(files[0].name) == "tokens.json")
+        return problem + "move config/ out of the directory and start serve; it migrates everything";
+    problem += "move the app folders to apps/; then the files:";
+    for (auto [name, copyTo] : files) {
+        present = copyTo && fs::exists(root / copyTo, ec);
+        if (ec) return "cannot read " + (root / copyTo).string();
+        problem += "\n    " + string(name) + (copyTo && !present ? " -> " + string(copyTo) : ": move it out of the directory");
+    }
+    fs::path decisions = root / "approval-decisions";
+    present = fs::is_directory(decisions, ec);
+    if (ec == errc::no_such_file_or_directory) ec.clear();
+    if (ec) return "cannot read " + decisions.string();
+    if (present) problem += "\n    approval-decisions/ -> state/approval-decisions/";
+    return problem;
+}
+
 void setRosterClockForTest(function<chrono::steady_clock::time_point()> clock) {
     g_rosterClockForTest = std::move(clock);
 }
@@ -1636,6 +1695,12 @@ int cmdToken(const vector<string>& args) {
         string err;
         dataDir = datadir::resolveDataDir(dataDir, &err);
         if (dataDir.empty()) { cerr << err << endl; return 1; }
+    }
+
+    string problem = token::mixedLayoutProblem(dataDir);
+    if (!problem.empty()) {
+        cerr << "anchorbolt-server token: " << problem << endl;
+        return 1;
     }
 
     if (Stored how = oauth::repairIdentifiers(dataDir).status; how != Stored::Ok) {

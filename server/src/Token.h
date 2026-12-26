@@ -68,6 +68,21 @@ int cmdToken(const std::vector<std::string>& args);
 
 namespace token {
 
+// Flat registries removed by migration; copyTo is null for merged files.
+struct LegacyRegistry {
+    const char* name;
+    const char* copyTo;
+};
+inline constexpr LegacyRegistry kLegacyRegistries[] = {
+    {"tokens.json", nullptr}, {"groups.json", nullptr}, {"apps.json", nullptr},
+    {"operators.json", "config/operators.json"}, {"shares.json", "config/shares.json"},
+    {"sinks.json", "config/notify.json"}, {"sessions.json", "state/sessions.json"},
+    {"codes.json", "state/codes.json"}, {"approvals.json", "state/approvals.json"}
+};
+
+// Read-only layout check, before any registry access. Empty when fine.
+std::string mixedLayoutProblem(const std::string& dataDir);
+
 // Selftest hook: replace the steady clock before using the roster, without concurrent readers.
 void setRosterClockForTest(std::function<std::chrono::steady_clock::time_point()> clock);
 
