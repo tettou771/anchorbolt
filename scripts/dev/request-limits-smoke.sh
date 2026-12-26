@@ -3,8 +3,9 @@
 #   a. missing/wrong credentials refused within 2 s, without 100 Continue
 #   b. pre-sign-in trickles cut in 8-17 s; venue 408 has the JSON error shape
 #   b2. a first-byte stall gets 408 in 4-17 s
-#   c. body-less routes reject Content-Length and chunked bodies (400)
+#   c. body-less routes reject Content-Length; GET rejects chunked bodies (400)
 #   c2. timed routes reject chunked bodies (411) within 2 s
+#   c3. body-less POSTs answer without reading chunks, close promptly, and work under load
 #   d. login's 16 KiB limit (413), then a working login and session cookie
 #   e. 80 anonymous tricklers: ten signed-in requests, each within 1 s
 #   f. an unfinished request header is cut in 3-9 s
@@ -219,6 +220,215 @@ sys.exit(0 if status == [expected.encode()] and elapsed <= float(bound) else 1)
 PY
 }
 
+bodyless() {  # slow|hold|reuse|effects, port, serve PID, cookie file or -
+    python3 -I - "$@" "$T/operator.token" <<'PY'
+import asyncio, http.cookies, json, pathlib, re, sys, time
+mode, port, pid, cookie_file, token_file = sys.argv[1:]
+port = int(port)
+cookie = pathlib.Path(cookie_file).read_text() if cookie_file != "-" else ""
+token = pathlib.Path(token_file).read_text() if cookie else ""
+paths = ["/api/logout", "/api/share/exit", "/api/my/login-code", "/api/alert/smk/clear"]
+framing = [("zeros", b"", b"0"), ("extension", b"0;", b"x"),
+           ("trailer", b"0\r\n", b"X-A: b"), ("silence", b"", b"")]
+
+def headers(path, credential, method="POST", framing="Transfer-Encoding: chunked\r\n"):
+    return (f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n" +
+            (f"Cookie: {credential}\r\n" if credential else "") + framing + "\r\n").encode()
+
+async def response(reader):
+    head = await reader.readuntil(b"\r\n\r\n")
+    lines = head.decode().split("\r\n")
+    status = int(lines[0].split()[1])
+    fields = [line.split(":", 1) for line in lines[1:] if line]
+    fields = [(k.lower(), v.strip()) for k, v in fields]
+    length = int(next(v for k, v in fields if k == "content-length"))
+    return status, fields, await reader.readexactly(length)
+
+async def dispose(writer):
+    writer.close()
+    try:
+        await asyncio.wait_for(writer.wait_closed(), 1)
+    except (OSError, asyncio.TimeoutError):
+        pass
+
+async def normal(path, credential="", method="GET", body=b""):
+    async def exchange():
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(headers(path, credential, method,
+                         f"Content-Length: {len(body)}\r\nContent-Type: application/json\r\nConnection: close\r\n") + body)
+            await writer.drain()
+            return await response(reader)
+        finally:
+            await dispose(writer)
+    return await asyncio.wait_for(exchange(), 2)
+
+def session(reply):
+    assert reply[0] == 200, "login failed"
+    jar = http.cookies.SimpleCookie()
+    for key, value in reply[1]:
+        if key == "set-cookie": jar.load(value)
+    value = jar["abtoken"].value
+    assert value.startswith("os-"), "login did not mint a session"
+    return "abtoken=" + value
+
+async def credential(path):
+    # Keep logout probes independent of the session used by /api/apps.
+    if cookie and path == "/api/logout":
+        return session(await normal("/api/login", method="POST", body=json.dumps({"token": token}).encode()))
+    return cookie
+
+def validate(reply, expected, path):
+    assert reply[0] == expected and expected not in (400, 408, 411, 500), "unexpected POST status"
+    if path == "/api/my/login-code" and cookie:
+        assert re.fullmatch(r"[0-9]{6}", json.loads(reply[2]).get("code", "")), "missing six digit code"
+
+async def probe(path, expected, pattern=None, body=b"", credential_value=None, reuse=False, peers=None, quiet=False):
+    auth = await credential(path) if credential_value is None else credential_value
+    want = await normal("/api/me", cookie) if reuse else None
+    start = time.monotonic()
+    reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 2)
+    if peers is not None: peers.add(writer.get_extra_info("sockname")[1])
+    async def trickle():
+        prefix, repeat = pattern[1:]
+        index = 0
+        while repeat:
+            byte = prefix[index:index+1] if index < len(prefix) else repeat[(index-len(prefix)) % len(repeat):][:1]
+            writer.write(byte)
+            await writer.drain()
+            index += 1
+            await asyncio.sleep(0.3)
+    sender = None
+    try:
+        writer.write(headers(path, auth) + body)
+        await writer.drain()
+        if pattern: sender = asyncio.create_task(trickle())
+        reply = await asyncio.wait_for(response(reader), max(0, start + 6 - time.monotonic()))
+        replied = time.monotonic() - start
+        validate(reply, expected, path)
+        assert ("connection", "close") in reply[1], "missing Connection: close"
+        if reuse:
+            try:
+                writer.write(headers("/api/me", cookie, "GET", "Content-Length: 0\r\nConnection: close\r\n"))
+                await writer.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # A failed write alone is not proof of a clean close.
+            try:
+                second = await asyncio.wait_for(reader.read(), max(0, start + 6 - time.monotonic()))
+            except ConnectionResetError:
+                second = b""
+            if second:
+                buffered = asyncio.StreamReader()
+                buffered.feed_data(second)
+                buffered.feed_eof()
+                actual = await response(buffered)
+                assert actual[0] == want[0] and actual[2] == want[2], "incorrect second reply"
+                assert not await buffered.read(), "extra response to chunk data"
+        else:
+            assert not await asyncio.wait_for(reader.read(), max(0, start + 6 - time.monotonic())), "extra HTTP response"
+        lived = time.monotonic() - start
+        assert lived < 6, "connection lived at least 6 s"
+        if not quiet:
+            print(f"  {path} ({pattern[0] if pattern else 'reuse' if reuse else 'empty'}): status={reply[0]}, reply={replied:.3f}s close={lived:.3f}s", flush=True)
+        return reply, lived
+    finally:
+        if sender:
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+        await dispose(writer)
+
+async def hold(expected):
+    peers, counts, lives = set(), [0] * 40, []
+    end = time.monotonic() + 5
+    maxima = [0, 0]
+    def connections():
+        rows = [line.split() for line in pathlib.Path("/proc/net/tcp").read_text().splitlines()[1:]]
+        return [row for row in rows if int(row[1].split(":")[1], 16) == port]
+    async def client(index):
+        path = paths[index % len(paths)]
+        while time.monotonic() < end:
+            _, lived = await probe(path, expected[path], framing[index % 3], peers=peers, quiet=True)
+            counts[index] += 1
+            lives.append(lived)
+            await asyncio.sleep(0.05)  # a load of clients, not a flood that uses up local ports
+    async def sample():
+        next_sample = time.monotonic()
+        while time.monotonic() < end:
+            status = pathlib.Path(f"/proc/{pid}/status").read_text().splitlines()
+            threads = int(next(line.split()[1] for line in status if line.startswith("Threads:")))
+            maxima[0] = max(maxima[0], threads)
+            maxima[1] = max(maxima[1], sum(row[3] == "01" for row in connections()))
+            next_sample += 0.1
+            await asyncio.sleep(max(0, next_sample - time.monotonic()))
+    async def apps():
+        while time.monotonic() < end:
+            start = time.monotonic()
+            reply = await asyncio.wait_for(normal("/api/apps", cookie), 1)
+            elapsed = time.monotonic() - start
+            print(f"  hold GET /api/apps: status={reply[0]}, {elapsed:.3f}s", flush=True)
+            assert reply[0] == 200 and elapsed < 1, "apps stalled under load"
+            await asyncio.sleep(0.4)
+    tasks = [asyncio.create_task(client(i)) for i in range(40)]
+    tasks += [asyncio.create_task(sample()), asyncio.create_task(apps())]
+    try:
+        # Clients stop reconnecting at 5 s; let the server close their last sockets.
+        await asyncio.wait_for(asyncio.gather(*tasks), 8)
+        remaining = True
+        while time.monotonic() < end + 3:
+            remaining = any(int(row[2].split(":")[1], 16) in peers and row[3] not in ("06", "0A")
+                            for row in connections())
+            if not remaining: break
+            await asyncio.sleep(0.1)
+        assert all(counts) and lives and max(lives) < 6, "load clients did not all complete promptly"
+        assert not remaining and time.monotonic() < end + 3, "load connections remain after 3 s"
+    finally:
+        print(f"  hold: max Threads={maxima[0]}, established={maxima[1]}, connections={sum(counts)}, max lifetime={max(lives, default=0):.3f}s, drain={max(0, time.monotonic()-end):.3f}s", flush=True)
+        for task in tasks: task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+async def main():
+    expected = {}
+    for path in paths:
+        reply = await normal(path, await credential(path), "POST")
+        validate(reply, reply[0], path)
+        expected[path] = reply[0]
+    if mode == "slow":
+        for path in paths:
+            for pattern in framing:
+                await probe(path, expected[path], pattern)
+    elif mode == "hold":
+        await hold(expected)
+    elif mode == "reuse":
+        data = headers("/api/me", cookie, "GET", "Content-Length: 0\r\n")
+        for path in paths:
+            for body in (b"0\r\n\r\n", f"{len(data):x}\r\n".encode() + data + b"\r\n0\r\n\r\n"):
+                # Also drain without a real second request: an injected reply
+                # must not masquerade as the legitimate GET's response.
+                await probe(path, expected[path], body=body)
+                await probe(path, expected[path], body=body, reuse=True)
+    else:
+        if cookie:
+            reply, _ = await probe("/api/my/login-code", 200, body=b"0\r\n\r\n")
+            code = json.loads(reply[2])["code"]
+            signed_in = session(await normal("/api/login/code", method="POST", body=json.dumps({"code": code}).encode()))
+            assert (await normal("/api/apps", signed_in))[0] == 200, "code session unusable"
+            await probe("/api/logout", 200, body=b"0\r\n\r\n", credential_value=signed_in)
+            assert (await normal("/api/apps", signed_in))[0] == 401, "logout did not revoke session"
+            print("  login code redeemed (200); logout revoked that session (401)", flush=True)
+        reply, _ = await probe("/api/share/exit", 200, body=b"0\r\n\r\n", credential_value=(cookie + "; " if cookie else "") + "abshare=old")
+        assert any(k == "set-cookie" and v.startswith("abshare=") and "; Max-Age=0" in v
+                   for k, v in reply[1]), "share cookie not cleared"
+        print("  share/exit clears abshare with Max-Age=0", flush=True)
+
+try:
+    asyncio.run(main())
+except Exception as error:
+    detail = str(error) if isinstance(error, AssertionError) else type(error).__name__
+    print(f"  c3 {mode}: {detail}", flush=True)  # Never print credentials or codes.
+    sys.exit(1)
+PY
+}
+
 batch() {  # output file, spool, first seq, last seq
     python3 -I - "$WIRE" "$VER" "$@" <<'PY'
 import json, pathlib, sys, time
@@ -284,6 +494,35 @@ check "c. GET / with 16 MB declared, no upload -> 400 within 2 s" immediate GET 
 check "c. logout with {} -> 400" immediate POST /api/logout 2 '{}' 400 2
 check "c. GET me with a chunk -> 400" immediate GET /api/me chunked hello 400 2
 check "c2. login with a small chunk -> 411 within 2 s" immediate POST /api/login chunked '{}' 411 2
+
+# c3. Run the same probes against signed-in and operator-free servers.
+(umask 077; printf '%s' "$OP" > "$T/operator.token")
+OPEN_URL=http://127.0.0.1:$OPEN_PORT
+"$SBIN" serve --data "$T/c3-data" --port "$OPEN_PORT" --bind 127.0.0.1 --threads 2 > "$T/c3-serve.log" 2>&1 &
+OPEN_PID=$!; ab_track_pid "$OPEN_PID"
+if ! ab_wait_until 30 ready "$OPEN_PID" "$OPEN_URL"; then result FAIL "c3. open serve did not start within 30 s"; finish; fi
+for mode in closed open; do
+    if [ "$mode" = closed ]; then
+        C3_PORT=$PORT C3_PID=$SERVE_PID C3_COOKIE=$T/cookie
+    else
+        C3_PORT=$OPEN_PORT C3_PID=$OPEN_PID C3_COOKIE=-
+    fi
+    check "c3. $mode slow chunk framing and silence: normal reply and close within 6 s" \
+        bodyless slow "$C3_PORT" "$C3_PID" "$C3_COOKIE"
+    if [ -r /proc/net/tcp ] && [ -r "/proc/$C3_PID/status" ]; then
+        check "c3. $mode 40 reconnecting clients: prompt apps and no lingering connections" \
+            bodyless hold "$C3_PORT" "$C3_PID" "$C3_COOKIE"
+    else
+        result SKIP "c3. $mode hold needs /proc (Linux)"
+    fi
+    check "c3. $mode reuse after reply; chunk data never becomes a request" \
+        bodyless reuse "$C3_PORT" "$C3_PID" "$C3_COOKIE"
+    check "c3. $mode empty chunked POST effects" bodyless effects "$C3_PORT" "$C3_PID" "$C3_COOKIE"
+done
+kill "$OPEN_PID" 2>/dev/null
+ab_wait_or_fail "$OPEN_PID" 20; wait "$OPEN_PID" 2>/dev/null
+check "c3. fresh session for later sections" login "$URL" "$OP" "$T/cookies" "$T/cookie"
+
 check "d. login with 20000 declared, no upload -> 413 within 2 s" immediate POST /api/login 20000 '' 413 2
 check "c2. authenticated live view with a chunk -> 411 within 2 s" immediate POST /api/live/smk/view chunked '{}' 411 2
 check "d. authenticated live view with 20000 declared -> 413" immediate POST /api/live/smk/view 20000 '' 413 2
@@ -460,6 +699,24 @@ def count_limit():
     if limit != 32:
         raise RuntimeError("server did not inherit soft limit 32")
     return count, limit
+def settled():
+    # serve also opens files for a moment (its watchers every 2 s; glibc reads
+    # the CPU count once while the worker pool grows): the smallest of a few
+    # samples counts only the descriptors that stay.
+    samples = []
+    for _ in range(5):
+        samples.append(count_limit())
+        time.sleep(0.004)
+    return min(samples)
+def is_accepted(sock):
+    # The server's end of this very connection has an inode only once accept()
+    # returned it. (Any new descriptor would do for a count, also one of those above.)
+    peer = sock.getsockname()[1]
+    for line in pathlib.Path("/proc/net/tcp").read_text().splitlines()[1:]:
+        row = line.split()
+        if int(row[1].split(":")[1], 16) == port and int(row[2].split(":")[1], 16) == peer:
+            return row[9] != "0"
+    return False
 def pump(deadline):
     now = time.monotonic()
     for sock in holders:
@@ -476,7 +733,7 @@ try:
     while True:
         if time.monotonic() >= deadline:
             raise RuntimeError("FD target not reached within 30 s")
-        count, limit = count_limit()
+        count, limit = settled()
         if count == limit - 1:
             break
         if count >= limit:
@@ -485,7 +742,7 @@ try:
             sock = holders.pop()
             del next_byte[sock]
             sock.close()
-            while count_limit()[0] >= limit and time.monotonic() < deadline:
+            while settled()[0] >= limit and time.monotonic() < deadline:
                 pump(deadline)
             continue
         if opened >= 30:
@@ -497,9 +754,9 @@ try:
         next_byte[sock] = time.monotonic() + 1
         # Do not mistake completion of the TCP handshake for accept().
         accepted = min(deadline, time.monotonic() + 2)
-        while count_limit()[0] <= count and time.monotonic() < accepted:
+        while not is_accepted(sock) and time.monotonic() < accepted:
             pump(accepted)
-        if count_limit()[0] <= count:
+        if not is_accepted(sock):
             raise RuntimeError("holder was not accepted within 2 s")
     print(f"  h. {len(holders)} holders, fd={count}/{limit}, reached in {time.monotonic() - start:.3f}s", flush=True)
     (scratch / "holders.ready").touch()

@@ -129,6 +129,20 @@ try {
     const found = await ev(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (e) e.click(); return !!e; })()`);
     check('click ' + sel, found);
   };
+  // One POST answered 500: the button says so, then gets its label back, and the page stays.
+  const failsVisibly = async (sel, path, text) => {
+    const button = `document.querySelector(${JSON.stringify(sel)})`;
+    const label = await ev(`(() => { const real = window.fetch;
+      window.fetch = (input, init) => {
+        if (input !== ${JSON.stringify(path)}) return real.call(window, input, init);
+        window.fetch = real;
+        return Promise.resolve(new Response('', {status: 500}));
+      };
+      window.stayed = true;
+      const label = ${button}.textContent; ${button}.click(); return label; })()`);
+    check(sel + ' says "' + text + '"', await until(`${button}.textContent === ${JSON.stringify(text)}`, 2500));
+    check(sel + ' gets its label back', await until(`${button}.textContent === ${JSON.stringify(label)} && window.stayed`));
+  };
   await send('Page.enable'); await send('Runtime.enable'); await send('Log.enable');
   // Every document reports its violations through a binding (CDP's, not the
   // page's: the page's CSP does not apply to it).
@@ -195,6 +209,10 @@ try {
   await click('#dLiveExpand');
   await ev(`setLiveExpanded(false)`);
   await click('#dLiveClose');
+  await ev(`document.getElementById('dEvents').append('kept')`);
+  await failsVisibly('#dAckBtn', '/api/alert/' + APP + '/clear', 'clear failed');
+  check('failed clear keeps the event list', await ev(`/kept/.test(document.getElementById('dEvents').textContent)`));
+  await failsVisibly('#shareBadge', '/api/share/exit', 'leaving failed');
   await click('#dClose');
 
   // An app whose health has no CPU fields: no CPU in the stats line, no graph.
@@ -263,6 +281,9 @@ try {
   check('one-time token remains visible after refresh', await ev(`(${tokenShown}) &&
     document.getElementById('sOpToken').textContent === ${JSON.stringify(tokenText)}`));
   await click('#sClose');
+  await failsVisibly('#logoutBtn', '/api/logout', 'logout failed');
+  check('failed logout stays signed in', await ev(`document.getElementById('login').hidden &&
+    !document.getElementById('logoutBtn').hidden`));
   await click('#logoutBtn');
   check('logout shows the login again', await until(`!document.getElementById('login').hidden`));
 

@@ -40,7 +40,7 @@ struct Route {
     int minRole;          // Dashboard: viewer=1, operator=2, admin=3; otherwise 0.
     bool sessionOnly;     // Dashboard: requires an os- session, not an operator token.
     const char* note;
-    size_t maxBody;        // Bytes; zero means this endpoint takes no body.
+    size_t maxBody;        // Bytes; zero means this endpoint takes no body (a POST ignores a chunked one).
     int bodySec;           // Content-Length read seconds (+ per-read timeout); zero means untimed.
 };
 const std::vector<Route>& routeTable();

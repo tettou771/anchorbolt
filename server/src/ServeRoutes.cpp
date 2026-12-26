@@ -3063,7 +3063,11 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             bodyRefusal(req, res, 411, "this endpoint needs a Content-Length body");
             return Reply::Handled;
         }
-        if (!route->maxBody && (length || chunked)) {
+        // Some proxies forward a POST without a body as an empty chunked one. On
+        // the POST routes that take none, no chunk is read here or in the wrapper
+        // (httplib bounds a chunked body only per receive): the reply goes out at
+        // once and closes the connection with whatever was sent.
+        if (!route->maxBody && (length || (chunked && req.method != "POST"))) {
             bodyRefusal(req, res, 400, "this endpoint takes no request body");
             return Reply::Handled;
         }
