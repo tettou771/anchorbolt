@@ -118,10 +118,10 @@ struct StartOptions {
     int    thumbWidth = 512;
     int    thumbQuality = 75;
     bool   denyUpdate = false;   // opt out of remote update/rollback for this app
-                                 // (default: allowed for operators). Control needs
-                                 // no flag — a tool exists only if the app
-                                 // registered it (setToolLevel(Control)).
     bool   denyReboot = false;   // opt out of the remote machine reboot
+    bool   denyCall = false;     // refuse fleet calls of the app's tools
+    bool   denyRestart = false;  // refuse fleet restarts of the app
+    bool   monitorOnly = false;  // refuse all four command groups
     bool   mcpToken = false;     // --mcp-token: a random TRUSSC_MCP_TOKEN per app
                                  // launch; every request to the app's MCP
                                  // server carries it as a Bearer token

@@ -1,5 +1,6 @@
 // anchorbolt start: the venue's end of the command channel.
 #include "common/JsonSafe.h"
+#include "RemoteRefusal.h"
 #include "CommandChannel.h"
 #include "AppMcp.h"
 #include "LivePolicy.h"
@@ -40,7 +41,6 @@ bool autostartCoversApp(const string& runPath) {
 // Why a remote reboot is refused here ("" = it may go ahead). The app has to
 // come back on its own after the reboot, so autostart must be set up for it.
 string rebootRefusal(const StartOptions& opt) {
-    if (opt.denyReboot) return "blocked by supervisor: this app was started with --deny-reboot";
     if (rebootCommand().empty()) return "reboot is not supported on this platform (macOS)";
     if (!autostartSupported())
         return "refused: autostart is not available on this platform, so nothing would start"
@@ -351,7 +351,9 @@ struct CommandChannel::Core {
             if (stopping) break;
             Job job = std::move(q.front());
             q.pop_front();
-            bool input = !jsafe::boolean(job.cmd, "reply", true);
+            // Refused input reaches execute for logging without changing input backoff.
+            bool input = !jsafe::boolean(job.cmd, "reply", true) &&
+                         commandRefusal(opt, jsafe::str(job.cmd, "action")).empty();
             // Stale input (the app hung or the queue backed up) is no use:
             // a click seconds late lands somewhere else.
             auto now = chrono::steady_clock::now();
@@ -397,6 +399,30 @@ struct CommandChannel::Core {
         bool wantsReply = jsafe::boolean(m, "reply", true);
         Json reply = {{"id", id}};
 
+        string refusal = commandRefusal(opt, action);
+        if (!refusal.empty()) {
+            const string group = action == "rollback" ? "update" : action;
+            const string flag = opt.monitorOnly ? "--monitor-only" : "--deny-" + group;
+            {
+                lock_guard<mutex> lock(mu);
+                auto now = chrono::steady_clock::now();
+                auto& state = refusalLogs[group];
+                ++state.second;
+                if (state.first == chrono::steady_clock::time_point{} ||
+                    now - state.first >= chrono::minutes(10)) {
+                    string line = "refused '" + group + "' from the fleet server (" + flag + ")";
+                    if (state.first != chrono::steady_clock::time_point{})
+                        line += ", " + to_string(state.second) + " more since the last line";
+                    eventLog(line);
+                    state = {now, 0};
+                }
+            }
+            if (!wantsReply) return Json();
+            reply["ok"] = false;
+            reply["error"] = refusal;
+            return reply;
+        }
+
         if (action == "restart") {
             // At most one remote restart per kRemoteRestartInterval: a double
             // click or a repeated request restarts the app once. The
@@ -435,12 +461,7 @@ struct CommandChannel::Core {
                 return Json();
             }
         } else if (action == "update") {
-            // Allowed by default (server-side operator role is the gate); an app
-            // that must never be remotely updated opts out with --deny-update.
-            if (opt.denyUpdate) {
-                reply["ok"] = false;
-                reply["error"] = "blocked by supervisor: this app was started with --deny-update";
-            } else if (g_updateRunning) {
+            if (g_updateRunning) {
                 reply["ok"] = false;
                 reply["error"] = "an update is already running";
             } else {
@@ -452,10 +473,7 @@ struct CommandChannel::Core {
         } else if (action == "rollback") {
             fs::path prev = opt.runPath + ".prev";
             error_code ec;
-            if (opt.denyUpdate) {
-                reply["ok"] = false;
-                reply["error"] = "blocked by supervisor: this app was started with --deny-update";
-            } else if (g_updateRunning) {
+            if (g_updateRunning) {
                 reply["ok"] = false;
                 reply["error"] = "an update is running; wait for it to finish";
             } else if (!fs::exists(prev, ec)) {
@@ -506,11 +524,7 @@ struct CommandChannel::Core {
                     }
                 } else {
                     string tool = jsafe::str(m, "tool");
-                    // No supervisor gate on the tool surface: a mutating tool exists
-                    // only if the app registered it (input injection comes from
-                    // setToolLevel(Control)), so the app's own MCP surface IS the
-                    // control opt-in. The server side already restricts this to the
-                    // operator role.
+                    // The app exposes only the tools it registered.
                     bool toolError = false;
                     string errorText;
                     if (opt.noScreenshots && isImageTool(tool)) {
@@ -1114,6 +1128,7 @@ struct CommandChannel::Core {
     weak_ptr<Core> self;
 
     mutable mutex mu;          // guards everything below that is not atomic
+    map<string, pair<chrono::steady_clock::time_point, uint64_t>> refusalLogs;
     bool liveRefusedWarned = false;   // live frames got 401/403 (said once)
     condition_variable cv;
     bool stopping = false;

@@ -146,6 +146,8 @@ jobs:
           "$venue" cpu-selftest
           # send-message text cleaning and the inbox file format.
           "$venue" msg-selftest
+          # Local refusals of fleet commands.
+          "$venue" deny-selftest
           # The server's per-app message limit windows.
           "$server" message-limit-selftest
           # The venue's reading of odd MCP replies from the app.
@@ -599,6 +601,8 @@ jobs:
           "$venue" cpu-selftest
           # send-message text cleaning and the inbox file format.
           "$venue" msg-selftest
+          # Local refusals of fleet commands.
+          "$venue" deny-selftest
           # The server's per-app message limit windows.
           "$server" message-limit-selftest
           # The venue's reading of odd MCP replies from the app.

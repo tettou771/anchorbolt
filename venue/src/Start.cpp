@@ -14,6 +14,7 @@
 #include "common/Sink.h"
 #include "common/DataDir.h"
 #include "common/JsonSafe.h"
+#include "RemoteRefusal.h"
 #include "common/FileUtil.h"
 #include "common/Records.h"
 #include "common/Proto.h"
@@ -599,6 +600,8 @@ int cmdStart(const vector<string>& args) {
                                 << " as '" << opt.appId << "'"
                                 << (opt.denyUpdate ? " (remote update DENIED)" : "")
                                 << (opt.denyReboot ? " (remote reboot DENIED)" : "");
+        string note = refusalNote(opt);
+        if (!note.empty()) logNotice("anchorbolt") << "commands refused here: " << note;
     } else if (opt.noServer) {
         logNotice("anchorbolt") << "local-only (--no-server): no fleet server; nothing is sent off this machine";
     } else {

@@ -5,6 +5,7 @@
 #include "AppMcp.h"
 #include "FleetPush.h"
 #include "CommandChannel.h"
+#include "RemoteRefusal.h"
 
 namespace startimpl {
 namespace {
@@ -294,15 +295,8 @@ struct AppRun {
         MachineMem mm = machineMem();
         venue["machine"] = {{"memTotalBytes", mm.totalBytes},
                             {"memAvailBytes", mm.availBytes}};
-        // Capabilities the dashboard uses to show only live controls:
-        // control iff the app exposes input tools, update iff not denied.
-        // screenshots=false: --no-screenshots (the dashboard hides live view
-        // and thumbnails; the refusal itself is enforced on this side).
-        // reboot: not denied and possible on this platform (autostart for
-        // the app is checked when the command arrives).
-        venue["caps"] = {{"control", hasControlTools}, {"update", !opt.denyUpdate},
-                         {"reboot", in.canReboot},
-                         {"screenshots", !opt.noScreenshots}, {"mcp", mcpState}};
+        // Capabilities reflect local refusals; reboot also needs platform support.
+        venue["caps"] = commandCaps(opt, hasControlTools, in.canReboot, mcpState);
         if (!appGit.empty()) venue["git"] = appGit;
         if (in.rdScanner)
             if (auto rd = in.rdScanner->due()) in.push->remoteDesktop(rdesk::sanitize(*rd));

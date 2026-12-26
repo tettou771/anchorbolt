@@ -12,7 +12,7 @@
 //     item 0: {"proto", "protoMin", "protoMax", "version", "spool", "from",
 //              "sentAt"}, no body
 //     item n: {"seq", "at", "kind", "name"?, "event"?, "responding"?,
-//              "screenshots"?} + the record's body:
+//              "screenshots"?, "refuses"?} + the record's body:
 //       heartbeat       JSON {"app", "venue"}: the app's health reply (minus
 //                       threadCpuSeconds) and the venue's own fields; no
 //                       "app" while the app does not answer
