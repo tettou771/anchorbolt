@@ -91,7 +91,12 @@ void waitOutputReaders(int ms);
 Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* capture,
               const string& mcpToken);
 bool appExited(const Proc& p);
-bool pollExit(Proc& p, string& how, bool& giveUp);
+struct ProcExit {
+    string how;
+    bool giveUp = false;
+    bool signaled = false;
+};
+bool pollExit(Proc& p, ProcExit& exit);
 void terminateApp(Proc& p);
 void closeProc(Proc& p);
 

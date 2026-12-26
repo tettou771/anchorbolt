@@ -126,13 +126,14 @@ bool appExited(const Proc& p) {
     return WaitForSingleObject(p.process, 0) == WAIT_OBJECT_0;
 }
 
-// Exited? Fills `how` for the event log; giveUp = unrecoverable, stop retrying.
-bool pollExit(Proc& p, string& how, bool& giveUp) {
+// Exited? Fills `exit.how` for the event log; exit.giveUp = unrecoverable, stop retrying.
+bool pollExit(Proc& p, ProcExit& exit) {
     if (WaitForSingleObject(p.process, 0) != WAIT_OBJECT_0) return false;
     DWORD code = 0;
     GetExitCodeProcess(p.process, &code);
-    how = "app exited (code " + to_string((unsigned long)code) + ")";
-    giveUp = false;
+    exit.how = "app exited (code " + to_string((unsigned long)code) + ")";
+    exit.giveUp = false;
+    exit.signaled = false;
     return true;
 }
 
@@ -336,24 +337,26 @@ bool appExited(const Proc& p) {
     return waitid(P_PID, p.pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == p.pid;
 }
 
-// Exited? Fills `how` for the event log; giveUp = exec failure (bad path) —
+// Exited? Fills `exit.how` for the event log; exit.giveUp = exec failure (bad path) —
 // retrying would fail forever.
-bool pollExit(Proc& p, string& how, bool& giveUp) {
+bool pollExit(Proc& p, ProcExit& exit) {
     int st = 0;
     if (waitpid(p.pid, &st, WNOHANG) != p.pid) return false;
-    giveUp = false;
+    exit.giveUp = false;
+    exit.signaled = false;
     if (WIFEXITED(st)) {
         int code = WEXITSTATUS(st);
         if (code == 127) {
-            how = "app failed to exec (bad path?)";
-            giveUp = true;
+            exit.how = "app failed to exec (bad path?)";
+            exit.giveUp = true;
         } else {
-            how = "app exited (code " + to_string(code) + ")";
+            exit.how = "app exited (code " + to_string(code) + ")";
         }
     } else if (WIFSIGNALED(st)) {
-        how = "app killed by signal " + to_string(WTERMSIG(st));
+        exit.signaled = true;
+        exit.how = "app killed by signal " + to_string(WTERMSIG(st));
     } else {
-        how = "app stopped unexpectedly";
+        exit.how = "app stopped unexpectedly";
     }
     return true;
 }
