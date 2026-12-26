@@ -17,6 +17,7 @@ struct MissingOption {
 struct AutostartMissing {
     std::filesystem::path file, config;
     std::vector<MissingOption> options;
+    std::string invalidReason;
 };
 struct AutostartRefusalCache {
     std::mutex mutex;
@@ -29,8 +30,8 @@ std::vector<MissingOption> missingRefusalOptions(const StartOptions& opt, const 
 bool autostartEntryCoversApp(const std::string& app, const std::string& runPath);
 bool autostartCoversApp(const std::string& runPath);
 std::vector<AutostartMissing> autostartMissingOptions(const StartOptions& opt);
-std::vector<AutostartMissing> cachedAutostartMissingOptions(const StartOptions& opt);
-std::string autostartRebootRefusal(const std::vector<AutostartMissing>& missing);
+std::vector<AutostartMissing> cachedAutostartMissingOptions(const StartOptions& opt, bool force = false);
+std::string autostartRebootRefusal(const std::vector<AutostartMissing>& missing, std::string* reason = nullptr);
 void warnAutostartOptions(const StartOptions& opt);
 
 std::string commandRefusal(const StartOptions& opt, const std::string& action);

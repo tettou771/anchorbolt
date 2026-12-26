@@ -26,12 +26,12 @@ string rebootCommand() {
 
 // Why a remote reboot is refused here ("" = it may go ahead). The app has to
 // come back on its own after the reboot, so autostart must be set up for it.
-string rebootRefusal(const StartOptions& opt) {
+string rebootRefusal(const StartOptions& opt, string& reason) {
     if (rebootCommand().empty()) return "reboot is not supported on this platform (macOS)";
     if (!autostartSupported())
         return "refused: autostart is not available on this platform, so nothing would start"
                " the app again after the reboot";
-    string missing = autostartRebootRefusal(autostartMissingOptions(opt));
+    string missing = autostartRebootRefusal(cachedAutostartMissingOptions(opt, true), &reason);
     if (!missing.empty()) return "blocked by supervisor: " + missing;
     if (!autostartCoversApp(opt.runPath))
         return "refused: autostart is not set up for this app, so it would not come back after"
@@ -42,9 +42,11 @@ string rebootRefusal(const StartOptions& opt) {
 }
 
 // Run the reboot command. "" when it was accepted, else what it said.
-string runReboot() {
+string runReboot(const StartOptions& opt) {
     string cmd = rebootCommand();
     string out;
+    string missing = autostartRebootRefusal(cachedAutostartMissingOptions(opt, true));
+    if (!missing.empty()) return "blocked by supervisor: " + missing;
     if (sysutil::runCapture(cmd, out)) return "";
     out = sysutil::trimWs(out);
     return "'" + cmd + "' failed" + (out.empty() ? string() : ": " + out);
@@ -388,15 +390,15 @@ struct CommandChannel::Core {
         Json reply = {{"id", id}};
 
         string refusal = commandRefusal(opt, action);
-        string rebootWhy;
+        string rebootWhy, rebootReason;
         if (refusal.empty() && action == "reboot") {
-            rebootWhy = rebootRefusal(opt);
+            rebootWhy = rebootRefusal(opt, rebootReason);
             if (rebootWhy.rfind("blocked by supervisor: ", 0) == 0) refusal = rebootWhy;
         }
         if (!refusal.empty()) {
             const string group = action == "rollback" ? "update" : action;
             const string reason = rebootWhy.empty() ? (opt.monitorOnly ? "--monitor-only" : "--deny-" + group)
-                : rebootWhy.substr(23, rebootWhy.find(';') - 23);
+                : rebootReason;
             {
                 lock_guard<mutex> lock(mu);
                 auto now = chrono::steady_clock::now();
@@ -417,7 +419,10 @@ struct CommandChannel::Core {
             return reply;
         }
 
-        if (action == "restart") {
+        if ((action == "update" || action == "rollback") && g_rebootPending) {
+            reply["ok"] = false;
+            reply["error"] = "a reboot is in progress; try again after it";
+        } else if (action == "restart") {
             // At most one remote restart per kRemoteRestartInterval: a double
             // click or a repeated request restarts the app once. The
             // supervisor's own restarts (exit, hang) are not counted.

@@ -33,11 +33,12 @@ const RefusalOption refusalOptions[] = {
     {"--no-screenshots", "noScreenshots", &StartOptions::noScreenshots}
 };
 
-bool validRefusalConfig(const Json& config) {
-    if (!config.is_object()) return false;
+string refusalConfigError(const Json& config) {
+    if (!config.is_object()) return string("config must be an object (got ") + config.type_name() + ")";
     for (const auto& option : refusalOptions)
-        if (config.contains(option.key) && !config[option.key].is_boolean()) return false;
-    return true;
+        if (config.contains(option.key) && !config[option.key].is_boolean())
+            return string("\"") + option.key + "\" must be true or false (got a " + config[option.key].type_name() + ")";
+    return "";
 }
 
 string optionFlags(const vector<MissingOption>& options) {
@@ -61,13 +62,18 @@ string optionKeys(const vector<MissingOption>& options) {
 string autostartWarning(const vector<AutostartMissing>& missing) {
     string text;
     for (const auto& entry : missing) {
+        if (!text.empty()) text += "; ";
+        if (!entry.invalidReason.empty()) {
+            text += "the autostart entry " + entry.file.string() + " cannot start this app: " +
+                    entry.config.string() + " is not valid (" + entry.invalidReason + "); fix it";
+            continue;
+        }
         vector<MissingOption> refusals;
         bool images = false;
         for (const auto& option : entry.options) {
             if (option.key == "noScreenshots") images = true;
             else refusals.push_back(option);
         }
-        if (!text.empty()) text += "; ";
         text += "the autostart entry " + entry.file.string() + " starts this app without " +
                 optionFlags(entry.options) + ": after a reboot ";
         if (!refusals.empty()) text += refusals.size() == 1 ? "it is not refused any more" : "they are not refused any more";
@@ -80,7 +86,7 @@ string autostartWarning(const vector<AutostartMissing>& missing) {
 } // namespace
 
 vector<MissingOption> missingRefusalOptions(const StartOptions& opt, const Json& config) {
-    bool valid = validRefusalConfig(config);
+    bool valid = refusalConfigError(config).empty();
     auto on = [&](const char* key) { return valid && config.value(key, false); };
     vector<MissingOption> missing;
     bool groupMissing = false;
@@ -119,21 +125,25 @@ vector<AutostartMissing> autostartMissingOptions(const StartOptions& opt) {
         if (!autostartEntryCoversApp(entry.app, opt.runPath)) continue;
         fs::path path = entry.workDir / "anchorbolt.json";
         Json config;
+        string invalidReason;
         try {
             ifstream in(path);
-            if (in) config = jsafe::parseOrThrow(in, jsafe::kMaxNesting, true);
-        } catch (const exception&) {}
+            if (in) {
+                config = jsafe::parseOrThrow(in, jsafe::kMaxNesting, true);
+                invalidReason = refusalConfigError(config);
+            }
+        } catch (const exception&) { invalidReason = "parse error"; }
         auto options = missingRefusalOptions(opt, config);
-        if (!options.empty()) missing.push_back({entry.file, path, std::move(options)});
+        if (!options.empty()) missing.push_back({entry.file, path, std::move(options), std::move(invalidReason)});
     }
     return missing;
 }
 
-vector<AutostartMissing> cachedAutostartMissingOptions(const StartOptions& opt) {
+vector<AutostartMissing> cachedAutostartMissingOptions(const StartOptions& opt, bool force) {
     auto& cache = *opt.refusalCache;
     lock_guard<mutex> lock(cache.mutex);
     auto now = chrono::steady_clock::now();
-    if (cache.checked == chrono::steady_clock::time_point{} || now - cache.checked >= chrono::seconds(10)) {
+    if (force || cache.checked == chrono::steady_clock::time_point{} || now - cache.checked >= chrono::seconds(10)) {
         cache.missing = autostartMissingOptions(opt);
         cache.checked = now;
         string warning = autostartWarning(cache.missing);
@@ -146,16 +156,29 @@ vector<AutostartMissing> cachedAutostartMissingOptions(const StartOptions& opt) 
     return cache.missing;
 }
 
-string autostartRebootRefusal(const vector<AutostartMissing>& missing) {
+string autostartRebootRefusal(const vector<AutostartMissing>& missing, string* reason) {
     string text;
+    if (reason) reason->clear();
     for (const auto& entry : missing) {
         vector<MissingOption> options;
         for (const auto& option : entry.options)
             if (option.key != "noScreenshots") options.push_back(option);
-        if (options.empty()) continue;
+        if (options.empty() && entry.invalidReason.empty()) continue;
+        string why, fix;
+        if (!entry.invalidReason.empty()) {
+            why = "after a reboot autostart could not start this app: " + entry.config.string() +
+                  " is not valid (" + entry.invalidReason + ")";
+            fix = "; fix it to allow reboots";
+        } else {
+            why = "a reboot would start this app without " + optionFlags(options);
+            fix = "; write " + optionKeys(options) + " in " + entry.config.string() + " to allow reboots";
+        }
         if (!text.empty()) text += "; ";
-        text += "a reboot would start this app without " + optionFlags(options) +
-                "; write " + optionKeys(options) + " in " + entry.config.string() + " to allow reboots";
+        text += why + fix;
+        if (reason) {
+            if (!reason->empty()) *reason += "; ";
+            *reason += why;
+        }
     }
     return text;
 }
@@ -367,7 +390,7 @@ int cmdDenySelftest(const vector<string>&) {
         fs::path units = temp.path / "xdg/systemd/user", desktops = temp.path / "xdg/autostart";
         fs::create_directories(units);
         fs::create_directories(desktops);
-        fs::path appDir = temp.path / "app % space\\dir";
+        fs::path appDir = temp.path / "app % space;\\dir";
         fs::create_directory(appDir);
         fs::path binary = appDir / "app";
         write(binary, "fixture");
@@ -380,20 +403,53 @@ int cmdDenySelftest(const vector<string>&) {
         write(desktops / "anchorbolt-desktop.desktop", "X-AnchorBolt-App=" + binary.string() + "\nPath=" + desktop + "\n");
         write(units / "anchorbolt-fallback.service", "X-AnchorBolt-App=" + binary.string() + "\n");
         write(desktops / "anchorbolt-dir.desktop", "X-AnchorBolt-App=" + appDir.string() + "\n");
+        write(units / "anchorbolt-unit.service.bak", "X-AnchorBolt-App=" + binary.string() + "\n");
+        write(desktops / "anchorbolt-desktop.desktop.bak", "X-AnchorBolt-App=" + binary.string() + "\n");
+        write(units / "anchorbolt-wrong.desktop", "X-AnchorBolt-App=" + binary.string() + "\n");
+        write(desktops / "anchorbolt-wrong.service", "X-AnchorBolt-App=" + binary.string() + "\n");
         auto entries = autostartEntries();
-        expect("entry count", entries.size() == 4 && autostartApps().size() == 4);
+        expect("entry count ignores backups and wrong extensions", entries.size() == 4 && autostartApps().size() == 4);
         for (const auto& entry : entries)
             expect("entry working directory " + entry.file.filename().string(), entry.workDir == appDir);
+        fs::path project = temp.path / "project";
+        fs::create_directories(project / "bin");
+        write(project / "bin/project", "fixture");
+        write(desktops / "anchorbolt-project.desktop", "X-AnchorBolt-App=" + project.string() + "\n");
+        StartOptions projectCall;
+        parseArgs({"--deny-call"}, projectCall);
+        projectCall.runPath = (project / "bin/project").string();
+        auto projectMissing = autostartMissingOptions(projectCall);
+        expect("project directory resolves bin/name", autostartCoversApp(projectCall.runPath) &&
+               projectMissing.size() == 1 && projectMissing.front().config == project / "anchorbolt.json");
         call.runPath = binary.string();
         expect("entry matches app", autostartCoversApp(call.runPath));
         expect("missing entry config", autostartMissingOptions(call).size() == 3);
         fs::path entryConfig = appDir / "anchorbolt.json";
-        write(entryConfig, "{broken");
-        expect("unparseable entry config", autostartMissingOptions(call).size() == 3);
-        write(entryConfig, "{\"denyCall\":true,\"monitorOnly\":null}");
-        expect("wrong entry config", autostartMissingOptions(call).size() == 3);
+        vector<pair<string, string>> invalidConfigs = {
+            {"{broken", "parse error"}, {"[]", "config must be an object (got array)"}
+        };
+        for (const auto& option : refusalOptions)
+            invalidConfigs.push_back({Json{{option.key, "yes"}}.dump(),
+                string("\"") + option.key + "\" must be true or false (got a string)"});
+        for (const auto& [content, shortReason] : invalidConfigs) {
+            write(entryConfig, content);
+            auto missing = cachedAutostartMissingOptions(call, true);
+            expect("invalid entry count", missing.size() == 3);
+            if (missing.empty()) continue;
+            const auto& entry = missing.front();
+            string detail = entryConfig.string() + " is not valid (" + shortReason + ")";
+            expect("invalid entry warning", autostartWarning({entry}) ==
+                   "the autostart entry " + entry.file.string() + " cannot start this app: " + detail + "; fix it");
+            string reason;
+            expect("invalid entry reboot text", autostartRebootRefusal({entry}, &reason) ==
+                   "after a reboot autostart could not start this app: " + detail + "; fix it to allow reboots");
+            expect("invalid entry log reason retains semicolon", reason ==
+                   "after a reboot autostart could not start this app: " + detail);
+            expect("invalid entry refuses reboot", commandCaps(call, true, true, "Control")["reboot"] == false &&
+                   refusedGroups(call) == Json::array({"call", "reboot"}));
+        }
         write(entryConfig, "{\"denyCall\":true}");
-        expect("entry config reread", autostartMissingOptions(call).empty());
+        expect("entry config reread", cachedAutostartMissingOptions(call, true).empty());
         expect("entry config restores caps", commandCaps(call, true, true, "Control")["reboot"] == true);
         fs::remove(entryConfig);
         expect("cached config held", commandCaps(call, true, true, "Control")["reboot"] == true);
@@ -403,10 +459,19 @@ int cmdDenySelftest(const vector<string>&) {
         string warning = call.refusalCache->warning;
         expect("cached warning unchanged", !cachedAutostartMissingOptions(call).empty() && call.refusalCache->warning == warning);
         write(entryConfig, "{\"denyCall\":true}");
-        expect("fresh reboot bypasses cache", autostartRebootRefusal(autostartMissingOptions(call)).empty());
-        call.refusalCache->checked -= chrono::seconds(10);
+        expect("fresh reboot refreshes cache", autostartRebootRefusal(cachedAutostartMissingOptions(call, true)).empty());
         expect("cached reboot restored", commandCaps(call, true, true, "Control")["reboot"] == true &&
                refusedGroups(call) == Json::array({"call"}));
+        write(entryConfig, "{}");
+        expect("fresh reboot sees removed key", !autostartRebootRefusal(cachedAutostartMissingOptions(call, true)).empty());
+        expect("removed key updates caps and refuses immediately", commandCaps(call, true, true, "Control")["reboot"] == false &&
+               refusedGroups(call) == Json::array({"call", "reboot"}));
+        images.runPath = binary.string();
+        write(entryConfig, "{\"noScreenshots\":true}");
+        expect("persisted images have no warning", cachedAutostartMissingOptions(images, true).empty());
+        write(entryConfig, "{}");
+        expect("fresh image check permits reboot", autostartRebootRefusal(cachedAutostartMissingOptions(images, true)).empty());
+        expect("fresh image check records warning", images.refusalCache->warning.find("images would be sent") != string::npos);
 #else
         cout << "SKIP autostart entry parsing (Linux only)" << endl;
 #endif

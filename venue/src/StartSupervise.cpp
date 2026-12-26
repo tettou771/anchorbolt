@@ -669,7 +669,7 @@ struct AppRun {
         }
         state.fireEvent("stop", "reboot requested by " + by + ": app stopped, rebooting the machine");
         if (in.push) in.push->deliverNow(kRebootDeliverSec);
-        string fail = runReboot();
+        string fail = runReboot(opt);
         if (fail.empty()) {
             logNotice("anchorbolt") << "reboot command accepted; waiting for the system to stop us";
             eventLog("reboot command accepted; waiting for the system to stop us");

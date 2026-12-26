@@ -500,9 +500,10 @@ vector<AutostartEntry> autostartEntries() {
     for (const fs::path& dir : {unitDir(), desktopDir()}) {
         for (auto& e : fs::directory_iterator(dir, ec)) {
             if (e.path().filename().string().rfind("anchorbolt-", 0) != 0) continue;
+            bool unit = dir == unitDir(), found = false;
+            if (e.path().extension() != (unit ? ".service" : ".desktop") || !e.is_regular_file(ec)) continue;
             AutostartEntry entry{appOf(e.path()), {}, e.path()};
             if (entry.app.empty()) continue;
-            bool unit = dir == unitDir(), found = false;
             string prefix = unit ? "WorkingDirectory=" : "Path=";
             ifstream in(e.path());
             string line;
