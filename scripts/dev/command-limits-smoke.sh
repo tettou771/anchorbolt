@@ -1146,7 +1146,7 @@ HOOK
     start_b() {
         rm -f "$T/b-app.pid" "$T/reboot-b-marker"
         (cd "$T/app-b" && APP_PIDFILE=$T/b-app.pid APP_CALLS=$T/b-calls \
-            ANCHORBOLT_REBOOT_CMD=$T/reboot-b exec "$BIN" start -p "$T/app-b/mcpapp" \
+            ANCHORBOLT_REBOOT_CMD=${B_REBOOT_CMD:-$T/reboot-b} exec "$BIN" start -p "$T/app-b/mcpapp" \
             --server "$URL" --token "$TOKEN_B" --port "$OTHER_MCP_PORT" --watchdog-timeout 3 \
             --log-dir "$T/b-logs") >> "$T/start-b.log" 2>&1 &
         B_PID=$!; ab_track_pid "$B_PID"
@@ -1155,6 +1155,16 @@ HOOK
     }
     finish_b() { ab_wait_or_fail "$B_PID" 30; wait "$B_PID" 2>/dev/null; }
     start_venue "$T/reboot-ok" --deny-call
+    mkdir -p "$T/app-link"
+    ln -s "$VENUE_APP" "$T/app-link/mcpapp"
+    (cd "$T/app-link" && APP_PIDFILE=$T/link-app.pid APP_CALLS=$T/link-calls \
+        exec "$BIN" start -p "$T/app-link/mcpapp" --no-server --port "$OTHER_MCP_PORT" \
+        --log-dir "$T/link-logs") > "$T/start-link.log" 2>&1 &
+    LINK_PID=$!; ab_track_pid "$LINK_PID"
+    check "6c. live start through symlink reports lost refusal" ab_wait_until 20 grep -Fq "$LOSS" "$T/start-link.log"
+    check "6c. original start remains live" kill -0 "$START_PID"
+    ab_kill_pid TERM "$LINK_PID"
+    ab_wait_or_fail "$LINK_PID" 30; wait "$LINK_PID" 2>/dev/null
     start_b
     r=$(b_cmd)
     expected="blocked by supervisor: a reboot would start $VENUE_APP without --deny-call; write \"denyCall\": true in $ENTRY_CONFIG to allow reboots"
@@ -1235,6 +1245,22 @@ HOOK
     r=$(cmd '{"action":"rollback"}')
     check "6f. no refusal: rollback is taken again" jq -e '.error == "no previous binary kept (no update has run here)"' <<<"$r"
     stop_venue
+
+    printf '%s\n' '{"denyCall":true}' > "$ENTRY_CONFIG"
+    start_venue "$T/reboot-ok"
+    ANCHORBOLT_TEST_REBOOT_WAIT_SEC=2 B_REBOOT_CMD=$T/reboot-delayed start_b
+    old_b=$(cat "$T/b-app.pid")
+    r=$(b_cmd)
+    check "6f. B without refusals accepts inert reboot" jq -e '.ok == true' <<<"$r"
+    b_restarted() { [ "$(cat "$T/b-app.pid")" != "$old_b" ] && b_ready; }
+    check "6f. B survives shortened reboot wait" ab_wait_until 30 b_restarted
+    r=$(cmd '{"action":"update"}')
+    check "6f. A with its key written refuses update after B reboot" jq -e \
+        '.ok == false and (.error | contains("a reboot asked for"))' <<<"$r"
+    ab_kill_pid TERM "$B_PID"
+    finish_b
+    stop_venue
+    rm -f "$ENTRY_CONFIG"
 fi
 
 log "6e. an update drops a config key and ends start"
