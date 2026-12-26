@@ -439,10 +439,11 @@ Monitoring alone needs only the HTTP route.
 > | `--deny-reboot` | `"denyReboot": true` | Reboot machine |
 > | `--monitor-only` | `"monitorOnly": true` | all four |
 >
-> A venue started by autostart takes these settings, and `--no-screenshots`, from
-> `anchorbolt.json` in the app's folder only, so write them there. While one of the
-> four is on the command line only and autostart is on, `start` says so at the
-> start and refuses a remote reboot.
+> A venue started by autostart takes these settings, and `--no-screenshots`, only
+> from `anchorbolt.json` in the folder given to `autostart on -p` (for a binary: the
+> folder it is in), so write them there. While autostart is on and a setting in
+> effect is missing there, `start` logs a warning, and for the first four it
+> refuses a remote reboot.
 >
 > Health, logs, graphs, thumbnails and the live picture keep working (images are
 > `--no-screenshots`, step 2). The dashboard shows no button for what the venue

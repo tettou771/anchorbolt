@@ -794,7 +794,8 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   refuses a remote `reboot`, with the same key and file in the answer, until the
   key is there (for `noScreenshots` it only warns). The file is read again while
   `start` runs. A remote restart, update and rollback start the app again under
-  the same `start`, whose options stay in effect.
+  the same `start`, whose options stay in effect. A new `start` by hand has the
+  options it is given then; its startup line says what it refuses.
   The heartbeat says what is refused, so the dashboard leaves those controls
   out (the Screenshot button then downloads the newest stored thumbnail), the
   fleet MCP tools `app_call`, `restart_app` and `reboot_machine` answer
