@@ -9,13 +9,16 @@
 #   d. older apps without tc_list_windows still use the error's window IDs
 #   e. closing the remembered window restores plain calls and periodic thumbnails;
 #      the app stays healthy without restarting, one window-gone warning
+#   JSON from outside is limited in nesting depth; deeper input is treated as malformed.
 #   f. exits just after health relaunch within 2.8 s with the default watchdog;
 #      exit code 3 is still reported exactly once
+#   g. 512-level array/object health reaches the server unchanged; a heartbeat
+#      spooled while serve is down reaches history, followed by shallow health
 #
 #   scripts/dev/app-replies-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); binds 127.0.0.1 only.
-# Needs python3, curl, jq. Takes about two minutes, allow four with readiness waits.
+# Needs python3, curl, jq. Takes about three minutes, allow five with readiness waits.
 # SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
@@ -99,7 +102,9 @@ exec python3 -I "$APP_SCRIPT"
 APP
 chmod +x "$T/app/smokeapp"
 cat > "$T/app.py" <<'PY'
-import base64, http.server, json, os, threading, time
+import base64, http.server, json, os, sys, threading, time
+
+sys.setrecursionlimit(10000)
 
 case = os.environ["APP_CASE"]
 lock = threading.Lock()
@@ -182,6 +187,12 @@ class H(http.server.BaseHTTPRequestHandler):
                 elif mode == "array": health = []
                 elif mode == "null": health = None
                 elif mode == "string": health = "str"
+            if mode in ("limit-array", "limit-object", "backlog-object"):
+                value = mode
+                # The health object plus 511 containers is exactly 512 levels.
+                for _ in range(511):
+                    value = [value] if mode.endswith("array") else {"x": value}
+                health["deep"] = value
             res = text(health)
             if mode == "deep":
                 res["content"][0]["text"] = json.dumps(health)[:-1] + ',"deep":' + '[' * 100000 + '0' + ']' * 100000 + '}'
@@ -205,6 +216,10 @@ class H(http.server.BaseHTTPRequestHandler):
         doc = {"jsonrpc": "2.0", "id": req.get("id")}
         doc["error" if error else "result"] = error if error else res
         body = json.dumps(doc).encode()
+        if mode in ("deep-envelope-array", "deep-envelope-object"):
+            opening, closing = (b"[", b"]") if mode.endswith("array") else (b'{"x":', b"}")
+            body = body[:-1] + b',"deep":' + opening * 100000 + b'0' + closing * 100000 + b'}'
+
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -287,12 +302,63 @@ window_recovered() {
 cmd() {
     curl -s --max-time 15 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/command/smoke"
 }
+start_serve() {
+    "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
+    SERVE_PID=$!; ab_track_pid "$SERVE_PID"
+}
+deep_health() {  # apps MODE; spool; history
+    unchanged || return 1
+    python3 -I - "$T" "$URL" "$CASE" "$APP_PID" "$@" <<'PY'
+import json, pathlib, sys, time, urllib.request
+
+sys.setrecursionlimit(10000)
+root, url, case, pid, action, *args = sys.argv[1:]
+root = pathlib.Path(root)
+mode = args[0] if action == "apps" else "backlog-object"
+expected = mode
+for _ in range(511):
+    expected = [expected] if mode.endswith("array") else {"x": expected}
+
+def healthy(health):
+    return health.get("app", {}).get("pid") == int(pid) and health.get("venue", {}).get("responding") is not False
+
+def fetch(path):
+    with urllib.request.urlopen(url + path, timeout=2) as response:
+        return json.load(response)
+
+try:
+    if action == "apps":
+        app = next(a for a in fetch("/api/apps") if a["id"] == "smoke")
+        assert app["live"] and healthy(app["health"])
+        assert app["health"]["app"].get("deep") == expected
+    elif action == "spool":
+        down_at = int((root / "g-down-at").read_text())
+        for path in sorted((root / ("logs-" + case) / "spool").glob("rec-*.jsonl")):
+            for line in path.read_bytes().splitlines(keepends=True):
+                if not line.endswith(b"\n"):
+                    continue
+                row = json.loads(line)
+                if row["kind"] == "heartbeat" and row["at"] >= down_at and healthy(row["data"]) and row["data"]["app"].get("deep") == expected:
+                    (root / "g-spooled.json").write_text(json.dumps(row))
+                    sys.exit(0)
+        sys.exit(1)
+    else:
+        saved = json.loads((root / "g-spooled.json").read_text())
+        rows = fetch("/api/history/smoke")
+        deep = next(r for r in rows if r.get("seq") == saved["seq"] and healthy(r["health"]) and r["health"]["app"].get("deep") == expected)
+        # The server corrects record times using batch arrival time.
+        at = time.mktime(time.strptime(deep["at"], "%Y-%m-%dT%H:%M:%S"))
+        assert abs(at - saved["at"] / 1000) <= 3
+        assert any(r.get("seq", 0) > saved["seq"] and r["at"] > deep["at"] and healthy(r["health"]) and "deep" not in r["health"]["app"] for r in rows)
+except (AssertionError, OSError, ValueError, KeyError, StopIteration):
+    sys.exit(1)
+PY
+}
 
 log "temp dir $T, serve port $PORT, app MCP port $MCP_PORT, binary $BIN"
 TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
-"$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 > "$T/serve.log" 2>&1 &
-SERVE_PID=$!; ab_track_pid "$SERVE_PID"
+start_serve
 if settle 30 curl -fs --max-time 1 -o /dev/null "$URL/api/apps"; then
     result PASS "serve ready"
 else
@@ -304,7 +370,7 @@ log "a. malformed health, same process throughout"
 start_case a
 check "a. good health before malformed replies" settle 45 healthy
 APP_PID=$(app_pid)
-for m in pid-string fps-string width-array level-number pid-big version-big level-big deep array null string; do
+for m in pid-string fps-string width-array level-number pid-big version-big level-big deep deep-envelope-array deep-envelope-object array null string; do
     mode "$m"
     stable=true
     # SECONDS is integral; retain at least the original four-second observation.
@@ -433,6 +499,30 @@ fi
 check "f. exit code 3 reported exactly once" [ "$(grep -Fc 'app exited (code 3)' "$T/start-f.log")" -eq 1 ]
 check "f. exactly four exit reports" [ "$(grep -Fc 'app exited (code ' "$T/start-f.log")" -eq 4 ]
 check "f. no health poll miss for an exited app" bash -c '! grep -q "health poll miss" "$1"' _ "$T/start-f.log"
+stop_start
+
+log "g. 512-level health and offline backlog"
+start_case g
+check "g. good health before deep replies" settle 45 healthy
+APP_PID=$(app_pid)
+for m in limit-array limit-object; do
+    mode "$m"
+    check "g. $m: health reaches /api/apps unchanged, app healthy" settle 30 deep_health apps "$m"
+done
+kill -TERM "$SERVE_PID" 2>/dev/null
+ab_wait_or_fail "$SERVE_PID" 30; wait "$SERVE_PID" 2>/dev/null
+SERVE_PID=
+ab_date now ms > "$T/g-down-at"
+mode backlog-object
+check "g. deep heartbeat spooled while serve is down" settle 30 deep_health spool
+mode good
+start_serve
+check "g. serve ready again on the same data dir" settle 30 curl -fs --max-time 1 -o /dev/null "$URL/api/apps"
+check "g. offline deep value and later shallow heartbeat reach history" settle 60 deep_health history
+check "g. app still healthy" settle 15 healthy
+check "g. start and original app still running" unchanged
+check "g. exactly one app launch" [ "$(grep -c 'app launched (pid' "$T/start-g.log")" -eq 1 ]
+check "g. no unresponsive warning" bash -c '! grep -q unresponsive "$1"' _ "$T/start-g.log"
 stop_start
 
 echo

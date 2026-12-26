@@ -1,4 +1,5 @@
 // anchorbolt start: the push sender (records and logs to the fleet server).
+#include "common/JsonSafe.h"
 #include "FleetPush.h"
 
 using namespace std;
@@ -131,7 +132,7 @@ public:
         report(r.status >= 200 && r.status < 500,
                r.status >= 500 ? "log: HTTP " + to_string(r.status) : string("log"));
         // The reply is JSON (Proto.h): {ok, proto, pos} or an error.
-        Json j = Json::parse(res.body, nullptr, false);
+        Json j = jsafe::parse(res.body);
         const Json& pj = jsafe::object(j, "pos");
         if (!jsafe::str(pj, "file").empty())
             r.pos = LogPos{jsafe::str(pj, "file"), jsafe::i64(pj, "end")};
@@ -157,7 +158,7 @@ private:
         r.status = res.statusCode;
         report(r.status >= 200 && r.status < 500,
                r.status >= 500 ? string(what) + ": HTTP " + to_string(r.status) : string(what));
-        Json j = Json::parse(res.body, nullptr, false);
+        Json j = jsafe::parse(res.body);
         if ((r.status == 200 || r.status == 507) && j.contains("proto") &&
             jsafe::i64(j, "proto", -1) == proto::kProto &&
             !jsafe::str(j, "spool").empty()) {
@@ -691,7 +692,7 @@ struct PushSender::Core {
     // A spooled record as it goes on the wire (Records.h): the header
     // fields the server reads in plaintext, and the body by kind.
     OutRec outRec(const SpoolRec& rec) {
-        Json line = Json::parse(rec.line, nullptr, false);
+        Json line = jsafe::parse(rec.line, jsafe::kMaxStoredNesting);
         Json h = {{"seq", rec.seq}, {"at", rec.at}, {"kind", rec.kind}};
         OutRec o;
         const Json data = line.is_object() && line.contains("data") ? line["data"] : Json();

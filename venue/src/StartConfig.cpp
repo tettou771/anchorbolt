@@ -1,4 +1,5 @@
 // anchorbolt start: options, config file, saved identity and pairing.
+#include "common/JsonSafe.h"
 #include "StartInternal.h"
 
 using namespace std;
@@ -156,7 +157,7 @@ bool loadConfig(const fs::path& path, StartOptions& opt) {
     }
     Json c;
     try {
-        c = Json::parse(in, nullptr, /*allow_exceptions=*/true, /*ignore_comments=*/true);
+        c = jsafe::parseOrThrow(in, jsafe::kMaxNesting, true);
     } catch (const std::exception& e) {
         cerr << "anchorbolt start: config parse error in " << path.string()
              << ": " << e.what() << endl;
@@ -281,7 +282,7 @@ SavedIdentity loadPairTokenFile(const fs::path& file) {
     ifstream in(file);
     if (!in) return s;
     Json j;
-    try { j = Json::parse(in); } catch (...) { return s; }
+    try { j = jsafe::parseOrThrow(in); } catch (...) { return s; }
     s.loaded = true;
     if (j.contains("id")     && j["id"].is_string())     s.appId     = j["id"].get<string>();
     if (j.contains("token")  && j["token"].is_string())  s.token     = j["token"].get<string>();
@@ -308,7 +309,7 @@ bool savePairTokenFile(const fs::path& file, const string& appId,
 // terminal: the server's message, or what a 404 or no answer means.
 string bootstrapError(const string& what, const string& serverUrl, const tcx::curl::HttpResponse& res) {
     if (res.statusCode == 0) return "server " + serverUrl + " unreachable";
-    Json j = Json::parse(res.body, nullptr, false);
+    Json j = jsafe::parse(res.body);
     string why = venueRefusal(res.statusCode, j);
     if (why.empty()) why = replyError(j, res.body);
     return what + " failed (HTTP " + to_string(res.statusCode) + "): " + why;
@@ -330,7 +331,7 @@ optional<string> resolveIdFromServer(const string& serverUrl, const string& toke
         if (res.statusCode == 401) err += " (the token is revoked, or --server is another fleet server)";
         return nullopt;
     }
-    Json j = Json::parse(res.body, nullptr, false);
+    Json j = jsafe::parse(res.body);
     string id = jsafe::str(j, "app");
     if (id.empty()) { err = "whoami reply without an app id"; return nullopt; }
     // The id names this venue's state dir: only what serve itself accepts.
@@ -356,7 +357,7 @@ bool redeemPairCode(const string& serverUrl, const string& code,
         err = bootstrapError("pairing", serverUrl, res);
         return false;
     }
-    Json pr = Json::parse(res.body, nullptr, false);
+    Json pr = jsafe::parse(res.body);
     if (!pr.is_object()) { err = "pairing response was not JSON"; return false; }
     opt.appId = jsafe::str(pr, "app");
     opt.token = jsafe::str(pr, "token");

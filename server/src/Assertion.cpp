@@ -476,7 +476,7 @@ int cmdSelftest(const vector<string>&) {
             test(string("duplicate ") + key, sign(login, append(raw, extra)), Reason::DuplicateClaim);
         }
         // nlohmann keeps the last duplicate; the verifier must catch it first.
-        Json duplicate = Json::parse(R"({"unknown":1,"unknown":2})", nullptr, false);
+        Json duplicate = jsafe::parse(R"({"unknown":1,"unknown":2})");
         property("nlohmann duplicate last wins", jsafe::i64(duplicate, "unknown") == 2);
         test("unknown duplicate", sign(login, append(payload(), R"("unknown":1,"unknown":2)")), Reason::DuplicateClaim);
         test("escaped unknown duplicate", sign(login, append(payload(), R"("unknown":1,"unkn\u006fwn":2)")), Reason::DuplicateClaim);

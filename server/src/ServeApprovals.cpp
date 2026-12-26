@@ -122,7 +122,7 @@ void loadApprovals(const fs::path& dataDir) {
     ifstream in(approvalsPath(dataDir));
     if (!in) return;
     Json all;
-    try { all = Json::parse(in); } catch (...) { return; }
+    try { all = jsafe::parseOrThrow(in, jsafe::kMaxStoredNesting); } catch (...) { return; }
     if (!all.is_object()) return;
     int64_t now = time(nullptr);
     int dropped = 0, scrubbed = 0;

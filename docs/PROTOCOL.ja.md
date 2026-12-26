@@ -56,6 +56,7 @@ venue はこれらの path の 404 を、そのままその意味に読みます
 
 ## どの request にも共通
 
+- **JSON の入れ子。** 外部からの JSON は64段まで（control body と JSON record body は528段）。それより深い入力は不正な JSON（`400 bad_request`）として扱います。
 - **version。** どの request も `proto`（整数 `0`）と `version`（venue の
   AnchorBolt の version、例 `"0.13.0"`）を持ちます：JSON の body なら一番上の
   階層、枠の body なら1つ目の item の header。server は `proto` が `0` で
@@ -576,6 +577,7 @@ event log に1回だけこう書きます：
 | request の body：log | 2 MiB（`413 too_large`） |
 | request の body：live | 10 MiB（`413 too_large`） |
 | request の body：records、control | 16 MiB（`413 too_large`） |
+| JSON の入れ子 | 64段。control body と JSON record body は528段。それより深い入力は不正な JSON（`400 bad_request`） |
 | 枠の header | 64 KiB |
 | 1 request の record | 500（`413 too_large`） |
 | 1 request の JSON の record（venue） | spool の行で 512 KiB |

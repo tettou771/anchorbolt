@@ -84,7 +84,7 @@ int loadServeSinks(const fs::path& dataDir) {
         ifstream in(sinksPath(dataDir));
         if (in) {
             try {
-                Json j = Json::parse(in);
+                Json j = jsafe::parseOrThrow(in);
                 if (j.is_array()) arr = j;
                 else if (j.is_object() && j["sinks"].is_array()) arr = j["sinks"];
             } catch (...) {

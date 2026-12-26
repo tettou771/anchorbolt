@@ -9,6 +9,7 @@
 // one record (records) or one image (live). The same length-prefixed header
 // as the browser's live stream, plus a body length.
 
+#include "common/JsonSafe.h"
 #include <TrussC.h>  // tc::Json
 
 #include <cstdint>
@@ -76,8 +77,7 @@ inline bool parse(const std::string& in, std::vector<Item>& out, std::string& er
             return false;
         }
         Item it;
-        it.header = tc::Json::parse(in.begin() + (std::ptrdiff_t)pos,
-                                    in.begin() + (std::ptrdiff_t)(pos + hl), nullptr, false);
+        it.header = jsafe::parse(std::string_view(in.data() + pos, hl));
         if (!it.header.is_object()) {
             err = "item " + std::to_string(out.size()) + ": header is not a JSON object";
             return false;

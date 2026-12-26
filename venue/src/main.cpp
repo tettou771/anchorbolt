@@ -16,6 +16,7 @@
 #include "AppReply.h"
 #include "common/Cli.h"
 #include "common/OsRandom.h"
+#include "common/JsonSafe.h"
 #include "common/E2E.h"
 
 #include <algorithm>
@@ -221,6 +222,8 @@ int main(int argc, char* argv[]) {
         if (cmd == "where") return cmdWhere(rest);
         // Not in the help: OS random source and temp-file collision checks.
         if (cmd == "random-selftest") return osrandom::cmdSelftest(rest);
+        // Not in the help: JSON nesting limits.
+        if (cmd == "json-selftest") return jsafe::cmdSelftest(rest);
         // Not in the help: the E2E core's known-answer and negative tests
         // (scripts/dev/e2e-smoke.sh).
         if (cmd == "e2e-selftest") return e2e::cmdSelftest(rest);

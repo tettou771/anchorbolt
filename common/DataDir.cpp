@@ -1,3 +1,4 @@
+#include "common/JsonSafe.h"
 #include "DataDir.h"
 
 #include <TrussC.h>
@@ -56,7 +57,7 @@ void printServePointer(ostream& out) {
     out << "\nServe pointer (where 'anchorbolt-server serve' last kept its data):\n  "
         << pointer.string() << "\n";
     ifstream in(pointer);
-    Json j = Json::parse(in, nullptr, false);
+    Json j = jsafe::parse(in);
     if (j.is_object() && j.contains("dataDir") && j["dataDir"].is_string())
         out << "      data:    " << j["dataDir"].get<string>() << "\n";
 }
@@ -67,7 +68,7 @@ string resolveDataDir(const string& explicitDir, string* err) {
     ifstream in(servePointerPath());
     if (in) {
         try {
-            Json p = Json::parse(in);
+            Json p = jsafe::parseOrThrow(in);
             string d = p.value("dataDir", "");
             if (!d.empty() && fs::exists(d)) return d;
         } catch (...) {}

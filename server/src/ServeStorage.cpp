@@ -163,7 +163,7 @@ Json loadPosCopies(const fs::path& appDir, const string& name, bool& found) {
         ifstream in(appDir / f);
         if (!in) continue;
         found = true;
-        Json j = Json::parse(in, nullptr, false);
+        Json j = jsafe::parse(in);
         if (!j.is_object()) continue;
         if (!j.contains("gen")) { legacy = std::move(j); continue; }
         int64_t g = jsafe::i64(j, "gen");
@@ -256,7 +256,7 @@ map<string, uint64_t> readBackRows(const fs::path& appDir, const vector<string>&
         size_t a = 0;
         while (a < keep) {
             size_t b = buf.find('\n', a);
-            Json j = Json::parse(buf.begin() + (ptrdiff_t)a, buf.begin() + (ptrdiff_t)b, nullptr, false);
+            Json j = jsafe::parse(string_view(buf.data() + a, b - a), jsafe::kMaxStoredNesting);
             row(j.is_object() ? &j : nullptr);
             a = b + 1;
         }
@@ -363,7 +363,7 @@ void preloadAppLogs(const fs::path& dataDir, const string& id, AppState& st) {
     }
     for (auto& line : tail) {
         try {
-            Json j = Json::parse(line);
+            Json j = jsafe::parseOrThrow(line, jsafe::kMaxStoredNesting);
             st.logs.push_back(LogLine{st.nextLogSeq++, j.value("at", ""),
                                       j.value("src", "app"), j.value("text", "")});
         } catch (...) {}
@@ -521,7 +521,7 @@ void migrateDataDir(const fs::path& dataDir) {
     auto load = [&](const char* name) -> Json {
         ifstream in(dataDir / name);
         if (!in) return Json::object();
-        try { Json j = Json::parse(in); return j.is_object() ? j : Json::object(); }
+        try { Json j = jsafe::parseOrThrow(in, jsafe::kMaxStoredNesting); return j.is_object() ? j : Json::object(); }
         catch (...) { return Json::object(); }
     };
     Json tokens = load("tokens.json");

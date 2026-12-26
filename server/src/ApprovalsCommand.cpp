@@ -106,7 +106,7 @@ int cmdApprovals(const std::vector<std::string>& args) {
     auto load = [&]() -> Json {
         ifstream in(approvalsPath(fs::path(dataDir)));
         if (!in) return Json::object();
-        try { return Json::parse(in); } catch (...) { return Json::object(); }
+        try { return jsafe::parseOrThrow(in, jsafe::kMaxStoredNesting); } catch (...) { return Json::object(); }
     };
     auto fmtAge = [](int64_t s) -> string {
         if (s < 0) s = 0;

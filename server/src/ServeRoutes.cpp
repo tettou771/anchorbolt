@@ -767,7 +767,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!requireJson(req, res)) return;
         Json body;
         try {
-            body = Json::parse(req.body);
+            body = jsafe::parseOrThrow(req.body);
         } catch (...) {
             res.status = 400;
             return;
@@ -908,7 +908,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         optional<token::Operator> op;
         if (mcpRefused(req, res, rank, op)) return;
         if (!requireJson(req, res)) return;
-        Json rpc = Json::parse(req.body, nullptr, false);
+        Json rpc = jsafe::parse(req.body);
         if (!rpc.is_object()) {
             res.status = 400;
             res.set_content("invalid JSON-RPC", "text/plain");
@@ -919,7 +919,12 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             res.status = 202;   // fire-and-forget per MCP-over-HTTP
             return;
         }
-        Json params = jsafe::object(rpc, "params");
+        if (rpc.contains("id") && !rpc["id"].is_string() && !rpc["id"].is_number() && !rpc["id"].is_null()) {
+            res.status = 400;
+            res.set_content("invalid JSON-RPC", "text/plain");
+            return;
+        }
+        const Json& params = jsafe::object(rpc, "params");
         Json reply = {{"jsonrpc", "2.0"}};
         if (rpc.contains("id")) reply["id"] = rpc["id"];
         if (method == "initialize") {
@@ -931,7 +936,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             reply["result"] = fleetToolsList();
         } else if (method == "tools/call") {
             string name = jsafe::str(params, "name");
-            Json args = jsafe::object(params, "arguments");
+            const Json& args = jsafe::object(params, "arguments");
             // An unknown tool is a protocol error (MCP: -32602), said before
             // any argument check so it is not reported as a bad 'app'.
             if (!fleetToolKnown(name))
@@ -1014,7 +1019,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     };
     auto parseBody = [](const httplib::Request& req, httplib::Response& res, Json& body) {
         if (!requireJson(req, res)) return false;
-        try { body = Json::parse(req.body); return true; }
+        try { body = jsafe::parseOrThrow(req.body); return true; }
         catch (...) { res.status = 400; res.set_content("invalid JSON", "text/plain"); return false; }
     };
 
@@ -1279,7 +1284,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         ifstream in(sinksPath(dataDir));
         if (in) {
             try {
-                Json j = Json::parse(in);
+                Json j = jsafe::parseOrThrow(in);
                 if (j.is_array()) arr = j;
                 else if (j.is_object() && j["sinks"].is_array()) arr = j["sinks"];
             } catch (...) {}
@@ -1302,7 +1307,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         {
             ifstream in(sinksPath(dataDir));
             if (in) {
-                Json j = Json::parse(in, nullptr, false);
+                Json j = jsafe::parse(in);
                 if (j.is_array()) existing = j;
                 else if (j.is_object() && j.contains("sinks") && j["sinks"].is_array()) existing = j["sinks"];
             }
@@ -1659,7 +1664,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!validAppId(id)) { res.status = 400; return; }
         if (!appVisible(req, res, id)) return;
         if (!requireJson(req, res)) return;
-        Json body = Json::parse(req.body, nullptr, false);
+        Json body = jsafe::parse(req.body);
         if (!body.is_object()) {
             res.status = 400;
             res.set_content("invalid JSON", "text/plain");
@@ -1711,7 +1716,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     auto protoRefused = [](const httplib::Request& req, httplib::Response& res, const string& id,
                            const Json& said) {
         string p, v;
-        if (said.is_object() && said.contains("proto")) p = said["proto"].dump();
+        if (said.is_object() && said.contains("proto")) p = jsafe::shown(said["proto"]);
         v = jsafe::str(said, "version");
         if (p == to_string(proto::kProto) && v == kAnchorboltVersion) return false;
         if (p.size() > 32) p = p.substr(0, 32);
@@ -1757,8 +1762,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     };
 
     // A JSON body: an object, else 400 bad_request. True = refused.
-    auto jsonRefused = [](const httplib::Request& req, httplib::Response& res, Json& body) {
-        body = Json::parse(req.body, nullptr, false);
+    auto jsonRefused = [](const httplib::Request& req, httplib::Response& res, Json& body,
+                          int limit = jsafe::kMaxNesting) {
+        body = jsafe::parse(req.body, limit);
         if (body.is_object()) return false;
         venueError(res, 400, proto::kErrBadRequest, "invalid JSON (an object expected)");
         return true;
@@ -1866,7 +1872,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             in.atMs = jsafe::i64(it.header, "at");
             in.kind = jsafe::str(it.header, "kind");
             if (in.seq == 0 || in.atMs <= 0) continue;   // malformed: nothing to settle
-            auto bodyJson = [&] { return Json::parse(it.body, it.body + it.size, nullptr, false); };
+            auto bodyJson = [&] { return jsafe::parse(string_view(it.body, it.size), jsafe::kMaxAppNesting); };
             if (in.kind == "heartbeat") {
                 in.data = bodyJson();
                 in.responding = jsafe::boolean(it.header, "responding", true);
@@ -2098,7 +2104,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             while (getline(in, ln)) {
                 if (ln.empty()) continue;
                 try {
-                    Json j = Json::parse(ln);
+                    Json j = jsafe::parseOrThrow(ln, jsafe::kMaxStoredNesting);
                     logtxt += date + " " + j.value("at", "") + " [" + j.value("src", "app") +
                               "] " + j.value("text", "") + "\n";
                 } catch (...) {}
@@ -2149,7 +2155,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             while (getline(in, ln)) {
                 if (ln.empty()) continue;
                 try {
-                    Json j = Json::parse(ln);
+                    Json j = jsafe::parseOrThrow(ln, jsafe::kMaxStoredNesting);
                     tail.push_back({{"at", j.value("at", "")}, {"src", j.value("src", "app")},
                                     {"text", j.value("text", "")}});
                     if (tail.size() > 8000) tail.pop_front();  // cap: keep the day's latest
@@ -2723,12 +2729,12 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         string id = req.matches[1];
         if (liveRefused(req, res, id)) return;
         if (!requireJson(req, res)) return;
-        Json body = Json::parse(req.body, nullptr, false);
+        Json body = jsafe::parse(req.body);
         if (!body.is_object()) { res.status = 400; res.set_content("invalid JSON", "text/plain"); return; }
         LiveView v = parseLiveView([&body](const char* k) -> optional<string> {
             if (!body.contains(k) || body[k].is_null()) return nullopt;
             const Json& x = body[k];
-            return x.is_string() ? x.get<string>() : x.dump();
+            return x.is_string() ? x.get<string>() : jsafe::shown(x);
         }, req.remote_addr);
         string mode = jsafe::str(body, "mode");
         if (body.contains("mode") && mode != "speed" && mode != "balanced" && mode != "detail") {
@@ -2843,7 +2849,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         string id = req.matches[1];
         if (venueRefused(req, res, id, "application/json")) return;
         Json body;
-        if (jsonRefused(req, res, body)) return;
+        if (jsonRefused(req, res, body, jsafe::kMaxAppNesting)) return;
         if (protoRefused(req, res, id, body)) return;
         string run = jsafe::str(body, "run");
         if (run.empty() || run.size() > 64) {
@@ -2997,7 +3003,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!validAppId(id)) { res.status = 400; return; }
         if (!appVisible(req, res, id)) return;
         if (!requireJson(req, res)) return;
-        Json body = Json::parse(req.body, nullptr, false);
+        Json body = jsafe::parse(req.body);
         if (body.is_object()) body = Json::array({body});
         if (!body.is_array() || body.empty() || body.size() > 64) {
             res.status = 400;

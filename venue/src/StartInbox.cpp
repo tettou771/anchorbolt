@@ -1,4 +1,5 @@
 // anchorbolt start: the send-message inbox (messages from `anchorbolt send-message`).
+#include "common/JsonSafe.h"
 #include "FleetPush.h"
 
 using namespace std;
@@ -37,7 +38,7 @@ void drainMessages(const fs::path& inbox, Notifier* notifier, PushSender* push, 
             Json j;
             string level, text;
             if (why.empty()) {
-                j = Json::parse(raw, nullptr, false);
+                j = jsafe::parse(raw);
                 if (!j.is_object()) why = "not a JSON object";
                 else if (!j.contains("v") || !j["v"].is_number() || j["v"] != 1) why = "unsupported version";
                 else {

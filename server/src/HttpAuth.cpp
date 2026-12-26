@@ -1,3 +1,4 @@
+#include "common/JsonSafe.h"
 #include "HttpAuth.h"
 #include "OAuth.h"
 #include "Serve.h"
@@ -1039,7 +1040,7 @@ int cmdSelftest(const vector<string>& args) {
                   reply.find("\"error\":\"too_large\"") != string::npos);
             auto oauthError = [&](const string& wire, int status, const string& message) {
                 auto response = rawResponse(rawRequest(port, wire, 7));
-                auto body = response ? tc::Json::parse(response->body, nullptr, false) : tc::Json();
+                auto body = response ? jsafe::parse(response->body) : tc::Json();
                 return response && response->status == status &&
                        response->get_header_value("Content-Type") == "application/json" &&
                        response->get_header_value("Cache-Control") == "no-store" &&
@@ -1139,7 +1140,7 @@ int cmdSelftest(const vector<string>& args) {
         check("identifier repair counts", repaired.status == Stored::Ok &&
               repaired.operatorsRegenerated == 3 && repaired.grantsRemoved == 4);
         string operatorsBytes = read(operatorsPath), oauthBytes = read(oauthPath);
-        Json after = Json::parse(operatorsBytes), grants = Json::parse(oauthBytes);
+        Json after = jsafe::parseOrThrow(operatorsBytes), grants = jsafe::parseOrThrow(oauthBytes);
         check("normal operator unchanged", after["alice"] == operators["alice"]);
         set<string> ids{aliceId, sharedId, zeros};
         check("operator without an id is left for later", after["erin"] == operators["erin"]);

@@ -16,6 +16,8 @@ using tc::Json;
 
 namespace appreply {
 
+static_assert(kMaxDepth + 16 <= jsafe::kMaxAppNesting);
+
 namespace {
 atomic<uint64_t> droppedReplies{0};
 
@@ -42,20 +44,7 @@ uint64_t depthDrops() noexcept {
 
 Json parse(const string& text) noexcept {
     try {
-        size_t depth = 0, maxDepth = 0;
-        bool quoted = false;
-        for (size_t i = 0; i < text.size(); ++i) {
-            char c = text[i];
-            if (quoted) {
-                if (c == '\\' && i + 1 < text.size()) ++i;
-                else if (c == '"') quoted = false;
-            } else if (c == '"') quoted = true;
-            else if (c == '[' || c == '{') {
-                ++depth;
-                if (depth > maxDepth) maxDepth = depth;
-            } else if ((c == ']' || c == '}') && depth > 0) --depth;
-        }
-        if (maxDepth <= kMaxDepth) return Json::parse(text, nullptr, false);
+        if (jsafe::withinNesting(text, kMaxDepth)) return jsafe::parse(text, kMaxDepth);
 
         // Validate without a DOM, including syntax in fields we will drop.
         if (!Json::accept(text)) return Json(Json::value_t::discarded);
@@ -69,8 +58,8 @@ Json parse(const string& text) noexcept {
         kept.append(text, 0, root + 1);
         size_t start = string::npos;
         bool haveMember = false, dropped = false;
-        depth = maxDepth = 1;
-        quoted = false;
+        size_t depth = 1, maxDepth = 1;
+        bool quoted = false;
         for (size_t i = root + 1; i < text.size(); ++i) {
             char c = text[i];
             if (!quoted && depth == 1 && (c == ',' || c == '}')) {
@@ -84,7 +73,7 @@ Json parse(const string& text) noexcept {
                 if (c == '}') {
                     kept.append(text, i, text.size() - i);
                     if (dropped) recordDepthDrop();
-                    return Json::parse(kept, nullptr, false);
+                    return jsafe::parse(kept, kMaxDepth);
                 }
                 start = string::npos;
                 maxDepth = 1;
@@ -457,13 +446,13 @@ int cmdSelftest(const vector<string>&) {
     objects += "0" + string(100000, '}');
     expect("deep objects dropped", parse("{\"deep\":" + objects + ",\"ok\":true}") == Json({{"ok", true}}));
     string boundary = string(kMaxDepth, '[') + "0" + string(kMaxDepth, ']');
-    expect("depth boundary preserved", parse(boundary) == Json::parse(boundary));
+    expect("depth boundary preserved", parse(boundary) == jsafe::parse(boundary, kMaxDepth));
     for (const string& text : {string("{"), string("[true,]"), string("1e9999"), deep + "!"})
         expect("parse error", parse(text).is_discarded());
     uint64_t drops = depthDrops();
     expect("drop counted", parse(deep).is_null() && depthDrops() == drops + 1);
     drops = depthDrops();
-    expect("within cap not counted", parse(boundary) == Json::parse(boundary) && depthDrops() == drops);
+    expect("within cap not counted", parse(boundary) == jsafe::parse(boundary, kMaxDepth) && depthDrops() == drops);
     for (int nodes : {255, 256}) {
         string chain = "{\"status\":\"ok\",\"tree\":";
         for (int i = 0; i < nodes; ++i) chain += "{\"children\":[";
@@ -487,16 +476,16 @@ int cmdSelftest(const vector<string>&) {
     readHealth(exponent, p);
     expect("exponent pid is not integer", p.size() == 1);
     string brackets = "{\"a\":\"" + string(600, '[') + "\"}";
-    expect("brackets in string", parse(brackets) == Json::parse(brackets));
+    expect("brackets in string", parse(brackets) == jsafe::parse(brackets, kMaxDepth));
     string escaped = R"({"a":"x\"[[[","b":1})";
-    expect("escaped quote", parse(escaped) == Json::parse(escaped));
+    expect("escaped quote", parse(escaped) == jsafe::parse(escaped, kMaxDepth));
     string over = string(kMaxDepth + 10, '[') + "0" + string(kMaxDepth + 10, ']');
     expect("deep only member", parse("{\"deep\":" + over + "}") == Json::object());
     expect("deep first member", parse("{\"deep\":" + over + ",\"a\":1}") == Json({{"a", 1}}));
     expect("deep last member", parse("{\"a\":1,\"deep\":" + over + "}") == Json({{"a", 1}}));
     expect("member whitespace", parse(" \n { \t \"deep\" : " + over + " , \"a\" : 1 \n } \t") == Json({{"a", 1}}));
     expect("escaped quote with deep member", parse(escaped.substr(0, escaped.size() - 1) +
-           ",\"deep\":" + over + "}") == Json::parse(escaped));
+           ",\"deep\":" + over + "}") == jsafe::parse(escaped, kMaxDepth));
     expect("deep object trailing garbage", parse("{\"deep\":" + over + "}!").is_discarded());
     expect("unbalanced deep text", parse("{\"a\":" + string(1000, '[')).is_discarded());
 
@@ -521,7 +510,7 @@ int cmdSelftest(const vector<string>&) {
                 expect("wide reply values", result.is_object() && result.contains("values") &&
                        result["values"].is_array() && result["values"].size() == (size_t)n &&
                        !result.contains("deep"));
-                if (!withDeep) expect("wide plain parse unchanged", result == Json::parse(text));
+                if (!withDeep) expect("wide plain parse unchanged", result == jsafe::parse(text, kMaxDepth));
             }
             times[index++] = best;
         }

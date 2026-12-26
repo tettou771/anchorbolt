@@ -57,6 +57,7 @@ answers 404 too; the venue reads a 404 on any of these paths as exactly that
 
 ## Common to every request
 
+- **JSON nesting.** JSON from outside is limited to 64 levels (control bodies and JSON record bodies: 528); deeper input is malformed (`400 bad_request`).
 - **Version.** Every request carries `proto` (the integer `0`) and
   `version` (the venue's AnchorBolt version, e.g. `"0.13.0"`): JSON bodies at
   the top level, framed bodies in the first item's header. The server takes a
@@ -603,6 +604,7 @@ this venue's version now`.
 | request body: log | 2 MiB (`413 too_large`) |
 | request body: live | 10 MiB (`413 too_large`) |
 | request body: records, control | 16 MiB (`413 too_large`) |
+| JSON nesting | 64 levels; control bodies and JSON record bodies: 528; deeper input is malformed (`400 bad_request`) |
 | frame header | 64 KiB |
 | records per request | 500 (`413 too_large`) |
 | JSON records per request (venue) | 512 KiB of their spooled lines |

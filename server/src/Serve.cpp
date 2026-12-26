@@ -747,7 +747,7 @@ int cmdServe(const vector<string>& args) {
                 if (e.path().extension() != ".json") continue;
                 string id = e.path().stem().string();
                 Json d;
-                { ifstream in(e.path()); d = Json::parse(in, nullptr, false); }
+                { ifstream in(e.path()); d = jsafe::parse(in); }
                 fs::remove(e.path(), ec);
                 if (!d.is_object()) continue;
                 string err;

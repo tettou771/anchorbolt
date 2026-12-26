@@ -1,4 +1,5 @@
 // anchorbolt start: the venue store backends (DiskStore, MemoryStore) and the spool.
+#include "common/JsonSafe.h"
 #include "VenueStore.h"
 
 using namespace std;
@@ -177,8 +178,7 @@ public:
                 size_t start = 0;
                 for (size_t nl; (nl = carry.find('\n', start)) != string::npos; start = nl + 1) {
                     int64_t lineOff = pos + (int64_t)start;
-                    Json j = Json::parse(carry.begin() + (ptrdiff_t)start,
-                                         carry.begin() + (ptrdiff_t)nl, nullptr, false);
+                    Json j = jsafe::parse(string_view(carry.data() + start, nl - start), jsafe::kMaxStoredNesting);
                     uint64_t seq = jsafe::u64(j, "seq");
                     if (seq == 0 || seq > kPlausibleSeq || done.contains(seq)) continue;
                     if (!cursorSet) {   // first record still owed: next scan starts here
@@ -506,7 +506,7 @@ private:
         string chunk(kReadChunk, '\0'), line;
         auto seq = [&]() {
             reverse(line.begin(), line.end());
-            uint64_t s = jsafe::u64(Json::parse(line, nullptr, false), "seq");
+            uint64_t s = jsafe::u64(jsafe::parse(line, jsafe::kMaxStoredNesting), "seq");
             line.clear();
             return s <= kDiskSeq ? s : 0;
         };
@@ -551,7 +551,7 @@ private:
         uint64_t acked = 0;
         bool upgrade = false;
         if (ifstream in(dir_ / "spool.json"); in) {
-            Json j = Json::parse(in, nullptr, false);
+            Json j = jsafe::parse(in);
             id_ = jsafe::str(j, "id");
             acked = j.contains("acked") && j["acked"].is_number_unsigned() ? jsafe::u64(j, "acked") : 0;
             if (acked > kDiskSeq) acked = 0;
@@ -783,7 +783,7 @@ public:
     Json loadCursor() override {
         ifstream in(cursorPath_);
         if (!in) return Json::object();
-        Json saved = Json::parse(in, nullptr, false);
+        Json saved = jsafe::parse(in);
         if (!saved.is_object()) {
             // Starts at the end of today's files; the server moves the
             // cursor back to what it holds on the first batch.
@@ -1353,7 +1353,7 @@ int cmdSpoolSelftest(const vector<string>&) {
         if (!fs::create_directory(root)) throw runtime_error("cannot create temp directory");
         auto meta = [](const fs::path& dir) {
             ifstream in(dir / "spool" / "spool.json");
-            return Json::parse(in);
+            return jsafe::parseOrThrow(in);
         };
         auto reserved = [&](const fs::path& dir) { return jsafe::u64(meta(dir), "reserved"); };
         auto segments = [](const fs::path& dir) {
@@ -1468,7 +1468,7 @@ int cmdSpoolSelftest(const vector<string>&) {
                 for (int i = 0; i < 9; ++i) add(spool);
             }
             Json j = {{"id", id}, {"acked", 0}};
-            if (value != "missing") j["reserved"] = Json::parse(value);
+            if (value != "missing") j["reserved"] = jsafe::parseOrThrow(value);
             if (!fileutil::writeAtomic(dir / "spool" / "spool.json", j.dump()))
                 throw runtime_error("cannot write upgrade metadata");
             RecordSpool spool(dir, 0, 0, randomId());
@@ -1497,7 +1497,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             auto paths = segments(dir);
             expect("f. " + test + ": restart opens a new segment",
                    paths.size() == 2 && paths.back() != old &&
-                   jsafe::u64(Json::parse(lines(paths.back()).at(0)), "seq") == first);
+                   jsafe::u64(jsafe::parseOrThrow(lines(paths.back()).at(0), jsafe::kMaxStoredNesting), "seq") == first);
             if (test == "settle") {
                 spool.settle(5);
                 expect("f. settling the old rows advances from past the skip",
@@ -1523,7 +1523,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             }
             auto paths = segments(dir);
             fs::path oldest = paths.front();
-            uint64_t second = jsafe::u64(Json::parse(lines(paths.back()).at(0)), "seq");
+            uint64_t second = jsafe::u64(jsafe::parseOrThrow(lines(paths.back()).at(0), jsafe::kMaxStoredNesting), "seq");
             RecordSpool spool(dir, 0, 1, randomId());
             for (int i = 0; i < 5; ++i) add(spool);
             uint64_t third = spool.lastSeq() - 4;
@@ -1662,7 +1662,7 @@ int cmdSpoolSelftest(const vector<string>&) {
                 add(spool);
             }
             Json j = meta(dir);
-            j["acked"] = Json::parse(value);
+            j["acked"] = jsafe::parseOrThrow(value);
             j["reserved"] = 2;
             if (!fileutil::writeAtomic(dir / "spool" / "spool.json", j.dump()))
                 throw runtime_error("cannot write invalid acked");

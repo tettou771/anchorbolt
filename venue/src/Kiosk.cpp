@@ -14,6 +14,7 @@
 // what is already set and keeps the first run's previous values.
 // =============================================================================
 
+#include "common/JsonSafe.h"
 #include "Kiosk.h"
 #include "common/DataDir.h"
 #include "SysUtil.h"
@@ -563,7 +564,7 @@ const char* stateText(State s) {
 
 Json loadRecord() {
     ifstream in(kioskRecordPath());
-    Json j = Json::parse(in, nullptr, false);
+    Json j = jsafe::parse(in);
     if (!j.is_object() || !j.contains("changes") || !j["changes"].is_array())
         j = Json{{"changes", Json::array()}};
     return j;
