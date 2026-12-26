@@ -114,6 +114,30 @@ int cmdSelftest(const vector<string>& args) {
         agree = agree && parse(text) == value;
     }
     expect("generated document depths", agree);
+    constexpr char alphabet[] = "[]{}\"\\/*,:0x \n\r\0";
+    agree = true;
+    int accepted[2] = {};
+    for (int i = 0; i < 300000; ++i) {
+        state = state * 1664525u + 1013904223u;
+        string text((state >> 24) % 32, ' ');
+        for (char& c : text) {
+            state = state * 1664525u + 1013904223u;
+            c = alphabet[(state >> 24) % (sizeof(alphabet) - 1)];
+        }
+        for (bool comments : {false, true}) {
+            int depth = 0;
+            auto callback = [&](int d, Json::parse_event_t event, Json&) {
+                if (event == Json::parse_event_t::array_start || event == Json::parse_event_t::object_start)
+                    depth = max(depth, d + 1);
+                return true;
+            };
+            if (Json::parse(text, callback, false, comments).is_discarded()) continue;
+            ++accepted[comments];
+            for (int limit = 0; limit <= 4; ++limit)
+                if (withinNesting(text, limit, comments) != (depth <= limit)) agree = false;
+        }
+    }
+    expect("random text depths", agree && accepted[0] > 1000 && accepted[1] > 1000);
     for (int shape = 0; shape < 4; ++shape) {
         string text = nested(1000000, shape % 3, shape != 3);
         auto start = chrono::steady_clock::now();
@@ -126,6 +150,25 @@ int cmdSelftest(const vector<string>& args) {
            parseOrThrow(comments, 1, true) == Json::parse(comments, nullptr, true, true));
     expect("comments disabled", parse(comments).is_discarded());
     expect("line comment CR", parseOrThrow("// [\r[]", 1, true) == Json::array());
+    string nulLine = string("//\0", 3) + nested(65, 0);
+    bool refused = false;
+    try { parseOrThrow(nulLine, 64, true); } catch (const runtime_error&) { refused = true; }
+    expect("line comment NUL depth", !withinNesting(nulLine, 64, true) && refused &&
+           domDepth(Json::parse(nulLine, nullptr, true, true)) == 65);
+    string nulEnd = string("{}\0", 3) + nested(65, 0);
+    for (bool comments : {false, true}) {
+        expect("NUL ends input", withinNesting(nulEnd, 1, comments) &&
+               !withinNesting(nulEnd, 0, comments) &&
+               parseOrThrow(nulEnd, 1, comments) == Json::parse(nulEnd, nullptr, true, comments));
+        for (const string text : {string("/*\0*/{}", 7), string("\"\0\"", 3)}) {
+            bool invalid = false;
+            try { parseOrThrow(text, 64, comments); } catch (const Json::parse_error&) { invalid = true; }
+            expect("NUL in block comment or string", invalid && Json::parse(text, nullptr, false, comments).is_discarded());
+        }
+        string escaped = R"(["\u0000"])";
+        expect("escaped NUL", withinNesting(escaped, 1, comments) &&
+               parseOrThrow(escaped, 1, comments) == Json::array({string(1, '\0')}));
+    }
     bool badComment = false;
     try { parseOrThrow("/* [", 1, true); } catch (const Json::parse_error&) { badComment = true; }
     expect("unterminated comment", badComment);

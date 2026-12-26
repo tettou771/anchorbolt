@@ -29,7 +29,8 @@ constexpr int kMaxStoredNesting = 544;   // our own files that hold one of those
 static_assert(kMaxStoredNesting >= kMaxAppNesting + 16);
 
 // False when text opens more than limit arrays / objects at once ([[0]] is 2).
-// One scan, no allocation. comments: skip // and /* */ as the parser does.
+// One scan, no allocation, following the parser: a NUL ends the input or a
+// line comment. comments: skip // and /* */.
 inline bool withinNesting(std::string_view text, int limit, bool comments = false) {
     int depth = 0;
     bool quoted = false;
@@ -38,15 +39,16 @@ inline bool withinNesting(std::string_view text, int limit, bool comments = fals
         if (quoted) {
             if (c == '\\' && i + 1 < text.size()) ++i;
             else if (c == '"') quoted = false;
-        } else if (c == '"') quoted = true;
+        } else if (c == '\0') break;
+        else if (c == '"') quoted = true;
         else if (comments && c == '/' && i + 1 < text.size()) {
             if (text[i + 1] == '/') {
                 i += 2;
-                while (i < text.size() && text[i] != '\n' && text[i] != '\r') ++i;
+                while (i < text.size() && text[i] != '\n' && text[i] != '\r' && text[i] != '\0') ++i;
             } else if (text[i + 1] == '*') {
                 i += 2;
-                while (i + 1 < text.size() && !(text[i] == '*' && text[i + 1] == '/')) ++i;
-                if (i + 1 >= text.size()) break;
+                while (i + 1 < text.size() && text[i] != '\0' && !(text[i] == '*' && text[i + 1] == '/')) ++i;
+                if (i + 1 >= text.size() || text[i] == '\0') break;
                 ++i;
             }
         } else if (c == '[' || c == '{') {
