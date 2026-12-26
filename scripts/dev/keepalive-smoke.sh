@@ -127,7 +127,7 @@ last_close = {}   # control lane id -> whether its last reply said close
 threads_max = [0]
 clients = []
 open_connections = []
-refused = {}      # status -> replies >= 400, in any phase (browser-wait apart)
+refused = {}      # status -> replies >= 400, in any phase (but the browser's 404s before the first frame)
 
 FT = "application/vnd.anchorbolt.frames"
 def frame(items):   # [(header dict, body bytes)] -> a framed body (docs/PROTOCOL.md)
@@ -166,6 +166,8 @@ class Client:
                 head = await asyncio.wait_for(self.r.readuntil(b"\r\n\r\n"), 10)
                 lines = head.decode("latin-1").split("\r\n")
                 status = int(lines[0].split()[1])
+                bad = status >= 400 and (kind, status) != ("browser-wait", 404)
+                if bad: refused[status] = refused.get(status, 0) + 1
                 rh = {}
                 for l in lines[1:]:
                     if ":" in l:
@@ -173,11 +175,10 @@ class Client:
                 n = int(rh.get("content-length", "0"))
                 rb = await asyncio.wait_for(self.r.readexactly(n), 10) if n else b""
                 close = rh.get("connection", "").lower() == "close"
-                if status >= 400 and kind != "browser-wait": refused[status] = refused.get(status, 0) + 1
                 if count:
                     s = st(kind)
                     s["n"] += 1
-                    if status >= 400 and kind != "browser-wait": s["err"] += 1
+                    if bad: s["err"] += 1
                     s["reused" if reused else "new"] += 1
                     s["close"] += close
                     s["lat"].append(time.perf_counter() - t)
