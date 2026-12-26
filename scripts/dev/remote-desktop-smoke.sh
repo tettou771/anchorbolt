@@ -45,6 +45,7 @@ BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
 # server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
 source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+source "$(cd "$(dirname "$0")" && pwd)/lib/proto.sh"
 
 SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
@@ -327,13 +328,13 @@ VER=$("$SBIN" --version | awk '{print $2}')
 # want, and a records request's reply.
 want() {
     curl -s -X POST -H "Authorization: Bearer $OTOKEN" -H 'Content-Type: application/json' \
-        -d '{"proto":0,"version":"'"$VER"'","run":"rdprobe","uptime":5,"ack":[],"results":[]}' \
+        -d '{'"$AB_PROTO_JSON"',"version":"'"$VER"'","run":"rdprobe","uptime":5,"ack":[],"results":[]}' \
         "$URL/api/v/other/control" | jq -c '.want'
 }
 records_reply() {
     local now; now=$(ab_date now ms)
     python3 -I "$(dirname "$0")/abwire.py" frames "$T/rec.bin" \
-        '{"proto":0,"version":"'"$VER"'","spool":"rdprobe","from":1,"sentAt":'$now'}' \
+        '{'"$AB_PROTO_JSON"',"version":"'"$VER"'","spool":"rdprobe","from":1,"sentAt":'$now'}' \
         '{"seq":1,"at":'$now',"kind":"heartbeat","responding":true,"screenshots":true}' 'json:{"app":{"fps":1}}'
     curl -s -X POST -H "Authorization: Bearer $OTOKEN" -H 'Content-Type: application/vnd.anchorbolt.frames' \
         --data-binary @"$T/rec.bin" "$URL/api/v/other/records"

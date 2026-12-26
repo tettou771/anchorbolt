@@ -9,6 +9,10 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from abwire import proto_fields
+
 sys.setrecursionlimit(10000)
 port, pid = map(int, sys.argv[1:3])
 scratch, version, mode = pathlib.Path(sys.argv[3]), sys.argv[4], sys.argv[5]
@@ -131,7 +135,7 @@ if mode == "restored":
     print("  j. stored app health unchanged after restart", flush=True)
     sys.exit(0)
 mcp(operator)
-proto = b'"proto":0,"version":' + json.dumps(version).encode()
+proto = json.dumps(dict(proto_fields(), version=version))[1:-1].encode()
 for path, headers in (("/api/v/pair", {}), ("/api/v/whoami", {}), ("/api/v/whoami", agent)):
     for prefix in (b'{"proto":', b'{' + proto + b',"unknown":'):
         malformed(path, headers, prefix, b'}', cap=16384)
@@ -155,7 +159,7 @@ def heartbeat(body, neighbour=None):
     global serial
     serial += 1
     now = time.time_ns() // 1000000
-    header = {"proto": 0, "version": version, "spool": f"depth-{serial}", "from": 1, "sentAt": now}
+    header = {**proto_fields(), "version": version, "spool": f"depth-{serial}", "from": 1, "sentAt": now}
     bodies = [body] if neighbour is None else [json.dumps(neighbour).encode(), body]
     return frame(json.dumps(header).encode()) + b''.join(
         frame(json.dumps({"seq": seq, "at": now, "kind": "heartbeat"}).encode(), data)
@@ -180,7 +184,7 @@ malformed("/oauth/register", {}, b'{"client_name":', b'}', cap=16384)
 malformed("/oauth/token", {}, b'unknown=', cap=16384, content_type="application/x-www-form-urlencoded")
 
 def poll(run, **fields):
-    body = {"proto": 0, "version": version, "run": run, **fields}
+    body = {**proto_fields(), "version": version, "run": run, **fields}
     reply = request("/api/v/smk/control", json.dumps(body).encode(), agent)
     assert reply[0] == 200, "control poll"
     return json.loads(reply[2])

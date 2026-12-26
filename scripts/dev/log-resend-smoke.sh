@@ -21,6 +21,8 @@ BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 # The fleet server is its own project and binary: this repository's
 # server/bin/anchorbolt-server (or its .app bundle), or $ANCHORBOLT_SERVER.
 source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+source "$(cd "$(dirname "$0")" && pwd)/lib/proto.sh"
+PROTO_REPLY='"proto":"'"${AB_PROTO_MAX//./\\.}"'","protoMax":"'"${AB_PROTO_MAX//./\\.}"'","protoMin":"'"${AB_PROTO_MIN//./\\.}"'"'
 
 SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
@@ -418,59 +420,56 @@ else
 fi
 
 # f. Protocol checks with curl against a second app id ("logcheck").
-log "f. proto 0 at this version only; chained batches"
+log "f. protocol ranges and version independence; chained batches"
 VER=$("$SBIN" --version | awk '{print $2}')
-VRE=${VER//./\\.}
 post() {  # $1 = JSON body; prints "<status> <body>"
     curl -s -o "$T/resp" -w '%{http_code}' -X POST "$URL/api/v/logcheck/log" \
         -H "Authorization: Bearer $LTOKEN" -H 'Content-Type: application/json' -d "$1"
     echo " $(cat "$T/resp")"
 }
-P0='"proto":0,"version":"'$VER'"'
+FIELDS=$AB_PROTO_JSON',"version":"'$VER'"'
 FF=0
 expect() {  # $1 = description, $2 = got, $3 = regex
     if [[ "$2" =~ $3 ]]; then echo "  ok   $1: $2"; else echo "  FAIL $1: $2 (want /$3/)"; FF=$((FF + 1)); fi
 }
 F=app-2026-01-01.log
-# Errors are JSON (docs/PROTOCOL.md): {error, message, ok:false, proto, version}.
-MM='^400 \{"error":"version_mismatch","message":"AnchorBolt version mismatch: '
-expect "no proto (an old venue)" "$(post '{"src":"app","file":"'$F'","end":10,"lines":["X"]}')" \
-    "$MM.*protocol not given.*runs AnchorBolt $VRE \\(protocol 0\\)\\. Run the same AnchorBolt version on both sides\\.\",\"ok\":false,\"proto\":0,\"version\":\"$VRE\"\\}$"
-expect "proto 2" "$(post '{"proto":2,"prev":null,"src":"app","file":"'$F'","end":10,"lines":["X"]}')" \
-    "$MM"'.*\(protocol 2\)'
-expect "proto 0, another version" "$(post '{"proto":0,"version":"0.0.1","prev":null,"src":"app","file":"'$F'","end":10,"lines":["X"]}')" \
-    "$MM.*runs AnchorBolt 0\\.0\\.1 \\(protocol 0\\).*runs AnchorBolt $VRE "
-expect "unknown source" "$(post '{'"$P0"',"prev":null,"src":"gpu","file":"'$F'","end":10,"lines":["X"]}')" \
-    '^400 \{"error":"unknown_log_source",.*"ok":false,"proto":0'
-expect "not JSON" "$(post 'not json')" '^400 \{"error":"bad_request",.*"ok":false,"proto":0'
-expect "first batch" "$(post '{'"$P0"',"prev":null,"src":"app","file":"'$F'","end":10,"lines":["L1"]}')" '^200 \{"ok":true,"pos":\{"end":10,"file":"'$F'"\},"proto":0\}$'
-expect "resend, reply lost" "$(post '{'"$P0"',"prev":null,"src":"app","file":"'$F'","end":10,"lines":["L1"]}')" '^200 .*"pos":\{"end":10'
-expect "next batch" "$(post '{'"$P0"',"prev":{"file":"'$F'","end":10},"src":"app","file":"'$F'","end":20,"lines":["L2"]}')" '^200 .*"pos":\{"end":20'
-expect "wrong prev" "$(post '{'"$P0"',"prev":{"file":"'$F'","end":5},"src":"app","file":"'$F'","end":30,"lines":["L3"]}')" '^409 \{"error":"log_moved",.*"ok":false,"pos":\{"end":20,"file":"'$F'"\},"proto":0'
-expect "chained" "$(post '{'"$P0"',"prev":{"file":"'$F'","end":20},"src":"app","file":"'$F'","end":30,"lines":["L3"]}')" '^200 \{"ok":true,"pos":\{"end":30,"file":"'$F'"\},"proto":0\}$'
-expect "resend of the last" "$(post '{'"$P0"',"prev":{"file":"'$F'","end":20},"src":"app","file":"'$F'","end":30,"lines":["L3"]}')" '^200 .*"pos":\{"end":30'
-expect "null prev" "$(post '{'"$P0"',"prev":null,"src":"app","file":"'$F'","end":40,"lines":["L4"]}')" '^409 .*"error":"log_moved".*"pos":\{"end":30'
-expect "reset" "$(post '{'"$P0"',"reset":true,"prev":null,"src":"app","file":"'$F'","end":40,"lines":["L4"]}')" '^200 .*"pos":\{"end":40'
+# Exercise all six endpoints with an independent app, including log range
+# validation, versions that differ/are absent, reply fields and log dedup.
+PTOKEN=$("$SBIN" token agent new protoranges --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+if ! python3 -I "$(dirname "$0")/proto-wire-check.py" "$URL" protoranges "$PTOKEN" "$VER" "$T/serve.log"; then
+    FF=$((FF + 1))
+fi
+expect "unknown source" "$(post '{'"$FIELDS"',"prev":null,"src":"gpu","file":"'$F'","end":10,"lines":["X"]}')" \
+    '^400 \{"error":"unknown_log_source",.*"ok":false,'"$PROTO_REPLY"
+expect "not JSON" "$(post 'not json')" '^400 \{"error":"bad_request",.*"ok":false,'"$PROTO_REPLY"
+expect "first batch" "$(post '{'"$FIELDS"',"prev":null,"src":"app","file":"'$F'","end":10,"lines":["L1"]}')" '^200 \{"ok":true,"pos":\{"end":10,"file":"'$F'"\},'"$PROTO_REPLY"'\}$'
+expect "resend, reply lost" "$(post '{'"$FIELDS"',"prev":null,"src":"app","file":"'$F'","end":10,"lines":["L1"]}')" '^200 .*"pos":\{"end":10'
+expect "next batch" "$(post '{'"$FIELDS"',"prev":{"file":"'$F'","end":10},"src":"app","file":"'$F'","end":20,"lines":["L2"]}')" '^200 .*"pos":\{"end":20'
+expect "wrong prev" "$(post '{'"$FIELDS"',"prev":{"file":"'$F'","end":5},"src":"app","file":"'$F'","end":30,"lines":["L3"]}')" '^409 \{"error":"log_moved",.*"ok":false,"pos":\{"end":20,"file":"'$F'"\},'"$PROTO_REPLY"
+expect "chained" "$(post '{'"$FIELDS"',"prev":{"file":"'$F'","end":20},"src":"app","file":"'$F'","end":30,"lines":["L3"]}')" '^200 \{"ok":true,"pos":\{"end":30,"file":"'$F'"\},'"$PROTO_REPLY"'\}$'
+expect "resend of the last" "$(post '{'"$FIELDS"',"prev":{"file":"'$F'","end":20},"src":"app","file":"'$F'","end":30,"lines":["L3"]}')" '^200 .*"pos":\{"end":30'
+expect "null prev" "$(post '{'"$FIELDS"',"prev":null,"src":"app","file":"'$F'","end":40,"lines":["L4"]}')" '^409 .*"error":"log_moved".*"pos":\{"end":30'
+expect "reset" "$(post '{'"$FIELDS"',"reset":true,"prev":null,"src":"app","file":"'$F'","end":40,"lines":["L4"]}')" '^200 .*"pos":\{"end":40'
 expect "the old log path is gone" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/log/logcheck" \
-    -H "Authorization: Bearer $LTOKEN" -H 'Content-Type: application/json' -d '{'"$P0"',"src":"app"}')" '^404$'
+    -H "Authorization: Bearer $LTOKEN" -H 'Content-Type: application/json' -d '{'"$FIELDS"',"src":"app"}')" '^404$'
 LDIR=$(dirname "$(ls "$DATA"/apps/logcheck/log-*.jsonl "$DATA"/logcheck/log-*.jsonl 2>/dev/null | head -1)")
 ROWS=$(jq -r 'select(.src=="app") | .text' "$LDIR"/log-*.jsonl | tr '\n' ' ')
 expect "stored rows (nothing from the refused ones)" "$ROWS" '^L1 L2 L3 L4 $'
 expect "stored position" "$(cat "$LDIR/logpos.json")" '"app":\{"end":40,"file":"'$F'"\}'
 if [ "$(id -u)" != 0 ]; then
     chmod a-w "$LDIR"/log-*.jsonl
-    expect "write failure" "$(post '{'"$P0"',"prev":{"file":"'$F'","end":40},"src":"app","file":"'$F'","end":50,"lines":["L5"]}')" '^507 \{"error":"storage_full",.*"ok":false'
+    expect "write failure" "$(post '{'"$FIELDS"',"prev":{"file":"'$F'","end":40},"src":"app","file":"'$F'","end":50,"lines":["L5"]}')" '^507 \{"error":"storage_full",.*"ok":false'
     chmod u+w "$LDIR"/log-*.jsonl
-    expect "after recovery" "$(post '{'"$P0"',"prev":{"file":"'$F'","end":40},"src":"app","file":"'$F'","end":50,"lines":["L5"]}')" '^200 .*"pos":\{"end":50'
+    expect "after recovery" "$(post '{'"$FIELDS"',"prev":{"file":"'$F'","end":40},"src":"app","file":"'$F'","end":50,"lines":["L5"]}')" '^200 .*"pos":\{"end":50'
 else
     SKIPS=$((SKIPS + 1))
     RESULTS+=("SKIP f. write failure and recovery: running as root, chmod does not block")
 fi
 python3 -I "$(dirname "$0")/abwire.py" frames "$T/rec.frames" \
-    '{'"$P0"',"spool":"logsmoke","from":1,"sentAt":'$(($(date +%s) * 1000))'}'
+    '{'"$FIELDS"',"spool":"logsmoke","from":1,"sentAt":'$(($(date +%s) * 1000))'}'
 REC=$(curl -s -X POST "$URL/api/v/logcheck/records" -H "Authorization: Bearer $LTOKEN" \
     -H 'Content-Type: application/vnd.anchorbolt.frames' --data-binary @"$T/rec.frames")
-expect "records reply says proto 0" "$REC" '"proto":0'
+expect "records reply carries the protocol range" "$REC" "$PROTO_REPLY"
 if [ $FF -eq 0 ]; then RESULTS+=("PASS f. protocol checks"); log "PASS f. protocol checks"
 else RESULTS+=("FAIL f. protocol checks ($FF)"); log "FAIL f. protocol checks"; FAILS=$((FAILS + 1)); fi
 
