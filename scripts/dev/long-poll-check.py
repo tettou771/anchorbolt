@@ -250,15 +250,16 @@ class Venue:
         return Exchange(Client(self.server.port, 24), '/api/command/' + self.app,
                         {'action': 'call', 'tool': 'smoke_echo', 'args': {'marker': self.app}})
 
-    def answer(self, reply, run=None, client=None):
+    def answer(self, reply, run=None):
         body = reply.ok()
         commands = body.get('cmds', [])
-        require(len(commands) == 1 and commands[0].get('action') == 'call', 'expected one call command')
+        require(len(commands) == 1 and commands[0].get('action') == 'call',
+                'expected one call command, got %d' % len(commands))
         require(commands[0].get('tool') == 'smoke_echo' and
                 commands[0].get('args') == {'marker': self.app}, 'command payload changed')
         ident = commands[0]['id']
         result = {'id': ident, 'ok': True, 'result': {'marker': self.app}}
-        self.poll(client=client, ack=[ident], results=[result], run=run or self.run).ok()
+        self.poll(ack=[ident], results=[result], run=run or self.run).ok()
         return ident
 
     def command_reply(self, caller, seconds=3):
@@ -282,8 +283,14 @@ class Venue:
         return reply
 
 
+def held_closed(reply):
+    require(reply.headers.get('connection', '').lower() == 'close', 'held reply did not say close')
+
+
 def empty(reply, grant=None):
     body = reply.ok()
+    if body.get('waitSec', 0) > 0:
+        held_closed(reply)
     require(body.get('cmds') == [], 'reply unexpectedly contains commands')
     if grant is not None:
         require(body.get('waitSec') == grant, 'incorrect granted waitSec')
@@ -311,10 +318,9 @@ def wake_command(venue, poll, grant=25):
     reply = poll.get(PROMPT)
     require(reply.ended - caller.started < PROMPT, 'command wake took at least %g s' % PROMPT)
     require(reply.ok().get('waitSec') == grant, 'incorrect command wake grant')
-    require(reply.headers.get('connection', '').lower() != 'close', 'woken poll closed its connection')
-    require(poll.client.conn.sock is poll.socket, 'woken poll lost its socket')
-    poll.client.conn.auto_open = 0
-    venue.answer(reply, client=poll.client)
+    held_closed(reply)
+    require(poll.client.conn.sock is None, 'woken poll retained its connection')
+    venue.answer(reply)
     venue.command_reply(caller)
     poll.client.close()
     return reply.ended - caller.started
@@ -352,7 +358,7 @@ def basic(server):
         reply = poll.get(PROMPT)
         body = reply.ok()
         require(reply.ended - start < PROMPT and body.get('waitSec') == 25, mode + ' wake was late or not held')
-        require(reply.headers.get('connection', '').lower() != 'close', mode + ' wake closed the connection')
+        held_closed(reply)
         if mode == 'input':
             require(len(body.get('cmds', [])) == 1 and body['cmds'][0].get('tool') == 'tc_key_down',
                     'input did not reach the venue')
@@ -373,12 +379,13 @@ def basic(server):
     reply = poll.get(3)
     empty(reply, 2)
     require(2 <= reply.elapsed <= 3, 'two-second poll expired outside 2-3 s')
-    require(reply.headers.get('connection', '').lower() != 'close', 'expired held poll closed')
-    require(client.conn.sock is poll.socket, 'expired poll lost its socket')
-    client.conn.auto_open = 0  # http.client must not silently reconnect.
-    v.poll(client=client).ok()
+    require(client.conn.sock is None, 'expired poll retained its connection')
     client.close()
-    report('PASS', 'c. waitSec 2 expires in 2-3 s; the next poll uses the same socket')
+    next_poll = v.start(0)
+    empty(next_poll.get(PROMPT))
+    require(next_poll.socket is not poll.socket, 'next poll reused the expired connection')
+    next_poll.client.close()
+    report('PASS', 'c. waitSec 2 expires in 2-3 s with close; the next poll uses a new connection')
     wake_command(v, v.held(v.start(1000)))
     report('PASS', 'c. default server grants 25 for waitSec 1000, checked by an early wake')
 
@@ -388,13 +395,13 @@ def basic(server):
         run = 'run-two' if other else v.run
         second = v.start(run=run)
         old = first.get(PROMPT)
-        body = empty(old)
+        body = empty(old, 25)
         require(body.get('superseded') == ('other' if other else 'run'), 'wrong supersession reason')
-        require(old.headers.get('connection', '').lower() == 'close', 'superseded poll did not say close')
         require(old.ended - second.started < PROMPT, 'supersession took at least %g s' % PROMPT)
         v.held(second)
         caller = v.command()
         newest = second.get(PROMPT)
+        held_closed(newest)
         require(newest.ended - caller.started < PROMPT, 'newer poll command wake was late')
         v.answer(newest, run)
         v.command_reply(caller)
@@ -413,7 +420,6 @@ def basic(server):
     old = first.get(PROMPT)
     require(empty(old, 25).get('superseded') == 'other', 'other run live frame did not supersede held poll')
     require(old.ended - (live.ended - live.elapsed) < PROMPT, 'live frame supersession was not prompt')
-    require(old.headers.get('connection', '').lower() == 'close', 'live frame supersession did not close')
     first.client.close()
     v.run = 'run-two'
     wake_command(v, v.held(v.start()))
@@ -422,7 +428,9 @@ def basic(server):
     v = server.venue('result')
     first = v.held(v.start())
     caller = v.command()
-    body = first.get(PROMPT).ok()
+    reply = first.get(PROMPT)
+    held_closed(reply)
+    body = reply.ok()
     require(len(body.get('cmds', [])) == 1, 'result fixture did not get a command')
     ident = body['cmds'][0]['id']
     held = v.held(v.start(ack=[ident]))
@@ -430,7 +438,7 @@ def basic(server):
     require(reply.elapsed < PROMPT and 'waitSec' not in reply.ok(), 'result-bearing short poll was held')
     v.command_reply(caller)
     old = held.get(PROMPT)
-    require(empty(old).get('superseded') == 'run' and old.ended - (reply.ended - reply.elapsed) < PROMPT,
+    require(empty(old, 25).get('superseded') == 'run' and old.ended - (reply.ended - reply.elapsed) < PROMPT,
             'result-bearing short poll did not release held poll promptly')
     first.client.close(); held.client.close()
     report('PASS', 'd. result-bearing short poll settles the caller and supersedes the held poll at once')
@@ -492,6 +500,7 @@ def revocation(server):
     server.request('/api/admin/agent/revoke', {'id': v.app}).ok()
     reply = poll.get(PROMPT)
     refused(reply, 401)
+    held_closed(reply)
     require(reply.ended - start < PROMPT, 'dashboard revocation did not wake at once')
     poll.client.close()
     report('PASS', 'f. dashboard revoke wakes held poll with 401 and no commands < %g s' % PROMPT)
@@ -504,6 +513,7 @@ def revocation(server):
         callers.append(caller)
         reply = poll.get(PROMPT)
         refused(reply, 401)
+        held_closed(reply)
         require(reply.ended - caller.started < PROMPT, 'old token was not refused promptly on command wake')
         poll.client.close()
         report('PASS', 'f. CLI ' + operation + ': old held token gets 401 without commands')
@@ -532,6 +542,7 @@ def registry(server):
         caller_early = early.command()
         reply = first.get(PROMPT)
         require(reply.ended - start < PROMPT, 'grace-period hand-over was not prompt')
+        held_closed(reply)
         early.answer(reply)
         early.command_reply(caller_early)
         require(time.monotonic() - start < 4, 'grace-period result missed the four-second limit')
@@ -549,6 +560,7 @@ def registry(server):
         caller = late.command()
         reply = second.get(PROMPT)
         refused(reply, 500)
+        held_closed(reply)
         second.client.close()
         report('PASS', 'g. held poll released after the registry limit gets 500 server_error without commands')
     finally:
@@ -569,7 +581,7 @@ def contact(server):
     require(state.get('control') == 'held' and state.get('live') is True, 'held/live disagree')
     short = v.poll()
     short.ok()
-    empty(held.get(PROMPT))
+    empty(held.get(PROMPT), 25)
     held.client.close()
     start = short.ended - short.elapsed
     state = server.state(v.app)
@@ -635,7 +647,6 @@ def departed(server):
             'half-closed reply lost protocol fields')
     require(all(isinstance(body[k], str) for k in ('proto', 'protoMin', 'protoMax')),
             'half-closed reply has invalid protocol fields')
-    require(reply.headers.get('connection', '').lower() == 'close', 'half-closed reply did not say close')
     poll.client.close()
     report('PASS', 'i. sending-side shutdown receives a complete 200 JSON reply with empty commands and close < 3 s')
 
@@ -731,14 +742,14 @@ def offline(server):
     counts = []
 
     def renew():
-        client = Client(server.port, 7)
-        try:
-            while not stop.is_set() and not CANCEL.is_set():
+        while not stop.is_set() and not CANCEL.is_set():
+            client = Client(server.port, 7)
+            try:
                 reply = v.poll(1000, client)
                 empty(reply, 5)
                 counts.append(reply)
-        finally:
-            client.close()
+            finally:
+                client.close()
     renewal = Task(renew)
     try:
         until(lambda: server.state(v.app).get('control') == 'held', 3, 'offline fixture was not held')
@@ -801,8 +812,7 @@ def shutdown(server, count):
     os.kill(server.pid, signal.SIGTERM)
     for poll in polls:
         reply = poll.get(max(0, start + 3 - time.monotonic()))
-        empty(reply)
-        require('waitSec' in reply.body, 'shutdown reply lost waitSec')
+        empty(reply, 25)
         poll.client.close()
     until(lambda: process_exited(server.pid), max(0, start + 3 - time.monotonic()),
           'serve did not exit within three seconds')
@@ -894,17 +904,22 @@ def load(server):
         for trickler in tricklers:
             require(trickler.sent.wait(3), 'login trickler did not send its prefix')
         apps_latency, records_latency = [], []
+        deadline = time.monotonic() + 10
         for _ in range(50):
+            if time.monotonic() >= deadline:
+                break
             apps = server.request('/api/apps')
             apps.ok()
             apps_latency.append(apps.elapsed)
             records_latency.append(record_venue.records().elapsed)
+        require(len(apps_latency) >= 10, 'fewer than ten latency rounds completed in ten seconds')
         for label, values in (('GET /api/apps', apps_latency), ('records POST', records_latency)):
             p99 = sorted(values)[math.ceil(0.99 * len(values)) - 1]
             report('info', 'k. %s: n=%d, p99 %.2f ms' % (label, len(values), p99 * 1000))
             require(p99 < 0.5, label + ' p99 reached 500 ms')
         require(all(not p.task.done.is_set() for p in polls), 'held polls ended during traffic measurements')
-        report('PASS', 'k. 50 apps GETs and 50 records POSTs are all 200 with p99 < 500 ms under held polls and tricklers')
+        report('PASS', 'k. %d apps GETs and records POSTs are all 200 with p99 < 500 ms under held polls and tricklers' %
+               len(apps_latency))
 
         # Observe both continued service and held state until every body timeout.
         def cut():

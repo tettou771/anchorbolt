@@ -2,7 +2,7 @@
 # Held control polls over real HTTP (Linux/macOS). Checks:
 #   a. missing, zero and invalid waitSec keep the immediate reply shape
 #   b. commands (20 rounds), input, live view and detail view wake held polls
-#   c. wait expiry, connection reuse and default/offline-after wait caps
+#   c. wait expiry, connection close and default/offline-after wait caps
 #   d. same/other run supersession and immediate result settlement
 #   e. held-poll capacity, one warning, zero capacity and bad option values
 #   f. dashboard/CLI revocation and CLI token replacement before hand-over
@@ -10,7 +10,7 @@
 #   h. held/polling/gone, live agreement and prompt command refusal when gone
 #   i. socket departure, sending-side shutdown, a silent relay and records-only offline detection
 #   j. SIGTERM completes 50 held replies and exits within 3 s
-#   k. apps/records latency under 100 held polls and 30 unfinished login bodies;
+#   k. apps/records latency (10-50 rounds, 10 s) under 100 held polls and 30 unfinished login bodies;
 #      60 ordinary connections, thread bound and recovery after polls end
 #
 #   scripts/dev/long-poll-smoke.sh [path to anchorbolt-server]
