@@ -500,6 +500,10 @@ httplib) on one port. It answers:
   (absent until two arrived), so a late thumbnail can be told from a slow
   `--thumb-interval`. Both use record times on the server's clock (corrected
   for the venue's) and only the main thumbnail, not the named images.
+  `settled: {from, gone}` counts the record numbers settled without a record
+  since serve started: dropped by the venue, and declared unused
+  ([records](PROTOCOL.md#post-apivapprecords)); absent while both are 0. The
+  page does not show it.
 - **Command channel** (from venues): `POST /api/v/<id>/control` (the poll that
   fetches commands and returns results) and `POST /api/v/<id>/live` (live
   frames, framed); see the command channel.

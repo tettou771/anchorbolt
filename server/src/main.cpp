@@ -14,6 +14,7 @@
 #include "Oidc.h"
 #include "StoreLimits.h"
 #include "MessageLimit.h"
+#include "RecordGaps.h"
 #include "ScheduledHours.h"
 #include "Serve.h"
 #include "Token.h"
@@ -261,6 +262,7 @@ int main(int argc, char* argv[]) {
         // Not in the help: held control polls and tolerant command result readers.
         if (cmd == "control-selftest") return cmdControlSelftest(rest);
         if (cmd == "relay-selftest") return cmdRelaySelftest(rest);
+        if (cmd == "record-gaps-selftest") return recgaps::cmdSelftest(rest);
         // Not in the help: exact cookies, cookie attributes and HTTP route tags.
         if (cmd == "auth-selftest") return httpauth::cmdSelftest(rest);
         // Not in the help: token registry locking and single-use codes.

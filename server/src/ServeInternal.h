@@ -7,6 +7,7 @@
 #include "HttpAuth.h"
 #include "MessageLimit.h"
 #include "Oidc.h"
+#include "RecordGaps.h"
 #include "ScheduledHours.h"
 #include "StoreLimits.h"
 #include "Token.h"
@@ -182,6 +183,10 @@ struct AppState {
     deque<LogLine> alerts;                          // app-raised operator alerts
     uint64_t nextAlertSeq = 1;
     int unackedAlerts = 0;                          // wall badge; Clear resets
+    recgaps::Missing missing;                       // pending missing-record note
+    // Seqs settled without a record since this serve started: below the
+    // venue's `from`, and in its `gone` (/api/apps "settled").
+    recgaps::Gap settledFrom, settledGone;
     msglimit::State messages;                       // venue alert/note window and pending summary
     // Events that arrived too old to notify one by one (a resend after a
     // connection gap): counted per event, one summary once the burst ends.
@@ -362,6 +367,7 @@ struct RecIngest {
     bool writeFailing = false;         // last write failed (logged once)
     string spool;                      // the venue spool these seqs belong to
     records::RangeSet have;            // seqs stored (or refused for good)
+    recgaps::GoneLog goneLog;
     PosFiles files;
 };
 
@@ -389,6 +395,7 @@ struct IngestReply {
     // Remote desktop IDs that changed: event texts for the caller to record
     // (serveEvent takes the ingest lock this function holds).
     vector<string> rdEvents;
+    optional<string> missingNote;                // also emitted after releasing the ingest lock
     optional<msglimit::Summary> messageSummary;   // also emitted after releasing the ingest lock
 };
 
@@ -845,7 +852,8 @@ int64_t nowUnixMs();
 string localStampMs(int64_t ms, const char* fmt);
 string dumpSafeRow(const Json& j);
 IngestReply ingestRecords(const fs::path& dataDir, const string& id, const string& spool,
-                          uint64_t from, int64_t sentAtMs, vector<InRecord>& recs);
+                          uint64_t from, int64_t sentAtMs, vector<InRecord>& recs,
+                          const recgaps::Ranges& gone, uint64_t highestSeq);
 void flushAppRegistry(const fs::path& dataDir);
 Json allowedGroupsJson();
 string cleanDescription(const string& in, string& out);
@@ -902,6 +910,7 @@ string withUtcOffset(const string& stamp);
 
 // Defined in ServeRecordIngest.cpp.
 int64_t messageSteadyMs(chrono::steady_clock::time_point now);
+void logGoneSeqs(const string& id, RecIngest& ing, int64_t steadyMs, bool flush = false);
 pair<string, string> takeLateSummary(AppState& st, chrono::steady_clock::time_point now);
 
 // Defined in ServeRegistry.cpp.

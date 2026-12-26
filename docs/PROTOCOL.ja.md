@@ -101,7 +101,7 @@ minor は整数として比べるので、`"0.10"` は `"0.9"` より新しい�
 |---|---|---|---|
 | `0`（整数） | 0.12.0 | `/api/v/` の endpoint。server は自分と同じ AnchorBolt の version の venue だけを受け取る | `0` |
 | `"0.15"` | 0.15.0 | `proto` が文字列に。どの request と返事にも `protoMin` と `protoMax`。AnchorBolt の version が同じでなくてもよい | `"0.15"` |
-| `"0.16"` | 0.16.0 | venue が断る command を heartbeat が言う：header の `refuses`、body の `caps.call` と `caps.restart`。渡す物が出るまで control の返事を待たせられる：request の `waitSec`、返事の `waitSec` と `superseded` | `"0.16"` |
+| `"0.16"` | 0.16.0 | venue が断る command を heartbeat が言う：header の `refuses`、body の `caps.call` と `caps.restart`。渡す物が出るまで control の返事を待たせられる：request の `waitSec`、返事の `waitSec` と `superseded`。records の batch の header の `gone` | `"0.16"` |
 
 この表の違う番号を話す venue と server は、どちら向きにも繋がりません：
 server は `version_mismatch` を返し、venue は古い側が upgrade されるまで data を
@@ -342,6 +342,39 @@ request：枠、`Content-Type: application/vnd.anchorbolt.frames`。
 | `spool` | string | — | yes、1〜64文字 | spool の id：16進16桁の乱数。spool を作り直すと替わる |
 | `from` | u64 | seq | no（0） | venue にまだ残っている一番古い seq。server はそれより前の seq を全部済みとします |
 | `sentAt` | i64 | venue の Unix ms | yes、> 0 | この request を送った時刻 |
+| `gone` | `[[a, b], …]` | seq | no | `from` より先で、venue が持っておらず、これからも送らない範囲（両端を含む）。64個まで、下 |
+
+**`gone`：並びの穴。** `from` は venue の record がどこから始まるかを、`gone` は
+その先の穴（例えば crash で飛んだ番号）を言います。server はどちらも同じように
+済みにします：まだ持っていない seq を済みに数えるので、返事の `seq` がそこを越えて
+進めます。保存した物は、その範囲の中でも残り、読めます。何も消さず、`seq` が戻る
+事もありません。どちらかがもう一方の代わりになる事もありません：`from` はそれより
+前の全部、`gone` は挙げた範囲だけです。こうして済みになった seq の record が後から
+来ても、送り直しと同じく飛ばします。venue は送らない物だけを挙げてください。同じ
+範囲を送り直しても何も変わりません。
+
+この項目がある時は、次の全部を満たす必要があります。外れると request の全体が
+`400 bad_request` で、何も保存せず、済みにもしません（他の項目と違い、型が違っても
+「無い」とは読みません）：
+
+- JSON の整数2つの組の配列、64個まで。`1` ≤ `a` ≤ `b`、小さい順で重ならない
+  （`[]` はよい）
+- どの `a` も `from` より大きい
+- どの範囲も、同じ request の record の seq を含まない
+- どの `b` も、venue が見せた seq より小さい：この `spool` で server が持つ
+  （または済みにした）一番大きい seq か、この request の一番大きい record
+
+`from` より前で、server が1度も受け取らず、`gone` で宣言もされていない seq は、venue
+が捨てた record です。server が書く `note` の event として1回だけ app の一覧に出します
+（`origin: "server"`、通知と badge は無し）：`up to 1049 records (seq 51..1099) never
+reached this server and are no longer on the venue`。「up to」と書くのは、宣言されて
+いない飛んだ番号が混ざる事があるからです。宣言された seq は note になりません。spool の
+最初の request でも出しません。app ごとに10分に1回までで、その間の分は次の
+1件に足すか、serve が止まる時に書きます。どちらも server の log に行が出ます（`gone` は
+app ごとに1分に1行まで、同じように足して）。待っている間に serve が kill されると、その
+note や行は書かれません。`/api/apps` が serve の起動からの数を app ごとに出します：`settled: {from,
+gone}`。`from` には spool の最初の request の分を入れません。両方 0 の間は項目が
+ありません。
 
 **item 1〜n、record 1件ずつ。** header：
 
@@ -395,7 +428,7 @@ seq は飛ばします。新しい `spool` は新しい通し番号を始めま�
 その kind の扱いを終えた時（ほとんどの kind では disk に書いた時）に**保存した**
 ことになり、server が断った時（`refused` に載せます）、`--messages-per-min` を超えた
 `alert` / `note` の event の時（`refused` には載せません。上限を参照）、seq が batch header の
-`from` より前の時に、保存せずに**済み**になります。`seq` と `ahead` はこの両方を
+`from` より前か、`gone` の中の時に、保存せずに**済み**になります。`seq` と `ahead` はこの両方を
 含み、それ以外は確認しません。
 
 **時刻。** server は record を `到着 − max(0, sentAt − at)` で保存します。
@@ -685,6 +718,7 @@ event log に1回だけこう書きます：
 | JSON の入れ子 | 64段。control body と JSON record body は528段。それより深い入力は不正な JSON（`400 bad_request`） |
 | 枠の header | 64 KiB |
 | 1 request の record | 500（`413 too_large`） |
+| 1 request の `gone` の範囲 | 64（`400 bad_request`）。note にはせず、`/api/apps` で数える |
 | 1 request の JSON の record（venue） | spool の行で 512 KiB |
 | 1つの records の request（venue） | 全部で 8 MiB。1件目は必ず入る |
 | event の種類 | `[A-Za-z0-9._-]{1,32}`（`.` と `..` は除く）。合わなければ `invalid event type` として断る |

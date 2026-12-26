@@ -24,6 +24,9 @@
 # registries, unfinished migrations and app files in config/ refuse serve and
 # commands unchanged.
 # An optional 0.15.0 binary exercises the upgrade through its migration.
+# p. gone ranges settle holes, preserve stored rows, reject whole bad batches,
+# survive restarts and make no note; seqs below from that never came do, once,
+# without notifying; /api/apps counts both.
 #
 #   scripts/dev/records-smoke.sh <path to anchorbolt binary>
 #
@@ -1690,6 +1693,233 @@ start_serve
 "$SBIN" token operator revoke registrycheck --data "$DATA" > /dev/null
 [ $FF -eq 0 ] && result PASS "o. unreadable registries and recovery" \
               || result FAIL "o. unreadable registries and recovery ($FF)"
+
+
+log "p. gone ranges and missing-record notes"
+FF=0
+stop_serve TERM
+P_DATA=$DATA
+DATA=$T/p-data
+mkdir -p "$DATA"
+P_TOKEN=$("$SBIN" token agent new gaps --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+P_OTHER=$("$SBIN" token agent new gapother --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+P_FIRST=$("$SBIN" token agent new gapfirst --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+echo '[{"url": "http://127.0.0.1:'$HOOK_PORT'/hook"}]' > "$DATA/config/notify.json"
+cat > "$T/p-gone.py" <<'PYGONE'
+import collections
+import json
+import pathlib
+import sys
+import time
+import urllib.error
+import urllib.request
+
+sys.dont_write_bytecode = True
+mode, url, root, wire, version, token, other, first = sys.argv[1:]
+sys.path.insert(0, wire)
+from abwire import frame, proto_fields
+root = pathlib.Path(root)
+spool = "gone-test"
+plural = " never reached this server and are no longer on the venue"
+notes = ["up to 7 records (2 ranges in seq 26..34)" + plural,
+         "up to 2 records (seq 36..37)" + plural]
+
+
+def get(path):
+    with urllib.request.urlopen(url + path, timeout=5) as res:
+        return json.load(res)
+
+
+def post(seqs=(), header=None, app="gaps", credential=token, status=200, skipped=()):
+    now = time.time_ns() // 1000000
+    batch = {**proto_fields(), "version": version, "spool": spool, "sentAt": now}
+    batch.update(header or {})
+    items = [(batch, b"")]
+    for seq in seqs:
+        mark = f"gone-{app}-{seq}"
+        h = {"seq": seq, "at": now, "kind": "heartbeat" if seq % 2 else "event"}
+        if seq % 2:
+            body = {"app": {"mark": mark}}
+        else:
+            h["event"] = "note"
+            body = {"text": mark}
+        items.append((h, json.dumps(body).encode()))
+    for seq in skipped:
+        items.append(({"seq": seq, "at": 0, "kind": "heartbeat"}, b"{}"))
+    req = urllib.request.Request(url + f"/api/v/{app}/records", data=frame(items),
+                                 headers={"Authorization": "Bearer " + credential,
+                                          "Content-Type": "application/vnd.anchorbolt.frames"})
+    try:
+        response = urllib.request.urlopen(req, timeout=5)
+    except urllib.error.HTTPError as e:
+        response = e
+    with response:
+        body = json.load(response)
+        assert response.code == status, (response.code, body, status)
+    if status != 200:
+        assert body["ok"] is False and body["error"] == ("unauthorized" if status == 401 else "bad_request"), body
+        assert isinstance(body.get("message"), str) and body["message"], body
+    return body
+
+
+def position(seq, ahead=(), **kw):
+    reply = post(**kw)
+    assert reply["seq"] == seq and reply["ahead"] == list(ahead), reply
+    assert reply["spool"] == kw.get("header", {}).get("spool", spool), reply
+
+
+def rows(app, prefix):
+    return [json.loads(line) for p in sorted((root / "apps" / app).glob(prefix + "-*.jsonl"))
+            for line in p.read_text().splitlines()]
+
+
+def snapshot(app="gaps"):
+    return {p.name: p.read_bytes() for p in (root / "apps" / app).glob("recpos*.json")}
+
+
+def content(app="gaps"):
+    return {p.name: p.read_bytes() for p in (root / "apps" / app).glob("*-*.jsonl")}
+
+
+def verify(expected, count, api_events=None, api_notes=None, settled=None):
+    disk_hb = rows("gaps", "heartbeat")
+    api_hb = []
+    for day in sorted({r["at"][:10] for r in disk_hb}):
+        api_hb += get("/api/history/gaps?date=" + day)
+    disk_ev = rows("gaps", "alert")
+    api_ev = get("/api/alert/gaps")["alerts"]
+    # History reads the files; /api/alert is the current serve session's ring.
+    if api_events is None:
+        api_events = expected
+    if api_notes is None:
+        api_notes = notes[:count]
+    for hb in (disk_hb, api_hb):
+        actual = [r["health"]["app"]["mark"] for r in hb]
+        assert collections.Counter(actual) == collections.Counter(f"gone-gaps-{s}" for s in expected if s % 2), actual
+    for ev, seqs, wanted_notes in ((disk_ev, expected, notes[:count]), (api_ev, api_events, api_notes)):
+        actual = [r["text"] for r in ev if r["text"].startswith("gone-gaps-")]
+        assert collections.Counter(actual) == collections.Counter(f"gone-gaps-{s}" for s in seqs if s % 2 == 0), actual
+        missing = [r for r in ev if "never reached this server" in r["text"]]
+        assert collections.Counter(r["text"] for r in missing) == collections.Counter(wanted_notes), missing
+        assert all(r["event"] == "note" and r.get("origin") == "server" for r in missing), missing
+    app = next(a for a in get("/api/apps") if a["id"] == "gaps")
+    assert app["alerts"] == 0 and app.get("settled") == settled, app
+
+
+base = [1, 2, 3, 10, 11, 12, 13, 14, 15]
+held = base + [20, 22, 25]
+if mode == "seed":
+    position(1, [[3, 3]], seqs=[1, 3], app="gapother", credential=other)
+    position(3, [[10, 12]], seqs=[1, 2, 3, 10, 11, 12])
+    position(13, seqs=[13], header={"gone": [[4, 9]], "from": 1})
+    position(15, seqs=[14, 15])
+    verify(base, 0, settled={"from": 0, "gone": 6})
+    before = snapshot()
+    position(15, header={"gone": [[4, 9]]})
+    assert snapshot() == before, "resend changed positions"
+    position(15, [[20, 20], [22, 22], [25, 25]], seqs=[20, 22, 25])
+    position(25, header={"gone": [[16, 24]]})
+    before = snapshot()
+    position(25, seqs=[20])
+    position(25, header={"gone": [[16, 24]]})
+    assert snapshot() == before, "held-record resend changed positions"
+    verify(held, 0, settled={"from": 0, "gone": 13})
+elif mode == "replay":
+    position(25)
+    before = snapshot()
+    position(25, header={"gone": [[4, 9], [16, 24]]})
+    assert snapshot() == before, "restarted declaration changed positions"
+    verify(held, 0, [], [])
+    # This declaration has no clean stop before the crash.
+    position(10, seqs=[1, 10], header={"gone": [[2, 9]]}, app="gapfirst", credential=first)
+elif mode == "recovered":
+    # Refused as the first request after a start: the positions stay.
+    post([3], {"spool": "replacement", "gone": [[4, 9]]}, status=400)
+    position(25)
+    position(10, app="gapfirst", credential=first)
+    position(25, header={"gone": [[4, 9], [16, 24]]})
+    verify(held, 0, [], [])
+    malformed = [None, {}, "ranges", 3, [[1]], [[1, 2, 3]], [[1.5, 2]], [[-1, 2]],
+                 [[0, 2]], [["1", 2]], [[4, 3]], [[4, 5], [2, 3]], [[2, 4], [4, 6]],
+                 [[i, i] for i in range(1, 66)]]
+    for gone in malformed:
+        before, data = snapshot(), content()
+        post([40], {"gone": gone}, status=400)
+        assert snapshot() == before and content() == data, ("malformed changed files", gone)
+        position(25)
+        assert snapshot() == before, "probe changed positions"
+    for header, seqs, skipped in [({"gone": [[4, 5]], "from": 4}, [40], []),
+                                  ({"gone": [[3, 5]], "from": 4}, [40], []),
+                                  ({"gone": [[39, 41]]}, [40], []),
+                                  ({"gone": [[39, 41]]}, [], [40]),
+                                  ({"gone": [[41, 42]]}, [40], []),
+                                  ({"gone": [[25, 25]]}, [], []),
+                                  ({"spool": "replacement", "gone": [[4, 9]]}, [3], [])]:
+        before, data = snapshot(), content()
+        post(seqs, header, skipped=skipped, status=400)
+        assert snapshot() == before and content() == data, ("rule rejection changed files", header)
+        position(25)
+        assert snapshot() == before, "rejected batch changed position"
+    before, data, other_before = snapshot(), content(), snapshot("gapother")
+    post([40], {"gone": [[26, 30]]}, credential=other, status=401)
+    assert snapshot() == before and content() == data and snapshot("gapother") == other_before
+    position(1, [[3, 3]], app="gapother", credential=other)
+    assert snapshot("gapother") == other_before, "other app's same spool changed"
+    position(25, [[28, 29], [35, 35]], seqs=[35], header={"gone": [[28, 29]]})
+    position(35, header={"from": 35})   # 28 and 29 were declared
+    verify(held + [35], 1, [], settled={"from": 7, "gone": 2})
+    position(35, header={"from": 35})
+    # A second note within ten minutes waits (the clean stop writes it).
+    position(37, [[40, 40]], seqs=[40], header={"from": 38})
+    verify(held + [35, 40], 1, [40], settled={"from": 9, "gone": 2})
+    # A replacement spool also settles its first holes silently.
+    position(10, seqs=[1, 10], header={"spool": "new-first", "gone": [[2, 9]]},
+             app="gapfirst", credential=first)
+elif mode == "final":
+    position(37, [[40, 40]])
+    before = snapshot()
+    position(37, [[40, 40]], header={"gone": [[4, 9], [16, 24], [28, 29]]})
+    assert snapshot() == before, "final resend changed positions"
+    verify(held + [35, 40], 2, [], [])
+    for ev in (rows("gapfirst", "alert"), get("/api/alert/gapfirst")["alerts"]):
+        assert not any("never reached this server" in r["text"] for r in ev), ev
+    position(1, [[3, 3]], app="gapother", credential=other)
+else:
+    raise AssertionError(mode)
+print("ok")
+PYGONE
+p_gone() {
+    local output rc
+    output=$(python3 -I "$T/p-gone.py" "$1" "$URL" "$DATA" "$(dirname "$WIRE")" \
+        "$VER" "$P_TOKEN" "$P_OTHER" "$P_FIRST" 2>&1)
+    rc=$?
+    expect "gone $1" "$rc $output" '^0 ok$'
+}
+P_LOG=$(wc -l < "$T/serve.log")
+start_serve
+p_gone seed
+expect "a second declaration within the minute is not logged yet" \
+    "$(tail -n +"$((P_LOG + 1))" "$T/serve.log" | grep -cF "'gaps': the venue declared")" '^1$'
+stop_serve TERM
+for want in '6 seq(s) in 4..9' '7 seq(s) in 16..24'; do   # the stop writes the second
+    expect "one log line: $want" \
+        "$(tail -n +"$((P_LOG + 1))" "$T/serve.log" | grep -cF "'gaps': the venue declared $want as gone")" '^1$'
+done
+start_serve
+p_gone replay
+stop_serve 9                        # declarations must already be durable
+start_serve
+p_gone recovered
+stop_serve TERM                     # writes the waiting note
+start_serve
+p_gone final
+stop_serve TERM                     # drain the sink before checking it
+expect "missing-record notes never reach the notification sink" \
+    "$(grep -c 'never reached this server' "$T/notify.jsonl")" '^0$'
+DATA=$P_DATA
+start_serve
+[ $FF -eq 0 ] && result PASS "p. gone ranges and missing-record notes" \
+              || result FAIL "p. gone ranges and missing-record notes ($FF)"
 
 echo
 echo "summary:"

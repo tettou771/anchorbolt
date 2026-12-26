@@ -1911,15 +1911,19 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                        "the batch header needs spool (1-64 chars) and sentAt, and no body");
             return;
         }
+        vector<uint64_t> seqs;
+        uint64_t highestSeq = 0;
         vector<InRecord> recs;
         recs.reserve(items.size() - 1);
         for (size_t i = 1; i < items.size(); ++i) {
             const frames::Item& it = items[i];
             InRecord in;
             in.seq = jsafe::u64(it.header, "seq");
+            if (in.seq > 0) seqs.push_back(in.seq);
             in.atMs = jsafe::i64(it.header, "at");
             in.kind = jsafe::str(it.header, "kind");
             if (in.seq == 0 || in.atMs <= 0) continue;   // malformed: nothing to settle
+            highestSeq = max(highestSeq, in.seq);
             auto bodyJson = [&] { return jsafe::parse(string_view(it.body, it.size), jsafe::kMaxAppNesting); };
             if (in.kind == "heartbeat") {
                 in.data = bodyJson();
@@ -1940,7 +1944,19 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             }
             recs.push_back(std::move(in));
         }
-        IngestReply r = ingestRecords(dataDir, id, spool, jsafe::u64(bh, "from"), sentAt, recs);
+        uint64_t from = jsafe::u64(bh, "from");
+        recgaps::Ranges gone;
+        if (!recgaps::parseGone(bh, from, seqs, gone, err)) {
+            venueError(res, 400, proto::kErrBadRequest, err);
+            return;
+        }
+        IngestReply r = ingestRecords(dataDir, id, spool, from, sentAt, recs, gone, highestSeq);
+        if (r.status == 400) {
+            venueError(res, 400, proto::kErrBadRequest, jsafe::str(r.body, "message"));
+            return;
+        }
+        // Server event texts are recorded after ingestRecords releases its lock.
+        if (r.missingNote) serveEvent(dataDir, id, "note", *r.missingNote, "server");
         for (auto& t : r.rdEvents) serveEvent(dataDir, id, "remote-desktop", t);
         if (r.messageSummary) serveMessageSummary(dataDir, id, *r.messageSummary);
         res.status = r.status;
@@ -2422,6 +2438,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             }
             if (descs.contains(id)) list.back()["description"] = descs[id];
             if (g_rdLinks) list.back()["remoteDesktop"] = st.remoteDesktop;
+            // Seqs settled without a record since this serve started.
+            if (st.settledFrom.count || st.settledGone.count)
+                list.back()["settled"] = {{"from", st.settledFrom.count}, {"gone", st.settledGone.count}};
             // Records of kinds this server does not know (the dashboard
             // ignores them): kind -> {atMs, count}.
             if (!st.otherKinds.empty()) {
