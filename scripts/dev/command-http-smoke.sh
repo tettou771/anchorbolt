@@ -46,7 +46,8 @@
 #      headers and record form, ~30 frames a second, the crop in the record
 #      for a browser whose /view says its mouse is over the frame; /view sets
 #      the width cap and the focus, and lapses; a slow reader gets frames
-#      skipped, not a backlog; 32 streams at once, the 33rd refused with 503
+#      skipped, not a backlog, and newer ones than without TCP_NOTSENT_LOWAT
+#      (both at step 0); 32 streams at once, the 33rd refused with 503
 #      while other requests still answer; a stream alone keeps the venue
 #      streaming (live.fps is gone from the wire: the venue targets 30); serve stops promptly with a stream open; a stream whose operator
 #      token is revoked ends within a few seconds. A serve started with
@@ -1382,7 +1383,7 @@ log "q. 30 fps, capture in flight, the stream"
 #                         whether each frame/crop split cleanly
 #   slow  <secs> <delay>  a browser that takes <delay> s per record (small
 #                         receive buffer): records read, frames skipped, the
-#                         last records' age
+#                         last records' age, steps and average size in KiB
 #   cap   <n>             <n> streams open at once, then one more: statuses
 #   life  <secs>          records until the stream ends: count, end time
 # STREAM_COOKIE (env) goes with the request as its Cookie header.
@@ -1437,15 +1438,19 @@ elif mode == "fmt":
 elif mode == "slow":
     c, r = opn(query, 32768)
     t0, n, skipped, last, ages = time.time(), 0, 0, None, []
+    steps, size = set(), 0
     while time.time() - t0 < args[0]:
-        h, _, _ = record(r)
+        h, frame, crop = record(r)
         n += 1
+        steps.add(h["step"])
+        size += len(frame) + len(crop)
         if last is not None:
             skipped += h["seq"] - last - 1
         last = h["seq"]
         ages.append(time.time() * 1000 - h["t"])
         time.sleep(args[1])
-    out = {"n": n, "skipped": skipped, "last_age_ms": round(max(ages[-3:]))}
+    out = {"n": n, "skipped": skipped, "last_age_ms": round(max(ages[-3:])),
+           "steps": sorted(steps), "kb": round(size / n / 1024, 2)}
 elif mode == "life":
     # Records until the stream ends (or <secs>): how many, and when it ended.
     c, r = opn(query)
@@ -1499,6 +1504,7 @@ view() {  # $1 = JSON body for POST /api/live/smoke/view; prints the status
 }
 appmode '{}'
 : > "$T/shots.jsonl"
+STEP_BASE=$(grep -c 'live view: step' "$T/start.log")
 start_venue
 # Speed: every step at 30 fps (the server keeps the pick for this app).
 check "the live mode set to speed" [ "$(view '{"v":"q0","mode":"speed"}')" = 200 ]
@@ -1530,7 +1536,8 @@ check "a stream whose browser hovers (/view) gets the crop in each record, split
     eval '[ "$(jq -c .keys <<<"$S")" = "[\"crop\",\"frame\",\"seq\",\"step\",\"t\",\"window\"]" ] && [ "$(jq .bad <<<"$S")" = 0 ]'
 check "/view sets the focus: the venue crops there (got $(last_crop))" [ "$(last_crop)" = "576,296,128,128 q80" ]
 unwatch "$VP"
-check "/view without fx/fy: the mouse left, crops stop" eval '[ "$(view "{\"v\":\"s2\",\"w\":1920}")" = 200 ] && sleep 1.5 && M=$(shots_mark) && sleep 2 && [ "$(shots_since "$M" | cut -d" " -f2)" = 0 ]'
+NOFOCUS='{"v":"s2","w":1920}'
+check "/view without fx/fy: the mouse left, crops stop" eval '[ "$(view "$NOFOCUS")" = 200 ] && sleep 1.5 && M=$(shots_mark) && sleep 2 && [ "$(shots_since "$M" | cut -d" " -f2)" = 0 ]'
 check "/view takes JSON only ($(curl -s -o /dev/null -w '%{http_code}' -X POST -d 'w=640' "$URL/api/live/smoke/view"))" \
     [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d 'w=640' "$URL/api/live/smoke/view")" = 415 ]
 check "/view for an unknown app: 404" \
@@ -1543,10 +1550,25 @@ unwatch "$VP"
 cap_gone() { FRAME_W=$(frame_w); [ "$FRAME_W" -gt 640 ] 2>/dev/null; }
 require "viewer width cap never lapsed; see $T/start.log" ab_wait_until 10 cap_gone
 check "...and the cap goes 5 s after its last /view (got $FRAME_W)" [ "$FRAME_W" -gt 640 ]
-S=$(stream slow "w=1920&v=s4" 8 0.3)
+# The venue logs a step before the server has a frame of it.
+served_top_step() {
+    curl -s -o /dev/null -D - --max-time 5 "$URL/api/live/smoke" | tr -d '\r' |
+        awk -F': ' 'tolower($1) == "x-live-step" && $2 == 0 {ok = 1} END {exit !ok}'
+}
+wait_top_step() { wait_step 0 60 > /dev/null && ab_wait_until 10 served_top_step; }
+require "slow reader: no frame of step 0 at the server; see $T/start.log" wait_top_step
+# macOS holds 300-540 KB in the receiving kernel whatever SO_RCVBUF asks for,
+# more than 1500 ms of records. There only the ages with and without
+# TCP_NOTSENT_LOWAT are compared (below), with a slower reader: the option
+# saves at least 145 KB there, so 0.6 s per 81 KB record makes that about 1 s.
+SLOW_SECS=8 SLOW_DELAY=0.3
+[ "$(ab_os)" != macos ] || { SLOW_SECS=16; SLOW_DELAY=0.6; }
+S=$(stream slow "w=1920&v=s4" "$SLOW_SECS" "$SLOW_DELAY")
 echo "  slow reader: $S"
+S_LOWAT=$S
+check "slow reader with TCP_NOTSENT_LOWAT: all records are step 0" [ "$(jq -c .steps <<<"$S")" = '[0]' ]
 check "a slow reader gets frames skipped, not a backlog ($(jq .skipped <<<"$S") skipped, last ones $(jq .last_age_ms <<<"$S") ms old)" \
-    eval '[ "$(jq .skipped <<<"$S")" -gt 20 ] && [ "$(jq .last_age_ms <<<"$S")" -lt 1500 ]'
+    eval '[ "$(jq .skipped <<<"$S")" -gt 20 ] && { [ "$(ab_os)" = macos ] || [ "$(jq .last_age_ms <<<"$S")" -lt 1500 ]; }'
 S=$(stream cap "w=640" 32)
 echo "  32 streams open: $S"
 check "32 streams open at once; the 33rd gets 503 (Retry-After 30)" \
@@ -1642,13 +1664,21 @@ stop_venue
 # reader (what the dashboard's backlog check is for).
 stop_serve
 ANCHORBOLT_TEST_NO_NOTSENT_LOWAT=1 start_serve "$SBIN"
+STEP_BASE=$(grep -c 'live view: step' "$T/start.log")
 start_venue
+# The live mode is in memory; a serve restart returns it to balanced.
+check "the live mode set to speed after serve restart" [ "$(view '{"v":"q0","mode":"speed"}')" = 200 ]
 watch_live q6; WQ=$WATCH
-sleep 3
-S=$(stream slow "w=1920&v=s9" 8 0.3)
+require "slow reader without TCP_NOTSENT_LOWAT: no frame of step 0 at the server; see $T/start.log" wait_top_step
+S=$(stream slow "w=1920&v=s9" "$SLOW_SECS" "$SLOW_DELAY")
 echo "  slow reader, TCP_NOTSENT_LOWAT off: $S"
+check "slow reader without TCP_NOTSENT_LOWAT: all records are step 0" [ "$(jq -c .steps <<<"$S")" = '[0]' ]
+check "slow readers' average record sizes are within 10% ($(jq .kb <<<"$S_LOWAT") and $(jq .kb <<<"$S") KiB)" \
+    python3 -I -c 'import json, sys; a, b = [json.loads(s)["kb"] for s in sys.argv[1:]]; sys.exit(0 if min(a, b) > 0 and max(a, b) <= 1.1 * min(a, b) else 1)' "$S_LOWAT" "$S"
 check "TCP_NOTSENT_LOWAT off (test stand-in for Windows): a slow reader's records queue ($(jq .last_age_ms <<<"$S") ms old)" \
     eval '[ "$(jq .last_age_ms <<<"$S")" -gt 1500 ]'
+check "TCP_NOTSENT_LOWAT keeps the last records at least 500 ms younger (on $(jq .last_age_ms <<<"$S_LOWAT") ms, off $(jq .last_age_ms <<<"$S") ms)" \
+    python3 -I -c 'import json, sys; on, off = [json.loads(s)["last_age_ms"] for s in sys.argv[1:]]; sys.exit(0 if off - on >= 500 else 1)' "$S_LOWAT" "$S"
 unwatch "$WQ"
 stop_venue
 stop_serve

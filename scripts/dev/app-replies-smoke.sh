@@ -259,7 +259,7 @@ start_case() {
     mode good
     export APP_CASE=$CASE APP_PIDFILE=$T/$CASE.pid APP_PIDS=$T/$CASE.pids APP_REQUESTS=$T/$CASE.requests
     : > "$APP_REQUESTS"
-    "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" "${watchdog[@]}" \
+    "$BIN" start -p "$T/app/smokeapp" --port "$MCP_PORT" ${watchdog[@]+"${watchdog[@]}"} \
         --thumb-interval 0 --server "$URL" --token "$TOKEN" --log-dir "$T/logs-$CASE" "$@" \
         > "$T/start-$CASE.log" 2>&1 &
     START_PID=$!; ab_track_pid "$START_PID"

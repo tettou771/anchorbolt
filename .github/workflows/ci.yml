@@ -33,6 +33,11 @@ jobs:
         shell: bash
         run: bash scripts/dev/check-random-sources.sh
 
+      - name: bash 3.2 check
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/dev/check-bash32.sh
+
       - uses: actions/checkout@v4
         with:
           repository: TrussC-org/TrussC
