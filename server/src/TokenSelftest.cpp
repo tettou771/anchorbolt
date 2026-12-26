@@ -166,6 +166,199 @@ int cmdSelftest(const vector<string>& args) {
     const OidcSession origin{"https://issuer.example", "alice-sub", 123};
     try {
         {
+            TempDir dir(false);
+            check("unseen missing operators revoke creates nothing",
+                  revokeOperator(dir.data(), "alice") == Stored::NotFound && fs::is_empty(dir.path));
+            check("unseen missing data directory revoke creates nothing",
+                  revokeOperator((dir.path / "absent").string(), "alice") == Stored::NotFound && fs::is_empty(dir.path));
+        }
+        {
+            TempDir dir, away(false), other;
+            string d = dir.data();
+            check("never had operators: open mode", !operatorsEnabled(d));
+            string op = mintOperator(d, "alice", "admin", {});
+            string session = mintSession(d, "alice");
+            string share = mintShare(d, {}, 600);
+            check("operators present before removal", !op.empty() && !session.empty() && !share.empty() && operatorsEnabled(d));
+            string bytes = dir.raw("operators");
+            auto missing = [&] {
+                bool unreadable = false;
+                check("missing operators keep sign-in required", operatorsEnabled(d));
+                check("missing operators refuse token as unreadable", !verifyOperator(d, op, &unreadable) && unreadable);
+                check("missing operators refuse session as unreadable", !verifyOperator(d, session, &unreadable) && unreadable);
+                check("missing operators refuse share as unreadable", !verifyOperator(d, share, &unreadable) && unreadable);
+                check("missing operators refuse anonymous as unreadable", !verifyOperator(d, "", &unreadable) && unreadable);
+                check("second data directory stays open", !operatorsEnabled(other.data()));
+                Stored how;
+                check("cannot mint over missing operators in the same process",
+                      mintOperator(d, "bob", "admin", {}, &how).empty() && how == Stored::Failed);
+                string id;
+                vector<OperatorIdChange> changed;
+                check("identifier repair leaves missing operators alone",
+                      ensureOperatorId(d, "alice", id) == Stored::Failed &&
+                      repairOperatorIds(d, changed) == Stored::Ok && changed.empty());
+                check("creating registry directories does not reopen access",
+                      createRegistryDir(dir.path / "config") && !fs::exists(dir.file("operators")) && operatorsEnabled(d));
+            };
+            auto restored = [&] {
+                check("restored operator and old session verify",
+                      verifyOperator(d, op).has_value() && verifyOperator(d, session).has_value());
+            };
+            fs::remove(dir.file("operators"));
+            missing();
+            dir.write("operators", bytes);
+            restored();
+            for (const string kind : {"config", "data", "empty replacement"}) {
+                fs::path path = kind == "config" ? dir.path / "config" : dir.path;
+                fs::rename(path, away.path / "saved");
+                if (kind == "empty replacement") fs::create_directory(path);
+                missing();
+                fs::remove_all(path);
+                fs::rename(away.path / "saved", path);
+                restored();
+            }
+            check("last operator revoked with the tool function", revokeOperator(d, "alice") == Stored::Ok);
+            check("readable empty operators reopen access", !operatorsEnabled(d));
+            fs::remove(dir.file("operators"));
+            check("missing after last revoke requires sign-in", operatorsEnabled(d));
+            dir.write("operators", "{}");
+            check("fresh empty operators reopen access", !operatorsEnabled(d));
+            {
+                RequireAuth required;
+                check("require-auth still closes a fresh data directory", operatorsEnabled(other.data()));
+            }
+            check("require-auth does not mark a fresh directory seen", !operatorsEnabled(other.data()));
+        }
+        for (const string kind : {"unreadable", "invalid", "non-object"}) {
+            TempDir dir;
+#ifdef _WIN32
+            if (kind == "unreadable") continue;   // a directory costs the reader's whole wait for a busy file
+#endif
+            if (kind == "unreadable") fs::create_directory(dir.file("operators"));
+            else dir.write("operators", kind == "invalid" ? "{broken" : "[]");
+            check(kind + " operators from the start require sign-in", operatorsEnabled(dir.data()));
+            fs::remove(dir.file("operators"));
+            bool unreadable = false;
+            check(kind + " then missing still requires sign-in", operatorsEnabled(dir.data()) &&
+                  !verifyOperator(dir.data(), "", &unreadable) && unreadable);
+        }
+        {
+            TempDir dir;
+            check("first operator minted", !mintOperator(dir.data(), "alice", "admin", {}).empty());
+            fs::remove(dir.file("operators"));
+            check("mint remembers operators before the first access check", operatorsEnabled(dir.data()));
+        }
+        {
+            TempDir dir;
+            check("watcher starts with no operators", !operatorsEnabled(dir.data()));
+            dir.write("operators", R"({"alice":{"role":"admin"}})");
+            check("watcher notices operators from another process", operatorsEnabled(dir.data()));
+            fs::remove(dir.file("operators"));
+            check("watcher remembers operators without a request", operatorsEnabled(dir.data()));
+        }
+        for (bool missing : {false, true}) {
+            TempDir dir;
+            if (!missing) dir.write("operators", "{}");
+            {
+                FailWrite fail(1);
+                Stored how;
+                check("first operator save fails", mintOperator(dir.data(), "alice", "admin", {}, &how).empty() &&
+                      how == Stored::Failed);
+            }
+            fs::remove(dir.file("operators"));
+            check("failed first save leaves missing registry unseen", !operatorsEnabled(dir.data()));
+        }
+        {
+            TempDir dir;
+            dir.write("operators", R"({"alice":{"role":"admin"}})");
+            check("a change reads existing operators", setOperatorScope(dir.data(), "alice", {"app:one"}) == Stored::Ok);
+            fs::remove(dir.file("operators"));
+            check("change reader remembers operators without an access check", operatorsEnabled(dir.data()));
+        }
+        {
+            TempDir dir;
+            mintOperator(dir.data(), "alice", "admin", {});
+            {
+                FailWrite fail(1);
+                check("last revoke cannot be saved", revokeOperator(dir.data(), "alice") == Stored::Failed);
+            }
+            fs::remove(dir.file("operators"));
+            check("failed last revoke keeps sign-in required", operatorsEnabled(dir.data()));
+        }
+        // The registry goes and comes back while others read it: the file alone,
+        // config/ and the whole data directory.
+        for (const string moved : {"registry", "config", "data"}) {
+#ifdef _WIN32
+            if (moved != "registry") {
+                ++skips;
+                cout << "SKIP " << moved << " directory moved beside readers (Windows keeps a directory with open files in place)" << endl;
+                continue;
+            }
+#endif
+            TempDir dir, away(false);
+            string d = dir.data();
+            mintOperator(d, "alice", "admin", {});
+            check("operators seen before the " + moved + " moves", operatorsEnabled(d));
+            Start start(4);
+            atomic<bool> stop{false};
+            atomic<int> reads{0}, opened{0};
+            vector<thread> readers;
+            for (int i = 0; i < 3; ++i) readers.emplace_back([&] {
+                start.wait();
+                while (!stop) {
+                    if (!operatorsEnabled(d)) ++opened;
+                    ++reads;
+                }
+            });
+            start.wait();
+            fs::path path = moved == "registry" ? dir.file("operators") : moved == "config" ? dir.path / "config" : dir.path;
+            error_code ec;
+            auto move = [&](const fs::path& from, const fs::path& to) {
+                fs::rename(from, to, ec);
+#ifdef _WIN32
+                // A scanner may hold a file for a moment.
+                for (int i = 0; i < 200 && ec; ++i) {
+                    this_thread::sleep_for(chrono::milliseconds(10));
+                    fs::rename(from, to, ec);
+                }
+#endif
+                return !ec;
+            };
+            for (int i = 0; i < 300; ++i) {
+                if (!move(path, away.path / "saved")) break;
+                int before = reads;
+                while (reads == before) this_thread::yield();
+                if (!move(away.path / "saved", path)) break;
+            }
+            stop = true;
+            for (auto& reader : readers) reader.join();
+            check(moved + " moved beside readers never opens access",
+                  !ec && opened == 0 && reads > 0 && operatorNamed(d, "alice").has_value());
+        }
+#ifndef _WIN32
+        {
+            struct Watchdog {
+                Watchdog() { alarm(60); }
+                ~Watchdog() { alarm(0); }
+            };
+            TempDir dir;
+            string op = mintOperator(dir.data(), "alice", "admin", {});
+            check("operator verifies before FIFO replacement", verifyOperator(dir.data(), op).has_value());
+            dir.write("oauth", R"({"clients":{},"grants":{}})");
+            bool unreadable = false;
+            check("OAuth reads before FIFO replacement", !oauth::verifyAccess(dir.data(), "oa-test", &unreadable) && !unreadable);
+            for (const string name : {"operators", "oauth"}) {
+                fs::remove(dir.file(name));
+                if (::mkfifo(dir.file(name).c_str(), 0600) != 0) throw runtime_error("cannot create test FIFO");
+                Watchdog watchdog;
+                bool refused = name == "operators"
+                    ? operatorsEnabled(dir.data()) && !verifyOperator(dir.data(), op, &unreadable)
+                    : !oauth::verifyAccess(dir.data(), "oa-test", &unreadable);
+                check(name + " FIFO is unreadable", refused && unreadable);
+            }
+        }
+#endif
+        {
             struct Row { const char* value; int want; };
             const Row rows[] = {
                 {nullptr, 120}, {"", 120}, {"8", 8}, {"119", 119}, {"120", 120},
@@ -207,8 +400,13 @@ int cmdSelftest(const vector<string>& args) {
                   !operatorNamed(dir.data(), "alice", &unknown, &unreadable) && unknown && unreadable);
             fs::remove(dir.file("operators"));
             unknown = false;
+            unreadable = false;
+            check("missing named operator after seen reports unknown and unreadable",
+                  !operatorNamed(dir.data(), "alice", &unknown, &unreadable) && unknown && unreadable);
+            TempDir fresh;
+            unknown = false;
             check("missing named operator reports only unknown",
-                  !operatorNamed(dir.data(), "alice", &unknown, &unreadable) && unknown && !unreadable);
+                  !operatorNamed(fresh.data(), "alice", &unknown, &unreadable) && unknown && !unreadable);
         }
         {
             TempDir dir(true);
@@ -942,10 +1140,20 @@ int cmdSelftest(const vector<string>& args) {
                 check("OAuth grant works again with readable operators",
                       oauth::verifyAccess(d, tok, &unreadable).has_value() && !unreadable);
                 fs::remove(dir.file("operators"));
+                string oauthBefore = dir.raw("oauth");
+                unreadable = false;
+                check("OAuth grant with missing operators after seen reports unreadable",
+                      !oauth::verifyAccess(d, tok, &unreadable) && unreadable);
+                oauth::tidy(d);
+                check("missing operators after seen keeps the entire OAuth registry", dir.raw("oauth") == oauthBefore);
+                TempDir fresh;
+                fresh.write("oauth", oauthBefore);
                 unreadable = true;
                 check("OAuth grant with missing operators is not unreadable",
-                      !oauth::verifyAccess(d, tok, &unreadable) && !unreadable);
+                      !oauth::verifyAccess(fresh.data(), tok, &unreadable) && !unreadable);
                 dir.write("operators", good);
+                check("OAuth grant survives missing operators and restoration",
+                      oauth::verifyAccess(d, tok, &unreadable).has_value() && !unreadable);
                 dir.write("oauth", "[]");
                 check("OAuth grant with unreadable clients reports unreadable",
                       !oauth::verifyAccess(d, tok, &unreadable) && unreadable);

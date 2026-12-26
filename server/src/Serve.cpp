@@ -695,6 +695,8 @@ int cmdServe(const vector<string>& args) {
         while (!g_stop && g_serveStart.load() == numeric_limits<int64_t>::max())
             this_thread::sleep_for(chrono::milliseconds(50));
         while (!g_stop) {
+            // Notice operators created by the CLI even when no requests arrive.
+            token::operatorsEnabled(dataDir.string());
             enum Kind { Quiet, Offline, Online, Kuma };
             struct Ev { string id; Kind kind; string text; };   // Quiet: a log line
             vector<Ev> events;

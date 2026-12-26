@@ -671,6 +671,11 @@ refresh "$RT" oc-nope
 check "i1b ...with a refresh token" error_is 401 invalid_client
 exchange ac-nope "$C1" "$CB" "$VERIFIER"
 check "i1c a known client with a bad code: invalid_grant" error_is 400 invalid_grant
+mv "$OPS" "$T/ops.gone" && mv "$OAUTH" "$T/oauth.gone"
+refresh "$RT" "$C1"
+check "i1f operators.json and oauth.json gone for a while: 503, not a new registration" error_is 503 temporarily_unavailable
+mv "$T/ops.gone" "$OPS" && mv "$T/oauth.gone" "$OAUTH"
+check "i1g ...back again: the access token works" mcp_ok "$AT"
 stop_serve
 rm -rf "${DATA:?}/state"
 serve "$DATA" -- --require-auth
@@ -793,7 +798,8 @@ check "i7d an operator keeps 32 AI clients, the least used one goes" eval \
     'is "$(jq "[.grants[] | select(.operator == \"vera\")] | length" "$OAUTH")" 32 && mcp_dead "$A1" && mcp_ok "$AT"'
 
 mv "$OPS" "$T/ops.away"
-check "i8 operators.json is missing: no token works" mcp_dead "$AT"
+mcp "$AT" "$PING"
+check "i8 operators.json is missing: no token works, as when it cannot be read" is "$CODE" 500
 refresh "$RT" "$C1"
 check "i8b ...none is issued, for now" error_is 503 temporarily_unavailable
 new_client other

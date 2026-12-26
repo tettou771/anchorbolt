@@ -1253,6 +1253,9 @@ first admin). While it is open, serve answers only requests addressed to an IP
 address, `localhost`, the machine's own host name (also with `.local`) or the
 host of `--public-url`; any other `Host` gets `421` (venue endpoints under
 `/api/v/` are not affected). With any operator registered, the dashboard requires login.
+If its operator registry disappears while serve runs, sign-in stays required;
+removing the last operator with the tool opens it again while the readable
+empty registry remains.
 `serve --require-auth` removes the open mode: with no operator registered every
 call that needs a role is refused until one is created with
 `anchorbolt-server token operator new`. An `operators.json` that exists but cannot be
@@ -1999,8 +2002,8 @@ AnchorBolt issues the AI client's tokens itself. The pieces, in
   (that is what `id` in `operators.json` is for). So does replacing them with
   `token operator new`, or unbinding or replacing their OIDC binding; renewing
   a token keeps them. While `operators.json` cannot be read, every OAuth token
-  is refused, but none is dropped. The same holds while it is missing, but only
-  with `serve --require-auth`: without that,
+  is refused, but none is dropped. The same holds while it is missing after
+  operators were seen in this process, or with `serve --require-auth`. Otherwise
   a missing `operators.json` is open mode, where `/mcp` lets everyone in and
   looks at no token.
   At start, operator ids that are all zero or shared by two operators are

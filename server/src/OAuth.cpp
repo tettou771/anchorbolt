@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -231,16 +232,20 @@ bool loadRegistry(const string& dataDir, Json& out) {
     error_code ec;
     auto status = fs::symlink_status(path, ec);
     if (status.type() == fs::file_type::not_found && (!ec || ec == errc::no_such_file_or_directory)) return true;
-    ifstream in(path);
+    string data;
+#ifdef _WIN32
+    const auto until = chrono::steady_clock::now() + chrono::milliseconds(200);
+#endif
+    auto read = fileutil::readSecretFile(path, numeric_limits<size_t>::max(), data);
 #ifdef _WIN32
     // It cannot be opened in the moment it is replaced.
-    for (int i = 0; i < 20 && !in; ++i) {
+    while (read == fileutil::ReadResult::Failed && chrono::steady_clock::now() < until) {
         this_thread::sleep_for(chrono::milliseconds(10));
-        in.clear();
-        in.open(path);
+        if (chrono::steady_clock::now() >= until) break;
+        read = fileutil::readSecretFile(path, numeric_limits<size_t>::max(), data);
     }
 #endif
-    Json j = in ? jsafe::parse(in) : Json();
+    Json j = read == fileutil::ReadResult::Ok ? jsafe::parse(data) : Json();
     auto isMap = [&](const char* key) {
         auto it = j.find(key);
         if (it == j.end() || !it->is_object()) return false;
@@ -1316,6 +1321,10 @@ void handleToken(const httplib::Request& req, httplib::Response& res, const http
         return;
     }
     if (!(*reg)["clients"].contains(param(p, "client_id"))) {
+        // Gone with the operators, both may come back: no reason to register again.
+        bool unreadable = false;
+        token::listOperators(g_opt.dataDir, &unreadable);
+        if (unreadable) { replyNoOperators(res); return; }
         replyError(res, 401, "invalid_client", "unknown client_id: register again");
         return;
     }
