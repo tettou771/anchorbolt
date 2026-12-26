@@ -207,9 +207,13 @@ int cmdSelftest(const vector<string>& args) {
             check("unreadable roster without cache refuses lookup", !resolveAgent(dir.data(), "tc-test", &unreadable) && unreadable);
             check("unreadable roster without cache reports unknown group", groupOf(dir.data(), "app", &unreadable).empty() && unreadable);
             check("unreadable agent list without cache reports failure", listAgents(dir.data(), &unreadable).empty() && unreadable);
+            unreadable = false;
+            check("unreadable roster without cache reports unreadable list", listAgents(dir.data(), &unreadable).empty() && unreadable);
             fs::remove(dir.file("apps"));
             check("missing agent list has no read error", listAgents(dir.data(), &unreadable).empty() && !unreadable);
             check("missing roster has no group or read error", groupOf(dir.data(), "app", &unreadable).empty() && !unreadable);
+            unreadable = true;
+            check("missing roster has no agents or read error", listAgents(dir.data(), &unreadable).empty() && !unreadable);
         }
         {
             TempDir dir(true);
@@ -511,6 +515,10 @@ int cmdSelftest(const vector<string>& args) {
             check("readable roster accepts verify", !tok.empty() && verify(d, "app", tok, &unreadable) && !unreadable);
             auto app = resolveAgent(d, tok, &unreadable);
             check("readable roster accepts lookup", app && *app == "app" && !unreadable);
+            unreadable = true;
+            Json agents = listAgents(d, &unreadable);
+            check("readable roster lists agents without read error", agents.size() == 1 &&
+                  agents[0].value("id", "") == "app" && !unreadable);
             dir.write("apps", "[]");
             check("unreadable roster accepts cached verify", verify(d, "app", tok, &unreadable) && !unreadable);
             app = resolveAgent(d, tok, &unreadable);
@@ -522,6 +530,85 @@ int cmdSelftest(const vector<string>& args) {
             unreadable = true;
             check("unreadable roster accepts cached ungrouped app", groupOf(d, "app", &unreadable).empty() && !unreadable);
             check("unreadable roster reports absent group", groupOf(d, "other", &unreadable).empty() && unreadable);
+            unreadable = false;
+            check("unreadable roster reports unreadable list with cache", listAgents(d, &unreadable) == agents && unreadable);
+        }
+        {
+            ostringstream output, error;
+            auto command = [&](const vector<string>& args) {
+                output.str("");
+                error.str("");
+                auto* oldOut = cout.rdbuf(output.rdbuf());
+                auto* oldErr = cerr.rdbuf(error.rdbuf());
+                int rc;
+                try { rc = cmdToken(args); }
+                catch (...) {
+                    cout.rdbuf(oldOut);
+                    cerr.rdbuf(oldErr);
+                    throw;
+                }
+                cout.rdbuf(oldOut);
+                cerr.rdbuf(oldErr);
+                return rc;
+            };
+            for (bool registered : {false, true}) {
+                TempDir dir(true);
+                string d = dir.data();
+                if (registered) check("register operator for token list", !mintOperator(d, "alice", "admin", {}).empty());
+                dir.write("apps", "not json");
+                int rc = command({"list", "--data", d});
+                check(registered ? "token list refuses unreadable apps with an operator" :
+                      "token list refuses unreadable apps without operators", rc == 1 && output.str().empty() &&
+                      error.str().find("the app registry cannot be read") != string::npos);
+                dir.write("apps", "{}");
+                check("register agent for token list", !mintAgent(d, "app").empty());
+                rc = command({"list", "--data", d});
+                check("token list shows readable registries", rc == 0 && error.str().empty() &&
+                      output.str().find("agents (publish-only):\n  app  sha256:") != string::npos &&
+                      (!registered || output.str().find("  alice  admin") != string::npos));
+                dir.write("apps", "not json");
+                rc = command({"list", "--data", d});
+                check("token list refuses unreadable apps even with cache", rc == 1 && output.str().empty() &&
+                      error.str().find("the app registry cannot be read") != string::npos);
+                dir.write("operators", "not json");
+                rc = command({"list", "--data", d});
+                check("token list names both unreadable registries", rc == 1 && output.str().empty() &&
+                      error.str().find("the app registry cannot be read") != string::npos &&
+                      error.str().find("the operator registry cannot be read") != string::npos);
+            }
+            {
+                TempDir dir(true);
+                string d = dir.data();
+                check("register agent and operator for AI client list", !mintAgent(d, "app").empty() &&
+                      !mintOperator(d, "alice", "admin", {}).empty());
+                fs::create_directories(dir.path / "state");
+                { ofstream out(dir.path / "state" / "oauth.json"); out << "not json"; }
+                int rc = command({"list", "--data", d});
+                check("token list refuses an unreadable AI client registry", rc == 1 && output.str().empty() &&
+                      error.str().find("the registry of AI clients cannot be read") != string::npos);
+                fs::remove(dir.path / "state" / "oauth.json");
+                rc = command({"list", "--data", d});
+                check("token list accepts a missing AI client registry", rc == 0 && error.str().empty() &&
+                      output.str().find("  alice  admin") != string::npos);
+            }
+            TempDir dir(true);
+            string d = dir.data();
+            int rc = command({"list", "--data", d});
+            check("token list without tokens explains require-auth", rc == 0 && error.str().empty() &&
+                  output.str() == "no tokens registered (venues cannot connect without one; the\n"
+                                  "dashboard opens without authentication unless serve runs with\n"
+                                  "--require-auth)\n");
+            check("register agent for empty operator list", !mintAgent(d, "app").empty());
+            rc = command({"list", "--data", d});
+            check("token list without operators explains require-auth", rc == 0 && error.str().empty() &&
+                  output.str().find("operators: none (the dashboard opens without authentication unless serve runs with --require-auth)\n") != string::npos);
+            check("register last operator for revoke", !mintOperator(d, "alice", "admin", {}).empty());
+            rc = command({"operator", "revoke", "alice", "--data", d});
+            check("last operator revoke explains require-auth", rc == 0 && error.str().empty() &&
+                  output.str().find("no operators left: the dashboard opens without authentication unless serve runs with --require-auth\n") != string::npos);
+            rc = command({"agent", "revoke", "app", "--data", d});
+            check("last agent revoke reports no tokens left with readable roster", rc == 0 && error.str().empty() &&
+                  output.str() == "revoked agent 'app' - no agent tokens left, venues need a new one to connect\n");
         }
         {
             TempDir dir(true);

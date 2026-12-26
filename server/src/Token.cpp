@@ -1679,13 +1679,21 @@ int cmdToken(const vector<string>& args) {
 
     // token list — both classes in one view.
     if (rest[0] == "list") {
-        Json agents = token::listAgents(dataDir);
-        bool unreadable = false;
+        bool appsUnreadable = false, unreadable = false;
+        Json agents = token::listAgents(dataDir, &appsUnreadable);
         Json ops = token::listOperators(dataDir, &unreadable);
-        if (unreadable) { cerr << "the operator registry cannot be read" << endl; return 1; }
+        Json clients;
+        bool clientsRead = oauth::listGrants(dataDir, clients);
+        if (appsUnreadable || unreadable || !clientsRead) {
+            if (appsUnreadable) cerr << "the app registry cannot be read" << endl;
+            if (unreadable) cerr << "the operator registry cannot be read" << endl;
+            if (!clientsRead) cerr << "the registry of AI clients cannot be read" << endl;
+            return 1;
+        }
         if (agents.empty() && ops.empty()) {
             cout << "no tokens registered (venues cannot connect without one; the\n"
-                    "dashboard opens without authentication)" << endl;
+                    "dashboard opens without authentication unless serve runs with\n"
+                    "--require-auth)" << endl;
             return 0;
         }
         if (!agents.empty()) {
@@ -1716,12 +1724,9 @@ int cmdToken(const vector<string>& args) {
                 cout << endl;
             }
         } else {
-            cout << "operators: none (dashboard is open)" << endl;
+            cout << "operators: none (the dashboard opens without authentication unless serve runs with --require-auth)" << endl;
         }
-        Json clients;
-        if (!oauth::listGrants(dataDir, clients))
-            cout << "AI clients (OAuth): cannot read state/oauth.json" << endl;
-        else if (!clients.empty())
+        if (!clients.empty())
             cout << "AI clients (OAuth): " << clients.size()
                  << " connected - see: anchorbolt-server token oauth list" << endl;
         return 0;
@@ -1763,8 +1768,10 @@ int cmdToken(const vector<string>& args) {
                 else cerr << "anchorbolt-server token: " << token::lastRegistryProblem() << endl;
                 return 1;
             }
+            bool unreadable = false;
+            Json remaining = token::listAgents(dataDir, &unreadable);
             cout << "revoked agent '" << id << "'"
-                 << (token::listAgents(dataDir).empty()
+                 << (!unreadable && remaining.empty()
                         ? " - no agent tokens left, venues need a new one to connect" : "")
                  << endl;
             return 0;
@@ -1861,7 +1868,7 @@ int cmdToken(const vector<string>& args) {
             bool unreadable = false;
             Json remaining = token::listOperators(dataDir, &unreadable);
             if (unreadable) { cerr << "the operator registry cannot be read" << endl; return 1; }
-            if (remaining.empty()) cout << "no operators left, dashboard is back to open mode" << endl;
+            if (remaining.empty()) cout << "no operators left: the dashboard opens without authentication unless serve runs with --require-auth" << endl;
             return 0;
         }
         return usage();
