@@ -44,21 +44,26 @@ document.getElementById('addDevice').addEventListener('click', async () => {
   }
 });
 
-document.getElementById('shareBadge').addEventListener('click', async () => {
-  await fetch('/api/share/exit', { method: 'POST' });
-  location.reload();   // back to the login that was underneath
+// POST without a body for a button; on failure the button says so for 3 s.
+async function postFrom(btn, path, failed) {
+  try {
+    if ((await fetch(path, { method: 'POST' })).ok) return true;
+  } catch {}
+  if (btn.textContent !== failed) {
+    const label = btn.textContent;
+    btn.textContent = failed;
+    setTimeout(() => { btn.textContent = label; }, 3000);
+  }
+  return false;
+}
+
+document.getElementById('shareBadge').addEventListener('click', async e => {
+  if (await postFrom(e.currentTarget, '/api/share/exit', 'leaving failed'))
+    location.reload();   // back to the login that was underneath
 });
 
-document.getElementById('logoutBtn').addEventListener('click', async () => {
-  const btn = document.getElementById('logoutBtn');
-  try {
-    const r = await fetch('/api/logout', { method: 'POST' });
-    if (!r.ok) throw new Error('logout failed');
-    location.reload();
-  } catch {
-    btn.textContent = 'logout failed';
-    setTimeout(() => { btn.textContent = 'logout'; }, 3000);
-  }
+document.getElementById('logoutBtn').addEventListener('click', async e => {
+  if (await postFrom(e.currentTarget, '/api/logout', 'logout failed')) location.reload();
 });
 
 // The server enforces roles regardless; this only hides what a viewer
@@ -1757,11 +1762,11 @@ async function pollEvents(id) {
   while (box.children.length > 100) box.lastChild.remove();
 }
 
-document.getElementById('dAckBtn').addEventListener('click', async () => {
+document.getElementById('dAckBtn').addEventListener('click', async e => {
   if (!detailId) return;
-  try {
-    await fetch('/api/alert/' + encodeURIComponent(detailId) + '/clear', { method: 'POST' });
-  } catch {}
+  const id = detailId;
+  if (!await postFrom(e.currentTarget, '/api/alert/' + encodeURIComponent(id) + '/clear', 'clear failed')) return;
+  if (detailId !== id) return;   // another app was opened meanwhile
   // Empty the visible list too — the server dropped it, so it won't stream back.
   document.getElementById('dEvents').replaceChildren();
   document.getElementById('dEvWrap').hidden = true;
