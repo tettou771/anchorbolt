@@ -1,7 +1,7 @@
 // =============================================================================
-// anchorbolt start — the venue-side supervisor
+// anchorbolt start — venue-side supervisor setup and teardown
 //
-// Spawns the app as a child process with the ops environment injected
+// StartSupervise.cpp spawns the app with the ops environment injected
 // (TRUSSC_MCP / TRUSSC_MCP_PORT / TRUSSC_LOG_FILE), then watches it two ways:
 //   - process exit  (waitpid)            -> restart
 //   - hang          (tc_get_health silence) -> SIGTERM/SIGKILL -> restart
@@ -23,15 +23,14 @@
 #include "common/Version.h"
 #include "common/Secret.h"
 #include "RemoteDesktop.h"
-#include "CpuUsage.h"
 #include "common/MessageText.h"
 #include "SendMessage.h"
-#include "AppReply.h"
 #include "StartInternal.h"
 #include "StartRemoteDesktop.h"
 #include "AppMcp.h"
 #include "VenueStore.h"
 #include "StartProcess.h"
+#include "StartSupervise.h"
 #include "FleetPush.h"
 #include "CommandChannel.h"
 
@@ -167,18 +166,6 @@ void requestStop(StopReason why) {
     markStop(why);
 }
 
-const char* stopReasonText(int why) {
-    switch (why) {
-        case kStopShutdown:       return "system shutdown";
-        case kStopSessionEnded:   return "session ended";
-        case kStopSessionEnding:  return "session ending";
-        case kStopTerminalClosed: return "terminal closed";
-        case kStopConsoleClosed:  return "console closed";
-        case kStopAsked:          return "asked to close";
-        default:                  return "";
-    }
-}
-
 // The clock is not read here (not async-signal-safe everywhere): for a
 // signal, the stop counts from when start first noticed it (the loop, or
 // the stop watcher, which looks every 100 ms).
@@ -197,43 +184,6 @@ StopGate& g_stopGate = *new StopGate;
 // bound above, so the line is written while the process is still alive.
 constexpr chrono::milliseconds kStopWarnAfter{3500};
 static_assert(kStopWarnAfter < kStopWaitEndSession && kStopWarnAfter < kStopWaitConsole);
-
-// Is the operating system going down right now? The reason to stop with, or
-// kStopUnknown when it is not. Asked when the app has exited, before respawn,
-// and when a stop came without a reason, never per poll.
-//   Windows: GetSystemMetrics(SM_SHUTTINGDOWN), which is set for this session
-//            at sign-out as well as at shutdown: "session ending". Not after
-//            a session end we saw cancelled (until the next query).
-//   Linux:   the system manager's own state, `systemctl is-system-running`
-//            = "stopping" (set from the moment the shutdown job is queued).
-//            No file says so for an immediate shutdown (/run/nologin and
-//            /run/systemd/shutdown/scheduled appear only for a scheduled
-//            one, and /run/nologin also by hand), and asking over D-Bus
-//            would need a D-Bus client; systemctl answers in milliseconds.
-//            Found on PATH, bounded by `timeout`; only where systemd runs.
-//   macOS:   not detected ("" reason; launchd's SIGTERM still stops cleanly).
-StopReason systemGoingDown() {
-#ifdef _WIN32
-    if (g_sessionEndCancelled) return kStopUnknown;
-    return GetSystemMetrics(SM_SHUTTINGDOWN) != 0 ? kStopSessionEnding : kStopUnknown;
-#elif defined(__linux__)
-    error_code ec;
-    if (!fs::exists("/run/systemd/system", ec)) return kStopUnknown;
-    string out;
-    sysutil::runCapture("timeout 2 systemctl is-system-running", out);   // non-zero unless "running"
-    return sysutil::trimWs(out) == "stopping" ? kStopShutdown : kStopUnknown;
-#else
-    return kStopUnknown;
-#endif
-}
-
-// Sleep in small slices so SIGINT stays responsive.
-void sleepChecked(double sec) {
-    auto until = chrono::steady_clock::now() + chrono::duration<double>(sec);
-    while (!g_stop && chrono::steady_clock::now() < until) {
-        this_thread::sleep_for(chrono::milliseconds(100));
-    }
-}
 
 // Remote desktop tools on this machine (RemoteDesktop.h). Only when the
 // server asks for them: its control replies say want.remoteDesktop: true when
@@ -272,7 +222,7 @@ std::vector<PortLock> g_portLocks;  // held for the process lifetime
 
 // --- child process control (platform layer) -----------------------------------
 // Proc + spawnApp / appExited / pollExit / terminateApp / closeProc.
-// Everything OS-specific lives here.
+// OS-specific process control lives in StartProcess.cpp.
 //
 // With an empty log file the app gets TRUSSC_LOG_FILE="" (no log file). A
 // non-empty mcpToken is set as TRUSSC_MCP_TOKEN (--mcp-token). If the
@@ -577,7 +527,7 @@ int cmdStart(const vector<string>& args) {
         logNotice("anchorbolt") << opt.sinks.size() << " notification sink(s) armed";
     }
     // All fleet-server traffic (heartbeat, images, events, logs) goes through
-    // the sender thread; the loop below never waits on the network.
+    // the sender thread; the supervision loop never waits on the network.
     unique_ptr<PushSender> push;
     optional<CommandChannel> channel;
     // App MCP token. The file is for connecting to the app by hand; it sits
@@ -635,12 +585,6 @@ int cmdStart(const vector<string>& args) {
             _Exit(rc);
         }
         return rc;
-    };
-    // ONE event stream, two audiences: the notification sinks (Slack etc.)
-    // and the fleet dashboard (wall badge + event list) get the same events.
-    auto fireEvent = [&](const string& ev, const string& msg) {
-        if (notifier) notifier->notify(ev, msg);
-        if (push) push->alert(ev, msg);
     };
     if (!opt.serverUrl.empty()) {
         // Log forwarding: app log + supervisor events. Shipped every poll cycle
@@ -742,543 +686,11 @@ int cmdStart(const vector<string>& args) {
 #endif
         rdScanner = make_unique<RdScanner>(datadir::stateBase() / opt.appId / "tmp" / ("rd-scan-" + pid));
     }
-    int restarts = 0;
-    // The stop event, once. Recorded (spooled with fsync) and on its way to
-    // the server BEFORE the app is stopped and the sinks are flushed: an OS
-    // that ends the process part-way through the stop path still finds it.
-    bool stopRecorded = false;
-    auto recordStop = [&]() {
-        if (stopRecorded) return;
-        stopRecorded = true;
-        noteStopAsked();   // a signal records no time of its own
-        if (g_stopReason.load() == kStopUnknown)   // e.g. SIGTERM from a system going down
-            if (StopReason r = systemGoingDown(); r != kStopUnknown) g_stopReason = r;
-        string why = stopReasonText(g_stopReason.load());
-        string text = "anchorbolt stopped (restarts: " + to_string(restarts) +
-                      (why.empty() ? "" : "; " + why) + ")";
-        logNotice("anchorbolt") << text;
-        eventLog(text);
-        fireEvent("stop", text);
-    };
-    int exitCode = 0;
-    auto lastInboxPoll = chrono::steady_clock::time_point{};
-    auto pollInbox = [&]() {
-        if (opt.noDisk) return; // Leave even an existing inbox entirely untouched.
-        auto now = chrono::steady_clock::now();
-        if (now - lastInboxPoll < chrono::seconds(opt.pollSec())) return;
-        lastInboxPoll = now;
-        try {
-            drainMessages(inbox, notifier.get(), push.get(), opt.spoolKeepDays);
-        } catch (const exception& e) {
-            eventLog(string("[send-message] inbox drain failed: ") + e.what());
-        } catch (...) {
-            eventLog("[send-message] inbox drain failed: unknown exception");
-        }
-    };
-    // Keep draining during restart/fork/reboot waits too. The same cadence
-    // gate serves these waits and the app's main poll loop. A given `wake`
-    // is checked each step and ends the wait early: true when it did.
-    auto waitWithInbox = [&](double sec, const function<bool()>& wake = {}) {
-        auto until = chrono::steady_clock::now() + chrono::duration<double>(sec);
-        while (!g_stop && chrono::steady_clock::now() < until) {
-            pollInbox();
-            if (wake && wake()) return true;
-            sleepChecked(min(0.1, chrono::duration<double>(until - chrono::steady_clock::now()).count()));
-        }
-        if (!g_stop) pollInbox();
-        return !g_stop && wake && wake();
-    };
-    while (!g_stop) {
-        pollInbox();
-        // The app's log for this run (a daily file, or none with --no-disk).
-        string logFile = g_store->appLogTarget();
-        // Once per app run (it only changes through updates): the commit the
-        // dashboard shows next to this app.
-        string appGit = gitHash(opt.projectDir);
-        // Claimed at spawn, not at loop exit: the flag is raised BEFORE the
-        // update-restart, and it's the run AFTER that restart being audited.
-        bool audit = g_updateVerify.exchange(false);
-
-        // App MCP token for this launch: --mcp-token makes a new one unless
-        // start was given one; without the flag only a given one is used.
-        // launchToken ("" = leave the environment alone) goes to the child.
-        string launchToken;
-        try {
-            if (opt.mcpToken && inheritedMcpToken.empty()) launchToken = secret::mint();
-        } catch (const osrandom::Unavailable& e) {
-            cerr << "anchorbolt start: cannot read the operating system's random source: "
-                 << e.what() << "; app not launched" << endl;
-            exitCode = 1;
-            break;
-        }
-        setAppMcpToken(launchToken.empty() ? inheritedMcpToken : launchToken);
-        if (opt.mcpToken && !opt.noDisk) {
-            if (fileutil::writeOwnerOnly(mcpTokenFile, appMcpToken() + "\n")) {
-                mcpTokenWritten = true;
-            } else {
-                logWarning("anchorbolt") << "could not write the app MCP token to "
-                                         << mcpTokenFile.string();
-            }
-        }
-
-        Proc proc = spawnApp(opt, logFile, g_store, launchToken);
-        if (!proc.valid()) {
-#ifdef _WIN32
-            // No new processes while Windows shuts down: that is the stop.
-            if (StopReason r = systemGoingDown(); r != kStopUnknown) {
-                logNotice("anchorbolt") << "app not started again: the session is ending";
-                eventLog("app not started again: the session is ending");
-                requestStop(r);
-                break;
-            }
-            // CreateProcess fails synchronously — almost always a bad path.
-            logError("anchorbolt") << "app failed to launch (bad path?); giving up";
-            eventLog("app failed to launch; giving up");
-            fireEvent("down", "app failed to launch; giving up");
-            if (notifier) notifier->flushAndStop();
-            return finish(1);
-#else
-            logError("anchorbolt") << "fork failed; retrying in 5s";
-            eventLog("fork failed; retrying in 5s");
-            waitWithInbox(5);
-            continue;
-#endif
-        }
-        logNotice("anchorbolt") << "app launched (pid " << proc.pid << ")";
-        eventLog("app launched (pid " + to_string(proc.pid) + ")");
-        g_appWinW = g_appWinH = 0;
-        g_appFps = 0;
-        ++g_appLaunch;
-
-        auto bootAt = chrono::steady_clock::now();
-        auto lastOkAt = bootAt;  // last healthy reply (watchdog reference point)
-        bool healthy = false;    // first successful poll seen: arms the hang watchdog
-        bool noHealthNoticed = false;
-        chrono::steady_clock::time_point lastSkipNotice{};   // "health poll skipped", once a minute
-        string mcpState = "closed";  // reset for each child run
-        bool childAlive = true;
-        bool pidWarned = false;  // one-shot port-collision warning
-        chrono::steady_clock::time_point lastThumb{};  // epoch -> push right away
-        bool toolsKnown = false;     // optional conventions, once discovery succeeds
-        int toolsFailures = 0;
-        chrono::steady_clock::time_point toolsNextAt{};
-        bool hasStatus = false;
-        bool hasAlerts = false;
-        bool hasControlTools = false; // app exposes input injection (=> control ok)
-        // Why this run ended. The "restart" event fires at the actual respawn
-        // (not at detection): when an OS shutdown kills the app before us,
-        // g_stop arrives during the pre-respawn pause and no phantom incident
-        // is recorded — a normal power-off leaves only a quiet "stop".
-        string restartReason;
-        bool rebooting = false;       // this run ended for a remote reboot
-        vector<string> imageNames;    // statusImage names from the last status
-        cpuusage::Reading cpuLast;    // CPU counters of the last health reply
-        auto sendHeartbeat = [&](Json hb) {
-            if (!push) return;
-            Json& venue = hb["venue"];
-            MachineMem mm = machineMem();
-            venue["machine"] = {{"memTotalBytes", mm.totalBytes},
-                                {"memAvailBytes", mm.availBytes}};
-            // Capabilities the dashboard uses to show only live controls:
-            // control iff the app exposes input tools, update iff not denied.
-            // screenshots=false: --no-screenshots (the dashboard hides live view
-            // and thumbnails; the refusal itself is enforced on this side).
-            // reboot: not denied and possible on this platform (autostart for
-            // the app is checked when the command arrives).
-            venue["caps"] = {{"control", hasControlTools}, {"update", !opt.denyUpdate},
-                             {"reboot", canReboot},
-                             {"screenshots", !opt.noScreenshots}, {"mcp", mcpState}};
-            if (!appGit.empty()) venue["git"] = appGit;
-            if (rdScanner)
-                if (auto rd = rdScanner->due()) push->remoteDesktop(rdesk::sanitize(*rd));
-            push->heartbeat(std::move(hb));
-        };
-
-        while (!g_stop) {
-            pollInbox();
-            // Process exit?
-            string how;
-            bool giveUp = false;
-            if (pollExit(proc, how, giveUp)) {
-                childAlive = false;
-                if (giveUp) {
-                    logError("anchorbolt") << how << "; giving up";
-                    eventLog(how + "; giving up");
-                    fireEvent("down", how + "; giving up");
-                    if (notifier) notifier->flushAndStop();
-                    closeProc(proc);
-                    return finish(1);
-                }
-                logWarning("anchorbolt") << how;
-                eventLog(how + " (" + machineMemNote() + ")");
-                restartReason = how + " (" + machineMemNote() + ")";
-                break;
-            }
-
-            // An exit goes straight to the exit handling above, unless a remote
-            // reboot or restart is pending: those run as before, so an app that
-            // keeps exiting within the interval cannot hold them off. Observe
-            // only while the child is owned: pollExit reaps it.
-            if (waitWithInbox(opt.pollSec(), [&] { return appExited(proc); }) &&
-                !g_rebootRequested && !g_restartRequested)
-                continue;
-            if (g_stop) break;
-
-            // Day changed? Prune old logs once per day.
-            string today = localStamp("%Y-%m-%d");
-            if (today != pruneDay) {
-                pruneDay = today;
-                pruneOldLogs();
-            }
-
-            if (push) push->shipLogs();
-
-            // Remote reboot: stop the app here; the reboot itself follows
-            // below, once the app is down.
-            if (g_rebootRequested.exchange(false)) {
-                string by;
-                {
-                    lock_guard<mutex> lock(g_rebootMutex);
-                    by = g_rebootBy;
-                }
-                logNotice("anchorbolt") << "remote reboot requested by " << by;
-                eventLog("remote reboot requested by " + by + "; terminating app");
-                terminateApp(proc);
-                childAlive = false;
-                rebooting = true;
-                break;
-            }
-
-            // Remote restart (dashboard button relayed over the command
-            // channel): same path as hang recovery, but by request.
-            if (g_restartRequested.exchange(false)) {
-                logNotice("anchorbolt") << "remote restart requested";
-                eventLog("remote restart requested; terminating app");
-                restartReason = "remote restart requested";
-                terminateApp(proc);
-                childAlive = false;
-                break;
-            }
-
-            // Hang detection via tc_get_health. One connection per poll:
-            // what follows health (tools/list, alerts, status, thumbnail)
-            // reuses it, and it closes when the poll is done; between polls
-            // it would only sit idle on one of the app's workers.
-            AppLink pollLink(opt.port, false);
-            optional<Json> h;
-            const bool skipped = !pollLink.open(healthSlotWait(), [] { return g_stop.load(); });
-            // threads: per-thread CPU times for cpuThreadMaxPercent (TrussC
-            // builds before it ignore the argument). Not on Windows: the app
-            // lists its threads from a system-wide snapshot on its main
-            // thread, tens of milliseconds per poll (40-60 ms measured), so
-            // there only the process total is asked for.
-#ifdef _WIN32
-            const Json healthArgs = Json::object();
-#else
-            const Json healthArgs = {{"threads", true}};
-#endif
-            if (!skipped) h = callTool(pollLink.cli(2), "tc_get_health", healthArgs);
-            appreply::Health health;
-            if (h) {
-                appreply::Problems problems;
-                health = appreply::readHealth(*h, problems);
-                logReplyProblems(problems);
-                // Confirm the reply is from OUR child — on a shared port a
-                // stale or foreign app could answer and mask a dead child.
-                int64_t hpid = health.pid;
-                if (hpid != 0 && hpid != (int64_t)proc.pid) {
-                    if (!pidWarned) {
-                        pidWarned = true;
-                        logError("anchorbolt") << "health answered by pid " << hpid
-                                               << ", expected " << proc.pid << " (port collision?)";
-                        eventLog("health answered by pid " + to_string(hpid) +
-                                         ", expected " + to_string(proc.pid) + " (port collision?)");
-                    }
-                    h.reset();  // our app is unobservable -> counts as a miss
-                }
-            }
-            if (skipped) {
-                // No slot in time: start's own connections were busy (live
-                // captures, input). That says nothing about the app: no miss,
-                // no "not responding", and the watchdog counts from the last
-                // frame a capture brought if that is newer.
-                auto frameAt = chrono::steady_clock::time_point(
-                    chrono::duration_cast<chrono::steady_clock::duration>(chrono::nanoseconds(g_appFrameNs.load())));
-                if (frameAt > lastOkAt) lastOkAt = frameAt;
-                auto now = chrono::steady_clock::now();
-                if (!g_stop && now - lastSkipNotice >= chrono::minutes(1)) {
-                    lastSkipNotice = now;
-                    logNotice("anchorbolt") << "health poll skipped: start's connections to the app are busy";
-                }
-            } else if (h) {
-                lastOkAt = chrono::steady_clock::now();
-                // CPU % against the previous reply; the raw thread list stays here.
-                Json venue = Json::object();
-                cpuusage::apply(*h, venue, cpuLast, (int64_t)proc.pid,
-                                chrono::duration<double>(lastOkAt.time_since_epoch()).count());
-                g_appWinW = (int)std::clamp(jsafe::num(*h, "width", 0), 0.0, 100000.0);
-                g_appWinH = (int)std::clamp(jsafe::num(*h, "height", 0), 0.0, 100000.0);
-                g_appFps = (int)lround(std::clamp(jsafe::num(*h, "fps", 0), 0.0, 1000.0));
-                if (notifier) notifier->healthyTick();
-                if (!healthy) {
-                    healthy = true;
-                    ++g_appUp;
-                    logNotice("anchorbolt") << "app healthy (fps "
-                                       << (float)jsafe::num(*h, "fps", 0) << ", "
-                                       << g_appWinW.load() << "x" << g_appWinH.load() << ")";
-                    eventLog("app healthy");
-                    if (restarts > 0) {
-                        fireEvent("up", "app healthy again (pid " +
-                                        to_string(proc.pid) + ", restart #" +
-                                        to_string(restarts) + ")");
-                    }
-                    if (audit) {
-                        audit = false;
-                        string vmsg = "update verified: app healthy on the new binary" +
-                                      (appGit.empty() ? "" : " (" + appGit + ")");
-                        eventLog("[update] " + vmsg);
-                        fireEvent("update", vmsg);
-                    }
-                }
-                // Discover optional conventions; retry failures with back-off.
-                // Once known, there is no more discovery load during this run.
-                auto toolsNow = chrono::steady_clock::now();
-                if ((push || notifier) && !toolsKnown && toolsNow >= toolsNextAt) {
-                    optional<appreply::ToolSet> tools;
-                    appreply::Problems problems;
-                    if (auto r = callRpc(pollLink.cli(2), "tools/list"))
-                        tools = appreply::readToolsList(*r, problems);
-                    logReplyProblems(problems);
-                    if (tools) {
-                        toolsKnown = true;
-                        hasStatus = tools->status;
-                        hasAlerts = tools->alerts;
-                        hasControlTools = tools->control;
-                        auto& at = appTools();
-                        {
-                            lock_guard<mutex> lock(at.mtx);
-                            at.syncLaunch();
-                            at.tools = *tools;
-                            if (!tools->listWindows) at.listWindows = 0;
-                            else if (at.listWindows < 0) at.listWindows = 1;
-                        }
-                        if (toolsFailures)
-                            logNotice("anchorbolt") << "tools/list answered after " << toolsFailures + 1 << " attempts";
-                    } else {
-                        ++toolsFailures;
-                        toolsNextAt = toolsNow + chrono::seconds(appreply::toolsListRetrySec(toolsFailures));
-                        if (toolsFailures == 1)
-                            logWarning("anchorbolt") << "tools/list did not answer; status, alerts and remote control stay off until it does (retrying with back-off)";
-                    }
-                }
-                // New TrussC reports its grant directly; older apps expose tools.
-                mcpState = health.toolLevel.empty() ? (hasControlTools ? "Control" : "ReadOnly") : health.toolLevel;
-                // App-raised operator alerts (mcp::alert) -> sinks. Drain on
-                // the health cadence; the tool clears what it returns.
-                if ((notifier || push) && hasAlerts) {
-                    if (auto a = callTool(pollLink.cli(2), "tc_get_alerts")) {
-                        appreply::Problems problems;
-                        for (const auto& text : appreply::readAlerts(*a, problems)) fireEvent("alert", text);
-                        logReplyProblems(problems);
-                    }
-                }
-                if (push) {
-                    // The reply goes under app only when it is a JSON object
-                    // (readHealth logged the problem otherwise).
-                    Json hb = {{"venue", std::move(venue)}};
-                    if (h->is_object()) hb["app"] = *h;
-                    if (hasStatus) {
-                        if (auto s = callTool(pollLink.cli(2), "tc_get_status")) {
-                            appreply::Problems problems;
-                            auto status = appreply::readStatus(*s, problems);
-                            logReplyProblems(problems);
-                            imageNames = std::move(status.images);
-                            if (status.hasContent) hb["venue"]["custom"] = *s;
-                        }
-                    }
-                    sendHeartbeat(hb);
-
-                    auto now = chrono::steady_clock::now();
-                    if (!opt.noScreenshots && opt.thumbIntervalSec > 0 &&
-                        now - lastThumb >= chrono::seconds(opt.thumbIntervalSec)) {
-                        lastThumb = now;
-                        if (auto t = callTool(pollLink.cli(2), "tc_get_screenshot",
-                                              {{"format", "jpg"},
-                                               {"width", opt.thumbWidth},
-                                               {"quality", opt.thumbQuality}})) {
-                            if (t->contains("data") && (*t)["data"].is_string()) {
-                                auto jpg = b64decode((*t)["data"].get<string>());
-                                if (!jpg.empty()) push->thumbnail(jpg);
-                            }
-                        }
-                        for (const auto& n : imageNames) {
-                            if (auto t = callTool(pollLink.cli(2), "tc_get_status_image", {{"name", n}})) {
-                                if (t->contains("data") && (*t)["data"].is_string()) {
-                                    auto jpg = b64decode((*t)["data"].get<string>());
-                                    if (!jpg.empty()) push->image(n, jpg);
-                                }
-                            }
-                        }
-                    }
-                }
-                pollLink.close();
-            } else {
-                pollLink.close();
-                if (appExited(proc)) continue;
-                auto now = chrono::steady_clock::now();
-                if (healthy && opt.watchdogTimeoutSec > 0) {
-                    int silentSec = (int)chrono::duration_cast<chrono::seconds>(now - lastOkAt).count();
-                    logWarning("anchorbolt") << "health poll miss (silent " << silentSec
-                                             << "s / " << opt.watchdogTimeoutSec << "s)";
-                    if (silentSec >= opt.watchdogTimeoutSec) {
-                        logError("anchorbolt") << "app unresponsive; restarting";
-                        eventLog("app unresponsive for " + to_string(silentSec) +
-                                         "s; terminating (" + machineMemNote() + ")");
-                        restartReason = "app unresponsive for " + to_string(silentSec) +
-                                        "s (" + machineMemNote() + ")";
-                        terminateApp(proc);
-                        childAlive = false;
-                        break;
-                    }
-                }
-                // A heartbeat every cycle no matter what: the server's "venue
-                // connected" is that something arrives, and "app healthy" is
-                // what the heartbeat says. Before the first healthy reply (or
-                // with no health endpoint at all) venue carries the pid, without
-                // app; after an answer, a miss reports it as not responding.
-                if (!healthy) {
-                    sendHeartbeat({{"venue", {{"pid", proc.pid}}}});
-                } else {
-                    int silentSec = (int)chrono::duration_cast<chrono::seconds>(now - lastOkAt).count();
-                    sendHeartbeat({{"venue", {{"pid", proc.pid}, {"responding", false}, {"silentSec", silentSec}}}});
-                }
-            }
-
-            // Recheck exit after polling: a child that died during the grace must
-            // not pass its audition just because a blocking request took us past it.
-            if (!healthy && !noHealthNoticed &&
-                chrono::steady_clock::now() - bootAt >= chrono::seconds(opt.graceSec)) {
-                if (pollExit(proc, how, giveUp)) {
-                    childAlive = false;
-                    if (giveUp) {
-                        logError("anchorbolt") << how << "; giving up";
-                        eventLog(how + "; giving up");
-                        fireEvent("down", how + "; giving up");
-                        if (notifier) notifier->flushAndStop();
-                        closeProc(proc);
-                        return finish(1);
-                    }
-                    logWarning("anchorbolt") << how;
-                    eventLog(how + " (" + machineMemNote() + ")");
-                    restartReason = how;
-                    break;
-                }
-                noHealthNoticed = true;
-                string msg = "no health endpoint: supervising by process exit only";
-                logNotice("anchorbolt") << msg;
-                eventLog(msg);
-                if (audit) {
-                    audit = false;
-                    string vmsg = "update verified: app survived the boot grace without a health endpoint" +
-                                  (appGit.empty() ? "" : " (" + appGit + ")");
-                    eventLog("[update] " + vmsg);
-                    fireEvent("update", vmsg);
-                }
-            }
-        }
-
-        if (g_stop) {
-            recordStop();
-            if (childAlive) terminateApp(proc);
-            closeProc(proc);
-            waitOutputReaders(1000);   // its last lines, before the final push
-            break;
-        }
-        closeProc(proc);
-
-        // The app ended because the session or the system is going down
-        // (Windows may end it before we hear of the session end; a Linux
-        // session takes its display away): that is the stop, not an
-        // incident. No restart event, no respawn, no update rollback.
-        if (StopReason r = rebooting ? kStopUnknown : systemGoingDown(); r != kStopUnknown) {
-            string msg = "app ended (" + restartReason + "), " + stopReasonText(r) + ": stopping";
-            logNotice("anchorbolt") << msg;
-            eventLog(msg);
-            requestStop(r);
-            recordStop();
-            waitOutputReaders(1000);
-            break;
-        }
-
-        if (rebooting) {
-            // The app is down. Records to disk and the event out (briefly),
-            // then the reboot command; the command is answered from here.
-            string cmdId;
-            string by;
-            {
-                lock_guard<mutex> lock(g_rebootMutex);
-                cmdId = g_rebootCmdId;
-                by = g_rebootBy;
-            }
-            fireEvent("stop", "reboot requested by " + by + ": app stopped, rebooting the machine");
-            if (push) push->deliverNow(kRebootDeliverSec);
-            string fail = runReboot();
-            if (fail.empty()) {
-                logNotice("anchorbolt") << "reboot command accepted; waiting for the system to stop us";
-                eventLog("reboot command accepted; waiting for the system to stop us");
-                if (channel) channel->reply(cmdId, true, "reboot initiated: the app is stopped and the machine is going down");
-                // The system stops us (SIGTERM). If it never does, the reboot
-                // did not happen: bring the app back.
-                waitWithInbox(kRebootWaitSec);
-                if (g_stop) break;
-                fail = "the machine did not go down within " + to_string(kRebootWaitSec) + " s";
-            } else if (channel) {
-                channel->reply(cmdId, false, "reboot failed: " + fail + "; restarting the app");
-            }
-            logError("anchorbolt") << "reboot failed: " << fail << "; restarting the app";
-            eventLog("reboot failed: " + fail + "; restarting the app");
-            fireEvent("alert", "reboot failed: " + fail);
-            restartReason = "reboot failed";
-            g_rebootPending = false;
-        }
-
-        // An update passes on health or surviving the boot grace. An audition
-        // still pending when the run ends restores the previous binary.
-        if (audit) {
-            if (!healthy) {
-                fs::path prev = opt.runPath + ".prev";
-                error_code ec;
-                if (fs::exists(prev, ec)) {
-                    fs::copy_file(prev, opt.runPath, fs::copy_options::overwrite_existing, ec);
-                    string rmsg = ec
-                        ? "rollback FAILED: " + ec.message()
-                        : "rolling back: the new binary exited before passing the boot grace; previous binary restored";
-                    eventLog("[update] " + rmsg);
-                    fireEvent("update", rmsg);
-                } else {
-                    eventLog("[update] rollback impossible: no previous binary kept");
-                    fireEvent("update", "rollback impossible: no previous binary kept");
-                }
-            }
-        }
-
-        ++restarts;
-        logNotice("anchorbolt") << "restarting app (#" << restarts << ") in 2s";
-        eventLog("restarting app (#" + to_string(restarts) + ")");
-        waitWithInbox(2);
-        if (!g_stop)
-            if (StopReason r = systemGoingDown(); r != kStopUnknown) requestStop(r);
-        // Fire only if we are actually going to respawn — if g_stop arrived
-        // during the pause (OS shutdown killed the app first), this was never
-        // an incident and only the "stop" event goes out.
-        if (!g_stop) {
-            fireEvent("restart", restartReason.empty()
-                ? "restarting (#" + to_string(restarts) + ")"
-                : restartReason + " - restarting (#" + to_string(restarts) + ")");
-        }
-    }
-
-    recordStop();
+    SuperviseInputs superviseInputs{opt, inbox, inheritedMcpToken, mcpTokenFile,
+        mcpTokenWritten, notifier.get(), push.get(), channel ? &*channel : nullptr,
+        rdScanner.get(), canReboot, pruneDay};
+    SuperviseResult result = superviseApp(superviseInputs);
+    if (result.gaveUp) return finish(1);
     if (channel) channel->stop();   // its last results go out while the records drain
     if (notifier) {
         notifier->flushAndStop();
@@ -1287,5 +699,5 @@ int cmdStart(const vector<string>& args) {
     // Final flush so the shutdown events reach the server too (bounded: an
     // unreachable server must not hold up exit), then persist the cursor
     // unconditionally — the lazy 60s cadence doesn't apply to exit.
-    return finish(exitCode);
+    return finish(result.exitCode);
 }

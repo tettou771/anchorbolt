@@ -259,7 +259,7 @@ bool depthRoundTrip(int depth, const string& shape) {
 
     uint64_t drops = depthDrops();
     Json parsed = parse(text);
-    Json copy = parsed;                         // health/status copies in Start.cpp
+    Json copy = parsed;                         // health/status copies in StartSupervise.cpp
     string dumped = copy.dump(-1, ' ', false, Json::error_handler_t::replace);
     bool kept = depth <= kMaxDepth;
     if (dumped != (kept ? text : R"({"ok":true})") ||

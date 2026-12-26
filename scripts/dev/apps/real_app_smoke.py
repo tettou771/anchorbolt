@@ -36,7 +36,8 @@ import zlib
 WATCHDOG = 6
 # venue/src/Start.cpp StartOptions::pollSec(): clamp(timeout / 3, 1, 5).
 HEALTH_INTERVAL = max(1, min(5, WATCHDOG // 3))
-# Restart deadlines from the venue's constants (venue/src/Start.cpp): the
+# Restart deadlines from the venue's constants (venue/src/StartSupervise.cpp,
+# AppMcp.h and StartProcess.cpp): the
 # health call's read timeout (pollLink.cli(2)) and connect timeout
 # (AppLink::open, 2 s), terminateApp's grace before a forced kill (SIGTERM or
 # WM_CLOSE, 5 s) and the pause before a respawn ("restarting app in 2s").

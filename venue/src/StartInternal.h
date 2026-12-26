@@ -225,6 +225,7 @@ extern mode_t g_inheritedUmask;
 
 // Start.cpp: functions the other files call back into.
 void requestStop(StopReason why);
+void noteStopAsked();
 
 // StartUtil.cpp
 const array<signed char, 256>& b64Table();
