@@ -2,7 +2,7 @@
 
 [English](PROTOCOL.md) ・ [← Architecture](ARCHITECTURE.ja.md)
 
-> **これは protocol `"0.15"` です。** venue（`anchorbolt start`）と fleet
+> **これは protocol `"0.16"` です。** venue（`anchorbolt start`）と fleet
 > server（`anchorbolt-server serve`）は、話せる protocol の番号の範囲を互いに
 > 知らせ、両方が話せる番号で話します。AnchorBolt の version は違ってもかまいません。
 > そういう番号が無ければ、server は venue を `version_mismatch` で断ります。番号が `0.x`
@@ -58,7 +58,7 @@ venue はこれらの path の 404 を、そのままその意味に読みます
 
 ## protocol の番号
 
-protocol の番号は、`"0.15"` のような文字列 `"<major>.<minor>"` です：10進の数字
+protocol の番号は、`"0.16"` のような文字列 `"<major>.<minor>"` です：10進の数字
 （それぞれ5桁まで）と点が1つ。符号、空白、先頭の余分な 0 は付けません。major と
 minor は整数として比べるので、`"0.10"` は `"0.9"` より新しい番号です。
 
@@ -101,8 +101,9 @@ minor は整数として比べるので、`"0.10"` は `"0.9"` より新しい�
 |---|---|---|---|
 | `0`（整数） | 0.12.0 | `/api/v/` の endpoint。server は自分と同じ AnchorBolt の version の venue だけを受け取る | `0` |
 | `"0.15"` | 0.15.0 | `proto` が文字列に。どの request と返事にも `protoMin` と `protoMax`。AnchorBolt の version が同じでなくてもよい | `"0.15"` |
+| `"0.16"` | 0.16.0 | venue が断る command を heartbeat が言う：header の `refuses`、body の `caps.call` と `caps.restart` | `"0.16"` |
 
-整数の `0` を言う相手と `"0.15"` 以降を言う相手は、どちら向きにも繋がりません：
+この表の違う番号を話す venue と server は、どちら向きにも繋がりません：
 server は `version_mismatch` を返し、venue は古い側が upgrade されるまで data を
 持ち続けます。
 
@@ -111,7 +112,7 @@ server は `version_mismatch` を返し、venue は古い側が upgrade され�
 - **JSON の入れ子。** 外部からの JSON は64段まで（control body と JSON record body は528段）。それより深い入力は不正な JSON（`400 bad_request`）として扱います。
 - **protocol と version。** どの request も `proto`、`protoMin`、`protoMax`
   （[protocol の番号](#protocol-の番号)）と `version`（venue の AnchorBolt の
-  version、例 `"0.15.0"`）を持ちます：JSON の body なら一番上の階層、枠の body
+  version、例 `"0.16.0"`）を持ちます：JSON の body なら一番上の階層、枠の body
   なら1つ目の item の header。server は `proto` が自分の範囲の中にある時だけ受け取り
   ます。pair は code を見る前に確かめるので、server が受け取らない venue が code を
   使い切る事はありません。
@@ -184,7 +185,7 @@ venue の endpoint の error の返事は、どれもこの形です：
 
 ```json
 {"ok": false, "error": "version_mismatch",
- "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`, AnchorBolt 0.17.0) speaks protocol 0.16, this fleet server (`anchorbolt-server serve`, AnchorBolt 0.15.0) speaks protocol 0.15. Upgrade AnchorBolt on the fleet server.",
+ "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`, AnchorBolt 0.16.0) speaks protocol 0.16, this fleet server (`anchorbolt-server serve`, AnchorBolt 0.15.0) speaks protocol 0.15. Upgrade AnchorBolt on the fleet server.",
  "proto": "0.15", "protoMin": "0.15", "protoMax": "0.15", "version": "0.15.0"}
 ```
 
@@ -312,8 +313,8 @@ request：`Authorization: Bearer <agent token>`、JSON：
 | `proto`、`protoMin`、`protoMax` | string | yes | [protocol の番号](#protocol-の番号) を参照 |
 | `version` | string | no | venue の version |
 
-返事 `200`：`{"ok": true, "proto": "0.15", "protoMin": "0.15",
-"protoMax": "0.15", "app": "<id>"}`。
+返事 `200`：`{"ok": true, "proto": "0.16", "protoMin": "0.16",
+"protoMax": "0.16", "app": "<id>"}`。
 
 error：`version_mismatch`（token より先に確かめる）、`unauthorized`（知らない
 token か取り消された token）、`bad_request`、`too_large`、
@@ -619,7 +620,7 @@ post です（frame は送り直さず、次の frame が続く）。
 event log に1回だけこう書きます：
 
 ```
-[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.15.0, protocol 0.15). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
+[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.16.0, protocol 0.16). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
 ```
 
 （不一致なら status の後ろは server の `message`。返事が整数の `0` を言う、範囲を

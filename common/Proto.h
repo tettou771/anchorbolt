@@ -30,8 +30,8 @@
 
 namespace proto {
 
-inline constexpr const char* kProtoMin = "0.15";
-inline constexpr const char* kProtoMax = "0.15";
+inline constexpr const char* kProtoMin = "0.16";
+inline constexpr const char* kProtoMax = "0.16";
 
 struct Number {
     int major = 0, minor = 0;

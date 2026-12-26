@@ -2,7 +2,7 @@
 
 [日本語](PROTOCOL.ja.md) ・ [← Architecture](ARCHITECTURE.md)
 
-> **This is protocol `"0.15"`.** A venue (`anchorbolt start`) and a fleet
+> **This is protocol `"0.16"`.** A venue (`anchorbolt start`) and a fleet
 > server (`anchorbolt-server serve`) say which protocol numbers they speak and
 > talk in one that both speak; their AnchorBolt versions may differ. Without
 > one the server refuses the venue with `version_mismatch`.
@@ -59,7 +59,7 @@ answers 404 too; the venue reads a 404 on any of these paths as exactly that
 
 ## Protocol numbers
 
-A protocol number is a string `"<major>.<minor>"`, such as `"0.15"`: decimal
+A protocol number is a string `"<major>.<minor>"`, such as `"0.16"`: decimal
 digits (at most 5 in each part), one dot, no sign, no space, no leading zero.
 Major and minor are compared as integers, so `"0.10"` is newer than `"0.9"`.
 
@@ -105,17 +105,18 @@ Every request and every reply, errors included, carries three of them:
 |---|---|---|---|
 | `0` (the integer) | 0.12.0 | the `/api/v/` endpoints; taken only from a venue of the server's own AnchorBolt version | `0` |
 | `"0.15"` | 0.15.0 | `proto` is a string; `protoMin` and `protoMax` in every request and reply; the AnchorBolt version no longer has to match | `"0.15"` |
+| `"0.16"` | 0.16.0 | a heartbeat says which commands its venue refuses: `refuses` in the header, `caps.call` and `caps.restart` in the body | `"0.16"` |
 
-A peer that says the integer `0` does not connect to one that says `"0.15"` or
-newer, in either direction: the server answers `version_mismatch`, and the
-venue keeps its data until the older side is upgraded.
+A venue and a server that speak different numbers of this table do not connect,
+in either direction: the server answers `version_mismatch`, and the venue keeps
+its data until the older side is upgraded.
 
 ## Common to every request
 
 - **JSON nesting.** JSON from outside is limited to 64 levels (control bodies and JSON record bodies: 528); deeper input is malformed (`400 bad_request`).
 - **Protocol and version.** Every request carries `proto`, `protoMin`,
   `protoMax` (see [Protocol numbers](#protocol-numbers)) and `version` (the
-  venue's AnchorBolt version, e.g. `"0.15.0"`): JSON bodies at the top level,
+  venue's AnchorBolt version, e.g. `"0.16.0"`): JSON bodies at the top level,
   framed bodies in the first item's header. The server takes a request only
   when its `proto` is inside the server's range. Pair is checked before the code is
   looked at, so a code is not used up by a venue the server does not take.
@@ -192,7 +193,7 @@ Every error reply on a venue endpoint has this shape:
 
 ```json
 {"ok": false, "error": "version_mismatch",
- "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`, AnchorBolt 0.17.0) speaks protocol 0.16, this fleet server (`anchorbolt-server serve`, AnchorBolt 0.15.0) speaks protocol 0.15. Upgrade AnchorBolt on the fleet server.",
+ "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`, AnchorBolt 0.16.0) speaks protocol 0.16, this fleet server (`anchorbolt-server serve`, AnchorBolt 0.15.0) speaks protocol 0.15. Upgrade AnchorBolt on the fleet server.",
  "proto": "0.15", "protoMin": "0.15", "protoMax": "0.15", "version": "0.15.0"}
 ```
 
@@ -329,8 +330,8 @@ Request: `Authorization: Bearer <agent token>`, JSON:
 | `proto`, `protoMin`, `protoMax` | string | yes | see [Protocol numbers](#protocol-numbers) |
 | `version` | string | no | the venue's version |
 
-Reply `200`: `{"ok": true, "proto": "0.15", "protoMin": "0.15",
-"protoMax": "0.15", "app": "<id>"}`.
+Reply `200`: `{"ok": true, "proto": "0.16", "protoMin": "0.16",
+"protoMax": "0.16", "app": "<id>"}`.
 
 Errors: `version_mismatch` (checked before the token), `unauthorized` (an
 unknown or revoked token), `bad_request`, `too_large`,
@@ -649,7 +650,7 @@ follows).
 says it once, in its log and its event log:
 
 ```
-[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.15.0, protocol 0.15). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
+[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.16.0, protocol 0.16). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
 ```
 
 (for a mismatch the text after the status is the server's `message`; for a
