@@ -260,7 +260,7 @@ live の bar の **Speed / Balanced / Detail** で、回線が遅い時に何を
 > | `--deny-reboot` | `"denyReboot": true` | Reboot machine |
 > | `--monitor-only` | `"monitorOnly": true` | 上の4つ全部 |
 >
-> autostart で起動した venue は、これらの設定と `--no-screenshots` を、`autostart on -p` に渡したフォルダ（バイナリを渡したなら、それがあるフォルダ）の `anchorbolt.json` からだけ読むので、そこに書いてください。autostart がオンで、今効いている設定がそこに無い間は、`start` が警告をログに出し、リモートのリブートを断ります。
+> autostart で起動した venue は、これらの設定と `--no-screenshots` を、`autostart on -p` に渡したフォルダ（バイナリを渡したなら、それがあるフォルダ）の `anchorbolt.json` からだけ読むので、そこに書いてください。autostart がオンで、今効いている設定がそこに無い間は、`start` が警告をログに出し、リモートのリブートを断ります。同じマシンで動いているほかのアプリについても、リブートの前に同じように調べます。分かるのは `anchorbolt autostart on` が書いたエントリだけで、自分で作ったシステムのユニットや cron は見えません。前回より断る物が減った `start` は、それをログとダッシュボードのイベント一覧で1回知らせます。
 >
 > ヘルス、ログ、グラフ、サムネイル、ライブの画像はそのまま動きます（画像は `--no-screenshots`、ステップ2）。ダッシュボードは venue が断る操作のボタンを出しません。`start` は、何を断るかと、それを決めているオプションやキーをログに書きます。
 >

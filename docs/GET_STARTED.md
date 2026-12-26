@@ -444,7 +444,11 @@ Monitoring alone needs only the HTTP route.
 > A venue started by autostart takes these settings, and `--no-screenshots`, only
 > from `anchorbolt.json` in the folder given to `autostart on -p` (for a binary: the
 > folder it is in), so write them there. While autostart is on and a setting in
-> effect is missing there, `start` logs a warning and refuses a remote reboot.
+> effect is missing there, `start` logs a warning and refuses a remote reboot; so it
+> does for another app running on the same machine. Only entries written by
+> `anchorbolt autostart on` are understood; a system unit or cron job of your own is
+> not seen. A `start` that refuses less than the one before says so once, in its log
+> and in the dashboard's event list.
 >
 > Health, logs, graphs, thumbnails and the live picture keep working (images are
 > `--no-screenshots`, step 2). The dashboard shows no button for what the venue
