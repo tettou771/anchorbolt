@@ -375,7 +375,7 @@ Request: framed, `Content-Type: application/vnd.anchorbolt.frames`.
 | `origin` | string | — | no | optional event source: `cli` for `send-message`, absent for other venue events |
 | `responding` | bool | — | `heartbeat` | the app answers its health check (missing = true) |
 | `screenshots` | bool | — | `heartbeat` | images may leave this venue; false under `--no-screenshots` (missing = true) |
-| `refuses` | string[] | — | no (`heartbeat`) | the command groups this venue refuses by its start options (`reboot` also while a reboot would start the app without one of them): `restart`, `update` (update and rollback), `call`, `reboot`; missing = none, unknown names are ignored |
+| `refuses` | string[] | — | no (`heartbeat`) | the command groups this venue refuses by its start options (`reboot` also while a reboot would start the app without one of them or without `--no-screenshots`): `restart`, `update` (update and rollback), `call`, `reboot`; missing = none, unknown names are ignored |
 
 The optional `origin` header does not change the event body.
 

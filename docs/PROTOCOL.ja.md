@@ -355,7 +355,7 @@ request：枠、`Content-Type: application/vnd.anchorbolt.frames`。
 | `origin` | string | — | no | event の出所（任意）：`send-message` は `cli`、他の venue の event では省略 |
 | `responding` | bool | — | `heartbeat` | app が health の確認に答えている（無ければ true） |
 | `screenshots` | bool | — | `heartbeat` | 画像をこの venue から出してよい。`--no-screenshots` なら false（無ければ true） |
-| `refuses` | string[] | — | no（`heartbeat`） | この venue が起動の option によって断る command のグループ（`reboot` は、reboot するとその option のどれかが無くなる間も）：`restart`、`update`（update と rollback）、`call`、`reboot`。無ければ断る物は無い。知らない名前は無視 |
+| `refuses` | string[] | — | no（`heartbeat`） | この venue が起動の option によって断る command のグループ（`reboot` は、reboot するとその option か `--no-screenshots` が無くなる間も）：`restart`、`update`（update と rollback）、`call`、`reboot`。無ければ断る物は無い。知らない名前は無視 |
 
 任意の header 項目 `origin` を足しても、event の body は変わりません。
 

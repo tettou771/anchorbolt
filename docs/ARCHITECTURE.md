@@ -792,7 +792,7 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   entry for the app exists and that file lacks a refusal that is in effect (or
   `noScreenshots`), `start` logs a warning with the key and the file. It then also
   refuses a remote `reboot`, with the same key and file in the answer, until the
-  key is there (for `noScreenshots` it only warns); a file `start` could not load
+  key is there; a file `start` could not load
   counts as lacking them, and the texts say what is wrong with it. While `start`
   runs with a fleet server the file is read again every 10 s or so, and right
   before a reboot. Each `start` checks its own app only: with several apps on a
@@ -883,7 +883,8 @@ fleet MCP tool `reboot_machine` (operators, through the approval queue) send
 `reboot` to the venue. The venue refuses, with the reason in the reply, when:
 
 - it was started with `--deny-reboot` (config `denyReboot`) or `--monitor-only`;
-- the autostart entry would start the app without one of the refusals in effect
+- the autostart entry would start the app without one of the refusals in effect,
+  `--no-screenshots` included
   ([Which commands a venue refuses](#the-command-channel-http));
 - the platform has no reboot it can run (macOS: rebooting needs administrator
   rights);

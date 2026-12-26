@@ -160,10 +160,8 @@ string autostartRebootRefusal(const vector<AutostartMissing>& missing, string* r
     string text;
     if (reason) reason->clear();
     for (const auto& entry : missing) {
-        vector<MissingOption> options;
-        for (const auto& option : entry.options)
-            if (option.key != "noScreenshots") options.push_back(option);
-        if (options.empty()) continue;   // images only: a warning, no refusal
+        const auto& options = entry.options;
+        if (options.empty()) continue;
         string why, fix;
         if (!entry.invalidReason.empty()) {
             why = "after a reboot autostart could not start this app: " + entry.config.string() +
@@ -366,7 +364,16 @@ int cmdDenySelftest(const vector<string>&) {
         expect("entry monitor covers call", missingRefusalOptions(call, {{"monitorOnly", true}}).empty());
         expect("all groups cover monitor", missingRefusalOptions(monitor, {{"denyCall", true}, {"denyRestart", true},
                {"denyUpdate", true}, {"denyReboot", true}}).empty());
-        expect("no screenshots permits reboot", autostartRebootRefusal({{{}, config, missingRefusalOptions(images, Json())}}).empty());
+        expect("no screenshots refuses reboot", autostartRebootRefusal({{{}, config, missingRefusalOptions(images, Json())}}) ==
+               "a reboot would start this app without --no-screenshots; write \"noScreenshots\": true in " +
+               config.string() + " to allow reboots");
+        expect("persisted no screenshots permits reboot",
+               missingRefusalOptions(images, Json{{"noScreenshots", true}}).empty());
+        StartOptions both;
+        parseArgs({"--deny-call", "--no-screenshots"}, both);
+        expect("refusal and images named together", autostartRebootRefusal({{{}, config, missingRefusalOptions(both, Json())}}) ==
+               "a reboot would start this app without --deny-call, --no-screenshots; write \"denyCall\": true, "
+               "\"noScreenshots\": true in " + config.string() + " to allow reboots");
         for (const Json& broken : {Json(), Json::array(), Json{{"denyCall", true}, {"noScreenshots", "yes"}}})
             expect("broken entry covers nothing", items(missingRefusalOptions(call, broken)) ==
                    Json::array({Json::array({"--deny-call", "denyCall"})}));
@@ -470,7 +477,9 @@ int cmdDenySelftest(const vector<string>&) {
         write(entryConfig, "{\"noScreenshots\":true}");
         expect("persisted images have no warning", cachedAutostartMissingOptions(images, true).empty());
         write(entryConfig, "{}");
-        expect("fresh image check permits reboot", autostartRebootRefusal(cachedAutostartMissingOptions(images, true)).empty());
+        expect("fresh image check refuses reboot", !autostartRebootRefusal(cachedAutostartMissingOptions(images, true)).empty());
+        expect("lost image setting in caps and refuses", commandCaps(images, true, true, "Control")["reboot"] == false &&
+               refusedGroups(images) == Json::array({"reboot"}));
         expect("fresh image check records warning", images.refusalCache->warning.find("images would be sent") != string::npos);
 #else
         cout << "SKIP autostart entry parsing (Linux only)" << endl;

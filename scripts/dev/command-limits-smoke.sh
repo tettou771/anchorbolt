@@ -297,6 +297,9 @@ stop_venue
 stop_serve
 
 log "2. default server"
+# These venues run with --no-screenshots: the entry's config has it too, or a
+# reboot would be refused (section 5g).
+printf '%s\n' '{"noScreenshots":true}' > "$T/app/anchorbolt.json"
 start_serve
 r=$(curl -s "$URL/api/me" | jq -c .commands)
 check "/api/me lists every group by default" \
@@ -382,6 +385,7 @@ check "no reboot hook run" [ ! -e "$MARK" ]
 check "app still running" sh -c "kill -0 $(app_pid) 2>/dev/null"
 stop_venue
 stop_serve
+rm -f "$T/app/anchorbolt.json"
 
 log "3. approval retention"
 # Seeded before serve starts, removed or kept by the startup pass. Age counts
@@ -1013,20 +1017,35 @@ PYENTRY
 
     : > "$T/start.log"
     start_venue "$T/reboot-ok" --no-screenshots
-    check "no-screenshots only permits reboot" caps_match '.reboot == true'
+    check "no-screenshots: caps.reboot false" caps_match '.reboot == false'
     check "no-screenshots warns that images would be sent" grep -Fq \
         'starts this app without --no-screenshots: after a reboot images would be sent' "$T/start.log"
+    old=$(app_pid)
     r=$(cmd '{"action":"reboot"}')
-    check "no-screenshots reboot accepted" jq -e '.ok == true' <<<"$r"
+    expected="blocked by supervisor: a reboot would start this app without --no-screenshots; write \"noScreenshots\": true in $ENTRY_CONFIG to allow reboots"
+    check "reboot losing no-screenshots: exact refusal" jq -e --arg text "$expected" \
+        '.ok == false and .error == $text' <<<"$r"
+    check "no-screenshots refusal: no marker, same app pid" eval '[ ! -e "$MARK" ] && [ "$(app_pid)" = "$old" ]'
+    check "no-screenshots: api/apps reports reboot refusal" ab_wait_until 20 reboot_refused
+    check "no-screenshots: reboot_machine refused immediately without approval" quick_refusal reboot_machine '{"app":"smoke"}'
+    printf '%s\n' '{"noScreenshots":true}' > "$ENTRY_CONFIG"
+    r=$(cmd '{"action":"reboot"}')
+    check "no-screenshots persisted: reboot accepted" jq -e '.ok == true' <<<"$r"
     check "no-screenshots reboot marker written" [ -e "$MARK" ]
     check "no-screenshots reboot stops venue" ab_wait_pid "$START_PID" 30
     ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
     rm -f "$MARK"
 
     : > "$T/start.log"
+    : > "$APP_CALLS"
     start_entry_venue
-    check "entry-style launch after no-screenshots reboot sends images" caps_match '.screenshots == true'
+    check "entry-style launch after no-screenshots reboot: caps.screenshots false" caps_match '.screenshots == false'
+    check "entry-style launch: heartbeats go on" heartbeats_continue
+    # The first thumbnail would be taken right after the launch.
     stop_venue
+    check "entry-style launch: the app was asked for health, never for an image" \
+        eval 'grep -q "^tc_get_health$" "$APP_CALLS" && ! grep -q "^tc_get_screenshot$" "$APP_CALLS"'
+    rm -f "$ENTRY_CONFIG"
 
     "$BIN" autostart off -p "$VENUE_APP" >> "$T/autostart.log" 2>&1 || {
         result FAIL "could not remove desktop entry"; exit 1;
