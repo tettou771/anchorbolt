@@ -163,7 +163,7 @@ string autostartRebootRefusal(const vector<AutostartMissing>& missing, string* r
         vector<MissingOption> options;
         for (const auto& option : entry.options)
             if (option.key != "noScreenshots") options.push_back(option);
-        if (options.empty() && entry.invalidReason.empty()) continue;
+        if (options.empty()) continue;   // images only: a warning, no refusal
         string why, fix;
         if (!entry.invalidReason.empty()) {
             why = "after a reboot autostart could not start this app: " + entry.config.string() +

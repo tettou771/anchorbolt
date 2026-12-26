@@ -792,8 +792,11 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   entry for the app exists and that file lacks a refusal that is in effect (or
   `noScreenshots`), `start` logs a warning with the key and the file. It then also
   refuses a remote `reboot`, with the same key and file in the answer, until the
-  key is there (for `noScreenshots` it only warns). The file is read again while
-  `start` runs. A remote restart, update and rollback start the app again under
+  key is there (for `noScreenshots` it only warns); a file `start` could not load
+  counts as lacking them, and the texts say what is wrong with it. While `start`
+  runs with a fleet server the file is read again every 10 s or so, and right
+  before a reboot. Each `start` checks its own app only: with several apps on a
+  machine, a reboot asked for one restarts them all, so give each its keys in its file. A remote restart, update and rollback start the app again under
   the same `start`, whose options stay in effect. A new `start` by hand has the
   options it is given then; its startup line says what it refuses.
   The heartbeat says what is refused, so the dashboard leaves those controls
