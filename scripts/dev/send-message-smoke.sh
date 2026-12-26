@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# send-message smoke test (Linux): missing identities, live note/alert delivery,
+# send-message smoke test (Linux/macOS): missing identities, live note/alert delivery,
 # badges and notifications, cleaned UTF-8 text through JSONL/API/MCP, stdin and
 # byte limits, message throttling and settlement, offline queue timestamps,
 # inbox capacity, supervisor stop events outside the limit, and --no-disk refusal.
 #
 #   scripts/dev/send-message-smoke.sh <path to anchorbolt binary>
 #
-# Needs python3, curl, jq, and server/bin/anchorbolt-server (or ANCHORBOLT_SERVER).
+# Needs python3, curl, jq, and server/bin/anchorbolt-server (or its .app bundle,
+# or ANCHORBOLT_SERVER).
 # Everything lives under TMPDIR. Listeners bind 127.0.0.1; lib/ports.sh honors
 # SMOKE_PORT / SMOKE_MCP_PORT / SMOKE_HOOK_PORT / SMOKE_NODISK_PORT and SMOKE_PORT_MIN/MAX.
 # KEEP=1 preserves the temp directory and logs. Takes about two minutes.
@@ -20,13 +21,14 @@ if [ "$#" -ne 1 ] || [ ! -x "$BIN" ]; then
 fi
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
-        echo 'SKIP: send-message-smoke.sh runs on Linux only (its fake app is a shebang script and it reads the Linux state dir)'
+        echo 'SKIP: send-message-smoke.sh needs Linux/macOS (its fake app is a shebang script)'
         exit 0
         ;;
 esac
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 SDIR=$(cd "$(dirname "$0")" && pwd)
-SBIN=${ANCHORBOLT_SERVER:-$(cd "$SDIR/../.." && pwd)/server/bin/anchorbolt-server}
+source "$SDIR/lib/portable.sh"
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$SDIR/../.." && pwd)/server" anchorbolt-server)}
 if [ ! -x "$SBIN" ]; then
     echo "no $SBIN: build server/ first, or set ANCHORBOLT_SERVER" >&2
     exit 2
@@ -37,7 +39,6 @@ for t in python3 curl jq; do
 done
 
 # shellcheck source=lib/ports.sh
-source "$SDIR/lib/portable.sh"
 source "$SDIR/lib/ports.sh"
 pick_port PORT MCP_PORT HOOK_PORT NODISK_PORT
 
@@ -62,7 +63,7 @@ result() {
 }
 summary() {
     printf '\n--- send-message smoke ---\n'
-    printf '%s\n' "${RESULTS[@]}"
+    printf '%s\n' ${RESULTS[@]+"${RESULTS[@]}"}
     echo "${#RESULTS[@]} checks, $FAILS failed"
     [ "$FAILS" -eq 0 ]
 }
@@ -80,12 +81,15 @@ kill_app() {
     # The app was launched by our supervisor. On a failed/hard stop, check
     # its command line before using its pidfile (never kill a recycled PID).
     app=$(cat "$1" 2>/dev/null) || app=
-    if [[ "$app" =~ ^[0-9]+$ ]] && python3 -I - "$app" "$2" <<'PY'
-import pathlib, sys
+    if [[ "$app" =~ ^[0-9]+$ ]] && python3 -I - "$app" "$2" "$(ab_os)" <<'PY'
+import pathlib, subprocess, sys
 try:
+    if sys.argv[3] == 'macos':
+        line = subprocess.check_output(['ps', '-ww', '-o', 'command=', '-p', sys.argv[1]])
+        sys.exit(0 if sys.argv[2].encode() in line else 1)
     args = pathlib.Path('/proc', sys.argv[1], 'cmdline').read_bytes().split(b'\0')
     sys.exit(0 if sys.argv[2].encode() in args else 1)
-except OSError:
+except (OSError, subprocess.SubprocessError):
     sys.exit(1)
 PY
     then
@@ -110,6 +114,12 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+STATE_DIR=$("$BIN" where | awk '/^anchorbolt state directory:$/ { if (getline > 0 && /^  /) print substr($0, 3); exit }')
+case "$STATE_DIR" in
+    /*) ;;
+    *) echo 'anchorbolt where did not return an absolute state directory' >&2; exit 2 ;;
+esac
 
 # records-smoke's fake app, without screenshots or app-generated alerts.
 cat > "$T/app/smokeapp" <<'PY'
@@ -170,7 +180,8 @@ PY
 # pairTokenFile's path hash; compare the live spool with the durable recpos.
 cat > "$T/probe.py" <<'PY'
 import datetime, glob, json, pathlib, sys, time
-root, mode, *args = sys.argv[1:]
+state, root, mode, *args = sys.argv[1:]
+state = pathlib.Path(state)
 root = pathlib.Path(root)
 def rows():
     out = []
@@ -181,7 +192,7 @@ def rows():
 try:
     if mode == 'identity':
         matches = []
-        for p in (root / 'xdg-state/anchorbolt').rglob('anchorbolt.token.json'):
+        for p in state.rglob('anchorbolt.token.json'):
             j = json.loads(p.read_text())
             if j.get('id') == 'smoke' and j.get('path') == str(root / 'app/smokeapp'):
                 matches.append(p.parent / 'inbox')
@@ -189,7 +200,7 @@ try:
         print(matches[0])
     elif mode == 'nodisk-identity':
         # A local-only start creates the lock directory, but no token file.
-        matches = [p.parent for p in (root / 'xdg-state/anchorbolt').rglob('supervisor.lock')
+        matches = [p.parent for p in state.rglob('supervisor.lock')
                    if p.read_text().strip() == args[0]]
         assert len(matches) == 1
         print(matches[0])
@@ -240,7 +251,7 @@ except (AssertionError, OSError, ValueError, KeyError, TypeError, IndexError) as
     print('probe %s not ready: %s' % (mode, e), file=sys.stderr)
     sys.exit(1)
 PY
-probe() { python3 -I "$T/probe.py" "$T" "$@"; }
+probe() { python3 -I "$T/probe.py" "$STATE_DIR" "$T" "$@"; }
 records_settled() {
     local target
     target=$(probe target) || return 1

@@ -64,9 +64,10 @@ for t in python3 curl jq; do
 done
 DEV=$(cd "$(capture dirname "$0")" && pwd)
 ROOT=$(cd "$DEV/../.." && pwd)
+source "$DEV/lib/portable.sh"
 HELPER=$DEV/apps/real_app_smoke.py
 BIN=${1:-}
-SBIN=${ANCHORBOLT_SERVER:-$ROOT/server/bin/anchorbolt-server}
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$ROOT/server" anchorbolt-server)}
 if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     echo "usage: $0 <path to anchorbolt binary>" >&2; exit 2
 fi
@@ -142,7 +143,7 @@ finish() {
     cleanup
     trap - EXIT
     echo 'summary:'
-    printf '  %s\n' "${RESULTS[@]}"
+    printf '  %s\n' ${RESULTS[@]+"${RESULTS[@]}"}
     python3 -I -c 'import sys,time; print("elapsed: %.1f s" % (time.monotonic()-float(sys.argv[1])))' "$STARTED"
     if [ "$FAILS" -gt 0 ]; then echo "FAILED: $FAILS of ${#RESULTS[@]}"; exit 1; fi
     echo "ok: ${#RESULTS[@]} passed"
