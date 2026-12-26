@@ -260,6 +260,8 @@ live の bar の **Speed / Balanced / Detail** で、回線が遅い時に何を
 > | `--deny-reboot` | `"denyReboot": true` | Reboot machine |
 > | `--monitor-only` | `"monitorOnly": true` | 上の4つ全部 |
 >
+> autostart で起動した venue は、これらの設定と `--no-screenshots` をアプリのフォルダの `anchorbolt.json` からだけ読むので、そこに書いてください。autostart がオンで、上の4つのどれかがコマンドラインにしか無い間は、`start` が起動時にそれを知らせ、リモートのリブートを断ります。
+>
 > ヘルス、ログ、グラフ、サムネイル、ライブの画像はそのまま動きます（画像は `--no-screenshots`、ステップ2）。ダッシュボードは venue が断る操作のボタンを出しません。`start` は、何を断るかと、それを決めているオプションやキーをログに書きます。
 >
 > ツールコンソールの呼び出しとその結果は平文のままサーバーを通り、サーバーのディスクには書かれません（9 章の「ツール呼び出しの行き先」を参照）。

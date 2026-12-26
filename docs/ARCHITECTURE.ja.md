@@ -251,7 +251,18 @@ anchorbolt-data/
   | Reboot machine、`reboot_machine` | `reboot` | `--deny-reboot`（`denyReboot`） |
   | ライブビュー（画像） | `live` | `--no-screenshots`（`noScreenshots`）。ほかの画像もすべて |
 
-  `--monitor-only`（`monitorOnly`）は `--deny-call --deny-restart --deny-update --deny-reboot` をまとめた物です。ヘルス、ログ、イベント、画像は送り続けます。断ったコマンドには `blocked by supervisor: this app was started with --deny-...`（または `--monitor-only`）と答え、スーパーバイザーのログに1行残します（グループごとに10分に1行まで）。アップデート、ロールバック、リブートもアプリを止めたり再起動したりするので、それも避けたいときは `--deny-restart` だけでは足りません。スーパーバイザー自身の再起動（終了、ハング）には影響しません（`--deny-call` 無しで呼ばれたツールがアプリを終了させた場合も同じです）。監視はいつもどおり続きます：`start` 自身がアプリにヘルス、ステータス、画像（ライブビューを含む）を尋ね、サーバーがリンクを求めていればリモートデスクトップのツールを探します。何を断るかはハートビートで伝わります。ダッシュボードはその操作を表示せず（Screenshot ボタンは保存済みの最新のサムネイルをダウンロードします）、フリート MCP ツールの `app_call`、`restart_app`、`reboot_machine` は承認キューに入れずに `refused by the venue` と答え、すでに待っている承認は venue による denied で終わります（ちょうど同じ時に承認された物は venue 自身が断り、それが結果になります）。
+  `--monitor-only`（`monitorOnly`）は `--deny-call --deny-restart --deny-update --deny-reboot` をまとめた物です。ヘルス、ログ、イベント、画像は送り続けます。断ったコマンドには `blocked by supervisor: this app was started with --deny-...`（または `--monitor-only`）と答え、スーパーバイザーのログに1行残します（グループごとに10分に1行まで）。アップデート、ロールバック、リブートもアプリを止めたり再起動したりするので、それも避けたいときは `--deny-restart` だけでは足りません。スーパーバイザー自身の再起動（終了、ハング）には影響しません（`--deny-call` 無しで呼ばれたツールがアプリを終了させた場合も同じです）。監視はいつもどおり続きます。何を断るかはハートビートで伝わります。ダッシュボードはその操作を表示せず（Screenshot ボタンは保存済みの最新のサムネイルをダウンロードします）、フリート MCP ツールの `app_call`、`restart_app`、`reboot_machine` は承認キューに入れずに `refused by the venue` と答え、すでに待っている承認は venue による denied で終わります（ちょうど同じ時に承認された物は venue 自身が断り、それが結果になります）。
+
+  呼び出しを断っている間も（`--monitor-only` でも）、サーバーが求められる物：
+
+  | 求める物 | サーバーが選ぶ事 | 止めるオプション |
+  |---|---|---|
+  | ライブビュー（画像） | 動かすかどうか、mode、幅の上限、crop が追う位置。数値で、venue が範囲に収める | `--no-screenshots` |
+  | アプリのツールの一覧 | 無し | 無し |
+  | リモートデスクトップの報告（見つけたツールと ID） | 送らせるかどうか（`serve --remote-desktop-links`） | `--no-disk`（探さない） |
+  | 前の位置からのログ | 位置。残っているログファイルの範囲 | 無し |
+
+  autostart のエントリは `start -p <path>` だけを実行するので、リブート後の設定は、エントリの作業ディレクトリの `anchorbolt.json` にある物だけです。このアプリのエントリがあり、今効いている断り（または `noScreenshots`）がそのファイルに無ければ、`start` は書くキーとファイルを添えて警告をログに出します。さらに、キーが書かれるまでリモートの `reboot` を断り、答えにも同じキーとファイルを載せます（`noScreenshots` は警告だけ）。ファイルは `start` の実行中も読み直します。リモートの再起動、アップデート、ロールバックは、同じ `start` の下でアプリを起動し直すので、オプションは効いたままです。
 - **リモート再起動の間隔。** venue 側はリモートの `restart` を60秒に1回までしか受け付けません。その間の2回目は、前回が何秒前に要求されたかを添えて断られます。スーパーバイザー自身の再起動（終了、ハング）は数えません。
 
 届くまでの時間は poll 1回ぶんです：何もしていない venue なら最大3秒（＋往復）、忙しいときや見られているときは最大0.5秒。
@@ -281,6 +292,7 @@ anchorbolt-data/
 ダッシュボードの **Reboot machine**（operator、ページ内で確認）とフリート MCP ツール `reboot_machine`（operator、承認キュー経由）は、venue に `reboot` を送ります。venue 側は次の場合、理由を応答に載せて断ります：
 
 - `--deny-reboot`（設定では `denyReboot`）か `--monitor-only` で起動されている。
+- autostart のエントリが、今効いている断りのどれか無しでアプリを起動する形になっている（[venue が断るコマンド](#コマンドチャンネルhttp)）。
 - そのプラットフォームで実行できる再起動がない（macOS：再起動には管理者権限が必要）。
 - そのプラットフォームで autostart が使えない（現時点では Windows）、またはこのユーザーの autostart エントリにこのアプリを起動するものがない——再起動後にアプリを戻すものがないため（`anchorbolt autostart on -p <app>`）。
 - アップデートや別のリブートが実行中。

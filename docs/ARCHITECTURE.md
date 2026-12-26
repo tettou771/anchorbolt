@@ -777,8 +777,24 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   the app too, so `--deny-restart` alone does not keep it running through
   those; the supervisor's own restarts (exit, hang) are never affected, also
   when a tool called without `--deny-call` made the app exit. Monitoring goes on as
-  usual: `start` itself asks the app for its health, status and images (the live
-  view included), and looks for remote desktop tools when the server wants the links.
+  usual. What the server can still ask for while calls are refused, also under
+  `--monitor-only`:
+
+  | request | what the server chooses | option that stops it |
+  |---|---|---|
+  | live view (the picture) | that it runs, the mode, the largest width, and the point the crop follows, as numbers the venue clamps | `--no-screenshots` |
+  | the app's tool list | nothing | none |
+  | the remote desktop report (tools found and their IDs) | that it is sent (`serve --remote-desktop-links`) | `--no-disk` (no scan) |
+  | the log from an earlier position | the position, within the log files kept | none |
+
+  An autostart entry runs `start -p <path>` and nothing else, so after a reboot the
+  settings are those of `anchorbolt.json` in the entry's working directory. When an
+  entry for the app exists and that file lacks a refusal that is in effect (or
+  `noScreenshots`), `start` logs a warning with the key and the file. It then also
+  refuses a remote `reboot`, with the same key and file in the answer, until the
+  key is there (for `noScreenshots` it only warns). The file is read again while
+  `start` runs. A remote restart, update and rollback start the app again under
+  the same `start`, whose options stay in effect.
   The heartbeat says what is refused, so the dashboard leaves those controls
   out (the Screenshot button then downloads the newest stored thumbnail), the
   fleet MCP tools `app_call`, `restart_app` and `reboot_machine` answer
@@ -863,6 +879,8 @@ fleet MCP tool `reboot_machine` (operators, through the approval queue) send
 `reboot` to the venue. The venue refuses, with the reason in the reply, when:
 
 - it was started with `--deny-reboot` (config `denyReboot`) or `--monitor-only`;
+- the autostart entry would start the app without one of the refusals in effect
+  ([Which commands a venue refuses](#the-command-channel-http));
 - the platform has no reboot it can run (macOS: rebooting needs administrator
   rights);
 - autostart is not available on the platform (Windows for now), or no
