@@ -152,8 +152,8 @@ its data until the older side is upgraded.
   chunked bodies and have no such time limit; a body the server cannot read to
   its end is `400 bad_request`.
 - **Connections.** The server keeps a connection open (1 s keep-alive) only
-  for `/api/v/<app>/live`, for control polls in a fast phase and after a held
-  control poll; every other reply says `Connection: close`.
+  for `/api/v/<app>/live` and for control polls in a fast phase; every other
+  reply says `Connection: close`.
 
 The order of the checks on a per-app endpoint: app id (`400 bad_request`),
 token (`401 unauthorized`, or `500 server_error` when the app registry cannot
@@ -552,8 +552,8 @@ result (45 s for reboot).
 Keep-alive: the server keeps the connection while the poll is in a fast
 phase (a `live` object or commands in the reply, `pollMs` < 3000, acks or
 results in the request, a command handed over within 30 s, or live frames
-from this app within the last 2 s) and after a held poll that ended because
-there was something to say or its wait was over; otherwise it answers `Connection: close`.
+from this app within the last 2 s); otherwise, and after every held poll, it
+answers `Connection: close`.
 
 ### Held polls
 

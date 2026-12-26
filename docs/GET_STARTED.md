@@ -875,8 +875,9 @@ hides it.) serve sends `X-Accel-Buffering: no` on its streams, which nginx
 honors; for nginx, say it explicitly anyway and add limits. Requests are the
 other way round: let the proxy buffer request bodies (nginx's default), so a
 request reaches serve only once it has fully arrived, and keep the
-per-address connection limit below the instance's worker pool (80 for
-`--threads 4 --max-held-polls 32`):
+per-address connection limit below the workers ordinary requests have (48 for
+`--threads 4`). A venue's held poll counts as one connection there too, so with
+many venues behind one address raise `--threads` and the limit together:
 
 ```nginx
 limit_conn_zone $binary_remote_addr zone=ab_perip:10m;
@@ -897,7 +898,7 @@ server {
         client_header_timeout 10s;
         client_body_timeout 10s;        # between two reads of a request body
         proxy_read_timeout 1h;          # live streams stay open
-        limit_conn ab_perip 64;         # per client address, below serve's 80 workers (venues behind one NAT share it, a held poll each)
+        limit_conn ab_perip 40;         # per client address, below serve's 48 ordinary workers (venues behind one NAT share it, a held poll each)
     }
 }
 ```

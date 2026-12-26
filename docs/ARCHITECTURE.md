@@ -875,8 +875,8 @@ thumbnails, idle control polls, the dashboard's 3 s refresh) would only hold
 workers without reusing the connection, so serve decides per reply: live
 frames, the dashboard's live poll, `/view` and live-view input, and control
 polls in a fast phase (live frames from that app within the last 2 s, a
-command handed over within 30 s, or the reply asks for fast polls) or after a
-held poll keep their connection; every other reply says
+command handed over within 30 s, or the reply asks for fast polls) keep their
+connection; every other reply, and every reply to a held poll, says
 `Connection: close` (a live stream too: its worker is free once it ends). It
 is the server's reply that decides, so this holds for any venue version.
 
@@ -888,8 +888,8 @@ the venue (up to 20 s), and so does an idle keep-alive connection (up to 1 s).
 An open live stream holds one for as long as it is open; there are at most 32
 (see live view), and the pool's extra 32 keep them from taking the workers
 everything else had. A held control poll holds a worker too: the pool gets one
-more while a connection holds a poll (requests of any other kind never use
-these), up to `--max-held-polls` (default 256, so at most 4 × 8 + 32
+more while a connection holds a poll (it closes with the reply, so requests of
+any other kind never use these), up to `--max-held-polls` (default 256, so at most 4 × 8 + 32
 + 256 = 320 workers; 0 holds none). There is one held poll per app; past the
 limit a poll is answered at once and the venue polls at its interval. A held
 poll looks once a second whether its connection is still there, and `serve`

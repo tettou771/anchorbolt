@@ -145,9 +145,8 @@ server は `version_mismatch` を返し、venue は古い側が upgrade され�
   （`408 bad_request`）。app ごとの endpoint は chunked の body も受け取り、この
   時間の上限はありません。server が最後まで読めなかった body は
   `400 bad_request` です。
-- **接続。** server が接続を残す（keep-alive 1秒）のは `/api/v/<app>/live`、
-  速い段階の control の poll、待たせた control の poll の後だけです。それ以外の
-  返事は `Connection: close`。
+- **接続。** server が接続を残す（keep-alive 1秒）のは `/api/v/<app>/live` と、
+  速い段階の control の poll だけです。それ以外の返事は `Connection: close`。
 
 app ごとの endpoint での確かめる順：app id（`400 bad_request`）、token
 （`401 unauthorized`、app の registry が読めない時は `500 server_error`）、
@@ -525,8 +524,8 @@ venue は自分で止めます。
 
 keep-alive：poll が速い段階（返事に `live` の object か command がある、`pollMs`
 が 3000 未満、request に ack か結果がある、30秒以内に command を渡した、2秒
-以内にこの app から live の frame が来た）の間と、待たせた poll が
-言う事が出たか待ちが尽きて終わった時は接続を残し、それ以外は `Connection: close` で返します。
+以内にこの app から live の frame が来た）の間は接続を残し、それ以外と、待たせた
+poll の後はいつも `Connection: close` で返します。
 
 ### 待たせた poll
 

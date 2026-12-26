@@ -556,7 +556,7 @@ sudo systemd-run --pipe --wait -p DynamicUser=yes -p User=ab-t2 ls /var/lib/priv
 systemctl show -p MemoryMax -p TasksMax anchorbolt-serve@1   # → 134217728, 96
 ```
 
-**127.0.0.1 に bind し、前段にレスポンスをバッファしないリバースプロキシを置く：** 各インスタンスはループバックだけで待ち受け、プロキシが TLS を終端して、テナントのホスト名をそれぞれのポートに振り分けます。このプロキシは**レスポンスをバッファしてはいけません**：ライブビューなどのストリームは長いレスポンスで、バッファするプロキシは serve が送る速さで読み込み、遅いクライアントはそれをゆっくり吸い出します。差分はプロキシのメモリに溜まり続け、尽きたところで——1つのテナントの遅い viewer が、全テナントへの DoS になります。（serve は遅い reader に対してフレームを落としますが、それは reader が見えている場合だけで、バッファするプロキシはそれを隠してしまいます。）serve はストリームに `X-Accel-Buffering: no` を付けていて nginx はこれに従いますが、nginx では念のため明示し、制限も加えてください。リクエストは逆です：リクエストの body はプロキシにバッファさせ（nginx の既定）、リクエストが揃ってから serve に届くようにします。アドレスごとの接続数の上限は、インスタンスのワーカーのプール（`--threads 4 --max-held-polls 32` なら 80）より小さくしてください：
+**127.0.0.1 に bind し、前段にレスポンスをバッファしないリバースプロキシを置く：** 各インスタンスはループバックだけで待ち受け、プロキシが TLS を終端して、テナントのホスト名をそれぞれのポートに振り分けます。このプロキシは**レスポンスをバッファしてはいけません**：ライブビューなどのストリームは長いレスポンスで、バッファするプロキシは serve が送る速さで読み込み、遅いクライアントはそれをゆっくり吸い出します。差分はプロキシのメモリに溜まり続け、尽きたところで——1つのテナントの遅い viewer が、全テナントへの DoS になります。（serve は遅い reader に対してフレームを落としますが、それは reader が見えている場合だけで、バッファするプロキシはそれを隠してしまいます。）serve はストリームに `X-Accel-Buffering: no` を付けていて nginx はこれに従いますが、nginx では念のため明示し、制限も加えてください。リクエストは逆です：リクエストの body はプロキシにバッファさせ（nginx の既定）、リクエストが揃ってから serve に届くようにします。アドレスごとの接続数の上限は、普通のリクエストが使えるワーカーの数（`--threads 4` なら 48）より小さくしてください。待たせている control の poll も venue 1台につき1本に数えられるので、1つのアドレスの先に venue が多いときは `--threads` と上限を一緒に上げてください：
 
 ```nginx
 limit_conn_zone $binary_remote_addr zone=ab_perip:10m;
@@ -577,7 +577,7 @@ server {
         client_header_timeout 10s;
         client_body_timeout 10s;        # between two reads of a request body
         proxy_read_timeout 1h;          # live streams stay open
-        limit_conn ab_perip 64;         # per client address, below serve's 80 workers (venues behind one NAT share it, a held poll each)
+        limit_conn ab_perip 40;         # per client address, below serve's 48 ordinary workers (venues behind one NAT share it, a held poll each)
     }
 }
 ```
