@@ -1,7 +1,9 @@
 #include "HostCheck.h"
+#include "common/Cli.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <iostream>
 
 #ifdef _WIN32
@@ -204,6 +206,58 @@ int cmdSelftest(const vector<string>&) {
     expectNames("name ending in .local", ownNames("Studio-Mac.local.", ""), {"studio-mac.local", "studio-mac"});
     expectNames("no machine name", ownNames("", "http://localhost:8080"), {"localhost"});
     expectNames("IPv6 public URL", ownNames("box", "https://[2001:db8::1]:8443"), {"box", "box.local"});
+
+    {
+        struct TestSwitch {
+            string name, previous;
+            bool hadPrevious;
+            explicit TestSwitch(string n) : name(std::move(n)) {
+                const char* value = getenv(name.c_str());
+                hadPrevious = value != nullptr;
+                if (value) previous = value;
+            }
+            int set(const char* value) {
+#ifdef _WIN32
+                return _putenv_s(name.c_str(), value ? value : "");
+#else
+                return value ? setenv(name.c_str(), value, 1) : unsetenv(name.c_str());
+#endif
+            }
+            ~TestSwitch() { set(hadPrevious ? previous.c_str() : nullptr); }
+        } var("ANCHORBOLT_TEST_ZZ_SELFTEST");
+        auto check = [&](const string& what, bool ok) {
+            ++checks;
+            if (!ok) { ++fails; cerr << "FAIL " << what << endl; }
+        };
+        const char* value = "private-selftest-value-never-log";
+        check("set test switch", var.set(value) == 0);
+        auto switches = cli::testSwitches();
+        check("test switch name is listed", find(switches.begin(), switches.end(), var.name) != switches.end());
+        check("test switch value is absent", cli::testSwitchWarning(switches).find(value) == string::npos);
+        check("test switch names sorted", is_sorted(switches.begin(), switches.end(), [](const string& a, const string& b) {
+#ifdef _WIN32
+            return lower(a) < lower(b);
+#else
+            return a < b;
+#endif
+        }));
+#ifndef _WIN32
+        check("set empty test switch", var.set("") == 0);
+        switches = cli::testSwitches();
+        check("empty test switch is listed", find(switches.begin(), switches.end(), var.name) != switches.end());
+#endif
+        check("unset test switch", var.set(nullptr) == 0);
+        switches = cli::testSwitches();
+        check("unset test switch is absent", find(switches.begin(), switches.end(), var.name) == switches.end());
+        check("no switches has no warning", cli::testSwitchWarning({}).empty());
+        check("test switch warning lists names", cli::testSwitchWarning({"A", "B"}) ==
+              "test switches are set in the environment (not for normal use): A, B");
+        TestSwitch odd("ANCHORBOLT_TEST_ZZ_SELFTEST-" + string(80, 'X'));
+        check("set test switch with long name", odd.set(value) == 0);
+        switches = cli::testSwitches();
+        string sanitized = ("ANCHORBOLT_TEST_ZZ_SELFTEST?" + string(80, 'X')).substr(0, 64);
+        check("test switch name sanitized and bounded", find(switches.begin(), switches.end(), sanitized) != switches.end());
+    }
 
     if (fails) {
         cerr << "host-selftest: " << fails << " of " << checks << " checks failed" << endl;

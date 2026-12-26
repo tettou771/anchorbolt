@@ -1,5 +1,6 @@
 #include "Token.h"
 #include "OAuth.h"
+#include "LogThrottle.h"
 #include "Sha.h"
 #include "common/JsonSafe.h"
 #include "common/FileUtil.h"
@@ -157,6 +158,102 @@ int cmdSelftest(const vector<string>& args) {
     const OidcSession origin{"https://issuer.example", "alice-sub", 123};
     try {
         {
+            auto now = chrono::steady_clock::time_point{};
+            LogThrottle throttle([&] { return now; });
+            check("registry log first failure logs", throttle.record("operators.json") == 1);
+            now += chrono::seconds(59);
+            check("registry log within minute counts", throttle.record("operators.json") == 0 &&
+                  throttle.record("operators.json") == 0);
+            check("registry log other file independent", throttle.record("oauth.json") == 1);
+            now += chrono::seconds(1);
+            check("registry log at minute includes pending count", throttle.record("operators.json") == 3);
+            check("registry log resets pending count", throttle.record("operators.json") == 0);
+            check("registry log count text", LogThrottle::countNote(1).empty() &&
+                  LogThrottle::countNote(3) == " (3 times since the last such line)");
+            LogThrottle bounded([&] { return now; });
+            bool first = true;
+            for (int i = 0; i < 64; ++i) {
+                first = bounded.record(to_string(i)) == 1 && first;
+                now += chrono::milliseconds(1);
+            }
+            check("registry log keeps 64 keys", first && bounded.record("0") == 0);
+            check("registry log drops oldest at bound", bounded.record("64") == 1 &&
+                  bounded.record("63") == 0 && bounded.record("0") == 1);
+        }
+        {
+            TempDir dir(true);
+            bool unknown = false, unreadable = false;
+            dir.write("operators", "[]");
+            check("non-object named operator reports unknown and unreadable",
+                  !operatorNamed(dir.data(), "alice", &unknown, &unreadable) && unknown && unreadable);
+            fs::remove(dir.file("operators"));
+            unknown = false;
+            check("missing named operator reports only unknown",
+                  !operatorNamed(dir.data(), "alice", &unknown, &unreadable) && unknown && !unreadable);
+        }
+        {
+            TempDir dir(true);
+            bool unreadable = false;
+            dir.write("apps", "[]");
+            check("unreadable roster without cache refuses verify", !verify(dir.data(), "app", "tc-test", &unreadable) && unreadable);
+            check("unreadable roster without cache refuses lookup", !resolveAgent(dir.data(), "tc-test", &unreadable) && unreadable);
+            check("unreadable roster without cache reports unknown group", groupOf(dir.data(), "app", &unreadable).empty() && unreadable);
+            fs::remove(dir.file("apps"));
+            check("missing roster has no group or read error", groupOf(dir.data(), "app", &unreadable).empty() && !unreadable);
+        }
+        {
+            TempDir dir(true);
+            string d = dir.data(), tok = mintAgent(d, "app");
+            check("set group for lookup", setGroup(d, "grouped", "east"));
+            bool unreadable = true;
+            check("readable roster has group", groupOf(d, "grouped", &unreadable) == "east" && !unreadable);
+            check("readable roster absent app has no read error", groupOf(d, "other", &unreadable).empty() && !unreadable);
+            check("readable roster accepts verify", !tok.empty() && verify(d, "app", tok, &unreadable) && !unreadable);
+            auto app = resolveAgent(d, tok, &unreadable);
+            check("readable roster accepts lookup", app && *app == "app" && !unreadable);
+            dir.write("apps", "[]");
+            check("unreadable roster accepts cached verify", verify(d, "app", tok, &unreadable) && !unreadable);
+            app = resolveAgent(d, tok, &unreadable);
+            check("unreadable roster accepts cached lookup", app && *app == "app" && !unreadable);
+            check("unreadable roster reports unknown verify", !verify(d, "app", "wrong", &unreadable) && unreadable);
+            check("unreadable roster reports unknown lookup", !resolveAgent(d, "wrong", &unreadable) && unreadable);
+            check("unreadable roster reports unknown app", !verify(d, "other", tok, &unreadable) && unreadable);
+            check("unreadable roster accepts cached group", groupOf(d, "grouped", &unreadable) == "east" && !unreadable);
+            unreadable = true;
+            check("unreadable roster accepts cached ungrouped app", groupOf(d, "app", &unreadable).empty() && !unreadable);
+            check("unreadable roster reports absent group", groupOf(d, "other", &unreadable).empty() && unreadable);
+        }
+        {
+            TempDir dir(true);
+            string d = dir.data(), tok = mintAgent(d, "app");
+            bool unreadable = true;
+            check("readable roster wrong token is not unreadable", !tok.empty() && !verify(d, "app", "wrong", &unreadable) && !unreadable);
+            unreadable = true;
+            check("readable roster wrong lookup is not unreadable", !resolveAgent(d, "wrong", &unreadable) && !unreadable);
+        }
+        for (bool failLock : {false, true}) {
+            TempDir dir(true);
+            string d = dir.data();
+            mintOperator(d, "alice", "admin", {});
+            string session = mintSession(d, "alice");
+            Json sessions = dir.read("sessions");
+            sessions[sha::sha256Hex(session)]["expires"] = 0;
+            dir.write("sessions", sessions.dump());
+            string before = dir.raw("sessions");
+            bool unreadable = false;
+            if (failLock) {
+                fs::remove(dir.path / "sessions.lock");
+                fs::create_directory(dir.path / "sessions.lock");
+                check("legacy session lock failure is a server error", !verifyOperator(d, session, &unreadable) && unreadable);
+                fs::remove(dir.path / "sessions.lock");
+            } else {
+                FailWrite fail(1);
+                check("legacy session save failure is a server error", !verifyOperator(d, session, &unreadable) && unreadable);
+            }
+            check("legacy session kept after update failure", dir.raw("sessions") == before &&
+                  verifyOperator(d, session, &unreadable).has_value() && !unreadable);
+        }
+        {
             TempDir dir;
             RegistryLock::Gate a, b;
             auto path = dir.path / "test.lock";
@@ -197,6 +294,47 @@ int cmdSelftest(const vector<string>& args) {
                 dir.write("operators", good);
                 check("OAuth grant works again with readable operators",
                       oauth::verifyAccess(d, tok, &unreadable).has_value() && !unreadable);
+                fs::remove(dir.file("operators"));
+                unreadable = true;
+                check("OAuth grant with missing operators is not unreadable",
+                      !oauth::verifyAccess(d, tok, &unreadable) && !unreadable);
+                dir.write("operators", good);
+                dir.write("oauth", "[]");
+                check("OAuth grant with unreadable clients reports unreadable",
+                      !oauth::verifyAccess(d, tok, &unreadable) && unreadable);
+                dir.write("oauth", registry.dump());
+                check("OAuth grant works again with readable clients",
+                      oauth::verifyAccess(d, tok, &unreadable).has_value() && !unreadable);
+#ifndef _WIN32
+                atomic<bool> stop{false};
+                atomic<int> errors{0};
+                thread writer([&] {
+                    bool valid = false;
+                    try {
+                        while (!stop) {
+                            fs::path temp = dir.file("operators").string() + ".swap";
+                            { ofstream out(temp); out << (valid ? good : "[]"); }
+                            fs::rename(temp, dir.file("operators"));
+                            valid = !valid;
+                            this_thread::sleep_for(chrono::microseconds(100));
+                        }
+                    } catch (...) { ++errors; }
+                });
+                int accepted = 0, refused = 0;
+                auto until = chrono::steady_clock::now() + chrono::seconds(2);
+                try {
+                    for (int i = 0; i < 4000 && chrono::steady_clock::now() < until; ++i) {
+                        auto op = oauth::verifyAccess(d, tok, &unreadable);
+                        if (op) { ++accepted; if (unreadable) ++errors; }
+                        else { ++refused; if (!unreadable) ++errors; }
+                    }
+                } catch (...) { ++errors; }
+                stop = true;
+                writer.join();
+                dir.write("operators", good);
+                check("OAuth concurrent bad operator reads always report unreadable",
+                      errors == 0 && accepted > 0 && refused > 0);
+#endif
             }
             check("identical OIDC binding keeps id and OAuth grant",
                   bindOperatorOidc(d, "alice", origin.iss, origin.sub, true) == Stored::Ok &&
@@ -691,6 +829,32 @@ int cmdSelftest(const vector<string>& args) {
             check(login ? "16 simultaneous logins store exactly one session" : "16 simultaneous redeems have one winner",
                   !code.empty() && wins == 1 && errors == 0 && dir.read("codes").empty() &&
                   dir.read("sessions").size() == size_t(login ? 1 : 0));
+        }
+        for (bool share : {false, true}) {
+            TempDir dir(true);
+            string d = dir.data(), registry = share ? "shares" : "apps", id = "app";
+            auto revoke = [&](Stored* how) { return share ? revokeShare(d, id, how) : revokeAgent(d, id, how); };
+            Stored how = Stored::Ok;
+            check(registry + " missing revoke is NotFound", !revoke(&how) && how == Stored::NotFound);
+            fs::create_directory(dir.file(registry));
+            check(registry + " unreadable revoke is Failed", !revoke(&how) && how == Stored::Failed &&
+                  lastRegistryProblem().find("cannot be read") != string::npos);
+            fs::remove(dir.file(registry));
+            dir.write(registry, "[]");
+            check(registry + " invalid revoke is Failed", !revoke(&how) && how == Stored::Failed && dir.raw(registry) == "[]");
+            dir.write(registry, "{}");
+            check(registry + " absent revoke is NotFound", !revoke(&how) && how == Stored::NotFound && lastRegistryProblem().empty());
+            string tok = share ? mintShare(d, {}, 600) : mintAgent(d, id);
+            if (share) id = sha::sha256Hex(tok).substr(0, 12);
+            string before = dir.raw(registry);
+            {
+                FailWrite fail(1);
+                check(registry + " unsaved revoke is Failed", !revoke(&how) && how == Stored::Failed &&
+                      lastRegistryProblem().find("cannot be written") != string::npos && dir.raw(registry) == before);
+            }
+            check(registry + " successful revoke is Ok", !tok.empty() && revoke(&how) && how == Stored::Ok &&
+                  lastRegistryProblem().empty() && dir.read(registry).empty());
+            check(registry + " repeated revoke is NotFound", !revoke(&how) && how == Stored::NotFound);
         }
         {
             TempDir dir;

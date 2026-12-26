@@ -1,4 +1,5 @@
 #include "OAuth.h"
+#include "LogThrottle.h"
 #include "HttpAuth.h"
 #include "FileStamp.h"
 #include "RegistryLock.h"
@@ -246,7 +247,9 @@ bool loadRegistry(const string& dataDir, Json& out) {
         return true;
     };
     if (!j.is_object() || !isMap("clients") || !isMap("grants")) {
-        logError("anchorbolt") << "cannot read " << path.string() << " - OAuth tokens are refused";
+        if (auto count = registryLogThrottle().record(path.string()))
+            logError("anchorbolt") << "cannot read " << path.string() << " - OAuth tokens are refused"
+                                  << LogThrottle::countNote(count);
         return false;
     }
     out = std::move(j);
@@ -278,8 +281,9 @@ RegistryLock::Gate g_gate;   // state/oauth.lock
 // one who gave it (operatorId: not a later operator with the same name).
 // *unknown is set when operators.json is missing or cannot be read: the grant is
 // then of no use, but not over either.
-optional<token::Operator> grantOwner(const string& dataDir, const Json& g, bool* unknown = nullptr) {
-    auto op = token::operatorNamed(dataDir, jsafe::str(g, "operator"), unknown);
+optional<token::Operator> grantOwner(const string& dataDir, const Json& g, bool* unknown = nullptr,
+                                     bool* unreadable = nullptr) {
+    auto op = token::operatorNamed(dataDir, jsafe::str(g, "operator"), unknown, unreadable);
     if (!op || op->id.empty() || op->id != jsafe::str(g, "operatorId")) return nullopt;
     return op;
 }
@@ -1504,7 +1508,10 @@ optional<token::Operator> verifyAccess(const string& dataDir, const string& tok,
     if (unreadable) *unreadable = false;
     if (tok.rfind("oa-", 0) != 0) return nullopt;
     auto reg = registryView(dataDir);
-    if (!reg) return nullopt;   // fail closed: every token is refused (401)
+    if (!reg) {
+        if (unreadable) *unreadable = true;
+        return nullopt;
+    }
     string hash = sha::sha256Hex(tok);
     int64_t now = nowSec();
     for (auto& [id, g] : (*reg)["grants"].items()) {
@@ -1515,13 +1522,8 @@ optional<token::Operator> verifyAccess(const string& dataDir, const string& tok,
             return nullopt;
         }
         if (now >= jsafe::i64(tokens[hash], "expires")) return nullopt;
-        bool unknown = false;
-        auto op = grantOwner(dataDir, g, &unknown);
-        if (!op) {
-            // Missing is "no operators"; only a registry that cannot be read is an error.
-            if (unknown && unreadable) token::listOperators(dataDir, unreadable);
-            return nullopt;
-        }
+        auto op = grantOwner(dataDir, g, nullptr, unreadable);
+        if (!op) return nullopt;
         // What the operator may do now, capped at what they allowed here.
         // Admin rank is never handed on.
         int cap = jsafe::str(g, "access") == "operate" ? 2 : 1;

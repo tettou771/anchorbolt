@@ -20,6 +20,11 @@ namespace cli {
 // UTF-8; the previous one comes back at exit. No-op elsewhere.
 void useUtf8Console();
 
+// Sorted ANCHORBOLT_TEST_ environment names, including empty values. Names
+// are limited to 64 ASCII letters, digits or underscores; others become '?'.
+std::vector<std::string> testSwitches();
+std::string testSwitchWarning(const std::vector<std::string>& names);
+
 // True when a subcommand's own args ask for help. Stops at "--": what follows
 // belongs to the supervised app (start).
 bool wantsHelp(const std::vector<std::string>& args);

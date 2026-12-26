@@ -9,6 +9,7 @@
 #include "DashboardFiles.h"
 #include "HostCheck.h"
 #include "HttpAuth.h"
+#include "LogThrottle.h"
 #include "StoreLimits.h"
 #include "MessageLimit.h"
 #include "OAuth.h"
@@ -469,12 +470,13 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // valid token for its app id. Secure by default — an app reaches the fleet
     // only with a token minted here (via `token agent new` or a pairing code);
     // there is no open mode, so knowing the URL alone gets you nothing.
-    auto authOk = [dataDir](const httplib::Request& req, const string& appId) {
+    auto authOk = [dataDir](const httplib::Request& req, const string& appId, bool* unreadable) {
+        *unreadable = false;
         string d = dataDir.string();
         string h = req.get_header_value("Authorization");
         const string prefix = "Bearer ";
         if (h.rfind(prefix, 0) != 0) return false;
-        return token::verify(d, appId, h.substr(prefix.size()));
+        return token::verify(d, appId, h.substr(prefix.size()), unreadable);
     };
 
     // Dashboard authentication: with any operator registered, every read and
@@ -536,14 +538,23 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         }
         return op;
     };
+    auto appInScope = [dataDir](const optional<token::Operator>& op, httplib::Response& res, const string& appId) {
+        bool unreadable = false;
+        if (opSeesApp(op, dataDir.string(), appId, &unreadable)) return true;
+        if (unreadable) {
+            res.status = 500;
+            res.set_content("the app registry cannot be read", "text/plain");
+        }
+        return false;
+    };
     // Per-app visibility: every per-app endpoint 404s an out-of-scope app so
     // its existence never leaks to a narrowly-scoped operator. Open mode and
     // unscoped/admin operators see everything.
-    auto appVisible = [dataDir, currentOp](const httplib::Request& req, httplib::Response& res, const string& appId) {
+    auto appVisible = [dataDir, currentOp, appInScope](const httplib::Request& req, httplib::Response& res, const string& appId) {
         auto op = currentOp(req, res);
         if (res.status >= 400) return false;
-        if (opSeesApp(op, dataDir.string(), appId)) return true;
-        res.status = 404;
+        if (appInScope(op, res, appId)) return true;
+        if (res.status != 500) res.status = 404;
         return false;
     };
 
@@ -738,7 +749,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             return;
         }
         if (session.empty()) {
-            logWarning("oidc") << "login refused: operator registry unavailable";
+            if (auto count = registryLogThrottle().record("oidc:operator-registry-unavailable"))
+                logWarning("oidc") << "login refused: operator registry unavailable" << LogThrottle::countNote(count);
             oidcPage(res, 503, "Sign-in failed, start again");
             return;
         }
@@ -869,7 +881,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                 op = oauth::verifyAccess(d, tok, &unreadable);
                 if (unreadable) {
                     res.status = 500;
-                    res.set_content("the operator registry cannot be read", "text/plain");
+                    res.set_content("the registry of operators or AI clients cannot be read", "text/plain");
                     return true;
                 }
             } else {
@@ -1224,7 +1236,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     routes.gate("POST", "/api/approvals/decide", [requireSession](auto& req, auto& res) {
         return !requireSession(req, res, 2);
     });
-    routes.Post("/api/approvals/decide", [dataDir, requireSession, currentOp, parseBody](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/approvals/decide", [dataDir, requireSession, currentOp, appInScope, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireSession(req, res, 2)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
@@ -1236,8 +1248,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             lock_guard<mutex> lock(g_approvalsMutex);
             auto it = g_approvals.find(id);
             if (it == g_approvals.end()) { res.status = 404; res.set_content("unknown approval id", "text/plain"); return; }
-            if (op && !token::inScope(*op, it->second.app,
-                                      token::groupOf(dataDir.string(), it->second.app))) {
+            if (op && !appInScope(op, res, it->second.app)) {
+                if (res.status == 500) return;
                 res.status = 404; res.set_content("unknown approval id", "text/plain"); return;
             }
         }
@@ -1462,12 +1474,15 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     routes.gate("POST", "/api/admin/share/revoke", [requireRole](auto& req, auto& res) {
         return !requireRole(req, res, 3);
     });
-    routes.Post("/api/admin/share/revoke", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/admin/share/revoke", [operatorStored, dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
-        if (!token::revokeShare(dataDir.string(), body.value("id", ""))) {
-            res.status = 404; res.set_content("not found", "text/plain"); return;
+        Stored how;
+        if (!token::revokeShare(dataDir.string(), body.value("id", ""), &how)) {
+            if (how == Stored::NotFound) { res.status = 404; res.set_content("not found", "text/plain"); }
+            else operatorStored(res, how);
+            return;
         }
         res.set_content("ok", "text/plain");
     });
@@ -1506,13 +1521,17 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     routes.gate("POST", "/api/admin/agent/revoke", [requireRole](auto& req, auto& res) {
         return !requireRole(req, res, 3);
     });
-    routes.Post("/api/admin/agent/revoke", [dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
+    routes.Post("/api/admin/agent/revoke", [operatorStored, dataDir, requireRole, parseBody](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
         Json body;
         if (!parseBody(req, res, body)) return;
         string id = body.value("id", "");
-        bool ok = token::revokeAgent(dataDir.string(), id);
-        if (!ok) { res.status = 404; res.set_content("no such agent", "text/plain"); return; }
+        Stored how;
+        if (!token::revokeAgent(dataDir.string(), id, &how)) {
+            if (how == Stored::NotFound) { res.status = 404; res.set_content("no such agent", "text/plain"); }
+            else operatorStored(res, how);
+            return;
+        }
         // Revoke = decommission: drop it from the wall now (it can't report
         // again) unless it was deliberately hidden. Persist the removal.
         {
@@ -1727,9 +1746,11 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             venueError(res, 400, proto::kErrBadRequest, "invalid app id");
             return true;
         }
-        if (!authOk(req, id)) {
-            venueError(res, 401, proto::kErrUnauthorized,
-                       "unauthorized: the agent token is not valid for app '" + id + "'");
+        bool unreadable = false;
+        if (!authOk(req, id, &unreadable)) {
+            if (unreadable) venueError(res, 500, proto::kErrServerError, "the app registry cannot be read");
+            else venueError(res, 401, proto::kErrUnauthorized,
+                            "unauthorized: the agent token is not valid for app '" + id + "'");
             return true;
         }
         return !venueContentType(req, res, contentType);
@@ -1792,10 +1813,15 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (protoRefused(req, res, "(whoami)", body)) return;
         string h = req.get_header_value("Authorization");
         const string prefix = "Bearer ";
+        bool unreadable = false;
         auto id = (h.rfind(prefix, 0) == 0)
-                      ? token::resolveAgent(dataDir.string(), h.substr(prefix.size()))
+                      ? token::resolveAgent(dataDir.string(), h.substr(prefix.size()), &unreadable)
                       : nullopt;
-        if (!id) { venueError(res, 401, proto::kErrUnauthorized, "invalid token"); return; }
+        if (!id) {
+            if (unreadable) venueError(res, 500, proto::kErrServerError, "the app registry cannot be read");
+            else venueError(res, 401, proto::kErrUnauthorized, "invalid token");
+            return;
+        }
         res.set_content(dumpSafeS(Json({{"ok", true}, {"proto", proto::kProto}, {"app", *id}})),
                         "application/json");
     });

@@ -9,7 +9,8 @@
 #   e. 80 anonymous tricklers: ten signed-in requests, each within 1 s
 #   f. an unfinished request header is cut in 3-9 s
 #   g. an authenticated heartbeat frame is acknowledged
-#   h. Linux FD exhaustion: operator/token registries and acknowledged records survive
+#   h. Linux FD exhaustion: operator/apps/MCP return 5xx, records/pair never 401;
+#      registry read logs are throttled, registries and acknowledged records survive
 #   i. a slow reader of the dashboard script gets a partial reply that ends by 60 s; normal downloads stay complete
 #
 #   scripts/dev/request-limits-smoke.sh [path to anchorbolt-server binary]
@@ -399,7 +400,11 @@ FD_URL=http://127.0.0.1:$FD_PORT
 FD_OP=$("$SBIN" token operator new fdadmin --role admin --data "$FD_DATA" 2> "$T/fd-operator.err" | grep -o 'op-[0-9a-f]*' | head -1)
 FD_TOKEN=$("$SBIN" token agent new fdapp --data "$FD_DATA" 2> "$T/fd-agent.err" | grep -o 'tc-[0-9a-f]*' | head -1)
 if [ -z "$FD_OP" ] || [ -z "$FD_TOKEN" ]; then result FAIL "h. CLI credentials missing"; finish; fi
-printf '%s' "$FD_TOKEN" > "$T/fd-agent.token"
+(
+    umask 077
+    printf '%s' "$FD_TOKEN" > "$T/fd-agent.token"
+    printf '%s' "$FD_OP" > "$T/fd-operator.token"
+)
 (
     # Fix both limits so serve cannot raise the soft limit for this exhaustion probe.
     ulimit -Sn 32 || exit 1
@@ -446,7 +451,8 @@ headers = ("POST /api/v/fdapp/records HTTP/1.1\r\nHost: 127.0.0.1\r\n"
            "Content-Length: 1000000\r\nConnection: close\r\n\r\n").encode()
 holders, next_byte = [], {}
 def count_limit():
-    count = len(list(pathlib.Path(f"/proc/{pid}/fd").iterdir()))
+    # The limit is on descriptor numbers: one inherited above it takes no slot.
+    count = sum(int(f.name) < 32 for f in pathlib.Path(f"/proc/{pid}/fd").iterdir())
     lines = pathlib.Path(f"/proc/{pid}/limits").read_text().splitlines()
     limit = int(next(line for line in lines if line.startswith("Max open files")).split()[3])
     if limit != 32:
@@ -517,16 +523,26 @@ if ! ab_wait_until 32 holders_ready || [ ! -f "$T/holders.ready" ] || [ -f "$T/h
 fi
 cat "$T/holders.out"
 
-exhaust_request() {  # operator|records|pair; save raw response, print one redacted line
+exhaust_request() {  # operator|apps|mcp|records|pair; save raw response, print one redacted line
     python3 -I - "$FD_URL" "$T" "$1" "$FD_PID" <<'PY'
 import json, pathlib, re, subprocess, sys, time
 url, scratch, kind = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]
 output = scratch / ("h-" + kind)
-count = len(list(pathlib.Path(f"/proc/{int(sys.argv[4])}/fd").iterdir()))
+deadline = time.monotonic() + 5
+while True:
+    count = sum(int(f.name) < 32 for f in pathlib.Path(f"/proc/{int(sys.argv[4])}/fd").iterdir())
+    if count == 31 or time.monotonic() >= deadline: break
+    time.sleep(0.05)
 args = ["curl", "-s", "--max-time", "10", "-o", str(output) + ".body", "-w", "%{http_code}"]
 if kind == "operator":
     args += ["-b", str(scratch / "fd-cookies"), "-H", "Content-Type: application/json",
              "-d", '{"name":"fdtest","role":"viewer"}', url + "/api/admin/operator/new"]
+elif kind == "apps":
+    args += ["-b", str(scratch / "fd-cookies"), url + "/api/apps"]
+elif kind == "mcp":
+    args += ["-H", "Authorization: Bearer " + (scratch / "fd-operator.token").read_text(),
+             "-H", "Content-Type: application/json",
+             "-d", '{"jsonrpc":"2.0","id":1,"method":"ping"}', url + "/mcp"]
 elif kind == "records":
     args += ["-H", "Authorization: Bearer " + (scratch / "fd-agent.token").read_text(),
              "-H", "Content-Type: application/vnd.anchorbolt.frames",
@@ -550,12 +566,22 @@ body = re.sub(r"\b(?:op|tc|os|sh)-[0-9a-f]+", "[redacted]", body)
 code = json.loads((scratch / "h-pair-request.json").read_text())["code"]
 body = body.replace(code, "[redacted]")
 print(f"  h. exhausted {kind}: status={status} curl={rc} fd={count}/32 elapsed={elapsed:.3f}s body={json.dumps(body)}", flush=True)
-sys.exit(0 if rc == 0 and status != "000" and count == 31 else 1)
+expected = re.fullmatch(r"5[0-9]{2}", status) if kind in ("operator", "apps", "mcp") else status != "401"
+sys.exit(0 if rc == 0 and status != "000" and count == 31 and expected else 1)
 PY
 }
-check "h. operator exhaustion probe completed" exhaust_request operator
-check "h. records exhaustion probe completed" exhaust_request records
-check "h. pairing exhaustion probe completed" exhaust_request pair
+check "h. operator during exhaustion returns 5xx" exhaust_request operator
+check "h. signed-in apps during exhaustion returns 5xx" exhaust_request apps
+check "h. operator MCP during exhaustion returns 5xx" exhaust_request mcp
+check "h. records during exhaustion is not 401" exhaust_request records
+check "h. pairing during exhaustion is not 401" exhaust_request pair
+check "h. at most two cannot-read operators.json log lines" python3 -I - "$T/fd-serve.log" <<'PY'
+import pathlib, sys
+lines = pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()
+count = sum("cannot read" in line and "operators.json" in line for line in lines)
+print(f"  h. operators.json cannot-read lines: {count}")
+sys.exit(0 if count <= 2 else 1)
+PY
 : > "$T/holders.stop"
 ab_wait_or_fail "$HOLD_PID" 5
 check "h. all holders stayed open until release and stopped" wait "$HOLD_PID"

@@ -522,7 +522,7 @@ done
 connect "$T/vera" vera "$C2" read
 cp "$OAUTH" "$T/oauth.good"
 echo '{"clients": {' > "$OAUTH"
-check "f16 an unreadable oauth.json: no token works" mcp_dead "$AT"
+check "f16 an unreadable oauth.json: no token works" eval 'mcp "$AT" "$PING"; is "$CODE" 500'
 refresh "$RT" "$C2"
 check "f17 ...none is issued" eval 'is "$CODE" 500 && is "$(j .access_token)" null'
 register "$(jq -n --arg r "$CB" '{redirect_uris:[$r]}')"

@@ -14,6 +14,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <crt_externs.h>
+#else
+extern char** environ;
 #endif
 
 using namespace std;
@@ -51,6 +55,64 @@ void useUtf8Console() {
     // Static: its destructor also runs on exit() from deeper in a command.
     static ConsoleUtf8 consoleUtf8;
 #endif
+}
+
+vector<string> testSwitches() {
+    vector<string> names;
+    auto add = [&](const auto* entry) {
+        const char prefix[] = "ANCHORBOLT_TEST_";
+        for (size_t i = 0; i < sizeof(prefix) - 1; ++i) {
+            auto c = entry[i];
+#ifdef _WIN32
+            if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+#endif
+            if (c != prefix[i]) return;
+        }
+        string name;
+        for (size_t i = 0; entry[i] && entry[i] != '=' && i < 64; ++i) {
+            auto c = entry[i];
+            name += (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '_' ? (char)c : '?';
+        }
+        names.push_back(std::move(name));
+    };
+#ifdef _WIN32
+    wchar_t* block = GetEnvironmentStringsW();
+    if (block) {
+        for (const wchar_t* entry = block; *entry;) {
+            if (*entry != '=') add(entry);
+            while (*entry) ++entry;
+            ++entry;
+        }
+        FreeEnvironmentStringsW(block);
+    }
+    sort(names.begin(), names.end(), [](const string& a, const string& b) {
+        return lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(), [](char x, char y) {
+            if (x >= 'a' && x <= 'z') x -= 'a' - 'A';
+            if (y >= 'a' && y <= 'z') y -= 'a' - 'A';
+            return x < y;
+        });
+    });
+#else
+#ifdef __APPLE__
+    char** env = *_NSGetEnviron();
+#else
+    char** env = environ;
+#endif
+    if (env) for (; *env; ++env) add(*env);
+    sort(names.begin(), names.end());
+#endif
+    return names;
+}
+
+string testSwitchWarning(const vector<string>& names) {
+    if (names.empty()) return "";
+    string text = "test switches are set in the environment (not for normal use): ";
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (i) text += ", ";
+        text += names[i];
+    }
+    return text;
 }
 
 bool wantsHelp(const vector<string>& args) {

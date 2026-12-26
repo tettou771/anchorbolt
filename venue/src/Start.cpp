@@ -10,6 +10,7 @@
 
 #include "Start.h"
 #include "SysUtil.h"
+#include "common/Cli.h"
 #include "common/Sink.h"
 #include "common/DataDir.h"
 #include "common/JsonSafe.h"
@@ -690,6 +691,8 @@ int cmdStart(const vector<string>& args) {
         }
     });
 
+    auto switches = cli::testSwitches();
+    if (!switches.empty()) logWarning("anchorbolt") << cli::testSwitchWarning(switches);
     logNotice("anchorbolt") << "supervising " << opt.runPath
                        << " (mcp port " << opt.port << ", " << g_store->describe() << ")";
     eventLog("supervisor started: " + opt.runPath + " (" + machineMemNote() + ")");

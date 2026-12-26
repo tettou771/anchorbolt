@@ -976,18 +976,23 @@ int cmdSelftest(const vector<string>& args) {
                 string content(reinterpret_cast<const char*>(script->data), script->size);
                 auto full = client.Get(script->path);
                 auto head = client.Head(script->path);
+                auto headRange = client.Head(script->path, httplib::Headers{{"Range", "bytes=11-42"}});
                 auto range = client.Get(script->path, httplib::Headers{{"Range", "bytes=11-42"}});
                 auto multi = client.Get(script->path, httplib::Headers{{"Range", "bytes=11-42,51-82"}});
                 check("dashboard provider full body " + label, full && full->status == 200 &&
                       full->body == content && full->get_header_value_u64("Content-Length") == script->size);
                 check("dashboard provider HEAD " + label, head && head->status == 200 &&
-                      head->body.empty() && head->get_header_value_u64("Content-Length") == script->size);
-                check("dashboard provider Range " + label, range && range->status == 206 &&
-                      range->body == content.substr(11, 32) &&
-                      range->get_header_value("Content-Range") == "bytes 11-42/" + to_string(script->size));
-                check("dashboard provider multiple ranges " + label, multi && multi->status == 206 &&
-                      multi->body.find(content.substr(11, 32)) != string::npos &&
-                      multi->body.find(content.substr(51, 32)) != string::npos);
+                      head->body.empty() && head->get_header_value_u64("Content-Length") == script->size &&
+                      head->get_header_value("Accept-Ranges") == "none");
+                check("dashboard provider HEAD with Range " + label, headRange && headRange->status == 200 &&
+                      headRange->body.empty() && headRange->get_header_value_u64("Content-Length") == script->size &&
+                      headRange->get_header_value("Accept-Ranges") == "none" && !headRange->has_header("Content-Range"));
+                check("dashboard provider Range " + label, range && range->status == 200 &&
+                      range->body == content && range->get_header_value_u64("Content-Length") == script->size &&
+                      !range->has_header("Content-Range"));
+                check("dashboard provider multiple ranges " + label, multi && multi->status == 200 &&
+                      multi->body == content && multi->get_header_value_u64("Content-Length") == script->size &&
+                      !multi->has_header("Content-Range"));
             }
             string host = "Host: 127.0.0.1:" + to_string(port) + "\r\nConnection: close\r\n";
             auto get = client.Get("/api/login/options");
