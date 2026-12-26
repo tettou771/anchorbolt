@@ -15,6 +15,7 @@
 
 #include "E2E.h"
 #include "E2ETest.h"
+#include "JsonSafe.h"
 #include "pqc/pqc.h"
 
 #include "monocypher-ed25519.h"
@@ -97,7 +98,7 @@ optional<Json> readJson(const string& path) {
     ifstream in(path, ios::binary);
     if (!in) return nullopt;
     try {
-        return Json::parse(in);
+        return jsafe::parseOrThrow(in);
     } catch (...) {
         return nullopt;
     }
