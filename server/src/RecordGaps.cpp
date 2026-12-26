@@ -1,6 +1,8 @@
 #include "RecordGaps.h"
+#include "StoreLimits.h"
 #include "common/JsonSafe.h"
 
+#include <cstdlib>
 #include <iostream>
 
 using namespace std;
@@ -52,6 +54,59 @@ bool belowKnown(const Ranges& ranges, uint64_t highest, string& err) {
     err.clear();
     if (!ranges.empty() && ranges.back().second >= highest) {
         err = "gone ranges must end below a known seq of this spool";
+        return false;
+    }
+    return true;
+}
+
+size_t maxRanges() {
+    static const size_t limit = [] {
+        const char* v = getenv("ANCHORBOLT_TEST_MAX_RANGES");
+        int n = 0;
+        if (v && limits::parseCount(v, 1, records::kMaxRanges, n)) return (size_t)n;
+        return records::kMaxRanges;
+    }();
+    return limit;
+}
+
+vector<uint64_t> overLimit(const records::RangeSet& have, vector<uint64_t> seqs, size_t limit) {
+    if (have.r.size() + seqs.size() <= limit) return {};
+    // Past the limit already (a loaded file, or a request of which only a part
+    // could be written): only what touches a range held now, so that no part
+    // of the request on its own adds one.
+    const bool over = have.r.size() > limit;
+    records::RangeSet taken = have;
+    sort(seqs.begin(), seqs.end());
+    seqs.erase(unique(seqs.begin(), seqs.end()), seqs.end());
+    auto take = [&](uint64_t s) {
+        auto it = lower_bound(taken.r.begin(), taken.r.end(), s, [](const auto& r, uint64_t n) {
+            return r.second < n;
+        });
+        bool touches = s == 1 ||   // the sequence begins there: the lowest missing seq always fits
+                       (it != taken.r.end() && (it->first <= s || (s != UINT64_MAX && it->first == s + 1))) ||
+                       (s > 0 && it != taken.r.begin() && prev(it)->second == s - 1);
+        if (!touches && taken.r.size() >= limit) return false;
+        if (!over) taken.add(s);
+        return true;
+    };
+    vector<uint64_t> left, out;
+    for (uint64_t s : seqs) if (!take(s)) left.push_back(s);
+    for (auto it = left.rbegin(); it != left.rend(); ++it)
+        if (!take(*it)) out.push_back(*it);
+    reverse(out.begin(), out.end());
+    return out;
+}
+
+bool gapsFit(const records::RangeSet& have, uint64_t from, const Ranges& gone,
+             size_t limit, string& err) {
+    err.clear();
+    if (gone.empty()) return true;
+    records::RangeSet settled = have;
+    if (from > 1) settled.add(1, from - 1);   // never refused: at most one range, at the start
+    const size_t before = settled.r.size();
+    for (auto& [a, b] : gone) settled.add(a, b);
+    if (settled.r.size() > limit && settled.r.size() > before) {
+        err = "gone would exceed the limit of " + to_string(limit) + " separate ranges";
         return false;
     }
     return true;
@@ -174,6 +229,122 @@ int cmdSelftest(const vector<string>& args) {
     check(settled(19, UINT64_MAX) == UINT64_MAX - 20 && have.contiguous() == UINT64_MAX,
           "settle through max");
     check(settled(UINT64_MAX, UINT64_MAX) == 0, "max resend");
+
+    records::RangeSet inserted;
+    Ranges reference;
+    auto addChecked = [&](uint64_t a, uint64_t b) {
+        inserted.add(a, b);
+        if (a <= b) {
+            reference.push_back({a, b});
+            sort(reference.begin(), reference.end());
+            Ranges merged;
+            for (auto& r : reference) {
+                if (!merged.empty() && (merged.back().second == UINT64_MAX ||
+                                        r.first <= merged.back().second + 1))
+                    merged.back().second = max(merged.back().second, r.second);
+                else merged.push_back(r);
+            }
+            reference = std::move(merged);
+        }
+        check(inserted.r == reference, "sorted insert matches reference");
+    };
+    for (auto [a, b] : Ranges{{0, 0}, {UINT64_MAX, UINT64_MAX}, {2, 2}, {1, 1},
+                              {UINT64_MAX - 2, UINT64_MAX - 1}, {4, 8}, {5, 6},
+                              {8, 12}, {3, 4}, {12, UINT64_MAX - 3}, {9, 8},
+                              {0, UINT64_MAX}, {UINT64_MAX, UINT64_MAX}})
+        addChecked(a, b);
+    uint64_t state = 0x6a09e667f3bcc909ULL;
+    auto nextValue = [&] {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return state;
+    };
+    for (int round = 0; round < 64; ++round) {
+        inserted.clear();
+        reference.clear();
+        for (int i = 0; i < 256; ++i) {
+            uint64_t a = nextValue() % 4096, width = nextValue() % 16;
+            if (round % 3 == 1) a = UINT64_MAX - a;
+            if (round % 3 == 2) a = nextValue();
+            uint64_t b = a + min(width, UINT64_MAX - a);
+            if (i % 7 == 0) swap(a, b);
+            addChecked(a, b);
+            if (i % 11 == 0) addChecked(a, b);
+        }
+    }
+
+    auto admission = [&](const Ranges& ranges, vector<uint64_t> seqs, size_t limit,
+                         const vector<uint64_t>& left, const string& what) {
+        records::RangeSet held;
+        held.r = ranges;
+        check(overLimit(held, std::move(seqs), limit) == left && held.r == ranges, what);
+    };
+    admission({}, {30, 10, 20}, 3, {}, "admit at limit");
+    admission({}, {30, 10, 20}, 2, {30}, "one over limit");
+    admission({{10, 10}, {20, 20}}, {30}, 2, {30}, "full set rejects new range");
+    admission({{10, 12}}, {11, 11, 10, 12}, 1, {}, "held seqs and duplicates");
+    admission({{10, 10}}, {9, 11}, 1, {}, "extend down and up");
+    admission({{10, 10}}, {7, 8, 9, 11, 12, 13}, 1, {}, "chains both directions");
+    admission({{10, 10}}, {7, 7, 8, 9, 30, 30}, 1, {30}, "duplicate chain and rejection");
+    admission({{10, 10}, {12, 12}}, {11, 30}, 2, {}, "merge frees a range ascending");
+    admission({{10, 10}, {12, 12}}, {2, 11}, 2, {}, "merge frees a range descending");
+    admission({{10, 10}, {14, 14}}, {2, 11, 12, 13, 30}, 2, {2}, "ascending gets freed range first");
+    admission({{10, 10}, {20, 20}, {30, 30}}, {2, 11, 19, 21, 29, 31, 40},
+              2, {2, 40}, "over-full set extends only");
+    admission({{10, 10}, {12, 12}, {14, 14}}, {2, 11}, 2, {2}, "over-full merge reaches limit");
+    admission({{10, 10}, {12, 12}, {14, 14}}, {2, 11, 13}, 2, {2}, "over-full merges make room for the next request");
+    admission({{10, 10}, {20, 20}}, {1, 2, 3, 5}, 2, {5}, "the start of the sequence fits a full set");
+    admission({{10, 10}, {20, 20}, {30, 30}}, {1, 2, 3}, 2, {2, 3}, "and an over-full one");
+    admission({{10, 10}, {20, 20}, {30, 30}}, {11, 12, 19, 32, 33}, 2, {12, 32, 33},
+              "over-full set takes no chains");
+    // However little of each request is written, the set stays near the limit.
+    {
+        records::RangeSet part;
+        for (uint64_t i = 1; i <= 10; ++i) part.add(2 * i);
+        size_t most = 0;
+        for (uint64_t next = 21; next < 400; next += 2) {
+            auto left = overLimit(part, {next, next + 1}, 10);
+            if (!binary_search(left.begin(), left.end(), next + 1)) part.add(next + 1);   // next failed
+            most = max(most, part.r.size());
+        }
+        check(most == 11, "partly written requests do not add up");
+    }
+    admission({{0, 0}, {UINT64_MAX, UINT64_MAX}}, {0, 1, 3, UINT64_MAX - 1, UINT64_MAX},
+              2, {3}, "admission at integer edges");
+    admission({{UINT64_MAX, UINT64_MAX}}, {0}, 1, {0}, "max does not touch zero");
+    admission({{0, 0}}, {UINT64_MAX}, 1, {UINT64_MAX}, "zero does not touch max");
+    records::RangeSet full;
+    vector<uint64_t> batchSeqs;
+    for (uint64_t i = 0; i < records::kMaxRanges; ++i) full.add(4 * i + 2);
+    for (uint64_t i = 0; i < records::kMaxBatchRecords; ++i) batchSeqs.push_back(4 * i + 3);
+    check(overLimit(full, batchSeqs, records::kMaxRanges).empty(), "500 extensions of 4096 ranges");
+    batchSeqs.back() = 4 * records::kMaxRanges + 2;
+    check(overLimit(full, batchSeqs, records::kMaxRanges) == vector<uint64_t>{4 * records::kMaxRanges + 2},
+          "4096 ranges reject another");
+
+    auto fits = [&](const Ranges& ranges, uint64_t from, const Ranges& gone, size_t limit,
+                    bool expected, const string& what) {
+        records::RangeSet held;
+        held.r = ranges;
+        bool ok = gapsFit(held, from, gone, limit, err);
+        check(ok == expected && err.empty() == expected && held.r == ranges, what);
+    };
+    fits({}, 0, {{10, 10}, {20, 20}}, 2, true, "gone at limit");
+    fits({}, 0, {{10, 10}, {20, 20}, {30, 30}}, 2, false, "gone one over");
+    fits({{10, 10}, {20, 20}}, 0, {{30, 30}}, 2, false, "gone adds at limit");
+    fits({{10, 10}, {20, 20}}, 21, {{30, 30}}, 2, true, "from makes room for gone");
+    fits({{10, 10}, {20, 20}}, 5, {}, 2, true, "from alone is not limited");
+    fits({{10, 10}, {20, 20}}, 5, {{11, 12}}, 2, true, "gone extends beside a from that adds a range");
+    fits({{10, 10}, {20, 20}}, 5, {{15, 16}}, 2, false, "gone adds beside a from that adds a range");
+    fits({{10, 10}, {20, 20}}, 0, {{11, 19}}, 2, true, "gone fills gaps");
+    fits({{10, 10}, {20, 20}, {30, 30}}, 0, {}, 2, true, "over-full unchanged");
+    fits({{10, 10}, {20, 20}, {30, 30}}, 0, {{11, 11}}, 2, true, "over-full extends");
+    fits({{10, 10}, {20, 20}, {30, 30}}, 0, {{40, 40}}, 2, false, "over-full cannot grow");
+    fits({{10, 10}, {20, 20}, {30, 30}}, 0, {{11, 19}, {40, 40}}, 2, true,
+         "over-full merge offsets new range");
+    fits({{10, 10}, {20, 20}, {30, 30}}, 31, {{40, 40}}, 2, true, "from reduces over-full set");
+    fits({{UINT64_MAX, UINT64_MAX}}, UINT64_MAX, {}, 1, true, "from at max");
 
     const string plural = " never reached this server and are no longer on the venue";
     Missing m;

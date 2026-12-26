@@ -41,6 +41,8 @@
 
 namespace records {
 
+constexpr size_t kMaxRanges = 4096;  // separate ranges of received seqs the server keeps per app
+
 // Limits of one records request. The venue packs at most kMaxBatchRecords
 // records, kMaxJsonBytes of JSON bodies and kMaxRequestBytes in all (the
 // first record always goes, so one image of up to kMaxImageBytes fits);
@@ -64,16 +66,24 @@ struct RangeSet {
 
     void add(uint64_t a, uint64_t b) {
         if (a > b) return;
-        r.push_back({a, b});
-        std::sort(r.begin(), r.end());
-        std::vector<std::pair<uint64_t, uint64_t>> out;
-        for (auto& x : r) {
-            if (!out.empty() && (out.back().second == UINT64_MAX || x.first <= out.back().second + 1))
-                out.back().second = std::max(out.back().second, x.second);
-            else
-                out.push_back(x);
+        auto first = std::lower_bound(r.begin(), r.end(), a, [](const auto& x, uint64_t s) {
+            return x.first < s;
+        });
+        if (first != r.begin()) {
+            auto prev = std::prev(first);
+            if (prev->second == UINT64_MAX || prev->second + 1 >= a) first = prev;
         }
-        r.swap(out);
+        auto last = first;
+        while (last != r.end() && (b == UINT64_MAX || last->first <= b + 1)) {
+            a = std::min(a, last->first);
+            b = std::max(b, last->second);
+            ++last;
+        }
+        if (first == last) r.insert(first, {a, b});
+        else {
+            *first = {a, b};
+            r.erase(std::next(first), last);
+        }
     }
     void add(uint64_t s) { add(s, s); }
     void clear() { r.clear(); }

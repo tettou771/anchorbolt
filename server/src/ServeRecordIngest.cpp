@@ -147,8 +147,12 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
     // `gone` must end below a seq this spool has shown; refused before
     // anything of the request counts, a new spool included.
     uint64_t highest = max(highestSeq, ing->spool == spool ? ing->have.highest() : 0);
+    const size_t rangeLimit = recgaps::maxRanges();
+    const records::RangeSet empty;
     string err;
-    if (!recgaps::belowKnown(gone, highest, err)) {
+    if (!recgaps::belowKnown(gone, highest, err) ||
+        !recgaps::gapsFit(ing->spool == spool ? ing->have : empty,
+                         from, gone, rangeLimit, err)) {
         IngestReply out;
         out.status = 400;
         out.body = {{"message", err}};
@@ -177,7 +181,7 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
     logGoneSeqs(id, *ing, messageSteadyMs(steadyNow));
     // Seqs below `from` are gone from the venue: nothing more will come for
     // them, so count them as settled (keeps the set one range).
-    if (from > 1 && ing->have.contiguous() + 1 < from) {
+    if (from > 1 && ing->have.contiguous() < from - 1) {
         uint64_t c = ing->have.contiguous();
         if (c > 0)
             logWarning("anchorbolt") << "'" << id << "': records " << c + 1 << ".." << from - 1
@@ -185,6 +189,11 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
         recgaps::settle(ing->have, 1, from - 1, dropped);
         posDirty = noRow = true;
     }
+
+    // Records that would start one range too many are left out of the request.
+    vector<uint64_t> seqs;
+    for (auto& r : recs) if (r.seq > 0) seqs.push_back(r.seq);
+    const auto leftOut = recgaps::overLimit(ing->have, std::move(seqs), rangeLimit);
 
     struct Todo { InRecord* r; int64_t t; };
     vector<Todo> todo;
@@ -213,6 +222,7 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
         }
     }
     for (auto& r : recs) {
+        if (binary_search(leftOut.begin(), leftOut.end(), r.seq)) continue;
         if (r.seq == 0 || ing->have.contains(r.seq) || batch.contains(r.seq)) continue;
         batch.add(r.seq);
         int64_t t = arrival - max<int64_t>(0, sentAtMs - r.atMs);
@@ -423,12 +433,30 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
     if (posDirty && !saveRecPos(dir, *ing, sync))
         logWarning("anchorbolt") << "could not write " << (dir / "recpos.json").string();
 
+    const uint64_t contiguous = ing->have.contiguous();
+    const uint64_t missing = contiguous == UINT64_MAX ? UINT64_MAX : contiguous + 1;
+    const int64_t steadyMs = messageSteadyMs(steadyNow);
+    auto logDue = [&](optional<int64_t>& last) {
+        if (last && steadyMs - *last < 3600 * 1000) return false;
+        last = steadyMs;
+        return true;
+    };
+    if (ing->have.r.size() > rangeLimit / 2 && logDue(ing->rangesLogMs))
+        logWarning("anchorbolt") << "'" << id << "': received records are in " << ing->have.r.size()
+                                 << " separate ranges (at most " << rangeLimit << "); the lowest missing seq is "
+                                 << missing << ": the venue has records it has not delivered";
+    if (!leftOut.empty() && logDue(ing->rangeLimitLogMs))
+        logWarning("anchorbolt") << "'" << id << "': " << leftOut.size()
+                                 << " record(s) not stored: the limit of " << rangeLimit
+                                 << " separate ranges is reached; the lowest missing seq is " << missing;
+
     // In-memory state and notifications for what was stored.
     vector<pair<string, string>> notifyNow;   // (event, text)
     vector<string> rdEvents;
     {
         lock_guard<mutex> lock(g_appsMutex);
         auto& st = g_apps[id];
+        st.settledRanges = ing->have.r.size();
         // Failed and unattempted rows will be resent. Never charge them
         // twice, or undo an admission in a newer window.
         for (auto& [seq, window] : admittedMessages)
@@ -522,13 +550,16 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
     for (auto& [ev, text] : notifyNow) serveNotify(dataDir, id, ev, text);
 
     IngestReply out;
-    out.status = failed ? 507 : 200;
-    out.body = {{"ok", !failed}, {"spool", ing->spool},
-                {"seq", ing->have.contiguous()}, {"ahead", ing->have.aheadJson()}};
+    out.status = failed || !leftOut.empty() ? 507 : 200;
+    out.body = {{"ok", out.status == 200}, {"spool", ing->spool},
+                {"seq", contiguous}, {"ahead", ing->have.aheadJson()}};
     if (!refused.empty()) out.body["refused"] = refused;
-    if (failed) {   // the error shape (Proto.h) plus what did get stored
+    if (out.status == 507) {   // the error shape (Proto.h) plus what did get stored
         out.body["error"] = proto::kErrStorageFull;
-        out.body["message"] = "the server could not store every record (disk full or not writable)";
+        out.body["message"] = failed ? "the server could not store every record (disk full or not writable)" :
+            to_string(leftOut.size()) + " record(s) not stored: this server keeps at most " +
+            to_string(rangeLimit) + " separate ranges of received numbers per app; "
+            "send the records that fill the gaps, from seq " + to_string(missing);
         out.body["version"] = kAnchorboltVersion;
     }
     out.rdEvents = std::move(rdEvents);

@@ -21,6 +21,16 @@ bool parseGone(const Json& header, uint64_t from, const vector<uint64_t>& seqs,
 // Every range ends below highest, a seq this spool has shown.
 bool belowKnown(const Ranges& ranges, uint64_t highest, string& err);
 
+// The range cap; ANCHORBOLT_TEST_MAX_RANGES can lower it for tests only.
+size_t maxRanges();
+// The seqs of a request that cannot be taken (ascending): those that would
+// start a range past limit. One that fills or extends a range, also through
+// others of the request, is always taken.
+vector<uint64_t> overLimit(const records::RangeSet& have, vector<uint64_t> seqs, size_t limit);
+// Settling gone (after from) leaves at most limit ranges, or no more than before.
+bool gapsFit(const records::RangeSet& have, uint64_t from, const Ranges& gone,
+             size_t limit, string& err);
+
 // Seqs settled without having been received: how many, in how many ranges,
 // and where they lie.
 struct Gap {

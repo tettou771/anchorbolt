@@ -2438,9 +2438,10 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             }
             if (descs.contains(id)) list.back()["description"] = descs[id];
             if (g_rdLinks) list.back()["remoteDesktop"] = st.remoteDesktop;
-            // Seqs settled without a record since this serve started.
-            if (st.settledFrom.count || st.settledGone.count)
-                list.back()["settled"] = {{"from", st.settledFrom.count}, {"gone", st.settledGone.count}};
+            // Settled seq counts since start and the current spool's range count.
+            if (st.settledFrom.count || st.settledGone.count || st.settledRanges > 1)
+                list.back()["settled"] = {{"from", st.settledFrom.count}, {"gone", st.settledGone.count},
+                                          {"ranges", st.settledRanges}};
             // Records of kinds this server does not know (the dashboard
             // ignores them): kind -> {atMs, count}.
             if (!st.otherKinds.empty()) {

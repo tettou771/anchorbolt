@@ -209,7 +209,7 @@ venue の endpoint の error の返事は、どれもこの形です：
 | `bad_request` | 411 | pair、whoami：chunked の body（`Content-Length` 無し） |
 | `unsupported_media_type` | 415 | Content-Type が違う |
 | `too_large` | 413 | endpoint の上限を超える body（[どの request にも共通](#どの-request-にも共通)を参照）、1 request に 500 を超える record、4 MiB を超える live の frame か crop |
-| `storage_full` | 507 | server が書けなかった（disk が一杯、権限）。失敗した物は確認しません |
+| `storage_full` | 507 | server が全部は受け取れなかった：書けなかった（disk が一杯、権限）、または records で、この app の順番の飛んだ番号をこれ以上受け取れない（[範囲](#separate-ranges)）。受け取らなかった物は確認しません。venue は持ったまま送り直します |
 | `unknown_log_source` | 400 | `src` が `app` でも `sup` でもない log の batch |
 | `log_moved` | 409 | server の位置の続きでない log の batch。`pos` が server の位置 |
 | `rate_limited` | 429 | pair：10分に10回 code を間違えると、その間は code の引き換えを全部止めます |
@@ -373,7 +373,8 @@ reached this server and are no longer on the venue`。「up to」と書くのは
 1件に足すか、serve が止まる時に書きます。どちらも server の log に行が出ます（`gone` は
 app ごとに1分に1行まで、同じように足して）。待っている間に serve が kill されると、その
 note や行は書かれません。`/api/apps` が serve の起動からの数を app ごとに出します：`settled: {from,
-gone}`。`from` には spool の最初の request の分を入れません。両方 0 の間は項目が
+gone, ranges}`。`from` には spool の最初の request の分を入れません。`ranges` は今の
+[離れた範囲](#separate-ranges)の数です。`from` と `gone` が 0 で範囲が1つの間は項目が
 ありません。
 
 **item 1〜n、record 1件ずつ。** header：
@@ -411,11 +412,11 @@ text の無い event や種類が不正な event、object でない heartbeat �
 並べます。後ろの record を止めません。venue から JPEG が消えた thumb や image は
 空の body で送り、こうして断られます。
 
-返事（`200`。書けない物があった時は `507`）：
+返事（`200`。書けない物か受け取れない物があった時は `507`）：
 
 | 項目 | 型 | 中身 |
 |---|---|---|
-| `ok` | bool | 書けなかった物があれば false |
+| `ok` | bool | 書けなかった物か、受け取らなかった record（[範囲](#separate-ranges)）があれば false |
 | `proto`、`protoMin`、`protoMax` | string | [protocol の番号](#protocol-の番号) を参照 |
 | `spool` | string | server が追っている spool（venue は別の spool の返事を無視します） |
 | `seq` | u64 | この seq までは全部、保存したか済み |
@@ -430,6 +431,19 @@ seq は飛ばします。新しい `spool` は新しい通し番号を始めま�
 `alert` / `note` の event の時（`refused` には載せません。上限を参照）、seq が batch header の
 `from` より前か、`gone` の中の時に、保存せずに**済み**になります。`seq` と `ahead` はこの両方を
 含み、それ以外は確認しません。
+
+<a id="separate-ranges"></a>**離れた範囲。** server が app ごとに持つ、受け取った番号の
+離れた範囲は 4,096 個までです（`seq` の分と `ahead` の分を合わせて。並びの先頭はいつも入り、位置の file に既にある分は
+残します）。上限でも、穴を
+埋める record と範囲を伸ばす record はいつも通り保存します。新しい範囲を始める record は
+保存せず、いつもの `spool`、`seq`、`ahead` を付けた `507 storage_full` を返し、`message`
+で一番小さい足りない seq を言います。venue は record を持ったまま、穴を埋める物を
+送ります。範囲がつながれば、残りもまた入ります。穴が埋まらない間（server までの道が
+ずっと通さない record がある時など）は、新しい範囲を始める新しい record を受け取らず、
+一番新しい保存済みの record が十分古くなると、その app は offline になります。上限を
+超える `gone` は `400 bad_request` です。今の数は `/api/apps` の `settled.ranges` に出ます。
+app が上限の半分を超えると、server の log が一番小さい足りない seq と一緒に、1時間に1回
+まで書きます。
 
 **時刻。** server は record を `到着 − max(0, sentAt − at)` で保存します。
 venue の時計で測った経過時間を、server の時計に当てる形です。`sentAt − 到着`
@@ -718,6 +732,7 @@ event log に1回だけこう書きます：
 | JSON の入れ子 | 64段。control body と JSON record body は528段。それより深い入力は不正な JSON（`400 bad_request`） |
 | 枠の header | 64 KiB |
 | 1 request の record | 500（`413 too_large`） |
+| app ごとの、受け取った番号の離れた範囲 | 4,096（新しい範囲を始める record は [`507 storage_full`](#separate-ranges)） |
 | 1 request の `gone` の範囲 | 64（`400 bad_request`）。note にはせず、`/api/apps` で数える |
 | 1 request の JSON の record（venue） | spool の行で 512 KiB |
 | 1つの records の request（venue） | 全部で 8 MiB。1件目は必ず入る |

@@ -187,6 +187,7 @@ struct AppState {
     // Seqs settled without a record since this serve started: below the
     // venue's `from`, and in its `gone` (/api/apps "settled").
     recgaps::Gap settledFrom, settledGone;
+    size_t settledRanges = 0;                      // current spool's received or settled ranges
     msglimit::State messages;                       // venue alert/note window and pending summary
     // Events that arrived too old to notify one by one (a resend after a
     // connection gap): counted per event, one summary once the burst ends.
@@ -368,6 +369,7 @@ struct RecIngest {
     string spool;                      // the venue spool these seqs belong to
     records::RangeSet have;            // seqs stored (or refused for good)
     recgaps::GoneLog goneLog;
+    optional<int64_t> rangesLogMs, rangeLimitLogMs;
     PosFiles files;
 };
 
