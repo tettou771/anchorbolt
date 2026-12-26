@@ -476,6 +476,13 @@ struct CommandChannel::Core {
                     logRefusal("reboot", failed);
                     return reply;
                 }
+                // Again now that other starts can see it, before the app is stopped.
+                if (string why = rebootRefusal(opt, rebootReason); !why.empty()) {
+                    setRefusalRebooting(false);
+                    reply["ok"] = false; reply["error"] = why;
+                    logRefusal("reboot", rebootReason.empty() ? why : rebootReason);
+                    return reply;
+                }
                 g_rebootPending = true;
                 g_rebootRequested = true;
                 // Answered by the supervision loop once the reboot command ran.

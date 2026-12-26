@@ -66,6 +66,13 @@ string optionKeys(const vector<MissingOption>& options) {
 string changedEntryText(const AutostartMissing& entry, bool reboot) {
     string path = refusalText(entry.app), file = refusalText(entry.file.string());
     string text = "the autostart entry " + file + " was changed by hand (" + entry.changed + "), so ";
+    const string otherProgram = "it runs another program: ";
+    if (entry.changed.rfind(otherProgram, 0) == 0)
+        return "the autostart entry " + file + " runs another program (" + entry.changed.substr(otherProgram.size()) +
+            ") than this start, so " + (reboot ? "a reboot could start this app without its refusals" :
+            "what it refuses after a reboot is unknown") +
+            "; start the app with that program, or run autostart on -p " + path + " with this one" +
+            (reboot ? " to allow reboots" : "");
     if (entry.changed == "it has drop-in files")
         return text + (reboot ? "a reboot could start " +
             (entry.subject.empty() ? string("this app") : refusalText(entry.subject)) + " without its refusals; " :
@@ -140,6 +147,18 @@ bool autostartEntryCoversApp(const string& app, const string& runPath) {
     return !ec && resolved == self;
 }
 
+// For what a reboot would start: also the project an entry starts when its
+// build now names another binary than the one running (an update renamed it).
+static bool autostartEntryStarts(const string& app, const string& runPath) {
+    if (autostartEntryCoversApp(app, runPath)) return true;
+    error_code ec;
+    if (!fs::is_directory(app, ec)) return false;
+    fs::path bin = fs::weakly_canonical(fs::path(app) / "bin", ec);
+    if (ec) return false;
+    fs::path rel = fs::weakly_canonical(runPath, ec).lexically_relative(bin);
+    return !ec && !rel.empty() && *rel.begin() != "..";
+}
+
 bool autostartCoversApp(const string& runPath) {
     for (const auto& entry : autostartEntries())
         if (autostartEntryCoversApp(entry.app, runPath)) return true;
@@ -151,7 +170,7 @@ vector<AutostartMissing> autostartMissingOptions(const RefusalSettings& settings
     vector<AutostartMissing> missing;
     if (app.empty() || refusalConfig(settings).empty()) return missing;
     for (const auto& entry : entries) {
-        if (!autostartEntryCoversApp(entry.app, app)) continue;
+        if (!autostartEntryStarts(entry.app, app)) continue;
         fs::path path = entry.workDir / "anchorbolt.json";
         Json config;
         string invalidReason;
@@ -179,7 +198,7 @@ vector<AutostartMissing> autostartMissingOptions(const StartOptions& opt) {
     if (opt.runPath.empty()) return {};
     auto entries = autostartEntries();
     for (auto& entry : entries) {
-        if (!autostartEntryCoversApp(entry.app, opt.runPath) || entry.program.empty()) continue;
+        if (!autostartEntryStarts(entry.app, opt.runPath) || entry.program.empty()) continue;
         if (entry.changed.empty() || entry.changed == "the command line differs") {
             string changed = autostartProgramChange(entry);
             if (!changed.empty()) entry.changed = std::move(changed);
@@ -482,6 +501,13 @@ int cmdDenySelftest(const vector<string>&) {
         expect("entry count ignores backups and wrong extensions", entries.size() == 4 && autostartApps().size() == 4);
         for (const auto& entry : entries)
             expect("entry working directory " + entry.file.filename().string(), entry.workDir == appDir);
+        fs::path renamed = temp.path / "renamed";
+        fs::create_directories(renamed / "bin");
+        write(renamed / "bin/old", "fixture");
+        write(renamed / "bin/renamed", "fixture");
+        expect("entry of a project whose binary was renamed", autostartEntryStarts(renamed.string(), (renamed / "bin/old").string()) &&
+               !autostartEntryCoversApp(renamed.string(), (renamed / "bin/old").string()) &&
+               !autostartEntryStarts(renamed.string(), binary.string()));
         fs::path project = temp.path / "project";
         fs::create_directories(project / "bin");
         write(project / "bin/project", "fixture");
@@ -525,7 +551,8 @@ int cmdDenySelftest(const vector<string>&) {
         write(desktop, autostartContent(binary, "/another/anchorbolt", false));
         auto changed = autostartMissingOptions(call);
         expect("own program mismatch refuses even with config key", changed.size() == 1 &&
-            changed[0].changed == "it runs another program: /another/anchorbolt");
+            changed[0].changed == "it runs another program: /another/anchorbolt" &&
+            autostartRebootRefusal(changed).find("runs another program (/another/anchorbolt) than this start") != string::npos);
         expect("other app program only checks filename", autostartMissingOptions(refusalSettings(call), call.runPath, autostartEntries()).empty());
         write(desktop, autostartContent(binary, fs::read_symlink("/proc/self/exe"), false));
         fs::path unit = units / "anchorbolt-unit.service", drop = unit.string() + ".d";
