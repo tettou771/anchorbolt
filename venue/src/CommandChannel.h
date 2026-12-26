@@ -45,6 +45,7 @@ public:
 
     // Answer a command that the supervision loop finished (reboot).
     void reply(const string& id, bool ok, const string& text);
+    void refusal(const string& group, const string& reason);
 
     // Exit, in two steps so the record sender's drain runs meanwhile: stop()
     // tells the threads, shutdown() waits for the last results to go out (at

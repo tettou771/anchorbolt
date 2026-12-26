@@ -595,7 +595,6 @@ int cmdStart(const vector<string>& args) {
         // Each source keeps a delivery cursor (see LogShipper): what the server
         // hasn't confirmed stays pending in the local files and ships later.
         push = make_unique<PushSender>(opt, *g_store);
-        channel.emplace(opt, runId);
         logNotice("anchorbolt") << "pushing to fleet server " << opt.serverUrl
                                 << " as '" << opt.appId << "'"
                                 << (opt.denyUpdate ? " (remote update DENIED)" : "")
@@ -674,7 +673,9 @@ int cmdStart(const vector<string>& args) {
                                 << " (owner-only, rewritten on each launch)";
     }
 
+    beginRefusalRecord(opt, push.get());
     warnAutostartOptions(opt);
+    if (push) channel.emplace(opt, runId);
     const bool canReboot = !opt.denyReboot && !rebootCommand().empty() && autostartSupported();
     // Remote desktop report: scanned only when there is a server to tell,
     // and not with --no-disk (the tools write logs of their own, e.g.

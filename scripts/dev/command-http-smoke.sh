@@ -459,9 +459,9 @@ touch "$MARK"
 kill -TERM \$(cat "$T/start.pid")
 EOF
 chmod +x "$T/reboot-hook"
-mkdir -p "$XDG_CONFIG_HOME/autostart"
-printf '[Desktop Entry]\nType=Application\nX-AnchorBolt-App=%s\n' "$T/app/smokeapp" \
-    > "$XDG_CONFIG_HOME/autostart/anchorbolt-smokeapp-test.desktop"
+if [ "$(ab_os)" = linux ]; then
+    "$BIN" autostart on --desktop-file -p "$T/app/smokeapp" > "$T/autostart.log" 2>&1 || exit 1
+fi
 
 start_serve() {  # $1 = binary, rest = extra args
     local b=$1; shift

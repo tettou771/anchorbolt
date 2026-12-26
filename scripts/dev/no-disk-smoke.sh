@@ -211,11 +211,11 @@ venue_files() {
 }
 
 # Files allowed with --no-disk: the per-port and per-app lock files and the
-# paired identity (written when it changes). $1 = file list from venue_files.
+# refusal record and paired identity (written when it changes). $1 = file list from venue_files.
 only_allowed() {
     local bad
     bad=$(awk '{print $1}' <<<"$1" | grep -vE \
-        "^(vtmp/anchorbolt-port-[0-9]+\.lock|$STATE_REL/smokeapp-[0-9a-f]{16}/(supervisor\.lock|anchorbolt\.token\.json))$")
+        "^(vtmp/anchorbolt-port-[0-9]+\.lock|$STATE_REL/smokeapp-[0-9a-f]{16}/(supervisor\.lock|refusals\.json|anchorbolt\.token\.json))$")
     if [ -n "$bad" ]; then
         echo "  not allowed:"; sed 's/^/    /' <<<"$bad"
         return 1
@@ -381,7 +381,7 @@ SNAP1=$(venue_files) || { result FAIL "venue file inventory unavailable"; exit 1
 echo "smoke alert one" > "$T/alert"
 sleep 10
 echo "  venue files:"; sed 's/^/    /' <<<"$SNAP1"
-check "a. only lock files and the paired identity written" only_allowed "$SNAP1"
+check "a. only lock files, refusal record and paired identity written" only_allowed "$SNAP1"
 check "a. startup line states the mode" \
     grep -q "no-disk mode: logs and records are kept in memory only (up to 32 MB) and are lost on power-off" "$T/start.log"
 check "b. records arrive (heartbeats, event, thumbnails)" settle verify_records smoke
@@ -484,7 +484,7 @@ check "f. an event that is also logged is printed once" \
     [ "$(grep -c "app launched (pid" "$T/start-local.log")" = 1 ]
 NEW=$(comm -13 <(awk '{print $1}' <<<"$BEFORE") <(awk '{print $1}' <<<"$AFTER"))
 echo "  new files: ${NEW:-(none)}"
-check "f. only lock files written" only_allowed "$NEW"
+check "f. only lock files and refusal record written" only_allowed "$NEW"
 
 log "g. normal mode (no --no-disk)"
 start_venue "$T/app4" "$T/start-normal.log" --server "$URL" --token "$NTOKEN" --thumb-interval 2 --port "$NORMAL_MCP_PORT"

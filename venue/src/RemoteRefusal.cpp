@@ -33,6 +33,8 @@ const RefusalOption refusalOptions[] = {
     {"--no-screenshots", "noScreenshots", &StartOptions::noScreenshots}
 };
 
+} // namespace
+
 string refusalConfigError(const Json& config) {
     if (!config.is_object()) return string("config must be an object (got ") + config.type_name() + ")";
     for (const auto& option : refusalOptions)
@@ -40,6 +42,8 @@ string refusalConfigError(const Json& config) {
             return string("\"") + option.key + "\" must be true or false (got a " + config[option.key].type_name() + ")";
     return "";
 }
+
+namespace {
 
 string optionFlags(const vector<MissingOption>& options) {
     string text;
@@ -59,10 +63,35 @@ string optionKeys(const vector<MissingOption>& options) {
     return text;
 }
 
+string changedEntryText(const AutostartMissing& entry, bool reboot) {
+    string path = refusalText(entry.app), file = refusalText(entry.file.string());
+    string text = "the autostart entry " + file + " was changed by hand (" + entry.changed + "), so ";
+    const string otherProgram = "it runs another program: ";
+    if (entry.changed.rfind(otherProgram, 0) == 0)
+        return "the autostart entry " + file + " runs another program (" + entry.changed.substr(otherProgram.size()) +
+            ") than this start, so " + (reboot ? "a reboot could start this app without its refusals" :
+            "what it refuses after a reboot is unknown") +
+            "; start the app with that program, or run autostart on -p " + path + " with this one" +
+            (reboot ? " to allow reboots" : "");
+    if (entry.changed == "it has drop-in files")
+        return text + (reboot ? "a reboot could start " +
+            (entry.subject.empty() ? string("this app") : refusalText(entry.subject)) + " without its refusals; " :
+            "what it refuses after a reboot is unknown; ") + "remove the files in " + file + ".d" +
+            (reboot ? " to allow reboots" : "");
+    if (reboot)
+        return text + "a reboot could start " + (entry.subject.empty() ? string("this app") : refusalText(entry.subject)) +
+            " without its refusals; run anchorbolt autostart on -p " + path + " to allow reboots";
+    string folder = refusalText(entry.config.parent_path().string());
+    return text + "what it refuses after a reboot is unknown; anchorbolt autostart on -p " + path +
+           " writes it as start expects: start -p " + path + " in " + folder + ", settings in " +
+           refusalText(entry.config.string());
+}
+
 string autostartWarning(const vector<AutostartMissing>& missing) {
     string text;
     for (const auto& entry : missing) {
         if (!text.empty()) text += "; ";
+        if (!entry.changed.empty()) { text += changedEntryText(entry, false); continue; }
         if (!entry.invalidReason.empty()) {
             text += "the autostart entry " + entry.file.string() + " cannot start this app: " +
                     entry.config.string() + " is not valid (" + entry.invalidReason + "); fix it";
@@ -85,20 +114,26 @@ string autostartWarning(const vector<AutostartMissing>& missing) {
 
 } // namespace
 
-vector<MissingOption> missingRefusalOptions(const StartOptions& opt, const Json& config) {
+vector<MissingOption> missingRefusalOptions(const RefusalSettings& settings, const Json& config) {
     bool valid = refusalConfigError(config).empty();
     auto on = [&](const char* key) { return valid && config.value(key, false); };
+    auto current = refusalConfig(settings);
+    bool monitor = current.value("monitorOnly", false);
     vector<MissingOption> missing;
     bool groupMissing = false;
     for (int i = 0; i < 4; ++i) {
         const auto& option = refusalOptions[i];
-        if (!(opt.*(option.value) || opt.monitorOnly) || on(option.key) || on("monitorOnly")) continue;
+        if (!(current.value(option.key, false) || monitor) || on(option.key) || on("monitorOnly")) continue;
         groupMissing = true;
-        if (!opt.monitorOnly) missing.push_back({option.flag, option.key});
+        if (!monitor) missing.push_back({option.flag, option.key});
     }
-    if (opt.monitorOnly && groupMissing) missing.push_back({"--monitor-only", "monitorOnly"});
-    if (opt.noScreenshots && !on("noScreenshots")) missing.push_back({"--no-screenshots", "noScreenshots"});
+    if (monitor && groupMissing) missing.push_back({"--monitor-only", "monitorOnly"});
+    if (current.value("noScreenshots", false) && !on("noScreenshots")) missing.push_back({"--no-screenshots", "noScreenshots"});
     return missing;
+}
+
+vector<MissingOption> missingRefusalOptions(const StartOptions& opt, const Json& config) {
+    return missingRefusalOptions(refusalSettings(opt), config);
 }
 
 bool autostartEntryCoversApp(const string& app, const string& runPath) {
@@ -112,30 +147,64 @@ bool autostartEntryCoversApp(const string& app, const string& runPath) {
     return !ec && resolved == self;
 }
 
+// For what a reboot would start: also the project an entry starts when its
+// build now names another binary than the one running (an update renamed it).
+static bool autostartEntryStarts(const string& app, const string& runPath) {
+    if (autostartEntryCoversApp(app, runPath)) return true;
+    error_code ec;
+    if (!fs::is_directory(app, ec)) return false;
+    fs::path bin = fs::weakly_canonical(fs::path(app) / "bin", ec);
+    if (ec) return false;
+    fs::path rel = fs::weakly_canonical(runPath, ec).lexically_relative(bin);
+    return !ec && !rel.empty() && *rel.begin() != "..";
+}
+
 bool autostartCoversApp(const string& runPath) {
     for (const auto& entry : autostartEntries())
         if (autostartEntryCoversApp(entry.app, runPath)) return true;
     return false;
 }
 
-vector<AutostartMissing> autostartMissingOptions(const StartOptions& opt) {
+vector<AutostartMissing> autostartMissingOptions(const RefusalSettings& settings, const string& app,
+                                                const vector<AutostartEntry>& entries) {
     vector<AutostartMissing> missing;
-    if (opt.runPath.empty()) return missing;
-    for (const auto& entry : autostartEntries()) {
-        if (!autostartEntryCoversApp(entry.app, opt.runPath)) continue;
+    if (app.empty() || refusalConfig(settings).empty()) return missing;
+    for (const auto& entry : entries) {
+        if (!autostartEntryStarts(entry.app, app)) continue;
         fs::path path = entry.workDir / "anchorbolt.json";
         Json config;
         string invalidReason;
         try {
-            ifstream in(path);
-            if (in) {
-                config = jsafe::parseOrThrow(in, jsafe::kMaxNesting, true);
-                invalidReason = refusalConfigError(config);
+            error_code ec;
+            if (!fs::is_regular_file(path, ec)) {
+                if (fs::exists(path, ec) || ec) invalidReason = "cannot open file";
+            } else {
+                ifstream in(path);
+                if (!in) invalidReason = "cannot open file";
+                else {
+                    config = jsafe::parseOrThrow(in, jsafe::kMaxNesting, true);
+                    invalidReason = refusalConfigError(config);
+                }
             }
         } catch (const exception&) { invalidReason = "parse error"; }
-        auto options = missingRefusalOptions(opt, config);
-        if (!options.empty()) missing.push_back({entry.file, path, std::move(options), std::move(invalidReason)});
+        auto options = missingRefusalOptions(settings, config);
+        if (!options.empty() || !entry.changed.empty())
+            missing.push_back({entry.file, path, std::move(options), std::move(invalidReason), entry.changed, entry.app});
     }
+    return missing;
+}
+
+vector<AutostartMissing> autostartMissingOptions(const StartOptions& opt) {
+    if (opt.runPath.empty()) return {};
+    auto entries = autostartEntries();
+    for (auto& entry : entries) {
+        if (!autostartEntryStarts(entry.app, opt.runPath) || entry.program.empty()) continue;
+        if (entry.changed.empty() || entry.changed == "the command line differs") {
+            string changed = autostartProgramChange(entry);
+            if (!changed.empty()) entry.changed = std::move(changed);
+        }
+    }
+    auto missing = autostartMissingOptions(refusalSettings(opt), opt.runPath, entries);
     return missing;
 }
 
@@ -144,7 +213,9 @@ vector<AutostartMissing> cachedAutostartMissingOptions(const StartOptions& opt, 
     lock_guard<mutex> lock(cache.mutex);
     auto now = chrono::steady_clock::now();
     if (force || cache.checked == chrono::steady_clock::time_point{} || now - cache.checked >= chrono::seconds(10)) {
+        retryRefusalRecord();
         cache.missing = autostartMissingOptions(opt);
+        cache.otherReboot = otherStartRebootRefusal(opt);
         cache.checked = now;
         string warning = autostartWarning(cache.missing);
         if (!warning.empty() && warning != cache.warning) {
@@ -156,19 +227,28 @@ vector<AutostartMissing> cachedAutostartMissingOptions(const StartOptions& opt, 
     return cache.missing;
 }
 
+string cachedOtherStartRebootRefusal(const StartOptions& opt) {
+    cachedAutostartMissingOptions(opt);
+    lock_guard<mutex> lock(opt.refusalCache->mutex);
+    return opt.refusalCache->otherReboot;
+}
+
 string autostartRebootRefusal(const vector<AutostartMissing>& missing, string* reason) {
     string text;
     if (reason) reason->clear();
     for (const auto& entry : missing) {
         const auto& options = entry.options;
-        if (options.empty()) continue;
+        if (options.empty() && entry.changed.empty()) continue;
         string why, fix;
-        if (!entry.invalidReason.empty()) {
-            why = "after a reboot autostart could not start this app: " + entry.config.string() +
+        string app = entry.subject.empty() ? "this app" : refusalText(entry.subject);
+        if (!entry.changed.empty()) {
+            why = changedEntryText(entry, true);
+        } else if (!entry.invalidReason.empty()) {
+            why = "after a reboot autostart could not start " + app + ": " + refusalText(entry.config.string()) +
                   " is not valid (" + entry.invalidReason + ")";
             fix = "; fix it to allow reboots";
         } else {
-            why = "a reboot would start this app without " + optionFlags(options);
+            why = "a reboot would start " + app + " without " + optionFlags(options);
             fix = "; write " + optionKeys(options) + " in " + entry.config.string() + " to allow reboots";
         }
         if (!text.empty()) text += "; ";
@@ -198,19 +278,22 @@ void warnAutostartOptions(const StartOptions& opt) {
 }
 
 Json refusedGroups(const StartOptions& opt, bool rebootBlocked) {
-    rebootBlocked = rebootBlocked || !autostartRebootRefusal(cachedAutostartMissingOptions(opt)).empty();
+    rebootBlocked = rebootBlocked || !autostartRebootRefusal(cachedAutostartMissingOptions(opt)).empty() ||
+                    !cachedOtherStartRebootRefusal(opt).empty();
     Json groups = Json::array();
     for (const char* group : {"restart", "update", "call", "reboot"})
-        if (!commandRefusal(opt, group).empty() || (string(group) == "reboot" && rebootBlocked)) groups.push_back(group);
+        if (!commandRefusal(opt, group).empty() || (string(group) == "reboot" && rebootBlocked) ||
+            (string(group) == "update" && !acceptedRebootRefusal().empty())) groups.push_back(group);
     return groups;
 }
 
 Json commandCaps(const StartOptions& opt, bool hasControlTools, bool canReboot,
                  const string& mcpState, bool rebootBlocked) {
-    rebootBlocked = rebootBlocked || !autostartRebootRefusal(cachedAutostartMissingOptions(opt)).empty();
+    rebootBlocked = rebootBlocked || !autostartRebootRefusal(cachedAutostartMissingOptions(opt)).empty() ||
+                    !cachedOtherStartRebootRefusal(opt).empty();
     bool call = commandRefusal(opt, "call").empty();
     return {{"control", hasControlTools && call},
-            {"update", commandRefusal(opt, "update").empty()},
+            {"update", commandRefusal(opt, "update").empty() && acceptedRebootRefusal().empty()},
             {"reboot", canReboot && !rebootBlocked && commandRefusal(opt, "reboot").empty()},
             {"screenshots", !opt.noScreenshots}, {"mcp", mcpState},
             {"call", call}, {"restart", commandRefusal(opt, "restart").empty()}};
@@ -384,12 +467,17 @@ int cmdDenySelftest(const vector<string>&) {
                "a reboot would start this app without --deny-call; write \"denyCall\": true in " + config.string() + " to allow reboots");
 #ifdef __linux__
         struct ConfigHome {
+            optional<string> state;
             optional<string> previous;
             ConfigHome(const fs::path& path) {
                 if (const char* value = getenv("XDG_CONFIG_HOME")) previous = value;
+                if (const char* value = getenv("XDG_STATE_HOME")) state = value;
+                setenv("XDG_STATE_HOME", path.c_str(), 1);
                 setenv("XDG_CONFIG_HOME", path.c_str(), 1);
             }
             ~ConfigHome() {
+                if (state) setenv("XDG_STATE_HOME", state->c_str(), 1);
+                else unsetenv("XDG_STATE_HOME");
                 if (previous) setenv("XDG_CONFIG_HOME", previous->c_str(), 1);
                 else unsetenv("XDG_CONFIG_HOME");
             }
@@ -401,15 +489,10 @@ int cmdDenySelftest(const vector<string>&) {
         fs::create_directory(appDir);
         fs::path binary = appDir / "app";
         write(binary, "fixture");
-        string plain = appDir.string(), unit, desktop;
-        for (char c : plain) {
-            unit += c == '%' ? "%%" : string(1, c);
-            desktop += c == '\\' ? "\\\\" : c == ' ' ? "\\s" : string(1, c);
-        }
-        write(units / "anchorbolt-unit.service", "X-AnchorBolt-App=" + binary.string() + "\nWorkingDirectory=" + unit + "\n");
-        write(desktops / "anchorbolt-desktop.desktop", "X-AnchorBolt-App=" + binary.string() + "\nPath=" + desktop + "\n");
-        write(units / "anchorbolt-fallback.service", "X-AnchorBolt-App=" + binary.string() + "\n");
-        write(desktops / "anchorbolt-dir.desktop", "X-AnchorBolt-App=" + appDir.string() + "\n");
+        write(units / "anchorbolt-unit.service", autostartContent(binary, fs::read_symlink("/proc/self/exe"), true));
+        write(desktops / "anchorbolt-desktop.desktop", autostartContent(binary, fs::read_symlink("/proc/self/exe"), false));
+        write(units / "anchorbolt-fallback.service", autostartContent(binary, fs::read_symlink("/proc/self/exe"), true));
+        write(desktops / "anchorbolt-dir.desktop", autostartContent(appDir, fs::read_symlink("/proc/self/exe"), false));
         write(units / "anchorbolt-unit.service.bak", "X-AnchorBolt-App=" + binary.string() + "\n");
         write(desktops / "anchorbolt-desktop.desktop.bak", "X-AnchorBolt-App=" + binary.string() + "\n");
         write(units / "anchorbolt-wrong.desktop", "X-AnchorBolt-App=" + binary.string() + "\n");
@@ -418,10 +501,17 @@ int cmdDenySelftest(const vector<string>&) {
         expect("entry count ignores backups and wrong extensions", entries.size() == 4 && autostartApps().size() == 4);
         for (const auto& entry : entries)
             expect("entry working directory " + entry.file.filename().string(), entry.workDir == appDir);
+        fs::path renamed = temp.path / "renamed";
+        fs::create_directories(renamed / "bin");
+        write(renamed / "bin/old", "fixture");
+        write(renamed / "bin/renamed", "fixture");
+        expect("entry of a project whose binary was renamed", autostartEntryStarts(renamed.string(), (renamed / "bin/old").string()) &&
+               !autostartEntryCoversApp(renamed.string(), (renamed / "bin/old").string()) &&
+               !autostartEntryStarts(renamed.string(), binary.string()));
         fs::path project = temp.path / "project";
         fs::create_directories(project / "bin");
         write(project / "bin/project", "fixture");
-        write(desktops / "anchorbolt-project.desktop", "X-AnchorBolt-App=" + project.string() + "\n");
+        write(desktops / "anchorbolt-project.desktop", autostartContent(project, fs::read_symlink("/proc/self/exe"), false));
         StartOptions projectCall;
         parseArgs({"--deny-call"}, projectCall);
         projectCall.runPath = (project / "bin/project").string();
@@ -457,6 +547,22 @@ int cmdDenySelftest(const vector<string>&) {
         }
         write(entryConfig, "{\"denyCall\":true}");
         expect("entry config reread", cachedAutostartMissingOptions(call, true).empty());
+        fs::path desktop = desktops / "anchorbolt-desktop.desktop";
+        write(desktop, autostartContent(binary, "/another/anchorbolt", false));
+        auto changed = autostartMissingOptions(call);
+        expect("own program mismatch refuses even with config key", changed.size() == 1 &&
+            changed[0].changed == "it runs another program: /another/anchorbolt" &&
+            autostartRebootRefusal(changed).find("runs another program (/another/anchorbolt) than this start") != string::npos);
+        expect("other app program only checks filename", autostartMissingOptions(refusalSettings(call), call.runPath, autostartEntries()).empty());
+        write(desktop, autostartContent(binary, fs::read_symlink("/proc/self/exe"), false));
+        fs::path unit = units / "anchorbolt-unit.service", drop = unit.string() + ".d";
+        fs::create_directory(drop);
+        write(drop / "override.conf", "[Service]\n");
+        changed = autostartMissingOptions(call);
+        string warningFix = autostartWarning(changed);
+        expect("drop-in warning asks to remove files", warningFix.find("remove the files in " + drop.string()) != string::npos &&
+            warningFix.find("autostart on") == string::npos);
+        fs::remove_all(drop);
         expect("entry config restores caps", commandCaps(call, true, true, "Control")["reboot"] == true);
         fs::remove(entryConfig);
         expect("cached config held", commandCaps(call, true, true, "Control")["reboot"] == true);
@@ -487,6 +593,7 @@ int cmdDenySelftest(const vector<string>&) {
     } catch (const exception& e) {
         expect(string("config fixture: ") + e.what(), false);
     }
+    refusalRecordSelftest(expect);
     cout << "deny-selftest: " << checks - fails << " passed, " << fails << " failed" << endl;
     return fails ? 1 : 0;
 }

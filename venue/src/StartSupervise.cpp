@@ -676,17 +676,28 @@ struct AppRun {
             if (in.channel) in.channel->reply(cmdId, true, "reboot initiated: the app is stopped and the machine is going down");
             // The system stops us (SIGTERM). If it never does, the reboot
             // did not happen: bring the app back.
-            state.waitWithInbox(kRebootWaitSec);
+            int waitSec = kRebootWaitSec;
+            // Test hook: shorten the wait for a reboot command that only returns success.
+            if (const char* value = getenv("ANCHORBOLT_TEST_REBOOT_WAIT_SEC")) {
+                char* end = nullptr;
+                long n = strtol(value, &end, 10);
+                if (end != value && !*end && n > 0 && n <= kRebootWaitSec) waitSec = (int)n;
+            }
+            state.waitWithInbox(waitSec);
             if (g_stop) return true;
-            fail = "the machine did not go down within " + to_string(kRebootWaitSec) + " s";
+            fail = "the machine did not go down within " + to_string(waitSec) + " s";
         } else if (in.channel) {
-            in.channel->reply(cmdId, false, "reboot failed: " + fail + "; restarting the app");
+            const string prefix = "blocked by supervisor: ";
+            bool blocked = fail.rfind(prefix, 0) == 0;
+            if (blocked) in.channel->refusal("reboot", fail.substr(prefix.size()));
+            in.channel->reply(cmdId, false, blocked ? fail : "reboot failed: " + fail + "; restarting the app");
         }
         logError("anchorbolt") << "reboot failed: " << fail << "; restarting the app";
         eventLog("reboot failed: " + fail + "; restarting the app");
         state.fireEvent("alert", "reboot failed: " + fail);
         restartReason = makeRestartReason(RestartCause::RebootFailed);
         g_rebootPending = false;
+        setRefusalRebooting(false);   // stays on after an accepted reboot (acceptRefusalReboot)
         return false;
     }
 

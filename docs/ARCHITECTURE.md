@@ -467,6 +467,7 @@ as is `--spool-max-mb 0`. What `start` still writes:
 | File | When |
 |---|---|
 | `<state dir>/<binary>-<hash>/supervisor.lock` (the pid, a few bytes) | once per start |
+| `<state dir>/<binary>-<hash>/refusals.json` (a few hundred bytes) | once per start, and around a remote update or reboot |
 | `<temp dir>/anchorbolt-port-<port>.lock` (empty) | once per start, per MCP port tried |
 | `<state dir>/<binary>-<hash>/anchorbolt.token.json` (~300 bytes) | only when the paired identity changes; on an image that forgets everything at power-off, a start with `--token` / `tokenFile` writes it at each boot |
 | `<binary>.prev`, the build in the project dir (`git pull`, `trusscli build`); a rollback copies `<binary>.prev` back (Windows: `<binary>.old`) | only when an operator runs a remote update or rollback (unchanged by this mode; `--deny-update` turns them off) |
@@ -798,10 +799,47 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   key is there; a file `start` could not load
   counts as lacking them, and the texts say what is wrong with it. While `start`
   runs with a fleet server the file is read again every 10 s or so, and right
-  before a reboot. Each `start` checks its own app only: with several apps on a
-  machine, a reboot asked for one restarts them all, so give each its keys in its file. A remote restart, update and rollback start the app again under
-  the same `start`, whose options stay in effect. A new `start` by hand has the
-  options it is given then; its startup line says what it refuses.
+  before a reboot. A remote restart, update and rollback start the app again under
+  the same `start`, whose options stay in effect.
+
+  *The record.* Each `start` writes the refusals in effect to
+  `<state dir>/<binary>-<hash>/refusals.json` (owner-only, also with `--no-disk`;
+  kept when `start` ends):
+
+  | field | content |
+  |---|---|
+  | `format` | `1` |
+  | `app`, `pid`, `written` | the app's path, the pid of that `start`, Unix seconds |
+  | `settings` | per setting that is on (`denyCall`, `denyRestart`, `denyUpdate`, `denyReboot`, `monitorOnly`, `noScreenshots`): `{commandLine, config}`, what set it |
+  | `config` | the config file it read (empty = none) |
+  | `updating`, `rebooting` | `true` while an update runs, or a reboot is pending or was accepted |
+
+  A `start` that refuses less than the record of the last one says so once, in its
+  log and as a `note` event on the dashboard: what is not refused any more, what
+  had set it, and the key and file that keep it. It then goes on and writes its own
+  record. Without a record (the first start, or an image that forgets its disk)
+  there is nothing to compare; one that cannot be read is replaced, with a log line.
+  A `start` that ends before it would launch the app (no app, no pairing, no free
+  port) writes no record.
+
+  *Several apps on one machine.* A reboot asked for one app starts them all again.
+  So `start` also looks at the other apps whose `start` is running for the same
+  user (the pid in their `supervisor.lock`, which that process holds open), and
+  refuses the reboot when one of them has a refusal in effect that its own
+  autostart entry would not give, or has no current record. The answer names that
+  app, the key and the file. While any running
+  `start` has a refusal in effect, an update or rollback of one app and a reboot asked
+  for another exclude each other, and after a reboot command that was accepted but
+  did not stop `start` within 120 s no app takes an update or rollback until that
+  `start` is started again.
+  Apps of other users, or with another state directory, are not seen.
+
+  *Entries.* Only entries as `anchorbolt autostart on` writes them are understood:
+  other ways to start at boot (a system unit, cron) are not seen. While a refusal is
+  in effect, an entry changed by hand (another command line, program or folder, more
+  commands, a drop-in file) logs a warning and refuses a remote reboot; `autostart on` writes it anew.
+  An entry that is only disabled, its file still there, counts as an entry:
+  `autostart off` removes it.
   The heartbeat says what is refused, so the dashboard leaves those controls
   out (the Screenshot button then downloads the newest stored thumbnail), the
   fleet MCP tools `app_call`, `restart_app` and `reboot_machine` answer
