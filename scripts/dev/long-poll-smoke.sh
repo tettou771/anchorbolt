@@ -8,17 +8,17 @@
 #   f. dashboard/CLI revocation and CLI token replacement before hand-over
 #   g. unreadable registry grace, refusal after its limit and recovery
 #   h. held/polling/gone, live agreement and prompt command refusal when gone
-#   i. socket departure, a silent relay and records-only offline detection
+#   i. socket departure, sending-side shutdown, a silent relay and records-only offline detection
 #   j. SIGTERM completes 50 held replies and exits within 3 s
 #   k. apps/records latency under 100 held polls and 30 unfinished login bodies;
-#      thread bound and return near the starting count after polls end
+#      60 ordinary connections, thread bound and recovery after polls end
 #
 #   scripts/dev/long-poll-smoke.sh [path to anchorbolt-server]
 #
 # Scratch HOME/XDG/data, loopback ports, tracked children; KEEP=1 keeps results.
 # Needs python3 and curl. No builds. Tokens are minted with token agent new and
-# never printed. Independent sections run concurrently: normally 45-80 s,
-# with a 115 s overall deadline. SMOKE_HELD raises the shutdown count (50-2048).
+# never printed. Independent sections run concurrently, with an 89 s overall
+# budget including timeout escalation and child cleanup. SMOKE_HELD raises the shutdown count (50-2048).
 # SMOKE_{PORT,CAP_PORT,ZERO_PORT,SHORT_PORT,ROSTER_PORT,PEER_PORT,STOP_PORT,
 # LOAD_PORT,RELAY_PORT} and SMOKE_PORT_MIN/MAX follow lib/ports.sh.
 set +x
@@ -76,7 +76,7 @@ start_serve() {  # name, port, extra serve options
     mkdir -p "$T/$name"
     # Initialize the registry before serve; the helper provisions test apps.
     "$SBIN" token agent new seed --data "$T/$name/data" > "$T/$name/seed.token" 2> "$T/$name/token.err" || return 1
-    [ "$name" != roster ] || roster_limit=1
+    [ "$name" != roster ] || roster_limit=4
     ANCHORBOLT_TEST_ROSTER_LIMIT_SEC=$roster_limit "$SBIN" serve --data "$T/$name/data" \
         --bind 127.0.0.1 --port "$port" "$@" > "$T/$name/serve.log" 2>&1 &
     pid=$!; ab_track_pid "$pid" || return 1
@@ -92,11 +92,11 @@ start_serve stop "$STOP_PORT" --max-held-polls "$HELD" &&
 start_serve load "$LOAD_PORT" --max-held-polls 100 --threads 2 || {
     result FAIL 'server setup'; exit 1;
 }
-log 'running held-poll sections concurrently (overall deadline 115 s)'
+log 'running held-poll sections concurrently (overall deadline 89 s)'
 # A FIFO keeps reports visible while the helper works and result counters in
 # this shell. The helper has its own deadline; the timeout also bounds startup.
 mkfifo "$T/report.pipe" || exit 1
-BUDGET=$((112 - (SECONDS - START)))
+BUDGET=$((80 - (SECONDS - START)))
 [ "$BUDGET" -gt 0 ] || { result FAIL 'server setup exceeded the overall deadline'; exit 1; }
 ab_timeout -k 2 "$BUDGET" python3 -I "$HERE/long-poll-check.py" \
     "$SBIN" "$T" "$VER" "$HELD" "$RELAY_PORT" > "$T/report.pipe" 2> "$T/check.err" &

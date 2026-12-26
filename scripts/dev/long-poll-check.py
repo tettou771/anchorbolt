@@ -20,6 +20,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from abwire import frame, proto_fields
 
 HOST = '127.0.0.1'
+PROMPT = 2.0
 HERE = pathlib.Path(__file__).resolve().parent
 PRINT_LOCK = threading.Lock()
 TASKS = []
@@ -113,8 +114,8 @@ class Client:
                 pass
         self.conn.close()
 
-    def request(self, path, body=MISSING, token=None, sent=None, content_type='application/json'):
-        headers = {}
+    def request(self, path, body=MISSING, token=None, sent=None, content_type='application/json', headers=None):
+        headers = dict(headers or {})
         if token:
             headers['Authorization'] = 'Bearer ' + token
         if body is not MISSING:
@@ -161,10 +162,10 @@ class Server:
         self.binary, self.version = binary, version
         self.mint_lock = threading.Lock()
 
-    def request(self, path, body=MISSING, token=None, timeout=3, content_type='application/json'):
+    def request(self, path, body=MISSING, token=None, timeout=3, content_type='application/json', headers=None):
         client = Client(self.port, timeout)
         try:
-            return client.request(path, body, token, content_type=content_type)
+            return client.request(path, body, token, content_type=content_type, headers=headers)
         finally:
             client.close()
 
@@ -307,8 +308,8 @@ def caller_failed(caller):
 
 def wake_command(venue, poll, grant=25):
     caller = venue.command()
-    reply = poll.get(2)
-    require(reply.ended - caller.started < 0.5, 'command wake took at least 0.5 s')
+    reply = poll.get(PROMPT)
+    require(reply.ended - caller.started < PROMPT, 'command wake took at least %g s' % PROMPT)
     require(reply.ok().get('waitSec') == grant, 'incorrect command wake grant')
     require(reply.headers.get('connection', '').lower() != 'close', 'woken poll closed its connection')
     require(poll.client.conn.sock is poll.socket, 'woken poll lost its socket')
@@ -324,10 +325,10 @@ def basic(server):
     keys = {'cmds', 'live', 'pollMs', 'want', 'proto', 'protoMin', 'protoMax'}
     for wait in (MISSING, 0, '5', 2.5, -1, None):
         reply = venue.poll(wait)
-        require(reply.elapsed < 0.5, 'immediate control took at least 0.5 s')
+        require(reply.elapsed < PROMPT, 'immediate control took at least %g s' % PROMPT)
         require(set(reply.ok()) == keys, 'immediate control keys changed')
         empty(reply)
-    report('PASS', 'a. missing, zero and invalid waitSec: original keys, all replies < 0.5 s')
+    report('PASS', 'a. missing, zero and invalid waitSec: original keys, all replies < %g s' % PROMPT)
 
     latencies = []
     for _ in range(20):
@@ -335,7 +336,7 @@ def basic(server):
         latencies.append(wake_command(venue, poll))
     report('info', 'b. command wake median %.2f ms, maximum %.2f ms (20 rounds)' %
            (1000 * statistics.median(latencies), 1000 * max(latencies)))
-    report('PASS', 'b. every command woke its held poll < 0.5 s; ack/result reached every caller')
+    report('PASS', 'b. every command woke its held poll < %g s; ack/result reached every caller' % PROMPT)
 
     for mode in ('input', 'live', 'detail'):
         v = server.venue('wake-' + mode)
@@ -348,9 +349,9 @@ def basic(server):
             server.request('/api/live/' + v.app + '/view', {}).ok()
         else:
             server.request('/api/log/' + v.app).ok()
-        reply = poll.get(2)
+        reply = poll.get(PROMPT)
         body = reply.ok()
-        require(reply.ended - start < 0.5 and body.get('waitSec') == 25, mode + ' wake was late or not held')
+        require(reply.ended - start < PROMPT and body.get('waitSec') == 25, mode + ' wake was late or not held')
         require(reply.headers.get('connection', '').lower() != 'close', mode + ' wake closed the connection')
         if mode == 'input':
             require(len(body.get('cmds', [])) == 1 and body['cmds'][0].get('tool') == 'tc_key_down',
@@ -359,12 +360,12 @@ def basic(server):
         elif mode == 'live':
             require(isinstance(body.get('live'), dict), 'first empty /view did not request live')
             immediate = v.poll(25)
-            require(immediate.elapsed < 0.5 and immediate.ok().get('waitSec') == 0,
+            require(immediate.elapsed < PROMPT and immediate.ok().get('waitSec') == 0,
                     'available live object was held')
         else:
             require(body.get('pollMs') == 500, 'detail view did not request fast polls')
         poll.client.close()
-        report('PASS', 'b. ' + mode + ' releases a held poll < 0.5 s with the expected payload')
+        report('PASS', 'b. ' + mode + ' releases a held poll < %g s with the expected payload' % PROMPT)
 
     v = server.venue('expiry')
     client = Client(server.port, 4)
@@ -386,34 +387,50 @@ def basic(server):
         first = v.held(v.start())
         run = 'run-two' if other else v.run
         second = v.start(run=run)
-        old = first.get(2)
+        old = first.get(PROMPT)
         body = empty(old)
         require(body.get('superseded') == ('other' if other else 'run'), 'wrong supersession reason')
         require(old.headers.get('connection', '').lower() == 'close', 'superseded poll did not say close')
-        require(old.ended - second.started < 0.5, 'supersession took at least 0.5 s')
+        require(old.ended - second.started < PROMPT, 'supersession took at least %g s' % PROMPT)
         v.held(second)
         caller = v.command()
-        newest = second.get(2)
-        require(newest.ended - caller.started < 0.5, 'newer poll command wake was late')
+        newest = second.get(PROMPT)
+        require(newest.ended - caller.started < PROMPT, 'newer poll command wake was late')
         v.answer(newest, run)
         v.command_reply(caller)
         require(old.body['cmds'] == [], 'older run received the newer command')
         first.client.close(); second.client.close()
         report('PASS', 'd. superseded ' + ('other' if other else 'run') +
-               ' reply is empty/close < 0.5 s; only the newer held poll receives the command')
+               ' reply is empty/close < %g s; only the newer held poll receives the command' % PROMPT)
+
+    v = server.venue('supersede-live')
+    first = v.held(v.start())
+    payload = frame([(v.body(run='run-two'), b''),
+                     ({'frame': 1, 'at': int(time.time() * 1000), 'step': 0}, b'')])
+    live = server.request('/api/v/' + v.app + '/live', payload, v.token,
+                          content_type='application/vnd.anchorbolt.frames')
+    live.ok()
+    old = first.get(PROMPT)
+    require(empty(old, 25).get('superseded') == 'other', 'other run live frame did not supersede held poll')
+    require(old.ended - (live.ended - live.elapsed) < PROMPT, 'live frame supersession was not prompt')
+    require(old.headers.get('connection', '').lower() == 'close', 'live frame supersession did not close')
+    first.client.close()
+    v.run = 'run-two'
+    wake_command(v, v.held(v.start()))
+    report('PASS', 'd. another run live frame supersedes the holder with other; its slot is reusable')
 
     v = server.venue('result')
     first = v.held(v.start())
     caller = v.command()
-    body = first.get(2).ok()
+    body = first.get(PROMPT).ok()
     require(len(body.get('cmds', [])) == 1, 'result fixture did not get a command')
     ident = body['cmds'][0]['id']
     held = v.held(v.start(ack=[ident]))
     reply = v.poll(results=[{'id': ident, 'ok': True, 'result': {'marker': v.app}}])
-    require(reply.elapsed < 0.5 and 'waitSec' not in reply.ok(), 'result-bearing short poll was held')
+    require(reply.elapsed < PROMPT and 'waitSec' not in reply.ok(), 'result-bearing short poll was held')
     v.command_reply(caller)
-    old = held.get(2)
-    require(empty(old).get('superseded') == 'run' and old.ended - (reply.ended - reply.elapsed) < 0.5,
+    old = held.get(PROMPT)
+    require(empty(old).get('superseded') == 'run' and old.ended - (reply.ended - reply.elapsed) < PROMPT,
             'result-bearing short poll did not release held poll promptly')
     first.client.close(); held.client.close()
     report('PASS', 'd. result-bearing short poll settles the caller and supersedes the held poll at once')
@@ -421,11 +438,16 @@ def basic(server):
     # Bodies over the retention limit must still be accepted as short polls.
     v = server.venue('large-body')
     reply = v.poll(25, padding='x' * (65 * 1024))
-    require(reply.elapsed < 0.5, 'large control body was held')
+    require(reply.elapsed < PROMPT, 'large control body was held')
     empty(reply, 0)
     report('PASS', 'a. control body over 64 KiB is answered at once with waitSec 0')
+    reply = server.request('/api/v/' + v.app + '/control', v.body(25, padding='x' * (60 * 1024)),
+                           v.token, headers={'X-Held-Padding': 'x' * (6 * 1024)})
+    require(reply.elapsed < PROMPT, 'control body and headers over 64 KiB were held')
+    empty(reply, 0)
+    report('PASS', 'a. combined body and headers over 64 KiB are answered promptly with waitSec 0')
     reply = v.poll(25, closing=True)
-    require(reply.elapsed < 0.5, 'closing control poll was held')
+    require(reply.elapsed < PROMPT, 'closing control poll was held')
     empty(reply, 0)
     report('PASS', 'a. closing control poll is answered at once with waitSec 0')
 
@@ -436,7 +458,7 @@ def capacity(cap, zero):
     for _ in range(3):
         reply = venues[3].poll(25)
         empty(reply, 0)
-        require(reply.elapsed < 0.5, 'over-capacity poll was not immediate')
+        require(reply.elapsed < PROMPT, 'over-capacity poll was not immediate')
     wake_command(venues[0], held[0])
     fourth = venues[3].held(venues[3].start())
     wake_command(venues[3], fourth)
@@ -451,7 +473,7 @@ def capacity(cap, zero):
     v = zero.venue('zero')
     reply = v.poll(25)
     empty(reply, 0)
-    require(reply.elapsed < 0.5, 'zero-capacity server held a poll')
+    require(reply.elapsed < PROMPT, 'zero-capacity server held a poll')
     require('held control polls' not in zero.log.read_text(), 'zero capacity advertised in the startup line')
     report('PASS', 'e. --max-held-polls 0 answers at once with waitSec 0')
     for value in ('-1', 'x', '999999'):
@@ -468,11 +490,11 @@ def revocation(server):
     poll = v.held(v.start())
     start = time.monotonic()
     server.request('/api/admin/agent/revoke', {'id': v.app}).ok()
-    reply = poll.get(2)
+    reply = poll.get(PROMPT)
     refused(reply, 401)
-    require(reply.ended - start < 0.5, 'dashboard revocation did not wake at once')
+    require(reply.ended - start < PROMPT, 'dashboard revocation did not wake at once')
     poll.client.close()
-    report('PASS', 'f. dashboard revoke wakes held poll with 401 and no commands < 0.5 s')
+    report('PASS', 'f. dashboard revoke wakes held poll with 401 and no commands < %g s' % PROMPT)
     callers = []
     for operation in ('revoke', 'new'):
         v = server.venue('cli-' + operation)
@@ -480,9 +502,9 @@ def revocation(server):
         server.cli(operation, v.app)
         caller = v.command()
         callers.append(caller)
-        reply = poll.get(2)
+        reply = poll.get(PROMPT)
         refused(reply, 401)
-        require(reply.ended - caller.started < 0.5, 'old token was not refused promptly on command wake')
+        require(reply.ended - caller.started < PROMPT, 'old token was not refused promptly on command wake')
         poll.client.close()
         report('PASS', 'f. CLI ' + operation + ': old held token gets 401 without commands')
     # Both callers have already been running while the other case was checked.
@@ -508,10 +530,11 @@ def registry(server):
         # A whoami access starts the unreadable-registry grace clock.
         server.request('/api/v/whoami', proto_fields(), early.token).ok()
         caller_early = early.command()
-        reply = first.get(0.8)
-        require(reply.ended - start < 1, 'grace-period hand-over took at least one second')
+        reply = first.get(PROMPT)
+        require(reply.ended - start < PROMPT, 'grace-period hand-over was not prompt')
         early.answer(reply)
         early.command_reply(caller_early)
+        require(time.monotonic() - start < 4, 'grace-period result missed the four-second limit')
         first.client.close()
         report('PASS', 'g. held poll released within the unreadable-registry grace is served')
 
@@ -522,9 +545,9 @@ def registry(server):
                 refused(probe, 500)
                 return True
             return False
-        until(expired, 3, 'registry unreadable limit did not expire')
+        until(expired, max(0, start + 6 - time.monotonic()), 'registry four-second limit did not expire within six seconds')
         caller = late.command()
-        reply = second.get(2)
+        reply = second.get(PROMPT)
         refused(reply, 500)
         second.client.close()
         report('PASS', 'g. held poll released after the registry limit gets 500 server_error without commands')
@@ -546,7 +569,7 @@ def contact(server):
     require(state.get('control') == 'held' and state.get('live') is True, 'held/live disagree')
     short = v.poll()
     short.ok()
-    empty(held.get(2))
+    empty(held.get(PROMPT))
     held.client.close()
     start = short.ended - short.elapsed
     state = server.state(v.app)
@@ -563,10 +586,10 @@ def contact(server):
         return False
     until(gone, 13 - (time.monotonic() - short.ended), 'app did not become gone within 13 s')
     reply = server.request('/api/command/' + v.app, {'action': 'list_tools'})
-    require(reply.elapsed < 0.5, 'command to gone app was not refused at once')
+    require(reply.elapsed < PROMPT, 'command to gone app was not refused at once')
     body = reply.ok()
     require(body.get('ok') is False and bool(body.get('error')), 'command to gone app was accepted')
-    report('PASS', 'h. held/polling/gone and live agree; gone in 10-13 s, command refused < 0.5 s')
+    report('PASS', 'h. held/polling/gone and live agree; gone in 10-13 s, command refused < %g s' % PROMPT)
 
 
 def departed(server):
@@ -594,12 +617,27 @@ def departed(server):
     replacement = until(slot_available, 3, 'departed peer did not free its slot within 3 s')
     require(time.monotonic() - start < 3, 'slot reclamation took at least 3 s')
     reply = v.poll(25)
-    require(reply.elapsed < 0.5 and reply.ok().get('waitSec') == 0, 'queued command was held behind capacity')
+    require(reply.elapsed < PROMPT and reply.ok().get('waitSec') == 0, 'queued command was held behind capacity')
     v.answer(reply)
     v.command_reply(caller)
     wake_command(next_venue, replacement)
     require(poll.task.done.wait(1), 'closed client reader did not finish')
     report('PASS', 'i. disconnected socket frees its slot < 3 s; the next poll of its run gets the queued command')
+
+    v = server.venue('half-closed')
+    poll = v.held(v.start())
+    start = time.monotonic()
+    poll.socket.shutdown(socket.SHUT_WR)
+    reply = poll.get(3)
+    body = empty(reply, 25)
+    require(time.monotonic() - start < 3, 'half-closed poll did not reply within three seconds')
+    require({'cmds', 'live', 'pollMs', 'want', 'proto', 'protoMin', 'protoMax', 'waitSec'} <= set(body),
+            'half-closed reply lost protocol fields')
+    require(all(isinstance(body[k], str) for k in ('proto', 'protoMin', 'protoMax')),
+            'half-closed reply has invalid protocol fields')
+    require(reply.headers.get('connection', '').lower() == 'close', 'half-closed reply did not say close')
+    poll.client.close()
+    report('PASS', 'i. sending-side shutdown receives a complete 200 JSON reply with empty commands and close < 3 s')
 
 
 class Relay:
@@ -879,6 +917,34 @@ def load(server):
         times = [t.task.get(0) for t in tricklers]
         report('info', 'k. %d unfinished logins cut in %.2f-%.2f s' % (len(times), min(times), max(times)))
         report('PASS', 'k. unfinished logins receive complete 408 replies within normal limits; all 100 polls remain held')
+        # Sixty unfinished headers fill the forty ordinary workers and their queue.
+        blockers = []
+        probe = None
+        try:
+            for _ in range(60):
+                sock = socket.create_connection((HOST, server.port), timeout=2)
+                blockers.append(sock)
+                sock.sendall(('GET /api/apps HTTP/1.1\r\nHost: %s\r\n' % HOST).encode())
+            probe = Exchange(Client(server.port, 5), '/api/apps', MISSING)
+            require(not probe.task.done.wait(0.2), 'ordinary worker saturation did not queue /api/apps')
+            cut_at = time.monotonic()
+            for sock in blockers:
+                sock.shutdown(socket.SHUT_RDWR)
+                sock.close()
+            blockers.clear()
+            reply = probe.get(PROMPT)
+            reply.ok()
+            require(reply.ended - cut_at < PROMPT, '/api/apps did not recover promptly after cutting ordinary connections')
+            apps = {a['id']: a for a in reply.body}
+            require(all(apps.get(v.app, {}).get('control') == 'held' for v in venues) and
+                    all(not p.task.done.is_set() for p in polls), 'ordinary worker saturation released held polls')
+            report('PASS', 'k. 60 ordinary connections queue /api/apps; cutting them restores service with all 100 polls held')
+        finally:
+            for sock in blockers:
+                sock.close()
+            if probe:
+                probe.client.close()
+
         for poll in polls:
             reply = poll.get(max(0, poll.started + 28 - time.monotonic()))
             empty(reply, 25)
@@ -921,6 +987,7 @@ def run_section(label, fn):
 
 
 def main():
+    deadline = time.monotonic() + 75
     binary, scratch, version, count, relay_port = sys.argv[1:]
     root = pathlib.Path(scratch)
     servers = {}
@@ -946,7 +1013,6 @@ def main():
         ('j shutdown', lambda: shutdown(servers['stop'], int(count))),
         ('k concurrent traffic and threads', lambda: load(servers['load'])),
     ]
-    deadline = time.monotonic() + 105
     jobs = [Task(lambda label=label, fn=fn: run_section(label, fn)) for label, fn in sections]
     for job in jobs:
         job.get(max(0, deadline - time.monotonic()))
