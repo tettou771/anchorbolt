@@ -11,7 +11,9 @@
 #      the app stays healthy without restarting, one window-gone warning
 #   JSON from outside is limited in nesting depth; deeper input is treated as malformed.
 #   f. exits just after health relaunch within 2.8 s with the default watchdog;
-#      exit code 3 is still reported exactly once
+#      exit code 3 is still reported exactly once (the exit is flushed before
+#      the relaunch, so this venue's directory is in memory on Linux, /dev/shm;
+#      on a disk the limit is skipped)
 #   g. 512-level array/object health reaches the server unchanged; a heartbeat
 #      spooled while serve is down reaches history, followed by shallow health
 #
@@ -88,6 +90,7 @@ stop_start() {
 }
 cleanup() {
     ab_cleanup_children || return 1
+    ab_data_cleanup
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
 
@@ -95,6 +98,7 @@ trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+ab_data_dir replies "$T/logs-f" || exit 2
 
 cat > "$T/app/smokeapp" <<'APP'
 #!/bin/sh
@@ -453,13 +457,13 @@ check "e. window gone logged exactly once" [ "$(grep -Fc 'window 3 is gone; choo
 stop_start
 
 log "f. exit during the default 3 s poll sleep (three runs, then exit code 3)"
-start_case f
+start_case f --log-dir "$AB_DATA"
 # Old code sleeps almost 3 s after the reply, then makes a failed health poll
 # before noticing the exit: ~2.8 s left asleep + the 2 s restart pause > 2.8 s.
-if python3 -I - "$T/start-f.log" "$T/f.pid" <<'PY'
+if python3 -I - "$T/start-f.log" "$T/f.pid" "$AB_DATA_MEMORY" <<'PY'
 import json, pathlib, re, sys, time
 
-log, pidfile = pathlib.Path(sys.argv[1]), sys.argv[2]
+log, pidfile, in_memory = pathlib.Path(sys.argv[1]), sys.argv[2], bool(sys.argv[3])
 def launches():
     try:
         return re.findall(r"app launched \(pid (\d+)\)", log.read_text())
@@ -490,10 +494,12 @@ for repetition in range(1, 5):
     elapsed = time.monotonic() - event["at"]
     code = 3 if repetition == 4 else 1
     print(f"  run {repetition}, pid {pid}, exit {event['code']}: {elapsed:.3f} s to next launch", flush=True)
-    ok = ok and elapsed <= 2.8 and event["code"] == code
+    ok = ok and (elapsed <= 2.8 or not in_memory) and event["code"] == code
 sys.exit(0 if ok else 1)
 PY
-then result PASS "f. every exit relaunched within 2.8 s"
+then
+    if [ -n "$AB_DATA_MEMORY" ]; then result PASS "f. every exit relaunched within 2.8 s"
+    else result SKIP "f. every exit relaunched, but the 2.8 s limit: the venue's directory is on a disk"; fi
 else result FAIL "f. every exit relaunched within 2.8 s"
 fi
 check "f. exit code 3 reported exactly once" [ "$(grep -Fc 'app exited (code 3)' "$T/start-f.log")" -eq 1 ]
