@@ -43,7 +43,7 @@ used = {int(port) for port in sys.argv[5:]}
 
 # The kernel hands out source ports of outgoing connections from this range
 # (Linux; skipped where /proc lacks it). A port picked there can be taken by
-# some connection before the smoke's server binds it.
+# some connection before the server under test binds it.
 def ephemeral():
     try:
         with open("/proc/sys/net/ipv4/ip_local_port_range") as f:

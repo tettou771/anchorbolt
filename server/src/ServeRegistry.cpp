@@ -14,6 +14,7 @@
 #include "Oidc.h"
 #include "ScheduledHours.h"
 #include "Token.h"
+#include "LogThrottle.h"
 #include "common/Control.h"
 #include "common/MessageText.h"
 
@@ -210,9 +211,23 @@ void loadAppRegistry(const fs::path& dataDir, int offlineAfterSec) {
         bool hidden = hiddenIds.count(id) > 0;
         if (!hidden && !agentIds.count(id)) continue;   // revoked & not hidden -> drop
         auto& st = g_apps[id];
-        st.lastSeenUnix = e.value("lastSeen", (int64_t)0);
+        string wrong;
+        auto readTime = [&](const char* field) -> int64_t {
+            constexpr uint64_t lastSecond = 253402300799;  // end of year 9999
+            if (!e.contains(field)) return 0;
+            uint64_t value = jsafe::u64(e, field, lastSecond + 1);
+            if (value <= lastSecond) return (int64_t)value;
+            if (!wrong.empty()) wrong += ", ";
+            wrong += field;
+            return 0;
+        };
+        st.lastSeenUnix = readTime("lastSeen");
         st.aliveMs = st.lastSeenUnix * 1000;
-        st.lastStopUnix = e.value("lastStop", (int64_t)0);
+        st.lastStopUnix = readTime("lastStop");
+        auto path = appsRegistryPath(dataDir);
+        if (!wrong.empty() && registryLogThrottle().record(Json::array({path.string(), id}).dump()))
+            logError("anchorbolt") << path.string() << ": the entry '" << token::plainText(id)
+                << "' has invalid timestamps, which are ignored: " << wrong;
         // Where the offline watcher goes on from (hours::restore): offline
         // and announced at the last flush, or online with a grace.
         {

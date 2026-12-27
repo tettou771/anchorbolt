@@ -258,7 +258,7 @@ bool savePairTokenFile(const fs::path& file, const string& appId,
 // Why a bootstrap request (pair, whoami) failed, for the person at the
 // terminal: the server's message, or what a 404 or no answer means.
 string bootstrapError(const string& what, const string& serverUrl, const tcx::curl::HttpResponse& res) {
-    if (res.statusCode == 0) return "server " + serverUrl + " unreachable";
+    if (res.statusCode == 0) return "server " + urlForDisplay(serverUrl) + " unreachable";
     Json j = jsafe::parse(res.body);
     string why = venueRefusal(res.statusCode, j);
     if (why.empty()) why = replyError(j, res.body);

@@ -2174,9 +2174,9 @@ for O_CASE in flat mixed config-app marker; do
     DATA=$T/o-$O_CASE
     mkdir -p "$DATA"
     if [ "$O_CASE" = marker ]; then
-        "$SBIN" token operator new migrationadmin --role admin --data "$DATA" > "$T/o-marker-operator.out"
+        "$SBIN" token operator new migrationadmin --role admin --data "$DATA" > "$T/o-marker-operator.token"
         expect "operator created for unfinished migration" "$?" '^0$'
-        O_MARKER_OPERATOR=$(grep -o 'op-[0-9a-f]*' "$T/o-marker-operator.out" | head -1)
+        O_MARKER_OPERATOR=$(grep -o 'op-[0-9a-f]*' "$T/o-marker-operator.token" | head -1)
         expect "unfinished migration has an operator token" "$(test -n "$O_MARKER_OPERATOR"; echo $?)" '^0$'
         mkdir -p "$DATA/state" "$DATA/apps"
         touch "$DATA/config/migrating"
@@ -2216,11 +2216,11 @@ fi
 
 if [ -n "${ANCHORBOLT_SERVER_0_15_0:-}" ]; then
     DATA=$T/o-upgrade
-    "$ANCHORBOLT_SERVER_0_15_0" token agent new upgraded --data "$DATA" > "$T/o-old-agent.out"
+    "$ANCHORBOLT_SERVER_0_15_0" token agent new upgraded --data "$DATA" > "$T/o-old-agent.token"
     expect "0.15.0 creates a flat agent" "$?" '^0$'
-    "$ANCHORBOLT_SERVER_0_15_0" token operator new upgradeadmin --role admin --data "$DATA" > "$T/o-old-operator.out"
+    "$ANCHORBOLT_SERVER_0_15_0" token operator new upgradeadmin --role admin --data "$DATA" > "$T/o-old-operator.token"
     expect "0.15.0 creates a flat operator" "$?" '^0$'
-    O_OPERATOR=$(grep -o 'op-[0-9a-f]*' "$T/o-old-operator.out" | head -1)
+    O_OPERATOR=$(grep -o 'op-[0-9a-f]*' "$T/o-old-operator.token" | head -1)
     expect "0.15.0 provides an operator token" "$(test -n "$O_OPERATOR"; echo $?)" '^0$'
     printf '{"upgraded":"east"}\n' > "$DATA/groups.json"
     python3 -I - "$DATA/shares.json" <<'PYSHARE'

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The smokes also run on macOS, whose /bin/bash is 3.2. That version
-# brace-expands {a,b} in a double-quoted argument of a command substitution
-# that is itself in double quotes, so the command gets a broken argument
-# (JSON, mostly). Put such text in a variable first. Strings that span
-# lines (without a trailing backslash) are not checked.
+# Check two bash 3.2 hazards: brace expansion in nested double quotes, and
+# here-documents in command substitutions. Put brace text in a variable;
+# move unsafe here-documents to their own file or use read/a temporary file.
+# The brace check skips strings spanning lines without a trailing backslash.
+# This is no parser: the macOS job parses all scripts with the real /bin/bash.
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 cd -- "$repo_root"
 export LC_ALL=C
@@ -130,6 +130,145 @@ def logical_lines(text):
         yield first, pending
 
 
+def balanced(body):
+    # Replay the body without here-document or comment recognition.
+    i, quote, depth = 0, None, 0
+    while i < len(body):
+        c = body[i]
+        if quote == "'":
+            if c == quote:
+                quote = None
+        elif c == "\\":
+            i += 2
+            continue
+        elif quote:
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+        i += 1
+    return quote is None and depth == 0
+
+
+def unsafe_heredocs(text):
+    pending, found = [], []
+
+    def delimiter(i):
+        while i < len(text):
+            if text[i] in " \t":
+                i += 1
+            elif text.startswith("\\\n", i):
+                i += 2
+            else:
+                break
+        start, word, quote = i, "", None
+        while i < len(text):
+            c = text[i]
+            if quote == "'":
+                if c == quote:
+                    quote = None
+                else:
+                    word += c
+            elif c == "\\" and i + 1 < len(text):
+                following = text[i + 1]
+                if not quote or following in '$`"\\\n':
+                    if following != "\n":
+                        word += following
+                    i += 2
+                    continue
+                word += c
+            elif quote:
+                if c == quote:
+                    quote = None
+                else:
+                    word += c
+            elif c in "'\"":
+                quote = c
+            elif c in " \t\n;&|()<>":
+                break
+            else:
+                word += c
+            i += 1
+        return i, word if i > start else None
+
+    def bodies(i):
+        # Redirections on one command line consume bodies in source order.
+        for marker, tabs, number, substitution, double in pending:
+            body = []
+            while i < len(text):
+                end = text.find("\n", i)
+                end = len(text) if end < 0 else end + 1
+                line = text[i:end]
+                i = end
+                if (line.lstrip("\t") if tabs else line).rstrip("\n") == marker:
+                    break
+                body.append(line)
+            if substitution and (double or not balanced("".join(body))):
+                found.append(number)
+        pending.clear()
+        return i
+
+    def scan(i, stop=None, substitution=False, double=False, arithmetic=False):
+        quote = None
+        while i < len(text):
+            c = text[i]
+            if quote == "'":
+                if c == quote:
+                    quote = None
+            elif c == "\\":
+                i += 2
+                continue
+            elif c == "\n" and not quote:
+                i = bodies(i + 1)
+                continue
+            elif c == "`":
+                if stop == "`":
+                    return i + 1
+                i = scan(i + 1, "`", True, double or quote == '"')
+                continue
+            elif text.startswith("$((", i):
+                i = scan(i + 2, ")", substitution, double, True)
+                continue
+            elif text.startswith("$(", i):
+                i = scan(i + 2, ")", True, double or quote == '"')
+                continue
+            elif quote:
+                if c == quote:
+                    quote = None
+            elif c in "'\"":
+                quote = c
+            elif c == "#" and (i == 0 or text[i - 1] in " \t\n;&|()"):
+                end = text.find("\n", i)
+                i = len(text) if end < 0 else end
+                continue
+            elif text.startswith("<<<", i):
+                i += 3
+                continue
+            elif text.startswith("<<", i) and not arithmetic:
+                number = text.count("\n", 0, i) + 1
+                tabs = text.startswith("<<-", i)
+                i, marker = delimiter(i + (3 if tabs else 2))
+                if marker is not None:
+                    pending.append((marker, tabs, number, substitution, double))
+                continue
+            elif c == stop:
+                return i + 1
+            elif c == "(":
+                i = scan(i + 1, ")", substitution, double, arithmetic or text.startswith("((", i))
+                continue
+            i += 1
+        return i
+
+    scan(0)
+    return found
+
+
 # Assemble the unsafe samples so the check does not flag its own fixtures.
 dq = chr(34)
 click = r'{\"tool\":\"tc_mouse_click\",\"args\":{\"x\":$i,\"y\":20,\"button\":0}}'
@@ -155,6 +294,54 @@ for name, sample, expected in samples:
     if unsafe(sample) != expected:
         sys.exit("bash 3.2 check: self-test failed: " + name)
 
+
+def heredoc(body, double=False, marker="'PY'", closing="PY", operator="<<", backquote=False):
+    start, end = ("`", "`") if backquote else ("$(", ")")
+    value = start + "cat " + operator + marker + "\n" + body + "\n" + closing + "\n" + end
+    return "value=" + (dq + value + dq if double else value) + "\n"
+
+
+old_body = "fields = re.compile(rb'''(?P<quote>[\"']?)''')"
+heredoc_samples = [
+    ("lucky bytes literal", heredoc("a = (b'(', 1)"), []),
+    ("quoted bytes literal", heredoc("a = (b'(', 1)", double=True), [1]),
+    ("quoted silent corruption", heredoc('say "it\'s" )', double=True), [1]),
+    ("old token guard body", heredoc(old_body), [1]),
+    ("old token guard form", "exec python3 -I -c " + heredoc(old_body, double=True)[6:], [1]),
+    ("balanced body", heredoc('print("ok", (1 + 2))'), []),
+    ("quoted balanced body", heredoc('print("ok")', double=True), [1]),
+    ("unquoted delimiter", heredoc("(", marker="PY"), [1]),
+    ("double-quoted delimiter", heredoc("'", marker='"PY"'), [1]),
+    ("escaped delimiter", heredoc('"', marker=r"\PY"), [1]),
+    ("mixed delimiter", heredoc(")", marker="P'Y'"), [1]),
+    ("here-string", 'value="$(cat <<< "text")"\n', []),
+    ("arithmetic shift", 'value="$(echo $((1 << 2)))"\n' + heredoc("("), [2]),
+    ("arithmetic command", 'value="$( ((n = 1 << 2)); echo "$n")"\n' + heredoc("("), [2]),
+    ("comment", "# " + heredoc("(", double=True), []),
+    ("inline comment", "echo ok # " + heredoc("(", double=True), []),
+    ("after comment", "# ignored\n" + heredoc("("), [2]),
+    ("single-quoted text", "echo '" + heredoc("(", marker="PY", double=True) + "'\n", []),
+    ("tab-stripped", heredoc("\t(", operator="<<-", closing="\tPY"), [1]),
+    ("balanced tab-stripped", heredoc("\t()", operator="<<-", closing="\tPY"), []),
+    ("two redirections", "value=$(cat <<A <<'B'\n()\nA\n(\nB\n)\n", [1]),
+    ("two commands", "value=$(cat <<A\n()\nA\ncat <<B\n'\nB\n)\n", [4]),
+    ("two unsafe bodies", "value=$(cat <<A <<B\n(\nA\n)\nB\n)\n", [1, 1]),
+    ("early close", heredoc(")("), [1]),
+    ("body hash is literal", heredoc("# '"), [1]),
+    ("escaped quotes and parens", heredoc(r'''\' \" \( \)'''), []),
+    ("single quote keeps backslash", heredoc("'\\'()"), []),
+    ("backquotes", heredoc("(", backquote=True), [1]),
+    ("balanced backquotes", heredoc("()", backquote=True), []),
+    ("quoted backquotes", heredoc("()", backquote=True, double=True), [1]),
+    ("multiline substitution", "value=$(\ncat <<PY\n(\nPY\n)\n", [2]),
+    ("continued delimiter", "value=$(cat <<\\\n  'PY'\n(\nPY\n)\n", [1]),
+    ("nested substitution", 'value="$(echo ' + heredoc("()")[6:].rstrip() + ')"\n', [1]),
+    ("plain here-document", "cat <<PY\n" + heredoc("(", double=True) + "PY\n", []),
+]
+for name, sample, expected in heredoc_samples:
+    if unsafe_heredocs(sample) != expected:
+        sys.exit("bash 3.2 check: self-test failed: " + name)
+
 count = 0
 paths = []
 for root, dirs, files in os.walk("scripts/dev", followlinks=False):
@@ -163,10 +350,15 @@ for root, dirs, files in os.walk("scripts/dev", followlinks=False):
 for path in sorted(paths):
     if path.is_symlink():
         continue
-    for number, line in logical_lines(path.read_text(encoding="utf-8")):
+    text = path.read_text(encoding="utf-8")
+    for number, line in logical_lines(text):
         if unsafe(line):
             print(f"{path}:{number}: {line}")
             count += 1
+    for number in unsafe_heredocs(text):
+        print(f"{path}:{number}: bash 3.2 unsafe here-document in command substitution; "
+              "move it to its own file, or use read/a temporary file")
+        count += 1
 if count:
     sys.exit(1)
 print("bash 3.2 check: ok")

@@ -963,10 +963,10 @@ live = "".join("1" if alive(o["access_token"]) else "0" for o in good)
 print(len(good), live or "-", len({o["refresh_token"] for o in good}), good[-1]["refresh_token"] if good else "-")
 EOF
 again() {
-    if ! python3 -I "$T/again.py" "$PORT" "$RT" "$C1" "$@" > "$T/again.out" 2> "$T/again.err"; then
+    if ! python3 -I "$T/again.py" "$PORT" "$RT" "$C1" "$@" > "$T/again.token" 2> "$T/again.err"; then
         result FAIL "$(cat "$T/again.err")"; exit 1
     fi
-    read -r OK LIVE NEXT RT < "$T/again.out"
+    read -r OK LIVE NEXT RT < "$T/again.token"
 }
 ones() { printf '1%.0s' $(seq "$1"); }
 connect "$T/root" root "$C1" read; GRANT=$(newest)
@@ -986,10 +986,10 @@ sleep 4
 refresh "$NEW" "$C1"
 check "j11d ...one used again after the grace still ends the login" eval 'error_is 400 invalid_grant && mcp_dead "$AT" && ! stored "$GRANT"'
 connect "$T/root" root "$C1" read; GRANT=$(newest)
-if ! python3 -I "$T/rotate.py" "$PORT" "$RT" "$C1" 32 > "$T/rotate.out" 2> "$T/rotate.err"; then
+if ! python3 -I "$T/rotate.py" "$PORT" "$RT" "$C1" 32 > "$T/rotate.token" 2> "$T/rotate.err"; then
     result FAIL "j14 $(cat "$T/rotate.err")"; exit 1
 fi
-read -r RT AT < "$T/rotate.out"
+read -r RT AT < "$T/rotate.token"
 OLD=$RT; refresh "$RT" "$C1"
 check "j14 32 tokens replaced within one grace: the current one stays" eval \
     'is "$CODE" 200 && is "$(j .refresh_token)" "$OLD" && mcp_ok "$(j .access_token)"'

@@ -295,6 +295,7 @@ void eventLog(const string& msg, bool echo = true);
 Json venueRequest(Json body = Json::object());
 bool noteProtocol(const Json& reply);
 string venueRefusal(int status, const Json& reply);
+string urlForDisplay(const string& url);
 string replyError(const Json& reply, const string& body);
 void noteVersionMismatch(const string& channel, int status, const string& why);
 void noteServerTakesUs();

@@ -1520,8 +1520,13 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         Json body;
         if (!parseBody(req, res, body)) return;
         Stored how;
-        if (!token::revokeShare(dataDir.string(), body.value("id", ""), &how)) {
-            if (how == Stored::NotFound) { res.status = 404; res.set_content("not found", "text/plain"); }
+        size_t uniqueLength = 0;
+        if (!token::revokeShare(dataDir.string(), body.value("id", ""), &how, &uniqueLength)) {
+            if (uniqueLength) {
+                res.status = 409;
+                res.set_content("the id matches more than one share link: give at least " +
+                                to_string(uniqueLength) + " characters", "text/plain");
+            } else if (how == Stored::NotFound) { res.status = 404; res.set_content("not found", "text/plain"); }
             else operatorStored(res, how);
             return;
         }

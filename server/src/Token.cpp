@@ -27,6 +27,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -110,15 +111,53 @@ bool registryMissing(const fs::path& path) {
     return !fs::is_symlink(fs::symlink_status(dir, ec)) || fs::is_directory(dir, ec);
 }
 
-bool validShare(const Json& e) {
-    auto it = e.find("expires");
-    return e.is_object() && it != e.end() && it->is_number_integer();
+enum class Expiry { Absent, Value, Invalid };
+
+Expiry readExpiry(const Json& entry, int64_t& value) {
+    if (!entry.is_object()) return Expiry::Invalid;
+    auto it = entry.find("expires");
+    if (it == entry.end()) return Expiry::Absent;
+    if (!it->is_number_integer()) return Expiry::Invalid;
+    if (it->is_number_unsigned() && jsafe::u64(entry, "expires") > (uint64_t)numeric_limits<int64_t>::max())
+        return Expiry::Invalid;
+    value = jsafe::i64(entry, "expires");
+    return Expiry::Value;
+}
+
+bool validShare(const Json& entry) {
+    int64_t value = 0;
+    return readExpiry(entry, value) == Expiry::Value;
+}
+
+// Adjacent sorted keys have the longest shared prefixes, including malformed entries.
+map<string, size_t> shareIdLengths(const Json& shares) {
+    map<string, size_t> lengths;
+    for (auto& [key, entry] : shares.items()) lengths[key] = 12;
+    for (auto it = lengths.begin(); it != lengths.end(); ++it) {
+        auto after = next(it);
+        if (after == lengths.end()) break;
+        size_t n = 0;
+        while (n < min(it->first.size(), after->first.size()) && it->first[n] == after->first[n]) ++n;
+        it->second = max(it->second, n + 1);
+        after->second = max(after->second, n + 1);
+    }
+    return lengths;
 }
 
 void checkRegistryEntries(const fs::path& path, const Json& j) {
     bool apps = path.filename() == "apps.json", shares = path.filename() == "shares.json";
-    if (!apps && !shares) return;
+    bool sessions = path.filename() == "sessions.json";
+    if (!apps && !shares && !sessions) return;
+    auto lengths = shares ? shareIdLengths(j) : map<string, size_t>{};
     for (auto& [key, e] : j.items()) {
+        if (sessions) {
+            int64_t exp = 0;
+            if (readExpiry(e, exp) == Expiry::Invalid &&
+                registryLogThrottle().record(Json::array({path.string(), key}).dump()))
+                logError("anchorbolt") << path.string() << ": a session of '"
+                    << token::plainText(jsafe::str(e, "name")) << "' has an expiry that is not valid and is removed";
+            continue;
+        }
         string fields;
         bool valid = shares ? validShare(e) : e.is_object();
         if (apps && e.is_object()) for (const char* field : {"token", "group", "hidden", "description", "scheduledHours"}) {
@@ -133,7 +172,7 @@ void checkRegistryEntries(const fs::path& path, const Json& j) {
         }
         if ((!valid || !fields.empty()) && registryLogThrottle().record(Json::array({path.string(), key}).dump()))
             logError("anchorbolt") << path.string() << ": the entry '"
-                << (apps ? token::plainText(key) : key.substr(0, 12))
+                << token::plainText(apps ? key : key.substr(0, lengths.at(key)))
                 << (fields.empty() ? "' is not valid and is ignored" : "' has fields of the wrong type, which are ignored: " + fields);
     }
 }
@@ -512,8 +551,9 @@ bool holdsCredential(const Json& ops, const Json& sessions, const string& name, 
     if (tok.rfind("os-", 0) != 0) return false;
     auto session = sessions.find(hash);
     if (session == sessions.end() || !session->is_object() || jsafe::str(*session, "name") != name) return false;
-    int64_t exp = jsafe::i64(*session, "expires");
-    return exp == 0 || (int64_t)time(nullptr) < exp;
+    int64_t exp = 0;
+    auto expiry = readExpiry(*session, exp);
+    return expiry == Expiry::Absent || (expiry == Expiry::Value && (int64_t)time(nullptr) < exp);
 }
 
 // Keep the CLI's refusal details and the previous binding under the same lock
@@ -1083,35 +1123,36 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok, bool
     // dead and prune it lazily so revocation stays instant here too.
     Json sessions;
     if (loadRegistryEx(sessionsPath(dataDir), sessions) == Reg::Bad) return bad();
-    if (sessions.contains(hash) && sessions[hash].is_object()) {
+    if (sessions.contains(hash)) {
         int64_t now = (int64_t)time(nullptr);
-        int64_t exp = jsafe::i64(sessions[hash], "expires");
+        int64_t exp = 0;
+        auto expiry = readExpiry(sessions[hash], exp);
         string name = jsafe::str(sessions[hash], "name");
         bool member = ops.contains(name) && ops[name].is_object();
         // The common case reads only: a live session of a live operator.
-        if (exp != 0 && now < exp && member) return operatorFrom(dataDir, name, ops[name]);
+        if (expiry == Expiry::Value && now < exp && member) return operatorFrom(dataDir, name, ops[name]);
         // Writes go under the sessions lock, on a fresh copy of the file.
         RegistryLock lock(sessionsGate, fs::path(dataDir) / "sessions.lock");
         if (lock.state() != Stored::Ok) {
             logError("anchorbolt") << lock.problem();
-            return exp == 0 && member ? bad() : nullopt;
+            return expiry == Expiry::Absent && member ? bad() : nullopt;
         }
         if (loadRegistryEx(sessionsPath(dataDir), sessions) == Reg::Bad) return bad();
-        if (!sessions.contains(hash) || !sessions[hash].is_object()) return nullopt;
-        exp = jsafe::i64(sessions[hash], "expires");
+        if (!sessions.contains(hash)) return nullopt;
+        expiry = readExpiry(sessions[hash], exp);
         name = jsafe::str(sessions[hash], "name");
         member = ops.contains(name) && ops[name].is_object();
-        if (exp == 0 && member) {
+        if (expiry == Expiry::Absent && member) {
             // A session from before expiry existed: its window starts now.
             sessions[hash]["expires"] = now + kSessionTtlSec;
             if (!saveRegistry(dataDir, sessionsPath(dataDir), sessions)) return bad();
             return operatorFrom(dataDir, name, ops[name]);
         }
-        if (exp != 0 && now < exp && member) return operatorFrom(dataDir, name, ops[name]);
+        if (expiry == Expiry::Value && now < exp && member) return operatorFrom(dataDir, name, ops[name]);
         // An orphan is pruned only on an operators.json that was read: one
         // that looked missing (on Windows, also for a moment during a
         // replace) proves nothing about this session.
-        if (opsRead == Reg::Ok || (exp != 0 && now >= exp)) {
+        if (opsRead == Reg::Ok || expiry == Expiry::Invalid || (expiry == Expiry::Value && now >= exp)) {
             sessions.erase(hash);
             saveRegistry(dataDir, sessionsPath(dataDir), sessions);
         }
@@ -1121,7 +1162,8 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok, bool
     Json shares;
     if (loadRegistryEx(sharesPath(dataDir), shares) == Reg::Bad) return bad();
     if (shares.contains(hash) && validShare(shares[hash])) {
-        int64_t exp = jsafe::i64(shares[hash], "expires");
+        int64_t exp = 0;
+        readExpiry(shares[hash], exp);
         if (exp == 0 || (int64_t)time(nullptr) < exp)
             return shareFrom(dataDir, hash, shares[hash]);
         RegistryLock lock(sharesGate, fs::path(dataDir) / "shares.lock");
@@ -1129,7 +1171,7 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok, bool
         if (loadRegistryEx(sharesPath(dataDir), shares) == Reg::Bad) return bad();
         auto it = shares.find(hash);
         if (it != shares.end() && validShare(*it)) {
-            exp = jsafe::i64(*it, "expires");
+            readExpiry(*it, exp);
             if (exp != 0 && (int64_t)time(nullptr) >= exp) {
                 shares.erase(it);
                 saveRegistry(dataDir, sharesPath(dataDir), shares);
@@ -1169,12 +1211,14 @@ Json listShares(const string& dataDir, Stored* how) {
     int64_t now = (int64_t)time(nullptr);
     Json out = Json::array();
     bool changed = false;
+    auto lengths = shareIdLengths(shares);
     for (auto it = shares.begin(); it != shares.end();) {
         if (!validShare(*it)) { ++it; continue; }
-        int64_t exp = jsafe::i64(*it, "expires");
+        int64_t exp = 0;
+        readExpiry(*it, exp);
         if (exp != 0 && now >= exp) { it = shares.erase(it); changed = true; continue; }
         auto op = shareFrom(dataDir, it.key(), *it);
-        out.push_back({{"id", it.key().substr(0, 12)},
+        out.push_back({{"id", it.key().substr(0, lengths.at(it.key()))},
                        {"scope", op.scope},
                        {"expires", exp},
                        {"created", jsafe::str(*it, "created")}});
@@ -1185,8 +1229,9 @@ Json listShares(const string& dataDir, Stored* how) {
     return out;
 }
 
-bool revokeShare(const string& dataDir, const string& hashPrefix, Stored* how) {
+bool revokeShare(const string& dataDir, const string& hashPrefix, Stored* how, size_t* uniqueLength) {
     resetChange();
+    if (uniqueLength) *uniqueLength = 0;
     if (how) *how = Stored::NotFound;
     if (hashPrefix.empty()) return false;   // an empty prefix would match the first share
     RegistryLock lock(sharesGate, fs::path(dataDir) / "shares.lock");
@@ -1199,13 +1244,27 @@ bool revokeShare(const string& dataDir, const string& hashPrefix, Stored* how) {
     if (how) *how = Stored::Failed;
     Json shares;
     if (loadForChange(sharesPath(dataDir), shares) == Reg::Bad) return false;
-    for (auto it = shares.begin(); it != shares.end(); ++it) {
-        if (it.key().rfind(hashPrefix, 0) == 0) {
-            shares.erase(it);
-            if (!saveForChange(dataDir, sharesPath(dataDir), shares, Durability::DurableEnd)) return false;
-            if (how) *how = Stored::Ok;
-            return true;
+    vector<string> matches;
+    if (shares.contains(hashPrefix)) matches.push_back(hashPrefix);
+    else for (auto& [key, entry] : shares.items())
+        if (key.rfind(hashPrefix, 0) == 0) matches.push_back(key);
+    if (matches.size() > 1) {
+        sort(matches.begin(), matches.end());
+        size_t needed = 0;
+        for (size_t i = 1; i < matches.size(); ++i) {
+            size_t n = 0;
+            while (n < min(matches[i - 1].size(), matches[i].size()) && matches[i - 1][n] == matches[i][n]) ++n;
+            needed = max(needed, n + 1);
         }
+        if (uniqueLength) *uniqueLength = needed;
+        g_registryProblem = "the id matches more than one share link: give at least " + to_string(needed) + " characters";
+        return false;
+    }
+    if (!matches.empty()) {
+        shares.erase(matches.front());
+        if (!saveForChange(dataDir, sharesPath(dataDir), shares, Durability::DurableEnd)) return false;
+        if (how) *how = Stored::Ok;
+        return true;
     }
     if (!syncRegistryDirectory(sharesPath(dataDir))) return false;
     if (how) *how = Stored::NotFound;
@@ -1432,8 +1491,9 @@ namespace {
 bool pruneSessions(Json& sessions, int64_t now) {
     bool changed = false;
     for (auto it = sessions.begin(); it != sessions.end();) {
-        int64_t exp = jsafe::i64(*it, "expires");
-        if (exp != 0 && now >= exp) {
+        int64_t exp = 0;
+        auto expiry = readExpiry(*it, exp);
+        if (expiry == Expiry::Invalid || (expiry == Expiry::Value && now >= exp)) {
             it = sessions.erase(it);
             changed = true;
         } else ++it;

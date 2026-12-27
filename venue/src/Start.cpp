@@ -388,7 +388,7 @@ int cmdStart(const vector<string>& args) {
     if (opt.noServer) {
         if (!opt.serverUrl.empty()) {
             logWarning("anchorbolt")
-                << "--server " << opt.serverUrl
+                << "--server " << urlForDisplay(opt.serverUrl)
                 << " ignored: --no-server forces local-only supervision";
         }
         opt.serverUrl.clear();
@@ -416,9 +416,11 @@ int cmdStart(const vector<string>& args) {
     bool resolvedId = false;
 
     if (serverMismatch) {
+        string savedDisplay = urlForDisplay(saved.serverUrl), serverDisplay = urlForDisplay(opt.serverUrl);
         string mismatchMsg =
-            "anchorbolt start: this app was paired with " + saved.serverUrl +
-            "\n  but --server is " + opt.serverUrl +
+            "anchorbolt start: this app was paired with " + savedDisplay +
+            "\n  but --server is " + serverDisplay +
+            (savedDisplay == serverDisplay ? " (the URLs differ in hidden details)" : "") +
             ".\n  The saved token won't authenticate against a different fleet.\n";
         if (!opt.token.empty()) {
             // --token / env supplied: explicit intent, use it and overwrite.
@@ -426,7 +428,7 @@ int cmdStart(const vector<string>& args) {
             resolvedId = true;
         } else if (sysutil::stdinIsTty()) {
             if (!promptOnboard(opt, mismatchMsg)) {
-                cerr << "  cancelled - the identity for " << saved.serverUrl
+                cerr << "  cancelled - the identity for " << urlForDisplay(saved.serverUrl)
                      << " was kept." << endl;
                 return 1;
             }
@@ -595,7 +597,7 @@ int cmdStart(const vector<string>& args) {
         // Each source keeps a delivery cursor (see LogShipper): what the server
         // hasn't confirmed stays pending in the local files and ships later.
         push = make_unique<PushSender>(opt, *g_store);
-        logNotice("anchorbolt") << "pushing to fleet server " << opt.serverUrl
+        logNotice("anchorbolt") << "pushing to fleet server " << urlForDisplay(opt.serverUrl)
                                 << " as '" << opt.appId << "'"
                                 << (opt.denyUpdate ? " (remote update DENIED)" : "")
                                 << (opt.denyReboot ? " (remote reboot DENIED)" : "");

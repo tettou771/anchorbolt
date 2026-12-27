@@ -509,10 +509,10 @@ SECRET=$(capture python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))
 printf '%s\n' "$SECRET" > "$T/secret"
 chmod 600 "$T/secret"
 mode '{}'
-if ! server token operator new alice --role admin --data "$DATA" > "$T/alice.out" 2> "$T/operator.err"; then
+if ! server token operator new alice --role admin --data "$DATA" > "$T/alice.token" 2> "$T/operator.err"; then
     fatal "create alice" "$T/operator.err"
 fi
-OP=$(capture grep -o 'op-[0-9a-f]*' "$T/alice.out")
+OP=$(capture grep -o 'op-[0-9a-f]*' "$T/alice.token")
 [ -n "$OP" ] || fatal "capture alice operator token" "$T/operator.err"
 if server token operator bind-oidc alice --issuer "$ISSUER" --subject user-1 --data "$DATA" \
         > "$T/bind.out" 2> "$T/bind.err"; then
@@ -520,7 +520,7 @@ if server token operator bind-oidc alice --issuer "$ISSUER" --subject user-1 --d
 else
     fatal "bind alice to issuer and user-1" "$T/bind.err"
 fi
-server token operator new bob --role viewer --data "$DATA" > "$T/bob.out" 2> "$T/operator.err" || fatal "create bob" "$T/operator.err"
+server token operator new bob --role viewer --data "$DATA" > "$T/bob.token" 2> "$T/operator.err" || fatal "create bob" "$T/operator.err"
 STATUS=0
 server token operator bind-oidc bob --issuer "$ISSUER" --subject user-1 --data "$DATA" \
     > "$T/bind.out" 2> "$T/bind.err" || STATUS=$?
