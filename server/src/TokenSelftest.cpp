@@ -17,6 +17,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -1490,6 +1491,8 @@ int cmdSelftest(const vector<string>& args) {
                              {"os-orphan", "gone", future},
                              {"os-legacy", "alice", 0}, {"os-bob", "bob", future}})
                         sessions[sha::sha256Hex(tok)] = {{"name", name}, {"expires", expires}};
+                    // Written before sessions had an expiry: no such key.
+                    sessions[sha::sha256Hex("os-legacy")].erase("expires");
                     if (expired) {
                         bool orphan = test.name == "expired missing operator session lookup";
                         sessions[sha::sha256Hex(orphan ? "os-expired-orphan" : "os-expired")] =
@@ -2183,7 +2186,8 @@ int cmdSelftest(const vector<string>& args) {
             Json shares = dir.read("shares"), malformed = Json::object();
             vector<string> tokens;
             for (const string text : {"null", "\"entry\"", "7", "[1]", "{}", "{\"expires\":\"0\"}",
-                                      "{\"expires\":{}}", "{\"expires\":null}", "{\"expires\":true}", "{\"expires\":1.5}"}) {
+                                      "{\"expires\":{}}", "{\"expires\":null}", "{\"expires\":true}", "{\"expires\":1.5}",
+                                      "{\"expires\":9223372036854775808}", "{\"expires\":18446744073709551615}"}) {
                 string tok = "sh-malformed-" + to_string(tokens.size());
                 tokens.push_back(tok);
                 malformed[sha::sha256Hex(tok)] = jsafe::parse(text);
@@ -2202,7 +2206,7 @@ int cmdSelftest(const vector<string>& args) {
                     check("valid share survives malformed neighbors", verifyOperator(d, good).has_value() && statusIs(
                           route.request("/api/me", "abshare=" + good, "", "application/json", "GET"), 200));
                     for (const string& tok : tokens)
-                        check("malformed share refused " + tok, !verifyOperator(d, tok) && statusIs(
+                        check("malformed share refused (sh- length " + to_string(tok.size()) + ")", !verifyOperator(d, tok) && statusIs(
                               route.request("/api/me", "abshare=" + tok, "", "application/json", "GET"), 401));
                     check("negative share expiry stays expired", !verifyOperator(d, "sh-expired") && statusIs(
                           route.request("/api/me", "abshare=sh-expired", "", "application/json", "GET"), 401));
@@ -2237,6 +2241,11 @@ int cmdSelftest(const vector<string>& args) {
                 check("locked share reread preserves malformed entry " + hash.substr(0, 12), !verifyOperator(d, tok) &&
                       reads.calls == 2 && dir.read("shares")[hash].dump() == entry.dump());
             }
+            shares = {{sha::sha256Hex(good), {{"expires", numeric_limits<int64_t>::max()}}}};
+            dir.write("shares", shares.dump());
+            Json listed = listShares(d);
+            check("share expiry at int64 limit is valid", verifyOperator(d, good).has_value() &&
+                  listed.size() == 1 && jsafe::i64(listed[0], "expires") == numeric_limits<int64_t>::max());
         }
         {
             RosterClock clock;
@@ -2342,6 +2351,7 @@ int cmdSelftest(const vector<string>& args) {
                     string message;
                     {
                         CaptureError err;
+                        CaptureOutput out;
                         rc = command == "serve" ? serveimpl::checkServeDataDir(dir.path) :
                              command == "token" ? cmdToken(args) : cmdApprovals(args);
                         message = err.text.str();
@@ -2579,7 +2589,9 @@ int cmdSelftest(const vector<string>& args) {
                     if (missing) fs::remove(dir.path);
                     vector<string> args = {type, "new", "first", "--data", dir.data()};
                     if (type == "operator") args.insert(args.end(), {"--role", "admin"});
-                    check(type + " new writes current layout", cmdToken(args) == 0 &&
+                    int rc;
+                    { CaptureOutput out; CaptureError err; rc = cmdToken(args); }
+                    check(type + " new writes current layout", rc == 0 &&
                           fs::is_regular_file(dir.file(type == "agent" ? "apps" : "operators")) && dataDirProblem(dir.data()).empty());
                     bool flat = false;
                     for (auto& name : names) flat = flat || fs::exists(dir.path / name);
@@ -2700,7 +2712,127 @@ int cmdSelftest(const vector<string>& args) {
                  << chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - began).count()
                  << " ms for all rounds" << endl;
         }
-        for (const string bad : {"garbage\n", "[]\n"}) {
+        {
+            struct Apps {
+                map<string, serveimpl::AppState> saved;
+                Apps() { lock_guard<mutex> lock(serveimpl::g_appsMutex); saved.swap(serveimpl::g_apps); }
+                ~Apps() { lock_guard<mutex> lock(serveimpl::g_appsMutex); saved.swap(serveimpl::g_apps); }
+                void clear() { lock_guard<mutex> lock(serveimpl::g_appsMutex); serveimpl::g_apps.clear(); }
+                Json state(const string& id) {
+                    lock_guard<mutex> lock(serveimpl::g_appsMutex);
+                    const auto& st = serveimpl::g_apps.at(id);
+                    return Json{{"lastSeen", st.lastSeenUnix}, {"lastStop", st.lastStopUnix}, {"aliveMs", st.aliveMs},
+                        {"reported", st.lastSeen != chrono::steady_clock::time_point{}}, {"health", st.health},
+                        {"healthMs", st.healthMs}, {"responding", st.responding}, {"screenshots", st.screenshots},
+                        {"refuses", st.refuses}, {"offline", st.watchOffline}, {"announced", st.offlineAnnounced},
+                        {"outside", st.offlineOutside}, {"grace", st.graceFromStart}, {"untilReport", st.offlineUntilReport},
+                        {"remoteDesktop", st.remoteDesktop}, {"at", st.remoteDesktopMs}, {"lastIds", st.rdLastIds}};
+                }
+            } apps;
+            int64_t seen = (int64_t)time(nullptr) - 120;
+            Json healthy = {{"lastSeen", seen}, {"lastStop", seen}, {"health", {{"app", {{"fps", 60}}}}},
+                {"responding", false}, {"screenshots", false}, {"refuses", Json::array({"reboot"})},
+                {"offline", true}, {"announced", true}, {"outside", true},
+                {"remoteDesktop", {{"at", seen * 1000}, {"tools", Json::array({{{"tool", "rustdesk"},
+                    {"id", "123456789"}, {"version", "1"}, {"config", true}, {"server", "local"}, {"apiServer", "local"}}})},
+                    {"lastIds", {{"rustdesk", "123456789"}}}}}};
+            healthy["remoteDesktop"]["tools"].push_back({{"tool", "anydesk"}, {"alias", "desk@example"}});
+            vector<tuple<string, Json, Json, string>> cases;
+            for (const string field : {"lastSeen", "lastStop"}) {
+                Json missing = healthy;
+                missing.erase(field);
+                cases.emplace_back(field + " missing", missing, missing, "");
+                for (const Json& value : vector<Json>{nullptr, "wrong", true, 1.5, Json::object(), Json::array(),
+                        -1, numeric_limits<int64_t>::min(), 253402300800LL, numeric_limits<int64_t>::max(),
+                        numeric_limits<uint64_t>::max()}) {
+                    Json bad = healthy;
+                    bad[field] = value;
+                    cases.emplace_back(field + " invalid " + value.dump(), bad, missing, field);
+                }
+                for (const Json& value : vector<Json>{0, 1, 253402300799LL, uint64_t(253402300799)}) {
+                    Json valid = healthy;
+                    valid[field] = value;
+                    cases.emplace_back(field + " valid " + value.dump(), valid, valid, "");
+                }
+            }
+            {
+                Json bad = healthy, missing = healthy;
+                bad["lastSeen"] = nullptr; bad["lastStop"] = 253402300800LL;
+                missing.erase("lastSeen"); missing.erase("lastStop");
+                cases.emplace_back("both invalid", bad, missing, "lastSeen, lastStop");
+            }
+            cases.emplace_back("valid", healthy, healthy, "");
+            Json noHeartbeat = healthy;
+            noHeartbeat["health"] = nullptr;
+            cases.emplace_back("no heartbeat yet", noHeartbeat, noHeartbeat, "");
+            for (const auto& [label, bad, missing, fields] : cases) {
+                TempDir dir;
+                string d = dir.data(), admin = mintOperator(d, "alice", "admin", {});
+                mintAgent(d, "health-bad"); mintAgent(d, "health-good");
+                auto path = serveimpl::appsRegistryPath(dir.path);
+                auto load = [&](const Json& entry) {
+                    apps.clear();
+                    { ofstream out(path); out << Json{{"health-bad", entry}, {"health-good", healthy}}.dump(); }
+                    serveimpl::loadAppRegistry(dir.path, 30);
+                    serveimpl::loadKnownAgents(dir.path);
+                };
+                load(missing);
+                Json expected = apps.state("health-bad"), good = apps.state("health-good");
+                string log;
+                bool loaded = false, restored = false;
+                {
+                    CaptureError err;
+                    CaptureOutput out;
+                    try {
+                        load(bad);
+                        load(bad);
+                        loaded = apps.state("health-bad") == expected;
+                        restored = apps.state("health-good") == good;
+                    } catch (...) {}
+                    log = err.text.str() + out.text.str();
+                }
+                check("health loader reads valid times and treats invalid times as missing " + label, loaded && restored &&
+                      expected["lastSeen"] == missing.value("lastSeen", int64_t(0)) &&
+                      expected["lastStop"] == missing.value("lastStop", int64_t(0)));
+                string line = path.string() + ": the entry 'health-bad' has invalid timestamps, which are ignored: " + fields;
+                check("health diagnostic names fields once " + label, fields.empty() ? log.empty() :
+                      log.find(line) != string::npos && log.find(line) == log.rfind(line) &&
+                      log.find("the entry 'health-good'") == string::npos);
+                CodeRoute route(dir.path);
+                string response = route.request("/api/apps", "abtoken=" + admin, "", "application/json", "GET");
+                Json listed = replyBody(response), item;
+                if (listed.is_array()) for (const auto& app : listed)
+                    if (jsafe::str(app, "id") == "health-bad") item = app;
+                bool reported = jsafe::boolean(expected, "reported");
+                check("health cache API remains available " + label, statusIs(response, 200) && listed.size() == 2 &&
+                      jsafe::boolean(item, "reported") == reported && item["health"] == expected["health"] &&
+                      (reported ? jsafe::num(item, "ageSec") >= 120 : jsafe::num(item, "ageSec", -1) == 0 &&
+                          !item.contains("offlineSince") && !item.contains("offlineCause")) &&
+                      jsafe::boolean(item, "offline") == (reported && jsafe::boolean(expected, "offline")) &&
+                      (!jsafe::boolean(item, "offline") || jsafe::str(item, "offlineCause") ==
+                          (jsafe::i64(expected, "lastStop") >= jsafe::i64(expected, "lastSeen") - 15 ? "stop" : "noStop")));
+                if (!bad.contains("lastSeen") || fields.find("lastSeen") != string::npos) {
+                    auto thumbs = serveimpl::appContentDir(dir.path, "health-bad") / "thumbs";
+                    fs::create_directories(thumbs);
+                    tm date{};
+                    date.tm_year = 120; date.tm_mon = 0; date.tm_mday = 1; date.tm_isdst = -1;
+                    int64_t stamp = (int64_t)mktime(&date);
+                    { ofstream out(thumbs / "20200101-000000.jpg"); out << "thumbnail"; }
+                    load(bad);
+                    response = route.request("/api/apps", "abtoken=" + admin, "", "application/json", "GET");
+                    listed = replyBody(response);
+                    if (listed.is_array()) for (const auto& app : listed)
+                        if (jsafe::str(app, "id") == "health-bad") item = app;
+                    check("missing lastSeen recovers from thumbnail " + label, statusIs(response, 200) &&
+                          jsafe::boolean(item, "reported") && jsafe::boolean(item, "offline") &&
+                          jsafe::num(item, "ageSec") > 120 && jsafe::u64(item, "thumbSeq") == 1 &&
+                          jsafe::i64(item, "offlineSince") == stamp &&
+                          jsafe::str(item, "offlineCause") == (jsafe::i64(expected, "lastStop") > 0 ? "stop" : "noStop") &&
+                          item["health"] == healthy["health"]);
+                }
+            }
+        }
+        for (const string bad : {"garbage\n", "[]\n", "null\n", "true\n", "1\n", "1.5\n", "\"text\"\n"}) {
             TempDir dir(true);
             fs::path health = dir.path / "state" / "apps-health.json";
             fs::path aside = health.string() + ".unreadable";
@@ -2861,13 +2993,218 @@ int cmdSelftest(const vector<string>& args) {
             unreadable = true;
             check("readable roster wrong lookup is not unreadable", !resolveAgent(d, "wrong", &unreadable) && !unreadable);
         }
+        {
+            int64_t now = (int64_t)time(nullptr);
+            vector<pair<string, Json>> entries = {
+                {"absent", {{"name", "alice"}}},
+                {"valid", {{"name", "alice"}, {"expires", now + 3600}}},
+                {"maximum", {{"name", "alice"}, {"expires", numeric_limits<int64_t>::max()}}},
+                {"overflow", {{"name", "alice"}, {"expires", (uint64_t)numeric_limits<int64_t>::max() + 1}}},
+                {"expired", {{"name", "alice"}, {"expires", now - 60}}},
+                {"zero", {{"name", "alice"}, {"expires", 0}}},
+                {"negative", {{"name", "alice"}, {"expires", -1}}},
+                {"string", {{"name", "alice"}, {"expires", "0"}}},
+                {"null", {{"name", "alice"}, {"expires", nullptr}}},
+                {"boolean", {{"name", "alice"}, {"expires", true}}},
+                {"fraction", {{"name", "alice"}, {"expires", 1.5}}},
+                {"object", {{"name", "alice"}, {"expires", Json::object()}}},
+                {"list", {{"name", "alice"}, {"expires", Json::array()}}},
+                {"entry", "not an object"},
+                {"name type", {{"name", true}, {"expires", "0"}}},
+                {"name control", {{"name", "alice\n"}, {"expires", "0"}}},
+                {"unsigned", {{"name", "alice"}, {"expires", numeric_limits<uint64_t>::max()}}}
+            };
+            for (const auto& [label, entry] : entries) {
+                TempDir dir;
+                string d = dir.data(), op = mintOperator(d, "alice", "admin", {});
+                mintOperator(d, "bob", "viewer", {});
+                string tok = mintSession(d, "alice"), keep = mintSession(d, "bob");
+                string hash = sha::sha256Hex(tok), keepHash = sha::sha256Hex(keep);
+                Json sessions = dir.read("sessions");
+                sessions[hash] = entry;
+                Json unrelated = {{sha::sha256Hex("os-invalid"), {{"name", "bob"}, {"expires", nullptr}}},
+                                  {sha::sha256Hex("os-expired"), {{"name", "bob"}, {"expires", 1}}}};
+                sessions.update(unrelated);
+                auto unchanged = [&](const Json& saved) {
+                    for (const auto& [key, value] : unrelated.items())
+                        if (!saved.contains(key) || saved[key] != value) return false;
+                    return saved[keepHash] == sessions[keepHash];
+                };
+                bool live = label == "absent" || label == "valid" || label == "maximum";
+                bool invalid = !entry.is_object() || (entry.contains("expires") && !entry["expires"].is_number_integer()) ||
+                               label == "overflow" || label == "unsigned";
+                CodeRoute route(dir.path);
+                string log;
+                bool verified, routed, preserved, replaced, durable, legacy, reread, revoked, failed = true;
+                {
+                    CaptureError err;
+                    CaptureOutput out;
+                    dir.write("sessions", sessions.dump());
+                    {
+                        SaveSpy spy;
+                        verified = verifyOperator(d, tok).has_value() == live;
+                        durable = spy.saves == (label == "valid" || label == "maximum" ? vector<SaveSpy::Save>{} :
+                            vector<SaveSpy::Save>{{"state/sessions.json", Durability::Durable}});
+                    }
+                    Json saved = dir.read("sessions");
+                    legacy = label != "absent" || jsafe::i64(saved[hash], "expires") > now;
+                    preserved = saved.contains(hash) == live && unchanged(saved);
+                    dir.write("sessions", sessions.dump());
+                    routed = statusIs(route.request("/api/me", "abtoken=" + tok, "", "application/json", "GET"), live ? 200 : 401);
+                    saved = dir.read("sessions");
+                    preserved = preserved && saved.contains(hash) == live && unchanged(saved);
+                    dir.write("sessions", sessions.dump());
+                    if (!live) {
+                        FailWrite fail(1);
+                        failed = !verifyOperator(d, tok) && dir.read("sessions") == sessions;
+                    }
+                    Json initial = sessions;
+                    initial[hash] = {{"name", "alice"}, {"expires", 1}};
+                    dir.write("sessions", initial.dump());
+                    {
+                        SecretReads reads;
+                        fileutil::detail::readSecretFileForTest = [&] {
+                            if (++reads.calls == 3) dir.write("sessions", sessions.dump());
+                        };
+                        reread = verifyOperator(d, tok).has_value() == live && reads.calls >= 3;
+                    }
+                    saved = dir.read("sessions");
+                    reread = reread && saved.contains(hash) == live && unchanged(saved);
+                    dir.write("sessions", sessions.dump());
+                    revoked = revokeSession(d, tok, NoChange::CheckOwed) && unchanged(dir.read("sessions"));
+                    dir.write("sessions", sessions.dump());
+                    string replacement;
+                    replaced = !mintOperator(d, "alice", "admin", {}, nullptr, tok, &replacement).empty() &&
+                               !replacement.empty() == live && dir.read("sessions")[keepHash] == sessions[keepHash];
+                    log = err.text.str() + out.text.str();
+                }
+                string line = dir.file("sessions").string() + ": a session of '" + plainText(jsafe::str(entry, "name")) +
+                              "' has an expiry that is not valid and is removed";
+                check("session expiry verify and route " + label, verified && routed && preserved && legacy && durable);
+                check("session expiry is checked again under lock " + label, reread && failed);
+                check("session revocation preserves unrelated invalid and expired entries " + label, revoked);
+                check("replacement checks the session expiry " + label, replaced);
+                check("session expiry diagnostic once " + label, invalid ? log.find(line) != string::npos &&
+                      log.find(line) == log.rfind(line) : log.find(line) == string::npos);
+                bool privateLog = log.find(op) == string::npos;
+                for (const auto& secret : {tok, hash, keep, sha::sha256Hex(keep)})
+                    for (size_t i = 0; i + 12 <= secret.size(); ++i)
+                        privateLog = privateLog && log.find(secret.substr(i, 12)) == string::npos;
+                check("session diagnostics contain no credentials " + label, privateLog);
+            }
+            TempDir dir;
+            string d = dir.data();
+            mintOperator(d, "alice", "admin", {});
+            Json sessions = Json::object(), kept = Json::object();
+            for (const auto& [label, entry] : entries) {
+                string hash = sha::sha256Hex("os-" + secret::mint());
+                sessions[hash] = entry;
+                if (label == "absent" || label == "valid" || label == "maximum") kept[hash] = entry;
+            }
+            dir.write("sessions", sessions.dump());
+            string log, added;
+            bool failed, durable;
+            {
+                CaptureError err;
+                CaptureOutput out;
+                { FailWrite fail(1); failed = mintSession(d, "alice").empty() && dir.read("sessions") == sessions; }
+                SaveSpy spy;
+                added = mintSession(d, "alice");
+                durable = spy.saves == vector<SaveSpy::Save>{{"state/sessions.json", Durability::Durable}};
+                log = err.text.str() + out.text.str();
+            }
+            Json saved = dir.read("sessions");
+            saved.erase(sha::sha256Hex(added));
+            check("session pruning removes only invalid and expired entries with a durable save", failed && durable &&
+                  !added.empty() && saved == kept);
+        }
+        for (size_t common : {size_t(12), size_t(20), size_t(63)}) {
+            TempDir dir;
+            string d = dir.data(), admin = mintOperator(d, "alice", "admin", {});
+            string a(64, 'a'), b = a, c = a;
+            b[common] = 'b';
+            c[11] = 'c';
+            Json shares = {{a, {{"expires", 0}}}, {b, {{"expires", 0}}}, {c, {{"expires", 0}}}};
+            dir.write("shares", shares.dump());
+            CodeRoute route(dir.path);
+            string cookie = "abtoken=" + admin, before = dir.raw("shares");
+            Stored how;
+            size_t needed = 0;
+            check("ambiguous share prefix changes nothing " + to_string(common),
+                  !revokeShare(d, a.substr(0, 12), &how, &needed) && how == Stored::Failed &&
+                  needed == common + 1 && dir.raw("shares") == before);
+            string response = route.request("/api/admin/share/revoke", cookie, Json{{"id", a.substr(0, 12)}}.dump());
+            check("ambiguous share route gives exact 409 " + to_string(common), statusIs(response, 409) &&
+                  response.substr(response.find("\r\n\r\n") + 4) ==
+                  "the id matches more than one share link: give at least " + to_string(common + 1) + " characters" &&
+                  dir.raw("shares") == before);
+            response = route.request("/api/admin/shares", cookie, "", "application/json", "GET");
+            Json listed = replyBody(response);
+            set<string> ids;
+            for (const auto& item : listed) ids.insert(jsafe::str(item, "id"));
+            check("share list supplies distinguishing ids " + to_string(common), statusIs(response, 200) &&
+                  ids == set<string>{a.substr(0, common + 1), b.substr(0, common + 1), c.substr(0, 12)});
+            for (const auto& item : listed)
+                check("dashboard can revoke listed share (id length " + to_string(jsafe::str(item, "id").size()) + ")",
+                      statusIs(route.request("/api/admin/share/revoke", cookie, Json{{"id", item["id"]}}.dump()), 200));
+            check("all listed shares were removed", dir.read("shares").empty());
+        }
+        {
+            TempDir dir;
+            string d = dir.data(), admin = mintOperator(d, "alice", "admin", {});
+            string tok = mintShare(d, {}, 0), hash = sha::sha256Hex(tok), prefix = hash.substr(0, 12);
+            Json shares = dir.read("shares");
+            shares[prefix] = nullptr;
+            string control = "bad\n\t'entry-key";
+            shares[control] = nullptr;
+            string badLong = hash;
+            badLong[20] = hash[20] == 'a' ? 'b' : 'a';
+            shares[badLong] = nullptr;
+            dir.write("shares", shares.dump());
+            CodeRoute route(dir.path);
+            string cookie = "abtoken=" + admin, log;
+            bool refused, listed, revoked;
+            {
+                CaptureError err;
+                CaptureOutput out;
+                Stored how;
+                size_t needed = 0;
+                refused = !revokeShare(d, prefix, &how, &needed) && needed == 21 && dir.read("shares") == shares;
+                auto response = route.request("/api/admin/share/revoke", cookie, Json{{"id", prefix}}.dump());
+                refused = refused && statusIs(response, 409) && dir.read("shares") == shares;
+                Json links = listShares(d);
+                listed = links.size() == 1 && jsafe::str(links[0], "id") == hash.substr(0, 21) &&
+                         verifyOperator(d, tok).has_value();
+                revoked = statusIs(route.request("/api/admin/share/revoke", cookie,
+                    Json{{"id", jsafe::str(links.at(0), "id")}}.dump()), 200) && !dir.read("shares").contains(hash);
+                revoked = revoked && revokeShare(d, badLong.substr(0, 21), &how) && revokeShare(d, prefix, &how);
+                listShares(d);
+                log = err.text.str() + out.text.str();
+            }
+            check("malformed keys participate in share ambiguity and list ids", refused && listed && revoked);
+            for (const auto& id : {prefix, badLong.substr(0, 21), control.substr(0, 12)}) {
+                string line = dir.file("shares").string() + ": the entry '" + plainText(id) + "' is not valid and is ignored";
+                check("malformed share diagnostic uses safe distinguishing id (length " + to_string(id.size()) + ")",
+                      log.find(line) != string::npos && log.find(line) == log.rfind(line));
+            }
+            check("share diagnostics contain no control-key injection or token", log.find(control.substr(0, 12)) == string::npos &&
+                  log.find(tok) == string::npos);
+            // Even an exact stored key remains ambiguous while a longer key starts with it.
+            shares = {{prefix, {{"expires", 0}}}, {hash, {{"expires", 0}}}};
+            dir.write("shares", shares.dump());
+            Stored how;
+            size_t needed = 0;
+            check("short stored key is ambiguous until the longer key is removed",
+                  !revokeShare(d, prefix, &how, &needed) && needed == 13 && dir.read("shares") == shares &&
+                  revokeShare(d, hash.substr(0, 13), &how) && revokeShare(d, prefix, &how) && dir.read("shares").empty());
+        }
         for (bool failLock : {false, true}) {
             TempDir dir(true);
             string d = dir.data();
             mintOperator(d, "alice", "admin", {});
             string session = mintSession(d, "alice");
             Json sessions = dir.read("sessions");
-            sessions[sha::sha256Hex(session)]["expires"] = 0;
+            sessions[sha::sha256Hex(session)].erase("expires");
             dir.write("sessions", sessions.dump());
             string before = dir.raw("sessions");
             bool unreadable = false;
@@ -3169,6 +3506,7 @@ int cmdSelftest(const vector<string>& args) {
             int rc;
             {
                 CaptureError capture;
+                CaptureOutput out;
                 FailWrite fail(3);
                 rc = cmdToken(args);
                 message = capture.text.str();
@@ -3396,10 +3734,10 @@ int cmdSelftest(const vector<string>& args) {
             mintOperator(d, "bob", "viewer", {});
             string s = sessionForCredential(d, t), hash = sha::sha256Hex(s);
             Json sessions = dir.read("sessions");
-            sessions[hash]["expires"] = 0;
+            sessions[hash].erase("expires");
             dir.write("sessions", sessions.dump());
             Stored how;
-            check("legacy session with zero expiry can mint", !mintOwnLoginCode(d, "alice", 600, s, &how).empty() &&
+            check("legacy session with absent expiry can mint", !mintOwnLoginCode(d, "alice", 600, s, &how).empty() &&
                   how == Stored::Ok);
             check("session cannot mint for another name", mintOwnLoginCode(d, "bob", 600, s, &how).empty() &&
                   how == Stored::NotFound);
@@ -3645,7 +3983,7 @@ int cmdSelftest(const vector<string>& args) {
                 string s = "os-" + secret::mint();
                 legacy.push_back(s);
                 oldSessions[sha::sha256Hex(s)] = {{"name", "bob"},
-                    {"created", getTimestampString("%Y-%m-%dT%H:%M:%S")}, {"expires", 0}};
+                    {"created", getTimestampString("%Y-%m-%dT%H:%M:%S")}};
             }
             dir.write("sessions", oldSessions.dump());
             atomic<bool> stop{false};

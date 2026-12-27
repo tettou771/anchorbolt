@@ -415,8 +415,10 @@ std::string mintShare(const std::string& dataDir,
 // Active shares (hash prefix + scope + expiry), pruning expired ones.
 tc::Json listShares(const std::string& dataDir, Stored* how = nullptr);
 
-// Revoke a share by its hash prefix. False if absent or the registry could not be changed.
-bool revokeShare(const std::string& dataDir, const std::string& hashPrefix, Stored* how = nullptr);
+// Revoke a share by its hash prefix. An ambiguous prefix changes nothing and
+// returns Failed with uniqueLength set to the number of characters needed.
+bool revokeShare(const std::string& dataDir, const std::string& hashPrefix, Stored* how = nullptr,
+                 std::size_t* uniqueLength = nullptr);
 
 // Registry locking and single-use code checks, in scratch data directories.
 int cmdSelftest(const std::vector<std::string>& args);
