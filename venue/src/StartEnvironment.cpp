@@ -21,10 +21,20 @@ optional<string> takeEnvironment(const char* name) {
     optional<string> value;
     if (const char* text = getenv(name)) value = text;
 #ifdef _WIN32
-    // Updates both the CRT and Win32 environments, including on removal.
-    int error = _putenv_s(name, "");
+    // Two copies: the C runtime's table (getenv) and the process environment
+    // (Win32), which is the one child processes get. _putenv_s removes from
+    // both, but does nothing at all when its own table does not have the name,
+    // so the process environment is cleaned directly, too. Either call can
+    // report a failure when there was nothing to remove: look afterwards.
+    _putenv_s(name, "");
+    SetEnvironmentVariableA(name, nullptr);
+    char text[2];
+    SetLastError(ERROR_SUCCESS);
+    // An empty value also reads as length 0; only the error tells it from none.
+    bool error = GetEnvironmentVariableA(name, text, sizeof(text)) != 0 ||
+                 GetLastError() != ERROR_ENVVAR_NOT_FOUND || getenv(name);
 #else
-    int error = unsetenv(name);
+    bool error = unsetenv(name) != 0;
 #endif
     if (error) throw runtime_error(string("cannot remove environment variable: ") + name);
     return value;

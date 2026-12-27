@@ -1,6 +1,7 @@
 #include "StartEnvironment.h"
 #include "SysUtil.h"
 
+#include <algorithm>
 #include <iostream>
 #include <set>
 
@@ -15,19 +16,69 @@ using namespace std;
 
 namespace startimpl {
 
-int cmdEnvironmentSelftest(const vector<string>&) {
+namespace {
+const char* const kName = "ANCHORBOLT_ENV_SELFTEST_VALUE";
+
+// What is left of the variable in this process ("" = nothing).
+string leftover() {
+    string left;
+    if (getenv(kName)) left = "the C runtime still has it";
+#ifdef _WIN32
+    char text[128];
+    SetLastError(ERROR_SUCCESS);
+    DWORD count = GetEnvironmentVariableA(kName, text, sizeof(text));
+    DWORD error = GetLastError();
+    if (count != 0 || error != ERROR_ENVVAR_NOT_FOUND) {
+        if (!left.empty()) left += "; ";
+        left += "the process environment still has it (length " + to_string(count) +
+                ", error " + to_string(error) + ")";
+    }
+#endif
+    return left;
+}
+
+#ifdef _WIN32
+// This program again, started with the environment as it is now: what a real
+// start sees at its beginning. Its exit code: 1 missing, 2 empty, 3 a value;
+// plus 10 when something is left after takeEnvironment. -1 = did not run.
+int freshProcess() {
+    vector<wchar_t> exe(32768);
+    DWORD length = GetModuleFileNameW(nullptr, exe.data(), (DWORD)exe.size());
+    if (!length || length >= exe.size()) return -1;
+    wstring line = L"\"" + wstring(exe.data(), length) + L"\" environment-selftest child";
+    line.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.data(), line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &si, &pi)) return -1;
+    DWORD code = (DWORD)-1;
+    if (WaitForSingleObject(pi.hProcess, 30000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 99);
+    WaitForSingleObject(pi.hProcess, 5000);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int)code;
+}
+#endif
+}
+
+int cmdEnvironmentSelftest(const vector<string>& args) {
+    if (args == vector<string>{"child"}) {
+        auto value = takeEnvironment(kName);
+        return (!value ? 1 : value->empty() ? 2 : 3) + (leftover().empty() ? 0 : 10);
+    }
     int checks = 0, failed = 0;
-    auto check = [&](bool ok, const char* label) {
+    auto check = [&](bool ok, const string& label) {
         ++checks;
         if (!ok) { ++failed; cerr << "FAIL: " << label << '\n'; }
     };
-    const char* name = "ANCHORBOLT_ENV_SELFTEST_VALUE";
-    auto original = takeEnvironment(name);
+    auto original = takeEnvironment(kName);
     auto setValue = [&](const char* value) {
 #ifdef _WIN32
-        return _putenv_s(name, value) == 0;
+        return _putenv_s(kName, value) == 0;
 #else
-        return setenv(name, value, 1) == 0;
+        return setenv(kName, value, 1) == 0;
 #endif
     };
     auto childValue = [&]() {
@@ -38,39 +89,59 @@ int cmdEnvironmentSelftest(const vector<string>&) {
 #else
         const string command = "printf '[%s]' \"${ANCHORBOLT_ENV_SELFTEST_VALUE-missing}\"";
 #endif
-        check(sysutil::runCapture(command, out), "child shell succeeds");
+        if (!sysutil::runCapture(command, out)) return string("[the shell failed]");
         return sysutil::trimWs(out);
     };
-    auto gone = [&]() {
-        check(getenv(name) == nullptr, "variable removed from CRT environment");
-#ifdef _WIN32
-        char text[128];
-        SetLastError(ERROR_SUCCESS);
-        DWORD count = GetEnvironmentVariableA(name, text, sizeof(text));
-        check(count == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND,
-              "variable removed from Win32 environment, not merely empty");
-#endif
-        check(childValue() == "[missing]", "child no longer inherits variable");
+    // Take the variable, then look for it everywhere: one line per case.
+    auto take = [&](const string& label, const vector<optional<string>>& allowed) {
+        auto value = takeEnvironment(kName);
+        string wrong;
+        if (find(allowed.begin(), allowed.end(), value) == allowed.end())
+            wrong = value ? "took [" + *value + "]" : string("took nothing");
+        for (const string& more : {leftover(), childValue()}) {
+            if (more.empty() || more == "[missing]") continue;
+            if (!wrong.empty()) wrong += "; ";
+            wrong += more[0] == '[' ? "a child sees " + more : more;
+        }
+        check(wrong.empty(), "take, " + label + ": " + wrong);
     };
+    const string dummy = "dummy-environment-value";
 
-    check(setValue("dummy-environment-value"), "set dummy variable");
-    check(childValue() == "[dummy-environment-value]", "child inherits dummy before consumption");
-    check(takeEnvironment(name) == optional<string>("dummy-environment-value"), "take set value");
-    gone();
-
-    check(setValue(""), "set empty variable");
+    check(setValue(dummy.c_str()) && childValue() == "[" + dummy + "]", "a child inherits the variable before it is taken");
+    take("set", {dummy});
+    take("missing, after set", {nullopt});
 #ifdef _WIN32
-    // The CRT represents an empty value as missing. Also seed a native empty
-    // entry: _putenv_s must remove that from the environment children inherit.
-    check(SetEnvironmentVariableA(name, "") != FALSE, "set native empty variable");
-    auto empty = takeEnvironment(name);
-    check(!empty || empty->empty(), "take empty value (CRT removes empty entries)");
+    // The C runtime cannot hold an empty value it was not started with:
+    // _putenv_s(name, "") removes.
+    check(setValue(""), "set empty through the C runtime");
+    take("empty through the C runtime", {nullopt});
+    // Written past the C runtime: only a program that does this to itself gets
+    // here, so what is taken does not matter, but it has to be gone.
+    check(SetEnvironmentVariableA(kName, "") != FALSE, "set empty natively");
+    take("empty, unknown to the C runtime", {nullopt, string()});
+    take("missing, after empty", {nullopt});
+    check(SetEnvironmentVariableA(kName, dummy.c_str()) != FALSE, "set natively");
+    take("set, unknown to the C runtime", {nullopt, dummy});
+    check(setValue(dummy.c_str()) && SetEnvironmentVariableA(kName, nullptr) != FALSE, "remove natively only");
+    take("known to the C runtime only", {dummy});
+
+    // A process that is started with the variable, as start is.
+    check(SetEnvironmentVariableA(kName, dummy.c_str()) != FALSE, "set for a new process");
+    int seen = freshProcess();
+    check(seen == 3, "new process, set: result " + to_string(seen));
+    check(SetEnvironmentVariableA(kName, "") != FALSE, "set empty for a new process");
+    seen = freshProcess();
+    check(seen == 1 || seen == 2, "new process, empty: result " + to_string(seen));
+    cout << "environment-selftest: a new process with an empty value sees it as "
+         << (seen == 1 ? "missing" : seen == 2 ? "empty" : "result " + to_string(seen)) << endl;
+    SetEnvironmentVariableA(kName, nullptr);
+    seen = freshProcess();
+    check(seen == 1, "new process, missing: result " + to_string(seen));
 #else
-    check(takeEnvironment(name) == optional<string>(""), "empty differs from missing");
+    check(setValue(""), "set empty");
+    take("empty", {string()});
+    take("missing, after empty", {nullopt});
 #endif
-    gone();
-    check(!takeEnvironment(name), "take missing variable");
-    gone();
     if (original) check(setValue(original->c_str()), "restore original selftest variable");
 
     auto unpack = [](const vector<wchar_t>& block) {
