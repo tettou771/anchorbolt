@@ -272,7 +272,8 @@ full path is in the venue's log. When the spool's age or size limit removes held
 images before they are given up, no file of them is kept, and the same `alert` says
 so instead ("The spool limit is removing them before they are given up, so no file
 is kept"); the default 500 MB is about 330 images of 1.5 MB, less what else
-is in the spool. While it lasts, also across restarts of the venue, at most one `note` a day says how
+is in the spool. Images a spool already over its limit loses when `start` opens it raise no
+such alert; the server's `note` about missing records still counts them. While it lasts, also across restarts of the venue, at most one `note` a day says how
 many more. When an image of that size gets through, or images get through while none is
 held and none was given up for a day, a `note` says "images are reaching the server again"; if it
 happens again later, there is a new `alert`. The state is in `push-cursor.json`

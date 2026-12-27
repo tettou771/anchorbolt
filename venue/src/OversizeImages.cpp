@@ -118,7 +118,7 @@ string OversizeImages::sizeText(int64_t bytes) {
 string OversizeImages::kept(bool fileKept, bool first) {
     if (!fileKept) return "";
     return string(first ? " They are kept in " : "; kept in ") +
-        "spool/undelivered in the venue's log directory";
+        "spool/undelivered in the venue's log directory" + (first ? "" : " until the spool limit removes them");
 }
 
 optional<OversizeImages::Event> OversizeImages::gaveUp(uint64_t seq, int64_t taken, int64_t wall, bool fileKept) {
@@ -168,7 +168,8 @@ optional<OversizeImages::Event> OversizeImages::message(int64_t wall, bool fileK
     else if (state_->lost == state_->count) text += "; removed by the spool limit, no file is kept";
     else {
         text += "; " + to_string(state_->lost) + " of them were removed by the spool limit and are not kept";
-        if (fileKept) text += ", the others are in spool/undelivered in the venue's log directory";
+        if (fileKept) text += ", the others are in spool/undelivered in the venue's log directory"
+                               " until the spool limit removes them";
     }
     Event event{"note", std::move(text)};
     state_->count = state_->lost = 0;
@@ -339,7 +340,7 @@ int cmdOversizeSelftest(const vector<string>& args) {
     check(!drops.message(579999, true), "drop note waits a day");
     ev = drops.message(580000, true);
     checkText(ev);
-    check(ev && ev->kind == "note" && ev->text == "3 more images did not reach the server (larger than the path accepts); 2 of them were removed by the spool limit and are not kept, the others are in spool/undelivered in the venue's log directory",
+    check(ev && ev->kind == "note" && ev->text == "3 more images did not reach the server (larger than the path accepts); 2 of them were removed by the spool limit and are not kept, the others are in spool/undelivered in the venue's log directory until the spool limit removes them",
           "mixed daily note");
     check(jsafe::u64(drops.cursorJson(), "count") == 0 && jsafe::u64(drops.cursorJson(), "lost") == 0 &&
           !drops.message(1060000, true), "daily note clears both counts");
@@ -376,12 +377,12 @@ int cmdOversizeSelftest(const vector<string>& args) {
     keptFirst.filter(r, 1); keptFirst.gaveUp(r.seq, 419430, 100002, true);
     ev = keptFirst.message(580000, true);
     checkText(ev);
-    check(ev && ev->text == "2 more images did not reach the server (larger than the path accepts); 1 of them were removed by the spool limit and are not kept, the others are in spool/undelivered in the venue's log directory",
+    check(ev && ev->text == "2 more images did not reach the server (larger than the path accepts); 1 of them were removed by the spool limit and are not kept, the others are in spool/undelivered in the venue's log directory until the spool limit removes them",
           "mixed daily note after a give-up alert");
     keptFirst.filter(r, 2); keptFirst.gaveUp(r.seq, 419430, 580001, true);
     ev = keptFirst.message(1060000, true);
     checkText(ev);
-    check(ev && ev->text == "1 more images did not reach the server (larger than the path accepts); kept in spool/undelivered in the venue's log directory",
+    check(ev && ev->text == "1 more images did not reach the server (larger than the path accepts); kept in spool/undelivered in the venue's log directory until the spool limit removes them",
           "kept-only note after mixed counts reset");
     keptFirst.dropped(UINT64_MAX, r.bytes, 419430, 1060001);
     keptFirst.dropped(1, r.bytes, 419430, 1060002);
@@ -428,7 +429,7 @@ int cmdOversizeSelftest(const vector<string>& args) {
     check(!restored.message(1000002, true), "restored state retains event time");
     ev = restored.message(1480000, true);
     checkText(ev);
-    check(ev && ev->text == "1 more images did not reach the server (larger than the path accepts); kept in spool/undelivered in the venue's log directory", "daily location text");
+    check(ev && ev->text == "1 more images did not reach the server (larger than the path accepts); kept in spool/undelivered in the venue's log directory until the spool limit removes them", "daily location text");
     OversizeImages measure;
     measure.takenRequest(900);
     measure.refuse(r, 0, 900);
