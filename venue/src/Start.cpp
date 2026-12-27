@@ -254,8 +254,15 @@ using namespace startimpl;
 int cmdStart(const vector<string>& args) {
     // Consume secrets before any thread or child exists. Only spawnApp restores
     // the app's MCP token, in that child's environment.
-    const auto envToken = takeEnvironment("ANCHORBOLT_TOKEN");
-    const string inheritedMcpToken = takeEnvironment("TRUSSC_MCP_TOKEN").value_or("");
+    optional<string> envToken;
+    string inheritedMcpToken;
+    try {
+        envToken = takeEnvironment("ANCHORBOLT_TOKEN");
+        inheritedMcpToken = takeEnvironment("TRUSSC_MCP_TOKEN").value_or("");
+    } catch (const exception& e) {
+        cerr << "anchorbolt start: " << e.what() << endl;
+        return 1;
+    }
     for (auto& a : args) {
         if (a == "--generate-config") { printConfigTemplate(); return 0; }
         if (a == "--") break;   // everything after -- is the app's own args
@@ -298,8 +305,9 @@ int cmdStart(const vector<string>& args) {
         if (cfg.empty() && fs::exists("anchorbolt.json")) cfg = "anchorbolt.json";
         if (!cfg.empty() && !loadConfig(cfg, opt)) return 1;
     }
-    // Env token sits between config (tokenFile) and the --token flag.
-    if (envToken) opt.token = *envToken;
+    // Env token sits between config (tokenFile) and the --token flag. An empty
+    // one counts as not set.
+    if (envToken && !envToken->empty()) opt.token = *envToken;
     if (!parseArgs(args, opt)) return 1;
     for (const auto& warning : unreadConfigWarning(opt.runPath, opt.configPath))
         configWarning(opt, warning);

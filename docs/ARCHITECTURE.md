@@ -69,7 +69,8 @@ page says how the two sides use it.
 
 Precedence for every setting: **flags > `ANCHORBOLT_TOKEN` env > config file >
 defaults.** The config is JSON with comments allowed (a UTF-8 byte order mark
-too); `anchorbolt start` next to an `anchorbolt.json` loads it automatically.
+too); `anchorbolt start` next to an `anchorbolt.json` loads it automatically. An empty
+`ANCHORBOLT_TOKEN` counts as not set.
 `start` takes `ANCHORBOLT_TOKEN` and `TRUSSC_MCP_TOKEN` out of its environment when it
 has read them: the programs it runs (the steps of an update, the reboot command) get
 neither of them, and the app gets only `TRUSSC_MCP_TOKEN`.
@@ -1031,7 +1032,9 @@ The dashboard's **Update** button (operators, allowed by default) runs a
 pipeline on the venue machine — by default `git pull --ff-only` →
 `trusscli update` → `trusscli build --release --yes`, overridable via the config `update` array
 (prepend `trusscli upgrade` to also update TrussC itself; use any commands for
-non-TrussC projects).
+non-TrussC projects). The commands run with `start`'s environment (without
+`ANCHORBOLT_TOKEN` and `TRUSSC_MCP_TOKEN`), and what they print goes into the log that
+is sent to the fleet server.
 
 The pipeline runs **while the old binary keeps running**, so a failed build
 never takes the installation down — the build output streams live into the

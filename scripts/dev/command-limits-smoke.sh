@@ -1471,8 +1471,12 @@ INSTALL
         app_state | jq -e --argjson pid "$pid" \
             '.live == true and .health.app.pid == $pid' >/dev/null
     }
+    ROLL_EXE_SKIPPED=0
+    rollback_exe_check() {  # $1 = text; only /proc tells which file a process runs
+        if [ "$(ab_os)" = linux ]; then check "$1" rollback_exe
+        else ROLL_EXE_SKIPPED=$((ROLL_EXE_SKIPPED + 1)); fi
+    }
     rollback_exe() {
-        if [ "$(ab_os)" != linux ]; then return 0; fi
         local pid; pid=$(app_pid)
         [ "$(readlink "/proc/$pid/exe")" = "$VENUE_APP" ] &&
             [ "/proc/$pid/exe" -ef "$VENUE_APP" ]
@@ -1491,14 +1495,14 @@ PYCLEAN
         done < "$ROLL_PROJECT/child-pids"
     }
     start_venue "$T/reboot-ok"
-    check "6h. original process runs bin/app (Linux /proc)" rollback_exe
+    rollback_exe_check "6h. original process runs bin/app (Linux /proc)"
     old=$(app_pid)
     r=$(cmd '{"action":"update"}')
     check "6h. real update accepted" jq -e '.ok == true' <<<"$r"
     check "6h. updated app has a new pid" wait_app "$old"
     check "6h. updated app answers health" ab_wait_until 30 rollback_healthy
     check "6h. updated binary checksum" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
-    check "6h. updated process runs bin/app (Linux /proc)" rollback_exe
+    rollback_exe_check "6h. updated process runs bin/app (Linux /proc)"
     check "6h. update verified in server event list" ab_wait_until 30 rollback_event update \
         'update verified: app healthy on the new binary' 1
     for round in 1 2; do
@@ -1510,7 +1514,7 @@ PYCLEAN
         check "6h. rollback $round answers health" ab_wait_until 30 rollback_healthy
         check "6h. rollback $round restores original checksum" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
         check "6h. rollback $round keeps prev checksum" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
-        check "6h. rollback $round process runs bin/app (Linux /proc)" rollback_exe
+        rollback_exe_check "6h. rollback $round process runs bin/app (Linux /proc)"
         check "6h. rollback $round leaves no temp in bin" rollback_bin_clean
         check "6h. rollback $round log reaches server" ab_wait_until 20 rollback_log \
             '[update] manual rollback: previous binary restored; restarting' "$round"
@@ -1528,10 +1532,12 @@ PYCLEAN
     check "6h. automatic rollback launches a new pid" wait_app "$old"
     check "6h. automatic rollback answers health" ab_wait_until 30 rollback_healthy
     check "6h. automatic rollback restores checksum" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
-    check "6h. automatic rollback process runs bin/app (Linux /proc)" rollback_exe
+    rollback_exe_check "6h. automatic rollback process runs bin/app (Linux /proc)"
     check "6h. automatic rollback leaves no temp in bin" rollback_bin_clean
     stop_venue
     check "6h. no fake app child left behind" ab_wait_until 10 rollback_children_gone
+    [ "$ROLL_EXE_SKIPPED" = 0 ] ||
+        result SKIP "6h. process runs bin/app ($ROLL_EXE_SKIPPED checks; needs /proc, Linux only)"
 fi
 
 log "6i. tokens reach only the app, including during failed updates"
@@ -1582,6 +1588,11 @@ environment_app_ok() {
 environment_auth_ok() {
     [ -s "$APP_AUTH_REPORT" ] && ! grep -qv '^yes$' "$APP_AUTH_REPORT"
 }
+environment_proc_clean() {
+    # Readable, and really the environment of start, before looking for the values.
+    grep -aq "ANCHORBOLT_REBOOT_CMD=" "/proc/$START_PID/environ" &&
+        ! grep -aqE "smoke-environment-dummy-(A|B)" "/proc/$START_PID/environ"
+}
 environment_reboot_clean() {
     [ -s "$T/reboot-environment" ] &&
         ! grep -qE '^(ANCHORBOLT_TOKEN|TRUSSC_MCP_TOKEN)=' "$T/reboot-environment"
@@ -1603,6 +1614,9 @@ for env_mode in disk no-disk; do
     check "6i. $env_mode: --token wins and venue connects" app_state >/dev/null
     check "6i. $env_mode: only the app's MCP token is present" environment_app_ok
     check "6i. $env_mode: start authenticates to the app" environment_auth_ok
+    if [ "$(ab_os)" = linux ]; then
+        check "6i. $env_mode: /proc shows neither dummy for start" environment_proc_clean
+    fi
     r=$(cmd '{"action":"update"}')
     check "6i. $env_mode: update accepted" jq -e '.ok == true' <<<"$r"
     check "6i. $env_mode: failed step finishes" ab_wait_until 30 environment_update_finished
@@ -1633,6 +1647,41 @@ stop_venue
 check "6i. environment-only start authenticates to the app" environment_auth_ok
 check "6i. environment-only start keeps dummy tokens off logs and server data" environment_logs_clean
 unset APP_ENV_REPORT APP_AUTH_REPORT
+
+log "6j. an empty ANCHORBOLT_TOKEN counts as not set"
+EMPTY_DIR=$ENV_PROJECT/empty-token
+mkdir -p "$EMPTY_DIR"
+cp "$T/app/mcpapp" "$EMPTY_DIR/mcpapp"
+VENUE_APP=$EMPTY_DIR/mcpapp
+VENUE_START_DIR=$EMPTY_DIR
+printf '%s\n' '{}' > "$EMPTY_DIR/anchorbolt.json"
+token_venue_live() {  # the server has health from the app of this start
+    app_state | jq -e --argjson pid "$(app_pid)" '.live == true and .health.app.pid == $pid' >/dev/null
+}
+# Without any token both ways of not giving one end the same way.
+empty_token_start() {  # $1 = output file; the environment is the caller's
+    (cd "$EMPTY_DIR" && "$BIN" start -p "$VENUE_APP" --port "$MCP_PORT" --server "$URL" --log-dir "$VLOG") \
+        > "$1" 2>&1 < /dev/null
+    echo "exit $?" >> "$1"
+}
+(unset ANCHORBOLT_TOKEN; empty_token_start "$T/token-unset.out")
+(export ANCHORBOLT_TOKEN=; empty_token_start "$T/token-empty.out")
+check "6j. nothing else: ends with status 1 and says that a token is needed" \
+    eval 'grep -Fq "needs a token" "$T/token-empty.out" && grep -Fxq "exit 1" "$T/token-empty.out"'
+# The lines of the logger begin with a time.
+check "6j. nothing else: the same output as without the variable" \
+    eval '[ "$(grep -v "^\[" "$T/token-unset.out")" = "$(grep -v "^\[" "$T/token-empty.out")" ]'
+printf '%s\n' "$TOKEN" > "$EMPTY_DIR/smoke.token"
+chmod 600 "$EMPTY_DIR/smoke.token"
+printf '%s\n' '{"tokenFile":"smoke.token"}' > "$EMPTY_DIR/anchorbolt.json"
+ANCHORBOLT_TOKEN= VENUE_TOKEN_ENV=1 start_venue "$T/reboot-ok"
+check "6j. tokenFile: its token is used" token_venue_live
+stop_venue
+rm -f "$EMPTY_DIR/smoke.token"
+printf '%s\n' '{}' > "$EMPTY_DIR/anchorbolt.json"
+ANCHORBOLT_TOKEN= VENUE_TOKEN_ENV=1 start_venue "$T/reboot-ok"
+check "6j. saved identity: its token is used" token_venue_live
+stop_venue
 
 log "7. a reboot command that hangs or is not permitted"
 VENUE_APP=$T/app/mcpapp

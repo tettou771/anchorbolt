@@ -179,7 +179,7 @@ venue のマシン上のアプリの設定ファイルに `notify` 配列を追�
 > `[osaka-entrance] restart: app killed by signal 9; restarting`
 > `[osaka-entrance] up: app healthy again (restart #1)`
 
-Webhook の URL は秘密情報なので、gitignore したファイル（`urlFile`）か環境変数（`urlEnv`）に保管し、コミットされうる設定にインラインで書かないでください。`uptime-kuma` は特別なプリセットで、*正常な間だけ ping を送る*ため、無音になったときに Kuma が知らせてくれます。
+Webhook の URL は秘密情報なので、gitignore したファイル（`urlFile`）か環境変数（`urlEnv`）に保管し、コミットされうる設定にインラインで書かないでください。リモートアップデートのコマンドは `start` の環境変数を受け取り、その出力はフリートサーバーに送るログに入ります。`urlFile` で渡したアドレスは、その環境変数には入りません。`uptime-kuma` は特別なプリセットで、*正常な間だけ ping を送る*ため、無音になったときに Kuma が知らせてくれます。
 
 アプリは、たった1行で自前のアラートを上げられます——センサーが抜けた、ヘルプボタンが押された、など：
 

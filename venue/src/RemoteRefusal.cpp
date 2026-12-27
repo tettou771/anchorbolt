@@ -304,6 +304,10 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
             fs::create_symlink("../links/app", comparison / "targets" / "middle");
         } else if (kind == "missing directory") {
             fs::create_symlink("../missing/app", app);
+        } else if (kind == "directory" || kind == "directory with slash") {
+            fs::create_symlink(kind == "directory" ? "../targets" : "../targets/", app);
+            write(comparison / "targets" / ".rollback", "somebody's file");
+            write(comparison / "targets.rollback", "somebody's file");
         }
         return app;
     };
@@ -327,6 +331,19 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
         expect("rollback rejects " + kind + " without changes", !ok && before == snapshot() &&
             reason.find(kind == "loop" ? "too many symbolic links" : "missing") != string::npos &&
             (kind == "loop" || reason.find((comparison / "links" / "../missing").string()) != string::npos));
+    }
+    // A path that leads to a directory: an error for both rollbacks, and
+    // nothing in or beside that directory is touched.
+    for (const string kind : {"directory", "directory with slash"}) {
+        fs::path app = fixture(kind);
+        auto before = snapshot();
+        string reason;
+        bool ok = restorePreviousBinary(app, reason);
+        bool untouched = before == snapshot();
+        error_code ec;
+        fs::copy_file(app.string() + ".prev", app, fs::copy_options::overwrite_existing, ec);
+        expect("rollback rejects a " + kind, !ok && untouched && ec && before == snapshot() &&
+            reason.find("leads to a directory") != string::npos);
     }
     fs::path tmp = dir / "app.rollback";
     const auto mode = fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec;
@@ -468,7 +485,7 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
         expect("rollback leaves no temp", !fs::exists(tmp));
     }
 #else
-    skip(21, "POSIX replacement cases (POSIX only)");
+    skip(23, "POSIX replacement cases (POSIX only)");
 #endif
     return skipped;
 }

@@ -59,6 +59,12 @@ bool restorePreviousBinary(const fs::path& binary, string& reason) {
         auto status = fs::symlink_status(target, ec);
         if (ec == errc::no_such_file_or_directory) ec.clear();
         if (ec) { reason = "inspect " + target.string() + ": " + ec.message(); return false; }
+        // Also a path that ends in a slash. Before the temp name is touched:
+        // it would be a file inside that directory.
+        if (fs::is_directory(status) || target.filename().empty()) {
+            reason = "resolve " + binary.string() + ": the path leads to a directory";
+            return false;
+        }
         if (!fs::is_symlink(status)) break;
         if (links == 40) {
             reason = "resolve " + binary.string() + ": too many symbolic links";
