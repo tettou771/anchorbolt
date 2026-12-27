@@ -204,7 +204,7 @@ void loadAppRegistry(const fs::path& dataDir, int offlineAfterSec) {
     // it was explicitly hidden (a kept-but-off-wall app; hidden is config now).
     set<string> agentIds, hiddenIds;
     for (auto& a : token::listAgents(dataDir.string()))
-        agentIds.insert(a.value("id", ""));
+        agentIds.insert(jsafe::str(a, "id"));
     for (auto& h : token::hiddenApps(dataDir.string()))
         hiddenIds.insert(h.get<string>());
     lock_guard<mutex> lock(g_appsMutex);

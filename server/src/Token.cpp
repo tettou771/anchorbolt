@@ -110,6 +110,34 @@ bool registryMissing(const fs::path& path) {
     return !fs::is_symlink(fs::symlink_status(dir, ec)) || fs::is_directory(dir, ec);
 }
 
+bool validShare(const Json& e) {
+    auto it = e.find("expires");
+    return e.is_object() && it != e.end() && it->is_number_integer();
+}
+
+void checkRegistryEntries(const fs::path& path, const Json& j) {
+    bool apps = path.filename() == "apps.json", shares = path.filename() == "shares.json";
+    if (!apps && !shares) return;
+    for (auto& [key, e] : j.items()) {
+        string fields;
+        bool valid = shares ? validShare(e) : e.is_object();
+        if (apps && e.is_object()) for (const char* field : {"token", "group", "hidden", "description", "scheduledHours"}) {
+            auto it = e.find(field);
+            if (it == e.end()) continue;
+            bool rightType = string(field) == "hidden" ? it->is_boolean() :
+                string(field) == "scheduledHours" ? it->is_object() : it->is_string();
+            if (!rightType) {
+                if (!fields.empty()) fields += ", ";
+                fields += field;
+            }
+        }
+        if ((!valid || !fields.empty()) && registryLogThrottle().record(Json::array({path.string(), key}).dump()))
+            logError("anchorbolt") << path.string() << ": the entry '"
+                << (apps ? token::plainText(key) : key.substr(0, 12))
+                << (fields.empty() ? "' is not valid and is ignored" : "' has fields of the wrong type, which are ignored: " + fields);
+    }
+}
+
 Reg loadRegistryEx(const fs::path& path, Json& out) {
     out = Json::object();
     if (registryMissing(path)) return Reg::Missing;   // an error or broken link is not "missing"
@@ -131,6 +159,7 @@ Reg loadRegistryEx(const fs::path& path, Json& out) {
             logError("anchorbolt") << path.string() << " is not a valid JSON object" << LogThrottle::countNote(count);
         return Reg::Bad;
     }
+    checkRegistryEntries(path, j);
     out = std::move(j);
     return Reg::Ok;
 }
@@ -367,9 +396,9 @@ Stored changeOperators(const string& dataDir, F change, bool create = false, boo
 void pruneAppEntry(Json& apps, const string& id) {
     if (!apps.contains(id) || !apps[id].is_object()) return;
     const Json& e = apps[id];
-    if (e.value("token", "").empty() && e.value("group", "").empty() &&
-        !e.value("hidden", false) && e.value("description", "").empty() &&
-        !e.contains("scheduledHours"))
+    if (jsafe::str(e, "token").empty() && jsafe::str(e, "group").empty() &&
+        !jsafe::boolean(e, "hidden") && jsafe::str(e, "description").empty() &&
+        (!e.contains("scheduledHours") || !e["scheduledHours"].is_object()))
         apps.erase(id);
 }
 
@@ -907,7 +936,7 @@ bool verify(const string& dataDir, const string& appId, const string& tok, bool*
     const Json& apps = *view;
     auto it = apps.find(appId);
     if (it != apps.end() && it->is_object()) {
-        string h = it->value("token", "");
+        string h = jsafe::str(*it, "token");
         if (!h.empty() && h == sha::sha256Hex(tok)) return true;
     }
     if (unreadable) *unreadable = bad;
@@ -922,7 +951,7 @@ optional<string> resolveAgent(const string& dataDir, const string& tok, bool* un
     const Json& apps = *view;
     string hash = sha::sha256Hex(tok);
     for (auto& [app, e] : apps.items())
-        if (e.is_object() && e.value("token", "") == hash) return app;
+        if (e.is_object() && jsafe::str(e, "token") == hash) return app;
     if (unreadable) *unreadable = bad;
     return nullopt;
 }
@@ -936,6 +965,7 @@ string mintAgent(const string& dataDir, const string& appId, const string& tok) 
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) return "";
+    if (!apps[appId].is_object()) apps[appId] = Json::object();
     apps[appId]["token"] = sha::sha256Hex(tok);
     if (!saveApps(dataDir, apps)) return "";
     return tok;
@@ -958,12 +988,14 @@ bool revokeAgent(const string& dataDir, const string& appId, Stored* how) {
     bool bad = false;
     Json apps = loadApps(dataDir, &bad);
     if (bad) { g_registryProblem = "the app registry cannot be read"; return false; }
-    if (!apps.contains(appId) || apps[appId].value("token", "").empty()) {
+    if (!apps.contains(appId) || (apps[appId].is_object() &&
+        (!apps[appId].contains("token") || apps[appId]["token"] == ""))) {
         if (!syncRegistryDirectory(fs::path(dataDir) / "config" / "apps.json")) return false;
         if (how) *how = Stored::NotFound;
         return false;
     }
-    apps[appId].erase("token");
+    if (apps[appId].is_object()) apps[appId].erase("token");
+    else apps.erase(appId);
     pruneAppEntry(apps, appId);   // keep the entry only if group/hidden remain
     if (!saveApps(dataDir, apps, Durability::DurableEnd)) {
         if (!lastRegistrySyncFailed()) g_registryProblem = "the app registry cannot be written";
@@ -979,7 +1011,7 @@ Json listAgents(const string& dataDir, bool* unreadable) {
     Json out = Json::array();
     for (auto& [app, e] : apps.items()) {
         if (!e.is_object()) continue;
-        string h = e.value("token", "");
+        string h = jsafe::str(e, "token");
         if (h.empty()) continue;   // roster entry without a token (group/hidden only)
         out.push_back({{"id", app}, {"hashPrefix", h.substr(0, 12)}});
     }
@@ -1088,15 +1120,15 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok, bool
     // a named human, so it lives in its own registry; expired ones are pruned.
     Json shares;
     if (loadRegistryEx(sharesPath(dataDir), shares) == Reg::Bad) return bad();
-    if (shares.contains(hash) && shares[hash].is_object()) {
-        int64_t exp = shares[hash].value("expires", (int64_t)0);
+    if (shares.contains(hash) && validShare(shares[hash])) {
+        int64_t exp = jsafe::i64(shares[hash], "expires");
         if (exp == 0 || (int64_t)time(nullptr) < exp)
             return shareFrom(dataDir, hash, shares[hash]);
         RegistryLock lock(sharesGate, fs::path(dataDir) / "shares.lock");
         if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return nullopt; }
         if (loadRegistryEx(sharesPath(dataDir), shares) == Reg::Bad) return bad();
         auto it = shares.find(hash);
-        if (it != shares.end()) {
+        if (it != shares.end() && validShare(*it)) {
             exp = jsafe::i64(*it, "expires");
             if (exp != 0 && (int64_t)time(nullptr) >= exp) {
                 shares.erase(it);
@@ -1138,13 +1170,14 @@ Json listShares(const string& dataDir, Stored* how) {
     Json out = Json::array();
     bool changed = false;
     for (auto it = shares.begin(); it != shares.end();) {
-        int64_t exp = it->value("expires", (int64_t)0);
+        if (!validShare(*it)) { ++it; continue; }
+        int64_t exp = jsafe::i64(*it, "expires");
         if (exp != 0 && now >= exp) { it = shares.erase(it); changed = true; continue; }
         auto op = shareFrom(dataDir, it.key(), *it);
         out.push_back({{"id", it.key().substr(0, 12)},
                        {"scope", op.scope},
                        {"expires", exp},
-                       {"created", it->value("created", "")}});
+                       {"created", jsafe::str(*it, "created")}});
         if (op.scopeInvalid) out.back()["scopeInvalid"] = true;
         ++it;
     }
@@ -1568,7 +1601,7 @@ Json loadGroups(const string& dataDir) {
     const Json& apps = *view;
     Json out = Json::object();
     for (auto& [id, e] : apps.items()) {
-        string g = e.is_object() ? e.value("group", "") : "";
+        string g = jsafe::str(e, "group");
         if (!g.empty()) out[id] = g;
     }
     return out;
@@ -1579,7 +1612,7 @@ string groupOf(const string& dataDir, const string& appId, bool* unreadable) {
     bool bad = false;
     auto view = unreadable ? appsAccessView(dataDir, &bad) : appsView(dataDir);
     auto it = view->find(appId);
-    if (it != view->end() && it->is_object()) return it->value("group", "");
+    if (it != view->end() && it->is_object()) return jsafe::str(*it, "group");
     if (unreadable) *unreadable = bad;
     return "";
 }
@@ -1600,6 +1633,7 @@ bool setGroup(const string& dataDir, const string& appId, const string& group) {
         if (apps.contains(appId) && apps[appId].is_object()) apps[appId].erase("group");
         pruneAppEntry(apps, appId);
     } else {
+        if (!apps[appId].is_object()) apps[appId] = Json::object();
         apps[appId]["group"] = group;
     }
     return saveApps(dataDir, apps);
@@ -1614,6 +1648,7 @@ bool setHidden(const string& dataDir, const string& appId, bool hidden) {
     Json apps = loadApps(dataDir, &bad);
     if (bad) return false;
     if (hidden) {
+        if (!apps[appId].is_object()) apps[appId] = Json::object();
         apps[appId]["hidden"] = true;
     } else {
         if (apps.contains(appId) && apps[appId].is_object()) apps[appId].erase("hidden");
@@ -1627,7 +1662,7 @@ Json hiddenApps(const string& dataDir) {
     const Json& apps = *view;
     Json out = Json::array();
     for (auto& [id, e] : apps.items())
-        if (e.is_object() && e.value("hidden", false)) out.push_back(id);
+        if (e.is_object() && jsafe::boolean(e, "hidden")) out.push_back(id);
     return out;
 }
 
@@ -1643,6 +1678,7 @@ bool setDescription(const string& dataDir, const string& appId, const string& te
         if (apps.contains(appId) && apps[appId].is_object()) apps[appId].erase("description");
         pruneAppEntry(apps, appId);
     } else {
+        if (!apps[appId].is_object()) apps[appId] = Json::object();
         apps[appId]["description"] = text;
     }
     return saveApps(dataDir, apps);
@@ -1652,9 +1688,8 @@ Json descriptions(const string& dataDir) {
     auto view = appsView(dataDir);
     Json out = Json::object();
     for (auto& [id, e] : view->items()) {
-        if (!e.is_object()) continue;
-        auto it = e.find("description");
-        if (it != e.end() && it->is_string() && !it->get<string>().empty()) out[id] = *it;
+        string text = jsafe::str(e, "description");
+        if (!text.empty()) out[id] = text;
     }
     return out;
 }
@@ -1671,6 +1706,7 @@ bool setScheduledHours(const string& dataDir, const string& appId, const Json& h
         if (apps.contains(appId) && apps[appId].is_object()) apps[appId].erase("scheduledHours");
         pruneAppEntry(apps, appId);
     } else {
+        if (!apps[appId].is_object()) apps[appId] = Json::object();
         apps[appId]["scheduledHours"] = hours;
     }
     return saveApps(dataDir, apps);
@@ -1682,7 +1718,7 @@ Json scheduledHours(const string& dataDir) {
     for (auto& [id, e] : view->items()) {
         if (!e.is_object()) continue;
         auto it = e.find("scheduledHours");
-        if (it != e.end() && it->is_object()) out[id] = *it;
+        if (it != e.end() && it->is_object()) out[id] = jsafe::object(e, "scheduledHours");
     }
     return out;
 }
@@ -2071,8 +2107,8 @@ int cmdToken(const vector<string>& args) {
         if (!agents.empty()) {
             cout << "agents (publish-only):" << endl;
             for (auto& a : agents) {
-                cout << "  " << a.value("id", "?")
-                     << "  sha256:" << a.value("hashPrefix", "") << "..." << endl;
+                cout << "  " << jsafe::str(a, "id", "?")
+                     << "  sha256:" << jsafe::str(a, "hashPrefix", "") << "..." << endl;
             }
         } else {
             cout << "agents: none (a venue needs an agent token to connect)" << endl;
@@ -2080,9 +2116,9 @@ int cmdToken(const vector<string>& args) {
         if (!ops.empty()) {
             cout << "operators (dashboard login):" << endl;
             for (auto& e : ops) {
-                cout << "  " << e.value("name", "?") << "  " << e.value("role", "?");
-                auto sc = e.value("scope", Json::array());
-                if (e.value("scopeInvalid", false)) {
+                cout << "  " << jsafe::str(e, "name", "?") << "  " << jsafe::str(e, "role", "?");
+                auto sc = jsafe::array(e, "scope");
+                if (jsafe::boolean(e, "scopeInvalid")) {
                     cout << "  scope=invalid - no apps";
                 } else if (!sc.empty()) {
                     cout << "  scope=";
@@ -2091,7 +2127,7 @@ int cmdToken(const vector<string>& args) {
                 } else {
                     cout << "  scope=all";
                 }
-                cout << "  since " << e.value("created", "?");
+                cout << "  since " << jsafe::str(e, "created", "?");
                 if (e.contains("oidc"))
                     cout << "  oidc=" << token::exactText(jsafe::str(e["oidc"], "iss"))
                          << " " << token::exactText(jsafe::str(e["oidc"], "sub"));
@@ -2122,7 +2158,7 @@ int cmdToken(const vector<string>& args) {
             }
             Json before = token::listAgents(dataDir);
             bool replacing = false;
-            for (auto& a : before) if (a.value("id", "") == id) replacing = true;
+            for (auto& a : before) if (jsafe::str(a, "id", "") == id) replacing = true;
             string tok = token::mintAgent(dataDir, id);
             if (!tok.empty() && token::lastRegistrySyncFailed()) cerr << "warning: " << token::newTokenWarning << endl;
             if (tok.empty()) {
@@ -2210,7 +2246,7 @@ int cmdToken(const vector<string>& args) {
             Json before = token::listOperators(dataDir, &unreadable);
             if (unreadable) { cerr << "the operator registry cannot be read" << endl; return 1; }
             bool replacing = false;
-            for (auto& e : before) if (e.value("name", "") == id) replacing = true;
+            for (auto& e : before) if (jsafe::str(e, "name", "") == id) replacing = true;
             // Asked before: replacing them takes these away.
             size_t clients = oauth::grantsOf(dataDir, id);
             Stored how = Stored::Ok;
