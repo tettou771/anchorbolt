@@ -679,7 +679,7 @@ struct PushSender::Core {
         if (!file.empty()) msg += "; kept as " + file;
         logWarning("anchorbolt") << msg;
         eventLog(msg);
-        oversizeEvent(oversize.gaveUp(seq, (int64_t)maxAccepted, unixMs(), spool.undeliveredDir()));
+        oversizeEvent(oversize.gaveUp(seq, (int64_t)maxAccepted, unixMs(), !spool.undeliveredDir().empty()));
     }
 
     // One record request: live records first, then (every other turn,
@@ -695,7 +695,7 @@ struct PushSender::Core {
         }
         auto dropped = oversize.prune(done, spool.from());
         oversizeEvent(oversize.dropped(dropped.count, dropped.size, (int64_t)maxAccepted, unixMs()));
-        oversizeEvent(oversize.message(unixMs(), spool.undeliveredDir()));
+        oversizeEvent(oversize.message(unixMs(), !spool.undeliveredDir().empty()));
         // Records refused alone as too large wait out their own retry
         // time (held); the others go on.
         records::RangeSet skip = done;

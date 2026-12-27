@@ -115,12 +115,13 @@ string OversizeImages::sizeText(int64_t bytes) {
     return buf;
 }
 
-string OversizeImages::kept(const string& dir, bool first) {
-    if (dir.empty() || dir.size() > 160) return "";
-    return (first ? " They are kept in " : "; kept in ") + dir;
+string OversizeImages::kept(bool fileKept, bool first) {
+    if (!fileKept) return "";
+    return string(first ? " They are kept in " : "; kept in ") +
+        "spool/undelivered in the venue's log directory";
 }
 
-optional<OversizeImages::Event> OversizeImages::gaveUp(uint64_t seq, int64_t taken, int64_t wall, const string& dir) {
+optional<OversizeImages::Event> OversizeImages::gaveUp(uint64_t seq, int64_t taken, int64_t wall, bool fileKept) {
     auto it = held.find(seq);
     if (it == held.end()) return nullopt;
     int64_t size = it->second.rec.bytes;
@@ -131,7 +132,7 @@ optional<OversizeImages::Event> OversizeImages::gaveUp(uint64_t seq, int64_t tak
         state_ = State{size, taken, wall, wall, wall, 0};
         return Event{"alert", "images are not reaching the server: " + sizeText(size) +
             " is larger than the path accepts (largest request taken: " + sizeText(taken) +
-            "); check the body limit of the proxy in front of it." + kept(dir, true)};
+            "); check the body limit of the proxy in front of it." + kept(fileKept, true)};
     }
     state_->size = min(state_->size, size);
     state_->taken = max(state_->taken, taken);
@@ -159,15 +160,15 @@ optional<OversizeImages::Event> OversizeImages::dropped(uint64_t count, int64_t 
     return nullopt;
 }
 
-optional<OversizeImages::Event> OversizeImages::message(int64_t wall, const string& dir) {
+optional<OversizeImages::Event> OversizeImages::message(int64_t wall, bool fileKept) {
     clamp(wall);
     if (!state_ || !state_->count || wall - state_->saidMs < dayMs_) return nullopt;
     string text = to_string(state_->count) + " more images did not reach the server (larger than the path accepts)";
-    if (!state_->lost) text += kept(dir, false);
+    if (!state_->lost) text += kept(fileKept, false);
     else if (state_->lost == state_->count) text += "; removed by the spool limit, no file is kept";
     else {
         text += "; " + to_string(state_->lost) + " of them were removed by the spool limit and are not kept";
-        if (!kept(dir, false).empty()) text += ", the others are in " + dir;
+        if (fileKept) text += ", the others are in spool/undelivered in the venue's log directory";
     }
     Event event{"note", std::move(text)};
     state_->count = state_->lost = 0;
@@ -237,6 +238,13 @@ int cmdOversizeSelftest(const vector<string>& args) {
         ++checks;
         if (!ok) { ++fails; cerr << "FAIL " << what << endl; }
     };
+    auto checkText = [&](const optional<OversizeImages::Event>& event) {
+        if (!event) return;
+        string text = event->text;
+        const string place = "spool/undelivered";
+        for (size_t pos; (pos = text.find(place)) != string::npos;) text.erase(pos, place.size());
+        check(text.find('/') == string::npos, "event has no venue path");
+    };
     SpoolRec r; r.seq = 1; r.kind = "thumb"; r.bytes = 1572864;
     OversizeImages o(20);
     check(!o.filter(r, 0), "no limit before a refusal");
@@ -254,17 +262,19 @@ int cmdOversizeSelftest(const vector<string>& args) {
     check(o.waitMs() == 20000 / 6 && !o.lastTry(19999) && o.lastTry(20001) == 1,
           "age and five refusals schedule a last try");
     check(o.refuse(r, 20001, 419430, true), "last try alone refused after a taken request permits give-up");
-    auto ev = o.gaveUp(1, 419430, 100000, "/logs/spool/undelivered");
-    check(ev && ev->kind == "alert" && ev->text == "images are not reaching the server: 1.5 MB is larger than the path accepts (largest request taken: 0.4 MB); check the body limit of the proxy in front of it. They are kept in /logs/spool/undelivered", "first alert text");
-    check(!o.gaveUp(2, 419430, 100001, ""), "later give-up quiet");
-    check(!o.message(579999, ""), "day has not passed");
-    ev = o.message(580000, "");
+    auto ev = o.gaveUp(1, 419430, 100000, true);
+    checkText(ev);
+    check(ev && ev->kind == "alert" && ev->text == "images are not reaching the server: 1.5 MB is larger than the path accepts (largest request taken: 0.4 MB); check the body limit of the proxy in front of it. They are kept in spool/undelivered in the venue's log directory", "first alert text");
+    check(!o.gaveUp(2, 419430, 100001, false), "later give-up quiet");
+    check(!o.message(579999, false), "day has not passed");
+    ev = o.message(580000, false);
+    checkText(ev);
     check(ev && ev->text == "1 more images did not reach the server (larger than the path accepts)", "daily count");
     OversizeImages restored(20);
     restored.load(jsafe::parse(o.cursorJson().dump()), 580000);
     check(restored.cursorJson() == o.cursorJson() && restored.pathRefused == r.bytes && restored.probeAt == 0, "cursor round trip");
     restored.load(o.cursorJson(), 10);
-    check(jsafe::i64(restored.cursorJson(), "saidMs") == 10 && !restored.message(10, ""), "backward clock");
+    check(jsafe::i64(restored.cursorJson(), "saidMs") == 10 && !restored.message(10, false), "backward clock");
     for (const string bad : {"null", "[]", "{", "{\"size\":true}", "{\"size\":18446744073709551615}"}) {
         restored.load(jsafe::parse(bad), 580000);
         check(restored.cursorJson().is_null() && !restored.pathRefused, "damaged cursor");
@@ -272,13 +282,15 @@ int cmdOversizeSelftest(const vector<string>& args) {
     o.retry(21000); o.retry(21000, true); check(!o.probe(21000), "other reply waits");
     o.takenRequest();
     ev = o.takenImage(3, r.bytes, 22000, 580001);
+    checkText(ev);
     check(ev && ev->text == "images are reaching the server again" && o.cursorJson().is_null() && o.probe(22000) == 4, "recovery and immediate drain");
     check(o.waitMs() == 1000, "taken resets wait");
     for (uint64_t seq = 4; seq < 100; ++seq) o.takenImage(seq, r.bytes, 22000, 580001);
     check(o.held.empty() && !o.pathRefused, "drained clears limit");
     o.takenRequest(); o.refuse(r, 23000);
-    ev = o.gaveUp(1, 1000, 590000, string(161, 'x'));
-    check(ev && ev->kind == "alert" && ev->text.find("kept") == string::npos, "recurrence and long path");
+    ev = o.gaveUp(1, 1000, 590000, false);
+    checkText(ev);
+    check(ev && ev->kind == "alert" && ev->text.find("kept") == string::npos, "recurrence in memory keeps no file");
     check(OversizeImages::sizeText(1024) == "1.0 KB", "small size");
     check(!o.takenImage(500, 100, 24000, 1069999), "small image before day");
     check(o.takenImage(500, 100, 24000, 1070000).has_value(), "small image after quiet day");
@@ -307,6 +319,7 @@ int cmdOversizeSelftest(const vector<string>& args) {
     check(removed.count == 2 && removed.size == 1572864 && drops.held.size() == 1 && drops.held.count(4),
           "prune counts only absent unsent images and their smallest size");
     ev = drops.dropped(removed.count, removed.size, 0, 100000);
+    checkText(ev);
     check(ev && ev->kind == "alert" && ev->text == "images are not reaching the server: 1.5 MB is larger than the path accepts (largest request taken: 0.4 MB); check the body limit of the proxy in front of it. The spool limit is removing them before they are given up, so no file is kept",
           "first drop alert uses the refusal's measure");
     check(jsafe::u64(drops.cursorJson(), "count") == 0 && jsafe::u64(drops.cursorJson(), "lost") == 0,
@@ -320,38 +333,53 @@ int cmdOversizeSelftest(const vector<string>& args) {
     restored.load(legacy, 100001);
     check(jsafe::u64(restored.cursorJson(), "lost", 99) == 0 && jsafe::u64(restored.cursorJson(), "count") == 2,
           "old state has no lost images");
-    check(!drops.gaveUp(4, 419430, 100002, "/kept"), "give-up after a drop does not alert");
-    check(!drops.message(579999, "/kept"), "drop note waits a day");
-    ev = drops.message(580000, "/kept");
-    check(ev && ev->kind == "note" && ev->text == "3 more images did not reach the server (larger than the path accepts); 2 of them were removed by the spool limit and are not kept, the others are in /kept",
+    check(!drops.gaveUp(4, 419430, 100002, true), "give-up after a drop does not alert");
+    check(!drops.message(579999, true), "drop note waits a day");
+    ev = drops.message(580000, true);
+    checkText(ev);
+    check(ev && ev->kind == "note" && ev->text == "3 more images did not reach the server (larger than the path accepts); 2 of them were removed by the spool limit and are not kept, the others are in spool/undelivered in the venue's log directory",
           "mixed daily note");
     check(jsafe::u64(drops.cursorJson(), "count") == 0 && jsafe::u64(drops.cursorJson(), "lost") == 0 &&
-          !drops.message(1060000, "/kept"), "daily note clears both counts");
+          !drops.message(1060000, true), "daily note clears both counts");
     drops.dropped(3, 1572864, 419430, 580001);
-    ev = drops.message(1060000, "/kept");
+    ev = drops.message(1060000, true);
+    checkText(ev);
     check(ev && ev->text == "3 more images did not reach the server (larger than the path accepts); removed by the spool limit, no file is kept",
           "all lost daily note");
     drops.dropped(1, 1572864, 419430, 1060001);
     ev = drops.takenImage(100, 1572864, 1, 1060002);
+    checkText(ev);
     check(ev && ev->text == "images are reaching the server again" && drops.cursorJson().is_null(),
           "recovery clears loss state");
     ev = drops.dropped(1, 1572864, 419430, 1060003);
+    checkText(ev);
     check(ev && ev->kind == "alert", "drop after recovery alerts again");
     drops.filter(r, 1);
     drops.resetHeld();
     removed = drops.prune({}, r.seq + 1);
     check(!removed.count && !removed.size, "new identity clears held images without loss");
+    OversizeImages memory(20);
+    memory.takenRequest(); memory.refuse(r, 0, 419430);
+    checkText(memory.gaveUp(r.seq, 419430, 100000, false));
+    memory.dropped(1, r.bytes, 419430, 100001);
+    memory.filter(r, 1); memory.gaveUp(r.seq, 419430, 100002, false);
+    ev = memory.message(580000, false);
+    checkText(ev);
+    check(ev && ev->text == "2 more images did not reach the server (larger than the path accepts); 1 of them were removed by the spool limit and are not kept",
+          "mixed memory note names no kept files");
     OversizeImages keptFirst(20);
     keptFirst.takenRequest(); keptFirst.refuse(r, 0, 419430);
-    keptFirst.gaveUp(r.seq, 419430, 100000, "/kept");
+    keptFirst.gaveUp(r.seq, 419430, 100000, true);
     check(!keptFirst.dropped(1, r.bytes, 419430, 100001), "drop after give-up does not alert");
-    keptFirst.filter(r, 1); keptFirst.gaveUp(r.seq, 419430, 100002, "/kept");
-    ev = keptFirst.message(580000, "/kept");
-    check(ev && ev->text == "2 more images did not reach the server (larger than the path accepts); 1 of them were removed by the spool limit and are not kept, the others are in /kept",
+    keptFirst.filter(r, 1); keptFirst.gaveUp(r.seq, 419430, 100002, true);
+    ev = keptFirst.message(580000, true);
+    checkText(ev);
+    check(ev && ev->text == "2 more images did not reach the server (larger than the path accepts); 1 of them were removed by the spool limit and are not kept, the others are in spool/undelivered in the venue's log directory",
           "mixed daily note after a give-up alert");
-    keptFirst.filter(r, 2); keptFirst.gaveUp(r.seq, 419430, 580001, "/kept");
-    ev = keptFirst.message(1060000, "/kept");
-    check(ev && ev->text == "1 more images did not reach the server (larger than the path accepts); kept in /kept",
+    keptFirst.filter(r, 2); keptFirst.gaveUp(r.seq, 419430, 580001, true);
+    ev = keptFirst.message(1060000, true);
+    checkText(ev);
+    check(ev && ev->text == "1 more images did not reach the server (larger than the path accepts); kept in spool/undelivered in the venue's log directory",
           "kept-only note after mixed counts reset");
     keptFirst.dropped(UINT64_MAX, r.bytes, 419430, 1060001);
     keptFirst.dropped(1, r.bytes, 419430, 1060002);
@@ -359,7 +387,7 @@ int cmdOversizeSelftest(const vector<string>& args) {
           jsafe::u64(keptFirst.cursorJson(), "lost") == (uint64_t(1) << 53), "drop counts saturate");
     keptFirst.dropped(1, r.bytes, 419430, 10);
     check(jsafe::i64(keptFirst.cursorJson(), "lastMs") == 10 && jsafe::i64(keptFirst.cursorJson(), "saidMs") == 10 &&
-          !keptFirst.message(10, "/kept"), "drops clamp a backward clock");
+          !keptFirst.message(10, true), "drops clamp a backward clock");
     OversizeImages sizes;
     r.seq = 10; r.bytes = 2000;
     sizes.takenRequest(); sizes.refuse(r, 0);
@@ -377,7 +405,7 @@ int cmdOversizeSelftest(const vector<string>& args) {
     check(sizes.waitMs() == 60000 && sizes.probe(120003) == 8, "successful probe resets production wait");
     for (int i = 0; i < 10; ++i) { sizes.takenRequest(); sizes.refuse(r, 120004 + i); }
     check(sizes.waitMs() == 600000, "production probe cap");
-    sizes.gaveUp(8, 900, 1000000, "");
+    sizes.gaveUp(8, 900, 1000000, false);
     Json valid = sizes.cursorJson();
     for (const char* key : {"size", "taken", "sinceMs", "lastMs", "saidMs", "count", "lost"}) {
         for (const Json value : {Json(), Json(false), Json("bad"), Json::array(), Json(-1), Json(1.5), Json(UINT64_MAX)}) {
@@ -391,17 +419,18 @@ int cmdOversizeSelftest(const vector<string>& args) {
     restored.load(damaged, 1000000);
     check(restored.cursorJson().is_null(), "lost cannot exceed the count");
     restored.load(valid, 1000000);
-    check(!restored.message(1000000 + 86400000, ""), "no repeat without new give-ups");
+    check(!restored.message(1000000 + 86400000, false), "no repeat without new give-ups");
     r.seq = 100; r.bytes = 1000;
     restored.filter(r, 0);
-    check(!restored.gaveUp(100, 900, 1000001, ""), "restored state does not alert again");
-    check(!restored.message(1000002, "/kept"), "restored state retains event time");
-    ev = restored.message(1480000, "/kept");
-    check(ev && ev->text == "1 more images did not reach the server (larger than the path accepts); kept in /kept", "daily path text");
+    check(!restored.gaveUp(100, 900, 1000001, false), "restored state does not alert again");
+    check(!restored.message(1000002, true), "restored state retains event time");
+    ev = restored.message(1480000, true);
+    checkText(ev);
+    check(ev && ev->text == "1 more images did not reach the server (larger than the path accepts); kept in spool/undelivered in the venue's log directory", "daily location text");
     OversizeImages measure;
     measure.takenRequest(900);
     measure.refuse(r, 0, 900);
-    measure.gaveUp(r.seq, 0, 1000000, "");
+    measure.gaveUp(r.seq, 0, 1000000, false);
     check(jsafe::i64(measure.cursorJson(), "taken") == 900, "give-up keeps the refusal's measure after a path reset");
     OversizeImages last(20);
     r.seq = 9; r.bytes = 2000;
@@ -419,10 +448,10 @@ int cmdOversizeSelftest(const vector<string>& args) {
     const int64_t wait = last.waitMs();
     check(last.refuse(last.held.at(9).rec, 25000, 1000, true) && last.waitMs() == wait,
           "last try alone permits give-up and leaves the probe wait");
-    last.gaveUp(9, 1000, 100000, "");
+    last.gaveUp(9, 1000, 100000, false);
     check(last.lastTry(25000) == 2, "the next due image follows at once, lowest seq first");
     check(last.refuse(last.held.at(2).rec, 25001, 1000, true), "filtered image gets its own last try");
-    last.gaveUp(2, 1000, 100001, "");
+    last.gaveUp(2, 1000, 100001, false);
     check(last.held.count(3) == 1, "other due images are not given up together");
     OversizeImages run(20);
     r.bytes = 2000;
@@ -434,7 +463,7 @@ int cmdOversizeSelftest(const vector<string>& args) {
         int n = 0;
         while (auto seq = run.lastTry(now)) {
             if (!run.refuse(run.held.at(*seq).rec, now, 1000, true)) break;
-            run.gaveUp(*seq, 1000, 100000, "");
+            run.gaveUp(*seq, 1000, 100000, false);
             ++n;
         }
         return n;
