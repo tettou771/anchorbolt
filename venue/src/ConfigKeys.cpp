@@ -43,6 +43,10 @@ string folded(const string& text) {
     return out;
 }
 string leaf(const string& path) { return path.substr(path.find_last_of('.') + 1); }
+bool refusalKey(const string& name) {
+    return name == "denyCall" || name == "denyRestart" || name == "denyUpdate" ||
+           name == "denyReboot" || name == "monitorOnly" || name == "noScreenshots";
+}
 const ConfigKey* findKey(const string& path) {
     for (const auto& key : configKeys()) if (key.path == path) return &key;
     return nullptr;
@@ -185,6 +189,13 @@ ConfigResult parseConfig(const string& text) {
         if (warned.insert(id).second) result.warnings.push_back(message);
     };
     auto fail = [&](const string& message) { if (result.error.empty()) result.error = message; };
+    set<string> found;
+    auto mistake = [&](const string& key, const string& parent, ConfigMistakeKind kind,
+                       const string& suggestion = "") {
+        if (found.insert(parent + key).second)
+            result.mistakes.push_back({key, parent, kind, suggestion});
+    };
+    map<string, vector<Json>> refusalValues;
     // Each open container keeps its path and the keys already seen in that object.
     struct Frame {
         string path, schema, key;
@@ -193,6 +204,8 @@ ConfigResult parseConfig(const string& text) {
         set<string> seen;
         const ConfigKey* definition = nullptr;
         bool root = false;
+        int unknownDepth = 0;    // 1..4; zero means known or opaque
+        size_t identity = 0;     // lazy structural identity, independent of displayed punctuation
     };
     vector<Frame> stack;
     auto child = [&](bool schema) {
@@ -203,7 +216,7 @@ ConfigResult parseConfig(const string& text) {
         return parent + (parent.empty() ? "" : ".") + f.key;
     };
     auto knownObject = [&](const Frame& f) {
-        return f.root || (f.definition && f.definition->type == ConfigType::Object);
+        return f.object && (f.root || (f.definition && f.definition->type == ConfigType::Object));
     };
     auto childKey = [&]() -> const ConfigKey* {
         if (stack.empty()) return nullptr;
@@ -213,9 +226,61 @@ ConfigResult parseConfig(const string& text) {
         } else if (!parent.definition || parent.definition->type != ConfigType::Array) return nullptr;
         return findKey(child(true));
     };
+    constexpr int maxUnknownDepth = 4;
+    constexpr size_t maxUnknownKeys = 1000, maxUnknownFindings = 20;
+    size_t unknownKeys = 0, unknownFindings = 0, lastUnknown = 0;
+    // Intern individual edges only when a match needs deduplication. Cached frame
+    // identities avoid repeatedly copying a long ancestor name for its children.
+    map<pair<size_t, string>, size_t> identities;
+    set<size_t> unknownFound;
+    auto edgeIdentity = [&](size_t parent, const Frame& frame) {
+        string edge = frame.object ? "k" + frame.key : "i" + to_string(frame.index);
+        auto [it, inserted] = identities.emplace(make_pair(parent, std::move(edge)), identities.size() + 1);
+        return it->second;
+    };
+    auto checkUnknownName = [&] {
+        auto& f = stack.back();
+        if (!f.unknownDepth || unknownKeys >= maxUnknownKeys) return;
+        ++unknownKeys;
+        string name = folded(f.key);
+        const char* suggestion = nullptr;
+        for (const char* key : {"denyCall", "denyRestart", "denyUpdate", "denyReboot", "monitorOnly", "noScreenshots"})
+            if (folded(key) == name) { suggestion = key; break; }
+        if (!suggestion && name.compare(0, 4, "deny") != 0) return;
+        for (size_t i = 1; i < stack.size(); ++i)
+            if (!stack[i].identity) stack[i].identity = edgeIdentity(stack[i - 1].identity, stack[i - 1]);
+        if (!unknownFound.insert(edgeIdentity(f.identity, f)).second) return;
+        if (++unknownFindings > maxUnknownFindings) {
+            ++result.mistakes[lastUnknown].additional;
+            return;
+        }
+        // No displayed path is assembled for unrelated keys or unlisted findings.
+        string parent;
+        for (size_t i = 0; i + 1 < stack.size(); ++i) {
+            const auto& frame = stack[i];
+            if (frame.object) parent += (i == 0 ? "" : ".") + frame.key;
+            else parent += "[" + to_string(frame.index) + "]";
+        }
+        parent += ".";
+        string message = quoteKey(parent + f.key) + " is not a setting of this version; it is ignored";
+        auto kind = ConfigMistakeKind::Unknown;
+        if (suggestion) {
+            if (f.key == suggestion) {
+                kind = ConfigMistakeKind::TopLevel;
+                message += " (" + quoteKey(f.key) + " belongs at the top level)";
+            } else {
+                kind = ConfigMistakeKind::Hint;
+                message += " (did you mean " + quoteKey(suggestion) + "?)";
+            }
+        }
+        result.warnings.push_back(std::move(message));
+        lastUnknown = result.mistakes.size();
+        result.mistakes.push_back({f.key, std::move(parent), kind,
+            kind == ConfigMistakeKind::Hint ? suggestion : ""});
+    };
     auto checkName = [&] {
         const auto& f = stack.back();
-        if (!knownObject(f)) return;
+        if (!knownObject(f)) { checkUnknownName(); return; }
         string path = child(false);
         if (childKey()) return;
         string name = folded(f.key);
@@ -240,6 +305,14 @@ ConfigResult parseConfig(const string& text) {
             } else message += " (did you mean " + quoteKey(local ? leaf(suggestion->path) : suggestion->path) + "?)";
         }
         warn("unknown:" + path, message);
+        string parent = f.path.empty() ? "" : f.path + ".";
+        if (suggestion && refusalKey(suggestion->path)) {
+            bool misplaced = !local && f.key == leaf(suggestion->path);
+            mistake(f.key, parent, misplaced ? ConfigMistakeKind::TopLevel : ConfigMistakeKind::Hint,
+                    misplaced ? "" : suggestion->path);
+        } else if (name.compare(0, 4, "deny") == 0) {
+            mistake(f.key, parent, ConfigMistakeKind::Unknown);
+        }
     };
     // Validate the retained JSON values: duplicates have always used the last value.
     function<void(const Json&, const string&, const string&, const ConfigKey*)> validate;
@@ -282,12 +355,23 @@ ConfigResult parseConfig(const string& text) {
                     validate(value[i], path + "[" + to_string(i) + "]", schema + "[]", childDefinition);
         }
     };
-    auto complete = [&](const string& path) {
+    auto complete = [&](const string& path, const Json& value) {
         if (stack.empty()) return;
         auto& parent = stack.back();
         if (parent.object) {
-            if (!parent.seen.insert(parent.key).second && knownObject(parent))
+            if (knownObject(parent) && !parent.seen.insert(parent.key).second)
                 warn("duplicate:" + path, quoteKey(path) + " is given twice; the last one counts");
+            if (parent.root && refusalKey(parent.key) && !found.count(parent.key)) {
+                auto& earlier = refusalValues[parent.key];
+                if (any_of(earlier.begin(), earlier.end(), [&](const Json& previous) { return previous != value; })) {
+                    mistake(parent.key, "", ConfigMistakeKind::DifferentValues);
+                    earlier.clear(); // Further occurrences cannot add another finding.
+                } else if (!value.is_boolean() || earlier.empty()) {
+                    // Equal booleans need only one representative. Keep all other
+                    // JSON values: mixed integer/float equality can round values.
+                    earlier.push_back(value);
+                }
+            }
         } else ++parent.index;
     };
     try {
@@ -295,18 +379,33 @@ ConfigResult parseConfig(const string& text) {
             [&](int, Json::parse_event_t event, Json& value) {
                 using Event = Json::parse_event_t;
                 if (event == Event::key) {
-                    stack.back().key = value.get<string>();
-                    checkName();
+                    auto& frame = stack.back();
+                    if (knownObject(frame) || (frame.unknownDepth && unknownKeys < maxUnknownKeys)) {
+                        frame.key = value.get<string>();
+                        checkName();
+                    }
                 } else if (event == Event::object_start || event == Event::array_start) {
-                    string path = child(false), schema = child(true);
                     const auto* definition = childKey();
                     bool root = stack.empty();
-                    stack.push_back({path, schema, "", event == Event::object_start, 0, {}, definition, root});
+                    bool knownParent = !root && knownObject(stack.back());
+                    int unknownDepth = 0;
+                    if (!root && unknownKeys < maxUnknownKeys) {
+                        const auto& parent = stack.back();
+                        if (knownParent && !definition) unknownDepth = 1;
+                        else if (parent.unknownDepth && parent.unknownDepth < maxUnknownDepth)
+                            unknownDepth = parent.unknownDepth + 1;
+                    }
+                    // Opaque values and unknown branches do not need schema paths.
+                    string path = definition || knownParent ? child(false) : "";
+                    string schema = definition ? definition->path : "";
+                    stack.push_back({std::move(path), std::move(schema), "", event == Event::object_start,
+                        0, {}, definition, root, unknownDepth});
                 } else if (event == Event::object_end || event == Event::array_end) {
                     auto frame = std::move(stack.back());
                     stack.pop_back();
-                    complete(frame.path);
-                } else if (event == Event::value) complete(child(false));
+                    complete(frame.path, value);
+                } else if (event == Event::value)
+                    complete(!stack.empty() && knownObject(stack.back()) ? child(false) : "", value);
                 return true;
             });
         if (!result.json.is_object())
@@ -320,8 +419,53 @@ ConfigResult parseConfig(const string& text) {
         result.error = string("config parse error: ") + e.what();
         result.unparsed = true;
     }
+    if (unknownFindings > maxUnknownFindings)
+        result.warnings.push_back(to_string(unknownFindings - maxUnknownFindings) +
+            " more keys inside unknown objects are not settings of this version; they are ignored");
     if (!result.error.empty()) result.json = Json();
     return result;
+}
+
+string configMistakeNote(const vector<ConfigMistake>& mistakes) {
+    if (mistakes.empty()) return "";
+    size_t count = mistakes.size();
+    for (const auto& mistake : mistakes) count += mistake.additional;
+    string text = count == 1 ?
+        "the config has a mistake in a key that refuses commands or images: " :
+        "the config has mistakes in keys that refuse commands or images: ";
+    for (size_t i = 0; i < min(mistakes.size(), size_t(5)); ++i) {
+        const auto& mistake = mistakes[i];
+        // Take only the displayed bytes; a long parent must not hide the key.
+        size_t length = mistake.parent.size() + mistake.key.size();
+        size_t start = !mistake.parent.empty() && length > 40 ? length - 40 : 0;
+        string name;
+        if (start < mistake.parent.size()) name = mistake.parent.substr(start, 40);
+        if (name.size() < 40)
+            name += mistake.key.substr(start > mistake.parent.size() ? start - mistake.parent.size() : 0, 40 - name.size());
+        for (size_t j = 0; j < name.size(); ++j) {
+            unsigned char c = name[j];
+            bool index = start + j < mistake.parent.size() && (c == '[' || c == ']');
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' || index))
+                name[j] = '?';
+        }
+        if (length > 40) name = mistake.parent.empty() ? name + "..." : "..." + name;
+        if (i) text += ", ";
+        text += "\"" + name + "\" (";
+        switch (mistake.kind) {
+            case ConfigMistakeKind::Hint:
+                text += "did you mean \"" + mistake.suggestion + "\"?";
+                break;
+            case ConfigMistakeKind::TopLevel: text += "belongs at the top level"; break;
+            case ConfigMistakeKind::DifferentValues:
+                text += "given twice with different values; the last one counts";
+                break;
+            case ConfigMistakeKind::Unknown: text += "not a setting; ignored"; break;
+        }
+        text += ")";
+    }
+    if (count > 5) text += " and " + to_string(count - 5) + " more";
+    return text + "; see this start's log";
 }
 
 void applyConfig(const Json& json, StartOptions& opt, const fs::path& path) {

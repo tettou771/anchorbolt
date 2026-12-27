@@ -73,8 +73,10 @@ too); `anchorbolt start` next to an `anchorbolt.json` loads it automatically.
 
 **Keys `start` does not know** never end it. Each one is named once in a warning, on
 the console and in the supervisor log, with the setting it resembles (`"deny-call"`:
-did you mean `"denyCall"`?), and is ignored. An unknown object is named as a whole,
-its content is not looked at. The same kind of warning is given for
+did you mean `"denyCall"`?), and is ignored. An unknown object is named as a whole;
+of its content, down to four levels, only keys that refuse commands or images and
+those that resemble them are named too (`refuse.denyCall`). The same kind of warning
+is given for
 
 - a setting that belongs in another place (`denyCall` inside `log`);
 - a setting given twice: the last one counts;
@@ -85,6 +87,12 @@ its content is not looked at. The same kind of warning is given for
   the preset `uptime-kuma`, which ignores it;
 - an `anchorbolt.json` in the app's folder or in the current one that this `start`
   does not read.
+
+When such a mistake touches a key that refuses commands or images (one that resembles
+it, stands in the wrong place or is given twice with different values, or any other
+unknown key that begins with `deny`), `start` also sends one `note` event at its
+start. It is listed on the dashboard, notifies nobody, and names at most five keys
+(shortened, odd characters replaced), never a value or the file's path.
 
 Every `start` prints `commands refused here: ...`, also when it is `none`: look at
 that line after changing one of the refusal settings.
