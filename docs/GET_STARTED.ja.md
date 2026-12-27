@@ -6,7 +6,7 @@
 
 - [1. ローカルで試す（30秒）](#1-ローカルで試す30秒)
 - [2. ダッシュボードを足す](#2-ダッシュボードを足す)
-- [3. 公開する前にダッシュボードに鍵をかける](#3-公開する前にダッシュボードに鍵をかける)
+- [3. サインインと公開範囲](#3-サインインと公開範囲)
 - [4. アプリをグループ化し、クライアントの表示範囲を絞る](#4-アプリをグループ化しクライアントの表示範囲を絞る)
 - [5. 通知を受け取る（Slack、ntfy など）](#5-通知を受け取るslackntfy-など)
 - [6. フリート全体の通知 — Notify タブ](#6-フリート全体の通知--notify-タブ)
@@ -68,7 +68,7 @@ anchorbolt-server token agent new osaka-entrance --data ./anchorbolt-data
 anchorbolt start -p myApp --server http://192.168.1.10:54722 --token tc-...
 ```
 
-id はトークンから決まります——`--id` はありません。ターミナルでなら `--token` すら省けます：初回はトークンか6桁のペアリングコード（ステップ8）を尋ね、それを記憶するので、次回は `--server` だけで済みます。
+id はトークンから決まります——`--id` はありません。ターミナルでなら `--token` すら省けます：初回はトークンか6桁のペアリングコード（ステップ8）を尋ね、それを記憶するので、次回は `--server` だけで済みます。`start` のログに出るサーバーのアドレスには、ユーザー名、パスワード、クエリは含まれません。パスは出ます。
 
 両側の AnchorBolt は同じバージョンでなくてもかまいません。両方が話せる protocol の番号があればつながります（[番号の決まり](PROTOCOL.ja.md#protocol-の番号)）。protocol が `0.x` の間は、protocol を変えたバージョンは古いバージョンとつながりません。そういう `serve` につないだ `start` は、そのことをログに1回出し（アプリの監視は続け、記録も手元に残します）、`serve` も同じことをログに出します。どちらを upgrade するかは両方のログに書いてあります。`serve --proto-min <0.n>` は、それより古い protocol のリクエストを断ります。
 
@@ -127,6 +127,8 @@ anchorbolt-server token operator bind-oidc NAME \
 ```
 
 別のペアに変更するには `--replace` が必要です。同じペアの再設定は成功し、セッションは終了しません。紐付けの解除や置き換えでは、そのオペレーターのダッシュボードの全セッションを終了し、未使用のログインコードを取り消し、OAuth でつないだ AI クライアントも切断します（再接続が必要です）。セッションと AI クライアントの件数を表示します。紐付けの解除で外れるのはシングルサインオンだけで、そのオペレーターのオペレータートークンは使えるままです（コマンドがそう表示します。`anchorbolt-server token renew NAME` で取り替えられます）。人を外すときは `anchorbolt-server token operator revoke NAME` を実行してください。オペレータートークン、セッション、ログインコード、AI クライアントがまとめて終わります。管理者は、送られてきたスクリーンショットではなく、サーバーログの行（`[oidc] not a member: ...`）から issuer と subject を取得してください。
+
+失効のコマンドは、ディスクが変更を確認しなかった時、終了ステータス 1 で終わります（`the change was made but the disk did not confirm it, try again`）。もう一度実行してください。同じメッセージが出れば、ディスクはまだ確認していません。`no agent token registered for ...` や `no operator named ...`（これも終了ステータス 1）が出れば、失効は済んでいます。
 
 信頼するのは issuer のホストの証明書と token endpoint のホストの証明書です（`--oidc-same-origin` なら1ホスト）。discovery は1時間キャッシュします。`--oidc-ca-file` を指定すると、その CA bundle だけを信頼します。接続と全体の5秒のタイムアウトは転送開始時から数えます。システムによっては名前解決にそれ以上かかる場合があります。ホスティング型の構成では、常に `--oidc-same-origin` を指定し、`--oidc-ca-file` は指定しないでください。
 
@@ -718,7 +720,7 @@ Linux では、エントリは systemd のユーザーユニット（`~/.config/
 1. AnchorBolt を止め、自動起動のエントリを削除し（`anchorbolt autostart off -p myApp`。自分で作った systemd のユニットがあればそれも）、アプリのフォルダを削除する。
 2. `anchorbolt kiosk undo` でデスクトップの設定を元に戻す（`kiosk` で有効にした自動ログインもこれで無効になる。設定画面で有効にした場合は手で無効にする）。
 3. リポジトリの設定から Deploy key を削除する。
-4. ダッシュボード（歯車アイコン →**Apps** タブ → その行の revoke ボタン）、またはサーバー上で `anchorbolt-server token agent revoke <app-id>` を実行して、アプリのトークンを失効させる。
+4. ダッシュボード（歯車アイコン →**Apps** タブ → その行の revoke ボタン）、またはサーバー上で `anchorbolt-server token agent revoke <app-id>` を実行して、アプリのトークンを失効させる（ディスクが変更を確認しなかったために終了ステータス 1 で終わったら、もう一度実行する。そこで `no agent token registered for ...` と出れば、失効は済んでいる）。
 5. `anchorbolt where` が表示する state ディレクトリ（デフォルトは `~/.local/state/anchorbolt`）を削除する。インストーラーを使った場合は、`~/.local/share/anchorbolt`、`~/.local/bin` 内の `anchorbolt` と `trusscli` のリンク、TrussC のキャッシュ `~/.trussc` と `~/.cache/trusscli` も削除する。最初の SSH クローンでリポジトリのホストが `~/.ssh/known_hosts` に追加されている点にも注意。 Windows では、インストーラーが置いたものは `%USERPROFILE%\anchorbolt`、ユーザーの `Path` に追加した2つのエントリー、`%USERPROFILE%\.trussc` です。
 
 これらの手順で消えるのは、AnchorBolt と deploy が決まった場所に置いたものです。アプリが別の場所に書いたファイル、シェルの履歴、システムログは対象外です。完全に保証するには OS の再インストールが必要です。
