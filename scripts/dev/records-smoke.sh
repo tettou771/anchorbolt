@@ -2043,9 +2043,9 @@ stop_serve TERM
 sleep 40
 p_gone live-target
 ANCHORBOLT_TEST_MAX_RANGES=10 start_serve
-ab_wait_until 60 p_gone_run live-ready \
-    || result FAIL "p. real venue did not deliver the backlog as one range within 60 s"
-p_gone live-ready
+# Once is enough: with the venue running, a later look can meet a new gap.
+expect "real venue delivers the backlog as one range within 60 s" \
+    "$(ab_wait_until 60 p_gone_run live-ready > /dev/null 2>&1 && echo yes)" '^yes$'
 expect "real venue reached the range cap" \
     "$(grep -cE "'gaplive': [0-9]+ record\(s\) not stored: the limit of 10 separate ranges is reached" "$T/serve.log")" '^[1-9][0-9]*$'
 P_H1=$(p_live_rows)
