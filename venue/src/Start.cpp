@@ -688,7 +688,7 @@ int cmdStart(const vector<string>& args) {
         eventLog("cannot check autostart information; continuing start");
     }
     if (push) channel.emplace(opt, runId);
-    const bool canReboot = !rebootCommand().empty();
+    const bool canReboot = rebootSupported();
     // Remote desktop report: scanned only when there is a server to tell,
     // and not with --no-disk (the tools write logs of their own, e.g.
     // RustDesk on every --get-id).

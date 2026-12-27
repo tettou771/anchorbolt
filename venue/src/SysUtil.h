@@ -11,6 +11,7 @@
 #include <string>
 
 #ifdef _WIN32
+#include <filesystem>
 #include <io.h>       // _isatty, _fileno
 #else
 #include <unistd.h>
@@ -18,6 +19,11 @@
 #endif
 
 namespace sysutil {
+
+#ifdef _WIN32
+// Native path; empty on failure, with a human-readable Windows error.
+std::filesystem::path windowsSystemDirectory(std::string& error);
+#endif
 
 // Quote one argument for the shell system() runs commands in: double quotes
 // for cmd.exe, single quotes for /bin/sh.

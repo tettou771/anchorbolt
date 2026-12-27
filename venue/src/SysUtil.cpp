@@ -17,6 +17,18 @@ using namespace std;
 
 namespace sysutil {
 
+#ifdef _WIN32
+filesystem::path windowsSystemDirectory(string& error) {
+    error.clear();
+    vector<wchar_t> directory(32768);
+    UINT length = GetSystemDirectoryW(directory.data(), (UINT)directory.size());
+    if (length && length < directory.size()) return wstring(directory.data(), length);
+    DWORD code = length ? ERROR_INSUFFICIENT_BUFFER : GetLastError();
+    error = "cannot find the Windows system directory (error " + to_string(code) + ")";
+    return {};
+}
+#endif
+
 int runLimited(const string& cmd, int seconds, string& out) {
 #ifndef _WIN32
     string command = "LC_ALL=C " + (haveTool("timeout") ? "timeout -k 2 " + to_string(seconds) + " " : string()) +
@@ -71,11 +83,9 @@ int runLimited(const string& cmd, int seconds, string& out) {
     vector<wchar_t> wide(count);
     if (!MultiByteToWideChar(page, flags, cmd.c_str(), -1, wide.data(), count))
         return finish(-1, GetLastError());
-    vector<wchar_t> systemDir(32768);
-    UINT length = GetSystemDirectoryW(systemDir.data(), (UINT)systemDir.size());
-    if (!length) return finish(-1, GetLastError());
-    if (length >= systemDir.size()) return finish(-1, ERROR_INSUFFICIENT_BUFFER);
-    wstring exe = wstring(systemDir.data(), length) + L"\\cmd.exe";
+    auto systemDir = windowsSystemDirectory(out);
+    if (systemDir.empty()) return finish(-1);
+    wstring exe = (systemDir / L"cmd.exe").wstring();
     wstring line = L"\"" + exe + L"\" /d /s /c \"" + wide.data() + L"\"";
 
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};

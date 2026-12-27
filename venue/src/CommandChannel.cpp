@@ -10,13 +10,36 @@ using namespace tc;
 
 namespace startimpl {
 
-// The machine reboot command of this platform ("" = none). ANCHORBOLT_REBOOT_CMD
-// replaces it: a TEST HOOK ONLY, so the smoke test can run the whole reboot
+// The absolute path: cmd.exe looks for a bare name in the current directory first.
+string windowsRebootCommand(const string& directory) {
+    return "\"" + directory + "\\shutdown.exe\" /r /t 0";
+}
+
+// Directory lookup failures are execution failures, not lack of support.
+bool rebootSupported() {
+#ifdef __APPLE__
+    const char* c = getenv("ANCHORBOLT_REBOOT_CMD");
+    return c && *c;
+#else
+    return true;
+#endif
+}
+
+// The machine reboot command of this platform ("" = none, or not found: *error
+// says why). ANCHORBOLT_REBOOT_CMD replaces it: a TEST HOOK ONLY, so the smoke test can run the whole reboot
 // path with a script that leaves a marker file instead of rebooting the host.
-string rebootCommand() {
+string rebootCommand(string* error) {
+    if (error) error->clear();
     if (const char* c = getenv("ANCHORBOLT_REBOOT_CMD"); c && *c) return c;
 #if defined(_WIN32)
-    return "shutdown /r /t 0";
+    string why;
+    auto directory = sysutil::windowsSystemDirectory(why);
+    if (directory.empty()) {
+        if (error) *error = why;
+        return "";
+    }
+    auto utf8 = directory.u8string();
+    return windowsRebootCommand(string(utf8.begin(), utf8.end()));
 #elif defined(__APPLE__)
     return "";   // needs administrator rights: no clean way for a user process
 #else
@@ -26,7 +49,7 @@ string rebootCommand() {
 
 // Platform support and an in-progress update/reboot are checked before stopping the app.
 string rebootRefusal() {
-    if (rebootCommand().empty()) return "reboot is not supported on this platform (macOS)";
+    if (!rebootSupported()) return "reboot is not supported on this platform (macOS)";
     if (g_updateRunning) return "an update is running; wait for it to finish";
     if (g_rebootPending) return "a reboot is already in progress";
     return "";
@@ -34,8 +57,9 @@ string rebootRefusal() {
 
 // Run the reboot command. "" when it was accepted, else what it said.
 string runReboot() {
-    string cmd = rebootCommand();
     string out;
+    string cmd = rebootCommand(&out);
+    if (!out.empty()) return out;
     int limit = 20;
     if (const char* value = getenv("ANCHORBOLT_TEST_REBOOT_LIMIT_SEC")) {
         char* end = nullptr;
