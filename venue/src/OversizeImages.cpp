@@ -94,7 +94,7 @@ optional<OversizeImages::Event> OversizeImages::takenImage(uint64_t seq, int64_t
 }
 
 bool OversizeImages::due(const Held& h, int64_t now) const {
-    return h.refusals >= 5 && now - h.firstMs >= hourMs_;
+    return held.size() > kMaxWaiting || (h.refusals >= 5 && now - h.firstMs >= hourMs_);
 }
 
 optional<uint64_t> OversizeImages::lastTry(int64_t now) const {
@@ -515,6 +515,95 @@ int cmdOversizeSelftest(const vector<string>& args) {
     }
     check(blocked.held.size() == 2 && blocked.held.at(1).refusals == 1 &&
           blocked.held.at(2).refusals == 0 && blocked.cursorJson().is_null(), "all-refused path retains every image");
+
+    OversizeImages waiting;
+    r.seq = 10; r.bytes = 2000;
+    waiting.takenRequest(); waiting.refuse(r, 0, 1000);
+    for (r.seq = 1; r.seq <= OversizeImages::kMaxWaiting; ++r.seq) waiting.filter(r, 1);
+    waiting.takenRequest();
+    check(waiting.held.size() == OversizeImages::kMaxWaiting && !waiting.lastTry(2),
+          "1024 young images wait");
+    r.seq = OversizeImages::kMaxWaiting + 1; waiting.filter(r, 1);
+    check(waiting.lastTry(2) == 10 && waiting.probe(2) == 10,
+          "one excess image makes the oldest due at once");
+    waiting.held.at(10).notBefore = 100;
+    check(waiting.lastTry(2) == 1 && waiting.lastTry(100) == 10,
+          "excess skips notBefore and breaks age ties by seq");
+    waiting.held.at(10).notBefore = 0;
+    waiting.retry(2, true);
+    check(waiting.refuse(waiting.held.at(10).rec, 2, 1000, true), "young excess refusal permits give-up");
+    checkText(waiting.gaveUp(10, 1000, 100000, true));
+    check(waiting.held.size() == OversizeImages::kMaxWaiting && !waiting.lastTry(2),
+          "only the excess gets a last try");
+    r.seq = OversizeImages::kMaxWaiting + 2; waiting.filter(r, 3);
+    check(waiting.lastTry(3) == 1, "excess can be accepted");
+    waiting.retry(3, true);
+    waiting.takenRequest();
+    checkText(waiting.takenImage(1, r.bytes, 3, 100001));
+    check(!waiting.lastTry(3) && waiting.probe(3) == 2, "accepted excess starts ordinary drain");
+    while (auto seq = waiting.probe(3)) {
+        waiting.takenRequest();
+        waiting.takenImage(*seq, r.bytes, 3, 100001);
+    }
+    check(waiting.held.empty() && !waiting.pathRefused, "accepted images drain the waiting set");
+
+    OversizeImages excess;
+    r.seq = 1;
+    excess.takenRequest(); excess.refuse(r, 0, 1000);
+    for (r.seq = 2; r.seq <= OversizeImages::kMaxWaiting + 40; ++r.seq) excess.filter(r, 1);
+    auto giveUpExcess = [&]() {
+        int n = 0;
+        while (auto seq = excess.lastTry(2)) {
+            excess.retry(2, true);
+            if (!excess.refuse(excess.held.at(*seq).rec, 2, 1000, true)) break;
+            checkText(excess.gaveUp(*seq, 1000, 100000, false));
+            ++n;
+        }
+        return n;
+    };
+    check(giveUpExcess() == 16 && giveUpExcess() == 0, "excess run stops at sixteen");
+    excess.takenRequest();
+    check(giveUpExcess() == 16 && giveUpExcess() == 0, "next taken request permits sixteen excess tries");
+    excess.takenRequest();
+    check(giveUpExcess() == 8 && excess.held.size() == OversizeImages::kMaxWaiting && !excess.lastTry(2),
+          "final excess run stops at the waiting limit");
+
+    OversizeImages traffic;
+    RecordOrder trafficOrder;
+    size_t peakHeld = 0;
+    uint64_t arrivals = 0, givenUp = 0;
+    int maxRun = 0;
+    bool simulationOk = true;
+    traffic.pathRefused = r.bytes;
+    for (int64_t now = 200; now <= 2 * 3600000; now += 200) {
+        r.seq = ++arrivals;
+        traffic.filter(r, now);
+        peakHeld = max(peakHeld, traffic.held.size());
+        if (now % 3000) continue;
+        traffic.takenRequest(1000);
+        int trafficBudget = 50, runCount = 0;
+        // Reserve alternating turns for logs and ordinary backlog.
+        for (;;) {
+            auto seq = traffic.probe(now);
+            auto turn = trafficOrder.next(false, trafficBudget, true, true, seq.has_value());
+            if (turn == RecordOrder::None) break;
+            if (turn != RecordOrder::Image) continue;
+            bool lastTry = traffic.lastTry(now) == seq;
+            traffic.retry(now, lastTry);
+            bool giveUp = traffic.refuse(traffic.held.at(*seq).rec, now, 1000, lastTry);
+            if (lastTry) ++runCount;
+            if (giveUp) {
+                traffic.gaveUp(*seq, 1000, 100000 + now, false);
+                ++givenUp;
+            }
+        }
+        maxRun = max(maxRun, runCount);
+        simulationOk = simulationOk && traffic.held.size() <= OversizeImages::kMaxWaiting && runCount <= 16;
+    }
+    check(simulationOk && arrivals == 36000 && givenUp + traffic.held.size() == arrivals &&
+          peakHeld <= OversizeImages::kMaxWaiting + 15, "two hours at five images per second stay bounded");
+    cout << "oversize simulation: peak " << peakHeld << ", held " << traffic.held.size()
+         << ", given up " << givenUp << ", largest run " << maxRun << endl;
 
     RecordOrder order;
     int budget = 6;

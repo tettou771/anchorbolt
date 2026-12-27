@@ -6,6 +6,7 @@ namespace startimpl {
 // Sender decisions; steady and wall times are supplied by the caller.
 class OversizeImages {
 public:
+    static constexpr size_t kMaxWaiting = 1024;
     struct Held {
         SpoolRec rec;
         int64_t firstMs = 0;
