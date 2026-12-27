@@ -1471,8 +1471,12 @@ INSTALL
         app_state | jq -e --argjson pid "$pid" \
             '.live == true and .health.app.pid == $pid' >/dev/null
     }
+    ROLL_EXE_SKIPPED=0
+    rollback_exe_check() {  # $1 = text; only /proc tells which file a process runs
+        if [ "$(ab_os)" = linux ]; then check "$1" rollback_exe
+        else ROLL_EXE_SKIPPED=$((ROLL_EXE_SKIPPED + 1)); fi
+    }
     rollback_exe() {
-        if [ "$(ab_os)" != linux ]; then return 0; fi
         local pid; pid=$(app_pid)
         [ "$(readlink "/proc/$pid/exe")" = "$VENUE_APP" ] &&
             [ "/proc/$pid/exe" -ef "$VENUE_APP" ]
@@ -1491,14 +1495,14 @@ PYCLEAN
         done < "$ROLL_PROJECT/child-pids"
     }
     start_venue "$T/reboot-ok"
-    check "6h. original process runs bin/app (Linux /proc)" rollback_exe
+    rollback_exe_check "6h. original process runs bin/app (Linux /proc)"
     old=$(app_pid)
     r=$(cmd '{"action":"update"}')
     check "6h. real update accepted" jq -e '.ok == true' <<<"$r"
     check "6h. updated app has a new pid" wait_app "$old"
     check "6h. updated app answers health" ab_wait_until 30 rollback_healthy
     check "6h. updated binary checksum" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
-    check "6h. updated process runs bin/app (Linux /proc)" rollback_exe
+    rollback_exe_check "6h. updated process runs bin/app (Linux /proc)"
     check "6h. update verified in server event list" ab_wait_until 30 rollback_event update \
         'update verified: app healthy on the new binary' 1
     for round in 1 2; do
@@ -1510,7 +1514,7 @@ PYCLEAN
         check "6h. rollback $round answers health" ab_wait_until 30 rollback_healthy
         check "6h. rollback $round restores original checksum" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
         check "6h. rollback $round keeps prev checksum" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
-        check "6h. rollback $round process runs bin/app (Linux /proc)" rollback_exe
+        rollback_exe_check "6h. rollback $round process runs bin/app (Linux /proc)"
         check "6h. rollback $round leaves no temp in bin" rollback_bin_clean
         check "6h. rollback $round log reaches server" ab_wait_until 20 rollback_log \
             '[update] manual rollback: previous binary restored; restarting' "$round"
@@ -1528,10 +1532,12 @@ PYCLEAN
     check "6h. automatic rollback launches a new pid" wait_app "$old"
     check "6h. automatic rollback answers health" ab_wait_until 30 rollback_healthy
     check "6h. automatic rollback restores checksum" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
-    check "6h. automatic rollback process runs bin/app (Linux /proc)" rollback_exe
+    rollback_exe_check "6h. automatic rollback process runs bin/app (Linux /proc)"
     check "6h. automatic rollback leaves no temp in bin" rollback_bin_clean
     stop_venue
     check "6h. no fake app child left behind" ab_wait_until 10 rollback_children_gone
+    [ "$ROLL_EXE_SKIPPED" = 0 ] ||
+        result SKIP "6h. process runs bin/app ($ROLL_EXE_SKIPPED checks; needs /proc, Linux only)"
 fi
 
 log "6i. tokens reach only the app, including during failed updates"
