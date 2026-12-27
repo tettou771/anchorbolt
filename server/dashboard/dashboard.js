@@ -2555,7 +2555,19 @@ async function loadSettingsOps() {
   } catch {
     tb.replaceChildren(stMsg(5, 'could not load the operators')); return;
   }
-  if (!ops.length) { tb.replaceChildren(stMsg(5, 'open mode — no operators registered')); return; }
+  if (!ops.length) {
+    let open = false;
+    try {
+      const r = await fetch('/api/me');
+      if (r.status === 200) open = (await r.json()).open === true;
+      else if (r.status !== 401) throw new Error();
+    } catch {
+      tb.replaceChildren(stMsg(5, 'could not load the operators')); return;
+    }
+    tb.replaceChildren(stMsg(5, open ? 'open mode — no operators registered'
+      : 'no operator is left: create one on the server with anchorbolt-server token operator new'));
+    return;
+  }
   tb.replaceChildren(...ops.map(o => {
     const tr = document.createElement('tr');
     const si = document.createElement('input');

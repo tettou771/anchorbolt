@@ -121,11 +121,12 @@ struct SaveSpy {
 struct CodeRoute : httplib::Server {
     httpauth::CookieNames oldNames = serveimpl::g_cookieNames;
     bool oldPublic = serveimpl::g_publicUrlSet;
-    explicit CodeRoute(const fs::path& dataDir, bool secure = false) {
+    explicit CodeRoute(const fs::path& dataDir, bool secure = false, bool open = false) {
         serveimpl::g_cookieNames = httpauth::cookieNamesFor(secure ? "https://localhost" : "");
         serveimpl::g_publicUrlSet = secure;
         httpauth::RouteRecorder routes(*this);
         serveimpl::ServeOptions opt;
+        opt.open = open;
         if (secure) opt.publicUrl = "https://localhost";
         serveimpl::mountRoutes(*this, routes, opt, dataDir);
     }
@@ -134,8 +135,9 @@ struct CodeRoute : httplib::Server {
         serveimpl::g_publicUrlSet = oldPublic;
     }
     string request(const string& path, const string& cookie = "", const string& body = "{}",
-                   const string& type = "application/json", const string& method = "POST", const string& bearer = "") {
-        string request = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n"
+                   const string& type = "application/json", const string& method = "POST", const string& bearer = "",
+                   const string& host = "localhost") {
+        string request = method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\nOrigin: http://localhost\r\n"
                          + (bearer.empty() ? "" : "Authorization: Bearer " + bearer + "\r\n") +
                          "Cookie: " + cookie + "\r\nContent-Type: " + type + "\r\nContent-Length: " + to_string(body.size()) +
                          "\r\nConnection: close\r\n\r\n" + body;
@@ -278,6 +280,77 @@ int cmdSelftest(const vector<string>& args) {
         };
         auto noCookie = [](const string& reply) { return reply.find("Set-Cookie:") == string::npos; };
         auto replyBody = [](const string& reply) { return jsafe::parse(reply.substr(reply.find("\r\n\r\n") + 4)); };
+        for (bool open : {false, true}) {
+            OpenAllowed allowed(open);
+            TempDir dir;
+            CodeRoute route(dir.path, false, open);
+            bool previous = !open;
+            auto state = [&](const string& name, Operators expected, int reads, const string& transition) {
+                string label = string(open ? "open " : "closed ") + name;
+                {
+                    SecretReads count;
+                    check(label + " operators state", operatorsState(dir.data()) == expected);
+                    check(label + " state reads", count.calls == reads);
+                }
+                for (const string host : {"localhost", "unrecognised.invalid"}) {
+                    SecretReads count;
+                    string reply = route.request("/api/login/options", "", "", "application/json", "GET", "", host);
+                    int expectedReads = reads;
+                    if (open && host != "localhost" && expected != Operators::None) expectedReads += reads;
+                    check(label + " login options reads " + host, count.calls == expectedReads);
+                    if (open && expected == Operators::None && host != "localhost") {
+                        check(label + " login options refuse unknown Host", statusIs(reply, 421));
+                        continue;
+                    }
+                    string body = reply.substr(reply.find("\r\n\r\n") + 4);
+                    check(label + " exact login options " + host, statusIs(reply, 200) && body ==
+                          (expected == Operators::None && !open ? R"({"oidc":false,"operators":false})"
+                                                               : R"({"oidc":false})"));
+                }
+                Operators operators;
+                bool required = signInRequired(dir.data(), &operators);
+                check(label + " sign-in required", required == (!open || expected != Operators::None));
+                check(label + " sign-in reason", operators == (open ? expected : Operators::None));
+                check(label + " transition", serveimpl::signInTransitionText(previous, required, operators == Operators::Unreadable) ==
+                      (open ? transition : ""));
+                previous = required;
+            };
+            const string created = "the first operator was created: a sign-in is required from now on";
+            const string unreadable = "the operator registry cannot be read: a sign-in is required from now on";
+            const string reopened = "no operator is registered and serve runs with --open: no sign-in from now on, anyone who can reach this port is admin";
+            state("never existed", Operators::None, 0, "");
+            dir.write("operators", "{}");
+            state("empty", Operators::None, 1, "");
+            dir.write("operators", R"({"alice":{}})");
+            state("registered", Operators::Some, 1, created);
+            state("still registered", Operators::Some, 1, "");
+            fs::remove(dir.file("operators"));
+            state("gone after seen", Operators::Unreadable, 0, "");
+            dir.write("operators", "{}");
+            state("empty after seen", Operators::None, 1, reopened);
+            fs::remove(dir.file("operators"));
+            state("gone after empty", Operators::Unreadable, 0, unreadable);
+            dir.write("operators", "{}");
+            state("empty again", Operators::None, 1, reopened);
+            dir.write("operators", "{unreadable");
+            state("unreadable", Operators::Unreadable, 1, unreadable);
+            state("still unreadable", Operators::Unreadable, 1, "");
+        }
+        {
+            OpenAllowed open;
+            TempDir dir;
+            CodeRoute route(dir.path, false, true);
+            dir.write("operators", R"({"alice":{"role":"admin"}})");
+            {
+                SecretReads count;
+                string reply = route.request("/api/login/options", "", "", "application/json", "GET");
+                check("open login options without other requests", statusIs(reply, 200) &&
+                      replyBody(reply) == Json({{"oidc", false}}));
+                check("open login options reads once", count.calls == 1);
+            }
+            fs::remove(dir.file("operators"));
+            check("login options remembers operators after removal", signInRequired(dir.data()));
+        }
         // Each stored shape is read through every credential, without a listener.
         for (const auto& [stored, invalid, grouped, bare, other] : vector<tuple<string, bool, bool, bool, bool>>{
                 {"", false, true, true, true}, {"[]", false, true, true, true},

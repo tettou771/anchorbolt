@@ -115,6 +115,7 @@ struct ServeOptions {
 
 bool parseArgs(const vector<string>& args, ServeOptions& opt);
 string signInStartupText(const fs::path& dataDir, bool open, bool operators, bool unreadable);
+string signInTransitionText(bool previous, bool now, bool unreadable);
 
 struct ImageSlot {
     vector<unsigned char> jpeg;

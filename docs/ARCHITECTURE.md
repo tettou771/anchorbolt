@@ -1365,7 +1365,9 @@ port is admin. It is for a trusted network or a trial on one machine. While
 open, serve answers only requests addressed to an IP address, `localhost`, the
 machine's own host name (also with `.local`) or the host of `--public-url`;
 any other `Host` gets `421` (venue endpoints under `/api/v/` are not affected).
-With operators registered, `--open` logs one warning and sign-in remains required.
+With `--open` and operators registered, a sign-in is required now. The startup
+warning explains that if the last operator is revoked, anyone who can reach this
+port becomes admin; remove `--open` to stay closed.
 If the registry disappears after operators were seen, access stays closed.
 Revoking the last operator reopens access only with `--open`, while the readable
 empty registry remains. A registry that cannot be read (corrupt, not a JSON
@@ -1404,7 +1406,7 @@ route is listed with who may call it in
 entries; empty = everything. Out-of-scope apps 404 everywhere — the wall, every
 per-app endpoint, and the fleet `/mcp` — so an app's existence doesn't even
 leak to a scoped client.
-For operators and share links, a missing scope or `[]` allows all apps, but a stored value that is not an array, or a nonempty array with no strings, allows no apps until corrected; strings in a mixed array still count.
+For operators and share links, a missing scope or `[]` allows all apps, but a stored `null`, any other value that is not an array, or a nonempty array with no strings, allows no apps until corrected; strings in a mixed array still count.
 
 **Sessions and 6-digit codes.** Codes (`state/codes.json`, single-use, 10-min TTL, a
 global brute-force guard that 429s after 10 failures) serve two flows:

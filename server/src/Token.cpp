@@ -994,9 +994,16 @@ atomic<bool> g_openAllowed{false};
 
 void setOpenAllowed(bool on) { g_openAllowed = on; }
 
+Operators operatorsState(const string& dataDir) {
+    Json ops;
+    if (loadOperators(dataDir, ops) == Reg::Bad) return Operators::Unreadable;
+    return ops.empty() ? Operators::None : Operators::Some;
+}
+
 // Open mode requires explicit opt-in and an empty or never-present registry.
 // An unreadable registry or one missing after operators were seen stays closed.
-bool signInRequired(const string& dataDir) {
+bool signInRequired(const string& dataDir, Operators* operators) {
+    if (operators) *operators = Operators::None;
     if (!g_openAllowed) return true;
     Json t;
     Reg st = loadOperators(dataDir, t);
@@ -1007,10 +1014,15 @@ bool signInRequired(const string& dataDir) {
     // leaves the answer as read.
     if (st == Reg::Missing) {
         RegistryLock lock(operatorsGate(), operatorsLockPath(dataDir));
-        if (lock.state() == Stored::Busy) return true;
+        if (lock.state() == Stored::Busy) {
+            if (operators) *operators = Operators::Unreadable;
+            return true;
+        }
         if (lock.state() == Stored::Ok) st = loadOperators(dataDir, t);
     }
 #endif
+    if (operators) *operators = st == Reg::Bad ? Operators::Unreadable
+                                              : t.empty() ? Operators::None : Operators::Some;
     if (st == Reg::Bad) return true;
     return !t.empty();
 }

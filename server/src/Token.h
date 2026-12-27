@@ -154,10 +154,15 @@ struct Operator {
 // Allow anonymous dashboard access while no operator is registered. Default: false.
 void setOpenAllowed(bool on);
 
+enum class Operators { None, Some, Unreadable };
+// Read the registry once; missing after operators were seen is Unreadable.
+Operators operatorsState(const std::string& dataDir);
+
 // True unless open access is allowed and the registry is empty or never existed.
 // Unreadable or missing after operators were seen stays closed. A readable empty
 // registry allows open mode again only with setOpenAllowed(true).
-bool signInRequired(const std::string& dataDir);
+// With operators, return the state read when open access is allowed.
+bool signInRequired(const std::string& dataDir, Operators* operators = nullptr);
 
 // Who is this token? Accepts operator tokens AND login-code session tokens
 // (resolved back to their operator, so revoking the operator kills sessions).

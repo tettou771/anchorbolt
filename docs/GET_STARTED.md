@@ -162,9 +162,11 @@ For a trusted network or a trial on one machine, `serve --open` runs without a
 sign-in while no operator is registered: anyone who can reach the port is admin.
 On one machine, use `--open --bind 127.0.0.1`. In open mode, requests must name
 an IP address, `localhost`, the machine's own name or the host of `--public-url`;
-other Host names get 421. With operators registered, `--open` has no effect and
-serve logs a warning. `--require-auth` is accepted silently for older service
-files; sign-in is already the default. Combining it with `--open` is an error.
+other Host names get 421. With `--open` and operators registered, a sign-in is
+required now, and serve logs a warning: if the last operator is revoked, anyone
+who can reach this port becomes admin; remove `--open` to stay closed.
+`--require-auth` is accepted silently for older service files; sign-in is already
+the default. Combining it with `--open` is an error.
 
 On the internet, put serve behind a reverse proxy or a tunnel and start it with
 `--bind 127.0.0.1` (step 7). serve answers each connection on one thread of a

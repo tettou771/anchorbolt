@@ -369,6 +369,29 @@ with open(sys.argv[1], 'a') as lock:
     await ev(`Array.from(document.querySelectorAll('#sOps input')).map(i => i.placeholder).join('|') === 'invalid - no apps|all'`));
   check('invalid share scope says invalid - no apps, empty scope still says all',
     await ev(`Array.from(document.querySelectorAll('#sShares tr')).map(r => r.cells[0].textContent).join('|') === 'invalid - no apps|all'`));
+  for (const [status, me] of [
+    [200, {open: true}], [200, {open: false}], [200, {}], [200, {open: 'true'}],
+    [401, {open: true}], [201, {open: true}], [204, null], [403, {}], [500, {}], [0, null]
+  ]) {
+    const text = status !== 200 && status !== 401 ? 'could not load the operators'
+      : status === 200 && me.open === true ? 'open mode — no operators registered'
+      : 'no operator is left: create one on the server with anchorbolt-server token operator new';
+    check(`empty operators with identity ${status || 'network error'} ${JSON.stringify(me)}`, await ev(`(async () => {
+      const real = window.fetch;
+      let asked = false;
+      window.fetch = (input, init) => input === '/api/admin/operators'
+        ? Promise.resolve(new Response('[]'))
+        : input === '/api/me'
+        ? (asked = true, ${status
+          ? `Promise.resolve(new Response(${me === null ? 'null' : JSON.stringify(JSON.stringify(me))}, {status: ${status}}))`
+          : `Promise.reject(new TypeError('network error'))`})
+        : real.call(window, input, init);
+      try {
+        await loadSettingsOps();
+        return asked && document.getElementById('sOps').textContent === ${JSON.stringify(text)};
+      } finally { window.fetch = real; }
+    })()`));
+  }
   // A failed request is not an empty list.
   await ev(`(async () => { const real = window.fetch;
     window.fetch = (input, init) => /^\\/api\\/admin\\/(agents|operators|shares)$/.test(input)
