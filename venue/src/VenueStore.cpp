@@ -1901,6 +1901,13 @@ int cmdSpoolSelftest(const vector<string>&) {
                                                          spool.dir_, spool.dir_ / "undelivered"});
             expect("giveUp retries after sync failure", spool.giveUp(rec));
         }
+#else
+        for (const char* name : {"giveUp sync failure restores image and accounting",
+                                 "giveUp syncs parent entry then both rename directories, and both again after moving back",
+                                 "giveUp retries after sync failure"}) {
+            cout << "SKIP " << name << " (three cases; directories are not synced on Windows)" << endl;
+            skips += 3;
+        }
 #endif
         auto meta = [](const fs::path& dir) {
             ifstream in(dir / "spool" / "spool.json");
