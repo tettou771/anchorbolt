@@ -396,10 +396,18 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
         }
         ~Child() { stop(); }
     } child;
-    // A renamed copy must really exec and remain alive with sleep's argument.
-    // This rules out scripts and BusyBox/toybox applets selected by argv[0].
+    // A shell that waits for a line on a pipe we hold: unlike sleep, which can
+    // be one of many programs in a file that is told apart by its name, it runs
+    // under any name and starts no process of its own. The renamed copy must
+    // really exec and stay alive.
+    struct Hold {
+        int fds[2] = {-1, -1};
+        ~Hold() { for (int fd : fds) if (fd >= 0) close(fd); }
+    } hold;
+    if (pipe(hold.fds) != 0 || fcntl(hold.fds[0], F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(hold.fds[1], F_SETFD, FD_CLOEXEC) < 0) throw runtime_error("rollback hold pipe failed");
     bool found = false;
-    for (const char* candidate : {"/bin/sleep", "/usr/bin/sleep"}) {
+    for (const char* candidate : {"/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash", "/bin/dash", "/bin/sh"}) {
         error_code ec;
         fs::path source = fs::canonical(candidate, ec);
         if (ec || source.filename() == "busybox" || source.filename() == "toybox") continue;
@@ -430,7 +438,11 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
         child.pid = fork();
         if (child.pid == 0) {
             close(ready[0]);
-            execl(binary.c_str(), binary.c_str(), "30", (char*)nullptr);
+            // Quiet: a copy that does not run is a SKIP below, not an error line.
+            int null = open("/dev/null", O_WRONLY);
+            if (null >= 0) { dup2(null, STDOUT_FILENO); dup2(null, STDERR_FILENO); }
+            dup2(hold.fds[0], STDIN_FILENO);
+            execl(binary.c_str(), binary.c_str(), "-c", "read line", (char*)nullptr);
             char failed = 1;
             if (::write(ready[1], &failed, 1) < 0) {}
             _exit(127);
@@ -445,7 +457,7 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
         if (n == 0 && child.running()) { found = true; break; }
         child.stop();
     }
-    if (!found) skip(6, "running executable (no usable standalone native sleep found)");
+    if (!found) skip(6, "running executable (no shell found whose copy runs under another name)");
     else {
         expect("rollback replaces running executable", restorePreviousBinary(binary, reason) && reason.empty());
         this_thread::sleep_for(chrono::milliseconds(150));
