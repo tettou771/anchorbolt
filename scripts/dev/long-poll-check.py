@@ -160,10 +160,11 @@ class Exchange:
 
 
 class Server:
-    def __init__(self, name, port, pid, root, binary, version):
+    def __init__(self, name, port, pid, root, binary, version, data, in_memory):
         self.name, self.port, self.pid = name, port, pid
         self.directory = root / name
-        self.data = self.directory / 'data'
+        self.data = data / name
+        self.in_memory = in_memory
         self.log = self.directory / 'serve.log'
         self.binary, self.version = binary, version
         self.mint_lock = threading.Lock()
@@ -905,6 +906,20 @@ class Trickle:
         self.client.close()
 
 
+def latency(section, server, apps, records):
+    # A records POST is answered once its rows are flushed: its limit is for
+    # serve only while the data directory is in memory. Returns what was limited.
+    for label, values in (('GET /api/apps', apps), ('records POST', records)):
+        p99 = sorted(values)[math.ceil(0.99 * len(values)) - 1]
+        report('info', '%s. %s: n=%d, p99 %.2f ms' % (section, label, len(values), p99 * 1000))
+        if label == 'records POST' and not server.in_memory:
+            report('SKIP', '%s. records POST p99 < 500 ms (%.2f ms; the data directory is on a disk)' %
+                   (section, p99 * 1000))
+            return 'GETs'
+        require(p99 < 0.5, label + ' p99 reached 500 ms')
+    return 'both'
+
+
 def load(server):
     baseline = server.threads()
     record_venue = server.venue('load-records')
@@ -938,13 +953,10 @@ def load(server):
             apps_latency.append(apps.elapsed)
             records_latency.append(record_venue.records().elapsed)
         require(len(apps_latency) >= 10, 'fewer than ten latency rounds completed in ten seconds')
-        for label, values in (('GET /api/apps', apps_latency), ('records POST', records_latency)):
-            p99 = sorted(values)[math.ceil(0.99 * len(values)) - 1]
-            report('info', 'k. %s: n=%d, p99 %.2f ms' % (label, len(values), p99 * 1000))
-            require(p99 < 0.5, label + ' p99 reached 500 ms')
+        timed = latency('k', server, apps_latency, records_latency)
         require(all(not p.task.done.is_set() for p in polls), 'held polls ended during traffic measurements')
-        report('PASS', 'k. %d apps GETs and records POSTs are all 200 with p99 < 500 ms under held polls and tricklers' %
-               len(apps_latency))
+        report('PASS', 'k. %d apps GETs and records POSTs are all 200, %s p99 < 500 ms under held polls and tricklers' %
+               (len(apps_latency), timed))
 
         # Observe both continued service and held state until every body timeout.
         def cut():
@@ -1059,10 +1071,7 @@ def closing(server):
         until(lambda: len(select.select(sent, [], [], 0)[0]) >= len(sent) - 1, 5,
               'requests on fresh connections were not answered')
         x.poll().ok()
-        for label, values in (('GET /api/apps', apps_latency), ('records POST', records_latency)):
-            p99 = sorted(values)[math.ceil(0.99 * len(values)) - 1]
-            report('info', 'l. %s: n=%d, p99 %.2f ms' % (label, len(values), p99 * 1000))
-            require(p99 < 0.5, label + ' p99 reached 500 ms')
+        timed = latency('l', server, apps_latency, records_latency)
         kinds = {'superseded': 0, 'not held': 0, 'other': 0}
         for sock in sent:
             sock.settimeout(PROMPT)
@@ -1076,7 +1085,7 @@ def closing(server):
                (len(sent), kinds['superseded'], kinds['not held']))
         require(kinds['other'] == 0 and kinds['superseded'] > 0 and kinds['not held'] > 0,
                 'requests of one app were not split into held and answered at once')
-        report('PASS', 'l. closing connections count as held polls: 31 other polls stay held, ordinary requests p99 < 500 ms')
+        report('PASS', 'l. closing connections count as held polls: 31 other polls stay held, %s p99 < 500 ms' % timed)
     finally:
         stop.set()
         for sock in busy + sent:
@@ -1097,12 +1106,13 @@ def run_section(label, fn):
 
 def main():
     deadline = time.monotonic() + 75
-    binary, scratch, version, count, relay_port = sys.argv[1:]
+    binary, scratch, version, count, relay_port, data, memory = sys.argv[1:]
     root = pathlib.Path(scratch)
     servers = {}
     for line in (root / 'servers.tsv').read_text().splitlines():
         name, port, pid = line.split('\t')
-        servers[name] = Server(name, int(port), int(pid), root, binary, version)
+        servers[name] = Server(name, int(port), int(pid), root, binary, version,
+                               pathlib.Path(data), bool(memory))
     ready = [Task(s.ready) for s in servers.values()]
     for task in ready:
         task.get(16)

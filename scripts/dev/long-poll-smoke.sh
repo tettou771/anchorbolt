@@ -12,6 +12,8 @@
 #   j. SIGTERM completes 50 held replies and exits within 3 s
 #   k. apps/records latency (10-50 rounds, 10 s) under 100 held polls and 30 unfinished login bodies;
 #      60 ordinary connections, thread bound and recovery after polls end
+#      (records are answered once flushed, so in k and l the data directories
+#      are in memory on Linux, /dev/shm; on a disk the records limit is skipped)
 #   l. one app's requests on fresh connections that stay open after the reply,
 #      with every slot in use (--threads 4 --max-held-polls 32)
 #
@@ -65,12 +67,14 @@ result() {
 }
 cleanup() {
     ab_cleanup_children || return 1
+    ab_data_cleanup
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
 trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+ab_data_dir long-poll "$T/data" || exit 2
 START=$SECONDS
 VER=$("$SBIN" --version | awk '{print $2}')
 : > "$T/servers.tsv"
@@ -79,9 +83,9 @@ start_serve() {  # name, port, extra serve options
     shift 2
     mkdir -p "$T/$name"
     # Initialize the registry before serve; the helper provisions test apps.
-    "$SBIN" token agent new seed --data "$T/$name/data" > "$T/$name/seed.token" 2> "$T/$name/token.err" || return 1
+    "$SBIN" token agent new seed --data "$AB_DATA/$name" > "$T/$name/seed.token" 2> "$T/$name/token.err" || return 1
     [ "$name" != roster ] || roster_limit=4
-    ANCHORBOLT_TEST_ROSTER_LIMIT_SEC=$roster_limit "$SBIN" serve --open --data "$T/$name/data" \
+    ANCHORBOLT_TEST_ROSTER_LIMIT_SEC=$roster_limit "$SBIN" serve --open --data "$AB_DATA/$name" \
         --bind 127.0.0.1 --port "$port" "$@" > "$T/$name/serve.log" 2>&1 &
     pid=$!; ab_track_pid "$pid" || return 1
     printf '%s\t%s\t%s\n' "$name" "$port" "$pid" >> "$T/servers.tsv"
@@ -104,7 +108,7 @@ mkfifo "$T/report.pipe" || exit 1
 BUDGET=$((80 - (SECONDS - START)))
 [ "$BUDGET" -gt 0 ] || { result FAIL 'server setup exceeded the overall deadline'; exit 1; }
 ab_timeout -k 2 "$BUDGET" python3 -I "$HERE/long-poll-check.py" \
-    "$SBIN" "$T" "$VER" "$HELD" "$RELAY_PORT" > "$T/report.pipe" 2> "$T/check.err" &
+    "$SBIN" "$T" "$VER" "$HELD" "$RELAY_PORT" "$AB_DATA" "$AB_DATA_MEMORY" > "$T/report.pipe" 2> "$T/check.err" &
 CHECK_PID=$!; ab_track_pid "$CHECK_PID"
 while read -r verdict message; do
     printf '%s %s\n' "$verdict" "$message" >> "$T/report.txt"
