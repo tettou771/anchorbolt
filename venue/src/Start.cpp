@@ -10,6 +10,7 @@
 
 #include "ConfigKeys.h"
 #include "Start.h"
+#include "StartEnvironment.h"
 #include "SysUtil.h"
 #include "common/Cli.h"
 #include "common/Sink.h"
@@ -195,7 +196,8 @@ atomic<bool> g_rdWanted{false};
 
 // The Bearer token every request to the app's MCP server carries ("" = none):
 // the per-launch --mcp-token, or a TRUSSC_MCP_TOKEN start itself inherited
-// (the app inherits it too). Set before each launch; read by every caller
+// (saved before removing it from start's environment). Set before each launch;
+// passed explicitly to the child and read by every caller
 // (supervision loop, live view, command channel).
 mutex g_appMcpTokenMutex;
 string g_appMcpToken;
@@ -226,8 +228,9 @@ std::vector<PortLock> g_portLocks;  // held for the process lifetime
 // Proc + spawnApp / appExited / pollExit / terminateApp / closeProc.
 // OS-specific process control lives in StartProcess.cpp.
 //
-// With an empty log file the app gets TRUSSC_LOG_FILE="" (no log file). A
-// non-empty mcpToken is set as TRUSSC_MCP_TOKEN (--mcp-token). If the
+// An empty log file disables app file logging (TRUSSC_LOG_FILE="" on POSIX,
+// absent on Windows). mcpToken is this launch's effective TRUSSC_MCP_TOKEN,
+// restored only in the app's environment; other children get neither token. If the
 // store captures app output (--no-disk with a server), the app's stdout and
 // stderr go into a pipe that a detached reader thread hands to the store
 // until the app (and anything it started) has closed it.
@@ -249,6 +252,10 @@ mode_t g_inheritedUmask = 022;
 using namespace startimpl;
 
 int cmdStart(const vector<string>& args) {
+    // Consume secrets before any thread or child exists. Only spawnApp restores
+    // the app's MCP token, in that child's environment.
+    const auto envToken = takeEnvironment("ANCHORBOLT_TOKEN");
+    const string inheritedMcpToken = takeEnvironment("TRUSSC_MCP_TOKEN").value_or("");
     for (auto& a : args) {
         if (a == "--generate-config") { printConfigTemplate(); return 0; }
         if (a == "--") break;   // everything after -- is the app's own args
@@ -283,12 +290,6 @@ int cmdStart(const vector<string>& args) {
     SetProcessShutdownParameters(0x3FF, SHUTDOWN_NORETRY);
 #endif
     StartOptions opt;
-    // Read before anything sets it (the Windows spawn path sets it in our own
-    // environment): a TRUSSC_MCP_TOKEN start was given reaches the app too,
-    // so start must send it. Empty = none (TrussC treats it the same).
-    string inheritedMcpToken;
-    if (const char* t = getenv("TRUSSC_MCP_TOKEN")) inheritedMcpToken = t;
-
     // Pre-pass: config file loads first so flags override it. Explicit
     // --config <path>, or ./anchorbolt.json when present.
     {
@@ -298,7 +299,7 @@ int cmdStart(const vector<string>& args) {
         if (!cfg.empty() && !loadConfig(cfg, opt)) return 1;
     }
     // Env token sits between config (tokenFile) and the --token flag.
-    if (const char* envTok = getenv("ANCHORBOLT_TOKEN")) opt.token = envTok;
+    if (envToken) opt.token = *envToken;
     if (!parseArgs(args, opt)) return 1;
     for (const auto& warning : unreadConfigWarning(opt.runPath, opt.configPath))
         configWarning(opt, warning);
@@ -665,7 +666,7 @@ int cmdStart(const vector<string>& args) {
     // The token value itself is never logged.
     if (!inheritedMcpToken.empty()) {
         logNotice("anchorbolt") << "using the TRUSSC_MCP_TOKEN from start's environment for the"
-                                << " app's MCP server (the app inherits it)";
+                                << " app's MCP server (the app gets it)";
     }
     if (opt.mcpToken && opt.noDisk) {
         logNotice("anchorbolt") << "mcp-token: the app's MCP server requires a token; no-disk mode"

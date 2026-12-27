@@ -165,6 +165,7 @@ jobs:
           # Local refusals of fleet commands.
           "$venue" deny-selftest
           "$venue" config-selftest
+          "$venue" environment-selftest
           # The server's per-app message limit windows.
           "$server" message-limit-selftest
           # The venue's reading of odd MCP replies from the app.
@@ -674,6 +675,7 @@ jobs:
           # Local refusals of fleet commands.
           "$venue" deny-selftest
           "$venue" config-selftest
+          "$venue" environment-selftest
           # The server's per-app message limit windows.
           "$server" message-limit-selftest
           # The venue's reading of odd MCP replies from the app.
