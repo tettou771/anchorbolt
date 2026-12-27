@@ -7,7 +7,7 @@ time. Every command is copy-pasteable; stop wherever your needs are met.
 
 - [1. Try it locally (30 seconds)](#1-try-it-locally-30-seconds)
 - [2. Add a dashboard](#2-add-a-dashboard)
-- [3. Lock the dashboard before you expose it](#3-lock-the-dashboard-before-you-expose-it)
+- [3. Sign-in and network access](#3-sign-in-and-network-access)
 - [4. Group apps and scope clients](#4-group-apps-and-scope-clients)
 - [5. Get notified (Slack, ntfy, …)](#5-get-notified-slack-ntfy-)
 - [6. Fleet-wide notifications — the Notify tab](#6-fleet-wide-notifications--the-notify-tab)
@@ -84,7 +84,9 @@ anchorbolt start -p myApp --server http://192.168.1.10:54722 --token tc-...
 
 The id comes from the token — there is no `--id`. In a terminal you can even
 drop `--token`: the first run prompts for a token or a 6-digit pairing code
-(see step 8) and remembers it, so the next run just needs `--server`.
+(see step 8) and remembers it, so the next run just needs `--server`. `start`
+prints the server address in its log without user name, password and query; the
+path is printed.
 
 The two sides do not need the same AnchorBolt version, only a protocol number
 they both speak ([how the numbers work](PROTOCOL.md#protocol-numbers)). While
@@ -226,6 +228,11 @@ person, run `anchorbolt-server token operator revoke NAME`: it ends their
 operator token, sessions, login codes and AI clients together.
 An administrator should take the issuer and subject from the server log line
 (`[oidc] not a member: ...`), rather than from a screenshot someone sends.
+
+A revoke ends with exit status 1 when the disk does not confirm the change (`the
+change was made but the disk did not confirm it, try again`). Run it again: the same
+message means the disk still does not confirm it; `no agent token registered for ...`
+or `no operator named ...`, also with exit status 1, means that the revoke is done.
 
 Trust covers the issuer host's certificate and the token endpoint host's
 certificate (one host with `--oidc-same-origin`); discovery is cached for one
@@ -1187,7 +1194,9 @@ server the serve pointer.
 3. Remove the deploy key from the repository's settings.
 4. Revoke the app's token on the dashboard (gear icon → **Apps** tab → the
    revoke button on its row), or on the server with
-   `anchorbolt-server token agent revoke <app-id>`.
+   `anchorbolt-server token agent revoke <app-id>` (if it ends with exit status 1
+   because the disk did not confirm the change, run it again: `no agent token
+   registered for ...` then means that it is done).
 5. Delete the state directory `anchorbolt where` shows
    (`~/.local/state/anchorbolt` by default). If you used the installer, also
    delete `~/.local/share/anchorbolt`, the `anchorbolt` and `trusscli` links

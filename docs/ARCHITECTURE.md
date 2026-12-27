@@ -91,7 +91,9 @@ that line after changing one of the refusal settings.
 
 `start` ends with exit status 1, before the app is started, when the config cannot be
 read or is not JSON with an object at the top, when a setting whose value it needs has
-one of another type (`"denyCall": "yes"`), or when `tokenFile` cannot be read.
+one of another type (`"denyCall": "yes"`), or when `tokenFile` cannot be read. The
+same when the config `contains a NUL byte`, and when `--config` is given without a
+value (`--config needs a value`).
 
 ---
 
@@ -422,7 +424,8 @@ include `origin` when present.
 
 The app's logs are the source of truth, always complete, kept locally in daily
 files. When `--server` is set, they're also shipped — and the shipping is built
-to survive the reality of venue networks, which drop for hours.
+to survive the reality of venue networks, which drop for hours. `start` prints the
+server address in its log without user name, password and query; the path is printed.
 
 The local daily files **are** the spool. A persisted cursor
 (`push-cursor.json`) records how far the server has *confirmed* receipt; it
@@ -1444,9 +1447,11 @@ before writing anything. Venue authentication is independent of these options. U
 `serve --bind <addr>` to listen on one interface only (both the HTTP port and
 the command channel), e.g. `--bind 127.0.0.1` behind a reverse proxy. The token rides an
 **HttpOnly cookie** (so `<img>` thumbnails authenticate too, which an
-`Authorization` header can't do), re-verified against the hash on every request —
-so revoking an operator locks them out on their next poll, no session table to
-invalidate. `token renew` replaces the token of an operator and nothing else.
+`Authorization` header can't do). After a login the cookie holds a session token,
+whose hash is in `state/sessions.json` with the operator's name and an expiry of 30
+days. Every request looks the session up there and its operator in
+`config/operators.json`, so revoking an operator, which also removes their sessions,
+locks them out on their next poll. `token renew` replaces the token of an operator and nothing else.
 `token operator new` with a name that exists (or the same on the settings page)
 replaces the operator: the old token, sessions, login codes and connected AI
 clients end, so it is the one to use when a login has leaked. Changes to `operators.json`, `sessions.json` and `codes.json`, by
@@ -1612,6 +1617,11 @@ person, run `anchorbolt-server token operator revoke NAME`: it ends their
 operator token, sessions, login codes and AI clients together.
 An administrator should take the issuer and subject from the server log line
 (`[oidc] not a member: ...`), rather than from a screenshot someone sends.
+
+A revoke ends with exit status 1 when the disk does not confirm the change (`the
+change was made but the disk did not confirm it, try again`). Run it again: the same
+message means the disk still does not confirm it; `no agent token registered for ...`
+or `no operator named ...`, also with exit status 1, means that the revoke is done.
 
 An unbound identity gets a 403 page, “This account is not a member of this
 server”, showing its escaped issuer, subject and the admin binding command.
