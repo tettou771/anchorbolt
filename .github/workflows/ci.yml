@@ -564,6 +564,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: bash 3.2 syntax
+        shell: bash
+        run: |
+          /bin/bash --version | head -1
+          status=0
+          for script in $(git ls-files '*.sh'); do
+            /bin/bash -n "$script" || { echo "$script does not parse"; status=1; }
+          done
+          exit "$status"
+
+      - name: Token guard selftest
+        shell: bash
+        run: /bin/bash scripts/dev/check-no-tokens.sh --selftest
+
       - uses: actions/checkout@v4
         with:
           repository: TrussC-org/TrussC

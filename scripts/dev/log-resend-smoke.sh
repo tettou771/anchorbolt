@@ -393,7 +393,7 @@ proxy_mode pass
 log "j. 413 for every log body for 15 s (a proxy that refuses even one line): nothing dropped"
 # Count, inject the fault and time in the same helper, so its startup is not
 # in the 15-second refusal window.
-read -r SUP0 SUP1 <<<"$(python3 -I - "$VLOG" "$T/proxy.mode" <<'PYWAIT'
+SUPS=$(python3 -I - "$VLOG" "$T/proxy.mode" <<'PYWAIT'
 import pathlib, sys, time
 root = pathlib.Path(sys.argv[1])
 def count():
@@ -407,7 +407,8 @@ last = count()
 pathlib.Path(sys.argv[2]).write_text("pass\n")
 print(first, last)
 PYWAIT
-)"
+)
+read -r SUP0 SUP1 <<<"$SUPS"
 proxy_mode pass
 settle_and_check "j. 413 on every body: no lines lost"
 NDROPJ=$(cat "$VLOG"/anchorbolt-*.log "$T/start.log" | grep -c 'server refused a single .* log line .*HTTP 413')
