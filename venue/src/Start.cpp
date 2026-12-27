@@ -305,8 +305,9 @@ int cmdStart(const vector<string>& args) {
         if (cfg.empty() && fs::exists("anchorbolt.json")) cfg = "anchorbolt.json";
         if (!cfg.empty() && !loadConfig(cfg, opt)) return 1;
     }
-    // Env token sits between config (tokenFile) and the --token flag.
-    if (envToken) opt.token = *envToken;
+    // Env token sits between config (tokenFile) and the --token flag. An empty
+    // one counts as not set.
+    if (envToken && !envToken->empty()) opt.token = *envToken;
     if (!parseArgs(args, opt)) return 1;
     for (const auto& warning : unreadConfigWarning(opt.runPath, opt.configPath))
         configWarning(opt, warning);

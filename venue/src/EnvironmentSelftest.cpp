@@ -10,6 +10,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
+extern char** environ;
 #endif
 
 using namespace std;
@@ -37,10 +40,13 @@ string leftover() {
     return left;
 }
 
+constexpr int kChildMissing = 41, kChildEmpty = 42, kChildValue = 43, kChildLeft = 10, kChildThrew = 60;
+
 #ifdef _WIN32
 // This program again, started with the environment as it is now: what a real
-// start sees at its beginning. Its exit code: 1 missing, 2 empty, 3 a value;
-// plus 10 when something is left after takeEnvironment. -1 = did not run.
+// start sees at its beginning. Its exit code is one that no failing program
+// ends with by itself (kChild...), plus 10 when something is left after
+// takeEnvironment. -1 = did not run.
 int freshProcess() {
     vector<wchar_t> exe(32768);
     DWORD length = GetModuleFileNameW(nullptr, exe.data(), (DWORD)exe.size());
@@ -65,8 +71,11 @@ int freshProcess() {
 
 int cmdEnvironmentSelftest(const vector<string>& args) {
     if (args == vector<string>{"child"}) {
-        auto value = takeEnvironment(kName);
-        return (!value ? 1 : value->empty() ? 2 : 3) + (leftover().empty() ? 0 : 10);
+        try {
+            auto value = takeEnvironment(kName);
+            return (!value ? kChildMissing : value->empty() ? kChildEmpty : kChildValue) +
+                   (leftover().empty() ? 0 : kChildLeft);
+        } catch (...) { return kChildThrew; }
     }
     int checks = 0, failed = 0;
     auto check = [&](bool ok, const string& label) {
@@ -128,15 +137,15 @@ int cmdEnvironmentSelftest(const vector<string>& args) {
     // A process that is started with the variable, as start is.
     check(SetEnvironmentVariableA(kName, dummy.c_str()) != FALSE, "set for a new process");
     int seen = freshProcess();
-    check(seen == 3, "new process, set: result " + to_string(seen));
+    check(seen == kChildValue, "new process, set: result " + to_string(seen));
     check(SetEnvironmentVariableA(kName, "") != FALSE, "set empty for a new process");
     seen = freshProcess();
-    check(seen == 1 || seen == 2, "new process, empty: result " + to_string(seen));
+    check(seen == kChildMissing || seen == kChildEmpty, "new process, empty: result " + to_string(seen));
     cout << "environment-selftest: a new process with an empty value sees it as "
-         << (seen == 1 ? "missing" : seen == 2 ? "empty" : "result " + to_string(seen)) << endl;
+         << (seen == kChildMissing ? "missing" : seen == kChildEmpty ? "empty" : "result " + to_string(seen)) << endl;
     SetEnvironmentVariableA(kName, nullptr);
     seen = freshProcess();
-    check(seen == 1, "new process, missing: result " + to_string(seen));
+    check(seen == kChildMissing, "new process, missing: result " + to_string(seen));
 #else
     check(setValue(""), "set empty");
     take("empty", {string()});
@@ -149,6 +158,25 @@ int cmdEnvironmentSelftest(const vector<string>& args) {
     takeEnvironment(kName);
     // The storage of a removed variable stays: nothing frees it.
     check(before == dummy && stored && !*stored, "removed value is overwritten");
+    {
+        // A program can be started with the same name twice.
+        string first = string(kName) + "=dummy-first", second = string(kName) + "=dummy-second",
+               other = string(kName) + "_OTHER=kept";
+        char* twice[] = {first.data(), other.data(), second.data(), nullptr};
+        char** real = environ;
+        environ = twice;
+        optional<string> value;
+        bool threw = false;
+        try { value = takeEnvironment(kName); } catch (const exception&) { threw = true; }
+        string left = leftover();
+        const char* kept = getenv((string(kName) + "_OTHER").c_str());
+        bool otherKept = kept && string(kept) == "kept";
+        environ = real;
+        check(!threw && value == optional<string>("dummy-first") && left.empty() && otherKept,
+              "take, the name twice: " + left);
+        check(first.find("dummy") == string::npos && second.find("dummy") == string::npos,
+              "both values of a name given twice are overwritten");
+    }
     bool refused = false;
     try { takeEnvironment("NOT=A_NAME"); } catch (const exception&) { refused = true; }
     check(refused, "a variable that cannot be removed is an error");

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <cwctype>
 #include <map>
 #include <stdexcept>
@@ -11,6 +12,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
+extern char** environ;
 #endif
 
 using namespace std;
@@ -19,14 +23,7 @@ namespace startimpl {
 
 optional<string> takeEnvironment(const char* name) {
     optional<string> value;
-    if (char* text = getenv(name)) {
-        value = text;
-#ifndef _WIN32
-        // unsetenv only drops the pointer. These are the bytes the system shows
-        // as the environment this process was started with (/proc/<pid>/environ).
-        for (volatile char* c = text; *c; ++c) *c = 0;
-#endif
-    }
+    if (const char* text = getenv(name)) value = text;
 #ifdef _WIN32
     // Two copies: the C runtime's table (getenv) and the process environment
     // (Win32), which is the one child processes get. _putenv_s removes from
@@ -41,7 +38,14 @@ optional<string> takeEnvironment(const char* name) {
     bool error = GetEnvironmentVariableA(name, text, sizeof(text)) != 0 ||
                  GetLastError() != ERROR_ENVVAR_NOT_FOUND || getenv(name);
 #else
-    bool error = unsetenv(name) != 0;
+    // unsetenv only drops the pointers. These are the bytes the system shows as
+    // the environment this process was started with (/proc/<pid>/environ), where
+    // a name can also be there twice.
+    const size_t length = strlen(name);
+    for (char** entry = environ; entry && *entry; ++entry)
+        if (strncmp(*entry, name, length) == 0 && (*entry)[length] == '=')
+            for (volatile char* c = *entry + length + 1; *c; ++c) *c = 0;
+    bool error = unsetenv(name) != 0 || getenv(name);
 #endif
     if (error) throw runtime_error(string("cannot remove environment variable: ") + name);
     return value;

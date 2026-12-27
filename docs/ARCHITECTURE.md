@@ -69,7 +69,8 @@ page says how the two sides use it.
 
 Precedence for every setting: **flags > `ANCHORBOLT_TOKEN` env > config file >
 defaults.** The config is JSON with comments allowed (a UTF-8 byte order mark
-too); `anchorbolt start` next to an `anchorbolt.json` loads it automatically.
+too); `anchorbolt start` next to an `anchorbolt.json` loads it automatically. An empty
+`ANCHORBOLT_TOKEN` counts as not set.
 `start` takes `ANCHORBOLT_TOKEN` and `TRUSSC_MCP_TOKEN` out of its environment when it
 has read them: the programs it runs (the steps of an update, the reboot command) get
 neither of them, and the app gets only `TRUSSC_MCP_TOKEN`.

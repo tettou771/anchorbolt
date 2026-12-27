@@ -1648,6 +1648,41 @@ check "6i. environment-only start authenticates to the app" environment_auth_ok
 check "6i. environment-only start keeps dummy tokens off logs and server data" environment_logs_clean
 unset APP_ENV_REPORT APP_AUTH_REPORT
 
+log "6j. an empty ANCHORBOLT_TOKEN counts as not set"
+EMPTY_DIR=$ENV_PROJECT/empty-token
+mkdir -p "$EMPTY_DIR"
+cp "$T/app/mcpapp" "$EMPTY_DIR/mcpapp"
+VENUE_APP=$EMPTY_DIR/mcpapp
+VENUE_START_DIR=$EMPTY_DIR
+printf '%s\n' '{}' > "$EMPTY_DIR/anchorbolt.json"
+token_venue_live() {  # the server has health from the app of this start
+    app_state | jq -e --argjson pid "$(app_pid)" '.live == true and .health.app.pid == $pid' >/dev/null
+}
+# Without any token both ways of not giving one end the same way.
+empty_token_start() {  # $1 = output file; the environment is the caller's
+    (cd "$EMPTY_DIR" && "$BIN" start -p "$VENUE_APP" --port "$MCP_PORT" --server "$URL" --log-dir "$VLOG") \
+        > "$1" 2>&1 < /dev/null
+    echo "exit $?" >> "$1"
+}
+(unset ANCHORBOLT_TOKEN; empty_token_start "$T/token-unset.out")
+(export ANCHORBOLT_TOKEN=; empty_token_start "$T/token-empty.out")
+check "6j. nothing else: ends with status 1 and says that a token is needed" \
+    eval 'grep -Fq "needs a token" "$T/token-empty.out" && grep -Fxq "exit 1" "$T/token-empty.out"'
+# The lines of the logger begin with a time.
+check "6j. nothing else: the same output as without the variable" \
+    eval '[ "$(grep -v "^\[" "$T/token-unset.out")" = "$(grep -v "^\[" "$T/token-empty.out")" ]'
+printf '%s\n' "$TOKEN" > "$EMPTY_DIR/smoke.token"
+chmod 600 "$EMPTY_DIR/smoke.token"
+printf '%s\n' '{"tokenFile":"smoke.token"}' > "$EMPTY_DIR/anchorbolt.json"
+ANCHORBOLT_TOKEN= VENUE_TOKEN_ENV=1 start_venue "$T/reboot-ok"
+check "6j. tokenFile: its token is used" token_venue_live
+stop_venue
+rm -f "$EMPTY_DIR/smoke.token"
+printf '%s\n' '{}' > "$EMPTY_DIR/anchorbolt.json"
+ANCHORBOLT_TOKEN= VENUE_TOKEN_ENV=1 start_venue "$T/reboot-ok"
+check "6j. saved identity: its token is used" token_venue_live
+stop_venue
+
 log "7. a reboot command that hangs or is not permitted"
 VENUE_APP=$T/app/mcpapp
 VENUE_START_DIR=$T/app
