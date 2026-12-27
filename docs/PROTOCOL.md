@@ -105,7 +105,7 @@ Every request and every reply, errors included, carries three of them:
 |---|---|---|---|
 | `0` (the integer) | 0.12.0 | the `/api/v/` endpoints; taken only from a venue of the server's own AnchorBolt version | `0` |
 | `"0.15"` | 0.15.0 | `proto` is a string; `protoMin` and `protoMax` in every request and reply; the AnchorBolt version no longer has to match | `"0.15"` |
-| `"0.16"` | 0.16.0 | a heartbeat says which commands its venue refuses: `refuses` in the header, `caps.call` and `caps.restart` in the body; a control request may be held until there is something to hand over: `waitSec` in the request, `waitSec` and `superseded` in the reply | `"0.16"` |
+| `"0.16"` | 0.16.0 | a heartbeat says which commands its venue refuses: `refuses` in the header, `caps.call` and `caps.restart` in the body; a control request may be held until there is something to hand over: `waitSec` in the request, `waitSec` and `superseded` in the reply; `gone` in the records batch header | `"0.16"` |
 
 A venue and a server that speak different numbers of this table do not connect,
 in either direction: the server answers `version_mismatch`, and the venue keeps
@@ -212,12 +212,12 @@ with `storage_full` on records).
 |---|---|---|
 | `version_mismatch` | 400 | the request's `proto` is outside the server's range, or `proto`, `protoMin` or `protoMax` is missing or not valid; `message` has both ranges and says which side to upgrade |
 | `unauthorized` | 401 | no token, a wrong one, or one of another app; pair: an invalid or expired code |
-| `bad_request` | 400 | an invalid app id, a body that is not a JSON object, malformed frames, a missing required field (`spool`, `sentAt`, `run`), a body that could not be read to its end |
+| `bad_request` | 400 | an invalid app id, a body that is not a JSON object, malformed frames, a missing required field (`spool`, `sentAt`, `run`), a `gone` that breaks its rules, a body that could not be read to its end |
 | `bad_request` | 408 | pair, whoami: the body did not arrive within 10 s |
 | `bad_request` | 411 | pair, whoami: a chunked body (no `Content-Length`) |
 | `unsupported_media_type` | 415 | the wrong Content-Type |
 | `too_large` | 413 | a body over the endpoint's limit (see [Common to every request](#common-to-every-request)), more than 500 records in one request, a live frame or crop over 4 MiB |
-| `storage_full` | 507 | the server could not write (disk full, permissions); nothing that failed is acknowledged |
+| `storage_full` | 507 | the server could not take everything: it could not write (disk full, permissions), or, on records, it cannot take more out-of-order numbers for this app ([ranges](#separate-ranges)); nothing that was not taken is acknowledged. The venue keeps it and sends it again |
 | `unknown_log_source` | 400 | a log batch whose `src` is not `app` or `sup` |
 | `log_moved` | 409 | a log batch that does not continue the server's position; `pos` says where it is |
 | `rate_limited` | 429 | pair: 10 failed codes within 10 minutes lock all code redemption until the window passes |
@@ -362,6 +362,43 @@ Request: framed, `Content-Type: application/vnd.anchorbolt.frames`.
 | `spool` | string | — | yes, 1–64 chars | the spool's identity: 16 random hex digits, new when the spool is reset |
 | `from` | u64 | seq | no (0) | the oldest seq the venue still has; the server counts every seq below it as settled |
 | `sentAt` | i64 | venue Unix ms | yes, > 0 | when this request was sent |
+| `gone` | `[[a, b], …]` | seq | no | ranges (inclusive) above `from` that the venue does not have and will never send; at most 64, below |
+
+**`gone`: holes in the sequence.** `from` says where the venue's records begin;
+`gone` names the holes behind it, for example numbers a crash skipped. The
+server settles both the same way: seqs it does not hold yet count as settled, so
+that `seq` in the reply can move past them. What it has stored stays stored and
+readable, also inside such a range; nothing is deleted, and `seq` never goes
+back. One does not replace the other: `from` covers everything below it, `gone`
+only the ranges it lists. A record sent later with a seq that is settled this
+way is skipped like a resend, so a venue lists only what it will not send.
+Sending the same ranges again changes nothing.
+
+When the field is there, these hold, or the whole request is `400 bad_request`
+and nothing of it is stored or settled (unlike other fields, a wrong type is not
+read as missing):
+
+- an array of at most 64 pairs of JSON integers, `1` ≤ `a` ≤ `b`, ascending and
+  without overlap (`[]` is allowed);
+- every `a` is above `from`;
+- no range contains the seq of a record in the same request;
+- every `b` is below a seq the venue has shown: the highest one the server holds
+  or has settled for this `spool`, or the highest record in this request.
+
+Seqs below `from` that the server never received and that no `gone` declared were
+records the venue dropped. They are told once, as a server-made `note` event of
+the app (`origin: "server"`, no notification, no badge): `up to 1049 records (seq
+51..1099) never reached this server and are no longer on the venue`. "Up to",
+because a skipped number that was not declared may be among them. Declared seqs
+make no note. The first request of a spool makes none either. An app gets at most
+one such note per 10 minutes; what comes in between is added up into the next
+one, or written when serve stops. The server's log has a line about both kinds,
+for `gone` at most one per app in a minute, added up the same way. A note or line
+still waiting when serve is killed is not written. `/api/apps` counts them per
+app since serve started: `settled: {from, gone, ranges}` (`from` without the
+first request of a spool; `ranges`: the number of [separate
+ranges](#separate-ranges) held now), absent while both are 0 and there is one
+range.
 
 **Items 1…n, one per record.** Header:
 
@@ -399,11 +436,11 @@ and listed in `refused`, so it does not block the ones behind it. A thumb or
 image whose JPEG is gone from the venue goes with an empty body and is
 refused this way.
 
-Reply (`200`, or `507` when something could not be written):
+Reply (`200`, or `507` when something could not be written or taken):
 
 | field | type | meaning |
 |---|---|---|
-| `ok` | bool | false when a write failed |
+| `ok` | bool | false when a write failed or a record was left out ([ranges](#separate-ranges)) |
 | `proto`, `protoMin`, `protoMax` | string | see [Protocol numbers](#protocol-numbers) |
 | `spool` | string | the spool the server tracks (the venue ignores a reply for another one) |
 | `seq` | u64 | every seq up to this one is stored or settled |
@@ -417,8 +454,23 @@ it holds is skipped. A new `spool` starts a new sequence. A record is
 (for most kinds: written it to disk), and **settled** without being stored when the server refuses
 it (listed in `refused`), when it is an `alert` / `note` event over
 `--messages-per-min` (not listed in `refused`; see Limits), or when its seq is
-below the batch header's `from`.
+below the batch header's `from` or in its `gone`.
 `seq` and `ahead` cover both; nothing else is acknowledged.
+
+<a id="separate-ranges"></a>**Separate ranges.** The server keeps at most 4,096
+separate ranges of received numbers per app, `seq`'s and those in `ahead`
+together (the start of the sequence always fits, and what a position file already
+holds is kept). At the limit a record that fills a gap or extends a range is
+stored as always. One that would start another range is not: the reply is `507
+storage_full` with the usual `spool`, `seq` and `ahead`, and `message` names the
+lowest missing seq. The venue keeps its records and sends what fills the gaps;
+the others fit again as ranges join. While the gaps are not filled (records the
+path to the server never lets through, for example) no newer record that would
+start a range is taken, and the app counts as offline once its newest stored
+record is old enough. A `gone` that would pass the limit is `400 bad_request`.
+`/api/apps` has the current number in `settled.ranges`, and the server's log says
+at most once an hour that an app is past half the limit, with the lowest missing
+seq.
 
 **Time.** The server stores a record at `arrival − max(0, sentAt − at)`,
 i.e. the elapsed time on the venue's clock applied to the server's clock;
@@ -723,6 +775,8 @@ venue's protocol now`.
 | JSON nesting | 64 levels; control bodies and JSON record bodies: 528; deeper input is malformed (`400 bad_request`) |
 | frame header | 64 KiB |
 | records per request | 500 (`413 too_large`) |
+| separate ranges of received numbers per app | 4,096 ([`507 storage_full`](#separate-ranges) for a record that would start another) |
+| `gone` ranges per request | 64 (`400 bad_request`); no note, counted in `/api/apps` |
 | JSON records per request (venue) | 512 KiB of their spooled lines |
 | one records request (venue) | 8 MiB in all, the first record always fits |
 | event type | `[A-Za-z0-9._-]{1,32}`, except `.` and `..` (otherwise refused: `invalid event type`) |

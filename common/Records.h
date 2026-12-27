@@ -10,7 +10,7 @@
 //
 //   POST /api/v/<app>/records   Content-Type: application/vnd.anchorbolt.frames
 //     item 0: {"proto", "protoMin", "protoMax", "version", "spool", "from",
-//              "sentAt"}, no body
+//              "sentAt", "gone"?}, no body; gone: [[a,b],...] inclusive holes
 //     item n: {"seq", "at", "kind", "name"?, "event"?, "responding"?,
 //              "screenshots"?, "refuses"?} + the record's body:
 //       heartbeat       JSON {"app", "venue"}: the app's health reply (minus
@@ -26,7 +26,7 @@
 //    "seq":<every seq up to this is stored or settled>,
 //    "ahead":[[a,b],...] (stored or settled ranges past seq),
 //    "refused":[seq...]}
-// Settled without being stored: a refused record, or a seq below "from".
+// Settled without being stored: a refused record, a seq below "from", or "gone".
 // The server deduplicates by (spool, seq), so a resend is harmless.
 
 #include <TrussC.h>  // tc::Json
@@ -41,10 +41,13 @@
 
 namespace records {
 
+constexpr size_t kMaxRanges = 4096;  // separate ranges of received seqs the server keeps per app
+
 // Limits of one records request. The venue packs at most kMaxBatchRecords
 // records, kMaxJsonBytes of JSON bodies and kMaxRequestBytes in all (the
 // first record always goes, so one image of up to kMaxImageBytes fits);
 // serve takes bodies up to its 16 MiB payload cap.
+constexpr size_t kMaxGoneRanges   = 64;
 constexpr size_t kMaxBatchRecords = 500;
 constexpr size_t kMaxJsonBytes    = 512 * 1024;
 constexpr size_t kMaxRequestBytes = 8 * 1024 * 1024;
@@ -63,16 +66,24 @@ struct RangeSet {
 
     void add(uint64_t a, uint64_t b) {
         if (a > b) return;
-        r.push_back({a, b});
-        std::sort(r.begin(), r.end());
-        std::vector<std::pair<uint64_t, uint64_t>> out;
-        for (auto& x : r) {
-            if (!out.empty() && x.first <= out.back().second + 1)
-                out.back().second = std::max(out.back().second, x.second);
-            else
-                out.push_back(x);
+        auto first = std::lower_bound(r.begin(), r.end(), a, [](const auto& x, uint64_t s) {
+            return x.first < s;
+        });
+        if (first != r.begin()) {
+            auto prev = std::prev(first);
+            if (prev->second == UINT64_MAX || prev->second + 1 >= a) first = prev;
         }
-        r.swap(out);
+        auto last = first;
+        while (last != r.end() && (b == UINT64_MAX || last->first <= b + 1)) {
+            a = std::min(a, last->first);
+            b = std::max(b, last->second);
+            ++last;
+        }
+        if (first == last) r.insert(first, {a, b});
+        else {
+            *first = {a, b};
+            r.erase(std::next(first), last);
+        }
     }
     void add(uint64_t s) { add(s, s); }
     void clear() { r.clear(); }
@@ -86,6 +97,8 @@ struct RangeSet {
         }
         return n;
     }
+
+    uint64_t highest() const { return r.empty() ? 0 : r.back().second; }
 
     // Every seq from 1 up to this one is in the set (0 = not even 1).
     uint64_t contiguous() const {

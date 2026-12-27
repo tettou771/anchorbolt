@@ -24,6 +24,10 @@
 # registries, unfinished migrations and app files in config/ refuse serve and
 # commands unchanged.
 # An optional 0.15.0 binary exercises the upgrade through its migration.
+# p. gone ranges settle holes, preserve stored rows, reject whole bad batches,
+# survive restarts and make no note; seqs below from that never came do, once,
+# without notifying; /api/apps counts both and the received ranges. Range caps
+# preserve gap filling, over-full positions and a real venue's backlog delivery.
 #
 #   scripts/dev/records-smoke.sh <path to anchorbolt binary>
 #
@@ -1690,6 +1694,374 @@ start_serve
 "$SBIN" token operator revoke registrycheck --data "$DATA" > /dev/null
 [ $FF -eq 0 ] && result PASS "o. unreadable registries and recovery" \
               || result FAIL "o. unreadable registries and recovery ($FF)"
+
+
+log "p. gone ranges and missing-record notes"
+FF=0
+stop_serve TERM
+P_DATA=$DATA
+DATA=$T/p-data
+mkdir -p "$DATA"
+P_TOKEN=$("$SBIN" token agent new gaps --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+P_OTHER=$("$SBIN" token agent new gapother --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+P_FIRST=$("$SBIN" token agent new gapfirst --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+P_RANGES=$("$SBIN" token agent new gapranges --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+P_LOADED=$("$SBIN" token agent new gaploaded --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+P_LIVE=$("$SBIN" token agent new gaplive --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+echo '[{"url": "http://127.0.0.1:'$HOOK_PORT'/hook"}]' > "$DATA/config/notify.json"
+cat > "$T/p-gone.py" <<'PYGONE'
+import collections
+import json
+import pathlib
+import sys
+import time
+import urllib.error
+import urllib.request
+
+sys.dont_write_bytecode = True
+mode, url, root, wire, version, token, other, first, ranges, loaded = sys.argv[1:]
+sys.path.insert(0, wire)
+from abwire import frame, proto_fields
+root = pathlib.Path(root)
+spool = "gone-test"
+plural = " never reached this server and are no longer on the venue"
+notes = ["up to 7 records (2 ranges in seq 26..34)" + plural,
+         "up to 2 records (seq 36..37)" + plural]
+
+
+def get(path):
+    with urllib.request.urlopen(url + path, timeout=5) as res:
+        return json.load(res)
+
+
+def post(seqs=(), header=None, app="gaps", credential=token, status=200, skipped=(), heartbeats=False):
+    now = time.time_ns() // 1000000
+    batch = {**proto_fields(), "version": version, "spool": spool, "sentAt": now}
+    batch.update(header or {})
+    items = [(batch, b"")]
+    for seq in seqs:
+        mark = f"gone-{app}-{seq}"
+        h = {"seq": seq, "at": now, "kind": "heartbeat" if heartbeats or seq % 2 else "event"}
+        if heartbeats or seq % 2:
+            body = {"app": {"mark": mark}}
+        else:
+            h["event"] = "note"
+            body = {"text": mark}
+        items.append((h, json.dumps(body).encode()))
+    for seq in skipped:
+        items.append(({"seq": seq, "at": 0, "kind": "heartbeat"}, b"{}"))
+    req = urllib.request.Request(url + f"/api/v/{app}/records", data=frame(items),
+                                 headers={"Authorization": "Bearer " + credential,
+                                          "Content-Type": "application/vnd.anchorbolt.frames"})
+    try:
+        response = urllib.request.urlopen(req, timeout=5)
+    except urllib.error.HTTPError as e:
+        response = e
+    with response:
+        body = json.load(response)
+        assert response.code == status, (response.code, body, status)
+    if status != 200:
+        error = {400: "bad_request", 401: "unauthorized", 507: "storage_full"}[status]
+        assert body["ok"] is False and body["error"] == error, body
+        assert isinstance(body.get("message"), str) and body["message"], body
+        assert body.get("version") == version, body
+    else:
+        assert body["ok"] is True, body
+    return body
+
+
+def position(seq, ahead=(), **kw):
+    reply = post(**kw)
+    assert reply["seq"] == seq and reply["ahead"] == list(ahead), reply
+    assert reply["spool"] == kw.get("header", {}).get("spool", spool), reply
+
+
+def rows(app, prefix):
+    return [json.loads(line) for p in sorted((root / "apps" / app).glob(prefix + "-*.jsonl"))
+            for line in p.read_text().splitlines()]
+
+
+def snapshot(app="gaps"):
+    return {p.name: p.read_bytes() for p in (root / "apps" / app).glob("recpos*.json")}
+
+
+def content(app="gaps"):
+    return {p.name: p.read_bytes() for p in (root / "apps" / app).glob("*-*.jsonl")}
+
+
+def range_position(seq, ahead=(), **kw):
+    position(seq, ahead, app="gapranges", credential=ranges, heartbeats=True, **kw)
+
+
+def range_count(app, count):
+    state = next(a for a in get("/api/apps") if a["id"] == app)
+    assert state.get("settled", {}).get("ranges") == count, state
+
+
+def range_rows(app, expected):
+    actual = [r["seq"] for r in rows(app, "heartbeat")]
+    assert collections.Counter(actual) == collections.Counter(expected), actual
+
+
+def verify(expected, count, api_events=None, api_notes=None, settled=None):
+    disk_hb = rows("gaps", "heartbeat")
+    api_hb = []
+    for day in sorted({r["at"][:10] for r in disk_hb}):
+        api_hb += get("/api/history/gaps?date=" + day)
+    disk_ev = rows("gaps", "alert")
+    api_ev = get("/api/alert/gaps")["alerts"]
+    # History reads the files; /api/alert is the current serve session's ring.
+    if api_events is None:
+        api_events = expected
+    if api_notes is None:
+        api_notes = notes[:count]
+    for hb in (disk_hb, api_hb):
+        actual = [r["health"]["app"]["mark"] for r in hb]
+        assert collections.Counter(actual) == collections.Counter(f"gone-gaps-{s}" for s in expected if s % 2), actual
+    for ev, seqs, wanted_notes in ((disk_ev, expected, notes[:count]), (api_ev, api_events, api_notes)):
+        actual = [r["text"] for r in ev if r["text"].startswith("gone-gaps-")]
+        assert collections.Counter(actual) == collections.Counter(f"gone-gaps-{s}" for s in seqs if s % 2 == 0), actual
+        missing = [r for r in ev if "never reached this server" in r["text"]]
+        assert collections.Counter(r["text"] for r in missing) == collections.Counter(wanted_notes), missing
+        assert all(r["event"] == "note" and r.get("origin") == "server" for r in missing), missing
+    app = next(a for a in get("/api/apps") if a["id"] == "gaps")
+    assert app["alerts"] == 0 and app.get("settled") == settled, app
+
+
+base = [1, 2, 3, 10, 11, 12, 13, 14, 15]
+held = base + [20, 22, 25]
+if mode == "seed":
+    position(1, [[3, 3]], seqs=[1, 3], app="gapother", credential=other)
+    position(3, [[10, 12]], seqs=[1, 2, 3, 10, 11, 12])
+    position(13, seqs=[13], header={"gone": [[4, 9]], "from": 1})
+    position(15, seqs=[14, 15])
+    verify(base, 0, settled={"from": 0, "gone": 6, "ranges": 1})
+    before = snapshot()
+    position(15, header={"gone": [[4, 9]]})
+    assert snapshot() == before, "resend changed positions"
+    position(15, [[20, 20], [22, 22], [25, 25]], seqs=[20, 22, 25])
+    position(25, header={"gone": [[16, 24]]})
+    before = snapshot()
+    position(25, seqs=[20])
+    position(25, header={"gone": [[16, 24]]})
+    assert snapshot() == before, "held-record resend changed positions"
+    verify(held, 0, settled={"from": 0, "gone": 13, "ranges": 1})
+elif mode == "replay":
+    position(25)
+    before = snapshot()
+    position(25, header={"gone": [[4, 9], [16, 24]]})
+    assert snapshot() == before, "restarted declaration changed positions"
+    verify(held, 0, [], [])
+    # This declaration has no clean stop before the crash.
+    position(10, seqs=[1, 10], header={"gone": [[2, 9]]}, app="gapfirst", credential=first)
+elif mode == "recovered":
+    # Refused as the first request after a start: the positions stay.
+    post([3], {"spool": "replacement", "gone": [[4, 9]]}, status=400)
+    position(25)
+    position(10, app="gapfirst", credential=first)
+    position(25, header={"gone": [[4, 9], [16, 24]]})
+    verify(held, 0, [], [])
+    malformed = [None, {}, "ranges", 3, [[1]], [[1, 2, 3]], [[1.5, 2]], [[-1, 2]],
+                 [[0, 2]], [["1", 2]], [[4, 3]], [[4, 5], [2, 3]], [[2, 4], [4, 6]],
+                 [[i, i] for i in range(1, 66)]]
+    for gone in malformed:
+        before, data = snapshot(), content()
+        post([40], {"gone": gone}, status=400)
+        assert snapshot() == before and content() == data, ("malformed changed files", gone)
+        position(25)
+        assert snapshot() == before, "probe changed positions"
+    for header, seqs, skipped in [({"gone": [[4, 5]], "from": 4}, [40], []),
+                                  ({"gone": [[3, 5]], "from": 4}, [40], []),
+                                  ({"gone": [[39, 41]]}, [40], []),
+                                  ({"gone": [[39, 41]]}, [], [40]),
+                                  ({"gone": [[41, 42]]}, [40], []),
+                                  ({"gone": [[25, 25]]}, [], []),
+                                  ({"spool": "replacement", "gone": [[4, 9]]}, [3], [])]:
+        before, data = snapshot(), content()
+        post(seqs, header, skipped=skipped, status=400)
+        assert snapshot() == before and content() == data, ("rule rejection changed files", header)
+        position(25)
+        assert snapshot() == before, "rejected batch changed position"
+    before, data, other_before = snapshot(), content(), snapshot("gapother")
+    post([40], {"gone": [[26, 30]]}, credential=other, status=401)
+    assert snapshot() == before and content() == data and snapshot("gapother") == other_before
+    position(1, [[3, 3]], app="gapother", credential=other)
+    assert snapshot("gapother") == other_before, "other app's same spool changed"
+    position(25, [[28, 29], [35, 35]], seqs=[35], header={"gone": [[28, 29]]})
+    position(35, header={"from": 35})   # 28 and 29 were declared
+    verify(held + [35], 1, [], settled={"from": 7, "gone": 2, "ranges": 1})
+    position(35, header={"from": 35})
+    # A second note within ten minutes waits (the clean stop writes it).
+    position(37, [[40, 40]], seqs=[40], header={"from": 38})
+    verify(held + [35, 40], 1, [40], settled={"from": 9, "gone": 2, "ranges": 2})
+    # A replacement spool also settles its first holes silently.
+    position(10, seqs=[1, 10], header={"spool": "new-first", "gone": [[2, 9]]},
+             app="gapfirst", credential=first)
+elif mode == "final":
+    position(37, [[40, 40]])
+    before = snapshot()
+    position(37, [[40, 40]], header={"gone": [[4, 9], [16, 24], [28, 29]]})
+    assert snapshot() == before, "final resend changed positions"
+    verify(held + [35, 40], 2, [], [], settled={"from": 0, "gone": 0, "ranges": 2})
+    for ev in (rows("gapfirst", "alert"), get("/api/alert/gapfirst")["alerts"]):
+        assert not any("never reached this server" in r["text"] for r in ev), ev
+    position(1, [[3, 3]], app="gapother", credential=other)
+elif mode == "ranges":
+    evens = list(range(2, 8193, 2))
+    for start in range(0, len(evens), 500):
+        seqs = evens[start:start + 500]
+        range_position(0, [[s, s] for s in evens[:start + len(seqs)]], seqs=seqs)
+    ahead = [[s, s] for s in evens]
+    range_count("gapranges", 4096)
+    before, data = snapshot("gapranges"), content("gapranges")
+    range_position(0, ahead, seqs=[8196], status=507)
+    assert snapshot("gapranges") == before and content("gapranges") == data
+    reply = post([8196], app="gapranges", credential=ranges, heartbeats=True, status=507)
+    assert reply["seq"] == 0 and reply["ahead"] == ahead and reply["spool"] == spool, reply
+    assert reply["message"] == ("1 record(s) not stored: this server keeps at most 4096 separate ranges "
+                                "of received numbers per app; send the records that fill the gaps, from seq 1"), reply
+    assert "refused" not in reply, reply
+    # Filling the leading gap and extending the last range do not free a range.
+    ahead = [[s, s] for s in range(4, 8192, 2)] + [[8192, 8193]]
+    range_position(2, ahead, seqs=[1, 8193, 8196], status=507)
+    range_position(2, ahead, seqs=[1, 8193, 8196], status=507)
+    range_rows("gapranges", evens + [1, 8193])
+    # An interior gap merges two ranges, making room for the rejected record.
+    ahead = [[s, s] for s in range(6, 8192, 2)] + [[8192, 8193], [8196, 8196]]
+    range_position(4, ahead, seqs=[8196, 3])
+    range_position(4, ahead, seqs=[8196, 3])
+    range_rows("gapranges", evens + [1, 3, 8193, 8196])
+    range_count("gapranges", 4096)
+    before, data = snapshot("gapranges"), content("gapranges")
+    post([8202], {"gone": [[8199, 8199]]}, app="gapranges", credential=ranges,
+         heartbeats=True, status=400)
+    assert snapshot("gapranges") == before and content("gapranges") == data
+    range_position(4, ahead)
+    ahead = [[s, s] for s in range(10, 8192, 2)] + [[8192, 8193], [8196, 8196]]
+    range_position(8, ahead, header={"gone": [[5, 7]]})
+    range_count("gapranges", 4094)
+    range_rows("gapranges", evens + [1, 3, 8193, 8196])
+elif mode == "large-seed":
+    position(0, [[2, 2]], seqs=[2], app="gaploaded", credential=loaded, heartbeats=True)
+elif mode == "large-file":
+    # Serve is stopped. Preserve the generation and row offsets it wrote.
+    directory = root / "apps" / "gaploaded"
+    saved = json.loads((directory / "recpos.json").read_text())
+    saved["have"] = [[s, s] for s in range(2, 10001, 2)]
+    saved["gen"] += 1
+    for name in ("recpos.json", "recpos.checkpoint.json"):
+        (directory / name).write_text(json.dumps(saved) + "\n")
+elif mode == "large-replay":
+    kw = {"app": "gaploaded", "credential": loaded, "heartbeats": True}
+    ahead = [[s, s] for s in range(2, 10001, 2)]
+    position(0, ahead, **kw)
+    range_count("gaploaded", 5000)
+    ahead = [[2, 4]] + [[s, s] for s in range(6, 10001, 2)]
+    position(0, ahead, seqs=[3], **kw)
+    position(0, ahead, seqs=[3], **kw)
+    before, data = snapshot("gaploaded"), content("gaploaded")
+    position(0, ahead, seqs=[10002], status=507, **kw)
+    assert snapshot("gaploaded") == before and content("gaploaded") == data
+    range_count("gaploaded", 4999)
+    range_rows("gaploaded", [2, 3])
+elif mode == "live-target":
+    seqs = []
+    for path in (root.parent / "p-live-logs" / "spool").glob("rec-*.jsonl"):
+        for line in path.read_bytes().splitlines(keepends=True):
+            if line.endswith(b"\n"):
+                seqs.append(json.loads(line)["seq"])
+    assert seqs, "venue made no records"
+    (root.parent / "p-live-target").write_text(str(max(seqs)))
+elif mode == "live-ready":
+    target = int((root.parent / "p-live-target").read_text())
+    saved = json.loads((root / "apps" / "gaplive" / "recpos.json").read_text())
+    assert len(saved["have"]) == 1 and saved["have"][0][0] == 1 and saved["have"][0][1] >= target, saved
+elif mode == "live-unique":
+    heartbeats = rows("gaplive", "heartbeat")
+    seqs = [r["seq"] for r in heartbeats]
+    assert len(seqs) >= 5 and len(set(seqs)) == len(seqs), seqs
+else:
+    raise AssertionError(mode)
+print("ok")
+PYGONE
+p_gone_run() {
+    python3 -I "$T/p-gone.py" "$1" "$URL" "$DATA" "$(dirname "$WIRE")" \
+        "$VER" "$P_TOKEN" "$P_OTHER" "$P_FIRST" "$P_RANGES" "$P_LOADED"
+}
+p_gone() {
+    local output rc
+    output=$(p_gone_run "$1" 2>&1)
+    rc=$?
+    expect "gone $1" "$rc $output" '^0 ok$'
+}
+P_LOG=$(wc -l < "$T/serve.log")
+start_serve
+p_gone seed
+expect "a second declaration within the minute is not logged yet" \
+    "$(tail -n +"$((P_LOG + 1))" "$T/serve.log" | grep -cF "'gaps': the venue declared")" '^1$'
+stop_serve TERM
+for want in '6 seq(s) in 4..9' '7 seq(s) in 16..24'; do   # the stop writes the second
+    expect "one log line: $want" \
+        "$(tail -n +"$((P_LOG + 1))" "$T/serve.log" | grep -cF "'gaps': the venue declared $want as gone")" '^1$'
+done
+start_serve
+p_gone replay
+stop_serve 9                        # declarations must already be durable
+start_serve
+p_gone recovered
+stop_serve TERM                     # writes the waiting note
+start_serve
+p_gone final
+p_gone ranges
+p_gone large-seed
+stop_serve TERM                     # drain the sink before checking it
+expect "missing-record notes never reach the notification sink" \
+    "$(grep -c 'never reached this server' "$T/notify.jsonl")" '^0$'
+expect "one warning above half the range cap" \
+    "$(grep -cF "'gapranges': received records are in " "$T/serve.log")" '^1$'
+expect "one warning for records left out" \
+    "$(grep -cE "'gapranges': [0-9]+ record\(s\) not stored: the limit of 4096 separate ranges is reached; the lowest missing seq is " "$T/serve.log")" '^1$'
+p_gone large-file
+start_serve
+p_gone large-replay
+stop_serve TERM
+
+# The earlier venues and proxy have stopped; the second MCP port is free.
+log "p. real venue fills gaps after reaching the range cap"
+ANCHORBOLT_TEST_MAX_RANGES=10 start_serve
+mkdir -p "$T/p-app"
+cp "$T/app/smokeapp" "$T/p-app/smokeapp"
+touch "$T/bigshot"
+"$BIN" start -p "$T/p-app/smokeapp" --server "$URL" --token "$P_LIVE" \
+    --watchdog-timeout 3 --thumb-interval 1 --port "$SECOND_MCP_PORT" --log-dir "$T/p-live-logs" \
+    >> "$T/p-live.log" 2>&1 &
+P_LIVE_PID=$!; ab_track_pid "$P_LIVE_PID"
+p_live_rows() { cat "$DATA"/apps/gaplive/heartbeat-*.jsonl 2>/dev/null | ab_count; }
+p_live_rows_at_least() { [ "$(p_live_rows)" -ge "$1" ]; }
+ab_wait_until 30 p_live_rows_at_least 2 || result FAIL "p. real venue did not start heartbeats"
+stop_serve TERM
+sleep 40
+p_gone live-target
+ANCHORBOLT_TEST_MAX_RANGES=10 start_serve
+# Once is enough: with the venue running, a later look can meet a new gap.
+expect "real venue delivers the backlog as one range within 60 s" \
+    "$(ab_wait_until 60 p_gone_run live-ready > /dev/null 2>&1 && echo yes)" '^yes$'
+expect "real venue reached the range cap" \
+    "$(grep -cE "'gaplive': [0-9]+ record\(s\) not stored: the limit of 10 separate ranges is reached" "$T/serve.log")" '^[1-9][0-9]*$'
+P_H1=$(p_live_rows)
+ab_wait_until 20 p_live_rows_at_least "$((P_H1 + 3))" \
+    || result FAIL "p. heartbeats did not continue after filling the gaps"
+expect "heartbeats continue after filling the gaps" \
+    "$([ "$(p_live_rows)" -ge "$((P_H1 + 3))" ] && echo yes)" '^yes$'
+kill -TERM "$P_LIVE_PID"; ab_wait_or_fail "$P_LIVE_PID" 20; wait "$P_LIVE_PID" 2>/dev/null
+a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null; rm -f "$T/app.pid"
+rm -f "$T/bigshot"
+p_gone live-unique
+stop_serve TERM
+DATA=$P_DATA
+start_serve
+[ $FF -eq 0 ] && result PASS "p. gone ranges, range caps and missing-record notes" \
+              || result FAIL "p. gone ranges, range caps and missing-record notes ($FF)"
 
 echo
 echo "summary:"

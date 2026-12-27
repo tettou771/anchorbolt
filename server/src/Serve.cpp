@@ -809,6 +809,7 @@ int cmdServe(const vector<string>& args) {
             vector<Ev> events;
             vector<pair<string, pair<string, string>>> late;   // id -> (event, text)
             vector<pair<string, msglimit::Summary>> messages;
+            vector<pair<string, string>> missing;
             bool flagsChanged = false;
             Json schedules = token::scheduledHours(dataDir.string());
             auto wallNow = chrono::system_clock::now();
@@ -821,6 +822,8 @@ int cmdServe(const vector<string>& args) {
                         late.push_back({id, sum});
                     if (auto sum = msglimit::take(st.messages, g_messageWindowMs, messageSteadyMs(now)))
                         messages.push_back({id, *sum});
+                    if (auto text = st.missing.take(messageSteadyMs(now)))
+                        missing.push_back({id, *text});
                     bool reported = st.lastSeen != chrono::steady_clock::time_point{};
                     if (!reported) continue;
                     // Two offline tests per pass:
@@ -892,6 +895,7 @@ int cmdServe(const vector<string>& args) {
             if (flagsChanged) flushAppRegistry(dataDir);
             for (auto& [id, sum] : late) serveNotify(dataDir, id, sum.first, sum.second);
             for (auto& [id, sum] : messages) serveMessageSummary(dataDir, id, sum);
+            for (auto& [id, text] : missing) serveEvent(dataDir, id, "note", text, "server");
             for (auto& ev : events) {
                 if (ev.kind == Quiet) {
                     // the record lives in the log, not a webhook
@@ -1025,14 +1029,25 @@ int cmdServe(const vector<string>& args) {
     // HTTP workers and the watcher have finished. Store the final message
     // counts while the notifier can still drain their notifications.
     vector<pair<string, msglimit::Summary>> messages;
+    vector<pair<string, string>> missing;
     {
         lock_guard<mutex> lock(g_appsMutex);
         int64_t now = messageSteadyMs(chrono::steady_clock::now());
-        for (auto& [id, st] : g_apps)
+        for (auto& [id, st] : g_apps) {
             if (auto sum = msglimit::take(st.messages, g_messageWindowMs, now, true))
                 messages.push_back({id, *sum});
+            if (auto text = st.missing.take(now, true)) missing.push_back({id, *text});
+        }
     }
     for (auto& [id, sum] : messages) serveMessageSummary(dataDir, id, sum);
+    for (auto& [id, text] : missing) serveEvent(dataDir, id, "note", text, "server");
+    {
+        lock_guard<mutex> lock(g_recIngestMutex);
+        for (auto& [id, ing] : g_recIngest) {
+            lock_guard<mutex> ingLock(ing->m);
+            logGoneSeqs(id, *ing, messageSteadyMs(chrono::steady_clock::now()), true);
+        }
+    }
     {
         shared_ptr<Notifier> n;
         {

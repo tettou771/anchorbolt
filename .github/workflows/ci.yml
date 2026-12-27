@@ -165,6 +165,8 @@ jobs:
           "$server" oidc-selftest
           # The server's tolerant venue command result readers.
           "$server" relay-selftest
+          # Record hole declarations and missing-record notes.
+          "$server" record-gaps-selftest
           # Held control polls: wake, supersession, limit and stop.
           "$server" control-selftest
           # Login cookies, HTTP route tags, and operator/OAuth identifier repair.
@@ -625,6 +627,8 @@ jobs:
           "$server" relay-selftest
           # Held control polls: wake, supersession, limit and stop.
           "$server" control-selftest
+          # Numbers a venue declares gone, and the ranges of received ones.
+          "$server" record-gaps-selftest
           # Login cookies, HTTP route tags, and operator/OAuth identifier repair.
           "$server" auth-selftest
           # Token registry locking and single-use codes.
