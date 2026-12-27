@@ -134,8 +134,9 @@ struct CodeRoute : httplib::Server {
         serveimpl::g_publicUrlSet = oldPublic;
     }
     string request(const string& path, const string& cookie = "", const string& body = "{}",
-                   const string& type = "application/json", const string& method = "POST") {
+                   const string& type = "application/json", const string& method = "POST", const string& bearer = "") {
         string request = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n"
+                         + (bearer.empty() ? "" : "Authorization: Bearer " + bearer + "\r\n") +
                          "Cookie: " + cookie + "\r\nContent-Type: " + type + "\r\nContent-Length: " + to_string(body.size()) +
                          "\r\nConnection: close\r\n\r\n" + body;
         httplib::detail::BufferStream stream;
@@ -277,6 +278,169 @@ int cmdSelftest(const vector<string>& args) {
         };
         auto noCookie = [](const string& reply) { return reply.find("Set-Cookie:") == string::npos; };
         auto replyBody = [](const string& reply) { return jsafe::parse(reply.substr(reply.find("\r\n\r\n") + 4)); };
+        // Each stored shape is read through every credential, without a listener.
+        for (const auto& [stored, invalid, grouped, bare, other] : vector<tuple<string, bool, bool, bool, bool>>{
+                {"", false, true, true, true}, {"[]", false, true, true, true},
+                {R"(["east"])", false, true, false, false},
+                {R"(["app:scope-bare"])", false, false, true, false},
+                {R"(["east","app:scope-bare"])", false, true, true, false},
+                {R"([null,42,"east",{},true,"app:scope-bare"])", false, true, true, false},
+                {R"([""])", false, false, false, false},
+                {R"(["all"])", false, true, true, true}, {R"(["*"])", false, true, true, true},
+                {R"("east")", true, false, false, false}, {"42", true, false, false, false},
+                {"{}", true, false, false, false}, {"null", true, false, false, false},
+                {"true", true, false, false, false}, {"false", true, false, false, false},
+                {"[null]", true, false, false, false}, {"[42]", true, false, false, false},
+                {"[{}]", true, false, false, false}, {"[true]", true, false, false, false},
+                {"[[]]", true, false, false, false}, {"[null,42,{},true,[]]", true, false, false, false}}) {
+            TempDir dir;
+            string d = dir.data(), label = "stored scope " + (stored.empty() ? "missing" : stored);
+            string tok = mintOperator(d, "scope-alice", "admin", {});
+            string session = mintSession(d, "scope-alice"), share = mintShare(d, {}, 600);
+            string hash = sha::sha256Hex(share), access = "oa-" + secret::mint();
+            Json ops = dir.read("operators"), shares = dir.read("shares");
+            if (!stored.empty()) {
+                ops["scope-alice"]["scope"] = Json::parse(stored);
+                shares[hash]["scope"] = Json::parse(stored);
+            }
+            dir.write("operators", ops.dump());
+            dir.write("shares", shares.dump());
+            int64_t now = (int64_t)time(nullptr);
+            Json grant = {{"operator", "scope-alice"}, {"operatorId", ops["scope-alice"]["id"]},
+                          {"client", "client"}, {"clientName", "scope-test"}, {"access", "read"},
+                          {"created", now}, {"lastUsed", now},
+                          {"accessTokens", {{sha::sha256Hex(access), {{"expires", now + 600}}}}},
+                          {"refreshTokens", Json::object()}};
+            dir.write("oauth", Json({{"clients", {{"client", {{"created", now}}}}},
+                                     {"grants", {{"grant", grant}}}}).dump());
+            vector<optional<Operator>> callers;
+            Json listed, links;
+            string log;
+            {
+                CaptureError err;
+                CaptureOutput out;
+                for (int repeat = 0; repeat < 2; ++repeat) {
+                    callers = {verifyOperator(d, tok), verifyOperator(d, session),
+                               oauth::verifyAccess(d, access), verifyOperator(d, share)};
+                    listed = listOperators(d);
+                    links = listShares(d);
+                }
+                log = err.text.str() + out.text.str();
+            }
+            for (size_t i = 0; i < callers.size(); ++i) {
+                const auto& op = callers[i];
+                check(label + " credential " + to_string(i), op && op->scopeInvalid == invalid &&
+                      inScope(*op, "scope-grouped", "east") == grouped &&
+                      inScope(*op, "scope-bare", "") == bare &&
+                      inScope(*op, "scope-other", "west") == other &&
+                      inScope(*op, "scope-other", "") == other &&
+                      op->role == (i < 2 ? "admin" : "viewer"));
+            }
+            for (const auto& list : {listed, links})
+                check(label + " list flag", list.size() == 1 && list[0].contains("scopeInvalid") == invalid &&
+                      (!invalid || list[0]["scopeInvalid"] == true));
+            for (const auto& [who, advice] : vector<pair<string, string>>{
+                    {"operator 'scope-alice'", "set it again in the settings"},
+                    {"share link '" + hash.substr(0, 12) + "'", "revoke the link and make a new one"}}) {
+                string line = who + ": the stored scope is not valid, no app is shown to them; " + advice;
+                check(label + " diagnostic " + who, invalid
+                      ? log.find(line) != string::npos && log.find(line) == log.rfind(line)
+                      : log.find("the stored scope is not valid") == string::npos);
+            }
+            if (invalid) {
+                int rc;
+                string text;
+                {
+                    CaptureOutput out;
+                    rc = cmdToken({"list", "--data", d});
+                    text = out.text.str();
+                }
+                check(label + " command list", rc == 0 &&
+                      text.find("scope-alice  admin  scope=invalid - no apps") != string::npos);
+            }
+            setGroup(d, "scope-grouped", "east");
+            setGroup(d, "scope-other", "west");
+            struct Apps {
+                Apps() {
+                    lock_guard<mutex> lock(serveimpl::g_appsMutex);
+                    for (const string id : {"scope-grouped", "scope-bare", "scope-other"}) serveimpl::g_apps[id];
+                }
+                ~Apps() {
+                    lock_guard<mutex> lock(serveimpl::g_appsMutex);
+                    for (const string id : {"scope-grouped", "scope-bare", "scope-other"}) serveimpl::g_apps.erase(id);
+                }
+            } apps;
+            CodeRoute route(dir.path);
+            set<string> expected;
+            if (grouped) expected.insert("scope-grouped");
+            if (bare) expected.insert("scope-bare");
+            if (other) expected.insert("scope-other");
+            auto ids = [](const Json& list) {
+                set<string> out;
+                if (list.is_array()) for (const auto& app : list) out.insert(jsafe::str(app, "id"));
+                return out;
+            };
+            for (const string cookie : {"abtoken=" + tok, "abtoken=" + session, "abshare=" + share}) {
+                string reply = route.request("/api/apps", cookie, "", "application/json", "GET");
+                check(label + " /api/apps " + cookie.substr(0, 7), statusIs(reply, 200) &&
+                      replyBody(reply).is_array() && ids(replyBody(reply)) == expected);
+            }
+            check(label + " AI token stays off dashboard", statusIs(route.request("/api/apps", "", "",
+                  "application/json", "GET", access), 401));
+            string call = Json({{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"},
+                                {"params", {{"name", "list_apps"}, {"arguments", Json::object()}}}}).dump();
+            string reply = route.request("/mcp", "", call, "application/json", "POST", access);
+            Json result = replyBody(reply);
+            Json mcpApps = result.contains("result")
+                ? jsafe::parse(result["result"]["content"][0].value("text", "")) : Json();
+            check(label + " AI /mcp list_apps", statusIs(reply, 200) && mcpApps.is_array() && ids(mcpApps) == expected);
+            check(label + " admin settings stay reachable", statusIs(route.request("/api/admin/operators",
+                  "abtoken=" + session, "", "application/json", "GET"), 200));
+            if (invalid) {
+                check(label + " tenant edit denied", statusIs(route.request("/api/tenant/description",
+                      "abtoken=" + session, R"({"text":"changed"})"), 403));
+                fs::rename(dir.file("apps"), dir.path / "saved-apps");
+                bool unreadable = false;
+                check(label + " no group lookup for invalid scope", !serveimpl::opSeesApp(callers[0], d,
+                      "scope-grouped", &unreadable) && !unreadable);
+                fs::rename(dir.path / "saved-apps", dir.file("apps"));
+                check(label + " repair live operator scope", setOperatorScope(d, "scope-alice", {"east"}) == Stored::Ok);
+                for (const auto& fixed : {verifyOperator(d, tok), verifyOperator(d, session), oauth::verifyAccess(d, access)})
+                    check(label + " existing credential sees repair", fixed && !fixed->scopeInvalid &&
+                          inScope(*fixed, "scope-grouped", "east") && !inScope(*fixed, "scope-bare", ""));
+                // Restore the bad value before replacing this operator from their own session.
+                dir.write("operators", ops.dump());
+                shares[hash]["scope"] = Json::array({"app:scope-bare"});
+                dir.write("shares", shares.dump());
+                auto fixedShare = verifyOperator(d, share);
+                string visible = route.request("/api/apps", "abshare=" + share, "", "application/json", "GET");
+                check(label + " corrected share scope", fixedShare && !fixedShare->scopeInvalid &&
+                      inScope(*fixedShare, "scope-bare", "") && !inScope(*fixedShare, "scope-grouped", "east") &&
+                      !listShares(d)[0].contains("scopeInvalid") && statusIs(visible, 200) &&
+                      ids(replyBody(visible)) == set<string>{"scope-bare"});
+            }
+            string nextSession;
+            bool denied = false;
+            tok = mintOperator(d, "scope-alice", "admin", {}, nullptr, session, &nextSession, &denied);
+            Json replaced = dir.read("operators")["scope-alice"];
+            auto op = verifyOperator(d, nextSession);
+            check(label + " own replacement preserves stored scope", !tok.empty() && !denied && op &&
+                  op->scopeInvalid == invalid && replaced.contains("scope") == !stored.empty() &&
+                  (stored.empty() || replaced["scope"] == Json::parse(stored)));
+            if (invalid) {
+                for (const string scope : {"app:scope-bare", ""}) {
+                    string repair = route.request("/api/admin/operator/scope", "abtoken=" + nextSession,
+                                                  Json({{"name", "scope-alice"}, {"scope", scope}}).dump());
+                    auto fixed = verifyOperator(d, tok), fixedSession = verifyOperator(d, nextSession);
+                    string visible = route.request("/api/apps", "abtoken=" + nextSession, "", "application/json", "GET");
+                    set<string> want = scope.empty() ? set<string>{"scope-grouped", "scope-bare", "scope-other"}
+                                                    : set<string>{"scope-bare"};
+                    check(label + " settings repairs to " + scope, statusIs(repair, 200) && fixed && fixedSession &&
+                          !fixed->scopeInvalid && !fixedSession->scopeInvalid && inScope(*fixed, "scope-bare", "") &&
+                          !listOperators(d)[0].contains("scopeInvalid") && statusIs(visible, 200) && ids(replyBody(visible)) == want);
+                }
+            }
+        }
 #ifndef _WIN32
         for (const string kind : {"share", "agent", "operator", "disconnect", "agent command", "operator command",
                                   "oauth command", "unbind command", "session", "sessions", "codes"}) {

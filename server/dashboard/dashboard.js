@@ -2559,12 +2559,13 @@ async function loadSettingsOps() {
   tb.replaceChildren(...ops.map(o => {
     const tr = document.createElement('tr');
     const si = document.createElement('input');
-    si.value = (o.scope || []).join(','); si.placeholder = 'all'; si.style.width = '62%';
+    si.value = (o.scope || []).join(','); si.placeholder = o.scopeInvalid ? 'invalid - no apps' : 'all'; si.style.width = '62%';
     const sset = document.createElement('button');
     sset.className = 'sBtn'; sset.textContent = 'Set'; sset.style.marginLeft = '6px';
     sset.addEventListener('click', async () => {
       const r = await stPost('/api/admin/operator/scope', { name: o.name, scope: si.value.trim() });
       if (!r.ok) { alert('error: ' + (await r.text())); return; }
+      si.placeholder = 'all';
       sset.textContent = 'Set!'; setTimeout(() => sset.textContent = 'Set', 1200);
     });
     // Plain cell (not .acts): the input starts at the column's left edge, in
@@ -2632,7 +2633,7 @@ async function loadSettingsShares() {
       if (await postFrom(rv, '/api/admin/share/revoke', 'revoke failed', { id: s.id }, true)) loadSettingsShares();
     });
     const tdX = document.createElement('td'); tdX.className = 'acts'; tdX.append(rv);
-    tr.append(stCell((s.scope || []).join(', ') || 'all'),
+    tr.append(stCell(s.scopeInvalid ? 'invalid - no apps' : (s.scope || []).join(', ') || 'all'),
               stCell(fmtShareExpiry(s.expires)), stCell(s.created || ''), tdX);
     return tr;
   }));

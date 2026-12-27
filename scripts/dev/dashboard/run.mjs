@@ -355,6 +355,20 @@ with open(sys.argv[1], 'a') as lock:
     await click(`.sTab[data-pane=${p}]`);
     check(`settings tab ${p}`, await ev(`!document.getElementById('${p}').hidden`));
   }
+  await ev(`(async () => { const real = window.fetch;
+    window.fetch = (input, init) => input === '/api/admin/operators'
+      ? Promise.resolve(new Response(JSON.stringify([
+          {name: 'invalid', role: 'admin', scope: [], scopeInvalid: true},
+          {name: 'valid', role: 'viewer', scope: []}])))
+      : input === '/api/admin/shares'
+      ? Promise.resolve(new Response(JSON.stringify([
+          {id: 'invalid', scope: [], scopeInvalid: true}, {id: 'valid', scope: []}])))
+      : real.call(window, input, init);
+    try { await loadSettingsOps(); await loadSettingsShares(); } finally { window.fetch = real; } })()`);
+  check('invalid operator scope says invalid - no apps, empty scope still says all',
+    await ev(`Array.from(document.querySelectorAll('#sOps input')).map(i => i.placeholder).join('|') === 'invalid - no apps|all'`));
+  check('invalid share scope says invalid - no apps, empty scope still says all',
+    await ev(`Array.from(document.querySelectorAll('#sShares tr')).map(r => r.cells[0].textContent).join('|') === 'invalid - no apps|all'`));
   // A failed request is not an empty list.
   await ev(`(async () => { const real = window.fetch;
     window.fetch = (input, init) => /^\\/api\\/admin\\/(agents|operators|shares)$/.test(input)

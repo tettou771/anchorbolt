@@ -1196,7 +1196,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!requireSession(req, res, 2)) return;
         auto op = currentOp(req, res);
         if (res.status >= 400) return;
-        if (op && !op->scope.empty()) {
+        if (op && (op->scopeInvalid || !op->scope.empty())) {
             res.status = 403;
             res.set_content("only an operator who sees every app can change this", "text/plain");
             return;

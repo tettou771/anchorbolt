@@ -687,6 +687,7 @@ int cmdSelftest(const vector<string>& args) {
                     tc::Json listed = token::listOperators(dir.string(), &unreadable);
                     tc::Json expected = tc::Json::array({{{"name", "alice"}, {"role", "viewer"},
                                                   {"created", ""}, {"scope", tc::Json::array()}}});
+                    if (jsafe::parse(entry).contains("scope")) expected[0]["scopeInvalid"] = true;
                     check(label + " malformed entry list " + entry, !unreadable && listed == expected);
                     check(label + " malformed entry startup " + entry,
                           serveimpl::signInStartupText(dir, opt.open, !listed.empty(), unreadable) ==

@@ -145,9 +145,10 @@ tc::Json listAgents(const std::string& dataDir, bool* unreadable = nullptr);
 struct Operator {
     std::string name;
     std::string role;                 // "viewer" | "operator" | "admin"
-    std::vector<std::string> scope;   // group names or "app:<id>"; empty = all
+    std::vector<std::string> scope;   // group names or "app:<id>"; valid empty = all
     std::string id;                   // operators.json "id"; empty for a share link
     std::string via;                  // the AI client asking on their behalf (OAuth), else empty
+    bool scopeInvalid = false;        // an invalid stored scope allows no apps
 };
 
 // Allow anonymous dashboard access while no operator is registered. Default: false.
@@ -217,8 +218,8 @@ std::string displayName(const std::string& name, const std::string& via);
 // viewer=1 operator=2 admin=3; unknown=0. For "at least this role" checks.
 int roleRank(const std::string& role);
 
-// Visibility test: true when the operator's scope is empty (sees all), or the
-// app's group is listed, or "app:<appId>" is listed.
+// Visibility test: false for an invalid stored scope; otherwise true when the
+// scope is empty, the app's group is listed, or "app:<appId>" is listed.
 bool inScope(const Operator& op, const std::string& appId,
              const std::string& group);
 

@@ -1404,6 +1404,7 @@ route is listed with who may call it in
 entries; empty = everything. Out-of-scope apps 404 everywhere — the wall, every
 per-app endpoint, and the fleet `/mcp` — so an app's existence doesn't even
 leak to a scoped client.
+For operators and share links, a missing scope or `[]` allows all apps, but a stored value that is not an array, or a nonempty array with no strings, allows no apps until corrected; strings in a mixed array still count.
 
 **Sessions and 6-digit codes.** Codes (`state/codes.json`, single-use, 10-min TTL, a
 global brute-force guard that 429s after 10 failures) serve two flows:

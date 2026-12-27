@@ -383,16 +383,36 @@ bool validRole(const string& r) {
 }
 
 // Read a "scope" array out of a stored entry into a vector<string>.
-vector<string> scopeVec(const Json& entry) {
+vector<string> scopeVec(const Json& entry, bool& invalid) {
     vector<string> out;
-    if (entry.is_object() && entry.contains("scope") && entry["scope"].is_array()) {
-        for (auto& s : entry["scope"]) if (s.is_string()) out.push_back(s.get<string>());
-    }
+    invalid = false;
+    if (!entry.is_object() || !entry.contains("scope")) return out;
+    const auto& scope = entry["scope"];
+    if (scope.is_array())
+        for (auto& s : scope) if (s.is_string()) out.push_back(s.get<string>());
+    invalid = !scope.is_array() || (!scope.empty() && out.empty());
     return out;
 }
 
-token::Operator operatorFrom(const string& name, const Json& entry) {
-    return token::Operator{name, jsafe::str(entry, "role", "viewer"), scopeVec(entry), jsafe::str(entry, "id"), ""};
+void logInvalidScope(const string& dataDir, const string& who, bool share) {
+    if (auto count = registryLogThrottle().record(Json::array({dataDir, "scope", who}).dump()))
+        logError("anchorbolt") << token::plainText(who) << ": the stored scope is not valid, no app is shown to them; "
+                              << (share ? "revoke the link and make a new one" : "set it again in the settings")
+                              << LogThrottle::countNote(count);
+}
+
+token::Operator operatorFrom(const string& dataDir, const string& name, const Json& entry) {
+    token::Operator op{name, jsafe::str(entry, "role", "viewer"), {}, jsafe::str(entry, "id"), ""};
+    op.scope = scopeVec(entry, op.scopeInvalid);
+    if (op.scopeInvalid) logInvalidScope(dataDir, "operator '" + name + "'", false);
+    return op;
+}
+
+token::Operator shareFrom(const string& dataDir, const string& hash, const Json& entry) {
+    token::Operator op{"share", "viewer", {}, "", ""};
+    op.scope = scopeVec(entry, op.scopeInvalid);
+    if (op.scopeInvalid) logInvalidScope(dataDir, "share link '" + hash.substr(0, 12) + "'", true);
+    return op;
 }
 
 bool validOidcIssuer(const string& iss) {
@@ -1011,7 +1031,7 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok, bool
     // Direct operator token.
     for (auto& [name, entry] : ops.items()) {
         if (jsafe::str(entry, "hash") == hash) {
-            return operatorFrom(name, entry);
+            return operatorFrom(dataDir, name, entry);
         }
     }
     // Login-code session token: resolve the session hash back to a live
@@ -1025,7 +1045,7 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok, bool
         string name = jsafe::str(sessions[hash], "name");
         bool member = ops.contains(name) && ops[name].is_object();
         // The common case reads only: a live session of a live operator.
-        if (exp != 0 && now < exp && member) return operatorFrom(name, ops[name]);
+        if (exp != 0 && now < exp && member) return operatorFrom(dataDir, name, ops[name]);
         // Writes go under the sessions lock, on a fresh copy of the file.
         RegistryLock lock(sessionsGate, fs::path(dataDir) / "sessions.lock");
         if (lock.state() != Stored::Ok) {
@@ -1041,9 +1061,9 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok, bool
             // A session from before expiry existed: its window starts now.
             sessions[hash]["expires"] = now + kSessionTtlSec;
             if (!saveRegistry(dataDir, sessionsPath(dataDir), sessions)) return bad();
-            return operatorFrom(name, ops[name]);
+            return operatorFrom(dataDir, name, ops[name]);
         }
-        if (exp != 0 && now < exp && member) return operatorFrom(name, ops[name]);
+        if (exp != 0 && now < exp && member) return operatorFrom(dataDir, name, ops[name]);
         // An orphan is pruned only on an operators.json that was read: one
         // that looked missing (on Windows, also for a moment during a
         // replace) proves nothing about this session.
@@ -1059,7 +1079,7 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok, bool
     if (shares.contains(hash) && shares[hash].is_object()) {
         int64_t exp = shares[hash].value("expires", (int64_t)0);
         if (exp == 0 || (int64_t)time(nullptr) < exp)
-            return Operator{"share", "viewer", scopeVec(shares[hash]), "", ""};
+            return shareFrom(dataDir, hash, shares[hash]);
         RegistryLock lock(sharesGate, fs::path(dataDir) / "shares.lock");
         if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return nullopt; }
         if (loadRegistryEx(sharesPath(dataDir), shares) == Reg::Bad) return bad();
@@ -1108,10 +1128,12 @@ Json listShares(const string& dataDir, Stored* how) {
     for (auto it = shares.begin(); it != shares.end();) {
         int64_t exp = it->value("expires", (int64_t)0);
         if (exp != 0 && now >= exp) { it = shares.erase(it); changed = true; continue; }
+        auto op = shareFrom(dataDir, it.key(), *it);
         out.push_back({{"id", it.key().substr(0, 12)},
-                       {"scope", scopeVec(*it)},
+                       {"scope", op.scope},
                        {"expires", exp},
                        {"created", it->value("created", "")}});
+        if (op.scopeInvalid) out.back()["scopeInvalid"] = true;
         ++it;
     }
     if (changed) saveRegistry(dataDir, sharesPath(dataDir), shares);
@@ -1156,7 +1178,7 @@ optional<Operator> operatorNamed(const string& dataDir, const string& name, bool
     }
     auto it = ops.find(name);
     if (it == ops.end() || !it->is_object()) return nullopt;
-    return operatorFrom(name, *it);
+    return operatorFrom(dataDir, name, *it);
 }
 
 optional<Operator> operatorByOidc(const string& dataDir, const string& iss, const string& sub, bool* unreadable) {
@@ -1171,7 +1193,7 @@ optional<Operator> operatorByOidc(const string& dataDir, const string& iss, cons
     for (auto& [name, entry] : ops.items()) {
         if (!hasOidcPair(entry, iss, sub)) continue;
         if (found) return nullopt;
-        found = operatorFrom(name, entry);
+        found = operatorFrom(dataDir, name, entry);
     }
     return found;
 }
@@ -1351,6 +1373,7 @@ int roleRank(const string& role) {
 }
 
 bool inScope(const Operator& op, const string& appId, const string& group) {
+    if (op.scopeInvalid) return false;
     if (op.scope.empty()) return true;  // unscoped operator sees everything
     for (const auto& s : op.scope) {
         if (isGlobalScopeWord(s)) return true;  // "all"/"*" stored on an old token
@@ -1512,10 +1535,12 @@ Json listOperators(const string& dataDir, bool* unreadable) {
     }
     Json out = Json::array();
     for (auto& [name, e] : ops.items()) {
+        auto op = operatorFrom(dataDir, name, e);
         out.push_back({{"name", name},
                        {"role", jsafe::str(e, "role", "viewer")},
                        {"created", jsafe::str(e, "created")},
-                       {"scope", scopeVec(e)}});
+                       {"scope", op.scope}});
+        if (op.scopeInvalid) out.back()["scopeInvalid"] = true;
         if (e.contains("oidc") && e["oidc"].is_object() &&
             !jsafe::str(e["oidc"], "iss").empty() && !jsafe::str(e["oidc"], "sub").empty())
             out.back()["oidc"] = {{"iss", e["oidc"]["iss"]}, {"sub", e["oidc"]["sub"]}};
@@ -1677,7 +1702,7 @@ string mintSession(const string& dataDir, const string& name, const OidcSession*
         auto it = ops.find(name);
         if (it == ops.end() || !it->is_object() ||
             (oidc && !hasOidcPair(*it, oidc->iss, oidc->sub))) return nullopt;
-        return operatorFrom(name, *it);
+        return operatorFrom(dataDir, name, *it);
     });
 }
 
@@ -1685,7 +1710,7 @@ string sessionForCredential(const string& dataDir, const string& credential, Ope
     return checkedSession(dataDir, nullptr, who, how, [&](const Json& ops, const Json& sessions) -> optional<Operator> {
         if (credential.rfind("op-", 0) != 0) return nullopt;
         for (auto& [name, entry] : ops.items())
-            if (holdsCredential(ops, sessions, name, credential)) return operatorFrom(name, entry);
+            if (holdsCredential(ops, sessions, name, credential)) return operatorFrom(dataDir, name, entry);
         return nullopt;
     });
 }
@@ -1697,7 +1722,7 @@ string mintOidcSession(const string& dataDir, const OidcSession& oidc, Operator*
         for (auto& [name, entry] : ops.items()) {
             if (!hasOidcPair(entry, oidc.iss, oidc.sub)) continue;
             if (found) return nullopt;
-            found = operatorFrom(name, entry);
+            found = operatorFrom(dataDir, name, entry);
         }
         return found;
     });
@@ -2045,7 +2070,9 @@ int cmdToken(const vector<string>& args) {
             for (auto& e : ops) {
                 cout << "  " << e.value("name", "?") << "  " << e.value("role", "?");
                 auto sc = e.value("scope", Json::array());
-                if (!sc.empty()) {
+                if (e.value("scopeInvalid", false)) {
+                    cout << "  scope=invalid - no apps";
+                } else if (!sc.empty()) {
                     cout << "  scope=";
                     for (size_t i = 0; i < sc.size(); ++i)
                         cout << (i ? "," : "") << sc[i].get<string>();
