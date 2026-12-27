@@ -5,14 +5,14 @@
 // causes no CSP or Trusted Types violation and no script error.
 // The app sends CPU % with no caps; the optional second app (no CPU fields)
 // refuses commands but keeps images. Its detail view must send no tool commands.
-//   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir> [refusing app id without CPU]
+//   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir> <refusing app id without CPU> <data dir>
 // Env: CHROME_TMPDIR (a short dir; Chrome's sockets live there), CDP_PORT
 // (Chrome's debugging port, supplied by dashboard-smoke.sh via lib/ports.sh).
 // SMOKE_PORT_MIN / SMOKE_PORT_MAX set the automatic range in that script.
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 
-const [URL, APP, TOKFILE, CHROME, WORK, APP2] = process.argv.slice(2);
+const [URL, APP, TOKFILE, CHROME, WORK, APP2, DATA] = process.argv.slice(2);
 const TOKEN = fs.readFileSync(TOKFILE, 'utf8').trim();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -51,7 +51,9 @@ const tabs = async () => (await fetch(`http://127.0.0.1:${port}/json/list`,
   { signal: AbortSignal.timeout(2000) })).json();
 let chromeError;
 chrome.on('error', (error) => { chromeError = error; });
-const expected = (t) => /status of 401/.test(t) || /favicon\.ico/.test(t);
+let lockedPaths = [];
+const expected = (t) => /status of 401/.test(t) || /favicon\.ico/.test(t) ||
+  (/status of 503/.test(t) && lockedPaths.some((path) => t.includes(path)));
 
 let exitCode = 1;
 try {
@@ -143,6 +145,48 @@ try {
       const label = ${button}.textContent; ${button}.click(); return label; })()`);
     check(sel + ' says "' + text + '"', await until(`${button}.textContent === ${JSON.stringify(text)}`, 2500));
     check(sel + ' gets its label back', await until(`${button}.textContent === ${JSON.stringify(label)} && window.stayed`));
+  };
+  const refreshesWhenGone = async (sel, path) => {
+    await ev(`(() => { const real = window.fetch;
+      window.fetch = (input, init) => {
+        if (input !== ${JSON.stringify(path)}) return real.call(window, input, init);
+        window.fetch = real;
+        return Promise.resolve(new Response('', {status: 404}));
+      };
+      window.goneButton = document.querySelector(${JSON.stringify(sel)});
+      window.goneButton.click(); })()`);
+    check(sel + ' refreshes its list after 404', await until(`!window.goneButton.isConnected &&
+      window.goneButton.textContent !== 'revoke failed' && !!document.querySelector(${JSON.stringify(sel)})`));
+    await ev(`delete window.goneButton`);
+  };
+  const withRegistryLock = async (file, paths, run) => {
+    if (!DATA) throw new Error('data dir is required for registry lock checks');
+    const helper = spawn('python3', ['-u', '-c', `import fcntl, sys
+with open(sys.argv[1], 'a') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    print('locked', flush=True)
+    sys.stdin.read(1)
+`, DATA + '/' + file], { stdio: ['pipe', 'pipe', 'inherit'] });
+    helper.stdin.on('error', (error) => problems.push('registry lock helper: ' + error.message));
+    const helperExit = new Promise((resolve) => helper.once('close', resolve));
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('registry lock helper did not become ready')), 10000);
+        helper.once('error', (error) => { clearTimeout(timer); reject(error); });
+        helper.once('exit', () => { clearTimeout(timer); reject(new Error('registry lock helper exited before ready')); });
+        helper.stdout.once('data', (data) => {
+          clearTimeout(timer);
+          if (data.toString().trim() === 'locked') resolve();
+          else reject(new Error('unexpected registry lock helper reply'));
+        });
+      });
+      lockedPaths = paths;
+      await run();
+    } finally {
+      helper.stdin.end('release\n');
+      check('registry lock helper released: ' + file, await helperExit === 0);
+      lockedPaths = [];
+    }
   };
   await send('Page.enable'); await send('Runtime.enable'); await send('Log.enable');
   // Every document reports its violations through a binding (CDP's, not the
@@ -309,13 +353,38 @@ try {
   }
   // A failed request is not an empty list.
   await ev(`(async () => { const real = window.fetch;
-    window.fetch = (input, init) => /^\\/api\\/admin\\/(agents|operators)$/.test(input)
+    window.fetch = (input, init) => /^\\/api\\/admin\\/(agents|operators|shares)$/.test(input)
       ? Promise.resolve(new Response('', {status: 500})) : real.call(window, input, init);
-    try { await loadSettingsApps(); await loadSettingsOps(); } finally { window.fetch = real; } })()`);
-  check('settings say when the apps or operators cannot be loaded',
+    try { await loadSettingsApps(); await loadSettingsOps(); await loadSettingsShares(); } finally { window.fetch = real; } })()`);
+  check('settings say when the apps, operators or shares cannot be loaded',
     await ev(`document.getElementById('sApps').textContent === 'could not load the apps' &&
-      document.getElementById('sOps').textContent === 'could not load the operators'`));
-  await ev(`Promise.all([loadSettingsApps(), loadSettingsOps()]).then(() => 0)`);
+      document.getElementById('sOps').textContent === 'could not load the operators' &&
+      document.getElementById('sShares').textContent === 'could not load the share links'`));
+  await ev(`Promise.all([loadSettingsApps(), loadSettingsOps(), loadSettingsShares()]).then(() => 0)`);
+  await ev(`window.realConfirm = window.confirm; window.confirm = () => true`);
+  try {
+    await failsVisibly('#sApps button[title="Revoke this token"]', '/api/admin/agent/revoke', 'revoke failed');
+    await refreshesWhenGone('#sApps button[title="Revoke this token"]', '/api/admin/agent/revoke');
+    await click('.sTab[data-pane=pOps]');
+    await click('#sShareAdd');
+    const shareButton = `document.querySelector('#sShares button[title="Revoke this share link"]')`;
+    check('share link appears', await until(`!!${shareButton}`));
+    await refreshesWhenGone('#sShares button[title="Revoke this share link"]', '/api/admin/share/revoke');
+    await withRegistryLock('shares.lock', ['/api/admin/share/revoke', '/api/admin/shares'], async () => {
+      await click('#sShares button[title="Revoke this share link"]');
+      check('locked share revoke says revoke failed', await until(`${shareButton}.textContent === 'revoke failed'`));
+      check('locked share revoke keeps its row and restores the button', await until(`${shareButton}.textContent === '' &&
+        ${shareButton}.classList.contains('sXBtn')`));
+      await ev(`loadSettingsShares()`);
+      check('locked share list shows a failure', await ev(`document.getElementById('sShares').textContent === 'could not load the share links'`));
+    });
+    await ev(`loadSettingsShares()`);
+    check('share list recovers after unlocking', await until(`!!${shareButton}`));
+    await click('#sShares button[title="Revoke this share link"]');
+    check('share revoke retry refreshes the list', await until(`document.getElementById('sShares').textContent === 'no share links yet'`));
+  } finally {
+    await ev(`window.confirm = window.realConfirm; delete window.realConfirm`);
+  }
   await click('.sTab[data-pane=pNotify]');
   if (!await until(`!!document.querySelector('#sSinks tr')`))
     throw new Error('precondition: settings notification list did not render within 20 s');
@@ -364,8 +433,27 @@ try {
   await failsVisibly('#logoutBtn', '/api/logout', 'logout failed');
   check('failed logout stays signed in', await ev(`document.getElementById('login').hidden &&
     !document.getElementById('logoutBtn').hidden`));
+  if (!DATA) throw new Error('data dir is required for the locked logout check');
+  const cookies = (await send('Network.getCookies', { urls: [URL] })).result.cookies;
+  const oldCookie = cookies.find((c) => c.name === 'abtoken');
+  if (!oldCookie) throw new Error('precondition: signed-in session cookie missing');
+  await withRegistryLock('sessions.lock', ['/api/logout'], async () => {
+    const label = await ev(`document.getElementById('logoutBtn').textContent`);
+    await click('#logoutBtn');
+    check('locked logout says logout failed', await until(`document.getElementById('logoutBtn').textContent === 'logout failed'`));
+    check('locked logout keeps the operator signed in', await ev(`(async () => {
+      const response = await fetch('/api/me');
+      return response.status === 200 && (await response.json()).name === 'smoke' &&
+        document.getElementById('login').hidden;
+    })()`));
+    check('locked logout button recovers', await until(`document.getElementById('logoutBtn').textContent === ${JSON.stringify(label)}`));
+  });
   await click('#logoutBtn');
-  check('logout shows the login again', await until(`!document.getElementById('login').hidden`));
+  check('logout retry shows the login again', await until(`!document.getElementById('login').hidden`));
+  const oldSessionReply = await fetch(URL + '/api/me', {
+    headers: { Cookie: 'abtoken=' + oldCookie.value }, signal: AbortSignal.timeout(5000)
+  });
+  check('logout retry invalidates the old cookie', oldSessionReply.status === 401);
 
   // 5. The guide and an image on their own, under their CSPs: the guide
   // styled by its stylesheet; the thumbnail shown by the browser's own image

@@ -78,8 +78,16 @@ bool createRegistryDir(const std::filesystem::path& path);
 // A non-durable save never removes a session or code, even an expired one.
 // A later end writes nothing if the entry is already gone, so its removal
 // must be on disk by then, whatever the clock says after a restart.
-// Only sessions and codes may use NotDurable.
-enum class Durability { Durable, NotDurable };
+// DurableEnd also requires the directory flush to succeed; Durable saves
+// report a failed directory flush in the log. Failed can therefore mean the
+// change is visible but not confirmed on disk. Only sessions and codes may use NotDurable.
+enum class Durability { Durable, DurableEnd, NotDurable };
+
+// Under the registry lock, retry an owed flush, or record a save's flush result.
+// Take the owed generation before the write or flush; zero means nothing owed.
+bool syncRegistryDirectory(const std::filesystem::path& file);
+bool syncRegistryDirectory(const std::filesystem::path& file, std::uint64_t owed, bool synced);
+std::uint64_t registryDirectorySyncOwed(const std::filesystem::path& file);
 
 // Selftest hook: observe successful saves on this thread, while still locked.
 void setRegistrySaveForTest(std::function<void(const std::filesystem::path&, Durability)> hook);
@@ -225,6 +233,8 @@ std::string mintOperator(const std::string& dataDir, const std::string& name,
 // Why the last refused change on this thread was refused, for a message;
 // empty when it was the lock or nothing.
 std::string lastRegistryProblem();
+bool lastRegistrySyncFailed();
+void resetRegistrySyncFailure();
 
 // Re-mint an operator's token keeping its role + scope (recovery without the
 // risk of changing the role). Returns the new token, or empty if not found.
@@ -325,8 +335,8 @@ std::string sessionForCredential(const std::string& dataDir, const std::string& 
 std::string mintOidcSession(const std::string& dataDir, const OidcSession& oidc,
                             Operator* who = nullptr, Stored* how = nullptr);
 
-// End a session now (logout). False if it was not found.
-bool revokeSession(const std::string& dataDir, const std::string& tok);
+// End a session now (logout). False with NotFound, Busy or Failed; true with Ok.
+bool revokeSession(const std::string& dataDir, const std::string& tok, Stored* how = nullptr);
 
 // End all sessions belonging to a name. Returns the count, or -1 on failure.
 int revokeSessionsOf(const std::string& dataDir, const std::string& name);
@@ -383,7 +393,7 @@ std::string mintShare(const std::string& dataDir,
                       const std::vector<std::string>& scope, int ttlSec);
 
 // Active shares (hash prefix + scope + expiry), pruning expired ones.
-tc::Json listShares(const std::string& dataDir);
+tc::Json listShares(const std::string& dataDir, Stored* how = nullptr);
 
 // Revoke a share by its hash prefix. False if absent or the registry could not be changed.
 bool revokeShare(const std::string& dataDir, const std::string& hashPrefix, Stored* how = nullptr);

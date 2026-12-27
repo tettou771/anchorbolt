@@ -42,10 +42,17 @@ thread_local function<void(const fs::path&, token::Durability)> g_registrySaveFo
 using token::Durability;
 
 RegistryLock::Gate sessionsGate, codesGate, sharesGate, appsGate;
+mutex registrySyncGate;
+struct RegistrySync {
+    uint64_t generation = 0;
+    bool owed = false;
+};
+map<fs::path, RegistrySync> registrySyncOwed;
 
 // The lock file this thread last could not take, for the CLI's message.
 thread_local fs::path g_lockNotHad;
 thread_local string g_registryProblem;
+thread_local bool g_registrySyncFailed = false;
 thread_local fs::path g_problemPath;
 thread_local int g_sessionsEnded = 0, g_codesEnded = 0;
 thread_local string g_endedName;
@@ -53,6 +60,7 @@ thread_local string g_endedName;
 void resetChange() {
     g_lockNotHad.clear();
     g_registryProblem.clear();
+    g_registrySyncFailed = false;
     g_problemPath.clear();
     g_sessionsEnded = g_codesEnded = 0;
     g_endedName.clear();
@@ -61,6 +69,7 @@ void resetChange() {
 void registryProblem(const fs::path& path, const char* why) {
     g_problemPath = path;
     g_registryProblem = path.string() + why;
+    g_registrySyncFailed = false;
 }
 
 // Acquire only the chosen registries, always in this order.
@@ -137,10 +146,17 @@ Reg loadRegistryEx(const fs::path& path, Json& out) {
 // Temp file + rename; additions may return before the contents reach disk.
 bool saveRegistry(const string& dataDir, const fs::path& path, const Json& j,
                   Durability durability = Durability::Durable) {
-    if (!token::createRegistryDir(path.parent_path())) return false;
-    bool sync = durability == Durability::Durable;
-    if (!fileutil::writeAtomic(path, j.dump(2) + "\n", sync, true)) return false;
-    if (sync) fileutil::syncPath(path.parent_path(), true);   // see writeOwnerOnly
+    if (!token::createRegistryDir(path.parent_path())) { registryProblem(path, " cannot be written"); return false; }
+    bool sync = durability != Durability::NotDurable;
+    auto owed = sync ? token::registryDirectorySyncOwed(path) : 0;
+    if (!fileutil::writeAtomic(path, j.dump(2) + "\n", sync, true)) {
+        registryProblem(path, " cannot be written");
+        return false;
+    }
+    if (sync) {
+        bool synced = fileutil::syncPath(path.parent_path(), true);
+        if (!token::syncRegistryDirectory(path, owed, synced) && durability == Durability::DurableEnd) return false;
+    }
     if (g_registrySaveForTest) g_registrySaveForTest(path, durability);
     return true;
 }
@@ -155,7 +171,7 @@ Reg loadForChange(const fs::path& path, Json& out) {
 bool saveForChange(const string& dataDir, const fs::path& path, const Json& j,
                    Durability durability = Durability::Durable) {
     if (saveRegistry(dataDir, path, j, durability)) return true;
-    registryProblem(path, " cannot be written");
+    if (g_registryProblem.empty()) registryProblem(path, " cannot be written");
     return false;
 }
 
@@ -291,8 +307,8 @@ shared_ptr<const Json> appsAccessView(const string& dataDir, bool* unreadable) {
     return expired ? empty : view;
 }
 
-bool saveApps(const string& dataDir, const Json& apps) {
-    bool ok = saveRegistry(dataDir, fs::path(dataDir) / "config" / "apps.json", apps);
+bool saveApps(const string& dataDir, const Json& apps, Durability durability = Durability::Durable) {
+    bool ok = saveForChange(dataDir, fs::path(dataDir) / "config" / "apps.json", apps, durability);
     // The roster just saved is what a later failed read falls back to; the
     // blank stamp makes the next call read the file. After a failed save
     // nothing is kept: the cached roster may be older than the file.
@@ -314,7 +330,8 @@ bool saveApps(const string& dataDir, const Json& apps) {
 // operator; nothing is written then. Only with `create` may there be no
 // operators.json, or no data dir, yet.
 template <class F>
-Stored changeOperators(const string& dataDir, F change, bool create = false, bool cancel = false) {
+Stored changeOperators(const string& dataDir, F change, bool create = false, bool cancel = false,
+                       Durability durability = Durability::DurableEnd) {
     error_code ec;
     if (create) {
         fs::create_directories(dataDir, ec);
@@ -331,8 +348,12 @@ Stored changeOperators(const string& dataDir, F change, bool create = false, boo
     if (locks.state() != Stored::Ok) return locks.state();
     Json ops;
     if (loadOperators(dataDir, ops, true) == Reg::Bad) return Stored::Failed;
-    if (!change(ops)) return Stored::NotFound;
-    if (saveForChange(dataDir, operatorsPath(dataDir), ops)) {
+    Json before = ops;
+    if (!change(ops)) return token::syncRegistryDirectory(operatorsPath(dataDir)) ? Stored::NotFound : Stored::Failed;
+    bool ends = before == ops;
+    for (auto& [name, entry] : before.items())
+        if (!ops.contains(name) || ops[name] != entry) { ends = true; break; }
+    if (saveForChange(dataDir, operatorsPath(dataDir), ops, ends ? durability : Durability::Durable)) {
         if (!ops.empty()) {
             auto key = operatorsKey(dataDir);
             lock_guard<mutex> lock(g_operatorsMutex);
@@ -340,7 +361,8 @@ Stored changeOperators(const string& dataDir, F change, bool create = false, boo
         }
         return Stored::Ok;
     }
-    logError("anchorbolt") << "cannot write " << operatorsPath(dataDir).string();
+    if (!token::lastRegistrySyncFailed())
+        logError("anchorbolt") << g_registryProblem;
     return Stored::Failed;
 }
 
@@ -423,17 +445,18 @@ bool endCredentialsLocked(const string& dataDir, const string& name, bool bestEf
     bool codesOk = loadForChange(codesPath(dataDir), codes) != Reg::Bad;
     if (!bestEffort && (!sessionsOk || !codesOk)) return false;
     int count = sessionsOk ? revokeSessionsLocked(sessions, name) : 0;
-    if (count && !saveForChange(dataDir, sessionsPath(dataDir), sessions)) sessionsOk = false;
+    int codeCount = codesOk ? revokeLoginCodesLocked(codes, name) : 0;
+    if (count && !saveForChange(dataDir, sessionsPath(dataDir), sessions, Durability::DurableEnd)) sessionsOk = false;
     g_endedName = name;
-    if (sessionsOk) g_sessionsEnded += count;
+    if (sessionsOk || token::lastRegistrySyncFailed()) g_sessionsEnded += count;
     if (ended && sessionsOk) *ended = count;
     if (!sessionsOk) logError("anchorbolt") << "cannot end operator sessions";
     if (!bestEffort && !sessionsOk) return false;
-    count = codesOk ? revokeLoginCodesLocked(codes, name) : 0;
-    if (count && !saveForChange(dataDir, codesPath(dataDir), codes)) codesOk = false;
-    if (codesOk) g_codesEnded += count;
+    if (codeCount && !saveForChange(dataDir, codesPath(dataDir), codes, Durability::DurableEnd)) codesOk = false;
+    if (codesOk || token::lastRegistrySyncFailed()) g_codesEnded += codeCount;
     if (remaining && sessionsOk) *remaining = std::move(sessions);
     if (!codesOk) logError("anchorbolt") << "cannot end operator login codes";
+    if (!count && !codeCount && !token::syncRegistryDirectory(sessionsPath(dataDir))) return false;
     return sessionsOk && codesOk;
 }
 
@@ -571,6 +594,41 @@ vector<string> parseScopeArg(const string& csv) {
 } // namespace
 
 namespace token {
+
+uint64_t registryDirectorySyncOwed(const fs::path& file) {
+    auto dir = fs::absolute(file.parent_path()).lexically_normal();
+    lock_guard<mutex> lock(registrySyncGate);
+    auto it = registrySyncOwed.find(dir);
+    return it != registrySyncOwed.end() && it->second.owed ? it->second.generation : 0;
+}
+
+bool syncRegistryDirectory(const fs::path& file) {
+    auto owed = registryDirectorySyncOwed(file);
+    if (!owed) return true;
+    bool synced = fileutil::syncPath(file.parent_path(), true);
+    return syncRegistryDirectory(file, owed, synced);
+}
+
+bool syncRegistryDirectory(const fs::path& file, uint64_t owed, bool synced) {
+    int error = errno;
+    auto dir = fs::absolute(file.parent_path()).lexically_normal();
+    {
+        lock_guard<mutex> lock(registrySyncGate);
+        if (synced || error == EINVAL || error == ENOTSUP || error == EOPNOTSUPP) {
+            auto it = registrySyncOwed.find(dir);
+            if (it != registrySyncOwed.end() && it->second.generation == owed) it->second.owed = false;
+            return true;
+        }
+        auto& state = registrySyncOwed[dir];
+        ++state.generation;
+        state.owed = true;
+    }
+    registryProblem(file, ": the change was made but the disk did not confirm it, try again");
+    g_registrySyncFailed = true;
+    if (auto count = registryLogThrottle().record("directory-sync:" + file.string()))
+        logError("anchorbolt") << g_registryProblem << LogThrottle::countNote(count);
+    return false;
+}
 
 void setRegistrySaveForTest(function<void(const fs::path&, Durability)> hook) {
     g_registrySaveForTest = std::move(hook);
@@ -746,6 +804,8 @@ int parseRosterLimitSec(const char* value) {
 }
 
 string lastRegistryProblem() { return g_registryProblem; }
+bool lastRegistrySyncFailed() { return g_registrySyncFailed; }
+void resetRegistrySyncFailure() { g_registrySyncFailed = false; }
 
 // A session lasts as long as its cookie (Max-Age 30 days).
 constexpr int64_t kSessionTtlSec = 30 * 24 * 3600;
@@ -780,6 +840,7 @@ optional<string> resolveAgent(const string& dataDir, const string& tok, bool* un
 }
 
 string mintAgent(const string& dataDir, const string& appId, const string& tok) {
+    resetChange();
     error_code ec;
     fs::create_directories(dataDir, ec);   // the CLI may mint into a new --data dir
     RegistryLock lock(appsGate, fs::path(dataDir) / "apps.lock");
@@ -810,12 +871,16 @@ bool revokeAgent(const string& dataDir, const string& appId, Stored* how) {
     Json apps = loadApps(dataDir, &bad);
     if (bad) { g_registryProblem = "the app registry cannot be read"; return false; }
     if (!apps.contains(appId) || apps[appId].value("token", "").empty()) {
+        if (!syncRegistryDirectory(fs::path(dataDir) / "config" / "apps.json")) return false;
         if (how) *how = Stored::NotFound;
         return false;
     }
     apps[appId].erase("token");
     pruneAppEntry(apps, appId);   // keep the entry only if group/hidden remain
-    if (!saveApps(dataDir, apps)) { g_registryProblem = "the app registry cannot be written"; return false; }
+    if (!saveApps(dataDir, apps, Durability::DurableEnd)) {
+        if (!lastRegistrySyncFailed()) g_registryProblem = "the app registry cannot be written";
+        return false;
+    }
     if (how) *how = Stored::Ok;
     return true;
 }
@@ -963,11 +1028,14 @@ string mintShare(const string& dataDir, const vector<string>& scope, int ttlSec)
 
 // Active shares for the settings UI (never the token — only a hash prefix to
 // revoke by). Prunes expired ones as a side effect.
-Json listShares(const string& dataDir) {
+Json listShares(const string& dataDir, Stored* how) {
     RegistryLock lock(sharesGate, fs::path(dataDir) / "shares.lock");
+    if (how) *how = lock.state();
     if (lock.state() != Stored::Ok) { logError("anchorbolt") << lock.problem(); return Json::array(); }
     Json shares;
+    if (how) *how = Stored::Failed;
     if (loadRegistryEx(sharesPath(dataDir), shares) == Reg::Bad) return Json::array();
+    if (how) *how = Stored::Ok;
     int64_t now = (int64_t)time(nullptr);
     Json out = Json::array();
     bool changed = false;
@@ -1001,11 +1069,12 @@ bool revokeShare(const string& dataDir, const string& hashPrefix, Stored* how) {
     for (auto it = shares.begin(); it != shares.end(); ++it) {
         if (it.key().rfind(hashPrefix, 0) == 0) {
             shares.erase(it);
-            if (!saveForChange(dataDir, sharesPath(dataDir), shares)) return false;
+            if (!saveForChange(dataDir, sharesPath(dataDir), shares, Durability::DurableEnd)) return false;
             if (how) *how = Stored::Ok;
             return true;
         }
     }
+    if (!syncRegistryDirectory(sharesPath(dataDir))) return false;
     if (how) *how = Stored::NotFound;
     return false;
 }
@@ -1057,7 +1126,7 @@ Stored ensureOperatorId(const string& dataDir, const string& name, string& id) {
         id = jsafe::str(ops[name], "id");
         if (id.empty()) ops[name]["id"] = id = freshId;
         return true;
-    });
+    }, false, false, Durability::Durable);
 }
 
 Stored repairOperatorIds(const string& dataDir, vector<OperatorIdChange>& changed) {
@@ -1314,7 +1383,7 @@ string mintOperator(const string& dataDir, const string& name,
             entry["scope"] = ops[name]["scope"];
         ops[name] = entry;
         return true;
-    }, true, true);
+    }, true, true, Durability::Durable);
     if (failed) r = Stored::Failed;
     if (r == Stored::Ok && signedIn) *session = sessionTok;
     if (how) *how = r;
@@ -1343,7 +1412,7 @@ string renewOperator(const string& dataDir, const string& name, Stored* how) {
         ops[name]["hash"] = sha::sha256Hex(tok);
         ops[name]["created"] = getTimestampString("%Y-%m-%d");
         return true;
-    });
+    }, false, false, Durability::Durable);
     if (how) *how = r;
     return r == Stored::Ok ? tok : "";
 }
@@ -1568,15 +1637,24 @@ string mintOidcSession(const string& dataDir, const OidcSession& oidc, Operator*
     });
 }
 
-bool revokeSession(const string& dataDir, const string& tok) {
+bool revokeSession(const string& dataDir, const string& tok, Stored* how) {
     resetChange();
+    if (how) *how = Stored::NotFound;
     if (tok.empty()) return false;
     RegistryLocks locks(dataDir, false, true, false);
+    if (how) *how = locks.state();
     if (locks.state() != Stored::Ok) return false;
+    if (how) *how = Stored::Failed;
     Json sessions;
     if (loadForChange(sessionsPath(dataDir), sessions) == Reg::Bad) return false;
-    if (!sessions.erase(sha::sha256Hex(tok))) return false;
-    return saveForChange(dataDir, sessionsPath(dataDir), sessions);
+    if (!sessions.erase(sha::sha256Hex(tok))) {
+        if (!syncRegistryDirectory(sessionsPath(dataDir))) return false;
+        if (how) *how = Stored::NotFound;
+        return false;
+    }
+    if (!saveForChange(dataDir, sessionsPath(dataDir), sessions, Durability::DurableEnd)) return false;
+    if (how) *how = Stored::Ok;
+    return true;
 }
 
 int revokeSessionsOf(const string& dataDir, const string& name) {
@@ -1586,7 +1664,8 @@ int revokeSessionsOf(const string& dataDir, const string& name) {
     Json sessions;
     if (loadForChange(sessionsPath(dataDir), sessions) == Reg::Bad) return -1;
     int count = revokeSessionsLocked(sessions, name);
-    if (count && !saveForChange(dataDir, sessionsPath(dataDir), sessions)) return -1;
+    if (!(count ? saveForChange(dataDir, sessionsPath(dataDir), sessions, Durability::DurableEnd)
+                : syncRegistryDirectory(sessionsPath(dataDir)))) return -1;
     return count;
 }
 
@@ -1755,7 +1834,8 @@ int revokeLoginCodesOf(const string& dataDir, const string& name) {
     if (loadForChange(codesPath(dataDir), codes) == Reg::Bad) return -1;
     bool changed = pruneCodes(codes, (int64_t)time(nullptr));
     int count = revokeLoginCodesLocked(codes, name);
-    if ((changed || count) && !saveForChange(dataDir, codesPath(dataDir), codes)) return -1;
+    if (!(changed || count ? saveForChange(dataDir, codesPath(dataDir), codes, count ? Durability::DurableEnd : Durability::Durable)
+                          : syncRegistryDirectory(codesPath(dataDir)))) return -1;
     return count;
 }
 
@@ -1773,7 +1853,8 @@ int operatorsNotSaved(const string& dataDir, Stored how) {
         string problem = token::lastRegistryProblem();
         cerr << "anchorbolt-server token: "
              << (problem.empty() ? "cannot write operator registry" : problem) << " - ";
-        if (g_sessionsEnded || g_codesEnded)
+        if (token::lastRegistrySyncFailed()) { cerr << "retry to confirm the change" << endl; }
+        else if (g_sessionsEnded || g_codesEnded)
             cerr << "the operator registry was not changed, but " << g_sessionsEnded
                  << " session" << (g_sessionsEnded == 1 ? "" : "s") << " and " << g_codesEnded
                  << " login code" << (g_codesEnded == 1 ? "" : "s") << " of '"

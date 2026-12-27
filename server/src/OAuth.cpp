@@ -422,13 +422,14 @@ bool condemned(const string& id) {
 }
 
 // Load, change, save, under the lock that serve and the CLI share. `change`
-// returns true when there is something to write. Anything but Ok = nothing was
-// stored, and the caller hands out nothing. With `wait` false it gives up at
-// once when the lock is taken. Startup identifier repair skips housekeeping
+// returns true when there is something to write. DurableEnd also fails when
+// the rename is visible but its directory flush failed. With `wait` false it
+// gives up at once when the lock is taken. Startup repair skips housekeeping
 // so unrelated grants and clients stay as they were.
 template <class F>
 Stored update(const string& dataDir, F change, const string& keepClient = "", bool wait = true,
-              bool housekeeping = true) {
+              bool housekeeping = true, token::Durability durability = token::Durability::Durable) {
+    token::resetRegistrySyncFailure();
     if (!token::createRegistryDir(fs::path(dataDir) / "state")) return Stored::Failed;
     RegistryLock lock(g_gate, lockPath(dataDir), wait);
     if (lock.state() != Stored::Ok) {
@@ -447,14 +448,22 @@ Stored update(const string& dataDir, F change, const string& keepClient = "", bo
     for (auto& [id, why] : ending) eraseGrant(reg, id, why, notes);
     bool changed = change(reg) || !notes.empty();
     if (housekeeping) changed = prune(dataDir, reg, keepClient) || changed;
-    if (changed && !fileutil::writeOwnerOnly(registryPath(dataDir), reg.dump(2) + "\n", true)) {
-        logError("anchorbolt") << "cannot write " << registryPath(dataDir).string();
-        return Stored::Failed;
-    }
+    auto path = registryPath(dataDir);
+    bool flushed = true;
+    if (changed) {
+        auto owed = token::registryDirectorySyncOwed(path);
+        bool synced;
+        if (!fileutil::writeOwnerOnly(path, reg.dump(2) + "\n", true, &synced)) {
+            logError("anchorbolt") << "cannot write " << path.string();
+            return Stored::Failed;
+        }
+        flushed = token::syncRegistryDirectory(path, owed, synced);
+    } else if (durability == token::Durability::DurableEnd) flushed = token::syncRegistryDirectory(path);
     if (changed) {
         lock_guard<mutex> view(g_viewMutex);
         g_view.reg = nullptr;   // belt and braces: the stamp changes too
     }
+    if (!flushed && durability == token::Durability::DurableEnd) return Stored::Failed;
     logNotes(notes);
     lock_guard<mutex> memory(g_mutex);
     for (auto& [id, why] : ending) g_condemned.erase(id);
@@ -1169,11 +1178,14 @@ void exchangeCode(const Params& p, httplib::Response& res) {
         // Someone else has seen this code: what it made is no longer trusted.
         // (A first use that has not ended sees `reused`, or is waited for here.)
         auto reg = registryView(g_opt.dataDir);
-        if (c.done && reg && !(*reg)["grants"].contains(c.grantId)) { dead(); return; }
+        if (c.done && reg && !(*reg)["grants"].contains(c.grantId) &&
+            !token::registryDirectorySyncOwed(registryPath(g_opt.dataDir))) { dead(); return; }
         condemn(c.grantId, "its authorization code was used twice");
-        Stored saved = update(g_opt.dataDir, [](Json&) { return false; });
+        Stored saved = update(g_opt.dataDir, [](Json&) { return false; }, "", true, true, token::Durability::DurableEnd);
         if (saved == Stored::Ok) dead();
-        else replyNotStored(res, saved, "could not end the connection this code made");
+        else replyNotStored(res, saved, token::lastRegistrySyncFailed()
+            ? "the connection was ended but the disk did not confirm it, try again"
+            : "could not end the connection this code made");
         return;
     }
     if (steadySec() >= c.expires) { dead(); return; }
@@ -1342,14 +1354,17 @@ void handleRevoke(const httplib::Request& req, httplib::Response& res, const htt
     string hash = sha::sha256Hex(tok);
     auto known = registryView(g_opt.dataDir);
     if (!known) {
+        res.set_header("Retry-After", "5");
         replyError(res, 503, "server_error", "could not revoke, try again");
         return;
     }
     string id = refreshGrant(*known, tok);
     for (auto& [gid, g] : (*known)["grants"].items())
         if (jsafe::object(g, "accessTokens").contains(hash)) id = gid;
-    if (id.empty()) { replyJson(res, Json::object()); return; }
-    if (!clientId.empty() && clientId != jsafe::str((*known)["grants"][id], "client")) {
+    if (id.empty() && !token::registryDirectorySyncOwed(registryPath(g_opt.dataDir))) {
+        replyJson(res, Json::object()); return;
+    }
+    if (!id.empty() && !clientId.empty() && clientId != jsafe::str((*known)["grants"][id], "client")) {
         replyError(res, 400, "invalid_client", "the token belongs to another client");
         return;
     }
@@ -1357,10 +1372,12 @@ void handleRevoke(const httplib::Request& req, httplib::Response& res, const htt
     Stored saved = update(g_opt.dataDir, [&](Json& reg) {
         eraseGrant(reg, id, "revoked by the client", notes);
         return !notes.empty();
-    });
+    }, "", true, true, token::Durability::DurableEnd);
     if (saved != Stored::Ok) {
         res.set_header("Retry-After", "5");
-        replyError(res, 503, "server_error", "could not revoke, try again");
+        replyError(res, 503, "server_error", token::lastRegistrySyncFailed()
+            ? "the connection was ended but the disk did not confirm it, try again"
+            : "could not revoke, try again");
         return;
     }
     logNotes(notes);
@@ -1597,13 +1614,15 @@ size_t grantsOf(const string& dataDir, const string& name) {
 
 Stored revokeGrant(const string& dataDir, const string& id, const string& by, const token::Operator* owner) {
     Notes notes;
+    bool otherOwner = false;
     Stored saved = update(dataDir, [&](Json& reg) {
         auto it = reg["grants"].find(id);
         if (it == reg["grants"].end()) return false;
-        if (owner && (owner->id.empty() || owner->id != jsafe::str(*it, "operatorId"))) return false;
+        if (owner && (owner->id.empty() || owner->id != jsafe::str(*it, "operatorId"))) { otherOwner = true; return false; }
         eraseGrant(reg, id, "revoked by " + by, notes);
         return true;
-    });
+    }, "", true, true, token::Durability::DurableEnd);
+    if (otherOwner) return Stored::NotFound;
     if (saved != Stored::Ok) return saved;
     logNotes(notes);
     return notes.empty() ? Stored::NotFound : Stored::Ok;
@@ -1712,7 +1731,9 @@ void mount(httpauth::RouteRecorder& routes, const Options& opt) {
             return;
         case Stored::Failed:
             res.status = 500;
-            res.set_content("not revoked: the change could not be saved (the server's log says why)", "text/plain");
+            res.set_content(token::lastRegistrySyncFailed()
+                ? "the connection was ended but the disk did not confirm it, try again"
+                : "not revoked: the change could not be saved (the server's log says why)", "text/plain");
             return;
         }
         res.set_content("ok", "text/plain");
@@ -1760,6 +1781,10 @@ int cmdOauth(const string& dataDir, const vector<string>& args) {
         }
         Stored how = revokeGrant(dataDir, hits[0], "a command on the server");
         if (how != Stored::Ok) {
+            if (token::lastRegistrySyncFailed()) {
+                cerr << "the connection was ended but the disk did not confirm it, try again" << endl;
+                return 1;
+            }
             cerr << "could not revoke " << hits[0]
                  << (how == Stored::Busy ? ": " + lockPath(dataDir).string() + " is held by another process, try again"
                      : how == Stored::NotFound ? ": it is gone already"

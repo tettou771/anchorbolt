@@ -19,7 +19,9 @@
 #      view), refused command controls hidden while Live/Screenshot stay usable,
 #      no tool list or call sent to the refusing app, missing caps still allowed,
 #      approvals and every
-#      settings tab, own-name re-creation across refresh, the webhook guide, logout; a thumbnail
+#      settings tab, own-name re-creation across refresh, the webhook guide, logout
+#      (including sessions.lock held with Python flock, then released for retry), revoke
+#      failures and share list failures (shares.lock held, then released for retry); a thumbnail
 #      opened on its own. Zero CSP or Trusted Types violations, console
 #      errors or exceptions throughout
 #   Part b is skipped (exit status unaffected) when no Chrome or no Node 22+
@@ -277,7 +279,7 @@ else
     fi
     mkdir -p "$CHROME_TMPDIR" "$T/browser"
     LC_ALL=C CDP_PORT=$CDP_PORT CHROME_TMPDIR=$CHROME_TMPDIR TMPDIR=$T node "$HERE/dashboard/run.mjs" "$URL" "$APP" "$T/op-token" "$CHROME" \
-            "$T/browser" "$APP2" > "$T/browser.out" 2>&1 &
+            "$T/browser" "$APP2" "$DATA" > "$T/browser.out" 2>&1 &
     BROWSER_PID=$!; ab_track_pid "$BROWSER_PID"
     if ! ab_wait_pid "$BROWSER_PID" 300; then
         cat "$T/browser.out"

@@ -46,6 +46,8 @@ static bool existsW(const fs::path& p) {
 // The data in a new temp file next to target, under a protected DACL that
 // grants only the owner. False, and no file left, on any failure.
 static bool writeTempOwnerOnly(const fs::path& target, const string& data, fs::path& tmp) {
+    try { if (detail::tempNameForTest) detail::tempNameForTest(); }
+    catch (...) { return false; }
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;OW)", SDDL_REVISION_1,
                                                               &sd, nullptr))
@@ -99,7 +101,8 @@ bool writeDurable(const fs::path& target, const string& data) {
 #endif
 }
 
-bool writeOwnerOnly(const fs::path& target, const string& data, bool dirOwner) {
+bool writeOwnerOnly(const fs::path& target, const string& data, bool dirOwner, bool* directorySynced) {
+    if (directorySynced) *directorySynced = true;
     error_code ec;
     fs::create_directories(target.parent_path(), ec);
 #ifdef _WIN32
@@ -113,7 +116,8 @@ bool writeOwnerOnly(const fs::path& target, const string& data, bool dirOwner) {
     if (!writeAtomic(target, data, true, dirOwner)) return false;
     // Or a power loss may bring the old file back. When this fails the new file
     // is in place all the same, so it is no failed write.
-    syncPath(target.parent_path(), true);
+    bool synced = syncPath(target.parent_path(), true);
+    if (directorySynced) *directorySynced = synced;
     return true;
 #endif
 }

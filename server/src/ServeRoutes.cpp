@@ -139,12 +139,32 @@ string cookieFlags(const httplib::Request& req) {
 
 // End sessions left by a version that used plain names on HTTPS. The plain
 // name is read only for revocation, never to authenticate in this mode.
-void expirePlainCookies(const httplib::Request& req, httplib::Response& res, const fs::path& dataDir) {
+Stored endCookieSession(const string& dataDir, const string& session) {
+    Stored how = Stored::NotFound;
+    if (session.rfind("os-", 0) == 0) token::revokeSession(dataDir, session, &how);
+    return how;
+}
+
+bool sessionEnded(Stored how) { return how == Stored::Ok || how == Stored::NotFound; }
+
+void logSessionEndFailure(const string& dataDir, const char* context, Stored how) {
+    if (auto count = registryLogThrottle().record(dataDir + ":" + context))
+        logWarning("anchorbolt") << context << ": "
+            << (how == Stored::Busy ? "busy, try again" : token::lastRegistryProblem())
+            << LogThrottle::countNote(count);
+}
+
+void clearPlainCookies(const httplib::Request& req, httplib::Response& res) {
     if (!g_cookieNames.secure) return;
-    string old = httpauth::cookieValue(req, "abtoken");
-    if (old.rfind("os-", 0) == 0) token::revokeSession(dataDir.string(), old);
     for (const char* name : {"abtoken", "abshare"})
         res.set_header("Set-Cookie", string(name) + "=" + cookieFlags(req) + "; Max-Age=0");
+}
+
+void expirePlainCookies(const httplib::Request& req, httplib::Response& res, const fs::path& dataDir) {
+    if (!g_cookieNames.secure) return;
+    Stored how = endCookieSession(dataDir.string(), httpauth::cookieValue(req, "abtoken"));
+    if (!sessionEnded(how)) { logSessionEndFailure(dataDir.string(), "old session could not be ended", how); return; }
+    clearPlainCookies(req, res);
 }
 
 // State-changing endpoints that take a JSON body want it declared as such.
@@ -970,12 +990,27 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     });
 
     routes.Post("/api/logout", [dataDir](const httplib::Request& req, httplib::Response& res) {
-        // End the session on the server too, not just in the browser.
-        string cur = httpauth::cookieValue(req, g_cookieNames.session);
-        if (cur.rfind("os-", 0) == 0) token::revokeSession(dataDir.string(), cur);
+        Stored ended = endCookieSession(dataDir.string(), httpauth::cookieValue(req, g_cookieNames.session));
+        bool syncFailed = token::lastRegistrySyncFailed();
+        if (g_cookieNames.secure) {
+            Stored plain = endCookieSession(dataDir.string(), httpauth::cookieValue(req, "abtoken"));
+            if (!sessionEnded(plain) && (sessionEnded(ended) || plain == Stored::Busy ||
+                                        (syncFailed && !token::lastRegistrySyncFailed()))) {
+                ended = plain;
+                syncFailed = token::lastRegistrySyncFailed();
+            }
+        }
+        if (!sessionEnded(ended)) {
+            res.status = ended == Stored::Busy ? 503 : 500;
+            res.set_content(ended == Stored::Busy ? "busy, try again" :
+                            syncFailed
+                                ? "signed out, but the disk did not confirm it: try again"
+                                : "could not end the session, try again", "text/plain");
+            return;
+        }
         res.set_header("Set-Cookie", g_cookieNames.session + "=" + cookieFlags(req) + "; Max-Age=0");
         res.set_header("Set-Cookie", g_cookieNames.share + "=" + cookieFlags(req) + "; Max-Age=0");
-        expirePlainCookies(req, res, dataDir);
+        clearPlainCookies(req, res);
         res.set_content("ok", "text/plain");
     });
 
@@ -1472,7 +1507,15 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     });
     routes.Get("/api/admin/shares", [dataDir, requireRole](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 3)) return;
-        res.set_content(dumpSafeS(token::listShares(dataDir.string())), "application/json");
+        Stored how;
+        Json shares = token::listShares(dataDir.string(), &how);
+        if (how != Stored::Ok) {
+            res.status = how == Stored::Busy ? 503 : 500;
+            res.set_content(how == Stored::Busy ? "the share registry is busy, try again"
+                                               : "the share registry cannot be read", "text/plain");
+            return;
+        }
+        res.set_content(dumpSafeS(shares), "application/json");
     });
     routes.gate("POST", "/api/admin/share/new", [requireRole](auto& req, auto& res) {
         return !requireRole(req, res, 3);
@@ -1557,10 +1600,11 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!parseBody(req, res, body)) return;
         string id = body.value("id", "");
         Stored how;
-        if (!token::revokeAgent(dataDir.string(), id, &how)) {
+        bool revoked = token::revokeAgent(dataDir.string(), id, &how);
+        if (!revoked) {
             if (how == Stored::NotFound) { res.status = 404; res.set_content("no such agent", "text/plain"); }
             else operatorStored(res, how);
-            return;
+            if (!token::lastRegistrySyncFailed()) return;
         }
         // Revoke = decommission: drop it from the wall now (it can't report
         // again) unless it was deliberately hidden. Persist the removal.
@@ -1570,7 +1614,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             if (it != g_apps.end() && !it->second.hidden) g_apps.erase(it);
         }
         flushAppRegistry(dataDir);
-        res.set_content("ok", "text/plain");
+        if (revoked) res.set_content("ok", "text/plain");
     });
 
     // Mint a single-use pairing code for an app. Its supervisor redeems it
