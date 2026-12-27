@@ -3,10 +3,10 @@
 #include <string>
 #include <vector>
 
-// Which Host header values `serve` answers while it has no login (no
-// operator registered and no --require-auth): IP addresses, localhost, this
-// machine's own name and the host of --public-url. Serve.cpp applies it to
-// every request except the venue endpoints (/api/v/).
+// Which Host header values `serve` answers in open mode (--open and no
+// operator registered): IP addresses, localhost, this machine's own name and
+// the host of --public-url. ServeRoutes.cpp applies it to every request except
+// the venue endpoints (/api/v/).
 
 namespace hostcheck {
 

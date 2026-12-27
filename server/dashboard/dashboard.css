@@ -95,6 +95,8 @@
   #loginBox { display: flex; flex-direction: column; gap: 12px; width: 320px; }
   #loginBox h2 { margin: 0 0 4px; font-size: 18px; text-align: center;
                  letter-spacing: .04em; }
+  #loginSetup { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+  #loginSetup code { user-select: text; }
   #loginTok { background: #1e2128; border: 1px solid #2a2e36; border-radius: 6px;
               color: #d4d7dd; padding: 9px 12px; font-size: 14px; outline: none; }
   #loginTok:focus { border-color: #3d4450; }

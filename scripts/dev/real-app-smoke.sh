@@ -245,7 +245,7 @@ export DECIDER_TOKEN=$(capture "$SBIN" token operator new smoke-decider --role o
 if [ -z "$TOKEN_A" ] || [ -z "$TOKEN_B" ] || [ -z "$CALLER_TOKEN" ] || [ -z "$DECIDER_TOKEN" ]; then
     result FAIL 'setup: agent and independent operator tokens minted'; finish
 fi
-"$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 \
+"$SBIN" serve --open --data "$DATA" --port "$PORT" --bind 127.0.0.1 \
     --remote-desktop-links off --notify-within 20 >"$T/serve.log" 2>&1 &
 SERVE_PID=$!
 ready=0

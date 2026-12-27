@@ -70,6 +70,7 @@ may differ. Each binary refuses the other's commands and names the right one.
 anchorbolt start -p myApp --server https://ops.example.com
 
 # on your server — the dashboard everyone looks at
+anchorbolt-server token operator new toru --role admin --data ./anchorbolt-data
 anchorbolt-server serve
 
 # on a fresh venue machine — clone + build the app from its repository
@@ -91,9 +92,15 @@ step is copy-pasteable.
 
 ```bash
 # the 30-second taste (two terminals on one machine)
-anchorbolt-server serve                       # open http://localhost:54722/
+anchorbolt-server token operator new me --role admin --data ./anchorbolt-data
+anchorbolt-server serve --data ./anchorbolt-data  # open http://localhost:54722/
 anchorbolt start -p myApp --server http://localhost:54722
 ```
+
+The first command prints an operator token once: paste it into the page. For a
+trial on one machine without a sign-in, skip that command and run
+`anchorbolt-server serve --open --bind 127.0.0.1` (with `--open`, anyone who
+can reach the port is admin while no operator is registered).
 
 ## How it's built
 

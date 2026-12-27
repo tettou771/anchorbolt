@@ -568,7 +568,7 @@ check "c2. login with a small chunk -> 411 within 2 s" immediate POST /api/login
 # c3. Run the same probes against signed-in and operator-free servers.
 (umask 077; printf '%s' "$OP" > "$T/operator.token")
 OPEN_URL=http://127.0.0.1:$OPEN_PORT
-"$SBIN" serve --data "$T/c3-data" --port "$OPEN_PORT" --bind 127.0.0.1 --threads 2 > "$T/c3-serve.log" 2>&1 &
+"$SBIN" serve --open --data "$T/c3-data" --port "$OPEN_PORT" --bind 127.0.0.1 --threads 2 > "$T/c3-serve.log" 2>&1 &
 OPEN_PID=$!; ab_track_pid "$OPEN_PID"
 if ! ab_wait_until 30 ready "$OPEN_PID" "$OPEN_URL"; then result FAIL "c3. open serve did not start within 30 s"; finish; fi
 listen_backlog "$OPEN_PORT" 128
@@ -1018,7 +1018,7 @@ fi
 
 # i. A third server models a small kernel send queue on Linux and macOS.
 SLOW_URL=http://127.0.0.1:$SLOW_PORT
-ANCHORBOLT_TEST_SNDBUF=4096 "$SBIN" serve --data "$T/slow-data" --port "$SLOW_PORT" \
+ANCHORBOLT_TEST_SNDBUF=4096 "$SBIN" serve --open --data "$T/slow-data" --port "$SLOW_PORT" \
     --bind 127.0.0.1 --threads 2 > "$T/slow-serve.log" 2>&1 &
 SLOW_PID=$!; ab_track_pid "$SLOW_PID"
 if ! ab_wait_until 30 ready "$SLOW_PID" "$SLOW_URL"; then
@@ -1115,7 +1115,7 @@ else
     result FAIL "j. serve did not restart within 30 s"
 fi
 OPEN_URL=http://127.0.0.1:$OPEN_PORT
-"$SBIN" serve --data "$T/open-data" --port "$OPEN_PORT" --bind 127.0.0.1 --threads 2 \
+"$SBIN" serve --open --data "$T/open-data" --port "$OPEN_PORT" --bind 127.0.0.1 --threads 2 \
     > "$T/open-serve.log" 2>&1 &
 OPEN_PID=$!; ab_track_pid "$OPEN_PID"
 if ab_wait_until 30 ready "$OPEN_PID" "$OPEN_URL"; then

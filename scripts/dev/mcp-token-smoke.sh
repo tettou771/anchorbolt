@@ -166,7 +166,7 @@ chmod +x "$T/app/smokeapp"
 export APP_PIDFILE=$T/app.pid APP_REQS=$T/reqs.jsonl APP_ENV=$T/env.jsonl
 
 start_serve() {
-    "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
+    "$SBIN" serve --open --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     local deadline=$((SECONDS + 30))
     while [ "$SECONDS" -lt "$deadline" ]; do

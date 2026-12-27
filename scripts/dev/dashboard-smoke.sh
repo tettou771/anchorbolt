@@ -52,7 +52,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 VER=$("$SBIN" --version | awk '{print $2}')
 
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
-pick_port PORT CDP_PORT
+pick_port PORT CDP_PORT BOOT_PORT
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-dash.XXXXXX") || exit 2
 T=$(cd "$T" && pwd -P) || exit 2
@@ -278,8 +278,16 @@ else
         CHROME_TMP_MADE=$CHROME_TMPDIR
     fi
     mkdir -p "$CHROME_TMPDIR" "$T/browser"
+    BOOT_DATA="$T/bootstrap data"
+    BOOT_URL=http://127.0.0.1:$BOOT_PORT
+    "$SBIN" serve --data "$BOOT_DATA" --port "$BOOT_PORT" --bind 127.0.0.1 > "$T/bootstrap-serve.log" 2>&1 &
+    BOOT_PID=$!; ab_track_pid "$BOOT_PID"
+    if ! ab_wait_http "$BOOT_URL/api/login/options" 30 || ! kill -0 "$BOOT_PID" 2>/dev/null; then
+        result FAIL "operator-free server did not start"
+        exit 1
+    fi
     LC_ALL=C CDP_PORT=$CDP_PORT CHROME_TMPDIR=$CHROME_TMPDIR TMPDIR=$T node "$HERE/dashboard/run.mjs" "$URL" "$APP" "$T/op-token" "$CHROME" \
-            "$T/browser" "$APP2" "$DATA" > "$T/browser.out" 2>&1 &
+            "$T/browser" "$APP2" "$DATA" "$BOOT_URL" "$BOOT_DATA" "$SBIN" > "$T/browser.out" 2>&1 &
     BROWSER_PID=$!; ab_track_pid "$BROWSER_PID"
     if ! ab_wait_pid "$BROWSER_PID" 300; then
         cat "$T/browser.out"

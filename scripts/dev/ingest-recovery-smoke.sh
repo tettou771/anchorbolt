@@ -117,7 +117,8 @@ start_serve() {  # [binary]
     set --
     # The unpaced alert stream tests recovery; older servers have no message cap.
     [ "$binary" = "$SBIN" ] && set -- --messages-per-min 0
-    "$binary" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
+    ab_serve_open_args "$binary" || { echo "cannot read serve help" >&2; exit 1; }
+    "$binary" serve ${AB_SERVE_OPEN[@]+"${AB_SERVE_OPEN[@]}"} --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     local deadline=$((SECONDS + 30))
     while [ "$SECONDS" -lt "$deadline" ]; do

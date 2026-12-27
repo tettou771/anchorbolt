@@ -160,7 +160,7 @@ autostart_on() {
 autostart_off() { rm -f "$XDG_CONFIG_HOME"/autostart/anchorbolt-*.desktop; }
 
 start_serve() {  # extra args
-    "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
+    "$SBIN" serve --open --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     local deadline=$((SECONDS + 60))
     while [ "$SECONDS" -lt "$deadline" ]; do

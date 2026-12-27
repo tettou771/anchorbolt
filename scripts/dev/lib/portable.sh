@@ -516,3 +516,13 @@ ab_track_browser() {  # run.mjs records /proc start ticks on Linux, ps on macOS.
         printf '%s %s\n' "$pid" "$registered_stamp" >> "$AB_CHILDREN"
     return 0
 }
+
+# An older server may not have --open. Call before launches that need anonymous access.
+ab_serve_open_args() {  # BINARY; fills AB_SERVE_OPEN, possibly empty on older versions.
+    AB_SERVE_OPEN=()
+    local help
+    help=$("$1" serve --help) || return 1
+    if printf '%s\n' "$help" | grep -Eq '^[[:space:]]*--open[[:space:]]'; then
+        AB_SERVE_OPEN=(--open)
+    fi
+}

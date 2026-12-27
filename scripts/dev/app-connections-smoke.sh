@@ -436,7 +436,7 @@ field() { curl -s --max-time 2 "$URL/api/apps" | jq -r ".[] | select(.id == \"sm
 log "temp dir $T, serve port $PORT, app MCP port $MCP_PORT, binary $BIN"
 TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] || { echo "token minting failed" >&2; exit 1; }
-"$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
+"$SBIN" serve --open --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
 SERVE_PID=$!; ab_track_pid "$SERVE_PID"
 READY=
 DEADLINE=$((SECONDS + 30))

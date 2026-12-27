@@ -100,7 +100,7 @@ for i in $(seq 0 $((SLOTS - 1))); do
     echo "$id $tok" >> "$T/slots.txt"
 done
 
-"$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
+"$SBIN" serve --open --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
 SERVE_PID=$!; ab_track_pid "$SERVE_PID"
 ready=0
 deadline=$((SECONDS + 30))

@@ -465,7 +465,8 @@ fi
 
 start_serve() {  # $1 = binary, rest = extra args
     local b=$1; shift
-    ANCHORBOLT_REBOOT_WAIT_SEC=${ANCHORBOLT_REBOOT_WAIT_SEC:-120} "$b" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
+    ab_serve_open_args "$b" || { echo "cannot read serve help" >&2; exit 1; }
+    ANCHORBOLT_REBOOT_WAIT_SEC=${ANCHORBOLT_REBOOT_WAIT_SEC:-120} "$b" serve ${AB_SERVE_OPEN[@]+"${AB_SERVE_OPEN[@]}"} --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     local deadline=$((SECONDS + 30))
     while [ "$SECONDS" -lt "$deadline" ]; do

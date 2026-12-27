@@ -5,14 +5,14 @@
 // causes no CSP or Trusted Types violation and no script error.
 // The app sends CPU % with no caps; the optional second app (no CPU fields)
 // refuses commands but keeps images. Its detail view must send no tool commands.
-//   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir> <refusing app id without CPU> <data dir>
+//   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir> <refusing app id without CPU> <data dir> <operator-free url> <operator-free data dir> <server binary>
 // Env: CHROME_TMPDIR (a short dir; Chrome's sockets live there), CDP_PORT
 // (Chrome's debugging port, supplied by dashboard-smoke.sh via lib/ports.sh).
 // SMOKE_PORT_MIN / SMOKE_PORT_MAX set the automatic range in that script.
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 
-const [URL, APP, TOKFILE, CHROME, WORK, APP2, DATA] = process.argv.slice(2);
+const [URL, APP, TOKFILE, CHROME, WORK, APP2, DATA, BOOT_URL, BOOT_DATA, SBIN] = process.argv.slice(2);
 const TOKEN = fs.readFileSync(TOKFILE, 'utf8').trim();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -200,6 +200,10 @@ with open(sys.argv[1], 'a') as lock:
   await go(URL + '/');
   check('dashboard loads (script ran, login shown)',
         await until(`typeof refresh === 'function' && !document.getElementById('login').hidden`));
+  check('existing operator: no setup line', await ev(`(async () => {
+    const options = await (await fetch('/api/login/options')).json();
+    return !('operators' in options) && document.getElementById('loginSetup').hidden;
+  })()`));
   check('stylesheet applied', await ev(`getComputedStyle(document.body).backgroundColor === 'rgb(22, 24, 29)'`));
   // The listener sees a violation: an HTML string into innerHTML is refused
   // (Trusted Types), and reported once.
@@ -482,6 +486,32 @@ with open(sys.argv[1], 'a') as lock:
     body: JSON.stringify({token: ${JSON.stringify(newToken)}})}).then(r => r.status)`);
   await go(URL + '/api/thumb/' + APP);
   check('a thumbnail opened on its own shows', await until(`document.images.length === 1 && document.images[0].naturalWidth > 0`));
+
+  // The same sign-in page accepts an operator created beside the running server.
+  await go(BOOT_URL + '/');
+  check('no operator: setup line above the field', await until(`(() => {
+    const setup = document.getElementById('loginSetup');
+    const field = document.getElementById('loginTok');
+    return !document.getElementById('login').hidden && !setup.hidden &&
+      setup.textContent.includes('No operator exists yet. On the server, run:') &&
+      setup.querySelector('code').textContent === 'anchorbolt-server token operator new <your name> --role admin' &&
+      !!(setup.compareDocumentPosition(field) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+      getComputedStyle(setup.querySelector('code')).userSelect === 'text';
+  })()`));
+  await ev('window.bootstrapPage = true');
+  const created = execFileSync(SBIN, ['token', 'operator', 'new', 'first', '--role', 'admin'],
+    { cwd: WORK, encoding: 'utf8', timeout: 10000 });
+  const bootstrapToken = created.match(/op-[0-9a-f]+/)?.[0];
+  check('command finds the running server data dir for the same OS user',
+        !!bootstrapToken && fs.existsSync(BOOT_DATA + '/config/operators.json'));
+  check('operator creation needed no page reload', await ev('window.bootstrapPage === true'));
+  await ev(`document.getElementById('loginTok').value = ${JSON.stringify(bootstrapToken || '')}`);
+  await click('#loginBtn');
+  check('same page signs in after operator creation', await until(`document.getElementById('login').hidden &&
+    !document.getElementById('gearBtn').hidden`));
+  await click('#logoutBtn');
+  check('setup line absent after an operator exists', await until(`!document.getElementById('login').hidden &&
+    document.getElementById('loginSetup').hidden`));
 
   console.log(problems.length ? `problems (${problems.length}):` : 'no CSP / Trusted Types violation, console error or exception');
   for (const p of problems) console.log('  ' + p);

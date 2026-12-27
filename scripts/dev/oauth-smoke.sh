@@ -598,7 +598,7 @@ for u in http://ops.example.com https://ops.example.com/path ops.example.com 'ht
     ab_wait_or_fail "$P" 180; wait "$P" 2>/dev/null
     check "h3 --public-url $u is refused" grep -q -- --public-url "$T/refused"
 done
-serve "$T/open" --
+serve "$T/open" -- --open
 for p in /.well-known/oauth-protected-resource /.well-known/oauth-authorization-server /oauth/authorize; do
     req "$URL$p"
     check "h4 open mode: $p 404" is "$CODE" 404
@@ -853,7 +853,7 @@ check "i13 --auto-approve: the log says what, and by whom" eval 'in_log "restart
     in_log "call do_it on alpha without approval (by $NAME)"'
 check "i13b ...not the arguments" eval '! in_log SECRET-ARG'
 stop_serve
-serve "$T/open" --
+serve "$T/open" -- --open
 req "$URL/api/ai-clients"
 check "i10c not offered: why (open mode)" is "$(j '[.offered, .reason] | tojson')" '[false,"open"]'
 stop_serve

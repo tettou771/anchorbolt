@@ -12,8 +12,11 @@ function showLogin() {
   document.getElementById('loginTok').focus();
   const sso = document.getElementById('loginOidc');
   sso.href = '/auth/oidc/login?return=' + encodeURIComponent(location.pathname + location.search);
+  const setup = document.getElementById('loginSetup');
+  setup.hidden = true;
   fetch('/api/login/options').then(r => r.ok ? r.json() : null).then(options => {
     sso.hidden = options?.oidc !== true;
+    setup.hidden = options?.operators !== false;
   }).catch(() => { sso.hidden = true; });
 }
 

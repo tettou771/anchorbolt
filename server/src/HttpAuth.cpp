@@ -24,6 +24,11 @@ namespace httpauth {
 
 namespace {
 
+struct OpenAllowed {
+    explicit OpenAllowed(bool on = true) { token::setOpenAllowed(on); }
+    ~OpenAllowed() { token::setOpenAllowed(false); }
+};
+
 // Bound cookie parsing work; exceeding either limit discards ALL cookies.
 constexpr size_t kMaxCookieBytes = 64 * 1024;
 constexpr size_t kMaxCookiePieces = 300;
@@ -561,6 +566,180 @@ int cmdSelftest(const vector<string>& args) {
         if (!ok) ++fails;
         (ok ? cout : cerr) << (ok ? "PASS " : "FAIL ") << what << endl;
     };
+    // The argument matrix uses the mounted gates without opening a listener.
+    try {
+        struct TempDir {
+            fs::path path;
+            ~TempDir() { if (!path.empty()) { error_code ec; fs::remove_all(path, ec); } }
+        } temp;
+        auto stamp = chrono::steady_clock::now().time_since_epoch().count();
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            auto path = fs::temp_directory_path() / ("auth-default-" + to_string(stamp) + '-' + to_string(attempt));
+            if (fs::create_directory(path)) { temp.path = path; break; }
+        }
+        if (temp.path.empty()) throw runtime_error("cannot create auth matrix directory");
+        struct MatrixServer : httplib::Server {
+            string loginOptions() {
+                string request = "GET /api/login/options HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+                httplib::detail::BufferStream stream;
+                stream.write(request.data(), request.size());
+                bool closed = false;
+                if (!process_request(stream, "127.0.0.1", 12345, "127.0.0.1", 80, true, closed, {}))
+                    throw runtime_error("login options request");
+                return stream.get_buffer().substr(request.size());
+            }
+        };
+        const vector<vector<string>> flags = {{}, {"--open"}, {"--require-auth"},
+                                             {"--open", "--require-auth"}, {"--require-auth", "--open"}};
+        for (int operators : {0, 1}) for (size_t f = 0; f < flags.size(); ++f) {
+            fs::path dir = temp.path / (to_string(operators) + '-' + to_string(f));
+            string label = "operators=" + to_string(operators) + (flags[f].empty() ? " no flag" : "");
+            for (const auto& flag : flags[f]) label += " " + flag;
+            string before;
+            if (operators) {
+                fs::create_directories(dir / "config");
+                fs::create_directory(dir / "state");
+                if (token::mintOperator(dir.string(), "admin", "admin", {}).empty())
+                    throw runtime_error("cannot mint matrix operator");
+                ifstream in(dir / "config/operators.json");
+                before.assign(istreambuf_iterator<char>(in), istreambuf_iterator<char>());
+            }
+            serveimpl::ServeOptions opt;
+            auto args = flags[f];
+            args.insert(args.end(), {"--data", dir.string()});
+            ostringstream error;
+            struct Capture {
+                streambuf* previous;
+                explicit Capture(ostringstream& out) : previous(cerr.rdbuf(out.rdbuf())) {}
+                ~Capture() { cerr.rdbuf(previous); }
+            };
+            bool parsed;
+            {
+                Capture capture(error);
+                parsed = serveimpl::parseArgs(args, opt);
+            }
+            check(label + " parse", parsed == (f < 3));
+            if (operators) {
+                ifstream in(dir / "config/operators.json");
+                string after{istreambuf_iterator<char>(in), istreambuf_iterator<char>()};
+                check(label + " parsing preserves registry", after == before);
+            } else check(label + " parsing writes no data", !fs::exists(dir));
+            check(label + " diagnostic", error.str() == (f < 3 ? "" :
+                  "anchorbolt-server serve: --open and --require-auth contradict each other\n"));
+            if (!parsed) continue;  // contradictory options never reach the gate
+            OpenAllowed open(opt.open);
+            fs::create_directories(dir / "config");
+            fs::create_directory(dir / "state");
+            string agent = token::mintAgent(dir.string(), "matrix");
+            if (agent.empty()) throw runtime_error("cannot mint matrix agent");
+            MatrixServer svr;
+            RouteRecorder routes(svr);
+            serveimpl::mountRoutes(svr, routes, opt, dir);
+            auto answers = [&](const string& state, int status, bool setup) {
+                for (const auto& route : vector<pair<string, string>>{
+                        {"GET", "/api/apps"}, {"GET", "/api/admin/operators"},
+                        {"POST", "/api/admin/operator/new"}, {"POST", "/api/admin/share/new"}, {"POST", "/mcp"}}) {
+                    httplib::Request req;
+                    req.method = route.first;
+                    req.path = route.second;
+                    httplib::Response res;
+                    res.status = 200;
+                    bool refused = routes.gates().at(route)(req, res);
+                    check(label + " " + state + " " + route.second,
+                          refused == (status != 200) && res.status == status);
+                }
+                string options = svr.loginOptions();
+                auto end = options.find("\r\n\r\n");
+                auto json = jsafe::parse(end == string::npos ? "" : options.substr(end + 4));
+                check(label + " " + state + " public login options", options.rfind("HTTP/1.1 200 ", 0) == 0 &&
+                      !routes.gates().count({"GET", "/api/login/options"}) &&
+                      json.is_object() && json.contains("operators") == setup &&
+                      (!setup || json["operators"] == false));
+                httplib::Request req;
+                req.method = "POST";
+                req.path = "/api/v/matrix/control";
+                regex pattern(R"(/api/v/([^/]+)/control)");
+                regex_match(req.path, req.matches, pattern);
+                req.set_header("Authorization", "Bearer " + agent);
+                req.set_header("Content-Type", "application/json");
+                httplib::Response res;
+                check(label + " " + state + " venue token admitted",
+                      !routes.gates().at({"POST", R"(/api/v/([^/]+)/control)"})(req, res));
+            };
+            answers("initial", opt.open && !operators ? 200 : 401, !opt.open && !operators);
+            if (operators) {
+                fs::rename(dir / "config/operators.json", dir / "saved-operators");
+                answers("seen then missing", 500, false);
+                fs::rename(dir / "saved-operators", dir / "config/operators.json");
+                check(label + " revoke last", token::revokeOperator(dir.string(), "admin") == Stored::Ok);
+                answers("last revoked", opt.open ? 200 : 401, !opt.open);
+            }
+            if (!operators && f < 2) {
+                for (const string entry : {"null", "[]", "\"invalid\"", "42", "true", "{}",
+                        R"({"role":null,"created":42,"scope":"app:one","hash":[],"id":false,"oidc":[]})",
+                        R"({"role":[],"created":false,"scope":{},"hash":42,"id":{},"oidc":{"iss":42,"sub":[]}})",
+                        R"({"role":42,"created":{},"scope":false,"hash":null,"id":[],"oidc":{"iss":[],"sub":false}})"}) {
+                    { ofstream out(dir / "config/operators.json"); out << "{\"alice\":" << entry << "}"; }
+                    vector<token::OperatorIdChange> changed;
+                    check(label + " malformed entry startup repair " + entry,
+                          token::repairOperatorIds(dir.string(), changed) == Stored::Ok && changed.empty());
+                    bool unreadable = false;
+                    tc::Json listed = token::listOperators(dir.string(), &unreadable);
+                    tc::Json expected = tc::Json::array({{{"name", "alice"}, {"role", "viewer"},
+                                                  {"created", ""}, {"scope", tc::Json::array()}}});
+                    check(label + " malformed entry list " + entry, !unreadable && listed == expected);
+                    check(label + " malformed entry startup " + entry,
+                          serveimpl::signInStartupText(dir, opt.open, !listed.empty(), unreadable) ==
+                          (opt.open ? "--open has no effect: operators are registered, so a sign-in is required" : ""));
+                    check(label + " malformed entry requires sign-in " + entry, token::signInRequired(dir.string()));
+                    answers("malformed entry " + entry, 401, false);
+                    check(label + " malformed entry refuses credential " + entry,
+                          !token::verifyOperator(dir.string(), "op-invalid", &unreadable) && !unreadable);
+                    check(label + " malformed entry refuses session " + entry,
+                          token::sessionForCredential(dir.string(), "op-invalid").empty());
+                    string bob = token::mintOperator(dir.string(), "bob", "admin", {});
+                    check(label + " valid credential beside malformed entry " + entry,
+                          !bob.empty() && token::verifyOperator(dir.string(), bob).has_value() &&
+                          !token::sessionForCredential(dir.string(), bob).empty());
+                }
+            }
+            { ofstream out(dir / "config/operators.json"); out << "{unreadable"; }
+            answers("unreadable", 500, false);
+        }
+        fs::path root = fs::absolute(".").root_path();
+        for (const string name : {"anchorbolt-data", "anchorbolt data"}) {
+            fs::path dir = root / name;
+            string path = dir.string();
+            string command = "\nanchorbolt-server token operator new <name> --role admin --data " +
+                             (name == "anchorbolt data" ? "\"" + path + "\"" : path) + "\n";
+            string text = serveimpl::signInStartupText(dir, false, false, false);
+            check("closed startup command " + name, text.find(command) != string::npos &&
+                  text.find("no operators yet: the dashboard and its API answer nobody until one is created. Create the first one with:") == 0 &&
+                  text.find("--open runs without a sign-in") != string::npos &&
+                  text.find("venues are unaffected") != string::npos && text.find("No restart is needed") != string::npos);
+            check("startup command strips trailing separator " + name,
+                  serveimpl::signInStartupText(dir / "", false, false, false) == text);
+        }
+        check("startup command preserves root separator",
+              serveimpl::signInStartupText(root, false, false, false).find("--data " + root.string() + "\n") != string::npos);
+        string relative = serveimpl::signInStartupText("anchorbolt data", false, false, false);
+        check("startup command makes relative data path absolute",
+              relative.find(fs::absolute("anchorbolt data").string()) != string::npos);
+#ifndef _WIN32
+        check("startup command quotes shell metacharacters",
+              serveimpl::signInStartupText(root / "anchorbolt-$data;test", false, false, false).find(
+                  "--data \"/anchorbolt-\\$data;test\"\n") != string::npos);
+#endif
+        check("open startup warning", serveimpl::signInStartupText(temp.path, true, false, false) ==
+              "--open: no sign-in, anyone who can reach this port is admin (see --bind)");
+        check("open with operators startup warning", serveimpl::signInStartupText(temp.path, true, true, false) ==
+              "--open has no effect: operators are registered, so a sign-in is required");
+        check("closed with operators startup quiet", serveimpl::signInStartupText(temp.path, false, true, false).empty());
+        check("unreadable startup error", serveimpl::signInStartupText(temp.path, true, false, true) ==
+              "the operator registry cannot be read: dashboard access is refused");
+    } catch (const exception& e) {
+        check(string("sign-in default matrix: ") + e.what(), false);
+    }
     struct CookieCase {
         const char* what;
         vector<string> lines;
@@ -962,6 +1141,7 @@ int cmdSelftest(const vector<string>& args) {
     // Exercise the mounted routes on loopback in both registry modes, with
     // viewer, admin, share and agent credentials against the real gates.
     for (bool openMode : {false, true}) {
+        OpenAllowed open(openMode);
         try {
             struct TempDir {
                 fs::path path;
@@ -1260,6 +1440,7 @@ int cmdSelftest(const vector<string>& args) {
 
     // Startup repair uses the real registry shapes and both registry writers.
     try {
+        OpenAllowed open;
         namespace fs = std::filesystem;
         using tc::Json;
         struct TempDir {
@@ -1343,7 +1524,7 @@ int cmdSelftest(const vector<string>& args) {
         RouteRecorder routes(svr);
         serveimpl::mountRoutes(svr, routes, serveimpl::ServeOptions{}, temp.path);
         string session = token::mintSession(temp.path.string(), "alice");
-        check("session before registry removal", !session.empty() && token::operatorsEnabled(temp.path.string()));
+        check("session before registry removal", !session.empty() && token::signInRequired(temp.path.string()));
         for (bool directory : {false, true}) {
             fs::path path = directory ? temp.path / "config" : operatorsPath;
             fs::path saved = temp.path / "registry-away";

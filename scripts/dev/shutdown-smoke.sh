@@ -134,7 +134,7 @@ trap 'exit 129' HUP
 
 # --- the server, the proxy, the app -----------------------------------------
 
-"$SBIN" serve --data "$DATA" --port "$SPORT" --bind 127.0.0.1 > "$T/serve.log" 2>&1 &
+"$SBIN" serve --open --data "$DATA" --port "$SPORT" --bind 127.0.0.1 > "$T/serve.log" 2>&1 &
 SERVE_PID=$!; ab_track_pid "$SERVE_PID"; own "$SERVE_PID"
 wait_running() {  # seconds, pid, condition command...
     local deadline=$((SECONDS + $1)) pid=$2; shift 2

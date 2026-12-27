@@ -81,7 +81,7 @@ start_serve() {  # name, port, extra serve options
     # Initialize the registry before serve; the helper provisions test apps.
     "$SBIN" token agent new seed --data "$T/$name/data" > "$T/$name/seed.token" 2> "$T/$name/token.err" || return 1
     [ "$name" != roster ] || roster_limit=4
-    ANCHORBOLT_TEST_ROSTER_LIMIT_SEC=$roster_limit "$SBIN" serve --data "$T/$name/data" \
+    ANCHORBOLT_TEST_ROSTER_LIMIT_SEC=$roster_limit "$SBIN" serve --open --data "$T/$name/data" \
         --bind 127.0.0.1 --port "$port" "$@" > "$T/$name/serve.log" 2>&1 &
     pid=$!; ab_track_pid "$pid" || return 1
     printf '%s\t%s\t%s\n' "$name" "$port" "$pid" >> "$T/servers.tsv"

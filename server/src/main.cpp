@@ -51,6 +51,10 @@ static void printHelp(bool verbose) {
             "COMMON SERVE OPTIONS\n"
             "  --data <dir>       storage directory (default ./anchorbolt-data)\n"
             "  --port <n>         HTTP port (default 54722)\n"
+            "  --open             no sign-in: anyone who can reach this port is admin, while\n"
+            "                     no operator is registered. For a trusted network or a trial\n"
+            "                     on one machine. Default: a sign-in is always required\n"
+            "  --require-auth     accepted for older service files; a sign-in is the default\n"
             "\n"
             "The venue side (start, deploy, autostart, " << kKioskCommand << ") is the separate binary anchorbolt.\n"
             "\n"
@@ -123,14 +127,10 @@ static void printHelp(bool verbose) {
         "                     https://ops.example.com. Used in the sign-in of AI clients\n"
         "                     (OAuth). Default: taken from each request (Host and\n"
         "                     X-Forwarded-Proto); set it when the proxy changes those.\n"
-        "  --require-auth     never run with an open dashboard: with no operators\n"
-        "                     registered every call that needs a role is refused until\n"
-        "                     one is created ('anchorbolt-server token operator new\n"
-        "                     <name> --role admin'). Without this flag a data dir\n"
-        "                     that has no operators.json is open (the bootstrap\n"
-        "                     state). An\n"
-        "                     operators.json that exists but cannot be read always\n"
-        "                     denies access.\n"
+        "  --open             no sign-in: anyone who can reach this port is admin, while\n"
+        "                     no operator is registered. For a trusted network or a trial\n"
+        "                     on one machine. Default: a sign-in is always required\n"
+        "  --require-auth     accepted for older service files; a sign-in is the default\n"
         "  --proto-min <0.n>  Refuse venues older than this protocol.\n"
         "                     Must be within this build's protocol range.\n"
         "  --threads <n>      HTTP worker threads kept running (default 8, any machine).\n"
@@ -246,7 +246,7 @@ int main(int argc, char* argv[]) {
         // Not in the help: the E2E core's known-answer and negative tests
         // (scripts/dev/e2e-smoke.sh).
         if (cmd == "e2e-selftest") return e2e::cmdSelftest(rest);
-        // Not in the help: which Host values serve answers without a login.
+        // Not in the help: which Host values serve answers in open mode.
         if (cmd == "host-selftest") return hostcheck::cmdSelftest(rest);
         // Not in the help either: the scheduled hours rules (ScheduledHours.h).
         if (cmd == "hours-selftest") return hours::cmdSelftest(rest);

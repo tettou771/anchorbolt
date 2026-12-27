@@ -215,7 +215,7 @@ string baseOf(const httplib::Request& req) {
 
 // Offered = the address is fit for it and the server asks for a login at all.
 string offeredBase(const httplib::Request& req) {
-    if (g_opt.dataDir.empty() || !token::operatorsEnabled(g_opt.dataDir)) return "";
+    if (g_opt.dataDir.empty() || !token::signInRequired(g_opt.dataDir)) return "";
     return baseOf(req);
 }
 
@@ -1419,7 +1419,7 @@ bool clientsRefused(const httplib::Request& req, httplib::Response& res,
                     optional<token::Operator>* who) {
     noStore(res);
     if (who) who->reset();
-    if (!token::operatorsEnabled(g_opt.dataDir)) return false;  // open mode: no login, no OAuth
+    if (!token::signInRequired(g_opt.dataDir)) return false;  // open mode: no login, no OAuth
     auto op = sessionOf(req, res);
     if (res.status == 500) return true;
     if (!op) { res.status = 401; res.set_content("unauthorized", "text/plain"); return true; }

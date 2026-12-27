@@ -969,17 +969,15 @@ Json listAgents(const string& dataDir, bool* unreadable) {
 // --- operator tokens ---
 
 namespace {
-atomic<bool> g_requireAuth{false};
+atomic<bool> g_openAllowed{false};
 }
 
-void setRequireAuth(bool on) { g_requireAuth = on; }
+void setOpenAllowed(bool on) { g_openAllowed = on; }
 
-// True means "the dashboard needs a login". Open mode (false) is only the
-// bootstrap state of a data dir with no operators.json (or an empty one), and
-// never when --require-auth is on. A registry that exists but cannot be read
-// counts as enabled, as does one that disappears after operators were seen.
-bool operatorsEnabled(const string& dataDir) {
-    if (g_requireAuth) return true;
+// Open mode requires explicit opt-in and an empty or never-present registry.
+// An unreadable registry or one missing after operators were seen stays closed.
+bool signInRequired(const string& dataDir) {
+    if (!g_openAllowed) return true;
     Json t;
     Reg st = loadOperators(dataDir, t);
 #ifdef _WIN32
@@ -1012,7 +1010,7 @@ optional<Operator> verifyOperator(const string& dataDir, const string& tok, bool
     string hash = sha::sha256Hex(tok);
     // Direct operator token.
     for (auto& [name, entry] : ops.items()) {
-        if (entry.is_object() && entry.value("hash", "") == hash) {
+        if (jsafe::str(entry, "hash") == hash) {
             return operatorFrom(name, entry);
         }
     }
@@ -1414,7 +1412,7 @@ string mintOperator(const string& dataDir, const string& name,
     bool failed = false;
     Stored r = changeOperators(dataDir, [&](Json& ops) {
         Json sessions;
-        bool open = ops.empty() && !g_requireAuth;
+        bool open = ops.empty() && g_openAllowed;
         if (denied && !open) {
             if (loadForChange(sessionsPath(dataDir), sessions) == Reg::Bad) { failed = true; return false; }
             bool admin = false;
@@ -1515,8 +1513,8 @@ Json listOperators(const string& dataDir, bool* unreadable) {
     Json out = Json::array();
     for (auto& [name, e] : ops.items()) {
         out.push_back({{"name", name},
-                       {"role", e.value("role", "viewer")},
-                       {"created", e.value("created", "")},
+                       {"role", jsafe::str(e, "role", "viewer")},
+                       {"created", jsafe::str(e, "created")},
                        {"scope", scopeVec(e)}});
         if (e.contains("oidc") && e["oidc"].is_object() &&
             !jsafe::str(e["oidc"], "iss").empty() && !jsafe::str(e["oidc"], "sub").empty())
@@ -2029,8 +2027,8 @@ int cmdToken(const vector<string>& args) {
         }
         if (agents.empty() && ops.empty()) {
             cout << "no tokens registered (venues cannot connect without one; the\n"
-                    "dashboard opens without authentication unless serve runs with\n"
-                    "--require-auth)" << endl;
+                    "dashboard answers nobody until an operator is created, unless serve\n"
+                    "runs with --open)" << endl;
             return 0;
         }
         if (!agents.empty()) {
@@ -2061,7 +2059,7 @@ int cmdToken(const vector<string>& args) {
                 cout << endl;
             }
         } else {
-            cout << "operators: none (the dashboard opens without authentication unless serve runs with --require-auth)" << endl;
+            cout << "operators: none (serve lets nobody into the dashboard until one is created, unless it runs with --open)" << endl;
         }
         if (!clients.empty())
             cout << "AI clients (OAuth): " << clients.size()
@@ -2188,8 +2186,8 @@ int cmdToken(const vector<string>& args) {
             }
             cout << "):\n\n  " << tok << "\n\n"
                  << "shown once - only its hash is stored. Paste it into the dashboard\n"
-                 << "login. NOTE: with at least one operator registered, the dashboard\n"
-                 << "now REQUIRES login (viewing open mode is off)." << endl;
+                 << "sign-in box. No server restart is needed. With an operator registered,\n"
+                 << "a sign-in is required even when serve runs with --open." << endl;
             if (clients > 0)
                 cout << "\nThis also disconnected " << clients << " AI client" << (clients == 1 ? "" : "s")
                      << " that '" << id << "' had connected\nover OAuth. (To replace only the token, use: "
@@ -2207,7 +2205,7 @@ int cmdToken(const vector<string>& args) {
             bool unreadable = false;
             Json remaining = token::listOperators(dataDir, &unreadable);
             if (unreadable) { cerr << "the operator registry cannot be read" << endl; return 1; }
-            if (remaining.empty()) cout << "no operators left: the dashboard opens without authentication unless serve runs with --require-auth" << endl;
+            if (remaining.empty()) cout << "no operators left: serve lets nobody into the dashboard until one is created, unless it runs with --open" << endl;
             return 0;
         }
         return usage();

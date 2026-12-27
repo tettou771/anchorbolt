@@ -49,9 +49,11 @@ anchorbolt start -p myApp
 到達できるマシン（同じマシン、自宅サーバー、VPS）で `anchorbolt-server serve` を動かします。フリートサーバーは別のバイナリ `anchorbolt-server` で、リポジトリの `server/` プロジェクトからビルドします（`cd server && trusscli update && trusscli build` で `server/bin/` にできます）。ステップ 11 の venue 用インストーラーがビルドするのは `venue/` プロジェクト（`anchorbolt`）だけです：
 
 ```bash
+anchorbolt-server token operator new toru --role admin --data ./anchorbolt-data
 anchorbolt-server serve --data ./anchorbolt-data
-# → fleet server on http://localhost:54722
 ```
+
+最初のコマンドで `op-...` トークンが一度だけ表示されます。<http://localhost:54722/> を開き、サインイン欄に貼り付けてください。
 
 fleet への参加にはトークンが要ります——open mode は無いので、URL を知っているだけでは誰も入れません。このアプリ用に1つ発行します（id はここ＝サーバー側で決まります。アプリが自分で名乗ることはありません）：
 
@@ -88,17 +90,11 @@ id はトークンから決まります——`--id` はありません。ター�
 
 ---
 
-## 3. 公開する前にダッシュボードに鍵をかける
+## 3. サインインと公開範囲
 
-venue 側はすでにロックされています：fleet にはトークンが要る（ステップ2）ので、トークン無しに偽のデータを POST したり接続したりはできません。もう一方の扉が**ダッシュボード**です——オペレーターが1人も登録されていないと開放状態で、AI エンドポイントも同様、つまり URL を知っている人なら誰でも全アプリを閲覧・再起動できてしまいます（開放状態の間、serve が答えるのは IP アドレス、`localhost`、またはそのマシン自身の名前で開いたときだけです。`--public-url <url>` で名前を1つ足せます）。インターネットに公開する前に、まず自分用の admin を作成しましょう：
+ダッシュボードとその API、`/mcp` は、標準でサインインが必要です。ステップ2で作った admin のトークンでログインできます。まだオペレーターがいなければ、保護されたルートは作成されるまで 401 を返します。作成コマンドはログイン画面とサーバーログに表示されます。作成後にサーバーを再起動したり、ログイン前にページを読み込み直したりする必要はありません。venue のトークンは別なので、記録の送信やコマンドのポーリングはその間も続きます。
 
-```bash
-# on the server
-anchorbolt-server token operator new toru --role admin --data ./anchorbolt-data
-# → op-... が一度だけ表示される。ダッシュボードのログインに貼り付ける。
-```
-
-これ以降、ダッシュボードはログインを求めます。その `op-...` トークン（または6桁のログインコード——ステップ8を参照）を貼り付ければログインできます。
+信頼できるネットワーク内や1台のマシンで試すときは、`serve --open` で、オペレーターが未登録の間だけサインインなしで使えます。そのポートに接続できる人は全員 admin です。1台で試すなら `--open --bind 127.0.0.1` とします。オープンモードで応答するのは、IP アドレス、`localhost`、マシン自身の名前、または `--public-url` のホスト名へのアクセスだけです。ほかの Host 名には 421 を返します。オペレーターが登録済みなら `--open` は効かず、起動時に警告を出してサインインを要求します。`--require-auth` は既存のサービス設定をそのまま使えるよう、何も表示せず受け付けます。サインインは既定で必要なので動作は変わりません。`--open` との併用はエラーです。
 
 インターネットに出すときは、serve をリバースプロキシかトンネルの背後に置き、`--bind 127.0.0.1` で起動してください（ステップ7）。serve は接続ごとに、上限のあるワーカースレッドのプール（`--threads`）の1本で答えます。前段のプロキシは遅いクライアントや idle のクライアントを serve の代わりに抱え、リクエストの body をバッファし、アドレスごとの接続数を制限できます。
 
@@ -107,6 +103,10 @@ anchorbolt-server token operator new toru --role admin --data ./anchorbolt-data
 ロールは3種類：**viewer**（読み取り専用）、**operator**（＋再起動／アップデート／コントロール）、そして **admin**（＋設定ページのすべて）。いずれも歯車アイコン →**Operators** タブから管理できます。live view はコントロールとセットなので operator 以上だけが使えます。viewer と share link はサムネイル、スクリーンショット、履歴までです。
 
 ![設定 — Operators タブ](images/settings-operators.png)
+
+### アップグレード時
+
+このバージョンから、オペレーターを登録せずに使う運用では、サービスの unit に `--open` を追加してください。登録済みのサーバーは変更不要です。未登録のまま設定を変えずに更新しても、venue の記録・サムネイルの送信、コマンドのポーリング、アプリの監視、通知の送信は続きます。ダッシュボードと保護された API、`/mcp`、共有リンクの作成は 401 を返します。サーバーログのコマンドでオペレーターを作成し、そのトークンを画面に貼り付ければ使えます。再起動は不要です。
 
 ### Google でサインインする（セルフホスト）
 
@@ -372,7 +372,7 @@ Wants=network-online.target
 Type=simple
 User=anchorbolt
 Group=anchorbolt
-# root-owned binary; add your serve flags (--port, --require-auth, ...) here
+# root-owned binary; add your serve flags (--port, --public-url, ...) here
 # behind a proxy, bind 127.0.0.1 and set --public-url to the https address
 ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data /var/lib/anchorbolt --bind 127.0.0.1 --public-url https://ops.example.com
 WorkingDirectory=/var/lib/anchorbolt
@@ -478,7 +478,7 @@ EnvironmentFile=/etc/anchorbolt/tenant-%i.env
 # one dynamic user per tenant; DynamicUser alone gives every instance the same uid
 DynamicUser=yes
 User=ab-t%i
-ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data %S/anchorbolt-%i --bind 127.0.0.1 --port ${AB_PORT} --public-url ${AB_PUBLIC_URL} --require-auth --threads 4 --max-held-polls 32
+ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data %S/anchorbolt-%i --bind 127.0.0.1 --port ${AB_PORT} --public-url ${AB_PUBLIC_URL} --threads 4 --max-held-polls 32
 WorkingDirectory=%S/anchorbolt-%i
 StateDirectory=anchorbolt-%i
 StateDirectoryMode=0700

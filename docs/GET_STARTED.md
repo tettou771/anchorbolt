@@ -60,9 +60,12 @@ build` puts it in `server/bin/`). The venue installer of step 11 builds the
 `venue/` project (`anchorbolt`) only.
 
 ```bash
+anchorbolt-server token operator new toru --role admin --data ./anchorbolt-data
 anchorbolt-server serve --data ./anchorbolt-data
-# → fleet server on http://localhost:54722
 ```
+
+The first command prints an `op-...` token once. Open <http://localhost:54722/>
+and paste it into the sign-in box.
 
 Joining a fleet needs a token — there is no open mode, so knowing the URL
 alone gets nobody in. Mint one for this app (its id is set here, on the
@@ -147,24 +150,21 @@ machine's clock is off by 30 s or more.
 
 ---
 
-## 3. Lock the dashboard before you expose it
+## 3. Sign-in and network access
 
-The venue side is already locked: a fleet needs a token (step 2), so nobody
-can POST fake data or connect without one. The **dashboard** is the other
-door — with no operators registered it's open, and so is the AI endpoint,
-which means anyone with the URL could view — and restart — every app. (While
-it is open, serve answers only when it is opened by IP address, `localhost` or
-the machine's own name; `--public-url <url>` adds a name.) Before you put it
-on the public internet, create yourself an admin:
+The dashboard, its API and `/mcp` require a sign-in by default. Step 2 created
+your admin; with no operator yet, those protected routes answer 401 until one
+is created. The page and server log show the command. Creating it needs no
+restart or page reload before signing in. Venue tokens are independent: venues
+keep sending records and polling for commands.
 
-```bash
-# on the server
-anchorbolt-server token operator new toru --role admin --data ./anchorbolt-data
-# → prints op-... once. Paste it into the dashboard login.
-```
-
-From now on the dashboard asks for a login. Paste that `op-...` token (or a
-6-digit login code — see step 8) and you're in.
+For a trusted network or a trial on one machine, `serve --open` runs without a
+sign-in while no operator is registered: anyone who can reach the port is admin.
+On one machine, use `--open --bind 127.0.0.1`. In open mode, requests must name
+an IP address, `localhost`, the machine's own name or the host of `--public-url`;
+other Host names get 421. With operators registered, `--open` has no effect and
+serve logs a warning. `--require-auth` is accepted silently for older service
+files; sign-in is already the default. Combining it with `--open` is an error.
 
 On the internet, put serve behind a reverse proxy or a tunnel and start it with
 `--bind 127.0.0.1` (step 7). serve answers each connection on one thread of a
@@ -179,6 +179,16 @@ icon → **Operators** tab. Live view needs operator or admin, because it comes
 with control; viewers and share links keep thumbnails, screenshots and history.
 
 ![Settings — Operators tab](images/settings-operators.png)
+
+### Upgrading
+
+From this version on, a server intentionally run without operators needs
+`--open` in its service unit. Servers with operators need no change. An unchanged
+server without operators keeps accepting venue records, thumbnails and control
+polls; venues remain supervised and notifications still go out. Its dashboard,
+protected API, `/mcp` and share creation answer 401 until an operator is created
+with the command in the server log. No restart is needed; paste the resulting
+token into the page.
 
 ### Sign in with Google (self-hosted)
 
@@ -635,7 +645,7 @@ Wants=network-online.target
 Type=simple
 User=anchorbolt
 Group=anchorbolt
-# root-owned binary; add your serve flags (--port, --require-auth, ...) here
+# root-owned binary; add your serve flags (--port, --public-url, ...) here
 # behind a proxy, bind 127.0.0.1 and set --public-url to the https address
 ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data /var/lib/anchorbolt --bind 127.0.0.1 --public-url https://ops.example.com
 WorkingDirectory=/var/lib/anchorbolt
@@ -764,7 +774,7 @@ EnvironmentFile=/etc/anchorbolt/tenant-%i.env
 # one dynamic user per tenant; DynamicUser alone gives every instance the same uid
 DynamicUser=yes
 User=ab-t%i
-ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data %S/anchorbolt-%i --bind 127.0.0.1 --port ${AB_PORT} --public-url ${AB_PUBLIC_URL} --require-auth --threads 4 --max-held-polls 32
+ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data %S/anchorbolt-%i --bind 127.0.0.1 --port ${AB_PORT} --public-url ${AB_PUBLIC_URL} --threads 4 --max-held-polls 32
 WorkingDirectory=%S/anchorbolt-%i
 StateDirectory=anchorbolt-%i
 StateDirectoryMode=0700
