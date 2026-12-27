@@ -526,3 +526,27 @@ ab_serve_open_args() {  # BINARY; fills AB_SERVE_OPEN, possibly empty on older v
         AB_SERVE_OPEN=(--open)
     fi
 }
+
+# For a smoke that puts a time limit on requests serve answers only once their
+# rows are flushed. The limit is for serve, not for the disk, so on Linux the
+# data goes to a new directory in memory (/dev/shm, a tmpfs with 200 MB free).
+# Elsewhere it stays in DISK_DIR and the smoke skips those limits. Sets AB_DATA
+# (not created in memory yet) and AB_DATA_MEMORY (empty on a disk), and says
+# where the data is. Call it after the trap that runs ab_data_cleanup.
+ab_data_dir() {  # NAME DISK_DIR
+    AB_DATA=$2 AB_DATA_DISK=$2 AB_DATA_MEMORY=
+    if [ "$(ab_os)" = linux ] && [ "$(stat -f -c %T /dev/shm 2>/dev/null)" = tmpfs ] &&
+        [ "$(df -Pk /dev/shm | awk 'NR == 2 {print $4}')" -ge 204800 ]; then
+        AB_DATA_MEMORY=$(mktemp -d "/dev/shm/ab-$1.XXXXXX") || return 1
+        AB_DATA=$AB_DATA_MEMORY/data
+        echo "data directory: $AB_DATA (in memory)"
+    else
+        echo "data directory: $AB_DATA (on a disk: no time limits on requests that wait for a flush)"
+    fi
+}
+ab_data_cleanup() {  # with KEEP=1 the data moves to DISK_DIR, beside what is kept
+    [ -n "${AB_DATA_MEMORY:-}" ] || return 0
+    if [ "${KEEP:-0}" = 1 ] && [ -d "$AB_DATA" ]; then cp -R "$AB_DATA" "$AB_DATA_DISK"; fi
+    rm -rf "${AB_DATA_MEMORY:?}"
+    AB_DATA_MEMORY=
+}
