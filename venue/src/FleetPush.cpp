@@ -547,6 +547,48 @@ private:
     int budget_ = 0;               // batches left in this cycle (see nudge)
 };
 
+struct CursorSaveState {
+    uint64_t acked = 0;
+    Json oversize;
+    bool retry = false;
+
+    bool needed(bool dirty, uint64_t position, const Json& state) const {
+        return dirty || retry || position != acked || state != oversize;
+    }
+    void wrote(bool spoolOk, bool cursorOk, uint64_t position, const Json& state) {
+        retry = !spoolOk || !cursorOk;
+        if (spoolOk) acked = position;
+        if (cursorOk) oversize = state;
+    }
+};
+
+bool cursorSaveSelftest() {
+    CursorSaveState saved;
+    Json state = {{"count", 1}};
+    if (saved.needed(false, 0, Json())) return false;
+    if (!saved.needed(true, 0, Json()) || !saved.needed(false, 1, Json()) ||
+        !saved.needed(false, 0, state)) return false;
+    saved.wrote(true, true, 0, Json());
+    if (saved.needed(false, 0, Json())) return false;
+    saved.wrote(true, false, 0, state);
+    if (!saved.needed(false, 0, state) || !saved.oversize.is_null()) return false;
+    saved.wrote(true, true, 1, state);
+    if (saved.needed(false, 1, state)) return false;
+    saved.wrote(true, false, 2, state);
+    if (!saved.needed(false, 2, state)) return false;
+    saved.wrote(true, true, 2, state);
+    if (saved.needed(false, 2, state)) return false;
+    if (!saved.needed(false, 2, Json())) return false;
+    saved.wrote(true, false, 2, Json());
+    if (!saved.needed(false, 2, Json()) || saved.oversize != state) return false;
+    saved.wrote(true, true, 2, Json());
+    if (saved.needed(false, 2, Json())) return false;
+    saved.wrote(false, true, 3, state);
+    if (!saved.needed(false, 3, state) || saved.acked != 2 || saved.oversize != state) return false;
+    saved.wrote(true, true, 3, state);
+    return !saved.needed(false, 3, state);
+}
+
 struct PushSender::Core {
     Core(const StartOptions& opt, VenueStore& st)
         : store(st), options(opt), noScreenshots(opt.noScreenshots), spool(st.records()),
@@ -568,9 +610,11 @@ struct PushSender::Core {
         oversize = OversizeImages(hour);
         oversize.load(jsafe::object(saved, "oversize"), unixMs());
         cursorSnap = cursorJson();
+        if (saved.contains("oversize")) cursorSaved.oversize = jsafe::object(saved, "oversize");
         lastCursorSave = chrono::steady_clock::now();
         // Until the server says otherwise, it holds what it last confirmed.
         acked = spool.savedAcked();
+        cursorSaved.acked = acked;
         if (acked > 0) done.add(1, acked);
         ackedSnap = acked;
         coveredSnap = acked;
@@ -1051,8 +1095,12 @@ struct PushSender::Core {
             lock_guard<mutex> lock(mu);
             cursorSnap = cursorJson();
         }
-        if ((appShip.dirty() || supShip.dirty() || ackedSnap != spool.savedAcked() || !oversize.cursorJson().is_null()) &&
-            now - lastCursorSave >= chrono::seconds(60)) {
+        bool changed;
+        {
+            lock_guard<mutex> slock(saveMu);
+            changed = cursorSaved.needed(appShip.dirty() || supShip.dirty(), ackedSnap.load(), oversize.cursorJson());
+        }
+        if (changed && now - lastCursorSave >= chrono::seconds(60)) {
             lastCursorSave = now;
             saveCursor(false);
         }
@@ -1097,10 +1145,13 @@ struct PushSender::Core {
             lock_guard<mutex> lock(mu);
             snap = cursorSnap;
         }
-        spool.save(ackedSnap);
-        // Atomic (never a half-written cursor). On failure the cursor stays
-        // dirty and the next save retries it.
-        if (!store.saveCursor(snap)) {
+        uint64_t position = ackedSnap.load();
+        bool spoolOk = spool.save(position);
+        bool cursorOk = store.saveCursor(snap);
+        Json state = snap.contains("oversize") ? snap["oversize"] : Json();
+        cursorSaved.wrote(spoolOk, cursorOk, position, state);
+        // A failed write remains due at the next save interval.
+        if (!cursorOk) {
             if (!cursorSaveFailing) {
                 cursorSaveFailing = true;
                 logWarning("anchorbolt") << "could not save the push cursor to "
@@ -1140,6 +1191,7 @@ struct PushSender::Core {
     mutex saveMu;
     bool cursorClosed = false;
     bool cursorSaveFailing = false;
+    CursorSaveState cursorSaved;
 
     // --- thread-safe on its own ---
     RecordStore& spool;

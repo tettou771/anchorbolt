@@ -231,6 +231,8 @@ void OversizeImages::load(const Json& j, int64_t now) {
     probeAt = 0;
 }
 
+bool cursorSaveSelftest();
+
 int cmdOversizeSelftest(const vector<string>& args) {
     if (!args.empty()) { cerr << "usage: anchorbolt oversize-selftest" << endl; return 2; }
     int checks = 0, fails = 0;
@@ -624,6 +626,7 @@ int cmdOversizeSelftest(const vector<string>& args) {
     budget = 1;
     check(order.next(false, budget, false, false, false) == RecordOrder::None && budget == 1,
           "empty lanes preserve budget");
+    check(cursorSaveSelftest(), "cursor saves only changes and retries failures");
     cout << "oversize-selftest: " << checks - fails << "/" << checks << " checks passed" << endl;
     return fails ? 1 : 0;
 }
