@@ -50,6 +50,8 @@ venue 側のバイナリには `deploy`、`autostart`、`kiosk`、`where` もあ
 - `notify` のエントリの空の `events`（「すべてのイベント」の意味）と、`events` を使わない preset `uptime-kuma` に書かれた `events`。
 - アプリのフォルダか今のフォルダにあるのに、この `start` が読まない `anchorbolt.json`。
 
+その間違いが、コマンドや画像を断るキーに関わる時（似たキー、違う場所、違う値で2回書いてある、または `deny` で始まるほかの知らないキー）、`start` は起動の時に `note` イベントも1つ送ります。ダッシュボードのイベント一覧に出るだけで、通知はしません。名前を出すキーは5つまでで（長い名前は短くし、変わった文字は置き換えます）、値とファイルのパスは出しません。
+
 `start` は毎回 `commands refused here: ...` の行を出します。何も断らない時も `none` と出るので、断る設定を変えた後はこの行を見てください。
 
 `start` がアプリを起動せずに終了ステータス 1 で終わるのは、設定ファイルが読めない時、一番上が object の JSON ではない時、値が必要な設定の値の型が違う時（`"denyCall": "yes"`）、`tokenFile` が読めない時です。設定ファイルに NUL の byte がある時（`contains a NUL byte`）と、`--config` に値が無い時（`--config needs a value`）も同じです。

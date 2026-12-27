@@ -471,7 +471,8 @@ Monitoring alone needs only the HTTP route.
 > an older `anchorbolt` ignores the keys without a message. From 0.16.0 on, `start`
 > warns about every key in the config it does not know (`"deny-call"`: did you mean
 > `"denyCall"`?) and goes on without it. The line `commands refused here: ...` at each
-> start says what is really refused, also when it is `none`.
+> start says what is really refused, also when it is `none`. A mistake in one of these
+> keys is also listed among the app's events on the dashboard, without a notification.
 >
 > Settings that differ from machine to machine go on the command line, settings that
 > belong to the app into `anchorbolt.json`. An option on the command line

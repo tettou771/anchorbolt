@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Start.h"
+#include "ConfigKeys.h"
 #include "RemoteRefusal.h"
 #include "RefusalRecord.h"
 #include "SysUtil.h"
@@ -116,6 +117,7 @@ struct StartOptions {
     string pairCode;             // --pair <code>: redeem for id+token, then persist
     bool   pairCodeSet = false;
     vector<string> configWarnings;
+    vector<ConfigMistake> configMistakes; // only the config loaded by this start
     string configPath;           // config file that was loaded (empty = none)
     int    thumbIntervalSec = 30;    // 0 = never push on a timer (a look on
                                      // request still works; see noScreenshots)

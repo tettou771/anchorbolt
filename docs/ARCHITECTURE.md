@@ -86,6 +86,12 @@ its content is not looked at. The same kind of warning is given for
 - an `anchorbolt.json` in the app's folder or in the current one that this `start`
   does not read.
 
+When such a mistake touches a key that refuses commands or images (one that resembles
+it, stands in the wrong place or is given twice with different values, or any other
+unknown key that begins with `deny`), `start` also sends one `note` event at its
+start. It is listed on the dashboard, notifies nobody, and names at most five keys
+(shortened, odd characters replaced), never a value or the file's path.
+
 Every `start` prints `commands refused here: ...`, also when it is `none`: look at
 that line after changing one of the refusal settings.
 

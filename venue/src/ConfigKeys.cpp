@@ -43,6 +43,10 @@ string folded(const string& text) {
     return out;
 }
 string leaf(const string& path) { return path.substr(path.find_last_of('.') + 1); }
+bool refusalKey(const string& name) {
+    return name == "denyCall" || name == "denyRestart" || name == "denyUpdate" ||
+           name == "denyReboot" || name == "monitorOnly" || name == "noScreenshots";
+}
 const ConfigKey* findKey(const string& path) {
     for (const auto& key : configKeys()) if (key.path == path) return &key;
     return nullptr;
@@ -185,6 +189,13 @@ ConfigResult parseConfig(const string& text) {
         if (warned.insert(id).second) result.warnings.push_back(message);
     };
     auto fail = [&](const string& message) { if (result.error.empty()) result.error = message; };
+    set<string> found;
+    auto mistake = [&](const string& key, const string& parent, ConfigMistakeKind kind,
+                       const string& suggestion = "") {
+        if (found.insert(parent + key).second)
+            result.mistakes.push_back({key, parent, kind, suggestion});
+    };
+    map<string, vector<Json>> refusalValues;
     // Each open container keeps its path and the keys already seen in that object.
     struct Frame {
         string path, schema, key;
@@ -240,6 +251,14 @@ ConfigResult parseConfig(const string& text) {
             } else message += " (did you mean " + quoteKey(local ? leaf(suggestion->path) : suggestion->path) + "?)";
         }
         warn("unknown:" + path, message);
+        string parent = f.path.empty() ? "" : f.path + ".";
+        if (suggestion && refusalKey(suggestion->path)) {
+            bool misplaced = !local && f.key == leaf(suggestion->path);
+            mistake(f.key, parent, misplaced ? ConfigMistakeKind::TopLevel : ConfigMistakeKind::Hint,
+                    misplaced ? "" : suggestion->path);
+        } else if (name.compare(0, 4, "deny") == 0) {
+            mistake(f.key, parent, ConfigMistakeKind::Unknown);
+        }
     };
     // Validate the retained JSON values: duplicates have always used the last value.
     function<void(const Json&, const string&, const string&, const ConfigKey*)> validate;
@@ -282,12 +301,23 @@ ConfigResult parseConfig(const string& text) {
                     validate(value[i], path + "[" + to_string(i) + "]", schema + "[]", childDefinition);
         }
     };
-    auto complete = [&](const string& path) {
+    auto complete = [&](const string& path, const Json& value) {
         if (stack.empty()) return;
         auto& parent = stack.back();
         if (parent.object) {
             if (!parent.seen.insert(parent.key).second && knownObject(parent))
                 warn("duplicate:" + path, quoteKey(path) + " is given twice; the last one counts");
+            if (parent.root && refusalKey(parent.key) && !found.count(parent.key)) {
+                auto& earlier = refusalValues[parent.key];
+                if (any_of(earlier.begin(), earlier.end(), [&](const Json& previous) { return previous != value; })) {
+                    mistake(parent.key, "", ConfigMistakeKind::DifferentValues);
+                    earlier.clear(); // Further occurrences cannot add another finding.
+                } else if (!value.is_boolean() || earlier.empty()) {
+                    // Equal booleans need only one representative. Keep all other
+                    // JSON values: mixed integer/float equality can round values.
+                    earlier.push_back(value);
+                }
+            }
         } else ++parent.index;
     };
     try {
@@ -305,8 +335,8 @@ ConfigResult parseConfig(const string& text) {
                 } else if (event == Event::object_end || event == Event::array_end) {
                     auto frame = std::move(stack.back());
                     stack.pop_back();
-                    complete(frame.path);
-                } else if (event == Event::value) complete(child(false));
+                    complete(frame.path, value);
+                } else if (event == Event::value) complete(child(false), value);
                 return true;
             });
         if (!result.json.is_object())
@@ -322,6 +352,42 @@ ConfigResult parseConfig(const string& text) {
     }
     if (!result.error.empty()) result.json = Json();
     return result;
+}
+
+string configMistakeNote(const vector<ConfigMistake>& mistakes) {
+    if (mistakes.empty()) return "";
+    string text = mistakes.size() == 1 ?
+        "the config has a mistake in a key that refuses commands or images: " :
+        "the config has mistakes in keys that refuse commands or images: ";
+    for (size_t i = 0; i < min(mistakes.size(), size_t(5)); ++i) {
+        const auto& mistake = mistakes[i];
+        // Only the first 41 bytes are needed to clean and detect truncation.
+        string name = mistake.parent.substr(0, 41);
+        if (name.size() < 41) name += mistake.key.substr(0, 41 - name.size());
+        for (size_t j = 0; j < name.size(); ++j) {
+            unsigned char c = name[j];
+            bool index = j < mistake.parent.size() && (c == '[' || c == ']');
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' || index))
+                name[j] = '?';
+        }
+        if (name.size() > 40) name = name.substr(0, 40) + "...";
+        if (i) text += ", ";
+        text += "\"" + name + "\" (";
+        switch (mistake.kind) {
+            case ConfigMistakeKind::Hint:
+                text += "did you mean \"" + mistake.suggestion + "\"?";
+                break;
+            case ConfigMistakeKind::TopLevel: text += "belongs at the top level"; break;
+            case ConfigMistakeKind::DifferentValues:
+                text += "given twice with different values; the last one counts";
+                break;
+            case ConfigMistakeKind::Unknown: text += "not a setting; ignored"; break;
+        }
+        text += ")";
+    }
+    if (mistakes.size() > 5) text += " and " + to_string(mistakes.size() - 5) + " more";
+    return text + "; see this start's log";
 }
 
 void applyConfig(const Json& json, StartOptions& opt, const fs::path& path) {

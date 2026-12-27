@@ -262,7 +262,7 @@ live の bar の **Speed / Balanced / Detail** で、回線が遅い時に何を
 > | `--deny-reboot` | `"denyReboot": true` | Reboot machine |
 > | `--monitor-only` | `"monitorOnly": true` | 上の4つ全部 |
 >
-> `denyCall`、`denyRestart`、`monitorOnly`（とそのオプション）は 0.16.0 からあります。それより古い `anchorbolt` は、これらのキーを何も言わずに無視します。0.16.0 からの `start` は、設定ファイルの知らないキーを1つずつ警告し（`"deny-call"`：did you mean `"denyCall"`?）、それを無視して動きます。本当に何を断るかは、起動のたびに出る `commands refused here: ...` の行で分かります。何も断らない時は `none` と出ます。
+> `denyCall`、`denyRestart`、`monitorOnly`（とそのオプション）は 0.16.0 からあります。それより古い `anchorbolt` は、これらのキーを何も言わずに無視します。0.16.0 からの `start` は、設定ファイルの知らないキーを1つずつ警告し（`"deny-call"`：did you mean `"denyCall"`?）、それを無視して動きます。本当に何を断るかは、起動のたびに出る `commands refused here: ...` の行で分かります。何も断らない時は `none` と出ます。これらのキーの書き間違いは、ダッシュボードのイベント一覧にも出ます（通知はしません）。
 >
 > マシンごとに違う設定はコマンドラインに、アプリに付ける設定は `anchorbolt.json` に書きます。コマンドラインのオプション（`--no-screenshots` も）が効くのは、それを渡した `start` の間だけです。次の再起動（リモートでも電源ボタンでも）の後は、その時にアプリを起動する物の設定で動くので、残すには `anchorbolt.json` にキーを書いてください。そのキーは、ファイルを変えられる人なら誰でも変えられます。ファイルがアプリのリポジトリにあれば、それは push できる全員です（リモートの Update がその人たちの内容を持ってくるため）。リモートで再起動させたくなければ `--deny-reboot` / `denyReboot` を設定します。
 >

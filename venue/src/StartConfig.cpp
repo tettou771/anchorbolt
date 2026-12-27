@@ -195,6 +195,7 @@ bool loadConfig(const fs::path& path, StartOptions& opt) {
         return false;
     }
     opt.configPath = fs::absolute(path).string();
+    opt.configMistakes = std::move(result.mistakes);
     logNotice("anchorbolt") << "config loaded: " << path.string();
     return true;
 }

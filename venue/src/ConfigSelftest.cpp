@@ -196,7 +196,7 @@ int cmdConfigSelftest(const vector<string>&) {
                 if (name == "urlEnv") { sink.erase("url"); value = sink[name] = notifyEnv.name; }
             }
             auto result = parseConfig(fixture.dump());
-            expect(key.path + " accepted", result.error.empty() && result.warnings.empty());
+            expect(key.path + " accepted", result.error.empty() && result.warnings.empty() && result.mistakes.empty());
             StartOptions opt;
             applyConfig(result.json, opt, file);
             auto snapshot = applied(opt);
@@ -342,6 +342,153 @@ int cmdConfigSelftest(const vector<string>&) {
         expect("parse error", parseConfig("{").error.find("config parse error:") == 0);
         auto clean = parseConfig(atPath(string("bad\n\033") + string(200, 'x'), "false"));
         expect("clean names", clean.warnings.size() == 1 && clean.warnings[0].find('\n') == string::npos && clean.warnings[0].find('\033') == string::npos && clean.warnings[0].find('"', 1) == 101);
+        {
+            const string singular = "the config has a mistake in a key that refuses commands or images: ";
+            const string plural = "the config has mistakes in keys that refuse commands or images: ";
+            const string ending = "; see this start's log";
+            auto note = [&](const string& text) { return configMistakeNote(parseConfig(text).mistakes); };
+            auto names = [](const ConfigResult& result) {
+                vector<string> out;
+                for (const auto& mistake : result.mistakes) out.push_back(mistake.parent + mistake.key);
+                return out;
+            };
+            for (const string key : {"denyCall", "denyRestart", "denyUpdate", "denyReboot", "monitorOnly", "noScreenshots"}) {
+                for (const string parent : {"", "log", "thumb", "spool", "notify[]", "sinks[]"}) {
+                    string prefix = parent.empty() ? "" : parent + ".";
+                    string shown = prefix;
+                    auto index = shown.find("[]");
+                    if (index != string::npos) shown.replace(index, 2, "[0]");
+                    if (!parent.empty()) {
+                        auto r = parseConfig(atPath(prefix + key, "false"));
+                        expect("misplaced refusal " + prefix + key, r.error.empty() && r.mistakes.size() == 1 &&
+                            r.mistakes[0].kind == ConfigMistakeKind::TopLevel &&
+                            configMistakeNote(r.mistakes) == singular + "\"" + shown + key + "\" (belongs at the top level)" + ending);
+                        expect("misplaced warning unchanged " + prefix + key, r.warnings == vector<string>{
+                            "\"" + shown + key + "\" is not a setting of this version; it is ignored (\"" + key + "\" belongs at the top level)"});
+                    }
+                    for (const auto& spelling : spellings(key)) {
+                        auto r = parseConfig(atPath(prefix + spelling, "false"));
+                        expect("refusal hint " + prefix + spelling, r.error.empty() && r.mistakes.size() == 1 &&
+                            r.mistakes[0].kind == ConfigMistakeKind::Hint &&
+                            configMistakeNote(r.mistakes) == singular + "\"" + shown + spelling + "\" (did you mean \"" + key + "\"?)" + ending);
+                        expect("hint warning unchanged " + prefix + spelling, r.warnings == vector<string>{
+                            "\"" + shown + spelling + "\" is not a setting of this version; it is ignored (did you mean \"" + key + "\"?)"});
+                    }
+                    for (const string spelling : {"denyFoo", "DENYfoo", "d-e_N-y_foo", "_--deny", "deny"}) {
+                        auto r = parseConfig(atPath(prefix + spelling, "true"));
+                        expect("unknown refusal " + prefix + spelling, r.error.empty() && r.mistakes.size() == 1 &&
+                            r.mistakes[0].kind == ConfigMistakeKind::Unknown &&
+                            configMistakeNote(r.mistakes) == singular + "\"" + shown + spelling + "\" (not a setting; ignored)" + ending);
+                        expect("unknown warning unchanged " + prefix + spelling, r.warnings == vector<string>{
+                            "\"" + shown + spelling + "\" is not a setting of this version; it is ignored"});
+                    }
+                }
+                for (const string values : {"false,false", "false,true", "false,true,false", "false,false,true", "true,true,true"}) {
+                    string fixture = "{", value;
+                    istringstream parts(values);
+                    while (getline(parts, value, ',')) {
+                        if (fixture.size() > 1) fixture += ",";
+                        fixture += Json(key).dump() + ":" + value;
+                    }
+                    fixture += "}";
+                    auto r = parseConfig(fixture);
+                    bool different = values.find("false") != string::npos && values.find("true") != string::npos;
+                    expect("duplicate finding " + key + values, r.error.empty() && r.mistakes.size() == size_t(different) &&
+                        configMistakeNote(r.mistakes) == (different ? singular + "\"" + key +
+                            "\" (given twice with different values; the last one counts)" + ending : ""));
+                    expect("duplicate warning unchanged " + key + values, r.warnings == vector<string>{
+                        "\"" + key + "\" is given twice; the last one counts"});
+                }
+            }
+            // Container values must be compared at their end, before the last value overwrites them.
+            for (const string value : {"null", "0", "\"private-value\"", "[]", "[false]", "{}", "{\"x\":1}"}) {
+                auto r = parseConfig("{\"denyCall\":" + value + ",\"denyCall\":true}");
+                expect("overwritten JSON value " + value, r.error.empty() && r.mistakes.size() == 1 &&
+                    r.mistakes[0].kind == ConfigMistakeKind::DifferentValues);
+            }
+            for (const string value : {"null", "0", "\"private-value\"", "[]", "[false]", "{}", "{\"x\":1}"}) {
+                auto r = parseConfig("{\"denyCall\":" + value + ",\"denyCall\":" + value + "}");
+                expect("equal JSON value only warns " + value, r.mistakes.empty() && r.warnings == vector<string>{
+                    "\"denyCall\" is given twice; the last one counts"});
+            }
+            expect("numeric JSON equality", note(R"({"denyCall":1,"denyCall":1.0})").empty());
+            expect("compare with every earlier JSON value", parseConfig(
+                R"({"denyCall":9007199254740992.0,"denyCall":9007199254740992,"denyCall":9007199254740993})").mistakes.size() == 1);
+            for (const string text : {
+                    "{}", R"({"noScreenshot":true,"watchdogtimeout":5})",
+                    R"({"noServer":true,"thumb":{"no_server":false}})",
+                    R"({"args":["deny-call","denyFoo"],"cwd":"monitor_only"})",
+                    R"({"future":{"deny-call":true,"denyFoo":false,"denyCall":true,"denyCall":false}})",
+                    R"({"future":[{"deny-call":true}],"args":[{"denyFoo":true}]})",
+                    R"({"deny-call":{"denyFoo":true}})"}) {
+                auto r = parseConfig(text);
+                bool outerMistake = text.find("{\"deny-call\":{") == 0;
+                expect("opaque values and negative " + text, r.mistakes.size() == size_t(outerMistake));
+                if (!outerMistake) expect("no note " + text, configMistakeNote(r.mistakes).empty());
+            }
+            auto ordered = parseConfig(R"({"denyReboot":true,"deny-call":true,"log":{"denyCall":true},"denyReboot":false,"denyFoo":true,"monitor_only":true,"no-screenshots":true})");
+            expect("findings follow offending occurrences", names(ordered) == vector<string>{
+                "deny-call", "log.denyCall", "denyReboot", "denyFoo", "monitor_only", "no-screenshots"});
+            expect("mixed reasons and plural", configMistakeNote(ordered.mistakes) == plural +
+                "\"deny-call\" (did you mean \"denyCall\"?), \"log.denyCall\" (belongs at the top level), "
+                "\"denyReboot\" (given twice with different values; the last one counts), "
+                "\"denyFoo\" (not a setting; ignored), \"monitor_only\" (did you mean \"monitorOnly\"?) and 1 more" + ending);
+            auto repeated = parseConfig(R"({"denyFoo":true,"denyFoo":false,"deny-call":true,"deny-call":true,"log":{"denyCall":true},"log":{"denyCall":false},"DENYfoo":true,"notify":[{"denyFoo":true,"denyFoo":false},{"denyFoo":true}]})");
+            expect("one finding per spelling and location", names(repeated) == vector<string>{
+                "denyFoo", "deny-call", "log.denyCall", "DENYfoo", "notify[0].denyFoo", "notify[1].denyFoo"});
+            expect("deduplicate before name cleaning", parseConfig(R"({"deny!":true,"deny?":true})").mistakes.size() == 2);
+            for (const auto& [key, cleaned] : vector<pair<string, string>>{
+                    {string("deny\n\r\t\033\"\\/") + '\0', "deny????????"},
+                    {"deny\xc3\xa9\xe6\x97\xa5", "deny?????"},
+                    {"deny_A.z-9", "deny_A.z-9"}, {"deny[12]", "deny?12?"},
+                    {"deny" + string(36, 'x'), "deny" + string(36, 'x')},
+                    {"deny" + string(37, 'x'), "deny" + string(36, 'x') + "..."},
+                    {"deny" + string(35, 'x') + "\xc3\xa9", "deny" + string(35, 'x') + "?..."},
+                    {"deny" + string(200, 'x'), "deny" + string(36, 'x') + "..."}}) {
+                expect("byte cleaning " + cleaned, note(Json{{key, "private-value"}}.dump()) ==
+                    singular + "\"" + cleaned + "\" (not a setting; ignored)" + ending);
+            }
+            expect("only odd bytes", configMistakeNote({{"\n\"\xc3\xa9", "", ConfigMistakeKind::Unknown, ""}}) ==
+                singular + "\"????\" (not a setting; ignored)" + ending);
+            expect("index preserved and literal brackets cleaned", note(R"({"notify":[{}, {"deny[3]":true}]})") ==
+                singular + "\"notify[1].deny?3?\" (not a setting; ignored)" + ending);
+            expect("whole displayed path is bounded", note(atPath("notify[].deny" + string(80, 'x'), "true")) ==
+                singular + "\"notify[0].deny" + string(26, 'x') + "...\" (not a setting; ignored)" + ending);
+            for (int count : {5, 6, 100}) {
+                string fixture = "{", expected = plural;
+                for (int i = 0; i < count; ++i) {
+                    string key = "deny" + to_string(i);
+                    if (i) fixture += ",";
+                    fixture += Json(key).dump() + ":\"private-value\"";
+                    if (i < 5) {
+                        if (i) expected += ", ";
+                        expected += "\"" + key + "\" (not a setting; ignored)";
+                    }
+                }
+                fixture += "}";
+                if (count > 5) expected += " and " + to_string(count - 5) + " more";
+                auto r = parseConfig(fixture);
+                expect("finding cap " + to_string(count), r.mistakes.size() == size_t(count) &&
+                    configMistakeNote(r.mistakes) == expected + ending);
+            }
+            // A conservative bound: even five truncated names with the longest reason
+            // and the largest possible decimal count fit (real duplicate keys are shorter).
+            vector<ConfigMistake> longest(6, {string(100, 'x'), "", ConfigMistakeKind::DifferentValues, ""});
+            string longestText = configMistakeNote(longest);
+            expect("longest possible note under 700 bytes", longestText.size() +
+                to_string(numeric_limits<size_t>::max()).size() - 1 < 700);
+            write(file, R"({"deny-call":"private-value","denyCall":{"private-object":true},"denyCall":false})");
+            StartOptions loaded;
+            expect("loaded findings retained", loadConfig(file, loaded) && loaded.configMistakes.size() == 2);
+            string loadedNote = configMistakeNote(loaded.configMistakes);
+            expect("no values or file path in note", loadedNote.find("private-value") == string::npos &&
+                loadedNote.find("private-object") == string::npos && loadedNote.find(file.string()) == string::npos &&
+                loadedNote.find(temp.path.string()) == string::npos);
+            expect("CLI options retain findings", parseArgs({"--monitor-only", "--no-server"}, loaded) &&
+                loaded.monitorOnly && loaded.noServer && configMistakeNote(loaded.configMistakes) == loadedNote);
+            write(file, "{}");
+            expect("clean loaded config has no stale findings", loadConfig(file, loaded) && loaded.configMistakes.empty());
+        }
         ostringstream printed;
         auto* output = cout.rdbuf(printed.rdbuf());
         printConfigTemplate();

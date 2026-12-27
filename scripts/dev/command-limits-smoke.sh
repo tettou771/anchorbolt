@@ -938,6 +938,20 @@ printf '%s\n' '{"deny-call":true}' > "$ENTRY_CONFIG"
 : > "$T/start.log"
 CONFIG_WARNING="config $ENTRY_CONFIG: \"deny-call\" is not a setting of this version; it is ignored (did you mean \"denyCall\"?)"
 CONFIG_NOTE="commands refused here: none; config file: $ENTRY_CONFIG"
+MISTAKE_NOTE='the config has a mistake in a key that refuses commands or images: "deny-call" (did you mean "denyCall"?); see this start'"'"'s log'
+# Scope event checks to this start, even if earlier runs left notes in the list.
+mistake_notes() {
+    curl -sf --max-time 2 "$URL/api/alert/smoke?after=$MISTAKE_AFTER" |
+        jq -er '[.alerts[] | select(.event == "note" and
+            (.text | startswith("the config has a mistake")))] | length'
+}
+mistake_notes_equal() { [ "$(mistake_notes)" = "$1" ]; }
+start_event_cursor() {
+    curl -sf --max-time 2 "$URL/api/alert/smoke" | jq -er '.next'
+}
+MISTAKE_AFTER=$(start_event_cursor)
+MISTAKE_BEFORE=$(venue_log | grep -Fc "$MISTAKE_NOTE")
+BADGE_BEFORE=$(app_state | jq -er '.alerts')
 WARNING_BEFORE=$(venue_log | grep -Fc "$CONFIG_WARNING")
 NOTE_BEFORE=$(venue_log | grep -Fc "$CONFIG_NOTE")
 VENUE_START_DIR=$T/app start_venue "$T/reboot-ok"
@@ -947,6 +961,20 @@ check "near-miss config warns once in supervisor log" [ "$(venue_log | grep -Fc 
 check "near-miss config reports no refusals once on console" [ "$(grep -Fc "$CONFIG_NOTE" "$T/start.log")" = 1 ]
 check "near-miss config reports no refusals once in supervisor log" [ "$(venue_log | grep -Fc "$CONFIG_NOTE")" = "$((NOTE_BEFORE + 1))" ]
 check "near-miss config allows call" call_works
+check "near-miss config sends exactly one note" ab_wait_until 30 mistake_notes_equal 1
+check "near-miss note has the expected text" jq -e --arg text "$MISTAKE_NOTE" \
+    '[.alerts[] | select(.event == "note" and .text == $text)] | length == 1' \
+    <<<"$(curl -sf --max-time 2 "$URL/api/alert/smoke?after=$MISTAKE_AFTER")"
+check "near-miss note is logged once" [ "$(venue_log | grep -Fc "$MISTAKE_NOTE")" = "$((MISTAKE_BEFORE + 1))" ]
+check "near-miss note leaves badge unchanged" [ "$(app_state | jq -er '.alerts')" = "$BADGE_BEFORE" ]
+old=$(app_pid)
+r=$(cmd '{"action":"restart"}')
+check "near-miss remote restart accepted" jq -e '.ok == true' <<<"$r"
+check "near-miss app returns after restart" wait_app "$old"
+check "near-miss restarted app reaches server" ab_wait_until 30 heartbeat_after -1 "$(app_pid)"
+check "near-miss restarted app sends a later heartbeat" heartbeats_continue
+check "near-miss note stays one after app restart" mistake_notes_equal 1
+check "near-miss log line stays one after app restart" [ "$(venue_log | grep -Fc "$MISTAKE_NOTE")" = "$((MISTAKE_BEFORE + 1))" ]
 near_miss_warning_received_once() {
     local count
     count=$(find "$DATA" -name 'log-*.jsonl' -path '*smoke*' -exec cat {} + 2>/dev/null |
@@ -957,6 +985,8 @@ check "near-miss warning reaches server log once" ab_wait_until 30 near_miss_war
 stop_venue
 check "near-miss warning stays once in server log" near_miss_warning_received_once
 printf '%s\n' '{"noScreenshot":true,"watchdogtimeout":5}' > "$ENTRY_CONFIG"
+MISTAKE_AFTER=$(start_event_cursor)
+MISTAKE_BEFORE=$(venue_log | grep -Fc 'the config has a mistake')
 : > "$T/start.log"
 VENUE_START_DIR=$T/app start_venue "$T/reboot-ok"
 for key in noScreenshot watchdogtimeout; do
@@ -969,6 +999,29 @@ config_warning_received() {
         grep -Fq "config $ENTRY_CONFIG: \"noScreenshot\" is not a setting of this version"
 }
 check "config warning reaches server log" ab_wait_until 30 config_warning_received
+check "other misspellings send a later heartbeat" heartbeats_continue
+check "other misspellings send no config mistake note" mistake_notes_equal 0
+check "other misspellings log no config mistake note" [ "$(venue_log | grep -Fc 'the config has a mistake')" = "$MISTAKE_BEFORE" ]
+stop_venue
+
+printf '%s\n' '{"deny-call":true}' > "$ENTRY_CONFIG"
+MISTAKE_AFTER=$(start_event_cursor)
+MISTAKE_BEFORE=$(venue_log | grep -Fc "$MISTAKE_NOTE")
+VENUE_START_DIR=$T/app start_venue "$T/reboot-ok" --monitor-only
+check "monitor-only still sends the config mistake note" ab_wait_until 30 mistake_notes_equal 1
+check "monitor-only still logs the note once" [ "$(venue_log | grep -Fc "$MISTAKE_NOTE")" = "$((MISTAKE_BEFORE + 1))" ]
+check "monitor-only sends a later heartbeat" heartbeats_continue
+check "monitor-only note stays one" mistake_notes_equal 1
+stop_venue
+
+MISTAKE_BEFORE=$(venue_log | grep -Fc "$MISTAKE_NOTE")
+rm -f "$T/app.pid"
+(cd "$T/app" && exec "$BIN" start -p "$VENUE_APP" --no-server --port "$MCP_PORT" --log-dir "$VLOG") \
+    >> "$T/start.log" 2>&1 &
+START_PID=$!; ab_track_pid "$START_PID"
+echo "$START_PID" > "$T/start.pid"
+check "near-miss app starts without a server" wait_app
+check "near-miss note is logged once without a server" [ "$(venue_log | grep -Fc "$MISTAKE_NOTE")" = "$((MISTAKE_BEFORE + 1))" ]
 stop_venue
 rm -f "$ENTRY_CONFIG"
 
@@ -1015,7 +1068,10 @@ PYENTRY
     : > "$T/start.log"
     information="the autostart entry $ENTRY_FILE does not carry --deny-call: started from it, this app would run without it; to keep it, write \"denyCall\": true in $ENTRY_CONFIG"
     LOG_INFORMATION_BEFORE=$(venue_log | grep -Fc "$information")
+    MISTAKE_AFTER=$(start_event_cursor)
     start_venue "$T/reboot-ok" --deny-call
+    check "entry-only config sends a later heartbeat" heartbeats_continue
+    check "entry-only config sends no config mistake note" mistake_notes_equal 0
     check "misspelt entry setting reports missing option once" [ "$(grep -Fc "$information" "$T/start.log")" = 1 ]
     check "misspelt entry setting reports missing option once in log" [ "$(venue_log | grep -Fc "$information")" = "$((LOG_INFORMATION_BEFORE + 1))" ]
     check "misspelt entry config is usable" [ "$(grep -Fc 'could not start this app now' "$T/start.log")" = 0 ]

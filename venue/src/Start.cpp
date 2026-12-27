@@ -678,6 +678,18 @@ int cmdStart(const vector<string>& args) {
     }
 
     try {
+        string text = configMistakeNote(opt.configMistakes);
+        if (!text.empty()) {
+            eventLog(text);
+            if (push) push->alert("note", text);
+        }
+    } catch (...) {
+        try {
+            logNotice("anchorbolt") << "cannot report config mistakes; continuing start";
+            eventLog("cannot report config mistakes; continuing start");
+        } catch (...) {} // Even a logging failure must not stop startup.
+    }
+    try {
         beginRefusalRecord(opt, push.get());
     } catch (...) {
         logNotice("anchorbolt") << "cannot check the refusal record; continuing start";

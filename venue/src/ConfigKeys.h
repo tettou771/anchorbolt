@@ -16,16 +16,25 @@ struct ConfigKey {
     ConfigState state = ConfigState::Current;
     function<void(const tc::Json&, StartOptions&, const filesystem::path&)> apply = {};
 };
+enum class ConfigMistakeKind { Hint, TopLevel, DifferentValues, Unknown };
+struct ConfigMistake {
+    string key;                  // spelling from the file, never a value
+    string parent;               // known container path, including array indices
+    ConfigMistakeKind kind;
+    string suggestion;           // schema key for Hint only
+};
 struct ConfigResult {
     tc::Json json;
     string error;
     vector<string> warnings;
+    vector<ConfigMistake> mistakes;
     bool unparsed = false;   // use a generic parse error in autostart information
     string reason() const { return unparsed ? "parse error" : error; }
 };
 const vector<ConfigKey>& configKeys();
 string readConfigFile(const filesystem::path& path, string& text);
 ConfigResult parseConfig(const string& text);
+string configMistakeNote(const vector<ConfigMistake>& mistakes);
 void applyConfig(const tc::Json& json, StartOptions& opt, const filesystem::path& path);
 void configWarning(StartOptions& opt, const string& warning);
 vector<string> unreadConfigWarning(const filesystem::path& app, const string& loaded);
