@@ -459,9 +459,6 @@ touch "$MARK"
 kill -TERM \$(cat "$T/start.pid")
 EOF
 chmod +x "$T/reboot-hook"
-if [ "$(ab_os)" = linux ]; then
-    "$BIN" autostart on --desktop-file -p "$T/app/smokeapp" > "$T/autostart.log" 2>&1 || exit 1
-fi
 
 start_serve() {  # $1 = binary, rest = extra args
     local b=$1; shift
@@ -905,18 +902,8 @@ stop_venue
 log "f. reboot whose answer is lost"
 start_venue
 REBOOT_CAP=$(field .health.venue.caps.reboot)
-if [ "$(ab_os)" != linux ] && [ "$REBOOT_CAP" = false ]; then
-    R=$(cmd '{"action":"reboot"}')
-    check "unsupported reboot returns the autostart refusal" \
-        [ "$(jq -r .error <<<"$R")" = "refused: autostart is not available on this platform, so nothing would start the app again after the reboot" ]
-    check "unsupported reboot runs no hook and leaves the app running" \
-        eval '[ ! -e "$MARK" ] && kill -0 "$(app_pid)"'
-fi
+check "caps.reboot advertised with test hook on every platform" [ "$REBOOT_CAP" = true ]
 stop_venue
-if [ "$(ab_os)" != linux ] && [ "$REBOOT_CAP" = false ]; then
-    result SKIP "f. lost reboot answer, rebooted and unchanged uptime: reboot not supported on this platform (caps.reboot false)"
-else
-    check "caps.reboot advertised" [ "$REBOOT_CAP" = true ]
 for case in rebooted same; do
     rm -f "$MARK"
     UPTIME=100000 start_venue
@@ -944,7 +931,6 @@ for case in rebooted same; do
     check "reboot not run again by the new run ($case)" [ ! -e "$MARK" ]
     stop_venue
 done
-fi
 # The command schema: only the fields the action takes travel (the proxy
 # logs every command in the venue's replies).
 WIREBOOT=$(jq -c 'select(.action == "reboot")' "$T/wirecmds.jsonl" | tail -1)
@@ -953,18 +939,10 @@ echo "  on the wire: $WIRECALL"
 echo "  on the wire: $WIREBOOT"
 check "t. a call with extra fields reaches the venue as id/action/tool/args/reply only" \
     eval '[ "$(jq -c "keys" <<<"$WIRECALL")" = "[\"action\",\"args\",\"id\",\"reply\",\"tool\"]" ] && [ "$(jq -c .args <<<"$WIRECALL")" = "{\"note\":\"schema-check\"}" ]'
-if [ "$(ab_os)" != linux ] && [ "$REBOOT_CAP" = false ]; then
-    result SKIP "t. reboot wire schema: reboot not supported on this platform (caps.reboot false)"
-else
 check "t. a reboot with extra fields reaches the venue as id/action/by only, by set by serve" \
     eval '[ "$(jq -c "keys" <<<"$WIREBOOT")" = "[\"action\",\"by\",\"id\"]" ] && ! grep -q mallory <<<"$WIREBOOT"'
 
-fi
-
 log "f2. reboot whose caller stopped waiting (serve waits 4 s)"
-if [ "$(ab_os)" != linux ] && [ "$REBOOT_CAP" = false ]; then
-    result SKIP "f2. reboot outcome event after caller timeout: reboot not supported on this platform (caps.reboot false)"
-else
 stop_serve
 ANCHORBOLT_REBOOT_WAIT_SEC=4 start_serve "$SBIN"
 rm -f "$MARK"
@@ -993,8 +971,6 @@ check "reboot not run again by the new run" [ ! -e "$MARK" ]
 stop_venue
 stop_serve
 start_serve "$SBIN"
-
-fi
 
 log "l. --no-screenshots"
 start_venue --no-screenshots

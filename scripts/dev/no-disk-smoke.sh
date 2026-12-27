@@ -211,7 +211,8 @@ venue_files() {
 }
 
 # Files allowed with --no-disk: the per-port and per-app lock files and the
-# refusal record and paired identity (written when it changes). $1 = file list from venue_files.
+# refusal record (written once per start) and paired identity (written when it changes).
+# $1 = file list from venue_files.
 only_allowed() {
     local bad
     bad=$(awk '{print $1}' <<<"$1" | grep -vE \

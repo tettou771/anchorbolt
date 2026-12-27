@@ -673,10 +673,20 @@ int cmdStart(const vector<string>& args) {
                                 << " (owner-only, rewritten on each launch)";
     }
 
-    beginRefusalRecord(opt, push.get());
-    warnAutostartOptions(opt);
+    try {
+        beginRefusalRecord(opt, push.get());
+    } catch (...) {
+        logNotice("anchorbolt") << "cannot check the refusal record; continuing start";
+        eventLog("cannot check the refusal record; continuing start");
+    }
+    try {
+        reportAutostartOptions(opt);
+    } catch (...) {
+        logNotice("anchorbolt") << "cannot check autostart information; continuing start";
+        eventLog("cannot check autostart information; continuing start");
+    }
     if (push) channel.emplace(opt, runId);
-    const bool canReboot = !opt.denyReboot && !rebootCommand().empty() && autostartSupported();
+    const bool canReboot = !rebootCommand().empty();
     // Remote desktop report: scanned only when there is a server to tell,
     // and not with --no-disk (the tools write logs of their own, e.g.
     // RustDesk on every --get-id).

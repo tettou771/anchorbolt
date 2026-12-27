@@ -67,7 +67,7 @@ string deriveProjectDir(const fs::path& runPath, const string& cwd) {
 // Runs detached: pipeline output streams into the supervisor event log line
 // by line (prefixed "[update]"), which the log push forwards live — the
 // dashboard's log panel doubles as the build console.
-string startUpdateJob(const StartOptions& opt) {
+void startUpdateJob(const StartOptions& opt) {
     auto pipeline = [opt]() {
 #ifdef _WIN32
         _putenv_s("GIT_TERMINAL_PROMPT", "0");  // never hang on a credential prompt
@@ -171,23 +171,20 @@ string startUpdateJob(const StartOptions& opt) {
             restoreIfMissing();
         }
     };
-    if (g_updateRunning.exchange(true)) return "an update is already running";
-    string why = beginRefusalUpdate(opt);
-    if (!why.empty()) { g_updateRunning = false; return why; }
+    if (g_updateRunning.exchange(true)) return;
     try {
         thread([pipeline = std::move(pipeline)]() {
             struct Finish {
-                ~Finish() { endRefusalUpdate(); g_updateRunning = false; }
+                ~Finish() { g_updateRunning = false; }
             } finish;
             try { pipeline(); }
             catch (const exception& e) { eventLog(string("[update] failed: ") + e.what()); }
+            catch (...) { eventLog("[update] failed: unknown exception"); }
         }).detach();
     } catch (...) {
-        endRefusalUpdate();
         g_updateRunning = false;
         throw;
     }
-    return "";
 }
 
 } // namespace startimpl
