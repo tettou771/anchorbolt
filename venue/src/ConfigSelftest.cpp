@@ -412,7 +412,7 @@ int cmdConfigSelftest(const vector<string>&) {
                         "\"" + key + "\" is given twice; the last one counts"});
                 }
             }
-            // Container values must be compared at their end, before the last value overwrites them.
+            // Container values must be classified at their end, before the last value overwrites them.
             for (const string value : {"null", "0", "\"private-value\"", "[]", "[false]", "{}", "{\"x\":1}"}) {
                 auto r = parseConfig("{\"denyCall\":" + value + ",\"denyCall\":true}");
                 expect("overwritten JSON value " + value, r.error.empty() && r.mistakes.size() == 1 &&
@@ -423,9 +423,27 @@ int cmdConfigSelftest(const vector<string>&) {
                 expect("equal JSON value only warns " + value, r.mistakes.empty() && r.warnings == vector<string>{
                     "\"denyCall\" is given twice; the last one counts"});
             }
-            expect("numeric JSON equality", note(R"({"denyCall":1,"denyCall":1.0})").empty());
-            expect("compare with every earlier JSON value", parseConfig(
-                R"({"denyCall":9007199254740992.0,"denyCall":9007199254740992,"denyCall":9007199254740993})").mistakes.size() == 1);
+            for (const string values : {
+                    R"("denyCall":1,"denyCall":1.0)",
+                    R"("denyCall":9007199254740992.0,"denyCall":9007199254740992,"denyCall":9007199254740993)",
+                    R"("denyCall":null,"denyCall":[],"denyCall":{"x":1})"}) {
+                auto invalid = parseConfig("{" + values + "}");
+                expect("non-boolean repeats need no finding " + values,
+                    !invalid.error.empty() && invalid.mistakes.empty());
+                auto valid = parseConfig("{" + values + ",\"denyCall\":true}");
+                expect("boolean after non-boolean repeats gives one finding " + values,
+                    valid.error.empty() && valid.mistakes.size() == 1 &&
+                    valid.mistakes[0].kind == ConfigMistakeKind::DifferentValues);
+            }
+            string repeats = "{";
+            while (repeats.size() < 1000000) repeats += "\"denyCall\":1,";
+            repeats += "\"denyCall\":true}";
+            auto beforeRepeats = chrono::steady_clock::now();
+            auto repeatedValues = parseConfig(repeats);
+            expect("one MB repeated refusal parsed within two seconds with one finding",
+                chrono::steady_clock::now() - beforeRepeats < chrono::seconds(2) &&
+                repeatedValues.error.empty() && repeatedValues.mistakes.size() == 1 &&
+                repeatedValues.mistakes[0].kind == ConfigMistakeKind::DifferentValues);
             for (const string text : {
                     "{}", R"({"noScreenshot":true,"watchdogtimeout":5})",
                     R"({"noServer":true,"thumb":{"no_server":false}})",
@@ -587,6 +605,23 @@ int cmdConfigSelftest(const vector<string>&) {
             expect("unknown warning path bounded like other warnings", longPath.warnings.size() == 2 &&
                 longPath.warnings[1] == "\"" + string(100, 'p') +
                     "\" is not a setting of this version; it is ignored (\"denyCall\" belongs at the top level)");
+            expect("unknown finding retains only parent tail", longPath.mistakes.size() == 1 &&
+                longPath.mistakes[0].parent == string(39, 'p') + "." && longPath.mistakes[0].parentTruncated);
+            for (const string& ancestor : {string(200000, 'p'), string(200, '\n') + "visible",
+                    string(99, 'p') + "\xc3\xa9", string(98, 'p') + "\xe6\x97\xa5"}) {
+                string fullParent = ancestor + ".[0].nested.";
+                auto r = parseConfig(Json{{ancestor, Json{{"", Json::array({Json{{"nested", Json{{"deny[3]", true}}}}})}}}}.dump());
+                string cleaned = refusalText(fullParent + "deny[3]");
+                if (cleaned.size() > 100) {
+                    size_t end = 100;
+                    while (end && (static_cast<unsigned char>(cleaned[end]) & 0xc0) == 0x80) --end;
+                    cleaned.resize(end);
+                }
+                expect("bounded parent preserves warning and note " + to_string(ancestor.size()),
+                    r.error.empty() && r.mistakes.size() == 1 && r.mistakes[0].parent.size() <= 40 &&
+                    r.warnings.back() == "\"" + cleaned + "\" is not a setting of this version; it is ignored" &&
+                    configMistakeNote(r.mistakes) == configMistakeNote({{"deny[3]", fullParent, ConfigMistakeKind::Unknown, ""}}));
+            }
             for (int count : {5, 6, 100}) {
                 string fixture = "{", expected = plural;
                 for (int i = 0; i < count; ++i) {

@@ -195,7 +195,8 @@ ConfigResult parseConfig(const string& text) {
         if (found.insert(parent + key).second)
             result.mistakes.push_back({key, parent, kind, suggestion});
     };
-    map<string, vector<Json>> refusalValues;
+    struct RefusalSeen { bool yes = false, no = false, other = false; };
+    map<string, RefusalSeen> refusalSeen;
     // Each open container keeps its path and the keys already seen in that object.
     struct Frame {
         string path, schema, key;
@@ -255,14 +256,32 @@ ConfigResult parseConfig(const string& text) {
             return;
         }
         // No displayed path is assembled for unrelated keys or unlisted findings.
-        string parent;
+        string parent, warningPath;
+        bool parentTruncated = false;
+        auto appendParent = [&](const string& part) {
+            // Warnings use the cleaned front; notes use the raw tail. Keep a
+            // few extra warning bytes so cleanKey can cut at a UTF-8 boundary.
+            if (warningPath.size() < 104) {
+                warningPath += refusalText(part);
+                if (warningPath.size() > 104) warningPath.resize(104);
+            }
+            if (parent.size() + part.size() > 40) {
+                parentTruncated = true;
+                if (part.size() >= 40) parent.clear();
+                else parent.erase(0, parent.size() + part.size() - 40);
+            }
+            parent.append(part, part.size() > 40 ? part.size() - 40 : 0, 40);
+        };
         for (size_t i = 0; i + 1 < stack.size(); ++i) {
             const auto& frame = stack[i];
-            if (frame.object) parent += (i == 0 ? "" : ".") + frame.key;
-            else parent += "[" + to_string(frame.index) + "]";
+            if (frame.object) {
+                if (i) appendParent(".");
+                appendParent(frame.key);
+            } else appendParent("[" + to_string(frame.index) + "]");
         }
-        parent += ".";
-        string message = quoteKey(parent + f.key) + " is not a setting of this version; it is ignored";
+        appendParent(".");
+        if (warningPath.size() < 104) warningPath += refusalText(f.key);
+        string message = quoteKey(warningPath) + " is not a setting of this version; it is ignored";
         auto kind = ConfigMistakeKind::Unknown;
         if (suggestion) {
             if (f.key == suggestion) {
@@ -276,7 +295,7 @@ ConfigResult parseConfig(const string& text) {
         result.warnings.push_back(std::move(message));
         lastUnknown = result.mistakes.size();
         result.mistakes.push_back({f.key, std::move(parent), kind,
-            kind == ConfigMistakeKind::Hint ? suggestion : ""});
+            kind == ConfigMistakeKind::Hint ? suggestion : "", 0, parentTruncated});
     };
     auto checkName = [&] {
         const auto& f = stack.back();
@@ -362,15 +381,12 @@ ConfigResult parseConfig(const string& text) {
             if (knownObject(parent) && !parent.seen.insert(parent.key).second)
                 warn("duplicate:" + path, quoteKey(path) + " is given twice; the last one counts");
             if (parent.root && refusalKey(parent.key) && !found.count(parent.key)) {
-                auto& earlier = refusalValues[parent.key];
-                if (any_of(earlier.begin(), earlier.end(), [&](const Json& previous) { return previous != value; })) {
+                auto& seen = refusalSeen[parent.key];
+                if (!value.is_boolean()) seen.other = true;
+                else if (value.get<bool>()) seen.yes = true;
+                else seen.no = true;
+                if (int(seen.yes) + int(seen.no) + int(seen.other) >= 2)
                     mistake(parent.key, "", ConfigMistakeKind::DifferentValues);
-                    earlier.clear(); // Further occurrences cannot add another finding.
-                } else if (!value.is_boolean() || earlier.empty()) {
-                    // Equal booleans need only one representative. Keep all other
-                    // JSON values: mixed integer/float equality can round values.
-                    earlier.push_back(value);
-                }
             }
         } else ++parent.index;
     };
@@ -449,7 +465,8 @@ string configMistakeNote(const vector<ConfigMistake>& mistakes) {
                   (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' || index))
                 name[j] = '?';
         }
-        if (length > 40) name = mistake.parent.empty() ? name + "..." : "..." + name;
+        if (length > 40 || mistake.parentTruncated)
+            name = mistake.parent.empty() ? name + "..." : "..." + name;
         if (i) text += ", ";
         text += "\"" + name + "\" (";
         switch (mistake.kind) {

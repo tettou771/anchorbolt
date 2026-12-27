@@ -11,6 +11,16 @@ bool restorePreviousBinaryWindows(const fs::path& binary, string& reason,
     reason.clear();
     fs::path old = binary.string() + ".old", prev = binary.string() + ".prev";
     error_code ec;
+    bool exists = fs::exists(binary, ec);
+    if (ec) { reason = "inspect " + binary.string() + ": " + ec.message(); return false; }
+    if (!exists) {
+        rename(prev, binary, ec);
+        if (!ec) return true;
+        reason = "rename " + prev.string() + " to binary: " + ec.message();
+        error_code statusError;
+        if (fs::exists(old, statusError)) reason += "; binary remains at " + old.string();
+        return false;
+    }
     fs::remove(old, ec);   // one that stays makes the next rename fail
     ec.clear();
     rename(binary, old, ec);
@@ -36,9 +46,28 @@ bool restorePreviousBinary(const fs::path& binary, string& reason) {
     error_code ec;
     // Keep the app's symlink (and the backup at the configured path), as the
     // update pipeline does. Stage next to the resolved target for one rename.
-    // Weakly: a build that failed late can have left no binary at all.
-    fs::path target = fs::weakly_canonical(binary, ec);
+    // Resolve even dangling links by hand: weakly_canonical leaves those at
+    // the link itself. Resolve each parent before interpreting relative links.
+    fs::path target = fs::absolute(binary, ec);
     if (ec) { reason = "resolve " + binary.string() + ": " + ec.message(); return false; }
+    for (size_t links = 0;; ++links) {
+        fs::path directory = fs::canonical(target.parent_path(), ec);
+        if (!ec && !fs::is_directory(directory, ec) && !ec)
+            ec = make_error_code(errc::not_a_directory);
+        if (ec) { reason = "resolve directory " + target.parent_path().string() + ": " + ec.message(); return false; }
+        target = directory / target.filename();
+        auto status = fs::symlink_status(target, ec);
+        if (ec == errc::no_such_file_or_directory) ec.clear();
+        if (ec) { reason = "inspect " + target.string() + ": " + ec.message(); return false; }
+        if (!fs::is_symlink(status)) break;
+        if (links == 40) {
+            reason = "resolve " + binary.string() + ": too many symbolic links";
+            return false;
+        }
+        fs::path next = fs::read_symlink(target, ec);
+        if (ec) { reason = "read symlink " + target.string() + ": " + ec.message(); return false; }
+        target = next.is_absolute() ? next : directory / next;
+    }
     fs::path prev = binary.string() + ".prev", tmp = target.string() + ".rollback";
     auto fail = [&](const string& operation, const error_code& error) {
         reason = operation + ": " + error.message();
