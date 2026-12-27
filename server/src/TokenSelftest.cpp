@@ -576,9 +576,12 @@ int cmdSelftest(const vector<string>& args) {
             DirectorySync sync;
             if (alreadyOwed) mintShare(dir.data(), {}, 600);
             auto before = registryDirectorySyncOwed(dir.file("apps"));
+            bool nested = false;
             fileutil::detail::directorySyncForTest = [&](const fs::path&) {
-                DirectorySync failed;
+                if (nested) { errno = EIO; return false; }
+                nested = true;
                 check("nested rename succeeds with a failed flush", !mintShare(dir.data(), {}, 600).empty());
+                nested = false;
                 check("nested flush records a newer generation", registryDirectorySyncOwed(dir.file("apps")) > before &&
                       lastRegistrySyncFailed());
                 return true;
