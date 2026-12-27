@@ -1573,7 +1573,11 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         Stored how;
         bool revoked = token::revokeAgent(dataDir.string(), id, &how);
         if (!revoked) {
-            if (how == Stored::NotFound) { res.status = 404; res.set_content("no such agent", "text/plain"); }
+            if (how == Stored::NotFound) {
+                g_agents.wake(id);   // the token may have been revoked by a command
+                res.status = 404;
+                res.set_content("no such agent", "text/plain");
+            }
             else operatorStored(res, how);
             if (!token::lastRegistrySyncFailed()) return;
         }

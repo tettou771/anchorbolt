@@ -530,6 +530,18 @@ def revocation(server):
     require(reply.ended - start < PROMPT, 'dashboard revocation did not wake at once')
     poll.client.close()
     report('PASS', 'f. dashboard revoke wakes held poll with 401 and no commands < %g s' % PROMPT)
+    v = server.venue('dashboard-revoke-missing')
+    poll = v.held(v.start())
+    server.cli('revoke', v.app)
+    start = time.monotonic()
+    reply = server.request('/api/admin/agent/revoke', {'id': v.app})
+    require(reply.status == 404, 'already-revoked agent did not return 404')
+    reply = poll.get(PROMPT)
+    refused(reply, 401)
+    held_closed(reply)
+    require(reply.ended - start < PROMPT, 'already-revoked agent did not wake at once')
+    poll.client.close()
+    report('PASS', 'f. dashboard revoke after CLI revoke returns 404 and wakes held poll with 401 and no commands < %g s' % PROMPT)
     callers = []
     for operation in ('revoke', 'new'):
         v = server.venue('cli-' + operation)
