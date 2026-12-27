@@ -104,7 +104,7 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 start_serve() {  # extra args
-    "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
+    "$SBIN" serve --open --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     # Up to 30 s by the clock (a loaded host can take a while), but give up
     # at once when serve exits (a port taken since pick_port, say).

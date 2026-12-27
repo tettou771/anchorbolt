@@ -35,6 +35,7 @@ AnchorBolt は 1 つのリポジトリから 2 つのバイナリをビルドし
 anchorbolt start -p myApp --server https://ops.example.com
 
 # on your server — the dashboard everyone looks at
+anchorbolt-server token operator new toru --role admin --data ./anchorbolt-data
 anchorbolt-server serve
 
 # on a fresh venue machine — clone + build the app from its repository
@@ -52,9 +53,12 @@ anchorbolt where     # what AnchorBolt keeps on this machine
 
 ```bash
 # the 30-second taste (two terminals on one machine)
-anchorbolt-server serve                       # open http://localhost:54722/
+anchorbolt-server token operator new me --role admin --data ./anchorbolt-data
+anchorbolt-server serve --data ./anchorbolt-data  # open http://localhost:54722/
 anchorbolt start -p myApp --server http://localhost:54722
 ```
+
+最初のコマンドで、オペレーターのトークンが一度だけ表示されます。ページに貼り付けてください。1台のマシンでサインインなしに試すときは、このコマンドを省いて `anchorbolt-server serve --open --bind 127.0.0.1` で起動します（`--open` では、オペレーターが未登録の間、ポートに接続できる人は全員 admin です）。
 
 ## どう作られているか
 

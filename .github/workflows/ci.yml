@@ -140,7 +140,7 @@ jobs:
           "$venue" random-selftest
           "$server" json-selftest
           "$venue" json-selftest
-          # Which Host values serve answers without a login.
+          # Which Host values serve answers in open mode.
           "$server" host-selftest
           # The venue's CPU % arithmetic (health poll).
           "$venue" cpu-selftest
@@ -208,7 +208,7 @@ jobs:
           server="$PWD/server/bin/anchorbolt-server"
           work=$(mktemp -d "$PWD/venue/build-ci/serve.XXXXXX")
           export XDG_STATE_HOME="$work/state"
-          "$server" serve --data "$work/data" --port 18731 --bind 127.0.0.1 > "$work/serve.log" 2>&1 &
+          "$server" serve --open --data "$work/data" --port 18731 --bind 127.0.0.1 > "$work/serve.log" 2>&1 &
           pid=$!
           ok=
           for ((i=0; i<30; i++)); do
@@ -600,7 +600,7 @@ jobs:
           "$venue" random-selftest
           "$server" json-selftest
           "$venue" json-selftest
-          # Which Host values serve answers without a login.
+          # Which Host values serve answers in open mode.
           "$server" host-selftest
           # The venue's CPU % arithmetic (health poll).
           "$venue" cpu-selftest

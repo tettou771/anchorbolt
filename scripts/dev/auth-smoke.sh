@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Dashboard auth smoke test over real HTTP. curl plays the browser. Checks:
+#   0. default sign-in, first-operator setup, venue access before registration,
+#      --open, compatibility flag and contradictory flags
 #   a. https public URL: __Host- cookies, attributes, plain-cookie expiry,
 #      exact names, duplicates, and server-side revocation of old sessions
 #   b. every Dashboard route in auth-selftest --routes rejects an anonymous
@@ -18,6 +20,7 @@ set +x
 set -u
 
 source "$(cd "$(dirname "$0")" && pwd)/lib/portable.sh"
+source "$(cd "$(dirname "$0")" && pwd)/lib/proto.sh"
 
 SBIN=${1:-${ANCHORBOLT_SERVER:-$(ab_bin "$(cd "$(dirname "$0")/../.." && pwd)/server" anchorbolt-server)}}
 if [ ! -x "$SBIN" ]; then
@@ -134,7 +137,86 @@ login() {
 login_ok() { is "$CODE" 200 && [[ "$SESSION" == os-* ]]; }
 apps() { req "$@" "$URL/api/apps"; }
 
-OP=$("$SBIN" token operator new smoke --role admin --data "$DATA" 2> "$T/operator.err" | grep -o 'op-[0-9a-f]*')
+log "Default: no operator, sign-in required"
+DATA="$T/default data"
+mkdir -p "$DATA/state"
+# A locally issued pairing code is redeemable before any operator exists.
+python3 -I - "$DATA/state/codes.json" <<'PYCODE'
+import json, sys, time
+with open(sys.argv[1], "w") as f:
+    json.dump({"483201": {"kind": "pair", "subject": "paired", "expires": int(time.time()) + 600}}, f)
+PYCODE
+serve
+apps
+check "default: wall API requires sign-in" is "$CODE" 401
+req "$URL/api/admin/operators"
+check "default: admin API requires sign-in" is "$CODE" 401
+req -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' "$URL/mcp"
+check "default: MCP requires sign-in" is "$CODE" 401
+req -H 'Content-Type: application/json' -d '{"name":"anonymous","role":"admin"}' "$URL/api/admin/operator/new"
+check "default: anonymous operator creation refused" is "$CODE" 401
+check "refused creation leaves no operator registry" test ! -e "$DATA/config/operators.json"
+req -H 'Content-Type: application/json' -d '{}' "$URL/api/admin/share/new"
+check "default: anonymous share creation refused" is "$CODE" 401
+req "$URL/api/login/options"
+check "default: login options are public" is "$CODE" 200
+check "default: setup hint says no operator exists" body_is '.operators == false'
+req -H 'Host: unrecognised.invalid' "$URL/api/apps"
+check "closed mode has no Host 421" is "$CODE" 401
+
+AGENT=$("$SBIN" token agent new before-login --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+check "venue token minted without operator" test -n "$AGENT"
+NOW=$(ab_date now ms)
+VER=$("$SBIN" --version | awk '{print $2}')
+python3 -I "$(dirname "$0")/abwire.py" frames "$T/before.frames" \
+    '{'"$AB_PROTO_JSON"',"version":"'"$VER"'","spool":"before-login","from":1,"sentAt":'"$NOW"'}' \
+    '{"seq":1,"at":'"$NOW"',"kind":"heartbeat"}' 'json:{"app":{"marker":"before-login"}}'
+req -H "Authorization: Bearer $AGENT" -H 'Content-Type: application/vnd.anchorbolt.frames' \
+    --data-binary @"$T/before.frames" "$URL/api/v/before-login/records"
+check "default: records work before any operator exists" is "$CODE" 200
+check "default: heartbeat is acknowledged" body_is '.ok == true and .spool == "before-login" and .seq == 1'
+req -H "Authorization: Bearer $AGENT" -H 'Content-Type: application/json' \
+    -d '{'"$AB_PROTO_JSON"',"version":"'"$VER"'","run":"before-login","uptime":1,"ack":[],"results":[]}' \
+    "$URL/api/v/before-login/control"
+check "default: control poll works before any operator exists" is "$CODE" 200
+check "default: control poll returns a venue reply" body_is '.cmds == []'
+req -H 'Content-Type: application/json' -d '{'"$AB_PROTO_JSON"',"code":"483201"}' "$URL/api/v/pair"
+check "default: pairing code works before any operator exists" is "$CODE" 200
+check "pairing returns a venue token" body_is '.ok == true and .app == "paired" and (.token | startswith("tc-"))'
+
+COMMAND=$(grep '^anchorbolt-server token operator new <name> --role admin --data ' "$T/serve.log" | tail -1)
+check "startup logs full command with quoted absolute data path" is "$COMMAND" \
+    "anchorbolt-server token operator new <name> --role admin --data \"$DATA\""
+mkdir -p "$T/cli"
+ln -s "$SBIN" "$T/cli/anchorbolt-server"
+# Run the logged line in a shell, replacing only its name placeholder.
+if [ -n "$COMMAND" ] && PATH="$T/cli:$PATH" bash -c "${COMMAND/<name>/smoke}" > "$T/operator.out"
+then result PASS "logged command creates the first operator"
+else result FAIL "logged command could not create the first operator"; finish
+fi
+OP=$(grep -o 'op-[0-9a-f]*' "$T/operator.out")
+LOGIN_BODY=$(jq -nc --arg token "$OP" '{token:$token}')
+SESSION_NAME=abtoken
+login
+apps -H "Cookie: abtoken=$SESSION"
+check "created operator signs in without a restart" is "$CODE" 200
+req "$URL/api/login/options"
+check "setup hint disappears once an operator exists" body_is 'has("operators") | not'
+stop_serve
+
+serve --open
+for path in /api/apps /api/admin/operators; do
+    req "$URL$path"
+    check "--open with operators: $path requires sign-in" is "$CODE" 401
+done
+req -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' "$URL/mcp"
+check "--open with operators: MCP requires sign-in" is "$CODE" 401
+req "$URL/api/login/options"
+check "--open with operators: no setup hint" body_is 'has("operators") | not'
+check "--open with operators logs one warning" is \
+    "$(grep -Fc -- '--open has no effect: operators are registered, so a sign-in is required' "$T/serve.log")" 1
+stop_serve
+
 check "admin operator created" [ -n "$OP" ]
 [ -n "$OP" ] || finish
 LOGIN_BODY=$(jq -nc --arg token "$OP" '{token:$token}')
@@ -317,7 +399,18 @@ stop_serve
 
 log "D: first operator in open mode"
 DATA=$T/open-data
-serve
+serve --open
+apps
+check "--open without operators admits the dashboard" is "$CODE" 200
+req "$URL/api/admin/operators"
+check "--open without operators admits admin routes" is "$CODE" 200
+req -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' "$URL/mcp"
+check "--open without operators admits MCP" is "$CODE" 200
+req "$URL/api/login/options"
+check "open mode has no setup hint" body_is 'has("operators") | not'
+req -H 'Host: unrecognised.invalid' "$URL/api/apps"
+check "open mode refuses an unknown Host" is "$CODE" 421
+check "open startup warning" grep -Fq -- '--open: no sign-in, anyone who can reach this port is admin (see --bind)' "$T/serve.log"
 req -c "$T/bootstrap.jar" -H 'Content-Type: application/json' \
     -d '{"name":"first","role":"admin"}' "$URL/api/admin/operator/new"
 check "open mode creates the first operator" is "$CODE" 200
@@ -327,5 +420,28 @@ req -b "$T/bootstrap.jar" "$URL/api/me"
 check "first operator is signed in" is "$CODE" 200
 check "first operator has the chosen name and role" body_is '.name == "first" and .role == "admin"'
 stop_serve
+
+log "E: compatibility flag and contradictory flags"
+DATA=$T/compat-data
+serve --require-auth
+for path in /api/apps /api/admin/operators; do
+    req "$URL$path"
+    check "--require-auth: $path requires sign-in" is "$CODE" 401
+done
+req -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' "$URL/mcp"
+check "--require-auth: MCP requires sign-in" is "$CODE" 401
+req "$URL/api/login/options"
+check "--require-auth: setup hint" body_is '.operators == false'
+check "--require-auth adds no flag message" is "$(grep -Fc -- '--require-auth' "$T/serve.log")" 0
+stop_serve
+for order in open-first auth-first; do
+    FLAGS=(--open --require-auth)
+    if [ "$order" = auth-first ]; then FLAGS=(--require-auth --open); fi
+    ab_timeout 10 "$SBIN" serve "${FLAGS[@]}" --data "$T/contradiction-$order" > "$T/contradiction.out" 2>&1
+    check "$order exits 1" is "$?" 1
+    check "$order exact diagnostic" is "$(cat "$T/contradiction.out")" \
+        'anchorbolt-server serve: --open and --require-auth contradict each other'
+    check "$order writes no data" test ! -e "$T/contradiction-$order"
+done
 
 finish

@@ -303,7 +303,7 @@ cmd() {
     curl -s --max-time 15 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/command/smoke"
 }
 start_serve() {
-    "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
+    "$SBIN" serve --open --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
 }
 deep_health() {  # apps MODE; spool; history

@@ -12,7 +12,7 @@
 # kind the server does not know, and a venue against a server without /api/v;
 # thumbnail timing in /api/apps (thumbAgeSec, thumbEverySec) and
 # Cache-Control: no-store on API replies. Also: a second serve on the same
-# port refuses to start. Last, the Host names serve answers without a login,
+# port refuses to start. Last, the Host names serve answers in open mode,
 # and that an operator turns that check off.
 # d2. cuts the last spool rows the server holds (and any it never got) to
 # simulate power loss, then restarts.
@@ -208,8 +208,9 @@ touch "$T/notify.jsonl"
 
 # Remote desktop links off: the venue then sends no remote-desktop records
 # (stored in memory only, no row), so every seq is a row or an image file.
-start_serve() {
-    "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --remote-desktop-links off \
+start_serve() {   # SBIN is an older binary in one section
+    ab_serve_open_args "$SBIN"
+    "$SBIN" serve ${AB_SERVE_OPEN[@]+"${AB_SERVE_OPEN[@]}"} --data "$DATA" --port "$PORT" --bind 127.0.0.1 --remote-desktop-links off \
         --notify-within "$NOTIFY_WITHIN" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     local end=$((SECONDS + 60))
@@ -380,7 +381,7 @@ start_serve
 # first and take half its requests. (A serve stopped and started again at
 # once on the same port, over TIME_WAIT leftovers, is c. and e. below.)
 log "0. a second serve on the same port is refused"
-"$SBIN" serve --data "$T/data-second" --port "$PORT" --bind 127.0.0.1 --remote-desktop-links off \
+"$SBIN" serve --open --data "$T/data-second" --port "$PORT" --bind 127.0.0.1 --remote-desktop-links off \
     > "$T/serve2.log" 2>&1 &
 SERVE2_PID=$!; ab_track_pid "$SERVE2_PID"
 if ! ab_wait_pid "$SERVE2_PID" 30; then
@@ -972,7 +973,9 @@ else
         kill -TERM "$D4_SERVE_PID"; ab_wait_or_fail "$D4_SERVE_PID" 20; wait "$D4_SERVE_PID" 2>/dev/null
         d4_require "snapshot 0.13.0 spool" d4_check snapshot > "$D4_CASE/last"
         D4_BIN=$BIN
-        "$SBIN" serve --data "$D4_DATA" --port "$D4_UPGRADE_PORT" --bind 127.0.0.1 --remote-desktop-links off \
+        ab_serve_open_args "$SBIN"
+        "$SBIN" serve ${AB_SERVE_OPEN[@]+"${AB_SERVE_OPEN[@]}"} --data "$D4_DATA" --port "$D4_UPGRADE_PORT" \
+            --bind 127.0.0.1 --remote-desktop-links off \
             >> "$D4_CASE/serve.log" 2>&1 &
         D4_SERVE_PID=$!; ab_track_pid "$D4_SERVE_PID"
         d4_require "upgraded serve ready" ab_wait_until 30 curl -sf --max-time 2 -o /dev/null "$D4_URL/"
@@ -1619,7 +1622,7 @@ kill $LIMIT_PID; ab_wait_or_fail $LIMIT_PID 20; wait $LIMIT_PID 2>/dev/null; LIM
 [ $FF -eq 0 ] && result PASS "l. a lowered proxy limit: the measure is taken again, the big record held" \
               || result FAIL "l. a lowered proxy limit: the measure is taken again, the big record held ($FF)"
 
-log "m. without a login serve answers only to its own names; venue endpoints and a server with operators are not affected"
+log "m. open mode answers only to its own names; venue endpoints and a server with operators are not affected"
 FF=0
 # $1 = Host header ("" = curl's own), rest = curl arguments; the status.
 st() { local h=$1; shift; curl -s -o /dev/null -w '%{http_code}' ${h:+-H "Host: $h"} "$@"; }
@@ -1654,7 +1657,7 @@ expect "venue whoami with another Host is answered" \
 "$SBIN" token operator new hostcheck --role viewer --data "$DATA" > /dev/null
 expect "with an operator, another Host gets the login's 401 (/ is the page: 200)" \
     "$(st other.example "$URL/") $(st other.example "$URL/api/apps") $(mcp other.example)" '^200 401 401$'
-[ $FF -eq 0 ] && result PASS "m. Host names without a login" || result FAIL "m. Host names without a login ($FF)"
+[ $FF -eq 0 ] && result PASS "m. Host names in open mode" || result FAIL "m. Host names in open mode ($FF)"
 
 log "n. notification rate limits, pacing and queue collapse"
 FF=0
@@ -1758,7 +1761,7 @@ fi
 
 log "o. unreadable registries: live cache, startup refusal, repair and first start"
 FF=0
-# Earlier sections may have enabled operator auth. Use a real admin session.
+# Earlier sections may have registered operators. Use a real admin session.
 O_OP=$("$SBIN" token operator new registrycheck --role admin --data "$DATA" | grep -o 'op-[0-9a-f]*' | head -1)
 expect "registry admin login" \
     "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -c "$T/o.cookies" \

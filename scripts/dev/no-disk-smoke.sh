@@ -170,7 +170,7 @@ export APP_PIDFILE=$T/app.pid APP_ALERTFILE=$T/alert
 
 start_serve() {
     # Its own state dir: serve's pointer file must not count as a venue write.
-    HOME=$T/serve-home XDG_CONFIG_HOME=$T/serve-config XDG_STATE_HOME=$T/serve-state "$SBIN" serve --data "$DATA" --port "$PORT" \
+    HOME=$T/serve-home XDG_CONFIG_HOME=$T/serve-config XDG_STATE_HOME=$T/serve-state "$SBIN" serve --open --data "$DATA" --port "$PORT" \
         --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     local deadline=$((SECONDS + 30))

@@ -323,7 +323,7 @@ printf '[{"url":"http://127.0.0.1:%s/hook"}]\n' "$HOOK_PORT" > "$DATA/config/not
 python3 -I "$T/hook.py" "$HOOK_PORT" "$T/notify.jsonl" > "$T/hook.log" 2>&1 &
 HOOK_PID=$!
 await 45 http "http://127.0.0.1:$HOOK_PORT/" >/dev/null 2>&1 || fatal 'setup: hook did not start'
-ANCHORBOLT_TEST_MSG_WINDOW_SEC=10 "$SBIN" serve --data "$DATA" --port "$PORT" \
+ANCHORBOLT_TEST_MSG_WINDOW_SEC=10 "$SBIN" serve --open --data "$DATA" --port "$PORT" \
     --bind 127.0.0.1 --remote-desktop-links off --messages-per-min 5 >> "$T/serve.log" 2>&1 &
 SERVE_PID=$!
 await 45 api /api/apps >/dev/null 2>&1 || fatal 'setup: server did not start'

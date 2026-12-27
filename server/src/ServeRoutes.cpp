@@ -500,9 +500,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         return token::verify(d, appId, h.substr(prefix.size()), unreadable);
     };
 
-    // Dashboard authentication: with any operator registered, every read and
-    // command endpoint wants the login cookie. The cookie carries the token
-    // itself (HttpOnly — set by /api/login, sent automatically by <img> tags
+    // Dashboard authentication: every read and command endpoint wants a login
+    // cookie unless --open is set and no operator is registered. It carries a
+    // session token (HttpOnly — set by /api/login, sent automatically by <img> tags
     // too, which Authorization headers can't do); verification re-hashes per
     // request, so revoking an operator locks them out on their next poll.
     // Two cookies: abtoken is the real login (persistent), abshare is a share
@@ -519,7 +519,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     auto requireRole = [dataDir, cookieToken](const httplib::Request& req,
                                               httplib::Response& res, int minRank) {
         string d = dataDir.string();
-        if (!token::operatorsEnabled(d)) return true;
+        if (!token::signInRequired(d)) return true;
         auto op = verifyRequestOperator(d, cookieToken(req, res), res);
         if (res.status == 500) return false;
         if (op && token::roleRank(op->role) >= minRank) return true;
@@ -532,11 +532,11 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
 
     // Commands and approvals come from a signed-in dashboard session ("os-...",
     // minted by /api/login or a login code), not from an operator token that
-    // was placed in the cookie by hand. Open mode (no operators) is unaffected.
+    // was placed in the cookie by hand. Open mode (--open and no operators) is unaffected.
     auto requireSession = [dataDir, cookieToken, requireRole](const httplib::Request& req,
                                                               httplib::Response& res, int minRank) {
         if (!requireRole(req, res, minRank)) return false;
-        if (!token::operatorsEnabled(dataDir.string())) return true;
+        if (!token::signInRequired(dataDir.string())) return true;
         string credential = cookieToken(req, res);
         if (res.status == 500) return false;
         if (credential.rfind("os-", 0) != 0) {
@@ -551,7 +551,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // filtering; role gating stays with requireRole above.
     auto currentOp = [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res)
         -> optional<token::Operator> {
-        if (!token::operatorsEnabled(dataDir.string())) return nullopt;  // open mode
+        if (!token::signInRequired(dataDir.string())) return nullopt;  // open mode
         auto op = verifyRequestOperator(dataDir.string(), cookieToken(req, res), res);
         if (!op && res.status != 500) {
             res.status = 401;
@@ -665,7 +665,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         return httplib::Server::HandlerResponse::Handled;
     });
 
-    // Without a login (no operator, no --require-auth) every route answers
+    // In open mode (--open and no operator) dashboard routes answer
     // anyone, so the request must name this server by an IP address,
     // localhost, this machine's own name or the host of --public-url
     // (HostCheck.h); anything else gets a 421. Decided per request, so
@@ -679,7 +679,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         else if (req.path == "/auth/oidc/login") oidcHeaders(res, false);
         if (req.path.rfind(proto::kPrefix, 0) == 0) return httplib::Server::HandlerResponse::Unhandled;
         string host = req.get_header_value("Host");
-        if (hostcheck::allowed(host, names) || token::operatorsEnabled(dataDir.string()))
+        if (hostcheck::allowed(host, names) || token::signInRequired(dataDir.string()))
             return httplib::Server::HandlerResponse::Unhandled;
         constexpr size_t kMaxRefusedHosts = 32;
         static mutex m;
@@ -702,8 +702,14 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     });
 
     // The login overlay keeps token/code login alongside optional OIDC.
-    routes.Get("/api/login/options", [oidcClient](const httplib::Request&, httplib::Response& res) {
-        res.set_content(Json({{"oidc", bool(oidcClient)}}).dump(), "application/json");
+    routes.Get("/api/login/options", [oidcClient, dataDir](const httplib::Request&, httplib::Response& res) {
+        Json options = {{"oidc", bool(oidcClient)}};
+        if (token::signInRequired(dataDir.string())) {
+            bool unreadable = false;
+            auto operators = token::listOperators(dataDir.string(), &unreadable);
+            if (!unreadable && operators.empty()) options["operators"] = false;
+        }
+        res.set_content(options.dump(), "application/json");
     });
     routes.Get("/auth/oidc/login", [oidcClient](const httplib::Request& req, httplib::Response& res) {
         if (!oidcClient) { oidcPage(res, 404, "Not found"); return; }
@@ -873,7 +879,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         rank = 3;
         string d = dataDir.string();
         op.reset();  // nullopt = open mode / full visibility
-        if (token::operatorsEnabled(d)) {
+        if (token::signInRequired(d)) {
             string tok;
             string h = req.get_header_value("Authorization");
             if (h.rfind("Bearer ", 0) == 0) tok = h.substr(7);
@@ -988,7 +994,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         string d = dataDir.string();
         // commands: the command groups this server sends (--allow-commands);
         // the dashboard hides the controls of the others.
-        if (!token::operatorsEnabled(d)) {
+        if (!token::signInRequired(d)) {
             res.set_content(Json({{"open", true}, {"commands", allowedGroupsJson()},
                                   {"liveIdleSec", g_liveIdleSec}}).dump(),
                             "application/json");
@@ -1190,7 +1196,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!requireSession(req, res, 2)) return;
         auto op = currentOp(req, res);
         if (res.status >= 400) return;
-        if (op && !op->scope.empty()) {
+        if (op && (op->scopeInvalid || !op->scope.empty())) {
             res.status = 403;
             res.set_content("only an operator who sees every app can change this", "text/plain");
             return;
@@ -1239,7 +1245,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         auto op = currentOp(req, res);
         if (res.status >= 400) return;
         string d = dataDir.string();
-        bool decider = !token::operatorsEnabled(d) ||
+        bool decider = !token::signInRequired(d) ||
                        (op && token::roleRank(op->role) >= 2 && cookieToken(req, res).rfind("os-", 0) == 0);
         if (res.status == 500) return;
         int64_t now = time(nullptr);
@@ -2710,7 +2716,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         // same checks as at the open, every kLiveStreamCheckSec, outside the
         // lock (they read the token registry from disk).
         auto stillAllowed = [d = dataDir.string(), tok = std::move(credential), id]() {
-            if (!token::operatorsEnabled(d)) return true;
+            if (!token::signInRequired(d)) return true;
             auto op = token::verifyOperator(d, tok);
             return op && token::roleRank(op->role) >= kLiveMinRank && opSeesApp(op, d, id);
         };

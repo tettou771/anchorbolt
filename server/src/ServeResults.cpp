@@ -129,7 +129,7 @@ string dumpSafeS(const Json& j) {
 // history, check health series, and — with the operator role — restart the
 // app or call its own MCP tools through the command channel. Auth: Bearer
 // operator token (viewer = read-only tools, operator+ = restart/app_call);
-// open mode when no operators are registered.
+// open mode only with --open and no operators registered.
 
 Json mcpText(const string& s) {
     return Json{{"content", Json::array({Json{{"type", "text"}, {"text", s}}})}};

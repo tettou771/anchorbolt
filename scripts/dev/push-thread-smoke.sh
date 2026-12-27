@@ -101,7 +101,7 @@ chmod +x "$T/app/smokeapp"
 export APP_PIDFILE=$T/app.pid
 
 start_serve() {
-    "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
+    "$SBIN" serve --open --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     ab_wait_until 30 curl -s --max-time 2 -o /dev/null "$URL/" && return 0
     result FAIL "precondition: serve did not come up within 30 s; see $T/serve.log"

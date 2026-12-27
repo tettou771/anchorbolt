@@ -340,7 +340,38 @@ mutex g_codeGuardMutex;
 int g_codeFails = 0;
 chrono::steady_clock::time_point g_codeWindowStart;
 
+string signInStartupText(const fs::path& dataDir, bool open, bool operators, bool unreadable) {
+    if (unreadable) return "the operator registry cannot be read: dashboard access is refused";
+    if (open) return operators
+        ? "--open has no effect: operators are registered, so a sign-in is required"
+        : "--open: no sign-in, anyone who can reach this port is admin (see --bind)";
+    if (operators) return "";
+    fs::path absolute = fs::absolute(dataDir);
+    while (absolute != absolute.root_path() && absolute.filename().empty())
+        absolute = absolute.parent_path();
+    string path = absolute.string();
+    string safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./:-";
+#ifdef _WIN32
+    safe += '\\';
+#endif
+    if (path.find_first_not_of(safe) != string::npos) {
+        string quoted = "\"";
+        for (char c : path) {
+#ifndef _WIN32
+            if (c == '\\' || c == '"' || c == '$' || c == '`') quoted += '\\';
+#endif
+            quoted += c;
+        }
+        path = quoted + "\"";
+    }
+    return "no operators yet: the dashboard and its API answer nobody until one is created. Create the first one with:\n"
+           "anchorbolt-server token operator new <name> --role admin --data " + path +
+           "\n--open runs without a sign-in while no operator is registered; venues are unaffected. "
+           "No restart is needed: paste the token into the page.";
+}
+
 bool parseArgs(const vector<string>& args, ServeOptions& opt) {
+    bool requireAuth = false;
     for (size_t i = 0; i < args.size(); ++i) {
         const string& a = args[i];
         auto next = [&](const char* flag) -> optional<string> {
@@ -390,7 +421,8 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
                 return false;
             }
         }
-        else if (a == "--require-auth")      { opt.requireAuth = true; }
+        else if (a == "--open")              { opt.open = true; }
+        else if (a == "--require-auth")      { requireAuth = true; }
         else if (a == "--public-url") {
             auto v = next("--public-url"); if (!v) return false;
             opt.publicUrl = *v;
@@ -499,6 +531,10 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
             cerr << "anchorbolt-server serve: unknown option '" << a << "'" << endl;
             return false;
         }
+    }
+    if (opt.open && requireAuth) {
+        cerr << "anchorbolt-server serve: --open and --require-auth contradict each other" << endl;
+        return false;
     }
     string reason, warning;
     opt.oidcConfig.publicUrl = opt.publicUrl;
@@ -663,7 +699,7 @@ int cmdServe(const vector<string>& args) {
 #ifndef _WIN32
     umask(077);   // new data files (registries, logs, images) are owner-only
 #endif
-    token::setRequireAuth(opt.requireAuth);
+    token::setOpenAllowed(opt.open);
 
     error_code ec;
     fs::create_directories(dataDir, ec);
@@ -804,7 +840,7 @@ int cmdServe(const vector<string>& args) {
             this_thread::sleep_for(chrono::milliseconds(50));
         while (!g_stop) {
             // Notice operators created by the CLI even when no requests arrive.
-            token::operatorsEnabled(dataDir.string());
+            token::signInRequired(dataDir.string());
             enum Kind { Quiet, Offline, Online, Kuma };
             struct Ev { string id; Kind kind; string text; };   // Quiet: a log line
             vector<Ev> events;
@@ -975,7 +1011,7 @@ int cmdServe(const vector<string>& args) {
                             << " HTTP worker threads"
                             << (opt.maxHeldPolls > 0 ? ", up to " + to_string(opt.maxHeldPolls) + " held control polls" : "")
                             << ", " << configuredBacklogText(backlog)
-                            << (opt.requireAuth ? ", auth required" : "") << ")";
+                            << ")";
     if (proto::processRange().min < opt.protoRange.min)
         logNotice("anchorbolt") << "venues older than protocol " << proto::to_string(opt.protoRange.min)
                                 << " are refused (--proto-min)";
@@ -999,16 +1035,10 @@ int cmdServe(const vector<string>& args) {
                                    " (--remote-desktop-links off)";
     bool operatorsUnreadable = false;
     Json operators = token::listOperators(dataDir.string(), &operatorsUnreadable);
-    if (operatorsUnreadable) {
-        logError("anchorbolt") << "the operator registry cannot be read: dashboard access is refused";
-    } else if (operators.empty()) {
-        if (opt.requireAuth)
-            logNotice("anchorbolt") << "require-auth: no operators yet - the dashboard refuses "
-                                       "everyone until one is created (anchorbolt-server token operator new)";
-        else
-            logNotice("anchorbolt") << "no operators registered: the dashboard is open to anyone "
-                                       "who can reach this port (see --require-auth, --bind)";
-    }
+    string signInText = signInStartupText(dataDir, opt.open, !operators.empty(), operatorsUnreadable);
+    if (operatorsUnreadable) logError("anchorbolt") << signInText;
+    else if (opt.open) logWarning("anchorbolt") << signInText;
+    else if (!signInText.empty()) logNotice("anchorbolt") << signInText;
     // Dual-stack listen: Windows resolves `localhost` to ::1 first, so an
     // IPv4-only listener made agent POSTs fail silently there. "::" with the httplib
     // default v6only=false accepts both stacks; fall back to plain IPv4 on

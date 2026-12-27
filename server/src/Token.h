@@ -29,7 +29,7 @@
 //   config/operators.json  {name: {id, role, hash, created, scope?, oidc?: {iss, sub}}}
 //     humans (and AIs) at the dashboard. Roles: viewer (read-only),
 //     operator (+ restart/update/tools/clear), admin (+ token management).
-//     Any registered => the dashboard requires login (cookie). Optional
+//     The dashboard requires login unless explicitly open with none registered. Optional
 //     "scope" narrows what an operator sees (groups / app:<id>). "id" is
 //     random and stays through a renew: it tells an operator from a later
 //     one with the same name (missing in older files until it is needed).
@@ -44,11 +44,12 @@
 //                          — single-use pairing / login codes (10 min TTL)
 //   state/oauth.json       AI clients connected over OAuth (see OAuth.h)
 //
-// Tokens are shown once; only SHA-256 hashes are stored. A missing operator
-// registry opens the dashboard only until operators have been seen; a readable
-// empty registry opens it again, unless `serve --require-auth`. An unreadable
-// registry denies access. All registry writes are atomic (temp file + rename), and
-// operators, sessions and codes use operators.lock -> sessions.lock -> codes.lock
+// Tokens are shown once; only SHA-256 hashes are stored. With `serve --open`,
+// a missing operator registry opens the dashboard only until operators have
+// been seen; a readable empty registry opens it again. Without --open it stays
+// closed. An unreadable registry denies access. All registry writes are atomic
+// (temp file + rename), and operators, sessions and codes use
+// operators.lock -> sessions.lock -> codes.lock
 // in the data dir. Binding changes, removal and replacement end sessions and
 // login codes under those locks. shares.lock and apps.lock cover shares and the
 // app roster, each held alone.
@@ -144,19 +145,19 @@ tc::Json listAgents(const std::string& dataDir, bool* unreadable = nullptr);
 struct Operator {
     std::string name;
     std::string role;                 // "viewer" | "operator" | "admin"
-    std::vector<std::string> scope;   // group names or "app:<id>"; empty = all
+    std::vector<std::string> scope;   // group names or "app:<id>"; valid empty = all
     std::string id;                   // operators.json "id"; empty for a share link
     std::string via;                  // the AI client asking on their behalf (OAuth), else empty
+    bool scopeInvalid = false;        // an invalid stored scope allows no apps
 };
 
-// Never fall back to open mode: with no operators registered every call that
-// needs a role is refused until one is created (`serve --require-auth`).
-void setRequireAuth(bool on);
+// Allow anonymous dashboard access while no operator is registered. Default: false.
+void setOpenAllowed(bool on);
 
-// True when the dashboard requires login: any operator is registered, or
-// require-auth is on, or operators.json cannot be read or disappears after
-// operators were seen. A readable empty registry allows open mode again.
-bool operatorsEnabled(const std::string& dataDir);
+// True unless open access is allowed and the registry is empty or never existed.
+// Unreadable or missing after operators were seen stays closed. A readable empty
+// registry allows open mode again only with setOpenAllowed(true).
+bool signInRequired(const std::string& dataDir);
 
 // Who is this token? Accepts operator tokens AND login-code session tokens
 // (resolved back to their operator, so revoking the operator kills sessions).
@@ -217,8 +218,8 @@ std::string displayName(const std::string& name, const std::string& via);
 // viewer=1 operator=2 admin=3; unknown=0. For "at least this role" checks.
 int roleRank(const std::string& role);
 
-// Visibility test: true when the operator's scope is empty (sees all), or the
-// app's group is listed, or "app:<appId>" is listed.
+// Visibility test: false for an invalid stored scope; otherwise true when the
+// scope is empty, the app's group is listed, or "app:<appId>" is listed.
 bool inScope(const Operator& op, const std::string& appId,
              const std::string& group);
 
@@ -227,7 +228,8 @@ bool inScope(const Operator& op, const std::string& appId,
 // Replacing makes a new operator: the AI clients the old one had connected stop
 // working, sessions and login codes end, and any OpenID Connect binding is dropped.
 // With session, keep this browser signed in when requester is a live os- session
-// of name, or when creating the first operator. Other sessions still end.
+// of name, or when creating the first operator in open mode. Other sessions
+// still end.
 // *session is empty unless the whole change succeeds. With denied, re-check the
 // requesting admin under the locks (except in open mode); refusal sets *denied
 // and NotFound without changing anything. Omit denied for unchecked CLI use.

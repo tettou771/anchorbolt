@@ -174,10 +174,11 @@ PY
 }
 start_serve() {  # binary, range (empty for old binary), extra arguments
     local b=$1 range=$2; shift 2
+    ab_serve_open_args "$b" || { echo "cannot read serve help" >&2; exit 1; }
     (
         if [ -n "$range" ]; then export ANCHORBOLT_TEST_PROTO_RANGE=$range
         else unset ANCHORBOLT_TEST_PROTO_RANGE; fi
-        exec "$b" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@"
+        exec "$b" serve ${AB_SERVE_OPEN[@]+"${AB_SERVE_OPEN[@]}"} --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@"
     ) >> "$CASE/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     require "$APP: serve ready (see $CASE/serve.log)" ab_wait_until 30 server_ready

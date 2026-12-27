@@ -1025,7 +1025,7 @@ by itself if the server stops asking for 10 s).
 Live needs the operator role or higher, because it comes with control: the
 poll, the stream (and its re-check while open) and `/view` answer 403 to a
 viewer or a share link, and the dashboard shows them no Live button. Open
-mode (no operators) lets everyone watch, as with every other role check.
+mode (`--open` and no operators) lets everyone watch, as with every other role check.
 
 **Capture in flight.** One `tc_get_screenshot` takes 2–5 of the app's frames
 (capture on the next frame, fence, encode on a worker: 30–80 ms measured),
@@ -1349,19 +1349,29 @@ impersonation of another id. An app with no `--server` skips all of this
 humans (and AIs) at the dashboard. Roles: **viewer** (read-only), **operator**
 (+ restart / update / reboot / control / alert-clear), **admin** (+ the settings page).
 Live view needs operator or admin, because it comes with control.
-This class *does* have an open mode: with no operator registered the dashboard
-is open (the bootstrap path, so you can reach the settings page to mint the
-first admin). While it is open, serve answers only requests addressed to an IP
-address, `localhost`, the machine's own host name (also with `.local`) or the
-host of `--public-url`; any other `Host` gets `421` (venue endpoints under
-`/api/v/` are not affected). With any operator registered, the dashboard requires login.
-If its operator registry disappears while serve runs, sign-in stays required;
-removing the last operator with the tool opens it again while the readable
-empty registry remains.
-`serve --require-auth` removes the open mode: with no operator registered every
-call that needs a role is refused until one is created with
-`anchorbolt-server token operator new`. An `operators.json` that exists but cannot be
-read (corrupt, not a JSON object) always denies access, and is logged. Use
+Sign-in is required by default, including when `config/operators.json` is empty
+or has never existed. Until an operator is created, protected dashboard routes,
+`/mcp` and share creation answer 401. The public `GET /api/login/options` adds
+`"operators": false` only when sign-in is required and the registry is readable
+and empty or never existed. Otherwise the field is absent, including on read
+failure. The sign-in box then shows the first-operator command. It can be run
+beside serve, with no restart or page reload needed before signing in. For the
+same OS user the command can find the running serve's data directory
+(`./anchorbolt-data` in the current directory takes precedence); otherwise use
+`--data`. The startup log prints the full command with an absolute path.
+
+Open mode requires `serve --open` and no operators: anyone who can reach the
+port is admin. It is for a trusted network or a trial on one machine. While
+open, serve answers only requests addressed to an IP address, `localhost`, the
+machine's own host name (also with `.local`) or the host of `--public-url`;
+any other `Host` gets `421` (venue endpoints under `/api/v/` are not affected).
+With operators registered, `--open` logs one warning and sign-in remains required.
+If the registry disappears after operators were seen, access stays closed.
+Revoking the last operator reopens access only with `--open`, while the readable
+empty registry remains. A registry that cannot be read (corrupt, not a JSON
+object) always denies access and is logged. `--require-auth` is accepted silently
+for older service files and has no effect; combining it with `--open` is refused
+before writing anything. Venue authentication is independent of these options. Use
 `serve --bind <addr>` to listen on one interface only (both the HTTP port and
 the command channel), e.g. `--bind 127.0.0.1` behind a reverse proxy. The token rides an
 **HttpOnly cookie** (so `<img>` thumbnails authenticate too, which an
@@ -1394,6 +1404,7 @@ route is listed with who may call it in
 entries; empty = everything. Out-of-scope apps 404 everywhere — the wall, every
 per-app endpoint, and the fleet `/mcp` — so an app's existence doesn't even
 leak to a scoped client.
+For operators and share links, a missing scope or `[]` allows all apps, but a stored value that is not an array, or a nonempty array with no strings, allows no apps until corrected; strings in a mixed array still count.
 
 **Sessions and 6-digit codes.** Codes (`state/codes.json`, single-use, 10-min TTL, a
 global brute-force guard that 429s after 10 failures) serve two flows:
@@ -1436,7 +1447,7 @@ file readable only by the serve user (0600). Secrets are not logged.
 
 | Route | Purpose |
 |---|---|
-| `GET /api/login/options` | Public `{"oidc":true}` or `{"oidc":false}` for the login overlay. |
+| `GET /api/login/options` | Public login options: `oidc` plus `operators: false` only when sign-in is required and the readable registry is empty or never existed. |
 | `GET /auth/oidc/login?return=<path>` | Pre-authentication route: sets the state cookie and redirects to the provider. |
 | `GET /auth/oidc/callback` | Pre-authentication, state-changing GET: checks state, exchanges the code, and starts the dashboard session. |
 
@@ -2105,9 +2116,10 @@ AnchorBolt issues the AI client's tokens itself. The pieces, in
   `token operator new`, or unbinding or replacing their OIDC binding; renewing
   a token keeps them. While `operators.json` cannot be read, every OAuth token
   is refused, but none is dropped. The same holds while it is missing after
-  operators were seen in this process, or with `serve --require-auth`. Otherwise
-  a missing `operators.json` is open mode, where `/mcp` lets everyone in and
-  looks at no token.
+  operators were seen in this process. A missing registry allows open mode only
+  with `serve --open` and only if operators have never been seen. In open mode,
+  `/mcp` admits everyone at admin rank without a token. Otherwise sign-in is
+  required even with no operators, and OAuth may be offered on an eligible URL.
   At start, operator ids that are all zero or shared by two operators are
   regenerated, and the AI-client grants tied to the old id are removed.
 - **Limits per operator.** 8 codes not used yet and 32 connected AI clients; the
@@ -2193,10 +2205,10 @@ carries the token itself. Sessions last 30 days (the cookie's lifetime) and
 `/api/logout` ends the session on the server. If removal fails, it returns 503
 when busy or 500 on a storage failure and leaves all cookies for a retry.
 
-> **Open-mode caution:** with no operators registered, `/mcp` grants everyone
-> admin — which means remote restart to anyone with the URL. Register an
-> operator admin token *before* exposing the server publicly. The approval
-> queue still applies in open mode, but anyone at the dashboard can approve.
+> **Open mode:** with `--open` and no operators registered, `/mcp` grants everyone
+> admin, including remote restart. Use it on a trusted network or for a trial on
+> one machine. The approval queue still applies, and anyone at the dashboard can
+> approve. Without `--open`, a sign-in is required from the start.
 
 ---
 

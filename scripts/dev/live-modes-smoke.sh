@@ -293,7 +293,8 @@ last_live() { tail -1 "$T/live.jsonl" 2>/dev/null; }
 
 start_serve() {  # $1 = binary, rest = extra args; env passes through
     local b=$1; shift
-    "$b" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
+    ab_serve_open_args "$b" || { echo "cannot read serve help" >&2; exit 1; }
+    "$b" serve ${AB_SERVE_OPEN[@]+"${AB_SERVE_OPEN[@]}"} --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$T/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     local deadline=$((SECONDS + 60))
     while [ "$SECONDS" -lt "$deadline" ]; do

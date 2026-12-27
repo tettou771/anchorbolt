@@ -96,7 +96,7 @@ struct ServeOptions {
                                   // stored only (one summary per resend burst)
     int    messagesPerMin = kDefaultMessagesPerMin;  // venue alert/note storage cap; 0 = no limit
     string bindAddr;          // IPv4 address to listen on; empty = all interfaces
-    bool   requireAuth = false; // never fall back to the open dashboard
+    bool   open = false;       // anonymous dashboard access while no operators exist
     string publicUrl;         // --public-url: our own address (OAuth); empty = per request
     oidc::Config oidcConfig;
     optional<string> oidcSecretFile;
@@ -112,6 +112,9 @@ struct ServeOptions {
     int    liveIdleMinutes = 5;      // --live-idle-minutes: a viewer without input stops counting
     bool   remoteDesktopLinks = true;  // --remote-desktop-links on|off
 };
+
+bool parseArgs(const vector<string>& args, ServeOptions& opt);
+string signInStartupText(const fs::path& dataDir, bool open, bool operators, bool unreadable);
 
 struct ImageSlot {
     vector<unsigned char> jpeg;
@@ -300,7 +303,7 @@ struct Approval {
     string  action;          // "restart" | "reboot" | "call"
     string  tool;            // for "call"
     Json    args;            // for "call"
-    string  requestedBy;     // operator name ("open" when no operators exist)
+    string  requestedBy;     // operator name ("open" in open mode)
     int64_t created = 0;     // unix seconds
     int64_t expires = 0;     // unix seconds; past this a pending entry expires
     string  status = "pending";  // pending | approved | denied | expired

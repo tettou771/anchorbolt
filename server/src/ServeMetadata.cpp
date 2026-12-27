@@ -145,7 +145,8 @@ bool opSeesApp(const optional<token::Operator>& op, const string& dataDir,
     bool bad = false;
     if (!unreadable) unreadable = &bad;
     *unreadable = false;
-    if (!op) return !token::operatorsEnabled(dataDir);
+    if (!op) return !token::signInRequired(dataDir);
+    if (op->scopeInvalid) return false;
     if (token::inScope(*op, appId, "")) return true;
     return token::inScope(*op, appId, token::groupOf(dataDir, appId, unreadable));
 }

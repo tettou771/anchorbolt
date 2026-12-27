@@ -134,8 +134,9 @@ struct CodeRoute : httplib::Server {
         serveimpl::g_publicUrlSet = oldPublic;
     }
     string request(const string& path, const string& cookie = "", const string& body = "{}",
-                   const string& type = "application/json", const string& method = "POST") {
+                   const string& type = "application/json", const string& method = "POST", const string& bearer = "") {
         string request = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n"
+                         + (bearer.empty() ? "" : "Authorization: Bearer " + bearer + "\r\n") +
                          "Cookie: " + cookie + "\r\nContent-Type: " + type + "\r\nContent-Length: " + to_string(body.size()) +
                          "\r\nConnection: close\r\n\r\n" + body;
         httplib::detail::BufferStream stream;
@@ -236,9 +237,11 @@ bool noCredentials(const TempDir& dir, const string& name, string* why = nullptr
     return true;
 }
 
-struct RequireAuth {
-    RequireAuth() { token::setRequireAuth(true); }
-    ~RequireAuth() { token::setRequireAuth(false); }
+struct OpenAllowed {
+    inline static bool current = false;
+    bool previous = current;
+    explicit OpenAllowed(bool on = true) { current = on; token::setOpenAllowed(on); }
+    ~OpenAllowed() { current = previous; token::setOpenAllowed(previous); }
 };
 } // namespace
 
@@ -252,12 +255,192 @@ int cmdSelftest(const vector<string>& args) {
         (ok ? cout : cerr) << (ok ? "PASS " : "FAIL ") << what << endl;
     };
     const OidcSession origin{"https://issuer.example", "alice-sub", 123};
+    {
+        TempDir dir;
+        string session;
+        bool denied = false;
+        check("process starts with sign-in required", signInRequired(dir.data()));
+        string op = mintOperator(dir.data(), "anonymous", "admin", {}, nullptr, "", &session, &denied);
+        check("anonymous creator denied by default", op.empty() && session.empty() && denied &&
+              !fs::exists(dir.file("operators")));
+        {
+            OpenAllowed open;
+            op = mintOperator(dir.data(), "anonymous", "admin", {}, nullptr, "", &session, &denied);
+            check("anonymous creator allowed in open mode", !op.empty() && !session.empty() && !denied);
+            check("last revoke reopens only in open mode", revokeOperator(dir.data(), "anonymous") == Stored::Ok &&
+                  !signInRequired(dir.data()));
+        }
+        check("last revoked operator stays closed by default", signInRequired(dir.data()));
+    }
     try {
         auto statusIs = [](const string& reply, int status) {
             return reply.rfind("HTTP/1.1 " + to_string(status) + " ", 0) == 0;
         };
         auto noCookie = [](const string& reply) { return reply.find("Set-Cookie:") == string::npos; };
         auto replyBody = [](const string& reply) { return jsafe::parse(reply.substr(reply.find("\r\n\r\n") + 4)); };
+        // Each stored shape is read through every credential, without a listener.
+        for (const auto& [stored, invalid, grouped, bare, other] : vector<tuple<string, bool, bool, bool, bool>>{
+                {"", false, true, true, true}, {"[]", false, true, true, true},
+                {R"(["east"])", false, true, false, false},
+                {R"(["app:scope-bare"])", false, false, true, false},
+                {R"(["east","app:scope-bare"])", false, true, true, false},
+                {R"([null,42,"east",{},true,"app:scope-bare"])", false, true, true, false},
+                {R"([""])", false, false, false, false},
+                {R"(["all"])", false, true, true, true}, {R"(["*"])", false, true, true, true},
+                {R"("east")", true, false, false, false}, {"42", true, false, false, false},
+                {"{}", true, false, false, false}, {"null", true, false, false, false},
+                {"true", true, false, false, false}, {"false", true, false, false, false},
+                {"[null]", true, false, false, false}, {"[42]", true, false, false, false},
+                {"[{}]", true, false, false, false}, {"[true]", true, false, false, false},
+                {"[[]]", true, false, false, false}, {"[null,42,{},true,[]]", true, false, false, false}}) {
+            TempDir dir;
+            string d = dir.data(), label = "stored scope " + (stored.empty() ? "missing" : stored);
+            string tok = mintOperator(d, "scope-alice", "admin", {});
+            string session = mintSession(d, "scope-alice"), share = mintShare(d, {}, 600);
+            string hash = sha::sha256Hex(share), access = "oa-" + secret::mint();
+            Json ops = dir.read("operators"), shares = dir.read("shares");
+            if (!stored.empty()) {
+                ops["scope-alice"]["scope"] = Json::parse(stored);
+                shares[hash]["scope"] = Json::parse(stored);
+            }
+            dir.write("operators", ops.dump());
+            dir.write("shares", shares.dump());
+            int64_t now = (int64_t)time(nullptr);
+            Json grant = {{"operator", "scope-alice"}, {"operatorId", ops["scope-alice"]["id"]},
+                          {"client", "client"}, {"clientName", "scope-test"}, {"access", "read"},
+                          {"created", now}, {"lastUsed", now},
+                          {"accessTokens", {{sha::sha256Hex(access), {{"expires", now + 600}}}}},
+                          {"refreshTokens", Json::object()}};
+            dir.write("oauth", Json({{"clients", {{"client", {{"created", now}}}}},
+                                     {"grants", {{"grant", grant}}}}).dump());
+            vector<optional<Operator>> callers;
+            Json listed, links;
+            string log;
+            {
+                CaptureError err;
+                CaptureOutput out;
+                for (int repeat = 0; repeat < 2; ++repeat) {
+                    callers = {verifyOperator(d, tok), verifyOperator(d, session),
+                               oauth::verifyAccess(d, access), verifyOperator(d, share)};
+                    listed = listOperators(d);
+                    links = listShares(d);
+                }
+                log = err.text.str() + out.text.str();
+            }
+            for (size_t i = 0; i < callers.size(); ++i) {
+                const auto& op = callers[i];
+                check(label + " credential " + to_string(i), op && op->scopeInvalid == invalid &&
+                      inScope(*op, "scope-grouped", "east") == grouped &&
+                      inScope(*op, "scope-bare", "") == bare &&
+                      inScope(*op, "scope-other", "west") == other &&
+                      inScope(*op, "scope-other", "") == other &&
+                      op->role == (i < 2 ? "admin" : "viewer"));
+            }
+            for (const auto& list : {listed, links})
+                check(label + " list flag", list.size() == 1 && list[0].contains("scopeInvalid") == invalid &&
+                      (!invalid || list[0]["scopeInvalid"] == true));
+            for (const auto& [who, advice] : vector<pair<string, string>>{
+                    {"operator 'scope-alice'", "set it again in the settings"},
+                    {"share link '" + hash.substr(0, 12) + "'", "revoke the link and make a new one"}}) {
+                string line = who + ": the stored scope is not valid, no app is shown to them; " + advice;
+                check(label + " diagnostic " + who, invalid
+                      ? log.find(line) != string::npos && log.find(line) == log.rfind(line)
+                      : log.find("the stored scope is not valid") == string::npos);
+            }
+            if (invalid) {
+                int rc;
+                string text;
+                {
+                    CaptureOutput out;
+                    rc = cmdToken({"list", "--data", d});
+                    text = out.text.str();
+                }
+                check(label + " command list", rc == 0 &&
+                      text.find("scope-alice  admin  scope=invalid - no apps") != string::npos);
+            }
+            setGroup(d, "scope-grouped", "east");
+            setGroup(d, "scope-other", "west");
+            struct Apps {
+                Apps() {
+                    lock_guard<mutex> lock(serveimpl::g_appsMutex);
+                    for (const string id : {"scope-grouped", "scope-bare", "scope-other"}) serveimpl::g_apps[id];
+                }
+                ~Apps() {
+                    lock_guard<mutex> lock(serveimpl::g_appsMutex);
+                    for (const string id : {"scope-grouped", "scope-bare", "scope-other"}) serveimpl::g_apps.erase(id);
+                }
+            } apps;
+            CodeRoute route(dir.path);
+            set<string> expected;
+            if (grouped) expected.insert("scope-grouped");
+            if (bare) expected.insert("scope-bare");
+            if (other) expected.insert("scope-other");
+            auto ids = [](const Json& list) {
+                set<string> out;
+                if (list.is_array()) for (const auto& app : list) out.insert(jsafe::str(app, "id"));
+                return out;
+            };
+            for (const string cookie : {"abtoken=" + tok, "abtoken=" + session, "abshare=" + share}) {
+                string reply = route.request("/api/apps", cookie, "", "application/json", "GET");
+                check(label + " /api/apps " + cookie.substr(0, 7), statusIs(reply, 200) &&
+                      replyBody(reply).is_array() && ids(replyBody(reply)) == expected);
+            }
+            check(label + " AI token stays off dashboard", statusIs(route.request("/api/apps", "", "",
+                  "application/json", "GET", access), 401));
+            string call = Json({{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"},
+                                {"params", {{"name", "list_apps"}, {"arguments", Json::object()}}}}).dump();
+            string reply = route.request("/mcp", "", call, "application/json", "POST", access);
+            Json result = replyBody(reply);
+            Json mcpApps = result.contains("result")
+                ? jsafe::parse(result["result"]["content"][0].value("text", "")) : Json();
+            check(label + " AI /mcp list_apps", statusIs(reply, 200) && mcpApps.is_array() && ids(mcpApps) == expected);
+            check(label + " admin settings stay reachable", statusIs(route.request("/api/admin/operators",
+                  "abtoken=" + session, "", "application/json", "GET"), 200));
+            if (invalid) {
+                check(label + " tenant edit denied", statusIs(route.request("/api/tenant/description",
+                      "abtoken=" + session, R"({"text":"changed"})"), 403));
+                fs::rename(dir.file("apps"), dir.path / "saved-apps");
+                bool unreadable = false;
+                check(label + " no group lookup for invalid scope", !serveimpl::opSeesApp(callers[0], d,
+                      "scope-grouped", &unreadable) && !unreadable);
+                fs::rename(dir.path / "saved-apps", dir.file("apps"));
+                check(label + " repair live operator scope", setOperatorScope(d, "scope-alice", {"east"}) == Stored::Ok);
+                for (const auto& fixed : {verifyOperator(d, tok), verifyOperator(d, session), oauth::verifyAccess(d, access)})
+                    check(label + " existing credential sees repair", fixed && !fixed->scopeInvalid &&
+                          inScope(*fixed, "scope-grouped", "east") && !inScope(*fixed, "scope-bare", ""));
+                // Restore the bad value before replacing this operator from their own session.
+                dir.write("operators", ops.dump());
+                shares[hash]["scope"] = Json::array({"app:scope-bare"});
+                dir.write("shares", shares.dump());
+                auto fixedShare = verifyOperator(d, share);
+                string visible = route.request("/api/apps", "abshare=" + share, "", "application/json", "GET");
+                check(label + " corrected share scope", fixedShare && !fixedShare->scopeInvalid &&
+                      inScope(*fixedShare, "scope-bare", "") && !inScope(*fixedShare, "scope-grouped", "east") &&
+                      !listShares(d)[0].contains("scopeInvalid") && statusIs(visible, 200) &&
+                      ids(replyBody(visible)) == set<string>{"scope-bare"});
+            }
+            string nextSession;
+            bool denied = false;
+            tok = mintOperator(d, "scope-alice", "admin", {}, nullptr, session, &nextSession, &denied);
+            Json replaced = dir.read("operators")["scope-alice"];
+            auto op = verifyOperator(d, nextSession);
+            check(label + " own replacement preserves stored scope", !tok.empty() && !denied && op &&
+                  op->scopeInvalid == invalid && replaced.contains("scope") == !stored.empty() &&
+                  (stored.empty() || replaced["scope"] == Json::parse(stored)));
+            if (invalid) {
+                for (const string scope : {"app:scope-bare", ""}) {
+                    string repair = route.request("/api/admin/operator/scope", "abtoken=" + nextSession,
+                                                  Json({{"name", "scope-alice"}, {"scope", scope}}).dump());
+                    auto fixed = verifyOperator(d, tok), fixedSession = verifyOperator(d, nextSession);
+                    string visible = route.request("/api/apps", "abtoken=" + nextSession, "", "application/json", "GET");
+                    set<string> want = scope.empty() ? set<string>{"scope-grouped", "scope-bare", "scope-other"}
+                                                    : set<string>{"scope-bare"};
+                    check(label + " settings repairs to " + scope, statusIs(repair, 200) && fixed && fixedSession &&
+                          !fixed->scopeInvalid && !fixedSession->scopeInvalid && inScope(*fixed, "scope-bare", "") &&
+                          !listOperators(d)[0].contains("scopeInvalid") && statusIs(visible, 200) && ids(replyBody(visible)) == want);
+                }
+            }
+        }
 #ifndef _WIN32
         for (const string kind : {"share", "agent", "operator", "disconnect", "agent command", "operator command",
                                   "oauth command", "unbind command", "session", "sessions", "codes"}) {
@@ -1266,6 +1449,7 @@ int cmdSelftest(const vector<string>& args) {
                 }
             }
             {
+                OpenAllowed open;
                 TempDir dir;
                 SaveSpy spy;
                 string session;
@@ -1545,22 +1729,23 @@ int cmdSelftest(const vector<string>& args) {
                   revokeOperator((dir.path / "absent").string(), "alice") == Stored::NotFound && fs::is_empty(dir.path));
         }
         {
+            OpenAllowed open;
             TempDir dir, away(false), other;
             string d = dir.data();
-            check("never had operators: open mode", !operatorsEnabled(d));
+            check("never had operators: open mode", !signInRequired(d));
             string op = mintOperator(d, "alice", "admin", {});
             string session = mintSession(d, "alice");
             string share = mintShare(d, {}, 600);
-            check("operators present before removal", !op.empty() && !session.empty() && !share.empty() && operatorsEnabled(d));
+            check("operators present before removal", !op.empty() && !session.empty() && !share.empty() && signInRequired(d));
             string bytes = dir.raw("operators");
             auto missing = [&] {
                 bool unreadable = false;
-                check("missing operators keep sign-in required", operatorsEnabled(d));
+                check("missing operators keep sign-in required", signInRequired(d));
                 check("missing operators refuse token as unreadable", !verifyOperator(d, op, &unreadable) && unreadable);
                 check("missing operators refuse session as unreadable", !verifyOperator(d, session, &unreadable) && unreadable);
                 check("missing operators refuse share as unreadable", !verifyOperator(d, share, &unreadable) && unreadable);
                 check("missing operators refuse anonymous as unreadable", !verifyOperator(d, "", &unreadable) && unreadable);
-                check("second data directory stays open", !operatorsEnabled(other.data()));
+                check("second data directory stays open", !signInRequired(other.data()));
                 Stored how;
                 check("cannot mint over missing operators in the same process",
                       mintOperator(d, "bob", "admin", {}, &how).empty() && how == Stored::Failed);
@@ -1570,7 +1755,7 @@ int cmdSelftest(const vector<string>& args) {
                       ensureOperatorId(d, "alice", id) == Stored::Failed &&
                       repairOperatorIds(d, changed) == Stored::Ok && changed.empty());
                 check("creating registry directories does not reopen access",
-                      createRegistryDir(dir.path / "config") && !fs::exists(dir.file("operators")) && operatorsEnabled(d));
+                      createRegistryDir(dir.path / "config") && !fs::exists(dir.file("operators")) && signInRequired(d));
             };
             auto restored = [&] {
                 check("restored operator and old session verify",
@@ -1590,16 +1775,16 @@ int cmdSelftest(const vector<string>& args) {
                 restored();
             }
             check("last operator revoked with the tool function", revokeOperator(d, "alice") == Stored::Ok);
-            check("readable empty operators reopen access", !operatorsEnabled(d));
+            check("readable empty operators reopen access", !signInRequired(d));
             fs::remove(dir.file("operators"));
-            check("missing after last revoke requires sign-in", operatorsEnabled(d));
+            check("missing after last revoke requires sign-in", signInRequired(d));
             dir.write("operators", "{}");
-            check("fresh empty operators reopen access", !operatorsEnabled(d));
+            check("fresh empty operators reopen access", !signInRequired(d));
             {
-                RequireAuth required;
-                check("require-auth still closes a fresh data directory", operatorsEnabled(other.data()));
+                OpenAllowed closed(false);
+                check("default still closes a fresh data directory", signInRequired(other.data()));
             }
-            check("require-auth does not mark a fresh directory seen", !operatorsEnabled(other.data()));
+            check("closed mode does not mark a fresh directory seen", !signInRequired(other.data()));
         }
         for (const string file : {"sessions", "codes", "operators", "shares", "apps", "oauth"}) {
             TempDir dir;
@@ -1616,33 +1801,37 @@ int cmdSelftest(const vector<string>& args) {
             check(file + " unreadable registry: one read is one wait", refused && reads.calls == 1);
         }
         for (const string kind : {"unreadable", "invalid", "non-object"}) {
+            OpenAllowed open;
             TempDir dir;
 #ifdef _WIN32
             if (kind == "unreadable") continue;   // a directory costs the reader's whole wait for a busy file
 #endif
             if (kind == "unreadable") fs::create_directory(dir.file("operators"));
             else dir.write("operators", kind == "invalid" ? "{broken" : "[]");
-            check(kind + " operators from the start require sign-in", operatorsEnabled(dir.data()));
+            check(kind + " operators from the start require sign-in", signInRequired(dir.data()));
             fs::remove(dir.file("operators"));
             bool unreadable = false;
-            check(kind + " then missing still requires sign-in", operatorsEnabled(dir.data()) &&
+            check(kind + " then missing still requires sign-in", signInRequired(dir.data()) &&
                   !verifyOperator(dir.data(), "", &unreadable) && unreadable);
         }
         {
+            OpenAllowed open;
             TempDir dir;
             check("first operator minted", !mintOperator(dir.data(), "alice", "admin", {}).empty());
             fs::remove(dir.file("operators"));
-            check("mint remembers operators before the first access check", operatorsEnabled(dir.data()));
+            check("mint remembers operators before the first access check", signInRequired(dir.data()));
         }
         {
+            OpenAllowed open;
             TempDir dir;
-            check("watcher starts with no operators", !operatorsEnabled(dir.data()));
+            check("watcher starts with no operators", !signInRequired(dir.data()));
             dir.write("operators", R"({"alice":{"role":"admin"}})");
-            check("watcher notices operators from another process", operatorsEnabled(dir.data()));
+            check("watcher notices operators from another process", signInRequired(dir.data()));
             fs::remove(dir.file("operators"));
-            check("watcher remembers operators without a request", operatorsEnabled(dir.data()));
+            check("watcher remembers operators without a request", signInRequired(dir.data()));
         }
         for (bool missing : {false, true}) {
+            OpenAllowed open;
             TempDir dir;
             if (!missing) dir.write("operators", "{}");
             {
@@ -1652,16 +1841,18 @@ int cmdSelftest(const vector<string>& args) {
                       how == Stored::Failed);
             }
             fs::remove(dir.file("operators"));
-            check("failed first save leaves missing registry unseen", !operatorsEnabled(dir.data()));
+            check("failed first save leaves missing registry unseen", !signInRequired(dir.data()));
         }
         {
+            OpenAllowed open;
             TempDir dir;
             dir.write("operators", R"({"alice":{"role":"admin"}})");
             check("a change reads existing operators", setOperatorScope(dir.data(), "alice", {"app:one"}) == Stored::Ok);
             fs::remove(dir.file("operators"));
-            check("change reader remembers operators without an access check", operatorsEnabled(dir.data()));
+            check("change reader remembers operators without an access check", signInRequired(dir.data()));
         }
         {
+            OpenAllowed open;
             TempDir dir;
             mintOperator(dir.data(), "alice", "admin", {});
             {
@@ -1669,11 +1860,12 @@ int cmdSelftest(const vector<string>& args) {
                 check("last revoke cannot be saved", revokeOperator(dir.data(), "alice") == Stored::Failed);
             }
             fs::remove(dir.file("operators"));
-            check("failed last revoke keeps sign-in required", operatorsEnabled(dir.data()));
+            check("failed last revoke keeps sign-in required", signInRequired(dir.data()));
         }
         // The registry goes and comes back while others read it: the file alone,
         // config/ and the whole data directory.
         for (const string moved : {"registry", "config", "data"}) {
+            OpenAllowed open;
 #ifdef _WIN32
             if (moved != "registry") {
                 ++skips;
@@ -1684,7 +1876,7 @@ int cmdSelftest(const vector<string>& args) {
             TempDir dir, away(false);
             string d = dir.data();
             mintOperator(d, "alice", "admin", {});
-            check("operators seen before the " + moved + " moves", operatorsEnabled(d));
+            check("operators seen before the " + moved + " moves", signInRequired(d));
             Start start(4);
             atomic<bool> stop{false};
             atomic<int> reads{0}, opened{0};
@@ -1692,7 +1884,7 @@ int cmdSelftest(const vector<string>& args) {
             for (int i = 0; i < 3; ++i) readers.emplace_back([&] {
                 start.wait();
                 while (!stop) {
-                    if (!operatorsEnabled(d)) ++opened;
+                    if (!signInRequired(d)) ++opened;
                     ++reads;
                 }
             });
@@ -1723,6 +1915,7 @@ int cmdSelftest(const vector<string>& args) {
         }
 #ifndef _WIN32
         {
+            OpenAllowed open;
             struct Watchdog {
                 Watchdog() { alarm(60); }
                 ~Watchdog() { alarm(0); }
@@ -1738,7 +1931,7 @@ int cmdSelftest(const vector<string>& args) {
                 if (::mkfifo(dir.file(name).c_str(), 0600) != 0) throw runtime_error("cannot create test FIFO");
                 Watchdog watchdog;
                 bool refused = name == "operators"
-                    ? operatorsEnabled(dir.data()) && !verifyOperator(dir.data(), op, &unreadable)
+                    ? signInRequired(dir.data()) && !verifyOperator(dir.data(), op, &unreadable)
                     : !oauth::verifyAccess(dir.data(), "oa-test", &unreadable);
                 check(name + " FIFO is unreadable", refused && unreadable);
             }
@@ -1913,6 +2106,7 @@ int cmdSelftest(const vector<string>& args) {
             check("saved roster eventually expires", !verify(d, "first", first, &unreadable) && unreadable);
         }
         {
+            OpenAllowed open;
             auto bytes = [](const fs::path& path) {
                 ifstream in(path, ios::binary);
                 return string(istreambuf_iterator<char>(in), {});
@@ -2023,12 +2217,12 @@ int cmdSelftest(const vector<string>& args) {
             {
                 TempDir dir;
                 string op = mintOperator(dir.data(), "alice", "admin", {});
-                check("operator registry reads before replacement", !op.empty() && operatorsEnabled(dir.data()) &&
+                check("operator registry reads before replacement", !op.empty() && signInRequired(dir.data()) &&
                       verifyOperator(dir.data(), op).has_value());
                 fs::remove(dir.file("operators"));
                 if (link("missing", dir.file("operators"))) {
                     bool unreadable = false;
-                    check("broken operator registry keeps login required", operatorsEnabled(dir.data()));
+                    check("broken operator registry keeps login required", signInRequired(dir.data()));
                     check("broken operator registry refuses the operator as unreadable",
                           !verifyOperator(dir.data(), op, &unreadable) && unreadable);
                     fs::remove(operatorsLockPath(dir.data()));
@@ -2047,7 +2241,7 @@ int cmdSelftest(const vector<string>& args) {
                 if (link((target.path / "config").string(), dir.path / "config")) {
                     check("operators are read through a linked config", verifyOperator(dir.data(), op).has_value());
                     fs::rename(target.path / "config", target.path / "away");
-                    check("a config link that leads nowhere keeps login required", operatorsEnabled(dir.data()) &&
+                    check("a config link that leads nowhere keeps login required", signInRequired(dir.data()) &&
                           !verifyOperator(dir.data(), op));
                 }
             }
@@ -2438,18 +2632,18 @@ int cmdSelftest(const vector<string>& args) {
             TempDir dir(true);
             string d = dir.data();
             int rc = command({"list", "--data", d});
-            check("token list without tokens explains require-auth", rc == 0 && error.str().empty() &&
+            check("token list without tokens explains --open", rc == 0 && error.str().empty() &&
                   output.str() == "no tokens registered (venues cannot connect without one; the\n"
-                                  "dashboard opens without authentication unless serve runs with\n"
-                                  "--require-auth)\n");
+                                  "dashboard answers nobody until an operator is created, unless serve\n"
+                                  "runs with --open)\n");
             check("register agent for empty operator list", !mintAgent(d, "app").empty());
             rc = command({"list", "--data", d});
-            check("token list without operators explains require-auth", rc == 0 && error.str().empty() &&
-                  output.str().find("operators: none (the dashboard opens without authentication unless serve runs with --require-auth)\n") != string::npos);
+            check("token list without operators explains --open", rc == 0 && error.str().empty() &&
+                  output.str().find("operators: none (serve lets nobody into the dashboard until one is created, unless it runs with --open)\n") != string::npos);
             check("register last operator for revoke", !mintOperator(d, "alice", "admin", {}).empty());
             rc = command({"operator", "revoke", "alice", "--data", d});
-            check("last operator revoke explains require-auth", rc == 0 && error.str().empty() &&
-                  output.str().find("no operators left: the dashboard opens without authentication unless serve runs with --require-auth\n") != string::npos);
+            check("last operator revoke explains --open", rc == 0 && error.str().empty() &&
+                  output.str().find("no operators left: serve lets nobody into the dashboard until one is created, unless it runs with --open\n") != string::npos);
             rc = command({"agent", "revoke", "app", "--data", d});
             check("last agent revoke reports no tokens left with readable roster", rc == 0 && error.str().empty() &&
                   output.str() == "revoked agent 'app' - no agent tokens left, venues need a new one to connect\n");
@@ -2635,6 +2829,7 @@ int cmdSelftest(const vector<string>& args) {
         cout << "SKIP directory permission failures (POSIX only)" << endl;
 #endif
         {
+            OpenAllowed open;
             TempDir dir;
             string d = dir.data(), session = "old output";
             Stored how;
@@ -2672,6 +2867,7 @@ int cmdSelftest(const vector<string>& args) {
                   noCredentials(dir, "alice"));
         }
         {
+            OpenAllowed open;
             TempDir dir;
             string d = dir.data(), session;
             Stored how;
@@ -2685,9 +2881,9 @@ int cmdSelftest(const vector<string>& args) {
                 check("non-first operator gets no anonymous session", !t.empty() && how == Stored::Ok && session.empty());
             }
             TempDir required;
-            RequireAuth requireAuth;
+            OpenAllowed closed(false);
             t = mintOperator(required.data(), "alice", "admin", {}, &how, "", &session);
-            check("require-auth first operator gets no anonymous session", !t.empty() && how == Stored::Ok && session.empty());
+            check("default first operator gets no anonymous session", !t.empty() && how == Stored::Ok && session.empty());
         }
         for (bool revoke : {false, true}) {
             TempDir dir(true);
@@ -3147,6 +3343,7 @@ int cmdSelftest(const vector<string>& args) {
         }
         // Registry reads during concurrent saves.
         {
+            OpenAllowed open;
             TempDir dir(true);
             string d = dir.data(), alice = mintOperator(d, "alice", "admin", {});
             string session = mintSession(d, "alice");
@@ -3203,7 +3400,7 @@ int cmdSelftest(const vector<string>& args) {
                         bool found = false;
                         for (auto& e : ops) if (jsafe::str(e, "name") == "alice") found = true;
                         if (unreadable || !found) ++refusals;
-                        bool enabled = operatorsEnabled(d);
+                        bool enabled = signInRequired(d);
                         ++reads;
                         if (!enabled) ++refusals;
                     }
@@ -3225,7 +3422,7 @@ int cmdSelftest(const vector<string>& args) {
             check("non-object operators are unreadable, never empty", !op && unreadable);
             unreadable = false;
             Json ops = listOperators(d, &unreadable);
-            check("non-object operator list reports unreadable", ops.empty() && unreadable && operatorsEnabled(d));
+            check("non-object operator list reports unreadable", ops.empty() && unreadable && signInRequired(d));
             unreadable = false;
             op = operatorByOidc(d, origin.iss, origin.sub, &unreadable);
             check("non-object OIDC operator registry reports unreadable", !op && unreadable);

@@ -40,6 +40,11 @@
 <div id="login" hidden>
   <div id="loginBox">
     <h2>AnchorBolt</h2>
+    <div id="loginSetup" hidden>
+      <p>No operator exists yet. On the server, run:</p>
+      <p><code>anchorbolt-server token operator new &lt;your name&gt; --role admin</code></p>
+      <p>If serve was started with --data, or by another OS user, add the same --data. The server's log shows the full command.</p>
+    </div>
     <input id="loginTok" type="password" placeholder="operator token or 6-digit code" autocomplete="off">
     <button id="loginBtn">Sign in</button>
     <a id="loginOidc" hidden>Sign in with single sign-on</a>
@@ -141,7 +146,7 @@
         A client chose its own name. Revoke stops its tokens at once.</div>
       <div class="sNote" id="sAiHow" hidden>To connect one, give it this URL and sign in when the browser opens, e.g.
         <code id="sAiCmd"></code></div>
-      <div class="sNote" id="sAiOpen" hidden>This server is in open mode: no operator exists, so its
+      <div class="sNote" id="sAiOpen" hidden>This server runs with --open and no operators, so its
         MCP endpoint asks nobody to sign in, and there is nothing to connect from a browser. Create an
         operator (Operators tab) to have one.</div>
       <div class="sNote" id="sAiNo" hidden>Connecting from a browser needs https on this server
