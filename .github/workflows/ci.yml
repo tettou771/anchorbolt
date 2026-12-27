@@ -38,6 +38,11 @@ jobs:
         shell: bash
         run: bash scripts/dev/check-bash32.sh
 
+      - name: Token guard selftest
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/dev/check-no-tokens.sh --selftest
+
       - uses: actions/checkout@v4
         with:
           repository: TrussC-org/TrussC
@@ -101,6 +106,16 @@ jobs:
         run: |
           set -euo pipefail
           ext=
+          run_selftest() {
+            if [[ "$RUNNER_OS" == Linux || "$RUNNER_OS" == macOS ]]; then
+              local status=(0 0)
+              "$@" 2>&1 | { frc=0; bash scripts/dev/check-no-tokens.sh --filter || frc=$?; cat > /dev/null; exit "$frc"; } || status=("${PIPESTATUS[@]}")
+              if [[ ${status[0]} != 0 ]]; then return "${status[0]}"; fi
+              return "${status[1]}"
+            else
+              "$@"
+            fi
+          }
           if [[ "$RUNNER_OS" == Windows ]]; then ext=.exe; fi
           venue="$PWD/venue/bin/anchorbolt$ext"
           server="$PWD/server/bin/anchorbolt-server$ext"
@@ -172,9 +187,9 @@ jobs:
           # Held control polls: wake, supersession, limit and stop.
           "$server" control-selftest
           # Login cookies, HTTP route tags, and operator/OAuth identifier repair.
-          "$server" auth-selftest
+          run_selftest "$server" auth-selftest
           # Token registry locking and single-use codes.
-          "$server" token-selftest
+          run_selftest "$server" token-selftest
           # Notification retries and queue overflow summaries (no network).
           "$server" sink-selftest
           # The server CLI on a scratch data dir.
@@ -452,8 +467,19 @@ jobs:
             *) args=("$venue") ;;
           esac
           start=$SECONDS
-          rc=0
-          bash "$s" "${args[@]}" 2>&1 | tee "$TMPDIR/smoke-output.txt" || rc=$?
+          status=(0 0 0)
+          # Drain unread output so a filter failure does not interrupt the smoke.
+          bash "$s" "${args[@]}" 2>&1 | { frc=0; bash scripts/dev/check-no-tokens.sh --filter || frc=$?; cat > /dev/null; exit "$frc"; } | tee "$TMPDIR/smoke-output.txt" || status=("${PIPESTATUS[@]}")
+          rc=${status[0]}
+          if [[ ${status[1]} != 0 ]]; then
+            if [[ ${status[1]} == 3 ]]; then
+              echo "::error::${{ matrix.smoke }}-smoke: tokens found and masked"
+            else
+              echo "::error::${{ matrix.smoke }}-smoke: token filter did not work (exit ${status[1]}); output after that point is missing"
+            fi
+            [[ $rc != 0 ]] || rc=${status[1]}
+          fi
+          if [[ $rc == 0 ]]; then rc=${status[2]}; fi
           secs=$((SECONDS - start))
           echo "${{ matrix.smoke }}-smoke: exit $rc after $secs s"
           # Skipped checks are listed in the job summary: a skip is not coverage.
@@ -471,13 +497,25 @@ jobs:
           fi
           exit "$rc"
 
+      - name: Mask log files
+        id: tokens
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/smoke"
+          rc=0
+          bash scripts/dev/check-no-tokens.sh "$RUNNER_TEMP/smoke" || rc=$?
+          echo "status=$rc" >> "$GITHUB_OUTPUT"
+          exit "$rc"
+
       # `continue-on-error` makes the matrix report success to later jobs,
       # so each job records its own outcome for `smoke result`.
       - name: Record the outcome
         if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/outcome"
-          echo "${{ matrix.smoke }} ${{ steps.run.outcome }}" > "$RUNNER_TEMP/outcome/${{ matrix.smoke }}.txt"
+          outcome="${{ steps.run.outcome }}"
+          if [[ "${{ steps.tokens.outcome }}" != success ]]; then outcome=failure; fi
+          echo "${{ matrix.smoke }} $outcome" > "$RUNNER_TEMP/outcome/${{ matrix.smoke }}.txt"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -487,7 +525,7 @@ jobs:
 
       # Logs only: data dirs (token stores, cookie jars) stay on the runner.
       - name: Upload logs
-        if: failure()
+        if: failure() && (steps.tokens.outputs.status == '0' || steps.tokens.outputs.status == '3')
         uses: actions/upload-artifact@v4
         with:
           name: smoke-logs-${{ matrix.smoke }}
@@ -564,6 +602,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          run_selftest() {
+            if [[ "$RUNNER_OS" == Linux || "$RUNNER_OS" == macOS ]]; then
+              local status=(0 0)
+              "$@" 2>&1 | { frc=0; bash scripts/dev/check-no-tokens.sh --filter || frc=$?; cat > /dev/null; exit "$frc"; } || status=("${PIPESTATUS[@]}")
+              if [[ ${status[0]} != 0 ]]; then return "${status[0]}"; fi
+              return "${status[1]}"
+            else
+              "$@"
+            fi
+          }
           venue="$PWD/venue/bin/anchorbolt"
           server="$PWD/server/bin/anchorbolt-server"
           if [[ -x "$PWD/venue/bin/anchorbolt.app/Contents/MacOS/anchorbolt" ]]; then venue="$PWD/venue/bin/anchorbolt.app/Contents/MacOS/anchorbolt"; fi
@@ -634,9 +682,9 @@ jobs:
           # Numbers a venue declares gone, and the ranges of received ones.
           "$server" record-gaps-selftest
           # Login cookies, HTTP route tags, and operator/OAuth identifier repair.
-          "$server" auth-selftest
+          run_selftest "$server" auth-selftest
           # Token registry locking and single-use codes.
-          "$server" token-selftest
+          run_selftest "$server" token-selftest
           # Notification retries and queue overflow summaries (no network).
           "$server" sink-selftest
           # The server CLI on a scratch data dir.

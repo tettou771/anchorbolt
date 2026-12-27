@@ -190,11 +190,11 @@ check "startup logs full command with quoted absolute data path" is "$COMMAND" \
 mkdir -p "$T/cli"
 ln -s "$SBIN" "$T/cli/anchorbolt-server"
 # Run the logged line in a shell, replacing only its name placeholder.
-if [ -n "$COMMAND" ] && PATH="$T/cli:$PATH" bash -c "${COMMAND/<name>/smoke}" > "$T/operator.out"
+if [ -n "$COMMAND" ] && PATH="$T/cli:$PATH" bash -c "${COMMAND/<name>/smoke}" > "$T/operator.token"
 then result PASS "logged command creates the first operator"
 else result FAIL "logged command could not create the first operator"; finish
 fi
-OP=$(grep -o 'op-[0-9a-f]*' "$T/operator.out")
+OP=$(grep -o 'op-[0-9a-f]*' "$T/operator.token")
 LOGIN_BODY=$(jq -nc --arg token "$OP" '{token:$token}')
 SESSION_NAME=abtoken
 login
@@ -432,7 +432,7 @@ for mode in closed open; do
     if [ "$mode" = open ]; then EXPECTED=200; serve --open; else serve; fi
     apps
     check "$mode: initial anonymous access" is "$CODE" "$EXPECTED"
-    "$SBIN" token operator new watcher --role admin --data "$DATA" > "$T/transition-create.out"
+    "$SBIN" token operator new watcher --role admin --data "$DATA" > "$T/transition-create.token"
     check "$mode: CLI creates first operator" is "$?" 0
     apps
     check "$mode: first operator requires sign-in" is "$CODE" 401

@@ -2590,7 +2590,17 @@ int cmdSelftest(const vector<string>& args) {
                     vector<string> args = {type, "new", "first", "--data", dir.data()};
                     if (type == "operator") args.insert(args.end(), {"--role", "admin"});
                     int rc;
-                    { CaptureOutput out; CaptureError err; rc = cmdToken(args); }
+                    string output;
+                    {
+                        CaptureOutput out;
+                        CaptureError err;
+                        rc = cmdToken(args);
+                        output = out.text.str();
+                    }
+                    auto at = output.find("\n\n  ");
+                    string tok = at == string::npos ? "" : output.substr(at + 4, output.find('\n', at + 4) - at - 4);
+                    check(type + " new returns a usable token", !tok.empty() &&
+                          (type == "agent" ? verify(dir.data(), "first", tok) : verifyOperator(dir.data(), tok).has_value()));
                     check(type + " new writes current layout", rc == 0 &&
                           fs::is_regular_file(dir.file(type == "agent" ? "apps" : "operators")) && dataDirProblem(dir.data()).empty());
                     bool flat = false;
