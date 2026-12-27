@@ -9,6 +9,8 @@
 
 namespace startimpl {
 
+using namespace std;
+
 struct StartOptions;
 class PushSender;
 struct OptionSource {
@@ -38,6 +40,6 @@ void beginRefusalRecord(const StartOptions& opt, PushSender* push);
 void printRefusalPlan(std::ostream& out, const std::filesystem::path& app,
                       const std::filesystem::path& config);
 void refusalRecordsForWhere(std::ostream& out, const std::filesystem::path& base);
-void refusalRecordSelftest(const std::function<void(const std::string&, bool)>& expect);
+int refusalRecordSelftest(const function<void(const string&, bool)>& expect);
 
 } // namespace startimpl

@@ -1,0 +1,504 @@
+#include "ConfigKeys.h"
+#include "StartInternal.h"
+
+#include <set>
+#include <thread>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+using namespace std;
+using namespace tc;
+
+namespace startimpl {
+namespace {
+string atPath(const string& path, const string& value) {
+    auto dot = path.find('.');
+    string head = path.substr(0, dot);
+    string body = dot == string::npos ? value : atPath(path.substr(dot + 1), value);
+    if (head.size() >= 2 && head.substr(head.size() - 2) == "[]") {
+        head.resize(head.size() - 2);
+        body = "[" + body + "]";
+    }
+    return "{" + Json(head).dump() + ":" + body + "}";
+}
+Json validValue(const ConfigKey& key) {
+    if (key.path == "tokenFile") return "anchorbolt.token";
+    if (key.path == "log") return Json{{"dir", "fixture"}};
+    if (key.path == "spool") return Json{{"maxMB", 19}};
+    if (key.path == "thumb") return Json{{"interval", 19}};
+    if (key.path == "notify" || key.path == "sinks") return Json::array({{{"url", "https://example.invalid/notify"}}});
+    if (key.path == "notify[]" || key.path == "sinks[]") return Json{{"url", "https://example.invalid/notify"}};
+    switch (key.type) {
+        case ConfigType::Boolean: return true;
+        case ConfigType::Number: case ConfigType::Integer: return 19;
+        case ConfigType::String: return "fixture";
+        case ConfigType::Strings: return Json::array({"fixture"});
+        case ConfigType::Object: return Json::object();
+        case ConfigType::Array: return Json::array();
+        case ConfigType::Any: return nullptr;
+    }
+    return nullptr;
+}
+bool validType(ConfigType type, const Json& value) {
+    switch (type) {
+        case ConfigType::Any: return true;
+        case ConfigType::Boolean: return value.is_boolean();
+        case ConfigType::Number: return value.is_number() || value.is_boolean();
+        case ConfigType::Integer: return value.is_number_integer();
+        case ConfigType::String: return value.is_string();
+        case ConfigType::Object: return value.is_object();
+        case ConfigType::Array: return value.is_array();
+        case ConfigType::Strings:
+            return value.is_array() && all_of(value.begin(), value.end(), [](const Json& v) { return v.is_string(); });
+    }
+    return false;
+}
+Json applied(const StartOptions& o) {
+    return {{"cwd", o.cwd}, {"port", o.port}, {"args", o.appArgs},
+        {"denyCall", o.denyCall}, {"denyRestart", o.denyRestart}, {"denyUpdate", o.denyUpdate},
+        {"denyReboot", o.denyReboot}, {"monitorOnly", o.monitorOnly}, {"noScreenshots", o.noScreenshots},
+        {"noDisk", o.noDisk}, {"mcpToken", o.mcpToken}, {"update", o.updateCmds},
+        {"grace", o.graceSec}, {"watchdogTimeout", o.watchdogTimeoutSec},
+        {"log.dir", o.logDir}, {"log.keepDays", o.logKeepDays}, {"spool.keepDays", o.spoolKeepDays},
+        {"spool.maxMB", o.spoolMaxMB}, {"thumb.interval", o.thumbIntervalSec},
+        {"thumb.width", o.thumbWidth}, {"thumb.quality", o.thumbQuality}};
+}
+void collectKeys(const Json& json, const string& path, set<string>& keys) {
+    if (json.is_object()) {
+        for (auto it = json.begin(); it != json.end(); ++it) {
+            string next = path + (path.empty() ? "" : ".") + it.key();
+            keys.insert(next);
+            collectKeys(it.value(), next, keys);
+        }
+    } else if (json.is_array() && (path == "notify" || path == "sinks")) {
+        for (const auto& value : json) {
+            keys.insert(path + "[]");
+            collectKeys(value, path + "[]", keys);
+        }
+    }
+}
+vector<string> spellings(const string& name) {
+    string lower, upper, kebab, snake, title;
+    for (size_t i = 0; i < name.size(); ++i) {
+        unsigned char c = name[i];
+        bool capital = c >= 'A' && c <= 'Z';
+        char lo = capital ? c + 'a' - 'A' : c;
+        char up = lo >= 'a' && lo <= 'z' ? lo + 'A' - 'a' : lo;
+        lower += lo; upper += up;
+        if (capital && i) { kebab += '-'; snake += '_'; title += '-'; }
+        kebab += lo; snake += lo; title += (i == 0 || capital) ? up : lo;
+    }
+    return {lower, upper, kebab, snake, title};
+}
+} // namespace
+
+int cmdConfigSelftest(const vector<string>&) {
+    int checks = 0, failed = 0, skipped = 0;
+    auto skip = [&](int count, const string& what, const string& reason) {
+        skipped += count;
+        cout << "SKIP " << count << " " << what << " (" << reason << ")" << endl;
+    };
+    auto expect = [&](const string& name, bool ok) {
+        ++checks;
+        if (!ok) { ++failed; cerr << "FAIL config: " << name << endl; }
+    };
+    struct TempDir {
+        fs::path path;
+        ~TempDir() { if (!path.empty()) { error_code ec; fs::remove_all(path, ec); } }
+    } temp;
+    try {
+        for (int i = 0; i < 10 && temp.path.empty(); ++i) {
+            auto path = fs::temp_directory_path() / ("anchorbolt-config-selftest-" + randomId());
+            // Canonical: the folder may be reached through a link, which current_path() resolves.
+            if (fs::create_directory(path)) temp.path = fs::canonical(path);
+        }
+        if (temp.path.empty()) throw runtime_error("cannot create temp directory");
+        fs::path file = temp.path / "anchorbolt.json";
+        auto write = [&](const fs::path& path, const string& text) {
+            ofstream out(path, ios::binary); out.write(text.data(), text.size());
+            if (!out) throw runtime_error("cannot write fixture");
+        };
+        struct NotifyEnv {
+            string name = "ANCHORBOLT_CONFIG_SELFTEST_" + randomId();
+            string previous;
+            bool existed = false;
+            NotifyEnv() {
+                if (const char* value = getenv(name.c_str())) { previous = value; existed = true; }
+#ifdef _WIN32
+                int rc = _putenv_s(name.c_str(), "https://example.invalid/environment");
+#else
+                int rc = setenv(name.c_str(), "https://example.invalid/environment", 1);
+#endif
+                if (rc) throw runtime_error("cannot set notification fixture environment");
+            }
+            ~NotifyEnv() {
+#ifdef _WIN32
+                _putenv_s(name.c_str(), previous.c_str());
+#else
+                if (existed) setenv(name.c_str(), previous.c_str(), 1);
+                else unsetenv(name.c_str());
+#endif
+            }
+        } notifyEnv;
+        write(temp.path / "anchorbolt.token", "fixture-token\r\n");
+        write(temp.path / "notify.url", "https://example.invalid/file\n");
+        for (const auto& key : configKeys()) {
+            Json value = validValue(key);
+            Json fixture = jsafe::parse(atPath(key.path, value.dump()));
+            auto entry = key.path.find("[].");
+            if (entry != string::npos) {
+                string name = key.path.substr(entry + 3);
+                Json& sink = fixture[key.path.substr(0, entry)][0];
+                sink["url"] = "https://example.invalid/notify";
+                if (name == "url") value = sink["url"];
+                if (name == "preset") value = sink[name] = "ntfy";
+                if (name == "urlFile") { sink.erase("url"); value = sink[name] = "notify.url"; }
+                if (name == "urlEnv") { sink.erase("url"); value = sink[name] = notifyEnv.name; }
+            }
+            auto result = parseConfig(fixture.dump());
+            expect(key.path + " accepted", result.error.empty() && result.warnings.empty());
+            StartOptions opt;
+            applyConfig(result.json, opt, file);
+            auto snapshot = applied(opt);
+            if (snapshot.contains(key.path)) expect(key.path + " applied", snapshot[key.path] == value);
+            else if (key.path == "app") expect("app resolved next to config", opt.runPath == (temp.path / "fixture").string());
+            else if (key.path == "tokenFile") expect("tokenFile read", opt.token == "fixture-token");
+            else if (key.path == "log") expect("log applied", opt.logDir == "fixture");
+            else if (key.path == "spool") expect("spool applied", opt.spoolMaxMB == 19 && opt.spoolMaxSet);
+            else if (key.path == "thumb") expect("thumb applied", opt.thumbIntervalSec == 19);
+            else if (key.state != ConfigState::Retired) {
+                expect(key.path + " sink applied", opt.sinks.size() == 1);
+                if (opt.sinks.size() == 1 && entry != string::npos) {
+                    const auto& s = opt.sinks[0];
+                    Json fields = {{"preset", s.contentType == "text/plain" ? "ntfy" : ""},
+                        {"url", s.url}, {"urlFile", s.url == "https://example.invalid/file" ? "notify.url" : ""},
+                        {"urlEnv", s.url == "https://example.invalid/environment" ? notifyEnv.name : "unexpected"},
+                        {"method", s.method}, {"contentType", s.contentType}, {"body", s.bodyTemplate},
+                        {"interval", s.intervalSec}, {"events", s.events}, {"scope", s.scope}};
+                    expect(key.path + " field applied", fields.at(key.path.substr(entry + 3)) == value);
+                }
+            }
+            if (key.path == "port") expect("port explicit", opt.portExplicit);
+            if (key.path == "update") expect("update custom", opt.updateCustom);
+            if (key.path == "log.keepDays") expect("log keep explicit", opt.logKeepSet);
+            if (key.path == "spool.maxMB") expect("spool max explicit", opt.spoolMaxSet);
+            if (opt.refusalSources.count(key.path)) expect(key.path + " source", opt.refusalSources.at(key.path).config);
+            for (const Json& wrong : {Json(), Json(false), Json(7), Json(1.5), Json("value"),
+                                      Json::array(), Json::object(), Json::array({false}), Json::array({"ok", 1})}) {
+                if (validType(key.type, wrong)) continue;
+                auto bad = parseConfig(atPath(key.path, wrong.dump()));
+                bool ignored = key.ignoredType || ((key.path == "args" || key.path == "update") && !wrong.is_array());
+                expect(key.path + " wrong " + wrong.type_name(), ignored ? bad.error.empty() && bad.warnings.size() == 1 : !bad.error.empty());
+                if (bad.error.empty()) {
+                    for (const char* name : {"notify", "sinks"})
+                        if (bad.json.contains(name) && bad.json[name].is_array())
+                            for (auto& sink : bad.json[name]) if (sink.is_object()) sink["url"] = "https://example.invalid";
+                    StartOptions other; applyConfig(bad.json, other, file);
+                }
+            }
+            if (key.path.find("[]") == key.path.size() - 2) continue;
+            auto dot = key.path.find_last_of('.');
+            string parent = dot == string::npos ? "" : key.path.substr(0, dot + 1);
+            string name = key.path.substr(dot == string::npos ? 0 : dot + 1);
+            for (const auto& spelling : spellings(name)) {
+                if (spelling == name) continue;
+                for (const Json& v : {value, Json(false)}) {
+                    auto bad = parseConfig(atPath(parent + spelling, v.dump()));
+                    expect(key.path + " spelling " + spelling, bad.error.empty() && bad.warnings.size() == 1 && bad.warnings[0].find("is not a setting of this version; it is ignored (did you mean") != string::npos);
+                }
+            }
+        }
+        auto warning = [&](const string& text, const string& message) {
+            auto result = parseConfig(text);
+            expect(text, result.error.empty() && result.warnings == vector<string>{message});
+        };
+        for (const auto& spelling : spellings("noServer"))
+            for (const Json& v : {Json(true), Json(false), Json::object()})
+                warning(atPath(spelling, v.dump()), "\"" + spelling +
+                    "\" is not a setting of this version; it is ignored (use the option --no-server)");
+        warning(R"({"noServer":false})", "\"noServer\" is not a setting of this version; it is ignored (use the option --no-server)");
+        warning(R"({"thumb":{"no_server":false}})", "\"thumb.no_server\" is not a setting of this version; it is ignored (use the option --no-server)");
+        for (const auto& pair : vector<pair<string, string>>{
+            {R"({"deny-call":true})", "\"deny-call\" is not a setting of this version; it is ignored (did you mean \"denyCall\"?)"},
+            {R"({"thumb":{"no_screenshots":false}})", "\"thumb.no_screenshots\" is not a setting of this version; it is ignored (did you mean \"noScreenshots\"?)"},
+            {R"({"thumb":{"denyCall":false}})", "\"thumb.denyCall\" is not a setting of this version; it is ignored (\"denyCall\" belongs at the top level)"},
+            {R"({"thumb":{"Interval":false}})", "\"thumb.Interval\" is not a setting of this version; it is ignored (did you mean \"interval\"?)"},
+            {R"({"notify":[{"Events":false}]})", "\"notify[0].Events\" is not a setting of this version; it is ignored (did you mean \"events\"?)"},
+            {R"({"update":false})", "\"update\" must be an array of strings (got a boolean); it is ignored; to refuse updates write \"denyUpdate\": true"},
+            {R"({"thumb":false})", "\"thumb\" must be an object (got a boolean); it is ignored"}})
+            warning(pair.first, pair.second);
+        for (const auto& pair : vector<pair<string, string>>{
+            {R"({"args":[false]})", "\"args\" must be an array of strings (got an array)"},
+            {R"({"update":[false]})", "\"update\" must be an array of strings (got an array); to refuse updates write \"denyUpdate\": true"},
+            {"[]", "config must be an object (got array)"}})
+            expect(pair.first, parseConfig(pair.first).error == pair.second);
+        auto unknown = parseConfig(R"({"noScreenshot":true,"watchdogtimeout":5,"spool":{"maxmb":7},"notify":[{"foo":1,"url":"https://example.invalid"},{"foo":2,"url":"https://example.invalid"}]})");
+        expect("unknown keys once per entry", unknown.error.empty() && unknown.warnings.size() == 5);
+        write(file, unknown.json.dump());
+        StartOptions warnedOptions;
+        expect("warnings load", loadConfig(file, warnedOptions));
+        expect("warnings retained once", warnedOptions.configWarnings.size() == 5);
+        expect("warning includes config path", find(warnedOptions.configWarnings.begin(), warnedOptions.configWarnings.end(),
+            "config " + file.string() + ": \"noScreenshot\" is not a setting of this version; it is ignored") != warnedOptions.configWarnings.end());
+        expect("setting suggestion", find(unknown.warnings.begin(), unknown.warnings.end(),
+            "\"watchdogtimeout\" is not a setting of this version; it is ignored (did you mean \"watchdogTimeout\"?)") != unknown.warnings.end());
+        for (const string name : {"thumb.interval", "notify[]", "notify[].events"}) {
+            auto r = parseConfig(Json{{name, false}}.dump());
+            expect("literal path is unknown " + name, r.error.empty() && r.warnings.size() == 1);
+        }
+        expect("nested names count in their own object", parseConfig(R"({"spool":{"interval":5},"Events":[]})").error.empty() &&
+            parseConfig(R"({"spool":{"interval":5},"Events":[]})").warnings.size() == 2);
+        expect("heartbeat events", parseConfig(R"({"notify":[{"preset":"uptime-kuma","url":"https://example.invalid","events":["down"]}]})").warnings ==
+            vector<string>{"\"notify[0].events\" is ignored: uptime-kuma sends a heartbeat while the app is healthy"});
+        expect("unknown object named once", parseConfig(R"({"future":{"x":1,"x":2}})").warnings.size() == 1);
+        {
+            fs::path project = temp.path / "project";
+            fs::create_directories(project / "bin");
+            write(project / "bin/project", "fixture");
+            write(project / "bin/anchorbolt.json", "{}");
+            auto warnings = unreadConfigWarning(project, "");
+            expect("config next to the binary is named", any_of(warnings.begin(), warnings.end(), [&](const string& w) {
+                return w.find((project / "bin" / "anchorbolt.json").string()) == 0; }));
+        }
+        expect("parse error without the text", parseConfig("{\"a\": secret}").reason() == "parse error");
+        expect("unknown object stays opaque", parseConfig(R"({"future":{"deny-call":true}})").error.empty());
+        expect("overwritten wrong type last counts", parseConfig(R"({"denyCall":"yes","denyCall":true})").error.empty());
+        expect("last duplicate wrong type fails", !parseConfig(R"({"denyCall":true,"denyCall":"yes"})").error.empty());
+        expect("separate entries", parseConfig(R"({"notify":[{"events":["up"]},{"events":["down"]}]})").warnings.empty());
+        auto interval = parseConfig(R"({"notify":[{"Interval":5}]})");
+        expect("notification interval spelling warns", interval.error.empty() && interval.warnings == vector<string>{
+            "\"notify[0].Interval\" is not a setting of this version; it is ignored (did you mean \"interval\"?)"});
+        expect("misplaced setting suggestion", parseConfig(R"({"thumb":{"watchdogtimeout":5}})").warnings == vector<string>{
+            "\"thumb.watchdogtimeout\" is not a setting of this version; it is ignored (did you mean \"watchdogTimeout\"?)"});
+        expect("unknown repeated key warns once", parseConfig(R"({"foo":1,"foo":2,"foo":3})").warnings.size() == 2);
+        for (const string path : {"denyCall", "thumb.interval", "notify[].events", "sinks[].events"}) {
+            auto dot = path.find_last_of('.');
+            string name = path.substr(dot == string::npos ? 0 : dot + 1);
+            string parent = dot == string::npos ? "" : path.substr(0, dot);
+            bool events = name == "events";
+            string a = events ? "[\"down\"]" : "0", b = events ? "[\"up\"]" : "1";
+            if (path == "denyCall") { a = "false"; b = "true"; }
+            for (bool same : {false, true}) {
+                string body = "{\"" + name + "\":" + a + ",\"" + name + "\":" + (same ? a : b) + ",\"" + name + "\":" + a + "}";
+                auto r = parseConfig(parent.empty() ? body : atPath(parent, body));
+                expect(path + " duplicate", r.error.empty() && r.warnings.size() == 1 && r.warnings[0].find("is given twice; the last one counts") != string::npos);
+            }
+        }
+        for (const string text : {R"({"port":1,"port":2,"port":3})", R"({"log":{"keepDays":1,"keepDays":2}})",
+                                  R"({"thumb":{"interval":0},"thumb":{"interval":0}})", R"({"notify":[{"body":"a","body":"b"}]})"})
+            expect("duplicate warning " + text, parseConfig(text).warnings.size() == 1 && parseConfig(text).error.empty());
+        expect("equal JSON numbers", parseConfig(R"({"thumb":{"interval":1,"interval":1.0}})").warnings.size() == 1 &&
+            parseConfig(R"({"thumb":{"interval":1,"interval":1.0}})").error.empty());
+        StartOptions last;
+        applyConfig(parseConfig(R"({"port":1,"port":2,"port":3})").json, last, file);
+        expect("last duplicate applied", last.port == 3 && last.portExplicit);
+        auto duplicate = parseConfig(R"({"thumb":{"interval":0},"thumb":{"interval":1},"denyCall":true,"denyCall":false})");
+        applyConfig(duplicate.json, last, file);
+        expect("duplicate object and setting last counts", duplicate.error.empty() && duplicate.warnings.size() == 2 && last.thumbIntervalSec == 1 && !last.denyCall);
+        auto both = parseConfig(R"({"notify":[],"sinks":[{"url":"https://example.invalid"}]})");
+        StartOptions opt; applyConfig(both.json, opt, file);
+        expect("notify wins", both.error.empty() && both.warnings.size() == 1 && opt.sinks.empty());
+        expect("BOM and comments", parseConfig(string("\xef\xbb\xbf") + "/* config */ {\"denyCall\":false // line\n}").error.empty());
+        expect("parse error", parseConfig("{").error.find("config parse error:") == 0);
+        auto clean = parseConfig(atPath(string("bad\n\033") + string(200, 'x'), "false"));
+        expect("clean names", clean.warnings.size() == 1 && clean.warnings[0].find('\n') == string::npos && clean.warnings[0].find('\033') == string::npos && clean.warnings[0].find('"', 1) == 101);
+        ostringstream printed;
+        auto* output = cout.rdbuf(printed.rdbuf());
+        printConfigTemplate();
+        cout.rdbuf(output);
+        expect("printed template", printed.str() == configTemplate());
+        string expanded, line;
+        istringstream source(configTemplate());
+        while (getline(source, line)) {
+            auto first = line.find_first_not_of(" \t");
+            if (first != string::npos && line.compare(first, 4, "// \"") == 0) line.erase(first, 3);
+            expanded += line + "\n";
+        }
+        for (const auto& text : {configTemplate(), expanded}) {
+            auto r = parseConfig(text);
+            expect("template accepted", r.error.empty() && r.warnings.empty());
+            write(file, text);
+            StartOptions loaded;
+            expect("template loads", loadConfig(file, loaded) && loaded.configWarnings.empty());
+        }
+        set<string> templateKeys, currentKeys;
+        collectKeys(parseConfig(expanded).json, "", templateKeys);
+        for (const auto& key : configKeys()) if (key.state == ConfigState::Current) currentKeys.insert(key.path);
+        expect("template key set", templateKeys == currentKeys);
+        string bytes;
+        expect("missing file", readConfigFile(temp.path / "missing", bytes) == "cannot read file" && bytes.empty());
+        expect("directory", readConfigFile(temp.path, bytes) == "is a directory" && bytes.empty());
+        for (const auto& text : {string(), string("{}\r\n"), string("{}") + string(1024 * 1024 + 1, ' ')}) {
+            write(file, text);
+            expect("whole file read", readConfigFile(file, bytes).empty() && bytes == text);
+        }
+        StartOptions large;
+        expect("config over 1 MiB loads", loadConfig(file, large));
+        for (const auto& text : {string("{}") + '\0' + "{broken", string("{\"app\":\"") + '\0' + "\"}",
+                                string("{} // ") + '\0' + "comment"}) {
+            write(file, text);
+            expect("NUL bytes read unchanged", readConfigFile(file, bytes).empty() && bytes == text);
+            auto result = parseConfig(bytes);
+            expect("raw NUL rejected", result.error == "contains a NUL byte" && result.reason() == "parse error" && result.json.is_null());
+            StartOptions nul;
+            expect("NUL config does not load", !loadConfig(file, nul));
+        }
+        write(file, R"({"args":["a\u0000b"]})");
+        StartOptions escaped;
+        expect("escaped NUL loads", loadConfig(file, escaped) && escaped.appArgs == vector<string>{string("a\0b", 3)});
+        for (const string name : {"notify", "sinks"}) {
+            auto result = parseConfig(atPath(name + "[].events", "[]"));
+            expect("empty events " + name, result.error.empty() && result.warnings == vector<string>{
+                "\"" + name + "[0].events\" is empty, which means every event"});
+        }
+        for (const string name : {"notify", "sinks"}) {
+            for (const Json& events : {Json(false), Json::array({false}), Json::array({"down", false})}) {
+                Json sink = {{"url", "https://example.invalid"}, {"events", events}};
+                auto result = parseConfig(Json{{name, Json::array({sink})}}.dump());
+                StartOptions options;
+                applyConfig(result.json, options, file);
+                bool mixed = events.is_array() && events.size() == 2;
+                expect(name + " malformed events warns truthfully", result.error.empty() && result.warnings.size() == 1 &&
+                    result.warnings[0].find(mixed ? "only the strings count" : "which means every event") != string::npos &&
+                    options.sinks.size() == 1 && options.sinks[0].events == (mixed ? vector<string>{"down"} : vector<string>{}));
+            }
+        }
+        RefusalSettings call{{"denyCall", {true, false}}};
+        for (const string key : {"denyCall", "denyRestart", "denyUpdate", "denyReboot", "monitorOnly", "noScreenshots"}) {
+            Json invalid{{"denyCall", true}};
+            invalid[key] = "yes";
+            expect("wrong refusal covers nothing " + key, missingRefusalOptions(call, invalid).size() == 1);
+            auto result = parseConfig(invalid.dump());
+            expect("invalid parse returns empty JSON " + key, !result.error.empty() && result.json.is_null() &&
+                missingRefusalOptions(call, result.json).size() == 1);
+        }
+        expect("nonobject covers nothing", missingRefusalOptions(call, Json::array()).size() == 1);
+        expect("parsed refusal covers call", missingRefusalOptions(call, parseConfig(R"({"denyCall":true})").json).empty());
+        for (const auto& row : vector<pair<vector<string>, string>>{
+                {{"--config"}, "--config needs a value"},
+                {{"--config", "one", "--config"}, "--config needs a value"}}) {
+            ostringstream errors;
+            auto* saved = cerr.rdbuf(errors.rdbuf());
+            fs::path path;
+            bool ok = configArgument(row.first, path);
+            cerr.rdbuf(saved);
+            expect("config argument " + row.second, !ok && errors.str() == "anchorbolt start: " + row.second + "\n");
+            StartOptions invalid;
+            expect("parseArgs rejects " + row.second, !parseArgs(row.first, invalid));
+        }
+        fs::path selected;
+        StartOptions repeated;
+        expect("repeated config last counts", configArgument({"--config", "one", "--config", "two"}, selected) && selected == "two");
+        expect("repeated config warns once", parseArgs({"--config", "one", "--config", "two", "--config", "three"}, repeated) &&
+            repeated.configWarnings == vector<string>{"--config is given twice; the last one counts"});
+        write(file, R"({"tokenFile":"missing-token"})");
+        StartOptions unreadableToken;
+        expect("unreadable tokenFile fails", !loadConfig(file, unreadableToken));
+        expect("one config argument", configArgument({"--config", "one"}, selected) && selected == "one");
+        expect("config after separator", configArgument({"--", "--config", "one", "--config"}, selected) && selected.empty());
+        expect("second config after separator", configArgument({"--config", "one", "--", "--config"}, selected) && selected == "one");
+        {
+            ostringstream errors;
+            auto* saved = cerr.rdbuf(errors.rdbuf());
+            StartOptions invalid;
+            bool ok = loadConfig(temp.path, invalid);
+            cerr.rdbuf(saved);
+            expect("load read error", !ok && errors.str() == "anchorbolt start: cannot read config " + temp.path.string() + ": is a directory\n");
+        }
+        constexpr int permissionChecks = 1;
+#ifndef _WIN32
+        if (geteuid() != 0) {
+            int before = checks;
+            fs::permissions(file, fs::perms::none);
+            expect("unreadable file", readConfigFile(file, bytes) == "cannot read file");
+            fs::permissions(file, fs::perms::owner_read | fs::perms::owner_write);
+            if (checks - before != permissionChecks) expect("permission check count", false);
+        } else skip(permissionChecks, "config permissions", "not checked as root");
+#else
+        skip(permissionChecks, "config permissions", "POSIX only");
+#endif
+        constexpr int fifoChecks = 2;
+#ifndef _WIN32
+        {
+            int before = checks;
+            fs::path fifo = temp.path / "pipe";
+            bool created = ::mkfifo(fifo.c_str(), 0600) == 0;
+            expect("create config FIFO", created);
+            if (created) {
+                thread writer([&] { write(fifo, R"({"denyCall":true})"); });
+                StartOptions piped;
+                bool loaded = loadConfig(fifo, piped);
+                writer.join();
+                expect("config FIFO loads", loaded && piped.denyCall);
+            }
+            if (checks - before != fifoChecks) expect("FIFO check count", false);
+        }
+#else
+        skip(fifoChecks, "config FIFO", "POSIX only");
+#endif
+        struct RestoreCwd {
+            fs::path path = fs::current_path();
+            ~RestoreCwd() { error_code ec; fs::current_path(path, ec); }
+        } restore;
+        fs::path current = temp.path / "current", appDir = temp.path / "selected";
+        fs::create_directory(current);
+        fs::create_directory(appDir);
+        fs::current_path(current);
+        write(current / "anchorbolt.json", "{}");
+        write(appDir / "anchorbolt.json", "{}");
+        write(file, R"({"app":"selected"})");
+        StartOptions pathOpt;
+        expect("config selects app", loadConfig(file, pathOpt) && parseArgs({}, pathOpt) && pathOpt.runPath == appDir.string());
+        auto warnings = unreadConfigWarning(pathOpt.runPath, pathOpt.configPath);
+        expect("selected app and current folder warn", warnings.size() == 2 &&
+            warnings[0].find((appDir / "anchorbolt.json").string()) == 0 &&
+            warnings[1].find((current / "anchorbolt.json").string()) == 0);
+        expect("path flag overrides config app", parseArgs({"-p", current.string()}, pathOpt) && pathOpt.runPath == current.string());
+        expect("same folder warns once", unreadConfigWarning(pathOpt.runPath, pathOpt.configPath).size() == 1);
+        StartOptions argumentOpt;
+        expect("app arguments preserved", parseArgs({"--", "-p", "elsewhere", "--config"}, argumentOpt) &&
+            argumentOpt.runPath.empty() && argumentOpt.appArgs == vector<string>{"-p", "elsewhere", "--config"});
+        expect("no app uses current folder", unreadConfigWarning({}, "") == unreadConfigWarning(current, ""));
+        expect("relative loaded path", unreadConfigWarning({}, "anchorbolt.json").empty());
+        expect("loaded app config leaves current warning", unreadConfigWarning(appDir, (appDir / "anchorbolt.json").string()).size() == 1);
+        expect("loaded current config leaves app warning", unreadConfigWarning(appDir, "anchorbolt.json").size() == 1);
+        write(appDir / "app", "fixture");
+        expect("binary folder", unreadConfigWarning(appDir / "app", "") == unreadConfigWarning(appDir, ""));
+        constexpr int symlinkChecks = 2;
+        error_code ec;
+        fs::create_directory_symlink(current, temp.path / "alias", ec);
+        if (!ec) {
+            int before = checks;
+            expect("symlink folder warns once", unreadConfigWarning(temp.path / "alias", "").size() == 1);
+            expect("symlink loaded file", unreadConfigWarning({}, (temp.path / "alias/anchorbolt.json").string()).empty());
+            if (checks - before != symlinkChecks) expect("symlink check count", false);
+        } else skip(symlinkChecks, "config symlinks", "no symlinks");
+        fs::current_path(temp.path);
+        write(temp.path / "app", "fixture");
+        constexpr int entryChecks = 4;
+#ifdef __linux__
+        int entryBefore = checks;
+        write(file, R"({"deny-call":true})");
+        RefusalSettings settings{{"denyCall", {true, false}}};
+        vector<AutostartEntry> entries{{(temp.path / "app").string(), temp.path, temp.path / "entry.desktop", ""}};
+        auto missing = autostartMissingOptions(settings, (temp.path / "app").string(), entries);
+        expect("autostart near miss is missing setting", missing.size() == 1 && missing[0].invalidReason.empty() &&
+            missing[0].options.size() == 1 && missing[0].options[0].flag == "--deny-call");
+        write(file, R"({"denyCall":false,"denyCall":true})");
+        expect("autostart duplicate last counts", autostartMissingOptions(settings, (temp.path / "app").string(), entries).empty());
+        write(file, string("{}") + '\0' + "{broken");
+        missing = autostartMissingOptions(settings, (temp.path / "app").string(), entries);
+        expect("autostart NUL is parse error", missing.size() == 1 && missing[0].invalidReason == "parse error");
+        write(file, string(R"({"denyCall":true})") + string(1024 * 1024 + 1, ' '));
+        expect("autostart large config accepted", autostartMissingOptions(settings, (temp.path / "app").string(), entries).empty());
+        if (checks - entryBefore != entryChecks) expect("entry check count", false);
+#else
+        skip(entryChecks, "config autostart entries", "Linux only");
+#endif
+    } catch (const exception& e) { expect(string("fixture exception: ") + e.what(), false); }
+    cout << "config-selftest: " << checks - failed << " passed, " << failed << " failed, " << skipped << " skipped" << endl;
+    return failed ? 1 : 0;
+}
+} // namespace startimpl

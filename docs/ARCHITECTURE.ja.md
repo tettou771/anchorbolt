@@ -39,7 +39,20 @@ venue 側のバイナリには `deploy`、`autostart`、`kiosk`、`where` もあ
 
 ワイヤーの両端は1つのコードベースに含まれています。**`start` と `serve` は、両方が話せる protocol の番号があればつながります。AnchorBolt のバージョンは違ってもかまいません**：venue のどのリクエストも（全部 `/api/v/` の下）、どの応答も、自分の側の範囲（`protoMin`、`protoMax`）を持ち、自分の話せない番号のリクエストには `serve` が error `version_mismatch` を返します。その message には両方の範囲と、どちらを upgrade するかが書いてあります（`start` はそれをログに1回出し、アプリの監視を続け、記録とログは手元に残します）。番号が変わるのはワイヤーが変わった時だけです（[protocol の番号](PROTOCOL.ja.md#protocol-の番号)）。`serve --proto-min <0.n>` は、それより古い番号のリクエストを断ります。ワイヤーの endpoint、項目、返事、error の全部は [venue ⇄ server の protocol](PROTOCOL.ja.md) にあります。このページは両側がそれをどう使うかを書きます。
 
-すべての設定の優先順位：**フラグ ＞ `ANCHORBOLT_TOKEN` 環境変数 ＞ 設定ファイル ＞ デフォルト。** 設定はコメントを許容する JSON で、`anchorbolt start` は `anchorbolt.json` の隣にあればそれを自動で読み込みます。
+すべての設定の優先順位：**フラグ ＞ `ANCHORBOLT_TOKEN` 環境変数 ＞ 設定ファイル ＞ デフォルト。** 設定はコメントを許容する JSON（UTF-8 の BOM も可）で、`anchorbolt start` は `anchorbolt.json` の隣にあればそれを自動で読み込みます。
+
+**`start` の知らないキー**があっても、`start` は終わりません。1つずつ、コンソールとスーパーバイザーのログに1回警告を出し、似た設定があればそれも書いて（`"deny-call"`：did you mean `"denyCall"`?）、無視します。知らない object は全体として1回だけ知らせ、中は見ません。次の物にも同じように警告を出します：
+
+- 別の場所に書く設定（`log` の中の `denyCall` など）。
+- 2回書いてある設定。最後の物を使います。
+- array ではない `update`（アップデートを断るのは `denyUpdate` です）、型の違う `log`、`spool`、`thumb`、`notify`。無視します。
+- `noServer`。これはオプション `--no-server` だけです。
+- `notify` のエントリの空の `events`（「すべてのイベント」の意味）と、`events` を使わない preset `uptime-kuma` に書かれた `events`。
+- アプリのフォルダか今のフォルダにあるのに、この `start` が読まない `anchorbolt.json`。
+
+`start` は毎回 `commands refused here: ...` の行を出します。何も断らない時も `none` と出るので、断る設定を変えた後はこの行を見てください。
+
+`start` がアプリを起動せずに終了ステータス 1 で終わるのは、設定ファイルが読めない時、一番上が object の JSON ではない時、値が必要な設定の値の型が違う時（`"denyCall": "yes"`）、`tokenFile` が読めない時です。
 
 ---
 

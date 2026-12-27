@@ -68,8 +68,30 @@ and error of the wire is in [Venue ⇄ server protocol](PROTOCOL.md); this
 page says how the two sides use it.
 
 Precedence for every setting: **flags > `ANCHORBOLT_TOKEN` env > config file >
-defaults.** The config is JSON with comments allowed; `anchorbolt start` next
-to an `anchorbolt.json` loads it automatically.
+defaults.** The config is JSON with comments allowed (a UTF-8 byte order mark
+too); `anchorbolt start` next to an `anchorbolt.json` loads it automatically.
+
+**Keys `start` does not know** never end it. Each one is named once in a warning, on
+the console and in the supervisor log, with the setting it resembles (`"deny-call"`:
+did you mean `"denyCall"`?), and is ignored. An unknown object is named as a whole,
+its content is not looked at. The same kind of warning is given for
+
+- a setting that belongs in another place (`denyCall` inside `log`);
+- a setting given twice: the last one counts;
+- `update` that is not an array (to refuse updates write `denyUpdate`), and `log`,
+  `spool`, `thumb` or `notify` of another type: ignored;
+- `noServer`: it is only an option, `--no-server`;
+- an empty `events` of a `notify` entry, which means every event, and `events` with
+  the preset `uptime-kuma`, which ignores it;
+- an `anchorbolt.json` in the app's folder or in the current one that this `start`
+  does not read.
+
+Every `start` prints `commands refused here: ...`, also when it is `none`: look at
+that line after changing one of the refusal settings.
+
+`start` ends with exit status 1, before the app is started, when the config cannot be
+read or is not JSON with an object at the top, when a setting whose value it needs has
+one of another type (`"denyCall": "yes"`), or when `tokenFile` cannot be read.
 
 ---
 

@@ -1,3 +1,4 @@
+#include "ConfigKeys.h"
 #include "RemoteRefusal.h"
 #include "StartInternal.h"
 
@@ -32,18 +33,6 @@ const RefusalOption refusalOptions[] = {
     {"--monitor-only", "monitorOnly", &StartOptions::monitorOnly},
     {"--no-screenshots", "noScreenshots", &StartOptions::noScreenshots}
 };
-
-} // namespace
-
-string refusalConfigError(const Json& config) {
-    if (!config.is_object()) return string("config must be an object (got ") + config.type_name() + ")";
-    for (const auto& option : refusalOptions)
-        if (config.contains(option.key) && !config[option.key].is_boolean())
-            return string("\"") + option.key + "\" must be true or false (got a " + config[option.key].type_name() + ")";
-    return "";
-}
-
-namespace {
 
 string optionFlags(const vector<MissingOption>& options) {
     string text;
@@ -80,7 +69,9 @@ string autostartInformation(const AutostartMissing& entry) {
 } // namespace
 
 vector<MissingOption> missingRefusalOptions(const RefusalSettings& settings, const Json& config) {
-    bool valid = refusalConfigError(config).empty();
+    bool valid = config.is_object();
+    for (const auto& option : refusalOptions)
+        if (config.contains(option.key) && !config[option.key].is_boolean()) valid = false;
     auto on = [&](const char* key) { return valid && config.value(key, false); };
     auto current = refusalConfig(settings);
     bool monitor = current.value("monitorOnly", false);
@@ -126,15 +117,16 @@ vector<AutostartMissing> autostartMissingOptions(const RefusalSettings& settings
             if (!fs::is_regular_file(path, ec)) {
                 if (fs::exists(path, ec) || ec) invalidReason = "cannot open file";
             } else {
-                ifstream in(path);
-                if (!in) invalidReason = "cannot open file";
-                else {
-                    config = jsafe::parseOrThrow(in, jsafe::kMaxNesting, true);
-                    invalidReason = refusalConfigError(config);
+                string text;
+                invalidReason = readConfigFile(path, text);
+                if (invalidReason.empty()) {
+                    auto result = parseConfig(text);
+                    config = std::move(result.json);
+                    invalidReason = result.reason();
                 }
             }
         } catch (const exception&) { invalidReason = "parse error"; }
-        auto options = missingRefusalOptions(settings, config);
+        auto options = missingRefusalOptions(settings, invalidReason.empty() ? config : Json());
         if (!options.empty() || !entry.changed.empty())
             missing.push_back({entry.file, path, std::move(options), std::move(invalidReason), entry.changed});
     }
@@ -187,12 +179,12 @@ string refusalNote(const StartOptions& opt) {
         if (!note.empty()) note += ", ";
         note += group + " (" + sources + ")";
     }
-    if (!note.empty()) note += "; config file: " + (opt.configPath.empty() ? string("none") : opt.configPath);
-    return note;
+    return "commands refused here: " + (note.empty() ? string("none") : note) +
+           "; config file: " + (opt.configPath.empty() ? string("none") : opt.configPath);
 }
 
 int cmdDenySelftest(const vector<string>&) {
-    int checks = 0, fails = 0, skips = 0;
+    int checks = 0, fails = 0, skipped = 0;
     auto expect = [&](const string& what, bool ok) {
         ++checks;
         if (!ok) { ++fails; cerr << "FAIL " << what << endl; }
@@ -223,7 +215,7 @@ int cmdDenySelftest(const vector<string>&) {
     StartOptions defaults;
     expect("empty args", parseArgs({}, defaults));
     check(defaults, Json::array(), "defaults");
-    expect("default note", refusalNote(defaults).empty());
+    expect("default note", refusalNote(defaults) == "commands refused here: none; config file: none");
     StartOptions appArgs;
     expect("app args parse", parseArgs({"--", "--deny-call"}, appArgs));
     check(appArgs, Json::array(), "app args");
@@ -241,7 +233,7 @@ int cmdDenySelftest(const vector<string>&) {
         if (temp.path.empty()) throw runtime_error("cannot create temp directory");
         fs::path config = temp.path / "anchorbolt.json";
         auto write = [&](const fs::path& path, const string& content) {
-            ofstream out(path);
+            ofstream out(path, ios::binary);
             out << content;
             if (!out) throw runtime_error("cannot write fixture");
         };
@@ -270,8 +262,8 @@ int cmdDenySelftest(const vector<string>&) {
 #endif
         for (const auto& row : limitedRows) {
             if (row.status == 124 && !haveTimeout) {
-                ++skips;
-                cout << "SKIP runLimited timeout (timeout is not installed; POSIX fallback has no limit)" << endl;
+                ++skipped;
+                cout << "SKIP 1 runLimited timeout (timeout is not installed; POSIX fallback has no limit)" << endl;
                 continue;
             }
             string out;
@@ -350,7 +342,8 @@ int cmdDenySelftest(const vector<string>&) {
                     if (!note.empty()) note += ", ";
                     note += group + " (" + sourceText + ")";
                 }
-                if (!note.empty()) note += "; config file: " + (fromConfig ? fs::absolute(config).string() : "none");
+                note = "commands refused here: " + (note.empty() ? string("none") : note) +
+                    "; config file: " + (fromConfig ? fs::absolute(config).string() : "none");
                 expect(key + " note", refusalNote(opt) == note);
                 if (i == 4) expect("monitor expansion", opt.denyCall && opt.denyRestart && opt.denyUpdate && opt.denyReboot);
                 Json entry = fromConfig ? Json{{key, true}} : Json::object();
@@ -383,7 +376,7 @@ int cmdDenySelftest(const vector<string>&) {
         expect("combined config", load({{"denyCall", false}, {"denyRestart", true}}, combined) &&
                parseArgs({"--deny-call", "--deny-update"}, combined));
         expect("combined note", refusalNote(combined) ==
-               "call (--deny-call), restart (config \"denyRestart\": true), update (--deny-update); config file: " +
+               "commands refused here: call (--deny-call), restart (config \"denyRestart\": true), update (--deny-update); config file: " +
                fs::absolute(config).string());
         StartOptions monitor, call, images;
         parseArgs({"--monitor-only"}, monitor);
@@ -410,7 +403,9 @@ int cmdDenySelftest(const vector<string>&) {
         StartOptions elsewhere;
         expect("elsewhere config", load({{"denyCall", true}}, elsewhere) && parseArgs({}, elsewhere));
         expect("elsewhere is not entry config", !missingRefusalOptions(elsewhere, Json::object()).empty());
+        constexpr int entryChecks = 184;
 #ifdef __linux__
+        int entryBefore = checks;
         struct ConfigHome {
             optional<string> previous;
             ConfigHome(const fs::path& path) {
@@ -454,7 +449,8 @@ int cmdDenySelftest(const vector<string>&) {
         expect("missing entry config", autostartMissingOptions(call).size() == 3);
         fs::path entryConfig = appDir / "anchorbolt.json";
         vector<pair<string, string>> invalidConfigs = {
-            {"{broken", "parse error"}, {"[]", "config must be an object (got array)"}
+            {"{broken", "parse error"}, {"[]", "config must be an object (got array)"},
+            {string("{}") + '\0' + "{broken", "parse error"}
         };
         for (const auto& option : refusalOptions)
             invalidConfigs.push_back({Json{{option.key, "yes"}}.dump(),
@@ -491,15 +487,16 @@ int cmdDenySelftest(const vector<string>&) {
         images.runPath = binary.string();
         check(images, Json::array(), "images do not change command refusals or caps");
         expect("no entry has no information", autostartMissingOptions(refusalSettings(call), call.runPath, {}).empty());
+        if (checks - entryBefore != entryChecks) expect("entry check count " + to_string(checks - entryBefore), false);
 #else
-        ++skips;
-        cout << "SKIP autostart entry parsing (Linux only)" << endl;
+        skipped += entryChecks;
+        cout << "SKIP " << entryChecks << " autostart entry parsing and config (Linux only)" << endl;
 #endif
     } catch (const exception& e) {
         expect(string("config fixture: ") + e.what(), false);
     }
-    refusalRecordSelftest(expect);
-    cout << "deny-selftest: " << checks - fails << " passed, " << fails << " failed, " << skips << " skipped" << endl;
+    skipped += refusalRecordSelftest(expect);
+    cout << "deny-selftest: " << checks - fails << " passed, " << fails << " failed, " << skipped << " skipped" << endl;
     return fails ? 1 : 0;
 }
 

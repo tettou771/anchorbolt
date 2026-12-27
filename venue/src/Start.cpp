@@ -8,6 +8,7 @@
 // The app needs zero code changes; everything rides the standard MCP tools.
 // =============================================================================
 
+#include "ConfigKeys.h"
 #include "Start.h"
 #include "SysUtil.h"
 #include "common/Cli.h"
@@ -292,16 +293,15 @@ int cmdStart(const vector<string>& args) {
     // --config <path>, or ./anchorbolt.json when present.
     {
         fs::path cfg;
-        for (size_t i = 0; i + 1 < args.size(); ++i) {
-            if (args[i] == "--config") cfg = args[i + 1];
-            if (args[i] == "--") break;
-        }
+        if (!configArgument(args, cfg)) return 1;
         if (cfg.empty() && fs::exists("anchorbolt.json")) cfg = "anchorbolt.json";
         if (!cfg.empty() && !loadConfig(cfg, opt)) return 1;
     }
     // Env token sits between config (tokenFile) and the --token flag.
     if (const char* envTok = getenv("ANCHORBOLT_TOKEN")) opt.token = envTok;
     if (!parseArgs(args, opt)) return 1;
+    for (const auto& warning : unreadConfigWarning(opt.runPath, opt.configPath))
+        configWarning(opt, warning);
     if (string err = proto::testRangeError(); !err.empty()) {
         cerr << "anchorbolt start: " << err << endl;
         return 1;
@@ -599,8 +599,6 @@ int cmdStart(const vector<string>& args) {
                                 << " as '" << opt.appId << "'"
                                 << (opt.denyUpdate ? " (remote update DENIED)" : "")
                                 << (opt.denyReboot ? " (remote reboot DENIED)" : "");
-        string note = refusalNote(opt);
-        if (!note.empty()) logNotice("anchorbolt") << "commands refused here: " << note;
     } else if (opt.noServer) {
         logNotice("anchorbolt") << "local-only (--no-server): no fleet server; nothing is sent off this machine";
     } else {
@@ -646,6 +644,10 @@ int cmdStart(const vector<string>& args) {
     logNotice("anchorbolt") << "supervising " << opt.runPath
                        << " (mcp port " << opt.port << ", " << g_store->describe() << ")";
     eventLog("supervisor started: " + opt.runPath + " (" + machineMemNote() + ")");
+    for (const auto& warning : opt.configWarnings) eventLog(warning, false);
+    string note = refusalNote(opt);
+    logNotice("anchorbolt") << note;
+    eventLog(note, false);
     if (opt.noDisk && push) {
         logNotice("anchorbolt") << "no-disk mode: logs and records are kept in memory only (up to "
                                 << opt.spoolMaxMB << " MB) and are lost on power-off;"

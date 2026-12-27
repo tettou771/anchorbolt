@@ -115,6 +115,7 @@ struct StartOptions {
     string token;                // agent token (--token > ANCHORBOLT_TOKEN > tokenFile > pair file)
     string pairCode;             // --pair <code>: redeem for id+token, then persist
     bool   pairCodeSet = false;
+    vector<string> configWarnings;
     string configPath;           // config file that was loaded (empty = none)
     int    thumbIntervalSec = 30;    // 0 = never push on a timer (a look on
                                      // request still works; see noScreenshots)
@@ -288,8 +289,9 @@ string localStamp(const char* fmt);
 // state at each failure. Where the line goes is the venue store's business
 // (VenueStore below): a daily file next to the app logs, or memory with
 // --no-disk. Called from the loop, sender, command channel and update threads.
-void storeEventLine(const string& msg);   // defined with the stores
-void eventLog(const string& msg);
+// echo=false stores an event whose console message was already printed.
+void storeEventLine(const string& msg, bool echo = true);   // defined with the stores
+void eventLog(const string& msg, bool echo = true);
 Json venueRequest(Json body = Json::object());
 bool noteProtocol(const Json& reply);
 string venueRefusal(int status, const Json& reply);
@@ -325,6 +327,7 @@ string deriveProjectDir(const fs::path& runPath, const string& cwd);
 void startUpdateJob(const StartOptions& opt);
 
 // StartConfig.cpp
+bool configArgument(const vector<string>& args, fs::path& path);
 bool parseArgs(const vector<string>& args, StartOptions& opt);
 bool loadConfig(const fs::path& path, StartOptions& opt);
 fs::path platformLogDir(const string& appId);

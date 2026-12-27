@@ -1,13 +1,31 @@
 // anchorbolt start: options, config file, saved identity and pairing.
 #include "common/JsonSafe.h"
 #include "StartInternal.h"
+#include "ConfigKeys.h"
 
 using namespace std;
 using namespace tc;
 
 namespace startimpl {
 
+bool configArgument(const vector<string>& args, fs::path& path) {
+    path.clear();
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--") break;
+        if (args[i] != "--config") continue;
+        if (i + 1 == args.size()) {
+            cerr << "anchorbolt start: --config needs a value" << endl;
+            return false;
+        }
+        path = args[++i];
+    }
+    return true;
+}
+
 bool parseArgs(const vector<string>& args, StartOptions& opt) {
+    fs::path config;
+    if (!configArgument(args, config)) return false;
+    int configs = 0;
     for (size_t i = 0; i < args.size(); ++i) {
         const string& a = args[i];
         auto next = [&](const char* flag) -> optional<string> {
@@ -60,7 +78,10 @@ bool parseArgs(const vector<string>& args, StartOptions& opt) {
         else if (a == "--thumb-interval") { auto v = next("--thumb-interval"); if (!v) return false; opt.thumbIntervalSec = stoi(*v); }
         else if (a == "--thumb-width")    { auto v = next("--thumb-width");    if (!v) return false; opt.thumbWidth = stoi(*v); }
         else if (a == "--thumb-quality")  { auto v = next("--thumb-quality");  if (!v) return false; opt.thumbQuality = stoi(*v); }
-        else if (a == "--config") { ++i; /* consumed in the pre-pass */ }
+        else if (a == "--config") {
+            ++i; // Loaded in the pre-pass; report a repeated option only here.
+            if (++configs == 2) configWarning(opt, "--config is given twice; the last one counts");
+        }
         else if (a == "-p" || a == "--path") { auto v = next("-p"); if (!v) return false; opt.runPath = *v; }
         else if (a == "--") {
             // Everything after -- goes to the app verbatim.
@@ -155,117 +176,23 @@ fs::path resolveApp(fs::path input, vector<string>& tried) {
 // The token itself is deliberately NOT a config key — configs get committed
 // to git; secrets live in `tokenFile` (a path) or the ANCHORBOLT_TOKEN env.
 bool loadConfig(const fs::path& path, StartOptions& opt) {
-    ifstream in(path);
-    if (!in) {
-        cerr << "anchorbolt start: cannot read config " << path.string() << endl;
+    string text;
+    if (string reason = readConfigFile(path, text); !reason.empty()) {
+        cerr << "anchorbolt start: cannot read config " << path.string() << ": " << reason << endl;
         return false;
     }
-    Json c;
-    try {
-        c = jsafe::parseOrThrow(in, jsafe::kMaxNesting, true);
-    } catch (const std::exception& e) {
-        cerr << "anchorbolt start: config parse error in " << path.string()
-             << ": " << e.what() << endl;
-        return false;
-    }
+    auto result = parseConfig(text);
     const string configName = fs::absolute(path).string();
-    if (!c.is_object()) {
-        cerr << "anchorbolt start: " << configName << ": config must be an object (got "
-             << c.type_name() << ")" << endl;
+    if (!result.error.empty()) {
+        cerr << "anchorbolt start: " << configName << ": " << result.error << endl;
         return false;
     }
-    for (const char* key : {"denyCall", "denyRestart", "denyUpdate", "denyReboot", "monitorOnly", "noScreenshots"}) {
-        if (!c.contains(key)) continue;
-        if (!c[key].is_boolean()) {
-            cerr << "anchorbolt start: " << configName << ": \"" << key
-                 << "\" must be true or false (got a " << c[key].type_name() << ")" << endl;
-            return false;
-        }
-        opt.refusalSources[key].config = c[key].get<bool>();
-    }
-    if (c.contains("token")) {
-        cerr << "anchorbolt start: config contains a 'token' key - refusing to read it.\n"
-             << "Configs end up in git; put the token in a separate file and point\n"
-             << "'tokenFile' at it (or use the ANCHORBOLT_TOKEN env var)." << endl;
-    }
-    if (c.contains("app")) {
-        // Relative app paths resolve next to the config file, not our cwd.
-        fs::path a = c["app"].get<string>();
-        opt.runPath = (a.is_absolute() ? a : path.parent_path() / a).string();
-    }
-    if (c.contains("args") && c["args"].is_array()) {
-        opt.appArgs.clear();
-        for (auto& a : c["args"]) opt.appArgs.push_back(a.get<string>());
-    }
-    opt.cwd       = c.value("cwd", opt.cwd);
-    // No "id" or "server" key: id is server-assigned (from the token); the
-    // fleet URL is persisted in the private token file so it belongs to the
-    // installation, not the repo — like a git remote, not part of the commit.
-    // Use --server (once) or --no-server to opt out of joining a fleet.
-    if (c.contains("server")) {
-        cerr << "anchorbolt start: config's 'server' key is no longer read.\n"
-             << "The fleet URL is remembered per-install in the token file;\n"
-             << "pass --server <url> once (or --no-server) instead." << endl;
-    }
-    if (c.contains("port")) { opt.port = c["port"].get<int>(); opt.portExplicit = true; }
-    for (const char* k : {"wsPort", "wsUrl"}) {
-        if (c.contains(k))
-            cerr << "anchorbolt start: config key '" << k << "' is ignored (0.10.0 has no"
-                    " WebSocket; commands go over HTTP to the fleet server URL)" << endl;
-    }
-    opt.denyUpdate   = c.value("denyUpdate", opt.denyUpdate);
-    opt.denyReboot   = c.value("denyReboot", opt.denyReboot);
-    opt.denyCall     = c.value("denyCall", opt.denyCall);
-    opt.denyRestart  = c.value("denyRestart", opt.denyRestart);
-    opt.monitorOnly  = c.value("monitorOnly", opt.monitorOnly);
-    opt.noScreenshots = c.value("noScreenshots", opt.noScreenshots);
-    opt.noDisk    = c.value("noDisk", opt.noDisk);
-    opt.mcpToken  = c.value("mcpToken", opt.mcpToken);
-    if (c.contains("update") && c["update"].is_array()) {
-        opt.updateCmds.clear();
-        for (auto& u : c["update"]) opt.updateCmds.push_back(u.get<string>());
-        opt.updateCustom = true;
-    }
-    opt.graceSec  = c.value("grace", opt.graceSec);
-    opt.watchdogTimeoutSec = c.value("watchdogTimeout", opt.watchdogTimeoutSec);
-    if (c.contains("log") && c["log"].is_object()) {
-        auto& l = c["log"];
-        opt.logDir      = l.value("dir", opt.logDir);
-        opt.logKeepDays = l.value("keepDays", opt.logKeepDays);
-        if (l.contains("keepDays")) opt.logKeepSet = true;
-    }
-    if (c.contains("spool") && c["spool"].is_object()) {
-        auto& sp = c["spool"];
-        opt.spoolKeepDays = sp.value("keepDays", opt.spoolKeepDays);
-        opt.spoolMaxMB    = sp.value("maxMB", opt.spoolMaxMB);
-        if (sp.contains("maxMB")) opt.spoolMaxSet = true;
-    }
-    if (c.contains("thumb") && c["thumb"].is_object()) {
-        auto& t = c["thumb"];
-        opt.thumbIntervalSec = t.value("interval", opt.thumbIntervalSec);
-        opt.thumbWidth       = t.value("width", opt.thumbWidth);
-        opt.thumbQuality     = t.value("quality", opt.thumbQuality);
-    }
-    // "notify" is the user-facing key (matches the dashboard's Notify tab and
-    // the server's notify.json); "sinks" — the engine's internal name — keeps
-    // working so existing configs don't break.
-    if (c.contains("notify")) {
-        opt.sinks = parseSinks(c["notify"], path.parent_path());
-    } else if (c.contains("sinks")) {
-        opt.sinks = parseSinks(c["sinks"], path.parent_path());
-    }
-    if (c.contains("tokenFile")) {
-        // Relative paths resolve next to the config file, not our cwd.
-        fs::path tf = path.parent_path() / fs::path(c["tokenFile"].get<string>());
-        ifstream tin(tf);
-        string tok;
-        if (tin && getline(tin, tok)) {
-            while (!tok.empty() && (tok.back() == '\r' || tok.back() == ' ')) tok.pop_back();
-            opt.token = tok;
-        } else {
-            cerr << "anchorbolt start: cannot read tokenFile " << tf.string() << endl;
-            return false;
-        }
+    for (const auto& warning : result.warnings)
+        configWarning(opt, "config " + configName + ": " + warning);
+    try { applyConfig(result.json, opt, path); }
+    catch (const exception& e) {
+        cerr << "anchorbolt start: " << configName << ": " << e.what() << endl;
+        return false;
     }
     opt.configPath = fs::absolute(path).string();
     logNotice("anchorbolt") << "config loaded: " << path.string();
@@ -485,11 +412,18 @@ fs::path platformLogDir(const string& appId) {
 // and run. The config parser allows // comments, so this round-trips as-is.
 // No "server"/"token"/"id" keys — those are per-install state (like a git
 // remote), not project spec: pass --server (once) or --no-server on the CLI.
-void printConfigTemplate() {
-    cout <<
+string configTemplate() {
+    return
         "{\n"
         "  // The app to supervise: a TrussC project dir, a .app bundle, or a binary.\n"
         "  \"app\": \"./bin/myApp.app/Contents/MacOS/myApp\",\n"
+        "  // Working directory, app port, update commands and startup grace (seconds).\n"
+        "  // \"cwd\": \".\",\n"
+        "  // \"port\": 47777,\n"
+        "  // \"update\": [\"git pull --ff-only\", \"trusscli update\", \"trusscli build --release --yes\"],\n"
+        "  // \"grace\": 120,\n"
+        "  // Log directory and retention in days.\n"
+        "  // \"log\": { \"dir\": \"logs\", \"keepDays\": 30 },\n"
         "  // Extra arguments handed to the app on launch.\n"
         "  \"args\": [\"--fullscreen\"],\n"
         "\n"
@@ -529,7 +463,7 @@ void printConfigTemplate() {
         "  // the app a frame, so hitch-sensitive installations can use e.g. 3600.\n"
         "  // noScreenshots true = this machine sends no images at all: no thumbnails,\n"
         "  // no status images, live view and screenshot tool calls refused.\n"
-        "  // \"thumb\": { \"interval\": 30 },\n"
+        "  // \"thumb\": { \"interval\": 30, \"width\": 512, \"quality\": 75 },\n"
         "  // \"noScreenshots\": false,\n"
         "\n"
         "  // While the fleet server is unreachable, heartbeats, events and images wait\n"
@@ -550,17 +484,27 @@ void printConfigTemplate() {
         "  // token is in the owner-only file mcp-token next to the supervisor lock.\n"
         "  // \"mcpToken\": false,\n"
         "\n"
+        "  // Webhook notifications. Keep secret URLs in urlFile/urlEnv.\n"
+        "  // \"notify\": [{\n"
+        "    // \"preset\": \"ntfy\",\n"
+        "    // \"url\": \"https://example.invalid/notify\",\n"
+        "    // \"urlEnv\": \"ANCHORBOLT_NOTIFY_URL\",\n"
+        "    // \"urlFile\": \"notify.url\",\n"
+        "    // \"method\": \"POST\",\n"
+        "    // \"contentType\": \"text/plain\",\n"
+        "    // \"body\": \"[{{app}}] {{event}}: {{msg}}\",\n"
+        "    // \"interval\": 60,\n"
+        "    // \"events\": [\"down\", \"up\"],\n"
+        "    // scope filters apps on the server; venue notifications ignore it.\n"
+        "    // \"scope\": []}],\n"
+        "\n"
         "  // Restart the app if it stops answering the health check for this long, in\n"
         "  // seconds (0 = only restart when the process actually exits).\n"
-        "  \"watchdogTimeout\": 10,\n"
-        "\n"
-        "  // Webhook notifications. Keep secret URLs in urlFile/urlEnv, never inline.\n"
-        "  \"notify\": [\n"
-        "    // { \"preset\": \"slack\", \"urlFile\": \"slack.url\" },\n"
-        "    // { \"preset\": \"ntfy\",  \"url\": \"https://ntfy.sh/my-app-alerts\" }\n"
-        "  ]\n"
+        "  \"watchdogTimeout\": 10\n"
         "}\n";
 }
+
+void printConfigTemplate() { cout << configTemplate(); }
 
 } // namespace startimpl
 
