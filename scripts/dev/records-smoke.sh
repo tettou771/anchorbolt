@@ -1654,11 +1654,12 @@ python3 -I "$T/limit.py" "$LIMIT_PORT" "$PORT" "$T/limit" &
 LIMIT_PID=$!; ab_track_pid "$LIMIT_PID"
 sleep 1
 cat > "$QCASE/check.py" <<'PY'
-import hashlib, json, os, pathlib, sys, time, urllib.request
+import datetime, hashlib, json, os, pathlib, sys, time, urllib.request
 mode, root, data, url = sys.argv[1:5]
 root, data = pathlib.Path(root), pathlib.Path(data)
 spool = root / 'logs/spool'
-server = data / 'apps/oversize'
+app = 'oversize-cap' if mode.startswith('cap') else 'oversize'
+server = data / 'apps' / app
 
 def rows(path):
     try:
@@ -1672,7 +1673,7 @@ def events(text):
 
 def state():
     with urllib.request.urlopen(url + '/api/apps', timeout=3) as response:
-        return next(a for a in json.load(response) if a['id'] == 'oversize')
+        return next(a for a in json.load(response) if a['id'] == app)
 
 def images():
     return sorted((spool / 'undelivered').glob('*.jpg'))
@@ -1683,9 +1684,9 @@ def digest(path):
 def healthy():
     samples = rows(root / 'observed.jsonl')
     # An image waits 20 s (the test hour) and for its last try, one comes every
-    # 2 s: about a dozen are held at a time; 48 leaves room for slow polls.
+    # 1 s: about two dozen are held at a time; 96 leaves room for slow polls.
     sizes = [r['ranges'] for r in samples if 'ranges' in r and r['phase'] in ('initial', 'resumed')]
-    assert sizes and max(sizes) <= 48, sizes
+    assert sizes and max(sizes) <= 96, sizes
     for phase in ('initial', 'resumed'):
         stamps = [r['arrival'] for r in samples if r.get('phase') == phase and 'seq' in r]
         if len(stamps) > 1:
@@ -1723,7 +1724,22 @@ if mode == 'watch':
 
 alerts = events('images are not reaching the server: ')
 notes = events('images are reaching the server again')
-if mode == 'blocked':
+if mode in ('cap', 'cap-again'):
+    assert len(alerts) == 1 and alerts[0]['event'] == 'alert', alerts
+    text = alerts[0]['text']
+    assert text.startswith('images are not reaching the server: 1.5 MB is larger than the path accepts (largest request taken: '), text
+    assert text.endswith('The spool limit is removing them before they are given up, so no file is kept'), text
+    assert not notes and not list((server / 'thumbs').glob('*.jpg'))
+    beats = [r for p in server.glob('heartbeat-*.jsonl') for r in rows(p)]
+    assert len(beats) >= 2
+    stamps = sorted(datetime.datetime.strptime(r['at'], '%Y-%m-%dT%H:%M:%S').timestamp() for r in beats)
+    assert time.time() - stamps[-1] <= 15 and max(b - a for a, b in zip(stamps, stamps[1:])) <= 15, stamps
+    latest = max(r['seq'] for r in beats)
+    if mode == 'cap':
+        (root / 'heartbeat.txt').write_text(str(latest))
+    else:
+        assert latest > int((root / 'heartbeat.txt').read_text()), latest
+elif mode == 'blocked':
     kept = images()
     assert len(kept) + len(list(spool.glob('img-*.jpg'))) > 64
     assert len(kept) >= 65 and state()['settled']['omitted'] >= 65
@@ -1780,7 +1796,7 @@ q_check() { python3 -I "$QCASE/check.py" "$1" "$QCASE" "$DATA" "$URL"; }
 q_start() {
     ANCHORBOLT_TEST_OVERSIZE_SEC=20 "$BIN" start -p "$QCASE/app/smokeapp" \
         --server "http://127.0.0.1:$LIMIT_PORT" --token "$QTOKEN" \
-        --thumb-interval 2 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --log-dir "$QCASE/logs" \
+        --thumb-interval 1 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --log-dir "$QCASE/logs" \
         >> "$QCASE/venue.log" 2>&1 &
     Q_PID=$!; ab_track_pid "$Q_PID"
 }
@@ -1800,8 +1816,8 @@ echo initial > "$QCASE/phase"
 q_check watch > "$QCASE/watch.log" 2>&1 &
 Q_WATCH=$!; ab_track_pid "$Q_WATCH"
 q_start
-# 65 images at 2 s each, plus the 20 s before the first is given up.
-q_expect 300 blocked "over 64 images kept and omitted, one alert, heartbeats within 15 s and at most 48 settled ranges"
+# 65 images at 1 s each, plus the 20 s before the first is given up.
+q_expect 180 blocked "over 64 images kept and omitted, one alert, heartbeats within 15 s and at most 96 settled ranges"
 echo stopped > "$QCASE/phase"
 q_stop
 q_check age || { FF=$((FF + 1)); result FAIL "q. snapshot and age segment"; }
@@ -1811,13 +1827,41 @@ q_expect 180 restarted "restart keeps one alert and undelivered JPEGs after thei
 echo recovered > "$QCASE/phase"
 echo $((8 * 1024 * 1024)) > "$T/limit"
 q_expect 120 recovered "held images arrive, one recovery note, omitted JPEGs stay only on disk"
-# As in l, a lowered path limit first invalidates the previous accepted size.
+# Restart after restoring the limit; l covers the lowered-limit pause.
 echo recurrence > "$QCASE/phase"
 echo $((1024 * 1024)) > "$T/limit"
-q_expect 180 again "a later recurrence alerts again"
+q_stop
+q_start
+q_expect 90 again "a later recurrence alerts again"
 q_stop
 touch "$QCASE/stop-watch"
 ab_wait_or_fail "$Q_WATCH" 10; wait "$Q_WATCH" 2>/dev/null
+
+# The memory cap removes held images before the production give-up hour.
+QCAP=$T/oversize-cap
+mkdir -p "$QCAP/app"
+cp "$T/app/smokeapp" "$QCAP/app/smokeapp"
+QCAP_TOKEN=$("$SBIN" token agent new oversize-cap --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+q_cap_check() { python3 -I "$QCASE/check.py" "$1" "$QCAP" "$DATA" "$URL"; }
+ANCHORBOLT_TEST_OVERSIZE_SEC=3600 "$BIN" start -p "$QCAP/app/smokeapp" \
+    --server "http://127.0.0.1:$LIMIT_PORT" --token "$QCAP_TOKEN" \
+    --thumb-interval 1 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --no-disk --spool-max-mb 6 \
+    > "$QCAP/venue.log" 2>&1 &
+Q_PID=$!; ab_track_pid "$Q_PID"
+if ab_wait_until 60 q_cap_check cap > "$QCAP/check.out" 2>&1; then
+    result PASS "q. spool cap alerts before give-up, no file is kept, heartbeats continue"
+    sleep 10
+    if q_cap_check cap-again > "$QCAP/check.out" 2>&1; then
+        result PASS "q. spool cap still has one alert and newer heartbeats after 10 s"
+    else
+        cat "$QCAP/check.out"
+        FF=$((FF + 1)); result FAIL "q. spool cap repeated alert or stopped heartbeats (see $QCAP)"
+    fi
+else
+    cat "$QCAP/check.out"
+    FF=$((FF + 1)); result FAIL "q. spool cap alert within 60 s (see $QCAP)"
+fi
+q_stop
 rm -f "$T/bigshot" "$T/limit"
 kill "$LIMIT_PID"; ab_wait_or_fail "$LIMIT_PID" 20; wait "$LIMIT_PID" 2>/dev/null; LIMIT_PID=
 [ $FF -eq 0 ] && result PASS "q. oversize image lifecycle" || result FAIL "q. oversize image lifecycle ($FF)"

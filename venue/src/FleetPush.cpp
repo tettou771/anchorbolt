@@ -693,7 +693,8 @@ struct PushSender::Core {
             lastCapCheck = now;
             spool.enforceCap(done);
         }
-        oversize.prune(done, spool.from());
+        auto dropped = oversize.prune(done, spool.from());
+        oversizeEvent(oversize.dropped(dropped.count, dropped.size, (int64_t)maxAccepted, unixMs()));
         oversizeEvent(oversize.message(unixMs(), spool.undeliveredDir()));
         // Records refused alone as too large wait out their own retry
         // time (held); the others go on.

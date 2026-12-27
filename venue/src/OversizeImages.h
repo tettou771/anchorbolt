@@ -14,6 +14,7 @@ public:
         int64_t notBefore = 0;   // steady; its file could not be moved
     };
     struct Event { string kind, text; };
+    struct Dropped { uint64_t count = 0; int64_t size = 0; };
     explicit OversizeImages(int hourSec = 3600);
     static bool tooLarge(const SpoolRec& rec, size_t sent, size_t accepted);
     bool filter(const SpoolRec& rec, int64_t steadyMs);
@@ -26,8 +27,9 @@ public:
     optional<Event> takenImage(uint64_t seq, int64_t bytes, int64_t steadyMs, int64_t wallMs);
     optional<uint64_t> lastTry(int64_t steadyMs) const;
     optional<Event> gaveUp(uint64_t seq, int64_t taken, int64_t wallMs, const string& dir);
+    optional<Event> dropped(uint64_t count, int64_t size, int64_t taken, int64_t wallMs);
     optional<Event> message(int64_t wallMs, const string& dir);
-    void prune(const records::RangeSet& done, uint64_t from);
+    Dropped prune(const records::RangeSet& done, uint64_t from);
     void resetHeld() { held.clear(); }
     Json cursorJson() const;
     void load(const Json& state, int64_t wallMs);
@@ -40,7 +42,7 @@ public:
 private:
     struct State {
         int64_t size = 0, taken = 0, sinceMs = 0, lastMs = 0, saidMs = 0;
-        uint64_t count = 0;
+        uint64_t count = 0, lost = 0;
     };
     optional<State> state_;
     int64_t hourMs_, firstWaitMs_, maxWaitMs_, dayMs_, waitMs_;

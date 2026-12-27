@@ -140,27 +140,61 @@ optional<OversizeImages::Event> OversizeImages::gaveUp(uint64_t seq, int64_t tak
     return nullopt;
 }
 
+optional<OversizeImages::Event> OversizeImages::dropped(uint64_t count, int64_t size, int64_t taken, int64_t wall) {
+    if (!count) return nullopt;
+    if (taken == 0) taken = pathTaken_;
+    clamp(wall);
+    if (!state_) {
+        state_ = State{size, taken, wall, wall, wall, 0};
+        return Event{"alert", "images are not reaching the server: " + sizeText(size) +
+            " is larger than the path accepts (largest request taken: " + sizeText(taken) +
+            "); check the body limit of the proxy in front of it. The spool limit is removing them before they are given up, so no file is kept"};
+    }
+    state_->size = min(state_->size, size);
+    state_->taken = max(state_->taken, taken);
+    state_->lastMs = wall;
+    const uint64_t limit = uint64_t(1) << 53;
+    state_->count += min(count, limit - state_->count);
+    state_->lost += min(count, limit - state_->lost);
+    return nullopt;
+}
+
 optional<OversizeImages::Event> OversizeImages::message(int64_t wall, const string& dir) {
     clamp(wall);
     if (!state_ || !state_->count || wall - state_->saidMs < dayMs_) return nullopt;
-    Event event{"note", to_string(state_->count) +
-        " more images did not reach the server (larger than the path accepts)" + kept(dir, false)};
-    state_->count = 0;
+    string text = to_string(state_->count) + " more images did not reach the server (larger than the path accepts)";
+    if (!state_->lost) text += kept(dir, false);
+    else if (state_->lost == state_->count) text += "; removed by the spool limit, no file is kept";
+    else {
+        text += "; " + to_string(state_->lost) + " of them were removed by the spool limit and are not kept";
+        if (!kept(dir, false).empty()) text += ", the others are in " + dir;
+    }
+    Event event{"note", std::move(text)};
+    state_->count = state_->lost = 0;
     state_->saidMs = wall;
     return event;
 }
 
-void OversizeImages::prune(const records::RangeSet& done, uint64_t from) {
-    for (auto it = held.begin(); it != held.end();)
-        if (it->first < from || done.contains(it->first)) it = held.erase(it);
-        else ++it;
+OversizeImages::Dropped OversizeImages::prune(const records::RangeSet& done, uint64_t from) {
+    Dropped removed;
+    for (auto it = held.begin(); it != held.end();) {
+        bool taken = done.contains(it->first);
+        if (it->first < from || taken) {
+            if (!taken) {
+                removed.size = removed.count ? min(removed.size, it->second.rec.bytes) : it->second.rec.bytes;
+                ++removed.count;
+            }
+            it = held.erase(it);
+        } else ++it;
+    }
+    return removed;
 }
 
 Json OversizeImages::cursorJson() const {
     if (!state_) return Json();
     const auto& s = *state_;
     return {{"size", s.size}, {"taken", s.taken}, {"sinceMs", s.sinceMs},
-            {"lastMs", s.lastMs}, {"count", s.count}, {"saidMs", s.saidMs}};
+            {"lastMs", s.lastMs}, {"count", s.count}, {"lost", s.lost}, {"saidMs", s.saidMs}};
 }
 
 void OversizeImages::load(const Json& j, int64_t now) {
@@ -182,8 +216,10 @@ void OversizeImages::load(const Json& j, int64_t now) {
         if (!positive(key)) return;
     if (!j.contains("count") || !j["count"].is_number_integer() ||
         jsafe::i64(j, "count", -1) < 0 || jsafe::u64(j, "count") > (uint64_t(1) << 53)) return;
+    if (j.contains("lost") && (!j["lost"].is_number_integer() || jsafe::i64(j, "lost", -1) < 0 ||
+        jsafe::u64(j, "lost") > jsafe::u64(j, "count"))) return;
     state_ = State{jsafe::i64(j, "size"), jsafe::i64(j, "taken"), jsafe::i64(j, "sinceMs"),
-                   jsafe::i64(j, "lastMs"), jsafe::i64(j, "saidMs"), jsafe::u64(j, "count")};
+                   jsafe::i64(j, "lastMs"), jsafe::i64(j, "saidMs"), jsafe::u64(j, "count"), jsafe::u64(j, "lost")};
     if (state_->sinceMs > state_->lastMs || state_->sinceMs > state_->saidMs) {
         state_.reset();
         return;
@@ -247,8 +283,10 @@ int cmdOversizeSelftest(const vector<string>& args) {
     check(!o.takenImage(500, 100, 24000, 1069999), "small image before day");
     check(o.takenImage(500, 100, 24000, 1070000).has_value(), "small image after quiet day");
     o.filter(r, 25000); records::RangeSet done; done.add(1);
-    o.prune(done, 1); check(o.held.empty(), "settled held removed");
-    o.filter(r, 25000); o.prune({}, 2); check(o.held.empty(), "cap removed held");
+    auto removed = o.prune(done, 1);
+    check(o.held.empty() && !removed.count && !removed.size, "settled held removed without loss");
+    o.filter(r, 25000); removed = o.prune({}, 2);
+    check(o.held.empty() && removed.count == 1 && removed.size == r.bytes, "cap removed held");
     check(!OversizeImages::tooLarge(r, 2000, 0) && !OversizeImages::tooLarge(r, 2000, 2000) &&
           OversizeImages::tooLarge(r, 2000, 1999), "path judgement");
     r.bytes = 0;
@@ -256,6 +294,72 @@ int cmdOversizeSelftest(const vector<string>& args) {
     r.bytes = 1000; r.kind = "event";
     check(!OversizeImages::tooLarge(r, 2000, 1999), "non-image keeps its own retry");
     r.kind = "image";
+    OversizeImages drops(20);
+    check(!drops.dropped(0, 0, 0, 100000) && drops.cursorJson().is_null(), "no loss stays quiet");
+    r.seq = 1; r.bytes = 1000;
+    drops.takenRequest(); drops.refuse(r, 0, 419430);
+    r.seq = 2; r.bytes = 2000000; drops.filter(r, 1);
+    r.seq = 3; r.bytes = 1572864; drops.filter(r, 1);
+    r.seq = 4; r.bytes = 1000; drops.filter(r, 1);
+    r.seq = 5; r.bytes = 1572864; drops.filter(r, 1);
+    done.clear(); done.add(1); done.add(5);
+    removed = drops.prune(done, 4);
+    check(removed.count == 2 && removed.size == 1572864 && drops.held.size() == 1 && drops.held.count(4),
+          "prune counts only absent unsent images and their smallest size");
+    ev = drops.dropped(removed.count, removed.size, 0, 100000);
+    check(ev && ev->kind == "alert" && ev->text == "images are not reaching the server: 1.5 MB is larger than the path accepts (largest request taken: 0.4 MB); check the body limit of the proxy in front of it. The spool limit is removing them before they are given up, so no file is kept",
+          "first drop alert uses the refusal's measure");
+    check(jsafe::u64(drops.cursorJson(), "count") == 0 && jsafe::u64(drops.cursorJson(), "lost") == 0,
+          "first dropped batch starts the message period");
+    check(!drops.dropped(2, 1572864, 419430, 100001) && jsafe::u64(drops.cursorJson(), "count") == 2 &&
+          jsafe::u64(drops.cursorJson(), "lost") == 2 && jsafe::i64(drops.cursorJson(), "lastMs") == 100001,
+          "more drops counted quietly");
+    restored.load(jsafe::parse(drops.cursorJson().dump()), 100001);
+    check(restored.cursorJson() == drops.cursorJson(), "lost count round trip");
+    Json legacy = drops.cursorJson(); legacy.erase("lost");
+    restored.load(legacy, 100001);
+    check(jsafe::u64(restored.cursorJson(), "lost", 99) == 0 && jsafe::u64(restored.cursorJson(), "count") == 2,
+          "old state has no lost images");
+    check(!drops.gaveUp(4, 419430, 100002, "/kept"), "give-up after a drop does not alert");
+    check(!drops.message(579999, "/kept"), "drop note waits a day");
+    ev = drops.message(580000, "/kept");
+    check(ev && ev->kind == "note" && ev->text == "3 more images did not reach the server (larger than the path accepts); 2 of them were removed by the spool limit and are not kept, the others are in /kept",
+          "mixed daily note");
+    check(jsafe::u64(drops.cursorJson(), "count") == 0 && jsafe::u64(drops.cursorJson(), "lost") == 0 &&
+          !drops.message(1060000, "/kept"), "daily note clears both counts");
+    drops.dropped(3, 1572864, 419430, 580001);
+    ev = drops.message(1060000, "/kept");
+    check(ev && ev->text == "3 more images did not reach the server (larger than the path accepts); removed by the spool limit, no file is kept",
+          "all lost daily note");
+    drops.dropped(1, 1572864, 419430, 1060001);
+    ev = drops.takenImage(100, 1572864, 1, 1060002);
+    check(ev && ev->text == "images are reaching the server again" && drops.cursorJson().is_null(),
+          "recovery clears loss state");
+    ev = drops.dropped(1, 1572864, 419430, 1060003);
+    check(ev && ev->kind == "alert", "drop after recovery alerts again");
+    drops.filter(r, 1);
+    drops.resetHeld();
+    removed = drops.prune({}, r.seq + 1);
+    check(!removed.count && !removed.size, "new identity clears held images without loss");
+    OversizeImages keptFirst(20);
+    keptFirst.takenRequest(); keptFirst.refuse(r, 0, 419430);
+    keptFirst.gaveUp(r.seq, 419430, 100000, "/kept");
+    check(!keptFirst.dropped(1, r.bytes, 419430, 100001), "drop after give-up does not alert");
+    keptFirst.filter(r, 1); keptFirst.gaveUp(r.seq, 419430, 100002, "/kept");
+    ev = keptFirst.message(580000, "/kept");
+    check(ev && ev->text == "2 more images did not reach the server (larger than the path accepts); 1 of them were removed by the spool limit and are not kept, the others are in /kept",
+          "mixed daily note after a give-up alert");
+    keptFirst.filter(r, 2); keptFirst.gaveUp(r.seq, 419430, 580001, "/kept");
+    ev = keptFirst.message(1060000, "/kept");
+    check(ev && ev->text == "1 more images did not reach the server (larger than the path accepts); kept in /kept",
+          "kept-only note after mixed counts reset");
+    keptFirst.dropped(UINT64_MAX, r.bytes, 419430, 1060001);
+    keptFirst.dropped(1, r.bytes, 419430, 1060002);
+    check(jsafe::u64(keptFirst.cursorJson(), "count") == (uint64_t(1) << 53) &&
+          jsafe::u64(keptFirst.cursorJson(), "lost") == (uint64_t(1) << 53), "drop counts saturate");
+    keptFirst.dropped(1, r.bytes, 419430, 10);
+    check(jsafe::i64(keptFirst.cursorJson(), "lastMs") == 10 && jsafe::i64(keptFirst.cursorJson(), "saidMs") == 10 &&
+          !keptFirst.message(10, "/kept"), "drops clamp a backward clock");
     OversizeImages sizes;
     r.seq = 10; r.bytes = 2000;
     sizes.takenRequest(); sizes.refuse(r, 0);
@@ -275,7 +379,7 @@ int cmdOversizeSelftest(const vector<string>& args) {
     check(sizes.waitMs() == 600000, "production probe cap");
     sizes.gaveUp(8, 900, 1000000, "");
     Json valid = sizes.cursorJson();
-    for (const char* key : {"size", "taken", "sinceMs", "lastMs", "saidMs", "count"}) {
+    for (const char* key : {"size", "taken", "sinceMs", "lastMs", "saidMs", "count", "lost"}) {
         for (const Json value : {Json(), Json(false), Json("bad"), Json::array(), Json(-1), Json(1.5), Json(UINT64_MAX)}) {
             Json damaged = valid;
             damaged[key] = value;
@@ -283,6 +387,9 @@ int cmdOversizeSelftest(const vector<string>& args) {
             check(restored.cursorJson().is_null(), string("damaged state field ") + key);
         }
     }
+    Json damaged = valid; damaged["lost"] = 1;
+    restored.load(damaged, 1000000);
+    check(restored.cursorJson().is_null(), "lost cannot exceed the count");
     restored.load(valid, 1000000);
     check(!restored.message(1000000 + 86400000, ""), "no repeat without new give-ups");
     r.seq = 100; r.bytes = 1000;
