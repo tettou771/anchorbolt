@@ -7,8 +7,8 @@ using namespace tc;
 
 namespace startimpl {
 
-void storeEventLine(const string& msg) {
-    if (g_store) g_store->eventLine(msg);
+void storeEventLine(const string& msg, bool echo) {
+    if (g_store) g_store->eventLine(msg, echo);
 }
 
 // --- record spool --------------------------------------------------------------
@@ -839,7 +839,7 @@ public:
     string describe() const override { return "logs " + dir_.string(); }
 
     // The mutex keeps each line whole and in one file.
-    void eventLine(const string& msg) override {
+    void eventLine(const string& msg, bool) override {
         lock_guard<mutex> lock(eventMu_);
         ofstream out(dir_ / dayFile("anchorbolt-"), ios::app);
         out << "[" << localStamp("%H:%M:%S") << "] " << msg << "\n";
@@ -1009,9 +1009,9 @@ public:
 
     // Event lines also go to stdout: with nothing on disk, that is the only
     // local trace.
-    void eventLine(const string& msg) override {
+    void eventLine(const string& msg, bool echo) override {
         string stamp = "[" + localStamp("%H:%M:%S") + "] ";
-        if (lastLogged() != "[anchorbolt] " + msg) {
+        if (echo && lastLogged() != "[anchorbolt] " + msg) {
             lock_guard<mutex> plock(stdoutMutex());
             cout << stamp << "[event] " << msg << endl;
         }

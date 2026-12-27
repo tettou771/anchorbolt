@@ -22,7 +22,7 @@ void drainMessages(const fs::path& inbox, Notifier* notifier, PushSender* push, 
 #endif
     fileutil::writeAtomic(inbox / ".supervisor",
                          Json{{"pid", pid}, {"at", now}, {"server", push != nullptr}}.dump() + "\n", false);
-    auto files = msginbox::take(inbox, now, eventLog);
+    auto files = msginbox::take(inbox, now, [](const string& msg) { eventLog(msg); });
     for (const auto& file : files) {
         string name = "<unreadable name>";
         try {

@@ -277,6 +277,8 @@ stored() { disk_has "$@" && api_has "$@"; }
 badge() { api /api/apps | jq -er '.[] | select(.id == "smoke") | .alerts'; }
 notified() { grep -Fq -- "$1" "$T/notify.jsonl"; }
 venue_has() { grep -Fq -- "$1" "$VLOG"/anchorbolt-*.log; }
+# Every start prints "commands refused here: ..."; any other "refused" is an upload the server refused.
+venue_upload_refused() { cat "$VLOG"/anchorbolt-*.log | grep -vF 'commands refused here: ' | grep -Fq refused; }
 supervisor_ready() {
     INBOX=$(probe identity 2>/dev/null) && probe marker "$INBOX" "$START_PID" 2>/dev/null
 }
@@ -446,7 +448,7 @@ if ! python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= float(sys.ar
 elif ! BURST_TARGET=$(probe target); then
     result FAIL '5b: precondition: cannot read burst record target'
 elif [ "$BURST_OK" -eq 1 ] && await 45 burst_ready &&
-        ! grep -Eq 'burst a[1-4]' "$T/notify.jsonl" && ! venue_has 'refused'; then
+        ! grep -Eq 'burst a[1-4]' "$T/notify.jsonl" && ! venue_upload_refused; then
     result PASS '5b. five notes, one 7-message alert summary/hook, no suppressed hooks; all seqs settled, no refused'
 else
     result FAIL '5b. burst rows, summary, hooks or record settlement'

@@ -86,7 +86,7 @@ string localStamp(const char* fmt) {
     size_t n = strftime(buf, sizeof(buf), fmt, &lt);
     return string(buf, n);
 }
-void eventLog(const string& msg) { storeEventLine(msg); }
+void eventLog(const string& msg, bool echo) { storeEventLine(msg, echo); }
 
 // Shared by bootstrap, records/log, control and live threads.
 static mutex protocolMutex;

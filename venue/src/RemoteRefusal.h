@@ -20,7 +20,6 @@ struct AutostartMissing {
     std::string invalidReason;
     std::string changed;
 };
-std::string refusalConfigError(const tc::Json& config);
 std::vector<MissingOption> missingRefusalOptions(const RefusalSettings& settings, const tc::Json& config);
 std::vector<AutostartMissing> autostartMissingOptions(const RefusalSettings& settings, const std::string& app,
     const std::vector<AutostartEntry>& entries);

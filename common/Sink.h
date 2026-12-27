@@ -39,6 +39,17 @@ struct SinkConfig {
     int  intervalSec = 60;                         // heartbeat cadence
 };
 
+// Config fields shared by the venue validator and the sink reader.
+enum class ConfigType { Any, Boolean, Number, Integer, String, Strings, Object, Array };
+enum class SinkField { Preset, Url, UrlEnv, UrlFile, Method, ContentType, Body, Interval, Events, Scope };
+struct SinkFieldInfo {
+    SinkField field;
+    const char* name;
+    ConfigType type;
+};
+const std::vector<SinkFieldInfo>& sinkFields();
+const char* sinkFieldName(SinkField field);
+
 // Does this sink's scope cover (app, group)? Same semantics as operator scope:
 // empty = all, "all"/"*" = all, "app:<id>" targets one app, anything else is
 // a group name.

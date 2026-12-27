@@ -1,3 +1,4 @@
+#include "ConfigKeys.h"
 #include "RefusalRecord.h"
 #include "StartInternal.h"
 #include "FleetPush.h"
@@ -76,16 +77,15 @@ Json readConfig(const fs::path& file, string& error, bool& exists) {
         error = "cannot open file";
         return Json::object();
     }
-    ifstream in(file);
-    if (!in) {
-        if (fs::exists(file, ec) || ec) error = "cannot open file";
-        return Json::object();
-    }
+    if (!exists) return Json();
     try {
-        Json j = jsafe::parseOrThrow(in, jsafe::kMaxNesting, true);
-        error = refusalConfigError(j);
-        return j;
-    } catch (...) { error = "parse error"; return Json::object(); }
+        string text;
+        error = readConfigFile(file, text);
+        if (!error.empty()) return Json();
+        auto result = parseConfig(text);
+        error = result.reason();
+        return std::move(result.json);
+    } catch (...) { error = "parse error"; return Json(); }
 }
 } // namespace
 
@@ -279,14 +279,20 @@ void refusalRecordsForWhere(ostream& out, const fs::path& base) {
 }
 
 
-void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
+int refusalRecordSelftest(const function<void(const string&, bool)>& report) {
+    int checks = 0, skipped = 0;
+    auto expect = [&](const string& what, bool ok) { ++checks; report(what, ok); };
+    auto skip = [&](int count, const string& what, const string& reason) {
+        skipped += count;
+        cout << "SKIP " << count << " " << what << " (" << reason << ")" << endl;
+    };
     struct Temp {
         fs::path path;
         ~Temp() { error_code ec; fs::remove_all(path, ec); }
     } temp{fs::temp_directory_path() / ("anchorbolt-refusals-" + randomId())};
     try {
         fs::create_directories(temp.path);
-        auto write = [](const fs::path& file, const string& text) { ofstream out(file); out << text; };
+        auto write = [](const fs::path& file, const string& text) { ofstream out(file, ios::binary); out.write(text.data(), text.size()); };
         fs::path base = temp.path / "state", folder = base / "other", own = base / "own";
         fs::create_directories(folder);
         fs::create_directories(own);
@@ -316,8 +322,13 @@ void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
             read.record.written == 456 &&
             refusalConfig(read.record.settings) == refusalConfig(strong) && read.record.settings.at("denyCall").commandLine &&
             read.record.settings.at("noScreenshots").config);
+        constexpr int permissionChecks = 1;
 #ifndef _WIN32
+        int permissionBefore = checks;
         expect("record owner only", (fs::status(file).permissions() & fs::perms::mask) == (fs::perms::owner_read | fs::perms::owner_write));
+        if (checks - permissionBefore != permissionChecks) expect("record permission check count", false);
+#else
+        skip(permissionChecks, "record permissions", "POSIX only");
 #endif
         ifstream in(file);
         Json original = jsafe::parse(in);
@@ -353,6 +364,7 @@ void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
         error_code ec;
         fs::create_symlink(app, temp.path / "alias", ec);
         if (!ec) expect("same app through symlink", sameApp(app, temp.path / "alias"));
+        else skip(2, "record symlinks", "no symlinks");
         r.settings = call;
         writeRefusalRecord(file, r);
         auto records = previousRecords(base, app, own);
@@ -382,9 +394,10 @@ void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
         expect("unreadable own record retained for reporting", records.size() == 2 && newestRecord(records)->written == 900 &&
             any_of(records.begin(), records.end(), [](const auto& entry) { return !entry.read.usable(); }));
         vector<AutostartEntry> entries{{app.string(), temp.path, temp.path / "entry.desktop", ""}};
+        constexpr int fifoChecks = 5;
         for (bool fifo : {false, true}) {
 #ifdef _WIN32
-            if (fifo) continue;
+            if (fifo) { skip(fifoChecks, "record and config FIFOs", "POSIX only"); continue; }
 #endif
             for (const auto& nonregular : {file, config}) {
                 fs::remove(nonregular);
@@ -426,7 +439,9 @@ void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
         expect("plan invalid", plan().find("not valid (") != string::npos);
         fs::remove(config);
         expect("plan no config", plan().find("the file does not exist yet") != string::npos);
+        constexpr int entryChecks = 24;
 #ifdef __linux__
+        int entryBefore = checks + skipped;
         fs::path dir = temp.path / "app % $ space ' quote\" slash\\dir";
         fs::create_directory(dir);
         fs::path binary = dir / "app";
@@ -474,8 +489,12 @@ void refusalRecordSelftest(const function<void(const string&, bool)>& expect) {
         auto missing = autostartMissingOptions(call, binary.string(), {entry});
         expect("changed entry reported", missing.size() == 1 && missing[0].changed == "it has drop-in files");
         expect("changed entry without refusals", autostartMissingOptions({}, binary.string(), {entry}).empty());
+        if (checks + skipped - entryBefore != entryChecks) expect("written entry check count", false);
+#else
+        skip(entryChecks, "entries written by autostart on", "Linux only");
 #endif
     } catch (const exception& e) { expect(string("refusal record fixture: ") + e.what(), false); }
+    return skipped;
 }
 
 } // namespace startimpl

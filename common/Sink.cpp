@@ -237,25 +237,47 @@ bool sinkCovers(const SinkConfig& cfg, const string& app, const string& group) {
     return false;
 }
 
+const vector<SinkFieldInfo>& sinkFields() {
+    static const vector<SinkFieldInfo> fields = {
+        {SinkField::Preset, "preset", ConfigType::String},
+        {SinkField::Url, "url", ConfigType::String},
+        {SinkField::UrlEnv, "urlEnv", ConfigType::String},
+        {SinkField::UrlFile, "urlFile", ConfigType::String},
+        {SinkField::Method, "method", ConfigType::String},
+        {SinkField::ContentType, "contentType", ConfigType::String},
+        {SinkField::Body, "body", ConfigType::String},
+        {SinkField::Interval, "interval", ConfigType::Integer},
+        {SinkField::Events, "events", ConfigType::Strings},
+        {SinkField::Scope, "scope", ConfigType::Strings}
+    };
+    return fields;
+}
+
+const char* sinkFieldName(SinkField field) {
+    for (const auto& info : sinkFields())
+        if (info.field == field) return info.name;
+    throw logic_error("unknown sink field");
+}
+
 vector<SinkConfig> parseSinks(const Json& arr, const fs::path& configDir) {
     vector<SinkConfig> out;
     if (!arr.is_array()) return out;
     for (auto& j : arr) {
         if (!j.is_object()) continue;
         SinkConfig c;
-        string preset = jsafe::str(j, "preset");
+        string preset = jsafe::str(j, sinkFieldName(SinkField::Preset));
 
         // The webhook URL is effectively a secret (anyone holding it can post
         // to the channel) — same escape hatches as the agent token: inline
         // url, urlEnv (env var name), or urlFile (path next to the config).
-        c.url = jsafe::str(j, "url");
-        if (c.url.empty() && !jsafe::str(j, "urlEnv").empty()) {
-            if (const char* v = getenv(jsafe::str(j, "urlEnv").c_str())) c.url = v;
+        c.url = jsafe::str(j, sinkFieldName(SinkField::Url));
+        if (c.url.empty() && !jsafe::str(j, sinkFieldName(SinkField::UrlEnv)).empty()) {
+            if (const char* v = getenv(jsafe::str(j, sinkFieldName(SinkField::UrlEnv)).c_str())) c.url = v;
         }
-        if (c.url.empty() && !jsafe::str(j, "urlFile").empty()) {
+        if (c.url.empty() && !jsafe::str(j, sinkFieldName(SinkField::UrlFile)).empty()) {
             // The file must live inside the config dir (no absolute paths, no
             // ".." escapes).
-            if (auto f = insideDir(configDir, jsafe::str(j, "urlFile"))) {
+            if (auto f = insideDir(configDir, jsafe::str(j, sinkFieldName(SinkField::UrlFile)))) {
                 ifstream in(*f);
                 if (in) getline(in, c.url);
                 while (!c.url.empty() && (c.url.back() == '\r' || c.url.back() == ' '))
@@ -291,15 +313,15 @@ vector<SinkConfig> parseSinks(const Json& arr, const fs::path& configDir) {
                                      << "' unknown; treating as generic";
         }
         // Explicit keys override whatever the preset filled in.
-        c.method      = jsafe::str(j, "method", c.method);
-        c.contentType = jsafe::str(j, "contentType", c.contentType);
-        c.bodyTemplate = jsafe::str(j, "body", c.bodyTemplate);
-        c.intervalSec = (int)jsafe::i64(j, "interval", c.intervalSec);
-        if (j.contains("events") && j["events"].is_array()) {
-            for (auto& e : j["events"]) if (e.is_string()) c.events.push_back(e.get<string>());
+        c.method      = jsafe::str(j, sinkFieldName(SinkField::Method), c.method);
+        c.contentType = jsafe::str(j, sinkFieldName(SinkField::ContentType), c.contentType);
+        c.bodyTemplate = jsafe::str(j, sinkFieldName(SinkField::Body), c.bodyTemplate);
+        c.intervalSec = (int)jsafe::i64(j, sinkFieldName(SinkField::Interval), c.intervalSec);
+        if (j.contains(sinkFieldName(SinkField::Events)) && j[sinkFieldName(SinkField::Events)].is_array()) {
+            for (auto& e : j[sinkFieldName(SinkField::Events)]) if (e.is_string()) c.events.push_back(e.get<string>());
         }
-        if (j.contains("scope") && j["scope"].is_array()) {
-            for (auto& s : j["scope"]) if (s.is_string()) c.scope.push_back(s.get<string>());
+        if (j.contains(sinkFieldName(SinkField::Scope)) && j[sinkFieldName(SinkField::Scope)].is_array()) {
+            for (auto& s : j[sinkFieldName(SinkField::Scope)]) if (s.is_string()) c.scope.push_back(s.get<string>());
         }
         if (!c.heartbeat && c.bodyTemplate.empty()) {
             c.bodyTemplate =

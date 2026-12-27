@@ -260,6 +260,8 @@ live の bar の **Speed / Balanced / Detail** で、回線が遅い時に何を
 > | `--deny-reboot` | `"denyReboot": true` | Reboot machine |
 > | `--monitor-only` | `"monitorOnly": true` | 上の4つ全部 |
 >
+> `denyCall`、`denyRestart`、`monitorOnly`（とそのオプション）は 0.16.0 からあります。それより古い `anchorbolt` は、これらのキーを何も言わずに無視します。0.16.0 からの `start` は、設定ファイルの知らないキーを1つずつ警告し（`"deny-call"`：did you mean `"denyCall"`?）、それを無視して動きます。本当に何を断るかは、起動のたびに出る `commands refused here: ...` の行で分かります。何も断らない時は `none` と出ます。
+>
 > マシンごとに違う設定はコマンドラインに、アプリに付ける設定は `anchorbolt.json` に書きます。コマンドラインのオプション（`--no-screenshots` も）が効くのは、それを渡した `start` の間だけです。次の再起動（リモートでも電源ボタンでも）の後は、その時にアプリを起動する物の設定で動くので、残すには `anchorbolt.json` にキーを書いてください。そのキーは、ファイルを変えられる人なら誰でも変えられます。ファイルがアプリのリポジトリにあれば、それは push できる全員です（リモートの Update がその人たちの内容を持ってくるため）。リモートで再起動させたくなければ `--deny-reboot` / `denyReboot` を設定します。
 >
 > `anchorbolt autostart` のエントリが引き継ぐのはファイルの設定だけです（`autostart on -p` に渡したフォルダの物。バイナリを渡したなら、それがあるフォルダの物）。今効いている設定がそこに無ければ、`start` が起動するたびに、書くキーを添えて知らせます。前回より断る物が減った `start` は、それをログとダッシュボードのイベント一覧で知らせます。どちらも知らせるだけで、これを理由に何かを断る事はありません。
@@ -323,14 +325,13 @@ anchorbolt-server approvals deny            # pending が1件だけなら id は
 {
   "app": "./bin/myApp.app/Contents/MacOS/myApp",
   "args": ["--fullscreen"],
-  "server": "https://ops.example.com",
   "tokenFile": "osaka.token",
   "watchdogTimeout": 10,
   "notify": [ { "preset": "slack", "urlFile": "slack.url" } ]
 }
 ```
 
-`id` キーはありません——id はトークンから決まります。`tokenFile` は `tc-...` トークンを収めた gitignore 済みファイルを指します。あるいは一度ペアリング（ステップ8）すれば省略できます。
+`id` と `server` のキーはありません——id はトークンから決まり、URL は一度 `--server` で渡せばトークンと一緒に保存されます。`tokenFile` は `tc-...` トークンを収めた gitignore 済みファイルを指します。あるいは一度ペアリング（ステップ8）すれば省略できます。
 
 ログはデフォルトでプラットフォーム慣例の場所に出力されます（macOS では `~/Library/Logs/anchorbolt/<id>/`、Linux では `$XDG_STATE_HOME/anchorbolt/<id>/`、Windows では `%LOCALAPPDATA%\anchorbolt\<id>\`）——これは launchd/systemd 下で作業ディレクトリが `/` になっても問題ありません。`anchorbolt start` を launchd の plist か systemd のユニットで包めば完成です。AnchorBolt がアプリの面倒を見て、launchd/systemd が AnchorBolt の面倒を見ます。Linux のデスクトップなら、`anchorbolt autostart on` がそのユニットを書いてくれます（ステップ11）。
 

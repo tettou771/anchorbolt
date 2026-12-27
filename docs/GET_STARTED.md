@@ -460,6 +460,12 @@ Monitoring alone needs only the HTTP route.
 > | `--deny-reboot` | `"denyReboot": true` | Reboot machine |
 > | `--monitor-only` | `"monitorOnly": true` | all four |
 >
+> `denyCall`, `denyRestart` and `monitorOnly` (and their options) exist from 0.16.0:
+> an older `anchorbolt` ignores the keys without a message. From 0.16.0 on, `start`
+> warns about every key in the config it does not know (`"deny-call"`: did you mean
+> `"denyCall"`?) and goes on without it. The line `commands refused here: ...` at each
+> start says what is really refused, also when it is `none`.
+>
 > Settings that differ from machine to machine go on the command line, settings that
 > belong to the app into `anchorbolt.json`. An option on the command line
 > (`--no-screenshots` too) is in effect only for the `start` that was given it: after
@@ -575,14 +581,14 @@ from; `anchorbolt start` next to an `anchorbolt.json` picks it up automatically:
 {
   "app": "./bin/myApp.app/Contents/MacOS/myApp",
   "args": ["--fullscreen"],
-  "server": "https://ops.example.com",
   "tokenFile": "osaka.token",
   "watchdogTimeout": 10,
   "notify": [ { "preset": "slack", "urlFile": "slack.url" } ]
 }
 ```
 
-There's no `id` key — the id comes from the token. `tokenFile` points at a
+There's no `id` or `server` key — the id comes from the token, and the URL given
+once with `--server` is remembered with it. `tokenFile` points at a
 gitignored file holding the `tc-...` token; or pair once (step 8) and omit it.
 
 Logs go to the platform-conventional place by default (`~/Library/Logs/anchorbolt/<id>/`

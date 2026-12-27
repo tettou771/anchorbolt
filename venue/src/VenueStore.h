@@ -95,7 +95,7 @@ public:
     virtual string describe() const = 0;
 
     // One supervisor event line (no timestamp; the store adds it). Any thread.
-    virtual void eventLine(const string& msg) = 0;
+    virtual void eventLine(const string& msg, bool echo = true) = 0;
 
     // Called at each app spawn: the TRUSSC_LOG_FILE for this run. "" = the
     // app writes no log file; its console output is captured instead (see

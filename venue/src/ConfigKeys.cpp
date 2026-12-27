@@ -1,0 +1,374 @@
+#include "ConfigKeys.h"
+#include "StartInternal.h"
+
+#include <set>
+
+using namespace std;
+using namespace tc;
+
+namespace startimpl {
+namespace {
+
+template<class T>
+ConfigKey member(const char* path, ConfigType type, T StartOptions::*field,
+                 bool StartOptions::*given = nullptr) {
+    return {path, type, false, ConfigState::Current,
+        [=](const Json& value, StartOptions& opt, const fs::path&) {
+            opt.*field = value.get<T>();
+            if (given) opt.*given = true;
+        }};
+}
+ConfigKey refusal(const char* path, bool StartOptions::*field) {
+    auto key = member(path, ConfigType::Boolean, field);
+    key.apply = [=](const Json& value, StartOptions& opt, const fs::path&) {
+        opt.*field = value.get<bool>();
+        opt.refusalSources[path].config = opt.*field;
+    };
+    return key;
+}
+string cleanKey(const string& text) {
+    string out = refusalText(text);
+    if (out.size() > 100) {
+        size_t end = 100;
+        while (end && (static_cast<unsigned char>(out[end]) & 0xc0) == 0x80) --end;
+        out.resize(end);
+    }
+    return out;
+}
+string quoteKey(const string& text) { return "\"" + cleanKey(text) + "\""; }
+string folded(const string& text) {
+    string out;
+    for (unsigned char c : text)
+        if (c != '-' && c != '_') out += (c >= 'A' && c <= 'Z') ? char(c + 'a' - 'A') : char(c);
+    return out;
+}
+string leaf(const string& path) { return path.substr(path.find_last_of('.') + 1); }
+const ConfigKey* findKey(const string& path) {
+    for (const auto& key : configKeys()) if (key.path == path) return &key;
+    return nullptr;
+}
+bool accepts(ConfigType type, const Json& value) {
+    switch (type) {
+        case ConfigType::Any: return true;
+        case ConfigType::Boolean: return value.is_boolean();
+        case ConfigType::Number: return value.is_number() || value.is_boolean();   // false = 0, as ever
+        case ConfigType::Integer: return value.is_number_integer();
+        case ConfigType::String: return value.is_string();
+        case ConfigType::Object: return value.is_object();
+        case ConfigType::Array: return value.is_array();
+        case ConfigType::Strings:
+            return value.is_array() && all_of(value.begin(), value.end(), [](const Json& v) { return v.is_string(); });
+    }
+    return false;
+}
+string typeName(ConfigType type) {
+    switch (type) {
+        case ConfigType::Boolean: return "true or false";
+        case ConfigType::Number: return "a number";
+        case ConfigType::Integer: return "a whole number";
+        case ConfigType::String: return "a string";
+        case ConfigType::Object: return "an object";
+        case ConfigType::Array: return "an array";
+        case ConfigType::Strings: return "an array of strings";
+        case ConfigType::Any: return "any value";
+    }
+    return "";
+}
+} // namespace
+
+const vector<ConfigKey>& configKeys() {
+    static const vector<ConfigKey> keys = [] {
+        vector<ConfigKey> out = {
+            {"app", ConfigType::String, false, ConfigState::Current,
+                [](const Json& v, StartOptions& o, const fs::path& p) {
+                    fs::path app = v.get<string>();
+                    o.runPath = (app.is_absolute() ? app : p.parent_path() / app).string();
+                }},
+            member("args", ConfigType::Strings, &StartOptions::appArgs),
+            member("cwd", ConfigType::String, &StartOptions::cwd),
+            member("port", ConfigType::Number, &StartOptions::port, &StartOptions::portExplicit),
+            refusal("denyCall", &StartOptions::denyCall),
+            refusal("denyRestart", &StartOptions::denyRestart),
+            refusal("denyUpdate", &StartOptions::denyUpdate),
+            refusal("denyReboot", &StartOptions::denyReboot),
+            refusal("monitorOnly", &StartOptions::monitorOnly),
+            refusal("noScreenshots", &StartOptions::noScreenshots),
+            member("noDisk", ConfigType::Boolean, &StartOptions::noDisk),
+            member("mcpToken", ConfigType::Boolean, &StartOptions::mcpToken),
+            member("update", ConfigType::Strings, &StartOptions::updateCmds, &StartOptions::updateCustom),
+            member("grace", ConfigType::Number, &StartOptions::graceSec),
+            member("watchdogTimeout", ConfigType::Number, &StartOptions::watchdogTimeoutSec),
+            {"log", ConfigType::Object, true},
+            member("log.dir", ConfigType::String, &StartOptions::logDir),
+            member("log.keepDays", ConfigType::Number, &StartOptions::logKeepDays, &StartOptions::logKeepSet),
+            {"spool", ConfigType::Object, true},
+            member("spool.keepDays", ConfigType::Number, &StartOptions::spoolKeepDays),
+            member("spool.maxMB", ConfigType::Number, &StartOptions::spoolMaxMB, &StartOptions::spoolMaxSet),
+            {"thumb", ConfigType::Object, true},
+            member("thumb.interval", ConfigType::Number, &StartOptions::thumbIntervalSec),
+            member("thumb.width", ConfigType::Number, &StartOptions::thumbWidth),
+            member("thumb.quality", ConfigType::Number, &StartOptions::thumbQuality),
+            {"notify", ConfigType::Array, true, ConfigState::Current,
+                [](const Json& v, StartOptions& o, const fs::path& p) { o.sinks = parseSinks(v, p.parent_path()); }},
+            {"tokenFile", ConfigType::String, false, ConfigState::Current,
+                [](const Json& v, StartOptions& o, const fs::path& p) {
+                    fs::path file = p.parent_path() / fs::path(v.get<string>());
+                    ifstream in(file);
+                    string token;
+                    if (!in || !getline(in, token)) throw runtime_error("cannot read tokenFile " + file.string());
+                    while (!token.empty() && (token.back() == '\r' || token.back() == ' ')) token.pop_back();
+                    o.token = token;
+                }},
+            {"token", ConfigType::Any, false, ConfigState::Retired,
+                [](const Json&, StartOptions&, const fs::path&) {
+                    cerr << "anchorbolt start: config contains a 'token' key - refusing to read it.\n"
+                         << "Configs end up in git; put the token in a separate file and point\n"
+                         << "'tokenFile' at it (or use the ANCHORBOLT_TOKEN env var)." << endl;
+                }},
+            {"server", ConfigType::Any, false, ConfigState::Retired,
+                [](const Json&, StartOptions&, const fs::path&) {
+                    cerr << "anchorbolt start: config's 'server' key is no longer read.\n"
+                         << "The fleet URL is remembered per-install in the token file;\n"
+                         << "pass --server <url> once (or --no-server) instead." << endl;
+                }}
+        };
+        for (const char* name : {"wsPort", "wsUrl"})
+            out.push_back({name, ConfigType::Any, false, ConfigState::Retired,
+                [name](const Json&, StartOptions&, const fs::path&) {
+                    cerr << "anchorbolt start: config key '" << name << "' is ignored (0.10.0 has no"
+                            " WebSocket; commands go over HTTP to the fleet server URL)" << endl;
+                }});
+        auto alias = *find_if(out.begin(), out.end(), [](const ConfigKey& k) { return k.path == "notify"; });
+        alias.path = "sinks";
+        alias.state = ConfigState::Alias;
+        out.push_back(std::move(alias));
+        for (const string name : {"notify", "sinks"}) {
+            auto state = name == "notify" ? ConfigState::Current : ConfigState::Alias;
+            out.push_back({name + "[]", ConfigType::Object, true, state});
+            for (const auto& field : sinkFields())
+                out.push_back({name + "[]." + field.name, field.type, true, state});
+        }
+        return out;
+    }();
+    return keys;
+}
+
+string readConfigFile(const fs::path& path, string& text) {
+    text.clear();
+    try {
+        error_code ec;
+        if (fs::is_directory(path, ec)) return "is a directory";
+        if (ec) return "cannot read file";
+        ifstream in(path, ios::binary);
+        if (!in) return "cannot read file";
+        string contents;
+        char buffer[8192];
+        while (in) {
+            in.read(buffer, sizeof(buffer));
+            if (in.bad() || (in.fail() && !in.eof())) return "cannot read file";
+            contents.append(buffer, static_cast<size_t>(in.gcount()));
+        }
+        text.swap(contents);
+        return "";
+    } catch (...) { return "cannot read file"; }
+}
+
+ConfigResult parseConfig(const string& text) {
+    ConfigResult result;
+    if (text.find('\0') != string::npos) {
+        result.error = "contains a NUL byte";
+        result.unparsed = true;
+        return result;
+    }
+    set<string> warned;
+    auto warn = [&](const string& id, const string& message) {
+        if (warned.insert(id).second) result.warnings.push_back(message);
+    };
+    auto fail = [&](const string& message) { if (result.error.empty()) result.error = message; };
+    // Each open container keeps its path and the keys already seen in that object.
+    struct Frame {
+        string path, schema, key;
+        bool object;
+        size_t index = 0;
+        set<string> seen;
+        const ConfigKey* definition = nullptr;
+        bool root = false;
+    };
+    vector<Frame> stack;
+    auto child = [&](bool schema) {
+        if (stack.empty()) return string();
+        const auto& f = stack.back();
+        string parent = schema ? f.schema : f.path;
+        if (!f.object) return parent + (schema ? "[]" : "[" + to_string(f.index) + "]");
+        return parent + (parent.empty() ? "" : ".") + f.key;
+    };
+    auto knownObject = [&](const Frame& f) {
+        return f.root || (f.definition && f.definition->type == ConfigType::Object);
+    };
+    auto childKey = [&]() -> const ConfigKey* {
+        if (stack.empty()) return nullptr;
+        const auto& parent = stack.back();
+        if (parent.object) {
+            if (!knownObject(parent) || parent.key.find_first_of(".[]") != string::npos) return nullptr;
+        } else if (!parent.definition || parent.definition->type != ConfigType::Array) return nullptr;
+        return findKey(child(true));
+    };
+    auto checkName = [&] {
+        const auto& f = stack.back();
+        if (!knownObject(f)) return;
+        string path = child(false);
+        if (childKey()) return;
+        string name = folded(f.key);
+        string message = quoteKey(path) + " is not a setting of this version; it is ignored";
+        if (name == "noserver") {
+            warn("unknown:" + path, message + " (use the option --no-server)");
+            return;
+        }
+        const ConfigKey *local = nullptr, *top = nullptr, *other = nullptr;
+        for (const auto& key : configKeys()) {
+            if (folded(leaf(key.path)) != name) continue;
+            if (!local && key.path == (f.schema.empty() ? "" : f.schema + ".") + leaf(key.path)) local = &key;
+            if (!top && key.path == leaf(key.path)) top = &key;
+            if (!other) other = &key;
+        }
+        const auto* suggestion = local ? local : top ? top : other;
+        if (suggestion) {
+            if (!local && f.key == leaf(suggestion->path)) {
+                string location = suggestion == top ? "the top level" :
+                    quoteKey(suggestion->path.substr(0, suggestion->path.find_last_of('.')));
+                message += " (" + quoteKey(f.key) + " belongs at " + location + ")";
+            } else message += " (did you mean " + quoteKey(local ? leaf(suggestion->path) : suggestion->path) + "?)";
+        }
+        warn("unknown:" + path, message);
+    };
+    // Validate the retained JSON values: duplicates have always used the last value.
+    function<void(const Json&, const string&, const string&, const ConfigKey*)> validate;
+    validate = [&](const Json& value, const string& path, const string& schema, const ConfigKey* key) {
+        if (key && !accepts(key->type, value)) {
+            string message = quoteKey(path) + " must be " + typeName(key->type) + " (got " +
+                (value.is_array() || value.is_object() ? "an " : "a ") + value.type_name() + ")";
+            bool ignored = key->ignoredType ||
+                ((key->path == "args" || key->path == "update") && !value.is_array());
+            bool events = key->path == "notify[].events" || key->path == "sinks[].events";
+            if (events && value.is_array()) {
+                bool strings = any_of(value.begin(), value.end(), [](const Json& v) { return v.is_string(); });
+                message += "; non-string elements are ignored; " + string(strings ? "only the strings count" : "no strings remain, which means every event");
+            } else if (ignored) {
+                message += "; it is ignored";
+                if (events) message += ", which means every event";
+            }
+            if (key->path == "update") message += "; to refuse updates write \"denyUpdate\": true";
+            if (ignored) warn("type:" + path, message);
+            else fail(message);
+        }
+        if (key && (key->path == "notify[].events" || key->path == "sinks[].events") &&
+            value.is_array() && value.empty())
+            warn("empty:" + path, quoteKey(path) + " is empty, which means every event");
+        if (key && (key->path == "notify[]" || key->path == "sinks[]") && jsafe::str(value, "preset") == "uptime-kuma" &&
+            value.contains("events"))
+            warn("heartbeat:" + path, quoteKey(path + ".events") + " is ignored: uptime-kuma sends a heartbeat while the app is healthy");
+        if (value.is_object() && (!key || key->type == ConfigType::Object)) {
+            for (auto it = value.begin(); it != value.end(); ++it) {
+                if (it.key().find_first_of(".[]") != string::npos) continue;
+                if (it.key() == "events" && (schema == "notify[]" || schema == "sinks[]") &&
+                    jsafe::str(value, "preset") == "uptime-kuma") continue;
+                string childSchema = schema + (schema.empty() ? "" : ".") + it.key();
+                if (const auto* childDefinition = findKey(childSchema))
+                    validate(it.value(), path + (path.empty() ? "" : ".") + it.key(), childSchema, childDefinition);
+            }
+        } else if (key && key->type == ConfigType::Array && value.is_array()) {
+            if (const auto* childDefinition = findKey(schema + "[]"))
+                for (size_t i = 0; i < value.size(); ++i)
+                    validate(value[i], path + "[" + to_string(i) + "]", schema + "[]", childDefinition);
+        }
+    };
+    auto complete = [&](const string& path) {
+        if (stack.empty()) return;
+        auto& parent = stack.back();
+        if (parent.object) {
+            if (!parent.seen.insert(parent.key).second && knownObject(parent))
+                warn("duplicate:" + path, quoteKey(path) + " is given twice; the last one counts");
+        } else ++parent.index;
+    };
+    try {
+        result.json = jsafe::parseOrThrow(text, jsafe::kMaxNesting, true,
+            [&](int, Json::parse_event_t event, Json& value) {
+                using Event = Json::parse_event_t;
+                if (event == Event::key) {
+                    stack.back().key = value.get<string>();
+                    checkName();
+                } else if (event == Event::object_start || event == Event::array_start) {
+                    string path = child(false), schema = child(true);
+                    const auto* definition = childKey();
+                    bool root = stack.empty();
+                    stack.push_back({path, schema, "", event == Event::object_start, 0, {}, definition, root});
+                } else if (event == Event::object_end || event == Event::array_end) {
+                    auto frame = std::move(stack.back());
+                    stack.pop_back();
+                    complete(frame.path);
+                } else if (event == Event::value) complete(child(false));
+                return true;
+            });
+        if (!result.json.is_object())
+            result.error = string("config must be an object (got ") + result.json.type_name() + ")";
+        else {
+            validate(result.json, "", "", nullptr);
+            if (result.json.contains("notify") && result.json.contains("sinks"))
+                warn("alias:sinks", "both \"notify\" and \"sinks\" are given; \"sinks\" is ignored");
+        }
+    } catch (const exception& e) {
+        result.error = string("config parse error: ") + e.what();
+        result.unparsed = true;
+    }
+    if (!result.error.empty()) result.json = Json();
+    return result;
+}
+
+void applyConfig(const Json& json, StartOptions& opt, const fs::path& path) {
+    for (const auto& key : configKeys()) {
+        if (!key.apply || key.path.find("[]") != string::npos) continue;
+        if (key.path == "sinks" && json.contains("notify")) continue;
+        const Json* value = &json;
+        istringstream parts(key.path);
+        string part;
+        while (getline(parts, part, '.')) {
+            if (!value->is_object() || !value->contains(part)) { value = nullptr; break; }
+            value = &(*value)[part];
+        }
+        if (value && accepts(key.type, *value)) key.apply(*value, opt, path);
+    }
+}
+
+void configWarning(StartOptions& opt, const string& warning) {
+    logWarning("anchorbolt") << warning;
+    opt.configWarnings.push_back(warning);
+}
+
+vector<string> unreadConfigWarning(const fs::path& app, const string& loaded) {
+    vector<string> warnings;
+    vector<fs::path> seen;
+    if (!loaded.empty()) seen.emplace_back(loaded);
+    // The folder given, the current one, and where the binary itself is.
+    vector<string> tried;
+    error_code resolveError;
+    fs::path binary = resolveApp(app, tried);
+    for (const auto& candidate : {app, fs::path(), binary, binary.empty() ? binary : fs::weakly_canonical(binary, resolveError)}) {
+        error_code ec;
+        fs::path folder = candidate.empty() ? fs::current_path(ec) : fs::absolute(candidate, ec);
+        if (ec) continue;
+        if (!fs::is_directory(folder, ec)) folder = folder.parent_path();
+        fs::path file = folder / "anchorbolt.json";
+        if (!fs::exists(file, ec) || ec) continue;
+        bool duplicate = any_of(seen.begin(), seen.end(), [&](const fs::path& other) {
+            error_code equivalentError;
+            return fs::equivalent(file, other, equivalentError) && !equivalentError;
+        });
+        if (duplicate) continue;
+        seen.push_back(file);
+        warnings.push_back(file.string() + " is not read (config: " + (loaded.empty() ? "none" : loaded) +
+            "); start in that folder or pass --config " + file.string());
+    }
+    return warnings;
+}
+
+} // namespace startimpl

@@ -6,6 +6,7 @@
 // Uses TrussC as a library (no window).
 // =============================================================================
 
+#include "ConfigKeys.h"
 #include <TrussC.h>
 #include "RemoteRefusal.h"
 #include "Start.h"
@@ -83,7 +84,7 @@ static void printHelp(bool verbose) {
         "  --config <file>    JSON config, comments allowed (auto-loads ./anchorbolt.json).\n"
         "                     Keys: app, args, cwd, port, denyUpdate, denyReboot,\n"
         "                     denyCall, denyRestart, monitorOnly,\n"
-        "                     noScreenshots, noDisk, update, grace, watchdogTimeout,\n"
+        "                     noScreenshots, noDisk, mcpToken, update, grace, watchdogTimeout,\n"
         "                     log{dir,keepDays}, spool{keepDays,maxMB},\n"
         "                     thumb{interval,width,quality}, tokenFile,\n"
         "                     notify (webhook notifications, see below; legacy key\n"
@@ -249,6 +250,7 @@ int main(int argc, char* argv[]) {
         if (cmd == "msg-selftest") return cmdMessageSelftest(rest);
         // Not in the help: local refusals of fleet commands.
         if (cmd == "deny-selftest") return startimpl::cmdDenySelftest(rest);
+        if (cmd == "config-selftest") return startimpl::cmdConfigSelftest(rest);
         // Not in the help: reading odd MCP replies from the app.
         if (cmd == "appreply-selftest") return appreply::cmdSelftest(rest);
         // Not in the help: durable record sequences and restart gaps.

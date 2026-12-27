@@ -915,6 +915,12 @@ check "restored read-only MCP call works" jq -e --argjson pid "$(app_pid)" \
     '.result.isError != true and (.result.content[0].text | fromjson | .pid == $pid)' <<<"$r"
 check "restored read-only call needs no approval" no_pending
 stop_venue
+"$BIN" start --config > "$T/missing-config.log" 2>&1
+rc=$?
+missing_config_rejected() {
+    [ "$rc" = 1 ] && grep -Fxq 'anchorbolt start: --config needs a value' "$T/missing-config.log"
+}
+check "--config without a value exits 1 with its diagnostic" missing_config_rejected
 log "wrong-type config is rejected before launching the app"
 ENTRY_CONFIG=$T/app/anchorbolt.json
 printf '%s\n' '{"denyCall":"yes"}' > "$ENTRY_CONFIG"
@@ -928,6 +934,42 @@ check "wrong config type names file and key" grep -Fq \
 check "wrong config type starts no app" [ ! -e "$T/app.pid" ]
 check "wrong config type does not terminate" \
     sh -c '! grep -Fq "terminate called" "$1"' sh "$T/bad-config.log"
+printf '%s\n' '{"deny-call":true}' > "$ENTRY_CONFIG"
+: > "$T/start.log"
+CONFIG_WARNING="config $ENTRY_CONFIG: \"deny-call\" is not a setting of this version; it is ignored (did you mean \"denyCall\"?)"
+CONFIG_NOTE="commands refused here: none; config file: $ENTRY_CONFIG"
+WARNING_BEFORE=$(venue_log | grep -Fc "$CONFIG_WARNING")
+NOTE_BEFORE=$(venue_log | grep -Fc "$CONFIG_NOTE")
+VENUE_START_DIR=$T/app start_venue "$T/reboot-ok"
+check "near-miss config starts the app" kill -0 "$(app_pid)"
+check "near-miss config warns once on console" [ "$(grep -Fc "$CONFIG_WARNING" "$T/start.log")" = 1 ]
+check "near-miss config warns once in supervisor log" [ "$(venue_log | grep -Fc "$CONFIG_WARNING")" = "$((WARNING_BEFORE + 1))" ]
+check "near-miss config reports no refusals once on console" [ "$(grep -Fc "$CONFIG_NOTE" "$T/start.log")" = 1 ]
+check "near-miss config reports no refusals once in supervisor log" [ "$(venue_log | grep -Fc "$CONFIG_NOTE")" = "$((NOTE_BEFORE + 1))" ]
+check "near-miss config allows call" call_works
+near_miss_warning_received_once() {
+    local count
+    count=$(find "$DATA" -name 'log-*.jsonl' -path '*smoke*' -exec cat {} + 2>/dev/null |
+        jq -r '.text // empty' 2>/dev/null | grep -Fc "$CONFIG_WARNING")
+    [ "$count" = 1 ]
+}
+check "near-miss warning reaches server log once" ab_wait_until 30 near_miss_warning_received_once
+stop_venue
+check "near-miss warning stays once in server log" near_miss_warning_received_once
+printf '%s\n' '{"noScreenshot":true,"watchdogtimeout":5}' > "$ENTRY_CONFIG"
+: > "$T/start.log"
+VENUE_START_DIR=$T/app start_venue "$T/reboot-ok"
+for key in noScreenshot watchdogtimeout; do
+    check "unknown config key $key warns once" \
+        [ "$(grep -Fc "config $ENTRY_CONFIG: \"$key\" is not a setting of this version" "$T/start.log")" = 1 ]
+done
+config_warning_received() {
+    find "$DATA" -name 'log-*.jsonl' -path '*smoke*' -exec cat {} + 2>/dev/null |
+        jq -r '.text // empty' 2>/dev/null |
+        grep -Fq "config $ENTRY_CONFIG: \"noScreenshot\" is not a setting of this version"
+}
+check "config warning reaches server log" ab_wait_until 30 config_warning_received
+stop_venue
 rm -f "$ENTRY_CONFIG"
 
 log "5g. autostart reports settings that the entry does not carry"
@@ -968,6 +1010,21 @@ PYENTRY
             jq --arg text "$LOSS" '[.alerts[] | select(.event == "note" and (.text | startswith($text)))] | length'
     }
     entry_notes_equal() { [ "$(entry_loss_notes)" = "$1" ]; }
+    printf '%s\n' '{"deny-call":true}' > "$ENTRY_CONFIG"
+    rm -f "$MARK"
+    : > "$T/start.log"
+    information="the autostart entry $ENTRY_FILE does not carry --deny-call: started from it, this app would run without it; to keep it, write \"denyCall\": true in $ENTRY_CONFIG"
+    LOG_INFORMATION_BEFORE=$(venue_log | grep -Fc "$information")
+    start_venue "$T/reboot-ok" --deny-call
+    check "misspelt entry setting reports missing option once" [ "$(grep -Fc "$information" "$T/start.log")" = 1 ]
+    check "misspelt entry setting reports missing option once in log" [ "$(venue_log | grep -Fc "$information")" = "$((LOG_INFORMATION_BEFORE + 1))" ]
+    check "misspelt entry config is usable" [ "$(grep -Fc 'could not start this app now' "$T/start.log")" = 0 ]
+    check "misspelt entry setting leaves reboot available" caps_match '.reboot == true'
+    r=$(cmd '{"action":"reboot"}')
+    check "misspelt entry setting allows reboot" jq -e '.ok == true' <<<"$r"
+    check "misspelt entry setting reboot marker written" [ -e "$MARK" ]
+    ab_wait_or_fail "$START_PID" 30; wait "$START_PID" 2>/dev/null; START_PID=
+    rm -f "$ENTRY_CONFIG" "$MARK"
     for setting in call images; do
         if [ "$setting" = call ]; then
             flag=--deny-call; key=denyCall
