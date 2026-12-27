@@ -508,24 +508,16 @@ struct CommandChannel::Core {
                 reply["ok"] = false;
                 reply["error"] = "an update is running; wait for it to finish";
             } else {
-                if (!fs::exists(prev, ec)) {
+                bool kept = fs::exists(prev, ec);
+                if (!kept && !ec) {
                     reply["ok"] = false;
                     reply["error"] = "no previous binary kept (no update has run here)";
                     return reply;
                 }
-#ifdef _WIN32
-                // The running exe is write-locked but renameable: swap by
-                // moving it aside instead of copying over it.
-                error_code e2;
-                fs::remove(opt.runPath + ".old", e2);
-                fs::rename(opt.runPath, opt.runPath + ".old", ec);
-                if (!ec) fs::rename(prev, opt.runPath, ec);
-#else
-                fs::copy_file(prev, opt.runPath, fs::copy_options::overwrite_existing, ec);
-#endif
-                if (ec) {
+                string reason;
+                if (!restorePreviousBinary(opt.runPath, reason)) {
                     reply["ok"] = false;
-                    reply["error"] = "restoring previous binary failed: " + ec.message();
+                    reply["error"] = "restoring previous binary failed: " + reason;
                 } else {
                     eventLog("[update] manual rollback: previous binary restored; restarting");
                     g_restartRequested = true;
