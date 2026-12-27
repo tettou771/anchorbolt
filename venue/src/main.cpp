@@ -15,6 +15,7 @@
 #include "Kiosk.h"
 #include "CpuUsage.h"
 #include "SendMessage.h"
+#include "OversizeImages.h"
 #include "AppReply.h"
 #include "common/Cli.h"
 #include "common/Proto.h"
@@ -247,6 +248,7 @@ int main(int argc, char* argv[]) {
         // Not in the help: the CPU % arithmetic of the health poll.
         if (cmd == "cpu-selftest") return cpuusage::cmdSelftest(rest);
         // Not in the help: message cleaning and the local inbox format.
+        if (cmd == "oversize-selftest") return startimpl::cmdOversizeSelftest(rest);
         if (cmd == "msg-selftest") return cmdMessageSelftest(rest);
         // Not in the help: local refusals of fleet commands.
         if (cmd == "deny-selftest") return startimpl::cmdDenySelftest(rest);

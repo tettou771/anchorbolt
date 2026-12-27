@@ -169,6 +169,20 @@ optional<Gap> GoneLog::take(int64_t steadyMs, bool flush) {
     return exchange(pending, Gap{});
 }
 
+void OmittedLog::add(uint64_t size) {
+    if (count < UINT64_MAX) ++count;
+    largest = max(largest, min(size, uint64_t(1) << 53));
+}
+
+optional<string> OmittedLog::take(int64_t steadyMs, bool flush) {
+    if (!count || (!flush && lastMs && steadyMs - *lastMs < kGoneLogSec * 1000)) return nullopt;
+    string text = "the venue did not deliver " + to_string(count) +
+        " image(s), too large for the path to this server (largest " + to_string(largest) + " bytes)";
+    count = largest = 0;
+    lastMs = steadyMs;
+    return text;
+}
+
 int cmdSelftest(const vector<string>& args) {
     if (!args.empty()) {
         cerr << "usage: anchorbolt-server record-gaps-selftest" << endl;
@@ -387,6 +401,16 @@ int cmdSelftest(const vector<string>& args) {
     check(!lines.take(120000), "a line only for something new");
     lines.add({1, 1, 30, 30});
     check(lines.take(60001, true).has_value(), "flush");
+    OmittedLog images;
+    check(!images.take(0, true), "no omitted line without images");
+    images.add(1500);
+    check(images.take(0) == optional<string>("the venue did not deliver 1 image(s), too large for the path to this server (largest 1500 bytes)"), "first omitted line");
+    images.add(1000); images.add(2000);
+    check(!images.take(59999), "omitted line waits a minute");
+    check(images.take(60000) == optional<string>("the venue did not deliver 2 image(s), too large for the path to this server (largest 2000 bytes)"), "omitted count and largest");
+    check(!images.take(60001, true), "omitted flush empty");
+    images.add(UINT64_MAX);
+    check(images.take(60001, true) == optional<string>("the venue did not deliver 1 image(s), too large for the path to this server (largest 9007199254740992 bytes)"), "omitted flush clamps size");
     cout << "record-gaps-selftest: " << checks - fails << "/" << checks << " checks passed" << endl;
     return fails ? 1 : 0;
 }

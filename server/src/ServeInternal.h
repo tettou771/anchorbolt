@@ -189,8 +189,9 @@ struct AppState {
     int unackedAlerts = 0;                          // wall badge; Clear resets
     recgaps::Missing missing;                       // pending missing-record note
     // Seqs settled without a record since this serve started: below the
-    // venue's `from`, and in its `gone` (/api/apps "settled").
+    // venue's `from`, in its `gone`, and omitted images (/api/apps "settled").
     recgaps::Gap settledFrom, settledGone;
+    uint64_t settledOmitted = 0;
     size_t settledRanges = 0;                      // current spool's received or settled ranges
     msglimit::State messages;                       // venue alert/note window and pending summary
     // Events that arrived too old to notify one by one (a resend after a
@@ -373,6 +374,7 @@ struct RecIngest {
     string spool;                      // the venue spool these seqs belong to
     records::RangeSet have;            // seqs stored (or refused for good)
     recgaps::GoneLog goneLog;
+    recgaps::OmittedLog omittedLog;
     optional<int64_t> rangesLogMs, rangeLimitLogMs;
     PosFiles files;
 };
@@ -388,6 +390,8 @@ struct InRecord {
     string   name;                   // image: status image name
     const char* bytes = nullptr;     // thumb / image / other kinds: the body
     size_t   size = 0;
+    string   omitted;
+    uint64_t omittedSize = 0;
     bool     responding = true;      // heartbeat header: the app answers its health check
     bool     screenshots = true;     // heartbeat header: images leave the venue
     vector<string> refuses;          // heartbeat header: refused command groups

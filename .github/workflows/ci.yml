@@ -146,6 +146,7 @@ jobs:
           "$venue" cpu-selftest
           # send-message text cleaning and the inbox file format.
           "$venue" msg-selftest
+          "$venue" oversize-selftest
           # Local refusals of fleet commands.
           "$venue" deny-selftest
           "$venue" config-selftest
@@ -607,6 +608,7 @@ jobs:
           "$venue" cpu-selftest
           # send-message text cleaning and the inbox file format.
           "$venue" msg-selftest
+          "$venue" oversize-selftest
           # Local refusals of fleet commands.
           "$venue" deny-selftest
           "$venue" config-selftest

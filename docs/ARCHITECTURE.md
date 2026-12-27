@@ -149,7 +149,8 @@ nothing — the records go out when the server is reachable again:
 ├── spool.json                  # {"id": <random>, "acked": <seq>, "reserved": <seq>, "skipped"?, "clean"?} — identity + confirmed position + reservation
 ├── rec-0000000000000001.jsonl  # one record per line: {"seq","at","kind","data"}
 ├── rec-0000000000001207.jsonl  #   a new segment every 1 MiB or hour
-└── img-1210.jpg                # the JPEG of a thumb / image record
+├── img-1210.jpg                # the JPEG of a thumb / image record
+└── undelivered/                # images the path refused as too large (below)
 ```
 
 On Linux/macOS, events are fsynced at once; other records at most a minute
@@ -240,14 +241,48 @@ dashboard's current state and any fresh event arrive within seconds, and the
 backlog drains behind them. This is why the server keeps a set of sequence
 ranges rather than a single position. A record that the server or a proxy
 refuses as too large (413) even on its own — a big status image behind a
-proxy with a small body limit — stays in the spool and waits on its own retry
-(60 s, doubling up to an hour) while the other records go on, as long as the
+proxy with a small body limit — stays in the spool and is tried again later while
+the other records go on, as long as the
 server has taken smaller requests from this process (else every record waits
 a minute, like the logs' 413 rule, and the venue forgets that measure: the
 next request that goes through sets it again, so after a proxy's limit is
-lowered the record is held on its next try). Such a record that can never pass stays
-held until the spool cap drops it; until then the spool cannot settle past it
-and grows toward its cap.
+lowered the record is held on its next try).
+
+<a id="images-too-large-for-the-path"></a>**Images too large for the path.** While a
+path refuses images of some size, the venue holds all images at least that large
+and tries the smallest of them now and then (after 60 s, doubling up to 10 minutes);
+heartbeats, events and smaller images are not delayed. An image held for an hour,
+refused with at least five tries in that time and once more itself, is
+[given up](PROTOCOL.md#omitted-images): the server is told that it exists but
+does not come, and the JPEG moves to
+`<log dir>/spool/undelivered/<date>-<time>-<thumb or image name>-<seq>.jpg`
+(the time the image was made, venue local time). It stays there after the server
+settled the record, until the spool's rules remove it: older than `--spool-keep` by
+the venue's clock (the file's modification time, which is when the image was made),
+or the oldest first while the spool is over `--spool-max-mb`, before any record
+still to be sent. With `--no-disk` nothing is kept. An image that was given up is
+not sent again, also not when the path takes larger bodies later; copy it from the
+venue if it is needed.
+
+The operator gets one `alert` when the first image is given up: "images are not
+reaching the server: 1.5 MB is larger than the path accepts (largest request taken:
+0.4 MB); check the body limit of the proxy in front of it. They are kept in
+spool/undelivered in the venue's log directory". Events name only that place; the
+full path is in the venue's log. When the spool's age or size limit removes held
+images before they are given up, no file of them is kept, and the same `alert` says
+so instead ("The spool limit is removing them before they are given up, so no file
+is kept"); the default 500 MB is about 330 images of 1.5 MB, less what else
+is in the spool. Images a spool already over its limit loses when `start` opens it raise no
+such alert; the server's `note` about missing records still counts them. While it lasts, also across restarts of the venue, at most one `note` a day says how
+many more. When an image of that size gets through, or images get through while none is
+held and none was given up for a day, a `note` says "images are reaching the server again"; if it
+happens again later, there is a new `alert`. The state is in `push-cursor.json`
+(`oversize`), so with `--no-disk` a restart can alert again. After a restart an
+image waits its hour from the start. About 1,024 images wait at most: while there are more,
+the oldest get their last try at once, without the hour. Each waiting image is one of the
+server's [separate ranges](PROTOCOL.md#separate-ranges), so behind such a path an
+app uses about 1,040 of the 4,096, as long as the last tries keep up (up to 16 for each
+request the server takes: about five images a second with a poll every 3 s).
 
 **The wire.** Records of every kind go together to `POST
 /api/v/<id>/records`, framed: a batch header (`spool`, `from` = the oldest
@@ -550,11 +585,12 @@ httplib) on one port. It answers:
   (absent until two arrived), so a late thumbnail can be told from a slow
   `--thumb-interval`. Both use record times on the server's clock (corrected
   for the venue's) and only the main thumbnail, not the named images.
-  `settled: {from, gone, ranges}` counts the record numbers settled without a
-  record since serve started (dropped by the venue, and declared unused) and the
+  `settled: {from, gone, omitted, ranges}` counts the record numbers settled without a
+  record since serve started (dropped by the venue, declared unused, and images too
+  large for the path) and the
   separate ranges of numbers held now: many ranges mean records the venue could
   not deliver ([ranges](PROTOCOL.md#separate-ranges), at most 4,096 per app).
-  Absent while both counts are 0 and there is one range. The page does not show
+  Absent while the counts are 0 and there is one range. The page does not show
   it.
 - **Command channel** (from venues): `POST /api/v/<id>/control` (the poll that
   fetches commands and returns results) and `POST /api/v/<id>/live` (live

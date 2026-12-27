@@ -1951,6 +1951,11 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                 in.name = jsafe::str(it.header, "name");
                 in.bytes = it.body;
                 in.size = it.size;
+                if ((in.kind == "thumb" || in.kind == "image") && in.size == 0 &&
+                    jsafe::str(it.header, "omitted") == "too_large") {
+                    in.omitted = "too_large";
+                    in.omittedSize = min(jsafe::u64(it.header, "size"), uint64_t(1) << 53);
+                }
             }
             recs.push_back(std::move(in));
         }
@@ -2449,9 +2454,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             if (descs.contains(id)) list.back()["description"] = descs[id];
             if (g_rdLinks) list.back()["remoteDesktop"] = st.remoteDesktop;
             // Settled seq counts since start and the current spool's range count.
-            if (st.settledFrom.count || st.settledGone.count || st.settledRanges > 1)
+            if (st.settledFrom.count || st.settledGone.count || st.settledOmitted || st.settledRanges > 1)
                 list.back()["settled"] = {{"from", st.settledFrom.count}, {"gone", st.settledGone.count},
-                                          {"ranges", st.settledRanges}};
+                                          {"omitted", st.settledOmitted}, {"ranges", st.settledRanges}};
             // Records of kinds this server does not know (the dashboard
             // ignores them): kind -> {atMs, count}.
             if (!st.otherKinds.empty()) {

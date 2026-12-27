@@ -24,7 +24,7 @@ struct BatchPacker {
     // False = full (r was not taken).
     bool take(const SpoolRec& r) {
         const bool img = isImage(r);
-        const size_t n = r.line.size() + (img ? (size_t)max<int64_t>(0, r.bytes) : 0);
+        const size_t n = img && r.bytes == 0 ? 0 : r.line.size() + (img ? (size_t)max<int64_t>(0, r.bytes) : 0);
         if (!out.empty()) {
             if (out.size() >= maxRecs) return false;
             if (!img && json + r.line.size() > records::kMaxJsonBytes) return false;
@@ -62,6 +62,10 @@ public:
     virtual vector<SpoolRec> backlog(const records::RangeSet& done, size_t maxRecs) = 0;
     // The JPEG of a thumb/image record (false = gone).
     virtual bool blob(uint64_t seq, string& out) = 0;
+    virtual bool giveUp(const SpoolRec& rec) = 0;
+    virtual optional<int64_t> omitted(const SpoolRec& rec) = 0;
+    virtual string undeliveredDir() const = 0;
+    virtual string undeliveredFile(const SpoolRec& /*rec*/) const { return ""; }
     // Skipped reservation ranges pending for a batch ending at `top`.
     virtual records::RangeSet skipped(uint64_t top) const = 0;
     // Refresh coverage from this reply; a full reply may ignore the field.
