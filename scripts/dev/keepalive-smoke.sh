@@ -6,7 +6,10 @@
 # every 3 s, 0.5 s while live or after a command). Checks:
 #   a. serve keeps up: no errors or timeouts, heartbeat / control / log p99
 #      under 500 ms; median open connections need no more than the base pool,
-#      threads stay within the maximum, and extra workers end after the load
+#      threads stay within the maximum, and extra workers end after the load.
+#      A heartbeat or log is answered once its rows are flushed, so the data
+#      directory is in memory (Linux, /dev/shm): the limit is for serve, not
+#      for the disk. On a disk the heartbeat and log limits are skipped.
 #   b. idle venue traffic is told to close: records, logs, thumbnails and
 #      idle control polls answer Connection: close; so does the dashboard's
 #      3 s refresh (/api/apps)
@@ -17,7 +20,7 @@
 #
 #   scripts/dev/keepalive-smoke.sh <path to anchorbolt binary>
 #
-# Everything lives in a temp dir (honors TMPDIR); serve binds 127.0.0.1 on a
+# Everything else lives in a temp dir (honors TMPDIR); serve binds 127.0.0.1 on a
 # free port. Needs python3, curl. Runs 75 s of load, then up to 20 s to settle.
 # Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
@@ -58,6 +61,12 @@ export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
 mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
 DATA=$T/data
+MEMORY=   # the data directory's parent when it is in memory
+if [ "$(uname -s)" = Linux ] && [ "$(stat -f -c %T /dev/shm 2>/dev/null)" = tmpfs ] &&
+    [ "$(df -Pk /dev/shm | awk 'NR == 2 {print $4}')" -ge 204800 ]; then
+    MEMORY=$(mktemp -d /dev/shm/ab-keepalive.XXXXXX) || exit 2
+    DATA=$MEMORY/data
+fi
 URL=http://127.0.0.1:$PORT
 SLOTS=60
 BASE_WORKERS=8
@@ -84,6 +93,10 @@ result() {  # $1 = PASS/FAIL/SKIP, $2 = text
 
 cleanup() {
     ab_cleanup_children || return 1
+    if [ -n "$MEMORY" ]; then
+        if [ "${KEEP:-0}" = 1 ] && [ -d "$DATA" ]; then cp -R "$DATA" "$T/data"; fi
+        rm -rf "${MEMORY:?}"
+    fi
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
 
@@ -364,10 +377,11 @@ if ! [ -s "$T/out.json" ]; then
     cat "$T/gen.err" >&2
     result FAIL "load generator ran"
 else
-    python3 -I - "$T/out.json" "$BASE_WORKERS" "$MAX_THREADS" > "$T/report.txt" <<'EOF'
+    python3 -I - "$T/out.json" "$BASE_WORKERS" "$MAX_THREADS" "$MEMORY" > "$T/report.txt" <<'EOF'
 import json, statistics, sys
 o = json.load(open(sys.argv[1]))
-base_workers, max_threads = map(int, sys.argv[2:])
+base_workers, max_threads = map(int, sys.argv[2:4])
+in_memory = bool(sys.argv[4])
 k = o["kinds"]
 for name, v in sorted(k.items()):
     print("info %-13s n=%-5d err=%d new=%d reused=%d close=%d p50=%s p99=%s ms" % (
@@ -381,6 +395,10 @@ def chk(ok, what): print(("PASS " if ok else "FAIL ") + what)
 g = lambda n: k.get(n, {"n": 0, "err": 1, "new": 0, "reused": 0, "close": 0, "p99_ms": None})
 for n in ("heartbeat", "control", "log"):
     v = g(n)
+    if n != "control" and not in_memory:   # these wait for the disk
+        chk(v["n"] > 0 and v["err"] == 0, "a. %s: no errors" % n)
+        print("SKIP a. %s: p99 < 500 ms (%s ms; the data directory is on a disk)" % (n, v["p99_ms"]))
+        continue
     chk(v["n"] > 0 and v["err"] == 0 and v["p99_ms"] is not None and v["p99_ms"] < 500,
         "a. %s: no errors, p99 %s ms < 500" % (n, v["p99_ms"]))
 chk(g("thumb")["err"] == 0, "a. thumb: no errors")
