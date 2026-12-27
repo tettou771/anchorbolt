@@ -161,7 +161,7 @@ string cookieFlags(const httplib::Request& req) {
 // name is read only for revocation, never to authenticate in this mode.
 Stored endCookieSession(const string& dataDir, const string& session) {
     Stored how = Stored::NotFound;
-    if (session.rfind("os-", 0) == 0) token::revokeSession(dataDir, session, &how);
+    if (session.rfind("os-", 0) == 0) token::revokeSession(dataDir, session, token::NoChange::CheckOwed, &how);
     return how;
 }
 
@@ -757,7 +757,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             return;
         }
         string oldSession = httpauth::cookieValue(req, g_cookieNames.session);
-        if (oldSession.rfind("os-", 0) == 0) token::revokeSession(dataDir.string(), oldSession);
+        if (oldSession.rfind("os-", 0) == 0) token::revokeSession(dataDir.string(), oldSession, token::NoChange::CheckOwed);
         res.set_header("Set-Cookie", g_cookieNames.session + "=" + session + cookieFlags(req) + "; Max-Age=2592000");
         expirePlainCookies(req, res, dataDir);
         res.set_redirect(oidc::safeReturnPath(result.returnPath) ? result.returnPath : "/", 302);
@@ -1455,11 +1455,13 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             res.set_content("random source unavailable", "text/plain");
             return;
         }
+        bool syncFailed = token::lastRegistrySyncFailed();
         if (denied) { res.status = 401; res.set_content("unauthorized", "text/plain"); return; }
         if (how == Stored::NotFound) { res.status = 400; res.set_content("invalid role (viewer|operator|admin)", "text/plain"); return; }
         if (!operatorStored(res, how)) return;
         // The plaintext token is returned ONCE — the UI shows it and nowhere else.
         Json reply = {{"name", name}, {"token", tok}, {"disconnected", clients}};
+        if (syncFailed) reply["warning"] = token::newTokenWarning;
         if (!session.empty()) {
             res.set_header("Set-Cookie", g_cookieNames.session + "=" + session + cookieFlags(req) + "; Max-Age=2592000");
             expirePlainCookies(req, res, dataDir);
@@ -1571,7 +1573,11 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         Stored how;
         bool revoked = token::revokeAgent(dataDir.string(), id, &how);
         if (!revoked) {
-            if (how == Stored::NotFound) { res.status = 404; res.set_content("no such agent", "text/plain"); }
+            if (how == Stored::NotFound) {
+                g_agents.wake(id);   // the token may have been revoked by a command
+                res.status = 404;
+                res.set_content("no such agent", "text/plain");
+            }
             else operatorStored(res, how);
             if (!token::lastRegistrySyncFailed()) return;
         }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -12,6 +13,7 @@
 #include <TrussC.h>  // tc::Json
 
 #include "RegistryLock.h"
+#include "common/FileUtil.h"
 
 // Token management. Registries live under the data dir's config/ (human-set,
 // kept on cleanup) and state/ (machine-made, safe to wipe).
@@ -75,6 +77,10 @@ std::string dataDirProblem(const std::string& dataDir);
 // entry synced; run by root, it gets the data dir's owner.
 bool createRegistryDir(const std::filesystem::path& path);
 
+// On Windows, wait about 2 s for a file that cannot be opened, with at most
+// 200 ms more for a file that is absent for a moment. Elsewhere, read once.
+fileutil::ReadResult readRegistryFile(const std::filesystem::path& path, std::size_t limit, std::string& data);
+
 // A non-durable save never removes a session or code, even an expired one.
 // A later end writes nothing if the entry is already gone, so its removal
 // must be on disk by then, whatever the clock says after a restart.
@@ -83,11 +89,15 @@ bool createRegistryDir(const std::filesystem::path& path);
 // change is visible but not confirmed on disk. Only sessions and codes may use NotDurable.
 enum class Durability { Durable, DurableEnd, NotDurable };
 
-// Under the registry lock, retry an owed flush, or record a save's flush result.
+// Flush an ending operation, check its mark without I/O, or record a save's result.
 // Take the owed generation before the write or flush; zero means nothing owed.
-bool syncRegistryDirectory(const std::filesystem::path& file);
+enum class NoChange { Flush, CheckOwed };
+bool syncRegistryDirectory(const std::filesystem::path& file, NoChange noChange = NoChange::Flush);
 bool syncRegistryDirectory(const std::filesystem::path& file, std::uint64_t owed, bool synced);
 std::uint64_t registryDirectorySyncOwed(const std::filesystem::path& file);
+void syncRegistryDirectoriesAtStartup(const std::string& dataDir);
+void retryOwedDirectoryFlushes(const std::atomic<bool>& stop);
+void forgetDirectorySyncsForTest();
 
 // Selftest hook: observe successful saves on this thread, while still locked.
 void setRegistrySaveForTest(std::function<void(const std::filesystem::path&, Durability)> hook);
@@ -234,6 +244,8 @@ std::string mintOperator(const std::string& dataDir, const std::string& name,
 // empty when it was the lock or nothing.
 std::string lastRegistryProblem();
 bool lastRegistrySyncFailed();
+inline constexpr const char* newTokenWarning =
+    "the new token is valid, but the disk did not confirm the change: replace it again later, or check the disk";
 void resetRegistrySyncFailure();
 
 // Re-mint an operator's token keeping its role + scope (recovery without the
@@ -336,7 +348,8 @@ std::string mintOidcSession(const std::string& dataDir, const OidcSession& oidc,
                             Operator* who = nullptr, Stored* how = nullptr);
 
 // End a session now (logout). False with NotFound, Busy or Failed; true with Ok.
-bool revokeSession(const std::string& dataDir, const std::string& tok, Stored* how = nullptr);
+// CheckOwed for an unverified cookie; Flush for an authenticated ending operation.
+bool revokeSession(const std::string& dataDir, const std::string& tok, NoChange noChange, Stored* how = nullptr);
 
 // End all sessions belonging to a name. Returns the count, or -1 on failure.
 int revokeSessionsOf(const std::string& dataDir, const std::string& name);

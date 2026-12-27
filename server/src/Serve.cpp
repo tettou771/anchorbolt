@@ -673,6 +673,7 @@ int cmdServe(const vector<string>& args) {
     }
     g_agents.dataDir = dataDir;
     token::recoverCredentialsAtStartup(dataDir.string());
+    token::syncRegistryDirectoriesAtStartup(dataDir.string());
     if (oauth::repairIdentifiers(dataDir.string()).status != Stored::Ok) {
         cerr << "anchorbolt-server serve: cannot save identifier repairs; not starting" << endl;
         return 1;
@@ -913,6 +914,7 @@ int cmdServe(const vector<string>& args) {
                     if (n) n->healthyTick(ev.id);
                 }
             }
+            token::retryOwedDirectoryFlushes(g_stop);
             if (firstPass) {
                 // /api/apps shows the restored state before this too, so the
                 // log is the only sign that the watcher has run (tests wait for it).

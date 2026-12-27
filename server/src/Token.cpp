@@ -114,15 +114,7 @@ Reg loadRegistryEx(const fs::path& path, Json& out) {
     out = Json::object();
     if (registryMissing(path)) return Reg::Missing;   // an error or broken link is not "missing"
     string data;
-    auto read = fileutil::readSecretFile(path, 64 * 1024 * 1024, data);
-#ifdef _WIN32
-    // Busy opens are retried inside; a replace can also make the file look
-    // absent for a moment, so a failed read is tried again a few times.
-    for (int i = 0; i < 5 && read == fileutil::ReadResult::Failed; ++i) {
-        this_thread::sleep_for(chrono::milliseconds(10));
-        read = fileutil::readSecretFile(path, 64 * 1024 * 1024, data);
-    }
-#endif
+    auto read = token::readRegistryFile(path, 64 * 1024 * 1024, data);
     if (read == fileutil::ReadResult::TooLarge) {
         if (auto count = registryLogThrottle().record(path.string()))
             logError("anchorbolt") << path.string() << " is too large" << LogThrottle::countNote(count);
@@ -155,6 +147,7 @@ bool saveRegistry(const string& dataDir, const fs::path& path, const Json& j,
     }
     if (sync) {
         bool synced = fileutil::syncPath(path.parent_path(), true);
+        g_registrySyncFailed = false;
         if (!token::syncRegistryDirectory(path, owed, synced) && durability == Durability::DurableEnd) return false;
     }
     if (g_registrySaveForTest) g_registrySaveForTest(path, durability);
@@ -341,7 +334,8 @@ Stored changeOperators(const string& dataDir, F change, bool create = false, boo
         // be creating the operator just now; look again once we hold the lock.
         Json ops;
         Reg r = loadOperators(dataDir, ops, true);
-        if (r == Reg::Missing) return Stored::NotFound;
+        if (r == Reg::Missing) return durability != Durability::DurableEnd ||
+            token::syncRegistryDirectory(operatorsPath(dataDir)) ? Stored::NotFound : Stored::Failed;
         if (r == Reg::Bad) return Stored::Failed;
     }
     RegistryLocks locks(dataDir, true, cancel, cancel);
@@ -349,7 +343,8 @@ Stored changeOperators(const string& dataDir, F change, bool create = false, boo
     Json ops;
     if (loadOperators(dataDir, ops, true) == Reg::Bad) return Stored::Failed;
     Json before = ops;
-    if (!change(ops)) return token::syncRegistryDirectory(operatorsPath(dataDir)) ? Stored::NotFound : Stored::Failed;
+    if (!change(ops)) return durability != Durability::DurableEnd ||
+        token::syncRegistryDirectory(operatorsPath(dataDir)) ? Stored::NotFound : Stored::Failed;
     bool ends = before == ops;
     for (auto& [name, entry] : before.items())
         if (!ops.contains(name) || ops[name] != entry) { ends = true; break; }
@@ -595,6 +590,21 @@ vector<string> parseScopeArg(const string& csv) {
 
 namespace token {
 
+fileutil::ReadResult readRegistryFile(const fs::path& path, size_t limit, string& data) {
+#ifdef _WIN32
+    const auto until = chrono::steady_clock::now() + chrono::milliseconds(200);
+#endif
+    auto read = fileutil::readSecretFile(path, limit, data);
+#ifdef _WIN32
+    while (read == fileutil::ReadResult::Failed && chrono::steady_clock::now() < until) {
+        this_thread::sleep_for(chrono::milliseconds(10));
+        if (chrono::steady_clock::now() >= until) break;
+        read = fileutil::readSecretFile(path, limit, data);
+    }
+#endif
+    return read;
+}
+
 uint64_t registryDirectorySyncOwed(const fs::path& file) {
     auto dir = fs::absolute(file.parent_path()).lexically_normal();
     lock_guard<mutex> lock(registrySyncGate);
@@ -602,32 +612,90 @@ uint64_t registryDirectorySyncOwed(const fs::path& file) {
     return it != registrySyncOwed.end() && it->second.owed ? it->second.generation : 0;
 }
 
-bool syncRegistryDirectory(const fs::path& file) {
+bool syncRegistryDirectory(const fs::path& file, NoChange noChange) {
     auto owed = registryDirectorySyncOwed(file);
-    if (!owed) return true;
+    if (noChange == NoChange::CheckOwed) {
+        if (!owed) return true;
+        registryProblem(file, ": the change was made but the disk did not confirm it, try again");
+        g_registrySyncFailed = true;
+        return false;
+    }
+    error_code ec;
+    if (!fs::exists(file.parent_path(), ec) && !ec) return true;
     bool synced = fileutil::syncPath(file.parent_path(), true);
     return syncRegistryDirectory(file, owed, synced);
 }
 
 bool syncRegistryDirectory(const fs::path& file, uint64_t owed, bool synced) {
+#ifdef _WIN32
+    (void)file; (void)owed; (void)synced;
+    return true;
+#else
     int error = errno;
     auto dir = fs::absolute(file.parent_path()).lexically_normal();
+    bool confirmed = synced || error == EINVAL || error == ENOTSUP || error == EOPNOTSUPP;
+    bool cleared = false;
     {
         lock_guard<mutex> lock(registrySyncGate);
-        if (synced || error == EINVAL || error == ENOTSUP || error == EOPNOTSUPP) {
+        if (confirmed) {
             auto it = registrySyncOwed.find(dir);
-            if (it != registrySyncOwed.end() && it->second.generation == owed) it->second.owed = false;
-            return true;
+            if (it != registrySyncOwed.end() && it->second.owed && it->second.generation == owed) {
+                it->second.owed = false;
+                cleared = true;
+            }
+        } else {
+            auto& state = registrySyncOwed[dir];
+            ++state.generation;
+            state.owed = true;
         }
-        auto& state = registrySyncOwed[dir];
-        ++state.generation;
-        state.owed = true;
     }
-    registryProblem(file, ": the change was made but the disk did not confirm it, try again");
+    if (cleared) logNotice("anchorbolt") << dir.string() << ": the disk confirmed the earlier change";
+    if (confirmed) return true;
+    const auto& source = file.filename().empty() ? dir : file;
+    registryProblem(source, ": the change was made but the disk did not confirm it, try again");
     g_registrySyncFailed = true;
-    if (auto count = registryLogThrottle().record("directory-sync:" + file.string()))
+    if (auto count = registryLogThrottle().record("directory-sync:" + source.string()))
         logError("anchorbolt") << g_registryProblem << LogThrottle::countNote(count);
     return false;
+#endif
+}
+
+void syncRegistryDirectoriesAtStartup(const string& dataDir) {
+#ifdef _WIN32
+    (void)dataDir;
+#else
+    for (const auto* name : {"config", "state"}) {
+        fs::path dir = fs::path(dataDir) / name;
+        error_code ec;
+        if (!fs::exists(dir, ec) && !ec) continue;
+        auto owed = registryDirectorySyncOwed(dir / "");
+        bool synced = fileutil::syncPath(dir, true);
+        syncRegistryDirectory(dir / "", owed, synced);
+    }
+#endif
+}
+
+void retryOwedDirectoryFlushes(const atomic<bool>& stop) {
+#ifdef _WIN32
+    (void)stop;
+#else
+    vector<pair<fs::path, uint64_t>> pending;
+    {
+        lock_guard<mutex> lock(registrySyncGate);
+        for (const auto& [dir, state] : registrySyncOwed)
+            if (state.owed) pending.emplace_back(dir, state.generation);
+    }
+    for (const auto& [dir, generation] : pending) {
+        if (stop) break;
+        bool synced = fileutil::syncPath(dir, true);
+        syncRegistryDirectory(dir / "", generation, synced);
+    }
+#endif
+}
+
+void forgetDirectorySyncsForTest() {
+    lock_guard<mutex> lock(registrySyncGate);
+    registrySyncOwed.clear();
 }
 
 void setRegistrySaveForTest(function<void(const fs::path&, Durability)> hook) {
@@ -1637,7 +1705,7 @@ string mintOidcSession(const string& dataDir, const OidcSession& oidc, Operator*
     });
 }
 
-bool revokeSession(const string& dataDir, const string& tok, Stored* how) {
+bool revokeSession(const string& dataDir, const string& tok, NoChange noChange, Stored* how) {
     resetChange();
     if (how) *how = Stored::NotFound;
     if (tok.empty()) return false;
@@ -1648,7 +1716,7 @@ bool revokeSession(const string& dataDir, const string& tok, Stored* how) {
     Json sessions;
     if (loadForChange(sessionsPath(dataDir), sessions) == Reg::Bad) return false;
     if (!sessions.erase(sha::sha256Hex(tok))) {
-        if (!syncRegistryDirectory(sessionsPath(dataDir))) return false;
+        if (!syncRegistryDirectory(sessionsPath(dataDir), noChange)) return false;
         if (how) *how = Stored::NotFound;
         return false;
     }
@@ -1834,7 +1902,7 @@ int revokeLoginCodesOf(const string& dataDir, const string& name) {
     if (loadForChange(codesPath(dataDir), codes) == Reg::Bad) return -1;
     bool changed = pruneCodes(codes, (int64_t)time(nullptr));
     int count = revokeLoginCodesLocked(codes, name);
-    if (!(changed || count ? saveForChange(dataDir, codesPath(dataDir), codes, count ? Durability::DurableEnd : Durability::Durable)
+    if (!(changed || count ? saveForChange(dataDir, codesPath(dataDir), codes, Durability::DurableEnd)
                           : syncRegistryDirectory(codesPath(dataDir)))) return -1;
     return count;
 }
@@ -1921,6 +1989,7 @@ int cmdToken(const vector<string>& args) {
         }
         Stored how = Stored::Ok;
         string tok = token::renewOperator(dataDir, rest[1], &how);
+        if (!tok.empty() && token::lastRegistrySyncFailed()) cerr << "warning: " << token::newTokenWarning << endl;
         if (how == Stored::Busy || how == Stored::Failed) return operatorsNotSaved(dataDir, how);
         if (tok.empty()) {
             cerr << "no operator named '" << rest[1] << "'. Create one with:\n"
@@ -2018,6 +2087,7 @@ int cmdToken(const vector<string>& args) {
             bool replacing = false;
             for (auto& a : before) if (a.value("id", "") == id) replacing = true;
             string tok = token::mintAgent(dataDir, id);
+            if (!tok.empty() && token::lastRegistrySyncFailed()) cerr << "warning: " << token::newTokenWarning << endl;
             if (tok.empty()) {
                 cerr << "anchorbolt-server token: cannot lock or write app roster" << endl;
                 return 1;
@@ -2108,6 +2178,7 @@ int cmdToken(const vector<string>& args) {
             size_t clients = oauth::grantsOf(dataDir, id);
             Stored how = Stored::Ok;
             string tok = token::mintOperator(dataDir, id, role, scope, &how);
+            if (!tok.empty() && token::lastRegistrySyncFailed()) cerr << "warning: " << token::newTokenWarning << endl;
             if (tok.empty()) return operatorsNotSaved(dataDir, how);
             cout << (replacing ? "replaced operator '" : "new operator '")
                  << id << "' (" << role;
