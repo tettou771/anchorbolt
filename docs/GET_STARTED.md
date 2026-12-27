@@ -430,7 +430,7 @@ Monitoring alone needs only the HTTP route.
 >
 > **Reboot machine** restarts the whole venue machine (Linux: `systemctl reboot`;
 > Windows: `shutdown /r /t 0`; macOS: not supported). It is carried out when asked,
-> unless the app was started with `--deny-reboot`. The app is stopped first, then the
+> unless the app was started with `--deny-reboot` or `--monitor-only` (below). The app is stopped first, then the
 > machine reboots; if the reboot command fails, the failure is shown and the app
 > starts again. **Whether the app runs again after the reboot depends on how you set
 > the machine up to start it.** `anchorbolt autostart on` is one way: it needs a

@@ -344,8 +344,12 @@ start_venue "$T/reboot-fail"
 old=$(app_pid)
 r=$(cmd '{"action":"reboot"}')
 echo "  reboot -> $(jq -r '.error' <<<"$r")"
-expected="reboot failed: not permitted: the system lets this user reboot only from an active local session (a desktop login on the machine itself): 'systemctl reboot' said: Access denied (smoke test); restarting the app"
-check "failure text reported back" jq -e --arg text "$expected" '.ok == false and .error == $text' <<<"$r"
+if [ "$(ab_os)" = linux ]; then
+    reboot_failure_expected="reboot failed: not permitted: the system lets this user reboot only from an active local session (a desktop login on the machine itself): 'systemctl reboot' said: Access denied (smoke test); restarting the app"
+else
+    reboot_failure_expected="reboot failed: '$T/reboot-fail' failed: Access denied (smoke test); restarting the app"
+fi
+check "failure text reported back" jq -e --arg text "$reboot_failure_expected" '.ok == false and .error == $text' <<<"$r"
 if new=$(wait_app "$old"); then result PASS "app restarted after the failed reboot ($old -> $new)"
 else result FAIL "app not restarted after the failed reboot"; fi
 stop_venue
@@ -1144,16 +1148,25 @@ check "6f. inert reboot command accepted" jq -e '.ok == true' <<<"$r"
 r=$(cmd '{"action":"reboot"}')
 check "6f. another reboot reports in progress" jq -e '.ok == false and .error == "a reboot is already in progress"' <<<"$r"
 r=$(cmd '{"action":"update"}')
-check "6f. update accepted during reboot wait" jq -e '.ok == true' <<<"$r"
+check "6f. update refused during reboot wait" jq -e '.ok == false and .error == "a reboot is in progress; try again after it"' <<<"$r"
+r=$(cmd '{"action":"rollback"}')
+check "6f. rollback refused during reboot wait" jq -e '.ok == false and .error == "a reboot is in progress; try again after it"' <<<"$r"
 check "6f. app comes back after reboot wait" wait_app "$old"
+old=$(app_pid)
+r=$(cmd '{"action":"update"}')
+check "6f. update accepted after reboot wait" jq -e '.ok == true' <<<"$r"
+check "6f. update finishes and app restarts" wait_app "$old"
+old=$(app_pid)
 r=$(cmd '{"action":"rollback"}')
 check "6f. rollback accepted after reboot wait" jq -e '.ok == true' <<<"$r"
+check "6f. app restarts after rollback" wait_app "$old"
 stop_venue
 
 printf '%s\n' '{"noScreenshots":true,"update":["sleep 30"]}' > "$ENTRY_CONFIG"
 : > "$T/start.log"
 rm -f "$MARK"
 start_venue "$T/reboot-ok"
+old=$(app_pid)
 r=$(cmd '{"action":"update"}')
 check "6f. sleeping update accepted" jq -e '.ok == true' <<<"$r"
 update_sleeping() { venue_log | grep -Fq '[update] $ sleep 30'; }
@@ -1163,9 +1176,12 @@ check "6f. second update still reports running" jq -e '.ok == false and .error =
 r=$(cmd '{"action":"rollback"}')
 check "6f. rollback still reports running update" jq -e '.ok == false and .error == "an update is running; wait for it to finish"' <<<"$r"
 r=$(cmd '{"action":"reboot"}')
-check "6f. reboot accepted during update" jq -e '.ok == true' <<<"$r"
-check "6f. reboot during update runs marker" [ -e "$MARK" ]
-check "6f. reboot during update event once" [ "$(venue_log | grep -Fc 'a reboot was asked for while an update is running')" = 1 ]
+check "6f. reboot refused during update" jq -e '.ok == false and .error == "an update is running; wait for it to finish"' <<<"$r"
+check "6f. reboot during update leaves no marker" [ ! -e "$MARK" ]
+check "6f. sleeping update finishes and app restarts" wait_app "$old"
+r=$(cmd '{"action":"reboot"}')
+check "6f. reboot accepted after update" jq -e '.ok == true' <<<"$r"
+check "6f. reboot after update runs marker" [ -e "$MARK" ]
 ab_wait_or_fail "$START_PID" 30; wait "$START_PID" 2>/dev/null; START_PID=
 rm -f "$MARK" "$ENTRY_CONFIG"
 
@@ -1217,7 +1233,7 @@ fi
 start_venue "$T/reboot-fail"
 old=$(app_pid)
 r=$(cmd '{"action":"reboot"}')
-check "7b. Access denied explains local login" jq -e '.ok == false and (.error | contains("not permitted: the system lets this user reboot only from an active local session (a desktop login on the machine itself):"))' <<<"$r"
+check "7b. Access denied uses the platform's failure text" jq -e --arg text "$reboot_failure_expected" '.ok == false and .error == $text' <<<"$r"
 check "7b. app returns after permission failure" wait_app "$old"
 stop_venue
 stop_serve

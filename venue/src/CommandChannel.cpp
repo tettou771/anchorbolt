@@ -24,9 +24,10 @@ string rebootCommand() {
 #endif
 }
 
-// Platform support and an in-progress reboot are checked before stopping the app.
+// Platform support and an in-progress update/reboot are checked before stopping the app.
 string rebootRefusal() {
     if (rebootCommand().empty()) return "reboot is not supported on this platform (macOS)";
+    if (g_updateRunning) return "an update is running; wait for it to finish";
     if (g_rebootPending) return "a reboot is already in progress";
     return "";
 }
@@ -51,12 +52,14 @@ string runReboot() {
     if (status == 124 || status == 137)
         return "the reboot command did not finish within " + to_string(limit) + " s";
     out = sysutil::trimWs(out);
+#if defined(__linux__)
     string lower = out;
     for (char& c : lower) c = (char)tolower((unsigned char)c);
     for (const char* denied : {"authentication required", "access denied", "permission denied", "not authorized"})
         if (lower.find(denied) != string::npos)
             return "not permitted: the system lets this user reboot only from an active local session "
                    "(a desktop login on the machine itself): 'systemctl reboot' said: " + out;
+#endif
     return "'" + cmd + "' failed" + (out.empty() ? string() : ": " + out);
 }
 
@@ -329,6 +332,9 @@ struct CommandChannel::Core {
 
     // app = the runner for commands that ask the app; the other one runs
     // restart / reboot / update / rollback, which never wait on it.
+    // That single runner checks and sets the update/reboot flags: startUpdateJob
+    // sets g_updateRunning before launching its worker. There is no second
+    // request thread between either check and setting its flag.
     void runnerLoop(bool app) {
         auto& q = app ? appJobs : quickJobs;
         unique_lock<mutex> lock(mu);
@@ -455,14 +461,16 @@ struct CommandChannel::Core {
                     g_rebootCmdId = id;
                     g_rebootBy = by.empty() ? "an operator" : by;
                 }
-                if (g_updateRunning) eventLog("a reboot was asked for while an update is running");
                 g_rebootPending = true;
                 g_rebootRequested = true;
                 // Answered by the supervision loop once the reboot command ran.
                 return Json();
             }
         } else if (action == "update") {
-            if (g_updateRunning) {
+            if (g_rebootPending) {
+                reply["ok"] = false;
+                reply["error"] = "a reboot is in progress; try again after it";
+            } else if (g_updateRunning) {
                 reply["ok"] = false;
                 reply["error"] = "an update is already running";
             } else {
@@ -474,7 +482,10 @@ struct CommandChannel::Core {
         } else if (action == "rollback") {
             fs::path prev = opt.runPath + ".prev";
             error_code ec;
-            if (g_updateRunning) {
+            if (g_rebootPending) {
+                reply["ok"] = false;
+                reply["error"] = "a reboot is in progress; try again after it";
+            } else if (g_updateRunning) {
                 reply["ok"] = false;
                 reply["error"] = "an update is running; wait for it to finish";
             } else {

@@ -982,16 +982,17 @@ fleet MCP tool `reboot_machine` (operators, through the approval queue) send
 - it was started with `--deny-reboot` (config `denyReboot`) or `--monitor-only`;
 - the platform has no reboot command it can run (macOS: rebooting needs
   administrator rights);
-- a reboot is already being carried out.
+- an update or another reboot is running (an update replaces the app's binary, so the
+  two run one after the other; an update asked for during a reboot is refused too).
 
 Otherwise it stops the app the usual way, flushes the record spool to disk,
 records the event `reboot requested by <operator>` (as a `stop` event, so the
 offline that follows is the quiet kind) and gives the server up to 3 s to
 confirm it, then runs the reboot command — `systemctl reboot` on Linux,
-`shutdown /r /t 0` on Windows. An update that is running at that moment is cut off.
+`shutdown /r /t 0` on Windows.
 If the command fails, the reply carries its output (`not permitted: ...` when Linux
 refused it), an `alert` event records it, and the app is started again. The same
-happens when the command has not finished after 20 s (Linux), or succeeds but the
+happens when the command has not finished after 20 s (Linux, with the `timeout` tool), or succeeds but the
 system has not stopped the supervisor 120 s later. The heartbeat's
 `venue.caps.reboot` says whether the platform has a reboot command and the operator
 of the machine has not refused it; the dashboard shows the button only
