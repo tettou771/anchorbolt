@@ -136,9 +136,8 @@ Json fleetToolsList() {
         "the call waits ~20s for a decision, then returns a pending ticket to poll with get_approval.",
         Json{{"app", appArg["app"]}}, Json::array({"app"})));
     tools.push_back(tool("reboot_machine",
-        "Reboot the venue machine the app runs on (operator role). The venue refuses unless autostart "
-        "is set up for the app and would start it with the same --deny-* and --no-screenshots settings; it "
-        "always refuses when started with --deny-reboot or --monitor-only. Mutating: "
+        "Reboot the venue machine the app runs on (operator role). Whether the app runs again afterwards "
+        "depends on how that machine starts it. A venue started with --deny-reboot or --monitor-only refuses it. Mutating: "
         "queues for human approval - the call waits ~20s for a decision, then returns a pending ticket "
         "to poll with get_approval.",
         Json{{"app", appArg["app"]}}, Json::array({"app"})));

@@ -674,9 +674,9 @@ int cmdStart(const vector<string>& args) {
     }
 
     beginRefusalRecord(opt, push.get());
-    warnAutostartOptions(opt);
+    reportAutostartOptions(opt);
     if (push) channel.emplace(opt, runId);
-    const bool canReboot = !opt.denyReboot && !rebootCommand().empty() && autostartSupported();
+    const bool canReboot = !rebootCommand().empty();
     // Remote desktop report: scanned only when there is a server to tell,
     // and not with --no-disk (the tools write logs of their own, e.g.
     // RustDesk on every --get-id).

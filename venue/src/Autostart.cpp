@@ -115,16 +115,6 @@ fs::path selfPath() {
     return ec ? fs::path() : p;
 }
 
-fs::path runningProgram() {
-    string self = selfPath().string();
-    const string deleted = " (deleted)";
-    if (self.size() >= deleted.size() && self.compare(self.size() - deleted.size(), deleted.size(), deleted) == 0)
-        self.resize(self.size() - deleted.size());
-    error_code ec;
-    auto canonical = fs::canonical(self, ec);
-    return ec ? fs::path(self) : canonical;
-}
-
 // systemd: double-quoted word; '%' starts a specifier and '$' a variable.
 string unitQuote(const string& s) {
     string out = "\"";
@@ -591,9 +581,7 @@ AutostartEntry readAutostartEntry(const fs::path& file, bool unit) {
     }
     bool ok = true;
     auto words = execWords(exec, unit, ok);
-    if (!words.empty()) entry.program = words[0];
-    if (execCount != 1 || !ok || words.size() != 4 || (fs::path(words[0]).filename() != "anchorbolt" &&
-                                            fs::path(words[0]).filename() != runningProgram().filename()) ||
+    if (execCount != 1 || !ok || words.size() != 4 || words[0].empty() ||
         words[1] != "start" || words[2] != "-p" || words[3] != entry.app ||
         (unit && string("-@:+!").find(words[0][0]) != string::npos))
         entry.changed = "the command line differs";
@@ -622,19 +610,6 @@ AutostartEntry readAutostartEntry(const fs::path& file, bool unit) {
     (void)unit;
 #endif
     return entry;
-}
-
-string autostartProgramChange(const AutostartEntry& entry) {
-#ifdef __linux__
-    error_code ec;
-    auto running = runningProgram();
-    auto program = fs::canonical(entry.program, ec);
-    if (ec || program != running)
-        return "it runs another program: " + startimpl::refusalText(entry.program.string());
-#else
-    (void)entry;
-#endif
-    return "";
 }
 
 vector<AutostartEntry> autostartEntries() {

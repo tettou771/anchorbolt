@@ -782,12 +782,11 @@ document.getElementById('dRollback').addEventListener('click', async () => {
   setTimeout(() => { btn.disabled = false; }, 3000);
 });
 
-// Reboot: confirmed in the page (the venue checks autostart and refuses if
-// the app would not come back).
+// Reboot is confirmed in the page; starting the app afterwards depends on the machine setup.
 document.getElementById('dReboot').addEventListener('click', () => {
   if (!detailId) return;
   document.getElementById('dRebootText').textContent = 'Reboot the machine running "' + detailId +
-    '"? The app stops, the machine restarts, and the app comes back through autostart. ' +
+    '"? The app stops and the machine restarts. Whether the app runs again afterwards depends on how that machine is set up to start it. ' +
     'Every other app on that machine goes down too.';
   document.getElementById('dRebootAsk').hidden = false;
 });

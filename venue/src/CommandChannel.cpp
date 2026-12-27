@@ -24,37 +24,17 @@ string rebootCommand() {
 #endif
 }
 
-// Why a remote reboot is refused here ("" = it may go ahead). The app has to
-// come back on its own after the reboot, so autostart must be set up for it.
-string rebootRefusal(const StartOptions& opt, string& reason) {
+// Platform support and an in-progress reboot are checked before stopping the app.
+string rebootRefusal() {
     if (rebootCommand().empty()) return "reboot is not supported on this platform (macOS)";
-    if (!autostartSupported())
-        return "refused: autostart is not available on this platform, so nothing would start"
-               " the app again after the reboot";
-    string missing = autostartRebootRefusal(cachedAutostartMissingOptions(opt, true), &reason);
-    if (!missing.empty()) return "blocked by supervisor: " + missing;
-    string other = cachedOtherStartRebootRefusal(opt);
-    if (!other.empty()) { reason = other; return "blocked by supervisor: " + other; }
-    if (!autostartCoversApp(opt.runPath))
-        return "refused: autostart is not set up for this app, so it would not come back after"
-               " the reboot (on the venue machine: anchorbolt autostart on -p " + opt.runPath + ")";
-    if (g_updateRunning) return "an update is running; wait for it to finish";
     if (g_rebootPending) return "a reboot is already in progress";
     return "";
 }
 
 // Run the reboot command. "" when it was accepted, else what it said.
-string runReboot(const StartOptions& opt) {
+string runReboot() {
     string cmd = rebootCommand();
     string out;
-    string failed = setRefusalRebooting(true);
-    if (!failed.empty()) return failed;
-    string missing = autostartRebootRefusal(cachedAutostartMissingOptions(opt, true));
-    string other = cachedOtherStartRebootRefusal(opt);
-    if (!missing.empty() || !other.empty()) {
-        setRefusalRebooting(false);
-        return "blocked by supervisor: " + (missing.empty() ? other : missing);
-    }
     int limit = 20;
     if (const char* value = getenv("ANCHORBOLT_TEST_REBOOT_LIMIT_SEC")) {
         char* end = nullptr;
@@ -67,12 +47,9 @@ string runReboot(const StartOptions& opt) {
               "sh -c " + sysutil::quoteArg(cmd) + " < /dev/null 2>&1";
 #endif
     int status = sysutil::runCaptureStatus(command, out);
-    if (!status) { acceptRefusalReboot(); return ""; }
-    if (status == 124 || status == 137) {
-        acceptRefusalReboot();
+    if (!status) return "";
+    if (status == 124 || status == 137)
         return "the reboot command did not finish within " + to_string(limit) + " s";
-    }
-    setRefusalRebooting(false);
     out = sysutil::trimWs(out);
     string lower = out;
     for (char& c : lower) c = (char)tolower((unsigned char)c);
@@ -436,15 +413,9 @@ struct CommandChannel::Core {
         Json reply = {{"id", id}};
 
         string refusal = commandRefusal(opt, action);
-        string rebootWhy, rebootReason;
-        if (refusal.empty() && action == "reboot") {
-            rebootWhy = rebootRefusal(opt, rebootReason);
-            if (rebootWhy.rfind("blocked by supervisor: ", 0) == 0) refusal = rebootWhy;
-        }
         if (!refusal.empty()) {
             const string group = action == "rollback" ? "update" : action;
-            const string reason = rebootWhy.empty() ? (opt.monitorOnly ? "--monitor-only" : "--deny-" + group)
-                : rebootReason;
+            const string reason = opt.monitorOnly ? "--monitor-only" : "--deny-" + group;
             logRefusal(group, reason);
             if (!wantsReply) return Json();
             reply["ok"] = false;
@@ -452,15 +423,7 @@ struct CommandChannel::Core {
             return reply;
         }
 
-        string accepted = acceptedRebootRefusal();
-        if ((action == "update" || action == "rollback") && !accepted.empty()) {
-            reply["ok"] = false;
-            reply["error"] = accepted;
-            logRefusal("update", accepted);
-        } else if ((action == "update" || action == "rollback") && g_rebootPending) {
-            reply["ok"] = false;
-            reply["error"] = "a reboot is in progress; try again after it";
-        } else if (action == "restart") {
+        if (action == "restart") {
             // At most one remote restart per kRemoteRestartInterval: a double
             // click or a repeated request restarts the app once. The
             // supervisor's own restarts (exit, hang) are not counted.
@@ -478,7 +441,7 @@ struct CommandChannel::Core {
                 reply["result"] = {{"message", "restart initiated"}};
             }
         } else if (action == "reboot") {
-            string why = rebootWhy;
+            string why = rebootRefusal();
             if (!why.empty()) {
                 reply["ok"] = false;
                 reply["error"] = why;
@@ -492,19 +455,7 @@ struct CommandChannel::Core {
                     g_rebootCmdId = id;
                     g_rebootBy = by.empty() ? "an operator" : by;
                 }
-                string failed = setRefusalRebooting(true);
-                if (!failed.empty()) {
-                    reply["ok"] = false; reply["error"] = failed;
-                    logRefusal("reboot", failed);
-                    return reply;
-                }
-                // Again now that other starts can see it, before the app is stopped.
-                if (string why = rebootRefusal(opt, rebootReason); !why.empty()) {
-                    setRefusalRebooting(false);
-                    reply["ok"] = false; reply["error"] = why;
-                    logRefusal("reboot", rebootReason.empty() ? why : rebootReason);
-                    return reply;
-                }
+                if (g_updateRunning) eventLog("a reboot was asked for while an update is running");
                 g_rebootPending = true;
                 g_rebootRequested = true;
                 // Answered by the supervision loop once the reboot command ran.
@@ -515,13 +466,7 @@ struct CommandChannel::Core {
                 reply["ok"] = false;
                 reply["error"] = "an update is already running";
             } else {
-                string why = startUpdateJob(opt);
-                if (!why.empty()) {
-                    reply["ok"] = false;
-                    reply["error"] = why;
-                    logRefusal("update", why);
-                    return reply;
-                }
+                startUpdateJob(opt);
                 reply["ok"] = true;
                 reply["result"] = {{"message",
                     "update started - progress streams into the log; the app restarts only if the build succeeds"}};
@@ -533,13 +478,6 @@ struct CommandChannel::Core {
                 reply["ok"] = false;
                 reply["error"] = "an update is running; wait for it to finish";
             } else {
-                string why = beginRefusalUpdate(opt);
-                if (!why.empty()) {
-                    reply["ok"] = false; reply["error"] = why;
-                    logRefusal("update", why);
-                    return reply;
-                }
-                struct Finish { ~Finish() { endRefusalUpdate(); } } finish;
                 if (!fs::exists(prev, ec)) {
                     reply["ok"] = false;
                     reply["error"] = "no previous binary kept (no update has run here)";
@@ -1270,8 +1208,6 @@ void CommandChannel::reply(const string& id, bool ok, const string& text) {
     else r["error"] = text;
     core_->addResult(std::move(r));
 }
-
-void CommandChannel::refusal(const string& group, const string& reason) { core_->logRefusal(group, reason); }
 
 void CommandChannel::stop() { core_->stop(); }
 

@@ -1011,7 +1011,7 @@ struct PushSender::Core {
     static constexpr int kSlowRetrySec = 60;
 
     VenueStore& store;
-    const StartOptions options;  // refusal settings and shared autostart cache
+    const StartOptions options;  // refusal settings
     const bool noScreenshots;      // --no-screenshots (a heartbeat without caps says so)
 
     // --- guarded by mu (loop <-> sender) ---

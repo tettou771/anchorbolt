@@ -428,12 +428,15 @@ Monitoring alone needs only the HTTP route.
 > app keeps running, switching over only on success. An app that must never be
 > updated remotely opts out with `--deny-update`.
 >
-> **Reboot machine** restarts the whole venue machine (Linux: `systemctl
-> reboot`; Windows and macOS: not yet). The venue does it only when autostart
-> is set up for the app (`anchorbolt autostart on`), so the app comes back by
-> itself; otherwise it refuses and says so. The app is stopped first, then the
-> machine reboots; if the reboot command fails (no permission), the failure is
-> shown and the app starts again. Opt out per app with `--deny-reboot`.
+> **Reboot machine** restarts the whole venue machine (Linux: `systemctl reboot`;
+> Windows: `shutdown /r /t 0`; macOS: not supported). It is carried out when asked,
+> unless the app was started with `--deny-reboot`. The app is stopped first, then the
+> machine reboots; if the reboot command fails, the failure is shown and the app
+> starts again. **Whether the app runs again after the reboot depends on how you set
+> the machine up to start it.** `anchorbolt autostart on` is one way: it needs a
+> desktop login of that user, and automatic login if nobody is there (step 11). The
+> system must also allow the user that runs `start` to reboot: a desktop login at the
+> machine may, an SSH login or a service usually may not.
 >
 > A venue takes at most one remote **Restart** per 60 seconds, so a double
 > click restarts the app once. Its own restarts (crash, hang) are not limited.
@@ -457,14 +460,21 @@ Monitoring alone needs only the HTTP route.
 > | `--deny-reboot` | `"denyReboot": true` | Reboot machine |
 > | `--monitor-only` | `"monitorOnly": true` | all four |
 >
-> A venue started by autostart takes these settings, and `--no-screenshots`, only
-> from `anchorbolt.json` in the folder given to `autostart on -p` (for a binary: the
-> folder it is in), so write them there. While autostart is on and a setting in
-> effect is missing there, `start` logs a warning and refuses a remote reboot; so it
-> does for another app running on the same machine. Only entries written by
-> `anchorbolt autostart on` are understood; a system unit or cron job of your own is
-> not seen. A `start` that refuses less than the one before says so once, in its log
-> and in the dashboard's event list.
+> Settings that differ from machine to machine go on the command line, settings that
+> belong to the app into `anchorbolt.json`. An option on the command line
+> (`--no-screenshots` too) is in effect only for the `start` that was given it: after
+> the next reboot, remote or by the power switch, the app runs with whatever starts it
+> then. To keep it across reboots, write the key in `anchorbolt.json`. A key there is
+> up to everyone who can change that file; in the app's repository that is everyone
+> who can push to it, because a remote Update brings their version. If you do not want
+> remote reboots, set `--deny-reboot` / `denyReboot`.
+>
+> An `anchorbolt autostart` entry carries
+> only the file (in the folder given to `autostart on -p`; for a binary, the folder it
+> is in): `start` tells you each time it starts when a setting in effect is not in there, with the key to
+> write. A `start` that refuses less than the one before says so, in its log and
+> in the dashboard's event list. Both are information; nothing is refused because of
+> them.
 >
 > Health, logs, graphs, thumbnails and the live picture keep working (images are
 > `--no-screenshots`, step 2). The dashboard shows no button for what the venue

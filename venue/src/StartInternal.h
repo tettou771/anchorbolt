@@ -88,7 +88,6 @@ using namespace tc;
 
 struct StartOptions {
     map<string, OptionSource> refusalSources;
-    shared_ptr<AutostartRefusalCache> refusalCache = make_shared<AutostartRefusalCache>();
     string runPath;              // app binary (positional, required)
     vector<string> appArgs;      // passed to the app verbatim (after --)
     string cwd;                  // working dir (default: the binary's directory)
@@ -323,7 +322,7 @@ constexpr int kRebootWaitSec = 120;     // reboot accepted but we are still runn
 // StartUpdate.cpp
 string gitHash(const string& projectDir);
 string deriveProjectDir(const fs::path& runPath, const string& cwd);
-string startUpdateJob(const StartOptions& opt);
+void startUpdateJob(const StartOptions& opt);
 
 // StartConfig.cpp
 bool parseArgs(const vector<string>& args, StartOptions& opt);

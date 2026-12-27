@@ -495,7 +495,7 @@ as is `--spool-max-mb 0`. What `start` still writes:
 | File | When |
 |---|---|
 | `<state dir>/<binary>-<hash>/supervisor.lock` (the pid, a few bytes) | once per start |
-| `<state dir>/<binary>-<hash>/refusals.json` (a few hundred bytes) | once per start, and around a remote update or reboot |
+| `<state dir>/<binary>-<hash>/refusals.json` (a few hundred bytes) | once per start |
 | `<temp dir>/anchorbolt-port-<port>.lock` (empty) | once per start, per MCP port tried |
 | `<state dir>/<binary>-<hash>/anchorbolt.token.json` (~300 bytes) | only when the paired identity changes; on an image that forgets everything at power-off, a start with `--token` / `tokenFile` writes it at each boot |
 | `<binary>.prev`, the build in the project dir (`git pull`, `trusscli build`); a rollback copies `<binary>.prev` back (Windows: `<binary>.old`) | only when an operator runs a remote update or rollback (unchanged by this mode; `--deny-update` turns them off) |
@@ -841,16 +841,28 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   | the remote desktop report (tools found and their IDs) | that it is sent (`serve --remote-desktop-links`) | `--no-disk` (no scan) |
   | the log from an earlier position | the position, within the log files kept | none |
 
-  An autostart entry runs `start -p <path>` and nothing else, so after a reboot the
-  settings are those of `anchorbolt.json` in the entry's working directory. When an
-  entry for the app exists and that file lacks a refusal that is in effect (or
-  `noScreenshots`), `start` logs a warning with the key and the file. It then also
-  refuses a remote `reboot`, with the same key and file in the answer, until the
-  key is there; a file `start` could not load
-  counts as lacking them, and the texts say what is wrong with it. While `start`
-  runs with a fleet server the file is read again every 10 s or so, and right
-  before a reboot. A remote restart, update and rollback start the app again under
-  the same `start`, whose options stay in effect.
+  These options are set by whoever sets the machine up, on the command line (what
+  differs from machine to machine) or in `anchorbolt.json` (what belongs to the app);
+  both count, and one of them is enough. A remote restart, update and rollback start
+  the app again under the same `start`, whose options stay in effect.
+
+  - An option on the command line (`--deny-*`, `--monitor-only`, `--no-screenshots`)
+    is in effect only for the `start` that was given it: after the next reboot, remote
+    or by the power switch, the app runs with whatever starts it then. To keep it
+    across reboots, write its key in `anchorbolt.json`.
+  - A key in `anchorbolt.json` holds only as far as the people who can change that
+    file leave it there. When the file is in the app's repository, that is everyone
+    who can push to it: a remote `update` brings their version.
+  - A venue that should not be rebooted remotely sets `--deny-reboot` (`denyReboot`).
+
+  An autostart entry runs `start -p <path>` and nothing else, so it carries the
+  settings of `anchorbolt.json` in its working directory, not those of a command
+  line. When an entry for the app exists and that file lacks a refusal in effect (or
+  `noScreenshots`), every `start` says so when it starts: which settings, and the key and
+  file that keep them. The same for an entry changed by hand, and for one whose file
+  `start` could not load. These lines are information: no command is refused because
+  of them. Only entries in the form `anchorbolt autostart on` writes are read; other
+  ways to start at boot (a system unit, cron, Task Scheduler) are not looked at.
 
   *The record.* Each `start` writes the refusals in effect to
   `<state dir>/<binary>-<hash>/refusals.json` (owner-only, also with `--no-disk`;
@@ -859,10 +871,9 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   | field | content |
   |---|---|
   | `format` | `1` |
-  | `app`, `pid`, `written` | the app's path, the pid of that `start`, Unix seconds |
+  | `app`, `written` | the app's path, Unix seconds |
   | `settings` | per setting that is on (`denyCall`, `denyRestart`, `denyUpdate`, `denyReboot`, `monitorOnly`, `noScreenshots`): `{commandLine, config}`, what set it |
   | `config` | the config file it read (empty = none) |
-  | `updating`, `rebooting` | `true` while an update runs, or a reboot is pending or was accepted |
 
   A `start` that refuses less than the record of the last one says so once, in its
   log and as a `note` event on the dashboard: what is not refused any more, what
@@ -870,26 +881,8 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   record. Without a record (the first start, or an image that forgets its disk)
   there is nothing to compare; one that cannot be read is replaced, with a log line.
   A `start` that ends before it would launch the app (no app, no pairing, no free
-  port) writes no record.
+  port) writes no record. Nothing else is decided by it.
 
-  *Several apps on one machine.* A reboot asked for one app starts them all again.
-  So `start` also looks at the other apps whose `start` is running for the same
-  user (the pid in their `supervisor.lock`, which that process holds open), and
-  refuses the reboot when one of them has a refusal in effect that its own
-  autostart entry would not give, or has no current record. The answer names that
-  app, the key and the file. While any running
-  `start` has a refusal in effect, an update or rollback of one app and a reboot asked
-  for another exclude each other, and after a reboot command that was accepted but
-  did not stop `start` within 120 s no app takes an update or rollback until that
-  `start` is started again.
-  Apps of other users, or with another state directory, are not seen.
-
-  *Entries.* Only entries as `anchorbolt autostart on` writes them are understood:
-  other ways to start at boot (a system unit, cron) are not seen. While a refusal is
-  in effect, an entry changed by hand (another command line, program or folder, more
-  commands, a drop-in file) logs a warning and refuses a remote reboot; `autostart on` writes it anew.
-  An entry that is only disabled, its file still there, counts as an entry:
-  `autostart off` removes it.
   The heartbeat says what is refused, so the dashboard leaves those controls
   out (the Screenshot button then downloads the newest stored thumbnail), the
   fleet MCP tools `app_call`, `restart_app` and `reboot_machine` answer
@@ -987,27 +980,35 @@ fleet MCP tool `reboot_machine` (operators, through the approval queue) send
 `reboot` to the venue. The venue refuses, with the reason in the reply, when:
 
 - it was started with `--deny-reboot` (config `denyReboot`) or `--monitor-only`;
-- the autostart entry would start the app without one of the refusals in effect,
-  `--no-screenshots` included
-  ([Which commands a venue refuses](#the-command-channel-http));
-- the platform has no reboot it can run (macOS: rebooting needs administrator
-  rights);
-- autostart is not available on the platform (Windows for now), or no
-  autostart entry of this user starts this app — after the reboot nothing
-  would bring the app back (`anchorbolt autostart on -p <app>`);
-- an update or another reboot is running.
+- the platform has no reboot command it can run (macOS: rebooting needs
+  administrator rights);
+- a reboot is already being carried out.
 
 Otherwise it stops the app the usual way, flushes the record spool to disk,
 records the event `reboot requested by <operator>` (as a `stop` event, so the
 offline that follows is the quiet kind) and gives the server up to 3 s to
 confirm it, then runs the reboot command — `systemctl reboot` on Linux,
-`shutdown /r /t 0` on Windows. If the command fails (typically no permission
-for that user), the reply carries its output, an `alert` event records it, and
-the app is started again. If the command succeeds but the system has not
-stopped the supervisor 120 s later, the same happens. The heartbeat's
-`venue.caps.reboot` says whether the venue may reboot (not denied, platform
-supported); the dashboard shows the button only then and only when the server
-sends `reboot`.
+`shutdown /r /t 0` on Windows. An update that is running at that moment is cut off.
+If the command fails, the reply carries its output (`not permitted: ...` when Linux
+refused it), an `alert` event records it, and the app is started again. The same
+happens when the command has not finished after 20 s (Linux), or succeeds but the
+system has not stopped the supervisor 120 s later. The heartbeat's
+`venue.caps.reboot` says whether the platform has a reboot command and the operator
+of the machine has not refused it; the dashboard shows the button only
+then and only when the server sends `reboot`.
+
+**Afterwards.** Whether the app runs again after the reboot depends on how the
+machine is set up to start it; that is up to whoever administers it, and `start`
+does not check it. `anchorbolt autostart on` is one way on Linux: its entry starts
+when the user logs in to the desktop, so without anyone at the machine it also needs
+automatic login (`anchorbolt kiosk`, item `autologin`). A system unit of your own or,
+on Windows, Task Scheduler are others.
+
+**Permission.** The command runs as the user that runs `start`. On Linux the system
+lets an unprivileged user reboot from an active local session, that is a login at the
+machine itself such as a desktop login; from an SSH login or a service it does not,
+unless the machine is set up to allow it. The command never asks for a password. On
+Windows the user needs the right to shut the system down.
 
 ---
 

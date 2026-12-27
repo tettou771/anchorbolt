@@ -235,9 +235,7 @@ Json execApproval(const string& id, const Approval& a) {
 // Caller holds g_approvalsMutex; the venue check happened outside it.
 void denyApprovalByVenue(const string& id, Approval& a) {
     a.status = "denied";
-    a.decidedBy = a.action == "reboot"
-        ? "the venue (started with --deny-reboot or --monitor-only, or a reboot would drop one of the settings it runs with)"
-        : "the venue (started with --deny-" + a.action + " or --monitor-only)";
+    a.decidedBy = "the venue (started with --deny-" + a.action + " or --monitor-only)";
     logNotice("anchorbolt") << "approval " << id << " denied by " << a.decidedBy;
 }
 
