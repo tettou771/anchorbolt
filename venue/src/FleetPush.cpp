@@ -126,17 +126,18 @@ public:
         LogReply r;
         r.status = res.statusCode;
         r.sent = data.size();
+        Json j = jsafe::parse(res.body);
+        string why = venueRefusal(r.status, j);
         // Any answer from the server itself means it is reachable; 5xx may
         // come from a proxy in front of a dead server.
         report(r.status >= 200 && r.status < 500,
-               r.status >= 500 ? "log: HTTP " + to_string(r.status) : string("log"));
+               r.status >= 500 ? "log: HTTP " + to_string(r.status) : string("log"),
+               why);
         // The reply is JSON (Proto.h): {ok, proto, protoMin, protoMax, pos} or an error.
-        Json j = jsafe::parse(res.body);
         const Json& pj = jsafe::object(j, "pos");
         if (!jsafe::str(pj, "file").empty())
             r.pos = LogPos{jsafe::str(pj, "file"), jsafe::i64(pj, "end")};
         r.code = jsafe::str(j, "error");
-        string why = venueRefusal(r.status, j);
         if (r.status == 200 && jsafe::boolean(j, "ok") && noteProtocol(j))  r.kind = LogReply::Accepted;
         else if (!why.empty())                           r.kind = LogReply::Mismatch;
         else if (r.code == proto::kErrLogMoved && r.pos) r.kind = LogReply::Moved;
@@ -154,8 +155,6 @@ private:
     RecReply reply(const tcx::curl::HttpResponse& res, const char* what) {
         RecReply r;
         r.status = res.statusCode;
-        report(r.status >= 200 && r.status < 500,
-               r.status >= 500 ? string(what) + ": HTTP " + to_string(r.status) : string(what));
         Json j = jsafe::parse(res.body);
         if ((r.status == 200 || r.status == 507) && !jsafe::str(j, "spool").empty() &&
             noteProtocol(j)) {
@@ -166,6 +165,9 @@ private:
                 if (v.is_number_unsigned()) r.refused.push_back(v.get<uint64_t>());
         }
         string why = venueRefusal(r.status, j);
+        report(r.status >= 200 && r.status < 500,
+               r.status >= 500 ? string(what) + ": HTTP " + to_string(r.status) : string(what),
+               why);
         if (r.status == 200 && r.spool)                r.kind = RecReply::Stored;
         else if (r.status == 507 && r.spool)           r.kind = RecReply::Partial;
         else if (!why.empty())                         r.kind = RecReply::Mismatch;
@@ -179,10 +181,12 @@ private:
         return r;
     }
 
-    void report(bool success, const string& what) {
+    void report(bool success, const string& what, const string& refusal) {
         if (success && !reachable_) {
             reachable_ = true;
-            logNotice("anchorbolt") << "fleet server reachable again";
+            if (refusal.empty()) logNotice("anchorbolt") << "fleet server reachable again";
+            else logNotice("anchorbolt") << "fleet server reached again, but it refuses this venue ("
+                                         << (refusal == proto::kNoVenueApi ? "no /api/v" : "protocol version") << ")";
         } else if (!success && reachable_) {
             reachable_ = false;
             logWarning("anchorbolt") << "fleet server unreachable (" << what << " failed)";
