@@ -1,6 +1,7 @@
 #include "ConfigKeys.h"
 #include "StartInternal.h"
 
+#include <chrono>
 #include <set>
 #include <thread>
 #ifndef _WIN32
@@ -301,7 +302,7 @@ int cmdConfigSelftest(const vector<string>&) {
                 return w.find((project / "bin" / "anchorbolt.json").string()) == 0; }));
         }
         expect("parse error without the text", parseConfig("{\"a\": secret}").reason() == "parse error");
-        expect("unknown object stays opaque", parseConfig(R"({"future":{"deny-call":true}})").error.empty());
+        expect("unknown object reports refusal hints", parseConfig(R"({"future":{"deny-call":true}})").mistakes.size() == 1);
         expect("overwritten wrong type last counts", parseConfig(R"({"denyCall":"yes","denyCall":true})").error.empty());
         expect("last duplicate wrong type fails", !parseConfig(R"({"denyCall":true,"denyCall":"yes"})").error.empty());
         expect("separate entries", parseConfig(R"({"notify":[{"events":["up"]},{"events":["down"]}]})").warnings.empty());
@@ -353,34 +354,45 @@ int cmdConfigSelftest(const vector<string>&) {
                 return out;
             };
             for (const string key : {"denyCall", "denyRestart", "denyUpdate", "denyReboot", "monitorOnly", "noScreenshots"}) {
-                for (const string parent : {"", "log", "thumb", "spool", "notify[]", "sinks[]"}) {
+                for (const string parent : {"", "log", "thumb", "spool", "notify[]", "sinks[]",
+                        "refuse", "refuse[]", "refuse.child", "refuse[].child", "log.refuse", "notify[].refuse"}) {
                     string prefix = parent.empty() ? "" : parent + ".";
                     string shown = prefix;
                     auto index = shown.find("[]");
                     if (index != string::npos) shown.replace(index, 2, "[0]");
+                    vector<string> outerWarnings;
+                    auto unknownAt = shown.find("refuse");
+                    if (unknownAt != string::npos)
+                        outerWarnings.push_back("\"" + shown.substr(0, unknownAt + 6) +
+                            "\" is not a setting of this version; it is ignored");
+                    auto expectedWarnings = [&](const string& warning) {
+                        auto out = outerWarnings;
+                        out.push_back(warning);
+                        return out;
+                    };
                     if (!parent.empty()) {
                         auto r = parseConfig(atPath(prefix + key, "false"));
                         expect("misplaced refusal " + prefix + key, r.error.empty() && r.mistakes.size() == 1 &&
                             r.mistakes[0].kind == ConfigMistakeKind::TopLevel &&
                             configMistakeNote(r.mistakes) == singular + "\"" + shown + key + "\" (belongs at the top level)" + ending);
-                        expect("misplaced warning unchanged " + prefix + key, r.warnings == vector<string>{
-                            "\"" + shown + key + "\" is not a setting of this version; it is ignored (\"" + key + "\" belongs at the top level)"});
+                        expect("misplaced warning unchanged " + prefix + key, r.warnings == expectedWarnings(
+                            "\"" + shown + key + "\" is not a setting of this version; it is ignored (\"" + key + "\" belongs at the top level)"));
                     }
                     for (const auto& spelling : spellings(key)) {
                         auto r = parseConfig(atPath(prefix + spelling, "false"));
                         expect("refusal hint " + prefix + spelling, r.error.empty() && r.mistakes.size() == 1 &&
                             r.mistakes[0].kind == ConfigMistakeKind::Hint &&
                             configMistakeNote(r.mistakes) == singular + "\"" + shown + spelling + "\" (did you mean \"" + key + "\"?)" + ending);
-                        expect("hint warning unchanged " + prefix + spelling, r.warnings == vector<string>{
-                            "\"" + shown + spelling + "\" is not a setting of this version; it is ignored (did you mean \"" + key + "\"?)"});
+                        expect("hint warning unchanged " + prefix + spelling, r.warnings == expectedWarnings(
+                            "\"" + shown + spelling + "\" is not a setting of this version; it is ignored (did you mean \"" + key + "\"?)"));
                     }
                     for (const string spelling : {"denyFoo", "DENYfoo", "d-e_N-y_foo", "_--deny", "deny"}) {
                         auto r = parseConfig(atPath(prefix + spelling, "true"));
                         expect("unknown refusal " + prefix + spelling, r.error.empty() && r.mistakes.size() == 1 &&
                             r.mistakes[0].kind == ConfigMistakeKind::Unknown &&
                             configMistakeNote(r.mistakes) == singular + "\"" + shown + spelling + "\" (not a setting; ignored)" + ending);
-                        expect("unknown warning unchanged " + prefix + spelling, r.warnings == vector<string>{
-                            "\"" + shown + spelling + "\" is not a setting of this version; it is ignored"});
+                        expect("unknown warning unchanged " + prefix + spelling, r.warnings == expectedWarnings(
+                            "\"" + shown + spelling + "\" is not a setting of this version; it is ignored"));
                     }
                 }
                 for (const string values : {"false,false", "false,true", "false,true,false", "false,false,true", "true,true,true"}) {
@@ -418,14 +430,121 @@ int cmdConfigSelftest(const vector<string>&) {
                     "{}", R"({"noScreenshot":true,"watchdogtimeout":5})",
                     R"({"noServer":true,"thumb":{"no_server":false}})",
                     R"({"args":["deny-call","denyFoo"],"cwd":"monitor_only"})",
-                    R"({"future":{"deny-call":true,"denyFoo":false,"denyCall":true,"denyCall":false}})",
-                    R"({"future":[{"deny-call":true}],"args":[{"denyFoo":true}]})",
-                    R"({"deny-call":{"denyFoo":true}})"}) {
+                    R"({"args":[{"denyCall":true}],"update":[{"denyFoo":true}]})",
+                    R"({"server":{"denyCall":true},"token":[{"denyFoo":true}]})",
+                    R"({"denyCall":{"denyFoo":true},"noScreenshots":[{"deny-call":true}]})",
+                    R"({"notify":[{"scope":{"denyCall":true},"events":[{"denyFoo":true}]}]})",
+                    R"({"log":[{"denyCall":true}],"notify":[[{"denyRestart":true}]]})",
+                    R"({"refuse":{"watchdogtimeout":5,"noServer":true,"port":7,"x":{"interval":1}}})"}) {
                 auto r = parseConfig(text);
-                bool outerMistake = text.find("{\"deny-call\":{") == 0;
-                expect("opaque values and negative " + text, r.mistakes.size() == size_t(outerMistake));
-                if (!outerMistake) expect("no note " + text, configMistakeNote(r.mistakes).empty());
+                expect("opaque values and negative " + text, r.mistakes.empty());
+                expect("no note " + text, configMistakeNote(r.mistakes).empty());
             }
+            for (const auto& key : configKeys()) {
+                if (key.type == ConfigType::Object) continue;
+                auto r = parseConfig(atPath(key.path, R"({"denyCall":true,"denyFoo":{"deny-call":true}})"));
+                expect("wrong-type known setting remains opaque " + key.path, r.mistakes.empty() &&
+                    none_of(r.warnings.begin(), r.warnings.end(), [](const string& w) {
+                        return w.find("belongs at") != string::npos || w.find("did you mean") != string::npos;
+                    }));
+            }
+            expect("unknown keys only compare refusal names", parseConfig(
+                R"({"refuse":{"watchdogtimeout":5,"noServer":true,"port":7,"child":{"interval":1}}})").warnings ==
+                vector<string>{"\"refuse\" is not a setting of this version; it is ignored"});
+            auto unknownRepeated = parseConfig(R"({"future":{"deny-call":true,"denyFoo":false,"denyCall":true,"denyCall":false},"future":{"denyCall":true},"deny-call":{"denyFoo":true}})");
+            expect("unknown findings deduplicated across duplicate objects", names(unknownRepeated) == vector<string>{
+                "future.deny-call", "future.denyFoo", "future.denyCall", "deny-call", "deny-call.denyFoo"});
+            auto literalPaths = parseConfig(R"({"refuse":{"a.b":{"denyCall":true},"a":{"b":{"denyCall":true}},"a[0]":{"denyCall":true},"a":[{"denyCall":true}],"deny[0]":true,"deny.Call":true}})");
+            // The duplicate literal "a" above is intentional; both occurrences are inspected.
+            expect("literal dots and brackets keep distinct locations", names(literalPaths) == vector<string>{
+                "refuse.a.b.denyCall", "refuse.a.b.denyCall", "refuse.a[0].denyCall", "refuse.a[0].denyCall",
+                "refuse.deny[0]", "refuse.deny.Call"});
+            expect("literal unknown root paths do not become schema paths", names(parseConfig(
+                R"({"log.dir":{"denyCall":true},"notify[0]":{"denyCall":true}})")) ==
+                vector<string>{"log.dir.denyCall", "notify[0].denyCall"});
+            for (const string path : {"refuse.a.b.denyCall", "refuse.a.b.c.denyCall", "refuse.a.b.c.d.denyCall"}) {
+                auto r = parseConfig(atPath(path, "true"));
+                bool beyond = path == "refuse.a.b.c.d.denyCall";
+                expect("unknown traversal depth " + path, r.error.empty() && r.mistakes.size() == size_t(!beyond) &&
+                    r.warnings.size() == size_t(beyond ? 1 : 2));
+            }
+            // Explicit nested arrays: atPath handles one array per component.
+            for (int depth : {3, 4, 5}) {
+                string fixture = R"({"denyCall":true})";
+                for (int i = 1; i < depth; ++i) fixture = "[" + fixture + "]";
+                auto r = parseConfig("{\"refuse\":" + fixture + "}");
+                expect("array edge depth " + to_string(depth), r.error.empty() && r.mistakes.size() == size_t(depth <= 4));
+            }
+            for (int position : {1000, 1001}) {
+                string fixture = "{\"refuse\":{";
+                for (int i = 1; i < position; ++i) fixture += "\"x" + to_string(i) + "\":0,";
+                fixture += R"("denyCall":true},"other":{"denyRestart":true},"log":{"denyUpdate":true}})";
+                auto r = parseConfig(fixture);
+                expect("unknown key budget " + to_string(position), r.error.empty() && names(r) ==
+                    (position == 1000 ? vector<string>{"refuse.denyCall", "log.denyUpdate"} : vector<string>{"log.denyUpdate"}));
+            }
+            string hidden = "{\"refuse\":{\"a\":{\"b\":{\"c\":{\"d\":{";
+            for (int i = 0; i < 1001; ++i) {
+                if (i) hidden += ",";
+                hidden += "\"deny" + to_string(i) + "\":true";
+            }
+            hidden += R"(}}}},"denyCall":true}})";
+            expect("keys beyond depth do not consume key budget", names(parseConfig(hidden)) == vector<string>{"refuse.denyCall"});
+            for (int count : {20, 21, 1000, 1001}) {
+                string fixture = "{\"refuse\":{";
+                for (int i = 0; i < count; ++i) {
+                    if (i) fixture += ",";
+                    fixture += "\"deny" + to_string(i) + "\":\"private-value\"";
+                }
+                fixture += R"(},"other":{"denyCall":true},"log":{"denyRestart":true}})";
+                auto r = parseConfig(fixture);
+                size_t total = min(count + 1, 1000);
+                string rendered = configMistakeNote(r.mistakes);
+                expect("unknown finding retention " + to_string(count), r.error.empty() && r.mistakes.size() == 21 &&
+                    r.mistakes[19].additional == total - 20 && r.mistakes.back().parent == "log." &&
+                    rendered.find(" and " + to_string(total + 1 - 5) + " more") != string::npos && rendered.size() < 700);
+                expect("one overflow warning " + to_string(count), r.warnings.size() == 24 && r.warnings.back() ==
+                    to_string(total - 20) + " more keys inside unknown objects are not settings of this version; they are ignored");
+                expect("no unknown values in diagnostics", rendered.find("private-value") == string::npos &&
+                    all_of(r.warnings.begin(), r.warnings.end(), [](const string& w) { return w.find("private-value") == string::npos; }));
+            }
+            for (int count : {20, 21}) {
+                string fixture = "{\"refuse\":[";
+                for (int i = 0; i < count; ++i) fixture += (i ? "," : "") + string(R"({"denyCall":true})");
+                auto r = parseConfig(fixture + "]}");
+                expect("exact finding boundary " + to_string(count), r.error.empty() && r.mistakes.size() == 20 &&
+                    r.mistakes.back().additional == size_t(count - 20) && r.warnings.size() == size_t(count == 20 ? 21 : 22) &&
+                    configMistakeNote(r.mistakes).find(" and " + to_string(count - 5) + " more") != string::npos);
+            }
+            string deep = R"({"denyCall":true})";
+            for (int i = 0; i < 60; ++i) deep = "{\"x\":" + deep + "}";
+            auto deepResult = parseConfig("{\"refuse\":" + deep + "}");
+            expect("very deep unknown object stays bounded", deepResult.error.empty() && deepResult.mistakes.empty() && deepResult.warnings.size() == 1);
+            string tooDeep = "{\"refuse\":" + string(10000, '[') + "0" + string(10000, ']') + "}";
+            expect("existing JSON depth limit retained", parseConfig(tooDeep).unparsed);
+            string large = "{\"refuse\":{";
+            for (int i = 0; i < 50000; ++i) {
+                if (i) large += ",";
+                large += "\"ordinary" + to_string(i) + "\":0";
+            }
+            large += ",\"padding\":\"" + string(1000000 - large.size() - 16, 'x') + "\"}}";
+            auto beforeLarge = chrono::steady_clock::now();
+            auto largeResult = parseConfig(large);
+            auto elapsed = chrono::steady_clock::now() - beforeLarge;
+            expect("one MB unknown object stays quiet", large.size() >= 999990 && largeResult.error.empty() &&
+                largeResult.mistakes.empty() && largeResult.warnings.size() == 1);
+            expect("one MB unknown object parsed within two seconds", elapsed < chrono::seconds(2));
+            string longParent(200000, 'p');
+            string wide = "{" + Json(longParent).dump() + ":{";
+            for (int i = 0; i < 40000; ++i) {
+                if (i) wide += ",";
+                wide += "\"ordinary" + to_string(i) + "\":0";
+            }
+            wide += "}}";
+            auto beforeWide = chrono::steady_clock::now();
+            auto wideResult = parseConfig(wide);
+            expect("long ancestor does not multiply unrelated path work", wideResult.error.empty() && wideResult.mistakes.empty() &&
+                wideResult.warnings.size() == 1 && chrono::steady_clock::now() - beforeWide < chrono::seconds(2));
             auto ordered = parseConfig(R"({"denyReboot":true,"deny-call":true,"log":{"denyCall":true},"denyReboot":false,"denyFoo":true,"monitor_only":true,"no-screenshots":true})");
             expect("findings follow offending occurrences", names(ordered) == vector<string>{
                 "deny-call", "log.denyCall", "denyReboot", "denyFoo", "monitor_only", "no-screenshots"});
@@ -453,7 +572,21 @@ int cmdConfigSelftest(const vector<string>&) {
             expect("index preserved and literal brackets cleaned", note(R"({"notify":[{}, {"deny[3]":true}]})") ==
                 singular + "\"notify[1].deny?3?\" (not a setting; ignored)" + ending);
             expect("whole displayed path is bounded", note(atPath("notify[].deny" + string(80, 'x'), "true")) ==
-                singular + "\"notify[0].deny" + string(26, 'x') + "...\" (not a setting; ignored)" + ending);
+                singular + "\"..." + string(40, 'x') + "\" (not a setting; ignored)" + ending);
+            for (size_t length : {size_t(30), size_t(31), size_t(32), size_t(40), size_t(41)}) {
+                string key = "deny" + string(length - 4, 'x');
+                string path = "notify[0]." + key;
+                string displayed = path.size() > 40 ? "..." + path.substr(path.size() - 40) : path;
+                expect("parented note clipping boundary " + to_string(length), note(atPath("notify[]." + key, "true")) ==
+                    singular + "\"" + displayed + "\" (not a setting; ignored)" + ending);
+            }
+            string longName(200, 'p');
+            auto longPath = parseConfig(Json{{longName, Json{{"denyCall", "private-value"}}}}.dump());
+            expect("long parent leaves refusal key visible", configMistakeNote(longPath.mistakes) ==
+                singular + "\"..." + string(31, 'p') + ".denyCall\" (belongs at the top level)" + ending);
+            expect("unknown warning path bounded like other warnings", longPath.warnings.size() == 2 &&
+                longPath.warnings[1] == "\"" + string(100, 'p') +
+                    "\" is not a setting of this version; it is ignored (\"denyCall\" belongs at the top level)");
             for (int count : {5, 6, 100}) {
                 string fixture = "{", expected = plural;
                 for (int i = 0; i < count; ++i) {

@@ -73,8 +73,10 @@ too); `anchorbolt start` next to an `anchorbolt.json` loads it automatically.
 
 **Keys `start` does not know** never end it. Each one is named once in a warning, on
 the console and in the supervisor log, with the setting it resembles (`"deny-call"`:
-did you mean `"denyCall"`?), and is ignored. An unknown object is named as a whole,
-its content is not looked at. The same kind of warning is given for
+did you mean `"denyCall"`?), and is ignored. An unknown object is named as a whole;
+of its content, down to four levels, only keys that refuse commands or images and
+those that resemble them are named too (`refuse.denyCall`). The same kind of warning
+is given for
 
 - a setting that belongs in another place (`denyCall` inside `log`);
 - a setting given twice: the last one counts;

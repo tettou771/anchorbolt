@@ -984,6 +984,30 @@ near_miss_warning_received_once() {
 check "near-miss warning reaches server log once" ab_wait_until 30 near_miss_warning_received_once
 stop_venue
 check "near-miss warning stays once in server log" near_miss_warning_received_once
+
+printf '%s\n' '{"refuse":{"denyCall":true}}' > "$ENTRY_CONFIG"
+NESTED_NOTE='the config has a mistake in a key that refuses commands or images: "refuse.denyCall" (belongs at the top level); see this start'"'"'s log'
+MISTAKE_AFTER=$(start_event_cursor)
+MISTAKE_BEFORE=$(venue_log | grep -Fc "$NESTED_NOTE")
+: > "$T/start.log"
+VENUE_START_DIR=$T/app start_venue "$T/reboot-ok"
+check "unknown object config starts the app" kill -0 "$(app_pid)"
+check "unknown object config allows call" call_works
+for warning in \
+    '"refuse" is not a setting of this version; it is ignored' \
+    '"refuse.denyCall" is not a setting of this version; it is ignored ("denyCall" belongs at the top level)'; do
+    check "unknown object warning: $warning" \
+        [ "$(grep -Fc "config $ENTRY_CONFIG: $warning" "$T/start.log")" = 1 ]
+done
+check "unknown object config sends exactly one note" ab_wait_until 30 mistake_notes_equal 1
+check "unknown object note has the expected text" jq -e --arg text "$NESTED_NOTE" \
+    '[.alerts[] | select(.event == "note" and .text == $text)] | length == 1' \
+    <<<"$(curl -sf --max-time 2 "$URL/api/alert/smoke?after=$MISTAKE_AFTER")"
+check "unknown object note is logged once" [ "$(venue_log | grep -Fc "$NESTED_NOTE")" = "$((MISTAKE_BEFORE + 1))" ]
+check "unknown object config sends a later heartbeat" heartbeats_continue
+check "unknown object note stays one" mistake_notes_equal 1
+stop_venue
+
 printf '%s\n' '{"noScreenshot":true,"watchdogtimeout":5}' > "$ENTRY_CONFIG"
 MISTAKE_AFTER=$(start_event_cursor)
 MISTAKE_BEFORE=$(venue_log | grep -Fc 'the config has a mistake')
