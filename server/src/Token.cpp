@@ -2229,6 +2229,7 @@ int cmdToken(const vector<string>& args) {
                  << id << "':\n\n  " << tok << "\n\n"
                  << "shown once - only its hash is stored. On the venue machine:\n"
                  << "  anchorbolt start <app> --server <url> --token " << tok << "\n"
+                 << "  anchorbolt start <app> --server <url> --token-file <path>   (a file with the token)\n"
                  << "the id ('" << id << "') is derived from the token - no --id needed." << endl;
             return 0;
         }

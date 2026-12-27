@@ -88,6 +88,10 @@ drop `--token`: the first run prompts for a token or a 6-digit pairing code
 prints the server address in its log without user name, password and query; the
 path is printed.
 
+`--token-file <path>` (or `tokenFile` in the config) reads the token from a file. A
+value given with `--token` is part of the process's command line for as long as
+`start` runs.
+
 The two sides do not need the same AnchorBolt version, only a protocol number
 they both speak ([how the numbers work](PROTOCOL.md#protocol-numbers)). While
 the protocol is `0.x`, a version that changes it does not connect to an older

@@ -1428,7 +1428,9 @@ time; an app derives its id from the token (`POST /api/v/whoami`, a hash
 reverse-lookup) rather than declaring one — so there is no `--id`, and a leaked
 agent token's blast radius is just that one app's fake data, never
 impersonation of another id. An app with no `--server` skips all of this
-(local-only supervision needs no token).
+(local-only supervision needs no token). `start` takes the token with `--token`, or
+reads it from a file with `--token-file <path>` (config `tokenFile`); a value given
+with `--token` is part of the process's command line for as long as `start` runs.
 
 **Operator tokens** (`config/operators.json`, `{name: {id, role, hash, created, scope}}`) —
 humans (and AIs) at the dashboard. Roles: **viewer** (read-only), **operator**
