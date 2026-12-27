@@ -13,6 +13,7 @@
 #include <TrussC.h>  // tc::Json
 
 #include "RegistryLock.h"
+#include "common/FileUtil.h"
 
 // Token management. Registries live under the data dir's config/ (human-set,
 // kept on cleanup) and state/ (machine-made, safe to wipe).
@@ -75,6 +76,10 @@ std::string dataDirProblem(const std::string& dataDir);
 // Create config/, state/ or apps/ of a data dir when missing: owner-only, its
 // entry synced; run by root, it gets the data dir's owner.
 bool createRegistryDir(const std::filesystem::path& path);
+
+// On Windows, wait about 2 s for a file that cannot be opened, with at most
+// 200 ms more for a file that is absent for a moment. Elsewhere, read once.
+fileutil::ReadResult readRegistryFile(const std::filesystem::path& path, std::size_t limit, std::string& data);
 
 // A non-durable save never removes a session or code, even an expired one.
 // A later end writes nothing if the entry is already gone, so its removal

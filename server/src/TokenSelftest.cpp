@@ -87,6 +87,13 @@ struct DirectorySync {
     ~DirectorySync() { fileutil::detail::directorySyncForTest = std::move(previous); }
 };
 
+struct SecretReads {
+    int calls = 0;
+    function<void()> previous = std::move(fileutil::detail::readSecretFileForTest);
+    SecretReads() { fileutil::detail::readSecretFileForTest = [this] { ++calls; }; }
+    ~SecretReads() { fileutil::detail::readSecretFileForTest = std::move(previous); }
+};
+
 struct RosterClock {
     chrono::steady_clock::time_point now{};
     RosterClock() { token::setRosterClockForTest([this] { return now; }); }
@@ -1593,6 +1600,20 @@ int cmdSelftest(const vector<string>& args) {
                 check("require-auth still closes a fresh data directory", operatorsEnabled(other.data()));
             }
             check("require-auth does not mark a fresh directory seen", !operatorsEnabled(other.data()));
+        }
+        for (const string file : {"sessions", "codes", "operators", "shares", "apps", "oauth"}) {
+            TempDir dir;
+            fs::create_directory(dir.file(file));
+            SecretReads reads;
+            bool unreadable = false, refused = false;
+            Stored how = Stored::Ok;
+            if (file == "sessions") refused = !verifyOperator(dir.data(), "session-test", &unreadable) && unreadable;
+            else if (file == "codes") refused = codeMayBeLive(dir.data(), "123456");
+            else if (file == "operators") refused = listOperators(dir.data(), &unreadable).empty() && unreadable;
+            else if (file == "shares") refused = listShares(dir.data(), &how).empty() && how == Stored::Failed;
+            else if (file == "apps") refused = listAgents(dir.data(), &unreadable).empty() && unreadable;
+            else refused = !oauth::verifyAccess(dir.data(), "oa-test", &unreadable) && unreadable;
+            check(file + " unreadable registry: one read is one wait", refused && reads.calls == 1);
         }
         for (const string kind : {"unreadable", "invalid", "non-object"}) {
             TempDir dir;

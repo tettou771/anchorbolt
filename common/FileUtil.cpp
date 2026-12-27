@@ -193,6 +193,7 @@ void removeStaleTemps(const fs::path& target) {
 }
 
 ReadResult readSecretFile(const fs::path& file, size_t limit, string& data) {
+    if (detail::readSecretFileForTest) detail::readSecretFileForTest();
     data.clear();
     bool ok = true;
     size_t done = 0;

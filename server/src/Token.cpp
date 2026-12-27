@@ -114,15 +114,7 @@ Reg loadRegistryEx(const fs::path& path, Json& out) {
     out = Json::object();
     if (registryMissing(path)) return Reg::Missing;   // an error or broken link is not "missing"
     string data;
-    auto read = fileutil::readSecretFile(path, 64 * 1024 * 1024, data);
-#ifdef _WIN32
-    // Busy opens are retried inside; a replace can also make the file look
-    // absent for a moment, so a failed read is tried again a few times.
-    for (int i = 0; i < 5 && read == fileutil::ReadResult::Failed; ++i) {
-        this_thread::sleep_for(chrono::milliseconds(10));
-        read = fileutil::readSecretFile(path, 64 * 1024 * 1024, data);
-    }
-#endif
+    auto read = token::readRegistryFile(path, 64 * 1024 * 1024, data);
     if (read == fileutil::ReadResult::TooLarge) {
         if (auto count = registryLogThrottle().record(path.string()))
             logError("anchorbolt") << path.string() << " is too large" << LogThrottle::countNote(count);
@@ -597,6 +589,21 @@ vector<string> parseScopeArg(const string& csv) {
 } // namespace
 
 namespace token {
+
+fileutil::ReadResult readRegistryFile(const fs::path& path, size_t limit, string& data) {
+#ifdef _WIN32
+    const auto until = chrono::steady_clock::now() + chrono::milliseconds(200);
+#endif
+    auto read = fileutil::readSecretFile(path, limit, data);
+#ifdef _WIN32
+    while (read == fileutil::ReadResult::Failed && chrono::steady_clock::now() < until) {
+        this_thread::sleep_for(chrono::milliseconds(10));
+        if (chrono::steady_clock::now() >= until) break;
+        read = fileutil::readSecretFile(path, limit, data);
+    }
+#endif
+    return read;
+}
 
 uint64_t registryDirectorySyncOwed(const fs::path& file) {
     auto dir = fs::absolute(file.parent_path()).lexically_normal();

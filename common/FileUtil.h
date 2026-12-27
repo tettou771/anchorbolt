@@ -29,6 +29,7 @@ namespace detail {
 // Test-only override for deterministic temp-name collisions, on this thread.
 inline thread_local std::function<std::uint32_t()> tempNameForTest;
 inline thread_local std::function<bool(const std::filesystem::path&)> directorySyncForTest;
+inline thread_local std::function<void()> readSecretFileForTest;
 }
 
 // Rename a finished temp file over the target. On Windows a file that someone

@@ -233,18 +233,7 @@ bool loadRegistry(const string& dataDir, Json& out) {
     auto status = fs::symlink_status(path, ec);
     if (status.type() == fs::file_type::not_found && (!ec || ec == errc::no_such_file_or_directory)) return true;
     string data;
-#ifdef _WIN32
-    const auto until = chrono::steady_clock::now() + chrono::milliseconds(200);
-#endif
-    auto read = fileutil::readSecretFile(path, numeric_limits<size_t>::max(), data);
-#ifdef _WIN32
-    // It cannot be opened in the moment it is replaced.
-    while (read == fileutil::ReadResult::Failed && chrono::steady_clock::now() < until) {
-        this_thread::sleep_for(chrono::milliseconds(10));
-        if (chrono::steady_clock::now() >= until) break;
-        read = fileutil::readSecretFile(path, numeric_limits<size_t>::max(), data);
-    }
-#endif
+    auto read = token::readRegistryFile(path, numeric_limits<size_t>::max(), data);
     Json j = read == fileutil::ReadResult::Ok ? jsafe::parse(data) : Json();
     auto isMap = [&](const char* key) {
         auto it = j.find(key);
