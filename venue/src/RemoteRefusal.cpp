@@ -200,7 +200,7 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
         return string(istreambuf_iterator<char>(in), istreambuf_iterator<char>());
     };
     // Actual files plus injected errors: the same sequence is tested on every
-    // host, including the absence of a binary only when recovery also fails.
+    // host, including a retry after recovery also fails.
     for (int failure : {0, 1, 2, 3}) {
         write(binary, "current"); write(prev, "previous"); write(old, "stale");
         vector<pair<fs::path, fs::path>> calls;
@@ -234,6 +234,40 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
               (failure != 3 || (reason.find(old.string()) != string::npos &&
                 reason.find("also failed") != string::npos &&
                 reason.find(make_error_code(errc::device_or_resource_busy).message()) != string::npos)));
+        if (failure == 3) {
+            calls.clear();
+            ok = restorePreviousBinaryWindows(binary, reason,
+                [&](const fs::path& from, const fs::path& to, error_code& ec) {
+                    calls.emplace_back(from, to);
+                    fs::rename(from, to, ec);
+                });
+            expect("rollback Windows retry after both renames failed", ok && reason.empty() &&
+                calls == vector<pair<fs::path, fs::path>>{{prev, binary}} &&
+                read(binary) == "previous" && read(old) == "current" && !fs::exists(prev));
+        }
+    }
+    for (bool haveOld : {false, true}) for (bool fail : {false, true}) {
+        fs::remove(binary); fs::remove(old);
+        write(prev, "previous");
+        if (haveOld) write(old, "saved current");
+        vector<pair<fs::path, fs::path>> calls;
+        string reason;
+        bool ok = restorePreviousBinaryWindows(binary, reason,
+            [&](const fs::path& from, const fs::path& to, error_code& ec) {
+                calls.emplace_back(from, to);
+                if (fail) ec = make_error_code(errc::permission_denied);
+                else fs::rename(from, to, ec);
+            });
+        string label = "rollback Windows missing binary " + string(haveOld ? "with old " : "without old ") +
+            (fail ? "failure" : "success");
+        expect(label + " order", calls == vector<pair<fs::path, fs::path>>{{prev, binary}});
+        expect(label + " files", ok == !fail && fs::exists(binary) == !fail && fs::exists(prev) == fail &&
+            read(fail ? prev : binary) == "previous" && fs::exists(old) == haveOld &&
+            (!haveOld || read(old) == "saved current"));
+        expect(label + " reason", !fail ? reason.empty() :
+            reason.find(make_error_code(errc::permission_denied).message()) != string::npos &&
+            reason.find(prev.string()) != string::npos &&
+            (reason.find(old.string()) != string::npos) == haveOld);
     }
     int skipped = 0;
     auto skip = [&](int count, const string& why) {
@@ -241,6 +275,59 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
         cout << "SKIP " << count << " rollback " << why << endl;
     };
 #ifndef _WIN32
+    // Compare the complete file/link state with automatic rollback's copy_file.
+    fs::path comparison = dir / "comparison";
+    auto snapshot = [&] {
+        map<string, string> state;
+        for (const auto& entry : fs::recursive_directory_iterator(comparison)) {
+            string name = entry.path().lexically_relative(comparison).string();
+            state[name] = entry.is_symlink() ? "link:" + fs::read_symlink(entry.path()).string() :
+                entry.is_directory() ? "directory" : "file:" + read(entry.path());
+        }
+        return state;
+    };
+    auto fixture = [&](const string& kind) {
+        fs::remove_all(comparison);
+        fs::create_directories(comparison / "links");
+        fs::create_directory(comparison / "targets");
+        fs::path app = comparison / "links" / "app", target = comparison / "targets" / "app";
+        write(app.string() + ".prev", "previous");
+        if (kind == "plain") write(app, "current");
+        else if (kind == "live" || kind == "relative" || kind == "absolute") {
+            fs::create_symlink(kind == "absolute" ? fs::absolute(target) : fs::path("../targets/app"), app);
+            if (kind == "live") write(target, "current");
+        } else if (kind == "chain") {
+            fs::create_symlink("../targets/middle", app);
+            fs::create_symlink("app", comparison / "targets" / "middle");
+        } else if (kind == "loop") {
+            fs::create_symlink("../targets/middle", app);
+            fs::create_symlink("../links/app", comparison / "targets" / "middle");
+        } else if (kind == "missing directory") {
+            fs::create_symlink("../missing/app", app);
+        }
+        return app;
+    };
+    for (const string kind : {"plain", "missing", "live", "relative", "absolute", "chain"}) {
+        fs::path app = fixture(kind);
+        string reason;
+        bool ok = restorePreviousBinary(app, reason);
+        auto restored = snapshot();
+        fixture(kind);
+        error_code ec;
+        fs::copy_file(app.string() + ".prev", app, fs::copy_options::overwrite_existing, ec);
+        expect("rollback matches automatic rollback " + kind,
+            ok && reason.empty() && !ec && read(app) == "previous" && restored == snapshot());
+    }
+    for (const string kind : {"loop", "missing directory"}) {
+        fs::path app = fixture(kind);
+        write(app.string() + ".rollback", "untouched temp");
+        auto before = snapshot();
+        string reason;
+        bool ok = restorePreviousBinary(app, reason);
+        expect("rollback rejects " + kind + " without changes", !ok && before == snapshot() &&
+            reason.find(kind == "loop" ? "too many symbolic links" : "missing") != string::npos &&
+            (kind == "loop" || reason.find((comparison / "links" / "../missing").string()) != string::npos));
+    }
     fs::path tmp = dir / "app.rollback";
     const auto mode = fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec;
     auto reset = [&] {
@@ -309,10 +396,18 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
         }
         ~Child() { stop(); }
     } child;
-    // A renamed copy must really exec and remain alive with sleep's argument.
-    // This rules out scripts and BusyBox/toybox applets selected by argv[0].
+    // A shell that waits for a line on a pipe we hold: unlike sleep, which can
+    // be one of many programs in a file that is told apart by its name, it runs
+    // under any name and starts no process of its own. The renamed copy must
+    // really exec and stay alive.
+    struct Hold {
+        int fds[2] = {-1, -1};
+        ~Hold() { for (int fd : fds) if (fd >= 0) close(fd); }
+    } hold;
+    if (pipe(hold.fds) != 0 || fcntl(hold.fds[0], F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(hold.fds[1], F_SETFD, FD_CLOEXEC) < 0) throw runtime_error("rollback hold pipe failed");
     bool found = false;
-    for (const char* candidate : {"/bin/sleep", "/usr/bin/sleep"}) {
+    for (const char* candidate : {"/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash", "/bin/dash", "/bin/sh"}) {
         error_code ec;
         fs::path source = fs::canonical(candidate, ec);
         if (ec || source.filename() == "busybox" || source.filename() == "toybox") continue;
@@ -326,6 +421,14 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
         reset(); fs::remove(binary);
         fs::copy_file(source, binary, ec);
         if (ec) continue;
+#ifdef __APPLE__
+        // A copied system binary is ended at its start until it is signed
+        // again (ad hoc). When that does not work the rows are skipped.
+        fs::permissions(binary, fs::perms::owner_write, fs::perm_options::add, ec);
+        string signing;
+        if (ec || !sysutil::runCapture("/usr/bin/codesign -f -s - " + sysutil::quoteArg(binary.string()), signing))
+            continue;
+#endif
         int ready[2];
         if (pipe(ready) != 0) throw runtime_error("rollback probe pipe failed");
         if (fcntl(ready[1], F_SETFD, FD_CLOEXEC) < 0) {
@@ -335,7 +438,11 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
         child.pid = fork();
         if (child.pid == 0) {
             close(ready[0]);
-            execl(binary.c_str(), binary.c_str(), "30", (char*)nullptr);
+            // Quiet: a copy that does not run is a SKIP below, not an error line.
+            int null = open("/dev/null", O_WRONLY);
+            if (null >= 0) { dup2(null, STDOUT_FILENO); dup2(null, STDERR_FILENO); }
+            dup2(hold.fds[0], STDIN_FILENO);
+            execl(binary.c_str(), binary.c_str(), "-c", "read line", (char*)nullptr);
             char failed = 1;
             if (::write(ready[1], &failed, 1) < 0) {}
             _exit(127);
@@ -350,7 +457,7 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
         if (n == 0 && child.running()) { found = true; break; }
         child.stop();
     }
-    if (!found) skip(6, "running executable (no usable standalone native sleep found)");
+    if (!found) skip(6, "running executable (no shell found whose copy runs under another name)");
     else {
         expect("rollback replaces running executable", restorePreviousBinary(binary, reason) && reason.empty());
         this_thread::sleep_for(chrono::milliseconds(150));
@@ -361,7 +468,7 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
         expect("rollback leaves no temp", !fs::exists(tmp));
     }
 #else
-    skip(13, "POSIX replacement cases (POSIX only)");
+    skip(21, "POSIX replacement cases (POSIX only)");
 #endif
     return skipped;
 }

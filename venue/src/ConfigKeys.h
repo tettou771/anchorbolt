@@ -19,10 +19,11 @@ struct ConfigKey {
 enum class ConfigMistakeKind { Hint, TopLevel, DifferentValues, Unknown };
 struct ConfigMistake {
     string key;                  // spelling from the file, never a value
-    string parent;               // container path, including array indices
+    string parent;               // container path (last 40 bytes for unknown objects), including indices
     ConfigMistakeKind kind;
     string suggestion;           // schema key for Hint only
     size_t additional = 0;       // unlisted unknown-object findings, carried by the last retained one
+    bool parentTruncated = false;
 };
 struct ConfigResult {
     tc::Json json;

@@ -1035,7 +1035,8 @@ never takes the installation down — the build output streams live into the
 dashboard log panel, and the app only restarts onto the new binary on success.
 The previous binary is kept as `<binary>.prev`: a **Roll back** button restores
 it, and if the new binary doesn't become healthy on its first run it is rolled
-back automatically.
+back automatically. On Linux and macOS `<binary>.rollback` is a temporary name that
+Roll back uses beside the binary and removes; do not keep a file of that name there.
 
 Two conveniences: if `git pull` brings nothing new, the default pipeline stops
 there and doesn't touch the app (pressing Update "just in case" is free); and a

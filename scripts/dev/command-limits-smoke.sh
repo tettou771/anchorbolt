@@ -1358,14 +1358,21 @@ log "6h. update and rollback while a real executable is running"
 ROLL_PROJECT=$T/rollback-project
 mkdir -p "$ROLL_PROJECT/bin"
 ROLL_BASH=$(command -v bash)
-cp "$ROLL_BASH" "$ROLL_PROJECT/bin/app"
-cp "$ROLL_BASH" "$ROLL_PROJECT/next-app"
-printf '\nAB_ROLLBACK_NEW\n' >> "$ROLL_PROJECT/next-app"
-cp "$ROLL_BASH" "$ROLL_PROJECT/bad-app"
-printf '\nAB_ROLLBACK_FAIL' >> "$ROLL_PROJECT/bad-app"
-# Check both the renamed copy and the appended version: signed system binaries
-# on some macOS installations cannot be used this way.
+# macOS ends a copied system binary at its start until the copy is signed again
+# (ad hoc here), and the copy starts only when it is signed before the trailer is
+# appended. cp keeps the mode, and the original may be read-only.
+rollback_copy() {  # target, trailer ("" = none)
+    cp "$ROLL_BASH" "$1" && chmod u+w "$1" || return 1
+    if [ "$(ab_os)" = macos ] && command -v codesign >/dev/null; then
+        codesign -f -s - "$1" || return 1
+    fi
+    if [ -n "$2" ]; then printf "$2" >> "$1"; fi
+}
+# Check the renamed copy and both appended versions before using them.
 rollback_bash_probe() {
+    rollback_copy "$ROLL_PROJECT/bin/app" "" &&
+        rollback_copy "$ROLL_PROJECT/next-app" '\nAB_ROLLBACK_NEW\n' &&
+        rollback_copy "$ROLL_PROJECT/bad-app" '\nAB_ROLLBACK_FAIL' || return 1
     python3 -I - "$ROLL_PROJECT/bin/app" <<'PYPROBE' || return 1
 import sys
 with open(sys.argv[1], "rb") as f:
@@ -1377,9 +1384,10 @@ PYPROBE
         "$ROLL_PROJECT/next-app" --noprofile --norc -c 'test -n "$BASH_VERSION"' &&
         "$ROLL_PROJECT/bad-app" --noprofile --norc -c 'test -n "$BASH_VERSION"'
 }
-if ! rollback_bash_probe > "$T/rollback-probe.log" 2>&1; then
+{ rollback_bash_probe; ROLL_PROBE=$?; } > "$T/rollback-probe.log" 2>&1
+if [ "$ROLL_PROBE" != 0 ]; then
     if [ "$(ab_os)" = macos ]; then
-        result SKIP "6h. live executable update/rollback (1 section; copied bash cannot run)"
+        result SKIP "6h. live executable update/rollback (1 section; a copied bash does not run here, exit $ROLL_PROBE)"
     else
         result FAIL "6h. copied bash must run; see rollback-probe.log"
     fi
