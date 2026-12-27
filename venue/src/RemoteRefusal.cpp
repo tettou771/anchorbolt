@@ -1,6 +1,7 @@
 #include "ConfigKeys.h"
 #include "RemoteRefusal.h"
 #include "StartInternal.h"
+#include "CommandChannel.h"
 
 #include <stdexcept>
 #include <utility>
@@ -220,6 +221,10 @@ int cmdDenySelftest(const vector<string>&) {
     expect("app args parse", parseArgs({"--", "--deny-call"}, appArgs));
     check(appArgs, Json::array(), "app args");
     expect("app args preserved", appArgs.appArgs == vector<string>{"--deny-call"});
+    expect("Windows reboot command", windowsRebootCommand("C:\\Windows\\System32") ==
+           "\"C:\\Windows\\System32\\shutdown.exe\" /r /t 0");
+    expect("Windows reboot command with space", windowsRebootCommand("C:\\Windows Dir\\System32") ==
+           "\"C:\\Windows Dir\\System32\\shutdown.exe\" /r /t 0");
 
     struct TempDir {
         fs::path path;
@@ -237,6 +242,48 @@ int cmdDenySelftest(const vector<string>&) {
             out << content;
             if (!out) throw runtime_error("cannot write fixture");
         };
+#ifdef _WIN32
+        {
+            struct Restore {
+                fs::path cwd = fs::current_path();
+                optional<string> reboot;
+                Restore() {
+                    if (const char* c = getenv("ANCHORBOLT_REBOOT_CMD")) reboot = c;
+                }
+                ~Restore() {
+                    error_code ec;
+                    fs::current_path(cwd, ec);
+                    _putenv_s("ANCHORBOLT_REBOOT_CMD", reboot ? reboot->c_str() : "");
+                }
+            } restore;
+            if (_putenv_s("ANCHORBOLT_REBOOT_CMD", "")) throw runtime_error("cannot clear reboot override");
+            string error, command = rebootCommand(&error);
+            size_t end = command.find('"', 1);
+            fs::path exe = command.starts_with('"') && end != string::npos
+                ? fs::u8path(command.substr(1, end - 1)) : fs::path();
+            bool valid = error.empty() && exe.is_absolute() && fs::is_regular_file(exe) &&
+                         exe.filename() == "shutdown.exe" && command.substr(end + 1) == " /r /t 0";
+            expect("Windows default reboot names an existing absolute file", valid);
+            if (!valid) throw runtime_error("invalid default reboot command");
+            // Only the quoted executable is reused; no reboot arguments can
+            // reach runLimited. The cwd decoy is cmd.exe, also with help only.
+            string help = command.substr(0, end + 1) + " /?", baseline, decoy, actual;
+            int baselineStatus = sysutil::runLimited(help, 20, baseline);
+            fs::path cwd = temp.path / "shutdown shadow";
+            fs::create_directory(cwd);
+            fs::copy_file(exe.parent_path() / "cmd.exe", cwd / "shutdown.exe");
+            fs::current_path(cwd);
+            int decoyStatus = sysutil::runLimited(".\\shutdown.exe /?", 20, decoy);
+            // Whatever its exit status is, the help lists /r; a "not found" text does not.
+            expect("Windows shutdown decoy differs from system help", baselineStatus != 124 && baselineStatus != -1 &&
+                   baseline.find("/r") != string::npos && (decoyStatus != baselineStatus || decoy != baseline));
+            int status = sysutil::runLimited(help, 20, actual);
+            expect("Windows quoted shutdown bypasses current directory", status == baselineStatus && actual == baseline);
+        }
+#else
+        skipped += 3;
+        cout << "SKIP 3 Windows absolute reboot command and current-directory shadowing" << endl;
+#endif
         struct LimitedRow {
             string name, command;
             int status, limit;

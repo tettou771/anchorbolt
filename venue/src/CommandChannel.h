@@ -69,7 +69,9 @@ private:
 };
 
 // CommandChannel.cpp
-string rebootCommand();
+string windowsRebootCommand(const string& directory);
+bool rebootSupported();
+string rebootCommand(string* error = nullptr);
 string runReboot();
 
 } // namespace startimpl
