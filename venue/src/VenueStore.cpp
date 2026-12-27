@@ -22,7 +22,8 @@ void storeEventLine(const string& msg) {
 //   spool.json            {"id": <random hex>, "acked": <seq>, "reserved": <seq>}: the spool's
 //                         identity (the server dedups by id + seq) and the
 //                         last position the server confirmed (saved lazily),
-//                         plus the durably reserved sequence bound
+//                         plus the durably reserved sequence bound,
+//                         skipped ranges and a clean-stop marker
 //   rec-<first seq>.jsonl one record per line, {"seq","at","kind","data"};
 //                         a new segment every 1 MiB or hour
 //   img-<seq>.jpg         the JPEG of a thumb/image record (the line holds
@@ -91,7 +92,7 @@ public:
     void closeClean() override {
         lock_guard<mutex> lock(mu_);
         if (nextSeq_ > kMaxSeq || !syncSegmentsLocked() || !fileutil::syncPath(dir_, true)) return;
-        string data = Json{{"id", id_}, {"acked", savedAcked_.load()}, {"reserved", nextSeq_}}.dump() + "\n";
+        string data = metadataLocked(savedAcked_, nextSeq_, true);
         if (!fileutil::writeDurable(dir_ / "spool.json", data)) {
             // The rename may have succeeded before directory fsync failed:
             // disk may already hold nextSeq_. Make the next add reserve again;
@@ -213,11 +214,53 @@ public:
         return std::move(pack.out);
     }
 
+    records::RangeSet skipped(uint64_t top) const override {
+        lock_guard<mutex> lock(mu_);
+        records::RangeSet out;
+        uint64_t from = fromLocked();
+        for (auto [a, b] : skipped_.r) {
+            a = max(a, from + 1);
+            if (a > b || b >= top || skippedSettledLocked(a, b)) continue;
+            out.add(a, b);
+            if (out.r.size() == records::kMaxGoneRanges) break;
+        }
+        return out;
+    }
+
+    void settleSkipped(const records::RangeSet& done, const records::RangeSet& sent, bool full) override {
+        lock_guard<mutex> lock(mu_);
+        // Reconsider ignored declarations when the server's position moves back.
+        for (auto [a, b] : skippedDone_.r) {
+            if (done.countIn(a, b) != b - a + 1) { skippedGivenUp_.clear(); break; }
+        }
+        skippedDone_ = done;
+        if (full) {
+            for (auto [a, b] : sent.r)
+                if (done.countIn(a, b) != b - a + 1) skippedGivenUp_.add(a, b);
+        }
+    }
+
+    void forgetSkipped() override {
+        lock_guard<mutex> lock(mu_);
+        skipped_.clear();
+        skippedDone_.clear();
+        skippedGivenUp_.clear();
+    }
+
     // The server holds every record up to `acked`: drop the segments (and
     // their images) that lie wholly below it.
     void settle(uint64_t acked) override {
         lock_guard<mutex> lock(mu_);
-        while (segs_.size() > 1 && lastOf(0) <= acked) dropFrontLocked();
+        while (segs_.size() > 1 && lastOf(0) <= acked) {
+            bool pending = false;
+            for (auto [a, b] : skipped_.r) {
+                a = max(a, max(lastOf(0), fromLocked()) + 1);
+                b = min(b, segs_[1].first - 1);
+                if (a <= b && !skippedSettledLocked(a, b)) { pending = true; break; }
+            }
+            if (pending) break;
+            dropFrontLocked();
+        }
     }
 
     // The cap: drop the oldest segments while over --spool-max-mb or older
@@ -294,6 +337,8 @@ public:
     void newId() override {
         lock_guard<mutex> lock(mu_);
         id_ = randomId();
+        skippedDone_.clear();
+        skippedGivenUp_.clear();
         saveLocked(savedAcked_);
     }
 
@@ -310,6 +355,7 @@ private:
     static constexpr size_t  kReadChunk       = 256 * 1024;
     friend int ::cmdSpoolSelftest(const vector<string>&);
     static constexpr uint64_t kSeqBlock       = 1000;
+    static constexpr size_t  kMaxSkipped      = 1024;
     // The hard limit for numbers this process hands out (2^61). A value read
     // from disk above kDiskSeq (2^59) is damage, so nothing on disk can bring
     // numbering near kPlausibleSeq (2^60, above which the backlog never sends
@@ -413,12 +459,31 @@ private:
         recent_.push_back(r);
     }
 
+    uint64_t fromLocked() const { return segs_.empty() ? nextSeq_ : segs_.front().first; }
+
+    bool skippedSettledLocked(uint64_t a, uint64_t b) const {
+        return skippedDone_.countIn(a, b) == b - a + 1 ||
+               skippedGivenUp_.countIn(a, b) == b - a + 1;
+    }
+
+    static void boundSkipped(records::RangeSet& ranges) {
+        if (ranges.r.size() > kMaxSkipped)
+            ranges.r.erase(ranges.r.begin(), ranges.r.end() - kMaxSkipped);
+    }
+
     void dropFrontLocked() {
         const Seg& g = segs_.front();
         error_code ec;
         fs::remove(dir_ / g.name, ec);
         for (uint64_t b : g.blobs) fs::remove(blobPath(b), ec);
         segs_.erase(segs_.begin());
+        uint64_t from = fromLocked();
+        auto prune = [&](records::RangeSet& ranges) {
+            ranges.r.erase(remove_if(ranges.r.begin(), ranges.r.end(),
+                [&](const auto& r) { return r.second <= from; }), ranges.r.end());
+        };
+        prune(skipped_);
+        prune(skippedGivenUp_);
     }
 
     bool syncSegmentsLocked() {
@@ -438,9 +503,16 @@ private:
         return ok;
     }
 
+    string metadataLocked(uint64_t acked, uint64_t bound, bool clean = false) const {
+        Json j = {{"id", id_}, {"acked", acked}, {"reserved", bound}};
+        if (!skipped_.r.empty()) j["skipped"] = skipped_.toJson();
+        if (clean) j["clean"] = true;
+        return j.dump() + "\n";
+    }
+
     bool saveLocked(uint64_t acked, optional<uint64_t> reserve = nullopt) {
         uint64_t bound = max(reserve.value_or(reserved_), written_);
-        string data = Json{{"id", id_}, {"acked", acked}, {"reserved", bound}}.dump() + "\n";
+        string data = metadataLocked(acked, bound);
         // A failed durable write may have renamed successfully. Never let a
         // later lazy save lower that possible on-disk bound.
         written_ = bound;
@@ -546,12 +618,16 @@ private:
     // last line (killed mid-append) is cut off; images without a line are
     // removed.
     void open(const string& initialId) {
+        lock_guard<mutex> lock(mu_);
         error_code ec;
         fs::create_directories(dir_, ec);
         uint64_t acked = 0;
-        bool upgrade = false;
+        bool upgrade = false, clean = false;
+        Json metadata;
         if (ifstream in(dir_ / "spool.json"); in) {
-            Json j = jsafe::parse(in);
+            metadata = jsafe::parse(in);
+            const Json& j = metadata;
+            clean = jsafe::boolean(j, "clean");
             id_ = jsafe::str(j, "id");
             acked = j.contains("acked") && j["acked"].is_number_unsigned() ? jsafe::u64(j, "acked") : 0;
             if (acked > kDiskSeq) acked = 0;
@@ -563,6 +639,8 @@ private:
         if (id_.empty()) {
             id_ = initialId;
             acked = reserved_ = written_ = 0;
+            metadata = Json();
+            clean = false;
             upgrade = false;   // a new identity can continue directly from its rows
         }
         savedAcked_ = acked;
@@ -595,6 +673,7 @@ private:
             segs_.push_back(std::move(g));
         }
         uint64_t lastRow = 0, unreadableLast = 0;
+        optional<size_t> newestRows;
         for (size_t i = 0; i < segs_.size(); ++i) {
             Seg& g = segs_[i];
             bool newest = i + 1 == segs_.size();
@@ -611,7 +690,10 @@ private:
                 continue;
             }
             uint64_t last = *row;
-            if (last > 0) lastRow = max(lastRow, last);
+            if (last > 0) {
+                lastRow = max(lastRow, last);
+                newestRows = i;
+            }
             uint64_t end = last > 0 ? last : g.first - 1;
             if (newest || end != segs_[i + 1].first - 1) g.last = end;
             // File mtime is the last intake time. A record's `at` can be
@@ -625,12 +707,75 @@ private:
         uint64_t strayFrom = lastRow == 0 ? lower : lastRow + 1;
         if (upgrade) reserved_ = min(kMaxSeq, max(lastRow + 1 + kSeqBlock, acked + 1));
         nextSeq_ = max({lastRow + 1, unreadableLast + 1, reserved_, lower});
+        for (const auto& entry : jsafe::array(metadata, "skipped")) {
+            if (!entry.is_array() || entry.size() != 2 ||
+                !entry[0].is_number_unsigned() || !entry[1].is_number_unsigned()) continue;
+            uint64_t a = entry[0].get<uint64_t>(), b = entry[1].get<uint64_t>();
+            if (a == 0 || a > b || b > kDiskSeq || b >= nextSeq_) continue;
+            skipped_.add(a, b);
+            boundSkipped(skipped_);
+        }
+        records::RangeSet storedSkipped = skipped_;
+        if (!clean) {
+            uint64_t a = max(lastRow + 1, reserved_ > kSeqBlock ? reserved_ - kSeqBlock : 1);
+            uint64_t end = min(reserved_, nextSeq_);
+            if (a < end) skipped_.add(a, end - 1);
+        }
+        records::RangeSet holes;
+        bool readable = true;
+        if (segs_.empty()) holes.add(1, nextSeq_ - 1);
+        for (size_t i = 0; i < segs_.size(); ++i) {
+            if (segs_[i].unreadable) { readable = false; break; }
+            uint64_t end = i + 1 < segs_.size() ? segs_[i + 1].first : nextSeq_;
+            if (lastOf(i) + 1 < end) holes.add(lastOf(i) + 1, end - 1);
+        }
+        records::RangeSet clipped;
+        if (readable) {
+            for (auto [a, b] : skipped_.r) {
+                for (auto [lo, hi] : holes.r) {
+                    if (lo > b) break;
+                    if (hi < a) continue;
+                    clipped.add(max(a, lo), min(b, hi));
+                    boundSkipped(clipped);
+                }
+            }
+        }
+        for (size_t i = 0; i < segs_.size() && !clipped.r.empty(); ++i) {
+            uint64_t last = lastOf(i);
+            uint64_t end = i + 1 < segs_.size() ? segs_[i + 1].first : nextSeq_;
+            bool check = newestRows && i == *newestRows &&
+                         clipped.countIn(lastRow + 1, nextSeq_ - 1) > 0;
+            if (i + 1 < segs_.size() && storedSkipped.countIn(last + 1, end - 1) > 0 &&
+                clipped.countIn(last + 1, end - 1) > 0) check = true;
+            if (!check) continue;
+            // A last row below an earlier seq does not prove a gap. A file far
+            // over the segment size is not one the writer made: not read.
+            bool valid = segs_[i].bytes >= 0 && segs_[i].bytes <= kSegmentBytes * 4;
+            ifstream in;
+            if (valid) in.open(dir_ / segs_[i].name, ios::binary);
+            for (string line; valid && getline(in, line);)
+                valid = jsafe::u64(jsafe::parse(line, jsafe::kMaxStoredNesting), "seq") <= last;
+            if (!valid || !in.eof() || in.bad()) clipped.clear();
+        }
+        skipped_ = std::move(clipped);
         if (!segs_.empty() && segs_.back().last == nextSeq_ - 1) segs_.back().last.reset();
         if (nextSeq_ > lastRow + 1) {
+            string declared;
+            if (skipped_.countIn(lastRow + 1, nextSeq_ - 1) == nextSeq_ - lastRow - 1)
+                declared = " and declared to the fleet server";
+            else {
+                for (auto [a, b] : skipped_.r) {
+                    a = max(a, lastRow + 1);
+                    b = min(b, nextSeq_ - 1);
+                    if (a <= b) declared += "; seqs " + to_string(a) + ".." + to_string(b) +
+                                           " are declared to the fleet server";
+                }
+            }
             logNotice("anchorbolt") << "[records] spool continues at seq " << nextSeq_
                 << "; seqs " << lastRow + 1 << ".." << nextSeq_ - 1
-                << " were reserved before the restart and are skipped";
+                << " were reserved before the restart and are skipped" << declared;
         }
+        // nextSeq_ is at least the loaded bound, so this writes the new reservation and skipped ranges.
         if (nextSeq_ <= kMaxSeq - kSeqBlock) reserveLocked();
         // Images: count them toward their segment; drop strays.
         for (auto& e : fs::directory_iterator(dir_, ec)) {
@@ -658,6 +803,7 @@ private:
     uint64_t nextSeq_ = 1;
     uint64_t reserved_ = 0;     // durable bound; adds may pass it while writes fail
     uint64_t written_ = 0;      // highest bound attempted since open or clean stop
+    records::RangeSet skipped_, skippedDone_, skippedGivenUp_;
     vector<Seg> segs_;
     deque<Rec> recent_;        // this session's records of the last kLiveWindowMs
     bool writeFailing_ = false;
@@ -1077,6 +1223,9 @@ public:
         acked_ = 0;       // the new identity: the server holds none of it
         done_.clear();
     }
+    records::RangeSet skipped(uint64_t) const override { return {}; }
+    void settleSkipped(const records::RangeSet&, const records::RangeSet&, bool) override {}
+    void forgetSkipped() override {}
     bool save(uint64_t) override { return true; }
     void syncAll() override {}
     void closeClean() override {}
@@ -1376,6 +1525,13 @@ int cmdSpoolSelftest(const vector<string>&) {
             if (!fileutil::writeAtomic(path, data)) throw runtime_error("cannot truncate test segment");
         };
         auto add = [](RecordStore& spool) { spool.add("heartbeat", Json{{"now", 123}}); };
+        // Existing retention cases model a full reply from an older server.
+        auto settleRows = [](RecordSpool& spool, uint64_t acked) {
+            records::RangeSet done;
+            if (acked) done.add(1, acked);
+            spool.settleSkipped(done, spool.skipped(spool.lastSeq() + 1), true);
+            spool.settle(acked);
+        };
         vector<unsigned char> jpg{0xff, 0xd8, 0xff, 0xd9};
         vector<string> reports, skipsLogged, recoveries, dirFailures, dirRecoveries, limitReports;
         auto listener = getLogger().onLog.listen([&](LogEventArgs& e) {
@@ -1487,7 +1643,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             if (empty) {
                 RecordSpool spool(dir, 0, 0, randomId());
                 add(spool);
-                spool.settle(6);
+                settleRows(spool, 6);
             }
             fs::path old = segments(dir).back();
             keepLines(old, empty ? 0 : 5);
@@ -1499,10 +1655,10 @@ int cmdSpoolSelftest(const vector<string>&) {
                    paths.size() == 2 && paths.back() != old &&
                    jsafe::u64(jsafe::parseOrThrow(lines(paths.back()).at(0), jsafe::kMaxStoredNesting), "seq") == first);
             if (test == "settle") {
-                spool.settle(5);
+                settleRows(spool, 5);
                 expect("f. settling the old rows advances from past the skip",
                        !fs::exists(old) && spool.from() == first);
-                spool.settle(first);
+                settleRows(spool, first);
                 expect("f. the newest segment always stays", segments(dir).size() == 1);
             } else {
                 records::RangeSet done;
@@ -1530,7 +1686,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             expect("h. " + test + ": two restarts retain all three segments",
                    segments(dir).size() == 3 && spool.from() == 1 && second == 1001 && third == 2001);
             if (test == "settle") {
-                spool.settle(5);
+                settleRows(spool, 5);
                 expect("h. settling the oldest rows after two restarts advances to the second segment",
                        !fs::exists(oldest) && spool.from() == second && segments(dir).size() == 2);
             } else {
@@ -1577,10 +1733,10 @@ int cmdSpoolSelftest(const vector<string>&) {
             }
             RecordSpool spool(dir, 0, 0, randomId());
             add(spool);
-            spool.settle(1);
+            settleRows(spool, 1);
             expect("i. corrupt older tail: settling before the image retains its segment",
                    fs::exists(old) && fs::exists(dir / "spool" / "img-2.jpg") && spool.from() == 1);
-            spool.settle(2);
+            settleRows(spool, 2);
             expect("i. corrupt older tail: settling the image drops its segment", !fs::exists(old));
         }
 
@@ -1841,7 +1997,7 @@ int cmdSpoolSelftest(const vector<string>&) {
                 expect("k. minute retry finds all recovered rows behind the backlog cursor",
                        rows.size() == 3 && rows.front().seq == 1 && rows.back().seq == 3 && !spool.segs_.front().unreadable &&
                        spool.segs_.front().bytes == (int64_t)fs::file_size(old));
-                spool.settle(3);
+                settleRows(spool, 3);
                 expect("k. settling recovered rows drops the segment and advances from",
                        !fs::exists(old) && spool.from() == next);
             } else {
@@ -1872,7 +2028,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             add(spool);
             expect("k. unreadable segment with reserved " + value + " resumes above all 1500 rows",
                    spool.lastSeq() > 1500 && segments(dir).size() == 2);
-            spool.settle(1001);
+            settleRows(spool, 1001);
             expect("k. unreadable segment with reserved " + value + " survives settle(1001)",
                    fs::exists(old) && spool.from() == 1 && !spool.segs_.front().last);
         }
@@ -1895,7 +2051,7 @@ int cmdSpoolSelftest(const vector<string>&) {
                 spool.addImage("thumb", "", jpg);
                 first = spool.lastSeq();
                 old = segments(dir).back();
-                spool.settle(1);
+                settleRows(spool, 1);
             }
             // The damaged file is already an older segment at the restart.
             {
@@ -1908,11 +2064,11 @@ int cmdSpoolSelftest(const vector<string>&) {
             {
                 RecordSpool spool(dir, 0, 0, randomId());
                 add(spool);
-                spool.settle(0);
+                settleRows(spool, 0);
                 expect(string("k. ") + (unreadable ? "unreadable" : "below-first") + " older segment and its image survive settle(0)",
                        fs::exists(old) && spool.from() == first &&
                        fs::exists(dir / "spool" / ("img-" + to_string(first) + ".jpg")));
-                spool.settle(spool.lastSeq() - 1);
+                settleRows(spool, spool.lastSeq() - 1);
                 expect("k. unknown end retains the next.first - 1 settle rule", !fs::exists(old));
             }
         }
@@ -2037,6 +2193,321 @@ int cmdSpoolSelftest(const vector<string>&) {
                    reports.size() == count && segments(oldAt).size() == 2);
         }
 
+
+        auto writeMeta = [&](const fs::path& dir, const Json& j) {
+            if (!fileutil::writeAtomic(dir / "spool" / "spool.json", j.dump()))
+                throw runtime_error("cannot write skipped test metadata");
+        };
+        auto ranges = [](initializer_list<pair<uint64_t, uint64_t>> values) {
+            records::RangeSet out;
+            for (auto [a, b] : values) out.add(a, b);
+            return out;
+        };
+        auto isSkipped = [&](RecordSpool& spool, const records::RangeSet& want) {
+            return spool.skipped(spool.lastSeq() + 1).r == want.r;
+        };
+        {
+            RecordSpool spool(root / "gone-fresh", 0, 0, randomId());
+            add(spool);
+            expect("o. fresh spool declares nothing", isSkipped(spool, {}) && !meta(root / "gone-fresh").contains("skipped"));
+        }
+        for (const string& mode : {string("newest"), string("empty-tail"), string("older"), string("older-no-range")}) {
+            for (bool damaged : {false, true}) {
+                string test = mode + (damaged ? "-lower-last" : "-unparsable-middle");
+                fs::path dir = root / ("gone-" + test);
+                {
+                    RecordSpool spool(dir, 0, 0, randomId());
+                    for (int i = 0; i < 4; ++i) add(spool);
+                }
+                auto old = segments(dir).front();
+                auto rows = lines(old);
+                if (damaged) {
+                    Json j = jsafe::parseOrThrow(rows.back(), jsafe::kMaxStoredNesting);
+                    j["seq"] = uint64_t(2);
+                    rows.back() = j.dump();
+                } else {
+                    rows.insert(rows.begin() + 2, "{unparsable");
+                }
+                string data;
+                for (auto& row : rows) data += row + "\n";
+                if (!fileutil::writeAtomic(old, data)) throw runtime_error("cannot write skipped test rows");
+                Json j = meta(dir);
+                j["reserved"] = uint64_t(1001);
+                bool older = mode == "older" || mode == "older-no-range";
+                if (mode != "newest") {
+                    string next;
+                    if (older) {
+                        next = Json{{"seq", uint64_t(1001)}, {"kind", "heartbeat"},
+                                    {"at", unixMs()}, {"data", Json::object()}}.dump() + "\n";
+                        j["reserved"] = uint64_t(2001);
+                        if (mode == "older") j["skipped"] = ranges({{3, 1000}}).toJson();
+                    }
+                    if (!fileutil::writeAtomic(dir / "spool" / RecordSpool::segName(1001), next))
+                        throw runtime_error("cannot write skipped test segment");
+                }
+                writeMeta(dir, j);
+                RecordSpool spool(dir, 0, 0, randomId());
+                records::RangeSet want;
+                if (!damaged || mode == "older-no-range") {
+                    if (mode != "older-no-range") want.add(5, 1000);
+                    if (older) want.add(1002, 2000);
+                }
+                expect("o. " + test + ": declarations require a checked gap",
+                       spool.skipped_.r == want.r && isSkipped(spool, want));
+                auto backlog = spool.backlog({}, 100);
+                bool safe = backlog.size() == (older ? 5 : 4), foundThree = false;
+                for (auto& row : backlog) {
+                    safe = safe && !spool.skipped_.contains(row.seq);
+                    if (row.seq == 3) foundThree = true;
+                }
+                expect("o. " + test + ": backlog retains row 3 and no row is declared", safe && foundThree);
+                expect("o. " + test + ": numbering and segment contents stay unchanged",
+                       spool.lastSeq() == (older ? 2000 : 1000) && lines(old) == rows);
+            }
+        }
+        for (int crashes : {1, 2, 3}) {
+            for (bool rowsBetween : {false, true}) {
+                fs::path dir = root / ("gone-crashes-" + to_string(crashes) + (rowsBetween ? "-rows" : "-empty"));
+                records::RangeSet want;
+                uint64_t lastRow = 0;
+                for (int run = 0; run <= crashes; ++run) {
+                    RecordSpool spool(dir, 0, 0, randomId());
+                    if (run == 0 || rowsBetween || run == crashes) { add(spool); lastRow = spool.lastSeq(); }
+                    if (run < crashes) want.add(lastRow + 1, reserved(dir) - 1);
+                    else {
+                        expect("o. " + to_string(crashes) + " crashes" + (rowsBetween ? " with rows" : " without rows") + " merge exactly",
+                               isSkipped(spool, want) && spool.skipped_.r == want.r &&
+                               jsafe::array(meta(dir), "skipped") == want.toJson());
+                    }
+                }
+            }
+        }
+        for (bool lost : {false, true}) {
+            fs::path dir = root / (lost ? "gone-clean-lost" : "gone-clean");
+            {
+                RecordSpool spool(dir, 0, 0, randomId());
+                for (int i = 0; i < 7; ++i) add(spool);
+                if (lost) keepLines(segments(dir).back(), 2);
+                spool.closeClean();
+                expect("o. clean marker is written", jsafe::boolean(meta(dir), "clean"));
+            }
+            RecordSpool spool(dir, 0, 0, randomId());
+            add(spool);
+            expect("o. clean reopen declares nothing, including lost rows", isSkipped(spool, {}) && !meta(dir).contains("clean"));
+        }
+        for (bool upgrade : {false, true}) {
+            fs::path dir = root / (upgrade ? "gone-upgrade" : "gone-loss");
+            {
+                RecordSpool spool(dir, 0, 0, randomId());
+                for (int i = 0; i < 5; ++i) add(spool);
+            }
+            Json j = meta(dir);
+            if (upgrade) j.erase("reserved");
+            else j["reserved"] = uint64_t(2201);
+            writeMeta(dir, j);
+            RecordSpool spool(dir, 0, 0, randomId());
+            add(spool);
+            expect(upgrade ? "o. older metadata skips exactly 1000" : "o. losses below R - 1000 are never declared",
+                   isSkipped(spool, upgrade ? ranges({{6, 1005}}) : ranges({{1201, 2200}})));
+            expect("o. restart log names the declared portion",
+                   skipsLogged.back().find(upgrade ? "are skipped and declared to the fleet server" :
+                       "are skipped; seqs 1201..2200 are declared to the fleet server") != string::npos);
+        }
+        for (const string& mode : {string("covered"), string("ignored"), string("partial"), string("cap")}) {
+            fs::path dir = root / ("gone-settle-" + mode);
+            { RecordSpool spool(dir, 0, 0, randomId()); add(spool); }
+            RecordSpool spool(dir, 0, mode == "cap" ? 1 : 0, randomId());
+            add(spool);
+            auto sent = spool.skipped(spool.lastSeq());
+            auto old = segments(dir).front();
+            spool.settle(1);
+            expect("o. " + mode + ": unsettled hole keeps the front segment", fs::exists(old) && spool.from() == 1);
+            records::RangeSet done = ranges({{1, 1}, {1001, 1001}});
+            if (mode == "covered") done.add(2, 1000);
+            spool.settleSkipped(done, sent, mode == "covered" || mode == "ignored");
+            expect("o. " + mode + ": reply settles only coverage or a full 200",
+                   isSkipped(spool, mode == "partial" || mode == "cap" ? sent : records::RangeSet{}));
+            if (mode == "partial") {
+                spool.settle(1);
+                expect("o. 507 keeps the segment and declaration", fs::exists(old) && isSkipped(spool, sent));
+                done.add(2, 1000);
+                spool.settleSkipped(done, sent, false);
+            }
+            if (mode == "cap") spool.enforceCap(done);
+            else spool.settle(1);
+            spool.save(1);
+            expect("o. " + mode + ": segment drop removes the range on the next save",
+                   !fs::exists(old) && spool.from() == 1001 && spool.skipped_.r.empty() && !meta(dir).contains("skipped"));
+        }
+        {
+            fs::path dir = root / "gone-persistence";
+            { RecordSpool spool(dir, 0, 0, randomId()); add(spool); }
+            records::RangeSet want = ranges({{2, 1000}});
+            {
+                RecordSpool spool(dir, 0, 0, randomId());
+                add(spool);
+                spool.save(1);
+                expect("o. save retains declarations", jsafe::array(meta(dir), "skipped") == want.toJson());
+                auto held = ranges({{1, 1001}});
+                spool.settleSkipped(held, want, true);
+                expect("o. covered declaration is settled", isSkipped(spool, {}));
+                spool.settleSkipped(ranges({{1, 1}}), {}, false);
+                expect("o. lost server position makes it pending again", isSkipped(spool, want));
+                spool.settleSkipped(ranges({{1, 1}, {1001, 1001}}), want, true);
+                expect("o. ignored field is given up", isSkipped(spool, {}));
+                spool.settleSkipped(ranges({{1, 1}}), {}, false);
+                expect("o. giving up belongs to the server view", isSkipped(spool, want));
+                spool.settleSkipped(held, want, true);
+                spool.newId();
+                expect("o. newId keeps declarations pending and saved", isSkipped(spool, want) && jsafe::array(meta(dir), "skipped") == want.toJson());
+                spool.closeClean();
+                expect("o. closeClean retains declarations", jsafe::array(meta(dir), "skipped") == want.toJson());
+            }
+            {
+                RecordSpool spool(dir, 0, 0, randomId());
+                expect("o. declarations survive clean reopen", isSkipped(spool, want));
+                spool.forgetSkipped();
+                spool.save(0);
+                expect("o. forgetting declarations persists on save", isSkipped(spool, {}) && !meta(dir).contains("skipped"));
+            }
+        }
+        {
+            fs::path dir = root / "gone-many";
+            { RecordSpool spool(dir, 0, 0, randomId()); add(spool); }
+            Json j = meta(dir);
+            j["reserved"] = uint64_t(5001);
+            j["clean"] = true;
+            j["skipped"] = Json::array();
+            for (uint64_t n = 1500; n > 0; --n) j["skipped"].push_back(Json::array({n * 2, n * 2}));
+            writeMeta(dir, j);
+            RecordSpool spool(dir, 0, 0, randomId());
+            add(spool);
+            expect("o. only the highest 1024 file ranges are kept", spool.skipped_.r.size() == 1024 &&
+                   spool.skipped_.r.front().first == 954 && spool.skipped_.r.back().second == 3000);
+            records::RangeSet done;
+            size_t count = 0;
+            uint64_t next = 954;
+            while (true) {
+                auto sent = spool.skipped(spool.lastSeq());
+                if (sent.r.empty()) break;
+                expect("o. pending ranges go lowest first, 64 at a time", sent.r.size() == 64 && sent.r.front().first == next);
+                for (auto [a, b] : sent.r) done.add(a, b);
+                count += sent.r.size();
+                next = sent.r.back().second + 2;
+                spool.settleSkipped(done, sent, false);
+            }
+            expect("o. every pending range is eventually declared", count == 1024);
+            spool.newId();
+            expect("o. batch top excludes ranges ending at or above it", spool.skipped(954).r.empty() && spool.skipped(955).r.size() == 1);
+            // Model from advancing into a declaration.
+            spool.skipped_ = ranges({{1, 5}});
+            expect("o. declarations are clipped strictly above from", spool.skipped(100).r == ranges({{2, 5}}).r);
+        }
+        vector<string> malformed = {
+            "null", "{}", "false", "42", "\"ranges\"", "[null,{},[],[1],[1,2,3]]",
+            "[[\"3\",4],[-1,4],[3,4.5],[0,4],[4,3],[3,true]]",
+            "[[1003,2000],[3,1000],[4,8],[2,1003],[2002,3000]]",
+            "[[1,3000]]", "[[1,576460752303423488]]",
+            "[[3,576460752303423489],[3,18446744073709551615],[3,18446744073709551616]]",
+            "[[3,3001],[3002,4000]]", string(70, '[') + "1" + string(70, ']')
+        };
+        string longList = "[";
+        for (int i = 0; i < 12000; ++i) longList += (i ? "," : "") + string("[1,3000]");
+        malformed.push_back(longList + "]");
+        malformed.push_back("[[3,4],false,[5,-1],[6,\"7\"],null,[8,7],[0,2],[5,6.5],[8,3001]]");
+        for (size_t i = 0; i < malformed.size(); ++i) {
+            fs::path dir = root / ("gone-malformed-" + to_string(i));
+            fs::create_directories(dir / "spool");
+            for (uint64_t first : {uint64_t(1), uint64_t(1001), uint64_t(2001)}) {
+                string data;
+                for (uint64_t seq : {first, first + 1})
+                    data += Json{{"seq", seq}, {"kind", "heartbeat"}, {"at", unixMs()}, {"data", Json::object()}}.dump() + "\n";
+                if (!fileutil::writeAtomic(dir / "spool" / RecordSpool::segName(first), data))
+                    throw runtime_error("cannot write skipped test rows");
+            }
+            string metadata = "{\"id\":\"skipped-test\",\"reserved\":3001,\"skipped\":" + malformed[i] + "}";
+            if (!fileutil::writeAtomic(dir / "spool" / "spool.json", metadata))
+                throw runtime_error("cannot write malformed skipped test metadata");
+            RecordSpool spool(dir, 0, 0, randomId());
+            auto rows = spool.backlog({}, 100);
+            bool safe = rows.size() == 6;
+            for (auto& row : rows) safe = safe && !spool.skipped_.contains(row.seq);
+            expect("o. malformed skipped " + to_string(i) + " preserves every row and never declares one", safe);
+            records::RangeSet want = ranges({{2003, 3000}});
+            if (i == 7 || i == 8 || i == 13) want = ranges({{3, 1000}, {1003, 2000}, {2003, 3000}});
+            if (i == 12) want.clear();   // excessive nesting rejects the metadata, including its identity
+            if (i == 14) want.add(3, 4);
+            expect("o. malformed skipped " + to_string(i) + " ignores invalid entries and clips valid ones",
+                   spool.skipped_.r == want.r);
+        }
+        {
+            fs::path dir = root / "gone-disk-limit";
+            { RecordSpool spool(dir, 0, 0, randomId()); add(spool); }
+            Json j = meta(dir);
+            j["acked"] = RecordSpool::kDiskSeq;
+            j["reserved"] = RecordSpool::kDiskSeq;
+            j["skipped"] = ranges({{1, RecordSpool::kDiskSeq}}).toJson();
+            writeMeta(dir, j);
+            RecordSpool spool(dir, 0, 0, randomId());
+            auto rows = spool.backlog({}, 100);
+            expect("o. a declaration covering 1..2^59 excludes the stored row",
+                   spool.skipped_.r == ranges({{2, RecordSpool::kDiskSeq}}).r && rows.size() == 1 && rows[0].seq == 1);
+        }
+        for (const string& value : {string("false"), string("1"), string("\"true\""), string("[]"), string("{}")}) {
+            fs::path dir = root / ("gone-clean-type-" + to_string(checks));
+            { RecordSpool spool(dir, 0, 0, randomId()); add(spool); }
+            Json j = meta(dir);
+            j["clean"] = jsafe::parseOrThrow(value);
+            writeMeta(dir, j);
+            RecordSpool spool(dir, 0, 0, randomId());
+            add(spool);
+            expect("o. only boolean true is a clean stop: " + value, isSkipped(spool, ranges({{2, 1000}})));
+        }
+        {
+            fs::path dir = root / "gone-no-id";
+            { RecordSpool spool(dir, 0, 0, randomId()); add(spool); }
+            Json j = meta(dir);
+            j.erase("id");
+            j["skipped"] = ranges({{2, 1000}}).toJson();
+            writeMeta(dir, j);
+            RecordSpool spool(dir, 0, 0, randomId());
+            expect("o. missing identity ignores declarations", spool.skipped_.r.empty());
+        }
+        if (canChmod) {
+            fs::path dir = root / "gone-reserve-failure";
+            { RecordSpool spool(dir, 0, 0, randomId()); add(spool); }
+            auto perms = fs::status(dir / "spool").permissions();
+            fs::permissions(dir / "spool", fs::perms::owner_read | fs::perms::owner_exec);
+            {
+                RecordSpool spool(dir, 0, 0, randomId());
+                expect("o. failed durable reservation keeps declarations in memory",
+                       spool.reserveFailing_ && spool.skipped_.r == ranges({{2, 1000}}).r);
+                fs::permissions(dir / "spool", perms);
+                add(spool);
+                expect("o. failed reservation declarations still go with a batch", isSkipped(spool, ranges({{2, 1000}})));
+            }
+        } else {
+            ++skips;
+            cout << "SKIP o. failed skipped reservation (requires POSIX non-root)" << endl;
+        }
+        if (canChmod) {
+            fs::path dir = root / "gone-unreadable";
+            { RecordSpool spool(dir, 0, 0, randomId()); add(spool); }
+            { RecordSpool spool(dir, 0, 0, randomId()); add(spool); }
+            auto old = segments(dir).front();
+            auto perms = fs::status(old).permissions();
+            fs::permissions(old, fs::perms::none);
+            {
+                RecordSpool spool(dir, 0, 0, randomId());
+                add(spool);
+                expect("o. unreadable segment suppresses every declaration", spool.skipped_.r.empty() && isSkipped(spool, {}));
+            }
+            fs::permissions(old, perms);
+        } else {
+            ++skips;
+            cout << "SKIP o. unreadable skipped segment (requires POSIX non-root)" << endl;
+        }
+
         fs::path memory = root / "memory";
         fs::create_directory(memory);
         fs::path cwd = fs::current_path();
@@ -2054,6 +2525,9 @@ int cmdSpoolSelftest(const vector<string>&) {
             spool.save(1);
             spool.syncAll();
             spool.closeClean();
+            spool.settleSkipped(ranges({{1, 2}}), ranges({{3, 4}}), true);
+            spool.forgetSkipped();
+            expect("o. memory store has no skipped declarations", spool.skipped(100).r.empty());
         }
         {
             MemoryStore spool(1024 * 1024, 0, true, randomId());

@@ -124,7 +124,7 @@ nothing — the records go out when the server is reachable again:
 
 ```
 <log dir>/spool/
-├── spool.json                  # {"id": <random>, "acked": <seq>, "reserved": <seq>} — identity + confirmed position + reservation
+├── spool.json                  # {"id": <random>, "acked": <seq>, "reserved": <seq>, "skipped"?, "clean"?} — identity + confirmed position + reservation
 ├── rec-0000000000000001.jsonl  # one record per line: {"seq","at","kind","data"}
 ├── rec-0000000000001207.jsonl  #   a new segment every 1 MiB or hour
 └── img-1210.jpg                # the JPEG of a thumb / image record
@@ -161,8 +161,8 @@ once every 10 seconds, and recovery is logged.
 Directory-sync failure and recovery are reported separately: rows are
 written, but may not survive power loss until the directory sync works.
 Skipped seqs leave no lasting hole: the next record starts a new segment;
-once the server holds the old segment's rows, it is deleted and `from`
-moves past the gap. An unreadable
+once the server holds the old segment's rows and has been told of the gap
+(below), it is deleted and `from` moves past the gap. An unreadable
 segment (including a last seq below its filename's first seq) keeps its
 images and holds back the server's position. It is retried about once a
 minute; if it stays unreadable, the cap eventually drops it, reported as
@@ -171,6 +171,32 @@ an unreadable segment with rows unknown. Numbering past it uses
 strict bound unless appends to that segment failed for a long time while
 numbering continued; the exception matters only when that failure, an
 unreadable segment and missing/damaged `reserved` coincide.
+
+**Skipped seqs are declared.** The rest of a block that a restart skips is
+kept in `spool.json` (`skipped`: `[[a, b], …]`, in the same write as the new
+bound) and goes to the server as `gone` with the next newer records, so
+the server does not count unused numbers as missing records. A range is
+declared until a reply shows it settled, also across further restarts and
+while the server is away; with more than 64 ranges the lowest go first, the
+others in the next requests, and past 1,024 the oldest are forgotten. The venue
+declares only what it can tell is without a record: from the last row it has, but
+not below R − 1000 (those numbers had been handed out), clipped to the holes
+between the rows in the spool. A start that finds a segment unreadable, or the
+rows before such a gap out of order, declares nothing and forgets the ranges. After a clean stop (`clean`) R is exact, so nothing is added. A spool
+from 0.13 or older has no `reserved`; the 1000 numbers its first start skips
+are declared the same way. If the server rejects a request with a declaration
+(400), the venue sends it once more without; when that one is taken, it logs
+this and forgets the ranges. It also stops declaring a range when a server
+takes the whole request but does not settle it.
+
+What this cannot tell: after a crash, a kill or a power loss, a number of the last
+block that was used for a record whose row never reached the disk looks
+like an unused one. If that record had not been sent either, it is lost and no
+`note` says so. On Linux/macOS a power loss can do this to about the last
+minute of non-event records, on Windows also to events; a venue that could not
+write its spool (disk full) can lose this way what it had not sent when it was
+killed. What a declaration settled is in the server's log and, since serve
+started, in `settled.gone` of `/api/apps`.
 
 Damaged metadata is recovered in place. Unparseable `spool.json` or a
 missing id gives retained rows a new identity and continues numbering from
@@ -223,7 +249,9 @@ without rows, but are not refused (see Notifications). The venue takes the
 server's position as the truth: if it is ahead of what the venue saved,
 nothing is sent twice; if it is behind (the data folder was restored from an older copy), the venue sends again what it
 still has from there and logs it. Seqs below `from` are gone from the venue
-and are settled as such. A spool with a new id (a reinstalled machine) starts
+and are settled as such; those never received and not declared by the venue
+(`gone`) are told in a `note`, except on the first request of a new spool
+([gone](PROTOCOL.md#post-apivapprecords)). A spool with a new id (a reinstalled machine) starts
 a new sequence on the server.
 
 **Time is measured as elapsed time.** The venue stamps each record when it is

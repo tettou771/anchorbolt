@@ -62,6 +62,11 @@ public:
     virtual vector<SpoolRec> backlog(const records::RangeSet& done, size_t maxRecs) = 0;
     // The JPEG of a thumb/image record (false = gone).
     virtual bool blob(uint64_t seq, string& out) = 0;
+    // Skipped reservation ranges pending for a batch ending at `top`.
+    virtual records::RangeSet skipped(uint64_t top) const = 0;
+    // Refresh coverage from this reply; a full reply may ignore the field.
+    virtual void settleSkipped(const records::RangeSet& done, const records::RangeSet& sent, bool full) = 0;
+    virtual void forgetSkipped() = 0;
     // The server holds every record up to `acked`.
     virtual void settle(uint64_t acked) = 0;
     // Apply the caps (age, size) and report what was dropped unsent; `done`
