@@ -158,7 +158,7 @@ class H(http.server.BaseHTTPRequestHandler):
             shot[0] += 1
             jpg = b"\xff\xd8" + ("shot %d %f" % (shot[0], time.time())).encode() + b"\xff\xd9"
             if os.path.exists(os.environ.get("APP_BIGSHOT", "/nonexistent")):
-                jpg = jpg[:-2] + b"\0" * (1536 * 1024) + b"\xff\xd9"   # 1.5 MiB
+                jpg = jpg[:-2] + b"\0" * (1536 * 1024 - len(jpg)) + b"\xff\xd9"   # 1.5 MiB
             res = {"content": [{"type": "image", "mimeType": "image/jpeg",
                                 "data": base64.b64encode(jpg).decode()},
                                {"type": "text", "text": json.dumps({"width": 64, "height": 48})}]}
@@ -1440,6 +1440,26 @@ RC=$?
 kill $STUB_PID; ab_wait_or_fail $STUB_PID 20; wait $STUB_PID 2>/dev/null; STUB_PID=
 expect "no /api/v: whoami fails clearly ($RC)" "$RC $(cat "$T/old2.log")" \
     '^1 .*whoami failed \(HTTP 404\): this server has no /api/v venue endpoints'
+
+# Empty image omissions settle without files or names; other fields are ignored.
+OTOKEN=$("$SBIN" token agent new omitted --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+python3 -I "$WIRE" frames "$T/omitted.bin" '{'"$AB_PROTO_JSON"',"version":"'$VER'","spool":"omitted","from":1,"sentAt":'$NOWMS'}' \
+    '{"seq":1,"at":'$NOWMS',"kind":"thumb","omitted":"too_large","size":1572864}' - \
+    '{"seq":2,"at":'$NOWMS',"kind":"image","name":"absent","omitted":"unknown","size":1572864}' - \
+    '{"seq":3,"at":'$NOWMS',"kind":"image","name":"present","omitted":"too_large","size":1572864}' "@$T/m-cam1.jpg"
+OMITTED_REPLY=$(curl -s -w ' %{http_code}' -H "Authorization: Bearer $OTOKEN" \
+    -H 'Content-Type: application/vnd.anchorbolt.frames' --data-binary "@$T/omitted.bin" "$URL/api/v/omitted/records")
+expect "omitted and unknown empty images settled and refused" "$OMITTED_REPLY" '"refused":\[1,2\].*"seq":3.* 200$'
+expect "only known empty omission counted, only nonempty name created" \
+    "$(curl -s "$URL/api/apps" | jq -c '.[] | select(.id == "omitted") | [.settled, (.images | keys)]')" \
+    '^\[\{"from":0,"gone":0,"omitted":1,"ranges":1\},\["present"\]\]$'
+expect "omitted thumb has no file" "$(find "$DATA/apps/omitted/thumbs" -name '*.jpg' 2>/dev/null | ab_count)" '^0$'
+expect "omitted produces one aggregate line" \
+    "$(grep -c "'omitted': the venue did not deliver 1 image(s), too large for the path to this server (largest 1572864 bytes)" "$T/serve.log")" '^1$'
+expect "unknown omission still reports empty image" \
+    "$(grep -c "record 2 .*from 'omitted' refused: empty image" "$T/serve.log")" '^1$'
+expect "known omission has no per-record empty-image line" \
+    "$(grep -c "record 1 .*from 'omitted' refused: empty image" "$T/serve.log")" '^0$'
 [ $FF -eq 0 ] && result PASS "i. the venue wire by hand" || result FAIL "i. the venue wire by hand ($FF)"
 
 
@@ -1621,6 +1641,186 @@ rm -f "$T/bigshot" "$T/limit"
 kill $LIMIT_PID; ab_wait_or_fail $LIMIT_PID 20; wait $LIMIT_PID 2>/dev/null; LIMIT_PID=
 [ $FF -eq 0 ] && result PASS "l. a lowered proxy limit: the measure is taken again, the big record held" \
               || result FAIL "l. a lowered proxy limit: the measure is taken again, the big record held ($FF)"
+
+log "q. oversize images give up without delaying heartbeats, survive restart, and recover"
+FF=0
+QCASE=$T/oversize
+mkdir -p "$QCASE/app"
+cp "$T/app/smokeapp" "$QCASE/app/smokeapp"
+QTOKEN=$("$SBIN" token agent new oversize --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+echo $((1024 * 1024)) > "$T/limit"
+touch "$T/bigshot"
+python3 -I "$T/limit.py" "$LIMIT_PORT" "$PORT" "$T/limit" &
+LIMIT_PID=$!; ab_track_pid "$LIMIT_PID"
+sleep 1
+cat > "$QCASE/check.py" <<'PY'
+import hashlib, json, os, pathlib, sys, time, urllib.request
+mode, root, data, url = sys.argv[1:5]
+root, data = pathlib.Path(root), pathlib.Path(data)
+spool = root / 'logs/spool'
+server = data / 'apps/oversize'
+
+def rows(path):
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return []
+    return [json.loads(line) for line in raw.splitlines(keepends=True) if line.endswith(b'\n')]
+
+def events(text):
+    return [r for p in server.glob('alert-*.jsonl') for r in rows(p) if r.get('text', '').startswith(text)]
+
+def state():
+    with urllib.request.urlopen(url + '/api/apps', timeout=3) as response:
+        return next(a for a in json.load(response) if a['id'] == 'oversize')
+
+def images():
+    return sorted((spool / 'undelivered').glob('*.jpg'))
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def healthy():
+    samples = rows(root / 'observed.jsonl')
+    # An image waits 20 s (the test hour) and for its last try, one comes every
+    # 2 s: about a dozen are held at a time; 48 leaves room for slow polls.
+    sizes = [r['ranges'] for r in samples if 'ranges' in r and r['phase'] in ('initial', 'resumed')]
+    assert sizes and max(sizes) <= 48, sizes
+    for phase in ('initial', 'resumed'):
+        stamps = [r['arrival'] for r in samples if r.get('phase') == phase and 'seq' in r]
+        if len(stamps) > 1:
+            assert max(b - a for a, b in zip(stamps, stamps[1:])) <= 15, (phase, stamps)
+    assert any('seq' in r and r['phase'] == 'initial' for r in samples)
+    phase = (root / 'phase').read_text().strip()
+    if phase in ('initial', 'resumed'):
+        stamps = [r['arrival'] for r in samples if r.get('phase') == phase and 'seq' in r]
+        assert stamps and time.monotonic() - stamps[-1] <= 15, (phase, stamps)
+
+if mode == 'watch':
+    seen = set()
+    next_api = 0
+    while not (root / 'stop-watch').exists():
+        phase = (root / 'phase').read_text().strip()
+        now = time.monotonic()
+        new = []
+        for p in server.glob('heartbeat-*.jsonl'):
+            for row in rows(p):
+                if row['seq'] not in seen:
+                    seen.add(row['seq'])
+                    new.append(dict(phase=phase, seq=row['seq'], arrival=now))
+        if now >= next_api:
+            next_api = now + 1
+            try:
+                settled = state().get('settled', {})
+                new.append(dict(phase=phase, ranges=settled.get('ranges', 1), omitted=settled.get('omitted', 0)))
+            except (OSError, StopIteration, ValueError):
+                pass
+        with (root / 'observed.jsonl').open('a') as out:
+            for row in new:
+                out.write(json.dumps(row) + '\n')
+        time.sleep(0.25)
+    sys.exit(0)
+
+alerts = events('images are not reaching the server: ')
+notes = events('images are reaching the server again')
+if mode == 'blocked':
+    kept = images()
+    assert len(kept) + len(list(spool.glob('img-*.jpg'))) > 64
+    assert len(kept) >= 65 and state()['settled']['omitted'] >= 65
+    assert len(alerts) == 1 and alerts[0]['event'] == 'alert', alerts
+    text = alerts[0]['text']
+    assert text.startswith('images are not reaching the server: 1.5 MB is larger than the path accepts (largest request taken: '), text
+    assert '); check the body limit of the proxy in front of it' in text, text
+    assert not list((server / 'thumbs').glob('*.jpg'))
+    assert all(p.stat().st_size == 1536 * 1024 for p in kept)
+    seqs = [int(p.stem.rsplit('-', 1)[1]) for p in kept]
+    pos = json.loads((server / 'recpos.json').read_text())
+    assert pos['have'][0][0] == 1 and pos['have'][0][1] >= min(seqs), pos
+    healthy()
+elif mode == 'age':
+    old = list(spool.glob('rec-*.jsonl'))
+    assert old
+    kept = {p.name: digest(p) for p in images()}
+    assert kept
+    (root / 'before.json').write_text(json.dumps(dict(segments=[p.name for p in old], kept=kept)))
+    for p in old:
+        os.utime(p, (time.time() - 3605, time.time() - 3605))
+elif mode in ('restarted', 'recovered', 'again'):
+    before = json.loads((root / 'before.json').read_text())
+    assert not any((spool / name).exists() for name in before['segments'])
+    for name, value in before['kept'].items():
+        p = spool / 'undelivered' / name
+        assert p.stat().st_size == 1536 * 1024 and digest(p) == value, p
+    if mode == 'restarted':
+        assert len(alerts) == 1 and not notes
+        cursor = json.loads((root / 'logs/push-cursor.json').read_text())
+        assert cursor['oversize']['size'] == 1536 * 1024, cursor
+        held = list(spool.glob('img-*.jpg'))
+        assert held
+        (root / 'held.json').write_text(json.dumps([digest(p) for p in held]))
+        healthy()
+    elif mode == 'recovered':
+        assert len(alerts) == 1 and len(notes) == 1 and notes[0]['event'] == 'note'
+        received = {digest(p) for p in (server / 'thumbs').glob('*.jpg')}
+        held = set(json.loads((root / 'held.json').read_text()))
+        given_up = {digest(p) for p in images()}
+        # A probe can reach its give-up deadline while the limit file changes.
+        assert held - given_up <= received and held & received
+        assert not given_up & received
+        cursor = json.loads((root / 'logs/push-cursor.json').read_text())
+        assert 'oversize' not in cursor, cursor
+        healthy()
+    else:
+        assert len(alerts) == 2 and all(r['event'] == 'alert' for r in alerts), alerts
+        assert len(notes) == 1
+else:
+    raise AssertionError(mode)
+PY
+q_check() { python3 -I "$QCASE/check.py" "$1" "$QCASE" "$DATA" "$URL"; }
+q_start() {
+    ANCHORBOLT_TEST_OVERSIZE_SEC=20 "$BIN" start -p "$QCASE/app/smokeapp" \
+        --server "http://127.0.0.1:$LIMIT_PORT" --token "$QTOKEN" \
+        --thumb-interval 2 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --log-dir "$QCASE/logs" \
+        >> "$QCASE/venue.log" 2>&1 &
+    Q_PID=$!; ab_track_pid "$Q_PID"
+}
+q_stop() {
+    kill -TERM "$Q_PID"; ab_wait_or_fail "$Q_PID" 20; wait "$Q_PID" 2>/dev/null
+    a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null; rm -f "$T/app.pid"
+}
+q_expect() {
+    if ab_wait_until "$1" q_check "$2" > "$QCASE/check.out" 2>&1; then
+        result PASS "q. $3"
+    else
+        cat "$QCASE/check.out"
+        FF=$((FF + 1)); result FAIL "q. $3 (see $QCASE)"
+    fi
+}
+echo initial > "$QCASE/phase"
+q_check watch > "$QCASE/watch.log" 2>&1 &
+Q_WATCH=$!; ab_track_pid "$Q_WATCH"
+q_start
+# 65 images at 2 s each, plus the 20 s before the first is given up.
+q_expect 300 blocked "over 64 images kept and omitted, one alert, heartbeats within 15 s and at most 48 settled ranges"
+echo stopped > "$QCASE/phase"
+q_stop
+q_check age || { FF=$((FF + 1)); result FAIL "q. snapshot and age segment"; }
+echo resumed > "$QCASE/phase"
+q_start
+q_expect 180 restarted "restart keeps one alert and undelivered JPEGs after their segment is removed"
+echo recovered > "$QCASE/phase"
+echo $((8 * 1024 * 1024)) > "$T/limit"
+q_expect 120 recovered "held images arrive, one recovery note, omitted JPEGs stay only on disk"
+# As in l, a lowered path limit first invalidates the previous accepted size.
+echo recurrence > "$QCASE/phase"
+echo $((1024 * 1024)) > "$T/limit"
+q_expect 180 again "a later recurrence alerts again"
+q_stop
+touch "$QCASE/stop-watch"
+ab_wait_or_fail "$Q_WATCH" 10; wait "$Q_WATCH" 2>/dev/null
+rm -f "$T/bigshot" "$T/limit"
+kill "$LIMIT_PID"; ab_wait_or_fail "$LIMIT_PID" 20; wait "$LIMIT_PID" 2>/dev/null; LIMIT_PID=
+[ $FF -eq 0 ] && result PASS "q. oversize image lifecycle" || result FAIL "q. oversize image lifecycle ($FF)"
 
 log "m. open mode answers only to its own names; venue endpoints and a server with operators are not affected"
 FF=0
@@ -2169,6 +2369,8 @@ def verify(expected, count, api_events=None, api_notes=None, settled=None):
         assert collections.Counter(r["text"] for r in missing) == collections.Counter(wanted_notes), missing
         assert all(r["event"] == "note" and r.get("origin") == "server" for r in missing), missing
     app = next(a for a in get("/api/apps") if a["id"] == "gaps")
+    if settled is not None:
+        settled = dict(settled, omitted=0)
     assert app["alerts"] == 0 and app.get("settled") == settled, app
 
 

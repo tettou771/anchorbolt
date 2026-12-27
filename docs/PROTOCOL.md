@@ -105,7 +105,7 @@ Every request and every reply, errors included, carries three of them:
 |---|---|---|---|
 | `0` (the integer) | 0.12.0 | the `/api/v/` endpoints; taken only from a venue of the server's own AnchorBolt version | `0` |
 | `"0.15"` | 0.15.0 | `proto` is a string; `protoMin` and `protoMax` in every request and reply; the AnchorBolt version no longer has to match | `"0.15"` |
-| `"0.16"` | 0.16.0 | a heartbeat says which commands its venue refuses: `refuses` in the header, `caps.call` and `caps.restart` in the body; a control request may be held until there is something to hand over: `waitSec` in the request, `waitSec` and `superseded` in the reply; `gone` in the records batch header | `"0.16"` |
+| `"0.16"` | 0.16.0 | a heartbeat says which commands its venue refuses: `refuses` in the header, `caps.call` and `caps.restart` in the body; a control request may be held until there is something to hand over: `waitSec` in the request, `waitSec` and `superseded` in the reply; `gone` in the records batch header; `omitted` and `size` on an empty `thumb` or `image` | `"0.16"` |
 
 A venue and a server that speak different numbers of this table do not connect,
 in either direction: the server answers `version_mismatch`, and the venue keeps
@@ -395,9 +395,10 @@ one such note per 10 minutes; what comes in between is added up into the next
 one, or written when serve stops. The server's log has a line about both kinds,
 for `gone` at most one per app in a minute, added up the same way. A note or line
 still waiting when serve is killed is not written. `/api/apps` counts them per
-app since serve started: `settled: {from, gone, ranges}` (`from` without the
-first request of a spool; `ranges`: the number of [separate
-ranges](#separate-ranges) held now), absent while both are 0 and there is one
+app since serve started: `settled: {from, gone, omitted, ranges}` (`from` without the
+first request of a spool; `omitted`: [images not delivered](#omitted-images);
+`ranges`: the number of [separate
+ranges](#separate-ranges) held now), absent while the counts are 0 and there is one
 range.
 
 **Items 1…n, one per record.** Header:
@@ -413,6 +414,8 @@ range.
 | `responding` | bool | — | `heartbeat` | the app answers its health check (missing = true) |
 | `screenshots` | bool | — | `heartbeat` | images may leave this venue; false under `--no-screenshots` (missing = true) |
 | `refuses` | string[] | — | no (`heartbeat`) | the command groups this venue refuses by its start options: `restart`, `update` (update and rollback), `call`, `reboot`; missing = none, unknown names are ignored |
+| `omitted` | string | — | no (`thumb`, `image` with an empty body) | why the image is not here: `too_large` = the path to the server refused it (see [below](#omitted-images)); any other value is ignored |
+| `size` | u64 | bytes | with `omitted` | the size of the JPEG, for the server's log |
 
 The optional `origin` header does not change the event body.
 
@@ -435,6 +438,24 @@ that is not an object, a kind name outside the rule) is logged on the server and
 and listed in `refused`, so it does not block the ones behind it. A thumb or
 image whose JPEG is gone from the venue goes with an empty body and is
 refused this way.
+
+<a id="omitted-images"></a>**Images too large for the path.** Something between
+the venue and the server (a reverse proxy's body limit, most often) can refuse an
+image the server itself would take. The venue then holds this image and every
+other one at least as large, without sending them, and tries the smallest now and then:
+after 60 s, doubling up to 10 minutes. When one gets through, the others follow.
+An image is given up when it has been held for at least an hour, the path
+refused at least five tries of an image no larger than it in that time while
+other records got through, and a last try of the image itself was refused too. It
+then goes as an item with an empty body, `omitted: "too_large"` and `size`:
+the record exists on the venue but will not be delivered. The server settles it
+like any empty image (listed in `refused`, no row, no file, no place in the
+timeline), counts it in `settled.omitted` of `/api/apps` and logs it at most once a
+minute per app. It is final: the image is not sent again when the path takes
+larger bodies later. The venue keeps the JPEG (see
+[Architecture](ARCHITECTURE.md#images-too-large-for-the-path)). Events and
+heartbeats are never given up. A server that does not know the fields settles the
+item as an empty image.
 
 Reply (`200`, or `507` when something could not be written or taken):
 
@@ -718,7 +739,7 @@ own range.
 | 507 with `spool` | partial | the same for what got through; the rest goes next cycle |
 | `version_mismatch`, or 404 | mismatch | says it once (log and event log) and retries slowly; records stay spooled |
 | 401, 403 | refused | says once "check the agent token"; slowly |
-| 413 | too large | a record that makes up over half the refused request goes alone next while the others go on without it; otherwise halves the records per request and tries again next cycle (doubles back after each success; the live window and the backlog keep separate counts, and the live window packs heartbeats and events before images). One record refused alone is **held** when the server has taken a request from this process and every one it took was smaller: it stays in the spool and waits on its own (60 s, doubling up to 1 h; at most 64 held) while the other records go on. Otherwise (nothing taken yet, or a request at least as big went through) nothing is held, all records wait 60 s, and the venue forgets what the server took: the path may have shrunk (a proxy's limit lowered), so the next request that goes through sets the measure again and the record is held on its next try if it is still too big. A record the server path never accepts stays held until the spool cap (`--spool-keep`, `--spool-max-mb`) drops it; meanwhile the spool cannot settle past it and grows toward the cap, and a reboot does not wait for it |
+| 413 | too large | a record that makes up over half the refused request goes alone next while the others go on without it; otherwise halves the records per request and tries again next cycle (doubles back after each success; the live window and the backlog keep separate counts, and the live window packs heartbeats and events before images). One record refused alone is **held** when the server has taken a request from this process and every one it took was smaller: it stays in the spool while the other records go on, and a reboot does not wait for it. Otherwise (nothing taken yet, or a request at least as big went through) nothing is held, all records wait 60 s, and the venue forgets what the server took: the path may have shrunk (a proxy's limit lowered), so the next request that goes through sets the measure again and the record is held on its next try if it is still too big. A held `thumb` or `image`: see [images too large for the path](#omitted-images). Any other held record waits on its own (60 s, doubling up to 1 h; at most 64 held) until the spool cap (`--spool-keep`, `--spool-max-mb`) drops it |
 | 400 (other codes), 415, a 200 that is not this shape | rejected | logs the error once per distinct reply; slowly; the batch is kept |
 | 5xx (no `spool`), 429, no answer | retry | next poll cycle |
 

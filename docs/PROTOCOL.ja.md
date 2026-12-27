@@ -101,7 +101,7 @@ minor は整数として比べるので、`"0.10"` は `"0.9"` より新しい�
 |---|---|---|---|
 | `0`（整数） | 0.12.0 | `/api/v/` の endpoint。server は自分と同じ AnchorBolt の version の venue だけを受け取る | `0` |
 | `"0.15"` | 0.15.0 | `proto` が文字列に。どの request と返事にも `protoMin` と `protoMax`。AnchorBolt の version が同じでなくてもよい | `"0.15"` |
-| `"0.16"` | 0.16.0 | venue が断る command を heartbeat が言う：header の `refuses`、body の `caps.call` と `caps.restart`。渡す物が出るまで control の返事を待たせられる：request の `waitSec`、返事の `waitSec` と `superseded`。records の batch の header の `gone` | `"0.16"` |
+| `"0.16"` | 0.16.0 | venue が断る command を heartbeat が言う：header の `refuses`、body の `caps.call` と `caps.restart`。渡す物が出るまで control の返事を待たせられる：request の `waitSec`、返事の `waitSec` と `superseded`。records の batch の header の `gone`。空の `thumb` / `image` の `omitted` と `size` | `"0.16"` |
 
 この表の違う番号を話す venue と server は、どちら向きにも繋がりません：
 server は `version_mismatch` を返し、venue は古い側が upgrade されるまで data を
@@ -373,8 +373,8 @@ reached this server and are no longer on the venue`。「up to」と書くのは
 1件に足すか、serve が止まる時に書きます。どちらも server の log に行が出ます（`gone` は
 app ごとに1分に1行まで、同じように足して）。待っている間に serve が kill されると、その
 note や行は書かれません。`/api/apps` が serve の起動からの数を app ごとに出します：`settled: {from,
-gone, ranges}`。`from` には spool の最初の request の分を入れません。`ranges` は今の
-[離れた範囲](#separate-ranges)の数です。`from` と `gone` が 0 で範囲が1つの間は項目が
+gone, omitted, ranges}`。`omitted` は[届けなかった画像](#omitted-images)の数です。`from` には spool の最初の request の分を入れません。`ranges` は今の
+[離れた範囲](#separate-ranges)の数です。数がどれも 0 で範囲が1つの間は項目が
 ありません。
 
 **item 1〜n、record 1件ずつ。** header：
@@ -390,6 +390,8 @@ gone, ranges}`。`from` には spool の最初の request の分を入れませ�
 | `responding` | bool | — | `heartbeat` | app が health の確認に答えている（無ければ true） |
 | `screenshots` | bool | — | `heartbeat` | 画像をこの venue から出してよい。`--no-screenshots` なら false（無ければ true） |
 | `refuses` | string[] | — | no（`heartbeat`） | この venue が起動の option によって断る command のグループ：`restart`、`update`（update と rollback）、`call`、`reboot`。無ければ断る物は無い。知らない名前は無視 |
+| `omitted` | string | — | no（body が空の `thumb`、`image`） | 画像がここに無い理由：`too_large` = server までの通り道が断った（[下](#omitted-images)）。他の値は無視 |
+| `size` | u64 | byte | `omitted` と一緒に | JPEG の大きさ。server の log 用 |
 
 任意の header 項目 `origin` を足しても、event の body は変わりません。
 
@@ -411,6 +413,21 @@ text の無い event や種類が不正な event、object でない heartbeat �
 名前）は server の log に書いて**断り**（refused）、済みにして `refused` に
 並べます。後ろの record を止めません。venue から JPEG が消えた thumb や image は
 空の body で送り、こうして断られます。
+
+<a id="omitted-images"></a>**通り道に大きすぎる画像。** server なら受け取る大きさの
+画像を、venue と server の間にある物（多くは reverse proxy の body の上限）が断る事が
+あります。venue はその画像と、同じ大きさ以上の画像を全部、送らずに保留し、一番小さい
+1枚をときどき試します（60秒後、10分まで倍々）。1枚通れば、残りも続けて送ります。
+諦めるのは、1時間以上保留していて、その間に、他の record は通っているのに、その画像
+以下の大きさの画像が5回以上断られ、最後にその画像自身を試しても断られた時です。その
+record は、空の body に `omitted: "too_large"` と `size` を付けて送ります。「venue には
+在るが、届けない」という意味です。server は空の画像と同じように済みにし（`refused` に
+並べ、行も file も作らず、timeline にも出しません）、`/api/apps` の `settled.omitted` で
+数え、log には app ごとに1分に1回まで書きます。これは取り消せません：後で通り道が
+大きい body を通すようになっても、もう送りません。JPEG は venue に残ります
+（[アーキテクチャ](ARCHITECTURE.ja.md#images-too-large-for-the-path)）。event と
+heartbeat を諦める事はありません。この項目を知らない server は、空の画像として
+済みにします。
 
 返事（`200`。書けない物か受け取れない物があった時は `507`）：
 
@@ -677,7 +694,7 @@ data はその場に残ります。venue は error で data を捨てません�
 | 507、`spool` あり | partial | 通った分は同じ。残りは次の周期 |
 | `version_mismatch`、または 404 | mismatch | 1回だけ言う（log と event log）。ゆっくり。record は spool に残る |
 | 401、403 | refused | 「check the agent token」を1回。ゆっくり |
-| 413 | too large | 断られた request の半分より大きい record が1件あれば、それを次に1件だけで送り、他はそれ抜きで送り続ける。無ければ 1 request の record の数を半分にして次の周期に（成功するたびに倍に戻す。新しい分と backlog で別々に数え、新しい分は heartbeat と event を画像より先に詰める）。1件だけで断られた record は、この process から server が何か受け取っていて、そのどれよりも大きい時に**保留**する：spool に残し、その record だけ別に待たせ（60秒、1時間まで倍々。保留は64件まで）、他の record は送り続ける。そうでなければ（まだ何も受け取っていない、または同じ大きさ以上が通っている）保留せず、全部を60秒待たせ、server が受け取った大きさを忘れる（proxy の上限が下がるなど、道が狭くなったかもしれないので）。次に通った request で測り直し、その record がまだ大きすぎれば次の試しで保留する。server までの道がずっと受け取らない record は、spool の上限（`--spool-keep`、`--spool-max-mb`）で消えるまで保留のまま。その間 spool はそこから先を片付けられず上限まで育ち、reboot はその record を待たない |
+| 413 | too large | 断られた request の半分より大きい record が1件あれば、それを次に1件だけで送り、他はそれ抜きで送り続ける。無ければ 1 request の record の数を半分にして次の周期に（成功するたびに倍に戻す。新しい分と backlog で別々に数え、新しい分は heartbeat と event を画像より先に詰める）。1件だけで断られた record は、この process から server が何か受け取っていて、そのどれよりも大きい時に**保留**する：spool に残し、他の record は送り続け、reboot もそれを待たない。そうでなければ（まだ何も受け取っていない、または同じ大きさ以上が通っている）保留せず、全部を60秒待たせ、server が受け取った大きさを忘れる（proxy の上限が下がるなど、道が狭くなったかもしれないので）。次に通った request で測り直し、その record がまだ大きすぎれば次の試しで保留する。保留した `thumb` と `image` は[通り道に大きすぎる画像](#omitted-images)へ。それ以外の保留した record は1件ずつ別に待たせ（60秒、1時間まで倍々。64件まで）、spool の上限（`--spool-keep`、`--spool-max-mb`）が落とすまで試す |
 | 400（他の code）、415、この形でない 200 | rejected | 違う返事ごとに1回 log に書く。ゆっくり。batch は残す |
 | 5xx（`spool` 無し）、429、返事無し | retry | 次の poll の周期 |
 

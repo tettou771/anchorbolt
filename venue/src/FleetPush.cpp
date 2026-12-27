@@ -2,6 +2,7 @@
 #include "common/JsonSafe.h"
 #include "RemoteRefusal.h"
 #include "FleetPush.h"
+#include "OversizeImages.h"
 
 using namespace std;
 using namespace tc;
@@ -557,6 +558,15 @@ struct PushSender::Core {
         Json saved = store.loadCursor();
         appShip.init(jsafe::object(saved, "app"), store);
         supShip.init(jsafe::object(saved, "sup"), store);
+        int hour = 3600;
+        // Test hook: shorten image refusal and message waits.
+        if (const char* value = getenv("ANCHORBOLT_TEST_OVERSIZE_SEC")) {
+            char* end = nullptr;
+            long n = strtol(value, &end, 10);
+            if (end != value && !*end && n > 0 && n <= 3600) hour = (int)n;
+        }
+        oversize = OversizeImages(hour);
+        oversize.load(jsafe::object(saved, "oversize"), unixMs());
         cursorSnap = cursorJson();
         lastCursorSave = chrono::steady_clock::now();
         // Until the server says otherwise, it holds what it last confirmed.
@@ -579,7 +589,9 @@ struct PushSender::Core {
     }
 
     Json cursorJson() const {
-        return {{"app", appShip.cursorJson()}, {"sup", supShip.cursorJson()}};
+        Json j = {{"app", appShip.cursorJson()}, {"sup", supShip.cursorJson()}};
+        if (!oversize.cursorJson().is_null()) j["oversize"] = oversize.cursorJson();
+        return j;
     }
 
     void run() {
@@ -590,6 +602,7 @@ struct PushSender::Core {
             step(lock);
         }
         drain(lock);
+        cursorSnap = cursorJson();
         lock.unlock();
         saveCursor(false);
         lock.lock();
@@ -633,6 +646,42 @@ struct PushSender::Core {
         lock.lock();
     }
 
+    static int64_t steadyMs() {
+        return chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    void oversizeEvent(const optional<OversizeImages::Event>& event) {
+        if (!event) return;
+        spool.add("event", Json{{"event", event->kind}, {"text", event->text}});
+        {
+            lock_guard<mutex> lock(mu);
+            cursorSnap = cursorJson();
+        }
+        saveCursor(false);
+    }
+
+    void giveUpImage(uint64_t seq, int64_t now) {
+        auto& h = oversize.held.at(seq);
+        if (!spool.giveUp(h.rec)) {
+            h.notBefore = now + oversize.waitMs();
+            if (!h.failed) {
+                h.failed = true;
+                string msg = "[records] could not keep undelivered image " + to_string(seq) + "; retrying later";
+                logWarning("anchorbolt") << msg;
+                eventLog(msg);
+            }
+            return;
+        }
+        string msg = "[records] gave up sending record " + to_string(seq) + " (" + h.rec.kind +
+            " '" + h.rec.name + "', " + OversizeImages::sizeText(h.rec.bytes) +
+            "): refused as too large for " + to_string((now - h.firstMs) / 60000) + " minutes";
+        string file = spool.undeliveredFile(h.rec);
+        if (!file.empty()) msg += "; kept as " + file;
+        logWarning("anchorbolt") << msg;
+        eventLog(msg);
+        oversizeEvent(oversize.gaveUp(seq, (int64_t)maxAccepted, unixMs(), spool.undeliveredDir()));
+    }
+
     // One record request: live records first, then (every other turn,
     // sharing with the logs) one backlog request. False = nothing sent
     // (nothing to send, waiting, or the request failed).
@@ -644,9 +693,12 @@ struct PushSender::Core {
             lastCapCheck = now;
             spool.enforceCap(done);
         }
+        oversize.prune(done, spool.from());
+        oversizeEvent(oversize.message(unixMs(), spool.undeliveredDir()));
         // Records refused alone as too large wait out their own retry
         // time (held); the others go on.
         records::RangeSet skip = done;
+        for (const auto& [seq, h] : oversize.held) { (void)h; skip.add(seq); }
         for (auto it = held.begin(); it != held.end();) {
             if (done.contains(it->first)) { it = held.erase(it); continue; }
             if (now < it->second.until) skip.add(it->first);
@@ -657,39 +709,52 @@ struct PushSender::Core {
         // taken a request from us (so the 413 rule below can judge
         // them), or when nothing else is left to send.
         for (auto it = suspects.begin(); it != suspects.end();) {
-            if (done.contains(it->first)) { it = suspects.erase(it); continue; }
+            if (done.contains(it->first) || it->first < spool.from()) { it = suspects.erase(it); continue; }
+            if (oversize.filter(it->second, steadyMs())) { skip.add(it->first); it = suspects.erase(it); continue; }
             skip.add(it->first);
             ++it;
         }
-        if (!suspects.empty() && maxAccepted > 0) {
-            SpoolRec s = suspects.begin()->second;
+        auto pick = [&](bool live) {
+            for (;;) {
+                auto picked = live ? spool.live(skip, liveCap) : spool.backlog(skip, backlogCap);
+                if (picked.empty()) return picked;
+                const uint64_t from = spool.from();
+                picked.erase(remove_if(picked.begin(), picked.end(), [&](const SpoolRec& rec) {
+                    if (rec.seq >= from && !oversize.filter(rec, steadyMs())) return false;
+                    skip.add(rec.seq);
+                    return true;
+                }), picked.end());
+                updateCovered();
+                if (!picked.empty()) return picked;
+            }
+        };
+        bool takeLive = order.takeLive();
+        if (takeLive && !suspects.empty() && maxAccepted > 0) {
+            SpoolRec rec = suspects.begin()->second;
             suspects.erase(suspects.begin());
-            return sendBatch({s}, liveCap);
+            return sendBatch({rec}, liveCap);
         }
-        vector<SpoolRec> batch = spool.live(skip, liveCap);
+        vector<SpoolRec> batch = takeLive ? pick(true) : vector<SpoolRec>{};
         bool isLive = !batch.empty();
+        bool lastTry = false;
         if (!isLive) {
             if (liveOnly || backlogBudget <= 0) return false;
-            // Logs get every other turn while both have a backlog.
-            if (logTurn && (appShip.pending() || supShip.pending())) {
-                logTurn = false;
-                shipLogStep();
-                return true;
-            }
-            logTurn = true;
-            batch = spool.backlog(skip, backlogCap);
-            if (batch.empty() && !suspects.empty()) {
-                SpoolRec s = suspects.begin()->second;
+            batch = pick(false);
+            auto seq = oversize.probe(steadyMs());
+            auto turn = order.next(liveOnly, backlogBudget, appShip.pending() || supShip.pending(),
+                                   !batch.empty() || !suspects.empty(), seq.has_value());
+            if (turn == RecordOrder::None) return false;
+            if (turn == RecordOrder::Logs) { shipLogStep(); return true; }
+            if (turn == RecordOrder::Image) {
+                lastTry = oversize.lastTry(steadyMs()) == seq;
+                batch = {oversize.held.at(*seq).rec};
+                oversize.retry(steadyMs(), lastTry);
+            } else if (batch.empty()) {
+                batch = {suspects.begin()->second};
                 suspects.erase(suspects.begin());
-                return sendBatch({s}, backlogCap);
             }
-            if (batch.empty()) return false;
-            --backlogBudget;
         }
-        // Each lane has its own cap, so a live batch that goes through
-        // does not undo the halving a big record at the backlog's head
-        // needs to go alone (and be held).
-        return sendBatch(batch, isLive ? liveCap : backlogCap);
+        return sendBatch(batch, isLive ? liveCap : backlogCap, isLive, lastTry);
     }
 
     // A spooled record as it goes on the wire (Records.h): the header
@@ -703,7 +768,10 @@ struct PushSender::Core {
             if (rec.kind == "image") h["name"] = rec.name;
             // A JPEG that is gone goes empty: the server refuses it,
             // which settles it.
-            if (!spool.blob(rec.seq, o.body)) o.body.clear();
+            if (auto size = spool.omitted(rec)) {
+                h["omitted"] = "too_large";
+                h["size"] = *size;
+            } else if (!spool.blob(rec.seq, o.body)) o.body.clear();
         } else if (rec.kind == "heartbeat") {
             const Json& venue = jsafe::object(data, "venue");
             Json refuses = refusedGroups(options);
@@ -723,7 +791,7 @@ struct PushSender::Core {
         return o;
     }
 
-    bool sendBatch(const vector<SpoolRec>& batch, size_t& batchCap) {
+    bool sendBatch(const vector<SpoolRec>& batch, size_t& batchCap, bool live = false, bool lastTry = false) {
         string id = spool.id();
         uint64_t from = spool.from();
         vector<OutRec> out;
@@ -757,13 +825,28 @@ struct PushSender::Core {
         }
         switch (r.kind) {
         case RecReply::Stored:
-        case RecReply::Partial:
+        case RecReply::Partial: {
             noteServerTakesUs();
             batchCap = min(records::kMaxBatchRecords, batchCap * 2);   // back up after a 413
             maxAccepted = max(maxAccepted, r.sent);
-            applyServerView(r, id, gone);
+            oversize.takenRequest((int64_t)r.sent);
+            optional<OversizeImages::Event> imageEvent;
+            if (r.spool && *r.spool == id && r.seq <= spool.lastSeq()) {
+                for (const auto& rec : batch) {
+                    bool covered = r.kind == RecReply::Stored || rec.seq <= r.seq || r.ahead.contains(rec.seq);
+                    bool refused = find(r.refused.begin(), r.refused.end(), rec.seq) != r.refused.end();
+                    if (covered && BatchPacker::isImage(rec) && !refused && !spool.omitted(rec)) {
+                        auto event = oversize.takenImage(rec.seq, rec.bytes, steadyMs(), unixMs());
+                        if (event) imageEvent = std::move(event);
+                    }
+                }
+            }
+            if (live && r.kind == RecReply::Partial) order.skipLive = true;
+            applyServerView(r, id, gone, batch);
+            oversizeEvent(imageEvent);
             updateCovered();
             return r.kind == RecReply::Stored;   // 507: the rest goes next cycle
+        }
         case RecReply::Mismatch:   // records stay in the spool; said once
             noteVersionMismatch("records", r.status, r.text);
             retryAt = chrono::steady_clock::now() + chrono::seconds(kSlowRetrySec);
@@ -781,16 +864,18 @@ struct PushSender::Core {
             return false;
         case RecReply::TooLarge:
             // 413: fewer records per request (down to one) until one
-            // goes through; one record alone refused is kept and tried
-            // again slowly, like a rejection: nothing is dropped.
+            // goes through; one record alone refused waits on its own.
             if (batch.size() > 1) {
                 // One record that makes up over half the request (a big
                 // image among heartbeats) goes alone next, the others go
                 // on without it; else fewer records per request.
-                auto big = max_element(batch.begin(), batch.end(), [](const SpoolRec& a, const SpoolRec& b) {
-                    return max<int64_t>(a.bytes, (int64_t)a.line.size()) < max<int64_t>(b.bytes, (int64_t)b.line.size());
+                auto bytes = [](const SpoolRec& rec) {
+                    return BatchPacker::isImage(rec) ? max<int64_t>(0, rec.bytes) : (int64_t)rec.line.size();
+                };
+                auto big = max_element(batch.begin(), batch.end(), [&](const SpoolRec& a, const SpoolRec& b) {
+                    return bytes(a) < bytes(b);
                 });
-                if ((size_t)max<int64_t>(big->bytes, (int64_t)big->line.size()) * 2 > r.sent &&
+                if ((size_t)bytes(*big) * 2 > r.sent &&
                     suspects.size() < kMaxHeld) {
                     suspects[big->seq] = *big;
                     return true;
@@ -809,8 +894,24 @@ struct PushSender::Core {
                 // one it took was smaller (the logs' rule): otherwise it
                 // refuses even small bodies (a proxy, or for a while), and
                 // holding would only hold every record one by one, so the
-                // whole channel waits instead. At most kMaxHeld are held.
+                // whole channel waits instead. Images have a shared probe;
+                // other records have at most kMaxHeld separate waits.
                 const SpoolRec& rec = batch.front();
+                if (OversizeImages::tooLarge(rec, r.sent, maxAccepted)) {
+                    if (!oversize.held.count(rec.seq)) {
+                        string msg = "[records] server refused record " + to_string(rec.seq) + " (" + rec.kind +
+                            (rec.name.empty() ? string() : " '" + rec.name + "'") + ", " + to_string(rec.bytes) +
+                            " bytes) on its own as too large (HTTP 413: " + r.text +
+                            "); it stays in the spool and is tried again later, the other records go on";
+                        logWarning("anchorbolt") << msg;
+                        eventLog(msg);
+                    }
+                    if (oversize.refuse(rec, steadyMs(), (int64_t)maxAccepted, lastTry))
+                        giveUpImage(rec.seq, steadyMs());
+                    batchCap = records::kMaxBatchRecords;
+                    updateCovered();
+                    return true;
+                }
                 auto h = held.find(rec.seq);
                 if (maxAccepted == 0 || r.sent <= maxAccepted || (h == held.end() && held.size() >= kMaxHeld)) {
                     string said = "413 " + r.text;
@@ -871,7 +972,8 @@ struct PushSender::Core {
     // Take the server's position as the truth: it may be ahead of what we
     // saved (our position is saved lazily) or behind it (its data folder
     // was restored from an older copy: what we still have goes again).
-    void applyServerView(const RecReply& r, const string& id, const records::RangeSet& gone) {
+    void applyServerView(const RecReply& r, const string& id, const records::RangeSet& gone,
+                         const vector<SpoolRec>& batch) {
         if (*r.spool != id) return;   // answer for an identity we no longer use
         uint64_t last = spool.lastSeq();
         if (r.seq > last) {
@@ -889,6 +991,7 @@ struct PushSender::Core {
             done.clear();
             acked = 0;
             ackedSnap = 0;
+            oversize.resetHeld();
             held.clear();   // seqs of the old identity
             suspects.clear();
             updateCovered();
@@ -905,8 +1008,11 @@ struct PushSender::Core {
             logWarning("anchorbolt") << msg;
             eventLog(msg);
         }
-        if (!r.refused.empty()) {
-            eventLog("[records] the fleet server refused " + to_string(r.refused.size()) +
+        size_t refused = 0;
+        for (const auto& rec : batch)
+            if (find(r.refused.begin(), r.refused.end(), rec.seq) != r.refused.end() && !spool.omitted(rec)) ++refused;
+        if (refused) {
+            eventLog("[records] the fleet server refused " + to_string(refused) +
                              " record(s) (see its log); not sent again");
         }
         done = r.ahead;
@@ -940,7 +1046,11 @@ struct PushSender::Core {
     // The lazy save of the log cursor and the spool's confirmed position.
     void maybeSave() {
         auto now = chrono::steady_clock::now();
-        if ((appShip.dirty() || supShip.dirty() || ackedSnap != spool.savedAcked()) &&
+        {
+            lock_guard<mutex> lock(mu);
+            cursorSnap = cursorJson();
+        }
+        if ((appShip.dirty() || supShip.dirty() || ackedSnap != spool.savedAcked() || !oversize.cursorJson().is_null()) &&
             now - lastCursorSave >= chrono::seconds(60)) {
             lastCursorSave = now;
             saveCursor(false);
@@ -1042,7 +1152,7 @@ struct PushSender::Core {
     chrono::steady_clock::time_point lastCursorSave, lastCapCheck;
     bool recActive = false;        // records may have work this cycle
     int backlogBudget = 0;         // backlog requests left this cycle
-    bool logTurn = false;          // logs' turn against the backlog
+    RecordOrder order;
     chrono::steady_clock::time_point retryAt{};   // no record request before this
     records::RangeSet done;        // seqs the server holds (its last reply)
     uint64_t acked = 0;            // ...every seq up to this one
@@ -1055,6 +1165,7 @@ struct PushSender::Core {
     // `until`; the wait doubles each time.
     struct Held { chrono::steady_clock::time_point until; int sec; };
     map<uint64_t, Held> held;
+    OversizeImages oversize;
     map<uint64_t, SpoolRec> suspects;   // to go alone next (see recordStep)
     static constexpr int kHeldRetrySec = 60;
     static constexpr int kHeldMaxSec = 3600;
@@ -1065,6 +1176,7 @@ struct PushSender::Core {
     void updateCovered() {
         records::RangeSet c = done;
         for (auto& [s, h] : held) { (void)h; c.add(s); }
+        for (auto& [s, h] : oversize.held) { (void)h; c.add(s); }
         coveredSnap = c.contiguous();
     }
 };

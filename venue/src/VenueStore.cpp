@@ -119,6 +119,57 @@ public:
         return !out.empty();
     }
 
+    string undeliveredDir() const override { return (dir_ / "undelivered").string(); }
+    string undeliveredFile(const Rec& rec) const override {
+        lock_guard<mutex> lock(mu_);
+        auto it = undelivered_.find(undeliveredName(rec));
+        return it == undelivered_.end() ? "" : (dir_ / "undelivered" / it->first).string();
+    }
+    optional<int64_t> omitted(const Rec& rec) override {
+        lock_guard<mutex> lock(mu_);
+        return omittedLocked(rec);
+    }
+    bool giveUp(const Rec& rec) override {
+        lock_guard<mutex> lock(mu_);
+        if (!BatchPacker::isImage(rec)) return false;
+        if (omittedLocked(rec)) return true;
+        error_code ec;
+        const uint64_t seq = rec.seq;
+        const auto src = blobPath(seq);
+        if (!fs::is_regular_file(fs::symlink_status(src, ec))) return false;
+        int64_t bytes = (int64_t)fs::file_size(src, ec);
+        if (ec || bytes <= 0) return false;
+        int64_t at = fileAt(src);
+        string name = undeliveredName(rec);
+        if (name.empty()) return false;
+        const auto dir = dir_ / "undelivered";
+        fs::create_directories(dir, ec);
+        if (ec || !fileutil::syncPath(dir_, true)) return false;
+        const auto dest = dir / name;
+        fs::rename(src, dest, ec);
+        if (ec) return false;
+        bool keptSynced = fileutil::syncPath(dir, true);
+        bool spoolSynced = fileutil::syncPath(dir_, true);
+        if (!keptSynced || !spoolSynced) {
+            fs::rename(dest, src, ec);
+            if (!ec) {
+                fileutil::syncPath(dir_, true);
+                fileutil::syncPath(dir, true);
+                return false;
+            }
+            // It stays there: kept and counted like the others.
+        }
+        undelivered_[name] = {bytes, at};
+        for (auto& g : segs_) {
+            auto it = find(g.blobs.begin(), g.blobs.end(), seq);
+            if (it == g.blobs.end()) continue;
+            g.blobs.erase(it);
+            g.blobBytes -= bytes;
+            break;
+        }
+        return true;
+    }
+
     // The newest records not yet held by the server (made in the last
     // kLiveWindowMs, this session), as many as one request takes: the JSON
     // records first (heartbeats and events keep flowing however big the
@@ -134,7 +185,13 @@ public:
         for (int images = 0; images < 2; ++images)
             for (auto& r : recent_) {
                 if (done.contains(r.seq) || BatchPacker::isImage(r) != (images == 1)) continue;
-                if (!pack.take(r)) break;
+                Rec picked = r;
+                if (BatchPacker::isImage(r)) {
+                    error_code ec;
+                    auto bytes = fs::file_size(blobPath(r.seq), ec);
+                    picked.bytes = ec ? 0 : (int64_t)bytes;
+                }
+                if (!pack.take(picked)) break;
             }
         return std::move(pack.out);
     }
@@ -269,6 +326,7 @@ public:
         const uint64_t acked = done.contiguous();
         string msg;
         vector<string> unreadable;
+        string imagesDropped;
         {
             lock_guard<mutex> lock(mu_);
             int64_t total = 0;
@@ -291,11 +349,42 @@ public:
                 g.firstAt = msgtime::clampStoredAt(g.firstAt, now);
                 g.lastAt = msgtime::clampStoredAt(g.lastAt, now);
             }
+            for (auto& [name, f] : undelivered_) {
+                f.at = msgtime::clampStoredAt(f.at, now);
+                total += f.bytes;
+            }
             int64_t cutoff = keepDays_ > 0 ? now - (int64_t)keepDays_ * 86400000 : INT64_MIN;
             uint64_t lostFirst = 0, lostLast = 0, lost = 0;
             int64_t lostFromAt = 0, lostToAt = 0;
-            while (segs_.size() > 1 &&
-                   ((maxBytes_ > 0 && total > maxBytes_) || segs_.front().lastAt < cutoff)) {
+            size_t droppedImages = 0;
+            vector<map<string, Undelivered>::iterator> files;
+            for (auto it = undelivered_.begin(); it != undelivered_.end(); ++it) files.push_back(it);
+            sort(files.begin(), files.end(), [](auto a, auto b) {
+                return a->second.at < b->second.at || (a->second.at == b->second.at && a->first < b->first);
+            });
+            size_t nextFile = 0;
+            int64_t imageFrom = 0, imageTo = 0;
+            for (;;) {
+                auto oldest = nextFile < files.size() ? files[nextFile] : undelivered_.end();
+                bool over = maxBytes_ > 0 && total > maxBytes_;
+                bool segment = segs_.size() > 1;
+                bool image = oldest != undelivered_.end();
+                bool oldSegment = segment && segs_.front().lastAt < cutoff;
+                bool oldImage = image && oldest->second.at < cutoff;
+                if (!over && !oldSegment && !oldImage) break;
+                if (image && (over || oldImage)) {
+                    error_code ec;
+                    ++nextFile;
+                    fs::remove(dir_ / "undelivered" / oldest->first, ec);
+                    total -= oldest->second.bytes;
+                    if (ec) continue;   // exclude undeletable bytes from this pass
+                    if (!droppedImages) imageFrom = oldest->second.at;
+                    imageTo = oldest->second.at;
+                    ++droppedImages;
+                    undelivered_.erase(oldest);
+                    continue;
+                }
+                if (!segment || (!over && !oldSegment)) break;
                 const Seg& g = segs_.front();
                 uint64_t last = lastOf(0);
                 uint64_t a = max(g.first, acked + 1);
@@ -313,12 +402,19 @@ public:
                 total -= g.bytes + g.blobBytes;
                 dropFrontLocked();
             }
+            if (droppedImages)
+                imagesDropped = "[records] spool over its cap: dropped " + to_string(droppedImages) +
+                    " undelivered images (" + stampMs(imageFrom) + " to " + stampMs(imageTo) + ")";
             if (lost) {
                 msg = "[records] spool over its cap (" + to_string(keepDays_) + " days / " +
                       to_string(maxBytes_ / 1048576) + " MB): dropped " + to_string(lost) +
                       " records the fleet server has not taken (seq " + to_string(lostFirst) + ".." +
                       to_string(lostLast) + ", " + stampMs(lostFromAt) + " to " + stampMs(lostToAt) + ")";
             }
+        }
+        if (!imagesDropped.empty()) {
+            logWarning("anchorbolt") << imagesDropped;
+            eventLog(imagesDropped);
         }
         for (const string& name : unreadable) {
             string note = "[records] spool over its cap: dropped an unreadable segment " + name + " (rows unknown)";
@@ -374,6 +470,74 @@ private:
         int64_t  firstAt = 0, lastAt = 0;   // spool intake time, not the event's original time
         vector<uint64_t> blobs;
     };
+
+    struct Undelivered { int64_t bytes = 0, at = 0; };
+    map<string, Undelivered> undelivered_;
+
+    static int64_t fileAt(const fs::path& path) {
+        error_code ec;
+        auto ft = fs::last_write_time(path, ec);
+        const int64_t now = unixMs();
+        if (ec) return now;
+        int64_t at = chrono::duration_cast<chrono::milliseconds>(
+            (ft - fs::file_time_type::clock::now() + chrono::system_clock::now()).time_since_epoch()).count();
+        return msgtime::clampStoredAt(at, now);
+    }
+    static string undeliveredName(const Rec& r) {
+        time_t sec = (time_t)(r.at / 1000);
+        tm local{};
+#ifdef _WIN32
+        if (localtime_s(&local, &sec) != 0) return "";
+#else
+        if (!localtime_r(&sec, &local)) return "";
+#endif
+        char stamp[32]{};
+        if (strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &local) != 15) return "";
+        string name = r.kind == "thumb" ? "thumb" : r.name;
+        name = name.substr(0, 64);
+        for (char& c : name)
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) c = '_';
+        return string(stamp) + "-" + name + "-" + to_string(r.seq) + ".jpg";
+    }
+    optional<int64_t> omittedLocked(const Rec& rec) const {
+        if (!BatchPacker::isImage(rec)) return nullopt;
+        auto it = undelivered_.find(undeliveredName(rec));
+        if (it == undelivered_.end()) return nullopt;
+        error_code ec;
+        auto status = fs::symlink_status(blobPath(rec.seq), ec);
+        if (status.type() != fs::file_type::not_found) return nullopt;
+        if (!fs::is_regular_file(fs::symlink_status(dir_ / "undelivered" / it->first, ec)) || ec) return nullopt;
+        return it->second.bytes;
+    }
+    void readUndelivered() {
+        error_code ec;
+        for (const auto& e : fs::directory_iterator(dir_ / "undelivered", ec)) {
+            const string n = e.path().filename().string();
+            if (n.size() < 22 || n.size() > 104 || n[8] != '-' || n[15] != '-' ||
+                n.substr(n.size() - 4) != ".jpg") continue;
+            string date = n.substr(0, 8) + n.substr(9, 6);
+            if (date.find_first_not_of("0123456789") != string::npos) continue;
+            int year = stoi(n.substr(0, 4)), month = stoi(n.substr(4, 2)), day = stoi(n.substr(6, 2));
+            const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+            bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            if (!year || month < 1 || month > 12 || day < 1 ||
+                day > days[month - 1] + (month == 2 && leap ? 1 : 0) ||
+                stoi(n.substr(9, 2)) > 23 || stoi(n.substr(11, 2)) > 59 || stoi(n.substr(13, 2)) > 60) continue;
+            auto dash = n.rfind('-', n.size() - 5);
+            if (dash < 16 || dash - 16 > 64) continue;
+            string name = n.substr(16, dash - 16), number = n.substr(dash + 1, n.size() - dash - 5);
+            if (name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-") != string::npos ||
+                number.empty() || number.find_first_not_of("0123456789") != string::npos) continue;
+            uint64_t seq;
+            try { seq = stoull(number); } catch (...) { continue; }
+            if (!seq || seq > kDiskSeq || number != to_string(seq)) continue;
+            if (!fs::is_regular_file(e.symlink_status(ec)) || ec) continue;
+            auto bytes = e.file_size(ec);
+            if (ec || bytes > (uint64_t)INT64_MAX) continue;
+            undelivered_[n] = {(int64_t)bytes, fileAt(e.path())};
+        }
+    }
 
     static string segName(uint64_t first) {
         char buf[48];
@@ -777,6 +941,7 @@ private:
         }
         // nextSeq_ is at least the loaded bound, so this writes the new reservation and skipped ranges.
         if (nextSeq_ <= kMaxSeq - kSeqBlock) reserveLocked();
+        readUndelivered();
         // Images: count them toward their segment; drop strays.
         for (auto& e : fs::directory_iterator(dir_, ec)) {
             string n = e.path().filename().string();
@@ -795,7 +960,7 @@ private:
 
     const fs::path dir_;
     const int keepDays_;
-    const int64_t maxBytes_;
+    int64_t maxBytes_;   // constant, except in spool-selftest
 
     // --- guarded by mu_ ---
     mutable mutex mu_;
@@ -1189,6 +1354,32 @@ public:
         return !out.empty();
     }
 
+    static bool sameImage(const SpoolRec& a, const SpoolRec& b) {
+        return BatchPacker::isImage(a) && a.seq == b.seq && a.at == b.at && a.kind == b.kind && a.name == b.name;
+    }
+    string undeliveredDir() const override { return ""; }
+    optional<int64_t> omitted(const SpoolRec& rec) override {
+        lock_guard<mutex> lock(mu_);
+        size_t i = indexOf(rec.seq);
+        return i < recs_.size() && sameImage(recs_[i].r, rec) ? recs_[i].omitted : nullopt;
+    }
+    bool giveUp(const SpoolRec& rec) override {
+        lock_guard<mutex> lock(mu_);
+        size_t i = indexOf(rec.seq);
+        if (i >= recs_.size() || !sameImage(recs_[i].r, rec)) return false;
+        auto& m = recs_[i];
+        if (m.omitted) return true;
+        if (m.jpg.empty()) return false;
+        m.omitted = m.r.bytes;
+        auto before = m.jpg.capacity();
+        string().swap(m.jpg);
+        int64_t freed = (int64_t)before - (int64_t)m.jpg.capacity();
+        m.cost -= freed;
+        used_ -= freed;
+        m.r.bytes = 0;
+        return true;
+    }
+
     void settle(uint64_t acked) override {
         lock_guard<mutex> lock(mu_);
         acked_ = acked;   // the server's position as it last said (may move back)
@@ -1239,6 +1430,7 @@ private:
     struct MRec {
         SpoolRec r;
         string jpg;
+        optional<int64_t> omitted;
         int64_t storedAt = 0; // retention/budget order is intake order, independent of r.at
         int64_t cost = 0;    // bytes it holds (capacities) + bookkeeping
     };
@@ -1500,6 +1692,216 @@ int cmdSpoolSelftest(const vector<string>&) {
     try {
         root = fs::temp_directory_path() / ("anchorbolt-spool-selftest-" + randomId());
         if (!fs::create_directory(root)) throw runtime_error("cannot create temp directory");
+        {
+            const fs::path dir = root / "undelivered";
+            fs::path kept;
+            string jpeg(1536 * 1024, 'j');
+            uint64_t seq;
+            SpoolRec rec;
+            {
+                RecordSpool spool(dir, 7, 0, "omitted");
+                spool.add("heartbeat", Json::object());
+                expect("giveUp rejects JSON", !spool.giveUp(spool.live({}, 500).front()));
+                spool.addImage("image", "../bad/name!" + string(80, 'x'), vector<unsigned char>(jpeg.begin(), jpeg.end()));
+                seq = spool.lastSeq();
+                rec = spool.live({}, 500).back();
+                const auto oldTime = fs::last_write_time(spool.blobPath(seq));
+                expect("giveUp moves image", spool.giveUp(rec));
+                kept = spool.undeliveredFile(rec);
+                expect("giveUp size and file", spool.omitted(rec) == (int64_t)jpeg.size() &&
+                    fs::file_size(kept) == jpeg.size() && !fs::exists(spool.blobPath(seq)));
+                string got;
+                ifstream in(kept, ios::binary);
+                got.assign(istreambuf_iterator<char>(in), istreambuf_iterator<char>());
+                expect("giveUp preserves bytes and mtime", got == jpeg && fs::last_write_time(kept) == oldTime);
+                auto name = kept.filename().string();
+                expect("giveUp sanitizes and bounds name", name.substr(16, 12) == ".._bad_name_" &&
+                    name.size() == 16 + 64 + 1 + to_string(seq).size() + 4);
+                expect("giveUp detaches segment blob", spool.segs_.front().blobs.empty() && spool.segs_.front().blobBytes == 0);
+                expect("giveUp idempotent", spool.giveUp(rec));
+                auto live = spool.live({}, 500);
+                expect("omitted image packs with zero bytes", live.size() == 2 && live.back().bytes == 0);
+                spool.closeClean();
+            }
+            {
+                RecordSpool spool(dir, 7, 0, "ignored");
+                expect("reopen recognizes omitted record", spool.omitted(rec) == (int64_t)jpeg.size());
+                auto back = spool.backlog({}, 500);
+                expect("reopened omitted image has zero packing bytes", back.size() == 2 && back.back().bytes == 0);
+                spool.segs_.back().firstAt = unixMs() - 3600001;
+                spool.add("heartbeat", Json::object());
+                expect("test rolled segment", spool.segs_.size() == 2);
+                spool.settle(seq);
+                expect("settled segment leaves undelivered file", spool.segs_.size() == 1 && fs::exists(kept) && spool.omitted(rec) == (int64_t)jpeg.size());
+                spool.addImage("thumb", "", {'x'});
+                uint64_t missing = spool.lastSeq();
+                fs::remove(spool.blobPath(missing));
+                auto missingRec = spool.live({}, 500).back();
+                auto absent = missingRec; ++absent.seq;
+                expect("giveUp rejects missing image", !spool.giveUp(missingRec) && !spool.giveUp(absent));
+                spool.closeClean();
+            }
+            const vector<string> foreign = {"foreign.jpg", "20260101-120000-thumb-0.jpg",
+                "20260101-120000-thumb-01.jpg", "20260101-120000-thumb-1152921504606846976.jpg",
+                "20261301-120000-thumb-100.jpg", "20260101-250000-thumb-101.jpg"};
+            for (const auto& name : foreign)
+                fileutil::writeAtomic(dir / "spool" / "undelivered" / name, "foreign");
+            {
+                RecordSpool spool(dir, 7, 0, "ignored");
+                expect("reopen retains detached file accounting", spool.undelivered_.size() == 1 &&
+                    spool.undelivered_.at(kept.filename().string()).bytes == (int64_t)jpeg.size());
+                spool.enforceCap({});
+                expect("young detached file kept", fs::exists(kept));
+                spool.closeClean();
+            }
+            auto old = fs::file_time_type::clock::now() - chrono::hours(24 * 8);
+            fs::last_write_time(kept, old);
+            for (const auto& name : foreign)
+                fs::last_write_time(dir / "spool" / "undelivered" / name, old);
+            {
+                RecordSpool spool(dir, 7, 0, "ignored");
+                spool.enforceCap({});
+                expect("age drops detached file only", !fs::exists(kept) && spool.undelivered_.empty() &&
+                    fs::exists(dir / "spool" / "undelivered" / "foreign.jpg"));
+                for (const auto& name : foreign)
+                    expect("foreign undelivered entry untouched", fs::file_size(dir / "spool" / "undelivered" / name) == 7);
+            }
+        }
+        {
+            fs::path dir = root / "giveup-failure";
+            RecordSpool spool(dir, 1, 1, "giveup-failure");
+            spool.addImage("thumb", "", vector<unsigned char>(1000, 'j'));
+            auto rec = spool.live({}, 500).front();
+            fileutil::writeAtomic(spool.dir_ / "undelivered", "blocked");
+            expect("giveUp failure leaves JPEG and accounting", !spool.giveUp(rec) &&
+                fs::exists(spool.blobPath(1)) && spool.segs_.front().blobBytes == 1000 && !spool.omitted(rec));
+            fs::remove(spool.dir_ / "undelivered");
+            expect("giveUp retries after directory failure", spool.giveUp(rec));
+            fs::path file = spool.undeliveredFile(rec);
+            spool.enforceCap({});
+            expect("cap drops image but keeps newest segment", !fs::exists(file) && spool.segs_.size() == 1 &&
+                fs::exists(spool.dir_ / spool.segs_.back().name));
+            expect("removed kept file leaves an empty live image", !spool.omitted(rec) && spool.live({}, 500).front().bytes == 0);
+        }
+        {
+            fs::path dir = root / "giveup-clock";
+            RecordSpool spool(dir, 1, 0, "giveup-clock");
+            spool.addImage("thumb", "", {'j'});
+            auto rec = spool.live({}, 500).front();
+            fs::last_write_time(spool.blobPath(1), fs::file_time_type::clock::now() + chrono::hours(48));
+            expect("giveUp clamps future mtime", spool.giveUp(rec) && spool.undelivered_.at(RecordSpool::undeliveredName(rec)).at <= unixMs());
+            spool.undelivered_.at(RecordSpool::undeliveredName(rec)).at = unixMs() + 86400000;
+            spool.enforceCap({});
+            expect("cap rebases undelivered clock after rollback", spool.undelivered_.at(RecordSpool::undeliveredName(rec)).at <= unixMs() && spool.omitted(rec) == 1);
+        }
+        for (bool imageFirst : {false, true}) {
+            fs::path dir = root / (imageFirst ? "cap-image-first" : "cap-segment-first");
+            RecordSpool spool(dir, 0, 1500, "cap-order");
+            spool.addImage("thumb", "", vector<unsigned char>(1000, 'j'));
+            auto rec = spool.live({}, 500).front();
+            expect("cap fixture omitted", spool.giveUp(rec));
+            fs::path file = spool.undeliveredFile(rec);
+            int64_t now = unixMs();
+            spool.segs_.front().bytes = 1000;
+            spool.segs_.front().firstAt = now - 7200000;
+            spool.segs_.front().lastAt = now - 3600000;
+            spool.undelivered_.at(RecordSpool::undeliveredName(rec)).at = now - (imageFirst ? 7200000 : 1800000);
+            spool.add("heartbeat", Json::object());
+            spool.enforceCap({});
+            expect("size drops kept file before older or newer segment", !fs::exists(file) && spool.segs_.size() == 2);
+            expect("size keeps newest segment", fs::exists(spool.dir_ / spool.segs_.back().name));
+        }
+        {
+            MemoryStore mem(1024 * 1024, 7, false, "omitted");
+            mem.addImage("thumb", "", vector<unsigned char>(800000, 'j'));
+            auto seq = mem.lastSeq();
+            auto rec = mem.live({}, 500).front();
+            expect("memory giveUp", mem.giveUp(rec) && mem.omitted(rec) == 800000 && mem.undeliveredDir().empty());
+            string jpg;
+            expect("memory frees JPEG", !mem.blob(seq, jpg));
+            mem.addImage("thumb", "", vector<unsigned char>(800000, 'j'));
+            expect("memory frees budget", mem.from() == seq && mem.omitted(rec) == 800000);
+            mem.add("heartbeat", Json::object());
+            auto json = mem.live({}, 500).front();
+            auto absent = rec; absent.seq = mem.lastSeq() + 1;
+            expect("memory rejects non-image and missing", !mem.giveUp(json) && !mem.giveUp(absent));
+            auto other = rec; ++other.at;
+            expect("memory matches image identity", !mem.omitted(other) && !mem.giveUp(other));
+            auto rows = mem.backlog({}, 500);
+            expect("memory omitted packs as zero", rows.size() == 3 && rows.front().bytes == 0);
+        }
+        {
+            fs::path dir = root / "kept-same-seq";
+            SpoolRec older, newer;
+            string oldName, newName;
+            {
+                RecordSpool spool(dir, 1, 0, "kept-same-seq");
+                spool.addImage("image", "screen", vector<unsigned char>(1000, 'j'));
+                older = spool.live({}, 500).front();
+                newer = older; newer.at += 1000;
+                oldName = RecordSpool::undeliveredName(older);
+                newName = RecordSpool::undeliveredName(newer);
+                expect("newer kept image fixture", spool.giveUp(newer));
+                spool.closeClean();
+            }
+            {
+                RecordSpool spool(dir, 1, 0, "ignored");
+                auto rec = spool.backlog({}, 500).front();
+                expect("older restored record is not omitted by newer same-seq file", rec.at == older.at &&
+                    !spool.omitted(rec) && spool.undeliveredFile(rec).empty() && spool.omitted(newer) == 1000);
+                fileutil::writeAtomic(spool.blobPath(rec.seq), string(2000, 'k'));
+                expect("existing spool image prevents omission even with matching kept name", !spool.omitted(newer));
+                spool.closeClean();
+            }
+            {
+                RecordSpool spool(dir, 1, 0, "ignored");
+                expect("same seq keeps both names", spool.giveUp(older) && spool.undelivered_.size() == 2 &&
+                    spool.undelivered_.at(oldName).bytes == 2000 && spool.undelivered_.at(newName).bytes == 1000);
+                spool.closeClean();
+            }
+            {
+                RecordSpool spool(dir, 1, 0, "ignored");
+                expect("reopen indexes both same-seq names", spool.undelivered_.size() == 2 &&
+                    spool.omitted(older) == 2000 && spool.omitted(newer) == 1000);
+                auto other = older; other.name = "other";
+                expect("omission matches image name", !spool.omitted(other) && spool.undeliveredFile(other).empty());
+                other = older; other.kind = "thumb";
+                expect("omission matches image kind", !spool.omitted(other));
+                int64_t segments = 0;
+                for (const auto& g : spool.segs_) segments += g.bytes + g.blobBytes;
+                spool.maxBytes_ = segments + 2500;
+                spool.undelivered_.at(newName).at = unixMs() - 1000;
+                spool.enforceCap({});
+                expect("both same-seq files count toward cap, oldest file first", spool.undelivered_.size() == 1 &&
+                    spool.undelivered_.count(oldName) == 1 && !spool.omitted(newer));
+                spool.undelivered_.at(oldName).at = unixMs() - 2 * 86400000;
+                spool.enforceCap({});
+                expect("same-seq files age independently", spool.undelivered_.empty() && !spool.omitted(older));
+            }
+        }
+#ifndef _WIN32
+        for (int failAt : {1, 2, 3}) {
+            RecordSpool spool(root / ("giveup-sync-" + to_string(failAt)), 0, 0, "giveup-sync");
+            spool.addImage("thumb", "", vector<unsigned char>(1000, 'j'));
+            auto rec = spool.live({}, 500).front();
+            vector<fs::path> synced;
+            auto previous = std::move(fileutil::detail::directorySyncForTest);
+            fileutil::detail::directorySyncForTest = [&](const fs::path& path) {
+                synced.push_back(path);
+                return (int)synced.size() != failAt;
+            };
+            bool kept = spool.giveUp(rec);
+            fileutil::detail::directorySyncForTest = std::move(previous);
+            expect("giveUp sync failure restores image and accounting", !kept && fs::exists(spool.blobPath(rec.seq)) &&
+                !fs::exists(spool.dir_ / "undelivered" / RecordSpool::undeliveredName(rec)) &&
+                spool.undelivered_.empty() && spool.segs_.front().blobBytes == 1000 && !spool.omitted(rec));
+            expect("giveUp syncs parent entry then both rename directories, and both again after moving back",
+                failAt == 1 ? synced == vector<fs::path>{spool.dir_}
+                            : synced == vector<fs::path>{spool.dir_, spool.dir_ / "undelivered", spool.dir_,
+                                                         spool.dir_, spool.dir_ / "undelivered"});
+            expect("giveUp retries after sync failure", spool.giveUp(rec));
+        }
+#endif
         auto meta = [](const fs::path& dir) {
             ifstream in(dir / "spool" / "spool.json");
             return jsafe::parseOrThrow(in);
@@ -1871,6 +2273,30 @@ int cmdSpoolSelftest(const vector<string>&) {
 #else
         bool canChmod = geteuid() != 0;
 #endif
+        if (canChmod) {
+            RecordSpool spool(root / "kept-undeletable", 0, 1500, "kept-undeletable");
+            spool.addImage("thumb", "", vector<unsigned char>(1000, 'j'));
+            auto rec = spool.live({}, 500).front();
+            expect("undeletable fixture kept", spool.giveUp(rec));
+            spool.segs_.front().firstAt = unixMs() - 7200000;
+            spool.segs_.front().bytes = 1000;
+            spool.add("heartbeat", Json::object());
+            auto dir = spool.dir_ / "undelivered";
+            auto perms = fs::status(dir).permissions();
+            fs::permissions(dir, fs::perms::owner_read | fs::perms::owner_exec);
+            spool.enforceCap({});
+            expect("undeletable file skipped without losing its accounting", spool.undelivered_.size() == 1 &&
+                spool.undelivered_.begin()->second.bytes == 1000 && fs::exists(spool.undeliveredFile(rec)) &&
+                spool.segs_.size() == 2);
+            fs::permissions(dir, perms);
+            spool.maxBytes_ = 1;
+            spool.enforceCap({});
+            expect("undeletable file retried on next cap call", spool.undelivered_.empty());
+        } else {
+            ++skips;
+            cout << "SKIP undeletable kept file (requires POSIX non-root)" << endl;
+        }
+
         const uint64_t P = RecordSpool::kDiskSeq, M = RecordSpool::kMaxSeq;
         for (const string& test : {"reserved", "acked", "row", "filename", "upgrade", "unreadable", "runtime"})
         for (uint64_t v : {P + 1, M - 500, M}) {
