@@ -691,7 +691,7 @@ int cmdSelftest(const vector<string>& args) {
                     check(label + " malformed entry list " + entry, !unreadable && listed == expected);
                     check(label + " malformed entry startup " + entry,
                           serveimpl::signInStartupText(dir, opt.open, !listed.empty(), unreadable) ==
-                          (opt.open ? "--open has no effect: operators are registered, so a sign-in is required" : ""));
+                          (opt.open ? "--open: operators are registered, so a sign-in is required now. If the last operator is revoked, anyone who can reach this port becomes admin; remove --open to stay closed" : ""));
                     check(label + " malformed entry requires sign-in " + entry, token::signInRequired(dir.string()));
                     answers("malformed entry " + entry, 401, false);
                     check(label + " malformed entry refuses credential " + entry,
@@ -734,10 +734,19 @@ int cmdSelftest(const vector<string>& args) {
         check("open startup warning", serveimpl::signInStartupText(temp.path, true, false, false) ==
               "--open: no sign-in, anyone who can reach this port is admin (see --bind)");
         check("open with operators startup warning", serveimpl::signInStartupText(temp.path, true, true, false) ==
-              "--open has no effect: operators are registered, so a sign-in is required");
+              "--open: operators are registered, so a sign-in is required now. If the last operator is revoked, anyone who can reach this port becomes admin; remove --open to stay closed");
         check("closed with operators startup quiet", serveimpl::signInStartupText(temp.path, false, true, false).empty());
         check("unreadable startup error", serveimpl::signInStartupText(temp.path, true, false, true) ==
               "the operator registry cannot be read: dashboard access is refused");
+        check("required to open warning", serveimpl::signInTransitionText(true, false, false) ==
+              "no operator is registered and serve runs with --open: no sign-in from now on, anyone who can reach this port is admin");
+        check("open to required notice", serveimpl::signInTransitionText(false, true, false) ==
+              "the first operator was created: a sign-in is required from now on");
+        check("open to unreadable notice", serveimpl::signInTransitionText(false, true, true) ==
+              "the operator registry cannot be read: a sign-in is required from now on");
+        for (bool required : {false, true}) for (bool unreadable : {false, true})
+            check("unchanged sign-in state is quiet " + to_string(required) + " " + to_string(unreadable),
+                  serveimpl::signInTransitionText(required, required, unreadable).empty());
     } catch (const exception& e) {
         check(string("sign-in default matrix: ") + e.what(), false);
     }

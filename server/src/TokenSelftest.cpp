@@ -5,6 +5,7 @@
 #include "Sha.h"
 #include "ServeInternal.h"
 #include "common/JsonSafe.h"
+#include "common/Proto.h"
 #include "common/FileUtil.h"
 #include "common/Secret.h"
 
@@ -121,11 +122,12 @@ struct SaveSpy {
 struct CodeRoute : httplib::Server {
     httpauth::CookieNames oldNames = serveimpl::g_cookieNames;
     bool oldPublic = serveimpl::g_publicUrlSet;
-    explicit CodeRoute(const fs::path& dataDir, bool secure = false) {
+    explicit CodeRoute(const fs::path& dataDir, bool secure = false, bool open = false) {
         serveimpl::g_cookieNames = httpauth::cookieNamesFor(secure ? "https://localhost" : "");
         serveimpl::g_publicUrlSet = secure;
         httpauth::RouteRecorder routes(*this);
         serveimpl::ServeOptions opt;
+        opt.open = open;
         if (secure) opt.publicUrl = "https://localhost";
         serveimpl::mountRoutes(*this, routes, opt, dataDir);
     }
@@ -134,8 +136,9 @@ struct CodeRoute : httplib::Server {
         serveimpl::g_publicUrlSet = oldPublic;
     }
     string request(const string& path, const string& cookie = "", const string& body = "{}",
-                   const string& type = "application/json", const string& method = "POST", const string& bearer = "") {
-        string request = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n"
+                   const string& type = "application/json", const string& method = "POST", const string& bearer = "",
+                   const string& host = "localhost") {
+        string request = method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\nOrigin: http://localhost\r\n"
                          + (bearer.empty() ? "" : "Authorization: Bearer " + bearer + "\r\n") +
                          "Cookie: " + cookie + "\r\nContent-Type: " + type + "\r\nContent-Length: " + to_string(body.size()) +
                          "\r\nConnection: close\r\n\r\n" + body;
@@ -278,6 +281,77 @@ int cmdSelftest(const vector<string>& args) {
         };
         auto noCookie = [](const string& reply) { return reply.find("Set-Cookie:") == string::npos; };
         auto replyBody = [](const string& reply) { return jsafe::parse(reply.substr(reply.find("\r\n\r\n") + 4)); };
+        for (bool open : {false, true}) {
+            OpenAllowed allowed(open);
+            TempDir dir;
+            CodeRoute route(dir.path, false, open);
+            bool previous = !open;
+            auto state = [&](const string& name, Operators expected, int reads, const string& transition) {
+                string label = string(open ? "open " : "closed ") + name;
+                {
+                    SecretReads count;
+                    check(label + " operators state", operatorsState(dir.data()) == expected);
+                    check(label + " state reads", count.calls == reads);
+                }
+                for (const string host : {"localhost", "unrecognised.invalid"}) {
+                    SecretReads count;
+                    string reply = route.request("/api/login/options", "", "", "application/json", "GET", "", host);
+                    int expectedReads = reads;
+                    if (open && host != "localhost" && expected != Operators::None) expectedReads += reads;
+                    check(label + " login options reads " + host, count.calls == expectedReads);
+                    if (open && expected == Operators::None && host != "localhost") {
+                        check(label + " login options refuse unknown Host", statusIs(reply, 421));
+                        continue;
+                    }
+                    string body = reply.substr(reply.find("\r\n\r\n") + 4);
+                    check(label + " exact login options " + host, statusIs(reply, 200) && body ==
+                          (expected == Operators::None && !open ? R"({"oidc":false,"operators":false})"
+                                                               : R"({"oidc":false})"));
+                }
+                Operators operators;
+                bool required = signInRequired(dir.data(), &operators);
+                check(label + " sign-in required", required == (!open || expected != Operators::None));
+                check(label + " sign-in reason", operators == (open ? expected : Operators::None));
+                check(label + " transition", serveimpl::signInTransitionText(previous, required, operators == Operators::Unreadable) ==
+                      (open ? transition : ""));
+                previous = required;
+            };
+            const string created = "the first operator was created: a sign-in is required from now on";
+            const string unreadable = "the operator registry cannot be read: a sign-in is required from now on";
+            const string reopened = "no operator is registered and serve runs with --open: no sign-in from now on, anyone who can reach this port is admin";
+            state("never existed", Operators::None, 0, "");
+            dir.write("operators", "{}");
+            state("empty", Operators::None, 1, "");
+            dir.write("operators", R"({"alice":{}})");
+            state("registered", Operators::Some, 1, created);
+            state("still registered", Operators::Some, 1, "");
+            fs::remove(dir.file("operators"));
+            state("gone after seen", Operators::Unreadable, 0, "");
+            dir.write("operators", "{}");
+            state("empty after seen", Operators::None, 1, reopened);
+            fs::remove(dir.file("operators"));
+            state("gone after empty", Operators::Unreadable, 0, unreadable);
+            dir.write("operators", "{}");
+            state("empty again", Operators::None, 1, reopened);
+            dir.write("operators", "{unreadable");
+            state("unreadable", Operators::Unreadable, 1, unreadable);
+            state("still unreadable", Operators::Unreadable, 1, "");
+        }
+        {
+            OpenAllowed open;
+            TempDir dir;
+            CodeRoute route(dir.path, false, true);
+            dir.write("operators", R"({"alice":{"role":"admin"}})");
+            {
+                SecretReads count;
+                string reply = route.request("/api/login/options", "", "", "application/json", "GET");
+                check("open login options without other requests", statusIs(reply, 200) &&
+                      replyBody(reply) == Json({{"oidc", false}}));
+                check("open login options reads once", count.calls == 1);
+            }
+            fs::remove(dir.file("operators"));
+            check("login options remembers operators after removal", signInRequired(dir.data()));
+        }
         // Each stored shape is read through every credential, without a listener.
         for (const auto& [stored, invalid, grouped, bare, other] : vector<tuple<string, bool, bool, bool, bool>>{
                 {"", false, true, true, true}, {"[]", false, true, true, true},
@@ -2032,6 +2106,137 @@ int cmdSelftest(const vector<string>& args) {
                   !verify(d, "first", first));
             dir.write("apps", saved);
             check("repaired agent list clears read error", listAgents(d, &unreadable).size() == 1 && !unreadable);
+        }
+        {
+            TempDir dir;
+            string d = dir.data(), good = mintAgent(d, "good"), bad = "tc-malformed";
+            Json malformed = {{"bad-null", nullptr}, {"bad-string", "entry"}, {"bad-number", 7},
+                              {"bad-list", Json::array({1})}, {"bad-token-number", {{"token", 7}}},
+                              {"bad-token-object", {{"token", Json::object()}}},
+                              {"bad-token-null", {{"token", nullptr}}}, {"bad\nlog", nullptr},
+                              {"bad-fields", {{"token", sha::sha256Hex(bad)}, {"group", 7}, {"hidden", "yes"}}}};
+            Json wrongFields = {{"bad-token-number", "token"}, {"bad-token-object", "token"},
+                                {"bad-token-null", "token"}, {"bad-fields", "group, hidden"}};
+            for (const char* field : {"group", "hidden", "description", "scheduledHours"}) {
+                malformed[string("bad-") + field] = {{"token", sha::sha256Hex(bad)}, {field, 7}};
+                wrongFields[string("bad-") + field] = field;
+            }
+            Json apps = malformed;
+            apps["good"] = {{"token", sha::sha256Hex(good)}, {"group", "east"}, {"hidden", true},
+                            {"description", "good app"}, {"scheduledHours", Json::object()}};
+            dir.write("apps", apps.dump());
+            CodeRoute route(dir.path);
+            string body = proto::fields(proto::processRange(), proto::processRange().max).dump(), log;
+            {
+                CaptureError err;
+                CaptureOutput out;
+                for (int repeat = 0; repeat < 2; ++repeat) {
+                    bool unreadable = true;
+                    check("malformed neighbors leave verify working", verify(d, "good", good, &unreadable) && !unreadable);
+                    check("malformed neighbors leave lookup working", resolveAgent(d, good) == "good");
+                    check("malformed neighbors leave venue route working", statusIs(route.request(
+                          "/api/v/whoami", "", body, "application/json", "POST", good), 200));
+                    check("malformed tokens are absent from list", listAgents(d).size() == 6);
+                    check("two wrong fields leave app token working", verify(d, "bad-fields", bad, &unreadable) && !unreadable);
+                    check("wrong app fields count as missing", loadGroups(d) == Json{{"good", "east"}} &&
+                          hiddenApps(d) == Json::array({"good"}) && descriptions(d) == Json{{"good", "good app"}} &&
+                          scheduledHours(d) == Json{{"good", Json::object()}});
+                    for (auto& [id, entry] : malformed.items()) {
+                        bool hasToken = !jsafe::str(entry, "token").empty();
+                        check("malformed app token " + plainText(id), verify(d, id, bad) == hasToken && groupOf(d, id).empty());
+                    }
+                    check("unknown token cannot resolve", !resolveAgent(d, "tc-unknown"));
+                    check("unrelated app save succeeds", setDescription(d, "good", "good app"));
+                }
+                log = err.text.str() + out.text.str();
+            }
+            for (auto& [id, entry] : malformed.items()) {
+                string label = plainText(id);
+                string prefix = dir.file("apps").string() + ": the entry '" + label + "'";
+                string line = prefix + (entry.is_object() ? " has fields of the wrong type, which are ignored: " +
+                    wrongFields[id].get<string>() : " is not valid and is ignored");
+                check("one malformed app diagnostic " + label, log.find(line) != string::npos && log.find(prefix) == log.rfind(prefix));
+                check("unrelated save preserves malformed app value " + label, dir.read("apps")[id].dump() == entry.dump());
+                dir.write("apps", apps.dump());
+                Stored how;
+                check("revoke malformed app " + label, revokeAgent(d, id, &how) && how == Stored::Ok &&
+                      !dir.read("apps")[id].contains("token") && !verify(d, id, bad));
+                if (!entry.is_object()) check("revoke removes non-object " + label, !dir.read("apps").contains(id));
+                dir.write("apps", apps.dump());
+                string replacement = mintAgent(d, id);
+                check("mint repairs malformed app " + label, !replacement.empty() && verify(d, id, replacement) &&
+                      resolveAgent(d, replacement) == id && verify(d, "good", good));
+                for (const string field : {"group", "hidden", "description", "scheduledHours"}) {
+                    dir.write("apps", apps.dump());
+                    bool saved = field == "group" ? setGroup(d, id, "west") : field == "hidden" ? setHidden(d, id, true) :
+                                 field == "description" ? setDescription(d, id, "fixed") : setScheduledHours(d, id, Json::object());
+                    check("set " + field + " on " + label, saved && dir.read("apps")[id].is_object());
+                    bool cleared = field == "group" ? setGroup(d, id, "") : field == "hidden" ? setHidden(d, id, false) :
+                                   field == "description" ? setDescription(d, id, "") : setScheduledHours(d, id, nullptr);
+                    check("clear " + field + " on " + label, cleared && !dir.read("apps")[id].contains(field));
+                }
+            }
+        }
+        {
+            TempDir dir;
+            string d = dir.data(), good = mintShare(d, {}, 0);
+            Json shares = dir.read("shares"), malformed = Json::object();
+            vector<string> tokens;
+            for (const string text : {"null", "\"entry\"", "7", "[1]", "{}", "{\"expires\":\"0\"}",
+                                      "{\"expires\":{}}", "{\"expires\":null}", "{\"expires\":true}", "{\"expires\":1.5}"}) {
+                string tok = "sh-malformed-" + to_string(tokens.size());
+                tokens.push_back(tok);
+                malformed[sha::sha256Hex(tok)] = jsafe::parse(text);
+            }
+            for (auto& [hash, entry] : malformed.items()) shares[hash] = entry;
+            shares[sha::sha256Hex("sh-expired")] = {{"expires", -1}};
+            shares[sha::sha256Hex("sh-list-expired")] = {{"expires", -1}};
+            shares[sha::sha256Hex(good)]["created"] = 7;
+            dir.write("shares", shares.dump());
+            CodeRoute route(dir.path);
+            string log;
+            {
+                CaptureError err;
+                CaptureOutput out;
+                for (int repeat = 0; repeat < 2; ++repeat) {
+                    check("valid share survives malformed neighbors", verifyOperator(d, good).has_value() && statusIs(
+                          route.request("/api/me", "abshare=" + good, "", "application/json", "GET"), 200));
+                    for (const string& tok : tokens)
+                        check("malformed share refused " + tok, !verifyOperator(d, tok) && statusIs(
+                              route.request("/api/me", "abshare=" + tok, "", "application/json", "GET"), 401));
+                    check("negative share expiry stays expired", !verifyOperator(d, "sh-expired") && statusIs(
+                          route.request("/api/me", "abshare=sh-expired", "", "application/json", "GET"), 401));
+                    Json listed = listShares(d);
+                    check("share list skips malformed and expired entries", listed.size() == 1 &&
+                          jsafe::str(listed[0], "id") == sha::sha256Hex(good).substr(0, 12) &&
+                          jsafe::str(listed[0], "created", "missing").empty() &&
+                          !dir.read("shares").contains(sha::sha256Hex("sh-list-expired")));
+                }
+                log = err.text.str() + out.text.str();
+            }
+            string minted = mintShare(d, {}, 600);
+            check("mint with malformed shares succeeds", !minted.empty() && verifyOperator(d, minted).has_value());
+            for (const string& tok : tokens) {
+                string hash = sha::sha256Hex(tok), prefix = hash.substr(0, 12);
+                string line = dir.file("shares").string() + ": the entry '" + prefix + "' is not valid and is ignored";
+                check("one malformed share diagnostic " + prefix, log.find(line) != string::npos && log.find(line) == log.rfind(line));
+                check("share writes preserve malformed value " + prefix, dir.read("shares")[hash].dump() == malformed[hash].dump());
+                Stored how;
+                check("revoke malformed share by prefix " + prefix, revokeShare(d, prefix, &how) && how == Stored::Ok &&
+                      !dir.read("shares").contains(hash) && !verifyOperator(d, tok) && verifyOperator(d, good).has_value());
+            }
+            for (auto& [hash, entry] : malformed.items()) {
+                shares = Json{{hash, {{"expires", -1}}}};
+                dir.write("shares", shares.dump());
+                SecretReads reads;
+                fileutil::detail::readSecretFileForTest = [&] {
+                    if (++reads.calls == 2) { shares[hash] = entry; dir.write("shares", shares.dump()); }
+                };
+                string tok;
+                for (auto& candidate : tokens) if (sha::sha256Hex(candidate) == hash) tok = candidate;
+                check("locked share reread preserves malformed entry " + hash.substr(0, 12), !verifyOperator(d, tok) &&
+                      reads.calls == 2 && dir.read("shares")[hash].dump() == entry.dump());
+            }
         }
         {
             RosterClock clock;

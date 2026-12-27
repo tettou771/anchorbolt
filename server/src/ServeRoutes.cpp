@@ -702,13 +702,11 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     });
 
     // The login overlay keeps token/code login alongside optional OIDC.
-    routes.Get("/api/login/options", [oidcClient, dataDir](const httplib::Request&, httplib::Response& res) {
+    routes.Get("/api/login/options", [oidcClient, dataDir, open = opt.open](const httplib::Request&, httplib::Response& res) {
         Json options = {{"oidc", bool(oidcClient)}};
-        if (token::signInRequired(dataDir.string())) {
-            bool unreadable = false;
-            auto operators = token::listOperators(dataDir.string(), &unreadable);
-            if (!unreadable && operators.empty()) options["operators"] = false;
-        }
+        auto operators = token::operatorsState(dataDir.string());
+        if (!open && operators == token::Operators::None)
+            options["operators"] = false;
         res.set_content(options.dump(), "application/json");
     });
     routes.Get("/auth/oidc/login", [oidcClient](const httplib::Request& req, httplib::Response& res) {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Dashboard auth smoke test over real HTTP. curl plays the browser. Checks:
 #   0. default sign-in, first-operator setup, venue access before registration,
-#      --open, compatibility flag and contradictory flags
+#      --open transitions after CLI changes, compatibility and contradictory flags
 #   a. https public URL: __Host- cookies, attributes, plain-cookie expiry,
 #      exact names, duplicates, and server-side revocation of old sessions
 #   b. every Dashboard route in auth-selftest --routes rejects an anonymous
@@ -81,7 +81,7 @@ finish() {
 }
 serve() {
     "$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" \
-        >> "$T/serve.log" 2>&1 &
+        >> "${SERVE_LOG:-$T/serve.log}" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     for _ in $(seq 100); do
         kill -0 "$SERVE_PID" 2>/dev/null || break
@@ -214,7 +214,7 @@ check "--open with operators: MCP requires sign-in" is "$CODE" 401
 req "$URL/api/login/options"
 check "--open with operators: no setup hint" body_is 'has("operators") | not'
 check "--open with operators logs one warning" is \
-    "$(grep -Fc -- '--open has no effect: operators are registered, so a sign-in is required' "$T/serve.log")" 1
+    "$(grep -Fc -- '--open: operators are registered, so a sign-in is required now. If the last operator is revoked, anyone who can reach this port becomes admin; remove --open to stay closed' "$T/serve.log")" 1
 stop_serve
 
 check "admin operator created" [ -n "$OP" ]
@@ -420,6 +420,50 @@ req -b "$T/bootstrap.jar" "$URL/api/me"
 check "first operator is signed in" is "$CODE" 200
 check "first operator has the chosen name and role" body_is '.name == "first" and .role == "admin"'
 stop_serve
+
+log "CLI operator changes while serve runs"
+CREATED_NOTICE='the first operator was created: a sign-in is required from now on'
+OPEN_WARNING='no operator is registered and serve runs with --open: no sign-in from now on, anyone who can reach this port is admin'
+UNREADABLE_NOTICE='the operator registry cannot be read: a sign-in is required from now on'
+for mode in closed open; do
+    DATA=$T/transition-$mode
+    SERVE_LOG=$T/transition-$mode.log
+    EXPECTED=401
+    if [ "$mode" = open ]; then EXPECTED=200; serve --open; else serve; fi
+    apps
+    check "$mode: initial anonymous access" is "$CODE" "$EXPECTED"
+    "$SBIN" token operator new watcher --role admin --data "$DATA" > "$T/transition-create.out"
+    check "$mode: CLI creates first operator" is "$?" 0
+    apps
+    check "$mode: first operator requires sign-in" is "$CODE" 401
+    if [ "$mode" = open ]; then
+        check "open: watcher logs first operator at NOTICE" ab_wait_until 20 \
+            grep -Eq "NOTICE.*$CREATED_NOTICE" "$SERVE_LOG"
+    elif ab_wait_until 12 grep -Eq "$CREATED_NOTICE|$OPEN_WARNING|$UNREADABLE_NOTICE" "$SERVE_LOG"; then
+        result FAIL "closed: first operator logged a sign-in transition"
+    else result PASS "closed: first operator logs no sign-in transition"
+    fi
+    "$SBIN" token operator revoke watcher --data "$DATA" > "$T/transition-revoke.out"
+    check "$mode: CLI revokes last operator" is "$?" 0
+    apps
+    check "$mode: anonymous access after last revoke" is "$CODE" "$EXPECTED"
+    if [ "$mode" = open ]; then
+        check "open: watcher logs last revoke at WARNING" ab_wait_until 20 \
+            grep -Eq "WARNING.*$OPEN_WARNING" "$SERVE_LOG"
+    elif ab_wait_until 12 grep -Eq "$CREATED_NOTICE|$OPEN_WARNING|$UNREADABLE_NOTICE" "$SERVE_LOG"; then
+        result FAIL "closed: last revoke logged a sign-in transition"
+    else result PASS "closed: last revoke logs no sign-in transition"
+    fi
+    stop_serve
+    if [ "$mode" = open ]; then
+        check "open: first operator notice occurs once" is "$(grep -Fc "$CREATED_NOTICE" "$SERVE_LOG")" 1
+        check "open: last revoke warning occurs once" is "$(grep -Fc "$OPEN_WARNING" "$SERVE_LOG")" 1
+    else
+        check "closed: no sign-in transition at shutdown" is \
+            "$(grep -Ec "$CREATED_NOTICE|$OPEN_WARNING|$UNREADABLE_NOTICE" "$SERVE_LOG")" 0
+    fi
+done
+unset SERVE_LOG
 
 log "E: compatibility flag and contradictory flags"
 DATA=$T/compat-data

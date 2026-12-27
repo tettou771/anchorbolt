@@ -343,7 +343,7 @@ chrono::steady_clock::time_point g_codeWindowStart;
 string signInStartupText(const fs::path& dataDir, bool open, bool operators, bool unreadable) {
     if (unreadable) return "the operator registry cannot be read: dashboard access is refused";
     if (open) return operators
-        ? "--open has no effect: operators are registered, so a sign-in is required"
+        ? "--open: operators are registered, so a sign-in is required now. If the last operator is revoked, anyone who can reach this port becomes admin; remove --open to stay closed"
         : "--open: no sign-in, anyone who can reach this port is admin (see --bind)";
     if (operators) return "";
     fs::path absolute = fs::absolute(dataDir);
@@ -368,6 +368,14 @@ string signInStartupText(const fs::path& dataDir, bool open, bool operators, boo
            "anchorbolt-server token operator new <name> --role admin --data " + path +
            "\n--open runs without a sign-in while no operator is registered; venues are unaffected. "
            "No restart is needed: paste the token into the page.";
+}
+
+string signInTransitionText(bool previous, bool now, bool unreadable) {
+    if (previous == now) return "";
+    if (!now) return "no operator is registered and serve runs with --open: no sign-in from now on, anyone who can reach this port is admin";
+    return unreadable
+        ? "the operator registry cannot be read: a sign-in is required from now on"
+        : "the first operator was created: a sign-in is required from now on";
 }
 
 bool parseArgs(const vector<string>& args, ServeOptions& opt) {
@@ -826,7 +834,8 @@ int cmdServe(const vector<string>& args) {
     // was announced is kept in the app registry, so a serve restart neither
     // re-announces long-gone apps nor forgets one it still owes.
     // Fresh apps also feed per-app uptime-kuma sinks.
-    thread offlineWatcher([dataDir, opt]() {
+    atomic<bool> initialSignInRequired{true};
+    thread offlineWatcher([dataDir, opt, &initialSignInRequired]() {
         // "for 45s", "for 12 min", "for 3 h 5 min"
         auto silence = [](int64_t sec) {
             if (sec < 120) return to_string(max<int64_t>(sec, 0)) + "s";
@@ -838,9 +847,17 @@ int cmdServe(const vector<string>& args) {
         // Wait for serve start before running the first watcher pass.
         while (!g_stop && g_serveStart.load() == numeric_limits<int64_t>::max())
             this_thread::sleep_for(chrono::milliseconds(50));
+        bool previousSignInRequired = initialSignInRequired.load();
         while (!g_stop) {
             // Notice operators created by the CLI even when no requests arrive.
-            token::signInRequired(dataDir.string());
+            token::Operators operators;
+            bool required = token::signInRequired(dataDir.string(), &operators);
+            string text = signInTransitionText(previousSignInRequired, required, operators == token::Operators::Unreadable);
+            if (!text.empty()) {
+                if (required) logNotice("anchorbolt") << text;
+                else logWarning("anchorbolt") << text;
+            }
+            previousSignInRequired = required;
             enum Kind { Quiet, Offline, Online, Kuma };
             struct Ev { string id; Kind kind; string text; };   // Quiet: a log line
             vector<Ev> events;
@@ -1033,9 +1050,10 @@ int cmdServe(const vector<string>& args) {
     if (!opt.remoteDesktopLinks)
         logNotice("anchorbolt") << "remote desktop IDs and links are not shown on the dashboard"
                                    " (--remote-desktop-links off)";
-    bool operatorsUnreadable = false;
-    Json operators = token::listOperators(dataDir.string(), &operatorsUnreadable);
-    string signInText = signInStartupText(dataDir, opt.open, !operators.empty(), operatorsUnreadable);
+    auto operators = token::operatorsState(dataDir.string());
+    bool operatorsUnreadable = operators == token::Operators::Unreadable;
+    initialSignInRequired = !opt.open || operators != token::Operators::None;
+    string signInText = signInStartupText(dataDir, opt.open, operators == token::Operators::Some, operatorsUnreadable);
     if (operatorsUnreadable) logError("anchorbolt") << signInText;
     else if (opt.open) logWarning("anchorbolt") << signInText;
     else if (!signInText.empty()) logNotice("anchorbolt") << signInText;
