@@ -876,6 +876,11 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
     file leave it there. When the file is in the app's repository, that is everyone
     who can push to it: a remote `update` brings their version.
   - A venue that should not be rebooted remotely sets `--deny-reboot` (`denyReboot`).
+    It counts for the `start` it was given to. With several apps on one machine, a
+    reboot can still arrive through the `start` of another app, which may even belong
+    to another fleet server, and it reboots them all. To keep a machine from being
+    rebooted remotely, set it for every app on that machine, or take the right to
+    reboot away from the user in the operating system.
 
   An autostart entry runs `start -p <path>` and nothing else, so it carries the
   settings of `anchorbolt.json` in its working directory, not those of a command

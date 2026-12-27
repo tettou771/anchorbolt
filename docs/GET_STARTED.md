@@ -475,6 +475,11 @@ Monitoring alone needs only the HTTP route.
 > who can push to it, because a remote Update brings their version. If you do not want
 > remote reboots, set `--deny-reboot` / `denyReboot`.
 >
+> With several apps on one machine, set it for every one of them: refused for one app,
+> a reboot can still arrive through the `start` of another, which may even belong to
+> another fleet server, and it reboots them all. Or take the right to reboot away from
+> the user in the operating system.
+>
 > An `anchorbolt autostart` entry carries
 > only the file (in the folder given to `autostart on -p`; for a binary, the folder it
 > is in): `start` tells you each time it starts when a setting in effect is not in there, with the key to
