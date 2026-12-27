@@ -184,6 +184,188 @@ string refusalNote(const StartOptions& opt) {
            "; config file: " + (opt.configPath.empty() ? string("none") : opt.configPath);
 }
 
+// Invoked by deny-selftest, which CI runs on Linux, macOS and Windows.
+static int rollbackSelftest(const fs::path& root, const function<void(const string&, bool)>& expect) {
+    fs::path dir = root / "rollback";
+    fs::create_directory(dir);
+    fs::path binary = dir / "app", prev = dir / "app.prev", old = dir / "app.old";
+    auto write = [](const fs::path& path, const string& data) {
+        ofstream out(path, ios::binary);
+        out << data;
+        out.close();
+        if (!out) throw runtime_error("cannot write rollback fixture");
+    };
+    auto read = [](const fs::path& path) {
+        ifstream in(path, ios::binary);
+        return string(istreambuf_iterator<char>(in), istreambuf_iterator<char>());
+    };
+    // Actual files plus injected errors: the same sequence is tested on every
+    // host, including the absence of a binary only when recovery also fails.
+    for (int failure : {0, 1, 2, 3}) {
+        write(binary, "current"); write(prev, "previous"); write(old, "stale");
+        vector<pair<fs::path, fs::path>> calls;
+        bool oldRemoved = false;
+        string reason;
+        bool ok = restorePreviousBinaryWindows(binary, reason,
+            [&](const fs::path& from, const fs::path& to, error_code& ec) {
+                calls.emplace_back(from, to);
+                size_t n = calls.size();
+                if (n == 1) oldRemoved = !fs::exists(old);
+                if ((failure == 1 && n == 1) || (failure >= 2 && n == 2))
+                    ec = make_error_code(errc::permission_denied);
+                else if (failure == 3 && n == 3)
+                    ec = make_error_code(errc::device_or_resource_busy);
+                else fs::rename(from, to, ec);
+            });
+        vector<pair<fs::path, fs::path>> wanted{{binary, old}};
+        if (failure != 1) wanted.emplace_back(prev, binary);
+        if (failure >= 2) wanted.emplace_back(old, binary);
+        string label = "rollback Windows case " + to_string(failure);
+        expect(label + " remove and rename order", oldRemoved && calls == wanted);
+        expect(label + " result", ok == (failure == 0));
+        expect(label + " files", failure == 0
+            ? read(binary) == "previous" && read(old) == "current" && !fs::exists(prev)
+            : failure == 3
+            ? !fs::exists(binary) && read(old) == "current" && read(prev) == "previous"
+            : read(binary) == "current" && !fs::exists(old) && read(prev) == "previous");
+        expect(label + " reason", failure == 0 ? reason.empty()
+            : reason.find(make_error_code(errc::permission_denied).message()) != string::npos &&
+              (failure < 2 || reason.find(prev.string()) != string::npos) &&
+              (failure != 3 || (reason.find(old.string()) != string::npos &&
+                reason.find("also failed") != string::npos &&
+                reason.find(make_error_code(errc::device_or_resource_busy).message()) != string::npos)));
+    }
+    int skipped = 0;
+    auto skip = [&](int count, const string& why) {
+        skipped += count;
+        cout << "SKIP " << count << " rollback " << why << endl;
+    };
+#ifndef _WIN32
+    fs::path tmp = dir / "app.rollback";
+    const auto mode = fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec;
+    auto reset = [&] {
+        fs::remove(binary); fs::remove(prev); fs::remove(tmp);
+        write(binary, "current"); write(prev, "previous");
+        fs::permissions(prev, mode);
+    };
+    string reason;
+    reset(); fs::remove(prev);
+    expect("rollback missing prev preserves binary", !restorePreviousBinary(binary, reason) &&
+        read(binary) == "current" && !fs::exists(tmp) && reason.find("copy") != string::npos &&
+        reason.find(make_error_code(errc::no_such_file_or_directory).message()) != string::npos);
+    reset();
+    if (geteuid() != 0) {
+        fs::permissions(dir, fs::perms::owner_read | fs::perms::owner_exec);
+        bool ok = restorePreviousBinary(binary, reason);
+        fs::permissions(dir, fs::perms::owner_all);
+        expect("rollback unwritable directory preserves binary", !ok && read(binary) == "current" &&
+            read(prev) == "previous" && !fs::exists(tmp) &&
+            reason.find(make_error_code(errc::permission_denied).message()) != string::npos);
+    } else skip(1, "directory permissions (root bypasses them)");
+    reset(); fs::remove(binary);
+    expect("rollback brings a missing binary back", restorePreviousBinary(binary, reason) &&
+        read(binary) == "previous" && read(prev) == "previous" && !fs::exists(tmp));
+    reset(); write(tmp, "leftover");
+    expect("rollback replaces leftover temp", restorePreviousBinary(binary, reason) &&
+        read(binary) == "previous" && read(prev) == "previous" && !fs::exists(tmp));
+    reset();
+    fs::path link = dir / "link";
+    fs::create_symlink(binary.filename(), link);
+    write(dir / "link.prev", "link previous");
+    fs::permissions(dir / "link.prev", mode);
+    expect("rollback follows symlink without replacing link", restorePreviousBinary(link, reason) &&
+        fs::is_symlink(link) && fs::read_symlink(link) == binary.filename() &&
+        read(binary) == "link previous" && read(dir / "link.prev") == "link previous" &&
+        fs::status(binary).permissions() == mode && !fs::exists(tmp) && !fs::exists(dir / "link.rollback"));
+    reset(); fs::create_symlink(binary.filename(), tmp);
+    expect("rollback removes stale temp symlink safely", restorePreviousBinary(binary, reason) &&
+        read(binary) == "previous" && read(prev) == "previous" && !fs::exists(tmp));
+    reset();
+    {
+        struct SyncOverride {
+            decltype(fileutil::detail::directorySyncForTest) before = fileutil::detail::directorySyncForTest;
+            ~SyncOverride() { fileutil::detail::directorySyncForTest = std::move(before); }
+        } sync;
+        fileutil::detail::directorySyncForTest = [](const fs::path&) { errno = EIO; return false; };
+        expect("rollback directory flush failure is success after rename", restorePreviousBinary(binary, reason) &&
+            reason.empty() && read(binary) == "previous" && !fs::exists(tmp));
+    }
+
+    struct Child {
+        pid_t pid = -1;
+        bool running() {
+            if (pid <= 0) return false;
+            int status;
+            pid_t result = waitpid(pid, &status, WNOHANG);
+            if (result == 0) return true;
+            if (result == pid) pid = -1;
+            return false;
+        }
+        void stop() {
+            if (pid <= 0) return;
+            kill(pid, SIGKILL);
+            while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+            pid = -1;
+        }
+        ~Child() { stop(); }
+    } child;
+    // A renamed copy must really exec and remain alive with sleep's argument.
+    // This rules out scripts and BusyBox/toybox applets selected by argv[0].
+    bool found = false;
+    for (const char* candidate : {"/bin/sleep", "/usr/bin/sleep"}) {
+        error_code ec;
+        fs::path source = fs::canonical(candidate, ec);
+        if (ec || source.filename() == "busybox" || source.filename() == "toybox") continue;
+        ifstream in(source, ios::binary);
+        unsigned char magic[4] = {};
+        in.read(reinterpret_cast<char*>(magic), sizeof(magic));
+        bool native = (magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F') ||
+            (magic[0] == 0xcf && magic[1] == 0xfa && magic[2] == 0xed && magic[3] == 0xfe) ||
+            (magic[0] == 0xca && magic[1] == 0xfe && magic[2] == 0xba && magic[3] == 0xbe);
+        if (!native) continue;
+        reset(); fs::remove(binary);
+        fs::copy_file(source, binary, ec);
+        if (ec) continue;
+        int ready[2];
+        if (pipe(ready) != 0) throw runtime_error("rollback probe pipe failed");
+        if (fcntl(ready[1], F_SETFD, FD_CLOEXEC) < 0) {
+            close(ready[0]); close(ready[1]);
+            throw runtime_error("rollback probe close-on-exec failed");
+        }
+        child.pid = fork();
+        if (child.pid == 0) {
+            close(ready[0]);
+            execl(binary.c_str(), binary.c_str(), "30", (char*)nullptr);
+            char failed = 1;
+            if (::write(ready[1], &failed, 1) < 0) {}
+            _exit(127);
+        }
+        close(ready[1]);
+        char failed;
+        ssize_t n;
+        do { n = ::read(ready[0], &failed, 1); } while (n < 0 && errno == EINTR);
+        close(ready[0]);
+        if (child.pid < 0) throw runtime_error("rollback probe fork failed");
+        this_thread::sleep_for(chrono::milliseconds(150));
+        if (n == 0 && child.running()) { found = true; break; }
+        child.stop();
+    }
+    if (!found) skip(6, "running executable (no usable standalone native sleep found)");
+    else {
+        expect("rollback replaces running executable", restorePreviousBinary(binary, reason) && reason.empty());
+        this_thread::sleep_for(chrono::milliseconds(150));
+        expect("rollback original process keeps running", child.running());
+        expect("rollback binary has prev content", read(binary) == "previous");
+        expect("rollback binary has prev mode", fs::status(binary).permissions() == mode);
+        expect("rollback keeps prev", read(prev) == "previous" && fs::status(prev).permissions() == mode);
+        expect("rollback leaves no temp", !fs::exists(tmp));
+    }
+#else
+    skip(13, "POSIX replacement cases (POSIX only)");
+#endif
+    return skipped;
+}
+
 int cmdDenySelftest(const vector<string>&) {
     int checks = 0, fails = 0, skipped = 0;
     auto expect = [&](const string& what, bool ok) {
@@ -236,6 +418,7 @@ int cmdDenySelftest(const vector<string>&) {
             if (fs::create_directory(candidate)) temp.path = candidate;
         }
         if (temp.path.empty()) throw runtime_error("cannot create temp directory");
+        skipped += rollbackSelftest(temp.path, expect);
         fs::path config = temp.path / "anchorbolt.json";
         auto write = [&](const fs::path& path, const string& content) {
             ofstream out(path, ios::binary);

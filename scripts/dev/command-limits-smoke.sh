@@ -41,6 +41,7 @@
 #      restores commands after the first heartbeat. Adds about 1–2 minutes.
 #   6. Refusal records, lost settings, other live apps, edited entries,
 #      updates that change config, and accepted reboots that do not stop start.
+#      An update and a rollback while the app is a running executable.
 #   7. A reboot command that hangs is ended; one that is not permitted says so.
 #
 # The machine is never rebooted: the venue's reboot command is replaced
@@ -486,7 +487,12 @@ log "4. approval content stays off the disk"
 cat > "$T/app/mcpapp" <<'EOF'
 #!/usr/bin/env -S python3 -I
 import http.server, json, os, time
-open(os.environ["APP_PIDFILE"], "w").write(str(os.getpid()))
+# The live rollback fixture supervises a native Bash parent of this fake app.
+APP_PID = int(os.environ.get("AB_WRAPPER_PID", os.getpid()))
+open(os.environ["APP_PIDFILE"], "w").write(str(APP_PID))
+if "AB_WRAPPER_PID" in os.environ:
+    import signal
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
 import subprocess
 with open(os.environ["AB_CHILDREN"], "a") as f:
     f.write("%d %s\n" % (os.getpid(), subprocess.check_output(["ps", "-o", "lstart=", "-p", str(os.getpid())], env=dict(os.environ, LC_ALL="C")).decode().strip()))
@@ -514,7 +520,7 @@ class H(http.server.BaseHTTPRequestHandler):
             res = {"tools": [{"name": n, "inputSchema": {"type": "object", "properties": {}}}
                              for n in ("tc_get_health", "tc_set", "tc_get_screenshot", "tc_mouse_move", "tc_mouse_press")]}
         elif name == "tc_get_health":
-            res = {"content": [{"type": "text", "text": json.dumps({"pid": os.getpid(), "fps": 60, "toolLevel": "Control",
+            res = {"content": [{"type": "text", "text": json.dumps({"pid": APP_PID, "fps": 60, "toolLevel": "Control",
                                                                  "width": 64, "height": 36, "uptimeSec": time.monotonic() - BOOT})}]}
         elif name == "tc_get_screenshot":
             res = {"content": [{"type": "image", "mimeType": "image/jpeg", "data": JPEG},
@@ -1347,6 +1353,159 @@ start_venue "$T/reboot-ok"
 check "6e. new start reports the lost config refusal" grep -Fq \
     'call is not refused any more (was set by config "denyCall": true)' "$T/start.log"
 stop_venue
+# Unlike the script fixtures above, this app holds the executable inode open.
+log "6h. update and rollback while a real executable is running"
+ROLL_PROJECT=$T/rollback-project
+mkdir -p "$ROLL_PROJECT/bin"
+ROLL_BASH=$(command -v bash)
+cp "$ROLL_BASH" "$ROLL_PROJECT/bin/app"
+cp "$ROLL_BASH" "$ROLL_PROJECT/next-app"
+printf '\nAB_ROLLBACK_NEW\n' >> "$ROLL_PROJECT/next-app"
+cp "$ROLL_BASH" "$ROLL_PROJECT/bad-app"
+printf '\nAB_ROLLBACK_FAIL' >> "$ROLL_PROJECT/bad-app"
+# Check both the renamed copy and the appended version: signed system binaries
+# on some macOS installations cannot be used this way.
+rollback_bash_probe() {
+    python3 -I - "$ROLL_PROJECT/bin/app" <<'PYPROBE' || return 1
+import sys
+with open(sys.argv[1], "rb") as f:
+    magic = f.read(4)
+sys.exit(0 if magic in (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe",
+                        b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbf") else 1)
+PYPROBE
+    "$ROLL_PROJECT/bin/app" --noprofile --norc -c 'test -n "$BASH_VERSION"' &&
+        "$ROLL_PROJECT/next-app" --noprofile --norc -c 'test -n "$BASH_VERSION"' &&
+        "$ROLL_PROJECT/bad-app" --noprofile --norc -c 'test -n "$BASH_VERSION"'
+}
+if ! rollback_bash_probe > "$T/rollback-probe.log" 2>&1; then
+    if [ "$(ab_os)" = macos ]; then
+        result SKIP "6h. live executable update/rollback (1 section; copied bash cannot run)"
+    else
+        result FAIL "6h. copied bash must run; see rollback-probe.log"
+    fi
+else
+    cat > "$ROLL_PROJECT/run-child" <<'WRAPPER'
+# Run by bin/app (the copied bash), with fake app and project as arguments.
+# Only the bad update exits immediately; the restored old file runs normally.
+if [ "$(tail -c 16 "$2/bin/app")" = AB_ROLLBACK_FAIL ]; then exit 1; fi
+export AB_WRAPPER_PID=$$
+"$1" &
+child=$!
+printf '%s\n' "$child" >> "$2/child-pids"
+printf '%s %s\n' "$$" "$(LC_ALL=C ps -o lstart= -p $$)" >> "$AB_CHILDREN"
+trap 'kill -TERM "$child" 2>/dev/null || :' TERM
+trap 'kill -INT "$child" 2>/dev/null || :' INT
+trap 'kill -HUP "$child" 2>/dev/null || :' HUP
+status=0
+# wait can return because a trap ran; keep waiting until the child is reaped.
+while :; do
+    wait "$child"
+    status=$?
+    kill -0 "$child" 2>/dev/null || break
+done
+exit "$status"
+WRAPPER
+    cat > "$ROLL_PROJECT/install-next" <<'INSTALL'
+#!/bin/sh
+set -eu
+# A linker replaces the directory entry, rather than writing the running inode.
+rm -f bin/app
+cp next-app bin/app
+chmod +x bin/app
+INSTALL
+    chmod +x "$ROLL_PROJECT/install-next"
+    jq -n --arg wrapper "$ROLL_PROJECT/run-child" --arg fake "$T/app/mcpapp" \
+        --arg project "$ROLL_PROJECT" \
+        '{args:["--noprofile","--norc",$wrapper,$fake,$project], update:["./install-next"]}' \
+        > "$ROLL_PROJECT/anchorbolt.json"
+    VENUE_APP=$ROLL_PROJECT/bin/app
+    VENUE_START_DIR=$ROLL_PROJECT
+    # cksum on stdin is portable to BSD and compares content, without filenames.
+    rollback_sum() { cksum < "$1"; }
+    ROLL_OLD_SUM=$(rollback_sum "$VENUE_APP")
+    ROLL_NEW_SUM=$(rollback_sum "$ROLL_PROJECT/next-app")
+    check "6h. old and updated binaries differ" [ "$ROLL_OLD_SUM" != "$ROLL_NEW_SUM" ]
+    ROLL_AFTER=$(start_event_cursor)
+    ROLL_LOG_AFTER=$(curl -sf --max-time 2 "$URL/api/log/smoke" | jq -er '.next')
+    rollback_events() { curl -sf --max-time 2 "$URL/api/alert/smoke?after=$ROLL_AFTER"; }
+    rollback_event() {  # event type, text prefix, minimum count
+        rollback_events | jq -e --arg event "$1" --arg text "$2" --argjson count "$3" \
+            '[.alerts[] | select(.event == $event and (.text | startswith($text)))] | length >= $count' >/dev/null
+    }
+    rollback_log() {  # text, minimum count
+        curl -sf --max-time 2 "$URL/api/log/smoke?after=$ROLL_LOG_AFTER" |
+            jq -e --arg text "$1" --argjson count "$2" \
+                '[.lines[] | select(.text | contains($text))] | length >= $count' >/dev/null
+    }
+    rollback_healthy() {  # the server has health for the current wrapper PID
+        local pid; pid=$(app_pid)
+        [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+        app_state | jq -e --argjson pid "$pid" \
+            '.live == true and .health.app.pid == $pid' >/dev/null
+    }
+    rollback_exe() {
+        if [ "$(ab_os)" != linux ]; then return 0; fi
+        local pid; pid=$(app_pid)
+        [ "$(readlink "/proc/$pid/exe")" = "$VENUE_APP" ] &&
+            [ "/proc/$pid/exe" -ef "$VENUE_APP" ]
+    }
+    rollback_bin_clean() {
+        python3 -I - "$ROLL_PROJECT/bin" <<'PYCLEAN'
+import os, sys
+names = set(os.listdir(sys.argv[1]))
+sys.exit(0 if names == {"app", "app.prev"} else "unexpected bin entries: " + repr(names))
+PYCLEAN
+    }
+    rollback_children_gone() {
+        local pid
+        while read -r pid; do
+            if kill -0 "$pid" 2>/dev/null; then return 1; fi
+        done < "$ROLL_PROJECT/child-pids"
+    }
+    start_venue "$T/reboot-ok"
+    check "6h. original process runs bin/app (Linux /proc)" rollback_exe
+    old=$(app_pid)
+    r=$(cmd '{"action":"update"}')
+    check "6h. real update accepted" jq -e '.ok == true' <<<"$r"
+    check "6h. updated app has a new pid" wait_app "$old"
+    check "6h. updated app answers health" ab_wait_until 30 rollback_healthy
+    check "6h. updated binary checksum" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
+    check "6h. updated process runs bin/app (Linux /proc)" rollback_exe
+    check "6h. update verified in server event list" ab_wait_until 30 rollback_event update \
+        'update verified: app healthy on the new binary' 1
+    for round in 1 2; do
+        old=$(app_pid)
+        r=$(cmd '{"action":"rollback"}')
+        check "6h. rollback $round accepted with its text" jq -e \
+            '.ok == true and .result.message == "previous binary restored; restarting"' <<<"$r"
+        check "6h. rollback $round has a new pid" wait_app "$old"
+        check "6h. rollback $round answers health" ab_wait_until 30 rollback_healthy
+        check "6h. rollback $round restores original checksum" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+        check "6h. rollback $round keeps prev checksum" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
+        check "6h. rollback $round process runs bin/app (Linux /proc)" rollback_exe
+        check "6h. rollback $round leaves no temp in bin" rollback_bin_clean
+        check "6h. rollback $round log reaches server" ab_wait_until 20 rollback_log \
+            '[update] manual rollback: previous binary restored; restarting' "$round"
+        check "6h. rollback $round restart reaches server event list" ab_wait_until 20 rollback_event restart \
+            'remote restart requested' "$((round + 1))"
+    done
+    # Same binary format and launch arguments, but the trailer makes the new
+    # bash exit before starting its child or answering health.
+    cp "$ROLL_PROJECT/bad-app" "$ROLL_PROJECT/next-app"
+    old=$(app_pid)
+    r=$(cmd '{"action":"update"}')
+    check "6h. failing update accepted" jq -e '.ok == true' <<<"$r"
+    check "6h. automatic rollback event reaches server" ab_wait_until 40 rollback_event update \
+        'rolling back: the new binary exited before passing the boot grace; previous binary restored' 1
+    check "6h. automatic rollback launches a new pid" wait_app "$old"
+    check "6h. automatic rollback answers health" ab_wait_until 30 rollback_healthy
+    check "6h. automatic rollback restores checksum" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+    check "6h. automatic rollback process runs bin/app (Linux /proc)" rollback_exe
+    check "6h. automatic rollback leaves no temp in bin" rollback_bin_clean
+    stop_venue
+    check "6h. no fake app child left behind" ab_wait_until 10 rollback_children_gone
+fi
+
 log "7. a reboot command that hangs or is not permitted"
 VENUE_APP=$T/app/mcpapp
 VENUE_START_DIR=$T/app

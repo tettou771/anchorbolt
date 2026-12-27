@@ -328,6 +328,12 @@ constexpr int kRebootWaitSec = 120;     // reboot accepted but we are still runn
 string gitHash(const string& projectDir);
 string deriveProjectDir(const fs::path& runPath, const string& cwd);
 void startUpdateJob(const StartOptions& opt);
+// Manual rollback while the app may still be running. Empty reason on success.
+bool restorePreviousBinary(const fs::path& binary, string& reason);
+// Windows rename sequence, also exercised on POSIX with injected failures.
+using RollbackRename = function<void(const fs::path&, const fs::path&, error_code&)>;
+bool restorePreviousBinaryWindows(const fs::path& binary, string& reason,
+                                  const RollbackRename& rename);
 
 // StartConfig.cpp
 bool configArgument(const vector<string>& args, fs::path& path);

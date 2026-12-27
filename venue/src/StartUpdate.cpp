@@ -6,6 +6,70 @@ using namespace tc;
 
 namespace startimpl {
 
+bool restorePreviousBinaryWindows(const fs::path& binary, string& reason,
+                                  const RollbackRename& rename) {
+    reason.clear();
+    fs::path old = binary.string() + ".old", prev = binary.string() + ".prev";
+    error_code ec;
+    fs::remove(old, ec);   // one that stays makes the next rename fail
+    ec.clear();
+    rename(binary, old, ec);
+    if (ec) { reason = "rename binary to " + old.string() + ": " + ec.message(); return false; }
+    rename(prev, binary, ec);
+    if (!ec) return true;
+    // Preserve the second rename's error even when recovery succeeds.
+    reason = "rename " + prev.string() + " to binary: " + ec.message();
+    error_code recovery;
+    rename(old, binary, recovery);
+    if (recovery)
+        reason += "; restoring binary from " + old.string() + " also failed: " +
+                  recovery.message() + "; binary remains at " + old.string();
+    return false;
+}
+
+bool restorePreviousBinary(const fs::path& binary, string& reason) {
+#ifdef _WIN32
+    return restorePreviousBinaryWindows(binary, reason,
+        [](const fs::path& from, const fs::path& to, error_code& ec) { fs::rename(from, to, ec); });
+#else
+    reason.clear();
+    error_code ec;
+    // Keep the app's symlink (and the backup at the configured path), as the
+    // update pipeline does. Stage next to the resolved target for one rename.
+    // Weakly: a build that failed late can have left no binary at all.
+    fs::path target = fs::weakly_canonical(binary, ec);
+    if (ec) { reason = "resolve " + binary.string() + ": " + ec.message(); return false; }
+    fs::path prev = binary.string() + ".prev", tmp = target.string() + ".rollback";
+    auto fail = [&](const string& operation, const error_code& error) {
+        reason = operation + ": " + error.message();
+        error_code cleanup;
+        fs::remove(tmp, cleanup);
+        if (cleanup) reason += "; remove " + tmp.string() + ": " + cleanup.message();
+        return false;
+    };
+    // Remove instead of overwriting: even a stale symlink must not redirect
+    // the copy to the live binary or to another file.
+    fs::remove(tmp, ec);
+    if (ec) return fail("remove " + tmp.string(), ec);
+    fs::copy_file(prev, tmp, fs::copy_options::none, ec);
+    if (ec) return fail("copy " + prev.string(), ec);
+    auto mode = fs::status(prev, ec).permissions();
+    if (ec) return fail("read permissions of " + prev.string(), ec);
+    fs::permissions(tmp, mode, ec);
+    if (ec) return fail("set permissions of " + tmp.string(), ec);
+    if (!fileutil::syncPath(tmp))
+        return fail("flush " + tmp.string(), error_code(errno, generic_category()));
+    fs::rename(tmp, target, ec);
+    if (ec) return fail("rename " + tmp.string() + " to " + target.string(), ec);
+    // The replacement has happened; a durability warning cannot undo it.
+    if (!fileutil::syncPath(target.parent_path(), true)) {
+        string why = error_code(errno, generic_category()).message();
+        eventLog("[update] rollback warning: directory flush failed: " + why);
+    }
+    return true;
+#endif
+}
+
 // --- remote update -------------------------------------------------------------
 // Dashboard-triggered deploy: run a pipeline (default git pull -> trusscli
 // update -> trusscli build --release --yes) in the project directory WHILE the old binary
