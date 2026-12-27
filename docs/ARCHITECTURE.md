@@ -279,7 +279,9 @@ held and none was given up for a day, a `note` says "images are reaching the ser
 happens again later, there is a new `alert`. The state is in `push-cursor.json`
 (`oversize`), so with `--no-disk` a restart can alert again. After a restart an
 image waits its hour from the start. About 1,024 images wait at most: while there are more,
-the oldest get their last try at once, without the hour. Each waiting image is one of the
+the oldest get their last try at once, without the hour and the five refusals. So an app
+that makes many images can have some given up during a short spell of refusals;
+those are not sent when the path works again either, their files are kept as above. Each waiting image is one of the
 server's [separate ranges](PROTOCOL.md#separate-ranges), so behind such a path an
 app uses about 1,040 of the 4,096, as long as the last tries keep up (up to 16 for each
 request the server takes: about five images a second with a poll every 3 s).
