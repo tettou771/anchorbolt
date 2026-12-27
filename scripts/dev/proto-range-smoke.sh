@@ -428,11 +428,18 @@ class Server(http.server.ThreadingHTTPServer):   # reuse options as serve sets t
         super().server_bind()
 Server(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()
 PY
+start_venue "$BIN" "$DEFAULT"
+f_push_unreachable() { grep 'fleet server unreachable' "$CASE/venue.log" | grep -qv 'command channel:'; }
+require 'f. sender observes an outage before the refusing server starts' \
+    ab_wait_until 30 f_push_unreachable
 python3 -I "$CASE/old-server.py" "$PORT" > "$CASE/stub.log" 2>&1 &
 SERVE_PID=$!; ab_track_pid "$SERVE_PID"
 require "f. stub ready (see $CASE/stub.log)" ab_wait_until 15 server_ready
-start_venue "$BIN" "$DEFAULT"
-require 'f. stub refusal, records and logs spooled' ab_wait_until 30 refused
+require 'f. stub refusal, records and logs spooled' ab_wait_until 90 refused
+check 'f. outage ends with a protocol refusal' ab_wait_until 30 grep -qF \
+    'fleet server reached again, but it refuses this venue (protocol version)' "$CASE/venue.log"
+check 'f. refusal is not logged as reachable again' \
+    test "$(grep -c 'fleet server reachable again' "$CASE/venue.log")" = 0
 OLDTEXT="AnchorBolt version mismatch: this fleet server (\`anchorbolt-server serve\`, AnchorBolt 0.13.0) speaks the development protocol 0, this venue (\`anchorbolt start\`, AnchorBolt $VER) speaks protocol $RANGE. Upgrade AnchorBolt on the fleet server."
 check 'f. venue supplies its own complete upgrade message' grep -qF "$OLDTEXT" "$CASE/venue.log"
 check 'f. nothing stored, app supervised' eval '[ "$(hb_count)" = 0 ] && [ "$(log_count)" = 0 ] && supervised'

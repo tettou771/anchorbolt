@@ -103,9 +103,11 @@ public:
 
     // Records as one framed request (Records.h): the batch header, then one
     // item per record. JSON records and images go together.
-    RecReply records(const string& spool, uint64_t from, const vector<OutRec>& recs) {
+    RecReply records(const string& spool, uint64_t from, const vector<OutRec>& recs, const records::RangeSet& gone) {
         string body;
-        frames::append(body, dumpSafe(venueRequest({{"spool", spool}, {"from", from}, {"sentAt", unixMs()}})));
+        Json header = venueRequest({{"spool", spool}, {"from", from}, {"sentAt", unixMs()}});
+        if (!gone.r.empty()) header["gone"] = gone.toJson();
+        frames::append(body, dumpSafe(header));
         for (auto& r : recs) frames::append(body, r.header, r.body);
         RecReply rr = reply(cli_.request("POST", string(proto::kPrefix) + appId_ + "/records", body,
                                          frames::kContentType),
@@ -126,17 +128,18 @@ public:
         LogReply r;
         r.status = res.statusCode;
         r.sent = data.size();
+        Json j = jsafe::parse(res.body);
+        string why = venueRefusal(r.status, j);
         // Any answer from the server itself means it is reachable; 5xx may
         // come from a proxy in front of a dead server.
         report(r.status >= 200 && r.status < 500,
-               r.status >= 500 ? "log: HTTP " + to_string(r.status) : string("log"));
+               r.status >= 500 ? "log: HTTP " + to_string(r.status) : string("log"),
+               why);
         // The reply is JSON (Proto.h): {ok, proto, protoMin, protoMax, pos} or an error.
-        Json j = jsafe::parse(res.body);
         const Json& pj = jsafe::object(j, "pos");
         if (!jsafe::str(pj, "file").empty())
             r.pos = LogPos{jsafe::str(pj, "file"), jsafe::i64(pj, "end")};
         r.code = jsafe::str(j, "error");
-        string why = venueRefusal(r.status, j);
         if (r.status == 200 && jsafe::boolean(j, "ok") && noteProtocol(j))  r.kind = LogReply::Accepted;
         else if (!why.empty())                           r.kind = LogReply::Mismatch;
         else if (r.code == proto::kErrLogMoved && r.pos) r.kind = LogReply::Moved;
@@ -154,8 +157,6 @@ private:
     RecReply reply(const tcx::curl::HttpResponse& res, const char* what) {
         RecReply r;
         r.status = res.statusCode;
-        report(r.status >= 200 && r.status < 500,
-               r.status >= 500 ? string(what) + ": HTTP " + to_string(r.status) : string(what));
         Json j = jsafe::parse(res.body);
         if ((r.status == 200 || r.status == 507) && !jsafe::str(j, "spool").empty() &&
             noteProtocol(j)) {
@@ -166,6 +167,9 @@ private:
                 if (v.is_number_unsigned()) r.refused.push_back(v.get<uint64_t>());
         }
         string why = venueRefusal(r.status, j);
+        report(r.status >= 200 && r.status < 500,
+               r.status >= 500 ? string(what) + ": HTTP " + to_string(r.status) : string(what),
+               why);
         if (r.status == 200 && r.spool)                r.kind = RecReply::Stored;
         else if (r.status == 507 && r.spool)           r.kind = RecReply::Partial;
         else if (!why.empty())                         r.kind = RecReply::Mismatch;
@@ -179,10 +183,12 @@ private:
         return r;
     }
 
-    void report(bool success, const string& what) {
+    void report(bool success, const string& what, const string& refusal) {
         if (success && !reachable_) {
             reachable_ = true;
-            logNotice("anchorbolt") << "fleet server reachable again";
+            if (refusal.empty()) logNotice("anchorbolt") << "fleet server reachable again";
+            else logNotice("anchorbolt") << "fleet server reached again, but it refuses this venue ("
+                                         << (refusal == proto::kNoVenueApi ? "no /api/v" : "protocol version") << ")";
         } else if (!success && reachable_) {
             reachable_ = false;
             logWarning("anchorbolt") << "fleet server unreachable (" << what << " failed)";
@@ -723,7 +729,22 @@ struct PushSender::Core {
         vector<OutRec> out;
         out.reserve(batch.size());
         for (auto& rec : batch) out.push_back(outRec(rec));
-        RecReply r = push.records(id, from, out);
+        uint64_t top = 0;
+        for (auto& rec : batch) top = max(top, rec.seq);
+        auto gone = spool.skipped(top);
+        RecReply r = push.records(id, from, out, gone);
+        if (r.kind == RecReply::Rejected && r.status == 400 && !gone.r.empty()) {
+            string text = r.text;
+            gone.clear();
+            r = push.records(id, from, out, gone);
+            if (r.kind == RecReply::Stored || r.kind == RecReply::Partial) {
+                spool.forgetSkipped();
+                string msg = "[records] the fleet server rejected the skipped record numbers this venue declared (" +
+                             text + "): accepted without them";
+                logWarning("anchorbolt") << msg;
+                eventLog(msg);
+            }
+        }
         if (r.kind != RecReply::Refused && r.kind != RecReply::Mismatch && r.status > 0) {
             if (refusedWarned) {
                 refusedWarned = false;
@@ -740,7 +761,7 @@ struct PushSender::Core {
             noteServerTakesUs();
             batchCap = min(records::kMaxBatchRecords, batchCap * 2);   // back up after a 413
             maxAccepted = max(maxAccepted, r.sent);
-            applyServerView(r, id);
+            applyServerView(r, id, gone);
             updateCovered();
             return r.kind == RecReply::Stored;   // 507: the rest goes next cycle
         case RecReply::Mismatch:   // records stay in the spool; said once
@@ -850,7 +871,7 @@ struct PushSender::Core {
     // Take the server's position as the truth: it may be ahead of what we
     // saved (our position is saved lazily) or behind it (its data folder
     // was restored from an older copy: what we still have goes again).
-    void applyServerView(const RecReply& r, const string& id) {
+    void applyServerView(const RecReply& r, const string& id, const records::RangeSet& gone) {
         if (*r.spool != id) return;   // answer for an identity we no longer use
         uint64_t last = spool.lastSeq();
         if (r.seq > last) {
@@ -892,6 +913,7 @@ struct PushSender::Core {
         if (r.seq > 0) done.add(1, r.seq);
         acked = r.seq;
         ackedSnap = acked;
+        spool.settleSkipped(done, gone, r.kind == RecReply::Stored);
         spool.settle(acked);
         updateCovered();
     }

@@ -17,6 +17,7 @@
 # d2. cuts the last spool rows the server holds (and any it never got) to
 # simulate power loss, then restarts.
 # d3. a clean TERM restart skips no seq.
+# d4. restart declarations avoid missing-record notes; real loss and cap drops still make them.
 # Notification sinks (n., through the catcher on HOOK_PORT, which it stops and
 # restarts) retry 429s, pace delivery, and collapse full queues into one summary.
 # o. unreadable rosters keep live health, bound cached access, refuse startup without
@@ -34,7 +35,7 @@
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
 # free ports (SMOKE_PORT, SMOKE_MCP_PORT, SMOKE_HOOK_PORT, SMOKE_DEAD_PORT, SMOKE_LIMIT_PORT=<n> pick
 # them; SMOKE_SECOND_MCP_PORT for the other venues). Needs python3, curl, jq.
-# Takes about five minutes.
+# Takes several minutes.
 # Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
@@ -66,7 +67,7 @@ WIRE=$(cd "$(dirname "$0")" && pwd)/abwire.py
 FRAMES=application/vnd.anchorbolt.frames
 
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
-pick_port PORT MCP_PORT HOOK_PORT DEAD_PORT LIMIT_PORT SECOND_MCP_PORT
+pick_port PORT MCP_PORT HOOK_PORT DEAD_PORT LIMIT_PORT SECOND_MCP_PORT D4_UPGRADE_PORT D4_REFUSE_PORT
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-recsmoke.XXXXXX") || exit 2
 T=$(cd "$T" && pwd -P) || exit 2
@@ -639,6 +640,346 @@ elif tail -n +"$((D3_SERVE_LINES + 1))" "$T/serve.log" | grep -qE "'smoke': reco
     result FAIL "d3. clean restart left records missing from both venue and server: $D3_ROWS"
 else
     result PASS "d3. clean restart keeps $D3_SEGMENT, writes seq $D3_BOUND, and loses no records"
+fi
+
+log "d4. restarts leave no missing-record note"
+# Separate apps keep the main venue's delivery accounting unchanged.
+D4_BIN=$BIN D4_TOKEN_BIN=$SBIN D4_DATA=$DATA D4_URL=$URL D4_PID=
+D4_START_URL=$D4_URL
+cat > "$T/d4-check.py" <<'PY'
+import json, os, pathlib, re, sys, time, urllib.request
+mode, case, data, url, app = sys.argv[1:6]
+case, data = pathlib.Path(case), pathlib.Path(data)
+spool = case / 'logs' / 'spool'
+
+def rows(path):
+    out = []
+    for line in path.read_bytes().splitlines(keepends=True):
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            if line.endswith(b'\n'):
+                raise
+    return out
+
+def snapshot():
+    paths = sorted(spool.glob('rec-*.jsonl'))
+    records = [r for p in paths for r in rows(p)]
+    assert records, 'no spool rows'
+    return paths, max(r['seq'] for r in records)
+
+def get(path):
+    with urllib.request.urlopen(url + path, timeout=3) as response:
+        return json.load(response)
+
+def position():
+    directory = data / 'apps' / app
+    if not directory.exists():
+        directory = data / app  # older server
+    return json.loads((directory / 'recpos.json').read_text()), directory
+
+def refusal(kind):
+    requests = rows(case / 'requests.jsonl')
+    refused = [i for i, r in enumerate(requests) if r['gone'] and r['status'] == 400]
+    assert len(refused) == 1, requests
+    i = refused[0]
+    assert len(requests) > i + 1, requests
+    first, retry = requests[i:i + 2]
+    assert retry['gone'] is None and retry['seqs'] == first['seqs'], requests
+    assert retry['status'] == (200 if kind == 'refused' else 400), requests
+    return requests, i
+
+paths, last = snapshot()
+if mode == 'rows':
+    assert last >= int(sys.argv[6])
+elif mode == 'snapshot':
+    (case / 'before.json').write_text(json.dumps(dict(last=last, old=[p.name for p in paths])))
+    print(last)
+elif mode == 'age':
+    # A clean restart keeps its segment; age it by one hour to exercise rotation.
+    for p in paths:
+        os.utime(p, (time.time() - 3605, time.time() - 3605))
+elif mode == 'loss':
+    p = spool / 'spool.json'
+    meta = json.loads(p.read_text())
+    meta['reserved'] += 1200
+    (case / 'declared-first').write_text(str(meta['reserved'] - 1000))
+    p.write_text(json.dumps(meta))
+elif mode == 'cap':
+    # Split the real unsent rows into two segments, as an hourly roll would.
+    p = paths[-1]
+    saved = rows(p)
+    assert len(saved) >= 2
+    p.write_text(''.join(json.dumps(r) + '\n' for r in saved[:-1]))
+    (spool / ('rec-%016d.jsonl' % saved[-1]['seq'])).write_text(json.dumps(saved[-1]) + '\n')
+    for p in paths:
+        os.utime(p, (time.time() - 4 * 86400, time.time() - 4 * 86400))
+elif mode == 'refused-pair':
+    refusal('refused-all')
+    meta = json.loads((spool / 'spool.json').read_text())
+    assert meta.get('skipped'), meta
+elif mode in ('baseline', 'ready'):
+    pos, directory = position()
+    have = pos.get('have', [])
+    assert len(have) == 1 and have[0][0] == 1 and have[0][1] >= last, (have, last)
+    assert any(rows(p) for p in directory.glob('heartbeat-*.jsonl')), 'no server rows'
+    if mode == 'ready':
+        before = json.loads((case / 'before.json').read_text())
+        first = int(paths[0].stem[4:])
+        assert first > before['last'] and not any((spool / name).exists() for name in before['old']), (first, before)
+        # Require a row made after we observed the drop, hence a request with the new from.
+        observed = case / 'dropped-at'
+        if not observed.exists():
+            observed.write_text(str(last))
+        assert last > int(observed.read_text())
+        state = next(a for a in get('/api/apps') if a['id'] == app)
+        settled = state.get('settled', {})
+        notes = [r for p in directory.glob('alert-*.jsonl') for r in rows(p)
+                 if r.get('event') == 'note' and 'never reached this server' in r.get('text', '')]
+        api_notes = [r for r in get('/api/alert/' + app)['alerts']
+                     if r.get('event') == 'note' and 'never reached this server' in r.get('text', '')]
+        kind = sys.argv[6]
+        if kind in ('loss', 'cap', 'refused'):
+            assert settled.get('from', 0) > 0 and notes and api_notes, (settled, notes, api_notes)
+            if kind == 'refused':
+                assert settled.get('gone', 0) == 0, settled
+            if kind == 'loss':
+                assert settled.get('gone', 0) > 0, settled
+                declared = int((case / 'declared-first').read_text())
+                for r in notes:
+                    match = re.search(r'\(seq (\d+)\.\.(\d+)\)', r['text'])
+                    assert match and int(match[2]) < declared, (declared, r)
+        else:
+            assert settled.get('from', 0) == 0 and not notes and not api_notes, (settled, notes, api_notes)
+            if kind == 'upgrade':
+                assert settled.get('gone', 0) == 1000, settled
+            elif kind != 'clean':
+                assert settled.get('gone', 0) > 0, settled
+        if kind in ('refused', 'refused-all'):
+            requests, i = refusal(kind)
+            log = (case / 'venue.log').read_text()
+            accepted = '[records] the fleet server rejected the skipped record numbers this venue declared '
+            accepted += '(bad_request: test refusal): accepted without them'
+            if kind == 'refused':
+                assert sum(r['status'] == 400 for r in requests) == 1, requests
+                assert all(r['gone'] is None for r in requests[i + 1:]), requests
+                assert log.count(accepted) == 1 and log.count('accepted without them') == 1, log
+                # Metadata is saved lazily; keep polling after the segment drops.
+                meta = json.loads((spool / 'spool.json').read_text())
+                assert 'skipped' not in meta, meta
+            else:
+                assert any(r['gone'] == requests[i]['gone'] and r['status'] == 200
+                           for r in requests[i + 2:]), requests
+                assert 'accepted without them' not in log, log
+        report = '%s from %s newest %s have %s settled %s' % (app, first, last, have, settled)
+        (case / 'ready.txt').write_text(report + '\n')
+        print(report)
+else:
+    raise AssertionError(mode)
+PY
+
+d4_check() {
+    python3 -I "$T/d4-check.py" "$1" "$D4_CASE" "$D4_DATA" "$D4_URL" "$D4_APP" "${2:-}"
+}
+d4_new() {
+    D4_APP=d4-$1 D4_CASE=$T/d4-$1
+    mkdir -p "$D4_CASE/app"
+    cp "$T/app/smokeapp" "$D4_CASE/app/smokeapp"
+    D4_TOKEN=$("$D4_TOKEN_BIN" token agent new "$D4_APP" --data "$D4_DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+    [ -n "$D4_TOKEN" ] || { result FAIL "d4. $1: no token"; return 1; }
+}
+d4_start() {
+    APP_PIDFILE=$D4_CASE/app.pid APP_ALERTFILE=$D4_CASE/alert APP_BIGSHOT=$D4_CASE/bigshot \
+        "$D4_BIN" start -p "$D4_CASE/app/smokeapp" --server "$D4_START_URL" --token "$D4_TOKEN" \
+        --thumb-interval 0 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --log-dir "$D4_CASE/logs" \
+        >> "$D4_CASE/venue.log" 2>&1 &
+    D4_PID=$!; ab_track_pid "$D4_PID"
+}
+d4_stop() {
+    kill "-$1" "$D4_PID" 2>/dev/null
+    ab_wait_or_fail "$D4_PID" 30; wait "$D4_PID" 2>/dev/null; D4_PID=
+    local a
+    a=$(cat "$D4_CASE/app.pid" 2>/dev/null)
+    if [ -n "$a" ]; then ab_kill_pid KILL "$a" 2>/dev/null; ab_wait_or_fail "$a" 10; fi
+    rm -f "$D4_CASE/app.pid"
+}
+d4_require() {
+    local what=$1; shift
+    "$@" && return 0
+    result FAIL "d4. $what (see $D4_CASE)"
+    exit 1
+}
+d4_finish() {
+    if ab_wait_until 90 d4_check ready "$1"; then
+        cat "$D4_CASE/ready.txt"
+        result PASS "d4. $1: position covers the newest row, old segment dropped, notes and settled counts match"
+    else
+        d4_check ready "$1"
+        result FAIL "d4. $1: delivery, segment drop or notes did not match within 90 s (see $D4_CASE)"
+    fi
+    d4_stop TERM
+}
+for D4_KIND in clean kill offline twice loss cap; do
+    d4_require "$D4_KIND token" d4_new "$D4_KIND"
+    d4_start
+    d4_require "$D4_KIND baseline delivery" ab_wait_until 45 d4_check baseline
+    if [ "$D4_KIND" = clean ]; then
+        d4_stop TERM
+        d4_require "snapshot $D4_KIND spool" d4_check snapshot > "$D4_CASE/last"
+        d4_require "age the clean segment" d4_check age
+        d4_start
+    elif [ "$D4_KIND" = kill ]; then
+        d4_stop 9
+        d4_require "snapshot $D4_KIND spool" d4_check snapshot > "$D4_CASE/last"
+        d4_start
+    else
+        stop_serve TERM
+        D4_LAST=$(d4_check snapshot)
+        d4_require "$D4_KIND rows while offline" ab_wait_until 30 d4_check rows "$((D4_LAST + 4))"
+        d4_stop 9
+        d4_require "snapshot $D4_KIND spool" d4_check snapshot > "$D4_CASE/last"
+        case $D4_KIND in
+            loss) d4_require "raise reservation for real loss" d4_check loss ;;
+            cap) d4_require "age unsent rows for the cap" d4_check cap ;;
+        esac
+        d4_start
+        D4_RESTART=$SECONDS
+        D4_LAST=$(cat "$D4_CASE/last")
+        if [ "$D4_KIND" = twice ]; then
+            d4_require "$D4_KIND restarted rows" ab_wait_until 30 d4_check rows "$((D4_LAST + 1))"
+            # No request gets through between these crashes; the second has new rows.
+            D4_LAST=$(d4_check snapshot)
+            d4_require "rows between crashes" ab_wait_until 30 d4_check rows "$((D4_LAST + 3))"
+            d4_stop 9
+            d4_require "snapshot $D4_KIND spool" d4_check snapshot > "$D4_CASE/last"
+            d4_start
+        elif [ "$D4_KIND" = offline ]; then
+            # Start serve six seconds after the venue; other waits poll state.
+            while [ "$SECONDS" -lt "$((D4_RESTART + 6))" ]; do sleep 0.2; done
+        else
+            d4_require "$D4_KIND restarted rows" ab_wait_until 30 d4_check rows "$((D4_LAST + 1))"
+        fi
+        start_serve
+    fi
+    d4_finish "$D4_KIND"
+done
+# Section p covers backlog delivery at the range cap, not unsent spool eviction;
+# the cap case above checks the latter after the server has seen this spool.
+
+cat > "$T/d4-refuse.py" <<'PY'
+import http.client, http.server, json, pathlib, struct, sys
+listen, target = map(int, sys.argv[1:3])
+modefile, out = map(pathlib.Path, sys.argv[3:5])
+
+def headers(body):
+    offset = 0
+    while offset < len(body):
+        size, = struct.unpack_from('>I', body, offset)
+        offset += 4
+        header = json.loads(body[offset:offset + size])
+        offset += size
+        size, = struct.unpack_from('>I', body, offset)
+        offset += 4 + size
+        assert offset <= len(body)
+        yield header
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    def log_message(self, *a): pass
+    def request(self):
+        body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        mode = modefile.read_text().strip()
+        record = None
+        if self.command == 'POST' and self.path.split('?', 1)[0].endswith('/records'):
+            frames = list(headers(body))
+            record = dict(gone=frames[0].get('gone'), seqs=[frames[1]['seq'], frames[-1]['seq']])
+        if record is not None and (mode == 'all' or (mode == 'gone' and record['gone'])):
+            status = 400
+            data = b'{"error":"bad_request","message":"test refusal"}'
+            response_headers = [('Content-Type', 'application/json')]
+        else:
+            # Control requests are long polls.
+            c = http.client.HTTPConnection('127.0.0.1', target, timeout=None)
+            try:
+                hd = {k: v for k, v in self.headers.items() if k.lower() not in ('host', 'connection')}
+                c.request(self.command, self.path, body, hd)
+                r = c.getresponse()
+                status, data, response_headers = r.status, r.read(), r.getheaders()
+            finally:
+                c.close()
+        if record is not None:
+            record['status'] = status
+            with out.open('a') as f:
+                f.write(json.dumps(record) + '\n')
+        self.send_response(status)
+        for k, v in response_headers:
+            if k.lower() not in ('connection', 'keep-alive', 'transfer-encoding', 'content-length'):
+                self.send_header(k, v)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    do_GET = do_POST = request
+
+http.server.ThreadingHTTPServer(('127.0.0.1', listen), H).serve_forever()
+PY
+for D4_KIND in refused refused-all; do
+    D4_START_URL=$D4_URL
+    d4_require "$D4_KIND token" d4_new "$D4_KIND"
+    d4_start
+    d4_require "$D4_KIND baseline delivery" ab_wait_until 45 d4_check baseline
+    d4_stop 9
+    d4_require "snapshot $D4_KIND spool" d4_check snapshot > "$D4_CASE/last"
+    case $D4_KIND in
+        refused) echo gone > "$D4_CASE/mode" ;;
+        refused-all) echo all > "$D4_CASE/mode" ;;
+    esac
+    : > "$D4_CASE/requests.jsonl"
+    python3 -I "$T/d4-refuse.py" "$D4_REFUSE_PORT" "$PORT" "$D4_CASE/mode" "$D4_CASE/requests.jsonl" \
+        > "$D4_CASE/proxy.log" 2>&1 &
+    D4_REFUSE_PID=$!; ab_track_pid "$D4_REFUSE_PID"
+    D4_START_URL=http://127.0.0.1:$D4_REFUSE_PORT
+    d4_require "$D4_KIND proxy ready" ab_wait_until 30 curl -sf --max-time 2 -o /dev/null "$D4_START_URL/"
+    d4_start
+    if [ "$D4_KIND" = refused-all ]; then
+        d4_require "$D4_KIND keeps skipped after both refusals" ab_wait_until 30 d4_check refused-pair
+        echo none > "$D4_CASE/mode"
+    fi
+    d4_finish "$D4_KIND"
+    kill -TERM "$D4_REFUSE_PID"
+    ab_wait_or_fail "$D4_REFUSE_PID" 10; wait "$D4_REFUSE_PID" 2>/dev/null
+done
+D4_START_URL=$D4_URL
+
+if [ -z "${ANCHORBOLT_0_13_0:-}" ] || [ ! -x "$ANCHORBOLT_0_13_0" ]; then
+    result SKIP "d4. upgrade: set ANCHORBOLT_0_13_0 to an executable 0.13.0 anchorbolt"
+else
+    D4_OLD=$(cd "$(dirname "$ANCHORBOLT_0_13_0")" && pwd)/$(basename "$ANCHORBOLT_0_13_0")
+    D4_OLD_SERVER=$(dirname "$D4_OLD")/anchorbolt-server
+    if [ ! -x "$D4_OLD_SERVER" ]; then
+        result FAIL "d4. ANCHORBOLT_0_13_0 needs anchorbolt-server beside it"
+    else
+        D4_BIN=$D4_OLD D4_TOKEN_BIN=$D4_OLD_SERVER D4_DATA=$T/d4-upgrade-data D4_URL=http://127.0.0.1:$D4_UPGRADE_PORT
+        D4_START_URL=$D4_URL
+        d4_require "upgrade token" d4_new upgrade
+        # Let 0.13.0 create and migrate its own data layout first.
+        "$D4_OLD_SERVER" serve --data "$D4_DATA" --port "$D4_UPGRADE_PORT" --bind 127.0.0.1 \
+            >> "$D4_CASE/serve.log" 2>&1 &
+        D4_SERVE_PID=$!; ab_track_pid "$D4_SERVE_PID"
+        d4_require "0.13.0 serve ready" ab_wait_until 30 curl -sf --max-time 2 -o /dev/null "$D4_URL/"
+        d4_start
+        d4_require "0.13.0 spool and server rows" ab_wait_until 45 d4_check baseline
+        d4_stop TERM
+        kill -TERM "$D4_SERVE_PID"; ab_wait_or_fail "$D4_SERVE_PID" 20; wait "$D4_SERVE_PID" 2>/dev/null
+        d4_require "snapshot 0.13.0 spool" d4_check snapshot > "$D4_CASE/last"
+        D4_BIN=$BIN
+        "$SBIN" serve --data "$D4_DATA" --port "$D4_UPGRADE_PORT" --bind 127.0.0.1 --remote-desktop-links off \
+            >> "$D4_CASE/serve.log" 2>&1 &
+        D4_SERVE_PID=$!; ab_track_pid "$D4_SERVE_PID"
+        d4_require "upgraded serve ready" ab_wait_until 30 curl -sf --max-time 2 -o /dev/null "$D4_URL/"
+        d4_start
+        d4_finish upgrade
+        kill -TERM "$D4_SERVE_PID"; ab_wait_or_fail "$D4_SERVE_PID" 20; wait "$D4_SERVE_PID" 2>/dev/null
+    fi
 fi
 
 log "e. restore serve's data dir from a copy taken 15 s earlier"
