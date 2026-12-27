@@ -883,6 +883,8 @@ int cmdSelftest(const vector<string>& args) {
     } catch (const exception& e) {
         check(string("cgroup limits: ") + e.what(), false);
     }
+#else
+    cout << "SKIP cgroup task limits: 31 checks (Linux only)" << endl;
 #endif
 
     // Fake chunks and a clock advanced by the reader exercise both POST
