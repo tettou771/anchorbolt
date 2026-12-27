@@ -79,6 +79,10 @@ inline bool runCapture(const std::string& cmd, std::string& out) {
     return runCaptureStatus(cmd, out) == 0;
 }
 
+// Empty stdin, combined output, exit status (124 on timeout). POSIX keeps
+// the historical fallback without a limit when `timeout` is unavailable.
+int runLimited(const std::string& cmd, int seconds, std::string& out);
+
 inline std::string trimWs(std::string s) {
     while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back();
     size_t b = 0;

@@ -42,12 +42,7 @@ string runReboot() {
         long n = strtol(value, &end, 10);
         if (end != value && !*end && n >= 1 && n <= 20) limit = (int)n;
     }
-    string command = cmd;
-#ifndef _WIN32
-    command = "LC_ALL=C " + (sysutil::haveTool("timeout") ? "timeout -k 2 " + to_string(limit) + " " : string()) +
-              "sh -c " + sysutil::quoteArg(cmd) + " < /dev/null 2>&1";
-#endif
-    int status = sysutil::runCaptureStatus(command, out);
+    int status = sysutil::runLimited(cmd, limit, out);
     if (!status) return "";
     if (status == 124 || status == 137)
         return "the reboot command did not finish within " + to_string(limit) + " s";

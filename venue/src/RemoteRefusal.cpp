@@ -192,7 +192,7 @@ string refusalNote(const StartOptions& opt) {
 }
 
 int cmdDenySelftest(const vector<string>&) {
-    int checks = 0, fails = 0;
+    int checks = 0, fails = 0, skips = 0;
     auto expect = [&](const string& what, bool ok) {
         ++checks;
         if (!ok) { ++fails; cerr << "FAIL " << what << endl; }
@@ -245,6 +245,85 @@ int cmdDenySelftest(const vector<string>&) {
             out << content;
             if (!out) throw runtime_error("cannot write fixture");
         };
+        struct LimitedRow {
+            string name, command;
+            int status, limit;
+        };
+#ifdef _WIN32
+        vector<LimitedRow> limitedRows = {
+            {"stdout and stderr", "echo limited-out & echo limited-err 1>&2 & exit /b 0", 0, 20},
+            {"exit status", "exit /b 37", 37, 20},
+            {"large output", "for /l %i in (1,1,10000) do @echo 01234567890123456789", 0, 20},
+            {"empty stdin", "set /p limited_input= & echo stdin-ended & exit /b 0", 0, 20},
+            {"timeout", "powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 30\"", 124, 1}
+        };
+        bool haveTimeout = true;
+#else
+        vector<LimitedRow> limitedRows = {
+            {"stdout and stderr", "printf 'limited-out\\n'; printf 'limited-err\\n' >&2", 0, 20},
+            {"exit status", "exit 37", 37, 20},
+            {"large output", "i=0; while [ $i -lt 10000 ]; do printf '01234567890123456789\\n'; i=$((i+1)); done", 0, 20},
+            {"empty stdin", "cat; printf 'stdin-ended\\n'", 0, 20},
+            {"timeout", "sleep 30", 124, 1}
+        };
+        bool haveTimeout = sysutil::haveTool("timeout");
+#endif
+        for (const auto& row : limitedRows) {
+            if (row.status == 124 && !haveTimeout) {
+                ++skips;
+                cout << "SKIP runLimited timeout (timeout is not installed; POSIX fallback has no limit)" << endl;
+                continue;
+            }
+            string out;
+            auto began = chrono::steady_clock::now();
+            int status = sysutil::runLimited(row.command, row.limit, out);
+            auto elapsed = chrono::steady_clock::now() - began;
+            bool ok = status == row.status && elapsed < chrono::seconds(row.limit == 1 ? 10 : 25);
+            if (row.name == "stdout and stderr")
+                ok = ok && out.find("limited-out") != string::npos && out.find("limited-err") != string::npos;
+            if (row.name == "empty stdin") ok = ok && out.find("stdin-ended") != string::npos;
+            if (row.name == "large output") {
+#ifdef _WIN32
+                ok = ok && out.size() == 64 * 1024;
+#else
+                ok = ok && out.size() == 210000;
+#endif
+            }
+            expect("runLimited " + row.name, ok);
+        }
+#ifdef _WIN32
+        // A .cmd path with spaces and Unicode also exercises UTF-8 command
+        // conversion. Both children inherit the shell's output pipe.
+        fs::path child = temp.path / fs::u8path("limited child \xc3\xa9.cmd");
+        fs::path marker = temp.path / "limited-marker";
+        fs::path ready = temp.path / "limited-ready";
+        write(child, "@echo off\r\necho ready>\"%~dp0limited-ready\"\r\n"
+                     "powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 12\"\r\n"
+                     "echo marker>\"%~dp0limited-marker\"\r\n");
+        auto childUtf8 = child.u8string();
+        string launch = "start \"\" /b cmd.exe /d /s /c \"\"" + string(childUtf8.begin(), childUtf8.end()) + "\"\"";
+        string out;
+        auto began = chrono::steady_clock::now();
+        int status = sysutil::runLimited(launch + " & " + limitedRows.back().command, 8, out);
+        expect("runLimited child timeout", status == 124 && chrono::steady_clock::now() - began < chrono::seconds(20));
+        this_thread::sleep_for(chrono::seconds(8));
+        expect("runLimited timed out child cannot write marker", fs::exists(ready) && !fs::exists(marker));
+        fs::remove(ready);
+        // Stay open well beyond the generous return-time bound below.
+        write(child, "@echo off\r\n"
+                     "powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 12\"\r\n"
+                     "echo marker>\"%~dp0limited-marker\"\r\n");
+        began = chrono::steady_clock::now();
+        // Exit 124 deliberately: an ordinary exit with that code must not
+        // be mistaken for expiry when deciding whether to kill the job.
+        status = sysutil::runLimited(launch + " & exit /b 124", 20, out);
+        expect("runLimited returned shell does not wait for child pipe", status == 124 &&
+               chrono::steady_clock::now() - began < chrono::seconds(10));
+        auto markerDeadline = chrono::steady_clock::now() + chrono::seconds(15);
+        while (!fs::exists(marker) && chrono::steady_clock::now() < markerDeadline)
+            this_thread::sleep_for(chrono::milliseconds(50));
+        expect("runLimited returned shell leaves child alive", fs::exists(marker));
+#endif
         auto load = [&](const Json& json, StartOptions& opt) {
             write(config, json.dump());
             return loadConfig(config, opt);
@@ -413,13 +492,14 @@ int cmdDenySelftest(const vector<string>&) {
         check(images, Json::array(), "images do not change command refusals or caps");
         expect("no entry has no information", autostartMissingOptions(refusalSettings(call), call.runPath, {}).empty());
 #else
+        ++skips;
         cout << "SKIP autostart entry parsing (Linux only)" << endl;
 #endif
     } catch (const exception& e) {
         expect(string("config fixture: ") + e.what(), false);
     }
     refusalRecordSelftest(expect);
-    cout << "deny-selftest: " << checks - fails << " passed, " << fails << " failed" << endl;
+    cout << "deny-selftest: " << checks - fails << " passed, " << fails << " failed, " << skips << " skipped" << endl;
     return fails ? 1 : 0;
 }
 
