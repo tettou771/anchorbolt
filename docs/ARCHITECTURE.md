@@ -1031,7 +1031,9 @@ The dashboard's **Update** button (operators, allowed by default) runs a
 pipeline on the venue machine — by default `git pull --ff-only` →
 `trusscli update` → `trusscli build --release --yes`, overridable via the config `update` array
 (prepend `trusscli upgrade` to also update TrussC itself; use any commands for
-non-TrussC projects).
+non-TrussC projects). The commands run with `start`'s environment (without
+`ANCHORBOLT_TOKEN` and `TRUSSC_MCP_TOKEN`), and what they print goes into the log that
+is sent to the fleet server.
 
 The pipeline runs **while the old binary keeps running**, so a failed build
 never takes the installation down — the build output streams live into the

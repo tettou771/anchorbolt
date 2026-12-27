@@ -142,6 +142,17 @@ int cmdEnvironmentSelftest(const vector<string>& args) {
     take("empty", {string()});
     take("missing, after empty", {nullopt});
 #endif
+#ifndef _WIN32
+    check(setValue(dummy.c_str()), "set variable to overwrite");
+    const char* stored = getenv(kName);
+    const string before = stored ? stored : "";
+    takeEnvironment(kName);
+    // The storage of a removed variable stays: nothing frees it.
+    check(before == dummy && stored && !*stored, "removed value is overwritten");
+    bool refused = false;
+    try { takeEnvironment("NOT=A_NAME"); } catch (const exception&) { refused = true; }
+    check(refused, "a variable that cannot be removed is an error");
+#endif
     if (original) check(setValue(original->c_str()), "restore original selftest variable");
 
     auto unpack = [](const vector<wchar_t>& block) {

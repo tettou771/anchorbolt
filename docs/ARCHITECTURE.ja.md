@@ -321,7 +321,7 @@ anchorbolt-data/
 
 ## リモートアップデート
 
-ダッシュボードの **Update** ボタン（operator、デフォルトで許可）は、venue のマシン上でパイプラインを実行します——デフォルトでは `git pull --ff-only` → `trusscli update` → `trusscli build --release --yes` で、設定の `update` 配列で上書きできます（先頭に `trusscli upgrade` を足せば TrussC 自体も更新でき、TrussC 以外のプロジェクトには任意のコマンドを使えます）。
+ダッシュボードの **Update** ボタン（operator、デフォルトで許可）は、venue のマシン上でパイプラインを実行します——デフォルトでは `git pull --ff-only` → `trusscli update` → `trusscli build --release --yes` で、設定の `update` 配列で上書きできます（先頭に `trusscli upgrade` を足せば TrussC 自体も更新でき、TrussC 以外のプロジェクトには任意のコマンドを使えます）。コマンドは `start` の環境変数で動き（`ANCHORBOLT_TOKEN` と `TRUSSC_MCP_TOKEN` は除きます）、出力はフリートサーバーに送るログに入ります。
 
 パイプラインは**古いバイナリを動かしたまま**実行されるので、ビルドの失敗がインスタレーションを止めることは決してありません——ビルド出力はダッシュボードのログパネルへライブでストリームされ、アプリは成功したときにだけ新しいバイナリで再起動します。前のバイナリは `<binary>.prev` として保持されます：**Roll back** ボタンでそれを復元でき、また新しいバイナリが初回起動で正常にならなければ自動でロールバックされます。Linux と macOS では、ロールバックは `<binary>.rollback` という名前をバイナリの隣で一時的に使い、終わると消します。その名前のファイルは置かないでください。
 

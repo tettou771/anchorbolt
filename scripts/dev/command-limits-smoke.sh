@@ -1582,6 +1582,11 @@ environment_app_ok() {
 environment_auth_ok() {
     [ -s "$APP_AUTH_REPORT" ] && ! grep -qv '^yes$' "$APP_AUTH_REPORT"
 }
+environment_proc_clean() {
+    # Readable, and really the environment of start, before looking for the values.
+    grep -aq "ANCHORBOLT_REBOOT_CMD=" "/proc/$START_PID/environ" &&
+        ! grep -aqE "smoke-environment-dummy-(A|B)" "/proc/$START_PID/environ"
+}
 environment_reboot_clean() {
     [ -s "$T/reboot-environment" ] &&
         ! grep -qE '^(ANCHORBOLT_TOKEN|TRUSSC_MCP_TOKEN)=' "$T/reboot-environment"
@@ -1603,6 +1608,9 @@ for env_mode in disk no-disk; do
     check "6i. $env_mode: --token wins and venue connects" app_state >/dev/null
     check "6i. $env_mode: only the app's MCP token is present" environment_app_ok
     check "6i. $env_mode: start authenticates to the app" environment_auth_ok
+    if [ "$(ab_os)" = linux ]; then
+        check "6i. $env_mode: /proc shows neither dummy for start" environment_proc_clean
+    fi
     r=$(cmd '{"action":"update"}')
     check "6i. $env_mode: update accepted" jq -e '.ok == true' <<<"$r"
     check "6i. $env_mode: failed step finishes" ab_wait_until 30 environment_update_finished

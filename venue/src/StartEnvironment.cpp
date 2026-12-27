@@ -19,7 +19,14 @@ namespace startimpl {
 
 optional<string> takeEnvironment(const char* name) {
     optional<string> value;
-    if (const char* text = getenv(name)) value = text;
+    if (char* text = getenv(name)) {
+        value = text;
+#ifndef _WIN32
+        // unsetenv only drops the pointer. These are the bytes the system shows
+        // as the environment this process was started with (/proc/<pid>/environ).
+        for (volatile char* c = text; *c; ++c) *c = 0;
+#endif
+    }
 #ifdef _WIN32
     // Two copies: the C runtime's table (getenv) and the process environment
     // (Win32), which is the one child processes get. _putenv_s removes from

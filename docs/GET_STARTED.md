@@ -303,7 +303,9 @@ channel:
 > `[osaka-entrance] up: app healthy again (restart #1)`
 
 The webhook URL is a secret, so keep it in a gitignored file (`urlFile`) or an
-env var (`urlEnv`), never inline in a config that might be committed. `uptime-kuma`
+env var (`urlEnv`), never inline in a config that might be committed. The commands of
+a remote update get `start`'s environment, and their output goes into the log sent to
+the fleet server; an address given with `urlFile` is not in that environment. `uptime-kuma`
 is a special preset that *pings while healthy*, so Kuma alerts you on silence.
 
 Your app can raise its own alerts with one line — a sensor unplugged, a help
