@@ -29,6 +29,9 @@ RESOURCE_LOCK = threading.Lock()
 FAILURES = []
 CANCEL = threading.Event()
 MISSING = object()
+# Requests on a thread of their own go out this much later than the checks are
+# told: nothing here may rely on the server having read them by then.
+SEND_DELAY = int(os.environ.get('SMOKE_SEND_DELAY_MS') or 0) / 1000
 
 
 def require(ok, text):
@@ -128,6 +131,9 @@ class Client:
         if sent:
             sent.started = started
             sent.socket = self.conn.sock
+            if SEND_DELAY:
+                sent.sent.set()
+                CANCEL.wait(SEND_DELAY)
         self.conn.request('GET' if body is MISSING else 'POST', path,
                           None if body is MISSING else body, headers)
         if sent:
@@ -238,13 +244,33 @@ class Venue:
                         self.body(wait, **fields), self.token)
 
     def held(self, exchange, seconds=3):
+        # The request was sent, not necessarily read: until the server has seen
+        # it, an app that has not polled lately is not live yet.
+        seen = [False]
+
         def check():
             require(not exchange.task.done.is_set(), 'poll completed before it was held')
             state = self.server.state(self.app)
-            require(state.get('live') is not False, 'held app is not live')
+            seen[0] = seen[0] or state.get('live') is True
+            require(state.get('live') is True or not seen[0], 'held app is not live')
             return state.get('control') == 'held'
         until(check, seconds, self.app + ' poll was not held')
         return exchange
+
+    def held_when_free(self, text, seconds=3):
+        # While every slot is in use (a connection that has just closed may
+        # still count) the poll is answered at once: ask again.
+        end = time.monotonic() + seconds
+        while True:
+            exchange = self.start()
+            until(lambda: exchange.task.done.is_set() or
+                  self.server.state(self.app).get('control') == 'held',
+                  max(0, end - time.monotonic()), text)
+            if not exchange.task.done.is_set():
+                return exchange
+            empty(exchange.get(0), 0)
+            exchange.client.close()
+            CANCEL.wait(0.01)
 
     def command(self):
         return Exchange(Client(self.server.port, 24), '/api/command/' + self.app,
@@ -468,7 +494,7 @@ def capacity(cap, zero):
         empty(reply, 0)
         require(reply.elapsed < PROMPT, 'over-capacity poll was not immediate')
     wake_command(venues[0], held[0])
-    fourth = venues[3].held(venues[3].start())
+    fourth = venues[3].held_when_free('a freed slot was not used again')
     wake_command(venues[3], fourth)
     for v, poll in zip(venues[1:3], held[1:]):
         wake_command(v, poll)
@@ -610,34 +636,21 @@ def departed(server):
     start = time.monotonic()
     poll.client.close()
     caller = v.command()  # Queue immediately after departure, before checking slot reclamation.
-
-    def slot_available():
-        # A short capacity fallback may need a new attempt before the server's
-        # peer check notices the closed socket. Each attempt is itself bounded.
-        candidate = next_venue.start()
-        end = time.monotonic() + 0.2
-        while time.monotonic() < end:
-            if candidate.task.done.is_set():
-                empty(candidate.get(0), 0)
-                candidate.client.close()
-                return None
-            if server.state(next_venue.app).get('control') == 'held':
-                return candidate
-            CANCEL.wait(0.01)
-        candidate.client.close()
-        return None
-    replacement = until(slot_available, 3, 'departed peer did not free its slot within 3 s')
+    replacement = next_venue.held_when_free('departed peer did not free its slot within 3 s')
     require(time.monotonic() - start < 3, 'slot reclamation took at least 3 s')
-    reply = v.poll(25)
-    require(reply.elapsed < PROMPT and reply.ok().get('waitSec') == 0, 'queued command was held behind capacity')
-    v.answer(reply)
+
+    def next_poll():   # the command is sent, not necessarily queued yet
+        reply = v.poll(25)
+        require(reply.elapsed < PROMPT and reply.ok().get('waitSec') == 0, 'queued command was held behind capacity')
+        return reply if reply.body['cmds'] else None
+    v.answer(until(next_poll, 3, 'queued command did not reach the next poll'))
     v.command_reply(caller)
     wake_command(next_venue, replacement)
     require(poll.task.done.wait(1), 'closed client reader did not finish')
     report('PASS', 'i. disconnected socket frees its slot < 3 s; the next poll of its run gets the queued command')
 
     v = server.venue('half-closed')
-    poll = v.held(v.start())
+    poll = v.held_when_free('the only slot was not free again')
     start = time.monotonic()
     poll.socket.shutdown(socket.SHUT_WR)
     reply = poll.get(3)
@@ -1030,7 +1043,10 @@ def closing(server):
             records_latency.append(record_venue.records().elapsed)
         stop.set()
         flooder.get(3)
-        x.poll().ok()   # releases whichever of them is still held
+        # All but the one still held have an answer; the short poll releases it.
+        until(lambda: len(select.select(sent, [], [], 0)[0]) >= len(sent) - 1, 5,
+              'requests on fresh connections were not answered')
+        x.poll().ok()
         for label, values in (('GET /api/apps', apps_latency), ('records POST', records_latency)):
             p99 = sorted(values)[math.ceil(0.99 * len(values)) - 1]
             report('info', 'l. %s: n=%d, p99 %.2f ms' % (label, len(values), p99 * 1000))

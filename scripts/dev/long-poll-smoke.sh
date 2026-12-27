@@ -23,6 +23,8 @@
 # budget including timeout escalation and child cleanup. SMOKE_HELD raises the shutdown count (50-2048).
 # SMOKE_{PORT,CAP_PORT,ZERO_PORT,SHORT_PORT,ROSTER_PORT,PEER_PORT,STOP_PORT,
 # LOAD_PORT,CLOSING_PORT,RELAY_PORT} and SMOKE_PORT_MIN/MAX follow lib/ports.sh.
+# SMOKE_SEND_DELAY_MS delays requests sent beside a check (300: the server reads
+# them well after the check went on); every check passes with it.
 set +x
 set -u
 umask 077
