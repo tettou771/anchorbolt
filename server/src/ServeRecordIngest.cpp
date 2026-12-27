@@ -128,6 +128,8 @@ void logGoneSeqs(const string& id, RecIngest& ing, int64_t steadyMs, bool flush)
     if (auto g = ing.goneLog.take(steadyMs, flush))
         logWarning("anchorbolt") << "'" << id << "': the venue declared " << g->count << " seq(s) in " << g->lo
                                  << ".." << g->hi << " as gone; they count as settled without a record";
+    if (auto text = ing.omittedLog.take(steadyMs, flush))
+        logWarning("anchorbolt") << "'" << id << "': " << *text;
 }
 
 IngestReply ingestRecords(const fs::path& dataDir, const string& id, const string& spool,
@@ -198,6 +200,7 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
     struct Todo { InRecord* r; int64_t t; };
     vector<Todo> todo;
     vector<uint64_t> refused;
+    uint64_t omitted = 0;
     records::RangeSet batch;   // seqs taken from this request (a seq twice = once)
     // The per-app caps count what this request adds too (new image names,
     // new unknown kinds), not only what is stored already.
@@ -286,7 +289,10 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
                 for (unsigned char c : v.substr(0, 64)) o += (c >= 0x20 && c < 0x7f) ? (char)c : '?';
                 return o;
             };
-            logWarning("anchorbolt") << "record " << r.seq << " (" << clean(r.kind)
+            if (r.size == 0 && (r.kind == "thumb" || r.kind == "image") && r.omitted == "too_large") {
+                ++omitted;
+                ing->omittedLog.add(r.omittedSize);
+            } else logWarning("anchorbolt") << "record " << r.seq << " (" << clean(r.kind)
                                      << (r.name.empty() ? string() : " '" + clean(r.name) + "'")
                                      << ") from '" << id << "' refused: " << why;
             refused.push_back(r.seq);
@@ -295,6 +301,7 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
         todo.push_back({&r, t});
     }
 
+    logGoneSeqs(id, *ing, messageSteadyMs(steadyNow));
     records::RangeSet stored;
     vector<pair<uint64_t, int64_t>> admittedMessages;   // seq -> admission window
     optional<msglimit::Summary> messageSummary;
@@ -322,6 +329,7 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
         // Declared seqs were never records: counted, no note. The first request
         // of a spool says nothing about what this server missed.
         st.settledGone.add(declared);
+        st.settledOmitted += min(omitted, UINT64_MAX - st.settledOmitted);
         if (hadSpool) {
             st.settledFrom.add(dropped);
             st.missing.add(spool, dropped);

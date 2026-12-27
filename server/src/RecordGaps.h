@@ -68,6 +68,15 @@ private:
     optional<int64_t> lastMs;
 };
 
+struct OmittedLog {
+    void add(uint64_t size);
+    optional<string> take(int64_t steadyMs, bool flush = false);
+
+private:
+    uint64_t count = 0, largest = 0;
+    optional<int64_t> lastMs;
+};
+
 int cmdSelftest(const vector<string>& args);
 
 }  // namespace recgaps

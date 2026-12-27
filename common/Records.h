@@ -12,12 +12,14 @@
 //     item 0: {"proto", "protoMin", "protoMax", "version", "spool", "from",
 //              "sentAt", "gone"?}, no body; gone: [[a,b],...] inclusive holes
 //     item n: {"seq", "at", "kind", "name"?, "event"?, "responding"?,
-//              "screenshots"?, "refuses"?} + the record's body:
+//              "screenshots"?, "refuses"?, "omitted"?, "size"?} + the record's body:
 //       heartbeat       JSON {"app", "venue"}: the app's health reply (minus
 //                       threadCpuSeconds) and the venue's own fields; no
 //                       "app" while the app does not answer
 //       event           JSON {"text"}; the event type is the header's "event"
-//       thumb / image   the JPEG ("name": the status image's name)
+//       thumb / image   the JPEG ("name": the status image's name); an empty
+//                       body with omitted: "too_large", size: JPEG bytes
+//                       settles an image the venue gave up sending
 //       remote-desktop  the remote desktop report JSON (array)
 //       anything else   stored as opaque bytes, never notified
 //
