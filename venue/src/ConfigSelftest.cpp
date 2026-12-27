@@ -104,6 +104,44 @@ int cmdConfigSelftest(const vector<string>&) {
         ++checks;
         if (!ok) { ++failed; cerr << "FAIL config: " << name << endl; }
     };
+    for (const auto& [url, shown] : vector<pair<string, string>>{
+             {"https://user:password@fleet.example:443/base?token=secret#private", "https://fleet.example:443/base"},
+             {"http://user:p@ss@fleet.example", "http://fleet.example"},
+             {"HTTP://user:password@host/path?secret", "HTTP://host/path"},
+             {"HTTPS://user:password@host/path#secret", "HTTPS://host/path"},
+             {"hTtP://user:password@host", "hTtP://host"},
+             {"hTtPs://user:password@host", "hTtPs://host"},
+             {"hTtPs://user:pass/word@host", "hTtPs://..."},
+             {"alice://secret@host", "..."},
+             {"ftp://user:password@host", "..."},
+             {"httpsx://secret@host", "..."},
+             {"https://:password@fleet.example/", "https://fleet.example/"},
+             {"https://@fleet.example", "https://fleet.example"},
+             {"//user:password@[::1]:54722/path?q=secret", "//[::1]:54722/path"},
+             {"user:p@ss@[2001:db8::1]:54722/path#private", "[2001:db8::1]:54722/path"},
+             {"fleet.example:54722/path?q=secret", "fleet.example:54722/path"},
+             {"fleet.example/path//kept@path?q=secret", "..."},
+             {"fleet.example/path://kept@path", "..."},
+             {"http://[::1]:54722", "http://[::1]:54722"},
+             {"https://user:password@fleet.example/path@kept", "https://..."},
+             {"https://fleet.example/path@kept?secret@hidden", "https://..."},
+             {"http://user:password@fleet.example#private?secret", "http://fleet.example"},
+             {"http://user:password@", "http://"},
+             {"not a URL", "not a URL"},
+             {"bad scheme://user:p@ss@host/path", "..."},
+             {"https://u:p/w@host/", "https://..."},
+             {"https://u:p?w@host", "https://..."},
+             {"https://u:p#w@host", "https://..."},
+             {"https://host/path@name", "https://..."},
+             {"https://host/?email=u@host", "https://..."},
+             {"https://host/#u@host", "https://..."},
+             {"//u:p/w@host/", "//..."},
+             {"u:p/w@host/", "..."},
+             {"u:p@ss://w@host/", "..."},
+             {"", ""}}) {
+        string original = url;
+        expect("URL display", urlForDisplay(url) == shown && url == original);
+    }
     struct TempDir {
         fs::path path;
         ~TempDir() { if (!path.empty()) { error_code ec; fs::remove_all(path, ec); } }

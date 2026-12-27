@@ -6,6 +6,20 @@ using namespace tc;
 
 namespace startimpl {
 
+string urlForDisplay(const string& url) {
+    string prefix = url.substr(0, 8);
+    for (char& c : prefix) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    size_t authority = url.rfind("//", 0) == 0 ? 2 : prefix.rfind("https://", 0) == 0 ? 8 :
+                       prefix.rfind("http://", 0) == 0 ? 7 : 0;
+    size_t end = url.find_first_of("/?#", authority);
+    size_t at = url.rfind('@');
+    // An @ beyond the apparent authority can belong to an unescaped password.
+    if (at != string::npos && end != string::npos && at > end) return url.substr(0, authority) + "...";
+    string shown = url.substr(0, url.find_first_of("?#"));
+    if (at != string::npos && at >= authority) shown.erase(authority, at - authority + 1);
+    return shown;
+}
+
 // Standard base64 alphabet: value 0-63, -1 for anything else.
 const array<signed char, 256>& b64Table() {
     static const array<signed char, 256> t = [] {
