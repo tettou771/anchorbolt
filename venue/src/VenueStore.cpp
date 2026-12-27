@@ -201,9 +201,11 @@ public:
     // goes with an empty body: the server refuses it, which settles it.
     vector<Rec> backlog(const records::RangeSet& done, size_t maxRecs) override {
         vector<pair<uint64_t, fs::path>> segs;
+        uint64_t newestEnd;
         {
             lock_guard<mutex> lock(mu_);
             for (auto& g : segs_) segs.push_back({g.first, dir_ / g.name});
+            newestEnd = nextSeq_;
         }
         BatchPacker pack(maxRecs);
         if (segs.empty()) return std::move(pack.out);
@@ -238,7 +240,23 @@ public:
                     int64_t lineOff = pos + (int64_t)start;
                     Json j = jsafe::parse(string_view(carry.data() + start, nl - start), jsafe::kMaxStoredNesting);
                     uint64_t seq = jsafe::u64(j, "seq");
-                    if (seq == 0 || seq > kPlausibleSeq || done.contains(seq)) continue;
+                    if (seq == 0) continue;
+                    uint64_t end = si + 1 < segs.size() ? segs[si + 1].first : newestEnd;
+                    if (si + 1 == segs.size() && seq >= end) {
+                        lock_guard<mutex> lock(mu_);
+                        end = newestEnd = nextSeq_;
+                    }
+                    if (seq < segs[si].first || seq >= end) {
+                        if (outsideReported_.insert(segs[si].first).second) {
+                            string msg = "[records] " + segs[si].second.filename().string() +
+                                         ": row(s) numbered outside their segment (first " +
+                                         to_string(segs[si].first) + ") are not sent";
+                            logWarning("anchorbolt") << msg;
+                            eventLog(msg);
+                        }
+                        continue;
+                    }
+                    if (seq > kPlausibleSeq || done.contains(seq)) continue;
                     if (!cursorSet) {   // first record still owed: next scan starts here
                         cursorSet = true;
                         cursorFirst_ = segs[si].first;
@@ -598,6 +616,17 @@ private:
                 writeFailing_ = false;
                 eventLog("[records] the spool is being written again");
             }
+            // Failed row numbers stay used even if the recovered tail is lost.
+            // At most once per reserveRetry_, also when writes come and go.
+            if (rowReservePending_ && (rowReserveAttemptAt_ == chrono::steady_clock::time_point{} ||
+                                      now - rowReserveAttemptAt_ >= reserveRetry_)) {
+                rowReserveAttemptAt_ = now;
+                ++reserveAttempts_;
+                if (saveLocked(savedAcked_, nextSeq_ + kSeqBlock)) {
+                    rowReservePending_ = false;
+                    reservationWritten();
+                }
+            }
             if (g.syncDir) {
                 if (fileutil::syncPath(dir_, true)) {
                     g.syncDir = false;
@@ -616,6 +645,7 @@ private:
                 }
             }
         } else {
+            rowReservePending_ = true;
             writeFailed(g.name);
             if (blob > 0) { g.blobBytes += blob; g.blobs.push_back(r.seq); }
         }
@@ -917,8 +947,10 @@ private:
             bool valid = segs_[i].bytes >= 0 && segs_[i].bytes <= kSegmentBytes * 4;
             ifstream in;
             if (valid) in.open(dir_ / segs_[i].name, ios::binary);
-            for (string line; valid && getline(in, line);)
-                valid = jsafe::u64(jsafe::parse(line, jsafe::kMaxStoredNesting), "seq") <= last;
+            for (string line; valid && getline(in, line);) {
+                uint64_t seq = jsafe::u64(jsafe::parse(line, jsafe::kMaxStoredNesting), "seq");
+                valid = seq <= last && (seq == 0 || seq >= segs_[i].first);
+            }
             if (!valid || !in.eof() || in.bad()) clipped.clear();
         }
         skipped_ = std::move(clipped);
@@ -972,18 +1004,21 @@ private:
     vector<Seg> segs_;
     deque<Rec> recent_;        // this session's records of the last kLiveWindowMs
     bool writeFailing_ = false;
+    bool rowReservePending_ = false;
     bool dirSyncFailing_ = false;
     bool reserveFailing_ = false;
     bool limitReached_ = false;
     size_t reserveAttempts_ = 0;   // inspected by spool-selftest
     chrono::milliseconds reserveRetry_{10000};
     chrono::steady_clock::time_point reserveAttemptAt_{};
+    chrono::steady_clock::time_point rowReserveAttemptAt_{};
     chrono::steady_clock::time_point lastSync_{};
     atomic<uint64_t> savedAcked_{0};
 
     // --- sender thread only (backlog scan position) ---
     uint64_t cursorFirst_ = 0, cursorSeq_ = 0;
     int64_t cursorOff_ = 0;
+    set<uint64_t> outsideReported_;
 };
 
 // The default store: everything on disk in the log dir.
@@ -1942,7 +1977,7 @@ int cmdSpoolSelftest(const vector<string>&) {
             spool.settle(acked);
         };
         vector<unsigned char> jpg{0xff, 0xd8, 0xff, 0xd9};
-        vector<string> reports, skipsLogged, recoveries, dirFailures, dirRecoveries, limitReports;
+        vector<string> reports, skipsLogged, recoveries, dirFailures, dirRecoveries, limitReports, outsideReports;
         auto listener = getLogger().onLog.listen([&](LogEventArgs& e) {
             if (e.message.find("[records] spool over its cap") != string::npos ||
                 e.message.find("[records] cannot write the spool") != string::npos)
@@ -1957,6 +1992,8 @@ int cmdSpoolSelftest(const vector<string>&) {
                 dirRecoveries.push_back(e.message);
             if (e.message.find("[records] the spool's sequence numbers are exhausted") != string::npos)
                 limitReports.push_back(e.message);
+            if (e.message.find(": row(s) numbered outside their segment (first ") != string::npos)
+                outsideReports.push_back(e.message);
         });
 
         fs::path fresh = root / "fresh";
@@ -2364,9 +2401,7 @@ int cmdSpoolSelftest(const vector<string>&) {
                 for (size_t i = 1; i < spool.segs_.size(); ++i) ordered = ordered && spool.segs_[i - 1].first < spool.segs_[i].first;
                 expect("j. damaged " + test + " at " + to_string(v) + " continues real rows, is not exhausted, never sends damaged seqs",
                        spool.lastSeq() == expected && reserved(dir) == expected + 1000 && spool.savedAcked() == 0 &&
-                       // A damaged row at or below kPlausibleSeq may still go out (no
-                       // number from disk reaches it); none above it ever does.
-                       rows.size() == (v <= RecordSpool::kPlausibleSeq && (test == "row" || test == "upgrade") ? 7u : 6u) &&
+                       rows.size() == 6 &&
                        rows.front().seq == 1 &&
                        all_of(rows.begin(), rows.end(), [](const auto& r) { return r.seq <= RecordSpool::kPlausibleSeq; }) &&
                        spool.lastSeq() == expected &&
@@ -2939,6 +2974,235 @@ int cmdSpoolSelftest(const vector<string>&) {
         } else {
             ++skips;
             cout << "SKIP o. unreadable skipped segment (requires POSIX non-root)" << endl;
+        }
+
+        // p. Backlog segment bounds.
+        auto changeSeq = [&](const fs::path& path, size_t row, uint64_t seq) {
+            auto data = lines(path);
+            Json j = jsafe::parseOrThrow(data.at(row), jsafe::kMaxStoredNesting);
+            j["seq"] = seq;
+            data[row] = j.dump();
+            string text;
+            for (auto& line : data) text += line + "\n";
+            if (!fileutil::writeAtomic(path, text)) throw runtime_error("cannot change test row");
+        };
+        auto seqs = [](const vector<SpoolRec>& rows) {
+            vector<uint64_t> out;
+            for (auto& row : rows) out.push_back(row.seq);
+            return out;
+        };
+        {
+            fs::path dir = root / "backlog-bounds";
+            RecordSpool spool(dir, 0, 0, randomId());
+            for (int i = 1; i <= 12; ++i) {
+                if (i == 4 || i == 9) spool.segs_.back().last = spool.lastSeq();
+                add(spool);
+            }
+            auto paths = segments(dir);
+            changeSeq(paths.at(1), 1, 11);
+            changeSeq(paths.at(1), 2, 2);
+            changeSeq(paths.at(2), 1, spool.nextSeq_ + 100);
+            const vector<uint64_t> want{1, 2, 3, 4, 7, 8, 9, 11, 12};
+            size_t notices = outsideReports.size();
+            for (int scan = 0; scan < 3; ++scan)
+                expect("p. bounds scan " + to_string(scan) + " sends every intact row once",
+                       seqs(spool.backlog({}, 100)) == want);
+            for (size_t i : {size_t(1), size_t(2)}) {
+                string msg = "[records] " + paths[i].filename().string() +
+                             ": row(s) numbered outside their segment (first " +
+                             to_string(spool.segs_[i].first) + ") are not sent";
+                expect("p. one exact warning for segment " + to_string(i) + " across scans",
+                       count_if(outsideReports.begin() + notices, outsideReports.end(),
+                                [&](const string& line) { return line.find(msg) != string::npos; }) == 1);
+            }
+            expect("p. intact segment has no warning", outsideReports.size() == notices + 2);
+            records::RangeSet done;
+            vector<uint64_t> sent;
+            for (int scan = 0; scan < 20; ++scan) {
+                auto rows = spool.backlog(done, 2);
+                if (rows.empty()) break;
+                for (auto& row : rows) { sent.push_back(row.seq); done.add(row.seq); }
+            }
+            expect("p. paged backlog sends intact rows exactly once", sent == want);
+            expect("p. skipped rows never become the cursor's first owed record",
+                   spool.cursorFirst_ == 9 && spool.cursorSeq_ == 5 && spool.backlog(done, 2).empty());
+            for (uint64_t seq : {uint64_t(13), uint64_t(14)}) {
+                add(spool);
+                auto rows = spool.backlog(done, 2);
+                expect("p. append between scans sends row " + to_string(seq), seqs(rows) == vector<uint64_t>{seq});
+                done.add(seq);
+            }
+            spool.backlog({}, 100);
+            expect("p. further scans do not repeat warnings", outsideReports.size() == notices + 2);
+        }
+        {
+            fs::path dir = root / "backlog-growing";
+            RecordSpool spool(dir, 0, 0, randomId());
+            add(spool);
+            add(spool);
+            spool.segs_.back().last = spool.lastSeq();
+            add(spool);
+            changeSeq(segments(dir).front(), 1, 100);
+            bool appended = false;
+            auto grow = getLogger().onLog.listen([&](LogEventArgs& e) {
+                if (appended || e.message.find(": row(s) numbered outside their segment (first 1)") == string::npos) return;
+                appended = true;
+                add(spool);
+                spool.segs_.back().last = spool.lastSeq();
+                add(spool);
+            });
+            size_t notices = outsideReports.size();
+            expect("p. newest snapshot accepts appended rows even after a successor appears",
+                   seqs(spool.backlog({}, 100)) == vector<uint64_t>{1, 3, 4} && appended);
+            expect("p. refreshing nextSeq does not warn about the appended row", outsideReports.size() == notices + 1);
+            expect("p. next scan finds the new successor", seqs(spool.backlog(ranges({{1, 4}}), 100)) == vector<uint64_t>{5});
+        }
+        {
+            fs::path dir = root / "backlog-lowered-last";
+            { RecordSpool spool(dir, 0, 0, randomId()); for (int i = 0; i < 4; ++i) add(spool); }
+            changeSeq(segments(dir).front(), 3, 2);
+            RecordSpool spool(dir, 0, 0, randomId());
+            expect("p. a last row lowered within its segment does not bound backlog",
+                   spool.segs_.front().last == 2 && seqs(spool.backlog(ranges({{1, 2}}), 100)) == vector<uint64_t>{3});
+        }
+
+        // q. Row append recovery reservations.
+        auto blockFile = [](const fs::path& path) {
+            fs::rename(path, fs::path(path.string() + ".kept"));
+            if (!fs::create_directory(path)) throw runtime_error("cannot block test file");
+        };
+        auto unblockFile = [](const fs::path& path) {
+            if (!fs::remove(path)) throw runtime_error("cannot unblock test file");
+            fs::rename(fs::path(path.string() + ".kept"), path);
+        };
+        {
+            fs::path dir = root / "row-recovery";
+            uint64_t firstFailed, lastFailed, next;
+            {
+                RecordSpool spool(dir, 0, 0, randomId());
+                add(spool);
+                auto path = segments(dir).front();
+                size_t attempts = spool.reserveAttempts_;
+                blockFile(path);
+                firstFailed = spool.nextSeq_;
+                for (int i = 0; i < 5; ++i) add(spool);
+                lastFailed = spool.lastSeq();
+                expect("q. failed row appends use consecutive numbers and stay live",
+                       lastFailed == firstFailed + 4 && spool.live({}, 100).size() == 6 &&
+                       spool.writeFailing_ && spool.rowReservePending_ && spool.reserveAttempts_ == attempts);
+                unblockFile(path);
+                add(spool);
+                next = spool.nextSeq_;
+                expect("q. row recovery reserves exactly nextSeq + 1000 without skipping a number",
+                       reserved(dir) == next + 1000 && spool.lastSeq() == lastFailed + 1 &&
+                       spool.reserveAttempts_ == attempts + 1 && !spool.writeFailing_ && !spool.rowReservePending_);
+                keepLines(path, 1);   // Model loss of the recovered tail before a crash.
+            }
+            RecordSpool spool(dir, 0, 0, randomId());
+            auto declared = spool.skipped(spool.lastSeq() + 1);
+            expect("q. unclean reopen with lost recovery row never declares failed row numbers",
+                   declared.countIn(firstFailed, lastFailed) == 0 && declared.r == ranges({{next, next + 999}}).r);
+        }
+        {
+            fs::path dir = root / "row-no-failure";
+            RecordSpool spool(dir, 0, 0, randomId());
+            size_t attempts = spool.reserveAttempts_;
+            uint64_t bound = reserved(dir);
+            for (int i = 0; i < 5; ++i) add(spool);
+            expect("q. successful row appends make no extra reservation",
+                   spool.reserveAttempts_ == attempts && reserved(dir) == bound && !spool.rowReservePending_);
+            bool imagesFailed = true;
+            for (int i = 0; i < 5; ++i) {
+                auto path = spool.blobPath(spool.nextSeq_);
+                if (!fs::create_directory(path)) throw runtime_error("cannot block test image");
+                spool.addImage("thumb", "", jpg);
+                imagesFailed = imagesFailed && fs::is_directory(path);
+                fs::remove(path);
+            }
+            expect("q. failed image files alone make no extra reservation",
+                   imagesFailed && spool.reserveAttempts_ == attempts && reserved(dir) == bound &&
+                   !spool.rowReservePending_ && lines(segments(dir).front()).size() == 10);
+        }
+        {
+            fs::path dir = root / "row-reservation-retry";
+            RecordSpool spool(dir, 0, 0, randomId());
+            add(spool);
+            auto path = segments(dir).front(), metadata = dir / "spool" / "spool.json";
+            blockFile(path);
+            add(spool);
+            unblockFile(path);
+            blockFile(metadata);
+            spool.reserveRetry_ = chrono::hours(1);
+            size_t attempts = spool.reserveAttempts_;
+            add(spool);
+            expect("q. failed recovery reservation remains pending while row writes recover",
+                   spool.rowReservePending_ && !spool.writeFailing_ && spool.reserveAttempts_ == attempts + 1);
+            for (int i = 0; i < 5; ++i) add(spool);
+            expect("q. pending recovery reservation observes backoff", spool.reserveAttempts_ == attempts + 1);
+            unblockFile(metadata);
+            add(spool);
+            expect("q. restoring metadata does not bypass recovery backoff",
+                   spool.rowReservePending_ && spool.reserveAttempts_ == attempts + 1);
+            spool.rowReserveAttemptAt_ -= spool.reserveRetry_;
+            add(spool);
+            expect("q. recovery reservation retries after backoff",
+                   !spool.rowReservePending_ && spool.reserveAttempts_ == attempts + 2 && reserved(dir) == spool.nextSeq_ + 1000);
+            add(spool);
+            expect("q. a successful retry stops recovery reservation writes", spool.reserveAttempts_ == attempts + 2);
+            blockFile(path);
+            add(spool);
+            unblockFile(path);
+            add(spool);
+            expect("q. a row failure right after a reservation waits for the next one",
+                   spool.rowReservePending_ && spool.reserveAttempts_ == attempts + 2);
+            spool.rowReserveAttemptAt_ -= spool.reserveRetry_;
+            add(spool);
+            expect("q. a later row failure gets its own recovery reservation",
+                   !spool.rowReservePending_ && spool.reserveAttempts_ == attempts + 3 && reserved(dir) == spool.nextSeq_ + 1000);
+        }
+        {
+            fs::path dir = root / "row-still-failing";
+            uint64_t firstFailed, lastFailed;
+            fs::path path;
+            {
+                RecordSpool spool(dir, 0, 0, randomId());
+                add(spool);
+                path = segments(dir).front();
+                blockFile(path);
+                firstFailed = spool.nextSeq_;
+                for (int i = 0; i < 5; ++i) add(spool);
+                lastFailed = spool.lastSeq();
+            }
+            unblockFile(path);
+            RecordSpool spool(dir, 0, 0, randomId());
+            expect("q. known limit: dying while rows still fail can declare their numbers unused",
+                   spool.skipped(spool.lastSeq() + 1).countIn(firstFailed, lastFailed) == lastFailed - firstFailed + 1);
+        }
+
+        // r. Whole-segment checks reject rows below first.
+        for (bool older : {false, true}) {
+            fs::path dir = root / (older ? "below-first-older-check" : "below-first-newest-check");
+            fs::create_directories(dir / "spool");
+            string data;
+            for (uint64_t seq : {uint64_t(101), uint64_t(100), uint64_t(103)})
+                data += Json{{"seq", seq}, {"kind", "heartbeat"}}.dump() + "\n";
+            if (!fileutil::writeAtomic(dir / "spool" / RecordSpool::segName(101), data))
+                throw runtime_error("cannot write below-first test segment");
+            Json j = {{"id", "below-first-check"}, {"reserved", uint64_t(1101)}};
+            if (older) {
+                if (!fileutil::writeAtomic(dir / "spool" / RecordSpool::segName(1101),
+                                          Json{{"seq", uint64_t(1101)}, {"kind", "heartbeat"}}.dump() + "\n"))
+                    throw runtime_error("cannot write below-first successor");
+                j["reserved"] = uint64_t(2101);
+                j["skipped"] = ranges({{104, 1100}}).toJson();
+            }
+            writeMeta(dir, j);
+            RecordSpool spool(dir, 0, 0, randomId());
+            string name = older ? "older" : "newest";
+            expect("r. " + name + " row below first suppresses all declarations",
+                   spool.skipped_.r.empty() && isSkipped(spool, {}));
+            expect("r. " + name + " backlog retains only intact rows",
+                   seqs(spool.backlog({}, 100)) == (older ? vector<uint64_t>{101, 103, 1101} : vector<uint64_t>{101, 103}));
         }
 
         fs::path memory = root / "memory";
