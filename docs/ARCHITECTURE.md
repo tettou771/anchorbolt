@@ -266,15 +266,22 @@ venue if it is needed.
 
 The operator gets one `alert` when the first image is given up: "images are not
 reaching the server: 1.5 MB is larger than the path accepts (largest request taken:
-0.4 MB); check the body limit of the proxy in front of it", and the directory (when its
-path is not over 160 bytes). While it lasts, also across restarts of the venue, at most one `note` a day says how
+0.4 MB); check the body limit of the proxy in front of it. They are kept in
+spool/undelivered in the venue's log directory". Events name only that place; the
+full path is in the venue's log. When the spool's age or size limit removes held
+images before they are given up, no file of them is kept, and the same `alert` says
+so instead ("The spool limit is removing them before they are given up, so no file
+is kept"); the default 500 MB is about 330 images of 1.5 MB, less what else
+is in the spool. While it lasts, also across restarts of the venue, at most one `note` a day says how
 many more. When an image of that size gets through, or images get through while none is
 held and none was given up for a day, a `note` says "images are reaching the server again"; if it
 happens again later, there is a new `alert`. The state is in `push-cursor.json`
 (`oversize`), so with `--no-disk` a restart can alert again. After a restart an
-image waits its hour from the start. An app that makes more than about one such
-image a second can fill the server's [4,096 ranges](PROTOCOL.md#separate-ranges)
-before the hour is over.
+image waits its hour from the start. About 1,024 images wait at most: while there are more,
+the oldest get their last try at once, without the hour. Each waiting image is one of the
+server's [separate ranges](PROTOCOL.md#separate-ranges), so behind such a path an
+app uses about 1,040 of the 4,096, as long as the last tries keep up (up to 16 for each
+request the server takes: about five images a second with a poll every 3 s).
 
 **The wire.** Records of every kind go together to `POST
 /api/v/<id>/records`, framed: a batch header (`spool`, `from` = the oldest

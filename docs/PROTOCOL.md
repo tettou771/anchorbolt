@@ -446,7 +446,8 @@ other one at least as large, without sending them, and tries the smallest now an
 after 60 s, doubling up to 10 minutes. When one gets through, the others follow.
 An image is given up when it has been held for at least an hour, the path
 refused at least five tries of an image no larger than it in that time while
-other records got through, and a last try of the image itself was refused too. It
+other records got through, and a last try of the image itself was refused too. While
+more than 1,024 images wait, the oldest get that last try at once. It
 then goes as an item with an empty body, `omitted: "too_large"` and `size`:
 the record exists on the venue but will not be delivered. The server settles it
 like any empty image (listed in `refused`, no row, no file, no place in the
