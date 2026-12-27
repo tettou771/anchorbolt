@@ -40,7 +40,8 @@ optional<string> takeEnvironment(const char* name) {
 #else
     // unsetenv only drops the pointers. These are the bytes the system shows as
     // the environment this process was started with (/proc/<pid>/environ), where
-    // a name can also be there twice.
+    // a name can also be there twice. The entries must be the writable ones of
+    // the initial environment, not a literal given to putenv.
     const size_t length = strlen(name);
     for (char** entry = environ; entry && *entry; ++entry)
         if (strncmp(*entry, name, length) == 0 && (*entry)[length] == '=')
