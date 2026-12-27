@@ -14,6 +14,7 @@
 #include <io.h>       // _isatty, _fileno
 #else
 #include <unistd.h>
+#include <sys/wait.h>
 #endif
 
 namespace sysutil {
@@ -54,21 +55,28 @@ inline bool runQuiet(const std::string& cmd) {
 
 // Run a command and collect stdout+stderr, so a failure can be explained
 // with the tool's own words instead of a guess.
-inline bool runCapture(const std::string& cmd, std::string& out) {
+inline int runCaptureStatus(const std::string& cmd, std::string& out) {
     out.clear();
 #ifdef _WIN32
     FILE* f = _popen((cmd + " 2>&1").c_str(), "r");
 #else
     FILE* f = popen((cmd + " 2>&1").c_str(), "r");
 #endif
-    if (!f) return false;
+    if (!f) return -1;
     char buf[4096];
     while (fgets(buf, sizeof(buf), f)) out += buf;
 #ifdef _WIN32
-    return _pclose(f) == 0;
+    return _pclose(f);
 #else
-    return pclose(f) == 0;
+    int status = pclose(f);
+    if (status < 0) return -1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
 #endif
+}
+
+inline bool runCapture(const std::string& cmd, std::string& out) {
+    return runCaptureStatus(cmd, out) == 0;
 }
 
 inline std::string trimWs(std::string s) {

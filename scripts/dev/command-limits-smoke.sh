@@ -41,6 +41,7 @@
 #      restores commands after the first heartbeat. Adds about 1–2 minutes.
 #   6. Refusal records, lost settings, other live apps, edited entries,
 #      updates that change config, and accepted reboots that do not stop start.
+#   7. A reboot command that hangs is ended; one that is not permitted says so.
 #
 # The machine is never rebooted: the venue's reboot command is replaced
 # through ANCHORBOLT_REBOOT_CMD (a test hook). Autostart is "set up" by
@@ -355,9 +356,8 @@ start_venue "$T/reboot-fail"
 old=$(app_pid)
 r=$(cmd '{"action":"reboot"}')
 echo "  reboot -> $(jq -r '.error' <<<"$r")"
-check "failure text reported back" sh -c "jq -r .error <<'J' | grep -q \"^reboot failed: '.*reboot-fail' failed: Access denied (smoke test); restarting the app\"
-$r
-J"
+expected="reboot failed: not permitted: the system lets this user reboot only from an active local session (a desktop login on the machine itself): 'systemctl reboot' said: Access denied (smoke test); restarting the app"
+check "failure text reported back" jq -e --arg text "$expected" '.ok == false and .error == $text' <<<"$r"
 if new=$(wait_app "$old"); then result PASS "app restarted after the failed reboot ($old -> $new)"
 else result FAIL "app not restarted after the failed reboot"; fi
 stop_venue
@@ -1288,6 +1288,34 @@ start_venue "$T/reboot-ok"
 check "6e. new start reports the lost config refusal" grep -Fq \
     'call is not refused any more (was set by config "denyCall": true)' "$T/start.log"
 stop_venue
+log "7. a reboot command that hangs or is not permitted"
+if [ "$(ab_os)" != linux ]; then
+    result SKIP "7. reboot command limit and permission text (Linux only)"
+else
+    VENUE_APP=$T/app/mcpapp
+    VENUE_START_DIR=$T/app
+    ENTRY_CONFIG=$T/app/anchorbolt.json
+    printf '%s\n' '{"noScreenshots":true}' > "$ENTRY_CONFIG"
+    autostart_on
+    ANCHORBOLT_TEST_REBOOT_LIMIT_SEC=2 start_venue 'sleep 60'
+    old=$(app_pid)
+    before=$SECONDS
+    r=$(cmd '{"action":"reboot"}')
+    check "7a. hanging command reports limit" jq -e '.ok == false and (.error | contains("the reboot command did not finish within 2 s"))' <<<"$r"
+    check "7a. app returns after command limit" wait_app "$old"
+    check "7a. recovery bounded" [ "$((SECONDS - before))" -lt 20 ]
+    r=$(cmd '{"action":"update"}')
+    check "7a. timed-out reboot keeps update refusal" jq -e \
+        '.ok == false and .error == "a reboot was accepted and may still happen; restart anchorbolt start to allow updates"' <<<"$r"
+    stop_venue
+
+    start_venue "$T/reboot-fail"
+    old=$(app_pid)
+    r=$(cmd '{"action":"reboot"}')
+    check "7b. Access denied explains local login" jq -e '.ok == false and (.error | contains("not permitted: the system lets this user reboot only from an active local session (a desktop login on the machine itself):"))' <<<"$r"
+    check "7b. app returns after permission failure" wait_app "$old"
+    stop_venue
+fi
 stop_serve
 
 echo

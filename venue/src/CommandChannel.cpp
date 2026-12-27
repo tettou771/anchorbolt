@@ -20,7 +20,7 @@ string rebootCommand() {
 #elif defined(__APPLE__)
     return "";   // needs administrator rights: no clean way for a user process
 #else
-    return "systemctl reboot";
+    return "systemctl --no-ask-password reboot";
 #endif
 }
 
@@ -55,9 +55,31 @@ string runReboot(const StartOptions& opt) {
         setRefusalRebooting(false);
         return "blocked by supervisor: " + (missing.empty() ? other : missing);
     }
-    if (sysutil::runCapture(cmd, out)) { acceptRefusalReboot(); return ""; }
+    int limit = 20;
+    if (const char* value = getenv("ANCHORBOLT_TEST_REBOOT_LIMIT_SEC")) {
+        char* end = nullptr;
+        long n = strtol(value, &end, 10);
+        if (end != value && !*end && n >= 1 && n <= 20) limit = (int)n;
+    }
+    string command = cmd;
+#ifndef _WIN32
+    command = "LC_ALL=C " + (sysutil::haveTool("timeout") ? "timeout -k 2 " + to_string(limit) + " " : string()) +
+              "sh -c " + sysutil::quoteArg(cmd) + " < /dev/null 2>&1";
+#endif
+    int status = sysutil::runCaptureStatus(command, out);
+    if (!status) { acceptRefusalReboot(); return ""; }
+    if (status == 124 || status == 137) {
+        acceptRefusalReboot();
+        return "the reboot command did not finish within " + to_string(limit) + " s";
+    }
     setRefusalRebooting(false);
     out = sysutil::trimWs(out);
+    string lower = out;
+    for (char& c : lower) c = (char)tolower((unsigned char)c);
+    for (const char* denied : {"authentication required", "access denied", "permission denied", "not authorized"})
+        if (lower.find(denied) != string::npos)
+            return "not permitted: the system lets this user reboot only from an active local session "
+                   "(a desktop login on the machine itself): 'systemctl reboot' said: " + out;
     return "'" + cmd + "' failed" + (out.empty() ? string() : ": " + out);
 }
 
