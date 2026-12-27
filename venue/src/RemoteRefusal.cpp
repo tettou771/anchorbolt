@@ -326,6 +326,14 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
         reset(); fs::remove(binary);
         fs::copy_file(source, binary, ec);
         if (ec) continue;
+#ifdef __APPLE__
+        // A copied system binary is ended at its start until it is signed
+        // again (ad hoc). When that does not work the rows are skipped.
+        fs::permissions(binary, fs::perms::owner_write, fs::perm_options::add, ec);
+        string signing;
+        if (ec || !sysutil::runCapture("/usr/bin/codesign -f -s - " + sysutil::quoteArg(binary.string()), signing))
+            continue;
+#endif
         int ready[2];
         if (pipe(ready) != 0) throw runtime_error("rollback probe pipe failed");
         if (fcntl(ready[1], F_SETFD, FD_CLOEXEC) < 0) {
