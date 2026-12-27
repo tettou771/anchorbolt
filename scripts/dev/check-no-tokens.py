@@ -7,7 +7,7 @@ import stat
 import sys
 import tempfile
 
-tokens = re.compile(rb'(?<![A-Za-z0-9_-])(?:(?P<kind>op|os|sh|tc|oa|or|ac)-[0-9a-fA-F]{12,}|eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)')
+tokens = re.compile(rb'(?:(?<![A-Za-z0-9_-])|(?<=%[0-9a-fA-F]{2})|\x1b\[[0-?]*[ -/]*[@-~])(?P<token>(?P<kind>op|os|sh|tc|oa|or|ac)-[0-9a-fA-F]{12,}|eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)')
 masked = rb'[A-Za-z_][A-Za-z0-9_-]*-<masked(?: [0-9]+ characters)?>'
 value = (rb'"(?P<double>(?:\\[^\r\n]|[^"\\\r\n])*)"'
          rb"|'(?P<single>(?:\\[^\r\n]|[^'\\\r\n])*)'"
@@ -41,7 +41,7 @@ def mask_line(data):
                     continue
             matches.append((*match.span(group), kind))
     for match in tokens.finditer(data):
-        matches.append((*match.span(), match['kind'] or b'jwt'))
+        matches.append((*match.span('token'), match['kind'] or b'jwt'))
     parts, found, end = [], [], 0
     # Prefer a whole credential value to a token embedded in that value.
     for start, stop, kind in sorted(matches, key=lambda m: (m[0], -m[1])):
@@ -87,6 +87,7 @@ def replace_file(path, data, mode):
             temporary = Path(target.name)
             target.write(data)
         os.chmod(temporary, stat.S_IMODE(mode))
+        path.lstat()
         os.replace(temporary, path)
     finally:
         if temporary is not None and temporary.exists():
@@ -103,6 +104,11 @@ def scan(paths):
         print('check-no-tokens: cannot read input', file=sys.stderr)
         status = 2
 
+    def walk_error(error):
+        if isinstance(error, FileNotFoundError) and error.filename is not None and not os.path.lexists(error.filename):
+            return
+        cannot_read(error)
+
     for argument in paths:
         root = Path(argument)
         try:
@@ -110,15 +116,15 @@ def scan(paths):
         except OSError:
             cannot_read(None)
             continue
-        files = (Path(base) / name for base, _, names in os.walk(root, onerror=cannot_read) for name in sorted(names)) if stat.S_ISDIR(mode) else [root]
+        files = (Path(base) / name for base, _, names in os.walk(root, onerror=walk_error) for name in sorted(names)) if stat.S_ISDIR(mode) else [root]
         for path in files:
             if not selected(path) or path in seen:
                 continue
             seen.add(path)
             try:
-                if path.is_symlink():
+                mode = path.lstat().st_mode
+                if stat.S_ISLNK(mode):
                     raise OSError('symlink')
-                mode = path.stat().st_mode
                 if not stat.S_ISREG(mode):
                     continue
                 data = path.read_bytes()
@@ -130,7 +136,9 @@ def scan(paths):
                     replace_file(path, output.getvalue(), mode)
                     if status == 0:
                         status = 3
-            except OSError:
+            except OSError as error:
+                if isinstance(error, FileNotFoundError) and not os.path.lexists(path):
+                    continue
                 print('check-no-tokens: a log file could not be masked', file=sys.stderr)
                 status = 2
     return status
@@ -151,8 +159,13 @@ def selftest():
     for source, expected in list(cases):
         for prefix in (b'a', b'Z', b'0', b'9', b'_', b'-'):
             assert mask_line(prefix + source) == (prefix + source, [])
-        for prefix in (b' ', b'/', b'=', b'"', b'(', b'.'):
+        for prefix in (b' ', b'/', b'=', b'"', b'(', b'.', b'%3D', b'%20', b'x%ff',
+                       b'\x1b[31m', b'x\x1b[2K', b'\x1b[?25l', b'\x1b[1 q'):
             cases.append((prefix + source, prefix + expected))
+    for prefix in (b'%25' * 100000, b'\x1b[31m' * 100000):
+        case(prefix, b'op-123456789abc', b'', b'op')
+        case(prefix, b'eyJhbGci.e30.sig', b'', b'jwt')
+        assert mask_line(prefix) == (prefix, [])
     long_word = (b'eyJ' * ((1024 * 1024 + 2) // 3))[:1024 * 1024]
     assert mask_line(long_word) == (long_word, [])
     for kind in (b'access_token', b'refresh_token', b'id_token', b'client_secret',
@@ -197,6 +210,7 @@ def selftest():
              b'uuid: 12345678-1234-5678-9012-123456789abc\n'
              b'/tmp/auth-test/server.log tc-123456789ab op-fixture\n'
              b'photoshop-123456789abc\n'
+             b'100%op-tional\n'
              b'Traceback (most recent call last):\nValueError: unauthorized\n'
              b'i5 a bad request without a login is not sent to a website (abshare=nope)\n'
              b'abshare=... abtoken=garbage client_secret: missing Authorization: Bearer <token>\n'
@@ -279,10 +293,74 @@ def selftest():
         assert 'could not be masked' in report.getvalue()
         assert broken.read_bytes() == data
         assert set(root.iterdir()) == before
+        replace = os.replace
+
+        def disappearing_temporary(source, target):
+            Path(source).unlink()
+            return replace(source, target)
+
+        report = io.StringIO()
+        with patch('os.replace', disappearing_temporary), contextlib.redirect_stderr(report):
+            assert scan([broken, clean_path]) == 2
+        assert 'could not be masked' in report.getvalue()
+        assert broken.read_bytes() == data
+        assert set(root.iterdir()) == before
+        report = io.StringIO()
+        with patch('os.scandir', side_effect=FileNotFoundError(2, 'directory unavailable', str(nested))), contextlib.redirect_stderr(report):
+            assert scan([nested]) == 2
+        assert 'cannot read input' in report.getvalue()
+        assert nested.is_dir()
         report = io.StringIO()
         with contextlib.redirect_stderr(report):
             assert scan([root / 'missing', broken]) == 2
         assert broken.read_bytes() == expected
+        for stage in ('stat', 'open', 'replace', 'directory'):
+            for other_files in (False, True):
+                tree = root / ('race-' + stage + str(other_files))
+                tree.mkdir()
+                gone_dir = tree / 'gone'
+                gone_dir.mkdir()
+                gone = gone_dir / 'gone.log'
+                gone.write_bytes(b'op-123456789abc')
+                kept = tree / 'kept.log'
+                if other_files:
+                    kept.write_bytes(b'op-123456789abc')
+                lstat, read, walk = Path.lstat, Path.read_bytes, os.walk
+                stats = 0
+
+                def disappearing_stat(path, *args, **kwargs):
+                    nonlocal stats
+                    if path == gone:
+                        stats += 1
+                        if stage == 'stat' or stats == 2:
+                            path.unlink()
+                    return lstat(path, *args, **kwargs)
+
+                def disappearing_open(path):
+                    if path == gone:
+                        path.unlink()
+                    return read(path)
+
+                def disappearing_directory(*args, **kwargs):
+                    for item in walk(*args, **kwargs):
+                        if Path(item[0]) == tree:
+                            gone.unlink()
+                            gone_dir.rmdir()
+                        yield item
+
+                hook, function = {'stat': ('pathlib.Path.lstat', disappearing_stat),
+                                  'open': ('pathlib.Path.read_bytes', disappearing_open),
+                                  'replace': ('pathlib.Path.lstat', disappearing_stat),
+                                  'directory': ('os.walk', disappearing_directory)}[stage]
+                with patch(hook, function), contextlib.redirect_stderr(io.StringIO()):
+                    assert scan([tree]) == (3 if other_files else 0)
+                assert not gone.exists()
+                if stage == 'directory':
+                    assert not gone_dir.exists()
+                else:
+                    assert list(gone_dir.iterdir()) == []
+                if other_files:
+                    assert kept.read_bytes() == replacement(b'op', 15)
         broken.write_bytes(data)
         with contextlib.redirect_stderr(report):
             assert scan([broken, root / 'missing']) == 2
