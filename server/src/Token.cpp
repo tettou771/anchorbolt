@@ -1245,7 +1245,8 @@ bool revokeShare(const string& dataDir, const string& hashPrefix, Stored* how, s
     Json shares;
     if (loadForChange(sharesPath(dataDir), shares) == Reg::Bad) return false;
     vector<string> matches;
-    for (auto& [key, entry] : shares.items())
+    if (shares.contains(hashPrefix)) matches.push_back(hashPrefix);
+    else for (auto& [key, entry] : shares.items())
         if (key.rfind(hashPrefix, 0) == 0) matches.push_back(key);
     if (matches.size() > 1) {
         sort(matches.begin(), matches.end());

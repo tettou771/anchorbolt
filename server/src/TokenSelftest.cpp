@@ -3179,15 +3179,24 @@ int cmdSelftest(const vector<string>& args) {
                 CaptureOutput out;
                 Stored how;
                 size_t needed = 0;
-                refused = !revokeShare(d, prefix, &how, &needed) && needed == 21 && dir.read("shares") == shares;
-                auto response = route.request("/api/admin/share/revoke", cookie, Json{{"id", prefix}}.dump());
-                refused = refused && statusIs(response, 409) && dir.read("shares") == shares;
+                refused = !revokeShare(d, prefix.substr(0, 11), &how, &needed) &&
+                          how == Stored::Failed && needed == 21 && dir.read("shares") == shares;
+                auto response = route.request("/api/admin/share/revoke", cookie, Json{{"id", prefix.substr(0, 11)}}.dump());
+                refused = refused && statusIs(response, 409) && dir.read("shares") == shares &&
+                          response.substr(response.find("\r\n\r\n") + 4) ==
+                          "the id matches more than one share link: give at least 21 characters";
                 Json links = listShares(d);
                 listed = links.size() == 1 && jsafe::str(links[0], "id") == hash.substr(0, 21) &&
                          verifyOperator(d, tok).has_value();
-                revoked = statusIs(route.request("/api/admin/share/revoke", cookie,
+                revoked = revokeShare(d, prefix, &how, &needed) && how == Stored::Ok && needed == 0 &&
+                          !dir.read("shares").contains(prefix) && dir.read("shares")[hash] == shares[hash];
+                dir.write("shares", shares.dump());
+                revoked = revoked && statusIs(route.request("/api/admin/share/revoke", cookie,
+                    Json{{"id", prefix}}.dump()), 200) && !dir.read("shares").contains(prefix) &&
+                    dir.read("shares")[hash] == shares[hash];
+                revoked = revoked && statusIs(route.request("/api/admin/share/revoke", cookie,
                     Json{{"id", jsafe::str(links.at(0), "id")}}.dump()), 200) && !dir.read("shares").contains(hash);
-                revoked = revoked && revokeShare(d, badLong.substr(0, 21), &how) && revokeShare(d, prefix, &how);
+                revoked = revoked && revokeShare(d, badLong.substr(0, 21), &how);
                 listShares(d);
                 log = err.text.str() + out.text.str();
             }
@@ -3199,14 +3208,26 @@ int cmdSelftest(const vector<string>& args) {
             }
             check("share diagnostics contain no control-key injection or token", log.find(control.substr(0, 12)) == string::npos &&
                   log.find(tok) == string::npos);
-            // Even an exact stored key remains ambiguous while a longer key starts with it.
             shares = {{prefix, {{"expires", 0}}}, {hash, {{"expires", 0}}}};
-            dir.write("shares", shares.dump());
-            Stored how;
-            size_t needed = 0;
-            check("short stored key is ambiguous until the longer key is removed",
-                  !revokeShare(d, prefix, &how, &needed) && needed == 13 && dir.read("shares") == shares &&
-                  revokeShare(d, hash.substr(0, 13), &how) && revokeShare(d, prefix, &how) && dir.read("shares").empty());
+            for (bool throughRoute : {false, true}) {
+                dir.write("shares", shares.dump());
+                Json links = throughRoute ? replyBody(route.request("/api/admin/shares", cookie, "", "application/json", "GET"))
+                                          : listShares(d);
+                set<string> ids;
+                for (const auto& link : links) ids.insert(jsafe::str(link, "id"));
+                check("short stored key and longer key have their own list ids", ids == set<string>{prefix, hash.substr(0, 13)});
+                Stored how;
+                size_t needed = 0;
+                bool removed = throughRoute ? statusIs(route.request("/api/admin/share/revoke", cookie,
+                                               Json{{"id", prefix}}.dump()), 200)
+                                            : revokeShare(d, prefix, &how, &needed) && how == Stored::Ok && needed == 0;
+                check("exact short share key wins " + string(throughRoute ? "through route" : "through function"),
+                      removed && dir.read("shares") == Json{{hash, shares[hash]}});
+                removed = throughRoute ? statusIs(route.request("/api/admin/share/revoke", cookie,
+                                         Json{{"id", hash.substr(0, 13)}}.dump()), 200)
+                                       : revokeShare(d, hash.substr(0, 13), &how);
+                check("longer share's listed id still revokes it", removed && dir.read("shares").empty());
+            }
         }
         for (bool failLock : {false, true}) {
             TempDir dir(true);

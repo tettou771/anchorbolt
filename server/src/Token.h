@@ -415,8 +415,9 @@ std::string mintShare(const std::string& dataDir,
 // Active shares (hash prefix + scope + expiry), pruning expired ones.
 tc::Json listShares(const std::string& dataDir, Stored* how = nullptr);
 
-// Revoke a share by its hash prefix. An ambiguous prefix changes nothing and
-// returns Failed with uniqueLength set to the number of characters needed.
+// Revoke a share by its hash prefix, preferring an exact stored key. An ambiguous
+// prefix changes nothing and returns Failed with uniqueLength set to the number
+// of characters needed.
 bool revokeShare(const std::string& dataDir, const std::string& hashPrefix, Stored* how = nullptr,
                  std::size_t* uniqueLength = nullptr);
 
