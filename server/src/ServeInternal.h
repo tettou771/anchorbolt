@@ -26,6 +26,7 @@
 #include <deque>
 #include <filesystem>
 #include <future>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -45,12 +46,20 @@ using namespace tc;
 // HTTP worker threads: a fixed default sized for a small box instead of
 // httplib's hardware_concurrency()-based one. Under load the pool grows to
 // kThreadGrowth times this (a dashboard command waits up to 20 s on a worker,
-// a keep-alive connection holds one for up to 2 s idle), plus one per live
+// a keep-alive connection holds one for up to 1 s idle), plus one per live
 // stream (kMaxLiveStreams, each holds a worker while open), so streams never
-// take the workers other requests had; the extra threads exit once idle.
+// take the workers other requests had. A held control poll adds one more
+// until its connection closes with the reply (HttpTaskQueue.h); the queue
+// does not grow with these. The extra threads exit once idle.
 constexpr int kDefaultThreads = 8;
 constexpr int kThreadGrowth = 4;
 constexpr int kMaxLiveStreams = 32;
+constexpr int kDefaultMaxHeldPolls = 256;
+constexpr int kMaxHeldPollsLimit = 2048;
+constexpr int kOtherThreads = 12;  // Listener, watchers, registrar, notifier and the like.
+inline size_t baseWorkerCount(int threads) { return (size_t)threads * kThreadGrowth + kMaxLiveStreams; }
+int maxControlWaitSec(int offlineAfterSec);
+extern int g_maxWaitSec;
 constexpr size_t kFileMargin = 128;  // Listener, logs, registries and concurrent record/file writes.
 constexpr size_t kMinQueued = 16;
 constexpr int kQueuedPerWorker = 2;  // Absorb short bursts without an unbounded socket backlog.
@@ -61,13 +70,16 @@ constexpr int kDefaultMessagesPerMin = 1000;
 struct FileLimitPlan {
     uint64_t soft;
     size_t queued;
+    int held;
     bool shrunk, insufficient;
 };
 // UINT64_MAX represents an unlimited soft/hard descriptor limit.
-FileLimitPlan fileLimitPlan(int threads, uint64_t soft, uint64_t hard);
-int listenBacklog(int threads, size_t queued);
+FileLimitPlan fileLimitPlan(int threads, int held, uint64_t soft, uint64_t hard);
+int listenBacklog(int threads, size_t queued, int held);
 string listenBacklogText(int requested, optional<int> cap, const string& name);
 void serveListenerSelftest(const function<void(const string&, bool)>& check);
+int heldForTasks(int threads, int held, uint64_t tasksLeft);
+uint64_t cgroupTasksLeft(const string& procSelfCgroup, const fs::path& root);
 
 extern proto::Range g_protoRange;  // Set before HTTP workers start.
 
@@ -92,6 +104,7 @@ struct ServeOptions {
     optional<string> allowCommands;  // --allow-commands: command groups sent to
                                      // venues (unset = all of them)
     size_t httpQueueSize = 0;  // Resolved at startup from RLIMIT_NOFILE; zero uses the default.
+    int    maxHeldPolls = kDefaultMaxHeldPolls;  // --max-held-polls; lowered at startup for file and task limits
     int    threads = kDefaultThreads;  // HTTP worker threads kept running
     int    liveMaxWidth = control::kLiveDefaultMaxWidth;  // live view frame width cap (px)
     bool   liveMaxWidthSet = false;  // ...given with --live-max-width (detail keeps it)
@@ -448,6 +461,7 @@ struct AgentChannel {
         string action;
         string run;                            // the run it was handed to ("" = not yet)
         chrono::steady_clock::time_point handedAt{};   // when (our clock)
+        uint64_t takenBy = 0;                  // the held request take() marked it for (its arrival)
         bool acked = false;
         chrono::steady_clock::time_point expires;
         shared_ptr<promise<Json>> prom;        // null: fire-and-forget input, or nobody waits any more
@@ -458,6 +472,15 @@ struct AgentChannel {
         string approval;                       // the approval it executes ("" = none)
     };
     struct AppCtl {
+        AppCtl() = default;
+        AppCtl(const AppCtl&) = delete;
+        AppCtl& operator=(const AppCtl&) = delete;
+        condition_variable cv;                 // a held poll waits on it
+        uint64_t arrival = 0;                  // control requests so far; the newest one owns the slot
+        string arrivalRun;                     // the newest one's run
+        uint64_t wakeGen = 0;                  // bumped when there is something for the venue
+        bool held = false;                     // the newest one is being held
+        int slots = 0;                         // held, or answered with its connection still closing
         deque<Entry> outbox;
         string run;                            // the run that polled last
         string agent;                          // its anchorbolt version
@@ -469,31 +492,58 @@ struct AgentChannel {
         string app, approval;
         Json reply;
     };
+    // Nodes are stable and never erased: waiters keep a reference to their app.
     map<string, AppCtl> apps;
     fs::path dataDir;
     string epoch;                              // per serve process: ids never repeat
     uint64_t nextSeq = 1;
+    // May be taken while g_appsMutex is held, never the other way round.
     mutex mutex_;
+    int heldPolls = 0;                         // slots in use, all apps (AppCtl::slots)
+    int maxHeld = 0;                           // --max-held-polls, as the file limit allows
+    bool stopping = false;
+    function<chrono::steady_clock::time_point()> clock = chrono::steady_clock::now;
+    chrono::milliseconds heldCheck{control::kHeldCheckMs};
 
+    struct Ticket { uint64_t arrival = 0, wakeGen = 0; string run; };
+    enum class End { NotHeld, Woken, Superseded, Expired, Closed, Stopped };
+    struct HoldResult { int waitSec = 0; End end = End::NotHeld; string superseded; };
+    HoldResult hold(const string& appId, const Ticket& ticket, int seconds, function<bool()> closed,
+                    function<bool()> onHeld = {});
+    // onHeld is called once when the poll is held, without the lock. True: the
+    // slot stays in use after hold() until the caller reports connectionEnded().
+    void connectionEnded(const string& appId);
+    optional<Json> take(const string& appId, const Ticket& ticket, int64_t uptimeSec,
+                        string* superseded = nullptr);
+    void giveBack(const string& appId, const Ticket& ticket);
+    void wake(const string& appId);
+    void stopHolding();
+
+    static constexpr int kMaxSlotsPerApp = 2;  // one poll held and one connection closing
     static constexpr int kInputExpireSec = 5;
     static constexpr size_t kMaxInputs = 64;
     static constexpr int kOrphanKeepSec = 600;
 
-    // Reachable: the venue polled recently (the dashboard's "live" field).
-    bool live(const string& appId) {
+    // Reaching the venue with a command. Whether it is alive (offline) is
+    // judged from records only, never from a held poll.
+    enum class Contact { Held, Polling, Gone };
+    Contact contact(const string& appId) {
         lock_guard<mutex> lock(mutex_);
         auto it = apps.find(appId);
-        return it != apps.end() && it->second.lastPoll != chrono::steady_clock::time_point{} &&
-               chrono::steady_clock::now() - it->second.lastPoll <
-                   chrono::seconds(control::kReachableSec);
+        if (it == apps.end()) return Contact::Gone;
+        if (it->second.held) return Contact::Held;
+        return it->second.lastPoll != chrono::steady_clock::time_point{} &&
+               clock() - it->second.lastPoll < chrono::seconds(control::kReachableSec)
+                   ? Contact::Polling : Contact::Gone;
     }
+    bool live(const string& appId) { return contact(appId) != Contact::Gone; }
 
     // The venue polls fast now: a command was handed over to it within its
     // fast window (Control.h kFastForSec).
     bool pollsFast(const string& appId) {
         lock_guard<mutex> lock(mutex_);
         auto it = apps.find(appId);
-        return it != apps.end() && chrono::steady_clock::now() < it->second.fastUntil;
+        return it != apps.end() && clock() < it->second.fastUntil;
     }
 
     string agentVersion(const string& appId) {
@@ -545,10 +595,13 @@ struct AgentChannel {
             e.cmd = wireCommand(action, cmd);
             e.cmd["id"] = id;
             e.action = action;
-            e.expires = chrono::steady_clock::now() + chrono::seconds(timeoutSec);
+            e.expires = clock() + chrono::seconds(timeoutSec);
             e.prom = prom;
             e.approval = approval;
-            apps[appId].outbox.push_back(std::move(e));
+            auto& a = apps[appId];
+            a.outbox.push_back(std::move(e));
+            ++a.wakeGen;
+            a.cv.notify_all();
         }
         auto fut = prom->get_future();
         if (fut.wait_for(chrono::seconds(timeoutSec)) == future_status::ready) return fut.get();
@@ -562,7 +615,7 @@ struct AgentChannel {
                 if (action == "reboot" && !it->run.empty()) {   // handed over: it may be running
                     it->prom.reset();
                     it->orphan = true;
-                    it->expires = chrono::steady_clock::now() + chrono::seconds(kOrphanKeepSec);
+                    it->expires = clock() + chrono::seconds(kOrphanKeepSec);
                     kept = true;
                 } else {
                     box.erase(it);
@@ -586,8 +639,9 @@ struct AgentChannel {
         if (!commandAllowed("call")) return Json{{"ok", false}, {"error", commandRefusal("call")}};
         if (!live(appId)) return Json{{"ok", false}, {"error", "agent not connected"}};
         lock_guard<mutex> lock(mutex_);
-        auto& box = apps[appId].outbox;
-        auto now = chrono::steady_clock::now();
+        auto& a = apps[appId];
+        auto& box = a.outbox;
+        auto now = clock();
         auto isInput = [](const Entry& e) { return !e.prom && !e.orphan; };
         for (auto& [tool, args] : calls) {
             if (tool == "tc_mouse_move" && !box.empty()) {
@@ -598,6 +652,8 @@ struct AgentChannel {
                         (args.is_object() ? args.value("button", Json()) : Json())) {
                     last.cmd["args"] = args.is_object() ? args : Json::object();
                     last.expires = now + chrono::seconds(kInputExpireSec);
+                    ++a.wakeGen;
+                    a.cv.notify_all();
                     continue;
                 }
             }
@@ -618,6 +674,8 @@ struct AgentChannel {
             e.cmd["id"] = e.id;
             e.expires = now + chrono::seconds(kInputExpireSec);
             box.push_back(std::move(e));
+            ++a.wakeGen;
+            a.cv.notify_all();
         }
         return Json{{"ok", true}};
     }
@@ -645,84 +703,117 @@ struct AgentChannel {
     // commands for this run. uptimeSec = the venue machine's uptime (-1 = not
     // sent); agent = its AnchorBolt version (the control request's
     // "version"; "" = not sent); closing = the venue's last request before it
-    // exits (nothing is handed to it).
+    // exits (nothing is handed to it). ticket: set for a control request, which
+    // ends the app's held poll and may be held itself (hold). A live frame
+    // from another run also supersedes the newest ticket.
     Json poll(const string& appId, const string& run, int64_t uptimeSec, const string& agent,
-              const vector<string>& acks, const Json& results, bool closing) {
-        vector<pair<shared_ptr<promise<Json>>, Json>> answers;   // set outside the lock
+              const vector<string>& acks, const Json& results, bool closing, Ticket* ticket = nullptr) {
+        Answers answers;
         vector<Late> late;
-        Json cmds = Json::array();
+        Json cmds;
         {
             lock_guard<mutex> lock(mutex_);
             auto& a = apps[appId];
-            auto now = chrono::steady_clock::now();
-            a.lastPoll = now;
-            if (!agent.empty()) a.agent = agent;
-            if (!run.empty()) a.run = run;
-            auto& box = a.outbox;
-            for (auto it = box.begin(); it != box.end();) {
-                Entry& e = *it;
-                bool drop = false;
-                if (now > e.expires && !e.prom) {
-                    if (e.orphan)
-                        logWarning("anchorbolt") << "'" << appId << "': no outcome of the reboot "
-                                                 << e.id << " within " << kOrphanKeepSec / 60 << " min";
-                    drop = true;
-                }
-                // Handed to another run and still unanswered: never resent.
-                else if (!run.empty() && !e.run.empty() && e.run != run) {
-                    Json r = e.action == "reboot"
-                        ? rebootVerdict(e, uptimeSec, now)
-                        : Json{{"ok", false}, {"error", "the venue's anchorbolt restarted before "
-                                                        "answering; the command was not sent again"}};
-                    if (e.prom) answers.emplace_back(e.prom, r);
-                    else if (e.orphan) late.push_back({appId, e.approval, r});
-                    drop = true;
-                }
-                if (drop) it = box.erase(it);
-                else ++it;
-            }
-            if (results.is_array()) {
-                for (auto& r : results) {
-                    if (!r.is_object()) continue;
-                    string id = jsafe::str(r, "id");
-                    for (auto it = box.begin(); it != box.end(); ++it) {
-                        if (it->id != id) continue;
-                        Json m = r;
-                        m.erase("id");
-                        if (it->prom) answers.emplace_back(it->prom, m);
-                        else if (it->orphan) late.push_back({appId, it->approval, m});
-                        box.erase(it);
-                        break;
-                    }
+            if (ticket || (!run.empty() && a.arrival > 0 && run != a.arrivalRun)) {
+                ++a.arrival;
+                a.arrivalRun = run;
+                if (a.held) {   // its slot is free once its connection has ended
+                    a.held = false;
+                    a.cv.notify_all();
                 }
             }
-            for (auto& id : acks) {
+            if (ticket) *ticket = {a.arrival, a.wakeGen, run};
+            cmds = collect(appId, a, run, uptimeSec, agent, acks, results, closing, answers, late);
+        }
+        finish(answers, late);
+        return cmds;
+    }
+
+private:
+    optional<chrono::steady_clock::time_point> limitWarnedAt_;   // once an hour at most
+    using Answers = vector<pair<shared_ptr<promise<Json>>, Json>>;
+    void releaseSlot(AppCtl& a) {
+        --a.slots;
+        --heldPolls;
+    }
+    Json collect(const string& appId, AppCtl& a, const string& run, int64_t uptimeSec,
+                 const string& agent, const vector<string>& acks, const Json& results,
+                 bool closing, Answers& answers, vector<Late>& late, uint64_t takenBy = 0) {
+        Json cmds = Json::array();
+        auto now = clock();
+        a.lastPoll = now;
+        if (!agent.empty()) a.agent = agent;
+        if (!run.empty()) a.run = run;
+        auto& box = a.outbox;
+        for (auto it = box.begin(); it != box.end();) {
+            Entry& e = *it;
+            bool drop = false;
+            if (now > e.expires && !e.prom) {
+                if (e.orphan)
+                    logWarning("anchorbolt") << "'" << appId << "': no outcome of the reboot "
+                                             << e.id << " within " << kOrphanKeepSec / 60 << " min";
+                drop = true;
+            }
+            // Handed to another run and still unanswered: never resent.
+            else if (!run.empty() && !e.run.empty() && e.run != run) {
+                Json r = e.action == "reboot"
+                    ? rebootVerdict(e, uptimeSec, now)
+                    : Json{{"ok", false}, {"error", "the venue's anchorbolt restarted before "
+                                                    "answering; the command was not sent again"}};
+                if (e.prom) answers.emplace_back(e.prom, r);
+                else if (e.orphan) late.push_back({appId, e.approval, r});
+                drop = true;
+            }
+            if (drop) it = box.erase(it);
+            else ++it;
+        }
+        if (results.is_array()) {
+            for (auto& r : results) {
+                if (!r.is_object()) continue;
+                string id = jsafe::str(r, "id");
                 for (auto it = box.begin(); it != box.end(); ++it) {
                     if (it->id != id) continue;
-                    if (it->prom || it->orphan) it->acked = true;
-                    else box.erase(it);   // input: nothing more to wait for
+                    Json m = r;
+                    m.erase("id");
+                    if (it->prom) answers.emplace_back(it->prom, m);
+                    else if (it->orphan) late.push_back({appId, it->approval, m});
+                    box.erase(it);
                     break;
                 }
             }
-            for (auto& e : box) {
-                if ((int)cmds.size() >= control::kMaxCmdsPerReply) break;
-                if (e.acked || run.empty() || closing) continue;
-                if (!e.run.empty() && e.run != run) continue;
-                if (e.run.empty()) {
-                    e.run = run;
-                    e.handedAt = now;
-                }
-                cmds.push_back(e.cmd);
-            }
-            if (!cmds.empty()) a.fastUntil = now + chrono::seconds(control::kFastForSec);
         }
+        for (auto& id : acks) {
+            for (auto it = box.begin(); it != box.end(); ++it) {
+                if (it->id != id) continue;
+                if (it->prom || it->orphan) it->acked = true;
+                else box.erase(it);   // input: nothing more to wait for
+                break;
+            }
+        }
+        for (auto& e : box) {
+            if ((int)cmds.size() >= control::kMaxCmdsPerReply) break;
+            if (e.acked || run.empty() || closing) continue;
+            if (!e.run.empty() && e.run != run) continue;
+            if (e.run.empty()) {
+                e.run = run;
+                e.handedAt = now;
+                e.takenBy = takenBy;
+            } else {
+                e.takenBy = 0;   // a resend: this run has it, or gets it now
+            }
+            cmds.push_back(e.cmd);
+        }
+        if (!cmds.empty()) a.fastUntil = now + chrono::seconds(control::kFastForSec);
+        return cmds;
+    }
+    void finish(Answers& answers, vector<Late>& late) {
         for (auto& [p, r] : answers) {
             try { p->set_value(r); } catch (...) {}
         }
         for (auto& l : late) recordLate(l);
-        return cmds;
     }
 
+public:
     // A reboot's outcome after its caller stopped waiting: server log, an
     // event for the app, and the approval's result when it came through one.
     void recordLate(const Late& l) {
@@ -741,7 +832,8 @@ struct AgentChannel {
 extern AgentChannel g_agents;
 
 // Used by the routes; defined in Serve.cpp and its parts.
-void markWatched(const string& id);
+bool moveAhead(chrono::steady_clock::time_point& until, chrono::steady_clock::time_point now, int seconds);
+void markWatched(const string& id, bool wake = true);
 shared_ptr<LogIngest> logIngestFor(const string& id);
 fs::path appContentDir(const fs::path& dataDir, const string& id);
 vector<fs::path> dailyFiles(const fs::path& dataDir, const string& app, const string& prefix);

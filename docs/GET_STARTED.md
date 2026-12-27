@@ -343,11 +343,15 @@ connection limit below serve's worker pool.
 
 `--threads` sizes that pool: serve keeps that many threads and grows to
 4 × `--threads` + 32 under load (the default 8 gives 64); raise it for many
-venues or open dashboards per server. serve raises its open-file limit to fit
+venues or open dashboards per server. On top of that a venue's held control poll
+takes one worker each, at most `--max-held-polls` (default 256); such a poll
+stays unanswered for up to 25 s, so a proxy's response timeout has to be longer
+than that, and a per-address connection limit has to count one connection per
+venue behind that address. serve raises its open-file limit to fit
 the pool and its queue where the system allows; with a large `--threads`
 under systemd, also give the unit a matching `LimitNOFILE=`.
-The listen backlog follows the pool (192 by default), subject to the kernel's
-own limit.
+The listen backlog follows the pool, its held polls and its queue (448 by
+default), subject to the kernel's own limit.
 
 Start `serve` with `--public-url` set to the https address people use:
 
@@ -760,7 +764,7 @@ EnvironmentFile=/etc/anchorbolt/tenant-%i.env
 # one dynamic user per tenant; DynamicUser alone gives every instance the same uid
 DynamicUser=yes
 User=ab-t%i
-ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data %S/anchorbolt-%i --bind 127.0.0.1 --port ${AB_PORT} --public-url ${AB_PUBLIC_URL} --require-auth --threads 4
+ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data %S/anchorbolt-%i --bind 127.0.0.1 --port ${AB_PORT} --public-url ${AB_PUBLIC_URL} --require-auth --threads 4 --max-held-polls 32
 WorkingDirectory=%S/anchorbolt-%i
 StateDirectory=anchorbolt-%i
 StateDirectoryMode=0700
@@ -825,8 +829,12 @@ sudo systemctl enable --now anchorbolt-serve@1
   whole host. An idle serve uses well under 10 MB, but live view grows it by
   25–35 MB that isn't handed back; 128 MB leaves room for that. With
   `--threads 4` serve runs about 10 threads when idle, and its worker pool
-  grows to 4 × 4 + 32 = 48 under load, so `TasksMax=96` leaves room for the
-  pool and serve's other threads. Tune both to your host.
+  grows to 4 × 4 + 32 = 48 under load, plus one for each held control poll
+  (`--max-held-polls 32`): 80, so `TasksMax=96` leaves room for the pool and
+  serve's other threads. A tenant with more than 32 venues still works (the
+  others poll every 3 s); to hold more, raise `--max-held-polls` and `TasksMax`
+  by the same number (serve holds only as many as fit in `TasksMax`). Tune them
+  to your host.
 
 **Token commands.** Run `token` as the tenant's own dynamic user, in a
 transient unit:
@@ -868,8 +876,9 @@ hides it.) serve sends `X-Accel-Buffering: no` on its streams, which nginx
 honors; for nginx, say it explicitly anyway and add limits. Requests are the
 other way round: let the proxy buffer request bodies (nginx's default), so a
 request reaches serve only once it has fully arrived, and keep the
-per-address connection limit below the instance's worker pool (48 for
-`--threads 4`):
+per-address connection limit below the workers ordinary requests have (48 for
+`--threads 4`). A venue's held poll counts as one connection there too, so with
+many venues behind one address raise `--threads` and the limit together:
 
 ```nginx
 limit_conn_zone $binary_remote_addr zone=ab_perip:10m;
@@ -890,7 +899,7 @@ server {
         client_header_timeout 10s;
         client_body_timeout 10s;        # between two reads of a request body
         proxy_read_timeout 1h;          # live streams stay open
-        limit_conn ab_perip 32;         # per client address, below serve's 48 workers (venues behind one NAT share it)
+        limit_conn ab_perip 40;         # per client address, below serve's 48 ordinary workers (venues behind one NAT share it, a held poll each)
     }
 }
 ```

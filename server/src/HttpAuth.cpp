@@ -739,38 +739,49 @@ int cmdSelftest(const vector<string>& args) {
     }
     {
         using namespace serveimpl;
-        const uint64_t workers = 2 * kThreadGrowth + kMaxLiveStreams;
+        const uint64_t workers = baseWorkerCount(2);
         const size_t queued = kQueuedPerWorker * workers;
-        const uint64_t need = workers + queued + kFileMargin;
-        auto enough = fileLimitPlan(2, need, need);
+        const int held = 32;
+        const uint64_t base = workers + queued + kFileMargin;
+        const uint64_t need = base + held;
+        auto enough = fileLimitPlan(2, held, need, need);
         check("file limit enough already", enough.soft == need && enough.queued == queued &&
-              !enough.shrunk && !enough.insufficient);
-        auto raised = fileLimitPlan(2, 64, need);
+              enough.held == held && !enough.shrunk && !enough.insufficient);
+        auto raised = fileLimitPlan(2, held, 64, need);
         check("file limit raise fixes it", raised.soft == need && raised.queued == queued &&
-              !raised.shrunk && !raised.insufficient);
-        auto shrunk = fileLimitPlan(2, 64, need - 20);
-        check("file limit hard cap shrinks queue", shrunk.soft == need - 20 &&
-              shrunk.queued == queued - 20 && shrunk.shrunk && !shrunk.insufficient);
-        auto floor = fileLimitPlan(2, 16, 32);
-        check("file limit workers do not fit: floor and warning", floor.soft == 32 &&
+              raised.held == held && !raised.shrunk && !raised.insufficient);
+        auto heldShrunk = fileLimitPlan(2, held, 64, need - 20);
+        check("file limit shrinks held alone", heldShrunk.soft == need - 20 && heldShrunk.queued == queued &&
+              heldShrunk.held == held - 20 && !heldShrunk.shrunk && !heldShrunk.insufficient);
+        auto shrunk = fileLimitPlan(2, held, 64, base - 20);
+        check("file limit held zero then queue shrinks", shrunk.soft == base - 20 &&
+              shrunk.held == 0 && shrunk.queued == queued - 20 && shrunk.shrunk && !shrunk.insufficient);
+        auto floor = fileLimitPlan(2, held, 16, 32);
+        check("file limit workers do not fit: floor and warning", floor.soft == 32 && floor.held == 0 &&
               floor.queued == kMinQueued && floor.shrunk && floor.insufficient);
-        auto unlimited = fileLimitPlan(2, UINT64_MAX, UINT64_MAX);
+        auto unlimited = fileLimitPlan(2, held, UINT64_MAX, UINT64_MAX);
         check("file limit RLIM_INFINITY", unlimited.soft == UINT64_MAX && unlimited.queued == queued &&
-              !unlimited.shrunk && !unlimited.insufficient);
-        auto unlimitedHard = fileLimitPlan(2, 64, UINT64_MAX);
+              unlimited.held == held && !unlimited.shrunk && !unlimited.insufficient);
+        auto unlimitedHard = fileLimitPlan(2, held, 64, UINT64_MAX);
         check("file limit unlimited hard raises only to need", unlimitedHard.soft == need &&
-              unlimitedHard.queued == queued && !unlimitedHard.shrunk && !unlimitedHard.insufficient);
-        auto failedRaise = fileLimitPlan(2, need - 20, need - 20);
-        check("file limit failed raise uses actual soft", failedRaise.soft == need - 20 &&
-              failedRaise.queued == queued - 20 && failedRaise.shrunk && !failedRaise.insufficient);
-        cout << "File limits: 7 arithmetic cases (auth-selftest)" << endl;
+              unlimitedHard.held == held && unlimitedHard.queued == queued &&
+              !unlimitedHard.shrunk && !unlimitedHard.insufficient);
+        auto failedRaise = fileLimitPlan(2, held, base - 20, base - 20);
+        check("file limit failed raise uses actual soft", failedRaise.soft == base - 20 &&
+              failedRaise.held == 0 && failedRaise.queued == queued - 20 &&
+              failedRaise.shrunk && !failedRaise.insufficient);
+        auto noHeld = fileLimitPlan(2, 0, base, base);
+        check("file limit holding disabled", noHeld.held == 0 && noHeld.queued == queued &&
+              noHeld.soft == base && !noHeld.shrunk && !noHeld.insufficient);
+        cout << "File limits: 9 arithmetic cases (auth-selftest)" << endl;
     }
     {
         using namespace serveimpl;
-        struct BacklogCase { int threads; size_t queued; int expected; };
-        for (const auto& c : vector<BacklogCase>{{1, 0, 128}, {2, 0, 128}, {8, 0, 192},
-                                               {256, 0, 3168}, {8, 80, 144}, {8, 16, 128}}) {
-            check("listen backlog pool and queue", listenBacklog(c.threads, c.queued) == c.expected);
+        struct BacklogCase { int threads; size_t queued; int held, expected; };
+        for (const auto& c : vector<BacklogCase>{{1, 0, 0, 128}, {2, 0, 0, 128}, {8, 0, 0, 192}, {256, 0, 0, 3168},
+                                               {8, 80, 0, 144}, {8, 16, 0, 128}, {8, 0, 256, 448}, {4, 0, 32, 176},
+                                               {1, 16, 8, 128}}) {
+            check("listen backlog pool, held polls and queue", listenBacklog(c.threads, c.queued, c.held) == c.expected);
         }
         struct TextCase { optional<int> cap; const char* name; const char* expected; };
         for (const auto& c : vector<TextCase>{
@@ -781,9 +792,100 @@ int cmdSelftest(const vector<string>& args) {
                 {128, "kern.ipc.somaxconn", "listen backlog 192 (kern.ipc.somaxconn allows 128)"}}) {
             check("listen backlog cap text", listenBacklogText(192, c.cap, c.name) == c.expected);
         }
-        cout << "Listen backlog: 6 arithmetic and 5 text cases (auth-selftest)" << endl;
+        cout << "Listen backlog: 9 arithmetic and 5 text cases (auth-selftest)" << endl;
     }
     serveimpl::serveListenerSelftest(check);
+    {
+        using namespace serveimpl;
+        check("task limit shrinks held polls", heldForTasks(4, 256, 92) == 32);
+        check("task limit exactly fits", heldForTasks(4, 32, 92) == 32);
+        check("task limit below base", heldForTasks(4, 256, 48) == 0);
+        check("task limit enough", heldForTasks(4, 256, 500) == 256);
+        check("task limit at base", heldForTasks(4, 256, 60) == 0);
+        check("task limit zero", heldForTasks(4, 256, 0) == 0);
+        check("task limit unlimited", heldForTasks(4, 256, UINT64_MAX) == 256);
+        check("task limit holding disabled", heldForTasks(4, 0, 92) == 0);
+        cout << "Task limits: 8 arithmetic cases (auth-selftest)" << endl;
+    }
+#ifdef __linux__
+    try {
+        using namespace serveimpl;
+        struct TempDir {
+            fs::path path;
+            ~TempDir() { if (!path.empty()) { error_code ec; fs::remove_all(path, ec); } }
+        } temp;
+        auto stamp = chrono::steady_clock::now().time_since_epoch().count();
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            auto path = fs::temp_directory_path() / ("auth-cgroup-" + to_string(stamp) + '-' + to_string(attempt));
+            if (fs::create_directory(path)) { temp.path = path; break; }
+        }
+        if (temp.path.empty()) throw runtime_error("cannot create cgroup test directory");
+        auto parent = temp.path / "parent";
+        auto child = parent / "child";
+        fs::create_directories(child);
+        auto write = [](const fs::path& dir, const string& value, const string& name = "pids.max") {
+            ofstream out(dir / name);
+            out << value << '\n';
+            out.close();
+            if (!out) throw runtime_error("cannot write cgroup test limit");
+        };
+        const string group = "0::/parent/child\n";
+        write(temp.path, "200");
+        write(parent, "96");
+        write(child, "160");
+        check("cgroup parent is smallest", cgroupTasksLeft(group, temp.path) == 96);
+        write(parent, "80", "pids.current");
+        check("cgroup parent tasks left is smallest", cgroupTasksLeft(group, temp.path) == 16);
+        write(child, "150", "pids.current");
+        check("cgroup child tasks left is smallest", cgroupTasksLeft(group, temp.path) == 10);
+        write(temp.path, "195", "pids.current");
+        check("cgroup root tasks left is smallest", cgroupTasksLeft(group, temp.path) == 5);
+        fs::remove(temp.path / "pids.current");
+        fs::remove(child / "pids.current");
+        for (const string value : {"96", "100"}) {
+            write(parent, value, "pids.current");
+            check("cgroup parent exhausted " + value, cgroupTasksLeft(group, temp.path) == 0);
+        }
+        for (const string value : {"garbage", "80 extra", "-1", "18446744073709551616", ""}) {
+            write(parent, value, "pids.current");
+            check("cgroup invalid current " + value, cgroupTasksLeft(group, temp.path) == 96);
+        }
+        fs::remove(parent / "pids.current");
+        fs::create_directory(parent / "pids.current");
+        check("cgroup unreadable current", cgroupTasksLeft(group, temp.path) == 96);
+        fs::remove(parent / "pids.current");
+        write(child, "64");
+        check("cgroup child is smallest", cgroupTasksLeft(group, temp.path) == 64);
+        write(temp.path, "32");
+        check("cgroup root is smallest", cgroupTasksLeft(group, temp.path) == 32);
+        check("cgroup process at root", cgroupTasksLeft("0::/\n", temp.path) == 32);
+        check("cgroup no unified line", cgroupTasksLeft("1:pids:/parent/child\n", temp.path) == UINT64_MAX);
+        check("cgroup empty membership", cgroupTasksLeft("", temp.path) == UINT64_MAX);
+        check("cgroup parent traversal ignored",
+              cgroupTasksLeft("0::/parent/../parent/child\n", temp.path) == UINT64_MAX);
+        check("cgroup leading parent traversal ignored",
+              cgroupTasksLeft("0::/../parent/child\n", temp.path) == UINT64_MAX);
+        for (const auto& dir : {temp.path, parent, child}) write(dir, "max");
+        check("cgroup unlimited everywhere", cgroupTasksLeft(group, temp.path) == UINT64_MAX);
+        for (const string value : {"garbage", "96junk", "96 extra", "-1", "+96", "18446744073709551616", ""}) {
+            write(child, value);
+            check("cgroup invalid limit " + value, cgroupTasksLeft(group, temp.path) == UINT64_MAX);
+        }
+        write(parent, "96");
+        write(child, "garbage");
+        check("cgroup invalid child keeps parent limit", cgroupTasksLeft(group, temp.path) == 96);
+        for (const auto& dir : {temp.path, parent, child}) fs::remove(dir / "pids.max");
+        check("cgroup missing limits", cgroupTasksLeft(group, temp.path) == UINT64_MAX);
+        write(parent, "96");
+        check("cgroup missing child keeps parent limit", cgroupTasksLeft(group, temp.path) == 96);
+        check("cgroup skips legacy line",
+              cgroupTasksLeft("1:pids:/elsewhere\n" + group, temp.path) == 96);
+    } catch (const exception& e) {
+        check(string("cgroup limits: ") + e.what(), false);
+    }
+#else
+    cout << "SKIP cgroup task limits: 31 checks (Linux only)" << endl;
+#endif
 
     // Fake chunks and a clock advanced by the reader exercise both POST
     // adapters, including a handler that overwrites an aborted read's reply.

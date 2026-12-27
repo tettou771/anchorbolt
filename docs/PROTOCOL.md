@@ -105,7 +105,7 @@ Every request and every reply, errors included, carries three of them:
 |---|---|---|---|
 | `0` (the integer) | 0.12.0 | the `/api/v/` endpoints; taken only from a venue of the server's own AnchorBolt version | `0` |
 | `"0.15"` | 0.15.0 | `proto` is a string; `protoMin` and `protoMax` in every request and reply; the AnchorBolt version no longer has to match | `"0.15"` |
-| `"0.16"` | 0.16.0 | a heartbeat says which commands its venue refuses: `refuses` in the header, `caps.call` and `caps.restart` in the body | `"0.16"` |
+| `"0.16"` | 0.16.0 | a heartbeat says which commands its venue refuses: `refuses` in the header, `caps.call` and `caps.restart` in the body; a control request may be held until there is something to hand over: `waitSec` in the request, `waitSec` and `superseded` in the reply | `"0.16"` |
 
 A venue and a server that speak different numbers of this table do not connect,
 in either direction: the server answers `version_mismatch`, and the venue keeps
@@ -467,6 +467,8 @@ Errors: `log_moved` (409, with `pos`: the venue moves its cursor there),
 The command channel's poll. The venue sends it every 3 s, every 0.5 s for 30
 s after it received a command, while it streams live, and while the reply's
 `pollMs` asks for it. Commands also arrive in the replies to live frames.
+A request may ask the server to hold its reply until there is something to
+hand over (`waitSec`, [below](#held-polls)); `start` does not ask for it yet.
 
 Request (JSON):
 
@@ -478,7 +480,8 @@ Request (JSON):
 | `uptime` | i64 | s | no (−1) | the venue machine's uptime (monotonic), −1 = unknown; used to tell whether a reboot happened |
 | `ack` | string[] | — | no | ids of commands received (the server reads up to 256) |
 | `results` | object[] | — | no | finished commands (the server reads up to 64), below |
-| `closing` | bool | — | no | the venue's last poll before it exits: nothing new is handed to it |
+| `closing` | bool | — | no | the venue's last poll before it exits: nothing new is handed to it, and it is not held |
+| `waitSec` | int | s | no (0) | the server may hold the reply for up to this long when it has nothing to hand over; 0 or less = answer at once |
 
 A result: `{"id": "<command id>", "ok": true, "result": {...}}` or `{"id",
 "ok": false, "error": "<text>"}`. `result` is `{message}` for restart, update,
@@ -502,6 +505,8 @@ Reply `200`:
 | `live` | object or `null` | — | `null` = do not stream; an object = stream, below |
 | `pollMs` | int | ms | 500 while an operator has the app's detail view open, else 3000; the venue clamps it to 500–3000 |
 | `want` | object | — | what else the server asks of the venue; `{}` = nothing |
+| `waitSec` | int | s | only when the request asked to wait: the wait this request was given, at most 25; 0 = it was not held |
+| `superseded` | string | — | only on a held poll that a later request of the same app released: `run` = that request is from the same run, `other` = from another run (two `start` processes use one app id) |
 
 `want`:
 
@@ -540,14 +545,61 @@ Delivery: a command handed to a run is resent in every reply to that run
 until it is acknowledged or answered. It is never handed to another run; a
 new run makes the server answer it for the caller (`the venue's anchorbolt
 restarted before answering`, or for a reboot the verdict by `uptime`). The
-venue drops a repeat by id (it remembers the last 1024). A venue counts as
-connected for 10 s after its last poll; a command for a venue that is not
-fails at once. A caller waits 20 s for the result (45 s for reboot).
+venue drops a repeat by id (it remembers the last 1024). A command for a venue
+that is not [reachable](#held-polls) fails at once. A caller waits 20 s for the
+result (45 s for reboot).
 
 Keep-alive: the server keeps the connection while the poll is in a fast
 phase (a `live` object or commands in the reply, `pollMs` < 3000, acks or
 results in the request, a command handed over within 30 s, or live frames
-from this app within the last 2 s); otherwise it answers `Connection: close`.
+from this app within the last 2 s); otherwise, and after every held poll, it
+answers `Connection: close`.
+
+### Held polls
+
+A control request with `waitSec` > 0 is a long poll. The server settles its
+acks and results on arrival, as for any request. If it then has commands or a
+`live` object for the venue, it answers at once (`waitSec: 0`). Otherwise it
+holds the reply for the wait it grants: what the request asked for, at most 25
+s, and less when `--offline-after` is under 55 s ((`--offline-after` − 5) / 2,
+so that at least two requests arrive within it). The reply goes out as soon as
+
+- a command or live input for this app is queued;
+- a browser starts watching the app's live view or its detail view;
+- a later control request of the same app arrives, from any run, or a live
+  frame of another run: the held one is answered with `superseded` and no
+  commands, and a later control request takes its place. An app has at most one
+  held poll;
+- the server stops, or the app's token is revoked or replaced on the dashboard;
+- the granted wait is over.
+
+The reply is the one a request arriving at that moment would get, and the agent
+token is checked again first: a token that no longer counts gets `401
+unauthorized` and no commands (`500 server_error` when the app registry cannot
+be read, by the same rule as for any request).
+
+`waitSec: 0` in the reply of a request that asked for more says that it was not
+held: something was handed over, the request was `closing` or over 64 KiB
+(headers and body), or the server holds as many polls as it takes (`serve
+--max-held-polls <n>`, default 256; 0 = none). An answered poll counts until its
+connection is closed, so the venue closes it at once; an app whose last two held
+polls still count is not held either. The venue then goes on at the interval
+above.
+
+**The next request is the venue's to send.** Nothing is pushed outside a reply:
+after every reply to a held poll the venue sends its next control request, at
+once unless the reply says `superseded: "other"`. Its request timeout has to be
+longer than the wait it asks for, and so has the response timeout of a proxy
+in between.
+
+**Reachable.** The server takes a venue as reachable, and queues commands for
+it, while a poll of the app is held and for 10 s after its last control request
+or live frame, or the end of a held poll. `/api/apps` says which in `control`:
+`held`, `polling` or `gone` (`live` is true for the first two). A connection
+that is closed ends the held poll within about a second (without commands);
+when a proxy keeps it open although the venue is gone, `held` lasts until the wait is over. Whether an app
+is offline does not depend on it: that is judged by the time of its newest
+record (`--offline-after`), never by a held poll.
 
 ## POST /api/v/&lt;app&gt;/live
 
@@ -682,6 +734,7 @@ venue's protocol now`.
 | live frame, crop | 4 MiB each (`413 too_large`) |
 | control acks / results per request | 256 / 64 (more are ignored) |
 | commands per reply | 32 |
+| held control polls | one per app, `serve --max-held-polls <n>` in all (0–2048, default 256, 0 = none held); each at most 25 s; request (headers and body) at most 64 KiB (otherwise answered at once, `waitSec: 0`) |
 | pairing code | 6 digits, 600 s, single use; 10 failures in 10 min lock redemption |
 | log batch (venue) | 500 lines, 256 KiB of file text |
 | live | 30 fps at most; `maxWidth` 320–3840 |
@@ -718,4 +771,5 @@ are not limited; counts stay in memory.
 | log line time | `HH:MM:SS` | server local time at arrival |
 | `uptime` | i64 s | venue machine, monotonic |
 | `pollMs` | int ms | — |
+| `waitSec` | int s | the server's monotonic clock, from the request's arrival |
 | `venue.silentSec` (heartbeat) | s | venue |

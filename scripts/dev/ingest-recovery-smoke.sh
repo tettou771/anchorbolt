@@ -563,6 +563,11 @@ if [ -n "$OLDBIN" ]; then
     echo "  older serve: HTTP $R"
     if [ "$OLD_KIND" = no-api ]; then
         check "the older serve has no /api/v: records get 404" test "$R" = 404
+    elif [ "$OLD_KIND" = range ]; then
+        OLD_PROTO=$(jq -r '.proto' "$T/old-probe.json")
+        check "the older serve speaks protocol $OLD_PROTO: records get 400" test "$R" = 400
+        check "the refusal is version_mismatch with the older string protocol" \
+            jq -e --arg proto "$OLD_PROTO" '.error == "version_mismatch" and .proto == $proto' "$T/old-records.json"
     else
         check "the older serve speaks development protocol 0: records get 400" test "$R" = 400
         check "the refusal is version_mismatch, development protocol 0" \

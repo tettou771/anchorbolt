@@ -71,6 +71,125 @@ namespace fs = std::filesystem;
 
 namespace serveimpl {
 
+// Wait on this request's worker until there is something for the venue. The
+// ticket is from the request's poll(): what happened since then counts.
+AgentChannel::HoldResult AgentChannel::hold(const string& appId, const Ticket& ticket,
+                                           int seconds, function<bool()> closed,
+                                           function<bool()> onHeld) {
+    unique_lock<mutex> lock(mutex_);
+    if (stopping || maxHeld <= 0 || seconds <= 0) return {};
+    auto& a = apps.at(appId);
+    if (a.slots >= kMaxSlotsPerApp) return {};   // its earlier connections are still closing
+    if (heldPolls >= maxHeld) {
+        auto now = clock();
+        bool warn = !limitWarnedAt_ || now - *limitWarnedAt_ >= chrono::hours(1);
+        if (warn) limitWarnedAt_ = now;
+        int count = heldPolls;
+        lock.unlock();
+        if (warn) logWarning("anchorbolt") << "control polls held: " << count
+            << ", the limit (--max-held-polls); further ones are answered at once";
+        return {};
+    }
+    HoldResult result{min(seconds, control::kMaxWaitSec), End::Expired, ""};
+    auto deadline = clock() + chrono::seconds(result.waitSec);
+    bool registered = false, peerClosed = false, slotKept = false;
+    for (;;) {
+        if (stopping) { result.end = End::Stopped; break; }
+        if (a.arrival != ticket.arrival) {
+            result.end = End::Superseded;
+            result.superseded = a.arrivalRun == ticket.run ? "run" : "other";
+            break;
+        }
+        if (peerClosed) { result.end = End::Closed; break; }
+        if (a.wakeGen != ticket.wakeGen) { result.end = End::Woken; break; }
+        auto now = clock();
+        if (now >= deadline) break;
+        if (!registered) {
+            a.held = true;
+            ++a.slots;
+            ++heldPolls;
+            registered = true;
+            if (onHeld) {
+                lock.unlock();
+                try {
+                    slotKept = onHeld();
+                } catch (...) {   // nobody will report the end
+                    lock.lock();
+                    if (a.arrival == ticket.arrival) a.held = false;
+                    releaseSlot(a);
+                    throw;
+                }
+                lock.lock();
+                continue;
+            }
+        }
+        auto interval = min<chrono::steady_clock::duration>(heldCheck, deadline - now);
+        a.cv.wait_for(lock, interval);
+        // Connection checks may call the socket layer; no channel lock is held.
+        lock.unlock();
+        peerClosed = closed && closed();
+        lock.lock();
+    }
+    if (registered && a.arrival == ticket.arrival) a.held = false;
+    if (registered && !slotKept) releaseSlot(a);
+    a.lastPoll = clock();
+    return result;
+}
+
+// The connection of a poll that was held is done: its slot is free.
+void AgentChannel::connectionEnded(const string& appId) {
+    lock_guard<mutex> lock(mutex_);
+    releaseSlot(apps.at(appId));
+}
+
+// The commands for a poll that was held. nullopt: a later request of the app
+// has arrived, and what is queued is its to take.
+optional<Json> AgentChannel::take(const string& appId, const Ticket& ticket, int64_t uptimeSec,
+                                  string* superseded) {
+    Answers answers;
+    vector<Late> late;
+    Json cmds;
+    {
+        lock_guard<mutex> lock(mutex_);
+        auto& a = apps.at(appId);
+        if (a.arrival != ticket.arrival) {
+            if (superseded) *superseded = a.arrivalRun == ticket.run ? "run" : "other";
+            return nullopt;
+        }
+        cmds = collect(appId, a, ticket.run, uptimeSec, "", {}, Json::array(), false, answers, late,
+                       ticket.arrival);
+    }
+    finish(answers, late);
+    return cmds;
+}
+
+// The commands take() just marked as handed over did not go out: they wait
+// for the next request again, unless a later one has come meanwhile.
+void AgentChannel::giveBack(const string& appId, const Ticket& ticket) {
+    lock_guard<mutex> lock(mutex_);
+    auto& a = apps.at(appId);
+    if (a.arrival != ticket.arrival) return;
+    for (auto& e : a.outbox)
+        if (e.takenBy == ticket.arrival && !e.acked) {
+            e.run.clear();
+            e.takenBy = 0;
+        }
+}
+
+void AgentChannel::wake(const string& appId) {
+    lock_guard<mutex> lock(mutex_);
+    auto it = apps.find(appId);
+    if (it == apps.end()) return;
+    ++it->second.wakeGen;
+    it->second.cv.notify_all();
+}
+
+void AgentChannel::stopHolding() {
+    lock_guard<mutex> lock(mutex_);
+    stopping = true;
+    for (auto& [id, a] : apps) a.cv.notify_all();
+}
+
 // list_tools belongs to call: it only serves picking a tool to call.
 const vector<CommandGroup> kCommandGroups = {
     {"restart", {"restart"}},

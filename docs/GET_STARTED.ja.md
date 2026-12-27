@@ -206,7 +206,7 @@ mcp::alert("IR camera disconnected!");
 
 どこからでもアプリに到達できるようにするには、`serve` をリバースプロキシか Cloudflare トンネルの背後に置きます。ダッシュボードも、venue からの送信も、インタラクティブな機能（Restart／Update ボタン、ライブビュー、リモートコントロール）も、すべて1つのポート（54722）の素の HTTP なので、ルートは1本で足ります。serve をインターネットに出すこと自体も、この形を勧めます：遅いクライアントはプロキシが抱えるので、serve のワーカースレッドには揃ったリクエストだけが届きます。リクエストの body はプロキシにバッファさせ（nginx は既定でそうします）、アドレスごとの接続数の上限を置くなら serve のワーカーのプールより小さくしてください。
 
-`--threads` がそのプールの大きさです：serve はその数のスレッドを常に動かし、負荷がかかると 4 × `--threads` + 32 まで増やします（既定の 8 なら 64）。1台のサーバーに venue や開いたダッシュボードが多いなら上げてください。serve はシステムが許す範囲で、プールとその待ち行列に足りるだけ開けるファイルの上限を上げます。systemd で大きな `--threads` を使うときは、unit にも見合った `LimitNOFILE=` を書いてください。listen backlog もプールに合わせた値（デフォルト192）になり、カーネル自身の上限が適用されます。
+`--threads` がそのプールの大きさです：serve はその数のスレッドを常に動かし、負荷がかかると 4 × `--threads` + 32 まで増やします（既定の 8 なら 64）。1台のサーバーに venue や開いたダッシュボードが多いなら上げてください。これとは別に、venue の待たせている control の poll がワーカーを1本ずつ使います（`--max-held-polls` まで、既定 256）。その poll には最大25秒返事をしないので、プロキシのレスポンス待ちのタイムアウトはそれより長くし、アドレスごとの接続数の上限を置くなら、そのアドレスの先にいる venue 1台につき1本を数に入れてください。serve はシステムが許す範囲で、プールとその待ち行列に足りるだけ開けるファイルの上限を上げます。systemd で大きな `--threads` を使うときは、unit にも見合った `LimitNOFILE=` を書いてください。listen backlog もプール、待たせる poll、待ち行列に合わせた値（デフォルト448）になり、カーネル自身の上限が適用されます。
 
 `serve` の `--public-url` には、利用者がアクセスする https のアドレスを指定して起動してください：
 
@@ -478,7 +478,7 @@ EnvironmentFile=/etc/anchorbolt/tenant-%i.env
 # one dynamic user per tenant; DynamicUser alone gives every instance the same uid
 DynamicUser=yes
 User=ab-t%i
-ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data %S/anchorbolt-%i --bind 127.0.0.1 --port ${AB_PORT} --public-url ${AB_PUBLIC_URL} --require-auth --threads 4
+ExecStart=/opt/anchorbolt/bin/anchorbolt-server serve --data %S/anchorbolt-%i --bind 127.0.0.1 --port ${AB_PORT} --public-url ${AB_PUBLIC_URL} --require-auth --threads 4 --max-held-polls 32
 WorkingDirectory=%S/anchorbolt-%i
 StateDirectory=anchorbolt-%i
 StateDirectoryMode=0700
@@ -534,7 +534,7 @@ sudo systemctl enable --now anchorbolt-serve@1
 
 - **`DynamicUser=yes` に `User=ab-t%i` を添える。** `DynamicUser=yes` だけだとユーザー名がテンプレート名から決まり、全インスタンスが同じ uid で動きます——同じ uid のプロセス同士はシグナルを送り合えます。テナントごとにユーザーを分ければ互いに手が届きません。
 - **インスタンスごとの `StateDirectory`。** 各テナントのデータは `/var/lib/private/anchorbolt-<n>`（0700、`/var/lib/anchorbolt-<n>` のリンク経由）に置かれ、他のテナントからは届きません。
-- **`MemoryHigh`／`MemoryMax` と `TasksMax`。** 1つのテナントがホスト全体を食い潰してはいけないからです。アイドルの serve は 10 MB を大きく下回りますが、ライブビューで 25〜35 MB 増え、それは返ってきません。128 MB ならその分の余裕があります。`--threads 4` の serve のスレッドは idle なら 10 本ほどですが、負荷がかかるとワーカーのプールが 4 × 4 + 32 = 48 本まで増えるので、`TasksMax=96` でプールと serve の他のスレッドの分を残します。どちらもホストに合わせて調整してください。
+- **`MemoryHigh`／`MemoryMax` と `TasksMax`。** 1つのテナントがホスト全体を食い潰してはいけないからです。アイドルの serve は 10 MB を大きく下回りますが、ライブビューで 25〜35 MB 増え、それは返ってきません。128 MB ならその分の余裕があります。`--threads 4` の serve のスレッドは idle なら 10 本ほどですが、負荷がかかるとワーカーのプールが 4 × 4 + 32 = 48 本まで増え、待たせている control の poll（`--max-held-polls 32`）が1本ずつ足されて 80 本になります。`TasksMax=96` でプールと serve の他のスレッドの分を残します。venue が32台を超えるテナントもそのまま動きます（残りは3秒ごとに poll します）。もっと待たせるなら、`--max-held-polls` と `TasksMax` を同じ数だけ上げてください（serve が待たせるのは `TasksMax` に収まる数までです）。どれもホストに合わせて調整してください。
 
 **トークンのコマンド：** `token` は、そのテナント自身の dynamic user として、transient unit で実行します：
 
@@ -556,7 +556,7 @@ sudo systemd-run --pipe --wait -p DynamicUser=yes -p User=ab-t2 ls /var/lib/priv
 systemctl show -p MemoryMax -p TasksMax anchorbolt-serve@1   # → 134217728, 96
 ```
 
-**127.0.0.1 に bind し、前段にレスポンスをバッファしないリバースプロキシを置く：** 各インスタンスはループバックだけで待ち受け、プロキシが TLS を終端して、テナントのホスト名をそれぞれのポートに振り分けます。このプロキシは**レスポンスをバッファしてはいけません**：ライブビューなどのストリームは長いレスポンスで、バッファするプロキシは serve が送る速さで読み込み、遅いクライアントはそれをゆっくり吸い出します。差分はプロキシのメモリに溜まり続け、尽きたところで——1つのテナントの遅い viewer が、全テナントへの DoS になります。（serve は遅い reader に対してフレームを落としますが、それは reader が見えている場合だけで、バッファするプロキシはそれを隠してしまいます。）serve はストリームに `X-Accel-Buffering: no` を付けていて nginx はこれに従いますが、nginx では念のため明示し、制限も加えてください。リクエストは逆です：リクエストの body はプロキシにバッファさせ（nginx の既定）、リクエストが揃ってから serve に届くようにします。アドレスごとの接続数の上限は、インスタンスのワーカーのプール（`--threads 4` なら 48）より小さくしてください：
+**127.0.0.1 に bind し、前段にレスポンスをバッファしないリバースプロキシを置く：** 各インスタンスはループバックだけで待ち受け、プロキシが TLS を終端して、テナントのホスト名をそれぞれのポートに振り分けます。このプロキシは**レスポンスをバッファしてはいけません**：ライブビューなどのストリームは長いレスポンスで、バッファするプロキシは serve が送る速さで読み込み、遅いクライアントはそれをゆっくり吸い出します。差分はプロキシのメモリに溜まり続け、尽きたところで——1つのテナントの遅い viewer が、全テナントへの DoS になります。（serve は遅い reader に対してフレームを落としますが、それは reader が見えている場合だけで、バッファするプロキシはそれを隠してしまいます。）serve はストリームに `X-Accel-Buffering: no` を付けていて nginx はこれに従いますが、nginx では念のため明示し、制限も加えてください。リクエストは逆です：リクエストの body はプロキシにバッファさせ（nginx の既定）、リクエストが揃ってから serve に届くようにします。アドレスごとの接続数の上限は、普通のリクエストが使えるワーカーの数（`--threads 4` なら 48）より小さくしてください。待たせている control の poll も venue 1台につき1本に数えられるので、1つのアドレスの先に venue が多いときは `--threads` と上限を一緒に上げてください：
 
 ```nginx
 limit_conn_zone $binary_remote_addr zone=ab_perip:10m;
@@ -577,7 +577,7 @@ server {
         client_header_timeout 10s;
         client_body_timeout 10s;        # between two reads of a request body
         proxy_read_timeout 1h;          # live streams stay open
-        limit_conn ab_perip 32;         # per client address, below serve's 48 workers (venues behind one NAT share it)
+        limit_conn ab_perip 40;         # per client address, below serve's 48 ordinary workers (venues behind one NAT share it, a held poll each)
     }
 }
 ```

@@ -72,11 +72,21 @@ namespace fs = std::filesystem;
 namespace serveimpl {
 
 
-void markWatched(const string& id) {
+// Move a "wanted until" ahead; true when it had lapsed (from no to yes).
+bool moveAhead(chrono::steady_clock::time_point& until, chrono::steady_clock::time_point now, int seconds) {
+    bool lapsed = until <= now;
+    until = max(until, now + chrono::seconds(seconds));
+    return lapsed;
+}
+
+// wake: release the app's held poll when it was not watched before. A caller
+// that queues something for the venue right after leaves it to that.
+void markWatched(const string& id, bool wake) {
     lock_guard<mutex> lock(g_appsMutex);
     auto it = g_apps.find(id);
-    if (it != g_apps.end())
-        it->second.watchedUntil = chrono::steady_clock::now() + chrono::seconds(kWatchedSec);
+    if (it != g_apps.end() &&
+        moveAhead(it->second.watchedUntil, chrono::steady_clock::now(), kWatchedSec) && wake)
+        g_agents.wake(id);
 }
 
 // The health cache: id -> {lastSeen (unix), health}. Persisting it lets the

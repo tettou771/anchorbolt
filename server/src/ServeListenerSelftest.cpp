@@ -139,7 +139,7 @@ void retryTests(const Check& check, int& skipped) {
     svr.set_start_handler([&] { ready = true; });
     Running running([&] {
         return svr.listenInOrder({{"2001:db8::1", AF_INET6}, {"127.0.0.1", AF_INET}},
-                                 port, listenBacklog(1, 0), stop, [&] { ++retries; });
+                                 port, listenBacklog(1, 0, 0), stop, [&] { ++retries; });
     }, [&] { svr.stop(); });
     bool started = running.started(ready);
     check("listener retry starts", started);
@@ -165,7 +165,7 @@ void retryTests(const Check& check, int& skipped) {
         retries = 0;
         Running failing([&] {
             return refused.listenInOrder({{"127.0.0.1", AF_INET}, {"127.0.0.1", AF_INET}},
-                                         occupied.port, listenBacklog(1, 0), stop, [&] { ++retries; });
+                                         occupied.port, listenBacklog(1, 0, 0), stop, [&] { ++retries; });
         }, [&] { refused.stop(); });
         // Let both attempts complete without stopping the server to make them fail.
         bool finished = failing.result.wait_for(chrono::seconds(30)) == future_status::ready;
@@ -273,7 +273,7 @@ SocketSnapshot optionRun(bool own, bool ipv6, const string& label, const Check& 
         ready = true;
     });
     Running running([&] {
-        return own ? custom.listen(ipv6 ? "::1" : "127.0.0.1", port, listenBacklog(1, 0))
+        return own ? custom.listen(ipv6 ? "::1" : "127.0.0.1", port, listenBacklog(1, 0, 0))
                    : plain.listen(ipv6 ? "::1" : "127.0.0.1", port);
     }, [&] { if (own) custom.stop(); else plain.stop(); });
     bool started = running.started(ready);

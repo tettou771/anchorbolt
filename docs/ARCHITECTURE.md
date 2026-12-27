@@ -719,6 +719,11 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   and log sender and from the supervision loop, so a backlog, a slow server or
   a hung app never delays a command, and the poll goes on through the restart
   pause.
+- **Long poll.** The server also takes the poll as a long poll: a request with
+  `waitSec` is held, up to 25 s, until there is a command, a browser starts to
+  watch, or a later request of the same app arrives (rules:
+  [held polls](PROTOCOL.md#held-polls)). A command then reaches the venue
+  after one trip instead of at its next poll. `start` does not ask for it yet.
 - **Commands ride the reply.** The reply carries the commands queued for this
   venue (`{"cmds": [{id, action, ...}], "live", "pollMs", "want"}` and the protocol fields;
   `want` holds what else the server asks of the venue, such as the remote
@@ -752,8 +757,9 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   caller is then told so, and the outcome (the venue's late answer, or the
   verdict when it comes back, within 10 min) is recorded as an event for the
   app, in the serve log and, for an approved reboot, as the approval's result.
-  A venue that has not polled for 10 s is "not connected": a command fails at
-  once instead of waiting.
+  A venue with no held poll that has not polled for 10 s is "not connected": a
+  command fails at once instead of waiting. `/api/apps` says how an app is
+  reached in `control` (`held`, `polling`, `gone`).
 - **Which commands a server sends.** `serve --allow-commands <groups>` limits
   them: `restart`, `live` (live view), `update` (update + roll back), `call`
   (the app's own MCP tools: tool console, remote control, `app_call`,
@@ -870,7 +876,7 @@ workers without reusing the connection, so serve decides per reply: live
 frames, the dashboard's live poll, `/view` and live-view input, and control
 polls in a fast phase (live frames from that app within the last 2 s, a
 command handed over within 30 s, or the reply asks for fast polls) keep their
-connection; every other reply says
+connection; every other reply, and every reply to a held poll, says
 `Connection: close` (a live stream too: its worker is free once it ends). It
 is the server's reply that decides, so this holds for any venue version.
 
@@ -881,14 +887,25 @@ threads exit once idle. A dashboard command holds a worker while it waits for
 the venue (up to 20 s), and so does an idle keep-alive connection (up to 1 s).
 An open live stream holds one for as long as it is open; there are at most 32
 (see live view), and the pool's extra 32 keep them from taking the workers
-everything else had. Replies are sent with `TCP_NODELAY`, so a reply in two
-parts (headers, then a thumbnail) does not wait for the client's delayed ACK,
+everything else had. A held control poll holds a worker too: the pool gets one
+more while a connection holds a poll (it closes with the reply, so requests of
+any other kind never use these), up to `--max-held-polls` (default 256, so at
+most 4 × 8 + 32 + 256 = 320 workers; 0 holds none). There is one held poll per app; past the
+limit a poll is answered at once and the venue polls at its interval. A held
+poll looks once a second whether its connection is still there, and `serve`
+releases all of them first when it stops. The open-file limit is raised to fit
+the workers and the queue; where the system does not allow it, fewer polls are
+held before the queue gets shorter. A task limit on Linux (systemd `TasksMax=`,
+a container's pids limit) lowers the number too: at start serve holds only as
+many as the tasks still free leave room for beside the pool and its other
+threads. The startup log says when fewer are held than asked for.
+Replies are sent with `TCP_NODELAY`, so a reply in two parts (headers, then a thumbnail) does not wait for the client's delayed ACK,
 and with `TCP_NOTSENT_LOWAT` 64 KB (Linux, macOS), so a write waits while more
 than that is still unsent instead of the kernel taking megabytes ahead: a slow
 live stream gets fewer frames instead of old ones (data in flight is not
 limited, so downloads keep their speed).
-The listen backlog follows the pool (192 by default), subject to the kernel's
-own limit.
+The listen backlog follows the pool, its held polls and its queue (448 by
+default), subject to the kernel's own limit.
 
 **Versions.** The control poll and the live frames carry the venue's protocol
 range and AnchorBolt version like every request (the frames in their batch
@@ -2618,7 +2635,7 @@ level can't masquerade as a failure at the next.
 | health poll (supervisor → app MCP) | `--watchdog-timeout` / 3 ≈ 3 s | frequent enough that the watchdog window means ~3 chances, cheap enough to not matter |
 | hang watchdog (restart) | 10 s wall-clock | wall-clock since the last healthy reply — HTTP timeouts can't stretch it |
 | boot grace | 120 s | heavy apps (shader warmup, model loads) routinely need more than 15 s for their first healthy reply |
-| command poll (venue → server) | 3 s; 0.5 s for 30 s after a command, while live, while the app's detail view is open | an idle poll keeps a command at most 3 s away; the fast poll makes follow-ups (a tool console session, live input) feel immediate. Its own thread and connection: a slow record push never delays it |
+| command poll (venue → server) | 3 s; 0.5 s for 30 s after a command, while live, while the app's detail view is open | an idle poll keeps a command at most 3 s away (the server can hold one up to 25 s and answer as soon as there is a command); the fast poll makes follow-ups (a tool console session, live input) feel immediate. Its own thread and connection: a slow record push never delays it |
 | command wait (dashboard / fleet MCP) | 20 s; reboot 45 s | one poll, the app's own 10 s tool timeout, and the result's trip back |
 | push HTTP timeout (venue → server) | 10 s | measured on Raspberry-Pi-class boxes over a tunnel: 2 s produced false "unreachable" streaks — a *late* reply is not a *dead* server. The push runs on its own thread, and records wait in the spool, so a slow round-trip delays delivery but loses nothing |
 | `offline` status (red dot AND notify event) | `--offline-after` 60 s | ONE threshold: the wall shows the server's offline verdict — the same flag that fires the notification — so "red" and "you got paged" are a single state. A machine that died can't report it; only sustained silence shows it (the alive time: the newest record time). ~20 heartbeat periods keeps a tunnel flap from paging anyone, while a real crash reaches you sooner via the down/restart notifications. A silence announced by a clean `stop` (planned shutdown) turns the dot red but does not notify — see the Notifications section |

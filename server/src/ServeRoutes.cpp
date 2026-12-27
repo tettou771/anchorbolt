@@ -3,6 +3,7 @@
 // =============================================================================
 
 #include "ServeInternal.h"
+#include "HttpTaskQueue.h"
 #include "ServeListener.h"
 #include "ServeZipWriter.h"
 
@@ -84,6 +85,25 @@ static optional<token::Operator> verifyRequestOperator(const string& dataDir, co
         res.set_content("the operator registry cannot be read", "text/plain");
     }
     return op;
+}
+
+// A held poll retains the body and headers until it replies.
+constexpr size_t kMaxHeldRequestBytes = 64 * 1024;
+static bool smallHeldRequest(const httplib::Request& req) {
+    size_t bytes = req.body.size();
+    if (bytes > kMaxHeldRequestBytes) return false;
+    for (const auto& [name, value] : req.headers) {
+        for (size_t n : {name.size(), value.size()}) {
+            if (n > kMaxHeldRequestBytes - bytes) return false;
+            bytes += n;
+        }
+    }
+    return true;
+}
+// The reply has something for the venue now: commands, or live is wanted.
+bool handsOver(const Json& reply) {
+    return !jsafe::array(reply, "cmds").empty() ||
+           (reply.is_object() && reply.contains("live") && reply["live"].is_object());
 }
 
 constexpr int kLiveWantedSec = 5;
@@ -363,8 +383,8 @@ const string& liveModeNow(AppState& st, chrono::steady_clock::time_point now) {
 // mouse (or none) becomes its focus. A browser idle past the limit (its
 // `idle`) is not watching: it keeps nothing wanted and drops out of the
 // width cap and the focus. Returns whether it counts as watching.
-bool touchLiveView(AppState& st, const LiveView& v, chrono::steady_clock::time_point now) {
-    st.watchedUntil = now + chrono::seconds(kWatchedSec);
+bool touchLiveView(const string& id, AppState& st, const LiveView& v, chrono::steady_clock::time_point now) {
+    bool wake = moveAhead(st.watchedUntil, now, kWatchedSec);
     if (v.idle >= 0) {
         auto& in = st.liveInput;
         for (auto it = in.begin(); it != in.end();) {   // long gone (or long idle) browsers
@@ -375,11 +395,13 @@ bool touchLiveView(AppState& st, const LiveView& v, chrono::steady_clock::time_p
         if (in.count(v.viewer) || in.size() < kMaxLiveViewers) in[v.viewer] = at;
     }
     if (liveViewerIdle(st, v.viewer, now)) {
+        if (wake) g_agents.wake(id);
         st.liveViewers.erase(v.viewer);
         st.liveFocus.erase(v.viewer);
         return false;
     }
-    st.liveWantedUntil = now + chrono::seconds(kLiveWantedSec);
+    wake |= moveAhead(st.liveWantedUntil, now, kLiveWantedSec);
+    if (wake) g_agents.wake(id);
     auto& vs = st.liveViewers;
     for (auto it = vs.begin(); it != vs.end();) {
         if (now >= it->second.until) it = vs.erase(it);
@@ -412,14 +434,15 @@ bool touchLiveView(AppState& st, const LiveView& v, chrono::steady_clock::time_p
 // and its mouse position (from /view) stay fresh; one that lapsed meanwhile
 // comes back with the width the stream opened with. Returns false once the
 // browser is idle past the limit (the stream then ends).
-bool keepLiveStream(AppState& st, const string& viewer, int openW, chrono::steady_clock::time_point now) {
+bool keepLiveStream(const string& id, AppState& st, const string& viewer, int openW, chrono::steady_clock::time_point now) {
     if (liveViewerIdle(st, viewer, now)) {
         st.liveViewers.erase(viewer);
         st.liveFocus.erase(viewer);
         return false;
     }
-    st.liveWantedUntil = now + chrono::seconds(kLiveWantedSec);
-    st.watchedUntil = now + chrono::seconds(kWatchedSec);
+    bool wake = moveAhead(st.liveWantedUntil, now, kLiveWantedSec);
+    wake |= moveAhead(st.watchedUntil, now, kWatchedSec);
+    if (wake) g_agents.wake(id);
     auto until = now + chrono::seconds(kLiveWantedSec);
     if (auto it = st.liveViewers.find(viewer); it != st.liveViewers.end()) it->second.until = until;
     else if (openW > 0 && st.liveViewers.size() < kMaxLiveViewers) st.liveViewers[viewer] = AppState::LiveViewer{openW, until};
@@ -428,60 +451,6 @@ bool keepLiveStream(AppState& st, const string& viewer, int openW, chrono::stead
         f->second.seen = now;
     return true;
 }
-
-// httplib closes a connection without an HTTP reply when enqueue returns
-// false. Count overload refusals separately from normal shutdown.
-class HttpTaskQueue : public httplib::TaskQueue {
-public:
-    HttpTaskQueue(size_t n, size_t queued)
-        : maxWorkers_(is_constructible_v<httplib::ThreadPool, size_t, size_t, size_t, time_t>
-                          ? n * kThreadGrowth + kMaxLiveStreams : n + kMaxLiveStreams),
-          maxQueued_(queued ? queued : kQueuedPerWorker * maxWorkers_), pool_(makePool(n, maxWorkers_, maxQueued_)) {}
-
-    bool enqueue(function<void()> job) override {
-        if (pool_->enqueue(std::move(job))) return true;
-        lock_guard<mutex> lock(mutex_);
-        if (!stopping_) {
-            ++refused_;
-            warn();
-        }
-        return false;
-    }
-    void shutdown() override {
-        { lock_guard<mutex> lock(mutex_); stopping_ = true; }
-        pool_->shutdown();
-    }
-    void on_idle() override {
-        pool_->on_idle();
-        lock_guard<mutex> lock(mutex_);
-        if (!stopping_) warn();
-    }
-
-private:
-    template<class Pool = httplib::ThreadPool>
-    static unique_ptr<httplib::TaskQueue> makePool(size_t n, size_t workers, size_t queued) {
-        // Older httplib takes (fixed workers, queued), without pool growth.
-        if constexpr (is_constructible_v<Pool, size_t, size_t, size_t, time_t>)
-            return make_unique<Pool>(n, workers, queued);
-        else
-            return make_unique<Pool>(workers, queued);
-    }
-    void warn() {
-        auto now = chrono::steady_clock::now();
-        if (!refused_ || now - lastWarning_ < chrono::minutes(1)) return;
-        logWarning("anchorbolt") << "HTTP worker queue full: closed " << refused_
-            << " connection(s) without an answer in the last minute (" << maxWorkers_
-            << " workers, " << maxQueued_ << " queued; see --threads)";
-        refused_ = 0;
-        lastWarning_ = now;
-    }
-    size_t maxWorkers_, maxQueued_;
-    unique_ptr<httplib::TaskQueue> pool_;
-    mutex mutex_;
-    bool stopping_ = false;
-    size_t refused_ = 0;
-    chrono::steady_clock::time_point lastWarning_ = chrono::steady_clock::now() - chrono::minutes(1);
-};
 
 httplib::SocketOptions serveSocketOptions() {
     // Live streams: a slow browser should get fewer frames, not older ones.
@@ -626,12 +595,12 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // delayed ACK, ~40 ms on Linux.
     svr.set_tcp_nodelay(true);
     svr.set_socket_options(serveSocketOptions());
-    svr.new_task_queue = [n = (size_t)opt.threads, queued = opt.httpQueueSize]() -> httplib::TaskQueue* {
-        return new HttpTaskQueue(n, queued);
+    svr.new_task_queue = [n = opt.threads, queued = opt.httpQueueSize, held = opt.maxHeldPolls]() -> httplib::TaskQueue* {
+        return new HttpTaskQueue(n, queued, held);
     };
     // Which connections stay open: live frames, the dashboard's live poll and
-    // its live-view input, and control polls in a fast phase (that handler
-    // decides). Every other reply says Connection: close. httplib already
+    // its live-view input, and control polls in a fast phase that were not held
+    // (that handler decides). Every other reply says Connection: close. httplib already
     // closes after an error reply. Also the headers every reply carries, and
     // Cache-Control: no-store on /api/ and /mcp.
     svr.set_post_routing_handler([](const httplib::Request& req, httplib::Response& res) {
@@ -1606,6 +1575,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             else operatorStored(res, how);
             if (!token::lastRegistrySyncFailed()) return;
         }
+        g_agents.wake(id);
         // Revoke = decommission: drop it from the wall now (it can't report
         // again) unless it was deliberately hidden. Persist the removal.
         {
@@ -1758,7 +1728,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             if (res.status >= 400) return;
             body["by"] = (op ? op->name : string("open")) + " (dashboard)";
         }
-        markWatched(id);
+        markWatched(id, false);   // the command releases a held poll itself
         Json reply = dashboardCommandReply(g_agents.command(id, body));
         res.set_content(dumpSafeS(reply), "application/json");
     });
@@ -1881,6 +1851,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         string app = redeemed->second;
         string tok = token::mintAgent(dataDir.string(), app, credential);
         if (tok.empty()) { venueError(res, 500, proto::kErrServerError, "could not mint token"); return; }
+        g_agents.wake(app);
         logNotice("anchorbolt") << "paired app '" << app << "' via code";
         res.set_content(dumpSafeS(venueFields(res, {{"ok", true}, {"app", app}, {"token", tok}})),
                         "application/json");
@@ -2403,13 +2374,16 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             bool offline = reported && st.watchOffline;
             Json images = Json::object();
             for (auto& [name, slot] : st.images) images[name] = slot.seq;
+            auto contact = g_agents.contact(id);
             list.push_back({{"id", id},
                             {"group", group},
                             {"reported", reported},
                             {"ageSec", age},
                             {"thumbSeq", st.thumbSeq},
                             {"images", images},
-                            {"live", g_agents.live(id)},
+                            {"live", contact != AgentChannel::Contact::Gone},
+                            {"control", contact == AgentChannel::Contact::Held ? "held" :
+                                        contact == AgentChannel::Contact::Polling ? "polling" : "gone"},
                             {"agent", g_agents.agentVersion(id)},
                             // the watcher's state: not offline in the restart grace
                             {"offline", offline},
@@ -2592,7 +2566,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                 auto& st = it->second;
                 mode = liveModeNow(st, now);   // before this poll makes live wanted again
                 modeBy = st.liveModeBy;
-                idle = !touchLiveView(st, v, now);
+                idle = !touchLiveView(id, st, v, now);
                 if (!idle && st.liveFrame && now - st.liveAt <= chrono::seconds(5)) {
                     frame = st.liveFrame;   // a reference; the send copies outside the lock
                     seq = st.liveSeq;
@@ -2688,7 +2662,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                 return;
             }
             liveModeNow(it->second, chrono::steady_clock::now());   // a lapsed pick goes first
-            if (!touchLiveView(it->second, v, chrono::steady_clock::now())) {
+            if (!touchLiveView(id, it->second, v, chrono::steady_clock::now())) {
                 --g_liveStreams;
                 res.status = 409;
                 res.set_content("this browser has had no input for the idle limit (--live-idle-minutes)",
@@ -2744,7 +2718,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                             return true;
                         }
                         auto& st = it->second;
-                        if (!keepLiveStream(st, viewer, openW, now)) {   // its browser went idle
+                        if (!keepLiveStream(id, st, viewer, openW, now)) {   // its browser went idle
                             sink.done();
                             return true;
                         }
@@ -2846,7 +2820,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             auto& st = it->second;
             auto now = chrono::steady_clock::now();
             liveModeNow(st, now);   // a lapsed pick goes before this /view makes live wanted again
-            bool watching = touchLiveView(st, v, now);
+            bool watching = touchLiveView(id, st, v, now);
             if (!mode.empty()) {
                 st.liveMode = mode;
                 st.liveModeBy = by;
@@ -2934,33 +2908,71 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                                            liveFramesRecent](const httplib::Request& req, httplib::Response& res) {
         string id = req.matches[1];
         if (venueRefused(req, res, id, "application/json")) return;
-        Json body;
-        if (jsonRefused(req, res, body, jsafe::kMaxAppNesting)) return;
-        if (protoRefused(req, res, id, body)) return;
-        string run = jsafe::str(body, "run");
-        if (run.empty() || run.size() > 64) {
-            venueError(res, 400, proto::kErrBadRequest, "control requests need a run id (1-64 chars)");
-            return;
+        AgentChannel::Ticket ticket;
+        int asked = 0;
+        bool requestedWait = false, closing = false, fast = false;
+        int64_t uptime = -1;
+        Json reply;
+        {
+            Json body;
+            if (jsonRefused(req, res, body, jsafe::kMaxAppNesting)) return;
+            if (protoRefused(req, res, id, body)) return;
+            string run = jsafe::str(body, "run");
+            if (run.empty() || run.size() > 64) {
+                venueError(res, 400, proto::kErrBadRequest, "control requests need a run id (1-64 chars)");
+                return;
+            }
+            uint64_t wait = jsafe::u64(body, "waitSec");
+            requestedWait = wait > 0;
+            asked = (int)clamp<uint64_t>(wait, 0, g_maxWaitSec);
+            vector<string> acks;
+            for (auto& v : jsafe::array(body, "ack")) {
+                if (v.is_string() && acks.size() < 256) acks.push_back(v.get<string>());
+            }
+            Json results = Json::array();
+            for (auto& v : jsafe::array(body, "results")) {
+                if (v.is_object() && results.size() < 64) results.push_back(v);
+            }
+            uptime = jsafe::i64(body, "uptime", -1);
+            closing = jsafe::boolean(body, "closing");
+            // The reported AnchorBolt version is kept for the dashboard.
+            Json cmds = g_agents.poll(id, run, uptime, proto::versionField(body), acks, results,
+                                      closing, &ticket);
+            reply = venueReply(res, id, std::move(cmds));
+            // Keep the connection only while the venue polls fast (Control.h:
+            // after a command, while live, when the reply asks); an idle 3 s poll
+            // would hold a worker for the whole keep-alive timeout for nothing.
+            fast = handsOver(reply) ||
+                   jsafe::i64(reply, "pollMs", control::kIdlePollMs) < control::kIdlePollMs ||
+                   liveFramesRecent(id) || !acks.empty() || !results.empty() || g_agents.pollsFast(id);
+        }   // what the request parsed to is freed before the wait
+        // Nothing to hand over: hold the reply, then answer with what is there.
+        AgentChannel::HoldResult held;
+        if (asked > 0 && !handsOver(reply) && !closing && smallHeldRequest(req)) {
+            held = g_agents.hold(id, ticket, asked, [&req] { return req.is_connection_closed(); },
+                                 [id] { return HttpTaskQueue::takeCredit([id] { g_agents.connectionEnded(id); }); });
+            // The token may have been revoked or replaced during the wait.
+            if (venueRefused(req, res, id, "application/json")) return;
+            Json cmds = Json::array();
+            if (held.end == AgentChannel::End::Woken || held.end == AgentChannel::End::Expired) {
+                auto taken = g_agents.take(id, ticket, uptime, &held.superseded);
+                if (!taken) held.end = AgentChannel::End::Superseded;   // by a request that came just now
+                else if (!taken->empty()) {
+                    // Once more for what was queued since the check above.
+                    if (venueRefused(req, res, id, "application/json")) {
+                        g_agents.giveBack(id, ticket);
+                        return;
+                    }
+                    cmds = std::move(*taken);
+                }
+            }
+            if (held.end != AgentChannel::End::NotHeld) {
+                reply = venueReply(res, id, std::move(cmds));
+                fast = false;   // the worker was added for this poll only (HttpTaskQueue)
+            }
         }
-        vector<string> acks;
-        for (auto& v : jsafe::array(body, "ack")) {
-            if (v.is_string() && acks.size() < 256) acks.push_back(v.get<string>());
-        }
-        Json results = Json::array();
-        for (auto& v : jsafe::array(body, "results")) {
-            if (v.is_object() && results.size() < 64) results.push_back(v);
-        }
-        int64_t uptime = body.contains("uptime") ? jsafe::i64(body, "uptime", -1) : -1;
-        // The reported AnchorBolt version is kept for the dashboard.
-        Json cmds = g_agents.poll(id, run, uptime, proto::versionField(body), acks, results,
-                                  jsafe::boolean(body, "closing"));
-        Json reply = venueReply(res, id, std::move(cmds));
-        // Keep the connection only while the venue polls fast (Control.h:
-        // after a command, while live, when the reply asks); an idle 3 s poll
-        // would hold a worker for the whole keep-alive timeout for nothing.
-        bool fast = !jsafe::object(reply, "live").empty() || !jsafe::array(reply, "cmds").empty() ||
-                    jsafe::i64(reply, "pollMs", control::kIdlePollMs) < control::kIdlePollMs ||
-                    liveFramesRecent(id) || !acks.empty() || !results.empty() || g_agents.pollsFast(id);
+        if (requestedWait) reply["waitSec"] = held.waitSec;
+        if (!held.superseded.empty()) reply["superseded"] = held.superseded;
         if (!fast) res.set_header("Connection", "close");
         res.set_content(dumpSafeS(reply), "application/json");
     });
@@ -3107,7 +3119,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             }
             calls.emplace_back(tool, jsafe::object(c, "args"));
         }
-        markWatched(id);
+        markWatched(id, false);   // the input releases a held poll itself
         Json r = g_agents.input(id, calls);
         res.status = jsafe::boolean(r, "ok") ? 202 : 409;
         res.set_content(r.dump(), "application/json");

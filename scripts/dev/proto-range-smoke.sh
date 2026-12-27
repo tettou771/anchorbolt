@@ -14,7 +14,8 @@
 #   f. a development-protocol server stub, then this serve: venue wording,
 #      spooling and recovery without restarting the venue.
 #   g. optional real older binaries in both directions; classify by POST
-#      /api/v/whoami (404 without /api/v, 400 with development protocol 0).
+#      /api/v/whoami (404 without /api/v, 400 with development protocol 0
+#      or an older string range).
 #   h. recording range stub: first request uses protoMin, later requests
 #      follow chosen numbers on success and 503, then reset after a refusal
 #      and wait at least 55 s before retrying control. A slow tool's
@@ -173,7 +174,11 @@ PY
 }
 start_serve() {  # binary, range (empty for old binary), extra arguments
     local b=$1 range=$2; shift 2
-    ANCHORBOLT_TEST_PROTO_RANGE=$range "$b" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@" >> "$CASE/serve.log" 2>&1 &
+    (
+        if [ -n "$range" ]; then export ANCHORBOLT_TEST_PROTO_RANGE=$range
+        else unset ANCHORBOLT_TEST_PROTO_RANGE; fi
+        exec "$b" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 "$@"
+    ) >> "$CASE/serve.log" 2>&1 &
     SERVE_PID=$!; ab_track_pid "$SERVE_PID"
     require "$APP: serve ready (see $CASE/serve.log)" ab_wait_until 30 server_ready
 }
@@ -185,8 +190,12 @@ stop_serve() {
 }
 start_venue() {  # binary, range (empty for old binary)
     rm -f "$APP_PIDFILE"
-    ANCHORBOLT_TEST_PROTO_RANGE=$2 "$1" start -p "$CASE/app/smokeapp" --server "$URL" --token "$TOKEN" \
-        --watchdog-timeout 3 --port "$MCP_PORT" --thumb-interval 0 --log-dir "$VLOG" >> "$CASE/venue.log" 2>&1 &
+    (
+        if [ -n "$2" ]; then export ANCHORBOLT_TEST_PROTO_RANGE=$2
+        else unset ANCHORBOLT_TEST_PROTO_RANGE; fi
+        exec "$1" start -p "$CASE/app/smokeapp" --server "$URL" --token "$TOKEN" \
+            --watchdog-timeout 3 --port "$MCP_PORT" --thumb-interval 0 --log-dir "$VLOG"
+    ) >> "$CASE/venue.log" 2>&1 &
     START_PID=$!; ab_track_pid "$START_PID"
     require "$APP: supervised app started (see $CASE/venue.log)" ab_wait_until 30 supervised
 }
@@ -368,7 +377,7 @@ done
 
 not_listening() { ! curl -s --max-time 2 -o /dev/null "$URL/"; }
 INDEX=0
-for value in '0.15' '0.16-0.15' abc ''; do
+for value in "$AB_PROTO" "$NEXT-$AB_PROTO" abc ''; do
     INDEX=$((INDEX + 1))
     for command in serve start; do
         OUT=$CASE/bad-range-$INDEX-$command.log
@@ -438,9 +447,11 @@ for OLD in ${OLDS[@]+"${OLDS[@]}"}; do
     OLDSERVE=$(dirname "$OLD")/anchorbolt-server
     [ -x "$OLDSERVE" ] || OLDSERVE=$OLD
     OLDVER=$("$OLD" --version | awk '{print $2}')
+    OLDSVER=$("$OLDSERVE" --version | awk '{print $2}')
     new_case "g-$INDEX-old-venue"
     start_serve "$OLDSERVE" ''
     OLD_KIND=$(ab_old_proto_kind "$URL" "$TOKEN" "$CASE/old-probe.json") || { result FAIL 'g. cannot classify older serve'; summary; exit 1; }
+    OLD_PROTO=$(jq -r '.proto // empty' "$CASE/old-probe.json" 2>/dev/null) || OLD_PROTO=
     # Prime the old binary's own saved identity against its own serve. This
     # also supports versions whose identity path predates the current one.
     start_venue "$OLD" ''
@@ -458,6 +469,10 @@ for OLD in ${OLDS[@]+"${OLDS[@]}"}; do
     require "g. $OLDVER old venue refuses and spools ($OLD_KIND)" ab_wait_until 30 old_refused
     if [ "$OLD_KIND" = no-api ]; then
         check 'g. old venue gets 404' grep -q '404' "$CASE/venue.log"
+    elif [ "$OLD_KIND" = range ]; then
+        OLDTEXT="AnchorBolt version mismatch: this venue (\`anchorbolt start\`, AnchorBolt $OLDVER) speaks protocol $OLD_PROTO, this fleet server (\`anchorbolt-server serve\`, AnchorBolt $SVER) speaks protocol $RANGE. Upgrade AnchorBolt on the venue."
+        check 'g. old range venue prints the complete upgrade message' grep -qF "$OLDTEXT" "$CASE/venue.log"
+        check 'g. this serve logs the same old-range refusal' grep -qF "$OLDTEXT" "$CASE/serve.log"
     else
         OLDTEXT="AnchorBolt version mismatch: this venue (\`anchorbolt start\`, AnchorBolt $OLDVER) speaks the development protocol 0, this fleet server (\`anchorbolt-server serve\`, AnchorBolt $SVER) speaks protocol $RANGE. Upgrade AnchorBolt on the venue."
         check 'g. old venue prints this server message naming both sides' grep -qF "$OLDTEXT" "$CASE/venue.log"
@@ -478,6 +493,10 @@ for OLD in ${OLDS[@]+"${OLDS[@]}"}; do
     require "g. this venue vs $OLDVER refuses and spools" ab_wait_until 30 refused
     if [ "$OLD_KIND" = no-api ]; then
         check 'g. this venue identifies missing /api/v' grep -qF "$NOAPI" "$CASE/venue.log"
+    elif [ "$OLD_KIND" = range ]; then
+        OLDTEXT="AnchorBolt version mismatch: this venue (\`anchorbolt start\`, AnchorBolt $VER) speaks protocol $RANGE, this fleet server (\`anchorbolt-server serve\`, AnchorBolt $OLDSVER) speaks protocol $OLD_PROTO. Upgrade AnchorBolt on the fleet server."
+        check 'g. this venue prints the older server upgrade message' grep -qF "$OLDTEXT" "$CASE/venue.log"
+        check 'g. old serve logs the same range refusal' grep -qF "$OLDTEXT" "$CASE/serve.log"
     else
         OLDTEXT="AnchorBolt version mismatch: this fleet server (\`anchorbolt-server serve\`, AnchorBolt $OLDVER) speaks the development protocol 0, this venue (\`anchorbolt start\`, AnchorBolt $VER) speaks protocol $RANGE. Upgrade AnchorBolt on the fleet server."
         check 'g. this venue supplies its own old-server message' grep -qF "$OLDTEXT" "$CASE/venue.log"
