@@ -237,8 +237,8 @@ struct AppRun {
 
         // App MCP token for this launch: --mcp-token makes a new one unless
         // start was given one; without the flag only a given one is used.
-        // launchToken ("" = leave the environment alone) goes to the child.
-        string launchToken;
+        // The effective token ("" = none) goes explicitly to the child.
+        string launchToken = in.inheritedMcpToken;
         try {
             if (opt.mcpToken && in.inheritedMcpToken.empty()) launchToken = secret::mint();
         } catch (const osrandom::Unavailable& e) {
@@ -246,7 +246,7 @@ struct AppRun {
                  << e.what() << "; app not launched" << endl;
             return LaunchResult::Failed;
         }
-        setAppMcpToken(launchToken.empty() ? in.inheritedMcpToken : launchToken);
+        setAppMcpToken(launchToken);
         if (opt.mcpToken && !opt.noDisk) {
             if (fileutil::writeOwnerOnly(in.mcpTokenFile, appMcpToken() + "\n")) {
                 in.mcpTokenWritten = true;

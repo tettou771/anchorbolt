@@ -129,8 +129,8 @@ struct StartOptions {
     bool   denyRestart = false;  // refuse fleet restarts of the app
     bool   monitorOnly = false;  // refuse all four command groups
     bool   mcpToken = false;     // --mcp-token: a random TRUSSC_MCP_TOKEN per app
-                                 // launch; every request to the app's MCP
-                                 // server carries it as a Bearer token
+                                 // launch unless start was given one. Restored
+                                 // only for the app; requests use the same Bearer.
     bool   noScreenshots = false; // --no-screenshots: this venue sends no images
                                   // at all — no thumbnails / status images, live
                                   // view and relayed image tool calls refused.
@@ -217,6 +217,7 @@ extern atomic<bool> g_sessionEndCancelled;
 extern atomic<int64_t> g_stopAskedNs;
 extern StopGate& g_stopGate;
 extern atomic<bool> g_rdWanted;
+// Effective app token saved outside the process environment; only the app gets it.
 extern mutex g_appMcpTokenMutex;
 extern string g_appMcpToken;
 extern atomic<bool> g_appMcp401Logged;

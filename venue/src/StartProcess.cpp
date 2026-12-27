@@ -1,6 +1,9 @@
 // anchorbolt start: the child process layer (spawn, exit, stop) and, on
 // Windows, the console handler and the session window.
 #include "StartProcess.h"
+#include "StartEnvironment.h"
+
+#include <cwchar>
 
 using namespace std;
 using namespace tc;
@@ -17,7 +20,20 @@ void waitOutputReaders(int ms) {
 
 #ifdef _WIN32
 
-// CreateProcess with the ops env injected (children inherit our environment).
+namespace {
+// Match _putenv_s / CreateProcessA: these strings use the ANSI code page.
+optional<wstring> environmentText(const string& text) {
+    if (text.empty()) return wstring{};
+    int count = MultiByteToWideChar(CP_ACP, 0, text.data(), (int)text.size(), nullptr, 0);
+    if (!count) return nullopt;
+    wstring wide(count, L'\0');
+    if (!MultiByteToWideChar(CP_ACP, 0, text.data(), (int)text.size(), wide.data(), count))
+        return nullopt;
+    return wide;
+}
+}
+
+// CreateProcess with a private ops environment; start's environment stays clean.
 // The child goes into a job object with KILL_ON_JOB_CLOSE, so the whole app
 // process tree dies with the supervisor — no orphaned fullscreen window left
 // on the venue machine if anchorbolt itself is killed.
@@ -26,12 +42,21 @@ void waitOutputReaders(int ms) {
 Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* capture,
               const string& mcpToken) {
     Proc p;
-    _putenv_s("TRUSSC_MCP", "1");
-    _putenv_s("TRUSSC_MCP_PORT", to_string(opt.port).c_str());
-    _putenv_s("TRUSSC_LOG_FILE", logFile.c_str());   // "" removes it: no log file
-    // --mcp-token: this launch's token. Otherwise the variable is left as is
-    // (an inherited one reaches the app unchanged).
-    if (!mcpToken.empty()) _putenv_s("TRUSSC_MCP_TOKEN", mcpToken.c_str());
+    auto wideLog = environmentText(logFile);
+    auto wideToken = environmentText(mcpToken);
+    if (!wideLog || !wideToken) return p;
+    wchar_t* current = GetEnvironmentStringsW();
+    if (!current) return p;
+    vector<wstring> inherited;
+    for (const wchar_t* entry = current; *entry; entry += wcslen(entry) + 1)
+        inherited.emplace_back(entry);
+    FreeEnvironmentStringsW(current);
+    auto environment = windowsEnvironmentBlock(inherited, {
+        {L"TRUSSC_MCP", L"1"},
+        {L"TRUSSC_MCP_PORT", to_wstring(opt.port)},
+        {L"TRUSSC_LOG_FILE", logFile.empty() ? nullopt : wideLog},
+        {L"TRUSSC_MCP_TOKEN", mcpToken.empty() ? nullopt : wideToken}
+    });
     string cmdLine = "\"" + opt.runPath + "\"";
     for (const auto& a : opt.appArgs) cmdLine += " \"" + a + "\"";
     vector<char> cl(cmdLine.begin(), cmdLine.end());
@@ -52,7 +77,7 @@ Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* captur
     si.StartupInfo.cb = sizeof(STARTUPINFOA);
     vector<char> attrBuf;
     LPPROC_THREAD_ATTRIBUTE_LIST attrs = nullptr;
-    DWORD flags = CREATE_SUSPENDED;   // join the job BEFORE it runs
+    DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT; // join job BEFORE it runs
     if (wr) {
         si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
         si.StartupInfo.hStdInput = nullptr;
@@ -81,7 +106,7 @@ Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* captur
     }
     PROCESS_INFORMATION pi{};
     BOOL ok = CreateProcessA(opt.runPath.c_str(), cl.data(), nullptr, nullptr,
-                             (wr && attrs) ? TRUE : FALSE, flags, nullptr,
+                             (wr && attrs) ? TRUE : FALSE, flags, environment.data(),
                              opt.cwd.empty() ? nullptr : opt.cwd.c_str(),
                              &si.StartupInfo, &pi);
     if (attrs) DeleteProcThreadAttributeList(attrs);
@@ -297,7 +322,8 @@ Proc spawnApp(const StartOptions& opt, const string& logFile, VenueStore* captur
         setenv("TRUSSC_MCP", "1", 1);
         setenv("TRUSSC_MCP_PORT", to_string(opt.port).c_str(), 1);
         setenv("TRUSSC_LOG_FILE", logFile.c_str(), 1);   // "" = no log file
-        // --mcp-token: this launch's token (else an inherited one passes through)
+        // Start consumed both tokens before workers existed. Restore the effective
+        // MCP token only in this child (generated, supplied to start, or none).
         if (!mcpToken.empty()) setenv("TRUSSC_MCP_TOKEN", mcpToken.c_str(), 1);
         vector<char*> argv;
         argv.push_back(const_cast<char*>(opt.runPath.c_str()));

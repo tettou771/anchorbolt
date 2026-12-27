@@ -42,6 +42,8 @@
 #   6. Refusal records, lost settings, other live apps, edited entries,
 #      updates that change config, and accepted reboots that do not stop start.
 #      An update and a rollback while the app is a running executable.
+#      Update/reboot children receive neither token; only the app gets its MCP
+#      token, including with --no-disk, and start's requests authenticate with it.
 #   7. A reboot command that hangs is ended; one that is not permitted says so.
 #
 # The machine is never rebooted: the venue's reboot command is replaced
@@ -180,11 +182,16 @@ start_venue() {  # $1 = reboot hook, rest = extra args; the app is $VENUE_APP
     rm -f "$T/app.pid"
     # Existing sections keep images off; section 5 opts in explicitly.
     [ "${VENUE_SCREENSHOTS:-0}" = 1 ] || set -- --no-screenshots "$@"
+    [ "${VENUE_TOKEN_ENV:-0}" = 1 ] || set -- --token "$TOKEN" "$@"
+    if [ "${VENUE_NO_DISK:-0}" = 1 ]; then
+        set -- --no-disk "$@"
+    else
+        set -- --log-dir "$VLOG" "$@"
+    fi
     (
         if [ -n "${VENUE_START_DIR:-}" ]; then cd "$VENUE_START_DIR" || exit 1; fi
         ANCHORBOLT_REBOOT_CMD=$hook exec "$BIN" start -p "${VENUE_APP:-$T/app/smokeapp}" \
-            --watchdog-timeout 3 --port "$MCP_PORT" --log-dir "$VLOG" \
-            --server "$URL" --token "$TOKEN" "$@"
+            --watchdog-timeout 3 --port "$MCP_PORT" --server "$URL" "$@"
     ) >> "$T/start.log" 2>&1 &
     START_PID=$!; ab_track_pid "$START_PID"
     echo "$START_PID" > "$T/start.pid"
@@ -487,6 +494,10 @@ log "4. approval content stays off the disk"
 cat > "$T/app/mcpapp" <<'EOF'
 #!/usr/bin/env -S python3 -I
 import http.server, json, os, time
+if os.environ.get("APP_ENV_REPORT"):
+    with open(os.environ["APP_ENV_REPORT"], "w") as f:
+        json.dump({"anchorbolt_absent": "yes" if "ANCHORBOLT_TOKEN" not in os.environ else "no",
+                   "mcp_matches": "yes" if os.environ.get("TRUSSC_MCP_TOKEN") == "smoke-environment-dummy-B" else "no"}, f)
 # The live rollback fixture supervises a native Bash parent of this fake app.
 APP_PID = int(os.environ.get("AB_WRAPPER_PID", os.getpid()))
 open(os.environ["APP_PIDFILE"], "w").write(str(APP_PID))
@@ -511,6 +522,15 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if os.environ.get("APP_AUTH_REPORT"):
+            accepted = self.headers.get("Authorization") == "Bearer " + os.environ.get("TRUSSC_MCP_TOKEN", "")
+            with open(os.environ["APP_AUTH_REPORT"], "a") as f:
+                f.write("yes\n" if accepted else "no\n")
+            if not accepted:
+                self.send_response(401)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
         p = req.get("params", {})
         name, args = p.get("name"), p.get("arguments", {})
         if req.get("method") == "tools/call":
@@ -1513,6 +1533,106 @@ PYCLEAN
     stop_venue
     check "6h. no fake app child left behind" ab_wait_until 10 rollback_children_gone
 fi
+
+log "6i. tokens reach only the app, including during failed updates"
+ENV_PROJECT=$T/environment-project
+mkdir -p "$ENV_PROJECT/bin"
+cp "$T/app/mcpapp" "$ENV_PROJECT/bin/mcpapp"
+cat > "$ENV_PROJECT/check-environment" <<'ENVSTEP'
+#!/bin/sh
+if [ "${ANCHORBOLT_TOKEN+x}" = x ]; then printf 'ANCHORBOLT_TOKEN=%s\n' "$ANCHORBOLT_TOKEN"; fi
+if [ "${TRUSSC_MCP_TOKEN+x}" = x ]; then printf 'TRUSSC_MCP_TOKEN=%s\n' "$TRUSSC_MCP_TOKEN"; fi
+printf 'environment-step-%s\n' "$1"
+exit 1
+ENVSTEP
+chmod +x "$ENV_PROJECT/check-environment"
+cat > "$T/reboot-environment-hook" <<EOF
+#!/bin/sh
+env > "$T/reboot-environment"
+exec "$T/reboot-ok"
+EOF
+chmod +x "$T/reboot-environment-hook"
+VENUE_APP=$ENV_PROJECT/bin/mcpapp
+VENUE_START_DIR=$ENV_PROJECT
+export APP_ENV_REPORT=$T/app-environment.json APP_AUTH_REPORT=$T/app-authentication
+
+# Read every server data file (including binary files), never print its contents.
+environment_stored_marker() {
+    python3 -I - "$DATA" "$ENV_MARKER" <<'PYMARKER'
+import pathlib, sys
+needle = ("[update] " + sys.argv[2]).encode()
+sys.exit(0 if any(needle in p.read_bytes() for p in pathlib.Path(sys.argv[1]).rglob("*") if p.is_file()) else 1)
+PYMARKER
+}
+environment_logs_clean() {
+    python3 -I - "$VLOG" "$T/start.log" "$DATA" <<'PYCLEAN'
+import pathlib, sys
+needles = (b"smoke-environment-dummy-A", b"smoke-environment-dummy-B")
+for root in map(pathlib.Path, sys.argv[1:]):
+    files = [root] if root.is_file() else (p for p in root.rglob("*") if p.is_file())
+    for p in files:
+        data = p.read_bytes()
+        if any(needle in data for needle in needles):
+            sys.exit("unexpected dummy token in " + str(p))
+PYCLEAN
+}
+environment_app_ok() {
+    jq -e '.anchorbolt_absent == "yes" and .mcp_matches == "yes"' "$APP_ENV_REPORT" >/dev/null
+}
+environment_auth_ok() {
+    [ -s "$APP_AUTH_REPORT" ] && ! grep -qv '^yes$' "$APP_AUTH_REPORT"
+}
+environment_reboot_clean() {
+    [ -s "$T/reboot-environment" ] &&
+        ! grep -qE '^(ANCHORBOLT_TOKEN|TRUSSC_MCP_TOKEN)=' "$T/reboot-environment"
+}
+environment_update_finished() {
+    # Wait for the failed step to finish before asking for a reboot.
+    curl -sf --max-time 2 "$URL/api/log/smoke?after=$ENV_LOG_AFTER" |
+        jq -e '[.lines[] | select(.text | contains("update FAILED (exit 1)"))] | length > 0' >/dev/null
+}
+for env_mode in disk no-disk; do
+    ENV_MARKER=environment-step-$env_mode
+    jq -n --arg step "./check-environment $env_mode" '{update:[$step]}' > "$ENV_PROJECT/anchorbolt.json"
+    rm -f "$APP_ENV_REPORT" "$APP_AUTH_REPORT" "$T/reboot-environment"
+    ENV_LOG_AFTER=$(curl -sf --max-time 2 "$URL/api/log/smoke" | jq -er '.next')
+    ENV_NO_DISK=0
+    [ "$env_mode" != no-disk ] || ENV_NO_DISK=1
+    ANCHORBOLT_TOKEN=smoke-environment-dummy-A TRUSSC_MCP_TOKEN=smoke-environment-dummy-B \
+        VENUE_NO_DISK=$ENV_NO_DISK start_venue "$T/reboot-environment-hook"
+    check "6i. $env_mode: --token wins and venue connects" app_state >/dev/null
+    check "6i. $env_mode: only the app's MCP token is present" environment_app_ok
+    check "6i. $env_mode: start authenticates to the app" environment_auth_ok
+    r=$(cmd '{"action":"update"}')
+    check "6i. $env_mode: update accepted" jq -e '.ok == true' <<<"$r"
+    check "6i. $env_mode: failed step finishes" ab_wait_until 30 environment_update_finished
+    if [ "$env_mode" = disk ]; then
+        check "6i. disk: marker in venue log" sh -c 'cat "$1"/anchorbolt-*.log | grep -Fq "[update] $2"' sh "$VLOG" "$ENV_MARKER"
+    else
+        check "6i. no-disk: marker in venue stdout" grep -Fq "[update] $ENV_MARKER" "$T/start.log"
+    fi
+    check "6i. $env_mode: marker stored by server" ab_wait_until 30 environment_stored_marker
+    r=$(cmd '{"action":"reboot"}')
+    check "6i. $env_mode: reboot accepted" jq -e '.ok == true' <<<"$r"
+    check "6i. $env_mode: reboot environment has neither token name" environment_reboot_clean
+    stop_venue
+    check "6i. $env_mode: every app request carried its token" environment_auth_ok
+    check "6i. $env_mode: neither dummy in venue/start logs or server data" environment_logs_clean
+done
+
+# A fresh executable path has no saved identity to mask a lost environment token.
+mkdir -p "$ENV_PROJECT/env-only"
+cp "$T/app/mcpapp" "$ENV_PROJECT/env-only/mcpapp"
+VENUE_APP=$ENV_PROJECT/env-only/mcpapp
+rm -f "$APP_ENV_REPORT" "$APP_AUTH_REPORT"
+ANCHORBOLT_TOKEN=$TOKEN TRUSSC_MCP_TOKEN=smoke-environment-dummy-B \
+    VENUE_TOKEN_ENV=1 start_venue "$T/reboot-ok"
+check "6i. real ANCHORBOLT_TOKEN connects without --token or a saved identity" app_state >/dev/null
+check "6i. environment-only auth still hides the fleet token from the app" environment_app_ok
+stop_venue
+check "6i. environment-only start authenticates to the app" environment_auth_ok
+check "6i. environment-only start keeps dummy tokens off logs and server data" environment_logs_clean
+unset APP_ENV_REPORT APP_AUTH_REPORT
 
 log "7. a reboot command that hangs or is not permitted"
 VENUE_APP=$T/app/mcpapp

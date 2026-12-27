@@ -39,7 +39,7 @@ venue 側のバイナリには `deploy`、`autostart`、`kiosk`、`where` もあ
 
 ワイヤーの両端は1つのコードベースに含まれています。**`start` と `serve` は、両方が話せる protocol の番号があればつながります。AnchorBolt のバージョンは違ってもかまいません**：venue のどのリクエストも（全部 `/api/v/` の下）、どの応答も、自分の側の範囲（`protoMin`、`protoMax`）を持ち、自分の話せない番号のリクエストには `serve` が error `version_mismatch` を返します。その message には両方の範囲と、どちらを upgrade するかが書いてあります（`start` はそれをログに1回出し、アプリの監視を続け、記録とログは手元に残します）。番号が変わるのはワイヤーが変わった時だけです（[protocol の番号](PROTOCOL.ja.md#protocol-の番号)）。`serve --proto-min <0.n>` は、それより古い番号のリクエストを断ります。ワイヤーの endpoint、項目、返事、error の全部は [venue ⇄ server の protocol](PROTOCOL.ja.md) にあります。このページは両側がそれをどう使うかを書きます。
 
-すべての設定の優先順位：**フラグ ＞ `ANCHORBOLT_TOKEN` 環境変数 ＞ 設定ファイル ＞ デフォルト。** 設定はコメントを許容する JSON（UTF-8 の BOM も可）で、`anchorbolt start` は `anchorbolt.json` の隣にあればそれを自動で読み込みます。
+すべての設定の優先順位：**フラグ ＞ `ANCHORBOLT_TOKEN` 環境変数 ＞ 設定ファイル ＞ デフォルト。** 設定はコメントを許容する JSON（UTF-8 の BOM も可）で、`anchorbolt start` は `anchorbolt.json` の隣にあればそれを自動で読み込みます。`start` は `ANCHORBOLT_TOKEN` と `TRUSSC_MCP_TOKEN` を読んだら、自分の環境変数から外します。`start` が動かすプログラム（アップデートの各ステップ、再起動のコマンド）にはどちらも渡らず、アプリに渡るのは `TRUSSC_MCP_TOKEN` だけです。
 
 **`start` の知らないキー**があっても、`start` は終わりません。1つずつ、コンソールとスーパーバイザーのログに1回警告を出し、似た設定があればそれも書いて（`"deny-call"`：did you mean `"denyCall"`?）、無視します。知らない object は全体として1回だけ知らせます。その中では、4段目まで、コマンドや画像を断るキーとそれに似たキーだけを、同じように知らせます（`refuse.denyCall`）。次の物にも同じように警告を出します：
 
@@ -585,7 +585,7 @@ file を渡さない時は、RFC 8032 の Ed25519、byte の配置、kind 1〜8 
 
 アプリを起動するたびに書き直し（再起動すると token も新しくなります）、`start` が正常に終わると消します。`Authorization: Bearer $(cat <パス>)` として送ります。
 
-**決まった token を使う。** `start` 自身の環境にすでに `TRUSSC_MCP_TOKEN` があれば、それはどのみちアプリに届きます（アプリが引き継ぎます）。だから `start` はいつもその値を自分のリクエストに使い、使っていることを1回だけログに出します（値は出しません）。`--mcp-token` のときも、その token をランダムなものの代わりに使います。token ファイルを書かない `--no-disk` で手でつなぐには、この方法を使います：`start` の前に自分の値を export しておきます。
+**決まった token を使う。** `start` 自身の環境にすでに `TRUSSC_MCP_TOKEN` があれば、それはアプリに渡されます（ほかのプログラムには渡りません）。`start` はいつもその値を自分のリクエストに使い、使っていることを1回だけログに出します（値は出しません）。`--mcp-token` のときも、その token をランダムなものの代わりに使います。token ファイルを書かない `--no-disk` で手でつなぐには、この方法を使います：`start` の前に自分の値を export しておきます。
 
 アプリが `/mcp` に `401` を返したら、`start` は「アプリが求める token を持っていない（または自分の token が受け付けられない）」という1行を、起動ごとに1回ログに出します。ヘルスの poll はこれまでどおり miss として数えます。
 

@@ -70,6 +70,9 @@ page says how the two sides use it.
 Precedence for every setting: **flags > `ANCHORBOLT_TOKEN` env > config file >
 defaults.** The config is JSON with comments allowed (a UTF-8 byte order mark
 too); `anchorbolt start` next to an `anchorbolt.json` loads it automatically.
+`start` takes `ANCHORBOLT_TOKEN` and `TRUSSC_MCP_TOKEN` out of its environment when it
+has read them: the programs it runs (the steps of an update, the reboot command) get
+neither of them, and the app gets only `TRUSSC_MCP_TOKEN`.
 
 **Keys `start` does not know** never end it. Each one is named once in a warning, on
 the console and in the supervisor log, with the setting it resembles (`"deny-call"`:
@@ -2074,7 +2077,7 @@ It is rewritten at each app launch (a restart gets a new token) and removed
 when `start` exits cleanly. Send it as `Authorization: Bearer $(cat <path>)`.
 
 **A fixed token instead.** A `TRUSSC_MCP_TOKEN` already set in `start`'s own
-environment reaches the app anyway (the app inherits it), so `start` always
+environment is handed to the app (and to no other program), and `start` always
 uses that value for its requests and logs once that it does (not the value).
 With `--mcp-token` such a token is used instead of a random one. This is the
 way to connect by hand under `--no-disk`, which writes no token file: export

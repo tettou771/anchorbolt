@@ -311,7 +311,7 @@ check "b. the app has no TRUSSC_MCP_TOKEN" [ "$(env_token "$A")" = null ]
 check "b. start sends no Authorization header" \
     eval '[ "$(nreq ".header")" = 0 ] && [ "$(nreq "true")" -ge 1 ]'
 check "b. no token file" eval '! any_token_file'
-check "b. no token notice" eval '! grep -qF -e "mcp-token: the app'"'"'s MCP server requires a token;" -e "using the TRUSSC_MCP_TOKEN from start'"'"'s environment for the app'"'"'s MCP server (the app inherits it)" "$B_LOG"'
+check "b. no token notice" eval '! grep -qF -e "mcp-token: the app'"'"'s MCP server requires a token;" -e "using the TRUSSC_MCP_TOKEN from start'"'"'s environment for the app'"'"'s MCP server" "$B_LOG"'
 check "b. no Authorization header -> 200 (no token)" [ "$(mcp_status)" = 200 ]
 stop_start
 

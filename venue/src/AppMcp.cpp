@@ -72,6 +72,7 @@ httplib::Result AppClient::post(const httplib::Headers& headers, const string& b
     return httplib::Result(ok ? std::move(res) : nullptr, error, std::move(req.headers));
 }
 
+// Match spawnApp's explicit child token, never read the process environment.
 void setAppMcpToken(const string& tok) {
     lock_guard<mutex> lock(g_appMcpTokenMutex);
     g_appMcpToken = tok;
