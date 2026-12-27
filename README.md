@@ -137,3 +137,7 @@ Both use `common/` (shared sources and `anchorbolt.cmake`, which each
 project's `local.cmake` includes: the shared sources, the E2E crypto
 libraries, the Windows console subsystem) and `third_party/`. The venue
 installers (`scripts/install.sh`, `scripts/install.ps1`) build `venue/` only.
+
+## License
+
+MIT License - see [LICENSE](LICENSE). Third-party code keeps its own: `third_party/*` and the header of `server/dashboard/noble-pqc.js`.

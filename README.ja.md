@@ -84,3 +84,7 @@ trusscli build
 ```
 
 どちらも `common/`（共通のソースと、各プロジェクトの `local.cmake` が読み込む `anchorbolt.cmake`：共通のソース、E2E の暗号ライブラリ、Windows のコンソールサブシステム）と `third_party/` を使います。venue 用のインストーラー（`scripts/install.sh`、`scripts/install.ps1`）がビルドするのは `venue/` だけです。
+
+## ライセンス
+
+MIT License です（[LICENSE](LICENSE)）。第三者のコードはそれぞれのライセンスに従います：`third_party/*` と、`server/dashboard/noble-pqc.js` の先頭にあります。
