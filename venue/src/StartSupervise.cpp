@@ -817,6 +817,7 @@ struct AppRun {
                     g_updateBackupMade = !restored;
                     g_updateVerify = !restored;
                     g_updateRestoreFailed = !restored;
+                    if (restored) g_updateRolledBack = true;
                 }
                 if (!restored) {
                     eventLog("[update] " + text);

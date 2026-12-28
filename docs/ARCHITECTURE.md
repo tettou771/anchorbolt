@@ -1128,7 +1128,9 @@ Two conveniences: if `git pull` brings nothing new, the default pipeline stops
 there and doesn't touch the app, its binary or the backup (pressing Update
 "just in case" is free, and Roll back still goes to the older binary); and a
 failed attempt remembers the commit it failed at, so a retry on the same commit
-runs fully instead of being skipped. The agent reports the project's git commit
+runs fully instead of being skipped. After a rollback, by hand or by the first-run
+check, the next Update builds even when nothing is new, until `start` ends or an update
+has finished. The agent reports the project's git commit
 under `venue.git` on every heartbeat, so the wall shows which app runs which version.
 
 It is remote code execution by definition, so it is gated on the operator role

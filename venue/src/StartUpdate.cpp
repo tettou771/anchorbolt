@@ -492,11 +492,21 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             // custom pipeline makes no such promise, so it always runs fully
             // and restarts): if the pull brought nothing new, stop here —
             // no regeneration, no rebuild, no restart. Pressing Update "just
-            // in case" costs seconds and touches nothing.
+            // in case" costs seconds and touches nothing. After a rollback the
+            // binary is not the one this commit built, so it is built again.
             if (i == 0 && !opt.updateCustom && (!keepPrevious || !waitLimit.empty()) &&
                 backup.status == BackupStatus::Kept) {
                 string gitAfter = gitHash(opt.projectDir);
-                if (!gitAfter.empty() && gitAfter == gitBefore && gitAfter != g_updateFailedAt) {
+                bool rolledBack;
+                {
+                    lock_guard<mutex> lock(g_updateMutex);
+                    rolledBack = g_updateRolledBack;
+                }
+                bool same = !gitAfter.empty() && gitAfter == gitBefore;
+                if (same && rolledBack)
+                    eventLog("[update] nothing new in the project (" + gitAfter +
+                             "), but the binary was rolled back: building again");
+                else if (same && gitAfter != g_updateFailedAt) {
                     eventLog("[update] already up to date (" + gitAfter +
                                      "); nothing to do, app keeps running");
                     return;
@@ -536,6 +546,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             if (!keepPrevious) g_updateBackupMade = backup.status == BackupStatus::Kept;
             g_updateCheckOpen = true;
             g_updateRestoreFailed = false;
+            g_updateRolledBack = false;
             g_updateVerify = true;
             g_restartRequested = true;
         } else {

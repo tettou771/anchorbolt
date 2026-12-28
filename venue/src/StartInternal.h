@@ -214,6 +214,7 @@ extern uint64_t g_updateGeneration;
 extern bool g_updateBackupMade;
 extern bool g_updateCheckOpen, g_updateWaiting, g_updateRestoreFailed;
 extern unsigned g_updateWaitRestarts;
+extern bool g_updateRolledBack;
 extern atomic<uint64_t> g_appLaunch;
 extern atomic<int> g_appWinW, g_appWinH;
 extern atomic<int> g_appFps;

@@ -2239,6 +2239,42 @@ DEFAULTCLI
     check "6h2. default retry installs binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
     check "6h2. default retry keeps preceding binary" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_NEW_SUM" ]
     check "6h2. default retry leaves no stage" test ! -e "$VENUE_APP.prev.new"
+
+    # After a rollback the binary is not the one the project builds.
+    AGAIN='but the binary was rolled back: building again'
+    default_skips=$(first_log_count '[update] already up to date (')
+    rm -f "$ROLL_PROJECT/build-ran"
+    old=$(app_pid)
+    r=$(cmd '{"action":"rollback"}')
+    check "6h2. default rollback accepted" jq -e '.ok == true' <<<"$r"
+    check "6h2. default rollback restarts" ab_wait_until 8 first_pid_changed "$old"
+    check "6h2. default rollback restores binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
+    r=$(cmd '{"action":"update"}')
+    check "6h2. update after a rollback builds with nothing new" ab_wait_until 8 test -e "$ROLL_PROJECT/build-ran"
+    check "6h2. update after a rollback verified" ab_wait_until 15 rollback_event update 'update verified:' 3
+    check "6h2. update after a rollback runs the project's binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+    check "6h2. update after a rollback says why" [ "$(first_log_count "$AGAIN")" = 1 ]
+    cp "$DEFAULT_SOURCE/bad-app" "$ROLL_PROJECT/next-app"
+    check "6h2. default remote advances to a bad binary" default_advance bad
+    for round in 1 2; do
+        rm -f "$ROLL_PROJECT/build-ran"
+        r=$(cmd '{"action":"update"}')
+        check "6h2. bad default update $round builds" ab_wait_until 8 test -e "$ROLL_PROJECT/build-ran"
+        check "6h2. bad default update $round rolls back" ab_wait_until 12 rollback_event update "$EXITED_EARLY" "$round"
+        check "6h2. bad default update $round restores binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+        check "6h2. bad default update $round old binary healthy" ab_wait_until 8 rollback_healthy
+    done
+    check "6h2. second bad update says why it builds" [ "$(first_log_count "$AGAIN")" = 2 ]
+    cp "$DEFAULT_SOURCE/good-app" "$ROLL_PROJECT/next-app"
+    r=$(cmd '{"action":"update"}')
+    check "6h2. good update after rollbacks verified" ab_wait_until 15 rollback_event update 'update verified:' 4
+    rm -f "$ROLL_PROJECT/build-ran"
+    old=$(app_pid)
+    r=$(cmd '{"action":"update"}')
+    default_skipped_again() { [ "$(first_log_count '[update] already up to date (')" = $((default_skips + 1)) ]; }
+    check "6h2. a finished update ends the rebuilding" ab_wait_until 8 default_skipped_again
+    check "6h2. already up to date again builds nothing" test ! -e "$ROLL_PROJECT/build-ran"
+    check "6h2. already up to date again keeps pid" [ "$(app_pid)" = "$old" ]
     stop_venue
     ROLL_PROJECT=$DEFAULT_SOURCE
 fi

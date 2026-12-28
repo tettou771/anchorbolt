@@ -541,6 +541,7 @@ struct CommandChannel::Core {
                     g_updateBackupMade = false;
                     g_updateCheckOpen = false;
                     g_updateRestoreFailed = false;
+                    g_updateRolledBack = true;
                     g_restartRequested = true;
                     reply["ok"] = true;
                     reply["result"] = {{"message", g_updateWaiting
