@@ -3,14 +3,15 @@
 // clicking through the wall, an app's detail view (thumbnail, time slider,
 // status image, live view), the approvals panel and every settings tab
 // causes no CSP or Trusted Types violation and no script error.
-// The app sends CPU % with no caps; the optional second app (no CPU fields)
-// refuses commands but keeps images. Its detail view must send no tool commands.
+// The app sends CPU % and memory figures with no caps; the optional second app (no CPU or
+// memory fields) refuses commands but keeps images. Its detail view must send no tool commands.
 //   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir> <refusing app id without CPU> <data dir> <operator-free url> <operator-free data dir> <server binary>
 // Env: CHROME_TMPDIR (a short dir; Chrome's sockets live there), CDP_PORT
 // (Chrome's debugging port, supplied by dashboard-smoke.sh via lib/ports.sh).
 // SMOKE_PORT_MIN / SMOKE_PORT_MAX set the automatic range in that script.
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 
 const [URL, APP, TOKFILE, CHROME, WORK, APP2, DATA, BOOT_URL, BOOT_DATA, SBIN] = process.argv.slice(2);
 const TOKEN = fs.readFileSync(TOKFILE, 'utf8').trim();
@@ -239,9 +240,12 @@ with open(sys.argv[1], 'a') as lock:
   check('stats line shows CPU after fps', await until(`/\\d+ fps · CPU [\\d.]+ %/.test(document.getElementById('dStats').textContent)`),
         await ev(`document.getElementById('dStats').textContent`));
   const labels = `[...document.querySelectorAll('#dGraphs .graph .glabel span:first-child')].map(s => s.textContent)`;
-  // (No memory graph: the stand-in venue sends no memory figures.)
-  check('CPU graph right after fps', await until(`(${labels}).join('|') === 'fps|CPU (%)'`),
+  // The stand-in venue sends the process's and the machine's memory: their graphs follow.
+  check('CPU graph right after fps, then the memory graphs',
+        await until(`(${labels}).join('|') === 'fps|CPU (%)|process MB|machine free MB'`),
         await ev(`(${labels}).join('|')`));
+  check('memory graphs are drawn', await ev(`[...document.querySelectorAll('#dGraphs .graph')].slice(2).every(g => {
+    const c = g.querySelector('canvas'); return !!c && c.width > 0 && c.height > 0; })`));
   check('CPU graph has its tooltip', await ev(`/one busy core/.test(document.querySelector('#dGraphs .graph:nth-child(2)').title)`));
   check('wall card shows no CPU', await ev(`!/CPU/.test(document.querySelector('#app-${APP}').textContent)`));
   check('time slider shown', await until(`!document.getElementById('dScrubWrap').hidden`, 10000));
@@ -296,6 +300,9 @@ with open(sys.argv[1], 'a') as lock:
           !/CPU/.test(document.getElementById('dStats').textContent)`),
           await ev(`document.getElementById('dStats').textContent`));
     check('no-CPU app: no CPU graph', await until(`(${labels})[0] === 'fps' && !(${labels}).includes('CPU (%)')`),
+          await ev(`(${labels}).join('|')`));
+    // It sends no memory figures either: a graph without readings is left out.
+    check('app without memory figures: no memory graph', await ev(`(${labels}).join('|') === 'fps'`),
           await ev(`(${labels}).join('|')`));
     check('refusing app: Live and Screenshot shown', await until(`
       !document.getElementById('dBtns').hidden && !document.getElementById('dLiveBtn').hidden &&
@@ -679,6 +686,40 @@ with open(sys.argv[1], 'a') as lock:
   });
   check('logout retry invalidates the old cookie', oldSessionReply.status === 401);
 
+  // 4b. The page that connects an AI client (server/src/OAuth.cpp), under its own
+  // nonce policy and at a phone's width. Signed out it asks to sign in; signed in
+  // (below, after step 5's login) it asks what the client may do.
+  const oauthPage = await (async () => {
+    const redirect = 'http://127.0.0.1:9/callback';   // never followed: nothing is allowed here
+    const reply = await fetch(URL + '/oauth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_name: 'Smoke client', redirect_uris: [redirect] }), signal: AbortSignal.timeout(5000) });
+    const query = new URLSearchParams({ client_id: (await reply.json()).client_id, redirect_uri: redirect,
+      response_type: 'code', code_challenge_method: 'S256',
+      code_challenge: createHash('sha256').update('smoke').digest('base64url'),
+      state: 's', resource: URL + '/mcp', scope: 'fleet:operate' });
+    return URL + '/oauth/authorize?' + query;
+  })();
+  // In the page: is the element drawn, and inside the width of the screen?
+  const seen = `(e => { if (!e) return false; const r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.left >= 0 && r.right <= innerWidth; })`;
+  const phone = () => send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await phone();
+  await go(oauthPage);
+  const signIn = await ev(`(() => {
+    const seen = ${seen}, name = document.querySelector('.name'), form = document.getElementById('login');
+    return { look: getComputedStyle(document.body).backgroundColor,
+             name: !!name && name.textContent === 'Smoke client' && seen(name),
+             form: !!form && seen(document.getElementById('tok')) && seen(form.querySelector('button')) &&
+                   form.querySelector('button').textContent === 'Sign in',
+             noAnswer: !document.getElementById('allow') && !document.getElementById('deny'),
+             fits: document.documentElement.scrollWidth <= innerWidth };
+  })()`);
+  check('OAuth sign-in page: the dashboard look', signIn.look === 'rgb(30, 37, 47)', signIn.look);
+  check('OAuth sign-in page: the client name is shown at 390 px', signIn.name);
+  check('OAuth sign-in page: the field and Sign in are shown, Allow and Deny are not', signIn.form && signIn.noAnswer);
+  check('OAuth sign-in page: nothing runs out of the screen', signIn.fits);
+  await send('Emulation.clearDeviceMetricsOverride');
+
   // 5. The guide and an image on their own, under their CSPs: the guide
   // styled by its stylesheet; the thumbnail shown by the browser's own image
   // viewer, which styles itself inline (the image's CSP allows that).
@@ -688,6 +729,34 @@ with open(sys.argv[1], 'a') as lock:
     body: JSON.stringify({token: ${JSON.stringify(newToken)}})}).then(r => r.status)`);
   await go(URL + '/api/thumb/' + APP);
   check('a thumbnail opened on its own shows', await until(`document.images.length === 1 && document.images[0].naturalWidth > 0`));
+
+  // 5b. Signed in: the consent page (see 4b).
+  await phone();
+  await go(oauthPage);
+  const consent = await ev(`(() => {
+    const seen = ${seen}, q = s => document.querySelector(s);
+    const name = q('.name'), deny = q('#deny'), allow = q('#allow');
+    const read = q('input[name=access][value=read]'), operate = q('input[name=access][value=operate]');
+    return { name: !!name && name.textContent === 'Smoke client' && seen(name),
+             who: /Signed in as smoke/.test((q('#as') || {}).textContent || ''),
+             access: !!read && !!operate && read.checked && !operate.checked &&
+                     seen(read.closest('.choice')) && seen(operate.closest('.choice')) &&
+                     /Read only/.test(read.closest('.choice').textContent) && /Read and operate/.test(operate.closest('.choice').textContent),
+             order: !!deny && !!allow && seen(deny) && seen(allow) &&
+                    !!(deny.compareDocumentPosition(allow) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+                    deny.getBoundingClientRect().left < allow.getBoundingClientRect().left,
+             focus: !document.querySelector('[autofocus]') && document.activeElement === document.body,
+             allow: allow ? getComputedStyle(allow).backgroundColor : '', text: getComputedStyle(document.body).color,
+             fits: document.documentElement.scrollWidth <= innerWidth };
+  })()`);
+  check('OAuth consent page: the client name is shown at 390 px', consent.name);
+  check('OAuth consent page: it says who is signed in', consent.who);
+  check('OAuth consent page: Read only is chosen, and both accesses are shown', consent.access);
+  check('OAuth consent page: Deny comes before Allow, both on the screen', consent.order);
+  check('OAuth consent page: nothing has the focus when it opens', consent.focus);
+  check('OAuth consent page: Allow is the mid blue key, not the brightest surface', consent.allow === 'rgb(49, 98, 128)', consent.allow);
+  check('OAuth consent page: nothing runs out of the screen', consent.fits);
+  await send('Emulation.clearDeviceMetricsOverride');
 
   // The same sign-in page accepts an operator created beside the running server.
   await go(BOOT_URL + '/');
