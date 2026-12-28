@@ -137,7 +137,10 @@ struct SuperviseState {
     }
 
     void pollInbox() {
-        for (const auto& text : takeSuperviseAlerts()) fireEvent("alert", text);
+        for (const auto& event : takeSuperviseEvents()) {
+            if (event.kind == "alert") fireEvent(event.kind, event.text);
+            else if (in.push) in.push->alert(event.kind, event.text);
+        }
         if (opt.noDisk) return; // Leave even an existing inbox entirely untouched.
         auto now = chrono::steady_clock::now();
         if (now - lastInboxPoll < chrono::seconds(opt.pollSec())) return;
@@ -769,7 +772,10 @@ struct AppRun {
             decision = firstRunDecision(audit && generation == g_updateGeneration,
                                         healthy, firstRunEnd, g_updateBackupMade);
             audit = false;
-            if (decision == FirstRunDecision::Pending) g_updateVerify = true;
+            if (decision == FirstRunDecision::Pending) {
+                g_updateVerify = true;
+                if (g_updateWaiting) ++g_updateWaitRestarts;
+            }
         }
         string text;
         if (decision == FirstRunDecision::Rollback) {

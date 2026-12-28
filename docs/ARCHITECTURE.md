@@ -1115,8 +1115,11 @@ An app without a health endpoint that ends by itself sooner than the boot grace
 
 An update asked for while a first-run check is open waits for its result before it
 makes a backup; the command's answer says so. Roll back and reboot work during the
-wait. After a restore that failed it does not wait: the backup stays as it is, and
-the update runs.
+wait; when a Roll back is done during the wait, the waiting update runs next. After a
+restore that failed it does not wait: the backup stays as it is, and the update runs.
+It also goes on that way, with a `note` event, when the check is still open after 3
+restarts, or after 10 minutes or twice the boot grace, whichever is longer. On Windows
+the binary of the last update is then renamed to `<binary>.old` for the build.
 
 `<binary>.prev.new` and `<binary>.rollback` (Linux, macOS) and `<binary>.prev.old`
 (Windows) are temporary names beside the binary; do not keep files of these names there.

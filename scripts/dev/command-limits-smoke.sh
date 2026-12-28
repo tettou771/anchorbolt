@@ -1636,7 +1636,7 @@ INSTALLFIRST
             '{args:["--noprofile","--norc",$wrapper,$fake,$project],update:["./install-first"]}' \
             > "$ROLL_PROJECT/anchorbolt.json"
     }
-    first_reset() {  # new binary health mode, optional reboot hook
+    first_reset() {  # new binary health mode, optional reboot hook and grace
         cp "$ROLL_PROJECT/old-app" "$VENUE_APP"
         cp "$ROLL_PROJECT/good-app" "$ROLL_PROJECT/next-app"
         rm -f "$VENUE_APP.prev" "$ROLL_PROJECT/new-ran" "$ROLL_PROJECT/step-ran"
@@ -1646,8 +1646,8 @@ INSTALLFIRST
         FIRST_LOG_FROM=$(($(venue_log | wc -l) + 1))
         : > "$T/start.log"
         mark_events
-        if [ "$1" = delayed ]; then start_venue "${2:-$T/reboot-ok}" --grace 12
-        else start_venue "${2:-$T/reboot-ok}" --grace 4; fi
+        if [ "$1" = delayed ]; then start_venue "${2:-$T/reboot-ok}" --grace "${3:-12}"
+        else start_venue "${2:-$T/reboot-ok}" --grace "${3:-4}"; fi
     }
     first_log_count() {  # lines with this text in the supervisor log since first_reset
         venue_log | tail -n "+$FIRST_LOG_FROM" | grep -Fc "$1"
@@ -2023,6 +2023,63 @@ except (StopIteration, AssertionError):
     second_finished "$ROLL_NEW_SUM" 2
     check "6h2. failed reboot preserves check before second steps" second_order 'update verified:'
     stop_venue
+
+    for bound in restarts time time-exit; do
+        if [ "$bound" = restarts ]; then
+            second_reset none "$T/reboot-fail" 20
+            wait_text='the update went on without a new backup: the first-run check of the last update was still open after 3 restarts'
+        else
+            ANCHORBOLT_TEST_UPDATE_WAIT_SEC=3 second_reset none "$T/reboot-fail" 20
+            wait_text='the update went on without a new backup: the first-run check of the last update was still open after 3 seconds'
+        fi
+        if [ "$bound" = time-exit ]; then cp "$ROLL_PROJECT/bad-app" "$ROLL_PROJECT/second-app"; fi
+        second_during_check
+        if [ "$bound" = restarts ]; then
+            for handoff in 1 2 3; do
+                old=$(app_pid)
+                r=$(cmd '{"action":"reboot"}')
+                check "6h2. bounded wait reboot $handoff fails" jq -e \
+                    '.ok == false and (.error | startswith("reboot failed:"))' <<<"$r"
+                check "6h2. bounded wait reboot $handoff starts app again" ab_wait_until 8 first_pid_changed "$old"
+                if [ "$handoff" != 3 ]; then
+                    check "6h2. bounded wait after $handoff restarts runs no step" test ! -e "$ROLL_PROJECT/second-step"
+                fi
+            done
+        fi
+        check "6h2. $bound wait sends note" ab_wait_until 8 rollback_event note "$wait_text" 1
+        if [ "$bound" = time-exit ]; then
+            check "6h2. bounded update that exits rolls back" ab_wait_until 12 rollback_event update "$EXITED_EARLY" 1
+            check "6h2. bounded update restores first old binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+            check "6h2. bounded update keeps first old backup" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
+            check "6h2. bounded update restored binary healthy" ab_wait_until 8 rollback_healthy
+            first_exe "6h2. bounded update process runs restored binary"
+        else
+            second_finished "$ROLL_OLD_SUM" 1
+        fi
+        check "6h2. $bound builds from intermediate binary" [ "$(cat "$ROLL_PROJECT/second-base-sum")" = "$ROLL_NEW_SUM" ]
+        check "6h2. $bound limit logged once" [ "$(first_log_count "$wait_text")" = 1 ]
+        check "6h2. $bound does not report a failed first run or a closed check" \
+            [ "$(first_log_count "$KEEP_PREV")/$(first_log_count "$WAIT_END")" = 0/0 ]
+        stop_venue
+        check "6h2. $bound exactly one note with exact text, no alert" jq -e --arg text "$wait_text" \
+            '[.alerts[] | select(.text | startswith("the update went on without a new backup:"))] |
+             length == 1 and .[0].event == "note" and .[0].text == $text' <<<"$(rollback_events)"
+        if [ "$bound" = time-exit ]; then
+            check "6h2. bounded failed update never verified" first_events_exact 'update verified:' 0 1 0
+        fi
+    done
+
+    # The first update finds no binary to back up: the older .prev is not its backup.
+    ANCHORBOLT_TEST_UPDATE_WAIT_SEC=3 second_reset none "$T/reboot-fail" 20
+    cp "$ROLL_PROJECT/old-app" "$VENUE_APP.prev"
+    rm "$VENUE_APP"
+    second_during_check
+    check "6h2. bounded wait without a backup: no rollback" ab_wait_until 15 rollback_event alert "$no_backup" 1
+    check "6h2. bounded wait without a backup keeps the new binary" \
+        [ "$(rollback_sum "$VENUE_APP")" = "$(rollback_sum "$ROLL_PROJECT/bad-app")" ]
+    check "6h2. bounded wait without a backup leaves the older prev" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
+    stop_venue
+    rollback_copy "$ROLL_PROJECT/second-app" '\nAB_WAIT_SECOND\n'
 
     second_reset delayed
     second_during_check

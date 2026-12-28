@@ -188,6 +188,9 @@ string refusalNote(const StartOptions& opt) {
 // Invoked by deny-selftest, which CI runs on Linux, macOS and Windows.
 static int updateFirstRunSelftest(const fs::path& root, const function<void(const string&, bool)>& expect) {
     int skipped = 0;
+    for (int grace : {0, 20, 120, 299, 300, 301, 600, 2147483647})
+        expect("update wait seconds for grace " + to_string(grace),
+            updateWaitSec(grace) == (grace <= 300 ? 600 : 2 * int64_t(grace)));
     auto skip = [&](int count, const string& why) {
         skipped += count;
         cout << "SKIP " << count << " update backup " << why << endl;
@@ -230,6 +233,26 @@ static int updateFirstRunSelftest(const fs::path& root, const function<void(cons
         return backup;
     };
     const string denied = make_error_code(errc::permission_denied).message();
+    for (bool haveOld : {false, true}) for (bool fail : {false, true}) {
+        reset();
+        write(prev, "previous");
+        fs::path old = binary.string() + ".old";
+        if (haveOld) write(old, "leftover");
+        string reason;
+        bool renamed = false;
+        bool moved = moveBinaryAsideWindows(binary, reason,
+            [&](const fs::path& from, const fs::path& to, error_code& ec) {
+                renamed = from == binary && to == old && !fs::exists(old);
+                if (fail) ec = make_error_code(errc::permission_denied);
+                else fs::rename(from, to, ec);
+            });
+        string label = "update Windows kept backup " + to_string(haveOld) + to_string(fail);
+        expect(label + " removes leftover before rename", renamed);
+        expect(label + " result", moved == !fail && (fail ? reason.find(denied) != string::npos : reason.empty()));
+        expect(label + " files", read(prev) == "previous" && (fail
+            ? read(binary) == "current" && !fs::exists(old)
+            : !fs::exists(binary) && read(old) == "current"));
+    }
     for (bool havePrev : {false, true}) for (bool haveOld : {false, true})
         for (int failure : {0, 1, 2, 3}) {
             if (!havePrev && failure > 1) continue;
