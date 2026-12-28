@@ -143,6 +143,9 @@ let apprOrder = [];
 // was over their list: the row stays where it is and says how it ended, so the
 // next row does not come up under the pointer. They go when the pointer has left.
 const apprGone = new Map();   // approval id -> the request as last seen
+// No more than this many are kept: a pointer left over a list (or a tab in the
+// background) must not collect a row for every request that comes and goes.
+const APPR_KEPT_MAX = 20;
 // Approve and Deny do nothing before this time (performance.now()): a row was
 // just added or is not where it was, and the press may have been aimed at another.
 let apprHoldUntil = 0;
@@ -162,6 +165,7 @@ function orderApprovals() {
   if (!over) apprGone.clear();
   for (const id of apprOrder)
     if (over && !apprGone.has(id) && !pending.some(a => a.id === id)) apprGone.set(id, apprSeen.get(id));
+  while (apprGone.size > APPR_KEPT_MAX) apprGone.delete(apprGone.keys().next().value);   // the oldest first
   const fresh = pending.filter(a => !apprOrder.includes(a.id))
                        .sort((a, b) => b.ageSec - a.ageSec || (a.id < b.id ? -1 : 1));
   apprOrder = apprOrder.filter(id => apprGone.has(id) || pending.some(a => a.id === id)).concat(fresh.map(a => a.id));

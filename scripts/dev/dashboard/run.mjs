@@ -485,6 +485,26 @@ with open(sys.argv[1], 'a') as lock:
     const rows = [...document.querySelectorAll('#attnApprovals .arow')];
     return rows.length === 1 && rows[0] === smokeRowB;
   })()`, 3000));
+  // The kept rows have a limit: 25 requests come and go under a pointer that stays.
+  const spot2 = await ev(`(() => { const r = smokeRowB.querySelector('.go').getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: spot2.x, y: spot2.y });
+  const kept = await ev(`(async () => {
+    const more = Array.from({ length: 25 }, (_, i) => Object.assign(${appr('ap-k', 5)}, { id: 'ap-k' + String(i).padStart(2, '0'), ageSec: 30 - i }));
+    smokeApprovals.push(...more);
+    await pollApprovals();
+    const shown = document.querySelectorAll('#attnApprovals .arow').length;
+    smokeApprovals.splice(smokeApprovals.length - 25, 25);
+    await pollApprovals();
+    const rows = [...document.querySelectorAll('#attnApprovals .arow')];
+    return { over: document.getElementById('attnApprovals').matches(':hover'), shown,
+             kept: rows.filter(r => !r.querySelector('button') && /no longer waiting/.test(r.textContent)).length,
+             waiting: rows.filter(r => r.querySelector('button')).length, first: rows[0] === smokeRowB };
+  })()`);
+  check('approval: at most 20 rows are kept under a pointer that stays', kept.over && kept.shown === 26 && kept.kept === 20 && kept.waiting === 1 && kept.first,
+        JSON.stringify(kept));
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 3, y: 3 });
+  check('approval: they go when the pointer has left', await until(`document.querySelectorAll('#attnApprovals .arow').length === 1`, 3000));
   check('approval: the rows go with their requests', await ev(`(async () => {
     window.fetch = window.smokeFetch;
     await pollApprovals();
