@@ -733,7 +733,7 @@ const char* kPageHead = R"HTML(<!DOCTYPE html>
     --line2: #38414e; --frame: #515d6e; --text: #cad5dd; --muted: #a7b0be; --accent: #97c9e1;
     --bad: #ee8e82; --warn: #dfbd85;
     /* fixed, not color-mix(): the frame towards the text, the accent key under the pointer */
-    --edge: #737f8d; --accent2: #a0cbe0; }
+    --edge: #737f8d; --accent2: #a0cbe0; --pri: #316280; --pri2: #3e7495; }
   * { box-sizing: border-box; }
   body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); padding: 24px 16px;
          display: flex; align-items: center; justify-content: center; font: 13px/1.5 var(--mono); }
@@ -769,10 +769,14 @@ const char* kPageHead = R"HTML(<!DOCTYPE html>
           cursor: pointer; background: var(--key); color: var(--text);
           box-shadow: inset 0 1px 0 var(--key2), 0 1px 0 var(--inset); }
   .row button:hover { background: var(--key2); }
-  /* the answer a person is asked for: the brightest surface of the page */
-  .row button.go, .login button { background: var(--accent); color: var(--bg); font-weight: 700;
-          box-shadow: 0 1px 0 var(--inset); }
-  .row button.go:hover, .login button:hover { background: var(--accent2); }
+  /* Sign in has one answer: the brightest surface of the page */
+  .login button { background: var(--accent); color: var(--bg); font-weight: 700; box-shadow: 0 1px 0 var(--inset); }
+  .login button:hover { background: var(--accent2); }
+  /* Allow is marked, and no brighter than the text: the person is deciding here,
+     and nobody has checked who asks */
+  .row button.go { background: var(--pri); color: #e9f0f4; font-weight: 600;
+          box-shadow: inset 0 1px 0 var(--pri2), 0 1px 0 var(--inset); }
+  .row button.go:hover { background: var(--pri2); }
   button:disabled { opacity: .45; cursor: default; }
   .login { display: flex; flex-direction: column; gap: 12px; margin-top: 16px; }
   .login input { background: var(--inset); border: 1px solid var(--line2); border-radius: 0; color: var(--text);
