@@ -1121,6 +1121,9 @@ It also goes on that way, with a `note` event, when the check is still open afte
 restarts, or after 10 minutes or twice the boot grace, whichever is longer. On Windows
 the binary of the last update is then renamed to `<binary>.old` for the build.
 
+On Windows the app cannot be started while a build has its binary renamed away: `start`
+tries again every 5 s until the build is over.
+
 `<binary>.prev.new` and `<binary>.rollback` (Linux, macOS) and `<binary>.prev.old`
 (Windows) are temporary names beside the binary; do not keep files of these names there.
 

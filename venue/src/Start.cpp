@@ -127,6 +127,7 @@ bool g_updateCheckOpen = false;
 bool g_updateWaiting = false;
 bool g_updateRestoreFailed = false;
 unsigned g_updateWaitRestarts = 0;
+bool g_updateBinaryAway = false;         // Windows: renamed away for the build
 bool g_updateRolledBack = false;         // the binary is older than what the project builds
 atomic<bool> g_updateVerify{false};      // next app run must prove the update
 // The app as the supervision loop sees it, for the live view's crop: a

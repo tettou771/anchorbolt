@@ -366,6 +366,12 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             if (backup.status == BackupStatus::Failed) return;
             staged.pending = false;
             committed = true;
+#ifdef _WIN32
+            if (movedAside || (!keepPrevious && backup.status == BackupStatus::Kept)) {
+                lock_guard<mutex> lock(g_updateMutex);
+                g_updateBinaryAway = true;
+            }
+#endif
             if (!keepPrevious) {
                 lock_guard<mutex> lock(g_updateMutex);
                 // An earlier check stays pending; .prev no longer belongs to it.
@@ -547,6 +553,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             g_updateCheckOpen = true;
             g_updateRestoreFailed = false;
             g_updateRolledBack = false;
+            g_updateBinaryAway = false;
             g_updateVerify = true;
             g_restartRequested = true;
         } else {
@@ -571,6 +578,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 ~Finish() {
                     if (!result.released) {
                         lock_guard<mutex> lock(g_updateMutex);
+                        g_updateBinaryAway = false;
                         g_updateWaiting = false;
                         g_updateRunning = false;
                     }

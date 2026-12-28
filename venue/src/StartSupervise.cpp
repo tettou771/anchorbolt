@@ -276,10 +276,16 @@ struct AppRun {
         }
 #endif
         // Claim the check for this spawn. No file work under the state lock.
+#ifdef _WIN32
+        bool binaryAway;
+#endif
         {
             lock_guard<mutex> lock(g_updateMutex);
             audit = g_updateVerify.exchange(false);
             generation = g_updateGeneration;
+#ifdef _WIN32
+            binaryAway = g_updateBinaryAway;
+#endif
         }
         if (g_stop) return LaunchResult::StopAsked;
         proc = spawnApp(opt, logFile, g_store, launchToken);
@@ -294,6 +300,16 @@ struct AppRun {
                 eventLog("app not started again: the session is ending");
                 requestStop(r);
                 return LaunchResult::StopAsked;
+            }
+            // An update has the binary away for its build: not a bad path.
+            if (binaryAway) {
+                string msg = "app failed to launch while an update builds; retrying in " + to_string(kForkRetrySec) + "s";
+                logWarning("anchorbolt") << msg;
+                eventLog(msg);
+                firstRunEnd = FirstRunEnd::Restarted;   // says nothing about the binary
+                rollbackUpdate();
+                state.waitWithInbox(kForkRetrySec);
+                return LaunchResult::Retry;
             }
             if (audit) {
                 restartReason = makeRestartReason(RestartCause::ExitedByItself, "app failed to launch");
