@@ -258,6 +258,9 @@ public:
         if (!inflight_) { budget_ = 0; return; }   // drained
         --budget_;
         LogReply r = push.logs(src_, *inflight_, acked_, resetNext_);
+        bool smallTaken = false;
+        if (r.kind == LogReply::TooLarge && inflight_->lines.size() == 1 && (smallTaken = takesSmall(push)))
+            r = push.logs(src_, *inflight_, acked_, resetNext_);
         if (r.kind != LogReply::Refused && r.status > 0 && refused_) {
             refused_ = false;
             eventLog("[log] server accepts " + src_ + " log uploads again");
@@ -314,13 +317,14 @@ public:
                 inflight_.reset();
                 break;
             }
-            // One line refused on its own. It is dropped only when the server
-            // has taken a body from us before and every body it took was
-            // smaller than this one: then this line really is too big.
-            // Otherwise (nothing taken yet, or it took bodies at least this
-            // big) the server or a proxy refuses even small bodies, and
-            // dropping would eat every line: keep it, retry slowly.
-            if (maxAccepted_ == 0 || r.sent <= maxAccepted_) {
+            // One line refused on its own, twice, with a request without
+            // lines tried in between. It is dropped only when that one was
+            // taken and every body taken so far was smaller than this one:
+            // then this line really is too big. Otherwise the server or a
+            // proxy refuses even small bodies, or took bodies at least this
+            // big, and dropping would eat ordinary lines: keep it, retry
+            // slowly.
+            if (!smallTaken || r.sent <= maxAccepted_) {
                 reject(r);
                 break;
             }
@@ -375,6 +379,18 @@ private:
     static constexpr size_t  kMaxBatchLines      = 500;
     static constexpr int     kRefusedRetrySec    = 60;
 
+    // After a 413 on one line: does the server take a small log request right
+    // now? Asked with a batch that has no lines and names no file: the server
+    // stores nothing for it and keeps its position. A 409 (it holds another
+    // position) or an error in its own words is an answer from it, too.
+    bool takesSmall(ServerPush& push) {
+        LogReply r = push.logs(src_, LogBatch{}, acked_, false);
+        if (r.kind != LogReply::Accepted && r.kind != LogReply::Moved &&
+            !(r.kind == LogReply::Rejected && !r.code.empty())) return false;
+        maxAccepted_ = max(maxAccepted_, r.sent);
+        return true;
+    }
+
     // The server will not take the batch in flight as sent (400 that is not
     // a mismatch, 415, an unexpected 200, or a 413 on one line it cannot be
     // judged too big): keep it and retry slowly, like records. A 400 can come
@@ -390,9 +406,9 @@ private:
             if (r.status == 415)
                 hint = "; the server or a proxy refused the content type application/json";
             else if (r.status == 413)
-                hint = "; the server or a proxy refuses even this " + to_string(r.sent) +
-                       "-byte request, though it has taken none or ones at least this big from "
-                       "us, so the line is not dropped";
+                hint = "; the server or a proxy refuses small requests, too, or has taken one at "
+                       "least as big as this one (" + to_string(r.sent) + " bytes), so the line is "
+                       "not dropped";
             else if (r.code == proto::kErrUnknownLogSrc)
                 hint = "; this server does not know log source '" + src_ +
                        "' and will not take these lines until it does (it is a different "
