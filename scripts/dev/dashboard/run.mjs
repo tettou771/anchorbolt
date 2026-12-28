@@ -204,7 +204,7 @@ with open(sys.argv[1], 'a') as lock:
     const options = await (await fetch('/api/login/options')).json();
     return !('operators' in options) && document.getElementById('loginSetup').hidden;
   })()`));
-  check('stylesheet applied', await ev(`getComputedStyle(document.body).backgroundColor === 'rgb(22, 24, 29)'`));
+  check('stylesheet applied', await ev(`getComputedStyle(document.body).backgroundColor === 'rgb(30, 37, 47)'`));
   // The listener sees a violation: an HTML string into innerHTML is refused
   // (Trusted Types), and reported once.
   const before = problems.length;
@@ -223,7 +223,7 @@ with open(sys.argv[1], 'a') as lock:
   check('login with an operator token', await until(`document.getElementById('login').hidden &&
     !document.getElementById('gearBtn').hidden`));
   check('the app is on the wall', await until(`!!document.getElementById('app-${APP}')`));
-  check('its thumbnail loads', await until(`(() => { const i = document.querySelector('#app-${APP} .thumbWrap img');
+  check('its thumbnail loads', await until(`(() => { const i = document.querySelector('#app-${APP} .thumb img');
     return i && !i.hidden && i.complete && i.naturalWidth > 0; })()`));
 
   // 3. The detail view.
@@ -239,7 +239,8 @@ with open(sys.argv[1], 'a') as lock:
   check('stats line shows CPU after fps', await until(`/\\d+ fps · CPU [\\d.]+ %/.test(document.getElementById('dStats').textContent)`),
         await ev(`document.getElementById('dStats').textContent`));
   const labels = `[...document.querySelectorAll('#dGraphs .graph .glabel span:first-child')].map(s => s.textContent)`;
-  check('CPU graph right after fps', await until(`(${labels}).slice(0, 3).join('|') === 'fps|CPU (%)|process MB'`),
+  // (No memory graph: the stand-in venue sends no memory figures.)
+  check('CPU graph right after fps', await until(`(${labels}).join('|') === 'fps|CPU (%)'`),
         await ev(`(${labels}).join('|')`));
   check('CPU graph has its tooltip', await ev(`/one busy core/.test(document.querySelector('#dGraphs .graph:nth-child(2)').title)`));
   check('wall card shows no CPU', await ev(`!/CPU/.test(document.querySelector('#app-${APP}').textContent)`));
