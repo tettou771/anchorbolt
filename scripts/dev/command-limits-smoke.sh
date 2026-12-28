@@ -206,8 +206,8 @@ start_venue() {  # $1 = reboot hook, rest = extra args; the app is $VENUE_APP
     local deadline=$((SECONDS + 60))
     while [ "$SECONDS" -lt "$deadline" ]; do
         kill -0 "$START_PID" 2>/dev/null || break
-        [ "$(curl -s --max-time 2 "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .live')" = true ] &&
-            [ "$(curl -s --max-time 2 "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .health.app.pid // .health.venue.pid // empty')" = "$pid" ] &&
+        [ "$(curl -s --max-time 2 "$URL/api/apps" | jq -r '.[] | select(.id == "'"$APP_ID"'") | .live')" = true ] &&
+            [ "$(curl -s --max-time 2 "$URL/api/apps" | jq -r '.[] | select(.id == "'"$APP_ID"'") | .health.app.pid // .health.venue.pid // empty')" = "$pid" ] &&
             return 0
         sleep 0.2
     done
@@ -232,8 +232,18 @@ wait_app() {  # wait for an app pid other than $1; prints it
     return 1
 }
 
+# The server keeps one spool per app, so another binary needs an agent of its
+# own: with a shared one the records of the first come again as new when it
+# returns. use_app <id> mints one; use_app <id> <token> goes back to one.
+APP_ID=smoke
+use_app() {
+    APP_ID=$1
+    TOKEN=${2:-$("$SBIN" token agent new "$1" --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)}
+    [ -n "$TOKEN" ] || { echo "token minting for $1 failed" >&2; exit 1; }
+}
+
 cmd() {  # $1 = JSON body; prints the reply
-    curl -s --max-time 60 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/command/smoke"
+    curl -s --max-time 60 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/command/$APP_ID"
 }
 mcp_call() {  # $1 = tool, $2 = arguments JSON
     curl -s --max-time "${MCP_TIMEOUT:-60}" -X POST -H 'Content-Type: application/json' \
@@ -750,7 +760,7 @@ TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | 
 autostart_on
 start_serve
 
-app_state() { curl -sf --max-time 2 "$URL/api/apps" | jq -e '.[] | select(.id == "smoke")'; }
+app_state() { curl -sf --max-time 2 "$URL/api/apps" | jq -e --arg id "$APP_ID" '.[] | select(.id == $id)'; }
 caps_match() { app_state | jq -e ".health.venue.caps | $1" >/dev/null; }
 approvals() { curl -sf --max-time 2 "$URL/api/approvals"; }
 no_pending() { approvals | jq -e '[.[] | select(.status == "pending")] | length == 0' >/dev/null; }
@@ -992,7 +1002,7 @@ mistake_notes() {
 }
 mistake_notes_equal() { [ "$(mistake_notes)" = "$1" ]; }
 start_event_cursor() {
-    curl -sf --max-time 2 "$URL/api/alert/smoke" | jq -er '.next'
+    curl -sf --max-time 2 "$URL/api/alert/$APP_ID" | jq -er '.next'
 }
 MISTAKE_AFTER=$(start_event_cursor)
 MISTAKE_BEFORE=$(venue_log | grep -Fc "$MISTAKE_NOTE")
@@ -1378,14 +1388,17 @@ chmod +x bin/mcpapp
 HOOK
 chmod +x "$T/update-project/drop-key"
 jq -n --arg step "$T/update-project/drop-key" '{denyCall:true, update:[$step]}' > "$T/update-project/anchorbolt.json"
+SMOKE_TOKEN=$TOKEN
+use_app smoke-update
 VENUE_APP=$T/update-project/bin/mcpapp
 VENUE_START_DIR=$T/update-project
 : > "$T/start.log"
 start_venue "$T/reboot-ok"
 r=$(cmd '{"action":"update"}')
 check "6e. update starts" jq -e '.ok == true' <<<"$r"
+UPDATE_LOG_FROM=$(($(venue_log | wc -l) + 1))
 unstartable_rolled_back() {
-    venue_log | grep -Fq 'rolling back: the new binary could not be started; previous binary restored'
+    venue_log | tail -n "+$UPDATE_LOG_FROM" | grep -Fq 'rolling back: the new binary could not be started; previous binary restored'
 }
 check "6e. exit 127 rolls back" ab_wait_until 20 unstartable_rolled_back
 check "6e. start stays up" kill -0 "$START_PID"
@@ -1396,8 +1409,17 @@ start_venue "$T/reboot-ok"
 check "6e. new start reports the lost config refusal" grep -Fq \
     'call is not refused any more (was set by config "denyCall": true)' "$T/start.log"
 stop_venue
+# Lines of a venue that sends records again because the server holds fewer.
+resend_count() { venue_log | grep -Fc 'the fleet server holds records only up to'; }
+RESENDS_BEFORE=$(resend_count)
 # Unlike the script fixtures above, this app holds the executable inode open.
 log "6h. update and rollback while a real executable is running"
+# Events from here on: after this place in the list, and made after this time.
+mark_events() { ROLL_AFTER=$(start_event_cursor); ROLL_SINCE=$(date +%Y-%m-%dT%H:%M:%S); }
+rollback_events() {
+    curl -sf --max-time 2 "$URL/api/alert/$APP_ID?after=$ROLL_AFTER" |
+        jq --arg since "$ROLL_SINCE" '.alerts |= map(select(.at >= $since))'
+}
 ROLL_PROJECT=$T/rollback-project
 mkdir -p "$ROLL_PROJECT/bin"
 ROLL_BASH=$(command -v bash)
@@ -1476,15 +1498,16 @@ INSTALL
     ROLL_OLD_SUM=$(rollback_sum "$VENUE_APP")
     ROLL_NEW_SUM=$(rollback_sum "$ROLL_PROJECT/next-app")
     check "6h. old and updated binaries differ" [ "$ROLL_OLD_SUM" != "$ROLL_NEW_SUM" ]
-    ROLL_AFTER=$(start_event_cursor)
-    ROLL_LOG_AFTER=$(curl -sf --max-time 2 "$URL/api/log/smoke" | jq -er '.next')
-    rollback_events() { curl -sf --max-time 2 "$URL/api/alert/smoke?after=$ROLL_AFTER"; }
+    use_app smoke-rollback
+    ROLL_TOKEN=$TOKEN
+    mark_events
+    ROLL_LOG_AFTER=$(curl -sf --max-time 2 "$URL/api/log/$APP_ID" | jq -er '.next')
     rollback_event() {  # event type, text prefix, minimum count
         rollback_events | jq -e --arg event "$1" --arg text "$2" --argjson count "$3" \
             '[.alerts[] | select(.event == $event and (.text | startswith($text)))] | length >= $count' >/dev/null
     }
     rollback_log() {  # text, minimum count
-        curl -sf --max-time 2 "$URL/api/log/smoke?after=$ROLL_LOG_AFTER" |
+        curl -sf --max-time 2 "$URL/api/log/$APP_ID?after=$ROLL_LOG_AFTER" |
             jq -e --arg text "$1" --argjson count "$2" \
                 '[.lines[] | select(.text | contains($text))] | length >= $count' >/dev/null
     }
@@ -1621,7 +1644,7 @@ INSTALLFIRST
         first_config
         FIRST_LOG_FROM=$(($(venue_log | wc -l) + 1))
         : > "$T/start.log"
-        ROLL_AFTER=$(start_event_cursor)
+        mark_events
         if [ "$1" = delayed ]; then start_venue "${2:-$T/reboot-ok}" --grace 12
         else start_venue "${2:-$T/reboot-ok}" --grace 4; fi
     }
@@ -1809,7 +1832,7 @@ WEBHOOK
             '.sinks=[{url:$url,body:"{\"event\":\"{{event}}\",\"text\":\"{{msg}}\"}"}]' \
             "$ROLL_PROJECT/anchorbolt.json" > "$ROLL_PROJECT/config-next"
         mv "$ROLL_PROJECT/config-next" "$ROLL_PROJECT/anchorbolt.json"
-        ROLL_AFTER=$(start_event_cursor)
+        mark_events
         : > "$T/start.log"
         start_venue "$T/reboot-ok" --grace 4
         cp "$ROLL_PROJECT/bad-app" "$VENUE_APP.prev"
@@ -1864,7 +1887,8 @@ cat > "$T/plain-exit127/app" <<'EXIT127'
 exit 127
 EXIT127
 chmod +x "$T/plain-exit127/app"
-ROLL_AFTER=$(start_event_cursor)
+use_app smoke-exit127
+mark_events
 FIRST_LOG_FROM=$(($(venue_log | wc -l) + 1))
 (
     cd "$T/plain-exit127" || exit 1
@@ -1880,10 +1904,11 @@ check "6h2. plain exit 127 logs giving up" grep -Fq 'app failed to exec (bad pat
     <<<"$(venue_log | tail -n "+$FIRST_LOG_FROM")"
 check "6h2. plain exit 127 sends down" jq -e \
     '[.alerts[] | select(.event == "down" and (.text | contains("giving up")))] | length == 1' \
-    <<<"$(curl -sf --max-time 2 "$URL/api/alert/smoke?after=$ROLL_AFTER")"
+    <<<"$(rollback_events)"
 
 if [ "$ROLL_PROBE" = 0 ]; then
     log "6h2. an update waits for the last update's first-run check"
+    use_app smoke-rollback "$ROLL_TOKEN"
     rollback_copy "$ROLL_PROJECT/second-app" '\nAB_WAIT_SECOND\n'
     ROLL_SECOND_SUM=$(rollback_sum "$ROLL_PROJECT/second-app")
     check "6h2. the two updates install different files" [ "$ROLL_SECOND_SUM" != "$ROLL_NEW_SUM" ]
@@ -2090,10 +2115,11 @@ DEFAULTCLI
     jq -n --arg wrapper "$ROLL_PROJECT/run-child" --arg fake "$T/app/mcpapp" \
         --arg project "$ROLL_PROJECT" \
         '{args:["--noprofile","--norc",$wrapper,$fake,$project]}' > "$ROLL_PROJECT/anchorbolt.json"
+    use_app smoke-default
     VENUE_APP=$ROLL_PROJECT/bin/app
     VENUE_START_DIR=$ROLL_PROJECT
     FIRST_LOG_FROM=$(($(venue_log | wc -l) + 1))
-    ROLL_AFTER=$(start_event_cursor)
+    mark_events
     : > "$T/start.log"
     PATH="$T/default-tools:$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file \
         start_venue "$T/reboot-ok" --grace 4
@@ -2177,6 +2203,7 @@ env > "$T/reboot-environment"
 exec "$T/reboot-ok"
 EOF
 chmod +x "$T/reboot-environment-hook"
+use_app smoke-env
 VENUE_APP=$ENV_PROJECT/bin/mcpapp
 VENUE_START_DIR=$ENV_PROJECT
 export APP_ENV_REPORT=$T/app-environment.json APP_AUTH_REPORT=$T/app-authentication
@@ -2221,14 +2248,14 @@ environment_reboot_clean() {
 }
 environment_update_finished() {
     # Wait for the failed step to finish before asking for a reboot.
-    curl -sf --max-time 2 "$URL/api/log/smoke?after=$ENV_LOG_AFTER" |
+    curl -sf --max-time 2 "$URL/api/log/$APP_ID?after=$ENV_LOG_AFTER" |
         jq -e '[.lines[] | select(.text | contains("update FAILED (exit 1)"))] | length > 0' >/dev/null
 }
 for env_mode in disk no-disk; do
     ENV_MARKER=environment-step-$env_mode
     jq -n --arg step "./check-environment $env_mode" '{update:[$step]}' > "$ENV_PROJECT/anchorbolt.json"
     rm -f "$APP_ENV_REPORT" "$APP_AUTH_REPORT" "$T/reboot-environment"
-    ENV_LOG_AFTER=$(curl -sf --max-time 2 "$URL/api/log/smoke" | jq -er '.next')
+    ENV_LOG_AFTER=$(curl -sf --max-time 2 "$URL/api/log/$APP_ID" | jq -er '.next')
     ENV_NO_DISK=0
     [ "$env_mode" != no-disk ] || ENV_NO_DISK=1
     ANCHORBOLT_TOKEN=smoke-environment-dummy-A TRUSSC_MCP_TOKEN=smoke-environment-dummy-B \
@@ -2259,6 +2286,7 @@ done
 # A fresh executable path has no saved identity to mask a lost environment token.
 mkdir -p "$ENV_PROJECT/env-only"
 cp "$T/app/mcpapp" "$ENV_PROJECT/env-only/mcpapp"
+use_app smoke-env-only
 VENUE_APP=$ENV_PROJECT/env-only/mcpapp
 rm -f "$APP_ENV_REPORT" "$APP_AUTH_REPORT"
 ANCHORBOLT_TOKEN=$TOKEN TRUSSC_MCP_TOKEN=smoke-environment-dummy-B \
@@ -2274,6 +2302,7 @@ log "6j. an empty ANCHORBOLT_TOKEN counts as not set"
 EMPTY_DIR=$ENV_PROJECT/empty-token
 mkdir -p "$EMPTY_DIR"
 cp "$T/app/mcpapp" "$EMPTY_DIR/mcpapp"
+use_app smoke-empty
 VENUE_APP=$EMPTY_DIR/mcpapp
 VENUE_START_DIR=$EMPTY_DIR
 printf '%s\n' '{}' > "$EMPTY_DIR/anchorbolt.json"
@@ -2306,6 +2335,7 @@ check "6j. saved identity: its token is used" token_venue_live
 stop_venue
 
 log "7. a reboot command that hangs or is not permitted"
+use_app smoke "$SMOKE_TOKEN"
 VENUE_APP=$T/app/mcpapp
 VENUE_START_DIR=$T/app
 ENTRY_CONFIG=$T/app/anchorbolt.json
@@ -2331,6 +2361,8 @@ r=$(cmd '{"action":"reboot"}')
 check "7b. Access denied uses the platform's failure text" jq -e --arg text "$reboot_failure_expected" '.ok == false and .error == $text' <<<"$r"
 check "7b. app returns after permission failure" wait_app "$old"
 stop_venue
+# An event sent again could pass for a new one in the checks above.
+check "no venue sent its records again since 6h" [ "$(resend_count)" = "$RESENDS_BEFORE" ]
 stop_serve
 
 
