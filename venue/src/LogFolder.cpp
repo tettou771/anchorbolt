@@ -73,33 +73,65 @@ bool validMark(const Json& j) {
 bool step(detail::LogFolderStep at, const fs::path& path) {
     return !detail::logFolderForTest || detail::logFolderForTest(at, path);
 }
-string checkLogDirectory(const fs::path& folder, bool made) {
+string checkLogDirectory(const fs::path& folder, const fs::path& logDir, bool made, string& notice) {
     const string subject = "the folder of this app in it";
 #ifdef _WIN32
     (void)made;
+    (void)logDir;
+    (void)notice;
     error_code ec;
     auto status = fs::symlink_status(folder, ec);
     if (fs::is_symlink(status)) return subject + " is a link";
     if (ec || !fs::is_directory(status)) return subject + " is not a directory";
 #else
+    auto checkedStat = [](const char* what, struct stat& st) {
+        if (detail::logFolderStatForTest) detail::logFolderStatForTest(what, st);
+    };
+    struct stat base{};
+    bool haveBase = ::stat(logDir.c_str(), &base) == 0; // Follow a link chosen as --log-dir.
+    if (haveBase) checkedStat("dir", base);
     int fd = ::open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         struct stat st{};
         if (::lstat(folder.c_str(), &st) != 0) return subject + " cannot be checked";
+        checkedStat("folder", st);
         if (S_ISLNK(st.st_mode)) return subject + " is a link";
         if (!S_ISDIR(st.st_mode)) return subject + " is not a directory";
-        return subject + (st.st_uid != geteuid() ? " belongs to another user" : " cannot be opened");
+        return subject + (st.st_uid != geteuid() && (!haveBase || st.st_uid != base.st_uid)
+                          ? " belongs to another user" : " cannot be opened");
     }
+    struct Close { int fd; ~Close() { ::close(fd); } } opened{fd};
     step(detail::LogFolderStep::BeforeMode, folder);
     // Work on the opened directory so a replacement link cannot change its target's mode.
-    if (made) ::fchmod(fd, 0700 | (0055 & ~g_inheritedUmask));
+    // A set-group-ID bit inherited from --log-dir stays: it gives the files its group.
+    const mode_t wanted = 0700 | (0055 & ~g_inheritedUmask);
     struct stat st{};
-    bool read = ::fstat(fd, &st) == 0;
-    ::close(fd);
-    if (!read) return subject + " cannot be checked";
+    if (::fstat(fd, &st) != 0) return subject + " cannot be checked";
+    if (made && (!detail::logFolderChmodForTest || detail::logFolderChmodForTest())) {
+        ::fchmod(fd, wanted | (st.st_mode & S_ISGID));
+        if (::fstat(fd, &st) != 0) return subject + " cannot be checked";
+    }
+    checkedStat("folder", st);
     if (!S_ISDIR(st.st_mode)) return subject + " is not a directory";
-    if (st.st_uid != geteuid()) return subject + " belongs to another user";
-    if (st.st_mode & 0022) return subject + " can be written by other users";
+    if (made && (st.st_mode & 0777) != wanted)
+        notice = "the mode of the log folder cannot be set on this disk";
+    if (st.st_uid != geteuid() && (!haveBase || st.st_uid != base.st_uid)) {
+        // Mapped users may own new files under a different uid on this disk.
+        auto name = ".owner-" + randomId();
+        int probe = ::openat(fd, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (probe < 0) return subject + " belongs to another user";
+        struct stat created{};
+        bool readProbe = ::fstat(probe, &created) == 0;
+        ::close(probe);
+        bool removed = ::unlinkat(fd, name.c_str(), 0) == 0;
+        if (readProbe) checkedStat("temporary file", created);
+        if (!readProbe || !removed || st.st_uid != created.st_uid) return subject + " belongs to another user";
+    }
+    // A sticky base protects its entries, not files inside a writable child.
+    bool writableBase = haveBase && !(base.st_mode & S_ISVTX);
+    if (((st.st_mode & S_IWOTH) && !(writableBase && (base.st_mode & S_IWOTH))) ||
+        ((st.st_mode & S_IWGRP) && !(writableBase && (base.st_mode & S_IWGRP) && st.st_gid == base.st_gid)))
+        return subject + " can be written by other users";
 #endif
     return {};
 }
@@ -155,8 +187,10 @@ LogFolderResult openLogFolder(const fs::path& parent, const Json& wanted, PortLo
         bool made = fs::create_directories(parent, ec);
         if (ec) return {{}, ec.message()};
         if (!step(Step::ParentCreated, parent)) return {{}, "log folder open interrupted"};
+        const auto logDir = parent.parent_path();
+        string notice;
         if (belowLogDir) {
-            auto reason = checkLogDirectory(parent, made);
+            auto reason = checkLogDirectory(parent, logDir, made, notice);
             if (!reason.empty()) return {{}, reason};
         }
         bool local = jsafe::boolean(wanted, "local");
@@ -171,7 +205,7 @@ LogFolderResult openLogFolder(const fs::path& parent, const Json& wanted, PortLo
             highest = max(highest, n); // Files and abandoned folders also take a number.
             auto status = it->symlink_status(ec);
             if (ec) { ec.clear(); continue; }
-            if (belowLogDir && fs::is_symlink(status)) return {{}, checkLogDirectory(it->path(), false)};
+            if (belowLogDir && fs::is_symlink(status)) return {{}, checkLogDirectory(it->path(), logDir, false, notice)};
             if (fs::is_directory(status)) folders.emplace(n, it->path());
         }
         if (ec) return {{}, ec.message()};
@@ -184,10 +218,10 @@ LogFolderResult openLogFolder(const fs::path& parent, const Json& wanted, PortLo
                 !mark.contains("local") && mark["server"] == wanted["server"] && mark["token"] == wanted["token"]);
             if (matches) {
                 if (belowLogDir) {
-                    auto reason = checkLogDirectory(folder, false);
+                    auto reason = checkLogDirectory(folder, logDir, false, notice);
                     if (!reason.empty()) { releaseLogFolder(lock); return {{}, reason}; }
                 }
-                return {folder, {}};
+                return {folder, {}, notice};
             }
             releaseLogFolder(lock);
         }
@@ -202,7 +236,7 @@ LogFolderResult openLogFolder(const fs::path& parent, const Json& wanted, PortLo
             }
             if (!step(Step::Created, folder)) return {{}, "log folder open interrupted"};
             if (belowLogDir) {
-                auto reason = checkLogDirectory(folder, true);
+                auto reason = checkLogDirectory(folder, logDir, true, notice);
                 if (!reason.empty()) return {{}, reason};
             }
             if (lockLogFolder(folder, lock) == FolderLock::Busy) continue;
@@ -214,7 +248,7 @@ LogFolderResult openLogFolder(const fs::path& parent, const Json& wanted, PortLo
                 return {{}, "cannot write log folder mark"};
             }
             if (!step(Step::Marked, folder)) { releaseLogFolder(lock); return {{}, "log folder open interrupted"}; }
-            return {folder, {}};
+            return {folder, {}, notice};
         }
         return {{}, "log folder numbers exhausted"};
     } catch (const system_error& e) {

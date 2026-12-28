@@ -393,6 +393,21 @@ for obstruction in file mode link writable; do
     stop_server
 done
 
+# A disk that shows everything as writable for all, as FAT does.
+new_case i-open
+D=$CASE/shared
+PUBLIC=$(ab_log_folder "$D" "$A")
+mkdir -p "$PUBLIC"; chmod 777 "$D" "$(dirname "$PUBLIC")" "$PUBLIC"
+ab_log_folder_mark "$PUBLIC" "$URL" "$(cat "$CASE/a.token")" || exit 1
+chmod 777 "$(dirname "$PUBLIC")" "$PUBLIC"
+start_server
+start_app a "$A" open 30 "$D" "$MCP_A" 1; beat
+stop_app "$START_PID" "$RUN"
+settle 'i. open'
+check 'i. open: a folder as open as --log-dir itself is used' \
+    sh -c 'ls "$1"/app-*.log >/dev/null && ! grep -q "Logs and records are kept" "$2"' sh "$PUBLIC" "$RUN/console.log"
+stop_server
+
 if [ "$(id -u)" = 0 ]; then
     result SKIP 'i. memory fallback (root ignores directory write modes)'
 else

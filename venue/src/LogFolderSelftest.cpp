@@ -17,6 +17,10 @@ struct TestFolder {
     fs::path path;
     ~TestFolder() {
         detail::logFolderForTest = {};
+#ifndef _WIN32
+        detail::logFolderStatForTest = {};
+        detail::logFolderChmodForTest = {};
+#endif
         if (!path.empty()) { error_code ec; fs::remove_all(path, ec); }
     }
 };
@@ -328,6 +332,7 @@ int cmdLogFolderSelftest(const vector<string>&) {
         linked = openLogFolder(linkedLogs, a, holder.lock, true);
         expect("linked logs refused", linked.folder.empty() && linked.error == "the folder of this app in it is a link");
         expect("linked logs target unchanged", mode(linkTarget) == 0700 && fs::is_empty(linkTarget));
+        chmod(root.c_str(), 0755); // The chosen --log-dir gives no writable-mode exception here.
         for (auto permissions : {0775, 0757}) {
             auto parent = root / ("writable-parent-" + to_string(permissions));
             fs::create_directory(parent);
@@ -342,6 +347,117 @@ int cmdLogFolderSelftest(const vector<string>&) {
         auto rejected = openLogFolder(writable, a, holder.lock, true);
         expect("matching writable logs refused", rejected.folder.empty() && rejected.error == "the folder of this app in it can be written by other users");
         expect("matching writable logs unchanged", mode(writableLogs) == 0770 && readLogFolderMark(writableLogs) == a);
+        const uid_t user = geteuid(), x = user == 12345 ? 12346 : 12345, y = x + 1;
+        const string ownerError = "the folder of this app in it belongs to another user";
+        const string writeError = "the folder of this app in it can be written by other users";
+        const string modeNotice = "the mode of the log folder cannot be set on this disk";
+        struct Disk {
+            string name;
+            mode_t baseMode, folderMode;
+            uid_t baseOwner, folderOwner, fileOwner;
+            gid_t baseGroup, folderGroup;
+            string error;
+        };
+        for (const auto& disk : vector<Disk>{
+            {"fat", 0777, 0777, x, x, x, 42, 42, {}},
+            {"fixed-owner", 0755, 0755, x, x, user, 42, 43, {}},
+            {"mapped-owner", 0755, 0755, y, x, x, 42, 43, {}},
+            {"foreign-sticky", 01777, 0755, 0, x, user, 42, 42, ownerError},
+            {"own-sticky", 01777, 0777, 0, user, user, 42, 42, writeError},
+            {"wide-folder", 0755, 0777, user, user, user, 42, 42, writeError},
+            {"same-group", 0775, 0775, user, user, user, 42, 42, {}},
+            {"other-group", 0775, 0775, user, user, user, 42, 43, writeError},
+            {"others-only", 0757, 0757, user, user, user, 42, 43, {}},
+            {"private-sticky", 01777, 0755, 0, user, user, 42, 42, {}},
+            {"unmapped-owner", 0755, 0755, y, x, user, 42, 42, ownerError}
+        }) {
+            // Exercise both the install folder and matching logs against --log-dir itself.
+            for (bool existingLogs : {false, true}) {
+                auto parent = root / (disk.name + (existingLogs ? "-logs" : "-install"));
+                if (existingLogs) open(parent);
+                int probes = 0, folders = 0;
+                bool checkingLogs = false;
+                detail::logFolderForTest = [&](Step s, const fs::path& p) {
+                    if (s == Step::BeforeMode) checkingLogs = p != parent;
+                    return true;
+                };
+                detail::logFolderStatForTest = [&](const char* what, struct stat& st) {
+                    string part = what;
+                    if (part == "temporary file") {
+                        ++probes;
+                        st.st_uid = disk.fileOwner;
+                    } else if (part == "dir") {
+                        st.st_uid = disk.baseOwner; st.st_gid = disk.baseGroup;
+                        st.st_mode = (st.st_mode & ~07777) | disk.baseMode;
+                    } else {
+                        ++folders;
+                        st.st_uid = existingLogs && !checkingLogs ? user : disk.folderOwner;
+                        st.st_gid = disk.folderGroup;
+                        st.st_mode = (st.st_mode & ~07777) | (existingLogs && !checkingLogs ? 0755 : disk.folderMode);
+                    }
+                };
+                // FAT can report success or failure for chmod while keeping a fixed mode.
+                if (disk.name == "fat") detail::logFolderChmodForTest = [] { return false; };
+                auto r = openLogFolder(parent, a, holder.lock, true);
+                holder.release();
+                expect(disk.name + " decision", r.error == disk.error &&
+                    (disk.error.empty() ? r.folder == parent / "logs" : r.folder.empty()));
+                expect(disk.name + " creation notice", r.notice ==
+                    (!existingLogs && disk.error.empty() && disk.folderMode != 0755 ? modeNotice : ""));
+                if (disk.error.empty()) {
+                    auto again = openLogFolder(parent, a, holder.lock, true);
+                    holder.release();
+                    expect(disk.name + " same folder without notice", again.folder == r.folder &&
+                        again.error.empty() && again.notice.empty());
+                }
+                int expectedProbes = disk.folderOwner != user && disk.folderOwner != disk.baseOwner
+                    ? (existingLogs ? (disk.error.empty() ? 2 : 1) : folders) : 0;
+                expect(disk.name + " probes only for mapped ownership", probes == expectedProbes);
+                for (const auto& e : fs::recursive_directory_iterator(parent))
+                    expect(disk.name + " no probe left", e.path().filename() == "logs" ||
+                        e.path().filename() == "mark.json" || e.path().filename() == "in-use.lock");
+                detail::logFolderForTest = {};
+                detail::logFolderStatForTest = {};
+                detail::logFolderChmodForTest = {};
+            }
+        }
+        if (user != 0) {
+            auto parent = root / "probe-denied";
+            fs::create_directory(parent);
+            chmod(parent.c_str(), 0500);
+            int probes = 0;
+            detail::logFolderStatForTest = [&](const char* what, struct stat& st) {
+                string part = what;
+                st.st_uid = part == "dir" ? y : x;
+                if (part == "temporary file") ++probes;
+            };
+            auto r = openLogFolder(parent, a, holder.lock, true);
+            detail::logFolderStatForTest = {};
+            chmod(parent.c_str(), 0700);
+            expect("failed owner probe refused", r.folder.empty() && r.error == ownerError && probes == 0);
+            expect("failed owner probe leaves nothing", fs::is_empty(parent));
+        }
+        auto baseTarget = root / "base-target", baseLink = root / "base-link";
+        fs::create_directory(baseTarget);
+        chmod(baseTarget.c_str(), 0777);
+        fs::create_directory_symlink(baseTarget, baseLink);
+        auto linkedInstall = baseLink / "install";
+        fs::create_directory(linkedInstall);
+        chmod(linkedInstall.c_str(), 0777);
+        auto followed = openLogFolder(linkedInstall, a, holder.lock, true);
+        holder.release();
+        expect("log-dir link followed for permissions", followed.folder == linkedInstall / "logs" && followed.error.empty());
+        auto groupDir = root / "group-dir";
+        fs::create_directory(groupDir);
+        chmod(groupDir.c_str(), 02755);
+        fs::create_directory(groupDir / "plain");
+        struct stat plain{}, made{};
+        ::stat((groupDir / "plain").c_str(), &plain);
+        auto grouped = openLogFolder(groupDir / "install", a, holder.lock, true);
+        holder.release();
+        ::stat(grouped.folder.c_str(), &made);
+        expect("inherited set-group-ID bit is kept", (made.st_mode & 07777) == (0755 | (plain.st_mode & S_ISGID)) &&
+               grouped.notice.empty());
         for (const auto& [inherited, permissions] : vector<pair<mode_t, mode_t>>{{022, 0755}, {027, 0750}, {077, 0700}, {002, 0755}}) {
             g_inheritedUmask = inherited;
             auto parent = root / ("umask-" + to_string(inherited));

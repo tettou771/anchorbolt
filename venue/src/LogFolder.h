@@ -4,6 +4,9 @@
 #include <functional>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace startimpl {
 struct PortLock;
@@ -18,6 +21,7 @@ int logFolderNumber(const std::string& name, bool local);
 struct LogFolderResult {
     std::filesystem::path folder;
     std::string error;
+    std::string notice;
 };
 LogFolderResult openLogFolder(const std::filesystem::path& parent, const tc::Json& wanted,
                              PortLock& lock, bool belowLogDir = false) noexcept;
@@ -26,6 +30,11 @@ namespace detail {
 // Returning false simulates a stop; BeforeMark simulates a failed mark write.
 enum class LogFolderStep { ParentCreated, BeforeMode, BeforeCreate, Created, Locked, BeforeRead, BeforeMark, Marked };
 inline thread_local std::function<bool(LogFolderStep, const std::filesystem::path&)> logFolderForTest;
+#ifndef _WIN32
+// The checked --log-dir, opened folder, and owner probe, respectively.
+inline thread_local std::function<void(const char* what, struct stat&)> logFolderStatForTest;
+inline thread_local std::function<bool()> logFolderChmodForTest;
+#endif
 }
 int cmdLogFolderSelftest(const std::vector<std::string>& args);
 } // namespace startimpl

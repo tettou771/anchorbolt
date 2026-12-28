@@ -527,6 +527,10 @@ int cmdStart(const vector<string>& args) {
             g_store = newMemoryStore((int64_t)kNoDiskDefaultMB * 1048576, opt.spoolKeepDays,
                                     !opt.serverUrl.empty(), initialSpoolId);
         }
+        if (!opened.notice.empty()) {
+            logNotice("anchorbolt") << opened.notice;
+            eventLog(opened.notice, false);
+        }
         if (!reason.empty()) {
             logFallbackNote = "Logs and records are kept " + string(opened.folder.empty() ?
                 "in memory for this run" : "in the state log folder for this run") + ": " + reason;
