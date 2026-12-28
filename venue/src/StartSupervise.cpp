@@ -137,11 +137,7 @@ struct SuperviseState {
     }
 
     void pollInbox() {
-        for (const auto& event : takeSuperviseEvents()) {
-            if (event.kind == "note") {
-                if (in.push) in.push->alert(event.kind, event.text);
-            } else fireEvent(event.kind, event.text);
-        }
+        for (const auto& text : takeSuperviseAlerts()) fireEvent("alert", text);
         if (opt.noDisk) return; // Leave even an existing inbox entirely untouched.
         auto now = chrono::steady_clock::now();
         if (now - lastInboxPoll < chrono::seconds(opt.pollSec())) return;

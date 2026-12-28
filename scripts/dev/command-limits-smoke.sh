@@ -1784,7 +1784,7 @@ INSTALLFIRST
         first_reset immediate
         stop_venue
         # A real sink accepts every event; a stop event proves it was connected
-        # and flushes pending notifications before the absence check.
+        # and flushes pending notifications before the count.
         python3 -I - "$OTHER_MCP_PORT" "$ROLL_PROJECT/webhooks" <<'WEBHOOK' &
 import http.server, sys
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -1818,20 +1818,20 @@ WEBHOOK
         check "6h2. backup failure older prev unchanged" [ "$(rollback_sum "$VENUE_APP.prev")" = "$prev_sum" ]
         check "6h2. backup failure same live pid" [ "$(app_pid)" = "$old" ]
         check "6h2. backup failure still healthy" rollback_healthy
-        check "6h2. backup failure note delivered" ab_wait_until 8 rollback_event note "$failure" 1
+        check "6h2. backup failure alert delivered" ab_wait_until 8 rollback_event alert "$failure" 1
         check "6h2. backup failure logged once" [ "$(first_log_count "$failure")" = 1 ]
         r=$(cmd '{"action":"update"}')
         check "6h2. writable directory accepts later update" jq -e '.ok == true' <<<"$r"
         check "6h2. later update runs its step" ab_wait_until 3 test -e "$ROLL_PROJECT/step-ran"
         check "6h2. later update verified" ab_wait_until 12 rollback_event update 'update verified:' 1
         stop_venue
-        check "6h2. exactly one backup failure note, no alert" jq -e --arg text "$failure" \
-            '([.alerts[] | select(.event == "note" and .text == $text)] | length) == 1 and
-             ([.alerts[] | select(.event == "alert" and (.text | startswith("update not started:")))] | length) == 0' \
+        check "6h2. exactly one backup failure alert, no note" jq -e --arg text "$failure" \
+            '([.alerts[] | select(.event == "alert" and .text == $text)] | length) == 1 and
+             ([.alerts[] | select(.event == "note" and (.text | startswith("update not started:")))] | length) == 0' \
             <<<"$(rollback_events)"
         check "6h2. webhook sink received stop" grep -q '"event":"stop"' "$ROLL_PROJECT/webhooks"
-        check "6h2. backup failure never sent to local webhook" \
-            sh -c '! grep -qF "current binary could not be kept" "$1"' sh "$ROLL_PROJECT/webhooks"
+        check "6h2. backup failure sent to local webhook once" \
+            [ "$(grep -F '"event":"alert"' "$ROLL_PROJECT/webhooks" | grep -Fc "$failure")" = 1 ]
         kill -TERM "$hook_pid"; wait "$hook_pid" 2>/dev/null
 
         ANCHORBOLT_TEST_BACKUP_DELAY_MS=11000 first_reset immediate

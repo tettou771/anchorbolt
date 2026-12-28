@@ -8,19 +8,19 @@ namespace startimpl {
 
 namespace {
 mutex eventMutex;
-vector<SuperviseEvent> pendingEvents;
+vector<string> pendingAlerts;
 }
 
-void queueSuperviseEvent(const string& kind, const string& text) {
+void queueSuperviseAlert(const string& text) {
     lock_guard<mutex> lock(eventMutex);
-    pendingEvents.push_back({kind, text});
+    pendingAlerts.push_back(text);
 }
 
-vector<SuperviseEvent> takeSuperviseEvents() {
+vector<string> takeSuperviseAlerts() {
     lock_guard<mutex> lock(eventMutex);
-    vector<SuperviseEvent> events;
-    events.swap(pendingEvents);
-    return events;
+    vector<string> alerts;
+    alerts.swap(pendingAlerts);
+    return alerts;
 }
 
 FirstRunDecision firstRunDecision(bool pending, bool healthy, FirstRunEnd end, bool backupMade) {
@@ -280,7 +280,6 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         mutex mu;
         condition_variable cv;
         bool done = false;
-        bool answeredStarted = false;
         bool released = false; // only the update thread reads or writes this
         string reason;
     };
@@ -317,7 +316,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             if (backup.status == BackupStatus::Failed) {
                 string text = failureText(reason);
                 eventLog(text);
-                queueSuperviseEvent(result->answeredStarted ? "alert" : "note", text);
+                queueSuperviseAlert(text);
                 result->released = true;
                 g_updateRunning = false;
             }
@@ -437,7 +436,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                     result->reason = reason;
                     string text = failureText(reason);
                     eventLog(text);
-                    queueSuperviseEvent(result->answeredStarted ? "alert" : "note", text);
+                    queueSuperviseAlert(text);
                     result->released = true;
                     g_updateRunning = false;
                     result->done = true;
@@ -457,10 +456,8 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
     auto until = chrono::steady_clock::now() + chrono::seconds(10);
     while (!result->done && !g_stop && chrono::steady_clock::now() < until)
         result->cv.wait_for(lock, chrono::milliseconds(100));
-    if (!result->done) {
-        result->answeredStarted = true;
+    if (!result->done)
         return {true, "update started: keeping the current binary first - progress streams into the log"};
-    }
     if (!result->reason.empty()) return {false, failureText(result->reason)};
     return {true, "update started - progress streams into the log; the app restarts only if the build succeeds"};
 }

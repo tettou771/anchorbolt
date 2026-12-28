@@ -336,9 +336,9 @@ string gitHash(const string& projectDir);
 string deriveProjectDir(const fs::path& runPath, const string& cwd);
 struct UpdateStart { bool ok; string text; };
 UpdateStart startUpdateJob(const StartOptions& opt);
-struct SuperviseEvent { string kind, text; };
-void queueSuperviseEvent(const string& kind, const string& text);
-vector<SuperviseEvent> takeSuperviseEvents();
+// Alerts of other threads, sent by the supervision loop.
+void queueSuperviseAlert(const string& text);
+vector<string> takeSuperviseAlerts();
 enum class BackupStatus { Kept, NothingToKeep, Failed };
 struct BinaryBackup { BackupStatus status; string reason; };
 BinaryBackup keepCurrentBinary(const fs::path& binary);

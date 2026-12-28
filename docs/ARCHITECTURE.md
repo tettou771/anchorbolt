@@ -1049,8 +1049,8 @@ never takes the installation down — the build output streams live into the
 dashboard log panel, and the app only restarts onto the new binary on success.
 The previous binary is kept as `<binary>.prev`: a **Roll back** button restores
 it. Before the first step runs, `start` keeps the current binary; when that is not
-possible, the update is not started, and the command's answer and a `note` event say why
-(an `alert` event when keeping it took longer than the answer could wait, 10 s).
+possible, the update is not started, and the command's answer and an `alert` event say why
+(only the event when keeping it took longer than the answer could wait, 10 s).
 
 The new binary has to pass its first run: a healthy reply, or surviving the boot
 grace without one. If it exits before that, or cannot be started at all, the
