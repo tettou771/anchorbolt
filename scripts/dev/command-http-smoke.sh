@@ -1544,8 +1544,13 @@ S=$(stream slow "w=1920&v=s4" "$SLOW_SECS" "$SLOW_DELAY")
 echo "  slow reader: $S"
 S_LOWAT=$S
 check "slow reader with TCP_NOTSENT_LOWAT: all records are step 0" [ "$(jq -c .steps <<<"$S")" = '[0]' ]
-check "a slow reader gets frames skipped, not a backlog ($(jq .skipped <<<"$S") skipped, last ones $(jq .last_age_ms <<<"$S") ms old)" \
-    eval '[ "$(jq .skipped <<<"$S")" -gt 20 ] && { [ "$(ab_os)" = macos ] || [ "$(jq .last_age_ms <<<"$S")" -lt 1500 ]; }'
+if [ "$(ab_os)" = macos ]; then
+    check "a slow reader gets frames skipped ($(jq .skipped <<<"$S") skipped)" [ "$(jq .skipped <<<"$S")" -gt 20 ]
+    result SKIP "a slow reader's last records are under 1500 ms old ($(jq .last_age_ms <<<"$S") ms): the macOS receive buffer holds more than that"
+else
+    check "a slow reader gets frames skipped, not a backlog ($(jq .skipped <<<"$S") skipped, last ones $(jq .last_age_ms <<<"$S") ms old)" \
+        eval '[ "$(jq .skipped <<<"$S")" -gt 20 ] && [ "$(jq .last_age_ms <<<"$S")" -lt 1500 ]'
+fi
 S=$(stream cap "w=640" 32)
 echo "  32 streams open: $S"
 check "32 streams open at once; the 33rd gets 503 (Retry-After 30)" \
@@ -1606,20 +1611,23 @@ C=$(live_codes "abtoken=$OT")
 check "an operator watches: 200 on poll, stream and /view (got $C)" [ "$C" = "200 200 200" ]
 C=$(live_codes "abtoken=$KT")
 check "an admin watches: 200 on poll, stream and /view (got $C)" [ "$C" = "200 200 200" ]
-# An open stream of a dashboard session whose role is lowered to viewer ends.
+# An open stream of a dashboard session whose role is lowered to viewer ends:
+# not before the command starts (BT), and within 4 s of its return (RT). It may
+# end in between, since the command flushes after the change can be read.
 OS=$(curl -s -D - -o /dev/null -X POST -H 'Content-Type: application/json' -d "{\"token\":\"$OT\"}" \
      "$URL/api/login" | tr -d '\r' | grep -io 'abtoken=os-[0-9a-zA-Z_-]*' | head -1)
 STREAM_READY="$T/lower.ready" STREAM_COOKIE="$OS" python3 -I "$T/stream.py" "$PORT" life "w=640&v=s10" 30 > "$T/lower.json" 2>&1 &
 LP=$!; ab_track_pid "$LP"; WATCH_PIDS+=("$LP")
 require "session stream never delivered 21 frames; see $T/lower.json and $T/serve.log" wait_running 30 "$LP" test -e "$T/lower.ready"
+BT=$(ab_date now seconds)
 "$SBIN" token operator new driver --role viewer --data "$DATA" > /dev/null   # same name: the session's role drops
 RT=$(ab_date now seconds)
 ab_wait_or_fail "$LP" 180; wait "$LP"
 S=$(cat "$T/lower.json")
 EA=$(python3 -c "print('%.1f' % ($(jq .ended <<<"$S" 2>/dev/null || echo 0) - $RT))")
-echo "  stream of a session lowered to viewer: $S, ended ${EA}s after the change"
+echo "  stream of a session lowered to viewer: $S, ended ${EA}s after the command returned"
 check "a session's stream ends within 4 s once its role is lowered to viewer (${OS:+session ok}, $(jq .n <<<"$S") frames before, ended after ${EA}s)" \
-    eval '[ -n "$OS" ] && [ "$(jq .status <<<"$S")" = 200 ] && [ "$(jq .n <<<"$S")" -gt 20 ] && le "$EA" 4 && le 0 "$EA"'
+    eval '[ -n "$OS" ] && [ "$(jq .status <<<"$S")" = 200 ] && [ "$(jq .n <<<"$S")" -gt 20 ] && le "$EA" 4 && le "$BT" "$(jq .ended <<<"$S")"'
 "$SBIN" token operator revoke looker --data "$DATA" > /dev/null
 "$SBIN" token operator revoke driver --data "$DATA" > /dev/null
 # A stream is checked again while open: its operator token revoked, it ends.
@@ -1627,14 +1635,15 @@ WT=$("$SBIN" token operator new watcher --role operator --data "$DATA" | grep -o
 STREAM_READY="$T/life.ready" STREAM_COOKIE="abtoken=$WT" python3 -I "$T/stream.py" "$PORT" life "w=640&v=s8" 30 > "$T/life.json" 2>&1 &
 LP=$!; ab_track_pid "$LP"; WATCH_PIDS+=("$LP")
 require "token stream never delivered 21 frames; see $T/life.json and $T/serve.log" wait_running 30 "$LP" test -e "$T/life.ready"
+BT=$(ab_date now seconds)
 "$SBIN" token operator revoke watcher --data "$DATA" > /dev/null
 RT=$(ab_date now seconds)
 ab_wait_or_fail "$LP" 180; wait "$LP"
 S=$(cat "$T/life.json")
 EA=$(python3 -c "print('%.1f' % ($(jq .ended <<<"$S" 2>/dev/null || echo 0) - $RT))")
-echo "  stream of a revoked token: $S, ended ${EA}s after the revoke"
+echo "  stream of a revoked token: $S, ended ${EA}s after the command returned"
 check "a stream whose token is revoked ends within 4 s ($(jq .n <<<"$S") frames before, ended after ${EA}s)" \
-    eval '[ "$(jq .status <<<"$S")" = 200 ] && [ "$(jq .n <<<"$S")" -gt 20 ] && le "$EA" 4 && le 0 "$EA"'
+    eval '[ "$(jq .status <<<"$S")" = 200 ] && [ "$(jq .n <<<"$S")" -gt 20 ] && le "$EA" 4 && le "$BT" "$(jq .ended <<<"$S")"'
 "$SBIN" token operator revoke keeper --data "$DATA" > /dev/null   # open mode again
 stop_venue
 # A serve without TCP_NOTSENT_LOWAT queues seconds of records for a slow
