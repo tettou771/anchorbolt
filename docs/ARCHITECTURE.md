@@ -550,11 +550,14 @@ minute; so do other `400`s and `415`
 (a proxy in front of the server can send them, and an empty `400` does not
 say why; the reply is logged once). A `413` means the batch is too big as
 sent: the venue halves its line count and tries again (the count doubles back
-with each accepted batch). It drops a line only when that line alone is
-refused and is bigger than every request the server took from this process
-before (and it took one; logged with its size; the next batch is a reset);
-otherwise (nothing taken yet, or a request at least as big went through) it
-keeps the line and retries once a minute. Network errors and other `5xx` retry as before.
+with each accepted batch). When a line alone is
+refused, the venue asks with a batch without lines whether small requests are
+taken right now, and if so sends the line once more. It drops the line only when
+it is refused again and is bigger than every request the server took from this
+process (logged with its size; the next batch is a reset); otherwise (even the
+small request is refused, or one at least as big went through) it keeps the line
+and retries once a minute. So a proxy that refuses everything for a while costs no
+line. Network errors and other `5xx` retry as before.
 
 **The wire.** Each batch is `POST /api/v/<id>/log`, JSON, and is answered
 `{"ok": true, "pos": {...}}` with the protocol fields; the 409 is the error `log_moved`

@@ -482,7 +482,7 @@ request（JSON）：
 | `src` | string | — | no（`app`） | `app`（app の `TRUSSC_LOG_FILE`）か `sup`（supervisor の log） |
 | `file` | string | — | yes | venue の日ごとの file の名前、例 `app-2026-12-22.log`。`--no-disk` では `app-mem-<id>.log` |
 | `end` | i64 | byte の位置 | yes | batch は `file` のここで終わる |
-| `lines` | string[] | — | yes | 書かれた通りの、完全な行（改行無し）。時刻は文の中にあればそれ |
+| `lines` | string[] | — | yes | 書かれた通りの、完全な行（改行無し）。時刻は文の中にあればそれ。`lines` も `file` も空、`end` が 0 の時、server は何も保存せず、位置も変えない（小さい request が通るかを venue が尋ねる形） |
 | `prev` | `{file, end}` か `null` | byte の位置 | yes | この batch が続くと venue が思っている server の位置（null = 無し） |
 | `reset` | bool | — | no | `prev` に関わらず受け取る（`--no-disk` の新しい store、行を捨てた後、server の位置が手元に無い時の送り直し） |
 
@@ -707,7 +707,7 @@ data はその場に残ります。venue は error で data を捨てません�
 | `log_moved`（409）、`pos` あり | moved | cursor を `pos` へ動かす（前にも後ろにも）。その場所が手元に無ければ、それより古くない一番古い file から reset として送り直す |
 | `version_mismatch`、または 404 | mismatch | 1回だけ言う。ゆっくり。batch は残す |
 | 401、403 | refused | 1回だけ言う。ゆっくり |
-| 413 | too large | batch の行数を半分にして作り直す。1行だけで断られた時は、その request が、この process から server が受け取ったどの request よりも大きい時（何か1つは受け取っている事）だけ捨て（大きさを log に書き、次の batch は reset）、そうでなければ（まだ何も受け取っていない、または同じ大きさ以上が通っている）残してゆっくり |
+| 413 | too large | batch の行数を半分にして作り直す。1行だけで断られた時は、`lines` も `file` も空の batch で尋ね、server 自身がそれに答えたら（200、409、または server の JSON の別の error）その行をもう1回送る。また断られ、しかもその request が、この process から server が受け取ったどの request よりも大きい時だけ捨て（大きさを log に書き、次の batch は reset）、そうでなければ（小さい request も断られる、または同じ大きさ以上が通っている）残してゆっくり |
 | 400（`unknown_log_source` を含む）、415、この形でない 200 | rejected | 違う返事ごとに1回 log に書く。ゆっくり。batch は残す |
 | 5xx（`storage_full` を含む）、429、返事無し | retry | 次の poll の周期、同じ batch |
 
