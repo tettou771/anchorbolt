@@ -55,6 +55,8 @@ public:
     virtual uint64_t from() const = 0;
     // The position the server confirmed, as saved last time (0 = none).
     virtual uint64_t savedAcked() const = 0;
+    // A different folder has sent since this spool last ran.
+    virtual void resumeAfterAck() {}
     // The newest records the server does not hold yet (live first), at most
     // maxRecs of them (BatchPacker).
     virtual vector<SpoolRec> live(const records::RangeSet& done, size_t maxRecs) = 0;
@@ -91,6 +93,8 @@ struct LogSpan {
     int64_t base = 0, end = 0;
 };
 
+enum class PushKind { Logs, Records };
+
 class VenueStore {
 public:
     virtual ~VenueStore() = default;
@@ -125,7 +129,7 @@ public:
     virtual string readLog(const string& name, int64_t& off, int64_t max) = 0;
     // The server holds `name` up to `end` (the memory store frees it).
     virtual void logDelivered(const string&, int64_t) {}
-    // True when the logs begin with this process (nothing kept from before):
+    // True when neither a cursor nor an accepted id has been saved:
     // the shippers then send from the start and ask the server for a reset.
     virtual bool logsStartFresh() const = 0;
     // Delete log files older than keepDays; `protect` maps a prefix to the
@@ -136,6 +140,10 @@ public:
     virtual Json loadCursor() = 0;
     virtual bool saveCursor(const Json& cursor) = 0;
     virtual string cursorLocation() const = 0;
+    // Before sending: persist resets when returning to a previously used folder.
+    virtual void preparePush(Json&) {}
+    // The server took logs or records under this app id.
+    virtual void acceptedId(const string&, PushKind) {}
 
     // The record spool (created on first use: only a venue with a server has one).
     virtual RecordStore& records() = 0;
@@ -145,6 +153,7 @@ extern VenueStore* g_store;   // defined in Start.cpp
 
 // VenueStore.cpp: the two backends. The caller never destroys the store.
 VenueStore* newMemoryStore(int64_t budgetBytes, int keepDays, bool retain, const string& boot);
-VenueStore* newDiskStore(const fs::path& logDir, int spoolKeepDays, int64_t spoolMaxBytes, const string& initialId);
+VenueStore* newDiskStore(const fs::path& logDir, int spoolKeepDays, int64_t spoolMaxBytes, const string& initialId,
+                         const fs::path& lastLogFolder = {});
 
 } // namespace startimpl

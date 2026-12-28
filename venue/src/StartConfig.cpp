@@ -208,9 +208,7 @@ bool loadConfig(const fs::path& path, StartOptions& opt) {
 // the pairing run and later restarts); the server-assigned id lives INSIDE
 // the file. Read back on later (non-pair) runs as the lowest-priority token
 // source, so an app keeps its token across restarts.
-fs::path platformLogDir(const string& appId);  // defined below
-
-fs::path pairTokenFile(const fs::path& runPath) {
+string installFolderName(const fs::path& runPath) {
     // Key by binary name + a hash of the absolute path, so two same-named apps
     // installed at different paths get distinct token files (no cross-adoption
     // of one app's id/token by another). The name stays in the dir for
@@ -225,7 +223,11 @@ fs::path pairTokenFile(const fs::path& runPath) {
     for (unsigned char c : runPath.string()) { h ^= c; h *= 1099511628211ull; }
     char hex[17];
     snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)h);
-    return platformLogDir(key + "-" + hex) / "anchorbolt.token.json";
+    return key + "-" + hex;
+}
+
+fs::path pairTokenFile(const fs::path& runPath) {
+    return datadir::stateBase() / installFolderName(runPath) / "anchorbolt.token.json";
 }
 
 SavedIdentity loadPairTokenFile(const fs::path& file) {
@@ -403,12 +405,6 @@ bool promptOnboard(StartOptions& opt, const string& intro) {
     return false;
 }
 
-// Platform-conventional log home (CWD-relative defaults break under
-// launchd/systemd, whose cwd is /). --log-dir / config log.dir override.
-fs::path platformLogDir(const string& appId) {
-    return datadir::stateBase() / appId;   // one platform-dir definition (DataDir.h)
-}
-
 // A commented anchorbolt.json to start from: write it out, tweak the app path,
 // and run. The config parser allows // comments, so this round-trips as-is.
 // No "server"/"token"/"id" keys — those are per-install state (like a git
@@ -424,6 +420,8 @@ string configTemplate() {
         "  // \"update\": [\"git pull --ff-only\", \"trusscli update\", \"trusscli build --release --yes\"],\n"
         "  // \"grace\": 120,\n"
         "  // Log directory and retention in days.\n"
+        "  // log.dir puts logs in <dir>/<binary>-<hash>/logs/ (logs-local/ without a fleet server).\n"
+        "  // By default these folders live below the install state folder.\n"
         "  // \"log\": { \"dir\": \"logs\", \"keepDays\": 30 },\n"
         "  // Extra arguments handed to the app on launch.\n"
         "  \"args\": [\"--fullscreen\"],\n"

@@ -514,7 +514,7 @@ Request (JSON):
 | `src` | string | — | no (`app`) | `app` (the app's `TRUSSC_LOG_FILE`) or `sup` (the supervisor's log) |
 | `file` | string | — | yes | the venue's daily file name, e.g. `app-2026-12-22.log`; in `--no-disk` `app-mem-<id>.log` |
 | `end` | i64 | byte offset | yes | the batch ends here in `file` |
-| `lines` | string[] | — | yes | complete lines as written (no newline); any time stamp is inside the text |
+| `lines` | string[] | — | yes | complete lines as written (no newline); any time stamp is inside the text. Empty together with an empty `file` and `end` 0: the server stores nothing and keeps its position (the venue asks this way whether a small request gets through) |
 | `prev` | `{file, end}` or `null` | byte offset | yes | the server position the venue believes this continues (null = none) |
 | `reset` | bool | — | no | take it regardless of `prev` (a fresh `--no-disk` store, after a dropped line, or a resend from a file the server's position is not in) |
 
@@ -752,7 +752,7 @@ own range.
 | `log_moved` (409) with `pos` | moved | moves its cursor to `pos` (back or forward); if that spot is gone locally, resends from the oldest file not older than it, as a reset |
 | `version_mismatch`, or 404 | mismatch | says it once; slowly; the batch is kept |
 | 401, 403 | refused | says once; slowly |
-| 413 | too large | halves the lines per batch and rebuilds it; a single line refused is dropped only when its request is bigger than every request the server took from this process before, and it took one (logged with its size; the next batch is a reset); else (nothing taken yet, or one at least as big went through) kept and tried slowly |
+| 413 | too large | halves the lines per batch and rebuilds it; a single line refused: the venue asks with a batch that has no `lines` and an empty `file`, and if the server answers that itself (200, 409 or another error in its JSON) sends the line once more; it is dropped only when it is refused again and its request is bigger than every request the server took from this process (logged with its size; the next batch is a reset); else (the small one is refused, too, or one at least as big went through) kept and tried slowly |
 | 400 (incl. `unknown_log_source`), 415, a 200 that is not this shape | rejected | logs once per distinct reply; slowly; the batch is kept |
 | 5xx (incl. `storage_full`), 429, no answer | retry | next poll cycle, same batch |
 

@@ -109,6 +109,7 @@ mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
 VLOG=$T/venue-logs
+FLOG=$(ab_log_folder "$VLOG" "$T/app/smokeapp")
 URL=http://127.0.0.1:$PORT          # the dashboard side: straight to serve
 VURL=http://127.0.0.1:$PROXY_PORT   # the venue side: through the proxy
 MARK=$T/reboot-marker
@@ -531,7 +532,7 @@ timed() {  # $1 = JSON body; prints "<seconds> <reply>"
 le() { python3 -c "import sys; sys.exit(0 if float('${1:-99}') <= float('$2') else 1)"; }
 okr() { [ "$(jq -r .ok <<<"$1" 2>/dev/null)" = true ]; }
 ncalls() { grep -c "\"tool\": \"$1\"" "$T/calls.jsonl" 2>/dev/null || true; }
-venue_log() { cat "$VLOG"/anchorbolt-*.log 2>/dev/null; }
+venue_log() { cat "$FLOG"/anchorbolt-*.log 2>/dev/null; }
 quiet() { sleep 32; }   # past the venue's fast poll and the server's watched hint
 
 # ---------------------------------------------------------------------------
@@ -616,7 +617,7 @@ ab_wait_or_fail $QPID 180; wait $QPID
 check "the queued call was denied ($AP)" grep -q 'denied by' "$T/queued.json"
 # Freeze the venue positions now; absence is meaningful only after these
 # bytes/records have reached the server (new output may continue meanwhile).
-python3 -I - "$VLOG" "$T/positions.json" <<'PYPOS'
+python3 -I - "$FLOG" "$T/positions.json" <<'PYPOS'
 import json, pathlib, sys
 vlog = pathlib.Path(sys.argv[1])
 logs = {}
@@ -636,7 +637,7 @@ for f in (vlog / "spool").glob("rec-*.jsonl"):
             seqs.append(json.loads(line)["seq"])
 json.dump({"logs": logs, "spool": spool["id"], "seqs": seqs}, open(sys.argv[2], "w"))
 PYPOS
-require "could not snapshot venue log/record positions; see $VLOG" test -s "$T/positions.json"
+require "could not snapshot venue log/record positions; see $FLOG" test -s "$T/positions.json"
 positions_covered() {
     python3 -I - "$T/positions.json" "$DATA/apps/smoke" <<'PYCOVER'
 import json, pathlib, sys
@@ -774,7 +775,7 @@ while [ "$(( $(ab_date now ms) - STOP_T0 ))" -lt 30000 ]; do
     fi
     sleep 0.1
 done
-require "live stream never stopped; see $T/start.log and $VLOG" test -n "$STOPPED"
+require "live stream never stopped; see $T/start.log and $FLOG" test -n "$STOPPED"
 check "stream stops within 8 s of the last poll (${STOPPED} ms)" [ "$STOPPED" -le 8000 ]
 
 # JSON from outside is limited in nesting depth; deeper input is treated as malformed.

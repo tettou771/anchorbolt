@@ -905,14 +905,16 @@ class Smoke:
         self.require_two_windows()
         print("  no-window fallback is not observable via fleet API; current venue may retain the valid main ID")
 
-    def local_app_logs(self, app):
-        directory = self.tmp / ("vlog-a" if app == "probe" else "vlog-b")
+    def local_app_logs(self, app, required=True):
+        directory = Path(os.environ["AB_PROBE_LOG_FOLDER" if app == "probe" else "AB_MULTI_LOG_FOLDER"])
+        if required:
+            require(list(directory.glob("app-*.log")), "app log file missing: " + str(directory))
         return "".join(read_text(path) for path in sorted(directory.glob("app-*.log")))
 
     def diagnostics(self):
         for app in ("probe", "multi"):
             print(f"  --- {app} app log tail ---")
-            print("\n".join(self.local_app_logs(app).splitlines()[-18:]))
+            print("\n".join(self.local_app_logs(app, required=False).splitlines()[-18:]))
             print(f"  --- {app} venue log tail ---")
             print("\n".join(read_text(self.venue_log(app)).splitlines()[-25:]))
     def startup_hint(self):

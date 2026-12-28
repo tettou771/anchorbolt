@@ -363,7 +363,7 @@ identity_live() {
 local_ready() { grep -q 'app healthy' "$T/start-local.log" && grep -q '^run [0-9]* line 3$' "$T/start-local.log"; }
 normal_ready() {
     grep -q 'supervisor started' "$DATA"/apps/normal/log-*.jsonl 2>/dev/null &&
-        grep -q 'line 3' "$STATE_BASE"/normal/app-*.log 2>/dev/null
+        grep -q 'line 3' "$ND"/app-*.log 2>/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -487,11 +487,12 @@ NEW=$(comm -13 <(awk '{print $1}' <<<"$BEFORE") <(awk '{print $1}' <<<"$AFTER"))
 echo "  new files: ${NEW:-(none)}"
 check "f. only lock files and refusal record written" only_allowed "$NEW"
 
+ND=$(ab_log_folder "$STATE_BASE" "$T/app4/smokeapp")
 log "g. normal mode (no --no-disk)"
 start_venue "$T/app4" "$T/start-normal.log" --server "$URL" --token "$NTOKEN" --thumb-interval 2 --port "$NORMAL_MCP_PORT"
 wait_venue 30 normal_ready || { result FAIL "normal venue supervisor log/app line 3 never arrived; see $T/start-normal.log and $T/serve.log"; exit 1; }
 stop_venue
-ND=$(ls -d "$STATE_BASE"/normal 2>/dev/null)
+ND=$(ab_log_folder "$STATE_BASE" "$T/app4/smokeapp")
 ls -R "$ND" 2>/dev/null | sed 's/^/  /' | head -20
 check "g. app and supervisor log files" sh -c "ls '$ND'/app-*.log '$ND'/anchorbolt-*.log >/dev/null 2>&1 && grep -q 'line 3' '$ND'/app-*.log"
 check "g. push cursor saved" [ -s "$ND/push-cursor.json" ]

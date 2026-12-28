@@ -190,6 +190,8 @@ stop_serve() {
     ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=
 }
 start_venue() {  # binary, range (empty for old binary)
+    FLOG=$VLOG
+    if [ "$1" = "$BIN" ]; then FLOG=$(ab_log_folder "$VLOG" "$CASE/app/smokeapp"); fi
     rm -f "$APP_PIDFILE"
     (
         if [ -n "$2" ]; then export ANCHORBOLT_TEST_PROTO_RANGE=$2
@@ -226,7 +228,7 @@ logs_stored() { cat "$DATA/apps/$APP"/log-*.jsonl "$DATA/$APP"/log-*.jsonl 2>/de
 hb_count() { cat "$DATA/apps/$APP"/heartbeat-*.jsonl "$DATA/$APP"/heartbeat-*.jsonl 2>/dev/null | ab_count; }
 hb_present() { [ "$(hb_count)" -gt 0 ]; }
 log_count() { cat "$DATA/apps/$APP"/log-*.jsonl "$DATA/$APP"/log-*.jsonl 2>/dev/null | ab_count; }
-spooled() { python3 -I "$HERE/proto-spool-check.py" snapshot "$VLOG" "$CASE/refused.json" "$@"; }
+spooled() { python3 -I "$HERE/proto-spool-check.py" snapshot "$FLOG" "$CASE/refused.json" "$@"; }
 refused() { grep -qF "$MISMATCH" "$CASE/venue.log" && spooled; }
 negotiated() { grep -qF "fleet server protocol: $1 (this venue $2, server $3)" "$CASE/venue.log"; }
 range_text() { if [ "$1" = "$2" ]; then echo "$1"; else echo "$1 to $2"; fi; }
@@ -253,7 +255,7 @@ recover() {  # replacement range; capture identities before stopping the server
     check "$APP: same venue and app survived recovery" eval '[ "$START_PID" = "$pid" ] && kill -0 "$pid" && [ "$(cat "$APP_PIDFILE")" = "$app_pid" ] && supervised'
     check "$APP: dashboard live after recovery" ab_wait_until 15 live
     check "$APP: snapshot of all retained records after recovery" \
-        python3 -I "$HERE/proto-spool-check.py" snapshot "$VLOG" "$CASE/recovered.json"
+        python3 -I "$HERE/proto-spool-check.py" snapshot "$FLOG" "$CASE/recovered.json"
     check "$APP: full recovered spool has no missing or duplicate rows" \
         ab_wait_until 20 python3 -I "$HERE/proto-spool-check.py" verify "$DATA/apps/$APP" "$CASE/recovered.json"
     check "$APP: refusal logged once" test "$(grep -cF "$MISMATCH" "$CASE/venue.log")" = 1
@@ -465,7 +467,7 @@ for OLD in ${OLDS[@]+"${OLDS[@]}"}; do
     start_venue "$OLD" ''
     require 'g. old pair works before cross-version test' ab_wait_until 30 hb_present
     stop_venue
-    python3 -I "$HERE/proto-spool-check.py" snapshot "$VLOG" "$CASE/baseline.json" >/dev/null
+    python3 -I "$HERE/proto-spool-check.py" snapshot "$FLOG" "$CASE/baseline.json" >/dev/null
     H0=$(hb_count); N0=$(log_count)
     stop_serve
     : > "$CASE/venue.log"; : > "$CASE/serve.log"
@@ -489,11 +491,20 @@ for OLD in ${OLDS[@]+"${OLDS[@]}"}; do
     check 'g. old venue still supervised; nothing added to storage' eval 'supervised && [ "$(hb_count)" = "$H0" ] && [ "$(log_count)" = "$N0" ]'
     check 'g. old venue refused heartbeat seq snapshot' spooled "$CASE/baseline.json"
     stop_venue
-    # Upgrade just this venue: its existing spool must drain on this serve.
+    cp "$CASE/refused.json" "$CASE/old-refused.json"
+    # Upgrade just the venue. Its old folder is preserved; the new folder
+    # starts a separate spool and must deliver even with old server positions.
+    NEW_FOLDER=$(ab_log_folder "$VLOG" "$CASE/app/smokeapp")
+    require 'g. inventory old files' python3 -I "$HERE/apps/log_folders.py" inventory "$VLOG" "$(dirname "$NEW_FOLDER")" "$CASE/old-files.json"
     start_venue "$BIN" "$DEFAULT"
-    check 'g. old venue spool delivered after venue upgrade, exactly once' \
+    check 'g. new venue snapshot after upgrade' ab_wait_until 30 spooled
+    # Keep the old refused snapshot separate from the new generation.
+    stop_venue
+    check 'g. new venue content delivered exactly once' \
         ab_wait_until 90 python3 -I "$HERE/proto-spool-check.py" verify "$DATA/apps/$APP" "$CASE/refused.json"
-    stop_venue; stop_serve
+    check 'g. old folder unchanged after upgrade' python3 -I "$HERE/apps/log_folders.py" unchanged "$VLOG" "$(dirname "$NEW_FOLDER")" "$CASE/old-files.json"
+    check 'g. old unsent content was not adopted' python3 -I "$HERE/proto-spool-check.py" absent "$DATA/apps/$APP" "$CASE/old-refused.json"
+    stop_serve
 
     new_case "g-$INDEX-old-server"
     start_serve "$OLDSERVE" ''
@@ -688,7 +699,7 @@ check 'h. real downgrade names the rejected number in both logs' \
 check 'h. real downgrade negotiates again without a venue restart' \
     ab_wait_until 90 negotiated "$NEXT" "$(range_text "$AB_PROTO" "$NEXT2")" "$(range_text "$AB_PROTO" "$NEXT")"
 check 'h. real downgrade reports recovery' ab_wait_until 10 grep -qF "$RECOVERED" "$CASE/venue.log"
-check 'h. real downgrade snapshot' python3 -I "$HERE/proto-spool-check.py" snapshot "$VLOG" "$CASE/recovered.json"
+check 'h. real downgrade snapshot' python3 -I "$HERE/proto-spool-check.py" snapshot "$FLOG" "$CASE/recovered.json"
 check 'h. real downgrade delivers every captured record and line exactly once' \
     ab_wait_until 90 python3 -I "$HERE/proto-spool-check.py" verify "$DATA/apps/$APP" "$CASE/recovered.json"
 check 'h. real downgrade refusal logged once by venue' test "$(grep -cF "$MISMATCH" "$CASE/venue.log")" = 1

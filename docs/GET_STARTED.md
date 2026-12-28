@@ -610,13 +610,15 @@ There's no `id` or `server` key — the id comes from the token, and the URL giv
 once with `--server` is remembered with it. `tokenFile` points at a
 gitignored file holding the `tc-...` token; or pair once (step 8) and omit it.
 
-Logs go to the platform-conventional place by default (`~/Library/Logs/anchorbolt/<id>/`
-on macOS, `$XDG_STATE_HOME/anchorbolt/<id>/` on Linux, `%LOCALAPPDATA%\anchorbolt\<id>\`
-on Windows) — which survives a working directory of `/` under launchd/systemd.
-A `--log-dir` (config: `"log": {"dir": "..."}`) belongs to one app: it holds the
-app's and the supervisor's daily log files, the position of what has been sent, and
-the records not yet sent, so with several apps on one machine, give each a directory
-of its own. `start` warns when a log folder is used by another app.
+Logs go to the platform-conventional place by default
+(`~/Library/Logs/anchorbolt/<binary>-<hash>/logs/` on macOS,
+`$XDG_STATE_HOME/anchorbolt/<binary>-<hash>/logs/` on Linux,
+`%LOCALAPPDATA%\anchorbolt\<binary>-<hash>\logs\` on Windows) — which survives a
+working directory of `/` under launchd/systemd. With `--log-dir <dir>` (config:
+`"log": {"dir": "..."}`) they go to `<dir>/<binary>-<hash>/logs/`, so several apps can
+share one directory. With another token or server the folder is `logs-2/`, without a
+fleet server `logs-local/`; the line `supervising …` names it at each start
+([Log folders](ARCHITECTURE.md#log-folders)).
 Wrap `anchorbolt start` in a launchd plist or a systemd unit and you're done;
 AnchorBolt handles the app, launchd/systemd handles AnchorBolt. On a Linux
 desktop, `anchorbolt autostart on` writes that unit for you (step 11).

@@ -93,7 +93,7 @@ struct StartOptions {
     vector<string> appArgs;      // passed to the app verbatim (after --)
     string cwd;                  // working dir (default: the binary's directory)
     string projectDir;           // derived: TrussC project root (git/trusscli home)
-    string logDir;               // empty = platform default (~/Library/Logs/anchorbolt/<id> etc.)
+    string logDir;               // empty = logs below the install's state folder
     int    logKeepDays = 30;     // prune logs older than this (0 = keep forever)
     bool   logKeepSet = false;   // --log-keep / config log.keepDays given
     int    spoolKeepDays = 3;    // record spool cap: drop unsent records older than this...
@@ -357,7 +357,7 @@ bool restorePreviousBinaryWindows(const fs::path& binary, string& reason,
 bool configArgument(const vector<string>& args, fs::path& path);
 bool parseArgs(const vector<string>& args, StartOptions& opt);
 bool loadConfig(const fs::path& path, StartOptions& opt);
-fs::path platformLogDir(const string& appId);
+string installFolderName(const fs::path& runPath);
 fs::path pairTokenFile(const fs::path& runPath);
 
 // A persisted identity for one app install: {id, token, server, path}. Empty

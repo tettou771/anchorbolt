@@ -52,6 +52,7 @@ mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
 VLOG=$T/venue-logs
+FLOG=$(ab_log_folder "$VLOG" "$T/app/smokeapp")
 URL=http://127.0.0.1:$PORT
 SAMPLES=3
 MAX_RESTART_SEC=8     # kill -> new app pid, healthy or frozen server
@@ -109,6 +110,8 @@ start_serve() {
 }
 
 start_venue() {  # extra args
+    FLOG=$(ab_log_folder "$VLOG" "$T/app/smokeapp")
+    case " $* " in *" --no-server "*) FLOG=$(ab_log_folder "$VLOG" "$T/app/smokeapp" local) ;; esac
     "$BIN" start -p "$T/app/smokeapp" --no-screenshots --watchdog-timeout 3 \
         --port "$MCP_PORT" --log-dir "$VLOG" "$@" >> "$T/start.log" 2>&1 &
     START_PID=$!; ab_track_pid "$START_PID"
@@ -130,7 +133,7 @@ wait_app() {  # wait for a registered app pid other than $1; prints it
 }
 app_logging() {
     [ "$(app_pid)" = "$1" ] &&
-        grep -Eq "run=[0-9]+-$1 line [0-9]+" "$VLOG"/app-*.log
+        grep -Eq "run=[0-9]+-$1 line [0-9]+" "$FLOG"/app-*.log
 }
 
 # Kill the app and time until the venue has a new one running. Prints seconds.
@@ -159,7 +162,7 @@ restart_samples() {  # $1 = label; sets WORST
 
 # Every venue app line from the server's first stored one on is stored once, in order.
 verify() {
-    python3 -I - "$1" "$DATA" "$VLOG" "${2:-0}" <<'PY'
+    python3 -I - "$1" "$DATA" "$FLOG" "${2:-0}" <<'PY'
 import glob, json, os, sys
 mode, data, vlog, target = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 srv = []
@@ -206,7 +209,7 @@ venue_live() {
 records_pending() {
     [ "$SECONDS" -ge "$((FROZEN_AT + 3))" ] || return 1
     case $(ps -o stat= -p "$SERVE_PID" 2>/dev/null) in *T*) ;; *) return 1 ;; esac
-    python3 -I - "$VLOG" "$DATA" <<'PY'
+    python3 -I - "$FLOG" "$DATA" <<'PY'
 import json, pathlib, sys
 try:
     spool = pathlib.Path(sys.argv[1]) / "spool"

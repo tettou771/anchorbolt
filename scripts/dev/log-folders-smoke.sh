@@ -1,0 +1,455 @@
+#!/usr/bin/env bash
+# Log folder ownership, resets, crashes and old-layout isolation (Linux/macOS).
+# Usage: log-folders-smoke.sh VENUE [VENUE_0_16_0_OR_OLDER]
+# KEEP=1 retains fixtures and diagnostics. Tokens are never printed.
+set +x
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
+source "$HERE/lib/portable.sh"
+source "$HERE/lib/ports.sh"
+BIN=${1:-}
+OLD=${2:-}
+if [ ! -x "$BIN" ] || { [ -n "$OLD" ] && [ ! -x "$OLD" ]; }; then
+    echo "usage: $0 <anchorbolt binary> [<0.16.0 or older binary>]" >&2
+    exit 2
+fi
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+if [ -n "$OLD" ]; then OLD=$(cd "$(dirname "$OLD")" && pwd)/$(basename "$OLD"); fi
+SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$HERE/../../server" anchorbolt-server)}
+[ -x "$SBIN" ] || { echo "build server/ or set ANCHORBOLT_SERVER" >&2; exit 2; }
+SBIN=$(cd "$(dirname "$SBIN")" && pwd)/$(basename "$SBIN")
+for tool in python3 curl jq; do command -v "$tool" >/dev/null || { echo "needs $tool" >&2; exit 2; }; done
+pick_port PORT MCP_A MCP_B
+T=$(mktemp -d "${TMPDIR:-/tmp}/ab-log-folders.XXXXXX") || exit 2
+T=$(cd "$T" && pwd -P)
+export AB_CHILDREN=$T/children.pids
+: > "$AB_CHILDREN"
+ab_no_remote_desktop "$T" || exit 2
+HELPER=$HERE/apps/log_folders.py
+URL=http://127.0.0.1:$PORT
+SERVE_PID= START_PID=
+FAILS=0 SKIPS=0 RESULTS=()
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+result() {
+    RESULTS+=("$1 $2")
+    log "$1 $2"
+    case $1 in FAIL) FAILS=$((FAILS + 1)) ;; SKIP) SKIPS=$((SKIPS + 1)) ;; esac
+}
+check() { local label=$1; shift; if "$@"; then result PASS "$label"; else result FAIL "$label"; fi; }
+require() { local label=$1; shift; if ! "$@"; then result FAIL "$label"; exit 1; fi; }
+summary() {
+    echo 'summary:'
+    for line in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $line"; done
+    echo "$((${#RESULTS[@]} - FAILS - SKIPS)) passed, $FAILS failed, $SKIPS skipped"
+}
+cleanup() {
+    ab_cleanup_children || return 1
+    chmod -R u+rwX "$T" 2>/dev/null
+    if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
+}
+trap 'rc=$?; summary; cleanup || rc=1; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+py() { python3 -I "$HELPER" "$@"; }
+state_env() {
+    export HOME=$1/home XDG_STATE_HOME=$1/state XDG_CONFIG_HOME=$1/config
+    mkdir -p "$HOME" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME"
+    STATE=$(ab_state_base)
+}
+new_case() {
+    CASE=$T/$1 DATA=$T/$1/data
+    mkdir -p "$CASE/runs" "$CASE/bin"
+    state_env "$CASE"
+    printf '{}\n' > "$CASE/folders.json"
+    A=$CASE/bin/app-a B=$CASE/bin/app-b
+    make_app "$A"; make_app "$B"
+    mint a; mint b
+}
+make_app() {
+    # Environment supplies the helper path, so paths with spaces remain literal.
+    printf '#!/bin/sh\nexec python3 -I "$LF_HELPER" app\n' > "$1"
+    chmod +x "$1"
+}
+mint() {
+    "$SBIN" token agent new "$1" --data "$DATA" > "$CASE/mint.out" 2>&1 || return 1
+    grep -o 'tc-[0-9a-f]*' "$CASE/mint.out" | head -1 > "$CASE/$1.token"
+    chmod 600 "$CASE/$1.token"
+    rm -f "$CASE/mint.out"
+    require "token minted for $1" test -s "$CASE/$1.token"
+}
+server_ready() { kill -0 "$SERVE_PID" 2>/dev/null && curl -sf --max-time 2 -o /dev/null "$URL/"; }
+start_server() {
+    "$SBIN" serve --open --data "$DATA" --port "$PORT" --bind 127.0.0.1 >> "$CASE/server.log" 2>&1 &
+    SERVE_PID=$!; ab_track_pid "$SERVE_PID"
+    require 'server ready' ab_wait_until 30 server_ready
+}
+stop_server() {
+    kill -TERM "$SERVE_PID"
+    ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null
+    SERVE_PID=
+}
+port_free() {
+    python3 -I -c 'import socket, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))' "$1" 2>/dev/null
+}
+# owner, executable, run name, line target, --log-dir (empty = default), port,
+# folder suffix (local, 1, 2), optional older venue. Globals describe this run.
+start_app() {
+    OWNER=$1 APP=$2 RUN=$CASE/runs/$3 COUNT=$4 LOG_DIR=$5 MCP=$6 SUFFIX=$7
+    local venue=${8:-$BIN}
+    # The ports were picked minutes ago and are idle between two starts.
+    if ! port_free "$MCP"; then log "port $MCP was taken by another program"; pick_port MCP; fi
+    mkdir -p "$RUN"
+    printf '%s\n' "$COUNT" > "$RUN/target"
+    if [ "$venue" = "$BIN" ]; then
+        FOLDER=$(ab_log_folder "${LOG_DIR:-$STATE}" "$APP" "$SUFFIX")
+    elif [ -n "$LOG_DIR" ]; then FOLDER=$LOG_DIR
+    else FOLDER=$STATE/$OWNER; fi
+    if [ -n "${EFFECTIVE_FOLDER:-}" ]; then FOLDER=$EFFECTIVE_FOLDER; fi
+    local args=(start -p "$APP" --watchdog-timeout 3 --no-screenshots --port "$MCP")
+    if [ "$SUFFIX" = local ]; then args+=(--no-server)
+    else args+=(--server "$URL" --token "$(cat "$CASE/$OWNER.token")"); fi
+    if [ -n "$LOG_DIR" ]; then args+=(--log-dir "$LOG_DIR"); fi
+    LF_HELPER=$HELPER LF_RUN_DIR=$RUN LF_APP=$OWNER \
+        python3 -I "$HELPER" exec "$venue" "${args[@]}" > "$RUN/console.log" 2>&1 &
+    START_PID=$!; ab_track_pid "$START_PID"
+    printf '%s\n' "$START_PID" > "$RUN/venue.pid"
+    if ! ab_wait_until 40 py ready "$RUN" "$COUNT"; then
+        tail -5 "$RUN/console.log" | sed 's/^/  venue: /'   # e.g. a port somebody else took
+        result FAIL "$3: app wrote numbered lines (see $RUN/console.log)"
+        exit 1
+    fi
+    if [ "$SUFFIX" != local ] && [ "$FOLDER" != memory ]; then
+        require "$3: heartbeat spooled" ab_wait_until 30 py spooled-heartbeat "$FOLDER" "$RUN"
+        if [ "$venue" = "$BIN" ]; then py register "$CASE" "$FOLDER" "$OWNER" || exit 1; fi
+    fi
+}
+stop_app() {  # PID, run directory; snapshots include stop events and app restarts.
+    kill -TERM "$1"
+    ab_wait_or_fail "$1" 30; wait "$1" 2>/dev/null
+    ab_wait_or_fail "$(jq -r .pid "$2/current.json")" 10
+    START_PID=
+    if [ -s "$CASE/folders.json" ] && [ "$(cat "$CASE/folders.json")" != '{}' ]; then
+        require 'capture records after stop' py capture "$CASE"
+    fi
+}
+crash_app() {
+    require 'kill venue process group' py kill-group "$1"
+    ab_wait_or_fail "$1" 15; wait "$1" 2>/dev/null
+    START_PID=
+    require 'capture crash records' py capture "$CASE"
+}
+settle() {
+    local label=$1
+    if ab_wait_until 90 py verify "$CASE" exact; then
+        result PASS "$label: all own content exactly once, no foreign content"
+    else
+        py verify "$CASE" exact
+        result FAIL "$label: delivery or ownership (see $CASE)"
+    fi
+}
+beat() { require "$OWNER: heartbeat reaches server" ab_wait_until 40 py heartbeat "$CASE" "$OWNER" "$RUN"; }
+
+log "temp dir $T"
+log 'a. sequential apps sharing one --log-dir, including unsent A content'
+new_case a
+D=$CASE/shared
+start_server
+start_app a "$A" a-online 40 "$D" "$MCP_A" 1; beat
+stop_app "$START_PID" "$RUN"
+stop_server
+start_app a "$A" a-offline 25 "$D" "$MCP_A" 1
+stop_app "$START_PID" "$RUN"
+start_server
+start_app b "$B" b-online 35 "$D" "$MCP_B" 1; beat
+stop_app "$START_PID" "$RUN"
+start_app a "$A" a-return 20 "$D" "$MCP_A" 1; beat
+stop_app "$START_PID" "$RUN"
+settle a
+stop_server
+
+log 'b. simultaneous apps, each child killed once'
+new_case b
+start_server
+start_app a "$A" a 30 "$CASE/shared" "$MCP_A" 1; beat
+PA=$START_PID RA=$RUN
+start_app b "$B" b 30 "$CASE/shared" "$MCP_B" 1; beat
+PB=$START_PID RB=$RUN
+for pair in a b; do
+    if [ "$pair" = a ]; then run=$RA; else run=$RB; fi
+    pid=$(jq -r .pid "$run/current.json")
+    ab_kill_pid KILL "$pid"
+    require "$pair: child restarted and wrote lines" ab_wait_until 40 py ready "$run" 30 "$pid"
+    require "$pair: replacement heartbeat stored" ab_wait_until 40 py heartbeat "$CASE" "$pair" "$run"
+    check "$pair: restart event stored" ab_wait_until 30 py restart-event "$CASE" "$pair"
+done
+stop_app "$PA" "$RA"; stop_app "$PB" "$RB"
+settle b
+stop_server
+
+log 'c. local binary named lobby and unrelated fleet id lobby'
+new_case c
+mint lobby
+LOCAL=$CASE/bin/lobby
+make_app "$LOCAL"
+start_app local "$LOCAL" local 30 '' "$MCP_A" local
+stop_app "$START_PID" "$RUN"
+mv "$RUN" "$CASE/local-run"
+start_server
+start_app lobby "$A" fleet 30 '' "$MCP_A" 1; beat
+stop_app "$START_PID" "$RUN"
+settle c
+check 'c. no legacy state/lobby created' test ! -e "$STATE/lobby"
+check 'c. local content never sent' py absent "$DATA/apps" 'app=local ' "$LOCAL"
+stop_server
+
+log 'd. switch log dirs and return, with both shorter and longer same-day files'
+for relation in shorter longer; do
+    new_case "d-$relation"
+    D1=$CASE/d1 D2=$CASE/d2
+    start_server
+    start_app a "$A" d1 300 "$D1" "$MCP_A" 1; beat
+    stop_app "$START_PID" "$RUN"
+    stop_server
+    if [ "$relation" = shorter ]; then count=10; else count=1000; fi
+    start_app a "$A" d2 "$count" "$D2" "$MCP_A" 1
+    check "d. D2 $relation than the server position" py position "$FOLDER" "$DATA" a "$relation"
+    start_server; beat
+    stop_app "$START_PID" "$RUN"
+    settle "d. D2 $relation"
+    stop_server
+    # Back in D1, but stopped before the server has taken anything from it.
+    start_app a "$A" return-offline 5 "$D1" "$MCP_A" 1
+    if [ "$relation" = shorter ]; then stop_app "$START_PID" "$RUN"; else crash_app "$START_PID"; fi
+    start_app a "$A" return 5 "$D1" "$MCP_A" 1
+    if [ "$relation" = shorter ]; then inverse=longer; else inverse=shorter; fi
+    check "d. returning D1 $inverse than the server position" py position "$FOLDER" "$DATA" a "$inverse"
+    start_server; beat
+    stop_app "$START_PID" "$RUN"
+    settle "d. return from D2 $relation"
+    stop_server
+done
+
+log 'e. same binary, other token while offline, then each token returns'
+new_case e
+D=$CASE/shared
+start_server
+start_app a "$A" ta-first 40 "$D" "$MCP_A" 1; beat
+stop_app "$START_PID" "$RUN"
+stop_server
+# start keeps the saved app id beside a new --token, so each switch of the app
+# comes with the pairing of that app, as after --pair.
+SF=$(dirname "$(ab_log_folder "$STATE" "$A")")
+pair_as() { require "e. paired as $1" py seed "$SF" "$A" "$URL" "$CASE/$1.token" "$1"; }
+pair_as b
+start_app b "$A" tb-offline 35 "$D" "$MCP_A" 2
+crash_app "$START_PID"
+start_server
+pair_as a
+start_app a "$A" ta-return 25 "$D" "$MCP_A" 1; beat
+stop_app "$START_PID" "$RUN"
+check 'e. Tb has not arrived under Ta' py absent "$DATA/apps/a" 'app=b ' 'folderApp":"b'
+pair_as b
+start_app b "$A" tb-return 20 "$D" "$MCP_A" 2; beat
+stop_app "$START_PID" "$RUN"
+settle e
+check 'e. only logs and logs-2' py folders "$(dirname "$FOLDER")" logs logs-2
+stop_server
+
+log 'f. crash before any reply, and five seconds after the first accepted batch'
+for when in pending accepted; do
+    new_case "f-$when"
+    D=$CASE/shared
+    # As in proto-range, seed only a previously paired identity. This permits
+    # the first ever log folder to start while whoami is unavailable.
+    SF=$(dirname "$(ab_log_folder "$STATE" "$A")")
+    require 'seed saved pairing' py seed "$SF" "$A" "$URL" "$CASE/a.token" a
+    if [ "$when" = accepted ]; then start_server; fi
+    start_app a "$A" first 50 "$D" "$MCP_A" 1
+    if [ "$when" = pending ]; then
+        check 'f. reset wish saved before any reply' ab_wait_until 30 py reset "$FOLDER" pending
+    else
+        require 'f. first batch accepted and reset cleared' ab_wait_until 30 py reset "$FOLDER" accepted
+        accepted_at=$(python3 -I -c 'import time; print(time.monotonic())')
+        beat
+        # Time since acceptance is the condition under test, not a readiness delay.
+        require 'f. five-second crash window' ab_wait_until 8 py elapsed "$accepted_at" 5
+    fi
+    crash_app "$START_PID"
+    if [ "$when" = pending ]; then
+        check 'f. pending reset survived SIGKILL' py reset "$FOLDER" pending
+        start_server
+    fi
+    start_app a "$A" second 40 "$D" "$MCP_A" 1; beat
+    stop_app "$START_PID" "$RUN"
+    settle "f. $when"
+    stop_server
+done
+
+log 'g. same binary and token in two state dirs, simultaneous locks'
+new_case g
+D=$CASE/shared
+start_server
+for round in 1 2; do
+    state_env "$CASE/state-a"
+    if [ "$round" = 1 ]; then first=1 second=2; else first=2 second=1; fi
+    start_app a "$A" "a-$round" 20 "$D" "$MCP_A" "$first"
+    PA=$START_PID RA=$RUN FA=$FOLDER
+    state_env "$CASE/state-b"
+    start_app a "$A" "b-$round" 20 "$D" "$MCP_B" "$second"
+    PB=$START_PID RB=$RUN FB=$FOLDER
+    check "g. round $round: exactly two folders" py folders "$(dirname "$FA")" logs logs-2
+    check "g. round $round: both folder locks held" py locks "$FA" "$FB"
+    if [ "$(ab_os)" = linux ]; then
+        check "g. round $round: A lock not inherited" py fds "$PA" "$(jq -r .pid "$RA/current.json")" "$FA"
+        check "g. round $round: B lock not inherited" py fds "$PB" "$(jq -r .pid "$RB/current.json")" "$FB"
+    else result SKIP "g. round $round: /proc descriptor checks (Linux only)"; fi
+    stop_app "$PA" "$RA"; stop_app "$PB" "$RB"
+done
+stop_server
+
+log 'h. legacy files are left alone and new same-day files reset the server position'
+for layout in explicit default; do
+    for relation in shorter longer; do
+        new_case "h-$layout-$relation"
+        D=$CASE/shared
+        if [ "$layout" = default ]; then D=; LEGACY=$STATE/a
+        else LEGACY=$D; fi
+        NEW=$(ab_log_folder "${D:-$STATE}" "$A")
+        EXCLUDE=$(dirname "$NEW")
+        start_server
+        if [ -n "$OLD" ]; then
+            if [ "$relation" = shorter ]; then old_count=800; new_count=10
+            else old_count=10; new_count=800; fi
+            start_app a "$A" old "$old_count" "$D" "$MCP_A" 1 "$OLD"; beat
+            require 'h. old app lines accepted' ab_wait_until 60 py run-stored "$CASE" a "$RUN"
+            stop_server
+            printf '%s\n' "$((old_count + 25))" > "$RUN/target.next"
+            mv "$RUN/target.next" "$RUN/target"
+            require 'h. old content remains unsent' ab_wait_until 20 py ready "$RUN" "$((old_count + 25))"
+            stop_app "$START_PID" "$RUN"
+            mv "$RUN" "$CASE/old-run"
+            py baseline "$CASE" a
+            py inventory "$LEGACY" "$EXCLUDE" "$CASE/old-files.json"
+            start_app a "$A" new "$new_count" "$D" "$MCP_A" 1
+            check "h. $layout: new file $relation, same day name" py position "$NEW" "$DATA" a "$relation"
+            start_server; beat
+        else
+            require 'h. hand-made legacy layout' py legacy "$LEGACY"
+            py inventory "$LEGACY" "$EXCLUDE" "$CASE/old-files.json"
+            start_app a "$A" new 30 "$D" "$MCP_A" 1; beat
+            result SKIP "h. $layout/$relation: real old binary and old server position (no older binary given)"
+        fi
+        stop_app "$START_PID" "$RUN"
+        settle "h. $layout/$relation"
+        check "h. $layout/$relation: old listing and checksums unchanged" py unchanged "$LEGACY" "$EXCLUDE" "$CASE/old-files.json"
+        check "h. $layout/$relation: new folder used" test -s "$NEW/mark.json"
+        if [ -z "$OLD" ]; then check "h. $layout/$relation: no legacy content sent" py no-legacy "$CASE"; fi
+        stop_server
+    done
+done
+
+log 'i. unusable --log-dir falls back to state, then memory, then recovers'
+for obstruction in file mode link writable; do
+    if [ "$obstruction" = mode ] && [ "$(id -u)" = 0 ]; then
+        result SKIP 'i. mode 0500 fallback (root ignores directory write modes)'
+        continue
+    fi
+    new_case "i-$obstruction"
+    D=$CASE/shared
+    PUBLIC=$(ab_log_folder "$D" "$A")
+    FALLBACK=$(ab_log_folder "$STATE" "$A")
+    mkdir -p "$D"
+    case $obstruction in
+        file) : > "$(dirname "$PUBLIC")" ;;
+        mode) mkdir "$(dirname "$PUBLIC")"; chmod 500 "$(dirname "$PUBLIC")" ;;
+        link) mkdir -m 700 "$CASE/elsewhere"; ln -s "$CASE/elsewhere" "$(dirname "$PUBLIC")" ;;
+        writable) mkdir "$(dirname "$PUBLIC")"; chmod 777 "$(dirname "$PUBLIC")" ;;
+    esac
+    start_server
+    EFFECTIVE_FOLDER=$FALLBACK start_app a "$A" fallback 30 "$D" "$MCP_A" 1
+    beat
+    check "i. $obstruction: state notice and path-free note" ab_wait_until 30 py fallback "$CASE" a "$RUN/console.log" "$FALLBACK" state
+    stop_app "$START_PID" "$RUN"
+    case $obstruction in
+        link)
+            check 'i. link: nothing in the folder it leads to, its mode unchanged' \
+                eval '[ -z "$(ls -A "$CASE/elsewhere")" ] && [ "$(ab_stat "$CASE/elsewhere" mode)" = 700 ]'
+            rm "$(dirname "$PUBLIC")" ;;
+        writable)
+            check 'i. writable: folder left as it was' \
+                eval '[ -z "$(ls -A "$(dirname "$PUBLIC")")" ] && [ "$(ab_stat "$(dirname "$PUBLIC")" mode)" = 777 ]'
+            chmod 755 "$(dirname "$PUBLIC")" ;;
+        file) rm "$(dirname "$PUBLIC")" ;;
+        mode) chmod 755 "$(dirname "$PUBLIC")" ;;
+    esac
+    start_app a "$A" recovered 30 "$D" "$MCP_A" 1; beat
+    stop_app "$START_PID" "$RUN"
+    settle "i. $obstruction recovered"
+    check "i. $obstruction: --log-dir used again" test -s "$PUBLIC/mark.json"
+    stop_server
+done
+
+# A disk that shows everything as writable for all, as FAT does.
+new_case i-open
+D=$CASE/shared
+PUBLIC=$(ab_log_folder "$D" "$A")
+mkdir -p "$PUBLIC"; chmod 777 "$D" "$(dirname "$PUBLIC")" "$PUBLIC"
+ab_log_folder_mark "$PUBLIC" "$URL" "$(cat "$CASE/a.token")" || exit 1
+chmod 777 "$(dirname "$PUBLIC")" "$PUBLIC"
+start_server
+start_app a "$A" open 30 "$D" "$MCP_A" 1; beat
+stop_app "$START_PID" "$RUN"
+settle 'i. open'
+check 'i. open: a folder as open as --log-dir itself is used' \
+    sh -c 'ls "$1"/app-*.log >/dev/null && ! grep -q "Logs and records are kept" "$2"' sh "$PUBLIC" "$RUN/console.log"
+stop_server
+
+if [ "$(id -u)" = 0 ]; then
+    result SKIP 'i. memory fallback (root ignores directory write modes)'
+else
+    new_case i-memory
+    start_server
+    start_app a "$A" paired 30 "$CASE/pairing-logs" "$MCP_A" 1; beat
+    stop_app "$START_PID" "$RUN"
+    D=$CASE/recovery-logs
+    PUBLIC=$(ab_log_folder "$D" "$A")
+    FALLBACK=$(ab_log_folder "$STATE" "$A")
+    mkdir -p "$(dirname "$PUBLIC")"
+    chmod 500 "$(dirname "$PUBLIC")" "$(dirname "$FALLBACK")"
+    touch "$CASE/memory"
+    EFFECTIVE_FOLDER=memory start_app a "$A" memory 30 "$D" "$MCP_A" 1
+    beat
+    check 'i. memory notice and path-free note' ab_wait_until 30 py fallback "$CASE" a "$RUN/console.log" "$FALLBACK" memory
+    require 'i. memory lines accepted before stopping' ab_wait_until 30 py run-stored "$CASE" a "$RUN"
+    stop_app "$START_PID" "$RUN"
+    chmod 755 "$(dirname "$PUBLIC")"
+    chmod 700 "$(dirname "$FALLBACK")"
+    start_app a "$A" recovered 30 "$D" "$MCP_A" 1; beat
+    stop_app "$START_PID" "$RUN"
+    settle 'i. memory recovered'
+    check 'i. disk logs restored' test -s "$PUBLIC/mark.json"
+    stop_server
+fi
+
+log 'j/k. permissions, where and private marks'
+new_case jk
+D=$CASE/shared
+mkdir -p "$D"; chmod 755 "$D"
+start_server
+start_app a "$A" public 30 "$D" "$MCP_A" 1; beat
+PUBLIC=$FOLDER
+stop_app "$START_PID" "$RUN"
+start_app a "$A" state 30 '' "$MCP_A" 1; beat
+PRIVATE=$FOLDER
+stop_app "$START_PID" "$RUN"
+settle jk
+check 'j. directory/file modes and umask 022' py modes "$PRIVATE" "$PUBLIC"
+"$BIN" where > "$CASE/where.out" 2>&1
+check 'k. where lists state logs with the accepted app id once' py where "$CASE/where.out" "$PRIVATE" a
+check 'k. all marks contain hashes, no token and no URL' py marks "$T" "$URL"
+stop_server
+[ "$FAILS" -eq 0 ]

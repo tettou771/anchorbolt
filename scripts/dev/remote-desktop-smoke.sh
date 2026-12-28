@@ -349,6 +349,7 @@ start_serve
 login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"; login "$JAR_SC" "$SC"
 
 log "a. detection"
+FLOG=$(ab_log_folder "$T/venue-logs" "$T/app/smokeapp")
 S_LOG=$T/start.log
 VCWD=$T/venue-cwd   # start's cwd: the tools must not write here (h)
 mkdir -p "$VCWD"
@@ -384,7 +385,7 @@ check "a. Chrome Remote Desktop: installed, no ID" \
     [ "$(rd chrome-remote-desktop | jq -c .)" = '{"tool":"chrome-remote-desktop"}' ]
 check "a. remoteDesktop is kept out of health" \
     [ "$(apps | jq '.[] | select(.id == "smoke") | .health | has("remoteDesktop")')" = false ]
-SPOOL=$(cat "$T"/venue-logs/spool/rec-*.jsonl 2>/dev/null)
+SPOOL=$(cat "$FLOG"/spool/rec-*.jsonl 2>/dev/null)
 check "a. the report is spooled as its own record (kind remote-desktop), no heartbeat carries it" \
     eval 'grep -q "\"kind\":\"remote-desktop\"" <<<"$SPOOL" && ! grep "\"kind\":\"heartbeat\"" <<<"$SPOOL" | grep -q -e remoteDesktop -e 123456789'
 W=$(want)
@@ -579,8 +580,8 @@ check "d. bad --remote-desktop-links value is refused" \
     eval '! ab_timeout 20 "$SBIN" serve --data "$T/other" --port "$BAD_PORT" --bind 127.0.0.1 --remote-desktop-links maybe > "$T/bad.log" 2>&1 && grep -q "needs on or off" "$T/bad.log"'
 
 log "h. the tools' cwd"
-SCANTMP=$(ab_state_base)/smoke/tmp
-check "h. the tools ran in <state>/smoke/tmp/rd-scan-<pid> ($(sort -u "$RD_FAKE/cwd.log" | tr '\n' ' '))" \
+SCANTMP=$(dirname "$(ab_log_folder "$(ab_state_base)" "$T/app/smokeapp")")/tmp
+check "h. the tools ran in <state>/<binary>-<hash>/tmp/rd-scan-<pid> ($(sort -u "$RD_FAKE/cwd.log" | tr '\n' ' '))" \
     eval '[ -s "$RD_FAKE/cwd.log" ] && [ "$(sort -u "$RD_FAKE/cwd.log")" = "$SCANTMP/rd-scan-$START_PID" ]'
 check "h. nothing written into start's cwd ($(ls -A "$VCWD" | tr '\n' ' '))" [ -z "$(ls -A "$VCWD")" ]
 check "h. the scan dir is emptied after each scan (no log piles up)" \

@@ -337,7 +337,7 @@ try:
         assert app["health"]["app"].get("deep") == expected
     elif action == "spool":
         down_at = int((root / "g-down-at").read_text())
-        for path in sorted((root / ("logs-" + case) / "spool").glob("rec-*.jsonl")):
+        for path in sorted((root / ("logs-" + case)).glob("*/logs/spool/rec-*.jsonl")):
             for line in path.read_bytes().splitlines(keepends=True):
                 if not line.endswith(b"\n"):
                     continue

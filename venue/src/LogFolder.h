@@ -1,15 +1,39 @@
 #pragma once
+#include "common/JsonSafe.h"
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace startimpl {
 struct PortLock;
-// A log folder belongs to one app. Its user is named by the state folder,
-// <binary>-<hash>, in last-user.json; in-use.lock is held while start runs.
 enum class FolderLock { Held, Busy, Unknown };
 FolderLock lockLogFolder(const std::filesystem::path& folder, PortLock& lock);
-std::string logFolderWarning(const std::filesystem::path& folder, const std::string& self,
-                             bool ownLogDir, PortLock& lock);
+void releaseLogFolder(PortLock& lock);
+
+// Identity is independent of the app id, which is added only after acceptance.
+tc::Json logFolderMark(const std::string& server, const std::string& token);
+tc::Json readLogFolderMark(const std::filesystem::path& folder);
+int logFolderNumber(const std::string& name, bool local);
+struct LogFolderResult {
+    std::filesystem::path folder;
+    std::string error;
+    std::string notice;
+};
+LogFolderResult openLogFolder(const std::filesystem::path& parent, const tc::Json& wanted,
+                             PortLock& lock, bool belowLogDir = false) noexcept;
+bool setLogFolderId(const std::filesystem::path& folder, const std::string& id);
+namespace detail {
+// Returning false simulates a stop; BeforeMark simulates a failed mark write.
+enum class LogFolderStep { ParentCreated, BeforeCreate, Created, Locked, BeforeRead, BeforeMark, Marked };
+inline thread_local std::function<bool(LogFolderStep, const std::filesystem::path&)> logFolderForTest;
+#ifndef _WIN32
+// The checked --log-dir, opened folder, and owner probe, respectively.
+inline thread_local std::function<void(const char* what, struct stat&)> logFolderStatForTest;
+#endif
+}
 int cmdLogFolderSelftest(const std::vector<std::string>& args);
 } // namespace startimpl

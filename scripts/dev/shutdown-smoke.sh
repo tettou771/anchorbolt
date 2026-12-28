@@ -281,9 +281,11 @@ wait_events() {  # $1 = id, $2 = grep pattern, $3 = seconds
 }
 event_matches() { events "$1" | grep -q -- "$2"; }
 count() { events "$1" | grep -c -- "$2"; }
-suplog() { cat "$T/apps/$1"/vlog/anchorbolt-*.log 2>/dev/null; }
+log_folder() { ab_log_folder "$T/apps/$1/vlog" "$T/apps/$1/app"; }
+suplog() { local folder; folder=$(log_folder "$1"); cat "$folder"/anchorbolt-*.log 2>/dev/null; }
 spool_stop_at() {  # $1 = id: record time (ms) of the newest stop in the venue's spool
-    cat "$T/apps/$1"/vlog/spool/rec-*.jsonl 2>/dev/null |
+    local folder; folder=$(log_folder "$1")
+    cat "$folder"/spool/rec-*.jsonl 2>/dev/null |
         jq -r 'select(.kind == "event" and .data.event == "stop") | .at' | tail -n 1
 }
 

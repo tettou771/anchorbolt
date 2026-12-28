@@ -482,27 +482,63 @@ int cmdStart(const vector<string>& args) {
             resolvedId = true;
         }
     } else if (opt.appId.empty()) {
-        // Local-only supervision (no fleet): the id just names the local log
-        // dir, so the binary name is a fine default.
+        // Local-only supervision uses the binary name as its display id.
         opt.appId = runPath.stem().string();
     }
     for (char& c : opt.appId) {
         if (!isalnum((unsigned char)c) && c != '-' && c != '_' && c != '.') c = '-';
     }
-    // The id names directories (logs, state): "." and ".." must not pass as is.
+    // Keep the fallback id within the fleet protocol's accepted names.
     if (opt.appId.empty() || opt.appId.find_first_not_of('.') == string::npos)
         for (char& c : opt.appId) c = '-';
     if (opt.appId.empty()) opt.appId = "app";
     if (opt.appId.size() > 64) opt.appId.resize(64);
     // Where logs, the push cursor and the record spool live. Never destroyed:
     // a detached sender thread may still log at exit.
-    fs::path logDir;
+    const auto stateFolder = pairTokenFile(opt.runPath).parent_path();
+    string logFallback, logFallbackNote;
     if (opt.noDisk) {
         g_store = newMemoryStore((int64_t)opt.spoolMaxMB * 1048576, opt.spoolKeepDays,
                                   /*retain=*/!opt.serverUrl.empty(), initialSpoolId);
     } else {
-        logDir = opt.logDir.empty() ? platformLogDir(opt.appId) : fs::absolute(opt.logDir);
-        g_store = newDiskStore(logDir, opt.spoolKeepDays, (int64_t)opt.spoolMaxMB * 1048576, initialSpoolId);
+        static PortLock logLock; // Held until process exit, including after finish.
+        auto mark = logFolderMark(opt.serverUrl, opt.token);
+        LogFolderResult opened;
+        string reason;
+        if (!opt.logDir.empty()) {
+            error_code ec;
+            auto base = fs::absolute(opt.logDir, ec);
+            if (!ec) fs::create_directories(base, ec); // The chosen base keeps its own access policy.
+            if (ec) opened.error = ec.message();
+            else opened = openLogFolder(base / installFolderName(opt.runPath), mark, logLock, true);
+            if (opened.folder.empty()) reason = "cannot use --log-dir: " + opened.error;
+        }
+        if (opened.folder.empty()) {
+            opened = openLogFolder(stateFolder, mark, logLock);
+            if (opened.folder.empty()) {
+                if (!reason.empty()) reason += "; ";
+                reason += "cannot use the state log folder: " + opened.error;
+            }
+        }
+        if (!opened.folder.empty()) {
+            g_store = newDiskStore(opened.folder, opt.spoolKeepDays,
+                (int64_t)opt.spoolMaxMB * 1048576, initialSpoolId, stateFolder / "last-log-folder.json");
+        } else {
+            g_store = newMemoryStore((int64_t)kNoDiskDefaultMB * 1048576, opt.spoolKeepDays,
+                                    !opt.serverUrl.empty(), initialSpoolId);
+        }
+        if (!opened.notice.empty()) {
+            logNotice("anchorbolt") << opened.notice;
+            eventLog(opened.notice, false);
+        }
+        if (!reason.empty()) {
+            logFallbackNote = "Logs and records are kept " + string(opened.folder.empty() ?
+                "in memory for this run" : "in the state log folder for this run") + ": " + reason;
+            logFallback = logFallbackNote;
+            if (!opened.folder.empty()) logFallback += " (" + opened.folder.string() + ")";
+            logWarning("anchorbolt") << logFallback;
+            eventLog(logFallback, false);
+        }
     }
 
     // Persist id + token + server URL when we have a fleet identity to save
@@ -703,17 +739,7 @@ int cmdStart(const vector<string>& args) {
             eventLog("cannot report config mistakes; continuing start");
         } catch (...) {} // Even a logging failure must not stop startup.
     }
-    try {
-        if (!opt.noDisk) {
-            static PortLock lock; // Held until process exit, including after finish.
-            string text = logFolderWarning(logDir, pairTokenFile(opt.runPath).parent_path().filename().string(), !opt.logDir.empty(), lock);
-            if (!text.empty()) {
-                logWarning("anchorbolt") << text;
-                eventLog(text, false);
-                if (push) push->alert("note", text);
-            }
-        }
-    } catch (...) {} // A folder check must not stop startup.
+    if (push && !logFallbackNote.empty()) push->alert("note", logFallbackNote);
     try {
         beginRefusalRecord(opt, push.get());
     } catch (...) {
@@ -733,14 +759,14 @@ int cmdStart(const vector<string>& args) {
     // RustDesk on every --get-id).
     unique_ptr<RdScanner> rdScanner;
     if (push && !opt.noDisk) {
-        // The tools run in <state>/<id>/tmp/rd-scan-<pid> (a tool may write
+        // The tools run in <state>/<binary>-<hash>/tmp/rd-scan-<pid> (a tool may write
         // logs into its cwd), never in start's own cwd.
 #ifdef _WIN32
         const string pid = to_string(GetCurrentProcessId());
 #else
         const string pid = to_string(getpid());
 #endif
-        rdScanner = make_unique<RdScanner>(datadir::stateBase() / opt.appId / "tmp" / ("rd-scan-" + pid));
+        rdScanner = make_unique<RdScanner>(stateFolder / "tmp" / ("rd-scan-" + pid));
     }
     SuperviseInputs superviseInputs{opt, inbox, inheritedMcpToken, mcpTokenFile,
         mcpTokenWritten, notifier.get(), push.get(), channel ? &*channel : nullptr,

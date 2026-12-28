@@ -8,7 +8,7 @@
 #   scripts/dev/log-resend-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); servers bind 127.0.0.1 on
-# free ports. Needs python3, curl, jq. Takes about eight minutes.
+# free ports. Needs python3, curl, jq. Takes about seven minutes.
 # Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
@@ -50,6 +50,7 @@ mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
 VLOG=$T/venue-logs
+FLOG=$(ab_log_folder "$VLOG" "$T/app/smokeapp")
 URL=http://127.0.0.1:$PORT
 VURL=$URL            # what the venue is pointed at (h/i: the fault proxy)
 
@@ -117,7 +118,7 @@ start_venue() {
         --no-screenshots --watchdog-timeout 3 --port "$MCP_PORT" \
         --log-dir "$VLOG" >> "$T/start.log" 2>&1 &
     START_PID=$!; ab_track_pid "$START_PID"
-    wait_venue 30 app_wrote || { log "FAIL venue/app did not start writing; see $T/start.log and $VLOG"; exit 1; }
+    wait_venue 30 app_wrote || { log "FAIL venue/app did not start writing; see $T/start.log and $FLOG"; exit 1; }
     wait_venue 60 verify wait "$(verify count)" || { log "FAIL venue's first log never reached serve; see $T/start.log and $T/serve.log"; exit 1; }
 }
 wait_venue() {  # seconds, condition command...
@@ -130,7 +131,7 @@ wait_venue() {  # seconds, condition command...
 }
 app_wrote() {
     local pid; pid=$(app_pid)
-    [ -n "$pid" ] && grep -q "run=[0-9]*-$pid line " "$VLOG"/app-*.log 2>/dev/null
+    [ -n "$pid" ] && grep -q "run=[0-9]*-$pid line " "$FLOG"/app-*.log 2>/dev/null
 }
 
 kill_venue_hard() {
@@ -162,7 +163,11 @@ for f in sorted(glob.glob(os.path.join(data, "**", "smoke", "log-*.jsonl"), recu
         if j.get("src") == "app":
             srv.append(j.get("text", ""))
 ven = []
-for f in sorted(glob.glob(os.path.join(vlog, "app-*.log"))):
+paths = glob.glob(os.path.join(vlog, "*", "logs*", "app-*.log"))
+# The direct URL precedes the proxy URL. Lexical path order puts logs-2/
+# before logs/, so order the generations explicitly, then their day files.
+paths.sort(key=lambda p: (os.path.basename(os.path.dirname(p)) != "logs", p))
+for f in paths:
     # "drop-me" lines are refused on their own (413) and dropped by design (i).
     ven += [l for l in open(f, encoding="utf-8", errors="replace").read().split("\n")
             if l and not l.startswith("drop-me ")]
@@ -238,10 +243,10 @@ start_venue
 log "a. baseline: waiting for the lazy cursor save"
 deadline=$((SECONDS + 120))
 while kill -0 "$START_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
-    [ -s "$VLOG/push-cursor.json" ] && break
+    [ -s "$FLOG/push-cursor.json" ] && break
     sleep 0.2
 done
-[ -s "$VLOG/push-cursor.json" ] || { log "FAIL push-cursor.json never appeared; see $T/start.log"; exit 1; }
+[ -s "$FLOG/push-cursor.json" ] || { log "FAIL push-cursor.json never appeared; see $T/start.log"; exit 1; }
 settle_and_check "a. baseline"
 
 log "b. kill -9 serve, 10 s down, restart"
@@ -251,13 +256,13 @@ start_serve
 settle_and_check "b. serve killed and restarted"
 
 log "c. kill -9 start and its app, restart with the same state"
-[ -f "$VLOG/push-cursor.json" ] && echo "  saved cursor: $(cat "$VLOG/push-cursor.json")"
+[ -f "$FLOG/push-cursor.json" ] && echo "  saved cursor: $(cat "$FLOG/push-cursor.json")"
 kill_venue_hard
 sleep 2            # the orphaned app writes lines past the server's position
 kill_app
 start_venue
 settle_and_check "c. start killed and restarted (lagging cursor)"
-grep -h '\[log\] server holds' "$VLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
+grep -h '\[log\] server holds' "$FLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
 
 log "d. restore serve's data dir from a copy taken 10 s earlier"
 stop_serve TERM
@@ -268,7 +273,7 @@ stop_serve TERM
 rm -rf "$DATA"; mv "$T/data-snap" "$DATA"
 start_serve
 settle_and_check "d. data dir restored from an older copy"
-grep -h '\[log\] server holds' "$VLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
+grep -h '\[log\] server holds' "$FLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
 
 if [ "$(id -u)" = 0 ]; then
     SKIPS=$((SKIPS + 1))
@@ -288,18 +293,21 @@ log "g. venue cursor file corrupted (unsent lines behind it)"
 kill_venue_hard
 sleep 3            # the orphaned app keeps writing lines nobody shipped
 kill_app
-echo '{"app": {"file": ' > "$VLOG/push-cursor.json"
+echo '{"app": {"file": ' > "$FLOG/push-cursor.json"
 start_venue
 settle_and_check "g. corrupt venue cursor repaired by the server position"
-grep -h 'push cursor .* unreadable' "$VLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
+grep -h 'push cursor .* unreadable' "$FLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
 
-# A fault-injecting proxy in front of serve for h and i. $T/proxy.mode says
-# what it does to POST /api/v/smoke/log: "pass", "400" (a plain, empty 400, as
+# A fault-injecting proxy in front of serve for h to k. $T/proxy.mode says
+# what it does to POST /api/v/<app>/log: "pass", "400" (a plain, empty 400, as
 # a proxy or a bad app id gives), "503", or "413 <bytes>" (bodies over that
-# size). Everything else is passed through.
+# size). "413first <src>" passes until that log had one request accepted and
+# then answers 413 to every log request of any app. Everything else is passed
+# through.
 cat > "$T/proxy.py" <<'PY'
-import http.client, http.server, sys
+import http.client, http.server, json, sys
 port, upstream, modefile = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+taken = set()
 HOP = {"connection", "keep-alive", "expect", "transfer-encoding", "host", "content-length"}
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -317,7 +325,10 @@ class H(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(n) if n else b""
         try: mode = open(modefile).read().split()
         except OSError: mode = ["pass"]
-        if self.command == "POST" and self.path.startswith("/api/v/smoke/log") and mode:
+        first = mode[:1] == ["413first"] and self.path.endswith("/log")
+        if first and mode[1] in taken:
+            return self.reply(413, b"<html>413 Request Entity Too Large " + b"." * 150 + b"</html>", "text/html")
+        if self.command == "POST" and self.path.endswith("/log") and mode:
             if mode[0] == "400": return self.reply(400)
             if mode[0] == "503": return self.reply(503, b"down", "text/plain")
             if mode[0] == "413" and len(body) > int(mode[1]):
@@ -328,6 +339,7 @@ class H(http.server.BaseHTTPRequestHandler):
             c.request(self.command, self.path, body=body, headers=hdrs)
             r = c.getresponse()
             data = r.read()
+            if first and r.status == 200: taken.add(json.loads(body).get("src"))
             self.reply(r.status, data, r.getheader("Content-Type"))
             c.close()
         except Exception:
@@ -349,8 +361,12 @@ while kill -0 "$PROXY_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
 done
 [ "$proxy_ready" = 1 ] || { log "FAIL proxy did not start; see $T/proxy.log"; exit 1; }
 log "h. a plain 400 on the log endpoint (a proxy) for 10 s: lines kept and resent"
-kill_venue_hard
-kill_app
+# A different URL owns a different folder. Drain this one before switching;
+# the fault-injection checks still account for every line from both folders.
+kill -TERM "$START_PID"
+ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
+settle_and_check "h. direct connection drained before the URL changes"
+FLOG=$(ab_log_folder "$VLOG" "$T/app/smokeapp" 2)
 VURL=http://127.0.0.1:$PROXY_PORT
 start_venue
 proxy_mode 400
@@ -360,28 +376,28 @@ wait_venue 30 grep -q 'server rejected app log batch .*HTTP 400, empty body' "$T
 sleep 10
 proxy_mode pass
 settle_and_check "h. plain 400 from a proxy: no lines lost"
-N400=$(cat "$VLOG"/anchorbolt-*.log | grep -c 'server rejected app log batch .*HTTP 400, empty body')
-grep -h 'server rejected app log batch' "$VLOG"/anchorbolt-*.log | head -1 | sed 's/^/  venue: /'
+N400=$(cat "$FLOG"/anchorbolt-*.log | grep -c 'server rejected app log batch .*HTTP 400, empty body')
+grep -h 'server rejected app log batch' "$FLOG"/anchorbolt-*.log | head -1 | sed 's/^/  venue: /'
 if [ "$N400" = 1 ]; then RESULTS+=("PASS h. the 400 said once"); log "PASS h. the 400 said once"
 else RESULTS+=("FAIL h. the 400 said $N400 times"); log "FAIL h. the 400 said $N400 times"; FAILS=$((FAILS + 1)); fi
 
-# The oversized line is bigger than any request the server took before (the
+# The oversized line is refused while the same log takes small requests (the
 # venue drops a line only then).
 log "i. 413 for log bodies over 3000 bytes: batches split, one oversized line dropped"
 proxy_mode 503     # build a backlog bigger than one full batch (500 lines)
 BACKLOG_TARGET=$(( $(verify count) + 501 ))
 backlog_ready() { [ "$(verify count)" -ge "$BACKLOG_TARGET" ]; }
-wait_venue 120 backlog_ready || { log "FAIL app never built a 501-line backlog; see $T/start.log and $VLOG"; exit 1; }
+wait_venue 120 backlog_ready || { log "FAIL app never built a 501-line backlog; see $T/start.log and $FLOG"; exit 1; }
 python3 -I -c 'import glob, sys
 f = sorted(glob.glob(sys.argv[1] + "/app-*.log"))[-1]
-with open(f, "a") as o: o.write("drop-me " + "x" * 60000 + "\n")' "$VLOG"
+with open(f, "a") as o: o.write("drop-me " + "x" * 60000 + "\n")' "$FLOG"
 proxy_mode 413 3000
 wait_venue 90 grep -q 'server refused a single app log line of 600[0-9][0-9] bytes as too large' "$T/start.log" || {
     log "FAIL oversized app log line was never refused; see $T/start.log"; exit 1;
 }
 settle_and_check "i. 413: batches split, every line arrives"
 NSPLIT=$(grep -c 'server refused app log batch .* as too large (HTTP 413' "$T/start.log")
-NDROP=$(cat "$VLOG"/anchorbolt-*.log | grep -c 'server refused a single app log line of 600[0-9][0-9] bytes as too large')
+NDROP=$(cat "$FLOG"/anchorbolt-*.log | grep -c 'server refused a single app log line of 600[0-9][0-9] bytes as too large')
 grep -h 'app log .* as too large' "$T/start.log" | head -2 | sed 's/^/  venue: /'
 if [ "$NSPLIT" -ge 1 ] && [ "$NDROP" = 1 ]; then
     RESULTS+=("PASS i. split $NSPLIT times, the oversized line dropped once"); log "PASS i. split and drop said"
@@ -393,7 +409,7 @@ proxy_mode pass
 log "j. 413 for every log body for 15 s (a proxy that refuses even one line): nothing dropped"
 # Count, inject the fault and time in the same helper, so its startup is not
 # in the 15-second refusal window.
-SUPS=$(python3 -I - "$VLOG" "$T/proxy.mode" <<'PYWAIT'
+SUPS=$(python3 -I - "$FLOG" "$T/proxy.mode" <<'PYWAIT'
 import pathlib, sys, time
 root = pathlib.Path(sys.argv[1])
 def count():
@@ -411,14 +427,77 @@ PYWAIT
 read -r SUP0 SUP1 <<<"$SUPS"
 proxy_mode pass
 settle_and_check "j. 413 on every body: no lines lost"
-NDROPJ=$(cat "$VLOG"/anchorbolt-*.log "$T/start.log" | grep -c 'server refused a single .* log line .*HTTP 413')
-grep -h 'rejected app log batch .*HTTP 413' "$VLOG"/anchorbolt-*.log | head -1 | sed 's/^/  venue: /'
+NDROPJ=$(cat "$FLOG"/anchorbolt-*.log "$T/start.log" | grep -c 'server refused a single .* log line .*HTTP 413')
+grep -h 'rejected app log batch .*HTTP 413' "$FLOG"/anchorbolt-*.log | head -1 | sed 's/^/  venue: /'
 echo "  supervisor log grew by $((SUP1 - SUP0)) lines during the 15 s; drop notes since i: $((NDROPJ - 2 * NDROP))"
 if [ $((SUP1 - SUP0)) -le 5 ] && [ "$NDROPJ" = $((2 * NDROP)) ]; then
     RESULTS+=("PASS j. nothing dropped, supervisor log quiet"); log "PASS j. nothing dropped, supervisor log quiet"
 else
     RESULTS+=("FAIL j. supervisor log +$((SUP1 - SUP0)), drop notes $NDROPJ"); log "FAIL j"; FAILS=$((FAILS + 1))
 fi
+
+log "k. every log request refused right after the first one of a new app; then a line too large as the first one of a start"
+kill -TERM "$START_PID"; ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
+STOKEN=$("$SBIN" token agent new small --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+mkdir -p "$T/app-small"; cp "$T/app/smokeapp" "$T/app-small/smokeapp"
+SLOG=$(ab_log_folder "$VLOG" "$T/app-small/smokeapp")
+start_small() {
+    rm -f "$T/app.pid"
+    "$BIN" start -p "$T/app-small/smokeapp" --server "$VURL" --token "$STOKEN" --no-screenshots \
+        --watchdog-timeout 3 --port "$MCP_PORT" --log-dir "$VLOG" >> "$T/small.log" 2>&1 &
+    START_PID=$!; ab_track_pid "$START_PID"
+}
+# Lines of one log on the venue against the server's: "all" (each stored once,
+# except drop-me and the last ones, still under way), "has TEXT" (stored once),
+# "after" (a line written after drop-me is stored).
+small() {
+    python3 -I - "$SLOG" "$DATA/apps/small" "$@" <<'PY'
+import collections, glob, json, sys
+folder, app, src, what = sys.argv[1:5]
+rows = collections.Counter(json.loads(l)["text"] for f in glob.glob(app + "/log-*.jsonl")
+                           for l in open(f) if json.loads(l)["src"] == src)
+if what == "has":
+    sys.exit(0 if sum(n for t, n in rows.items() if sys.argv[5] in t) == 1 else 1)
+if what == "after":
+    text = "".join(open(f).read() for f in sorted(glob.glob(folder + "/app-*.log")))
+    sys.exit(0 if any(rows[l] for l in text.rpartition("drop-me ")[2].split("\n")[1:] if l) else 1)
+mine = [l for f in sorted(glob.glob(folder + ("/app-*.log" if src == "app" else "/anchorbolt-*.log")))
+        for l in open(f).read().split("\n") if l and not l.startswith("drop-me")]
+last = max((i for i, l in enumerate(mine) if rows[l]), default=-1)
+bad = [l for l in mine[:last + 1] if rows[l] != 1]
+print("  %s: %d of %d lines on the server, %d missing or twice before the last one" % (src, last + 1, len(mine), len(bad)))
+for l in bad[:3]: print("    " + l[:150])
+sys.exit(1 if bad or last < 0 else 0)
+PY
+}
+small_check() {  # text, command...
+    local what=$1; shift
+    if "$@"; then RESULTS+=("PASS $what"); log "PASS $what"
+    else RESULTS+=("FAIL $what"); log "FAIL $what (see $T/small.log)"; FAILS=$((FAILS + 1)); fi
+}
+proxy_mode 413first sup
+start_small
+# The note about the refused app log is longer than all the supervisor sent so far.
+wait_venue 60 grep -q 'server rejected app log batch .*HTTP 413' "$T/small.log" || { log "FAIL no refusal reached the venue; see $T/small.log"; exit 1; }
+sleep 5   # the supervisor log has been refused, too
+proxy_mode pass
+small_check "k. the supervisor's note about the refusal arrives" wait_venue 90 small sup has 'server rejected app log batch'
+small_check "k. the app log goes on" wait_venue 90 small sup has 'server takes app log batches again'
+small_check "k. nothing dropped" eval '! grep -q "server refused a single" "$T/small.log"'
+kill -TERM "$START_PID"; ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null
+small_check "k. every supervisor line stored once" small sup all
+python3 -I -c 'import glob, sys
+f = sorted(glob.glob(sys.argv[1] + "/app-*.log"))[-1]
+with open(f, "a") as o: o.write("drop-me " + "y" * 60000 + "\n")' "$SLOG"
+proxy_mode 413 3000
+start_small
+small_check "k. a line too large at the head of the log is dropped" \
+    wait_venue 90 grep -q 'server refused a single app log line of 600[0-9][0-9] bytes as too large' "$T/small.log"
+small_check "k. the lines after it arrive" wait_venue 90 small app after
+proxy_mode pass
+kill -TERM "$START_PID"; ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
+small_check "k. one line dropped in all" [ "$(grep -c 'server refused a single' "$T/small.log")" = 1 ]
+small_check "k. every app line but that one stored once" small app all
 
 # f. Protocol checks with curl against a second app id ("logcheck").
 log "f. protocol ranges and version independence; chained batches"
