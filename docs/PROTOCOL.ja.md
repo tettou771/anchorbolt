@@ -112,7 +112,7 @@ server は `version_mismatch` を返し、venue は古い側が upgrade され�
 - **JSON の入れ子。** 外部からの JSON は64段まで（control body と JSON record body は528段）。それより深い入力は不正な JSON（`400 bad_request`）として扱います。
 - **protocol と version。** どの request も `proto`、`protoMin`、`protoMax`
   （[protocol の番号](#protocol-の番号)）と `version`（venue の AnchorBolt の
-  version、例 `"0.16.0"`）を持ちます：JSON の body なら一番上の階層、枠の body
+  version、例 `"0.17.0"`）を持ちます：JSON の body なら一番上の階層、枠の body
   なら1つ目の item の header。server は `proto` が自分の範囲の中にある時だけ受け取り
   ます。pair は code を見る前に確かめるので、server が受け取らない venue が code を
   使い切る事はありません。
@@ -185,7 +185,7 @@ venue の endpoint の error の返事は、どれもこの形です：
 
 ```json
 {"ok": false, "error": "version_mismatch",
- "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`, AnchorBolt 0.16.0) speaks protocol 0.16, this fleet server (`anchorbolt-server serve`, AnchorBolt 0.15.0) speaks protocol 0.15. Upgrade AnchorBolt on the fleet server.",
+ "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`, AnchorBolt 0.17.0) speaks protocol 0.16, this fleet server (`anchorbolt-server serve`, AnchorBolt 0.15.0) speaks protocol 0.15. Upgrade AnchorBolt on the fleet server.",
  "proto": "0.15", "protoMin": "0.15", "protoMax": "0.15", "version": "0.15.0"}
 ```
 
@@ -731,7 +731,7 @@ post です（frame は送り直さず、次の frame が続く）。
 event log に1回だけこう書きます：
 
 ```
-[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.16.0, protocol 0.16). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
+[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.17.0, protocol 0.16). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
 ```
 
 （不一致なら status の後ろは server の `message`。返事が整数の `0` を言う、範囲を
