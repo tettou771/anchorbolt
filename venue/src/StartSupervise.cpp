@@ -100,6 +100,7 @@ struct SuperviseState {
     const StartOptions& opt;
     string& pruneDay;
     int restarts = 0;
+    uint64_t rollbackFailureGeneration = 0;
     // The stop event, once. Recorded (spooled with fsync) and on its way to
     // the server BEFORE the app is stopped and the sinks are flushed: an OS
     // that ends the process part-way through the stop path still finds it.
@@ -233,6 +234,15 @@ struct AppRun {
         : state(supervisor), in(state.in), opt(in.opt) {}
 
     LaunchResult launch() {
+#ifdef _WIN32
+        // A Windows replacement has a gap between renames. Retry a busy
+        // launch with stop checks.
+        unique_lock<mutex> binaryLock(g_updateBinaryMutex, try_to_lock);
+        if (!binaryLock.owns_lock()) {
+            state.waitWithInbox(0.1);
+            return LaunchResult::Retry;
+        }
+#endif
         // The app's log for this run (a daily file, or none with --no-disk).
         string logFile = g_store->appLogTarget();
         // Once per app run (it only changes through updates): the commit the
@@ -259,15 +269,6 @@ struct AppRun {
             }
         }
 
-#ifdef _WIN32
-        // A Windows replacement has a gap between renames. Retry a busy
-        // launch with stop checks.
-        unique_lock<mutex> binaryLock(g_updateBinaryMutex, try_to_lock);
-        if (!binaryLock.owns_lock()) {
-            state.waitWithInbox(0.1);
-            return LaunchResult::Retry;
-        }
-#endif
         // Claim the check for this spawn. No file work under the state lock.
         {
             lock_guard<mutex> lock(g_updateMutex);
@@ -780,9 +781,10 @@ struct AppRun {
             }
             if (decision == FirstRunDecision::Rollback) {
                 // Once begun, finish the restore and report it even on stop.
+                bool restored = false;
                 try {
                     string reason;
-                    bool restored = restorePreviousBinary(opt.runPath, reason);
+                    restored = restorePreviousBinary(opt.runPath, reason);
                     text = !restored ? "rollback FAILED: " + reason :
                         firstRunEnd == FirstRunEnd::CannotStart
                         ? "rolling back: the new binary could not be started; previous binary restored"
@@ -792,9 +794,19 @@ struct AppRun {
                 } catch (...) {
                     text = "rollback FAILED: unknown exception";
                 }
-                lock_guard<mutex> lock(g_updateMutex);
-                g_updateBackupMade = false;
-                g_updateVerify = false;
+                {
+                    lock_guard<mutex> lock(g_updateMutex);
+                    g_updateBackupMade = !restored;
+                    g_updateVerify = !restored;
+                }
+                if (!restored) {
+                    eventLog("[update] " + text);
+                    if (state.rollbackFailureGeneration != generation) {
+                        state.rollbackFailureGeneration = generation;
+                        state.fireEvent("update", "rollback FAILED: the previous binary could not be restored; the reason is in the venue's log");
+                    }
+                    return;
+                }
             }
         }
         if (decision == FirstRunDecision::NoBackup)

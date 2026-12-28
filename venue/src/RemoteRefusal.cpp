@@ -199,8 +199,7 @@ static int updateFirstRunSelftest(const fs::path& root, const function<void(cons
                 {FirstRunEnd::Signaled, backup ? FirstRunDecision::Rollback : FirstRunDecision::NoBackup},
                 {FirstRunEnd::CannotStart, backup ? FirstRunDecision::Rollback : FirstRunDecision::NoBackup},
                 {FirstRunEnd::Restarted, FirstRunDecision::Pending},
-                {FirstRunEnd::RebootFailed, FirstRunDecision::Pending},
-                {FirstRunEnd::Stopping, FirstRunDecision::Nothing}};
+                {FirstRunEnd::RebootFailed, FirstRunDecision::Pending}};
             for (const auto& [end, decision] : cases)
                 expect("first run " + to_string(pending) + to_string(healthy) + to_string(backup) +
                     " end " + to_string((int)end), firstRunDecision(pending, healthy, end, backup) ==

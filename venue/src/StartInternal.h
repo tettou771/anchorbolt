@@ -339,11 +339,10 @@ UpdateStart startUpdateJob(const StartOptions& opt);
 struct SuperviseEvent { string kind, text; };
 void queueSuperviseEvent(const string& kind, const string& text);
 vector<SuperviseEvent> takeSuperviseEvents();
-constexpr const char* kBackupFailureEvent = "note";
 enum class BackupStatus { Kept, NothingToKeep, Failed };
 struct BinaryBackup { BackupStatus status; string reason; };
 BinaryBackup keepCurrentBinary(const fs::path& binary);
-enum class FirstRunEnd { Exited, Signaled, CannotStart, Restarted, RebootFailed, Stopping };
+enum class FirstRunEnd { Exited, Signaled, CannotStart, Restarted, RebootFailed };
 enum class FirstRunDecision { Nothing, Pending, Rollback, NoBackup };
 FirstRunDecision firstRunDecision(bool pending, bool healthy, FirstRunEnd end, bool backupMade);
 // Manual rollback while the app may still be running. Empty reason on success.

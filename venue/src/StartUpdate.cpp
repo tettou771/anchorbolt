@@ -24,7 +24,7 @@ vector<SuperviseEvent> takeSuperviseEvents() {
 }
 
 FirstRunDecision firstRunDecision(bool pending, bool healthy, FirstRunEnd end, bool backupMade) {
-    if (!pending || healthy || end == FirstRunEnd::Stopping) return FirstRunDecision::Nothing;
+    if (!pending || healthy) return FirstRunDecision::Nothing;
     if (end == FirstRunEnd::Restarted || end == FirstRunEnd::RebootFailed)
         return FirstRunDecision::Pending;
     return backupMade ? FirstRunDecision::Rollback : FirstRunDecision::NoBackup;
@@ -280,6 +280,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         mutex mu;
         condition_variable cv;
         bool done = false;
+        bool answeredStarted = false;
         bool released = false; // only the update thread reads or writes this
         string reason;
     };
@@ -288,6 +289,16 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         return "update not started: the current binary could not be kept (" + reason + "). Nothing was changed.";
     };
     auto pipeline = [opt, result, failureText]() {
+        // Test hook: delay the backup while keeping stop responsive.
+        if (const char* value = getenv("ANCHORBOLT_TEST_BACKUP_DELAY_MS")) {
+            char* end = nullptr;
+            long n = strtol(value, &end, 10);
+            if (end != value && !*end && n > 0 && n <= 60000) {
+                auto until = chrono::steady_clock::now() + chrono::milliseconds(n);
+                while (!g_stop && chrono::steady_clock::now() < until)
+                    this_thread::sleep_for(chrono::milliseconds(10));
+            }
+        }
         BinaryBackup backup;
         {
             lock_guard<mutex> binaryLock(g_updateBinaryMutex);
@@ -301,15 +312,15 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         const string& reason = backup.reason;
         if (backup.status == BackupStatus::NothingToKeep)
             eventLog("[update] there is no current binary to keep; an existing previous one stays");
-        if (backup.status == BackupStatus::Failed) {
-            string text = failureText(reason);
-            eventLog(text);
-            queueSuperviseEvent(kBackupFailureEvent, text);
-            result->released = true;
-            g_updateRunning = false;
-        }
         {
             lock_guard<mutex> lock(result->mu);
+            if (backup.status == BackupStatus::Failed) {
+                string text = failureText(reason);
+                eventLog(text);
+                queueSuperviseEvent(result->answeredStarted ? "alert" : "note", text);
+                result->released = true;
+                g_updateRunning = false;
+            }
             result->reason = reason;
             result->done = true;
         }
@@ -426,7 +437,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                     result->reason = reason;
                     string text = failureText(reason);
                     eventLog(text);
-                    queueSuperviseEvent(kBackupFailureEvent, text);
+                    queueSuperviseEvent(result->answeredStarted ? "alert" : "note", text);
                     result->released = true;
                     g_updateRunning = false;
                     result->done = true;
@@ -446,8 +457,10 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
     auto until = chrono::steady_clock::now() + chrono::seconds(10);
     while (!result->done && !g_stop && chrono::steady_clock::now() < until)
         result->cv.wait_for(lock, chrono::milliseconds(100));
-    if (!result->done)
+    if (!result->done) {
+        result->answeredStarted = true;
         return {true, "update started: keeping the current binary first - progress streams into the log"};
+    }
     if (!result->reason.empty()) return {false, failureText(result->reason)};
     return {true, "update started - progress streams into the log; the app restarts only if the build succeeds"};
 }

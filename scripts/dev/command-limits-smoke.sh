@@ -1592,8 +1592,11 @@ set -eu
 touch step-ran
 rm -f bin/app
 cp next-app bin/app
-if [ "$(cat install-mode)" = noexec ]; then chmod 644 bin/app
-else chmod +x bin/app; fi
+case "$(cat install-mode)" in
+    noexec) chmod 644 bin/app ;;
+    readonly) chmod 644 bin/app; chmod a-w bin ;;
+    *) chmod +x bin/app ;;
+esac
 INSTALLFIRST
     chmod +x "$ROLL_PROJECT/install-first"
     first_config() {
@@ -1747,8 +1750,37 @@ INSTALLFIRST
     check "6h2. manual rollback neither verifies nor rolls back old binary" first_events_exact 'update verified:' 0 0 0
 
     if [ "$(id -u)" = 0 ]; then
-        result SKIP "6h2. backup refusal in read-only bin (root bypasses directory permissions)"
+        result SKIP "6h2. restore and backup failures in read-only bin (root bypasses directory permissions)"
     else
+        why=$(python3 -I -c 'import os,errno; print(os.strerror(errno.EACCES))')
+        first_reset immediate
+        old=$(app_pid)
+        echo readonly > "$ROLL_PROJECT/install-mode"
+        r=$(cmd '{"action":"update"}')
+        check "6h2. restore failure update accepted" jq -e '.ok == true' <<<"$r"
+        first_restore_retried() { [ "$(first_log_count '[update] rollback FAILED:')" -ge 3 ]; }
+        check "6h2. restore fails at least three times" ab_wait_until 30 first_restore_retried
+        check "6h2. start stays up after failed restores" kill -0 "$START_PID"
+        check "6h2. restore failure event delivered" ab_wait_until 8 rollback_event update 'rollback FAILED:' 1
+        check "6h2. restore failure once, no rollback or down yet" first_events_exact 'rollback FAILED:' 1 0 0
+        check "6h2. restore failure event has fixed path-free text" jq -e \
+            --arg text "rollback FAILED: the previous binary could not be restored; the reason is in the venue's log" \
+            '[.alerts[] | select(.event == "update" and (.text | startswith("rollback FAILED:"))) | .text] |
+             length == 1 and all(.[]; . == $text and
+                 (contains("/") | not) and (contains("\\") | not) and (test("[A-Za-z]:\\\\") | not))' \
+            <<<"$(rollback_events)"
+        check "6h2. restore failure log includes path and reason" \
+            sh -c 'grep -F "[update] rollback FAILED:" | grep -F "$1" | grep -F "$2"' \
+            sh "$VENUE_APP" "$why" <<<"$(venue_log | tail -n "+$FIRST_LOG_FROM")"
+        chmod u+w "$ROLL_PROJECT/bin"
+        check "6h2. writable directory allows restore" ab_wait_until 30 rollback_event update "$CANNOT_START" 1
+        check "6h2. restore retry brings old checksum back" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+        check "6h2. restore retry starts old binary" ab_wait_until 15 first_pid_changed "$old"
+        check "6h2. restore retry old binary healthy" ab_wait_until 8 rollback_healthy
+        stop_venue
+        check "6h2. restore failure still once, one rollback, no down" first_events_exact 'rollback FAILED:' 1 1 0
+        check "6h2. restore retry reports the usual cause once" first_events_exact "$CANNOT_START" 1 1 0
+
         first_reset immediate
         stop_venue
         # A real sink accepts every event; a stop event proves it was connected
@@ -1779,7 +1811,6 @@ WEBHOOK
         chmod a-w "$ROLL_PROJECT/bin"
         r=$(cmd '{"action":"update"}')
         chmod u+w "$ROLL_PROJECT/bin"
-        why=$(python3 -I -c 'import os,errno; print(os.strerror(errno.EACCES))')
         failure="update not started: the current binary could not be kept ($why). Nothing was changed."
         check "6h2. backup failure answer" jq -e --arg text "$failure" '.ok == false and .error == $text' <<<"$r"
         check "6h2. backup failure ran no step" test ! -e "$ROLL_PROJECT/step-ran"
@@ -1794,14 +1825,55 @@ WEBHOOK
         check "6h2. later update runs its step" ab_wait_until 3 test -e "$ROLL_PROJECT/step-ran"
         check "6h2. later update verified" ab_wait_until 12 rollback_event update 'update verified:' 1
         stop_venue
-        check "6h2. exactly one backup failure note" jq -e --arg text "$failure" \
-            '[.alerts[] | select(.event == "note" and .text == $text)] | length == 1' <<<"$(rollback_events)"
+        check "6h2. exactly one backup failure note, no alert" jq -e --arg text "$failure" \
+            '([.alerts[] | select(.event == "note" and .text == $text)] | length) == 1 and
+             ([.alerts[] | select(.event == "alert" and (.text | startswith("update not started:")))] | length) == 0' \
+            <<<"$(rollback_events)"
         check "6h2. webhook sink received stop" grep -q '"event":"stop"' "$ROLL_PROJECT/webhooks"
         check "6h2. backup failure never sent to local webhook" \
             sh -c '! grep -qF "current binary could not be kept" "$1"' sh "$ROLL_PROJECT/webhooks"
         kill -TERM "$hook_pid"; wait "$hook_pid" 2>/dev/null
+
+        ANCHORBOLT_TEST_BACKUP_DELAY_MS=11000 first_reset immediate
+        chmod a-w "$ROLL_PROJECT/bin"
+        r=$(cmd '{"action":"update"}')
+        check "6h2. delayed backup answer says keeping binary first" jq -e \
+            '.ok == true and .result.message == "update started: keeping the current binary first - progress streams into the log"' <<<"$r"
+        check "6h2. delayed backup failure alert delivered" ab_wait_until 8 rollback_event alert "$failure" 1
+        chmod u+w "$ROLL_PROJECT/bin"
+        check "6h2. delayed backup failure ran no step" test ! -e "$ROLL_PROJECT/step-ran"
+        check "6h2. delayed backup failure binary unchanged" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+        stop_venue
+        check "6h2. exactly one delayed backup alert, no note" jq -e --arg text "$failure" \
+            '([.alerts[] | select(.event == "alert" and .text == $text)] | length) == 1 and
+             ([.alerts[] | select(.event == "note" and (.text | startswith("update not started:")))] | length) == 0' \
+            <<<"$(rollback_events)"
     fi
 fi
+
+mkdir -p "$T/plain-exit127"
+cat > "$T/plain-exit127/app" <<'EXIT127'
+#!/bin/sh
+exit 127
+EXIT127
+chmod +x "$T/plain-exit127/app"
+ROLL_AFTER=$(start_event_cursor)
+FIRST_LOG_FROM=$(($(venue_log | wc -l) + 1))
+(
+    cd "$T/plain-exit127" || exit 1
+    exec "$BIN" start -p "$T/plain-exit127/app" --log-dir "$VLOG" \
+        --port "$MCP_PORT" --server "$URL" --token "$TOKEN" --no-screenshots
+) > "$T/start.log" 2>&1 &
+START_PID=$!; ab_track_pid "$START_PID"
+check "6h2. plain exit 127 ends start" ab_wait_pid "$START_PID" 20
+ab_wait_or_fail "$START_PID" 20
+wait "$START_PID"; status=$?; START_PID=
+check "6h2. plain exit 127 returns 1" [ "$status" = 1 ]
+check "6h2. plain exit 127 logs giving up" grep -Fq 'app failed to exec (bad path?); giving up' \
+    <<<"$(venue_log | tail -n "+$FIRST_LOG_FROM")"
+check "6h2. plain exit 127 sends down" jq -e \
+    '[.alerts[] | select(.event == "down" and (.text | contains("giving up")))] | length == 1' \
+    <<<"$(curl -sf --max-time 2 "$URL/api/alert/smoke?after=$ROLL_AFTER")"
 
 log "6i. tokens reach only the app, including during failed updates"
 ENV_PROJECT=$T/environment-project
