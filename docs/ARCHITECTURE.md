@@ -1048,16 +1048,16 @@ The pipeline runs **while the old binary keeps running**, so a failed build
 never takes the installation down — the build output streams live into the
 dashboard log panel, and the app only restarts onto the new binary on success.
 The previous binary is kept as `<binary>.prev`: a **Roll back** button restores
-it. Before the first step runs, `start` keeps the current binary; when that is not
-possible, the update is not started, and the command's answer and an `alert` event say why
-(only the event when keeping it took longer than the answer could wait, 10 s).
+it. Before the first step runs, `start` makes this backup of the current binary; when that is
+not possible, the update is not started, and the command's answer and an `alert` event say why
+(only the event when the backup took longer than the answer could wait, 10 s).
 
-The new binary has to pass its first run: a healthy reply, or surviving the boot
+The new binary has to pass the first-run check: a healthy reply, or surviving the boot
 grace without one. If it exits before that, or cannot be started at all, the
-previous binary is restored and started. A remote restart in that time does not
-count against it: the new binary is started again and still has to pass. Only
-the binary kept by the same update is restored this way; without one (there was
-no binary to keep) an `alert` event says so. If restoring fails, one `update` event
+backup is restored and started. A remote restart in that time does not count
+against it: the new binary is started again and the first-run check goes on. Only
+the backup made by the same update is restored this way; without one (there was
+no binary to back up) an `alert` event says so. If restoring fails, one `update` event
 says so, the reason is in the log, and `start` tries again after each failed run.
 
 `<binary>.prev.new` and `<binary>.rollback` (Linux, macOS) and `<binary>.prev.old`
