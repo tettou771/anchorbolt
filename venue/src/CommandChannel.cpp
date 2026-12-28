@@ -461,7 +461,10 @@ struct CommandChannel::Core {
                                  to_string(kRemoteRestartInterval.count()) + " s)";
             } else {
                 lastRemoteRestart = now;
-                g_restartRequested = true;
+                {
+                    lock_guard<mutex> lock(g_updateMutex);
+                    g_restartRequested = true;
+                }
                 reply["ok"] = true;
                 reply["result"] = {{"message", "restart initiated"}};
             }
@@ -493,10 +496,10 @@ struct CommandChannel::Core {
                 reply["ok"] = false;
                 reply["error"] = "an update is already running";
             } else {
-                startUpdateJob(opt);
-                reply["ok"] = true;
-                reply["result"] = {{"message",
-                    "update started - progress streams into the log; the app restarts only if the build succeeds"}};
+                auto started = startUpdateJob(opt);
+                reply["ok"] = started.ok;
+                if (started.ok) reply["result"] = {{"message", started.text}};
+                else reply["error"] = started.text;
             }
         } else if (action == "rollback") {
             fs::path prev = opt.runPath + ".prev";
@@ -514,12 +517,17 @@ struct CommandChannel::Core {
                     reply["error"] = "no previous binary kept (no update has run here)";
                     return reply;
                 }
+                lock_guard<mutex> binaryLock(g_updateBinaryMutex);
                 string reason;
                 if (!restorePreviousBinary(opt.runPath, reason)) {
                     reply["ok"] = false;
                     reply["error"] = "restoring previous binary failed: " + reason;
                 } else {
                     eventLog("[update] manual rollback: previous binary restored; restarting");
+                    lock_guard<mutex> lock(g_updateMutex);
+                    ++g_updateGeneration;
+                    g_updateVerify = false;
+                    g_updateBackupMade = false;
                     g_restartRequested = true;
                     reply["ok"] = true;
                     reply["result"] = {{"message", "previous binary restored; restarting"}};

@@ -299,7 +299,7 @@ without a reply, AnchorBolt logs once:
 `no health endpoint: supervising by process exit only`.
 An update passes its audition on the first healthy reply or by surviving the
 boot grace without health. Exiting before either rolls back to the previous
-binary. `--watchdog-timeout 0` disables hang restarts even after health replies.
+binary; a remote restart does not, the audition goes on with the next run. `--watchdog-timeout 0` disables hang restarts even after health replies.
 
 ---
 

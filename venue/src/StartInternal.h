@@ -206,7 +206,13 @@ extern atomic<bool> g_rebootPending;
 extern mutex g_rebootMutex;
 extern string g_rebootCmdId;
 extern string g_rebootBy;
+// Lock binary operations before state when both are needed. Health checks use
+// only state, so a slow backup does not block supervision of the running app.
+extern mutex g_updateBinaryMutex;
+extern mutex g_updateMutex;
 extern atomic<bool> g_updateVerify;
+extern uint64_t g_updateGeneration;
+extern bool g_updateBackupMade;
 extern atomic<uint64_t> g_appLaunch;
 extern atomic<int> g_appWinW, g_appWinH;
 extern atomic<int> g_appFps;
@@ -328,11 +334,23 @@ constexpr int kRebootWaitSec = 120;     // reboot accepted but we are still runn
 // StartUpdate.cpp
 string gitHash(const string& projectDir);
 string deriveProjectDir(const fs::path& runPath, const string& cwd);
-void startUpdateJob(const StartOptions& opt);
+struct UpdateStart { bool ok; string text; };
+UpdateStart startUpdateJob(const StartOptions& opt);
+struct SuperviseEvent { string kind, text; };
+void queueSuperviseEvent(const string& kind, const string& text);
+vector<SuperviseEvent> takeSuperviseEvents();
+constexpr const char* kBackupFailureEvent = "note";
+enum class BackupStatus { Kept, NothingToKeep, Failed };
+struct BinaryBackup { BackupStatus status; string reason; };
+BinaryBackup keepCurrentBinary(const fs::path& binary);
+enum class FirstRunEnd { Exited, Signaled, CannotStart, Restarted, RebootFailed, Stopping };
+enum class FirstRunDecision { Nothing, Pending, Rollback, NoBackup };
+FirstRunDecision firstRunDecision(bool pending, bool healthy, FirstRunEnd end, bool backupMade);
 // Manual rollback while the app may still be running. Empty reason on success.
 bool restorePreviousBinary(const fs::path& binary, string& reason);
 // Windows rename sequence, also exercised on POSIX with injected failures.
 using RollbackRename = function<void(const fs::path&, const fs::path&, error_code&)>;
+BinaryBackup keepCurrentBinaryWindows(const fs::path& binary, const RollbackRename& rename);
 bool restorePreviousBinaryWindows(const fs::path& binary, string& reason,
                                   const RollbackRename& rename);
 
