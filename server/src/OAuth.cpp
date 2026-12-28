@@ -731,7 +731,9 @@ const char* kPageHead = R"HTML(<!DOCTYPE html>
     --mono: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
     --bg: #1e252f; --inset: #151c26; --lift: #242c38; --hover: #262f3b; --key: #323c4a; --key2: #3c4858;
     --line2: #38414e; --frame: #515d6e; --text: #cad5dd; --muted: #a7b0be; --accent: #97c9e1;
-    --bad: #ee8e82; --warn: #dfbd85; }
+    --bad: #ee8e82; --warn: #dfbd85;
+    /* fixed, not color-mix(): the frame towards the text, the accent key under the pointer */
+    --edge: #737f8d; --accent2: #a0cbe0; }
   * { box-sizing: border-box; }
   body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); padding: 24px 16px;
          display: flex; align-items: center; justify-content: center; font: 13px/1.5 var(--mono); }
@@ -739,12 +741,13 @@ const char* kPageHead = R"HTML(<!DOCTYPE html>
   h1 { margin: 0 0 20px; font: 600 17px/1 var(--mono); text-align: center; }
   h1::after { content: "_"; margin-left: 2px; }
   /* the thin double line of the dashboard's login and overlays */
-  .box { --f: color-mix(in srgb, var(--frame) 72%, var(--text)); background: var(--lift); padding: 22px 22px 18px;
-         border: 1px solid var(--f); outline: 1px solid var(--f); outline-offset: 3px;
+  .box { background: var(--lift); padding: 22px 22px 18px;
+         border: 1px solid var(--edge); outline: 1px solid var(--edge); outline-offset: 3px;
          box-shadow: 0 0 0 4px var(--lift), 0 24px 70px 6px rgba(0,0,0,.42); }
   .label { color: var(--muted); font-size: 12px; }
   .name { font-size: 17px; font-weight: 600; overflow-wrap: anywhere; }
-  .where { margin: 14px 0; padding: 10px 12px; background: var(--inset); border: 1px solid var(--line2); }
+  .where { margin: 14px 0; padding: 10px 12px; background: var(--inset); border: 1px solid var(--line2);
+           overflow-wrap: anywhere; }
   .where b { display: block; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
   .who { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 14px; }
   .who span { flex: 1; min-width: 180px; overflow-wrap: anywhere; }
@@ -754,7 +757,9 @@ const char* kPageHead = R"HTML(<!DOCTYPE html>
   .choice { display: flex; gap: 10px; padding: 10px 12px; border: 1px solid var(--line2);
             margin-bottom: 8px; cursor: pointer; }
   .choice:hover { background: var(--hover); }
-  .choice:has(input:checked) { background: var(--inset); border-color: var(--frame); }
+  /* the chosen one: the accent on its edge, as on the dashboard's picked tab */
+  .choice:has(input:checked) { background: var(--inset); border-color: var(--accent);
+            box-shadow: inset 3px 0 0 var(--accent); }
   .choice input { margin: 4px 0 0; flex: none; accent-color: var(--accent); }
   .choice b { display: block; font-weight: 600; }
   .note { color: var(--muted); font-size: 12px; margin: 10px 0 0; }
@@ -767,7 +772,7 @@ const char* kPageHead = R"HTML(<!DOCTYPE html>
   /* the answer a person is asked for: the brightest surface of the page */
   .row button.go, .login button { background: var(--accent); color: var(--bg); font-weight: 700;
           box-shadow: 0 1px 0 var(--inset); }
-  .row button.go:hover, .login button:hover { background: color-mix(in srgb, var(--accent) 82%, var(--text)); }
+  .row button.go:hover, .login button:hover { background: var(--accent2); }
   button:disabled { opacity: .45; cursor: default; }
   .login { display: flex; flex-direction: column; gap: 12px; margin-top: 16px; }
   .login input { background: var(--inset); border: 1px solid var(--line2); border-radius: 0; color: var(--text);
