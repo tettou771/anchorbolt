@@ -134,8 +134,16 @@ function applyRole(me) {
 // recent ones, decided included.
 let apprOpen = false;
 let apprList = [];
-const apprErr = {};      // approval id -> why the last decision was refused
+const apprErr = new Map();        // approval id -> why the last decision was refused
 const apprArgsOpen = new Set();   // approval ids whose arguments are unfolded
+// The pending ids in the order they are shown: oldest first, and a row that is
+// shown keeps its place. A new request goes below, wherever the server lists it.
+let apprOrder = [];
+// Approve and Deny do nothing before this time (performance.now()): a row was
+// just added or is not where it was, and the press may have been aimed at another.
+let apprHoldUntil = 0;
+const APPR_HOLD_MS = 500;
+function pendingApprovals() { return apprOrder.map(id => apprList.find(a => a.id === id)).filter(Boolean); }
 async function pollApprovals() {
   if (myRole === 'viewer') return;
   let list = [];
@@ -145,7 +153,11 @@ async function pollApprovals() {
     list = await r.json();
   } catch { return; }
   apprList = list;
-  const n = list.filter(a => a.status === 'pending').length;
+  const pending = list.filter(a => a.status === 'pending');
+  const fresh = pending.filter(a => !apprOrder.includes(a.id))
+                       .sort((a, b) => b.ageSec - a.ageSec || (a.id < b.id ? -1 : 1));
+  apprOrder = apprOrder.filter(id => pending.some(a => a.id === id)).concat(fresh.map(a => a.id));
+  const n = pending.length;
   const btn = document.getElementById('apprBtn');
   document.getElementById('apprN').textContent = n ? String(n) : '';
   btn.classList.toggle('pri', n > 0);
@@ -155,10 +167,48 @@ async function pollApprovals() {
   renderAttention();
 }
 
+// Rows that stay: a row is built once per id and is the same element for as long
+// as its sig is, so a press is never lost to a redraw; tick() sets the text that ages.
+// kept: Map id -> { row, sig, tick }, one per list. items: [{ id, sig, ... }] in order.
+function keepRows(box, kept, items, build) {
+  const rows = items.map(it => {
+    let k = kept.get(it.id);
+    if (!k || k.sig !== it.sig) { k = build(it); k.sig = it.sig; kept.set(it.id, k); }
+    k.tick(it);
+    return k.row;
+  });
+  const ids = new Set(items.map(it => it.id));
+  for (const id of [...kept.keys()]) if (!ids.has(id)) kept.delete(id);
+  const cur = [...box.children];
+  if (cur.length !== rows.length || cur.some((c, i) => c !== rows[i])) box.replaceChildren(...rows);
+}
+function setText(e, text) { if (e.textContent !== text) e.textContent = text; }
+
+// Where the buttons of each pending row are, per list. A row that is new, or not
+// where it was at the last look, starts the hold. inPage: measured in the page
+// (the wall); else inside the box, which scrolls by itself (the panel).
+const apprAt = new Map();   // box id -> Map(approval id -> "x,y")
+function holdIfMoved(box, kept, inPage) {
+  const was = apprAt.get(box.id) || new Map(), at = new Map();
+  if (box.getClientRects().length) {
+    const b = box.getBoundingClientRect();
+    const ox = inPage ? -scrollX : b.left - box.scrollLeft, oy = inPage ? -scrollY : b.top - box.scrollTop;
+    for (const id of apprOrder) {
+      const act = kept.has(id) && kept.get(id).row.querySelector('.aact');
+      if (!act) continue;
+      const r = act.getBoundingClientRect();
+      at.set(id, Math.round(r.left - ox) + ',' + Math.round(r.top - oy));
+      if (was.get(id) !== at.get(id)) apprHoldUntil = performance.now() + APPR_HOLD_MS;
+    }
+  }
+  apprAt.set(box.id, at);
+}
+
 const APPR_VERB = { restart: 'Restart', reboot: 'Reboot machine', update: 'Update', rollback: 'Roll back', call: 'Call tool' };
 const APPR_DONE = { ok: 'ran', failed: 'failed', unknown: 'outcome unknown' };
 
-// One approval as a row: pending ones carry the buttons, decided ones say how it ended.
+// One approval as a row (for keepRows): pending ones carry the buttons, decided ones say how it ended.
+function approvalSig(a) { return JSON.stringify([a.status, a.decidedBy || '', a.outcome || '', apprErr.get(a.id) || '']); }
 function approvalRow(a) {
   const pending = a.status === 'pending';
   const row = el('div', 'arow ap');
@@ -168,7 +218,8 @@ function approvalRow(a) {
   let what = 'asked by ' + a.requestedBy + (a.requestedVia ? ' (' + a.requestedVia + ')' : '');
   if (!pending) what += ' · ' + a.status + (a.decidedBy ? ' by ' + a.decidedBy : '');
   if (!pending && a.outcome) what += ' · ' + (APPR_DONE[a.outcome] || a.outcome);
-  line.append(name, el('span', 'awhat', what + ' · ' + fmtShort(a.ageSec) + ' ago'));
+  const whatEl = el('span', 'awhat');
+  line.append(name, whatEl);
   // The tool's arguments (operator+ only; a call's args over 16 KB come as their size).
   if (a.action === 'call' && a.args !== undefined) {
     const d = el('details', 'args');
@@ -192,31 +243,40 @@ function approvalRow(a) {
     act.append(ok, no);
   }
   row.append(line, act);
-  if (apprErr[a.id]) row.append(el('span', 'err', apprErr[a.id]));
-  return row;
+  if (apprErr.has(a.id)) row.append(el('span', 'err', apprErr.get(a.id)));
+  return { row, tick: now => setText(whatEl, what + ' · ' + fmtShort(now.ageSec) + ' ago') };
 }
+function approvalItems(list) { return list.map(a => Object.assign({}, a, { sig: approvalSig(a) })); }
 
+// The panel: what waits (in the wall's order), then what was decided, newest first.
+const apprPanelRows = new Map();
 function renderApprovals() {
   const box = document.getElementById('apprPanel');
-  const list = [...apprList].sort((a, b) => (a.status === 'pending' ? 0 : 1) - (b.status === 'pending' ? 0 : 1)
-                                            || a.ageSec - b.ageSec);
-  if (!list.length) { box.replaceChildren(el('div', 'empty arow', 'No approvals.')); return; }
-  box.replaceChildren(...list.map(approvalRow));
+  const decided = apprList.filter(a => a.status !== 'pending').sort((a, b) => a.ageSec - b.ageSec);
+  const list = pendingApprovals().concat(decided);
+  if (!list.length) {
+    apprPanelRows.clear();
+    if (!box.querySelector('.empty')) box.replaceChildren(el('div', 'empty arow', 'No approvals.'));
+    return;
+  }
+  keepRows(box, apprPanelRows, approvalItems(list), approvalRow);
+  holdIfMoved(box, apprPanelRows, false);
 }
 
 async function decideApprovalUi(id, approve) {
-  delete apprErr[id];
+  if (performance.now() < apprHoldUntil) return;   // the rows just moved
+  apprErr.delete(id);
   try {
     const r = await fetch('/api/approvals/decide', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id, approve})});
-    if (!r.ok) apprErr[id] = 'Not done: ' + (await r.text() || r.status);
-  } catch { apprErr[id] = 'Not done: no answer from the server'; }
+    if (!r.ok) apprErr.set(id, 'Not done: ' + (await r.text() || r.status));
+  } catch { apprErr.set(id, 'Not done: no answer from the server'); }
   pollApprovals();
 }
 
 document.getElementById('apprBtn').addEventListener('click', () => {
   apprOpen = !apprOpen;
   document.getElementById('apprPanel').hidden = !apprOpen;
-  if (apprOpen) pollApprovals();
+  if (apprOpen) { renderApprovals(); pollApprovals(); }
 });
 setInterval(pollApprovals, 3000);
 // Browsers slow the timers of a hidden tab: ask at once when it is shown again.
@@ -238,7 +298,7 @@ pollApprovals();
     if (r.ok) applyRole(await r.json());
   } catch {}
 })();
-const seq = {};        // app id -> last rendered thumbSeq (wall)
+const seq = new Map();  // app id -> last rendered thumbSeq (wall)
 let lastApps = [];
 let detailId = null;
 let dThumbSeq = -1;
@@ -2004,7 +2064,7 @@ function syncImages(app) {
 // over: what the picture is (quiet); stat / note: the line under the name.
 function appView(app) {
   const h = (app.health || {}).venue || {};
-  const v = { state: 'run', chip: '', tone: '', over: '', stat: '', note: skewNote(app), problem: null, setHours: false };
+  const v = { state: 'run', chip: '', tone: '', over: '', stat: '', note: skewNote(app), problem: null };
   if (!app.reported) return Object.assign(v, { state: 'wait', over: 'Waiting', stat: 'no report yet' });
   if (app.offline) {
     v.state = 'off';
@@ -2025,7 +2085,6 @@ function appView(app) {
     if (app.hours === 'in' && hu) what.push('scheduled until ' + (hu.today ? hu.time : cap(hu.day) + ' ' + hu.time));
     if (app.hours === 'unset') what.push('no scheduled hours');
     v.problem = { what: what.join(' · '), sec: since };
-    v.setHours = app.hours === 'unset' && canEditHours();
     return v;
   }
   if (h.responding === false) {
@@ -2042,8 +2101,6 @@ function clockOf(unixSec) {
   const d = new Date(unixSec * 1000), p = n => String(n).padStart(2, '0');
   return p(d.getHours()) + ':' + p(d.getMinutes());
 }
-// Hours are edited by operators and admins (the server checks role and scope).
-function canEditHours() { return myRole !== 'viewer'; }
 
 // The counters that tick every second between polls: uptime (shown while the
 // app runs; offline or not responding, the line says that instead) and the
@@ -2051,10 +2108,11 @@ function canEditHours() { return myRole !== 'viewer'; }
 // seconds lower is the venue's sampling, not a restart.
 // No report for this long and the uptime stops: nobody knows that the app still runs.
 const QUIET_SEC = 12;
-const ticks = {};        // app id -> { up, upAt, age, ageAt, every }
+const ticks = new Map(); // app id -> { up, upAt, age, ageAt, every }
 function setTicks(app, v) {
   const h = (app.health || {}).app || {}, now = Date.now();
-  const t = ticks[app.id] || (ticks[app.id] = { up: null });
+  let t = ticks.get(app.id);
+  if (!t) ticks.set(app.id, t = { up: null });
   if (v.state === 'run' && typeof h.uptimeSec === 'number') {
     const fresh = h.uptimeSec + (app.ageSec || 0);
     const shown = t.up == null ? null : t.up + (now - t.upAt) / 1000;
@@ -2067,7 +2125,7 @@ function setTicks(app, v) {
   if (typeof app.thumbAgeSec === 'number') { t.age = app.thumbAgeSec; t.ageAt = now; } else t.age = null;
 }
 function tickCard(card) {
-  const t = ticks[card.dataset.id];
+  const t = ticks.get(card.dataset.id);
   if (!t) return;
   const now = Date.now(), run = card.dataset.state === 'run';
   card.querySelector('.up').textContent = run && t.quiet ? 'no report for ' + fmtShort(lastApps.find(a => a.id === card.dataset.id)?.ageSec) : run && t.up != null ? 'up ' + fmtUptime(t.up + (now - t.upAt) / 1000) : '';
@@ -2087,7 +2145,6 @@ function newCard(app) {
   // The card's markup is the <template id="cardTpl"> in index.html.
   c.append(document.getElementById('cardTpl').content.cloneNode(true));
   c.addEventListener('click', () => openDetail(app.id));
-  c.querySelector('.set').addEventListener('click', e => { e.stopPropagation(); openDetail(app.id, 'hours'); });
   return c;
 }
 
@@ -2107,16 +2164,15 @@ function fillCard(c, app, v, anyGroup) {
   flag.hidden = !v.chip;
   if (v.chip) setMark(flag, v.tone, v.chip, v.still);
   c.querySelector('.note').textContent = [v.stat, v.note].filter(Boolean).join(' · ');
-  c.querySelector('.set').hidden = !v.setHours;
   setTicks(app, v);
   tickCard(c);
   // The thumbnail: kept while offline (drained by CSS), none from a --no-screenshots venue.
   const img = c.querySelector('img');
   if (v.over === 'Sends no images') {
     img.hidden = true;
-    delete seq[app.id];                 // reload the thumbnail if the mode is lifted
-  } else if (app.thumbSeq > 0 && seq[app.id] !== app.thumbSeq) {
-    seq[app.id] = app.thumbSeq;
+    seq.delete(app.id);                 // reload the thumbnail if the mode is lifted
+  } else if (app.thumbSeq > 0 && seq.get(app.id) !== app.thumbSeq) {
+    seq.set(app.id, app.thumbSeq);
     img.src = '/api/thumb/' + encodeURIComponent(app.id) + '?s=' + app.thumbSeq;
     img.hidden = false;
   }
@@ -2129,7 +2185,7 @@ function wallOrder(a, b) {
   return ka < kb ? -1 : ka > kb ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
-let views = {};          // app id -> appView(app), from the last poll
+let views = new Map();   // app id -> appView(app), from the last poll
 async function refresh() {
   let apps;
   try {
@@ -2146,10 +2202,11 @@ async function refresh() {
   const shown = apps.filter(a => !a.hidden).sort(wallOrder);
   document.getElementById('empty').hidden = shown.length > 0;
   const anyGroup = shown.some(a => a.group);
-  views = {};
+  views = new Map();
   const order = [];
   for (const app of shown) {
-    const v = views[app.id] = appView(app);
+    const v = appView(app);
+    views.set(app.id, v);
     let c = document.getElementById('app-' + app.id);
     if (!c) c = newCard(app);
     fillCard(c, app, v, anyGroup);
@@ -2169,13 +2226,14 @@ async function refresh() {
 
 function renderSummary(shown) {
   const n = f => shown.filter(f).length;
-  const notOk = n(a => views[a.id] && views[a.id].problem);
+  const view = a => views.get(a.id) || {};
+  const notOk = n(a => view(a).problem);
   const warn = n(a => a.alerts > 0);
-  const quietOff = n(a => views[a.id] && views[a.id].state === 'off' && !views[a.id].problem);
+  const quietOff = n(a => view(a).state === 'off' && !view(a).problem);
   const waiting = n(a => !a.reported);
-  const ok = n(a => views[a.id] && views[a.id].state === 'run');
+  const ok = n(a => view(a).state === 'run');
   const parts = [];
-  const has = f => shown.some(a => views[a.id] && views[a.id].problem && f(views[a.id]));
+  const has = f => shown.some(a => view(a).problem && f(view(a)));
   if (notOk) parts.push(mark(has(v => v.tone === 'bad') ? 'bad' : 'warn', notOk + ' not ok', !has(v => !v.still)));
   if (warn) parts.push(el('span', 'bad', '⚠ ' + warn));
   if (quietOff) parts.push(el('span', '', quietOff + ' offline'));
@@ -2188,7 +2246,13 @@ function renderSummary(shown) {
 // ---- needs attention: pending approvals, current problems, and what
 // happened since the last Clear (from each app's event list) ----
 
-const pastCache = {};    // app id -> { key, row } from /api/alert
+// What ended, per app, from /api/alert. Asked when the app's event count changes,
+// a few apps at a time. A request that fails is sent once more; after that the
+// app is asked again no sooner than PAST_RETRY_MS, and nothing is kept as answered.
+const pastCache = new Map();    // app id -> { key: answered for, want, row, asking, failedAt }
+const pastQueue = [];           // app ids waiting to be asked
+let pastBusy = 0;
+const PAST_AT_ONCE = 4, PAST_RETRY_MS = 30000;
 const TROUBLE = new Set(['restart', 'down', 'alert']);
 function askedRestart(e) { return e.event === 'restart' && /^remote restart requested/.test(e.text); }
 function troubleLabel(e) {
@@ -2202,76 +2266,103 @@ function evTime(at) {
   const today = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
   return at.slice(0, 10) === today ? at.slice(11, 16) : at.slice(5, 10) + ' ' + at.slice(11, 16);
 }
-async function loadPast(app) {
-  const key = app.alerts + ':' + (app.reported ? 1 : 0);
-  if (pastCache[app.id] && pastCache[app.id].key === key) return;
-  pastCache[app.id] = { key, row: (pastCache[app.id] || {}).row || null };
-  let r;
-  try { r = await (await fetch('/api/alert/' + encodeURIComponent(app.id))).json(); } catch { return; }
-  if (!pastCache[app.id]) return;      // cleared while asking
-  const evs = r.alerts || [];
+function loadPast(app) {
+  let c = pastCache.get(app.id);
+  if (!c) pastCache.set(app.id, c = { key: null, want: null, row: null, asking: false, failedAt: 0 });
+  c.want = app.alerts + ':' + (app.reported ? 1 : 0);
+  if (c.key === c.want || c.asking || (c.failedAt && Date.now() - c.failedAt < PAST_RETRY_MS)) return;
+  c.asking = true;
+  pastQueue.push(app.id);
+  pumpPast();
+}
+function pumpPast() {
+  while (pastBusy < PAST_AT_ONCE && pastQueue.length) {
+    pastBusy++;
+    askPast(pastQueue.shift()).finally(() => { pastBusy--; pumpPast(); });
+  }
+}
+// The app's events, or null when the server did not give them.
+async function fetchPast(id) {
+  try {
+    const r = await fetch('/api/alert/' + encodeURIComponent(id));
+    if (!r.ok) return null;
+    const j = await r.json();
+    return Array.isArray(j.alerts) ? j.alerts : null;
+  } catch { return null; }
+}
+async function askPast(id) {
+  const c = pastCache.get(id);
+  if (!c) return;                             // cleared while waiting
+  const key = c.want;
+  const evs = await fetchPast(id) || await fetchPast(id);
+  if (pastCache.get(id) !== c) return;        // cleared while asking
+  c.asking = false;
+  if (!evs) { c.failedAt = Date.now(); return; }
+  c.failedAt = 0;
+  c.key = key;
   let last = -1;
   evs.forEach((e, i) => { if (TROUBLE.has(e.event) && !askedRestart(e)) last = i; });
-  if (last < 0) { pastCache[app.id].row = null; renderAttention(); return; }
+  if (last < 0) { c.row = null; renderAttention(); return; }
   const e = evs[last], label = troubleLabel(e);
   const same = evs.filter(x => TROUBLE.has(x.event) && !askedRestart(x) && troubleLabel(x) === label).length;
   const upAfter = evs.slice(last + 1).some(x => x.event === 'up');
-  pastCache[app.id].row = { kind: '⚠ ' + label + (same > 1 ? ' ×' + same : ''),
-                            what: e.text + (upAfter ? ', up again' : ''), when: evTime(e.at) };
+  c.row = { kind: '⚠ ' + label + (same > 1 ? ' ×' + same : ''),
+            what: e.text + (upAfter ? ', up again' : ''), when: evTime(e.at) };
   renderAttention();
 }
 
-function attnRow(app, v) {
+// One app that is not ok, as a row (for keepRows).
+function attnRow({ app }) {
   const row = el('div', 'arow');
   const line = el('span', 'aline');
-  const name = el('span', 'aname', app.id);
-  line.append(name, mark(v.tone, v.chip, v.still), el('span', 'awhat', v.problem.what));
-  row.append(line, el('span', 'atime', fmtShort(v.problem.sec)));
+  const lamp = el('span', 'mark'), what = el('span', 'awhat'), time = el('span', 'atime');
+  line.append(el('span', 'aname', app.id), lamp, what);
+  row.append(line, time);
   row.addEventListener('click', () => openDetail(app.id));
-  return row;
+  return { row, tick: ({ v }) => {
+    setMark(lamp, v.tone, v.chip, v.still);
+    setText(what, v.problem.what);
+    setText(time, fmtShort(v.problem.sec));
+  } };
 }
 // What happened since the last Clear: one short item per app, the text on hover and in the detail.
-function pastItem(app, p) {
+function pastItem({ app, p }) {
   const b = el('button', 'pitem');
   b.title = p.what;
   b.append(el('span', 'kind k-bad', p.kind), el('span', 'pname', app.id), el('span', 'atime', p.when));
   b.addEventListener('click', () => openDetail(app.id));
-  return b;
+  return { row: b, tick: () => {} };
 }
 
-let attnKey = '';
+const attnRows = { ask: new Map(), now: new Map(), past: new Map() };
 function renderAttention() {
   const shown = lastApps.filter(a => !a.hidden).sort(wallOrder);
-  const pending = apprList.filter(a => a.status === 'pending');
+  const pending = pendingApprovals();
   const now = [], past = [];
   for (const app of shown) {
-    const v = views[app.id];
-    if (v && v.problem) now.push([app, v]);
+    const v = views.get(app.id);
+    if (v && v.problem) now.push({ id: app.id, sig: '', app, v });
     if (app.alerts > 0) {
       loadPast(app);
-      const p = pastCache[app.id] && pastCache[app.id].row;
-      if (p) past.push([app, p]);
-    } else delete pastCache[app.id];
+      const p = pastCache.get(app.id).row;
+      if (p) past.push({ id: app.id, sig: JSON.stringify(p), app, p });
+    } else pastCache.delete(app.id);
   }
-  // Rebuild only when something shown changed (an unfolded argument list stays open anyway).
-  const key = JSON.stringify([pending.map(a => [a.id, Math.floor(a.ageSec / 60), apprErr[a.id] || '']),
-    now.map(([a, v]) => [a.id, v.chip, v.problem.what, fmtShort(v.problem.sec)]), past.map(([a, p]) => [a.id, p])]);
-  if (key === attnKey) return;
-  attnKey = key;
   const id = x => document.getElementById(x);
   id('attn').hidden = shown.length === 0;
-  id('attnAskRule').textContent = 'Waiting for you / ' + pending.length;
-  id('attnRule').textContent = 'Not ok / ' + now.length;
+  setText(id('attnAskRule'), 'Waiting for you / ' + pending.length);
+  setText(id('attnRule'), 'Not ok / ' + now.length);
   id('attnAsk').hidden = !pending.length;
   id('attnBad').hidden = !now.length;
   id('attnPair').hidden = !pending.length && !now.length;
   id('attnPair').classList.toggle('one', !pending.length || !now.length);
-  id('attnApprovals').replaceChildren(...pending.map(approvalRow));
-  id('attnNow').replaceChildren(...now.map(([app, v]) => attnRow(app, v)));
+  keepRows(id('attnApprovals'), attnRows.ask, approvalItems(pending), approvalRow);
+  keepRows(id('attnNow'), attnRows.now, now, attnRow);
   id('attnEmpty').hidden = pending.length + now.length > 0;
   id('attnPast').hidden = past.length === 0;
-  id('attnPastRule').textContent = 'Since last clear / ' + past.length;
-  id('attnPastRows').replaceChildren(...past.map(([app, p]) => pastItem(app, p)));
+  setText(id('attnPastRule'), 'Since last clear / ' + past.length);
+  keepRows(id('attnPastRows'), attnRows.past, past, pastItem);
+  holdIfMoved(id('attnApprovals'), attnRows.ask, true);
 }
 
 // ---- remote desktop links + descriptions ----
@@ -2376,15 +2467,15 @@ function renderRd(app) {
 }
 
 // One editor for both descriptions: p = element id prefix ('dDesc' / 'tenant').
-const descEditing = {};
+const descEditing = new Map();   // 'dDesc' / 'tenant' -> its editor is open
 function descShow(p, text, canEdit) {
   const t = document.getElementById(p === 'dDesc' ? 'dDescText' : 'tenantText');
   t.textContent = text || (canEdit ? 'No description yet.' : '');
   t.classList.toggle('empty', !text);
-  document.getElementById(p === 'dDesc' ? 'dDescEdit' : 'tenantEdit').hidden = !canEdit || !!descEditing[p];
+  document.getElementById(p === 'dDesc' ? 'dDescEdit' : 'tenantEdit').hidden = !canEdit || !!descEditing.get(p);
 }
 function descOpen(p, text) {
-  descEditing[p] = true;
+  descEditing.set(p, true);
   const inp = document.getElementById(p + 'Input');
   inp.value = text || '';
   document.getElementById(p + 'Form').hidden = false;
@@ -2395,7 +2486,7 @@ function descOpen(p, text) {
   inp.focus();
 }
 function descClose(p) {
-  descEditing[p] = false;
+  descEditing.set(p, false);
   document.getElementById(p + 'Form').hidden = true;
   document.getElementById(p === 'dDesc' ? 'dDescText' : 'tenantText').hidden = false;
 }
@@ -2418,7 +2509,7 @@ const canEditDesc = () => myRole !== 'viewer';
 function renderDesc(app) {
   const canEdit = canEditDesc();
   document.getElementById('dDescWrap').hidden = !app.description && !canEdit;
-  if (!descEditing.dDesc) descShow('dDesc', app.description || '', canEdit);
+  if (!descEditing.get('dDesc')) descShow('dDesc', app.description || '', canEdit);
 }
 document.getElementById('dDescEdit').addEventListener('click', () => {
   const app = lastApps.find(a => a.id === detailId);
@@ -2439,7 +2530,7 @@ let tenant = { description: '' }, tenantAt = 0;
 function renderTenant() {
   const canEdit = canEditDesc();
   document.getElementById('tenantWrap').hidden = !tenant.description && !canEdit;
-  if (!descEditing.tenant) descShow('tenant', tenant.description, canEdit);
+  if (!descEditing.get('tenant')) descShow('tenant', tenant.description, canEdit);
   document.getElementById('tenantMeta').textContent = tenant.editedBy
     ? 'edited by ' + tenant.editedBy + ' at ' + (tenant.editedAt || '').replace('T', ' ') : '';
 }

@@ -185,7 +185,6 @@
   .stat .up:empty + .note::before { content: none; }
   /* frame age: only shown when late (> 2x the interval the server measured) */
   .stat .age { flex: none; margin-left: auto; font-variant-numeric: tabular-nums; color: var(--warn); }
-  .stat .set { margin-left: auto; flex: none; align-self: center; padding: 5px 9px; margin: 2px 0 -4px auto; }
   #empty { color: var(--subtle); padding: 40px 0 24px; text-align: center; }
 
   /* ---- about this server ---- */

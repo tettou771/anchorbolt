@@ -347,6 +347,114 @@ with open(sys.argv[1], 'a') as lock:
     await ev(`window.fetch = window.refusalFetch; delete window.refusalFetch`);
   }
 
+  // 3b. Tables by app id: ids that name a property of every object are apps like
+  // any other, and nothing is written into Object or its prototype.
+  const odd = await ev(`(async () => {
+    const real = window.fetch;
+    const apps = await (await real('/api/apps')).json();
+    const like = apps.find(a => a.id === ${JSON.stringify(APP)});
+    const health = Object.assign({}, like.health, { app: Object.assign({}, like.health.app, { uptimeSec: 100 }) });
+    const odd = ['__proto__', 'constructor', 'toString'].map(id => Object.assign({}, like, { id, health, thumbSeq: 0, alerts: 0 }));
+    window.fetch = (input, init) => input === '/api/apps'
+      ? Promise.resolve(new Response(JSON.stringify(apps.concat(odd)))) : real.call(window, input, init);
+    try {
+      await refresh();
+      const cards = odd.map(a => document.getElementById('app-' + a.id));
+      return { cards: cards.map(c => c ? c.querySelector('.title').textContent + ': ' + c.querySelector('.up').textContent : 'none').join(' | '),
+               clean: ['up', 'upAt', 'quiet', 'every', 'age', 'ageAt'].every(k => !(k in {}) && !Object.hasOwn(Object, k)) &&
+                      typeof ({}).toString === 'function' };
+    } finally { window.fetch = real; await refresh(); }
+  })()`);
+  check('apps named __proto__, constructor and toString are cards with their own counters',
+        /^__proto__: up [^|]+ \| constructor: up [^|]+ \| toString: up [^|]+$/.test(odd.cards), odd.cards);
+  check('nothing was written into Object or its prototype', odd.clean);
+  check('those cards are gone with their apps', await ev(`!document.getElementById('app-constructor') && document.querySelectorAll('#grid .card').length === lastApps.filter(a => !a.hidden).length`));
+
+  // 3b'. What ended (/api/alert per app): a few apps asked at a time, a failed
+  // answer asked for once more, and a second failure not kept as an answer.
+  const past = await ev(`(async () => {
+    const real = window.fetch;
+    const apps = await (await real('/api/apps')).json();
+    const like = apps.find(a => a.id === ${JSON.stringify(APP)});
+    const more = Array.from({ length: 10 }, (_, i) => Object.assign({}, like, { id: 'past-' + i, thumbSeq: 0, alerts: 1 }));
+    const asked = new Map();
+    let flying = 0, most = 0;
+    window.fetch = async (input, init) => {
+      if (input === '/api/apps') return new Response(JSON.stringify(apps.concat(more)));
+      if (typeof input !== 'string' || !input.startsWith('/api/alert/past-')) return real.call(window, input, init);
+      const id = input.slice('/api/alert/'.length);
+      asked.set(id, (asked.get(id) || 0) + 1);
+      most = Math.max(most, ++flying);
+      await new Promise(r => setTimeout(r, 30));
+      flying--;
+      // past-9 never answers; the others answer the second time.
+      if (id === 'past-9' || asked.get(id) === 1) return new Response('no', { status: 500 });
+      return new Response(JSON.stringify({ alerts: [{ event: 'restart', text: 'exited with code 1', at: '2026-01-01T00:00:00' }] }));
+    };
+    try {
+      await refresh();
+      await new Promise(r => setTimeout(r, 1000));
+      await refresh();
+      await new Promise(r => setTimeout(r, 300));
+      return { most, asked: [...asked.values()].join(''), failedKept: pastCache.get('past-9').key,
+               rows: [...document.querySelectorAll('#attnPastRows .pname')].filter(e => e.textContent.startsWith('past-')).length };
+    } finally { window.fetch = real; await refresh(); }
+  })()`);
+  check('what ended: at most four apps asked at once', past.most > 1 && past.most <= 4, String(past.most));
+  check('what ended: a failed answer is asked for once more, and not again on the next poll', past.asked === '2222222222', past.asked);
+  check('what ended: nine answers are shown, the failed one is not kept as answered', past.rows === 9 && past.failedKept === null,
+        past.rows + ' rows, key ' + past.failedKept);
+
+  // 3c. Approval rows hold still under the pointer. The page gets a list the test controls.
+  const appr = (id, ageSec) => JSON.stringify({ id, app: APP, action: 'restart', requestedBy: 'smoke-ai', status: 'pending', ageSec, expiresInSec: 500 });
+  await ev(`(() => {
+    window.smokeFetch = window.fetch; window.smokeApprovals = []; window.smokeDecided = [];
+    window.fetch = (input, init) => input === '/api/approvals'
+      ? Promise.resolve(new Response(JSON.stringify(window.smokeApprovals)))
+      : input === '/api/approvals/decide'
+      ? (window.smokeDecided.push(JSON.parse(init.body)), Promise.resolve(new Response('{}')))
+      : window.smokeFetch.call(window, input, init);
+    window.smokeAt = e => { const r = e.querySelector('.aact').getBoundingClientRect(); return Math.round(r.left) + ',' + Math.round(r.top); };
+  })()`);
+  check('approval: a pending request is a row on the wall', await ev(`(async () => {
+    smokeApprovals.push(${appr('ap-mmmmmm', 40)});
+    await pollApprovals();
+    window.smokeRow = document.querySelector('#attnApprovals .arow');
+    return !!smokeRow && smokeRow.getClientRects().length > 0 && /Restart/.test(smokeRow.textContent) && /40 s ago/.test(smokeRow.textContent);
+  })()`));
+  await sleep(700);
+  // The server lists by id: the new request comes first in its list.
+  const second = await ev(`(async () => {
+    const before = smokeAt(smokeRow);
+    smokeApprovals.unshift(${appr('ap-aaaaaa', 1)});
+    await pollApprovals();
+    const rows = [...document.querySelectorAll('#attnApprovals .arow')];
+    smokeRow.querySelector('.go').click();           // inside the half second
+    await new Promise(r => setTimeout(r, 100));
+    return { still: rows[0] === smokeRow && smokeAt(smokeRow) === before,
+             below: rows.length === 2 && rows[1] !== smokeRow && /1 s ago/.test(rows[1].textContent),
+             held: smokeDecided.length === 0 };
+  })()`);
+  check('approval: a second request does not move the first row', second.still);
+  check('approval: the new request is the row below', second.below);
+  check('approval: Approve within half a second of a new row does nothing', second.held);
+  check('approval: a row that ages stays the same element', await ev(`(async () => {
+    smokeApprovals.find(a => a.id === 'ap-mmmmmm').ageSec = 43;
+    await pollApprovals();
+    return document.querySelector('#attnApprovals .arow') === smokeRow && /43 s ago/.test(smokeRow.textContent);
+  })()`));
+  await sleep(700);
+  check('approval: Approve after the half second decides that request', await ev(`(async () => {
+    smokeRow.querySelector('.go').click();
+    await new Promise(r => setTimeout(r, 100));
+    return JSON.stringify(smokeDecided) === '[{"id":"ap-mmmmmm","approve":true}]';
+  })()`), await ev('JSON.stringify(smokeDecided)'));
+  check('approval: the rows go with their requests', await ev(`(async () => {
+    window.fetch = window.smokeFetch;
+    await pollApprovals();
+    return document.querySelectorAll('#attnApprovals .arow').length === 0 && document.getElementById('attnAsk').hidden;
+  })()`));
+
   // 4. Approvals and the settings tabs (each pane loads its list).
   await ev(`document.getElementById('apprBtn').hidden = false`);   // shown only while some wait
   await click('#apprBtn'); await click('#apprBtn');
