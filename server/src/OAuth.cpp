@@ -725,42 +725,58 @@ const char* kPageHead = R"HTML(<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Connect an AI client - AnchorBolt</title>
 <style nonce="@NONCE@">
-  :root { color-scheme: dark; }
+  /* The dashboard's look (server/dashboard/dashboard.css): one monospace face,
+     square corners, a dusk ground; a thing to press is a filled key. */
+  :root { color-scheme: dark;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+    --bg: #1e252f; --inset: #151c26; --lift: #242c38; --hover: #262f3b; --key: #323c4a; --key2: #3c4858;
+    --line2: #38414e; --frame: #515d6e; --text: #cad5dd; --muted: #a7b0be; --accent: #97c9e1;
+    --bad: #ee8e82; --warn: #dfbd85; }
   * { box-sizing: border-box; }
-  body { margin: 0; min-height: 100vh; background: #16181d; color: #d4d7dd; padding: 24px 16px;
-         display: flex; align-items: center; justify-content: center;
-         font: 14px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif; }
-  main { width: 100%; max-width: 440px; }
-  h1 { margin: 0 0 16px; font-size: 18px; text-align: center; }
-  .box { background: #1b1e24; border: 1px solid #2a2e36; border-radius: 12px; padding: 20px; }
-  .label { color: #7d838e; font-size: 12px; }
-  .name { font-size: 18px; font-weight: 600; overflow-wrap: anywhere; }
-  .where { margin: 14px 0; padding: 10px 12px; background: #101216; border: 1px solid #262b34;
-           border-radius: 8px; }
-  .where b { display: block; font-size: 16px; color: #eceff3; overflow-wrap: anywhere; }
+  body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); padding: 24px 16px;
+         display: flex; align-items: center; justify-content: center; font: 13px/1.5 var(--mono); }
+  main { width: 100%; max-width: 460px; }
+  h1 { margin: 0 0 20px; font: 600 17px/1 var(--mono); text-align: center; }
+  h1::after { content: "_"; margin-left: 2px; }
+  /* the thin double line of the dashboard's login and overlays */
+  .box { --f: color-mix(in srgb, var(--frame) 72%, var(--text)); background: var(--lift); padding: 22px 22px 18px;
+         border: 1px solid var(--f); outline: 1px solid var(--f); outline-offset: 3px;
+         box-shadow: 0 0 0 4px var(--lift), 0 24px 70px 6px rgba(0,0,0,.42); }
+  .label { color: var(--muted); font-size: 12px; }
+  .name { font-size: 17px; font-weight: 600; overflow-wrap: anywhere; }
+  .where { margin: 14px 0; padding: 10px 12px; background: var(--inset); border: 1px solid var(--line2); }
+  .where b { display: block; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
   .who { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 14px; }
   .who span { flex: 1; min-width: 180px; overflow-wrap: anywhere; }
-  .link { background: none; border: none; padding: 0; color: #79b8ff; font: inherit; font-size: 12px;
+  .link { background: none; border: none; padding: 0; color: var(--accent); font: inherit; font-size: 12px;
           cursor: pointer; }
-  .choice { display: flex; gap: 10px; padding: 10px 12px; border: 1px solid #2a2e36;
-            border-radius: 8px; margin-bottom: 8px; cursor: pointer; }
-  .choice:has(input:checked) { background: #1c2a3a; border-color: #2c405a; }
-  .choice input { margin: 4px 0 0; flex: none; }
+  .link:hover { color: var(--text); }
+  .choice { display: flex; gap: 10px; padding: 10px 12px; border: 1px solid var(--line2);
+            margin-bottom: 8px; cursor: pointer; }
+  .choice:hover { background: var(--hover); }
+  .choice:has(input:checked) { background: var(--inset); border-color: var(--frame); }
+  .choice input { margin: 4px 0 0; flex: none; accent-color: var(--accent); }
   .choice b { display: block; font-weight: 600; }
-  .note { color: #9aa3b2; font-size: 12px; margin: 10px 0 0; }
-  .note.warn { color: #ffb86b; }
+  .note { color: var(--muted); font-size: 12px; margin: 10px 0 0; }
+  .note.warn { color: var(--warn); }
   .row { display: flex; gap: 10px; margin-top: 16px; }
-  .row button, .login button { flex: 1; border-radius: 6px; padding: 9px; font-size: 14px;
-          cursor: pointer; border: 1px solid #2a2e36; background: #1e2128; color: #d4d7dd; }
-  .row button:hover { border-color: #3d4450; }
-  .row button.go, .login button { background: #1c2a3a; color: #79b8ff; border-color: #2c405a; }
-  .row button.go:hover, .login button:hover { background: #223449; }
-  button:disabled { opacity: .5; cursor: default; }
+  .row button, .login button { flex: 1; border: 0; border-radius: 0; padding: 11px; font: 500 12px/1 var(--mono);
+          cursor: pointer; background: var(--key); color: var(--text);
+          box-shadow: inset 0 1px 0 var(--key2), 0 1px 0 var(--inset); }
+  .row button:hover { background: var(--key2); }
+  /* the answer a person is asked for: the brightest surface of the page */
+  .row button.go, .login button { background: var(--accent); color: var(--bg); font-weight: 700;
+          box-shadow: 0 1px 0 var(--inset); }
+  .row button.go:hover, .login button:hover { background: color-mix(in srgb, var(--accent) 82%, var(--text)); }
+  button:disabled { opacity: .45; cursor: default; }
   .login { display: flex; flex-direction: column; gap: 12px; margin-top: 16px; }
-  .login input { background: #101216; border: 1px solid #2a2e36; border-radius: 6px; color: #d4d7dd;
-          padding: 9px 12px; font-size: 16px; width: 100%; }
-  .err { color: #ff8a80; font-size: 12px; text-align: center; min-height: 18px; margin-top: 10px; }
-  .err.ok { color: #4ecb71; }
+  .login input { background: var(--inset); border: 1px solid var(--line2); border-radius: 0; color: var(--text);
+          padding: 9px 12px; font: 16px/1.3 var(--mono); width: 100%; outline: none; }
+  .login input::placeholder { font-size: 13px; }
+  .login input:focus { border-color: var(--frame); }
+  :is(button, input):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .err { color: var(--bad); font-size: 12px; text-align: center; min-height: 18px; margin-top: 10px; }
+  .err.ok { color: var(--accent); }
 </style>
 </head>
 <body><main>
