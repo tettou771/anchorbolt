@@ -447,6 +447,11 @@ cursor. Semantics are **at-least-once**: an in-flight batch is frozen and
 resent byte-for-byte until it is confirmed. Files not yet confirmed are
 protected from the local pruner regardless of age.
 
+A `--log-dir` (config `log.dir`) belongs to one app: it holds the app's and the
+supervisor's daily log files, the position of what has been sent
+(`push-cursor.json`), and the records not yet sent (`spool/`), so with several
+apps on one machine, give each a directory of its own.
+
 **Chained position.** Each batch covers a byte range `[start, end)` of one
 daily file and names the position it continues from: `prev` = `(file, end)` of
 the last batch the server confirmed (the previous day's file and its final

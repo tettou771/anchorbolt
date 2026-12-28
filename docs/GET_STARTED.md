@@ -613,6 +613,10 @@ gitignored file holding the `tc-...` token; or pair once (step 8) and omit it.
 Logs go to the platform-conventional place by default (`~/Library/Logs/anchorbolt/<id>/`
 on macOS, `$XDG_STATE_HOME/anchorbolt/<id>/` on Linux, `%LOCALAPPDATA%\anchorbolt\<id>\`
 on Windows) — which survives a working directory of `/` under launchd/systemd.
+A `--log-dir` (config: `"log": {"dir": "..."}`) belongs to one app: it holds the
+app's and the supervisor's daily log files, the position of what has been sent, and
+the records not yet sent, so with several apps on one machine, give each a directory
+of its own.
 Wrap `anchorbolt start` in a launchd plist or a systemd unit and you're done;
 AnchorBolt handles the app, launchd/systemd handles AnchorBolt. On a Linux
 desktop, `anchorbolt autostart on` writes that unit for you (step 11).
