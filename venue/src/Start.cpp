@@ -9,6 +9,7 @@
 // =============================================================================
 
 #include "ConfigKeys.h"
+#include "LogFolder.h"
 #include "Start.h"
 #include "StartEnvironment.h"
 #include "SysUtil.h"
@@ -491,12 +492,12 @@ int cmdStart(const vector<string>& args) {
     if (opt.appId.size() > 64) opt.appId.resize(64);
     // Where logs, the push cursor and the record spool live. Never destroyed:
     // a detached sender thread may still log at exit.
+    fs::path logDir;
     if (opt.noDisk) {
         g_store = newMemoryStore((int64_t)opt.spoolMaxMB * 1048576, opt.spoolKeepDays,
                                   /*retain=*/!opt.serverUrl.empty(), initialSpoolId);
     } else {
-        fs::path logDir = opt.logDir.empty() ? platformLogDir(opt.appId)
-                                             : fs::absolute(opt.logDir);
+        logDir = opt.logDir.empty() ? platformLogDir(opt.appId) : fs::absolute(opt.logDir);
         g_store = newDiskStore(logDir, opt.spoolKeepDays, (int64_t)opt.spoolMaxMB * 1048576, initialSpoolId);
     }
 
@@ -698,6 +699,17 @@ int cmdStart(const vector<string>& args) {
             eventLog("cannot report config mistakes; continuing start");
         } catch (...) {} // Even a logging failure must not stop startup.
     }
+    try {
+        if (!opt.noDisk) {
+            static PortLock lock; // Held until process exit, including after finish.
+            string text = logFolderWarning(logDir, pairTokenFile(opt.runPath).parent_path().filename().string(), !opt.logDir.empty(), lock);
+            if (!text.empty()) {
+                logWarning("anchorbolt") << text;
+                eventLog(text, false);
+                if (push) push->alert("note", text);
+            }
+        }
+    } catch (...) {} // A folder check must not stop startup.
     try {
         beginRefusalRecord(opt, push.get());
     } catch (...) {

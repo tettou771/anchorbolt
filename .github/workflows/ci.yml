@@ -165,6 +165,7 @@ jobs:
           # Local refusals of fleet commands.
           "$venue" deny-selftest
           "$venue" config-selftest
+          "$venue" log-folder-selftest
           "$venue" environment-selftest
           # The server's per-app message limit windows.
           "$server" message-limit-selftest
@@ -675,6 +676,7 @@ jobs:
           # Local refusals of fleet commands.
           "$venue" deny-selftest
           "$venue" config-selftest
+          "$venue" log-folder-selftest
           "$venue" environment-selftest
           # The server's per-app message limit windows.
           "$server" message-limit-selftest
