@@ -41,6 +41,8 @@ def display_url(url):
 def mark(directory, url, token):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
+    for made in (directory.parent, directory):   # start uses only folders others cannot write
+        made.chmod(0o700)
     digest = lambda s: hashlib.sha256(s.encode()).hexdigest()
     value = {"server": digest(display_url(url)), "token": digest(token)} if url else {"local": True}
     fd = os.open(directory / "mark.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
