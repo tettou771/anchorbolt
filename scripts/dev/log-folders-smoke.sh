@@ -528,6 +528,8 @@ stop_hook
 
 log 'm. two binaries with one token at the same time'
 new_case m
+B=$CASE/bin/app-b-second
+make_app "$B"
 FA=$(ab_log_folder "$STATE" "$A") FB=$(ab_log_folder "$STATE" "$B")
 start_hook
 start_server

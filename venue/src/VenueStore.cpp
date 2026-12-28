@@ -114,7 +114,7 @@ public:
     uint64_t savedAcked() const override { return savedAcked_; }
     void resumeAfterAck(uint64_t acked) override {
         lock_guard<mutex> lock(mu_);
-        resumeFrom_ = max(resumeFrom_, acked + 1);
+        resumeFrom_ = acked + 1;
     }
 
     bool blob(uint64_t seq, string& out) override {
@@ -1114,6 +1114,8 @@ public:
         now[key] = self;
         if (fileutil::writeAtomic(lastLogFolder_, now.dump() + "\n")) lastSent_ = std::move(now);
     }
+
+    void forgetLastSent() override { lastSent_ = Json::object(); }
 
     void preparePush(Json& saved) override {
         if (lastLogFolder_.empty()) return;
