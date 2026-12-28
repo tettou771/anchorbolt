@@ -2,6 +2,15 @@
 # Shared smoke helpers for bash 3.2, BSD userland and Linux.
 if [ "${_AB_PORTABLE_LOADED:-}" = 1 ]; then return 0; fi
 _AB_PORTABLE_LOADED=1
+_AB_PORTABLE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+ab_log_folder() {  # DIR APP [local|N]; works before the app or folder exists.
+    python3 -I "$_AB_PORTABLE_DIR/log-folder.py" folder "$@"
+}
+
+ab_log_folder_mark() {  # FOLDER URL TOKEN; adopt a spool prepared before start.
+    python3 -I "$_AB_PORTABLE_DIR/log-folder.py" mark "$@"
+}
 
 ab_os() {
     case $(uname -s) in

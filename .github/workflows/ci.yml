@@ -380,6 +380,7 @@ jobs:
           - ingest-recovery
           - keepalive
           - live-modes
+          - log-folders
           - log-resend
           - long-poll
           - mcp-token
@@ -553,7 +554,7 @@ jobs:
           path: outcome
       - name: All smokes passed
         env:
-          EXPECTED: 26
+          EXPECTED: 27
         run: |
           cat outcome/*.txt | sort
           n=$(cat outcome/*.txt | wc -l)

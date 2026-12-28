@@ -62,6 +62,7 @@ unset TRUSSC_MCP_TOKEN
 STATE_BASE=$(ab_state_base)
 DATA=$T/data
 VLOG=$T/venue-logs
+FLOG=$(ab_log_folder "$VLOG" "$T/app/smokeapp")
 URL=http://127.0.0.1:$PORT
 
 SERVE_PID=
@@ -298,7 +299,7 @@ check "a. after the restart start still gets through ($(nreq ".pid == $B and (.a
 stop_start
 check "a. clean exit removes the token file" eval '! any_token_file'
 check "a. the token is in no log (start, venue logs, server)" \
-    eval '! grep -rqF -e "$TOK" -e "$TOK2" "$A_LOG" "$VLOG" "$T/serve.log" "$DATA"'
+    eval 'ls "$FLOG"/anchorbolt-*.log >/dev/null 2>&1 && ! grep -rqF -e "$TOK" -e "$TOK2" "$A_LOG" "$VLOG" "$T/serve.log" "$DATA"'
 stop_serve
 
 log "b. no flag"

@@ -49,6 +49,7 @@ export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$ANCHORBOLT_TEST_RD_ROOT" "$T/app" "$T/no-app"
 DATA=$T/data
 VLOG=$T/venue-logs
+FLOG=$(ab_log_folder "$VLOG" "$T/app/smokeapp")
 URL=http://127.0.0.1:$PORT
 SERVE_PID= START_PID= HOOK_PID= NODISK_PID= INBOX= NODISK_DIR=
 FAILS=0
@@ -180,7 +181,7 @@ PY
 # pairTokenFile's path hash; compare the live spool with the durable recpos.
 cat > "$T/probe.py" <<'PY'
 import datetime, glob, json, pathlib, sys, time
-state, root, mode, *args = sys.argv[1:]
+state, root, folder, mode, *args = sys.argv[1:]
 state = pathlib.Path(state)
 root = pathlib.Path(root)
 def rows():
@@ -214,7 +215,7 @@ try:
     elif mode == 'rows':
         print(json.dumps(rows(), ensure_ascii=False))
     elif mode == 'target':
-        segs = sorted((root / 'venue-logs/spool').glob('rec-*.jsonl'))
+        segs = sorted((pathlib.Path(folder) / 'spool').glob('rec-*.jsonl'))
         assert segs
         last = 0
         for seg in reversed(segs):
@@ -251,7 +252,7 @@ except (AssertionError, OSError, ValueError, KeyError, TypeError, IndexError) as
     print('probe %s not ready: %s' % (mode, e), file=sys.stderr)
     sys.exit(1)
 PY
-probe() { python3 -I "$T/probe.py" "$STATE_DIR" "$T" "$@"; }
+probe() { python3 -I "$T/probe.py" "$STATE_DIR" "$T" "$FLOG" "$@"; }
 records_settled() {
     local target
     target=$(probe target) || return 1
@@ -276,9 +277,9 @@ api_has() {
 stored() { disk_has "$@" && api_has "$@"; }
 badge() { api /api/apps | jq -er '.[] | select(.id == "smoke") | .alerts'; }
 notified() { grep -Fq -- "$1" "$T/notify.jsonl"; }
-venue_has() { grep -Fq -- "$1" "$VLOG"/anchorbolt-*.log; }
+venue_has() { grep -Fq -- "$1" "$FLOG"/anchorbolt-*.log; }
 # Every start prints "commands refused here: ..."; any other "refused" is an upload the server refused.
-venue_upload_refused() { cat "$VLOG"/anchorbolt-*.log | grep -vF 'commands refused here: ' | grep -Fq refused; }
+venue_upload_refused() { cat "$FLOG"/anchorbolt-*.log | grep -vF 'commands refused here: ' | grep -Fq refused; }
 supervisor_ready() {
     INBOX=$(probe identity 2>/dev/null) && probe marker "$INBOX" "$START_PID" 2>/dev/null
 }
@@ -489,7 +490,7 @@ odd_names_ready() {
         [ ! -e "$ODD_MESSAGE" ] && [ -f "$ODD_FOREIGN" ]
 }
 odd_name_logged_once() {
-    python3 -I - "$VLOG" <<'PY'
+    python3 -I - "$FLOG" <<'PY'
 import pathlib, sys
 needle = '[send-message] leaving foreign inbox entry with invalid name zz-odd\ufffd.txt'
 lines = [line for p in pathlib.Path(sys.argv[1]).glob('anchorbolt-*.log')

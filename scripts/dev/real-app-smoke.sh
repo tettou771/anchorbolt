@@ -263,6 +263,8 @@ DISPLAY="$MULTI_DISPLAY" PROBE_CTL_DIR=$(native_path "$T/ctl-b") "$BIN" start -p
     --thumb-interval 2 --watchdog-timeout 6 --port "$MCP_B_PORT" --log-dir "$T/vlog-b" >"$T/start-b.log" 2>&1 &
 START_B=$!
 
+export AB_PROBE_LOG_FOLDER=$(ab_log_folder "$(native_path "$T/vlog-a")" "$(native_path "$PROBE_BIN")")
+export AB_MULTI_LOG_FOLDER=$(ab_log_folder "$(native_path "$T/vlog-b")" "$(native_path "$MULTI_BIN")")
 run_check() { python3 -I "$HELPER" run "$1" "$URL" "$T" "$OS"; }
 check 'setup: both real apps answer health through their venues; fleet tool lists arrive' run_check setup
 [ "$FAILS" -eq 0 ] || finish

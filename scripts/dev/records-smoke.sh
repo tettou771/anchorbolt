@@ -83,6 +83,7 @@ mkdir -p "$ANCHORBOLT_TEST_RD_ROOT"
 mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$T/app"
 DATA=$T/data
 VLOG=$T/venue-logs
+FLOG=$(ab_log_folder "$VLOG" "$T/app/smokeapp")
 URL=http://127.0.0.1:$PORT
 NOTIFY_WITHIN=20                      # serve --notify-within for this test
 LATE_QUIET_SEC=10                     # kLateQuietSec in server/src/Serve.cpp
@@ -258,7 +259,7 @@ notified() {  # $1 = regex over the notify lines; prints the count
 # (its start log says which), and the images stored match the gap.
 # Heartbeat times must match the app's own clock ("now" in its health).
 verify() {  # $1 = wait|check
-    python3 -I - "$1" "$DATA" "$VLOG" "$T/start.log" <<'PY'
+    python3 -I - "$1" "$DATA" "$FLOG" "$T/start.log" <<'PY'
 import glob, json, os, re, sys, time, datetime
 mode, data, vlog, startlog = sys.argv[1:5]
 # Restart queueing can add seconds to honest arrivals; 10 s still catches
@@ -473,7 +474,7 @@ kill_venue_hard
 # position stops moving: every row past the server's end (never sent) plus the
 # last few rows it holds. Each cut row records whether the server held it.
 D2_CUT=0
-if python3 -I - "$VLOG/spool" "$T/d2-cut.json" "$DATA/apps/smoke/recpos.json" <<'PY'
+if python3 -I - "$FLOG/spool" "$T/d2-cut.json" "$DATA/apps/smoke/recpos.json" <<'PY'
 import json, pathlib, sys, time
 path = sorted(pathlib.Path(sys.argv[1]).glob("rec-*.jsonl"))[-1]
 lines = path.read_bytes().splitlines(keepends=True)
@@ -532,7 +533,7 @@ start_venue
 sleep 12
 settle_and_check "d2. power loss: spool rows the server holds are cut, venue restarted"
 d2_check() {  # bound|wait|heartbeat|first|position [last seq]
-    python3 -I - "$1" "$DATA" "$VLOG" "$T/d2-cut.json" "${2:-0}" <<'PY'
+    python3 -I - "$1" "$DATA" "$FLOG" "$T/d2-cut.json" "${2:-0}" <<'PY'
 import json, pathlib, sys
 check, data, vlog, cutfile = sys.argv[1:5]
 bound = int(sys.argv[5])
@@ -604,7 +605,7 @@ D3_APP_PID=$(app_pid)
 [ -n "$D3_APP_PID" ] && kill -9 "$D3_APP_PID" 2>/dev/null
 rm -f "$T/app.pid"
 # The clean stop wrote the exact next seq as the bound.
-D3_STOP=$(python3 -I - "$VLOG/spool" <<'PY'
+D3_STOP=$(python3 -I - "$FLOG/spool" <<'PY'
 import json, pathlib, sys
 d = pathlib.Path(sys.argv[1])
 newest = sorted(d.glob("rec-*.jsonl"))[-1]
@@ -619,7 +620,7 @@ read -r D3_CHECK D3_BOUND D3_SEGMENT D3_LAST <<< "$D3_STOP"
 start_venue
 sleep 8
 settle_and_check "d3. clean restart skips no seq"
-D3_ROWS=$(python3 -I - "$VLOG/spool" "$D3_BOUND" "$D3_SEGMENT" <<'PY'
+D3_ROWS=$(python3 -I - "$FLOG/spool" "$D3_BOUND" "$D3_SEGMENT" <<'PY'
 import json, pathlib, sys
 d, bound, saved = pathlib.Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 paths = sorted(d.glob("rec-*.jsonl"))
@@ -651,7 +652,7 @@ cat > "$T/d4-check.py" <<'PY'
 import json, os, pathlib, re, sys, time, urllib.request
 mode, case, data, url, app = sys.argv[1:6]
 case, data = pathlib.Path(case), pathlib.Path(data)
-spool = case / 'logs' / 'spool'
+spool = pathlib.Path(sys.argv[7]) / 'spool'
 
 def rows(path):
     out = []
@@ -719,6 +720,21 @@ elif mode == 'refused-pair':
     refusal('refused-all')
     meta = json.loads((spool / 'spool.json').read_text())
     assert meta.get('skipped'), meta
+elif mode == 'upgraded':
+    pos, directory = position()
+    meta = json.loads((spool / 'spool.json').read_text())
+    old = json.loads((case / 'logs/spool/spool.json').read_text())
+    assert meta['id'] != old['id'], 'new folder reused the old spool identity'
+    assert pos['spool'] == meta['id'], 'server did not accept the new spool'
+    h = 2166136261
+    for byte in meta['id'].encode():
+        h = ((h ^ byte) * 16777619) & 0xffffffff
+    tag = '%08x' % h
+    received = [r for p in list(directory.glob('heartbeat-*.jsonl')) + list(directory.glob('alert-*.jsonl')) for r in rows(p)]
+    seqs = [r['seq'] for r in received if r.get('sp') == tag]
+    expected = [r['seq'] for p in paths for r in rows(p) if r['kind'] in ('heartbeat', 'event')]
+    assert expected and sorted(seqs) == sorted(expected) and len(set(seqs)) == len(seqs)
+    assert not any(r.get('event') == 'note' and 'never reached this server' in r.get('text', '') for r in received)
 elif mode in ('baseline', 'ready'):
     pos, directory = position()
     have = pos.get('have', [])
@@ -752,9 +768,7 @@ elif mode in ('baseline', 'ready'):
                     assert match and int(match[2]) < declared, (declared, r)
         else:
             assert settled.get('from', 0) == 0 and not notes and not api_notes, (settled, notes, api_notes)
-            if kind == 'upgrade':
-                assert settled.get('gone', 0) == 1000, settled
-            elif kind != 'clean':
+            if kind != 'clean':
                 assert settled.get('gone', 0) > 0, settled
         if kind in ('refused', 'refused-all'):
             requests, i = refusal(kind)
@@ -780,7 +794,7 @@ else:
 PY
 
 d4_check() {
-    python3 -I "$T/d4-check.py" "$1" "$D4_CASE" "$D4_DATA" "$D4_URL" "$D4_APP" "${2:-}"
+    python3 -I "$T/d4-check.py" "$1" "$D4_CASE" "$D4_DATA" "$D4_URL" "$D4_APP" "${2:-}" "$D4_FOLDER"
 }
 d4_new() {
     D4_APP=d4-$1 D4_CASE=$T/d4-$1
@@ -790,6 +804,8 @@ d4_new() {
     [ -n "$D4_TOKEN" ] || { result FAIL "d4. $1: no token"; return 1; }
 }
 d4_start() {
+    D4_FOLDER=$D4_CASE/logs
+    if [ "$D4_BIN" = "$BIN" ]; then D4_FOLDER=$(ab_log_folder "$D4_CASE/logs" "$D4_CASE/app/smokeapp"); fi
     APP_PIDFILE=$D4_CASE/app.pid APP_ALERTFILE=$D4_CASE/alert APP_BIGSHOT=$D4_CASE/bigshot \
         "$D4_BIN" start -p "$D4_CASE/app/smokeapp" --server "$D4_START_URL" --token "$D4_TOKEN" \
         --thumb-interval 0 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --log-dir "$D4_CASE/logs" \
@@ -924,22 +940,24 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(('127.0.0.1', listen), H).serve_forever()
 PY
 for D4_KIND in refused refused-all; do
-    D4_START_URL=$D4_URL
+    D4_START_URL=http://127.0.0.1:$D4_REFUSE_PORT
     d4_require "$D4_KIND token" d4_new "$D4_KIND"
-    d4_start
-    d4_require "$D4_KIND baseline delivery" ab_wait_until 45 d4_check baseline
-    d4_stop 9
-    d4_require "snapshot $D4_KIND spool" d4_check snapshot > "$D4_CASE/last"
-    case $D4_KIND in
-        refused) echo gone > "$D4_CASE/mode" ;;
-        refused-all) echo all > "$D4_CASE/mode" ;;
-    esac
+    echo none > "$D4_CASE/mode"
     : > "$D4_CASE/requests.jsonl"
     python3 -I "$T/d4-refuse.py" "$D4_REFUSE_PORT" "$PORT" "$D4_CASE/mode" "$D4_CASE/requests.jsonl" \
         > "$D4_CASE/proxy.log" 2>&1 &
     D4_REFUSE_PID=$!; ab_track_pid "$D4_REFUSE_PID"
     D4_START_URL=http://127.0.0.1:$D4_REFUSE_PORT
     d4_require "$D4_KIND proxy ready" ab_wait_until 30 curl -sf --max-time 2 -o /dev/null "$D4_START_URL/"
+    d4_start
+    d4_require "$D4_KIND baseline delivery" ab_wait_until 45 d4_check baseline
+    d4_stop 9
+    d4_require "snapshot $D4_KIND spool" d4_check snapshot > "$D4_CASE/last"
+    : > "$D4_CASE/requests.jsonl"
+    case $D4_KIND in
+        refused) echo gone > "$D4_CASE/mode" ;;
+        refused-all) echo all > "$D4_CASE/mode" ;;
+    esac
     d4_start
     if [ "$D4_KIND" = refused-all ]; then
         d4_require "$D4_KIND keeps skipped after both refusals" ab_wait_until 30 d4_check refused-pair
@@ -971,7 +989,8 @@ else
         d4_require "0.13.0 spool and server rows" ab_wait_until 45 d4_check baseline
         d4_stop TERM
         kill -TERM "$D4_SERVE_PID"; ab_wait_or_fail "$D4_SERVE_PID" 20; wait "$D4_SERVE_PID" 2>/dev/null
-        d4_require "snapshot 0.13.0 spool" d4_check snapshot > "$D4_CASE/last"
+        D4_NEW=$(ab_log_folder "$D4_CASE/logs" "$D4_CASE/app/smokeapp")
+        python3 -I "$(dirname "$0")/apps/log_folders.py" inventory "$D4_CASE/logs" "$(dirname "$D4_NEW")" "$D4_CASE/old-files.json"
         D4_BIN=$BIN
         ab_serve_open_args "$SBIN"
         "$SBIN" serve ${AB_SERVE_OPEN[@]+"${AB_SERVE_OPEN[@]}"} --data "$D4_DATA" --port "$D4_UPGRADE_PORT" \
@@ -980,7 +999,14 @@ else
         D4_SERVE_PID=$!; ab_track_pid "$D4_SERVE_PID"
         d4_require "upgraded serve ready" ab_wait_until 30 curl -sf --max-time 2 -o /dev/null "$D4_URL/"
         d4_start
-        d4_finish upgrade
+        d4_require "new spool accepted after upgrade" ab_wait_until 45 d4_check baseline
+        d4_stop TERM
+        if python3 -I "$(dirname "$0")/apps/log_folders.py" unchanged "$D4_CASE/logs" "$(dirname "$D4_NEW")" "$D4_CASE/old-files.json" &&
+            d4_check upgraded; then
+            result PASS "d4. upgrade: old spool unchanged, new records delivered once without a loss note"
+        else
+            result FAIL "d4. upgrade: old files changed or new spool delivery failed"
+        fi
         kill -TERM "$D4_SERVE_PID"; ab_wait_or_fail "$D4_SERVE_PID" 20; wait "$D4_SERVE_PID" 2>/dev/null
     fi
 fi
@@ -994,7 +1020,7 @@ stop_serve TERM
 rm -rf "$DATA"; mv "$T/data-snap" "$DATA"
 start_serve
 sleep 8
-grep -h '\[records\] the fleet server holds' "$VLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
+grep -h '\[records\] the fleet server holds' "$FLOG"/anchorbolt-*.log | tail -1 | sed 's/^/  venue: /'
 settle_and_check "e. data dir restored from an older copy"
 
 if [ "$(id -u)" = 0 ]; then
@@ -1038,8 +1064,10 @@ cp "$T/app/smokeapp" "$T/app2/smokeapp"; cp "$T/app/smokeapp" "$T/app3/smokeapp"
 
 log "h. spool cap: 4-day-old and oversized segments are thinned"
 CLOG=$T/cap-logs
-mkdir -p "$CLOG/spool"
-python3 -I - "$CLOG/spool" <<'PY'
+CLOG_FOLDER=$(ab_log_folder "$CLOG" "$T/app2/smokeapp")
+ab_log_folder_mark "$CLOG_FOLDER" "$URL" "$CTOKEN" || exit 1
+mkdir -p "$CLOG_FOLDER/spool"
+python3 -I - "$CLOG_FOLDER/spool" <<'PY'
 import json, os, sys, time
 d = sys.argv[1]
 now = int(time.time() * 1000)
@@ -1069,14 +1097,14 @@ ab_wait_until 30 test -f "$DATA/apps/capapp/recpos.json" \
     || result FAIL "h. capapp server position never appeared within 30 s"
 kill -TERM $CAP_PID; ab_wait_or_fail $CAP_PID 20; wait $CAP_PID 2>/dev/null
 a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null; rm -f "$T/app.pid"
-LEFT=$(ls "$CLOG/spool" | tr '\n' ' ')
+LEFT=$(ls "$CLOG_FOLDER/spool" | tr '\n' ' ')
 echo "  left: $LEFT"
-grep -h 'spool over its cap' "$CLOG"/anchorbolt-*.log | sed 's/^/  venue: /'
+grep -h 'spool over its cap' "$CLOG_FOLDER"/anchorbolt-*.log | sed 's/^/  venue: /'
 HAVE=$(cat "$DATA/apps/capapp/recpos.json" 2>/dev/null)
 echo "  server: $HAVE"
 if [[ "$HAVE" == *'"have":[[1,'* && "$LEFT" != *rec-0000000000000001.jsonl* && "$LEFT" != *rec-0000000000000101.jsonl* &&
       "$LEFT" == *rec-0000000000000201.jsonl* && "$LEFT" != *img-* ]] &&
-   grep -q 'dropped 200 records' "$CLOG"/anchorbolt-*.log; then
+   grep -q 'dropped 200 records' "$CLOG_FOLDER"/anchorbolt-*.log; then
     result PASS "h. spool cap drops the oldest (age and size)"
 else
     result FAIL "h. spool cap"
@@ -1410,9 +1438,10 @@ sleep 1
     --no-screenshots --watchdog-timeout 0 --port "$SECOND_MCP_PORT" --log-dir "$T/old-logs" \
     >> "$T/old.log" 2>&1 &
 OLD_PID=$!; ab_track_pid "$OLD_PID"
+OLD_FOLDER=$(ab_log_folder "$T/old-logs" "$T/app3/smokeapp")
 old_spooled() {  # the refusal is logged and a heartbeat is spooled
     grep -q 'the fleet server does not take this venue' "$T/old.log" &&
-        cat "$T"/old-logs/spool/rec-*.jsonl 2>/dev/null | grep -q '"kind":"heartbeat"'
+        cat "$OLD_FOLDER"/spool/rec-*.jsonl 2>/dev/null | grep -q '"kind":"heartbeat"'
 }
 ab_wait_until 30 old_spooled \
     || result FAIL "i. no /api/v: no refusal logged and heartbeat spooled within 30 s"
@@ -1426,7 +1455,7 @@ expect "no /api/v: in those words" \
     "$(grep -h 'the fleet server does not take this venue' "$T/old.log" | head -1)" \
     'HTTP 404\): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server'
 expect "no /api/v: the records stay spooled (heartbeats in the spool, nothing confirmed)" \
-    "$(cat "$T"/old-logs/spool/rec-*.jsonl 2>/dev/null | grep -c '"kind":"heartbeat"') $(jq .acked "$T/old-logs/spool/spool.json")" \
+    "$(cat "$OLD_FOLDER"/spool/rec-*.jsonl 2>/dev/null | grep -c '"kind":"heartbeat"') $(jq .acked "$OLD_FOLDER/spool/spool.json")" \
     '^[1-9][0-9]* 0$'
 # Without whoami either: start cannot learn its id and says why.
 python3 -I "$T/stub.py" "$DEAD_PORT" none &
@@ -1506,6 +1535,7 @@ sleep 1
 mkdir -p "$T/app5"; cp "$T/app/smokeapp" "$T/app5/smokeapp"
 touch "$T/bigshot"
 BLOG=$T/big-logs
+BLOG_FOLDER=$(ab_log_folder "$BLOG" "$T/app5/smokeapp")
 big_rows() { cat "$DATA"/apps/big/heartbeat-*.jsonl 2>/dev/null | ab_count; }
 big_rows_at_least() { BIG_ROWS=$(big_rows); [ "$BIG_ROWS" -ge "$1" ]; }
 app_fresh() {  # app id; keep the successful age sample for the assertion.
@@ -1536,17 +1566,19 @@ ab_wait_until 30 big_alert_arrived \
 expect "the event arrives" "$BIG_ALERTS" '^1$'
 expect "no thumbnail got through" "$(ls "$DATA"/apps/big/thumbs 2>/dev/null | ab_count)" '^0$'
 SAID=$(grep -c 'on its own as too large (HTTP 413' "$T/big.log")
-BIGIMG=$(find "$BLOG/spool" -name 'img-*.jpg' -size +1024k | ab_count)
+BIGIMG=$(find "$BLOG_FOLDER/spool" -name 'img-*.jpg' -size +1024k | ab_count)
 expect "the thumbnails stay in the spool (over 1 MiB each)" "$BIGIMG" '^[1-9][0-9]*$'
 grep -h 'on its own as too large' "$T/big.log" | head -1 | sed 's/^/  venue: /'
 expect "the venue says it, at most once per record ($SAID lines, $BIGIMG held)" \
     "$([ "$SAID" -ge 1 ] && [ "$SAID" -le "$BIGIMG" ] && echo yes)" '^yes$'
 kill -TERM $BIG_PID; ab_wait_or_fail $BIG_PID 20; wait $BIG_PID 2>/dev/null
 a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null; rm -f "$T/app.pid"
-# Straight to serve (no limit): the held thumbnails arrive, none was
-# dropped (the spool keeps its newest segment and its images either way).
+# The same address with room for them (another one would be another log
+# folder): the held thumbnails arrive, none was dropped (the spool keeps its
+# newest segment and its images either way).
 rm -f "$T/bigshot"
-"$BIN" start -p "$T/app5/smokeapp" --server "$URL" --token "$BTOKEN" \
+echo $((8 * 1024 * 1024)) > "$T/limit"
+"$BIN" start -p "$T/app5/smokeapp" --server "http://127.0.0.1:$LIMIT_PORT" --token "$BTOKEN" \
     --thumb-interval 0 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --log-dir "$BLOG" \
     >> "$T/big.log" 2>&1 &
 BIG_PID=$!; ab_track_pid "$BIG_PID"
@@ -1557,6 +1589,7 @@ expect "without the limit every held thumbnail arrives ($GOT stored, $BIGIMG wer
     "$([ "$GOT" -ge "$BIGIMG" ] && echo yes)" '^yes$'
 kill -TERM $BIG_PID; ab_wait_or_fail $BIG_PID 20; wait $BIG_PID 2>/dev/null
 a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null; rm -f "$T/app.pid"
+rm -f "$T/limit"
 [ $FF -eq 0 ] && result PASS "j. one record too large for a proxy does not hold up the others" \
               || result FAIL "j. one record too large for a proxy does not hold up the others ($FF)"
 
@@ -1568,8 +1601,10 @@ FF=0
 # backlog's cap keeps halving until 5 goes alone and is held.
 KTOKEN=$("$SBIN" token agent new back --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 KLOG=$T/back-logs
-mkdir -p "$KLOG/spool"
-python3 -I - "$KLOG/spool" <<'PY'
+KLOG_FOLDER=$(ab_log_folder "$KLOG" "$T/app6/smokeapp")
+ab_log_folder_mark "$KLOG_FOLDER" "http://127.0.0.1:$LIMIT_PORT" "$KTOKEN" || exit 1
+mkdir -p "$KLOG_FOLDER/spool"
+python3 -I - "$KLOG_FOLDER/spool" <<'PY'
 import json, os, sys, time
 d = sys.argv[1]
 at = int(time.time() * 1000) - 30 * 60 * 1000
@@ -1598,7 +1633,7 @@ expect "the records behind the big one reach the server (1-4, 6-40)" "$BACK_ROWS
 expect "the big one is not on the server" "$(ls "$DATA"/apps/back/thumbs 2>/dev/null | ab_count)" '^0$'
 expect "the big one is held, said once" \
     "$(grep -c 'server refused record 5 (thumb, .*on its own as too large (HTTP 413' "$T/back.log")" '^1$'
-expect "the big one stays in the spool" "$(find "$KLOG/spool" -name 'img-5.jpg' -size +1024k | ab_count)" '^1$'
+expect "the big one stays in the spool" "$(find "$KLOG_FOLDER/spool" -name 'img-5.jpg' -size +1024k | ab_count)" '^1$'
 ab_wait_until 30 app_fresh back \
     || result FAIL "k. no live heartbeat age sample <= 5 s within 30 s (last ${AGE:-missing})"
 expect "live heartbeats keep arriving" "$AGE" '^[0-5]$'
@@ -1645,6 +1680,7 @@ kill $LIMIT_PID; ab_wait_or_fail $LIMIT_PID 20; wait $LIMIT_PID 2>/dev/null; LIM
 log "q. oversize images give up without delaying heartbeats, survive restart, and recover"
 FF=0
 QCASE=$T/oversize
+QFOLDER=$(ab_log_folder "$QCASE/logs" "$QCASE/app/smokeapp")
 mkdir -p "$QCASE/app"
 cp "$T/app/smokeapp" "$QCASE/app/smokeapp"
 QTOKEN=$("$SBIN" token agent new oversize --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
@@ -1657,7 +1693,8 @@ cat > "$QCASE/check.py" <<'PY'
 import datetime, hashlib, json, os, pathlib, sys, time, urllib.request
 mode, root, data, url = sys.argv[1:5]
 root, data = pathlib.Path(root), pathlib.Path(data)
-spool = root / 'logs/spool'
+folder = pathlib.Path(sys.argv[5])
+spool = folder / 'spool'
 app = 'oversize-cap' if mode.startswith('cap') else 'oversize'
 server = data / 'apps' / app
 
@@ -1769,7 +1806,7 @@ elif mode in ('restarted', 'recovered', 'again'):
         assert p.stat().st_size == 1536 * 1024 and digest(p) == value, p
     if mode == 'restarted':
         assert len(alerts) == 1 and not notes
-        cursor = json.loads((root / 'logs/push-cursor.json').read_text())
+        cursor = json.loads((folder / 'push-cursor.json').read_text())
         assert cursor['oversize']['size'] == 1536 * 1024, cursor
         held = list(spool.glob('img-*.jpg'))
         assert held
@@ -1783,7 +1820,7 @@ elif mode in ('restarted', 'recovered', 'again'):
         # A probe can reach its give-up deadline while the limit file changes.
         assert held - given_up <= received and held & received
         assert not given_up & received
-        cursor = json.loads((root / 'logs/push-cursor.json').read_text())
+        cursor = json.loads((folder / 'push-cursor.json').read_text())
         assert 'oversize' not in cursor, cursor
         healthy()
     else:
@@ -1792,7 +1829,7 @@ elif mode in ('restarted', 'recovered', 'again'):
 else:
     raise AssertionError(mode)
 PY
-q_check() { python3 -I "$QCASE/check.py" "$1" "$QCASE" "$DATA" "$URL"; }
+q_check() { python3 -I "$QCASE/check.py" "$1" "$QCASE" "$DATA" "$URL" "$QFOLDER"; }
 q_start() {
     ANCHORBOLT_TEST_OVERSIZE_SEC=20 "$BIN" start -p "$QCASE/app/smokeapp" \
         --server "http://127.0.0.1:$LIMIT_PORT" --token "$QTOKEN" \
@@ -1842,7 +1879,7 @@ QCAP=$T/oversize-cap
 mkdir -p "$QCAP/app"
 cp "$T/app/smokeapp" "$QCAP/app/smokeapp"
 QCAP_TOKEN=$("$SBIN" token agent new oversize-cap --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
-q_cap_check() { python3 -I "$QCASE/check.py" "$1" "$QCAP" "$DATA" "$URL"; }
+q_cap_check() { python3 -I "$QCASE/check.py" "$1" "$QCAP" "$DATA" "$URL" "$QCAP/logs"; }
 ANCHORBOLT_TEST_OVERSIZE_SEC=3600 "$BIN" start -p "$QCAP/app/smokeapp" \
     --server "http://127.0.0.1:$LIMIT_PORT" --token "$QCAP_TOKEN" \
     --thumb-interval 1 --watchdog-timeout 3 --port "$SECOND_MCP_PORT" --no-disk --spool-max-mb 6 \
@@ -2307,7 +2344,7 @@ import urllib.error
 import urllib.request
 
 sys.dont_write_bytecode = True
-mode, url, root, wire, version, token, other, first, ranges, loaded = sys.argv[1:]
+mode, url, root, wire, version, token, other, first, ranges, loaded, live_folder = sys.argv[1:]
 sys.path.insert(0, wire)
 from abwire import frame, proto_fields
 root = pathlib.Path(root)
@@ -2556,7 +2593,7 @@ elif mode == "large-replay":
     range_rows("gaploaded", [2, 3])
 elif mode == "live-target":
     seqs = []
-    for path in (root.parent / "p-live-logs" / "spool").glob("rec-*.jsonl"):
+    for path in (pathlib.Path(live_folder) / "spool").glob("rec-*.jsonl"):
         for line in path.read_bytes().splitlines(keepends=True):
             if line.endswith(b"\n"):
                 seqs.append(json.loads(line)["seq"])
@@ -2576,7 +2613,7 @@ print("ok")
 PYGONE
 p_gone_run() {
     python3 -I "$T/p-gone.py" "$1" "$URL" "$DATA" "$(dirname "$WIRE")" \
-        "$VER" "$P_TOKEN" "$P_OTHER" "$P_FIRST" "$P_RANGES" "$P_LOADED"
+        "$VER" "$P_TOKEN" "$P_OTHER" "$P_FIRST" "$P_RANGES" "$P_LOADED" "$(ab_log_folder "$T/p-live-logs" "$T/p-app/smokeapp")"
 }
 p_gone() {
     local output rc

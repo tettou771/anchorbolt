@@ -73,12 +73,13 @@ New-Item -ItemType Directory -Path $work | Out-Null
 $env:LOCALAPPDATA = Join-Path $work 'localappdata'   # identity, lock and state stay in here
 New-Item -ItemType Directory -Path $env:LOCALAPPDATA | Out-Null
 $fails = 0
+$logFolders = @{}
 $started = @()   # processes this test started (supervisors and app copies)
 function Check([string]$what, [bool]$ok) {
     if ($ok) { Write-Host "PASS $what" } else { Write-Host "FAIL $what"; $script:fails++ }
 }
 function Get-SupLog([string]$name) {
-    $f = Get-ChildItem -Path (Join-Path $work "$name\logs") -Filter 'anchorbolt-*.log' -ErrorAction SilentlyContinue |
+    $f = Get-ChildItem -Path $logFolders[$name] -Filter 'anchorbolt-*.log' -ErrorAction SilentlyContinue |
         Select-Object -First 1
     if ($f) { return Get-Content -Raw $f.FullName } else { return '' }
 }
@@ -96,10 +97,14 @@ function Start-Venue([string]$name) {
     New-Item -ItemType Directory -Path $dir | Out-Null
     $app = Join-Path $dir 'app.exe'
     Copy-Item (Join-Path $env:windir 'System32\PING.EXE') $app
+    $logDir = Join-Path $dir 'logs'
+    $folder = & python -I (Join-Path $PSScriptRoot 'lib\log-folder.py') folder $logDir $app local
+    if ($LASTEXITCODE -ne 0 -or -not $folder) { throw 'Cannot compute log folder' }
+    $script:logFolders[$name] = $folder
     $p = Start-Process -FilePath $Binary -PassThru -NoNewWindow `
         -RedirectStandardOutput (Join-Path $dir 'out.log') -RedirectStandardError (Join-Path $dir 'err.log') `
         -ArgumentList @('start', '-p', $app, '--no-server', '--no-screenshots',
-                        '--log-dir', (Join-Path $dir 'logs'), '--', '-n', '600', '127.0.0.1')
+                        '--log-dir', $logDir, '--', '-n', '600', '127.0.0.1')
     $null = $p.Handle   # keeps the exit code readable after it exits
     $script:started += $p
     for ($i = 0; $i -lt 100 -and -not ((Get-SupLog $name) -match 'app launched'); $i++) { Start-Sleep -Milliseconds 200 }

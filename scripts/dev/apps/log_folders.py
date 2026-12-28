@@ -1,0 +1,391 @@
+"""Fixtures and disk assertions for log-folders-smoke.sh (python3 -I)."""
+import collections
+import datetime
+import fcntl
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+
+def read(path):
+    return json.loads(Path(path).read_text())
+
+
+def write(path, value):
+    path = Path(path)
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(value) + '\n')
+    temporary.replace(path)
+
+
+def rows(paths):
+    result = []
+    for path in sorted(paths):
+        for line in path.read_bytes().splitlines(keepends=True):
+            if line.endswith(b'\n'):
+                result.append(json.loads(line))
+    return result
+
+
+def lines(paths):
+    result = []
+    for path in sorted(paths):
+        result.extend(line.decode().rstrip('\r\n') for line in path.read_bytes().splitlines(keepends=True)
+                      if line.endswith(b'\n'))
+    return result
+
+
+def require(value, message):
+    if not value:
+        raise AssertionError(message)
+
+
+def app():
+    directory = Path(os.environ['LF_RUN_DIR'])
+    pid = os.getpid()
+    with open(os.environ['AB_CHILDREN'], 'a') as f:
+        stamp = subprocess.check_output(['ps', '-o', 'lstart=', '-p', str(pid)],
+                                        env=dict(os.environ, LC_ALL='C'), text=True).strip()
+        f.write('%d %s\n' % (pid, stamp))
+    owner, run = os.environ['LF_APP'], directory.name + '-' + str(pid)
+    output = os.environ.get('TRUSSC_LOG_FILE')
+    write(directory / 'current.json', dict(pid=pid, run=run, file=output or ''))
+    start = time.monotonic()
+
+    def logger():
+        n = 0
+        expected = []
+        while True:
+            target = int((directory / 'target').read_text())
+            while n < target:
+                n += 1
+                line = 'app=%s run=%s line=%06d %s' % (owner, run, n, 'x' * 64)
+                if output:
+                    with open(output, 'a') as f:
+                        f.write(line + '\n')
+                else:
+                    print(line, flush=True)
+                expected.append(line)
+            write(directory / ('emitted-%d.json' % pid), dict(owner=owner, pid=pid, run=run, lines=expected))
+            time.sleep(0.05)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if request.get('method') == 'tools/list':
+                result = {'tools': [{'name': 'tc_get_health'}, {'name': 'tc_get_alerts'}]}
+            else:
+                name = request.get('params', {}).get('name')
+                value = {'alerts': []} if name == 'tc_get_alerts' else dict(
+                    pid=pid, fps=60, uptimeSec=time.monotonic() - start, folderApp=owner, folderRun=run)
+                result = {'content': [{'type': 'text', 'text': json.dumps(value)}]}
+            body = json.dumps({'jsonrpc': '2.0', 'id': request.get('id'), 'result': result}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', int(os.environ['TRUSSC_MCP_PORT'])), Handler)
+    threading.Thread(target=logger, daemon=True).start()
+    server.serve_forever()
+
+
+def server_rows(case, owner):
+    root = case / 'data/apps' / owner
+    return dict(log=rows(root.glob('log-*.jsonl')),
+                records=rows(root.glob('heartbeat-*.jsonl')) + rows(root.glob('alert-*.jsonl')))
+
+
+def tag(spool):
+    h = 2166136261
+    for byte in spool.encode():
+        h = ((h ^ byte) * 16777619) & 0xffffffff
+    return '%08x' % h
+
+
+def register(case, folder, owner):
+    path = case / 'folders.json'
+    folders = read(path) if path.exists() else {}
+    require(str(folder) not in folders or folders[str(folder)] == owner, 'folder shared by two owners')
+    folders[str(folder)] = owner
+    write(path, folders)
+
+
+def expected_records(case):
+    # Capture before each restart/stop too: an acknowledged segment may be pruned.
+    path = case / 'records.json'
+    saved = read(path) if path.exists() else {}
+    for directory, owner in read(case / 'folders.json').items():
+        spool = Path(directory) / 'spool'
+        meta = read(spool / 'spool.json')
+        sp = tag(meta['id'])
+        for row in rows(spool.glob('rec-*.jsonl')):
+            if row['kind'] not in ('event', 'heartbeat'):
+                continue
+            key = sp + ':' + str(row['seq'])
+            value = dict(owner=owner, kind=row['kind'], data=row['data'])
+            require(key not in saved or saved[key] == value, 'record identity reused')
+            saved[key] = value
+    write(path, saved)
+    return saved
+
+
+def verify(case, exact):
+    folders = read(case / 'folders.json')
+    expected = expected_records(case)
+    manifests = [read(p) for p in case.glob('runs/*/emitted-*.json')]
+    baseline = read(case / 'baseline.json') if (case / 'baseline.json').exists() else {}
+    owners = set(folders.values()) | {m['owner'] for m in manifests}
+    require(owners and manifests and expected, 'missing fixture logs or records')
+    for owner in owners:
+        actual = server_rows(case, owner)
+        old = baseline.get(owner, dict(log=[], records=[]))
+        app_expected = collections.Counter(l for m in manifests if m['owner'] == owner for l in m['lines'])
+        app_expected.update(r['text'] for r in old['log'] if r['src'] == 'app')
+        app_actual = collections.Counter(r['text'] for r in actual['log'] if r['src'] == 'app')
+        require(app_expected and app_actual == app_expected, owner + ': app lines missing, duplicated or foreign')
+        sup_expected = collections.Counter(r['text'] for r in old['log'] if r['src'] == 'sup')
+        for directory, app_id in folders.items():
+            if app_id != owner:
+                continue
+            paths = list(Path(directory).glob('anchorbolt-*.log'))
+            require(paths, owner + ': missing supervisor file')
+            content = lines(paths)
+            # finish() writes this one line after the sender has joined. A later
+            # start sends it; only the current terminal line is outside the drain.
+            if content and 'stop path finished in ' in content[-1]:
+                cursor = read(Path(directory) / 'push-cursor.json')['sup']
+                tail = (content[-1] + '\n').encode()
+                last = sorted(paths)[-1]
+                require(cursor['file'] == last.name and cursor['offset'] == last.stat().st_size - len(tail),
+                        owner + ': terminal supervisor tail is not exactly the unsent stop-path line')
+                content.pop()
+            sup_expected.update(content)
+        sup_actual = collections.Counter(r['text'] for r in actual['log'] if r['src'] == 'sup')
+        require(sup_expected and not (sup_expected - sup_actual), owner + ': supervisor lines missing')
+        # Memory fallback has no local supervisor file; its console/notes are
+        # checked separately. All disk-only cases compare the whole multiset.
+        if exact and not (case / 'memory').exists():
+            require(sup_actual == sup_expected, owner + ': duplicated or foreign supervisor lines')
+        elif exact:
+            extra = sup_actual - sup_expected
+            console = (case / 'runs/memory/console.log').read_text()
+            require(extra and all(n == 1 for n in extra.values()), 'duplicate memory supervisor lines')
+            require(all(text.split('] ', 1)[-1] in console for text in extra), 'foreign memory supervisor line')
+            pid = read(case / 'runs/memory/current.json')['pid']
+            require(any('app launched (pid %d)' % pid in text for text in extra), 'memory launch line missing')
+            require(any('anchorbolt stopped' in text for text in extra), 'memory stop line missing')
+        own_records = {k: v for k, v in expected.items() if v['owner'] == owner}
+        counts = collections.Counter(r['sp'] + ':' + str(r['seq']) for r in actual['records'] if 'sp' in r)
+        require(counts and all(n == 1 for n in counts.values()), owner + ': duplicate records')
+        for key, value in own_records.items():
+            require(counts[key] == 1, owner + ': missing record ' + key)
+            stored = next(r for r in actual['records'] if r.get('sp', '') + ':' + str(r.get('seq')) == key)
+            if value['kind'] == 'event':
+                require(all(stored.get(k) == value['data'].get(k) for k in ('event', 'text')), owner + ': event changed')
+            else:
+                require(stored['health'] == value['data'], owner + ': heartbeat changed')
+        foreign = {k for k, v in expected.items() if v['owner'] != owner}
+        require(not foreign.intersection(counts), owner + ': foreign records')
+        if exact and not (case / 'memory').exists():
+            old_keys = {r['sp'] + ':' + str(r['seq']) for r in old['records'] if 'sp' in r}
+            require(set(counts) == set(own_records) | old_keys, owner + ': unexpected records')
+        for manifest in manifests:
+            if manifest['owner'] == owner:
+                require(any(r.get('health', {}).get('app', {}).get('pid') == manifest['pid']
+                            for r in actual['records']), owner + ': heartbeat missing for app pid')
+            else:
+                require(not any(r.get('health', {}).get('app', {}).get('pid') == manifest['pid']
+                                for r in actual['records']), owner + ': another app pid in heartbeat')
+    print('app lines, supervisor lines, events and heartbeat identities match')
+
+
+def inventory(root, excluded):
+    result = {}
+    for p in sorted(root.rglob('*')):
+        if excluded == p or excluded in p.parents:
+            continue
+        relative = str(p.relative_to(root))
+        s = p.lstat()
+        result[relative] = [stat.S_IMODE(s.st_mode), 'dir' if p.is_dir() else hashlib.sha256(p.read_bytes()).hexdigest()]
+    require(result, 'old layout inventory is empty')
+    return result
+
+
+def main(args):
+    mode, *args = args
+    if mode == 'app':
+        app()
+    elif mode == 'exec':
+        os.setsid()
+        os.umask(0o022)
+        os.execv(args[0], args)
+    elif mode == 'kill-group':
+        pid = int(args[0])
+        require(os.getpgid(pid) == pid, 'venue is not the process group leader')
+        os.killpg(pid, signal.SIGKILL)
+    elif mode == 'ready':
+        root, count = Path(args[0]), int(args[1])
+        current = read(root / 'current.json')
+        require(len(read(root / ('emitted-%d.json' % current['pid']))['lines']) >= count, 'app has not written the target')
+        if len(args) > 2:
+            require(current['pid'] != int(args[2]), 'app has not restarted')
+    elif mode == 'register':
+        register(Path(args[0]), Path(args[1]), args[2])
+    elif mode == 'capture':
+        expected_records(Path(args[0]))
+    elif mode == 'verify':
+        verify(Path(args[0]), args[1] == 'exact')
+    elif mode == 'heartbeat':
+        case, owner, run = Path(args[0]), args[1], Path(args[2])
+        pid = read(run / 'current.json')['pid']
+        require(any(r.get('health', {}).get('app', {}).get('pid') == pid
+                    for r in server_rows(case, owner)['records']), 'heartbeat not stored')
+    elif mode == 'spooled-heartbeat':
+        folder, run = Path(args[0]), Path(args[1])
+        pid = read(run / 'current.json')['pid']
+        require(any(r['kind'] == 'heartbeat' and r['data'].get('app', {}).get('pid') == pid
+                    for r in rows((folder / 'spool').glob('rec-*.jsonl'))), 'heartbeat not spooled')
+    elif mode == 'restart-event':
+        require(any(r.get('event') == 'restart' for r in server_rows(Path(args[0]), args[1])['records']), 'restart event missing')
+    elif mode == 'folders':
+        parent, wanted = Path(args[0]), args[1:]
+        require(sorted(p.name for p in parent.iterdir() if p.name.startswith('logs')) == sorted(wanted), 'unexpected log folders')
+    elif mode == 'locks':
+        for folder in map(Path, args):
+            with (folder / 'in-use.lock').open('r+') as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                raise AssertionError('log folder lock is not held')
+    elif mode == 'fds':
+        supervisor, child, folder = args
+        lock = str(Path(folder) / 'in-use.lock')
+        for pid, wanted in ((supervisor, True), (child, False)):
+            directory = Path('/proc') / pid / 'fd'
+            require(directory.is_dir(), 'process fd directory missing')
+            targets = []
+            for p in directory.iterdir():
+                try:
+                    targets.append(os.readlink(p))
+                except FileNotFoundError:
+                    pass
+            require((lock in targets) == wanted, 'unexpected lock descriptor inheritance')
+    elif mode == 'reset':
+        cursor = read(Path(args[0]) / 'push-cursor.json')
+        require(all(cursor[s].get('reset', False) == (args[1] == 'pending') for s in ('app', 'sup')), 'reset wish not persisted')
+    elif mode == 'position':
+        folder, data, owner, relation = args
+        files = list(Path(folder).glob('app-*.log'))
+        require(len(files) == 1, 'requires a single day file')
+        pos = read(Path(data) / 'apps' / owner / 'logpos.json')['app']
+        require(files[0].name == pos['file'], 'day changed during smoke')
+        size = files[0].stat().st_size
+        require(size < pos['end'] if relation == 'shorter' else size > pos['end'], 'file size did not cross server position')
+    elif mode == 'elapsed':
+        require(time.monotonic() >= float(args[0]) + float(args[1]), 'time window not elapsed')
+    elif mode == 'seed':
+        directory, app_path, url, token_file, owner = args
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        write(directory / 'anchorbolt.token.json', dict(id=owner, path=app_path, server=url,
+                                                       token=Path(token_file).read_text().strip()))
+        (directory / 'anchorbolt.token.json').chmod(0o600)
+    elif mode == 'absent':
+        files = list(Path(args[0]).rglob('*.jsonl'))
+        require(files, 'no server rows to inspect')
+        require(not any(needle.encode() in p.read_bytes() for p in files for needle in args[1:]), 'foreign content found')
+    elif mode == 'run-stored':
+        case, owner, run = Path(args[0]), args[1], Path(args[2])
+        manifests = [read(p) for p in run.glob('emitted-*.json')]
+        wanted = collections.Counter(line for m in manifests for line in m['lines'])
+        actual = collections.Counter(r['text'] for r in server_rows(case, owner)['log'] if r['src'] == 'app')
+        require(wanted and all(actual[line] == count for line, count in wanted.items()), 'run not stored exactly once')
+    elif mode == 'baseline':
+        case = Path(args[0])
+        write(case / 'baseline.json', {args[1]: server_rows(case, args[1])})
+    elif mode == 'inventory':
+        root, excluded, output = map(Path, args)
+        write(output, inventory(root, excluded))
+    elif mode == 'unchanged':
+        root, excluded, before = map(Path, args)
+        require(inventory(root, excluded) == read(before), 'legacy files changed')
+    elif mode == 'legacy':
+        root = Path(args[0])
+        (root / 'spool').mkdir(parents=True)
+        day = datetime.date.today().isoformat()
+        for src in ('app', 'anchorbolt'):
+            (root / (src + '-' + day + '.log')).write_text('OLD-UNSENT-' + src + '\n')
+        write(root / 'push-cursor.json', {'app': {'file': 'app-' + day + '.log', 'offset': 0}})
+        write(root / 'spool/spool.json', {'id': 'legacy', 'acked': 0, 'reserved': 2})
+        (root / 'spool/rec-0000000000000001.jsonl').write_text(json.dumps(
+            dict(seq=1, at=int(time.time() * 1000), kind='event', data=dict(event='note', text='OLD-UNSENT-event'))) + '\n')
+    elif mode == 'no-legacy':
+        root = Path(args[0]) / 'data/apps'
+        files = list(root.rglob('*.jsonl'))
+        require(files and not any(b'OLD-UNSENT' in p.read_bytes() for p in files), 'legacy content sent or no new data')
+    elif mode == 'fallback':
+        case, owner, console, folder, kind = Path(args[0]), args[1], Path(args[2]), args[3], args[4]
+        text = console.read_text()
+        phrase = 'Logs and records are kept ' + ('in memory for this run' if kind == 'memory' else 'in the state log folder for this run')
+        # Console logging and [event] echoes must not duplicate the warning.
+        require(text.count(phrase) == 1 and (kind == 'memory' or folder in text), 'fallback console notice missing/duplicated')
+        notes = [r for r in server_rows(case, owner)['records'] if r.get('event') == 'note' and phrase in r.get('text', '')]
+        require(len(notes) == 1, 'fallback note missing/duplicated')
+        require(str(case) not in notes[0]['text'] and folder not in notes[0]['text'], 'path leaked into note')
+    elif mode == 'modes':
+        state, public = map(Path, args)
+        for p in (state.parent.parent, state.parent, state):
+            require(stat.S_IMODE(p.stat().st_mode) == 0o700, 'state folder mode: ' + str(p))
+        for p in (public.parent.parent, public.parent, public):
+            require(stat.S_IMODE(p.stat().st_mode) == 0o755, 'public folder mode: ' + str(p))
+        for folder in (state, public):
+            require(stat.S_IMODE((folder / 'spool').stat().st_mode) == 0o700, 'spool mode')
+            for name in ('mark.json', 'push-cursor.json', 'in-use.lock'):
+                require(stat.S_IMODE((folder / name).stat().st_mode) == 0o600, name + ' mode')
+        files = list(public.glob('app-*.log'))
+        require(files and all(stat.S_IMODE(p.stat().st_mode) == 0o644 for p in files), 'app day file umask')
+    elif mode == 'marks':
+        case, url = Path(args[0]), args[1]
+        secrets = [p.read_bytes().strip() for p in case.rglob('*.token')] + [url.encode(), urllib.parse.urlsplit(url).netloc.encode()]
+        marks = list(case.rglob('mark.json'))
+        require(marks, 'no marks found')
+        for p in marks:
+            raw = p.read_bytes()
+            require(not any(s and s in raw for s in secrets), 'token or URL in mark')
+            value = json.loads(raw)
+            if value.get('local'):
+                require(value == {'local': True}, 'invalid local mark')
+            else:
+                require({'server', 'token'} <= set(value) <= {'server', 'token', 'id'}, 'unexpected mark fields')
+                require(all(re.fullmatch('[0-9a-f]{64}', value[k]) for k in ('server', 'token')), 'invalid hashes')
+    elif mode == 'where':
+        output, folder, owner = Path(args[0]), args[1], args[2]
+        require(sum(line.strip() == folder + ' (app id: ' + owner + ')' for line in output.read_text().splitlines()) == 1,
+                'where does not list the folder with its app id once')
+    else:
+        raise ValueError('unknown mode')
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1:])
+    except (AssertionError, OSError, ValueError, KeyError) as error:
+        # Never dump parsed identities, request arguments or token files.
+        print('log-folders: ' + str(error), file=sys.stderr)
+        sys.exit(1)
