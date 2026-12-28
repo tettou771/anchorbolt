@@ -481,10 +481,17 @@ share one `--log-dir`.
 - Give every app a token of its own. When two starts send with one token at the same
   time, the server follows one spool and one log position, so each start finds that its
   own were replaced. The first time a start sends again what the server no longer knows,
-  as after a restored backup. The second time in one run it keeps what was confirmed,
-  says so in a `note` event, and its log batches are all resets. Then nothing is sent
-  over and over, but a few records can be stored twice, and log lines of the first
-  seconds can be missing on the server when both logs have the same length.
+  as after a restored backup. When that happens again within 2 minutes, it keeps what
+  was confirmed as confirmed, says so in a `note` event (once per run), and its log
+  goes on at its own position with batches that are resets; this lasts while the signs
+  go on, and a minute longer. So nothing is sent over and over. What remains: a few
+  records are stored twice, and log lines of the first seconds can be missing on the
+  server when both logs have the same length.
+- The price: a server that is emptied, or goes back to an older copy, twice within
+  2 minutes looks the same. Then the second loss is not filled again: neither the
+  records the server had confirmed, nor the log lines between its older position and
+  the venue's. They stay on the venue's disk as usual, but `start` does not send them
+  later by itself.
 - When no folder can be made below `--log-dir` (for example because the disk is full),
   the logs of this run go to the state directory. So they do when `<binary>-<hash>/` or
   its `logs*` folder there is a link, or is less protected than `<dir>` itself: made by
