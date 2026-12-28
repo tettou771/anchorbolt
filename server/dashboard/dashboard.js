@@ -235,7 +235,7 @@ function holdIfMoved(box, kept, inPage) {
 }
 
 // A name for a word from the server, or the word itself (never a property every object has).
-function named(table, key) { return Object.hasOwn(table, key) ? table[key] : key; }
+function named(table, key) { return Object.prototype.hasOwnProperty.call(table, key) ? table[key] : key; }
 const APPR_VERB = { restart: 'Restart', reboot: 'Reboot machine', update: 'Update', rollback: 'Roll back', call: 'Call tool' };
 const APPR_DONE = { ok: 'ran', failed: 'failed', unknown: 'outcome unknown' };
 
