@@ -287,7 +287,8 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
     auto failureText = [](const string& reason) {
         return "update not started: the current binary could not be kept (" + reason + "). Nothing was changed.";
     };
-    auto pipeline = [opt, result, failureText]() {
+    auto pipeline = [opt, result, failureText](bool waiting) {
+        if (waiting) eventLog("[update] waiting for the first-run check of the last update");
         // Test hook: delay the backup while keeping stop responsive.
         if (const char* value = getenv("ANCHORBOLT_TEST_BACKUP_DELAY_MS")) {
             char* end = nullptr;
@@ -299,10 +300,32 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             }
         }
         BinaryBackup backup;
+        bool keepPrevious = false;
         {
-            lock_guard<mutex> binaryLock(g_updateBinaryMutex);
-            backup = keepCurrentBinary(opt.runPath);
-            if (backup.status != BackupStatus::Failed) {
+            unique_lock<mutex> binaryLock(g_updateBinaryMutex, defer_lock);
+            for (;;) {
+                if (waiting && g_stop) {
+                    eventLog("[update] stopped while waiting for the first-run check of the last update");
+                    return;
+                }
+                if (waiting) (void)binaryLock.try_lock();
+                else binaryLock.lock();
+                if (binaryLock.owns_lock()) {
+                    lock_guard<mutex> lock(g_updateMutex);
+                    if (!waiting || (!g_rebootPending && (!g_updateCheckOpen || g_updateRestoreFailed))) {
+                        g_updateWaiting = false;
+                        keepPrevious = g_updateRestoreFailed;
+                        break;
+                    }
+                }
+                if (binaryLock.owns_lock()) binaryLock.unlock();
+                this_thread::sleep_for(chrono::milliseconds(10));
+            }
+            if (waiting) eventLog("[update] the check of the last update is over; going on");
+            if (keepPrevious)
+                eventLog("[update] the previous binary is kept as it is: the current one did not pass its first run");
+            backup = keepPrevious ? BinaryBackup{BackupStatus::Kept, ""} : keepCurrentBinary(opt.runPath);
+            if (!keepPrevious && backup.status != BackupStatus::Failed) {
                 lock_guard<mutex> lock(g_updateMutex);
                 // An earlier check stays pending; .prev no longer belongs to it.
                 g_updateBackupMade = false;
@@ -318,6 +341,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 eventLog(text);
                 queueSuperviseAlert(text);
                 result->released = true;
+                lock_guard<mutex> stateLock(g_updateMutex);
                 g_updateRunning = false;
             }
             result->reason = reason;
@@ -337,7 +361,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         // The live binary was renamed away for the build. Any end without
         // a new binary must put it back for the next launch.
         auto restoreIfMissing = [&]() {
-            if (backup.status != BackupStatus::Kept) return;
+            if (keepPrevious || backup.status != BackupStatus::Kept) return;
             lock_guard<mutex> binaryLock(g_updateBinaryMutex);
             error_code ec;
             if (!fs::exists(opt.runPath, ec)) fs::rename(opt.runPath + ".prev", opt.runPath, ec);
@@ -387,7 +411,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             // and restarts): if the pull brought nothing new, stop here —
             // no regeneration, no rebuild, no restart. Pressing Update "just
             // in case" costs seconds and touches nothing.
-            if (i == 0 && !opt.updateCustom && backup.status == BackupStatus::Kept) {
+            if (i == 0 && !opt.updateCustom && !keepPrevious && backup.status == BackupStatus::Kept) {
                 string gitAfter = gitHash(opt.projectDir);
                 if (!gitAfter.empty() && gitAfter == gitBefore && gitAfter != g_updateFailedAt) {
                     eventLog("[update] already up to date (" + gitAfter +
@@ -414,6 +438,8 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             lock_guard<mutex> lock(g_updateMutex);
             ++g_updateGeneration;
             g_updateBackupMade = backup.status == BackupStatus::Kept;
+            g_updateCheckOpen = true;
+            g_updateRestoreFailed = false;
             g_updateVerify = true;
             g_restartRequested = true;
         } else {
@@ -421,13 +447,22 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             restoreIfMissing();
         }
     };
-    if (g_updateRunning.exchange(true)) return {false, "an update is already running"};
+    bool waiting;
+    {
+        lock_guard<mutex> lock(g_updateMutex);
+        if (g_updateRunning.exchange(true)) return {false, "an update is already running"};
+        waiting = g_updateWaiting = g_updateCheckOpen && !g_updateRestoreFailed;
+    }
     try {
-        thread([pipeline = std::move(pipeline), result, failureText]() {
+        thread([pipeline = std::move(pipeline), result, failureText, waiting]() {
             struct Finish {
                 BackupResult& result;
                 ~Finish() {
-                    if (!result.released) g_updateRunning = false;
+                    if (!result.released) {
+                        lock_guard<mutex> lock(g_updateMutex);
+                        g_updateWaiting = false;
+                        g_updateRunning = false;
+                    }
                 }
             } finish{*result};
             auto failed = [&](const string& reason, const string& detail) {
@@ -438,20 +473,28 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                     eventLog(text);
                     queueSuperviseAlert(text);
                     result->released = true;
-                    g_updateRunning = false;
+                    {
+                        lock_guard<mutex> stateLock(g_updateMutex);
+                        g_updateWaiting = false;
+                        g_updateRunning = false;
+                    }
                     result->done = true;
                     result->cv.notify_one();
                 } else eventLog("[update] failed: " + detail);
             };
-            try { pipeline(); }
+            try { pipeline(waiting); }
             catch (const system_error& e) { failed(e.code().message(), e.what()); }
             catch (const exception& e) { failed(make_error_code(errc::io_error).message(), e.what()); }
             catch (...) { failed(make_error_code(errc::io_error).message(), "unknown exception"); }
         }).detach();
     } catch (...) {
+        lock_guard<mutex> lock(g_updateMutex);
+        g_updateWaiting = false;
         g_updateRunning = false;
         throw;
     }
+    if (waiting)
+        return {true, "update started: it waits for the first-run check of the last update - progress streams into the log"};
     unique_lock<mutex> lock(result->mu);
     auto until = chrono::steady_clock::now() + chrono::seconds(10);
     while (!result->done && !g_stop && chrono::steady_clock::now() < until)

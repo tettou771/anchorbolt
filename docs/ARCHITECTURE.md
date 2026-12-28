@@ -1101,6 +1101,11 @@ the backup made by the same update is restored this way; without one (there was
 no binary to back up) an `alert` event says so. If restoring fails, one `update` event
 says so, the reason is in the log, and `start` tries again after each failed run.
 
+An update asked for while a first-run check is open waits for its result before it
+makes a backup; the command's answer says so. Roll back and reboot work during the
+wait. After a restore that failed it does not wait: the backup stays as it is, and
+the update runs.
+
 `<binary>.prev.new` and `<binary>.rollback` (Linux, macOS) and `<binary>.prev.old`
 (Windows) are temporary names beside the binary; do not keep files of these names there.
 

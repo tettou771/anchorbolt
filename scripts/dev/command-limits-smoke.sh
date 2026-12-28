@@ -1583,6 +1583,7 @@ mode=$(cat "$2/health-mode")
 if [ "$(tail -c 16 "$2/bin/app")" = AB_ROLLBACK_NEW ]; then
     case "$mode" in
         delayed) export AB_HEALTH_DELAY=6 ;;
+        exit-after-3) sleep 3; exit 1 ;;
         none) export AB_NO_HEALTH=1 ;;
         exit-after-restart)
             if [ -e "$2/new-ran" ]; then exit 1; fi
@@ -1611,7 +1612,7 @@ INSTALLFIRST
             '{args:["--noprofile","--norc",$wrapper,$fake,$project],update:["./install-first"]}' \
             > "$ROLL_PROJECT/anchorbolt.json"
     }
-    first_reset() {  # new binary health mode
+    first_reset() {  # new binary health mode, optional reboot hook
         cp "$ROLL_PROJECT/old-app" "$VENUE_APP"
         cp "$ROLL_PROJECT/good-app" "$ROLL_PROJECT/next-app"
         rm -f "$VENUE_APP.prev" "$ROLL_PROJECT/new-ran" "$ROLL_PROJECT/step-ran"
@@ -1621,8 +1622,8 @@ INSTALLFIRST
         FIRST_LOG_FROM=$(($(venue_log | wc -l) + 1))
         : > "$T/start.log"
         ROLL_AFTER=$(start_event_cursor)
-        if [ "$1" = delayed ]; then start_venue "$T/reboot-ok" --grace 12
-        else start_venue "$T/reboot-ok" --grace 4; fi
+        if [ "$1" = delayed ]; then start_venue "${2:-$T/reboot-ok}" --grace 12
+        else start_venue "${2:-$T/reboot-ok}" --grace 4; fi
     }
     first_log_count() {  # lines with this text in the supervisor log since first_reset
         venue_log | tail -n "+$FIRST_LOG_FROM" | grep -Fc "$1"
@@ -1880,6 +1881,162 @@ check "6h2. plain exit 127 logs giving up" grep -Fq 'app failed to exec (bad pat
 check "6h2. plain exit 127 sends down" jq -e \
     '[.alerts[] | select(.event == "down" and (.text | contains("giving up")))] | length == 1' \
     <<<"$(curl -sf --max-time 2 "$URL/api/alert/smoke?after=$ROLL_AFTER")"
+
+if [ "$ROLL_PROBE" = 0 ]; then
+    log "6h2. an update waits for the last update's first-run check"
+    rollback_copy "$ROLL_PROJECT/second-app" '\nAB_WAIT_SECOND\n'
+    ROLL_SECOND_SUM=$(rollback_sum "$ROLL_PROJECT/second-app")
+    check "6h2. the two updates install different files" [ "$ROLL_SECOND_SUM" != "$ROLL_NEW_SUM" ]
+    mv "$ROLL_PROJECT/install-first" "$ROLL_PROJECT/install-first-once"
+    cat > "$ROLL_PROJECT/install-first" <<'INSTALLSECOND'
+#!/bin/sh
+set -eu
+if [ ! -e step-ran ]; then exec ./install-first-once; fi
+touch second-step
+echo second-update-step
+cksum < bin/app > second-base-sum
+chmod u+w bin
+rm -f bin/app
+cp second-app bin/app
+chmod +x bin/app
+INSTALLSECOND
+    chmod +x "$ROLL_PROJECT/install-first"
+    WAIT_BEGIN='[update] waiting for the first-run check of the last update'
+    WAIT_END='[update] the check of the last update is over; going on'
+    WAIT_STOP='[update] stopped while waiting for the first-run check of the last update'
+    KEEP_PREV='[update] the previous binary is kept as it is: the current one did not pass its first run'
+    second_reset() {
+        rm -f "$ROLL_PROJECT/second-step" "$ROLL_PROJECT/second-base-sum"
+        first_reset "$@"
+    }
+    second_ask() {
+        local before=$SECONDS r
+        r=$(cmd '{"action":"update"}')
+        check "6h2. waiting update answered within 3 s" [ "$((SECONDS - before))" -lt 3 ]
+        check "6h2. waiting update answer" jq -e \
+            '.ok == true and .result.message == "update started: it waits for the first-run check of the last update - progress streams into the log"' <<<"$r"
+        check "6h2. waiting update has run no step" test ! -e "$ROLL_PROJECT/second-step"
+    }
+    second_during_check() {
+        local old r
+        old=$(app_pid)
+        r=$(cmd '{"action":"update"}')
+        check "6h2. first update accepted" jq -e '.ok == true' <<<"$r"
+        check "6h2. first new binary starts" ab_wait_until 8 first_pid_changed "$old"
+        second_ask
+    }
+    second_order() {  # result text precedes wait end, then the second pipeline and its step
+        venue_log | tail -n "+$FIRST_LOG_FROM" | python3 -I -c '
+import sys
+lines = sys.stdin.read().splitlines()
+def at(text):
+    return next(i for i, line in enumerate(lines) if text in line)
+try:
+    result, begin, end = (at(s) for s in sys.argv[1:])
+    starts = [i for i, line in enumerate(lines) if "[update] started (" in line]
+    assert len(starts) == 2 and begin < result < end < starts[1] < at("[update] second-update-step")
+except (StopIteration, AssertionError):
+    sys.exit(1)
+' "$1" "$WAIT_BEGIN" "$WAIT_END"
+    }
+    second_finished() {  # expected previous checksum, verified event count
+        check "6h2. second update verified" ab_wait_until 15 rollback_event update 'update verified:' "$2"
+        check "6h2. second binary runs healthy" ab_wait_until 8 rollback_healthy
+        check "6h2. second binary checksum" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_SECOND_SUM" ]
+        check "6h2. previous binary checksum" [ "$(rollback_sum "$VENUE_APP.prev")" = "$1" ]
+        first_exe "6h2. process runs second binary"
+    }
+
+    second_reset delayed
+    second_during_check
+    r=$(cmd '{"action":"update"}')
+    check "6h2. another update while waiting reports running" jq -e \
+        '.ok == false and .error == "an update is already running"' <<<"$r"
+    second_finished "$ROLL_NEW_SUM" 2
+    check "6h2. verified, wait ends, second steps in order" second_order 'update verified:'
+    check "6h2. one wait begins" [ "$(first_log_count "$WAIT_BEGIN")" = 1 ]
+    check "6h2. one wait ends" [ "$(first_log_count "$WAIT_END")" = 1 ]
+    stop_venue
+
+    second_reset exit-after-3
+    second_during_check
+    second_finished "$ROLL_OLD_SUM" 1
+    check "6h2. automatic rollback, wait ends, second steps in order" second_order "$EXITED_EARLY"
+    check "6h2. second update starts from restored binary" [ "$(cat "$ROLL_PROJECT/second-base-sum")" = "$ROLL_OLD_SUM" ]
+    stop_venue
+
+    second_reset delayed
+    second_during_check
+    r=$(cmd '{"action":"rollback"}')
+    check "6h2. manual rollback during wait accepted" jq -e \
+        '.ok == true and .result.message == "previous binary restored; restarting"' <<<"$r"
+    second_finished "$ROLL_OLD_SUM" 1
+    check "6h2. manual rollback, wait ends, second steps in order" second_order '[update] manual rollback:'
+    check "6h2. manual rollback restores binary before second update" [ "$(cat "$ROLL_PROJECT/second-base-sum")" = "$ROLL_OLD_SUM" ]
+    stop_venue
+
+    second_reset delayed
+    second_during_check
+    rm -f "$MARK"
+    r=$(cmd '{"action":"reboot"}')
+    check "6h2. reboot during wait accepted" jq -e '.ok == true' <<<"$r"
+    check "6h2. reboot hook ran" test -e "$MARK"
+    check "6h2. reboot ends start promptly" ab_wait_pid "$START_PID" 6
+    ab_wait_or_fail "$START_PID" 6; wait "$START_PID" 2>/dev/null; START_PID=
+    check "6h2. reboot runs no second step" test ! -e "$ROLL_PROJECT/second-step"
+    check "6h2. reboot leaves previous binary" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
+
+    second_reset delayed "$T/reboot-fail"
+    second_during_check
+    old=$(app_pid)
+    r=$(cmd '{"action":"reboot"}')
+    check "6h2. reboot during wait reaches failing command" jq -e \
+        '.ok == false and (.error | startswith("reboot failed:"))' <<<"$r"
+    check "6h2. failed reboot runs no second step yet" test ! -e "$ROLL_PROJECT/second-step"
+    check "6h2. failed reboot starts app again" ab_wait_until 8 first_pid_changed "$old"
+    second_finished "$ROLL_NEW_SUM" 2
+    check "6h2. failed reboot preserves check before second steps" second_order 'update verified:'
+    stop_venue
+
+    second_reset delayed
+    second_during_check
+    kill -TERM "$START_PID"
+    check "6h2. SIGTERM during wait ends start promptly" ab_wait_pid "$START_PID" 6
+    ab_wait_or_fail "$START_PID" 6; wait "$START_PID" 2>/dev/null; START_PID=
+    check "6h2. SIGTERM runs no second step" test ! -e "$ROLL_PROJECT/second-step"
+    check "6h2. SIGTERM logs wait stopped once" [ "$(first_log_count "$WAIT_STOP")" = 1 ]
+    check "6h2. SIGTERM leaves previous binary" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
+
+    if [ "$(id -u)" = 0 ]; then
+        result SKIP "6h2. backup after wait and update after failed restore (root bypasses directory permissions)"
+    else
+        second_reset delayed
+        second_during_check
+        chmod a-w "$ROLL_PROJECT/bin"
+        check "6h2. backup failure after wait is an alert" ab_wait_until 12 rollback_event alert 'update not started:' 1
+        chmod u+w "$ROLL_PROJECT/bin"
+        check "6h2. backup failure after wait runs no second step" test ! -e "$ROLL_PROJECT/second-step"
+        check "6h2. backup failure after wait keeps previous binary" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
+        stop_venue
+        check "6h2. backup failure after wait sends no note" jq -e \
+            '[.alerts[] | select(.event == "note" and (.text | startswith("update not started:")))] | length == 0' \
+            <<<"$(rollback_events)"
+
+        second_reset immediate
+        echo readonly > "$ROLL_PROJECT/install-mode"
+        r=$(cmd '{"action":"update"}')
+        check "6h2. read-only update accepted" jq -e '.ok == true' <<<"$r"
+        check "6h2. restore fails before next update" ab_wait_until 12 rollback_event update 'rollback FAILED:' 1
+        r=$(cmd '{"action":"update"}')
+        check "6h2. update after failed restore accepted without waiting" jq -e \
+            '.ok == true and (.result.message | contains("it waits") | not)' <<<"$r"
+        second_finished "$ROLL_OLD_SUM" 1
+        check "6h2. failed restore keeps previous binary once" [ "$(first_log_count "$KEEP_PREV")" = 1 ]
+        check "6h2. failed restore does not wait" [ "$(first_log_count "$WAIT_BEGIN")" = 0 ]
+        chmod u+w "$ROLL_PROJECT/bin"
+        stop_venue
+    fi
+fi
 
 log "6i. tokens reach only the app, including during failed updates"
 ENV_PROJECT=$T/environment-project
