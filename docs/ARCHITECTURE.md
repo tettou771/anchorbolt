@@ -1115,7 +1115,7 @@ An app without a health endpoint that ends by itself sooner than the boot grace
 
 An update asked for while a first-run check is open waits for its result before it
 makes a backup; the command's answer says so. Roll back and reboot work during the
-wait; when a Roll back is done during the wait, the waiting update runs next. After a
+wait; a Roll back during the wait cancels the waiting update. After a
 restore that failed it does not wait: the backup stays as it is, and the update runs.
 It also goes on that way, with a `note` event, when the check is still open after 3
 restarts, or after 10 minutes or twice the boot grace, whichever is longer. On Windows
@@ -1133,7 +1133,8 @@ there and doesn't touch the app, its binary or the backup (pressing Update
 failed attempt remembers the commit it failed at, so a retry on the same commit
 runs fully instead of being skipped. After a rollback, by hand or by the first-run
 check, the next Update builds even when nothing is new, until `start` ends or an update
-has finished. The agent reports the project's git commit
+has finished: a Roll back is not kept against the next Update, which installs the
+project's current commit again. The agent reports the project's git commit
 under `venue.git` on every heartbeat, so the wall shows which app runs which version.
 
 It is remote code execution by definition, so it is gated on the operator role

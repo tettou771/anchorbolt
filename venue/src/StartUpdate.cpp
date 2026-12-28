@@ -389,6 +389,10 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 else binaryLock.lock();
                 if (binaryLock.owns_lock()) {
                     lock_guard<mutex> lock(g_updateMutex);
+                    if (g_updateWaitCancelled) {
+                        eventLog("[update] cancelled by a Roll back before it began");
+                        return;
+                    }
                     bool restarts = g_updateWaitRestarts >= kUpdateWaitRestarts;
                     bool expired = chrono::steady_clock::now() - waitBegan >= chrono::seconds(waitSec);
                     if (!waiting || (!g_rebootPending &&
@@ -569,6 +573,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         if (g_updateRunning.exchange(true)) return {false, "an update is already running"};
         waiting = g_updateWaiting = g_updateCheckOpen && !g_updateRestoreFailed;
         g_updateWaitRestarts = 0;
+        g_updateWaitCancelled = false;
         waitBegan = chrono::steady_clock::now();
     }
     try {

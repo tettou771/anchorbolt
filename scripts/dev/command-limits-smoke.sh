@@ -1995,10 +1995,15 @@ except (StopIteration, AssertionError):
     second_during_check
     r=$(cmd '{"action":"rollback"}')
     check "6h2. manual rollback during wait accepted" jq -e \
-        '.ok == true and .result.message == "previous binary restored; restarting. An update is waiting and runs next."' <<<"$r"
+        '.ok == true and .result.message == "previous binary restored; restarting. The waiting update was cancelled."' <<<"$r"
+    rollback_cancelled() { [ "$(first_log_count '[update] cancelled by a Roll back before it began')" = 1 ]; }
+    check "6h2. manual rollback cancels the waiting update" ab_wait_until 5 rollback_cancelled
+    check "6h2. manual rollback old binary healthy after cancelling" ab_wait_until 12 rollback_healthy
+    check "6h2. cancelled update ran no step" test ! -e "$ROLL_PROJECT/second-step"
+    check "6h2. manual rollback leaves the old binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+    r=$(cmd '{"action":"update"}')
+    check "6h2. an update after the cancelled one is accepted" jq -e '.ok == true' <<<"$r"
     second_finished "$ROLL_OLD_SUM" 1
-    check "6h2. manual rollback, wait ends, second steps in order" second_order '[update] manual rollback:'
-    check "6h2. manual rollback restores binary before second update" [ "$(cat "$ROLL_PROJECT/second-base-sum")" = "$ROLL_OLD_SUM" ]
     stop_venue
 
     second_reset delayed
