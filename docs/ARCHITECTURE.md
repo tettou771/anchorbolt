@@ -1048,9 +1048,20 @@ The pipeline runs **while the old binary keeps running**, so a failed build
 never takes the installation down — the build output streams live into the
 dashboard log panel, and the app only restarts onto the new binary on success.
 The previous binary is kept as `<binary>.prev`: a **Roll back** button restores
-it, and if the new binary doesn't become healthy on its first run it is rolled
-back automatically. On Linux and macOS `<binary>.rollback` is a temporary name that
-Roll back uses beside the binary and removes; do not keep a file of that name there.
+it. Before the first step runs, `start` makes this backup of the current binary; when that is
+not possible, the update is not started, and the command's answer and an `alert` event say why
+(only the event when the backup took longer than the answer could wait, 10 s).
+
+The new binary has to pass the first-run check: a healthy reply, or surviving the boot
+grace without one. If it exits before that, or cannot be started at all, the
+backup is restored and started. A remote restart in that time does not count
+against it: the new binary is started again and the first-run check goes on. Only
+the backup made by the same update is restored this way; without one (there was
+no binary to back up) an `alert` event says so. If restoring fails, one `update` event
+says so, the reason is in the log, and `start` tries again after each failed run.
+
+`<binary>.prev.new` and `<binary>.rollback` (Linux, macOS) and `<binary>.prev.old`
+(Windows) are temporary names beside the binary; do not keep files of these names there.
 
 Two conveniences: if `git pull` brings nothing new, the default pipeline stops
 there and doesn't touch the app (pressing Update "just in case" is free); and a

@@ -100,6 +100,7 @@ struct SuperviseState {
     const StartOptions& opt;
     string& pruneDay;
     int restarts = 0;
+    uint64_t rollbackFailureGeneration = 0;
     // The stop event, once. Recorded (spooled with fsync) and on its way to
     // the server BEFORE the app is stopped and the sinks are flushed: an OS
     // that ends the process part-way through the stop path still finds it.
@@ -136,6 +137,7 @@ struct SuperviseState {
     }
 
     void pollInbox() {
+        for (const auto& text : takeSuperviseAlerts()) fireEvent("alert", text);
         if (opt.noDisk) return; // Leave even an existing inbox entirely untouched.
         auto now = chrono::steady_clock::now();
         if (now - lastInboxPoll < chrono::seconds(opt.pollSec())) return;
@@ -182,7 +184,7 @@ struct SuperviseState {
     }
 };
 
-enum class LaunchResult { Launched, Retry, StopAsked, GaveUp, Failed };
+enum class LaunchResult { Launched, Retry, StopAsked, GaveUp, Failed, CannotStart };
 // How one run of the app ended.
 enum class RunEnd {
     StopAsked,  // start is to stop; the app still runs
@@ -200,6 +202,8 @@ struct AppRun {
     Proc proc;
     string appGit;
     bool audit = false;
+    uint64_t generation = 0;
+    FirstRunEnd firstRunEnd = FirstRunEnd::Exited;
     chrono::steady_clock::time_point bootAt;
     chrono::steady_clock::time_point lastOkAt;  // last healthy reply (watchdog reference point)
     bool healthy = false;    // first successful poll seen: arms the hang watchdog
@@ -226,15 +230,19 @@ struct AppRun {
         : state(supervisor), in(state.in), opt(in.opt) {}
 
     LaunchResult launch() {
+#ifdef _WIN32
+        // A Windows replacement has a gap between renames. Look before the
+        // preparation below, and do not hold the lock during it.
+        if (!unique_lock<mutex>(g_updateBinaryMutex, try_to_lock).owns_lock()) {
+            state.waitWithInbox(0.1);
+            return LaunchResult::Retry;
+        }
+#endif
         // The app's log for this run (a daily file, or none with --no-disk).
         string logFile = g_store->appLogTarget();
         // Once per app run (it only changes through updates): the commit the
         // dashboard shows next to this app.
         appGit = gitHash(opt.projectDir);
-        // Claimed at spawn, not at loop exit: the flag is raised BEFORE the
-        // update-restart, and it's the run AFTER that restart being audited.
-        audit = g_updateVerify.exchange(false);
-
         // App MCP token for this launch: --mcp-token makes a new one unless
         // start was given one; without the flag only a given one is used.
         // The effective token ("" = none) goes explicitly to the child.
@@ -256,7 +264,25 @@ struct AppRun {
             }
         }
 
+#ifdef _WIN32
+        // Held for the claim and the spawn. Retry a busy launch.
+        unique_lock<mutex> binaryLock(g_updateBinaryMutex, try_to_lock);
+        if (!binaryLock.owns_lock()) {
+            state.waitWithInbox(0.1);
+            return LaunchResult::Retry;
+        }
+#endif
+        // Claim the check for this spawn. No file work under the state lock.
+        {
+            lock_guard<mutex> lock(g_updateMutex);
+            audit = g_updateVerify.exchange(false);
+            generation = g_updateGeneration;
+        }
+        if (g_stop) return LaunchResult::StopAsked;
         proc = spawnApp(opt, logFile, g_store, launchToken);
+#ifdef _WIN32
+        binaryLock.unlock();
+#endif
         if (!proc.valid()) {
 #ifdef _WIN32
             // No new processes while Windows shuts down: that is the stop.
@@ -265,6 +291,11 @@ struct AppRun {
                 eventLog("app not started again: the session is ending");
                 requestStop(r);
                 return LaunchResult::StopAsked;
+            }
+            if (audit) {
+                restartReason = makeRestartReason(RestartCause::ExitedByItself, "app failed to launch");
+                firstRunEnd = FirstRunEnd::CannotStart;
+                return LaunchResult::CannotStart;
             }
             // CreateProcess fails synchronously — almost always a bad path.
             logError("anchorbolt") << "app failed to launch (bad path?); giving up";
@@ -275,6 +306,8 @@ struct AppRun {
 #else
             logError("anchorbolt") << "fork failed; retrying in " << kForkRetrySec << "s";
             eventLog("fork failed; retrying in " + to_string(kForkRetrySec) + "s");
+            firstRunEnd = FirstRunEnd::Restarted;
+            rollbackUpdate();
             state.waitWithInbox(kForkRetrySec);
             return LaunchResult::Retry;
 #endif
@@ -306,7 +339,9 @@ struct AppRun {
     optional<RunEnd> checkExit(ProcExit& exit, bool addMemory) {
         if (!pollExit(proc, exit)) return nullopt;
         const string& how = exit.how;
-        if (exit.giveUp) {
+        firstRunEnd = exit.giveUp ? FirstRunEnd::CannotStart :
+            exit.signaled ? FirstRunEnd::Signaled : FirstRunEnd::Exited;
+        if (exit.giveUp && !audit) {
             logError("anchorbolt") << how << "; giving up";
             eventLog(how + "; giving up");
             state.fireEvent("down", how + "; giving up");
@@ -344,6 +379,21 @@ struct AppRun {
         if (in.push) in.push->shipLogs();
     }
 
+    void endForCommand(FirstRunEnd requested) {
+        // Only a pending check needs to distinguish an earlier natural exit.
+        // Reaping it changes the check's reason, never the requested action.
+        if (audit) {
+            ProcExit exit;
+            if (pollExit(proc, exit)) {
+                firstRunEnd = exit.giveUp ? FirstRunEnd::CannotStart :
+                    exit.signaled ? FirstRunEnd::Signaled : FirstRunEnd::Exited;
+                return;
+            }
+        }
+        firstRunEnd = requested;
+        terminateApp(proc);
+    }
+
     optional<RunEnd> commands() {
         // Remote reboot: stop the app here; the reboot itself follows
         // below, once the app is down.
@@ -355,17 +405,22 @@ struct AppRun {
             }
             logNotice("anchorbolt") << "remote reboot requested by " << by;
             eventLog("remote reboot requested by " + by + "; terminating app");
-            terminateApp(proc);
+            endForCommand(FirstRunEnd::RebootFailed);
             return RunEnd::Reboot;
         }
 
         // Remote restart (dashboard button relayed over the command
         // channel): same path as hang recovery, but by request.
-        if (g_restartRequested.exchange(false)) {
+        bool restart;
+        {
+            lock_guard<mutex> lock(g_updateMutex);
+            restart = g_restartRequested.exchange(false);
+        }
+        if (restart) {
             logNotice("anchorbolt") << "remote restart requested";
             eventLog("remote restart requested; terminating app");
+            endForCommand(FirstRunEnd::Restarted);
             restartReason = makeRestartReason(RestartCause::RequestedByCommand);
-            terminateApp(proc);
             return RunEnd::Restart;
         }
         return nullopt;
@@ -498,8 +553,7 @@ struct AppRun {
                                 to_string(proc.pid) + ", restart #" +
                                 to_string(state.restarts) + ")");
             }
-            if (audit) {
-                audit = false;
+            if (finishAudit()) {
                 string vmsg = "update verified: app healthy on the new binary" +
                               (appGit.empty() ? "" : " (" + appGit + ")");
                 eventLog("[update] " + vmsg);
@@ -598,8 +652,7 @@ struct AppRun {
             string msg = "no health endpoint: supervising by process exit only";
             logNotice("anchorbolt") << msg;
             eventLog(msg);
-            if (audit) {
-                audit = false;
+            if (finishAudit()) {
                 string vmsg = "update verified: app survived the boot grace without a health endpoint" +
                               (appGit.empty() ? "" : " (" + appGit + ")");
                 eventLog("[update] " + vmsg);
@@ -697,25 +750,73 @@ struct AppRun {
         return false;
     }
 
+    bool finishAudit() {
+        lock_guard<mutex> lock(g_updateMutex);
+        bool pending = audit && generation == g_updateGeneration;
+        audit = false;
+        return pending;
+    }
+
     void rollbackUpdate() {
-        // An update passes on health or surviving the boot grace. An audition
-        // still pending when the run ends restores the previous binary.
-        if (audit) {
-            if (!healthy) {
-                fs::path prev = opt.runPath + ".prev";
-                error_code ec;
-                if (fs::exists(prev, ec)) {
-                    fs::copy_file(prev, opt.runPath, fs::copy_options::overwrite_existing, ec);
-                    string rmsg = ec
-                        ? "rollback FAILED: " + ec.message()
+        FirstRunDecision decision;
+        {
+            lock_guard<mutex> lock(g_updateMutex);
+            decision = firstRunDecision(audit && generation == g_updateGeneration,
+                                        healthy, firstRunEnd, g_updateBackupMade);
+            audit = false;
+            if (decision == FirstRunDecision::Pending) g_updateVerify = true;
+        }
+        string text;
+        if (decision == FirstRunDecision::Rollback) {
+            unique_lock<mutex> binaryLock(g_updateBinaryMutex, defer_lock);
+            for (;;) {
+                {
+                    lock_guard<mutex> lock(g_updateMutex);
+                    if (g_stop || generation != g_updateGeneration) return;
+                }
+                if (binaryLock.try_lock()) break;
+                this_thread::sleep_for(chrono::milliseconds(10));
+            }
+            {
+                lock_guard<mutex> lock(g_updateMutex);
+                if (g_stop || generation != g_updateGeneration) return;
+                if (!g_updateBackupMade) decision = FirstRunDecision::NoBackup;
+            }
+            if (decision == FirstRunDecision::Rollback) {
+                // Once begun, finish the restore and report it even on stop.
+                bool restored = false;
+                try {
+                    string reason;
+                    restored = restorePreviousBinary(opt.runPath, reason);
+                    text = !restored ? "rollback FAILED: " + reason :
+                        firstRunEnd == FirstRunEnd::CannotStart
+                        ? "rolling back: the new binary could not be started; previous binary restored"
                         : "rolling back: the new binary exited before passing the boot grace; previous binary restored";
-                    eventLog("[update] " + rmsg);
-                    state.fireEvent("update", rmsg);
-                } else {
-                    eventLog("[update] rollback impossible: no previous binary kept");
-                    state.fireEvent("update", "rollback impossible: no previous binary kept");
+                } catch (const exception& e) {
+                    text = string("rollback FAILED: ") + e.what();
+                } catch (...) {
+                    text = "rollback FAILED: unknown exception";
+                }
+                {
+                    lock_guard<mutex> lock(g_updateMutex);
+                    g_updateBackupMade = !restored;
+                    g_updateVerify = !restored;
+                }
+                if (!restored) {
+                    eventLog("[update] " + text);
+                    if (state.rollbackFailureGeneration != generation) {
+                        state.rollbackFailureGeneration = generation;
+                        state.fireEvent("update", "rollback FAILED: the previous binary could not be restored; the reason is in the venue's log");
+                    }
+                    return;
                 }
             }
+        }
+        if (decision == FirstRunDecision::NoBackup)
+            text = "the new binary did not pass its first run and there is no previous binary from this update; it is not rolled back";
+        if (!text.empty()) {
+            eventLog("[update] " + text);
+            state.fireEvent(decision == FirstRunDecision::NoBackup ? "alert" : "update", text);
         }
     }
 };
@@ -734,7 +835,7 @@ SuperviseResult superviseApp(SuperviseInputs& in) {
         if (launch == LaunchResult::StopAsked) break;
         if (launch == LaunchResult::Retry) continue;
 
-        RunEnd end = run.poll();
+        RunEnd end = launch == LaunchResult::CannotStart ? RunEnd::Restart : run.poll();
         if (end == RunEnd::GaveUp) return {true, 1};
         if (g_stop) {
             run.stop(end);

@@ -542,6 +542,14 @@ class H(http.server.BaseHTTPRequestHandler):
         if req.get("method") == "tools/list":
             res = {"tools": [{"name": n, "inputSchema": {"type": "object", "properties": {}}}
                              for n in ("tc_get_health", "tc_set", "tc_get_screenshot", "tc_mouse_move", "tc_mouse_press")]}
+        elif name == "tc_get_health" and time.monotonic() - BOOT < float(os.environ.get("AB_HEALTH_DELAY", 0)):
+            body = json.dumps({"jsonrpc": "2.0", "id": req.get("id"),
+                               "error": {"code": -32000, "message": "warming up"}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         elif name == "tc_get_health":
             res = {"content": [{"type": "text", "text": json.dumps({"pid": APP_PID, "fps": 60, "toolLevel": "Control",
                                                                  "width": 64, "height": 36, "uptimeSec": time.monotonic() - BOOT})}]}
@@ -557,6 +565,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+if os.environ.get("AB_NO_HEALTH"):
+    while True: time.sleep(1)
 http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["TRUSSC_MCP_PORT"])), H).serve_forever()
 EOF
 chmod +x "$T/app/mcpapp"
@@ -1351,7 +1361,7 @@ check "6f. reboot after update runs marker" [ -e "$MARK" ]
 ab_wait_or_fail "$START_PID" 30; wait "$START_PID" 2>/dev/null; START_PID=
 rm -f "$MARK" "$ENTRY_CONFIG"
 
-log "6e. an update drops a config key and ends start"
+log "6e. an update drops a config key and leaves an app that cannot start"
 mkdir -p "$T/update-project/bin"
 cp "$T/app/mcpapp" "$T/update-project/bin/mcpapp"
 cat > "$T/update-project/drop-key" <<'HOOK'
@@ -1368,9 +1378,13 @@ VENUE_START_DIR=$T/update-project
 start_venue "$T/reboot-ok"
 r=$(cmd '{"action":"update"}')
 check "6e. update starts" jq -e '.ok == true' <<<"$r"
-check "6e. exit 127 ends start" ab_wait_pid "$START_PID" 40
-ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
-cp "$T/app/mcpapp" "$VENUE_APP"
+unstartable_rolled_back() {
+    venue_log | grep -Fq 'rolling back: the new binary could not be started; previous binary restored'
+}
+check "6e. exit 127 rolls back" ab_wait_until 20 unstartable_rolled_back
+check "6e. start stays up" kill -0 "$START_PID"
+check "6e. the previous app is back" cmp -s "$T/app/mcpapp" "$VENUE_APP"
+stop_venue
 : > "$T/start.log"
 start_venue "$T/reboot-ok"
 check "6e. new start reports the lost config refusal" grep -Fq \
@@ -1542,6 +1556,324 @@ PYCLEAN
     [ "$ROLL_EXE_SKIPPED" = 0 ] ||
         result SKIP "6h. process runs bin/app ($ROLL_EXE_SKIPPED checks; needs /proc, Linux only)"
 fi
+
+log "6h2. first run checks and backup failures"
+if [ "$ROLL_PROBE" != 0 ]; then
+    result SKIP "6h2. first run checks (a copied bash does not run here, exit $ROLL_PROBE)"
+else
+    cp "$VENUE_APP" "$ROLL_PROJECT/old-app"
+    rollback_copy "$ROLL_PROJECT/good-app" '\nAB_ROLLBACK_NEW\n'
+    ROLL_NEW_SUM=$(rollback_sum "$ROLL_PROJECT/good-app")
+    # A fresh wrapper PID appears before health. Only new binaries use the
+    # selected health mode; the old one always answers immediately.
+    cp "$ROLL_PROJECT/run-child" "$ROLL_PROJECT/run-first"
+    python3 -I - "$ROLL_PROJECT/run-first" <<'PYWRAP'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+s = s.replace('export AB_WRAPPER_PID=$$', '''export AB_WRAPPER_PID=$$
+echo $$ > "$APP_PIDFILE"
+mode=$(cat "$2/health-mode")
+if [ "$(tail -c 16 "$2/bin/app")" = AB_ROLLBACK_NEW ]; then
+    case "$mode" in
+        delayed) export AB_HEALTH_DELAY=6 ;;
+        none) export AB_NO_HEALTH=1 ;;
+        exit-after-restart)
+            if [ -e "$2/new-ran" ]; then exit 1; fi
+            touch "$2/new-ran"
+            export AB_HEALTH_DELAY=6 ;;
+    esac
+fi''')
+open(p, 'w').write(s)
+PYWRAP
+    cat > "$ROLL_PROJECT/install-first" <<'INSTALLFIRST'
+#!/bin/sh
+set -eu
+touch step-ran
+rm -f bin/app
+cp next-app bin/app
+case "$(cat install-mode)" in
+    noexec) chmod 644 bin/app ;;
+    readonly) chmod 644 bin/app; chmod a-w bin ;;
+    *) chmod +x bin/app ;;
+esac
+INSTALLFIRST
+    chmod +x "$ROLL_PROJECT/install-first"
+    first_config() {
+        jq -n --arg wrapper "$ROLL_PROJECT/run-first" --arg fake "$T/app/mcpapp" \
+            --arg project "$ROLL_PROJECT" \
+            '{args:["--noprofile","--norc",$wrapper,$fake,$project],update:["./install-first"]}' \
+            > "$ROLL_PROJECT/anchorbolt.json"
+    }
+    first_reset() {  # new binary health mode
+        cp "$ROLL_PROJECT/old-app" "$VENUE_APP"
+        cp "$ROLL_PROJECT/good-app" "$ROLL_PROJECT/next-app"
+        rm -f "$VENUE_APP.prev" "$ROLL_PROJECT/new-ran" "$ROLL_PROJECT/step-ran"
+        printf '%s\n' "$1" > "$ROLL_PROJECT/health-mode"
+        echo exec > "$ROLL_PROJECT/install-mode"
+        first_config
+        FIRST_LOG_FROM=$(($(venue_log | wc -l) + 1))
+        : > "$T/start.log"
+        ROLL_AFTER=$(start_event_cursor)
+        if [ "$1" = delayed ]; then start_venue "$T/reboot-ok" --grace 12
+        else start_venue "$T/reboot-ok" --grace 4; fi
+    }
+    first_log_count() {  # lines with this text in the supervisor log since first_reset
+        venue_log | tail -n "+$FIRST_LOG_FROM" | grep -Fc "$1"
+    }
+    first_pid_changed() {
+        local pid; pid=$(app_pid)
+        [ -n "$pid" ] && [ "$pid" != "$1" ] && kill -0 "$pid" 2>/dev/null
+    }
+    first_events_exact() {  # update prefix, count, rolling-back count, down count
+        rollback_events | jq -e --arg text "$1" --argjson count "$2" --argjson rolls "$3" --argjson down "$4" \
+            '([.alerts[] | select(.event == "update" and (.text | startswith($text)))] | length) == $count and
+             ([.alerts[] | select(.text | startswith("rolling back:"))] | length) == $rolls and
+             ([.alerts[] | select(.event == "down")] | length) == $down' >/dev/null
+    }
+    first_action() {  # old pid, seconds from the next pid appearing, action
+        ab_wait_until 12 first_pid_changed "$1" || return 1
+        app_pid > "$ROLL_PROJECT/new-pid"
+        sleep "$2"
+        cmd "{\"action\":\"$3\"}" > "$ROLL_PROJECT/action-reply"
+        jq -e '.ok == true' "$ROLL_PROJECT/action-reply" >/dev/null
+    }
+    first_exe() {
+        if [ "$(ab_os)" = linux ]; then check "$1" rollback_exe
+        else result SKIP "$1 (needs /proc, Linux only)"; fi
+    }
+    # The running executable can be unlinked while its process keeps running.
+    # An old .prev belongs to an earlier update, never to this missing binary.
+    for next in good bad; do
+        first_reset immediate
+        cp "$ROLL_PROJECT/old-app" "$VENUE_APP.prev"
+        prev_sum=$(rollback_sum "$VENUE_APP.prev")
+        if [ "$next" = bad ]; then cp "$ROLL_PROJECT/bad-app" "$ROLL_PROJECT/next-app"; fi
+        old=$(app_pid)
+        rm "$VENUE_APP"
+        check "6h2. missing/$next old process still runs" kill -0 "$old"
+        r=$(cmd '{"action":"update"}')
+        check "6h2. missing/$next update accepted" jq -e '.ok == true' <<<"$r"
+        check "6h2. missing/$next update runs its step" ab_wait_until 3 test -e "$ROLL_PROJECT/step-ran"
+        check "6h2. missing/$next binary comes back" ab_wait_until 3 test -x "$VENUE_APP"
+        if [ "$next" = good ]; then
+            check "6h2. missing/good verified" ab_wait_until 12 rollback_event update 'update verified:' 1
+            check "6h2. missing/good new binary healthy" ab_wait_until 8 rollback_healthy
+            check "6h2. missing/good new checksum" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
+        else
+            no_backup='the new binary did not pass its first run and there is no previous binary from this update; it is not rolled back'
+            check "6h2. missing/bad has no backup from this update" ab_wait_until 12 rollback_event alert "$no_backup" 1
+            check "6h2. missing/bad is not replaced by older prev" \
+                [ "$(rollback_sum "$VENUE_APP")" = "$(rollback_sum "$ROLL_PROJECT/bad-app")" ]
+        fi
+        check "6h2. missing/$next existing prev unchanged" [ "$(rollback_sum "$VENUE_APP.prev")" = "$prev_sum" ]
+        check "6h2. missing/$next logged once" \
+            [ "$(first_log_count '[update] there is no current binary to keep; an existing previous one stays')" = 1 ]
+        stop_venue
+        check "6h2. missing/$next no automatic rollback" first_events_exact 'rolling back:' 0 0 0
+    done
+
+    CANNOT_START='rolling back: the new binary could not be started; previous binary restored'
+    EXITED_EARLY='rolling back: the new binary exited before passing the boot grace; previous binary restored'
+    for broken in empty zeros truncated noexec; do
+        first_reset immediate
+        case "$broken" in
+            empty) : > "$ROLL_PROJECT/next-app" ;;
+            zeros) dd if=/dev/zero of="$ROLL_PROJECT/next-app" bs=16384 count=1 2>/dev/null ;;
+            truncated) dd if="$ROLL_PROJECT/good-app" of="$ROLL_PROJECT/next-app" bs=3000 count=1 2>/dev/null ;;
+            noexec) echo noexec > "$ROLL_PROJECT/install-mode" ;;
+        esac
+        old=$(app_pid)
+        r=$(cmd '{"action":"update"}')
+        check "6h2. $broken update accepted" jq -e '.ok == true' <<<"$r"
+        check "6h2. $broken rolls back" ab_wait_until 12 rollback_event update 'rolling back:' 1
+        check "6h2. $broken start stays up" kill -0 "$START_PID"
+        check "6h2. $broken old binary has a new pid" ab_wait_until 8 first_pid_changed "$old"
+        check "6h2. $broken old binary answers health" ab_wait_until 8 rollback_healthy
+        check "6h2. $broken restores checksum" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+        first_exe "6h2. $broken process runs restored binary"
+        expected=$CANNOT_START
+        # A truncated native image can exec and then fault in its loader.
+        if grep -q 'app killed by signal' "$T/start.log"; then expected=$EXITED_EARLY; fi
+        stop_venue
+        check "6h2. $broken exactly one rollback, right cause, no down" first_events_exact "$expected" 1 1 0
+        check "6h2. $broken never verified" first_events_exact 'update verified:' 0 1 0
+    done
+    # Each start has its own remote-restart rate limit. The watcher runs before
+    # Update so command delivery time cannot hide the new process appearing.
+    for health in immediate delayed none; do
+        for delay in 0.3 1 2; do
+            first_reset "$health"
+            old=$(app_pid)
+            first_action "$old" "$delay" restart & watcher=$!; ab_track_pid "$watcher"
+            r=$(cmd '{"action":"update"}')
+            check "6h2. $health/$delay update accepted" jq -e '.ok == true' <<<"$r"
+            wait "$watcher"; action_ok=$?
+            check "6h2. $health/$delay restart accepted" [ "$action_ok" = 0 ]
+            new=$(cat "$ROLL_PROJECT/new-pid")
+            check "6h2. $health/$delay restarted new binary" ab_wait_until 8 first_pid_changed "$new"
+            check "6h2. $health/$delay verified" ab_wait_until 12 rollback_event update 'update verified:' 1
+            check "6h2. $health/$delay new checksum stays" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
+            if [ "$health" != none ]; then
+                check "6h2. $health/$delay health after restart" ab_wait_until 8 rollback_healthy
+            fi
+            first_exe "6h2. $health/$delay process runs new binary"
+            stop_venue
+            check "6h2. $health/$delay verified once, no rollback or down" first_events_exact 'update verified:' 1 0 0
+        done
+    done
+    first_reset exit-after-restart
+    old=$(app_pid)
+    first_action "$old" 0.3 restart & watcher=$!; ab_track_pid "$watcher"
+    r=$(cmd '{"action":"update"}')
+    check "6h2. exit after restart update accepted" jq -e '.ok == true' <<<"$r"
+    wait "$watcher"; action_ok=$?
+    check "6h2. exit after restart request accepted" [ "$action_ok" = 0 ]
+    check "6h2. exit after restart rolls back" ab_wait_until 12 rollback_event update "$EXITED_EARLY" 1
+    check "6h2. exit after restart restores checksum" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+    check "6h2. exit after restart old binary healthy" ab_wait_until 8 rollback_healthy
+    stop_venue
+    check "6h2. exit after restart exactly one rollback, no down" first_events_exact "$EXITED_EARLY" 1 1 0
+
+    first_reset delayed
+    old=$(app_pid)
+    first_action "$old" 0.3 rollback & watcher=$!; ab_track_pid "$watcher"
+    r=$(cmd '{"action":"update"}')
+    check "6h2. manual rollback update accepted" jq -e '.ok == true' <<<"$r"
+    wait "$watcher"; action_ok=$?
+    check "6h2. manual rollback accepted" [ "$action_ok" = 0 ]
+    new=$(cat "$ROLL_PROJECT/new-pid")
+    check "6h2. manual rollback old binary has a new pid" ab_wait_until 8 first_pid_changed "$new"
+    check "6h2. manual rollback restores checksum" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+    check "6h2. manual rollback old binary healthy" ab_wait_until 8 rollback_healthy
+    stop_venue
+    check "6h2. manual rollback neither verifies nor rolls back old binary" first_events_exact 'update verified:' 0 0 0
+
+    if [ "$(id -u)" = 0 ]; then
+        result SKIP "6h2. restore and backup failures in read-only bin (root bypasses directory permissions)"
+    else
+        why=$(python3 -I -c 'import os,errno; print(os.strerror(errno.EACCES))')
+        first_reset immediate
+        old=$(app_pid)
+        echo readonly > "$ROLL_PROJECT/install-mode"
+        r=$(cmd '{"action":"update"}')
+        check "6h2. restore failure update accepted" jq -e '.ok == true' <<<"$r"
+        first_restore_retried() { [ "$(first_log_count '[update] rollback FAILED:')" -ge 3 ]; }
+        check "6h2. restore fails at least three times" ab_wait_until 30 first_restore_retried
+        check "6h2. start stays up after failed restores" kill -0 "$START_PID"
+        check "6h2. restore failure event delivered" ab_wait_until 8 rollback_event update 'rollback FAILED:' 1
+        check "6h2. restore failure once, no rollback or down yet" first_events_exact 'rollback FAILED:' 1 0 0
+        check "6h2. restore failure event has fixed path-free text" jq -e \
+            --arg text "rollback FAILED: the previous binary could not be restored; the reason is in the venue's log" \
+            '[.alerts[] | select(.event == "update" and (.text | startswith("rollback FAILED:"))) | .text] |
+             length == 1 and all(.[]; . == $text and
+                 (contains("/") | not) and (contains("\\") | not) and (test("[A-Za-z]:\\\\") | not))' \
+            <<<"$(rollback_events)"
+        check "6h2. restore failure log includes path and reason" \
+            sh -c 'grep -F "[update] rollback FAILED:" | grep -F "$1" | grep -F "$2"' \
+            sh "$VENUE_APP" "$why" <<<"$(venue_log | tail -n "+$FIRST_LOG_FROM")"
+        chmod u+w "$ROLL_PROJECT/bin"
+        check "6h2. writable directory allows restore" ab_wait_until 30 rollback_event update "$CANNOT_START" 1
+        check "6h2. restore retry brings old checksum back" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+        check "6h2. restore retry starts old binary" ab_wait_until 15 first_pid_changed "$old"
+        check "6h2. restore retry old binary healthy" ab_wait_until 8 rollback_healthy
+        stop_venue
+        check "6h2. restore failure still once, one rollback, no down" first_events_exact 'rollback FAILED:' 1 1 0
+        check "6h2. restore retry reports the usual cause once" first_events_exact "$CANNOT_START" 1 1 0
+
+        first_reset immediate
+        stop_venue
+        # A real sink accepts every event; a stop event proves it was connected
+        # and flushes pending notifications before the count.
+        python3 -I - "$OTHER_MCP_PORT" "$ROLL_PROJECT/webhooks" <<'WEBHOOK' &
+import http.server, sys
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_POST(self):
+        data = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        with open(sys.argv[2], 'ab') as f: f.write(data + b'\n')
+        self.send_response(200)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()
+WEBHOOK
+        hook_pid=$!; ab_track_pid "$hook_pid"
+        jq --arg url "http://127.0.0.1:$OTHER_MCP_PORT" \
+            '.sinks=[{url:$url,body:"{\"event\":\"{{event}}\",\"text\":\"{{msg}}\"}"}]' \
+            "$ROLL_PROJECT/anchorbolt.json" > "$ROLL_PROJECT/config-next"
+        mv "$ROLL_PROJECT/config-next" "$ROLL_PROJECT/anchorbolt.json"
+        ROLL_AFTER=$(start_event_cursor)
+        : > "$T/start.log"
+        start_venue "$T/reboot-ok" --grace 4
+        cp "$ROLL_PROJECT/bad-app" "$VENUE_APP.prev"
+        prev_sum=$(rollback_sum "$VENUE_APP.prev")
+        old=$(app_pid)
+        chmod a-w "$ROLL_PROJECT/bin"
+        r=$(cmd '{"action":"update"}')
+        chmod u+w "$ROLL_PROJECT/bin"
+        failure="update not started: the current binary could not be kept ($why). Nothing was changed."
+        check "6h2. backup failure answer" jq -e --arg text "$failure" '.ok == false and .error == $text' <<<"$r"
+        check "6h2. backup failure ran no step" test ! -e "$ROLL_PROJECT/step-ran"
+        check "6h2. backup failure binary unchanged" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+        check "6h2. backup failure older prev unchanged" [ "$(rollback_sum "$VENUE_APP.prev")" = "$prev_sum" ]
+        check "6h2. backup failure same live pid" [ "$(app_pid)" = "$old" ]
+        check "6h2. backup failure still healthy" rollback_healthy
+        check "6h2. backup failure alert delivered" ab_wait_until 8 rollback_event alert "$failure" 1
+        check "6h2. backup failure logged once" [ "$(first_log_count "$failure")" = 1 ]
+        r=$(cmd '{"action":"update"}')
+        check "6h2. writable directory accepts later update" jq -e '.ok == true' <<<"$r"
+        check "6h2. later update runs its step" ab_wait_until 3 test -e "$ROLL_PROJECT/step-ran"
+        check "6h2. later update verified" ab_wait_until 12 rollback_event update 'update verified:' 1
+        stop_venue
+        check "6h2. exactly one backup failure alert, no note" jq -e --arg text "$failure" \
+            '([.alerts[] | select(.event == "alert" and .text == $text)] | length) == 1 and
+             ([.alerts[] | select(.event == "note" and (.text | startswith("update not started:")))] | length) == 0' \
+            <<<"$(rollback_events)"
+        check "6h2. webhook sink received stop" grep -q '"event":"stop"' "$ROLL_PROJECT/webhooks"
+        check "6h2. backup failure sent to local webhook once" \
+            [ "$(grep -F '"event":"alert"' "$ROLL_PROJECT/webhooks" | grep -Fc "$failure")" = 1 ]
+        kill -TERM "$hook_pid"; wait "$hook_pid" 2>/dev/null
+
+        ANCHORBOLT_TEST_BACKUP_DELAY_MS=11000 first_reset immediate
+        chmod a-w "$ROLL_PROJECT/bin"
+        r=$(cmd '{"action":"update"}')
+        check "6h2. delayed backup answer says keeping binary first" jq -e \
+            '.ok == true and .result.message == "update started: keeping the current binary first - progress streams into the log"' <<<"$r"
+        check "6h2. delayed backup failure alert delivered" ab_wait_until 8 rollback_event alert "$failure" 1
+        chmod u+w "$ROLL_PROJECT/bin"
+        check "6h2. delayed backup failure ran no step" test ! -e "$ROLL_PROJECT/step-ran"
+        check "6h2. delayed backup failure binary unchanged" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+        stop_venue
+        check "6h2. exactly one delayed backup alert, no note" jq -e --arg text "$failure" \
+            '([.alerts[] | select(.event == "alert" and .text == $text)] | length) == 1 and
+             ([.alerts[] | select(.event == "note" and (.text | startswith("update not started:")))] | length) == 0' \
+            <<<"$(rollback_events)"
+    fi
+fi
+
+mkdir -p "$T/plain-exit127"
+cat > "$T/plain-exit127/app" <<'EXIT127'
+#!/bin/sh
+exit 127
+EXIT127
+chmod +x "$T/plain-exit127/app"
+ROLL_AFTER=$(start_event_cursor)
+FIRST_LOG_FROM=$(($(venue_log | wc -l) + 1))
+(
+    cd "$T/plain-exit127" || exit 1
+    exec "$BIN" start -p "$T/plain-exit127/app" --log-dir "$VLOG" \
+        --port "$MCP_PORT" --server "$URL" --token "$TOKEN" --no-screenshots
+) > "$T/start.log" 2>&1 &
+START_PID=$!; ab_track_pid "$START_PID"
+check "6h2. plain exit 127 ends start" ab_wait_pid "$START_PID" 20
+ab_wait_or_fail "$START_PID" 20
+wait "$START_PID"; status=$?; START_PID=
+check "6h2. plain exit 127 returns 1" [ "$status" = 1 ]
+check "6h2. plain exit 127 logs giving up" grep -Fq 'app failed to exec (bad path?); giving up' \
+    <<<"$(venue_log | tail -n "+$FIRST_LOG_FROM")"
+check "6h2. plain exit 127 sends down" jq -e \
+    '[.alerts[] | select(.event == "down" and (.text | contains("giving up")))] | length == 1' \
+    <<<"$(curl -sf --max-time 2 "$URL/api/alert/smoke?after=$ROLL_AFTER")"
 
 log "6i. tokens reach only the app, including during failed updates"
 ENV_PROJECT=$T/environment-project
