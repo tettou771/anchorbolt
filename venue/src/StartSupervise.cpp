@@ -235,10 +235,9 @@ struct AppRun {
 
     LaunchResult launch() {
 #ifdef _WIN32
-        // A Windows replacement has a gap between renames. Retry a busy
-        // launch with stop checks.
-        unique_lock<mutex> binaryLock(g_updateBinaryMutex, try_to_lock);
-        if (!binaryLock.owns_lock()) {
+        // A Windows replacement has a gap between renames. Look before the
+        // preparation below, and do not hold the lock during it.
+        if (!unique_lock<mutex>(g_updateBinaryMutex, try_to_lock).owns_lock()) {
             state.waitWithInbox(0.1);
             return LaunchResult::Retry;
         }
@@ -269,6 +268,14 @@ struct AppRun {
             }
         }
 
+#ifdef _WIN32
+        // Held for the claim and the spawn. Retry a busy launch.
+        unique_lock<mutex> binaryLock(g_updateBinaryMutex, try_to_lock);
+        if (!binaryLock.owns_lock()) {
+            state.waitWithInbox(0.1);
+            return LaunchResult::Retry;
+        }
+#endif
         // Claim the check for this spawn. No file work under the state lock.
         {
             lock_guard<mutex> lock(g_updateMutex);
