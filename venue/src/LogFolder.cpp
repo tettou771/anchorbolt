@@ -12,7 +12,7 @@ FolderLock lockLogFolder(const fs::path& folder, PortLock& lock) {
                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (lock.h == INVALID_HANDLE_VALUE) return FolderLock::Unknown;
 #else
-    lock.fd = ::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    lock.fd = ::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (lock.fd < 0) return FolderLock::Unknown;
 #endif
     auto until = chrono::steady_clock::now() + chrono::milliseconds(300);
@@ -53,11 +53,14 @@ string logFolderWarning(const fs::path& folder, const string& self, bool ownLogD
         user[user.size() - 17] != '-' ||
         user.find_first_not_of("0123456789abcdef", user.size() - 16) != string::npos) user.clear();
     bool other = !user.empty() && user != self;
-    if (user != self) fileutil::writeAtomic(file, Json{{"user", self}}.dump());
-    if (!other && state != FolderLock::Busy) return "";
-    return "this log folder is also used by another app" + (other ? " (" + user + ")" : string()) +
+    string text;
+    if (other || state == FolderLock::Busy) text = "this log folder is also used by another app" + (other ? " (" + user + ")" : string()) +
         "; the records and logs of the two are mixed in it and on the fleet server they are sent to. " +
         (ownLogDir ? "Give every app a --log-dir of its own" :
          "Without --log-dir the folder is named after the app id, or after the binary when no fleet server is set: give one of the two a --log-dir of its own");
+    try {
+        if (user != self) fileutil::writeAtomic(file, Json{{"user", self}}.dump());
+    } catch (...) {} // A failed write must not lose the text.
+    return text;
 }
 } // namespace startimpl

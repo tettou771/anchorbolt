@@ -101,6 +101,20 @@ int cmdLogFolderSelftest(const vector<string>&) {
         expect("unopenable lock alone is silent", warning(b).empty());
         expect("known other user still warns with unknown lock", warning(a) == prefix + " (" + b + ")" + mixed + own);
         fs::remove(dir / "in-use.lock");
+#ifndef _WIN32
+        auto target = dir / "link-target";
+        fs::create_symlink(target, dir / "in-use.lock");
+        expect("link to a missing file is unknown", lockLogFolder(dir, second.lock) == FolderLock::Unknown);
+        expect("link target is not created", !fs::exists(target));
+        expect("link target fixture", fileutil::writeAtomic(target, "x"));
+        expect("link to a file is unknown", lockLogFolder(dir, second.lock) == FolderLock::Unknown);
+        TestLock other;
+        other.lock.fd = ::open(target.c_str(), O_RDWR | O_CLOEXEC);
+        expect("link target is not locked", other.lock.fd >= 0 && ::flock(other.lock.fd, LOCK_EX | LOCK_NB) == 0);
+        other.release();
+        fs::remove(dir / "in-use.lock");
+        fs::remove(target);
+#endif
 
         vector<pair<string, string>> odd = {
             {"not JSON", "{"}, {"not object", "[]"},
